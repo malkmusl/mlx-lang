@@ -285,63 +285,115 @@ void __mlxcc_wide_shr(__mlxcc_limb *d, const __mlxcc_limb *a, long count, int bi
     __mlxcc_wide_canon(d, bits, u);
 }
 
-/* The value as a double: its top 64 significant bits, scaled. */
-double __mlxcc_wide_to_double(const __mlxcc_limb *a, int bits, int u)
+/* A value on its way to a floating type: its sign, its top 64 significant
+   bits (`mantissa`, the first of them set), how far they were moved down
+   (`shift`; the value is mantissa times 2 to it, below 0 for one of
+   fewer bits), and the bits below them: the first one (`half`) and
+   whether any after it is set (`rest`). A mantissa of 0 is the value 0. */
+struct __mlxcc_wide_parts { __mlxcc_limb mantissa; int shift, negative, half, rest; };
+
+static void __mlxcc_wide_split(struct __mlxcc_wide_parts *p, const __mlxcc_limb *a, int bits, int u)
 {
     int limbs = __mlxcc_wide_limbs(bits);
     __mlxcc_limb m[64];
-    int negative = __mlxcc_wide_negative(a, bits, u);
-    if (negative) __mlxcc_wide_neg(m, a, bits, 1); else __mlxcc_wide_copy(m, a, limbs);
+    p->negative = __mlxcc_wide_negative(a, bits, u);
+    p->mantissa = 0;
+    p->shift = p->half = p->rest = 0;
+    if (p->negative) __mlxcc_wide_neg(m, a, bits, 1); else __mlxcc_wide_copy(m, a, limbs);
     __mlxcc_wide_canon(m, bits, 1);
-    int top = -1;
-    for (int i = limbs - 1; i >= 0 && top < 0; i--) {
-        if (m[i]) {
-            int b = 63;
-            while (!((m[i] >> b) & 1)) b--;
-            top = i * 64 + b;
-        }
-    }
-    if (top < 0) return 0.0;
-    double value;
-    if (top < 64) {
-        value = (double)m[0];
-    } else {
-        /* The 64 bits from the top, and whether anything was below them. */
-        int shift = top - 63;
-        __mlxcc_limb high = (m[shift / 64] >> (shift % 64));
-        if (shift % 64 && shift / 64 + 1 < limbs) high |= m[shift / 64 + 1] << (64 - shift % 64);
-        int sticky = 0;
-        for (int i = 0; i < shift && !sticky; i++) sticky = (m[i / 64] >> (i % 64)) & 1;
-        if (sticky) high |= 1;
-        value = (double)high;
-        for (int i = 0; i < shift; i++) value *= 2.0;
-    }
-    return negative ? -value : value;
+    int top = limbs - 1;
+    while (top >= 0 && !m[top]) top--;
+    if (top < 0) return;
+    int up = 0;
+    while (!((m[top] << up) >> 63)) up++;
+    p->mantissa = m[top] << up;
+    p->shift = top * 64 - up;
+    if (top == 0) return;
+    if (up) p->mantissa |= m[top - 1] >> (64 - up);
+    __mlxcc_limb below = m[top - 1] << up;
+    p->half = (int)(below >> 63);
+    p->rest = (below << 1) != 0;
+    for (int i = top - 2; i >= 0; i--) if (m[i]) p->rest = 1;
 }
 
-/* d = the double v truncated toward zero. */
-void __mlxcc_wide_from_double(__mlxcc_limb *d, double v, int bits, int u)
+/* The value as a double and as a float, rounded once: the mantissa's
+   last bit stands for all below it (it is under the bits either type
+   keeps), and the power of two is added to the exponent. */
+double __mlxcc_wide_to_double(const __mlxcc_limb *a, int bits, int u)
+{
+    struct __mlxcc_wide_parts p;
+    union { double f; __mlxcc_limb b; } cast;
+    __mlxcc_wide_split(&p, a, bits, u);
+    if (!p.mantissa) return 0.0;
+    cast.f = (double)(p.mantissa | (__mlxcc_limb)(p.half | p.rest));
+    long exponent = (long)(cast.b >> 52) + p.shift;
+    cast.b = exponent >= 2047 ? 2047UL << 52 : (cast.b & 0xfffffffffffffUL) | (__mlxcc_limb)exponent << 52;
+    return p.negative ? -cast.f : cast.f;
+}
+
+float __mlxcc_wide_to_float(const __mlxcc_limb *a, int bits, int u)
+{
+    struct __mlxcc_wide_parts p;
+    union { float f; unsigned int b; } cast;
+    __mlxcc_wide_split(&p, a, bits, u);
+    if (!p.mantissa) return 0.0f;
+    cast.f = (float)(p.mantissa | (__mlxcc_limb)(p.half | p.rest));
+    int exponent = (int)(cast.b >> 23) + p.shift;
+    cast.b = exponent >= 255 ? 255u << 23 : (cast.b & 0x7fffffu) | (unsigned int)exponent << 23;
+    return p.negative ? -cast.f : cast.f;
+}
+
+/* As a long double (the x87's 80 bits: the mantissa's 64, the sign and
+   the exponent), rounded to nearest, a tie to the even one. */
+long double __mlxcc_wide_to_long_double(const __mlxcc_limb *a, int bits, int u)
+{
+    struct __mlxcc_wide_parts p;
+    union { long double f; __mlxcc_limb b[2]; } cast;
+    __mlxcc_wide_split(&p, a, bits, u);
+    if (!p.mantissa) return 0.0L;
+    if (p.half && (p.rest || (p.mantissa & 1))) {
+        p.mantissa++;
+        if (!p.mantissa) {
+            p.mantissa = (__mlxcc_limb)1 << 63;
+            p.shift++;
+        }
+    }
+    cast.b[0] = p.mantissa;
+    cast.b[1] = (__mlxcc_limb)(16383 + 63 + p.shift) | (__mlxcc_limb)p.negative << 15;
+    return cast.f;
+}
+
+/* d = mantissa times 2 to `shift` (its bits below 1 dropped), negated
+   when `negative`. */
+static void __mlxcc_wide_scaled(__mlxcc_limb *d, __mlxcc_limb mantissa, int shift, int negative, int bits, int u)
 {
     int limbs = __mlxcc_wide_limbs(bits);
-    union { double f; __mlxcc_limb b; } cast;
-    cast.f = v;
-    int negative = (cast.b >> 63) & 1;
-    int exponent = (int)((cast.b >> 52) & 0x7ff);
-    __mlxcc_limb fraction = cast.b & 0xfffffffffffffUL;
-    for (int i = 0; i < limbs; i++) d[i] = 0;
-    if (exponent == 0x7ff) return;
-    if (exponent == 0) return;
-    __mlxcc_limb mantissa = fraction | ((__mlxcc_limb)1 << 52);
-    int shift = exponent - 1023 - 52;
-    if (shift < -52) return;
-    if (shift <= 0) {
-        d[0] = mantissa >> (-shift);
-    } else {
-        __mlxcc_limb one[64];
-        for (int i = 0; i < limbs; i++) one[i] = 0;
-        one[0] = mantissa;
-        __mlxcc_wide_shl(d, one, shift, bits, 1);
-    }
+    __mlxcc_limb one[64];
+    for (int i = 0; i < limbs; i++) one[i] = 0;
+    if (shift > -64) one[0] = shift < 0 ? mantissa >> -shift : mantissa;
+    __mlxcc_wide_shl(d, one, shift < 0 ? 0 : shift, bits, 1);
     if (negative) __mlxcc_wide_neg(d, d, bits, u);
     __mlxcc_wide_canon(d, bits, u);
+}
+
+/* d = the double v truncated toward zero (0 for an infinity or a NaN). */
+void __mlxcc_wide_from_double(__mlxcc_limb *d, double v, int bits, int u)
+{
+    union { double f; __mlxcc_limb b; } cast;
+    cast.f = v;
+    int exponent = (int)((cast.b >> 52) & 0x7ff);
+    __mlxcc_limb mantissa = (cast.b & 0xfffffffffffffUL) | ((__mlxcc_limb)1 << 52);
+    if (exponent == 0x7ff) mantissa = 0;
+    __mlxcc_wide_scaled(d, mantissa, exponent - 1023 - 52, (int)(cast.b >> 63), bits, u);
+}
+
+/* d = the long double whose 80 bits are at a, truncated toward zero (a
+   and d may be the same place: gen.mlx stores it in the result's). */
+void __mlxcc_wide_from_long_double(__mlxcc_limb *d, const __mlxcc_limb *a, int bits, int u)
+{
+    __mlxcc_limb mantissa = a[0];
+    int word = (int)(a[1] & 0xffff);
+    int exponent = word & 0x7fff;
+    if (exponent == 0x7fff) mantissa = 0;
+    __mlxcc_wide_scaled(d, mantissa, exponent - 16383 - 63, word >> 15, bits, u);
 }

@@ -39,6 +39,7 @@ pub const Attr = struct {
     isThreadLocal: bool
     // C23: `constexpr`, `auto` (the type inferred when none was given).
     isConstexpr: bool
+    isConsteval: bool
     isAuto: bool
     hasType: bool
     alignment: i64
@@ -1036,6 +1037,7 @@ pub fn declspec(attr: usize) -> usize {
         } else if keyword && (id == names.K_CONSTEXPR || id == names.K_AUTO) {
             if attr != 0 {
                 if id == names.K_CONSTEXPR { attrAt(attr).*.isConstexpr = true } else { attrAt(attr).*.isAuto = true }
+                if id == names.K_CONSTEXPR && isConsteval(cursor.peek()) { attrAt(attr).*.isConsteval = true }
             }
             if id == names.K_AUTO { sawAuto = true }
             cursor.advance()
@@ -1207,7 +1209,7 @@ pub fn constexprConstant(ty: usize, token: usize) -> bool {
             const outerFailed = eval.failed
             eval.softFailures = true
             eval.failed = false
-            braced = eval.constExpression()
+            braced = eval.constExpressionAs(ty)
             const failedHere = eval.failed
             eval.softFailures = outerSoft
             eval.failed = outerFailed
@@ -1233,7 +1235,7 @@ pub fn constexprConstant(ty: usize, token: usize) -> bool {
     const outerFailed = eval.failed
     eval.softFailures = true
     eval.failed = false
-    const value = eval.constExpression()
+    const value = eval.constExpressionAs(ty)
     const failed = eval.failed
     eval.softFailures = outerSoft
     eval.failed = outerFailed
@@ -1250,7 +1252,7 @@ pub fn constexprConstant(ty: usize, token: usize) -> bool {
 pub fn constexprBracedConstant(ty: usize, token: usize) -> bool {
     if !types.isInteger(ty) || !cursor.is(names.P_LBRACE) { return false }
     cursor.advance()
-    const value = eval.constExpression()
+    const value = eval.constExpressionAs(ty)
     cursor.expect(names.P_RBRACE)
     const bound = scope.bindEnumConstant(tokens.name(token), types.constOf(ty), value)
     return true
@@ -2516,9 +2518,11 @@ fn structMembers(ty: usize) -> void {
                         // declaration.
                         if found.1 == 0 { tokens.errorAt(start, "member function name omitted") }
                         cpp.declaringConstexpr = attrAt(attr).*.isConstexpr
+                        cpp.declaringConsteval = attrAt(attr).*.isConsteval
                         cpp.pendingInline = attrAt(attr).*.isInline || attrAt(attr).*.isConstexpr
                         const hadBody = cpp.memberFunction(ty, found.0, found.1, tokens.name(found.1), attrAt(attr).*.isStatic, isVirtual, false, false)
                         cpp.declaringConstexpr = false
+                        cpp.declaringConsteval = false
                         if hadBody { break }
                         continue
                     }
@@ -2595,6 +2599,47 @@ fn enumSpecifier() -> usize {
     return enumRest(ty, scoped)
 }
 
+// What the enumerators of an enum without a fixed type need: the
+// smallest when one is negative, the largest, and their bindings, which
+// have the types of their values until the closing brace.
+const EnumRange = struct {
+    smallest: i64
+    largest: u64
+    bindings: usize
+}
+
+fn rangeAt(range: usize) -> *EnumRange { return unsafe { @ptrFromInt(*EnumRange, range) } }
+
+fn keepEnumerator(range: usize, binding: usize) -> void {
+    const cell = base.alloc(16)
+    base.putWord(cell, binding)
+    base.putWord(cell + 8, rangeAt(range).*.bindings)
+    rangeAt(range).*.bindings = cell
+}
+
+// The size and sign of the enum `ty` by its enumerators, all read (C++
+// [dcl.enum]/7, and as gcc and clang have it in C): the first of int,
+// unsigned int, long and unsigned long that holds them all. In C one
+// with no negative enumerator is an unsigned int; in C++ too, but it is
+// promoted to int when int holds its values, and is kept as one here
+// (types.underlyingOf tells them apart). In C the enumerators are ints
+// when int holds all of them, else of the enum (gcc 13, C23).
+fn completeEnum(ty: usize, range: usize) -> void {
+    const smallest = rangeAt(range).*.smallest
+    const largest = rangeAt(range).*.largest
+    const negative = smallest < 0
+    const wide = largest > 4294967295 || (negative && largest > 2147483647) || smallest < -2147483648
+    types.at(ty).*.size = if wide { 8 } else { 4 }
+    types.at(ty).*.alignment = types.at(ty).*.size
+    types.at(ty).*.unsigned = !negative && (largest > (if wide { 9223372036854775807 } else { 2147483647 }) || !standard.cpp)
+    const ints = !standard.cpp && !wide && largest <= 2147483647
+    var cell = rangeAt(range).*.bindings
+    while cell != 0 {
+        scope.at(base.getWord(cell)).*.ty = if ints { types.intOf() } else { ty }
+        cell = base.getWord(cell + 8)
+    }
+}
+
 fn enumRest(enumTy: usize, scoped: bool) -> usize {
     var ty = enumTy
     var tag: usize = 0
@@ -2650,6 +2695,13 @@ fn enumRest(enumTy: usize, scoped: bool) -> usize {
     }
     var value: i64 = 0
     var first = true
+    const fixed = types.at(ty).*.fixedEnum
+    const range = base.alloc(@sizeOf(EnumRange))
+    rangeAt(range).*.smallest = 0
+    rangeAt(range).*.largest = 0
+    rangeAt(range).*.bindings = 0
+    // (Of no fixed type: the type of the enumerator's value.)
+    var valueTy = if fixed { ty } else { types.intOf() }
     // (In a function: the enumerators bound below it, apart from the
     // other functions', as a local class's members are.)
     const local = scoped && tag != 0 && standard.cpp && state.currentFunction() != 0
@@ -2673,15 +2725,29 @@ fn enumRest(enumTy: usize, scoped: bool) -> usize {
         const name = cursor.expectIdent()
         stdAttributes()
         const ignored = attributes()
-        if cursor.consume(names.P_ASSIGN) { value = eval.constExpression() }
-        const bound = scope.bindEnumConstant(tokens.name(name), ty, value)
+        if cursor.consume(names.P_ASSIGN) {
+            const e = expr.conditional()
+            typing.addType(e)
+            if !fixed { valueTy = types.promoted(ast.typeOf(e)) }
+            value = eval.evaluateAs(e, types.underlyingOf(valueTy))
+        }
+        const bound = scope.bindEnumConstant(tokens.name(name), valueTy, value)
+        if !fixed {
+            keepEnumerator(range, bound)
+            if value < 0 && !types.isUnsigned(valueTy) {
+                if value < rangeAt(range).*.smallest { rangeAt(range).*.smallest = value }
+            } else if @bitCast(u64, value) > rangeAt(range).*.largest {
+                rangeAt(range).*.largest = @bitCast(u64, value)
+            }
+        }
         if standard.cpp && !scoped && tag != 0 && state.currentFunction() == 0 {
             // C++11: an unscoped enum's enumerators named through it too
             // (`RegisterID::InvalidGPRReg`).
             const own = scope.qualify(scope.currentNamespace(), tokens.name(tag))
             if scope.findHere(tokens.name(tag)) == 0 { const named = scope.bindNamespace(tokens.name(tag), own) }
             scope.enterPrefix(own)
-            const alsoBound = scope.bindEnumConstant(tokens.name(name), ty, value)
+            const alsoBound = scope.bindEnumConstant(tokens.name(name), valueTy, value)
+            if !fixed { keepEnumerator(range, alsoBound) }
             scope.leaveNamespace()
         }
         const cell = base.alloc(24)
@@ -2690,8 +2756,12 @@ fn enumRest(enumTy: usize, scoped: bool) -> usize {
         base.putWord(cell + 16, types.at(ty).*.enumerators)
         types.at(ty).*.enumerators = cell
         value = value +% 1
+        // (One more than a type holds is of the next larger one.)
+        if !fixed && eval.truncated(value, valueTy) != value { valueTy = types.longOf() }
+        if !fixed && value == -9223372036854775807 - 1 { valueTy = types.ulongOf() }
     }
     definingEnum = outerEnum
+    if !fixed { completeEnum(ty, range) }
     if local { scope.endQualified() }
     if scoped && tag != 0 { scope.leaveNamespace() }
     const trailing = attributes()
@@ -2703,6 +2773,9 @@ fn enumRest(enumTy: usize, scoped: bool) -> usize {
     return ty
 }
 
+// Whether the token is C++20's `consteval` (read as constexpr's keyword).
+pub fn isConsteval(token: usize) -> bool { return tokens.isWord(token, names.K_CONSTEXPR) && base.same(tokens.text(token), "consteval") }
+
 pub fn staticAssert() -> void {
     cursor.expect(names.K_STATIC_ASSERT)
     cursor.expect(names.P_LPAREN)
@@ -2710,14 +2783,14 @@ pub fn staticAssert() -> void {
     // (C++: the condition converted to bool, `static_assert(is_integral<T>())`
     // through the class's operator bool.)
     const condition = expr.conditional()
-    const value = eval.evaluate(if standard.cpp { cpp.toCondition(condition) } else { condition })
+    const holds = eval.truth(if standard.cpp { cpp.toCondition(condition) } else { condition })
     if cursor.consume(names.P_COMMA) {
         if tokens.kind(cursor.peek()) != tokens.STRING { cursor.fail("expected a string literal") }
         cursor.advance()
     }
     cursor.expect(names.P_RPAREN)
     cursor.expect(names.P_SEMI)
-    if value == 0 { tokens.errorAt(start, "static assertion failed") }
+    if !holds { tokens.errorAt(start, "static assertion failed") }
 }
 
 pub fn parseTypedef(baseType: usize) -> void {
@@ -2882,6 +2955,7 @@ pub fn declareFunction(ty: usize, token: usize, attr: usize) -> usize {
         if a.*.isStatic { ast.obj(known).*.isStatic = true }
         if a.*.isInline { ast.obj(known).*.isInline = true }
         if a.*.isConstexpr { ast.obj(known).*.isConstexpr = true }
+        if a.*.isConsteval { ast.obj(known).*.isConsteval = true }
         if a.*.isNoreturn { ast.obj(known).*.isNoreturn = true }
         if (a.*.isInline || a.*.isConstexpr) && standard.cpp && !a.*.isStatic && !ast.obj(known).*.isStatic {
             ast.obj(known).*.isInline = true
@@ -2907,6 +2981,7 @@ fn newFunction(name: u32, ty: usize, a: *Attr, prefix: u32, cLinkage: bool) -> u
     ast.obj(o).*.isNoinline = a.*.isNoinline
     ast.obj(o).*.isNoreturn = a.*.isNoreturn
     ast.obj(o).*.isConstexpr = a.*.isConstexpr
+    ast.obj(o).*.isConsteval = a.*.isConsteval
     // A C++ constexpr function is inline.
     if standard.cpp && a.*.isConstexpr && !a.*.isStatic {
         ast.obj(o).*.isInline = true
@@ -3737,8 +3812,10 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
             const local = newLocal(name, ty, token)
             if a.*.alignment > 0 { ast.obj(local).*.alignment = a.*.alignment }
             if trailingAlignment > ast.obj(local).*.alignment { ast.obj(local).*.alignment = trailingAlignment }
-            if standard.cpp && a.*.isConstexpr && autoValue == 0 && (cpp.isClassType(ty) || types.kind(ty) == types.ARRAY || types.isFloat(ty)) { cpp.constexprLocalImage(local, token) }
-            if standard.cpp && a.*.isConstexpr && autoValue != 0 && cpp.isClassType(ty) {
+            const before = tail
+            eval.consulted = false
+            if standard.cpp && (a.*.isConstexpr || (types.isWide(ty) && types.isConst(ty))) && autoValue == 0 && (cpp.isClassType(ty) || types.kind(ty) == types.ARRAY || types.isFloat(ty) || types.isWide(ty)) { cpp.constexprLocalImage(local, token) }
+            if standard.cpp && (a.*.isConstexpr || (types.isWide(ty) && types.isConst(ty))) && autoValue != 0 && (cpp.isClassType(ty) || types.isFloat(ty) || types.isWide(ty)) {
                 // (`constexpr auto info = Model::componentInfo[Index];`
                 // that `if constexpr (info.min == ...)` reads: the
                 // initializer read again for the image; not a lambda's,
@@ -3781,7 +3858,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                     const e = expr.assign()
                     if eval.isConstant(e) {
                         ast.obj(local).*.hasConstValue = true
-                        ast.obj(local).*.constValue = eval.evaluate(e)
+                        ast.obj(local).*.constValue = eval.evaluateAs(e, ty)
                     } else if a.*.isConstexpr {
                         // (`constexpr bool isSigned = std::is_signed<T>();`
                         // that `if constexpr` reads, WasmBBQJIT64.h: a
@@ -3794,7 +3871,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                             const whole = interp.wholeValue(converted)
                             if whole.0 {
                                 ast.obj(local).*.hasConstValue = true
-                                ast.obj(local).*.constValue = whole.1
+                                ast.obj(local).*.constValue = eval.truncated(whole.1, types.unqualified(ty))
                             }
                         }
                     }
@@ -3819,6 +3896,15 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
                     tail = statement
                 }
             }
+            if eval.consulted {
+                // (Its value asked for constant evaluation: the
+                // initializer run by the program would give another.)
+                const made = constantValueOf(local, token)
+                if made != 0 {
+                    if before == 0 { head = made } else { ast.node(before).*.next = made }
+                    tail = made
+                }
+            }
             const lt = ast.obj(local).*.ty
             // (`auto it = std::rbegin(a)`: a class instance only declared
             // so far is made whole.)
@@ -3828,6 +3914,34 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
     }
     ast.node(block).*.body = head
     return block
+}
+
+// The statement giving the local the value its declaration has at
+// compile time (its constValue, or its constantImage's bytes), 0 for
+// none.
+fn constantValueOf(local: usize, token: usize) -> usize {
+    const ty = types.unqualified(ast.obj(local).*.ty)
+    var given: usize = 0
+    if ast.obj(local).*.hasConstValue {
+        given = ast.number(ast.obj(local).*.constValue, token)
+    } else if ast.obj(local).*.constantImage != 0 && types.isFloat(ty) {
+        const image = ast.variableNode(ast.obj(local).*.constantImage, token)
+        given = ast.number(@bitCast(i64, eval.floatValue(image)), token)
+    } else if ast.obj(local).*.constantImage != 0 && types.isWide(ty) {
+        given = ast.number(0, token)
+        ast.node(given).*.extra = ast.obj(ast.obj(local).*.constantImage).*.initData
+    } else if ast.obj(local).*.constantImage != 0 && cpp.isClassType(ty) {
+        const image = ast.obj(local).*.constantImage
+        state.addGlobal(image)
+        given = ast.variableNode(image, token)
+    }
+    if given == 0 { return 0 }
+    ast.node(given).*.ty = ty
+    const target = ast.variableNode(local, token)
+    ast.node(target).*.ty = ty
+    const init = ast.binary(ast.ASSIGN, target, given, token)
+    ast.node(init).*.ty = ty
+    return ast.unary(ast.EXPR_STMT, init, token)
 }
 
 // `T x = e;` of a class T without constructors (at the `=`): whether e

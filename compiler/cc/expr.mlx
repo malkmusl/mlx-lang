@@ -176,7 +176,7 @@ pub fn conversionRank(from: usize, to: usize) -> i64 {
             const underlying = types.underlyingOf(from)
             const plain = types.unqualified(target)
             if types.at(from).*.fixedEnum && types.compatible(underlying, plain) && sameIntegerType(underlying, plain) { return 3 }
-            const promoted = if types.size(underlying) < 4 { types.intOf() } else { underlying }
+            const promoted = types.promoted(from)
             if types.compatible(promoted, plain) && sameIntegerType(promoted, plain) { return 3 }
         }
         // Integral promotions ([conv.prom]): a type narrower than int to
@@ -540,9 +540,10 @@ pub fn constBindingOrder(a: usize, b: usize, args: usize, count: usize) -> i64 {
     return 0
 }
 
-// Whether the lvalue `n` is const: of a const type, or a member of a
-// const object (`a.head` of `const tuple &a`), or read through a
-// pointer or reference to const.
+// Whether the lvalue `n` is const: of a const type, or a member, not
+// mutable, of a const object (`a.head` of `const tuple &a`), or read
+// through a pointer or reference to const (a const pointer to what is
+// not const reads a modifiable object).
 fn constLvalue(n: usize) -> bool {
     var x = n
     var steps: u32 = 0
@@ -552,12 +553,12 @@ fn constLvalue(n: usize) -> bool {
         if ty != 0 && types.isConst(ty) { return true }
         const k = ast.kindOf(x)
         if k == ast.MEMBER {
+            if types.member(ast.node(x).*.member).*.isMutable { return false }
             x = ast.node(x).*.lhs
         } else if k == ast.DEREF {
             const pt = ast.typeOf(ast.node(x).*.lhs)
             if pt != 0 && (types.kind(pt) == types.PTR || types.kind(pt) == types.REF) && types.isConst(types.baseOf(pt)) { return true }
-            x = ast.node(x).*.lhs
-            if ast.kindOf(x) != ast.MEMBER && ast.kindOf(x) != ast.DEREF { return false }
+            return constObject(x)
         } else if k == ast.VAR {
             const vt = ast.obj(ast.node(x).*.variable).*.ty
             return types.kind(vt) == types.REF && types.isConst(types.referenced(vt))
@@ -1027,10 +1028,35 @@ pub fn toAssign(binary: usize) -> usize {
     return ast.binary(ast.COMMA, first, second, token)
 }
 
-// `A++` as `(typeof A)((A += 1) - 1)`.
+// What `n` names, by the address `tmp` holds: of n, or for a member of its
+// object.
+fn steppedPlace(n: usize, tmp: usize, token: usize) -> usize {
+    const whole = ast.unary(ast.DEREF, ast.variableNode(tmp, token), token)
+    if ast.kindOf(n) != ast.MEMBER { return whole }
+    const place = ast.unary(ast.MEMBER, whole, token)
+    ast.node(place).*.member = ast.node(n).*.member
+    return place
+}
+
+// `A++` as `(typeof A)((A += 1) - 1)`; of a floating type, a bool or a
+// bit-field, where the old value does not follow from the new one
+// (`0.1f + 1 - 1`, a bool stays 1, a field wraps at its width), as
+// `tmp = &A, old = *tmp, *tmp = old + 1, old` (a member through its
+// object's address, as in toAssign).
 fn incrementAfter(n: usize, addend: i64, token: usize) -> usize {
     typing.addType(n)
     const ty = ast.typeOf(n)
+    const member = ast.kindOf(n) == ast.MEMBER
+    if types.isFloat(ty) || types.kind(ty) == types.BOOL || (member && types.member(ast.node(n).*.member).*.bitWidth > 0) {
+        const object = if member { ast.node(n).*.lhs } else { n }
+        const tmp = temporary(types.pointerTo(ast.typeOf(object)), token)
+        const old = temporary(types.unqualified(ty), token)
+        const first = ast.binary(ast.ASSIGN, ast.variableNode(tmp, token), ast.unary(ast.ADDR, object, token), token)
+        const second = ast.binary(ast.ASSIGN, ast.variableNode(old, token), steppedPlace(n, tmp, token), token)
+        const third = ast.binary(ast.ASSIGN, steppedPlace(n, tmp, token), newAdd(ast.variableNode(old, token), ast.number(addend, token), token), token)
+        const last = ast.binary(ast.COMMA, third, ast.variableNode(old, token), token)
+        return typing.cast(ast.binary(ast.COMMA, first, ast.binary(ast.COMMA, second, last, token), token), ty)
+    }
     const assigned = toAssign(newAdd(n, ast.number(addend, token), token))
     return typing.cast(newAdd(assigned, ast.number(0 - addend, token), token), ty)
 }
@@ -1133,7 +1159,7 @@ pub fn conditionalLvalue(n: usize) -> usize {
     if thenValue == 0 || elseValue == 0 || !typing.isLvalue(thenValue) || !typing.isLvalue(elseValue) { return n }
     typing.addType(thenValue)
     typing.addType(elseValue)
-    if !types.compatible(ast.typeOf(thenValue), ast.typeOf(elseValue)) || types.isConst(ast.typeOf(thenValue)) != types.isConst(ast.typeOf(elseValue)) { return n }
+    if !types.sameType(ast.typeOf(thenValue), ast.typeOf(elseValue)) || types.isConst(ast.typeOf(thenValue)) != types.isConst(ast.typeOf(elseValue)) { return n }
     const chosen = ast.make(ast.COND, token)
     ast.node(chosen).*.cond = ast.node(n).*.cond
     ast.node(chosen).*.then = ast.unary(ast.ADDR, thenValue, token)
@@ -1579,7 +1605,7 @@ fn spaceship(lhs: usize, rhs: usize, token: usize) -> usize {
     var a = lhs
     var b = rhs
     if types.isNumeric(lt) && types.isNumeric(rt) {
-        const common = types.common(types.promoted(lt), types.promoted(rt))
+        const common = types.common(typing.promotedType(lhs), typing.promotedType(rhs))
         a = typing.cast(lhs, common)
         b = typing.cast(rhs, common)
         lt = common
@@ -1893,6 +1919,17 @@ fn constantObject(binding: usize, token: usize) -> usize {
 // noexcept): nothing in them is called.
 pub var unevaluated: u32 = 0
 
+// `+operand` of a built-in type: the operand's value after the integer
+// promotions (C11 6.5.3.3p2), an array's its first element's address.
+fn positive(operand: usize) -> usize {
+    typing.addType(operand)
+    const ty = ast.typeOf(operand)
+    if types.kind(ty) == types.ARRAY { return newAdd(operand, ast.number(0, ast.tokenOf(operand)), ast.tokenOf(operand)) }
+    if !types.isNumeric(ty) || (types.kind(ty) == types.ENUM && types.at(ty).*.scopedEnum) { return operand }
+    const promoted = typing.promotedType(operand)
+    return if ast.kindOf(operand) == ast.NUM && ty == promoted { operand } else { typing.cast(operand, types.unqualified(promoted)) }
+}
+
 fn unary() -> usize {
     const token = cursor.peek()
     if standard.cpp {
@@ -1917,7 +1954,7 @@ fn unary() -> usize {
                 if converted != 0 { return converted }
             }
         }
-        return operand
+        return positive(operand)
     }
     if cursor.consume(names.P_MINUS) { return unaryNode(ast.NEG, "-", castExpression(), token) }
     if cursor.is(names.P_ANDAND) && tokens.kind(cursor.peekNext()) == tokens.IDENT {
@@ -1966,6 +2003,15 @@ fn unary() -> usize {
             }
         }
         if ast.kindOf(operand) == ast.VAR && ast.obj(ast.node(operand).*.variable).*.isFunction && ast.obj(ast.node(operand).*.variable).*.nextOverload == 0 && unevaluated == 0 { ast.obj(ast.node(operand).*.variable).*.addressTaken = true }
+        // An array's address is a pointer to the array (`&list + 1` is
+        // past it, `sizeof *&list` its size); the node itself is one to
+        // its first element, as the array decays to (typing.mlx).
+        const array = ast.typeOf(operand)
+        if types.kind(array) == types.ARRAY && types.at(array).*.arrayLength >= 0 {
+            const start = ast.unary(ast.ADDR, operand, token)
+            typing.addType(start)
+            return typing.cast(start, types.pointerTo(array))
+        }
         return ast.unary(ast.ADDR, operand, token)
     }
     if cursor.consume(names.P_STAR) {
@@ -2162,15 +2208,18 @@ pub fn structReference(operand: usize, nameToken: usize) -> usize {
     }
     // A member of an rvalue is one (`std::forward<A>(a).value` moves).
     if standard.cpp && isRvalueArgument(operand) { ast.node(n).*.xvalue = true }
-    // A member of a const object, not mutable, is const: an array's
-    // elements, a class's object (`std::span { bits }` in a const member
-    // function is a span<const W, N>).
+    // A member of a const object, not mutable, is const ([expr.ref]/6):
+    // a scalar, an array's elements, a class's object (`std::span { bits
+    // }` in a const member function is a span<const W, N>).
     const member = types.member(ast.node(n).*.member)
     const memberTy = member.*.ty
     if standard.cpp && !member.*.isMutable && !member.*.isBase && constObject(operand) {
+        // (The base classes on the way are typed here: a node with a type
+        // has its operands' types.)
+        typing.addType(ast.node(n).*.lhs)
         if types.kind(memberTy) == types.ARRAY && !types.isConst(types.baseOf(memberTy)) {
             ast.node(n).*.ty = types.arrayOf(types.constOf(types.baseOf(memberTy)), types.at(memberTy).*.arrayLength)
-        } else if cpp.isClassType(memberTy) && !types.isConst(memberTy) {
+        } else if (cpp.isClassType(memberTy) || types.isScalar(memberTy)) && !types.isConst(memberTy) {
             ast.node(n).*.ty = types.constOf(memberTy)
         }
         if ast.node(n).*.ty != 0 && types.isVolatile(ast.typeOf(operand)) { ast.node(n).*.ty = types.volatileOf(ast.node(n).*.ty) }
@@ -3448,14 +3497,33 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
         if types.isRvalueReference(rt) { ast.node(object).*.xvalue = true }
         return object
     }
+    if standard.cpp && unevaluated == 0 && ast.kindOf(call) == ast.VAR && ast.obj(ast.node(call).*.variable).*.isConsteval { return immediateCall(n) }
     return n
 }
 
+// The call `n` of a consteval function: its value, a constant
+// ([dcl.consteval]), of an integer or a floating type. (One whose
+// arguments are none, in another consteval function's body, stays a
+// call; a result of another type is made by the program.)
+fn immediateCall(n: usize) -> usize {
+    const ty = types.unqualified(ast.typeOf(n))
+    var value: i64 = 0
+    if types.kind(ty) == types.FLOAT || types.kind(ty) == types.DOUBLE {
+        const computed = eval.triedFloat(n)
+        if !computed.0 { return n }
+        value = @bitCast(i64, computed.1)
+    } else {
+        if !types.isInteger(ty) || types.isWide(ty) || !eval.isConstant(n) { return n }
+        value = eval.evaluate(n)
+    }
+    const made = ast.number(value, ast.tokenOf(n))
+    ast.node(made).*.ty = ty
+    return made
+}
+
 // `__builtin_add_overflow(a, b, &r)` (and sub, mul): computed exactly
-// in a 130-bit integer, stored into *r as its type keeps it; whether it
-// did not fit. Read as the statement expression
-// `({ T *p = &r; _BitInt(130) w = (_BitInt(130))a op (_BitInt(130))b;
-// *p = (T)w; w != *p; })` made of the arguments' tokens.
+// in an integer wide enough, stored into *r as its type keeps it;
+// whether it did not fit (innerOverflowBuiltin has the forms).
 // An overflow builtin's operation (`add`, `sub`, `mul`) and, for the
 // typed ones (`__builtin_sadd_overflow`, `__builtin_umulll_overflow`),
 // the operands' type ("" for the generic ones); "" for no such builtin.
@@ -3545,10 +3613,10 @@ fn overflowBuiltin(token: usize) -> usize {
 // `__mlxcc_overflow_add(x, y, p)` (sub, mul; overflowBuiltin's inner
 // form, x, y and p variables): the instruction with its flag when x, y
 // and *p are one 4- or 8-byte integer type (builtins.overflowNode),
-// else computed exactly in a 130-bit integer, stored into *p as its
-// type keeps it; whether it did not fit. The latter is read as the
-// statement expression `({ _BitInt(130) w = (_BitInt(130))x op
-// (_BitInt(130))y; *p = (__typeof__(*p))w; w != (_BitInt(130))*p; })`.
+// else computed exactly in a wider integer, stored into *p as its type
+// keeps it; whether it did not fit. The latter is read as the statement
+// expression `({ _BitInt(N) w = (_BitInt(N))x op (_BitInt(N))y;
+// *p = (__typeof__(*p))w; w != (_BitInt(N))*p; })`.
 fn innerOverflowBuiltin(token: usize) -> usize {
     const text = tokens.text(token)
     const operation = text[17..text.length]
@@ -3589,8 +3657,21 @@ fn innerOverflowBuiltin(token: usize) -> usize {
         cursor.restore(generated)
         return castExpression()
     }
-    var made = base.join("( { _BitInt ( 130 ) __mlxcc_ovw = ( _BitInt ( 130 ) ) ( ", base.join(names3[0], base.join(" ) ", base.join(op, " ( _BitInt ( 130 ) ) ( "))))
-    made = base.join(made, base.join(names3[1], base.join(" ) ; * ( ", base.join(names3[2], base.join(" ) = ( __typeof__ ( * ( ", base.join(names3[2], base.join(" ) ) ) __mlxcc_ovw ; __mlxcc_ovw != ( _BitInt ( 130 ) ) * ( ", base.join(names3[2], " ) ; } )"))))))))
+    // Else a signed integer that holds every result and every value of
+    // *p's type exactly: a product has the bits of both operands, a sum
+    // or difference one more than the wider, and a sign.
+    const left = types.width(types.unqualified(ast.typeOf(values[0])))
+    const right = types.width(types.unqualified(ast.typeOf(values[1])))
+    var bits = if base.same(operation, "mul") { left + right + 1 } else { (if left > right { left } else { right }) + 2 }
+    if types.kind(ast.typeOf(values[2])) == types.PTR {
+        const kept = types.width(types.unqualified(types.baseOf(ast.typeOf(values[2])))) + 1
+        if kept > bits { bits = kept }
+    }
+    // (BITINT_MAXWIDTH.)
+    if bits > 4096 { tokens.errorAt(token, "an overflow builtin on integers this wide") }
+    const exact = base.join("_BitInt ( ", base.join(base.decimal(@intCast(u64, bits)), " )"))
+    var made = base.join("( { ", base.join(exact, base.join(" __mlxcc_ovw = ( ", base.join(exact, base.join(" ) ( ", base.join(names3[0], base.join(" ) ", base.join(op, base.join(" ( ", base.join(exact, " ) ( "))))))))))
+    made = base.join(made, base.join(names3[1], base.join(" ) ; * ( ", base.join(names3[2], base.join(" ) = ( __typeof__ ( * ( ", base.join(names3[2], base.join(" ) ) ) __mlxcc_ovw ; __mlxcc_ovw != ( ", base.join(exact, base.join(" ) * ( ", base.join(names3[2], " ) ; } )"))))))))))
     const list = cpp.generatedTokens(made)
     var last = list
     while !tokens.isEof(tokens.next(last)) { last = tokens.next(last) }
@@ -3618,11 +3699,14 @@ fn tokensText(first: usize, end: usize) -> []const u8 {
     return text
 }
 
+// `_Generic(e, T: x, ...)`: the association of e's very type (`long` is
+// not `long long`, `char` not `signed char`, a function type has its
+// parameters). const is not part of a type in C here.
 fn genericSelection(start: usize) -> usize {
     cursor.expect(names.P_LPAREN)
     const control = assign()
     typing.addType(control)
-    var t1 = ast.typeOf(control)
+    var t1 = types.unqualified(ast.typeOf(control))
     if types.kind(t1) == types.FUNC { t1 = types.pointerTo(t1) }
     if types.kind(t1) == types.ARRAY { t1 = types.pointerTo(types.baseOf(t1)) }
     var chosen: usize = 0
@@ -3636,7 +3720,8 @@ fn genericSelection(start: usize) -> usize {
             const t2 = decl.typeName()
             cursor.expect(names.P_COLON)
             const n = assign()
-            if types.compatible(t1, t2) && chosen == 0 { chosen = n }
+            // (An enum is compatible with its integer type.)
+            if (types.sameType(t1, t2) || (types.kind(t1) == types.ENUM && types.sameType(types.underlyingOf(t1), t2))) && chosen == 0 { chosen = n }
         }
     }
     if chosen == 0 { chosen = fallback }
@@ -3902,6 +3987,7 @@ fn primary() -> usize {
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && atomics.isBuiltin(tokens.name(token)) && scope.find(tokens.name(token)) == 0 {
         return atomics.builtin(token)
     }
+    if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && builtins.isConstantQuestion(tokens.name(token)) { return builtins.constantQuestion(token) }
     if kind == tokens.IDENT && cursor.isToken(cursor.peekNext(), names.P_LPAREN) && builtins.isBitBuiltin(tokens.name(token)) && scope.find(tokens.name(token)) == 0 {
         return builtins.bitBuiltin(token)
     }
@@ -4150,10 +4236,10 @@ fn primary() -> usize {
                 return n
             }
             if b.*.kind == scope.ENUM_CONSTANT {
-                // An enumerator is an int in C, of its enum in C++; a
-                // constexpr integer (C23) keeps its declared type.
+                // An enumerator (in C an int, or of its enum:
+                // decl.completeEnum) or a constexpr integer.
                 const n = ast.number(b.*.value, token)
-                ast.node(n).*.ty = if types.kind(b.*.ty) == types.ENUM && !standard.cpp { types.intOf() } else { b.*.ty }
+                ast.node(n).*.ty = b.*.ty
                 return n
             }
         }

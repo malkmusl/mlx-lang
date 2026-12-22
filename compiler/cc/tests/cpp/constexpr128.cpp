@@ -1,7 +1,7 @@
 // A constexpr function computing with __int128 (WTF's RapidHash: the
-// 128-bit product of two halves, for a static string's hash) is not
-// evaluated with 64-bit values: its value is the program's, the high
-// half not lost.
+// 128-bit product of two halves, for a static string's hash) is
+// evaluated in 128 bits: its value is the program's, the high half not
+// lost.
 #include <cstdio>
 #include <cstdint>
 #include <utility>

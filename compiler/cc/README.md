@@ -183,7 +183,10 @@ x86_64 ABI lays them out, computed through a C runtime,
 such a type: every operator, the conversions to and from the other
 integers and the floating types, `wb` and `uwb` constants of any width,
 wide parameters and results, in registers up to 128 bits and in memory
-beyond, globals with constant or computed initializers; no promotion),
+beyond, globals with constant or computed initializers, constant
+expressions computed in all their bits, C++'s constexpr functions too:
+`tests/int128constants.c`, `tests/cpp/int128constants.cpp`; no
+promotion),
 `#embed` with `limit`, `prefix`, `suffix` and `if_empty` and
 `__has_embed`. Not there: `switch` on a `_BitInt` wider than 64 bits
 (its low 64 bits decide), `constexpr` objects of other types than
@@ -199,10 +202,10 @@ added or taken for the unsigned ones), is passed in memory and returned
 in `st0` as the ABI says (`va_arg` reads it from the stack, 16-byte
 aligned), and a struct holding one goes in memory too. A constant's
 digits are turned into the format by the compiler itself
-(`extended.mlx`: 256-bit integer arithmetic, then rounding to 64 bits;
-double constants come from the same conversion, which keeps DBL_MAX
-finite), and a global's initializer that is not a constant alone (`1.0L
-/ 3.0L`) is computed by `__mlxcc_init` when the program starts.
+(`extended.mlx`: integers of any size, then one rounding to the 64
+bits; float and double constants come from the same digits, rounded once
+to their 24 and 53), and constant expressions of the type (`1.0L /
+3.0L`) are computed there as the x87 computes them.
 `float.h` has the real limits (`LDBL_MANT_DIG` 64, `LDBL_MAX`
 1.19e4932L). `tests/ldouble.c` compares all of it with gcc, and SQLite's
 conversion of doubles to text, which computes in `long double`, now
@@ -403,7 +406,7 @@ in `/usr/local/lib/mlx-cc/include`.
 | --- | --- |
 | Memory, names, files, messages | `base.mlx` (one arena, interned names) |
 | Preprocessor | `lexer.mlx`, `tokens.mlx`, `macros.mlx`, `ppexpr.mlx`, `paths.mlx`, `preprocess.mlx` |
-| Constants and strings | `literal.mlx`, `extended.mlx` (long double constants) |
+| Constants and strings | `literal.mlx`, `extended.mlx` (floating constants, long double arithmetic) |
 | Types and syntax tree | `types.mlx`, `ast.mlx` |
 | Parser | `cursor.mlx`, `state.mlx`, `scope.mlx`, `decl.mlx`, `initializer.mlx`, `expr.mlx`, `stmt.mlx`, `typing.mlx`, `eval.mlx` |
 | Code | `ir.mlx`, `irgen.mlx` (function bodies through mlx4's LIR and back end, below), `x86.mlx` (instructions), `gen.mlx` (expressions, calls), `genstmt.mlx` (statements, functions: the stack machine) |
@@ -804,8 +807,11 @@ reference to a part of a hidden variable: an aggregate's data member,
 its elements without braces of its own (brace elision, SIMDe's vector
 unions; `tests/cpp/bindings.cpp`). The forms WTF's headers use
 (`tests/cpp/wtfforms.cpp`): `class X final`, `class [[nodiscard]] X`,
-`consteval` (compiled as constexpr) and `if consteval` (the run-time
-branch), `constinit`, a constructor delegating to a defaulted one,
+`consteval` (a call with an integer or floating result is that
+constant; one returning an object is run by the program) and `if
+consteval` (its first branch is the constant evaluator's, its second
+the program's, as `std::is_constant_evaluated()` is true to the one and
+false to the other; `tests/cpp/constantevaluated.cpp`), `constinit`, a constructor delegating to a defaulted one,
 `X<U>::template f<T>()` and `x.template f<T>()`, friend classes named
 with a qualifier or a template header, a parameter pack used in a
 lambda (each element captured as a member of its own), constrained
