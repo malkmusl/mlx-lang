@@ -106,7 +106,16 @@ void string::pop_back() {
 }
 
 string &string::append(const char *text, size_t n) {
-    grow(count + n);
+    // The bytes may be this string's own (u.append(u), s += s.c_str() + 8):
+    // grow() frees the buffer they are in, so they are found again by
+    // their offset.
+    if (text >= chars && text <= chars + count) {
+        size_t offset = (size_t)(text - chars);
+        grow(count + n);
+        text = chars + offset;
+    } else {
+        grow(count + n);
+    }
     memcpy(chars + count, text, n);
     count += n;
     chars[count] = 0;
@@ -125,19 +134,27 @@ string &string::append(size_t n, char c) {
     return *this;
 }
 
+// The text may be this string's own bytes, which the move below shifts
+// (or grow() frees): copied first.
 string &string::insert(size_t position, const char *text) {
-    size_t n = strlen(text);
-    if (position > count) position = count;
-    grow(count + n);
-    memmove(chars + position + n, chars + position, count - position + 1);
-    memcpy(chars + position, text, n);
-    count += n;
-    return *this;
+    string copy(text);
+    return insert(position, copy);
 }
 
 string &string::insert(size_t position, const string &other) {
-    string copy(other);
-    return insert(position, copy.chars);
+    size_t n = other.count;
+    if (position > count) position = count;
+    grow(count + n);
+    memmove(chars + position + n, chars + position, count - position + 1);
+    if (&other == this) {
+        // s.insert(i, s): its head still at 0, its tail moved to i + n.
+        memcpy(chars + position, chars, position);
+        memcpy(chars + position + position, chars + position + n, n - position);
+    } else {
+        memcpy(chars + position, other.chars, n);
+    }
+    count += n;
+    return *this;
 }
 
 string &string::erase(size_t position, size_t n) {
@@ -149,13 +166,15 @@ string &string::erase(size_t position, size_t n) {
 }
 
 string &string::replace(size_t position, size_t n, const char *text) {
+    string copy(text);
     erase(position, n);
-    return insert(position, text);
+    return insert(position, copy);
 }
 
 string &string::replace(size_t position, size_t n, const string &other) {
     string copy(other);
-    return replace(position, n, copy.chars);
+    erase(position, n);
+    return insert(position, copy);
 }
 
 string string::substr(size_t position, size_t n) const {
