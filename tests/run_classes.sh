@@ -16,7 +16,8 @@
 #   - refused: every expected error is reported, nothing else is, and the
 #     compiler's exit status is not 0. The classes: e7009_write_immutable,
 #     e7009_owned_through_const (rule R6: an `@owned` field read through a
-#     `const` path is `const`), e7010_immutable_to_mut,
+#     `const` path is `const`), e7009_generic_member (R6 where a generic
+#     function's body names the field), e7010_immutable_to_mut,
 #     e7010_local_to_immutable (with the address of a local array
 #     literal), e7010_owned_undefined, e7010_undefined_pointer_to_sealed
 #     (the critic's K9), e7010_constant_unknown (a module-level constant
@@ -25,7 +26,8 @@
 #     behind it),
 #     e7007_owned_atomic_load, e7011_shared_holds_local,
 #     e7011_shared_in_const, e7011_owned_pointee_local (the depth check),
-#     e7011_global_owner, e7011_guard_in_field, e7011_union_member,
+#     e7011_global_owner, e7011_guard_in_field, e7011_literal_element,
+#     e7011_union_member,
 #     e7011_owned_many_pointer, e7011_container_element (K9),
 #     e7013_sealed_literal, e7013_sealed_undefined, e7013_sealed_method
 #     (homes: tests/threads/support/sealed/vault.mlx and the directory
@@ -182,11 +184,11 @@ runs() {
     settle "$name" $status "${words# }"
 }
 
-for name in e7009_write_immutable e7009_owned_through_const \
+for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member \
     e7010_immutable_to_mut e7010_local_to_immutable e7010_owned_undefined e7010_undefined_pointer_to_sealed \
     e7010_constant_unknown e7007_shared_direct e7007_shared_copy e7007_shared_view e7007_owned_atomic_load \
     e7011_shared_holds_local e7011_shared_in_const e7011_owned_pointee_local e7011_global_owner \
-    e7011_guard_in_field e7011_union_member e7011_owned_many_pointer e7011_container_element \
+    e7011_guard_in_field e7011_literal_element e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
     e7013_shared_allocator_literal e7013_sealed_generic e7007_shared_generic e7010_generic e6002_class_qualified \
     e6002_class_qualified_rules e6008_module_value e7004_class_cast e7004_class_cast_generic global_init_refused; do

@@ -5185,6 +5185,48 @@ and without 15 to 17 (from the merge d05fb7687); and the final one with
 implementer had not written, each rule accepted and refused, at the
 default level and -O0). Wrong, and put right with a fixture each:
 
+- **Step 15, a generic function's body was outside the boundary.** Its
+  types come with an instance, which the lowering makes, so the report
+  counted nothing there and `--raw-boundary=enforce` would have let an
+  `unsafe fn` call, a union's member, a `@bitCast` of an address and a
+  raw system call stand in every generic function, and in the methods of
+  a generic type only another instance names. Both now read each
+  instance's body with semantic analysis (`lower.readEveryBody`), with
+  and without `-o` (`e7004_generic_body`); the numbers for G1 above are
+  counted again.
+- **Steps 15 and 16, `@field(x, "f")` was not `x.f`.** Only a sealed
+  type's home was asked of it, so `@field(raw, "address")` read a union's
+  address outside `unsafe`, and `@field(self.*, "p")` handed out an
+  `@owned` field of a `*const Self` as an address that may write (rule
+  R6). Both spellings are one function now (`declarations.memberOf`;
+  `e7004_union_member`, `e7009_owned_through_const`).
+- **Step 16, a `@local` value in a literal.** The rule was asked of types
+  written out: `[_]Guard{ lock() }`, `(lock(), 1)` and the type `(Guard,
+  u32)` kept a guard that is never unlocked (`e7011_literal_element`,
+  `e7011_guard_in_field`).
+- **Step 17, what only the lowering read.** A generic function's body may
+  write `h.n` for `h.*.n`, `@field(h, i)` by its number, `@fieldType(T,
+  i)` and a `match` over a comptime value as a value; semantic analysis
+  knew none of them, so each was refused once a class-qualified type came
+  into the body (and std.fmt, std.hash and six tests once the raw
+  boundary read every body). It reads them as the lowering does, `h.n`
+  held to R6 and the borrow rules as `h.*.n` is
+  (`borrow_members_runtime`, `e7009_generic_member`). Found with it, and
+  older: a local made of a struct field by `@field(x, "name")` held the
+  address's bytes.
+- **Step 17, an instance was read past what it takes.** The lowering
+  generates of an instance only the branch taken (spec comptime.xml,
+  Pruning); semantic analysis read more, and refused a generic function
+  once a class-qualified type came into it: `if bits >= 64 { return x }`
+  and then `@intCast(u6, bits)`, `if N == 0 { return 0 }` and then
+  `f(N - 1)`, a `match` over `N`, a loop over an empty range, `if
+  @isBool(T)`. It reads what the lowering generates, and the two were
+  compared over 58 ways to write the condition: nothing the lowering
+  generates and a run can reach is left out (`borrow_pruned_runtime`,
+  `e6008_generic_taken`, which also has a refusal said once and not once
+  an instance). (Open, older than the steps: after a branch taken that
+  holds a `defer` and leaves the block, the lowering still generates what
+  follows, against comptime.xml; that code is never run.)
 - **Step 16, the depth check forgot types.** The check of a type that
   names itself waits for its layout; more than 256 waiting checks, or a
   layout more than 16 structs down, were dropped without a word, and a

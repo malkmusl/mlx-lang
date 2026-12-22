@@ -127,7 +127,7 @@ runs() {
     if [[ -z $found ]]; then pass "$name: no site of its own"; else fail "$name: sites in a file that has all inside unsafe: $found"; fi
 }
 
-for name in e7004_spawn_outside_unsafe e7004_arena_switch e7004_aligncast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fillword e7004_heap_pointer e7004_table_os e7004_heap_fields e7004_turns_literal e7004_bitcast_address e7004_union_member e7004_tagged_union_store e7004_atomic_pointer_arithmetic; do
+for name in e7004_spawn_outside_unsafe e7004_arena_switch e7004_aligncast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fillword e7004_heap_pointer e7004_table_os e7004_heap_fields e7004_turns_literal e7004_bitcast_address e7004_union_member e7004_tagged_union_store e7004_atomic_pointer_arithmetic e7004_generic_body; do
     reports "$name"
     refuses "$name"
 done

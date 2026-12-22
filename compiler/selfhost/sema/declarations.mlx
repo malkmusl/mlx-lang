@@ -178,6 +178,49 @@ pub fn isDiscard(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_ind
     return token.length == 1 && source[token.start] == 95
 }
 
+// The arm a `match` whose subject, of type `subject_type`, is known at
+// compile time takes, when the patterns up to it are known too; NONE when
+// something in the way is not. (As the lowering decides it: ir/lower.mlx,
+// knownMatchArm.)
+pub fn knownArm(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: ast.Node, subject_type: usize) -> usize {
+    const quota: usize = 1000000
+    const subject = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, quota)
+    if subject.kind != comptime_module.Kind.integer && subject.kind != comptime_module.Kind.boolean { return ast.NONE }
+    var arm_index = node.rhs
+    var count: usize = 0
+    while arm_index != ast.NONE && count < node.extra {
+        const arm = ast_store.Store.get(nodes, arm_index)
+        if arm.lhs == ast.NONE { return arm_index }
+        const pattern = ast_store.Store.get(nodes, arm.lhs)
+        var taken = false
+        if pattern.tag == ast.Tag.range_expression {
+            const low = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, pattern.lhs, quota)
+            const high = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, pattern.rhs, quota)
+            if !comptime_module.isValid(low) || !comptime_module.isValid(high) { return ast.NONE }
+            const above = comptime_module.binary(types, lexer.Kind.greater_equal, subject, low)
+            const below = comptime_module.binary(types, lexer.Kind.less, subject, high)
+            if above.kind != comptime_module.Kind.boolean || below.kind != comptime_module.Kind.boolean { return ast.NONE }
+            taken = above.integer != 0 && below.integer != 0
+        } else {
+            var value = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, arm.lhs, quota)
+            if pattern.tag == ast.Tag.field_expression && pattern.lhs == ast.NONE {
+                // `.member` of the subject's enum or error set.
+                const kind = types_module.get(types, subject_type).*.kind
+                if kind != types_module.Kind.enum_type && kind != types_module.Kind.error_set { return ast.NONE }
+                value = comptime_module.typeMember(types, symbols, subject_type, tokenPointer(source, tokens, pattern.mainToken), lexer.tokenAt(tokens, pattern.mainToken).length)
+            }
+            if !comptime_module.isValid(value) { return ast.NONE }
+            const equal = comptime_module.binary(types, lexer.Kind.equal_equal, subject, value)
+            if equal.kind != comptime_module.Kind.boolean { return ast.NONE }
+            taken = equal.integer != 0
+        }
+        if taken { return arm_index }
+        arm_index = arm.next
+        count += 1
+    }
+    return ast.NONE
+}
+
 pub fn matchPattern(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, subject_type: TypeId, pattern_index: usize, return_type: TypeId) -> bool {
     if pattern_index == ast.NONE { return true }
     const pattern = ast_store.Store.get(nodes, pattern_index)
@@ -206,6 +249,77 @@ pub fn isAddressable(nodes: *NodeStore, node_index: usize) -> bool {
     return false
 }
 
+// A generic function's body may write `p.field` for `p.*.field` (the
+// lowering, which alone types it for other programs, takes both): the type
+// of the pointer at `node_index`, the container of a field, when a body is
+// read that way; 0 for any other container.
+fn memberPointer(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> TypeId {
+    if !ownership_table.readsInstance() || node_index == ast.NONE { return 0 }
+    const typed = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+    return if types_module.isMemberPointer(types, typed.0) { typed.0 } else { 0 }
+}
+
+// The field of the struct, the union or the tuple `container_type` that
+// `@field(x, "f")` or `@field(x, i)` (by its number, as the fields are
+// written), or `x.f`, selects: its place in the store's fields (a tuple's:
+// in its extra ids); NONE for none, or one not known at compile time.
+fn selectedField(source: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: Node, container_type: TypeId) -> usize {
+    if container_type == 0 { return types_module.NONE }
+    const container = types_module.get(types, container_type)
+    const by_name = container.*.kind == types_module.Kind.struct_type || container.*.kind == types_module.Kind.union_type
+    if !by_name && container.*.kind != types_module.Kind.tuple { return types_module.NONE }
+    if node.tag == ast.Tag.field_expression {
+        if !by_name { return types_module.NONE }
+        return fieldIndex(types, container_type, tokenPointer(source, tokens, node.mainToken), lexer.tokenAt(tokens, node.mainToken).length)
+    }
+    if node.tag != ast.Tag.builtin_call || node.lhs == ast.NONE || builtins.lookup(source, tokens, node.mainToken) != builtins.Kind.field { return types_module.NONE }
+    const selector = ast_store.Store.get(nodes, node.lhs).next
+    if selector == ast.NONE { return types_module.NONE }
+    // (A name given as a constant that is a string literal is that
+    // literal, as the evaluator and the lowering take it.)
+    const literal = comptime_module.nameLiteral(source, tokens, nodes, symbols, scope, selector)
+    if literal != ast.NONE {
+        const token = lexer.tokenAt(tokens, ast_store.Store.get(nodes, literal).mainToken)
+        if !by_name || token.length < 2 { return types_module.NONE }
+        unsafe {
+            const quoted = tokenPointer(source, tokens, ast_store.Store.get(nodes, literal).mainToken)
+            return fieldIndex(types, container_type, @ptrFromInt([*]const u8, @intFromPtr(quoted) + 1), token.length - 2)
+        }
+    }
+    const counted = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, selector, 1000000))
+    if !counted.0 || counted.1 >= container.*.extraLength { return types_module.NONE }
+    return container.*.extraStart + counted.1
+}
+
+// Whether a field of the container at `node_index` is written: as the
+// place it is in, or what it points to (memberPointer).
+fn containerMutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> bool {
+    const through = memberPointer(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+    if through != 0 { return types_module.get(types, through).*.flags & types_module.FLAG_CONSTANT == 0 }
+    return isMutable(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+}
+
+// The type of the field `field_index` of the struct or union
+// `container_type` that the expression at `container_node` is, or points
+// to (memberPointer), named at `token`: what `x.f` and `@field(x, "f")`
+// both are.
+fn memberOf(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, token: usize, container_node: usize, container_type: TypeId, field_index: usize, return_type: TypeId) -> TypeId {
+    // (A member of a union that holds an address, a field of a type of
+    // table T3: sema/unsafe_boundary.mlx.)
+    unsafe_boundary.field(source, path, tokens, types, token, container_type)
+    // (A sealed type's fields are its home's: read, stored or taken the
+    // address of.)
+    classes.sealedUse(source, path, tokens, types, symbols, token, container_type)
+    const member_type = types_module.fieldAt(types, field_index).*.typeId
+    // R6: an `@owned` address read through a path that is `const` is
+    // `const` there (immutable through an `@immutable` step).
+    if !types_module.isOwnedWord(types, member_type) { return member_type }
+    if containerMutable(source, path, tokens, nodes, types, symbols, scope, container_node, return_type) { return member_type }
+    const through = memberPointer(source, path, tokens, nodes, types, symbols, scope, container_node, return_type)
+    const frozen = if through != 0 { types_module.addressClass(types, through) == types_module.FLAG_IMMUTABLE } else { throughImmutable(source, path, tokens, nodes, types, symbols, scope, container_node, return_type) }
+    return types_module.constView(types, member_type, frozen)
+}
+
 pub fn isMutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> bool {
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.identifier {
@@ -220,7 +334,7 @@ pub fn isMutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
         // writable although the module binding itself is a constant).
         const member = moduleMemberSymbol(source, path, tokens, nodes, types, symbols, scope, node)
         if member.0 { return symbols_module.symbolAt(symbols, member.1).*.flags & symbols_module.FLAG_CONSTANT == 0 }
-        return isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+        return containerMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
     }
     if node.tag == ast.Tag.index_expression {
         const container = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
@@ -245,7 +359,11 @@ pub fn isMutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
 fn throughImmutable(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> bool {
     if node_index == ast.NONE { return false }
     const node = ast_store.Store.get(nodes, node_index)
-    if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE { return throughImmutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
+    if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
+        const through = memberPointer(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+        if through != 0 { return types_module.addressClass(types, through) == types_module.FLAG_IMMUTABLE }
+        return throughImmutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+    }
     if node.tag == ast.Tag.index_expression || (node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.dot_asterisk) {
         const address = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if address.0 == 0 { return false }
@@ -264,6 +382,17 @@ fn pathNames(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: 
         pathNames(source, tokens, nodes, node.lhs, text, length, limit)
         return
     }
+    // (`@field(x, "f")`, as it is written.)
+    if node.tag == ast.Tag.builtin_call && node.rhs == 2 && node.lhs != ast.NONE && length.* + 16 < limit {
+        const selector = ast_store.Store.get(nodes, node.lhs).next
+        if selector == ast.NONE { return }
+        literal_fit.put(text, length, "@field(")
+        pathNames(source, tokens, nodes, node.lhs, text, length, limit - 16)
+        literal_fit.put(text, length, ", ")
+        putToken(source, tokens, ast_store.Store.get(nodes, selector).mainToken, text, length, limit)
+        literal_fit.put(text, length, ")")
+        return
+    }
     if node.tag == ast.Tag.field_expression {
         pathNames(source, tokens, nodes, node.lhs, text, length, limit)
         if length.* < limit {
@@ -272,8 +401,12 @@ fn pathNames(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: 
         }
     }
     if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.identifier { return }
-    const token = lexer.tokenAt(tokens, node.mainToken)
-    const name = tokenPointer(source, tokens, node.mainToken)
+    putToken(source, tokens, node.mainToken, text, length, limit)
+}
+
+fn putToken(source: []const u8, tokens: Buffer, token_index: usize, text: [*]u8, length: *usize, limit: usize) -> void {
+    const token = lexer.tokenAt(tokens, token_index)
+    const name = tokenPointer(source, tokens, token_index)
     var index: usize = 0
     while index < token.length && length.* < limit {
         text[length.*] = name[index]
@@ -287,8 +420,16 @@ fn pathNames(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: 
 fn constStep(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId, text: [*]u8, length: *usize) -> void {
     var at = node_index
     var steps: usize = 0
+    var holds_field = true
     while at != ast.NONE && steps < 64 {
         const node = ast_store.Store.get(nodes, at)
+        const through = if holds_field { memberPointer(source, path, tokens, nodes, types, symbols, scope, at, return_type) } else { 0 }
+        if through != 0 {
+            literal_fit.put(text, length, "`")
+            type_names.write(types, symbols, through, text, length, length.* + 60)
+            literal_fit.put(text, length, "`")
+            return
+        }
         if node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.dot_asterisk {
             const address = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
             literal_fit.put(text, length, "`")
@@ -297,6 +438,7 @@ fn constStep(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeS
             return
         }
         if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.index_expression { break }
+        holds_field = node.tag == ast.Tag.field_expression
         at = node.lhs
         steps += 1
     }
@@ -324,14 +466,14 @@ pub fn immutableWrite(source: []const u8, path: []const u8, tokens: Buffer, node
                 }
                 // (An `@owned` field whose type here is its `const` form.)
                 const owner = ast_store.Store.get(nodes, node.lhs)
-                if owner.tag != ast.Tag.field_expression || owner.lhs == ast.NONE { return false }
+                if owner.lhs == ast.NONE || (owner.tag != ast.Tag.field_expression && owner.tag != ast.Tag.builtin_call) { return false }
                 const base = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, owner.lhs, return_type)
                 if base.0 == 0 { return false }
-                const base_kind = types_module.get(types, base.0).*.kind
-                if base_kind != types_module.Kind.struct_type && base_kind != types_module.Kind.union_type { return false }
-                const field_index = fieldIndex(types, base.0, tokenPointer(source, tokens, owner.mainToken), lexer.tokenAt(tokens, owner.mainToken).length)
-                if field_index == types_module.NONE || !types_module.isOwnedWord(types, types_module.fieldAt(types, field_index).*.typeId) { return false }
-                if isMutable(source, path, tokens, nodes, types, symbols, scope, owner.lhs, return_type) { return false }
+                const through = memberPointer(source, path, tokens, nodes, types, symbols, scope, owner.lhs, return_type)
+                const container_type = if through != 0 { types_module.get(types, through).*.lhs } else { base.0 }
+                const field_index = selectedField(source, tokens, nodes, types, symbols, scope, owner, container_type)
+                if field_index == types_module.NONE || types_module.get(types, container_type).*.kind == types_module.Kind.tuple || !types_module.isOwnedWord(types, types_module.fieldAt(types, field_index).*.typeId) { return false }
+                if containerMutable(source, path, tokens, nodes, types, symbols, scope, owner.lhs, return_type) { return false }
                 var bytes: [256]u8 = undefined
                 var text: [*]u8 = undefined
                 unsafe { text = @ptrCast([*]u8, &bytes) }
@@ -346,6 +488,13 @@ pub fn immutableWrite(source: []const u8, path: []const u8, tokens: Buffer, node
             }
         } else if node.tag != ast.Tag.field_expression {
             return false
+        } else {
+            const through = memberPointer(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+            if through != 0 {
+                if types_module.addressClass(types, through) != types_module.FLAG_IMMUTABLE { return false }
+                classes.immutableStore(source, path, tokens, classes.firstToken(tokens, nodes, node_index))
+                return true
+            }
         }
         at = node.lhs
         steps += 1
@@ -1056,6 +1205,7 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         while child != ast.NONE && count < node.rhs {
             const child_type = resolveType(source, path, tokens, nodes, types, symbols, scope, child)
             if child_type == 0 { return 0 }
+            if node.tag == ast.Tag.tuple_type { classes.notLocal(source, path, tokens, types, symbols, classes.firstToken(tokens, nodes, child), child_type) }
             types_module.setExtra(types, extra_start + count, child_type)
             child = ast_store.Store.get(nodes, child).next
             count += 1
@@ -1851,12 +2001,17 @@ fn guardedPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *No
     var steps: usize = 0
     while at != ast.NONE && steps < 24 {
         const part = ast_store.Store.get(nodes, at)
-        if part.tag != ast.Tag.field_expression && part.tag != ast.Tag.index_expression { return -> (false, 0, 0) }
+        // (`@field(a, "f")` is `a.f`.)
+        const selected = part.tag == ast.Tag.builtin_call && builtins.lookup(source, tokens, part.mainToken) == builtins.Kind.field
+        if !selected && part.tag != ast.Tag.field_expression && part.tag != ast.Tag.index_expression { return -> (false, 0, 0) }
         if part.lhs == ast.NONE || ast_store.Store.get(nodes, part.lhs).tag == ast.Tag.named_type { return -> (false, 0, 0) }
         const base = expressionTyped(source, path, tokens, nodes, types, symbols, scope, part.lhs, return_type)
         if base.0 == 0 { return -> (false, 0, 0) }
-        if part.tag == ast.Tag.field_expression {
-            if unsafe_boundary.placeKind(types, path, base.0) != unsafe_boundary.PLACE_FREE { return -> (true, part.mainToken, base.0) }
+        if selected || part.tag == ast.Tag.field_expression {
+            const through = if selected { 0 } else { memberPointer(source, path, tokens, nodes, types, symbols, scope, part.lhs, return_type) }
+            const container = if through != 0 { types_module.get(types, through).*.lhs } else { base.0 }
+            if unsafe_boundary.placeKind(types, path, container) != unsafe_boundary.PLACE_FREE { return -> (true, part.mainToken, container) }
+            if through != 0 { return -> (false, 0, 0) }
         } else if types_module.get(types, base.0).*.kind != types_module.Kind.array {
             // (An element of a slice, or of what a pointer points to, is
             // elsewhere.)
@@ -2069,23 +2224,15 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             return -> (types_module.primitive(types, types_module.Kind.type_type), vector_type)
         }
         if builtin_kind == builtins.Kind.field && node.lhs != ast.NONE {
-            // (A name given as a constant that is a string literal is that
-            // literal, as the evaluator and the lowering take it.)
+            // (Of what a pointer points to in a generic function's body,
+            // where the field is named: memberPointer.)
+            var container_type = first_type
             const written_name = ast_store.Store.get(nodes, node.lhs).next
-            const literal_name = comptime_module.nameLiteral(source, tokens, nodes, symbols, scope, written_name)
-            const name_index = if literal_name != ast.NONE { literal_name } else { written_name }
-            if name_index == ast.NONE { return -> (0, 0) }
-            const name_node = ast_store.Store.get(nodes, name_index)
-            const name_token = lexer.tokenAt(tokens, name_node.mainToken)
-            if name_node.tag != ast.Tag.string_literal || name_token.length < 2 { return -> (0, 0) }
-            unsafe {
-                const quoted = tokenPointer(source, tokens, name_node.mainToken)
-                const name_pointer = @ptrFromInt([*]const u8, @intFromPtr(quoted) + 1)
-                const field_index = fieldIndex(types, first_type, name_pointer, name_token.length - 2)
-                if field_index == types_module.NONE { return -> (0, 0) }
-                classes.sealedUse(source, path, tokens, types, symbols, node.mainToken, first_type)
-                return -> (types_module.fieldAt(types, field_index).*.typeId, 0)
-            }
+            if types_module.isMemberPointer(types, first_type) && ownership_table.readsInstance() && comptime_module.nameLiteral(source, tokens, nodes, symbols, scope, written_name) != ast.NONE { container_type = types_module.get(types, first_type).*.lhs }
+            const selected = selectedField(source, tokens, nodes, types, symbols, scope, node, container_type)
+            if selected == types_module.NONE { return -> (0, 0) }
+            if types_module.get(types, container_type).*.kind == types_module.Kind.tuple { return -> (types_module.extraAt(types, selected), 0) }
+            return -> (memberOf(source, path, tokens, nodes, types, symbols, scope, ast_store.Store.get(nodes, written_name).mainToken, node.lhs, container_type, selected, return_type), 0)
         }
         if builtin_kind == builtins.Kind.intFromEnum {
             const enum_type = types_module.get(types, first_type)
@@ -2234,22 +2381,18 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
                 return -> (symbols_module.symbolAt(symbols, method.1).*.typeId, 0)
             }
         }
-        if base_type_value.*.kind == types_module.Kind.struct_type || base_type_value.*.kind == types_module.Kind.union_type {
+        // (`p.field` for `p.*.field`, which a generic function's body may
+        // write: memberPointer.)
+        if types_module.isMemberPointer(types, base_type) && ownership_table.readsInstance() {
+            if types_module.addressClass(types, base_type) == types_module.FLAG_SHARED { in_place = true }
+            base_type = base_type_value.*.lhs
+        }
+        const container_kind = types_module.get(types, base_type).*.kind
+        if container_kind == types_module.Kind.struct_type || container_kind == types_module.Kind.union_type {
             const field_index = fieldIndex(types, base_type, field_pointer, field_token.length)
             if field_index == types_module.NONE { return -> (0, 0) }
-            // (A member of a union that holds an address, a field of a
-            // type of table T3: sema/unsafe_boundary.mlx.)
-            unsafe_boundary.field(source, path, tokens, types, node.mainToken, base_type)
-            // (A sealed type's fields are its home's: read, stored or
-            // taken the address of.)
-            classes.sealedUse(source, path, tokens, types, symbols, node.mainToken, base_type)
-            const member_type = types_module.fieldAt(types, field_index).*.typeId
-            if in_place { return -> (types_module.placeOf(types, member_type), 0) }
-            // R6: an `@owned` address read through a path that is `const`
-            // is `const` there (immutable through an `@immutable` step).
-            if types_module.isOwnedWord(types, member_type) && !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) {
-                return -> (types_module.constView(types, member_type, throughImmutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)), 0)
-            }
+            const member_type = memberOf(source, path, tokens, nodes, types, symbols, scope, node.mainToken, node.lhs, base_type, field_index, return_type)
+            if in_place { return -> (types_module.placeOf(types, types_module.fieldAt(types, field_index).*.typeId), 0) }
             return -> (member_type, 0)
         }
         if base_type_value.*.kind == types_module.Kind.tuple && field_token.kind == lexer.Kind.integer {
@@ -2283,6 +2426,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         while child != ast.NONE && count < node.rhs {
             const value = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, child, return_type)
             if value.0 == 0 { return -> (0, 0) }
+            classes.notLocal(source, path, tokens, types, symbols, classes.firstToken(tokens, nodes, child), value.0)
             types_module.setExtra(types, extra_start + count, value.0)
             child = ast_store.Store.get(nodes, child).next
             count += 1
@@ -2293,6 +2437,7 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     if node.tag == ast.Tag.array_literal {
         const child_type = resolveType(source, path, tokens, nodes, types, symbols, scope, node.endToken)
         if child_type == 0 { return -> (0, 0) }
+        classes.notLocal(source, path, tokens, types, symbols, node.mainToken, child_type)
         // The length written (`[N]T{ ... }`; `[_]T{ ... }` writes none) is
         // any value known at compile time, as an array type's is, and the
         // literal has that many elements. (What is wrong with one is said
@@ -2645,6 +2790,14 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     if node.tag == ast.Tag.match_statement {
         const subject = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if subject.0 == 0 { return -> (0, 0) }
+        // (In an instance, of a `match` known at compile time the arm
+        // taken alone, as control_flow.mlx reads a statement's.)
+        const taken = if ownership_table.readsInstance() { knownArm(source, tokens, nodes, types, symbols, scope, node, subject.0) } else { ast.NONE }
+        if taken != ast.NONE {
+            ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.TAKEN_THEN)
+            ownership_table.noteFlag(@intFromPtr(nodes), taken, ownership_table.TAKEN_THEN)
+            return expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, ast_store.Store.get(nodes, taken).rhs, return_type)
+        }
         var arm_index = node.rhs
         var arm_count: usize = 0
         var result_type: TypeId = 0

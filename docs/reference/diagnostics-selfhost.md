@@ -512,6 +512,12 @@ made. This one needs types, so it is said when the body is typed
 tests/threads/e7004_class_cast.mlx:14:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
 ```
 
+`--raw-boundary=enforce` says MLX-E7004 of the other operations of the raw
+boundary as well (`spec/00-language/unsafe.xml`, `<RawBoundary>`); without
+it `--report=raw-boundary` lists them. A generic function's body is read
+for the instances the program makes, and a place in it is said once
+(`tests/threads/e7004_generic_body.mlx`).
+
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
 are not needed in the first place.
 
