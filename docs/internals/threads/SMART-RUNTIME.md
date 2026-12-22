@@ -1341,7 +1341,7 @@ is.
    a spawn is (2.5), and not covered. Whether step 3 is narrowed to the
    awaited job's own subtree or left out (the joiner parks, counted as
    blocked, and a spare runs the work) is the owner's decision
-   (G3-MODELS.md 6.3).
+   (G3-MODELS.md 6.4).
 4. **Else park** on the job's state word, with bit 31 set so that the
    finisher wakes it. The job runs on another thread; by induction over
    the join tree it ends. A worker that parks here **counts as blocked**
