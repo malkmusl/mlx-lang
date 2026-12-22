@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# std.sync's typed layer on the host (Smart Threads step 19, S2;
+# docs/internals/threads/SMART-INTERFACE.md 5.3 and 7,
+# spec/04-stdlib/sync.xml): the fixtures of tests/threads that use it,
+# built with the canonical compiler and run --runs times each (5 unless
+# said). tools/check_brix_sync.sh runs the same fixtures on brixOS.
+#
+#   - sync_mutex: 8 threads add to one counter under a Mutex(u64, 3),
+#     800,000 in all; the held count around a guard, a try on a held and
+#     on a free mutex, nested levels with a leaf last, `into`;
+#   - sync_lock_order: the lock-order trap and the wait-under-a-lock
+#     trap. With no argument what is allowed (13); with one, a mistake:
+#     std.crash's report names it ("failed: std.sync: ..."), has the
+#     frames of the lock that was refused, and the status is 1.
+#
+# Waiting for the join (listed, not skipped in silence; each needs a
+# step that is not merged yet):
+#
+#   - WAITING lines below, printed at the end of every run.
+#
+#   tools/check_std_sync.sh [--runs N] [compiler]
+set -euo pipefail
+
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+runs=5
+compiler=
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --runs) runs=$2; shift 2 ;;
+        *) compiler=$1; shift ;;
+    esac
+done
+compiler=${compiler:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
+
+fixtures="sync_mutex sync_lock_order"
+for fixture in $fixtures; do
+    "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
+done
+
+# run NAME STATUS [VARIABLE=VALUE...] PROGRAM ARGUMENT...: the program run
+# in an environment of these alone, its state directory in the work
+# directory; its output in $work/NAME.out.
+run() {
+    local name=$1 expected=$2
+    shift 2
+    local status=0
+    timeout 300 env -i PATH="$PATH" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" "$@" > "$work/$name.out" 2>&1 < /dev/null || status=$?
+    [[ $status -eq $expected ]] || fail "$name exited $status, not $expected" "$work/$name.out"
+}
+
+# How many lines of FILE match PATTERN (0 when none).
+count() { grep -c -e "$1" "$2" || true; }
+
+# trap NAME ARGUMENT TEXT FRAME: sync_lock_order with ARGUMENT ends with
+# status 1, one report whose first line is the failure TEXT, and FRAME
+# among its frames.
+trap_of() {
+    local name=$1 argument=$2 text=$3 frame=$4
+    run "$name" 1 "$work/sync_lock_order" "$argument"
+    [[ $(sed -n 1p "$work/$name.out") == "sync_lock_order: failed: std.sync: $text" ]] || fail "run $run_index: $argument: the report's first line is not the failure" "$work/$name.out"
+    [[ $(count "$frame" "$work/$name.out") -ge 1 ]] || fail "run $run_index: $argument: the report does not have the frame $frame" "$work/$name.out"
+}
+
+run_index=0
+while [[ $run_index -lt $runs ]]; do
+    run_index=$((run_index + 1))
+    run mutex 13 "$work/sync_mutex"
+
+    run order-allowed 13 "$work/sync_lock_order"
+    trap_of order order "a typed lock at level 3 taken while one at level 5 is held (a lock's level is above every held one)" '^  from tests/threads/sync_lock_order.mlx:[0-9]*:inverted+0x'
+    trap_of same same "a typed lock at level 5 taken while one at level 5 is held (a lock's level is above every held one)" ':Mutex(u32, 5).lock+0x'
+    trap_of leaf leaf "a typed lock at level 3 taken while one at level LEAF is held (a lock's level is above every held one)" ':Mutex(u32, 3).lock+0x'
+    run thread 1 "$work/sync_lock_order" thread
+    [[ $(sed -n 1p "$work/thread.out") =~ ^sync_lock_order:\ failed:\ std\.sync:\ a\ typed\ lock\ at\ level\ 3\ taken\ while\ one\ at\ level\ 5\ is\ held\ .*,\ on\ thread\ [1-9][0-9]*\ \"inverter\"$ ]] || fail "run $run_index: thread: the report's first line does not name the failure and the thread" "$work/thread.out"
+    [[ $(count '^  from tests/threads/sync_lock_order.mlx:[0-9]*:invertedThread+0x' "$work/thread.out") -eq 1 ]] || fail "run $run_index: thread: the thread's entry is not among the frames" "$work/thread.out"
+    trap_of join join "a wait for another thread while a typed lock is held (level 3)" ':join+0x'
+    trap_of once once "a typed lock at level 3 taken while one at level LEAF is held (a lock's level is above every held one)" ':onceSlow+0x'
+    trap_of try try "TryGuard.data() of a lock that is not held" ':TryGuard(u32, 3).data+0x'
+done
+echo "ok   Mutex, Guard and TryGuard: 8 threads, 800,000 additions under one mutex; held counts ($runs runs)"
+echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"
