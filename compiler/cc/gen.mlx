@@ -810,6 +810,11 @@ fn pushStruct(ty: usize) -> void {
     copyBytes(types.size(ty))
 }
 
+// The calls being made whose argument area aligned the stack pointer
+// (pushArguments): the words between it and the frame are not `depth`,
+// so nothing in their arguments may move the stack.
+var realigned: usize = 0
+
 // Where the next argument passed in memory ends (its offset from the
 // stack pointer at the call plus its size): the gap before it is left
 // for alignment.
@@ -844,11 +849,26 @@ fn pushArgumentsFrom(argument: usize, stackPass: bool) -> void {
     }
 }
 
+// The alignment of an argument of type `ty` passed in memory (System V
+// 3.2.3): its place in the argument area is at a multiple of it from the
+// area's start, which is itself aligned to the largest one of the call.
+// (A typedef's aligned attribute on a scalar does not count, as gcc has
+// it.)
+pub fn argumentAlignment(ty: usize) -> i64 {
+    if !isStructLike(ty) && !isLongDouble(ty) { return 8 }
+    const alignment = types.alignOf(ty)
+    return if alignment < 8 { 8 } else { alignment }
+}
+
 // Evaluates the arguments onto the stack: those passed in memory first
-// (they stay), then those passed in registers (popped into them); the
-// number of words left on the stack.
-fn pushArguments(n: usize) -> i64 {
+// (they stay), then those passed in registers (popped into them). The
+// number of words left on the stack, and the largest alignment of an
+// argument in memory. From 32 on the stack pointer is aligned for it
+// here, whatever it was: the caller's is in the word above the area
+// (genCall loads it back).
+fn pushArguments(n: usize) -> (i64, i64) {
     var memory: i64 = 0
+    var largest: i64 = 16
     var gp: i64 = 0
     var fp: i64 = 0
     const node = ast.node(n)
@@ -887,8 +907,8 @@ fn pushArguments(n: usize) -> i64 {
         if byStack {
             // In memory, in order, each at its alignment (a long double
             // and a 16-byte aligned struct at 16).
-            var alignment = types.alignOf(ty)
-            if alignment < 8 { alignment = 8 }
+            const alignment = argumentAlignment(ty)
+            if alignment > largest { largest = alignment }
             memory = types.alignTo(memory, alignment)
             ast.node(argument).*.stackOffset = memory
             memory += types.alignTo(types.size(ty), 8)
@@ -896,7 +916,18 @@ fn pushArguments(n: usize) -> i64 {
         argument = ast.node(argument).*.next
     }
     var stack = memory / 8
-    if (depth + stack) % 2 == 1 {
+    if largest > 16 {
+        realigned += 1
+        x86.move(x86.RAX, x86.RSP)
+        x86.subtractStack(8)
+        x86.immediate(4, x86.RSP, 0 - largest)
+        x86.store(x86.RSP, 0, x86.RAX, 8)
+        depth = types.alignTo(depth, 2)
+        const area = types.alignTo(memory, largest)
+        if area > memory { x86.subtractStack(area - memory) }
+        depth += (area - memory) / 8
+        stack = area / 8
+    } else if (depth + stack) % 2 == 1 {
         x86.subtractStack(8)
         depth += 1
         stack += 1
@@ -909,7 +940,7 @@ fn pushArguments(n: usize) -> i64 {
         if node.*.rhs != 0 { genExpression(node.*.rhs) } else { localAddress(x86.RAX, node.*.returnBuffer) }
         pushRax()
     }
-    return stack
+    return (stack, largest)
 }
 
 // Stores a struct returned in rax/rdx and xmm0/xmm1 into its buffer.
@@ -950,7 +981,9 @@ fn genCall(n: usize) -> void {
     const node = ast.node(n)
     const callee = node.*.lhs
     const direct = ast.kindOf(callee) == ast.VAR && types.kind(ast.typeOf(callee)) == types.FUNC
-    const stack = pushArguments(n)
+    const outside = depth
+    const pushed = pushArguments(n)
+    const stack = pushed.0
     if !direct {
         genExpression(callee)
         x86.move(x86.R10, x86.RAX)
@@ -1005,8 +1038,14 @@ fn genCall(n: usize) -> void {
         x86.moveImmediate(x86.RAX, @intCast(i64, fp))
         x86.callRegister(x86.R10)
     }
-    if stack > 0 { x86.addStack(stack * 8) }
-    depth -= stack
+    if pushed.1 > 16 {
+        x86.load(x86.RSP, x86.RSP, stack * 8, 8, false)
+        depth = outside
+        realigned -= 1
+    } else {
+        if stack > 0 { x86.addStack(stack * 8) }
+        depth -= stack
+    }
     // Narrow results come back with their upper bits unspecified.
     const rt = node.*.ty
     if types.kind(rt) == types.BOOL {
@@ -1032,7 +1071,7 @@ fn genCall(n: usize) -> void {
 // 16 bytes there. (Every struct was read from the overflow area, as if
 // its class were MEMORY: `va_arg(ap, struct { int a, b; })` after a call
 // that passed it in rsi read the caller's stack.)
-// In memory an argument aligned beyond 8 is at 16, as a long double is.
+// In memory an argument aligned beyond 8 is at its alignment.
 fn genVaArg(n: usize) -> void {
     genExpression(ast.node(n).*.lhs)
     x86.move(x86.RCX, x86.RAX)
@@ -1103,9 +1142,10 @@ fn genVaArg(n: usize) -> void {
     }
     x86.defineLabel(overflow)
     x86.load(x86.RAX, x86.RCX, 8, 8, false)
-    if types.alignOf(ty) > 8 {
-        x86.immediate(0, x86.RAX, 15)
-        x86.immediate(4, x86.RAX, -16)
+    const alignment = argumentAlignment(ty)
+    if alignment > 8 {
+        x86.immediate(0, x86.RAX, alignment - 1)
+        x86.immediate(4, x86.RAX, 0 - alignment)
     }
     x86.leaOffset(x86.RDX, x86.RAX, types.alignTo(types.size(ty), 8))
     x86.store(x86.RCX, 8, x86.RDX, 8)
@@ -1233,6 +1273,7 @@ fn genBitop(n: usize) -> void {
     const width = node.*.high
     genExpression(node.*.lhs)
     if op == builtins.ALLOCA {
+        if realigned > 0 { ast.errorAt(n, "not supported: __builtin_alloca in the arguments of a call with an argument aligned beyond 16") }
         genAlloca()
         return
     }
@@ -1896,6 +1937,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&depth), @sizeOf(@typeOf(depth)))
     base.keepState(@intFromPtr(&labelCounter), @sizeOf(@typeOf(labelCounter)))
     base.keepState(@intFromPtr(&lateFunctions), @sizeOf(@typeOf(lateFunctions)))
+    base.keepState(@intFromPtr(&realigned), @sizeOf(@typeOf(realigned)))
     base.keepState(@intFromPtr(&stackCursor), @sizeOf(@typeOf(stackCursor)))
 }
 // --- end of prefix snapshot state ---
