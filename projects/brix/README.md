@@ -782,7 +782,11 @@ copy is built before anything names it, so a snapshot may go inside its
 source: `snapshot -r / /users/root/before`. Restoring is a snapshot back.
 The tool calls brixOS's own system calls 1000 (SNAPSHOT) and 1001
 (REMOVE_SNAPSHOT), past Linux's numbers. (Hard links inside a tree become
-separate files in its snapshot.)
+separate files in its snapshot.) Each copy is its original's owner's with
+its mode, and a listener node is left out. REMOVE_SNAPSHOT takes out
+whatever tree it is given, so for anyone but root the directory must be
+one they may write and the whole tree theirs; a disk's snapshots are
+root's to make and to take out, and so is mounting a disk.
 
 ## The disks
 
