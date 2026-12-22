@@ -19,7 +19,9 @@
 # `moved` (a use of a value that is moved, or moved on one path only),
 # `loop` (a move inside a loop of a binding declared outside), `try` (a
 # `try` after a moved argument), `defer` (a move a `defer` forbids),
-# `bitcast` (`@bitCast` of a non-copyable type outside `unsafe`).
+# `bitcast` (`@bitCast` of a non-copyable type outside `unsafe`), `limit`
+# (a function with more non-copyable bindings, or deeper loops, than the
+# rules follow: what they do not follow there is not checked).
 #
 # A `deinit-move` is not a warning: an explicit `x.deinit()` on a whole
 # local is a move of `x` from this step on, so the automatic drop no
@@ -233,7 +235,7 @@ if [[ $except_only -eq 1 ]]; then
     exit 0
 fi
 
-rules="copy drop deinit assign moved loop try defer bitcast"
+rules="copy drop deinit assign moved loop try defer bitcast limit"
 echo "The ownership rules as warnings (MLX-W6002), by program ($total programs, $compiler):"
 echo
 awk -F'\t' -v rules="$rules" '

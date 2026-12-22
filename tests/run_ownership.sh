@@ -30,17 +30,32 @@
 #     that is no move of a whole local), e6002_unbound_result.mlx (a fresh
 #     value with a `deinit` that is not bound), e6002_assign_over_live.mlx
 #     (an assignment over a binding that still holds a value);
+#     e6002_deinit_not_own.mlx (a function that is only named `deinit`, and
+#     another type's `deinit`, drop no field of a value they are given);
+#     e6002_field_by_path.mlx (a type's own `deinit` drops a field once on
+#     each path: in every arm silent, after an arm that dropped it warned);
+#     e6002_deinit_twice_in_loop.mlx (an explicit `deinit` at two places of
+#     a loop: warned, none taken as a move, the program as it was);
 #   - the move states: e6001_move_in_loop.mlx, e6001_conditional_reinit.mlx,
 #     e6001_try_after_move.mlx and e6001_defer_uses_moved.mlx warned;
 #     e6001_move_in_and.mlx refused with MLX-E6001 (the order of the text
 #     had the binding moved there, which the compiler refused before), its
 #     message now the path's: "moved on one path only";
+#     e6001_after_loop_move.mlx and e6001_after_defer_move.mlx refused with
+#     MLX-E6001 the same way (a use after a loop, and after a `defer`,
+#     that moved the binding: the warned move is still a move for what
+#     follows it in the text);
+#   - the walk's limit: e6002_binding_limit.mlx (97 non-copyable bindings
+#     at once) warned where the first binding is not followed;
 #   - sema's "inside unsafe" bit: e6002_bitcast_outside_unsafe.mlx warned
 #     at each `@bitCast` of a non-copyable type outside `unsafe`, and not
 #     inside it;
-#   - move_branches_runtime.mlx and drop_once_runtime.mlx compile without
-#     a word and exit 13 at -O0 and -O2 (one `deinit` a value; an explicit
-#     `x.deinit()` is a move, and the automatic drop does not follow it);
+#   - move_branches_runtime.mlx, drop_once_runtime.mlx and
+#     move_first_met_runtime.mlx compile without a word and exit 13 at -O0
+#     and -O2 (one `deinit` a value; an explicit `x.deinit()` is a move,
+#     and the automatic drop does not follow it; a binding first met at
+#     its `@move` in a loop's body is met anew when the body is read a
+#     second time);
 #   - tests/219_autodrop_reinitialize_runtime.mlx and
 #     tests/399_generic_noncopy_autodrop_runtime.mlx print no diagnostic
 #     (the stray MLX-E6001 at a reinitialization is gone) and exit as
@@ -286,6 +301,30 @@ warned e6002_unbound_result \
 warned e6002_assign_over_live \
     27:13 '`o` still holds a value: call `o.deinit()` or move it first' \
     31:9 '`live` still holds a value: call `live.deinit()` or move it first'
+# A type's own `deinit` is the method its automatic drop runs, nothing
+# else that is named `deinit`.
+warned e6002_deinit_not_own 30:29 "$field" 35:20 "$field"
+# The fields it drops, for each path.
+warned e6002_field_by_path 56:22 'the field `inner` is dropped a second time in this `deinit`'
+# An explicit `deinit` at two places of a loop: no place is a move, and
+# the program runs as it did.
+warned e6002_deinit_twice_in_loop 22:43 '`o` is moved inside a loop: the next iteration would move it again'
+status=0
+output=$("$compiler" --quiet --report=ownership tests/threads/e6002_deinit_twice_in_loop.mlx 2>/dev/null) || status=$?
+if [[ $status -eq 0 && "$output" == "W6002 loop tests/threads/e6002_deinit_twice_in_loop.mlx:22:43 run" ]]; then
+    pass "e6002_deinit_twice_in_loop: the report lists the warning and no deinit-move"
+else
+    fail "e6002_deinit_twice_in_loop: the report (exit $status): $output"
+fi
+status=0
+"$work/e6002_deinit_twice_in_loop" || status=$?
+if [[ $status -eq 3 ]]; then
+    pass "e6002_deinit_twice_in_loop: its program exits 3, as before the rule"
+else
+    fail "e6002_deinit_twice_in_loop: its program exited $status, not 3"
+fi
+# The walk's limit is said, once a function.
+warned e6002_binding_limit 115:9 'this function holds more than 96 non-copyable bindings at once: the ownership rules do not follow `o96` and what is declared after it'
 
 # The move states.
 warned e6001_move_in_loop 21:15 '`o` is moved inside a loop: the next iteration would move it again'
@@ -308,6 +347,43 @@ if [[ $status -ne 0 \
 else
     fail "e6001_move_in_and: exit $status, output: $output"
 fi
+# refused NAME WARNINGS PLACE MESSAGE [PLACE MESSAGE ...]:
+# tests/threads/NAME.mlx is refused (exit status not 0) with exactly these
+# MLX-E6001 errors, each `PATH:PLACE: error: MLX-E6001: MESSAGE`, and
+# WARNINGS warnings beside them.
+refused() {
+    local name=$1 warnings=$2 file=tests/threads/$1.mlx output status=0 count errors
+    shift 2
+    count=$(($# / 2))
+    output=$("$compiler" --quiet "$file" -o "$work/$name" 2>&1) || status=$?
+    if [[ $status -eq 0 ]]; then
+        fail "$name: the compiler accepted it: $output"
+        return
+    fi
+    local good=1
+    while [[ $# -gt 0 ]]; do
+        if [[ "$output" != *"$file:$1: error: MLX-E6001: $2"* ]]; then
+            fail "$name: no '$1: error: MLX-E6001: $2' in: $output"
+            good=0
+        fi
+        shift 2
+    done
+    errors=$(awk '/: error: MLX-E6001: / { n++ } END { print n + 0 }' <<< "$output")
+    if [[ $errors -ne $count ]]; then
+        fail "$name: $errors MLX-E6001 errors, not $count: $output"
+        good=0
+    fi
+    if [[ $(warnings_in "$output") -ne $warnings ]]; then
+        fail "$name: $(warnings_in "$output") warnings, not $warnings: $output"
+        good=0
+    fi
+    if [[ $good -eq 1 ]]; then pass "$name: refused with $count MLX-E6001 errors, each with its place and message, beside $warnings warnings"; fi
+}
+# A move the rules warn of (inside a loop, in a `defer` body) is still a
+# move for what follows it in the text.
+once='`o` is moved on one path only'
+refused e6001_after_loop_move 4 28:12 "$once" 42:12 "$once" 49:12 "$once" 59:16 "$once"
+refused e6001_after_defer_move 4 26:12 'use of moved value' 33:16 'use of moved value' 39:16 'use of moved value'
 status=0
 output=$("$compiler" --quiet tests/03_move.mlx -o "$work/move" 2>&1) || status=$?
 if [[ $status -ne 0 && "$output" == *'tests/03_move.mlx:5:13: error: MLX-E6001: use of moved value'* ]]; then
@@ -341,6 +417,7 @@ silent() {
 for level in -O0 -O2; do
     silent move_branches_runtime tests/threads/move_branches_runtime.mlx 13 "$level"
     silent drop_once_runtime tests/threads/drop_once_runtime.mlx 13 "$level"
+    silent move_first_met_runtime tests/threads/move_first_met_runtime.mlx 13 "$level"
 done
 silent 219_autodrop_reinitialize_runtime tests/219_autodrop_reinitialize_runtime.mlx 2
 silent 399_generic_noncopy_autodrop_runtime tests/399_generic_noncopy_autodrop_runtime.mlx 13

@@ -1521,7 +1521,10 @@ stores_integers_at_their_size() {
 # `--report=ownership` lists a warning with its function; and
 # tests/threads/drop_once_runtime.mlx exits 13 (an explicit `x.deinit()`
 # is a move of `x`: older compilers ran the automatic drop after it, a
-# second `deinit` of the one value, and said nothing of the copies).
+# second `deinit` of the one value, and said nothing of the copies), and
+# tests/threads/move_first_met_runtime.mlx is compiled and exits 13 (the
+# first compiler with the rules refused a `@move` of a binding first met
+# in a loop's body that it read twice).
 warns_of_ownership() {
     local probe output="" report="" status=0
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1529,11 +1532,16 @@ warns_of_ownership() {
         && [[ "$output" == *"warning_channel.mlx:21:18: warning: MLX-W6002: "* && "$output" == *"warnings: 2 (W6002: 2)" ]] \
         && report=$("$1" --quiet --report=ownership tests/threads/warning_channel.mlx 2> /dev/null) \
         && [[ "$report" == *"W6002 copy tests/threads/warning_channel.mlx:21:18 twice"* ]] \
-        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1; then
+        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1 \
+        && "$1" --quiet tests/threads/move_first_met_runtime.mlx -o "$probe/met" > /dev/null 2>&1; then
         "$probe/warned" > /dev/null 2>&1 || status=$?
         if [[ $status -eq 13 ]]; then
             status=0
             "$probe/dropped" > /dev/null 2>&1 || status=$?
+        fi
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/met" > /dev/null 2>&1 || status=$?
         fi
     else
         status=1
@@ -1547,8 +1555,12 @@ warns_of_ownership() {
 # declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
 # R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
 # names the calls of an `unsafe fn` outside unsafe in
-# tests/threads/e7004_unsafe_fn_call.mlx. Earlier compilers refused
-# `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew no such report.
+# tests/threads/e7004_unsafe_fn_call.mlx, and `--report=raw-wrappers`
+# reads std/src/turns.mlx, which is no program, names its `fillWord` as
+# a function of table T2 and ends with its counts
+# (tests/run_raw_boundary.sh reads both reports). Earlier compilers
+# refused `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew neither
+# report; the first with the audit wanted a `main` for it.
 keeps_the_raw_boundary() {
     local probe status=0 ok=0 report
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
@@ -1561,6 +1573,11 @@ keeps_the_raw_boundary() {
     if [[ $ok -eq 0 ]]; then
         report=$("$1" --quiet --report=raw-boundary tests/threads/e7004_unsafe_fn_call.mlx 2> /dev/null) || ok=1
         grep -q '^E7004 unsafe-fn-call tests/threads/e7004_unsafe_fn_call.mlx:' <<< "$report" || ok=1
+    fi
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-wrappers std/src/turns.mlx 2> /dev/null) || ok=1
+        [[ "$(tail -1 <<< "$report")" == "raw wrappers: "* ]] || ok=1
+        grep -q ':fillWord parameter 1 -> .* (table T2)$' <<< "$report" || ok=1
     fi
     rm -rf -- "$probe"
     return $ok
@@ -1659,8 +1676,8 @@ probes=(
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
-    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move"
-    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, and --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce)"
+    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce) and --report=raw-wrappers"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

@@ -465,7 +465,10 @@ move states, `@bitCast` of a non-copyable type outside `unsafe`;
 types that exist, until the tree's sources are free of them: then each
 becomes `MLX-E6002`, or `MLX-E6001` for the move states. The rules of
 `--report=ownership` are `copy`, `drop`, `deinit`, `assign`, `moved`,
-`loop`, `try`, `defer` and `bitcast`; a line `deinit-move PLACE
+`loop`, `try`, `defer`, `bitcast` and `limit` (a function with more than
+96 non-copyable bindings at once, or loops nested deeper than 32: the
+rules say where they stop following, `tests/threads/e6002_binding_limit.mlx`);
+a line `deinit-move PLACE
 FUNCTION` is no warning but an explicit `x.deinit()` on a whole local,
 which is a move of `x` from now on (the automatic drop no longer follows
 it, so the program's code changes there). `tools/check_copies.sh` counts
@@ -482,7 +485,12 @@ tests/threads/e6001_move_in_and.mlx:22:18: error: MLX-E6001: `o` is moved on one
 tests/threads/e6001_move_in_and.mlx:21:19: note: value moved here
 ```
 
-and a reinitialization of a moved binding no longer prints a stray
+A move the rules only warn of is still a move for what follows it in the
+text: a use after a loop that moved the binding ("moved on one path
+only"), and after a `defer` whose body moved it ("use of moved value"),
+is `MLX-E6001` beside the warning at the move
+(`tests/threads/e6001_after_loop_move.mlx`, `e6001_after_defer_move.mlx`).
+A reinitialization of a moved binding no longer prints a stray
 `MLX-E6001` (`tests/219_autodrop_reinitialize_runtime.mlx`).
 
 ## `MLX-E9001` (`UnsupportedInstructionLowering`): `@arenaSwitch` on aarch64

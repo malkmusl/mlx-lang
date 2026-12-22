@@ -406,10 +406,15 @@ For a type with an automatic drop (a non-copyable type that declares
   change what a program does; `mlx4 --report=ownership` lists each such
   call as `deinit-move`.) Besides that `deinit` is called explicitly
   only on a field of `self` in the type's own `deinit` (the section
-  above) and inside `unsafe`. Through a pointer, on a field outside its
-  owner's `deinit`, on an element, on a module's variable, as
-  `Owner.deinit(&o)`, in a `defer`, or in a loop on a binding declared
-  outside it, the owner still holds the value and `deinit` runs again.
+  above; once on each path, so each arm of an `if` or a `match` may
+  drop it) and inside `unsafe`, where `x.deinit()` is an ordinary call.
+  The type's own `deinit` is the method the automatic drop runs: a
+  function that is only named `deinit`, or another type's `deinit`,
+  drops no field of a value it is given. Through a pointer, on a field
+  outside its owner's `deinit`, on an element, on a module's variable,
+  as `Owner.deinit(&o)`, in a `defer`, or in a loop on a binding
+  declared outside it, the owner still holds the value and `deinit`
+  runs again.
 - **Assignment needs an empty target.** `o = value` over a binding that
   still holds a value would lose it without a drop: "`o` still holds a
   value: call `o.deinit()` or move it first". The compiler inserts no
@@ -418,11 +423,15 @@ For a type with an automatic drop (a non-copyable type that declares
   literal: when the `try` returns, the value moved before it is neither
   passed nor dropped.
 - **A `defer` sees the same states**: its body moves nothing declared
-  outside it, and what it uses is not moved after it.
+  outside it, and what it uses is not moved after it. (A binding a
+  `defer` body does move is moved for everything after that `defer`: a
+  use there is `MLX-E6001`, as it was.)
 
 (`tests/threads/e6002_unbound_result.mlx`, `e6002_explicit_deinit.mlx`,
-`e6002_assign_over_live.mlx`, `e6001_try_after_move.mlx`,
-`e6001_defer_uses_moved.mlx`; `drop_once_runtime.mlx` runs what the
+`e6002_deinit_not_own.mlx`, `e6002_field_by_path.mlx`,
+`e6002_deinit_twice_in_loop.mlx`, `e6002_assign_over_live.mlx`,
+`e6001_try_after_move.mlx`, `e6001_defer_uses_moved.mlx`,
+`e6001_after_defer_move.mlx`; `drop_once_runtime.mlx` runs what the
 rule accepts, one `deinit` a value)
 
 ### A move state per path
@@ -444,11 +453,14 @@ while more() { consume(@move(o)) }      // `o` is moved inside a loop:
 
 The right operand of `&&` and `||` is a path of its own. A move in a
 loop is fine when every path from it leaves the loop (`break`,
-`return`) or gives the binding a value again before the next iteration.
-A module's variable keeps the order of the text.
+`return`) or gives the binding a value again before the next iteration;
+after a loop that moved it the binding is moved on one path only, and a
+use there is an error. A module's variable keeps the order of the text.
 
-(`tests/threads/move_branches_runtime.mlx`, `e6001_move_in_loop.mlx`,
-`e6001_conditional_reinit.mlx`, `e6001_move_in_and.mlx`)
+(`tests/threads/move_branches_runtime.mlx`,
+`move_first_met_runtime.mlx`, `e6001_move_in_loop.mlx`,
+`e6001_after_loop_move.mlx`, `e6001_conditional_reinit.mlx`,
+`e6001_move_in_and.mlx`)
 
 `@bitCast` from or to a non-copyable type makes a second owner of a
 value or takes one apart, and belongs in `unsafe`
@@ -457,4 +469,7 @@ value or takes one apart, and belongs in `unsafe`
 What the rules do not read yet: the body of a generic function (the
 methods of a generic type are read for each instance), and arrays,
 optionals and error unions of non-copyable types, which the type store
-still calls copyable.
+still calls copyable. They follow 96 non-copyable bindings of a function
+at once and loops nested 32 deep; a function beyond that is told so
+(`MLX-W6002` at the first binding that is not followed,
+`tests/threads/e6002_binding_limit.mlx`) and is split.
