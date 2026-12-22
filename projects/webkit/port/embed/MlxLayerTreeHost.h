@@ -46,6 +46,7 @@
 #include "PlatformWheelEvent.h"
 #include <atomic>
 #include <memory>
+#include <optional>
 #include <wtf/Function.h>
 #include <wtf/HashMap.h>
 #include <wtf/HashSet.h>
@@ -53,6 +54,7 @@
 #include <wtf/MonotonicTime.h>
 #include <wtf/OptionSet.h>
 #include <wtf/RefPtr.h>
+#include <wtf/Seconds.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/Vector.h>
 #include <wtf/WeakPtr.h>
@@ -157,11 +159,31 @@ public:
     void handleWheelEvent(LocalFrame&, const PlatformWheelEvent&);
 
     // Counts: the layers' contents recorded on the main thread (paints),
-    // frames composed, and frames a second over the last second (on the
-    // compositor thread).
+    // frames composed, and what the frames of the last second were (the
+    // second up to the last frame's end).
     unsigned paints() const { return m_paints.load(); }
     unsigned frames() const { return m_frames.load(); }
-    double framesPerSecond() const;
+    struct LastSecond {
+        unsigned frames { 0 };
+        // Frames a second, when each of them was wanted by the time the
+        // one before was done (or on the next ticks): how fast frames are
+        // made. Without a value nothing changed between two of them (a
+        // blinking caret: two a second), and their number says nothing of
+        // the speed.
+        std::optional<double> rate;
+        // The largest of its frames: the layers' changes taken (flush),
+        // the update's wait for its tiles' painting on the workers
+        // (tiles), the wait for the frame's pixels (wait), the painting.
+        Seconds flush;
+        Seconds tiles;
+        Seconds wait;
+        Seconds paint;
+        // What was painted, in the frame that painted most: the bounds of
+        // its damage and the pixels in it.
+        IntSize damage;
+        uint64_t pixels { 0 };
+    };
+    LastSecond lastSecond() const;
     void didPaintLayer() { ++m_paints; }
     // On the GPU, with counting asked for (setCountsTextures): the GL
     // textures in the compositors' share group (BitmapTexturePool's,
@@ -199,6 +221,25 @@ private:
     // DisplayRefreshMonitorFactory
     RefPtr<DisplayRefreshMonitor> createDisplayRefreshMonitor(PlatformDisplayID) final;
 
+    // A frame made, for lastSecond().
+    struct FrameRecord {
+        MonotonicTime asked;
+        MonotonicTime ended;
+        // (The end of the frame before it, and whether it followed that
+        // one: countFrame.)
+        MonotonicTime before;
+        bool followed { false };
+        Seconds flush;
+        Seconds tiles;
+        Seconds wait;
+        Seconds paint;
+        IntSize damage;
+        uint64_t pixels { 0 };
+
+        // DAMAGE of a frame of SIZE (none: the whole of it).
+        void painted(const IntSize& size, const std::optional<Damage>&);
+    };
+
     void updateRootChildren();
     bool flushScene();
     void flushPendingState();
@@ -207,7 +248,7 @@ private:
     void requestCompositionForRenderingUpdate();
     void scheduleFrameLocked() WTF_REQUIRES_LOCK(m_stateLock);
     void renderFrame();
-    void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed);
+    void renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord&);
     void takeReads(bool wait);
     void scheduleReadPoll();
     bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
@@ -219,7 +260,9 @@ private:
     bool paintFrameOnGPU(const IntSize&, std::optional<Damage>& frameDamage, bool targetValid, bool& running);
     void darkenSolidColors();
     void didCompositeRenderingUpdate();
-    void countFrame();
+    void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
+    void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
+    void countFrame(FrameRecord&&);
     RefPtr<ScrollingTree> mainThreadScrollingTree();
 
     WeakPtr<Page> m_page;
@@ -260,15 +303,23 @@ private:
     bool m_scheduledWhileWaitingForRenderer { false };
     bool m_isUpdatingRendering { false };
     bool m_pendingResize { false };
+    // (When the update that runs was wanted: when it began, or when it was
+    // due while the compositor still showed the one before.)
+    MonotonicTime m_updateWanted;
 
     // The compositor (ThreadedCompositor's state).
     RefPtr<WorkQueue> m_compositorQueue;
     std::unique_ptr<MlxDisplayLinkObserver> m_displayLinkObserver;
     mutable Lock m_stateLock;
     OptionSet<CompositionReason> m_reasons WTF_GUARDED_BY_LOCK(m_stateLock);
+    // (When the first of the reasons came.)
+    MonotonicTime m_asked WTF_GUARDED_BY_LOCK(m_stateLock);
     bool m_frameScheduled WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     bool m_frameInProgress WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     bool m_waitingForTiles WTF_GUARDED_BY_LOCK(m_stateLock) { false };
+    // (Since when, and how long the update to be shown next waited.)
+    MonotonicTime m_waitingForTilesSince WTF_GUARDED_BY_LOCK(m_stateLock);
+    Seconds m_waitedForTiles WTF_GUARDED_BY_LOCK(m_stateLock);
     bool m_notifyRenderingUpdate WTF_GUARDED_BY_LOCK(m_stateLock) { false };
     RefPtr<ScrollingTree> m_scrollingTree WTF_GUARDED_BY_LOCK(m_stateLock);
     Function<void()> m_frameReady;
@@ -304,8 +355,9 @@ private:
     std::atomic<bool> m_countsTextures { false };
     std::atomic<unsigned> m_textures { 0 };
     MonotonicTime m_texturesCounted;
-    Lock m_fpsLock;
-    Vector<MonotonicTime> m_frameTimes WTF_GUARDED_BY_LOCK(m_fpsLock);
+    // The frames of the last second.
+    mutable Lock m_recordsLock;
+    Vector<FrameRecord> m_records WTF_GUARDED_BY_LOCK(m_recordsLock);
 };
 
 } // namespace WebCore

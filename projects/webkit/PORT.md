@@ -1016,16 +1016,27 @@ paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
-the paint), `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+the paint, the wait for the update's tiles) and its damage's bounds,
+`MLX_TRACE_LAYER_PAINTS` each recording of a layer.
 
 Voyager presents frames as they come: the compositor wakes the window's
 loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),
 and the window copies the frame and commits it. `VOYAGER_TRACE=1` prints
-`voyager: compositor paints N frames M fps F`: N the layers' recordings
-on the main thread, M the frames composited, F the compositor's frames in
-the last second; tools/check_voyager.sh scrolls a long page (frames
-composited, no recording) and runs a CSS animation (no recording, the
-compositor at the display's rate, `requestAnimationFrame` at it too).
+`voyager: compositor paints N frames M slowest paint A wait B flush C
+tiles D ms damage WxH P pixels fps F`: N the layers' recordings on the
+main thread, M the frames composited (on the GPU ` textures T` follows);
+then, of the frames of the last second, the largest times (the painting;
+the wait for the frame's pixels; the layers' changes taken; the update's
+wait for its tiles) and the damage of the one that painted most, its
+bounds and pixels; F the frames a second. F is a rate only when each
+frame was wanted by the time the one before was done, or on the display's
+next ticks. Otherwise nothing changed in between, and the line ends `idle
+between, in the last second K` with their number: a blinking caret makes
+two frames of 0.2 ms, which says nothing of the speed
+(`MlxLayerTreeHost::lastSecond`). tools/check_voyager.sh scrolls a long
+page (frames composited, no recording) and runs a CSS animation (no
+recording, the compositor at the display's rate, `requestAnimationFrame`
+at it too).
 
 webcore-dump composites too, synchronously (`--no-compositing`: the view
 painted whole, as before M8): `--png` is the composited frame, `--layers`
