@@ -1,0 +1,43 @@
+G2's runnable approximations: ownership without classes, on this tree's
+mlx4 (worktree gates-g2, base 988ffb08b). `./run.sh FILE.mlx [-O0|-O2]`
+builds into the scratch directory under nice -n 15 and runs each program
+under a 60-second bound (each ran in well under a second). Results, at
+-O0 and at -O2 alike:
+
+k1_paramalias.mlx         exits 3   K1 still holds as merged: a by-value aggregate
+                                    parameter follows a write to the global and to the
+                                    slice it came from. K1's copy is still needed.
+k1_constcopy.mlx          exits 0   `const local = cfg` is a real copy at -O0 and -O2:
+                                    K1's way back holds today (a fixture keeps it).
+const_atomic_fold.mlx     exits 1   a `const` local written by an atomic through `&c`
+                                    is not folded today: the shape K5's "declare it
+                                    `const`" needs works; L3 needs a fixture so that
+                                    it stays so for @shared places (finding F9).
+byvalue_owner_return.mlx  exits 173 finding F1: the by-value owner is dropped at the
+                                    callee's return, before the caller reads the
+                                    address the callee returned.
+byvalue_guard_return.mlx  exits 13  finding F1, the lock form: the caller writes
+                                    through the guard's data with the lock released.
+row5_lexical_extent.mlx   exits 173 finding F2 as a sequence: the owner is dropped
+                                    inside the scope after the block that declared the
+                                    captured view, before the "task" reads it.
+
+Added by the check of the preparation (the same script, the same bound;
+each run finished in well under a second; -O0 and -O2 alike):
+
+for_operand_mutated.mlx   exits 173 finding G1: the view a `for` takes in its head
+                                    is held by no binding; the body changes the owner
+                                    and the next iteration reads the old block.
+index_borrow_then_mutable exits 173 finding G2: a view and a mutable use of its owner
+                                    in one index expression (not an argument list).
+k1_other_aggregates.mlx   exits 2   finding G3: a by-value tuple parameter is the
+                                    caller's storage, as a struct is; an optional is
+                                    copied (bit 1 clear). K1 names structs and arrays.
+const_from_global.mlx     exits 0   row 7's premise holds today: `const a = global`,
+                                    `= arr[1]` and `= p.*` are copies, not names of
+                                    the source's storage.
+generic_double_move.mlx   exits 2   finding G4: a second `@move` of a by-value
+                                    parameter inside a generic function is accepted
+                                    and the value is dropped twice.
+generic_double_move_plain refused   the same in a function that is not generic:
+                                    MLX-E6001 "value moved here" (build fails, rc 7).

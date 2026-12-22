@@ -466,7 +466,9 @@ run is addressable after it.
 
 **The guarantee, as claimed for the first version.** In safe code,
 outside the trusted base (§2.5), there is no data race and no access to
-another thread's frame or arena, **provided no thread uses one of the
+another thread's frame or arena other than a read through a capture
+into an extent that joins the reader, or the one item a `parallel_*`
+run is given (the first case above; G2's F11), **provided no thread uses one of the
 six memory-safety holes of single-threaded Mlx named in O2**. Each of
 those is a bug in a single-threaded program too; the thread rules add
 no new one, and `mlx-codemap threads` lists, per thread entry, where (b)
@@ -527,7 +529,12 @@ bounds it.
   v[0] = 1` with a `std.ArrayList`. With one process heap the freed
   block can be another thread's a moment later. Owners close this where
   they are used: a sealed owner frees only in its `deinit`, which runs
-  once (I1), and a view of it used after a change is E6008. Applying
+  once (I1), and a view of it used after a change is E6008. *(G2's
+  check, G1 and G2: as written only a view held by a borrow binding;
+  a view a `for` head or a payload capture holds, or one used in the
+  same expression as a change, is not refused; and G4: a `deinit` runs
+  twice in a generic function's body today. The sentence holds once
+  those are fixed, as G2-REVIEW.md proposes.)* Applying
   the rules to raw allocator calls and to today's containers would
   change which existing programs compile (739 `.items()` calls alone),
   so it is not done. Mitigation in debug runs (`MLX_THREAD_CHECK=1`):
@@ -1780,7 +1787,12 @@ outside `unsafe` (§2.1; the critic's `p_constcapture` wrote the table
 through a union of `*const T` and `*T`, which is now E7004). Row 4's is
 reached only through atomics or guards (I5); row 5's referent is
 immutable or shared while its anchors stand still, which R4 (d)
-enforces for the extent.
+enforces for the extent. *(G2's preparation, F2: as written R4 (d)
+holds the anchors only while the borrow binding is in scope lexically,
+and r5 covers captures by reference only; a view declared in an inner
+block of the scope body leaves its anchor free before the extent ends.
+The sentence holds once a capture by value of a borrow is a borrow of
+its anchors until the extent ends, as G2-REVIEW.md proposes.)*
 
 ### 5.6 Lowering: a function plus a context record
 
