@@ -73,6 +73,12 @@ for model in $models; do
         variant work no_look_sets LOOK_SETS
         variant work no_blocker_test BLOCKER_TEST
         variant work no_retire_other RETIRE_OTHER
+        # the check of the follow-up: scenario C (the other group's worker
+        # running at the blocker's test) hangs with RETIRE_OTHER alone; the
+        # owner's other choice, a retirement that tests every group, alone
+        variant work no_park_tests PARK_TESTS
+        sed -e "s/^const RETIRE_OTHER: bool = true/const RETIRE_OTHER: bool = false/" -e "s/^const PARK_TESTS: bool = true/const PARK_TESTS: bool = false/" -e "s/^const RETIRE_TESTS: bool = false/const RETIRE_TESTS: bool = true/" work.mlx > work_retire_tests.mlx
+        variant work_retire_tests all_on
         ;;
     help)
         # section 6: the join's step 3. As written it exits 2 in scenario B
