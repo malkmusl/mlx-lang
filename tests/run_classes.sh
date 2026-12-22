@@ -32,9 +32,9 @@
 #     e7013_sealed_literal, e7013_sealed_undefined, e7013_sealed_method
 #     (homes: tests/threads/support/sealed/vault.mlx and the directory
 #     vault/ beside it), e7013_many_pointer_index (K9),
-#     e7013_shared_allocator_literal (K11), e6002_class_qualified and
-#     e6002_class_qualified_rules (step 14's rules as errors for
-#     class-qualified types), e6008_module_value (a module-level value of
+#     e7013_shared_allocator_literal (K11), e6002_class_qualified,
+#     e6002_class_qualified_rules and e6002_field_builtin_class (step 14's
+#     rules as errors for class-qualified types), e6008_module_value (a module-level value of
 #     one stays where it is), e7004_class_cast and e7004_class_cast_generic
 #     (`@bitCast` and `@alignCast` from or to one outside `unsafe`), and
 #     global_init_refused (what a module-level initializer through `init`
@@ -190,7 +190,7 @@ for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member
     e7011_guard_in_field e7011_literal_element e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
     e7013_shared_allocator_literal e7013_sealed_generic e7007_shared_generic e7010_generic e6002_class_qualified \
-    e6002_class_qualified_rules e6008_module_value e7004_class_cast e7004_class_cast_generic global_init_refused; do
+    e6002_class_qualified_rules e6002_field_builtin_class e6008_module_value e7004_class_cast e7004_class_cast_generic global_init_refused; do
     refused "$name"
 done
 warns w7005_atomic_through_const
