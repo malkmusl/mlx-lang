@@ -42,6 +42,9 @@
 //     absent PATH                     a module's platform variant it did
 //                                     not find (the entry is not taken
 //                                     once it is there)
+//     warnings                        only when the step's build warned:
+//     PATH:8:5: warning: MLX-W...     the compiler's warning lines, to the
+//     warnings: 1 (W6002: 1)          end of the entry (jobs.warningLines)
 //
 // with each path in the checkout relative to the checkout's root (the
 // compiler names its own headers by absolute paths), so that every
@@ -52,6 +55,11 @@
 // another file system), and the step's manifest is written as if it had
 // been built. A key keeps an entry for each set of inputs it was built
 // from, so going back to a branch, or bisecting, finds its files again.
+// A step taken from the cache says what its build said: the entry's
+// warnings become the step's log, and the build shows them as it does
+// after the job (an entry with warnings is an Mlx step's, whose key has
+// the compiler's contents: a build runner from before the warnings never
+// meets one).
 //
 // Concurrent builds share it: a file goes in under a name of its own in
 // tmp/ and is then linked or renamed to its place, so no build sees one
@@ -368,12 +376,18 @@ fn tryEntry(b: *graph.Builder, item: *graph.Node, path: []const u8, key: []const
     var peak: usize = 0
     var keyed = false
     var matches = true
-    while at <= length && matches {
+    // (Where the entry's own lines end, and its warnings begin.)
+    var entryLength = length
+    var warningsStart = length
+    while at <= length && matches && warningsStart == length {
         if at == length || bytes[at] == 10 {
             const end = at
             bytes[at] = 0
             if lines == 0 {
                 matches = std.text.same(bytes[lineStart..end], ENTRY_LINE)
+            } else if std.text.same(bytes[lineStart..end], "warnings") && end < length {
+                entryLength = lineStart
+                warningsStart = end + 1
             } else if cache.startsAt(bytes, lineStart, end, "key ") {
                 keyed = std.text.same(bytes[lineStart + 4..end], key)
                 matches = keyed
@@ -414,7 +428,18 @@ fn tryEntry(b: *graph.Builder, item: *graph.Node, path: []const u8, key: []const
         return false
     }
     if peak > 0 { item.*.peak = peak }
-    if !writeManifest(b, item, length, took) { return false }
+    if !writeManifest(b, item, entryLength, length, took) { return false }
+    // The step's log is what its build said: its warnings, or nothing (the
+    // log of an earlier build of the step is not this file's).
+    if graph.compiled(item) {
+        if warningsStart < length {
+            var text: [*]const u8 = undefined
+            unsafe { text = @ptrFromInt([*]const u8, @intFromPtr(bytes) + warningsStart) }
+            _ = std.fs.writeFile(graph.cPath(b, jobs.logPath(b, item)), text, length - warningsStart, 420)
+        } else {
+            _ = std.fs.delete(graph.cPath(b, jobs.logPath(b, item)))
+        }
+    }
     // (Its time says it was used.)
     _ = std.fs.updateTimes(graph.cPath(b, path))
     item.*.took = took
@@ -449,10 +474,12 @@ fn place(b: *graph.Builder, item: *graph.Node, objectPath: []const u8, object: O
 }
 
 // ITEM's manifest from the entry in the file buffer (LENGTH bytes, its
-// lines ended by NULs now): its inputs with their sizes and times now.
-fn writeManifest(b: *graph.Builder, item: *graph.Node, length: usize, took: usize) -> bool {
+// lines ended by NULs now; the file's WHOLE bytes, its warnings behind
+// the entry's lines, stay as they are): its inputs with their sizes and
+// times now.
+fn writeManifest(b: *graph.Builder, item: *graph.Node, length: usize, whole: usize, took: usize) -> bool {
     const bytes = graph.fileBytes(b)
-    var writer: cache.Writer = unsafe { cache.Writer.{ .bytes = @ptrFromInt([*]u8, @intFromPtr(bytes) + length + 1), .length = 0, .capacity = graph.FILE_BYTES - length - 1 } }
+    var writer: cache.Writer = unsafe { cache.Writer.{ .bytes = @ptrFromInt([*]u8, @intFromPtr(bytes) + whole + 1), .length = 0, .capacity = graph.FILE_BYTES - whole - 1 } }
     cache.put(&writer, cache.VERSION_LINE)
     cache.put(&writer, "\nkey ")
     cache.putHex(&writer, cache.manifestKey(b, item))
@@ -581,6 +608,7 @@ fn writeEntry(b: *graph.Builder, item: *graph.Node, object: []const u8) -> void 
     // Named by its inputs: the same inputs give the same entry.
     var name = cache.hashBytes(cache.FNV_OFFSET, key)
     name = cache.hashBytes(name, writer.bytes[inputsStart..writer.length])
+    if !appendWarnings(b, item, &writer) { return }
     const directory = entryDirectory(b, key)
     if !std.fs.makeDirectories(directory, 493) { return }
     const incoming = temporary(b)
@@ -592,6 +620,41 @@ fn writeEntry(b: *graph.Builder, item: *graph.Node, object: []const u8) -> void 
     if !std.fs.rename(graph.cPath(b, incoming), graph.cPath(b, target)) {
         _ = std.fs.delete(graph.cPath(b, incoming))
     }
+}
+
+// The warnings of ITEM's job, from its log, behind the entry in WRITER
+// (nothing when the job said none). False when the log cannot be read
+// whole: the entry is then not written, so that no build takes the step
+// from the cache without what its job said.
+fn appendWarnings(b: *graph.Builder, item: *graph.Node, writer: *cache.Writer) -> bool {
+    if !graph.compiled(item) { return true }
+    const marker: []const u8 = "warnings\n"
+    const start = writer.*.length + marker.length
+    if start + 1 >= writer.*.capacity { return false }
+    const room = writer.*.capacity - start - 1
+    const log = std.fs.open(graph.cPath(b, jobs.logPath(b, item)), std.fs.READ_ONLY, 0)
+    // (No log: the job said nothing.)
+    if !std.fs.isValid(log) { return true }
+    // The log, read behind where the marker would be, then its warning
+    // lines moved to the front of that.
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrFromInt([*]u8, @intFromPtr(writer.*.bytes) + start) }
+    var total: usize = 0
+    var whole = true
+    while total < room {
+        var got: isize = 0
+        unsafe { got = std.fs.read(log, @ptrFromInt([*]u8, @intFromPtr(text) + total), room - total) }
+        if got < 0 { whole = false }
+        if got <= 0 { break }
+        total += @bitCast(usize, got)
+    }
+    _ = std.fs.close(log)
+    if !whole || total >= room { return false }
+    const kept = jobs.warningLines(text, total)
+    if kept == 0 { return true }
+    cache.put(writer, marker)
+    writer.*.length += kept
+    return true
 }
 
 // ---------------------------------------------------------------------------
