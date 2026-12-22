@@ -219,6 +219,19 @@ EOF_S
     (cd "$work" && gcc -c below.s) || fail "gcc does not assemble the below test"
     linked below " 84" below.o
     echo "ok   symbol - k below the data area's start, from code and from data"
+
+    # Extended section numbering (65280 sections or more: e_shnum 0,
+    # e_shstrndx SHN_XINDEX, a symbol's section in .symtab_shndx), as
+    # -ffunction-sections makes of a large C++ unit.
+    {
+        for ((section = 0; section < 65300; section++)); do echo ".section .t$section,\"ax\""; done
+        printf '        .section .tlast,"ax"\n        .globl helper\n        .type helper, @function\nhelper: movl $7, %%eax\n        ret\n'
+    } > "$work/many.s"
+    printf 'int helper(void);\nint main(void) { return helper(); }\n' > "$work/many_main.c"
+    (cd "$work" && gcc -c many.s && gcc -c -fPIE many_main.c) || fail "gcc does not compile the many sections test"
+    linked many " 7" many_main.o many.o
+    rm -f -- "$work/many.s" "$work/many.o"
+    echo "ok   an object of over 65280 sections (extended section numbering)"
 else
     echo "skip gcc objects: no gcc"
 fi
