@@ -180,6 +180,20 @@ EOF_C
         linked unique "3 20 0" unique_main.o unique_a.o
         echo "ok   STB_GNU_UNIQUE symbols of two g++ objects are one"
     fi
+
+    # An address in thread-local data (.rela.tdata) is refused, not
+    # dropped (the variables read as 0).
+    cat > "$work/tlsaddress.c" <<'EOF_C'
+#include <stdio.h>
+int g = 42;
+static const char text[] = "hello";
+__thread int *tp = &g;
+__thread const char *ts = text;
+int main(void) { printf("%d %s\n", tp ? *tp : -1, ts ? ts : "(null)"); return 0; }
+EOF_C
+    (cd "$work" && gcc -c -fPIE -O1 tlsaddress.c) || fail "gcc does not compile the TLS address test"
+    refused tlsaddress "an address in thread-local data of tlsaddress.o" tlsaddress.o
+    echo "ok   an address in thread-local data is refused"
 else
     echo "skip gcc objects: no gcc"
 fi
