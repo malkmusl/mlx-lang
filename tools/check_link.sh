@@ -156,6 +156,30 @@ EOF_S
     refused farcode "out of reach (over 2 GiB) to main" farcode.o
     refused fardata "out of reach (over 2 GiB)" fardata.o
     echo "ok   a 32-bit displacement over 2 GiB is refused, not wrapped"
+
+    # STB_GNU_UNIQUE (g++'s static local of an inline function, a
+    # template's static member): one copy in the program, not one per
+    # object.
+    if command -v g++ > /dev/null; then
+        cat > "$work/unique.h" <<'EOF_C'
+inline int &counter() { static int c = 0; return c; }
+template <class T> struct Box { static int v; };
+template <class T> int Box<T>::v = 0;
+EOF_C
+        cat > "$work/unique_a.cpp" <<'EOF_C'
+#include "unique.h"
+extern "C" void bump() { counter()++; Box<int>::v += 10; }
+EOF_C
+        cat > "$work/unique_main.cpp" <<'EOF_C'
+#include <cstdio>
+#include "unique.h"
+extern "C" void bump();
+int main() { bump(); bump(); counter()++; std::printf("%d %d\n", counter(), Box<int>::v); return 0; }
+EOF_C
+        (cd "$work" && g++ -c -fPIE -O1 -fno-exceptions -fno-rtti unique_a.cpp unique_main.cpp) || fail "g++ does not compile the unique test"
+        linked unique "3 20 0" unique_main.o unique_a.o
+        echo "ok   STB_GNU_UNIQUE symbols of two g++ objects are one"
+    fi
 else
     echo "skip gcc objects: no gcc"
 fi
