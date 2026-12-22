@@ -288,6 +288,19 @@ EOF_C
     (cd "$work" && gcc -c -fPIE -O1 initargs.c && ./link_check initargs initargs.o) || fail "initargs: link_check does not link"
     [[ "$(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1)" == "3 3 last 1" ]] || fail "initargs: an init function is not called with argc, argv and envp: $(cd "$work" && MLX_INIT_ARGS=yes ./initargs x last 2>&1 | to_end head -2)"
     echo "ok   init functions get argc, argv and envp"
+
+    # Common symbols (gcc -fcommon): two tentative definitions are one,
+    # of the larger size; an initialized definition replaces them.
+    printf 'int shared_counter;\nvoid bump(void) { shared_counter++; }\n' > "$work/common_a.c"
+    printf '#include <stdio.h>\nint shared_counter;\nlong big_common;\nvoid bump(void);\nint main(void) { bump(); bump(); printf("%%d\\n", shared_counter); return 0; }\n' > "$work/common_b.c"
+    printf 'int shared_counter = 5;\nchar big_common[64];\n' > "$work/common_d.c"
+    (cd "$work" && gcc -c -fPIE -O1 -fcommon common_a.c common_b.c common_d.c) || fail "gcc does not compile the common test"
+    linked common "2 0" common_a.o common_b.o
+    linked common_defined "7 0" common_a.o common_b.o common_d.o
+    if command -v readelf > /dev/null; then
+        readelf -sW "$work/common_defined" | to_end grep -qE ' 64 OBJECT +GLOBAL .* big_common$' || fail "two common symbols are not one of the larger size: $(readelf -sW "$work/common_defined" | grep big_common)"
+    fi
+    echo "ok   common symbols are merged, and an initialized definition replaces them"
 else
     echo "skip gcc objects: no gcc"
 fi
