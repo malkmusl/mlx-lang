@@ -196,6 +196,17 @@ static int inheriting(void) {
     if (pthread_join(other, &result) != 0 || result != 0) return 23;
     if (pthread_mutex_trylock(&inherited) != EBUSY) return 24;
     if (pthread_mutex_unlock(&inherited) != 0) return 25;
+    /* (A deadline past the last nanosecond the kernel's clock counts is
+       none that passed: the lock waits until it is handed over.) */
+    inherited_step = 0;
+    if (pthread_create(&other, 0, holder, 0) != 0) return 35;
+    while (inherited_step != 1) sched_yield();
+    at.tv_sec = 0x7FFFFFFFFFFFFFFF;
+    at.tv_nsec = 0;
+    inherited_step = 2;
+    if (pthread_mutex_timedlock(&inherited, &at) != 0) return 36;
+    if (pthread_join(other, &result) != 0 || result != 0) return 37;
+    if (pthread_mutex_unlock(&inherited) != 0) return 38;
     pthread_t crew[4];
     for (int i = 0; i < 4; i++) {
         if (pthread_create(&crew[i], 0, contender, 0) != 0) return 26;

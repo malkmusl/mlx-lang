@@ -5374,7 +5374,11 @@ nothing). *Single-threaded*: nothing (P). Medium.
   the thread next begins such a wait; an alert whose word moved on by
   then is dropped. An alert is no event: no upcall runs, and a wait on
   a word without the flag is not ended and leaves a kept alert kept.
-  `process_replace` drops it.
+  `process_replace` drops it. The alert ends the call in the thread's
+  registers: an upcall that runs before the thread goes on does not
+  name it as the call it interrupted (mlxlibc's `restartCall` would
+  make it again, the alert spent; the review found that for
+  `memory_wait`).
 - **mlxlibc**: a mutex with `PTHREAD_PRIO_INHERIT` is one on these
   calls on brixOS (`compiler/libc/pthread.mlx`, `inheritLock` and
   `inheritUnlock`): its word is 0 or the holder's native id, with bit
@@ -5433,6 +5437,36 @@ nothing). *Single-threaded*: nothing (P). Medium.
   to 17 s of processor time each when they were looked at. The failing
   run on the merged tree was not traced: whether it is that and no more
   is open.
+- **The review's host run of the kernel** (`tools/check_brix_waits.sh`,
+  no QEMU: `tools/brix_host_kernel.py` puts the machine out in a copy
+  of the kernel's sources, and `tests/threads/kernel_waits.mlx` makes
+  the entries of 1 to 8 processors one by one, in random orders and in
+  chosen ones). An entry runs under the kernel's one lock, so an order
+  of entries is all a race between processors can be. Held: what calls
+  90, 91, 95 and 101 answer by the spec, a hand-over and an alert
+  against all that can come before their thread runs, and mutexes,
+  tickets, conditions, holders that end, events, stops, suspended
+  threads, a second process and a kill at random. It found, each fixed
+  with a case that fails without the fix:
+  - *A hand-over given to a wait of the upcall.* A thread whose wait was
+    decided goes to user mode at its SYSCALL, to make the call again. An
+    interrupt right there that brought an event (a `thread_event` from
+    another processor), or a stop and a claimed resume, entered the
+    upcall as if the thread were in no call, and the upcall's own
+    `memory_wait` was answered with the hand-over's 0. The first wait
+    then found its own id in the word: a normal mutex waited for itself.
+    The thread is in its call now until the SYSCALL runs
+    (`Thread.inCall`, `stopCall`).
+  - *An alert spent on a call that was made again*: above.
+  - *A kill lost* (older than this step): behind a stop queued before
+    it, in a full queue of events, or with the thread it was for when
+    that ended first; and one that waited for a suspended thread
+    (`Events.add`, `Scheduler.setEventThread`).
+
+  By reading, in mlxlibc: a timed lock of a mutex that inherits, with
+  a deadline past the clock's last nanosecond, overflowed and timed out
+  at once (`deadlineIn`). Its case is in `libc_pthreads_brixos.c`, which
+  needs a booted system: it was compiled, not run.
 - **(P), single-threaded.** `tools/check_brix_passes.sh` on the tree
   this step was merged with (`ebc6634bf`, with the kernel's reading of
   the image's archive put right, without which it does not boot) and on
