@@ -1490,11 +1490,34 @@ fn constantImageFor(builder: *LirBuilder, symbol_index: usize) -> usize {
     if known == NO_IMAGE { return lir.NONE }
     if known != lir.NONE { return known }
     builder.*.constantImages[symbol_index] = NO_IMAGE
+    const made = makeConstantImage(builder, symbol_index, false)
+    if made != lir.NONE {
+        builder.*.constantImages[symbol_index] = made
+        builder.*.constantImageCount += 1
+    }
+    return made
+}
+
+// The image of a constant whose address was taken as an `@immutable` one
+// (classes.noteLift): static memory, as such an address is, for a constant
+// of any type (`const LIMIT: u64 = 40`), so not the slot its value is put
+// into for a plain `&LIMIT`. lir.NONE when its value is not known here.
+// The uses of the constant as a value stay what they are.
+fn staticImageFor(builder: *LirBuilder, symbol_index: usize) -> usize {
+    const table = constantImageFor(builder, symbol_index)
+    if table != lir.NONE { return table }
+    const made = lir.findGlobal(builder.*.lir, symbol_index)
+    if made != lir.NONE { return made }
+    return makeConstantImage(builder, symbol_index, true)
+}
+
+// `any`: of a constant that is no table too.
+fn makeConstantImage(builder: *LirBuilder, symbol_index: usize, any: bool) -> usize {
     const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
     if symbol.*.flags & symbol_module.FLAG_CONSTANT == 0 { return lir.NONE }
     if symbol.*.flags & (symbol_module.FLAG_FUNCTION | symbol_module.FLAG_PARAMETER | symbol_module.FLAG_EXTERN | symbol_module.FLAG_THREADLOCAL) != 0 { return lir.NONE }
     if symbol.*.declaration == ast.NONE || symbol.*.typeId == 0 || symbol.*.ownerTypeId != 0 { return lir.NONE }
-    if !aggregate_copy.isMemoryType(builder.*.typeStore, symbol.*.typeId) { return lir.NONE }
+    if !any && !aggregate_copy.isMemoryType(builder.*.typeStore, symbol.*.typeId) { return lir.NONE }
     const size = types_store.Store.sizeOf(builder.*.typeStore, symbol.*.typeId)
     if size == 0 { return lir.NONE }
     const module_id = moduleForSymbol(builder, symbol_index)
@@ -1526,6 +1549,7 @@ fn constantImageFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                     }
                     literal = count == value_type.*.bits
                 }
+                if any && value_type.*.kind != types_store.Kind.struct_type && value_type.*.kind != types_store.Kind.array { literal = true }
             }
             const image = if literal { builder.*.allocator.alloc(size, 8) } else { null }
             if image != null {
@@ -1559,7 +1583,10 @@ fn constantImageFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                 builder.*.currentMethodOwner = lir.NONE
                 builder.*.initImageBase = 0
                 builder.*.staticImageBase = if builder.*.staticAddresses { @intFromPtr(target) } else { 0 }
-                const written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+                var written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+                // (A scalar sema computed: `if WIDE { 4 } else { 5 }`,
+                // `comptime make(3)`.)
+                if !written && any { written = writeKnownScalar(builder, symbol, size, target) }
                 builder.*.staticImageBase = saved_static_base
                 builder.*.initImageBase = saved_base
                 builder.*.globalInits.*.length = inits_before
@@ -1588,11 +1615,23 @@ fn constantImageFor(builder: *LirBuilder, symbol_index: usize) -> usize {
         }
     }
     if module_id != previous_module { switchToModule(builder, previous_module) }
-    if made != lir.NONE {
-        builder.*.constantImages[symbol_index] = made
-        builder.*.constantImageCount += 1
-    }
     return made
+}
+
+// The bytes of an integer or `bool` constant of at most 8 bytes whose
+// value sema knows; false for another.
+fn writeKnownScalar(builder: *LirBuilder, symbol: *symbol_module.Symbol, size: usize, target: [*]u8) -> bool {
+    const integer = symbol.*.comptimeTag == @intCast(u8, @intFromEnum(comptime_module.Kind.integer))
+    if !integer && symbol.*.comptimeTag != @intCast(u8, @intFromEnum(comptime_module.Kind.boolean)) { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, symbol.*.typeId).*.kind
+    if size > 8 || kind != (if integer { types_store.Kind.integer } else { types_store.Kind.bool_type }) { return false }
+    const bits = @bitCast(u64, @intCast(i64, symbol.*.comptimeInteger))
+    var byte: usize = 0
+    while byte < size {
+        target[byte] = @intCast(u8, (bits >> @intCast(u6, byte * 8)) & 255)
+        byte += 1
+    }
+    return true
 }
 
 // Whether the expression names a constant that has an image (`TABLE`,
@@ -4474,6 +4513,7 @@ fn lowerSlice(builder: *LirBuilder, node_index: usize) -> usize {
     const container_type_id = expressionType(builder, node.lhs)
     if container_type_id == 0 { return lir.NONE }
     checkUncheckedIndex(builder, node.mainToken, container_type_id)
+    if classes.isLifted(getNodes(builder), node_index) && !hasStaticMemory(builder, node_index, node.lhs) { return lir.NONE }
     const container_type = types_store.Store.get(builder.*.typeStore, container_type_id)
     if (container_type.*.kind != types_store.Kind.array && container_type.*.kind != types_store.Kind.slice && container_type.*.kind != types_store.Kind.many_pointer) { return lir.NONE }
 
@@ -5259,7 +5299,7 @@ fn checkFlow(builder: *LirBuilder, value_node: usize, target: usize) -> void {
         classes.flows(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, builder.*.symbolStore, value_node, found, target)
         // (The class of an address changes as the table of conversions
         // says, MLX-E7010; every other mismatch is not held here.)
-        if found != 0 && target != 0 && !types_store.Store.isCoercible(builder.*.typeStore, found, target) && !liftsToImmutable(builder, value_node) {
+        if found != 0 && target != 0 && !types_store.Store.isCoercible(builder.*.typeStore, found, target) && !liftsToImmutable(builder, value_node, found, target) {
             const said = classes.conversion(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, value_node, found, target)
         }
     }
@@ -5267,33 +5307,80 @@ fn checkFlow(builder: *LirBuilder, value_node: usize, target: usize) -> void {
 }
 
 // LOCAL to IMMUTABLE: a string literal, and the address of a module-level
-// `const` (of a field or an element of one), as sema has it
-// (declarations.liftsToImmutable).
-fn liftsToImmutable(builder: *LirBuilder, value_node: usize) -> bool {
+// `const` (of a field or an element of one, or a slice of its elements), as
+// sema has it (declarations.liftsToImmutable), which notes such a constant
+// as this does.
+fn liftsToImmutable(builder: *LirBuilder, value_node: usize, found: usize, target: usize) -> bool {
+    const types = builder.*.typeStore
+    const wanted = classes.wantedAddress(types, target)
+    if types_store.Store.addressClass(types, wanted) != types_store.FLAG_IMMUTABLE || types_store.Store.addressClass(types, found) != 0 { return false }
+    if !types_store.Store.isCoercible(types, types_store.Store.qualify(types, found, ast.MARK_IMMUTABLE), wanted) { return false }
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, value_node)
     if node.tag == ast.Tag.string_literal || node.tag == ast.Tag.byte_string_literal { return true }
-    if node.tag != ast.Tag.unary_expression || tokenKind(builder, node.mainToken) != lexer.Kind.ampersand { return false }
-    var at = node.lhs
+    var of_constant = node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.ampersand
+    if node.tag == ast.Tag.slice_expression {
+        const sliced = expressionType(builder, node.lhs)
+        of_constant = sliced != 0 && types_store.Store.get(types, sliced).*.kind == types_store.Kind.array
+    }
+    if !of_constant || constantRoot(builder, node.lhs) == lir.NONE { return false }
+    unsafe { return classes.noteLift(types, nodes, value_node) }
+}
+
+// The module-level `const` whose memory the place at `place_node` is: the
+// constant named alone (`LIMIT`, `module.LIMIT`), or a field or an element
+// of an array of it, with no step through an address. Its symbol, or
+// lir.NONE.
+fn constantRoot(builder: *LirBuilder, place_node: usize) -> usize {
+    const nodes = getNodes(builder)
+    var at = place_node
     var steps: usize = 0
     while at != ast.NONE && steps < 64 {
         const place = ast_store.Store.get(nodes, at)
-        if place.tag == ast.Tag.identifier {
-            if @intFromPtr(findBindingRecord(builder, tokenPointer(builder, place.mainToken), tokenLength(builder, place.mainToken))) != 0 { return false }
+        const member = place.tag == ast.Tag.field_expression && isModuleMember(builder, at)
+        if place.tag == ast.Tag.identifier || member {
+            if !member && @intFromPtr(findBindingRecord(builder, tokenPointer(builder, place.mainToken), tokenLength(builder, place.mainToken))) != 0 { return lir.NONE }
             const referenced = referencedSymbolIndex(builder, at)
-            return referenced.0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & symbol_module.FLAG_CONSTANT != 0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & (symbol_module.FLAG_FUNCTION | symbol_module.FLAG_EXTERN | symbol_module.FLAG_PARAMETER) == 0
+            if !referenced.0 { return lir.NONE }
+            const flags = symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags
+            if flags & symbol_module.FLAG_CONSTANT == 0 || flags & (symbol_module.FLAG_FUNCTION | symbol_module.FLAG_EXTERN | symbol_module.FLAG_PARAMETER) != 0 { return lir.NONE }
+            return referenced.1
         }
-        if place.tag != ast.Tag.field_expression && place.tag != ast.Tag.index_expression { return false }
-        // (No step through an address: the memory is the constant's.)
+        if place.tag != ast.Tag.field_expression && place.tag != ast.Tag.index_expression { return lir.NONE }
         const base = expressionType(builder, place.lhs)
-        if base == 0 { return false }
+        if base == 0 { return lir.NONE }
         const base_kind = types_store.Store.get(builder.*.typeStore, base).*.kind
-        if place.tag == ast.Tag.index_expression && base_kind != types_store.Kind.array { return false }
-        if place.tag == ast.Tag.field_expression && base_kind != types_store.Kind.struct_type && base_kind != types_store.Kind.tuple { return false }
+        if place.tag == ast.Tag.index_expression && base_kind != types_store.Kind.array { return lir.NONE }
+        if place.tag == ast.Tag.field_expression && base_kind != types_store.Kind.struct_type && base_kind != types_store.Kind.tuple { return lir.NONE }
         at = place.lhs
         steps += 1
     }
+    return lir.NONE
+}
+
+// Whether the constant under the place `place_node`, the operand of the
+// lifted value at `value_node` (classes.isLifted), has static memory, made
+// now; said (MLX-E7010) where it has none.
+fn hasStaticMemory(builder: *LirBuilder, value_node: usize, place_node: usize) -> bool {
+    const root = constantRoot(builder, place_node)
+    if root != lir.NONE {
+        const tag = ast_store.Store.get(getNodes(builder), place_node).tag
+        const whole = tag == ast.Tag.identifier || (tag == ast.Tag.field_expression && isModuleMember(builder, place_node))
+        const image = if whole { staticImageFor(builder, root) } else { constantImageFor(builder, root) }
+        if image != lir.NONE { return true }
+    }
+    unsafe { classes.noStaticMemory(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), value_node) }
+    classRuleSaid(builder, ast_store.Store.get(getNodes(builder), value_node).mainToken)
     return false
+}
+
+// `&place` of a module-level `const` given as an `@immutable` address: the
+// address of the constant's static memory.
+fn lowerStaticAddress(builder: *LirBuilder, value_node: usize, place_node: usize) -> usize {
+    if !hasStaticMemory(builder, value_node, place_node) { return lir.NONE }
+    const tag = ast_store.Store.get(getNodes(builder), place_node).tag
+    if tag == ast.Tag.identifier || (tag == ast.Tag.field_expression && isModuleMember(builder, place_node)) { return globalAddress(builder, constantRoot(builder, place_node)) }
+    return lowerAddress(builder, place_node)
 }
 
 // A store to the place at `target_node` that goes through an `@immutable`
@@ -5339,6 +5426,21 @@ fn checkPlaceRead(builder: *LirBuilder, node_index: usize) -> void {
     const type_id = expressionType(builder, node_index)
     if type_id == 0 || types_store.Store.get(builder.*.typeStore, type_id).*.flags & types_store.FLAG_SHARED_PLACE == 0 { return }
     if classes.afterAmpersand(getTokens(builder).*, getNodes(builder), node_index) { return }
+    unsafe {
+        const content = classes.placeRead(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, node_index, type_id)
+    }
+    classRuleSaid(builder, ast_store.Store.get(getNodes(builder), node_index).mainToken)
+}
+
+// The place at `node_index` read on the way to what stands after `&`: an
+// address or an optional in a `@shared` place (`&view[i]`, `&link.*`,
+// `&next.?`), which checkPlaceRead leaves alone (MLX-E7007).
+fn checkPlacePassed(builder: *LirBuilder, node_index: usize) -> void {
+    if !isUncheckedBody(builder) || node_index == ast.NONE { return }
+    const type_id = expressionType(builder, node_index)
+    if type_id == 0 { return }
+    const value = types_store.Store.get(builder.*.typeStore, type_id)
+    if value.*.flags & types_store.FLAG_SHARED_PLACE == 0 || (value.*.kind != types_store.Kind.optional && !classes.isAddress(builder.*.typeStore, type_id)) { return }
     unsafe {
         const content = classes.placeRead(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, node_index, type_id)
     }
@@ -5777,6 +5879,7 @@ fn extendAsType(builder: *LirBuilder, value: usize, source_type_id: usize, resul
 fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag != ast.Tag.field_expression || node.lhs == ast.NONE { return lir.NONE }
+    checkPlacePassed(builder, node.lhs)
     const base_type = expressionType(builder, node.lhs)
     if base_type == 0 { return lir.NONE }
     const metadata = fieldMetadata(builder, base_type, node.mainToken)
@@ -5879,6 +5982,7 @@ fn typeNamedByBase(builder: *LirBuilder, base_index: usize) -> usize {
 fn lowerIndexAddress(builder: *LirBuilder, node_index: usize) -> usize {
     const node = ast_store.Store.get(getNodes(builder), node_index)
     if node.tag != ast.Tag.index_expression { return lir.NONE }
+    checkPlacePassed(builder, node.lhs)
     const container_type_id = expressionType(builder, node.lhs)
     if container_type_id == 0 { return lir.NONE }
     checkUncheckedIndex(builder, node.mainToken, container_type_id)
@@ -6336,7 +6440,8 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     const base = expressionType(builder, node.lhs)
     if base == 0 { return bare }
     const base_type = types_store.Store.get(builder.*.typeStore, base)
-    if base_type.*.flags & types_store.FLAG_SHARED_PLACE != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
+    // (Not what a place that holds an address reaches: the place is read.)
+    if base_type.*.flags & types_store.FLAG_SHARED_PLACE != 0 && !classes.isAddress(builder.*.typeStore, base) { return types_store.Store.placeOf(builder.*.typeStore, bare) }
     if node.tag == ast.Tag.index_expression && base_type.*.kind != types_store.Kind.array && base_type.*.flags & types_store.FLAG_SHARED != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
     return bare
 }
@@ -7147,8 +7252,47 @@ fn lowerAddress(builder: *LirBuilder, node_index: usize) -> usize {
         return lowerFieldAddress(builder, node_index)
     }
     if node.tag == ast.Tag.index_expression { return lowerIndexAddress(builder, node_index) }
-    if node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_asterisk { return lowerNode(builder, node.lhs) }
+    if node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_asterisk {
+        checkPlacePassed(builder, node.lhs)
+        return lowerNode(builder, node.lhs)
+    }
+    if node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_question { return lowerPayloadAddress(builder, node.lhs) }
     return lir.NONE
+}
+
+// `&place.?`, and `place.?` as the receiver of a method that takes a
+// pointer: the payload lies at the start of the optional that holds it
+// (its tag after it), so its address is the optional's, which is checked
+// for a value first. (There was no address for it, and the callee was
+// given what happened to be in the register: tests/ownership/
+// optional_payload_address_runtime.mlx.)
+fn lowerPayloadAddress(builder: *LirBuilder, optional_node: usize) -> usize {
+    checkPlacePassed(builder, optional_node)
+    const type_id = expressionType(builder, optional_node)
+    if type_id == 0 || types_store.Store.get(builder.*.typeStore, type_id).*.kind != types_store.Kind.optional { return lir.NONE }
+    const memory = aggregate_copy.isMemoryType(builder.*.typeStore, type_id)
+    const written = ast_store.Store.get(getNodes(builder), optional_node)
+    var address = lir.NONE
+    var value = lir.NONE
+    if isPlaceNode(builder, optional_node) || (written.tag == ast.Tag.unary_expression && tokenKind(builder, written.mainToken) == lexer.Kind.dot_question) {
+        address = lowerAddressOf(builder, optional_node)
+        if address == lir.NONE { return lir.NONE }
+        value = if memory { address } else { lowerMemoryValue(builder, address, type_id) }
+    } else {
+        // (`find(4).?.name()`: a value of no place, in a slot of its own
+        // when it is not in memory already.)
+        value = lowerNode(builder, optional_node)
+        if value == lir.NONE { return lir.NONE }
+        address = value
+        if !memory {
+            var allocation = lir.initInst(lir.Opcode.alloca, lir.NONE)
+            allocation.arg0 = typeWordCount(builder, type_id) * 8
+            address = lir.addInst(builder.*.lir, allocation)
+            storeAggregateValue(builder, address, value, type_id)
+        }
+    }
+    const checked = lowerOptionalUnwrap(builder, optional_node, value)
+    return address
 }
 
 fn assignmentOpcode(kind: lexer.Kind) -> lir.Opcode {
@@ -9719,6 +9863,7 @@ fn lowerUnary(builder: *LirBuilder, node_index: usize) -> usize {
     const n = ast_store.Store.get(getNodes(builder), node_index)
     const kind = tokenKind(builder, n.mainToken)
     builder.*.operatorToken = n.mainToken
+    if kind == lexer.Kind.ampersand && classes.isLifted(getNodes(builder), node_index) { return lowerStaticAddress(builder, node_index, n.lhs) }
     if kind == lexer.Kind.ampersand { return lowerAddressOf(builder, n.lhs) }
     const operand = lowerNode(builder, n.lhs)
     if kind == lexer.Kind.dot_question { return lowerOptionalUnwrap(builder, n.lhs, operand) }

@@ -5179,6 +5179,34 @@ and without 15 to 17 (from the merge d05fb7687); and the final one with
   87, run_ownership, run_raw_boundary, run_classes; run_borrows with the
   one fixture that waits.
 
+*The review of steps 15 to 17 as joined* (about 250 small programs the
+implementer had not written, each rule accepted and refused, at the
+default level and -O0). Wrong, and put right with a fixture each:
+
+- **Step 16, the depth check forgot types.** The check of a type that
+  names itself waits for its layout; more than 256 waiting checks, or a
+  layout more than 16 structs down, were dropped without a word, and a
+  `[]u8` behind an `@owned` address was accepted. The table grows and the
+  depth is 64, as everywhere (`linked` in `tests/run_classes.sh`).
+- **Step 16, `&LIMIT` was no static memory.** LANG 3.6 calls the address
+  of a module-level `const` static; a constant that is no table is a
+  value made where it is used, so the address that was lifted into
+  `@immutable` was one of a fresh copy in the thread's arena, another at
+  every evaluation, and gone with its thread. A constant whose address is
+  lifted has an image now, one the compiler cannot compute is refused
+  (E7010), and nothing else about constants changes
+  (`immutable_static_runtime`, `e7010_constant_unknown`). The lift also
+  takes what it was meant to and did not: an imported module's constant,
+  a slice of a constant table, and an optional of the address as the
+  target.
+- **Step 16, `&view[i]` of a `@shared` place that holds a slice** gave a
+  `@shared` address of an element by a plain read of the two words of
+  `view`; so did a field, `.*` and `.?` after `&`: E7007
+  (`e7007_shared_view`, `e7007_shared_generic`).
+- **Older than the steps: `&o.?` had no address.** `next.?.get()`, the
+  way a list of `Box`es is walked, and `&o.?` handed the callee what the
+  register held (`optional_payload_address_runtime`).
+
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
 wake by priority, hand-over, flag `owner` (priority inheritance,
 `owner_gone`, decided at the owner's end), `thread_alert` (99) and flag

@@ -19,7 +19,10 @@
 #     `const` path is `const`), e7010_immutable_to_mut,
 #     e7010_local_to_immutable (with the address of a local array
 #     literal), e7010_owned_undefined, e7010_undefined_pointer_to_sealed
-#     (the critic's K9), e7007_shared_direct, e7007_shared_copy,
+#     (the critic's K9), e7010_constant_unknown (a module-level constant
+#     without static memory), e7007_shared_direct, e7007_shared_copy,
+#     e7007_shared_view (an address in a place is read to reach what is
+#     behind it),
 #     e7007_owned_atomic_load, e7011_shared_holds_local,
 #     e7011_shared_in_const, e7011_owned_pointee_local (the depth check),
 #     e7011_global_owner, e7011_guard_in_field, e7011_union_member,
@@ -38,7 +41,12 @@
 #     warning, and exits 13;
 #   - runs, at -O0 and -O2, exit 13: shared_atomic_runtime,
 #     global_init_runtime, thread_class_runtime, sealed_home_runtime,
-#     shared_heap_runtime, unsafe_undefined_runtime.
+#     shared_heap_runtime, unsafe_undefined_runtime,
+#     immutable_static_runtime (what is lifted into `@immutable` is static
+#     memory);
+#   - linked, programs written here: the depth check of types that name
+#     themselves holds however many there are and however deep the LOCAL
+#     address lies.
 #
 # WAITING lists the fixtures that cannot pass yet, each with what it waits
 # for. They are run all the same: one that does not pass is printed as
@@ -175,7 +183,7 @@ runs() {
 
 for name in e7009_write_immutable e7009_owned_through_const \
     e7010_immutable_to_mut e7010_local_to_immutable e7010_owned_undefined e7010_undefined_pointer_to_sealed \
-    e7007_shared_direct e7007_shared_copy e7007_owned_atomic_load \
+    e7010_constant_unknown e7007_shared_direct e7007_shared_copy e7007_shared_view e7007_owned_atomic_load \
     e7011_shared_holds_local e7011_shared_in_const e7011_owned_pointee_local e7011_global_owner \
     e7011_guard_in_field e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
@@ -184,9 +192,35 @@ for name in e7009_write_immutable e7009_owned_through_const \
     refused "$name"
 done
 warns w7005_atomic_through_const
-for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime; do
+for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime; do
     runs "$name"
 done
+
+# linked NODES DEPTH: NODES types that name themselves behind an `@owned`
+# address, and after them one that does and holds a `[]u8`, DEPTH structs
+# down. Its layout is not known where the address type is written, so its
+# check waits for the layout, as those of all the others do.
+linked() {
+    local nodes=$1 depth=$2 index file="$work/linked.mlx" status=0
+    {
+        for ((index = 0; index < nodes; index++)); do echo "const Node$index = struct { value: u64, next: ?@owned(*Node$index) }"; done
+        echo "const Deep0 = struct { view: []u8, next: ?@owned(*Deep$depth) }"
+        for ((index = 1; index <= depth; index++)); do echo "const Deep$index = struct { inner: Deep$((index - 1)) }"; done
+        echo 'pub fn main() -> u8 { return 0 }'
+    } > "$file"
+    "$compiler" --quiet "$file" -o "$work/linked" > "$work/said" 2>&1 || status=$?
+    if [[ $status -ne 0 && $(grep -c 'error: MLX-E7011' "$work/said") -eq 1 ]] \
+        && grep -qF "linked.mlx:$((nodes + 1)):" "$work/said" && grep -qF 'an owner holds a LOCAL address: field `view: []u8` of `Deep0`' "$work/said"; then
+        pass "$nodes types that name themselves, a LOCAL address $depth structs down: refused at its place"
+    else
+        fail "$nodes types that name themselves, a LOCAL address $depth structs down: exit $status, said: $(head -n 3 "$work/said")"
+    fi
+}
+linked 0 0
+linked 0 17
+linked 0 30
+linked 300 1
+linked 1000 1
 
 if [[ $failures -ne 0 ]]; then
     echo "run_classes.sh: $failures failure(s), $waits waiting"
