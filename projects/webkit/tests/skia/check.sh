@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The port's versions of Skia's raster routines (projects/webkit/port/
-# platform/graphics/mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones:
-# builds routines.cpp here with them and libSkia.a, by mlx-cc with the
-# flags Skia is built with (projects/webkit/skia.mlx), runs it and compares
-# what it prints with routines.expected. Needs `./mlx build webkit-skia`.
+# The port's versions of Skia's raster routines and of its blur
+# (projects/webkit/port/platform/graphics/mlx/SkiaRoutinesMlx.cpp and
+# SkiaBlurMlx.cpp) against Skia's portable ones: builds the sources here
+# with them and libSkia.a, by mlx-cc with the flags Skia is built with
+# (projects/webkit/skia.mlx), runs the program and compares what it prints
+# with routines.expected. Needs `./mlx build webkit-skia`.
 #
 #   projects/webkit/tests/skia/check.sh [--times] [--toolchain DIR]
 #                                       [--skia LIBSKIA] [--work DIR]
@@ -51,7 +52,12 @@ compile() { # SOURCE [FLAG...]
     objects+=("$object")
 }
 compile "$here/routines.cpp"
+compile "$here/blur.cpp"
 compile "$routines/SkiaRoutinesMlx.cpp"
+compile "$routines/SkiaBlurMlx.cpp"
+# (Skia's engine under its other name: skia.mlx's sourceFlags(). In front
+# of a libSkia.a that may still have it under its own.)
+compile "$source/src/core/SkBlurEngine.cpp" -DGetRasterBlurEngine=SkiaRasterBlurEngine
 
 libraries=()
 for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done

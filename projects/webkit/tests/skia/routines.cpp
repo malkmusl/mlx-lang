@@ -1,28 +1,27 @@
 // The port's versions of Skia's raster routines (port/platform/graphics/
-// mlx/SkiaRoutinesMlx.cpp) against Skia's portable ones, which they
-// replace: both run on the same input, the pixels are compared. Prints a
-// line a routine, compared with routines.expected by check.sh here (which
-// builds it); with --times, each routine's CPU time a pixel, before and
-// after.
+// mlx/SkiaRoutinesMlx.cpp) and of its blur (blur.cpp) against Skia's
+// portable ones, which they replace: both run on the same input, the
+// pixels are compared. Prints a line a routine, compared with
+// routines.expected by check.sh here (which builds it); with --times, each
+// routine's CPU time a pixel, before and after.
 #include "config.h"
 #include "MlxSkiaRoutines.h"
+#include "test.h"
 
 #include "include/core/SkColor.h"
 #include "src/core/SkBlitMask.h"
-#include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 #include <time.h>
 #include <vector>
 
 static uint32_t state = 1;
-static uint32_t random32()
+uint32_t random32()
 {
     state = state * 1664525 + 1013904223;
     return state ^ (state >> 15);
 }
 
-static double milliseconds()
+double milliseconds()
 {
     timespec time;
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time);
@@ -30,7 +29,7 @@ static double milliseconds()
 }
 
 static int failures;
-static void report(const char* what, long different, long pixels)
+void report(const char* what, long different, long pixels)
 {
     printf("%s: %ld of %ld pixels differ\n", what, different, pixels);
     failures += different != 0;
@@ -43,7 +42,7 @@ static BlitMask skiaBlitMask;
 // pixels (any bytes, not only premultiplied ones), then glyphs of any size
 // and place in rows of their own strides, a mask of one row repeated
 // among them: nothing beside them may change.
-static void testMasks()
+void testMasks()
 {
     static uint32_t expected[256], got[256];
     static uint8_t coverage[256];
@@ -86,12 +85,12 @@ static void testMasks()
     report("glyph masks, sizes and strides", beside, count);
 }
 
-static void time(const char* what, long pixels, double before, double after)
+void time(const char* what, double before, double after)
 {
-    printf("%-44s %8.2f -> %6.2f ns/px\n", what, before * 1e6 / pixels, after * 1e6 / pixels);
+    printf("%-52s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
 }
 
-static void timeMasks()
+void timeMasks()
 {
     static uint8_t mask[32 * 32];
     for (int i = 0; i < 32 * 32; ++i) {
@@ -117,7 +116,7 @@ static void timeMasks()
             }
             times[ours] = (milliseconds() - start) / pixels;
         }
-        time(color == 0xFF000000 ? "glyph mask, black" : color >> 24 == 255 ? "glyph mask, opaque" : "glyph mask, translucent", 1, times[0], times[1]);
+        time(color == 0xFF000000 ? "glyph mask, black" : color >> 24 == 255 ? "glyph mask, opaque" : "glyph mask, translucent", times[0], times[1]);
     }
 }
 
@@ -128,8 +127,10 @@ int main(int count, char** arguments)
     WebCore::installMlxSkiaRoutines();
     if (count > 1 && !strcmp(arguments[1], "--times")) {
         timeMasks();
+        timeBlurs();
         return 0;
     }
     testMasks();
+    testBlurs();
     return failures != 0;
 }

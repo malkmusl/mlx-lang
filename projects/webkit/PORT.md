@@ -1010,8 +1010,13 @@ port takes:
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
 pipeline: the port sets SkOpts's glyph masks, row blends and fills to
-plain integer versions (SkiaRoutinesMlx.cpp, the same results:
-tests/skia/check.sh compares them with Skia's), and the compositor
+plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
+with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
+Gaussians, a line equal to the last one copied), both with the same
+results: tests/skia/check.sh compares them with Skia's (`--times`: their
+CPU time a pixel). The blur has no pointer to set: skia.mlx compiles
+Skia's SkBlurEngine.cpp with its engine under another name, and the port
+defines `SkBlurEngine::GetRasterBlurEngine()`. The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
