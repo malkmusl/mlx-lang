@@ -2534,7 +2534,36 @@ context's end says its sums in the log ("gpu: context 0 (process 41)'s
 submits: 812 seen done, they waited 240 ms before the card began them
 (1900 us the longest) and the card ran them 5300 ms (9100 us the
 longest)"), the way down the boot's ("gpu: all programs' submits at this
-boot: ..."). While the process that has the display (the compositor: the one
+boot: ...").
+
+What the card did over time is in the log as well, for a log that is
+read afterwards (boot.log): while the card works the timer's tick says a
+line every ten seconds, of the submits seen done since the line before
+(gpu_work.mlx, THE LOG'S PERIODS):
+
+    gpu: work, 10 s to 734 s: 813 submits seen done (the display's 560),
+    the ring at work 9120 ms; the display's waited 1310 ms (4100 us the
+    longest) and ran 7940 ms (31000 us the longest); the others' waited
+    820 ms (32000 us the longest) and ran 410 ms (3900 us the longest);
+    the order budget, 201 of the others' behind work in flight; engine
+    1340 MHz, memory 300 MHz; 52 C
+
+(one line in the log, the figures here made up). The first two numbers
+are the period's length and the uptime at its end, so the submits over
+the length are the submits a second, and the ring's time over it the
+load. A submit that waited long and ran short stood behind others' work;
+one that ran long is the program's own. The clocks are the ones the
+kernel keeps for the record, the temperature the watch's last reading;
+one that is not known is left out, and so are the waits and runs of a
+group that had no submit done. The order is the ring's (below): "the
+order one" after `gpuclock order one`, "no order" while the display's
+process has no context. No register is read for the line and it goes to
+the log alone, not to the serial line. A period in which no submit was
+seen done says nothing. The log keeps the first 256 KiB of a boot, so
+after 180 lines (half an hour of work) one a minute is said, and after 60
+of those one in ten minutes.
+
+While the process that has the display (the compositor: the one
 that mapped the display's pixels last) has a context on the card, the
 kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
 process's submits go to the ring at once; a submit of another process
@@ -4211,6 +4240,15 @@ desktop's frames a second while the compositor composes on the card)
 above a table of the processes that hold a context, the busiest first:
 each one's share of the card's time as a bar, the memory it holds of both
 kinds, its submits a second, and "lost" where a context of its was lost.
+Under the cards two lines say the last minute in figures, each with the
+lowest, the mean and the highest of its up to sixty seconds: the load and
+the submits a second ("Last 60 s, lowest / mean / highest: load 20 / 24 /
+28 %, submits 70 / 70 / 70 a second"), then how long the card ran a
+submit of the display's and how long one of the other programs' waited
+(each second's mean per submit; the mean between them that of all the
+minute's submits), and the longest run since the start (the kernel keeps
+that one for the boot, not for the minute, and the line says so). One
+photo of the tab taken after a scene has the whole scene in it.
 Under the submits' card stands what the card did with them ("running 41
 %, each waited 0.29 ms and ran 6.8 ms": the part of the time the card
 ran submits, and the mean wait and run of those done since the last
