@@ -265,6 +265,20 @@ if command -v g++ > /dev/null; then
     "$work/returnlink" > "$work/returnlink.out" 2>&1 || fail "returnlink exits with $?: $(tail -3 "$work/returnlink.out")"
     cmp -s "$link/expected" "$work/returnlink.out" || fail "returnlink prints otherwise (expected < > got): $(diff "$link/expected" "$work/returnlink.out" | head -6)"
     echo "ok   classes returned by value across objects of g++'s and ours, as the ABI passes them"
+    # Structs passed by value across objects of g++'s and ours, to
+    # parameters and through `...` (arglink): each side calls the other's
+    # functions, which return what they saw; `expected` is what a program
+    # made by g++ alone prints. (Without the stack protector, which g++
+    # gives a function holding a va_list and which needs its C library's
+    # guard; without jump tables, whose relocations in an object's data
+    # mlx-ld does not take.)
+    link=$tests/arglink
+    g++ -std=c++20 -fno-rtti -fno-exceptions -fno-sized-deallocation -fno-stack-protector -fno-jump-tables -fPIE -O1 -c -o "$work/arglink_gpp.o" "$link/gpp.cpp" 2> "$work/arglink.err" || fail "g++ does not compile arglink/gpp.cpp: $(head -3 "$work/arglink.err")"
+    "$cc" -c -o "$work/arglink_mlx.o" "$link/mlx.cpp" 2>> "$work/arglink.err" || fail "-c of arglink/mlx.cpp: $(head -3 "$work/arglink.err")"
+    "$cc" -x c++ -o "$work/arglink" "$work/arglink_mlx.o" "$work/arglink_gpp.o" 2>> "$work/arglink.err" || fail "linking arglink: $(head -3 "$work/arglink.err")"
+    "$work/arglink" > "$work/arglink.out" 2>&1 || fail "arglink exits with $?: $(tail -3 "$work/arglink.out")"
+    cmp -s "$link/expected" "$work/arglink.out" || fail "arglink prints otherwise (expected < > got): $(diff "$link/expected" "$work/arglink.out" | head -6)"
+    echo "ok   structs passed by value across objects of g++'s and ours, to parameters and through ..., as the ABI passes them"
 fi
 
 # Prefix snapshots (compiler/cc/snapshot.mlx): the files of each test of

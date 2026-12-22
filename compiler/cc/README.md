@@ -411,7 +411,12 @@ stack machine's: a stack machine on rax (xmm0 for floating values),
 with every integer kept canonical for its type in the whole register.
 Calls follow the System V AMD64 ABI, structs passed and returned by value
 included, and variadic functions set up the ABI's register save area so a
-`va_list` can go on to `vprintf`. Globals live in the object's `.data`;
+`va_list` can go on to `vprintf`. `va_arg` takes a struct of 16 bytes or
+less from that area, each eightbyte from the general registers' part or
+the SSE registers' by its class, when all of them still fit the
+registers, and from the stack otherwise, as it takes larger ones
+(`tests/varargstructs.c`, `tests/cpp/varargclasses.cpp`; with objects
+g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`;
 a name of another object is a relocation of the standard kinds
 (`R_X86_64_PLT32` for a call, `PC32` for an address, `64` for one held
 by data), and a unit's long double and wide integer initializers that
@@ -1153,8 +1158,15 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   are assembled. No `_Float16`; and with no GCC vector
   types `__SSE__` and `__SSE2__` are not predefined, though the
   intrinsics are there.
-- `va_arg` of a struct of 16 bytes or less reads it from the stack, where
-  only larger ones are.
+- Three kinds of arguments are not passed as the System V ABI passes
+  them, though our caller and our callee agree (`va_arg` too): the
+  second half of an `__int128` or of a `_BitInt` of 65 to 128 bits goes
+  in an SSE register (and comes back in xmm0) where the ABI has the
+  next general register (rdx); an eightbyte that is padding only (a
+  struct of one `long` aligned to 16) takes an SSE register where the
+  ABI gives it none; an empty struct or class takes a general register
+  where gcc passes nothing. Such a value does not cross to an object
+  gcc made.
 - No optimization: the code is correct and slow.
 
 ## Check
