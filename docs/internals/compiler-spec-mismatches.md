@@ -212,7 +212,10 @@ type's range, as a signed value for a signed backing type (not the
 `@bitCast` usize); refuse one outside it with MLX-E4001, including the
 implicit successor of the maximum. Compare it with the members already
 stored (the fields from `fields_start`, their `.offset`) and refuse a
-repeat as `duplicate_symbol`.
+repeat with MLX-E4007, the DuplicateEnumValue code spec/02-compiler's
+codes.xml already has (a `Code` entry `duplicate_enum_value = 4007`).
+tests/99_enum_duplicate_value.mlx already holds the duplicate rule (mlx0
+refuses it with MLX-E4007; mlx4 compiles it).
 
 ## UNS-1: `@enumFromInt` is not checked
 
