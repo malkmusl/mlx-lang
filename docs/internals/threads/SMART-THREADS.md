@@ -850,7 +850,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
-| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
+| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
@@ -4950,6 +4950,47 @@ Medium, then a migration whose size is part 2's count.
     tests 411, 412, 525 and 546 (run_std_modules.sh's entries for
     std.xdg.open and std.ui.chooser). No file of the compiler or of
     std/bootstrap changed. Not run: (Is) as a whole, (S), (P), QEMU.
+  - **Review of part 3** (2026-12-22, on 8cb647e94). Each of the 131
+    changed places read with its function: the 85 `defer x.deinit()`
+    each stood on the line after `var x = T.init(...)`, its binding is
+    never moved, returned or passed by value after it, and the
+    lowering keeps the automatic drops and the `defer`s on one stack
+    (`ir/lower.mlx` appendAutoDrop, emitDefersTo), so on every exit
+    (return, a loop's `break` and `continue`, a failing `try`) the drop
+    runs where the `defer` ran, before what was written earlier and
+    after what was written later. The 46 field, pointer and module
+    calls are on ArrayList, AutoHashMap and AutoHashSet fields (and on
+    Saved and Parts), whose `deinit` is `clearAndFree` itself: the
+    same code at the same place, owners on the heap without a `deinit`
+    of their own. No place was silenced; no drop moved across a lock,
+    an open file or a living slice (download.mlx `rename`'s `path`
+    borrows `whole` until the function ends, where its drop is).
+    **Corrected**: the counts were of build.mlx's programs and the
+    numbered tests only; `projects/nebula/test.sh`'s 63 programs are in
+    neither list, and held **107 more places** (all `defer x.deinit()`,
+    13 files, 60 in 43_io_layered.mlx), which E6002 would have refused.
+    They went the same way (commit "nebula's tests: ..."); the report
+    on every module of std/src, projects and tools, alone, and on
+    tests/support, tests/modules, tests/threads, experiments and the
+    compiler now names no place but tests/387's and tests/threads'
+    fixtures. `tools/check_copies.sh` still does not list
+    projects/nebula/tests (the owner's: add them to `--tests`).
+    *Run*: `check_copies.sh --tests` again: 912 programs, 1 place
+    (tests/387), the same 8 moves; the builds above, current at HEAD;
+    tests 411, 412, 525, 546 exit 13; nebula's 13 changed tests (host
+    and brixOS) exit 13; `tests/run_ownership.sh` all passed. Shown
+    with the debug allocator (std.leaks, from a mark, which catches a
+    leak and a double free, checked): a probe of the language (one drop
+    on each exit, the order around earlier and later `defer`s, two
+    with the old form); tests 411 and 412 (std.xdg.open,
+    std.ui.chooser: no leaks, as many frees as allocations); the port
+    (Parts on the heap and as a local, 200 turns; `download.create`,
+    `finish` through `rename`'s fallback, `release`, a failing
+    `create`; `httpcache.open`/`close` 20 times: 1520 allocations,
+    1520 frees); nebula's 44_io_documents and 56_filedialog, which
+    leak the same blocks (fonts, the app's state) with the same counts
+    on 914b697c9 and on HEAD. Tests 37, 40, 42, 43 and 525 fail their
+    own memory checks under the debug allocator on 914b697c9 too.
 
 **15. L1: the raw boundary** (LANG 4.7, 6.1). *Delivers*: `unsafe fn`
 and its function type; `@spawnThread`, `@arenaSwitch`, `@alignCast`
