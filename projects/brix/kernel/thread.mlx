@@ -101,11 +101,15 @@
 // (`owner`, and the holder's list of `lenders`), so the holder is served
 // as the best of those that wait for it, where it waits itself, and
 // lends that on to the holder of the word it waits for, CHAIN threads on
-// at most (a ring of threads that wait for each other ends there). What
-// is lent is found anew where a lender comes or goes: `lend`, `dequeue`,
-// and `inherit`, by which the waiters of a word that was handed over
-// lend to its new holder. The audit holds the buckets' order and the
-// lists.
+// at most (a ring of threads that wait for each other ends there). A
+// holder's lenders are in the order of what they are served by, so what
+// is lent is its first lender's, found in one look where a lender comes
+// or goes: `lend`, `dequeue`, and `inherit`, by which the waiters of a
+// word that was handed over lend to its new holder. A wake of every
+// waiter, a hand-over and a holder's end so take a step or two a waiter
+// under the kernel's lock while the waiters are served by one rank, and
+// not a look at every other waiter for each. The audit holds the
+// buckets' order and the lists'.
 const wait = @import("./wait.mlx")
 const layout = @import("../layout.mlx")
 const frame_module = @import("./frame.mlx")
@@ -316,7 +320,8 @@ pub const Thread = struct {
     // lend it which wait for a word it holds (0: none does). The thread
     // it lends to itself while it waits with the flag owner (`owner`: a
     // slot + 1; 0: none), its neighbours among that thread's lenders, and
-    // the first of its own (slots + 1; 0: none). When its wait on a word
+    // the first of its own, the one served by the highest rank (slots + 1;
+    // 0: none). When its wait on a word
     // began (Threads.waits then), and that wait's flags (WaitFlags).
     rank: u8
     lent: u8
@@ -570,8 +575,9 @@ pub const Broken = struct {
     pub const RANKS: usize = 12
     // What is lent: a thread that lends and waits on no word, or lends
     // to a slot that is not in use or to itself; a list of lenders whose
-    // links or whose threads do not say that list; a thread that is
-    // lent a rank and has no lender.
+    // links or whose threads do not say that list, or that has a thread
+    // before one served by a higher rank; a thread that is lent a rank
+    // and has no lender.
     pub const LENT: usize = 13
 }
 
@@ -639,8 +645,12 @@ pub const Threads = struct {
     used: usize
     worded: usize
     // How many waits on words began (a wait's place among those served
-    // by the same rank: Thread.waited).
+    // by the same rank: Thread.waited), and how many times a thread that
+    // waited took another place in its bucket because of what it was lent
+    // (a walk along a bucket that ended a wait looks at it: the thread it
+    // would go on with may be elsewhere).
     waits: u64
+    places: u64
 
     // The slots of a table for `processors` running the kernel (one at
     // least), within what an id's slot field holds.
@@ -679,6 +689,7 @@ pub const Threads = struct {
     fn emptyBuckets(self: *Self) -> void {
         self.*.worded = 0
         self.*.waits = 0
+        self.*.places = 0
         var k: usize = 0
         while k < BUCKETS {
             self.*.buckets[k] = Bucket.{ .first = 0, .last = 0 }
@@ -966,7 +977,7 @@ pub const Threads = struct {
         const t = &self.*.records[slot]
         if t.*.wordKey == 0 { return }
         self.unplace(slot)
-        if t.*.owner != 0 { _ = self.unlend(slot) }
+        if t.*.owner != 0 { self.unlend(slot) }
     }
 
     // The thread in `slot`, which waits on a word, waits on the word at
@@ -985,56 +996,64 @@ pub const Threads = struct {
     // over or the word is handed to another (`inherit`).
     pub fn lend(self: *Self, slot: usize, to: usize) -> void {
         const rank = self.*.records[slot].served()
-        self.link(slot, to)
-        if rank > self.*.records[to].lent { _ = self.relend(to) }
+        self.joinLenders(slot, to)
+        if rank > self.*.records[to].lent { self.relend(to) }
     }
 
-    // The thread in `slot` among the lenders of the one in `to`.
-    fn link(self: *Self, slot: usize, to: usize) -> void {
+    // The thread in `slot` among the lenders of the one in `to`: before
+    // the first that is served by no higher rank than it (their order
+    // among equals says nothing).
+    fn joinLenders(self: *Self, slot: usize, to: usize) -> void {
         const t = &self.*.records[slot]
         const holder = &self.*.records[to]
+        const rank = t.served()
+        var before: u32 = 0
+        var after = holder.*.lenders
+        while after != 0 {
+            const other = &self.*.records[@intCast(usize, after) - 1]
+            if other.served() <= rank { break }
+            before = after
+            after = other.*.lendNext
+        }
         t.*.owner = @intCast(u32, to + 1)
-        t.*.lendPrev = 0
-        t.*.lendNext = holder.*.lenders
-        if holder.*.lenders != 0 { self.*.records[@intCast(usize, holder.*.lenders) - 1].lendPrev = @intCast(u32, slot + 1) }
-        holder.*.lenders = @intCast(u32, slot + 1)
+        t.*.lendPrev = before
+        t.*.lendNext = after
+        if before != 0 { self.*.records[@intCast(usize, before) - 1].lendNext = @intCast(u32, slot + 1) } else { holder.*.lenders = @intCast(u32, slot + 1) }
+        if after != 0 { self.*.records[@intCast(usize, after) - 1].lendPrev = @intCast(u32, slot + 1) }
     }
 
-    // The thread in `slot` (one that lends) lends no more: whether a
-    // thread changed its place in a bucket for it.
-    fn unlend(self: *Self, slot: usize) -> bool {
+    // The thread in `slot` out of the lenders of the one it lends to:
+    // that one's slot (what it was lent is `relend`'s to find).
+    fn quitLenders(self: *Self, slot: usize) -> usize {
         const t = &self.*.records[slot]
         const to = @intCast(usize, t.*.owner) - 1
-        const holder = &self.*.records[to]
-        if t.*.lendPrev != 0 { self.*.records[@intCast(usize, t.*.lendPrev) - 1].lendNext = t.*.lendNext } else { holder.*.lenders = t.*.lendNext }
+        if t.*.lendPrev != 0 { self.*.records[@intCast(usize, t.*.lendPrev) - 1].lendNext = t.*.lendNext } else { self.*.records[to].lenders = t.*.lendNext }
         if t.*.lendNext != 0 { self.*.records[@intCast(usize, t.*.lendNext) - 1].lendPrev = t.*.lendPrev }
         t.*.owner = 0
         t.*.lendNext = 0
         t.*.lendPrev = 0
-        // (Only the best of its lenders is what a holder was lent.)
-        if t.served() < holder.*.lent { return false }
-        return self.relend(to)
+        return to
     }
 
-    // What is lent to the thread in `slot` found anew: the highest rank
-    // its lenders are served by. Where that changes what the thread is
-    // served by itself, it takes its new place in the bucket it waits
-    // in, and what it lends in its turn is found anew, CHAIN threads on
-    // at most. Whether a thread changed its place in a bucket.
-    fn relend(self: *Self, slot: usize) -> bool {
-        var moved = false
+    // The thread in `slot` (one that lends) lends no more.
+    fn unlend(self: *Self, slot: usize) -> void {
+        const to = self.quitLenders(slot)
+        // (Only the best of its lenders is what a holder was lent.)
+        if self.*.records[slot].served() >= self.*.records[to].lent { self.relend(to) }
+    }
+
+    // What is lent to the thread in `slot` found anew: the rank its first
+    // lender is served by. Where that changes what the thread is served
+    // by itself, it takes its new place in the bucket it waits in
+    // (`places` counts that) and among the lenders of the thread it lends
+    // to, and what it lends in its turn is found anew, CHAIN threads on at
+    // most.
+    fn relend(self: *Self, slot: usize) -> void {
         var at = slot
         var depth: usize = 0
         while depth < CHAIN {
             const t = &self.*.records[at]
-            var lent: u8 = 0
-            var k = t.*.lenders
-            while k != 0 {
-                const lender = &self.*.records[@intCast(usize, k) - 1]
-                const rank = lender.served()
-                if rank > lent { lent = rank }
-                k = lender.*.lendNext
-            }
+            const lent: u8 = if t.*.lenders == 0 { 0 } else { self.*.records[@intCast(usize, t.*.lenders) - 1].served() }
             if lent == t.*.lent { break }
             const before = t.served()
             t.*.lent = lent
@@ -1044,42 +1063,42 @@ pub const Threads = struct {
                 const address = t.*.wordAddress
                 self.unplace(at)
                 self.place(at, key, address)
-                moved = true
+                self.*.places += 1
             }
             if t.*.owner == 0 { break }
-            at = @intCast(usize, t.*.owner) - 1
+            const to = self.quitLenders(at)
+            self.joinLenders(at, to)
+            at = to
             depth += 1
         }
-        return moved
     }
 
     // The word at `address` of the space `key` was handed to the thread
     // in `to` (memory_wake's hand-over wrote its id there): the threads
-    // that wait on the word and lend, lend to that one from now on.
+    // that wait on the word and lend, lend to that one from now on. (From
+    // the bucket's end, the lowest rank first: each then goes before the
+    // ones that went before it, in one look.)
     pub fn inherit(self: *Self, key: usize, address: usize, to: usize) -> void {
-        var at = self.waiter(key, address, 0, true)
+        const b = &self.*.buckets[bucketOf(key, address)]
+        var at = b.*.last
         while at != 0 {
             const slot = @intCast(usize, at) - 1
             const t = &self.*.records[slot]
-            const following = t.*.wordNext
-            if t.*.owner != 0 && @intCast(usize, t.*.owner) != to + 1 && slot != to {
-                const moved = self.unlend(slot)
-                self.link(slot, to)
-                // (A thread that changed its place may be the one that
-                // followed: from the bucket's start again, past those
-                // that lend to the new holder already.)
-                if moved {
-                    at = self.waiter(key, address, 0, true)
-                    continue
-                }
-            }
-            at = self.waiter(key, address, following, false)
+            at = t.*.wordPrev
+            if t.*.wordKey != key || t.*.wordAddress != address || t.*.owner == 0 || @intCast(usize, t.*.owner) == to + 1 || slot == to { continue }
+            const placed = self.*.places
+            self.unlend(slot)
+            self.joinLenders(slot, to)
+            // (A thread that changed its place may be the one to go on
+            // with: from the bucket's end again, past those that lend to
+            // the new holder already.)
+            if self.*.places != placed { at = b.*.last }
         }
-        _ = self.relend(to)
+        self.relend(to)
     }
 
-    // The first of the threads that lend to the one in `slot` (its slot
-    // + 1; 0: none does).
+    // The first of the threads that lend to the one in `slot`, the one
+    // served by the highest rank (its slot + 1; 0: none does).
     pub fn lender(self: *const Self, slot: usize) -> u32 { return self.*.records[slot].lenders }
 
     // The thread in `slot` out of its bucket, and the threads that lend
@@ -1112,6 +1131,16 @@ pub const Threads = struct {
             at = t.*.wordNext
         }
         return 0
+    }
+
+    // The waiter of the word at `address` of the space `key` to go on
+    // with once one has left its bucket: from `following` on, which came
+    // behind it; from the bucket's start when a thread took another place
+    // in a bucket since `placed` was read (the one that went lent it its
+    // rank: it may be `following`, or stand before it now).
+    pub fn waiterAfter(self: *const Self, key: usize, address: usize, following: u32, placed: u64) -> u32 {
+        if self.*.places != placed { return self.waiter(key, address, 0, true) }
+        return self.waiter(key, address, following, false)
     }
 
     // Every slot free (the ids stay: the generations go on).
@@ -1343,7 +1372,8 @@ pub const Threads = struct {
         }
         if linked != worded { return Broken.WORDS << 16 }
         // What is lent: every thread that lends is on the list of the
-        // thread it lends to, once, and the lists have no other.
+        // thread it lends to, once, and the lists have no other and no
+        // thread before one served by a higher rank.
         var listed: usize = 0
         k = 0
         while k < self.*.capacity {
@@ -1353,7 +1383,7 @@ pub const Threads = struct {
                 while at != 0 {
                     if @intCast(usize, at) > self.*.capacity || listed == lending { return broken(Broken.LENT, k) }
                     const t = &self.*.records[@intCast(usize, at) - 1]
-                    if @intCast(usize, t.*.owner) != k + 1 || t.*.lendPrev != before { return broken(Broken.LENT, @intCast(usize, at) - 1) }
+                    if @intCast(usize, t.*.owner) != k + 1 || t.*.lendPrev != before || (before != 0 && self.*.records[@intCast(usize, before) - 1].served() < t.served()) { return broken(Broken.LENT, @intCast(usize, at) - 1) }
                     listed += 1
                     before = at
                     at = t.*.lendNext
