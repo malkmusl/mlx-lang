@@ -7,9 +7,11 @@
 # file, the serial console's shell, a sleeper), holds the screen for the
 # splash's minimum before mlx-console takes it, answers impulsectl over
 # its FIFO (status, stop, start, a message for the screen), shows the
-# shutdown on the screen and powers the machine off through system_power. The screen is dumped through QEMU's monitor: the splash's
-# picture while the services start, then mlx-console's prompt, pixel for
-# pixel what the host draws for it.
+# shutdown on the screen and powers the machine off through system_power,
+# its NVMe disk told first (QEMU's own trace says that the notification
+# came: kernel/nvme.mlx, beginShutdown). The screen is dumped through
+# QEMU's monitor: the splash's picture while the services start, then
+# mlx-console's prompt, pixel for pixel what the host draws for it.
 #
 #   tools/check_brix_init.sh [compiler]
 set -euo pipefail
@@ -124,7 +126,10 @@ PY
 rm -f "$work/input"
 mkfifo "$work/input"
 : > "$work/serial.txt"
+truncate -s 4M "$work/nvme.img"
 qemu-system-x86_64 -m 256M -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot -cpu max -serial stdio \
+    -drive id=nvm,file="$work/nvme.img",format=raw,if=none -device nvme,serial=brixnvme,drive=nvm \
+    -trace pci_nvme_del_sq -trace pci_nvme_del_cq -trace pci_nvme_mmio_shutdown_set -D "$work/trace.txt" \
     -kernel "$work/brix.img" < "$work/input" > "$work/serial.txt" 2>&1 &
 qemu_pid=$!
 exec 3> "$work/input"
@@ -234,4 +239,11 @@ for (( i = 0; i < 100; i++ )); do kill -0 "$qemu_pid" 2> /dev/null || break; sle
 kill -0 "$qemu_pid" 2> /dev/null && fail "QEMU did not power off"
 qemu_pid=
 echo "ok   impulsectl poweroff stops the services and the kernel powers the machine off (system_power)"
+output | to_end grep -q '^brixOS: the NVMe disks shut down (1 of 1)$' || fail "the kernel does not say that the NVMe disk was shut down"
+# (Some builds of QEMU have no traces to a file: the kernel's line alone.)
+if [[ -s $work/trace.txt ]]; then
+    seen=$(grep -o 'pci_nvme_del_sq\|pci_nvme_del_cq\|pci_nvme_mmio_shutdown_set' "$work/trace.txt" | tr '\n' ' ')
+    [[ $seen == 'pci_nvme_del_sq pci_nvme_del_cq pci_nvme_mmio_shutdown_set ' ]] || fail "the NVMe controller saw \"$seen\", not its queues deleted and then the shutdown"
+fi
+echo "ok   the NVMe disk's queues deleted, its controller told of the shutdown and waited for, before the power goes"
 echo PASS
