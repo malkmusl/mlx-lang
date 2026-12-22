@@ -1364,6 +1364,8 @@ in the queue, or `readied`.
 | (b), the taker passes over a thread a processor is `on` (and goes back to its idle loop), `on` cleared under the queue's lock before A's own take (added by the check) | 52 | nothing |
 | the same, `on` cleared by a plain store before A's take (added by the check) | 52 | nothing |
 | `take_first`: the same, `on` cleared after A's take of its next thread (added by the check) | 25 | the thread left in the queue, nobody to take it |
+| a yield (the thread gives way ready, queued by A itself): every write, and `on`, before or in the hold that queues it (added by the check) | 30 | nothing |
+| `yield_late`: step 18's order for a yield (`suspend`: registers, `become(ready)`; `switchFrom`: `charge`, `leaveEnded`'s `on`), the taker does not wait (added by the check) | 34 | A writes the record (the charge) while B runs it |
 
 Both ways out stand. Way (b) needs rules the plan's sentence did not
 say: `on` is cleared after the processor's last write to the record and
@@ -1643,6 +1645,17 @@ all eleven, and changed:
   (after the last write, before the own take; a release store), and
   step 27's text says so now. Fixed too: A's take ended A's steps, so no
   order could put a step after it.
+- **F7 has a second door: a thread that gives way ready.** Step 27 (2)
+  takes `thread_yield` and the switch a yield makes off the big lock, and
+  the fast path's switch takes threads from the ready queue without it,
+  also a thread a slice's end made ready. `suspend` makes a yielding
+  thread ready (`become`, the queue) before `switchFrom` charges its
+  turn into the record (`userCycles`, `cpuTime`) and `leaveEnded` clears
+  `on`: off the lock another processor takes and runs it in between, and
+  two charges of one record race. Rule (a) as worded covered only the
+  step that marks a thread asleep. Added: `yield_late` (caught) and the
+  yield with every write before or in its queue step (nothing); step
+  27's text has the rule for a thread that gives way ready now.
 - **L1: BY_ADDRESS was never run where it differs from LET_GO.** Every
   BY_ADDRESS run had all holders' buckets below A, where it lets A go
   before the first re-place. Added: runs where it keeps A (chain 1 with

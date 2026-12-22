@@ -4995,7 +4995,15 @@ or of step 18 as it is being built, which is right under the big lock:
   marks the thread blocked first, then writes `inCall`, and `switchTo`
   charges its turn after; the big lock makes that safe, which a late
   `inCall` on a running thread would not be (`deliverNative` completes a
-  call it finds `inCall`).
+  call it finds `inCall`). **The same for a thread that gives way
+  ready** (a yield, `thread_yield` off the lock; a slice's end, whose
+  thread the fast path's switch can take): the step under the queue's
+  lock that queues it comes after the processor's last write to its
+  record, and clears `on` in its hold. Today `suspend` makes it ready
+  (`become`) and `switchFrom` charges its turn after (`userCycles`,
+  `cpuTime`): off the lock another processor takes it in between, and
+  the two charges of one record race (`probes/g4/f7_take.mlx`,
+  `yield_late`, added by the check of G4's follow-up).
 - **A move** (`memory_move`, call 95, `memory_requeue` as built) takes
   both buckets' locks by address, one when both words hash to one bucket,
   and puts each thread into the destination's bucket under that bucket's
