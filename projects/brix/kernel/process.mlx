@@ -1899,6 +1899,17 @@ pub const Process = struct {
 
     // ---- loading ----
 
+    // Where the noted part of a packed file that begins at `page` ends; 0
+    // when none begins there.
+    fn imageEnd(page: usize) -> usize {
+        var part: usize = 0
+        while part < imagePartCount {
+            if imageParts[part].start == page { return imageParts[part].end }
+            part += 1
+        }
+        return 0
+    }
+
     // The segments of `elf` into `target`, `bias` added to their addresses
     // (a shared object's); the end of the highest, or 0 when one does not
     // fit or memory is out. The program's own (`program`) say where its
@@ -1916,16 +1927,15 @@ pub const Process = struct {
                 if !segment.fits(elf.*.size, MMAP_BASE) { return 0 }
                 if program && segment.offset == 0 { self.*.programHeaders = segment.address + elf.headerOffset() }
                 // The whole pages of the file's bytes, where the file is
-                // a packed one and the segment lies in memory as in the
-                // file (its address and its offset the same within a
-                // page): left to the first touch of each (imagePage).
-                // What is copied now is the part of a page before them
-                // and the one after.
+                // a packed one (Segment.wholePages): left to the first
+                // touch of each (imagePage). What is copied now is the
+                // part of a page before them and the one after.
                 var from = segment.address + segment.fileSize
                 var to = from
-                if file != vfs.Vfs.NONE && imagePartCount < IMAGE_PARTS && segment.address % Page.SIZE == segment.offset % Page.SIZE && Page.up(segment.address) < Page.down(from) {
-                    from = Page.up(segment.address)
-                    to = Page.down(segment.address + segment.fileSize)
+                const whole = segment.wholePages()
+                if file != vfs.Vfs.NONE && imagePartCount < IMAGE_PARTS && whole.0 < whole.1 {
+                    from = whole.0
+                    to = whole.1
                     imageParts[imagePartCount] = Region.{ .start = from, .end = to, .kind = RegionKind.IMAGE, .object = Image.word(file, (segment.offset + from - segment.address) / Page.SIZE, segment.flags & Segment.WRITE != 0) }
                     imagePartCount += 1
                 }
@@ -1966,6 +1976,15 @@ pub const Process = struct {
                 if elf.segment(k, &segment) && (segment.flags & Segment.WRITE != 0) == writable {
                     var page = Page.down(segment.address + bias)
                     while page < segment.address + bias + segment.memorySize {
+                        // (Not page by page over what is mapped at its
+                        // first touch, with its own right then: nothing
+                        // is there yet, and a program may have a hundred
+                        // thousand such pages.)
+                        const past = imageEnd(page)
+                        if past != 0 {
+                            page = past
+                            continue
+                        }
                         target.allowWrite(page, writable)
                         page += Page.SIZE
                     }
@@ -2073,6 +2092,43 @@ pub const Process = struct {
         return Strings.{ .items = items, .count = count, .owner = self }
     }
 
+    // The file of the dynamic loader the program names (PT_INTERP);
+    // NONE when it names none, or one that is not there.
+    fn loaderOf(elf: *const Elf) -> usize {
+        var path: [Elf.PATH]u8 = undefined
+        if elf.interpreter(&path, Elf.PATH) == 0 || path[0] != 47 { return vfs.Vfs.NONE }
+        const found = vfs.fileSystem().resolve(vfs.Vfs.ROOT, &path)
+        return if found < 0 { vfs.Vfs.NONE } else { @bitCast(usize, found) }
+    }
+
+    // Before a call starts the program in the file `node` (load), with
+    // nothing done yet: Vfs.AGAIN when a chunk that load reads of a
+    // packed one, or of the loader it names, is not unpacked. This
+    // processor unpacks it on its way out, the kernel let go, and the
+    // call is made again (Vfs.wants); so a start holds the kernel for no
+    // chunk's unpacking. (Once they are there they stay: a later start
+    // looks at one word.)
+    pub fn wanted(node: usize) -> usize {
+        const file = vfs.fileSystem().packedOf(node)
+        if file < archive.MAX_FILES && archive.files().*.starts[file] { return vfs.Vfs.READY }
+        if partsWanted(node) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+        const elf = Elf.open(node)
+        if !elf.isProgram() { return vfs.Vfs.READY }
+        const loader = loaderOf(&elf)
+        if loader != vfs.Vfs.NONE && partsWanted(loader) == vfs.Vfs.AGAIN { return vfs.Vfs.AGAIN }
+        if file < archive.MAX_FILES { archive.files().*.starts[file] = true }
+        return vfs.Vfs.READY
+    }
+
+    // Elf.wants for the one file `node`, no more once it was READY.
+    fn partsWanted(node: usize) -> usize {
+        const file = vfs.fileSystem().packedOf(node)
+        if file >= archive.MAX_FILES || archive.files().*.parts[file] { return vfs.Vfs.READY }
+        const wants = Elf.wants(node)
+        if wants == vfs.Vfs.READY { archive.files().*.parts[file] = true }
+        return wants
+    }
+
     // The program in the file `node` loaded into a new address space,
     // which becomes the process's and the one in use (the old one freed).
     // The strings may be in the old one (execve's).
@@ -2087,17 +2143,11 @@ pub const Process = struct {
         // /system/programs/libmlxc.so.1; our own programs name none, they
         // are static on brixOS). One that is not there is no loader: the
         // program starts at its own entry.
-        var path: [256]u8 = undefined
         var interpreter: Elf = undefined
-        var named = elf.interpreter(&path, 256)
-        if named > 0 {
-            const found = if path[0] == 47 { vfs.fileSystem().resolve(vfs.Vfs.ROOT, &path) } else { @intCast(isize, -1) }
-            if found < 0 {
-                named = 0
-            } else {
-                interpreter = Elf.open(@bitCast(usize, found))
-                if !interpreter.isProgram() || !interpreter.isShared() { return Loaded.not_a_program }
-            }
+        const named = loaderOf(&elf)
+        if named != vfs.Vfs.NONE {
+            interpreter = Elf.open(named)
+            if !interpreter.isProgram() || !interpreter.isShared() { return Loaded.not_a_program }
         }
         const target = Space.create()
         if !target.isValid() { return Loaded.no_memory }
@@ -2110,7 +2160,7 @@ pub const Process = struct {
         self.*.interpreterBase = 0
         self.*.programHeaderCount = elf.headerCount()
         var loaded = highest != 0
-        if loaded && named > 0 {
+        if loaded && named != vfs.Vfs.NONE {
             // It starts first (with the program's own entry in AT_ENTRY).
             loaded = self.loadSegments(target, &interpreter, INTERPRETER_BASE, false) != 0
             self.*.interpreterBase = INTERPRETER_BASE
@@ -2122,7 +2172,8 @@ pub const Process = struct {
         fresh.init()
         var part: usize = 0
         while loaded && part < imagePartCount {
-            loaded = fresh.insert(imageParts[part])
+            // (Two segments of one address are no program's.)
+            loaded = fresh.insertDisjoint(imageParts[part])
             part += 1
         }
         const stack = if !loaded { 0 } else { self.buildStack(target, arguments, environment) }

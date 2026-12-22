@@ -686,18 +686,24 @@ page fault in a program's image), by the thread that needs it:
   claimed and comes again; whoever publishes first is kept. A claim
   whose processor found nothing to run on its way out (the thread
   that asked ended) and halts is taken back by the next processor
-  that claims: no chunk waits for a processor that sleeps. Where the
-  kernel itself needs a chunk (an ELF header and the pages a segment
-  starts and ends in, a page the kernel prepares for a call) it
-  unpacks that one with the kernel held (`Store.fetch`).
+  that claims: no chunk waits for a processor that sleeps. A call that
+  needs many chunks asks for them the same way before it does anything:
+  a start of a program for those with its headers, the partial pages of
+  its segments and its loader (`Process.wanted`: process_spawn,
+  process_replace, execve), a file cut to a size for the ones before
+  that size, a clone (FICLONE) and a snapshot onto a disk for the whole
+  files (`Vfs.wantsWhole`, `Vfs.wantsTree`). Where the kernel itself
+  needs a chunk after that (a page of a program it prepares for a call)
+  it unpacks that one with the kernel held (`Store.fetch`).
 - **The memory.** When a chunk is published, the pages of the archive
   that its packed bytes lay in, and no other chunk's that is not
   unpacked yet, go back to the frames (`Store.reclaim`,
   `Frames.reclaim`): a file that was read whole costs its size less
   its packed size (but the table's pages and the page its packed bytes
   end in), not both. The unpacked chunks stay: they are the file from
-  then on, and nothing is unpacked twice. (An archive the firmware
-  loaded beyond the frames the kernel counts keeps its pages.)
+  then on, and nothing is unpacked twice. (Where two records of a
+  damaged archive name the same bytes, `Archive.apart`, the pages of
+  those files stay the archive's: somebody else reads them.)
 - **A program** started from a packed file costs what it touches: its
   whole pages are regions of kind `IMAGE` (regions.mlx; the file and
   the page in the region's word), filled from the store at the first
@@ -715,15 +721,19 @@ page fault in a program's image), by the thread that needs it:
   its checksum) is marked and said once in the log (`archive: NAME:
   chunk K is damaged (its packed bytes do not unpack): a read of it
   fails`): a read gives the bytes before it and then `io_error` (EIO),
-  a mapping of the file fails, a program that touches it ends by the
-  fault (SIGSEGV), and everything else goes on. No memory for a chunk
-  is the same error for that call, and tried again by the next.
+  a mapping of the file fails, a copy that begins at it, a clone and a
+  write are the same error (a file cut before the chunk is whole
+  again), a program that touches it ends by the fault (SIGSEGV), and
+  everything else goes on. No memory for a chunk is the same error for
+  a read, `no_space` for a write, and tried again by the next.
 - A packed file that is written to becomes a file of its own that
   shares the chunks' pages until they are written (copy on write, as
   between files; `Vfs.copyUp`): the write is put off the same way
   until every chunk is unpacked (`Descriptors.write`), so the
   writer pays for them and nobody else. A file emptied (opened to be
-  written anew) unpacks nothing.
+  written anew) unpacks nothing, one cut to a size what is before it.
+- A file of 4 GiB or more is stored as it is (`chunks.MOST`): the
+  kernel's tables number the pages of a smaller one.
 
 Measured in QEMU (TCG, 2 GiB; a file of 400 MiB that packs into 113
 and a program of 286 MiB that packs into 81 and touches 74 pages of
