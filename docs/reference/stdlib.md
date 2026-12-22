@@ -217,6 +217,20 @@ called, and is read into memory for its tables; `std.turns` finds the
 arena by asking the kernel of each page (`mincore`); and `fail` needs no
 signal on any system, it calls the handler itself
 (`tools/check_brix_crash.sh` runs the host's crashes there).
+After its frames every report says the build id of its program, when it
+has one (the GNU build-id note mlx-ld writes: `voyager build-id 8ecc...`),
+and of each other file a frame was left unnamed in. It says which build
+crashed, and `mlx-name-frames REPORT` (`tools/name-frames`) names
+FILE+0xOFFSET frames from the twin with the symbols that says the same
+id: a stripped program's, and any program's whose handler failed while
+it named them. A handler that fails runs again and says what is left:
+the frames from there as the file and the offset; the signal and the
+address in place of a reason it had not said yet; after a second
+failure the frames as their addresses; and without memory for a report
+one line with the signal, the address and where the program stopped.
+`MLX_CRASH_TEST_FAULT=1`...`5` in a program's environment makes the
+handler fail at each of those places (the checks' own, as
+`MLX_LIVE_TEST_CLOCK` is).
 
 `std.diagnostics` (`std/src/diagnostics.mlx`) is the one closed interface
 the runtime's diagnostics write through, for the processor and the GPU
@@ -2356,7 +2370,10 @@ distrust-after date; authorities that all sign one another, whose
 search stops after `x509.SIGNATURES_MAX` signatures; a root's own basic
 constraints, key usage and path length; what `x509.explain` says of
 each, control characters of a certificate's names written "?") in
-`558_x509_paths_runtime.mlx`; std.sql, the SQLite-compatible engine under
+`558_x509_paths_runtime.mlx`, and on chains whose server left an issuer
+out, fetched from where the certificate names it (`x509.verifyFetching`,
+std.http.issuers; "Issuers a server left out" below) in
+`559_x509_aia_runtime.mlx`; std.sql, the SQLite-compatible engine under
 mlx-sqlite3, in `372_sql_runtime.mlx`
 
 **Normative source:** none yet (RFC 8017 for RSA; `tools/check_gcrypt.sh`
@@ -2453,7 +2470,13 @@ chain verified against the system's CA bundle (std.platform's
 `/system/settings/certificates` on brixOS, loaded when first needed) or a
 trust store given (`setTrustStore`), and refused otherwise unless
 `insecure` is set (why in `tlsFailure` and `certificateFlags`, in words
-in `tlsReason`: "certificate: unknown authority (GTS Root R1)"). https://
+in `tlsReason`: "certificate: unknown authority (GTS Root R1)"). An
+intermediate certificate the server left out is fetched from the http://
+address its certificate names (`fetchIssuers`, on unless a program sets
+it false; never for an `insecure` session; `std.http.issuers` below),
+and the reason says when it could not be ("certificate: unknown
+authority (WR2); the issuer could not be fetched from pki.goog (status
+404)"). https://
 goes through an HTTP proxy by CONNECT when the session is given one
 (`setProxy`, `clearProxy`; `std.http.proxy` below): the TLS handshake,
 its server name the origin's, runs in the tunnel, and the connection is
@@ -2501,6 +2524,97 @@ environment and the settings file, then a session through a CONNECT
 relay of its own (credentials, 407, 405, an answer that is not HTTP,
 hosts that go direct, a TLS server that asks for P-384 by a
 HelloRetryRequest).
+
+### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
+
+A server is to send every certificate between its own and a root; some
+leave an intermediate out, and its certificate then says where the
+issuer's is offered (the authorityInfoAccess extension's caIssuers, an
+http:// address; `x509.caIssuers(&certificate, n, &range)` reads the
+n-th). `x509.verifyPath` and `verifyChain` search with what the server
+sent and the trust store alone. `x509.verifyFetching(store, chain,
+&count, room, host, moment, &issuers)` is the same search for a chain
+with room for more: when it found no path to an anchor, it asks the
+fetcher of `issuers` (`issuersInit(&issuers, allocator, fetcher)`,
+`issuersFree`) for the issuer of the certificate the path stopped at,
+lets what came join the chain's candidates (`count` grows) and searches
+again. std.x509 imports no HTTP: the fetcher is an interface,
+`x509.IssuerFetcher` (a context and `fetch(context, url, &answer) ->
+Fetched`: `answer` with the bytes in the room given, `redirect` with the
+new address there, or `noConnection`, `timeout`, `noAnswer`, `status`,
+`tooLarge`, `refused`), which the layer above fills. The rules are
+std.x509's, whatever the fetcher:
+
+- nothing is fetched when a path to an anchor was found, also one with
+  something wrong (expired, the wrong name), nor for a certificate that
+  names itself as its issuer, nor after the search gave up or met an
+  anchor that distrusts the chain;
+- only an http:// address (`issuerAddressAllowed`): never https or
+  another scheme, whether the certificate or a redirect names it, no
+  user or password, at most `ISSUER_URL_MAX` (512) bytes, printable
+  ASCII without blanks or backslashes;
+- at most `FETCHES_MAX` (4) fetches for one chain, a redirect counting
+  as one and held to the same rules; no address is asked twice, so a
+  certificate that names its own address, two that name each other and
+  a redirect in a circle end the fetching;
+- an answer of at most `FETCH_BYTES_MAX` (64 KiB): a certificate in DER,
+  several, or a certs-only PKCS #7 (application/pkix-cert,
+  application/pkcs7-mime), PEM of either tolerated
+  (`x509.certificatesIn`). Of it only what may have issued the
+  certificate asked for is taken (and, of a PKCS #7, what may have
+  issued those), and nothing the chain has already;
+- a fetched certificate is trusted for nothing: it is a candidate like
+  one the server sent, and the path must still end at an anchor of the
+  store and pass every check (dates, constraints, key usages, the
+  anchor's distrust). The `SIGNATURES_MAX` signatures of a search are
+  for all the searches of one chain together.
+
+An issuer that was fetched and then stood on a path with nothing wrong
+is kept for the life of the process (16 certificates, 32 KiB;
+`keptIssuers`, `forgetIssuers`) and tried before the network the next
+time, a candidate like any other. `x509.explainFetching` says what `explain`
+says and, when no authority was found, what became of the fetching:
+"unknown authority (WR2); the issuer could not be fetched from pki.goog
+(no connection)" (or "no answer in time", "status 404", "more than 64
+KiB", "no answer that is HTTP"), "; what pki.goog sent for the issuer is
+not a certificate", "; the certificate fetched from pki.goog is not the
+issuer", "; the issuer's address is not http://", "; the issuer's
+address has a user or password in it", "; the issuer's address redirects
+to one asked already", "; no more than 4 issuers are fetched for a
+chain"; the host's name with control characters written "?", as the
+certificates' names are.
+
+std.tls checks the server's chain with it once the client has a fetcher
+(`tls.setIssuerFetcher(&client, fetcher)`; `issuerCount` says how many
+issuers joined, `explainCertificate` the words above); without one
+nothing is fetched. `std/src/http/issuers.mlx` is the fetcher over HTTP
+(`issuers.fetcher()`, or `fetcherOf(&f)` for a `Fetcher` with a time of
+its own): one GET on std.net (brixOS's own sockets there) with `Accept:
+application/pkix-cert, application/pkcs7-mime` and nothing of a
+session's state (no cookies, no credentials, no proxy), the connection
+closed after the answer; a redirect is handed back to std.x509 and not
+followed; the head at most 8 KiB, the body at most the room (a longer
+one given up at its Content-Length, unread); five seconds
+(`TIMEOUT_MS`) for the connection and the answer together.
+std.http.client's sessions use it (`fetchIssuers`), and so do wget and
+the WebKit port's loader with no change of their own; the port's
+WebSockets set it on their std.tls client. The host that is asked is
+the certificate's choice, as in a browser: a server can make its client
+send this one GET, without a body or credentials, to an http:// address
+of its choosing, and learns nothing of the answer. A program for which
+that is too much sets `fetchIssuers` false (brixOS's logpush does) or
+no fetcher.
+
+`tests/559_x509_aia_runtime.mlx` checks the rules with a fetcher of its
+own, std.http.issuers against a server in a child process (lengths,
+chunks, the connection's end, 404, too large, slow, cut short,
+redirects) and a session against a TLS server that sends only its own
+certificate; `tools/check_tls.sh` runs std.tls against `openssl
+s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
+127.0.0.1 offering the issuer (found as DER, PEM and PKCS #7 and behind
+a redirect, missing, too large, slow, another certificate, a
+certificate that names its own address, a redirect in a circle, https
+and credentials not asked), and wget against the same.
 
 ### Authentication (`std.http.auth`)
 

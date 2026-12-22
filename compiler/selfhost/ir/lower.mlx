@@ -15,11 +15,15 @@ const types_store = @import("../sema/types/store.mlx")
 const type_resolve = @import("../sema/types/resolve.mlx")
 const symbols_store = @import("../sema/symbols/store.mlx")
 const symbol_module = @import("../sema/symbols/symbol.mlx")
+const diagnostic = @import("../diagnostic.mlx")
 const scope_module = @import("../sema/symbols/scope.mlx")
 const comptime_value = @import("../sema/comptime/value.mlx")
 const comptime_module = @import("../comptime.mlx")
 const declarations = @import("../sema/declarations.mlx")
+const ownership_table = @import("../sema/ownership_table.mlx")
+const classes = @import("../sema/classes.mlx")
 const type_names = @import("../sema/type_names.mlx")
+const borrows = @import("../sema/borrows.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
 const loader_module = @import("../modules/loader.mlx")
@@ -293,7 +297,11 @@ pub const Failure = enum(u8) {
     // A global whose initial value is a threadlocal's address (MLX-E5001):
     // written when the program starts, it would be the main thread's
     // instance, for every thread.
-    thread_local_global_address
+    thread_local_global_address,
+    // A rule of the memory classes broken in a body sema did not read (a
+    // generic function's): sema/classes.mlx said it there, with its code.
+    class_rule
+    global_initializer
 }
 
 // Binding.constantTag of a constant whose value is a fault (an overflow):
@@ -859,7 +867,7 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
             const initializer = ast_store.Store.get(nodes, declaration.rhs)
             // (A tagged optional of a scalar is bytes too: the payload and
             // then its tag, writeInitialBytes.)
-            if initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.aggregate_literal || (isTaggedOptional(builder, symbol.*.typeId) && initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal) {
+            if initializer.tag == ast.Tag.array_literal || initializer.tag == ast.Tag.aggregate_literal || (initializer.tag == ast.Tag.call_expression && isLiteralTyped(builder, symbol.*.typeId)) || (isTaggedOptional(builder, symbol.*.typeId) && initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal) {
                 // An aggregate of compile-time scalars: its bytes.
                 const image = builder.*.allocator.alloc(size, 8)
                 if image != null {
@@ -894,7 +902,9 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                     builder.*.bindings = &own_bindings
                     builder.*.initImageBase = @intFromPtr(target)
                     builder.*.initSymbolIndex = symbol_index
-                    const written = writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target)
+                    // (A call of a function whose body is one `return` of a
+                    // literal over its arguments is that literal.)
+                    const written = if initializer.tag == ast.Tag.call_expression { writeInitialCall(builder, declaration.rhs, symbol.*.typeId, target) } else { writeInitialBytes(builder, declaration.rhs, symbol.*.typeId, target) }
                     builder.*.scopeOverride = saved_scope
                     builder.*.currentMethodOwner = saved_owner
                     builder.*.staticImageBase = saved_static_base
@@ -906,7 +916,7 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                         byte_count = size
                     } else {
                         builder.*.globalInits.*.length = inits_before
-                        recordUnsupportedBuiltin(builder, initializer.mainToken)
+                        if initializer.tag == ast.Tag.call_expression { globalInitializerRefused(builder, initializer.mainToken) } else { recordUnsupportedBuiltin(builder, initializer.mainToken) }
                     }
                     builder.*.initImageBase = saved_base
                     builder.*.initSymbolIndex = saved_symbol
@@ -973,6 +983,9 @@ fn globalIndexFor(builder: *LirBuilder, symbol_index: usize) -> usize {
                 } else {
                     recordUnsupportedBuiltin(builder, initializer.mainToken)
                 }
+            } else if initializer.tag == ast.Tag.call_expression {
+                // (A call that is not a literal's: said with the rule.)
+                globalInitializerRefused(builder, initializer.mainToken)
             } else if initializer.tag != ast.Tag.undefined_literal && initializer.tag != ast.Tag.null_literal {
                 recordUnsupportedBuiltin(builder, initializer.mainToken)
             }
@@ -1015,6 +1028,119 @@ fn isConstantExpression(builder: *LirBuilder, node_index: usize, depth: usize) -
 
 fn isScalarInitializer(tag: ast.Tag) -> bool {
     return tag == ast.Tag.integer_literal || tag == ast.Tag.character_literal || tag == ast.Tag.boolean_literal || tag == ast.Tag.identifier || tag == ast.Tag.named_type || tag == ast.Tag.unary_expression || tag == ast.Tag.binary_expression || tag == ast.Tag.builtin_call || tag == ast.Tag.field_expression
+}
+
+// Whether a value of `type_id` is written as a struct or an array literal
+// (a `@shared` place of one too).
+fn isLiteralTyped(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const kind = types_store.Store.get(builder.*.typeStore, type_id).*.kind
+    return kind == types_store.Kind.struct_type || kind == types_store.Kind.array
+}
+
+const INITIAL_CALL_ARGUMENTS: usize = 16
+
+// A module-level variable's initializer that is a call of no literal's
+// (MLX-E9001 with the rule). The driver says the first failure of a
+// build; each later one of these is said here, so every such variable is
+// named in one build.
+fn globalInitializerRefused(builder: *LirBuilder, token_index: usize) -> void {
+    if builder.*.unsupportedLoweringCount != 0 {
+        unsafe { classes.fail(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, token_index, diagnostic.Code.unsupported_instruction_lowering, GLOBAL_INITIALIZER_RULE) }
+        const said = classes.takeErrors()
+    }
+    recordFailure(builder, token_index, Failure.global_initializer)
+}
+
+pub const GLOBAL_INITIALIZER_RULE: []const u8 = "a module-level variable is initialized by a literal, or by a call of a function whose body is one `return` of a literal over its arguments"
+
+// A module-level variable initialized by a call (spec/00-language/
+// modules.xml): of a function whose body is one `return` of a literal
+// over its arguments (`Mutex.init()`, `Atomic(u32).init(0)`,
+// `Pair.make(2, 3)`), with arguments known when the program is built.
+// The literal's bytes are written into `target` as the variable's own
+// literal would be, the parameters being the arguments' values; the
+// function is not called. False for every other call.
+fn writeInitialCall(builder: *LirBuilder, call_index: usize, type_id: usize, target: [*]u8) -> bool {
+    const call = ast_store.Store.get(getNodes(builder), call_index)
+    if call.tag != ast.Tag.call_expression || call.extra > INITIAL_CALL_ARGUMENTS { return false }
+    const referenced = referencedSymbolIndex(builder, call.lhs)
+    if !referenced.0 { return false }
+    const symbol_index = referenced.1
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+    if symbol.*.flags & symbol_module.FLAG_FUNCTION == 0 || symbol.*.typeId == 0 { return false }
+    const function_type = types_store.Store.get(builder.*.typeStore, symbol.*.typeId)
+    if function_type.*.kind != types_store.Kind.function || function_type.*.extraLength != call.extra { return false }
+    // (What it returns is what the variable holds: the place's content
+    // for a `@shared` one.)
+    if function_type.*.lhs != type_id && function_type.*.lhs != types_store.Store.placeContent(builder.*.typeStore, type_id) { return false }
+    const candidate = inline_module.singleReturn(builder.*.loader, builder.*.symbolStore, symbol_index, call.extra)
+    if !candidate.eligible || inlineSymbolActive(builder, symbol_index) { return false }
+    // The arguments, as the variable's module has them.
+    var tags: [INITIAL_CALL_ARGUMENTS]u8 = undefined
+    var integers: [INITIAL_CALL_ARGUMENTS]isize = undefined
+    var argument = call.rhs
+    var count: usize = 0
+    while argument != ast.NONE && count < call.extra {
+        const given = lowerComptimeValue(builder, argument)
+        if given.kind != comptime_value.Kind.integer && given.kind != comptime_value.Kind.boolean { return false }
+        tags[count] = @intCast(u8, @intFromEnum(given.kind))
+        integers[count] = given.integer
+        argument = ast_store.Store.get(getNodes(builder), argument).next
+        count += 1
+    }
+    if count != call.extra { return false }
+    // The literal, read where the function is (expandInlineCall's
+    // setting): its module, its type's members, a generic type
+    // instance's scope and salt, the parameters and nothing else in sight.
+    const caller_module = builder.*.currentModuleId
+    const saved_bindings = builder.*.bindings.*.length
+    const saved_owner = builder.*.currentMethodOwner
+    const saved_floor = builder.*.bindingFloor
+    const saved_scope = builder.*.scopeOverride
+    switchToModule(builder, candidate.moduleId)
+    builder.*.currentMethodOwner = if symbol.*.ownerTypeId != 0 { symbol.*.ownerTypeId } else { lir.NONE }
+    var salt: usize = 0
+    if symbol.*.ownerTypeId != 0 {
+        const declaring = types_store.Store.instanceDeclaring(builder.*.typeStore, symbol.*.ownerTypeId)
+        if declaring != types_store.NONE {
+            builder.*.scopeOverride = types_store.Store.instanceAt(builder.*.typeStore, declaring).*.scopeAddress
+            salt = declaring + 1
+        }
+    }
+    const saved_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, salt)
+    pushInlineSymbol(builder, symbol_index)
+    builder.*.bindingFloor = saved_bindings
+    const declaration = ast_store.Store.get(getNodes(builder), candidate.declaration)
+    var parameter = declaration.lhs
+    var parameter_index: usize = 0
+    while parameter != ast.NONE && parameter_index < count {
+        const value = ast_store.Store.get(getNodes(builder), parameter)
+        pushComptimeBinding(builder, tokenPointer(builder, value.mainToken), tokenLength(builder, value.mainToken), types_store.Store.extraAt(builder.*.typeStore, function_type.*.extraStart + parameter_index), 0, tags[parameter_index], integers[parameter_index])
+        parameter = value.next
+        parameter_index += 1
+    }
+    const returned = ast_store.Store.get(getNodes(builder), candidate.returnExpression)
+    var written = false
+    if returned.tag == ast.Tag.aggregate_literal || returned.tag == ast.Tag.array_literal {
+        // (No address in it: an address word of a variable is written
+        // when the program starts, from the expression as the variable's
+        // module reads it, and this one is the function's.)
+        const inits_before = builder.*.globalInits.*.length
+        written = writeInitialBytes(builder, candidate.returnExpression, function_type.*.lhs, target)
+        if builder.*.globalInits.*.length != inits_before {
+            builder.*.globalInits.*.length = inits_before
+            written = false
+        }
+    }
+    builder.*.bindings.*.length = saved_bindings
+    builder.*.bindingFloor = saved_floor
+    builder.*.inlineStack.*.length -= 1
+    builder.*.currentMethodOwner = saved_owner
+    builder.*.scopeOverride = saved_scope
+    const restored_salt = types_store.Store.setInstanceSalt(builder.*.typeStore, saved_salt)
+    switchToModule(builder, caller_module)
+    return written
 }
 
 // A global's aggregate initializer written into `target` (zeroed, the
@@ -1095,6 +1221,11 @@ fn writeInitialBytes(builder: *LirBuilder, given_index: usize, type_id: usize, t
             index += 1
         }
         return true
+    }
+    // In a variable's image, a field or an element made by such a call
+    // (`.state = Atomic(u32).init(0)`): that call's literal, in its place.
+    if node.tag == ast.Tag.call_expression && builder.*.initImageBase != 0 && builder.*.staticImageBase == 0 && isLiteralTyped(builder, type_id) {
+        return writeInitialCall(builder, node_index, type_id, target)
     }
     if node.tag == ast.Tag.aggregate_literal {
         if value_type.*.kind != types_store.Kind.struct_type { return false }
@@ -2873,6 +3004,9 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     if node.tag == ast.Tag.nocopy_type && node.lhs != ast.NONE && ast_store.Store.get(getNodes(builder), node.lhs).tag != ast.Tag.struct_type && ast_store.Store.get(getNodes(builder), node.lhs).tag != ast.Tag.enum_type && ast_store.Store.get(getNodes(builder), node.lhs).tag != ast.Tag.union_type {
         const child = resolveTypeNode(builder, node.lhs)
         if child == 0 { return 0 }
+        // (A class constructor or a marker, as sema made it:
+        // sema/classes.mlx construct.)
+        if node.rhs != ast.NONE { return types_store.Store.qualify(builder.*.typeStore, child, node.rhs) }
         return types_store.Store.noCopy(builder.*.typeStore, child)
     }
     if node.tag == ast.Tag.array_type && node.lhs != ast.NONE {
@@ -2967,6 +3101,8 @@ fn resolveTypeNodeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if node.tag != ast.Tag.function_type { return types_store.Store.tuple(builder.*.typeStore, extra_start, count) }
         const return_type = resolveTypeNode(builder, node.extra)
         if return_type == 0 { return 0 }
+        // (`unsafe fn(...) -> R`: parser/type.mlx parseFunctionType.)
+        if node.tag == ast.Tag.function_type && node.endToken != node.mainToken { return types_store.Store.unsafeFunction(builder.*.typeStore, return_type, extra_start, count) }
         return types_store.Store.function(builder.*.typeStore, return_type, extra_start, count)
     }
     if node.tag == ast.Tag.error_union_type && node.lhs == ast.NONE && namesLocalBinding(builder, node.rhs, 0) {
@@ -3497,6 +3633,7 @@ fn lowerNode(builder: *LirBuilder, node_index: usize) -> usize {
     if node_index == ast.NONE { return lir.NONE }
     const n = ast_store.Store.get(getNodes(builder), node_index)
     const before = lir.setSource(builder.*.lir, (builder.*.currentModuleId << 32) | tokenStart(builder, n.mainToken))
+    if builder.*.currentGenericInstance != lir.NONE || builder.*.scopeOverride != 0 { checkPlaceRead(builder, node_index) }
     const result = lowerNodeHere(builder, node_index)
     const restored = lir.setSource(builder.*.lir, before)
     return result
@@ -3545,7 +3682,14 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
         return lowerBinaryOp(builder, node_index)
     }
     if n.tag == ast.Tag.call_expression {
-        return lowerCall(builder, node_index)
+        const called = lowerCall(builder, node_index)
+        // An explicit `x.deinit()` that the ownership walk took as a move
+        // of the whole binding `x` (sema/ownership.mlx): the value is
+        // dropped, so its automatic drop does not follow.
+        if ownership_table.isDeinitMove(builder.*.nodesAddress, node_index) && n.lhs != ast.NONE {
+            setBindingDropFlag(builder, ast_store.Store.get(getNodes(builder), n.lhs).lhs, 0)
+        }
+        return called
     }
     if n.tag == ast.Tag.field_expression {
         return lowerField(builder, node_index)
@@ -3562,6 +3706,7 @@ fn lowerNodeHere(builder: *LirBuilder, node_index: usize) -> usize {
     if n.tag == ast.Tag.builtin_call {
         return lowerBuiltin(builder, node_index)
     }
+    if n.tag == ast.Tag.return_statement && n.rhs != ast.NONE { checkFlow(builder, n.rhs, builder.*.currentReturnType) }
     if n.tag == ast.Tag.return_statement && builder.*.returnSlot != lir.NONE && n.rhs != ast.NONE {
         return lowerSlotReturn(builder, n.rhs)
     }
@@ -4060,6 +4205,7 @@ fn lowerAggregateLiteral(builder: *LirBuilder, node_index: usize) -> usize {
         if isUncheckedBody(builder) && node.lhs != ast.NONE { recordUnresolvedType(builder, node.lhs) }
         return lir.NONE
     }
+    checkSealedUse(builder, ast_store.Store.get(nodes, node.lhs).mainToken, type_id)
     var allocation_size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
     if allocation_size < 8 { allocation_size = 8 }
     var allocation = lir.initInst(lir.Opcode.alloca, type_id)
@@ -4187,6 +4333,7 @@ fn lowerSlice(builder: *LirBuilder, node_index: usize) -> usize {
     const node = ast_store.Store.get(getNodes(builder), node_index)
     const container_type_id = expressionType(builder, node.lhs)
     if container_type_id == 0 { return lir.NONE }
+    checkUncheckedIndex(builder, node.mainToken, container_type_id)
     const container_type = types_store.Store.get(builder.*.typeStore, container_type_id)
     if (container_type.*.kind != types_store.Kind.array && container_type.*.kind != types_store.Kind.slice && container_type.*.kind != types_store.Kind.many_pointer) { return lir.NONE }
 
@@ -4540,6 +4687,8 @@ fn lowerComptimeValue(builder: *LirBuilder, node_index: usize) -> comptime_value
             if kind == builtins.Kind.alignOf { return comptime_value.integer(@intCast(isize, types_store.Store.alignOf(builder.*.typeStore, reflected_type))) }
             if kind == builtins.Kind.bitSizeOf { return comptime_value.integer(@intCast(isize, types_store.Store.bitSizeOf(builder.*.typeStore, reflected_type))) }
             if kind == builtins.Kind.fieldCount { return comptime_value.integer(@intCast(isize, value.*.extraLength)) }
+            if kind == builtins.Kind.threadClass { return comptime_value.integer(@intCast(isize, types_store.Store.classOf(builder.*.typeStore, reflected_type))) }
+            if kind == builtins.Kind.isSendable { return comptime_value.boolean(types_store.Store.classOf(builder.*.typeStore, reflected_type) != types_store.CLASS_LOCAL) }
             if kind == builtins.Kind.offsetOf && (value.*.kind == types_store.Kind.struct_type || value.*.kind == types_store.Kind.union_type) {
                 const offset = fieldOffsetFor(builder, node.lhs, reflected_type)
                 if offset != lir.NONE { return comptime_value.integer(@intCast(isize, offset)) }
@@ -4916,6 +5065,153 @@ fn isUncheckedBody(builder: *LirBuilder) -> bool {
     return builder.*.currentGenericInstance != lir.NONE || builder.*.scopeOverride != 0
 }
 
+// The rules of the memory classes (spec/00-language/threads.xml) in a
+// body sema did not read, held with sema's own checks and words
+// (sema/classes.mlx): what one of them said stops the build at the token.
+fn classRuleSaid(builder: *LirBuilder, token_index: usize) -> void {
+    if classes.takeErrors() != 0 { recordFailure(builder, token_index, Failure.class_rule) }
+}
+
+fn currentPath(builder: *LirBuilder) -> []const u8 {
+    return loader_module.Loader.modulePath(builder.*.loader, builder.*.currentModuleId)
+}
+
+// A literal of `type_id`, or a field of it (of what it points to) read,
+// stored or taken the address of: a sealed type's are its home's.
+fn checkSealedUse(builder: *LirBuilder, token_index: usize, type_id: usize) -> void {
+    if !isUncheckedBody(builder) || type_id == 0 { return }
+    var aggregate_id = type_id
+    const value = types_store.Store.get(builder.*.typeStore, type_id)
+    if value.*.kind == types_store.Kind.pointer && value.*.lhs != 0 { aggregate_id = value.*.lhs }
+    unsafe { classes.sealedUse(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, builder.*.typeStore, builder.*.symbolStore, token_index, aggregate_id) }
+    classRuleSaid(builder, token_index)
+}
+
+// The method the field expression at `node_index` names: one of a sealed
+// type that is not `pub` is its home's (`x.deinit()` on a whole binding
+// is the drop).
+fn checkSealedMethod(builder: *LirBuilder, node_index: usize, symbol_index: usize) -> void {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag != ast.Tag.field_expression || node.lhs == ast.NONE { return }
+    const owner = symbols_store.Store.get(builder.*.symbolStore, symbol_index).*.ownerTypeId
+    if owner == 0 { return }
+    var drop = false
+    unsafe {
+        if tokenLength(builder, node.mainToken) == 6 && mem.eql(tokenPointer(builder, node.mainToken), @ptrCast([*]const u8, "deinit"), 6) && ast_store.Store.get(getNodes(builder), node.lhs).tag == ast.Tag.identifier {
+            const base_type = expressionType(builder, node.lhs)
+            drop = base_type != 0 && types_store.Store.get(builder.*.typeStore, base_type).*.kind != types_store.Kind.pointer && types_store.Store.get(builder.*.typeStore, base_type).*.kind != types_store.Kind.type_type
+        }
+        classes.sealedMethod(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, builder.*.typeStore, builder.*.symbolStore, node.mainToken, owner, symbol_index, drop)
+    }
+    classRuleSaid(builder, node.mainToken)
+}
+
+// The value at `value_node` goes where a `target` is wanted: `undefined`
+// where no such value may be made up (classes.flows).
+fn checkFlow(builder: *LirBuilder, value_node: usize, target: usize) -> void {
+    if !isUncheckedBody(builder) || value_node == ast.NONE { return }
+    // (What is given, where it is a place and could be a copy of a
+    // `@shared` one; the type of anything else is not asked for.)
+    var found: usize = 0
+    if target != 0 || isPlaceNode(builder, value_node) { found = expressionType(builder, value_node) }
+    if target == 0 && found == 0 { return }
+    unsafe {
+        classes.flows(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, builder.*.symbolStore, value_node, found, target)
+        // (The class of an address changes as the table of conversions
+        // says, MLX-E7010; every other mismatch is not held here.)
+        if found != 0 && target != 0 && !types_store.Store.isCoercible(builder.*.typeStore, found, target) && !liftsToImmutable(builder, value_node) {
+            const said = classes.conversion(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, value_node, found, target)
+        }
+    }
+    classRuleSaid(builder, ast_store.Store.get(getNodes(builder), value_node).mainToken)
+}
+
+// LOCAL to IMMUTABLE: a string literal, and the address of a module-level
+// `const` (of a field or an element of one), as sema has it
+// (declarations.liftsToImmutable).
+fn liftsToImmutable(builder: *LirBuilder, value_node: usize) -> bool {
+    const nodes = getNodes(builder)
+    const node = ast_store.Store.get(nodes, value_node)
+    if node.tag == ast.Tag.string_literal || node.tag == ast.Tag.byte_string_literal { return true }
+    if node.tag != ast.Tag.unary_expression || tokenKind(builder, node.mainToken) != lexer.Kind.ampersand { return false }
+    var at = node.lhs
+    var steps: usize = 0
+    while at != ast.NONE && steps < 64 {
+        const place = ast_store.Store.get(nodes, at)
+        if place.tag == ast.Tag.identifier {
+            if @intFromPtr(findBindingRecord(builder, tokenPointer(builder, place.mainToken), tokenLength(builder, place.mainToken))) != 0 { return false }
+            const referenced = referencedSymbolIndex(builder, at)
+            return referenced.0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & symbol_module.FLAG_CONSTANT != 0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & (symbol_module.FLAG_FUNCTION | symbol_module.FLAG_EXTERN | symbol_module.FLAG_PARAMETER) == 0
+        }
+        if place.tag != ast.Tag.field_expression && place.tag != ast.Tag.index_expression { return false }
+        // (No step through an address: the memory is the constant's.)
+        const base = expressionType(builder, place.lhs)
+        if base == 0 { return false }
+        const base_kind = types_store.Store.get(builder.*.typeStore, base).*.kind
+        if place.tag == ast.Tag.index_expression && base_kind != types_store.Kind.array { return false }
+        if place.tag == ast.Tag.field_expression && base_kind != types_store.Kind.struct_type && base_kind != types_store.Kind.tuple { return false }
+        at = place.lhs
+        steps += 1
+    }
+    return false
+}
+
+// A store to the place at `target_node` that goes through an `@immutable`
+// address (MLX-E7009).
+fn checkImmutableWrite(builder: *LirBuilder, target_node: usize) -> void {
+    if !isUncheckedBody(builder) { return }
+    const nodes = getNodes(builder)
+    var at = target_node
+    var steps: usize = 0
+    while at != ast.NONE && steps < 64 {
+        const node = ast_store.Store.get(nodes, at)
+        const through = node.tag == ast.Tag.index_expression || (node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_asterisk)
+        if through {
+            const address = expressionType(builder, node.lhs)
+            if address == 0 { return }
+            if types_store.Store.get(builder.*.typeStore, address).*.kind != types_store.Kind.array {
+                if types_store.Store.addressClass(builder.*.typeStore, address) == types_store.FLAG_IMMUTABLE {
+                    const first = classes.firstToken(getTokens(builder).*, nodes, target_node)
+                    unsafe { classes.immutableStore(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, first) }
+                    classRuleSaid(builder, first)
+                }
+                return
+            }
+        } else if node.tag != ast.Tag.field_expression {
+            return
+        }
+        at = node.lhs
+        steps += 1
+    }
+}
+
+fn isPlaceNode(builder: *LirBuilder, node_index: usize) -> bool {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression { return true }
+    return node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_asterisk
+}
+
+// The place at `node_index` used as a value (read, or the target of a
+// store): a `@shared` place is used through its address (MLX-E7007,
+// classes.placeRead), which is what stands right after `&`.
+fn checkPlaceRead(builder: *LirBuilder, node_index: usize) -> void {
+    if !isUncheckedBody(builder) || node_index == ast.NONE || !isPlaceNode(builder, node_index) { return }
+    const type_id = expressionType(builder, node_index)
+    if type_id == 0 || types_store.Store.get(builder.*.typeStore, type_id).*.flags & types_store.FLAG_SHARED_PLACE == 0 { return }
+    if classes.afterAmpersand(getTokens(builder).*, getNodes(builder), node_index) { return }
+    unsafe {
+        const content = classes.placeRead(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, node_index, type_id)
+    }
+    classRuleSaid(builder, ast_store.Store.get(getNodes(builder), node_index).mainToken)
+}
+
+// An element of a many-pointer taken by an index or a range (K9).
+fn checkUncheckedIndex(builder: *LirBuilder, token_index: usize, container: usize) -> void {
+    if !isUncheckedBody(builder) || container == 0 { return }
+    unsafe { classes.uncheckedIndex(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, builder.*.typeStore, builder.*.symbolStore, token_index, container) }
+    classRuleSaid(builder, token_index)
+}
+
 // Whether a name is declared where it is used: bound in the function, a
 // member of the aggregate whose method this is, in the module's scope,
 // a primitive type, `Self` in a method.
@@ -5042,7 +5338,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
     // A module (`const x = @import("x")` in a body) has no run-time value:
     // what is reached through it is resolved by name (lowerField, calls).
     if kind == builtins.Kind.import { return lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0)) }
-    if kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.offsetOf ||
+    if kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.offsetOf || kind == builtins.Kind.threadClass || kind == builtins.Kind.isSendable ||
        kind == builtins.Kind.isArray || kind == builtins.Kind.isBool || kind == builtins.Kind.isCopyable || kind == builtins.Kind.isEnum || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isFloat || kind == builtins.Kind.isInteger || kind == builtins.Kind.isOptional || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSigned || kind == builtins.Kind.isSlice || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isUnion {
         const value = lowerComptimeValue(builder, node_index)
         // (A size, an offset or a predicate nobody could work out is no
@@ -5117,6 +5413,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         if selector_node_index == ast.NONE { return lir.NONE }
         const base_type_id = expressionType(builder, base_node_index)
         if base_type_id == 0 { return lir.NONE }
+        checkSealedUse(builder, node.mainToken, base_type_id)
         const base_type = types_store.Store.get(builder.*.typeStore, base_type_id)
         // (A selector not known, a name or an index the type has no field
         // of: said, never a value of nothing.)
@@ -5347,6 +5644,7 @@ fn lowerFieldAddress(builder: *LirBuilder, node_index: usize) -> usize {
         recordMissingField(builder, base_type, node.mainToken)
         return lir.NONE
     }
+    checkSealedUse(builder, node.mainToken, base_type)
     // (A packed struct's field is bits of a word: no address of its own.)
     if packedFieldIn(builder, base_type, node.mainToken).found { return lir.NONE }
     const base = lowerPlace(builder, node.lhs)
@@ -5443,6 +5741,7 @@ fn lowerIndexAddress(builder: *LirBuilder, node_index: usize) -> usize {
     if node.tag != ast.Tag.index_expression { return lir.NONE }
     const container_type_id = expressionType(builder, node.lhs)
     if container_type_id == 0 { return lir.NONE }
+    checkUncheckedIndex(builder, node.mainToken, container_type_id)
     const container_type = types_store.Store.get(builder.*.typeStore, container_type_id)
     var element_type: usize = 0
     if container_type.*.kind == types_store.Kind.array || container_type.*.kind == types_store.Kind.slice || container_type.*.kind == types_store.Kind.many_pointer { element_type = container_type.*.lhs }
@@ -5577,6 +5876,12 @@ fn lowerConstantInitializer(builder: *LirBuilder, symbol: *symbol_module.Symbol,
 }
 
 fn referencedSymbolIndex(builder: *LirBuilder, node_index: usize) -> (bool, usize) {
+    const found = referencedSymbolFound(builder, node_index)
+    if found.0 && isUncheckedBody(builder) && node_index != ast.NONE { checkSealedMethod(builder, node_index, found.1) }
+    return found
+}
+
+fn referencedSymbolFound(builder: *LirBuilder, node_index: usize) -> (bool, usize) {
     if node_index == ast.NONE { return -> (false, 0) }
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
@@ -5871,6 +6176,25 @@ fn expressionType(builder: *LirBuilder, node_index: usize) -> usize {
 
 fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     if node_index == ast.NONE { return 0 }
+    const bare = expressionTypeBare(builder, node_index)
+    // A field and an element of a `@shared` place, and an element reached
+    // through a `@shared` slice, are `@shared` places (as sema has it;
+    // only a program with such types has a variant to look for).
+    if bare == 0 || builder.*.typeStore.*.variants.*.length == 0 { return bare }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.index_expression { return bare }
+    const bare_kind = types_store.Store.get(builder.*.typeStore, bare).*.kind
+    if bare_kind == types_store.Kind.function || bare_kind == types_store.Kind.type_type { return bare }
+    const base = expressionType(builder, node.lhs)
+    if base == 0 { return bare }
+    const base_type = types_store.Store.get(builder.*.typeStore, base)
+    if base_type.*.flags & types_store.FLAG_SHARED_PLACE != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
+    if node.tag == ast.Tag.index_expression && base_type.*.kind != types_store.Kind.array && base_type.*.flags & types_store.FLAG_SHARED != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
+    return bare
+}
+
+fn expressionTypeBare(builder: *LirBuilder, node_index: usize) -> usize {
+    if node_index == ast.NONE { return 0 }
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.unsafe_expression { return expressionType(builder, node.lhs) }
@@ -5957,10 +6281,10 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
                 if operand.*.kind == types_store.Kind.enum_type && operand.*.backing != types_store.NONE { return operand.*.backing }
             }
         }
-        if kind == builtins.Kind.intFromPtr || kind == builtins.Kind.intFromEnum || kind == builtins.Kind.popCount || kind == builtins.Kind.byteMask64 || kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.offsetOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.languageVersion {
+        if kind == builtins.Kind.threadClass || kind == builtins.Kind.intFromPtr || kind == builtins.Kind.intFromEnum || kind == builtins.Kind.popCount || kind == builtins.Kind.byteMask64 || kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.offsetOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.languageVersion {
             return types_store.Store.sizeInteger(builder.*.typeStore, false)
         }
-        if kind == builtins.Kind.isArray || kind == builtins.Kind.isBool || kind == builtins.Kind.isCopyable || kind == builtins.Kind.isEnum || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isFloat || kind == builtins.Kind.isInteger || kind == builtins.Kind.isOptional || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSigned || kind == builtins.Kind.isSlice || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isUnion || kind == builtins.Kind.hasDecl || kind == builtins.Kind.hasField {
+        if kind == builtins.Kind.isSendable || kind == builtins.Kind.isArray || kind == builtins.Kind.isBool || kind == builtins.Kind.isCopyable || kind == builtins.Kind.isEnum || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isFloat || kind == builtins.Kind.isInteger || kind == builtins.Kind.isOptional || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSigned || kind == builtins.Kind.isSlice || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isUnion || kind == builtins.Kind.hasDecl || kind == builtins.Kind.hasField {
             return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.bool_type)
         }
         if kind == builtins.Kind.field && node.lhs != ast.NONE {
@@ -6045,13 +6369,23 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if operand_type == 0 { return 0 }
         const kind = tokenKind(builder, node.mainToken)
         const operand = types_store.Store.get(builder.*.typeStore, operand_type)
-        if kind == lexer.Kind.dot_asterisk && (operand.*.kind == types_store.Kind.pointer || operand.*.kind == types_store.Kind.many_pointer) { return operand.*.lhs }
+        if kind == lexer.Kind.dot_asterisk && (operand.*.kind == types_store.Kind.pointer || operand.*.kind == types_store.Kind.many_pointer) {
+            // (What a `@shared(*T)` points at is a `@shared` place.)
+            if operand.*.flags & types_store.FLAG_SHARED != 0 && operand.*.flags & types_store.FLAG_SHARED_PLACE == 0 { return types_store.Store.placeOf(builder.*.typeStore, operand.*.lhs) }
+            return operand.*.lhs
+        }
         if kind == lexer.Kind.dot_question && operand.*.kind == types_store.Kind.optional { return operand.*.lhs }
         // `try value` is the payload: a binding made from it (a struct, an
         // array, a slice) has the payload's type and words, not the error
         // union's two.
         if kind == lexer.Kind.keyword_try && operand.*.kind == types_store.Kind.error_union { return operand.*.rhs }
-        if kind == lexer.Kind.ampersand { return types_store.Store.pointer(builder.*.typeStore, operand_type, false, false, false) }
+        if kind == lexer.Kind.ampersand {
+            // (`&place` is a `@shared(*T)`.)
+            if operand.*.flags & types_store.FLAG_SHARED_PLACE != 0 {
+                return types_store.Store.qualify(builder.*.typeStore, types_store.Store.pointer(builder.*.typeStore, types_store.Store.placeContent(builder.*.typeStore, operand_type), false, false, false), types_store.MARK_SHARED)
+            }
+            return types_store.Store.pointer(builder.*.typeStore, operand_type, false, false, false)
+        }
         return operand_type
     }
     if node.tag == ast.Tag.index_expression {
@@ -6462,6 +6796,7 @@ fn lowerField(builder: *LirBuilder, node_index: usize) -> usize {
     }
     const packed_field = packedFieldOf(builder, node_index)
     if packed_field.found {
+        checkSealedUse(builder, node.mainToken, expressionType(builder, node.lhs))
         const base = lowerNode(builder, node.lhs)
         if base == lir.NONE { return lir.NONE }
         return packedFieldLoad(builder, base, packed_field)
@@ -7339,6 +7674,9 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
             const dropped = lowerNode(builder, n.rhs)
             return lir.NONE
         }
+        checkPlaceRead(builder, n.lhs)
+        checkImmutableWrite(builder, n.lhs)
+        checkFlow(builder, n.rhs, if isUncheckedBody(builder) && kind == lexer.Kind.equal { expressionType(builder, n.lhs) } else { 0 })
         // `packed.field = value`, `packed.field op= value`: the field's bits
         // of the struct's word.
         const packed_target = packedFieldOf(builder, n.lhs)
@@ -7647,6 +7985,11 @@ fn lowerCallArguments(builder: *LirBuilder, node: ast.Node, generic_instance: us
     while child != ast.NONE {
         const child_node = ast_store.Store.get(getNodes(builder), child)
         if callArgumentIsRuntime(builder, child, generic_instance, source_argument_index + implicit_count) {
+            if isUncheckedBody(builder) {
+                var wanted: usize = 0
+                if parameters_known { wanted = types_store.Store.extraAt(builder.*.typeStore, parameters_start + (if generic_instance != lir.NONE { source_argument_index + implicit_count } else { argument_count })) }
+                checkFlow(builder, child, wanted)
+            }
             var argument = lowerNode(builder, child)
             if parameters_known {
                 // (A generic instance's type lists its comptime parameters
@@ -7681,7 +8024,10 @@ fn lowerReceiver(builder: *LirBuilder, callee_type: usize, receiver: usize) -> u
     return lowerNode(builder, receiver)
 }
 
-fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: usize, arguments: CallArguments) -> InlineExpansion {
+// `borrowed`: one of the arguments is a borrow. Such a call is expanded
+// only when the callee's return expression calls nothing, so that no call
+// that could keep the borrow is erased before it is judged.
+fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: usize, arguments: CallArguments, borrowed: bool) -> InlineExpansion {
     if generic_instance != lir.NONE { return InlineExpansion.{ .expanded = false, .value = lir.NONE } }
     const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
     if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
@@ -7699,7 +8045,7 @@ fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: us
         }
     }
     const candidate = inline_module.inspect(builder.*.loader, builder.*.symbolStore, symbol_index, arguments.count, automaticInlineLimit(builder.*.optimizationLevel))
-    if candidate.eligible && builder.*.inlineStack.*.length < 32 && !inlineSymbolActive(builder, symbol_index) {
+    if candidate.eligible && !(borrowed && candidate.holdsCall) && builder.*.inlineStack.*.length < 32 && !inlineSymbolActive(builder, symbol_index) {
         if !candidate.requested { builder.*.automaticallyInlinedCallCount += 1 }
         return InlineExpansion.{ .expanded = true, .value = expandInlineCall(builder, candidate, symbol_index, arguments.start, arguments.count) }
     }
@@ -7797,13 +8143,15 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             syscall_inst.arg2 = arguments.count - 1
             return lir.addInst(builder.*.lir, syscall_inst)
         }
-        const expansion = tryExpandCall(builder, referenced.1, generic_instance, arguments)
+        const expansion = tryExpandCall(builder, referenced.1, generic_instance, arguments, borrows.markCount() != 0 && noteBorrowArguments(builder, n, generic_instance, receiver, lir.NONE) != 0)
         if expansion.expanded { return expansion.value }
     }
 
     const return_type_id = if generic_instance != lir.NONE { types_store.Store.get(builder.*.typeStore, genericInstanceAt(builder, generic_instance).*.functionTypeId).*.lhs } else { expressionType(builder, node_index) }
     if generic_instance != lir.NONE {
-        return addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
+        const instance_call = addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
+        if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, instance_call) }
+        return instance_call
     }
     if referenced.0 {
         const symbol = symbols_store.Store.get(builder.*.symbolStore, referenced.1)
@@ -7817,11 +8165,71 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             }
             // Whether the callee takes storage for its result follows its
             // declaration, as in lowerFunction, not the call's type.
-            return addCall(builder, node_index, return_type_id, declaredReturnType(builder, referenced.1), lir.NONE, symbol_id, arguments)
+            const direct_call = addCall(builder, node_index, return_type_id, declaredReturnType(builder, referenced.1), lir.NONE, symbol_id, arguments)
+            if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, direct_call) }
+            return direct_call
         }
     }
     const func_val = lowerNode(builder, n.lhs)
-    return addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
+    const indirect_call = addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
+    if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, indirect_call) }
+    return indirect_call
+}
+
+// The body the lowering is in, as sema/borrows.mlx keys what it marks.
+fn borrowInstance(builder: *LirBuilder) -> usize {
+    if builder.*.currentGenericInstance != lir.NONE { return borrows.instanceOfFunction(builder.*.currentGenericInstance) }
+    if builder.*.currentMethodOwner != lir.NONE && builder.*.currentMethodOwner != 0 { return borrows.instanceOfMethod(builder.*.currentMethodOwner) }
+    return borrows.NONE
+}
+
+// The arguments of the call written at `node` that semantic analysis
+// marked as borrows (sema/borrows.mlx; spec/00-language/ownership.xml,
+// "Borrows", Calls): how many, and with `call` (the instruction made of
+// the call) each noted on it for the thread check, at its place among the
+// call's arguments. Only asked in a program that has marks.
+fn noteBorrowArguments(builder: *LirBuilder, node: ast.Node, generic_instance: usize, receiver: usize, call: usize) -> usize {
+    const instance = borrowInstance(builder)
+    var position: usize = 0
+    if call != lir.NONE && lir.getInst(builder.*.lir, call).flags & lir.FLAG_RETURN_SLOT != 0 { position = 1 }
+    var found: usize = 0
+    const implicit_count: usize = if receiver == ast.NONE { 0 } else { 1 }
+    if receiver != ast.NONE {
+        found += noteBorrowArgument(builder, instance, receiver, call, position)
+        position += 1
+    }
+    var child = node.rhs
+    var source_argument_index: usize = 0
+    while child != ast.NONE {
+        if callArgumentIsRuntime(builder, child, generic_instance, source_argument_index + implicit_count) {
+            found += noteBorrowArgument(builder, instance, child, call, position)
+            position += 1
+        }
+        child = ast_store.Store.get(getNodes(builder), child).next
+        source_argument_index += 1
+    }
+    return found
+}
+
+fn noteBorrowArgument(builder: *LirBuilder, instance: usize, argument: usize, call: usize, position: usize) -> usize {
+    const found = borrows.findMark(builder.*.currentModuleId, instance, argument)
+    if found == borrows.NONE { return 0 }
+    if call != lir.NONE {
+        const noted = borrows.markAt(found)
+        // Where the argument begins: the leftmost operand of what is
+        // written (`list` of `list.items()`).
+        var first = argument
+        var steps: usize = 0
+        while steps < 64 {
+            const written = ast_store.Store.get(getNodes(builder), first)
+            const postfix = written.tag == ast.Tag.call_expression || written.tag == ast.Tag.field_expression || written.tag == ast.Tag.index_expression || written.tag == ast.Tag.slice_expression || written.tag == ast.Tag.binary_expression
+            if !postfix || written.lhs == ast.NONE { break }
+            first = written.lhs
+            steps += 1
+        }
+        lir.addBorrowMark(builder.*.lir, call, position, noted.*.flags, (builder.*.currentModuleId << 32) | tokenStart(builder, ast_store.Store.get(getNodes(builder), first).mainToken), noted.*.namePointer, noted.*.nameLength)
+    }
+    return 1
 }
 
 fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {
@@ -8810,6 +9218,7 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     }
 
     var local_type = if n.lhs != ast.NONE { resolveTypeNode(builder, n.lhs) } else { expressionType(builder, n.rhs) }
+    checkFlow(builder, n.rhs, local_type)
     // A written type that does not resolve: `[_]T` takes the
     // initializer's (as sema gives it); any other stops the build at the
     // type. A binding must never go on with no type: it is then one word
@@ -8967,7 +9376,7 @@ fn isLocalComptimeExpression(builder: *LirBuilder, node_index: usize) -> bool {
     if node.tag == ast.Tag.binary_expression { return isLocalComptimeExpression(builder, node.lhs) && isLocalComptimeExpression(builder, node.rhs) }
     if node.tag == ast.Tag.builtin_call {
         const kind = builtins.lookup(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, node.mainToken)
-        return kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.isInteger || kind == builtins.Kind.isFloat || kind == builtins.Kind.isBool || kind == builtins.Kind.isSigned || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isEnum || kind == builtins.Kind.isUnion || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSlice || kind == builtins.Kind.isArray || kind == builtins.Kind.isOptional || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isCopyable
+        return kind == builtins.Kind.threadClass || kind == builtins.Kind.isSendable || kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf || kind == builtins.Kind.bitSizeOf || kind == builtins.Kind.fieldCount || kind == builtins.Kind.isInteger || kind == builtins.Kind.isFloat || kind == builtins.Kind.isBool || kind == builtins.Kind.isSigned || kind == builtins.Kind.isStruct || kind == builtins.Kind.isTuple || kind == builtins.Kind.isEnum || kind == builtins.Kind.isUnion || kind == builtins.Kind.isPointer || kind == builtins.Kind.isSlice || kind == builtins.Kind.isArray || kind == builtins.Kind.isOptional || kind == builtins.Kind.isErrorUnion || kind == builtins.Kind.isCopyable
     }
     return false
 }

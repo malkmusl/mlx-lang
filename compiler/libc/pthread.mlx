@@ -12,6 +12,7 @@ const tcb = @import("./tcb.mlx")
 const heap = @import("./heap.mlx")
 const unistd = @import("./unistd.mlx")
 const loader = @import("./loader.mlx")
+const stdlib = @import("./stdlib.mlx")
 const builtin = @import("builtin")
 const brix = @import("../../std/bootstrap/os/brix.mlx")
 
@@ -19,9 +20,12 @@ const DEFAULT_STACK: usize = 8388608
 const GUARD: usize = 4096
 const SIGNAL_STACK: usize = 262144
 
-// Keys: destructors, and the generation that tells a reused key apart.
+// Keys: destructors, and the generation that tells a reused key apart
+// (advanced by pthread_key_create and pthread_key_delete; a thread's
+// value counts only while the generation stored beside it is the key's).
 var keyUsed: [128]u8 = undefined
 var keyDestructors: [128]usize = undefined
+var keyGenerations: [128]u64 = undefined
 var keyLock: u32 = 0
 
 // Threads this library started, for pthread_join and detach to tell them
@@ -30,10 +34,24 @@ var threadsLock: u32 = 0
 var freeStacks: [32]usize = undefined
 var freeStackSizes: [32]usize = undefined
 var freeStackCount: usize = 0
+// Finished detached threads beyond those 32, linked through tcb.NEXT:
+// unmapped by the next pthread_create once the kernel has cleared their
+// id words (a thread cannot unmap the stack it still runs on).
+var retiredBlocks: usize = 0
 // The threads started here and still joinable, linked through tcb.NEXT: a
 // handle of a thread already joined or released is refused (ESRCH) rather
 // than read from memory that is gone.
 var liveThreads: usize = 0
+// The threads running: the first, and those pthread_create started that
+// have not ended. The one that brings it to 0 ends the process with
+// exit(0) (stdio flushed, atexit handlers run), as glibc's last thread
+// does, not with the bare system call.
+var runningThreads: u32 = 1
+
+// A thread's end: the process's, by exit(0), when it is the last one.
+fn leaveThread() -> void {
+    if @atomicRmw(u32, &runningThreads, sub, 1, acq_rel) == 1 { stdlib.exit(0) }
+}
 
 fn remember(block: usize) -> void {
     sys.lock(&threadsLock)
@@ -219,6 +237,7 @@ pub export fn __mlxlibc_thread_start(block: usize) -> usize {
     }
     const result = sys.call1Result(sys.getPointer(block + tcb.START), sys.getPointer(block + tcb.ARGUMENT))
     finishThread(block, result)
+    leaveThread()
     if comptime builtin.os == builtin.Os.brixos { brix.threadExit(0, 0, 0) }
     return 0
 }
@@ -230,7 +249,8 @@ fn runDestructors(block: usize) -> void {
         var key: usize = 0
         while key < tcb.KEY_COUNT {
             const value = sys.getPointer(block + tcb.KEYS + key * 8)
-            if value != 0 && keyUsed[key] != 0 && keyDestructors[key] != 0 {
+            const current = sys.get64(block + tcb.KEY_GENERATIONS + key * 8) == keyGenerations[key]
+            if value != 0 && current && keyUsed[key] != 0 && keyDestructors[key] != 0 {
                 sys.putPointer(block + tcb.KEYS + key * 8, 0)
                 sys.call1(keyDestructors[key], value)
                 any = true
@@ -256,6 +276,9 @@ fn finishThread(block: usize, result: usize) -> void {
             freeStacks[freeStackCount] = sys.getPointer(block + tcb.STACK)
             freeStackSizes[freeStackCount] = sys.getPointer(block + tcb.STACK_SIZE)
             freeStackCount += 1
+        } else {
+            sys.putPointer(block + tcb.NEXT, retiredBlocks)
+            retiredBlocks = block
         }
         sys.unlock(&threadsLock)
     }
@@ -263,6 +286,18 @@ fn finishThread(block: usize, result: usize) -> void {
 
 fn takeFreeStack(size: usize) -> usize {
     sys.lock(&threadsLock)
+    var link: usize = @intFromPtr(&retiredBlocks)
+    while sys.getPointer(link) != 0 {
+        const retired = sys.getPointer(link)
+        if @atomicLoad(u32, sys.word(retired + tcb.TID), acquire) == 0 {
+            sys.putPointer(link, sys.getPointer(retired + tcb.NEXT))
+            const base = sys.getPointer(retired + tcb.STACK)
+            const length = sys.getPointer(retired + tcb.STACK_SIZE)
+            _ = sys.munmap(base, length)
+        } else {
+            link = retired + tcb.NEXT
+        }
+    }
     var index: usize = 0
     var found: usize = 0
     while index < freeStackCount && found == 0 {
@@ -332,6 +367,7 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
     // end; 1 meanwhile, so a join does not see 0 too soon.
     sys.put32(block + tcb.TID, 1)
     remember(block)
+    _ = @atomicRmw(u32, &runningThreads, add, 1, acq_rel)
     var started: isize = 0
     if comptime builtin.os == builtin.Os.brixos {
         var record: brix.ThreadStart = undefined
@@ -350,6 +386,7 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
         started = @spawnThread(flags, block - tls_size, block + tcb.TID, block + tcb.TID, block, __mlxlibc_thread_start, block)
     }
     if started < 0 {
+        _ = @atomicRmw(u32, &runningThreads, sub, 1, acq_rel)
         forget(block)
         _ = sys.munmap(mapping, total)
         if comptime builtin.os == builtin.Os.brixos { return sys.EAGAIN }
@@ -418,7 +455,14 @@ pub export fn pthread_detach(thread: usize) -> i32 {
 
 pub export fn pthread_exit(result: usize) -> void {
     const block = tcb.current()
-    if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 { finishThread(block, result) }
+    if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
+        finishThread(block, result)
+    } else if block != 0 {
+        // The first thread (or one another library started): its keys'
+        // destructors run too.
+        runDestructors(block)
+    }
+    leaveThread()
     _ = sys.syscall1(sys.SYS_exit, 0)
 }
 
@@ -627,6 +671,7 @@ pub export fn pthread_key_create(key: usize, destructor: usize) -> i32 {
     }
     keyUsed[index] = 1
     keyDestructors[index] = destructor
+    keyGenerations[index] += 1
     sys.unlock(&keyLock)
     sys.put32(key, @intCast(u32, index))
     return 0
@@ -637,6 +682,7 @@ pub export fn pthread_key_delete(key: u32) -> i32 {
     sys.lock(&keyLock)
     keyUsed[@intCast(usize, key)] = 0
     keyDestructors[@intCast(usize, key)] = 0
+    keyGenerations[@intCast(usize, key)] += 1
     sys.unlock(&keyLock)
     return 0
 }
@@ -645,14 +691,18 @@ pub export fn pthread_getspecific(key: u32) -> usize {
     if @intCast(usize, key) >= tcb.KEY_COUNT { return 0 }
     const block = tcb.current()
     if block == 0 { return 0 }
-    return sys.getPointer(block + tcb.KEYS + @intCast(usize, key) * 8)
+    const index = @intCast(usize, key)
+    if sys.get64(block + tcb.KEY_GENERATIONS + index * 8) != keyGenerations[index] { return 0 }
+    return sys.getPointer(block + tcb.KEYS + index * 8)
 }
 
 pub export fn pthread_setspecific(key: u32, value: usize) -> i32 {
     if @intCast(usize, key) >= tcb.KEY_COUNT || keyUsed[@intCast(usize, key)] == 0 { return sys.EINVAL }
     const block = tcb.current()
     if block == 0 { return sys.ENOMEM }
-    sys.putPointer(block + tcb.KEYS + @intCast(usize, key) * 8, value)
+    const index = @intCast(usize, key)
+    sys.putPointer(block + tcb.KEYS + index * 8, value)
+    sys.put64(block + tcb.KEY_GENERATIONS + index * 8, keyGenerations[index])
     return 0
 }
 
@@ -1003,9 +1053,23 @@ pub export fn pthread_rwlock_init(lock: usize, attributes: usize) -> i32 {
 }
 pub export fn pthread_rwlock_destroy(lock: usize) -> i32 { return 0 }
 
-fn rwWait(lock: usize) -> void {
-    const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-    _ = sys.futexWait(lock + 4, generation, 0, false)
+// Sleeps until a release after the one that made `generation`: the
+// caller reads it before it looks at the lock, so an unlock between that
+// look and the sleep changes the word and the sleep returns at once.
+// With a deadline (a CLOCK_REALTIME timespec; 0 for none): EINVAL for a
+// tv_nsec outside [0, 1e9), ETIMEDOUT once it has passed, 0 otherwise.
+fn rwWait(lock: usize, generation: u32, deadline: usize) -> i32 {
+    if deadline == 0 {
+        _ = sys.futexWait(lock + 4, generation, 0, false)
+        return 0
+    }
+    const nanoseconds = @bitCast(i64, sys.get64(deadline + 8))
+    if nanoseconds < 0 || nanoseconds >= 1000000000 { return sys.EINVAL }
+    var relative: [2]i64 = [2]i64{ 0, 0 }
+    if !relativeTimeout(deadline, 0, &relative) { return sys.ETIMEDOUT }
+    const waited = sys.futexWait(lock + 4, generation, @intFromPtr(&relative), false)
+    if waited == -110 { return sys.ETIMEDOUT }
+    return 0
 }
 
 fn rwRelease(lock: usize) -> void {
@@ -1013,18 +1077,22 @@ fn rwRelease(lock: usize) -> void {
     _ = sys.futexWake(lock + 4, 2147483647, false)
 }
 
-pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 {
+fn rwRead(lock: usize, deadline: usize) -> i32 {
     while true {
+        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
         const state = @atomicLoad(u32, sys.word(lock), acquire)
         if state & WRITER == 0 {
             const taken = @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire)
             if taken.0 { return 0 }
             continue
         }
-        rwWait(lock)
+        const status = rwWait(lock, generation, deadline)
+        if status != 0 { return status }
     }
     return 0
 }
+
+pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 { return rwRead(lock, 0) }
 
 pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
     while true {
@@ -1036,14 +1104,18 @@ pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
     return 0
 }
 
-pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 {
+fn rwWrite(lock: usize, deadline: usize) -> i32 {
     while true {
+        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
         const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
         if taken.0 { return 0 }
-        rwWait(lock)
+        const status = rwWait(lock, generation, deadline)
+        if status != 0 { return status }
     }
     return 0
 }
+
+pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 { return rwWrite(lock, 0) }
 
 pub export fn pthread_rwlock_trywrlock(lock: usize) -> i32 {
     const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
@@ -1064,8 +1136,8 @@ pub export fn pthread_rwlock_unlock(lock: usize) -> i32 {
     return 0
 }
 
-pub export fn pthread_rwlock_timedrdlock(lock: usize, deadline: usize) -> i32 { return pthread_rwlock_rdlock(lock) }
-pub export fn pthread_rwlock_timedwrlock(lock: usize, deadline: usize) -> i32 { return pthread_rwlock_wrlock(lock) }
+pub export fn pthread_rwlock_timedrdlock(lock: usize, deadline: usize) -> i32 { return rwRead(lock, deadline) }
+pub export fn pthread_rwlock_timedwrlock(lock: usize, deadline: usize) -> i32 { return rwWrite(lock, deadline) }
 pub export fn pthread_rwlockattr_init(attributes: usize) -> i32 {
     sys.put64(attributes, 0)
     return 0

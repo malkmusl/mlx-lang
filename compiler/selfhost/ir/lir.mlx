@@ -374,6 +374,53 @@ pub const GlobalAddress = struct {
     addend: usize
 }
 
+// A call's argument that is a borrow (spec/00-language/ownership.xml,
+// "Borrows", Calls): semantic analysis finds it, per generic instance, and
+// the lowering notes it here for the call it made of that instance
+// (addBorrowMark). A program without a class-qualified type has none, and
+// nothing below is looked at for it.
+//
+// ir/escape.mlx fills in `callee` and `keptAt` once it knows what each
+// function keeps of its parameters (hold), before it moves anything, and
+// ir/thread_check.mlx refuses the marks whose `keptAt` names a place.
+pub const BorrowMark = struct {
+    // The call or direct_call instruction, and which of its arguments
+    // (counted as its extras are: the storage for the result first, where
+    // the call passes one).
+    call: usize
+    argument: usize
+    // MARK_*.
+    flags: usize
+    // Where the argument is written (module << 32 | byte offset), and the
+    // name of what it borrows, as the program writes it.
+    source: usize
+    namePointer: [*]const u8
+    nameLength: usize
+    // The callee's symbol (NONE: a call through a pointer), and the
+    // instruction through which the callee, or a function it hands the
+    // value on to, keeps it: a store, or a call into code not seen here
+    // (NONE: it is not kept).
+    callee: usize
+    keptAt: usize
+}
+
+// The callee cannot see the argument as a borrow (its type is no address
+// of a class-qualified type, which is a borrow in the callee as well and
+// checked there): an address the callee reads through it and keeps counts
+// as kept too.
+pub const MARK_CONTENTS: usize = 1
+// The call is of a block: a block does not outlive the call that was
+// given it, so a call through its pointer keeps nothing.
+pub const MARK_BLOCK_CALL: usize = 2
+// Set by escape.mlx: what is kept is an address read through the argument.
+pub const MARK_KEPT_THROUGH: usize = 4
+
+pub const BorrowMarks = struct {
+    items: [*]BorrowMark
+    length: usize
+    capacity: usize
+}
+
 pub const Lir = struct {
     instructions: *vector.Vector
     extraData: *vector.Vector
@@ -407,6 +454,8 @@ pub const Lir = struct {
     // image there.
     tlsSize: usize
     tlsImage: usize
+    // The call arguments that are borrows (BorrowMark).
+    borrowMarks: *BorrowMarks
 }
 
 // The largest frame the x86_64 backend enters without its probe.
@@ -434,6 +483,9 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
         vector.Vector.initAt(code_offsets, allocator, @sizeOf(usize), @alignOf(usize), instruction_capacity)
         const current_source = @ptrCast(*usize, allocator.alloc(@sizeOf(usize), @alignOf(usize)).?)
         current_source.* = NONE
+        const borrow_marks = @ptrCast(*BorrowMarks, allocator.alloc(@sizeOf(BorrowMarks), @alignOf(BorrowMarks)).?)
+        borrow_marks.*.length = 0
+        borrow_marks.*.capacity = 0
         return Lir.{
             .instructions = instructions,
             .extraData = extra_data,
@@ -449,6 +501,7 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
             .switchesArenas = false,
             .tlsSize = 0,
             .tlsImage = NONE,
+            .borrowMarks = borrow_marks,
         }
     }
 }
@@ -499,6 +552,41 @@ pub fn setSource(lir: *Lir, source: usize) -> usize {
 pub fn setSourceOf(lir: *Lir, index: usize, source: usize) -> void {
     if index >= lir.*.sources.*.length { return }
     unsafe { @ptrCast(*usize, vector.Vector.at(lir.*.sources.*, index)).* = source }
+}
+
+pub inline fn borrowMarkCount(lir: *Lir) -> usize {
+    return lir.*.borrowMarks.*.length
+}
+
+pub fn borrowMarkAt(lir: *Lir, index: usize) -> *BorrowMark {
+    unsafe { return @ptrFromInt(*BorrowMark, @intFromPtr(lir.*.borrowMarks.*.items) + index * @sizeOf(BorrowMark)) }
+}
+
+// Notes that argument `argument` of the call at `call` is a borrow of
+// `name`, written at `source`.
+pub fn addBorrowMark(lir: *Lir, call: usize, argument: usize, flags: usize, source: usize, name_pointer: [*]const u8, name_length: usize) -> void {
+    const marks = lir.*.borrowMarks
+    if marks.*.length == marks.*.capacity {
+        const capacity = if marks.*.capacity == 0 { 16 } else { marks.*.capacity * 2 }
+        unsafe {
+            if marks.*.capacity == 0 {
+                marks.*.items = @ptrCast([*]BorrowMark, lir.*.allocator.alloc(capacity * @sizeOf(BorrowMark), @alignOf(BorrowMark)).?)
+            } else {
+                marks.*.items = @ptrCast([*]BorrowMark, lir.*.allocator.resize(@ptrCast([*]u8, marks.*.items), marks.*.capacity * @sizeOf(BorrowMark), capacity * @sizeOf(BorrowMark), @alignOf(BorrowMark)).?)
+            }
+        }
+        marks.*.capacity = capacity
+    }
+    const mark = borrowMarkAt(lir, marks.*.length)
+    mark.*.call = call
+    mark.*.argument = argument
+    mark.*.flags = flags
+    mark.*.source = source
+    mark.*.namePointer = name_pointer
+    mark.*.nameLength = name_length
+    mark.*.callee = NONE
+    mark.*.keptAt = NONE
+    marks.*.length += 1
 }
 
 pub fn sourceOf(lir: *Lir, index: usize) -> usize {
@@ -947,6 +1035,8 @@ pub fn deinit(lir: *Lir) -> void {
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.stringLiterals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globalAddresses), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+        if lir.*.borrowMarks.*.capacity != 0 { lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks.*.items), lir.*.borrowMarks.*.capacity * @sizeOf(BorrowMark), @alignOf(BorrowMark)) }
+        lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks), @sizeOf(BorrowMarks), @alignOf(BorrowMarks))
     }
 }
 

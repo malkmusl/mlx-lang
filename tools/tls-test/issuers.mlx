@@ -1,0 +1,211 @@
+// An HTTP server for tools/check_tls.sh's cases of a server that leaves
+// its intermediate out: where the certificates' authorityInfoAccess
+// sends the client for the issuer (std.x509's verifyFetching, std.http.
+// issuers). On 127.0.0.1, a port of the system's choosing.
+//
+//   issuers DIRECTORY
+//
+// It writes "port N" once it listens, and then a line for each request
+// ("GET /wr2.crt"), for the check to see what was asked and what was
+// not. What it answers:
+//
+//   GET /NAME           the file DIRECTORY/NAME (letters, digits, "." "-"
+//                       and "_" in NAME), 404 when there is none
+//   GET /slow/NAME      the same, after three seconds (nothing when
+//                       the client has gone before)
+//   GET /moved/NAME     302 to /NAME
+//   GET /circle         307 to /circle
+//   GET /large          100000 bytes
+//
+// Each connection is served by a child of its own and closed after its
+// answer.
+const std = @import("std")
+const net = @import("std.net")
+const message = @import("std.http.message")
+const process = std.linux.process
+
+fn cString(text: [*]const u8) -> []const u8 {
+    var length: usize = 0
+    while text[length] != 0 { length += 1 }
+    return text[0..length]
+}
+
+const Text = struct {
+    bytes: [1024]u8
+    length: usize
+}
+
+fn put(t: *Text, bytes: []const u8) -> void {
+    for byte in bytes {
+        if t.*.length < 1023 {
+            t.*.bytes[t.*.length] = byte
+            t.*.length += 1
+        }
+    }
+}
+
+fn putNumber(t: *Text, value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var v = value
+    while true {
+        digits[19 - count] = @intCast(u8, 48 + v % 10)
+        count += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    put(t, digits[20 - count..20])
+}
+
+fn text(t: *Text) -> []const u8 { return t.*.bytes[0..t.*.length] }
+
+fn startsWith(all: []const u8, prefix: []const u8) -> bool {
+    return all.length >= prefix.length && std.text.same(all[0..prefix.length], prefix)
+}
+
+fn endsWith(all: []const u8, suffix: []const u8) -> bool {
+    return all.length >= suffix.length && std.text.same(all[all.length - suffix.length .. all.length], suffix)
+}
+
+fn headComplete(data: []const u8) -> bool {
+    const end = message.headEnd(data)
+    if end < data.length { return true }
+    if data.length >= 4 && data[data.length - 4] == 13 && data[data.length - 3] == 10 && data[data.length - 2] == 13 && data[data.length - 1] == 10 { return true }
+    return data.length >= 2 && data[data.length - 2] == 10 && data[data.length - 1] == 10
+}
+
+fn sendHead(fd: isize, status: []const u8, extra: []const u8, length: usize) -> void {
+    var head: Text = undefined
+    head.length = 0
+    put(&head, "HTTP/1.1 ")
+    put(&head, status)
+    put(&head, "\r\nConnection: close\r\n")
+    put(&head, extra)
+    put(&head, "Content-Length: ")
+    putNumber(&head, length)
+    put(&head, "\r\n\r\n")
+    _ = net.send(fd, text(&head))
+}
+
+fn redirect(fd: isize, status: []const u8, to: []const u8) -> void {
+    var extra: Text = undefined
+    extra.length = 0
+    put(&extra, "Location: ")
+    put(&extra, to)
+    put(&extra, "\r\n")
+    sendHead(fd, status, text(&extra), 0)
+}
+
+var file: [70000]u8 = undefined
+var large: [100000]u8 = undefined
+
+// The file NAME of the directory as the answer; 404 when it is not
+// there or the name is none.
+fn sendFile(fd: isize, directory: []const u8, name: []const u8) -> void {
+    var good = name.length > 0 && name[0] != 46
+    for c in name {
+        const plain = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 46 || c == 45 || c == 95
+        if !plain { good = false }
+    }
+    var length: isize = -1
+    if good {
+        var path: Text = undefined
+        path.length = 0
+        put(&path, directory)
+        put(&path, "/")
+        put(&path, name)
+        path.bytes[path.length] = 0
+        const from: [*]const u8 = &path.bytes
+        length = std.fs.readFileResult(from, unsafe { @ptrCast([*]u8, &file) }, 70000)
+    }
+    if length < 0 {
+        sendHead(fd, "404 Not Found", "", 0)
+        return
+    }
+    var kind: []const u8 = "Content-Type: application/pkix-cert\r\n"
+    if endsWith(name, ".p7c") { kind = "Content-Type: application/pkcs7-mime\r\n" }
+    if endsWith(name, ".pem") { kind = "Content-Type: application/x-pem-file\r\n" }
+    sendHead(fd, "200 OK", kind, @intCast(usize, length))
+    _ = net.send(fd, file[0..@intCast(usize, length)])
+}
+
+fn serve(fd: isize, directory: []const u8) -> void {
+    var buffer: [4096]u8 = undefined
+    var held: usize = 0
+    while !headComplete(buffer[0..held]) {
+        if held >= 4096 { return }
+        const got = net.receive(fd, unsafe { @ptrCast([*]u8, &buffer) + held }, 4096 - held)
+        if got <= 0 { return }
+        held += @intCast(usize, got)
+    }
+    var line: message.RequestLine = undefined
+    if !message.parseRequestLine(buffer[0..held], &line) { return }
+    var said: Text = undefined
+    said.length = 0
+    put(&said, line.method)
+    put(&said, " ")
+    put(&said, line.target)
+    put(&said, "\n")
+    _ = std.io.writeAll(std.io.stdout(), text(&said))
+    const target = line.target
+    if !std.text.same(line.method, "GET") || target.length < 2 || target[0] != 47 {
+        sendHead(fd, "400 Bad Request", "", 0)
+    } else if startsWith(target, "/slow/") {
+        // (A client sends no more: what can be read within the time is
+        // its end, and nobody is left to answer.)
+        if net.readable(fd, 3000) { return }
+        sendFile(fd, directory, target[6..target.length])
+    } else if startsWith(target, "/moved/") {
+        redirect(fd, "302 Found", target[6..target.length])
+    } else if std.text.same(target, "/circle") {
+        redirect(fd, "307 Temporary Redirect", "/circle")
+    } else if std.text.same(target, "/large") {
+        sendHead(fd, "200 OK", "Content-Type: application/pkix-cert\r\n", 100000)
+        _ = net.send(fd, large[0..100000])
+    } else {
+        sendFile(fd, directory, target[1..target.length])
+    }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length < 2 {
+        _ = std.io.writeAll(std.io.stderr(), "usage: issuers DIRECTORY\n")
+        return 2
+    }
+    const directory = cString(arguments[1])
+    var index: usize = 0
+    while index < 100000 {
+        large[index] = 48
+        index += 1
+    }
+    const loopback = net.ipv4(127, 0, 0, 1, 0)
+    const listener = net.listen(&loopback, 16)
+    var bound: net.Address = undefined
+    if listener < 0 || !net.localAddress(listener, &bound) {
+        _ = std.io.writeAll(std.io.stderr(), "issuers: cannot listen on 127.0.0.1\n")
+        return 1
+    }
+    var first: Text = undefined
+    first.length = 0
+    put(&first, "port ")
+    putNumber(&first, @intCast(usize, bound.port))
+    put(&first, "\n")
+    _ = std.io.writeAll(std.io.stdout(), text(&first))
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return 1 }
+        const child = process.fork()
+        if child == 0 {
+            net.close(listener)
+            serve(fd, directory)
+            net.close(fd)
+            std.linux.exitGroup(0)
+        }
+        net.close(fd)
+        // (The children that are done.)
+        var status: usize = 0
+        while process.waitProcess(-1, &status, 1) > 0 { status = 0 }
+    }
+    return 0
+}

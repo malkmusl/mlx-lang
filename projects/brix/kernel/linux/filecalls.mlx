@@ -6,6 +6,7 @@
 const process = @import("../process.mlx")
 const files = @import("../files.mlx")
 const vfs = @import("../vfs.mlx")
+const wait = @import("../wait.mlx")
 const memory = @import("../memory.mlx")
 const clock = @import("../clock.mlx")
 const volume = @import("../volume.mlx")
@@ -165,8 +166,10 @@ pub const FileCalls = struct {
 
     pub fn call(p: *Process, number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
         const fd = descriptor(a1)
-        if number == FileNumber.OPEN { return open(p, AT_FDCWD, a1, a2, a3) }
-        if number == FileNumber.OPENAT { return open(p, fd, a2, a3, a4) }
+        // (open's flags are an int: the bits above, which the native
+        // descriptors' withheld rights are, are not the caller's.)
+        if number == FileNumber.OPEN { return open(p, AT_FDCWD, a1, a2 & 0xFFFFFFFF, a3) }
+        if number == FileNumber.OPENAT { return open(p, fd, a2, a3 & 0xFFFFFFFF, a4) }
         if number == FileNumber.CREAT { return open(p, AT_FDCWD, a1, Open.CREATE | Open.WRITE_ONLY | Open.TRUNCATE, a2) }
         if number == FileNumber.STAT { return statusOf(p, AT_FDCWD, a1, 0, a2, false) }
         if number == FileNumber.LSTAT { return statusOf(p, AT_FDCWD, a1, AT_SYMLINK_NOFOLLOW, a2, false) }
@@ -364,6 +367,15 @@ pub const FileCalls = struct {
     // EROFS when the node is part of a read-only snapshot, else 0.
     fn changeable(node: usize) -> isize { return names.changeable(node) }
 
+    // Whether the caller may add or remove entries of the directory:
+    // EROFS when it is read-only, EACCES when the caller may not write
+    // it (as open(O_CREAT), mkdir and rename check), else 0.
+    pub fn entriesChangeable(directory: usize) -> isize {
+        if changeable(directory) < 0 { return Errno.EROFS }
+        if !vfs.fileSystem().permits(directory, Vfs.WRITE) { return Errno.EACCES }
+        return 0
+    }
+
     fn isDot(name: []const u8) -> bool { return names.isDot(name) }
 
     // ---- the calls ----
@@ -503,7 +515,8 @@ pub const FileCalls = struct {
         if isDot(name) { return if directory { Errno.EINVAL } else { Errno.EISDIR } }
         const target = tree.lookup(@bitCast(usize, parent), name.pointer, name.length)
         if target == Vfs.NONE { return Errno.ENOENT }
-        if changeable(@bitCast(usize, parent)) < 0 { return Errno.EROFS }
+        const refused = entriesChangeable(@bitCast(usize, parent))
+        if refused < 0 { return refused }
         const n = tree.node(target)
         if directory {
             if !n.isDirectory() { return Errno.ENOTDIR }
@@ -536,7 +549,8 @@ pub const FileCalls = struct {
         const directory = resolveParent(p, newDirfd, newPath, &name, 1)
         if directory < 0 { return directory }
         if name.length == 0 || isDot(name) { return Errno.EEXIST }
-        if changeable(@bitCast(usize, directory)) < 0 { return Errno.EROFS }
+        const refused = entriesChangeable(@bitCast(usize, directory))
+        if refused < 0 { return refused }
         return vfs.fileSystem().link(@bitCast(usize, directory), name.pointer, name.length, node)
     }
 
@@ -703,34 +717,73 @@ pub const FileCalls = struct {
     }
 
     // utimensat(dirfd, path or NULL (the descriptor), times or NULL (now)).
+    // Times of the caller's choosing need the owner (EPERM); "now" the
+    // owner or write permission (EACCES); a link itself with
+    // AT_SYMLINK_NOFOLLOW.
     fn setTimes(p: *Process, dirfd: isize, path: usize, times: usize, flags: usize) -> isize {
-        _ = flags
+        if flags & ~(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 { return Errno.EINVAL }
+        // (Read into the kernel once: what is checked is what is set.)
+        var given: [32]u8 = undefined
+        if times != 0 {
+            if !p.prepare(times, 32, false) { return Errno.EFAULT }
+            User.fetch(&given, times, 32)
+        }
+        const kind = timesKind(times != 0, Bytes.read64(&given, 8), Bytes.read64(&given, 24))
+        if kind < 0 { return kind }
         var node: usize = Vfs.NONE
         if path == 0 {
             node = p.*.files.nodeOf(dirfd)
             if node == Vfs.NONE { return Errno.EBADF }
         } else {
-            const found = resolve(p, dirfd, path)
+            const found = resolveWith(p, dirfd, path, flags & AT_SYMLINK_NOFOLLOW == 0)
             if found < 0 { return found }
             node = @bitCast(usize, found)
         }
+        if kind == TIMES_NONE { return 0 }
         if changeable(node) < 0 { return Errno.EROFS }
-        if !owns(node) && !vfs.fileSystem().permits(node, Vfs.WRITE) { return Errno.EPERM }
+        if kind == TIMES_GIVEN && !owns(node) { return Errno.EPERM }
+        if kind == TIMES_NOW && !owns(node) && !vfs.fileSystem().permits(node, Vfs.WRITE) { return Errno.EACCES }
         const n = vfs.fileSystem().node(node)
         const now = clock.system().realtime() / clock.Clock.NANOSECONDS
         if times == 0 {
             n.*.accessed = now
             n.*.modified = now
         } else {
-            if !p.prepare(times, 32, false) { return Errno.EFAULT }
-            const accessedNanoseconds = User.read64(times + 8)
-            const modifiedNanoseconds = User.read64(times + 24)
-            if accessedNanoseconds != UTIME_OMIT { n.*.accessed = if accessedNanoseconds == UTIME_NOW { now } else { User.read64(times) } }
-            if modifiedNanoseconds != UTIME_OMIT { n.*.modified = if modifiedNanoseconds == UTIME_NOW { now } else { User.read64(times + 16) } }
+            const accessedNanoseconds = Bytes.read64(&given, 8)
+            const modifiedNanoseconds = Bytes.read64(&given, 24)
+            if accessedNanoseconds != UTIME_OMIT { n.*.accessed = if accessedNanoseconds == UTIME_NOW { now } else { Bytes.read64(&given, 0) } }
+            if modifiedNanoseconds != UTIME_OMIT { n.*.modified = if modifiedNanoseconds == UTIME_NOW { now } else { Bytes.read64(&given, 16) } }
         }
         n.*.changed = now
         vfs.fileSystem().touch(node, false)
         return 0
+    }
+
+    pub const TIMES_NOW: isize = 0
+    pub const TIMES_GIVEN: isize = 1
+    pub const TIMES_NONE: isize = 2
+
+    // What utimensat's times ask for (`given`: not NULL; their two
+    // tv_nsec words): TIMES_NOW (NULL, or each UTIME_NOW or UTIME_OMIT),
+    // TIMES_GIVEN (a time of the caller's choosing), TIMES_NONE (both
+    // UTIME_OMIT: nothing changes), EINVAL for a tv_nsec that is none of
+    // those and not below 10^9.
+    pub fn timesKind(given: bool, accessedNanoseconds: usize, modifiedNanoseconds: usize) -> isize {
+        if !given { return TIMES_NOW }
+        const words = [2]usize{ accessedNanoseconds, modifiedNanoseconds }
+        var kind = TIMES_NONE
+        var k: usize = 0
+        while k < 2 {
+            const w = words[k]
+            if w == UTIME_NOW {
+                if kind == TIMES_NONE { kind = TIMES_NOW }
+            } else if w != UTIME_OMIT {
+                if w >= 1000000000 { return Errno.EINVAL }
+                kind = TIMES_GIVEN
+            }
+            k += 1
+        }
+        return kind
     }
 
     // A regular file's node a descriptor holds, opened to read (or to
@@ -775,6 +828,9 @@ pub const FileCalls = struct {
         var into: usize = 0
         if !offsetOf(p, fdIn, offsetIn, &at) || !offsetOf(p, fdOut, offsetOut, &into) { return Errno.EFAULT }
         if from == to && at < into + length && into < at + length { return Errno.EINVAL }
+        // (A packed file's chunks that are not unpacked yet are, one a
+        // time this call is made, on the way out: Vfs.wants.)
+        if vfs.fileSystem().wants(from, at, length) == Vfs.AGAIN || vfs.fileSystem().wantsWhole(to) == Vfs.AGAIN { return wait.AGAIN }
         const copied = vfs.fileSystem().copyRange(from, at, to, into, length)
         if copied > 0 {
             setOffset(p, fdIn, offsetIn, at + @bitCast(usize, copied))

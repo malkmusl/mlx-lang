@@ -222,11 +222,14 @@ stack machine of gen.mlx but as the Mlx compiler's own intermediate
 representation, LIR (`compiler/selfhost/ir`),
 which mlx4's optimizer (constants folded, loads of locals forwarded and
 locals held as values, copies propagated, a load of what the block
-loaded already a copy of it, stores and dead values dropped,
+loaded already a copy of it (in the same register class: a struct's word
+and a double read from the same bytes stay two values,
+`tests/classreads.c`), stores and dead values dropped,
 blocks only fallen into joined to the block before them, the most used
 locals and parameters of a function in rbx, r12, r13, r14 and r15,
 `int`, `unsigned` and byte locals among them, each register kept
-extended to the word)
+extended to the word, a parameter in its register from the function's
+first instruction on, `tests/parameterentry.c`)
 and its x86-64 back end (a block's intermediate values in rsi, rdi, r8,
 r9 and r10 until a call or the block's end, an operand read last
 operated on in its own register, loads and leas straight into theirs,
@@ -411,7 +414,12 @@ stack machine's: a stack machine on rax (xmm0 for floating values),
 with every integer kept canonical for its type in the whole register.
 Calls follow the System V AMD64 ABI, structs passed and returned by value
 included, and variadic functions set up the ABI's register save area so a
-`va_list` can go on to `vprintf`. Globals live in the object's `.data`;
+`va_list` can go on to `vprintf`. `va_arg` takes a struct of 16 bytes or
+less from that area, each eightbyte from the general registers' part or
+the SSE registers' by its class, when all of them still fit the
+registers, and from the stack otherwise, as it takes larger ones
+(`tests/varargstructs.c`, `tests/cpp/varargclasses.cpp`; with objects
+g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`;
 a name of another object is a relocation of the standard kinds
 (`R_X86_64_PLT32` for a call, `PC32` for an address, `64` for one held
 by data), and a unit's long double and wide integer initializers that
@@ -490,11 +498,26 @@ once`), every integer
 and floating type, pointers and arrays, structs, unions, bit-fields,
 anonymous members, flexible array members, enums, typedefs, every
 statement and operator, GNU case ranges and statement expressions,
-`typeof`, `__attribute__((packed, aligned))`, designated initializers
+`typeof`, `__attribute__((packed, aligned, transparent_union))`,
+designated initializers
 (GNU ranges too), compound literals, string literals of every kind (`L`,
 `u`, `U`, `u8`, universal character names), `_Generic`,
 `_Static_assert`, `_Alignas`, `_Alignof`, `__func__`, variadic functions,
 static locals, tentative definitions, several files per program.
+
+A structure or union converts to nothing and from nothing (C11
+6.5.16.1): an argument for a prototype's parameter, an assigned or
+returned value and an initializer of a structure type must be of a
+compatible one, and a structure is no value for a scalar; mlx-cc refuses
+the others with gcc's words (`incompatible type for argument 1 of 'f'
+(expected 'struct S' but argument is of type 'int')`,
+`tests/diagnostics`). A parameter that is a transparent union takes an
+argument of any of its members' types too (glibc's `__SOCKADDR_ARG`).
+In an initializer list with braces left out a structure is the value of
+the member, or of its first member and so on, that has its type
+(6.7.9p20: `struct Out o = { inner, 7 }`), and the initializer of a
+structure itself is a braced list or one expression of its type
+(`tests/structvalues.c`).
 
 ## C++
 
@@ -1153,8 +1176,24 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   are assembled. No `_Float16`; and with no GCC vector
   types `__SSE__` and `__SSE2__` are not predefined, though the
   intrinsics are there.
-- `va_arg` of a struct of 16 bytes or less reads it from the stack, where
-  only larger ones are.
+- Three kinds of arguments are not passed as the System V ABI passes
+  them, though our caller and our callee agree (`va_arg` too): the
+  second half of an `__int128` or of a `_BitInt` of 65 to 128 bits goes
+  in an SSE register (and comes back in xmm0) where the ABI has the
+  next general register (rdx); an eightbyte that is padding only (a
+  struct of one `long` aligned to 16) takes an SSE register where the
+  ABI gives it none; an empty struct or class takes a general register
+  where gcc passes nothing. Such a value does not cross to an object
+  gcc made.
+- Of C's constraints on types only those above are checked. A
+  structure as the operand of an arithmetic, comparison or logical
+  operator, as a condition, in a cast (`(int)s`, `(struct S)1`) or with
+  a scalar in `?:` is not refused yet, and neither is a conversion
+  between a pointer and an integer or between pointers to different
+  types without a cast, which gcc 14 refuses too. In C++ a class
+  argument, initializer or returned value that no constructor or
+  conversion makes from what is given is passed on as its bytes instead
+  of refused (`void f(S); f(1);`).
 - No optimization: the code is correct and slow.
 
 ## Check
@@ -1175,7 +1214,8 @@ to link. `tests/standards.c`, compiled with every variant, prints what
 each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
 `getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
 the machine), and `tests/libc.c` its `strtod` of long hexadecimal
-fractions and subnormals.
+fractions and subnormals. Each program of `tests/diagnostics` is refused
+with the message in its `NAME.error`.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
 (its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on

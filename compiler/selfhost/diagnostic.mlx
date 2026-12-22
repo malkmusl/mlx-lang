@@ -1,5 +1,7 @@
 const fmt = @import("../../std/bootstrap/fmt.mlx")
 const io = @import("../../std/bootstrap/io.mlx")
+const allocator_module = @import("../../std/bootstrap/allocator.mlx")
+const mem = @import("../../std/bootstrap/mem.mlx")
 
 pub const Code = enum(u16) {
     none = 0,
@@ -23,8 +25,18 @@ pub const Code = enum(u16) {
     use_after_move = 6001,
     copy_noncopy = 6002,
     invalid_automatic_deinitializer = 6006,
+    borrow_escapes = 6007,
+    borrowed_owner_changed = 6008,
     alignment_violation = 7002,
     unsafe_operation_outside_unsafe_block = 7004,
+    // (The warning MLX-W7005: an atomic write through `*const T`.)
+    atomic_write_through_const = 7005,
+    raw_system_call = 7006,
+    unsynchronized_shared_access = 7007,
+    write_through_immutable = 7009,
+    invalid_class_conversion = 7010,
+    shared_placement = 7011,
+    sealed_type = 7013,
     unsupported_instruction_lowering = 9001
 }
 
@@ -245,4 +257,206 @@ pub fn renderSuggestion(path: []const u8, source: []const u8, byte_start: usize,
         if !io.writeAll(output, name_pointer[0..name_length]) { return false }
         return io.writeAll(output, "`?\n")
     }
+}
+
+// ---------------------------------------------------------------------------
+// The warning channel (docs/internals/threads/SMART-THREADS.md, step 14).
+//
+// A warning is printed where it is found, on stderr as an error is
+// (`path:line:column: warning: MLX-W6002: words`), and counted; the
+// compile goes on and its exit status is what it would be without it. With
+// --quiet a warning is its first line alone; without, the `help:` lines
+// written for it follow. At the end of a compile that found any, one line
+// says how many, by code, for scripts to read (renderWarningSummary):
+//
+//     warnings: 3 (W6002: 3)
+//
+// Each place is said once, however often it is read (a generic type's
+// method is read for every instance of the type), and kept with the rule
+// that found it and the function it lies in (warningSite): `--report=
+// ownership` prints them, and the thread check of a program that runs
+// tasks will ask which functions have one.
+
+pub const Site = struct {
+    code: usize
+    rulePointer: [*]const u8
+    ruleLength: usize
+    pathPointer: [*]const u8
+    pathLength: usize
+    line: usize
+    column: usize
+    // The function the place lies in: its name as written, and its symbol
+    // (NO_FUNCTION outside one).
+    functionPointer: [*]const u8
+    functionLength: usize
+    functionSymbol: usize
+    key: usize
+}
+
+pub const NO_FUNCTION: usize = 18446744073709551615
+
+const MAX_WARNING_CODES: usize = 8
+var warning_codes: [MAX_WARNING_CODES]usize = undefined
+var warning_counts: [MAX_WARNING_CODES]usize = undefined
+var warning_code_count: usize = 0
+var warning_total: usize = 0
+var warnings_quiet = false
+var warning_said = false
+var warning_allocator: allocator_module.Allocator = undefined
+var warning_has_allocator = false
+var warning_sites: [*]Site = undefined
+var warning_site_count: usize = 0
+var warning_site_capacity: usize = 0
+// An open-addressed index of the sites by their key (a site's number + 1).
+var warning_index: [*]usize = undefined
+var warning_index_capacity: usize = 0
+var warning_function_pointer: [*]const u8 = undefined
+var warning_function_length: usize = 0
+var warning_function_symbol: usize = NO_FUNCTION
+
+// Where the sites are kept, and whether a warning is its first line alone
+// (--quiet). Without this call warnings are printed and counted, and no
+// place is kept (a place read twice is then said twice).
+pub fn warningsInit(allocator: allocator_module.Allocator, quiet: bool) -> void {
+    warning_allocator = allocator
+    warning_has_allocator = true
+    warnings_quiet = quiet
+}
+
+// The function whose body is being read (sema/functions.mlx), for the
+// warnings found until the next call; NO_FUNCTION and no name outside one.
+pub fn warningFunction(symbol: usize, name_pointer: [*]const u8, name_length: usize) -> void {
+    warning_function_symbol = symbol
+    warning_function_pointer = name_pointer
+    warning_function_length = name_length
+}
+
+pub fn warningCount() -> usize { return warning_total }
+pub fn warningSiteCount() -> usize { return warning_site_count }
+pub fn warningSite(index: usize) -> *Site {
+    unsafe { return @ptrFromInt(*Site, @intFromPtr(warning_sites) + index * @sizeOf(Site)) }
+}
+
+fn warningIndexInsert(key: usize, number: usize) -> void {
+    var bucket = key & (warning_index_capacity - 1)
+    while warning_index[bucket] != 0 { bucket = (bucket + 1) & (warning_index_capacity - 1) }
+    warning_index[bucket] = number + 1
+}
+
+// Whether a site of this key is kept already; if not, room for one more is
+// made (false too when there is nowhere to keep it).
+fn warningKnown(key: usize) -> bool {
+    if !warning_has_allocator { return false }
+    if warning_index_capacity != 0 {
+        var bucket = key & (warning_index_capacity - 1)
+        while warning_index[bucket] != 0 {
+            if warningSite(warning_index[bucket] - 1).*.key == key { return true }
+            bucket = (bucket + 1) & (warning_index_capacity - 1)
+        }
+    }
+    if warning_site_count == warning_site_capacity {
+        const capacity = if warning_site_capacity == 0 { 256 } else { warning_site_capacity * 2 }
+        const memory = warning_allocator.alloc(capacity * @sizeOf(Site), @alignOf(Site))
+        const index_memory = warning_allocator.alloc(capacity * 2 * @sizeOf(usize), @alignOf(usize))
+        if memory == null || index_memory == null {
+            warning_has_allocator = false
+            return false
+        }
+        unsafe {
+            if warning_site_count > 0 { mem.copy(memory.?, @ptrCast([*]const u8, warning_sites), warning_site_count * @sizeOf(Site)) }
+            warning_sites = @ptrCast([*]Site, memory.?)
+            warning_index = @ptrCast([*]usize, index_memory.?)
+        }
+        warning_site_capacity = capacity
+        warning_index_capacity = capacity * 2
+        var bucket: usize = 0
+        while bucket < warning_index_capacity {
+            warning_index[bucket] = 0
+            bucket += 1
+        }
+        var number: usize = 0
+        while number < warning_site_count {
+            warningIndexInsert(warningSite(number).*.key, number)
+            number += 1
+        }
+    }
+    return false
+}
+
+// A warning of `code` (said as MLX-W and the code's number) that `rule`
+// found at the bytes [byte_start, byte_end) of `source`: printed and
+// counted, unless this place was said already with these words. True when
+// it was printed (its help follows then, warningHelp).
+pub fn warn(code: Code, rule: []const u8, byte_start: usize, byte_end: usize, message: []const u8, path: []const u8, source: []const u8) -> bool {
+    const code_number = @intCast(usize, @intFromEnum(code))
+    var key: usize = 0
+    unsafe { key = wordsHash(@ptrCast([*]const u8, path), path.length) }
+    key = (key ^ byte_start) *% 1099511628211
+    key = (key ^ code_number) *% 1099511628211
+    unsafe { key = (key ^ wordsHash(@ptrCast([*]const u8, message), message.length)) *% 1099511628211 }
+    warning_said = false
+    if warningKnown(key) { return false }
+    const position = locate(source, byte_start)
+    if warning_has_allocator {
+        const site = warningSite(warning_site_count)
+        site.*.code = code_number
+        unsafe {
+            site.*.rulePointer = @ptrCast([*]const u8, rule)
+            site.*.pathPointer = @ptrCast([*]const u8, path)
+        }
+        site.*.ruleLength = rule.length
+        site.*.pathLength = path.length
+        site.*.line = position.0
+        site.*.column = position.1
+        site.*.functionPointer = warning_function_pointer
+        site.*.functionLength = warning_function_length
+        site.*.functionSymbol = warning_function_symbol
+        site.*.key = key
+        warningIndexInsert(key, warning_site_count)
+        warning_site_count += 1
+    }
+    var slot: usize = 0
+    while slot < warning_code_count && warning_codes[slot] != code_number { slot += 1 }
+    if slot == warning_code_count && warning_code_count < MAX_WARNING_CODES {
+        warning_codes[slot] = code_number
+        warning_counts[slot] = 0
+        warning_code_count += 1
+    }
+    if slot < warning_code_count { warning_counts[slot] += 1 }
+    warning_total += 1
+    warning_said = true
+    return render(create(code, Phase.sema, Severity.warning, 0, byte_start, byte_end, message), path, source)
+}
+
+// A `help:` line for the warning just said: not with --quiet, and not
+// for one that was not printed.
+pub fn warningHelp(byte_start: usize, byte_end: usize, message: []const u8, path: []const u8, source: []const u8) -> void {
+    if !warning_said || warnings_quiet { return }
+    const rendered = render(help(Phase.sema, byte_start, byte_end, message), path, source)
+}
+
+// The compile's one line of its warnings, on stderr; nothing when it
+// found none.
+pub fn renderWarningSummary() -> void {
+    if warning_total == 0 { return }
+    const output = io.stderr()
+    io.writeAll(output, "warnings: ")
+    io.writeUnsigned(output, warning_total)
+    io.writeAll(output, " (")
+    var slot: usize = 0
+    var counted: usize = 0
+    while slot < warning_code_count {
+        if slot > 0 { io.writeAll(output, ", ") }
+        io.writeAll(output, "W")
+        io.writeUnsigned(output, warning_codes[slot])
+        io.writeAll(output, ": ")
+        io.writeUnsigned(output, warning_counts[slot])
+        counted += warning_counts[slot]
+        slot += 1
+    }
+    if counted < warning_total {
+        io.writeAll(output, ", others: ")
+        io.writeUnsigned(output, warning_total - counted)
+    }
+    io.writeAll(output, ")\n")
 }

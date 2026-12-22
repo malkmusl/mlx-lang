@@ -166,7 +166,10 @@ memory; phase E (step 34) the Linux adapter.
   found holes, the last one twenty; each has a fix and none of the
   fixes has been reviewed.
 - **The guarantee is relative.** In safe code there is no data race and
-  no access to another thread's frame or arena, *relative to the
+  no access to another thread's frame or arena other than a read
+  through a capture into an extent that joins the reader, or the one
+  item a `parallel_*` run is given (G2's F11: the earlier sentence
+  left these out, which 2.3's table allows), *relative to the
   trusted base and provided no thread uses one of six memory-safety
   holes that single-threaded Mlx already has* (2.5; decision 5.5):
   manual `free` and today's containers, forged integers in unsealed std
@@ -331,6 +334,9 @@ _ = list.append(x)               // MLX-E6008: `list` is changed while `v`, a vi
 keep = box.get()                 // MLX-E6007: a borrow is bound where it is declared
 each(&list, |x| { _ = list.append(x.* + 1) })
 // MLX-E6008 (the critic's K4): a block's use of `list` is a borrow in the same argument list
+const p = &list
+each(list.items(), |x| { _ = p.*.append(x.* + 1) })
+// MLX-E6008 (G2's F3): the use of any captured name counts, and a mutable use of `p` stands for `list`
 ```
 
 **R5. Code a thread can reach touches no global that is written
@@ -410,7 +416,7 @@ and K5; first matching row):
 | the same declared `var`, where the row says "by reference" | **E6009** "declare it `const` to share it" | E6009 | (by move) |
 | a borrow of an immutable or shared value (`const v = frozen.get()`) | its address by value, if what it borrows is declared outside | the same | E7006 |
 | an owner (`Box`, `owned.List`) | by move | E6009 | by move |
-| a `const` plain value | by reference if declared outside, else by copy. **A by-value struct or array parameter is always copied** (it is the caller's storage) | the same | by copy |
+| a `const` plain value | by reference if declared outside, else by copy. **A by-value parameter of this row is always copied**, whatever its type: a struct, an array, a tuple, an optional, a union, the receiver `self: Self` (it is the caller's storage; "struct or array" left out the tuple, which is passed the same way: G2's check, G3; a non-copyable or `@local` by-value parameter keeps its own row, G2's follow-up check, probe 127) | the same | by copy |
 | a `var` plain value | by copy | by copy | by copy |
 
 A capture by copy or by reference is read-only inside the block
@@ -455,7 +461,11 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
   `return &local`; (f) a value used after the turn that released it.
-  Sealed owners have none of (a) to (c); `mlx-codemap threads PROGRAM`
+  Sealed owners have none of (a) to (c) once G2's F1, F4, G1 and G2
+  are fixed (as written, a borrow of a by-value owner may be returned,
+  a view held by a `for` head or used in one expression with a change
+  of its owner outlives the change, and an aggregate or container of
+  pointers to a sealed type may be `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
 - **Traps, the deadlocks named in section 1, leaks through fields.**
 - **Restrictions of the first version**: the table in section 1 has
@@ -609,7 +619,7 @@ task.parallel_map(S, T, source: []const S, target: []T, size, |at, source, chunk
                                            // every run reads the whole source; chunk: a distinct part of target
 task.checkpoint() -> Error!void            task.pipeline (step 32)
 std.sync: Mutex(T, level) / Guard, RwLock, Atomic, AtomicOwner, Once, Lazy, Condition, Channel(T), Shared(T), Frozen(T)
-std.owned: Box(T), List(T);  std.Region;  std.shared.heap : std.shared.SharedAllocator
+std.owned: Box(T), List(T);  std.sync.Region;  std.shared.heap : std.shared.SharedAllocator
 std.thread: spawnRaw(start) (unsafe), RawThread, Turns, Options, current(), id(), topology()
 ```
 
@@ -620,9 +630,17 @@ elements, each run getting its first index and its own piece;
 `parallel_map` gives every run the whole `source`, read-only, and its
 own piece of `target`. `S` and `T` are plain (no address inside); std
 traps at entry when `source` and `target` overlap. Both are T1 rows
-with the call as their extent and need no rule that `parallel_for`
+with the call as their extent and need no analysis that `parallel_for`
 does not need: a run's piece is a block parameter, which cannot be
-kept, stored or sent.
+kept, stored or sent. Their rows need six sentences that
+`parallel_for`'s does not have (G2's preparation, F6; an earlier text
+said "no rule", which its probes `65` to `79` do not bear out): a
+`size` of 0 traps at entry; the last piece holds the rest and zero
+items give no run; overlap is of the two **byte** ranges (`S` and `T`
+may differ in size); "plain" is checked per instance with MLX-E7006;
+`items`, `source` and `target` are the trusted parameters; and the
+pieces are `items[at .. at + min(size, len - at)]`, computed without
+overflow (the check of G2's preparation, probe `107`).
 
 ### 3.5 Diagnostics and gates
 
@@ -652,7 +670,7 @@ contains an `@arenaSwitch`.
 | 9 | A scope's cancel and its own body (H4) | a `sibling` wait links its thread block into the current scope's waiter list, as a kernel wait does, with the scope's deadline | the body in `receive` was in no list a canceller walks | IF 9.7 |
 | 10 | A join's park in the pool's counts (H1) | counts as blocked; word waits pass flag `idle` for an idle park and a lock wait, not for a join's park | queued work was left with nobody below the pool's bound (probe: exits 2) | IF 8 (88), RT 2.5 |
 | 11 | Copy-on-write breaks under threads (H5) | a break stores the new frame **without the write bit** until its flush item is complete | with the entry writable at once a third thread writes the new frame while a second still reads the old one | RT 1.7 |
-| 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
+| 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container. *(G2's F4: step 16 as built refuses `undefined` of any type holding such a pointer at any depth, more than these words; the container and `[*]T` rules still name class-qualified T only, proposed for every such element type)* | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
 | 13 | K2 is two steps | **K2a** (what needs no second thread) and **K2** | each passes the existing checks alone (H8) | IF 10 |
 | 14 | Thread ids | a process's first thread in its process's slot when free, else the lowest free slot; any other thread the lowest free slot (K1's passes run in their processes' order as before, and a zombie keeps its process's slot); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
 | 15 | Nebula | its source lands on L6a's serial tasks (step N1) and is measured when the pool arrives (S3), with no source change between | the first user exercises the rules before the pool exists | IF 10 |
@@ -832,7 +850,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
-| 14 | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1) | yes, with K7's sentences (in step 14) |
+| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
@@ -867,8 +885,92 @@ numbered step:
 | L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
 | K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
-| K6 | the descriptor table in frames (more than 64 handles) | K2 | medium | step 7 |
+| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below, with what is measured of (P)) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
+
+**K6, as built** (branch `wt-threads-k6`, on 988ffb08b; 2026-12-22).
+Where this plan says "64 descriptors", the merged code had gone on: a
+process had 255 slots, all in its record, a handle `(generation << 8) |
+(slot + 1)` (b71796a69, 7a3f04002), and K6 began there.
+
+- **The table.** A handle is `(generation << 12) | (slot + 1)`: 4,095
+  slots (`files.Descriptors.MAX`), a generation of 20 bits that counts
+  from 1 again after 0xFFFFF closes of its slot. The first 64 slots
+  (`NEAR`) are in the process's record, as the whole table was; the
+  slots from the 65th on are in frames of 64 (`LEAF`: a `Descriptor` is
+  64 bytes), a frame made unzeroed when the first of its slots is first
+  wanted and all of them given back when the process ends (`closeAll`;
+  63 frames, 252 KiB, for a table that is full). `top` (one more than
+  the highest slot used) bounds every loop as before and does not come
+  down while the process lives; `low` (no slot below it is closed) is
+  where the search for the lowest closed slot begins, so an open costs
+  the same with 3 open descriptors and with 3,000.
+- **The limit.** At 4,095 open slots an open answers `too_many` (the
+  Linux layer: EMFILE). When the frame of a slot cannot be made it is
+  `no_memory` (ENOMEM), for a branch and a spawn too
+  (`Descriptors.room`); `thread_create` still says `too_many` for both
+  (`hasRoom`: `native/threads.mlx` is step 18's file).
+  `handle_duplicate_at`, dup2 and F_DUPFD reach every slot, and make
+  the frames up to the one they name.
+- **What a branch copies:** the slots up to the parent's `top`, each
+  with its generation, into frames of its own. `Process.forkFrom` does
+  it before anything else of the child is made, and the branch answers
+  `no_memory` when a frame cannot be made (`Scheduler.discard` closes
+  what was copied). **What a spawn passes:** at most 16 handles into
+  the slots 0 to 15 (`SPAWN_HANDLES`): no frame.
+- **(P).** A process that never has more than 64 descriptors has no
+  frame and takes the record's paths, which are what they were (`get`'s
+  is one compare shorter; `descriptorOf` looks its slot up once instead
+  of twice). The native and objects tools, which filled the table of
+  255, do the same work as before (handles up to slot 255), so
+  `tools/check_brix_passes.sh`'s workload is what it was recorded with;
+  what a full table answers is `tools/check_brix_handles.sh`'s now.
+  Measured: `tools/check_brix_costs.sh` passes, every figure at or
+  below its bound (the least with one region: umask 1,984, a branch
+  315,638, a spawn 98,693, a spawn that runs 393,887, a file's read
+  3,264 instructions). `tools/check_brix_passes.sh`: not run yet when
+  this was written (the machine's lock); the step is not closed before
+  it.
+- **Outside the kernel** a handle is taken apart in one place,
+  `std.os.brix.slotOf` (`brix.SLOTS` = 4,095): std's host layer
+  (`host.brixos.mlx`), the shell's (`projects/shell/host.brixos.mlx`),
+  mlxlibc (`sys_calls.brixos.mlx`) and `tests/threads/files_threads.mlx`
+  use it. std keeps the handles and directory places of its first 64
+  descriptors where they were (zero data: no page more) and those of
+  the descriptors beyond in a mapping of 48 KiB made when one of them
+  is first used. mlxlibc's bit sets cover 4,096 descriptors; its dup2
+  is one `handle_duplicate_at` whatever lies between the two
+  descriptors, and its F_DUPFD holds the copies below the descriptor
+  asked for (a bit each) until one is not, however many there are (64
+  at the most before, and then a wrong answer); `close_range` goes as
+  far as the program was given descriptors; getrlimit's RLIMIT_NOFILE
+  and sysconf's `_SC_OPEN_MAX` say 4,095 (they said no limit for every
+  resource: the library's prlimit64 read the resource from the
+  argument that names the process).
+- **Checked by** `tools/check_brix_handles.sh` (in
+  `tools/brix_checks.expected`): `projects/brix/tools/handles` keeps a
+  model of the table and asks of every handle that its slot is the
+  lowest closed one. Handles until `too_many`, and every way to a new
+  handle then; the table closed from the lowest slot up, from the
+  highest down, every second slot and in a random order with opens in
+  between; one slot through all 1,048,575 generations; a branch with
+  900 handles and closed slots among them, and children of a table
+  with every frame (the machine's free memory is what it was after
+  them); a spawn with sixteen handles from all over the table; waits
+  of 64 items over 488 handles beyond the record's slots; the Linux
+  layer's open, dup, dup2, dup3, F_DUPFD, pipe2, poll, fstat and close
+  up to descriptor 4,094; std's files beyond its first 64 descriptors.
+  mlxlibc's descriptors beyond 64 are
+  `tests/threads/libc_descriptors_brixos.c` in
+  `tools/check_brix_libc.sh` (500 opens, pipe2's O_NONBLOCK there, dup2
+  to descriptor 3000 and past the table, F_DUPFD from 700,
+  RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range).
+- **Not changed, and open** (6.1): one `wait` takes 64 items
+  (`wait.HandleWait.MAX`, in the thread record: step 18's file), so
+  mlxlibc's poll and select look at the first 64 of theirs; the
+  tables behind the handles are what they were (32 streams,
+  32 channels, 32 timers, 4,096 memory objects in the whole system,
+  which two processes can hold between them now).
 
 **What can run side by side.** Steps 1 and 2 first. Then three lines
 that do not wait for each other: the kernel (4, 5, 7, 11 to 13), std
@@ -1967,8 +2069,10 @@ one thread a process.
      serial number each, never used again (for X1's shared keys); at
      the limit `memory_object` answers `no_memory`, which no check
      reaches and only a large machine can: a process holds 63 at most
-     (64 descriptors; 58 in a chain of branched processes, each with
-     its streams and its child's handle), so 4,096 take 66 processes or
+     (64 descriptors then; 58 in a chain of branched processes, each with
+     its streams and its child's handle; since K6 a process has 4,095
+     slots, and two processes can hold the 4,096 between them: 6.1),
+     so 4,096 took 66 processes or
      more, and the process table holds 16 and 2 for each processor past
      the first (`Scheduler.LEAST`, `PER_PROCESSOR`): 66 slots from 26
      processors on, enough for such a chain and the processes beside it
@@ -4538,8 +4642,9 @@ warning in this step; for class-qualified types (from L3) an error at
 once. *Decided for K7*: (a) an explicit `deinit` on a whole local
 **changes the program** (today the automatic drop follows it: probe
 exits 2): `projects/desktop/settings/colours.mlx`, `std/src/git.mlx`
-and the others with such a call (about 11 sites) are listed by
-`tools/check_copies.sh` and leave (Is)'s list at this step; (b) an
+and the others with such a call (about 11 sites were estimated; as
+built 8 places, 5 of them in programs and 3 in numbered tests) are
+listed by `tools/check_copies.sh` and leave (Is)'s list at this step; (b) an
 assignment whose target is a field, an element or `p.*` takes a fresh
 value or `@move(b)` and drops nothing (57 such lines exist); (c)
 "fresh" includes the arms of `if` and `match` expressions; (d) the
@@ -4549,20 +4654,345 @@ program of `build.mlx`, Nebula's closure first** (it sizes step 24).
 
 *(3) The migration*, after **gate G1**: the owner sees the counts
 before any source is changed (decision 5.9). std's code first (about
-110 explicit `deinit` calls on its containers are known), then program
-by program.
+110 explicit `deinit` calls on its containers were estimated; as
+counted std/src has 29 places in the programs' closures, all explicit
+`deinit` calls, and the tree 110), then program by program.
 
 *Files*: `compiler/selfhost/diagnostic.mlx`, `driver/pipeline.mlx`,
 `driver/reporter.mlx`, `modules.mlx`, `std/src/build.mlx`;
 `sema/control_flow.mlx`, `sema/declarations.mlx`,
 `sema/symbols/symbol.mlx`; `spec/00-language/ownership.xml`;
-`tools/check_copies.sh` (new). *Tests*: `threads/warning_channel.mlx`
+`tools/check_copies.sh` (new). (As built `driver/reporter.mlx` and
+`modules.mlx` needed nothing; the walk is two new files,
+`sema/ownership.mlx` and `sema/ownership_table.mlx`, and with them
+changed `driver/options.mlx`, `sema/functions.mlx`,
+`sema/symbols/scope.mlx`, `symbols.mlx`, `ir/lower.mlx` and std.build's
+`build/jobs.mlx`, `build/store.mlx`, `build/graph.mlx`.) *Tests*:
+`threads/warning_channel.mlx`
 (exit 0, the summary line, the same lines from std.build's cache);
-refused `threads/e6002_*.mlx` and `e6001_*.mlx` (LANG 8 lists 13);
-runs `move_branches_runtime`, `drop_once_runtime`; `tests/219` prints
-no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
-program but the eleven sites: (Ic) for the rest; part 3 is (Is).
+refused `threads/e6002_*.mlx` and `e6001_*.mlx` (LANG 8 lists 15; 16 as
+built, with `e6002_bitcast_outside_unsafe`; 22 after the review, below);
+runs `move_branches_runtime`, `drop_once_runtime` (and the review's
+`move_first_met_runtime`); `tests/219` prints no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
+program but those with one of the eight places: (Ic) for the rest;
+part 3 is (Is).
 Medium, then a migration whose size is part 2's count.
+
+- **As built, parts 1 and 2** (branch `wt-threads-lang`, on 988ffb08b;
+  2026-12-22). No source of the tree is migrated: gate G1 is reached
+  with the counts below, and part 3 waits for the owner. (Part 3 is
+  done: "Part 3 done" below.)
+  - *The channel.* `diagnostic.warn` records a warning with its rule,
+    its place and the function it lies in (`warningFunction`, set by
+    `sema/functions.mlx` for each body), once a place, code and message
+    (an instance of a generic type is typed again for every instance),
+    and renders it as an error is rendered, with `help:` lines; with
+    `--quiet` its first line alone. After the last, one line
+    `warnings: N (W6002: n)` on stderr. The exit status is what it was
+    without the warnings. **Added**: `mlx4 --report=ownership FILE`
+    (`driver/options.mlx`, `pipeline.mlx`) prints the recorded sites on
+    stdout, `W6002 RULE PATH:LINE:COLUMN FUNCTION` and `deinit-move
+    PATH:LINE:COLUMN FUNCTION`, and builds nothing: it is what
+    `tools/check_copies.sh` reads and what step 21 can read. The rules'
+    names: `copy`, `drop`, `deinit`, `assign`, `moved`, `loop`, `try`,
+    `defer`, `bitcast`, and `limit` (the review's: the walk says where
+    it stops following).
+  - *std.build.* An Mlx step's warnings (its log's lines with
+    `: warning: ` and the compiler's counting line, at most the last
+    64 KiB) are shown when its job ends, under `warned NAME:`, kept in
+    the step's entry of the result cache behind a line `warnings`, and
+    shown again, the same lines, when the step's file is taken from the
+    cache (its log then holds them). The entry's format keeps its
+    version: an entry without the section reads as before, and one
+    with it belongs to an Mlx step, whose key has the compiler's
+    contents (a version bump would have thrown away every cached
+    object of WebKit). **Differs from the text above**: a step that is
+    *current* says nothing, as it says nothing else; `--verbose` shows
+    its warnings again. Also for the counts: a dry run with `--verbose`
+    prints an Mlx step's compiler line up to its source
+    (`jobs.sayCompile`), and `--list` ends a name as long as its column
+    with a space.
+  - *The rules.* K7 (d): `sema/ownership.mlx` walks a function's body
+    once it is typed, a node at a time in evaluation order, over what
+    typing leaves in `sema/ownership_table.mlx` (a node's type and
+    symbol, how a receiver is taken, which arm a comptime `if` took,
+    `@bitCast` outside `unsafe`). Its states are initialized, moved,
+    maybe (moved on one path) and empty (declared `undefined`);
+    branches merge where they meet, an arm that ends in `return`,
+    `break` or `continue` does not, a loop's head is settled by a
+    second reading of its body. K7 (a): an explicit `x.deinit()` on a
+    whole local is recorded as a move of `x`, and `ir/lower.mlx` clears
+    the binding's drop flag after the call. K7 (b) and (c) as decided.
+    Sema's "inside `unsafe`" is the walk's own depth: there an explicit
+    `deinit` and a `@bitCast` of a non-copyable type are not spoken of.
+  - *Staging.* What the compiler refused before is an error as before:
+    a use after `@move` in the order of the text is MLX-E6001, now with
+    the path's message when the path states refuse it too ("`o` is
+    moved on one path only": `e6001_move_in_and` is therefore an error
+    at once, not W6002). Everything else the rules refuse is MLX-W6002
+    with the words the error will have. No class-qualified type exists
+    before step 16: the error "at once" for them is step 16's to switch
+    on, in the walk's two places that choose (`warnAt`, `refuseState`). What the path states accept
+    and the text order refused is accepted now: a move in both arms, a
+    use after an arm that moved and ended (`move_branches_runtime`,
+    which the base compiler refuses); `tests/219` and `tests/399` print
+    no stray E6001.
+  - *Limits, said in the spec.* The body of a generic function is not
+    read (sema does not type it; a generic type's methods are read for
+    each instance). An array, an optional and an error union of a
+    non-copyable type are copyable to the type store, so a whole value
+    of such a type passed twice is not spoken of; their elements and
+    payloads are. The lowering drops automatically only a binding whose
+    own type declares `deinit`; the drop rule also holds a struct or
+    tuple that holds one by value. A module's variable keeps the order
+    of the text. A function's walk tracks 96 bindings and 32 nested
+    loops; one with more is not tracked beyond them, and is told so
+    (MLX-W6002, the rule `limit`, once a function, since the review:
+    as first built it said nothing, and a use after a move of the 97th
+    binding, which the base compiler refuses, compiled in silence). The
+    tree is far from it: no function of build.mlx's 323 compile lines
+    holds 12 such bindings at once, the deepest nest is 6 loops, and
+    the most fields one `deinit` drops is 12 of 32. A by-value
+    parameter is a constant: `o.deinit()` on it is MLX-E4001 already,
+    as is `make(1).peek()` with `self: *Self`.
+  - *The counts* (`tools/check_copies.sh`, which takes every Mlx step
+    of build.mlx from `mlx build --dry-run --verbose`, 330 of them, and
+    the identity list's items by their names; 351 programs with the 21
+    the checks build beside build.mlx; Nebula first; `--program
+    "ARGUMENTS"` counts a program of no list). **110 places in
+    30 files, every one the rule `deinit`**, none of `copy`, `drop`,
+    `assign`, `moved`, `loop`, `try`, `defer` or `bitcast`: 64 are an
+    `x.deinit()` in a `defer` (the automatic drop runs `deinit` a
+    second time today: the line goes), 43 a `deinit` on a field outside
+    its owner's `deinit`, 2 through a pointer, 1 on a value that is no
+    local binding. By program (a std module's place counts in each):
+    Nebula 63 (host and brixOS), libvoyager.so 39 (host and brixOS),
+    comet 18, control 17, libmlxwebport.so 7, nebula-icon 6; 339
+    programs have none. By part: projects/nebula 63, std/src 29
+    (`ui/chooser.mlx` 17, `xdg/open.mlx` 12), projects/voyager 10,
+    projects/webkit's port 7, comet 1. With the 561 numbered tests: 132
+    places, one of them a `copy` (tests/387, `var clone = cloned.?`).
+    **Explicit `deinit` calls that became moves (K7 (a)): 8 places**:
+    `projects/desktop/settings/colours.mlx:247`,
+    `projects/nebula/actions/file.mlx:452`,
+    `projects/nebula/io/formats.mlx:580`, `std/src/git.mlx:1175` and
+    `:1178`, and one each in tests/387, 388 and 389. The programs whose
+    code changes: nebula and control (host and brixOS),
+    mlx-build-number, and tests 387, 388, 389 and 413: each ran its
+    `deinit` twice before and runs it once now.
+  - *Run* (2026-12-22; all on the compiler at its fixed point,
+    2,201,584 bytes; the base's sources at theirs are 2,133,408).
+    `tests/run_ownership.sh`: 39 checks (the channel with and without
+    `--quiet`, the report's lines, std.build in two trees with one
+    cache, the 16 warned fixtures by place and message, the refused
+    one, the two that run at -O0 and -O2, tests/219 and 399,
+    `tools/check_copies.sh` over three fixtures and over the lists).
+    `tools/ensure_compiler.sh` with its new probe `warns_of_ownership`.
+    `tools/check_bootstrap.sh` after `./mlx build bootstrap`: the
+    previous compiler builds the sources, mlx0 builds mlx1, the chain
+    reaches its fixed point (mlx3 == mlx4), `mlx-codemap layers` finds
+    nothing. **(Ic)**: `tools/check_threads_identity.sh Ic` with the
+    eight `--except` items `check_copies.sh --tests` prints: 744 items,
+    736 the same (50 refused by both), 0 differ, 8 excepted. The 169
+    Mlx steps of build.mlx that list does not have, built whole by the
+    base compiler and by the new one: 168 the same bytes, the one that
+    differs mlx-build-number (std/src/git.mlx's two places). Every
+    numbered test and fixture compiled by the base and by the new
+    compiler (636 files): the output differs for 219 and 399 (the
+    stray E6001 gone) and 411, 412, 525, 546 (their W6002), the bytes
+    for 387, 388, 389 and 413, which exit 13 as before. The runners:
+    run_threads 87, run_std_modules 155 (523 fails with the base
+    compiler too, the same bytes), run_vulkan 27
+    (`check_vulkan_wayland.sh` fails with the base too),
+    run_array_lengths 120, run_live 30, run_wayland 27 and ten more.
+    `tools/check_build.sh` (with the dry run's lines),
+    `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
+    `./mlx build android`, `tools/check_aarch64_encoder.py` 139 of 139;
+    `mlx-codemap layers` 0, `cycles` 40 and none with a file of this
+    step, `unresolved` on the touched files (six names in three lines
+    the step does not touch: a comptime value's fields twice,
+    `builtin.Os.brixos`).
+    brixOS (QEMU 8.2.2, TCG): `tools/check_brix.sh` 37 lines,
+    `tools/check_brix_selfhost.sh` (mlx4 builds itself in brixOS byte
+    for byte the host's build for brixOS), `tools/check_brix_nebula.sh`
+    (Nebula, one of the programs whose code changed, on brixOS: a new
+    image, a stroke, Ctrl+Z). The compiler's own time
+    (user and system, the least of seven): its sources 1.70 s before
+    and 1.67 s after, the kernel 1.92 and 1.86, Nebula 6.85 and 7.02.
+    Not run: (S) and (P) (no program but those excepted changed, and
+    the kernel's bytes are the same), `tools/check_brix_all.sh` as a
+    whole.
+
+  - *Review* (2026-12-22, independent, against this text and LANG 4.2
+    sentence by sentence, with about 140 programs the implementer did
+    not write, each compiled by the base compiler at its fixed point
+    and by the new one). The channel, std.build's part and the rules
+    held as written above. Six things did not, and are changed, each
+    with a fixture that fails on the compiler as first built (seven
+    fixtures):
+    - **A program the base compiler accepts was refused.** A binding
+      the walk first meets at its `@move` (a copyable local, a loop's
+      capture) inside a loop whose body it reads twice kept the first
+      reading's move, and the second reading said MLX-E6001 at that
+      very `@move`. The second reading now starts from the bindings
+      the loop's head had (`move_first_met_runtime`).
+    - **Two refusals of the base compiler had become warnings only.**
+      A use (or a second `@move`) after a loop that moved the binding:
+      the head was kept initialized so that the move is said once, and
+      the state after the loop was the head's, so the use compiled and
+      one value was dropped three times. The state after the loop is
+      now LANG 4.2's (the head merged with the back-edge: *maybe*), so
+      the use is MLX-E6001 "moved on one path only"
+      (`e6001_after_loop_move`). And a use after a `defer` or
+      `errdefer` whose body moved the binding: the body leaves the
+      state as it is, so the use compiled; the binding now carries
+      that a `defer` written before moved it, and the use is MLX-E6001
+      as it was (`e6001_after_defer_move`).
+    - **The type's own `deinit` was known by its name alone**, so a
+      module's function named `deinit` could drop a field of a value
+      it was given without a word. It is the method named `deinit`
+      whose first parameter points to its type (`functions.mlx` hands
+      the method's owner type to the walk; `e6002_deinit_not_own`).
+    - **The fields a `deinit` has dropped were kept in the order of
+      the text**, so a field dropped in each arm of an `if` or a
+      `match` (a tagged struct's `deinit`) was warned as dropped a
+      second time. They are kept for each path, as the states are
+      (`e6002_field_by_path`).
+    - **An explicit `deinit` at two places of one loop**, refused as a
+      move in a loop: only the last place lost its mark, so the other
+      still cleared the drop flag and the program ran one `deinit`
+      fewer than before although the rule says it stays as it was.
+      The loop's body is read again for it, and no place of that loop
+      is a move (`e6002_deinit_twice_in_loop`: no `deinit-move`, exit
+      status 3 as with the base compiler).
+    - **The walk's limit was silent** (above; `e6002_binding_limit`).
+    - `tools/ensure_compiler.sh`'s probe `warns_of_ownership` also
+      compiles and runs `move_first_met_runtime`, so a tree with the
+      compiler as first built gets the corrected one.
+
+    The spec says each (`ownership.xml`: the loop's state after it, a
+    `defer`'s move for what follows, the type's own `deinit`, a field
+    once on each path, `x.deinit()` inside `unsafe` an ordinary call,
+    `<FirstMet>`, `<Limits>`). Looked at and left: a current step of
+    `mlx build` shows its warnings only with `--verbose` (the owner's
+    to confirm; the text of part 1 says "shows them again from its
+    cache", which the cache's hits do); `--verbose` shows a current
+    step's warnings from its log, so none when the log was deleted;
+    more than 64 KiB of a step's warnings are shown from a line's
+    start, the last ones, under the full count; a warning in a generic
+    type's method is said once a place, without the instance (LANG 4.2
+    asks for the instantiation chain in the error); a use after
+    `x.deinit()` is W6002, not E6001, as every new refusal is.
+    *Run with the corrected compiler* (2,206,904 bytes at its fixed
+    point, the same bytes built from the base compiler and from the
+    one first built): `tests/run_ownership.sh` 49 checks (of the 10 new
+    ones 9 fail with the compiler as first built, the tenth being the
+    warning both give; with the base compiler 5 checks pass, the ones
+    of what did not change); `tools/check_bootstrap.sh`
+    47 checks (the previous compiler builds the sources, mlx0 builds
+    mlx1, mlx3 == mlx4, `mlx-codemap layers`) and `./mlx build
+    bootstrap`; `tools/check_copies.sh`: 351 programs, none refused,
+    **the counts as above: 110 places in 30 files, all `deinit`, 5
+    explicit `deinit` calls that became moves** (132 and 8 with the
+    numbered tests, 912 programs); **(Ic)** against a base compiler
+    built for the review from 988ffb08b (2,133,408 bytes at its fixed
+    point): 744 items, 736 the same (50 refused by both), 0 differ, 8
+    excepted; (Ic) between the compiler as first built and the
+    corrected one, nothing excepted: 744 the same, so the programs the
+    runners and the brixOS checks above ran are the programs the
+    corrected compiler builds, byte for byte, and those were not run
+    again; the 323 compile lines of build.mlx's Mlx steps, each built
+    whole by the base compiler and by the corrected one: 318 the same
+    bytes, the 5 that differ control and nebula (host and brixOS) and
+    mlx-build-number; `tools/check_build.sh`,
+    `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
+    `mlx-codemap layers` 0, `unresolved` on the two files of the walk
+    nothing. Not run: (S), (P), QEMU.
+
+- **Part 3 done** (2026-12-22, on 914b697c9, after the owner's go at
+  gate G1; decision 5.9's recommendation taken: do the migration, std
+  first, then program by program). `tools/check_copies.sh` (351
+  programs): **110 places before, 0 after**; with `--tests` (912
+  programs) **132 before, 1 after**, tests/387's copy. One commit a
+  part of the tree: std, nebula, voyager, comet, the WebKit port, the
+  tests. LANG 4.2's two forms, as its text has them:
+  - *`defer x.deinit()` after the binding* (64 in the programs, 21 in
+    tests 411, 412 and 525): the line goes. Every one stood right after
+    its binding, so the binding's own drop runs where the `defer` ran
+    it, in the same order; what was dropped twice is dropped once.
+  - *`deinit` on a field outside its owner's `deinit`* (43), through a
+    pointer (2), on a module's variable (1): every owner is a struct in
+    memory of the heap (Nebula's Device, History, Node, Path, Track,
+    Animation, the canvas view's record, the brush engines' state, the
+    KRA, PSD and ORA readers and writers, the file dialog's state;
+    Voyager's Tab) or the port's map `index`, which no drop reaches and
+    which these calls alone gave back. They became `clearAndFree()`,
+    the method the containers' `deinit` is. The port's Saved
+    (download.mlx) and Parts (crypto.mlx), held by the C++ side by
+    address and dropped through a pointer, got a `clearAndFree()` of
+    their own, which their `deinit` calls and freeSaved and partsRelease
+    call (Parts' still wipes its bytes first).
+  - What the programs do is what they did, but for the second calls:
+    ArrayList's and HashMap's `deinit` is `clearAndFree`, which a
+    second time did nothing. No program's place was a use after a drop.
+  - *Left*: tests/387's `var clone = cloned.?` (the rule `copy`):
+    `HashMap.clone` returns `?Self`, and no form takes an optional's
+    payload by move yet (`@move(o).?` is warned too; `&o.?` is not
+    accepted). The copy is the only owner dropped, so the test drops
+    the clone once. The owner's to decide: an unwrapping move in the
+    language, or `clone` with an error union (`try` moves the payload).
+  - The 8 explicit `deinit` calls that became moves (K7 (a)) are no
+    warnings and stay as they are.
+  - *Run*: built nebula and brix/nebula, nebula-icon, control and
+    brix/control, comet and brix/comet, libvoyager.so and
+    brix/libvoyager.so, libmlxwebport.so and brix/libmlxwebport.so (the
+    port's Mlx step; the WebKit link and `check_webkit_mlx_port.sh`
+    were not run, nor `check_voyager.sh`, which needs it);
+    `projects/nebula/test.sh` 63 tests (each built for brixOS too);
+    tests 411, 412, 525 and 546 (run_std_modules.sh's entries for
+    std.xdg.open and std.ui.chooser). No file of the compiler or of
+    std/bootstrap changed. Not run: (Is) as a whole, (S), (P), QEMU.
+  - **Review of part 3** (2026-12-22, on 8cb647e94). Each of the 131
+    changed places read with its function: the 85 `defer x.deinit()`
+    each stood on the line after `var x = T.init(...)`, its binding is
+    never moved, returned or passed by value after it, and the
+    lowering keeps the automatic drops and the `defer`s on one stack
+    (`ir/lower.mlx` appendAutoDrop, emitDefersTo), so on every exit
+    (return, a loop's `break` and `continue`, a failing `try`) the drop
+    runs where the `defer` ran, before what was written earlier and
+    after what was written later. The 46 field, pointer and module
+    calls are on ArrayList, AutoHashMap and AutoHashSet fields (and on
+    Saved and Parts), whose `deinit` is `clearAndFree` itself: the
+    same code at the same place, owners on the heap without a `deinit`
+    of their own. No place was silenced; no drop moved across a lock,
+    an open file or a living slice (download.mlx `rename`'s `path`
+    borrows `whole` until the function ends, where its drop is).
+    **Corrected**: the counts were of build.mlx's programs and the
+    numbered tests only; `projects/nebula/test.sh`'s 63 programs are in
+    neither list, and held **107 more places** (all `defer x.deinit()`,
+    13 files, 60 in 43_io_layered.mlx), which E6002 would have refused.
+    They went the same way (commit "nebula's tests: ..."); the report
+    on every module of std/src, projects and tools, alone, and on
+    tests/support, tests/modules, tests/threads, experiments and the
+    compiler now names no place but tests/387's and tests/threads'
+    fixtures. `tools/check_copies.sh` still does not list
+    projects/nebula/tests (the owner's: add them to `--tests`).
+    *Run*: `check_copies.sh --tests` again: 912 programs, 1 place
+    (tests/387), the same 8 moves; the builds above, current at HEAD;
+    tests 411, 412, 525, 546 exit 13; nebula's 13 changed tests (host
+    and brixOS) exit 13; `tests/run_ownership.sh` all passed. Shown
+    with the debug allocator (std.leaks, from a mark, which catches a
+    leak and a double free, checked): a probe of the language (one drop
+    on each exit, the order around earlier and later `defer`s, two
+    with the old form); tests 411 and 412 (std.xdg.open,
+    std.ui.chooser: no leaks, as many frees as allocations); the port
+    (Parts on the heap and as a local, 200 turns; `download.create`,
+    `finish` through `rename`'s fallback, `release`, a failing
+    `create`; `httpcache.open`/`close` 20 times: 1520 allocations,
+    1520 frees); nebula's 44_io_documents and 56_filedialog, which
+    leak the same blocks (fonts, the app's state) with the same counts
+    on 914b697c9 and on HEAD. Tests 37, 40, 42, 43 and 525 fail their
+    own memory checks under the debug allocator on 914b697c9 too.
 
 **15. L1: the raw boundary** (LANG 4.7, 6.1). *Delivers*: `unsafe fn`
 and its function type; `@spawnThread`, `@arenaSwitch`, `@alignCast`
@@ -4589,6 +5019,44 @@ it does not refuse; each wrapping edit is (Is): the same loaded bytes
 (probe: statement and expression wrapping are byte-identical). Medium,
 plus the wrapping.
 
+*As built (the head start, before G1)*: because the wrapping follows
+G1, the new rules **count before they refuse**. `mlx4
+--raw-boundary=count` is the default: every place is kept
+(`sema/unsafe_boundary.mlx`) and the program compiles as before;
+`--raw-boundary=enforce` says MLX-E7004 at each place and fails the
+compile, and says W7006 and W7004 on step 14's channel (without it they
+are lines of the report only, so that no build warns before std is
+wrapped). `mlx4 --report=raw-boundary` prints the places (`E7004|W7006|
+W7004 RULE PATH:LINE:COLUMN FUNCTION`), and `tools/check_raw_boundary.sh`
+counts them over `tools/check_threads_identity.sh`'s list. The join
+after G1's wrapping flips the default in `driver/options.mlx`
+(`enforceRawBoundary`). `@ptrCast` and `@ptrFromInt` outside unsafe, and
+an `unsafe fn` where a `fn` is wanted, are errors in every mode. The
+symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
+report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
+and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
+`tests/run_raw_boundary.sh`.
+
+*Counted for G1* (`tools/check_raw_boundary.sh --tests`, the 743
+compiles of the identity list with the numbered tests, each place
+once): **W7006 811 places in 131 files** (766 in 108 files without the
+tests; 282 of them in the 13 files of `std/bootstrap/os`, the system
+layer itself, and 320 in closure modules; the grep's 1,200 lines in 168
+files also held what no listed program loads). **E7004 139 places in 45
+files**: 127 calls of a T2 function (104 without the tests), 8
+`@spawnThread` (`thread_os.mlx` twice, `compiler/libc/pthread.mlx`,
+`projects/desktop/splash/bands.mlx`, tests 186, 298, 315 and
+`tests/threads/raw_threads.mlx`), 2 `@arenaSwitch`, 1 `Turns` literal
+(`projects/desktop/compositor/main.mlx:513`), 1 call of a declared
+`unsafe fn`. W7004: 2 (`pthread.mlx` and `splash/bands.mlx` built for
+brixOS). `turns.used`'s callers in Nebula's tests are in no program of
+the list and are not in these numbers. (Ic) of this compiler against
+step 14's on step 14's tree: 744 items the same. (Is) of the trees
+before and after, one compiler: the 717 items that load no module of
+the compiler are the same; the 27 that do (mlx4 twice, mlx-cc,
+mlx-cheaders, observatory twice, the 21 `selfhost` tests) differ, as
+the compiler does.
+
 **16. L3: the classes** (LANG 3). `@immutable`, `@shared`, `@owned`,
 `@local`, `@sealed` in `parser/type.mlx`, `sema/types/kind.mlx`,
 `store.mlx`, `resolve.mlx`; the computed class and the depth check
@@ -4604,12 +5072,41 @@ is class-qualified. Large.
 **17. L4: borrows** (LANG 4.3). `sema/borrows.mlx` (new),
 `ir/escape.mlx` (`RETURNED`), `ir/thread_check.mlx` (new; its
 borrow-argument part), `std/src/owned.mlx` (new: `Box`, `List`). With
-K4's rule: a sequential block's use of a captured class-qualified
-binding is a borrow in the call's argument list. *Tests*: refused
-`threads/e6007_*`, `e6008_*` (among them `each(&list, |x| {
-list.append(...) })`); runs `owned_box_runtime`,
-`borrow_binding_runtime`. *Single-threaded*: (Ic), and no new
-diagnostic for any existing program. Large.
+K4's rule in the words that close F3 (G2's review; LANG 4.3
+"Sequential literals"): a sequential literal's use of **any** captured
+name (a class-qualified binding, a borrow binding of pointer type such
+as `const p = &list`, any other) is a borrow of that binding in the
+argument list of the call that receives the literal, mutable when the
+body uses it mutably; a mutable use stands for one of every ancestor
+(d′), so the two-borrows rule compares ancestors, not only owners. (The
+head start's spec text, `threads-l4` "Frozen", already says "a captured
+name"; its fixture `e6008_block_same_call` and its plan text still say
+"class-qualified binding", and it has no fixture for the `p` and `q`
+shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*
+(`tests/run_borrows.sh`): refused `threads/e6007_*`, `e6008_*` (among
+them `each(&list, |x| { list.append(...) })`, as
+`e6008_block_same_call.mlx`: the block literal it is written with
+arrives with step 20, so the runner lists it as waiting until then);
+runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
+(Ic), and no new diagnostic for any existing program. Large.
+
+*As built so far* (on steps 14 and 16 as merged; LANG 4.3, "As built"):
+the call rule from the lowering to the diagnostic (`lir.BorrowMark`,
+`escape.mlx`'s second solve for what a function keeps, which is
+`RETURNED` as its inverse, `thread_check.mlx`, the inlining limit);
+`sema/borrows.mlx`, the borrow bindings of a body, the judgement of
+what is done with them and the table of marked arguments;
+`std/src/owned.mlx`. **Not built: the walk over a function's typed body
+that tells `sema/borrows.mlx` what it meets** (step 14's
+`ownership_table` gives it a node's type and symbol, step 16's classes
+what a type is), so no program has a marked argument yet and the
+refused fixtures wait; `tests/run_borrows.sh` lists each with what it
+waits for, and runs the rules without it (`borrow_rules_model.mlx`,
+told by hand; `borrow_arguments_lir.mlx`, a program made by hand).
+Three refused fixtures and `borrow_binding_runtime` also wait for step
+16's coercions into a class (LANG 3.6), which the merged branch does
+not have. `tools/check_borrows.sh` counts MLX-E6007 and MLX-E6008 over
+the identity list's programs.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
 `memory_requeue` as built),
@@ -4759,6 +5256,64 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap.
 *Single-threaded*: (S), (Is). Large.
 
+*Step 19 as built before its join* (`spec/04-stdlib/sync.xml` is the
+text; `tools/check_std_sync.sh` runs the eight fixtures on the host):
+
+- The typed layer is the files of `std/src/sync/`, named through
+  `std.sync`: `mutex`, `rwlock`, `atomic`, `lazy`, `signal` (Condition,
+  Latch, Event, Semaphore), `channel`, `frozen` (Shared, Frozen,
+  FrozenSlice), `region` (Region, FrozenRegion, Ref), `held` (the
+  run-time checks), `park` (S1b's parking lot), `word` (S1b's word
+  layer). The region is `std.sync.Region`, not `std.Region`.
+- **(Is) by a split.** mlx4 keeps the module-level data of every module
+  a program imports, so a std.sync that holds the typed layer's record
+  and texts would change every program that imports it. The seven
+  modules that took only the word layer from std.sync
+  (`sql/os.mlx`, `sql/os.brixos.mlx`, `unicode/collation.mlx`,
+  `http/client.mlx`, `fontconfig/mem.mlx`, `shaping/memory.mlx`, the
+  WebKit port's `http.mlx`) import `std/src/sync/word.mlx`, which has no
+  data: their programs' loaded bytes are the same as before.
+- **The held record** (decision 5.12 as recommended, (a)): 40 bytes in
+  the thread block at `HELD_AT` = 136 for a thread of std.thread. The
+  main thread has no block as built (RT 3.2 has "the main thread's is a
+  static"): its record is a static of `std/src/sync/held.mlx`, and the
+  main thread is told from its stack (`std/src/sync/main_stack.mlx`:
+  the start stack's region on brixOS; on Linux the window around the
+  frame of the first typed lock the thread whose id is the process's
+  takes). A thread std did not start is not checked. A trap is
+  std.crash's `fail`: the report, status 1.
+- **What the language has not got yet** and how the layer is written
+  until it has: no class markers and no sealing (step 16: the types are
+  `@noncopy(struct)`, their shared places written through a cast from
+  `*const Self`); no `blocking(K)` (step 15); no blocks (step 20:
+  `Once.callFn`, `Lazy.getFn`, `std.sync.lazyTryGetFn`); a method takes
+  no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
+  for the interface's `region.alloc(T)`, `region.get(ref)`); a consuming
+  method is called by the type's name (`Region.freeze(@move(region))`);
+  an `errdefer` does not run, a name for another module's generic
+  function loses its type parameter (both written out).
+- **The seam** is `std/src/sync/seam.mlx`: `SharedAllocator`,
+  `AllocError`, `heap` (step 16's std.shared, same signatures) and `Box`
+  (step 17's std.owned). At the join its importers import those. Two
+  things the join decides: std.owned's Box as built has no header before
+  its value, so `Frozen.fromBox` with no copy needs one there (or moves
+  the value and can fail); and `AtomicOwner` needs `intoRaw`/`fromRaw`
+  of Box as `unsafe fn`s.
+- **Not built before the join**: `PiMutex` (K3's owner words, step 18),
+  a region between processes (`initShared`, `sendTo`), the scope's
+  waiter list for sibling waits (S2b), the `@shared(T)` redeclarations
+  and the `blocking(K)` marks themselves (the next point).
+- **The counts for gate G1** (`tools/count_std_sync.py`, the code graph
+  of this tree; the tree has grown since RT 5.1 counted 657): 846
+  module-level `var`s of std in 127 files: C 322, I 94, L 18, A 53,
+  O 23, K 47, M 289. Outside the compiler's closure (166 modules) the
+  step redeclares 93 of them in 39 files (L 17, A 18, O 22, K 36), and
+  35 more written ones stand beside a lock word in 14 files and are
+  read by hand. Functions that declare a kind: `raw` 5, `bounded` 10,
+  `sibling` 11 (std.sync's and std.thread's own), `kernel` 60 in 25
+  files (47 outside the closure, 13 in it) that call one of the
+  kernel's 30 waiting calls directly. Nothing of this is migrated.
+
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
 **20. L5: sequential blocks; errors in `!T`** (LANG 5.1-5.3). The
@@ -4786,7 +5341,9 @@ else { 2 }` and `return match f(x) { ... }`), `error_return_open_runtime`,
 **Gate G2** stands before step 21: an adversarial review of
 `sema/borrows.mlx`, the capture table, the extents and the two new
 primitives, with the twelve fixes K1 to K12 as its starting list; and
-the owner's decisions 5.4 to 5.7 and 5.11.
+the owner's decisions 5.4 to 5.7 and 5.11. Its review of the design is
+prepared in `G2-REVIEW.md` (probes `probes/g2/`; findings in 4.8); the
+pass on `sema/borrows.mlx` as code waits for step 17.
 
 **21. L6a: tasks and scopes, serial.** *Compiler*: the kinds `@Scope`,
 `@Task`, `@TaskEach` and table T1, extents, the capture table of 2.3,
@@ -4897,7 +5454,19 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). std.crash's report of a full arena on a task
+chunk cache of its own), and the rules G3's models added (G3-MODELS.md,
+RT 2.3): a join's park sets bit 31 by a compare-exchange and reads the
+word again after every wake, the finisher stores done by one exchange
+and touches nothing of the record after it but the wake's address; a
+deque entry holds the record's index and its 32-bit generation; every
+take claims, and reads nothing of a job but its word before its claim; a
+deque's indices are never set back; the deque keeps Chase-Lev's three
+orders (push, pop, steal); every buffer a grow replaced is kept until
+the pool has no thread, and an outside slot is given back after its
+owner's last pop (G3-MODELS.md 6); help claims what it takes and reads
+its own job's word again after each, and a task help runs whose
+`kernel` wait has the joining frame at its other end hangs (G3.10:
+stated as not covered unless the owner narrows step 3). std.crash's report of a full arena on a task
 names the arena's size and, when the task's scope belongs to a thread
 whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
 *Tests*, host and QEMU set: step 21's and 25's fixtures run
@@ -4989,16 +5558,27 @@ bucket (two by address), the deadline heap, the ready queue. Every new
 spin loop answers flush requests, as `take`'s does. **Between its walk
 of the tables and its last access of the program's word through it, a
 call spins for no lock and answers no flush**: an answer lets a change
-complete its item and free the frame. These go the old way, under the
-big lock: a call that finds the page not present or with an incomplete
-flush item; a call that writes the word (a hand-over, or the 0 of a
-hand-over that finds no waiter) and finds the page's entry without the
-write bit, copy-on-write or a mapping the program may only read (there
-`prepare(.., true)` makes the page the process's own, or the call is
-refused); a wait with the flag `owner`, and every call on a bucket that
-holds one (priority inheritance follows chains through other threads);
-a wait with the flag `alertable`; and a call with the flag `shared`
-(from step 34: its key is read from the region record). **`thread_alert`
+complete its item and free the frame. **The access goes through the
+frame the walk found** (the kernel's view of it), not through the
+program's address as `User.read32` and K3's `User.write32` do under the
+lock: a change clears the entry without waiting for anyone, and the
+access through the address would be the kernel's own page fault with a
+bucket's lock held (G4's part 3 model, `BY_FRAME`; G4-MODELS.md F1).
+So a hand-over decides its waiter and writes the word under the
+bucket's lock and only then takes the queue's lock to make the thread
+ready (K3, under the big lock, makes it ready first; F2); made ready
+first, the new owner could also run on another processor and find the
+word without its id. These go the
+old way, under the big lock: a call that finds the page not present or
+with an incomplete flush item; a call that writes the word (a hand-over,
+or the 0 of a hand-over that finds no waiter) and finds the page's entry
+without the write bit, copy-on-write or a mapping the program may only
+read (there `prepare(.., true)` makes the page the process's own, or the
+call is refused); a wait with the flag `owner`, and every call on a
+bucket that holds one (priority inheritance follows chains through other
+threads); a wait with the flag `alertable`; and a call with the flag
+`shared` (from step 34: its key is read from the region record).
+**`thread_alert`
 stays under the big lock**: the waits it ends are alertable calls, and
 every one of them runs under that lock (part (1) keeps the object waits
 under it, and an `alertable` word wait goes the old way), while a kept
@@ -5015,8 +5595,230 @@ writes plainly, under the lock). These stay under the big lock:
 `thread_create`, `thread_exit` (it frees a slot and changes the space;
 no step takes it off, 3.6 #26), every change of a space, faults,
 events, the passes and an idle processor's work (the disk, the polled
-list). From here `counters`' kind `WORD` (step 26) counts the word calls
-that went the old way.
+list). **A thread's slot and its process's memory go once no processor
+is on them, not once the thread is not `running`**: off the lock a
+thread is blocked in its bucket while its processor still runs on its
+record and its space's tables on the way to the switch, and
+`terminate`'s `endThreads` (`scheduler.mlx:488`) frees a thread that is
+not running (`left`) and the space when none runs. It asks the
+processors' `current` (`on` and the slot) instead, a process whose
+loaded set holds another processor lingers, and the switch that leaves
+an ended thread or the last processor of a lingering process's set goes
+the old way and frees them, as `leaveEnded` does today (G4's part 4
+model, `END_BY_SET`; F3). Off the lock that meeting has an order on
+each side: the kill marks the thread ended and then reads `on`, the
+switch saves the registers, clears `on` and then reads the mark, each
+with a locked instruction between its store and its load (without it
+both miss, and the slot is never freed: the process lingers for good);
+and the switch writes CR3 and only then leaves the old space's loaded
+set, where `Space.activate` today leaves it first
+(`processors.Mask.move`) and the space could end under the processor
+(`probes/g4/part4_end.mlx`, `part4_pcid.mlx`'s `LEAVE_LAST`;
+G4-MODELS.md F8). **A thread made ready is not taken from the
+ready queue while its old processor is still on it** (`on`): a wake
+can come between the wait's enqueue into its bucket and the switch's
+save of the registers, and another processor would run it from
+registers not saved yet (F7; part (1)'s model has the case). The rule
+is (a): every write of the old processor to the record comes before the
+step under the queue's lock that marks the thread asleep, and `on` is
+cleared in that step's hold (part (1)'s finding 7, and the R5 bullet
+below). The alternative (b), writes after that step and a taker that
+passes over a thread a processor is `on`, holds only when `on` is
+cleared after the old processor's last write to the record and before
+its own take of its next thread under the queue's lock (it takes the
+thread itself when it finds it queued), and the taker reads `on` in its
+hold of that lock: cleared after that take, the thread a taker passed
+over stays in the queue with nobody to take it. Cleared in a hold of
+the queue's lock is one way; a store ordered after the last write (a
+release store; x86 keeps two stores in order) is enough
+(`probes/g4/f7_take.mlx`: each taken away is caught; the taker that
+passes over and `take_first` were added by the follow-up's check).
+From here
+`counters`' kind `WORD` (step 26) counts the word calls that went the
+old way.
+
+*What G4's models of parts (1) and (2) add to part (2)* (G4-MODELS.md,
+`probes/g4`; each rule below is one whose removal a model catches). The
+text above says who decides and in which lock order; without the common
+lock these are also needed, and none of them is in the code of step 12
+or of step 18 as it is being built, which is right under the big lock:
+- **The waiter arms before it looks.** Under the bucket's lock, taken
+  before the walk, it writes `none` into its `outcome` with a locked
+  instruction, then looks for an event or an end, then compares the word,
+  enqueues itself, enters the heap and lets the bucket go; an event's
+  sender writes the event, and an end its mark, before its
+  compare-exchange. So either the waiter sees the event or the sender's
+  compare-exchange finds `none`. Today's `waitWord` (`native/threads.mlx`)
+  looks first (`eventFor`) and arms later (`wordWait`): without the lock
+  a sender between the two finds the thread not waiting, and the thread
+  sleeps over the event. An answer the waiter gives without sleeping
+  (`would_block`, its own `interrupted`) disarms by a compare-exchange
+  `none` -> idle.
+- **A wake counts only the waits it decided.** A thread in a bucket may
+  be decided by a winner that has not taken its lock yet (the deadline
+  pass, an event, an end); a wake, a move's wake and a hand-over pass it
+  over and leave it to that winner. Step 18's `Scheduler.wake` takes such
+  a thread out and counts it as woken: without the lock a wake is then
+  spent on a thread that timed out, and a `Lock`'s waiters sleep while it
+  is free.
+- **The deadline pass decides under the heap's lock; a winner without
+  the bucket's lock looks again.** The deadline pass takes the thread's
+  entry out of the heap and decides by its compare-exchange while it
+  holds the heap's lock (an entry is in the heap exactly while its wait
+  is armed: decided after the lock is let go, the compare-exchange can
+  land on the thread's next wait, which another winner's wake let it
+  begin, and end it `timed_out` before its deadline), then lets the
+  heap's lock go before it spins for the bucket's (held, it would spin
+  for a bucket that a waiter holds while it spins for the heap). Then
+  it, an event or an end reads the bucket from the record, takes that
+  lock and looks for the thread there again: a move may have taken it to
+  another bucket meanwhile, and the record says which.
+- **A hand-over writes the word before it makes the thread ready** (and
+  before it spins for the heap's or the queue's lock, part (3)'s rule):
+  else the thread runs, holding what the word guards, while the word
+  still names the old holder. Step 18's `wakeWord` writes after
+  `wordHand` returns, which only the big lock makes safe.
+- **Ready while still on its processor.** A winner makes a thread ready
+  under the queue's lock: one that sleeps is queued; one still on its way
+  to sleep (it armed, and its compare or its enqueue is not done) is only
+  marked readied, and its last step, under the same lock, finds the mark
+  and does not sleep. A waiter whose wait another decided before it slept
+  goes through that last step too and does not leave the call before the
+  mark: else the mark is left for its next wait, or the thread is queued
+  while it runs. **That last step comes after its processor's last write
+  to the thread's record** (the registers, the restart's `rip` and `rax`,
+  `waitingFor`, `inCall`, the charge of its turn), and after it the
+  processor reads the record no more: once it is marked asleep a winner
+  queues it and another processor runs it. Today's `Scheduler.suspend`
+  marks the thread blocked first, then writes `inCall`, and `switchTo`
+  charges its turn after; the big lock makes that safe, which a late
+  `inCall` on a running thread would not be (`deliverNative` completes a
+  call it finds `inCall`). **The same for a thread that gives way
+  ready** (a yield, `thread_yield` off the lock; a slice's end, whose
+  thread the fast path's switch can take): the step under the queue's
+  lock that queues it comes after the processor's last write to its
+  record, and clears `on` in its hold. Today `suspend` makes it ready
+  (`become`) and `switchFrom` charges its turn after (`userCycles`,
+  `cpuTime`): off the lock another processor takes it in between, and
+  the two charges of one record race (`probes/g4/f7_take.mlx`,
+  `yield_late`, added by the check of G4's follow-up).
+- **A move** (`memory_move`, call 95, `memory_requeue` as built) takes
+  both buckets' locks by address, one when both words hash to one bucket,
+  and puts each thread into the destination's bucket under that bucket's
+  lock. A thread decided between the move's look and its act is moved all
+  the same (counted as moved); its winner follows it by the record.
+- **A plain wait writes its flags before it arms**, and `thread_alert`
+  reads `outcome` before the flags: an alert must never end a wait that
+  did not ask for one (a `Lock`'s, on the way to the wait it was sent
+  for). Step 18's `wordWait` writes `outcome`, then the flags, and its
+  `Scheduler.alert` reads the flags before `decide` reads `outcome`;
+  both orders are right only under the big lock. The alert's looks and
+  its compare-exchange stay under the big lock, and an alertable wait's
+  outcome is handed out by its restarted call, which carries the flag
+  and goes the old way: so no alertable wait ends and no plain wait arms
+  between the alert's look and its compare-exchange.
+- **Priority inheritance re-places a holder in its bucket under that
+  bucket's lock.** When what is lent to a thread changes, step 18's
+  `relend` moves it to its new place in the bucket it waits in; that
+  bucket need not hold an owner wait (the holder may wait on a plain
+  word), so calls on it go without the big lock. `relend` (under the big
+  lock) takes that bucket's lock for the re-place with no other bucket's
+  lock held, one bucket at a time along the chain (a lender's wait lets
+  its own bucket go before it lends), looks for the thread again under
+  it, and writes the thread's new `lent` under it too (`place` of
+  another thread there reads the ranks of those in the list). (Found by
+  reading; modelled by the independent check with one re-place.)
+
+*What G4's review of the lock order adds to part (2)* (G4-MODELS.md,
+the section "The review of the lock order"; reasoned from the code as
+merged and step 18's; R1, R5 and L1 then modelled by G4's follow-up,
+"The follow-up", which corrected the R5 bullet and added the bullet on a
+winner without the big lock). The order holds on every path but those
+named here:
+- **No re-place with a bucket held.** Step 18's `dequeue` calls
+  `unlend`, which calls `relend`, and `inherit` calls `unlend`: every
+  winner that takes a lender out of its bucket (a wake, a hand-over,
+  the deadline, an event, an end, `disown`, `leave`) would re-place the
+  holder in the holder's bucket while it holds the lender's, against a
+  `memory_move` that holds the holder's bucket and waits for the
+  lender's (L1). Under a bucket's lock a winner only unlinks the lender
+  and notes the holder; the holder's `relend` comes after that bucket
+  is let go, under the big lock, one bucket at a time. (Modelled,
+  `probes/g4/l1_relend.mlx`: the deadlock is found when a bucket the
+  chain re-places in has a lower address than the lender's, and only
+  then; the rule finds nothing
+  with chains of two re-places and a move of a holder meanwhile, which
+  the look again follows. Keeping the lender's bucket only while the
+  next bucket's address is above it, and letting it go first otherwise,
+  is sound too; the rule above is the simpler.)
+- **The armed `outcome` is the only test of a word wait.** `sendThread`,
+  `tell` and step 18's `alert` decide only for a brief that says
+  `blocked` and `memory`, and `decide` refuses while `wordKey` is 0;
+  the waiter writes both after it arms, so an event sent in between is
+  slept over (R1). Every winner tries its compare-exchange whatever the
+  brief says; a thread in no word wait has an `outcome` of its own
+  that is not `none` (today `NONE` is both idle and armed); the waiter
+  writes its word's key and address into its record under the bucket's
+  lock before it arms, and clears them when it disarms. (Modelled,
+  `probes/g4/r1_event.mlx`: each part is needed. Either gate alone
+  sleeps over the event; with `none` idle a sender decides a wait the
+  waiter already answered, and the outcome is left for its next wait;
+  with the key written at the enqueue the sender finds no bucket, and
+  the decided thread runs while still in its bucket.)
+- **A pass decides by compare-exchange too.** `canGo`'s `settle` is a
+  plain store after it read `NONE`, and `expire` readies every thread at
+  the heap's top: off the lock a wake between the two is overwritten,
+  and the thread is queued twice (R2). A pass readies a thread only
+  when its own compare-exchange decided it. The same for `decide`
+  itself, which every winner calls (a look at `outcome`, then
+  `settle`'s store): `thread_alert`, under the big lock, races a wake
+  on the fast path for the same alertable wait, and decided by a look
+  and a store it decides a wait the wake decided between them
+  (`probes/g4/open_cases.mlx`, `ALERT_PLAIN`). With the compare-exchange
+  an alert that loses is kept and ends the next wait under the same
+  ticket, as step 18's `alert` does.
+- **One lock for a brief's flags.** The marks (`reflag`, under the
+  queue's lock) and `GONE`, `REMOTE`, `FIRST` (`|=` under the big lock)
+  share a byte: every write of it is made under the queue's lock, or
+  the two kinds get a byte each (R3).
+- **The audit takes the locks it checks.** `Threads.check` takes every
+  bucket's lock in the order of their addresses, then the heap's, then
+  the queue's (R4).
+- **The waiting processor's `on` goes with its last writes.** It is
+  cleared in the hold of the queue's lock that marks the thread asleep,
+  and stays set when that hold finds `readied`: cleared after it, the
+  kill finds two processors on one slot, and the first one's
+  `leaveEnded` frees the slot under the second (R5); cleared by a store
+  just before it (as this text first said), the kill can come between,
+  find nobody on a thread not asleep yet, and free the slot whose brief
+  the step then reads, and whose `readied` (another thread's, once the
+  slot is given out) it then runs; and a suspend there hears from
+  `processorOf` that no processor is on the thread, answers that it
+  stopped, and the step runs it on (`probes/g4/r5_on.mlx`,
+  `open_cases.mlx`). The kill marks the thread ended and reads `on`
+  under the queue's lock; the switch reads the mark after it took that
+  lock.
+- **A winner without the big lock meets the kill at its queue step.** A
+  wake (a hand-over, a move's wake) decides under the bucket's lock and
+  makes the thread ready under the queue's lock; in between the kill can
+  find the thread asleep, no processor on it, and free its slot. The
+  queue step checks under the queue's lock that the slot still holds the
+  thread it decided (its id) and that it has not ended, or the winner
+  keeps the bucket's lock until that step is done (in order; the kill's
+  take of the thread from its bucket then waits for it). Under the big
+  lock `decide` -> `readied` is one hold, so the code has no such check
+  (`probes/g4/r5_on.mlx`, `wake_blind`).
+- **The passes read the queue under its lock** (`scan`,
+  `runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`): a walk
+  that meets a thread taken meanwhile ends early, and `alone`,
+  `running` and the queue's count read between two writes can all be 0
+  on processor 0, which then starts the first process over (R6). A pass
+  that readies lets the queue's lock go first: the heap comes before
+  the queue (L2).
+- **`worded` and step 18's `waits` are a locked add** (or `worded` a
+  count per bucket): written under 256 locks, lost updates make the
+  count drift and a later wait take a lower `waited` than an earlier
+  one in its bucket, and be woken first (L3).
 
 *(3) PCID and flushes of a range.* Where CPUID has PCID (leaf 1, ECX bit
 17), a processor gives each space it loads a tag (a few slots; a slot
@@ -5059,8 +5861,23 @@ brings out of its halt first answers the flush. Then it takes from the
 ready queue, under the queue's lock, the first thread whose affinity
 set holds it, as `scan` does (step 11), and otherwise goes back to its
 halt without the big lock, unless step 12's change count moved or a
-deadline came. So (2)'s wakes reach an idle processor without the big
-lock.
+deadline came. **The order** (G4's part 5 model; F4, F5): the processor
+enters the idle set (a locked instruction: written plainly, it writes
+back a set that another processor changed meanwhile) before its last
+look at the queue and at the change count, and keeps interrupts off
+from there to `sti; hlt`; a wake queues
+the thread, then reads the idle set and claims one processor of the
+thread's affinity (out of the idle set, into the woken set, one locked
+instruction: `smp`'s `idle`, `woken` and `waking` are written plainly
+today, under the lock); a polled wait made ready wakes one the same way,
+not only by the count; and a processor that took a thread wakes another
+for a thread still queued, as `kickIdle` does today on the way out, from
+the queue alone (its `runnableBeyond` polls the waits, under the big
+lock): without that, `wakeIn`'s rule (none woken while one of the set is
+coming) leaves a second thread behind, and so does `kickIdle`'s count
+on the waker's side (one woken while the queue holds more than are
+coming), which can claim the processor already in its loop. So (2)'s
+wakes reach an idle processor without the big lock.
 
 *Tests* (`threadtest` part 4, the QEMU set at `-smp 4`, `16` and `64`):
 200 threads in reads of 200 pipes, and a writer to each in turn: each
@@ -5070,10 +5887,13 @@ and 200 `child` waits; a signal sent to a thread in a read ends it. 64
 threads lock and unlock 16 `Lock`s 10^6 times each, the counts exact.
 K3's part 2 runs again. A wake, a deadline, an alert and a kill that
 meet one wait give one outcome, and the lock is held exactly when the
-outcome says so. An alert sent while its target enters a pipe read ends
-that read. A thread suspended by `thread_set` while another wakes its
-word does not run until it is resumed, and a process stopped while a
-sibling wakes one of its threads runs none of them until it goes on. A
+outcome says so; a thread woken just as its deadline comes, which waits
+again at once with a later deadline, is never timed out before that
+later deadline (G4's `deadline_late`). An alert sent while its target
+enters a pipe read ends that read. A thread suspended by `thread_set`
+while another wakes its word does not run until it is resumed, and a
+process stopped while a sibling wakes one of its threads runs none of
+them until it goes on. A
 hand-over on a word in a page shared copy-on-write with a branched
 child leaves the child's word as it was, and one on a mapping of a
 memory object made without `Map.WRITE` is refused (`bad_address`). The
@@ -5174,6 +5994,10 @@ outside the closure: `@cycles()` scaled by call 100's record;
 `std.time`, a closure module, keeps its system call) and with it the
 adaptive grain in cycles, `task.pipeline`, `MLX_TASK_CHECK=1` (the
 wait-for graph that reports the deadlocks the rules do not prevent).
+With the rules gate G3's follow-up added (G3-MODELS.md 6, RT 2.5): a
+theft of half the deque is that many steals of one entry, never one
+compare-exchange of `top` by n (G3.8); a start that finds the pool's
+bound used retires another group's parked worker first (G3.9), and a worker that parks at the bound hands its place to a group whose blocker found nobody to retire (G3.13, the check of the follow-up).
 Large.
 
 **33. K5a: frames by memory domain** (RT 1.6, step 5 of its list).
@@ -5203,7 +6027,7 @@ showing their Linux calls. Nothing native learns a Linux shape. Large.
 | K1 | a by-value aggregate parameter is the caller's storage, captured by reference | copied into the context | L6a |
 | K2 | `@atomicRmw` on a pointer makes an address from an integer | `xchg` only outside `unsafe` | L1 |
 | K3 | the system call layer makes an address in the kernel | 3.6 #1 | L1 |
-| K4 | a `@Block` changes an owner another argument borrows | its use is a borrow in the argument list | L4 |
+| K4 | a `@Block` changes an owner another argument borrows | the use of any captured name is a borrow in the argument list, a mutable use one of every ancestor (the critic's "class-qualified binding" missed `const p = &list`: G2's F3) | L4 |
 | K5 | a `var` of shared class captured by reference and written | `const` only | L6a |
 | K6 | the language document one round behind | 3.6 #2, #6; this document | — |
 | K7 | L0 changes programs; no rule for field targets | the four sentences of step 14; the gate in step 21 | L0, L6a |
@@ -5251,6 +6075,43 @@ change).
 | O10 | `return Failure.X` in `!T` and `match` on an open union do not compile | step 20; 3.6 #20 |
 | O11 | the bounds not judgeable; the reserve dropped | decision 5.2; step 4; 3.6 #22 |
 
+### 4.8 What gate G2's preparation found (proposals; the gate is not passed)
+
+`G2-REVIEW.md` has each finding with its probes (`probes/g2/`), the K1
+to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. The fixes
+below are proposed there; none is decided or built. F1 to F11 are the
+preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
+(a second pass the same day, probes `89` to `120`).
+
+| | Finding (one line) | Proposed fix | Step |
+|---|---|---|---|
+| F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
+| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
+| F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stops at 12 levels of nesting and accepts deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`) | L3 (16) |
+| F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
+| F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
+| F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
+| F8 | the class of a struct with a `@shared` place and an owner is given twice (LANG 3.2) | proposed "shared wins"; step 16 as built decides **transferable** (the weakest member, `shared` before `immutable`), which is sound too: the follow-up proposes LANG follow the code | L3 (16) |
+| F9 | a local `const` `@shared` place (K5's advice) is not said to be a place | one sentence in LANG 3.4 and a fixture | L3 (16) |
+| F10 | decision 5.4 (b) has no meaning for `parallel_*` (no join) | for the owner, at 5.4 | — |
+| F11 | "no access to another thread's frame or arena" is too strong | corrected in section 1 and LANG 2.4 | — |
+| G1 | a view held by a statement head (a `for` operand, a payload capture) is no borrow binding; the body changes or moves the owner | the statement declares a borrow binding for the body or branch that binds the captures (not an `else` that binds none, probe 125); its captures are borrow bindings; a pointer capture of a place that is no borrow is `&` of its element (probe 124) | L4 (17) |
+| G2 | a view and a mutable use or a move of its owner in one expression outside an argument list (`list.items()[grow(&list)]`) | the rule is said of the operands of one expression (call, literal, index, operator, and the target and value of an assignment, probe 123): an operand whose value is a borrow of `o` against another that contains a mutable use or a move of `o`; an operand whose value is no borrow holds nothing (`list.append(list.items().len)` stays, probe 122) | L4 (17) |
+| G3 | K1 names structs and arrays; a by-value tuple is the caller's storage too (exits 2 today) | every by-value parameter of row 7 is copied into the context, whatever its type; rows 2 to 6 keep the others (probe 127) | L6a (21) |
+| G4 | a generic function's body is not checked for moves (today, and step 14 as built: a double drop builds) and step 17's walk has no types for it | the move states and R4 per instance, or such generic functions refused in the regime until then. The follow-up: a defect of the compiler as merged, for every program (double drop, use after drop, copies of an owner: `probes/g2/today/generic_*`); sema skips the body in `sema/functions.mlx` (`isGeneric`, in `root` and `analyzeAggregateMethods`), for any `comptime` parameter, a value too (the follow-up's check, `today/comptime_value_double_move.mlx` exits 2); recommended way (b) first, a per-instance check in the lowering | L0 (14), L4 (17); before 21 |
+| G5 | "non-copyable" in R4 and the table, while step 14 keeps arrays, optionals and error unions of owners copyable to the type store | non-copyable for R4: holds a non-copyable type by value | L4 (17) |
+| G6 | derived borrows name aggregates, tuples, optionals, not unions or error unions | "any value built from a borrow", and a part taken from one (a field read by value, a payload, `.?`, `orelse`, `catch`, `try`: the follow-up's check, probe 128) | L4 (17) |
+| G7 | T1's `pipeline` row does not say its build literal is called once | "called exactly once", as `scope`'s row | S4 (32) |
+
+**The follow-up** (G2-REVIEW.md, "The follow-up"): each finding's
+sentence is written where its rule lives (LANG, IF 4 and 5.1), marked as
+proposed, with a refused and an accepted fixture in
+`probes/g2/fixtures/` and its check against the 120 probes; K4's words
+are the same in LANG, 2.2, 4.6 and step 17; G4 is described as a defect
+of the compiler as merged with its two ways out; the checklist of what
+steps 16, 17 and 21 must build because of G2 closes G2-REVIEW.md.
+
 ---
 
 ## 5. The decisions that are the owner's
@@ -5267,7 +6128,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | # | Decision | Options and what each costs | Recommendation | Needed by |
 |---|---|---|---|---|
 | 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters and the counting of the passes (measured in step 1 under `-icount`: at one processor 164 instructions more a system call, +7.4% of a `clock_read` call, 207 a fault, 386 a tick; at four, where every entry also runs two counted passes, 385 a call, +5.1%; the boot 1.66% longer at one processor, 1.42% of it the boot blob's reordered operations; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
-| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
+| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 4,095 handles a process (K6, built: 4.1; 255 before it, in the record), 64 items a wait; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |
 | 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
@@ -5289,7 +6150,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule. H1 and H3 have host models since gate G3's preparation (G3-MODELS.md), which pass with rules the design had not written down (G3.1 to G3.7), now in RT 2.3 and 2.5; the follow-up's models (G3-MODELS.md 6) found two faults of S4's design (G3.8, G3.9, fixed in RT 2.5; its check found G3.9's fix incomplete, G3.13, completed there) and a hang that help adds (G3.10, stated; narrowing step 3 is the owner's); the models are sequentially consistent, so the machines' memory orders stay untested until the pool runs on them |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |
@@ -5300,7 +6161,8 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
 | **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
 | **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
-| **Thread handles share 64 descriptors** until K6 | programs that want many threads among the items of one `wait`; std's threads take none |
+| **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select look at the first 64 items |
+| **The tables behind the handles** did not grow with K6: 32 streams, 32 channels and 32 timers in the whole system, 4,096 memory objects | one process could not hold 4,096 memory objects before K6 (63, then 254, a process); two can between them now, and `memory_object` answers `no_memory` to everyone until one lets go |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
 | **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |
 | **An export of a linked program entered from C on a std thread** runs on the main arena (IF 9.5) | outside the guarantee, behind the `unsafe` of the foreign call; the route back (a stack-range lookup in the export prologue) is not planned |
@@ -5351,7 +6213,8 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 11. **Races in the split kernel lock** (step 27): a lost wake, an
     outcome decided twice, a translation kept under a stale tag, a
     processor that spins for a bucket while its holder waits for that
-    processor's flush answer. Mitigation: G4's models before code; one
+    processor's flush answer, a space or a thread's slot freed under a
+    processor on its way to the switch, or never freed. Mitigation: G4's models before code; one
     lock order; no spin and no flush answer between a word call's walk
     of the tables and its last access of the word; the old way, under
     the big lock, for a page that is not plainly mapped (or not

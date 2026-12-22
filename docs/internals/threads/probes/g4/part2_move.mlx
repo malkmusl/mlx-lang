@@ -1,0 +1,735 @@
+// Gate G4, part (2) (SMART-THREADS.md 4.4, before step 27): memory_move
+// (call 95, memory_requeue in the code of step 18) between two buckets
+// against a wake on each, with the waits off the big lock: a bucket has a
+// spin lock of its own. Explored over every interleaving, with the search
+// of part1_wait.mlx (a 64-bit fingerprint a state).
+//
+// Three threads wait: W1 and W2 on the word A, W3 on the word B (where a
+// configuration has it). A bucket is a list in the order a wake takes its
+// threads (by the time their waits began: every thread has one rank here,
+// step 31's classes not yet); A and B hash to two buckets, or to one.
+// Actors, as configurations choose them:
+//   M   memory_move(A -> B, wake 0 or 1, move the rest): the two buckets'
+//       locks by address (one when both words hash to one), then thread by
+//       thread from A's bucket: a look (the first undecided thread on A),
+//       then the act (a wake by compare-exchange, or the move: out of A's
+//       bucket, into B's in its place, the record says B and its bucket);
+//       the locks let go
+//   N   memory_move(B -> A, move all): the same the other way
+//   WA  memory_wake(A, 1): A's bucket's lock, the first undecided thread on
+//       A decided woken by compare-exchange and taken out
+//   WB  memory_wake(B, 1): the same on B
+//   D   a winner that holds no bucket's lock (the deadline, an event, the
+//       end): W1's wait decided by compare-exchange, then W1 taken out of
+//       its bucket: the bucket read from the record, its lock taken, and W1
+//       looked for again there; moved meanwhile, the lock is let go and the
+//       record read again
+//   P   priority inheritance re-placing W1 (Threads.relend, under the big
+//       lock: what W1 is served by changed, a waiter on another word lent to
+//       it or stopped lending): W1's bucket read from the record, its lock
+//       taken, W1 looked for there again (moved: the record read again; its
+//       wait over and out of every bucket: nothing to do), then out and in
+//       at its new place (last: its rank fell)
+// The rules the model holds (as proposed for step 27): a move takes both
+// buckets' locks by address, one when they are one; a winner that holds
+// no bucket's lock looks again under the lock it took (a move between its
+// compare-exchange and that lock took the thread elsewhere); a wake passes
+// over a thread decided by another, which its winner takes out.
+// What is checked, in every state where no bucket's lock is held: every
+// thread whose wait is undecided is in exactly one bucket, the one its
+// record names and its word hashes to, once; a bucket's list in the order
+// of the waits; no wait decided twice; at the end, no decided thread left
+// in a bucket and no processor spinning for ever.
+// The rules removed in turn (each must be caught):
+//   by_role         a move takes the source's lock first, then the
+//                   destination's (not by address)
+//   same_twice      a move whose two words share a bucket takes its lock
+//                   twice
+//   no_second_look  a winner takes the thread out of the bucket it read
+//                   from the record before it had the lock
+//   dest_unlocked   a move puts the thread into the destination's bucket
+//                   without that bucket's lock
+//   relend_unlocked P re-places W1 under the big lock alone, without its
+//                   bucket's lock (step 18's relend as it is)
+// Bounds: three threads, two words, two buckets, one or two moves, a wake
+// on each word, one winner without a lock, one re-place of W1 whose rank
+// falls once. Not covered: a chain of lenders (one re-place a bucket, one
+// bucket at a time, is what is modelled), the `lent` rank read by a
+// `place` of another thread before W1's re-place (a wake order wrong for
+// that moment, not a list broken), the ready queue (part 1), the flush
+// rules of the walk (part 3).
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const S: usize = 44
+const State = struct {
+    v: [S]u8
+}
+
+fn g(s: *const State, i: usize) -> usize { return @intCast(usize, s.*.v[i]) }
+fn put(s: *State, i: usize, x: usize) -> void { s.*.v[i] = @intCast(u8, x) }
+
+const DONE: usize = 99
+const THREADS: usize = 3
+
+// A thread's record: its word (0 A, 1 B), its bucket, its outcome, when
+// its wait began.
+fn wordOf(t: usize) -> usize { return 4 * t }
+fn bucketOf(t: usize) -> usize { return 4 * t + 1 }
+fn outcomeOf(t: usize) -> usize { return 4 * t + 2 }
+fn waitedOf(t: usize) -> usize { return 4 * t + 3 }
+// A bucket: its count and three entries (a thread + 1).
+fn countOf(b: usize) -> usize { return 12 + 4 * b }
+fn entryOf(b: usize, k: usize) -> usize { return 12 + 4 * b + 1 + k }
+const LOCK0: usize = 20          // two: the buckets' locks (0 free, else the actor + 1)
+const M_PC: usize = 22           // the actors' steps from here: M N WA WB D
+const M_PICK: usize = 27
+const M_SLOT: usize = 28
+const M_WOKE: usize = 29
+const N_PICK: usize = 30
+const N_SLOT: usize = 31
+const N_WOKE: usize = 32
+const D_BUCKET: usize = 33
+const DECIDED: usize = 34        // three: how often each wait was decided
+const V_AT: usize = 37
+const P_PC: usize = 40           // P's step
+const P_BUCKET: usize = 41       // P's read of W1's bucket from its record
+const P_SLOT: usize = 42         // P's read of that bucket's count (relend_unlocked)
+
+const IDLE: usize = 0            // not waiting (W3 in a configuration without it)
+const NONE: usize = 1
+const WOKEN: usize = 2
+const TIMED_OUT: usize = 4
+
+const WORD_A: usize = 0
+const WORD_B: usize = 1
+
+const A_M: usize = 0
+const A_N: usize = 1
+const A_WA: usize = 2
+const A_WB: usize = 3
+const A_D: usize = 4
+const A_P: usize = 5
+
+const F_BY_ROLE: usize = 1
+const F_SAME_TWICE: usize = 2
+const F_NO_SECOND_LOOK: usize = 3
+const F_DEST_UNLOCKED: usize = 4
+const F_RELEND_UNLOCKED: usize = 5
+
+const V_TWICE: usize = 1
+const V_DEADLOCK: usize = 2
+const V_LISTS: usize = 3
+const V_DECIDED_LEFT: usize = 4
+const V_ORDER: usize = 5
+
+fn violationName(v: usize) -> []const u8 {
+    if v == V_TWICE { return "a wait decided twice" }
+    if v == V_DEADLOCK { return "deadlock (a processor spins for ever)" }
+    if v == V_LISTS { return "an undecided thread in no bucket, in two, twice, or in another than its record and its word say" }
+    if v == V_DECIDED_LEFT { return "a decided thread left in a bucket" }
+    if v == V_ORDER { return "a bucket out of the order of its waits" }
+    return "?"
+}
+
+var fault: usize = 0
+fn on(f: usize) -> bool { return fault == f }
+
+// The configuration.
+var same: bool = false          // A and B hash to one bucket
+var third: bool = false         // W3 waits on B
+var moveWakes: usize = 0        // what M wakes before it moves
+var actorsOn: usize = 0         // bits by actor
+
+fn hashOf(word: usize) -> usize { return if same { 0 } else { word } }
+
+fn lock(s: *State, b: usize, a: usize) -> bool {
+    if g(s, LOCK0 + b) != 0 { return false }
+    put(s, LOCK0 + b, a + 1)
+    return true
+}
+
+fn unlockMine(s: *State, a: usize) -> void {
+    if g(s, LOCK0) == a + 1 { put(s, LOCK0, 0) }
+    if g(s, LOCK0 + 1) == a + 1 { put(s, LOCK0 + 1, 0) }
+}
+
+// The thread `t` out of bucket `b`'s list: whether it was there.
+fn removeFrom(s: *State, b: usize, t: usize) -> bool {
+    const count = g(s, countOf(b))
+    var k: usize = 0
+    while k < count {
+        if g(s, entryOf(b, k)) == t + 1 {
+            var j = k
+            while j + 1 < count {
+                put(s, entryOf(b, j), g(s, entryOf(b, j + 1)))
+                j += 1
+            }
+            put(s, entryOf(b, count - 1), 0)
+            put(s, countOf(b), count - 1)
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+// The thread `t` into bucket `b`'s list, in its place by when its wait
+// began (a move keeps that: the same wait).
+fn placeIn(s: *State, b: usize, t: usize) -> void { placeAt(s, b, t, g(s, countOf(b))) }
+
+// The same, with the list's count as it was read before (`count`): the
+// insertion of a mover that holds no lock of the bucket (dest_unlocked),
+// which reads the count and then writes the list as it stood then.
+fn placeAt(s: *State, b: usize, t: usize, count: usize) -> void {
+    // (A list written over from a stale count: full, or a hole in it.)
+    if count >= THREADS {
+        put(s, V_AT, V_LISTS)
+        return
+    }
+    var k: usize = 0
+    while k < count {
+        if g(s, entryOf(b, k)) == 0 {
+            put(s, V_AT, V_LISTS)
+            return
+        }
+        k += 1
+    }
+    var at = count
+    while at > 0 && g(s, waitedOf(g(s, entryOf(b, at - 1)) - 1)) > g(s, waitedOf(t)) {
+        put(s, entryOf(b, at), g(s, entryOf(b, at - 1)))
+        at -= 1
+    }
+    put(s, entryOf(b, at), t + 1)
+    put(s, countOf(b), count + 1)
+}
+
+// One compare-exchange none -> `value` of `t`'s wait.
+fn decide(s: *State, t: usize, value: usize) -> bool {
+    if g(s, outcomeOf(t)) != NONE { return false }
+    put(s, outcomeOf(t), value)
+    put(s, DECIDED + t, g(s, DECIDED + t) + 1)
+    return true
+}
+
+// The first thread of bucket `b` that waits on `word` undecided (+ 1; 0:
+// none).
+fn firstWaiter(s: *const State, b: usize, word: usize) -> usize {
+    var k: usize = 0
+    while k < g(s, countOf(b)) {
+        const t = g(s, entryOf(b, k)) - 1
+        if g(s, wordOf(t)) == word && g(s, outcomeOf(t)) == NONE { return t + 1 }
+        k += 1
+    }
+    return 0
+}
+
+// A move from `from` to `to` (actor `a`: M or N; its look, its slot and
+// its count of woken at `pick`, `slot`, `woke`; it wakes `wakes` first).
+fn stepMove(s: *State, a: usize, from: usize, to: usize, wakes: usize, pick: usize, slot: usize, woke: usize) -> bool {
+    const at = M_PC + a
+    const pc = g(s, at)
+    const source = hashOf(from)
+    const destination = hashOf(to)
+    const low = if source < destination { source } else { destination }
+    const high = if source < destination { destination } else { source }
+    if pc == 0 {
+        if !lock(s, if on(F_BY_ROLE) { source } else { low }, a) { return false }
+        put(s, at, 1)
+        return true
+    }
+    if pc == 1 {
+        if source == destination {
+            // (One bucket: its lock is held.)
+            if on(F_SAME_TWICE) && !lock(s, source, a) { return false }
+            put(s, at, 2)
+            return true
+        }
+        if !on(F_DEST_UNLOCKED) {
+            if !lock(s, if on(F_BY_ROLE) { destination } else { high }, a) { return false }
+        }
+        put(s, at, 2)
+        return true
+    }
+    if pc == 2 {
+        const t = firstWaiter(s, source, from)
+        put(s, pick, t)
+        put(s, at, if t == 0 { 5 } else { 3 })
+        return true
+    }
+    if pc == 3 {
+        // (What was looked at may have been decided since by a winner
+        // that holds no bucket's lock: it is moved all the same.)
+        const t = g(s, pick) - 1
+        if g(s, woke) < wakes {
+            if decide(s, t, WOKEN) {
+                _ = removeFrom(s, source, t)
+                put(s, woke, g(s, woke) + 1)
+            }
+            put(s, at, 2)
+            return true
+        }
+        _ = removeFrom(s, source, t)
+        if on(F_DEST_UNLOCKED) && source != destination {
+            put(s, slot, g(s, countOf(destination)))
+            put(s, at, 4)
+            return true
+        }
+        placeIn(s, destination, t)
+        put(s, wordOf(t), to)
+        put(s, bucketOf(t), destination)
+        put(s, at, 2)
+        return true
+    }
+    if pc == 4 {
+        // (dest_unlocked: the list written as it stood when its count was
+        // read.)
+        const t = g(s, pick) - 1
+        placeAt(s, destination, t, g(s, slot))
+        put(s, wordOf(t), to)
+        put(s, bucketOf(t), destination)
+        put(s, at, 2)
+        return true
+    }
+    if pc == 5 {
+        unlockMine(s, a)
+        put(s, at, DONE)
+        return true
+    }
+    return false
+}
+
+// memory_wake(word, 1) by actor `a`.
+fn stepWake(s: *State, a: usize, word: usize) -> bool {
+    const at = M_PC + a
+    const pc = g(s, at)
+    const b = hashOf(word)
+    if pc == 0 {
+        if !lock(s, b, a) { return false }
+        put(s, at, 1)
+        return true
+    }
+    if pc == 1 {
+        const t = firstWaiter(s, b, word)
+        if t != 0 && decide(s, t - 1, WOKEN) { _ = removeFrom(s, b, t - 1) }
+        put(s, at, 2)
+        return true
+    }
+    if pc == 2 {
+        unlockMine(s, a)
+        put(s, at, DONE)
+        return true
+    }
+    return false
+}
+
+// D: W1's wait decided without a bucket's lock, then W1 taken out.
+fn stepWinner(s: *State) -> bool {
+    const at = M_PC + A_D
+    const pc = g(s, at)
+    if pc == 0 {
+        put(s, at, if decide(s, 0, TIMED_OUT) { 1 } else { DONE })
+        return true
+    }
+    if pc == 1 {
+        put(s, D_BUCKET, g(s, bucketOf(0)))
+        put(s, at, 2)
+        return true
+    }
+    if pc == 2 {
+        if !lock(s, g(s, D_BUCKET), A_D) { return false }
+        put(s, at, 3)
+        return true
+    }
+    if pc == 3 {
+        const there = removeFrom(s, g(s, D_BUCKET), 0)
+        unlockMine(s, A_D)
+        put(s, at, if there || on(F_NO_SECOND_LOOK) { DONE } else { 1 })
+        return true
+    }
+    return false
+}
+
+// P: W1 re-placed at its new place in its bucket (its rank fell: last).
+fn stepRelend(s: *State) -> bool {
+    const pc = g(s, P_PC)
+    if pc == 0 {
+        put(s, P_BUCKET, g(s, bucketOf(0)))
+        put(s, P_PC, if on(F_RELEND_UNLOCKED) { 2 } else { 1 })
+        return true
+    }
+    if pc == 1 {
+        if !lock(s, g(s, P_BUCKET), A_P) { return false }
+        put(s, P_PC, 2)
+        return true
+    }
+    if pc == 2 {
+        const b = g(s, P_BUCKET)
+        if !removeFrom(s, b, 0) {
+            unlockMine(s, A_P)
+            // (Moved meanwhile: the record again; its wait over and out of
+            // every bucket: nothing to re-place.)
+            put(s, P_PC, if g(s, outcomeOf(0)) != NONE || on(F_RELEND_UNLOCKED) { DONE } else { 0 })
+            return true
+        }
+        put(s, waitedOf(0), 5)
+        if on(F_RELEND_UNLOCKED) {
+            // (Out, then the count read, then the list written as it stood.)
+            put(s, P_PC, 3)
+            return true
+        }
+        placeIn(s, b, 0)
+        unlockMine(s, A_P)
+        put(s, P_PC, DONE)
+        return true
+    }
+    if pc == 3 {
+        put(s, P_SLOT, g(s, countOf(g(s, P_BUCKET))))
+        put(s, P_PC, 4)
+        return true
+    }
+    if pc == 4 {
+        placeAt(s, g(s, P_BUCKET), 0, g(s, P_SLOT))
+        put(s, P_PC, DONE)
+        return true
+    }
+    return false
+}
+
+fn step(s: *State, a: usize) -> bool {
+    if a == A_P { return stepRelend(s) }
+    if a == A_M { return stepMove(s, A_M, WORD_A, WORD_B, moveWakes, M_PICK, M_SLOT, M_WOKE) }
+    if a == A_N { return stepMove(s, A_N, WORD_B, WORD_A, 0, N_PICK, N_SLOT, N_WOKE) }
+    if a == A_WA { return stepWake(s, A_WA, WORD_A) }
+    if a == A_WB { return stepWake(s, A_WB, WORD_B) }
+    return stepWinner(s)
+}
+
+fn actors() -> usize { return 6 }
+
+fn pcOf(s: *const State, a: usize) -> usize { return if a == A_P { g(s, P_PC) } else { g(s, M_PC + a) } }
+
+fn invariant(s: *const State) -> usize {
+    if g(s, V_AT) != 0 { return g(s, V_AT) }
+    var t: usize = 0
+    while t < THREADS {
+        if g(s, DECIDED + t) > 1 { return V_TWICE }
+        t += 1
+    }
+    if g(s, LOCK0) != 0 || g(s, LOCK0 + 1) != 0 { return 0 }
+    // (relend_unlocked: between its taking W1 out and putting it back, as
+    // a lock held; what it breaks shows once it is done.)
+    if g(s, P_PC) == 3 || g(s, P_PC) == 4 { return 0 }
+    // How often each thread stands in the lists, and where.
+    var seenIn: [THREADS]usize = undefined
+    var times: [THREADS]usize = undefined
+    t = 0
+    while t < THREADS {
+        times[t] = 0
+        seenIn[t] = 9
+        t += 1
+    }
+    var b: usize = 0
+    while b < 2 {
+        const count = g(s, countOf(b))
+        if count > 3 { return V_LISTS }
+        var k: usize = 0
+        while k < count {
+            const e = g(s, entryOf(b, k))
+            if e == 0 || e > THREADS { return V_LISTS }
+            times[e - 1] += 1
+            seenIn[e - 1] = b
+            if k > 0 && g(s, waitedOf(g(s, entryOf(b, k - 1)) - 1)) > g(s, waitedOf(e - 1)) { return V_ORDER }
+            k += 1
+        }
+        b += 1
+    }
+    t = 0
+    while t < THREADS {
+        if times[t] > 1 { return V_LISTS }
+        if g(s, outcomeOf(t)) == NONE {
+            if times[t] != 1 || seenIn[t] != g(s, bucketOf(t)) || g(s, bucketOf(t)) != hashOf(g(s, wordOf(t))) { return V_LISTS }
+        }
+        t += 1
+    }
+    return 0
+}
+
+fn terminal(s: *const State) -> usize {
+    var a: usize = 0
+    while a < 5 {
+        if g(s, M_PC + a) != DONE { return V_DEADLOCK }
+        a += 1
+    }
+    if g(s, P_PC) != DONE { return V_DEADLOCK }
+    var b: usize = 0
+    while b < 2 {
+        var k: usize = 0
+        while k < g(s, countOf(b)) {
+            if g(s, outcomeOf(g(s, entryOf(b, k)) - 1)) != NONE { return V_DECIDED_LEFT }
+            k += 1
+        }
+        b += 1
+    }
+    return 0
+}
+
+fn initial(s: *State) -> void {
+    var a: usize = 0
+    while a < 5 {
+        put(s, M_PC + a, if actorsOn & (@intCast(usize, 1) << @intCast(u6, a)) != 0 { 0 } else { DONE })
+        a += 1
+    }
+    put(s, P_PC, if actorsOn & 32 != 0 { 0 } else { DONE })
+    var t: usize = 0
+    while t < THREADS {
+        const waits = t < 2 || third
+        if waits {
+            const word = if t < 2 { WORD_A } else { WORD_B }
+            put(s, wordOf(t), word)
+            put(s, bucketOf(t), hashOf(word))
+            put(s, outcomeOf(t), NONE)
+            put(s, waitedOf(t), t)
+            placeIn(s, hashOf(word), t)
+        }
+        t += 1
+    }
+}
+
+// ================= the search (as in part1_wait.mlx) =================
+
+const SLOTS: usize = 1 << 21
+const DEPTH: usize = 400
+var seen: [SLOTS]u64 = undefined
+var stored: usize = 0
+var found: usize = 0
+var foundDepth: usize = 0
+var bounded: bool = false
+var pathActor: [DEPTH]u8 = undefined
+var pathPc: [DEPTH]u8 = undefined
+var trailActor: [DEPTH]u8 = undefined
+var trailPc: [DEPTH]u8 = undefined
+
+fn mix(seed: u64, s: *const State) -> u64 {
+    var h: u64 = seed
+    var k: usize = 0
+    while k < S {
+        h = (h ^ @intCast(u64, s.*.v[k])) *% 0x100000001B3
+        k += 1
+    }
+    h ^= h >> 29
+    h = h *% 0xBF58476D1CE4E5B9
+    h ^= h >> 32
+    return h
+}
+
+fn fresh(s: *const State) -> bool {
+    const print = mix(0x9E3779B97F4A7C15, s) | 1
+    var at = @intCast(usize, mix(0xCBF29CE484222325, s)) & (SLOTS - 1)
+    while seen[at] != 0 {
+        if seen[at] == print { return false }
+        at = (at + 1) & (SLOTS - 1)
+    }
+    if stored >= SLOTS / 4 * 3 {
+        bounded = true
+        return false
+    }
+    seen[at] = print
+    stored += 1
+    return true
+}
+
+fn keepTrail(depth: usize) -> void {
+    foundDepth = depth
+    var k: usize = 0
+    while k < depth {
+        trailActor[k] = pathActor[k]
+        trailPc[k] = pathPc[k]
+        k += 1
+    }
+}
+
+fn explore(s: *const State, depth: usize) -> void {
+    if found != 0 || bounded { return }
+    if !fresh(s) { return }
+    const bad = invariant(s)
+    if bad != 0 {
+        found = bad
+        keepTrail(depth)
+        return
+    }
+    var any = false
+    var a: usize = 0
+    while a < actors() {
+        var next = s.*
+        if step(&next, a) {
+            any = true
+            if depth + 1 >= DEPTH {
+                bounded = true
+                return
+            }
+            pathActor[depth] = @intCast(u8, a)
+            pathPc[depth] = @intCast(u8, pcOf(s, a))
+            explore(&next, depth + 1)
+            if found != 0 || bounded { return }
+        }
+        a += 1
+    }
+    if !any {
+        const t = terminal(s)
+        if t != 0 {
+            found = t
+            keepTrail(depth)
+        }
+    }
+}
+
+fn search() -> usize {
+    var k: usize = 0
+    while k < SLOTS {
+        seen[k] = 0
+        k += 1
+    }
+    stored = 0
+    found = 0
+    bounded = false
+    var s: State = undefined
+    k = 0
+    while k < S {
+        s.v[k] = 0
+        k += 1
+    }
+    initial(&s)
+    explore(&s, 0)
+    return stored
+}
+
+// ---- output ----
+
+fn text(t: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(t.pointer), t.length) }
+
+fn number(value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        digits[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    _ = linux.syscall3(1, 1, @intFromPtr(&digits) + k, 24 - k)
+}
+
+fn actorName(a: usize) -> []const u8 {
+    if a == A_M { return "M" }
+    if a == A_N { return "N" }
+    if a == A_WA { return "WA" }
+    if a == A_WB { return "WB" }
+    if a == A_P { return "P" }
+    return "D"
+}
+
+fn trail() -> void {
+    text("      interleaving (actor and its step):")
+    var k: usize = 0
+    while k < foundDepth {
+        text(" ")
+        text(actorName(@intCast(usize, trailActor[k])))
+        number(@intCast(usize, trailPc[k]))
+        k += 1
+    }
+    text("\n")
+}
+
+fn faultName() -> []const u8 {
+    if fault == 0 { return "as proposed" }
+    if fault == F_BY_ROLE { return "by_role" }
+    if fault == F_SAME_TWICE { return "same_twice" }
+    if fault == F_NO_SECOND_LOOK { return "no_second_look" }
+    if fault == F_DEST_UNLOCKED { return "dest_unlocked" }
+    return "relend_unlocked"
+}
+
+const M: usize = 1
+const N: usize = 2
+const WA: usize = 4
+const WB: usize = 8
+const D: usize = 16
+const P: usize = 32
+
+// The configurations: (actors, A and B in one bucket, W3 on B, M's wakes).
+const CONFIG_ACTORS = [_]usize{ M | WA | WB | D, M | WA | WB | D, M | WA | WB | D, M | WA | WB | D, M | N | WA | WB, M | N | D, M | N | WA | D, M | WB | D, M | WA | P, M | WA | D | P, WA | P, M | N | P }
+const CONFIG_SAME = [_]usize{ 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 1 }
+const CONFIG_THIRD = [_]usize{ 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1 }
+const CONFIG_WAKES = [_]usize{ 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0 }
+const CONFIGS: usize = 12
+
+fn configName(c: usize) -> void {
+    const bits = CONFIG_ACTORS[c]
+    if bits & M != 0 { text("move A->B") } else { text("no move") }
+    if CONFIG_WAKES[c] != 0 { text(" (wakes 1)") }
+    if bits & N != 0 { text(", move B->A") }
+    if bits & WA != 0 { text(", wake A") }
+    if bits & WB != 0 { text(", wake B") }
+    if bits & D != 0 { text(", W1's deadline") }
+    if bits & P != 0 { text(", W1 re-placed (relend)") }
+    text(if CONFIG_SAME[c] != 0 { "; A, B one bucket" } else { "; A, B two buckets" })
+    text(if CONFIG_THIRD[c] != 0 { "; W1, W2 on A, W3 on B" } else { "; W1, W2 on A" })
+}
+
+pub fn main() -> u8 {
+    var wrong: usize = 0
+    var total: usize = 0
+    var f: usize = 0
+    while f <= 5 {
+        fault = f
+        text("MOVE, ")
+        text(faultName())
+        text(":\n")
+        var caught: usize = 0
+        var c: usize = 0
+        while c < CONFIGS {
+            actorsOn = CONFIG_ACTORS[c]
+            same = CONFIG_SAME[c] != 0
+            third = CONFIG_THIRD[c] != 0
+            moveWakes = CONFIG_WAKES[c]
+            const states = search()
+            total += states
+            text("    ")
+            configName(c)
+            text(": ")
+            number(states)
+            text(" states, ")
+            if bounded {
+                text("BOUND HIT (the table is full)\n")
+                wrong += 1
+            } else if found == 0 {
+                text("no fault\n")
+            } else {
+                text(violationName(found))
+                text("\n")
+                if caught == 0 { trail() }
+                caught += 1
+                if f == 0 { wrong += 1 }
+            }
+            c += 1
+        }
+        if f != 0 && caught == 0 {
+            text("    NOT CAUGHT\n")
+            wrong += 1
+        }
+        f += 1
+    }
+    text("states in all: ")
+    number(total)
+    text("\n")
+    if wrong != 0 {
+        text("WRONG: ")
+        number(wrong)
+        text("\n")
+        return 1
+    }
+    text("the model passes as proposed, and every rule removed is caught\n")
+    return 0
+}

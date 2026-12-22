@@ -13,14 +13,20 @@
 //   - the server's chain checked against a trust store and its name
 //     (std.x509), the result reported with GIO's flags, and the
 //     handshake paused for the caller to accept or refuse a chain that
-//     did not verify.
+//     did not verify;
+//   - a chain whose server left an intermediate out completed, when the
+//     caller gives a fetcher for it (setIssuerFetcher: the issuer is
+//     fetched from the address the certificate names, under std.x509's
+//     rules, and is a candidate for the path, never trusted by itself).
 //
 // No session resumption, no 0-RTT, no client certificates (an empty one
 // is sent when a server asks).
 //
 // The engine does no I/O itself: bytes from the network are given to it,
 // and what it has to send is taken from it, so that any transport can
-// carry it (GIO's streams, a socket, a pipe in a test):
+// carry it (GIO's streams, a socket, a pipe in a test). (The one thing
+// that may reach the network from within it is the caller's own issuer
+// fetcher, when one is set, while the chain is checked.)
 //
 //     var client: tls.Client = undefined
 //     tls.clientInit(&client, allocator)
@@ -113,6 +119,8 @@ const INPUT_SIZE: usize = 20480
 const OUTPUT_SIZE: usize = 36864
 const MAX_HANDSHAKE: usize = 262144
 const MAX_PEERS: usize = 10
+// The server's certificates and the issuers fetched for them.
+const MAX_CANDIDATES: usize = 16
 
 pub const Client = struct {
     allocator: Allocator
@@ -155,6 +163,9 @@ pub const Client = struct {
     serverSecret: [64]u8
     readKeys: record.Protection
     writeKeys: record.Protection
+    // Set when a handshake message installed new read keys: nothing may
+    // follow it in the bytes read under the old ones (RFC 8446 5.1).
+    readKeysChanged: bool
     sentChangeCipherSpec: bool
     extendedMasterSecret: bool
     renegotiationInfo: bool
@@ -184,8 +195,14 @@ pub const Client = struct {
     chain: [*]u8
     chainLength: usize
     chainCapacity: usize
-    peers: [10]x509.Certificate
+    // The first peerCount are the server's; up to candidateCount, with
+    // the issuers fetched for a chain that lacked them (their DER is
+    // `issuers`').
+    peers: [16]x509.Certificate
     peerCount: usize
+    candidateCount: usize
+    issuers: x509.Issuers
+    hasFetcher: bool
     peerFlags: u32
     // The time the chain was checked at (for explainCertificate).
     checkedAt: i64
@@ -217,6 +234,7 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.suite = 0
     client.*.transcribing = false
     client.*.ecGroup = 0
+    hash.wipe(&client.*.ecPrivate, 48)
     client.*.group = 0
     client.*.retried = false
     client.*.helloLength = 0
@@ -237,6 +255,8 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.chainLength = 0
     client.*.chainCapacity = 0
     client.*.peerCount = 0
+    client.*.candidateCount = 0
+    client.*.hasFetcher = false
     client.*.peerFlags = 0
     client.*.checkedAt = 0
     client.*.alpnChosenLength = 0
@@ -244,6 +264,7 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.keyLogLength = 0
     record.clear(&client.*.readKeys)
     record.clear(&client.*.writeKeys)
+    client.*.readKeysChanged = false
     const input = allocator.alloc(INPUT_SIZE, 16)
     if input == null { return false }
     client.*.input = input.?
@@ -289,6 +310,22 @@ pub fn setTrustStore(client: *Client, store: *x509.TrustStore) -> void {
     client.*.hasStore = true
 }
 
+// Lets a chain whose server left an issuer out be completed: when no
+// path to an anchor of the trust store is found among what the server
+// sent, `fetcher` is asked for the missing issuer at the address the
+// certificate names for it (x509.verifyFetching says under which rules:
+// http:// only, a few fetches of bounded size, the fetched certificate a
+// candidate and no more). It is called from within process, while the
+// chain is checked, and process returns when it has: a fetch takes as
+// long as the fetcher lets it. std.http.issuers has one over HTTP.
+// Without a fetcher (the default) such a chain is of an unknown
+// authority.
+pub fn setIssuerFetcher(client: *Client, fetcher: x509.IssuerFetcher) -> void {
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
+    x509.issuersInit(&client.*.issuers, client.*.allocator, fetcher)
+    client.*.hasFetcher = true
+}
+
 // TLS 1.2 at most (to try a server that fails with TLS 1.3).
 pub fn setMaxVersion(client: *Client, version: u64) -> void {
     client.*.maxVersion = version
@@ -303,6 +340,9 @@ pub fn clientFree(client: *Client) -> void {
     hash.wipe(&client.*.serverSecret, 64)
     hash.wipe(&client.*.x25519Private, 32)
     hash.wipe(&client.*.ecPrivate, 48)
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
+    client.*.hasFetcher = false
+    client.*.candidateCount = client.*.peerCount
     client.*.allocator.free(client.*.input, INPUT_SIZE, 16)
     client.*.allocator.free(client.*.output, OUTPUT_SIZE, 16)
     if client.*.handshakeCapacity > 0 { client.*.allocator.free(client.*.handshake, client.*.handshakeCapacity, 16) }
@@ -368,6 +408,14 @@ pub fn peerCertificateCount(client: *Client) -> usize {
 // The server's certificates, its own first.
 pub fn peerCertificate(client: *Client, index: usize) -> *x509.Certificate {
     return &client.*.peers[index]
+}
+
+// How many issuers joined the server's certificates when its chain was
+// checked (setIssuerFetcher: fetched, or kept from a chain before); 0
+// without a fetcher.
+pub fn issuerCount(client: *Client) -> usize {
+    if client.*.candidateCount <= client.*.peerCount { return 0 }
+    return client.*.candidateCount - client.*.peerCount
 }
 
 // The NSS key log lines of the connection's secrets so far.
@@ -751,13 +799,15 @@ fn isTls13Suite(suite: u64) -> bool {
 // The shared secret of ECDHE with the server's key share into `out`: its
 // length, 0 when the share is no good.
 fn sharedSecret(client: *Client, group: u64, share: [*]const u8, length: usize, out: [*]u8) -> usize {
-    if group == GROUP_X25519 {
+    // (After a HelloRetryRequest the only share sent is ecGroup's.)
+    if group == GROUP_X25519 && !client.*.retried {
         if length != 32 { return 0 }
         const secret: [*]const u8 = &client.*.x25519Private
         if !curve25519.x25519Shared(secret, share, out) { return 0 }
         return 32
     }
-    if group != client.*.ecGroup { return 0 }
+    // Only the group of the EC share sent (none when only X25519 was).
+    if client.*.ecGroup == 0 || group != client.*.ecGroup { return 0 }
     var curve: ecc.Curve = undefined
     ecc.curveInit(&curve, if group == GROUP_SECP256R1 { ecc.CurveName.p256 } else { ecc.CurveName.p384 })
     if length != 1 + 2 * curve.size || share[0] != 4 { return 0 }
@@ -874,6 +924,9 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
         if !extensions.ok { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
     }
     if version == VERSION_13 && wantsTls13(client) {
+        // After a HelloRetryRequest, its suite (RFC 8446 4.1.4): the
+        // transcript was begun with its hash.
+        if client.*.retried && suite != client.*.suite { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
         if !isTls13Suite(suite) || !suiteParameters(client, suite) { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
         if wire.remaining(&session) != 32 || !hash.equal(session.data + session.at, &client.*.sessionId, 32) { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
         client.*.version = VERSION_13
@@ -958,6 +1011,7 @@ fn handshakeKeys13(client: *Client, group: u64, share: [*]const u8, length: usiz
     const masterSecret: [*]u8 = &client.*.masterSecret
     hash.hkdfExtract(algorithm, derived[0..size], zero[0..size], masterSecret)
     installTraffic(client, &client.*.readKeys, serverSecret)
+    client.*.readKeysChanged = true
     hash.wipe(secret, 48)
     hash.wipe(earlySecret, 64)
     client.*.phase = Phase.encryptedExtensions
@@ -1021,6 +1075,8 @@ fn certificates(client: *Client, message: [*]const u8, length: usize, tls13: boo
     client.*.chainCapacity = total
     client.*.chainLength = 0
     client.*.peerCount = 0
+    client.*.candidateCount = 0
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
     while wire.remaining(&list) > 0 {
         var der = wire.vector(&list, 3)
         if tls13 { const extensions = wire.vector(&list, 2) }
@@ -1075,17 +1131,25 @@ fn verifySignature(client: *Client, scheme: u64, content: []const u8, signature:
     return false
 }
 
-// The chain against the trust store and the name; a chain that does not
-// verify pauses the handshake for the caller.
+// The chain against the trust store and the name (an issuer the server
+// left out fetched, when the caller gave a fetcher); a chain that does
+// not verify pauses the handshake for the caller.
 fn checkChain(client: *Client) -> State {
     var flags: u32 = x509.UNKNOWN_CA
+    client.*.candidateCount = client.*.peerCount
     if client.*.hasStore {
         var moment = client.*.time
         if moment == 0 { moment = x509.now() }
         client.*.checkedAt = moment
         const host: [*]const u8 = &client.*.host
         const chain: [*]x509.Certificate = &client.*.peers
-        flags = x509.verifyChain(client.*.store, chain, client.*.peerCount, host[0..client.*.hostLength], moment)
+        if client.*.hasFetcher {
+            var count = client.*.peerCount
+            flags = x509.verifyFetching(client.*.store, chain, &count, MAX_CANDIDATES, host[0..client.*.hostLength], moment, &client.*.issuers)
+            client.*.candidateCount = count
+        } else {
+            flags = x509.verifyChain(client.*.store, chain, client.*.peerCount, host[0..client.*.hostLength], moment)
+        }
     } else if client.*.hostLength > 0 {
         const host: [*]const u8 = &client.*.host
         if !x509.matchesHostname(&client.*.peers[0], host[0..client.*.hostLength]) { flags = flags | x509.BAD_IDENTITY }
@@ -1096,8 +1160,10 @@ fn checkChain(client: *Client) -> State {
 }
 
 // Why the server's chain did not verify (peerFlags), in words
-// (x509.explain): "unknown authority (GTS Root R1)", into `out`; the
-// length, 0 when it verified or none came.
+// (x509.explain): "unknown authority (GTS Root R1)", and with a fetcher
+// what became of the issuer asked for ("...; the issuer could not be
+// fetched from pki.example (status 404)"), into `out`; the length, 0
+// when it verified or none came.
 pub fn explainCertificate(client: *Client, out: [*]u8, room: usize) -> usize {
     if client.*.peerCount == 0 || client.*.peerFlags == 0 { return 0 }
     if !client.*.hasStore {
@@ -1111,6 +1177,9 @@ pub fn explainCertificate(client: *Client, out: [*]u8, room: usize) -> usize {
     }
     const host: [*]const u8 = &client.*.host
     const chain: [*]x509.Certificate = &client.*.peers
+    if client.*.hasFetcher {
+        return x509.explainFetching(client.*.store, chain, client.*.candidateCount, host[0..client.*.hostLength], client.*.checkedAt, &client.*.issuers, out, room)
+    }
     return x509.explain(client.*.store, chain, client.*.peerCount, host[0..client.*.hostLength], client.*.checkedAt, out, room)
 }
 
@@ -1175,6 +1244,7 @@ fn finished13(client: *Client, message: [*]const u8, length: usize) -> State {
     logSecret(client, "CLIENT_TRAFFIC_SECRET_0", clientNext, size)
     logSecret(client, "SERVER_TRAFFIC_SECRET_0", serverSecret, size)
     installTraffic(client, &client.*.readKeys, serverSecret)
+    client.*.readKeysChanged = true
     // Our flight, under the handshake keys: the middleboxes'
     // ChangeCipherSpec, an empty Certificate when one was asked for,
     // Finished.
@@ -1220,6 +1290,7 @@ fn postHandshake13(client: *Client, kind: u8, message: [*]const u8, length: usiz
         const serverSecret: [*]u8 = &client.*.serverSecret
         schedule.nextTrafficSecret(client.*.algorithm, serverSecret)
         installTraffic(client, &client.*.readKeys, serverSecret)
+        client.*.readKeysChanged = true
         if requested == 1 {
             var update: [5]u8 = [5]u8{ 24, 0, 0, 1, 0 }
             const bytes: [*]const u8 = &update
@@ -1404,9 +1475,15 @@ fn handleMessages(client: *Client) -> State {
         if client.*.handshakeLength - at < 4 { break }
         const body = (@intCast(usize, client.*.handshake[at + 1]) << 16) | (@intCast(usize, client.*.handshake[at + 2]) << 8) | @intCast(usize, client.*.handshake[at + 3])
         if client.*.handshakeLength - at < 4 + body { break }
+        client.*.readKeysChanged = false
         const state = handleMessage(client, client.*.handshake + at, 4 + body)
         at += 4 + body
         if state == State.failed { break }
+        // New read keys: what follows was read under the old ones.
+        if client.*.readKeysChanged && at < client.*.handshakeLength {
+            _ = fail(client, Failure.protocol, ALERT_UNEXPECTED_MESSAGE)
+            break
+        }
     }
     std.mem.copy(client.*.handshake, client.*.handshake + at, client.*.handshakeLength - at)
     client.*.handshakeLength -= at

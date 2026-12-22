@@ -11,14 +11,24 @@
 # the top bar take their layers, the dock's apps button shows the
 # launcher; Alt+Enter opens vector, whose window the compositor
 # maps; what is typed goes through the compositor (wl_keyboard) to the
-# terminal and its flux on a session pair; the mouse moves the cursor.
+# terminal and its flux on a session pair; the mouse's wheel scrolls the
+# terminal's history (the kernel's records of /devices/mouse, the
+# compositor's wl_pointer axis to the window under the pointer) and the
+# mouse moves the cursor.
 # The settings app (control) on its Network page shows what the kernel
 # says of the link (QEMU's user network on a virtio network device:
 # /devices/net0's record, read natively), and follows the cable.
+# The compositor's loop says what it does at the end of its perf lines
+# (projects/desktop/compositor/loop_count.mlx): left alone for some
+# seconds it turns a few times a second, none of the turns for nothing,
+# and in the whole run no wait fails and the loop never says a spin.
 # The screen is dumped through QEMU's monitor, which also moves and
 # clicks the mouse and pulls the cable.
 #
 #   tools/check_brix_desktop.sh [compiler]
+#
+# BRIX_DESKTOP_KEEP=DIR keeps the serial line (the kernel's and the
+# compositor's log) there.
 set -euo pipefail
 . "$(dirname "$0")/brix_classic_look.sh"
 
@@ -43,6 +53,10 @@ qemu_pid=
 cleanup() {
     exec 3>&- 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
+    if [[ -n "${BRIX_DESKTOP_KEEP:-}" ]]; then
+        mkdir -p "$BRIX_DESKTOP_KEEP"
+        cp -f "$work"/serial.txt "$BRIX_DESKTOP_KEEP"/ 2> /dev/null || true
+    fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -68,6 +82,9 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
+# A text for the terminal to scroll through with the wheel: thirty lines
+# full of marks, then forty with a dot.
+python3 -c 'print("\n".join(["#" * 48] * 30 + ["."] * 40))' > "$work/wheel"
 for program in cat echo uname; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
@@ -80,7 +97,7 @@ sed -e 's/^exec = kepler$/exec = kepler --verbose/' -e '/^disabled = yes$/d' -e 
 grep -q '^exec = kepler --verbose$' "$work/services/desktop.service" || fail "desktop.service is not the shipped one"
 entries=()
 for service in "$work"/services/*.service; do entries+=("settings/init/services/$(basename "$service")=$service"); done
-"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "control=$work/control" "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" "share/apps/Vector.app/icon.png=projects/desktop/apps/Vector.app/icon.png" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "${classic_entries[@]}" "$work/bin/"
+"$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "impulse=$work/impulse" "impulsectl=$work/impulsectl" "ignition=$work/ignition" "kepler=$work/kepler" "vector=$work/vector" "launch=$work/launch" "orbit=$work/orbit" "horizon=$work/horizon" "control=$work/control" "share/apps/Vector.app/app.ini=projects/desktop/apps/Vector.app/app.ini" "share/apps/Vector.app/icon.png=projects/desktop/apps/Vector.app/icon.png" "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" "${entries[@]}" "${classic_entries[@]}" "share/wheel=$work/wheel" "$work/bin/"
 echo "ok   the kernel, impulse, ignition, kepler, vector, the launcher, the dock, the top bar, control$([[ ${#keymap[@]} -gt 0 ]] && echo ", the us keymap") and a boot image with the desktop service build"
 
 # The QEMU monitor on a socket: screen dumps, keys, the mouse.
@@ -146,6 +163,26 @@ for y in range(height):
         if x > 700 and y < 60 and abs(r - 0x5a) < 24 and abs(g - 0xa0) < 24 and b > 220: bar += 1
         if 480 < x < 700 and 190 < y < 400 and r > 200 and g > 200 and b > 200: text += 1
 print(bar, text)
+PY
+}
+
+# Of a PPM dump: how many pixels are light (the terminal's text) inside
+# the terminal's window as it is first placed (left of column 670,
+# between rows 60 and 440).
+text() {
+    python3 - "$1" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+parts = data.split(b"\n", 3)
+width, height = map(int, parts[1].split())
+pixels = parts[3]
+light = 0
+for y in range(60, min(height, 440)):
+    row = y * width * 3
+    for x in range(30, min(width, 670)):
+        i = row + x * 3
+        if pixels[i] > 200 and pixels[i + 1] > 200 and pixels[i + 2] > 200: light += 1
+print(light)
 PY
 }
 
@@ -226,8 +263,50 @@ sleep 1
 printf 'cat /temporary/keys\r' >&3
 wait_for '^typed$'
 echo "ok   what is typed goes through the compositor (wl_keyboard) to vector and its flux on a session pair"
+# The wheel. The kernel asked QEMU's PS/2 mouse for its wheel at the boot.
+# The terminal shows the end of a text of seventy lines (the dots); the
+# pointer is over its window (the screen's middle; moved a pixel and back,
+# so that the window has the pointer). Ten notches up: the kernel's
+# records (-120 each) are wl_pointer axis events of a wheel to the window
+# under the pointer (15 pixels a notch, 3840 in the axis's 1/256), and the
+# terminal goes back through its history to the lines full of marks. Ten
+# notches down: it shows the end again.
+wait_for '^mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)$'
+monitor "sendkey c" "sendkey a" "sendkey t" "sendkey spc" "sendkey slash" "sendkey s" "sendkey y" "sendkey s" "sendkey t" "sendkey e" "sendkey m" \
+    "sendkey slash" "sendkey s" "sendkey h" "sendkey a" "sendkey r" "sendkey e" "sendkey slash" "sendkey w" "sendkey h" "sendkey e" "sendkey e" "sendkey l" "sendkey ret"
+# How much text the window shows: settled when two dumps agree.
+shown() {
+    local now=-1 before=-2 i
+    for (( i = 0; i < 20 && now != before; i++ )); do
+        before=$now
+        sleep 0.5
+        monitor "screendump $work/wheel.ppm"
+        sleep 0.3
+        now=$(text "$work/wheel.ppm")
+    done
+    echo "$now"
+}
+sleep 1
+bottom=$(shown)
+monitor "mouse_move 1 1" "mouse_move -1 -1"
+notches=()
+for (( i = 0; i < 10; i++ )); do notches+=("mouse_move 0 0 1"); done
+monitor "${notches[@]}"
+wait_for '^axis: wheel -3840 to Mlx Terminal$' 10
+back=$(shown)
+(( back > bottom + 2000 )) || fail "the wheel did not scroll the terminal back to the lines of marks ($bottom light pixels before, $back after ten notches up)"
+notches=()
+for (( i = 0; i < 10; i++ )); do notches+=("mouse_move 0 0 -1"); done
+monitor "${notches[@]}"
+wait_for '^axis: wheel 3840 to Mlx Terminal$' 10
+again=$(shown)
+(( again < bottom + 500 && again + 500 > bottom )) || fail "the wheel did not scroll the terminal down again ($bottom light pixels at first, $again after ten notches up and ten down)"
+(( $(output | grep -c '^axis: wheel ') == 20 )) || fail "the wheel's twenty notches are not twenty axis events ($(output | grep -c '^axis: wheel '))"
+echo "ok   the wheel (the PS/2 mouse's, id 4; records of /devices/mouse) scrolls the terminal under the pointer: ten notches up show the history ($bottom, then $back light pixels of text), ten down the end again ($again)"
 # The mouse: QEMU's PS/2 mouse moves the cursor from the screen's middle
 # to its right, outside the window.
+monitor "screendump $work/window.ppm"
+sleep 0.3
 read -r blue white < <(measure "$work/window.ppm")
 (( white < 5 )) || fail "something white is right of the window before the mouse moves ($white pixels)"
 monitor "mouse_move 200 100" "mouse_move 100 60"
@@ -240,7 +319,7 @@ for (( i = 0; i < 20; i++ )); do
     sleep 0.3
 done
 (( moved > 20 )) || fail "the cursor did not move right ($moved white pixels right of the window)"
-echo "ok   the mouse (/devices/mouse, PS/2 packets by IRQ 12) moves the cursor ($moved pixels of it right of the window)"
+echo "ok   the mouse (/devices/mouse's records; the PS/2 mouse's packets by IRQ 12) moves the cursor ($moved pixels of it right of the window)"
 # A click on the dock's apps button (the dock's middle bottom, 353+45
 # from the left and 618+95 from the top; the cursor is at 812,544 now):
 # the dock tells the compositor on its channel, which shows the launcher.
@@ -266,6 +345,47 @@ sleep 1
 monitor "mouse_move -120 0" "mouse_button 1" "mouse_button 0"
 wait_for '^workspace: 1$'
 echo "ok   the top bar's workspace buttons and its tiling button work on the bar's channel, both ways (workspace 2, tiling on there, back to 1)"
+# The loop at rest: nothing is touched for six seconds, then the mouse
+# moves a little (the last time it is used here), and the frame that
+# shows it brings a perf line whose period is the rest (the top bar's
+# clock may draw meanwhile: then the rest is in two lines, taken
+# together). A perf line's end is the loop's own count (loop_count.mlx):
+# the turns of the period, those for nothing (the wait came back before
+# its time and nothing was served) and the waits that failed. At rest the
+# loop turns a few times a second (its wait lasts a second; the settings
+# are looked at twice a second), no turn is for nothing and no wait
+# fails; a loop that spun would have thousands of turns here.
+perf_end='; turns ([0-9]+) \(([0-9]+) for nothing, ([0-9]+) waits? failed(; ready: [^)]*)?\), processor ([0-9]+) ms of ([0-9]+) ms, dispatches [0-9]+ a frame, buffers imported [0-9]+ uploaded [0-9]+, asked by: commits ([0-9]+), pointer ([0-9]+), animation [0-9]+, counter [0-9]+, other [0-9]+$'
+sleep 2
+lines_before=$(output | grep -c 'perf: ' || true)
+sleep 6
+monitor "mouse_move 2 0"
+rest_ms=0
+for (( i = 0; i < 100; i++ )); do
+    rest_lines=0
+    rest_ms=0
+    rest_turns=0
+    rest_nothing=0
+    rest_failed=0
+    rest_processor=0
+    while IFS= read -r line; do
+        [[ $line =~ $perf_end ]] || fail "a perf line does not end with what the loop did: $line"
+        rest_lines=$((rest_lines + 1))
+        rest_turns=$((rest_turns + BASH_REMATCH[1]))
+        rest_nothing=$((rest_nothing + BASH_REMATCH[2]))
+        rest_failed=$((rest_failed + BASH_REMATCH[3]))
+        rest_processor=$((rest_processor + BASH_REMATCH[5]))
+        rest_ms=$((rest_ms + BASH_REMATCH[6]))
+    done < <(output | grep 'perf: ' | tail -n +$((lines_before + 1)))
+    (( rest_ms >= 5000 )) && break
+    sleep 0.1
+done
+(( rest_ms >= 5000 )) || fail "no perf line that spans the rest after the mouse moved ($rest_lines lines, $rest_ms ms)"
+(( rest_turns >= 1 && rest_turns * 1000 <= rest_ms * 10 )) || fail "at rest the loop turned $rest_turns times in $rest_ms ms (a few a second are expected)"
+(( rest_nothing == 0 )) || fail "at rest $rest_nothing of the loop's $rest_turns turns were for nothing"
+(( rest_failed == 0 )) || fail "at rest $rest_failed waits of the loop failed"
+(( rest_processor * 4 <= rest_ms )) || fail "at rest the compositor used $rest_processor ms of the processor in $rest_ms ms"
+echo "ok   the loop at rest, by its own count in the perf line: $rest_turns turns in $rest_ms ms, 0 for nothing, 0 waits failed, $rest_processor ms of the processor"
 # The settings app on its Network page, started from the serial shell as
 # one more client of the compositor. On brixOS the kernel runs the
 # network: the page reads each link's record from /devices/net0 (natively)
@@ -292,6 +412,30 @@ echo "ok   control's Network page shows what the kernel says of net0: connected,
 monitor "set_link n0 off"
 wait_for 'control: network: net0 (virtio, 52:54:00:12:34:56) no cable, 10.0.2.15/24 by DHCP, gateway 10.0.2.2, name server 10.0.2.3$'
 echo "ok   the page follows the link on its own: the cable pulled, it says no cable"
+# The whole run by the loop's count: every perf line ends with it, no wait
+# failed, next to none of the turns were for nothing, frames were asked
+# for by clients' commits and by the pointer, and the loop said no spin
+# and no failed wait (its `loop:` lines, which it says with --verbose or
+# without).
+all_lines=0
+all_turns=0
+all_nothing=0
+all_commits=0
+all_pointer=0
+while IFS= read -r line; do
+    [[ $line =~ $perf_end ]] || fail "a perf line does not end with what the loop did: $line"
+    (( BASH_REMATCH[3] == 0 )) || fail "a wait of the loop failed: $line"
+    all_lines=$((all_lines + 1))
+    all_turns=$((all_turns + BASH_REMATCH[1]))
+    all_nothing=$((all_nothing + BASH_REMATCH[2]))
+    all_commits=$((all_commits + BASH_REMATCH[7]))
+    all_pointer=$((all_pointer + BASH_REMATCH[8]))
+done < <(output | grep 'perf: ')
+(( all_lines > 0 )) || fail "no perf line in the compositor's log"
+(( all_nothing * 20 <= all_turns )) || fail "$all_nothing of the loop's $all_turns turns were for nothing"
+(( all_commits > 0 && all_pointer > 0 )) || fail "the perf lines name no frame asked for by a commit ($all_commits) or by the pointer ($all_pointer)"
+if output | grep -q 'loop: [0-9]* turns in \|loop: the wait on '; then fail "the loop said a spin or a failed wait: $(output | grep 'loop: [0-9]* turns in \|loop: the wait on ' | head -n 1)"; fi
+echo "ok   the whole run by the loop's count: $all_turns turns in $all_lines perf lines, $all_nothing for nothing, no wait failed, no spin said; frames asked for by commits ($all_commits) and by the pointer ($all_pointer)"
 printf 'impulsectl poweroff\r' >&3
 wait_for '^impulse: poweroff$'
 # Told to end (the terminate event), the compositor leaves its last frame

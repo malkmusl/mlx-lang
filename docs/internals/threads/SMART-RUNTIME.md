@@ -123,7 +123,8 @@ section is gone; each item changed the design where it points.
   written for threads takes `std.mem.shared`.
 - **Word waits shared between processes** answer `unsupported` until X1
   (1.3); nothing of ours needs them.
-- **Thread handles** share the 64 descriptors a process has until K6;
+- **Thread handles** share the descriptors a process has (4,095 since
+  K6, built: SMART-THREADS.md 4.1; one `wait` still takes 64 items);
   std uses ids and exit words, so its threads take none.
 - **Linux: ending an in-flight kernel wait** is a signal the canceller
   sends again until the waiter has left the call (2.6). Linux is the
@@ -167,7 +168,7 @@ section is gone; each item changed the design where it points.
 | Native calls are `NATIVE_BASE (0x4000) + n`, n = 0..85 taken | `native/calls.mlx:37-126` |
 | `thread_pointer_set` (69) writes FS base of the *process* | `native/calls.mlx:108, 265` |
 | One upcall per process; an upcall that interrupts a call **rewrites its result to `interrupted` and skips the SYSCALL** | `events.mlx:106, 232-256`; `trap.mlx:395-431` (`deliverNative`: `rip += 2`), `:433` `deliverLinux` |
-| A handle is `(generation << 8) \| (slot + 1)`, a u32; 64 descriptors inline; **user space decodes handles too** | `native/objects.mlx:3-5, 56-62`; `files.mlx:192`; `std/bootstrap/os/host.brixos.mlx:13-18, 208`; `compiler/libc/sys_calls.brixos.mlx:106` |
+| A handle is `(generation << 8) \| (slot + 1)`, a u32; 64 descriptors inline; **user space decodes handles too** (as read then. Since K6: `(generation << 12) \| (slot + 1)`, 4,095 slots, the first 64 inline, and user space asks `std.os.brix.slotOf`; SMART-THREADS.md 4.1, "K6, as built") | `native/objects.mlx:3-5, 56-62`; `files.mlx:192`; `std/bootstrap/os/host.brixos.mlx:13-18, 208`; `compiler/libc/sys_calls.brixos.mlx:106` |
 | std's heap takes 256 KiB slabs and maps every block above 32 KiB on its own; freeing one unmaps it. **One lock for every class, taken with no spin and held across the mapping calls** | `std/bootstrap/general_purpose_allocator.mlx:26-27, 100-115, 176-191, 224-238`; `page_allocator.mlx:44-63` |
 | The page allocator's blocks come zeroed (the tiny pages zero theirs to match); the heap's do not (a block from a free list is as its last user left it) | `tinypage_allocator.mlx:16, 297`; `general_purpose_allocator.mlx:228-236` |
 | On brixOS `pages.release` is an unmap and a map at the same place; its one caller is the tiny pages, under their lock, and the page is handed out again | `std/bootstrap/os/pages.brixos.mlx:27-30`; `tinypage_allocator.mlx:328-333` |
@@ -237,6 +238,8 @@ decide, and are otherwise K2's tests (7.2).
 | Probe | What it showed |
 |---|---|
 | `rt3/park.mlx`, `run.sh` (round 3) | The park protocol of 2.3 on five host threads (main and four worker slots; a retired slot stands for a thread that does not exist), with a random delay between the steps so that every window is open for microseconds. 30,000 rounds of pushes after pauses in which workers park and retire, every fifth with all target workers in a "kernel wait" before one more task is pushed: exits 13, three runs (about 54,000 wakes, 700 starts, 700 retirements, 500 tasks found at the second look). With **no second look** (neither at the park nor at the retirement): exits 2, every run. With the park's look off and the retiring worker's on: ends, but the task waits for the retire deadline (a stall of a second in the real pool). With **round 2's push rule** (a worker started only below the target, no inline run): exits 2, every run. With the push's test off but the inline run on: ends, 6,000 tasks run inline (correct, serial). With the retiring worker's look off: ends (the parked stack's word decides between a waker and a retirement), with twice the thread starts |
+| `rt3/park.mlx`'s join round, `g3/joinword.mlx`, `g3/steal.mlx`, their `run.sh` (gate G3) | The join's park and a thief between its two compare-exchanges (the critic's H1 and H3). The park model with 6 slots and a join round (parents parked in their joins on children that wait in the kernel, then one more task; a quick round in which a finisher's wake can come after the record was used again): exits 13, three runs; a join's park not counted, bit 31 by a store, the finisher's load and store, no wake: exits 2 every run; a wait not read again: exits 6 every run (a join returned early). Every interleaving of the join's word with the pool's counts (426 and 643 states) and of an owner's deque over two scopes against two thieves (1.8 and 7.5 million states): exits 13; each rule left out fails: six of the join's word, nine of the deque and the take, the deque's three orders among them (G3-MODELS.md, which also has round 3's variants run again with the join round) |
+| `g3/deque.mlx`, `g3/work.mlx`, `g3/help.mlx`, in `g3/run.sh` (gate G3's follow-up) | Every interleaving, the states kept whole (`g3/steal.mlx` now too: its counts are those its fingerprints gave). A deque grown twice while a thief holds the first buffer, a theft of half the deque, an outside slot handed to another thread (1.4 million states): exits 13; each of six rules out fails, and half taken by one compare-exchange is a fault of the design (2.5). The WORK flag (each of its rules out lets a blocker's test read it clear with a task queued and no second look to come; the test out hangs) and two groups under one bound (they hang as 2.5 wrote them; with a start that retires another group's parked worker first and a parking worker at the bound that hands its place to a group in need, scenarios B and C of the check, they pass). The join's step 3 against steals and a scope's end passes; help can run a task whose `kernel` wait has the joiner's own frame at its other end, which hangs (2.3, step 3). G3-MODELS.md section 6 |
 | `rt3/eachreset.mlx` (round 3) | The critic's F7 with today's compiler: a body that leaves 1 KiB in the arena a run, 4 million runs. The fill word put back after every run: exits 13. Put back once a chunk of 1,250,000 runs (round 2's static grain for 10^7 items and no worker): the arena's bounds check traps (the process ends by SIGILL). Once a chunk of 19,231 (64 workers): exits 13. So with the reset a chunk the same program ends or traps by the number of workers |
 | `crit2/park.mlx`, `park_rescan.mlx` (the critic's) | F4 (a) with the interleaving forced by two gates: exits 2 without the second look, 13 with it |
 | `crit2/killjoin.mlx`, `fixedmap.mlx`, `fetchtwice.mlx` (the critic's) | F1, F2 (a) and F3 as programs against IF 8's call numbers; they compile for `x86_64-brixos` and run once K2 exists; each is a case of `threadtest` part 1 (7.2), and section 10 says why each is safe now |
@@ -519,7 +522,17 @@ thread's `outcome` goes from `none` to exactly one of `woken`, `handed` (a
 hand-over wrote its id into the word), `timed_out`, `interrupted` (an
 event the process can take, or an alert that matched, while nothing else
 had decided it). The first wins, and whoever decides it takes the thread
-out of its bucket and makes it ready.
+out of its bucket and makes it ready. From K5b on (SMART-THREADS.md step
+27) no lock is common to the waiter and every waker: `outcome` is then
+decided by one compare-exchange, and what keeps this promise without the
+lock (the waiter arms before it looks, a wake counts only what it
+decided, the deadline decides while it holds the heap's lock, a winner
+without the bucket's lock looks again, a hand-over writes the word
+before the thread is ready, a thread made ready on its way to sleep does
+not sleep, and one is asleep only once its processor has left it; the
+armed `outcome` is the only test of a word wait, and every winner,
+a pass's too, decides by compare-exchange) is said there, from gate
+G4's models and its review of the lock order.
 
 **An event reaches a thread in a word wait where it is sent.** Today an
 event is only queued (`Scheduler.send`, `scheduler.mlx:283-300`), a
@@ -1023,6 +1036,14 @@ processor that runs it, and round 2's "rare" was not true of them.
   in user space `std/bootstrap/os/host.brixos.mlx:13-18, 208` and
   `compiler/libc/sys_calls.brixos.mlx:106` with its 64-entry arrays
   (`:111, 180, 218, 394`), which go through one `brix.slotOf(handle)`.
+  **K6 is built** (SMART-THREADS.md 4.1, "K6, as built"), from a table
+  that had grown to 255 slots in the record meanwhile: the first 64
+  slots stay in the record and the rest are in frames of 64; the
+  decoders (the shell's `projects/shell/host.brixos.mlx` was a third)
+  go through `brix.slotOf`; std's 64-entry arrays stay, with a mapping
+  beside them for the descriptors beyond; mlxlibc's bit sets cover
+  4,096 descriptors, and its poll (`:394` then) still takes 64 items,
+  as a `wait` does.
 - **Thread ids** (1.2): from the thread table's slot and generation, not
   the pid counter.
 
@@ -1156,8 +1177,8 @@ and one that ran a task a minute ago has none left.
 worker is looking for work, or a worker runs a task and will look when
 it ends, or a wake or a start of a worker is on its way, or the task was
 run inline at its spawn.* It is
-never left with every worker parked, retired or waiting in the kernel
-while one more could be had. So a thread that waits outside a join (a
+never left with every worker parked, retired, waiting in the kernel or
+parked in a join while one more could be had. So a thread that waits outside a join (a
 scope's body on the main thread in a channel `receive`, in I/O) does not
 strand the tasks it spawned. The park protocol below is what makes it
 true; the one case it does not cover, a pool at its bound with every
@@ -1217,6 +1238,48 @@ A thief or a joiner frees a record into its owner's free list (an
 intrusive stack whose head holds a record index and a tag, so one 8-byte
 compare-exchange is ABA-safe).
 
+**A take is a claim first** (gate G3; probe `g3/steal.mlx`). Whoever
+takes an entry from a deque (a pop, a steal, a range job's split)
+reads nothing of the record but its state word until its compare-exchange
+on that word succeeded: not the scope, not its cancel word, not the
+priority or the function. Between a steal's compare-exchange on the
+deque and the one on the job, the job's joiner may have claimed it, run
+it and ended its scope; only the claim tells. "Dropped where they are
+taken" (2.6) means: claimed, then the scope's cancel word read, then
+dropped or run. **A deque's indices are never set back.** Its `top` and
+`bottom` count for the life of the process (64 bits): when an outside
+slot is given back and taken again, or a worker retires and the next one
+takes its place in the fixed table, the new owner continues from them.
+Set back to 0, a thief that read `top` before and compare-exchanges it
+after takes an index that holds another entry by then: that entry is
+lost and the old one seen twice (probe `g3/steal.mlx`, rule
+KEEP_INDEX). **Every take claims**, a pop of the owner's own entry
+too: the deque gives an entry to one taker, but a joiner claims its job
+outside the deque (step 2 below), so an entry can name a job that already
+ran (rule TAKE_CLAIMS: without the claim the job runs twice). **The
+deque's three orders** (Chase-Lev in its form for weak memory, Lê et
+al. 2013): a push stores the entry before `bottom` (a release store); a
+pop stores `bottom` before it loads `top` (a full fence between them,
+which x86 needs too: it lets a load pass an earlier store); a steal
+loads `top` before `bottom` (a fence between them, which x86 gives
+for free). Each order left out gives one entry to two takers (rules
+PUSH_ORDER, POP_ORDER and STEAL_ORDER, in a model that is sequentially
+consistent: a fence left out is its two accesses taken in the other
+order; the machines' own orders are not modelled). **Every buffer a
+grow replaced is kept** until the pool has no thread (H3's fix, which
+this section had not taken), not only the one the last grow replaced:
+a thief that read the buffer's pointer before two grows reads the first
+buffer after the second (probe `g3/deque.mlx`, rules KEEP_BUFFER and
+KEEP_ALL: a read of memory given back). A deque that grew from 256
+entries to 2^k keeps 2^k - 256 entries more, as much as its largest
+buffer. **An outside slot is given back after its owner's last pop**:
+the drain ends before the store that frees the slot, and the owner
+touches nothing of the deque after it; given back first, the next
+thread's pushes meet the old owner's pops on one `bottom` (rule
+GIVE_LAST). The next owner, another thread, continues the indices and
+the buffer as they are (KEEP_INDEX, with the slot taken by another
+thread in `g3/deque.mlx`).
+
 **Arenas per task, and per run of an each body** (IF 9.6). A worker notes
 its arena's fill before a task and puts it back after: what the task made
 is gone; its result is in the job's result slot. Running a task deeper on
@@ -1252,7 +1315,17 @@ is.
    it; the joiner runs it on its own stack and arena, at any depth. The
    entry left in a deque is skipped by whoever pops it later: that
    thread's own compare-exchange fails, also when the record has been
-   used again since (the generation). Depth is then the program's own
+   used again since (the generation). For that **the entry holds the
+   generation**: a deque entry is one 8-byte word, the record's index
+   and the 32-bit generation it had when the entry was pushed, and a
+   taker compares against that, never against a generation read from
+   the record after it took the entry (which may be the next job's:
+   the stale entry then claims a job that is not its own, probe
+   `g3/steal.mlx`, rule ENTRY_GEN). Not a pointer with a short tag: a
+   16-bit generation comes round after 65,536 uses of one record, some
+   6 ms of spawns and joins, within one time slice of a preempted
+   thief; 32 bits take 2^32 uses while one thief sleeps between its
+   two compare-exchanges. Depth is then the program's own
    recursion, as in serial code, with the runtime's frames on top: a
    stack that runs out faults on its hole (IF 9.1) with std.crash's report
    naming the task; it never parks. (Probe `rt2/frames.mlx`: with this
@@ -1272,10 +1345,51 @@ is.
    from its own outside deque, so one long stolen task cannot take the UI
    thread's frames. At most 32 levels of such help, and only while a
    quarter of the stack is left (`@frameAddress()` against the block's
-   bounds).
+   bounds). Help claims what it takes, like every take, and reads its
+   own job's word again (step 1) after every job it ran (probe
+   `g3/help.mlx`, rules HELP_CLAIMS and HELP_RECHECK: a job run twice,
+   a join that returns while its job runs). **What help does not
+   cover** (gate G3's follow-up, G3.10): it runs a task on the joiner's
+   stack above the joining frame, so that frame goes on only after the
+   task ended. A task whose `kernel` wait has at its other end code that
+   runs after this join (a pipe the joining task or the scope's body
+   writes once the join returned) then waits for ever, with workers free
+   and the pool far from its bound (`g3/help.mlx`, scenario B); without
+   step 3 the same program ends in every order. It is LANG O4's "a
+   `kernel` wait whose other end is this program", as the inline run at
+   a spawn is (2.5), and not covered. Whether step 3 is narrowed to the
+   awaited job's own subtree or left out (the joiner parks, counted as
+   blocked, and a spare runs the work) is the owner's decision
+   (G3-MODELS.md 6.4).
 4. **Else park** on the job's state word, with bit 31 set so that the
    finisher wakes it. The job runs on another thread; by induction over
-   the join tree it ends.
+   the join tree it ends. A worker that parks here **counts as blocked**
+   (2.5; the critic's H1, SMART-THREADS 3.6 #10): before K4 it raises
+   `blocked` before it parks, makes the blocker's test (WORK set and too
+   few: wake or start one) and lowers it after; with K4 the kernel counts
+   it, since a join's park passes no flag `idle` (2.5). Bit 31 is set by a compare-exchange from the value
+   just read (a plain store can put back `running` over a `done` the
+   finisher stored meanwhile, and nobody wakes the joiner); the wait is
+   `memory_wait` with that value; **after every return the joiner reads
+   the word again** and parks again while the job has not ended (done,
+   failed or cancelled): a wake can be
+   stale, from the finisher of the job that held this record before (it
+   wakes after its exchange, by which time that job's joiner may have
+   returned and the record serve the next job), and a wait can return
+   `interrupted`. The finisher (whoever ends the job: the thread that ran
+   it, or the one that drops it at a cancel) stores the
+   end state with **one exchange** and wakes only when the old value it
+   returned had bit 31 (a load and then a store lose the bit set in
+   between). **The exchange is the last thing the finisher does with the
+   record** but the wake on its word's address: the result, the times,
+   `worker` and `arenaBytes` are stored before it, and a `large` context
+   is read and freed before it; after it the joiner may have returned,
+   freed the record and spawned into it again, and a field read then is
+   the next job's (probe `g3/joinword.mlx`, rule FINISH_LAST: the record
+   already holds the next child). Probes `g3/joinword.mlx` (every interleaving) and
+   `rt3/park.mlx`'s join round (host threads) take these rules out in
+   turn: each is a hang, a join that returns early, or a read of the next
+   job (G3-MODELS.md).
 
 The round-1 rule (the awaited job run only by helping, then a park on a
 job that might be unstarted) deadlocked at depth 32 x threads; probe
@@ -1432,12 +1546,48 @@ grain, and work under about N x 10 µs does not get N workers.
   spread evenly over the domains. Steal order: the SMT sibling's worker,
   the same cache group, the same package, the same domain, then other
   domains by SLIT distance; random within a level. Local thefts take one
-  task, remote ones half the deque.
+  task, remote ones half the deque. **A theft of half is that many
+  steals**, each a compare-exchange of `top` by one (gate G3's
+  follow-up, G3.8): never one compare-exchange from t to t + n, since
+  the owner's pops take the indices above `top` without one, so such a
+  theft can take entries the owner popped meanwhile, and `top` passes
+  `bottom` (probe `g3/deque.mlx`, rule HALF_SINGLE). The entries go to
+  the thief's own deque as they are (index and generation) and are
+  claimed when taken from there (HALF_CLAIMS).
 - **Choosing processors per scope** (`task.Options`, IF 5.1: kind, domain,
   affinity): workers are grouped by kind and domain (their kernel
   preferences), and the scope's tasks go to that group's inbox (entries
   that are slab records of the spawner, 2.3), which only its workers
-  take; each group runs the park protocol with counts of its own. A hard affinity gets a
+  take; each group runs the park protocol with counts of its own. The
+  pool's bound and grant are all groups' together, so **a start for one
+  group that finds them used retires a parked worker of another group
+  first** (pops it from that group's parked stack, counts it out, wakes
+  it to end) and then starts its own (gate G3's follow-up, G3.9). The
+  worker told to end is counted out at once but its thread ends a moment
+  later, so for that moment the pool has one thread above its bound;
+  under the kernel's bound or a grant the start can then get `too_many`,
+  and what it does then is not yet written (the models count threads,
+  not their ends). Without it a group whose worker blocks while its task is queued starts
+  nothing as long as another group's idle workers hold the bound, and
+  their retirement redoes no test: the task waits for ever (probe
+  `g3/work.mlx`, scenario B, rule RETIRE_OTHER). That rule alone is not
+  enough (the check of the follow-up, G3.13): when the other group's
+  worker is still running at the blocker's test there is nobody parked
+  to retire, and when it parks later nobody tests again (scenario C,
+  STUCK). So **a worker that parks while the pool is at its bound,
+  after its second look found nothing, reads the other groups' WORK
+  and counts** (after its push onto its stack, a full barrier between:
+  the pair with the blocker's raise of `blocked` and its reading of the
+  stacks); when a group has WORK set, too few running and nobody parked,
+  the worker takes itself off its stack, is counted out and starts a
+  worker of that group instead of parking (rule PARK_TESTS; with both
+  rules scenarios B and C pass). The other choice, a retirement that
+  redoes every group's test, ends B and C alone, a retire deadline
+  later (`g3/work.mlx`'s variant `retire_tests`). Either way a group's
+  task queued while the bound is held by other groups' **busy** workers
+  waits until one of them parks, not until it "returns" (a returning
+  worker does not take another group's inbox).
+  A hard affinity gets a
   pinned worker of its own (made on demand, at most 8 at once): the
   expensive option, documented so.
 - **Memory near the worker.** A new thread writes its own thread block and
@@ -1486,13 +1636,24 @@ grain, and work under about N x 10 µs does not get N workers.
   reported (6.1).
 - **Who acts when workers block.** The pool word (in the pool block) is a
   u64 of four u16: `active` (workers that are neither parked nor
-  retired), `blocked` (workers inside a `kernel` wait), `target`, `flags`
+  retired), `blocked` (workers inside a `kernel` wait or parked in a
+  join), `target`, `flags`
   (WORK: a push sets it; a worker clears it in step 1 of its park, before
   its second look, and sets it again when that look finds a task; so a
   set bit can be stale, which costs a spare that finds nothing, and a
-  clear one cannot hide a task). Only **`kernel` waits** count: a lock's wait, a
-  join's park and an idle park do not, or 255 workers behind one mutex
-  would start spares up to the grant. Two threads make the same test,
+  clear one cannot hide a task: a blocker's test can read it clear
+  while a task is queued, but only while the worker that cleared it has
+  its second look to come, which finds the task. Probe `g3/work.mlx`,
+  scenario A: a push that does not set it, a clear after the second
+  look, a look that does not set it again: each lets a test read it clear with a task queued and no second look to come, which the model checks at every test, and each hangs). **`kernel` waits and a join's park**
+  count (a join's park since SMART-THREADS 3.6 #10, the critic's H1: a
+  worker parked in a join runs nothing until the job it waits for ends,
+  which may sit in a kernel wait; counted as running, it left queued work
+  with nobody below the pool's bound; probes `crit3/joinpark.mlx`,
+  `g3/joinword.mlx` and `rt3/park.mlx`'s join round). A lock's wait and
+  an idle park do not, or 255 workers behind one mutex would start
+  spares up to the grant; those are the word waits that pass flag `idle`
+  (IF 8, call 90), and a join's park does not pass it. Two threads make the same test,
   `active - blocked < target`, each at the moment it changes what the
   test reads: **the thread that is about to block** (std's wrapper, 2.6,
   raises `blocked` before the call and lowers it after; when the raise
@@ -1503,7 +1664,10 @@ grain, and work under about N x 10 µs does not get N workers.
   inline when its pusher finds nobody running, and one queued before
   waits for the first worker to return. Its wait ends when the call
   does, unless the other end of that call is the queued task itself
-  (a `kernel` wait whose other end is this program: SMART-LANG O4).
+  (a `kernel` wait whose other end is this program: SMART-LANG O4). Nor
+  is a task that help (2.3, step 3) or an inline run put on the stack
+  above the frame its `kernel` wait waits for: that one hangs at any
+  size of the pool.
 - **With K4 the kernel counts instead** (call 101): every counted thread
   that blocks in a call that is no idle park is in the block's `kernel
   blocked` word, whether std saw the call or not (C code, raw calls in
@@ -2504,7 +2668,7 @@ passes.
 | **X1** | Linux compatibility, last: the kernel's Linux layer as an adapter (4.3: clone, clone3, futex with PI, tids, the per-thread signal state), `shared` word keys (1.3). Needs K3, K4 | `tests/298`, `315`, `180` built for x86_64-linux and run on brixOS; the std.task host test built for Linux and run on brixOS |
 | **O1** | Observatory: the listener and memory object on brixOS, the mapped file on Linux, `tools/codemap/tasks.mlx`, `mlx-codemap tasks`, `threads_view.mlx` (with the compiler's L9) | codemap tests; Observatory screenshots script |
 | **N1** | Nebula: the prerequisites of 7.4, then `claimTiles` and `parallel_for` in filters, render, transform, large dabs (with the compiler's L10) | Nebula's tests unchanged + speedups |
-| O2, K5, K6 | the switch ring `thread_trace` (98) and the lanes; K5, its first part first: **wake lists on the objects** (1.6), then word buckets and run queues off the big lock, per-processor queues, **frames by domain**, PCID and flushes of a range, one IPI for a wide flush with an idle loop that needs no lock for it, MWAIT idle; K6: the descriptor table in frames with the user-space decoders (1.8) | later, independently |
+| O2, K5, K6 | the switch ring `thread_trace` (98) and the lanes; K5, its first part first: **wake lists on the objects** (1.6), then word buckets and run queues off the big lock, per-processor queues, **frames by domain**, PCID and flushes of a range, one IPI for a wide flush with an idle loop that needs no lock for it, MWAIT idle; K6: the descriptor table in frames with the user-space decoders (1.8; **built**, SMART-THREADS.md 4.1) | later, independently |
 | S5 | contained traps (8.3) | the owner's decision |
 
 **The early steps do not wait for the late ones.** After **K2 + C0 + S1**
@@ -3020,8 +3184,8 @@ its own scope's tasks and never steals (2.3).
   process at most max(256, 2 x processors + 64); pools together at most
   8 x processors counted threads, one pool at most 2 x processors (K4;
   before it, a pool bounds itself at 2 x allowed processors and stops at
-  `too_many`); at least 16,384 regions a process; 4,096 memory objects; 64
-  handles a process until K6; 112 TiB of placed addresses in a
+  `too_many`); at least 16,384 regions a process; 4,096 memory objects; 4,095
+  handles a process (K6, built; 64 until then); 112 TiB of placed addresses in a
   single-threaded process's life (today's bound, kept); a threaded
   process has the same until K2d and none after. Before K2d a program
   whose large blocks do not fit the heap's cache uses addresses at the

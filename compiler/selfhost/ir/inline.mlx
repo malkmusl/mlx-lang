@@ -13,15 +13,24 @@ pub const Candidate = struct {
     moduleId: usize
     declaration: usize
     returnExpression: usize
+    // The return expression calls something: a function, or a builtin
+    // other than those that only give a value another type. (A call
+    // with a borrow among its arguments is expanded only when it does
+    // not: spec/00-language/ownership.xml, "Borrows", Calls. An
+    // assignment is no expression the inliner takes, so such a callee
+    // stores nothing either.)
+    holdsCall: bool
 }
 
 // The loader (its address) and the module of the callee inspect is asking
 // about, for isArenaSwitch. (per run)
 var inspectedLoader: usize = 0
 var inspectedModule: usize = 0
+// Whether the expression inspect is reading has shown a call.
+var inspectedCall = false
 
 fn empty() -> Candidate {
-    return Candidate.{ .requested = false, .eligible = false, .moduleId = 0, .declaration = ast.NONE, .returnExpression = ast.NONE }
+    return Candidate.{ .requested = false, .eligible = false, .moduleId = 0, .declaration = ast.NONE, .returnExpression = ast.NONE, .holdsCall = false }
 }
 
 // Leaves cost one: names, literals, and the type a builtin is given
@@ -93,11 +102,15 @@ fn expressionCost(nodes: *ast_store.Store, tokens: lexer.Buffer, node_index: usi
         const elements = argumentCost(nodes, tokens, node.lhs, node.rhs, depth)
         return if elements == ast.NONE { ast.NONE } else { elements + 1 }
     }
-    if node.tag == ast.Tag.call_expression { return callCost(nodes, tokens, node, depth) }
+    if node.tag == ast.Tag.call_expression {
+        inspectedCall = true
+        return callCost(nodes, tokens, node, depth)
+    }
     if node.tag == ast.Tag.builtin_call {
         // A function that switches the thread's arena is never inlined:
         // the switch stays a call of its own (an optimizer barrier).
         if lexer.tokenAt(tokens, node.mainToken).length == 11 && isArenaSwitch(tokens, node.mainToken) { return ast.NONE }
+        if !isConversion(tokens, node.mainToken) { inspectedCall = true }
         const arguments = argumentCost(nodes, tokens, node.lhs, node.rhs, depth)
         return if arguments == ast.NONE { ast.NONE } else { arguments + 1 }
     }
@@ -110,6 +123,19 @@ fn isArenaSwitch(tokens: lexer.Buffer, token: usize) -> bool {
     unsafe {
         const loader = @ptrFromInt(*loader_module.Loader, inspectedLoader)
         return builtins.lookup(loader_module.Loader.moduleSource(loader, inspectedModule), tokens, token) == builtins.Kind.arenaSwitch
+    }
+}
+
+// Whether the builtin named at `token` only gives its operand another
+// type, or asks a type's size: it keeps nothing of what it is given.
+fn isConversion(tokens: lexer.Buffer, token: usize) -> bool {
+    unsafe {
+        const loader = @ptrFromInt(*loader_module.Loader, inspectedLoader)
+        const kind = builtins.lookup(loader_module.Loader.moduleSource(loader, inspectedModule), tokens, token)
+        return kind == builtins.Kind.ptrCast || kind == builtins.Kind.alignCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.intCast ||
+            kind == builtins.Kind.ptrFromInt || kind == builtins.Kind.intFromPtr || kind == builtins.Kind.enumFromInt || kind == builtins.Kind.intFromEnum ||
+            kind == builtins.Kind.floatCast || kind == builtins.Kind.floatFromInt || kind == builtins.Kind.intFromFloat ||
+            kind == builtins.Kind.sizeOf || kind == builtins.Kind.alignOf
     }
 }
 
@@ -141,6 +167,34 @@ fn returnExpression(nodes: *ast_store.Store, body_index: usize) -> usize {
     return statement.rhs
 }
 
+// The function at `symbol_index` when its body is one `return` of an
+// expression over `argument_count` parameters (the shape `inspect`
+// expands), whatever the expression costs and whether or not it would be
+// inlined: what a module-level variable's initializer may call
+// (ir/lower.mlx, writeInitialCall). `eligible` says the shape is there.
+pub fn singleReturn(loader: *loader_module.Loader, symbols: *symbols_store.Store, symbol_index: usize, argument_count: usize) -> Candidate {
+    var result = empty()
+    if symbol_index >= symbols.*.length { return result }
+    const symbol = symbols_store.Store.get(symbols, symbol_index)
+    if symbol.*.flags & symbol_module.FLAG_FUNCTION == 0 || symbol.*.flags & symbol_module.FLAG_EXTERN != 0 { return result }
+    if symbol.*.moduleId >= loader_module.Loader.moduleCount(loader) { return result }
+    const module = loader_module.Loader.moduleAt(loader, symbol.*.moduleId)
+    if module.*.state != model.State.loaded || module.*.nodesAddress == 0 { return result }
+    unsafe {
+        const nodes = @ptrFromInt(*ast_store.Store, module.*.nodesAddress)
+        if symbol.*.declaration >= nodes.*.length { return result }
+        const declaration = ast_store.Store.get(nodes, symbol.*.declaration)
+        if declaration.tag != ast.Tag.function_declaration || declaration.rhs == ast.NONE || !parametersEligible(nodes, declaration, argument_count) { return result }
+        const return_expression = returnExpression(nodes, declaration.rhs)
+        if return_expression == ast.NONE { return result }
+        result.eligible = true
+        result.moduleId = symbol.*.moduleId
+        result.declaration = symbol.*.declaration
+        result.returnExpression = return_expression
+    }
+    return result
+}
+
 pub fn inspect(loader: *loader_module.Loader, symbols: *symbols_store.Store, symbol_index: usize, argument_count: usize, automatic_limit: usize) -> Candidate {
     var result = empty()
     if symbol_index >= symbols.*.length { return result }
@@ -168,9 +222,11 @@ pub fn inspect(loader: *loader_module.Loader, symbols: *symbols_store.Store, sym
         if return_expression == ast.NONE { return result }
         inspectedLoader = @intFromPtr(loader)
         inspectedModule = symbol.*.moduleId
+        inspectedCall = false
         const cost = expressionCost(nodes, tokens.*, return_expression, 0)
         if cost == ast.NONE || (!result.requested && cost > automatic_limit) { return result }
         result.eligible = true
+        result.holdsCall = inspectedCall
         result.moduleId = symbol.*.moduleId
         result.declaration = symbol.*.declaration
         result.returnExpression = return_expression

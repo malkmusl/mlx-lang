@@ -207,6 +207,20 @@ implemented: this repository has no packages from elsewhere.
 ./mlx build --cache-clear        # empty the result cache
 ```
 
+`--list` is read by words (a name as long as its column still ends with
+a space). A dry run with `--verbose` prints under each step what it
+would run: a command's line (`tools/codemap_index.sh` runs the C and C++
+units of a build from these, with the index on), and an Mlx step's
+compiler line up to its source, a word with a space in double quotes:
+
+```text
+[2/2] polaris.apk
+    mlx-out/bin/compiler/mlx4 --quiet --target=aarch64-android --android-package=org.mlx.files "--android-label=Mlx Files" projects/android/files/main.mlx
+```
+
+`tools/check_copies.sh` takes every program of the build from these
+lines (`--dry-run --verbose --force` with the Mlx steps `--list` names).
+
 `./mlx` (the root script) runs this checkout's compiler,
 `mlx-out/bin/compiler/mlx4`, after making it when it is missing or a file
 of `compiler/selfhost` or `std/bootstrap` changed (`tools/ensure_compiler.sh`:
@@ -411,6 +425,36 @@ the steps that failed before (and those whose files changed) and takes
 everything else from the manifests or the cache. A failure before the
 depfile is written (a missing header) is not remembered: what it read
 is not known. Remembered failures go after two weeks unused.
+
+### Warnings
+
+The compiler's warnings do not fail a step (it exits with status 0), and
+a job's output goes to the step's log, which is shown only for a
+failure. So the build shows the warnings of an Mlx step that succeeded
+itself, when its job ends, under a line that names the step (jobs end
+in any order):
+
+```text
+[3/7] nebula
+warned nebula:
+projects/nebula/core/animation.mlx:336:18: warning: MLX-W6002: `deinit` is called on the field `keys` outside its owner's `deinit`: the field is dropped again with its owner
+warnings: 1 (W6002: 1)
+```
+
+The lines are the log's lines with `: warning: ` and the compiler's line
+that counts them (every Mlx step runs with `--quiet`, where a warning is
+one line); at most the last 64 KiB of them. They are kept in the step's
+entry of the result cache, behind a line `warnings`, and a step whose
+file is taken from the cache shows the same lines again (its log then
+holds them): a warning is not lost because another build made the file.
+A step that is current says nothing, as it says nothing else;
+`mlx build --verbose` shows its warnings again under its `current` line.
+A command's log is its own: only the steps that run `mlx4` are read for
+warnings. An entry with warnings is not taken by a build runner from
+before them (it rejects the line), and it never meets one: the entry's
+key has the compiler's contents, and a compiler that warns is a new one.
+(`tests/run_ownership.sh` builds a step that warns in two trees with one
+cache.)
 
 A hit is only as right as the inputs a step names: like ccache's direct
 mode it assumes that a step reading the same bytes makes the same file.

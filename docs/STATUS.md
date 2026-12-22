@@ -1409,6 +1409,93 @@ second old) and
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
 
+## Smart Threads, phase B: step 14, L0, parts 1 to 3 (branch wt-threads-lang)
+
+The warning channel and the ownership rules as warnings
+(docs/internals/threads/SMART-THREADS.md 4.3, step 14, "As built";
+spec/00-language/ownership.xml: the copy rule, the drop rule, a move
+state per path; spec/02-compiler/diagnostics.xml's <WarningChannel>).
+Part 3, the migration of the sources, is done after the owner's go at
+gate G1 (below).
+
+- A warning does not refuse a program: it is rendered as an error is
+  (`--quiet`: its first line), counted in one line after the last
+  (`warnings: N (W6002: n)`), and the exit status stays. Every warning
+  is recorded with its rule and the function it lies in;
+  `mlx4 --report=ownership FILE` prints them.
+- `mlx build` shows an Mlx step's warnings when its job ends, keeps
+  them in the step's entry of the result cache and shows the same lines
+  again when the step comes from the cache; `--verbose` shows a current
+  step's. A dry run with `--verbose` prints each Mlx step's compiler
+  line (docs/reference/build-system.md).
+- MLX-W6002 is what the rules newly refuse for the types that exist:
+  a non-copyable place passed, assigned, put into a literal, read
+  through `p.*`, `a[i]` or `o.?`, a by-value receiver, `for o in`; a
+  fresh value with a `deinit` that is not bound; an explicit `deinit`
+  that is no move of a whole local; an assignment over a binding that
+  still holds a value; a `try` after a moved argument; a move a `defer`
+  forbids; a move in a loop; a use of what one path moved; `@bitCast`
+  of a non-copyable type outside `unsafe`. What was refused before is
+  an error as before (MLX-E6001, MLX-E6002).
+- **One change of what programs do**: an explicit `x.deinit()` on a
+  whole local is a move of `x`: the automatic drop no longer follows it
+  (it ran `deinit` a second time). 8 places: settings/colours.mlx:247,
+  nebula/actions/file.mlx:452, nebula/io/formats.mlx:580,
+  std/src/git.mlx:1175 and 1178, tests/387, 388 and 389. The programs:
+  nebula and control (host and brixOS), mlx-build-number, tests 387,
+  388, 389, 413. Every other program of the identity list is byte for
+  byte what the base compiler builds ((Ic): 736 of 744 the same, the 8
+  excepted), and so are the 168 other Mlx steps of build.mlx.
+- The counts for G1 (`tools/check_copies.sh`, every Mlx step of
+  build.mlx, 351 programs): 110 places in 30 files, all explicit
+  `deinit` calls (64 in a `defer`, 43 on a field outside its owner's
+  `deinit`, 2 through a pointer, 1 on no local binding): nebula 63,
+  libvoyager.so 39, comet 18, control 17, libmlxwebport.so 7,
+  nebula-icon 6; projects/nebula 63, std/src 29 (ui/chooser.mlx 17,
+  xdg/open.mlx 12), projects/voyager 10, the WebKit port 7, comet 1.
+  With the numbered tests 132 places, one a copy (tests/387).
+- tests/run_ownership.sh (39 checks), 19 fixtures in tests/threads,
+  tools/ensure_compiler.sh's probe `warns_of_ownership`,
+  tools/check_build.sh's dry-run lines.
+- Reviewed independently (step 14's "Review"): a `@move` of a binding
+  first met in a loop read twice was refused (MLX-E6001) although the
+  base compiler accepts it; a use after a loop, and after a `defer`,
+  that moved the binding was only warned of (MLX-E6001 before, and
+  again now); a function merely named `deinit` passed for a type's own;
+  a field dropped in each arm of a `deinit` was warned of; an explicit
+  `deinit` at two places of a loop changed the program; the walk's
+  limit was silent. Each is corrected with a fixture
+  (tests/run_ownership.sh: 49 checks, 26 fixtures); the counts for G1
+  are unchanged.
+- **Part 3, the migration** (decision 5.9 as recommended: std first,
+  then program by program; a commit a part of the tree):
+  `tools/check_copies.sh` 110 places before, **0 after** (351
+  programs); with the numbered tests 132 before, 1 after (tests/387's
+  `var clone = cloned.?`: no form takes an optional's payload by move
+  yet; left for the owner). The 85 `defer x.deinit()` (64 in programs,
+  21 in tests 411, 412, 525) went: the binding's own drop runs there,
+  once. The 46 `deinit` calls on a field of a struct in heap memory, on
+  a value behind a pointer or on a module's variable became
+  `clearAndFree()` (the port's Saved and Parts got one of their own,
+  which their `deinit` calls). Nothing a program does changed but the
+  second, empty `clearAndFree`. Built: nebula, nebula-icon, control,
+  comet, libvoyager.so, libmlxwebport.so (host and brixOS; the WebKit
+  link not run); nebula's 63 tests; tests 411, 412, 525, 546.
+  Its review (SMART-THREADS.md, "Review of part 3") found each place
+  dropped once on every exit and nothing silenced, and 107 more places
+  the counts did not see: projects/nebula/test.sh's programs are in
+  neither of check_copies.sh's lists. They went the same way; the
+  report on every module of std, projects and tools now names none.
+
+Open: the body of a generic function is not read; arrays, optionals
+and error unions of non-copyable types are copyable to the type store
+(a whole value of one passed twice is not spoken of) and are not
+dropped automatically; a function's walk tracks 96 bindings (and says
+so beyond them, MLX-W6002 `limit`); a
+module's variable keeps the order of the text; (S), (P) and
+tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
+check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
+
 ## Smart Threads, phase B: step 18, K3 (a word's holder, the hand-over, alerts)
 
 docs/internals/threads/SMART-THREADS.md 4.3, step 18 (its "As built"
@@ -1499,7 +1586,7 @@ tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
 smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
 projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
 gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
-system_graphics' what 2 to 10 (spec/04-stdlib/os/brix.xml, call 87;
+system_graphics' what 2 to 12 (spec/04-stdlib/os/brix.xml, call 87;
 kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
 
 What a default boot does (stage 8, as before this work): P1 reads the
@@ -1568,6 +1655,21 @@ log:
                              run of the ROM's table and no timing is
                              made up; the memory clock is NOT switched
     gpuclock memory boot     that taken back
+    gpuclock order one       no matter of the clock: the order of the
+                             programs' work on compute ring 0 while the
+                             display's process works on the card
+                             (kernel/gpu_work.mlx, THE RING'S ORDER):
+                             the other programs' submits one at a time,
+                             as before the budget
+    gpuclock order budget    a boot's order: up to three of the others'
+                             submits in flight while their contexts'
+                             last submits ran 4 ms together at the most;
+                             a context not yet measured or above the
+                             budget goes alone. Nothing of the card is
+                             written for either; one line in the log
+                             ("gpu: the ring's order: ..."); `show`
+                             says the order (tests/517's order cases,
+                             tests/543 for the request)
 
 Every way back gives the fan back first and takes the memory side back
 before the stage's own tables; the guard takes the memory side back
@@ -1700,7 +1802,12 @@ What remains:
   no line "renderer: ...; composing on the processor from now on" (the
   card left, with its reason, in the kernel's log too), and the `perf:`
   line's `composed N of 1000 pixels`, `blurs N made M kept`, `bars N
-  drawn M kept`, `blurs in part N` and `stall N`.
+  drawn M kept`, `blurs in part N` and `stall N`. The line's end says
+  what the loop did and who asked for the frames (`turns N (M for
+  nothing, ...)`, `processor A ms of B ms`, `dispatches N a frame`,
+  `buffers imported N uploaded M`, `asked by: ...`; the compositor's
+  README says how to read them), and the loop says a spin and a wait
+  that fails by itself (`loop: ...`), whether frames come or not.
 - Frame callbacks and presentation feedback of a commit that arrives
   while a frame is with the card go out at that frame's end, one frame
   early (not lost and not twice).
@@ -1762,7 +1869,17 @@ channels and listener nodes, its backend on the framebuffer, the keyboard
 and the mouse, its clients' keymap from the image, the launcher, the dock
 and the top bar started with process_spawn on channels, vector as a
 client (tools/check_brix_desktop.sh; mlx-console instead with
-tools/check_brix_init.sh). The login runs on it too, all native: the
+tools/check_brix_init.sh). The mouse is the kernel's own records
+(/devices/mouse: std.os.brix's `PointerRecord`, the buttons held, the
+movement, the wheel and the wheel sideways in 120ths of a notch),
+decoded in the kernel from the PS/2 mouse (asked for its wheel by the
+IntelliMouse knock) and from every USB mouse's report descriptor
+(`570_kernel_pointer_records_runtime.mlx`,
+`571_kernel_ps2_mouse_runtime.mlx`, `572_kernel_hid_mouse_runtime.mlx`,
+`573_kernel_ps2_port_runtime.mlx` on the host; tools/check_brix_usb.sh
+in QEMU), and a notch of the wheel
+scrolls the window under the pointer (wl_pointer.axis; the desktop
+check turns it over the terminal). The login runs on it too, all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
 person's session in their home) and the greeter (aurora), with the

@@ -1,0 +1,943 @@
+// The memory classes (spec/00-language/threads.xml; Smart Threads step
+// 16, L3): what the class constructors `@immutable(P)`, `@owned(P)`,
+// `@shared(P)`, `@shared(T)` and the markers `@local(T)`, `@sealed(T)` are
+// written on, the depth check (the pointee of a qualified address and the
+// content of a `@shared` place hold no LOCAL address at any depth,
+// MLX-E7011), and where a class-qualified type may stand (MLX-E7011).
+// The type store only computes (sema/types/store.mlx qualify, classOf);
+// what is wrong is said here, once for a place however often its type is
+// resolved.
+//
+// A class error does not make a type unresolved: the type is the one that
+// was written, so nothing else is said about the declaration, and the
+// error is counted here (takeErrors, which modules/analyze.mlx adds to the
+// module graph's).
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const literal_fit = @import("./literal_fit.mlx")
+const type_names = @import("./type_names.mlx")
+
+const Buffer = lexer.Buffer
+const NodeStore = ast_store.Store
+const TypeStore = types_module.Store
+const SymbolStore = symbols_module.Store
+const Kind = types_module.Kind
+
+// The class errors said and not yet taken.
+var errors: usize = 0
+
+// What was said (a hash of the file, the place, the code and the words):
+// a type written once is resolved for a declaration's type, for its
+// body, and for every instance of a generic type.
+const SAID: usize = 1024
+var said: [SAID]usize = undefined
+var said_count: usize = 0
+
+// The depth checks that wait for a layout: the pointee names a struct or
+// a union that is still being laid out where the address type is formed
+// (`Link { next: ?@owned(*Link) }`). settle() judges them when every
+// declaration is typed.
+const WAITING: usize = 256
+const Waiting = struct {
+    sourcePointer: [*]const u8
+    sourceLength: usize
+    pathPointer: [*]const u8
+    pathLength: usize
+    start: usize
+    end: usize
+    judged: usize
+    what: usize
+}
+var waiting: [WAITING]Waiting = undefined
+var waiting_count: usize = 0
+
+// What holds the LOCAL address, for the message.
+const WHAT_OWNER: usize = 0
+const WHAT_IMMUTABLE: usize = 1
+const WHAT_SHARED_ADDRESS: usize = 2
+const WHAT_SHARED_PLACE: usize = 3
+
+pub fn takeErrors() -> usize {
+    const taken = errors
+    errors = 0
+    return taken
+}
+
+// How many errors of the classes are said and not yet taken: a function's
+// body in which this grew was not typed without an error, and the
+// ownership walk does not read it (sema/functions.mlx).
+pub fn pendingErrors() -> usize { return errors }
+
+fn hashOf(path: []const u8, start: usize, code: diagnostic.Code, message: []const u8) -> usize {
+    var hash: usize = 1469598103934665603 ^ start
+    hash = (hash ^ @intCast(usize, @intFromEnum(code))) *% 1099511628211
+    for byte in path { hash = (hash ^ @intCast(usize, byte)) *% 1099511628211 }
+    for byte in message { hash = (hash ^ @intCast(usize, byte)) *% 1099511628211 }
+    return hash | 1
+}
+
+// `message` with `code` at the bytes `start` to `end` of the file, once.
+pub fn failAt(source: []const u8, path: []const u8, start: usize, end: usize, code: diagnostic.Code, message: []const u8) -> void {
+    const hash = hashOf(path, start, code, message)
+    var index: usize = 0
+    while index < said_count {
+        if said[index] == hash { return }
+        index += 1
+    }
+    if said_count < SAID {
+        said[said_count] = hash
+        said_count += 1
+    }
+    errors += 1
+    const rendered = diagnostic.render(diagnostic.create(code, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, message), path, source)
+}
+
+// `message` with `code` at the token, once.
+pub fn fail(source: []const u8, path: []const u8, tokens: Buffer, token_index: usize, code: diagnostic.Code, message: []const u8) -> void {
+    if token_index == ast.NONE { return }
+    const token = lexer.tokenAt(tokens, token_index)
+    failAt(source, path, token.start, token.start + token.length, code, message)
+}
+
+// The first token of an expression (a binary expression, a call, a field
+// or an element starts where its left side does).
+pub fn firstToken(tokens: Buffer, nodes: *NodeStore, node_index: usize) -> usize {
+    var at = node_index
+    var steps: usize = 0
+    while steps < 64 {
+        const node = ast_store.Store.get(nodes, at)
+        var left = node.tag == ast.Tag.binary_expression || node.tag == ast.Tag.call_expression || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression || node.tag == ast.Tag.slice_expression
+        if node.tag == ast.Tag.unary_expression {
+            const operator = lexer.tokenAt(tokens, node.mainToken).kind
+            left = operator == lexer.Kind.dot_asterisk || operator == lexer.Kind.dot_question
+        }
+        if !left || node.lhs == ast.NONE || node.lhs >= nodes.*.length { return node.mainToken }
+        at = node.lhs
+        steps += 1
+    }
+    return ast_store.Store.get(nodes, at).mainToken
+}
+
+// The marks of a `nocopy_type` node (ast/node.mlx).
+pub fn marksOf(node: ast.Node) -> usize {
+    if node.rhs == ast.NONE { return ast.MARK_NONCOPY }
+    return node.rhs
+}
+
+// Whether the type node declares a struct, an enum or a union (alone, or
+// in `@noncopy(...)` and the markers).
+pub fn declaresAggregate(nodes: *NodeStore, node_index: usize) -> bool {
+    var node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.nocopy_type && node.lhs != ast.NONE && marksOf(node) & ast.MARK_QUALIFIERS == 0 { node = ast_store.Store.get(nodes, node.lhs) }
+    return node.tag == ast.Tag.struct_type || node.tag == ast.Tag.enum_type || node.tag == ast.Tag.union_type
+}
+
+fn isAggregateKind(kind: Kind) -> bool {
+    return kind == Kind.struct_type || kind == Kind.union_type
+}
+
+// The type under arrays, vectors, optionals and error unions: what a
+// field, an element or a payload is of.
+fn carried(types: *TypeStore, id: usize) -> usize {
+    var at = id
+    var steps: usize = 0
+    while at != 0 && steps < 32 {
+        const value = types_module.get(types, at)
+        if value.*.flags & (types_module.FLAG_LOCAL | types_module.FLAG_SHARED_PLACE) != 0 { return at }
+        if value.*.kind == Kind.array || value.*.kind == Kind.vector || value.*.kind == Kind.optional {
+            at = value.*.lhs
+        } else if value.*.kind == Kind.error_union {
+            at = value.*.rhs
+        } else {
+            return at
+        }
+        steps += 1
+    }
+    return at
+}
+
+fn addName(text: [*]u8, length: *usize, pointer: [*]const u8, name_length: usize) -> void {
+    var at: usize = 0
+    while at < name_length && at < 64 {
+        text[length.*] = pointer[at]
+        length.* += 1
+        at += 1
+    }
+}
+
+// Where the LOCAL address in `id` is, said after `length.*` bytes of
+// `text`: the address type itself (`*u64`), or the field that holds it
+// ("field `view: []u8` of `Node`"), found through the aggregates held by
+// value.
+fn describeLocal(types: *TypeStore, symbols: *SymbolStore, id: usize, text: [*]u8, length: *usize, depth: usize) -> void {
+    const leaf = carried(types, id)
+    if leaf == 0 || depth > 16 { return }
+    const value = types_module.get(types, leaf)
+    if value.*.kind == Kind.tuple && value.*.flags & types_module.FLAG_LOCAL == 0 {
+        var element: usize = 0
+        while element < types_module.get(types, leaf).*.extraLength {
+            const element_type = types_module.extraAt(types, types_module.get(types, leaf).*.extraStart + element)
+            if types_module.classOf(types, element_type) == types_module.CLASS_LOCAL {
+                describeLocal(types, symbols, element_type, text, length, depth + 1)
+                return
+            }
+            element += 1
+        }
+        return
+    }
+    if isAggregateKind(value.*.kind) && value.*.flags & types_module.FLAG_LOCAL == 0 {
+        var index: usize = 0
+        while index < types_module.get(types, leaf).*.extraLength {
+            const field = types_module.fieldAt(types, types_module.get(types, leaf).*.extraStart + index)
+            const field_type = field.*.typeId
+            if types_module.classOf(types, field_type) == types_module.CLASS_LOCAL {
+                const inner = types_module.get(types, carried(types, field_type))
+                if (isAggregateKind(inner.*.kind) || inner.*.kind == Kind.tuple) && inner.*.flags & types_module.FLAG_LOCAL == 0 {
+                    describeLocal(types, symbols, field_type, text, length, depth + 1)
+                    return
+                }
+                literal_fit.put(text, length, "field `")
+                addName(text, length, field.*.namePointer, field.*.nameLength)
+                literal_fit.put(text, length, ": ")
+                type_names.write(types, symbols, field_type, text, length, length.* + 80)
+                literal_fit.put(text, length, "` of `")
+                type_names.write(types, symbols, leaf, text, length, length.* + 60)
+                literal_fit.put(text, length, "`")
+                return
+            }
+            index += 1
+        }
+        return
+    }
+    literal_fit.put(text, length, "`")
+    type_names.write(types, symbols, leaf, text, length, length.* + 80)
+    literal_fit.put(text, length, "`")
+    if value.*.flags & types_module.FLAG_LOCAL != 0 { literal_fit.put(text, length, ", a `@local` type") }
+}
+
+// Whether `id` holds by value a struct or a union whose layout is not
+// complete yet: its class is not known.
+fn layoutPending(types: *TypeStore, id: usize, depth: usize) -> bool {
+    const leaf = carried(types, id)
+    if leaf == 0 || depth > 16 { return false }
+    const value = types_module.get(types, leaf)
+    if value.*.kind == Kind.tuple {
+        var element: usize = 0
+        while element < types_module.get(types, leaf).*.extraLength {
+            if layoutPending(types, types_module.extraAt(types, types_module.get(types, leaf).*.extraStart + element), depth + 1) { return true }
+            element += 1
+        }
+        return false
+    }
+    if !isAggregateKind(value.*.kind) { return false }
+    if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 { return true }
+    var index: usize = 0
+    while index < types_module.get(types, leaf).*.extraLength {
+        if layoutPending(types, types_module.fieldAt(types, types_module.get(types, leaf).*.extraStart + index).*.typeId, depth + 1) { return true }
+        index += 1
+    }
+    return false
+}
+
+fn sayDepth(source: []const u8, path: []const u8, start: usize, end: usize, types: *TypeStore, symbols: *SymbolStore, judged: usize, what: usize) -> void {
+    var bytes: [384]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    if what == WHAT_OWNER { literal_fit.put(text, &length, "an owner holds a LOCAL address: ") }
+    if what == WHAT_IMMUTABLE { literal_fit.put(text, &length, "an `@immutable` pointee holds a LOCAL address: ") }
+    if what == WHAT_SHARED_ADDRESS { literal_fit.put(text, &length, "a `@shared` pointee holds a LOCAL address: ") }
+    if what == WHAT_SHARED_PLACE { literal_fit.put(text, &length, "a `@shared` place holds a LOCAL address: ") }
+    describeLocal(types, symbols, judged, text, &length, 0)
+    failAt(source, path, start, end, diagnostic.Code.shared_placement, bytes[0..length])
+}
+
+// The depth check of the type a constructor made: `judged` (the pointee,
+// or a place's content) holds no LOCAL address.
+fn checkDepth(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, judged: usize, what: usize) -> void {
+    if judged == 0 || token_index == ast.NONE { return }
+    const token = lexer.tokenAt(tokens, token_index)
+    if types_module.classOf(types, judged) == types_module.CLASS_LOCAL {
+        sayDepth(source, path, token.start, token.start + token.length, types, symbols, judged, what)
+        return
+    }
+    if !layoutPending(types, judged, 0) || waiting_count >= WAITING { return }
+    var index: usize = 0
+    while index < waiting_count {
+        if waiting[index].start == token.start && waiting[index].judged == judged && waiting[index].pathLength == path.length { return }
+        index += 1
+    }
+    unsafe {
+        waiting[waiting_count] = Waiting.{
+            .sourcePointer = @ptrCast([*]const u8, source),
+            .sourceLength = source.length,
+            .pathPointer = @ptrCast([*]const u8, path),
+            .pathLength = path.length,
+            .start = token.start,
+            .end = token.start + token.length,
+            .judged = judged,
+            .what = what,
+        }
+    }
+    waiting_count += 1
+}
+
+// The depth checks that waited for a layout, judged now that every
+// declaration is typed.
+pub fn settle(types: *TypeStore, symbols: *SymbolStore) -> void {
+    var index: usize = 0
+    while index < waiting_count {
+        const entry = waiting[index]
+        if types_module.classOf(types, entry.judged) == types_module.CLASS_LOCAL {
+            sayDepth(entry.sourcePointer[0..entry.sourceLength], entry.pathPointer[0..entry.pathLength], entry.start, entry.end, types, symbols, entry.judged, entry.what)
+        }
+        index += 1
+    }
+    waiting_count = 0
+}
+
+fn constructorName(marks: usize) -> []const u8 {
+    if marks & ast.MARK_IMMUTABLE != 0 { return "`@immutable`" }
+    if marks & ast.MARK_OWNED != 0 { return "`@owned`" }
+    if marks & ast.MARK_SHARED != 0 { return "`@shared`" }
+    if marks & ast.MARK_SEALED != 0 { return "`@sealed`" }
+    return "`@local`"
+}
+
+// While the type of a field of a sealed struct or union is resolved: the
+// one place a class-qualified many-pointer is written (its home bounds
+// the index itself).
+var sealed_field: usize = 0
+
+pub fn enterSealedField() -> void { sealed_field += 1 }
+pub fn leaveSealedField() -> void { if sealed_field > 0 { sealed_field -= 1 } }
+
+// The type the class constructor or marker at `node_index` makes of
+// `child`, the type written in it (sema/declarations.mlx resolveType); 0,
+// with the reason said, when it is written on what it does not take.
+pub fn construct(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node_index: usize, child: usize) -> usize {
+    const node = ast_store.Store.get(nodes, node_index)
+    const marks = marksOf(node)
+    const at_token = node.extra
+    const value = types_module.get(types, child)
+    const address = value.*.kind == Kind.pointer || value.*.kind == Kind.many_pointer || value.*.kind == Kind.slice
+    const qualified = value.*.flags & types_module.ADDRESS_CLASS_FLAGS != 0
+    const place = value.*.flags & types_module.FLAG_SHARED_PLACE != 0
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    if marks & ast.MARK_SEALED != 0 {
+        fail(source, path, tokens, at_token, diagnostic.Code.type_mismatch, "`@sealed` is written on the declaration of a struct or a union: `@sealed(struct { ... })`")
+        return 0
+    }
+    if marks & (ast.MARK_IMMUTABLE | ast.MARK_OWNED) != 0 {
+        if !address || place {
+            literal_fit.put(text, &length, constructorName(marks))
+            literal_fit.put(text, &length, " takes a pointer, a slice or a many-pointer type, and this is `")
+            type_names.write(types, symbols, child, text, &length, 200)
+            literal_fit.put(text, &length, "`")
+            fail(source, path, tokens, at_token, diagnostic.Code.type_mismatch, bytes[0..length])
+            return 0
+        }
+        if qualified {
+            literal_fit.put(text, &length, "an address has one class, and this one is `")
+            type_names.write(types, symbols, child, text, &length, 200)
+            literal_fit.put(text, &length, "` already")
+            fail(source, path, tokens, at_token, diagnostic.Code.type_mismatch, bytes[0..length])
+            return 0
+        }
+    }
+    if marks & ast.MARK_SHARED != 0 && place {
+        fail(source, path, tokens, at_token, diagnostic.Code.type_mismatch, "a `@shared` place does not hold a `@shared` place")
+        return 0
+    }
+    const made = types_module.qualify(types, child, marks)
+    if made == 0 {
+        fail(source, path, tokens, at_token, diagnostic.Code.type_mismatch, "this class constructor does not fit the type it is written on")
+        return 0
+    }
+    const result = types_module.get(types, made)
+    if marks & ast.MARK_OWNED != 0 { checkDepth(source, path, tokens, types, symbols, at_token, types_module.get(types, child).*.lhs, WHAT_OWNER) }
+    if marks & ast.MARK_IMMUTABLE != 0 { checkDepth(source, path, tokens, types, symbols, at_token, types_module.get(types, child).*.lhs, WHAT_IMMUTABLE) }
+    if marks & ast.MARK_SHARED != 0 {
+        if result.*.flags & types_module.FLAG_SHARED_PLACE != 0 {
+            checkDepth(source, path, tokens, types, symbols, at_token, child, WHAT_SHARED_PLACE)
+        } else {
+            checkDepth(source, path, tokens, types, symbols, at_token, types_module.get(types, child).*.lhs, WHAT_SHARED_ADDRESS)
+        }
+    }
+    // A class-qualified many-pointer is indexed unchecked: only a sealed
+    // type's home, which bounds the index itself, holds one.
+    if result.*.kind == Kind.many_pointer && result.*.flags & types_module.ADDRESS_CLASS_FLAGS != 0 && sealed_field == 0 {
+        length = 0
+        literal_fit.put(text, &length, if marks & ast.MARK_SHARED != 0 { "a `" } else { "an `" })
+        type_names.write(types, symbols, made, text, &length, 160)
+        literal_fit.put(text, &length, "` is a field of a sealed type only: the index of a many-pointer is unchecked")
+        fail(source, path, tokens, at_token, diagnostic.Code.shared_placement, bytes[0..length])
+    }
+    return made
+}
+
+// A `@local` type is the type of a binding, a by-value parameter or a
+// result, never of a field, an element or a payload: `carried` is what
+// the type written at `token_index` is made of.
+pub fn notLocal(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, carried_type: usize) -> void {
+    if carried_type == 0 || types_module.get(types, carried_type).*.flags & types_module.FLAG_LOCAL == 0 { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    type_names.write(types, symbols, carried_type, text, &length, 120)
+    literal_fit.put(text, &length, "` is `@local`: it cannot be a field, an element or a payload")
+    fail(source, path, tokens, token_index, diagnostic.Code.shared_placement, bytes[0..length])
+}
+
+// What makes `id` class-qualified, for a message: "sealed",
+// "class-qualified" or, for a type that is only non-copyable,
+// "non-copyable".
+fn qualityOf(types: *TypeStore, id: usize) -> []const u8 {
+    const value = types_module.get(types, id)
+    if value.*.flags & types_module.FLAG_SEALED != 0 { return "sealed" }
+    if types_module.isClassQualified(types, id) { return "class-qualified" }
+    return "non-copyable"
+}
+
+// A field of the struct or union `aggregate_id` (its node `member`, its
+// type `field_type`), checked where the aggregate is laid out:
+//   - a `@local` type is no field;
+//   - a union overlays its members, so a class-qualified, sealed or
+//     non-copyable member would be a class cast, a forged sealed value
+//     and a second owner;
+//   - a class-qualified type is not the element of an unsealed
+//     container: a `[*]T` or `[]T` field of such a T hands out elements
+//     nobody made (the critic's K9).
+pub fn field(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, aggregate_id: usize, name: [*]const u8, name_length: usize, member: ast.Node, field_type: usize) -> void {
+    if field_type == 0 { return }
+    const aggregate = types_module.get(types, aggregate_id)
+    const type_token = if member.lhs != ast.NONE { firstToken(tokens, nodes, member.lhs) } else { member.mainToken }
+    notLocal(source, path, tokens, types, symbols, type_token, carried(types, field_type))
+    var bytes: [320]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    if aggregate.*.kind == Kind.union_type && (types_module.isClassQualified(types, field_type) || types_module.get(types, field_type).*.copyability != types_module.Copyability.copyable) {
+        literal_fit.put(text, &length, "`")
+        type_names.write(types, symbols, field_type, text, &length, 160)
+        literal_fit.put(text, &length, "` (")
+        literal_fit.put(text, &length, qualityOf(types, field_type))
+        literal_fit.put(text, &length, ") cannot be a union member: a union overlays its members")
+        fail(source, path, tokens, member.mainToken, diagnostic.Code.shared_placement, bytes[0..length])
+        return
+    }
+    const value = types_module.get(types, field_type)
+    if aggregate.*.flags & types_module.FLAG_SEALED == 0 && (value.*.kind == Kind.many_pointer || value.*.kind == Kind.slice) && value.*.flags & types_module.ADDRESS_CLASS_FLAGS == 0 && types_module.isClassQualified(types, value.*.lhs) {
+        literal_fit.put(text, &length, "a class-qualified type is not the element of an unsealed container: field `")
+        addName(text, &length, lexerPointer(source, tokens, member.mainToken), lexer.tokenAt(tokens, member.mainToken).length)
+        literal_fit.put(text, &length, ": ")
+        type_names.write(types, symbols, field_type, text, &length, length + 100)
+        literal_fit.put(text, &length, "` of `")
+        type_names.writeDeclaring(types, symbols, aggregate_id, name, name_length, text, &length, length + 60)
+        literal_fit.put(text, &length, "`")
+        fail(source, path, tokens, member.mainToken, diagnostic.Code.shared_placement, bytes[0..length])
+    }
+}
+
+fn lexerPointer(source: []const u8, tokens: Buffer, token_index: usize) -> [*]const u8 {
+    const token = lexer.tokenAt(tokens, token_index)
+    unsafe { return @ptrFromInt([*]const u8, @intFromPtr(@ptrCast([*]const u8, source)) + token.start) }
+}
+
+// A module-level binding of the type `type_id` (its name at
+// `name_token`):
+//   - a `const` lies in read-only pages, so it holds no `@shared` place;
+//   - an owner at module level would be reached by every thread: a
+//     class-qualified non-copyable type there is of class shared.
+pub fn moduleBinding(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, name_token: usize, type_id: usize, is_constant: bool) -> void {
+    if type_id == 0 || types_module.get(types, type_id).*.kind == Kind.type_type { return }
+    if is_constant && types_module.holdsSharedPlace(types, type_id) {
+        fail(source, path, tokens, name_token, diagnostic.Code.shared_placement, "a module `const` holds a `@shared` place: declare it `var` (a `const` lies in read-only pages)")
+        return
+    }
+    if types_module.holdsOwner(types, type_id) && types_module.classOf(types, type_id) != types_module.CLASS_SHARED {
+        fail(source, path, tokens, name_token, diagnostic.Code.shared_placement, "a module-level owner (put it in a `Mutex`, or keep it in a frame): every thread reaches a module-level binding")
+    }
+}
+
+// ---- Sealing (spec/00-language/threads.xml, Markers and Home) ----
+
+fn isSealed(types: *TypeStore, id: usize) -> bool {
+    if id == 0 { return false }
+    const value = types_module.get(types, id)
+    return isAggregateKind(value.*.kind) && value.*.flags & types_module.FLAG_SEALED != 0
+}
+
+// How much of `home` names its directory: `X.mlx` is the home with the
+// modules under `X/`, so the bytes before `.mlx`; 0 for a path that does
+// not end so (that module alone is the home).
+fn homeStem(home: []const u8) -> usize {
+    if home.length < 5 { return 0 }
+    const at = home.length - 4
+    if home[at] != 46 || home[at + 1] != 109 || home[at + 2] != 108 || home[at + 3] != 120 { return 0 }
+    return at
+}
+
+// Whether the module at `path` is in the home of the sealed type `id`:
+// the module that declares it, or one under the directory beside it.
+// (A type that is not sealed is at home everywhere.)
+pub fn atHome(types: *TypeStore, id: usize, path: []const u8) -> bool {
+    if !isSealed(types, id) { return true }
+    const home = types_module.homeOf(types, id)
+    if home.length == 0 { return true }
+    if home.length == path.length {
+        var same = true
+        var index: usize = 0
+        while index < home.length {
+            if home[index] != path[index] { same = false }
+            index += 1
+        }
+        if same { return true }
+    }
+    const stem = homeStem(home)
+    if stem == 0 || path.length <= stem + 1 || path[stem] != 47 { return false }
+    var index: usize = 0
+    while index < stem {
+        if home[index] != path[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The lexical rule of `unsafe` (sema/unsafe_boundary.mlx): whether the
+// token lies in the braces of an `unsafe { ... }`, block or expression.
+// Step 14 (L0) keeps the same rule on the scope while a body is typed
+// (Scope.insideUnsafe: an `unsafe` block and an `unsafe` expression, no
+// more); this one asks the tokens, so the lowering can ask it too in a
+// generic function's body, where no scope is.
+pub fn insideUnsafe(tokens: Buffer, token_index: usize) -> bool {
+    var depth: usize = 0
+    var inside = false
+    var inside_depth: usize = 0
+    var index: usize = 0
+    while index < tokens.length && index < token_index {
+        const kind = lexer.tokenAt(tokens, index).kind
+        if kind == lexer.Kind.left_brace {
+            depth += 1
+        } else if kind == lexer.Kind.right_brace {
+            if depth > 0 { depth -= 1 }
+            if inside && depth == inside_depth { inside = false }
+        } else if kind == lexer.Kind.keyword_unsafe {
+            if !inside && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == lexer.Kind.left_brace {
+                inside = true
+                inside_depth = depth
+            }
+        }
+        index += 1
+    }
+    return inside
+}
+
+// A literal of the sealed type `id`, or one of its fields read, stored,
+// taken the address of or named by `@field`, at the token: refused
+// outside the type's home.
+pub fn sealedUse(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, id: usize) -> void {
+    if atHome(types, id, path) { return }
+    var bytes: [512]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    type_names.write(types, symbols, types_module.placeContent(types, id), text, &length, 100)
+    literal_fit.put(text, &length, "` is sealed: only its home (`")
+    const home = types_module.homeOf(types, id)
+    var index: usize = 0
+    while index < home.length && length < 280 {
+        text[length] = home[index]
+        length += 1
+        index += 1
+    }
+    const stem = homeStem(home)
+    if stem != 0 {
+        literal_fit.put(text, &length, "`, `")
+        index = 0
+        while index < stem && length < 460 {
+            text[length] = home[index]
+            length += 1
+            index += 1
+        }
+        literal_fit.put(text, &length, "/")
+    }
+    literal_fit.put(text, &length, "`) writes its literals and fields")
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// The method or associated function `method` of the sealed type `owner`
+// named at the token (called, or taken as a value): one that is not `pub`
+// is used in the type's home only. `drop` is true for `x.deinit()` on a
+// whole local binding, which is allowed wherever the binding is, as the
+// automatic drop is.
+pub fn sealedMethod(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, owner: usize, method: usize, drop: bool) -> void {
+    if drop || atHome(types, owner, path) { return }
+    const symbol = symbols_module.symbolAt(symbols, method)
+    if symbol.*.flags & symbols_module.FLAG_PUBLIC != 0 || symbol.*.flags & symbols_module.FLAG_FUNCTION == 0 { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    type_names.write(types, symbols, types_module.placeContent(types, owner), text, &length, 100)
+    literal_fit.put(text, &length, ".")
+    addName(text, &length, symbol.*.namePointer, symbol.*.nameLength)
+    literal_fit.put(text, &length, "` is not `pub`: a sealed type's own methods are called only in its home")
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// What `undefined` may not stand for in a value of `id` (not through an
+// address): 1 a sealed type outside its home, 2 a class-qualified
+// address, 3 a pointer to a sealed type, 4 a pointer to a class-qualified
+// type; 0 nothing. `culprit` is the type the message names.
+fn undefinedFault(types: *TypeStore, id: usize, path: []const u8, culprit: *usize, depth: usize) -> usize {
+    if id == 0 || depth > 12 { return 0 }
+    const value = types_module.get(types, id)
+    const kind = value.*.kind
+    if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+        culprit.* = id
+        if value.*.flags & types_module.ADDRESS_CLASS_FLAGS != 0 { return 2 }
+        if value.*.lhs == 0 { return 0 }
+        culprit.* = value.*.lhs
+        if isSealed(types, value.*.lhs) { return 3 }
+        if types_module.isClassQualified(types, value.*.lhs) { return 4 }
+        return 0
+    }
+    if kind == Kind.array || kind == Kind.vector || kind == Kind.optional { return undefinedFault(types, value.*.lhs, path, culprit, depth + 1) }
+    if kind == Kind.error_union { return undefinedFault(types, value.*.rhs, path, culprit, depth + 1) }
+    if kind == Kind.tuple {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const found = undefinedFault(types, types_module.extraAt(types, value.*.extraStart + index), path, culprit, depth + 1)
+            if found != 0 { return found }
+            index += 1
+        }
+        return 0
+    }
+    if kind == Kind.struct_type || kind == Kind.union_type {
+        if value.*.flags & types_module.FLAG_SEALED != 0 && !atHome(types, id, path) {
+            culprit.* = types_module.placeContent(types, id)
+            return 1
+        }
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const found = undefinedFault(types, types_module.fieldAt(types, value.*.extraStart + index).*.typeId, path, culprit, depth + 1)
+            if found != 0 { return found }
+            index += 1
+        }
+    }
+    return 0
+}
+
+fn isUndefined(nodes: *NodeStore, node_index: usize) -> bool {
+    if node_index == ast.NONE || node_index >= nodes.*.length { return false }
+    var node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.unsafe_expression && node.lhs != ast.NONE { node = ast_store.Store.get(nodes, node.lhs) }
+    return node.tag == ast.Tag.undefined_literal
+}
+
+// The value at `node_index` goes where a `target` is wanted (an
+// initializer, the right of an assignment, an argument, a field of a
+// literal, a returned value). `undefined` is no value of a sealed type
+// outside its home (MLX-E7013), and outside `unsafe` none of a
+// class-qualified address or of a pointer to a sealed or class-qualified
+// type (MLX-E7010): a made-up owner, a made-up sealed value behind a
+// pointer.
+pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node_index: usize, found: usize, target: usize) -> void {
+    if found != 0 && node_index != ast.NONE && node_index < nodes.*.length { copiesPlace(source, path, tokens, nodes, types, node_index, found) }
+    if target == 0 || !isUndefined(nodes, node_index) { return }
+    var culprit: usize = 0
+    const fault = undefinedFault(types, target, path, &culprit, 0)
+    if fault == 0 { return }
+    var token_index = ast_store.Store.get(nodes, node_index).mainToken
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    if fault == 1 {
+        literal_fit.put(text, &length, "a sealed type has no `undefined` value outside its home: `")
+        type_names.write(types, symbols, culprit, text, &length, 200)
+        literal_fit.put(text, &length, "`")
+        fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+        return
+    }
+    if insideUnsafe(tokens, token_index + 1) { return }
+    if fault == 2 {
+        const flags = types_module.get(types, culprit).*.flags
+        if flags & types_module.FLAG_OWNED != 0 {
+            literal_fit.put(text, &length, "an `@owned`")
+        } else if flags & types_module.FLAG_IMMUTABLE != 0 {
+            literal_fit.put(text, &length, "an `@immutable`")
+        } else {
+            literal_fit.put(text, &length, "a `@shared`")
+        }
+        literal_fit.put(text, &length, " address has no `undefined` value outside `unsafe`")
+    } else {
+        literal_fit.put(text, &length, "a pointer to `")
+        type_names.write(types, symbols, culprit, text, &length, 160)
+        literal_fit.put(text, &length, if fault == 3 { "`, a sealed type, has no `undefined` value outside `unsafe`" } else { "`, a class-qualified type, has no `undefined` value outside `unsafe`" })
+    }
+    fail(source, path, tokens, token_index, diagnostic.Code.invalid_class_conversion, bytes[0..length])
+}
+
+// An element of the many-pointer `container` taken by an index or a
+// range at the token (K9): the index is unchecked, so a `[*]T` of a
+// sealed T is indexed in T's home or in `unsafe`, and one of any other
+// class-qualified T in `unsafe` only.
+pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, container: usize) -> void {
+    if container == 0 { return }
+    const value = types_module.get(types, container)
+    if value.*.kind != Kind.many_pointer || value.*.lhs == 0 { return }
+    const element = value.*.lhs
+    const sealed = isSealed(types, element)
+    if sealed && atHome(types, element, path) { return }
+    if !sealed && !types_module.isClassQualified(types, element) { return }
+    if insideUnsafe(tokens, token_index + 1) { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "a `")
+    type_names.write(types, symbols, container, text, &length, 90)
+    if sealed {
+        literal_fit.put(text, &length, "` is indexed only in the home of `")
+        type_names.write(types, symbols, element, text, &length, 180)
+        literal_fit.put(text, &length, "` or in `unsafe`: the index is unchecked")
+    } else {
+        literal_fit.put(text, &length, "` is indexed only in `unsafe`: the index is unchecked and `")
+        type_names.write(types, symbols, element, text, &length, 200)
+        literal_fit.put(text, &length, "` is class-qualified")
+    }
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// ---- `@shared` places (spec/00-language/threads.xml, SharedPlaces) ----
+
+// Whether the expression at `node_index` is written right after `&`: the
+// operand of an address-of, or the start of its operand.
+pub fn afterAmpersand(tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || first == 0 { return false }
+    if lexer.tokenAt(tokens, first - 1).kind != lexer.Kind.ampersand { return false }
+    if first == 1 { return true }
+    // (The `&` of an address, not the one between two operands: nothing
+    // that ends an expression stands before it.)
+    const before = lexer.tokenAt(tokens, first - 2).kind
+    if before == lexer.Kind.identifier || before == lexer.Kind.integer || before == lexer.Kind.float || before == lexer.Kind.string || before == lexer.Kind.byte_string || before == lexer.Kind.character { return false }
+    if before == lexer.Kind.right_parenthesis || before == lexer.Kind.right_bracket || before == lexer.Kind.right_brace || before == lexer.Kind.dot_asterisk || before == lexer.Kind.dot_question { return false }
+    if before == lexer.Kind.keyword_true || before == lexer.Kind.keyword_false || before == lexer.Kind.keyword_null || before == lexer.Kind.keyword_undefined { return false }
+    return true
+}
+
+fn isPlaceExpression(tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.field_expression || node.tag == ast.Tag.index_expression { return true }
+    return node.tag == ast.Tag.unary_expression && lexer.tokenAt(tokens, node.mainToken).kind == lexer.Kind.dot_asterisk
+}
+
+// The place at `node_index` as it is written: `stats.hits`, `pointer.*`,
+// `table[..]`.
+fn placeText(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: usize, text: [*]u8, length: *usize, limit: usize, depth: usize) -> void {
+    if node_index == ast.NONE || node_index >= nodes.*.length || depth > 24 { return }
+    const node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.index_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 4 < limit { literal_fit.put(text, length, "[..]") }
+        return
+    }
+    if node.tag == ast.Tag.unary_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 2 < limit { literal_fit.put(text, length, ".*") }
+        return
+    }
+    if node.tag == ast.Tag.field_expression {
+        placeText(source, tokens, nodes, node.lhs, text, length, limit, depth + 1)
+        if length.* + 1 < limit { literal_fit.put(text, length, ".") }
+    }
+    if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.identifier && node.tag != ast.Tag.named_type { return }
+    const token = lexer.tokenAt(tokens, node.mainToken)
+    var index: usize = 0
+    while index < token.length && length.* < limit {
+        text[length.*] = source[token.start + index]
+        length.* += 1
+        index += 1
+    }
+}
+
+// The expression at `node_index` is a `@shared` place of type `place`,
+// used as a value: read, assigned, or the base of a field or an element.
+// A place is used through its address only (`&place`, for an atomic or a
+// guard), so this is MLX-E7007 outside `unsafe`; the expression is typed
+// as what the place holds, which is what comes back.
+pub fn placeRead(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, place: usize) -> usize {
+    const content = types_module.placeContent(types, place)
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return content }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    placeText(source, tokens, nodes, node_index, text, &length, 120, 0)
+    literal_fit.put(text, &length, "` is a `@shared` place: read it with an atomic or through a guard")
+    fail(source, path, tokens, first, diagnostic.Code.unsynchronized_shared_access, bytes[0..length])
+    return content
+}
+
+// The way from a value of `id` to the first `@shared` place it holds, as
+// it would be written after the value: `.hits`, `.rows[..].count`.
+fn placeWay(types: *TypeStore, id: usize, text: [*]u8, length: *usize, limit: usize, depth: usize) -> bool {
+    if id == 0 || depth > 12 { return false }
+    const value = types_module.get(types, id)
+    if value.*.flags & types_module.FLAG_SHARED_PLACE != 0 { return true }
+    const kind = value.*.kind
+    if kind == Kind.array || kind == Kind.vector {
+        const before = length.*
+        if length.* + 4 < limit { literal_fit.put(text, length, "[..]") }
+        if placeWay(types, value.*.lhs, text, length, limit, depth + 1) { return true }
+        length.* = before
+        return false
+    }
+    if kind == Kind.optional {
+        const before = length.*
+        if length.* + 2 < limit { literal_fit.put(text, length, ".?") }
+        if placeWay(types, value.*.lhs, text, length, limit, depth + 1) { return true }
+        length.* = before
+        return false
+    }
+    if kind == Kind.struct_type || kind == Kind.union_type {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const member = types_module.fieldAt(types, value.*.extraStart + index)
+            const before = length.*
+            if length.* + 1 < limit { literal_fit.put(text, length, ".") }
+            addName(text, length, member.*.namePointer, member.*.nameLength)
+            if placeWay(types, member.*.typeId, text, length, limit, depth + 1) { return true }
+            length.* = before
+            index += 1
+        }
+    }
+    return false
+}
+
+// A value of type `found` that holds a `@shared` place, given from a
+// place (a name, a field, an element, `p.*`): that would copy the place
+// (MLX-E7007). A literal, a call's result and `@move(x)` are not copies.
+fn copiesPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize) -> void {
+    if !isPlaceExpression(tokens, nodes, node_index) || !types_module.holdsSharedPlace(types, found) { return }
+    const first = firstToken(tokens, nodes, node_index)
+    if first == ast.NONE || insideUnsafe(tokens, first + 1) { return }
+    var bytes: [384]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "copying `")
+    placeText(source, tokens, nodes, node_index, text, &length, 120, 0)
+    literal_fit.put(text, &length, "` copies `")
+    placeText(source, tokens, nodes, node_index, text, &length, 240, 0)
+    const reached = placeWay(types, found, text, &length, 340, 0)
+    literal_fit.put(text, &length, "`, a `@shared` place")
+    fail(source, path, tokens, first, diagnostic.Code.unsynchronized_shared_access, bytes[0..length])
+}
+
+// An atomic on a type that holds an `@owned` word: only `xchg` moves an
+// owner (it consumes the new one and gives the old one). `what` is 1 a
+// load, 2 a store, 3 a compare-exchange, 4 a read-modify-write that is
+// not `xchg`.
+pub fn ownedAtomic(source: []const u8, path: []const u8, tokens: Buffer, token_index: usize, what: usize) -> void {
+    var message: []const u8 = "only `xchg` moves an owner: another operation on an `@owned` word makes an address nobody owns"
+    if what == 1 { message = "an atomic load would copy an owner; use `xchg`" }
+    if what == 2 { message = "an atomic store would drop an owner without its `deinit`; use `xchg`" }
+    if what == 3 { message = "a compare-exchange would copy an owner; use `xchg`" }
+    fail(source, path, tokens, token_index, diagnostic.Code.unsynchronized_shared_access, message)
+}
+
+// ---- conversions between the classes (threads.xml, Conversions) ----
+
+// Where the class of an address stands between the value at `node_index`
+// (of type `found`) and the place it goes to (`expected`), the route is
+// said, with MLX-E7010: an `@immutable` address given where a writable one
+// is taken, a LOCAL address given where a class-qualified one is. False
+// where the class is not what stands between them.
+pub fn conversion(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, node_index: usize, found: usize, expected: usize) -> bool {
+    if found == 0 || expected == 0 { return false }
+    const from = types_module.get(types, found)
+    const to = types_module.get(types, expected)
+    if !isAddressKind(from.*.kind) || !isAddressKind(to.*.kind) { return false }
+    const from_class = from.*.flags & types_module.ADDRESS_CLASS_FLAGS
+    const to_class = to.*.flags & types_module.ADDRESS_CLASS_FLAGS
+    if from.*.flags & types_module.FLAG_SHARED_PLACE != 0 || to.*.flags & types_module.FLAG_SHARED_PLACE != 0 || from_class == to_class { return false }
+    var message: []const u8 = ""
+    if from_class == types_module.FLAG_IMMUTABLE && to_class == 0 && to.*.flags & types_module.FLAG_CONSTANT == 0 {
+        message = "an `@immutable` address does not become writable: copy what it points at"
+    } else if from_class == 0 && to_class == types_module.FLAG_IMMUTABLE {
+        message = "a LOCAL address does not become `@immutable` here: only a string literal and the address of a module-level `const` are immutable memory"
+    } else if from_class == 0 && to_class == types_module.FLAG_OWNED {
+        message = "a LOCAL address does not become `@owned` here: an owner is made by its type, from memory it allocates"
+    } else if from_class == 0 && to_class == types_module.FLAG_SHARED {
+        message = "a LOCAL address does not become `@shared` here: take the address of a `@shared` place"
+    }
+    if message.length == 0 { return false }
+    const token_index = firstToken(tokens, nodes, node_index)
+    if token_index == ast.NONE { return false }
+    fail(source, path, tokens, token_index, diagnostic.Code.invalid_class_conversion, message)
+    return true
+}
+
+fn isAddressKind(kind: Kind) -> bool {
+    return kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice
+}
+
+// A store through an `@immutable` address (MLX-E7009), at `token_index`.
+pub fn immutableStore(source: []const u8, path: []const u8, tokens: Buffer, token_index: usize) -> void {
+    fail(source, path, tokens, token_index, diagnostic.Code.write_through_immutable, "a write through an `@immutable` address: what it points at is nobody's to write")
+}
+
+// ---- atomic writes (threads.xml, SharedPlaces; MLX-W7005) ----
+
+// An atomic store, read-modify-write or compare-exchange through the
+// address `pointer_type`: it takes `*T` or `@shared(*T)`. Through an
+// `@immutable` address it is the store MLX-E7009 refuses; through a
+// `*const T` that is not shared it is the warning MLX-W7005 (an error
+// in the safe-thread regime, SMART-LANG.md 3.4 #3).
+pub fn atomicWrite(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, pointer_type: usize) -> void {
+    if pointer_type == 0 { return }
+    const pointer = types_module.get(types, pointer_type)
+    if pointer.*.kind != Kind.pointer && pointer.*.kind != Kind.many_pointer { return }
+    if pointer.*.flags & types_module.FLAG_SHARED_PLACE != 0 { return }
+    const class = pointer.*.flags & types_module.ADDRESS_CLASS_FLAGS
+    if class == types_module.FLAG_IMMUTABLE {
+        immutableStore(source, path, tokens, token_index)
+        return
+    }
+    if pointer.*.flags & types_module.FLAG_CONSTANT == 0 || class == types_module.FLAG_SHARED { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "an atomic write needs `*T` or `@shared(*T)`, this is `")
+    type_names.write(types, symbols, pointer_type, text, &length, 200)
+    literal_fit.put(text, &length, "`")
+    warn(source, path, tokens, token_index, bytes[0..length])
+}
+
+// A warning of this step, on the warning channel (diagnostic.warn: said
+// once for a place, counted in the compile's line of its warnings).
+fn warn(source: []const u8, path: []const u8, tokens: Buffer, token_index: usize, message: []const u8) -> void {
+    const token = lexer.tokenAt(tokens, token_index)
+    const said = diagnostic.warn(diagnostic.Code.atomic_write_through_const, "atomic", token.start, token.start + token.length, message, path, source)
+    if said {
+        diagnostic.warningHelp(token.start, token.start + token.length, "take the word by `*T`, or keep it in a `@shared` place and pass its `&`: this is an error once the ownership rules are", path, source)
+    }
+}
