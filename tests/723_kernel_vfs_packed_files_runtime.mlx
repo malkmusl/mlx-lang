@@ -1,0 +1,279 @@
+// The kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive
+// with a damaged packed file, on the host: what a call answers when a
+// chunk does not unpack, and what is left then. Built by
+// tests/run_std_modules.sh (kernel_memory) in a copy of the sources
+// whose Memory.KERNEL_VIRTUAL a program can map, as test 722 is.
+//
+// - what a call asks before it does anything (wants, wantsWhole,
+//   wantsTree) is AGAIN once for each chunk that is packed, the chunk
+//   unpacked on the way out of the kernel each time, then READY, or
+//   FAILED at a chunk that does not unpack;
+// - a read up to the damaged chunk gives the bytes before it, one that
+//   begins in it is io_error, one at the file's end 0;
+// - a copy (copyRange: cp, a clone) ends before it, and one that begins
+//   at it is io_error: as the 0 of a copy at the end, cp of a damaged
+//   file ended well with the file cut short;
+// - a write, and a cut behind the damaged chunk, are io_error and leave
+//   the file what it was, its good chunks read, no frame lost; a cut
+//   before the damaged chunk is made, and the rest can be written to;
+// - a file whose table is none: io_error, but for being emptied;
+// - with memory out a write is no_space and changes nothing; with memory
+//   it is made in pages of the file's own: the store's, which another
+//   reader or a program's image may hold, keep the archive's bytes.
+//   A cut costs the pages before it, not the file;
+// - rename onto another volume is cross_volume with what had the new name
+//   there left alone (it was removed first).
+// Exits 13.
+const std = @import("std")
+const layout = @import("../projects/brix/layout.mlx")
+const chunks = @import("../projects/brix/chunks.mlx")
+const archive = @import("../projects/brix/kernel/archive.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const names = @import("../projects/brix/kernel/names.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Page = memory.Page
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const ROOM: usize = 3 * 1024 * 1024
+const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
+const CHUNK: usize = chunks.CHUNK
+const SIZE: usize = 3 * CHUNK + 4097
+const FILES: usize = 6
+
+var plain: [SIZE]u8 = undefined
+var image: [ROOM]u8 = undefined
+var got: [SIZE + 4096]u8 = undefined
+var filled: usize = 0
+
+fn at(bytes: [*]u8, offset: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + offset) } }
+
+// `plain` packed as the archive's file `index`: where it begins.
+fn put(index: usize, name: []const u8) -> usize {
+    const offset = Page.up(filled)
+    const made = chunks.pack(&plain, SIZE, at(&image, offset), ROOM - offset, 6, std.heap.allocator())
+    if made == 0 { return 0 }
+    filled = offset + made
+    const place = 16 + index * RECORD
+    var k: usize = 0
+    while k < name.length {
+        image[place + k] = name[k]
+        k += 1
+    }
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, SIZE)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, made)
+    return offset
+}
+
+fn damage(offset: usize, chunk: usize) -> void {
+    const place = offset + chunks.start(at(&image, offset), SIZE, chunk) + 3000
+    image[place] = image[place] ^ 1
+}
+
+fn program(name: []const u8) -> usize {
+    const tree = vfs.fileSystem()
+    const system = tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6)
+    return tree.lookup(tree.lookup(system, "programs".pointer, 8), name.pointer, name.length)
+}
+
+// Whether the node's bytes from `offset` on are `count` of plain's from
+// there, and no more when `count` is what is asked for less.
+fn reads(node: usize, offset: usize, asked: usize, count: usize) -> bool {
+    Bytes.fill(&got, SIZE + 4096, 0xEE)
+    if vfs.fileSystem().readOrError(node, offset, &got, asked) != @bitCast(isize, count) { return false }
+    var k: usize = 0
+    while k < count {
+        if got[k] != plain[offset + k] { return false }
+        k += 1
+    }
+    return got[count] == 0xEE
+}
+
+// The calls' way with what wants says: how many times it was AGAIN, the
+// claimed chunk unpacked each time as trap.mlx does on the way out;
+// `said` what it said then. 99 when an AGAIN left nothing to unpack.
+var said: usize = 0
+const Ask = enum(u8) { range, whole, tree }
+fn asked(ask: Ask, node: usize, offset: usize, length: usize) -> usize {
+    const tree = vfs.fileSystem()
+    const store = archive.files()
+    var turns: usize = 0
+    while turns < 50 {
+        said = if ask == Ask.range { tree.wants(node, offset, length) } else if ask == Ask.whole { tree.wantsWhole(node) } else { tree.wantsTree(node) }
+        if said != vfs.Vfs.AGAIN { return turns }
+        if !store.begin(0) { return 99 }
+        store.unpackFor(0)
+        store.publishFor(0)
+        turns += 1
+    }
+    return turns
+}
+
+fn free() -> usize { return memory.allFrames().freeBytes() / Page.SIZE }
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) != @bitCast(isize, VIEW) { return 2 }
+    var state: usize = 88172645463325252
+    var k: usize = 0
+    while k < SIZE {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        plain[k] = @intCast(u8, (state >> 20) & 0x0F)
+        k += 1
+    }
+    const magic = "BRIXFS03"
+    k = 0
+    while k < 8 {
+        image[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(&image, 8, FILES)
+    filled = 16 + FILES * RECORD
+    const called = [6][]const u8{ "whole", "broken", "written", "lying", "cut", "late" }
+    var offsets: [FILES]usize = undefined
+    k = 0
+    while k < FILES {
+        offsets[k] = put(k, called[k])
+        if offsets[k] == 0 { return 3 }
+        k += 1
+    }
+    damage(offsets[1], 2)
+    damage(offsets[2], 0)
+    damage(offsets[5], 1)
+    Bytes.write32(at(&image, offsets[3]), 8, 1)
+    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(filled))
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, filled)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    const tree = vfs.fileSystem()
+    tree.init()
+    const whole = program("whole")
+    const broken = program("broken")
+    const written = program("written")
+    const lying = program("lying")
+    const cut = program("cut")
+    if whole == vfs.Vfs.NONE || broken == vfs.Vfs.NONE || written == vfs.Vfs.NONE || lying == vfs.Vfs.NONE || cut == vfs.Vfs.NONE { return 4 }
+
+    // Before a call.
+    if asked(Ask.range, whole, 2 * CHUNK - 1, 2) != 2 || said != vfs.Vfs.READY { return 14 }
+    if asked(Ask.whole, whole, 0, 0) != 2 || said != vfs.Vfs.READY || asked(Ask.whole, whole, 0, 0) != 0 { return 15 }
+    if asked(Ask.range, whole, SIZE, 9) != 0 || asked(Ask.range, whole, 0, 0) != 0 || said != vfs.Vfs.READY { return 16 }
+    if asked(Ask.whole, broken, 0, 0) != 3 || said != vfs.Vfs.FAILED || asked(Ask.range, broken, 3 * CHUNK, SIZE) != 1 || said != vfs.Vfs.READY { return 17 }
+    if archive.files().*.unpackedChunks != 7 || archive.files().*.claims != 0 { return 18 }
+
+    // Reads.
+    if !reads(whole, 0, SIZE + 1, SIZE) || !reads(whole, CHUNK - 3, 7, 7) || !reads(whole, SIZE, 10, 0) { return 20 }
+    if !reads(broken, 0, SIZE, 2 * CHUNK) || !reads(broken, 2 * CHUNK - 5, 10, 5) || !reads(broken, 3 * CHUNK, 4097, 4097) { return 21 }
+    if tree.readOrError(broken, 2 * CHUNK, &got, 1) != Status.io_error || tree.readOrError(broken, 3 * CHUNK - 1, &got, 9) != Status.io_error { return 22 }
+    if !reads(broken, SIZE, 1, 0) { return 23 }
+
+    // Copies.
+    const copy = tree.create(vfs.NodeKind.file, 0x1A4)
+    if copy == vfs.Vfs.NONE { return 24 }
+    var done: usize = 0
+    var last: isize = 0
+    while done < SIZE {
+        last = tree.copyRange(broken, done, copy, done, SIZE - done)
+        if last <= 0 { break }
+        done += @bitCast(usize, last)
+    }
+    if done != 2 * CHUNK || last != Status.io_error || !reads(copy, 0, SIZE, 2 * CHUNK) { return 25 }
+    if tree.copyRange(broken, SIZE, copy, 0, 10) != 0 { return 26 }
+    if tree.copyRange(broken, 2 * CHUNK + 1, copy, 0, 10) != Status.io_error { return 27 }
+
+    // Changes behind and in the damaged chunk.
+    const word = "more"
+    var before = free()
+    if tree.write(broken, SIZE, word.pointer, 4) != Status.io_error { return 28 }
+    if tree.truncate(broken, 2 * CHUNK + 1) != Status.io_error || tree.truncate(broken, SIZE + 1) != Status.io_error { return 29 }
+    if tree.node(broken).*.size != SIZE || tree.node(broken).*.kind != vfs.NodeKind.archive || free() != before { return 30 }
+    if !reads(broken, 0, SIZE, 2 * CHUNK) { return 31 }
+    if tree.wantsWhole(broken) != vfs.Vfs.FAILED || tree.wantsWhole(whole) != vfs.Vfs.READY { return 32 }
+    if tree.wants(broken, 0, 2 * CHUNK) != vfs.Vfs.READY || tree.wants(broken, 0, 2 * CHUNK + 1) != vfs.Vfs.FAILED { return 33 }
+    // Before it.
+    if tree.truncate(broken, CHUNK + 10) != 0 || !reads(broken, 0, SIZE, CHUNK + 10) { return 34 }
+    if tree.write(broken, 0, plain[8..12].pointer, 4) != 4 || tree.write(whole, 3 * CHUNK, plain[0..4].pointer, 4) != 4 { return 35 }
+    // (Its first bytes are its own now; the same bytes of the other's
+    // pages stay.)
+    if tree.read(broken, 0, &got, 4) != 4 || got[0] != plain[8] || got[3] != plain[11] { return 36 }
+    if !reads(whole, 0, 100, 100) { return 37 }
+
+    // The first chunk damaged: nothing but its end can be had.
+    before = free()
+    if tree.write(written, 0, word.pointer, 4) != Status.io_error || tree.truncate(written, 1) != Status.io_error { return 38 }
+    // (The file's directory and one frame of page numbers.)
+    if free() != before - 2 || !reads(written, CHUNK, 10, 10) || tree.node(written).*.size != SIZE { return 39 }
+    if tree.truncate(written, 0) != 0 || !reads(written, 0, 10, 0) || tree.write(written, 0, plain[0..4].pointer, 4) != 4 || !reads(written, 0, 10, 4) { return 40 }
+
+    // No table.
+    before = free()
+    if tree.readOrError(lying, 0, &got, 1) != Status.io_error || tree.write(lying, 0, word.pointer, 4) != Status.io_error { return 41 }
+    if tree.truncate(lying, 5) != Status.io_error || tree.wants(lying, 0, 1) != vfs.Vfs.FAILED || free() != before { return 42 }
+    if tree.truncate(lying, 0) != 0 || tree.write(lying, 0, plain[0..4].pointer, 4) != 4 || !reads(lying, 0, 10, 4) { return 43 }
+
+    // A tree that is to become a disk's: every file of it that is packed
+    // still (the two others' chunks are there, the written ones have
+    // pages of their own), the worst answer of all. (`cut` is not in it.)
+    const kept = tree.addDirectory(vfs.Vfs.ROOT, "kept", 0x1ED)
+    if kept == vfs.Vfs.NONE || tree.link(kept, "whole".pointer, 5, whole) < 0 || tree.link(kept, "written".pointer, 7, written) < 0 { return 51 }
+    if asked(Ask.tree, kept, 0, 0) != 0 || said != vfs.Vfs.READY { return 52 }
+    if tree.link(kept, "late".pointer, 4, program("late")) < 0 || tree.link(kept, "broken".pointer, 6, broken) < 0 { return 53 }
+    if asked(Ask.tree, kept, 0, 0) != 2 || said != vfs.Vfs.FAILED { return 54 }
+
+    // A directory of another volume (the first disk's; its nodes are as
+    // if read from it).
+    const system = tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6)
+    const programs = tree.lookup(system, "programs".pointer, 8)
+    tree.node(kept).*.volume = 1
+    tree.node(kept).*.loaded = true
+    const moved = names.rename(programs, "cut", kept, "written", false)
+    const there = tree.lookup(kept, "written".pointer, 7)
+    tree.node(kept).*.volume = 0
+    if moved != Status.cross_volume || there != written || program("cut") != cut { return 55 }
+
+    // Memory out.
+    var held: usize = 0
+    while free() > 20 {
+        const frame = memory.allFrames().allocateUnzeroed()
+        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
+        held = frame
+    }
+    if tree.write(cut, 5, word.pointer, 4) != Status.no_space || tree.truncate(cut, CHUNK) != Status.no_space { return 44 }
+    if tree.node(cut).*.size != SIZE || tree.node(cut).*.kind != vfs.NodeKind.archive || free() != 18 { return 45 }
+    while held != 0 {
+        const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(held)), 0)
+        memory.allFrames().free(held)
+        held = next
+    }
+    // A cut to a byte more than a chunk: two chunks, no third; the pages
+    // are shared but for the last, which is the file's own for its zeros.
+    if tree.truncate(cut, CHUNK + 1) != 0 { return 46 }
+    const store = archive.files()
+    const index = tree.node(cut).*.archiveIndex
+    if store.state(index, 1) != archive.Chunk.READY || store.state(index, 2) != archive.Chunk.MISSING || store.state(index, 3) != archive.Chunk.MISSING { return 47 }
+    if tree.truncate(cut, CHUNK + 4) != 0 || tree.read(cut, CHUNK, &got, 10) != 4 || got[0] != plain[CHUNK] || got[1] != 0 || got[3] != 0 { return 48 }
+    if tree.write(cut, 0, word.pointer, 4) != 4 { return 49 }
+    // The store's pages are the archive's bytes still.
+    k = 0
+    while k < CHUNK + Page.SIZE {
+        const page = store.page(index, k / Page.SIZE)
+        if page == 0 || Bytes.pointer(layout.Memory.virtual(page))[k % Page.SIZE] != plain[k] { return 50 }
+        k += 1
+    }
+    say("packed files: a damaged chunk is an error to every call and changes nothing; a write makes pages of its own\n")
+    return 13
+}
