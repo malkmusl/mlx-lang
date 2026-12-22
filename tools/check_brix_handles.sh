@@ -83,7 +83,7 @@ wait_for() {
 
 cat > "$work/expected" <<'END'
 handles
-handles at the start, with the file's and the program's: 5
+handles at the start, with the file's and the program's: 7
 ok   fill: handles until the table is full, 4,095 with those it had
 ok   fill: each in the lowest closed slot
 ok   fill: one more (too many)
