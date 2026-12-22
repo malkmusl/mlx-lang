@@ -5,13 +5,17 @@
 // that differ refused, so the bytes after them are never read as the
 // next response; so is a Content-Length of 63 zeros and 15 (cut to its
 // first 64 bytes, it read as 1), and a Transfer-Encoding whose
-// "chunked" comes after byte 256.
+// "chunked" comes after byte 256; a gzip body of a few KiB that
+// decodes to 8 MiB, past the session's maxBody of 1 MiB, refused as too
+// large, whole or through a sink (it was decoded without a limit), and
+// one that decodes to 1 MiB exactly still read.
 // Exits 13 when every check holds, else the number of the first check
 // that failed.
 const std = @import("std")
 const net = @import("std.net")
 const client = @import("std.http.client")
 const message = @import("std.http.message")
+const flate = @import("std.flate")
 const process = std.linux.process
 
 fn same(a: []const u8, b: []const u8) -> bool {
@@ -24,7 +28,7 @@ fn same(a: []const u8, b: []const u8) -> bool {
     return true
 }
 
-fn serve(listener: isize) -> u8 {
+fn serve(listener: isize, allocator: std.allocator.Allocator) -> u8 {
     var buffer: [8192]u8 = undefined
     const into: [*]u8 = &buffer
     while true {
@@ -89,6 +93,33 @@ fn serve(listener: isize) -> u8 {
                 }
                 _ = net.send(fd, "chunked\r\n\r\n1\r\nX\r\n0\r\n\r\n")
                 break
+            } else if same(target, "/bomb") || same(target, "/fits") {
+                // Zeros, gzipped: 8 MiB (or 1 MiB) in a few KiB.
+                const size: usize = if same(target, "/bomb") { 8 * 1024 * 1024 } else { 1024 * 1024 }
+                const plain = allocator.alloc(size, 16).?
+                var k: usize = 0
+                while k < size {
+                    plain[k] = 0
+                    k += 1
+                }
+                const room: usize = 256 * 1024
+                const squeezed = allocator.alloc(room, 16).?
+                const n = flate.compress(plain, size, squeezed, room, 9, flate.Format.gzip, allocator)
+                allocator.free(plain, size, 16)
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ")
+                var digits: [20]u8 = undefined
+                var count: usize = 0
+                var v = n
+                while true {
+                    digits[19 - count] = @intCast(u8, 48 + v % 10)
+                    count += 1
+                    v = v / 10
+                    if v == 0 { break }
+                }
+                _ = net.send(fd, digits[20 - count..20])
+                _ = net.send(fd, "\r\n\r\n")
+                _ = net.send(fd, squeezed[0..n])
+                allocator.free(squeezed, room, 16)
             } else if same(target, "/quit") {
                 _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 net.close(fd)
@@ -127,6 +158,12 @@ fn inStep(session: *client.Session, base: []const u8) -> bool {
     return ok
 }
 
+fn counted(context: usize, data: []const u8) -> bool {
+    const pieces: *usize = unsafe { @ptrFromInt(*usize, context) }
+    if data.length > 0 { pieces.* += 1 }
+    return true
+}
+
 pub fn main() -> u8 {
     const allocator: std.allocator.Allocator = std.page_allocator.init()
     const loop = net.ipv4(127, 0, 0, 1, 0)
@@ -137,7 +174,7 @@ pub fn main() -> u8 {
     const pid = process.fork()
     if pid < 0 { return 3 }
     if pid == 0 {
-        const status = serve(listener)
+        const status = serve(listener, allocator)
         std.linux.exitGroup(@intCast(usize, status))
     }
     net.close(listener)
@@ -205,6 +242,33 @@ pub fn main() -> u8 {
     if result == client.Error.none { client.freeResponse(&session, &response) }
     if result != client.Error.malformed && failed == 0 { failed = 16 }
     if !inStep(&session, baseUrl) && failed == 0 { failed = 17 }
+    // 18: 8 MiB decoded from a few KiB, past maxBody (1 MiB): too large
+    // (it was decoded whole, without a limit).
+    result = client.get(&session, urlOf(baseUrl, "/bomb", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.tooLarge && failed == 0 { failed = 18 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 19 }
+    // 20: 1 MiB decoded, maxBody exactly: read.
+    result = client.get(&session, urlOf(baseUrl, "/fits", &text), &response)
+    if result != client.Error.none {
+        if failed == 0 { failed = 20 }
+    } else {
+        if response.body.length != 1024 * 1024 && failed == 0 { failed = 20 }
+        client.freeResponse(&session, &response)
+    }
+    // 21: the same through a sink (readBody): too large, and nothing
+    // given to the sink.
+    var left: client.Body = undefined
+    const req = client.Request.{ .method = "GET", .url = urlOf(baseUrl, "/bomb", &text), .headers = "", .body = "", .hasBody = false }
+    if client.requestHead(&session, &req, &response, &left) != client.Error.none {
+        if failed == 0 { failed = 21 }
+    } else {
+        var pieces: usize = 0
+        const streamed = client.readBody(&left, client.BodySink.{ .context = @intFromPtr(&pieces), .write = counted })
+        client.freeResponse(&session, &response)
+        if (streamed != client.Error.tooLarge || pieces != 0) && failed == 0 { failed = 21 }
+    }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 22 }
 
     _ = client.get(&session, urlOf(baseUrl, "/quit", &text), &response)
     client.deinit(&session)
