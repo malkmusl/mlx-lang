@@ -1,0 +1,997 @@
+// privd: the service behind priv (main.mlx), the one process that is the
+// system's user and starts a command for somebody else. No program is
+// set-uid: priv asks this service over its listener node (wire.mlx), and
+// the service
+//
+// - learns who asks from the kernel (channel_peer: the process, its user
+//   and its group), never from what the message says;
+// - reads the rules (/system/settings/privileges, rules.mlx) for what is
+//   asked, again for every request;
+// - has the caller's own password asked, by priv on the caller's
+//   terminal, and checks it with the login's code against
+//   /system/settings/shadow;
+// - starts the command (command.mlx) with the caller's input, output,
+//   errors, terminal and working directory, in the caller's own group (the
+//   job its shell made), so the terminal's keys, `fg` and `bg` work as
+//   for any command, and in a new environment;
+// - tells priv what becomes of it, and passes on to it what others send
+//   priv.
+//
+// One loop serves everyone and never waits for one of them: a wrong
+// password costs its user time (PENALTY, for all their requests
+// together), nobody else.
+//
+// Every use and every refusal is a line in the kernel's log (system_note)
+// and in the service's own (/temporary/logs/priv.log): who, which
+// program, as whom, and whether it was allowed. Never the arguments: they
+// may hold secrets.
+const std = @import("std")
+const spawn = @import("std.spawn")
+const passwd = @import("std.passwd")
+const sha2 = @import("std.sha2")
+const wire = @import("./wire.mlx")
+const rules = @import("./rules.mlx")
+const command = @import("./command.mlx")
+const authentication = @import("../../desktop/login/authentication.mlx")
+const brix = std.os.brix
+
+const USERS: []const u8 = "/system/settings/users"
+const GROUPS: []const u8 = "/system/settings/groups"
+const SHADOW: []const u8 = "/system/settings/shadow"
+
+const SECOND: usize = 1000000000
+// How long a request may take to arrive, and a password to be typed.
+const PATIENCE: usize = 5 * SECOND
+const TYPING: usize = 180 * SECOND
+// What a wrong password costs, and how many may be tried.
+const PENALTY: usize = 2 * SECOND
+const TRIES: usize = 3
+// How long a right one holds on the terminal it was typed at.
+const TICKET: usize = 300 * SECOND
+// How long a command whose priv is gone has to end after its hangup.
+const FAREWELL: usize = 3 * SECOND
+
+const CONNECTIONS: usize = 16
+// The most of them one user has (root apart).
+const PER_USER: usize = 8
+const SETTINGS_MOST: usize = 65536
+
+// What a connection waits for: the request's messages, a password, its
+// user's penalty to pass (with the password held till then), the end of a
+// wrong password's time, the command's end; or its command to end after
+// priv is gone.
+const State = struct {
+    const FREE: u32 = 0
+    const ASKED: u32 = 1
+    const TYPED: u32 = 2
+    const HELD: u32 = 3
+    const WRONG: u32 = 4
+    const RUNNING: u32 = 5
+    const LEFT: u32 = 6
+}
+
+const Connection = struct {
+    state: u32
+    channel: u32
+    // Who asks, as the kernel says.
+    user: u32
+    group: u32
+    flags: u8
+    // The caller's handles.
+    input: u32
+    output: u32
+    errors: u32
+    session: u32
+    directory: u32
+    job: u32
+    // The request's text: the language's strings, then the arguments.
+    text: usize
+    textLength: usize
+    textGot: usize
+    languages: usize
+    arguments: usize
+    placed: bool
+    // Monotonic nanoseconds; 0 for none.
+    deadline: usize
+    tries: usize
+    // The terminal's modes before a password was asked, -1 for none.
+    modes: isize
+    // The command's process, 0 before it runs.
+    child: u32
+    name: [wire.NAME_MOST]u8
+    nameLength: usize
+    account: [wire.NAME_MOST]u8
+    accountLength: usize
+    accountUser: u32
+    accountGroup: u32
+    program: [1024]u8
+    programLength: usize
+    password: [wire.PASSWORD_MOST]u8
+    passwordLength: usize
+}
+
+// A right password's time: whose, and on which terminal (its number in
+// the kernel, which no other terminal of the boot has).
+const Ticket = struct {
+    user: u32
+    terminal: usize
+    until: usize
+}
+
+// What a user has run up: until when their next password waits, and the
+// refusals noted in the minute that began at `since`.
+const Account = struct {
+    user: u32
+    used: bool
+    until: usize
+    since: usize
+    refusals: usize
+}
+const TICKETS: usize = 32
+const ACCOUNTS: usize = 16
+// The refusals of one user a minute that get a line each.
+const REFUSALS_NOTED: usize = 8
+const MINUTE: usize = 60 * SECOND
+
+var connections: [CONNECTIONS]Connection = undefined // (per run)
+var tickets: [TICKETS]Ticket = undefined // (per run)
+var accounts: [ACCOUNTS]Account = undefined // (per run)
+var usersText: [SETTINGS_MOST]u8 = undefined // (per run)
+var groupsText: [SETTINGS_MOST]u8 = undefined // (per run)
+var rulesText: [SETTINGS_MOST]u8 = undefined // (per run)
+var message: [wire.MESSAGE]u8 = undefined // (per run)
+// The rules' file whose damaged lines were noted (when it was changed).
+var rulesSeen: u64 = 0 // (per run)
+// The service's own program, to start its children from.
+var ownProgram: u32 = 0 // (per run)
+
+fn at(index: usize) -> *Connection { return unsafe { @ptrFromInt(*Connection, @intFromPtr(&connections) + index * @sizeOf(Connection)) } }
+
+fn nameOf(c: *const Connection) -> []const u8 { return wire.pointer(@intFromPtr(&c.*.name))[0..c.*.nameLength] }
+
+fn accountOf(c: *const Connection) -> []const u8 { return wire.pointer(@intFromPtr(&c.*.account))[0..c.*.accountLength] }
+
+fn programOf(c: *const Connection) -> []const u8 { return wire.pointer(@intFromPtr(&c.*.program))[0..c.*.programLength] }
+
+fn wipePassword(c: *Connection) -> void {
+    sha2.wipe(wire.pointer(@intFromPtr(&c.*.password)), wire.PASSWORD_MOST)
+    c.*.passwordLength = 0
+}
+
+// A line of the log: the kernel's and the service's own output.
+fn note(text: []const u8) -> void {
+    _ = brix.note(text)
+    _ = std.io.writeLine(std.io.stdout(), text)
+}
+
+// `text` after `length` of a line, what is no printable ASCII as "?", cut
+// so that the line stays one the kernel takes.
+fn appendShown(line: [*]u8, length: usize, text: []const u8) -> usize {
+    var end = length
+    for byte in text {
+        if end + 60 >= brix.NOTE_BYTES { return std.text.append(line, end, brix.NOTE_BYTES, "...") }
+        line[end] = if byte < 32 || byte > 126 { 63 } else { byte }
+        end += 1
+    }
+    return end
+}
+
+// "priv: NAME (UID) runs PROGRAM as ACCOUNT: OUTCOME".
+fn noteUse(c: *const Connection, outcome: []const u8) -> void {
+    var bytes: [brix.NOTE_BYTES]u8 = undefined
+    const line: [*]u8 = &bytes
+    var length = std.text.append(line, 0, brix.NOTE_BYTES, "priv: ")
+    length = appendShown(line, length, if c.*.nameLength > 0 { nameOf(c) } else { "?" })
+    length = std.text.append(line, length, brix.NOTE_BYTES, " (")
+    length = std.text.appendUnsigned(line, length, brix.NOTE_BYTES, @intCast(usize, c.*.user))
+    length = std.text.append(line, length, brix.NOTE_BYTES, ") ")
+    if c.*.programLength > 0 {
+        length = std.text.append(line, length, brix.NOTE_BYTES, "runs ")
+        length = appendShown(line, length, programOf(c))
+        length = std.text.append(line, length, brix.NOTE_BYTES, " as ")
+        length = appendShown(line, length, accountOf(c))
+    } else {
+        length = std.text.append(line, length, brix.NOTE_BYTES, "asks")
+    }
+    length = std.text.append(line, length, brix.NOTE_BYTES, ": ")
+    length = std.text.append(line, length, brix.NOTE_BYTES, outcome)
+    note(line[0..length])
+}
+
+// The record of `user`, made when there is none (in the place of the one
+// that holds the least, when every one is taken).
+fn accountFor(user: u32) -> *Account {
+    var free: usize = 0
+    var k: usize = 0
+    while k < ACCOUNTS {
+        const a = unsafe { @ptrFromInt(*Account, @intFromPtr(&accounts) + k * @sizeOf(Account)) }
+        if a.*.used && a.*.user == user { return a }
+        if accounts[free].used && (!a.*.used || a.*.until < accounts[free].until) { free = k }
+        k += 1
+    }
+    const made = unsafe { @ptrFromInt(*Account, @intFromPtr(&accounts) + free * @sizeOf(Account)) }
+    made.* = Account.{ .user = user, .used = true, .until = 0, .since = 0, .refusals = 0 }
+    return made
+}
+
+// A refusal's line, but for a user who had REFUSALS_NOTED of them within
+// the minute: the last one says that the others are not noted (the log
+// holds so much a boot, and must not be filled so that it misses the
+// rest).
+fn noteRefusal(c: *const Connection, why: []const u8) -> void {
+    const a = accountFor(c.*.user)
+    const time = wire.now()
+    if a.*.since == 0 || time - a.*.since >= MINUTE {
+        a.*.since = time
+        a.*.refusals = 0
+    }
+    a.*.refusals += 1
+    if a.*.refusals > REFUSALS_NOTED { return }
+    var bytes: [128]u8 = undefined
+    const text: [*]u8 = &bytes
+    var length = std.text.append(text, 0, 128, "refused, ")
+    length = std.text.append(text, length, 128, why)
+    if a.*.refusals == REFUSALS_NOTED { length = std.text.append(text, length, 128, "; more of this minute are not noted") }
+    noteUse(c, text[0..length])
+}
+
+// A settings file's text into `into`: false unless it could be read whole
+// and is a file of the system's user that nobody else may write.
+fn settings(path: []const u8, into: [*]u8, text: *[]const u8, changed: *u64) -> bool {
+    const opened = brix.open(0, path, brix.Open.READ, 0)
+    if opened < 0 { return false }
+    var handle = @intCast(u32, opened)
+    var info: brix.NodeInfo = undefined
+    var length: usize = 0
+    var whole = false
+    if brix.nodeInfo(handle, &info) >= 0 && info.kind == brix.NodeKind.FILE && info.owners & 0xFFFF == 0 && info.mode & 18 == 0 && info.size < SETTINGS_MOST {
+        while length < SETTINGS_MOST {
+            const got = brix.read(handle, into[length..SETTINGS_MOST], length)
+            if got <= 0 {
+                whole = got == 0
+                break
+            }
+            length += @bitCast(usize, got)
+        }
+        changed.* = info.modified
+    }
+    wire.closeHandle(&handle)
+    text.* = into[0..length]
+    return whole
+}
+
+// The rules' text; a damaged line is noted once for each change of the
+// file.
+fn readRules(text: *[]const u8) -> bool {
+    var changed: u64 = 0
+    if !settings(rules.PATH, &rulesText, text, &changed) { return false }
+    if changed + 1 == rulesSeen { return true }
+    rulesSeen = changed + 1
+    var from: usize = 1
+    var said: usize = 0
+    while said < 8 {
+        var why: []const u8 = ""
+        const line_number = rules.damaged(text.*, from, &why)
+        if line_number == 0 { break }
+        var bytes: [256]u8 = undefined
+        const line: [*]u8 = &bytes
+        var length = std.text.append(line, 0, 256, "priv: ")
+        length = std.text.append(line, length, 256, rules.PATH)
+        length = std.text.append(line, length, 256, ", line ")
+        length = std.text.appendUnsigned(line, length, 256, line_number)
+        length = std.text.append(line, length, 256, ": ")
+        length = std.text.append(line, length, 256, why)
+        length = std.text.append(line, length, 256, "; the line permits nothing")
+        note(line[0..length])
+        from = line_number + 1
+        said += 1
+    }
+    return true
+}
+
+// The connection over: its handles closed, its memory given back, its
+// place free.
+fn drop(c: *Connection) -> void {
+    wipePassword(c)
+    wire.closeHandle(&c.*.channel)
+    wire.closeHandle(&c.*.input)
+    wire.closeHandle(&c.*.output)
+    wire.closeHandle(&c.*.errors)
+    wire.closeHandle(&c.*.session)
+    wire.closeHandle(&c.*.directory)
+    wire.closeHandle(&c.*.job)
+    wire.closeHandle(&c.*.child)
+    if c.*.text != 0 {
+        sha2.wipe(wire.pointer(c.*.text), c.*.textLength)
+        _ = brix.unmap(c.*.text, wire.TEXT_MOST)
+    }
+    c.*.text = 0
+    c.*.state = State.FREE
+}
+
+// Sends priv a message; false when it is gone or takes nothing any more.
+fn tell(c: *const Connection, bytes: []const u8) -> bool {
+    var none: [1]u32 = [1]u32{ 0 }
+    return brix.send(c.*.channel, bytes, none[0..0]) >= 0
+}
+
+// `kind` (REFUSED or FAILED), an exit status and why.
+fn tellWhy(channel: u32, kind: u8, status: u8, why: []const u8) -> void {
+    var none: [1]u32 = [1]u32{ 0 }
+    var bytes: [256]u8 = undefined
+    const into: [*]u8 = &bytes
+    into[0] = kind
+    into[1] = status
+    const length = std.text.append(into, 2, 256, why)
+    _ = brix.send(channel, into[0..length], none[0..0])
+}
+
+// No: `why` to priv; noted.
+fn refuse(c: *Connection, why: []const u8) -> void {
+    noteRefusal(c, why)
+    tellWhy(c.*.channel, wire.Say.REFUSED, 1, why)
+    drop(c)
+}
+
+fn fail(c: *Connection, status: u8, why: []const u8) -> void {
+    tellWhy(c.*.channel, wire.Say.FAILED, status, why)
+    drop(c)
+}
+
+// The number of the caller's terminal, when a right password may hold on
+// it: a window's, a pair no path leads to, so whoever has a handle to it
+// was given it by who runs there. 0 for the serial line, which every
+// program can open by its name: a password typed there holds for the one
+// command.
+fn terminalOf(c: *const Connection) -> usize {
+    if c.*.session == 0 { return 0 }
+    var info: brix.NodeInfo = undefined
+    if brix.nodeInfo(c.*.session, &info) < 0 { return 0 }
+    return @intCast(usize, info.number)
+}
+
+fn hasTicket(c: *const Connection) -> bool {
+    const terminal = terminalOf(c)
+    if terminal == 0 { return false }
+    const time = wire.now()
+    var k: usize = 0
+    while k < TICKETS {
+        if tickets[k].until > time && tickets[k].terminal == terminal && tickets[k].user == c.*.user { return true }
+        k += 1
+    }
+    return false
+}
+
+fn giveTicket(c: *const Connection) -> void {
+    const terminal = terminalOf(c)
+    if terminal == 0 { return }
+    var place: usize = 0
+    var k: usize = 0
+    while k < TICKETS {
+        if tickets[k].terminal == terminal && tickets[k].user == c.*.user {
+            place = k
+            break
+        }
+        if tickets[k].until < tickets[place].until { place = k }
+        k += 1
+    }
+    tickets[place] = Ticket.{ .user = c.*.user, .terminal = terminal, .until = wire.now() + TICKET }
+}
+
+// `priv -k`: the user's, on every terminal.
+fn forget(user: u32) -> void {
+    var k: usize = 0
+    while k < TICKETS {
+        if tickets[k].user == user { tickets[k].until = 0 }
+        k += 1
+    }
+}
+
+// The string of the request's text at `offset`, which moves behind it.
+fn stringAt(c: *const Connection, offset: *usize) -> []const u8 {
+    const text = wire.pointer(c.*.text)
+    const start = offset.*
+    var end = start
+    while end < c.*.textLength && text[end] != 0 { end += 1 }
+    offset.* = end + 1
+    return text[start..end]
+}
+
+// The first argument of the request's text ("" without one).
+fn firstArgument(c: *const Connection) -> []const u8 {
+    if c.*.arguments == 0 { return "" }
+    var offset: usize = 0
+    var k: usize = 0
+    while k < c.*.languages {
+        _ = stringAt(c, &offset)
+        k += 1
+    }
+    return stringAt(c, &offset)
+}
+
+fn isFile(path: []const u8) -> bool {
+    var info: brix.NodeInfo = undefined
+    return brix.nodeInfoAt(0, path, &info, 0) >= 0 && info.kind == brix.NodeKind.FILE
+}
+
+// The full path of the program the request names, into the connection: a
+// name's in the system's directories of programs; a path from the
+// caller's working directory. False when a name is nowhere there, or it
+// is too long.
+fn findProgram(c: *Connection, name: []const u8) -> bool {
+    const into = wire.pointer(@intFromPtr(&c.*.program))
+    const most: usize = 1000
+    c.*.programLength = 0
+    if name.length == 0 || name.length >= most { return false }
+    var slash = false
+    for byte in name { if byte == 47 { slash = true } }
+    var length: usize = 0
+    if slash {
+        if name[0] != 47 {
+            const got = brix.pathOf(c.*.directory, into[0..most])
+            if got <= 0 { return false }
+            length = @bitCast(usize, got)
+            while length > 0 && (into[length - 1] == 0 || into[length - 1] == 47) { length -= 1 }
+            if length + name.length + 1 >= most { return false }
+            into[length] = 47
+            length += 1
+        }
+        c.*.programLength = std.text.append(into, length, most, name)
+        return true
+    }
+    var start: usize = 0
+    const path = spawn.DEFAULT_PATH
+    while start <= path.length {
+        var end = start
+        while end < path.length && path[end] != 58 { end += 1 }
+        if end > start && end - start + name.length + 1 < most {
+            length = std.text.append(into, 0, most, path[start..end])
+            into[length] = 47
+            length = std.text.append(into, length + 1, most, name)
+            if isFile(into[0..length]) {
+                c.*.programLength = length
+                return true
+            }
+        }
+        start = end + 1
+    }
+    return false
+}
+
+// The whole request is there: may it, and does it take a password?
+fn decide(c: *Connection) -> void {
+    if c.*.flags & wire.Flag.FORGET != 0 { forget(c.*.user) }
+    if c.*.flags & wire.Flag.NOTHING != 0 {
+        var done: [1]u8 = [1]u8{ wire.Say.DONE }
+        _ = tell(c, done[0..1])
+        drop(c)
+        return
+    }
+    var ignored: u64 = 0
+    var users: []const u8 = ""
+    var groups: []const u8 = ""
+    if !settings(USERS, &usersText, &users, &ignored) || !settings(GROUPS, &groupsText, &groups, &ignored) {
+        refuse(c, "the system's accounts cannot be read")
+        return
+    }
+    var caller: passwd.User = undefined
+    if !passwd.findUserById(users, c.*.user, &caller) || !rules.isName(caller.name) {
+        refuse(c, "no account has the caller's number")
+        return
+    }
+    c.*.nameLength = std.text.append(wire.pointer(@intFromPtr(&c.*.name)), 0, wire.NAME_MOST, caller.name)
+    var account: passwd.User = undefined
+    const found = if c.*.accountLength == 0 { passwd.findUserById(users, 0, &account) } else { passwd.findUserNamed(users, accountOf(c), &account) }
+    if !found || !rules.isName(account.name) {
+        refuse(c, "there is no such account")
+        return
+    }
+    c.*.accountLength = std.text.append(wire.pointer(@intFromPtr(&c.*.account)), 0, wire.NAME_MOST, account.name)
+    c.*.accountUser = account.id
+    c.*.accountGroup = account.group
+    const wanted = if c.*.arguments == 0 { account.shell } else { firstArgument(c) }
+    if !findProgram(c, wanted) {
+        // (Nothing of the caller's is told here: only the system's own
+        // directories of programs were looked in, which everyone reads.)
+        fail(c, 127, "there is no such program")
+        return
+    }
+    var text: []const u8 = ""
+    var answer = rules.Answer.{ .permitted = c.*.user == 0, .password = false }
+    if c.*.user != 0 {
+        if !readRules(&text) {
+            refuse(c, "the rules cannot be read or are not the system's alone to write")
+            return
+        }
+        const question = rules.Question.{ .user = nameOf(c), .primary = caller.group, .group = c.*.group, .groups = groups, .account = accountOf(c), .program = programOf(c) }
+        answer = rules.decide(text, &question)
+    }
+    if !answer.permitted {
+        refuse(c, "no rule permits it")
+        return
+    }
+    if !answer.password {
+        start(c, if c.*.user == 0 { "allowed (root)" } else { "allowed (no password needed)" })
+        return
+    }
+    if hasTicket(c) {
+        start(c, "allowed (password given before)")
+        return
+    }
+    if c.*.flags & wire.Flag.NEVER_ASK != 0 {
+        refuse(c, "a password is needed")
+        return
+    }
+    if c.*.session == 0 {
+        refuse(c, "a password is needed and there is no terminal to ask for it at")
+        return
+    }
+    c.*.modes = brix.sessionMode(c.*.session, 0, 0)
+    askPassword(c)
+}
+
+fn askPassword(c: *Connection) -> void {
+    var bytes: [80]u8 = undefined
+    const into: [*]u8 = &bytes
+    into[0] = wire.Say.PASSWORD
+    into[1] = if c.*.tries > 0 { 1 } else { 0 }
+    const length = std.text.append(into, 2, 80, nameOf(c))
+    c.*.state = State.TYPED
+    c.*.deadline = wire.now() + TYPING
+    if !tell(c, into[0..length]) { left(c) }
+}
+
+// A password came, and its user has no penalty to wait for.
+fn check(c: *Connection) -> void {
+    const a = accountFor(c.*.user)
+    if a.*.until > wire.now() {
+        c.*.state = State.HELD
+        c.*.deadline = a.*.until
+        return
+    }
+    const typed = wire.pointer(@intFromPtr(&c.*.password))
+    const right = authentication.check(SHADOW, nameOf(c), typed[0..c.*.passwordLength])
+    wipePassword(c)
+    if right {
+        giveTicket(c)
+        start(c, "allowed (password)")
+        return
+    }
+    c.*.tries += 1
+    accountFor(c.*.user).*.until = wire.now() + PENALTY
+    c.*.state = State.WRONG
+    c.*.deadline = wire.now() + PENALTY
+}
+
+// "NAME=VALUE" at `length` of `into`, NUL-terminated, its address in
+// `entries`.
+fn variable(into: [*]u8, length: *usize, most: usize, entries: *[command.VARIABLES]usize, count: *usize, name: []const u8, value: []const u8) -> void {
+    if length.* + name.length + value.length + 2 > most || count.* + 1 >= command.VARIABLES { return }
+    entries.*[count.*] = @intFromPtr(into) + length.*
+    count.* += 1
+    length.* = std.text.append(into, length.*, most, name)
+    into[length.*] = 61
+    length.* = std.text.append(into, length.* + 1, most, value)
+    into[length.*] = 0
+    length.* += 1
+}
+
+// Starts the command, permitted now: a process of this program's own
+// (command.mlx) with exactly the caller's handles, which joins the
+// caller's group, becomes the account and gives way to the program.
+fn start(c: *Connection, how: []const u8) -> void {
+    noteUse(c, how)
+    var users: []const u8 = ""
+    var ignored: u64 = 0
+    var account: passwd.User = undefined
+    if !settings(USERS, &usersText, &users, &ignored) || !passwd.findUserNamed(users, accountOf(c), &account) || account.id != c.*.accountUser {
+        fail(c, 126, "the account is gone")
+        return
+    }
+    // The environment: made new, the terminal's name and the language
+    // alone kept (command.isKept looked at them as they came).
+    var room: [4096]u8 = undefined
+    const bytes: [*]u8 = &room
+    var length: usize = 0
+    var environment: [command.VARIABLES]usize = undefined
+    var variables: usize = 0
+    variable(bytes, &length, 4096, &environment, &variables, "PATH", spawn.DEFAULT_PATH)
+    variable(bytes, &length, 4096, &environment, &variables, "HOME", account.home)
+    variable(bytes, &length, 4096, &environment, &variables, "USER", account.name)
+    variable(bytes, &length, 4096, &environment, &variables, "SHELL", account.shell)
+    var offset: usize = 0
+    var k: usize = 0
+    while k < c.*.languages {
+        const entry = stringAt(c, &offset)
+        if command.isKept(entry) && variables + 1 < command.VARIABLES {
+            environment[variables] = @intFromPtr(entry.pointer)
+            variables += 1
+        }
+        k += 1
+    }
+    environment[variables] = 0
+    // privd run USER GROUP PROGRAM ARGUMENT...
+    var numbers: [64]u8 = undefined
+    const digits: [*]u8 = &numbers
+    var used = std.text.appendUnsigned(digits, 0, 32, @intCast(usize, c.*.accountUser))
+    digits[used] = 0
+    used = std.text.appendUnsigned(digits, 32, 64, @intCast(usize, c.*.accountGroup))
+    digits[used] = 0
+    wire.pointer(@intFromPtr(&c.*.program))[c.*.programLength] = 0
+    var arguments: [wire.ARGUMENTS_MOST + 8]usize = undefined
+    arguments[0] = @intFromPtr("privd".pointer)
+    arguments[1] = @intFromPtr(command.RUN.pointer)
+    arguments[2] = @intFromPtr(digits)
+    arguments[3] = @intFromPtr(digits) + 32
+    arguments[4] = @intFromPtr(&c.*.program)
+    var count: usize = 5
+    if c.*.arguments == 0 {
+        // (A shell's own name is its file's.)
+        var leaf = c.*.programLength
+        while leaf > 0 && programOf(c)[leaf - 1] != 47 { leaf -= 1 }
+        arguments[count] = @intFromPtr(&c.*.program) + leaf
+        count += 1
+    }
+    k = 0
+    while k < c.*.arguments {
+        arguments[count] = @intFromPtr(stringAt(c, &offset).pointer)
+        count += 1
+        k += 1
+    }
+    arguments[count] = 0
+    var handles: [5]u32 = [5]u32{ c.*.input, c.*.output, c.*.errors, c.*.job, c.*.session }
+    var roles: [5]brix.RoleRecord = undefined
+    roles[0] = brix.RoleRecord.{ .role = brix.Role.INPUT, .handle = c.*.input }
+    roles[1] = brix.RoleRecord.{ .role = brix.Role.OUTPUT, .handle = c.*.output }
+    roles[2] = brix.RoleRecord.{ .role = brix.Role.ERRORS, .handle = c.*.errors }
+    roles[3] = brix.RoleRecord.{ .role = command.JOB, .handle = c.*.job }
+    roles[4] = brix.RoleRecord.{ .role = brix.Role.SESSION, .handle = c.*.session }
+    const given: usize = if c.*.session != 0 { 5 } else { 4 }
+    const begin = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = @intFromPtr(&roles), .count = given }
+    const launched = brix.launch(ownProgram, &begin, handles[0..given], 0, c.*.directory)
+    if launched <= 0 {
+        fail(c, 126, "the system could not start it")
+        return
+    }
+    c.*.child = @intCast(u32, launched)
+    // (The child joins the group itself before it is the program. Here
+    // too: from now on the terminal's keys reach it.)
+    const joined = brix.joinGroup(c.*.child, c.*.job)
+    if joined > 0 { _ = brix.close(@intCast(u32, joined)) }
+    wire.closeHandle(&c.*.input)
+    wire.closeHandle(&c.*.output)
+    wire.closeHandle(&c.*.errors)
+    wire.closeHandle(&c.*.directory)
+    sha2.wipe(wire.pointer(c.*.text), c.*.textLength)
+    _ = brix.unmap(c.*.text, wire.TEXT_MOST)
+    c.*.text = 0
+    c.*.state = State.RUNNING
+    c.*.deadline = 0
+    var started: [1]u8 = [1]u8{ wire.Say.STARTED }
+    if !tell(c, started[0..1]) { left(c) }
+}
+
+// Something became of the command.
+fn changed(c: *Connection) -> void {
+    var change: brix.Change = undefined
+    const result = brix.change(c.*.child, &change)
+    if result == -brix.Status.would_block { return }
+    if result < 0 {
+        drop(c)
+        return
+    }
+    var bytes: [10]u8 = undefined
+    const into: [*]u8 = &bytes
+    if change.what == brix.Change.STOPPED {
+        into[0] = wire.Say.STOPPED
+        into[1] = @intCast(u8, change.value & 255)
+        wire.put32(into, 2, @intCast(usize, change.detail))
+        if c.*.state == State.RUNNING && !tell(c, into[0..6]) { left(c) }
+        return
+    }
+    if change.what == brix.Change.WENT_ON { return }
+    into[0] = wire.Say.ENDED
+    into[1] = if change.what == brix.Change.EXITED { 1 } else { 0 }
+    wire.put32(into, 2, @intCast(usize, change.value))
+    wire.put32(into, 6, @intCast(usize, change.detail))
+    if c.*.state == State.RUNNING { _ = tell(c, into[0..10]) }
+    drop(c)
+}
+
+// priv is gone, however it ended. A command that runs gets a hangup, as
+// one whose terminal went, and is ended when that does not end it. When a
+// password was being typed the terminal is put back as it was.
+fn left(c: *Connection) -> void {
+    if c.*.state == State.RUNNING {
+        wire.closeHandle(&c.*.channel)
+        _ = brix.sendEvent(c.*.child, brix.Event.HANGUP)
+        _ = brix.sendEvent(c.*.child, brix.Event.RESUME)
+        c.*.state = State.LEFT
+        c.*.deadline = wire.now() + FAREWELL
+        return
+    }
+    if c.*.modes >= 0 && c.*.session != 0 {
+        const modes = @bitCast(usize, c.*.modes) & brix.Mode.ALL
+        _ = brix.sessionMode(c.*.session, modes, brix.Mode.ALL & ~modes)
+    }
+    drop(c)
+}
+
+// priv went on: so does its job, all of it (what the command started
+// too), the command's own group in front again when the job is there.
+fn goOn(c: *const Connection, inFront: bool) -> void {
+    const group = brix.groupOf(c.*.child)
+    if group <= 0 { return }
+    const handle = @intCast(u32, group)
+    if inFront && c.*.session != 0 { _ = brix.front(c.*.session, handle) }
+    _ = brix.sendEvent(handle, brix.Event.RESUME)
+    _ = brix.close(handle)
+}
+
+// A request's first message; false when it is none.
+fn request(c: *Connection, bytes: [*]const u8, length: usize, handles: *[4]u32, count: usize) -> bool {
+    if c.*.text != 0 || length < wire.Ask.HEAD || count < 3 { return false }
+    const name = @intCast(usize, bytes[3])
+    c.*.flags = bytes[1]
+    c.*.languages = @intCast(usize, bytes[2])
+    c.*.arguments = wire.get32(bytes, 4)
+    c.*.textLength = wire.get32(bytes, 8)
+    if name > wire.NAME_MOST || length != wire.Ask.HEAD + name || c.*.languages > wire.LANGUAGES_MOST || c.*.arguments > wire.ARGUMENTS_MOST || c.*.textLength > wire.TEXT_MOST { return false }
+    c.*.accountLength = std.text.append(wire.pointer(@intFromPtr(&c.*.account)), 0, wire.NAME_MOST, bytes[wire.Ask.HEAD..length])
+    if name > 0 && !rules.isName(accountOf(c)) { return false }
+    const mapped = brix.map(wire.TEXT_MOST)
+    if mapped <= 0 { return false }
+    c.*.text = @bitCast(usize, mapped)
+    c.*.input = handles.*[0]
+    c.*.output = handles.*[1]
+    c.*.errors = handles.*[2]
+    handles.*[0] = 0
+    handles.*[1] = 0
+    handles.*[2] = 0
+    if count == 4 {
+        // (A terminal and nothing else is asked for a password at.)
+        if wire.kindOf(handles.*[3]) != brix.Kind.SESSION { return false }
+        c.*.session = handles.*[3]
+        handles.*[3] = 0
+    }
+    return true
+}
+
+// Whether the text holds the strings it was said to, each with its end.
+fn isWhole(c: *const Connection) -> bool {
+    const text = wire.pointer(c.*.text)
+    var ends: usize = 0
+    var k: usize = 0
+    while k < c.*.textLength {
+        if text[k] == 0 { ends += 1 }
+        k += 1
+    }
+    return ends == c.*.languages + c.*.arguments && (c.*.textLength == 0 || text[c.*.textLength - 1] == 0)
+}
+
+// One message of a connection's; false when it is none it may send now.
+fn take(c: *Connection, bytes: [*]const u8, length: usize, handles: *[4]u32, count: usize) -> bool {
+    if length == 0 { return false }
+    const kind = bytes[0]
+    if c.*.state == State.ASKED {
+        if kind == wire.Ask.REQUEST { return request(c, bytes, length, handles, count) }
+        if c.*.text == 0 { return false }
+        if kind == wire.Ask.PLACE {
+            if c.*.placed || count != 2 || wire.kindOf(handles.*[1]) != brix.Kind.GROUP { return false }
+            c.*.directory = handles.*[0]
+            c.*.job = handles.*[1]
+            handles.*[0] = 0
+            handles.*[1] = 0
+            c.*.placed = true
+        } else if kind == wire.Ask.TEXT {
+            if length - 1 > c.*.textLength - c.*.textGot { return false }
+            std.mem.copy(wire.pointer(c.*.text + c.*.textGot), bytes + 1, length - 1)
+            c.*.textGot += length - 1
+        } else {
+            return false
+        }
+        if c.*.placed && c.*.textGot == c.*.textLength {
+            if !isWhole(c) { return false }
+            decide(c)
+        }
+        return true
+    }
+    if c.*.state == State.TYPED {
+        if kind != wire.Ask.PASSWORD || length - 1 > wire.PASSWORD_MOST { return false }
+        std.mem.copy(wire.pointer(@intFromPtr(&c.*.password)), bytes + 1, length - 1)
+        c.*.passwordLength = length - 1
+        check(c)
+        return true
+    }
+    if c.*.state == State.RUNNING {
+        if kind == wire.Ask.EVENT && length == 2 {
+            const event = @intCast(u32, bytes[1])
+            if event != brix.Event.INTERRUPT && event != brix.Event.QUIT && event != brix.Event.SUSPEND && event != brix.Event.TERMINATE && event != brix.Event.HANGUP { return false }
+            _ = brix.sendEvent(c.*.child, event)
+            return true
+        }
+        if kind == wire.Ask.GO_ON && length == 2 {
+            goOn(c, bytes[1] != 0)
+            return true
+        }
+    }
+    return false
+}
+
+// A connection has a message, or its other end is gone.
+fn heard(c: *Connection) -> void {
+    var handles: [4]u32 = [4]u32{ 0, 0, 0, 0 }
+    var sizes: [2]u32 = [2]u32{ 0, 0 }
+    const bytes: [*]u8 = &message
+    const got = brix.receive(c.*.channel, bytes[0..wire.MESSAGE], handles[0..4], &sizes)
+    if got == -brix.Status.would_block { return }
+    if got < 0 {
+        left(c)
+        return
+    }
+    const length = @intCast(usize, sizes[0])
+    const good = take(c, bytes, length, &handles, @intCast(usize, sizes[1]))
+    // (A password may have been in it.)
+    sha2.wipe(bytes, length)
+    var k: usize = 0
+    while k < 4 {
+        var handle = handles[k]
+        wire.closeHandle(&handle)
+        k += 1
+    }
+    // (What is no message of priv's is no priv.)
+    if !good && c.*.state != State.FREE { left(c) }
+}
+
+// A connection's time came.
+fn due(c: *Connection) -> void {
+    if c.*.state == State.LEFT {
+        _ = brix.sendEvent(c.*.child, brix.Event.KILL)
+        c.*.deadline = 0
+        return
+    }
+    if c.*.state == State.HELD {
+        check(c)
+        return
+    }
+    if c.*.state == State.WRONG {
+        if c.*.tries >= TRIES { refuse(c, "3 wrong passwords") } else { askPassword(c) }
+        return
+    }
+    if c.*.state == State.TYPED {
+        noteRefusal(c, "no password came")
+        tellWhy(c.*.channel, wire.Say.REFUSED, 1, "no password came")
+        left(c)
+        return
+    }
+    left(c)
+}
+
+// The next who opened the listener.
+fn accept(listener: u32) -> void {
+    var handles: [1]u32 = [1]u32{ 0 }
+    var sizes: [2]u32 = [2]u32{ 0, 0 }
+    const bytes: [*]u8 = &message
+    if brix.receive(listener, bytes[0..wire.MESSAGE], handles[0..1], &sizes) < 0 || sizes[1] != 1 { return }
+    var channel = handles[0]
+    var peer: brix.Peer = undefined
+    if brix.channelPeer(channel, &peer) < 0 {
+        wire.closeHandle(&channel)
+        return
+    }
+    var free: usize = CONNECTIONS
+    var theirs: usize = 0
+    var k: usize = 0
+    while k < CONNECTIONS {
+        const c = at(k)
+        if c.*.state == State.FREE {
+            if free == CONNECTIONS { free = k }
+        } else if c.*.user == peer.user {
+            theirs += 1
+        }
+        k += 1
+    }
+    if free == CONNECTIONS || (peer.user != 0 && theirs >= PER_USER) {
+        tellWhy(channel, wire.Say.REFUSED, 1, "too many commands run with priv already")
+        wire.closeHandle(&channel)
+        return
+    }
+    const c = at(free)
+    std.mem.zero(unsafe { @ptrCast([*]u8, c) }, @sizeOf(Connection))
+    c.*.state = State.ASKED
+    c.*.channel = channel
+    c.*.user = peer.user
+    c.*.group = peer.group
+    c.*.modes = -1
+    c.*.deadline = wire.now() + PATIENCE
+}
+
+fn serve(listener: u32) -> void {
+    var items: [1 + 2 * CONNECTIONS]brix.WaitItem = undefined
+    var whose: [1 + 2 * CONNECTIONS]usize = undefined
+    while true {
+        items[0] = brix.WaitItem.{ .handle = listener, .want = brix.State.READABLE, .seen = 0, .reserved = 0 }
+        var count: usize = 1
+        var deadline = brix.FOREVER
+        var k: usize = 0
+        while k < CONNECTIONS {
+            const c = at(k)
+            if c.*.state != State.FREE {
+                if c.*.channel != 0 {
+                    // (While a password waits there is nothing to hear but
+                    // that priv went.)
+                    const quiet = c.*.state == State.HELD || c.*.state == State.WRONG
+                    items[count] = brix.WaitItem.{ .handle = c.*.channel, .want = if quiet { brix.State.PEER_GONE } else { brix.State.READABLE | brix.State.PEER_GONE }, .seen = 0, .reserved = 0 }
+                    whose[count] = k
+                    count += 1
+                }
+                if c.*.child != 0 {
+                    items[count] = brix.WaitItem.{ .handle = c.*.child, .want = brix.State.ENDED | brix.State.CHANGED, .seen = 0, .reserved = 0 }
+                    whose[count] = k
+                    count += 1
+                }
+                if c.*.deadline != 0 && c.*.deadline < deadline { deadline = c.*.deadline }
+            }
+            k += 1
+        }
+        const ready = brix.wait(items[0..count], deadline)
+        if ready > 0 {
+            var n: usize = 1
+            while n < count {
+                const c = at(whose[n])
+                const seen = items[n].seen & items[n].want
+                // (An item's connection may have gone with the one before.)
+                if seen != 0 && c.*.state != State.FREE {
+                    if items[n].handle == c.*.child {
+                        changed(c)
+                    } else if items[n].handle == c.*.channel {
+                        if seen & brix.State.READABLE != 0 { heard(c) } else { left(c) }
+                    }
+                }
+                n += 1
+            }
+            if items[0].seen & brix.State.READABLE != 0 { accept(listener) }
+        }
+        const time = wire.now()
+        k = 0
+        while k < CONNECTIONS {
+            const c = at(k)
+            if c.*.state != State.FREE && c.*.deadline != 0 && c.*.deadline <= time { due(c) }
+            k += 1
+        }
+    }
+}
+
+fn give(text: []const u8) -> u8 {
+    _ = std.io.eprintln(text)
+    return 1
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if std.process.count(arguments) > 1 && std.text.same(std.string.asSlice(std.process.argument(arguments, 1)), "run") { return command.run(arguments) }
+    var record: brix.ProcessRecord = undefined
+    var path: [1024]u8 = undefined
+    const pathBytes: [*]u8 = &path
+    const length = brix.processSelf(&record, pathBytes[0..1024])
+    if length <= 0 || record.user != 0 { return give("privd: only the system's user (0) serves priv") }
+    const program = brix.open(0, pathBytes[0..@bitCast(usize, length)], brix.Open.READ, 0)
+    if program < 0 { return give("privd: its own program cannot be opened") }
+    ownProgram = @intCast(u32, program)
+    std.mem.zero(unsafe { @ptrCast([*]u8, &connections) }, @sizeOf(Connection) * CONNECTIONS)
+    std.mem.zero(unsafe { @ptrCast([*]u8, &tickets) }, @sizeOf(Ticket) * TICKETS)
+    std.mem.zero(unsafe { @ptrCast([*]u8, &accounts) }, @sizeOf(Account) * ACCOUNTS)
+    // (Its commands' mask for new files as well.)
+    _ = brix.setUmask(18)
+    _ = brix.make(0, wire.DIRECTORY, brix.NodeKind.DIRECTORY, 0x1ED, "")
+    var info: brix.NodeInfo = undefined
+    if brix.nodeInfoAt(0, wire.DIRECTORY, &info, 1) < 0 || info.kind != brix.NodeKind.DIRECTORY || info.owners & 0xFFFF != 0 || info.mode & 18 != 0 { return give("privd: /system/services is not the system's alone to write") }
+    _ = brix.remove(0, wire.PATH)
+    _ = brix.setUmask(0)
+    const listener = brix.listen(0, wire.PATH, 0x1B6)
+    _ = brix.setUmask(18)
+    if listener <= 0 { return give("privd: the system gives no listener") }
+    var text: []const u8 = ""
+    if !readRules(&text) { note("priv: /system/settings/privileges cannot be read or is not the system's alone to write: only root may use priv") }
+    serve(@intCast(u32, listener))
+    return 0
+}
