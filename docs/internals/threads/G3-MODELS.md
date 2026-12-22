@@ -258,7 +258,7 @@ with one rule off:
 | | `no_push_order` (section 5) | 2: DOUBLE | 20,641 | |
 | | `no_pop_order` (section 5) | 2: DOUBLE | 5,394 | |
 | | `no_steal_order` (section 5) | 2: DOUBLE | 5,954 | |
-| `steal_wide` (three steals a thief, a table of 2^25) | `all_on` | 13 | 7,529,533 (13,326 final, longest 75); 233,158 thief claims, 531,722 tried in the window | 9.9 s |
+| `steal_wide` (three steals a thief; first a table of 2^25 fingerprints, since section 6 an index of 2^24 into 2^23 states kept whole) | `all_on` | 13 | 7,529,533 (13,326 final, longest 75); 233,158 thief claims, 531,722 tried in the window | 9.9 s |
 
 The chance that two of 7.5 million states share a 64-bit fingerprint
 (and one subtree went unexplored) was about 1.5 x 10^-6; kept whole
@@ -688,8 +688,10 @@ stay type-stable (H3).
 
 An independent check of sections 6.1 to 6.4: each model's scheduler and
 checks read against RT's text, every model and variant of `g3` built and
-run again (`run.sh joinword steal deque work help`; `rt3` not again, its
-model did not change), and the cases the follow-up's scenarios could not
+run again (`run.sh joinword steal deque work help`: every figure of
+sections 1.4 and 6.1 came back the same, `work`'s as corrected below;
+`rt3/run.sh all_on`, three runs, each exits 13: its model did not
+change, so its variants were not run again), and the cases the follow-up's scenarios could not
 reach looked for.
 
 **What stands.** `deque.mlx`: every thread's step is enabled whenever
