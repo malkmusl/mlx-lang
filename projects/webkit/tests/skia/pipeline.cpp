@@ -22,12 +22,18 @@
 #include "src/core/SkRasterPipelineOpContexts.h"
 #include "src/core/SkRasterPipelineOpList.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <functional>
 #include <string.h>
 #include <vector>
 
 extern bool gForceHighPrecisionRasterPipeline;
+
+// The C library's, then the port's in place of them.
+static float (*const libraryLeast)(float, float) = fminf;
+static float (*const libraryGreatest)(float, float) = fmaxf;
+#include "MlxSkiaFloats.h"
 
 using namespace SkRasterPipelineContexts;
 using Op = SkRasterPipelineOp;
@@ -488,6 +494,31 @@ static void testCanvas()
     });
 }
 
+// The floats' least and greatest of two against the C library's: every
+// pair of the numbers at the edges, and any bits.
+static void testFloats()
+{
+    static const uint32_t edges[] = { 0, 0x80000000, 1, 0x80000001, 0x007FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x3F7FFFFF, 0x3F800001, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001 };
+    constexpr size_t count = std::size(edges);
+    long pairs = 0, different = 0;
+    auto compare = [&](uint32_t firstBits, uint32_t secondBits) {
+        const float first = std::bit_cast<float>(firstBits), second = std::bit_cast<float>(secondBits);
+        // (Any NaN is as good as another.)
+        auto same = [](float one, float other) { return std::bit_cast<uint32_t>(one) == std::bit_cast<uint32_t>(other) || (one != one && other != other); };
+        different += !same(libraryLeast(first, second), fminf(first, second)) || !same(libraryGreatest(first, second), fmaxf(first, second));
+        ++pairs;
+    };
+    for (size_t i = 0; i < count * count; ++i)
+        compare(edges[i / count], edges[i % count]);
+    for (int i = 0; i < 1000000; ++i) {
+        uint32_t first = random32();
+        compare(first, random32() & 1 ? random32() : first ^ (random32() & 3));
+    }
+    printf("least and greatest of two floats: %ld of %ld pairs differ\n", different, pairs);
+    if (different)
+        fail();
+}
+
 void testPipelines()
 {
     lowp = SkOpts::start_pipeline_lowp;
@@ -502,6 +533,7 @@ void testPipelines()
     testStages("pipeline, colours out of range", AnyStops, 2000, false, true);
     testEveryByte();
     testCanvas();
+    testFloats();
     SkOpts::start_pipeline_lowp = lowp;
     SkOpts::start_pipeline_highp = highp;
 }

@@ -61,6 +61,8 @@ compile "$routines/SkiaPipelineMlx.cpp"
 # (Skia's engine under its other name: skia.mlx's sourceFlags(). In front
 # of a libSkia.a that may still have it under its own.)
 compile "$source/src/core/SkBlurEngine.cpp" -DGetRasterBlurEngine=SkiaRasterBlurEngine
+# (And its pipeline in floats with the port's header.)
+compile "$source/src/core/SkOpts.cpp" -DSK_ENABLE_OPTIMIZE_SIZE -include "$routines/MlxSkiaFloats.h"
 
 libraries=()
 for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
