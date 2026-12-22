@@ -394,6 +394,8 @@
 #                                       of a set are its members
 #   tests/775_page_allocator_alignment_runtime.mlx  std.page_allocator:
 #                                       alignments above a page
+#   tests/777_zero_sized_elements_runtime.mlx  std.ArrayList, std.HashMap and
+#                                       std.AutoHashSet of struct {}
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -491,6 +493,7 @@ run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, 
 run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"
 run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
 run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
+run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size: counted, taken out and given back, no block asked for them; a map from it to values"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
 run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
