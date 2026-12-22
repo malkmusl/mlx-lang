@@ -192,7 +192,13 @@ size_t string::find(const char *text, size_t from) const {
     return npos;
 }
 
-size_t string::find(const string &other, size_t from) const { return find(other.chars, from); }
+size_t string::find(const string &other, size_t from) const {
+    size_t n = other.count;
+    if (from > count) return npos;
+    for (size_t i = from; i + n <= count; i++)
+        if (memcmp(chars + i, other.chars, n) == 0) return i;
+    return npos;
+}
 
 size_t string::find(char c, size_t from) const {
     for (size_t i = from; i < count; i++)
@@ -221,23 +227,34 @@ size_t string::rfind(const char *text, size_t from) const {
     }
 }
 
+// Whether c is one of the n chars of set (not strchr, which finds a NUL
+// char at the set's end: the string may hold NULs).
+static bool inSet(const char *set, size_t n, char c) {
+    for (size_t k = 0; k < n; k++)
+        if (set[k] == c) return true;
+    return false;
+}
+
 size_t string::find_first_of(const char *set, size_t from) const {
+    size_t n = strlen(set);
     for (size_t i = from; i < count; i++)
-        if (strchr(set, chars[i])) return i;
+        if (inSet(set, n, chars[i])) return i;
     return npos;
 }
 
 size_t string::find_first_not_of(const char *set, size_t from) const {
+    size_t n = strlen(set);
     for (size_t i = from; i < count; i++)
-        if (!strchr(set, chars[i])) return i;
+        if (!inSet(set, n, chars[i])) return i;
     return npos;
 }
 
 size_t string::find_last_of(const char *set, size_t from) const {
     if (count == 0) return npos;
+    size_t n = strlen(set);
     size_t i = from == npos || from >= count ? count - 1 : from;
     while (1) {
-        if (strchr(set, chars[i])) return i;
+        if (inSet(set, n, chars[i])) return i;
         if (i == 0) return npos;
         i--;
     }
@@ -245,15 +262,25 @@ size_t string::find_last_of(const char *set, size_t from) const {
 
 size_t string::find_last_not_of(const char *set, size_t from) const {
     if (count == 0) return npos;
+    size_t n = strlen(set);
     size_t i = from == npos || from >= count ? count - 1 : from;
     while (1) {
-        if (!strchr(set, chars[i])) return i;
+        if (!inSet(set, n, chars[i])) return i;
         if (i == 0) return npos;
         i--;
     }
 }
 
-int string::compare(const char *text) const { return strcmp(chars, text); }
+// By the string's size, not strcmp: the string may hold NULs.
+int string::compare(const char *text) const {
+    size_t length = strlen(text);
+    size_t n = count < length ? count : length;
+    int order = memcmp(chars, text, n);
+    if (order != 0) return order;
+    if (count < length) return -1;
+    if (count > length) return 1;
+    return 0;
+}
 
 int string::compare(const string &other) const {
     size_t n = count < other.count ? count : other.count;
