@@ -1356,20 +1356,38 @@ in the queue, or `readied`.
 | run | states | found |
 |---|---|---|
 | (a) every write before the mark, `on` cleared in its hold (part (1)'s finding 7) | 34 | nothing |
-| (b) the writes after the mark; `on` cleared under the queue's lock after the last one; the taker takes no thread a processor is `on` | 39 | nothing |
+| (b) the writes after the mark; `on` cleared under the queue's lock after the last one; the taker waits while a processor is `on` the thread | 46 | nothing |
 | `switch_late`: step 18's order (`suspend`: registers, `block`, `inCall`; `switchFrom`: `charge`, `leaveEnded`'s `on`), the taker does not wait | 27 | A writes the record while B runs it |
 | `save_late`: the registers saved after the mark (F7 as a switch of the fast path would do it) | 19 | B runs the thread from registers not saved |
 | `on_early`: (b), `on` cleared before the last writes | 23 | A writes the record while B runs it |
-| `no_wait`: (b)'s order, the taker does not wait | 28 | A writes the record while B runs it |
+| `no_wait`: (b)'s order, the taker does not wait | 35 | A writes the record while B runs it |
+| (b), the taker passes over a thread a processor is `on` (and goes back to its idle loop), `on` cleared under the queue's lock before A's own take (added by the check) | 52 | nothing |
+| the same, `on` cleared by a plain store before A's take (added by the check) | 52 | nothing |
+| `take_first`: the same, `on` cleared after A's take of its next thread (added by the check) | 25 | the thread left in the queue, nobody to take it |
+| a yield (the thread gives way ready, queued by A itself): every write, and `on`, before or in the hold that queues it (added by the check) | 30 | nothing |
+| `yield_late`: step 18's order for a yield (`suspend`: registers, `become(ready)`; `switchFrom`: `charge`, `leaveEnded`'s `on`), the taker does not wait (added by the check) | 34 | A writes the record (the charge) while B runs it |
 
-Both ways out stand. Way (b) needs two rules the plan's sentence did not
-say: `on` is cleared under the queue's lock, after the processor's last
-write to the record, and the taker reads it under that lock. Step 18's
-shape: `suspend` saves the registers before `block`, so F7's case of
+Both ways out stand. Way (b) needs rules the plan's sentence did not
+say: `on` is cleared after the processor's last write to the record and
+before its own take of its next thread under the queue's lock (where it
+takes the thread itself when it finds it queued), and the taker reads it
+in its hold of that lock. (As first written here the rule was "cleared
+under the queue's lock"; the check found that the model's two clears, in
+a hold of the lock and by a plain store, were one step, and that its
+taker waited for `on` where the plan's taker passes over. With a taker
+that passes over, both clears find nothing in this sequentially
+consistent model, and what is needed is the order: cleared after the
+take, `take_first` leaves the thread in the queue. On x86 a plain store
+after the last write keeps that order; the compiler must too: a release
+store.) The model's taker goes idle for good once it passed over; a
+later look at the queue (a tick, another wake) would find the thread,
+so what `take_first` costs is latency until then, not the thread. Step
+18's shape: `suspend` saves the registers before `block`, so F7's case of
 registers not saved is not in step 18's order; `inCall`, the charge and
 `on` come after it (`switch_late`). Safe under the big lock; for step 27
 the plan has (a) as its rule (finding 7), and (b) as the alternative.
-Bound: one wait, one wake, one other processor.
+Bound: one wait, one wake, one other processor (waiting for `on`, or
+passing over).
 
 ### R5: `r5_on.mlx`
 
@@ -1383,7 +1401,13 @@ slot left to it (REMOTE); none, freed at once. A processor that leaves an
 ended thread frees a slot left to it, the old way, once. Checked: nothing
 reads or writes the thread's record or brief once its slot was freed (the
 slot may be another thread's by then); the slot is freed once; at the end
-it is freed.
+it is freed. (The model's header also named "W not asleep with
+its wait decided" at the end; `ended` did not test it, and with a kill
+in every run W always ends, so the question does not arise in this
+model: part (1) has it. The check corrected the header.) (The model's header also named "W not asleep with its wait
+decided"; `ended` did not test it, and with a kill in every run W always
+ends, so the question does not arise here: part (1) has it. The check
+corrected the header.)
 
 | run | states | found |
 |---|---|---|
@@ -1498,14 +1522,25 @@ its record names, once, each list in the order of the ranks, each holder's
 | chain 2, the same, HELD | 24 | a deadlock |
 | chain 2, LET_GO, the move takes the last holder to A, a wake of its word | 310 | nothing |
 | chain 2, A below B1 below B2, HELD | 185 | nothing |
+| chain 1, B1 above A, BY_ADDRESS (A kept across the re-place; added by the check) | 49 | nothing |
+| the same, the move takes the holder to A, a wake of its word (added by the check) | 168 | nothing |
+| chain 2, B2 below A below B1, BY_ADDRESS (A kept for B1, let go before B2; added by the check), a wake | 219 | nothing |
+| chain 2, the same addresses, HELD (added by the check) | 24 | a deadlock |
+| chain 2, the same, BY_ADDRESS, the move takes the last holder to A, a wake (added by the check) | 253 | nothing |
+| chain 2, the same, BY_ADDRESS, the move takes J from B2 to B1 (added by the check) | 65 | nothing |
+| chain 2, LET_GO, the move takes J from B2 to B1 (added by the check) | 70 | nothing |
 
 **L1 is confirmed**: the winner holds A and spins for the holder's
 bucket, the move holds that bucket (its address is lower) and spins for
-A. It depends on the addresses (HELD with the holder's bucket above A
-finds nothing), so a test would meet it only by chance. Two orders avoid
+A. It depends on the addresses (HELD with every bucket of the chain above
+A finds nothing; with one of them below A, as B2 in the mixed chain, it
+deadlocks), so a test would meet it only by chance. Two orders avoid
 it: the review's (A let go before the re-place, one bucket at a time), and
 the lock order's own (A kept only while the next bucket's address is
-above it, else let go first). The review's is simpler and is the one step
+above it, else let go first). (As first run, BY_ADDRESS was only run
+with every holder's bucket below A, where it lets A go before its first
+re-place and is LET_GO; the check added the runs where it keeps A.) The
+review's is simpler and is the one step
 27 has; the model shows the other is sound too, for the owner. Chains of
 two re-places, one bucket at a time, find nothing, also when the move
 takes a holder to another bucket meanwhile (the look again follows it);
@@ -1576,9 +1611,11 @@ adds to part (2)":
 - `on` is cleared in the hold of the queue's lock that marks the thread
   asleep, not by a store before it (the R5 bullet; `r5_on.mlx`
   `on_before`, `open_cases.mlx` `ON_BEFORE`);
-- F7's alternative (b) states its two rules (cleared under the queue's
-  lock after the last write; the taker reads it under that lock), and (a)
-  is named as the rule (`f7_take.mlx`);
+- F7's alternative (b) states its rules (cleared after the last write
+  and before the old processor's own take of its next thread; the taker
+  reads it in its hold of the queue's lock; corrected by the check, below,
+  from "cleared under the queue's lock"), and (a) is named as the rule
+  (`f7_take.mlx`);
 - new: the queue step of a winner without the big lock checks the slot
   still holds the thread it decided, or the winner keeps the bucket's
   lock until it is done (`r5_on.mlx` `wake_blind`);
@@ -1588,6 +1625,71 @@ adds to part (2)":
 - the R1 bullet says its three parts are each needed (`r1_event.mlx`);
 - the alert's decision is a compare-exchange too (`open_cases.mlx`
   `ALERT_PLAIN`).
+
+### The check of the follow-up
+
+An independent adversarial check (2026-12-22) read the five models'
+schedulers and steps against the text above, step 27's text and step 18
+as it stands in threads-kernel (still uncommitted over 8048aecd4), reran
+all eleven, and changed:
+
+- **F7, way (b): the rule was overstated, and the model's taker was not
+  the plan's.** The model had two ways of clearing `on` (OFF, a plain
+  store, and OFFQ, under the queue's lock) that were the same step in a
+  sequentially consistent model, so no run could show the lock to be
+  needed; and its taker waited for `on` where step 27's text has one that
+  passes over. Added: a taker that passes over and goes back to its idle
+  loop; with it `on` cleared under the lock or by a plain store before
+  the old processor's own take finds nothing, and `take_first` (cleared
+  after that take) leaves the thread in the queue. The rule is the order
+  (after the last write, before the own take; a release store), and
+  step 27's text says so now. Fixed too: A's take ended A's steps, so no
+  order could put a step after it.
+- **F7 has a second door: a thread that gives way ready.** Step 27 (2)
+  takes `thread_yield` and the switch a yield makes off the big lock, and
+  the fast path's switch takes threads from the ready queue without it,
+  also a thread a slice's end made ready. `suspend` makes a yielding
+  thread ready (`become`, the queue) before `switchFrom` charges its
+  turn into the record (`userCycles`, `cpuTime`) and `leaveEnded` clears
+  `on`: off the lock another processor takes and runs it in between, and
+  two charges of one record race. Rule (a) as worded covered only the
+  step that marks a thread asleep. Added: `yield_late` (caught) and the
+  yield with every write before or in its queue step (nothing); step
+  27's text has the rule for a thread that gives way ready now.
+- **L1: BY_ADDRESS was never run where it differs from LET_GO.** Every
+  BY_ADDRESS run had all holders' buckets below A, where it lets A go
+  before the first re-place. Added: runs where it keeps A (chain 1 with
+  B1 above A; chain 2 with B1 above A and B2 below, where it keeps A for
+  B1 and lets it go before B2), HELD at those addresses (a deadlock: the
+  condition is a bucket of the chain below A, not the first holder's),
+  and moves between B2 and B1. All as expected; step 27's L1 sentence is
+  worded for chains.
+- **R5: a property named and not checked.** The header listed "W not
+  asleep with its wait decided" at the end; `ended` did not test it, and
+  since the kill comes in every run it cannot arise (W always ends).
+  The header says so now; part (1) has the question.
+- What stands after the check: the R5 correction and the new rule for a
+  winner without the big lock (the faults fail for the stated reasons;
+  the traces were read step by step); R1's three parts; L1 and its
+  chains; ALERT_WAKE (the alert's decision a compare-exchange, the lost
+  alert kept) and SUSPEND_WAY. Each model's explorer is the shared one
+  (every actor's step tried at every state, all states kept by
+  fingerprint, violations at the step that makes them and at the ends);
+  no run is cut at the depth bound.
+- Where a finding leans on step 18's shape it says so above, and the
+  check found the code as described: `suspend` saves the registers and
+  writes the restart before `block`, `inCall` after it, `switchFrom`'s
+  `charge` and `leaveEnded` after that; `decide` is a look at
+  `outcome` and `settle`'s store; `alert` gates on `blocked` and keeps a
+  lost alert in `alertWord`; `suspendThread` marks, reads the state,
+  then asks `processorOf`; `dequeue` -> `unlend` -> `relend` and
+  `inherit` -> `unlend` re-place holders, with no bucket locks (all under
+  the big lock). Step 18 changes none of the conclusions while it stays
+  under the big lock.
+- Not covered still: a model is sequentially consistent (the store
+  orders the text names are argued, not modelled); one wait, one wake,
+  one kill or suspend each; F7 was modelled beside part (1), not inside
+  it.
 
 ## What the owner sees at G4
 
@@ -1618,5 +1720,11 @@ The gate asks for no decision. The owner sees:
   was wrong and is corrected; a new rule (a fast-path winner against the
   kill) is in step 27's text; an alert racing a wake and a suspend on a
   thread on its way to sleep find nothing with the rules as proposed.
+  An independent check of the follow-up ("The check of the follow-up")
+  corrected F7's way (b) (the rule is an order, not the queue's lock),
+  found F7's case again for a thread that gives way ready (a yield: its
+  turn charged after it is queued; step 27's rule covers it now), and
+  added the runs that L1's second order and a passing-over taker had
+  lacked.
 - **For later**: F6 (an answer's marking of the other tags, kept as
   written: a choice for when the tags are switched on).
