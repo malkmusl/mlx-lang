@@ -846,6 +846,16 @@ USB Legacy Support). A device's registers are mapped by
 (a 64-bit BAR the firmware put high, as OVMF does with the xHCI's) in a
 window of the kernel's own.
 
+An NVMe command that has no answer within 30 seconds ("nvme: a command
+got no answer") may still be finished, and still write its data, later:
+the driver gives the controller nothing more until it was reset ("its
+controller was reset, the disk goes on": that one access failed, as on a
+SATA disk). When the reset does not come about, or the next command has
+no answer either, the disk is taken offline: every access fails at once.
+A namespace whose format has metadata beside its blocks is not driven,
+and the log says so. Before the power goes every NVMe disk's controller
+is told and waited for (system_power, kernel/disk.mlx's shutdown).
+
 The network controller and the USB controllers raise their interrupts as
 messages (MSI, or MSI-X where a controller has only that: `Pci.enableMsi`,
 `Pci.enableMsix`) to vectors of their own on the first processor's local
@@ -3732,7 +3742,7 @@ The pieces:
     the first process (impulse, or flux without it), started again
     (every other process ending) when it exits or faults; power.mlx:
     system_power (the volumes committed, the other processors stopped,
-    then halt, power off or restart); acpi.mlx: the firmware's tables
+    the NVMe disks told, then halt, power off or restart); acpi.mlx: the firmware's tables
     read (never run), for smp.mlx's processors and for the system's end.
 
 The machine is powered off by ACPI's soft off (S5): the sleep type the
