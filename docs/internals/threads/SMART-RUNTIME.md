@@ -238,7 +238,7 @@ decide, and are otherwise K2's tests (7.2).
 |---|---|
 | `rt3/park.mlx`, `run.sh` (round 3) | The park protocol of 2.3 on five host threads (main and four worker slots; a retired slot stands for a thread that does not exist), with a random delay between the steps so that every window is open for microseconds. 30,000 rounds of pushes after pauses in which workers park and retire, every fifth with all target workers in a "kernel wait" before one more task is pushed: exits 13, three runs (about 54,000 wakes, 700 starts, 700 retirements, 500 tasks found at the second look). With **no second look** (neither at the park nor at the retirement): exits 2, every run. With the park's look off and the retiring worker's on: ends, but the task waits for the retire deadline (a stall of a second in the real pool). With **round 2's push rule** (a worker started only below the target, no inline run): exits 2, every run. With the push's test off but the inline run on: ends, 6,000 tasks run inline (correct, serial). With the retiring worker's look off: ends (the parked stack's word decides between a waker and a retirement), with twice the thread starts |
 | `rt3/park.mlx`'s join round, `g3/joinword.mlx`, `g3/steal.mlx`, their `run.sh` (gate G3) | The join's park and a thief between its two compare-exchanges (the critic's H1 and H3). The park model with 6 slots and a join round (parents parked in their joins on children that wait in the kernel, then one more task; a quick round in which a finisher's wake can come after the record was used again): exits 13, three runs; a join's park not counted, bit 31 by a store, the finisher's load and store, no wake: exits 2 every run; a wait not read again: exits 6 every run (a join returned early). Every interleaving of the join's word with the pool's counts (426 and 643 states) and of an owner's deque over two scopes against two thieves (1.8 and 7.5 million states): exits 13; each rule left out fails: six of the join's word, nine of the deque and the take, the deque's three orders among them (G3-MODELS.md, which also has round 3's variants run again with the join round) |
-| `g3/deque.mlx`, `g3/work.mlx`, `g3/help.mlx`, in `g3/run.sh` (gate G3's follow-up) | Every interleaving, the states kept whole (`g3/steal.mlx` now too: its counts are those its fingerprints gave). A deque grown twice while a thief holds the first buffer, a theft of half the deque, an outside slot handed to another thread (1.4 million states): exits 13; each of six rules out fails, and half taken by one compare-exchange is a fault of the design (2.5). The WORK flag (each of its rules and the blocker's test out hangs) and two groups under one bound (they hang as 2.5 wrote them: a start retires another group's parked worker first). The join's step 3 against steals and a scope's end passes; help can run a task whose `kernel` wait has the joiner's own frame at its other end, which hangs (2.3, step 3). G3-MODELS.md section 6 |
+| `g3/deque.mlx`, `g3/work.mlx`, `g3/help.mlx`, in `g3/run.sh` (gate G3's follow-up) | Every interleaving, the states kept whole (`g3/steal.mlx` now too: its counts are those its fingerprints gave). A deque grown twice while a thief holds the first buffer, a theft of half the deque, an outside slot handed to another thread (1.4 million states): exits 13; each of six rules out fails, and half taken by one compare-exchange is a fault of the design (2.5). The WORK flag (each of its rules out lets a blocker's test read it clear with a task queued and no second look to come; the test out hangs) and two groups under one bound (they hang as 2.5 wrote them; with a start that retires another group's parked worker first and a parking worker at the bound that hands its place to a group in need, scenarios B and C of the check, they pass). The join's step 3 against steals and a scope's end passes; help can run a task whose `kernel` wait has the joiner's own frame at its other end, which hangs (2.3, step 3). G3-MODELS.md section 6 |
 | `rt3/eachreset.mlx` (round 3) | The critic's F7 with today's compiler: a body that leaves 1 KiB in the arena a run, 4 million runs. The fill word put back after every run: exits 13. Put back once a chunk of 1,250,000 runs (round 2's static grain for 10^7 items and no worker): the arena's bounds check traps (the process ends by SIGILL). Once a chunk of 19,231 (64 workers): exits 13. So with the reset a chunk the same program ends or traps by the number of workers |
 | `crit2/park.mlx`, `park_rescan.mlx` (the critic's) | F4 (a) with the interleaving forced by two gates: exits 2 without the second look, 13 with it |
 | `crit2/killjoin.mlx`, `fixedmap.mlx`, `fetchtwice.mlx` (the critic's) | F1, F2 (a) and F3 as programs against IF 8's call numbers; they compile for `x86_64-brixos` and run once K2 exists; each is a case of `threadtest` part 1 (7.2), and section 10 says why each is safe now |
@@ -1543,12 +1543,31 @@ grain, and work under about N x 10 µs does not get N workers.
   pool's bound and grant are all groups' together, so **a start for one
   group that finds them used retires a parked worker of another group
   first** (pops it from that group's parked stack, counts it out, wakes
-  it to end) and then starts its own (gate G3's follow-up, G3.9).
-  Without it a group whose worker blocks while its task is queued starts
+  it to end) and then starts its own (gate G3's follow-up, G3.9). The
+  worker told to end is counted out at once but its thread ends a moment
+  later, so for that moment the pool has one thread above its bound;
+  under the kernel's bound or a grant the start can then get `too_many`,
+  and what it does then is not yet written (the models count threads,
+  not their ends). Without it a group whose worker blocks while its task is queued starts
   nothing as long as another group's idle workers hold the bound, and
   their retirement redoes no test: the task waits for ever (probe
-  `g3/work.mlx`, scenario B, rule RETIRE_OTHER). A retirement that
-  redoes every group's test would also end it, a retire deadline later.
+  `g3/work.mlx`, scenario B, rule RETIRE_OTHER). That rule alone is not
+  enough (the check of the follow-up, G3.13): when the other group's
+  worker is still running at the blocker's test there is nobody parked
+  to retire, and when it parks later nobody tests again (scenario C,
+  STUCK). So **a worker that parks while the pool is at its bound,
+  after its second look found nothing, reads the other groups' WORK
+  and counts** (after its push onto its stack, a full barrier between:
+  the pair with the blocker's raise of `blocked` and its reading of the
+  stacks); when a group has WORK set, too few running and nobody parked,
+  the worker takes itself off its stack, is counted out and starts a
+  worker of that group instead of parking (rule PARK_TESTS; with both
+  rules scenarios B and C pass). The other choice, a retirement that
+  redoes every group's test, ends B and C alone, a retire deadline
+  later (`g3/work.mlx`'s variant `retire_tests`). Either way a group's
+  task queued while the bound is held by other groups' **busy** workers
+  waits until one of them parks, not until it "returns" (a returning
+  worker does not take another group's inbox).
   A hard affinity gets a
   pinned worker of its own (made on demand, at most 8 at once): the
   expensive option, documented so.
