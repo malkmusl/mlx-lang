@@ -832,7 +832,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
-| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 waits at G1) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
+| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
@@ -4574,7 +4574,8 @@ Medium, then a migration whose size is part 2's count.
 
 - **As built, parts 1 and 2** (branch `wt-threads-lang`, on 988ffb08b;
   2026-12-22). No source of the tree is migrated: gate G1 is reached
-  with the counts below, and part 3 waits for the owner.
+  with the counts below, and part 3 waits for the owner. (Part 3 is
+  done: "Part 3 done" below.)
   - *The channel.* `diagnostic.warn` records a warning with its rule,
     its place and the function it lies in (`warningFunction`, set by
     `sema/functions.mlx` for each body), once a place, code and message
@@ -4801,6 +4802,50 @@ Medium, then a migration whose size is part 2's count.
     `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
     `mlx-codemap layers` 0, `unresolved` on the two files of the walk
     nothing. Not run: (S), (P), QEMU.
+
+- **Part 3 done** (2026-12-22, on 914b697c9, after the owner's go at
+  gate G1; decision 5.9's recommendation taken: do the migration, std
+  first, then program by program). `tools/check_copies.sh` (351
+  programs): **110 places before, 0 after**; with `--tests` (912
+  programs) **132 before, 1 after**, tests/387's copy. One commit a
+  part of the tree: std, nebula, voyager, comet, the WebKit port, the
+  tests. LANG 4.2's two forms, as its text has them:
+  - *`defer x.deinit()` after the binding* (64 in the programs, 21 in
+    tests 411, 412 and 525): the line goes. Every one stood right after
+    its binding, so the binding's own drop runs where the `defer` ran
+    it, in the same order; what was dropped twice is dropped once.
+  - *`deinit` on a field outside its owner's `deinit`* (43), through a
+    pointer (2), on a module's variable (1): every owner is a struct in
+    memory of the heap (Nebula's Device, History, Node, Path, Track,
+    Animation, the canvas view's record, the brush engines' state, the
+    KRA, PSD and ORA readers and writers, the file dialog's state;
+    Voyager's Tab) or the port's map `index`, which no drop reaches and
+    which these calls alone gave back. They became `clearAndFree()`,
+    the method the containers' `deinit` is. The port's Saved
+    (download.mlx) and Parts (crypto.mlx), held by the C++ side by
+    address and dropped through a pointer, got a `clearAndFree()` of
+    their own, which their `deinit` calls and freeSaved and partsRelease
+    call (Parts' still wipes its bytes first).
+  - What the programs do is what they did, but for the second calls:
+    ArrayList's and HashMap's `deinit` is `clearAndFree`, which a
+    second time did nothing. No program's place was a use after a drop.
+  - *Left*: tests/387's `var clone = cloned.?` (the rule `copy`):
+    `HashMap.clone` returns `?Self`, and no form takes an optional's
+    payload by move yet (`@move(o).?` is warned too; `&o.?` is not
+    accepted). The copy is the only owner dropped, so the test drops
+    the clone once. The owner's to decide: an unwrapping move in the
+    language, or `clone` with an error union (`try` moves the payload).
+  - The 8 explicit `deinit` calls that became moves (K7 (a)) are no
+    warnings and stay as they are.
+  - *Run*: built nebula and brix/nebula, nebula-icon, control and
+    brix/control, comet and brix/comet, libvoyager.so and
+    brix/libvoyager.so, libmlxwebport.so and brix/libmlxwebport.so (the
+    port's Mlx step; the WebKit link and `check_webkit_mlx_port.sh`
+    were not run, nor `check_voyager.sh`, which needs it);
+    `projects/nebula/test.sh` 63 tests (each built for brixOS too);
+    tests 411, 412, 525 and 546 (run_std_modules.sh's entries for
+    std.xdg.open and std.ui.chooser). No file of the compiler or of
+    std/bootstrap changed. Not run: (Is) as a whole, (S), (P), QEMU.
 
 **15. L1: the raw boundary** (LANG 4.7, 6.1). *Delivers*: `unsafe fn`
 and its function type; `@spawnThread`, `@arenaSwitch`, `@alignCast`
