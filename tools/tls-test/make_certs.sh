@@ -20,10 +20,24 @@
 # chains they are sent with (chain-*.pem: in order, out of order with an
 # unrelated root among them, the intermediate left out).
 #
-#   tools/tls-test/make_certs.sh DIRECTORY
+# And, when ISSUERS is given (the address of tools/tls-test/issuers.mlx's
+# server, "http://127.0.0.1:PORT"), in DIRECTORY/aia a server that leaves
+# its intermediate out and says where it is offered: the intermediate
+# wa1 (P-256, the new root's; wa1.pem), and one server key (leaf.key)
+# with a certificate of wa1's for each address its authorityInfoAccess
+# names for the issuer (leaf-NAME.pem: found ISSUERS/wa1.crt, missing,
+# large, slow, wrong, loop, circle, moved, p7, pem, user with a user and
+# password in it, https). In DIRECTORY/aia/issuers what the server
+# offers: wa1.crt (DER), wa1.pem, wa1.p7c (a certs-only PKCS #7 of the
+# unrelated root and wa1), other.crt (the unrelated root), loop.crt
+# (wa1's name and key issued by an authority nobody has, which names its
+# own address for its issuer's).
+#
+#   tools/tls-test/make_certs.sh DIRECTORY [ISSUERS]
 set -euo pipefail
 
 directory=$1
+issuers=${2:-}
 mkdir -p "$directory"
 cd "$directory"
 
@@ -167,4 +181,50 @@ cat we1.pem other.pem we2.pem > chain-ec-shuffled.pem
 cp other.pem chain-missing.pem
 cp new.pem store.pem
 cp old.pem store-old.pem
+
+if [[ -n "$issuers" ]]; then
+    aia=../aia
+    mkdir -p "$aia/issuers"
+    quiet openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$aia/wa1.key" -out wa1.csr -subj "/C=US/O=Mlx Trust Services/CN=WA1"
+    quiet openssl x509 -req -in wa1.csr -CA new.pem -CAkey new.key -set_serial 0x1004 -out "$aia/wa1.pem" -days 2000 -extfile extensions.cnf -extensions ca -sha256
+    cp "$aia/wa1.pem" "$aia/issuers/wa1.pem"
+    quiet openssl x509 -in "$aia/wa1.pem" -outform DER -out "$aia/issuers/wa1.crt"
+    quiet openssl x509 -in other.pem -outform DER -out "$aia/issuers/other.crt"
+    quiet openssl crl2pkcs7 -nocrl -certfile other.pem -certfile "$aia/wa1.pem" -outform DER -out "$aia/issuers/wa1.p7c"
+    # wa1's name and key once more, issued by an authority nobody has,
+    # at the address it names for its own issuer's.
+    quiet openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout loop.key -out loop.pem -days 3650 -subj "/CN=Mlx Loop CA" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+    {
+        printf '[ca]\nbasicConstraints = critical, CA:TRUE\nkeyUsage = critical, keyCertSign, cRLSign\n'
+        printf 'subjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid\n'
+        printf 'authorityInfoAccess = caIssuers;URI:%s/loop.crt\n' "$issuers"
+    } > loop.cnf
+    quiet openssl x509 -req -in wa1.csr -CA loop.pem -CAkey loop.key -set_serial 0x1005 -outform DER -out "$aia/issuers/loop.crt" -days 2000 \
+        -extfile loop.cnf -extensions ca -sha256
+    quiet openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout "$aia/leaf.key" -out aia-leaf.csr -subj "/CN=*.google.test"
+    serial=$((0x3000))
+    # aia_server NAME ADDRESS: the server's certificate with ADDRESS for
+    # its issuer's.
+    aia_server() {
+        local name=$1 address=$2
+        serial=$((serial + 1))
+        sed "s|caIssuers;URI:http://pki.test/inter.crt|caIssuers;URI:$address|" extensions.cnf > aia.cnf
+        quiet openssl x509 -req -in aia-leaf.csr -CA "$aia/wa1.pem" -CAkey "$aia/wa1.key" -set_serial "$serial" -out "$aia/leaf-$name.pem" -days 90 \
+            -extfile aia.cnf -extensions server -sha256
+    }
+    aia_server found "$issuers/wa1.crt"
+    aia_server missing "$issuers/nothing.crt"
+    aia_server large "$issuers/large"
+    aia_server slow "$issuers/slow/wa1.crt"
+    aia_server wrong "$issuers/other.crt"
+    aia_server loop "$issuers/loop.crt"
+    aia_server circle "$issuers/circle"
+    aia_server moved "$issuers/moved/wa1.crt"
+    aia_server p7 "$issuers/wa1.p7c"
+    aia_server pem "$issuers/wa1.pem"
+    aia_server user "${issuers/:\/\//:\/\/user:secret@}/wa1.crt"
+    aia_server https "https://${issuers#*://}/wa1.crt"
+    rm -f loop.key loop.pem loop.cnf aia.cnf
+fi
 rm -rf ./*.csr ./*.srl db

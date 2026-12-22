@@ -30,6 +30,14 @@
 // a server certificate issued after it. x509.explain says in words what
 // is wrong ("unknown authority (GTS Root R1)"), a control character of a
 // certificate's names (the server's text) written "?".
+//
+// A server that leaves out an intermediate: verifyFetching asks a fetcher
+// the caller gives (IssuerFetcher; std.http.issuers is one, over HTTP)
+// for the missing issuer at the address the certificate names for it
+// (authorityInfoAccess's caIssuers, caIssuers below), only when no path
+// was found without, and only within the limits said there. What is
+// fetched joins the candidates and nothing more: the path still has to
+// end at an anchor of the store and pass every check.
 
 const std = @import("std")
 const asn1 = @import("./asn1.mlx")
@@ -38,6 +46,7 @@ const hash = @import("./crypto/hash.mlx")
 const rsa = @import("./crypto/rsa.mlx")
 const ecc = @import("./crypto/ecc.mlx")
 const curve25519 = @import("./crypto/curve25519.mlx")
+const sync = @import("./sync.mlx")
 const allocator_module = @import("../bootstrap/allocator.mlx")
 const fs = @import("../bootstrap/fs.mlx")
 const time = @import("../bootstrap/time.mlx")
@@ -114,6 +123,10 @@ pub const Certificate = struct {
     altNames: Range
     subjectKeyId: Range
     authorityKeyId: Range
+    // The AccessDescriptions of authorityInfoAccess, contents only (no
+    // length: the certificate has none): where its issuer's certificate
+    // is offered (caIssuers).
+    authorityAccess: Range
     unknownCritical: bool
     // An anchor's distrust-after (Mozilla's CKA_NSS_SERVER_DISTRUST_AFTER,
     // from the store's text, storeAddPem): server certificates issued
@@ -350,6 +363,11 @@ fn extensions(data: []const u8, element: *asn1.Element, cert: *Certificate) -> b
                 var field: asn1.Element = undefined
                 if asn1.nextIf(&fields, asn1.contextTag(0, false), &field) { cert.*.authorityKeyId = contentsRange(&field) }
             }
+        } else if asn1.contentsAre(data, &oid, "\x2b\x06\x01\x05\x05\x07\x01\x01") {
+            // authorityInfoAccess (RFC 5280, 4.2.2.1), which is never
+            // critical: one marked so stays an extension not known.
+            if critical { cert.*.unknownCritical = true }
+            if parsed && inner.tag == asn1.TAG_SEQUENCE { cert.*.authorityAccess = contentsRange(&inner) }
         } else if critical {
             // Critical extensions this verifier does not act on but which
             // only narrow what a certificate may do, as browsers take
@@ -380,6 +398,7 @@ pub fn parse(cert: *Certificate, der: []const u8) -> bool {
     cert.*.altNames = Range.{ .start = 0, .length = 0 }
     cert.*.subjectKeyId = Range.{ .start = 0, .length = 0 }
     cert.*.authorityKeyId = Range.{ .start = 0, .length = 0 }
+    cert.*.authorityAccess = Range.{ .start = 0, .length = 0 }
     cert.*.unknownCritical = false
     cert.*.distrustAfter = 0
     var whole: asn1.Element = undefined
@@ -732,6 +751,36 @@ pub fn altName(cert: *Certificate, tag: u8, wanted: usize, out: *Range) -> bool 
     return false
 }
 
+// The `wanted`th address a certificate names for its issuer's certificate
+// (authorityInfoAccess's caIssuers; a URI as the certificate has it,
+// "http://pki.example/ca.crt"): where it is in the DER. Other access
+// methods (OCSP) and locations that are no URI are passed over.
+pub fn caIssuers(cert: *Certificate, wanted: usize, out: *Range) -> bool {
+    if cert.*.authorityAccess.length == 0 { return false }
+    const data = derOf(cert)
+    var descriptions: asn1.Reader = undefined
+    asn1.readerRange(&descriptions, data, cert.*.authorityAccess.start, cert.*.authorityAccess.start + cert.*.authorityAccess.length)
+    var description: asn1.Element = undefined
+    var seen: usize = 0
+    while asn1.next(&descriptions, &description) {
+        if description.tag != asn1.TAG_SEQUENCE { continue }
+        var parts: asn1.Reader = undefined
+        asn1.readerInit(&parts, data, &description)
+        var method: asn1.Element = undefined
+        var location: asn1.Element = undefined
+        if !asn1.nextIf(&parts, asn1.TAG_OID, &method) || !asn1.next(&parts, &location) { continue }
+        // id-ad-caIssuers (1.3.6.1.5.5.7.48.2) with a
+        // uniformResourceIdentifier ([6]).
+        if !asn1.contentsAre(data, &method, "\x2b\x06\x01\x05\x05\x07\x30\x02") || location.tag != asn1.contextTag(6, false) { continue }
+        if seen == wanted {
+            out.* = contentsRange(&location)
+            return true
+        }
+        seen += 1
+    }
+    return false
+}
+
 // ---------------------------------------------------------------------------
 // The server's identity (RFC 6125, 6.4).
 
@@ -997,6 +1046,112 @@ pub fn distrustAfterIn(text: []const u8) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Certificates as they are passed on: one in DER (application/pkix-cert),
+// several one after another, a certs-only PKCS #7 (application/pkcs7-mime:
+// RFC 5652's SignedData with nobody's signature; RFC 5280, 4.2.2.1 names
+// the two for caIssuers), or either as PEM text.
+
+// The certificates of a PKCS #7 SignedData whose ContentInfo is `element`
+// added to `found`; false when the element is no such thing (then
+// nothing is added).
+fn pkcs7Certificates(data: []const u8, element: *asn1.Element, found: [*]Range, max: usize, count: *usize) -> bool {
+    var parts: asn1.Reader = undefined
+    asn1.readerInit(&parts, data, element)
+    var oid: asn1.Element = undefined
+    var wrapper: asn1.Element = undefined
+    var signed: asn1.Element = undefined
+    // ContentInfo: signedData (1.2.840.113549.1.7.2), [0] SignedData.
+    if !asn1.nextIf(&parts, asn1.TAG_OID, &oid) || !asn1.contentsAre(data, &oid, "\x2a\x86\x48\x86\xf7\x0d\x01\x07\x02") { return false }
+    if !asn1.nextIf(&parts, asn1.contextTag(0, true), &wrapper) { return false }
+    if !asn1.readWithin(data.pointer, wrapper.contentStart, wrapper.end, &signed) || signed.tag != asn1.TAG_SEQUENCE { return false }
+    // SignedData: version, digestAlgorithms, encapContentInfo, then
+    // certificates [0] (what is wanted), crls [1] and signerInfos.
+    var fields: asn1.Reader = undefined
+    asn1.readerInit(&fields, data, &signed)
+    var field: asn1.Element = undefined
+    if !asn1.nextIf(&fields, asn1.TAG_INTEGER, &field) { return false }
+    if !asn1.nextIf(&fields, asn1.TAG_SET, &field) { return false }
+    if !asn1.nextIf(&fields, asn1.TAG_SEQUENCE, &field) { return false }
+    if !asn1.nextIf(&fields, asn1.contextTag(0, true), &field) { return true }
+    var certificates: asn1.Reader = undefined
+    asn1.readerInit(&certificates, data, &field)
+    var certificate: asn1.Element = undefined
+    while asn1.next(&certificates, &certificate) {
+        if certificate.tag == asn1.TAG_SEQUENCE && count.* < max {
+            found[count.*] = rangeOf(&certificate)
+            count.* += 1
+        }
+    }
+    return true
+}
+
+// Where the certificates of DER are: each element a certificate, or a
+// PKCS #7 with some.
+fn derCertificates(data: []const u8, found: [*]Range, max: usize) -> usize {
+    var count: usize = 0
+    var at: usize = 0
+    while at < data.length && count < max {
+        var element: asn1.Element = undefined
+        if !asn1.read(data, at, &element) || element.tag != asn1.TAG_SEQUENCE { break }
+        at = element.end
+        if !pkcs7Certificates(data, &element, found, max, &count) {
+            found[count] = rangeOf(&element)
+            count += 1
+        }
+    }
+    return count
+}
+
+// Every PEM block of `text` labelled CERTIFICATE or PKCS7, decoded one
+// after another into `out`: the length, 0 when there is none or they
+// take more than `room`.
+fn pemToDer(text: []const u8, out: [*]u8, room: usize) -> usize {
+    const begin = "-----BEGIN "
+    const dashes = "-----"
+    const end = "-----END "
+    var written: usize = 0
+    var at: usize = 0
+    while at + begin.length <= text.length {
+        if !sameBytes(text[at .. at + begin.length], begin) {
+            at += 1
+            continue
+        }
+        const labelStart = at + begin.length
+        var labelEnd = labelStart
+        while labelEnd + dashes.length <= text.length && text[labelEnd] != 10 && !sameBytes(text[labelEnd .. labelEnd + dashes.length], dashes) { labelEnd += 1 }
+        if labelEnd + dashes.length > text.length { break }
+        if text[labelEnd] == 10 {
+            at = labelEnd
+            continue
+        }
+        const bodyStart = labelEnd + dashes.length
+        var bodyEnd = bodyStart
+        while bodyEnd + end.length <= text.length && !sameBytes(text[bodyEnd .. bodyEnd + end.length], end) { bodyEnd += 1 }
+        if bodyEnd + end.length > text.length { break }
+        at = bodyEnd + end.length
+        const label = text[labelStart..labelEnd]
+        if !sameBytes(label, "CERTIFICATE") && !sameBytes(label, "PKCS7") { continue }
+        if written + base64.decodedLength(base64.Encoding.base64, bodyEnd - bodyStart) + 1 > room { return 0 }
+        const decoded = base64.decode(base64.Encoding.base64, text[bodyStart..bodyEnd], out + written, false)
+        if decoded.ok { written += decoded.length }
+    }
+    return written
+}
+
+// Where the certificates of `bytes` are (up to `max` into `found`; how
+// many), whichever of the forms above it is. The ranges are in `der`:
+// `bytes` itself when it is DER, else `scratch` with the PEM blocks
+// decoded (room for `room` bytes; as many as `bytes` has are enough).
+// Whether each is a certificate, parse says.
+pub fn certificatesIn(bytes: []const u8, scratch: [*]u8, room: usize, der: *[]const u8, found: [*]Range, max: usize) -> usize {
+    der.* = bytes
+    if bytes.length > 0 && bytes[0] == 48 { return derCertificates(bytes, found, max) }
+    const length = pemToDer(bytes, scratch, room)
+    der.* = scratch[0..length]
+    return derCertificates(scratch[0..length], found, max)
+}
+
+// ---------------------------------------------------------------------------
 // The trust store: anchors, each certificate with its own copy of its
 // DER.
 
@@ -1194,6 +1349,10 @@ const Search = struct {
     gaveUp: bool
     // The first anchor that signed a certificate it may not sign there.
     constrained: isize
+    // The certificates of the chain the search came to whose issuer is
+    // neither an anchor nor among the chain: the ones an issuer may be
+    // fetched for (verifyFetching).
+    orphan: [16]bool
 }
 
 // Whether `issuer`'s key signed `cert`, out of the search's budget:
@@ -1243,6 +1402,8 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
     }
     const store = search.*.store
     const issued = search.*.chain[0].notBefore
+    // Whether an anchor or a certificate of the chain signed this one.
+    var hasIssuer = false
     // An anchor: the certificate itself, or one that signed it.
     var index: usize = 0
     while index < store.*.count {
@@ -1251,7 +1412,9 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
         var total = flags
         if sameCertificate(anchor, current) {
             ends = true
+            hasIssuer = true
         } else if mayHaveIssued(anchor, current) && signedBy(search, current, anchor) {
+            hasIssuer = true
             // The anchor's own constraints hold as an intermediate's do
             // (mozilla::pkix's and OpenSSL's rule too): a CA, keyCertSign,
             // its path length.
@@ -1287,6 +1450,7 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
         if !search.*.used[index] {
             const candidate: *Certificate = &search.*.chain[index]
             if mayHaveIssued(candidate, current) && mayActAsCa(candidate, depth) && signedBy(search, current, candidate) {
+                hasIssuer = true
                 search.*.used[index] = true
                 const done = extend(search, index, depth + 1, if sha1 { flags | INSECURE } else { flags })
                 search.*.used[index] = false
@@ -1296,6 +1460,7 @@ fn extend(search: *Search, at: usize, depth: usize, below: u32) -> bool {
         }
         index += 1
     }
+    if !hasIssuer { search.*.orphan[at] = true }
     return false
 }
 
@@ -1328,11 +1493,7 @@ pub fn verifyChain(store: *TrustStore, chain: [*]Certificate, count: usize, host
 // spent): a chain made to have too many paths is refused, not searched
 // for hours.
 pub fn verifyPath(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, path: *Path) -> u32 {
-    path.*.length = 0
-    path.*.anchor = -1
-    path.*.distrusted = -1
-    path.*.gaveUp = false
-    path.*.constrained = -1
+    noPath(path)
     if count == 0 { return GENERIC_ERROR }
     const flags = leafFlags(&chain[0], host)
     var search: Search = undefined
@@ -1340,38 +1501,651 @@ pub fn verifyPath(store: *TrustStore, chain: [*]Certificate, count: usize, host:
     search.chain = chain
     search.count = count
     search.moment = moment
-    var index: usize = 0
-    while index < CHAIN_MAX {
-        search.used[index] = false
-        index += 1
-    }
-    search.used[0] = true
-    search.found = false
-    search.bestFlags = 0
-    search.longest.length = 0
-    search.longestFlags = 0
-    search.distrusted.distrusted = -1
-    search.distrustedFlags = 0
     search.signatures = 0
     search.gaveUp = false
-    search.constrained = -1
+    begin(&search)
     _ = extend(&search, 0, 0, 0)
-    if search.found {
-        path.* = search.best
-        path.*.gaveUp = search.gaveUp
+    return conclude(&search, flags, path)
+}
+
+fn noPath(path: *Path) -> void {
+    path.*.length = 0
+    path.*.anchor = -1
+    path.*.distrusted = -1
+    path.*.gaveUp = false
+    path.*.constrained = -1
+}
+
+// A search before its first step (again, when issuers were fetched): all
+// but the signatures it has spent, which stay spent.
+fn begin(search: *Search) -> void {
+    var index: usize = 0
+    while index < CHAIN_MAX {
+        search.*.used[index] = false
+        search.*.orphan[index] = false
+        index += 1
+    }
+    search.*.used[0] = true
+    search.*.found = false
+    search.*.bestFlags = 0
+    search.*.longest.length = 0
+    search.*.longestFlags = 0
+    search.*.distrusted.distrusted = -1
+    search.*.distrustedFlags = 0
+    search.*.constrained = -1
+}
+
+// What a search that is over found: its path into `path`, and the
+// chain's flags (`flags` the server certificate's own).
+fn conclude(search: *Search, flags: u32, path: *Path) -> u32 {
+    if search.*.found {
+        path.* = search.*.best
+        path.*.gaveUp = search.*.gaveUp
         path.*.constrained = -1
-        return flags | search.bestFlags
+        return flags | search.*.bestFlags
     }
-    if search.distrusted.distrusted >= 0 {
-        path.* = search.distrusted
-        path.*.gaveUp = search.gaveUp
-        path.*.constrained = search.constrained
-        return flags | search.distrustedFlags | UNKNOWN_CA
+    if search.*.distrusted.distrusted >= 0 {
+        path.* = search.*.distrusted
+        path.*.gaveUp = search.*.gaveUp
+        path.*.constrained = search.*.constrained
+        return flags | search.*.distrustedFlags | UNKNOWN_CA
     }
-    path.* = search.longest
-    path.*.gaveUp = search.gaveUp
-    path.*.constrained = search.constrained
-    return flags | search.longestFlags | UNKNOWN_CA
+    path.* = search.*.longest
+    path.*.gaveUp = search.*.gaveUp
+    path.*.constrained = search.*.constrained
+    return flags | search.*.longestFlags | UNKNOWN_CA
+}
+
+// ---------------------------------------------------------------------------
+// Issuers a server left out, fetched (as browsers do).
+//
+// A server is to send every certificate between its own and a root; some
+// leave one out. Its certificate then says where the issuer's is offered
+// (authorityInfoAccess, caIssuers: an http:// address), and
+// verifyFetching asks the caller's fetcher for it, under these rules:
+//
+//   - only when no path to an anchor was found without (a chain that
+//     verifies, or one whose path ends at an anchor with something wrong,
+//     asks for nothing), and not for a certificate that names itself as
+//     its issuer;
+//   - only an http:// address (the answer is a certificate, signed: it
+//     needs no TLS, and TLS for it would need this very search), without
+//     a user or password, of at most ISSUER_URL_MAX bytes; never another
+//     scheme, whoever names it (the certificate or a redirect);
+//   - at most FETCHES_MAX fetches for one chain (of a certificate's
+//     addresses the first eight are looked at), a redirect counting as
+//     one and held to the same rules, no address asked twice (so a
+//     certificate that names itself, or two that name each other, end
+//     the fetching), each answer at most FETCH_BYTES_MAX bytes (the time
+//     is the fetcher's to bound);
+//   - the answer a certificate in DER or a certs-only PKCS #7, PEM
+//     tolerated (certificatesIn); of it only what may have issued the
+//     certificate asked for (and, of a PKCS #7, what issued those) is
+//     taken, and nothing that the chain has already;
+//   - what is taken joins the chain's candidates, no more: it is trusted
+//     for nothing by itself, and the path must still end at an anchor of
+//     the store and pass every check a path passes. The search's
+//     SIGNATURES_MAX signatures are for all of it together.
+//
+// An issuer that was fetched and then stood on a path that verified to an
+// anchor with nothing wrong is kept for the life of the process (at most
+// KEPT_MAX, in KEPT_ROOM bytes) and tried before the network the next
+// time: kept ones are candidates like fetched ones, nothing more.
+
+pub const FETCHES_MAX: usize = 4
+pub const FETCH_BYTES_MAX: usize = 65536
+pub const ISSUER_URL_MAX: usize = 512
+// The most certificates one chain is given (fetched and kept together),
+// and the most looked at in one answer.
+const JOINED_MAX: usize = 8
+const BUNDLE_MAX: usize = 8
+// The most addresses of one certificate looked at for its issuer.
+const ADDRESSES_MAX: usize = 8
+const ASKED_ROOM: usize = FETCHES_MAX * ISSUER_URL_MAX
+const HOST_ROOM: usize = 80
+
+// What a fetcher says of one fetch.
+pub const Fetched = enum(u8) {
+    // The answer's body is in the buffer (FetchAnswer.length bytes).
+    answer,
+    // The answer sends elsewhere: the address it names, whole (not
+    // relative), is in the buffer.
+    redirect,
+    // The host has no address, or nothing there took the connection.
+    noConnection,
+    // No whole answer in the time the fetcher gives one.
+    timeout,
+    // What came is not HTTP, or ended before it was whole.
+    noAnswer,
+    // A status that is neither 200 nor a redirect (FetchAnswer.status).
+    status,
+    // The answer has more bytes than the buffer.
+    tooLarge,
+    // The fetcher does not fetch such an address.
+    refused,
+}
+
+// Where a fetcher puts what it fetched.
+pub const FetchAnswer = struct {
+    bytes: [*]u8
+    room: usize
+    length: usize
+    status: u32
+}
+
+// What verifyFetching asks for an issuer: `fetch` gets the bytes at `url`
+// (an http:// address as said above, never anything else) into the
+// answer, within a time of its own choosing, and follows no redirect
+// itself. std.http.issuers has one; a test has its own.
+pub const IssuerFetcher = struct {
+    context: usize
+    fetch: fn(context: usize, url: []const u8, answer: *FetchAnswer) -> Fetched
+}
+
+// What became of the last issuer asked for that did not lead on (for
+// explainFetching).
+pub const IssuerOutcome = enum(u8) {
+    // Nothing was asked for, or what was fetched led on.
+    none,
+    // The address is of another scheme than http (https, ldap, ...).
+    notHttp,
+    // It carries a user or a password.
+    credentials,
+    // It is too long, has no host, or characters no address has.
+    badAddress,
+    noConnection,
+    timeout,
+    noAnswer,
+    status,
+    tooLarge,
+    // The answer holds no certificate.
+    notCertificate,
+    // It holds one, which did not issue the certificate asked for (or is
+    // one the chain has already).
+    notIssuer,
+    // FETCHES_MAX fetches were made already.
+    tooMany,
+    // A redirect to an address asked already.
+    circle,
+    noMemory,
+}
+
+// One chain's fetching: the fetcher and where the fetched certificates'
+// DER is kept (issuersInit, issuersFree), and after verifyFetching what
+// it found (for explainFetching).
+pub const Issuers = struct {
+    fetcher: IssuerFetcher
+    allocator: Allocator
+    // The DER of each certificate that joined the chain (the allocator's),
+    // its place in the chain, and whether it came from the network.
+    der: [JOINED_MAX][*]u8
+    derLength: [JOINED_MAX]usize
+    place: [JOINED_MAX]usize
+    fresh: [JOINED_MAX]bool
+    count: usize
+    // The addresses asked of the fetcher, ISSUER_URL_MAX bytes for each.
+    asked: [ASKED_ROOM]u8
+    askedLength: [FETCHES_MAX]usize
+    askedCount: usize
+    outcome: IssuerOutcome
+    status: u32
+    // The host (and port) of the address the outcome is about.
+    host: [HOST_ROOM]u8
+    hostLength: usize
+    // The certificate (its place in the chain) the last fetched ones
+    // were for; -1 for none.
+    pending: isize
+    // What the search ended with.
+    path: Path
+    flags: u32
+    verified: bool
+}
+
+pub fn issuersInit(issuers: *Issuers, allocator: Allocator, fetcher: IssuerFetcher) -> void {
+    issuers.*.fetcher = fetcher
+    issuers.*.allocator = allocator
+    issuers.*.count = 0
+    issuers.*.askedCount = 0
+    issuers.*.outcome = IssuerOutcome.none
+    issuers.*.status = 0
+    issuers.*.hostLength = 0
+    issuers.*.pending = -1
+    issuers.*.flags = 0
+    issuers.*.verified = false
+    noPath(&issuers.*.path)
+}
+
+// Gives the fetched certificates' memory back: the chain they joined
+// must not be looked at after it.
+pub fn issuersFree(issuers: *Issuers) -> void {
+    var index: usize = 0
+    while index < issuers.*.count {
+        issuers.*.allocator.free(issuers.*.der[index], issuers.*.derLength[index], 8)
+        index += 1
+    }
+    issuers.*.count = 0
+    issuers.*.verified = false
+}
+
+// The issuers kept for the life of the process: their DER one after
+// another, under a lock (handshakes run on several threads).
+const KEPT_MAX: usize = 16
+const KEPT_ROOM: usize = 32768
+var keptLock: u32 = 0
+var keptBytes: [KEPT_ROOM]u8 = undefined
+var keptStart: [KEPT_MAX]usize = undefined
+var keptLength: [KEPT_MAX]usize = undefined
+var keptCount: usize = 0
+var keptUsed: usize = 0
+
+// How many issuers are kept.
+pub fn keptIssuers() -> usize {
+    sync.lockWord(&keptLock)
+    const count = keptCount
+    sync.unlockWord(&keptLock)
+    return count
+}
+
+// Forgets the kept issuers (the next chain that lacks one fetches it
+// again).
+pub fn forgetIssuers() -> void {
+    sync.lockWord(&keptLock)
+    keptCount = 0
+    keptUsed = 0
+    sync.unlockWord(&keptLock)
+}
+
+fn keepIssuer(der: []const u8) -> void {
+    if der.length == 0 || der.length > KEPT_ROOM / 4 { return }
+    sync.lockWord(&keptLock)
+    var index: usize = 0
+    var known = false
+    while index < keptCount {
+        if sameBytes(keptBytes[keptStart[index] .. keptStart[index] + keptLength[index]], der) { known = true }
+        index += 1
+    }
+    if !known {
+        // (Full: all are let go, and it fills again.)
+        if keptCount == KEPT_MAX || keptUsed + der.length > KEPT_ROOM {
+            keptCount = 0
+            keptUsed = 0
+        }
+        const into: [*]u8 = &keptBytes
+        std.mem.copy(into + keptUsed, der.pointer, der.length)
+        keptStart[keptCount] = keptUsed
+        keptLength[keptCount] = der.length
+        keptCount += 1
+        keptUsed += der.length
+    }
+    sync.unlockWord(&keptLock)
+}
+
+fn present(chain: [*]Certificate, count: usize, der: []const u8) -> bool {
+    var index: usize = 0
+    while index < count {
+        if sameBytes(derOf(&chain[index]), der) { return true }
+        index += 1
+    }
+    return false
+}
+
+// A certificate's DER copied and parsed onto the chain's end, when there
+// is room for it.
+fn join(issuers: *Issuers, chain: [*]Certificate, count: *usize, room: usize, der: []const u8, fresh: bool) -> bool {
+    if count.* >= room || count.* >= CHAIN_MAX || issuers.*.count >= JOINED_MAX { return false }
+    const memory = issuers.*.allocator.alloc(der.length, 8)
+    if memory == null { return false }
+    const copy = memory.?
+    std.mem.copy(copy, der.pointer, der.length)
+    if !parse(&chain[count.*], copy[0..der.length]) {
+        issuers.*.allocator.free(copy, der.length, 8)
+        return false
+    }
+    const slot = issuers.*.count
+    issuers.*.der[slot] = copy
+    issuers.*.derLength[slot] = der.length
+    issuers.*.place[slot] = count.*
+    issuers.*.fresh[slot] = fresh
+    issuers.*.count += 1
+    count.* += 1
+    return true
+}
+
+// The kept issuers that may have issued the chain's certificate `index`
+// join the chain: whether one did.
+fn recall(issuers: *Issuers, chain: [*]Certificate, count: *usize, room: usize, index: usize) -> bool {
+    var joined = false
+    sync.lockWord(&keptLock)
+    var slot: usize = 0
+    while slot < keptCount {
+        const der = keptBytes[keptStart[slot] .. keptStart[slot] + keptLength[slot]]
+        var candidate: Certificate = undefined
+        if parse(&candidate, der) && mayHaveIssued(&candidate, &chain[index]) && !present(chain, count.*, der) {
+            if join(issuers, chain, count, room, der, false) { joined = true }
+        }
+        slot += 1
+    }
+    sync.unlockWord(&keptLock)
+    return joined
+}
+
+// The fetched issuers on the path that verified are kept.
+fn keepPath(issuers: *Issuers, chain: [*]Certificate, path: *Path) -> void {
+    var slot: usize = 0
+    while slot < issuers.*.count {
+        if issuers.*.fresh[slot] {
+            var step: usize = 0
+            while step < path.*.length {
+                if path.*.indices[step] == issuers.*.place[slot] { keepIssuer(derOf(&chain[issuers.*.place[slot]])) }
+                step += 1
+            }
+        }
+        slot += 1
+    }
+}
+
+// The host (and port) of an address, for the words: what follows "://"
+// up to the path.
+fn hostOf(address: []const u8) -> []const u8 {
+    var start: usize = 0
+    while start + 3 <= address.length && !sameBytes(address[start .. start + 3], "://") { start += 1 }
+    if start + 3 > address.length { return address[0..0] }
+    start += 3
+    var end = start
+    while end < address.length && address[end] != 47 && address[end] != 63 && address[end] != 35 { end += 1 }
+    return address[start..end]
+}
+
+fn failed(issuers: *Issuers, outcome: IssuerOutcome, address: []const u8, status: u32) -> void {
+    issuers.*.outcome = outcome
+    issuers.*.status = status
+    const host = hostOf(address)
+    var length = host.length
+    if length > HOST_ROOM { length = HOST_ROOM }
+    var index: usize = 0
+    while index < length {
+        issuers.*.host[index] = host[index]
+        index += 1
+    }
+    issuers.*.hostLength = length
+}
+
+// Whether an issuer may be fetched from `address`: "http://", a host, no
+// user or password before it, no space, control character, backslash or
+// byte past ASCII anywhere, ISSUER_URL_MAX bytes at most. Why not, else.
+pub fn issuerAddressAllowed(address: []const u8, why: *IssuerOutcome) -> bool {
+    const scheme = "http://"
+    why.* = IssuerOutcome.notHttp
+    if address.length < scheme.length { return false }
+    var index: usize = 0
+    while index < scheme.length {
+        if lower(address[index]) != scheme[index] { return false }
+        index += 1
+    }
+    why.* = IssuerOutcome.badAddress
+    if address.length > ISSUER_URL_MAX { return false }
+    var authority = true
+    var hostLength: usize = 0
+    while index < address.length {
+        const byte = address[index]
+        if byte <= 32 || byte >= 127 || byte == 92 { return false }
+        if authority {
+            if byte == 47 || byte == 63 || byte == 35 {
+                authority = false
+            } else if byte == 64 {
+                why.* = IssuerOutcome.credentials
+                return false
+            } else {
+                hostLength += 1
+            }
+        }
+        index += 1
+    }
+    return hostLength > 0
+}
+
+fn wasAsked(issuers: *Issuers, address: []const u8) -> bool {
+    var slot: usize = 0
+    while slot < issuers.*.askedCount {
+        const from = slot * ISSUER_URL_MAX
+        if sameBytes(issuers.*.asked[from .. from + issuers.*.askedLength[slot]], address) { return true }
+        slot += 1
+    }
+    return false
+}
+
+fn outcomeOf(result: Fetched) -> IssuerOutcome {
+    if result == Fetched.noConnection { return IssuerOutcome.noConnection }
+    if result == Fetched.timeout { return IssuerOutcome.timeout }
+    if result == Fetched.status { return IssuerOutcome.status }
+    if result == Fetched.tooLarge { return IssuerOutcome.tooLarge }
+    if result == Fetched.refused { return IssuerOutcome.badAddress }
+    return IssuerOutcome.noAnswer
+}
+
+// The certificates of an answer that continue the path from the chain's
+// certificate `index` join the chain: whether one did.
+fn takeAnswer(issuers: *Issuers, chain: [*]Certificate, count: *usize, room: usize, index: usize, bytes: []const u8, url: []const u8) -> bool {
+    var found: [BUNDLE_MAX]Range = undefined
+    const ranges: [*]Range = &found
+    var der: []const u8 = bytes
+    var total: usize = 0
+    var scratchLength: usize = 0
+    var scratch: ?[*]u8 = null
+    if bytes.length > 0 && bytes[0] == 48 {
+        total = derCertificates(bytes, ranges, BUNDLE_MAX)
+    } else {
+        // (PEM: decoded into memory of its own, never longer than the text.)
+        scratchLength = bytes.length + 8
+        scratch = issuers.*.allocator.alloc(scratchLength, 8)
+        if scratch == null {
+            failed(issuers, IssuerOutcome.noMemory, url, 0)
+            return false
+        }
+        total = certificatesIn(bytes, scratch.?, scratchLength, &der, ranges, BUNDLE_MAX)
+    }
+    var taken: [BUNDLE_MAX]bool = undefined
+    var clear: usize = 0
+    while clear < BUNDLE_MAX {
+        taken[clear] = false
+        clear += 1
+    }
+    const before = count.*
+    var readable: usize = 0
+    var joined: usize = 0
+    // First what may have issued the certificate asked for, then what
+    // may have issued those (a PKCS #7 with more of the path).
+    var round: usize = 0
+    while round < BUNDLE_MAX {
+        var progress = false
+        var item: usize = 0
+        while item < total {
+            if !taken[item] {
+                const candidateDer = der[found[item].start .. found[item].start + found[item].length]
+                var candidate: Certificate = undefined
+                if parse(&candidate, candidateDer) {
+                    if round == 0 { readable += 1 }
+                    var continues = mayHaveIssued(&candidate, &chain[index])
+                    var other = before
+                    while !continues && other < count.* {
+                        continues = mayHaveIssued(&candidate, &chain[other])
+                        other += 1
+                    }
+                    if continues {
+                        taken[item] = true
+                        if !present(chain, count.*, candidateDer) && join(issuers, chain, count, room, candidateDer, true) {
+                            joined += 1
+                            progress = true
+                        }
+                    }
+                }
+            }
+            item += 1
+        }
+        if !progress { break }
+        round += 1
+    }
+    if scratch != null { issuers.*.allocator.free(scratch.?, scratchLength, 8) }
+    if joined == 0 {
+        failed(issuers, if readable == 0 { IssuerOutcome.notCertificate } else { IssuerOutcome.notIssuer }, url, 0)
+        return false
+    }
+    // (The host is remembered: should what joined not sign the
+    // certificate after all, the words say where it came from.)
+    failed(issuers, IssuerOutcome.none, url, 0)
+    issuers.*.pending = @intCast(isize, index)
+    return true
+}
+
+// Asks the fetcher for the issuer of the chain's certificate `index` at
+// `first`, and at what the answers redirect to: whether a certificate
+// joined the chain.
+fn fetchFrom(issuers: *Issuers, chain: [*]Certificate, count: *usize, room: usize, index: usize, first: []const u8) -> bool {
+    var next: [ISSUER_URL_MAX]u8 = undefined
+    var address = first
+    var redirected = false
+    while true {
+        var why = IssuerOutcome.none
+        if !issuerAddressAllowed(address, &why) {
+            failed(issuers, why, address, 0)
+            return false
+        }
+        if wasAsked(issuers, address) {
+            // (Asked for another certificate before: what became of it
+            // then stands. Come back to by a redirect: a circle.)
+            if redirected { failed(issuers, IssuerOutcome.circle, address, 0) }
+            return false
+        }
+        if issuers.*.askedCount >= FETCHES_MAX {
+            failed(issuers, IssuerOutcome.tooMany, address, 0)
+            return false
+        }
+        const slot = issuers.*.askedCount
+        const from = slot * ISSUER_URL_MAX
+        var copied: usize = 0
+        while copied < address.length {
+            issuers.*.asked[from + copied] = address[copied]
+            copied += 1
+        }
+        issuers.*.askedLength[slot] = address.length
+        issuers.*.askedCount += 1
+        const url = issuers.*.asked[from .. from + address.length]
+        const memory = issuers.*.allocator.alloc(FETCH_BYTES_MAX, 8)
+        if memory == null {
+            failed(issuers, IssuerOutcome.noMemory, url, 0)
+            return false
+        }
+        const buffer = memory.?
+        var answer = FetchAnswer.{ .bytes = buffer, .room = FETCH_BYTES_MAX, .length = 0, .status = 0 }
+        const fetcher = issuers.*.fetcher
+        var result = fetcher.fetch(fetcher.context, url, &answer)
+        // (A fetcher that says it wrote more than the room it was given.)
+        if answer.length > FETCH_BYTES_MAX {
+            answer.length = 0
+            result = Fetched.tooLarge
+        }
+        if result == Fetched.answer {
+            const joined = takeAnswer(issuers, chain, count, room, index, buffer[0..answer.length], url)
+            issuers.*.allocator.free(buffer, FETCH_BYTES_MAX, 8)
+            return joined
+        }
+        if result == Fetched.redirect && answer.length > 0 && answer.length <= ISSUER_URL_MAX {
+            // The address the answer sends to: held to the same rules
+            // above, and one more of the fetches.
+            copied = 0
+            while copied < answer.length {
+                next[copied] = buffer[copied]
+                copied += 1
+            }
+            address = next[0..answer.length]
+            redirected = true
+            issuers.*.allocator.free(buffer, FETCH_BYTES_MAX, 8)
+            continue
+        }
+        issuers.*.allocator.free(buffer, FETCH_BYTES_MAX, 8)
+        failed(issuers, if result == Fetched.redirect { IssuerOutcome.badAddress } else { outcomeOf(result) }, url, answer.status)
+        return false
+    }
+    return false
+}
+
+// An issuer for the chain's certificate `index`: of the kept ones, else
+// fetched from the addresses it names. Whether a certificate joined.
+fn issuerFor(issuers: *Issuers, chain: [*]Certificate, count: *usize, room: usize, index: usize) -> bool {
+    const tip: *Certificate = &chain[index]
+    if sameBytes(bytesOf(tip, tip.*.issuer), bytesOf(tip, tip.*.subject)) { return false }
+    if count.* >= room || count.* >= CHAIN_MAX || issuers.*.count >= JOINED_MAX { return false }
+    // What was fetched for it before did not sign it (it is still
+    // without an issuer).
+    if issuers.*.pending == @intCast(isize, index) {
+        issuers.*.outcome = IssuerOutcome.notIssuer
+        issuers.*.pending = -1
+    }
+    if recall(issuers, chain, count, room, index) { return true }
+    var wanted: usize = 0
+    var address: Range = undefined
+    while wanted < ADDRESSES_MAX && caIssuers(tip, wanted, &address) {
+        wanted += 1
+        if fetchFrom(issuers, chain, count, room, index, bytesOf(tip, address)) { return true }
+    }
+    return false
+}
+
+// verifyPath for a chain whose server may have left an issuer out:
+// `chain` has room for `room` certificates, `count` of them the server's
+// (its own first); when no path to an anchor is found among them, the
+// issuer of the certificate the path stopped at is asked of `issuers`'
+// fetcher (the rules above), joins the chain (`count` grows) and the
+// search goes on, until a path is found or nothing more can be fetched.
+// The flags as verifyPath gives them; the path, and what became of the
+// fetching, are in `issuers` for explainFetching. The certificates that
+// joined live until issuersFree (or the next verifyFetching with the
+// same `issuers`, which begins with it: `count` is then the server's
+// alone again).
+pub fn verifyFetching(store: *TrustStore, chain: [*]Certificate, count: *usize, room: usize, host: []const u8, moment: i64, issuers: *Issuers) -> u32 {
+    issuersFree(issuers)
+    noPath(&issuers.*.path)
+    issuers.*.askedCount = 0
+    issuers.*.outcome = IssuerOutcome.none
+    issuers.*.status = 0
+    issuers.*.hostLength = 0
+    issuers.*.pending = -1
+    issuers.*.flags = GENERIC_ERROR
+    issuers.*.verified = true
+    if count.* == 0 { return GENERIC_ERROR }
+    const flags = leafFlags(&chain[0], host)
+    var search: Search = undefined
+    search.store = store
+    search.chain = chain
+    search.moment = moment
+    search.signatures = 0
+    search.gaveUp = false
+    while true {
+        search.count = count.*
+        begin(&search)
+        _ = extend(&search, 0, 0, 0)
+        // A path to an anchor (whatever its flags), the signatures
+        // spent, or an anchor that distrusts the chain: nothing is
+        // fetched.
+        if search.found || search.gaveUp || search.distrusted.distrusted >= 0 { break }
+        // The certificate the longest path stopped at first, then every
+        // other the search came to that has no issuer.
+        const tip = search.longest.indices[search.longest.length - 1]
+        var joined = search.orphan[tip] && issuerFor(issuers, chain, count, room, tip)
+        var index: usize = 0
+        while !joined && index < search.count && index < CHAIN_MAX {
+            if index != tip && search.orphan[index] { joined = issuerFor(issuers, chain, count, room, index) }
+            index += 1
+        }
+        if !joined { break }
+    }
+    if search.found {
+        issuers.*.outcome = IssuerOutcome.none
+        // (Kept: only what stood on a path with nothing wrong.)
+        if search.bestFlags == 0 { keepPath(issuers, chain, &search.best) }
+    }
+    issuers.*.flags = conclude(&search, flags, &issuers.*.path)
+    return issuers.*.flags
 }
 
 // ---------------------------------------------------------------------------
@@ -1597,86 +2371,155 @@ pub fn explain(store: *TrustStore, chain: [*]Certificate, count: usize, host: []
     }
     var path: Path = undefined
     const flags = verifyPath(store, chain, count, host, moment, &path)
-    if flags == 0 { return 0 }
+    explainPath(&words, store, chain, host, moment, flags, &path, null)
+    return words.length
+}
+
+// The same of a chain verifyFetching looked at (`count` as it left it),
+// from what it found: and after an authority that stayed unknown, what
+// became of the issuer asked for: "unknown authority (WR2); the issuer
+// could not be fetched from pki.example (status 404)", "...; the
+// certificate fetched from pki.example is not the issuer", "...; the
+// issuer's address is not http://". The host is the certificate's text:
+// written as the names are, "?" for what is not shown.
+pub fn explainFetching(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, issuers: *Issuers, out: [*]u8, room: usize) -> usize {
+    if count == 0 || !issuers.*.verified { return explain(store, chain, count, host, moment, out, room) }
+    var words = Words.{ .out = out, .room = room, .length = 0 }
+    explainPath(&words, store, chain, host, moment, issuers.*.flags, &issuers.*.path, issuers)
+    return words.length
+}
+
+// What became of the issuer asked for, after "unknown authority (...)".
+fn sayFetching(words: *Words, issuers: *Issuers) -> void {
+    const outcome = issuers.*.outcome
+    if outcome == IssuerOutcome.none { return }
+    const from = issuers.*.host[0..issuers.*.hostLength]
+    if outcome == IssuerOutcome.notHttp {
+        say(words, "; the issuer's address is not http://")
+    } else if outcome == IssuerOutcome.credentials {
+        say(words, "; the issuer's address has a user or password in it")
+    } else if outcome == IssuerOutcome.badAddress {
+        say(words, "; the issuer's address cannot be used")
+    } else if outcome == IssuerOutcome.circle {
+        say(words, "; the issuer's address redirects to one asked already")
+    } else if outcome == IssuerOutcome.tooMany {
+        say(words, "; no more than ")
+        sayNumber(words, @intCast(i64, FETCHES_MAX), 0)
+        say(words, " issuers are fetched for a chain")
+    } else if outcome == IssuerOutcome.noMemory {
+        say(words, "; no memory to fetch the issuer")
+    } else if outcome == IssuerOutcome.notCertificate {
+        say(words, "; what ")
+        say(words, from)
+        say(words, " sent for the issuer is not a certificate")
+    } else if outcome == IssuerOutcome.notIssuer {
+        say(words, "; the certificate fetched from ")
+        say(words, from)
+        say(words, " is not the issuer")
+    } else {
+        say(words, "; the issuer could not be fetched from ")
+        say(words, from)
+        if outcome == IssuerOutcome.noConnection {
+            say(words, " (no connection)")
+        } else if outcome == IssuerOutcome.timeout {
+            say(words, " (no answer in time)")
+        } else if outcome == IssuerOutcome.status {
+            say(words, " (status ")
+            sayNumber(words, @intCast(i64, issuers.*.status), 0)
+            say(words, ")")
+        } else if outcome == IssuerOutcome.tooLarge {
+            say(words, " (more than ")
+            sayNumber(words, @intCast(i64, FETCH_BYTES_MAX / 1024), 0)
+            say(words, " KiB)")
+        } else {
+            say(words, " (no answer that is HTTP)")
+        }
+    }
+}
+
+// The words for `flags` and the path a search found.
+fn explainPath(words: *Words, store: *TrustStore, chain: [*]Certificate, host: []const u8, moment: i64, flags: u32, found: *Path, issuers: ?*Issuers) -> void {
+    if flags == 0 { return }
+    const path = found.*
     const leaf: *Certificate = &chain[0]
     if (flags & UNKNOWN_CA) != 0 {
         if path.distrusted >= 0 {
             const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.distrusted)]
-            say(&words, "authority not trusted for certificates issued after ")
-            sayTime(&words, anchor.*.distrustAfter)
-            say(&words, " (")
-            sayName(&words, anchor, anchor.*.subject)
-            say(&words, ")")
+            say(words, "authority not trusted for certificates issued after ")
+            sayTime(words, anchor.*.distrustAfter)
+            say(words, " (")
+            sayName(words, anchor, anchor.*.subject)
+            say(words, ")")
         } else if path.constrained >= 0 {
             const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.constrained)]
-            say(&words, "authority not allowed to issue this chain (")
-            sayName(&words, anchor, anchor.*.subject)
-            say(&words, ")")
+            say(words, "authority not allowed to issue this chain (")
+            sayName(words, anchor, anchor.*.subject)
+            say(words, ")")
         } else {
             const top: *Certificate = &chain[path.indices[if path.length > 0 { path.length - 1 } else { 0 }]]
-            say(&words, "unknown authority (")
-            sayName(&words, top, top.*.issuer)
-            if sameBytes(bytesOf(top, top.*.issuer), bytesOf(top, top.*.subject)) { say(&words, ", self-signed") }
-            say(&words, ")")
+            say(words, "unknown authority (")
+            sayName(words, top, top.*.issuer)
+            if sameBytes(bytesOf(top, top.*.issuer), bytesOf(top, top.*.subject)) { say(words, ", self-signed") }
+            say(words, ")")
         }
+        if issuers != null { sayFetching(words, issuers.?) }
         if path.gaveUp {
-            say(&words, "; the search for a path stopped after ")
-            sayNumber(&words, @intCast(i64, SIGNATURES_MAX), 0)
-            say(&words, " signatures")
+            say(words, "; the search for a path stopped after ")
+            sayNumber(words, @intCast(i64, SIGNATURES_MAX), 0)
+            say(words, " signatures")
         }
     }
     if (flags & BAD_IDENTITY) != 0 {
-        separate(&words)
-        say(&words, "not for ")
-        say(&words, host)
-        say(&words, " but for ")
-        sayHostNames(&words, leaf)
+        separate(words)
+        say(words, "not for ")
+        say(words, host)
+        say(words, " but for ")
+        sayHostNames(words, leaf)
     }
     if (flags & (EXPIRED | NOT_ACTIVATED)) != 0 {
         if (flags & EXPIRED) != 0 {
-            const cert = outOfTime(store, chain, &path, moment, EXPIRED)
-            separate(&words)
+            const cert = outOfTime(store, chain, found, moment, EXPIRED)
+            separate(words)
             if cert != null {
-                say(&words, "expired on ")
-                sayTime(&words, cert.?.*.notAfter)
-                say(&words, " (")
-                sayName(&words, cert.?, cert.?.*.subject)
-                say(&words, ")")
+                say(words, "expired on ")
+                sayTime(words, cert.?.*.notAfter)
+                say(words, " (")
+                sayName(words, cert.?, cert.?.*.subject)
+                say(words, ")")
             } else {
-                say(&words, "expired")
+                say(words, "expired")
             }
         }
         if (flags & NOT_ACTIVATED) != 0 {
-            const cert = outOfTime(store, chain, &path, moment, NOT_ACTIVATED)
-            separate(&words)
+            const cert = outOfTime(store, chain, found, moment, NOT_ACTIVATED)
+            separate(words)
             if cert != null {
-                say(&words, "not valid before ")
-                sayTime(&words, cert.?.*.notBefore)
-                say(&words, " (")
-                sayName(&words, cert.?, cert.?.*.subject)
-                say(&words, ")")
+                say(words, "not valid before ")
+                sayTime(words, cert.?.*.notBefore)
+                say(words, " (")
+                sayName(words, cert.?, cert.?.*.subject)
+                say(words, ")")
             } else {
-                say(&words, "not valid yet")
+                say(words, "not valid yet")
             }
         }
-        say(&words, "; the clock says ")
-        sayTime(&words, moment)
+        say(words, "; the clock says ")
+        sayTime(words, moment)
         // (2020: before any certificate a server shows now was issued.)
-        if moment < 1577836800 { say(&words, ", it is not set") }
+        if moment < 1577836800 { say(words, ", it is not set") }
     }
     if (flags & INSECURE) != 0 {
-        separate(&words)
-        say(&words, "signed with SHA-1")
+        separate(words)
+        say(words, "signed with SHA-1")
     }
     if (flags & GENERIC_ERROR) != 0 {
-        separate(&words)
+        separate(words)
         if leaf.*.hasExtendedKeyUsage && !leaf.*.serverAuth {
-            say(&words, "not a certificate for a server")
+            say(words, "not a certificate for a server")
         } else if leaf.*.unknownCritical {
-            say(&words, "a critical extension this system does not know")
+            say(words, "a critical extension this system does not know")
         } else {
-            say(&words, "not usable")
+            say(words, "not usable")
         }
     }
-    return words.length
 }

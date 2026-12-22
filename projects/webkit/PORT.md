@@ -196,7 +196,11 @@ mlx-cc compiles both as released now:
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
-  http.mlx and websocket.mlx; https and wss through the system's proxy
+  http.mlx and websocket.mlx; an intermediate certificate a server
+  leaves out fetched from the http:// address its certificate names, as
+  browsers do, std.http.issuers: the loader's sessions by
+  std.http.client's `fetchIssuers`, websocket.mlx by
+  tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and

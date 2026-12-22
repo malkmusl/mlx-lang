@@ -24,13 +24,25 @@
 #     GTS Root R1 by GlobalSign), expired, with the old root, or only the
 #     old root trusted; ECDSA P-256 and P-384 and RSA 4096 certificates,
 #     PKCS #1 v1.5, RSA-PSS and ECDSA signatures; the chain out of order
-#     with an unrelated certificate; the intermediate left out (refused:
-#     no AIA fetching); TLS 1.3-only and 1.2-only servers on X25519 and
-#     P-256 (a HelloRetryRequest), a version not in common (the alert
-#     named); a wildcard, 283 names, addresses; a clock not set. The
-#     reasons as tls.explainCertificate words them;
+#     with an unrelated certificate; the intermediate left out (refused
+#     by a client that fetches no issuer); TLS 1.3-only and 1.2-only
+#     servers on X25519 and P-256 (a HelloRetryRequest), a version not in
+#     common (the alert named); a wildcard, 283 names, addresses; a clock
+#     not set. The reasons as tls.explainCertificate words them;
+#   - a server that sends only its own certificate, which names where
+#     its issuer's is offered (authorityInfoAccess, caIssuers), and a
+#     client that fetches it (tls.setIssuerFetcher with std.http.issuers;
+#     the client's --aia), from tools/tls-test/issuers.mlx on 127.0.0.1,
+#     whose requests are checked: the issuer found (DER, PEM, a PKCS #7,
+#     behind a redirect), nothing asked without the switch or when the
+#     chain is whole; missing, too large, slow, another certificate, a
+#     certificate that names its own address again, a redirect in a
+#     circle, an https:// address and one with a user and password
+#     (neither asked), each refused with its reason; the fetched
+#     intermediate trusted for nothing when its root is not;
 #   - wget (projects/wget, std.http.client) saying why the handshake
-#     failed: the authority not trusted, named; the server's alert.
+#     failed: the authority not trusted, named; the server's alert; and
+#     fetching a missing intermediate with no change of its own.
 #
 # Skips (exit 0) when openssl is not installed.
 #
@@ -45,8 +57,10 @@ if ! command -v openssl > /dev/null; then
 fi
 work=$(mktemp -d "$repo_root/mlx-out/check-tls.XXXXXX")
 server_pid=
+issuers_pid=
 cleanup() {
     if [[ -n "$server_pid" ]]; then kill "$server_pid" 2> /dev/null || true; fi
+    if [[ -n "$issuers_pid" ]]; then kill "$issuers_pid" 2> /dev/null || true; fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -54,9 +68,20 @@ failures=0
 
 compiler=$(tools/ensure_compiler.sh)
 "$compiler" --quiet tools/tls-test/client.mlx -o "$work/client" || { echo "FAIL tools/tls-test/client.mlx does not compile"; exit 1; }
+"$compiler" --quiet tools/tls-test/issuers.mlx -o "$work/issuers" || { echo "FAIL tools/tls-test/issuers.mlx does not compile"; exit 1; }
 "$compiler" --quiet projects/wget/main.mlx -o "$work/wget" || { echo "FAIL projects/wget/main.mlx does not compile"; exit 1; }
-tools/tls-test/make_certs.sh "$work/certs"
 certs=$work/certs
+# The issuers' server first: the certificates name its port.
+"$work/issuers" "$certs/aia/issuers" > "$work/issuers.log" 2> "$work/issuers.err" &
+issuers_pid=$!
+tries=0
+until grep -q '^port ' "$work/issuers.log" 2> /dev/null; do
+    tries=$((tries + 1))
+    if [[ $tries -gt 100 ]]; then echo "FAIL tools/tls-test/issuers.mlx did not start"; cat "$work/issuers.err"; exit 1; fi
+    sleep 0.05
+done
+issuers_port=$(sed -n '1s/^port //p' "$work/issuers.log")
+tools/tls-test/make_certs.sh "$certs" "http://127.0.0.1:$issuers_port"
 head -c 1048576 /dev/urandom > "$certs/big.bin"
 big_sum=$(sha256sum < "$certs/big.bin" | cut -d' ' -f1)
 port=$((20000 + RANDOM % 30000))
@@ -65,6 +90,9 @@ port=$((20000 + RANDOM % 30000))
 # certificates' directory (for -WWW's files), logging to $work/server.log.
 serve() {
     port=$((port + 1))
+    # (Emptied here, not only by the server once it runs: the wait below
+    # must not see the ACCEPT of the server before.)
+    : > "$work/server.log"
     (cd "$certs" && exec openssl s_server -accept "$port" -naccept 1 -keylogfile "$work/server.keylog" "$@") > "$work/server.log" 2>&1 &
     server_pid=$!
     local tries=0
@@ -75,7 +103,15 @@ serve() {
     done
 }
 
+# The server ends with its one connection; one no client came to is
+# stopped after ten seconds.
 finish_server() {
+    local tries=0
+    while kill -0 "$server_pid" 2> /dev/null; do
+        tries=$((tries + 1))
+        if [[ $tries -gt 200 ]]; then kill "$server_pid" 2> /dev/null || true; break; fi
+        sleep 0.05
+    done
     wait "$server_pid" 2> /dev/null || true
     server_pid=
 }
@@ -217,7 +253,7 @@ check "P-256 server certificate signed with RSA-PSS SHA-384, salt 48" "flags: 0"
 # shellcheck disable=SC2046
 check "the chain out of order, an unrelated root among it" "flags: 0" -- $(on_world leaf-p384 chain-ec-shuffled) -- "${google[@]}"
 # shellcheck disable=SC2046
-check "the intermediate left out (no AIA fetching)" "flags: 1
+check "the intermediate left out, a client that fetches no issuer" "flags: 1
 reason: unknown authority (WR2)
 failed: bad certificate" -- $(on_world leaf-rsa chain-missing) -- "${google[@]}"
 # shellcheck disable=SC2046
@@ -263,6 +299,107 @@ check "an address not among them" "flags: 2" -- $(on_world leaf-p256 chain-ec) -
 check "a clock before the certificate (unset)" "flags: 4
 failed: bad certificate" -- $(on_world leaf-p256 chain-ec) -- "${google[@]}" --time 1
 
+# A server that sends only its own certificate (make_certs.sh's aia/),
+# which names tools/tls-test/issuers.mlx's server for its issuer's, and a
+# client that fetches it (--aia MILLISECONDS, 0 the default time).
+#
+# asked NAME "REQUEST LINES": what the issuers' server was asked since
+# the last look, exactly.
+asked_lines=1
+asked() {
+    local name=$1 expected=$2 got
+    got=$(tail -n +$((asked_lines + 1)) "$work/issuers.log")
+    asked_lines=$(wc -l < "$work/issuers.log")
+    if [[ "$got" != "$expected" ]]; then
+        echo "FAIL $name: the issuers' server was asked \"$got\", not \"$expected\""
+        failures=$((failures + 1))
+        return
+    fi
+    echo "ok   $name"
+}
+on_aia() { local cert=$1; shift; echo -cert "aia/leaf-$cert.pem" -key aia/leaf.key -www "$@"; }
+from="127.0.0.1:$issuers_port"
+# shellcheck disable=SC2046
+check "only the server's certificate sent, a client that fetches no issuer" "flags: 1
+reason: unknown authority (WA1)
+failed: bad certificate" -- $(on_aia found) -- "${google[@]}"
+asked "nothing asked without the switch" ""
+# shellcheck disable=SC2046
+check "the issuer fetched from where the certificate names it" "chain: 1
+issuers: 1
+flags: 0
+version: TLSv1.3" -- $(on_aia found) -- "${google[@]}" --aia 0
+asked "one request for it" "GET /wa1.crt"
+# shellcheck disable=SC2046
+check "the chain whole: no issuer fetched" "chain: 2
+issuers: 0
+flags: 0" -- $(on_aia found -cert_chain aia/wa1.pem) -- "${google[@]}" --aia 0
+asked "nothing asked for a chain that is whole" ""
+# shellcheck disable=SC2046
+check "the issuer as PEM" "issuers: 1
+flags: 0" -- $(on_aia pem) -- "${google[@]}" --aia 0
+# shellcheck disable=SC2046
+check "the issuer in a PKCS #7, another certificate before it" "issuers: 1
+flags: 0" -- $(on_aia p7) -- "${google[@]}" --aia 0
+# shellcheck disable=SC2046
+check "the issuer behind a redirect" "issuers: 1
+flags: 0" -- $(on_aia moved) -- "${google[@]}" --aia 0
+asked "the redirect followed to http://, one request more" "GET /wa1.pem
+GET /wa1.p7c
+GET /moved/wa1.crt
+GET /wa1.crt"
+# shellcheck disable=SC2046
+check "the fetched intermediate trusted for nothing: its root not in the store" "issuers: 1
+flags: 1
+reason: unknown authority (Mlx Root R1)
+failed: bad certificate" -- $(on_aia found) -- mail.google.test "$world/store-old.pem" --aia 0
+# shellcheck disable=SC2046
+check "the issuer missing" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the issuer could not be fetched from $from (status 404)
+failed: bad certificate" -- $(on_aia missing) -- "${google[@]}" --aia 0
+# shellcheck disable=SC2046
+check "the issuer too large" "flags: 1
+reason: unknown authority (WA1); the issuer could not be fetched from $from (more than 64 KiB)
+failed: bad certificate" -- $(on_aia large) -- "${google[@]}" --aia 0
+# shellcheck disable=SC2046
+check "the issuer slow (three seconds, half a second given)" "flags: 1
+reason: unknown authority (WA1); the issuer could not be fetched from $from (no answer in time)
+failed: bad certificate" -- $(on_aia slow) -- "${google[@]}" --aia 500
+# shellcheck disable=SC2046
+check "another certificate where the issuer's should be" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the certificate fetched from $from is not the issuer
+failed: bad certificate" -- $(on_aia wrong) -- "${google[@]}" --aia 0
+asked "one request each" "GET /wa1.crt
+GET /nothing.crt
+GET /large
+GET /slow/wa1.crt
+GET /other.crt"
+# shellcheck disable=SC2046
+check "a fetched certificate that names its own address for its issuer's" "issuers: 1
+flags: 1
+reason: unknown authority (Mlx Loop CA)
+failed: bad certificate" -- $(on_aia loop) -- "${google[@]}" --aia 0
+asked "asked once, not again" "GET /loop.crt"
+# shellcheck disable=SC2046
+check "a redirect in a circle" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the issuer's address redirects to one asked already
+failed: bad certificate" -- $(on_aia circle) -- "${google[@]}" --aia 0
+asked "asked once, not again" "GET /circle"
+# shellcheck disable=SC2046
+check "an https:// address for the issuer" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the issuer's address is not http://
+failed: bad certificate" -- $(on_aia https) -- "${google[@]}" --aia 0
+# shellcheck disable=SC2046
+check "an address with a user and password" "issuers: 0
+flags: 1
+reason: unknown authority (WA1); the issuer's address has a user or password in it
+failed: bad certificate" -- $(on_aia user) -- "${google[@]}" --aia 0
+asked "neither asked" ""
+
 # wget (std.http.client) says why: check_wget NAME "TEXT" -- SERVER
 # ARGUMENTS; TEXT must be in what it says. Its trust store is the
 # machine's (std.platform's CA_CERTIFICATES), which has none of these
@@ -286,6 +423,14 @@ check_wget() {
 check_wget "wget: the root not trusted, named" ": the TLS handshake failed (certificate: unknown authority (Mlx Old Root CA))" -- $(on_world leaf-rsa chain-cross)
 # shellcheck disable=SC2046
 check_wget "wget: the server's alert, named" ": the TLS handshake failed (the server sent alert 40 handshake_failure)" -- $(on_world leaf-rsa chain-cross -tls1_3 -ciphersuites TLS_AES_128_CCM_SHA256)
+# A missing intermediate is fetched by wget as it is (std.http.client's
+# sessions do): what it then lacks is the root, which this machine's
+# store does not have.
+# shellcheck disable=SC2046
+check_wget "wget: the missing intermediate fetched, its root not trusted" ": the TLS handshake failed (certificate: unknown authority (Mlx Root R1))" -- $(on_aia found)
+asked "wget asked for the issuer" "GET /wa1.crt"
+# shellcheck disable=SC2046
+check_wget "wget: the issuer missing, said" ": the TLS handshake failed (certificate: unknown authority (WA1); the issuer could not be fetched from $from (status 404))" -- $(on_aia missing)
 
 # A megabyte in many records, with its digest compared.
 serve -cert p384.pem -key p384.key -cert_chain intermediate.pem -WWW
