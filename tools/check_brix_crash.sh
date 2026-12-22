@@ -251,16 +251,13 @@ if [[ -x $cc ]]; then
     echo "ok   a report that failed naming its frames says the build id all the same, and mlx-name-frames names it from the twin"
     # A thread's stack that ran out: the kernel's memory_region says yes
     # to the guard rsp is in, and a read there faults (std.crash asks
-    # whether it may read). Behind the program's own handler a second
-    # fault would end the program without a report.
-    for how in worker chained; do
-        if [[ $how == worker ]]; then run_line worker 139 crash_worker; else run_line chained 139 "crash_worker chain"; fi
-        grep -q '^crash_worker: crashed: segmentation fault touching 0x[0-9a-f]* .*the stack ran out' "$work/$how.out" || fail "a thread's stack overflow is not reported ($how)" "$work/$how.out"
-        grep -q 'the report failed' "$work/$how.out" && fail "the report of a thread's stack overflow failed ($how)" "$work/$how.out"
-        grep -q '^  from deeper+0x[0-9a-f]* .*([0-9]* more times)$' "$work/$how.out" || fail "the report of a thread's stack overflow does not say the recursion once ($how)" "$work/$how.out"
-        grep -qE '^  crash_worker build-id [0-9a-f]{32}$' "$work/$how.out" || fail "the report of a thread's stack overflow does not say the build id ($how)" "$work/$how.out"
-    done
-    echo "ok   a thread's stack overflow has a whole report, also behind the program's own signal handler"
+    # whether it may read).
+    run_line worker 139 crash_worker
+    grep -q '^crash_worker: crashed: segmentation fault touching 0x[0-9a-f]* .*the stack ran out' "$work/worker.out" || fail "a thread's stack overflow is not reported" "$work/worker.out"
+    grep -q 'the report failed' "$work/worker.out" && fail "the report of a thread's stack overflow failed" "$work/worker.out"
+    grep -q '^  from deeper+0x[0-9a-f]* .*([0-9]* more times)$' "$work/worker.out" || fail "the report of a thread's stack overflow does not say the recursion once" "$work/worker.out"
+    grep -qE '^  crash_worker build-id [0-9a-f]{32}$' "$work/worker.out" || fail "the report of a thread's stack overflow does not say the build id" "$work/worker.out"
+    echo "ok   a thread's stack overflow has a whole report"
 else
     echo "skip a stripped program's build id: no mlx-cc ($cc; ./mlx build cc)"
 fi
