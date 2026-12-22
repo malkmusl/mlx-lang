@@ -121,7 +121,10 @@
 #     libc_descriptors_brixos.c; SMART-THREADS.md, step K6): 500 opens,
 #     pipe2's O_NONBLOCK past descriptor 500, dup2 to descriptor 3000 and
 #     past the table, F_DUPFD from 700 with the copies below given back,
-#     RLIMIT_NOFILE, close_range over all of them;
+#     RLIMIT_NOFILE, close_range over all of them (in a program that was
+#     given them by execve too); poll and select of 100 descriptors (one
+#     native wait takes 64), of a closed one, of an entry of -1; fopen,
+#     opendir and mmap there; what a closed descriptor's calls say;
 #   - PROT_NONE (tests/threads/libc_protection_brixos.c): mmap's and
 #     mprotect's PROT_NONE are memory_map's reservations, so a touch
 #     faults at its address (a wasm memory's guard: JavaScriptCore makes
@@ -421,9 +424,9 @@ diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.d
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
 run descriptors "cdescriptors"
-printf '500 opens, each a higher descriptor; a read through one past 255 ok\npipe2 O_NONBLOCK past descriptor 500: EAGAIN, a byte ok\ndup2 to descriptor 3000, to itself, past the table ok\nF_DUPFD from 700, the copies below given back ok\nRLIMIT_NOFILE, close_range over all of them ok\ndescriptors ok\nexit 0\n' > "$work/descriptors.expected"
+printf '500 opens, each a higher descriptor; a read through one past 255 ok\npipe2 O_NONBLOCK past descriptor 500: EAGAIN, a byte ok\ndup2 to descriptor 3000, to itself, past the table ok\na closed descriptor'"'"'s dup2, F_GETFD and F_GETFL, dup3 to itself ok\nF_DUPFD from 700, the copies below given back ok\npoll of 100 descriptors: none, the last, one that comes, a closed one ok\npoll with an entry of -1, a state nobody asked for ok\nselect of 99 descriptors past the first 500, of a closed one ok\nfopen, opendir and mmap past descriptor 500 ok\na program given descriptor 3000, its close_range ok\nRLIMIT_NOFILE, close_range over all of them ok\ndescriptors ok\nexit 0\n' > "$work/descriptors.expected"
 diff "$work/descriptors.expected" "$work/descriptors.out" > "$work/descriptors.diff" || fail "descriptors beyond the first 64: $(cat "$work/descriptors.diff")" "$work/descriptors.out"
-echo "ok   descriptors beyond the first 64: 500 opens, pipe2's O_NONBLOCK there, dup2 to descriptor 3000 and past the table, F_DUPFD from 700, RLIMIT_NOFILE, close_range"
+echo "ok   descriptors beyond the first 64: 500 opens, pipe2's O_NONBLOCK there, dup2 to descriptor 3000 and past the table, F_DUPFD from 700, RLIMIT_NOFILE, close_range (after an execve too); poll and select of 100 of them, with a closed one, an entry of -1 and a state nobody asked for; fopen, opendir and mmap there; EBADF for a closed one's dup2, F_GETFD and F_GETFL"
 
 run protection "cprotect" 1200
 printf 'mprotect PROT_NONE in a mapping: a touch faults at its address, the rest keeps its bytes ok

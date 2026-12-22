@@ -12,21 +12,40 @@
      - dup2 to descriptor 3000 (one call, whatever lies between), to
        itself, and past the table (EBADF); O_NONBLOCK goes with a copy
        and not with what takes a descriptor's place;
+     - a closed descriptor: dup2 to itself, F_GETFD and F_GETFL say
+       EBADF; dup3 of a descriptor to itself says EINVAL;
      - fcntl's F_DUPFD from 700: the lowest free descriptor from there
-       on, and the copies below it (nearly 200) given back;
+       on, and the copies below it (nearly 200) given back; from past
+       the table EINVAL;
+     - poll of 100 descriptors (one native wait takes 64): the ready one
+       at the end, a deadline with none ready, a byte that comes while
+       it waits, a closed one; an entry of -1 waits as if it were not
+       there, a state nobody asked for is not told; select over them,
+       and over a closed one (EBADF);
+     - fopen, opendir and mmap through descriptors there;
      - getrlimit's RLIMIT_NOFILE and sysconf's _SC_OPEN_MAX: 4,095;
+     - a program this one's child becomes has descriptor 3000, and its
+       close_range closes it there;
      - close_range from the seventeenth of them on closes all above:
        the next open is that descriptor again.
    Prints "descriptors ok" and exits 0; on a failure, what failed. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 /* (mlx-cc's headers have none of these yet; mlxlibc exports them.) */
 int pipe2(int descriptors[2], int flags);
+int dup3(int from, int to, int flags);
+struct span { long seconds, microseconds; };
+int select(int count, unsigned long* reads, unsigned long* writes, unsigned long* excepts, struct span* limit);
 int close_range(unsigned first, unsigned last, unsigned flags);
 struct limit { unsigned long now, most; };
 int getrlimit(int resource, struct limit* limit);
@@ -36,8 +55,152 @@ static int failures;
 
 static int opened[500];
 
-int main(void)
+static long milliseconds(void)
 {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+/* What the child's program does ("cdescriptors inherited"): descriptor
+   3000 is its parent's; close_range closes it with the rest. */
+static int inherited(void)
+{
+    unsigned char bytes[4];
+    if (pread(3000, bytes, 4, 0) != 4 || bytes[1] != 'E') return 2;
+    if (close_range(3, ~0u, 0) != 0) return 3;
+    errno = 0;
+    if (pread(3000, bytes, 4, 0) != -1 || errno != EBADF) return 4;
+    return open("/system/programs/libmlxc.so.1", O_RDONLY) == 3 ? 0 : 5;
+}
+
+#define MANY 100
+static struct pollfd many[MANY];
+
+/* `many`: copies of the empty pipe's read end, none told yet. */
+static void unready(int reader)
+{
+    for (int k = 0; k < MANY; k++) {
+        if (many[k].fd <= 0) many[k].fd = dup(reader);
+        many[k].events = POLLIN;
+        many[k].revents = 0x7fff;
+    }
+}
+
+static int told(void)
+{
+    int count = 0;
+    for (int k = 0; k < MANY; k++) count += many[k].revents != 0;
+    return count;
+}
+
+static void member(unsigned long* set, int descriptor) { set[descriptor / 64] |= 1ul << (descriptor % 64); }
+
+static int isMember(const unsigned long* set, int descriptor) { return (int)(set[descriptor / 64] >> (descriptor % 64) & 1); }
+
+static void polls(int reader, int writer)
+{
+    int before = failures;
+    int other[2] = { -1, -1 };
+    unsigned char byte;
+    CHECK(pipe2(other, 0) == 0, "a second pipe");
+    unready(reader);
+    int place = many[MANY - 1].fd;
+    many[MANY - 1].fd = other[0];
+    long start = milliseconds();
+    int ready = poll(many, MANY, 60);
+    long took = milliseconds() - start;
+    CHECK(ready == 0 && told() == 0 && took >= 59, "poll of 100, none ready: %d, %d told, after %ld ms", ready, told(), took);
+    CHECK(write(other[1], "y", 1) == 1, "a byte into the second pipe");
+    unready(reader);
+    ready = poll(many, MANY, 5000);
+    CHECK(ready == 1 && told() == 1 && many[MANY - 1].revents == POLLIN, "poll of 100, the last ready: %d, %d told, revents %d", ready, told(), many[MANY - 1].revents);
+    CHECK(read(other[0], &byte, 1) == 1 && byte == 'y', "the byte of the second pipe");
+    int child = fork();
+    if (child == 0) {
+        struct timespec pause = { 0, 80000000 };
+        nanosleep(&pause, 0);
+        _exit(write(other[1], "z", 1) == 1 ? 0 : 1);
+    }
+    unready(reader);
+    start = milliseconds();
+    ready = poll(many, MANY, 60000);
+    took = milliseconds() - start;
+    CHECK(ready == 1 && told() == 1 && many[MANY - 1].revents == POLLIN && took < 30000, "poll of 100, the last ready while it waits: %d, %d told, after %ld ms", ready, told(), took);
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child && status == 0, "the child that writes: %d", status);
+    CHECK(read(other[0], &byte, 1) == 1 && byte == 'z', "the child's byte");
+    unready(reader);
+    many[80].fd = 2999;
+    ready = poll(many, MANY, 60000);
+    CHECK(ready == 1 && told() == 1 && many[80].revents == POLLNVAL, "poll of 100, a closed one: %d, %d told, revents %d", ready, told(), many[80].revents);
+    if (failures == before) printf("poll of 100 descriptors: none, the last, one that comes, a closed one ok\n");
+
+    before = failures;
+    many[80].fd = -1;
+    struct pollfd few[3] = { { -1, POLLIN, 7 }, { reader, POLLIN, 7 }, { writer, POLLIN, 7 } };
+    start = milliseconds();
+    ready = poll(few, 3, 60);
+    took = milliseconds() - start;
+    CHECK(ready == 0 && few[0].revents == 0 && few[1].revents == 0 && few[2].revents == 0 && took >= 59, "poll with an entry of -1 and a state not asked for: %d (%d %d %d) after %ld ms", ready, few[0].revents, few[1].revents, few[2].revents, took);
+    few[2].events = POLLOUT;
+    ready = poll(few, 3, 5000);
+    CHECK(ready == 1 && few[2].revents == POLLOUT, "poll with an entry of -1, the third ready: %d, revents %d", ready, few[2].revents);
+    if (failures == before) printf("poll with an entry of -1, a state nobody asked for ok\n");
+
+    before = failures;
+    unsigned long readers[16];
+    unsigned long writers[16];
+    memset(readers, 0, sizeof readers);
+    memset(writers, 0, sizeof writers);
+    int highest = other[0];
+    for (int k = 0; k < MANY - 1; k++) {
+        if (many[k].fd < 0) continue;
+        member(readers, many[k].fd);
+        if (many[k].fd > highest) highest = many[k].fd;
+    }
+    member(readers, other[0]);
+    CHECK(write(other[1], "s", 1) == 1, "a byte into the second pipe");
+    struct span limit = { 5, 0 };
+    ready = select(highest + 1, readers, writers, 0, &limit);
+    int members = 0;
+    for (int k = 0; k <= highest; k++) members += isMember(readers, k);
+    CHECK(ready == 1 && members == 1 && isMember(readers, other[0]), "select of 99, one ready: %d, %d members", ready, members);
+    CHECK(read(other[0], &byte, 1) == 1 && byte == 's', "the byte select told of");
+    memset(readers, 0, sizeof readers);
+    member(readers, 999);
+    limit.seconds = 5;
+    errno = 0;
+    ready = select(1000, readers, 0, 0, &limit);
+    CHECK(ready == -1 && errno == EBADF, "select of a closed descriptor: %d, errno %d", ready, errno);
+    if (failures == before) printf("select of 99 descriptors past the first 500, of a closed one ok\n");
+    for (int k = 0; k < MANY - 1; k++) if (many[k].fd >= 0) close(many[k].fd);
+    close(place);
+    close(other[0]);
+    close(other[1]);
+}
+
+static void library(const char* path)
+{
+    int before = failures;
+    char bytes[4] = { 0, 0, 0, 0 };
+    FILE* file = fopen(path, "r");
+    CHECK(file != 0 && fileno(file) > 500 && fread(bytes, 1, 4, file) == 4 && bytes[1] == 'E', "fopen past descriptor 500");
+    if (file != 0) CHECK(fclose(file) == 0, "fclose");
+    DIR* directory = opendir("/system/programs");
+    int entries = 0;
+    if (directory != 0) while (readdir(directory) != 0) entries++;
+    CHECK(directory != 0 && entries > 3, "opendir past descriptor 500: %d entries", entries);
+    if (directory != 0) closedir(directory);
+    unsigned char* mapped = mmap(0, 4096, PROT_READ, MAP_PRIVATE, 3000, 0);
+    CHECK(mapped != MAP_FAILED && mapped[1] == 'E', "mmap of descriptor 3000");
+    if (mapped != MAP_FAILED) munmap(mapped, 4096);
+    if (failures == before) printf("fopen, opendir and mmap past descriptor 500 ok\n");
+}
+
+int main(int count_, char** arguments)
+{
+    if (count_ > 1 && strcmp(arguments[1], "inherited") == 0) return inherited();
     const char* path = "/system/programs/libmlxc.so.1";
     unsigned char bytes[8];
     int count = 0;
@@ -81,11 +244,39 @@ int main(void)
     if (failures == before) printf("dup2 to descriptor 3000, to itself, past the table ok\n");
 
     before = failures;
+    errno = 0;
+    CHECK(dup2(2998, 2998) == -1 && errno == EBADF, "dup2 of a closed descriptor to itself: errno %d (not EBADF)", errno);
+    errno = 0;
+    CHECK(fcntl(2998, F_GETFD) == -1 && errno == EBADF, "F_GETFD of a closed descriptor: errno %d (not EBADF)", errno);
+    errno = 0;
+    CHECK(fcntl(2998, F_GETFL) == -1 && errno == EBADF, "F_GETFL of a closed descriptor: errno %d (not EBADF)", errno);
+    errno = 0;
+    CHECK(dup3(first, first, 0) == -1 && errno == EINVAL, "dup3 to itself: errno %d (not EINVAL)", errno);
+    if (failures == before) printf("a closed descriptor's dup2, F_GETFD and F_GETFL, dup3 to itself ok\n");
+
+    before = failures;
     int from = fcntl(first, F_DUPFD, 700);
     CHECK(from == 700, "F_DUPFD from 700 gave %d", from);
     int next = open(path, O_RDONLY);
     CHECK(next == last + 3, "the copies below were not given back: open gave %d, not %d", next, last + 3);
+    errno = 0;
+    CHECK(fcntl(first, F_DUPFD, 4095) == -1 && errno == EINVAL, "F_DUPFD from 4095: errno %d (not EINVAL)", errno);
     if (failures == before) printf("F_DUPFD from 700, the copies below given back ok\n");
+
+    polls(ends[0], ends[1]);
+    library(path);
+
+    before = failures;
+    int child = fork();
+    if (child == 0) {
+        char* const words[] = { "cdescriptors", "inherited", 0 };
+        char* const none[] = { 0 };
+        execve("/system/programs/cdescriptors", words, none);
+        _exit(9);
+    }
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child && status == 0, "the program with this one's descriptors ended with %d", status >> 8);
+    if (failures == before) printf("a program given descriptor 3000, its close_range ok\n");
 
     before = failures;
     struct limit limit = { 0, 0 };
