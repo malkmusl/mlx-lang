@@ -858,8 +858,9 @@ port takes:
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
   plays the recording back into each dirty tile's raster buffer on a
-  `WorkerPool` (half the cores, 1 to 8, `WEBKIT_SKIA_CPU_PAINTING_THREADS`
-  as WebKit reads it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
+  `WorkerPool` (the processors but two, the main thread's and the
+  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
+  it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
   `SkSurface`s on the compositor's side, copying in a buffer's dirty
   rectangle when its painting is complete, and draws them (with the
   damage's culling) for `SkiaCompositingLayer`. On the GPU's compositor

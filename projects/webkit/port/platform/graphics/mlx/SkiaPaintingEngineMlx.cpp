@@ -67,12 +67,13 @@ std::unique_ptr<SkiaPaintingEngine> SkiaPaintingEngine::create(sk_sp<GrContextTh
     return makeUnique<SkiaPaintingEngine>(WTF::move(threadSafeGrContext));
 }
 
-// Half the processor's cores, 1 to 8 (WEBKIT_SKIA_CPU_PAINTING_THREADS, as
-// WebKit's engine reads it, sets it).
+// The processors but two, the main thread's and the compositor's, 1 to 8
+// (WEBKIT_SKIA_CPU_PAINTING_THREADS, as WebKit's engine reads it, sets it):
+// a rendering update's frame waits for the last of its tiles.
 unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
 {
     static unsigned count = [] {
-        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() / 2));
+        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() - 2));
         if (const char* variable = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
             auto value = parseInteger<unsigned>(StringView::fromLatin1(variable));
             if (value && *value >= 1 && *value <= 8)
