@@ -1795,7 +1795,8 @@ decoded in the kernel from the PS/2 mouse (asked for its wheel by the
 IntelliMouse knock) and from every USB mouse's report descriptor
 (`570_kernel_pointer_records_runtime.mlx`,
 `571_kernel_ps2_mouse_runtime.mlx`, `572_kernel_hid_mouse_runtime.mlx`,
-`573_kernel_ps2_port_runtime.mlx` on the host; tools/check_brix_usb.sh
+`573_kernel_ps2_port_runtime.mlx`,
+`725_kernel_ps2_mouse_flick_runtime.mlx` on the host; tools/check_brix_usb.sh
 in QEMU), and a notch of the wheel
 scrolls the window under the pointer (wl_pointer.axis; the desktop
 check turns it over the terminal). The login runs on it too, all native: the
