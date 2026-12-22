@@ -32,6 +32,13 @@
 #     that own them from then on (no node copied: the same addresses);
 #     with `foreign`, a Ref used with a region it is not of: the report
 #     and status 1;
+#   - region_process: 200 regions of memory objects (memfds here) of 500
+#     to 150,000 nodes sent to another process and back, no node copied;
+#     the sender's addresses are not mapped after sendTo, also when the
+#     other end is gone; 6,000 messages that are none of a region's are
+#     refused, and nothing they brought stays open (the fixtures run
+#     with 1,024 descriptors); with `private`, a region of the process's
+#     own memory given to sendTo: the report and status 1;
 #   - frozen_share: Frozen, FrozenSlice, FrozenRegion and Shared, cloned
 #     and ended 80,000 times each by 8 threads that read through their
 #     handles; one handle left at the end, the frozen value ended once;
@@ -39,7 +46,12 @@
 #   - sync_lock_order: the lock-order trap and the wait-under-a-lock
 #     trap. With no argument what is allowed (13); with one, a mistake:
 #     std.crash's report names it ("failed: std.sync: ..."), has the
-#     frames of the lock that was refused, and the status is 1.
+#     frames of the lock that was refused, and the status is 1;
+#   - sync_pi: PiMutex and PiCondition, the raw layer's lock whose word
+#     names its holder: 8 threads, 160,000 additions; 1,000 unlocks with
+#     a waiter, each handing the lock over (the thread that unlocked
+#     cannot take it back); 20,000 numbers through one place under two
+#     conditions; three mistakes, each with its report and status 1.
 #
 # What of the step has no test here yet is said at the end of every run,
 # one WAITING line each with what it waits for (a step that is not
@@ -58,13 +70,14 @@ while [[ $# -gt 0 ]]; do
         *) compiler=$1; shift ;;
     esac
 done
+ulimit -n 1024
 compiler=${compiler:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
 
-fixtures="sync_mutex sync_rwlock sync_condition channel_mpmc channel_cancel region_send frozen_share sync_lock_order"
+fixtures="sync_mutex sync_rwlock sync_condition channel_mpmc channel_cancel region_send region_process frozen_share sync_lock_order sync_pi"
 for fixture in $fixtures; do
     "$compiler" --quiet "tests/threads/$fixture.mlx" -o "$work/$fixture" > "$work/$fixture.build" 2>&1 || fail "$fixture does not build" "$work/$fixture.build"
 done
@@ -83,13 +96,13 @@ run() {
 # How many lines of FILE match PATTERN (0 when none).
 count() { grep -c -e "$1" "$2" || true; }
 
-# trap NAME ARGUMENT TEXT FRAME: sync_lock_order with ARGUMENT ends with
-# status 1, one report whose first line is the failure TEXT, and FRAME
-# among its frames.
+# trap_of NAME ARGUMENT TEXT FRAME [FIXTURE]: FIXTURE (sync_lock_order)
+# with ARGUMENT ends with status 1, one report whose first line is the
+# failure TEXT, and FRAME among its frames.
 trap_of() {
-    local name=$1 argument=$2 text=$3 frame=$4
-    run "$name" 1 "$work/sync_lock_order" "$argument"
-    [[ $(sed -n 1p "$work/$name.out") == "sync_lock_order: failed: std.sync: $text" ]] || fail "run $run_index: $argument: the report's first line is not the failure" "$work/$name.out"
+    local name=$1 argument=$2 text=$3 frame=$4 fixture=${5:-sync_lock_order}
+    run "$name" 1 "$work/$fixture" "$argument"
+    [[ $(sed -n 1p "$work/$name.out") == "$fixture: failed: std.sync: $text" ]] || fail "run $run_index: $argument: the report's first line is not the failure" "$work/$name.out"
     [[ $(count "$frame" "$work/$name.out") -ge 1 ]] || fail "run $run_index: $argument: the report does not have the frame $frame" "$work/$name.out"
 }
 
@@ -111,6 +124,8 @@ while [[ $run_index -lt $runs ]]; do
     run region-foreign 1 "$work/region_send" foreign
     [[ $(sed -n 1p "$work/region-foreign.out") == "region_send: failed: std.sync: a Ref outside the region it is used with (another region's, or none)" ]] || fail "run $run_index: region_send foreign: the report's first line is not the failure" "$work/region-foreign.out"
     [[ $(count '^  from tests/threads/region_send.mlx:[0-9]*:foreign+0x' "$work/region-foreign.out") -eq 1 ]] || fail "run $run_index: region_send foreign: the use is not among the frames" "$work/region-foreign.out"
+    run region-process 13 "$work/region_process"
+    trap_of region-private private "sendTo() of a region that was not made by initShared()" ':sendTo+0x' region_process
     run frozen 13 "$work/frozen_share"
 
     run order-allowed 13 "$work/sync_lock_order"
@@ -123,6 +138,11 @@ while [[ $run_index -lt $runs ]]; do
     trap_of join join "a wait for another thread while a typed lock is held (level 3)" ':join+0x'
     trap_of once once "a typed lock at level 3 taken while one at level LEAF is held (a lock's level is above every held one)" ':onceSlow+0x'
     trap_of try try "TryGuard.data() of a lock that is not held" ':TryGuard(u32, 3).data+0x'
+
+    run pi 13 "$work/sync_pi"
+    trap_of pi-again again "PiMutex.lock() by the thread that holds it" ':lock+0x' sync_pi
+    trap_of pi-foreign foreign "PiMutex.unlock() by a thread that does not hold it" ':unlock+0x' sync_pi
+    trap_of pi-ended ended "the thread that held a PiMutex has ended" ':lock+0x' sync_pi
 done
 echo "ok   Mutex, Guard and TryGuard: 8 threads, 800,000 additions under one mutex; held counts ($runs runs)"
 echo "ok   RwLock, Atomic, Lazy and AtomicOwner under 8 threads: exact counts, every box dropped once ($runs runs)"
@@ -130,8 +150,8 @@ echo "ok   Condition, Latch, Event and Semaphore: 80,000 numbers through a queue
 echo "ok   Channel: 200,000 numbers from 8 senders to 8 receivers, each once; the try forms, close, owners dropped ($runs runs)"
 echo "ok   ${cancel_line#channel_cancel: }; ${storm_line#channel_cancel: storm: }; ${bursts_line#channel_cancel: bursts: } ($runs runs; the last one's numbers)"
 echo "ok   Region: 100 regions of 6,000 to 8,400 linked nodes sent between threads, no copy; a Ref outside its region ends the program ($runs runs)"
+echo "ok   a region between processes: 200 of up to 150,000 nodes sent and sent back, the sender's view gone each time; 6,000 strange messages refused, nothing left open ($runs runs)"
 echo "ok   Frozen, FrozenSlice, FrozenRegion and Shared: 80,000 handles each made and ended by 8 threads; the value ended once ($runs runs)"
 echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"
-echo "WAITING PiMutex: not built, no fixture; it stands on the kernel's owner words (step 18, K3)"
-echo "WAITING a region between processes (Region.initShared, sendTo): not built, no fixture"
+echo "ok   PiMutex and PiCondition: 160,000 additions, 1,000 hand-overs, 20,000 numbers under two conditions; 3 mistakes, each one report and status 1 ($runs runs)"
 echo "WAITING the compile-time forms of the two traps (MLX-E7016, MLX-E7017): the deadlock rules (step 25, L8), not this step's"
