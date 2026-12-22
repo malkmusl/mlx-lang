@@ -334,6 +334,9 @@ _ = list.append(x)               // MLX-E6008: `list` is changed while `v`, a vi
 keep = box.get()                 // MLX-E6007: a borrow is bound where it is declared
 each(&list, |x| { _ = list.append(x.* + 1) })
 // MLX-E6008 (the critic's K4): a block's use of `list` is a borrow in the same argument list
+const p = &list
+each(list.items(), |x| { _ = p.*.append(x.* + 1) })
+// MLX-E6008 (G2's F3): the use of any captured name counts, and a mutable use of `p` stands for `list`
 ```
 
 **R5. Code a thread can reach touches no global that is written
@@ -667,7 +670,7 @@ contains an `@arenaSwitch`.
 | 9 | A scope's cancel and its own body (H4) | a `sibling` wait links its thread block into the current scope's waiter list, as a kernel wait does, with the scope's deadline | the body in `receive` was in no list a canceller walks | IF 9.7 |
 | 10 | A join's park in the pool's counts (H1) | counts as blocked; word waits pass flag `idle` for an idle park and a lock wait, not for a join's park | queued work was left with nobody below the pool's bound (probe: exits 2) | IF 8 (88), RT 2.5 |
 | 11 | Copy-on-write breaks under threads (H5) | a break stores the new frame **without the write bit** until its flush item is complete | with the entry writable at once a third thread writes the new frame while a second still reads the old one | RT 1.7 |
-| 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
+| 12 | `SharedAllocator`; `undefined`; containers (K9, K11) | `SharedAllocator` is `@sealed` with `pub` methods; no `undefined` pointer to a sealed or class-qualified type; a `[*]T` of such a T is indexed only in T's home or in `unsafe`; a class-qualified type is not the element of an unsealed container. *(G2's F4: step 16 as built refuses `undefined` of any type holding such a pointer at any depth, more than these words; the container and `[*]T` rules still name class-qualified T only, proposed for every such element type)* | each made an owner or an immutable address nobody made | IF 5.3, IF 2.1 |
 | 13 | K2 is two steps | **K2a** (what needs no second thread) and **K2** | each passes the existing checks alone (H8) | IF 10 |
 | 14 | Thread ids | a process's first thread in its process's slot when free, else the lowest free slot; any other thread the lowest free slot (K1's passes run in their processes' order as before, and a zombie keeps its process's slot); an id is unique among live threads and **repeats after 262,144 starts in one slot**; nothing in std may rely on an id after its thread ended (joins go by the pair, alerts by the ticket, an owner's end decides its waiters `owner_gone` there) | H7 | IF 8 (90) |
 | 15 | Nebula | its source lands on L6a's serial tasks (step N1) and is measured when the pool arrives (S3), with no source change between | the first user exercises the rules before the pool exists | IF 10 |
@@ -4617,8 +4620,17 @@ is class-qualified. Large.
 **17. L4: borrows** (LANG 4.3). `sema/borrows.mlx` (new),
 `ir/escape.mlx` (`RETURNED`), `ir/thread_check.mlx` (new; its
 borrow-argument part), `std/src/owned.mlx` (new: `Box`, `List`). With
-K4's rule: a sequential block's use of a captured class-qualified
-binding is a borrow in the call's argument list. *Tests*: refused
+K4's rule in the words that close F3 (G2's review; LANG 4.3
+"Sequential literals"): a sequential literal's use of **any** captured
+name (a class-qualified binding, a borrow binding of pointer type such
+as `const p = &list`, any other) is a borrow of that binding in the
+argument list of the call that receives the literal, mutable when the
+body uses it mutably; a mutable use stands for one of every ancestor
+(d′), so the two-borrows rule compares ancestors, not only owners. (The
+head start's spec text, `threads-l4` "Frozen", already says "a captured
+name"; its fixture `e6008_block_same_call` and its plan text still say
+"class-qualified binding", and it has no fixture for the `p` and `q`
+shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*: refused
 `threads/e6007_*`, `e6008_*` (among them `each(&list, |x| {
 list.append(...) })`); runs `owned_box_runtime`,
 `borrow_binding_runtime`. *Single-threaded*: (Ic), and no new
@@ -5091,7 +5103,7 @@ showing their Linux calls. Nothing native learns a Linux shape. Large.
 | K1 | a by-value aggregate parameter is the caller's storage, captured by reference | copied into the context | L6a |
 | K2 | `@atomicRmw` on a pointer makes an address from an integer | `xchg` only outside `unsafe` | L1 |
 | K3 | the system call layer makes an address in the kernel | 3.6 #1 | L1 |
-| K4 | a `@Block` changes an owner another argument borrows | its use is a borrow in the argument list | L4 |
+| K4 | a `@Block` changes an owner another argument borrows | the use of any captured name is a borrow in the argument list, a mutable use one of every ancestor (the critic's "class-qualified binding" missed `const p = &list`: G2's F3) | L4 |
 | K5 | a `var` of shared class captured by reference and written | `const` only | L6a |
 | K6 | the language document one round behind | 3.6 #2, #6; this document | — |
 | K7 | L0 changes programs; no rule for field targets | the four sentences of step 14; the gate in step 21 | L0, L6a |
@@ -5152,21 +5164,29 @@ preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
 | F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32) | L6a (21); L12a (28) inherits it |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value; the container rule for such elements | L3 (16) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open) | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry | L6a (21) |
 | F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
-| F8 | the class of a struct with a `@shared` place and an owner is given twice (LANG 3.2) | shared wins | L3 (16) |
+| F8 | the class of a struct with a `@shared` place and an owner is given twice (LANG 3.2) | proposed "shared wins"; step 16 as built decides **transferable** (the weakest member, `shared` before `immutable`), which is sound too: the follow-up proposes LANG follow the code | L3 (16) |
 | F9 | a local `const` `@shared` place (K5's advice) is not said to be a place | one sentence in LANG 3.4 and a fixture | L3 (16) |
 | F10 | decision 5.4 (b) has no meaning for `parallel_*` (no join) | for the owner, at 5.4 | — |
 | F11 | "no access to another thread's frame or arena" is too strong | corrected in section 1 and LANG 2.4 | — |
 | G1 | a view held by a statement head (a `for` operand, a payload capture) is no borrow binding; the body changes or moves the owner | the statement declares a borrow binding for its body; its captures are borrow bindings | L4 (17) |
 | G2 | a view and a mutable use or a move of its owner in one expression outside an argument list (`list.items()[grow(&list)]`) | the two-borrows rule is said of one full expression | L4 (17) |
 | G3 | K1 names structs and arrays; a by-value tuple is the caller's storage too (exits 2 today) | every by-value parameter is copied into the context | L6a (21) |
-| G4 | a generic function's body is not checked for moves (today, and step 14 as built: a double drop builds) and step 17's walk has no types for it | the move states and R4 per instance, or such generic functions refused in the regime until then | L0 (14), L4 (17); before 21 |
+| G4 | a generic function's body is not checked for moves (today, and step 14 as built: a double drop builds) and step 17's walk has no types for it | the move states and R4 per instance, or such generic functions refused in the regime until then. The follow-up: a defect of the compiler as merged, for every program (double drop, use after drop, copies of an owner: `probes/g2/today/generic_*`); sema skips the body in `sema/functions.mlx` (`isGeneric`, in `root` and `analyzeAggregateMethods`); recommended way (b) first, a per-instance check in the lowering | L0 (14), L4 (17); before 21 |
 | G5 | "non-copyable" in R4 and the table, while step 14 keeps arrays, optionals and error unions of owners copyable to the type store | non-copyable for R4: holds a non-copyable type by value | L4 (17) |
 | G6 | derived borrows name aggregates, tuples, optionals, not unions or error unions | "any value built from a borrow" | L4 (17) |
 | G7 | T1's `pipeline` row does not say its build literal is called once | "called exactly once", as `scope`'s row | S4 (32) |
+
+**The follow-up** (G2-REVIEW.md, "The follow-up"): each finding's
+sentence is written where its rule lives (LANG, IF 4 and 5.1), marked as
+proposed, with a refused and an accepted fixture in
+`probes/g2/fixtures/` and its check against the 120 probes; K4's words
+are the same in LANG, 2.2, 4.6 and step 17; G4 is described as a defect
+of the compiler as merged with its two ways out; the checklist of what
+steps 16, 17 and 21 must build because of G2 closes G2-REVIEW.md.
 
 ---
 
