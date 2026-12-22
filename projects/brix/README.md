@@ -3848,7 +3848,10 @@ each with a serial number never used again, which its mappings
 record), files mapped (node_map: the
 file's own pages, copy on write, so every view and the file share them
 until one writes), groups (group_join; a group
-handle in front of the session, an event to all of it). Native programs
+handle in front of the session, an event to all of it; process_group,
+call 110, gives a handle to the group a process is in, to hand on: a
+service starts a command in the job of whoever asked it, which is how
+priv works). Native programs
 see brixOS's own layout (/temporary; /tmp is the Linux layer's).
 std.os.brix for programs; projects/brix/tools/native, events, objects
 and kinds show them (tools/check_brix.sh compares their lines). A handle names a slot of the process's table and
@@ -4457,6 +4460,82 @@ in sentinel's place (still locked, the card says so) and the right one
 (the desktop is back), has another user ask with the right password
 (refused), has a locker die without unlocking (still locked; Super+L
 starts umbra again) and finds neither password in a log.
+
+## priv: one command as root
+
+The desktop runs as the user `brix`. `priv` (projects/brix/priv) runs one
+command as root for whoever the system's settings allow it to; no program
+is set-uid, and it exists on brixOS alone:
+
+    priv COMMAND [ARGUMENT ...]      as root
+    priv -u USER COMMAND ...         as another account
+    priv                             a shell as root (priv -s says the same;
+                                     -u USER: as that account)
+    priv -n COMMAND ...              never asks for a password: fails instead
+    priv -k                          forgets the passwords given
+
+The command has the caller's input, output, errors, terminal and working
+directory and is part of the job the shell made of priv: Ctrl-C, Ctrl-Z,
+`fg`, `bg` and a window's size reach it as any command, full screen
+programs work, the window's end is its end too. priv ends as it ended,
+with its exit status or by the event that ended it (1: not allowed, 126
+and 127: not run, as a shell says them). Its environment is new: PATH of
+the system, HOME, USER and SHELL of the account, and of the caller's only
+TERM and the language (LANG, LANGUAGE, LC_...), when they are plain words.
+
+Who may is in **/system/settings/privileges** (projects/brix/settings/
+privileges in the image), a rule a line:
+
+    user NAME | group NAME  [as ACCOUNT] [command /FULL/PATH] [no-password]
+
+A rule permits; what none permits is refused. `as` narrows it to one
+account, `command` to one program (whatever its arguments: a program that
+starts others, a shell or an editor, is no limit). A damaged line permits
+nothing and is noted in the kernel's log; nor does the file permit
+anything when anybody but root may write it. The image permits the
+members of the group `admin` (/system/settings/groups: brix), with their
+password. A change holds from the next request on.
+
+How it works: the service **privd** (service.mlx, priv.service; root)
+listens on /system/services/priv, a directory that is root's alone, so
+nobody else can listen there. priv is a program without any right of its
+own. It sends what is to run with handles to its input, output, errors,
+terminal, directory and group (wire.mlx). privd takes who asks from the
+kernel (channel_peer: the user and group of the process at the other
+end), never from the message, and has priv ask for the caller's own
+password; priv sends it only after channel_peer has said that the far end
+is user 0. It is checked against /system/settings/shadow by sentinel's own
+code (projects/desktop/login/authentication.mlx) and wiped on both sides.
+privd's child joins the caller's group, takes the account's identity and
+gives way to the command (command.mlx). A wrong password costs its user
+two seconds and nobody else any time, the third one ends the request;
+eight requests a user and sixteen in all can be open at once.
+
+A right password holds for five minutes for the same user at the same
+terminal. The terminal is the kernel's number of the session handle that
+came with the request (node_info; no two terminals of a boot have the
+same), and it holds only for a session pair, a window of the terminal or
+of mlx-console: the serial line is the machine's, whoever logs in on it,
+so there the password is asked each time.
+
+Every use and every refusal is a line in the kernel's log (system_note;
+`cat /devices/klog`) and in /temporary/logs/priv.log: who, which program,
+as whom, allowed or not; never the arguments, which may hold secrets. Of
+one user's refusals eight a minute have a line each.
+
+Not kept from the caller: the umask (022) and variables a window program
+needs (WAYLAND_DISPLAY, XDG_RUNTIME_DIR), so priv starts no window
+programs. The kernel knows one group for a process, so the command is in
+its account's own group alone. What another process sends to priv (`kill`)
+goes on to the command itself, not to what that has started.
+
+tools/check_brix_priv.sh boots a small image and types at its serial
+shell, as brix, as a user in no group and as one with a single command:
+the right and the wrong password, the exit status, pipes, Ctrl-C, Ctrl-Z
+and fg, the environment, a false service (told nothing), the log, and
+that the password is nowhere on the line; projects/brix/tools/privtest
+does there what needs terminals of its own (the five minutes, a changed
+size, a window's end).
 
 ## Next
 
