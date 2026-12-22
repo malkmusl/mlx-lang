@@ -1536,6 +1536,11 @@ QEMU only.
 - What is lent is found in one look: a holder's lenders are in the
   order of their ranks. The host test holds the lending against a model
   of the ranks alone (60,000 steps, most of its waits lend).
+- Found by the step's review: a holder more than 8 threads down a row
+  of lenders kept a rank with the last of its lenders gone, for good
+  (thread.mlx, `unlend`; no program could meet it while every rank is
+  8). Fixed, with rows of up to 15 lenders and a random run with rings
+  in the host test (`rows`, `ringRun`), which fails without the fix.
 - `read` and `write` of a stream take the position `STREAM_NOW` (all
   ones less one): `would_block` where they would wait. mlxlibc's
   non-blocking reads and writes are that one call: asked in two, a
