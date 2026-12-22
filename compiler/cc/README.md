@@ -536,7 +536,7 @@ overloads of their own, constructors (initializer lists, member default
 initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
-`break` and `continue`), for temporaries at the end of their
+`break`, `continue` and `goto`), for temporaries at the end of their
 expression, for parameters passed by value, by `delete` and
 `delete[]`, static data members and static member functions, nested
 classes, enums and typedefs of a class, friends (declared in the class,
