@@ -4868,16 +4868,17 @@ access through the address would be the kernel's own page fault with a
 bucket's lock held (G4's part 3 model, `BY_FRAME`; G4-MODELS-3-5.md F1).
 So a hand-over decides its waiter and writes the word under the
 bucket's lock and only then takes the queue's lock to make the thread
-ready (K3, under the big lock, makes it ready first; F2). These go
-the old way, under the big lock: a call that finds the page not
-present or with an incomplete flush item; a call that writes the word (a hand-over, or the 0 of a
-hand-over that finds no waiter) and finds the page's entry without the
-write bit, copy-on-write or a mapping the program may only read (there
-`prepare(.., true)` makes the page the process's own, or the call is
-refused); a wait with the flag `owner`, and every call on a bucket that
-holds one (priority inheritance follows chains through other threads);
-a wait with the flag `alertable`; and a call with the flag `shared`
-(from step 34: its key is read from the region record). **`thread_alert`
+ready (K3, under the big lock, makes it ready first; F2). These go the
+old way, under the big lock: a call that finds the page not present or
+with an incomplete flush item; a call that writes the word (a hand-over,
+or the 0 of a hand-over that finds no waiter) and finds the page's entry
+without the write bit, copy-on-write or a mapping the program may only
+read (there `prepare(.., true)` makes the page the process's own, or the
+call is refused); a wait with the flag `owner`, and every call on a
+bucket that holds one (priority inheritance follows chains through other
+threads); a wait with the flag `alertable`; and a call with the flag
+`shared` (from step 34: its key is read from the region record).
+**`thread_alert`
 stays under the big lock**: the waits it ends are alertable calls, and
 every one of them runs under that lock (part (1) keeps the object waits
 under it, and an `alertable` word wait goes the old way), while a kept
