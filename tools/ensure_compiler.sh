@@ -1439,6 +1439,38 @@ tells_thread_locals() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 has the memory classes (Smart Threads step L3;
+# spec/00-language/threads.xml): the class constructors as types,
+# `@threadClass` and `@isSendable`, the sealed home, std.shared (std
+# imports std/src/shared.mlx, which an earlier compiler does not read: it
+# took `@sealed(` for a builtin it does not know), and the placement
+# rules, of which one fixture stands for all. The programs exit 13;
+# tests/run_classes.sh holds every fixture.
+types_memory_classes() {
+    local probe status name output works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in thread_class_runtime sealed_home_runtime shared_heap_runtime shared_atomic_runtime global_init_runtime; do
+        status=0
+        if "$1" --quiet -O2 "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7011_shared_holds_local.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7011_shared_holds_local.mlx:20:11: error: MLX-E7011: a \`@shared\` place holds a LOCAL address"* ]] || works=0
+    fi
+    # (The rules a generic function's body is held to by the lowering.)
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7010_generic.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7010_generic.mlx:14:10: error: MLX-E7010: an \`@immutable\` address does not become writable"* ]] || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1512,6 +1544,84 @@ lowers_constants_naming_constants() {
 # element.
 stores_integers_at_their_size() {
     passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
+}
+
+# Whether $1 has the warning channel and the ownership rules (Smart
+# Threads L0, spec/00-language/ownership.xml): tests/threads/
+# warning_channel.mlx compiles with exit status 0, its two MLX-W6002
+# warnings and the line that counts them, and its program exits 13;
+# `--report=ownership` lists a warning with its function; and
+# tests/threads/drop_once_runtime.mlx exits 13 (an explicit `x.deinit()`
+# is a move of `x`: older compilers ran the automatic drop after it, a
+# second `deinit` of the one value, and said nothing of the copies), and
+# tests/threads/move_first_met_runtime.mlx is compiled and exits 13 (the
+# first compiler with the rules refused a `@move` of a binding first met
+# in a loop's body that it read twice).
+warns_of_ownership() {
+    local probe output="" report="" status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/warning_channel.mlx -o "$probe/warned" 2>&1) \
+        && [[ "$output" == *"warning_channel.mlx:21:18: warning: MLX-W6002: "* && "$output" == *"warnings: 2 (W6002: 2)" ]] \
+        && report=$("$1" --quiet --report=ownership tests/threads/warning_channel.mlx 2> /dev/null) \
+        && [[ "$report" == *"W6002 copy tests/threads/warning_channel.mlx:21:18 twice"* ]] \
+        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1 \
+        && "$1" --quiet tests/threads/move_first_met_runtime.mlx -o "$probe/met" > /dev/null 2>&1; then
+        "$probe/warned" > /dev/null 2>&1 || status=$?
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/dropped" > /dev/null 2>&1 || status=$?
+        fi
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/met" > /dev/null 2>&1 || status=$?
+        fi
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
+# Whether $1 keeps the raw boundary (Smart Threads step L1; spec
+# unsafe.xml, RawBoundary): tests/threads/unsafe_fn_runtime.mlx, which
+# declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
+# R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
+# names the calls of an `unsafe fn` outside unsafe in
+# tests/threads/e7004_unsafe_fn_call.mlx, and `--report=raw-wrappers`
+# reads std/src/turns.mlx, which is no program, names its `fillWord` as
+# a function of table T2 and ends with its counts
+# (tests/run_raw_boundary.sh reads both reports). Earlier compilers
+# refused `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew neither
+# report; the first with the audit wanted a `main` for it.
+keeps_the_raw_boundary() {
+    local probe status=0 ok=0 report
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/unsafe_fn_runtime.mlx -o "$probe/run" > /dev/null 2>&1; then
+        "$probe/run" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    [[ $status -eq 13 ]] || ok=1
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-boundary tests/threads/e7004_unsafe_fn_call.mlx 2> /dev/null) || ok=1
+        grep -q '^E7004 unsafe-fn-call tests/threads/e7004_unsafe_fn_call.mlx:' <<< "$report" || ok=1
+    fi
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-wrappers std/src/turns.mlx 2> /dev/null) || ok=1
+        [[ "$(tail -1 <<< "$report")" == "raw wrappers: "* ]] || ok=1
+        grep -q ':fillWord parameter 1 -> .* (table T2)$' <<< "$report" || ok=1
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 forwards a load to a load of its own register class only
+# (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
+# one value of a float and an integer read from the same bytes one after
+# the other (an extern union's f64 and u64), and a call passed both from
+# the first one's register.
+forwards_loads_by_class() {
+    passes_tests "$1" 559_loads_by_class_runtime
 }
 
 # The probes with what each one stands for.
@@ -1602,11 +1712,15 @@ probes=(
     "resolves_aliased_generic_fields|a record's field of a generic container named through an alias (no store a loop's back edge reads left out)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
+    "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
+    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce) and --report=raw-wrappers"
+    "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

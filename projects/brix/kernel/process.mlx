@@ -18,6 +18,7 @@ const events_module = @import("./events.mlx")
 const vfs = @import("./vfs.mlx")
 const console = @import("./console.mlx")
 const archive = @import("./archive.mlx")
+const layout = @import("../layout.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 const User = @import("./bytes.mlx").User
 const Status = @import("./status.mlx").Status
@@ -31,6 +32,7 @@ const Space = memory.Space
 const Region = regions_module.Region
 const RegionKind = regions_module.Kind
 const Regions = regions_module.Regions
+const Image = regions_module.Image
 
 // NUL-terminated strings for a program's argv or envp: their addresses,
 // in the kernel (`owner` none: the shell's) or in the memory of `owner`,
@@ -124,6 +126,7 @@ pub fn placedAgainCount() -> usize { return placedAgain }
 // object's mapping cut at its start moves its page on; any other region's
 // is 0).
 fn objectFrom(region: Region, start: usize) -> usize {
+    if region.kind == RegionKind.IMAGE { return Image.from(region.object, (start - region.start) / Page.SIZE) }
     if region.kind != RegionKind.SHARED { return region.object }
     return regions_module.Shared.from(region.object, (start - region.start) / Page.SIZE)
 }
@@ -357,6 +360,11 @@ pub const Process = struct {
     // registers are its thread's: Thread.forkFrom); false when memory is
     // out.
     pub fn forkFrom(self: *Self, parent: *Self) -> bool {
+        // (The descriptors first: a table with slots beyond the record's
+        // copies them into frames of its own, and when memory for one is
+        // out nothing else is there to take back; Scheduler.discard
+        // closes what was copied, here and when the memory below is out.)
+        if !self.*.files.copyFrom(&parent.*.files) { return false }
         if !self.*.regions.copyFrom(&parent.*.regions) { return false }
         const space = parent.*.space.clone()
         if !space.isValid() {
@@ -387,7 +395,6 @@ pub const Process = struct {
         self.*.programHeaderCount = parent.*.programHeaderCount
         self.*.programEntry = parent.*.programEntry
         self.*.interpreterBase = parent.*.interpreterBase
-        self.*.files.copyFrom(&parent.*.files)
         var k: usize = 0
         while k < parent.*.roleCount {
             self.*.roles[k] = parent.*.roles[k]
@@ -1008,7 +1015,7 @@ pub const Process = struct {
     // no-execute nor SMAP: a page there, the program's and writable for a
     // write, is all an access needs, so the access made again does not
     // fault again.)
-    pub fn fault(self: *Self, address: usize, write: bool) -> bool {
+    pub fn fault(self: *Self, address: usize, write: bool, user: bool) -> bool {
         if address >= USER_LIMIT { return false }
         // A page with a change that is not complete: the thread waits
         // for it, and its access is made again then (nobody gets a new
@@ -1048,6 +1055,11 @@ pub const Process = struct {
                 if write && !regions_module.Shared.writable(found.?.*.object) { return false }
                 return self.sharedPage(found.?.*, address, write)
             }
+            // A page of the program itself: the packed file's (its chunk
+            // unpacked first when it is not: on this processor's way out,
+            // the kernel let go, for the program's own access, which is
+            // made again then; at once for the kernel's).
+            if found.?.*.kind == RegionKind.IMAGE { return self.imagePage(found.?.*, address, write, user) }
             end = found.?.*.end
         }
         if !self.*.space.back(address) { return false }
@@ -1440,6 +1452,32 @@ pub const Process = struct {
 
     // ---- system calls on memory ----
 
+    // madvise(MADV_DONTNEED) on [start, start + length), a range already
+    // checked to lie in the user's half on whole pages: inside one
+    // anonymous mapping its pages are given back (fresh zeroed ones when
+    // touched), as mmapAt's fixed path does; anywhere else nothing is
+    // done. 0, or wait.AGAIN as mmapAt.
+    pub fn dropPages(self: *Self, start: usize, length: usize) -> isize {
+        const size = Page.up(length)
+        if size == 0 { return 0 }
+        const position = self.*.regions.firstFrom(start)
+        if position == regions_module.NONE { return 0 }
+        const r = self.*.regions.at(position)
+        if r.*.kind != RegionKind.ANONYMOUS || r.*.start > start || r.*.end < start + size { return 0 }
+        if self.*.changeCount != 0 {
+            self.reap()
+            const over = self.changeOver(start, start + size)
+            if over != Change.MOST {
+                self.holdCaller(over)
+                return wait.AGAIN
+            }
+        }
+        if !self.beginChange() { return wait.AGAIN }
+        self.giveBack(start, start + size)
+        self.endChange(start, start + size, true)
+        return 0
+    }
+
     // `keep`: a fixed place that is (partly) mapped already stays as it
     // is, and the answer is Status.exists (memory_map's flag 2).
     pub fn mmapAt(self: *Self, address: usize, length: usize, fixed: bool, keep: bool) -> isize {
@@ -1598,7 +1636,82 @@ pub const Process = struct {
             if write && !regions_module.Shared.writable(found.?.*.object) { return false }
             return self.sharedPage(found.?.*, address, write)
         }
+        if found.?.*.kind == RegionKind.IMAGE { return self.imagePage(found.?.*, address, write, false) }
         return self.*.space.back(address)
+    }
+
+    // The page at `address` of `region`, a part of the program that
+    // runs from a packed file of the boot archive (load), mapped from
+    // the file's unpacked chunk: the chunk's frame itself, shared (the
+    // store's, never written: without the write bit, and copy on write
+    // where the segment may be written), or for a write a copy of the
+    // process's own at once. With it the other pages of its chunk that
+    // lie in the region and are not there yet (a fault a chunk, not a
+    // page: they are there to be shared, at no cost but the entries).
+    //
+    // A chunk that is not unpacked yet: when `put_off` (the program's
+    // own access), this processor claims it, unpacks it on its way out
+    // of the kernel, the kernel let go (trap.mlx's unpackClaimed), and
+    // the access is made again (true, with nothing mapped; also while
+    // another processor is at the chunk); else (the kernel's own access,
+    // for a call) it is unpacked here and now. False when the segment
+    // may not be written and `write`, when the chunk cannot be unpacked
+    // (damaged, or no memory: the log says) or memory for the mapping is
+    // out: the program's fault.
+    fn imagePage(self: *Self, region: Region, address: usize, write: bool, put_off: bool) -> bool {
+        const word = region.object
+        const writable = Image.writable(word)
+        if write && !writable { return false }
+        const file = Image.fileOf(word)
+        const page = Page.down(address)
+        const k = Image.pageOf(word) + (page - region.start) / Page.SIZE
+        const store = archive.files()
+        if store.page(file, k) == 0 {
+            if put_off {
+                const got = store.claim(file, k / archive.PAGES, cpu.Cpu.id())
+                vfs.archiveSaid()
+                if got == archive.Chunk.CLAIMED || got == archive.Chunk.BUSY { return true }
+                if got != archive.Chunk.READY { return false }
+            } else if vfs.fileSystem().packedPage(file, k) == 0 {
+                return false
+            }
+        }
+        if !self.mapImage(page, store.page(file, k), writable, write) { return false }
+        // The chunk's other pages in the region.
+        const first = k - k % archive.PAGES
+        var other = first
+        while other < first + archive.PAGES {
+            // (Page `other` of the file is at `at`, when the region
+            // holds it.)
+            if other != k && other >= Image.pageOf(word) {
+                const at = region.start + (other - Image.pageOf(word)) * Page.SIZE
+                if at >= region.end { break }
+                const frame = store.page(file, other)
+                if frame != 0 && self.*.space.pageEntry(at) == 0 { _ = self.mapImage(at, frame, writable, false) }
+            }
+            other += 1
+        }
+        return true
+    }
+
+    // The page at `at` mapped to the boot archive's frame `frame`
+    // (shared, held once more), or to a copy of it of the process's own
+    // (for a write, or when the frame is held by as many as its count
+    // can say); false when `frame` is none or memory is out.
+    fn mapImage(self: *Self, at: usize, frame: usize, writable: bool, write: bool) -> bool {
+        if frame == 0 { return false }
+        const frames = memory.allFrames()
+        if !write && frames.share(frame) {
+            if self.*.space.map(at, frame, Page.PRESENT | Page.USER | (if writable { Page.COPY_ON_WRITE } else { 0 })) { return true }
+            frames.free(frame)
+            return false
+        }
+        const copy = frames.allocateUnzeroed()
+        if copy == 0 { return false }
+        Bytes.copyWords(layout.Memory.virtual(copy), layout.Memory.virtual(frame), Page.SIZE)
+        if self.*.space.map(at, copy, Page.PRESENT | Page.USER | (if writable { Page.WRITABLE } else { 0 })) { return true }
+        frames.free(copy)
+        return false
     }
 
     // The page at `address` of `region`, a memory object's mapping (the
@@ -1727,7 +1840,10 @@ pub const Process = struct {
     // those processors answered (fromFreed). A memory object's or a
     // device's pages live on: there the caller waits too.)
     pub fn munmap(self: *Self, address: usize, length: usize) -> isize {
-        if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT { return Status.invalid }
+        // (A length past the user's end would wrap the end below the
+        // start, and a range turned round splits a mapping into two over
+        // the same pages.)
+        if address & (Page.SIZE - 1) != 0 || address >= USER_LIMIT || length > USER_LIMIT - address { return Status.invalid }
         const end = address + Page.up(length)
         // (Nothing waits and no other processor has the space loaded: as
         // before threads, the frames freed at once.)
@@ -1789,14 +1905,32 @@ pub const Process = struct {
     // program headers are (AT_PHDR).
     fn loadSegments(self: *Self, target: Space, elf: *const Elf, bias: usize, program: bool) -> usize {
         var highest: usize = 0
+        // (A packed file of the boot archive: its segments' whole pages
+        // are not copied but noted, for load to make them regions.)
+        const file = vfs.fileSystem().packedOf(elf.*.node)
         var k: usize = 0
         while k < elf.headerCount() {
             var segment: Segment = undefined
             if elf.segment(k, &segment) {
                 segment.address += bias
-                if segment.offset + segment.fileSize > elf.*.size || segment.address >= MMAP_BASE { return 0 }
+                if !segment.fits(elf.*.size, MMAP_BASE) { return 0 }
                 if program && segment.offset == 0 { self.*.programHeaders = segment.address + elf.headerOffset() }
-                if !elf.copy(segment.offset, segment.fileSize, target, segment.address) { return 0 }
+                // The whole pages of the file's bytes, where the file is
+                // a packed one and the segment lies in memory as in the
+                // file (its address and its offset the same within a
+                // page): left to the first touch of each (imagePage).
+                // What is copied now is the part of a page before them
+                // and the one after.
+                var from = segment.address + segment.fileSize
+                var to = from
+                if file != vfs.Vfs.NONE && imagePartCount < IMAGE_PARTS && segment.address % Page.SIZE == segment.offset % Page.SIZE && Page.up(segment.address) < Page.down(from) {
+                    from = Page.up(segment.address)
+                    to = Page.down(segment.address + segment.fileSize)
+                    imageParts[imagePartCount] = Region.{ .start = from, .end = to, .kind = RegionKind.IMAGE, .object = Image.word(file, (segment.offset + from - segment.address) / Page.SIZE, segment.flags & Segment.WRITE != 0) }
+                    imagePartCount += 1
+                }
+                if !elf.copy(segment.offset, from - segment.address, target, segment.address) { return 0 }
+                if !elf.copy(segment.offset + to - segment.address, segment.address + segment.fileSize - to, target, to) { return 0 }
                 // The rest of the segment (a program's .bss) reads zero:
                 // the page the file's bytes end in made zero past them (a
                 // page that another segment's bytes share, or the first one
@@ -1968,6 +2102,7 @@ pub const Process = struct {
         const target = Space.create()
         if !target.isValid() { return Loaded.no_memory }
         const bias = if elf.isShared() { SHARED_BASE } else { @intCast(usize, 0) }
+        imagePartCount = 0
         const highest = self.loadSegments(target, &elf, bias, true)
         const saved = [4]usize{ self.*.entry, self.*.programEntry, self.*.interpreterBase, self.*.programHeaderCount }
         self.*.programEntry = elf.entry() + bias
@@ -1981,8 +2116,18 @@ pub const Process = struct {
             self.*.interpreterBase = INTERPRETER_BASE
             self.*.entry = interpreter.entry() + INTERPRETER_BASE
         }
+        // The parts of the program and its loader that stay in their
+        // packed files until touched: the new program's first regions.
+        var fresh: Regions = undefined
+        fresh.init()
+        var part: usize = 0
+        while loaded && part < imagePartCount {
+            loaded = fresh.insert(imageParts[part])
+            part += 1
+        }
         const stack = if !loaded { 0 } else { self.buildStack(target, arguments, environment) }
         if stack == 0 {
+            fresh.release()
             self.*.entry = saved[0]
             self.*.programEntry = saved[1]
             self.*.interpreterBase = saved[2]
@@ -1996,6 +2141,7 @@ pub const Process = struct {
         self.*.mmapNext = MMAP_BASE
         self.letGoObjects()
         self.*.regions.release()
+        self.*.regions = fresh
         // (The new program has one thread: it is placed as a process
         // that never had a second, from MMAP_BASE up.)
         self.forgetPlaces()
@@ -2018,6 +2164,13 @@ var argumentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
 var environmentItems: [Process.MAX_STRINGS + 1]usize = undefined // (per run)
 var placed: [2 * Process.MAX_STRINGS]usize = undefined // (per run)
 var itemCopy: [Page.SIZE]u8 = undefined // (per run)
+
+// The parts of the program being loaded that stay in its packed file
+// (Process.loadSegments notes them, Process.load makes them the new
+// program's regions): at most IMAGE_PARTS; a segment beyond is copied.
+const IMAGE_PARTS: usize = 32
+var imageParts: [IMAGE_PARTS]Region = undefined // (per run)
+var imagePartCount: usize = 0 // (per run)
 
 // Whether a wrong loaded set was said (Process.checkLoaded: once a run).
 var loadedSaid = false // (per run)

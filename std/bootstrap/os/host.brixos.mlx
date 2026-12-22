@@ -20,6 +20,12 @@
 // by the thread that claimed that; another thread, going on meanwhile,
 // could set a directory's cookie that the zeroing then put back to 0,
 // and the directory was read again from ".".)
+//
+// The tables below hold the first DESCRIPTORS descriptors. A process has
+// up to brix.SLOTS (SMART-THREADS.md, step K6): the entries of the others
+// are in memory mapped when one of them is first used (`beyond`), so a
+// program that has no more than DESCRIPTORS has the zero data it had and
+// makes no call more.
 const brix = @import("./brix.mlx")
 
 // Run when an upcall cut a wait short, before it waits again (std.live's
@@ -65,7 +71,7 @@ var cookies: [DESCRIPTORS]usize = [DESCRIPTORS]usize{
 // compare-exchange from what was read, so that it does not take the place
 // of a newer one another thread wrote meanwhile (a dup2's, an open's).
 fn handleFor(descriptor: isize, fresh: bool) -> u32 {
-    if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return brix.ofDescriptor(descriptor) }
+    if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return handleBeyond(descriptor, fresh) }
     const k = @bitCast(usize, descriptor)
     const known = remembered[k]
     if !fresh && known != 0 { return known }
@@ -118,9 +124,111 @@ fn renewedPair(number: usize, first: isize, a2: usize, a3: usize, second: isize,
 }
 
 fn forget(descriptor: isize) -> void {
-    if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return }
+    if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) {
+        forgetBeyond(descriptor)
+        return
+    }
     remembered[@bitCast(usize, descriptor)] = 0
     cookies[@bitCast(usize, descriptor)] = 0
+}
+
+// The entries of the descriptors from DESCRIPTORS on: one mapping, made
+// when one of them is first used, a u32 for each descriptor's handle (at
+// four times its number), then a usize for each one's directory cookie
+// (from BEYOND_COOKIES on, at eight times its number). Its pages come
+// zeroed when first touched (memory_map), so an entry reads 0 until it
+// is written, as the first ones do, and a page no descriptor reaches is
+// never made. Its address is written once, by compare-exchange: a thread
+// that mapped a second one gives it back. A branch has its parent's (the
+// same handles name the same slots there).
+var beyond: usize = 0 // (per run)
+
+const BEYOND_COOKIES: usize = 16384
+const BEYOND_SIZE: usize = 49152
+
+// One more than the highest descriptor from DESCRIPTORS on that this
+// program was given (0: none yet): how far a walk over its descriptors
+// has to go (descriptorsEnd; the C library's close_range).
+var beyondEnd: usize = 0 // (per run)
+
+// `descriptor` is one the program has now (nothing for one of the first).
+pub fn noteDescriptor(descriptor: isize) -> void {
+    if descriptor < @intCast(isize, DESCRIPTORS) { return }
+    const end = @bitCast(usize, descriptor) + 1
+    var known = @atomicLoad(usize, &beyondEnd, acquire)
+    while known < end {
+        if @cmpxchgStrong(usize, &beyondEnd, known, end, acq_rel, acquire).0 { return }
+        known = @atomicLoad(usize, &beyondEnd, acquire)
+    }
+}
+
+// One more than the highest descriptor the program may have: the first
+// DESCRIPTORS, and as far beyond as it was given one.
+pub fn descriptorsEnd() -> usize {
+    const end = @atomicLoad(usize, &beyondEnd, acquire)
+    return if end > DESCRIPTORS { end } else { DESCRIPTORS }
+}
+
+// `beyond` for the descriptor, mapped when there is none yet; 0 when the
+// number is no descriptor's (negative, or brix.SLOTS and above) or
+// memory for the mapping is out: such a descriptor's handle is asked for
+// each time.
+fn beyondOf(descriptor: isize) -> usize {
+    if descriptor < @intCast(isize, DESCRIPTORS) || descriptor >= @intCast(isize, brix.SLOTS) { return 0 }
+    const known = @atomicLoad(usize, &beyond, acquire)
+    if known != 0 { return known }
+    const mapped = brix.map(BEYOND_SIZE)
+    if mapped <= 0 { return 0 }
+    const claimed = @cmpxchgStrong(usize, &beyond, 0, @bitCast(usize, mapped), acq_rel, acquire)
+    if claimed.0 { return @bitCast(usize, mapped) }
+    _ = brix.unmap(@bitCast(usize, mapped), BEYOND_SIZE)
+    return @atomicLoad(usize, &beyond, acquire)
+}
+
+// handleFor for a descriptor that is not among the first: its entry in
+// `beyond`, read and written as theirs are.
+fn handleBeyond(descriptor: isize, fresh: bool) -> u32 {
+    const table = beyondOf(descriptor)
+    if table == 0 { return brix.ofDescriptor(descriptor) }
+    const entry = handleEntry(table, descriptor)
+    const known = entry.*
+    if !fresh && known != 0 { return known }
+    const handle = brix.ofDescriptor(descriptor)
+    _ = @cmpxchgStrong(u32, entry, known, handle, acq_rel, monotonic)
+    if handle != 0 { noteDescriptor(descriptor) }
+    return handle
+}
+
+// Where the directory cookie of a descriptor is; null when it has none
+// (beyondOf's 0).
+fn cookieOf(descriptor: isize) -> ?*usize {
+    if descriptor >= 0 && descriptor < @intCast(isize, DESCRIPTORS) { return &cookies[@bitCast(usize, descriptor)] }
+    const table = beyondOf(descriptor)
+    if table == 0 { return null }
+    return cookieEntry(table, descriptor)
+}
+
+// Where `beyond` (at `table`) has a descriptor's handle, its cookie.
+fn handleEntry(table: usize, descriptor: isize) -> *u32 { unsafe { return @ptrFromInt(*u32, table + @bitCast(usize, descriptor) * 4) } }
+
+fn cookieEntry(table: usize, descriptor: isize) -> *usize { unsafe { return @ptrFromInt(*usize, table + BEYOND_COOKIES + @bitCast(usize, descriptor) * 8) } }
+
+// forget for a descriptor that is not among the first (nothing while no
+// such descriptor was used: a close maps no table).
+fn forgetBeyond(descriptor: isize) -> void {
+    const table = @atomicLoad(usize, &beyond, acquire)
+    if table == 0 || descriptor < 0 || descriptor >= @intCast(isize, brix.SLOTS) { return }
+    handleEntry(table, descriptor).* = 0
+    cookieEntry(table, descriptor).* = 0
+}
+
+// remember for a descriptor that is not among the first.
+fn rememberBeyond(descriptor: isize, handle: u32) -> void {
+    noteDescriptor(descriptor)
+    const table = beyondOf(descriptor)
+    if table == 0 { return }
+    handleEntry(table, descriptor).* = handle
+    cookieEntry(table, descriptor).* = 0
 }
 
 // A streaming read or write of a descriptor through its handle: made
@@ -211,19 +319,20 @@ pub fn write(descriptor: isize, source: usize, length: usize) -> isize { return 
 // getdents64's records, made from node_list's (".", ".." first, as the
 // Linux layer gives them; no inode numbers: 0).
 pub fn readDirectory(descriptor: isize, destination: usize, capacity: usize) -> isize {
-    if descriptor < 0 || descriptor >= @intCast(isize, DESCRIPTORS) { return -24 }
-    const k = @bitCast(usize, descriptor)
+    const where = cookieOf(descriptor)
+    if where == null { return -24 }
+    const cookie = where.?
     const into = unsafe { @ptrFromInt([*]u8, destination) }
     var at: usize = 0
-    while cookies[k] < 2 {
-        const name = if cookies[k] == 0 { "." } else { ".." }
-        if !record(into, capacity, &at, name, 4, cookies[k] + 1) { return if at > 0 { @intCast(isize, at) } else { -22 } }
-        cookies[k] += 1
+    while cookie.* < 2 {
+        const name = if cookie.* == 0 { "." } else { ".." }
+        if !record(into, capacity, &at, name, 4, cookie.* + 1) { return if at > 0 { @intCast(isize, at) } else { -22 } }
+        cookie.* += 1
     }
     var listed: [4096]u8 = undefined
     const room = if capacity < 4096 { capacity } else { 4096 }
-    var got = brix.call4(brix.NODE_LIST, @intCast(usize, handleFor(descriptor, false)), @intFromPtr(&listed), room, cookies[k] - 2)
-    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_LIST, descriptor, @intFromPtr(&listed), room, cookies[k] - 2, 0, 0) }
+    var got = brix.call4(brix.NODE_LIST, @intCast(usize, handleFor(descriptor, false)), @intFromPtr(&listed), room, cookie.* - 2)
+    if got == -brix.Status.invalid_handle { got = renewed(brix.NODE_LIST, descriptor, @intFromPtr(&listed), room, cookie.* - 2, 0, 0) }
     if got < 0 { return if at > 0 { @intCast(isize, at) } else { asErrno(got) } }
     var offset: usize = 0
     while offset < @bitCast(usize, got) {
@@ -234,7 +343,7 @@ pub fn readDirectory(descriptor: isize, destination: usize, capacity: usize) -> 
             if at == 0 { return -22 }
             break
         }
-        cookies[k] = next + 2
+        cookie.* = next + 2
         offset += (16 + length + 7) & ~@intCast(usize, 7)
     }
     return @intCast(isize, at)
@@ -301,10 +410,12 @@ pub fn pipe(ends: *[2]isize) -> bool {
 
 // A handle's descriptor (its slot), remembered.
 fn remember(handle: u32) -> isize {
-    const descriptor = @intCast(isize, (handle & 0xFF) - 1)
+    const descriptor = brix.slotOf(handle)
     if descriptor < @intCast(isize, DESCRIPTORS) {
         remembered[@bitCast(usize, descriptor)] = handle
         cookies[@bitCast(usize, descriptor)] = 0
+    } else {
+        rememberBeyond(descriptor, handle)
     }
     return descriptor
 }

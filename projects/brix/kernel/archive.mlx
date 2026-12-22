@@ -1,13 +1,19 @@
-// The boot image's file archive (brix-image): "BRIXFS02", the count, per
+// The boot image's file archive (brix-image): "BRIXFS03", the count, per
 // file a record of its name (NAME_CAPACITY bytes, NUL padded), offset,
 // size and packed bytes (0 for a file stored as it is). A packed file is
-// raw deflate, unpacked with std.flate where it is first used (the
-// vfs's copyUp makes it a file of pages of its own: Unpacker). Images
-// made before packing ("BRIXFS01") have records without the last word.
+// its bytes in chunks of 256 KiB, each packed on its own (../chunks.mlx),
+// and is never unpacked as a whole: Store keeps the pages of the chunks
+// that were read, mapped or run, each unpacked where it was first needed,
+// and hands the pages its packed bytes lay in back to the frames. Images
+// made before the chunks ("BRIXFS02": a packed file is one piece of raw
+// deflate) have packed files this kernel does not read; ones from before
+// packing ("BRIXFS01") have records without the last word.
 const layout = @import("../layout.mlx")
 const cpu = @import("./cpu.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
-const flate = @import("std.flate")
+const memory = @import("./memory.mlx")
+const chunks = @import("../chunks.mlx")
+const Page = memory.Page
 
 pub const File = struct {
     data: [*]const u8
@@ -22,17 +28,37 @@ pub const Archive = struct {
     const RECORDS: usize = 16
 
     base: [*]const u8
+    // Its bytes (what brix-image wrote: records and files): nothing a
+    // record says is taken past them.
+    size: usize
 
     // The archive brix-image put after the kernel.
-    pub fn boot() -> Archive { return Archive.{ .base = Bytes.pointer(layout.Memory.virtual(cpu.BootInfo.get(layout.Info.ARCHIVE_PHYS))) } }
+    pub fn boot() -> Archive { return Archive.at(Bytes.pointer(layout.Memory.virtual(cpu.BootInfo.get(layout.Info.ARCHIVE_PHYS))), cpu.BootInfo.get(layout.Info.ARCHIVE_SIZE)) }
 
+    // The archive of `size` bytes at `base`.
+    pub fn at(base: [*]const u8, size: usize) -> Archive { return Archive.{ .base = base, .size = size } }
+
+    // How many files: 0 for what is not an archive ("BRIXFS01" or
+    // "BRIXFS02"), or one whose records would pass its end.
     pub fn count(self: Self) -> usize {
-        if self.base[0] != 66 || self.base[1] != 82 { return 0 }
-        return Bytes.read64(self.base, 8)
+        if self.size < RECORDS { return 0 }
+        const magic = "BRIXFS0"
+        var k: usize = 0
+        while k < 7 {
+            if self.base[k] != magic[k] { return 0 }
+            k += 1
+        }
+        if self.base[7] != 49 && self.base[7] != 50 { return 0 }
+        const files = Bytes.read64(self.base, 8)
+        if files > (self.size - RECORDS) / (self.record(1) - self.record(0)) { return 0 }
+        return files
     }
 
     // Whether its records have the packed bytes ("BRIXFS02" on).
     fn packing(self: Self) -> bool { return self.base[7] != 49 }
+
+    // Whether a packed file of it is packed in chunks ("BRIXFS03").
+    pub fn chunked(self: Self) -> bool { return self.base[7] == 51 }
 
     fn record(self: Self, index: usize) -> usize { return RECORDS + index * (if self.packing() { NAME_CAPACITY + 24 } else { NAME_CAPACITY + 16 }) }
 
@@ -70,80 +96,436 @@ pub const Archive = struct {
         return File.{ .data = self.base, .size = 0, .deflated = 0 }
     }
 
+    // File `index`'s bytes; none when its record puts them (as they are,
+    // or packed) past the archive's end.
     pub fn file(self: Self, index: usize) -> File {
         const at = self.record(index)
+        const offset = Bytes.read64(self.base, at + NAME_CAPACITY)
+        const size = Bytes.read64(self.base, at + NAME_CAPACITY + 8)
+        const deflated = if self.packing() { Bytes.read64(self.base, at + NAME_CAPACITY + 16) } else { 0 }
+        const length = if deflated != 0 { deflated } else { size }
+        if offset > self.size || length > self.size - offset { return File.{ .data = self.base, .size = 0, .deflated = 0 } }
         return File.{
-            .data = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + Bytes.read64(self.base, at + NAME_CAPACITY)) },
-            .size = Bytes.read64(self.base, at + NAME_CAPACITY + 8),
-            .deflated = if self.packing() { Bytes.read64(self.base, at + NAME_CAPACITY + 16) } else { 0 },
+            .data = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.base) + offset) },
+            .size = size,
+            .deflated = deflated,
         }
     }
 }
 
-// A packed file's bytes, unpacked in order a piece at a time (into a
-// file's pages, which need not be next to each other). One at a time:
-// its memory (the inflater's state and window, about 40 KiB) is
-// `space`, under the kernel's lock.
-pub const Unpacker = struct {
-    inflater: flate.Inflater
-    input: [*]const u8
-    left: usize
-    broken: bool
+// What Store says of a chunk of a packed file.
+pub const Chunk = struct {
+    // Packed still.
+    pub const MISSING: usize = 0
+    // Unpacked: its pages are there.
+    pub const READY: usize = 1
+    // Its packed bytes do not unpack (or the file's table of chunks is
+    // none): a read of it fails, whenever it is tried.
+    pub const DAMAGED: usize = 2
+    // No memory for its pages now.
+    pub const NO_MEMORY: usize = 3
+    // claim's: this processor unpacks it once it let the kernel go; the
+    // call or the access is made again then.
+    pub const CLAIMED: usize = 4
+    // claim's: another processor unpacks it (or as many chunks as are
+    // unpacked at a time are under way); made again as well.
+    pub const BUSY: usize = 5
+}
 
-    pub fn start(file: File) -> Unpacker {
-        var unpacker: Unpacker = undefined
-        unpacker.input = file.data
-        unpacker.left = file.deflated
-        spaceUsed = 0
-        const allocator = flate.Allocator.{
-            .context = unsafe { @ptrCast(*anyopaque, &spaceUsed) },
-            .allocFn = spaceTake,
-            .resizeFn = spaceResize,
-            .remapFn = spaceRemap,
-            .freeFn = spaceGive,
+// What the store has to say in the log (Store.say; the vfs writes it:
+// the console is not this module's).
+pub const Say = struct {
+    pub const NOTHING: usize = 0
+    pub const CHUNK: usize = 1
+    pub const TABLE: usize = 2
+    pub const MEMORY: usize = 3
+    pub const OLD: usize = 4
+}
+
+// A chunk's pages.
+pub const PAGES: usize = chunks.CHUNK / Page.SIZE
+// The files of an archive (brix-image's MAX_FILES).
+pub const MAX_FILES: usize = 256
+// A frame of frame numbers.
+const WORDS: usize = Page.SIZE / 4
+// A chunk that does not unpack: its first page's number.
+const DAMAGED_MARK: u32 = 0xFFFFFFFF
+// How many chunks are unpacked at a time with the kernel let go.
+const JOBS: usize = 4
+
+// A chunk being unpacked: its file's stored bytes, the CHUNK bytes in
+// one piece it is unpacked into and the frames its pages are copied to.
+const Job = struct {
+    // The processor whose it is, plus 1; 0: nobody's.
+    owner: usize
+    // Whether that processor is at it (begin: it let the kernel go for
+    // it, and takes it again to publish).
+    started: bool
+    file: usize
+    chunk: usize
+    source: File
+    buffer: usize
+    frames: [PAGES]usize
+    count: usize
+    good: bool
+}
+
+// The packed files' unpacked chunks. A file's pages are found through a
+// directory frame of the numbers of leaf frames, each of the frame
+// numbers of 1024 pages (16 chunks; made when the first of them is
+// unpacked): a file of 4 GiB at most. A chunk's pages are there all at
+// once (publish), stay as long as the system runs and are never written:
+// a reader copies from them, a mapping shares them (copy on write), a
+// program runs from them. So the bytes of a packed file are in memory
+// once however many use them, and only the chunks that were used.
+//
+// A chunk is unpacked in one of two ways. fetch does it at once, in the
+// kernel (its lock held for one chunk: a few milliseconds), for a need
+// that cannot be put off (the kernel's own read of a program's header,
+// a page the kernel itself touches for a call). claim puts it off to
+// the way out of the kernel: the processor that asked unpacks the chunk
+// with the kernel let go (trap.mlx: unpackFor, then publishFor with the
+// kernel taken again), and the call or the access that needed it is made
+// again; nobody waits for the kernel meanwhile. Whoever publishes a
+// chunk first has made it; a second (fetch while a claim of the same
+// chunk is under way) gives its frames back. A claim is its processor's,
+// not the thread's: whatever that processor runs next, it unpacks the
+// chunk on this way out; one that finds nothing to run and halts has its
+// claim taken back by the next that claims (claim).
+//
+// With a chunk unpacked, the pages its packed bytes lay in are free
+// (reclaim): those that hold nothing of a chunk still packed, nor the
+// file's table.
+pub const Store = struct {
+    archive: Archive
+    roots: [MAX_FILES]u32
+    // Each file's table of chunks: 0 not looked at, 1 good, 2 not.
+    tables: [MAX_FILES]u8
+    jobs: [JOBS]Job
+    // How many jobs are somebody's.
+    claims: usize
+    // fetch's CHUNK bytes in one piece (0: there was no memory for the
+    // buffers: nothing is unpacked).
+    buffer: usize
+    // What was unpacked and given back since the start.
+    unpackedChunks: usize
+    freedPages: usize
+    // What is to be said (Say), of which file and chunk.
+    say: usize
+    sayFile: usize
+    sayChunk: usize
+
+    // At the start, with the frames there: the buffers, when the archive
+    // has a packed file.
+    pub fn init(self: *Self) -> void {
+        self.*.archive = Archive.boot()
+        self.*.claims = 0
+        self.*.buffer = 0
+        self.*.unpackedChunks = 0
+        self.*.freedPages = 0
+        self.*.say = Say.NOTHING
+        self.*.sayFile = 0
+        self.*.sayChunk = 0
+        var k: usize = 0
+        while k < MAX_FILES {
+            self.*.roots[k] = 0
+            self.*.tables[k] = 0
+            k += 1
         }
-        unpacker.broken = flate.inflaterInit(&unpacker.inflater, allocator, flate.Format.raw) != flate.Status.ok
-        return unpacker
+        k = 0
+        while k < JOBS {
+            self.*.jobs[k].owner = 0
+            self.*.jobs[k].started = false
+            self.*.jobs[k].buffer = 0
+            k += 1
+        }
+        if !self.*.archive.chunked() { return }
+        var any = false
+        k = 0
+        while k < self.*.archive.count() {
+            if self.*.archive.file(k).deflated != 0 { any = true }
+            k += 1
+        }
+        if !any { return }
+        const first = memory.allFrames().allocateContiguous(PAGES * (JOBS + 1))
+        if first == 0 { return }
+        self.*.buffer = layout.Memory.virtual(first)
+        k = 0
+        while k < JOBS {
+            self.*.jobs[k].buffer = layout.Memory.virtual(first + (k + 1) * chunks.CHUNK)
+            k += 1
+        }
     }
 
-    // The next `capacity` bytes into `into`: how many there were (fewer
-    // at the end, or where the data is damaged: `broken`).
-    pub fn next(self: *Self, into: [*]u8, capacity: usize) -> usize {
-        var made: usize = 0
-        while made < capacity && !self.*.broken {
-            var progress: flate.Progress = undefined
-            const status = flate.inflaterRun(&self.*.inflater, self.*.input, self.*.left, unsafe { @ptrFromInt([*]u8, @intFromPtr(into) + made) }, capacity - made, &progress)
-            self.*.input = unsafe { @ptrFromInt([*]const u8, @intFromPtr(self.*.input) + progress.consumed) }
-            self.*.left -= progress.consumed
-            made += progress.produced
-            if status == flate.Status.done { break }
-            if status != flate.Status.ok || (progress.produced == 0 && progress.consumed == 0) { self.*.broken = true }
-        }
-        return made
+    fn words(frame: u32) -> [*]u32 { return unsafe { @ptrFromInt([*]u32, layout.Memory.virtual(@intCast(usize, frame) * Page.SIZE)) } }
+
+    // What the tables say of page `k` of file `file`: 0, a frame's
+    // number, or DAMAGED_MARK.
+    fn entry(self: *const Self, file: usize, k: usize) -> u32 {
+        if file >= MAX_FILES || self.*.roots[file] == 0 { return 0 }
+        const leaf = words(self.*.roots[file])[k / WORDS]
+        if leaf == 0 { return 0 }
+        return words(leaf)[k % WORDS]
     }
 
-    pub fn finish(self: *Self) -> void {
-        if !self.*.broken { flate.inflaterEnd(&self.*.inflater) }
-        spaceUsed = 0
+    // The frame of page `k` of the packed file `file`; 0 when its chunk
+    // is not unpacked.
+    pub fn page(self: *const Self, file: usize, k: usize) -> usize {
+        const e = self.entry(file, k)
+        return if e == 0 || e == DAMAGED_MARK { 0 } else { @intCast(usize, e) * Page.SIZE }
+    }
+
+    // Chunk `chunk` of file `file`: MISSING, READY or DAMAGED.
+    pub fn state(self: *const Self, file: usize, chunk: usize) -> usize {
+        const e = self.entry(file, chunk * PAGES)
+        return if e == 0 { Chunk.MISSING } else if e == DAMAGED_MARK { Chunk.DAMAGED } else { Chunk.READY }
+    }
+
+    fn note(self: *Self, what: usize, file: usize, chunk: usize) -> void {
+        self.*.say = what
+        self.*.sayFile = file
+        self.*.sayChunk = chunk
+    }
+
+    // Whether file `file`'s table of chunks is one (looked at once).
+    fn usable(self: *Self, file: usize) -> bool {
+        if file >= MAX_FILES { return false }
+        if self.*.tables[file] == 0 {
+            const f = self.*.archive.file(file)
+            const good = self.*.archive.chunked() && f.size != 0 && f.size < 0x100000000 && f.deflated != 0 && chunks.valid(f.data, f.deflated, f.size)
+            self.*.tables[file] = if good { 1 } else { 2 }
+            if !good { self.note(if self.*.archive.chunked() { Say.TABLE } else { Say.OLD }, file, 0) }
+        }
+        return self.*.tables[file] == 1
+    }
+
+    // `job` made one of chunk `chunk` of file `file`: the tables for its
+    // pages' numbers and the frames for its pages; false when memory is
+    // out (nothing kept but a table).
+    fn prepare(self: *Self, job: *Job, file: usize, chunk: usize) -> bool {
+        const frames = memory.allFrames()
+        if self.*.roots[file] == 0 {
+            const made = frames.allocate()
+            if made == 0 { return false }
+            self.*.roots[file] = @intCast(u32, made / Page.SIZE)
+        }
+        const directory = words(self.*.roots[file])
+        const leaf = chunk * PAGES / WORDS
+        if directory[leaf] == 0 {
+            const made = frames.allocate()
+            if made == 0 { return false }
+            directory[leaf] = @intCast(u32, made / Page.SIZE)
+        }
+        job.*.file = file
+        job.*.chunk = chunk
+        job.*.source = self.*.archive.file(file)
+        job.*.good = false
+        job.*.count = (chunks.chunkSize(job.*.source.size, chunk) + Page.SIZE - 1) / Page.SIZE
+        var k: usize = 0
+        while k < job.*.count {
+            // (Every byte of a page is written before it is read:
+            // unpackInto.)
+            const frame = frames.allocateUnzeroed()
+            if frame == 0 {
+                while k > 0 {
+                    k -= 1
+                    frames.free(job.*.frames[k])
+                }
+                return false
+            }
+            job.*.frames[k] = frame
+            k += 1
+        }
+        return true
+    }
+
+    // The job's chunk unpacked into its buffer and copied to its frames
+    // (the rest of the file's last page zero): nothing but the job's own
+    // memory and the archive's bytes is touched, so this runs with the
+    // kernel let go. `good` says whether the packed bytes unpacked.
+    fn unpackInto(job: *Job) -> void {
+        job.*.good = chunks.unpack(job.*.source.data, job.*.source.size, job.*.chunk, Bytes.pointer(job.*.buffer))
+        if !job.*.good { return }
+        const length = chunks.chunkSize(job.*.source.size, job.*.chunk)
+        var k: usize = 0
+        while k < job.*.count {
+            const from = k * Page.SIZE
+            const part = if length - from > Page.SIZE { Page.SIZE } else { length - from }
+            const target = layout.Memory.virtual(job.*.frames[k])
+            Bytes.copy(Bytes.pointer(target), Bytes.pointer(job.*.buffer + from), part)
+            if part < Page.SIZE { Bytes.fill(Bytes.pointer(target + part), Page.SIZE - part, 0) }
+            k += 1
+        }
+    }
+
+    // The job's pages become the chunk's (the kernel held): what the
+    // chunk is now. A chunk that somebody else made meanwhile, or that
+    // did not unpack, has the job's frames go back; one that did not
+    // unpack is marked so and said.
+    fn publish(self: *Self, job: *Job) -> usize {
+        const frames = memory.allFrames()
+        const now = self.state(job.*.file, job.*.chunk)
+        const leaf = words(words(self.*.roots[job.*.file])[job.*.chunk * PAGES / WORDS])
+        const at = job.*.chunk * PAGES % WORDS
+        var k: usize = 0
+        if now != Chunk.MISSING || !job.*.good {
+            while k < job.*.count {
+                frames.free(job.*.frames[k])
+                k += 1
+            }
+            if now != Chunk.MISSING { return now }
+            leaf[at] = DAMAGED_MARK
+            self.note(Say.CHUNK, job.*.file, job.*.chunk)
+            return Chunk.DAMAGED
+        }
+        while k < job.*.count {
+            leaf[at + k] = @intCast(u32, job.*.frames[k] / Page.SIZE)
+            k += 1
+        }
+        self.*.unpackedChunks += 1
+        self.reclaim(job)
+        return Chunk.READY
+    }
+
+    // Whether every chunk of `file` (number `index`) with stored bytes
+    // in [from, to) of them is unpacked, `chunk` (which is) being one.
+    fn allReady(self: *const Self, index: usize, file: File, chunk: usize, from: usize, to: usize) -> bool {
+        var k = chunk
+        while k > 0 && chunks.start(file.data, file.size, k) > from {
+            k -= 1
+            if self.state(index, k) != Chunk.READY { return false }
+        }
+        k = chunk
+        while k + 1 < chunks.count(file.size) && chunks.end(file.data, k) < to {
+            k += 1
+            if self.state(index, k) != Chunk.READY { return false }
+        }
+        return true
+    }
+
+    // The pages the job's chunk was packed in given to the frames: each
+    // that lies wholly in the file's stored bytes, after its table, and
+    // holds no byte of a chunk that is packed still. (A page is given
+    // when the last chunk in it is published, so once.)
+    fn reclaim(self: *Self, job: *const Job) -> void {
+        const file = job.*.source
+        const base = @intFromPtr(file.data)
+        const first = Page.up(base + chunks.tableSize(file.size))
+        const last = Page.down(base + file.deflated)
+        const end = base + chunks.end(file.data, job.*.chunk)
+        var page = Page.down(base + chunks.start(file.data, file.size, job.*.chunk))
+        while page < end {
+            if page >= first && page + Page.SIZE <= last && self.allReady(job.*.file, file, job.*.chunk, page - base, page + Page.SIZE - base) {
+                if memory.allFrames().reclaim(page - layout.Memory.virtual(0)) { self.*.freedPages += 1 }
+            }
+            page += Page.SIZE
+        }
+    }
+
+    // Chunk `chunk` of file `file` unpacked now, the kernel held: READY,
+    // DAMAGED or NO_MEMORY.
+    pub fn fetch(self: *Self, file: usize, chunk: usize) -> usize {
+        const now = self.state(file, chunk)
+        if now != Chunk.MISSING { return now }
+        if !self.usable(file) { return Chunk.DAMAGED }
+        var job: Job = undefined
+        job.buffer = self.*.buffer
+        if self.*.buffer == 0 || !self.prepare(&job, file, chunk) {
+            self.note(Say.MEMORY, file, chunk)
+            return Chunk.NO_MEMORY
+        }
+        unpackInto(&job)
+        return self.publish(&job)
+    }
+
+    // A claim taken back: the job's frames to the frames, the job
+    // nobody's.
+    fn abandon(self: *Self, job: *Job) -> void {
+        var k: usize = 0
+        while k < job.*.count {
+            memory.allFrames().free(job.*.frames[k])
+            k += 1
+        }
+        job.*.owner = 0
+        self.*.claims -= 1
+    }
+
+    // Chunk `chunk` of file `file` for processor `id` to unpack on its
+    // way out of the kernel (CLAIMED; also when the processor has a
+    // chunk to unpack already: one a way out), unless it is there or
+    // cannot be (READY, DAMAGED, NO_MEMORY) or another has it (BUSY).
+    //
+    // A claim of another processor that has not begun (the kernel is
+    // held here, so that processor let it go without beginning: it
+    // found nothing to run on its way out, the thread that asked ended
+    // or waits, and halts until something can) is taken back: the chunk
+    // is whoever's needs it next, not that of a processor that may
+    // sleep for long.
+    pub fn claim(self: *Self, file: usize, chunk: usize, id: usize) -> usize {
+        const now = self.state(file, chunk)
+        if now != Chunk.MISSING { return now }
+        if !self.usable(file) { return Chunk.DAMAGED }
+        var free: usize = JOBS
+        var others = false
+        var j: usize = 0
+        while j < JOBS {
+            const job = &self.*.jobs[j]
+            if job.*.owner == id + 1 { return Chunk.CLAIMED }
+            if job.*.owner != 0 && !job.*.started { self.abandon(job) }
+            if job.*.owner == 0 {
+                free = j
+            } else if job.*.file == file && job.*.chunk == chunk {
+                others = true
+            }
+            j += 1
+        }
+        if others || free == JOBS { return Chunk.BUSY }
+        if self.*.jobs[free].buffer == 0 || !self.prepare(&self.*.jobs[free], file, chunk) {
+            self.note(Say.MEMORY, file, chunk)
+            return Chunk.NO_MEMORY
+        }
+        self.*.jobs[free].owner = id + 1
+        self.*.jobs[free].started = false
+        self.*.claims += 1
+        return Chunk.CLAIMED
+    }
+
+    fn jobOf(self: *Self, id: usize) -> ?*Job {
+        var j: usize = 0
+        while j < JOBS {
+            if self.*.jobs[j].owner == id + 1 { return &self.*.jobs[j] }
+            j += 1
+        }
+        return null
+    }
+
+    // Whether processor `id` has a chunk to unpack on its way out; then
+    // it has begun (the kernel still held: nobody takes the claim back
+    // from here on).
+    pub fn begin(self: *Self, id: usize) -> bool {
+        const job = self.jobOf(id)
+        if job == null { return false }
+        job.?.*.started = true
+        return true
+    }
+
+    // The chunk processor `id` claimed unpacked, the kernel let go.
+    pub fn unpackFor(self: *Self, id: usize) -> void {
+        const job = self.jobOf(id)
+        if job != null { unpackInto(job.?) }
+    }
+
+    // And its pages made the chunk's, the kernel taken again.
+    pub fn publishFor(self: *Self, id: usize) -> void {
+        const job = self.jobOf(id)
+        if job == null { return }
+        _ = self.publish(job.?)
+        job.?.*.owner = 0
+        job.?.*.started = false
+        self.*.claims -= 1
     }
 }
 
-// The unpacker's memory: taken from the start, all given back at once.
-const SPACE_SIZE: usize = 0x10000
-var space: [SPACE_SIZE]u8 = undefined
-var spaceUsed: usize = 0
+var store: Store = undefined
 
-fn spaceTake(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
-    const base = @intFromPtr(&space)
-    var at = base + spaceUsed
-    if alignment > 1 { at = (at + alignment - 1) & ~(alignment - 1) }
-    if at + length > base + SPACE_SIZE { return null }
-    spaceUsed = at + length - base
-    return unsafe { @ptrFromInt([*]u8, at) }
-}
-
-fn spaceResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> bool { return newLength <= length }
-
-fn spaceRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> ?[*]u8 { return null }
-
-fn spaceGive(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {}
+pub fn files() -> *Store { return &store }

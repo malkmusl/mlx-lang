@@ -30,7 +30,10 @@ and back, a mouse plugged in later works,
 night light follows the settings file (2000 K), a VT switch (Ctrl+Alt+F2)
 pauses and resumes everything (night light set again), and Alt+Shift+Q
 quits with the CRTC and its gamma table restored and every device given
-back.
+back. Then what the compositor's loop said it did (the perf lines' ends,
+projects/desktop/compositor/loop_count.mlx): its turns counted in every
+line, no wait that failed, no spin, and next to none of its turns for
+nothing.
 
 weston-terminal, when installed, then types through the compositor's xkb
 keymap and modifiers.
@@ -47,6 +50,7 @@ made to look missing from the dumb buffer, and it must switch to copying.
 Usage: fake_drm_session.py COMPOSITOR TERMINAL [--screenshot PNG] [--renderer cpu|vulkan]
 """
 import os
+import re
 import shutil
 import socket
 import struct
@@ -121,6 +125,40 @@ CONSOLE_MODE = mode(800, 600, 60, False)
 def fail(message):
     print(f"FAIL {message}", file=sys.stderr)
     raise SystemExit(1)
+
+
+# The end of the compositor's perf line (loop_count.mlx's sayPerf): what the
+# loop did in the line's period and who asked for its frames.
+PERF_END = re.compile(
+    r"; turns (\d+) \((\d+) for nothing, (\d+) waits? failed(?:; ready: [^)]*)?\), "
+    r"processor (\d+) ms of (\d+) ms, dispatches \d+ a frame, buffers imported \d+ uploaded \d+, "
+    r"asked by: commits (\d+), pointer (\d+), animation (\d+), counter (\d+), other (\d+)$")
+
+
+def loop_counts(log):
+    """The loop's turns, those for nothing and the frames asked for, summed
+    over the log's perf lines; every perf line has to end the way the loop
+    says it, no wait may have failed, and the loop may not have said a
+    spin or a failed wait (its `loop:` lines)."""
+    lines = [line for line in log.splitlines() if line.startswith("perf: ")]
+    if not lines:
+        fail(f"no perf line in the compositor's log:\n{log}")
+    turns = nothing = asked = 0
+    for line in lines:
+        found = PERF_END.search(line)
+        if not found:
+            fail(f"a perf line does not end with what the loop did: {line!r}")
+        if int(found.group(3)) != 0:
+            fail(f"a wait of the loop failed: {line!r}")
+        if int(found.group(4)) > int(found.group(5)) * (os.cpu_count() or 1) + 50:
+            fail(f"more processor time than the period has: {line!r}")
+        turns += int(found.group(1))
+        nothing += int(found.group(2))
+        asked += sum(int(found.group(k)) for k in range(6, 11))
+    spoken = [line for line in log.splitlines() if line.startswith("loop: ")]
+    if spoken:
+        fail(f"the loop said a spin or a failed wait: {spoken[0]!r}")
+    return len(lines), turns, nothing, asked
 
 
 class Recorder:
@@ -967,6 +1005,17 @@ def main():
         if os.path.exists(os.path.join(harness.work, "wayland-drm.display")):
             fail("wayland-drm.display outlived the compositor")
         print("ok   Alt+Shift+Q: the console's CRTC and gamma table restored, buffers freed, devices and control given back")
+
+        # What the loop did, by its own count: it turned (every perf line
+        # says so), no wait failed, it never spun, and at most a few of its
+        # turns were for nothing (a message on the session's bus that is
+        # not the compositor's is one).
+        lines, turns, nothing, asked = loop_counts(harness.log_text())
+        if turns == 0 or asked == 0:
+            fail(f"the loop counted no turns or no frames ({turns} turns, {asked} frames asked for):\n{harness.log_text()}")
+        if nothing > 10 + turns // 10:
+            fail(f"{nothing} of the loop's {turns} turns were for nothing:\n{harness.log_text()}")
+        print(f"ok   the loop's own count in {lines} perf lines: {turns} turns, {nothing} for nothing, no wait failed, no spin; {asked} frames asked for")
     finally:
         if harness.process.poll() is None:
             harness.process.kill()

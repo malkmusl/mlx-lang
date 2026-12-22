@@ -14,9 +14,13 @@ const comptime_faults = @import("../sema/comptime_faults.mlx")
 const type_names = @import("../sema/type_names.mlx")
 const builtins = @import("../builtins.mlx")
 const literal_fit = @import("../sema/literal_fit.mlx")
+const borrows = @import("../sema/borrows.mlx")
+const ownership_table = @import("../sema/ownership_table.mlx")
+const raw_wrappers = @import("./raw_wrappers.mlx")
 const lir = @import("../ir/lir.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
+const thread_check = @import("../ir/thread_check.mlx")
 const region_loads = @import("../ir/region_loads.mlx")
 const encoder_module = @import("../backend/x86_64/encoder.mlx")
 const codegen_module = @import("../backend/x86_64/codegen.mlx")
@@ -32,6 +36,7 @@ const android_bytes = @import("../object/android/bytes.mlx")
 const apk = @import("../object/android/apk.mlx")
 const options_module = @import("./options.mlx")
 const reporter_module = @import("./reporter.mlx")
+const unsafe_boundary = @import("../sema/unsafe_boundary.mlx")
 
 // The address space the compiler asks for its arena first (8 GiB).
 const ARENA_REQUEST: usize = 8589934592
@@ -46,7 +51,7 @@ pub const Pipeline = struct {
                 return 2
             }
             if options.invalidOptionLength != 0 && Self.isReportOption(options) {
-                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames")
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames, --report=ownership, --report=raw-boundary or --report=raw-wrappers")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -123,19 +128,79 @@ pub const Pipeline = struct {
             var type_store = types.init(allocator)
             var symbol_store = symbols.initStore(allocator, modules.moduleCount(loader) * 64 + 64)
             crash.contextAt("checking", input, 0)
+            // The call arguments that are borrows are kept here from the
+            // analysis to the lowering (none in a program without a
+            // class-qualified type).
+            borrows.marksInit(allocator)
+            // The warning channel: where the places warned at are kept,
+            // and (--quiet) a warning's first line alone.
+            diagnostic.warningsInit(allocator, !options.showProgress)
+            ownership_table.setAllocator(allocator)
+            unsafe_boundary.init(allocator, options.enforceRawBoundary, options.target == options_module.Target.x86_64_brixos)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
-            // (--report=frames without -o: the code is made, and nothing
-            // written.)
-            if status == 0 && (options.hasOutput || options.reportFrames) {
+            if options.reportOwnership { Self.reportOwnership() }
+            if status == 0 && options.reportRawBoundary { Self.reportRawBoundary() }
+            // (--report=frames and --report=raw-wrappers without -o: the
+            // code is made, and nothing written.)
+            if status == 0 && (options.hasOutput || options.reportFrames || options.reportRawWrappers) {
                 crash.contextAt("writing the program of", input, 0)
                 status = Self.emitExecutable(loader, allocator, &type_store, &symbol_store, options, &reporter)
             }
+            // The compile's warnings in one line (its exit status is what
+            // it is without them).
+            diagnostic.renderWarningSummary()
             symbols.deinitStore(&symbol_store)
             types.deinit(&type_store)
             modules.deinitLoader(loader)
             Self.finishArena(&reporter, &arena)
             reporter_module.Reporter.finish(&reporter)
             return status
+        }
+    }
+
+    // `mlx4 --report=ownership FILE` on stdout: a line for each place the
+    // ownership rules warn at,
+    //
+    //     W6002 RULE PATH:LINE:COLUMN FUNCTION
+    //
+    // (FUNCTION is `-` outside one), and one for each explicit `deinit`
+    // taken as a move of its binding, after which the automatic drop does
+    // not run again (the program changes there):
+    //
+    //     deinit-move PATH:LINE:COLUMN FUNCTION
+    fn reportOwnership() -> void {
+        const output = io.stdout()
+        var index: usize = 0
+        while index < diagnostic.warningSiteCount() {
+            const site = diagnostic.warningSite(index)
+            io.writeAll(output, "W")
+            io.writeUnsigned(output, site.*.code)
+            io.writeAll(output, " ")
+            io.writeAll(output, site.*.rulePointer[0..site.*.ruleLength])
+            io.writeAll(output, " ")
+            io.writeAll(output, site.*.pathPointer[0..site.*.pathLength])
+            io.writeAll(output, ":")
+            io.writeUnsigned(output, site.*.line)
+            io.writeAll(output, ":")
+            io.writeUnsigned(output, site.*.column)
+            io.writeAll(output, " ")
+            if site.*.functionLength == 0 { io.writeAll(output, "-") } else { io.writeAll(output, site.*.functionPointer[0..site.*.functionLength]) }
+            io.writeAll(output, "\n")
+            index += 1
+        }
+        index = 0
+        while index < ownership_table.deinitMoveCount() {
+            const move = ownership_table.moveAt(index)
+            io.writeAll(output, "deinit-move ")
+            io.writeAll(output, move.*.pathPointer[0..move.*.pathLength])
+            io.writeAll(output, ":")
+            io.writeUnsigned(output, move.*.line)
+            io.writeAll(output, ":")
+            io.writeUnsigned(output, move.*.column)
+            io.writeAll(output, " ")
+            io.writeAll(output, move.*.functionPointer[0..move.*.functionLength])
+            io.writeAll(output, "\n")
+            index += 1
         }
     }
 
@@ -305,6 +370,13 @@ pub const Pipeline = struct {
             reporter_module.Reporter.failActiveStep(reporter, function_errors)
             return 7
         }
+        // (--raw-boundary=enforce: what sema found that needs `unsafe`
+        // and has none, each said where it stands.)
+        if unsafe_boundary.refusedCount() != 0 {
+            reporter_module.Reporter.failureIn(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, "unsafe operation outside unsafe block", unsafe_boundary.firstRefusedPath())
+            reporter_module.Reporter.failActiveStep(reporter, unsafe_boundary.refusedCount())
+            return 7
+        }
         Self.traceTypeInterning(reporter, type_store)
         Self.traceMethodLookup(reporter, symbol_store)
         return 0
@@ -439,6 +511,13 @@ pub const Pipeline = struct {
                 failure_code = diagnostic.Code.comptime_runtime_dependency
                 failure_phase = diagnostic.Phase.lowering
                 failure_message = "a global's initial value cannot be a threadlocal's address: written when the program starts, it would be the main thread's instance for every thread (take the address where it is used)"
+            } else if failure == lower.Failure.global_initializer {
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = lower.GLOBAL_INITIALIZER_RULE
+            } else if failure == lower.Failure.class_rule {
+                failure_code = diagnostic.Code.type_mismatch
+                failure_phase = diagnostic.Phase.lowering
+                failure_message = "this generic function breaks a rule of the memory classes, said above"
             } else if failure == lower.Failure.generic_depth {
                 failure_code = diagnostic.Code.comptime_branch_quota_exceeded
                 failure_phase = diagnostic.Phase.lowering
@@ -566,6 +645,18 @@ pub const Pipeline = struct {
             lir.deinit(&ir)
             return 10
         }
+        // (--report=raw-wrappers reads the LIR as lowered: a pass may
+        // fold a cast away or copy a function into its caller.)
+        if options.reportRawWrappers {
+            raw_wrappers.run(&ir, type_store, symbol_store, loader, allocator)
+            // (Alone, the report needs no code: a module that is no
+            // program, with no `main`, is read like one.)
+            if !options.hasOutput && !options.reportFrames {
+                lower.deinit(&builder)
+                lir.deinit(&ir)
+                return 0
+            }
+        }
         reporter_module.Reporter.progress(reporter, 6, "optimize LIR")
         region_loads.typeStoreAddress = @intFromPtr(type_store)
         const optimization = optimize.run(&ir, allocator)
@@ -595,6 +686,16 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
+        // A borrow given to a parameter that keeps it (ir/thread_check.mlx,
+        // on what ir/escape.mlx found for the callee): MLX-E6007 at each.
+        // A program without a marked argument is not looked at.
+        if lir.borrowMarkCount(&ir) != 0 && thread_check.refusals(&ir) != 0 {
+            const kept = Self.reportKeptBorrows(&ir, loader, symbol_store)
+            reporter_module.Reporter.failActiveStep(reporter, kept)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
         // An @arenaSwitch left once the optimizer removed unreachable code
         // (lir.Lir.switchesArenas, kept by optimize) on a target whose
         // threads share one arena: MLX-E9001 at the first one
@@ -770,6 +871,57 @@ pub const Pipeline = struct {
         return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
     }
 
+    // The name written at `offset` of `source`.
+    fn nameAt(source: []const u8, offset: usize) -> []const u8 {
+        var end = offset
+        while end < source.length && (source[end] == 95 || (source[end] >= 48 && source[end] <= 57) || (source[end] >= 65 && source[end] <= 90) || (source[end] >= 97 && source[end] <= 122)) { end += 1 }
+        if offset >= source.length { return "" }
+        return source[offset..end]
+    }
+
+    // The marked arguments the thread check refuses, MLX-E6007 at each in
+    // the order the program was lowered, with the callee's name and the
+    // place where it keeps the argument (thread_check.words); how many.
+    fn reportKeptBorrows(ir: *lir.Lir, loader: *modules.Loader, symbol_store: *symbols.Store) -> usize {
+        var refused: usize = 0
+        var buffer: [512]u8 = undefined
+        var at: usize = 0
+        while at < lir.borrowMarkCount(ir) {
+            const mark = lir.borrowMarkAt(ir, at)
+            at += 1
+            if thread_check.refused(mark) {
+                refused += 1
+                const where = thread_check.place(ir, mark)
+                var callee: []const u8 = ""
+                if mark.*.callee != lir.NONE && mark.*.callee < lir.symbolCount(ir) {
+                    const symbol = lir.getSymbol(ir, mark.*.callee)
+                    if symbol.sourceModule != lir.NONE { callee = Self.nameAt(modules.moduleSource(loader, symbol.sourceModule), symbol.sourceOffset) }
+                }
+                var variable: []const u8 = ""
+                unsafe {
+                    if where.kind == thread_check.PLACE_GLOBAL && where.global < lir.globalCount(ir) {
+                        const global = lir.getGlobal(ir, where.global)
+                        if global.symbolIndex != lir.NONE {
+                            const declared = symbols.symbolAt(symbol_store, global.symbolIndex)
+                            variable = declared.*.namePointer[0..declared.*.nameLength]
+                        } else {
+                            variable = global.pointer[0..global.length]
+                        }
+                    }
+                    var path: []const u8 = ""
+                    var line: usize = 0
+                    if where.source != lir.NONE {
+                        path = modules.modulePath(loader, where.source >> 32)
+                        line = diagnostic.locate(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295).0
+                    }
+                    const length = thread_check.words(where.kind, mark.*.flags & lir.MARK_KEPT_THROUGH != 0, mark.*.namePointer[0..mark.*.nameLength], callee, variable, path, line, @ptrCast([*]u8, buffer[0..512]), 512)
+                    reporter_module.Reporter.failureAt(diagnostic.Code.borrow_escapes, diagnostic.Phase.lowering, mark.*.source & 4294967295, 1, buffer[0..length], modules.modulePath(loader, mark.*.source >> 32), modules.moduleSource(loader, mark.*.source >> 32))
+                }
+            }
+        }
+        return refused
+    }
+
     // The first arena_switch of the program's instructions; instCount
     // when there is none (optimize keeps lir.Lir.switchesArenas only
     // while one is left).
@@ -820,6 +972,45 @@ pub const Pipeline = struct {
         if length < 4 { return false }
         const name = options.inputPointer
         return name[length - 4] == 46 && name[length - 3] == 109 && name[length - 2] == 108 && name[length - 1] == 120
+    }
+
+    // `mlx4 --report=raw-boundary` on stdout: every place that needs
+    // `unsafe` and has none (sema/unsafe_boundary.mlx), in the order sema
+    // found them, a line each: the code (E7004, or W7006 and W7004 for
+    // what is a warning), the rule, path:line:column and the function it
+    // stands in (`-` at module level). Then how many. The format is the
+    // warning channel's report's (Smart Threads step L0), so one tool
+    // counts both.
+    fn reportRawBoundary() -> void {
+        const out = io.stdout()
+        var index: usize = 0
+        const count = unsafe_boundary.siteCount()
+        while index < count {
+            const site = unsafe_boundary.siteAt(index)
+            const rule = site.*.rule
+            const source = site.*.sourcePointer[0..site.*.sourceLength]
+            const code = io.writeAll(out, if rule == unsafe_boundary.RULE_RAW_SYSTEM_CALL { "W7006 " } else if rule == unsafe_boundary.RULE_LINUX_THREAD { "W7004 " } else { "E7004 " })
+            const name = io.writeAll(out, unsafe_boundary.ruleName(rule))
+            const gap = io.writeAll(out, " ")
+            const path = io.writeAllBytes(out, site.*.pathPointer, site.*.pathLength)
+            const where = diagnostic.locate(source, site.*.start)
+            const colon = io.writeAll(out, ":")
+            const line = io.writeUnsigned(out, where.0)
+            const second = io.writeAll(out, ":")
+            const column = io.writeUnsigned(out, where.1)
+            const space = io.writeAll(out, " ")
+            const inside = unsafe_boundary.functionAt(source, site.*.start)
+            if inside.0 {
+                const named = io.writeAll(out, source[inside.1..inside.1 + inside.2])
+            } else {
+                const none = io.writeAll(out, "-")
+            }
+            const ended = io.writeAll(out, "\n")
+            index += 1
+        }
+        const head = io.writeAll(out, "raw boundary: ")
+        const total = io.writeUnsigned(out, count)
+        const tail = io.writeAll(out, if count == 1 { " site\n" } else { " sites\n" })
     }
 
     fn isReportOption(options: options_module.Options) -> bool {

@@ -44,6 +44,10 @@ struct State {
     unsigned long handledCount;
     Header *propagating;
     int uncaught;
+    // While a throw destroys the objects on its way, the try frame it
+    // goes to: an exception that leaves one of those destructors (goes to
+    // that frame too) ends the program ([except.terminate]).
+    __mlxcc_eh::try_frame *unwindingTo;
 };
 
 __thread State state;
@@ -77,8 +81,15 @@ long offsetOf(const char *thrown, const char *wanted) {
     return -1;
 }
 
-// No handler for H: what g++'s programs say, and the end.
+void defaultTerminate() { abort(); }
+
+std::terminate_handler terminateHandler = defaultTerminate;
+
+// No handler for H: the program's terminate handler when it set one,
+// else what g++'s programs say, and the end.
 [[noreturn]] void terminateWith(Header *h) {
+    std::terminate_handler handler = __atomic_load_n(&terminateHandler, __ATOMIC_ACQUIRE);
+    if (handler != defaultTerminate) std::terminate();
     const char *bar = strchr(h->type, '|');
     int spelled = bar ? (int)(bar - h->type) : (int)strlen(h->type);
     fprintf(stderr, "terminate called after throwing an instance of '%.*s'\n", spelled, h->type);
@@ -97,11 +108,14 @@ long offsetOf(const char *thrown, const char *wanted) {
 [[noreturn]] void propagate(Header *h) {
     State &s = state;
     __mlxcc_eh::try_frame *f = s.frames;
-    if (!f) terminateWith(h);
+    if (!f || f == s.unwindingTo) terminateWith(h);
+    __mlxcc_eh::try_frame *outerUnwinding = s.unwindingTo;
+    s.unwindingTo = f;
     while (s.objectCount > f->objects) {
         Entry e = s.objects[--s.objectCount];
         e.destroy(e.object);
     }
+    s.unwindingTo = outerUnwinding;
     while (s.handledCount > f->handled && s.handled) {
         Header *left = s.handled;
         s.handled = left->outerHandled;
@@ -221,3 +235,21 @@ extern "C" void __mlxcc_eh_pop(void *object) {
 }
 
 extern "C" int __mlxcc_eh_uncaught(void) { return state.uncaught; }
+
+namespace std {
+
+[[noreturn]] void terminate() noexcept {
+    terminate_handler handler = __atomic_load_n(&terminateHandler, __ATOMIC_ACQUIRE);
+    if (handler) handler();
+    abort();
+}
+
+terminate_handler set_terminate(terminate_handler handler) noexcept {
+    return __atomic_exchange_n(&terminateHandler, handler ? handler : defaultTerminate, __ATOMIC_ACQ_REL);
+}
+
+terminate_handler get_terminate() noexcept { return __atomic_load_n(&terminateHandler, __ATOMIC_ACQUIRE); }
+
+int uncaught_exceptions() noexcept { return state.uncaught; }
+
+}

@@ -61,7 +61,9 @@
 //     --timeout SECONDS   exit after SECONDS (for demos and tests)
 //     --no-fps            no frames-per-second counters in the title bars
 //     --verbose           log clients, windows, focus and forwarded keys (and
-//                         once a second, how long frames take)
+//                         once a second, how long frames take, what the
+//                         loop did and who asked for the frames: the
+//                         perf line, see the README)
 //
 // Freestanding, everything it prints goes to a log file, since the console
 // it was started from is the monitor it draws on: $MLX_COMPOSITOR_LOG when
@@ -93,6 +95,7 @@ const session_bus = @import("./session_bus.mlx")
 // (brixOS: the card's Vulkan device looked for and said; card.brixos.mlx.)
 const card = @import("./card.mlx")
 const vulkan = @import("./vulkan.mlx")
+const loop_count = @import("./loop_count.mlx")
 const splash = @import("../splash/handover.mlx")
 
 // Where distributions keep DejaVu Sans and a few stand-ins; the first
@@ -300,6 +303,14 @@ fn initialize(compositor: *Compositor) -> void {
     compositor.*.cardFlying = false
     compositor.*.heldCount = 0
     compositor.*.loopStall = 0
+    loop_count.begin(&compositor.*.loopCount, false)
+    compositor.*.served = 0
+    compositor.*.asking = 0
+    compositor.*.asked = 0
+    compositor.*.processorUsed = 0
+    compositor.*.frameDispatches = 0
+    compositor.*.buffersImported = 0
+    compositor.*.buffersUploaded = 0
     compositor.*.damage = ui.rect(0, 0, 0, 0)
     compositor.*.slotDamage[0] = ui.rect(0, 0, 0, 0)
     compositor.*.slotDamage[1] = ui.rect(0, 0, 0, 0)
@@ -1051,15 +1062,52 @@ fn serve(compositor: *Compositor, arguments: [][*]const u8) -> !void {
     display.disconnect()
 }
 
+// A wait of the freestanding loop failed (`status`, below 0) on `watched`
+// things: said the first time each answer is seen, with the kinds of
+// those that cannot be waited on alone either (each asked by itself,
+// without waiting), which names what breaks the wait.
+fn waitFailed(compositor: *Compositor, status: isize, handles: *[40]wl.Handle, kinds: *[40]u8, watched: usize) -> void {
+    if !loop_count.firstTime(&compositor.*.loopCount, status) { return }
+    var alone: [8]u8 = undefined
+    var answers: [8]isize = undefined
+    var failing: usize = 0
+    var index: usize = 0
+    while index < watched && failing < 8 {
+        var one: [1]wl.Handle = undefined
+        one[0] = handles.*[index]
+        var is: [1]bool = [1]bool{ false }
+        const answer = wl.transport.waitAny(&one, 1, &is, 0)
+        if answer < 0 {
+            alone[failing] = kinds.*[index]
+            answers[failing] = answer
+            failing += 1
+        }
+        index += 1
+    }
+    var line: loop_count.Line = undefined
+    loop_count.sayError(&line, status, watched, &alone, &answers, failing)
+    state.say(loop_count.text(&line))
+}
+
 // The freestanding event loop: clients, the card, the session, the input
-// devices.
+// devices. What it does is counted (loop_count.mlx: its turns, those for
+// nothing, what was ready, the waits that failed) for the perf line; a
+// spin is said by the loop itself, and a wait that fails is said once
+// and rested after.
 fn runFreestanding(compositor: *Compositor, server: wl.server.Display, timeout: usize) -> !void {
     const backend = drm.backendAt(compositor.*.drm)
     var handles: [40]wl.Handle = undefined
+    // What each watched thing is (loop_count's kinds).
+    var kinds: [40]u8 = undefined
     var ready: [40]bool = undefined
     const deadline = std.time.milliseconds() + timeout
     // When the last wait ended (microseconds; 0: none yet).
     var woke: usize = 0
+    // What had been served when it ended (the compositor's count and the
+    // server's): a turn after which they are the same served nothing.
+    var served: usize = 0
+    const tally = &compositor.*.loopCount
+    loop_count.begin(tally, true)
     arena.begin(compositor)
     _ = leaks.watch()
     leaks.mark()
@@ -1074,8 +1122,9 @@ fn runFreestanding(compositor: *Compositor, server: wl.server.Display, timeout: 
         drm.present(backend)
         server.flushClients()
         var count: usize = 0
-        count = drm.handles(backend, &handles, 31)
+        count = drm.handles(backend, &handles, &kinds, 31)
         handles[count] = wl.Handle.fromDescriptor(server.descriptor())
+        kinds[count] = loop_count.CLIENTS
         // The dock's and the top bar's channels too (the dock asks for the
         // launcher on its, the bar sends its clicks), and the X window
         // manager's connection.
@@ -1083,16 +1132,19 @@ fn runFreestanding(compositor: *Compositor, server: wl.server.Display, timeout: 
         const dock = compositor.*.dockChannel
         if dock >= 0 {
             handles[watched] = wl.Handle.fromDescriptor(dock)
+            kinds[watched] = loop_count.DOCK
             watched += 1
         }
         const topbar_channel = compositor.*.topbarChannel
         if topbar_channel >= 0 {
             handles[watched] = wl.Handle.fromDescriptor(topbar_channel)
+            kinds[watched] = loop_count.TOP_BAR
             watched += 1
         }
         const xwm_channel = compositor.*.xwmChannel
         if xwm_channel >= 0 {
             handles[watched] = wl.Handle.fromDescriptor(xwm_channel)
+            kinds[watched] = loop_count.X
             watched += 1
         }
         // The clipboard's pipes from Wayland sources to X programs.
@@ -1100,6 +1152,7 @@ fn runFreestanding(compositor: *Compositor, server: wl.server.Display, timeout: 
         while transfer < 4 {
             if compositor.*.transferWatches[transfer] >= 0 {
                 handles[watched] = wl.Handle.fromDescriptor(compositor.*.transferWatches[transfer])
+                kinds[watched] = loop_count.CLIPBOARD
                 watched += 1
             }
             transfer += 1
@@ -1113,17 +1166,46 @@ fn runFreestanding(compositor: *Compositor, server: wl.server.Display, timeout: 
         var wait: isize = if drm.hasBufferedData(backend) { 0 } else { 1000 }
         const frame_wait = drm.frameWait(backend)
         if frame_wait < wait { wait = frame_wait }
+        // The turn the last wait began is over: whether it served
+        // anything (a turn whose wait came back before its time and that
+        // served nothing was for nothing), and the loop's word when a
+        // period was a spin, --verbose or not: a spin that draws no frame
+        // has no perf line to show in.
+        const before = state.microseconds()
+        loop_count.turned(tally, compositor.*.served +% server.handled() != served)
+        var spin: loop_count.Line = undefined
+        if loop_count.window(tally, before / 1000, &spin) { state.say(loop_count.text(&spin)) }
         // (The loop's longest stall, for the perf line: from the wait
         // before to this one.)
         if woke != 0 {
-            const stalled = state.microseconds() - woke
+            const stalled = before - woke
             if stalled > compositor.*.loopStall { compositor.*.loopStall = stalled }
         }
         var waited: isize = 0
         waited = wl.transport.waitAny(&handles, watched, &ready, wait)
         woke = state.microseconds()
-        if ready[count] { try server.dispatch(0) }
-        var helpers = false
+        served = compositor.*.served +% server.handled()
+        loop_count.woke(tally, wait, waited, woke - before)
+        var failed = false
+        if waited < 0 {
+            // The wait failed: nothing says what is ready, and a loop
+            // that came straight back would turn as fast as it can, and
+            // never hear its clients. Said once for each answer; then the
+            // loop rests (as long as the wait was to last, 10 ms at most)
+            // and asks everything it watches, as if all were ready.
+            failed = true
+            waitFailed(compositor, waited, &handles, &kinds, watched)
+            const rest = loop_count.rest(wait)
+            if rest > 0 { _ = std.time.sleepNanoseconds(@bitCast(usize, rest) * 1000000) }
+        } else {
+            index = 0
+            while index < watched {
+                if ready[index] { loop_count.wokenBy(tally, kinds[index]) }
+                index += 1
+            }
+        }
+        if ready[count] || failed { try server.dispatch(0) }
+        var helpers = failed
         index = count + 1
         while index < watched {
             if ready[index] { helpers = true }

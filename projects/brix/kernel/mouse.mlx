@@ -1,106 +1,170 @@
-// The PS/2 mouse (the i8042 controller's second port, the auxiliary
-// device): its packets (three bytes each: buttons and sign bits, dx, dy,
-// as a standard mouse sends them, the first with bit 3 set) come by IRQ
-// 12 into a ring of bytes, which /devices/mouse gives to a program that
-// reads it (the compositor decodes them; a packet's start is told by bit
-// 3). The bytes of either port arrive at the same data port: keyboard.mlx
-// drains it and hands the auxiliary ones here.
+// The mouse: /devices/mouse gives a program (the compositor) records, the
+// native interface's PointerRecord (spec/04-stdlib/os/brix.xml: the
+// buttons held, the pointer's movement in screen sense, the wheel and the
+// wheel sideways in 120ths of a notch), decoded here in the kernel from
+// every pointing device it drives. pointers.mlx is the stream: a ring of
+// records, each device a source of its own there.
+//
+// - The PS/2 mouse (the i8042 controller's second port, the auxiliary
+//   device): its bytes come by IRQ 12 at the same data port as the
+//   keyboard's (keyboard.mlx drains it and hands the auxiliary ones to
+//   push), and ps2mouse.mlx makes packets of them. At boot the mouse is
+//   put to its defaults and asked for the IntelliMouse protocols by the
+//   knock they are asked for with: the sample rates 200, 100, 80, after
+//   which a mouse with a wheel says id 3 and sends four bytes a packet,
+//   the fourth the wheel; then 200, 200, 80, after which one with five
+//   buttons says id 4 (the wheel in four bits, the fourth and fifth
+//   button beside it), and for that one 200, 80, 40, which lets an
+//   Explorer 4.0's wheel say that it is tilted. A mouse that takes no
+//   knock stays a mouse of three bytes. The log says what was found.
+// - The USB mice: usb.mlx decodes their reports (hidmouse.mlx) and calls
+//   report with what each said.
+//
+// The bring-up itself is ps2port.mlx's, which reaches the controller
+// through hands: here they are the ports 0x60 and 0x64 and the kernel's
+// clock (init runs after the clock is calibrated; every wait there is a
+// deadline). It reads the port quiet first, asks the controller's
+// configuration until two answers agree, asks the mouse with its
+// interrupt off and passes over what a reporting mouse still sends, and
+// leaves the port's interrupt on whether a mouse answered or not. The
+// keyboard's bytes it read meanwhile are kept (strays), and keyboard.mlx
+// takes them into its ring afterwards.
 const cpu = @import("./cpu.mlx")
 const wait = @import("./wait.mlx")
+const clock = @import("./clock.mlx")
+const console = @import("./console.mlx")
+const pointers = @import("./pointers.mlx")
+const ps2mouse = @import("./ps2mouse.mlx")
+const ps2port = @import("./ps2port.mlx")
+const Status = @import("./status.mlx").Status
 
 const Port = cpu.Port
 
+pub const PointerRecord = pointers.PointerRecord
+
+// The controller's ports, as ps2port.mlx's hands.
+const DATA: usize = 0x60
+const STATUS: usize = 0x64
+fn portStatus() -> usize { return Port.in8(STATUS) }
+fn portData() -> usize { return Port.in8(DATA) }
+fn portCommand(byte: usize) -> void { Port.out8(STATUS, byte) }
+fn portSend(byte: usize) -> void { Port.out8(DATA, byte) }
+fn portNow() -> usize { return clock.system().monotonic() }
+
 pub const Mouse = struct {
-    const DATA: usize = 0x60
-    const STATUS: usize = 0x64
-    const COMMAND: usize = 0x64
-    const OUTPUT_FULL: usize = 1
-    const INPUT_FULL: usize = 2
-    const AUX_DATA: usize = 0x20
-    const READ_CONFIGURATION: usize = 0x20
-    const WRITE_CONFIGURATION: usize = 0x60
-    const ENABLE_AUX: usize = 0xA8
-    const TO_AUX: usize = 0xD4
-    const SET_DEFAULTS: usize = 0xF6
-    const ENABLE_REPORTING: usize = 0xF4
-    const CAPACITY: usize = 768
+    // The keyboard's bytes kept while the mouse was asked, at most.
+    pub const STRAYS: usize = ps2port.STRAYS
 
-    ring: [CAPACITY]u8
-    head: usize
-    count: usize
+    // A PS/2 mouse answered and reports.
     present: bool
+    decoder: ps2mouse.Decoder
+    stream: pointers.Pointers
+    // The auxiliary port as its bring-up left it: what was found, and the
+    // keyboard's bytes read meanwhile (strays, strayCount).
+    port: ps2port.Port
+    // Whether the log has a wheel's first turn, and a wheel's first turn
+    // sideways (each once a boot: that the kernel hears a wheel shows in
+    // the log, whether or not a program reads the records).
+    wheelSaid: bool
+    panSaid: bool
 
-    fn waitToWrite() -> void {
-        var spins: usize = 0
-        while Port.in8(STATUS) & INPUT_FULL != 0 && spins < 100000 { spins += 1 }
-    }
-
-    fn waitToRead() -> bool {
-        var spins: usize = 0
-        while Port.in8(STATUS) & OUTPUT_FULL == 0 && spins < 100000 { spins += 1 }
-        return Port.in8(STATUS) & OUTPUT_FULL != 0
-    }
-
-    // A byte to the mouse (through the controller); its answer, or 0.
-    fn tell(byte: usize) -> usize {
-        waitToWrite()
-        Port.out8(COMMAND, TO_AUX)
-        waitToWrite()
-        Port.out8(DATA, byte)
-        if !waitToRead() { return 0 }
-        return Port.in8(DATA)
-    }
-
-    // The auxiliary port on, its interrupt on in the controller's
-    // configuration, the mouse at its defaults and reporting.
+    // The stream empty, then the auxiliary port on, the mouse at its
+    // defaults and asked for its wheel, the port's interrupt on in the
+    // controller's configuration, and the mouse reporting
+    // (ps2port.bringUp); the log says what was found. After the clock is
+    // calibrated.
     pub fn init(self: *Self) -> void {
-        self.*.head = 0
-        self.*.count = 0
+        pointers.init(&self.*.stream)
+        ps2mouse.init(&self.*.decoder, ps2mouse.STANDARD)
         self.*.present = false
-        if Port.in8(STATUS) == 0xFF { return }
-        waitToWrite()
-        Port.out8(COMMAND, ENABLE_AUX)
-        waitToWrite()
-        Port.out8(COMMAND, READ_CONFIGURATION)
-        if !waitToRead() { return }
-        var configuration = Port.in8(DATA)
-        configuration = (configuration | 0x02) & ~@intCast(usize, 0x20)
-        waitToWrite()
-        Port.out8(COMMAND, WRITE_CONFIGURATION)
-        waitToWrite()
-        Port.out8(DATA, configuration)
-        const defaults = tell(SET_DEFAULTS)
-        const reporting = tell(ENABLE_REPORTING)
-        self.*.present = defaults == 0xFA && reporting == 0xFA
-        // Leftovers of the answers.
-        self.*.head = 0
-        self.*.count = 0
+        self.*.wheelSaid = false
+        self.*.panSaid = false
+        ps2port.bringUp(&self.*.port, ps2port.Wire.{ .status = portStatus, .data = portData, .command = portCommand, .send = portSend, .now = portNow })
+        const found = self.*.port.found
+        if found == ps2port.Found.no_controller {
+            console.out.write("mouse: no PS/2 controller\n")
+            return
+        }
+        if found == ps2port.Found.deaf {
+            console.out.write("mouse: the PS/2 controller takes no command\n")
+            return
+        }
+        if found == ps2port.Found.mute {
+            console.out.write("mouse: the PS/2 controller does not say its configuration\n")
+            return
+        }
+        if found == ps2port.Found.no_mouse {
+            console.out.write("mouse: no PS/2 mouse (the auxiliary port ")
+            if self.*.port.said == ps2port.NONE {
+                console.out.write("does not answer")
+            } else {
+                console.out.write("answers 0x")
+                console.out.hexByte(self.*.port.said)
+            }
+            console.out.write(")\n")
+            return
+        }
+        const kind = self.*.port.kind
+        ps2mouse.init(&self.*.decoder, kind)
+        self.*.present = self.*.port.reporting
+        console.out.write("mouse: PS/2 mouse, ")
+        if kind == ps2mouse.FIVE_BUTTONS {
+            console.out.write("a wheel and 5 buttons (id 4, 4 bytes a packet)")
+        } else if kind == ps2mouse.WHEEL {
+            console.out.write("a wheel and 3 buttons (id 3, 4 bytes a packet)")
+        } else {
+            console.out.write("3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a packet)")
+        }
+        if !self.*.present { console.out.write(", which does not start reporting") }
+        console.out.write("\n")
     }
 
-    // A byte from the auxiliary port (the oldest dropped when the ring is
-    // full: whole packets go with it, the reader syncs on bit 3).
+    // A byte from the auxiliary port: when it ends a packet, the packet's
+    // report into the stream.
     pub fn push(self: *Self, byte: u8) -> void {
-        if self.*.count == CAPACITY {
-            self.*.head = (self.*.head + 3) % CAPACITY
-            self.*.count -= 3
-        }
-        self.*.ring[(self.*.head + self.*.count) % CAPACITY] = byte
-        self.*.count += 1
+        var said: ps2mouse.Report = undefined
+        if !ps2mouse.take(&self.*.decoder, byte, clock.system().monotonic(), &said) { return }
+        self.report(pointers.PS2, said.buttons, said.dx, said.dy, said.wheel, said.pan)
     }
 
-    pub fn pending(self: *const Self) -> bool { return self.*.count > 0 }
-
-    // Up to `capacity` bytes; wait.BLOCKED when there are none.
-    pub fn read(self: *Self, into: [*]u8, capacity: usize) -> isize {
-        if self.*.count == 0 { return wait.BLOCKED }
-        var got: usize = 0
-        while got < capacity && self.*.count > 0 {
-            into[got] = self.*.ring[self.*.head]
-            self.*.head = (self.*.head + 1) % CAPACITY
-            self.*.count -= 1
-            got += 1
+    // What a mouse said (the PS/2 mouse's packets from push; a USB
+    // mouse's reports from usb.mlx, `source`: pointers.usb of its place):
+    // the buttons it holds (PointerRecord's bits), the movement to the
+    // right and down, the wheels in 120ths of a notch (towards the hand,
+    // to the right).
+    pub fn report(self: *Self, source: usize, buttons: u16, dx: isize, dy: isize, wheel: isize, pan: isize) -> void {
+        if wheel != 0 && !self.*.wheelSaid {
+            self.*.wheelSaid = true
+            heard("mouse: a wheel's first turn: ", source, wheel, " (120 a notch; towards the hand counts up)\n")
         }
-        return @intCast(isize, got)
+        if pan != 0 && !self.*.panSaid {
+            self.*.panSaid = true
+            heard("mouse: a wheel's first turn sideways: ", source, pan, " (120 a notch; to the right counts up)\n")
+        }
+        _ = pointers.report(&self.*.stream, source, buttons, dx, dy, wheel, pan)
+    }
+
+    fn heard(what: []const u8, source: usize, count: isize, unit: []const u8) -> void {
+        console.out.write(what)
+        console.out.write(if source == pointers.PS2 { "the PS/2 mouse, " } else { "a USB mouse, " })
+        if count < 0 { console.out.write("-") }
+        console.out.decimal(@bitCast(usize, if count < 0 { 0 - count } else { count }))
+        console.out.write(unit)
+    }
+
+    // The mouse `source` is no longer read (pulled out, left alone after
+    // errors): it holds no button.
+    pub fn forget(self: *Self, source: usize) -> void { _ = pointers.forget(&self.*.stream, source) }
+
+    pub fn pending(self: *const Self) -> bool { return pointers.pending(&self.*.stream) }
+
+    // Whole records, as many as wait and fit into `capacity` bytes: how
+    // many bytes; wait.BLOCKED when there are none, invalid when not one
+    // record fits.
+    pub fn read(self: *Self, into: [*]u8, capacity: usize) -> isize {
+        if capacity < PointerRecord.SIZE { return Status.invalid }
+        if !pointers.pending(&self.*.stream) { return wait.BLOCKED }
+        return @bitCast(isize, pointers.read(&self.*.stream, into, capacity))
     }
 }
 

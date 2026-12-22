@@ -90,6 +90,22 @@ cmp -s "$work/mlx.err" "$work/glibc.err" || fail "stderr differs (glibc < > mlx)
 grep -q '^atexit ran$' "$work/mlx.out" || fail "the atexit handler did not run on libmlxc"
 echo "ok   C program: $(wc -l < "$work/mlx.out") lines on libmlxc as on glibc"
 
+# pthread_exit from main: the last thread to end ends the process as
+# exit(0) does (atexit handlers, stdout flushed), main's key destructors
+# run (compiler/libc/tests/mainexit.c, stdout a file).
+gcc -O1 -Wall -Wextra -c compiler/libc/tests/mainexit.c -o "$work/mainexit.o" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+gcc "$work/mainexit.o" -o "$work/mainexit_mlx" -L"$work/lib" -lmlxc -Wl,-rpath,"$work/lib" -pthread
+gcc "$work/mainexit.o" -o "$work/mainexit_glibc" -pthread
+for which in mlx glibc; do
+    status=0
+    timeout 20 "$work/mainexit_$which" > "$work/mainexit_$which.out" 2>&1 || status=$?
+    echo "exit $status" >> "$work/mainexit_$which.out"
+done
+cmp -s "$work/mainexit_mlx.out" "$work/mainexit_glibc.out" || fail "pthread_exit from main: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mainexit_glibc.out" "$work/mainexit_mlx.out" | to_end head -8)"
+grep -q '^atexit handler$' "$work/mainexit_mlx.out" || fail "pthread_exit from main: the atexit handler did not run"
+echo "ok   pthread_exit from main: the last thread ends the process as exit(0), as on glibc"
+
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
 banner=$("$lib" 2>&1) || fail "libmlxc.so.1 run alone exited $?"

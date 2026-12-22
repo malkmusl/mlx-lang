@@ -117,6 +117,11 @@
 #     (pipe2, fcntl's F_SETFL and F_GETFL, socketpair's SOCK_NONBLOCK,
 #     FIONBIO, MSG_DONTWAIT, a copy by dup): a read or write that would
 #     wait says EAGAIN, as a drain of Voyager's wake-up pipe needs;
+#   - descriptors beyond the first 64 (tests/threads/
+#     libc_descriptors_brixos.c; SMART-THREADS.md, step K6): 500 opens,
+#     pipe2's O_NONBLOCK past descriptor 500, dup2 to descriptor 3000 and
+#     past the table, F_DUPFD from 700 with the copies below given back,
+#     RLIMIT_NOFILE, close_range over all of them;
 #   - PROT_NONE (tests/threads/libc_protection_brixos.c): mmap's and
 #     mprotect's PROT_NONE are memory_map's reservations, so a touch
 #     faults at its address (a wasm memory's guard: JavaScriptCore makes
@@ -204,8 +209,10 @@ sed 's|/tmp/mlxcc-libc-test.txt|/temporary/mlxcc-libc-test.txt|' compiler/cc/tes
 "$cc" -I"$work/include" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csignals" tests/threads/libc_signals_brixos.c 2> "$work/cc.err" || fail "mlx-cc signals test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/csigcalls" tests/threads/libc_signal_calls_brixos.c 2> "$work/cc.err" || fail "mlx-cc signal calls test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cnonblock" tests/threads/libc_nonblocking_brixos.c 2> "$work/cc.err" || fail "mlx-cc non-blocking test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cdescriptors" tests/threads/libc_descriptors_brixos.c 2> "$work/cc.err" || fail "mlx-cc descriptors test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cprotect" tests/threads/libc_protection_brixos.c 2> "$work/cc.err" || fail "mlx-cc protection test: $(head -3 "$work/cc.err")" "$work/cc.err"
 "$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cvector" tests/threads/libc_vector_state_brixos.c 2> "$work/cc.err" || fail "mlx-cc vector state test: $(head -3 "$work/cc.err")" "$work/cc.err"
+"$cc" --dynamic-linker=/system/programs/libmlxc.so.1 -o "$work/cclocks" compiler/cc/tests/clocks.c 2> "$work/cc.err" || fail "mlx-cc clocks test: $(head -3 "$work/cc.err")" "$work/cc.err"
 {
     printf '#include <pthread.h>\n#include <errno.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <unistd.h>\n'
     printf 'static void section(const char *name) { printf("== %%s\\n", name); }\n'
@@ -226,7 +233,7 @@ done
 "$work/brix-image" "$work/kernel" "$work/brix.img" "flux=$work/flux" "cat=$work/cat" "libmlxc.so.1=$work/libmlxc.so.1" "ctest=$work/ctest" "libcfutex=$work/libcfutex" "cpthread=$work/cpthread" "cguard=$work/cguard" "cguardreuse=$work/cguardreuse" "cpthreadcheck=$work/cpthreadcheck" "cppthread=$work/cppthread" "cthreadctl=$work/cthreadctl" "threadtest=$work/threadtest" "sysinfo=$work/sysinfo" \
     "libmlxz.so.1=$work/lib/libmlxz.so.1" "libm.so.6=$work/lib/libm.so.6" "czlibmath=$work/czlibmath" "cppruntime=$work/cppruntime" \
     "libmlxsqlite3.so.0=$work/lib/libmlxsqlite3.so.0" "csqlite=$work/csqlite" \
-    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "libupcalldl.so=$work/libupcalldl.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" "cprotect=$work/cprotect" "cvector=$work/cvector" \
+    "cupcall=$work/cupcall" "libupcallplugin.so=$work/libupcallplugin.so" "libupcalldl.so=$work/libupcalldl.so" "csignals=$work/csignals" "csigcalls=$work/csigcalls" "cnonblock=$work/cnonblock" "cdescriptors=$work/cdescriptors" "cprotect=$work/cprotect" "cvector=$work/cvector" "cclocks=$work/cclocks" \
     "carena=$work/carena" "libarenaplugin.so=$work/libarenaplugin.so" "libswitchplugin.so=$work/libswitchplugin.so"
 echo "ok   the kernel, flux, mlxlibc for brixOS, a C program mlx-cc built on it, and a boot image build"
 
@@ -413,6 +420,11 @@ printf 'F_SETFL O_NONBLOCK on a pipe: EAGAIN, the byte, EAGAIN, the end ok\npipe
 diff "$work/nonblocking.expected" "$work/nonblocking.out" > "$work/nonblocking.diff" || fail "non-blocking descriptors: $(cat "$work/nonblocking.diff")" "$work/nonblocking.out"
 echo "ok   non-blocking descriptors: a pipe by F_SETFL and by pipe2, socketpair, FIONBIO, MSG_DONTWAIT and a copy say EAGAIN where a read or write would wait; F_SETFL 0 waits again; a file reads"
 
+run descriptors "cdescriptors"
+printf '500 opens, each a higher descriptor; a read through one past 255 ok\npipe2 O_NONBLOCK past descriptor 500: EAGAIN, a byte ok\ndup2 to descriptor 3000, to itself, past the table ok\nF_DUPFD from 700, the copies below given back ok\nRLIMIT_NOFILE, close_range over all of them ok\ndescriptors ok\nexit 0\n' > "$work/descriptors.expected"
+diff "$work/descriptors.expected" "$work/descriptors.out" > "$work/descriptors.diff" || fail "descriptors beyond the first 64: $(cat "$work/descriptors.diff")" "$work/descriptors.out"
+echo "ok   descriptors beyond the first 64: 500 opens, pipe2's O_NONBLOCK there, dup2 to descriptor 3000 and past the table, F_DUPFD from 700, RLIMIT_NOFILE, close_range"
+
 run protection "cprotect" 1200
 printf 'mprotect PROT_NONE in a mapping: a touch faults at its address, the rest keeps its bytes ok
 mmap PROT_NONE: a reservation, mprotect maps its pages, its end still faults ok
@@ -431,8 +443,13 @@ grep -q '^brixOS: x87, SSE and AVX state by XSAVE, ' <(output) || fail "the kern
 grep -qE '^XSAVE: XCR0 0x[0-9a-f]+, [0-9]+ bytes of state, UC_FP_XSTATE and the software bytes in fpregs$' "$work/vector.out" && grep -qE '^6 threads kept their YMM registers through 400 rounds each of spins and sleeps and [0-9]+ signals \([1-9][0-9]* inside the vector code' "$work/vector.out" && grep -qx 'vector state ok' "$work/vector.out" && grep -qx 'exit 0' "$work/vector.out" || fail "a C program's YMM registers through switches, sleeps and signals" "$work/vector.out"
 echo "ok   a C program's six pthreads keep YMM0 to YMM15 through spins, sleeps and signals; fpregs is Linux's XSAVE fpstate ($(sed -n 's/^6 threads kept their YMM registers through 400 rounds each of spins and sleeps and //p' "$work/vector.out"))"
 
+# compiler/cc/tests/clocks.c, which prints the same on the host.
+run clocks "cclocks"
+diff compiler/cc/tests/clocks.expected "$work/clocks.out" > "$work/clocks.diff" || fail "clocks by id and clock_nanosleep (< expected, > brixOS): $(cat "$work/clocks.diff")" "$work/clocks.out"
+echo "ok   clocks by id: the wall clocks read the time of day, an unknown id is EINVAL; clock_nanosleep sleeps to a TIMER_ABSTIME deadline; as on the host"
+
 run log "cat /devices/klog"
-grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|carena|csignals|csigcalls|cnonblock|cprotect|cvector) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
+grep -E '^linux call: (ctest|libmlxc\.so\.1|libcfutex|cpthread|cguard|cguardreuse|cpthreadcheck|cppthread|cthreadctl|threadtest|sysinfo|czlibmath|csqlite|cppruntime|cupcall|carena|csignals|csigcalls|cnonblock|cdescriptors|cprotect|cvector|cclocks) ' "$work/log.out" > "$work/linux_calls" && fail "the C library or the program used the Linux layer: $(cat "$work/linux_calls")" "$work/log.out"
 grep -q '^brixOS: kernel at 0x200000' "$work/log.out" || fail "the kernel's log was not read" "$work/log.out"
 echo "ok   neither mlxlibc nor the program made a call of the Linux layer"
 

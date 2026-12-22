@@ -40,10 +40,17 @@
 //   the extended ones (0xE0) are mapped, Pause's E1 1D 45 and E1 9D C5
 //   are KEY_PAUSE: scancodes.mlx; a held key's press again, the
 //   keyboard's typematic repeat, goes to no one: xkb.repeats) and
-//   /devices/mouse (PS/2 packets: buttons, dx, dy). The keymap is
-//   xkb.mlx's (without XKB data here: the modifiers tracked for the
-//   usual keys, clients given no keymap and typing by their own US
-//   layout).
+//   /devices/mouse (the kernel's records of every mouse, PS/2 and USB,
+//   as one: std.os.brix's PointerRecord, read whole; no packets or
+//   reports are decoded here). A record's buttons are raised as evdev's
+//   (left, right, middle, and the two at the mouse's side as BTN_SIDE
+//   and BTN_EXTRA, back and forward), its movement moves the pointer,
+//   and its wheels are wl_pointer axis events from a wheel, as the Linux
+//   backend's (evdev.mlx): a notch, 120 in the record, is 15 pixels down
+//   or to the right, a finer wheel's part of a notch its part of them.
+//   The keymap is xkb.mlx's (without XKB data here: the modifiers
+//   tracked for the usual keys, clients given no keymap and typing by
+//   their own US layout).
 // - No sessions, no VTs: switchTo does nothing.
 // - The display's mode can change while the compositor runs (the kernel's
 //   display_mode: std.displaymodes): whoever asked for it (the settings
@@ -84,6 +91,7 @@ const mode_question = @import("./mode_question.mlx")
 const mode_change = @import("./mode_change.mlx")
 const display_module = @import("./display.mlx")
 const direct = @import("./direct.mlx")
+const loop_count = @import("./loop_count.mlx")
 
 const Compositor = state.Compositor
 
@@ -211,9 +219,8 @@ pub const Backend = struct {
     // The keyboard's bytes before: an extended key or the Pause key's
     // sequence under way.
     scancodes: scancodes.Decoder
-    // The mouse's packet under way.
-    packet: [3]u8
-    packetLength: usize
+    // The buttons the mouse's records said held last (PointerRecord's
+    // bits).
     buttons: u32
     presented: usize
     // The display as the kernel said it last (its size, its mode's
@@ -320,7 +327,6 @@ pub fn start(compositor: *Compositor) -> usize {
     const backend: *Backend = unsafe { @ptrCast(*Backend, memory) }
     backend.*.compositor = compositor
     scancodes.init(&backend.*.scancodes)
-    backend.*.packetLength = 0
     backend.*.buttons = 0
     backend.*.presented = 0
     backend.*.flying = false
@@ -737,15 +743,20 @@ fn driverName(driver: usize) -> []const u8 {
 // ---------------------------------------------------------------------------
 // The event loop
 
-// The handles to wait on: the keyboard and the mouse.
-pub fn handles(backend: *Backend, list: [*]wl.Handle, capacity: usize) -> usize {
+// The handles to wait on: the keyboard and the mouse, the end of the
+// frame that is with the card, and the settings program asking for
+// another mode. `kinds`: what each is (loop_count.mlx), for the loop's
+// count of what woke it.
+pub fn handles(backend: *Backend, list: [*]wl.Handle, kinds: [*]u8, capacity: usize) -> usize {
     var count: usize = 0
     if backend.*.keyboard != 0 && count < capacity {
         list[count] = wl.Handle.fromDescriptor(@intCast(isize, backend.*.keyboard))
+        kinds[count] = loop_count.KEYBOARD
         count += 1
     }
     if backend.*.mouse != 0 && count < capacity {
         list[count] = wl.Handle.fromDescriptor(@intCast(isize, backend.*.mouse))
+        kinds[count] = loop_count.MOUSE
         count += 1
     }
     // The frame that is with the card: its end.
@@ -753,6 +764,7 @@ pub fn handles(backend: *Backend, list: [*]wl.Handle, capacity: usize) -> usize 
         const end = vulkan.flightHandle(backend.*.compositor)
         if end > 0 {
             list[count] = wl.Handle.fromDescriptor(end)
+            kinds[count] = loop_count.FRAME_END
             count += 1
         }
     }
@@ -762,6 +774,7 @@ pub fn handles(backend: *Backend, list: [*]wl.Handle, capacity: usize) -> usize 
     var index: usize = 0
     while index < askers && count < capacity {
         list[count] = wl.Handle.fromDescriptor(asking[index])
+        kinds[count] = loop_count.MODE_ASKER
         count += 1
         index += 1
     }
@@ -801,6 +814,8 @@ fn readKeyboard(backend: *Backend) -> void {
     var codes: [64]u8 = undefined
     const got = brix.read(backend.*.keyboard, codes[0..64], brix.STREAM)
     if got <= 0 { return }
+    // (Bytes of the keyboard: the loop's turn served something.)
+    backend.*.compositor.*.served +%= 1
     backend.*.compositor.*.time = now()
     var k: usize = 0
     while k < @bitCast(usize, got) {
@@ -817,30 +832,29 @@ fn clamp(value: i32, limit: usize) -> i32 {
     return value
 }
 
-// One packet: the buttons' changes, then the motion.
-fn mousePacket(backend: *Backend) -> void {
+// What a wheel's notch is on the axis, in pixels (the Linux backend's:
+// evdev.mlx), and the bytes read from the mouse at once (32 records).
+const WHEEL_STEP: i32 = 15
+const MOUSE_BYTES: usize = 512
+
+// One record: the buttons' changes, then the motion, then the wheels.
+fn pointerRecord(backend: *Backend, record: *const brix.PointerRecord) -> void {
     const compositor = backend.*.compositor
-    const first = backend.*.packet[0]
-    var dx: i32 = @intCast(i32, backend.*.packet[1])
-    var dy: i32 = @intCast(i32, backend.*.packet[2])
-    if first & 0x10 != 0 { dx -= 256 }
-    if first & 0x20 != 0 { dy -= 256 }
-    // Up on the mouse is down on the screen.
-    dy = 0 - dy
-    const buttons = @intCast(u32, first & 7)
+    const buttons = @intCast(u32, record.*.buttons & brix.PointerRecord.BUTTONS)
     var bit: u32 = 0
-    while bit < 3 {
+    while bit < 5 {
         const mask = @intCast(u32, 1) << @intCast(u5, bit)
         const was = backend.*.buttons & mask != 0
         const is = buttons & mask != 0
         if was != is {
-            // 0 left, 1 right, 2 middle: evdev's BTN_LEFT, BTN_RIGHT, BTN_MIDDLE.
-            const button = if bit == 0 { evdev.BTN_LEFT } else if bit == 1 { evdev.BTN_RIGHT } else { evdev.BTN_MIDDLE }
+            // The record's bits in evdev's order: BTN_LEFT, BTN_RIGHT,
+            // BTN_MIDDLE, BTN_SIDE (back), BTN_EXTRA (forward).
+            const button = evdev.BTN_LEFT + bit
             const keyboard = keyboardOf(backend)
             if is {
-                keyboard.*.pressedButtons = keyboard.*.pressedButtons | (@intCast(u32, 1) << @intCast(u5, button - evdev.BTN_LEFT))
+                keyboard.*.pressedButtons = keyboard.*.pressedButtons | mask
             } else {
-                keyboard.*.pressedButtons = keyboard.*.pressedButtons & (4294967295 ^ (@intCast(u32, 1) << @intCast(u5, button - evdev.BTN_LEFT)))
+                keyboard.*.pressedButtons = keyboard.*.pressedButtons & (4294967295 ^ mask)
             }
             // (The question about the display's mode takes every click
             // made while it is shown.)
@@ -849,31 +863,39 @@ fn mousePacket(backend: *Backend) -> void {
         bit += 1
     }
     backend.*.buttons = buttons
+    // (Screen sense already: down is positive.)
+    const dx = @intCast(i32, record.*.dx)
+    const dy = @intCast(i32, record.*.dy)
     if dx != 0 || dy != 0 {
         entries.pointerRelative(compositor, dx, dy, dx, dy)
         entries.pointerMotion(compositor, clamp(compositor.*.pointerX + dx, compositor.*.width), clamp(compositor.*.pointerY + dy, compositor.*.height))
         mode_question.motion(compositor, compositor.*.pointerX, compositor.*.pointerY)
     }
+    // The wheels count as the axis does (towards the hand is down the
+    // page, positive; to the right is positive), in 120ths of a notch:
+    // WHEEL_STEP pixels a notch, in the axis's 1/256 pixels.
+    const wheel = @intCast(i32, record.*.wheel)
+    const pan = @intCast(i32, record.*.pan)
+    if wheel != 0 || pan != 0 { compositor.*.axisSource = state.AXIS_SOURCE_WHEEL }
+    if wheel != 0 { entries.pointerAxis(compositor, 0, wl.Fixed.fromRaw(wheel * WHEEL_STEP * 256 / brix.PointerRecord.NOTCH)) }
+    if pan != 0 { entries.pointerAxis(compositor, 1, wl.Fixed.fromRaw(pan * WHEEL_STEP * 256 / brix.PointerRecord.NOTCH)) }
 }
 
+// The records that wait at /devices/mouse (whole ones: the kernel gives
+// no part of one), each stepped over by the size it says.
 fn readMouse(backend: *Backend) -> void {
-    var bytes: [96]u8 = undefined
-    const got = brix.read(backend.*.mouse, bytes[0..96], brix.STREAM)
+    var bytes: [MOUSE_BYTES]u8 = undefined
+    const got = brix.read(backend.*.mouse, bytes[0..MOUSE_BYTES], brix.STREAM)
     if got <= 0 { return }
+    backend.*.compositor.*.served +%= 1
     backend.*.compositor.*.time = now()
-    var k: usize = 0
-    while k < @bitCast(usize, got) {
-        const byte = bytes[k]
-        k += 1
-        // A packet starts with bit 3 set: anything else out of step is
-        // dropped until one does.
-        if backend.*.packetLength == 0 && byte & 0x08 == 0 { continue }
-        backend.*.packet[backend.*.packetLength] = byte
-        backend.*.packetLength += 1
-        if backend.*.packetLength == 3 {
-            backend.*.packetLength = 0
-            mousePacket(backend)
-        }
+    var record: brix.PointerRecord = undefined
+    var at: usize = 0
+    while true {
+        const after = brix.PointerRecord.next(&bytes, @bitCast(usize, got), at, &record)
+        if after == 0 { break }
+        pointerRecord(backend, &record)
+        at = after
     }
 }
 
@@ -927,6 +949,9 @@ fn serveAtRest(backend: *Backend, micros: usize) -> void {
         if until < slice { slice = until }
         if slice == 0 { return }
     }
+    // (A slice brought to a further display: the loop's turn, which did
+    // not wait for it, served something.)
+    backend.*.compositor.*.served +%= 1
     _ = displays.serve(&backend.*.further, @intFromPtr(backend.*.frame), backend.*.compositor.*.width * 4, slice)
 }
 
@@ -962,6 +987,8 @@ fn cardFinish(compositor: *Compositor) -> bool {
 fn land(backend: *Backend) -> void {
     if !backend.*.flying { return }
     backend.*.flying = false
+    // (A frame landed: the loop's turn served something.)
+    backend.*.compositor.*.served +%= 1
     var flight = backend.*.flight
     show(backend, &flight, cardFinish(backend.*.compositor))
 }
@@ -1132,8 +1159,12 @@ fn show(backend: *Backend, flight: *Flight, done: bool) -> void {
     if backend.*.presented == 0 && compositor.*.verbose { state.say("brix: first frame on screen\n") }
     backend.*.presented += 1
     compositor.*.frames += 1
-    // Keep the frames coming until the crossfade is done.
-    if backend.*.fading { compositor.*.needsRedraw = true }
+    // Keep the frames coming until the crossfade is done (frames the
+    // compositor's own animation asks for: the perf line's "asked by").
+    if backend.*.fading {
+        compositor.*.needsRedraw = true
+        compositor.*.asked = loop_count.mark(compositor.*.asked, loop_count.ANIMATION)
+    }
     // Counted before the frame is told done: frameDone is where a second's
     // statistics are said and begun again, and this frame's composing and
     // copying are in them already.

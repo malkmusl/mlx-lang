@@ -1,0 +1,139 @@
+// A PS/2 mouse's bytes into reports: what mouse.mlx puts into the stream
+// of records (pointers.mlx) for the i8042's auxiliary device.
+//
+// A packet is three bytes (STANDARD: the buttons with the signs and the
+// overflow bits, then how far it moved to the right and up), or four once
+// the mouse took the IntelliMouse knock (mouse.mlx asks; the mouse's id
+// says which): WHEEL (id 3) has the wheel as the fourth byte, a number
+// with a sign; FIVE_BUTTONS (id 4, the IntelliMouse Explorer's) has it in
+// the fourth byte's low four bits with the fourth and fifth button in
+// bits 4 and 5, or, bits 7 and 6 being 10 or 01, the wheel or the wheel
+// sideways in six bits (an Explorer 4.0 with a wheel that tilts; QEMU's
+// mouse sends its wheel sideways so).
+//
+// Nothing marks a packet's start but the first byte itself, so the stream
+// is kept in step by what that byte must look like: its bit 3 is set, and
+// the overflow bits (6 and 7) are not (a mouse moved faster than a packet
+// holds is not known to be of use; a byte with them set is far more often
+// a byte out of step). A byte that cannot start a packet is dropped, and
+// so is a packet under way that is older than STALE when its next byte
+// comes (bytes of one packet follow each other within milliseconds): after
+// a byte lost on the way the stream is in step again at the next pause.
+// A mouse that sends four bytes while three are expected (it took a knock
+// nobody saw the answer of) stays readable so: its fourth byte, the wheel
+// at rest (0) or a notch (1 to 7, F9 to FF), starts no packet.
+//
+// Y is turned to screen sense (down is positive), the wheel is counted in
+// 120ths of a notch: a PS/2 wheel's positive count is towards the hand, as
+// the record's; its count sideways is positive to the left, the record's
+// to the right.
+//
+// No hardware here: a test built for the host drives it
+// (tests/571_kernel_ps2_mouse_runtime.mlx).
+const pointers = @import("./pointers.mlx")
+
+const PointerRecord = pointers.PointerRecord
+
+// A mouse's kind: its id after the knock (0: it took none).
+pub const STANDARD: u8 = 0
+pub const WHEEL: u8 = 3
+pub const FIVE_BUTTONS: u8 = 4
+
+// How old a packet under way may be when its next byte comes
+// (nanoseconds).
+pub const STALE: usize = 500000000
+
+// What a packet said (the buttons held, the movement to the right and
+// down, the wheels in 120ths of a notch).
+pub const Report = pointers.Report
+
+pub const Decoder = struct {
+    kind: u8
+    packet: [4]u8
+    length: usize
+    // When the packet under way began (the clock's nanoseconds).
+    began: usize
+    // The fourth and fifth button as the mouse said them last (a packet
+    // with the wheel in six bits does not say them).
+    side: u16
+    // The bytes dropped: out of step, or of a packet that went stale.
+    dropped: usize
+}
+
+pub fn init(decoder: *Decoder, kind: u8) -> void {
+    decoder.*.kind = if kind == WHEEL || kind == FIVE_BUTTONS { kind } else { STANDARD }
+    decoder.*.length = 0
+    decoder.*.began = 0
+    decoder.*.side = 0
+    decoder.*.dropped = 0
+}
+
+// The bytes of a packet of a mouse of `kind`.
+pub fn bytes(kind: u8) -> usize { return if kind == STANDARD { 3 } else { 4 } }
+
+// The low `bits` bits of `value` as a number with a sign.
+fn withSign(value: usize, bits: usize) -> isize {
+    const mask = (@intCast(usize, 1) << @intCast(u6, bits)) - 1
+    const low = value & mask
+    if (low >> @intCast(u6, bits - 1)) & 1 != 0 { return @bitCast(isize, low) - (@intCast(isize, 1) << @intCast(u6, bits)) }
+    return @bitCast(isize, low)
+}
+
+// A byte from the mouse at `now` (the clock's nanoseconds): true when it
+// ended a packet, whose report is in `report` then.
+pub fn take(decoder: *Decoder, byte: u8, now: usize, report: *Report) -> bool {
+    if decoder.*.length != 0 && now > decoder.*.began && now - decoder.*.began > STALE {
+        decoder.*.dropped += decoder.*.length
+        decoder.*.length = 0
+    }
+    if decoder.*.length == 0 {
+        if byte & 0xC8 != 0x08 {
+            decoder.*.dropped += 1
+            return false
+        }
+        decoder.*.began = now
+    }
+    decoder.*.packet[decoder.*.length] = byte
+    decoder.*.length += 1
+    if decoder.*.length < bytes(decoder.*.kind) { return false }
+    decoder.*.length = 0
+    const first = @intCast(usize, decoder.*.packet[0])
+    var buttons: u16 = 0
+    if first & 0x01 != 0 { buttons = buttons | PointerRecord.LEFT }
+    if first & 0x02 != 0 { buttons = buttons | PointerRecord.RIGHT }
+    if first & 0x04 != 0 { buttons = buttons | PointerRecord.MIDDLE }
+    var dx = @intCast(isize, decoder.*.packet[1])
+    var dy = @intCast(isize, decoder.*.packet[2])
+    if first & 0x10 != 0 { dx -= 256 }
+    if first & 0x20 != 0 { dy -= 256 }
+    var wheel: isize = 0
+    var pan: isize = 0
+    if decoder.*.kind == WHEEL {
+        wheel = withSign(@intCast(usize, decoder.*.packet[3]), 8)
+    } else if decoder.*.kind == FIVE_BUTTONS {
+        const fourth = @intCast(usize, decoder.*.packet[3])
+        const form = fourth & 0xC0
+        if form == 0x80 {
+            wheel = withSign(fourth, 6)
+        } else if form == 0x40 {
+            pan = 0 - withSign(fourth, 6)
+        } else {
+            wheel = withSign(fourth, 4)
+            // (With both upper bits set the byte is a wheel's count with
+            // its sign carried up, not the two buttons.)
+            if form == 0 {
+                decoder.*.side = 0
+                if fourth & 0x10 != 0 { decoder.*.side = decoder.*.side | PointerRecord.BACK }
+                if fourth & 0x20 != 0 { decoder.*.side = decoder.*.side | PointerRecord.FORWARD }
+            }
+        }
+        buttons = buttons | decoder.*.side
+    }
+    report.*.buttons = buttons
+    report.*.dx = dx
+    // (Up on the mouse is down on the screen.)
+    report.*.dy = 0 - dy
+    report.*.wheel = wheel * @intCast(isize, PointerRecord.NOTCH)
+    report.*.pan = pan * @intCast(isize, PointerRecord.NOTCH)
+    return true
+}

@@ -1,0 +1,209 @@
+// std.sync.Condition, Latch, Event and Semaphore (Smart Threads step 19,
+// S2; docs/internals/threads/SMART-INTERFACE.md 5.3): the waits of one
+// thread for a word of another, on the parking lot (park.mlx). Each wait
+// is a sibling wait (IF 6): a thread that holds a typed lock does not
+// make one (held.mlx ends the program), except that the guard given to
+// Condition.wait is let go for the wait and does not count.
+//
+// A wait ends when it is granted (a signal, the last count, a set, a
+// permit) or when its park record is cancelled (std.sync.cancel on the
+// record: the thread's own in its block, std.thread.parkRecord()):
+// exactly one of the two, by one compare-exchange (SMART-RUNTIME 2.6).
+// Latch.wait, Event.wait and Semaphore.acquire answer a cancel with
+// WaitError.Cancelled; Condition.wait returns, as it may at any time,
+// and its caller looks at what it waits for again.
+//
+// JOIN(16, L3): each is `@sealed(@noncopy(struct))` with `@shared`
+// places (the casts from `*const Self` go). JOIN(15, L1): the waits are
+// `blocking(sibling)`. JOIN(22, S2b): a wait links its thread into the
+// current scope's waiter list, so that the scope's cancel reaches it
+// (SMART-THREADS 3.6 #9).
+const parking = @import("./park.mlx")
+const words = @import("./word.mlx")
+const holding = @import("./held.mlx")
+
+pub const WaitError = error { Cancelled }
+
+fn listAt(address: usize) -> *parking.WaitList { unsafe { return @ptrFromInt(*parking.WaitList, address) } }
+
+fn wordAt(address: usize) -> *u32 { unsafe { return @ptrFromInt(*u32, address) } }
+
+// Grants every record of `list` and wakes each.
+fn grantAll(list: *parking.WaitList) -> void {
+    while true {
+        list.lock()
+        const record = list.grantFirst()
+        list.unlock()
+        if record == 0 { return }
+        parking.unpark(record)
+    }
+}
+
+fn grantOne(list: *parking.WaitList) -> void {
+    list.lock()
+    const record = list.grantFirst()
+    list.unlock()
+    parking.unpark(record)
+}
+
+pub const Condition = @noncopy(struct) {
+    waiters: parking.WaitList
+
+    pub fn init() -> Self { return Self.{ .waiters = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } } }
+
+    // Lets `guard`'s lock go, sleeps until a signal, a broadcast or a
+    // cancel, and takes the lock again: `guard` is a *Guard(T, level)
+    // of any T and level, held. It may return for no reason: the caller
+    // loops on what it waits for. Ends the program when the thread
+    // holds another typed lock.
+    pub fn wait(self: *const Self, guard: anytype) -> void {
+        const G = @childType(@typeOf(guard))
+        if guard.*.word == 0 { holding.fail("std.sync: Condition.wait() with a guard that was let go") }
+        holding.only()
+        var mine = parking.Parked.init()
+        const record = parking.own(&mine)
+        const list = listAt(@intFromPtr(&self.*.waiters))
+        list.lock()
+        list.link(record, @intFromPtr(self))
+        list.unlock()
+        words.unlockWord(wordAt(guard.*.word))
+        holding.drop(G.lockLevel)
+        _ = parking.park(list, record)
+        holding.rise(G.lockLevel)
+        words.lockWord(wordAt(guard.*.word))
+    }
+
+    // Wakes one waiter, when there is one.
+    pub fn signal(self: *const Self) -> void { grantOne(listAt(@intFromPtr(&self.*.waiters))) }
+
+    // Wakes every waiter.
+    pub fn broadcast(self: *const Self) -> void { grantAll(listAt(@intFromPtr(&self.*.waiters))) }
+}
+
+// A count that goes down to 0 once; `wait` returns when it is there.
+pub const Latch = @noncopy(struct) {
+    count: u32
+    reserved: u32
+    waiters: parking.WaitList
+
+    pub fn init(count: u32) -> Self { return Self.{ .count = count, .reserved = 0, .waiters = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } } }
+
+    // One less; at 0 every waiter goes on (and it stays 0).
+    pub fn countDown(self: *const Self) -> void {
+        const count = wordAt(@intFromPtr(&self.*.count))
+        while true {
+            const seen = @atomicLoad(u32, count, acquire)
+            if seen == 0 { return }
+            if @cmpxchgWeak(u32, count, seen, seen - 1, acq_rel, acquire).0 {
+                if seen == 1 { grantAll(listAt(@intFromPtr(&self.*.waiters))) }
+                return
+            }
+        }
+    }
+
+    pub fn remaining(self: *const Self) -> u32 { return @atomicLoad(u32, &self.*.count, acquire) }
+
+    pub fn wait(self: *const Self) -> WaitError!void {
+        holding.free()
+        if @atomicLoad(u32, &self.*.count, acquire) == 0 { return }
+        var mine = parking.Parked.init()
+        const record = parking.own(&mine)
+        const list = listAt(@intFromPtr(&self.*.waiters))
+        while true {
+            list.lock()
+            if @atomicLoad(u32, &self.*.count, acquire) == 0 {
+                list.unlock()
+                return
+            }
+            list.link(record, @intFromPtr(self))
+            list.unlock()
+            if parking.park(list, record) == parking.CANCELLED { return WaitError.Cancelled }
+        }
+    }
+}
+
+// A flag: `wait` returns while it is set.
+pub const Event = @noncopy(struct) {
+    flag: u32
+    reserved: u32
+    waiters: parking.WaitList
+
+    pub fn init() -> Self { return Self.{ .flag = 0, .reserved = 0, .waiters = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } } }
+
+    // Sets the flag; every waiter goes on.
+    pub fn set(self: *const Self) -> void {
+        @atomicStore(u32, wordAt(@intFromPtr(&self.*.flag)), 1, release)
+        grantAll(listAt(@intFromPtr(&self.*.waiters)))
+    }
+
+    // Clears the flag: the waits from now on sleep until the next set.
+    pub fn reset(self: *const Self) -> void { @atomicStore(u32, wordAt(@intFromPtr(&self.*.flag)), 0, release) }
+
+    pub fn isSet(self: *const Self) -> bool { return @atomicLoad(u32, &self.*.flag, acquire) != 0 }
+
+    pub fn wait(self: *const Self) -> WaitError!void {
+        holding.free()
+        if @atomicLoad(u32, &self.*.flag, acquire) != 0 { return }
+        var mine = parking.Parked.init()
+        const record = parking.own(&mine)
+        const list = listAt(@intFromPtr(&self.*.waiters))
+        while true {
+            list.lock()
+            if @atomicLoad(u32, &self.*.flag, acquire) != 0 {
+                list.unlock()
+                return
+            }
+            list.link(record, @intFromPtr(self))
+            list.unlock()
+            if parking.park(list, record) == parking.CANCELLED { return WaitError.Cancelled }
+        }
+    }
+}
+
+// Permits: `acquire` takes one, sleeping while there is none; `release`
+// gives one back.
+pub const Semaphore = @noncopy(struct) {
+    permits: u32
+    reserved: u32
+    waiters: parking.WaitList
+
+    pub fn init(permits: u32) -> Self { return Self.{ .permits = permits, .reserved = 0, .waiters = parking.WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } } }
+
+    // Takes a permit when there is one: whether it did. No wait.
+    pub fn tryAcquire(self: *const Self) -> bool {
+        const permits = wordAt(@intFromPtr(&self.*.permits))
+        while true {
+            const seen = @atomicLoad(u32, permits, acquire)
+            if seen == 0 { return false }
+            if @cmpxchgWeak(u32, permits, seen, seen - 1, acq_rel, acquire).0 { return true }
+        }
+        return false
+    }
+
+    pub fn acquire(self: *const Self) -> WaitError!void {
+        holding.free()
+        if self.tryAcquire() { return }
+        var mine = parking.Parked.init()
+        const record = parking.own(&mine)
+        const list = listAt(@intFromPtr(&self.*.waiters))
+        while true {
+            list.lock()
+            if @atomicLoad(u32, &self.*.permits, acquire) != 0 {
+                list.unlock()
+                if self.tryAcquire() { return }
+                continue
+            }
+            list.link(record, @intFromPtr(self))
+            list.unlock()
+            if parking.park(list, record) == parking.CANCELLED { return WaitError.Cancelled }
+            if self.tryAcquire() { return }
+        }
+    }
+
+    pub fn release(self: *const Self) -> void {
+        _ = @atomicRmw(u32, wordAt(@intFromPtr(&self.*.permits)), add, 1, acq_rel)
+        grantOne(listAt(@intFromPtr(&self.*.waiters)))
+    }
+
+    pub fn available(self: *const Self) -> u32 { return @atomicLoad(u32, &self.*.permits, acquire) }
+}

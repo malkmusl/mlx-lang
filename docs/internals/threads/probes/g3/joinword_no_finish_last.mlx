@@ -1,0 +1,609 @@
+// Gate G3 (H1; RT 2.3 step 4, 2.5): a join's park on the job's state word,
+// the finisher's wake, the record used again, and the pool's counts, with
+// every interleaving explored (a depth-first search over the states, each
+// state seen once; rt3/park.mlx runs the same rules on host threads with
+// random delays, this model takes every order of their steps).
+//
+// Two scenarios, each explored in full, one after the other:
+//
+// A, the counts (H1):
+//   J   a worker that runs a parent: it joins child 1 (2.3: done? claim it?
+//       else park: counted as blocked (H1) with the blocker's test, bit 31
+//       set by a compare-exchange, memory_wait on the word); then it parks
+//       as an idle worker (2.3: off the active count, onto the parked
+//       stack, a second look for queued work)
+//   W   the worker that took child 1: a kernel wait (blocked, with the
+//       blocker's test) until the gate opens, then done stored by one
+//       exchange and a wake when bit 31 was set; then it parks the same way
+//   M   the main thread (a scope body in a sibling wait): pushes task X
+//       (2.3 step b: a parked worker woken, else a start below the target,
+//       else inline when nobody runs), waits until X ran, opens the gate
+//   S   the worker that step b or a blocker's test woke or started: runs X
+//   The pool: target 1 (two processors), bound 3; J and W run, none parked.
+//
+// B, the word and the record used again:
+//   J   joins child 1 as above, then uses the record again for child 2
+//       (generation + 1, queued) and joins that the same way
+//   W   takes child 1 and ends it (the gate is open)
+//   W2  takes child 2 once it is queued, and ends it
+//   So W's wake can come after J's first join returned and J parked in its
+//   second: it must not end that join.
+//
+// The push reads no `searching` (the model has no searcher but the parking
+// workers' second look); rt3/park.mlx has the searchers.
+//
+// Faults: STUCK (nothing can move and a thread has not ended: a lost wake,
+// or X queued with nobody to run it while a worker could be had), EARLY (a
+// join returned while its child had not ended), TWICE (a child ran twice),
+// AFTER (a finisher read its record after its exchange, by which time the
+// record held the next child).
+// Exits 13 when every state passes, 2 at the first fault with its
+// interleaving, 3 when the table of states is full.
+//
+// Switches, one off at a time in run.sh:
+//   JOIN_COUNTS   a join's park counted as blocked, with the blocker's test (H1)
+//   BIT_CAS       bit 31 set by a compare-exchange (off: a store of the value read)
+//   FINISH_XCHG   done stored by one exchange (off: a load, then a store)
+//   FINISH_WAKE   the finisher wakes when bit 31 was set
+//   RECHECK       a joiner whose wait returned reads the state again
+//   FINISH_LAST   the finisher's exchange is the last it does with the
+//                 record but the wake on its address (off: it reads a field
+//                 of the record after the exchange, as a `large` context
+//                 freed or a time stored after the end would)
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const JOIN_COUNTS: bool = true
+const BIT_CAS: bool = true
+const FINISH_XCHG: bool = true
+const FINISH_WAKE: bool = true
+const RECHECK: bool = true
+const FINISH_LAST: bool = false
+
+const TARGET: u8 = 1
+const BOUND: u8 = 3
+
+const N: usize = 32
+const ST: usize = 0           // the record's state: QUEUED, RUNNING, DONE
+const BIT: usize = 1          // bit 31 of the word
+const GEN: usize = 2          // which child the record holds (1 or 2)
+const ACTIVE: usize = 3
+const BLOCKED: usize = 4
+const STARTED: usize = 5
+const XQ: usize = 6           // X queued
+const XRAN: usize = 7
+const GATE: usize = 8
+const SPARE: usize = 9        // the spare exists
+const SLEEP: usize = 10       // J sleeps in memory_wait
+const RAN1: usize = 11
+const RAN2: usize = 12
+const JPC: usize = 13
+const JSEEN: usize = 14       // the value J waits with (state, bit)
+const JSEENBIT: usize = 15
+const JROUND: usize = 16
+const WPC: usize = 17
+const WOLD: usize = 18        // the finisher's old bit 31
+const W2PC: usize = 19
+const W2OLD: usize = 20
+const MPC: usize = 21
+const SPC: usize = 22
+const PARKEDN: usize = 23     // idle workers on the parked stack
+const SCEN: usize = 24        // 0: A, 1: B
+
+const QUEUED: u8 = 1
+const RUNNING: u8 = 2
+const DONE: u8 = 3
+const THREADS: usize = 5      // J, W, W2, M, S
+const END: u8 = 99
+
+var fault: usize = 0
+var states: usize = 0
+var steps: usize = 0
+var ends: usize = 0
+var deepest: usize = 0
+var parks: usize = 0
+var staleReturns: usize = 0
+var starts: usize = 0
+var inlineRuns: usize = 0
+
+const TABLE: usize = 1 << 20
+var table: [TABLE]u64 = undefined
+var pathWho: [512]u8 = undefined
+var pathPc: [512]u8 = undefined
+
+// 2.3 step b and 2.5's blocker's test: when X is queued and too few run,
+// a start (the bound has room) or, for the pusher, the run inline.
+fn wakeOrStart(s: *[N]u8) -> bool {
+    if s.*[PARKEDN] > 0 {
+        s.*[PARKEDN] -= 1
+        s.*[ACTIVE] += 1
+        s.*[SPARE] = 1
+        return true
+    }
+    if s.*[ACTIVE] - s.*[BLOCKED] < TARGET && s.*[STARTED] < BOUND {
+        s.*[STARTED] += 1
+        s.*[ACTIVE] += 1
+        s.*[SPARE] = 1
+        starts += 1
+        return true
+    }
+    return false
+}
+
+fn finished(s: *[N]u8, who: usize) -> bool {
+    if who == 0 { return s.*[JPC] == END }
+    if who == 1 { return s.*[WPC] == END }
+    if who == 2 { return s.*[W2PC] == END }
+    if who == 3 { return s.*[MPC] == END }
+    return s.*[SPC] == END || s.*[SPARE] == 0
+}
+
+fn enabled(s: *[N]u8, who: usize) -> bool {
+    if finished(s, who) { return false }
+    if who == 0 { return s.*[SLEEP] == 0 }
+    if who == 1 {
+        if s.*[WPC] == 3 { return s.*[GATE] != 0 }
+        return true
+    }
+    if who == 2 {
+        // W2 looks once child 2 is spawned.
+        if s.*[W2PC] == 0 { return s.*[GEN] == 2 }
+        return true
+    }
+    if who == 3 {
+        if s.*[MPC] == 2 { return s.*[XRAN] != 0 }
+        return true
+    }
+    return true
+}
+
+// J: 0 load; 1 claim; 2 counted blocked; 3 the blocker's test; 4 load in
+// the park loop; 5 bit 31; 6 memory_wait; 7 (woken) recheck; 8 uncounted;
+// 9 the join returns; 10 run the claimed child; 11 done stored; 12 the
+// record used again for child 2 (B); 13 parked as idle, 14 its second
+// look (A).
+fn jStep(s: *[N]u8) -> void {
+    const pc = s.*[JPC]
+    if pc == 0 {
+        s.*[JPC] = if s.*[ST] == DONE { 9 } else { 1 }
+        return
+    }
+    if pc == 1 {
+        if s.*[ST] == QUEUED {
+            s.*[ST] = RUNNING
+            s.*[JPC] = 10
+            return
+        }
+        parks += 1
+        s.*[JPC] = if JOIN_COUNTS { 2 } else { 4 }
+        return
+    }
+    if pc == 2 {
+        s.*[BLOCKED] += 1
+        s.*[JPC] = 3
+        return
+    }
+    if pc == 3 {
+        if s.*[XQ] != 0 { _ = wakeOrStart(s) }
+        s.*[JPC] = 4
+        return
+    }
+    if pc == 4 {
+        if s.*[ST] == DONE {
+            s.*[JPC] = 8
+            return
+        }
+        s.*[JSEEN] = s.*[ST]
+        s.*[JSEENBIT] = s.*[BIT]
+        s.*[JPC] = if s.*[BIT] != 0 { 6 } else { 5 }
+        return
+    }
+    if pc == 5 {
+        if BIT_CAS {
+            if s.*[ST] != s.*[JSEEN] || s.*[BIT] != s.*[JSEENBIT] {
+                s.*[JPC] = 4
+                return
+            }
+        } else {
+            // A store of the value read, with the bit.
+            s.*[ST] = s.*[JSEEN]
+        }
+        s.*[BIT] = 1
+        s.*[JSEENBIT] = 1
+        s.*[JPC] = 6
+        return
+    }
+    if pc == 6 {
+        // memory_wait: returns at once when the word is not the value.
+        if s.*[ST] == s.*[JSEEN] && s.*[BIT] == s.*[JSEENBIT] { s.*[SLEEP] = 1 }
+        s.*[JPC] = 7
+        return
+    }
+    if pc == 7 {
+        if s.*[ST] != DONE { staleReturns += 1 }
+        s.*[JPC] = if RECHECK { 4 } else { 8 }
+        return
+    }
+    if pc == 8 {
+        if JOIN_COUNTS { s.*[BLOCKED] -= 1 }
+        s.*[JPC] = 9
+        return
+    }
+    if pc == 9 {
+        if s.*[ST] != DONE && fault == 0 { fault = 2 }
+        if s.*[SCEN] == 0 {
+            s.*[JPC] = 13
+            return
+        }
+        if s.*[GEN] == 1 {
+            s.*[JPC] = 12
+            return
+        }
+        s.*[JPC] = END
+        return
+    }
+    if pc == 13 {
+        idlePark(s)
+        s.*[JPC] = 14
+        return
+    }
+    if pc == 14 {
+        secondLook(s)
+        s.*[JPC] = END
+        return
+    }
+    if pc == 10 {
+        if s.*[GEN] == 1 { s.*[RAN1] += 1 } else { s.*[RAN2] += 1 }
+        if (s.*[RAN1] > 1 || s.*[RAN2] > 1) && fault == 0 { fault = 3 }
+        s.*[JPC] = 11
+        return
+    }
+    if pc == 11 {
+        s.*[ST] = DONE
+        s.*[BIT] = 0
+        s.*[JPC] = 9
+        return
+    }
+    // 12: child 2 on the same record: (generation + 1, queued).
+    s.*[GEN] = 2
+    s.*[ST] = QUEUED
+    s.*[BIT] = 0
+    s.*[JPC] = 0
+}
+
+// An idle worker's park (2.3, steps 1 and 2): off the active count and
+// onto the parked stack, then one more look for queued work.
+fn idlePark(s: *[N]u8) -> void {
+    s.*[ACTIVE] -= 1
+    s.*[PARKEDN] += 1
+}
+
+fn secondLook(s: *[N]u8) -> void {
+    if s.*[XQ] != 0 {
+        s.*[XQ] = 0
+        s.*[XRAN] = 1
+    }
+}
+
+// The finisher's end of a child, from its pc `at`: returns the next pc;
+// `oldAt` keeps bit 31 as the exchange returned it; `own` is the child
+// (the record's job) the finisher ran.
+fn finish(s: *[N]u8, pc: u8, oldAt: usize, own: u8) -> u8 {
+    if FINISH_XCHG {
+        if pc == 0 {
+            s.*[oldAt] = s.*[BIT]
+            s.*[ST] = DONE
+            s.*[BIT] = 0
+            return 2
+        }
+    } else {
+        if pc == 0 {
+            s.*[oldAt] = s.*[BIT]
+            return 1
+        }
+        if pc == 1 {
+            s.*[ST] = DONE
+            s.*[BIT] = 0
+            return 2
+        }
+    }
+    // pc 2: the wake.
+    if !FINISH_LAST && s.*[GEN] != own && fault == 0 { fault = 4 }
+    if FINISH_WAKE && s.*[oldAt] != 0 { s.*[SLEEP] = 0 }
+    return 3
+}
+
+// W: 0 claim child 1; 1 blocked; 2 the blocker's test; 3 the gate; 4
+// unblocked; 5 its result; 6.. the finish; then it looks for X.
+fn wStep(s: *[N]u8) -> void {
+    const pc = s.*[WPC]
+    if pc == 0 {
+        if s.*[GEN] == 1 && s.*[ST] == QUEUED {
+            s.*[ST] = RUNNING
+            s.*[WPC] = 1
+            return
+        }
+        s.*[WPC] = 10
+        return
+    }
+    if pc == 1 {
+        s.*[BLOCKED] += 1
+        s.*[WPC] = 2
+        return
+    }
+    if pc == 2 {
+        if s.*[XQ] != 0 { _ = wakeOrStart(s) }
+        s.*[WPC] = 3
+        return
+    }
+    if pc == 3 {
+        s.*[WPC] = 4
+        return
+    }
+    if pc == 4 {
+        s.*[BLOCKED] -= 1
+        s.*[WPC] = 5
+        return
+    }
+    if pc == 5 {
+        s.*[RAN1] += 1
+        if s.*[RAN1] > 1 && fault == 0 { fault = 3 }
+        s.*[WPC] = 6
+        return
+    }
+    if pc >= 6 && pc <= 8 {
+        const n = finish(s, pc - 6, WOLD, 1)
+        s.*[WPC] = if n == 3 { 10 } else { 6 + n }
+        return
+    }
+    // 10: (A) parked as idle, 11: its second look.
+    if pc == 10 {
+        if s.*[SCEN] == 1 {
+            s.*[WPC] = END
+            return
+        }
+        idlePark(s)
+        s.*[WPC] = 11
+        return
+    }
+    secondLook(s)
+    s.*[WPC] = END
+}
+
+fn w2Step(s: *[N]u8) -> void {
+    const pc = s.*[W2PC]
+    if pc == 0 {
+        if s.*[ST] == QUEUED {
+            s.*[ST] = RUNNING
+            s.*[W2PC] = 1
+            return
+        }
+        s.*[W2PC] = END
+        return
+    }
+    if pc == 1 {
+        s.*[RAN2] += 1
+        if s.*[RAN2] > 1 && fault == 0 { fault = 3 }
+        s.*[W2PC] = 2
+        return
+    }
+    const n = finish(s, pc - 2, W2OLD, 2)
+    s.*[W2PC] = if n == 3 { END } else { 2 + n }
+}
+
+// M: 0 X stored; 1 step b; 2 X ran; 3 the gate opened.
+fn mStep(s: *[N]u8) -> void {
+    const pc = s.*[MPC]
+    if pc == 0 {
+        s.*[XQ] = 1
+        s.*[MPC] = 1
+        return
+    }
+    if pc == 1 {
+        if !wakeOrStart(s) && s.*[ACTIVE] - s.*[BLOCKED] == 0 && s.*[XQ] != 0 {
+            s.*[XQ] = 0
+            s.*[XRAN] = 1
+            inlineRuns += 1
+        }
+        s.*[MPC] = 2
+        return
+    }
+    if pc == 2 {
+        s.*[MPC] = 3
+        return
+    }
+    s.*[GATE] = 1
+    s.*[MPC] = END
+}
+
+fn sStep(s: *[N]u8) -> void {
+    if s.*[XQ] != 0 {
+        s.*[XQ] = 0
+        s.*[XRAN] = 1
+    }
+    s.*[SPC] = END
+}
+
+fn step(s: *[N]u8, who: usize) -> void {
+    if who == 0 { jStep(s) }
+    if who == 1 { wStep(s) }
+    if who == 2 { w2Step(s) }
+    if who == 3 { mStep(s) }
+    if who == 4 { sStep(s) }
+}
+
+fn pcOf(s: *[N]u8, who: usize) -> u8 {
+    if who == 0 { return s.*[JPC] }
+    if who == 1 { return s.*[WPC] }
+    if who == 2 { return s.*[W2PC] }
+    if who == 3 { return s.*[MPC] }
+    return s.*[SPC]
+}
+
+fn fingerprint(s: *[N]u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    var k: usize = 0
+    while k < N {
+        h ^= @intCast(u64, s.*[k])
+        h *%= 1099511628211
+        k += 1
+    }
+    h ^= h >> 29
+    h *%= 0xbf58476d1ce4e5b9
+    h ^= h >> 32
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn insert(s: *[N]u8) -> bool {
+    const h = fingerprint(s)
+    var at = @intCast(usize, h % @intCast(u64, TABLE))
+    while table[at] != 0 {
+        if table[at] == h { return false }
+        at = (at + 1) % TABLE
+    }
+    table[at] = h
+    states += 1
+    if states > TABLE / 10 * 7 {
+        report()
+        _ = linux.syscall1(231, 3)
+    }
+    return true
+}
+
+fn explore(s: *[N]u8, depth: usize) -> void {
+    if depth > deepest { deepest = depth }
+    var any = false
+    var who: usize = 0
+    while who < THREADS {
+        if enabled(s, who) {
+            any = true
+            var copy: [N]u8 = s.*
+            pathWho[depth] = @intCast(u8, who)
+            pathPc[depth] = pcOf(&copy, who)
+            step(&copy, who)
+            steps += 1
+            if fault != 0 { found(depth + 1) }
+            if insert(&copy) { explore(&copy, depth + 1) }
+        }
+        who += 1
+    }
+    if !any {
+        ends += 1
+        var t: usize = 0
+        while t < THREADS {
+            if !finished(s, t) {
+                fault = 1
+                found(depth)
+            }
+            t += 1
+        }
+        const second = if s.*[SCEN] == 1 { s.*[RAN2] } else { 1 }
+        const x = if s.*[SCEN] == 0 { s.*[XRAN] } else { 1 }
+        if s.*[RAN1] != 1 || second != 1 || x != 1 {
+            fault = 1
+            found(depth)
+        }
+    }
+}
+
+const whoName: [5][]const u8 = [5][]const u8{ "J (joiner)", "W (child 1)", "W2 (child 2)", "M (pushes X)", "S (spare)" }
+const faultName: [5][]const u8 = [5][]const u8{ "", "STUCK: nothing can move and a thread has not ended", "EARLY: a join returned while its child had not ended", "TWICE: a child ran twice", "AFTER: a finisher read its record after its exchange, when the record held the next child" }
+
+fn found(depth: usize) -> void {
+    write(if scenarioNow() == 0 { "scenario A: " } else { "scenario B: " })
+    write("fault ")
+    write(faultName[fault])
+    write("\ninterleaving (thread: its step number before the step):\n")
+    var k: usize = 0
+    while k < depth {
+        write("  ")
+        write(whoName[pathWho[k]])
+        write(": ")
+        number(@intCast(usize, pathPc[k]))
+        write("\n")
+        k += 1
+    }
+    report()
+    _ = linux.syscall1(231, 2)
+}
+
+var current: u8 = 0
+fn scenarioNow() -> u8 { return current }
+
+fn write(text: []const u8) -> void { _ = linux.syscall3(1, 2, @intFromPtr(text.pointer), text.length) }
+
+fn number(value: usize) -> void {
+    var text: [24]u8 = undefined
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        text[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    _ = linux.syscall3(1, 2, @intFromPtr(&text) + k, 24 - k)
+}
+
+fn say(label: []const u8, value: usize) -> void {
+    write(label)
+    number(value)
+    write("\n")
+}
+
+fn report() -> void {
+    say("states ", states)
+    say("steps ", steps)
+    say("final states ", ends)
+    say("longest interleaving ", deepest)
+    say("join parks entered ", parks)
+    say("waits returned with the child not done ", staleReturns)
+    say("starts ", starts)
+    say("X run inline ", inlineRuns)
+}
+
+fn scenario(which: u8) -> void {
+    var k: usize = 0
+    while k < TABLE {
+        table[k] = 0
+        k += 1
+    }
+    states = 0
+    steps = 0
+    ends = 0
+    deepest = 0
+    parks = 0
+    staleReturns = 0
+    starts = 0
+    inlineRuns = 0
+    var s: [N]u8 = undefined
+    k = 0
+    while k < N {
+        s[k] = 0
+        k += 1
+    }
+    s[SCEN] = which
+    current = which
+    s[ST] = QUEUED
+    s[GEN] = 1
+    s[ACTIVE] = 2
+    s[STARTED] = 2
+    if which == 0 {
+        s[W2PC] = END
+    } else {
+        s[GATE] = 1
+        s[MPC] = END
+    }
+    _ = insert(&s)
+    explore(&s, 0)
+    write(if which == 0 { "scenario A (the counts):\n" } else { "scenario B (the word, the record used again):\n" })
+    report()
+}
+
+pub fn main() -> u8 {
+    scenario(0)
+    scenario(1)
+    _ = linux.syscall1(231, 13)
+    return 13
+}

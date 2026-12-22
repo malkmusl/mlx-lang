@@ -410,6 +410,7 @@ fn parseSps(h: *Decoder, reader: *Reader) -> Status {
     s.*.flags.bits0 = flags
     // Derived values.
     sps.*.frameMbsOnly = frameMbsOnly
+    if s.*.pic_width_in_mbs_minus1 >= 1024 || s.*.pic_height_in_map_units_minus1 >= 1024 { return Status.corrupt }
     sps.*.widthInMbs = s.*.pic_width_in_mbs_minus1 + 1
     sps.*.heightInMbs = (s.*.pic_height_in_map_units_minus1 + 1) * (if frameMbsOnly { 1 } else { 2 })
     if sps.*.widthInMbs == 0 || sps.*.heightInMbs == 0 || sps.*.widthInMbs > 1024 || sps.*.heightInMbs > 1024 { return Status.corrupt }
@@ -426,6 +427,9 @@ fn parseSps(h: *Decoder, reader: *Reader) -> Status {
     if !frameMbsOnly { cropY *= 2 }
     const fullWidth = sps.*.widthInMbs * 16
     const fullHeight = sps.*.heightInMbs * 16
+    // Each offset bounded first, so the sums below cannot overflow.
+    if s.*.frame_crop_left_offset > fullWidth || s.*.frame_crop_right_offset > fullWidth { return Status.corrupt }
+    if s.*.frame_crop_top_offset > fullHeight || s.*.frame_crop_bottom_offset > fullHeight { return Status.corrupt }
     const cropped = (s.*.frame_crop_left_offset + s.*.frame_crop_right_offset) * cropX
     const croppedY = (s.*.frame_crop_top_offset + s.*.frame_crop_bottom_offset) * cropY
     if cropped >= fullWidth || croppedY >= fullHeight { return Status.corrupt }
@@ -728,6 +732,9 @@ fn parseSliceHeader(h: *Decoder, reader: *Reader, nal: *Nal, slice: *Slice) -> S
                     entry.*.longTermFrameIdx = 0
                     entry.*.maxLongTermFrameIdx = 0
                     if op == 1 || op == 3 { entry.*.differenceOfPicNums = ue(reader) + 1 }
+                    // A picture number further back than MaxFrameNum names no frame,
+                    // and finishPicture's frame_num - difference must fit i32.
+                    if entry.*.differenceOfPicNums > sps.*.maxFrameNum { return Status.corrupt }
                     if op == 2 { entry.*.longTermPicNum = ue(reader) }
                     if op == 3 || op == 6 { entry.*.longTermFrameIdx = ue(reader) }
                     if op == 4 { entry.*.maxLongTermFrameIdx = ue(reader) }
@@ -985,6 +992,14 @@ fn removeAll(h: *Decoder) -> void {
     }
 }
 
+const POC_FRAME_NUM_OFFSET_LIMIT: u32 = 1073741824
+const POC_PRODUCT_LIMIT: i64 = 2199023255552
+
+// True when a picture order count computed in i64 fits the i32 it is kept in.
+fn pocFits(value: i64) -> bool {
+    return value >= -2147483648 && value <= 2147483647
+}
+
 // Starts the picture described by h.slice: POC, a slot, the reference
 // list for the decoder, frame_num gaps filled.
 fn beginPicture(h: *Decoder) -> Status {
@@ -1061,28 +1076,31 @@ fn beginPicture(h: *Decoder) -> Status {
             guard += 1
         }
     }
-    // Picture order count (8.2.1), frames only.
-    var topPoc: i32 = 0
-    var bottomPoc: i32 = 0
+    // Picture order count (8.2.1), frames only. Every derivation is in
+    // i64 (the se(v) values reach 2^31 - 1), and a count outside i32 is
+    // refused before any state is kept.
+    var topPoc64: i64 = 0
+    var bottomPoc64: i64 = 0
     const pocType = sps.*.std.pic_order_cnt_type
     if pocType == 0 {
         if isIdr {
             h.*.prevPocMsb = 0
             h.*.prevPocLsb = 0
         }
-        const maxLsb = @intCast(i32, sps.*.maxPocLsb)
-        const lsb = @intCast(i32, slice.*.pocLsb)
-        const prevLsb = @intCast(i32, h.*.prevPocLsb)
-        var msb: i32 = h.*.prevPocMsb
+        const maxLsb = @intCast(i64, sps.*.maxPocLsb)
+        const lsb = @intCast(i64, slice.*.pocLsb)
+        const prevLsb = @intCast(i64, h.*.prevPocLsb)
+        var msb: i64 = @intCast(i64, h.*.prevPocMsb)
         if lsb < prevLsb && prevLsb - lsb >= maxLsb / 2 {
-            msb = h.*.prevPocMsb + maxLsb
+            msb = msb + maxLsb
         } else if lsb > prevLsb && lsb - prevLsb > maxLsb / 2 {
-            msb = h.*.prevPocMsb - maxLsb
+            msb = msb - maxLsb
         }
-        topPoc = msb + lsb
-        bottomPoc = topPoc + slice.*.deltaPocBottom
+        topPoc64 = msb + lsb
+        bottomPoc64 = topPoc64 + @intCast(i64, slice.*.deltaPocBottom)
+        if !pocFits(topPoc64) || !pocFits(bottomPoc64) { return Status.corrupt }
         if slice.*.refIdc != 0 {
-            h.*.prevPocMsb = msb
+            h.*.prevPocMsb = @intCast(i32, msb)
             h.*.prevPocLsb = slice.*.pocLsb
         }
     } else {
@@ -1094,42 +1112,52 @@ fn beginPicture(h: *Decoder) -> Status {
         } else {
             frameNumOffset = h.*.prevFrameNumOffset
         }
+        // Past 2^30 no count of type 2 fits i32 (and the offset would
+        // overflow on its way to 2^32).
+        if frameNumOffset > POC_FRAME_NUM_OFFSET_LIMIT { return Status.corrupt }
         if pocType == 1 {
-            const cycle = @intCast(u32, sps.*.std.num_ref_frames_in_pic_order_cnt_cycle)
-            var absFrameNum: u32 = 0
-            if cycle != 0 { absFrameNum = frameNumOffset + slice.*.frameNum }
+            const cycle = @intCast(u64, sps.*.std.num_ref_frames_in_pic_order_cnt_cycle)
+            var absFrameNum: u64 = 0
+            if cycle != 0 { absFrameNum = @intCast(u64, frameNumOffset) + @intCast(u64, slice.*.frameNum) }
             if slice.*.refIdc == 0 && absFrameNum > 0 { absFrameNum -= 1 }
-            var expectedPoc: i32 = 0
+            var expectedPoc: i64 = 0
             if absFrameNum > 0 {
                 const cycleCount = (absFrameNum - 1) / cycle
                 const inCycle = (absFrameNum - 1) % cycle
-                var expectedDelta: i32 = 0
+                var expectedDelta: i64 = 0
                 var index: usize = 0
                 while index < @intCast(usize, cycle) {
-                    expectedDelta += sps.*.offsetForRefFrame[index]
+                    expectedDelta += @intCast(i64, sps.*.offsetForRefFrame[index])
                     index += 1
                 }
-                expectedPoc = @intCast(i32, cycleCount) * expectedDelta
+                // |expectedDelta| < 2^39 and the terms added after the
+                // product less than 2^40: a product beyond 2^41 leaves i32.
+                const magnitude = if expectedDelta < 0 { 0 - expectedDelta } else { expectedDelta }
+                if magnitude != 0 && cycleCount > @intCast(u64, POC_PRODUCT_LIMIT / magnitude) { return Status.corrupt }
+                expectedPoc = @intCast(i64, cycleCount) * expectedDelta
                 index = 0
                 while index <= @intCast(usize, inCycle) {
-                    expectedPoc += sps.*.offsetForRefFrame[index]
+                    expectedPoc += @intCast(i64, sps.*.offsetForRefFrame[index])
                     index += 1
                 }
             }
-            if slice.*.refIdc == 0 { expectedPoc += sps.*.std.offset_for_non_ref_pic }
-            topPoc = expectedPoc + slice.*.deltaPoc0
-            bottomPoc = topPoc + sps.*.std.offset_for_top_to_bottom_field + slice.*.deltaPoc1
+            if slice.*.refIdc == 0 { expectedPoc += @intCast(i64, sps.*.std.offset_for_non_ref_pic) }
+            topPoc64 = expectedPoc + @intCast(i64, slice.*.deltaPoc0)
+            bottomPoc64 = topPoc64 + @intCast(i64, sps.*.std.offset_for_top_to_bottom_field) + @intCast(i64, slice.*.deltaPoc1)
         } else {
-            var temp: i32 = 0
+            var temp: i64 = 0
             if !isIdr {
-                temp = 2 * @intCast(i32, frameNumOffset + slice.*.frameNum)
+                temp = 2 * (@intCast(i64, frameNumOffset) + @intCast(i64, slice.*.frameNum))
                 if slice.*.refIdc == 0 { temp -= 1 }
             }
-            topPoc = temp
-            bottomPoc = temp
+            topPoc64 = temp
+            bottomPoc64 = temp
         }
+        if !pocFits(topPoc64) || !pocFits(bottomPoc64) { return Status.corrupt }
         h.*.prevFrameNumOffset = frameNumOffset
     }
+    const topPoc = @intCast(i32, topPoc64)
+    const bottomPoc = @intCast(i32, bottomPoc64)
     h.*.prevFrameNum = slice.*.frameNum
     const poc = if topPoc < bottomPoc { topPoc } else { bottomPoc }
     // A slot for the picture.

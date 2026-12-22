@@ -106,7 +106,16 @@ void string::pop_back() {
 }
 
 string &string::append(const char *text, size_t n) {
-    grow(count + n);
+    // The bytes may be this string's own (u.append(u), s += s.c_str() + 8):
+    // grow() frees the buffer they are in, so they are found again by
+    // their offset.
+    if (text >= chars && text <= chars + count) {
+        size_t offset = (size_t)(text - chars);
+        grow(count + n);
+        text = chars + offset;
+    } else {
+        grow(count + n);
+    }
     memcpy(chars + count, text, n);
     count += n;
     chars[count] = 0;
@@ -125,19 +134,27 @@ string &string::append(size_t n, char c) {
     return *this;
 }
 
+// The text may be this string's own bytes, which the move below shifts
+// (or grow() frees): copied first.
 string &string::insert(size_t position, const char *text) {
-    size_t n = strlen(text);
-    if (position > count) position = count;
-    grow(count + n);
-    memmove(chars + position + n, chars + position, count - position + 1);
-    memcpy(chars + position, text, n);
-    count += n;
-    return *this;
+    string copy(text);
+    return insert(position, copy);
 }
 
 string &string::insert(size_t position, const string &other) {
-    string copy(other);
-    return insert(position, copy.chars);
+    size_t n = other.count;
+    if (position > count) position = count;
+    grow(count + n);
+    memmove(chars + position + n, chars + position, count - position + 1);
+    if (&other == this) {
+        // s.insert(i, s): its head still at 0, its tail moved to i + n.
+        memcpy(chars + position, chars, position);
+        memcpy(chars + position + position, chars + position + n, n - position);
+    } else {
+        memcpy(chars + position, other.chars, n);
+    }
+    count += n;
+    return *this;
 }
 
 string &string::erase(size_t position, size_t n) {
@@ -149,13 +166,15 @@ string &string::erase(size_t position, size_t n) {
 }
 
 string &string::replace(size_t position, size_t n, const char *text) {
+    string copy(text);
     erase(position, n);
-    return insert(position, text);
+    return insert(position, copy);
 }
 
 string &string::replace(size_t position, size_t n, const string &other) {
     string copy(other);
-    return replace(position, n, copy.chars);
+    erase(position, n);
+    return insert(position, copy);
 }
 
 string string::substr(size_t position, size_t n) const {
@@ -173,7 +192,13 @@ size_t string::find(const char *text, size_t from) const {
     return npos;
 }
 
-size_t string::find(const string &other, size_t from) const { return find(other.chars, from); }
+size_t string::find(const string &other, size_t from) const {
+    size_t n = other.count;
+    if (from > count) return npos;
+    for (size_t i = from; i + n <= count; i++)
+        if (memcmp(chars + i, other.chars, n) == 0) return i;
+    return npos;
+}
 
 size_t string::find(char c, size_t from) const {
     for (size_t i = from; i < count; i++)
@@ -202,23 +227,34 @@ size_t string::rfind(const char *text, size_t from) const {
     }
 }
 
+// Whether c is one of the n chars of set (not strchr, which finds a NUL
+// char at the set's end: the string may hold NULs).
+static bool inSet(const char *set, size_t n, char c) {
+    for (size_t k = 0; k < n; k++)
+        if (set[k] == c) return true;
+    return false;
+}
+
 size_t string::find_first_of(const char *set, size_t from) const {
+    size_t n = strlen(set);
     for (size_t i = from; i < count; i++)
-        if (strchr(set, chars[i])) return i;
+        if (inSet(set, n, chars[i])) return i;
     return npos;
 }
 
 size_t string::find_first_not_of(const char *set, size_t from) const {
+    size_t n = strlen(set);
     for (size_t i = from; i < count; i++)
-        if (!strchr(set, chars[i])) return i;
+        if (!inSet(set, n, chars[i])) return i;
     return npos;
 }
 
 size_t string::find_last_of(const char *set, size_t from) const {
     if (count == 0) return npos;
+    size_t n = strlen(set);
     size_t i = from == npos || from >= count ? count - 1 : from;
     while (1) {
-        if (strchr(set, chars[i])) return i;
+        if (inSet(set, n, chars[i])) return i;
         if (i == 0) return npos;
         i--;
     }
@@ -226,15 +262,25 @@ size_t string::find_last_of(const char *set, size_t from) const {
 
 size_t string::find_last_not_of(const char *set, size_t from) const {
     if (count == 0) return npos;
+    size_t n = strlen(set);
     size_t i = from == npos || from >= count ? count - 1 : from;
     while (1) {
-        if (!strchr(set, chars[i])) return i;
+        if (!inSet(set, n, chars[i])) return i;
         if (i == 0) return npos;
         i--;
     }
 }
 
-int string::compare(const char *text) const { return strcmp(chars, text); }
+// By the string's size, not strcmp: the string may hold NULs.
+int string::compare(const char *text) const {
+    size_t length = strlen(text);
+    size_t n = count < length ? count : length;
+    int order = memcmp(chars, text, n);
+    if (order != 0) return order;
+    if (count < length) return -1;
+    if (count > length) return 1;
+    return 0;
+}
 
 int string::compare(const string &other) const {
     size_t n = count < other.count ? count : other.count;
