@@ -15,10 +15,17 @@
 # The settings app (control) on its Network page shows what the kernel
 # says of the link (QEMU's user network on a virtio network device:
 # /devices/net0's record, read natively), and follows the cable.
+# The compositor's loop says what it does at the end of its perf lines
+# (projects/desktop/compositor/loop_count.mlx): left alone for some
+# seconds it turns a few times a second, none of the turns for nothing,
+# and in the whole run no wait fails and the loop never says a spin.
 # The screen is dumped through QEMU's monitor, which also moves and
 # clicks the mouse and pulls the cable.
 #
 #   tools/check_brix_desktop.sh [compiler]
+#
+# BRIX_DESKTOP_KEEP=DIR keeps the serial line (the kernel's and the
+# compositor's log) there.
 set -euo pipefail
 . "$(dirname "$0")/brix_classic_look.sh"
 
@@ -43,6 +50,10 @@ qemu_pid=
 cleanup() {
     exec 3>&- 2> /dev/null || true
     [[ -n "$qemu_pid" ]] && kill "$qemu_pid" 2> /dev/null || true
+    if [[ -n "${BRIX_DESKTOP_KEEP:-}" ]]; then
+        mkdir -p "$BRIX_DESKTOP_KEEP"
+        cp -f "$work"/serial.txt "$BRIX_DESKTOP_KEEP"/ 2> /dev/null || true
+    fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -266,6 +277,47 @@ sleep 1
 monitor "mouse_move -120 0" "mouse_button 1" "mouse_button 0"
 wait_for '^workspace: 1$'
 echo "ok   the top bar's workspace buttons and its tiling button work on the bar's channel, both ways (workspace 2, tiling on there, back to 1)"
+# The loop at rest: nothing is touched for six seconds, then the mouse
+# moves a little (the last time it is used here), and the frame that
+# shows it brings a perf line whose period is the rest (the top bar's
+# clock may draw meanwhile: then the rest is in two lines, taken
+# together). A perf line's end is the loop's own count (loop_count.mlx):
+# the turns of the period, those for nothing (the wait came back before
+# its time and nothing was served) and the waits that failed. At rest the
+# loop turns a few times a second (its wait lasts a second; the settings
+# are looked at twice a second), no turn is for nothing and no wait
+# fails; a loop that spun would have thousands of turns here.
+perf_end='; turns ([0-9]+) \(([0-9]+) for nothing, ([0-9]+) waits? failed(; ready: [^)]*)?\), processor ([0-9]+) ms of ([0-9]+) ms, dispatches [0-9]+ a frame, buffers imported [0-9]+ uploaded [0-9]+, asked by: commits ([0-9]+), pointer ([0-9]+), animation [0-9]+, counter [0-9]+, other [0-9]+$'
+sleep 2
+lines_before=$(output | grep -c 'perf: ' || true)
+sleep 6
+monitor "mouse_move 2 0"
+rest_ms=0
+for (( i = 0; i < 100; i++ )); do
+    rest_lines=0
+    rest_ms=0
+    rest_turns=0
+    rest_nothing=0
+    rest_failed=0
+    rest_processor=0
+    while IFS= read -r line; do
+        [[ $line =~ $perf_end ]] || fail "a perf line does not end with what the loop did: $line"
+        rest_lines=$((rest_lines + 1))
+        rest_turns=$((rest_turns + BASH_REMATCH[1]))
+        rest_nothing=$((rest_nothing + BASH_REMATCH[2]))
+        rest_failed=$((rest_failed + BASH_REMATCH[3]))
+        rest_processor=$((rest_processor + BASH_REMATCH[5]))
+        rest_ms=$((rest_ms + BASH_REMATCH[6]))
+    done < <(output | grep 'perf: ' | tail -n +$((lines_before + 1)))
+    (( rest_ms >= 5000 )) && break
+    sleep 0.1
+done
+(( rest_ms >= 5000 )) || fail "no perf line that spans the rest after the mouse moved ($rest_lines lines, $rest_ms ms)"
+(( rest_turns >= 1 && rest_turns * 1000 <= rest_ms * 10 )) || fail "at rest the loop turned $rest_turns times in $rest_ms ms (a few a second are expected)"
+(( rest_nothing == 0 )) || fail "at rest $rest_nothing of the loop's $rest_turns turns were for nothing"
+(( rest_failed == 0 )) || fail "at rest $rest_failed waits of the loop failed"
+(( rest_processor * 4 <= rest_ms )) || fail "at rest the compositor used $rest_processor ms of the processor in $rest_ms ms"
+echo "ok   the loop at rest, by its own count in the perf line: $rest_turns turns in $rest_ms ms, 0 for nothing, 0 waits failed, $rest_processor ms of the processor"
 # The settings app on its Network page, started from the serial shell as
 # one more client of the compositor. On brixOS the kernel runs the
 # network: the page reads each link's record from /devices/net0 (natively)
@@ -292,6 +344,30 @@ echo "ok   control's Network page shows what the kernel says of net0: connected,
 monitor "set_link n0 off"
 wait_for 'control: network: net0 (virtio, 52:54:00:12:34:56) no cable, 10.0.2.15/24 by DHCP, gateway 10.0.2.2, name server 10.0.2.3$'
 echo "ok   the page follows the link on its own: the cable pulled, it says no cable"
+# The whole run by the loop's count: every perf line ends with it, no wait
+# failed, next to none of the turns were for nothing, frames were asked
+# for by clients' commits and by the pointer, and the loop said no spin
+# and no failed wait (its `loop:` lines, which it says with --verbose or
+# without).
+all_lines=0
+all_turns=0
+all_nothing=0
+all_commits=0
+all_pointer=0
+while IFS= read -r line; do
+    [[ $line =~ $perf_end ]] || fail "a perf line does not end with what the loop did: $line"
+    (( BASH_REMATCH[3] == 0 )) || fail "a wait of the loop failed: $line"
+    all_lines=$((all_lines + 1))
+    all_turns=$((all_turns + BASH_REMATCH[1]))
+    all_nothing=$((all_nothing + BASH_REMATCH[2]))
+    all_commits=$((all_commits + BASH_REMATCH[7]))
+    all_pointer=$((all_pointer + BASH_REMATCH[8]))
+done < <(output | grep 'perf: ')
+(( all_lines > 0 )) || fail "no perf line in the compositor's log"
+(( all_nothing * 20 <= all_turns )) || fail "$all_nothing of the loop's $all_turns turns were for nothing"
+(( all_commits > 0 && all_pointer > 0 )) || fail "the perf lines name no frame asked for by a commit ($all_commits) or by the pointer ($all_pointer)"
+if output | grep -q 'loop: [0-9]* turns in \|loop: the wait on '; then fail "the loop said a spin or a failed wait: $(output | grep 'loop: [0-9]* turns in \|loop: the wait on ' | head -n 1)"; fi
+echo "ok   the whole run by the loop's count: $all_turns turns in $all_lines perf lines, $all_nothing for nothing, no wait failed, no spin said; frames asked for by commits ($all_commits) and by the pointer ($all_pointer)"
 printf 'impulsectl poweroff\r' >&3
 wait_for '^impulse: poweroff$'
 # Told to end (the terminate event), the compositor leaves its last frame

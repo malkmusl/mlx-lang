@@ -1619,7 +1619,12 @@ What remains:
   no line "renderer: ...; composing on the processor from now on" (the
   card left, with its reason, in the kernel's log too), and the `perf:`
   line's `composed N of 1000 pixels`, `blurs N made M kept`, `bars N
-  drawn M kept`, `blurs in part N` and `stall N`.
+  drawn M kept`, `blurs in part N` and `stall N`. The line's end says
+  what the loop did and who asked for the frames (`turns N (M for
+  nothing, ...)`, `processor A ms of B ms`, `dispatches N a frame`,
+  `buffers imported N uploaded M`, `asked by: ...`; the compositor's
+  README says how to read them), and the loop says a spin and a wait
+  that fails by itself (`loop: ...`), whether frames come or not.
 - Frame callbacks and presentation feedback of a commit that arrives
   while a frame is with the card go out at that frame's end, one frame
   early (not lost and not twice).
