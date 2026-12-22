@@ -2266,14 +2266,21 @@ memory at this boot (16588800 bytes cleared by DMA_DATA in compute ring
 0 itself, fence 3) was seen done 10 ms after it was given"): the fill is
 the kernel's own DMA_DATA at the ring's level, which no stage runs, and
 a ring that hangs before it passed that fence gets a second line saying
-so. A process has 255 handles (as many as a handle's slot byte names):
+so. A process has 4,095 handles (as many as the twelve bits of a
+handle's slot name; docs/internals/threads/SMART-THREADS.md, step K6):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
 more a window; and one address region for each mapping (regions.mlx:
 32,768 at most). The table's size costs a process nothing it does not
-use: it keeps the highest slot it has used, and beginning, branching and
-ending a process go over the slots up to there (tools/check_brix_costs.sh
-holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
+use: its first 64 slots are in the process's record and the rest in
+frames of 64 slots, a frame made when one of its slots is first wanted
+and given back when the process ends (files.mlx's Descriptors); it keeps
+the highest slot it has used, and beginning, branching and ending a
+process go over the slots up to there (tools/check_brix_costs.sh
+holds a spawn and a branch at what they cost with 64 slots, and below;
+tools/check_brix_handles.sh fills the table, closes it in every order,
+branches, spawns and waits with handles all over it, through the Linux
+layer's descriptors and std's files too). A call on a context that is refused other than a submit
 (gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
 was made) and a refused mapping for the processor are said in the
 kernel's log with their status and, where the kernel knows it, the limit
@@ -3532,8 +3539,12 @@ handle in front of the session, an event to all of it). Native programs
 see brixOS's own layout (/temporary; /tmp is the Linux layer's).
 std.os.brix for programs; projects/brix/tools/native, events, objects
 and kinds show them (tools/check_brix.sh compares their lines). A handle names a slot of the process's table and
-the generation the slot had ((generation << 8) | (slot + 1)): a handle
-kept past a close stays invalid when the slot is used again. The Linux
+the generation the slot had ((generation << 12) | (slot + 1), which the
+kernel alone makes; a program that wants a handle's slot asks
+std.os.brix's slotOf): a handle
+kept past a close stays invalid when the slot is used again (until the
+slot has been closed 1,048,575 times more: the generation's twenty bits
+count from 1 again). The Linux
 layer's descriptors are the slots' numbers, its view of the same table
 (handle_of_descriptor gives a descriptor's handle while std moves over).
 The core answers in its own Status (status.mlx); the Linux layer turns
