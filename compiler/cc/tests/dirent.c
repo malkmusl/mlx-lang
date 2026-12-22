@@ -1,7 +1,8 @@
 // dirent.h: scandir with alphasort, readdir_r, seekdir to a cookie
 // (d_off: ext4 hashes them into 64 bits, which an int would cut), and
 // telldir: seekdir(telldir()) comes back to the entry readdir was to
-// return next. In a fresh directory under /tmp, removed at the end.
+// return next, at the start and after entries. In a fresh directory
+// under /tmp, removed at the end.
 #include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -56,6 +57,22 @@ int main(void) {
     readdir(dir);
     seekdir(dir, start);
     printf("seekdir(telldir()) at the start: %s\n", strcmp(name(readdir(dir)), next) == 0 ? "the first entry again" : "another entry");
+
+    // telldir after entries: the place before the one readdir returns
+    // next (mlxlibc answered the place after it, and that entry was lost).
+    for (int after = 1; after <= 6; after++) {
+        rewinddir(dir);
+        for (int i = 0; i < after; i++) readdir(dir);
+        long place = telldir(dir);
+        strcpy(next, name(readdir(dir)));
+        readdir(dir);
+        seekdir(dir, place);
+        if (strcmp(name(readdir(dir)), next) != 0) {
+            printf("seekdir(telldir()) after %d entries: another entry\n", after);
+            entries = -1;
+        }
+    }
+    if (entries >= 0) printf("seekdir(telldir()) after 1 to 6 entries: the same entry again\n");
     closedir(dir);
 
     for (int i = 0; i < 6; i++) {
