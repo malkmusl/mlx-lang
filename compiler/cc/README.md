@@ -15,11 +15,17 @@ its C library (the `libc.so.6` a program needs is the loader itself, and
 `libm.so.6` the one beside it), and mlxlibc's headers made by
 mlx-cheaders (`mlx-out/include/mlxlibc`: `iconv.h`, `libintl.h`, the
 `pthread.h` overlay) come before mlx-cc's own. mlx-cc finds the loader
-in `$MLX_CC_LIBC` (a directory), else in `libc/` next to itself or
-beside its directory (`mlx-out/bin/mlx-cc`: `mlx-out/libc`, which `mlx
-build cc` builds first), else in `/usr/local/lib/mlx-cc/libc`; where
-there is none it refuses to link rather than fall back on the host's C
-library. `--host-libc` links against the host's C library instead (the
+in `$MLX_CC_LIBC` (a directory, made absolute: the loader's path is
+the program's interpreter), else in `libc/` next to itself or beside
+its directory (`mlx-out/bin/mlx-cc`: `mlx-out/libc`, which `mlx build
+cc` builds first), else in `/usr/local/lib/mlx-cc/libc`; where there is
+none it refuses to link rather than fall back on the host's C library.
+The headers are those of the same mlxlibc, `include/mlxlibc` beside its
+`libc/` directory (or in it): a loader found without them is refused,
+compiling too. The interpreter is an absolute path into that mlxlibc,
+so a program linked in a build tree starts on that tree's mlxlibc
+(std.build keys a link step by it, `MLX_CC_LIBC` and the checkout,
+so one checkout's cached program is never another's). `--host-libc` links against the host's C library instead (the
 system's loader and `libc.so.6`, mlx-cc's headers alone): for foreign
 software that needs it and for comparing with it, as the checks do.
 

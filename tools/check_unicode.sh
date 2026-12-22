@@ -16,7 +16,7 @@
 #     of the IANA database;
 #   - std/registry/tz/compare.mlx: every zone's offsets, 1850 to 2100,
 #     against the files zic made of the same database, where the system
-#     has them;
+#     has them (its tzdata.zi of the registry's version);
 #   - std.unicode's own tests, Mlx programs that exit 13
 #     (tests/*_unicode_*_runtime.mlx);
 #   - compiler/libc/icu/tests/api.mlx: the API modules compile as Mlx,
@@ -95,11 +95,17 @@ cmp -s "$work/timezones.mlx" std/src/timezone/tzdata.mlx || fail "std/src/timezo
 echo "ok   the time zones are what tz-generate makes of the IANA database"
 
 ./mlx --quiet std/registry/tz/compare.mlx -o "$work/zones" || fail "std/registry/tz/compare.mlx does not build"
-if [ -d /usr/share/zoneinfo ]; then
+# (zic's files are held against the database they were made of: the
+# system's tzdata.zi names its version, which must be the registry's.)
+ours=$(sed -n '1s/^# version //p' std/registry/tz/tzdata.zi)
+theirs=$(sed -n '1s/^# version //p' /usr/share/zoneinfo/tzdata.zi 2>/dev/null || true)
+if [ ! -d /usr/share/zoneinfo ]; then
+    echo "skip the zones against zic's files: no /usr/share/zoneinfo here"
+elif [ "$theirs" != "$ours" ]; then
+    echo "skip the zones against zic's files: the system's are of tzdata ${theirs:-of an unnamed version}, the registry's ${ours}"
+else
     "$work/zones" > "$work/zones.out" || { cat "$work/zones.out"; fail "the zones against zic's files"; }
     echo "ok   $(cat "$work/zones.out")"
-else
-    echo "skip the zones against zic's files: no /usr/share/zoneinfo here"
 fi
 
 ./mlx --quiet compiler/libc/icu/tests/api.mlx -o "$work/api" || fail "the API modules do not compile as Mlx"

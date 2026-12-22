@@ -30,6 +30,24 @@ int main(int argc, char **argv) {
     memset(hex + 4, '0', 150);
     strcpy(hex + 154, "1");
     printf("%a %a %a\n", strtod(hex, NULL), strtod("0x1p-1070", NULL), strtod("0x1.8p-1074", NULL));
+    // Every hexadecimal digit counts: one past the sixteenth that fit is
+    // the sticky bit (a tie and a value above it round apart), ties go
+    // to even, and a subnormal is rounded once, not first to 53 bits.
+    printf("%a %a %a %a\n", strtod("0x1.000000000000080000001p0", NULL), strtod("0x1.00000000000008p0", NULL),
+           strtod("0x1.00000000000018p0", NULL), strtod("0x1.08000000000004p-1070", NULL));
+    // ERANGE: overflow, and underflow that lost the value; none in range.
+    errno = 0;
+    double huge = strtod("0x1p2000", NULL);
+    int huge_range = errno == ERANGE;
+    errno = 0;
+    double tiny = strtod("0x1p-1080", NULL);
+    int tiny_range = errno == ERANGE;
+    errno = 0;
+    strtod("0x1p-1000", NULL);
+    int fine = errno == 0;
+    errno = 0;
+    strtod("1e400", NULL);
+    printf("%g %d %g %d %d %d\n", huge, huge_range, tiny, tiny_range, fine, errno == ERANGE);
     char *words[] = { "banana", "fig", "cherry", "kiwi" };
     qsort(words, 4, sizeof(char *), byLength);
     printf("%s %s %s %s\n", words[0], words[1], words[2], words[3]);

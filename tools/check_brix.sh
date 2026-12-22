@@ -480,6 +480,10 @@ a read into it, mapped without its write right (bad address) 9
 the byte still there 1
 past its end (invalid) 10
 from the branch (still mapped after its handle closed)
+read without the write right before it is written 0
+after the handle (through another mapping, its handle closed)
+zero frame no more (through the mapping without the write right)
+zero frame no more (in the branch, which read 0 there before)
 session kind 6
 own group in front 0
 group kind 2

@@ -248,6 +248,9 @@ pub const Process = struct {
     // Its mappings (regions.mlx: sorted, in frames of their own; at most
     // regions.MOST).
     regions: Regions
+    // How many of them are a memory object's (SHARED): a fork and the
+    // end walk the regions for their objects only when there are any.
+    sharedRegions: usize
     // Whether it has had a second thread (the first thread_create sets
     // it; a new program, load, starts without). From then on the
     // addresses of a mapping the kernel placed are handed out again once
@@ -307,6 +310,7 @@ pub const Process = struct {
         self.*.breakEnd = 0
         self.*.mmapNext = MMAP_BASE
         self.*.regions.init()
+        self.*.sharedRegions = 0
         self.*.reuses = false
         self.*.placed.init()
         self.*.freed.init()
@@ -366,6 +370,8 @@ pub const Process = struct {
         // shares).
         parent.narrowed()
         self.*.space = space
+        self.*.sharedRegions = parent.*.sharedRegions
+        self.adoptObjects(parent)
         self.*.group = parent.*.group
         self.*.umask = parent.*.umask
         self.*.user = parent.*.user
@@ -495,6 +501,7 @@ pub const Process = struct {
     // Its memory freed (the boot tables in use when it was its own), its
     // regions' frames too.
     pub fn releaseMemory(self: *Self) -> void {
+        self.letGoObjects()
         self.*.regions.release()
         self.forgetPlaces()
         self.dropChanges()
@@ -854,7 +861,65 @@ pub const Process = struct {
     // [start, end) a region of `kind` (a memory object's: `object`, its
     // serial number); false when the table is full or memory is out.
     fn addRegion(self: *Self, start: usize, end: usize, kind: usize, object: usize) -> bool {
-        return self.*.regions.insert(Region.{ .start = start, .end = end, .kind = kind, .object = object })
+        if !self.*.regions.insert(Region.{ .start = start, .end = end, .kind = kind, .object = object }) { return false }
+        // (A memory object's mapping holds the object: memoryobjects.mlx.)
+        if kind == RegionKind.SHARED {
+            memoryObjects.table().mapped(object)
+            self.*.sharedRegions += 1
+        }
+        return true
+    }
+
+    // The memory object mappings copied from `parent` (a fork): each holds
+    // its object once more, and where the parent maps the zero frame for
+    // a page not made (memoryobjects.mlx's mappers) so does this process
+    // now; when it does not fit among the mappers its zero frames go (its
+    // next read of them maps them again). Nothing runs in this space yet.
+    fn adoptObjects(self: *Self, parent: *const Self) -> void {
+        if self.*.sharedRegions == 0 { return }
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position).*
+            position = self.*.regions.next(position)
+            if region.kind != RegionKind.SHARED { continue }
+            memoryObjects.table().mapped(region.object)
+            const m = memoryObjects.table().byWord(region.object)
+            if m == null || !m.?.mapperIs(parent.*.pid) || m.?.noteMapper(self.*.pid) { continue }
+            var address = region.start
+            while address < region.end {
+                const slot = self.*.space.slotOf(address)
+                if slot != null && slot.?.* & Page.PRESENT != 0 && memoryObjects.isZero(slot.?.* & Page.ADDRESS) {
+                    memory.allFrames().free(slot.?.* & Page.ADDRESS)
+                    slot.?.* = 0
+                }
+                address += Page.SIZE
+            }
+        }
+    }
+
+    // Whether another mapping of the process is of the memory object a
+    // region's word names (its index and serial number).
+    fn mapsObject(self: *const Self, word: usize) -> bool {
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position)
+            if region.*.kind == RegionKind.SHARED && regions_module.Shared.indexOf(region.*.object) == regions_module.Shared.indexOf(word) && regions_module.Shared.serialOf(region.*.object) == regions_module.Shared.serialOf(word) { return true }
+            position = self.*.regions.next(position)
+        }
+        return false
+    }
+
+    // Every memory object mapping of the process let go of its object (its
+    // regions about to go: the process's memory, an exec's).
+    fn letGoObjects(self: *Self) -> void {
+        if self.*.sharedRegions == 0 { return }
+        self.*.sharedRegions = 0
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position)
+            if region.*.kind == RegionKind.SHARED { memoryObjects.table().unmappedBy(region.*.object, self.*.pid) }
+            position = self.*.regions.next(position)
+        }
     }
 
     // The pages from `from` up to `to` unmapped and freed (within a
@@ -913,6 +978,10 @@ pub const Process = struct {
             self.giveBack(if start > region.start { start } else { region.start }, if end < region.end { end } else { region.end })
             if start <= region.start && end >= region.end {
                 self.*.regions.removeAt(position)
+                if region.kind == RegionKind.SHARED {
+                    memoryObjects.table().unmappedBy(region.object, if self.mapsObject(region.object) { @intCast(usize, 0) } else { self.*.pid })
+                    self.*.sharedRegions -= 1
+                }
                 position = self.*.regions.firstFrom(region.end)
             } else if start <= region.start {
                 self.*.regions.at(position).*.object = objectFrom(region, end)
@@ -977,7 +1046,7 @@ pub const Process = struct {
             // is not touched of an object is not made).
             if found.?.*.kind == RegionKind.SHARED {
                 if write && !regions_module.Shared.writable(found.?.*.object) { return false }
-                return self.sharedPage(found.?.*, address)
+                return self.sharedPage(found.?.*, address, write)
             }
             end = found.?.*.end
         }
@@ -1032,8 +1101,8 @@ pub const Process = struct {
                 // (A held page: its change is completed in place first.)
                 if e != 0 { self.completeHeld(e) }
                 // (A memory object's page the program may not write is
-                // made, and not written.)
-                if !self.makePage(page) || (write && self.*.space.pageEntry(page) & Page.WRITABLE == 0) { return false }
+                // not made for a write: refused.)
+                if !self.makePage(page, write) || (write && self.*.space.pageEntry(page) & Page.WRITABLE == 0) { return false }
             } else if write && e & Page.WRITABLE == 0 && !self.ownForKernel(page) {
                 return false
             }
@@ -1081,7 +1150,7 @@ pub const Process = struct {
             const e = self.*.space.pageEntry(page)
             if e & Page.PRESENT == 0 {
                 if e != 0 { self.completeHeld(e) }
-                if !self.makePage(page) || self.*.space.pageEntry(page) & Page.WRITABLE == 0 { return false }
+                if !self.makePage(page, true) || self.*.space.pageEntry(page) & Page.WRITABLE == 0 { return false }
             } else if e & Page.WRITABLE == 0 {
                 if e & Page.COPY_ON_WRITE == 0 || !self.ownForKernel(page) { return false }
             }
@@ -1517,40 +1586,46 @@ pub const Process = struct {
     }
 
     // The page at `address` (not mapped, in a region: the break, the
-    // stack, mmap's, a memory object's) made for the kernel's use; false
-    // when it is in none, or memory is out. A memory object's mapping
-    // that may not be written is made all the same (prepare refuses the
-    // write after).
-    fn makePage(self: *Self, address: usize) -> bool {
-        // (The regions looked into once, and not for the break and the
-        // stack, as in fault.)
-        if address >= self.*.breakStart && address < self.*.breakEnd { return self.*.space.back(address) }
-        if address >= STACK_TOP - STACK_SIZE && address < STACK_TOP { return self.*.space.back(address) }
+    // stack, mmap's, a memory object's) made for the kernel's use, to be
+    // written when `write`; false when it is in none, or memory is out,
+    // or it is a memory object's mapping that may not be written and
+    // `write` (nothing is made then).
+    fn makePage(self: *Self, address: usize, write: bool) -> bool {
+        if (address >= self.*.breakStart && address < self.*.breakEnd) || (address >= STACK_TOP - STACK_SIZE && address < STACK_TOP) { return self.*.space.back(address) }
         const found = self.*.regions.find(address)
         if found == null || found.?.*.kind == RegionKind.RESERVED { return false }
-        if found.?.*.kind == RegionKind.SHARED { return self.sharedPage(found.?.*, address) }
+        if found.?.*.kind == RegionKind.SHARED {
+            if write && !regions_module.Shared.writable(found.?.*.object) { return false }
+            return self.sharedPage(found.?.*, address, write)
+        }
         return self.*.space.back(address)
     }
 
-    // The page at `address` of `region`, a memory object's mapping, made
-    // in the object when no mapping touched it yet (memoryobjects.mlx:
-    // madeAt) and mapped, held once more, as writable as the mapping is.
-    // An object whose handles all closed is gone: a zeroed page of its
-    // own then (nobody wrote that page; what is written there now is not
-    // shared). False when memory is out.
-    fn sharedPage(self: *Self, region: Region, address: usize) -> bool {
+    // The page at `address` of `region`, a memory object's mapping (the
+    // object is there while the mapping is: memoryobjects.mlx's maps),
+    // made in the object when no mapping touched it yet (madeAt) and
+    // mapped, held once more, as writable as the mapping is. A mapping
+    // that may not be written reads a page nobody made as the zero frame
+    // (zeroFor: no page is made for a reader; the page made later is
+    // spread to it, spreadObjectPage). False when memory is out.
+    fn sharedPage(self: *Self, region: Region, address: usize, write: bool) -> bool {
         const word = region.object
-        const flags = Page.PRESENT | Page.USER | Page.SHARED | (if regions_module.Shared.writable(word) { Page.WRITABLE } else { 0 })
-        const found = memoryObjects.table().bySerial(regions_module.Shared.serialOf(word))
+        const writable = regions_module.Shared.writable(word)
+        const flags = Page.PRESENT | Page.USER | Page.SHARED | (if writable { Page.WRITABLE } else { 0 })
+        const found = memoryObjects.table().byWord(word)
+        if found == null { return false }
+        const k = regions_module.Shared.pageOf(word) + (Page.down(address) - region.start) / Page.SIZE
+        if k >= found.?.*.pages { return false }
         var frame: usize = 0
-        if found != null {
-            const k = regions_module.Shared.pageOf(word) + (Page.down(address) - region.start) / Page.SIZE
-            if k >= found.?.*.pages { return false }
+        if !write && !writable {
+            frame = found.?.zeroFor(k, self.*.pid)
+            // (The zero frame held as often as its count can say: the
+            // page is made instead, as for a writer.)
+            if frame != 0 && !memory.allFrames().share(frame) { frame = 0 }
+        }
+        if frame == 0 {
             frame = found.?.madeAt(k)
             if frame == 0 || !memory.allFrames().share(frame) { return false }
-        } else {
-            frame = memory.allFrames().allocate()
-            if frame == 0 { return false }
         }
         if !self.*.space.map(Page.down(address), frame, flags) {
             memory.allFrames().free(frame)
@@ -1559,17 +1634,59 @@ pub const Process = struct {
         return true
     }
 
+    // Page `k` of the memory object of index `index` and serial number
+    // `serial`, made now as `frame` (memoryobjects.mlx's madeAt): each
+    // mapping of it here that still maps the zero frame there maps the
+    // frame instead (held once more; the zero frame once less), and the
+    // processors that have this space loaded forget the old translation
+    // before the caller goes on (the page was made for a write that is
+    // about to be made: a reader here sees the write, not the zero frame,
+    // once it is made). A mapping where `frame` cannot be held once more
+    // loses the page (made again from the object at its next touch).
+    pub fn spreadObjectPage(self: *Self, index: usize, serial: usize, k: usize, frame: usize) -> void {
+        if self.*.sharedRegions == 0 { return }
+        var changed = false
+        var position = self.*.regions.firstFrom(0)
+        while position != regions_module.NONE {
+            const region = self.*.regions.at(position).*
+            position = self.*.regions.next(position)
+            if region.kind != RegionKind.SHARED { continue }
+            const word = region.object
+            if regions_module.Shared.indexOf(word) != index || regions_module.Shared.serialOf(word) != serial { continue }
+            const first = regions_module.Shared.pageOf(word)
+            if k < first || k - first >= (region.end - region.start) / Page.SIZE { continue }
+            const address = region.start + (k - first) * Page.SIZE
+            const slot = self.*.space.slotOf(address)
+            if slot == null { continue }
+            const e = slot.?.*
+            if e & Page.PRESENT == 0 || !memoryObjects.isZero(e & Page.ADDRESS) { continue }
+            if memory.allFrames().share(frame) {
+                slot.?.* = (frame & Page.ADDRESS) | (e & ~Page.ADDRESS)
+            } else {
+                slot.?.* = 0
+            }
+            memory.allFrames().free(e & Page.ADDRESS)
+            if cpu.Cpu.pageTables() == self.*.space.root { cpu.Cpu.invalidatePage(address) }
+            changed = true
+        }
+        if !changed { return }
+        var asked: processors.Mask = undefined
+        const number = smp.noteFlush(&self.*.loaded, &asked)
+        if number != 0 { smp.completeFlush(number, &asked) }
+    }
+
     // `count` pages of the memory object `m` from its page `first` mapped
     // one after the other at a place of their own, shared (each frame
     // held once more), writable when `writable`: the address, or a
     // Status. The region records the object's serial number, `first` and
-    // `writable` (regions.mlx: Shared); the object's pages not made yet
-    // are made when touched (fault, sharedPage).
+    // `writable` (regions.mlx: Shared) and holds the object (maps); the
+    // object's pages not made yet are made when touched (fault,
+    // sharedPage).
     pub fn mapShared(self: *Self, m: *const memoryObjects.MemoryObject, first: usize, count: usize, writable: bool) -> isize {
         if count == 0 { return Status.invalid }
         if count > (MMAP_END - MMAP_BASE) / Page.SIZE { return Status.no_memory }
         const size = count * Page.SIZE
-        const word = regions_module.Shared.word(m.*.serial, first, writable)
+        const word = regions_module.Shared.word(m.*.serial, m.*.index, first, writable)
         var start: usize = 0
         if self.*.reuses {
             const found = self.place(size, RegionKind.SHARED, word)
@@ -1876,6 +1993,7 @@ pub const Process = struct {
         self.*.breakStart = Page.up(highest)
         self.*.breakEnd = self.*.breakStart
         self.*.mmapNext = MMAP_BASE
+        self.letGoObjects()
         self.*.regions.release()
         // (The new program has one thread: it is placed as a process
         // that never had a second, from MMAP_BASE up.)

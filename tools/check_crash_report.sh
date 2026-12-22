@@ -170,6 +170,10 @@ fi
 # of their own, and std.crash finds their callers at rsp.
 tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/libc" > "$work/libc.log" 2>&1 || fail "mlxlibc does not build" "$work/libc.log"
 loader="$work/libc/libmlxc.so.1"
+# and its headers made by mlx-cheaders (include/mlxlibc beside libc/,
+# which mlx-cc wants with the loader).
+"$compiler" --quiet compiler/cc/cheaders.mlx -o "$work/mlx-cheaders" || fail "mlx-cheaders does not build"
+"$work/mlx-cheaders" "$work/include/mlxlibc" compiler/libc/api/*.mlx > /dev/null || fail "mlx-cheaders does not make mlxlibc's headers"
 "$work/cc/mlx-cc" -fno-inline tests/support/crash_report_cc.c -o "$work/cc/crash_c" --dynamic-linker="$loader" 2> "$work/cc_c.err" || fail "the C probe does not build" "$work/cc_c.err"
 "$work/cc/mlx-cc" -fno-inline -c tests/support/crash_report_cc.cpp -o "$work/cc/crash_cpp.o" 2> "$work/cc_cpp.err" || fail "the C++ probe does not compile" "$work/cc_cpp.err"
 "$work/cc/mlx-cc" "$work/cc/crash_cpp.o" -o "$work/cc/crash_cpp" --dynamic-linker="$loader" 2>> "$work/cc_cpp.err" || fail "the C++ probe does not link" "$work/cc_cpp.err"

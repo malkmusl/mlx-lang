@@ -65,6 +65,10 @@ cp -r compiler/cc/include "$work/include"
 cc="$work/mlx-cc"
 # mlxlibc beside mlx-cc (libc/): what the programs link against.
 tools/build_mlxlibc.sh --compiler "$compiler" --out "$work/libc" > /dev/null
+# and its headers made by mlx-cheaders (include/mlxlibc beside libc/,
+# which mlx-cc wants with the loader).
+"$compiler" --quiet compiler/cc/cheaders.mlx -o "$work/mlx-cheaders" || fail "mlx-cheaders does not build"
+"$work/mlx-cheaders" "$work/include/mlxlibc" compiler/libc/api/*.mlx > /dev/null || fail "mlx-cheaders does not make mlxlibc's headers"
 
 # zlib and its example.
 zlib="$work/src-zlib/zlib-1.3.1"

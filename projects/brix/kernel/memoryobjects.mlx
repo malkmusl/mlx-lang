@@ -5,22 +5,38 @@
 // of the object touches it (Process.fault, Process.prepare: madeAt), as
 // anonymous memory's pages are, so an object costs what was written of
 // it: a live segment (std.live, 26 MiB) is mostly rings nobody fills. The
-// object holds each frame once, each mapping once more; the frames go
-// when the last handle and the last mapping let them go. (A mapping that
-// outlives every handle, touching a page no one made, gets a zeroed page
-// of its own: the object is gone, Process.sharedPage.)
+// object holds each frame once, each mapping's page once more; the object
+// lives while a handle names it or a mapping of it is there (maps: a
+// mapping outlives the handle, and what it touches then is still the
+// object's, shared), and its frames go when both are gone.
+//
+// A mapping that may not be written (a watcher's) reads a page nobody
+// wrote as the zero frame, shared by all such reads, rather than make it:
+// the object's number for that page says so (ZERO_MAPPED), and the pids
+// that mapped it are kept (mappers, a frame's worth). When the page is
+// made (a write, through another mapping), every such mapping is moved
+// to it (native/objects.mlx's spread, through the hook spreadMade); a
+// mapper that does not fit makes the page instead.
+//
+// The pages made of all objects count against LIMIT (half the memory):
+// past it, or with memory out, a page is not made, and the access that
+// wanted it faults (the program's FAULT event; a call answers
+// bad_address), as anonymous memory's does; the kernel's log says so.
 //
 // MAX (4,096) objects (SMART-THREADS.md, step 5): their records in frames
-// of RECORDS (128), each made when the first record in it is, and the
+// of RECORDS (64), each made when the first record in it is, and the
 // numbers of an object's frames (0: not made yet) in frames of its own:
 // one of LIST (512) numbers, or for a larger object an index frame of up
 // to PAGES / LIST (32) such frames, made with the object. Each object has
 // a serial number of its own (a slot used again is another object): what
-// a mapping records (Region.object), to find the object a page it touches
-// is in (bySerial). At the limit (MAX live, or memory for a frame out)
-// memory_object answers no_memory.
+// a mapping records with the object's index (Region.object: regions.mlx's
+// Shared), to find the object a page it touches is in at once (byWord).
+// At the limit (MAX live, or memory for a frame out) memory_object
+// answers no_memory.
 const memory = @import("./memory.mlx")
 const regions = @import("./regions.mlx")
+const clock = @import("./clock.mlx")
+const console = @import("./console.mlx")
 const layout = @import("../layout.mlx")
 
 const Page = memory.Page
@@ -31,26 +47,123 @@ pub const MemoryObject = struct {
     // Frame numbers in a frame (an index frame holds PAGES / LIST).
     pub const LIST: usize = Page.SIZE / 8
 
-    // Handles naming it (0: the slot is free).
+    // What a page's number is while the page is not made but mapped as
+    // the zero frame somewhere (a frame is never at address 1).
+    pub const ZERO_MAPPED: usize = 1
+    // The pids a frame holds (mappers).
+    pub const MAPPERS: usize = Page.SIZE / 8
+
+    // Handles naming it, and mappings of it (both 0: the slot is free).
     opens: usize
+    maps: usize
     pages: usize
     serial: usize
     // The frame with its frames' numbers (pages up to LIST), or the index
     // frame of the frames with them.
     list: usize
+    // The pids of the processes that mapped the zero frame for one of its
+    // pages (a frame of MAPPERS, 0: none yet), and how many.
+    mappers: usize
+    mapperCount: usize
+    // Its index in the table (what a mapping records).
+    index: usize
 
     pub fn size(self: *const Self) -> usize { return self.*.pages * Page.SIZE }
 
+    pub fn live(self: *const Self) -> bool { return self.*.opens != 0 || self.*.maps != 0 }
+
     // The frame of page `k` (0: not made yet).
-    pub fn frameOf(self: *const Self, k: usize) -> usize { return self.slot(k).* }
+    pub fn frameOf(self: *const Self, k: usize) -> usize {
+        const number = self.slot(k).*
+        return if number == ZERO_MAPPED { @intCast(usize, 0) } else { number }
+    }
 
     // The frame of page `k`, made (zeroed) when it is not yet: 0 when
-    // memory is out.
+    // memory is out or the pages made are at LIMIT. A page that was
+    // mapped as the zero frame is spread to those mappings.
     pub fn madeAt(self: *Self, k: usize) -> usize {
         const at = self.slot(k)
-        if at.* == 0 { at.* = memory.allFrames().allocate() }
-        return at.*
+        if at.* > ZERO_MAPPED { return at.* }
+        const wasZero = at.* == ZERO_MAPPED
+        if made >= limit() {
+            outOfMemory(self, k)
+            return 0
+        }
+        const frame = memory.allFrames().allocate()
+        if frame == 0 {
+            outOfMemory(self, k)
+            return 0
+        }
+        at.* = frame
+        made += 1
+        if wasZero && spreadMade != null { spreadMade.?(self, k, frame) }
+        return frame
     }
+
+    // The zero frame for page `k` read through the mapping of the process
+    // `pid` (the page not made: noted, and `pid` among the mappers); 0
+    // when the page is made (frameOf) or `pid` does not fit: then the
+    // caller makes it.
+    pub fn zeroFor(self: *Self, k: usize, pid: usize) -> usize {
+        const at = self.slot(k)
+        if at.* > ZERO_MAPPED { return 0 }
+        if !self.noteMapper(pid) { return 0 }
+        const zero = zeroFrame()
+        if zero == 0 { return 0 }
+        at.* = ZERO_MAPPED
+        return zero
+    }
+
+    // `pid` among the mappers (once); false when they are full.
+    pub fn noteMapper(self: *Self, pid: usize) -> bool {
+        if self.*.mappers == 0 {
+            self.*.mappers = memory.allFrames().allocate()
+            if self.*.mappers == 0 { return false }
+            self.*.mapperCount = 0
+        }
+        const pids = numbers(self.*.mappers)
+        var k: usize = 0
+        while k < self.*.mapperCount {
+            if pids[k] == pid { return true }
+            k += 1
+        }
+        if self.*.mapperCount >= MAPPERS { return false }
+        pids[self.*.mapperCount] = pid
+        self.*.mapperCount += 1
+        return true
+    }
+
+    // Whether `pid` is among the mappers.
+    pub fn mapperIs(self: *const Self, pid: usize) -> bool {
+        if self.*.mappers == 0 { return false }
+        const pids = numbers(self.*.mappers)
+        var k: usize = 0
+        while k < self.*.mapperCount {
+            if pids[k] == pid { return true }
+            k += 1
+        }
+        return false
+    }
+
+    // `pid` no longer among the mappers (the process maps the object
+    // nowhere any more: unmapped, or its memory gone), its place taken
+    // by the last.
+    pub fn forgetMapper(self: *Self, pid: usize) -> void {
+        if self.*.mappers == 0 { return }
+        const pids = numbers(self.*.mappers)
+        var k: usize = 0
+        while k < self.*.mapperCount {
+            if pids[k] == pid {
+                self.*.mapperCount -= 1
+                pids[k] = pids[self.*.mapperCount]
+                return
+            }
+            k += 1
+        }
+    }
+
+    // The mapper `k` (k < mapperCount).
+    pub fn mapperAt(self: *const Self, k: usize) -> usize { return numbers(self.*.mappers)[k] }
 
     // Where the number of page `k`'s frame is kept.
     fn slot(self: *const Self, k: usize) -> *usize {
@@ -61,9 +174,57 @@ pub const MemoryObject = struct {
 
 fn numbers(frame: usize) -> [*]usize { return unsafe { @ptrFromInt([*]usize, layout.Memory.virtual(frame)) } }
 
+// What madeAt does when it made a page that was mapped as the zero frame
+// (native/objects.mlx's spread: the mappers moved to `frame`), set at the
+// boot (main.mlx): this module cannot reach the processes.
+pub var spreadMade: ?fn(m: *MemoryObject, k: usize, frame: usize) -> void = null
+
+// The pages made of all objects, and their limit: half the memory.
+var made: usize = 0 // (per run)
+fn limit() -> usize { return memory.allFrames().totalBytes() / Page.SIZE / 2 }
+
+// The pages made of all objects (system_info, the log).
+pub fn pagesMade() -> usize { return made }
+
+// A page not made (memory out, or LIMIT): the log says so, once a second
+// at most.
+var lastSaid: usize = 0 // (per run)
+fn outOfMemory(m: *const MemoryObject, k: usize) -> void {
+    const now = clock.system().monotonic()
+    if lastSaid != 0 && now - lastSaid < 1000000000 { return }
+    lastSaid = now
+    const out = console.out
+    out.write("memory object: a page not made (memory out, or the pages made at their limit): ")
+    out.decimal(made)
+    out.write(" of ")
+    out.decimal(limit())
+    out.write(" pages made, page ")
+    out.decimal(k)
+    out.write(" of ")
+    out.decimal(m.*.pages)
+    out.write("\n")
+}
+
+// The zero frame: zeroed once, never written (every mapping of it is
+// read-only), held by every mapping of it and once by itself.
+var zero: usize = 0 // (per run)
+fn zeroFrame() -> usize {
+    if zero == 0 {
+        zero = memory.allFrames().allocate()
+        memory.objectZero = zero
+    }
+    return zero
+}
+
+// Whether `frame` is the zero frame.
+pub fn isZero(frame: usize) -> bool { return zero != 0 && frame & Page.ADDRESS == zero }
+
 pub const MemoryObjects = struct {
     pub const MAX: usize = 4096
-    pub const RECORDS: usize = Page.SIZE / 32
+    // The bytes a record has in its frame (MemoryObject must fit: the
+    // boot checks it, main.mlx).
+    pub const RECORD: usize = 64
+    pub const RECORDS: usize = Page.SIZE / RECORD
     const FRAMES: usize = MAX / RECORDS
 
     // The record frames (0: not made yet), and the serial number the
@@ -100,9 +261,13 @@ pub const MemoryObjects = struct {
             while k < RECORDS {
                 const index = f * RECORDS + k
                 const m = self.at(index)
-                if m.*.opens == 0 {
-                    if !made(m, pages) { return MAX }
+                if !m.live() {
+                    if !madeLists(m, pages) { return MAX }
                     m.*.opens = 1
+                    m.*.maps = 0
+                    m.*.mappers = 0
+                    m.*.mapperCount = 0
+                    m.*.index = index
                     m.*.pages = pages
                     m.*.serial = self.*.serial
                     self.*.serial += 1
@@ -122,44 +287,70 @@ pub const MemoryObjects = struct {
 
     pub fn retain(self: *Self, index: usize) -> void { self.at(index).*.opens += 1 }
 
-    // The live object of serial number `serial` (a mapping's), or null:
-    // its handles all closed (the slot free, or another object's now).
-    pub fn bySerial(self: *Self, serial: usize) -> ?*MemoryObject {
-        var f: usize = 0
-        while f < FRAMES {
-            if self.*.records[f] != 0 {
-                var k: usize = 0
-                while k < RECORDS {
-                    const m = self.at(f * RECORDS + k)
-                    if m.*.opens != 0 && m.*.serial & regions.Shared.SERIAL_BITS == serial { return m }
-                    k += 1
-                }
-            }
-            f += 1
-        }
-        return null
+    // The object a mapping's word names (regions.mlx's Shared: its index,
+    // and its serial number to tell it from another object in the slot
+    // now), or null. A mapping holds its object (maps), so the object is
+    // there while the mapping is.
+    pub fn byWord(self: *Self, word: usize) -> ?*MemoryObject {
+        const index = regions.Shared.indexOf(word)
+        if index >= MAX || self.*.records[index / RECORDS] == 0 { return null }
+        const m = self.at(index)
+        if !m.live() || m.*.serial & regions.Shared.SERIAL_BITS != regions.Shared.serialOf(word) { return null }
+        return m
     }
 
-    // One handle less; the object's own hold on its frames goes with the
-    // last (mappings keep theirs), and the frames with their numbers.
+    // One mapping more of the object a mapping's word names (a mapping
+    // made, cut in two, or copied into a fork's child).
+    pub fn mapped(self: *Self, word: usize) -> void {
+        const m = self.byWord(word)
+        if m != null { m.?.*.maps += 1 }
+    }
+
+    // One mapping less (unmapped whole, or its process's memory gone);
+    // the object goes with its last handle and its last mapping.
+    pub fn unmapped(self: *Self, word: usize) -> void { self.unmappedBy(word, 0) }
+
+    // The same, `pid` (not 0) mapping it nowhere else any more: no longer
+    // among its mappers.
+    pub fn unmappedBy(self: *Self, word: usize, pid: usize) -> void {
+        const m = self.byWord(word)
+        if m == null { return }
+        if pid != 0 { m.?.forgetMapper(pid) }
+        m.?.*.maps -= 1
+        if !m.?.live() { freed(m.?) }
+    }
+
+    // One handle less; the object goes with its last handle and its last
+    // mapping.
     pub fn release(self: *Self, index: usize) -> void {
         const m = self.at(index)
         m.*.opens -= 1
-        if m.*.opens > 0 { return }
-        var k: usize = 0
-        while k < m.*.pages {
-            const frame = m.frameOf(k)
-            if frame != 0 { memory.allFrames().free(frame) }
-            k += 1
-        }
-        unmade(m)
+        if !m.live() { freed(m) }
     }
+}
+
+// The object's own hold on its frames let go (mappings that are gone gave
+// theirs back), and the frames with their numbers and its mappers.
+fn freed(m: *MemoryObject) -> void {
+    var k: usize = 0
+    while k < m.*.pages {
+        const frame = m.frameOf(k)
+        if frame != 0 {
+            memory.allFrames().free(frame)
+            made -= 1
+        }
+        k += 1
+    }
+    if m.*.mappers != 0 { memory.allFrames().free(m.*.mappers) }
+    m.*.mappers = 0
+    m.*.mapperCount = 0
+    unmade(m)
 }
 
 // The frames that will hold `m`'s numbers (`pages` pages, none made yet:
 // every number 0); false when memory is out (what was made is given
 // back).
-fn made(m: *MemoryObject, pages: usize) -> bool {
+fn madeLists(m: *MemoryObject, pages: usize) -> bool {
     m.*.list = memory.allFrames().allocate()
     if m.*.list == 0 { return false }
     const lists = listCount(pages)

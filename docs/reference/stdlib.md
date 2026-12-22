@@ -386,10 +386,19 @@ real programs (`tests/support/live_program.mlx`);
 `tools/check_brix_live.sh` the same on brixOS in QEMU, natively
 (`tests/support/live_brix.mlx`: the segment a memory object handed over
 in a channel message, the wake a USER event). Only the bus's USER
-event is a wake (its sender the channel's peer): anyone else's keeps the
-program's default (`kill -USR1` ends it, std.live_bus lets the claim go
-and sends the event again), and a program that takes USER itself (flux's
-`trap ... USR1`) keeps it, handing the bus's to `live.wakeFrom(sender)`.
+event is a wake (its sender the channel's peer, learnt at the connect
+and again at the bus's reply): std.live_bus takes it beneath the
+program's own USER handler (`upcalls.handleBeneath`: std.events', a C
+program's SIGUSR1 handler on mlxlibc), which never sees a wake; anyone
+else's goes to that handler, or keeps the program's default (`kill
+-USR1` ends it, std.live_bus lets the claim go and sends the event
+again). A program that takes USER itself (flux's `trap ... USR1`)
+keeps it, handing each to `live.wakeFrom(sender)`: true and a look at
+the next check point for the bus's, false for its own (which it then
+acts on). `tools/check_brix_live.sh` holds this (a handler that sees
+only the others' events, a trap that runs once for a wake and a
+`kill -USR1`, a bus that restarts) on one processor and, with
+`BRIX_LIVE_SMP=2`, on two.
 A Register is refused,
 and its connection closed, unless its segment is a sealed memfd, the
 program's name UTF-8 (kept to 64 bytes, cut on a character's boundary;

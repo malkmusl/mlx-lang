@@ -72,7 +72,8 @@
 #      does when the bus is out of descriptors): refused for now
 #      (org.mlx.Live.Error.Busy), so the program tries again later;
 #  20. a C program on mlxlibc (tests/support/live_sigio.c, built by mlx-cc,
-#      which links against mlxlibc by default), registered, so its runtime
+#      which links against mlxlibc by default: the mlxlibc ./mlx build libc
+#      makes current, its loader the program's PT_INTERP), registered, so its runtime
 #      ignores SIGIO: an exec that failed leaves SIGIO as it was (ignored
 #      by the runtime; a default set by a raw rt_sigaction stays the
 #      default), its own SIGIO handler survives an exec that failed, and
@@ -566,12 +567,26 @@ check_c_sigio() {
         skip "20: no $cc_tool (./mlx build cc)"
         return
     fi
+    # mlxlibc as the tree has it (std.live_bus and std.live are in it):
+    # built now when anything changed, at once when nothing did.
+    if ! ./mlx build libc > "$work/live_sigio_libc.log" 2>&1; then
+        fail "20: ./mlx build libc: $(tail -n 5 "$work/live_sigio_libc.log")"
+        return
+    fi
     if ! "$cc_tool" tests/support/live_sigio.c -o "$work/live_sigio" > "$work/live_sigio_cc.log" 2>&1; then
         if grep -qE "cannot find [^ ]+\.h|cannot run the linker|libmlxc\.so\.1 is nowhere" "$work/live_sigio_cc.log"; then
             skip "20: mlx-cc has no C headers, linker or mlxlibc here (./mlx build cc): $(head -n 2 "$work/live_sigio_cc.log" | tr '\n' ' ')"
             return
         fi
         fail "20: mlx-cc: $(head -n 5 "$work/live_sigio_cc.log")"
+    fi
+    # Its interpreter (PT_INTERP, the string at the start of the file)
+    # is the mlxlibc just built, by default.
+    local interpreter="$PWD/mlx-out/libc/libmlxc.so.1" start
+    start=$(head -c 4096 "$work/live_sigio" | tr '\0' '\n')
+    if ! grep -qxF "$interpreter" <<< "$start"; then
+        fail "20: live_sigio's interpreter is not $interpreter: $(grep -a 'ld-\|libmlxc' <<< "$start" | head -n 2 | tr '\n' ' ')"
+        return
     fi
     answer=$(MLX_FRAMES=1 MLX_LIVE_TEST_CLOCK=100 timeout 20 "$work/live_sigio" 2>&1) || status=$?
     [[ $status -eq 0 ]] || fail "20: live_sigio exited $status (10: SIGIO never ignored by the runtime, 20: not ignored again after a failed exec, 21-23: a default set past sigaction ignored again after a failed exec, 11-14: its own handler lost after a failed exec, 15-18: its own SIG_IGN not inherited): $answer"

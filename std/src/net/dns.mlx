@@ -22,9 +22,28 @@ const event = std.linux.event
 const net = @import("../net.mlx")
 const random = @import("../random.mlx")
 const platform = @import("std.platform")
+const netlink = @import("std.netlink")
 const builtin = @import("builtin")
 
 pub const Address = net.Address
+
+// A name's canonical name (getaddrinfo's AI_CANONNAME): the literal for
+// an address, the first name of the hosts file's line, the name a chain
+// of CNAMEs ends at; `length` 0 while there is none.
+pub const Canonical = struct {
+    bytes: [256]u8
+    length: usize
+}
+
+fn nameInto(canonical: *Canonical, name: []const u8) -> void {
+    if canonical.*.length != 0 || name.length > 255 { return }
+    var i: usize = 0
+    while i < name.length {
+        canonical.*.bytes[i] = name[i]
+        i += 1
+    }
+    canonical.*.length = name.length
+}
 
 const MAX_SERVERS: usize = 4
 const QUERY_ROOM: usize = 512
@@ -90,7 +109,7 @@ fn ipv4First(found: [*]Address, count: usize) -> void {
 // ---------------------------------------------------------------------------
 // /etc/hosts
 
-fn hostsLookup(name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize) -> void {
+fn hostsLookup(name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize, canonical: *Canonical) -> void {
     var contents: [65536]u8 = undefined
     const bytes: [*]u8 = &contents
     const length = std.fs.readFile(platform.HOSTS.pointer, bytes, 65536)
@@ -112,18 +131,112 @@ fn hostsLookup(name: []const u8, port: u16, found: [*]Address, count: *usize, ma
         const addressText = line[p..addressEnd]
         p = addressEnd
         var matched = false
+        var firstName: []const u8 = line[0..0]
         while p < line.length {
             while p < line.length && isSpace(line[p]) { p += 1 }
             var nameEnd = p
             while nameEnd < line.length && !isSpace(line[nameEnd]) { nameEnd += 1 }
+            if nameEnd > p && firstName.length == 0 { firstName = line[p..nameEnd] }
             if nameEnd > p && equalsIgnoringCase(line[p..nameEnd], name) { matched = true }
             p = nameEnd
         }
         if matched {
             var address: Address = undefined
-            if net.parseAddress(addressText, port, &address) { add(found, count, max, &address) }
+            if net.parseAddress(addressText, port, &address) {
+                add(found, count, max, &address)
+                nameInto(canonical, firstName)
+            }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Services (services(5): "name port/protocol aliases...", std.platform's
+// SERVICES)
+
+// A services line's port for `name` (its name or an alias) over
+// `protocol` ("tcp", "udp"; empty: either); -1 when it is not the line.
+fn serviceLine(whole: []const u8, name: []const u8, protocol: []const u8) -> i32 {
+    var hash: usize = 0
+    while hash < whole.length && whole[hash] != 35 { hash += 1 }
+    const line = whole[0..hash]
+    var p: usize = 0
+    var field: usize = 0
+    var named = false
+    var port: i32 = -1
+    while p < line.length {
+        while p < line.length && isSpace(line[p]) { p += 1 }
+        var end = p
+        while end < line.length && !isSpace(line[end]) { end += 1 }
+        if end == p { break }
+        const word = line[p..end]
+        p = end
+        if field == 1 {
+            // port/protocol
+            var value: i32 = 0
+            var at: usize = 0
+            while at < word.length && word[at] >= 48 && word[at] <= 57 && value <= 65535 {
+                value = value * 10 + @intCast(i32, word[at] - 48)
+                at += 1
+            }
+            if at == 0 || at >= word.length || word[at] != 47 || value > 65535 { return -1 }
+            if protocol.length > 0 && !equalsIgnoringCase(word[at + 1..word.length], protocol) { return -1 }
+            port = value
+        } else if sameText(word, name) {
+            named = true
+        }
+        field += 1
+    }
+    return if named { port } else { -1 }
+}
+
+fn sameText(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var i: usize = 0
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// The port of the service `name` over `protocol` ("tcp", "udp"; empty:
+// either) by the services file: -1 when it has none (or there is none).
+pub fn servicePort(name: []const u8, protocol: []const u8) -> i32 {
+    if name.length == 0 { return -1 }
+    const file = std.fs.open(platform.SERVICES.pointer, std.fs.READ_ONLY, 0)
+    if file.descriptor < 0 { return -1 }
+    var chunk: [4096]u8 = undefined
+    const chunkBytes: [*]u8 = &chunk
+    var line: [512]u8 = undefined
+    var lineLength: usize = 0
+    // (A line longer than the room is none of the file's services.)
+    var overlong = false
+    var port: i32 = -1
+    while port < 0 {
+        const got = std.fs.read(file, chunkBytes, 4096)
+        if got <= 0 {
+            if lineLength > 0 && !overlong { port = serviceLine(line[0..lineLength], name, protocol) }
+            break
+        }
+        var i: usize = 0
+        while i < @intCast(usize, got) && port < 0 {
+            const c = chunk[i]
+            i += 1
+            if c == 10 {
+                if !overlong { port = serviceLine(line[0..lineLength], name, protocol) }
+                lineLength = 0
+                overlong = false
+            } else if lineLength < 512 {
+                line[lineLength] = c
+                lineLength += 1
+            } else {
+                overlong = true
+            }
+        }
+    }
+    _ = std.fs.close(file)
+    return port
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +391,14 @@ fn nameText(message: []const u8, at: usize, out: []u8) -> usize {
 // followed, at most eight deep): how many were added. `rcode` is the
 // response's code (0: no error, 3: no such name).
 pub fn readAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize, rcode: *u32) -> usize {
+    var canonical: Canonical = undefined
+    canonical.length = 0
+    return readNamedAnswer(message, name, port, found, count, max, rcode, &canonical)
+}
+
+// readAnswer, and the name the CNAMEs led to into `canonical` (when an
+// address was found and it has none yet).
+pub fn readNamedAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize, rcode: *u32, canonical: *Canonical) -> usize {
     rcode.* = 0
     if message.length < 12 { return 0 }
     rcode.* = @intCast(u32, message[3] & 15)
@@ -307,6 +428,7 @@ pub fn readAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Ad
         var a: usize = 0
         var alias: [256]u8 = undefined
         var aliasLength: usize = 0
+        const beforePass = count.*
         while a < answers {
             const matches = nameAt(message, p, current[0..currentLength])
             p = skipName(message, p)
@@ -337,6 +459,7 @@ pub fn readAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Ad
             p = data + length
             a += 1
         }
+        if count.* > beforePass { nameInto(canonical, current[0..currentLength]) }
         if aliasLength == 0 { break }
         currentLength = aliasLength
         i = 0
@@ -415,7 +538,7 @@ fn closeQuery(fd: isize) -> void {
 
 // Asks `server` for `name`'s records of `kind`: true when an answer came
 // (whatever it said); the addresses added to `found`.
-fn ask(server: *const Address, name: []const u8, kind: u16, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, rcode: *u32) -> bool {
+fn ask(server: *const Address, name: []const u8, kind: u16, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, rcode: *u32, canonical: *Canonical) -> bool {
     var query: [QUERY_ROOM]u8 = undefined
     var idBytes: [2]u8 = undefined
     const idPointer: [*]u8 = &idBytes
@@ -476,7 +599,7 @@ fn ask(server: *const Address, name: []const u8, kind: u16, port: u16, found: [*
             const got = receiveAnswer(fd, answerBytes, ANSWER_ROOM)
             if got < 12 { break }
             if answer[0] == idBytes[0] && answer[1] == idBytes[1] && (answer[2] & 0x80) != 0 {
-                _ = readAnswer(answer[0..@intCast(usize, got)], name, port, found, count, max, rcode)
+                _ = readNamedAnswer(answer[0..@intCast(usize, got)], name, port, found, count, max, rcode, canonical)
                 answered = true
                 break
             }
@@ -492,15 +615,121 @@ fn ask(server: *const Address, name: []const u8, kind: u16, port: u16, found: [*
 // away; elsewhere the system's own routes have said no).
 fn laterOnBrix() -> bool { return comptime builtin.os == builtin.Os.brixos }
 
-// Whether this system speaks IPv6: whether it has IPv6 sockets at all (a
-// kernel without them refuses the family).
-fn speaksIpv6() -> bool {
+// Whether this system speaks IPv6: whether ::1 is there to bind to. A
+// kernel without IPv6 sockets refuses the family; one that has them with
+// IPv6 turned off (disable_ipv6) gives the socket but has no ::1.
+pub fn speaksIpv6() -> bool {
     // (brixOS's kernel speaks IPv4: said without a call.)
     if comptime builtin.os == builtin.Os.brixos { return false }
     const fd = socket.open(socket.AF_INET6, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 0)
     if fd < 0 { return false }
+    var loop: Address = undefined
+    loop.family = net.Family.ipv6
+    loop.port = 0
+    loop.scope = 0
+    var b: usize = 0
+    while b < 16 {
+        loop.bytes[b] = if b == 15 { 1 } else { 0 }
+        b += 1
+    }
+    var raw: [32]u8 = undefined
+    const rawBytes: [*]u8 = &raw
+    const length = net.sockaddr(&loop, rawBytes)
+    const bound = socket.bind(fd, @intFromPtr(rawBytes), length)
     _ = socket.close(fd)
-    return true
+    return bound >= 0
+}
+
+// Which families the machine has an address of besides the loopback's
+// (getaddrinfo's AI_ADDRCONFIG, as glibc counts them).
+pub const Configured = struct {
+    four: bool
+    six: bool
+}
+
+// brixOS: its kernel's own addresses are IPv4 (said without a call);
+// Linux: route netlink's list of addresses (a system that will not list
+// them: both, so that nothing is held back on a guess).
+pub fn configured() -> Configured {
+    if comptime builtin.os == builtin.Os.brixos { return Configured.{ .four = true, .six = false } }
+    var found = Configured.{ .four = false, .six = false }
+    var link: netlink.Socket = undefined
+    if !netlink.open(&link, netlink.ROUTE, 0) { return Configured.{ .four = true, .six = true } }
+    var request: [64]u8 = undefined
+    const requestBytes: [*]u8 = &request
+    var builder: netlink.Builder = undefined
+    netlink.begin(&builder, &link, requestBytes, 64, netlink.RTM_GETADDR, netlink.F_DUMP)
+    netlink.putAddress(&builder, 0, 0, 0, 0, 0)
+    if !netlink.send(&link, &builder) {
+        netlink.close(&link)
+        return Configured.{ .four = true, .six = true }
+    }
+    var answer: [8192]u8 = undefined
+    const answerBytes: [*]u8 = &answer
+    var done = false
+    var listed = false
+    while !done {
+        const got = netlink.receive(&link, answerBytes, 8192, 1000)
+        if got <= 0 { break }
+        var offset: usize = 0
+        var message: netlink.Message = undefined
+        while netlink.nextMessage(answerBytes, @intCast(usize, got), &offset, &message) {
+            if message.kind == netlink.NLMSG_DONE || message.kind == netlink.NLMSG_ERROR {
+                done = true
+                listed = message.kind == netlink.NLMSG_DONE
+                break
+            }
+            if message.kind != netlink.RTM_NEWADDR || message.length < netlink.ADDRESS_HEADER { continue }
+            const familyByte = message.payload[0]
+            var at: usize = netlink.ADDRESS_HEADER
+            var attribute: netlink.Attribute = undefined
+            // IFA_ADDRESS (1): the address; the loopback's is not counted.
+            while netlink.nextAttribute(message.payload, message.length, &at, &attribute) {
+                if attribute.kind != 1 { continue }
+                if familyByte == 2 && attribute.length == 4 && attribute.data[0] != 127 { found.four = true }
+                if familyByte == 10 && attribute.length == 16 {
+                    var loopback = attribute.data[15] == 1
+                    var k: usize = 0
+                    while k < 15 {
+                        if attribute.data[k] != 0 { loopback = false }
+                        k += 1
+                    }
+                    if !loopback { found.six = true }
+                }
+            }
+        }
+    }
+    netlink.close(&link)
+    if !listed { return Configured.{ .four = true, .six = true } }
+    return found
+}
+
+// The name of the network interface numbered `index` into `out` (an
+// IPv6 address's scope, getnameinfo's "fe80::1%eth0"): its length, 0
+// when there is no such interface. brixOS: its interfaces have no names
+// of the kind (0, said without a call); Linux: SIOCGIFNAME.
+pub fn interfaceName(index: u32, out: []u8) -> usize {
+    if comptime builtin.os == builtin.Os.brixos { return 0 }
+    const fd = socket.open(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 0)
+    if fd < 0 { return 0 }
+    // struct ifreq: the name (16 bytes), then the index.
+    var request: [40]u8 = undefined
+    var i: usize = 0
+    while i < 40 {
+        request[i] = 0
+        i += 1
+    }
+    const requestBytes: [*]u8 = &request
+    std.mem.writeU32Little(requestBytes, 16, index)
+    const done = std.linux.ioctl(fd, 0x8910, @intFromPtr(requestBytes))
+    _ = socket.close(fd)
+    if done < 0 { return 0 }
+    var length: usize = 0
+    while length < 16 && request[length] != 0 && length < out.length {
+        out[length] = request[length]
+        length += 1
+    }
+    return length
 }
 
 // std.net.resolve.
@@ -514,12 +743,21 @@ pub fn resolve(name: []const u8, port: u16, found: [*]Address, max: usize, timeo
 // is set, none answered, the ones that answered said they cannot look
 // names up, or the one that answered has no address for the name).
 pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeoutMs: isize, why: *net.Lookup) -> usize {
+    var canonical: Canonical = undefined
+    return lookupNamed(typed, port, found, max, timeoutMs, why, &canonical)
+}
+
+// lookup, and the name's canonical name into `canonical` (length 0 when
+// nothing was found).
+pub fn lookupNamed(typed: []const u8, port: u16, found: [*]Address, max: usize, timeoutMs: isize, why: *net.Lookup, canonical: *Canonical) -> usize {
+    canonical.*.length = 0
     var count: usize = 0
     why.* = net.Lookup.found
     if max == 0 { return 0 }
     var literal: Address = undefined
     if net.parseAddress(typed, port, &literal) {
         found[0] = literal
+        nameInto(canonical, typed)
         return 1
     }
     // A name written with the dot of the root at its end ("example.com.")
@@ -530,6 +768,7 @@ pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeo
     if equalsIgnoringCase(name, "localhost") {
         var loop = net.ipv4(127, 0, 0, 1, port)
         add(found, &count, max, &loop)
+        nameInto(canonical, "localhost")
         // ::1 only where there are IPv6 sockets (as the AAAA question):
         // elsewhere a connection to it fails for want of the family, and
         // a caller that tries the addresses in turn reported that rather
@@ -547,7 +786,7 @@ pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeo
         add(found, &count, max, &six)
         return count
     }
-    hostsLookup(name, port, found, &count, max)
+    hostsLookup(name, port, found, &count, max, canonical)
     if count > 0 {
         ipv4First(found, count)
         return count
@@ -568,7 +807,7 @@ pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeo
     var s: usize = 0
     while s < serverCount {
         var rcode: u32 = 0
-        const gotA = ask(&servers[s], name, TYPE_A, port, found, &count, max, timeoutMs, &rcode)
+        const gotA = ask(&servers[s], name, TYPE_A, port, found, &count, max, timeoutMs, &rcode, canonical)
         // A server that says it cannot look the name up (its code is
         // neither "no error" nor "no such name": a server failure, the
         // query refused) has said nothing about the name: the next
@@ -579,7 +818,7 @@ pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeo
             continue
         }
         var gotAAAA = false
-        if six && gotA && rcode != 3 { gotAAAA = ask(&servers[s], name, TYPE_AAAA, port, found, &count, max, timeoutMs, &rcode) }
+        if six && gotA && rcode != 3 { gotAAAA = ask(&servers[s], name, TYPE_AAAA, port, found, &count, max, timeoutMs, &rcode, canonical) }
         if gotA || gotAAAA {
             answered = true
             break
