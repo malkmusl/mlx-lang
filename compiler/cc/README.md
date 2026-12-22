@@ -568,7 +568,8 @@ member functions of an instance are read only when first called (so
 template parameters may have defaults. Also: conversion operators
 (`operator bool()`, used in conditions, `!`, `&&`, casts and
 arguments), the range-based `for` over arrays and anything with
-`begin()` and `end()`, `auto` (with `&` and `*`) from the initializer,
+`begin()` and `end()` (the range bound as `auto &&range = expression;`:
+its other temporaries end before the loop, in C++23 after it), `auto` (with `&` and `*`) from the initializer,
 and the left operand of `<<`, `>>` and assignments evaluated before the
 right one, as C++17 says; the temporaries of a branch of `&&`, `||` or
 `?:` live and die within it. A function and a function template of one
