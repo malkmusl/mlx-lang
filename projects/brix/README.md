@@ -757,16 +757,24 @@ device is a source of its own there: a button held on two mice is let go
 at its last release, and a mouse pulled out holds nothing.
 
 - **PS/2** (kernel/mouse.mlx, the i8042's auxiliary port by IRQ 12;
-  kernel/ps2mouse.mlx decodes). At the boot the kernel asks the mouse
+  kernel/ps2port.mlx brings it up, kernel/ps2mouse.mlx decodes). At the
+  boot the kernel asks the mouse
   for its wheel the way Microsoft's IntelliMouse is asked: the sample
   rates 200, 100, 80 and its id read (3: a wheel, four bytes a packet),
   then 200, 200, 80 (4: the wheel and the two buttons at its side, the
   wheel sideways in the fourth byte's other forms). A mouse that takes
   neither stays at three bytes and has no wheel. Every wait there is a
   deadline (50 ms for the controller to take a byte, 100 ms for an
-  answer), a keyboard's bytes that come in between are kept for the
-  keyboard, a machine without the controller or without a mouse on it
-  goes on at once, and the boot log says which it was:
+  answer): a machine without the controller goes on at once, one with
+  nothing on the port after one answer's wait. The data port is the
+  keyboard's too, so the controller's configuration is asked for until
+  two answers agree (a key's code that came in its place is not written
+  back as the configuration), the keyboard's bytes that come in between
+  are kept for the keyboard, and a mouse the firmware left reporting is
+  found whatever its packets hold meanwhile. The port's interrupt is on
+  afterwards also with no mouse on it: a byte that comes from it later
+  is taken out of the controller, where it would hold back the
+  keyboard's. The boot log says what was found:
   `mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)`,
   `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
   packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
@@ -794,8 +802,11 @@ counts up)`, and one for the first turn sideways), so a boot.log from a
 machine says whether the wheel reached the kernel and with which sign.
 A wheel's finer steps are not asked for: the kernel sets no HID
 Resolution Multiplier, so a mouse reports whole notches (120 each).
-tests/570 to 572 hold the ring, the PS/2 decoder and the descriptor
-reader (against the descriptors of several mice, written out there);
+tests/570 to 573 hold the ring, the PS/2 decoder, the descriptor
+reader (against the descriptors of several mice, written out there)
+and the PS/2 port's bring-up (against an i8042 with a
+keyboard and a mouse written out as a table, tests/support/
+i8042_card.mlx: what a board does that QEMU's does not);
 tools/check_brix_usb.sh reads the records of QEMU's USB mouse and of its
 PS/2 mouse (movement, wheel, the wheel sideways, the buttons at the
 side) from the shell.
@@ -1629,7 +1640,8 @@ command is waited for), USB devices other than boot keyboards, mice and
 hubs; of pointing devices, those that say where the pointer is instead
 of how far it went (touchpads, tablets, touch screens), a wheel's finer
 steps (HID's Resolution Multiplier) and a PS/2 mouse plugged in after
-the boot (it is asked for its wheel at the boot only).
+the boot (it is asked for its wheel, and told to report, at the boot
+only).
 
 (The font's glyphs were a `const` array, a value built where it was
 used: each row of each character drawn built all 1520 bytes of it in the

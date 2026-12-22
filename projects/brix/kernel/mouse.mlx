@@ -20,242 +20,93 @@
 // - The USB mice: usb.mlx decodes their reports (hidmouse.mlx) and calls
 //   report with what each said.
 //
-// Every wait for the controller or the mouse is a deadline on the clock
-// (init runs after the clock is calibrated). A machine without the
-// controller, or with nothing on its auxiliary port, costs one wait: the
-// first command that is not acknowledged ends the bring-up. The mouse is
-// asked with its interrupt off in the controller's configuration (the
-// answers are read at the port here) and reports only at the end. An
-// answer is waited for among whatever else the port has (a movement's
-// bytes of a mouse the firmware left reporting; a key's of the keyboard:
-// those are kept, and keyboard.mlx takes them into its ring afterwards),
-// and what is left in the controller at the end is drained.
+// The bring-up itself is ps2port.mlx's, which reaches the controller
+// through hands: here they are the ports 0x60 and 0x64 and the kernel's
+// clock (init runs after the clock is calibrated; every wait there is a
+// deadline). It reads the port quiet first, asks the controller's
+// configuration until two answers agree, asks the mouse with its
+// interrupt off and passes over what a reporting mouse still sends, and
+// leaves the port's interrupt on whether a mouse answered or not. The
+// keyboard's bytes it read meanwhile are kept (strays), and keyboard.mlx
+// takes them into its ring afterwards.
 const cpu = @import("./cpu.mlx")
 const wait = @import("./wait.mlx")
 const clock = @import("./clock.mlx")
 const console = @import("./console.mlx")
 const pointers = @import("./pointers.mlx")
 const ps2mouse = @import("./ps2mouse.mlx")
+const ps2port = @import("./ps2port.mlx")
 const Status = @import("./status.mlx").Status
 
 const Port = cpu.Port
-const Deadline = clock.Deadline
 
 pub const PointerRecord = pointers.PointerRecord
 
+// The controller's ports, as ps2port.mlx's hands.
+const DATA: usize = 0x60
+const STATUS: usize = 0x64
+fn portStatus() -> usize { return Port.in8(STATUS) }
+fn portData() -> usize { return Port.in8(DATA) }
+fn portCommand(byte: usize) -> void { Port.out8(STATUS, byte) }
+fn portSend(byte: usize) -> void { Port.out8(DATA, byte) }
+fn portNow() -> usize { return clock.system().monotonic() }
+
 pub const Mouse = struct {
-    const DATA: usize = 0x60
-    const STATUS: usize = 0x64
-    const COMMAND: usize = 0x64
-    const OUTPUT_FULL: usize = 1
-    const INPUT_FULL: usize = 2
-    const AUX_DATA: usize = 0x20
-    const READ_CONFIGURATION: usize = 0x20
-    const WRITE_CONFIGURATION: usize = 0x60
-    const ENABLE_AUX: usize = 0xA8
-    const TO_AUX: usize = 0xD4
-    const GET_ID: usize = 0xF2
-    const SET_RATE: usize = 0xF3
-    const ENABLE_REPORTING: usize = 0xF4
-    const SET_DEFAULTS: usize = 0xF6
-    const ACK: usize = 0xFA
-    const RESEND: usize = 0xFE
-    // What a wait gives when nothing came.
-    const NONE: usize = 0x100
-    // How long the controller may take to accept a byte and the mouse to
-    // answer one (it answers within 20 ms; a controller with nothing on
-    // the port says so, or nothing, after its own 25), in milliseconds.
-    const WRITE_MS: usize = 50
-    const ANSWER_MS: usize = 100
-    // The bytes that are not the answer waited for, at most (a packet a
-    // reporting mouse was sending).
-    const BESIDE: usize = 8
-    // The keyboard's bytes kept while the mouse was asked.
-    pub const STRAYS: usize = 8
+    // The keyboard's bytes kept while the mouse was asked, at most.
+    pub const STRAYS: usize = ps2port.STRAYS
 
     // A PS/2 mouse answered and reports.
     present: bool
     decoder: ps2mouse.Decoder
     stream: pointers.Pointers
-    strays: [STRAYS]u8
-    strayCount: usize
+    // The auxiliary port as its bring-up left it: what was found, and the
+    // keyboard's bytes read meanwhile (strays, strayCount).
+    port: ps2port.Port
     // Whether the log has a wheel's first turn, and a wheel's first turn
     // sideways (each once a boot: that the kernel hears a wheel shows in
     // the log, whether or not a program reads the records).
     wheelSaid: bool
     panSaid: bool
 
-    // The controller takes a byte (its input buffer is empty): whether
-    // it does in time.
-    fn settle() -> bool {
-        const deadline = Deadline.after(WRITE_MS)
-        while Port.in8(STATUS) & INPUT_FULL != 0 {
-            if deadline.passed() { return false }
-        }
-        return true
-    }
-
-    // The next byte the controller has within `milliseconds`: from the
-    // auxiliary port (`auxiliary`), or the controller's own answer. A
-    // byte of the keyboard that comes while the mouse's is waited for is
-    // kept (strays); one from 0xFA on is an answer whichever port the
-    // controller says it is from (no key's code is: a controller with
-    // nothing on the auxiliary port says so with one). NONE when none
-    // came.
-    fn next(self: *Self, auxiliary: bool, milliseconds: usize) -> usize {
-        const deadline = Deadline.after(milliseconds)
-        while true {
-            const status = Port.in8(STATUS)
-            if status & OUTPUT_FULL != 0 {
-                const byte = Port.in8(DATA)
-                if !auxiliary || status & AUX_DATA != 0 || byte >= ACK { return byte }
-                self.stray(byte)
-                continue
-            }
-            if deadline.passed() { return NONE }
-        }
-        return NONE
-    }
-
-    // A byte of the keyboard read here: kept for it (a key's code; an
-    // answer to something the firmware asked is none).
-    fn stray(self: *Self, byte: usize) -> void {
-        if byte < ACK && self.*.strayCount < STRAYS {
-            self.*.strays[self.*.strayCount] = @intCast(u8, byte & 0xFF)
-            self.*.strayCount += 1
-        }
-    }
-
-    // What the controller holds is taken out: the keyboard's bytes kept,
-    // the mouse's dropped.
-    fn drain(self: *Self) -> void {
-        var drained: usize = 0
-        while drained < 32 {
-            const status = Port.in8(STATUS)
-            if status & OUTPUT_FULL == 0 { break }
-            const byte = Port.in8(DATA)
-            if status & AUX_DATA == 0 { self.stray(byte) }
-            drained += 1
-        }
-    }
-
-    // A command to the controller: whether it took it.
-    fn command(byte: usize) -> bool {
-        if !settle() { return false }
-        Port.out8(COMMAND, byte)
-        return true
-    }
-
-    // A byte to the mouse (through the controller): its answer (ACK when
-    // it took it), NONE when none came. The mouse's bytes that are no
-    // answer (below 0xFA: a packet's) are passed over; a mouse that asks
-    // for the byte again gets it once more.
-    fn tell(self: *Self, byte: usize) -> usize {
-        var sent: usize = 0
-        while sent < 2 {
-            if !command(TO_AUX) { return NONE }
-            if !settle() { return NONE }
-            Port.out8(DATA, byte)
-            var answer: usize = NONE
-            var beside: usize = 0
-            while beside < BESIDE {
-                answer = self.next(true, ANSWER_MS)
-                if answer == NONE || answer >= ACK { break }
-                answer = NONE
-                beside += 1
-            }
-            if answer != RESEND { return answer }
-            sent += 1
-        }
-        return RESEND
-    }
-
-    // The controller's configuration byte written: whether it took it.
-    fn configure(configuration: usize) -> bool {
-        if !command(WRITE_CONFIGURATION) || !settle() { return false }
-        Port.out8(DATA, configuration)
-        return true
-    }
-
-    // A sample rate set: whether the mouse took it.
-    fn rate(self: *Self, value: usize) -> bool { return self.tell(SET_RATE) == ACK && self.tell(value) == ACK }
-
-    // The mouse's id (0 a standard one, 3 with a wheel, 4 with five
-    // buttons); NONE when it does not say.
-    fn identity(self: *Self) -> usize {
-        if self.tell(GET_ID) != ACK { return NONE }
-        return self.next(true, ANSWER_MS)
-    }
-
-    // The IntelliMouse knock: which kind of packets the mouse sends from
-    // here on. A step that is not acknowledged ends it; the mouse is then
-    // taken for the last kind it said.
-    fn knock(self: *Self) -> u8 {
-        if !(self.rate(200) && self.rate(100) && self.rate(80)) { return ps2mouse.STANDARD }
-        const first = self.identity()
-        if first != 3 && first != 4 { return ps2mouse.STANDARD }
-        if !(self.rate(200) && self.rate(200) && self.rate(80)) { return ps2mouse.WHEEL }
-        var second = self.identity()
-        if second == NONE { second = self.identity() }
-        if second != 4 { return ps2mouse.WHEEL }
-        // (An Explorer 4.0's wheel tilts once it is asked so; a mouse that
-        // knows nothing of it takes three sample rates.)
-        _ = self.rate(200) && self.rate(80) && self.rate(40)
-        return ps2mouse.FIVE_BUTTONS
-    }
-
     // The stream empty, then the auxiliary port on, the mouse at its
     // defaults and asked for its wheel, the port's interrupt on in the
-    // controller's configuration, and the mouse reporting. After the
-    // clock is calibrated.
+    // controller's configuration, and the mouse reporting
+    // (ps2port.bringUp); the log says what was found. After the clock is
+    // calibrated.
     pub fn init(self: *Self) -> void {
         pointers.init(&self.*.stream)
         ps2mouse.init(&self.*.decoder, ps2mouse.STANDARD)
         self.*.present = false
-        self.*.strayCount = 0
         self.*.wheelSaid = false
         self.*.panSaid = false
-        if Port.in8(STATUS) == 0xFF {
+        ps2port.bringUp(&self.*.port, ps2port.Wire.{ .status = portStatus, .data = portData, .command = portCommand, .send = portSend, .now = portNow })
+        const found = self.*.port.found
+        if found == ps2port.Found.no_controller {
             console.out.write("mouse: no PS/2 controller\n")
             return
         }
-        self.drain()
-        if !command(ENABLE_AUX) || !command(READ_CONFIGURATION) {
+        if found == ps2port.Found.deaf {
             console.out.write("mouse: the PS/2 controller takes no command\n")
             return
         }
-        var configuration = self.next(false, ANSWER_MS)
-        if configuration == NONE {
+        if found == ps2port.Found.mute {
             console.out.write("mouse: the PS/2 controller does not say its configuration\n")
             return
         }
-        // (The auxiliary port's clock on, bit 5 clear; its interrupt,
-        // bit 1, not yet.)
-        configuration = configuration & 0xDD
-        if !configure(configuration) {
-            console.out.write("mouse: the PS/2 controller takes no command\n")
-            return
-        }
-        const defaults = self.tell(SET_DEFAULTS)
-        if defaults != ACK {
+        if found == ps2port.Found.no_mouse {
             console.out.write("mouse: no PS/2 mouse (the auxiliary port ")
-            if defaults == NONE {
+            if self.*.port.said == ps2port.NONE {
                 console.out.write("does not answer")
             } else {
                 console.out.write("answers 0x")
-                console.out.hexByte(defaults)
+                console.out.hexByte(self.*.port.said)
             }
             console.out.write(")\n")
-            self.drain()
             return
         }
-        const kind = self.knock()
-        // (The knock left the sample rate at its last number.)
-        _ = self.rate(100)
+        const kind = self.*.port.kind
         ps2mouse.init(&self.*.decoder, kind)
-        const interrupting = configure(configuration | 0x02)
-        self.*.present = interrupting && self.tell(ENABLE_REPORTING) == ACK
-        self.drain()
+        self.*.present = self.*.port.reporting
         console.out.write("mouse: PS/2 mouse, ")
         if kind == ps2mouse.FIVE_BUTTONS {
             console.out.write("a wheel and 5 buttons (id 4, 4 bytes a packet)")
