@@ -688,8 +688,10 @@ stay type-stable (H3).
 
 An independent check of sections 6.1 to 6.4: each model's scheduler and
 checks read against RT's text, every model and variant of `g3` built and
-run again (`run.sh joinword steal deque work help`; `rt3` not again, its
-model did not change), and the cases the follow-up's scenarios could not
+run again (`run.sh joinword steal deque work help`: every figure of
+sections 1.4 and 6.1 came back the same, `work`'s as corrected below;
+`rt3/run.sh all_on`, three runs, each exits 13: its model did not
+change, so its variants were not run again), and the cases the follow-up's scenarios could not
 reach looked for.
 
 **What stands.** `deque.mlx`: every thread's step is enabled whenever

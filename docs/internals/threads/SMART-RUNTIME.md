@@ -1626,7 +1626,7 @@ grain, and work under about N x 10 µs does not get N workers.
   while a task is queued, but only while the worker that cleared it has
   its second look to come, which finds the task. Probe `g3/work.mlx`,
   scenario A: a push that does not set it, a clear after the second
-  look, a look that does not set it again, each hangs). **`kernel` waits and a join's park**
+  look, a look that does not set it again: each lets a test read it clear with a task queued and no second look to come, which the model checks at every test, and each hangs). **`kernel` waits and a join's park**
   count (a join's park since SMART-THREADS 3.6 #10, the critic's H1: a
   worker parked in a join runs nothing until the job it waits for ends,
   which may sit in a kernel wait; counted as running, it left queued work
