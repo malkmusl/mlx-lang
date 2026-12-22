@@ -450,6 +450,14 @@
 #                                       without memory to cut the block
 #   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
 #                                       2^64 refused
+#   tests/722_kernel_archive_store_runtime.mlx
+#                                       brixOS's store of packed files
+#                                       (Store) over the kernel's frames,
+#                                       four threads as its processors
+#                                       (kernel_memory below)
+#   tests/723_kernel_vfs_packed_files_runtime.mlx
+#                                       brixOS's file tree over damaged
+#                                       packed files (kernel_memory)
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -694,6 +702,43 @@ run 770_priv_rules_runtime "who may run what as whom with brixOS's priv (project
 run 780_kernel_linux_group_permission_runtime "brixOS's Linux setpgid and TIOCSPGRP (linux/system.mlx, System.setGroup and putInFront), built for the host over a table of six processes: a process moves itself and its children and nobody else, user 0 too; into a group of its own or one that a process of its user's is in, an ended one's too; another user's group is EPERM there and in front of a terminal, one nobody is in EPERM and ESRCH, and the terminal keeps the front group it had"
 run 781_kernel_tree_owner_runtime "brixOS's trees and whose they are (names.mlx, vfs.mlx, channel.mlx), built for the host over nodes and frames in the test's memory: REMOVE_SNAPSHOT takes out a tree only from a directory the caller may write and only one that is all theirs; a snapshot's nodes are their originals' owners', a link's too; another user's node gets a second name only from who may read and write it; a listener's channel end goes once, with the last name, and no copy of a tree has a listener"
 run 782_priv_log_line_runtime "the line of the kernel's log that says who ran what with brixOS's priv (projects/brix/priv/line.mlx), built for the host: short ones whole; a path of 1,000 bytes shown by its start and its end with the program's name, the account and the whole outcome behind it within the kernel's 320 bytes; spaces and what cannot be printed are ? in the caller's words, which read as no outcome of their own"
+# The kernel's code over memory of the test's own: a copy of projects/brix's
+# modules in which two things are changed, each in one place. The kernel's
+# view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
+# map something, and the privileged operations (cpu.mlx's op1 and op2, a
+# SYSCALL into the boot blob: Linux would take it for one of its own) do
+# nothing: this is processor 0, a port reads as with no device there.
+kernel_memory() {
+    local test=$1 words=$2 dir=$work/kernel_memory status=0
+    if [[ ! -d $dir ]]; then
+        mkdir -p "$dir/tests" "$dir/projects/brix"
+        cp -r projects/brix/kernel "$dir/projects/brix/"
+        cp projects/brix/*.mlx "$dir/projects/brix/"
+        sed -i 's/^    pub const KERNEL_VIRTUAL: usize = 0xFFFF800000000000$/    pub const KERNEL_VIRTUAL: usize = 0x100000000000/' "$dir/projects/brix/layout.mlx"
+        sed -i -e 's/^extern("syscall") fn op1(number: usize, a1: usize) -> isize {}$/fn op1(number: usize, a1: usize) -> isize { return if number == layout.Op.CPU_ID { 0 } else { 0xFF } }/' \
+            -e 's/^extern("syscall") fn op2(number: usize, a1: usize, a2: usize) -> isize {}$/fn op2(number: usize, a1: usize, a2: usize) -> isize { return 0 }/' "$dir/projects/brix/kernel/cpu.mlx"
+    fi
+    if ! grep -q 'KERNEL_VIRTUAL: usize = 0x100000000000$' "$dir/projects/brix/layout.mlx" || grep -q '^extern("syscall")' "$dir/projects/brix/kernel/cpu.mlx"; then
+        echo "FAIL $test: layout.mlx or cpu.mlx is written another way than kernel_memory (tests/run_std_modules.sh) expects"
+        failures=$((failures + 1))
+        return
+    fi
+    cp "tests/$test.mlx" "$dir/tests/"
+    if ! "$compiler" --quiet "$dir/tests/$test.mlx" -o "$work/$test"; then
+        echo "FAIL $test did not compile"
+        failures=$((failures + 1))
+        return
+    fi
+    "$work/$test" || status=$?
+    if [[ $status -eq 13 ]]; then
+        echo "ok   $test: $words"
+    else
+        echo "FAIL $test: check $status failed"
+        failures=$((failures + 1))
+    fi
+}
+kernel_memory 722_kernel_archive_store_runtime "the kernel's store of packed files (projects/brix/kernel/archive.mlx, Store) over its own frames (memory.mlx), real threads as four processors: every chunk's bytes, a chunk with a flipped byte, tables and sizes that lie, two records of the same bytes, memory out, claims left lying and taken back, chunks made by a claim and a fetch at once while other programs write over what came back; every frame accounted for, none free twice"
+kernel_memory 723_kernel_vfs_packed_files_runtime "the kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive with damaged packed files: reads, copies, writes and cuts at a damaged chunk are io_error and change nothing, what lies before it is had, memory out is no_space, a write makes pages of the file's own"
 run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
 run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
 run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"

@@ -15,6 +15,29 @@
 //                               BLOB_AT): one byte every STEP bytes
 //   chunkprobe time PROGRAM ARGUMENT...  PROGRAM run to its end: how
 //                               long that took (its start included)
+//   chunkprobe race FILE WORKERS  WORKERS threads at the same chunks of
+//                               FILE at the same time, one byte a page:
+//                               the even ones by pread, the odd ones
+//                               through a mapping of their own; the sum
+//                               they all have, or that they differ
+//   chunkprobe own WORKERS      the same over the blob of a program made
+//                               by `graft` (page faults in one address
+//                               space); on brixOS the process branches
+//                               when the first of them is a quarter
+//                               through, twice, and the branches read
+//                               the blob too (a line of their own)
+//   chunkprobe storm ROUNDS PROGRAM ARGUMENT...  in each round four of
+//                               PROGRAM started and killed some
+//                               milliseconds later, wherever they are
+//   chunkprobe tight MIB PROGRAM ARGUMENT...  on brixOS: PROGRAM run to
+//                               its end while this program holds the
+//                               memory but for MIB MiB
+//   chunkprobe cut FILE SIZE    FILE cut (or grown) to SIZE bytes
+//   chunkprobe append FILE TEXT TEXT written after FILE's last byte (the
+//                               error's number said when it is not)
+//   chunkprobe clone FROM TO    TO made a clone of FROM (FICLONE of the
+//                               Linux layer: what is no brixOS program
+//                               calls)
 //   chunkprobe graft IN OUT BLOB  on the host: the program IN (a static
 //                               ELF of mlx4's, this one) with the file
 //                               BLOB as a third, read-only segment
@@ -24,6 +47,14 @@
 //   chunkprobe damage IMAGE NAME CHUNK  on the host: one byte of the
 //                               packed bytes of chunk CHUNK of the file
 //                               NAME in the boot image IMAGE changed
+//   chunkprobe record IMAGE NAME WORD VALUE  on the host: word WORD of
+//                               the file's record in the boot image set
+//                               (0: its offset, 1: its size, 2: its
+//                               packed bytes; TO+NAME: as NAME's is;
+//                               3: the archive's count of files)
+//   chunkprobe table IMAGE NAME CHUNK VALUE  on the host: the word of
+//                               chunk CHUNK in the packed file's table
+//                               set
 //   chunkprobe extract IMAGE NAME OUT  on the host: the file NAME of the
 //                               boot image IMAGE, unpacked, into OUT
 //
@@ -31,6 +62,7 @@
 // the same call on the same file says what brixOS's must.
 const std = @import("std")
 const spawn = @import("std.spawn")
+const threads = @import("std.thread")
 const chunks = @import("../../chunks.mlx")
 
 // Where a grafted program's blob lies (congruent with its place in the
@@ -301,6 +333,274 @@ fn get64(bytes: [*]const u8, at: usize) -> usize {
     return value
 }
 
+// ---- several at once ----
+
+const MOST_WORKERS: usize = 16
+// What the workers of a race read: a file (its path) or the blob, how
+// long, and the sum each has at its end (0: it failed).
+const Race = struct {
+    path: ?std.string.String
+    length: usize
+    sums: [MOST_WORKERS]usize
+    // The workers wait for this, so that they start together.
+    go: u32
+    // How far the first of them is.
+    at: usize
+}
+var race = Race.{ .path = null, .length = 0, .sums = undefined, .go = 0, .at = 0 } // (atomic: go and at; the rest per run)
+
+const EVERY: usize = 4096
+
+// One byte a page of `length` bytes at `address`.
+fn pagesSum(address: usize, length: usize, first: bool) -> usize {
+    const bytes = unsafe { @ptrFromInt([*]const u8, address) }
+    var sum = FNV_START
+    var at: usize = 0
+    while at < length {
+        sum = (sum ^ @intCast(usize, bytes[at])) *% FNV_PRIME
+        at += EVERY
+        if first { @atomicStore(usize, &race.at, at, release) }
+    }
+    return sum
+}
+
+fn worker(which: usize) -> void {
+    while @atomicLoad(u32, &race.go, acquire) == 0 {}
+    if race.path == null {
+        race.sums[which] = pagesSum(BLOB_AT + 8, race.length, which == 0)
+        return
+    }
+    const file = std.fs.open(race.path.?.pointer, std.fs.READ_ONLY, 0)
+    if !std.fs.isValid(file) { return }
+    if which % 2 == 1 {
+        const address = std.fs.mapFile(file, race.length)
+        if address != 0 {
+            race.sums[which] = pagesSum(address, race.length, false)
+            std.fs.unmapFile(address, race.length)
+        }
+    } else {
+        var sum = FNV_START
+        var at: usize = 0
+        while at < race.length {
+            var one: [1]u8 = undefined
+            if std.fs.pread(file, &one, 1, at) != 1 { return }
+            sum = (sum ^ @intCast(usize, one[0])) *% FNV_PRIME
+            at += EVERY
+        }
+        race.sums[which] = sum
+    }
+    _ = std.fs.close(file)
+}
+
+// The branch's part: the whole blob, whatever of it was unpacked when it
+// was made.
+fn branched() -> void {
+    const sum = pagesSum(BLOB_AT + 8, race.length, false)
+    say("branch: sum ")
+    hexadecimal(sum)
+    say("\n")
+    std.os.brix.exit(0)
+}
+
+fn together(path: ?std.string.String, workers: usize) -> u8 {
+    if workers == 0 || workers > MOST_WORKERS { return 2 }
+    race.path = path
+    if path != null {
+        var status: std.fs.Stat = undefined
+        if std.fs.status(path.?.pointer, &status) < 0 {
+            say("chunkprobe: cannot find the file\n")
+            return 1
+        }
+        race.length = @intCast(usize, status.size)
+    } else {
+        race.length = get64(unsafe { @ptrFromInt([*]const u8, BLOB_AT) }, 0)
+    }
+    var made: [MOST_WORKERS]threads.RawThread = undefined
+    var k: usize = 0
+    while k < workers {
+        race.sums[k] = 0
+        // (The workers read `race`, which is not written while they run
+        // but for each one's own sum.)
+        if unsafe { threads.spawnRawInto(threads.Start.default(worker, k), &made[k]) } != threads.Spawned.started {
+            say("chunkprobe: cannot start the threads\n")
+            return 1
+        }
+        k += 1
+    }
+    const started = std.time.monotonicNanoseconds()
+    @atomicStore(u32, &race.go, 1, release)
+    var children: [2]spawn.Child = [2]spawn.Child{ spawn.Child.none(), spawn.Child.none() }
+    if path == null {
+        k = 0
+        while k < children.length {
+            while @atomicLoad(usize, &race.at, acquire) < race.length / 4 * (k + 1) {}
+            const child = std.os.brix.branch()
+            if child == 0 { branched() }
+            if child > 0 { children[k] = spawn.Child.{ .id = child, .handle = true } }
+            k += 1
+        }
+    }
+    k = 0
+    while k < workers {
+        made[k].join()
+        k += 1
+    }
+    var failed = false
+    k = 0
+    while k < children.length {
+        if children[k].started() && spawn.wait(children[k]).status() != 0 { failed = true }
+        k += 1
+    }
+    k = 0
+    while k < workers {
+        if race.sums[k] == 0 || race.sums[k] != race.sums[0] { failed = true }
+        k += 1
+    }
+    if failed {
+        say("chunkprobe: the threads did not all read the same\n")
+        return 1
+    }
+    say("race: ")
+    decimal(workers)
+    say(" threads after ")
+    milliseconds(std.time.monotonicNanoseconds() - started)
+    say(", sum ")
+    hexadecimal(race.sums[0])
+    say("\n")
+    return 0
+}
+
+// The options to start the program the arguments from `from` on name.
+fn program(arguments: [][*]const u8, from: usize) -> spawn.Options {
+    var spec = spawn.options(arguments[from], unsafe { @ptrFromInt([*][*]const u8, @intFromPtr(arguments.pointer) + from * 8) }, std.process.environmentEntries(arguments))
+    spec.searchPath = true
+    return spec
+}
+
+fn storm(arguments: [][*]const u8, rounds: usize) -> u8 {
+    var spec = program(arguments, 3)
+    var killed: usize = 0
+    var round: usize = 0
+    while round < rounds {
+        var children: [4]spawn.Child = undefined
+        var k: usize = 0
+        while k < children.length {
+            children[k] = spawn.start(&spec)
+            if !children[k].started() {
+                say("chunkprobe: cannot start the program\n")
+                return 1
+            }
+            k += 1
+        }
+        _ = std.time.sleepNanoseconds((3 + round * 7 % 41) * 1000000)
+        k = 0
+        while k < children.length {
+            _ = spawn.kill(children[k])
+            k += 1
+        }
+        k = 0
+        while k < children.length {
+            if !spawn.wait(children[k]).exited { killed += 1 }
+            k += 1
+        }
+        round += 1
+    }
+    say("storm: ")
+    decimal(killed)
+    say(" of ")
+    decimal(rounds * 4)
+    say(" killed on their way\n")
+    return 0
+}
+
+fn tight(arguments: [][*]const u8, left: usize) -> u8 {
+    const brix = std.os.brix
+    var info: brix.SystemInfo = undefined
+    const BLOCK: usize = 1048576
+    if brix.systemInfo(&info) < 0 || left == 0 {
+        say("chunkprobe: no memory to hold here\n")
+        return 1
+    }
+    const most = info.free / BLOCK
+    if most <= left { return 1 }
+    const held = brix.map((most - left) * BLOCK)
+    if held < 0 {
+        say("chunkprobe: no address for the memory to hold\n")
+        return 1
+    }
+    const bytes = unsafe { @ptrFromInt([*]u8, @bitCast(usize, held)) }
+    var taken: usize = 0
+    while taken < most - left {
+        if brix.systemInfo(&info) < 0 || info.free / BLOCK <= left { break }
+        var k: usize = 0
+        while k < BLOCK {
+            bytes[taken * BLOCK + k] = 1
+            k += 4096
+        }
+        taken += 1
+    }
+    _ = brix.systemInfo(&info)
+    const free = info.free / BLOCK
+    var spec = program(arguments, 3)
+    const child = spawn.start(&spec)
+    var status: usize = 255
+    if child.started() { status = spawn.wait(child).status() }
+    say("tight: ")
+    decimal(taken)
+    say(" MiB held, ")
+    decimal(free)
+    say(" free, status ")
+    decimal(status)
+    say("\n")
+    return 0
+}
+
+fn cut(path: std.string.String, size: usize) -> u8 {
+    const file = std.fs.open(path.pointer, std.fs.READ_WRITE, 0)
+    if !std.fs.isValid(file) || !std.fs.truncate(file, size) {
+        say("chunkprobe: cannot cut the file\n")
+        return 1
+    }
+    _ = std.fs.close(file)
+    return 0
+}
+
+fn append(path: std.string.String, text: std.string.String) -> u8 {
+    const file = std.fs.open(path.pointer, std.fs.WRITE_ONLY | std.fs.APPEND, 0)
+    if !std.fs.isValid(file) {
+        say("chunkprobe: cannot open the file\n")
+        return 1
+    }
+    const written = std.fs.write(file, text.pointer, text.length)
+    _ = std.fs.close(file)
+    if written == @bitCast(isize, text.length) { return 0 }
+    say("chunkprobe: not written: ")
+    decimal(if written < 0 { @bitCast(usize, -written) } else { 0 })
+    say("\n")
+    return 1
+}
+
+fn clone(from: std.string.String, to: std.string.String) -> u8 {
+    const IOCTL: usize = 16
+    const FICLONE: usize = 0x40049409
+    const source = std.fs.open(from.pointer, std.fs.READ_ONLY, 0)
+    const target = std.fs.open(to.pointer, std.fs.WRITE_ONLY | std.fs.CREATE, 420)
+    if !std.fs.isValid(source) || !std.fs.isValid(target) {
+        say("chunkprobe: cannot open the files\n")
+        return 1
+    }
+    const answer = std.os.linux.syscall3(IOCTL, @bitCast(usize, target.descriptor), FICLONE, @bitCast(usize, source.descriptor))
+    if answer != 0 {
+        say("chunkprobe: no clone: ")
+        decimal(@bitCast(usize, -answer))
+        say("\n")
+        return 1
+    }
+    return 0
+}
+
+// ---- on the host ----
+
 // IN with BLOB after it, on a page of its own, as one more loadable
 // segment (read-only, at BLOB_AT): a program header more in the room
 // after IN's (mlx4 leaves the rest of the first page empty), the blob's
@@ -408,6 +708,10 @@ fn make(path: std.string.String, size: usize) -> u8 {
 // its size and how many bytes hold it packed (0: stored as it is).
 const Found = struct {
     there: bool
+    // The archive, and its record in it (the name; the three words are
+    // 72 bytes on).
+    archive: usize
+    record: usize
     at: usize
     size: usize
     stored: usize
@@ -417,7 +721,7 @@ const Found = struct {
 // on one of the image's half-KiB boundaries, then the count and the
 // records: a name of 72 bytes, the offset, the size, the packed bytes).
 fn find(image: [*]const u8, length: usize, name: std.string.String) -> Found {
-    var none = Found.{ .there = false, .at = 0, .size = 0, .stored = 0 }
+    var none = Found.{ .there = false, .archive = 0, .record = 0, .at = 0, .size = 0, .stored = 0 }
     const magic = "BRIXFS03"
     var archive: usize = 0
     var found = false
@@ -446,11 +750,13 @@ fn find(image: [*]const u8, length: usize, name: std.string.String) -> Found {
             c += 1
         }
         if same && (name.length == 72 || image[record + name.length] == 0) {
+            none.archive = archive
+            none.record = record
             none.at = archive + get64(image, record + 72)
             none.size = get64(image, record + 80)
             none.stored = get64(image, record + 88)
             const held = if none.stored != 0 { none.stored } else { none.size }
-            none.there = none.at + held <= length
+            none.there = none.at <= length && held <= length - none.at
             if !none.there { say("chunkprobe: the file's bytes are not in the image\n") }
             return none
         }
@@ -483,6 +789,40 @@ fn damage(path: std.string.String, name: std.string.String, chunk: usize) -> u8 
         return 1
     }
     return 0
+}
+
+// Word `word` of the record of the file `name` of the boot image made
+// `value`, or what the same word of another file's record is.
+fn setRecord(path: std.string.String, name: std.string.String, word: usize, value: std.string.String) -> u8 {
+    const loaded = std.fs.readFileAlloc(path.pointer, std.heap.allocator())
+    if loaded == null || word > 3 { return 1 }
+    const image = unsafe { @ptrCast([*]u8, loaded.?.items) }
+    const file = find(image, loaded.?.length, name)
+    if file.record == 0 { return 1 }
+    var set = number(value)
+    if value.length > 3 && value.pointer[0] == 84 && value.pointer[1] == 79 && value.pointer[2] == 43 {
+        const other = find(image, loaded.?.length, std.string.fromParts(unsafe { @ptrFromInt([*]const u8, @intFromPtr(value.pointer) + 3) }, value.length - 3))
+        if other.record == 0 { return 1 }
+        set = get64(image, other.record + 72 + word * 8)
+    }
+    put64(image, if word == 3 { file.archive + 8 } else { file.record + 72 + word * 8 }, set)
+    return if writeWhole(path, image, loaded.?.length) { 0 } else { 1 }
+}
+
+// The word of chunk `chunk` in the table of the packed file `name` of
+// the boot image made `value`.
+fn setTable(path: std.string.String, name: std.string.String, chunk: usize, value: usize) -> u8 {
+    const loaded = std.fs.readFileAlloc(path.pointer, std.heap.allocator())
+    if loaded == null { return 1 }
+    const image = unsafe { @ptrCast([*]u8, loaded.?.items) }
+    const file = find(image, loaded.?.length, name)
+    if !file.there || file.stored == 0 || chunk >= chunks.count(file.size) { return 1 }
+    var k: usize = 0
+    while k < 4 {
+        image[file.at + chunk * 4 + k] = @intCast(u8, (value >> @intCast(u6, k * 8)) & 0xFF)
+        k += 1
+    }
+    return if writeWhole(path, image, loaded.?.length) { 0 } else { 1 }
 }
 
 // The file `name` of the boot image as it is unpacked, into the file
@@ -525,8 +865,7 @@ fn extract(path: std.string.String, name: std.string.String, out: std.string.Str
 // The program the arguments from the third on name, run to its end.
 fn timed(arguments: [][*]const u8) -> u8 {
     const started = std.time.monotonicNanoseconds()
-    var spec = spawn.options(arguments[2], unsafe { @ptrFromInt([*][*]const u8, @intFromPtr(arguments.pointer) + 16) }, std.process.environmentEntries(arguments))
-    spec.searchPath = true
+    var spec = program(arguments, 2)
     const child = spawn.start(&spec)
     if !child.started() {
         say("chunkprobe: cannot start the program\n")
@@ -549,13 +888,22 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         if std.text.same(what, "read") { return readAll(std.process.argument(arguments, 2)) }
         if std.text.same(what, "gap") { return gap(number(std.process.argument(arguments, 2))) }
         if std.text.same(what, "self") { return self(number(std.process.argument(arguments, 2))) }
+        if std.text.same(what, "own") { return together(null, number(std.process.argument(arguments, 2))) }
+        if count >= 4 && std.text.same(what, "race") { return together(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
+        if count >= 4 && std.text.same(what, "storm") { return storm(arguments, number(std.process.argument(arguments, 2))) }
+        if count >= 4 && std.text.same(what, "tight") { return tight(arguments, number(std.process.argument(arguments, 2))) }
+        if count >= 4 && std.text.same(what, "cut") { return cut(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
+        if count >= 4 && std.text.same(what, "append") { return append(std.process.argument(arguments, 2), std.process.argument(arguments, 3)) }
+        if count >= 4 && std.text.same(what, "clone") { return clone(std.process.argument(arguments, 2), std.process.argument(arguments, 3)) }
         if count >= 4 && std.text.same(what, "sparse") { return sparse(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
         if count >= 4 && std.text.same(what, "map") { return mapped(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
         if count >= 4 && std.text.same(what, "make") { return make(std.process.argument(arguments, 2), number(std.process.argument(arguments, 3))) }
         if count >= 5 && std.text.same(what, "extract") { return extract(std.process.argument(arguments, 2), std.process.argument(arguments, 3), std.process.argument(arguments, 4)) }
+        if count >= 6 && std.text.same(what, "record") { return setRecord(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4)), std.process.argument(arguments, 5)) }
+        if count >= 6 && std.text.same(what, "table") { return setTable(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4)), number(std.process.argument(arguments, 5))) }
         if count >= 5 && std.text.same(what, "damage") { return damage(std.process.argument(arguments, 2), std.process.argument(arguments, 3), number(std.process.argument(arguments, 4))) }
         if count >= 5 && std.text.same(what, "graft") { return graft(std.process.argument(arguments, 2), std.process.argument(arguments, 3), std.process.argument(arguments, 4)) }
     }
-    say("usage: chunkprobe read FILE | sparse FILE STEP | map FILE STEP | gap MS | self STEP | time PROGRAM ARGUMENT... | graft IN OUT BLOB | make FILE SIZE | damage IMAGE NAME CHUNK | extract IMAGE NAME OUT\n")
+    say("usage: chunkprobe read FILE | sparse FILE STEP | map FILE STEP | gap MS | self STEP | time PROGRAM ARGUMENT... | race FILE WORKERS | own WORKERS | storm ROUNDS PROGRAM ARGUMENT... | tight MIB PROGRAM ARGUMENT... | cut FILE SIZE | append FILE TEXT | clone FROM TO | graft IN OUT BLOB | make FILE SIZE | damage IMAGE NAME CHUNK | record IMAGE NAME WORD VALUE | table IMAGE NAME CHUNK VALUE | extract IMAGE NAME OUT\n")
     return 2
 }
