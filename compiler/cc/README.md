@@ -537,8 +537,10 @@ initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
 `break`, `continue` and `goto`), for temporaries at the end of their
-expression, for parameters passed by value, by `delete` and
-`delete[]`, static data members and static member functions, nested
+expression (one a reference is bound to, or whose member or element it
+is bound to, a reference member set by braces too, lives as long as the
+reference: `extendBound`, in a static object of its own for a static
+one), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
 classes, enums and typedefs of a class, friends (declared in the class,
 defined there too), operator functions as members or free functions
 (argument-dependent lookup for the latter: `operator<<` of a stream's

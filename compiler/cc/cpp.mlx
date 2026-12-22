@@ -1941,6 +1941,10 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
     const vtt = pendingVtt
     pendingVtt = 0
     completeIfNeeded(ty)
+    if count == 1 && state.aggregate() != 0 {
+        typing.addType(base.getWord(args))
+        if isClassType(ty) && sameClass(types.unqualified(ast.typeOf(base.getWord(args))), types.unqualified(ty)) { takeBound(base.getWord(args), state.aggregate()) }
+    }
     if ast.kindOf(address) == ast.ADDR && ast.kindOf(ast.node(address).*.lhs) == ast.MEMBER && types.member(ast.node(ast.node(address).*.lhs).*.member).*.bitWidth > 0 && count <= 1 {
         // A bit-field (`m_isFinalized(false)`, `Tri m : 2 { ... }`, a
         // member copied): stored into its bits, not its unit.
@@ -2181,18 +2185,25 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         if types.isReference(ty) {
             // A reference member given `{ }` (`.symbolTable = { }` of
             // CSSCalc::EvaluationOptions): bound to a temporary of the
-            // referenced type, which lives as long as the block does,
-            // like one bound to a reference variable.
+            // referenced type.
             if !standard.cpp { tokens.errorAt(token, "a reference member needs an initializer") }
             const made = temporaryObject(types.unqualified(types.baseOf(ty)), 0, 0, token)
-            extendTemporary(made)
-            return typed(ast.binary(ast.ASSIGN, target, made, token))
+            return boundMember(target, made, token)
         }
         return typed(ast.binary(ast.ASSIGN, target, number(0, types.intOf(), token), token))
     }
+    if count == 1 && types.isReference(ty) { return boundMember(target, base.getWord(args), token) }
     if count == 1 { return typed(ast.binary(ast.ASSIGN, target, base.getWord(args), token)) }
     tokens.errorAt(token, "too many initializers")
     return 0
+}
+
+// The reference member `target` bound to `value`; a temporary it is
+// bound to lives as long as the object whose braces are read.
+fn boundMember(target: usize, value: usize, token: usize) -> usize {
+    const n = typed(ast.binary(ast.ASSIGN, target, value, token))
+    if state.aggregate() != 0 { noteBound(ast.node(n).*.rhs, true, state.aggregate()) }
+    return n
 }
 
 // Whether the class is an aggregate: no constructors, no virtual
@@ -2557,7 +2568,10 @@ pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> us
     const tmp = newTemp(ty, token)
     ast.obj(tmp).*.isMadeTemporary = true
     const before = state.currentTemporaries()
+    const outer = state.aggregate()
+    state.setAggregate(0)
     const init = construct(addressOf(variable(tmp, token), token), ty, args, count, token)
+    state.setAggregate(outer)
     const made = base.alloc(24)
     base.putWord(made, args)
     base.putWord(made + 8, count)
@@ -2580,7 +2594,10 @@ pub fn bracedTemporary(ty: usize, token: usize) -> usize {
     ast.obj(tmp).*.isMadeTemporary = true
     const address = addressOf(variable(tmp, token), token)
     const before = state.currentTemporaries()
+    const outer = state.aggregate()
+    state.setAggregate(tmp)
     const init = braceInitializer(address, ty, token)
+    state.setAggregate(outer)
     const madeTemporaries = state.temporariesSince(before)
     if hasDestructor(ty) { state.addTemporary(tmp) }
     // (Made by a constructor of the braces' arguments: an object of the
@@ -3142,7 +3159,10 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
         ast.node(n).*.els = indirectArgument(ast.node(value).*.els, ty, token)
     } else {
         const tmp = newTemp(ty, token)
+        const outer = state.aggregate()
+        state.setAggregate(0)
         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
+        state.setAggregate(outer)
         n = ast.binary(ast.COMMA, init, addressOf(variable(tmp, token), token), token)
     }
     ast.node(n).*.ty = pointer
@@ -3171,7 +3191,10 @@ pub fn consumed(value: usize) -> usize {
     if needsSpecialCopy(ty) && isObject {
         const token = ast.tokenOf(value)
         const tmp = newTemp(ty, token)
+        const outer = state.aggregate()
+        state.setAggregate(0)
         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
+        state.setAggregate(outer)
         const n = ast.binary(ast.COMMA, init, variable(tmp, token), token)
         ast.node(n).*.ty = ty
         return n
@@ -3365,30 +3388,181 @@ fn madeByConstructor(value: usize) -> bool {
     return ast.obj(tmp).*.isMadeTemporary && ast.obj(tmp).*.madeFrom != 0
 }
 
-// `const T &r = f();` (or `= c ? a : T()`): the temporary the reference
-// binds to lives as long as the reference ([class.temporary]): taken off
-// the expression's temporaries, destroyed when the block ends.
-pub fn extendTemporary(bound: usize) -> void {
-    var n = bound
-    while true {
-        const k = ast.kindOf(n)
-        if k == ast.ADDR || k == ast.CAST {
-            n = ast.node(n).*.lhs
-        } else if k == ast.COMMA {
-            n = ast.node(n).*.rhs
+// The temporaries a reference bound to `n` keeps alive, noted for the
+// object `owner` ([class.temporary]/6): the one it is bound to, or whose
+// member, base or array element it is bound to, through the casts, commas
+// and conditions around it. `address`: n is the address bound (what
+// typing.toReference makes), not the object there; what a pointer or a
+// reference read points at is no temporary's.
+fn noteBound(n: usize, address: bool, owner: usize) -> void {
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        noteBound(node.*.rhs, address, owner)
+    } else if k == ast.COND {
+        noteBound(node.*.then, address, owner)
+        noteBound(node.*.els, address, owner)
+    } else if k == ast.CAST {
+        noteBound(node.*.lhs, address, owner)
+    } else if address {
+        if k == ast.ADDR {
+            noteBound(node.*.lhs, false, owner)
+        } else if k == ast.ADD {
+            noteBound(node.*.lhs, true, owner)
         } else {
-            break
+            typing.addType(n)
+            const ty = ast.typeOf(n)
+            if types.kind(ty) == types.ARRAY || (k == ast.FUNCALL && isClassType(ty)) { noteBound(n, false, owner) }
         }
+    } else if k == ast.MEMBER {
+        // (A reference member names another object.)
+        if !types.isReference(types.member(node.*.member).*.ty) { noteBound(node.*.lhs, false, owner) }
+    } else if k == ast.DEREF {
+        noteBound(node.*.lhs, true, owner)
+    } else if k == ast.FUNCALL {
+        if node.*.returnBuffer != 0 { state.addBound(owner, node.*.returnBuffer) }
+    } else if k == ast.VAR {
+        const o = node.*.variable
+        // (Not a member bound to another member of its own object.)
+        if ast.obj(o).*.name == 0 && ast.obj(o).*.isLocal && o != owner { state.addBound(owner, o) }
     }
-    var held: usize = 0
-    if ast.kindOf(n) == ast.FUNCALL && ast.node(n).*.returnBuffer != 0 {
-        held = ast.node(n).*.returnBuffer
-    } else if ast.kindOf(n) == ast.VAR {
-        held = ast.node(n).*.variable
+}
+
+// The object `owner` made from the prvalue `value`: the temporaries bound
+// to value's reference members (its initializer_lists' arrays) are bound
+// to the owner's.
+fn takeBound(value: usize, owner: usize) -> void {
+    const node = ast.node(value)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        takeBound(node.*.rhs, owner)
+    } else if k == ast.COND {
+        takeBound(node.*.then, owner)
+        takeBound(node.*.els, owner)
+    } else if k == ast.VAR && node.*.variable != owner {
+        const tmp = node.*.variable
+        if ast.obj(tmp).*.name != 0 { return }
+        const c = boundOf(tmp, state.bound())
+        if c != 0 { takeBoundCells(tmp, c, owner) }
     }
-    if held == 0 || !state.isPendingTemporary(held) { return }
-    state.removeTemporary(held)
-    state.pushCleanup(held)
+}
+
+// (In the order they were bound: the list has the last one first.)
+fn takeBoundCells(from: usize, c: usize, owner: usize) -> void {
+    const earlier = boundOf(from, state.cellNext(c))
+    if earlier != 0 { takeBoundCells(from, earlier, owner) }
+    if state.boundTemporary(c) != owner { state.addBound(owner, state.boundTemporary(c)) }
+}
+
+// The first cell of a temporary bound for `owner` from the cell `from`
+// on; 0 for none.
+fn boundOf(owner: usize, from: usize) -> usize {
+    var c = from
+    while c != 0 && state.cellNode(c) != owner { c = state.cellNext(c) }
+    return c
+}
+
+// The temporaries bound for `owner`, a declared object, made to live as
+// long as it: those of a local taken off the expression's temporaries and
+// put on the cleanup stack (before the object itself: they were made
+// first), those of a static object made in static objects of their own.
+// What the initializer starts with (0 for nothing).
+fn extendBound(owner: usize, token: usize) -> usize {
+    const last = boundOf(owner, state.bound())
+    if last == 0 { return 0 }
+    return extendBoundCells(owner, last, !ast.obj(owner).*.isLocal, owner, token)
+}
+
+fn extendBoundCells(from: usize, c: usize, static: bool, owner: usize, token: usize) -> usize {
+    const earlier = boundOf(from, state.cellNext(c))
+    var n: usize = 0
+    if earlier != 0 { n = extendBoundCells(from, earlier, static, owner, token) }
+    // (Done once: two objects may be bound to each other's members.)
+    state.boundDone(c)
+    const o = state.boundTemporary(c)
+    const inner = boundOf(o, state.bound())
+    if inner != 0 { n = joined(n, extendBoundCells(o, inner, static, owner, token), token) }
+    if static {
+        if ast.obj(o).*.storedAt == 0 { n = joined(n, madeStatic(o, owner, token), token) }
+        if state.isPendingTemporary(o) { state.removeTemporary(o) }
+    } else if state.isPendingTemporary(o) {
+        state.removeTemporary(o)
+        state.pushCleanup(o)
+    }
+    return n
+}
+
+fn joined(a: usize, b: usize, token: usize) -> usize {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    return sequence(a, b, token)
+}
+
+// The temporary `o` made in a static object of its type (of the thread's
+// when `owner` is), not in the frame: the pointer telling its uses so,
+// set (what the initializer starts with).
+fn madeStatic(o: usize, owner: usize, token: usize) -> usize {
+    const ty = ast.obj(o).*.ty
+    const kept = decl.newAnonymousGlobal(ty, token)
+    const size = types.size(ty)
+    ast.obj(kept).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
+    ast.obj(kept).*.isThreadLocal = ast.obj(owner).*.isThreadLocal
+    ast.obj(kept).*.runtimeInit = true
+    const place = newTemp(types.pointerTo(ty), token)
+    ast.obj(o).*.storedAt = place
+    return typed(ast.binary(ast.ASSIGN, variable(place, token), addressOf(variable(kept, token), token), token))
+}
+
+// `const T &r = f();` (or `= c ? a : T()`, `= T().member`): the reference
+// `owner` bound to the address `bound`, what it is bound to living as
+// long. What the initializer starts with (0 for nothing).
+pub fn extendReference(owner: usize, bound: usize, token: usize) -> usize {
+    noteBound(bound, true, owner)
+    return extendBound(owner, token)
+}
+
+// The statement of `init`, a declaration's initializer: what it extends
+// (`before`, extendBound's) first, its temporaries' ends after it, and
+// the ones extended (on the cleanup stack from `height` on) known to an
+// exception.
+pub fn initializerStatement(before: usize, init: usize, height: usize, token: usize) -> usize {
+    return statementOf(extended(before, init, height, token), token)
+}
+
+fn extended(before: usize, init: usize, height: usize, token: usize) -> usize {
+    var n = flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
+    var index = height
+    while index < state.cleanupCount() {
+        const o = state.cleanupAt(index)
+        if ast.obj(o).*.destroyGuard == 0 { n = listed(o, n, token) }
+        index += 1
+    }
+    return n
+}
+
+// Whether the class (or array of one) has a member that is a reference
+// or an object with one: braces may bind it to a temporary.
+pub fn hasReferenceMember(ty: usize) -> bool {
+    var plain = types.unqualified(ty)
+    while types.kind(plain) == types.ARRAY { plain = types.unqualified(types.baseOf(plain)) }
+    if types.kind(plain) != types.STRUCT && types.kind(plain) != types.UNION { return false }
+    var m = types.at(plain).*.members
+    while m != 0 {
+        const mt = types.member(m).*.ty
+        if types.isReference(mt) || hasReferenceMember(mt) { return true }
+        m = types.member(m).*.next
+    }
+    return false
+}
+
+// An expression within braces: what its own temporaries bind is not the
+// object's the braces make.
+fn assignWithin() -> usize {
+    const outer = state.aggregate()
+    state.setAggregate(0)
+    const e = expr.assign()
+    state.setAggregate(outer)
+    return e
 }
 
 // `c ? T(...) : object` of the class `ty` with a destructor: one result
@@ -5717,7 +5891,10 @@ pub fn readArguments(closer: u32) -> (usize, usize) {
     const MAX_ARGS: usize = 4096
     const mark = base.scratchMark()
     const given = base.scratchWords(MAX_ARGS)
+    const outer = state.aggregate()
+    state.setAggregate(0)
     const count = expr.argumentList(closer, given, MAX_ARGS)
+    state.setAggregate(outer)
     const kept = base.keptWords(given, count)
     base.releaseScratch(mark)
     return -> (kept, count)
@@ -6500,7 +6677,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         const start = cursor.save()
         const outerTemporaries = state.takeTemporaries()
         state.setTemporaries(outerTemporaries)
-        const e = typed(expr.assign())
+        const e = typed(assignWithin())
         const from = ast.typeOf(e)
         if cursor.is(names.P_ELLIPSIS) || expr.conversionRank(from, plain) > 0 || types.kind(types.referenced(from)) == types.VOID {
             return construct(address, ty, argumentList(e, 0), 1, token)
@@ -6509,7 +6686,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         cursor.restore(start)
         return elidedAggregate(address, plain, token)
     }
-    return construct(address, ty, argumentList(typed(expr.assign()), 0), 1, token)
+    return construct(address, ty, argumentList(typed(assignWithin()), 0), 1, token)
 }
 
 // The aggregate class `ty` at `address` made of the elements at the
@@ -6624,7 +6801,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
     const seen = scope.packSeen
     scope.packSeen = 0
     const where = elementAddress(address, element, number(index, types.longOf(), token), token)
-    var n = construct(where, element, argumentList(typed(expr.assign()), 0), 1, token)
+    var n = construct(where, element, argumentList(typed(assignWithin()), 0), 1, token)
     var made: i64 = 1
     if standard.cpp && cursor.is(names.P_ELLIPSIS) && scope.packIndex < 0 {
         const holder = scope.packSeen
@@ -6637,7 +6814,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
             scope.packIndex = e
             cursor.restore(start)
             const at_ = elementAddress(address, element, number(index + e, types.longOf(), token), token)
-            n = sequence(n, construct(at_, element, argumentList(typed(expr.assign()), 0), 1, token), token)
+            n = sequence(n, construct(at_, element, argumentList(typed(assignWithin()), 0), 1, token), token)
             scope.packIndex = -1
             e += 1
         }
@@ -6786,7 +6963,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
         // not the copy.)
         const outerTemporaries = state.takeTemporaries()
         state.setTemporaries(outerTemporaries)
-        const e = expr.assign()
+        const e = assignWithin()
         typing.addType(e)
         if sameClass(types.unqualified(types.referenced(ast.typeOf(e))), ty) && (cursor.is(names.P_RBRACE) || (cursor.is(names.P_COMMA) && cursor.isToken(cursor.peekNext(), names.P_RBRACE))) {
             const ignored = cursor.consume(names.P_COMMA)
@@ -6884,7 +7061,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
     }
     // A scalar: `{}` is zero, `{v}` is v.
     if cursor.consumeEnd() { return construct(address, ty, 0, 0, token) }
-    const value = expr.assign()
+    const value = assignWithin()
     if !cursor.consumeEnd() { cursor.fail("expected '}'") }
     return construct(address, ty, argumentList(value, 0), 1, token)
 }
@@ -6896,6 +7073,9 @@ pub fn localObject(local: usize, token: usize) -> usize {
     var ty = ast.obj(local).*.ty
     const address = addressOf(variable(local, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(local)
+    const height = state.cleanupCount()
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
@@ -6908,26 +7088,41 @@ pub fn localObject(local: usize, token: usize) -> usize {
             ast.obj(local).*.ty = ty
         }
     } else if cursor.consume(names.P_ASSIGN) {
-        init = initializeFrom(local, address, ty, expr.assign(), token)
+        init = initializeFrom(local, address, ty, assignWithin(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    if hasDestructor(ty) { state.pushCleanup(local) }
-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
+    state.setAggregate(outer)
+    return localMade(local, init, height, token)
+}
+
+// The statement making the local `local` by `init`: the temporaries bound
+// to its reference members live as long (extendBound; the cleanup stack
+// was `height` high before), and it is on the cleanup stack after them
+// when it has a destructor.
+fn localMade(local: usize, init: usize, height: usize, token: usize) -> usize {
+    const before = extendBound(local, token)
+    const made = extended(before, init, height, token)
+    if hasDestructor(ast.obj(local).*.ty) { state.pushCleanup(local) }
+    return statementOf(listed(local, made, token), token)
 }
 
 // `auto x = value`, the value read already: the statement making x
 // (0 for none); x on the cleanup stack when it has a destructor.
 pub fn localObjectFrom(local: usize, value: usize, token: usize) -> usize {
     const ty = ast.obj(local).*.ty
+    const height = state.cleanupCount()
     var init: usize = 0
     if isObjectType(ty) {
+        const outer = state.aggregate()
+        state.setAggregate(local)
         init = initializeFrom(local, addressOf(variable(local, token), token), ty, value, token)
-        if hasDestructor(ty) { state.pushCleanup(local) }
+        state.setAggregate(outer)
     } else {
+        if isClassType(ty) { takeBound(value, local) }
         init = typed(ast.binary(ast.ASSIGN, variable(local, token), value, token))
     }
-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
+    return localMade(local, init, height, token)
 }
 
 // -fexceptions: after `made` (the expression making the local `local`),
@@ -7056,6 +7251,26 @@ fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
 // time its declaration runs (a guard beside it says so); the statement.
 // `static T *p = f();` in a function: the assignment made the first
 // time the declaration runs (a guard beside it says so); the statement.
+// The static object `o` made by `init`: with the temporaries bound to its
+// reference members, which live as long.
+fn staticMade(o: usize, init: usize, token: usize) -> usize {
+    const before = extendBound(o, token)
+    return flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
+}
+
+// `assigned`, a reference in the static object `o` assigned: what it is
+// bound to is static too.
+pub fn boundStatically(o: usize, assigned: usize) -> usize {
+    const token = ast.tokenOf(assigned)
+    const before = extendReference(o, ast.node(assigned).*.rhs, token)
+    return if before != 0 { typed(sequence(before, assigned, token)) } else { assigned }
+}
+
+pub fn staticReference(o: usize, bound: usize, assigned: usize, token: usize) -> usize {
+    const before = extendReference(o, bound, token)
+    return staticLocalOnce(if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
+}
+
 pub fn staticLocalOnce(assignments: usize, token: usize) -> usize {
     const flag = newGuard(token)
     return onceGuarded(flag, flushTemporaries(assignments, false, token), token)
@@ -7079,6 +7294,8 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
     const flag = newGuard(token)
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(o)
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
@@ -7089,11 +7306,12 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         init = braceInitializer(address, ty, token)
         staticListArrays = outerStatic
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(expr.assign(), 0), 1, token)
+        init = construct(address, ty, argumentList(assignWithin(), 0), 1, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    init = flushTemporaries(init, false, token)
+    state.setAggregate(outer)
+    init = staticMade(o, init, token)
     if isNothing(init) { return 0 }
     // (A constexpr one made at compile time when its constructor can be
     // run on constants, as a global's is.)
@@ -7259,13 +7477,15 @@ pub fn globalObject(o: usize, token: usize) -> void {
     }
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(o)
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
     } else if bracedCopyAhead(ty) {
         // `T x { f() }`, f giving a T: as `T x = f()`.
         cursor.advance()
-        const value = expr.assign()
+        const value = assignWithin()
         const ignoredComma = cursor.consume(names.P_COMMA)
         cursor.expect(names.P_RBRACE)
         init = construct(address, ty, argumentList(value, 0), 1, token)
@@ -7289,12 +7509,13 @@ pub fn globalObject(o: usize, token: usize) -> void {
             if size > 0 { ast.obj(o).*.initData = base.alloc(@intCast(usize, size)) }
         }
     } else if cursor.consume(names.P_ASSIGN) {
-        const value = expr.assign()
+        const value = assignWithin()
         init = construct(address, ty, argumentList(value, 0), 1, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    init = flushTemporaries(init, false, token)
+    state.setAggregate(outer)
+    init = staticMade(o, init, token)
     if !isNothing(init) {
         typing.addType(init)
         // (Made at compile time when its constructor can be run on
