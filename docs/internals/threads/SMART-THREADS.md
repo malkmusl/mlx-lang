@@ -5280,13 +5280,10 @@ default level and -O0). Wrong, and put right with a fixture each:
 (Ic) of the compiler before the review against the one after it: 804
 items, 804 the same. Open after the review:
 
-- `tools/check_raw_wrappers.sh` fails on the joined tree. Its baseline is
-  from before steps 19 and K6 were merged, and std has functions since
-  then that make an address of an integer (std/src/sync, fs.mlx and
-  os/host.brixos.mlx, std.sql's pager). Whoever closes step 19 says of
-  each new entry whether it becomes an `unsafe fn` or a sealed type, and
-  then writes the baseline (`--update`); the compiler before the review
-  lists the same entries.
+- `tools/check_raw_wrappers.sh` failed on the joined tree: its baseline
+  was from before steps 19 and K6 were merged. Closed with step 19 ("The
+  raw boundary" there): std.sync's entries are gone, the other 99 are in
+  the baseline with what each is.
 - An array, an optional and an error union of a non-copyable type are
   copyable to the type store (step 14's limit, ownership.xml), of an
   `@owned` address too: `const q = h.*.list` with `list: [2]@owned(*T)`
@@ -5578,13 +5575,37 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   `joinUntil` `blocking(sibling)`; std.sync's own are `raw` (3),
   `bounded` (10) and `sibling` (11 with std.thread's). The 18 in the
   closure wait until the bootstrap compiler reads the modifier.
+- **The raw boundary** (`tools/check_raw_wrappers.sh`, step L1). None of
+  the step's own functions is listed: the parking lot's `link`,
+  `grantFirst` and `unpark`, the block header's accessor and the region's
+  `headOf`, `destroy` and `locate` are `unsafe fn`s, and the region's
+  `Head` is sealed (the audit takes a `@sealed` type's fields as it takes
+  a row of T3's). The baseline has 99 new entries of other steps. 92 are
+  one thing, 88 functions and the types `File`, `Inode`, `Pager` and
+  `ProfileFile`: `host.brixos.mlx` keeps the handles of descriptors from
+  64 on in a table (K6), whose `handleEntry` adds `descriptor * 4` to the
+  table's address, and the audit cannot tell which of the two is the
+  address, so everything that is given a descriptor is listed. The
+  descriptor is an index held to the table before (`beyondOf`,
+  `forgetBeyond`): no hole. Naming the table's address with a cast
+  (`@intFromPtr(@ptrFromInt([*]u8, table)) + ...`) ends those chains (tried
+  on one program), but it changes the code of two functions every brixOS
+  program has, and nothing could be run on brixOS: left as it is. The
+  other seven:
+  `pageMapped` (two) asks the kernel whether an address may be read and
+  reads nothing; `issuers.fetch` and `textWrite` are function values with
+  a `context` word; `Decoder.markerTail` (two) stands where `markerList`
+  stood; `openFace`'s `Face.height` goes through `low16`, which addresses
+  use too. They are the debt the baseline counts, type by type (LANG
+  4.7).
 - **What waits**: the wrapping of the calls of `unsafe fn`s in the
   sources for gate G1 (W7006, E7004; the word layer's `lockWord` and
   `unlockWord` stay plain functions so that their callers need none);
   the compile-time forms of the two traps for step 25 (E7016, E7017); the
   scope's waiter list for sibling waits for S2b (step 24).
-- **Checked** (one tree, one compiler, `check_threads_identity.sh Is`,
-  810 items): the join and the redeclarations against the merged state
+- **Checked**. (Ic), the compiler before the join against the one after
+  it, over the tree before the join: 810 items, 810 the same (50 refused
+  by both). (Is), one compiler, 810 items: the join and the redeclarations against the merged state
   before them, 792 the same, 18 not: programs that read certificates
   (std.x509 took the word layer alone: 322 bytes of literals less, the
   tests at `-O0` some 76 KB of code), two tests of std.thread
