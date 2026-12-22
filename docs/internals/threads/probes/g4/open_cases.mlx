@@ -1,0 +1,621 @@
+// Gate G4, the follow-up: two of the cases part (1)'s bounds list as not
+// covered (G4-MODELS.md, "Bounds, and what is not covered"); the third,
+// chains of re-places across several buckets, is in l1_relend.mlx.
+//
+// Model ALERT_WAKE: an alert racing a wake that ends the same alertable
+// wait. A thread T announces a wait (its word := the ticket 1) and makes
+// the alertable call, the old way (under the big lock: the kept alert
+// looked at, the word compared, armed, in the bucket, asleep, in one
+// hold); woken, its condition is not met and it waits again with the
+// same ticket; ended interrupted, it ends the announced wait (word 2).
+//   actor 0, T, as said; its restarted call hands the outcome out under
+//     the big lock.
+//   actor 1, K, memory_wake of the word without the big lock: under the
+//     bucket's lock the decision (compare-exchange none -> woken) and T
+//     out of the bucket; then under the queue's lock T queued.
+//   actor 2, A, thread_alert under the big lock: the ticket and `outcome`
+//     read, then the flags, then the decision; won: T out of the bucket and
+//     queued; lost: the alert kept for T's next alertable wait.
+// What must hold: an alert sent while the word held its ticket ends the
+// announced wait (T never sleeps on); no wait decided twice.
+// Runs: as proposed; DROP_ON_LOSS (an alert whose decision lost keeps
+// nothing); ALERT_PLAIN (the decision a look, then a store: step 18's
+// `decide`, `outcome != NONE` then `settle`, without the lock).
+//
+// Model SUSPEND_WAY: a suspend that lands on a thread on its way to sleep.
+// W has armed and is in its bucket; its processor A is still on it.
+//   actor 0, A: its last step under the queue's lock (`readied`: W runs on;
+//     else asleep, `on` cleared in the same hold); run on, W runs in user
+//     mode, then enters the kernel again, where it gives way when it is
+//     suspended (`leaves`).
+//   actor 1, K, a wake: the decision under the bucket's lock, then under
+//     the queue's lock: asleep, ready (queued only when not suspended); on
+//     its way, `readied`.
+//   actor 2, C, thread_set's suspend (under the big lock): under the
+//     queue's lock the mark (out of the queue when queued) and the state
+//     read; running, `processorOf` (`on` read): a processor on it, it is
+//     asked and the call made again (at most three times); none, or not
+//     running, the suspend answers that the thread stopped. Then resume:
+//     the mark cleared under the queue's lock, queued when ready.
+//   actor 3, B, another processor: takes W from the queue and runs it.
+// What must hold: W runs no user code once the suspend answered that it
+// stopped and before the resume; where nothing can move, no `readied` left,
+// W not ready and unmarked outside the queue, not asleep with its wait
+// decided.
+// Runs: as proposed; STATE_FIRST (the suspend reads the state before its
+// hold that marks); ON_BEFORE (A's `on` cleared just before its last step,
+// as R5's text has it).
+// Bound: one wait (two for T), one wake, one alert or suspend; every
+// interleaving; sequentially consistent.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 16
+const ACTORS: usize = 4
+
+const DONE: usize = 100
+
+const ALERT_WAKE: usize = 0
+const SUSPEND_WAY: usize = 1
+
+const LOST_ALERT: usize = 2
+const TWICE: usize = 3
+const RAN_SUSPENDED: usize = 4
+const MARK_LEFT: usize = 5
+const LOST: usize = 6
+const DEADLOCK: usize = 7
+
+var model: usize = ALERT_WAKE
+var fault: usize = 0
+const F_DROP: usize = 1
+const F_PLAIN: usize = 2
+const F_STATE_FIRST: usize = 3
+const F_ON_BEFORE: usize = 4
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == LOST_ALERT { return "an alert sent for the wait, and the wait sleeps on" }
+    if code == TWICE { return "a wait decided twice" }
+    if code == RAN_SUSPENDED { return "the thread runs after the suspend answered that it stopped" }
+    if code == MARK_LEFT { return "readied left behind" }
+    if code == LOST { return "ready or decided, and never runs" }
+    if code == DEADLOCK { return "a deadlock" }
+    return "the table full"
+}
+
+// ---- ALERT_WAKE ----
+
+const TPC: usize = 0
+const KPC: usize = 1
+const APC: usize = 2
+const BIG: usize = 3
+const OUT: usize = 4      // 0 idle, 1 armed, 2 woken, 3 interrupted
+const LINKED: usize = 5
+const ST: usize = 6       // 0 runs, 1 asleep, 2 queued
+const WORD: usize = 7     // 0, the ticket 1, 2 the wait over
+const KEPT: usize = 8
+const SAW: usize = 9      // the alert found the ticket
+const AOUT: usize = 10    // what the alert read of `outcome`
+const RESULT: usize = 11  // T's announced wait: 3 ended interrupted
+
+fn ready(s: *[W]usize) -> usize {
+    if s.*[ST] == 2 { return TWICE }
+    if s.*[ST] == 1 { s.*[ST] = 2 }
+    return MOVED
+}
+
+fn task(s: *[W]usize) -> usize {
+    const pc = s.*[TPC]
+    if pc == 0 {
+        s.*[WORD] = 1
+        s.*[TPC] = 1
+    } else if pc == 1 {
+        // (The alertable call, the old way: one hold of the big lock.)
+        if s.*[BIG] != 0 { return STAY }
+        if s.*[KEPT] != 0 {
+            s.*[KEPT] = 0
+            if s.*[WORD] == 1 {
+                s.*[RESULT] = 3
+                s.*[TPC] = 3
+                return MOVED
+            }
+        }
+        s.*[OUT] = 1
+        s.*[LINKED] = 1
+        s.*[ST] = 1
+        s.*[TPC] = 2
+    } else if pc == 2 {
+        // (Queued and taken: its restarted call, under the big lock.)
+        if s.*[ST] != 2 || s.*[BIG] != 0 { return STAY }
+        s.*[ST] = 0
+        const o = s.*[OUT]
+        s.*[OUT] = 0
+        if o == 3 {
+            s.*[RESULT] = 3
+            s.*[TPC] = 3
+        } else {
+            s.*[TPC] = 1
+        }
+    } else if pc == 3 {
+        s.*[WORD] = 2
+        s.*[TPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn alertWake(s: *[W]usize) -> usize {
+    const pc = s.*[KPC]
+    if pc == 0 {
+        if s.*[LINKED] != 0 && s.*[OUT] == 1 {
+            s.*[OUT] = 2
+            s.*[LINKED] = 0
+            s.*[KPC] = 1
+        } else {
+            s.*[KPC] = DONE
+        }
+    } else if pc == 1 {
+        const r = ready(s)
+        if r != MOVED { return r }
+        s.*[KPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn alert(s: *[W]usize) -> usize {
+    const pc = s.*[APC]
+    if pc == 0 {
+        if s.*[BIG] != 0 { return STAY }
+        s.*[BIG] = 3
+        s.*[APC] = 1
+    } else if pc == 1 {
+        if s.*[WORD] != 1 {
+            s.*[APC] = 6
+        } else {
+            s.*[SAW] = 1
+            s.*[AOUT] = s.*[OUT]
+            s.*[APC] = 2
+        }
+    } else if pc == 2 {
+        // (The flags: T's waits are all alertable.)
+        s.*[APC] = 3
+    } else if pc == 3 {
+        if fault == F_PLAIN {
+            // (A look, then a store.)
+            s.*[APC] = if s.*[AOUT] == 1 && s.*[OUT] == 1 { @intCast(usize, 4) } else { @intCast(usize, 7) }
+        } else if s.*[AOUT] == 1 && s.*[OUT] == 1 {
+            s.*[OUT] = 3
+            s.*[LINKED] = 0
+            s.*[APC] = 5
+        } else {
+            s.*[APC] = 7
+        }
+    } else if pc == 4 {
+        if s.*[OUT] != 1 { return TWICE }
+        s.*[OUT] = 3
+        s.*[LINKED] = 0
+        s.*[APC] = 5
+    } else if pc == 5 {
+        const r = ready(s)
+        if r != MOVED { return r }
+        s.*[APC] = 6
+    } else if pc == 6 {
+        s.*[BIG] = 0
+        s.*[APC] = DONE
+    } else if pc == 7 {
+        // (Lost: kept for the next alertable wait.)
+        if fault != F_DROP { s.*[KEPT] = 1 }
+        s.*[APC] = 6
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+// ---- SUSPEND_WAY ----
+
+const WPC: usize = 0
+const XPC: usize = 1      // K
+const CPC: usize = 2
+const BPC: usize = 3
+const WOUT: usize = 4     // 1 armed, 2 woken
+const WLINK: usize = 5
+const WST: usize = 6
+const RD: usize = 7
+const SUSP: usize = 8
+const SAID: usize = 9     // the suspend answered: stopped
+const ONA: usize = 10
+const ONB: usize = 11
+const COUT: usize = 12
+const TRIES: usize = 13
+
+// WST
+const ON_WAY: usize = 0
+const ASLEEP: usize = 1
+const QUEUED: usize = 2
+const READY: usize = 3    // ready, not queued (suspended)
+const RUNS_A: usize = 4
+const RUNS_B: usize = 5
+
+fn running(st: usize) -> bool { return st == ON_WAY || st == RUNS_A || st == RUNS_B }
+
+fn userMode(s: *[W]usize) -> usize {
+    if s.*[SAID] != 0 && s.*[SUSP] != 0 { return RAN_SUSPENDED }
+    return MOVED
+}
+
+fn waiterWay(s: *[W]usize) -> usize {
+    const pc = s.*[WPC]
+    if pc == 0 {
+        if fault == F_ON_BEFORE { s.*[ONA] = 0 }
+        s.*[WPC] = 1
+    } else if pc == 1 {
+        // (The last step, under the queue's lock.)
+        if s.*[RD] != 0 {
+            s.*[RD] = 0
+            s.*[WST] = RUNS_A
+            s.*[ONA] = 1
+            s.*[WPC] = 2
+        } else {
+            s.*[WST] = ASLEEP
+            s.*[ONA] = 0
+            s.*[WPC] = DONE
+        }
+    } else if pc == 2 {
+        const r = userMode(s)
+        if r != MOVED { return r }
+        s.*[WPC] = 3
+    } else if pc == 3 {
+        // (Its next entry of the kernel: `leaves`, under the queue's lock.)
+        if s.*[SUSP] != 0 {
+            s.*[WST] = READY
+            s.*[ONA] = 0
+        }
+        s.*[WPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn wakeWay(s: *[W]usize) -> usize {
+    const pc = s.*[XPC]
+    if pc == 0 {
+        if s.*[WLINK] != 0 && s.*[WOUT] == 1 {
+            s.*[WOUT] = 2
+            s.*[WLINK] = 0
+            s.*[XPC] = 1
+        } else {
+            s.*[XPC] = DONE
+        }
+    } else if pc == 1 {
+        const st = s.*[WST]
+        if st == ASLEEP {
+            s.*[WST] = if s.*[SUSP] != 0 { READY } else { QUEUED }
+        } else if st == ON_WAY {
+            s.*[RD] = 1
+        }
+        s.*[XPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn suspender(s: *[W]usize) -> usize {
+    const pc = s.*[CPC]
+    if pc == 0 {
+        if fault == F_STATE_FIRST {
+            s.*[COUT] = s.*[WST]
+            s.*[CPC] = 1
+            return MOVED
+        }
+        s.*[CPC] = 1
+        return MOVED
+    } else if pc == 1 {
+        // (The queue's hold: the mark, out of the queue, the state read.)
+        s.*[SUSP] = 1
+        if s.*[WST] == QUEUED { s.*[WST] = READY }
+        if fault != F_STATE_FIRST { s.*[COUT] = s.*[WST] }
+        s.*[CPC] = if running(s.*[COUT]) { @intCast(usize, 2) } else { @intCast(usize, 3) }
+    } else if pc == 2 {
+        // (processorOf: a processor on it is asked, and the call made
+        // again; none: answered.)
+        if s.*[ONA] != 0 || s.*[ONB] != 0 {
+            s.*[TRIES] += 1
+            s.*[CPC] = if s.*[TRIES] < 3 { @intCast(usize, 0) } else { DONE }
+        } else {
+            s.*[CPC] = 3
+        }
+    } else if pc == 3 {
+        s.*[SAID] = 1
+        s.*[CPC] = 4
+    } else if pc == 4 {
+        // (The resume, under the queue's lock.)
+        s.*[SAID] = 0
+        s.*[SUSP] = 0
+        if s.*[WST] == READY { s.*[WST] = QUEUED }
+        s.*[CPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn takerWay(s: *[W]usize) -> usize {
+    const pc = s.*[BPC]
+    if pc == 0 {
+        if s.*[WST] != QUEUED || s.*[SUSP] != 0 { return STAY }
+        s.*[WST] = RUNS_B
+        s.*[ONB] = 1
+        s.*[BPC] = 1
+    } else if pc == 1 {
+        const r = userMode(s)
+        if r != MOVED { return r }
+        s.*[BPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+// ---- the two models ----
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    if model == SUSPEND_WAY {
+        s.*[WOUT] = 1
+        s.*[WLINK] = 1
+        s.*[ONA] = 1
+    }
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    if model == ALERT_WAKE {
+        if actor == 0 { return task(s) }
+        if actor == 1 { return alertWake(s) }
+        if actor == 2 { return alert(s) }
+        return STAY
+    }
+    if actor == 0 { return waiterWay(s) }
+    if actor == 1 { return wakeWay(s) }
+    if actor == 2 { return suspender(s) }
+    return takerWay(s)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if model == ALERT_WAKE {
+        if s.*[SAW] != 0 && s.*[RESULT] != 3 { return LOST_ALERT }
+        if s.*[KPC] != DONE || s.*[APC] != DONE { return DEADLOCK }
+        return 0
+    }
+    if s.*[RD] != 0 { return MARK_LEFT }
+    if s.*[WST] == READY && s.*[SUSP] == 0 { return LOST }
+    if s.*[WST] == ASLEEP && s.*[WOUT] == 2 { return LOST }
+    if s.*[WPC] != DONE || s.*[XPC] != DONE { return DEADLOCK }
+    return 0
+}
+
+fn configure(m: usize, f: usize) -> void {
+    model = m
+    fault = f
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure(ALERT_WAKE, 0)
+    if !run("ALERT_WAKE, as proposed", 0) { good = false }
+    configure(ALERT_WAKE, F_DROP)
+    if !run("ALERT_WAKE, DROP_ON_LOSS", LOST_ALERT) { good = false }
+    configure(ALERT_WAKE, F_PLAIN)
+    if !run("ALERT_WAKE, ALERT_PLAIN (step 18's decide without the lock)", TWICE) { good = false }
+    configure(SUSPEND_WAY, 0)
+    if !run("SUSPEND_WAY, as proposed", 0) { good = false }
+    configure(SUSPEND_WAY, F_STATE_FIRST)
+    if !run("SUSPEND_WAY, STATE_FIRST", RAN_SUSPENDED) { good = false }
+    configure(SUSPEND_WAY, F_ON_BEFORE)
+    if !run("SUSPEND_WAY, ON_BEFORE (R5's text)", RAN_SUSPENDED) { good = false }
+    if good {
+        say("open cases: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("open cases: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
