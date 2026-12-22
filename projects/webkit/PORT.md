@@ -850,7 +850,13 @@ port takes:
   (lists/webcore-mlx-skipped.txt) after a display of its own whose
   context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
   surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
-  nothing. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  nothing. A filter's result is kept (`MlxFilterResults`: 48 MiB and 64
+  results at most, let go when the page is hidden) and taken again while
+  the filter with its scale, the sizes and every pixel of its source are
+  the same, whatever else the frame's damage touches: a spinner in a
+  dialog that blurs the whole page (1060x760) filters for 2 ms a frame
+  instead of 280. What is under the backdrop is still painted, and the
+  result composited, each frame. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
   and filters.html (blend.html is known to fail on the GPU's compositor:
   TextureMapper, WebKitGTK's too, does not blend a layer with what is
   under it).

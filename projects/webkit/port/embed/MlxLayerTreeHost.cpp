@@ -857,6 +857,7 @@ void MlxLayerTreeHost::invalidate()
         m_rootLayer->invalidateTarget();
         for (auto& layer : std::exchange(m_committedLayers, { }))
             layer->invalidateTarget();
+        mlxForgetFilterResults();
         m_gpu = nullptr;
     };
     if (m_compositorQueue)
@@ -1049,12 +1050,14 @@ void MlxLayerTreeHost::setVisible(bool visible)
     if (m_visible.exchange(visible) == visible)
         return;
     if (!visible) {
-        // (No frame is made until it is shown again: the target let go,
-        // between two frames.)
+        // (No frame is made until it is shown again: the target and the
+        // filters' results let go, between two frames.)
         if (m_compositorQueue) {
             m_compositorQueue->dispatch([this, alive = m_alive] {
-                if (alive->load())
-                    m_target = { };
+                if (!alive->load())
+                    return;
+                m_target = { };
+                mlxForgetFilterResults();
             });
         }
         return;
@@ -1542,6 +1545,7 @@ private:
 
 bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
 {
+    mlxBeginFilterFrame();
     MlxCompositingCanvas canvas(frameCanvas, willPaint);
     auto& root = m_rootLayer->ensureSkiaTarget();
     root.setTransform({ });

@@ -407,4 +407,9 @@ private:
     Vector<FrameRecord> m_records WTF_GUARDED_BY_LOCK(m_recordsLock);
 };
 
+// The CPU's compositor's filter results, kept by the thread that composes
+// (SkiaCompositingLayerMlx.cpp): a frame begins; all let go.
+void mlxBeginFilterFrame();
+void mlxForgetFilterResults();
+
 } // namespace WebCore
