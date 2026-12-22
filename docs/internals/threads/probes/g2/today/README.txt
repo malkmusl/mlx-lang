@@ -51,8 +51,7 @@ generic_double_move.mlx           exits 2   (rerun) a second @move of a by-value
                                             in a generic function: one value dropped twice.
 generic_use_after_move.mlx        exits 99  a generic function reads its parameter after
                                             moving it into a callee that dropped it: 99 is
-                                            what the deinit wrote (a read of a dropped value);
-                                            the generic body's own end drops it again.
+                                            what the deinit wrote (a read of a dropped value).
 generic_use_after_move_plain.mlx  refused   the same, not generic: MLX-E6001 (rc 7).
 generic_method_double_move.mlx    exits 2   a method with a `comptime T` parameter on a type
                                             that is not generic: the same double drop.
