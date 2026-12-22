@@ -246,7 +246,9 @@ sema/unsafe_boundary.mlx `report` refuses only `ptrCast` and
 uses of `@enumFromInt` outside tests/, nearly all outside unsafe.
 
 Change: for an exhaustive enum, refuse a compile-time operand that names
-no member with MLX-E4002 (as `@intCast` does), and for a run-time one
+no member with MLX-E4006 (InvalidEnumValue in codes.xml; a `Code`
+entry `invalid_enum_value = 4006`), as `@intCast` refuses its own with
+MLX-E4002, and for a run-time one
 emit a membership check under `runtimeSafety` (a range compare when the
 member values are contiguous, else a compare with each) that traps.
 Leave nonexhaustive enums unchecked.
