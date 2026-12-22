@@ -552,7 +552,9 @@ references to a derived class convert to its base), virtual functions
 (`_ZTV...`, weak) whose pointer is the object's first word. A returned
 local is moved out, not copied; a class returned by value comes back
 through the caller's buffer; a global object is constructed when the
-program starts (`__mlxcc_init_unit`). Templates (`template.mlx`): class
+program starts (`__mlxcc_init_unit`), an inline variable or a static
+member several units define once, by the first of them (its guard
+`_ZGV...` is one of the program's too). Templates (`template.mlx`): class
 templates with type and integer parameters (`vector<int>`,
 `Box<double, 2>`, nested `List<List<int> >`, the `>>` closing two),
 their members defined inside or outside the class, function templates

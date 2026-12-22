@@ -197,6 +197,19 @@ cmp -s "$tests/lambdaodr/expected" "$work/lambdaodr.out" || fail "lambdaodr prin
 "$cc" -x c++ -o "$work/constexprmemberunits" "$work/constexprmemberunits_a.o" "$work/constexprmemberunits_b.o" 2>> "$work/constexprmemberunits.err" || fail "linking constexprmemberunits: $(head -3 "$work/constexprmemberunits.err")"
 "$work/constexprmemberunits" > "$work/constexprmemberunits.out" || fail "constexprmemberunits exits with $?"
 cmp -s "$tests/constexprmemberunits/expected" "$work/constexprmemberunits.out" || fail "constexprmemberunits prints otherwise (expected < > got): $(diff "$tests/constexprmemberunits/expected" "$work/constexprmemberunits.out" | head -6)"
+# An inline variable, a static inline member and a template's static
+# member included by two files: one object, constructed once by whichever
+# file's start comes to it first (inlineunits), as two objects and as two
+# files of one run.
+"$cc" -c -o "$work/inlineunits_a.o" "$tests/inlineunits/a.cpp" 2> "$work/inlineunits.err" || fail "-c of inlineunits/a.cpp: $(head -3 "$work/inlineunits.err")"
+"$cc" -c -o "$work/inlineunits_b.o" "$tests/inlineunits/b.cpp" 2>> "$work/inlineunits.err" || fail "-c of inlineunits/b.cpp: $(head -3 "$work/inlineunits.err")"
+"$cc" -x c++ -o "$work/inlineunits" "$work/inlineunits_a.o" "$work/inlineunits_b.o" 2>> "$work/inlineunits.err" || fail "linking inlineunits: $(head -3 "$work/inlineunits.err")"
+"$work/inlineunits" > "$work/inlineunits.out" || fail "inlineunits exits with $?"
+cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunits prints otherwise (expected < > got): $(diff "$tests/inlineunits/expected" "$work/inlineunits.out" | head -6)"
+"$cc" -o "$work/inlineunits" "$tests/inlineunits/a.cpp" "$tests/inlineunits/b.cpp" 2> "$work/inlineunits.err" || fail "inlineunits in one run: $(head -3 "$work/inlineunits.err")"
+"$work/inlineunits" > "$work/inlineunits.out" || fail "inlineunits of one run exits with $?"
+cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunits of one run prints otherwise (expected < > got): $(diff "$tests/inlineunits/expected" "$work/inlineunits.out" | head -6)"
+echo "ok   an inline variable of two files is constructed once"
 symbols=$(nm "$work/lambdaodr_b.o" | awk '{ print $NF }' | sort | tr '\n' ' ')
 for name in _ZZ7countervENKUlvE_clEv _ZZZ7countervENKUlvE_clEvE1n _ZZZZ13nestedCountervENKUlvE_clEvENKUlvE_clEvE1s _ZZZ14mutableCountervENUlvE_clEvE1n _ZNK6Widget4makeMUlvE_clEv _ZNK12sharedLambdaMUlvE_clEv _ZZZ21counterThroughPointervENKUlvE_clEvE1n; do
     [[ " $symbols" == *" $name "* ]] || fail "lambdaodr_b.o lacks $name"
