@@ -42,6 +42,7 @@ const initializer = @import("./initializer.mlx")
 const mangle = @import("./mangle.mlx")
 const program = @import("./program.mlx")
 const standard = @import("./standard.mlx")
+const wordTable = @import("./table.mlx")
 const stmt = @import("./stmt.mlx")
 const lexer = @import("./lexer.mlx")
 const eval = @import("./eval.mlx")
@@ -108,6 +109,10 @@ pub const Class = struct {
     // The virtual functions by slot (cells), their number, the vtable.
     virtuals: usize
     virtualCount: i64
+    // The pure virtual function the class leaves (pureLeft; 0: none),
+    // once looked for.
+    pureLeft: usize
+    pureKnown: bool
     hasVirtual: bool
     vtable: usize
     // Whether the vtable pointer is the class's own first member (no
@@ -372,11 +377,12 @@ fn number(value: i64, ty: usize, token: usize) -> usize {
 }
 
 // Whether value-initializing the class `ty` (`T()`, `T x{}`) zeroes it
-// first: its default constructor is not user-provided.
+// first: its default constructor is not user-provided (a polymorphic
+// class's sets its vtable pointers in the zeroes).
 pub fn zeroedByValueInit(ty: usize) -> bool {
     const completed = completeIfNeeded(ty)
     const c = info(ty)
-    if c == 0 || isDynamic(c) { return false }
+    if c == 0 { return false }
     var f = at(c).*.constructors
     while f != 0 {
         if parameterCount(f) == 0 { return false }
@@ -1010,17 +1016,7 @@ pub fn cannotOverride(method: usize, object: usize) -> bool {
 fn noObjectOfAbstract(ty: usize, token: usize) -> void {
     var name = mangle.spelling(ty)
     if name.length == 0 { name = base.nameOf(types.at(ty).*.name) }
-    var pure: []const u8 = ""
-    const c = info(ty)
-    var s = at(c).*.virtuals
-    while s != 0 {
-        const o = state.cellNode(s)
-        if ast.obj(o).*.isPure {
-            pure = base.nameOf(ast.obj(o).*.name)
-            break
-        }
-        s = state.cellNext(s)
-    }
+    const pure = base.nameOf(ast.obj(pureLeft(info(ty))).*.name)
     const mark = base.buildMark()
     base.append("cannot make an object of the abstract class '")
     base.append(name)
@@ -1032,13 +1028,46 @@ fn noObjectOfAbstract(ty: usize, token: usize) -> void {
 
 pub fn isAbstract(ty: usize) -> bool {
     const c = info(ty)
-    if c == 0 { return false }
-    var s = at(c).*.virtuals
+    return c != 0 && pureLeft(c) != 0
+}
+
+// A pure virtual function of the class `c` or of one of its bases (any,
+// a virtual one that another base overrides) that no class overrides for
+// it; 0 for none.
+fn pureLeft(c: usize) -> usize {
+    if !isDynamic(c) { return 0 }
+    if !at(c).*.complete { return pureAmong(at(c).*.virtuals) }
+    if at(c).*.pureKnown { return at(c).*.pureLeft }
+    at(c).*.pureKnown = true
+    const walk = walkSubobjects(c, 0, c)
+    var w = walk
+    while w != 0 {
+        const k = recordClass(base.getWord(w))
+        var m = at(k).*.methods
+        while m != 0 {
+            const o = state.cellNode(m)
+            // (A derived class has a destructor always.)
+            if ast.obj(o).*.isPure && (k == c || !ast.obj(o).*.isDestructor) {
+                const chosen = finalOverrider(walk, o, k, recordOffset(base.getWord(w)), c)
+                if chosen != 0 && ast.obj(chosen).*.isPure {
+                    at(c).*.pureLeft = chosen
+                    return chosen
+                }
+            }
+            m = state.cellNext(m)
+        }
+        w = base.getWord(w + 8)
+    }
+    return 0
+}
+
+fn pureAmong(list: usize) -> usize {
+    var s = list
     while s != 0 {
-        if ast.obj(state.cellNode(s)).*.isPure { return true }
+        if ast.obj(state.cellNode(s)).*.isPure { return state.cellNode(s) }
         s = state.cellNext(s)
     }
-    return false
+    return 0
 }
 
 // Copied by its bytes, and unmade by nothing: no constructor,
@@ -1976,6 +2005,10 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
     const vtt = pendingVtt
     pendingVtt = 0
     completeIfNeeded(ty)
+    if count == 1 && state.aggregate() != 0 {
+        typing.addType(base.getWord(args))
+        if isClassType(ty) && sameClass(types.unqualified(ast.typeOf(base.getWord(args))), types.unqualified(ty)) { takeBound(base.getWord(args), state.aggregate()) }
+    }
     if ast.kindOf(address) == ast.ADDR && ast.kindOf(ast.node(address).*.lhs) == ast.MEMBER && types.member(ast.node(ast.node(address).*.lhs).*.member).*.bitWidth > 0 && count <= 1 {
         // A bit-field (`m_isFinalized(false)`, `Tri m : 2 { ... }`, a
         // member copied): stored into its bits, not its unit.
@@ -1984,23 +2017,17 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         const value = if count == 0 { number(0, types.intOf(), token) } else { typed(base.getWord(args)) }
         return typed(ast.binary(ast.ASSIGN, field, typing.cast(value, ast.typeOf(field)), token))
     }
-    if count == 1 && address != 0 {
-        // `m(f())`, f returning a T in memory: the call writes its result
-        // at the object itself (C++17: no move; RelayoutScopeForScrollbar
-        // Change's `std::optional<ScrollbarUpdateScope>` member, whose move
-        // would copy a CheckedRef of a class not defined there). Its own
-        // temporary is then not made (nor destroyed).
-        const call = base.getWord(args)
-        typing.addType(call)
-        if ast.kindOf(call) == ast.FUNCALL && ast.node(call).*.returnBuffer != 0 && ast.node(call).*.rhs == 0 && types.inMemory(ast.typeOf(call)) && isClassType(ty) && sameClass(types.unqualified(ast.typeOf(call)), types.unqualified(ty)) && types.size(ast.typeOf(call)) == types.size(ty) {
-            ast.obj(ast.node(call).*.returnBuffer).*.noDestroy = true
-            ast.node(call).*.rhs = address
-            return call
-        }
+    if count == 1 && address != 0 && vtt == 0 && placeable(base.getWord(args), ty) {
+        // `T x = T(args)`, `m(f())`, `new T(c ? T(1) : f())`: what makes the
+        // prvalue makes the object itself (C++17: no copy, no move; Relayout
+        // ScopeForScrollbarChange's `std::optional<ScrollbarUpdateScope>`
+        // member, whose move would copy a CheckedRef of a class not defined
+        // there).
+        return madeAt(address, base.getWord(args), token)
     }
     if count == 1 {
-        // `T x = T(args)`, `Req r { Id(7) }`: the temporary's
-        // construction made at the object itself (C++17: no copy).
+        // (A base with virtual bases, `D() : B(args...)` written `B(B(...))`:
+        // made again from the temporary's arguments, with its VTT.)
         const given = base.getWord(args)
         var holder = given
         if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
@@ -2053,13 +2080,17 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             if !types.compatible(ast.typeOf(source), ty) { tokens.errorAt(token, "an array cannot be constructed from arguments") }
             const loop = countedLoop(number(types.at(ty).*.arrayLength, types.longOf(), token), token)
             const from = deref(elementAddress(addressOf(source, token), element, variable(loop.1, token), token), token)
-            ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, construct(elementAddress(address, element, variable(loop.1, token), token), element, argumentList(from, 0), 1, token), token)
+            const outer = state.takeTemporaries()
+            const made = construct(elementAddress(address, element, variable(loop.1, token), token), element, argumentList(from, 0), 1, token)
+            ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, ended(made, outer, token), token)
             return statementExpression(loop.0, token)
         }
         if count != 0 { tokens.errorAt(token, "an array cannot be constructed from arguments") }
         if !needsConstruction(element) { return nothing(token) }
         const loop = countedLoop(number(types.at(ty).*.arrayLength, types.longOf(), token), token)
-        const made = construct(elementAddress(address, element, variable(loop.1, token), token), element, 0, 0, token)
+        // (What a default argument makes ends with each element.)
+        const outer = state.takeTemporaries()
+        const made = ended(construct(elementAddress(address, element, variable(loop.1, token), token), element, 0, 0, token), outer, token)
         // (Elements whose default constructor does nothing: no loop.)
         if isNothing(made) { return nothing(token) }
         ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, made, token)
@@ -2164,7 +2195,12 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // this one (`string_view v = str;`): converted, then copied.
             if !memberwise {
                 const converted = classConversion(value, ty)
-                if converted != 0 { return copyConstruct(address, ty, converted, token, vtt) }
+                if converted != 0 {
+                    // (What the operator returns is the object, or an object
+                    // it refers to, copied.)
+                    pendingVtt = vtt
+                    return construct(address, ty, argumentList(converted, 0), 1, token)
+                }
             }
         }
         if !memberwise && inheritsFor(c, ty, args, count) { return inheritedConstruct(address, ty, args, count, token, vtt) }
@@ -2198,7 +2234,12 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // copied, not the first member made of it.)
             if isClassType(vt) && info(vt) != info(ty) {
                 const converted = classConversion(value, ty)
-                if converted != 0 { return copyConstruct(address, ty, converted, token, vtt) }
+                if converted != 0 {
+                    // (What the operator returns is the object, or an object
+                    // it refers to, copied.)
+                    pendingVtt = vtt
+                    return construct(address, ty, argumentList(converted, 0), 1, token)
+                }
             }
             if convertible(ast.typeOf(value), ty) { return copyConstruct(address, ty, convertValue(value, ty), token, vtt) }
         }
@@ -2216,18 +2257,25 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         if types.isReference(ty) {
             // A reference member given `{ }` (`.symbolTable = { }` of
             // CSSCalc::EvaluationOptions): bound to a temporary of the
-            // referenced type, which lives as long as the block does,
-            // like one bound to a reference variable.
+            // referenced type.
             if !standard.cpp { tokens.errorAt(token, "a reference member needs an initializer") }
             const made = temporaryObject(types.unqualified(types.baseOf(ty)), 0, 0, token)
-            extendTemporary(made)
-            return typed(ast.binary(ast.ASSIGN, target, made, token))
+            return boundMember(target, made, token)
         }
         return typed(ast.binary(ast.ASSIGN, target, number(0, types.intOf(), token), token))
     }
+    if count == 1 && types.isReference(ty) { return boundMember(target, base.getWord(args), token) }
     if count == 1 { return typed(ast.binary(ast.ASSIGN, target, base.getWord(args), token)) }
     tokens.errorAt(token, "too many initializers")
     return 0
+}
+
+// The reference member `target` bound to `value`; a temporary it is
+// bound to lives as long as the object whose braces are read.
+fn boundMember(target: usize, value: usize, token: usize) -> usize {
+    const n = typed(ast.binary(ast.ASSIGN, target, value, token))
+    if state.aggregate() != 0 { noteBound(ast.node(n).*.rhs, true, state.aggregate()) }
+    return n
 }
 
 // Whether the class is an aggregate: no constructors, no virtual
@@ -2349,14 +2397,15 @@ fn defaultConstruct(address: usize, ty: usize, token: usize, vtt: usize) -> usiz
         if withVBases && (types.member(m).*.isBase || m == at(c).*.vptrMember) {
             // (Made above.)
         } else if types.member(m).*.isBase {
-            n = sequence(n, construct(where, mt, 0, 0, token), token)
+            n = sequence(n, givenConstruct(where, mt, 0, token), token)
             if at(c).*.hasVirtual { n = sequence(n, setVptr(address, c, token), token) }
         } else if types.member(m).*.init != 0 {
-            n = sequence(n, initializeMember(where, m, token), token)
+            const outer = state.takeTemporaries()
+            n = sequence(n, ended(initializeMember(where, m, token), outer, token), token)
         } else if needsConstruction(mt) && types.kind(ty) != types.UNION {
             // (A union's members are not made by its default
             // constructor: none or the one with an initializer.)
-            n = sequence(n, construct(where, mt, 0, 0, token), token)
+            n = sequence(n, givenConstruct(where, mt, 0, token), token)
         }
         m = types.member(m).*.next
     }
@@ -2407,13 +2456,14 @@ fn inheritedConstruct(address: usize, ty: usize, args: usize, count: usize, toke
             if sameClass(mt, at(c).*.inheritedFrom) {
                 n = sequence(n, construct(where, mt, args, count, token), token)
             } else {
-                n = sequence(n, construct(where, mt, 0, 0, token), token)
+                n = sequence(n, givenConstruct(where, mt, 0, token), token)
             }
             if at(c).*.hasVirtual { n = sequence(n, setVptr(address, c, token), token) }
         } else if types.member(m).*.init != 0 {
-            n = sequence(n, initializeMember(where, m, token), token)
+            const outer = state.takeTemporaries()
+            n = sequence(n, ended(initializeMember(where, m, token), outer, token), token)
         } else if needsConstruction(mt) {
-            n = sequence(n, construct(where, mt, 0, 0, token), token)
+            n = sequence(n, givenConstruct(where, mt, 0, token), token)
         }
         m = types.member(m).*.next
     }
@@ -2572,8 +2622,6 @@ pub fn destroy(address: usize, ty: usize, direct: bool, token: usize) -> usize {
     return n
 }
 
-// A temporary object of type `ty` made from `args`: destroyed at the end
-// of the expression unless moved on.
 // Whether `new (arg) T` takes the class's operator new: the one
 // argument is no pointer (`new (parserArena) Node`), not the address to
 // make the object at.
@@ -2588,15 +2636,138 @@ fn classNewAhead(args: usize) -> bool {
     return types.kind(at_) != types.PTR && types.kind(at_) != types.ARRAY && !types.isNullptr(at_)
 }
 
-pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> usize {
+// ---------------------------------------------------------------------------
+// Prvalues. An expression that makes an object of a class (`T(args)`,
+// `T{...}`, a call's result, `c ? T(1) : f()`, a lambda) makes it in a
+// temporary of its own; the object initialized from it is that one (C++17,
+// [dcl.init.general]/16.6.1), so its place is chosen again then: madeAt.
+
+// A temporary a prvalue of the class `ty` is made in: the nodes naming it
+// are kept until its place is settled.
+pub fn prvalueTemporary(ty: usize, token: usize) -> usize {
     const tmp = newTemp(ty, token)
     ast.obj(tmp).*.isMadeTemporary = true
+    ast.noteName(tmp, 0)
+    return tmp
+}
+
+// Whether `n` is a prvalue of a class: neither an object (what a reference
+// refers to included) nor an xvalue.
+pub fn isPrvalue(n: usize) -> bool {
+    typing.addType(n)
+    return isClassType(ast.typeOf(n)) && !ast.node(n).*.xvalue && expr.isRvalueArgument(n)
+}
+
+// The operand that makes the prvalue `n`: past the commas and the casts
+// to its own class around it.
+fn prvalueOf(n: usize) -> usize {
+    var x = n
+    while !ast.node(x).*.xvalue {
+        if ast.kindOf(x) == ast.COMMA {
+            x = ast.node(x).*.rhs
+        } else if ast.kindOf(x) == ast.CAST && isClassType(ast.typeOf(x)) {
+            x = ast.node(x).*.lhs
+        } else {
+            return x
+        }
+    }
+    return x
+}
+
+// Whether `value` is a prvalue of the class `ty` that can be made at any
+// place: a temporary of this expression's whose place is still open, a
+// call returning in memory, or one of the two by a condition.
+fn placeable(value: usize, ty: usize) -> bool {
+    if !isClassType(ty) { return false }
+    typing.addType(value)
+    const x = prvalueOf(value)
+    typing.addType(x)
+    const node = ast.node(x)
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), types.unqualified(ty)) || types.size(ast.typeOf(x)) != types.size(ty) { return false }
+    if node.*.kind == ast.VAR { return ast.obj(node.*.variable).*.namedBy != 0 }
+    if node.*.kind == ast.FUNCALL { return node.*.returnBuffer != 0 && node.*.rhs == 0 && types.inMemory(ast.typeOf(x)) }
+    if node.*.kind == ast.COND { return placeable(node.*.then, ty) && placeable(node.*.els, ty) }
+    return false
+}
+
+// The prvalue `value` (placeable) made at `address`: the expression that
+// does it. Its own temporary is then not made, nor destroyed.
+fn madeAt(address: usize, value: usize, token: usize) -> usize {
+    const node = ast.node(value)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        const made = madeAt(address, node.*.rhs, token)
+        if isNothing(made) { return node.*.lhs }
+        return sequence(node.*.lhs, made, token)
+    }
+    if k == ast.CAST { return madeAt(address, node.*.lhs, token) }
+    if k == ast.FUNCALL {
+        ast.obj(node.*.returnBuffer).*.noDestroy = true
+        node.*.rhs = address
+        return value
+    }
+    if k == ast.COND {
+        const n = ast.make(ast.COND, token)
+        ast.node(n).*.cond = node.*.cond
+        ast.node(n).*.then = typing.cast(madeAt(address, node.*.then, token), types.voidOf())
+        ast.node(n).*.els = typing.cast(madeAt(address, node.*.els, token), types.voidOf())
+        return typed(n)
+    }
+    const tmp = node.*.variable
+    state.removeTemporary(tmp)
+    ast.obj(tmp).*.noDestroy = true
+    placedAt(tmp, address)
+    return nothing(token)
+}
+
+// The nodes naming the temporary `tmp` changed to name the object at
+// `address`.
+fn placedAt(tmp: usize, address: usize) -> void {
+    var c = ast.obj(tmp).*.namedBy
+    ast.obj(tmp).*.namedBy = 0
+    var object: usize = 0
+    if ast.kindOf(address) == ast.ADDR {
+        const k = ast.kindOf(ast.node(address).*.lhs)
+        if k == ast.VAR || k == ast.DEREF || k == ast.MEMBER { object = ast.node(address).*.lhs }
+    }
+    while base.getWord(c) != 0 {
+        const node = ast.node(base.getWord(c))
+        node.*.variable = 0
+        if object == 0 {
+            node.*.kind = ast.DEREF
+            node.*.lhs = address
+        } else {
+            node.*.kind = ast.kindOf(object)
+            node.*.lhs = ast.node(object).*.lhs
+            node.*.member = ast.node(object).*.member
+            node.*.variable = ast.node(object).*.variable
+            if node.*.kind == ast.VAR && ast.obj(node.*.variable).*.namedBy != 0 { ast.noteName(node.*.variable, base.getWord(c)) }
+        }
+        c = base.getWord(c + 8)
+    }
+}
+
+// A temporary object of type `ty` made from `args`: destroyed at the end
+// of the expression unless moved on.
+pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> usize {
+    const tmp = prvalueTemporary(ty, token)
     const before = state.currentTemporaries()
+    const outer = state.aggregate()
+    state.setAggregate(0)
+    // (`T(T(args))`: the inner one's arguments.)
+    const again = count == 1 && placeable(base.getWord(args), ty)
+    const inner = if again { prvalueOf(base.getWord(args)) } else { 0 }
     const init = construct(addressOf(variable(tmp, token), token), ty, args, count, token)
-    const made = base.alloc(24)
-    base.putWord(made, args)
-    base.putWord(made + 8, count)
-    base.putWord(made + 16, state.temporariesSince(before))
+    state.setAggregate(outer)
+    var made: usize = 0
+    if again {
+        if ast.kindOf(inner) == ast.VAR { made = ast.obj(ast.node(inner).*.variable).*.madeFrom }
+    } else {
+        made = base.alloc(24)
+        base.putWord(made, args)
+        base.putWord(made + 8, count)
+        base.putWord(made + 16, state.temporariesSince(before))
+    }
     if hasDestructor(ty) { state.addTemporary(tmp) }
     ast.obj(tmp).*.madeFrom = made
     const result = variable(tmp, token)
@@ -2611,11 +2782,13 @@ pub fn temporaryObject(ty: usize, args: usize, count: usize, token: usize) -> us
 pub fn bracedTemporary(ty: usize, token: usize) -> usize {
     // (A class template's instance named only so far: made now.)
     const completed = completeIfNeeded(ty)
-    const tmp = newTemp(ty, token)
-    ast.obj(tmp).*.isMadeTemporary = true
+    const tmp = prvalueTemporary(ty, token)
     const address = addressOf(variable(tmp, token), token)
     const before = state.currentTemporaries()
+    const outer = state.aggregate()
+    state.setAggregate(tmp)
     const init = braceInitializer(address, ty, token)
+    state.setAggregate(outer)
     const madeTemporaries = state.temporariesSince(before)
     if hasDestructor(ty) { state.addTemporary(tmp) }
     // (Made by a constructor of the braces' arguments: an object of the
@@ -3092,8 +3265,7 @@ pub fn functionalCast(ty: usize, args: usize, count: usize, token: usize) -> usi
         // `T()` of a class whose default constructor is not its own
         // (defaulted, implicit): zeroed, then made.
         const completed = completeIfNeeded(ty)
-        const tmp = newTemp(ty, token)
-        ast.obj(tmp).*.isMadeTemporary = true
+        const tmp = prvalueTemporary(ty, token)
         const address = addressOf(variable(tmp, token), token)
         const init = sequence(zeroAt(address, types.size(ty), token), construct(addressOf(variable(tmp, token), token), ty, 0, 0, token), token)
         if hasDestructor(ty) { state.addTemporary(tmp) }
@@ -3130,7 +3302,7 @@ fn markMoved(value: usize) -> bool {
     // (`(a, b)`: b's value; `(check(), visit_value(...))` of a call's
     // result too, WTF::visit's.)
     if k == ast.COMMA { return markMoved(ast.node(value).*.rhs) }
-    if k == ast.VAR && state.isPendingTemporary(ast.node(value).*.variable) {
+    if k == ast.VAR && (ast.obj(ast.node(value).*.variable).*.isMadeTemporary || state.isPendingTemporary(ast.node(value).*.variable)) {
         ast.obj(ast.node(value).*.variable).*.noDestroy = true
         return true
     }
@@ -3153,6 +3325,37 @@ pub fn passesIndirectly(ty: usize) -> bool {
     return indirect
 }
 
+// Whether `value` is a temporary object, or a call's result in one.
+fn isTemporaryValue(value: usize) -> bool {
+    var x = value
+    while ast.kindOf(x) == ast.COMMA && !ast.node(x).*.xvalue { x = ast.node(x).*.rhs }
+    const node = ast.node(x)
+    if node.*.xvalue { return false }
+    if node.*.kind == ast.FUNCALL { return node.*.returnBuffer != 0 }
+    return node.*.kind == ast.VAR && isTemporaryObject(node.*.variable)
+}
+
+// (Or a parameter handed on: relayedParameter.)
+fn isTemporaryObject(o: usize) -> bool {
+    return ast.obj(o).*.isLocal && (ast.obj(o).*.name == 0 || ast.obj(o).*.isMadeTemporary)
+}
+
+// `__mlxcc_relay(p)` in a function that only calls another one with its
+// parameters (a lambda's invoker, lambda.forwardingBody): p, an object the
+// caller made and passed by its address, itself the called function's
+// parameter, which destroys it: neither moved nor destroyed here.
+pub fn relayedParameter(token: usize) -> usize {
+    cursor.expect(names.P_LPAREN)
+    const name = cursor.expectIdent()
+    cursor.expect(names.P_RPAREN)
+    const binding = scope.find(tokens.name(name))
+    if binding == 0 || scope.at(binding).*.kind != scope.VARIABLE { tokens.errorAt(name, "not a parameter") }
+    const o = scope.at(binding).*.obj
+    ast.obj(o).*.isMadeTemporary = true
+    state.dropCleanup(o)
+    return variable(o, token)
+}
+
 // The argument (already consumed) for a parameter of class `ty` passed
 // by its address: the address of the object made for the call, which
 // the callee destroys (a temporary, a call's result, else a copy).
@@ -3165,9 +3368,9 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
         const buffer = ast.node(value).*.returnBuffer
         ast.obj(buffer).*.noDestroy = true
         n = ast.binary(ast.COMMA, value, addressOf(variable(buffer, token), token), token)
-    } else if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.VAR && ast.obj(ast.node(ast.node(value).*.rhs).*.variable).*.name == 0 {
-        n = ast.binary(ast.COMMA, ast.node(value).*.lhs, addressOf(ast.node(value).*.rhs, token), token)
-    } else if k == ast.VAR && ast.obj(ast.node(value).*.variable).*.name == 0 && ast.obj(ast.node(value).*.variable).*.isLocal {
+    } else if k == ast.COMMA && !ast.node(value).*.xvalue && isTemporaryValue(ast.node(value).*.rhs) {
+        n = ast.binary(ast.COMMA, ast.node(value).*.lhs, indirectArgument(ast.node(value).*.rhs, ty, token), token)
+    } else if k == ast.VAR && !ast.node(value).*.xvalue && isTemporaryObject(ast.node(value).*.variable) {
         n = addressOf(value, token)
     } else if k == ast.COND && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.then)), ty) && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.els)), ty) {
         // `c ? a : b`: the address of the branch's object.
@@ -3177,7 +3380,10 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
         ast.node(n).*.els = indirectArgument(ast.node(value).*.els, ty, token)
     } else {
         const tmp = newTemp(ty, token)
+        const outer = state.aggregate()
+        state.setAggregate(0)
         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
+        state.setAggregate(outer)
         n = ast.binary(ast.COMMA, init, addressOf(variable(tmp, token), token), token)
     }
     ast.node(n).*.ty = pointer
@@ -3206,7 +3412,10 @@ pub fn consumed(value: usize) -> usize {
     if needsSpecialCopy(ty) && isObject {
         const token = ast.tokenOf(value)
         const tmp = newTemp(ty, token)
+        const outer = state.aggregate()
+        state.setAggregate(0)
         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
+        state.setAggregate(outer)
         const n = ast.binary(ast.COMMA, init, variable(tmp, token), token)
         ast.node(n).*.ty = ty
         return n
@@ -3223,9 +3432,158 @@ pub fn noteCall(n: usize) -> void {
 
 // The destruction of the temporaries made so far (the ones not moved
 // on), as a statement; 0 when there is none.
-pub fn flushStatement(token: usize) -> usize {
-    const e = destroyTemporaries(token)
+fn flushStatement(value: usize, token: usize) -> usize {
+    const e = destroyTemporaries(value, token)
     return statementOf(e, token)
+}
+
+// ---------------------------------------------------------------------------
+// The order the temporaries of a full expression are made in: they end in
+// the reverse one ([class.temporary]/4). They were listed as they were
+// read; the back ends evaluate the operands of a call from the last to the
+// first, an assignment's right side first (Node.order, ir.mlx, gen.mlx).
+// The expression is walked as they do.
+
+// The temporaries looked for (words: the object, and whether it is found,
+// 0 not yet, 1 being made, 2 yes) and how many; those found in order.
+var sought: usize = 0
+var soughtCount: usize = 0
+var foundInOrder: usize = 0
+var foundCount: usize = 0
+
+fn soughtIndex(o: usize) -> usize {
+    var index: usize = 0
+    while index < soughtCount && base.getWord(sought + index * 16) != o { index += 1 }
+    return index
+}
+
+// The temporaries on the list ordered as the expression `e` makes them,
+// the last one first; one not found in it (made by a statement within)
+// stays before those read after it.
+fn orderTemporaries(e: usize) -> void {
+    var count: usize = 0
+    var c = state.currentTemporaries()
+    while c != 0 {
+        if !ast.obj(state.cellNode(c)).*.noDestroy { count += 1 }
+        c = state.cellNext(c)
+    }
+    if e == 0 || count < 2 { return }
+    typing.addType(e)
+    const mark = base.scratchMark()
+    sought = base.scratchWords(count * 2)
+    foundInOrder = base.scratchWords(count)
+    soughtCount = count
+    foundCount = 0
+    // (As they were read, the first one first.)
+    var index = count
+    c = state.currentTemporaries()
+    while c != 0 {
+        if !ast.obj(state.cellNode(c)).*.noDestroy {
+            index -= 1
+            base.putWord(sought + index * 16, state.cellNode(c))
+            base.putWord(sought + index * 16 + 8, 0)
+        }
+        c = state.cellNext(c)
+    }
+    findMade(e)
+    state.setTemporaries(0)
+    index = 0
+    while index < count {
+        if base.getWord(sought + index * 16 + 8) != 2 { state.addTemporary(base.getWord(sought + index * 16)) }
+        index += 1
+    }
+    index = 0
+    while index < foundCount {
+        state.addTemporary(base.getWord(foundInOrder + index * 8))
+        index += 1
+    }
+    soughtCount = 0
+    base.releaseScratch(mark)
+}
+
+fn noteMade(o: usize) -> void {
+    if o == 0 || ast.obj(o).*.name != 0 || !ast.obj(o).*.isLocal { return }
+    const index = soughtIndex(o)
+    if index == soughtCount || base.getWord(sought + index * 16 + 8) != 0 { return }
+    base.putWord(sought + index * 16 + 8, 2)
+    base.putWord(foundInOrder + foundCount * 8, o)
+    foundCount += 1
+}
+
+// The temporaries the expression or statement `n` makes, noted in order.
+fn findMade(n: usize) -> void {
+    if n == 0 || foundCount == soughtCount { return }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.VAR {
+        noteMade(node.*.variable)
+    } else if k == ast.COMMA {
+        // (`(made at tmp, tmp)`: tmp is made when its constructor returns,
+        // not where its address is given to it.)
+        var index = soughtCount
+        if ast.kindOf(node.*.rhs) == ast.VAR { index = soughtIndex(ast.node(node.*.rhs).*.variable) }
+        const making = index < soughtCount && base.getWord(sought + index * 16 + 8) == 0
+        if making { base.putWord(sought + index * 16 + 8, 1) }
+        findMade(node.*.lhs)
+        if making { base.putWord(sought + index * 16 + 8, 0) }
+        findMade(node.*.rhs)
+    } else if k == ast.FUNCALL {
+        findMadeByCall(n)
+    } else if k == ast.ASSIGN || (k <= ast.LE && k != ast.SHL && k != ast.SHR && !(k == ast.ADD && types.kind(ast.typeOf(node.*.lhs)) == types.PTR)) {
+        findMade(node.*.rhs)
+        findMade(node.*.lhs)
+    } else if k == ast.COND || k == ast.IF {
+        findMade(node.*.cond)
+        findMade(node.*.then)
+        findMade(node.*.els)
+    } else if k == ast.STMT_EXPR || k == ast.BLOCK {
+        var s = node.*.body
+        while s != 0 {
+            findMade(s)
+            s = ast.node(s).*.next
+        }
+    } else if k != ast.NUM && k != ast.RETURN {
+        findMade(node.*.lhs)
+        findMade(node.*.rhs)
+    }
+}
+
+// A call's: its operands' in the order it evaluates them (kept to when
+// several make some), then its result.
+fn findMadeByCall(n: usize) -> void {
+    const node = ast.node(n)
+    const mark = base.scratchMark()
+    var count: usize = 0
+    var argument = node.*.args
+    while argument != 0 {
+        count += 1
+        argument = ast.node(argument).*.next
+    }
+    const list = base.scratchWords(count + 1)
+    count = 0
+    argument = node.*.args
+    while argument != 0 {
+        base.putWord(list + count * 8, argument)
+        count += 1
+        argument = ast.node(argument).*.next
+    }
+    var makers: u32 = 0
+    var before = foundCount
+    if node.*.order & ast.ORDER_CALLEE != 0 {
+        findMade(node.*.lhs)
+        if foundCount != before { makers += 1 }
+    }
+    var step: usize = 0
+    while step < count {
+        before = foundCount
+        findMade(base.getWord(list + ast.argumentAt(node.*.order, count, step) * 8))
+        if foundCount != before { makers += 1 }
+        step += 1
+    }
+    if node.*.order & ast.ORDER_CALLEE == 0 { findMade(node.*.lhs) }
+    if makers > 1 && node.*.order == 0 { node.*.order = ast.ORDER_LAST }
+    base.releaseScratch(mark)
+    noteMade(node.*.returnBuffer)
 }
 
 // The destruction of the object `o` (a temporary, or one on the cleanup
@@ -3252,7 +3610,9 @@ pub fn setFlag(flag: usize, value: i64, token: usize) -> usize {
     return typed(ast.binary(ast.ASSIGN, variable(flag, token), number(value, types.intOf(), token), token))
 }
 
-fn destroyTemporaries(token: usize) -> usize {
+// (Those the expression `e` made.)
+fn destroyTemporaries(e: usize, token: usize) -> usize {
+    orderTemporaries(e)
     var c = state.takeTemporaries()
     var n = nothing(token)
     while c != 0 {
@@ -3265,202 +3625,231 @@ fn destroyTemporaries(token: usize) -> usize {
     return n
 }
 
-// A class value kept past a flush (a branch's result): the temporary
-// holding it, to be destroyed by the expression around; 0 for none.
-var keptTemporary: usize = 0
+// The object `value` makes, or a copy of the object it is, made in the
+// temporary `result` of a class (`c ? value : other`'s).
+pub fn makeResult(result: usize, value: usize, token: usize) -> usize {
+    const outer = state.aggregate()
+    state.setAggregate(result)
+    const made = construct(addressOf(variable(result, token), token), ast.obj(result).*.ty, argumentList(value, 0), 1, token)
+    state.setAggregate(outer)
+    return typing.cast(made, types.voidOf())
+}
 
-pub fn takeKeptTemporary() -> usize {
-    const o = keptTemporary
-    keptTemporary = 0
-    return o
+// The value of the expression `n`: of an array or a function a pointer.
+pub fn decayed(n: usize) -> usize {
+    typing.addType(n)
+    const ty = types.referenced(ast.typeOf(n))
+    if types.kind(ty) == types.ARRAY { return typing.cast(n, types.pointerTo(types.baseOf(ty))) }
+    if types.kind(ty) == types.FUNC { return typing.cast(n, types.pointerTo(ty)) }
+    return n
+}
+
+// The prvalue the expression `made` makes in the temporary `result`.
+pub fn resultMade(result: usize, made: usize, token: usize) -> usize {
+    const ty = ast.obj(result).*.ty
+    if hasDestructor(ty) { state.addTemporary(result) }
+    const whole = ast.binary(ast.COMMA, made, variable(result, token), token)
+    ast.node(whole).*.ty = ty
+    return whole
+}
+
+// The temporaries a reference bound to `n` keeps alive, noted for the
+// object `owner` ([class.temporary]/6): the one it is bound to, or whose
+// member, base or array element it is bound to, through the casts, commas
+// and conditions around it. `address`: n is the address bound (what
+// typing.toReference makes), not the object there; what a pointer or a
+// reference read points at is no temporary's.
+fn noteBound(n: usize, address: bool, owner: usize) -> void {
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        noteBound(node.*.rhs, address, owner)
+    } else if k == ast.COND {
+        noteBound(node.*.then, address, owner)
+        noteBound(node.*.els, address, owner)
+    } else if k == ast.CAST {
+        noteBound(node.*.lhs, address, owner)
+    } else if address {
+        if k == ast.ADDR {
+            noteBound(node.*.lhs, false, owner)
+        } else if k == ast.ADD {
+            noteBound(node.*.lhs, true, owner)
+        } else {
+            typing.addType(n)
+            const ty = ast.typeOf(n)
+            if types.kind(ty) == types.ARRAY || (k == ast.FUNCALL && isClassType(ty)) { noteBound(n, false, owner) }
+        }
+    } else if k == ast.MEMBER {
+        // (A reference member names another object.)
+        if !types.isReference(types.member(node.*.member).*.ty) { noteBound(node.*.lhs, false, owner) }
+    } else if k == ast.DEREF {
+        noteBound(node.*.lhs, true, owner)
+    } else if k == ast.FUNCALL {
+        if node.*.returnBuffer != 0 { state.addBound(owner, node.*.returnBuffer) }
+    } else if k == ast.VAR {
+        const o = node.*.variable
+        // (Not a member bound to another member of its own object.)
+        if ast.obj(o).*.name == 0 && ast.obj(o).*.isLocal && o != owner { state.addBound(owner, o) }
+    }
+}
+
+// The object `owner` made from the prvalue `value`: the temporaries bound
+// to value's reference members (its initializer_lists' arrays) are bound
+// to the owner's.
+fn takeBound(value: usize, owner: usize) -> void {
+    const node = ast.node(value)
+    const k = node.*.kind
+    if k == ast.COMMA {
+        takeBound(node.*.rhs, owner)
+    } else if k == ast.COND {
+        takeBound(node.*.then, owner)
+        takeBound(node.*.els, owner)
+    } else if k == ast.VAR && node.*.variable != owner {
+        const tmp = node.*.variable
+        if ast.obj(tmp).*.name != 0 { return }
+        const c = boundOf(tmp, state.bound())
+        if c != 0 { takeBoundCells(tmp, c, owner) }
+    }
+}
+
+// (In the order they were bound: the list has the last one first.)
+fn takeBoundCells(from: usize, c: usize, owner: usize) -> void {
+    const earlier = boundOf(from, state.cellNext(c))
+    if earlier != 0 { takeBoundCells(from, earlier, owner) }
+    if state.boundTemporary(c) != owner { state.addBound(owner, state.boundTemporary(c)) }
+}
+
+// The first cell of a temporary bound for `owner` from the cell `from`
+// on; 0 for none.
+fn boundOf(owner: usize, from: usize) -> usize {
+    var c = from
+    while c != 0 && state.cellNode(c) != owner { c = state.cellNext(c) }
+    return c
+}
+
+// The temporaries bound for `owner`, a declared object, made to live as
+// long as it: those of a local taken off the expression's temporaries and
+// put on the cleanup stack (before the object itself: they were made
+// first), those of a static object made in static objects of their own.
+// What the initializer starts with (0 for nothing).
+fn extendBound(owner: usize, token: usize) -> usize {
+    const last = boundOf(owner, state.bound())
+    if last == 0 { return 0 }
+    return extendBoundCells(owner, last, !ast.obj(owner).*.isLocal, owner, token)
+}
+
+fn extendBoundCells(from: usize, c: usize, static: bool, owner: usize, token: usize) -> usize {
+    const earlier = boundOf(from, state.cellNext(c))
+    var n: usize = 0
+    if earlier != 0 { n = extendBoundCells(from, earlier, static, owner, token) }
+    // (Done once: two objects may be bound to each other's members.)
+    state.boundDone(c)
+    const o = state.boundTemporary(c)
+    const inner = boundOf(o, state.bound())
+    if inner != 0 { n = joined(n, extendBoundCells(o, inner, static, owner, token), token) }
+    if static {
+        if ast.obj(o).*.storedAt == 0 { n = joined(n, madeStatic(o, owner, token), token) }
+        if state.isPendingTemporary(o) { state.removeTemporary(o) }
+    } else if state.isPendingTemporary(o) {
+        state.removeTemporary(o)
+        state.pushCleanup(o)
+    }
+    return n
+}
+
+fn joined(a: usize, b: usize, token: usize) -> usize {
+    if a == 0 { return b }
+    if b == 0 { return a }
+    return sequence(a, b, token)
+}
+
+// The temporary `o` made in a static object of its type (of the thread's
+// when `owner` is), not in the frame: the pointer telling its uses so,
+// set (what the initializer starts with).
+fn madeStatic(o: usize, owner: usize, token: usize) -> usize {
+    const ty = ast.obj(o).*.ty
+    const kept = decl.newAnonymousGlobal(ty, token)
+    const size = types.size(ty)
+    ast.obj(kept).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
+    ast.obj(kept).*.isThreadLocal = ast.obj(owner).*.isThreadLocal
+    ast.obj(kept).*.runtimeInit = true
+    const place = newTemp(types.pointerTo(ty), token)
+    ast.obj(o).*.storedAt = place
+    return typed(ast.binary(ast.ASSIGN, variable(place, token), addressOf(variable(kept, token), token), token))
+}
+
+// `const T &r = f();` (or `= c ? a : T()`, `= T().member`): the reference
+// `owner` bound to the address `bound`, what it is bound to living as
+// long. What the initializer starts with (0 for nothing).
+pub fn extendReference(owner: usize, bound: usize, token: usize) -> usize {
+    noteBound(bound, true, owner)
+    return extendBound(owner, token)
+}
+
+// The statement of `init`, a declaration's initializer: what it extends
+// (`before`, extendBound's) first, its temporaries' ends after it, and
+// the ones extended (on the cleanup stack from `height` on) known to an
+// exception.
+pub fn initializerStatement(before: usize, init: usize, height: usize, token: usize) -> usize {
+    return statementOf(extended(before, init, height, token), token)
+}
+
+fn extended(before: usize, init: usize, height: usize, token: usize) -> usize {
+    var n = flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
+    var index = height
+    while index < state.cleanupCount() {
+        const o = state.cleanupAt(index)
+        if ast.obj(o).*.destroyGuard == 0 { n = listed(o, n, token) }
+        index += 1
+    }
+    return n
+}
+
+// Whether the class (or array of one) has a member that is a reference
+// or an object with one: braces may bind it to a temporary.
+pub fn hasReferenceMember(ty: usize) -> bool {
+    var plain = types.unqualified(ty)
+    while types.kind(plain) == types.ARRAY { plain = types.unqualified(types.baseOf(plain)) }
+    if types.kind(plain) != types.STRUCT && types.kind(plain) != types.UNION { return false }
+    var m = types.at(plain).*.members
+    while m != 0 {
+        const mt = types.member(m).*.ty
+        if types.isReference(mt) || hasReferenceMember(mt) { return true }
+        m = types.member(m).*.next
+    }
+    return false
+}
+
+// An expression within braces: what its own temporaries bind is not the
+// object's the braces make.
+fn assignWithin() -> usize {
+    const outer = state.aggregate()
+    state.setAggregate(0)
+    const e = expr.assign()
+    state.setAggregate(outer)
+    return e
+}
+
+// The expression `made`, which made the temporaries on the list, followed
+// by their destruction: a full expression of its own within another, whose
+// temporaries (`outer`, taken off the list before) are put back.
+fn ended(made: usize, outer: usize, token: usize) -> usize {
+    const n = flushTemporaries(made, false, token)
+    state.setTemporaries(outer)
+    return n
 }
 
 // The expression `e`, a full one, followed by the destruction of its
-// temporaries; its value kept when `keepValue` (a class value is moved
-// into a temporary of the expression around: takeKeptTemporary).
-// Whether `n` is a temporary of a class with a destructor (a branch of
-// `c ? T(a) : T()` moved into the result).
-pub fn movableTemporary(n: usize) -> bool {
-    if !standard.cpp { return false }
-    typing.addType(n)
-    const ty = ast.typeOf(n)
-    // (An xvalue, `std::move(a)`, is no temporary: the object is moved
-    // from by its constructor, not taken over.)
-    return isClassType(ty) && hasDestructor(ty) && !ast.node(n).*.xvalue && expr.isRvalueArgument(n)
-}
-
-// A branch of `c ? T(a) : T()` (both temporaries): its value, its own
-// temporaries destroyed within it, moved into the expression's result
-// (not destroyed itself); and the object holding it (0 for the
-// branch's temporary itself), for `undoMovedBranch`.
-pub fn movedBranch(n: usize, outer: usize) -> (usize, usize) {
-    const kept = flushTemporaries(n, true, ast.tokenOf(n))
-    state.setTemporaries(outer)
-    const held = takeKeptTemporary()
-    if held != 0 { ast.obj(held).*.noDestroy = true }
-    return -> (kept, held)
-}
-
-// The other branch is no temporary: the first one's holder destroyed by
-// the expression after all.
-pub fn undoMovedBranch(held: usize) -> void {
-    if held == 0 { return }
-    ast.obj(held).*.noDestroy = false
-    state.addTemporary(held)
-}
-
-// `tmp = e`, the class value `e` (a temporary) moving into the
-// temporary `tmp`: a call's result written at tmp itself (its own
-// buffer then not made), not moved there by its bytes, which an object
-// pointing into itself does not survive (a Vector's inline buffer:
-// WebCore's `c ? layoutComplexText(...) : layoutSimpleText(...)`, a
-// GlyphBuffer whose vectors pointed into the call's buffer).
-pub fn moveInto(tmp: usize, e: usize, token: usize) -> usize {
-    typing.addType(e)
-    var call = e
-    if ast.kindOf(call) == ast.COMMA { call = ast.node(call).*.rhs }
-    typing.addType(call)
-    const ty = ast.obj(tmp).*.ty
-    if ast.kindOf(call) == ast.FUNCALL && ast.node(call).*.returnBuffer != 0 && ast.node(call).*.rhs == 0 && types.inMemory(ast.typeOf(call)) && isClassType(ty) && sameClass(types.unqualified(ast.typeOf(call)), types.unqualified(ty)) && types.size(ast.typeOf(call)) == types.size(ty) {
-        ast.obj(ast.node(call).*.returnBuffer).*.noDestroy = true
-        ast.node(call).*.rhs = addressOf(variable(tmp, token), token)
-        return e
-    }
-    // (Likewise a temporary made by a constructor, `c ? CallLinkStatus(
-    // CallVariant(f)) : CallLinkStatus(...)` of the DFG's handleArraySort:
-    // moved into tmp by its move constructor, then destroyed, not moved
-    // there by its bytes, which left the result's Vector pointing into
-    // the branch's inline buffer. Not made at tmp from its arguments
-    // again: the branch's own temporaries were made and ended already.)
-    if madeByConstructor(e) {
-        var holder = e
-        if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
-        const branchObject = ast.node(holder).*.variable
-        ast.obj(branchObject).*.madeFrom = 0
-        const moved = variable(branchObject, token)
-        ast.node(moved).*.xvalue = true
-        const made = construct(addressOf(variable(tmp, token), token), ty, argumentList(moved, 0), 1, token)
-        const ended = destroy(addressOf(variable(branchObject, token), token), ty, true, token)
-        return sequence(typing.cast(e, types.voidOf()), sequence(made, ended, token), token)
-    }
-    return typed(ast.binary(ast.ASSIGN, variable(tmp, token), e, token))
-}
-
-// `c ? then : els` of two temporaries of the class `ty`: each moved into
-// one result, a temporary the expression destroys.
-pub fn movedConditional(n: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = moveInto(result, ast.node(n).*.then, token)
-    ast.node(n).*.els = moveInto(result, ast.node(n).*.els, token)
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
-    ast.node(whole).*.ty = ty
-    return whole
-}
-
-// `c ? v : T(...)` (`c ? "yes" : std::string("no")`), v of no class and
-// T one with a destructor: one result of T the expression destroys, made
-// from v by T's constructor or moved from the other branch's temporary
-// (copied from it when that is no temporary). `n` holds the condition
-// and the then value read already; the other branch is `els`, its
-// temporaries not ended yet (`outer` the expression's).
-pub fn convertedConditional(n: usize, els: usize, outer: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = construct(addressOf(variable(result, token), token), ty, argumentList(ast.node(n).*.then, 0), 1, token)
-    // (A temporary made by a constructor, `c ? shape : Shape(rect)` of
-    // WebCore's Region::unite: made at the result itself, not moved there
-    // by its bytes, which an object pointing into itself (a Vector's
-    // inline buffer) would not survive.)
-    if movableTemporary(els) && !madeByConstructor(els) {
-        const moved = movedBranch(els, outer)
-        ast.node(n).*.els = moveInto(result, moved.0, token)
-    } else {
-        const made = construct(addressOf(variable(result, token), token), ty, argumentList(els, 0), 1, token)
-        ast.node(n).*.els = flushTemporaries(made, false, token)
-        state.setTemporaries(outer)
-    }
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
-    ast.node(whole).*.ty = ty
-    return whole
-}
-
-// Whether `value` is a temporary made by a constructor of its arguments
-// (temporaryObject, bracedTemporary): construct makes it at an object
-// initialized from it instead.
-fn madeByConstructor(value: usize) -> bool {
-    var holder = value
-    if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
-    if ast.kindOf(holder) != ast.VAR { return false }
-    const tmp = ast.node(holder).*.variable
-    return ast.obj(tmp).*.isMadeTemporary && ast.obj(tmp).*.madeFrom != 0
-}
-
-// `const T &r = f();` (or `= c ? a : T()`): the temporary the reference
-// binds to lives as long as the reference ([class.temporary]): taken off
-// the expression's temporaries, destroyed when the block ends.
-pub fn extendTemporary(bound: usize) -> void {
-    var n = bound
-    while true {
-        const k = ast.kindOf(n)
-        if k == ast.ADDR || k == ast.CAST {
-            n = ast.node(n).*.lhs
-        } else if k == ast.COMMA {
-            n = ast.node(n).*.rhs
-        } else {
-            break
-        }
-    }
-    var held: usize = 0
-    if ast.kindOf(n) == ast.FUNCALL && ast.node(n).*.returnBuffer != 0 {
-        held = ast.node(n).*.returnBuffer
-    } else if ast.kindOf(n) == ast.VAR {
-        held = ast.node(n).*.variable
-    }
-    if held == 0 || !state.isPendingTemporary(held) { return }
-    state.removeTemporary(held)
-    state.pushCleanup(held)
-}
-
-// `c ? T(...) : object` of the class `ty` with a destructor: one result
-// the expression destroys, moved from the then branch's temporary (read
-// already, in `n`), made from the object by its copy or move constructor.
-pub fn movedThenConditional(n: usize, els: usize, outer: usize, ty: usize, token: usize) -> usize {
-    const result = newTemp(ty, token)
-    ast.node(n).*.then = moveInto(result, ast.node(n).*.then, token)
-    const made = construct(addressOf(variable(result, token), token), ty, argumentList(els, 0), 1, token)
-    ast.node(n).*.els = flushTemporaries(made, false, token)
-    state.setTemporaries(outer)
-    ast.node(n).*.ty = 0
-    typing.addType(n)
-    state.addTemporary(result)
-    const whole = ast.binary(ast.COMMA, n, variable(result, token), token)
-    ast.node(whole).*.ty = ty
-    return whole
-}
-
+// temporaries; its value (of no class) kept when `keepValue`.
 pub fn flushTemporaries(e: usize, keepValue: bool, token: usize) -> usize {
-    keptTemporary = 0
-    if keepValue && e != 0 {
-        typing.addType(e)
-        if isClassType(ast.typeOf(e)) {
-            // Moved out before its own temporaries go.
-            const moved = markMoved(e)
-        }
-    }
-    const destroys = destroyTemporaries(token)
+    const destroys = destroyTemporaries(e, token)
     if isNothing(destroys) { return e }
     if e == 0 { return destroys }
     typing.addType(e)
     const ty = ast.typeOf(e)
     if !keepValue || types.kind(ty) == types.VOID { return sequence(e, destroys, token) }
     const tmp = newTemp(ty, token)
-    if isClassType(ty) && hasDestructor(ty) { keptTemporary = tmp }
-    const saved = moveInto(tmp, e, token)
+    const saved = typed(ast.binary(ast.ASSIGN, variable(tmp, token), e, token))
     const n = ast.binary(ast.COMMA, sequence(saved, destroys, token), variable(tmp, token), token)
     ast.node(n).*.ty = ty
     return n
@@ -3483,14 +3872,19 @@ fn destroyAbove(height: usize, skip: usize, token: usize) -> usize {
     while index > height {
         index -= 1
         const o = state.cleanupAt(index)
-        // (Off the list of objects an exception destroys first, also the
-        // one moved out.)
-        if ast.obj(o).*.ehListed { appendStatement(block, statementOf(unlisted(o, token), token)) }
-        if o == skip { continue }
-        appendStatement(block, statementOf(destroyTemporary(o, token), token))
+        appendDestruction(block, o, o == skip, token)
     }
     if ast.node(block).*.body == 0 { return 0 }
     return block
+}
+
+// Appends to `block` the end of the object `o` of the cleanup stack: off
+// the list of objects an exception destroys first, also when it was
+// moved out, then destroyed.
+fn appendDestruction(block: usize, o: usize, wasMovedOut: bool, token: usize) -> void {
+    if ast.obj(o).*.ehListed { appendStatement(block, statementOf(unlisted(o, token), token)) }
+    if wasMovedOut { return }
+    appendStatement(block, statementOf(destroyTemporary(o, token), token))
 }
 
 // Leaves a scope: the destruction of its objects (0 for none), which are
@@ -3501,10 +3895,30 @@ pub fn leaveScope(height: usize, token: usize) -> usize {
     return s
 }
 
+// The goto `n` in the block made for it: the objects in scope there
+// (`leaves`, state.cleanupsHere's) and not at its label (`keeps`) are
+// destroyed first, innermost first ([stmt.jump]: also those of a
+// declaration jumped back past, made anew each time around).
+pub fn gotoStatement(block: usize, n: usize, leaves: usize, keeps: usize) -> void {
+    if leaves == 0 { return }
+    var common: usize = 0
+    const kept = if keeps == 0 { 0 } else { base.getWord(keeps) }
+    var index = base.getWord(leaves)
+    while common < index && common < kept && base.getWord(leaves + 8 + common * 8) == base.getWord(keeps + 8 + common * 8) { common += 1 }
+    if index == common { return }
+    const token = ast.tokenOf(n)
+    ast.node(block).*.body = 0
+    while index > common {
+        index -= 1
+        appendDestruction(block, base.getWord(leaves + 8 + index * 8), false, token)
+    }
+    appendStatement(block, n)
+}
+
 // A break or continue (the JUMP `n`) destroys the objects of the scopes
-// it leaves.
-pub fn jumpStatement(n: usize) -> usize {
-    const s = destroyFrom(state.loopCleanups(), ast.tokenOf(n))
+// it leaves, those of the cleanup stack above `height`.
+pub fn jumpStatement(n: usize, height: usize) -> usize {
+    const s = destroyFrom(height, ast.tokenOf(n))
     if s == 0 { return n }
     appendStatement(s, n)
     return s
@@ -3571,21 +3985,24 @@ fn elideIntoResult(value: usize) -> void {
     if !isClassType(rt) || !types.inMemory(rt) { return }
     const hidden = base.getWord(ast.obj(f).*.params)
     if ast.obj(hidden).*.name != 0 || types.kind(ast.obj(hidden).*.ty) != types.PTR || !sameClass(types.baseOf(ast.obj(hidden).*.ty), rt) { return }
-    if !sameClass(types.unqualified(ast.typeOf(value)), rt) { return }
-    const k = ast.kindOf(value)
-    if k == ast.FUNCALL && ast.node(value).*.returnBuffer != 0 {
-        ast.obj(ast.node(value).*.returnBuffer).*.storedAt = hidden
-        return
-    }
-    // (`return (check(), f());`: f's result.)
-    if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.FUNCALL && ast.node(ast.node(value).*.rhs).*.returnBuffer != 0 {
-        ast.obj(ast.node(ast.node(value).*.rhs).*.returnBuffer).*.storedAt = hidden
-        return
-    }
-    if k == ast.COMMA && ast.kindOf(ast.node(value).*.rhs) == ast.VAR {
-        const tmp = ast.node(ast.node(value).*.rhs).*.variable
+    makeInResult(value, rt, hidden)
+}
+
+// The prvalue `value` of the class `rt` made where the hidden parameter
+// `hidden` points (`return (check(), f());`: f's result).
+fn makeInResult(value: usize, rt: usize, hidden: usize) -> void {
+    const x = prvalueOf(value)
+    const node = ast.node(x)
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return }
+    if node.*.kind == ast.FUNCALL && node.*.returnBuffer != 0 {
+        ast.obj(node.*.returnBuffer).*.storedAt = hidden
+    } else if node.*.kind == ast.VAR && x != value {
         // (An unnamed temporary of the function's: the object made.)
+        const tmp = node.*.variable
         if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic { ast.obj(tmp).*.storedAt = hidden }
+    } else if node.*.kind == ast.COND {
+        makeInResult(node.*.then, rt, hidden)
+        makeInResult(node.*.els, rt, hidden)
     }
 }
 
@@ -3694,7 +4111,7 @@ pub fn returnStatement(n: usize) -> usize {
             ast.node(n).*.lhs = 0
         }
     }
-    appendStatement(block, flushStatement(token))
+    appendStatement(block, flushStatement(value, token))
     appendStatement(block, destroyAbove(0, skip, token))
     appendStatement(block, n)
     return block
@@ -5330,6 +5747,14 @@ fn buildVirtuals(c: usize) -> void {
             const known = ast.obj(state.cellNode(s))
             if known.*.name == obj.*.name && sameParameters(known.*.ty, obj.*.ty) {
                 slot = s
+                // (Two slots of a function with covariant results, each
+                // called for its own: separateCovariant.)
+                var other = state.cellNext(s)
+                while other != 0 {
+                    const more = ast.obj(state.cellNode(other))
+                    if more.*.name == obj.*.name && sameParameters(more.*.ty, obj.*.ty) { base.putWord(other, o) }
+                    other = state.cellNext(other)
+                }
                 break
             }
             if obj.*.isDestructor && known.*.isDestructor {
@@ -5377,6 +5802,164 @@ fn buildVirtuals(c: usize) -> void {
     at(c).*.virtuals = head
     at(c).*.virtualCount = count
     at(c).*.hasVirtual = count > 0
+}
+
+// ---------------------------------------------------------------------------
+// Covariant results
+//
+// A virtual function may return a pointer or reference to a class derived
+// from the one the function it overrides returns ([class.virtual]/8). A
+// call through the base expects the base's: where that is not at the start
+// of the derived object, the base's slot holds an entry that calls the
+// function and converts its result (the Itanium ABI's covariant return
+// thunk, by its name), and the function has another slot of its own.
+
+// Whether a pointer or reference `from` converted to the pointer or
+// reference `to`, to a base of its class, is another address; the
+// conversion as the ABI spells it (`h16_`, `v0_n24_`).
+fn covariantOffset(from: usize, to: usize) -> (bool, []const u8) {
+    const none: []const u8 = ""
+    if types.isReference(from) != types.isReference(to) || (!types.isReference(from) && (types.kind(from) != types.PTR || types.kind(to) != types.PTR)) { return -> (false, none) }
+    const derived = types.unqualified(types.baseOf(from))
+    const target = types.unqualified(types.baseOf(to))
+    if !isClassType(derived) || !isClassType(target) || sameClass(derived, target) { return -> (false, none) }
+    const ignored = completeIfNeeded(derived)
+    const ignoredToo = completeIfNeeded(target)
+    var path = basePath(derived, target)
+    if path == 0 { return -> (false, none) }
+    var offset: i64 = 0
+    var virtualBase: usize = 0
+    while path != 0 {
+        const m = base.getWord(path)
+        if types.member(m).*.isVirtual {
+            virtualBase = info(types.member(m).*.ty)
+            offset = 0
+        } else {
+            offset += types.member(m).*.offset
+        }
+        path = base.getWord(path + 8)
+    }
+    const text = base.join(base.decimal(@intCast(u64, offset)), "_")
+    if virtualBase == 0 { return -> (offset != 0, base.join("h", text)) }
+    const slot = types.member(vbaseMember(info(derived), virtualBase)).*.vbaseSlot
+    return -> (true, base.join(base.join("v", text), base.join(base.join("n", base.decimal(@intCast(u64, 0 - slot))), "_")))
+}
+
+// What a vtable's slot of a function returning `result` holds for the
+// function `o` that overrides it: `o`, or its entry with that result.
+fn covariantEntry(o: usize, result: usize) -> usize {
+    if ast.obj(o).*.isDestructor || isDeletingDestructor(o) { return o }
+    const conversion = covariantOffset(types.baseOf(ast.obj(o).*.ty), result)
+    if !conversion.0 { return o }
+    var made = ast.obj(o).*.covariantEntries
+    while made != 0 {
+        if types.sameType(types.baseOf(ast.obj(made).*.ty), result) { return made }
+        made = ast.obj(made).*.covariantEntries
+    }
+    const token = ast.obj(o).*.token
+    const isPure = ast.obj(o).*.isPure
+    if types.at(ast.obj(o).*.ty).*.variadic && !isPure { tokens.errorAt(token, "a variadic function whose covariant result another base's vtable needs converted is not supported") }
+    const ty = types.functionReturning(result)
+    types.at(ty).*.constMethod = types.at(ast.obj(o).*.ty).*.constMethod
+    types.at(ty).*.refQualifier = types.at(ast.obj(o).*.ty).*.refQualifier
+    var tail: usize = 0
+    var index: u64 = 0
+    var text = "{ return __mlxcc_overrider ( "
+    var p = types.at(ast.obj(o).*.ty).*.params
+    while p != 0 {
+        const isThis = types.param(p).*.name == names.K_THIS
+        const name = base.join("__mlxcc_parameter", base.decimal(index))
+        const own = types.newParam(types.param(p).*.ty, if isThis { names.K_THIS } else { base.intern(name) }, token)
+        if tail == 0 { types.at(ty).*.params = own } else { types.param(tail).*.next = own }
+        tail = own
+        if !isThis {
+            if index > 0 { text = base.join(text, " , ") }
+            const start = if passesIndirectly(types.param(p).*.ty) { "__mlxcc_relay ( " } else { base.join(base.join("static_cast < decltype ( ", name), " ) && > ( ") }
+            text = base.join(text, base.join(base.join(start, name), " )"))
+            index += 1
+        }
+        p = types.param(p).*.next
+    }
+    const e = ast.newObj(ast.obj(o).*.name, ty, token)
+    const obj = ast.obj(e)
+    obj.*.isFunction = true
+    obj.*.isVirtual = true
+    obj.*.isPure = isPure
+    obj.*.classType = ast.obj(o).*.classType
+    obj.*.covariantOf = o
+    // (`_ZN7Derived5cloneEv` makes `_ZTch0_h16_N7Derived5cloneEv`.)
+    const link = base.nameOf(ast.obj(o).*.linkName)
+    obj.*.linkName = base.intern(base.join(base.join("_ZTch0_", conversion.1), link[2..link.length]))
+    obj.*.symbol = obj.*.linkName
+    obj.*.isWeak = true
+    obj.*.isInline = true
+    obj.*.covariantEntries = ast.obj(o).*.covariantEntries
+    ast.obj(o).*.covariantEntries = e
+    if isPure { return e }
+    state.addGlobal(e)
+    obj.*.pendingBody = generatedTokens(base.join(text, " ) ; }"))
+    template.ensureDefined(e)
+    return e
+}
+
+// `__mlxcc_overrider` in the body of a covariant entry: the function it
+// calls, on the entry's object, not through its vtable.
+pub fn covariantTarget(token: usize) -> usize {
+    const e = state.currentFunction()
+    if e == 0 || ast.obj(e).*.covariantOf == 0 { tokens.errorAt(token, "no overriding function here") }
+    const alias = base.alloc(@sizeOf(ast.Obj))
+    base.copy(alias, ast.obj(e).*.covariantOf, @sizeOf(ast.Obj))
+    ast.obj(alias).*.nextOverload = 0
+    ast.obj(alias).*.usingOf = ast.obj(e).*.covariantOf
+    const n = methodNode(alias, thisPointer(token), token)
+    ast.node(n).*.value = 1
+    return typed(n)
+}
+
+// The class is laid out: the slots of the first base whose functions it
+// overrides with another result get their entries, the functions slots of
+// their own.
+fn separateCovariant(c: usize) -> void {
+    const b = if at(c).*.hasVBases { at(c).*.primary } else { at(c).*.baseClass }
+    if b == 0 { return }
+    var separated = false
+    var tail: usize = 0
+    var s = at(c).*.virtuals
+    var inherited = at(info(b)).*.virtuals
+    while s != 0 {
+        if inherited != 0 {
+            const o = state.cellNode(s)
+            const entry = if o != state.cellNode(inherited) { covariantEntry(o, types.baseOf(ast.obj(state.cellNode(inherited)).*.ty)) } else { o }
+            if entry != o {
+                base.putWord(s, entry)
+                separated = true
+            }
+            inherited = state.cellNext(inherited)
+        }
+        tail = s
+        s = state.cellNext(s)
+    }
+    if !separated { return }
+    var m = at(c).*.methods
+    while m != 0 {
+        const o = state.cellNode(m)
+        if ast.obj(o).*.isVirtual && !ast.obj(o).*.isDestructor {
+            var index: i64 = 0
+            s = at(c).*.virtuals
+            while s != 0 && state.cellNode(s) != o {
+                index += 1
+                s = state.cellNext(s)
+            }
+            if s == 0 {
+                const made = cell(o, 0)
+                base.putWord(tail + 8, made)
+                tail = made
+                at(c).*.virtualCount = index + 1
+            }
+            ast.obj(o).*.slot = index
+        }
+        m = state.cellNext(m)
+    }
 }
 
 // The class is laid out: its vtable is made and its member function
@@ -5450,6 +6033,7 @@ pub fn completeClass(ty: usize) -> void {
     if !isTrivialForCalls(ty) { types.markNonTrivial(ty) }
     scope.leaveNamespace()
     if at(c).*.isLocal { scope.endQualified() }
+    if at(c).*.hasVirtual { separateCovariant(c) }
     if at(c).*.hasVBases {
         // (The tables of an object of the class, the construction
         // tables and VTTs of its bases, made as the vtable is below.)
@@ -5576,7 +6160,7 @@ fn makeSecondaryVtables(c: usize) -> void {
                 }
                 k = base.getWord(k + 8)
             }
-            head = vtableEntry(table, head, index, chosen, delta)
+            head = vtableEntry(table, head, index, covariantEntry(chosen, types.baseOf(ast.obj(f).*.ty)), delta)
             index += 1
             s = state.cellNext(s)
         }
@@ -5729,15 +6313,28 @@ fn readDeferred() -> void {
 // ---------------------------------------------------------------------------
 // Constructor and destructor bodies
 
+// The argument arrays read from braces: C++ evaluates those from the
+// first to the last, also as a constructor's arguments
+// ([dcl.init.list]/4).
+var orderedLists: wordTable.Table = wordTable.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+
+// Whether `args` (as readArguments gave it) was written in braces.
+pub fn givenInOrder(args: usize) -> bool { return wordTable.get(&orderedLists, args) != 0 }
+
 // The arguments `(a, b)` or `{a, b}` after their opener: the array and
 // the count.
+
 pub fn readArguments(closer: u32) -> (usize, usize) {
     const MAX_ARGS: usize = 4096
     const mark = base.scratchMark()
     const given = base.scratchWords(MAX_ARGS)
+    const outer = state.aggregate()
+    state.setAggregate(0)
     const count = expr.argumentList(closer, given, MAX_ARGS)
+    state.setAggregate(outer)
     const kept = base.keptWords(given, count)
     base.releaseScratch(mark)
+    if count >= 2 && closer == names.P_RBRACE { wordTable.set(&orderedLists, kept, 1) }
     return -> (kept, count)
 }
 
@@ -5905,8 +6502,9 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
             if m != 0 && inner == 0 && cursor.is(names.P_LBRACE) && (types.kind(types.member(m).*.ty) == types.ARRAY || listMember || aggregateMember) {
                 // `fast_bits { 0 }`, `instances { }`: an array member's
                 // braces (the elements left out zero), made here.
-                const made = braceInitializer(memberAddress(self, m, token), types.member(m).*.ty, token)
-                const entry = base.alloc(40)
+                const outer = state.takeTemporaries()
+                const made = ended(braceInitializer(memberAddress(self, m, token), types.member(m).*.ty, token), outer, token)
+                const entry = base.alloc(48)
                 base.putWord(entry, m)
                 base.putWord(entry + 8, made)
                 base.putWord(entry + 16, ARRAY_MADE)
@@ -5918,16 +6516,13 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
             }
             const closer: u32 = if cursor.is(names.P_LPAREN) { names.P_RPAREN } else { names.P_RBRACE }
             cursor.advance()
-            // (A virtual base's initializer is used for a complete object
-            // only: its temporaries are its own, unmade with it.)
-            const virtualBase = m != 0 && types.member(m).*.isVirtual
-            const outerTemporaries = if virtualBase { state.takeTemporaries() } else { 0 }
+            // (Its temporaries are its own, ended when the member is made:
+            // a full expression, [class.temporary].)
+            const outerTemporaries = state.takeTemporaries()
             const args = readArguments(closer)
-            if virtualBase {
-                inner = state.takeTemporaries()
-                state.setTemporaries(outerTemporaries)
-            }
-            const entry = base.alloc(40)
+            const entry = base.alloc(48)
+            base.putWord(entry + 40, state.takeTemporaries())
+            state.setTemporaries(outerTemporaries)
             base.putWord(entry, m)
             base.putWord(entry + 8, args.0)
             base.putWord(entry + 16, args.1)
@@ -5970,9 +6565,9 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
                 n = sequence(n, base.getWord(given + 8), token)
             } else if given != 0 {
                 if base.getWord(given + 16) == 0 && valueInitZeroes(m) { n = sequence(n, zeroAt(where, types.size(mt), token), token) }
-                n = sequence(n, construct(where, mt, base.getWord(given + 8), base.getWord(given + 16), token), token)
+                n = sequence(n, givenConstruct(where, mt, given, token), token)
             } else {
-                n = sequence(n, construct(where, mt, 0, 0, token), token)
+                n = sequence(n, givenConstruct(where, mt, 0, token), token)
             }
             // (After each base: a later one sets its own vtable pointer.)
             if at(c).*.hasVirtual { n = sequence(n, setVptr(self, c, token), token) }
@@ -5990,13 +6585,14 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
             n = sequence(n, base.getWord(given + 8), token)
         } else if given != 0 {
             if base.getWord(given + 16) == 0 && valueInitZeroes(m) { n = sequence(n, zeroAt(where, types.size(mt), token), token) }
-            n = sequence(n, construct(where, mt, base.getWord(given + 8), base.getWord(given + 16), token), token)
+            n = sequence(n, givenConstruct(where, mt, given, token), token)
         } else if types.member(m).*.init != 0 {
-            n = sequence(n, initializeMember(where, m, token), token)
+            const outer = state.takeTemporaries()
+            n = sequence(n, ended(initializeMember(where, m, token), outer, token), token)
         } else if needsConstruction(mt) && types.kind(classTy) != types.UNION {
             // (Not a union's member the initializers leave out: the
             // program makes it, `union Storage { T t; Storage() {} }`.)
-            n = sequence(n, construct(where, mt, 0, 0, token), token)
+            n = sequence(n, givenConstruct(where, mt, 0, token), token)
         }
         m = types.member(m).*.next
     }
@@ -6005,6 +6601,16 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
     const block = ast.make(ast.BLOCK, token)
     ast.node(block).*.body = s
     return block
+}
+
+// The base or member of type `ty` at `where` made from its entry `given`
+// of a constructor's initializers (0: without arguments), a full
+// expression: its temporaries end with it.
+fn givenConstruct(where: usize, ty: usize, given: usize, token: usize) -> usize {
+    const outer = state.takeTemporaries()
+    if given != 0 { state.setTemporaries(base.getWord(given + 40)) }
+    const made = if given != 0 { construct(where, ty, base.getWord(given + 8), base.getWord(given + 16), token) } else { construct(where, ty, 0, 0, token) }
+    return ended(made, outer, token)
 }
 
 // The members of the anonymous union or struct `mt` (at `where`, inside
@@ -6029,10 +6635,11 @@ fn anonymousMembers(where: usize, mt: usize, m: usize, inits: usize, named: bool
             var entry = inits
             while entry != 0 && !(base.getWord(entry) == m && base.getWord(entry + 32) == im) { entry = base.getWord(entry + 24) }
             if entry != 0 {
-                n = sequence(n, construct(memberAddress(where, im, token), imt, base.getWord(entry + 8), base.getWord(entry + 16), token), token)
+                n = sequence(n, givenConstruct(memberAddress(where, im, token), imt, entry, token), token)
                 if types.kind(mt) == types.UNION { break }
             } else if types.member(im).*.init != 0 && !(named && types.kind(mt) == types.UNION) {
-                n = sequence(n, initializeMember(memberAddress(where, im, token), im, token), token)
+                const outer = state.takeTemporaries()
+                n = sequence(n, ended(initializeMember(memberAddress(where, im, token), im, token), outer, token), token)
                 if types.kind(mt) == types.UNION { break }
             }
         }
@@ -6446,6 +7053,8 @@ fn listTemporary(listType: usize, token: usize) -> (usize, usize) {
     const element = base.getWord(args + 8)
     const mark = base.scratchMark()
     const values = base.scratch(1024 * 8)
+    const outer = state.aggregate()
+    state.setAggregate(0)
     // (Packs expanded: `{ W(vm, captures)... }`.)
     var count = expr.argumentList(names.P_RBRACE, values, 1024)
     if count == 1 && ast.kindOf(base.getWord(values)) == ast.BRACED && nestedListIsTheList(base.getWord(values), element) {
@@ -6477,14 +7086,25 @@ fn listTemporary(listType: usize, token: usize) -> (usize, usize) {
     }
     var n = nothing(token)
     var i: usize = 0
+    state.setAggregate(array)
     while i < count {
         const where = elementAddress(addressOf(variable(array, token), token), element, number(@intCast(i64, i), types.longOf(), token), token)
         n = sequence(n, construct(where, element, argumentList(base.getWord(values + i * 8), 0), 1, token), token)
         i += 1
     }
+    state.setAggregate(outer)
+    if staticListArrays {
+        const before = extendBound(array, token)
+        if before != 0 { n = sequence(before, n, token) }
+    }
     base.releaseScratch(mark)
+    if !staticListArrays && hasDestructor(arrayType) { state.addTemporary(array) }
     const first = typing.cast(addressOf(variable(array, token), token), types.pointerTo(types.constOf(element)))
     const list = temporaryObject(listType, argumentList(first, number(@intCast(i64, count), types.ulongOf(), token)), 2, token)
+    // (The array is a temporary bound to the list as a reference would be,
+    // [dcl.init.list]/6: it lives as long as the object the list
+    // initializes.)
+    if !staticListArrays { state.addBound(ast.node(if ast.kindOf(list) == ast.COMMA { ast.node(list).*.rhs } else { list }).*.variable, array) }
     return -> (n, list)
 }
 
@@ -6518,7 +7138,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         const start = cursor.save()
         const outerTemporaries = state.takeTemporaries()
         state.setTemporaries(outerTemporaries)
-        const e = typed(expr.assign())
+        const e = typed(assignWithin())
         const from = ast.typeOf(e)
         if cursor.is(names.P_ELLIPSIS) || expr.conversionRank(from, plain) > 0 || types.kind(types.referenced(from)) == types.VOID {
             return construct(address, ty, argumentList(e, 0), 1, token)
@@ -6527,7 +7147,7 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         cursor.restore(start)
         return elidedAggregate(address, plain, token)
     }
-    return construct(address, ty, argumentList(typed(expr.assign()), 0), 1, token)
+    return construct(address, ty, argumentList(typed(assignWithin()), 0), 1, token)
 }
 
 // The aggregate class `ty` at `address` made of the elements at the
@@ -6642,7 +7262,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
     const seen = scope.packSeen
     scope.packSeen = 0
     const where = elementAddress(address, element, number(index, types.longOf(), token), token)
-    var n = construct(where, element, argumentList(typed(expr.assign()), 0), 1, token)
+    var n = construct(where, element, argumentList(typed(assignWithin()), 0), 1, token)
     var made: i64 = 1
     if standard.cpp && cursor.is(names.P_ELLIPSIS) && scope.packIndex < 0 {
         const holder = scope.packSeen
@@ -6655,7 +7275,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
             scope.packIndex = e
             cursor.restore(start)
             const at_ = elementAddress(address, element, number(index + e, types.longOf(), token), token)
-            n = sequence(n, construct(at_, element, argumentList(typed(expr.assign()), 0), 1, token), token)
+            n = sequence(n, construct(at_, element, argumentList(typed(assignWithin()), 0), 1, token), token)
             scope.packIndex = -1
             e += 1
         }
@@ -6712,6 +7332,18 @@ fn bracesExpandPack() -> bool {
 // arguments in the braces: the address, the arguments and their number.
 var lastBraceConstruct: usize = 0
 
+// The object of type `ty` at `address` value-initialized (`T{}`, what a
+// braced list leaves out): zeroed, unless its class has a default
+// constructor of its own, then default-initialized.
+fn valueInitialized(address: usize, ty: usize, token: usize) -> usize {
+    if !needsConstruction(ty) { return zeroAt(address, types.size(ty), token) }
+    var element = ty
+    while types.kind(element) == types.ARRAY { element = types.baseOf(element) }
+    const made = construct(address, ty, 0, 0, token)
+    if !zeroedByValueInit(element) { return made }
+    return sequence(zeroAt(address, types.size(ty), token), made, token)
+}
+
 fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
     cursor.expect(names.P_LBRACE)
     const k = types.kind(ty)
@@ -6735,7 +7367,9 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
             }
         }
         braceCount = index
-        if types.at(ty).*.arrayLength > index && (!needsConstruction(element) || (isClassType(element) && zeroedByValueInit(element))) {
+        var inner = element
+        while types.kind(inner) == types.ARRAY { inner = types.baseOf(inner) }
+        if types.at(ty).*.arrayLength > index && (!needsConstruction(element) || (isClassType(inner) && zeroedByValueInit(inner))) {
             // The elements left out: zero (value-initialized: a class's
             // default member initializers then made over the zeroes).
             const rest = elementAddress(address, element, number(index, types.longOf(), token), token)
@@ -6779,9 +7413,8 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
         if listType != 0 && !defaultConstructible(ty, address) { return listConstruct(address, ty, listType, token) }
         // (`T x{}` of a class whose default constructor is not its own:
         // zeroed first.)
-        const zeroFirst = cursor.is(names.P_RBRACE) && zeroedByValueInit(ty)
         const args = readArguments(names.P_RBRACE)
-        if zeroFirst && args.1 == 0 { return sequence(zeroAt(address, types.size(ty), token), construct(address, ty, 0, 0, token), token) }
+        if args.1 == 0 { return valueInitialized(address, ty, token) }
         // (The arguments kept for bracedTemporary: `T { args }` is then
         // made at the object it initializes.)
         lastBraceConstruct = base.alloc(24)
@@ -6789,6 +7422,11 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
         base.putWord(lastBraceConstruct + 8, args.0)
         base.putWord(lastBraceConstruct + 16, args.1)
         return construct(address, ty, args.0, args.1, token)
+    }
+    if k == types.STRUCT && isDynamicClass(ty) && cursor.consumeEnd() {
+        // `T{}` of a class with virtual functions or bases and no
+        // constructor of its own: no aggregate, value-initialized.
+        return valueInitialized(address, ty, token)
     }
     if (k == types.STRUCT || k == types.UNION) && standard.cpp && bracesExpandPack() {
         // `IT it { args... }`: the members from the pack's elements (none
@@ -6804,7 +7442,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
         // not the copy.)
         const outerTemporaries = state.takeTemporaries()
         state.setTemporaries(outerTemporaries)
-        const e = expr.assign()
+        const e = assignWithin()
         typing.addType(e)
         if sameClass(types.unqualified(types.referenced(ast.typeOf(e))), ty) && (cursor.is(names.P_RBRACE) || (cursor.is(names.P_COMMA) && cursor.isToken(cursor.peekNext(), names.P_RBRACE))) {
             const ignored = cursor.consume(names.P_COMMA)
@@ -6862,13 +7500,13 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
                 if !types.member(m).*.isBase && types.member(m).*.name == 0 && types.kind(mt) == types.PTR {
                 } else if types.member(m).*.init != 0 {
                     n = sequence(n, initializeMember(where, m, token), token)
+                } else if (!types.member(m).*.isBase || (c != 0 && !isDynamic(c))) && types.member(m).*.bitWidth == 0 {
+                    // Left out of the braces: value-initialized (an
+                    // aggregate's base too, `Defaulted e { }`; not where a
+                    // vtable pointer was set above).
+                    n = sequence(n, valueInitialized(where, mt, token), token)
                 } else if needsConstruction(mt) {
                     n = sequence(n, construct(where, mt, 0, 0, token), token)
-                } else if (!types.member(m).*.isBase || (c != 0 && !isDynamic(c))) && types.member(m).*.bitWidth == 0 {
-                    // Left out of the braces: zero (an aggregate's base
-                    // too, `Defaulted e { }`; not where a vtable pointer
-                    // was set above).
-                    n = sequence(n, zeroAt(where, types.size(mt), token), token)
                 }
             } else {
                 if !first { cursor.expect(names.P_COMMA) }
@@ -6902,7 +7540,7 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
     }
     // A scalar: `{}` is zero, `{v}` is v.
     if cursor.consumeEnd() { return construct(address, ty, 0, 0, token) }
-    const value = expr.assign()
+    const value = assignWithin()
     if !cursor.consumeEnd() { cursor.fail("expected '}'") }
     return construct(address, ty, argumentList(value, 0), 1, token)
 }
@@ -6914,6 +7552,9 @@ pub fn localObject(local: usize, token: usize) -> usize {
     var ty = ast.obj(local).*.ty
     const address = addressOf(variable(local, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(local)
+    const height = state.cleanupCount()
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
@@ -6926,26 +7567,41 @@ pub fn localObject(local: usize, token: usize) -> usize {
             ast.obj(local).*.ty = ty
         }
     } else if cursor.consume(names.P_ASSIGN) {
-        init = initializeFrom(local, address, ty, expr.assign(), token)
+        init = initializeFrom(local, address, ty, assignWithin(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    if hasDestructor(ty) { state.pushCleanup(local) }
-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
+    state.setAggregate(outer)
+    return localMade(local, init, height, token)
+}
+
+// The statement making the local `local` by `init`: the temporaries bound
+// to its reference members live as long (extendBound; the cleanup stack
+// was `height` high before), and it is on the cleanup stack after them
+// when it has a destructor.
+fn localMade(local: usize, init: usize, height: usize, token: usize) -> usize {
+    const before = extendBound(local, token)
+    const made = extended(before, init, height, token)
+    if hasDestructor(ast.obj(local).*.ty) { state.pushCleanup(local) }
+    return statementOf(listed(local, made, token), token)
 }
 
 // `auto x = value`, the value read already: the statement making x
 // (0 for none); x on the cleanup stack when it has a destructor.
 pub fn localObjectFrom(local: usize, value: usize, token: usize) -> usize {
     const ty = ast.obj(local).*.ty
+    const height = state.cleanupCount()
     var init: usize = 0
     if isObjectType(ty) {
+        const outer = state.aggregate()
+        state.setAggregate(local)
         init = initializeFrom(local, addressOf(variable(local, token), token), ty, value, token)
-        if hasDestructor(ty) { state.pushCleanup(local) }
+        state.setAggregate(outer)
     } else {
+        if isClassType(ty) { takeBound(value, local) }
         init = typed(ast.binary(ast.ASSIGN, variable(local, token), value, token))
     }
-    return statementOf(listed(local, flushTemporaries(init, false, token), token), token)
+    return localMade(local, init, height, token)
 }
 
 // -fexceptions: after `made` (the expression making the local `local`),
@@ -7049,6 +7705,35 @@ fn newGuard(token: usize) -> usize {
     return flag
 }
 
+// The constructions from the cell `first` to the cell `last`
+// (program.addGlobalInit) of the object `o`, which every unit that uses
+// it defines: `if (!guard) { guard = 1; ... }` with its guard variable,
+// `_ZGV` and its name, one of the program's as the object is.
+pub fn onceForProgram(o: usize, first: usize, last: usize) -> usize {
+    const token = ast.obj(o).*.token
+    const symbol = base.nameOf(ast.obj(o).*.symbol)
+    const mangled = symbol.length > 2 && symbol[0] == 95 && symbol[1] == 90
+    const name = if mangled { symbol[2..symbol.length] } else { base.join(base.decimal(@intCast(u64, symbol.length)), symbol) }
+    const savedName = staticGuardName
+    staticGuardName = base.intern(base.join("_ZGV", name))
+    const flag = newGuard(token)
+    staticGuardName = savedName
+    const made = types.pointerTo(types.ucharOf())
+    const guard = ast.make(ast.IF, token)
+    ast.node(guard).*.cond = typed(ast.unary(ast.NOT, deref(typing.cast(addressOf(variable(flag, token), token), made), token), token))
+    const then = ast.make(ast.BLOCK, token)
+    const set = typed(ast.binary(ast.ASSIGN, deref(typing.cast(addressOf(variable(flag, token), token), made), token), number(1, types.ucharOf(), token), token))
+    appendStatement(then, ast.unary(ast.EXPR_STMT, set, token))
+    var cell = first
+    while true {
+        appendStatement(then, statementOf(base.getWord(cell), token))
+        if cell == last { break }
+        cell = base.getWord(cell + 8)
+    }
+    ast.node(guard).*.then = then
+    return statementExpression(guard, token)
+}
+
 // `init` run once whatever the threads: `if (!made) { if
 // (__mlxcc_guard_acquire(guard)) { init; __mlxcc_guard_release(guard); } }`.
 fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
@@ -7074,6 +7759,26 @@ fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
 // time its declaration runs (a guard beside it says so); the statement.
 // `static T *p = f();` in a function: the assignment made the first
 // time the declaration runs (a guard beside it says so); the statement.
+// The static object `o` made by `init`: with the temporaries bound to its
+// reference members, which live as long.
+fn staticMade(o: usize, init: usize, token: usize) -> usize {
+    const before = extendBound(o, token)
+    return flushTemporaries(if before != 0 { sequence(before, init, token) } else { init }, false, token)
+}
+
+// `assigned`, a reference in the static object `o` assigned: what it is
+// bound to is static too.
+pub fn boundStatically(o: usize, assigned: usize) -> usize {
+    const token = ast.tokenOf(assigned)
+    const before = extendReference(o, ast.node(assigned).*.rhs, token)
+    return if before != 0 { typed(sequence(before, assigned, token)) } else { assigned }
+}
+
+pub fn staticReference(o: usize, bound: usize, assigned: usize, token: usize) -> usize {
+    const before = extendReference(o, bound, token)
+    return staticLocalOnce(if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
+}
+
 pub fn staticLocalOnce(assignments: usize, token: usize) -> usize {
     const flag = newGuard(token)
     return onceGuarded(flag, flushTemporaries(assignments, false, token), token)
@@ -7097,6 +7802,8 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
     const flag = newGuard(token)
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(o)
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
@@ -7107,11 +7814,12 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         init = braceInitializer(address, ty, token)
         staticListArrays = outerStatic
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(expr.assign(), 0), 1, token)
+        init = construct(address, ty, argumentList(assignWithin(), 0), 1, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    init = flushTemporaries(init, false, token)
+    state.setAggregate(outer)
+    init = staticMade(o, init, token)
     if isNothing(init) { return 0 }
     // (A constexpr one made at compile time when its constructor can be
     // run on constants, as a global's is.)
@@ -7284,13 +7992,15 @@ pub fn globalObject(o: usize, token: usize) -> void {
     }
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
+    const outer = state.aggregate()
+    state.setAggregate(o)
     if cursor.consume(names.P_LPAREN) {
         const args = readArguments(names.P_RPAREN)
         init = construct(address, ty, args.0, args.1, token)
     } else if bracedCopyAhead(ty) {
         // `T x { f() }`, f giving a T: as `T x = f()`.
         cursor.advance()
-        const value = expr.assign()
+        const value = assignWithin()
         const ignoredComma = cursor.consume(names.P_COMMA)
         cursor.expect(names.P_RBRACE)
         init = construct(address, ty, argumentList(value, 0), 1, token)
@@ -7314,18 +8024,19 @@ pub fn globalObject(o: usize, token: usize) -> void {
             if size > 0 { ast.obj(o).*.initData = base.alloc(@intCast(usize, size)) }
         }
     } else if cursor.consume(names.P_ASSIGN) {
-        const value = expr.assign()
+        const value = assignWithin()
         init = construct(address, ty, argumentList(value, 0), 1, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
-    init = flushTemporaries(init, false, token)
+    state.setAggregate(outer)
+    init = staticMade(o, init, token)
     if !isNothing(init) {
         typing.addType(init)
         // (Made at compile time when its constructor can be run on
         // constants: a constexpr object's bytes.)
         if !interp.constantObject(o, init) {
-            program.addGlobalInit(init)
+            program.addGlobalInit(o, init)
             ast.obj(o).*.runtimeInit = true
         }
     }
@@ -7717,74 +8428,59 @@ pub fn rangeFor(n: usize, token: usize) -> usize {
     cursor.expect(names.P_RPAREN)
     typing.addType(range)
     const rangeTy = ast.typeOf(range)
-    // The range by its address (a temporary is kept for the loop).
-    if !typing.isLvalue(range) && isClassType(rangeTy) {
-        const held = newTemp(rangeTy, token)
-        const made = construct(addressOf(variable(held, token), token), rangeTy, argumentList(consumed(range), 0), 1, token)
-        if hasDestructor(rangeTy) { state.pushCleanup(held) }
-        range = ast.binary(ast.COMMA, made, variable(held, token), token)
-        ast.node(range).*.ty = rangeTy
-    }
+    // `auto &&range = expression;`: by its address, what it is bound to
+    // kept for the loop, the expression's other temporaries ended before
+    // it (C++23, P2718: kept for the loop too).
+    const init = ast.make(ast.BLOCK, token)
     const holder = newTemp(types.pointerTo(rangeTy), token)
-    const keep = typed(ast.binary(ast.ASSIGN, variable(holder, token), addressOf(range, token), token))
-    var first: usize = 0
-    var last: usize = 0
-    if types.kind(rangeTy) == types.ARRAY {
-        const element = types.baseOf(rangeTy)
-        first = typing.cast(variable(holder, token), types.pointerTo(element))
-        last = typed(expr.newAdd(typing.cast(variable(holder, token), types.pointerTo(element)), number(types.at(rangeTy).*.arrayLength, types.longOf(), token), token))
-    } else {
-        const object = deref(variable(holder, token), token)
-        const beginFn = findMethod(rangeTy, base.intern("begin"))
-        const endFn = findMethod(rangeTy, base.intern("end"))
-        if beginFn != 0 && endFn != 0 {
-            first = expr.buildCall(methodNode(beginFn, addressOf(object, token), token), 0, 0, token)
-            last = expr.buildCall(methodNode(endFn, addressOf(object, token), token), 0, 0, token)
-        } else {
+    const height = state.cleanupCount()
+    const bound = typing.toReference(range, types.referenceTo(rangeTy))
+    const before = extendReference(holder, bound, token)
+    if standard.cppYear >= 2023 {
+        orderTemporaries(bound)
+        extendPending()
+    }
+    const keep = ast.binary(ast.ASSIGN, variable(holder, token), bound, token)
+    ast.node(keep).*.ty = types.pointerTo(rangeTy)
+    appendStatement(init, initializerStatement(before, keep, height, token))
+    // `auto it = begin; auto stop = end;`, each a declaration of its own:
+    // the first one's temporaries end before the second is made.
+    const array = types.kind(rangeTy) == types.ARRAY
+    var beginFn: usize = 0
+    var endFn: usize = 0
+    var member = false
+    if !array {
+        beginFn = findMethod(rangeTy, base.intern("begin"))
+        endFn = findMethod(rangeTy, base.intern("end"))
+        member = beginFn != 0 && endFn != 0
+        if !member {
             // begin(range) and end(range) of the class's namespace
             // (filesystem::directory_iterator's).
-            const beginFree = namespaceFunction(rangeTy, base.intern("begin"), token)
-            const endFree = namespaceFunction(rangeTy, base.intern("end"), token)
-            if beginFree == 0 || endFree == 0 { tokens.errorAt(token, "the range has no begin() and end()") }
-            first = expr.buildCall(beginFree, argumentList(object, 0), 1, token)
-            last = expr.buildCall(endFree, argumentList(deref(variable(holder, token), token), 0), 1, token)
+            beginFn = namespaceFunction(rangeTy, base.intern("begin"), token)
+            endFn = namespaceFunction(rangeTy, base.intern("end"), token)
+            if beginFn == 0 || endFn == 0 { tokens.errorAt(token, "the range has no begin() and end()") }
         }
     }
-    typing.addType(first)
-    typing.addType(last)
+    const first = typed(if array { typing.cast(variable(holder, token), types.pointerTo(types.baseOf(rangeTy))) } else { rangeEnd(beginFn, holder, member, token) })
     const iteratorTy = ast.typeOf(first)
+    const it = newTemp(iteratorTy, token)
+    appendStatement(init, localObjectFrom(it, first, token))
+    const last = typed(if array { expr.newAdd(typing.cast(variable(holder, token), types.pointerTo(types.baseOf(rangeTy))), number(types.at(rangeTy).*.arrayLength, types.longOf(), token), token) } else { rangeEnd(endFn, holder, member, token) })
     // (end() may give a sentinel of another type, compared with the
     // iterator: WebCore's ElementChildRange's `std::nullptr_t end()`.)
     var sentinelTy = types.unqualified(types.referenced(ast.typeOf(last)))
     if types.kind(sentinelTy) == types.ARRAY || types.kind(sentinelTy) == types.FUNC || types.compatible(sentinelTy, types.unqualified(types.referenced(iteratorTy))) { sentinelTy = iteratorTy }
-    const it = newTemp(iteratorTy, token)
     const stop = newTemp(sentinelTy, token)
-    const init = ast.make(ast.BLOCK, token)
-    appendStatement(init, ast.unary(ast.EXPR_STMT, keep, token))
-    if isClassType(iteratorTy) {
-        // Iterators of a class: made from begin() and end() (copied by
-        // their constructors, destroyed after the loop).
-        // (One flush for both: the temporaries of end()'s call are
-        // pending already while begin()'s result is made.)
-        const madeFirst = initializeFrom(it, addressOf(variable(it, token), token), iteratorTy, first, token)
-        const madeLast = if isClassType(sentinelTy) { initializeFrom(stop, addressOf(variable(stop, token), token), sentinelTy, last, token) } else { typed(ast.binary(ast.ASSIGN, variable(stop, token), last, token)) }
-        const both = typed(ast.binary(ast.COMMA, madeFirst, madeLast, token))
-        appendStatement(init, ast.unary(ast.EXPR_STMT, flushTemporaries(both, false, token), token))
-        if hasDestructor(iteratorTy) { state.pushCleanup(it) }
-        if isClassType(sentinelTy) && hasDestructor(sentinelTy) { state.pushCleanup(stop) }
-    } else {
-        appendStatement(init, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(it, token), first, token)), token))
-        appendStatement(init, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(stop, token), last, token)), token))
-    }
+    appendStatement(init, localObjectFrom(stop, last, token))
     ast.node(n).*.init = init
     // (As `it != stop` is read: `!(it == stop)` for an iterator with
     // operator== alone, C++20's rewritten candidate.)
     const differs = typed(expr.binaryNode(ast.NE, "!=", variable(it, token), variable(stop, token), token))
-    ast.node(n).*.cond = differs
+    ast.node(n).*.cond = flushTemporaries(toCondition(differs), true, token)
     var step = unaryOperator("++", variable(it, token), false, token)
     if step == 0 { step = expr.toAssign(expr.newAdd(expr.incrementedObject(variable(it, token)), number(1, types.intOf(), token), token)) }
     typing.addType(step)
-    ast.node(n).*.inc = step
+    ast.node(n).*.inc = flushTemporaries(step, false, token)
     // The body: x from *it, then the statement, then x unmade.
     var current = unaryOperator("*", variable(it, token), false, token)
     if current == 0 { current = deref(variable(it, token), token) }
@@ -7810,40 +8506,61 @@ pub fn rangeFor(n: usize, token: usize) -> usize {
         elementTy = if types.isReference(declaredTy) { types.referenceTo(inferred) } else { inferred }
     }
     scope.enter()
-    const height = state.cleanupCount()
-    state.setLoopCleanups(height)
+    const outside = state.cleanupCount()
+    state.setLoopCleanups(outside)
     const body = ast.make(ast.BLOCK, token)
     if structured {
         bindStructured(body, baseType, bindsByReference, bindingNames, bindingNameCount, current, token)
         const statement = stmt.statement()
         typing.addType(statement)
         appendStatement(body, statement)
-        appendStatement(body, leaveScope(height, token))
+        appendStatement(body, leaveScope(outside, token))
         scope.leave()
         ast.node(n).*.then = body
         return n
     }
     const local = decl.newLocal(tokens.name(nameToken), elementTy, nameToken)
-    var made: usize = 0
-    if types.isReference(elementTy) {
-        const target = ast.variableNode(local, token)
-        ast.node(target).*.ty = elementTy
-        made = ast.binary(ast.ASSIGN, target, typing.toReference(current, elementTy), token)
-        ast.node(made).*.ty = elementTy
-    } else if isObjectType(elementTy) {
-        made = construct(addressOf(variable(local, token), token), elementTy, argumentList(current, 0), 1, token)
-        if hasDestructor(elementTy) { state.pushCleanup(local) }
-    } else {
-        made = typed(ast.binary(ast.ASSIGN, variable(local, token), current, token))
-    }
-    appendStatement(body, statementOf(flushTemporaries(made, false, token), token))
+    appendStatement(body, if types.isReference(elementTy) { referenceMade(local, current, token) } else { localObjectFrom(local, current, token) })
     const statement = stmt.statement()
     typing.addType(statement)
     appendStatement(body, statement)
-    appendStatement(body, leaveScope(height, token))
+    appendStatement(body, leaveScope(outside, token))
     scope.leave()
     ast.node(n).*.then = body
     return n
+}
+
+// `begin()` or `end()` (the function `f`, a `member` or not) of the range
+// whose address `holder` has.
+fn rangeEnd(f: usize, holder: usize, member: bool, token: usize) -> usize {
+    const object = deref(variable(holder, token), token)
+    if member { return expr.buildCall(methodNode(f, addressOf(object, token), token), 0, 0, token) }
+    return expr.buildCall(f, argumentList(object, 0), 1, token)
+}
+
+// The statement binding the reference `local` to `value`, a temporary it
+// is bound to living as long.
+fn referenceMade(local: usize, value: usize, token: usize) -> usize {
+    const ty = ast.obj(local).*.ty
+    const height = state.cleanupCount()
+    const bound = typing.toReference(value, ty)
+    const before = extendReference(local, bound, token)
+    const target = ast.variableNode(local, token)
+    ast.node(target).*.ty = ty
+    const made = ast.binary(ast.ASSIGN, target, bound, token)
+    ast.node(made).*.ty = ty
+    return initializerStatement(before, made, height, token)
+}
+
+// Every temporary of the expression read put on the cleanup stack, in the
+// order they were made.
+fn extendPending() -> void {
+    var c = state.temporariesSince(0)
+    state.setTemporaries(0)
+    while c != 0 {
+        if !ast.obj(state.cellNode(c)).*.noDestroy { state.pushCleanup(state.cellNode(c)) }
+        c = state.cellNext(c)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8057,7 +8774,7 @@ fn tupleLike(ty: usize) -> bool {
 // Binds the names to the parts of `value` (`baseType` the declaration's
 // specifiers, `isRef` whether it said `&` or `&&`): a hidden variable
 // holds the value (or refers to it), each name refers to its part (an
-// array's element, std::get<i> of a tuple, a data member otherwise).
+// array's element, std::get<i> of a tuple) or is it (a data member).
 // The statements go to `block`.
 pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, count: usize, value: usize, token: usize) -> void {
     typing.addType(value)
@@ -8074,11 +8791,7 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
         const referName = if copied { base.intern(base.join(base.nameOf(hiddenName), "_source")) } else { hiddenName }
         const refTy = types.referenceTo(valueTy)
         const hidden = decl.newLocal(referName, refTy, token)
-        const target = ast.variableNode(hidden, token)
-        ast.node(target).*.ty = refTy
-        const made = ast.binary(ast.ASSIGN, target, typing.toReference(value, refTy), token)
-        ast.node(made).*.ty = refTy
-        appendStatement(block, statementOf(flushTemporaries(made, false, token), token))
+        appendStatement(block, referenceMade(hidden, value, token))
         if copied {
             const copy = decl.newLocal(hiddenName, plain, token)
             var e: i64 = 0
@@ -8172,6 +8885,14 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
             tail = madePunct(tail, ".", names.P_DOT)
             tail = madeIdent(tail, types.member(member).*.name)
             member = types.member(member).*.next
+            const named = partExpression(start, tail)
+            // (A const object's member is const, but a mutable one, and
+            // what a reference refers to.)
+            const isConst = types.isConst(valueTy) && ast.kindOf(named) == ast.MEMBER && !types.member(ast.node(named).*.member).*.isMutable
+            const local = decl.newLocal(tokens.name(nameToken), if isConst { types.constOf(ast.typeOf(named)) } else { ast.typeOf(named) }, nameToken)
+            ast.obj(local).*.part = named
+            i += 1
+            continue
         }
         const part = if getter == 3 { qualifiedGet(getterSpace, i, hiddenName) } else { partExpression(start, tail) }
         if getter != 0 && !types.isReference(ast.typeOf(part)) {
@@ -8184,11 +8905,7 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
         }
         const refTy = types.referenceTo(types.referenced(ast.typeOf(part)))
         const local = decl.newLocal(tokens.name(nameToken), refTy, nameToken)
-        const target = ast.variableNode(local, nameToken)
-        ast.node(target).*.ty = refTy
-        const made = ast.binary(ast.ASSIGN, target, typing.toReference(part, refTy), nameToken)
-        ast.node(made).*.ty = refTy
-        appendStatement(block, statementOf(flushTemporaries(made, false, nameToken), nameToken))
+        appendStatement(block, referenceMade(local, part, nameToken))
         i += 1
     }
 }
@@ -8525,10 +9242,16 @@ fn withoutThis(fnType: usize) -> usize {
     return t
 }
 
-// `&C::m` after the `&`: a pointer to the member (a data member's
-// offset plus one, a member function's address; a virtual one is
-// called as the class's own), 0 with the cursor unmoved when the name is
-// no non-static member of a class.
+// `&C::m` after the `&`: a pointer to the member, of the class that
+// declares it (typing.cast moves it to a derived class's); 0 with the
+// cursor unmoved when the name is no non-static member of a class.
+//
+// A pointer to a member is a word, 0 the null one: a data member's offset
+// plus one; a member function's address, for a virtual one the offset of
+// its vtable entry plus one (odd, where functions start at even
+// addresses), and in the high 16 bits what is added to the object's
+// address to have the part `this` points to (memberThrough), signed: 0
+// but for a base after the class's first.
 pub fn memberPointerConstant() -> usize {
     if !decl.startsQualified() { return 0 }
     const start = cursor.save()
@@ -8547,8 +9270,7 @@ pub fn memberPointerConstant() -> usize {
     const name = tokens.name(nameToken)
     var m = expr.findMember(classTy, name)
     // (A base's member, `&CSSPrimitiveValue::m_hasCachedCSSText` declared
-    // in CSSValue: a pointer to a member of that base, as C++ types it;
-    // typing.cast moves it to a derived class's.)
+    // in CSSValue: a pointer to a member of that base.)
     var owner = classTy
     var steps: u32 = 0
     while m != 0 && types.member(m).*.isBase && steps < 32 {
@@ -8565,21 +9287,45 @@ pub fn memberPointerConstant() -> usize {
     const o = memberOf(classTy, name)
     if o != 0 && ast.obj(o).*.isFunction && !ast.obj(o).*.isStaticMember {
         cursor.advance()
-        ast.obj(o).*.isReferenced = true
-        template.ensureDefined(o)
-        if ast.obj(o).*.isVirtual {
-            // A virtual function: its vtable entry's offset plus one (odd,
-            // where functions start at even addresses), called through
-            // the object's vtable (memberThrough).
-            const v = ast.number(8 + ast.obj(o).*.slot * 16 + 1, nameToken)
-            ast.node(v).*.ty = types.memberPointerTo(classTy, withoutThis(ast.obj(o).*.ty))
-            return v
-        }
-        const n = ast.unary(ast.ADDR, ast.variableNode(o, nameToken), nameToken)
-        ast.node(n).*.ty = types.memberPointerTo(classTy, withoutThis(ast.obj(o).*.ty))
-        return n
+        return pointerToMember(o, classTy, nameToken)
     }
     cursor.restore(start)
+    return 0
+}
+
+// The pointer to the member function `o`, named in the class `classTy`.
+fn pointerToMember(o: usize, classTy: usize, token: usize) -> usize {
+    ast.obj(o).*.isReferenced = true
+    template.ensureDefined(o)
+    const declaring = if ast.obj(o).*.classType != 0 { ast.obj(o).*.classType } else { classTy }
+    const pointer = types.memberPointerTo(declaring, withoutThis(ast.obj(o).*.ty))
+    if ast.obj(o).*.isVirtual {
+        const v = ast.number(8 + ast.obj(o).*.slot * 16 + 1, token)
+        ast.node(v).*.ty = pointer
+        ast.node(v).*.variable = o
+        return v
+    }
+    const n = ast.unary(ast.ADDR, ast.variableNode(o, token), token)
+    ast.node(n).*.ty = pointer
+    return n
+}
+
+// `&C::f` of several overloads (the first one, in `pointer`) for a pointer
+// of type `ty`: the overload of its signature, as a pointer to it; 0 when
+// it is the one named, or none is.
+pub fn overloadPointedTo(pointer: usize, ty: usize) -> usize {
+    var o: usize = 0
+    if ast.kindOf(pointer) == ast.NUM { o = ast.node(pointer).*.variable }
+    if ast.kindOf(pointer) == ast.ADDR && ast.kindOf(ast.node(pointer).*.lhs) == ast.VAR { o = ast.node(ast.node(pointer).*.lhs).*.variable }
+    const signature = types.baseOf(ty)
+    if o == 0 || types.kind(signature) != types.FUNC || !ast.obj(o).*.isFunction || ast.obj(o).*.nextOverload == 0 { return 0 }
+    var each = o
+    while each != 0 {
+        if ast.obj(each).*.template == 0 && !ast.obj(each).*.isStaticMember && decl.sameSignature(withoutThis(ast.obj(each).*.ty), signature) {
+            return if each == o { 0 } else { pointerToMember(each, types.memberClassOf(ast.typeOf(pointer)), ast.tokenOf(pointer)) }
+        }
+        each = ast.obj(each).*.nextOverload
+    }
     return 0
 }
 
@@ -8598,8 +9344,9 @@ pub fn memberThrough(given: usize, arrow: bool, pm: usize, token: usize) -> usiz
     const target = types.baseOf(pmTy)
     const classTy = types.memberClassOf(pmTy)
     if types.kind(target) == types.FUNC {
-        // The function: the pointer itself, or for a virtual one (odd)
-        // the object's vtable entry it gives the offset of plus one, the
+        // The object's address moved by the pointer's high 16 bits, the
+        // rest the function: itself, or for a virtual one (odd) the
+        // object's vtable entry it gives the offset of plus one, the
         // object's address adjusted by the entry's delta. (The object,
         // the first argument, is evaluated before the callee.)
         const fnPointer = types.pointerTo(withThis(classTy, target))
@@ -8612,7 +9359,13 @@ pub fn memberThrough(given: usize, arrow: bool, pm: usize, token: usize) -> usiz
         const objectClass = types.unqualified(ast.typeOf(object))
         if isClassType(objectClass) && !sameClass(objectClass, classTy) && isBaseOf(classTy, objectClass) { objectAddress = typing.cast(objectAddress, types.pointerTo(classTy)) }
         const keepObject = typed(ast.binary(ast.ASSIGN, variable(heldObject, token), typing.cast(objectAddress, bytes), token))
-        const keepPointer = typed(ast.binary(ast.ASSIGN, variable(heldPointer, token), typing.cast(pm, types.longOf()), token))
+        const heldWord = newTemp(types.longOf(), token)
+        const keepWord = typed(ast.binary(ast.ASSIGN, variable(heldWord, token), typing.cast(pm, types.longOf()), token))
+        const lowBits = typed(ast.binary(ast.SHR, typed(ast.binary(ast.SHL, variable(heldWord, token), number(16, types.longOf(), token), token)), number(16, types.longOf(), token), token))
+        const keepLow = typed(ast.binary(ast.ASSIGN, variable(heldPointer, token), lowBits, token))
+        const highBits = typed(ast.binary(ast.SHR, typed(ast.binary(ast.SUB, variable(heldWord, token), variable(heldPointer, token), token)), number(48, types.longOf(), token), token))
+        const moveObject = typed(ast.binary(ast.ASSIGN, variable(heldObject, token), typed(ast.binary(ast.ADD, variable(heldObject, token), highBits, token)), token))
+        const keepPointer = typed(ast.binary(ast.COMMA, keepWord, typed(ast.binary(ast.COMMA, keepLow, moveObject, token)), token))
         const isVirtual = typed(ast.binary(ast.BITAND, variable(heldPointer, token), number(1, types.longOf(), token), token))
         const vtable = deref(typing.cast(variable(heldObject, token), types.pointerTo(bytes)), token)
         const entry = typed(ast.binary(ast.ADD, vtable, typed(ast.binary(ast.SUB, variable(heldPointer, token), number(1, types.longOf(), token), token)), token))
@@ -9293,28 +10046,17 @@ pub fn binaryOperator(op: []const u8, lhs: usize, rhs: usize, token: usize) -> u
     const enums = !isClassType(lt) && !isClassType(rt)
     if enums && !isEnumType(lt) && !isEnumType(rt) { return 0 }
     const name = operatorFunction(op)
-    // `a << b`, `a >> b`, `a = b`, `a op= b` evaluate a before b (C++17):
-    // an object a is taken by its address first (arguments are
-    // evaluated last to first).
-    var sequenced = base.same(op, "<<") || base.same(op, ">>") || base.same(op, "=")
-    if op.length >= 2 && op[op.length - 1] == 61 && !base.same(op, "==") && !base.same(op, "!=") && !base.same(op, "<=") && !base.same(op, ">=") { sequenced = true }
-    if enums { sequenced = false }
-    var left = lhs
-    var before: usize = 0
-    if sequenced && typing.isLvalue(lhs) {
-        const holder = newTemp(types.pointerTo(lt), token)
-        before = typed(ast.binary(ast.ASSIGN, variable(holder, token), addressOf(lhs, token), token))
-        left = deref(variable(holder, token), token)
-        // (A temporary stays an rvalue taken by its address.)
-        if expr.isRvalueArgument(lhs) { ast.node(left).*.xvalue = true }
-    }
+    // C++17: `a << b`, `a >> b`, `a && b`, `a || b`, `a, b` evaluate a
+    // first, `a = b` and `a op= b` b (as the others: gcc's order).
+    const leftFirst = base.same(op, "<<") || base.same(op, ">>") || base.same(op, "&&") || base.same(op, "||") || base.same(op, ",")
+    const notation: u8 = if leftFirst { expr.OPERATOR_LEFT_FIRST } else { expr.OPERATOR }
     var call: usize = 0
     if isClassType(lt) {
         const m = findMethod(lt, name)
         var chosen: usize = 0
         var chosenScore: i64 = -1
         if m != 0 {
-            const full = argumentList(addressOf(left, token), rhs)
+            const full = argumentList(addressOf(lhs, token), rhs)
             chosen = bestOf(m, 0, full, 2)
             // (An object of the class itself, or of a class derived from
             // it, is assigned by the copy or move assignment: declared
@@ -9341,32 +10083,25 @@ pub fn binaryOperator(op: []const u8, lhs: usize, rhs: usize, token: usize) -> u
         if member != 0 && !base.same(op, "=") && freeBindsBetter(member, name, lhs, rhs) { member = 0 }
         if member != 0 && member != chosen {
             template.useInstance(member)
-            call = expr.buildCall(methodNode(member, addressOf(left, token), token), argumentList(rhs, 0), 1, token)
+            call = expr.operatorCall(notation, methodNode(member, addressOf(lhs, token), token), argumentList(rhs, 0), 1, token)
         }
         if call == 0 && member != 0 && member == chosen {
-            const address = addressOf(left, token)
-            call = expr.buildCall(methodNode(m, address, token), argumentList(rhs, 0), 1, token)
+            const address = addressOf(lhs, token)
+            call = expr.operatorCall(notation, methodNode(m, address, token), argumentList(rhs, 0), 1, token)
         }
     }
     // (`operator=` is a member only: the one of a class around, found by
     // the free functions' lookup inside it, is not a candidate.)
     if call == 0 && !base.same(op, "=") {
         const free = freeFunctions(name, lhs, rhs)
-        const full = argumentList(left, rhs)
+        const full = argumentList(lhs, rhs)
         var chosen = bestOfThree(free.0, free.1, templateInstance, full, 2)
         if enums && chosen != 0 && !takesEnum(chosen, lt, rt) { chosen = 0 }
         if chosen != 0 && builtinBetter(op, chosen, lhs, rhs) { chosen = 0 }
         if chosen != 0 && chosen == templateInstance { template.useInstance(chosen) }
-        if chosen != 0 { call = expr.buildCall(methodNode(chosen, 0, token), full, 2, token) }
+        if chosen != 0 { call = expr.operatorCall(notation, methodNode(chosen, 0, token), full, 2, token) }
     }
-    if call == 0 || before == 0 { return call }
-    typing.addType(call)
-    const n = ast.binary(ast.COMMA, before, call, token)
-    ast.node(n).*.ty = ast.typeOf(call)
-    // (An rvalue reference returned stays an xvalue: `s << a << b` of an
-    // rvalue stream.)
-    ast.node(n).*.xvalue = ast.node(call).*.xvalue
-    return n
+    return call
 }
 
 // Whether the built-in operator `op` takes (lhs, rhs) better than the
@@ -9654,7 +10389,7 @@ pub fn assignOperator(lhs: usize, rhs: usize, token: usize) -> usize {
         const instance = template.candidateInstance(record, argumentList(rhs, 0), 1, 0)
         if instance != 0 && expr.argumentScore(instance, argumentList(rhs, 0), 1) > chosenScore {
             template.useInstance(instance)
-            return expr.buildCall(methodNode(instance, addressOf(lhs, token), token), argumentList(rhs, 0), 1, token)
+            return expr.operatorCall(expr.OPERATOR, methodNode(instance, addressOf(lhs, token), token), argumentList(rhs, 0), 1, token)
         }
     }
     // (`operator=(C &&) = default` beside a declared copy assignment:
@@ -9664,7 +10399,7 @@ pub fn assignOperator(lhs: usize, rhs: usize, token: usize) -> usize {
     }
     if chosen != 0 {
         const address = addressOf(lhs, token)
-        return expr.buildCall(methodNode(m, address, token), argumentList(rhs, 0), 1, token)
+        return expr.operatorCall(expr.OPERATOR, methodNode(m, address, token), argumentList(rhs, 0), 1, token)
     }
     // (No assignment takes the object as it is and one takes another
     // class it converts to: an rvalue of dEQP's MovePtr, whose
@@ -9679,7 +10414,7 @@ pub fn assignOperator(lhs: usize, rhs: usize, token: usize) -> usize {
             const bindsValue = pt != 0 && !(types.kind(pt) == types.REF && !types.isRvalueReference(pt) && !types.isConst(types.referenced(pt)))
             if bindsValue && isClassType(target) && !sameClass(target, ty) && !sameClass(target, ast.typeOf(rhs)) && !isBaseOf(target, ast.typeOf(rhs)) {
                 const made = classConversion(rhs, target)
-                if made != 0 { return expr.buildCall(methodNode(f, addressOf(lhs, token), token), argumentList(made, 0), 1, token) }
+                if made != 0 { return expr.operatorCall(expr.OPERATOR, methodNode(f, addressOf(lhs, token), token), argumentList(made, 0), 1, token) }
             }
             f = ast.obj(f).*.nextOverload
         }
@@ -10187,7 +10922,9 @@ fn arrayElements(block: usize, result: usize, n: usize, ty: usize, args: usize, 
         const rest = typed(ast.binary(ast.SUB, variable(n, token), number(@intCast(i64, count), types.longOf(), token), token))
         const loop = countedLoop(rest, token)
         const at = typed(ast.binary(ast.ADD, variable(loop.1, token), number(@intCast(i64, count), types.longOf(), token), token))
-        ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, construct(typed(expr.newAdd(variable(result, token), at, token)), ty, 0, 0, token), token)
+        const outer = state.takeTemporaries()
+        const made = construct(typed(expr.newAdd(variable(result, token), at, token)), ty, 0, 0, token)
+        ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, ended(made, outer, token), token)
         appendStatement(block, loop.0)
     }
 }
@@ -11183,13 +11920,24 @@ fn makeTable(name: u32, t: usize, offset: i64, isVirtual: bool, rootOffset: i64,
     var s = at(t).*.virtuals
     while s != 0 {
         const f = state.cellNode(s)
-        var chosen = finalOverrider(walk, f, t, offset, layout)
+        // (A function `t` has of its primary base: overridden for that
+        // subobject, a virtual one's by a class beside `t` too: `struct A
+        // { virtual int f(); }; struct B : virtual A { int f(); }; struct
+        // C : virtual B {};`, A's place being C's.)
+        var target = t
+        var targetOffset = offset
+        while ownOverride(target, f) == 0 && at(target).*.primary != 0 {
+            const next = info(at(target).*.primary)
+            if at(target).*.primaryVirtual { targetOffset = vbaseOffsetIn(layout, next) }
+            target = next
+        }
+        var chosen = finalOverrider(walk, f, target, targetOffset, layout)
         var place = overriderOffset
         if chosen == 0 {
             chosen = f
             place = offset
         }
-        head = prefixedEntry(table, head, slot, chosen, place - offset)
+        head = prefixedEntry(table, head, slot, covariantEntry(chosen, types.baseOf(ast.obj(f).*.ty)), place - offset)
         slot += 1
         s = state.cellNext(s)
     }
@@ -11539,16 +12287,7 @@ fn makeBase(where: usize, ty: usize, m: usize, c: usize, sub: usize, from: u8, i
         var zero = nothing(token)
         if given != 0 && base.getWord(given + 16) == 0 && valueInitZeroes(m) { zero = zeroAt(where, nonVirtualSize(info(ty)), token) }
         pendingVtt = sub
-        if given != 0 && types.member(m).*.isVirtual {
-            // (Its temporaries, kept apart, unmade after it.)
-            const outer = state.takeTemporaries()
-            state.setTemporaries(base.getWord(given + 32))
-            const made = flushTemporaries(construct(where, ty, base.getWord(given + 8), base.getWord(given + 16), token), false, token)
-            state.setTemporaries(outer)
-            return sequence(zero, made, token)
-        }
-        if given != 0 { return sequence(zero, construct(where, ty, base.getWord(given + 8), base.getWord(given + 16), token), token) }
-        return construct(where, ty, 0, 0, token)
+        return sequence(zero, givenConstruct(where, ty, given, token), token)
     }
     if from == FROM_SOURCE {
         const part = ast.unary(ast.MEMBER, deref(variable(source, token), token), token)
@@ -11560,7 +12299,7 @@ fn makeBase(where: usize, ty: usize, m: usize, c: usize, sub: usize, from: u8, i
     }
     pendingVtt = sub
     if from == FROM_INHERITED && sameClass(ty, at(c).*.inheritedFrom) { return construct(where, ty, args, count, token) }
-    return construct(where, ty, 0, 0, token)
+    return givenConstruct(where, ty, 0, token)
 }
 
 // makeBases for a construction made in place (an implicit constructor):
@@ -11842,7 +12581,10 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&initOffset), @sizeOf(@typeOf(initOffset)))
     base.keepState(@intFromPtr(&bracedType), @sizeOf(@typeOf(bracedType)))
     base.keepState(@intFromPtr(&bracedManyType), @sizeOf(@typeOf(bracedManyType)))
-    base.keepState(@intFromPtr(&keptTemporary), @sizeOf(@typeOf(keptTemporary)))
+    base.keepState(@intFromPtr(&sought), @sizeOf(@typeOf(sought)))
+    base.keepState(@intFromPtr(&soughtCount), @sizeOf(@typeOf(soughtCount)))
+    base.keepState(@intFromPtr(&foundInOrder), @sizeOf(@typeOf(foundInOrder)))
+    base.keepState(@intFromPtr(&foundCount), @sizeOf(@typeOf(foundCount)))
     base.keepState(@intFromPtr(&movedOut), @sizeOf(@typeOf(movedOut)))
     base.keepState(@intFromPtr(&memberAccessHidden), @sizeOf(@typeOf(memberAccessHidden)))
     base.keepState(@intFromPtr(&memberAccessClass), @sizeOf(@typeOf(memberAccessClass)))
@@ -11860,6 +12602,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&comparedCount), @sizeOf(@typeOf(comparedCount)))
     base.keepState(@intFromPtr(&comparedFloating), @sizeOf(@typeOf(comparedFloating)))
     base.keepState(@intFromPtr(&defaultedCount), @sizeOf(@typeOf(defaultedCount)))
+    base.keepState(@intFromPtr(&orderedLists), @sizeOf(@typeOf(orderedLists)))
     base.keepState(@intFromPtr(&memberwiseCopy), @sizeOf(@typeOf(memberwiseCopy)))
     base.keepState(@intFromPtr(&braceCount), @sizeOf(@typeOf(braceCount)))
     base.keepState(@intFromPtr(&initializerListName), @sizeOf(@typeOf(initializerListName)))

@@ -64,22 +64,63 @@ pub fn isConstant(n: usize) -> bool {
     if k == ast.DEREF && interp.isReferenceCall(node.*.lhs) {
         // (Of an object that is no constant address, a constexpr local:
         // the whole read computed, `*info.category`.)
-        if !argumentsConstant(node.*.lhs) && wholeExpression(n) { return interp.wholeValue(n).0 }
+        if !argumentsConstant(node.*.lhs) && wholeExpression(n) { return numberComputed(n, interp.wholeValue(n)) }
+        if interp.isFunctionMember(ast.typeOf(n)) { return argumentsConstant(node.*.lhs) && numberComputed(n, constantCall(node.*.lhs)) }
         return isConstant(node.*.lhs)
     }
     if k == ast.FUNCALL {
         // C++: a constexpr function called with constants.
         const constantArguments = argumentsConstant(n)
-        if !constantArguments && wholeCall(n) { return interp.wholeValue(n).0 }
+        if !constantArguments && wholeCall(n) { return numberComputed(n, interp.wholeValue(n)) }
         if !interp.isConstantCall(n, constantArguments) { return false }
-        return constantCall(n).0
+        return numberComputed(n, constantCall(n))
     }
-    if wholeExpression(n) { return interp.wholeValue(n).0 }
+    if wholeExpression(n) { return numberComputed(n, interp.wholeValue(n)) }
     // A float or double member of a constant object (`range.min <= 0`
     // in a constraint, `range` a class's static constexpr Range):
     // floatValue reads its bytes.
     if k == ast.MEMBER && (types.kind(ast.typeOf(n)) == types.DOUBLE || types.kind(ast.typeOf(n)) == types.FLOAT) && types.member(node.*.member).*.bitWidth == 0 { return literalMember(n).0 != 0 }
     return false
+}
+
+// Whether `n` was computed, to a number (not to a pointer to a member
+// function with the function's address in it).
+fn numberComputed(n: usize, computed: (bool, i64)) -> bool {
+    return computed.0 && !interp.holdsFunction(ast.typeOf(n), computed.1)
+}
+
+// The pointer to a member function `n` where it is constant: whether it
+// is, and the evaluator's word for it (interp.holdsFunction).
+pub fn functionMember(n: usize) -> (bool, i64) {
+    const outerSoft = softFailures
+    const outerFailed = failed
+    softFailures = true
+    failed = false
+    const word = evaluate(n)
+    const known = !failed
+    softFailures = outerSoft
+    failed = outerFailed
+    return -> (known, word)
+}
+
+// The relocation of the constant global `o`, a pointer to a member
+// function holding the function's address; 0 for none.
+pub fn functionMemberOf(o: usize) -> usize {
+    const obj = ast.obj(o)
+    if obj.*.isLocal || obj.*.isFunction || obj.*.runtimeInit || !interp.isFunctionMember(obj.*.ty) { return 0 }
+    if !(types.isConst(obj.*.ty) || obj.*.isConstexpr) { return 0 }
+    return obj.*.relocations
+}
+
+// Its value: the function (`target`) and the bits added to its address,
+// or as a number, for the evaluator, its word for both.
+fn functionWord(n: usize, function: usize, bits: i64, allowAddress: bool) -> i64 {
+    if allowAddress {
+        target = function
+        return bits
+    }
+    if (bits & interp.TAGS) != 0 { notConstant(n) }
+    return interp.OPAQUE | bits | @intCast(i64, function)
 }
 
 // Whether `n` is an integer member or element read (`f(a).x`,
@@ -263,6 +304,9 @@ pub fn constGlobal(o: usize) -> bool {
     const obj = ast.obj(o)
     if obj.*.hasConstValue { return true }
     if obj.*.isLocal || obj.*.isFunction || obj.*.initData == 0 || obj.*.isTentative { return false }
+    // (Not one set when the program starts, `const int n = f();`, nor an
+    // address as a number: its bytes are zeros.)
+    if obj.*.runtimeInit || obj.*.relocations != 0 { return false }
     return types.isConst(obj.*.ty) && !types.isVolatile(obj.*.ty) && types.isInteger(obj.*.ty) && !types.isWide(obj.*.ty)
 }
 
@@ -466,10 +510,11 @@ fn readWord(data: usize, size: i64) -> u64 {
 
 // The `ty` at `offset` in the compound literal `o`: an address (its
 // relocation's target and addend) or the bytes' number.
-fn literalValue(o: usize, offset: i64, ty: usize) -> i64 {
+fn literalValue(n: usize, o: usize, offset: i64, ty: usize, allowAddress: bool) -> i64 {
     var r = ast.obj(o).*.relocations
     while r != 0 {
         if ast.relocation(r).*.offset == offset {
+            if interp.isFunctionMember(ty) { return functionWord(n, ast.relocation(r).*.target, ast.relocation(r).*.addend, allowAddress) }
             target = ast.relocation(r).*.target
             return ast.relocation(r).*.addend
         }
@@ -506,19 +551,23 @@ fn value(n: usize, allowAddress: bool) -> i64 {
         // GNU C: a member of a compound literal at file scope
         // (`(CONFIG).config_ptr`): the value its bytes hold.
         const place = literalMember(n)
-        if place.0 != 0 { return literalValue(place.0, place.1, ty) }
+        if place.0 != 0 { return literalValue(n, place.0, place.1, ty, allowAddress) }
     }
     if k == ast.VAR && constGlobal(node.*.variable) { return constGlobalValue(node.*.variable) }
+    if k == ast.VAR && functionMemberOf(node.*.variable) != 0 {
+        const r = ast.relocation(functionMemberOf(node.*.variable))
+        return functionWord(n, r.*.target, r.*.addend, allowAddress)
+    }
     if k == ast.DEREF && constElementArray(n) != 0 { return constElementValue(n) }
     if k == ast.DEREF && interp.isReferenceCall(node.*.lhs) {
         if !argumentsConstant(node.*.lhs) && wholeExpression(n) {
             const whole = interp.wholeValue(n)
             if !whole.0 { notConstant(n) }
-            return whole.1
+            return evaluatedPointer(n, whole.1, allowAddress)
         }
         const referenced = constantCall(node.*.lhs)
         if !referenced.0 { notConstant(n) }
-        return truncated(referenced.1, ty)
+        return evaluatedPointer(n, truncated(referenced.1, ty), allowAddress)
     }
     if k == ast.FUNCALL && allowAddress {
         // A captureless lambda converted to a pointer to a function (in a
@@ -639,6 +688,7 @@ fn value(n: usize, allowAddress: bool) -> i64 {
         if types.isFloat(ast.typeOf(inner)) && types.isInteger(ty) { return integerOf(inner, ty) }
         return truncated(value(inner, allowAddress), ty)
     }
+    if k == ast.ADDR && !allowAddress && interp.isFunctionMember(ty) && ast.kindOf(node.*.lhs) == ast.VAR { return functionWord(n, ast.node(node.*.lhs).*.variable, 0, false) }
     if k == ast.ADDR { return addressOf(node.*.lhs, allowAddress) }
     if (k == ast.MEMBER || k == ast.DEREF) && !allowAddress && wholeExpression(n) {
         const computed = interp.wholeValue(n)
@@ -741,6 +791,10 @@ fn integerOf(n: usize, ty: usize) -> i64 {
 // constant std::array in a table: JSC's HashTable of a generated binding);
 // anything else is no constant.
 fn evaluatedPointer(n: usize, v: i64, allowAddress: bool) -> i64 {
+    if allowAddress && interp.holdsFunction(ast.typeOf(n), v) {
+        target = interp.functionHeld(v)
+        return interp.bitsHeld(v)
+    }
     // (A number's high bits are no tags: -128 has them all.)
     if types.kind(ast.typeOf(n)) != types.PTR || (v & interp.TAGS) == 0 { return v }
     if !allowAddress { notConstant(n) }

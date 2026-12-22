@@ -543,9 +543,12 @@ overloads of their own, constructors (initializer lists, member default
 initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
-`break` and `continue`), for temporaries at the end of their
-expression, for parameters passed by value, by `delete` and
-`delete[]`, static data members and static member functions, nested
+`break`, `continue` and `goto`), for temporaries at the end of their
+expression (one a reference is bound to, or whose member or element it
+is bound to, a reference member set by braces too, lives as long as the
+reference: `extendBound`, in a static object of its own for a static
+one; the array behind an `initializer_list` as long as the list it
+initializes), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
 classes, enums and typedefs of a class, friends (declared in the class,
 defined there too), operator functions as members or free functions
 (argument-dependent lookup for the latter: `operator<<` of a stream's
@@ -556,7 +559,9 @@ references to a derived class convert to its base), virtual functions
 (`_ZTV...`, weak) whose pointer is the object's first word. A returned
 local is moved out, not copied; a class returned by value comes back
 through the caller's buffer; a global object is constructed when the
-program starts (`__mlxcc_init_unit`). Templates (`template.mlx`): class
+program starts (`__mlxcc_init_unit`), an inline variable or a static
+member several units define once, by the first of them (its guard
+`_ZGV...` is one of the program's too). Templates (`template.mlx`): class
 templates with type and integer parameters (`vector<int>`,
 `Box<double, 2>`, nested `List<List<int> >`, the `>>` closing two),
 their members defined inside or outside the class, function templates
@@ -572,9 +577,15 @@ member functions of an instance are read only when first called (so
 template parameters may have defaults. Also: conversion operators
 (`operator bool()`, used in conditions, `!`, `&&`, casts and
 arguments), the range-based `for` over arrays and anything with
-`begin()` and `end()`, `auto` (with `&` and `*`) from the initializer,
-and the left operand of `<<`, `>>` and assignments evaluated before the
-right one, as C++17 says; the temporaries of a branch of `&&`, `||` or
+`begin()` and `end()` (the range bound as `auto &&range = expression;`:
+its other temporaries end before the loop, in C++23 after it), `auto`
+(with `&` and `*`) from the initializer, and the orders of evaluation
+C++17 fixes (a call's object and callee before its arguments, the right
+side of an assignment before the left one, the left operand of `<<` and
+`>>` and the array of a subscript first, an overloaded operator as the
+built-in one, a braced list from the first to the last also as a
+constructor's arguments; `ast.Node.order`, other arguments from the last
+to the first as g++'s); the temporaries of a branch of `&&`, `||` or
 `?:` live and die within it. A function and a function template of one
 name are overloads of each other (`<string>`'s `operator==` next to
 `<vector>`'s template), a function winning a tie. Explicit
@@ -768,13 +779,20 @@ a `T &` parameter; a constructor template's brace initializers
 names the expanded parameter pack (`-> decltype(f(as...))`)
 (`tests/cpp/members.cpp`). Pointers to members (`int P::*`, `int
 (P::*)(int) const`, `&P::x`, `&P::f`, `obj.*pm`, `p->*pm`, calls
-through them, `R T::*` deduced in templates; a data member's pointer
-is its offset plus one, a member function's its address (functions
-start at 16), a virtual one's its vtable entry's offset plus one, odd,
-called through the object's vtable as Itanium has it;
-`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`). The
-detection idiom (`struct has_size<T, void_t<decltype(declval<T>()
-.size())>>`): a partial specialization's arguments that deduction
+through them, `R T::*` deduced in templates; one of a base's member
+converted to a derived class's, and back; `&P::f` of overloads the one
+of the pointer's signature; a data member's pointer is
+its offset plus one, a member function's its address (functions start
+at 16), a virtual one's its vtable entry's offset plus one, odd, called
+through the object's vtable as Itanium has it, either with what is
+added to `this` for a base after the class's first in the high 16 bits:
+8 bytes, where Itanium's pair takes 16, so a `sizeof` differs and no
+such pointer is passed to code of another compiler;
+`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`,
+`tests/cpp/memberconversions.cpp`, `tests/cpp/memberfunctionpointers.cpp`,
+`tests/cpp/memberfunctionconstants.cpp`,
+`tests/cpp/memberoverloads.cpp`). The detection idiom
+(`struct has_size<T, void_t<decltype(declval<T>().size())>>`): a partial specialization's arguments that deduction
 passes over are read again with the parameters deduced and must name
 what was given (`tests/cpp/detection.cpp`); in a pattern a dependent
 `decltype(...)` and a trailing return type are known per instance
@@ -974,6 +992,12 @@ class has implicitly when a base's is virtual, is made (when a vtable
 holding it is used, or it is called: at the end of the unit, a member's
 class complete by then), so `delete` through a base unmakes the whole
 object (`tests/cpp/virtualdtors.cpp`, `tests/cpp/secondarycalls.cpp`).
+A function whose covariant result is not the overridden one's as it is
+(the base returned is not at the start of the derived class, or is a
+virtual one) is in the base's slot by an entry that converts the result,
+the ABI's covariant return thunk (`_ZTch0_h16_...`), and has a slot of
+its own beside it (`tests/cpp/covariantreturns.cpp`); a variadic one is
+refused.
 
 Virtual bases (`cpp.mlx`'s section of that name) are laid out as the
 Itanium ABI says, as g++ lays them out: the primary base (the first

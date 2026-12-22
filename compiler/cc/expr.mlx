@@ -32,8 +32,9 @@ const exceptions = @import("./exceptions.mlx")
 pub var inTemplateArguments = false
 
 // The value of the variable `o`: a C++ reference's is the object it
-// refers to.
+// refers to, a structured binding's the member it names.
 pub fn variableValue(o: usize, token: usize) -> usize {
+    if ast.obj(o).*.part != 0 { return ast.placeAgain(ast.obj(o).*.part, token) }
     const n = ast.variableNode(o, token)
     if types.isReference(ast.obj(o).*.ty) {
         ast.node(n).*.ty = ast.obj(o).*.ty
@@ -1105,9 +1106,43 @@ fn compound(kind: u8, op: []const u8, lhs: usize, token: usize) -> usize {
             }
         }
     }
+    // (C++17: the right operand before the left one. Kept in a temporary
+    // unless the back ends' order, the left operand's address, the right
+    // operand, the left one's value, gives the same.)
+    if standard.cpp && !withoutEffect(rhs) && !(unchangingPlace(lhs) && kind != ast.SHL && kind != ast.SHR) {
+        const kept = keptValue(rhs, token)
+        return ast.binary(ast.COMMA, kept.0, compoundOf(kind, lhs, kept.1, token), token)
+    }
+    return compoundOf(kind, lhs, rhs, token)
+}
+
+fn compoundOf(kind: u8, lhs: usize, rhs: usize, token: usize) -> usize {
     if kind == ast.ADD { return toAssign(newAdd(lhs, rhs, token)) }
     if kind == ast.SUB { return toAssign(newSub(lhs, rhs, token)) }
     return toAssign(ast.binary(kind, lhs, rhs, token))
+}
+
+// Whether no expression changes which object the lvalue `n` names: a
+// named object, or a part of one or of `*this`.
+fn unchangingPlace(n: usize) -> bool {
+    var e = n
+    while ast.kindOf(e) == ast.MEMBER { e = ast.node(e).*.lhs }
+    if ast.kindOf(e) == ast.VAR { return true }
+    return ast.kindOf(e) == ast.DEREF && unchanging(ast.node(e).*.lhs)
+}
+
+// The value of `n` in a temporary: the assignment, and the temporary.
+fn keptValue(n: usize, token: usize) -> (usize, usize) {
+    typing.addType(n)
+    var ty = types.unqualified(types.referenced(ast.typeOf(n)))
+    if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+    if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+    const tmp = temporary(ty, token)
+    const kept = ast.binary(ast.ASSIGN, ast.variableNode(tmp, token), n, token)
+    typing.addType(kept)
+    const value = ast.variableNode(tmp, token)
+    typing.addType(value)
+    return -> (kept, value)
 }
 
 // An expression read ahead (`auto x = value`'s value, read for its type):
@@ -1232,178 +1267,187 @@ pub fn conditional() -> usize {
     }
     const n = ast.make(ast.COND, token)
     ast.node(n).*.cond = if standard.cpp { cpp.toCondition(condition) } else { condition }
-    var outer = state.takeTemporaries()
-    const thenOuter = outer
-    const thenValue = expression()
-    const thenMoves = cpp.movableTemporary(thenValue)
-    var thenHeld: usize = 0
-    if thenMoves {
-        const moved = cpp.movedBranch(thenValue, outer)
-        ast.node(n).*.then = moved.0
-        thenHeld = moved.1
-    } else {
-        ast.node(n).*.then = branch(thenValue, outer)
-        ast.node(n).*.cond = resetBefore(ast.node(n).*.cond)
-    }
+    // (C++: each side's temporaries apart, for what the conversions below
+    // add to them.)
+    const outer = state.takeTemporaries()
+    var thenValue = expression()
+    const thenRvalue = standard.cpp && isRvalueArgument(thenValue)
+    var thenTemporaries = state.takeTemporaries()
     cursor.expect(names.P_COLON)
-    outer = state.takeTemporaries()
     var elsValue = conditional()
-    var convertThen = false
-    if standard.cpp {
-        // A class on one side, another type on the other: that one
-        // converted to the class (`c ? slot.getValue() :
-        // slot.getterSetter()`, a JSValue made from the pointer).
-        typing.addType(thenValue)
-        typing.addType(elsValue)
-        const tt = types.unqualified(types.referenced(ast.typeOf(thenValue)))
-        var et = types.unqualified(types.referenced(ast.typeOf(elsValue)))
-        if cpp.isClassType(et) && !cpp.isClassType(tt) && types.kind(tt) != types.VOID && !types.isNullptr(tt) && cpp.implicitConversionTo(et, tt) != 0 {
-            // The class converted to the other side's type (`proc ? proc
-            // : [](void *) {}`, the lambda a function pointer).
-            const converted = cpp.convertFrom(elsValue, tt)
-            if converted != 0 {
-                elsValue = converted
-                typing.addType(elsValue)
-                et = types.unqualified(types.referenced(ast.typeOf(elsValue)))
-            }
-        }
-        if cpp.isClassType(tt) && !cpp.isClassType(et) && types.kind(et) != types.VOID {
-            if !types.isNullptr(et) && cpp.implicitConversionTo(tt, et) != 0 && !cpp.convertible(et, tt) {
-                // The class converted to the other side's type when no
-                // constructor makes it of that (`isNull() ? literal :
-                // data()`, an ASCIILiteral and a const char * in WebCore's
-                // SQLiteDatabase: a const char *).
-                convertThen = true
-            } else {
-                elsValue = cpp.temporaryObject(tt, cpp.argumentList(elsValue, 0), 1, token)
-            }
-        }
-        if !thenMoves && cpp.isClassType(et) && !cpp.isClassType(tt) && types.kind(tt) != types.VOID && cpp.hasDestructor(et) {
-            return cpp.convertedConditional(n, elsValue, outer, et, token)
-        }
-        // An lvalue of a class on one side, on the other a class with a
-        // conversion operator to a reference of it (`c ? *contextOrigin :
-        // SecurityOrigin::create(url)`, a Ref<T> with `operator T&()`):
-        // that side converted, an lvalue of the class too ([expr.cond]),
-        // before a constructor of the other class is thought of (Ref's
-        // Ref(T&) takes no const lvalue).
-        if cpp.isClassType(tt) && cpp.isClassType(et) && !cpp.sameClassPublic(tt, et) && !cpp.isBaseOf(tt, et) && !cpp.isBaseOf(et, tt) {
-            if typing.isLvalue(thenValue) && !typing.isLvalue(elsValue) && !thenMoves {
+    if !standard.cpp {
+        ast.node(n).*.then = thenValue
+        ast.node(n).*.els = elsValue
+        return n
+    }
+    var elsTemporaries: usize = 0
+    typing.addType(thenValue)
+    typing.addType(elsValue)
+    const tt = types.unqualified(types.referenced(ast.typeOf(thenValue)))
+    const et = types.unqualified(types.referenced(ast.typeOf(elsValue)))
+    const thenClass = cpp.isClassType(tt)
+    const elsClass = cpp.isClassType(et)
+    // The class the two sides make a prvalue of; 0 when they do not.
+    var made: usize = 0
+    if thenClass && elsClass {
+        const thenObject = typing.isLvalue(thenValue) && !thenRvalue
+        const elsObject = typing.isLvalue(elsValue) && !isRvalueArgument(elsValue)
+        if cpp.sameClassPublic(tt, et) || cpp.isBaseOf(tt, et) || cpp.isBaseOf(et, tt) {
+            // Two objects (or two xvalues) of the class, or of one derived
+            // from it: the one chosen, below; else a prvalue made from the
+            // side chosen, an object of it moved or copied (`c ?
+            // std::move(a) : T()`).
+            const bothXvalues = isXvalue(thenValue) && isXvalue(elsValue)
+            if !(thenObject && elsObject) && !bothXvalues { made = if cpp.isBaseOf(et, tt) && !cpp.sameClassPublic(tt, et) { et } else { tt } }
+        } else {
+            // An lvalue of a class on one side, on the other a class with a
+            // conversion operator to a reference of it (`c ? *contextOrigin :
+            // SecurityOrigin::create(url)`, a Ref<T> with `operator T&()`):
+            // that side converted, an lvalue of the class too ([expr.cond]),
+            // before a constructor of the other class is thought of (Ref's
+            // Ref(T&) takes no const lvalue).
+            var bound = false
+            if thenObject && !elsObject {
                 const converted = cpp.classConversion(elsValue, tt)
                 if converted != 0 {
                     typing.addType(converted)
                     if typing.isLvalue(converted) {
                         elsValue = converted
-                        et = types.unqualified(types.referenced(ast.typeOf(elsValue)))
+                        bound = true
                     }
                 }
-            } else if typing.isLvalue(elsValue) && !typing.isLvalue(thenValue) && !thenMoves {
+            } else if elsObject && !thenObject {
+                elsTemporaries = state.takeTemporaries()
+                state.setTemporaries(thenTemporaries)
                 const converted = cpp.classConversion(thenValue, et)
                 if converted != 0 {
                     typing.addType(converted)
                     if typing.isLvalue(converted) {
-                        ast.node(n).*.then = branch(converted, thenOuter)
-                        ast.node(n).*.cond = resetBefore(ast.node(n).*.cond)
+                        thenValue = converted
+                        bound = true
                     }
                 }
+                thenTemporaries = state.takeTemporaries()
+                state.setTemporaries(elsTemporaries)
+            }
+            if !bound {
+                // One made from the other (`u ? std::nullopt :
+                // std::optional<int>(4)`): that one, made from either.
+                const toThen = cpp.convertible(et, tt) || cpp.implicitConversionTo(et, tt) != 0
+                const toEls = cpp.convertible(tt, et) || cpp.implicitConversionTo(tt, et) != 0
+                if toEls && !toThen { made = et }
+                if toThen && !toEls { made = tt }
             }
         }
-        // Two classes, one made from the other (`u ? std::nullopt :
-        // std::optional<int>(4)`): that one, the result made from either.
-        if cpp.isClassType(tt) && cpp.isClassType(et) && !cpp.sameClassPublic(tt, et) && !cpp.isBaseOf(tt, et) && !cpp.isBaseOf(et, tt) {
-            if cpp.convertible(tt, et) && !cpp.convertible(et, tt) { return cpp.convertedConditional(n, elsValue, outer, et, token) }
-            if cpp.convertible(et, tt) && !cpp.convertible(tt, et) { elsValue = cpp.temporaryObject(tt, cpp.argumentList(elsValue, 0), 1, token) }
+    } else if (thenClass || elsClass) && types.kind(tt) != types.VOID && types.kind(et) != types.VOID {
+        // A class on one side, another type on the other: that one converted
+        // to the class (`c ? slot.getValue() : slot.getterSetter()`, a
+        // JSValue made from the pointer).
+        made = if thenClass { tt } else { et }
+        if elsClass && !types.isNullptr(tt) && cpp.implicitConversionTo(et, tt) != 0 {
+            // The class converted to the other side's type (`proc ? proc
+            // : [](void *) {}`, the lambda a function pointer).
+            const converted = cpp.convertFrom(elsValue, tt)
+            if converted != 0 {
+                elsValue = converted
+                made = 0
+            }
+        } else if thenClass && !types.isNullptr(et) && cpp.implicitConversionTo(tt, et) != 0 && !cpp.convertible(et, tt) {
+            // (The other way round, when no constructor makes the class of
+            // that: `isNull() ? literal : data()`, an ASCIILiteral and a
+            // const char * in WebCore's SQLiteDatabase: a const char *.)
+            elsTemporaries = state.takeTemporaries()
+            state.setTemporaries(thenTemporaries)
+            const converted = cpp.convertFrom(thenValue, et)
+            if converted != 0 {
+                thenValue = converted
+                made = 0
+            }
+            thenTemporaries = state.takeTemporaries()
+            state.setTemporaries(elsTemporaries)
         }
     }
-    if standard.cpp && !thenMoves && cpp.movableTemporary(elsValue) && cpp.isClassType(ast.typeOf(thenValue)) && typing.isLvalue(thenValue) && cpp.sameClassPublic(ast.typeOf(thenValue), ast.typeOf(elsValue)) {
-        // `c ? std::move(a) : T()` (or `c ? a : T()`): a prvalue, made
-        // from the object by its move (or copy) constructor, moved from
-        // the other branch's temporary.
-        return cpp.convertedConditional(n, elsValue, outer, types.unqualified(ast.typeOf(thenValue)), token)
+    // A prvalue is made in one temporary by either side, whose place is
+    // chosen by what is initialized from it (cpp.madeAt), as of `T(args)`;
+    // one of a class copied by its bytes is the side's own value.
+    var result: usize = 0
+    if made != 0 && !cpp.isTriviallyCopyable(made) { result = cpp.prvalueTemporary(made, token) }
+    elsTemporaries = state.takeTemporaries()
+    state.setTemporaries(thenTemporaries)
+    if result != 0 {
+        thenValue = cpp.makeResult(result, thenValue, token)
+    } else if made != 0 && !cpp.sameClassPublic(tt, made) {
+        thenValue = cpp.temporaryObject(made, cpp.argumentList(thenValue, 0), 1, token)
     }
-    if standard.cpp && thenMoves && !cpp.movableTemporary(elsValue) && typing.isLvalue(elsValue) && cpp.sameClassPublic(ast.typeOf(thenValue), ast.typeOf(elsValue)) {
-        // (The other way round: `c ? T() : std::move(a)`.)
-        return cpp.movedThenConditional(n, elsValue, outer, types.unqualified(ast.typeOf(thenValue)), token)
-    }
-    if thenMoves && cpp.movableTemporary(elsValue) && cpp.sameClassPublic(ast.typeOf(thenValue), ast.typeOf(elsValue)) {
-        // `c ? RefPtr<L>(x) : RefPtr<L>()`: one result the expression
-        // destroys, whichever branch made it.
-        const moved = cpp.movedBranch(elsValue, outer)
-        ast.node(n).*.els = moved.0
-        return cpp.movedConditional(n, types.unqualified(ast.typeOf(thenValue)), token)
-    }
-    ast.node(n).*.els = branch(elsValue, outer)
+    var then = branch(thenValue, outer)
     ast.node(n).*.cond = resetBefore(ast.node(n).*.cond)
-    if thenMoves { cpp.undoMovedBranch(thenHeld) }
-    if convertThen {
-        typing.addType(ast.node(n).*.els)
-        const converted = cpp.convertFrom(ast.node(n).*.then, types.unqualified(types.referenced(ast.typeOf(ast.node(n).*.els))))
-        if converted != 0 { ast.node(n).*.then = converted }
+    thenTemporaries = state.takeTemporaries()
+    state.setTemporaries(elsTemporaries)
+    if result != 0 {
+        elsValue = cpp.makeResult(result, elsValue, token)
+    } else if made != 0 && !cpp.sameClassPublic(et, made) {
+        elsValue = cpp.temporaryObject(made, cpp.argumentList(elsValue, 0), 1, token)
     }
-    if standard.cpp {
-        // (The other way round: the then side converted to the class.)
-        typing.addType(ast.node(n).*.then)
-        typing.addType(ast.node(n).*.els)
-        const tt = types.unqualified(types.referenced(ast.typeOf(ast.node(n).*.then)))
-        const et = types.unqualified(types.referenced(ast.typeOf(ast.node(n).*.els)))
-        // (Made after the branch was read: only of a class without a
-        // destructor, whose temporary needs no end.)
-        if cpp.isClassType(et) && !cpp.isClassType(tt) && types.kind(tt) != types.VOID && !cpp.hasDestructor(et) {
-            ast.node(n).*.then = cpp.temporaryObject(et, cpp.argumentList(ast.node(n).*.then, 0), 1, token)
-        }
+    var els = branch(elsValue, thenTemporaries)
+    ast.node(n).*.cond = resetBefore(ast.node(n).*.cond)
+    ast.node(n).*.then = then
+    ast.node(n).*.els = els
+    if result != 0 {
+        typing.addType(n)
+        return cpp.resultMade(result, n, token)
     }
-    if standard.cpp {
-        // Lvalues of one class on both sides: an lvalue, `*(c ? &x : &y)`
-        // (a `T &` binds to it: `Ref { c ? *a : *b }`).
-        var then = ast.node(n).*.then
-        var els = ast.node(n).*.els
-        typing.addType(then)
-        typing.addType(els)
-        var tt = ast.typeOf(then)
-        var et = ast.typeOf(els)
-        // (Temporaries on both sides, `c ? RefPtr<L>(x) : RefPtr<L>()`:
-        // a prvalue.)
-        const temporaries = isRvalueArgument(then) && isRvalueArgument(els)
-        if cpp.isClassType(tt) && cpp.isClassType(et) && typing.isLvalue(then) && typing.isLvalue(els) && !temporaries && !cpp.sameClassPublic(tt, et) && types.isConst(tt) == types.isConst(et) {
-            // A class and a class derived from it: an lvalue of the
-            // base (`proxy ? *proxy : *this`, a typeface and a FreeType
-            // one).
-            const tu = types.unqualified(tt)
-            const eu = types.unqualified(et)
-            if cpp.isBaseOf(tu, eu) {
-                const part = cpp.baseObject(els, types.at(tu).*.name, token)
-                if part != 0 {
-                    els = part
-                    typing.addType(els)
-                    et = ast.typeOf(els)
-                }
-            } else if cpp.isBaseOf(eu, tu) {
-                const part = cpp.baseObject(then, types.at(eu).*.name, token)
-                if part != 0 {
-                    then = part
-                    typing.addType(then)
-                    tt = ast.typeOf(then)
-                }
+    typing.addType(then)
+    typing.addType(els)
+    var thenType = ast.typeOf(then)
+    var elsType = ast.typeOf(els)
+    if made != 0 || !cpp.isClassType(thenType) || !cpp.isClassType(elsType) || !typing.isLvalue(then) || !typing.isLvalue(els) { return n }
+    // Two objects of one class: the one chosen, `*(c ? &x : &y)` (a `T &`
+    // binds to it: `Ref { c ? *a : *b }`); of a class and a class derived
+    // from it, an lvalue of the base (`proxy ? *proxy : *this`, a typeface
+    // and a FreeType one). An xvalue when both are.
+    const moving = isXvalue(then) && isXvalue(els)
+    if !cpp.sameClassPublic(thenType, elsType) {
+        const tu = types.unqualified(thenType)
+        const eu = types.unqualified(elsType)
+        if cpp.isBaseOf(tu, eu) {
+            const part = cpp.baseObject(els, types.at(tu).*.name, token)
+            if part != 0 {
+                els = part
+                typing.addType(els)
+                elsType = ast.typeOf(els)
+            }
+        } else if cpp.isBaseOf(eu, tu) {
+            const part = cpp.baseObject(then, types.at(eu).*.name, token)
+            if part != 0 {
+                then = part
+                typing.addType(then)
+                thenType = ast.typeOf(then)
             }
         }
-        if cpp.isClassType(tt) && typing.isLvalue(then) && typing.isLvalue(els) && !temporaries && cpp.sameClassPublic(tt, et) {
-            // (One const: a const lvalue, `c ? doc->securityOrigin() :
-            // frame->constOrigin()` for a `Ref` deducing Ref<const T>.)
-            const both = types.isConst(tt) == types.isConst(et)
-            const target = types.pointerTo(types.constOf(types.unqualified(tt)))
-            ast.node(n).*.then = ast.unary(ast.ADDR, then, token)
-            ast.node(n).*.els = ast.unary(ast.ADDR, els, token)
-            if !both {
-                ast.node(n).*.then = typing.cast(ast.node(n).*.then, target)
-                ast.node(n).*.els = typing.cast(ast.node(n).*.els, target)
-            }
-            typing.addType(n)
-            const object = ast.unary(ast.DEREF, n, token)
-            typing.addType(object)
-            return object
-        }
+        if !cpp.sameClassPublic(thenType, elsType) { return n }
     }
-    return n
+    // (One const: a const lvalue, `c ? doc->securityOrigin() :
+    // frame->constOrigin()` for a `Ref` deducing Ref<const T>.)
+    ast.node(n).*.then = ast.unary(ast.ADDR, then, token)
+    ast.node(n).*.els = ast.unary(ast.ADDR, els, token)
+    if types.isConst(thenType) != types.isConst(elsType) {
+        const target = types.pointerTo(types.constOf(types.unqualified(thenType)))
+        ast.node(n).*.then = typing.cast(ast.node(n).*.then, target)
+        ast.node(n).*.els = typing.cast(ast.node(n).*.els, target)
+    }
+    typing.addType(n)
+    const object = ast.unary(ast.DEREF, n, token)
+    typing.addType(object)
+    ast.node(object).*.xvalue = moving
+    return object
+}
+
+// Whether `n` is an xvalue: an object to be moved from (`std::move(a)`,
+// also after a comma).
+fn isXvalue(n: usize) -> bool {
+    var x = n
+    while !ast.node(x).*.xvalue && ast.kindOf(x) == ast.COMMA { x = ast.node(x).*.rhs }
+    return ast.node(x).*.xvalue
 }
 
 // An operand that may not be evaluated (the right one of && and ||, a
@@ -1856,8 +1900,8 @@ fn castWith(operand: usize, ty: usize, reinterpret: bool) -> usize {
         typing.addType(operand)
         const from = types.unqualified(ast.typeOf(operand))
         const prvalue = !ast.node(operand).*.xvalue && isRvalueArgument(operand)
-        const sameTemporary = prvalue && cpp.isClassType(from) && cpp.sameClassPublic(from, ty)
-        if !sameTemporary && types.kind(from) != types.VOID {
+        if prvalue && cpp.isClassType(from) && cpp.sameClassPublic(from, ty) && types.isConst(ast.typeOf(operand)) == types.isConst(ty) { return operand }
+        if types.kind(from) != types.VOID {
             const args = base.alloc(16)
             base.putWord(args, operand)
             return cpp.functionalCast(ty, args, 1, ast.tokenOf(operand))
@@ -1878,7 +1922,10 @@ fn castWith(operand: usize, ty: usize, reinterpret: bool) -> usize {
 pub fn isRvalueArgument(n: usize) -> bool {
     if ast.node(n).*.xvalue { return true }
     var holder = n
-    if ast.kindOf(holder) == ast.COMMA { holder = ast.node(holder).*.rhs }
+    while ast.kindOf(holder) == ast.COMMA {
+        holder = ast.node(holder).*.rhs
+        if ast.node(holder).*.xvalue { return true }
+    }
     if ast.kindOf(holder) == ast.VAR && state.isPendingTemporary(ast.node(holder).*.variable) { return true }
     // `T{...}`, `T(args)` of a class without a destructor: the
     // temporary made.
@@ -1964,7 +2011,7 @@ fn unary() -> usize {
         const n = ast.make(ast.LABEL_ADDR, token)
         ast.node(n).*.name = tokens.name(cursor.expectIdent())
         ast.node(n).*.ty = types.pointerTo(types.voidOf())
-        state.addGoto(n)
+        state.addGoto(n, 0)
         return n
     }
     if cursor.consume(names.P_AMP) {
@@ -3204,10 +3251,84 @@ fn incompatibleArgument(number: usize, callee: usize, expected: usize, given: us
     return typing.incompatible(base.join(head, " (expected "), expected, " but argument is of type ", given, ")")
 }
 
+// The next call made is an operator in operator notation (`a + b`, not
+// `a.operator+(b)`): its operands are evaluated as the built-in
+// operator's are, the left one first for OPERATOR_LEFT_FIRST.
+pub const OPERATOR: u8 = 1
+pub const OPERATOR_LEFT_FIRST: u8 = 2
+var operatorNotation: u8 = 0
+
+pub fn operatorCall(notation: u8, callee: usize, args: usize, count: usize, token: usize) -> usize {
+    operatorNotation = notation
+    return buildCall(callee, args, count, token)
+}
+
+// Whether evaluating `n` changes nothing another expression reads (the
+// temporaries it makes are its own).
+fn withoutEffect(n: usize) -> bool {
+    if n == 0 { return true }
+    const node = ast.node(n)
+    const k = node.*.kind
+    if k == ast.NUM || k == ast.VAR { return true }
+    if k == ast.MEMBER || k == ast.ADDR || k == ast.DEREF || k == ast.CAST || k == ast.NEG || k == ast.NOT || k == ast.BITNOT || k == ast.BITCAST { return withoutEffect(node.*.lhs) }
+    if k == ast.COND { return withoutEffect(node.*.cond) && withoutEffect(node.*.then) && withoutEffect(node.*.els) }
+    if k == ast.ASSIGN {
+        const to = node.*.lhs
+        return ast.kindOf(to) == ast.VAR && ast.obj(ast.node(to).*.variable).*.isLocal && ast.obj(ast.node(to).*.variable).*.name == 0 && withoutEffect(node.*.rhs)
+    }
+    if k >= ast.ADD && k <= ast.LE || k == ast.COMMA || k == ast.LOGAND || k == ast.LOGOR { return withoutEffect(node.*.lhs) && withoutEffect(node.*.rhs) }
+    return false
+}
+
+// Whether no expression changes the value of `n`: a constant, the
+// address of a named object or of a part of it, `this`.
+fn unchanging(n: usize) -> bool {
+    var e = n
+    while true {
+        const k = ast.kindOf(e)
+        if k == ast.NUM { return true }
+        if k == ast.CAST {
+            e = ast.node(e).*.lhs
+        } else if k == ast.ADDR {
+            e = ast.node(e).*.lhs
+            while ast.kindOf(e) == ast.MEMBER { e = ast.node(e).*.lhs }
+            if ast.kindOf(e) == ast.VAR { return true }
+            if ast.kindOf(e) != ast.DEREF { return false }
+            e = ast.node(e).*.lhs
+        } else {
+            return k == ast.VAR && ast.obj(ast.node(e).*.variable).*.name == names.K_THIS
+        }
+    }
+    return false
+}
+
+// The order (ast.Node.order) of the call `n` of `order`, 0 when its
+// operands give the same in any: each changes nothing, or all but one
+// cannot be changed.
+fn neededOrder(n: usize, order: u8) -> u8 {
+    if order == 0 { return 0 }
+    var effects: usize = 0
+    var changing: usize = 0
+    var a = ast.node(n).*.args
+    if order & ast.ORDER_CALLEE != 0 {
+        if !withoutEffect(ast.node(n).*.lhs) { effects += 1 }
+        if !unchanging(ast.node(n).*.lhs) { changing += 1 }
+    }
+    while a != 0 {
+        if !withoutEffect(a) { effects += 1 }
+        if !unchanging(a) { changing += 1 }
+        a = ast.node(a).*.next
+    }
+    if effects == 0 || changing <= 1 { return 0 }
+    return order
+}
+
 pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usize) -> usize {
     // (The VTT cpp.destroy gives a destructor's call, taken before what
     // this call makes, which may unmake objects too.)
     const destructorVtt = if standard.cpp { cpp.takeDestructorArgument() } else { 0 }
+    const notation = operatorNotation
+    operatorNotation = 0
     typing.addType(callee)
     var typedCount: usize = 0
     while typedCount < givenCount {
@@ -3470,6 +3591,23 @@ pub fn buildCall(callee: usize, givenArgs: usize, givenCount: usize, token: usiz
     ast.node(n).*.funcType = fnType
     ast.node(n).*.ty = types.baseOf(fnType)
     ast.node(n).*.args = head
+    if standard.cpp && head != 0 {
+        var order: u8 = 0
+        if givenCount >= 2 && cpp.givenInOrder(givenArgs) {
+            order = ast.ORDER_ALL
+        } else if notation == OPERATOR_LEFT_FIRST {
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && count != givenCount {
+            // (The object, put before the arguments given.)
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && ast.kindOf(callee) == ast.CAST && ast.node(callee).*.name == cpp.boundMemberName() {
+            // (`(object.*pointer)(...)`: both are in the first argument.)
+            order = ast.ORDER_FIRST
+        } else if notation == 0 && call == callee && !(ast.kindOf(callee) == ast.VAR && types.kind(ast.typeOf(callee)) == types.FUNC) {
+            order = ast.ORDER_CALLEE
+        }
+        ast.node(n).*.order = neededOrder(n, order)
+    }
     // A struct, union or wide integer result comes back through a
     // buffer of the caller's.
     const rt = types.baseOf(fnType)
@@ -3803,6 +3941,11 @@ fn primary() -> usize {
         // A GNU statement expression.
         cursor.advance()
         cursor.advance()
+        if standard.cpp {
+            const made = stmt.statementExpression(token)
+            cursor.expect(names.P_RPAREN)
+            return made
+        }
         const n = ast.make(ast.STMT_EXPR, token)
         const block = stmt.compoundStatement()
         ast.node(n).*.body = ast.node(block).*.body
@@ -3996,6 +4139,14 @@ fn primary() -> usize {
     }
     if cursor.is(names.K_ASM) || cursor.is(names.K_GNU2_ASM) { return builtins.asmExpression(token) }
     if standard.cpp && kind == tokens.IDENT && base.same(tokens.text(token), "__mlxcc_defaulted") { return cpp.defaultedComparison(token) }
+    if standard.cpp && kind == tokens.IDENT && base.same(tokens.text(token), "__mlxcc_relay") {
+        cursor.advance()
+        return cpp.relayedParameter(token)
+    }
+    if standard.cpp && kind == tokens.IDENT && base.same(tokens.text(token), "__mlxcc_overrider") {
+        cursor.advance()
+        return cpp.covariantTarget(token)
+    }
     if standard.cpp && kind == tokens.IDENT && base.same(tokens.text(token), "__mlxcc_memberwise_assign") {
         cursor.advance()
         return cpp.memberwiseAssignment(token)
@@ -4341,5 +4492,6 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&unevaluated), @sizeOf(@typeOf(unevaluated)))
     base.keepState(@intFromPtr(&unqualifiedCallee), @sizeOf(@typeOf(unqualifiedCallee)))
     base.keepState(@intFromPtr(&foldStops), @sizeOf(@typeOf(foldStops)))
+    base.keepState(@intFromPtr(&operatorNotation), @sizeOf(@typeOf(operatorNotation)))
 }
 // --- end of prefix snapshot state ---
