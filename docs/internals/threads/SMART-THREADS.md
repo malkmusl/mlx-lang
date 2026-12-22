@@ -5277,6 +5277,11 @@ nothing). *Single-threaded*: nothing (P). Medium.
     it, in a full queue of events, or with the thread it was for when
     that ended first; and one that waited for a suspended thread
     (`Events.add`, `Scheduler.setEventThread`).
+
+  By reading, in mlxlibc: a timed lock of a mutex that inherits, with
+  a deadline past the clock's last nanosecond, overflowed and timed out
+  at once (`deadlineIn`). Its case is in `libc_pthreads_brixos.c`, which
+  needs a booted system: it was compiled, not run.
 - **(P), single-threaded.** `tools/check_brix_passes.sh` on the tree
   this step was merged with (`ebc6634bf`, with the kernel's reading of
   the image's archive put right, without which it does not boot) and on

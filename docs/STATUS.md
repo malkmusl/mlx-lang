@@ -1551,8 +1551,11 @@ QEMU only.
   made the `memory_wait` it had ended again (scheduler.mlx, `alert`);
   and, older than the step, a kill lost behind a queued stop, in a full
   event queue, or with the thread that ended before it took it
-  (events.mlx `add`, scheduler.mlx `setEventThread`). None of the
-  brixOS checks in QEMU ran with these fixes.
+  (events.mlx `add`, scheduler.mlx `setEventThread`). By reading:
+  mlxlibc's timed lock of an inheriting mutex overflowed for a deadline
+  beyond the clock's end (pthread.mlx `deadlineIn`; its case in
+  libc_pthreads_brixos.c is compiled, not run). None of the brixOS
+  checks in QEMU ran with these fixes.
 - `read` and `write` of a stream take the position `STREAM_NOW` (all
   ones less one): `would_block` where they would wait. mlxlibc's
   non-blocking reads and writes are that one call: asked in two, a
