@@ -867,8 +867,92 @@ numbered step:
 | L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
 | K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
-| K6 | the descriptor table in frames (more than 64 handles) | K2 | medium | step 7 |
+| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below, with what is measured of (P)) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
+
+**K6, as built** (branch `wt-threads-k6`, on 988ffb08b; 2026-12-22).
+Where this plan says "64 descriptors", the merged code had gone on: a
+process had 255 slots, all in its record, a handle `(generation << 8) |
+(slot + 1)` (b71796a69, 7a3f04002), and K6 began there.
+
+- **The table.** A handle is `(generation << 12) | (slot + 1)`: 4,095
+  slots (`files.Descriptors.MAX`), a generation of 20 bits that counts
+  from 1 again after 0xFFFFF closes of its slot. The first 64 slots
+  (`NEAR`) are in the process's record, as the whole table was; the
+  slots from the 65th on are in frames of 64 (`LEAF`: a `Descriptor` is
+  64 bytes), a frame made unzeroed when the first of its slots is first
+  wanted and all of them given back when the process ends (`closeAll`;
+  63 frames, 252 KiB, for a table that is full). `top` (one more than
+  the highest slot used) bounds every loop as before and does not come
+  down while the process lives; `low` (no slot below it is closed) is
+  where the search for the lowest closed slot begins, so an open costs
+  the same with 3 open descriptors and with 3,000.
+- **The limit.** At 4,095 open slots an open answers `too_many` (the
+  Linux layer: EMFILE). When the frame of a slot cannot be made it is
+  `no_memory` (ENOMEM), for a branch and a spawn too
+  (`Descriptors.room`); `thread_create` still says `too_many` for both
+  (`hasRoom`: `native/threads.mlx` is step 18's file).
+  `handle_duplicate_at`, dup2 and F_DUPFD reach every slot, and make
+  the frames up to the one they name.
+- **What a branch copies:** the slots up to the parent's `top`, each
+  with its generation, into frames of its own. `Process.forkFrom` does
+  it before anything else of the child is made, and the branch answers
+  `no_memory` when a frame cannot be made (`Scheduler.discard` closes
+  what was copied). **What a spawn passes:** at most 16 handles into
+  the slots 0 to 15 (`SPAWN_HANDLES`): no frame.
+- **(P).** A process that never has more than 64 descriptors has no
+  frame and takes the record's paths, which are what they were (`get`'s
+  is one compare shorter; `descriptorOf` looks its slot up once instead
+  of twice). The native and objects tools, which filled the table of
+  255, do the same work as before (handles up to slot 255), so
+  `tools/check_brix_passes.sh`'s workload is what it was recorded with;
+  what a full table answers is `tools/check_brix_handles.sh`'s now.
+  Measured: `tools/check_brix_costs.sh` passes, every figure at or
+  below its bound (the least with one region: umask 1,984, a branch
+  315,638, a spawn 98,693, a spawn that runs 393,887, a file's read
+  3,264 instructions). `tools/check_brix_passes.sh`: not run yet when
+  this was written (the machine's lock); the step is not closed before
+  it.
+- **Outside the kernel** a handle is taken apart in one place,
+  `std.os.brix.slotOf` (`brix.SLOTS` = 4,095): std's host layer
+  (`host.brixos.mlx`), the shell's (`projects/shell/host.brixos.mlx`),
+  mlxlibc (`sys_calls.brixos.mlx`) and `tests/threads/files_threads.mlx`
+  use it. std keeps the handles and directory places of its first 64
+  descriptors where they were (zero data: no page more) and those of
+  the descriptors beyond in a mapping of 48 KiB made when one of them
+  is first used. mlxlibc's bit sets cover 4,096 descriptors; its dup2
+  is one `handle_duplicate_at` whatever lies between the two
+  descriptors, and its F_DUPFD holds the copies below the descriptor
+  asked for (a bit each) until one is not, however many there are (64
+  at the most before, and then a wrong answer); `close_range` goes as
+  far as the program was given descriptors; getrlimit's RLIMIT_NOFILE
+  and sysconf's `_SC_OPEN_MAX` say 4,095 (they said no limit for every
+  resource: the library's prlimit64 read the resource from the
+  argument that names the process).
+- **Checked by** `tools/check_brix_handles.sh` (in
+  `tools/brix_checks.expected`): `projects/brix/tools/handles` keeps a
+  model of the table and asks of every handle that its slot is the
+  lowest closed one. Handles until `too_many`, and every way to a new
+  handle then; the table closed from the lowest slot up, from the
+  highest down, every second slot and in a random order with opens in
+  between; one slot through all 1,048,575 generations; a branch with
+  900 handles and closed slots among them, and children of a table
+  with every frame (the machine's free memory is what it was after
+  them); a spawn with sixteen handles from all over the table; waits
+  of 64 items over 488 handles beyond the record's slots; the Linux
+  layer's open, dup, dup2, dup3, F_DUPFD, pipe2, poll, fstat and close
+  up to descriptor 4,094; std's files beyond its first 64 descriptors.
+  mlxlibc's descriptors beyond 64 are
+  `tests/threads/libc_descriptors_brixos.c` in
+  `tools/check_brix_libc.sh` (500 opens, pipe2's O_NONBLOCK there, dup2
+  to descriptor 3000 and past the table, F_DUPFD from 700,
+  RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range).
+- **Not changed, and open** (6.1): one `wait` takes 64 items
+  (`wait.HandleWait.MAX`, in the thread record: step 18's file), so
+  mlxlibc's poll and select look at the first 64 of theirs; the
+  tables behind the handles are what they were (32 streams,
+  32 channels, 32 timers, 4,096 memory objects in the whole system,
+  which two processes can hold between them now).
 
 **What can run side by side.** Steps 1 and 2 first. Then three lines
 that do not wait for each other: the kernel (4, 5, 7, 11 to 13), std
@@ -1967,8 +2051,10 @@ one thread a process.
      serial number each, never used again (for X1's shared keys); at
      the limit `memory_object` answers `no_memory`, which no check
      reaches and only a large machine can: a process holds 63 at most
-     (64 descriptors; 58 in a chain of branched processes, each with
-     its streams and its child's handle), so 4,096 take 66 processes or
+     (64 descriptors then; 58 in a chain of branched processes, each with
+     its streams and its child's handle; since K6 a process has 4,095
+     slots, and two processes can hold the 4,096 between them: 6.1),
+     so 4,096 took 66 processes or
      more, and the process table holds 16 and 2 for each processor past
      the first (`Scheduler.LEAST`, `PER_PROCESSOR`): 66 slots from 26
      processors on, enough for such a chain and the processes beside it
@@ -5138,7 +5224,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | # | Decision | Options and what each costs | Recommendation | Needed by |
 |---|---|---|---|---|
 | 5.1 | **How much a program without threads may change** (the designs worked under the rule "must not change or get slower"; that rule was set for the designers, the owner has not stated it: this decision asks) | (a) The tolerance of section 1: behaviour kept; user instructions within 0.2% on the large workloads; at most two more on a large heap block, a lock or once pass, a waiting system call; kernel lock cycles a call and a fault within the bound step 1 measures (aim: 1%); two clock reads a kernel entry for the counters and the counting of the passes (measured in step 1 under `-icount`: at one processor 164 instructions more a system call, +7.4% of a `clock_read` call, 207 a fault, 386 a tick; at four, where every entry also runs two counted passes, 385 a call, +5.1%; the boot 1.66% longer at one processor, 1.42% of it the boot blob's reordered operations; not measured on a real processor). (b) Zero: std keeps today's allocator and lock code for programs without threads and gets a second copy for programs with them, chosen at build time (two variants of the closure's allocator to maintain, and a gate the closure cannot express with a new builtin); the kernel's counters only in a measuring build (Observatory then cannot show lock time); `memory_region` and the two changed statuses stay different, because one kernel serves both kinds of program. (c) Accept (a) but with the counters in a measuring build of the kernel only: no clock reads on a normal system, and Observatory cannot show how long the lock is held there | **(a)**. The two instructions are a load and a branch beside a system call or a lock operation; (b) doubles the code that must be right | step 1 (now) |
-| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 64 handles a process until K6; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
+| 5.2 | **The bounds** | Thread table: 256 and 15 a further processor. One process: at most max(256, 2 x processors + 64) and never more than half the table. As many slots as the process table has entries are kept for first threads, so a full table never stops a program from starting. (These two replace the runtime design's "128 slots kept for user 0": that left every other user 128 slots in all at one processor and still let user 0's own programs fill the table.) At 1 / 4 / 16 / 64 processors: threads 256 / 301 / 481 / 1,201; one process 128 / 150 / 240 / 256; today's process table, one thread each, 16 / 22 / 46 / 142. When the table is full: `thread_create` answers `too_many` to everyone until a thread ends; a pool stops growing and runs what it has, serially at the worst; `pthread_create` answers EAGAIN; `process_spawn` works. All pools together 8 x processors counted threads, one pool at most 2 x processors (step 31); 4,095 handles a process (K6, built: 4.1; 255 before it, in the record), 64 items a wait; a worker retires after 1 s parked. What the desktop and the WebKit port need is not measured yet: today every process is one thread; WebKit's threads are counted when step 10 runs it | accept; all are single constants, and step 11's thread list shows the real numbers | step 4 (now) |
 | 5.3 | **C and C++ threads early (X0 in phase A)** | X0 is mlxlibc on the native calls, not Linux compatibility; it needs steps 6 and 7 and unblocks the WebKit port's threads. Alternative: after phase C, to keep phase A small | **early**: it is the third native model | step 10 (now) |
 | 5.4 | **What a trap inside a task does** (a failed bounds, arithmetic or tag check) | (a) It ends the process, as everywhere in Mlx, with a report that names the task, its spawn site and the worker. Costs nothing; one overflowing tile ends Nebula. (b) Contained (step S5, RT 8.3): only the trapped task ends, its parent gets `Trapped` at the join, under narrow conditions (a pool worker, no lock held, nothing of another task below on the stack). No compiler change; but no `deinit` of that task runs (its heap blocks and moved captures leak, reported as lost ownership), and "a trap ends the program" stops being true for task code | **(a) for the first version.** Decide (b) after Nebula runs on the pool, with its reports in hand | G2; again after step 26 |
 | 5.5 | **What the first version may call "safe": the six holes** (2.5) | Ship with all six open and stated (the recommendation), or close some first; each delays phase C by its cost. **(a) free under a live address, one heap**: in programs that run tasks, a block freed by a task goes back to other threads only after that task ended (the debug run's rule, always on). It stops a dangling slice from reaching another task's block; cost: the thread cache on the plain allocator's path in those programs (5.8), more memory held. **(b) forged integers in unsealed std types**: seal the types tasks reach, from step 15's report; size unknown until the report exists. **(c) `undefined` pointers**: zero them in programs that run tasks (a store a declaration; a read before assignment then faults at 0); small, unreviewed. **(d) unchecked `[*]T`**: index only inside `unsafe`; about 3,900 lines in 250 files of std to wrap. **(e) `return &local`**: a warning from `ir/escape.mlx`'s facts; small; existing programs are not known to be free of it. **(f) use after a turn**: no option; it is the same thread's own memory and cannot reach another thread | **open in the first version, with (e) as a warning beside step 28 and (a) decided at G3 together with 5.8**; `mlx-codemap threads` shows where (b) and (d) are reachable | G2 |
@@ -5171,7 +5257,8 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 | **A flush is a whole TLB** on every processor that runs the process, and its IPIs are sent one by one, until step 27 (K5b: ranges, PCID, one interrupt for a wide flush) | a threaded C program pays it at every first write to a file-mapped page (shared objects after `dlopen`); from step 27 such a break drops one page on each processor that runs the process, still an interrupt and its round trip; a processor without PCID still loses its TLB at every switch of space, and so does every processor until the tags are on (below) |
 | **One ready queue for all processors** under one spin lock, from step 27 until K5c, which has no date | at 64 processors every switch and every wake takes that lock; K4b splits it by class, not by processor |
 | **PCID's tags are not seen under QEMU's TCG**, which empties its whole TLB at every CR3 write | they stay off until step 27's tests have passed on a processor that keeps tagged translations (KVM or bare metal), which is not at hand; until then their correctness rests on G4's model (4) and the kernel's checks of their bookkeeping |
-| **Thread handles share 64 descriptors** until K6 | programs that want many threads among the items of one `wait`; std's threads take none |
+| **One `wait` takes 64 items.** Thread handles share a process's 4,095 slots (K6, built: 4.1), but `wait.HandleWait.MAX` and the items' room in the thread record are what they were | programs that want more than 64 threads, or handles of any kind, among the items of one `wait` make several waits; std's threads take none. mlxlibc's poll and select look at the first 64 items |
+| **The tables behind the handles** did not grow with K6: 32 streams, 32 channels and 32 timers in the whole system, 4,096 memory objects | one process could not hold 4,096 memory objects before K6 (63, then 254, a process); two can between them now, and `memory_object` answers `no_memory` to everyone until one lets go |
 | **aarch64** | std.task is correct and serial there until L11, which has no date (decision 5.13) |
 | **The main thread's arena** is `_start`'s 1 GiB + 8 until L13, which has no date | a program whose main thread needs more values runs that work on a thread with a larger `Options.arenaSize` (step 8), or gives them back with `std.turns` |
 | **An export of a linked program entered from C on a std thread** runs on the main arena (IF 9.5) | outside the guarantee, behind the `unsafe` of the foreign call; the route back (a stack-range lookup in the export prologue) is not planned |

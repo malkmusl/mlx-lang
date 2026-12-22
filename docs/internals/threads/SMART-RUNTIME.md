@@ -123,7 +123,8 @@ section is gone; each item changed the design where it points.
   written for threads takes `std.mem.shared`.
 - **Word waits shared between processes** answer `unsupported` until X1
   (1.3); nothing of ours needs them.
-- **Thread handles** share the 64 descriptors a process has until K6;
+- **Thread handles** share the descriptors a process has (4,095 since
+  K6, built: SMART-THREADS.md 4.1; one `wait` still takes 64 items);
   std uses ids and exit words, so its threads take none.
 - **Linux: ending an in-flight kernel wait** is a signal the canceller
   sends again until the waiter has left the call (2.6). Linux is the
@@ -167,7 +168,7 @@ section is gone; each item changed the design where it points.
 | Native calls are `NATIVE_BASE (0x4000) + n`, n = 0..85 taken | `native/calls.mlx:37-126` |
 | `thread_pointer_set` (69) writes FS base of the *process* | `native/calls.mlx:108, 265` |
 | One upcall per process; an upcall that interrupts a call **rewrites its result to `interrupted` and skips the SYSCALL** | `events.mlx:106, 232-256`; `trap.mlx:395-431` (`deliverNative`: `rip += 2`), `:433` `deliverLinux` |
-| A handle is `(generation << 8) \| (slot + 1)`, a u32; 64 descriptors inline; **user space decodes handles too** | `native/objects.mlx:3-5, 56-62`; `files.mlx:192`; `std/bootstrap/os/host.brixos.mlx:13-18, 208`; `compiler/libc/sys_calls.brixos.mlx:106` |
+| A handle is `(generation << 8) \| (slot + 1)`, a u32; 64 descriptors inline; **user space decodes handles too** (as read then. Since K6: `(generation << 12) \| (slot + 1)`, 4,095 slots, the first 64 inline, and user space asks `std.os.brix.slotOf`; SMART-THREADS.md 4.1, "K6, as built") | `native/objects.mlx:3-5, 56-62`; `files.mlx:192`; `std/bootstrap/os/host.brixos.mlx:13-18, 208`; `compiler/libc/sys_calls.brixos.mlx:106` |
 | std's heap takes 256 KiB slabs and maps every block above 32 KiB on its own; freeing one unmaps it. **One lock for every class, taken with no spin and held across the mapping calls** | `std/bootstrap/general_purpose_allocator.mlx:26-27, 100-115, 176-191, 224-238`; `page_allocator.mlx:44-63` |
 | The page allocator's blocks come zeroed (the tiny pages zero theirs to match); the heap's do not (a block from a free list is as its last user left it) | `tinypage_allocator.mlx:16, 297`; `general_purpose_allocator.mlx:228-236` |
 | On brixOS `pages.release` is an unmap and a map at the same place; its one caller is the tiny pages, under their lock, and the page is handed out again | `std/bootstrap/os/pages.brixos.mlx:27-30`; `tinypage_allocator.mlx:328-333` |
@@ -1023,6 +1024,14 @@ processor that runs it, and round 2's "rare" was not true of them.
   in user space `std/bootstrap/os/host.brixos.mlx:13-18, 208` and
   `compiler/libc/sys_calls.brixos.mlx:106` with its 64-entry arrays
   (`:111, 180, 218, 394`), which go through one `brix.slotOf(handle)`.
+  **K6 is built** (SMART-THREADS.md 4.1, "K6, as built"), from a table
+  that had grown to 255 slots in the record meanwhile: the first 64
+  slots stay in the record and the rest are in frames of 64; the
+  decoders (the shell's `projects/shell/host.brixos.mlx` was a third)
+  go through `brix.slotOf`; std's 64-entry arrays stay, with a mapping
+  beside them for the descriptors beyond; mlxlibc's bit sets cover
+  4,096 descriptors, and its poll (`:394` then) still takes 64 items,
+  as a `wait` does.
 - **Thread ids** (1.2): from the thread table's slot and generation, not
   the pid counter.
 
@@ -2504,7 +2513,7 @@ passes.
 | **X1** | Linux compatibility, last: the kernel's Linux layer as an adapter (4.3: clone, clone3, futex with PI, tids, the per-thread signal state), `shared` word keys (1.3). Needs K3, K4 | `tests/298`, `315`, `180` built for x86_64-linux and run on brixOS; the std.task host test built for Linux and run on brixOS |
 | **O1** | Observatory: the listener and memory object on brixOS, the mapped file on Linux, `tools/codemap/tasks.mlx`, `mlx-codemap tasks`, `threads_view.mlx` (with the compiler's L9) | codemap tests; Observatory screenshots script |
 | **N1** | Nebula: the prerequisites of 7.4, then `claimTiles` and `parallel_for` in filters, render, transform, large dabs (with the compiler's L10) | Nebula's tests unchanged + speedups |
-| O2, K5, K6 | the switch ring `thread_trace` (98) and the lanes; K5, its first part first: **wake lists on the objects** (1.6), then word buckets and run queues off the big lock, per-processor queues, **frames by domain**, PCID and flushes of a range, one IPI for a wide flush with an idle loop that needs no lock for it, MWAIT idle; K6: the descriptor table in frames with the user-space decoders (1.8) | later, independently |
+| O2, K5, K6 | the switch ring `thread_trace` (98) and the lanes; K5, its first part first: **wake lists on the objects** (1.6), then word buckets and run queues off the big lock, per-processor queues, **frames by domain**, PCID and flushes of a range, one IPI for a wide flush with an idle loop that needs no lock for it, MWAIT idle; K6: the descriptor table in frames with the user-space decoders (1.8; **built**, SMART-THREADS.md 4.1) | later, independently |
 | S5 | contained traps (8.3) | the owner's decision |
 
 **The early steps do not wait for the late ones.** After **K2 + C0 + S1**
@@ -3020,8 +3029,8 @@ its own scope's tasks and never steals (2.3).
   process at most max(256, 2 x processors + 64); pools together at most
   8 x processors counted threads, one pool at most 2 x processors (K4;
   before it, a pool bounds itself at 2 x allowed processors and stops at
-  `too_many`); at least 16,384 regions a process; 4,096 memory objects; 64
-  handles a process until K6; 112 TiB of placed addresses in a
+  `too_many`); at least 16,384 regions a process; 4,096 memory objects; 4,095
+  handles a process (K6, built; 64 until then); 112 TiB of placed addresses in a
   single-threaded process's life (today's bound, kept); a threaded
   process has the same until K2d and none after. Before K2d a program
   whose large blocks do not fit the heap's cache uses addresses at the

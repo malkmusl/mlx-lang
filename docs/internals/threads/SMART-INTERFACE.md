@@ -598,9 +598,10 @@ as a wait item" from the kernel. The runtime critics' points on 88, 89,
 91, 95, 99, 101 and on calls that drop pages in place are decided in the
 table as it stands (IF 13). **An id names a thread of the caller's own
 process** in every call that takes one. Bounds: 256 threads and 15 more a further processor (4,081 at 256),
-a process at most max(256, 2 x processors + 64); the handle table stays
-at 64 descriptors a process until step K6, and std's threads take no
-handle.
+a process at most max(256, 2 x processors + 64); the handle table stayed
+at 64 descriptors a process until step K6 (built: 4,095 slots, the first
+64 in the process's record; SMART-THREADS.md 4.1), and std's threads
+take no handle.
 
 | n | Call | Arguments | Result | Notes, statuses |
 |---|---|---|---|---|
@@ -907,7 +908,7 @@ needs no ownership rule at all.
 | **Then** | O1 + L9 | Observatory, compiler | S3 | the Thread Inspector; `.mlx_tasks` |
 | | N1 + L10 | Nebula | S3 | `claimTiles` and `parallel_for` in filters, render, transform |
 | | L11 | compiler | S3 | aarch64: an arena per thread (IF 9.4) |
-| | O2, K5, K6, S5 | | later | the switch ring; K5: wake lists on the objects first (a kernel wait made ready where its object changes), then the word calls off the big lock, frames by domain, PCID, one IPI for a wide flush; K6: the descriptor table in frames (with the user-space handle decoders); contained traps (the owner's decision) |
+| | O2, K5, K6, S5 | | later | the switch ring; K5: wake lists on the objects first (a kernel wait made ready where its object changes), then the word calls off the big lock, frames by domain, PCID, one IPI for a wide flush; K6: the descriptor table in frames (with the user-space handle decoders; **built**, SMART-THREADS.md 4.1); contained traps (the owner's decision) |
 | | L12 | compiler | measurements | the first relaxations (SMART-LANG V1-V14; V12, read-only captures of an owner's contents, first) |
 
 After **K2 + C0 + S1** brixOS has native kernel threads, raw threads on
