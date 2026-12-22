@@ -1031,9 +1031,11 @@ nor the move states reach it: `probes/g2/today/generic_copy_owner.mlx`
 drops one value three times, `generic_double_move.mlx` twice,
 `generic_use_after_move.mlx` reads a dropped value. Proposed by G2's
 review, not decided, "way (b)" first: "In a function sema does not
-analyze before it is instantiated (a generic function), no expression
-outside `unsafe` has a non-copyable or class-qualified type or an
-address of one, and no block literal is written; the lowering checks it
+analyze before it is instantiated (a generic function), outside
+`unsafe`, and outside the functions of table T1 and the homes of sealed
+types (audited with T1), no expression has a non-copyable or
+class-qualified type or an address of one, and no block literal is
+written; the lowering checks it
 for each instance (MLX-W6002, rule `generic`: an error in the
 safe-thread regime, as every W6002)." "Way (a)", the lift: "L0's move
 states, its copy and drop rules and R4's walk run on each instance of a
