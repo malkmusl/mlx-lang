@@ -18,9 +18,12 @@ driver for linking C++ objects. The headers are the compiler's, under
 
 ## What is there
 
-- `<new>` and `new.cpp`: `operator new`, `new[]`, `delete`, `delete[]`
-  over malloc and free (a program defining its own wins: the archive's
-  are taken only when needed), and placement new (built into mlx-cc).
+- `<new>` and `new.cpp`, `new_array.cpp`, `delete.cpp`,
+  `delete_array.cpp`: `operator new`, `new[]`, `delete`, `delete[]`
+  over malloc and free, one object each (a program defining some of
+  them wins: the archive's others are taken only when needed, and
+  `new[]` and `delete[]` call the program's `new` and `delete`), and
+  placement new (built into mlx-cc).
 - `<string>` and `string.cpp`: `std::string` (a NUL-ended buffer grown by
   doubling): construction from C strings, counts and copies, `=`, `+=`,
   `+`, the comparisons, `[]`, `at`, `front`, `back`, `begin`/`end` as
