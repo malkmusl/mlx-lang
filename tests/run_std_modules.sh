@@ -88,6 +88,9 @@
 #   tests/675_h265_sps_range_runtime.mlx  std.h265: SPS values near 2^31
 #                                       (window, latency, scaling lists,
 #                                       reference picture sets)
+#   tests/677_h265_slice_header_range_runtime.mlx  std.h265.decode: the
+#                                       slice header's QP, offsets and
+#                                       weights out of range
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
@@ -420,6 +423,7 @@ run 514_gpu_dp_adapter_runtime "the clock source after the clock's table, a pass
 run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structures, every picture of a 64x64 stream with B frames and a CRA picture, the reference picture sets' current lists as slots, the output order, a random access from the CRA picture, a cut SPS refused"
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
 run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
+run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
 run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
