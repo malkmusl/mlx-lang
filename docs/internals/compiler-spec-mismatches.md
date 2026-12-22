@@ -104,3 +104,39 @@ statement match as returning only when it is also exhaustive. Then
 make `lowerMatch`'s fall-through a trap instead of the load, so a
 value forged with `@enumFromInt` (UNS-1) traps instead of reading the
 unwritten slot.
+
+## OPS-2: checked `+ - *` and unary `-` of 64-bit integers never trap
+
+Rule (operators.xml, Arithmetic): checked `+ - *` and unary `-` overflow
+"at every width" and "A runtime overflow traps in safe modes";
+memory-model.xml Overflow `safe="trap"`.
+
+    fn id(x: u64) -> u64 { return x }
+    fn main() -> u8 {
+        const a = id(0xffffffffffffffff) + id(1)
+        if a == 0 { return 7 }
+        return 13
+    }
+
+mlx4: exits 7 (wrapped, no trap), in a build where the same overflow
+of an i32 traps. Likewise i64 `max + 1`, u64 `2^32 * 2^32`, u64 `1 - 2`
+and `-(i64 min)`; u128 `0 - 1` does not trap either. This was left on
+purpose (commit 380864f5a: "64-bit arithmetic is unchanged: it is not
+checked at all and wraps"; docs/reference/memory-and-concurrency.md).
+
+Spec: the spec now says so, as an exception to be removed
+(operators.xml Arithmetic, rule `WideRuntimeUnchecked`, and
+memory-model.xml Overflow `wideRuntime`). tests/684_wide_checked_wraps_runtime.mlx
+holds the wrapping until then.
+
+Where: compiler/selfhost/ir/lower.mlx, `emitArithmeticPolicy`
+(`if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }`) and
+`checkNegation` (`if !isIntegerKind(builder, type_id) || bits >= 64 ||
+!builder.*.runtimeSafety { return negated }`).
+
+Change: with the OPS-1 overflow flags, `emitTrapIf` under
+`runtimeSafety`; in `checkNegation` at 64 bits, trap when a signed
+operand is the minimum and when an unsigned one is not 0. Before it
+lands, run the whole tree's tests: hash and checksum code written for
+mlx4 may rely on u64 `+` and `*` wrapping and needs `+%` and `*%`. Then
+remove the spec's exception and turn tests/684 into a test of the traps.
