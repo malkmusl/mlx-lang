@@ -157,6 +157,11 @@ echo "ok   crash report: a program crashing under the loader says the function a
 # A C signal wrapper, as WebKit's JSC dispatcher is, replaces std.crash's
 # SA_ONSTACK handler. A pthread worker overflowing its stack must still run
 # the wrapper and the old handler on that worker's alternate signal stack.
+# (The stack pointer is in the guard below the worker's stack then, a
+# mapping mincore calls mapped and nothing may read: a read of it in the
+# handler is a second fault, which ends the program without a word, the
+# wrapper having left SIGSEGV blocked. The report is whole: nothing failed
+# while it was made.)
 "$compiler" --quiet tests/support/crash_worker.mlx -o "$work/crash-worker" || fail "building the worker crash probe"
 set +e
 env -i XDG_STATE_HOME="$work/state" "$lib" "$work/crash-worker" > "$work/crash-worker.out" 2> "$work/crash-worker.err"
@@ -165,6 +170,8 @@ set -e
 [[ $status -eq 139 ]] || fail "the worker crash exited $status, not 139: $(head -4 "$work/crash-worker.err")"
 grep -q '^crash-worker: crashed: segmentation fault touching 0x.*: the stack ran out' "$work/crash-worker.err" || fail "the worker stack overflow was not reported: $(head -4 "$work/crash-worker.err")"
 grep -q '^  at tests/support/crash_worker.mlx:16:worker+0x[0-9a-f]*' "$work/crash-worker.err" || fail "the worker stack overflow did not name worker: $(head -6 "$work/crash-worker.err")"
+grep -q '^  from tests/support/crash_worker.mlx:16:worker+0x[0-9a-f]* at tests/support/crash_worker.mlx:19 ([0-9]* more times)$' "$work/crash-worker.err" || fail "the worker stack overflow did not say the recursion once: $(head -6 "$work/crash-worker.err")"
+! grep -q 'the report failed' "$work/crash-worker.err" || fail "the worker stack overflow's report failed while it was made: $(grep 'the report failed' "$work/crash-worker.err")"
 awk -F'\t' '$1 == "crash" && $3 == "crash-worker" { found = 1 } END { exit !found }' "$work/state/mlx/crashes.log" || fail "the worker crash was not kept: $(tail -1 "$work/state/mlx/crashes.log")"
 echo "ok   crash report: a pthread worker's stack overflow runs through a C signal wrapper"
 # The system's own programs (glibc-linked) under the loader.

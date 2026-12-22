@@ -217,6 +217,20 @@ called, and is read into memory for its tables; `std.turns` finds the
 arena by asking the kernel of each page (`mincore`); and `fail` needs no
 signal on any system, it calls the handler itself
 (`tools/check_brix_crash.sh` runs the host's crashes there).
+After its frames every report says the build id of its program, when it
+has one (the GNU build-id note mlx-ld writes: `voyager build-id 8ecc...`),
+and of each other file a frame was left unnamed in. It says which build
+crashed, and `mlx-name-frames REPORT` (`tools/name-frames`) names
+FILE+0xOFFSET frames from the twin with the symbols that says the same
+id: a stripped program's, and any program's whose handler failed while
+it named them. A handler that fails runs again and says what is left:
+the frames from there as the file and the offset; the signal and the
+address in place of a reason it had not said yet; after a second
+failure the frames as their addresses; and without memory for a report
+one line with the signal, the address and where the program stopped.
+`MLX_CRASH_TEST_FAULT=1`...`5` in a program's environment makes the
+handler fail at each of those places (the checks' own, as
+`MLX_LIVE_TEST_CLOCK` is).
 
 `std.diagnostics` (`std/src/diagnostics.mlx`) is the one closed interface
 the runtime's diagnostics write through, for the processor and the GPU

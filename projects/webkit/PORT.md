@@ -1881,8 +1881,9 @@ They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
 crash report from brixOS are names there. Nothing of WebKit is compiled
 a second time. mlx-ld gives both the same build id (a hash of the bytes
-before the symbol table), which the crash report of a stripped program
-says after its frames (`voyager build-id 8ecc...`); `mlx-name-frames
+before the symbol table), which every crash report of the program says
+after its frames (`voyager build-id 8ecc...`, also when the report
+failed naming them); `mlx-name-frames
 REPORT` (`./mlx build mlx-name-frames`) names the report's
 voyager+0xOFFSET frames from the twin in mlx-out/webkit/brix/symbols
 that says the same id, demangled, with where each function was defined.
