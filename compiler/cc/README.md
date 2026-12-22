@@ -277,7 +277,10 @@ output byte for byte as before (its lowering makes none of them):
   after it keeps its operands until then), and sizes the frame by the
   most values live at once, not by the function's instructions: a
   thousand-case switch no longer takes eight bytes a case, and
-  JavaScriptCore's DFG fits its 1 MB compiler threads.
+  JavaScriptCore's DFG fits its 1 MB compiler threads. That is an
+  estimate from above, for the prologue: once the function's code is
+  there its frame is cut to the slots taken (`State.usedFrame`,
+  `encoder.trimFrame`).
 - `external` and `external_value` (arg0 the client's word, arg1 and arg2
   its operands in extraData): an instruction the back end leaves to the
   client, which runs the emission loop itself and emits these with the
@@ -371,8 +374,9 @@ What stays the stack machine's, function by function: `long double`
 (the x87 stack is not in the LIR), wide integers, variadic function
 definitions and `va_arg`, `cpuid`, `rdtsc` and the other asm forms the
 compiler knows by name, computed `goto`, `__builtin_alloca`, 16-byte
-atomics, `setjmp`'s returns, and arguments passed in memory at an
-alignment of 16. File-scope `asm` is the object's as before.
+atomics, functions calling `setjmp`, whole copies of volatile structures,
+and arguments passed in memory at an alignment beyond 16. File-scope
+`asm` is the object's as before.
 
 Measured (tools/check_cc_projects.sh's SQLite 3.46.1 amalgamation, this
 machine): the shell compiles in 1.8 s against 1.3 s (2468 of its 2495
