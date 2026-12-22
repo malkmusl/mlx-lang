@@ -13,7 +13,7 @@
 #   PREFIX/bin/mlx/kepler, vector, flux, mlx-console,
 #                                     mlx-session, orbit, horizon,
 #                                     launch, control, polaris, pulsar,
-#                                     comet, nebula,
+#                                     comet, nebula, lander,
 #                                     mlx-observatory, mlx-codemap,
 #                                     mlx-profile, mlx-capture, synapse,
 #                                     mlx-ipc (MLXIPC, the session bus),
@@ -164,8 +164,8 @@ fi
 
 prefix=${prefix%/}
 bindir=$(mlx_bindir "$prefix")
-programs=(kepler vector flux mlx-console mlx-session orbit horizon launch control polaris pulsar comet nebula mlx-observatory mlx-codemap mlx-profile mlx-capture synapse mlx-ipc resonance mlx-audio scope beacon mlx-notify)
-extra_apps=(Pulsar Comet Nebula)
+programs=(kepler vector flux mlx-console mlx-session orbit horizon launch control polaris pulsar comet nebula lander mlx-observatory mlx-codemap mlx-profile mlx-capture synapse mlx-ipc resonance mlx-audio scope beacon mlx-notify)
+extra_apps=(Pulsar Comet Nebula Lander)
 applications="$prefix/share/applications"
 icons="$prefix/share/icons/hicolor/128x128/apps"
 services="$prefix/share/mlx/dbus-1/services"
@@ -344,6 +344,7 @@ if [[ -n "$compiler" ]]; then
     "$compiler" --quiet projects/desktop/files/main.mlx -o "$build/polaris"
     "$compiler" --quiet projects/desktop/pulsar/main.mlx -o "$build/pulsar"
     "$compiler" --quiet projects/desktop/comet/main.mlx -o "$build/comet"
+    "$compiler" --quiet projects/desktop/installer/main.mlx -o "$build/lander"
     "$compiler" --quiet projects/nebula/main.mlx -o "$build/nebula"
     "$compiler" --quiet projects/observatory/main.mlx -o "$build/mlx-observatory"
     "$compiler" --quiet tools/profile/main.mlx -o "$build/mlx-profile"
@@ -388,7 +389,7 @@ echo "built $build/libpipewire: MLX Capture's libpipewire${deb:+, the package ml
 
 # Install.
 as_owner "$destdir$bindir" install -d "$destdir$bindir"
-as_owner "$destdir$bindir" install -m 755 "$build/kepler" "$build/vector" "$build/flux" "$build/mlx-console" "$build/orbit" "$build/horizon" "$build/launch" "$build/control" "$build/polaris" "$build/pulsar" "$build/comet" "$build/nebula" "$build/mlx-observatory" "$build/mlx-profile" "$build/mlx-capture" "$build/synapse" "$build/mlx-ipc" "$build/resonance" "$build/mlx-audio" "$build/scope" "$build/beacon" "$build/mlx-notify" projects/desktop/compositor/session/mlx-session "$destdir$bindir/"
+as_owner "$destdir$bindir" install -m 755 "$build/kepler" "$build/vector" "$build/flux" "$build/mlx-console" "$build/orbit" "$build/horizon" "$build/launch" "$build/control" "$build/polaris" "$build/pulsar" "$build/comet" "$build/nebula" "$build/lander" "$build/mlx-observatory" "$build/mlx-profile" "$build/mlx-capture" "$build/synapse" "$build/mlx-ipc" "$build/resonance" "$build/mlx-audio" "$build/scope" "$build/beacon" "$build/mlx-notify" projects/desktop/compositor/session/mlx-session "$destdir$bindir/"
 # The command line of the code map under its own name (the same program).
 as_owner "$destdir$bindir" ln -sf mlx-observatory "$destdir$bindir/mlx-codemap"
 as_owner "$destdir$sessions" install -d "$destdir$sessions"

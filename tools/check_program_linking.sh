@@ -69,6 +69,7 @@ declare -A GPU_PROGRAMS=(
     [polaris]="draws on the GPU"
     [pulsar]="draws on the GPU"
     [comet]="draws on the GPU"
+    [lander]="draws on the GPU"
     [mlx-observatory]="draws on the GPU"
     [mlx-capture]="draws on the GPU"
     [scope]="draws on the GPU"
