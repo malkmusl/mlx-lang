@@ -465,6 +465,7 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
     // class-qualified many-pointer is a sealed type's field only).
     if marks != 0 { types_module.markAggregate(types, aggregate_id, marks) }
     const sealed = types_module.get(types, aggregate_id).*.flags & types_module.FLAG_SEALED != 0
+    if sealed { types_module.setHome(types, aggregate_id, path) }
     var aggregate_scope = symbols_module.initChildScopeFromParent(scope, node.rhs + 4)
     if !defineAggregateNamespace(source, path, tokens, nodes, types, symbols, &aggregate_scope, aggregate_id, node) {
         symbols_module.deinitScope(&aggregate_scope)
@@ -1751,6 +1752,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
                 const name_pointer = @ptrFromInt([*]const u8, @intFromPtr(quoted) + 1)
                 const field_index = fieldIndex(types, first_type, name_pointer, name_token.length - 2)
                 if field_index == types_module.NONE { return -> (0, 0) }
+                classes.sealedUse(source, path, tokens, types, symbols, node.mainToken, first_type)
                 return -> (types_module.fieldAt(types, field_index).*.typeId, 0)
             }
         }
@@ -1862,6 +1864,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             }
             const method = aggregateMethodCompatible(types, symbols, base_value_type, field_pointer, field_token.length)
             if method.0 {
+                classes.sealedMethod(source, path, tokens, types, symbols, node.mainToken, base_value_type, method.1, false)
                 const member = symbols_module.symbolAt(symbols, method.1)
                 return -> (member.*.typeId, member.*.valueTypeId)
             }
@@ -1874,11 +1877,21 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         const owner_kind = types_module.get(types, owner_type).*.kind
         if owner_kind == types_module.Kind.struct_type || owner_kind == types_module.Kind.union_type || owner_kind == types_module.Kind.enum_type {
             const method = aggregateMethodCompatible(types, symbols, owner_type, field_pointer, field_token.length)
-            if method.0 { return -> (symbols_module.symbolAt(symbols, method.1).*.typeId, 0) }
+            if method.0 {
+                // (`x.deinit()` on a whole binding is the drop, allowed
+                // wherever the binding is.)
+                var drop = false
+                unsafe { drop = owner_type == base_type && base_node.tag == ast.Tag.identifier && sameName(field_pointer, field_token.length, @ptrCast([*]const u8, "deinit"), 6) }
+                classes.sealedMethod(source, path, tokens, types, symbols, node.mainToken, owner_type, method.1, drop)
+                return -> (symbols_module.symbolAt(symbols, method.1).*.typeId, 0)
+            }
         }
         if base_type_value.*.kind == types_module.Kind.struct_type || base_type_value.*.kind == types_module.Kind.union_type {
             const field_index = fieldIndex(types, base_type, field_pointer, field_token.length)
             if field_index == types_module.NONE { return -> (0, 0) }
+            // (A sealed type's fields are its home's: read, stored or
+            // taken the address of.)
+            classes.sealedUse(source, path, tokens, types, symbols, node.mainToken, base_type)
             return -> (types_module.fieldAt(types, field_index).*.typeId, 0)
         }
         if base_type_value.*.kind == types_module.Kind.tuple && field_token.kind == lexer.Kind.integer {
@@ -1950,6 +1963,8 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         const aggregate = types_module.get(types, prefix.1)
         if aggregate.*.kind != types_module.Kind.struct_type && aggregate.*.kind != types_module.Kind.union_type { return -> (0, 0) }
         if aggregate.*.kind == types_module.Kind.union_type && node.extra != 1 { return -> (0, 0) }
+        // (A sealed type's literal is its home's.)
+        classes.sealedUse(source, path, tokens, types, symbols, classes.firstToken(tokens, nodes, node_index), prefix.1)
         var field_node = node.rhs
         var field_count: usize = 0
         while field_node != ast.NONE && field_count < node.extra {
@@ -1961,6 +1976,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             if field_index == types_module.NONE { return -> (0, 0) }
             const actual = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, initializer.rhs, return_type)
             const field_type = types_module.fieldAt(types, field_index).*.typeId
+            classes.flows(source, path, tokens, nodes, types, symbols, initializer.rhs, field_type)
             if actual.0 == 0 || !types_module.isCoercible(types, actual.0, field_type) || literal_fit.misfit(source, tokens, nodes, types, initializer.rhs, field_type) { return -> (0, 0) }
             var previous = node.rhs
             var previous_count: usize = 0
@@ -2001,11 +2017,13 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         if container.0 == 0 || !predicates.isInteger(types, index.0) { return -> (0, 0) }
         const child_type = predicates.elementType(types, container.0)
         if child_type == 0 { return -> (0, 0) }
+        classes.uncheckedIndex(source, path, tokens, types, symbols, node.mainToken, container.0)
         return -> (child_type, 0)
     }
     if node.tag == ast.Tag.slice_expression {
         const container = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if container.0 == 0 { return -> (0, 0) }
+        classes.uncheckedIndex(source, path, tokens, types, symbols, node.mainToken, container.0)
         if node.rhs != ast.NONE {
             const lower = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
             if !predicates.isInteger(types, lower.0) { return -> (0, 0) }
@@ -2093,6 +2111,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         const right = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
         if left.0 == 0 || right.0 == 0 { return -> (0, 0) }
         if predicates.isAssignment(operator) {
+            classes.flows(source, path, tokens, nodes, types, symbols, node.rhs, left.0)
             const stepping = predicates.isPointerStep(types, operator, left.0, right.0)
             if !isAddressable(nodes, node.lhs) || !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) || (!stepping && (!types_module.isCoercible(types, right.0, left.0) || literal_fit.misfit(source, tokens, nodes, types, node.rhs, left.0))) { return -> (0, 0) }
             if operator != lexer.Kind.equal && !stepping && !predicates.isNumeric(types, left.0) && !predicates.isInteger(types, left.0) { return -> (0, 0) }
@@ -2172,6 +2191,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             // type vector, so reacquire the function record before reading it.
             const current_function_type = types_module.get(types, callee.0)
             const expected = types_module.extraAt(types, current_function_type.*.extraStart + index + implicit_count)
+            classes.flows(source, path, tokens, nodes, types, symbols, argument, expected)
             if actual.0 == 0 || !types_module.isCoercible(types, actual.0, expected) || literal_fit.misfit(source, tokens, nodes, types, argument, expected) { return -> (0, 0) }
             if types_module.get(types, expected).*.kind == types_module.Kind.anytype_type { inferred_result = actual.0 }
             argument = ast_store.Store.get(nodes, argument).next
@@ -2390,6 +2410,7 @@ fn bindingErrors(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
     }
     if declared_type == 0 { declared_type = inferred.0 }
     if declared_type == 0 { return 1 }
+    classes.flows(source, path, tokens, nodes, types, symbols, node.rhs, declared_type)
     var errors: usize = 0
     var ownership_error = false
     if inferred.0 != 0 && types_module.get(types, inferred.0).*.copyability != types_module.Copyability.copyable {

@@ -62,21 +62,14 @@ declare -A WAITING=(
     [e7009_owned_through_const]="$own"
     [e7010_immutable_to_mut]="$own"
     [e7010_local_to_immutable]="$own"
-    [e7010_undefined_pointer_to_sealed]="$own"
     [e7007_shared_direct]="$own"
     [e7007_shared_copy]="$own"
     [e7007_owned_atomic_load]="$own"
-    [e7013_sealed_literal]="$own"
-    [e7013_sealed_undefined]="$own"
-    [e7013_sealed_method]="$own"
-    [e7013_shared_allocator_literal]="$own"
     [global_init_refused]="$own"
     [shared_atomic_runtime]="$own"
     [global_init_runtime]="$own"
     [w7005_atomic_through_const]="step 14 (L0): MLX-W7005 goes out on the warning channel (diagnostic.warn), which is not on this branch yet"
     [e6002_class_qualified]="step 14 (L0): the copy rule, the drop rule and the move states are its walk (sema/ownership.mlx); this step gives it types.isClassQualified to turn W6002 into E6002"
-    [e7010_owned_undefined]="step 14 (L0): the allowed forms need sema's own inside-unsafe bit (Scope.insideUnsafe) for \`unsafe { undefined }\`"
-    [e7013_many_pointer_index]="step 14 (L0): the allowed form needs sema's own inside-unsafe bit (Scope.insideUnsafe) for an index in \`unsafe\`"
 )
 
 pass() { echo "ok   $1"; }

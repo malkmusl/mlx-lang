@@ -463,3 +463,253 @@ pub fn moduleBinding(source: []const u8, path: []const u8, tokens: Buffer, types
         fail(source, path, tokens, name_token, diagnostic.Code.shared_placement, "a module-level owner (put it in a `Mutex`, or keep it in a frame): every thread reaches a module-level binding")
     }
 }
+
+// ---- Sealing (spec/00-language/threads.xml, Markers and Home) ----
+
+fn isSealed(types: *TypeStore, id: usize) -> bool {
+    if id == 0 { return false }
+    const value = types_module.get(types, id)
+    return isAggregateKind(value.*.kind) && value.*.flags & types_module.FLAG_SEALED != 0
+}
+
+// How much of `home` names its directory: `X.mlx` is the home with the
+// modules under `X/`, so the bytes before `.mlx`; 0 for a path that does
+// not end so (that module alone is the home).
+fn homeStem(home: []const u8) -> usize {
+    if home.length < 5 { return 0 }
+    const at = home.length - 4
+    if home[at] != 46 || home[at + 1] != 109 || home[at + 2] != 108 || home[at + 3] != 120 { return 0 }
+    return at
+}
+
+// Whether the module at `path` is in the home of the sealed type `id`:
+// the module that declares it, or one under the directory beside it.
+// (A type that is not sealed is at home everywhere.)
+pub fn atHome(types: *TypeStore, id: usize, path: []const u8) -> bool {
+    if !isSealed(types, id) { return true }
+    const home = types_module.homeOf(types, id)
+    if home.length == 0 { return true }
+    if home.length == path.length {
+        var same = true
+        var index: usize = 0
+        while index < home.length {
+            if home[index] != path[index] { same = false }
+            index += 1
+        }
+        if same { return true }
+    }
+    const stem = homeStem(home)
+    if stem == 0 || path.length <= stem + 1 || path[stem] != 47 { return false }
+    var index: usize = 0
+    while index < stem {
+        if home[index] != path[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The lexical rule of `unsafe` (sema/unsafe_boundary.mlx): whether the
+// token lies in the braces of an `unsafe { ... }`, block or expression.
+// JOIN: step 14 (L0) keeps this on the scope (Scope.insideUnsafe); where
+// its rule is wider (the body of an `unsafe fn`), ask the scope here.
+pub fn insideUnsafe(tokens: Buffer, token_index: usize) -> bool {
+    var depth: usize = 0
+    var inside = false
+    var inside_depth: usize = 0
+    var index: usize = 0
+    while index < tokens.length && index < token_index {
+        const kind = lexer.tokenAt(tokens, index).kind
+        if kind == lexer.Kind.left_brace {
+            depth += 1
+        } else if kind == lexer.Kind.right_brace {
+            if depth > 0 { depth -= 1 }
+            if inside && depth == inside_depth { inside = false }
+        } else if kind == lexer.Kind.keyword_unsafe {
+            if !inside && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == lexer.Kind.left_brace {
+                inside = true
+                inside_depth = depth
+            }
+        }
+        index += 1
+    }
+    return inside
+}
+
+// A literal of the sealed type `id`, or one of its fields read, stored,
+// taken the address of or named by `@field`, at the token: refused
+// outside the type's home.
+pub fn sealedUse(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, id: usize) -> void {
+    if atHome(types, id, path) { return }
+    var bytes: [512]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    type_names.write(types, symbols, types_module.placeContent(types, id), text, &length, 100)
+    literal_fit.put(text, &length, "` is sealed: only its home (`")
+    const home = types_module.homeOf(types, id)
+    var index: usize = 0
+    while index < home.length && length < 280 {
+        text[length] = home[index]
+        length += 1
+        index += 1
+    }
+    const stem = homeStem(home)
+    if stem != 0 {
+        literal_fit.put(text, &length, "`, `")
+        index = 0
+        while index < stem && length < 460 {
+            text[length] = home[index]
+            length += 1
+            index += 1
+        }
+        literal_fit.put(text, &length, "/")
+    }
+    literal_fit.put(text, &length, "`) writes its literals and fields")
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// The method or associated function `method` of the sealed type `owner`
+// named at the token (called, or taken as a value): one that is not `pub`
+// is used in the type's home only. `drop` is true for `x.deinit()` on a
+// whole local binding, which is allowed wherever the binding is, as the
+// automatic drop is.
+pub fn sealedMethod(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, owner: usize, method: usize, drop: bool) -> void {
+    if drop || atHome(types, owner, path) { return }
+    const symbol = symbols_module.symbolAt(symbols, method)
+    if symbol.*.flags & symbols_module.FLAG_PUBLIC != 0 || symbol.*.flags & symbols_module.FLAG_FUNCTION == 0 { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "`")
+    type_names.write(types, symbols, types_module.placeContent(types, owner), text, &length, 100)
+    literal_fit.put(text, &length, ".")
+    addName(text, &length, symbol.*.namePointer, symbol.*.nameLength)
+    literal_fit.put(text, &length, "` is not `pub`: a sealed type's own methods are called only in its home")
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
+
+// What `undefined` may not stand for in a value of `id` (not through an
+// address): 1 a sealed type outside its home, 2 a class-qualified
+// address, 3 a pointer to a sealed type, 4 a pointer to a class-qualified
+// type; 0 nothing. `culprit` is the type the message names.
+fn undefinedFault(types: *TypeStore, id: usize, path: []const u8, culprit: *usize, depth: usize) -> usize {
+    if id == 0 || depth > 12 { return 0 }
+    const value = types_module.get(types, id)
+    const kind = value.*.kind
+    if kind == Kind.pointer || kind == Kind.many_pointer || kind == Kind.slice {
+        culprit.* = id
+        if value.*.flags & types_module.ADDRESS_CLASS_FLAGS != 0 { return 2 }
+        if value.*.lhs == 0 { return 0 }
+        culprit.* = value.*.lhs
+        if isSealed(types, value.*.lhs) { return 3 }
+        if types_module.isClassQualified(types, value.*.lhs) { return 4 }
+        return 0
+    }
+    if kind == Kind.array || kind == Kind.vector || kind == Kind.optional { return undefinedFault(types, value.*.lhs, path, culprit, depth + 1) }
+    if kind == Kind.error_union { return undefinedFault(types, value.*.rhs, path, culprit, depth + 1) }
+    if kind == Kind.tuple {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const found = undefinedFault(types, types_module.extraAt(types, value.*.extraStart + index), path, culprit, depth + 1)
+            if found != 0 { return found }
+            index += 1
+        }
+        return 0
+    }
+    if kind == Kind.struct_type || kind == Kind.union_type {
+        if value.*.flags & types_module.FLAG_SEALED != 0 && !atHome(types, id, path) {
+            culprit.* = types_module.placeContent(types, id)
+            return 1
+        }
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const found = undefinedFault(types, types_module.fieldAt(types, value.*.extraStart + index).*.typeId, path, culprit, depth + 1)
+            if found != 0 { return found }
+            index += 1
+        }
+    }
+    return 0
+}
+
+fn isUndefined(nodes: *NodeStore, node_index: usize) -> bool {
+    if node_index == ast.NONE || node_index >= nodes.*.length { return false }
+    var node = ast_store.Store.get(nodes, node_index)
+    if node.tag == ast.Tag.unsafe_expression && node.lhs != ast.NONE { node = ast_store.Store.get(nodes, node.lhs) }
+    return node.tag == ast.Tag.undefined_literal
+}
+
+// The value at `node_index` goes where a `target` is wanted (an
+// initializer, the right of an assignment, an argument, a field of a
+// literal, a returned value). `undefined` is no value of a sealed type
+// outside its home (MLX-E7013), and outside `unsafe` none of a
+// class-qualified address or of a pointer to a sealed or class-qualified
+// type (MLX-E7010): a made-up owner, a made-up sealed value behind a
+// pointer.
+pub fn flows(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, node_index: usize, target: usize) -> void {
+    if target == 0 || !isUndefined(nodes, node_index) { return }
+    var culprit: usize = 0
+    const fault = undefinedFault(types, target, path, &culprit, 0)
+    if fault == 0 { return }
+    var token_index = ast_store.Store.get(nodes, node_index).mainToken
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    if fault == 1 {
+        literal_fit.put(text, &length, "a sealed type has no `undefined` value outside its home: `")
+        type_names.write(types, symbols, culprit, text, &length, 200)
+        literal_fit.put(text, &length, "`")
+        fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+        return
+    }
+    if insideUnsafe(tokens, token_index + 1) { return }
+    if fault == 2 {
+        const flags = types_module.get(types, culprit).*.flags
+        if flags & types_module.FLAG_OWNED != 0 {
+            literal_fit.put(text, &length, "an `@owned`")
+        } else if flags & types_module.FLAG_IMMUTABLE != 0 {
+            literal_fit.put(text, &length, "an `@immutable`")
+        } else {
+            literal_fit.put(text, &length, "a `@shared`")
+        }
+        literal_fit.put(text, &length, " address has no `undefined` value outside `unsafe`")
+    } else {
+        literal_fit.put(text, &length, "a pointer to `")
+        type_names.write(types, symbols, culprit, text, &length, 160)
+        literal_fit.put(text, &length, if fault == 3 { "`, a sealed type, has no `undefined` value outside `unsafe`" } else { "`, a class-qualified type, has no `undefined` value outside `unsafe`" })
+    }
+    fail(source, path, tokens, token_index, diagnostic.Code.invalid_class_conversion, bytes[0..length])
+}
+
+// An element of the many-pointer `container` taken by an index or a
+// range at the token (K9): the index is unchecked, so a `[*]T` of a
+// sealed T is indexed in T's home or in `unsafe`, and one of any other
+// class-qualified T in `unsafe` only.
+pub fn uncheckedIndex(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, symbols: *SymbolStore, token_index: usize, container: usize) -> void {
+    if container == 0 { return }
+    const value = types_module.get(types, container)
+    if value.*.kind != Kind.many_pointer || value.*.lhs == 0 { return }
+    const element = value.*.lhs
+    const sealed = isSealed(types, element)
+    if sealed && atHome(types, element, path) { return }
+    if !sealed && !types_module.isClassQualified(types, element) { return }
+    if insideUnsafe(tokens, token_index + 1) { return }
+    var bytes: [256]u8 = undefined
+    var text: [*]u8 = undefined
+    unsafe { text = @ptrCast([*]u8, &bytes) }
+    var length: usize = 0
+    literal_fit.put(text, &length, "a `")
+    type_names.write(types, symbols, container, text, &length, 90)
+    if sealed {
+        literal_fit.put(text, &length, "` is indexed only in the home of `")
+        type_names.write(types, symbols, element, text, &length, 180)
+        literal_fit.put(text, &length, "` or in `unsafe`: the index is unchecked")
+    } else {
+        literal_fit.put(text, &length, "` is indexed only in `unsafe`: the index is unchecked and `")
+        type_names.write(types, symbols, element, text, &length, 200)
+        literal_fit.put(text, &length, "` is class-qualified")
+    }
+    fail(source, path, tokens, token_index, diagnostic.Code.sealed_type, bytes[0..length])
+}
