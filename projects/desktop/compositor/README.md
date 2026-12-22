@@ -779,7 +779,9 @@ notch), all that wait read in a turn of the loop, those from before the
 compositor opened it (a click during the boot) dropped, raised through the entries the Linux backend's evdev events
 take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
 (back) and BTN_EXTRA (forward), the movement as relative motion, the
-wheel as `wl_pointer.axis` of a wheel to the window under the pointer,
+wheel as `wl_pointer.axis` of a wheel to the window under the pointer
+(as one sees it: a window that opened under a pointer that rests gets
+the enter then, before the wheel or the press),
 15 pixels a notch as a mouse's wheel has on Linux (`--verbose` says each:
 `axis: wheel -3840 to Mlx Terminal`, a notch away from the hand in the
 axis's 256ths of a pixel; `axis: wheel sideways ...` for the other
