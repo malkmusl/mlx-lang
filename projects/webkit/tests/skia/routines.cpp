@@ -21,6 +21,8 @@ uint32_t random32()
     return state ^ (state >> 15);
 }
 
+void setRandom(uint32_t seed) { state = seed; }
+
 double milliseconds()
 {
     timespec time;
@@ -29,10 +31,12 @@ double milliseconds()
 }
 
 static int failures;
+void fail() { ++failures; }
 void report(const char* what, long different, long pixels)
 {
     printf("%s: %ld of %ld pixels differ\n", what, different, pixels);
-    failures += different != 0;
+    if (different)
+        fail();
 }
 
 using BlitMask = void (*)(SkPMColor*, size_t, const SkAlpha*, size_t, SkColor, int, int);
@@ -87,7 +91,7 @@ void testMasks()
 
 void time(const char* what, double before, double after)
 {
-    printf("%-52s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
+    printf("%-56s %8.2f -> %6.2f ns/px\n", what, before * 1e6, after * 1e6);
 }
 
 void timeMasks()
@@ -128,9 +132,11 @@ int main(int count, char** arguments)
     if (count > 1 && !strcmp(arguments[1], "--times")) {
         timeMasks();
         timeBlurs();
+        timePipelines();
         return 0;
     }
     testMasks();
     testBlurs();
+    testPipelines();
     return failures != 0;
 }

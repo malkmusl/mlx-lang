@@ -33,6 +33,8 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 
 namespace WebCore {
 
+namespace {
+
 // The largest sigma whose sums fit 32 bits a channel (SkBlurEngine.cpp's
 // ThreeBoxApproxPass), and the smallest blurred by boxes.
 static constexpr float maximumSigma = 135;
@@ -413,6 +415,8 @@ private:
     BlurAlgorithm<uint32_t> m_color;
     BlurAlgorithm<uint8_t> m_alpha;
 };
+
+} // namespace
 
 } // namespace WebCore
 

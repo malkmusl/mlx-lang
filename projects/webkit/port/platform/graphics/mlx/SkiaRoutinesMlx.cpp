@@ -15,6 +15,8 @@
 #include "config.h"
 #include "MlxSkiaRoutines.h"
 
+#include "MlxSkiaPipeline.h"
+
 #if USE(SKIA)
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include "src/core/SkBlitMask.h"
@@ -148,6 +150,7 @@ void installMlxSkiaRoutines()
         SkOpts::rect_memset16 = rectMemset16;
         SkOpts::rect_memset32 = rectMemset32;
         SkOpts::rect_memset64 = rectMemset64;
+        installMlxSkiaPipeline();
         return true;
     }();
     (void)installed;

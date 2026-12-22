@@ -1022,10 +1022,19 @@ pipeline: the port sets SkOpts's glyph masks, row blends and fills to
 plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
 with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
 Gaussians, a line equal to the last one copied), both with the same
-results: tests/skia/check.sh compares them with Skia's (`--times`: their
-CPU time a pixel). The blur has no pointer to set: skia.mlx compiles
+results. The blur has no pointer to set: skia.mlx compiles
 Skia's SkBlurEngine.cpp with its engine under another name, and the port
-defines `SkBlurEngine::GetRasterBlurEngine()`. The compositor
+defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
+the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
+64 pixels a stage) where each stage of a pipeline is one of the 36 the
+port has: those that github.com, Wikipedia and the saved pages ask for
+(pictures at whole pixels, moved, scaled or turned; gradients; tints;
+coverage, clips and masks; source over, multiply, screen and the
+destination's two). Any other stage (repeated pictures, colour matrices,
+the rarer blends, floats loaded or stored) leaves the whole pipeline to
+Skia's floats. Its colours are the floats' or 1 of 255 beside, in 5 of
+1000 of the test's pixels at most. tests/skia/check.sh compares all of
+them with Skia's (`--times`: their CPU time a pixel). The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
@@ -2241,8 +2250,11 @@ What M2 found, and how the port meets it without a patch:
     the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
     compositor's sprites (MlxCompositingCanvas) make translated layers
     cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
-    but a scaled or rotated layer's tiles, filters and masks still go
-    through the raster pipeline a pixel at a time.
+    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
+    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
+    a pixel, was 270). Colour filters by a matrix, repeated background
+    pictures and the blends without a stage of the port's still go
+    through its floats a pixel at a time.
   - 103 of the 374 tests of compositing/ that dump a layer tree pass
     (tests/layout/compositing.txt). The others: functions of
     `internals` webcore-dump's shim does not have (its settings,
