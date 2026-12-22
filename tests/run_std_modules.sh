@@ -388,6 +388,8 @@
 #   tests/773_unicode_reserve_memory_runtime.mlx  std.unicode: a buffer
 #                                       that gets no memory to grow freed
 #                                       once
+#   tests/774_glob_stars_runtime.mlx    std.glob: many stars answered in time,
+#                                       against a matcher that tries all
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -432,6 +434,7 @@ run 411_xdg_open_runtime "a file opened with the desktop's application for it: i
 run 355_passwd_runtime "accounts and groups by name and number, malformed lines passed over"
 run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
+run 774_glob_stars_runtime "patterns of 200 stars, of sets between stars and of 4000 brackets that nearly match, answered in a moment; every pattern of up to five signs against every short text as a matcher that tries every place for every star says"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
 run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
 run 773_unicode_reserve_memory_runtime "std.unicode.reserve, produce, transform and toUpper with the first, second, ... allocation failing: every block freed once, with its length, the buffer as it was"
