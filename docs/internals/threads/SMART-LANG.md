@@ -1465,20 +1465,37 @@ lists, for a program's closure:
   **non-sealed** type reached through a parameter. Fields of sealed
   types (and of T3 types) and system call results are the function's
   own. Arithmetic with constants on `@intFromPtr` of a pointer input
-  keeps the pointer's provenance and does not count;
+  keeps the pointer's provenance and does not count; nor does any other
+  number added to an address the function already holds
+  (`@ptrFromInt(@intFromPtr(p) + n)` is `p[n]` written by hand, and
+  `p[n]` is not listed either): in arithmetic of which one side is an
+  address already, only that side is followed, and both sides where
+  neither is known to be one (as built: `driver/raw_wrappers.mlx`);
 - every non-sealed type with a field that is such an input somewhere;
 - every safe `pub fn` that returns a writable address made in `unsafe`
   from a global or from one of the fields above, or a writable address
   whose pointee type differs from that of the parameter it was cast
   from (a byte view of a typed object).
 
-It is a backward value-flow over the LIR, solved callees first like
-`escape.mlx` (about 250 lines), run on demand, not in builds. With
-`Heap` in T3 an allocator's reads of its own state are not inputs, so
-`heapAlloc` is not listed and allocation compiles everywhere.
-`tools/check_raw_wrappers.sh` runs the report over std and compares it
-with a baseline file: a new entry fails the check; an entry leaves the
-baseline when its function becomes `unsafe fn` or its type `@sealed`.
+It is a backward value-flow over the LIR as lowered (as built: read
+again until nothing changes, callers and callees in any order; about 600
+lines with its printing, `compiler/selfhost/driver/raw_wrappers.mlx`),
+run on demand, not in builds; alone (without `-o`) it makes no code and
+reads a module that is no program like one. With `Heap` in T3 an
+allocator's reads of its own state are not inputs, and its rounding of
+its own mapping's address by a caller's alignment is an offset, so
+`heapAlloc` is not listed and allocation compiles everywhere. A function
+of table T2 is listed with `(table T2)` after its line (the table is
+checked against the list). `tools/check_raw_wrappers.sh` runs the report
+with every module of std as the root, for Linux and for brixOS, and
+compares it with `tools/raw_wrappers.baseline`: a new entry fails the
+check, and so does a baseline entry that is no longer listed (`--update`
+rewrites the file); an entry leaves the baseline when its function
+becomes `unsafe fn` or its type `@sealed`. **The first baseline (step
+15): 12,069 function entries, 1,464 fields, 17 returned addresses and 5
+entries of table T2 in 669 modules** — std's ported libraries (sql,
+shaping, unicode, truetype, xml, vulkan) pass addresses as integers
+throughout; 118 of the function entries lie in closure modules.
 The types and functions that `std.task`, `std.sync`, `std.owned` and
 the allocation path use must be off the baseline before L6. What is
 still on it is O2 (b), listed per thread entry by `mlx-codemap threads`.
@@ -2455,7 +2472,7 @@ step 3).
 | refused | `threads/e7004_aligncast.mlx` (`lang3/p_aligncast`, `p_alignconst`), `e7004_bitcast_address.mlx` (`critic2/p_bitcast`, `p_bitcast2`; a `@bitCast` to a `Turns`) | E7004 |
 | refused | `threads/e7004_union_member.mlx` (`critic2/p_union`, `p_unionptrs`, `p_constcapture`; `lang3/p_unionaddr`, `p_fnforge`), `e7004_tagged_union_store.mlx` (`lang3/p_tagstore`, `p_tagaddr`) | E7004 |
 | warns | `threads/w7004_spawn_brixos.mlx` (`--target=x86_64-brixos`) | W7004 |
-| report | `--report=raw-wrappers` on `tools/codemap/main.mlx` | lists `std/src/turns.mlx:149 fillWord` with its chain; does **not** list `heapAlloc` |
+| report | `--report=raw-wrappers` on `tools/codemap/main.mlx` | lists `std/src/turns.mlx:197:fillWord` with its chain and `(table T2)`; does **not** list `heapAlloc` |
 | runs | 298, 315, 390; `threads/unsafe_fn_runtime.mlx`; `threads/blocking_modifier_runtime.mlx` (a local named `blocking` beside a `blocking(join) fn`); `threads/turns_undefined_runtime.mlx` (`var t: turns.Turns = undefined`, `begin`, `turn`: unchanged) | exit as before / 13 |
 | identity | the identity list, the WebKit port, the desktop and the compositor among them, after the wrapping edits | byte-identical |
 

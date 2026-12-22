@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The raw boundary, Smart Threads step L1 (docs/internals/threads/
 # SMART-THREADS.md, step 15; spec/00-language/unsafe.xml, RawBoundary and
-# UnsafeFunctions; spec/00-language/threads.xml, ThreadTable).
+# UnsafeFunctions and ThreadTable).
 #
 # The fixtures say what they expect in a mark at a line's end:
 #
@@ -36,6 +36,10 @@ compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 failures=0
+
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and
+# after it the pipe read to its end (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
@@ -97,7 +101,7 @@ refuses() {
     while read -r code rule line; do
         [[ $code == E7004 ]] || continue
         text=$(words "$rule")
-        grep -F "$file:$line:" <<< "$output" | grep -F 'error: MLX-E7004: ' | grep -qF -- "$text" || missing+=" $line($rule)"
+        grep -F "$file:$line:" <<< "$output" | grep -F 'error: MLX-E7004: ' | to_end grep -qF -- "$text" || missing+=" $line($rule)"
     done < <(marks "$file")
     if [[ -z $missing ]]; then
         pass "$name: refused with --raw-boundary=enforce, MLX-E7004 at each marked line"
@@ -144,7 +148,7 @@ warned() {
     count=0
     while read -r mark rule line; do
         count=$((count + 1))
-        grep -F "$file:$line:" <<< "$output" | grep -qF "warning: MLX-$code: " || missing+=" $line"
+        grep -F "$file:$line:" <<< "$output" | to_end grep -qF "warning: MLX-$code: " || missing+=" $line"
     done < <(marks "$file")
     if [[ -z $missing && "$output" == *"warnings: $count ($code: $count)" ]]; then
         pass "$name: MLX-$code at each marked line, \`warnings: $count ($code: $count)\`, and the compile is not refused"
@@ -174,7 +178,7 @@ for options in "" "--raw-boundary=enforce"; do
     fi
     missing=""
     while read -r line; do
-        grep -F "$file:$line:" <<< "$output" | grep -qF 'error: MLX-E7004: an `unsafe fn` is not a `fn`' || missing+=" $line"
+        grep -F "$file:$line:" <<< "$output" | to_end grep -qF 'error: MLX-E7004: an `unsafe fn` is not a `fn`' || missing+=" $line"
     done < <(awk '/\/\/ refused$/ { print NR }' "$file")
     if [[ -z $missing ]]; then pass "e7004_unsafe_fn_not_fn ${options:-(no option)}: MLX-E7004 at each line"; else fail "e7004_unsafe_fn_not_fn $options: nothing said at line$missing"; fi
 done
@@ -212,7 +216,7 @@ report=$("$compiler" --quiet --report=raw-boundary compiler/selfhost/main.mlx 2>
 if [[ "$report" == *"raw boundary: "* ]] && ! grep -qE '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report"; then
     pass "the compiler's closure: no T3 site and no call of a declared unsafe fn ($(tail -1 <<< "$report"))"
 else
-    fail "the compiler's closure has T3 sites or unsafe fn calls: $(grep -E '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report" | head -5)"
+    fail "the compiler's closure has T3 sites or unsafe fn calls: $(grep -E '^E7004 (table-literal|table-store|unsafe-fn-call) ' <<< "$report" | to_end head -5)"
 fi
 
 if [[ $failures -ne 0 ]]; then

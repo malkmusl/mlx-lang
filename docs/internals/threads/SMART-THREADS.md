@@ -4734,6 +4734,24 @@ it does not refuse; each wrapping edit is (Is): the same loaded bytes
 (probe: statement and expression wrapping are byte-identical). Medium,
 plus the wrapping.
 
+*As built (the head start, before G1)*: because the wrapping follows
+G1, the new rules **count before they refuse**. `mlx4
+--raw-boundary=count` is the default: every place is kept
+(`sema/unsafe_boundary.mlx`) and the program compiles as before;
+`--raw-boundary=enforce` says MLX-E7004 at each place and fails the
+compile, and says W7006 and W7004 on step 14's channel (without it they
+are lines of the report only, so that no build warns before std is
+wrapped). `mlx4 --report=raw-boundary` prints the places (`E7004|W7006|
+W7004 RULE PATH:LINE:COLUMN FUNCTION`), and `tools/check_raw_boundary.sh`
+counts them over `tools/check_threads_identity.sh`'s list. The join
+after G1's wrapping flips the default in `driver/options.mlx`
+(`enforceRawBoundary`). `@ptrCast` and `@ptrFromInt` outside unsafe, and
+an `unsafe fn` where a `fn` is wanted, are errors in every mode. The
+symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
+report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
+and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
+`tests/run_raw_boundary.sh`.
+
 **16. L3: the classes** (LANG 3). `@immutable`, `@shared`, `@owned`,
 `@local`, `@sealed` in `parser/type.mlx`, `sema/types/kind.mlx`,
 `store.mlx`, `resolve.mlx`; the computed class and the depth check

@@ -228,9 +228,14 @@ like any function's.
 from a caller's integer, or hand out a writable address of trusted
 state, and their source cannot say `unsafe fn`). First entries, from the
 code: `std/src/turns.mlx`: `fillWord`, `used`, `left`, `beginAt`,
-`moveFill` (`turns.mlx:149-190`); `std/src/heap.mlx`: `pointer`
-(`heap.mlx:95`). Step L1's report (`mlx4 --report=raw-wrappers`)
-completes the list. (An allocator's `free`, and
+`moveFill` (`turns.mlx:197-291`); `std/src/heap.mlx`: `pointer`
+(`heap.mlx:104`). Step L1's report (`mlx4 --report=raw-wrappers`)
+completes the list. (As built, the table also holds SMART-THREADS 3.6
+#1's six: `brix.unmap`, `upcall`, `upcallReturn`, `setThreadPointer`,
+Linux's `mmap` and `munmap`. The report's first run names 118 more
+function entries in closure modules, `turns.confirm` and
+`turns.leftUntil` among them, which hand their integer to `fillWord`:
+they are in `tools/raw_wrappers.baseline` and wait for gate G1.) (An allocator's `free`, and
 `tinypage_allocator.free(address: usize)`, check or index with the
 address and make none from it: they are not T2. Freeing what is still
 used is SMART-LANG's O2 (a).) Call sites
