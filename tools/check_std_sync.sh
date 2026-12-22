@@ -38,10 +38,9 @@
 #     std.crash's report names it ("failed: std.sync: ..."), has the
 #     frames of the lock that was refused, and the status is 1.
 #
-# Waiting for the join (listed, not skipped in silence; each needs a
-# step that is not merged yet):
-#
-#   - WAITING lines below, printed at the end of every run.
+# What of the step has no test here yet is said at the end of every run,
+# one WAITING line each with what it waits for (a step that is not
+# merged, or a part that is not built): nothing is skipped in silence.
 #
 #   tools/check_std_sync.sh [--runs N] [compiler]
 set -euo pipefail
@@ -126,3 +125,7 @@ echo "ok   ${cancel_line#channel_cancel: } ($runs runs; the last one's numbers)"
 echo "ok   Region: 100 regions of 6,000 to 8,400 linked nodes sent between threads, no copy; a Ref outside its region ends the program ($runs runs)"
 echo "ok   Frozen, FrozenSlice, FrozenRegion and Shared: 80,000 handles each made and ended by 8 threads; the value ended once ($runs runs)"
 echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"
+echo "WAITING the same fixtures on std.shared and std.owned: they take SharedAllocator, heap and Box from std/src/sync/seam.mlx until steps 16 and 17 are merged"
+echo "WAITING PiMutex: not built, no fixture; it stands on the kernel's owner words (step 18, K3)"
+echo "WAITING a region between processes (Region.initShared, sendTo): not built, no fixture"
+echo "WAITING the compile-time forms of the two traps (MLX-E7016, MLX-E7017): the deadlock rules (step 25, L8), not this step's"
