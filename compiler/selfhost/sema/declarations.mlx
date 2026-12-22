@@ -18,6 +18,7 @@ const unknown_names = @import("./unknown_names.mlx")
 const array_lengths = @import("./array_lengths.mlx")
 const type_names = @import("./type_names.mlx")
 const comptime_faults = @import("./comptime_faults.mlx")
+const classes = @import("./classes.mlx")
 
 pub const Buffer = lexer.Buffer
 pub const Node = ast.Node
@@ -437,11 +438,20 @@ fn aggregateIdentity(nodes: *NodeStore, types: *TypeStore, node_index: usize) ->
     return aggregate_names.identity(nodes, node_index) ^ (types.*.instanceSalt << 48)
 }
 
+// The markers (`@local`, `@sealed`; ast.MARK_*) of the aggregate
+// declaration resolveType is about to hand to resolveAggregate, which
+// takes them: they are set on the aggregate in place, before its layout.
+var declaring_marks: usize = 0
+
 // `copyability`: explicit_nocopy for the aggregate of `@noncopy(struct)
 // { ... }`, which is then that one type (its `Self`, its methods' owner,
 // and the binding's value are all the non-copyable aggregate).
 fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, kind: TypeKind, declared_copyability: types_module.Copyability) -> TypeId {
     const node = ast_store.Store.get(nodes, node_index)
+    // (The markers this declaration is written in, `@sealed(struct { ...
+    // })`: for this aggregate, not for those its body declares.)
+    const marks = declaring_marks
+    declaring_marks = 0
     var identity = aggregateIdentity(nodes, types, node_index)
     var aggregate_id = types_module.aggregate(types, kind, identity, declared_copyability)
     var aggregate = types_module.get(types, aggregate_id)
@@ -451,6 +461,10 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         aggregate_id = types_module.aggregate(types, kind, identity, declared_copyability)
         aggregate = types_module.get(types, aggregate_id)
     }
+    // Marked before it is laid out: what a field may be depends on it (a
+    // class-qualified many-pointer is a sealed type's field only).
+    if marks != 0 { types_module.markAggregate(types, aggregate_id, marks) }
+    const sealed = types_module.get(types, aggregate_id).*.flags & types_module.FLAG_SEALED != 0
     var aggregate_scope = symbols_module.initChildScopeFromParent(scope, node.rhs + 4)
     if !defineAggregateNamespace(source, path, tokens, nodes, types, symbols, &aggregate_scope, aggregate_id, node) {
         symbols_module.deinitScope(&aggregate_scope)
@@ -574,7 +588,11 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             return 0
         }
         var field_type = types_module.primitive(types, types_module.Kind.void_type)
-        if member.lhs != ast.NONE { field_type = resolveType(source, path, tokens, nodes, types, symbols, &aggregate_scope, member.lhs) }
+        if member.lhs != ast.NONE {
+            if sealed { classes.enterSealedField() }
+            field_type = resolveType(source, path, tokens, nodes, types, symbols, &aggregate_scope, member.lhs)
+            if sealed { classes.leaveSealedField() }
+        }
         if field_type == 0 {
             if member.lhs != ast.NONE {
                 const unknown = unknown_names.report(source, path, tokens, nodes, types, &aggregate_scope, member.lhs)
@@ -582,6 +600,17 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
             }
             symbols_module.deinitScope(&aggregate_scope)
             return 0
+        }
+        // (What a class-qualified type may be a field of:
+        // spec/00-language/threads.xml, Placement.)
+        if kind == types_module.Kind.struct_type || kind == types_module.Kind.union_type {
+            var binding_name: [*]const u8 = tokenPointer(source, tokens, member.mainToken)
+            var binding_length: usize = 0
+            if binding.0 {
+                binding_name = symbols_module.symbolAt(symbols, binding.1).*.namePointer
+                binding_length = symbols_module.symbolAt(symbols, binding.1).*.nameLength
+            }
+            classes.field(source, path, tokens, nodes, types, symbols, aggregate_id, binding_name, binding_length, member, field_type)
         }
         const field_alignment = types_module.alignOf(types, field_type)
         const field_size = types_module.sizeOf(types, field_type)
@@ -597,6 +626,9 @@ fn resolveAggregate(source: []const u8, path: []const u8, tokens: Buffer, nodes:
         }
         if kind == types_module.Kind.union_type && field_size > size { size = field_size }
         if copyability == types_module.Copyability.copyable && types_module.get(types, field_type).*.copyability != types_module.Copyability.copyable { copyability = types_module.Copyability.contains_nocopy }
+        // (An owner or a `@shared` place under an optional or an array:
+        // those are records that say "copyable" whatever they hold.)
+        if copyability == types_module.Copyability.copyable && (types_module.holdsOwner(types, field_type) || types_module.holdsSharedPlace(types, field_type)) { copyability = types_module.Copyability.contains_nocopy }
         var field = types_module.Field.{ .nameToken = member.mainToken, .namePointer = tokenPointer(source, tokens, member.mainToken), .nameLength = member_token.length, .typeId = field_type, .offset = offset }
         if types_module.appendField(types, &field) == types_module.NONE {
             symbols_module.deinitScope(&aggregate_scope)
@@ -663,9 +695,14 @@ fn pendingAggregate(nodes: *NodeStore, types: *TypeStore, declaration: usize) ->
     if binding.tag != ast.Tag.constant_declaration || binding.rhs == ast.NONE { return 0 }
     var aggregate_node = binding.rhs
     var copyability = types_module.Copyability.copyable
+    var marks: usize = 0
     if ast_store.Store.get(nodes, aggregate_node).tag == ast.Tag.nocopy_type {
+        // (`@noncopy(struct) { ... }`, and the markers `@sealed`, `@local`
+        // on a declaration; a class constructor declares nothing.)
+        marks = classes.marksOf(ast_store.Store.get(nodes, aggregate_node))
+        if marks & ast.MARK_QUALIFIERS != 0 { return 0 }
         aggregate_node = ast_store.Store.get(nodes, aggregate_node).lhs
-        copyability = types_module.Copyability.explicit_nocopy
+        if marks & ast.MARK_NONCOPY != 0 { copyability = types_module.Copyability.explicit_nocopy }
         if aggregate_node == ast.NONE { return 0 }
     }
     const tag = ast_store.Store.get(nodes, aggregate_node).tag
@@ -685,6 +722,7 @@ fn pendingAggregate(nodes: *NodeStore, types: *TypeStore, declaration: usize) ->
         identity += 1
         aggregate_id = types_module.aggregate(types, kind, identity, copyability)
     }
+    types_module.markAggregate(types, aggregate_id, marks)
     return aggregate_id
 }
 
@@ -698,11 +736,23 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     // `@noncopy(struct) { ... }`: the aggregate is made non-copyable, not
     // wrapped, so that `Self` and the methods' owner are the type the
     // binding gets.
-    if node.tag == ast.Tag.nocopy_type && node.lhs != ast.NONE {
+    // The markers `@sealed(struct { ... })`, `@local(struct { ... })` are
+    // set on the aggregate in the same way (spec/00-language/threads.xml,
+    // Markers), with `@noncopy` or without. A class constructor on a
+    // declaration (`@shared(struct { ... })`) is no declaration of its
+    // own: it goes the way of every other type, below.
+    if node.tag == ast.Tag.nocopy_type && node.lhs != ast.NONE && classes.marksOf(node) & ast.MARK_QUALIFIERS == 0 {
+        const marks = classes.marksOf(node)
         const child_tag = ast_store.Store.get(nodes, node.lhs).tag
-        if child_tag == ast.Tag.struct_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.struct_type, types_module.Copyability.explicit_nocopy) }
-        if child_tag == ast.Tag.enum_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.enum_type, types_module.Copyability.explicit_nocopy) }
-        if child_tag == ast.Tag.union_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.union_type, types_module.Copyability.explicit_nocopy) }
+        const copyability = if marks & ast.MARK_NONCOPY != 0 { types_module.Copyability.explicit_nocopy } else { types_module.Copyability.copyable }
+        if marks & ast.MARK_SEALED != 0 && child_tag == ast.Tag.enum_type {
+            classes.fail(source, path, tokens, node.extra, diagnostic.Code.type_mismatch, "`@sealed` is written on the declaration of a struct or a union: an enum has no fields to seal")
+            return 0
+        }
+        if child_tag == ast.Tag.struct_type || child_tag == ast.Tag.enum_type || child_tag == ast.Tag.union_type { declaring_marks = marks & (ast.MARK_LOCAL | ast.MARK_SEALED) }
+        if child_tag == ast.Tag.struct_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.struct_type, copyability) }
+        if child_tag == ast.Tag.enum_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.enum_type, copyability) }
+        if child_tag == ast.Tag.union_type { return resolveAggregate(source, path, tokens, nodes, types, symbols, scope, node.lhs, types_module.Kind.union_type, copyability) }
     }
     // (A pointer's alignment and sentinel before the resolver that takes
     // a pointer to a primitive by itself.)
@@ -765,16 +815,19 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         aheadNames(source, path, tokens, nodes, types, symbols, scope, node.lhs, 0)
         const length = comptime_module.lengthOf(types, comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000))
         if !length.0 || !types_module.arrayFits(types, child, length.1) { return 0 }
+        classes.notLocal(source, path, tokens, types, symbols, node.mainToken, child)
         return types_module.array(types, child, length.1)
     }
     if node.tag == ast.Tag.optional_type {
         const child = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs)
         if child == 0 { return 0 }
+        classes.notLocal(source, path, tokens, types, symbols, node.mainToken, child)
         return types_module.optional(types, child)
     }
     if node.tag == ast.Tag.error_union_type {
         const payload = resolveType(source, path, tokens, nodes, types, symbols, scope, node.rhs)
         if payload == 0 { return 0 }
+        classes.notLocal(source, path, tokens, types, symbols, node.mainToken, payload)
         var errors = types_module.aggregate(types, types_module.Kind.error_set, node_index, types_module.Copyability.copyable)
         if node.lhs != ast.NONE { errors = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs) }
         if errors == 0 { return 0 }
@@ -807,9 +860,19 @@ pub fn resolveType(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
         return types_module.function(types, return_type, extra_start, count)
     }
     if node.tag == ast.Tag.nocopy_type {
+        // (A class constructor declares nothing: the lowering takes a
+        // struct written in `@noncopy(...)` or a marker for the
+        // declaration of the binding.)
+        if node.rhs != ast.NONE && node.lhs != ast.NONE && classes.declaresAggregate(nodes, node.lhs) {
+            classes.fail(source, path, tokens, node.extra, diagnostic.Code.type_mismatch, "a class constructor takes a type that is named: declare the struct, union or enum first, `const T = struct { ... }`")
+            return 0
+        }
         const child = resolveType(source, path, tokens, nodes, types, symbols, scope, node.lhs)
         if child == 0 { return 0 }
-        return types_module.noCopy(types, child)
+        if node.rhs == ast.NONE { return types_module.noCopy(types, child) }
+        // A class constructor or a marker on a type that is written or
+        // named (`@owned(*T)`, `@shared(u64)`, `@local(Name)`).
+        return classes.construct(source, path, tokens, nodes, types, symbols, node_index, child)
     }
     // `Box(u32)`: a generic type function applied (typeFunctionCall).
     if node.tag == ast.Tag.call_expression {
@@ -2341,6 +2404,9 @@ fn bindingErrors(source: []const u8, path: []const u8, tokens: Buffer, nodes: *N
     }
     if !ownership_error && mismatch.say(source, path, tokens, nodes, types, symbols, node.rhs, inferred.0, declared_type) { errors += 1 }
     if node.rhs != ast.NONE && inferred.0 == 0 { errors += 1 }
+    // (What a module-level binding does not hold: a `@shared` place in a
+    // `const`, an owner; spec/00-language/threads.xml, Placement.)
+    if inferred.0 != types_module.primitive(types, types_module.Kind.type_type) { classes.moduleBinding(source, path, tokens, types, symbols, node.mainToken, declared_type, node.tag == ast.Tag.constant_declaration) }
     // Resolving the initializer can append symbols (an aggregate's Self and
     // methods) and move the store, so the symbol is looked up again.
     const resolved = symbols_module.symbolAt(symbols, found.1)

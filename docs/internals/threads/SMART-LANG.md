@@ -639,7 +639,25 @@ pub fn Guard(comptime T: type, comptime level: u16) -> type {
   `Type.flags` (`sema/types/kind.mlx:37-44` ends at
   `FLAG_LAYOUT_COMPLETE = 128`): `FLAG_IMMUTABLE = 256`,
   `FLAG_SHARED = 512`, `FLAG_OWNED = 1024`, `FLAG_LOCAL = 2048`,
-  `FLAG_SEALED = 4096`.
+  `FLAG_SEALED = 4096`. *As built (step 16):* a sixth,
+  `FLAG_SHARED_PLACE = 8192`, tells the two readings of `@shared`
+  apart. `@shared(P)` of an unqualified pointer, slice or many-pointer
+  is the *address* of a shared place (`FLAG_SHARED`, copyable, what
+  `&place` gives); `@shared(T)` of anything else is a *place*
+  (`FLAG_SHARED_PLACE` on T, non-copyable), and T may be a qualified
+  address with a class flag of its own (`@shared(?@owned(*T))`,
+  `@shared(@shared(*T))`). A place cannot hold an unqualified address
+  (E7011), so no program means the other reading. The parser makes one
+  node of a constructor (`nocopy_type`, the marks in its `rhs`;
+  `@noncopy(T)` alone keeps `NONE` there, so no existing program's
+  tree changes), and markers written on one declaration are one node.
+  `@sealed` and `@local` on a declaration are set in place on the
+  aggregate, as `@noncopy(struct) { ... }` always was, so `Self` and
+  the methods' owner are the marked type; a class constructor is
+  written on a type that is named, not on a declaration
+  (`@shared(struct { ... })` is MLX-E4001). A place of a struct, union,
+  enum or tuple is a variant record of the aggregate, kept beside it
+  (`Store.variants`) and given its layout when that is complete.
 - **Sealing** is what makes "only `task.scope` makes a `Scope`" and
   "only `lock()` makes a `Guard`" true, since neither fields nor
   methods are private (§1.2, §1.4). Outside the type's home it refuses

@@ -66,14 +66,6 @@ declare -A WAITING=(
     [e7007_shared_direct]="$own"
     [e7007_shared_copy]="$own"
     [e7007_owned_atomic_load]="$own"
-    [e7011_shared_holds_local]="$own"
-    [e7011_shared_in_const]="$own"
-    [e7011_owned_pointee_local]="$own"
-    [e7011_global_owner]="$own"
-    [e7011_guard_in_field]="$own"
-    [e7011_union_member]="$own"
-    [e7011_owned_many_pointer]="$own"
-    [e7011_container_element]="$own"
     [e7013_sealed_literal]="$own"
     [e7013_sealed_undefined]="$own"
     [e7013_sealed_method]="$own"
@@ -82,7 +74,6 @@ declare -A WAITING=(
     [shared_atomic_runtime]="$own"
     [global_init_runtime]="$own"
     [thread_class_runtime]="$own"
-    [sealed_home_runtime]="$own"
     [shared_heap_runtime]="$own"
     [w7005_atomic_through_const]="step 14 (L0): MLX-W7005 goes out on the warning channel (diagnostic.warn), which is not on this branch yet"
     [e6002_class_qualified]="step 14 (L0): the copy rule, the drop rule and the move states are its walk (sema/ownership.mlx); this step gives it types.isClassQualified to turn W6002 into E6002"
@@ -134,6 +125,8 @@ expectations() {
         while IFS= read -r line; do
             number=${line#"$file":}
             number=${number%%:*}
+            # (The line that ends a refused compile, at the file's start.)
+            if [[ $number == 1 ]] && grep -qE ':1:1: error: MLX-E4001: (declaration type|function body) could not be resolved$' <<< "$line"; then continue; fi
             if ! sed -n "${number}p" "$file" | grep -q '// expect MLX-E'; then
                 echo "     not expected: $line"
                 wrong=1
