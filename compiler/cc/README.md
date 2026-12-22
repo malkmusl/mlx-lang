@@ -495,11 +495,26 @@ once`), every integer
 and floating type, pointers and arrays, structs, unions, bit-fields,
 anonymous members, flexible array members, enums, typedefs, every
 statement and operator, GNU case ranges and statement expressions,
-`typeof`, `__attribute__((packed, aligned))`, designated initializers
+`typeof`, `__attribute__((packed, aligned, transparent_union))`,
+designated initializers
 (GNU ranges too), compound literals, string literals of every kind (`L`,
 `u`, `U`, `u8`, universal character names), `_Generic`,
 `_Static_assert`, `_Alignas`, `_Alignof`, `__func__`, variadic functions,
 static locals, tentative definitions, several files per program.
+
+A structure or union converts to nothing and from nothing (C11
+6.5.16.1): an argument for a prototype's parameter, an assigned or
+returned value and an initializer of a structure type must be of a
+compatible one, and a structure is no value for a scalar; mlx-cc refuses
+the others with gcc's words (`incompatible type for argument 1 of 'f'
+(expected 'struct S' but argument is of type 'int')`,
+`tests/diagnostics`). A parameter that is a transparent union takes an
+argument of any of its members' types too (glibc's `__SOCKADDR_ARG`).
+In an initializer list with braces left out a structure is the value of
+the member, or of its first member and so on, that has its type
+(6.7.9p20: `struct Out o = { inner, 7 }`), and the initializer of a
+structure itself is a braced list or one expression of its type
+(`tests/structvalues.c`).
 
 ## C++
 
@@ -1167,6 +1182,15 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   ABI gives it none; an empty struct or class takes a general register
   where gcc passes nothing. Such a value does not cross to an object
   gcc made.
+- Of C's constraints on types only those above are checked. A
+  structure as the operand of an arithmetic, comparison or logical
+  operator, as a condition, in a cast (`(int)s`, `(struct S)1`) or with
+  a scalar in `?:` is not refused yet, and neither is a conversion
+  between a pointer and an integer or between pointers to different
+  types without a cast, which gcc 14 refuses too. In C++ a class
+  argument, initializer or returned value that no constructor or
+  conversion makes from what is given is passed on as its bytes instead
+  of refused (`void f(S); f(1);`).
 - No optimization: the code is correct and slow.
 
 ## Check
@@ -1187,7 +1211,8 @@ to link. `tests/standards.c`, compiled with every variant, prints what
 each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
 `getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
 the machine), and `tests/libc.c` its `strtod` of long hexadecimal
-fractions and subnormals.
+fractions and subnormals. Each program of `tests/diagnostics` is refused
+with the message in its `NAME.error`.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
 (its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on
