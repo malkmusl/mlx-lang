@@ -1039,10 +1039,11 @@ port has: those that github.com, Wikipedia and the saved pages ask for
 coverage, clips and masks; source over, multiply, screen and the
 destination's two). Any other stage (repeated pictures, colour matrices,
 the rarer blends, floats loaded or stored) leaves the whole pipeline to
-Skia's floats, whose least and greatest of two are the port's inline ones
-(MlxSkiaFloats.h, included first by skia.mlx). Its colours are the floats' or 1 of 255 beside, in 5 of
-1000 of the test's pixels at most. tests/skia/check.sh compares all of
-them with Skia's (`--times`: their CPU time a pixel). The compositor
+Skia's floats, whose least and greatest of two are the port's inline
+ones (MlxSkiaFloats.h, included first by skia.mlx). Its colours are the
+floats' or 1 of 255 beside, in 5 of 1000 of the test's pixels at most.
+tests/skia/check.sh compares all of them with Skia's (`--times`: their
+CPU time a pixel). The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader, and which leaves out
