@@ -312,3 +312,31 @@ and the evaluator all inherit it; require exactly one scalar or escape
 in a character literal; in `scanNumberInto` refuse `_` without a digit
 on both sides. `appendUtf8`'s U+FFFD can then go, so that it and
 `stringLength` cannot drift apart again.
+
+## OPS-4: i64 minimum `%` -1 faults at run time; at compile time it is 0
+
+Rule (operators.xml): `%` is checked, and its overflow rule names only
+`+ - *`, unary `-` and `/`; the exact result of `MIN % -1` is 0, in
+range. ComptimeAndSafety: identical at comptime and run time.
+
+    fn id(x: i64) -> i64 { return x }
+    fn main() -> u8 {
+        const r = id(-9223372036854775807 - 1) % id(-1)
+        if r == 0 { return 13 }
+        return 1
+    }
+
+mlx4 on x86_64: dies with SIGFPE (status 136). The same expression with
+constants is 0 (exits 13); i32 is correct, its value being in a 64-bit
+register.
+
+Where: compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
+`emitDivision`: `cqo` and a signed `idiv`, which faults on
+INT64_MIN / -1 even when only the remainder is wanted. AArch64's
+SDIV/MSUB gives 0 and needs nothing.
+
+Change: for a signed 64-bit remainder (`%` and `%=`) whose divisor is
+not a constant other than -1, compare the divisor with -1 and use 1 in
+its place (x % 1 == 0 == x % -1), or give 0 without the `idiv`. Signed
+`/` of MIN by -1 at 64 bits faults the same way: a trap, but not the
+uniform one; it belongs with OPS-2's check.
