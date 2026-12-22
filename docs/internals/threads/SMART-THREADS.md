@@ -851,9 +851,9 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
 | 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
-| 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
-| 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
-| 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
+| 15 (built up to G1, 2026-12-22: the rules count, `--raw-boundary=enforce` refuses; the wrapping waits for G1) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
+| 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
+| 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
 | 19 | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
@@ -5032,8 +5032,14 @@ W7004 RULE PATH:LINE:COLUMN FUNCTION`), and `tools/check_raw_boundary.sh`
 counts them over `tools/check_threads_identity.sh`'s list. The join
 after G1's wrapping flips the default in `driver/options.mlx`
 (`enforceRawBoundary`). `@ptrCast` and `@ptrFromInt` outside unsafe, and
-an `unsafe fn` where a `fn` is wanted, are errors in every mode. The
-symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
+an `unsafe fn` where a `fn` is wanted, are errors in every mode, and so
+are `@bitCast` and `@alignCast` from or to a class-qualified type (step
+16). Since the join of steps 14 to 17 `unsafe_boundary.insideUnsafe` is
+the compiler's one answer to "inside `unsafe`" (step 14's scope bit,
+step 16's token scan and the walks' own depths are gone), and a
+`@bitCast` outside it is said with one code: E7004 where this step
+refuses the place, else step 14's W6002 for a non-copyable type
+(`w6002_bitcast_once`). The symbol flag is `FLAG_UNSAFE = 8192` (2048 and 4096 were taken); the
 report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
 and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
 `tests/run_raw_boundary.sh`.
@@ -5070,6 +5076,31 @@ runs `shared_atomic_runtime`, `global_init_runtime`,
 `thread_class_runtime`. *Single-threaded*: (Ic): no type that exists
 is class-qualified. Large.
 
+*As built*: `sema/classes.mlx` says every class error and keeps the
+homes; the computed class, `isClassQualified` and the coercions are the
+type store's; `thread_class_runtime` holds the table of classes. The
+module is `std.shared` (`SharedAllocator`, `heap`, `ThreadClass`,
+`classOf`), not `std.mem.SharedAllocator` (3.6 #16). W7005 goes through
+step 14's channel. Fixtures the text does not name: the two rules in
+generic bodies (`e7007_shared_generic`, `e7010_generic`,
+`e7013_sealed_generic`), K9 (`e7011_container_element`,
+`e7013_many_pointer_index`, `e7010_undefined_pointer_to_sealed`), K11
+(`e7013_shared_allocator_literal`), `global_init_refused`,
+`sealed_home_runtime`, `shared_heap_runtime`, `unsafe_undefined_runtime`.
+*Added when steps 14 to 17 were joined, because LANG 3.4 (6) and 4.2
+name them and the tree had them not*: MLX-E6008 for a module-level value
+of a class-qualified type that is moved, assigned anew or deinitialized
+(`e6008_module_value`); MLX-E7004 for `@bitCast` and `@alignCast` from or
+to a class-qualified type outside `unsafe`, in every program
+(`e7004_class_cast`, `e7004_class_cast_generic`); step 14's rules as
+errors for class-qualified types where the rule is about another value
+than the expression's (`x.deinit()`, a receiver by value, `for o in`,
+a move in a loop, a value lost by a `try`:
+`e6002_class_qualified_rules`); and one depth, 64, for every question
+about what a type holds by value (`undefined` was judged to 12). Open: a
+field or an element of a module-level value that is assigned anew.
+Runner: `tests/run_classes.sh`.
+
 **17. L4: borrows** (LANG 4.3). `sema/borrows.mlx` (new),
 `ir/escape.mlx` (`RETURNED`), `ir/thread_check.mlx` (new; its
 borrow-argument part), `std/src/owned.mlx` (new: `Box`, `List`). With
@@ -5091,23 +5122,64 @@ arrives with step 20, so the runner lists it as waiting until then);
 runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
 (Ic), and no new diagnostic for any existing program. Large.
 
-*As built so far* (on steps 14 and 16 as merged; LANG 4.3, "As built"):
-the call rule from the lowering to the diagnostic (`lir.BorrowMark`,
-`escape.mlx`'s second solve for what a function keeps, which is
-`RETURNED` as its inverse, `thread_check.mlx`, the inlining limit);
-`sema/borrows.mlx`, the borrow bindings of a body, the judgement of
-what is done with them and the table of marked arguments;
-`std/src/owned.mlx`. **Not built: the walk over a function's typed body
-that tells `sema/borrows.mlx` what it meets** (step 14's
-`ownership_table` gives it a node's type and symbol, step 16's classes
-what a type is), so no program has a marked argument yet and the
-refused fixtures wait; `tests/run_borrows.sh` lists each with what it
-waits for, and runs the rules without it (`borrow_rules_model.mlx`,
-told by hand; `borrow_arguments_lir.mlx`, a program made by hand).
-Three refused fixtures and `borrow_binding_runtime` also wait for step
-16's coercions into a class (LANG 3.6), which the merged branch does
-not have. `tools/check_borrows.sh` counts MLX-E6007 and MLX-E6008 over
-the identity list's programs.
+*As built* (on steps 14 to 16 as merged; LANG 4.3, "As built"): the
+borrow bindings of a body and the judgement of what is done with them
+(`sema/borrows.mlx`); the walk over a typed body that finds them
+(`sema/borrow_walk.mlx`, `sema/borrow_types.mlx`), for generic functions
+and the methods of generic types per instance; the call rule from the
+marks to the diagnostic (`lir.BorrowMark`, `escape.mlx`'s second solve
+for what a function keeps, which is `RETURNED` as its inverse,
+`thread_check.mlx`, the inlining limit); `std/src/owned.mlx`, which std
+names as `std.owned`. A body with more than the walk follows is refused.
+`tests/run_borrows.sh` holds every fixture, each refused one at the
+default level, -O0 and -O3 with the same words; `e6008_block_same_call` alone waits, for step 20's block
+literal. Fixtures the text does not name: `e6007_borrow_as_number`,
+`e6007_generic_body`, `e6007_generic_body_call`, `e6007_inlined_call`,
+`e6008_generic_body`, `borrow_generic_runtime`, `borrow_numbers_runtime`,
+`borrow_rules_model` (the rules told by hand), `borrow_arguments_lir` (a
+program made by hand), tests/574. `tools/check_borrows.sh` counts
+MLX-E6007 and MLX-E6008 over the identity list's programs;
+`tools/ensure_compiler.sh` asks a compiler for the rules
+(`follows_borrows`). Two faults of the lowering that had nothing to do
+with borrows came up on the way and are fixed: a method of a generic
+type that is made late had two symbols ("unresolved backend symbol"),
+and a module's constant named in such a method was looked up in the
+instance's scope. MLX-E6007 was given twice: the overwriting of an
+initialized value (`OverwriteOfInitializedValue`, which no compiler
+emits) is MLX-E6010 in the spec now; E6009 stays reserved for the
+captures of step 21.
+
+*Proof for steps 15 to 17* (2026-12-22, the compiler of 67e4faf70 at its
+fixed point, 2,496,256 bytes). Three compilers were compared with it: one
+built from 988ffb08b's own sources (2,133,408 bytes); one with step 14
+and without 15 to 17 (from the merge d05fb7687); and the final one with
+95e9b716a alone taken out.
+
+- **(Ic) on the tree of 988ffb08b, against 988ffb08b's compiler**: 744
+  items, 736 the same (50 refused by both), 8 differ: `control` and
+  `nebula` (host and brixOS), tests/387, 388, 389 and 413. For all eight
+  the compiler with step 14 alone and the final one without 95e9b716a
+  give the same bytes, so none is of 15 to 17: they are step 14's copy
+  rule (K7 (a)), and in `nebula` 95e9b716a as well (a load is forwarded
+  to a load of its own register class only: a miscompile fixed in another
+  lane).
+- **The 169 Mlx steps of build.mlx that list does not have**, the same
+  two compilers and tree: 168 the same bytes; `mlx-build-number` is step
+  14's.
+- **(Ic) on the tree as merged, against the compiler with step 14 alone**
+  (run with the compiler of 848b0a763, one commit earlier: 67e4faf70
+  changes the words of one MLX-E7004 only): 804 items, 786 the same, 18 differ. 14 of them that compiler cannot
+  read (`unsafe fn` in std); they are the same bytes as with the merged
+  compiler ebc6634bf. tests/574 is the fault of the lowering fixed on the
+  way. `nebula` (twice) and tests/559_loads_by_class are 95e9b716a.
+- **(Is)** for `std.owned` in std.mlx: 804 items, 804 the same.
+- **What is said**: the 50 refused items are refused in the same words by
+  988ffb08b's compiler, by step 14's and by the final one; every other
+  item, and the 169 steps, build without a word, but tests/387 (step 14's
+  W6002). `tools/check_borrows.sh`: no E6007 or E6008.
+- `tools/check_bootstrap.sh` after `./mlx build bootstrap`; run_threads
+  87, run_ownership, run_raw_boundary, run_classes; run_borrows with the
+  one fixture that waits.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
 `memory_requeue` as built),
@@ -6089,7 +6161,7 @@ preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
 | F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
 | F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32), held wherever S can run after the literal: a loop around it and S's defers too (the follow-up's check, probe 121) | L6a (21); L12a (28) inherits it |
 | F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stops at 12 levels of nesting and accepts deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`) | L3 (16) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value (**built** by step 16 in `threads-l3`, `undefinedFault`: the follow-up found the code ahead of the plan); the container rule for such elements (still open); the code stopped at 12 levels of nesting and accepted deeper types (the follow-up's check, `today/l3/undefined_depth.mlx`): since the join of steps 14 to 17 it goes to 64, as every other question about a type's value does (`MAX_VALUE_DEPTH`); what lies deeper is still accepted | L3 (16) |
 | F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry; one that is no function's name makes every address-taken function of its type one (the follow-up's check, probe 126) | L6a (21) |
 | F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |

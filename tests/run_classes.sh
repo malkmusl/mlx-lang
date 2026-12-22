@@ -47,6 +47,10 @@
 #
 #   tests/run_classes.sh [compiler]
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q), and after it
+# the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -100,7 +104,7 @@ expectations() {
         code=${line%%: *}
         words=${line#*: }
         if [[ $kind == error && $code == W* ]] || [[ $kind == warning && $code == E* ]]; then continue; fi
-        if ! grep -F -- "$file:$number:" "$work/said" | grep -F -- "$kind: MLX-$code: " | grep -qF -- "$words"; then
+        if ! grep -F -- "$file:$number:" "$work/said" | grep -F -- "$kind: MLX-$code: " | to_end grep -qF -- "$words"; then
             echo "     $file:$number: expected $kind MLX-$code: $words"
             wrong=1
         fi
@@ -114,7 +118,7 @@ expectations() {
             # (And the line sema ends a function with that has an error
             # in it, at the function's name.)
             if grep -qE ': error: MLX-E4001: semantic analysis failed in function$' <<< "$line"; then continue; fi
-            if ! sed -n "${number}p" "$file" | grep -q '// expect MLX-E'; then
+            if ! sed -n "${number}p" "$file" | to_end grep -q '// expect MLX-E'; then
                 echo "     not expected: $line"
                 wrong=1
             fi

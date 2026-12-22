@@ -350,7 +350,7 @@ and what each is under this design:
 | a member of a union that holds an address | untagged: every member access needs `unsafe`. Tagged: a by-value read is checked against the tag; a store and a member's address need `unsafe` (§4.7) |
 | a function of table T2; a literal or a field store of a type of table T3 | need `unsafe` (E7004, L1) |
 | a literal, a field or a non-`pub` method of a `@sealed` type | only in the type's home (E7013, L3) |
-| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
+| `undefined` | refused for sealed and class-qualified types (E7013, E7010), and, as step 16 is built (`threads-l3` 67bcdb1b7, `undefinedFault` in `sema/classes.mlx`), for any type that holds by value at any depth a sealed type, a class-qualified address or a pointer to a sealed or class-qualified type (G2's F4, its `undefined` half: the code says more than this row did). *(The check of the follow-up: "at any depth" is the intent, not the code. `undefinedFault` returns "no fault" past 12 levels of nesting (`depth > 12`), so `var a: [1][1][1][1][1][1][1][1][1][1][1][1][1][1]*const Safe = undefined` builds with step 16's own compiler, `probes/g2/today/l3/undefined_depth.mlx`; proposed: a type the test cannot finish judging is refused, not accepted. Since the join of steps 14 to 17 the test goes to 64 levels, as `classOf` and `isClassQualified` do, so that program is refused; what is done beyond 64 is the open half.)* for plain address types and T3 types: O2 (c). *(Proposed by G2's review, F4, its container half; not decided:)* "The container rule (MLX-E7011, Placement) and the `[*]T` index rule apply to every element type T that `undefined` may not stand for by the test step 16 builds: a field `[*]T` or `[]T` of an unsealed struct or union with such a T is refused, and so is an index of such a `[*]T` outside T's home or `unsafe`." |
 | an index, a slice or an offset of a `[*]T` | unchecked: O2 (d) |
 
 "Address-bearing" means: the type holds, not through a pointer, a
@@ -1484,6 +1484,35 @@ Details:
 
 **As built (step 17), where it differs from the text above.**
 
+- *The walk* is `sema/borrow_walk.mlx`. It reads a function's body once
+  after it is typed and after the ownership walk (`sema/functions.mlx`,
+  `analyzeBody`), in the order of the text, with the types and symbols
+  typing noted for each node (`sema/ownership_table.mlx`); it tells
+  `sema/borrows.mlx` what it meets, says what that refused, and marks the
+  borrow arguments. A place has two answers: what `&place` borrows, and
+  what an address read from the place borrows; the type of what is read
+  decides last. `sema/borrow_types.mlx` keeps, a word a type, what a type
+  is to the rules. A body in which no class-qualified type takes part is
+  not walked, and in a program that forms no such type nothing is asked
+  at all.
+- *Generic bodies.* Sema does not type the body of a generic function;
+  the lowering does, for each instance. For an instance a class-qualified
+  type is met in (`ir/lower.mlx`, `classTypeMet`) sema types the body
+  once more with the instance's bindings and walks it, before the
+  lowering lowers it (`functions.analyzeGenericInstance`; the methods of
+  a type that is made while lowering, `analyzeLateInstance`). The error
+  is said once for a place, whatever number of instances it is true of,
+  and the compile ends with exit status 10. So the class rules of step 16
+  and the move states hold in these bodies too.
+- *What the walk does not follow it refuses*: more than 128 owners and
+  borrow bindings in scope at once, loops nested deeper than 32 (E6007 at
+  the function's name, "split it"). `overflowed()` is never read as "no
+  error".
+- *`SharedAllocator` is never a borrow* (`thread_table.mlx`, T1). By its
+  type it holds a `@shared(*anyopaque)`; followed like any address it
+  would make every owner that keeps its allocator a borrow of the binding
+  the allocator was read from. Only its home makes one, of static
+  addresses. **The owner's to confirm.**
 - *The marks.* `sema/borrows.mlx` keeps the marked arguments by module,
   instance word and argument node. The instance word is the lowering's
   number of a generic function's instance, or else the type whose method
@@ -1517,13 +1546,13 @@ Details:
   pointers, which keep what they are given), `list.append()` among them.
   **Unreviewed: this narrows the rule of the paragraph above and is the
   owner's to confirm.**
-- *What a callee keeps is read without types, as the first solve reads
-  values.* A number read through a parameter and stored counts as an
-  address: `fn size(v: []const u64) -> void { count = v.length }` and
-  `last = v[0]` are refused for a borrow today, which the rule does not
-  ask. To be narrowed with the types of the loads and of a slice's
-  second word (the instructions carry their type ids; the type store has
-  to be handed to the solve) before the rule meets real code.
+- *What a callee keeps is asked of addresses.* The second solve has the
+  type store: a load whose type holds no address, and a slice
+  parameter's length word, are not followed, so `count = v.length` and
+  `last = v[0]` of a `[]const u64` are accepted. A load from the
+  function's own storage is followed whatever its type, so an address
+  laundered through a local integer is still seen
+  (`borrow_numbers_runtime`, `e6007_borrow_as_number`).
 - *T1's trusted parameters are not exempt yet*: the table arrives with
   step 21.
 - *Inlining.* `ir/inline.mlx` notes whether a candidate's return
