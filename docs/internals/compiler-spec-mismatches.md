@@ -481,3 +481,29 @@ on its own and never against the arms before it. mlx0 refuses a second
 Change: in the same sema pass as the CF-1 exhaustiveness check, refuse
 an arm after `else`, a second `else`, and an arm whose value, member or
 range the earlier arms already cover, with MLX-E4005.
+
+## OPS-5: the 64-bit signed multiply check must not divide MIN by -1
+
+Not a mismatch today, a trap for the OPS-1 and OPS-2 changes:
+compiler/selfhost/ir/lower.mlx `wrappedProduct` finds a lost product by
+dividing it by `lhs` (`const quotient = lir.addInst(builder.*.lir,
+lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, ...))`,
+with 1 in place of a zero `lhs`). It runs only for widths 33 to 63 now,
+where `-1 * min` fits the register. Extended to 64 bits as OPS-1 and
+OPS-2 propose, `lhs = -1` and `rhs = i64 min` give `raw = MIN`, and
+`MIN / -1` faults on x86_64 (OPS-4's `idiv`).
+
+    fn id(x: i64) -> i64 { return x }
+    fn main() -> u8 {
+        const r = id(-1) * id(-9223372036854775807 - 1)
+        if r < 0 { return 7 }
+        return 13
+    }
+
+mlx4 today: exits 7 (the product wraps to MIN; tests/684 holds the
+wrapping of checked 64-bit `*`, OPS-2). With the 64-bit check it must
+overflow (trap for `*`, saturate to the maximum for `*|`), not fault.
+
+Change, when extending to 64 bits: for signed, divide by 1 where `lhs`
+is -1 as well as where it is 0, and OR `(lhs == -1 && rhs == MIN)` into
+the overflow flag.
