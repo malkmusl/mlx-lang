@@ -793,8 +793,11 @@ analyzed per instance:
   `minOf`, `maxOf`, `clampOf`, `absoluteOf`; `hash`'s `wordOf`,
   `hashFields`, `autoHash`, `eqlFields`, `autoEql`; the `print` and
   `format` families with `anytype` arguments), projects 1, tests 36,
-  and by reading their callers they are instantiated with numbers,
-  plain structs and argument tuples.
+  and the calls read (not all) instantiate them with numbers, hash map
+  keys (`containers/hash_map.mlx` hands its `K` to `autoHash` and
+  `autoEql` by value), plain structs and argument tuples; whether any
+  instance in the tree takes a type with a `deinit` is not known by
+  reading, and is what way (b)'s warning would count.
 - **Phase B adds the shape G4 is about**, in std itself: the step 19
   head start (`threads-s2` 3e37c6483) has three generic functions that
   move a value of a type parameter, `std.sync.freeze` (`sync.mlx:187`,
@@ -837,7 +840,7 @@ analyzed per instance:
   generic and hold a `Scope` or block values) and the homes of sealed
   types (`std.sync`'s `freeze`, `make`, `drop`) are left to their
   audit. *Gains:* about a hundred lines in one place, no second typing;
-  by the count above no function in the tree as merged is refused, and
+  by the count above no function in the tree as merged moves or deinitializes a T value (an instance with a non-copyable `T` would be named by the warning's own count), and
   outside the regime the warning makes today's double drop visible in
   every program (single-threaded ones too), which step 14's staging
   then turns into an error. *Costs:* user generic code over owners and
@@ -852,8 +855,10 @@ warning channel (the warning for every program, the error in the
 regime through step 21's gate), and (a) as the lift, listed on page one
 as a restriction of the first version ("a generic function does not
 move, copy or borrow an owner in the safe-thread regime; a method of a
-generic type does"). Reason: (b) is small, refuses nothing in the tree
-as merged and closes a double free that exists today; (a) is the right
+generic type does"). Reason: (b) is small, meets no `@move` or
+`deinit` of a T value in the tree as merged (its warning names any
+instance with a non-copyable T) and closes a double free that exists
+today; (a) is the right
 end state but touches the two files steps 14 and 17 are building and
 doubles the typing of generic code. The compiler is not changed here.
 
