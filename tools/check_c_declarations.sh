@@ -35,12 +35,14 @@ declare -A ALLOWED=(
     [projects/cts/port/driver.mlx]="the Vulkan conformance suite's port (Khronos' C++, a measuring tool of the host, projects/cts/README.md)"
     [projects/cts/port/api/MlxCtsDriver.mlx]="the conformance suite's port: the C header of our driver library for its C++"
     [projects/lattice/]="WebKit translated into Mlx (projects/webkit/LATTICE.md): mlx-cc --emit-mlx's output of WebKit's and ANGLE's C++, the WebKit exception"
+    [projects/voyager/tests/crash.mlx]="Voyager's DT_INIT crash reporter test linking libvoyager.so (the WebKit exception)"
     [tools/codemap/tests/cpp/api.mlx]="mlx-codemap's check across Mlx and C++: the header of an Mlx export to C"
     [tests/247_foreign_c_runtime.mlx]="the language's extern(\"c\") itself (spec/01-abi/foreign-abi.xml)"
     [tests/271_shared_object_runtime.mlx]="the language's --shared objects, loaded by the system's dlopen"
     [tests/512_zero_data_runtime.mlx]="a linked program's zero data (with a C call, so it is linked)"
     [tests/aarch64/shared_library.mlx]="aarch64's calls into a C library"
     [tests/support/brixos_linked_exit/main.mlx]="a brixOS program linked against C, refused by the kernel's loader"
+    [tests/support/crash_worker.mlx]="the pthread stack-overflow crash report fixture (calls pthread_create/pthread_join)"
     [tests/support/plugin_library.mlx]="--plugin: a library a C program loads"
 )
 

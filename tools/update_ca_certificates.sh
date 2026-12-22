@@ -31,6 +31,10 @@
 # extraction (/usr/share/ca-certificates/mozilla) it is listed against it
 # too, for information.
 set -euo pipefail
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -161,7 +165,7 @@ compare() {
         echo "  only there: $(grep -m1 "^$fp " "$list")"
     done
     for fp in $(comm -13 "$work/theirs.fp" "$work/ours.fp"); do
-        echo "  only here:  $fp $(grep -B1 "^  SHA-256 $fp\$" "$work/certificates" | head -1)"
+        echo "  only here:  $fp $(grep -B1 "^  SHA-256 $fp\$" "$work/certificates" | to_end head -1)"
     done
 }
 "$tool" fingerprints "$work/certificates" | cut -d' ' -f1 | sort -u > "$work/ours.fp"

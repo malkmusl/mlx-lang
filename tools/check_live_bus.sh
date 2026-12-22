@@ -585,7 +585,7 @@ check_c_sigio() {
     local interpreter="$PWD/mlx-out/libc/libmlxc.so.1" start
     start=$(head -c 4096 "$work/live_sigio" | tr '\0' '\n')
     if ! grep -qxF "$interpreter" <<< "$start"; then
-        fail "20: live_sigio's interpreter is not $interpreter: $(grep -a 'ld-\|libmlxc' <<< "$start" | head -n 2 | tr '\n' ' ')"
+        fail "20: live_sigio's interpreter is not $interpreter: $(grep -a 'ld-\|libmlxc' <<< "$start" | to_end head -n 2 | tr '\n' ' ')"
         return
     fi
     answer=$(MLX_FRAMES=1 MLX_LIVE_TEST_CLOCK=100 timeout 20 "$work/live_sigio" 2>&1) || status=$?
