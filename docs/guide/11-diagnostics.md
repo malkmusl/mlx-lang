@@ -87,6 +87,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E6004` | `UseOfUninitializedValue` | — |
 | `MLX-E6005` | `UseOfPartiallyMovedValue` | — |
 | `MLX-E6006` | `InvalidAutomaticDeinitializer` | `tests/217_autodrop_signature_error.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-E6007` | `OverwriteOfInitializedValue` | — (spec ownership.xml; not reported by mlx4 yet, see docs/internals/compiler-spec-mismatches.md, OWN-1) |
 
 ## Pointer, memory, safety, atomics (`MLX-E7xxx`)
 

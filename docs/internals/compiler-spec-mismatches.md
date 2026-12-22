@@ -374,3 +374,42 @@ docs/guide/07-errors.md and the guide/11 table follow
 MLX-E4001 "return value does not match function type". Which code the
 `try` case gets is the compiler owner's choice; the guide follows mlx0
 until then.
+
+## OWN-1: assigning over an initialized value that has deinit loses it
+
+Rule (ownership.xml, LocalStateMachine, `NoOverwriteOfInitialized`,
+written down with this finding; before it the spec said how a Moved
+local is reinitialized and that an initialized local is "deinitialized
+exactly once", but nothing about assigning to an Initialized one):
+assigning to an Initialized local, owned parameter or field of one whose
+type has automatic deinitialization is MLX-E6007
+(OverwriteOfInitializedValue, added to spec/02-compiler's codes.xml).
+
+    var trace: u64 = 0
+    fn note(d: u64) -> void { trace = trace * 10 + d }
+    const R = @noncopy(struct) {
+        id: u64
+        fn deinit(self: *Self) -> void { note(self.*.id) }
+    }
+    fn make(id: u64) -> R { return R.{ .id = id } }
+    fn main() -> u8 {
+        {
+            var a = make(4)
+            a = make(5)
+        }
+        if trace != 45 { return @intCast(u8, trace % 256) }
+        return 13
+    }
+
+mlx4: compiles and exits 5: only `deinit(5)` ran; resource 4 was dropped
+without its deinit. Under the rule, `a = make(5)` is refused (and
+`var old = @move(a)` before it makes it valid, with both deinits run).
+
+Where: the ownership checks of compiler/selfhost/sema (the Moved-state
+tracking that reports use after move, MLX-E6001) do not look at an
+assignment's target state.
+
+Change: where an assignment to a local, parameter or field path is
+checked, refuse it with MLX-E6007 (a new `Code` entry) when the target
+is Initialized and its type has a `deinit` (or contains a field that
+does). Places reached through a pointer stay unchecked.
