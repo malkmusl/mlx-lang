@@ -76,10 +76,14 @@ runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
 and a system told to run two, processors without CPUID's leaf 0xB, 128
 processors on 176 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
-(Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
-most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
-for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
-for each further processor). An idle
+(Scheduler.LEAST + PER_PROCESSOR for each further processor) and one for
+every 4 MiB free at the boot, 240 at most (Scheduler.moreFor: 256
+processes with one processor and 1 GiB, 270 with eight; 766 at most,
+std.os.brix.PROCESSES_MOST: what a reader of process_list has room for),
+and beside it a thread table of 1,201 (thread.Threads: 256 and 15 for
+each further processor) and the first threads of the processes memory
+added. A walk over the processes ends at the highest place in use
+(Scheduler.top), not at the table's end. An idle
 processor, which stays in the kernel, releases each round of its loop's
 arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
 the count from system_info (std.os.processorCount; `nproc`, and `nproc
