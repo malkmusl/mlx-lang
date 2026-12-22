@@ -4977,10 +4977,76 @@ fn checkFlow(builder: *LirBuilder, value_node: usize, target: usize) -> void {
     // (What is given, where it is a place and could be a copy of a
     // `@shared` one; the type of anything else is not asked for.)
     var found: usize = 0
-    if isPlaceNode(builder, value_node) { found = expressionType(builder, value_node) }
+    if target != 0 || isPlaceNode(builder, value_node) { found = expressionType(builder, value_node) }
     if target == 0 && found == 0 { return }
-    unsafe { classes.flows(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, builder.*.symbolStore, value_node, found, target) }
+    unsafe {
+        classes.flows(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, builder.*.symbolStore, value_node, found, target)
+        // (The class of an address changes as the table of conversions
+        // says, MLX-E7010; every other mismatch is not held here.)
+        if found != 0 && target != 0 && !types_store.Store.isCoercible(builder.*.typeStore, found, target) && !liftsToImmutable(builder, value_node) {
+            const said = classes.conversion(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, getNodes(builder), builder.*.typeStore, value_node, found, target)
+        }
+    }
     classRuleSaid(builder, ast_store.Store.get(getNodes(builder), value_node).mainToken)
+}
+
+// LOCAL to IMMUTABLE: a string literal, and the address of a module-level
+// `const` (of a field or an element of one), as sema has it
+// (declarations.liftsToImmutable).
+fn liftsToImmutable(builder: *LirBuilder, value_node: usize) -> bool {
+    const nodes = getNodes(builder)
+    const node = ast_store.Store.get(nodes, value_node)
+    if node.tag == ast.Tag.string_literal || node.tag == ast.Tag.byte_string_literal { return true }
+    if node.tag != ast.Tag.unary_expression || tokenKind(builder, node.mainToken) != lexer.Kind.ampersand { return false }
+    var at = node.lhs
+    var steps: usize = 0
+    while at != ast.NONE && steps < 64 {
+        const place = ast_store.Store.get(nodes, at)
+        if place.tag == ast.Tag.identifier {
+            if @intFromPtr(findBindingRecord(builder, tokenPointer(builder, place.mainToken), tokenLength(builder, place.mainToken))) != 0 { return false }
+            const referenced = referencedSymbolIndex(builder, at)
+            return referenced.0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & symbol_module.FLAG_CONSTANT != 0 && symbols_store.Store.get(builder.*.symbolStore, referenced.1).*.flags & (symbol_module.FLAG_FUNCTION | symbol_module.FLAG_EXTERN | symbol_module.FLAG_PARAMETER) == 0
+        }
+        if place.tag != ast.Tag.field_expression && place.tag != ast.Tag.index_expression { return false }
+        // (No step through an address: the memory is the constant's.)
+        const base = expressionType(builder, place.lhs)
+        if base == 0 { return false }
+        const base_kind = types_store.Store.get(builder.*.typeStore, base).*.kind
+        if place.tag == ast.Tag.index_expression && base_kind != types_store.Kind.array { return false }
+        if place.tag == ast.Tag.field_expression && base_kind != types_store.Kind.struct_type && base_kind != types_store.Kind.tuple { return false }
+        at = place.lhs
+        steps += 1
+    }
+    return false
+}
+
+// A store to the place at `target_node` that goes through an `@immutable`
+// address (MLX-E7009).
+fn checkImmutableWrite(builder: *LirBuilder, target_node: usize) -> void {
+    if !isUncheckedBody(builder) { return }
+    const nodes = getNodes(builder)
+    var at = target_node
+    var steps: usize = 0
+    while at != ast.NONE && steps < 64 {
+        const node = ast_store.Store.get(nodes, at)
+        const through = node.tag == ast.Tag.index_expression || (node.tag == ast.Tag.unary_expression && tokenKind(builder, node.mainToken) == lexer.Kind.dot_asterisk)
+        if through {
+            const address = expressionType(builder, node.lhs)
+            if address == 0 { return }
+            if types_store.Store.get(builder.*.typeStore, address).*.kind != types_store.Kind.array {
+                if types_store.Store.addressClass(builder.*.typeStore, address) == types_store.FLAG_IMMUTABLE {
+                    const first = classes.firstToken(getTokens(builder).*, nodes, target_node)
+                    unsafe { classes.immutableStore(builder.*.sourcePointer[0..builder.*.sourceLength], currentPath(builder), getTokens(builder).*, first) }
+                    classRuleSaid(builder, first)
+                }
+                return
+            }
+        } else if node.tag != ast.Tag.field_expression {
+            return
+        }
+        at = node.lhs
+        steps += 1
+    }
 }
 
 fn isPlaceNode(builder: *LirBuilder, node_index: usize) -> bool {
@@ -5974,6 +6040,25 @@ fn expressionType(builder: *LirBuilder, node_index: usize) -> usize {
 
 fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
     if node_index == ast.NONE { return 0 }
+    const bare = expressionTypeBare(builder, node_index)
+    // A field and an element of a `@shared` place, and an element reached
+    // through a `@shared` slice, are `@shared` places (as sema has it;
+    // only a program with such types has a variant to look for).
+    if bare == 0 || builder.*.typeStore.*.variants.*.length == 0 { return bare }
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag != ast.Tag.field_expression && node.tag != ast.Tag.index_expression { return bare }
+    const bare_kind = types_store.Store.get(builder.*.typeStore, bare).*.kind
+    if bare_kind == types_store.Kind.function || bare_kind == types_store.Kind.type_type { return bare }
+    const base = expressionType(builder, node.lhs)
+    if base == 0 { return bare }
+    const base_type = types_store.Store.get(builder.*.typeStore, base)
+    if base_type.*.flags & types_store.FLAG_SHARED_PLACE != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
+    if node.tag == ast.Tag.index_expression && base_type.*.kind != types_store.Kind.array && base_type.*.flags & types_store.FLAG_SHARED != 0 { return types_store.Store.placeOf(builder.*.typeStore, bare) }
+    return bare
+}
+
+fn expressionTypeBare(builder: *LirBuilder, node_index: usize) -> usize {
+    if node_index == ast.NONE { return 0 }
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.unsafe_expression { return expressionType(builder, node.lhs) }
@@ -6148,13 +6233,23 @@ fn expressionTypeUncached(builder: *LirBuilder, node_index: usize) -> usize {
         if operand_type == 0 { return 0 }
         const kind = tokenKind(builder, node.mainToken)
         const operand = types_store.Store.get(builder.*.typeStore, operand_type)
-        if kind == lexer.Kind.dot_asterisk && (operand.*.kind == types_store.Kind.pointer || operand.*.kind == types_store.Kind.many_pointer) { return operand.*.lhs }
+        if kind == lexer.Kind.dot_asterisk && (operand.*.kind == types_store.Kind.pointer || operand.*.kind == types_store.Kind.many_pointer) {
+            // (What a `@shared(*T)` points at is a `@shared` place.)
+            if operand.*.flags & types_store.FLAG_SHARED != 0 && operand.*.flags & types_store.FLAG_SHARED_PLACE == 0 { return types_store.Store.placeOf(builder.*.typeStore, operand.*.lhs) }
+            return operand.*.lhs
+        }
         if kind == lexer.Kind.dot_question && operand.*.kind == types_store.Kind.optional { return operand.*.lhs }
         // `try value` is the payload: a binding made from it (a struct, an
         // array, a slice) has the payload's type and words, not the error
         // union's two.
         if kind == lexer.Kind.keyword_try && operand.*.kind == types_store.Kind.error_union { return operand.*.rhs }
-        if kind == lexer.Kind.ampersand { return types_store.Store.pointer(builder.*.typeStore, operand_type, false, false, false) }
+        if kind == lexer.Kind.ampersand {
+            // (`&place` is a `@shared(*T)`.)
+            if operand.*.flags & types_store.FLAG_SHARED_PLACE != 0 {
+                return types_store.Store.qualify(builder.*.typeStore, types_store.Store.pointer(builder.*.typeStore, types_store.Store.placeContent(builder.*.typeStore, operand_type), false, false, false), types_store.MARK_SHARED)
+            }
+            return types_store.Store.pointer(builder.*.typeStore, operand_type, false, false, false)
+        }
         return operand_type
     }
     if node.tag == ast.Tag.index_expression {
@@ -7444,7 +7539,8 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
             return lir.NONE
         }
         checkPlaceRead(builder, n.lhs)
-        checkFlow(builder, n.rhs, 0)
+        checkImmutableWrite(builder, n.lhs)
+        checkFlow(builder, n.rhs, if isUncheckedBody(builder) && kind == lexer.Kind.equal { expressionType(builder, n.lhs) } else { 0 })
         // `packed.field = value`, `packed.field op= value`: the field's bits
         // of the struct's word.
         const packed_target = packedFieldOf(builder, n.lhs)
