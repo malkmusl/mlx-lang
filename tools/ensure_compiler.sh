@@ -1439,6 +1439,33 @@ tells_thread_locals() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 has the memory classes (Smart Threads step L3;
+# spec/00-language/threads.xml): the class constructors as types,
+# `@threadClass` and `@isSendable`, the sealed home, std.shared (std
+# imports std/src/shared.mlx, which an earlier compiler does not read: it
+# took `@sealed(` for a builtin it does not know), and the placement
+# rules, of which one fixture stands for all. The programs exit 13;
+# tests/run_classes.sh holds every fixture.
+types_memory_classes() {
+    local probe status name output works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in thread_class_runtime sealed_home_runtime shared_heap_runtime; do
+        status=0
+        if "$1" --quiet -O2 "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7011_shared_holds_local.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7011_shared_holds_local.mlx:20:11: error: MLX-E7011: a \`@shared\` place holds a LOCAL address"* ]] || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1602,6 +1629,7 @@ probes=(
     "resolves_aliased_generic_fields|a record's field of a generic container named through an alias (no store a loop's back edge reads left out)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
+    "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared (MLX-E7011)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
