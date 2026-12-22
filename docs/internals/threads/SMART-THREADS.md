@@ -5340,13 +5340,10 @@ default level and -O0). Wrong, and put right with a fixture each:
 (Ic) of the compiler before the review against the one after it: 804
 items, 804 the same. Open after the review:
 
-- `tools/check_raw_wrappers.sh` fails on the joined tree. Its baseline is
-  from before steps 19 and K6 were merged, and std has functions since
-  then that make an address of an integer (std/src/sync, fs.mlx and
-  os/host.brixos.mlx, std.sql's pager). Whoever closes step 19 says of
-  each new entry whether it becomes an `unsafe fn` or a sealed type, and
-  then writes the baseline (`--update`); the compiler before the review
-  lists the same entries.
+- `tools/check_raw_wrappers.sh` failed on the joined tree: its baseline
+  was from before steps 19 and K6 were merged. Closed with step 19 ("The
+  raw boundary" there): std.sync's entries are gone, the other 99 are in
+  the baseline with what each is.
 - An array, an optional and an error union of a non-copyable type are
   copyable to the type store (step 14's limit, ownership.xml), of an
   `@owned` address too: `const q = h.*.list` with `list: [2]@owned(*T)`
@@ -5437,7 +5434,11 @@ nothing). *Single-threaded*: nothing (P). Medium.
   the thread next begins such a wait; an alert whose word moved on by
   then is dropped. An alert is no event: no upcall runs, and a wait on
   a word without the flag is not ended and leaves a kept alert kept.
-  `process_replace` drops it.
+  `process_replace` drops it. The alert ends the call in the thread's
+  registers: an upcall that runs before the thread goes on does not
+  name it as the call it interrupted (mlxlibc's `restartCall` would
+  make it again, the alert spent; the review found that for
+  `memory_wait`).
 - **mlxlibc**: a mutex with `PTHREAD_PRIO_INHERIT` is one on these
   calls on brixOS (`compiler/libc/pthread.mlx`, `inheritLock` and
   `inheritUnlock`): its word is 0 or the holder's native id, with bit
@@ -5496,6 +5497,36 @@ nothing). *Single-threaded*: nothing (P). Medium.
   to 17 s of processor time each when they were looked at. The failing
   run on the merged tree was not traced: whether it is that and no more
   is open.
+- **The review's host run of the kernel** (`tools/check_brix_waits.sh`,
+  no QEMU: `tools/brix_host_kernel.py` puts the machine out in a copy
+  of the kernel's sources, and `tests/threads/kernel_waits.mlx` makes
+  the entries of 1 to 8 processors one by one, in random orders and in
+  chosen ones). An entry runs under the kernel's one lock, so an order
+  of entries is all a race between processors can be. Held: what calls
+  90, 91, 95 and 101 answer by the spec, a hand-over and an alert
+  against all that can come before their thread runs, and mutexes,
+  tickets, conditions, holders that end, events, stops, suspended
+  threads, a second process and a kill at random. It found, each fixed
+  with a case that fails without the fix:
+  - *A hand-over given to a wait of the upcall.* A thread whose wait was
+    decided goes to user mode at its SYSCALL, to make the call again. An
+    interrupt right there that brought an event (a `thread_event` from
+    another processor), or a stop and a claimed resume, entered the
+    upcall as if the thread were in no call, and the upcall's own
+    `memory_wait` was answered with the hand-over's 0. The first wait
+    then found its own id in the word: a normal mutex waited for itself.
+    The thread is in its call now until the SYSCALL runs
+    (`Thread.inCall`, `stopCall`).
+  - *An alert spent on a call that was made again*: above.
+  - *A kill lost* (older than this step): behind a stop queued before
+    it, in a full queue of events, or with the thread it was for when
+    that ended first; and one that waited for a suspended thread
+    (`Events.add`, `Scheduler.setEventThread`).
+
+  By reading, in mlxlibc: a timed lock of a mutex that inherits, with
+  a deadline past the clock's last nanosecond, overflowed and timed out
+  at once (`deadlineIn`). Its case is in `libc_pthreads_brixos.c`, which
+  needs a booted system: it was compiled, not run.
 - **(P), single-threaded.** `tools/check_brix_passes.sh` on the tree
   this step was merged with (`ebc6634bf`, with the kernel's reading of
   the image's archive put right, without which it does not boot) and on
@@ -5638,20 +5669,46 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   `joinUntil` `blocking(sibling)`; std.sync's own are `raw` (3),
   `bounded` (10) and `sibling` (11 with std.thread's). The 18 in the
   closure wait until the bootstrap compiler reads the modifier.
+- **The raw boundary** (`tools/check_raw_wrappers.sh`, step L1). None of
+  the step's own functions is listed: the parking lot's `link`,
+  `grantFirst` and `unpark`, the block header's accessor and the region's
+  `headOf`, `destroy` and `locate` are `unsafe fn`s, and the region's
+  `Head` is sealed (the audit takes a `@sealed` type's fields as it takes
+  a row of T3's). The baseline has 99 new entries of other steps. 92 are
+  one thing, 88 functions and the types `File`, `Inode`, `Pager` and
+  `ProfileFile`: `host.brixos.mlx` keeps the handles of descriptors from
+  64 on in a table (K6), whose `handleEntry` adds `descriptor * 4` to the
+  table's address, and the audit cannot tell which of the two is the
+  address, so everything that is given a descriptor is listed. The
+  descriptor is an index held to the table before (`beyondOf`,
+  `forgetBeyond`): no hole. Naming the table's address with a cast
+  (`@intFromPtr(@ptrFromInt([*]u8, table)) + ...`) ends those chains (tried
+  on one program), but it changes the code of two functions every brixOS
+  program has, and nothing could be run on brixOS: left as it is. The
+  other seven:
+  `pageMapped` (two) asks the kernel whether an address may be read and
+  reads nothing; `issuers.fetch` and `textWrite` are function values with
+  a `context` word; `Decoder.markerTail` (two) stands where `markerList`
+  stood; `openFace`'s `Face.height` goes through `low16`, which addresses
+  use too. They are the debt the baseline counts, type by type (LANG
+  4.7).
 - **What waits**: the wrapping of the calls of `unsafe fn`s in the
   sources for gate G1 (W7006, E7004; the word layer's `lockWord` and
   `unlockWord` stay plain functions so that their callers need none);
   the compile-time forms of the two traps for step 25 (E7016, E7017); the
   scope's waiter list for sibling waits for S2b (step 24).
-- **Checked** (one tree, one compiler, `check_threads_identity.sh Is`,
-  810 items): the join and the redeclarations against the merged state
-  before them, 792 the same, 18 not: programs that read certificates
+- **Checked**. (Ic), the compiler before the join against the one after
+  it (before the last merge of step 17's review, which has its own), over
+  the tree before the join: 810 items, 810 the same, 50 of them refused by
+  both. (Is), one compiler, 810 items: the join and the redeclarations
+  against the merged state before them, 792 the same, 18 not: programs that read certificates
   (std.x509 took the word layer alone: 322 bytes of literals less, the
   tests at `-O0` some 76 KB of code), two tests of std.thread
   (literals), libmlxglib (no typed layer any more) and Observatory (its
   parser reads `blocking(K)`). The two races and the eight locks of
   std.unicode and std.fontconfig on top: 804 the same, the six that hold
-  those modules not. (S) on the host: every operation of single_speed
+  those modules not. The `unsafe fn`s of the raw boundary on top of that:
+  810 the same. (S) on the host: every operation of single_speed
   takes the instructions it took before the step, to the instruction,
   but `turn` and `large-65536`, which no longer count alike from run to
   run, before the step or after it: std.live's check points (fcd2e1d6f,
@@ -5661,7 +5718,10 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   Not run: (S)'s brixOS half and `tools/check_brix_sync.sh` (no QEMU).
   The brixOS files (`pi_os`, `region_os`, `move`, `main_stack`) were read
   against the kernel's `waitWord`, `wakeWord`, `requeueWord`, `send`,
-  `receive` and `memoryRegion`; that is reading, not a run.
+  `receive` and `memoryRegion`; that is reading, not a run. The kernel's
+  half of the first three does run on the host, in step 18's
+  `tools/check_brix_waits.sh` (400 random orders pass on this tree); std's
+  half, the channels and the regions do not.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 

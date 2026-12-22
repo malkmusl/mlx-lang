@@ -476,7 +476,11 @@ holds"). mlxlibc's PTHREAD_PRIO_INHERIT mutexes are such words (its
 plain ones are as before), and its futex requeue is memory_requeue.
 threadtest's cases handover, owner, alert, requeue and wide run with 1,
 2 and 4 processors (tools/check_brix_threads.sh), and the table's order
-and lending on the host (tests/threads/thread_table.mlx).
+and lending on the host (tests/threads/thread_table.mlx). What the
+calls answer, and a hand-over, an alert, events, stops and kills in
+random orders of the kernel's entries on up to 8 processors, are held on
+the host as well, with the kernel's own sources
+(tools/check_brix_waits.sh).
 
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
