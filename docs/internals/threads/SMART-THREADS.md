@@ -4634,7 +4634,7 @@ copying form (arguments, assignment, literals, `p.*`, `a[i]`, `o.?`,
 by-value receivers, `for o in`); the drop rule (a fresh value with a
 `deinit` is bound; an explicit `x.deinit()` is a move; assignment needs
 an empty target; no `try` after a moved argument); a move state per
-path (branches, `&&`/`||`, loops); sema's own "inside `unsafe`" bit.
+path (branches, `&&`/`||`, loops); one "inside `unsafe`" answer.
 For types that exist today every new refusal is **W6002**, always a
 warning in this step; for class-qualified types (from L3) an error at
 once. *Decided for K7*: (a) an explicit `deinit` on a whole local
@@ -4721,8 +4721,9 @@ Medium, then a migration whose size is part 2's count.
     second reading of its body. K7 (a): an explicit `x.deinit()` on a
     whole local is recorded as a move of `x`, and `ir/lower.mlx` clears
     the binding's drop flag after the call. K7 (b) and (c) as decided.
-    Sema's "inside `unsafe`" is the walk's own depth: there an explicit
-    `deinit` and a `@bitCast` of a non-copyable type are not spoken of.
+    Inside `unsafe` (`unsafe_boundary.insideUnsafe`, since the join of
+    steps 14 to 17 the compiler's one answer) an explicit `deinit` and a
+    `@bitCast` of a non-copyable type are not spoken of.
   - *Staging.* What the compiler refused before is an error as before:
     a use after `@move` in the order of the text is MLX-E6001, now with
     the path's message when the path states refuse it too ("`o` is

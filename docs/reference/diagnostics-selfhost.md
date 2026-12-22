@@ -437,7 +437,10 @@ tests/threads/e6007_owner_wraps_borrow.mlx:76:12: error: MLX-E6007: `m` holds a 
 A call that passes a borrow to a function that keeps it is found on the
 lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
 escape analysis found for the callee's parameter), for every instance of
-a generic function by itself. The message names the callee and where it
+a generic function by itself. (The body of a generic function is typed
+for these rules once an instance has a type that takes part;
+`tests/574_generic_body_late_types_runtime.mlx` runs the bodies only the
+lowering finds.) The message names the callee and where it
 keeps the value: a module's variable by name, any other place by its
 line:
 
@@ -455,6 +458,15 @@ tests/threads/e6008_mutate_while_borrowed.mlx:30:9: error: MLX-E6008: `list` is 
 tests/threads/e6008_move_while_borrowed.mlx:22:22: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
 tests/threads/e6008_through_other_borrow.mlx:15:9: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
 tests/threads/e6008_same_call.mlx:27:14: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+```
+
+It is also what a module-level value of a class-qualified type gets when
+it is moved, assigned anew or deinitialized: it stays where it is as long
+as the program runs, so that an address into it is no borrow
+(`spec/00-language/threads.xml`, Placement):
+
+```text
+tests/threads/e6008_module_value.mlx:16:11: error: MLX-E6008: `cell` is moved: it is a module-level value of a class-qualified type, which stays where it is as long as the program runs
 ```
 
 The way out is to end the borrow first: declare the view in a block of

@@ -829,7 +829,11 @@ A **`@shared` place** is a global, local or field whose type is
    `const_shared_local_runtime`, `e7007_const_shared_local_read`).
 6. **Module-level values.** A module-level binding of a class-qualified
    non-copyable type must be of class `shared` (**E7011** for an owner:
-   V4), and it is never moved, reassigned or deinitialized (**E6008**).
+   V4), and it is never moved, reassigned or deinitialized (**E6008**;
+   as built, the ownership walk says it, `refuseModuleValue`, of the
+   module's own value and of an imported one, `e6008_module_value`; a
+   field or an element of such a binding that is assigned anew is not
+   refused, which this text does not decide).
    Borrows anchored at it therefore never dangle, and no whole-program
    analysis is needed for them.
 7. **Initializing one.** A module-level `var` takes a literal today; a
@@ -904,14 +908,16 @@ in every program:
    constructors and markers; E7011's depth check.
 3. **`unsafe` in sema.** The token scan (`unsafe_boundary.mlx:15`)
    stays for what needs no type: it gains `@alignCast`, `@spawnThread`
-   and `@arenaSwitch` (L1). Everything that needs a type asks sema's
-   scope, which gets an "inside `unsafe`" bit **in L0**: set on the
-   child scope the `unsafe_block` case opens (`control_flow.mlx:429`),
-   set and restored around the `unsafe_expression` case
-   (`declarations.mlx:1270`). About 15 lines; no token ranges are
-   recorded (round 2's plan), and L0 does not wait for L1. Lowering
-   marks LIR instructions from the same two nodes, which it already
-   sees (`lower.mlx:2633`).
+   and `@arenaSwitch` (L1), and records the byte range of every
+   `unsafe { }` of the module. Everything that needs a type asks
+   `unsafe_boundary.insideUnsafe(source, offset)` (or `tokenInside`),
+   which searches these ranges: sema where it types, the class rules,
+   the walks over a typed body, and the lowering. *(Corrected when steps
+   14 to 17 were joined. The text said "a bit of sema's scope, no token
+   ranges are recorded"; step 14 built the bit, step 15 the ranges, and
+   step 16 a third answer from the tokens. The ranges are the one answer
+   now: they need no scope, so a generic function's body and the
+   lowering have them too.)*
 4. `declarations` (`declarations.mlx:384-600`): E7011.
 5. Function bodies (`sema/functions.mlx:64`, `control_flow.mlx:260`,
    `declarations.mlx:1262`): L0's copy rule, drop rule and move states
@@ -1129,7 +1135,12 @@ and none adds code:
    runs after this move").
 
 `@bitCast` from or to a non-copyable or class-qualified type needs
-`unsafe` (E7004; sema's own "inside `unsafe`" bit, §3.7).
+`unsafe` (E7004; the "inside `unsafe`" answer of §3.7). As built: for a
+class-qualified type, or one that holds a pointer to such a type, an
+error in every program (`classes.cast`, with `@alignCast` too, which
+drops a class as it drops `const`; `e7004_class_cast`,
+`e7004_class_cast_generic`); for another non-copyable type W6002 until
+the tree counts none, and only one of the two codes at a place.
 
 **The move states (R1.4).** Sema carries, for every non-copyable local
 and by-value parameter, a state per program point: *initialized*,
@@ -2692,7 +2703,7 @@ step 3).
   `defer` uses.
 - The move states per path, with `&&`/`||` and the loop head's merge;
   the stray E6001 at a reinitialization removed.
-- Sema's "inside `unsafe`" bit; `@bitCast` of non-copyable types.
+- The "inside `unsafe`" answer (§3.7); `@bitCast` of non-copyable types.
 - W6002 for today's types; `tools/check_copies.sh` counts it over every
   program in `build.mlx`; std's explicit `deinit` calls (110 were
   estimated; as counted when L0 was built, std/src has 78 `.deinit()`
@@ -2803,7 +2814,8 @@ for x86_64-freestanding and aarch64-linux.
 | refused | `threads/e7011_shared_holds_local.mlx`, `e7011_shared_in_const.mlx`, `e7011_owned_pointee_local.mlx` (R1.7: an `@owned(*Node)` with `Node = struct { view: []u8 }`), `e7011_global_owner.mlx`, `e7011_guard_in_field.mlx` | E7011 |
 | refused | `threads/e7011_union_member.mlx` (C2.2: `union { a: []u8, b: @immutable([]const u8) }`, `union { bytes: [16]u8, s: Sealed }`, a union with an owner member, `critic2/p_unionowner`), `e7011_owned_many_pointer.mlx` (an `@owned([*]u8)` field in an unsealed type) | E7011 |
 | refused | `threads/e7013_sealed_literal.mlx` (probe `priv/main1.mlx` with `@sealed`), `e7013_sealed_undefined.mlx` (`var h: Sealed = undefined` outside its home), `e7013_sealed_method.mlx` (C2.1: `critic2/mod/main2.mlx` with `@sealed`: a non-`pub` method and associated function from another module; the same from a file under the type's directory compiles), `e7010_owned_undefined.mlx` | E7013, E7010 |
-| refused | `threads/e6002_class_qualified.mlx` (R1.7: `keep(box); keep(box)` with a test owner; `g.deinit(); g.deinit()`; `_ = lock()`) | E6002 / E6001, not W6002 |
+| refused | `threads/e6002_class_qualified.mlx` (R1.7: `keep(box); keep(box)` with a test owner; `g.deinit(); g.deinit()`; `_ = lock()`), `e6002_class_qualified_rules.mlx` (each of L0's rules, added at the join: the rules of `deinit`, of a receiver by value and of a loop still warned, or said nothing, there) | E6002 / E6001, not W6002 |
+| refused | `threads/e6008_module_value.mlx` (§3.4 (6)), `e7004_class_cast.mlx` and `e7004_class_cast_generic.mlx` (§4.2), added at the join | E6008, E7004 |
 | runs | `threads/shared_atomic_runtime.mlx`: `@atomicRmw` on `&hits`; a `const` struct with a `@shared(u32)` field changed through `*const` | exits 13 |
 | runs | `threads/global_init_runtime.mlx`: a module-level `var m = TestLock(u64).init(5)` whose `init` is one `return` of a literal (probe `p_globalinit` is E9001 today) | exits 13 |
 | runs | `threads/thread_class_runtime.mlx`: `@threadClass` of 14 types, among them a block type and `@local(struct { x: u64 })` (local), `std.ArrayList(u32)` (local: its Allocator), a test owner over a `SharedAllocator` (transferable) | exits 13 |
