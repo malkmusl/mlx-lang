@@ -177,3 +177,39 @@ shifted, type_id))`, shifting back arithmetically for a signed type (which
 also catches a change of sign). Make sure `<<=` reaches the same path. Run
 the tree's tests first: code written for mlx4 may rely on `<<` dropping
 bits and needs `<<%` or a mask.
+
+## AGG-1: enum member values are not checked against the backing type or for repeats
+
+Rule (aggregates.xml, Enum `duplicateValues="forbidden"`, and the
+representation equals the explicit backing integer's; comptime.xml: a
+constant that does not fit its declared type is MLX-E4001, "Nothing
+wraps around").
+
+    const C = enum(u8) { a = 1 b = 1 }
+    fn pick(e: C) -> u8 {
+        return match e {
+            .a => 7
+            .b => 13
+        }
+    }
+    fn main() -> u8 { return pick(C.b) }
+
+mlx4: compiles and exits 7: `C.b` takes the `.a` arm. Also accepted:
+`enum(u8) { a = 255 b }`, where `@intFromEnum(C.b)` is 0 (256 cut to
+the u8 backing), and `enum(u8) { a = 300 }`. All three must be refused.
+
+Where: the member loop of an enum or error set, in
+compiler/selfhost/sema/declarations.mlx (`var next_value: usize = ...`,
+`member_value = @bitCast(usize, explicit.integer)`,
+`next_value = member_value + 1`) and the same loop in
+compiler/selfhost/sema/types/resolve.mlx (`member_value =
+parseUnsigned(...)`, `next_value = member_value + 1`). Neither compares
+the value with the backing type's range or with the members before it.
+
+Change: in both loops, for enums and error sets alike, check each value,
+explicit or implicit (the previous one plus 1), against the backing
+type's range, as a signed value for a signed backing type (not the
+`@bitCast` usize); refuse one outside it with MLX-E4001, including the
+implicit successor of the maximum. Compare it with the members already
+stored (the fields from `fields_start`, their `.offset`) and refuse a
+repeat as `duplicate_symbol`.
