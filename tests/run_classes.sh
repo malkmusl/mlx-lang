@@ -15,8 +15,8 @@
 #
 #   - refused: every expected error is reported, nothing else is, and the
 #     compiler's exit status is not 0. The classes: e7009_write_immutable,
-#     e7009_owned_through_const (rule R6: an `@owned` field read through a
-#     `const` path is `const`), e7009_generic_member (R6 where a generic
+#     e7009_owned_through_const (rule R6: an `@owned` field, element, part
+#     of a tuple or pointee read through a `const` path is `const`), e7009_generic_member (R6 where a generic
 #     function's body names the field), e7010_immutable_to_mut,
 #     e7010_local_to_immutable (with the address of a local array
 #     literal), e7010_owned_undefined, e7010_undefined_pointer_to_sealed

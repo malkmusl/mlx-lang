@@ -5044,25 +5044,26 @@ report is `driver/raw_wrappers.mlx`; `std.turns` has `usedBy`, `idle`
 and `active`; `spawnRawInto` is an `unsafe fn` beside `spawnRaw`. Tests:
 `tests/run_raw_boundary.sh`.
 
-*Counted for G1* (`tools/check_raw_boundary.sh --tests`, the 743
-compiles of the identity list with the numbered tests, each place
-once): **W7006 811 places in 131 files** (766 in 108 files without the
-tests; 282 of them in the 13 files of `std/bootstrap/os`, the system
-layer itself, and 320 in closure modules; the grep's 1,200 lines in 168
-files also held what no listed program loads). **E7004 139 places in 45
-files**: 127 calls of a T2 function (104 without the tests), 8
-`@spawnThread` (`thread_os.mlx` twice, `compiler/libc/pthread.mlx`,
-`projects/desktop/splash/bands.mlx`, tests 186, 298, 315 and
-`tests/threads/raw_threads.mlx`), 2 `@arenaSwitch`, 1 `Turns` literal
-(`projects/desktop/compositor/main.mlx:513`), 1 call of a declared
-`unsafe fn`. W7004: 2 (`pthread.mlx` and `splash/bands.mlx` built for
-brixOS). `turns.used`'s callers in Nebula's tests are in no program of
-the list and are not in these numbers. (Ic) of this compiler against
-step 14's on step 14's tree: 744 items the same. (Is) of the trees
-before and after, one compiler: the 717 items that load no module of
-the compiler are the same; the 27 that do (mlx4 twice, mlx-cc,
-mlx-cheaders, observatory twice, the 21 `selfhost` tests) differ, as
-the compiler does.
+*Counted for G1* (`tools/check_raw_boundary.sh --tests`, the 803
+compiles of the identity list with the numbered tests, each place once;
+counted again by the review below, with the bodies of generic
+functions): **W7006 819 places in 134 files** (770 in 110 files without
+the tests; 282 of them in the 13 files of `std/bootstrap/os`, the system
+layer itself, and 304 in the 17 files the compiler itself loads; the
+grep's 1,200 lines in 168 files also held what no listed program loads).
+**E7004 140 places in 45 files**: 128 calls of a T2 function (110
+without the tests), 8 `@spawnThread` (`thread_os.mlx` twice,
+`compiler/libc/pthread.mlx`, `projects/desktop/splash/bands.mlx`, tests
+186, 298, 315 and `tests/threads/raw_threads.mlx`), 2 `@arenaSwitch`, 1
+`Turns` literal (`projects/desktop/compositor/main.mlx:513`), 1 call of
+a declared `unsafe fn`. W7004: 2 (`pthread.mlx` and `splash/bands.mlx`
+built for brixOS). `turns.used`'s callers in Nebula's tests are in no
+program of the list and are not in these numbers. (Ic) of this compiler
+against step 14's on step 14's tree: 744 items the same. (Is) of the
+trees before and after, one compiler: the 717 items that load no module
+of the compiler are the same; the 27 that do (mlx4 twice, mlx-cc,
+mlx-cheaders, observatory twice, the 21 `selfhost` tests) differ, as the
+compiler does.
 
 **16. L3: the classes** (LANG 3). `@immutable`, `@shared`, `@owned`,
 `@local`, `@sealed` in `parser/type.mlx`, `sema/types/kind.mlx`,
@@ -5200,6 +5201,16 @@ default level and -O0). Wrong, and put right with a fixture each:
   `@owned` field of a `*const Self` as an address that may write (rule
   R6). Both spellings are one function now (`declarations.memberOf`;
   `e7004_union_member`, `e7009_owned_through_const`).
+- **Step 16, rule R6 was kept for fields only.** An `@owned` address
+  that is an element of an array or slice, a part of a tuple, an
+  optional's payload in one, or what a `*const @owned(P)` points at kept
+  P through a `const` path, so `frozen.*.list[0].* = 1` wrote through an
+  `@immutable(*const T)` in safe code. The rule is asked of each place now
+  (`declarations.ownedThrough`; `e7009_owned_through_const`), and such an
+  address is a borrow of its owner for step 17, as a field is
+  (`e6008_owned_elements`). The payload of an optional is as writable as
+  the optional (`h.*.box.?.p.* = 1` through a `*T` had been refused), and
+  `&h.*.p` through a `const` path is a `*const @owned(P)`.
 - **Step 16, a `@local` value in a literal.** The rule was asked of types
   written out: `[_]Guard{ lock() }`, `(lock(), 1)` and the type `(Guard,
   u32)` kept a guard that is never unlocked (`e7011_literal_element`,
