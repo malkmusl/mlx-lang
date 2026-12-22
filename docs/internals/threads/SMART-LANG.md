@@ -1435,6 +1435,56 @@ Details:
 `escape.mlx` gains `RETURNED` and an accessor for the facts before
 `move` runs (about 50 lines).
 
+**As built (step 17), where it differs from the text above.**
+
+- *The marks.* `sema/borrows.mlx` keeps the marked arguments by module,
+  instance word and argument node. The instance word is the lowering's
+  number of a generic function's instance, or else the type whose method
+  the body is (each instance of a generic type is a type of its own), or
+  none: the lowering lowers a generic type's methods once a type
+  instance without a function instance, so the function instance alone
+  does not tell two `List(T).append` bodies apart. `noteBorrowArguments`
+  (`ir/lower.mlx`) sets `lir.BorrowMark` on the call instruction it made,
+  at the argument's place among the call's arguments (after the storage
+  for the result, where the call passes one).
+- *`RETURNED` is built as its inverse.* A second solve (`hold`,
+  `ir/escape.mlx`) over the same roots marks what each function **keeps**
+  of a value (`HELD`) and of what is read through it (`HELD_CONTENTS`),
+  with every rule of the first solve but two: a return keeps nothing, and
+  neither does a store or a copy into the storage a function is given for
+  its result. Each mark remembers the instruction it began at (a store,
+  or a call into code the compiler does not see), which is what MLX-E6007
+  names. It runs only in a program that has a marked argument, before
+  anything is moved, and leaves the first solve's flags as they were: a
+  program without a class-qualified type is compiled as before, byte for
+  byte ((Ic) holds by construction and by the check).
+- *"Through which addresses are read and kept" is asked only where the
+  callee cannot see the borrow* (`lir.MARK_CONTENTS`): for an argument
+  whose type is no address of a class-qualified type (a `[]const u64`
+  from `list.items()`, a plain struct that holds one). Where the argument
+  is the address of a class-qualified value (`&list`, a `*Self`
+  receiver), its parameter is a borrow in the callee by root r2 and the
+  callee's own rules hold for what it reads through it; asked there too,
+  the rule would refuse every method of an owner that hands its storage
+  to its allocator (`std.shared.SharedAllocator` calls through function
+  pointers, which keep what they are given), `list.append()` among them.
+  **Unreviewed: this narrows the rule of the paragraph above and is the
+  owner's to confirm.**
+- *What a callee keeps is read without types, as the first solve reads
+  values.* A number read through a parameter and stored counts as an
+  address: `fn size(v: []const u64) -> void { count = v.length }` and
+  `last = v[0]` are refused for a borrow today, which the rule does not
+  ask. To be narrowed with the types of the loads and of a slice's
+  second word (the instructions carry their type ids; the type store has
+  to be handed to the solve) before the rule meets real code.
+- *T1's trusted parameters are not exempt yet*: the table arrives with
+  step 21.
+- *Inlining.* `ir/inline.mlx` notes whether a candidate's return
+  expression calls anything (`Candidate.holdsCall`; a builtin that only
+  gives its operand another type, as `@ptrCast`, is no call). An
+  assignment is no expression the inliner takes, so "no store" holds of
+  every candidate.
+
 **What R4 is the price of:** zero-copy transfer of heap data, freezing
 without a copy, and locks that hand out direct access. Everything a task
 makes in its arena is LOCAL anyway and cannot leave (R2).
@@ -2709,6 +2759,7 @@ for x86_64-freestanding and aarch64-linux.
 | refused | `threads/e6007_assign_borrow.mlx` (`keep = list.items()`; `a[0] = box.get()`), `e6007_borrow_escapes_call.mlx` (`stash(list.items())`, the message names `saved`), `e6007_owner_from_borrow.mlx`, `e6007_launder_array.mlx` (R1.6, written with declarations: `one[0..]` and `view[0]` are borrows, the store into a global is refused) | E6007 |
 | refused | `threads/e6007_owner_wraps_borrow.mlx` (C2.3: `fn make()` returning `TestMutex(@shared(*u64)).init(&hits)`; a `TestMutex(@immutable([]const u8)).init(data.get())` that is then moved and returned; a user `wrap(v) -> Holder` with a non-copyable `Holder`, also around `&v[0]`; `wrap(f: *const Frozen(X))` that returns an owner around `f.get()`; the by-value `Ctx.{ .f = &frozen }` route) | E6007 at each move, send and return |
 | refused | `threads/e6007_generic_instance.mlx` (C2.6: `fn keep(comptime T: type, v: T)` stores `v`; called with `T = u64` it compiles, with a borrow argument it is refused, in one program) | E6007 for the one instance |
+| refused, once L5 is in | `threads/e6008_block_same_call.mlx` (K4: `each(&list, \|x\| { list.append(...) })`: the block's use of `list` is a borrow in the call's argument list beside `&list`). Written with L4; it needs L5's block literal, so `tests/run_borrows.sh` lists it as waiting until then | E6008 |
 | runs | `threads/owned_box_runtime.mlx`: a Box moved through three functions, borrowed in blocks, deinit counter 1 | exits 13 |
 | runs | `threads/borrow_binding_runtime.mlx`: a struct literal holding two borrows as a declaration's initializer; a test owner's `clone()` kept in an outer `var` and moved; a `TestMutex` around a borrowed address used where it is declared | exits 13 |
 | identity | every existing program (no class-qualified type) | byte-identical, no new diagnostic |

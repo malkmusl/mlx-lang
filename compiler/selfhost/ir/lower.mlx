@@ -23,6 +23,7 @@ const declarations = @import("../sema/declarations.mlx")
 const ownership_table = @import("../sema/ownership_table.mlx")
 const classes = @import("../sema/classes.mlx")
 const type_names = @import("../sema/type_names.mlx")
+const borrows = @import("../sema/borrows.mlx")
 const builtins = @import("../builtins.mlx")
 const atomics = @import("../sema/builtins/atomics.mlx")
 const loader_module = @import("../modules/loader.mlx")
@@ -8023,7 +8024,10 @@ fn lowerReceiver(builder: *LirBuilder, callee_type: usize, receiver: usize) -> u
     return lowerNode(builder, receiver)
 }
 
-fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: usize, arguments: CallArguments) -> InlineExpansion {
+// `borrowed`: one of the arguments is a borrow. Such a call is expanded
+// only when the callee's return expression calls nothing, so that no call
+// that could keep the borrow is erased before it is judged.
+fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: usize, arguments: CallArguments, borrowed: bool) -> InlineExpansion {
     if generic_instance != lir.NONE { return InlineExpansion.{ .expanded = false, .value = lir.NONE } }
     const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
     if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
@@ -8041,7 +8045,7 @@ fn tryExpandCall(builder: *LirBuilder, symbol_index: usize, generic_instance: us
         }
     }
     const candidate = inline_module.inspect(builder.*.loader, builder.*.symbolStore, symbol_index, arguments.count, automaticInlineLimit(builder.*.optimizationLevel))
-    if candidate.eligible && builder.*.inlineStack.*.length < 32 && !inlineSymbolActive(builder, symbol_index) {
+    if candidate.eligible && !(borrowed && candidate.holdsCall) && builder.*.inlineStack.*.length < 32 && !inlineSymbolActive(builder, symbol_index) {
         if !candidate.requested { builder.*.automaticallyInlinedCallCount += 1 }
         return InlineExpansion.{ .expanded = true, .value = expandInlineCall(builder, candidate, symbol_index, arguments.start, arguments.count) }
     }
@@ -8139,13 +8143,15 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             syscall_inst.arg2 = arguments.count - 1
             return lir.addInst(builder.*.lir, syscall_inst)
         }
-        const expansion = tryExpandCall(builder, referenced.1, generic_instance, arguments)
+        const expansion = tryExpandCall(builder, referenced.1, generic_instance, arguments, borrows.markCount() != 0 && noteBorrowArguments(builder, n, generic_instance, receiver, lir.NONE) != 0)
         if expansion.expanded { return expansion.value }
     }
 
     const return_type_id = if generic_instance != lir.NONE { types_store.Store.get(builder.*.typeStore, genericInstanceAt(builder, generic_instance).*.functionTypeId).*.lhs } else { expressionType(builder, node_index) }
     if generic_instance != lir.NONE {
-        return addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
+        const instance_call = addCall(builder, node_index, return_type_id, return_type_id, lir.NONE, genericInstanceAt(builder, generic_instance).*.symbolId, arguments)
+        if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, instance_call) }
+        return instance_call
     }
     if referenced.0 {
         const symbol = symbols_store.Store.get(builder.*.symbolStore, referenced.1)
@@ -8159,11 +8165,71 @@ fn lowerCall(builder: *LirBuilder, node_index: usize) -> usize {
             }
             // Whether the callee takes storage for its result follows its
             // declaration, as in lowerFunction, not the call's type.
-            return addCall(builder, node_index, return_type_id, declaredReturnType(builder, referenced.1), lir.NONE, symbol_id, arguments)
+            const direct_call = addCall(builder, node_index, return_type_id, declaredReturnType(builder, referenced.1), lir.NONE, symbol_id, arguments)
+            if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, direct_call) }
+            return direct_call
         }
     }
     const func_val = lowerNode(builder, n.lhs)
-    return addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
+    const indirect_call = addCall(builder, node_index, return_type_id, return_type_id, func_val, lir.NONE, arguments)
+    if borrows.markCount() != 0 { const noted = noteBorrowArguments(builder, n, generic_instance, receiver, indirect_call) }
+    return indirect_call
+}
+
+// The body the lowering is in, as sema/borrows.mlx keys what it marks.
+fn borrowInstance(builder: *LirBuilder) -> usize {
+    if builder.*.currentGenericInstance != lir.NONE { return borrows.instanceOfFunction(builder.*.currentGenericInstance) }
+    if builder.*.currentMethodOwner != lir.NONE && builder.*.currentMethodOwner != 0 { return borrows.instanceOfMethod(builder.*.currentMethodOwner) }
+    return borrows.NONE
+}
+
+// The arguments of the call written at `node` that semantic analysis
+// marked as borrows (sema/borrows.mlx; spec/00-language/ownership.xml,
+// "Borrows", Calls): how many, and with `call` (the instruction made of
+// the call) each noted on it for the thread check, at its place among the
+// call's arguments. Only asked in a program that has marks.
+fn noteBorrowArguments(builder: *LirBuilder, node: ast.Node, generic_instance: usize, receiver: usize, call: usize) -> usize {
+    const instance = borrowInstance(builder)
+    var position: usize = 0
+    if call != lir.NONE && lir.getInst(builder.*.lir, call).flags & lir.FLAG_RETURN_SLOT != 0 { position = 1 }
+    var found: usize = 0
+    const implicit_count: usize = if receiver == ast.NONE { 0 } else { 1 }
+    if receiver != ast.NONE {
+        found += noteBorrowArgument(builder, instance, receiver, call, position)
+        position += 1
+    }
+    var child = node.rhs
+    var source_argument_index: usize = 0
+    while child != ast.NONE {
+        if callArgumentIsRuntime(builder, child, generic_instance, source_argument_index + implicit_count) {
+            found += noteBorrowArgument(builder, instance, child, call, position)
+            position += 1
+        }
+        child = ast_store.Store.get(getNodes(builder), child).next
+        source_argument_index += 1
+    }
+    return found
+}
+
+fn noteBorrowArgument(builder: *LirBuilder, instance: usize, argument: usize, call: usize, position: usize) -> usize {
+    const found = borrows.findMark(builder.*.currentModuleId, instance, argument)
+    if found == borrows.NONE { return 0 }
+    if call != lir.NONE {
+        const noted = borrows.markAt(found)
+        // Where the argument begins: the leftmost operand of what is
+        // written (`list` of `list.items()`).
+        var first = argument
+        var steps: usize = 0
+        while steps < 64 {
+            const written = ast_store.Store.get(getNodes(builder), first)
+            const postfix = written.tag == ast.Tag.call_expression || written.tag == ast.Tag.field_expression || written.tag == ast.Tag.index_expression || written.tag == ast.Tag.slice_expression || written.tag == ast.Tag.binary_expression
+            if !postfix || written.lhs == ast.NONE { break }
+            first = written.lhs
+            steps += 1
+        }
+        lir.addBorrowMark(builder.*.lir, call, position, noted.*.flags, (builder.*.currentModuleId << 32) | tokenStart(builder, ast_store.Store.get(getNodes(builder), first).mainToken), noted.*.namePointer, noted.*.nameLength)
+    }
+    return 1
 }
 
 fn lowerBlock(builder: *LirBuilder, node_index: usize) -> usize {

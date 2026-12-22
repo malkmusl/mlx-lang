@@ -4881,11 +4881,31 @@ body uses it mutably; a mutable use stands for one of every ancestor
 head start's spec text, `threads-l4` "Frozen", already says "a captured
 name"; its fixture `e6008_block_same_call` and its plan text still say
 "class-qualified binding", and it has no fixture for the `p` and `q`
-shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*: refused
-`threads/e6007_*`, `e6008_*` (among them `each(&list, |x| {
-list.append(...) })`); runs `owned_box_runtime`,
-`borrow_binding_runtime`. *Single-threaded*: (Ic), and no new
-diagnostic for any existing program. Large.
+shapes: `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.) *Tests*
+(`tests/run_borrows.sh`): refused `threads/e6007_*`, `e6008_*` (among
+them `each(&list, |x| { list.append(...) })`, as
+`e6008_block_same_call.mlx`: the block literal it is written with
+arrives with step 20, so the runner lists it as waiting until then);
+runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
+(Ic), and no new diagnostic for any existing program. Large.
+
+*As built so far* (on steps 14 and 16 as merged; LANG 4.3, "As built"):
+the call rule from the lowering to the diagnostic (`lir.BorrowMark`,
+`escape.mlx`'s second solve for what a function keeps, which is
+`RETURNED` as its inverse, `thread_check.mlx`, the inlining limit);
+`sema/borrows.mlx`, the borrow bindings of a body, the judgement of
+what is done with them and the table of marked arguments;
+`std/src/owned.mlx`. **Not built: the walk over a function's typed body
+that tells `sema/borrows.mlx` what it meets** (step 14's
+`ownership_table` gives it a node's type and symbol, step 16's classes
+what a type is), so no program has a marked argument yet and the
+refused fixtures wait; `tests/run_borrows.sh` lists each with what it
+waits for, and runs the rules without it (`borrow_rules_model.mlx`,
+told by hand; `borrow_arguments_lir.mlx`, a program made by hand).
+Three refused fixtures and `borrow_binding_runtime` also wait for step
+16's coercions into a class (LANG 3.6), which the merged branch does
+not have. `tools/check_borrows.sh` counts MLX-E6007 and MLX-E6008 over
+the identity list's programs.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
 wake by priority, hand-over, flag `owner` (priority inheritance,

@@ -415,6 +415,52 @@ tests/338_statement_failures.mlx:22:11: error: MLX-E4001: invalid local declarat
 tests/338_statement_failures.mlx:23:5: error: MLX-E4001: `break` and `continue` belong in a loop
 ```
 
+## `MLX-E6007` (`BorrowEscapes`) and `MLX-E6008` (`BorrowedOwnerChanged`): borrows
+
+An address into a value of a class-qualified type (an `std.owned.Box` or
+`List`, a `@shared` place, a sealed owner) is a *borrow*
+(`spec/00-language/ownership.xml`, "Borrows"). It is bound where it is
+declared, and while it is in scope the value it points into stands still.
+Types without a class qualifier take no part, so a program that uses none
+sees neither code.
+
+`MLX-E6007`: a borrow goes somewhere that outlives its scope. The message
+names what is borrowed and where the borrow would go:
+
+```text
+tests/threads/e6007_assign_borrow.mlx:22:5: error: MLX-E6007: a borrow of `list` cannot be assigned: a borrow is bound where it is declared
+tests/threads/e6007_assign_borrow.mlx:42:5: error: MLX-E6007: a borrow of `list` cannot be stored in `saved`: a borrow is bound where it is declared
+tests/threads/e6007_owner_from_borrow.mlx:34:15: error: MLX-E6007: a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow
+tests/threads/e6007_owner_wraps_borrow.mlx:76:12: error: MLX-E6007: `m` holds a borrow of `data`: an owner built around a borrow stays in the function that built it
+```
+
+A call that passes a borrow to a function that keeps it is found on the
+lowered program (`compiler/selfhost/ir/thread_check.mlx`, on what the
+escape analysis found for the callee's parameter), for every instance of
+a generic function by itself. The message names the callee and where it
+keeps the value: a module's variable by name, any other place by its
+line:
+
+```text
+tests/threads/e6007_borrow_escapes_call.mlx:40:11: error: MLX-E6007: a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
+tests/threads/e6007_generic_instance.mlx:20:30: error: MLX-E6007: a borrow of `list` cannot be kept by `keep` (it stores it at tests/threads/e6007_generic_instance.mlx:12)
+```
+
+`MLX-E6008`: what a borrow came from is moved, dropped or changed while
+the borrow is in scope, or is borrowed twice in one argument list, once
+to be changed:
+
+```text
+tests/threads/e6008_mutate_while_borrowed.mlx:30:9: error: MLX-E6008: `list` is changed while `v`, a view into it, is in use
+tests/threads/e6008_move_while_borrowed.mlx:22:22: error: MLX-E6008: `box` is moved while `p`, a view into it, is in use
+tests/threads/e6008_through_other_borrow.mlx:15:9: error: MLX-E6008: `list` is changed through `p` while `v`, a view into it, is in use
+tests/threads/e6008_same_call.mlx:27:14: error: MLX-E6008: `list` is borrowed twice in one argument list, once to be changed
+```
+
+The way out is to end the borrow first: declare the view in a block of
+its own, or after the change. `tests/run_borrows.sh` holds every place
+and message of the fixtures.
+
 ## `MLX-E7004` (`UnsafeOperationOutsideUnsafeBlock`): pointer casts outside unsafe
 
 `@ptrFromInt` and `@ptrCast` are allowed only inside an unsafe block or an
