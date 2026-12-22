@@ -223,11 +223,11 @@ refused classes e6007_owner_wraps_borrow E6007 \
 # A borrow passed to a parameter that keeps it (decided on the lowered
 # program, so only where sema refused nothing).
 refused classes e6007_borrow_escapes_call E6007 \
-    '    stash(list.items())' 'a borrow of `list` cannot be kept by `stash` (it is stored in `saved`)' \
-    '    relay(list.items())' 'a borrow of `list` cannot be kept by `relay` (it is stored in `saved`)' \
-    '    pocket(&kept, list.items())' 'a borrow of `list` cannot be kept by `pocket` (it is stored at '"$t/e6007_borrow_escapes_call.mlx:$(line_of $t/e6007_borrow_escapes_call.mlx 'fn pocket(into: *Pocket, v: []const u64) -> void { into.*.view = v }'))"
+    '    stash(list.items())' 'a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)' \
+    '    relay(list.items())' 'a borrow of `list` cannot be kept by `relay` (it stores it in `saved`)' \
+    '    pocket(&kept, list.items())' 'a borrow of `list` cannot be kept by `pocket` (it stores it at '"$t/e6007_borrow_escapes_call.mlx:$(line_of $t/e6007_borrow_escapes_call.mlx 'fn pocket(into: *Pocket, v: []const u64) -> void { into.*.view = v }'))"
 refused classes e6007_generic_instance E6007 \
-    '    keep([]const u64, &view, list.items())' 'a borrow of `list` cannot be kept by `keep` (it is stored at '"$t/e6007_generic_instance.mlx:$(line_of $t/e6007_generic_instance.mlx 'fn keep(comptime T: type, into: *T, v: T) -> void { into.* = v }'))"
+    '    keep([]const u64, &view, list.items())' 'a borrow of `list` cannot be kept by `keep` (it stores it at '"$t/e6007_generic_instance.mlx:$(line_of $t/e6007_generic_instance.mlx 'fn keep(comptime T: type, into: *T, v: T) -> void { into.* = v }'))"
 
 # ---------------------------------------------------------------------------
 # What a borrow may do; the owners.

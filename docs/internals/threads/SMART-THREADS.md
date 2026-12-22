@@ -4603,11 +4603,13 @@ is class-qualified. Large.
 `ir/escape.mlx` (`RETURNED`), `ir/thread_check.mlx` (new; its
 borrow-argument part), `std/src/owned.mlx` (new: `Box`, `List`). With
 K4's rule: a sequential block's use of a captured class-qualified
-binding is a borrow in the call's argument list. *Tests*: refused
-`threads/e6007_*`, `e6008_*` (among them `each(&list, |x| {
-list.append(...) })`); runs `owned_box_runtime`,
-`borrow_binding_runtime`. *Single-threaded*: (Ic), and no new
-diagnostic for any existing program. Large.
+binding is a borrow in the call's argument list. *Tests*
+(`tests/run_borrows.sh`): refused `threads/e6007_*`, `e6008_*` (among
+them `each(&list, |x| { list.append(...) })`, as
+`e6008_block_same_call.mlx`: the block literal it is written with
+arrives with step 20, so the runner lists it as waiting until then);
+runs `owned_box_runtime`, `borrow_binding_runtime`. *Single-threaded*:
+(Ic), and no new diagnostic for any existing program. Large.
 
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (93),
 wake by priority, hand-over, flag `owner` (priority inheritance,
