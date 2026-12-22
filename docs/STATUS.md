@@ -1926,7 +1926,8 @@ scrolls the window under the pointer (wl_pointer.axis; the desktop
 check turns it over the terminal), several notches in one event as many
 steps in a std.ui program (`726_ui_wheel_steps_runtime.mlx`), and a
 window that opened under a resting pointer has the wheel and the clicks
-(`727_compositor_still_pointer_runtime.mlx`). The login runs on it too,
+(`727_compositor_still_pointer_runtime.mlx`); the Settings' rows go under
+their header (`728_ui_glass_over_runtime.mlx`). The login runs on it too,
 all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
