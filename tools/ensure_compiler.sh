@@ -1546,6 +1546,42 @@ stores_integers_at_their_size() {
     passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
 }
 
+# Whether $1 has the warning channel and the ownership rules (Smart
+# Threads L0, spec/00-language/ownership.xml): tests/threads/
+# warning_channel.mlx compiles with exit status 0, its two MLX-W6002
+# warnings and the line that counts them, and its program exits 13;
+# `--report=ownership` lists a warning with its function; and
+# tests/threads/drop_once_runtime.mlx exits 13 (an explicit `x.deinit()`
+# is a move of `x`: older compilers ran the automatic drop after it, a
+# second `deinit` of the one value, and said nothing of the copies), and
+# tests/threads/move_first_met_runtime.mlx is compiled and exits 13 (the
+# first compiler with the rules refused a `@move` of a binding first met
+# in a loop's body that it read twice).
+warns_of_ownership() {
+    local probe output="" report="" status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/warning_channel.mlx -o "$probe/warned" 2>&1) \
+        && [[ "$output" == *"warning_channel.mlx:21:18: warning: MLX-W6002: "* && "$output" == *"warnings: 2 (W6002: 2)" ]] \
+        && report=$("$1" --quiet --report=ownership tests/threads/warning_channel.mlx 2> /dev/null) \
+        && [[ "$report" == *"W6002 copy tests/threads/warning_channel.mlx:21:18 twice"* ]] \
+        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1 \
+        && "$1" --quiet tests/threads/move_first_met_runtime.mlx -o "$probe/met" > /dev/null 2>&1; then
+        "$probe/warned" > /dev/null 2>&1 || status=$?
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/dropped" > /dev/null 2>&1 || status=$?
+        fi
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/met" > /dev/null 2>&1 || status=$?
+        fi
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1640,6 +1676,7 @@ probes=(
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
+    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

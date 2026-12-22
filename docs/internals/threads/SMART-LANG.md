@@ -2439,19 +2439,25 @@ step 3).
   the stray E6001 at a reinitialization removed.
 - Sema's "inside `unsafe`" bit; `@bitCast` of non-copyable types.
 - W6002 for today's types; `tools/check_copies.sh` counts it over every
-  program in `build.mlx`; std's 110 explicit `deinit` calls and
-  whatever the count shows are fixed before L6 in std's
-  thread-reachable code, and program by program after that.
+  program in `build.mlx`; std's explicit `deinit` calls (110 were
+  estimated; as counted when L0 was built, std/src has 78 `.deinit()`
+  calls, 29 of them places the rules warn of in some program's closure
+  and 2 taken as moves) and whatever the count shows are fixed before
+  L6 in std's thread-reachable code, and program by program after that.
 
 | Kind | Fixture | Expected |
 |---|---|---|
 | refused | `threads/e6002_argument.mlx` (probe `p_argcopy2`), `e6002_deref.mlx` (`p_derefdup`), `e6002_index.mlx` (`p_idxcopy`), `e6002_assign_literal.mlx` (`p_assigncopy`), `e6002_optional_payload.mlx` (`p_optcopy`), `e6002_receiver_by_value.mlx` (`critic2/p_receiver`), `e6002_for_by_value.mlx` (`critic2/p_foreach`) | W6002, then E6002 |
 | refused | `threads/e6002_explicit_deinit.mlx` (`critic2/p_explicitdeinit`: the second use after `o.deinit()` is E6001; `p.*.deinit()`, `Owner.deinit(&o)`, `const f = Owner.deinit` and a field's `deinit` outside the type's own are E6002; `p_guarddouble`'s shape) | W6002, then E6002 / E6001 |
-| refused | `threads/e6002_unbound_result.mlx` (`critic2/p_tempdrop`, `p_guardleak`: `_ = lock()`, a bare `make(4)`, `make(1).peek()`, `@discardError` of an `!Owner`) | W6002, then E6002 |
+| refused | `threads/e6002_unbound_result.mlx` (`critic2/p_tempdrop`, `p_guardleak`: `_ = lock()`, a bare `make(4)`, `_ = pair()` of a struct that holds one, `@discardError` of an `!Owner`, an `!Owner` bound without `try`). As built without `make(1).peek()`: with `self: *Self` typing refuses it already (MLX-E4001, a fresh value has no address), and with `self: Self` the fresh value is passed by value, which the rule allows (`drop_once_runtime`) | W6002, then E6002 |
 | refused | `threads/e6002_assign_over_live.mlx` (`critic2/p_looppost`: an assignment over an initialized owner, and in a loop whose head state is *maybe*) | W6002, then E6002 |
 | refused | `threads/e6001_move_in_loop.mlx` (probe `c1/p_moveloop`) | W6002, then E6001 "moved inside a loop" |
-| refused | `threads/e6001_conditional_reinit.mlx` (probe `p_condreinit`), `e6001_move_in_and.mlx` (`lang3/p_logic` with a use after the `if`) | W6002, then E6001 "moved on one path only" |
+| refused | `threads/e6001_conditional_reinit.mlx` (probe `p_condreinit`), `e6001_move_in_and.mlx` (`lang3/p_logic` with a use after the `if`) | W6002, then E6001 "moved on one path only". As built `e6001_move_in_and` is E6001 at once: its use lies after the `@move` in the order of the text, which the compiler refused before ("use of moved value"), and what was refused stays an error, with the path's message |
+| refused | `threads/e6002_bitcast_outside_unsafe.mlx` (added when built: `@bitCast` to and from a non-copyable type outside `unsafe`, and the same inside an `unsafe` block and an `unsafe { expression }`, where nothing is said) | W6002, then E6002 |
 | refused | `threads/e6001_try_after_move.mlx` (`critic2/p_trymove`), `e6001_defer_uses_moved.mlx` (`critic2/p_deferuse`) | W6002, then E6001 |
+| refused | Added by the review of L0: `threads/e6001_after_loop_move.mlx` (a use, and a second `@move`, after a loop that moved the binding: the after-loop state is the merge of the head and the breaks, so *maybe*) and `e6001_after_defer_move.mlx` (a use after a `defer` or `errdefer` whose body moved the binding) | the move W6002, the use E6001 at once (the order of the text refused it before) |
+| refused | Added by the review of L0: `threads/e6002_deinit_not_own.mlx` (a module's function named `deinit`, and another type's `deinit`, calling a field's `deinit` of a value they are given), `e6002_field_by_path.mlx` (a field dropped in every arm of the type's own `deinit`: nothing said; dropped again after a branch that dropped it: refused), `e6002_deinit_twice_in_loop.mlx` (`o.deinit()` at two places of a loop: no place a move, the program as before), `e6002_binding_limit.mlx` (97 non-copyable bindings at once: the walk says where it stops) | W6002, then E6002 |
+| runs | Added by the review of L0: `threads/move_first_met_runtime.mlx` (a copyable local and a loop's capture moved with `@move` in a loop whose body is read twice: no diagnostic, as before L0) | exits 13 |
 | runs | `threads/move_branches_runtime.mlx`: a move in both arms (`p_moveelse`), a move after an arm that moved and returned (`r2/p_moveret`), a move followed by `break` in a loop (`r2/p_movebreak`), `o.deinit()` then a reinitialization per iteration (`r2/p_movereinit`, written with the drop rule): one deinit a value | exits 13 |
 | runs | `threads/drop_once_runtime.mlx`: `o.deinit()` early and no second drop; `@move(o).consume()`; `for *o in arr`; a field dropped in the type's own `deinit`; a fresh value passed by value | exits 13 |
 | runs | `tests/219_autodrop_reinitialize_runtime.mlx` | unchanged, and no diagnostic printed |

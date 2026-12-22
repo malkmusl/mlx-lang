@@ -832,7 +832,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 12 | K2c | a ready queue and counts: passes that do not visit every thread | K1 | medium | yes |
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
-| 14 | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1) | yes, with K7's sentences (in step 14) |
+| 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 waits at G1) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
 | 15 | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
@@ -4536,8 +4536,9 @@ warning in this step; for class-qualified types (from L3) an error at
 once. *Decided for K7*: (a) an explicit `deinit` on a whole local
 **changes the program** (today the automatic drop follows it: probe
 exits 2): `projects/desktop/settings/colours.mlx`, `std/src/git.mlx`
-and the others with such a call (about 11 sites) are listed by
-`tools/check_copies.sh` and leave (Is)'s list at this step; (b) an
+and the others with such a call (about 11 sites were estimated; as
+built 8 places, 5 of them in programs and 3 in numbered tests) are
+listed by `tools/check_copies.sh` and leave (Is)'s list at this step; (b) an
 assignment whose target is a field, an element or `p.*` takes a fresh
 value or `@move(b)` and drops nothing (57 such lines exist); (c)
 "fresh" includes the arms of `if` and `match` expressions; (d) the
@@ -4547,20 +4548,259 @@ program of `build.mlx`, Nebula's closure first** (it sizes step 24).
 
 *(3) The migration*, after **gate G1**: the owner sees the counts
 before any source is changed (decision 5.9). std's code first (about
-110 explicit `deinit` calls on its containers are known), then program
-by program.
+110 explicit `deinit` calls on its containers were estimated; as
+counted std/src has 29 places in the programs' closures, all explicit
+`deinit` calls, and the tree 110), then program by program.
 
 *Files*: `compiler/selfhost/diagnostic.mlx`, `driver/pipeline.mlx`,
 `driver/reporter.mlx`, `modules.mlx`, `std/src/build.mlx`;
 `sema/control_flow.mlx`, `sema/declarations.mlx`,
 `sema/symbols/symbol.mlx`; `spec/00-language/ownership.xml`;
-`tools/check_copies.sh` (new). *Tests*: `threads/warning_channel.mlx`
+`tools/check_copies.sh` (new). (As built `driver/reporter.mlx` and
+`modules.mlx` needed nothing; the walk is two new files,
+`sema/ownership.mlx` and `sema/ownership_table.mlx`, and with them
+changed `driver/options.mlx`, `sema/functions.mlx`,
+`sema/symbols/scope.mlx`, `symbols.mlx`, `ir/lower.mlx` and std.build's
+`build/jobs.mlx`, `build/store.mlx`, `build/graph.mlx`.) *Tests*:
+`threads/warning_channel.mlx`
 (exit 0, the summary line, the same lines from std.build's cache);
-refused `threads/e6002_*.mlx` and `e6001_*.mlx` (LANG 8 lists 13);
-runs `move_branches_runtime`, `drop_once_runtime`; `tests/219` prints
-no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
-program but the eleven sites: (Ic) for the rest; part 3 is (Is).
+refused `threads/e6002_*.mlx` and `e6001_*.mlx` (LANG 8 lists 15; 16 as
+built, with `e6002_bitcast_outside_unsafe`; 22 after the review, below);
+runs `move_branches_runtime`, `drop_once_runtime` (and the review's
+`move_first_met_runtime`); `tests/219` prints no stray diagnostic. *Single-threaded*: parts 1 and 2 change no
+program but those with one of the eight places: (Ic) for the rest;
+part 3 is (Is).
 Medium, then a migration whose size is part 2's count.
+
+- **As built, parts 1 and 2** (branch `wt-threads-lang`, on 988ffb08b;
+  2026-12-22). No source of the tree is migrated: gate G1 is reached
+  with the counts below, and part 3 waits for the owner.
+  - *The channel.* `diagnostic.warn` records a warning with its rule,
+    its place and the function it lies in (`warningFunction`, set by
+    `sema/functions.mlx` for each body), once a place, code and message
+    (an instance of a generic type is typed again for every instance),
+    and renders it as an error is rendered, with `help:` lines; with
+    `--quiet` its first line alone. After the last, one line
+    `warnings: N (W6002: n)` on stderr. The exit status is what it was
+    without the warnings. **Added**: `mlx4 --report=ownership FILE`
+    (`driver/options.mlx`, `pipeline.mlx`) prints the recorded sites on
+    stdout, `W6002 RULE PATH:LINE:COLUMN FUNCTION` and `deinit-move
+    PATH:LINE:COLUMN FUNCTION`, and builds nothing: it is what
+    `tools/check_copies.sh` reads and what step 21 can read. The rules'
+    names: `copy`, `drop`, `deinit`, `assign`, `moved`, `loop`, `try`,
+    `defer`, `bitcast`, and `limit` (the review's: the walk says where
+    it stops following).
+  - *std.build.* An Mlx step's warnings (its log's lines with
+    `: warning: ` and the compiler's counting line, at most the last
+    64 KiB) are shown when its job ends, under `warned NAME:`, kept in
+    the step's entry of the result cache behind a line `warnings`, and
+    shown again, the same lines, when the step's file is taken from the
+    cache (its log then holds them). The entry's format keeps its
+    version: an entry without the section reads as before, and one
+    with it belongs to an Mlx step, whose key has the compiler's
+    contents (a version bump would have thrown away every cached
+    object of WebKit). **Differs from the text above**: a step that is
+    *current* says nothing, as it says nothing else; `--verbose` shows
+    its warnings again. Also for the counts: a dry run with `--verbose`
+    prints an Mlx step's compiler line up to its source
+    (`jobs.sayCompile`), and `--list` ends a name as long as its column
+    with a space.
+  - *The rules.* K7 (d): `sema/ownership.mlx` walks a function's body
+    once it is typed, a node at a time in evaluation order, over what
+    typing leaves in `sema/ownership_table.mlx` (a node's type and
+    symbol, how a receiver is taken, which arm a comptime `if` took,
+    `@bitCast` outside `unsafe`). Its states are initialized, moved,
+    maybe (moved on one path) and empty (declared `undefined`);
+    branches merge where they meet, an arm that ends in `return`,
+    `break` or `continue` does not, a loop's head is settled by a
+    second reading of its body. K7 (a): an explicit `x.deinit()` on a
+    whole local is recorded as a move of `x`, and `ir/lower.mlx` clears
+    the binding's drop flag after the call. K7 (b) and (c) as decided.
+    Sema's "inside `unsafe`" is the walk's own depth: there an explicit
+    `deinit` and a `@bitCast` of a non-copyable type are not spoken of.
+  - *Staging.* What the compiler refused before is an error as before:
+    a use after `@move` in the order of the text is MLX-E6001, now with
+    the path's message when the path states refuse it too ("`o` is
+    moved on one path only": `e6001_move_in_and` is therefore an error
+    at once, not W6002). Everything else the rules refuse is MLX-W6002
+    with the words the error will have. No class-qualified type exists
+    before step 16: the error "at once" for them is step 16's to switch
+    on, in the walk's two places that choose (`warnAt`, `refuseState`). What the path states accept
+    and the text order refused is accepted now: a move in both arms, a
+    use after an arm that moved and ended (`move_branches_runtime`,
+    which the base compiler refuses); `tests/219` and `tests/399` print
+    no stray E6001.
+  - *Limits, said in the spec.* The body of a generic function is not
+    read (sema does not type it; a generic type's methods are read for
+    each instance). An array, an optional and an error union of a
+    non-copyable type are copyable to the type store, so a whole value
+    of such a type passed twice is not spoken of; their elements and
+    payloads are. The lowering drops automatically only a binding whose
+    own type declares `deinit`; the drop rule also holds a struct or
+    tuple that holds one by value. A module's variable keeps the order
+    of the text. A function's walk tracks 96 bindings and 32 nested
+    loops; one with more is not tracked beyond them, and is told so
+    (MLX-W6002, the rule `limit`, once a function, since the review:
+    as first built it said nothing, and a use after a move of the 97th
+    binding, which the base compiler refuses, compiled in silence). The
+    tree is far from it: no function of build.mlx's 323 compile lines
+    holds 12 such bindings at once, the deepest nest is 6 loops, and
+    the most fields one `deinit` drops is 12 of 32. A by-value
+    parameter is a constant: `o.deinit()` on it is MLX-E4001 already,
+    as is `make(1).peek()` with `self: *Self`.
+  - *The counts* (`tools/check_copies.sh`, which takes every Mlx step
+    of build.mlx from `mlx build --dry-run --verbose`, 330 of them, and
+    the identity list's items by their names; 351 programs with the 21
+    the checks build beside build.mlx; Nebula first; `--program
+    "ARGUMENTS"` counts a program of no list). **110 places in
+    30 files, every one the rule `deinit`**, none of `copy`, `drop`,
+    `assign`, `moved`, `loop`, `try`, `defer` or `bitcast`: 64 are an
+    `x.deinit()` in a `defer` (the automatic drop runs `deinit` a
+    second time today: the line goes), 43 a `deinit` on a field outside
+    its owner's `deinit`, 2 through a pointer, 1 on a value that is no
+    local binding. By program (a std module's place counts in each):
+    Nebula 63 (host and brixOS), libvoyager.so 39 (host and brixOS),
+    comet 18, control 17, libmlxwebport.so 7, nebula-icon 6; 339
+    programs have none. By part: projects/nebula 63, std/src 29
+    (`ui/chooser.mlx` 17, `xdg/open.mlx` 12), projects/voyager 10,
+    projects/webkit's port 7, comet 1. With the 561 numbered tests: 132
+    places, one of them a `copy` (tests/387, `var clone = cloned.?`).
+    **Explicit `deinit` calls that became moves (K7 (a)): 8 places**:
+    `projects/desktop/settings/colours.mlx:247`,
+    `projects/nebula/actions/file.mlx:452`,
+    `projects/nebula/io/formats.mlx:580`, `std/src/git.mlx:1175` and
+    `:1178`, and one each in tests/387, 388 and 389. The programs whose
+    code changes: nebula and control (host and brixOS),
+    mlx-build-number, and tests 387, 388, 389 and 413: each ran its
+    `deinit` twice before and runs it once now.
+  - *Run* (2026-12-22; all on the compiler at its fixed point,
+    2,201,584 bytes; the base's sources at theirs are 2,133,408).
+    `tests/run_ownership.sh`: 39 checks (the channel with and without
+    `--quiet`, the report's lines, std.build in two trees with one
+    cache, the 16 warned fixtures by place and message, the refused
+    one, the two that run at -O0 and -O2, tests/219 and 399,
+    `tools/check_copies.sh` over three fixtures and over the lists).
+    `tools/ensure_compiler.sh` with its new probe `warns_of_ownership`.
+    `tools/check_bootstrap.sh` after `./mlx build bootstrap`: the
+    previous compiler builds the sources, mlx0 builds mlx1, the chain
+    reaches its fixed point (mlx3 == mlx4), `mlx-codemap layers` finds
+    nothing. **(Ic)**: `tools/check_threads_identity.sh Ic` with the
+    eight `--except` items `check_copies.sh --tests` prints: 744 items,
+    736 the same (50 refused by both), 0 differ, 8 excepted. The 169
+    Mlx steps of build.mlx that list does not have, built whole by the
+    base compiler and by the new one: 168 the same bytes, the one that
+    differs mlx-build-number (std/src/git.mlx's two places). Every
+    numbered test and fixture compiled by the base and by the new
+    compiler (636 files): the output differs for 219 and 399 (the
+    stray E6001 gone) and 411, 412, 525, 546 (their W6002), the bytes
+    for 387, 388, 389 and 413, which exit 13 as before. The runners:
+    run_threads 87, run_std_modules 155 (523 fails with the base
+    compiler too, the same bytes), run_vulkan 27
+    (`check_vulkan_wayland.sh` fails with the base too),
+    run_array_lengths 120, run_live 30, run_wayland 27 and ten more.
+    `tools/check_build.sh` (with the dry run's lines),
+    `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
+    `./mlx build android`, `tools/check_aarch64_encoder.py` 139 of 139;
+    `mlx-codemap layers` 0, `cycles` 40 and none with a file of this
+    step, `unresolved` on the touched files (six names in three lines
+    the step does not touch: a comptime value's fields twice,
+    `builtin.Os.brixos`).
+    brixOS (QEMU 8.2.2, TCG): `tools/check_brix.sh` 37 lines,
+    `tools/check_brix_selfhost.sh` (mlx4 builds itself in brixOS byte
+    for byte the host's build for brixOS), `tools/check_brix_nebula.sh`
+    (Nebula, one of the programs whose code changed, on brixOS: a new
+    image, a stroke, Ctrl+Z). The compiler's own time
+    (user and system, the least of seven): its sources 1.70 s before
+    and 1.67 s after, the kernel 1.92 and 1.86, Nebula 6.85 and 7.02.
+    Not run: (S) and (P) (no program but those excepted changed, and
+    the kernel's bytes are the same), `tools/check_brix_all.sh` as a
+    whole.
+
+  - *Review* (2026-12-22, independent, against this text and LANG 4.2
+    sentence by sentence, with about 140 programs the implementer did
+    not write, each compiled by the base compiler at its fixed point
+    and by the new one). The channel, std.build's part and the rules
+    held as written above. Six things did not, and are changed, each
+    with a fixture that fails on the compiler as first built (seven
+    fixtures):
+    - **A program the base compiler accepts was refused.** A binding
+      the walk first meets at its `@move` (a copyable local, a loop's
+      capture) inside a loop whose body it reads twice kept the first
+      reading's move, and the second reading said MLX-E6001 at that
+      very `@move`. The second reading now starts from the bindings
+      the loop's head had (`move_first_met_runtime`).
+    - **Two refusals of the base compiler had become warnings only.**
+      A use (or a second `@move`) after a loop that moved the binding:
+      the head was kept initialized so that the move is said once, and
+      the state after the loop was the head's, so the use compiled and
+      one value was dropped three times. The state after the loop is
+      now LANG 4.2's (the head merged with the back-edge: *maybe*), so
+      the use is MLX-E6001 "moved on one path only"
+      (`e6001_after_loop_move`). And a use after a `defer` or
+      `errdefer` whose body moved the binding: the body leaves the
+      state as it is, so the use compiled; the binding now carries
+      that a `defer` written before moved it, and the use is MLX-E6001
+      as it was (`e6001_after_defer_move`).
+    - **The type's own `deinit` was known by its name alone**, so a
+      module's function named `deinit` could drop a field of a value
+      it was given without a word. It is the method named `deinit`
+      whose first parameter points to its type (`functions.mlx` hands
+      the method's owner type to the walk; `e6002_deinit_not_own`).
+    - **The fields a `deinit` has dropped were kept in the order of
+      the text**, so a field dropped in each arm of an `if` or a
+      `match` (a tagged struct's `deinit`) was warned as dropped a
+      second time. They are kept for each path, as the states are
+      (`e6002_field_by_path`).
+    - **An explicit `deinit` at two places of one loop**, refused as a
+      move in a loop: only the last place lost its mark, so the other
+      still cleared the drop flag and the program ran one `deinit`
+      fewer than before although the rule says it stays as it was.
+      The loop's body is read again for it, and no place of that loop
+      is a move (`e6002_deinit_twice_in_loop`: no `deinit-move`, exit
+      status 3 as with the base compiler).
+    - **The walk's limit was silent** (above; `e6002_binding_limit`).
+    - `tools/ensure_compiler.sh`'s probe `warns_of_ownership` also
+      compiles and runs `move_first_met_runtime`, so a tree with the
+      compiler as first built gets the corrected one.
+
+    The spec says each (`ownership.xml`: the loop's state after it, a
+    `defer`'s move for what follows, the type's own `deinit`, a field
+    once on each path, `x.deinit()` inside `unsafe` an ordinary call,
+    `<FirstMet>`, `<Limits>`). Looked at and left: a current step of
+    `mlx build` shows its warnings only with `--verbose` (the owner's
+    to confirm; the text of part 1 says "shows them again from its
+    cache", which the cache's hits do); `--verbose` shows a current
+    step's warnings from its log, so none when the log was deleted;
+    more than 64 KiB of a step's warnings are shown from a line's
+    start, the last ones, under the full count; a warning in a generic
+    type's method is said once a place, without the instance (LANG 4.2
+    asks for the instantiation chain in the error); a use after
+    `x.deinit()` is W6002, not E6001, as every new refusal is.
+    *Run with the corrected compiler* (2,206,904 bytes at its fixed
+    point, the same bytes built from the base compiler and from the
+    one first built): `tests/run_ownership.sh` 49 checks (of the 10 new
+    ones 9 fail with the compiler as first built, the tenth being the
+    warning both give; with the base compiler 5 checks pass, the ones
+    of what did not change); `tools/check_bootstrap.sh`
+    47 checks (the previous compiler builds the sources, mlx0 builds
+    mlx1, mlx3 == mlx4, `mlx-codemap layers`) and `./mlx build
+    bootstrap`; `tools/check_copies.sh`: 351 programs, none refused,
+    **the counts as above: 110 places in 30 files, all `deinit`, 5
+    explicit `deinit` calls that became moves** (132 and 8 with the
+    numbered tests, 912 programs); **(Ic)** against a base compiler
+    built for the review from 988ffb08b (2,133,408 bytes at its fixed
+    point): 744 items, 736 the same (50 refused by both), 0 differ, 8
+    excepted; (Ic) between the compiler as first built and the
+    corrected one, nothing excepted: 744 the same, so the programs the
+    runners and the brixOS checks above ran are the programs the
+    corrected compiler builds, byte for byte, and those were not run
+    again; the 323 compile lines of build.mlx's Mlx steps, each built
+    whole by the base compiler and by the corrected one: 318 the same
+    bytes, the 5 that differ control and nebula (host and brixOS) and
+    mlx-build-number; `tools/check_build.sh`,
+    `tools/check_build_cache.sh`, `tools/check_script_pipes.sh`;
+    `mlx-codemap layers` 0, `unresolved` on the two files of the walk
+    nothing. Not run: (S), (P), QEMU.
 
 **15. L1: the raw boundary** (LANG 4.7, 6.1). *Delivers*: `unsafe fn`
 and its function type; `@spawnThread`, `@arenaSwitch`, `@alignCast`

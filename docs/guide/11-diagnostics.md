@@ -87,6 +87,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E6004` | `UseOfUninitializedValue` | — |
 | `MLX-E6005` | `UseOfPartiallyMovedValue` | — |
 | `MLX-E6006` | `InvalidAutomaticDeinitializer` | `tests/217_autodrop_signature_error.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-W6002` | `OwnershipRuleNotYetAnError` | a warning: the program is built. `tests/threads/warning_channel.mlx`, `tests/threads/e6002_*.mlx`, `tests/threads/e6001_*.mlx` — see [Ownership](06-ownership.md), "The rules the compiler holds a program to", and [the reference](../reference/diagnostics-selfhost.md) |
 
 ## Pointer, memory, safety, atomics (`MLX-E7xxx`)
 
