@@ -1456,11 +1456,22 @@ the tree is changed.
 - tests/run_ownership.sh (39 checks), 19 fixtures in tests/threads,
   tools/ensure_compiler.sh's probe `warns_of_ownership`,
   tools/check_build.sh's dry-run lines.
+- Reviewed independently (step 14's "Review"): a `@move` of a binding
+  first met in a loop read twice was refused (MLX-E6001) although the
+  base compiler accepts it; a use after a loop, and after a `defer`,
+  that moved the binding was only warned of (MLX-E6001 before, and
+  again now); a function merely named `deinit` passed for a type's own;
+  a field dropped in each arm of a `deinit` was warned of; an explicit
+  `deinit` at two places of a loop changed the program; the walk's
+  limit was silent. Each is corrected with a fixture
+  (tests/run_ownership.sh: 49 checks, 26 fixtures); the counts for G1
+  are unchanged.
 
 Open: the body of a generic function is not read; arrays, optionals
 and error unions of non-copyable types are copyable to the type store
 (a whole value of one passed twice is not spoken of) and are not
-dropped automatically; a function's walk tracks 96 bindings; a
+dropped automatically; a function's walk tracks 96 bindings (and says
+so beyond them, MLX-W6002 `limit`); a
 module's variable keeps the order of the text; (S), (P) and
 tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
 check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
