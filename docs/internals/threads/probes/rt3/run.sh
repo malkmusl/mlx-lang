@@ -1,5 +1,5 @@
 #!/bin/bash
-# usage: run.sh : builds park.mlx as written and with one rule off each (or
+# usage: run.sh [VARIANT...] : builds park.mlx as written and with one rule off each (or
 # two, where named), runs every variant three times, each run bounded to 300 s.
 # The variants' sources are written here; the programs and their output go
 # to $OUT (default: here).
@@ -7,8 +7,11 @@ here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 out="${OUT:-$here}"
 mkdir -p "$out"
+# (run.sh NAME... runs only those variants.)
+only=" $* "
 variant() {
     name="$1"; shift
+    if [ "$only" != "  " ] && [[ "$only" != *" $name "* ]]; then return; fi
     args=()
     for rule in "$@"; do args+=(-e "s/^const $rule: bool = true/const $rule: bool = false/"); done
     if [ ${#args[@]} -eq 0 ]; then cp park.mlx "park_$name.mlx"; else sed "${args[@]}" park.mlx > "park_$name.mlx"; fi
