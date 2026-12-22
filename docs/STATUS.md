@@ -1408,14 +1408,14 @@ second old) and
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
 
-## Smart Threads, phase B: step 14, L0, parts 1 and 2 (branch wt-threads-lang)
+## Smart Threads, phase B: step 14, L0, parts 1 to 3 (branch wt-threads-lang)
 
 The warning channel and the ownership rules as warnings
 (docs/internals/threads/SMART-THREADS.md 4.3, step 14, "As built";
 spec/00-language/ownership.xml: the copy rule, the drop rule, a move
 state per path; spec/02-compiler/diagnostics.xml's <WarningChannel>).
-Part 3, the migration of the sources, waits at gate G1: no source of
-the tree is changed.
+Part 3, the migration of the sources, is done after the owner's go at
+gate G1 (below).
 
 - A warning does not refuse a program: it is rendered as an error is
   (`--quiet`: its first line), counted in one line after the last
@@ -1466,6 +1466,20 @@ the tree is changed.
   limit was silent. Each is corrected with a fixture
   (tests/run_ownership.sh: 49 checks, 26 fixtures); the counts for G1
   are unchanged.
+- **Part 3, the migration** (decision 5.9 as recommended: std first,
+  then program by program; a commit a part of the tree):
+  `tools/check_copies.sh` 110 places before, **0 after** (351
+  programs); with the numbered tests 132 before, 1 after (tests/387's
+  `var clone = cloned.?`: no form takes an optional's payload by move
+  yet; left for the owner). The 85 `defer x.deinit()` (64 in programs,
+  21 in tests 411, 412, 525) went: the binding's own drop runs there,
+  once. The 46 `deinit` calls on a field of a struct in heap memory, on
+  a value behind a pointer or on a module's variable became
+  `clearAndFree()` (the port's Saved and Parts got one of their own,
+  which their `deinit` calls). Nothing a program does changed but the
+  second, empty `clearAndFree`. Built: nebula, nebula-icon, control,
+  comet, libvoyager.so, libmlxwebport.so (host and brixOS; the WebKit
+  link not run); nebula's 63 tests; tests 411, 412, 525, 546.
 
 Open: the body of a generic function is not read; arrays, optionals
 and error unions of non-copyable types are copyable to the type store
