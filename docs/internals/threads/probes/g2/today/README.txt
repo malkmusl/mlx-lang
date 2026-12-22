@@ -41,3 +41,24 @@ generic_double_move.mlx   exits 2   finding G4: a second `@move` of a by-value
                                     and the value is dropped twice.
 generic_double_move_plain refused   the same in a function that is not generic:
                                     MLX-E6001 "value moved here" (build fails, rc 7).
+
+Added by the follow-up (G4 as a defect of the compiler as merged; the
+same script with G2_SCRATCH set to the follow-up's scratch directory;
+each run well under a second; -O0 and -O2 alike; the same results with
+the step 14 compiler as built in worktree threads-lang, 2ef2dc259):
+
+generic_double_move.mlx           exits 2   (rerun) a second @move of a by-value parameter
+                                            in a generic function: one value dropped twice.
+generic_use_after_move.mlx        exits 99  a generic function reads its parameter after
+                                            moving it into a callee that dropped it: 99 is
+                                            what the deinit wrote (a read of a dropped value);
+                                            the generic body's own end drops it again.
+generic_use_after_move_plain.mlx  refused   the same, not generic: MLX-E6001 (rc 7).
+generic_method_double_move.mlx    exits 2   a method with a `comptime T` parameter on a type
+                                            that is not generic: the same double drop.
+generic_type_method_double_move   refused   a method of a generic type, Holder(T): analyzed
+                                            per instance today, MLX-E6001 (rc 7).
+generic_copy_owner.mlx            exits 3   a generic function called with an owner type
+                                            copies its parameter twice (`const a = x`): three
+                                            drops of one value.
+generic_copy_owner_plain.mlx      refused   the same, not generic: MLX-E6002 (rc 7).
