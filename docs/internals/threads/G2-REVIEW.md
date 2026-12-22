@@ -623,7 +623,7 @@ whole language.
 3. The adversarial pass on `sema/borrows.mlx` **as code**, once step 17
    has landed: run this directory's probes that need no block literal
    (`01` to `07`, `11` to `16`, `20`, `49`, `50`, `56`, `57`, `59` to
-   `64`, `84`, and of the check's `89` to `97`, `103`, `114`) against it
+   `64`, `84`, and of the check's `89` to `97`, `103`, `114`, and of the check of the follow-up `122` to `125`, `128`) against it
    as fixtures, and the rest when step 20 brings
    block literals. Each NOT REFUSED verdict above is a fixture that must
    turn into a refusal.
@@ -730,7 +730,7 @@ differs:
   With its second rule ("a mutable use ... stands for a mutable use of
   every ancestor") it closes F3; its third rule still says "two borrows
   of one owner" without "compares ancestors", which the proposed
-  sentence makes explicit (and G2 widens to a full expression).
+  sentence makes explicit (and G2 widens to the operands of one expression, as the check of the follow-up words it).
 - Its fixture `e6008_block_same_call.mlx` says in its header "its use
   of a captured class-qualified binding" and has the owner shape only;
   the `p` and `q` shapes are `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.
