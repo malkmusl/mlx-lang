@@ -800,8 +800,11 @@ reference to a part of a hidden variable: an aggregate's data member,
 its elements without braces of its own (brace elision, SIMDe's vector
 unions; `tests/cpp/bindings.cpp`). The forms WTF's headers use
 (`tests/cpp/wtfforms.cpp`): `class X final`, `class [[nodiscard]] X`,
-`consteval` (compiled as constexpr) and `if consteval` (the run-time
-branch), `constinit`, a constructor delegating to a defaulted one,
+`consteval` (a call with an integer or floating result is that
+constant; one returning an object is run by the program) and `if
+consteval` (its first branch is the constant evaluator's, its second
+the program's, as `std::is_constant_evaluated()` is true to the one and
+false to the other; `tests/cpp/constantevaluated.cpp`), `constinit`, a constructor delegating to a defaulted one,
 `X<U>::template f<T>()` and `x.template f<T>()`, friend classes named
 with a qualifier or a template header, a parameter pack used in a
 lambda (each element captured as a member of its own), constrained
