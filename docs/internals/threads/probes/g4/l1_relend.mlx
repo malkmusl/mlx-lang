@@ -1,0 +1,672 @@
+// Gate G4, the follow-up of the review of the lock order (G4-MODELS.md,
+// L1, and the chains of the "not modelled" list): priority inheritance's
+// re-place (`relend`) called by a winner that holds the lender's bucket,
+// against `memory_move` taking two buckets by address.
+//
+// Step 18's `dequeue` calls `unlend`, which calls `relend`: a winner that
+// takes a lender out of its bucket re-places the holder in the holder's
+// bucket while it holds the lender's. With part (2)'s finding 2 the
+// re-place takes the holder's bucket's lock; the lender's bucket is held
+// then, and a move holds the two by address:
+//
+//   threads: X (rank 3) waits with the flag `owner` on the word a, in the
+//     bucket A, and lends to H1; H1 (rank 1) waits on h1 in B1 (a plain
+//     wait; with CHAIN 2 an owner wait that lends to H2, which waits on h2
+//     in B2); J (rank 2) waits on j in the last holder's bucket. A bucket
+//     is a list in the order a wake takes its threads (the rank served,
+//     then the start of the wait). At the start the holders are served by
+//     X's rank 3, ahead of J.
+//   actor 0, the winner, under the big lock: a wake of a (X has the
+//     bucket's lock, X decided, out of A, and lends no more), then the
+//     re-place of each holder along the chain, each under its bucket's
+//     lock: the bucket read from the record, its lock, the holder looked
+//     for there again (gone: the record again), its `lent` found anew and
+//     written, out and in at its new place; one bucket at a time. Where it
+//     lets A go is the run's rule: LET_GO, before the first re-place (the
+//     review's fix); BY_ADDRESS, before a re-place in a bucket of a lower
+//     address only; HELD, at the end (step 18's shape).
+//   actor 1, M, `memory_move` without the big lock: both buckets' locks by
+//     address, one when one; a bucket that holds an owner wait sends it the
+//     old way (both let go, the big lock, both again); the first thread
+//     waiting on the source word moved to the destination word, in its
+//     place there.
+//   actor 2, K, in some runs: `memory_wake` of the holder's word, without
+//     the big lock: its bucket's lock, the holder taken out.
+//
+// What must hold: no deadlock; where nothing can move, every thread in a
+// bucket is in the one its record names, once, each list in the order of
+// the ranks as they are then, and every holder's `lent` is its lenders'
+// best (the holder served by too high a rank meanwhile is allowed).
+// Bound: one wake of a lender, one move, one other wake; chains of one and
+// two holders (the second holder's bucket reached through the first);
+// every interleaving; sequentially consistent.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 40
+const ACTORS: usize = 3
+
+// threads
+const X: usize = 0
+const H1: usize = 1
+const H2: usize = 2
+const J: usize = 3
+// buckets
+const BA: usize = 0
+const BB1: usize = 1
+const BB2: usize = 2
+// words
+const WA: usize = 1
+const WH1: usize = 2
+const WH2: usize = 3
+const WJ: usize = 4
+const WA2: usize = 5
+
+const LISTS: usize = 0     // 3 buckets x 4 entries (thread + 1)
+const BKT: usize = 12      // 4 threads: bucket + 1, 0 none
+const WD: usize = 16       // 4 threads: the word waited on
+const LENT: usize = 20     // 4 threads
+const LX: usize = 24       // X lends to H1
+const LH1: usize = 25      // H1 lends to H2
+const LOCKS: usize = 26    // 3 buckets: 0 free, else actor + 1
+const BIG: usize = 29
+const WPC: usize = 30
+const MPC: usize = 31
+const KPC: usize = 32
+const WAT: usize = 33      // the holder being re-placed
+const WB: usize = 34       // its bucket as read
+const AHELD: usize = 35    // the winner holds A
+const MG: usize = 36       // the move went the old way
+
+const DONE: usize = 100
+
+const LET_GO: usize = 0
+const BY_ADDRESS: usize = 1
+const HELD: usize = 2
+
+const BROKEN: usize = 2
+const DEADLOCK: usize = 3
+const DISORDER: usize = 4
+const WRONG_LENT: usize = 5
+
+var chain: usize = 1
+var rule: usize = LET_GO
+var address: [3]usize = undefined
+var moveFrom: usize = WJ
+var moveTo: usize = WA2
+var withWake = false
+var lookAgain = true
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == BROKEN { return "a bucket's list broken" }
+    if code == DEADLOCK { return "a deadlock" }
+    if code == DISORDER { return "a list out of the order of the ranks" }
+    if code == WRONG_LENT { return "a holder's lent not its lenders' best" }
+    return "the table full"
+}
+
+fn base(t: usize) -> usize {
+    if t == X { return 3 }
+    if t == J { return 2 }
+    return 1
+}
+
+fn served(s: *[W]usize, t: usize) -> usize {
+    const l = s.*[LENT + t]
+    const b = base(t)
+    return if l > b { l } else { b }
+}
+
+fn ownerWait(t: usize) -> bool { return t == X || (t == H1 && chain == 2) }
+
+fn holderWord() -> usize { return if chain == 2 { WH2 } else { WH1 } }
+
+fn bucketOf(word: usize) -> usize {
+    if word == WA || word == WA2 { return BA }
+    if word == WH1 { return BB1 }
+    if word == WH2 { return BB2 }
+    return if chain == 2 { BB2 } else { BB1 }
+}
+
+fn at(b: usize, k: usize) -> usize { return LISTS + b * 4 + k }
+
+fn find(s: *[W]usize, b: usize, t: usize) -> usize {
+    var k: usize = 0
+    while k < 4 {
+        if s.*[at(b, k)] == t + 1 { return k }
+        k += 1
+    }
+    return 4
+}
+
+fn unplace(s: *[W]usize, b: usize, t: usize) -> usize {
+    var k = find(s, b, t)
+    if k == 4 { return BROKEN }
+    while k < 3 {
+        s.*[at(b, k)] = s.*[at(b, k + 1)]
+        k += 1
+    }
+    s.*[at(b, 3)] = 0
+    s.*[BKT + t] = 0
+    return MOVED
+}
+
+// Before `u` in a list: served by a higher rank, or by the same and waiting
+// longer (the threads' numbers are the order their waits began).
+fn before(s: *[W]usize, u: usize, t: usize) -> bool {
+    const a = served(s, u)
+    const c = served(s, t)
+    return a > c || (a == c && u < t)
+}
+
+fn place(s: *[W]usize, b: usize, t: usize) -> usize {
+    var k: usize = 0
+    while k < 4 && s.*[at(b, k)] != 0 && before(s, s.*[at(b, k)] - 1, t) { k += 1 }
+    if s.*[at(b, 3)] != 0 { return BROKEN }
+    var m: usize = 3
+    while m > k {
+        s.*[at(b, m)] = s.*[at(b, m - 1)]
+        m -= 1
+    }
+    s.*[at(b, k)] = t + 1
+    s.*[BKT + t] = b + 1
+    return MOVED
+}
+
+fn hasOwner(s: *[W]usize, b: usize) -> bool {
+    var k: usize = 0
+    while k < 4 {
+        const e = s.*[at(b, k)]
+        if e != 0 && ownerWait(e - 1) { return true }
+        k += 1
+    }
+    return false
+}
+
+// What the holder `t` is lent: its lenders' best.
+fn lenders(s: *[W]usize, t: usize) -> usize {
+    if t == H1 { return if s.*[LX] != 0 { served(s, X) } else { @intCast(usize, 0) } }
+    if t == H2 { return if s.*[LH1] != 0 { served(s, H1) } else { @intCast(usize, 0) } }
+    return 0
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[WD + X] = WA
+    s.*[WD + H1] = WH1
+    s.*[WD + H2] = WH2
+    s.*[WD + J] = WJ
+    s.*[LX] = 1
+    s.*[LENT + H1] = 3
+    if chain == 2 {
+        s.*[LH1] = 1
+        s.*[LENT + H2] = 3
+    }
+    _ = place(s, BA, X)
+    _ = place(s, BB1, H1)
+    if chain == 2 { _ = place(s, BB2, H2) }
+    _ = place(s, bucketOf(WJ), J)
+}
+
+fn lock(s: *[W]usize, b: usize, actor: usize) -> bool {
+    if s.*[LOCKS + b] != 0 { return false }
+    s.*[LOCKS + b] = actor + 1
+    return true
+}
+
+fn winner(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[WPC]
+    if pc == 0 {
+        if s.*[BIG] != 0 { return STAY }
+        s.*[BIG] = 1
+        s.*[WPC] = 1
+    } else if pc == 1 {
+        if !lock(s, BA, 0) { return STAY }
+        s.*[AHELD] = 1
+        s.*[WPC] = 2
+    } else if pc == 2 {
+        // (X decided, out of A, and it lends no more: `dequeue`,
+        // `unlend`'s unlink.)
+        const r = unplace(s, BA, X)
+        if r != MOVED { return r }
+        s.*[LX] = 0
+        s.*[WAT] = H1
+        s.*[WPC] = if rule == LET_GO { @intCast(usize, 3) } else { @intCast(usize, 4) }
+    } else if pc == 3 {
+        s.*[LOCKS + BA] = 0
+        s.*[AHELD] = 0
+        s.*[WPC] = 4
+    } else if pc == 4 {
+        // (The holder's bucket read from its record.)
+        const t = s.*[WAT]
+        if s.*[BKT + t] == 0 {
+            // (In no bucket: woken meanwhile. Its lent is found anew all
+            // the same, with no bucket to re-place it in.)
+            const old = served(s, t)
+            s.*[LENT + t] = lenders(s, t)
+            if served(s, t) != old && t == H1 && chain == 2 {
+                s.*[WAT] = H2
+            } else {
+                s.*[WPC] = 7
+            }
+            return MOVED
+        }
+        const b = s.*[BKT + t] - 1
+        s.*[WB] = b
+        if rule == BY_ADDRESS && s.*[AHELD] != 0 && b != BA && address[BA] > address[b] {
+            s.*[LOCKS + BA] = 0
+            s.*[AHELD] = 0
+        }
+        s.*[WPC] = 5
+    } else if pc == 5 {
+        const b = s.*[WB]
+        if !(b == BA && s.*[AHELD] != 0) {
+            if !lock(s, b, 0) { return STAY }
+        }
+        s.*[WPC] = 6
+    } else if pc == 6 {
+        const t = s.*[WAT]
+        const b = s.*[WB]
+        const mine = !(b == BA && s.*[AHELD] != 0)
+        if find(s, b, t) == 4 {
+            // (Moved meanwhile: the record again. NO_LOOK: it is taken
+            // out of the bucket it read all the same.)
+            if !lookAgain { return unplace(s, b, t) }
+            if mine { s.*[LOCKS + b] = 0 }
+            s.*[WPC] = 4
+            return MOVED
+        }
+        const old = served(s, t)
+        s.*[LENT + t] = lenders(s, t)
+        const changed = served(s, t) != old
+        if changed {
+            var r = unplace(s, b, t)
+            if r != MOVED { return r }
+            r = place(s, b, t)
+            if r != MOVED { return r }
+        }
+        if mine { s.*[LOCKS + b] = 0 }
+        if changed && t == H1 && chain == 2 {
+            s.*[WAT] = H2
+            s.*[WPC] = 4
+        } else {
+            s.*[WPC] = 7
+        }
+    } else if pc == 7 {
+        if s.*[AHELD] != 0 {
+            s.*[LOCKS + BA] = 0
+            s.*[AHELD] = 0
+        }
+        s.*[WPC] = 8
+    } else if pc == 8 {
+        s.*[BIG] = 0
+        s.*[WPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn mover(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[MPC]
+    const p = bucketOf(moveFrom)
+    const q = bucketOf(moveTo)
+    const lo = if address[p] <= address[q] { p } else { q }
+    const hi = if address[p] <= address[q] { q } else { p }
+    if pc == 0 || pc == 4 {
+        if !lock(s, lo, 1) { return STAY }
+        s.*[MPC] = pc + 1
+    } else if pc == 1 || pc == 5 {
+        if hi != lo {
+            if !lock(s, hi, 1) { return STAY }
+        }
+        s.*[MPC] = if pc == 1 { @intCast(usize, 2) } else { @intCast(usize, 6) }
+    } else if pc == 2 {
+        if hasOwner(s, lo) || hasOwner(s, hi) {
+            // (The old way: both let go, then the big lock.)
+            s.*[LOCKS + lo] = 0
+            s.*[LOCKS + hi] = 0
+            s.*[MPC] = 3
+        } else {
+            s.*[MPC] = 6
+        }
+    } else if pc == 3 {
+        if s.*[BIG] != 0 { return STAY }
+        s.*[BIG] = 2
+        s.*[MG] = 1
+        s.*[MPC] = 4
+    } else if pc == 6 {
+        // (The first thread that waits on the source word, moved.)
+        var k: usize = 0
+        while k < 4 {
+            const e = s.*[at(p, k)]
+            if e != 0 && s.*[WD + e - 1] == moveFrom {
+                const t = e - 1
+                var r = unplace(s, p, t)
+                if r != MOVED { return r }
+                s.*[WD + t] = moveTo
+                r = place(s, q, t)
+                if r != MOVED { return r }
+                break
+            }
+            k += 1
+        }
+        s.*[MPC] = 7
+    } else if pc == 7 {
+        s.*[LOCKS + lo] = 0
+        s.*[LOCKS + hi] = 0
+        if s.*[MG] != 0 { s.*[BIG] = 0 }
+        s.*[MPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn wake(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[KPC]
+    const word = holderWord()
+    const b = bucketOf(word)
+    if pc == 0 {
+        if !lock(s, b, 2) { return STAY }
+        s.*[KPC] = 1
+    } else if pc == 1 {
+        var k: usize = 0
+        while k < 4 {
+            const e = s.*[at(b, k)]
+            if e != 0 && s.*[WD + e - 1] == word {
+                const r = unplace(s, b, e - 1)
+                if r != MOVED { return r }
+                break
+            }
+            k += 1
+        }
+        s.*[LOCKS + b] = 0
+        s.*[KPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return winner(s, alt) }
+    if actor == 1 { return mover(s, alt) }
+    if !withWake { return STAY }
+    return wake(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[WPC] != DONE || s.*[MPC] != DONE { return DEADLOCK }
+    if withWake && s.*[KPC] != DONE { return DEADLOCK }
+    var t: usize = 0
+    while t < 4 {
+        const r = s.*[BKT + t]
+        var b: usize = 0
+        while b < 3 {
+            const k = find(s, b, t)
+            if (r == b + 1) != (k != 4) { return BROKEN }
+            if k != 4 && bucketOf(s.*[WD + t]) != b { return BROKEN }
+            b += 1
+        }
+        t += 1
+    }
+    var b: usize = 0
+    while b < 3 {
+        var k: usize = 0
+        while k < 3 {
+            const u = s.*[at(b, k)]
+            const v = s.*[at(b, k + 1)]
+            if u != 0 && v != 0 && !before(s, u - 1, v - 1) { return DISORDER }
+            if u == 0 && v != 0 { return BROKEN }
+            k += 1
+        }
+        b += 1
+    }
+    if s.*[LENT + H1] != lenders(s, H1) || s.*[LENT + H2] != lenders(s, H2) { return WRONG_LENT }
+    return 0
+}
+
+fn configure(c: usize, r: usize, a: usize, b1: usize, b2: usize, from: usize, k: bool) -> void {
+    chain = c
+    rule = r
+    address[BA] = a
+    address[BB1] = b1
+    address[BB2] = b2
+    moveFrom = from
+    moveTo = WA2
+    withWake = k
+    lookAgain = true
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure(1, LET_GO, 3, 1, 2, WJ, false)
+    if !run("chain 1, B1 below A, LET_GO", 0) { good = false }
+    configure(1, BY_ADDRESS, 3, 1, 2, WJ, false)
+    if !run("chain 1, B1 below A, BY_ADDRESS", 0) { good = false }
+    configure(1, HELD, 3, 1, 2, WJ, false)
+    if !run("chain 1, B1 below A, HELD (step 18's shape)", DEADLOCK) { good = false }
+    configure(1, HELD, 1, 3, 2, WJ, false)
+    if !run("chain 1, B1 above A, HELD", 0) { good = false }
+    configure(1, LET_GO, 3, 1, 2, WH1, true)
+    if !run("chain 1, LET_GO, the move takes the holder to A, a wake of its word", 0) { good = false }
+    configure(1, BY_ADDRESS, 3, 1, 2, WH1, true)
+    if !run("chain 1, BY_ADDRESS, the move takes the holder to A, a wake of its word", 0) { good = false }
+    configure(1, LET_GO, 3, 1, 2, WH1, false)
+    lookAgain = false
+    if !run("NO_LOOK: chain 1, LET_GO, the holder not looked for again, the move takes it to A", BROKEN) { good = false }
+    configure(2, LET_GO, 3, 2, 1, WJ, false)
+    if !run("chain 2, B2 below B1 below A, LET_GO", 0) { good = false }
+    configure(2, BY_ADDRESS, 3, 2, 1, WJ, false)
+    if !run("chain 2, B2 below B1 below A, BY_ADDRESS", 0) { good = false }
+    configure(2, HELD, 3, 2, 1, WJ, false)
+    if !run("chain 2, B2 below B1 below A, HELD", DEADLOCK) { good = false }
+    configure(2, LET_GO, 3, 2, 1, WH2, true)
+    if !run("chain 2, LET_GO, the move takes the last holder to A, a wake of its word", 0) { good = false }
+    configure(2, HELD, 1, 2, 3, WJ, true)
+    if !run("chain 2, A below B1 below B2, HELD", 0) { good = false }
+    if good {
+        say("L1: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("L1: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}

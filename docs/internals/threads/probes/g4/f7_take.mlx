@@ -1,0 +1,459 @@
+// Gate G4, the follow-up of part (1) (G4-MODELS.md, "The follow-up"):
+// F7, a thread made ready taken from the ready queue by another processor
+// before its old processor saved its registers and left it.
+//
+// Part (1)'s model gives the waiting processor no step after the one under
+// the queue's lock that marks its thread asleep (finding 7: every write to
+// the record comes first), and catches the other order (`switch_late`).
+// Step 27's text names a second way out, the one F7 first proposed: the
+// old processor keeps steps after the mark, and a taker does not take the
+// thread while that processor is still on it (`on`). This model has both,
+// and the old processor's steps after the mark in each order:
+//
+//   actor 0, A, the waiting processor (memory_wait on the fast path): the
+//     bucket's hold (the word compared: another value, it answers at once
+//     and runs on; else armed and in the bucket), then its steps in the
+//     order the run gives, out of: SAVE (the registers into the record),
+//     INCALL (`inCall`, the restart's rip and rax), CHARGE (the charge of
+//     its turn), OFF (`on` cleared, a plain store), MARK (under the queue's
+//     lock: `readied`? it runs on; else asleep), MARK_ON (MARK, and `on`
+//     cleared in the same hold when it sleeps), OFFQ (`on` cleared under
+//     the queue's lock), TAKE (under the queue's lock, its next thread:
+//     the queued one whose `on` is clear, this one itself when it is so).
+//   actor 1, K, a wake: the word stored, then under the bucket's lock the
+//     decision (compare-exchange) and the thread out of the bucket, then
+//     under the queue's lock: asleep, queued; still on its processor,
+//     `readied`.
+//   actor 2, B, another processor: under the queue's lock it takes the
+//     queued thread (with TAKER_WAITS only while no processor is `on` it),
+//     then loads its registers from the record and runs it.
+//
+// What must hold: no processor runs the thread from registers not saved
+// (NOT_SAVED); its old processor writes nothing into its record once
+// another runs it (WRITE_UNDER); where nothing can move, the thread is not
+// asleep with its wait decided, not left in the queue, no `readied` left.
+//
+// Runs: the two ways out as proposed (no fault each), and: step 18's order
+// (SAVE, MARK, INCALL, CHARGE, OFF: `Scheduler.suspend` saves the
+// registers, marks the thread blocked, writes `inCall`; `switchFrom`
+// charges and `leaveEnded` clears `on`) with a taker that does not wait;
+// the registers saved after the mark (F7 as the switch of the fast path
+// would do it); the taker that waits, with `on` cleared before the last
+// writes; and the second way's order with a taker that does not wait.
+// Bound: one wait, one wake, one other processor; every interleaving;
+// sequentially consistent.
+//
+// Exits 13 when every run found what it must, 2 otherwise.
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const W: usize = 14
+const ACTORS: usize = 3
+
+const APC: usize = 0
+const KPC: usize = 1
+const BPC: usize = 2
+const OUT: usize = 3      // 0 idle, 1 armed (none), 2 decided
+const INB: usize = 4      // in the bucket
+const ST: usize = 5       // the thread, below
+const RD: usize = 6       // `readied`
+const SAVED: usize = 7
+const INCALL: usize = 8
+const CHARGED: usize = 9
+const ONA: usize = 10     // A's `on`
+const WORD: usize = 11
+
+// ST: where the thread is.
+const ON_WAY: usize = 0   // on A, on its way into the wait
+const ASLEEP: usize = 1
+const QUEUED: usize = 2
+const ON_B: usize = 3     // B took it and runs it
+const RUNS_ON: usize = 4  // A runs it on (readied, or the word differed)
+const ON_A: usize = 5     // A took it again from the queue (TAKE)
+
+const DONE: usize = 100
+
+// A's steps.
+const SAVE: usize = 1
+const INCALL_W: usize = 2
+const CHARGE: usize = 3
+const OFF: usize = 4
+const MARK: usize = 5
+const MARK_ON: usize = 6
+const OFFQ: usize = 7
+const TAKE: usize = 8
+
+const NOT_SAVED: usize = 2
+const WRITE_UNDER: usize = 3
+const LOST: usize = 4
+const LEFT_QUEUED: usize = 5
+const MARK_LEFT: usize = 6
+const DEADLOCK: usize = 7
+
+var order: [8]usize = undefined
+var orderLength: usize = 0
+var takerWaits = false
+
+fn verdict(code: usize) -> []const u8 {
+    if code == 0 { return "nothing" }
+    if code == NOT_SAVED { return "a processor runs the thread from registers not saved" }
+    if code == WRITE_UNDER { return "the old processor writes the record while another runs the thread" }
+    if code == LOST { return "asleep for ever with its wait decided" }
+    if code == LEFT_QUEUED { return "left in the queue, nobody takes it" }
+    if code == MARK_LEFT { return "readied left behind" }
+    if code == DEADLOCK { return "a deadlock" }
+    return "the table full"
+}
+
+fn start(s: *[W]usize) -> void {
+    var k: usize = 0
+    while k < W {
+        s.*[k] = 0
+        k += 1
+    }
+    s.*[ONA] = 1
+}
+
+fn write(s: *[W]usize, field: usize) -> usize {
+    // (The registers saved after another processor took the thread, and
+    // before it loaded them: it loads what is not saved yet.)
+    if s.*[ST] == ON_B && field == SAVED && s.*[BPC] == 1 { return NOT_SAVED }
+    if s.*[ST] == ON_B { return WRITE_UNDER }
+    s.*[field] = 1
+    return MOVED
+}
+
+fn waiter(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[APC]
+    if pc == DONE { return STAY }
+    if pc == 0 {
+        // (The bucket's hold: K's decision needs the same lock.)
+        if s.*[WORD] != 0 {
+            s.*[ST] = RUNS_ON
+            s.*[APC] = DONE
+            return MOVED
+        }
+        s.*[OUT] = 1
+        s.*[INB] = 1
+        s.*[APC] = 1
+        return MOVED
+    }
+    if pc > orderLength {
+        s.*[APC] = DONE
+        return MOVED
+    }
+    const op = order[pc - 1]
+    var next = pc + 1
+    if op == SAVE {
+        const r = write(s, SAVED)
+        if r != MOVED { return r }
+    } else if op == INCALL_W {
+        const r = write(s, INCALL)
+        if r != MOVED { return r }
+    } else if op == CHARGE {
+        const r = write(s, CHARGED)
+        if r != MOVED { return r }
+    } else if op == OFF {
+        s.*[ONA] = 0
+    } else if op == MARK || op == MARK_ON {
+        if s.*[RD] != 0 {
+            // (Made ready on its way: it runs on, the call restarted.)
+            s.*[RD] = 0
+            s.*[ST] = RUNS_ON
+            next = DONE
+        } else {
+            s.*[ST] = ASLEEP
+            if op == MARK_ON { s.*[ONA] = 0 }
+        }
+    } else if op == OFFQ {
+        s.*[ONA] = 0
+    } else if op == TAKE {
+        if s.*[ST] == QUEUED {
+            if s.*[SAVED] == 0 { return NOT_SAVED }
+            s.*[ST] = ON_A
+        }
+        next = DONE
+    }
+    s.*[APC] = next
+    return MOVED
+}
+
+fn wake(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[KPC]
+    if pc == 0 {
+        s.*[WORD] = 1
+        s.*[KPC] = 1
+    } else if pc == 1 {
+        if s.*[INB] != 0 && s.*[OUT] == 1 {
+            s.*[OUT] = 2
+            s.*[INB] = 0
+            s.*[KPC] = 2
+        } else {
+            s.*[KPC] = DONE
+        }
+    } else if pc == 2 {
+        if s.*[ST] == ASLEEP {
+            s.*[ST] = QUEUED
+        } else if s.*[ST] == ON_WAY {
+            s.*[RD] = 1
+        }
+        s.*[KPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn taker(s: *[W]usize, alt: usize) -> usize {
+    if alt != 0 { return STAY }
+    const pc = s.*[BPC]
+    if pc == 0 {
+        if s.*[ST] != QUEUED { return STAY }
+        if takerWaits && s.*[ONA] != 0 { return STAY }
+        s.*[ST] = ON_B
+        s.*[BPC] = 1
+    } else if pc == 1 {
+        if s.*[SAVED] == 0 { return NOT_SAVED }
+        s.*[BPC] = DONE
+    } else {
+        return STAY
+    }
+    return MOVED
+}
+
+fn step(s: *[W]usize, actor: usize, alt: usize) -> usize {
+    if actor == 0 { return waiter(s, alt) }
+    if actor == 1 { return wake(s, alt) }
+    return taker(s, alt)
+}
+
+fn ended(s: *[W]usize) -> usize {
+    if s.*[RD] != 0 { return MARK_LEFT }
+    if s.*[ST] == ASLEEP && s.*[OUT] == 2 { return LOST }
+    if s.*[ST] == QUEUED { return LEFT_QUEUED }
+    if s.*[APC] != DONE || s.*[KPC] != DONE { return DEADLOCK }
+    return 0
+}
+
+fn configure(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, waits: bool) -> void {
+    order[0] = a
+    order[1] = b
+    order[2] = c
+    order[3] = d
+    order[4] = e
+    order[5] = f
+    orderLength = 0
+    while orderLength < 6 && order[orderLength] != 0 { orderLength += 1 }
+    takerWaits = waits
+}
+
+pub fn main() -> u8 {
+    var good = true
+    configure(SAVE, INCALL_W, CHARGE, MARK_ON, 0, 0, false)
+    if !run("(a) every write and `on` before or in the mark", 0) { good = false }
+    configure(SAVE, MARK, INCALL_W, CHARGE, OFFQ, TAKE, true)
+    if !run("(b) the taker waits for `on`, cleared last under the queue's lock", 0) { good = false }
+    configure(SAVE, MARK, INCALL_W, CHARGE, OFF, 0, false)
+    if !run("switch_late: step 18's order, the taker does not wait", WRITE_UNDER) { good = false }
+    configure(MARK_ON, SAVE, 0, 0, 0, 0, false)
+    if !run("save_late: the registers saved after the mark (F7)", NOT_SAVED) { good = false }
+    configure(SAVE, MARK, OFFQ, INCALL_W, CHARGE, TAKE, true)
+    if !run("on_early: (b), `on` cleared before the last writes", WRITE_UNDER) { good = false }
+    configure(SAVE, MARK, INCALL_W, CHARGE, OFFQ, TAKE, false)
+    if !run("no_wait: (b)'s order, the taker does not wait", WRITE_UNDER) { good = false }
+    if good {
+        say("F7: every run as expected\n")
+        _ = linux.syscall1(231, 13)
+        return 13
+    }
+    say("F7: a run NOT as expected\n")
+    _ = linux.syscall1(231, 2)
+    return 2
+}
+
+// ---- The explorer (the same in each model of this directory) ----------
+//
+// Every state the model can reach from its start is visited once, depth
+// first: at each state every actor's next step is tried, its main step
+// (alt 0) and its other one (alt 1: an interrupt taken, or a flush asked
+// of it answered in a loop that answers). A step answers STAY (it cannot
+// be made now: a lock taken, an answer not come), MOVED, or a violation's
+// code. A state where no step can be made is an end: `ended` says whether
+// it is a good one (every actor done, nothing left behind) or a deadlock,
+// a lost wake. States are told apart by a 64-bit fingerprint of their
+// words (hash compaction: two states with one fingerprint would count as
+// one; at the sizes below the chance is below 10^-6, and it can only hide
+// a state, never invent a violation). On a violation the steps that led
+// to it are printed, actor.alt each.
+
+const STAY: usize = 0
+const MOVED: usize = 1
+const DEPTH: usize = 400
+const TABLE: usize = 4194304
+
+var stack: [DEPTH][W]usize = undefined
+var tried: [DEPTH]usize = undefined
+var seen: [TABLE]usize = undefined
+var states: usize = 0
+var deepest: usize = 0
+var cut: usize = 0
+var probe: [W]usize = undefined
+
+fn fingerprint(s: *[W]usize) -> usize {
+    var h: usize = 14695981039346656037
+    var k: usize = 0
+    while k < W {
+        h = (h ^ s.*[k]) *% 1099511628211
+        h = h ^ (h >> 29)
+        k += 1
+    }
+    if h == 0 { h = 1 }
+    return h
+}
+
+fn remember(s: *[W]usize) -> bool {
+    const h = fingerprint(s)
+    var at = h & (TABLE - 1)
+    while seen[at] != 0 {
+        if seen[at] == h { return false }
+        at = (at + 1) & (TABLE - 1)
+    }
+    seen[at] = h
+    states += 1
+    return true
+}
+
+// 0 when the state is good; else a violation's code.
+fn examine(d: usize) -> usize {
+    var c: usize = 0
+    while c < ACTORS * 2 {
+        probe = stack[d]
+        const r = step(&probe, c / 2, c % 2)
+        if r != STAY { return 0 }
+        c += 1
+    }
+    return ended(&stack[d])
+}
+
+fn trail(depth: usize, last: usize) -> void {
+    say("\n    steps (actor.alt):")
+    var k: usize = 0
+    while k < depth {
+        sayStep(tried[k] - 1)
+        k += 1
+    }
+    sayStep(last)
+    say("\n")
+}
+
+fn sayStep(c: usize) -> void {
+    var text: [5]u8 = undefined
+    text[0] = 32
+    text[1] = @intCast(u8, 48 + c / 2)
+    text[2] = 46
+    text[3] = @intCast(u8, 48 + c % 2)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text), 4)
+}
+
+// Every state from the start: 0, or the first violation's code.
+fn explore() -> usize {
+    var k: usize = 0
+    while k < TABLE {
+        seen[k] = 0
+        k += 1
+    }
+    states = 0
+    deepest = 0
+    cut = 0
+    start(&stack[0])
+    _ = remember(&stack[0])
+    var r = examine(0)
+    if r != 0 {
+        trail(0, 0)
+        return r
+    }
+    var depth: usize = 0
+    tried[0] = 0
+    while true {
+        if tried[depth] >= ACTORS * 2 {
+            if depth == 0 { break }
+            depth -= 1
+            continue
+        }
+        const c = tried[depth]
+        tried[depth] += 1
+        stack[depth + 1] = stack[depth]
+        r = step(&stack[depth + 1], c / 2, c % 2)
+        if r == STAY { continue }
+        if r != MOVED {
+            trail(depth, c)
+            return r
+        }
+        if !remember(&stack[depth + 1]) { continue }
+        if states > TABLE / 4 * 3 {
+            say("    the table is full\n")
+            return 99
+        }
+        if depth + 2 >= DEPTH {
+            cut += 1
+            continue
+        }
+        depth += 1
+        if depth > deepest { deepest = depth }
+        tried[depth] = 0
+        r = examine(depth)
+        if r != 0 {
+            trail(depth - 1, tried[depth - 1] - 1)
+            return r
+        }
+    }
+    return 0
+}
+
+fn digits(value: usize, into: *[24]u8) -> usize {
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        into.*[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    return k
+}
+
+fn say(text: []const u8) -> void { _ = linux.syscall3(1, 1, @intFromPtr(text.pointer), text.length) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const from = digits(value, &text)
+    _ = linux.syscall3(1, 1, @intFromPtr(&text) + from, 24 - from)
+}
+
+// One run of the model as configured: its name, what it must find (0 for
+// nothing), what it found. Whether the two agree.
+fn run(name: []const u8, expected: usize) -> bool {
+    say(name)
+    say(": ")
+    const found = explore()
+    say("states ")
+    sayNumber(states)
+    say(", depth ")
+    sayNumber(deepest)
+    if cut != 0 {
+        say(", cut at the depth bound ")
+        sayNumber(cut)
+    }
+    say(", found ")
+    say(verdict(found))
+    say(", expected ")
+    say(verdict(expected))
+    if found == expected {
+        say(": as expected\n")
+        return true
+    }
+    say(": NOT AS EXPECTED\n")
+    return false
+}
