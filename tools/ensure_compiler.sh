@@ -7,7 +7,8 @@
 # every machine, so a crash address from one machine finds its place on
 # another). When only the bootstrap-built zig-out/bin/mlx1 is there (or
 # nothing: then zig builds mlx0, which builds it), mlx4 is built from it in two stages
-# (mlx1 builds the compiler, which builds itself). When mlx4 is older than
+# (mlx1 builds the compiler, which builds itself); an mlx1 too old for the
+# sources is built anew the same way first. When mlx4 is older than
 # the compiler's sources and
 # lacks something they added since (each feature below has a probe), it is
 # rebuilt in two stages (mlx4 builds the new compiler, which builds itself;
@@ -1793,39 +1794,65 @@ rebuild_with() {
     return 0
 }
 
-# The bootstrap compiler zig-out/bin/mlx1 (built when missing: zig builds
-# mlx0 from compiler/bootstrap, mlx0 builds the self-hosted compiler; what
-# build.mlx's bootstrap group does too); its path on stdout, or failure.
+# The bootstrap compiler zig-out/bin/mlx1: zig builds mlx0 from
+# compiler/bootstrap, mlx0 builds the self-hosted compiler (what
+# build.mlx's bootstrap group does too). It is built when missing, and
+# with "fresh" also when there is one: that one may be months older than
+# the sources and not know their syntax. mlx0 is built again only when a
+# source of its own is newer (without zig the one there is used as it
+# is). The path on stdout, or failure, which leaves an older mlx1 there.
 bootstrap_seed() {
-    if [[ ! -x zig-out/bin/mlx1 ]]; then
-        if [[ ! -x zig-out/bin/mlx0 ]]; then
-            if ! command -v zig > /dev/null; then
-                echo "ensure_compiler.sh: no bootstrap compiler (zig-out/bin/mlx1) and no zig to build one" >&2
+    if [[ "${1:-}" == fresh || ! -x zig-out/bin/mlx1 ]]; then
+        local sources=missing
+        if [[ -x zig-out/bin/mlx0 ]]; then
+            sources=$(find compiler/bootstrap -name '*.zig' -newer zig-out/bin/mlx0 | to_end head -n 1)
+        fi
+        if [[ -n "$sources" ]]; then
+            if command -v zig > /dev/null; then
+                echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
+                mkdir -p zig-out/bin
+                zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
+            elif [[ ! -x zig-out/bin/mlx0 ]]; then
+                echo "ensure_compiler.sh: no bootstrap compiler that builds these sources (zig-out/bin/mlx1), no zig-out/bin/mlx0 and no zig to build one" >&2
                 return 1
             fi
-            echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
-            mkdir -p zig-out/bin
-            zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
         fi
         echo "building the bootstrap compiler zig-out/bin/mlx1 with mlx0" >&2
         tools/version_module.sh >&2 || return 1
-        zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1 >&2 || return 1
+        if ! zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1.next >&2; then
+            rm -f zig-out/bin/mlx1.next
+            return 1
+        fi
+        mv zig-out/bin/mlx1.next zig-out/bin/mlx1
     fi
     echo zig-out/bin/mlx1
 }
 
-if [[ ! -x $canonical ]]; then
-    seed=$(bootstrap_seed) || exit 1
+# The canonical compiler built from the bootstrap compiler: from the mlx1
+# that is there, and when that one cannot (it is older than what the
+# sources use), from one built anew.
+rebuild_from_bootstrap() {
+    local seed had=no
+    if [[ -x zig-out/bin/mlx1 ]]; then had=yes; fi
+    seed=$(bootstrap_seed) || return 1
     echo "building the canonical compiler $canonical from $seed" >&2
-    rebuild_with "$seed" || exit 1
+    if rebuild_with "$seed"; then return 0; fi
+    if [[ $had == no ]]; then return 1; fi
+    echo "$seed is older than the sources: building it anew" >&2
+    seed=$(bootstrap_seed fresh) || return 1
+    echo "building the canonical compiler $canonical from $seed" >&2
+    rebuild_with "$seed"
+}
+
+if [[ ! -x $canonical ]]; then
+    rebuild_from_bootstrap || exit 1
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
         echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
-            seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }
-            rebuild_with "$seed" || { echo "ensure_compiler.sh: $canonical stays as it is" >&2; exit 1; }
+            rebuild_from_bootstrap || { echo "ensure_compiler.sh: $canonical stays as it is; the bootstrap compiler needs zig (./mlx build bootstrap)" >&2; exit 1; }
         fi
     fi
 fi
