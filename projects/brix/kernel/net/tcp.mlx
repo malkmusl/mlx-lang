@@ -73,6 +73,23 @@ pub fn initialSequence(key: *const [8]usize, local: stack.Ip, localPort: usize, 
     return mask(now / 64 + stack.be32(&out, 0))
 }
 
+// Whether a segment of `length` bytes (SYN and FIN counted) at `seq` lies
+// in what we take, `window` bytes from rcvNxt on (RFC 9293, 3.10.7.4:
+// the acceptability test). With no window only one at rcvNxt is, for
+// the acknowledgement it carries.
+pub fn acceptable(seq: usize, length: usize, rcvNxt: usize, window: usize) -> bool {
+    if window == 0 { return seq == rcvNxt }
+    if mask(seq -% rcvNxt) < window { return true }
+    return length > 0 && mask(seq + length - 1 -% rcvNxt) < window
+}
+
+// Whether a segment at `seq` acknowledging `ack` tells the peer's window
+// anew, after the one at sndWl1 acknowledging sndWl2 that told it last
+// (RFC 9293, 3.10.7.4: an older segment, reordered, does not).
+pub fn windowUpdate(sndWl1: usize, sndWl2: usize, seq: usize, ack: usize) -> bool {
+    return after(seq, sndWl1) || (seq == sndWl1 && afterOrAt(ack, sndWl2))
+}
+
 // The secret of the initial sequence numbers (init).
 var sequenceKey: [8]usize = undefined // (per run)
 
@@ -87,6 +104,10 @@ pub const Connection = struct {
     sndNxt: usize
     rcvNxt: usize
     peerWindow: usize
+    // The sequence number and acknowledgement of the segment that told
+    // peerWindow (windowUpdate).
+    sndWl1: usize
+    sndWl2: usize
     mss: usize
     // The send ring (physical pages): the bytes from sndUna on, `count`
     // of them (unacknowledged first, then unsent).
@@ -394,11 +415,18 @@ pub const Connection = struct {
         }
     }
 
-    // The peer's acknowledgement `ack` (and its window): the bytes it
-    // covers leave the ring.
-    fn acknowledged(self: *Self, ack: usize, peerWindow: usize) -> void {
-        self.*.peerWindow = peerWindow
-        if !after(ack, self.*.sndUna) || after(ack, self.*.sndNxt) { return }
+    // The peer's acknowledgement `ack` in its segment at `seq` (and its
+    // window): the bytes it covers leave the ring. Only an acknowledgement
+    // of what was sent tells the window, and only when the segment is not
+    // older than the one that told it last.
+    fn acknowledged(self: *Self, seq: usize, ack: usize, peerWindow: usize) -> void {
+        if after(self.*.sndUna, ack) || after(ack, self.*.sndNxt) { return }
+        if windowUpdate(self.*.sndWl1, self.*.sndWl2, seq, ack) {
+            self.*.peerWindow = peerWindow
+            self.*.sndWl1 = seq
+            self.*.sndWl2 = ack
+        }
+        if ack == self.*.sndUna { return }
         var covered = mask(ack -% self.*.sndUna)
         var finAcked = false
         if self.*.finSent && ack == self.*.sndNxt {
@@ -444,7 +472,9 @@ pub const Connection = struct {
             if flags & SYN == 0 || flags & ACK == 0 || ack != self.*.sndNxt { return }
             self.*.rcvNxt = mask(seq + 1)
             self.*.mss = mssOf(options, optionsLength)
-            self.acknowledged(ack, peerWindow)
+            self.*.sndWl1 = seq
+            self.*.sndWl2 = self.*.sndUna
+            self.acknowledged(seq, ack, peerWindow)
             self.*.state = State.established
             _ = self.segment(ACK, self.*.sndNxt, 0)
             sockets.Sockets.established(self.*.socket)
@@ -455,7 +485,15 @@ pub const Connection = struct {
             if flags & FIN != 0 { _ = self.segment(ACK, self.*.sndNxt, 0) }
             return
         }
-        self.acknowledged(ack, peerWindow)
+        // A segment outside what we take is answered with what we want
+        // and has no say (anyone can send one for a pair of ports: its
+        // window of 0 stopped the connection).
+        const room = sockets.sockets().at(self.*.socket).room()
+        if !acceptable(seq, length + (if flags & FIN != 0 { 1 } else { 0 }), self.*.rcvNxt, if room > 65535 { 65535 } else { room }) {
+            _ = self.segment(ACK, self.*.sndNxt, 0)
+            return
+        }
+        self.acknowledged(seq, ack, peerWindow)
         if self.*.state == State.closed { return }
         // Data for a socket its program has let go of: nobody reads it, the
         // ring would fill and the socket stay for good. Reset.
@@ -621,6 +659,8 @@ fn make(listener: usize, found: usize) -> usize {
     c.*.rcvNxt = h.*.theirs
     c.*.mss = h.*.mss
     c.*.peerWindow = h.*.window
+    c.*.sndWl1 = mask(h.*.theirs -% 1)
+    c.*.sndWl2 = c.*.sndUna
     c.*.state = State.established
     half.drop(found)
     l.*.pending[l.*.pendingCount] = index
