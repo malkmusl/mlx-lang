@@ -975,6 +975,12 @@ class has implicitly when a base's is virtual, is made (when a vtable
 holding it is used, or it is called: at the end of the unit, a member's
 class complete by then), so `delete` through a base unmakes the whole
 object (`tests/cpp/virtualdtors.cpp`, `tests/cpp/secondarycalls.cpp`).
+A function whose covariant result is not the overridden one's as it is
+(the base returned is not at the start of the derived class, or is a
+virtual one) is in the base's slot by an entry that converts the result,
+the ABI's covariant return thunk (`_ZTch0_h16_...`), and has a slot of
+its own beside it (`tests/cpp/covariantreturns.cpp`); a variadic one is
+refused.
 
 Virtual bases (`cpp.mlx`'s section of that name) are laid out as the
 Itanium ABI says, as g++ lays them out: the primary base (the first
