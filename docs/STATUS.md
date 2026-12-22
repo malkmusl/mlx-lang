@@ -1613,6 +1613,8 @@ brixOS (`tools/check_brix_sync.sh`, ten fixtures) builds and has never
 run, since runs in QEMU were stopped before its turn; the real machine is the
 first place the native side (memory_wait's owner and hand over,
 memory_requeue, regions over a channel, the main thread's record) runs.
+(The kernel's half of the waits runs on the host:
+tools/check_brix_waits.sh.)
 
 - `std.sync`: `Mutex(T, level)` with `LEAF`, `Guard`, `TryGuard`,
   `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,

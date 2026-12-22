@@ -5638,15 +5638,17 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   the compile-time forms of the two traps for step 25 (E7016, E7017); the
   scope's waiter list for sibling waits for S2b (step 24).
 - **Checked**. (Ic), the compiler before the join against the one after
-  it, over the tree before the join: 810 items, 810 the same (50 refused
-  by both). (Is), one compiler, 810 items: the join and the redeclarations against the merged state
-  before them, 792 the same, 18 not: programs that read certificates
+  it (before the last merge of step 17's review, which has its own), over
+  the tree before the join: 810 items, 810 the same, 50 of them refused by
+  both. (Is), one compiler, 810 items: the join and the redeclarations
+  against the merged state before them, 792 the same, 18 not: programs that read certificates
   (std.x509 took the word layer alone: 322 bytes of literals less, the
   tests at `-O0` some 76 KB of code), two tests of std.thread
   (literals), libmlxglib (no typed layer any more) and Observatory (its
   parser reads `blocking(K)`). The two races and the eight locks of
   std.unicode and std.fontconfig on top: 804 the same, the six that hold
-  those modules not. (S) on the host: every operation of single_speed
+  those modules not. The `unsafe fn`s of the raw boundary on top of that:
+  810 the same. (S) on the host: every operation of single_speed
   takes the instructions it took before the step, to the instruction,
   but `turn` and `large-65536`, which no longer count alike from run to
   run, before the step or after it: std.live's check points (fcd2e1d6f,
@@ -5656,7 +5658,10 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   Not run: (S)'s brixOS half and `tools/check_brix_sync.sh` (no QEMU).
   The brixOS files (`pi_os`, `region_os`, `move`, `main_stack`) were read
   against the kernel's `waitWord`, `wakeWord`, `requeueWord`, `send`,
-  `receive` and `memoryRegion`; that is reading, not a run.
+  `receive` and `memoryRegion`; that is reading, not a run. The kernel's
+  half of the first three does run on the host, in step 18's
+  `tools/check_brix_waits.sh` (400 random orders pass on this tree); std's
+  half, the channels and the regions do not.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
