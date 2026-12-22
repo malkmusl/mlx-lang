@@ -1,0 +1,642 @@
+// Gate G3, the follow-up (G3-MODELS.md section 6): the WORK flag of the
+// pool word (RT 2.5) and S4's groups, with every interleaving explored (a
+// depth-first search over the states, each state seen once, kept whole).
+// rt3/park.mlx's blocker's test reads a global count of queued tasks; the
+// design reads WORK, which a push sets, a parking worker clears in step 1
+// of its park (before its second look) and sets again when that look finds
+// a task. A set WORK can be stale (a spare that finds nothing); a clear one
+// must never hide a task from a blocker's test.
+//
+// Scenario A, the WORK flag. One group, target 2, bound 4.
+//   A   a worker that runs T0: T0 pushes X, then Y, onto A's deque (each
+//       push: the entry, WORK set, then 2.3's step b), then waits in the
+//       kernel for the gate (2.5: `blocked` raised, the blocker's test, the
+//       wait, `blocked` lowered); then A looks for work again
+//   P   a worker that is searching: it takes the oldest entry it sees (the
+//       last searcher that takes one while more is queued does step b), or
+//       parks (2.3: on the parked stack and off `active`, out of the
+//       searchers, WORK cleared, the second look, the wait); a parked
+//       worker can retire (its deadline) while it is still on the stack
+//   S1, S2  spares, started by a step b or a blocker's test
+//   X   waits in the kernel for the gate (as T0); Y opens the gate.
+//   So once A and the worker that took X are in their waits, Y must have a
+//   worker: if every one is blocked and Y is queued with nobody coming,
+//   nothing moves again (STUCK).
+//
+// Scenario B, S4's groups (RT 2.5: "each group runs the park protocol with
+// counts of its own", the scope's tasks go to that group's inbox, "which
+// only its workers take"; the pool's bound is all its threads together).
+// Bound 2, each group's target 1.
+//   W   a worker of group 1 that runs Z: Z pushes Y into group 1's inbox
+//       (WORK of group 1, step b with group 1's counts), then waits in the
+//       kernel for the gate (blocked in group 1, its test)
+//   P1  a worker of group 0, parked (idle), which may retire
+//   S1, S2  spares, started for the group whose test or push starts them
+//   Y   opens the gate.
+//
+// Faults: STUCK (no thread can move and a task has not run), and the
+// model's own (a count below zero, an inline run the scenarios do not
+// have). Exits 13 when every state of both scenarios passes, 2 at the
+// first fault with the interleaving, 3 when the room for states is full.
+//
+// The switches (one off at a time in run.sh):
+//   PUSH_SETS      a push sets WORK
+//   CLEAR_FIRST    a parking worker clears WORK in step 1, before its second
+//                  look (off: after that look found nothing)
+//   LOOK_SETS      a second look that finds a task sets WORK again
+//   BLOCKER_TEST   the blocker's test (2.5): WORK set and too few running:
+//                  wake a parked worker or start a spare
+//   RETIRE_OTHER   (scenario B, section 6's G3.9) a start that finds the
+//                  pool's bound used while another group has a parked
+//                  worker retires that one first (pops it from its group's
+//                  stack and wakes it to end), then starts its own; off:
+//                  the design as RT 2.5 wrote it
+const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
+const linux = bootstrap.linux
+
+const PUSH_SETS: bool = true
+const CLEAR_FIRST: bool = true
+const LOOK_SETS: bool = true
+const BLOCKER_TEST: bool = true
+const RETIRE_OTHER: bool = false
+
+const WORKERS: usize = 4
+const THREADS: usize = 8          // 4 workers, then each worker's retirement
+
+// The state, as bytes.
+const N: usize = 48
+const SCEN: usize = 0
+const WORK: usize = 1             // 2 groups
+const SEARCH: usize = 3           // 2 groups: searching
+const ACT: usize = 5              // 2 groups: active
+const BLK: usize = 7              // 2 groups: blocked
+const STACK: usize = 9            // 2 groups: the parked stack, a bit a worker
+const TARGET: usize = 11          // 2 groups
+const STARTED: usize = 13
+const BOUND: usize = 14
+const GATE: usize = 15
+const DQ: usize = 16              // A's deque: bit 1 X, bit 2 Y (X is older)
+const INBOX: usize = 17           // group 1's inbox: bit 2 Y
+const DONE: usize = 18            // the tasks that ended, a bit each
+const WK: usize = 24              // 4 workers, 6 bytes each
+const PC: usize = 0
+const TASK: usize = 1
+const TPC: usize = 2
+const GRP: usize = 3
+const WOKEN: usize = 4
+const TOLD: usize = 5             // woken to retire (RETIRE_OTHER)
+
+// The workers' steps.
+const IDLE: u8 = 0                // not started, or retired
+const LOOK: u8 = 1
+const TOOK: u8 = 2
+const RUN: u8 = 3
+const PARK1: u8 = 4
+const PARK2: u8 = 5
+const PARK3: u8 = 6
+const PARK2B: u8 = 7
+
+// The tasks.
+const T0: u8 = 1
+const X: u8 = 2
+const Y: u8 = 3
+const Z: u8 = 4
+
+var fault: usize = 0
+var states: usize = 0
+var steps: usize = 0
+var ends: usize = 0
+var deepest: usize = 0
+var starts: usize = 0
+var wakes: usize = 0
+var retires: usize = 0
+var toldToRetire: usize = 0
+var staleTests: usize = 0         // a blocker's test that started or woke one with nothing queued
+var clearHides: usize = 0         // a blocker's test that read WORK clear while a task was queued
+
+const TABLE: usize = 1 << 21
+const CAP: usize = 1 << 20
+const KEEP: usize = 48
+var table: [TABLE]u32 = undefined
+var store: [CAP * KEEP]u8 = undefined
+var pathWho: [512]u8 = undefined
+var pathPc: [512]u8 = undefined
+var current: u8 = 0
+
+fn at(k: usize) -> usize { return WK + 6 * k }
+
+fn bit(k: usize) -> u8 { return @intCast(u8, 1) << @intCast(u3, k) }
+
+fn down(s: *[N]u8, i: usize) -> void {
+    if s.*[i] == 0 {
+        if fault == 0 { fault = 9 }
+        return
+    }
+    s.*[i] -= 1
+}
+
+fn queued(s: *[N]u8, g: u8) -> bool {
+    if g == 1 && s.*[INBOX] != 0 { return true }
+    return s.*[DQ] != 0
+}
+
+// Start a worker for group g in a free slot.
+fn start(s: *[N]u8, g: u8) -> bool {
+    var k: usize = 0
+    while k < WORKERS {
+        const w = at(k)
+        if s.*[w + PC] == IDLE && s.*[w + WOKEN] == 0 {
+            s.*[w + PC] = LOOK
+            s.*[w + GRP] = g
+            s.*[w + TASK] = 0
+            s.*[w + TPC] = 0
+            s.*[ACT + @intCast(usize, g)] += 1
+            s.*[SEARCH + @intCast(usize, g)] += 1
+            s.*[STARTED] += 1
+            starts += 1
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+fn popStack(s: *[N]u8, g: u8) -> usize {
+    var k: usize = 0
+    while k < WORKERS {
+        if (s.*[STACK + @intCast(usize, g)] & bit(k)) != 0 {
+            s.*[STACK + @intCast(usize, g)] &= ~bit(k)
+            return k
+        }
+        k += 1
+    }
+    return WORKERS
+}
+
+// 2.3's step b and 2.5's blocker's test, after their first condition: a
+// parked worker of the group woken, else a start below the target when the
+// bound has room.
+fn wakeOrStart(s: *[N]u8, g: u8) -> bool {
+    const gi = @intCast(usize, g)
+    const k = popStack(s, g)
+    if k < WORKERS {
+        s.*[at(k) + WOKEN] = 1
+        s.*[ACT + gi] += 1
+        s.*[SEARCH + gi] += 1
+        wakes += 1
+        return true
+    }
+    if s.*[ACT + gi] - s.*[BLK + gi] >= s.*[TARGET + gi] { return false }
+    if s.*[STARTED] < s.*[BOUND] { return start(s, g) }
+    if RETIRE_OTHER {
+        const h: u8 = 1 - g
+        const j = popStack(s, h)
+        if j < WORKERS {
+            s.*[at(j) + WOKEN] = 1
+            s.*[at(j) + TOLD] = 1
+            down(s, STARTED)
+            toldToRetire += 1
+            return start(s, g)
+        }
+    }
+    return false
+}
+
+fn stepB(s: *[N]u8, g: u8) -> void {
+    if s.*[SEARCH + @intCast(usize, g)] != 0 { return }
+    if wakeOrStart(s, g) { return }
+    const gi = @intCast(usize, g)
+    if s.*[ACT + gi] - s.*[BLK + gi] == 0 && fault == 0 { fault = 10 }
+}
+
+fn blockerTest(s: *[N]u8, g: u8) -> void {
+    if !BLOCKER_TEST { return }
+    if s.*[WORK + @intCast(usize, g)] == 0 {
+        if queued(s, g) { clearHides += 1 }
+        return
+    }
+    if wakeOrStart(s, g) && !queued(s, g) { staleTests += 1 }
+}
+
+// One step of the task a worker runs; true when the task ended.
+fn taskStep(s: *[N]u8, w: usize) -> bool {
+    const task = s.*[w + TASK]
+    const tpc = s.*[w + TPC]
+    const g = s.*[w + GRP]
+    const gi = @intCast(usize, g)
+    if task == Y {
+        if tpc == 0 {
+            s.*[GATE] = 1
+            s.*[w + TPC] = 1
+            return false
+        }
+        return true
+    }
+    // T0 and Z push first; X does not.
+    var p = tpc
+    if task == T0 {
+        if p == 0 {
+            s.*[DQ] |= bit(@intCast(usize, X))
+            if PUSH_SETS { s.*[WORK + gi] = 1 }
+            s.*[w + TPC] = 1
+            return false
+        }
+        if p == 1 {
+            stepB(s, g)
+            s.*[w + TPC] = 2
+            return false
+        }
+        if p == 2 {
+            s.*[DQ] |= bit(@intCast(usize, Y))
+            if PUSH_SETS { s.*[WORK + gi] = 1 }
+            s.*[w + TPC] = 3
+            return false
+        }
+        if p == 3 {
+            stepB(s, g)
+            s.*[w + TPC] = 4
+            return false
+        }
+        p -= 4
+    } else if task == Z {
+        if p == 0 {
+            s.*[INBOX] |= bit(@intCast(usize, Y))
+            if PUSH_SETS { s.*[WORK + 1] = 1 }
+            s.*[w + TPC] = 1
+            return false
+        }
+        if p == 1 {
+            stepB(s, 1)
+            s.*[w + TPC] = 2
+            return false
+        }
+        p -= 2
+    }
+    // The kernel wait for the gate: blocked raised, the test, the wait
+    // (enabled when the gate is open), blocked lowered.
+    if p == 0 {
+        s.*[BLK + gi] += 1
+        s.*[w + TPC] += 1
+        return false
+    }
+    if p == 1 {
+        blockerTest(s, g)
+        s.*[w + TPC] += 1
+        return false
+    }
+    if p == 2 {
+        s.*[w + TPC] += 1
+        return false
+    }
+    if p == 3 {
+        down(s, BLK + gi)
+        s.*[w + TPC] += 1
+        return false
+    }
+    return true
+}
+
+fn atGateWait(s: *[N]u8, w: usize) -> bool {
+    if s.*[w + PC] != RUN { return false }
+    const task = s.*[w + TASK]
+    const tpc = s.*[w + TPC]
+    if task == T0 { return tpc == 6 }
+    if task == Z { return tpc == 4 }
+    if task == X { return tpc == 2 }
+    return false
+}
+
+fn workerEnabled(s: *[N]u8, k: usize) -> bool {
+    const w = at(k)
+    const pc = s.*[w + PC]
+    if pc == IDLE { return false }
+    if pc == PARK3 { return s.*[w + WOKEN] != 0 }
+    if atGateWait(s, w) { return s.*[GATE] != 0 }
+    return true
+}
+
+fn retireEnabled(s: *[N]u8, k: usize) -> bool {
+    const w = at(k)
+    return s.*[w + PC] == PARK3 && s.*[w + WOKEN] == 0 && (s.*[STACK + @intCast(usize, s.*[w + GRP])] & bit(k)) != 0
+}
+
+fn workerStep(s: *[N]u8, k: usize) -> void {
+    const w = at(k)
+    const pc = s.*[w + PC]
+    const g = s.*[w + GRP]
+    const gi = @intCast(usize, g)
+    if pc == LOOK {
+        // Group 1's inbox first (its workers only), then the deque: A pops
+        // its newest, a thief takes the oldest.
+        if g == 1 && (s.*[INBOX] & bit(@intCast(usize, Y))) != 0 {
+            s.*[INBOX] &= ~bit(@intCast(usize, Y))
+            s.*[w + TASK] = Y
+        } else if s.*[DQ] != 0 {
+            var take = X
+            if (s.*[DQ] & bit(@intCast(usize, X))) == 0 { take = Y }
+            if k == 0 && s.*[SCEN] == 0 && (s.*[DQ] & bit(@intCast(usize, Y))) != 0 { take = Y }
+            s.*[DQ] &= ~bit(@intCast(usize, take))
+            s.*[w + TASK] = take
+        } else {
+            s.*[w + PC] = PARK1
+            return
+        }
+        s.*[w + TPC] = 0
+        s.*[w + PC] = TOOK
+        return
+    }
+    if pc == TOOK {
+        down(s, SEARCH + gi)
+        // The last searcher that took a task while more is queued: step b.
+        if s.*[SEARCH + gi] == 0 && queued(s, g) { stepB(s, g) }
+        s.*[w + PC] = RUN
+        return
+    }
+    if pc == RUN {
+        if taskStep(s, w) {
+            s.*[DONE] |= bit(@intCast(usize, s.*[w + TASK]))
+            s.*[w + TASK] = 0
+            s.*[w + TPC] = 0
+            s.*[SEARCH + gi] += 1
+            s.*[w + PC] = LOOK
+        }
+        return
+    }
+    if pc == PARK1 {
+        s.*[STACK + gi] |= bit(k)
+        down(s, ACT + gi)
+        down(s, SEARCH + gi)
+        if CLEAR_FIRST { s.*[WORK + gi] = 0 }
+        s.*[w + PC] = PARK2
+        return
+    }
+    if pc == PARK2 {
+        if queued(s, g) {
+            if LOOK_SETS { s.*[WORK + gi] = 1 }
+            if (s.*[STACK + gi] & bit(k)) != 0 {
+                s.*[STACK + gi] &= ~bit(k)
+                s.*[ACT + gi] += 1
+                s.*[SEARCH + gi] += 1
+            } else {
+                // A waker popped it and counted it in already.
+                s.*[w + WOKEN] = 0
+                if s.*[w + TOLD] != 0 {
+                    s.*[w + TOLD] = 0
+                    s.*[w + PC] = IDLE
+                    return
+                }
+            }
+            s.*[w + PC] = LOOK
+            return
+        }
+        s.*[w + PC] = if CLEAR_FIRST { PARK3 } else { PARK2B }
+        return
+    }
+    if pc == PARK2B {
+        // (CLEAR_FIRST off) WORK cleared after the look, a step of its own.
+        s.*[WORK + gi] = 0
+        s.*[w + PC] = PARK3
+        return
+    }
+    // PARK3, woken.
+    s.*[w + WOKEN] = 0
+    if s.*[w + TOLD] != 0 {
+        s.*[w + TOLD] = 0
+        s.*[w + PC] = IDLE
+        return
+    }
+    s.*[w + PC] = LOOK
+}
+
+// The retire deadline: under the stack's word, still on the stack, so it
+// takes itself off and is counted out for good.
+fn retireStep(s: *[N]u8, k: usize) -> void {
+    const w = at(k)
+    const gi = @intCast(usize, s.*[w + GRP])
+    s.*[STACK + gi] &= ~bit(k)
+    down(s, STARTED)
+    s.*[w + PC] = IDLE
+    retires += 1
+}
+
+fn enabled(s: *[N]u8, who: usize) -> bool {
+    if who < WORKERS { return workerEnabled(s, who) }
+    return retireEnabled(s, who - WORKERS)
+}
+
+fn step(s: *[N]u8, who: usize) -> void {
+    if who < WORKERS {
+        workerStep(s, who)
+        return
+    }
+    retireStep(s, who - WORKERS)
+}
+
+fn pcOf(s: *[N]u8, who: usize) -> u8 {
+    const k = if who < WORKERS { who } else { who - WORKERS }
+    const w = at(k)
+    if s.*[w + PC] == RUN { return 10 * s.*[w + TASK] + s.*[w + TPC] + 100 }
+    return s.*[w + PC]
+}
+
+fn fingerprint(s: *[N]u8) -> u64 {
+    var h: u64 = 14695981039346656037
+    var k: usize = 0
+    while k < N {
+        h ^= @intCast(u64, s.*[k])
+        h *%= 1099511628211
+        k += 1
+    }
+    h ^= h >> 29
+    h *%= 0xbf58476d1ce4e5b9
+    h ^= h >> 32
+    return h
+}
+
+fn insert(s: *[N]u8) -> bool {
+    const h = fingerprint(s)
+    var i = @intCast(usize, h % @intCast(u64, TABLE))
+    while table[i] != 0 {
+        if same(s, @intCast(usize, table[i]) - 1) { return false }
+        i = (i + 1) % TABLE
+    }
+    if states >= CAP || states > TABLE / 10 * 7 {
+        report()
+        _ = linux.syscall1(231, 3)
+    }
+    const base = states * KEEP
+    var k: usize = 0
+    while k < KEEP {
+        store[base + k] = s.*[k]
+        k += 1
+    }
+    table[i] = @intCast(u32, states + 1)
+    states += 1
+    return true
+}
+
+fn same(s: *[N]u8, index: usize) -> bool {
+    const base = index * KEEP
+    var k: usize = 0
+    while k < KEEP {
+        if store[base + k] != s.*[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn explore(s: *[N]u8, depth: usize) -> void {
+    if depth > deepest { deepest = depth }
+    var any = false
+    var who: usize = 0
+    while who < THREADS {
+        if enabled(s, who) {
+            any = true
+            var copy: [N]u8 = s.*
+            pathWho[depth] = @intCast(u8, who)
+            pathPc[depth] = pcOf(&copy, who)
+            step(&copy, who)
+            steps += 1
+            if fault != 0 { found(depth + 1) }
+            if insert(&copy) { explore(&copy, depth + 1) }
+        }
+        who += 1
+    }
+    if !any {
+        ends += 1
+        const want = if s.*[SCEN] == 0 { bit(@intCast(usize, T0)) | bit(@intCast(usize, X)) | bit(@intCast(usize, Y)) } else { bit(@intCast(usize, Z)) | bit(@intCast(usize, Y)) }
+        if s.*[DONE] != want {
+            fault = 1
+            found(depth)
+        }
+    }
+}
+
+const whoA: [4][]const u8 = [4][]const u8{ "A", "P", "S1", "S2" }
+const whoB: [4][]const u8 = [4][]const u8{ "W (group 1)", "P1 (group 0)", "S1", "S2" }
+const pcName: [8][]const u8 = [8][]const u8{ "", "looks for work", "took a task: leaves the searchers (the last one does step b)", "", "parks: on the stack, off active and the searchers", "its second look", "its park returns", "clears WORK (after its look)" }
+const taskName: [5][]const u8 = [5][]const u8{ "", "T0", "X", "Y", "Z" }
+const faultName: [11][]const u8 = [11][]const u8{ "", "STUCK: nothing can move and a task has not run", "", "", "", "", "", "", "", "model: a count below zero", "model: an inline run" }
+
+fn found(depth: usize) -> void {
+    write(if current == 0 { "scenario A (WORK): " } else { "scenario B (groups): " })
+    write("fault ")
+    write(faultName[fault])
+    write("\ninterleaving:\n")
+    var k: usize = 0
+    while k < depth {
+        const who = @intCast(usize, pathWho[k])
+        const kk = if who < WORKERS { who } else { who - WORKERS }
+        write("  ")
+        write(if current == 0 { whoA[kk] } else { whoB[kk] })
+        write(": ")
+        const p = pathPc[k]
+        if who >= WORKERS {
+            write("retires (its deadline)")
+        } else if p >= 100 {
+            const task = (p - 100) / 10
+            write("runs ")
+            write(taskName[task])
+            write(", its step ")
+            number(@intCast(usize, (p - 100) % 10))
+        } else {
+            write(pcName[p])
+        }
+        write("\n")
+        k += 1
+    }
+    report()
+    _ = linux.syscall1(231, 2)
+}
+
+fn write(text: []const u8) -> void { _ = linux.syscall3(1, 2, @intFromPtr(text.pointer), text.length) }
+
+fn number(value: usize) -> void {
+    var text: [24]u8 = undefined
+    var n = value
+    var k: usize = 24
+    while true {
+        k -= 1
+        text[k] = @intCast(u8, 48 + n % 10)
+        n /= 10
+        if n == 0 { break }
+    }
+    _ = linux.syscall3(1, 2, @intFromPtr(&text) + k, 24 - k)
+}
+
+fn say(label: []const u8, value: usize) -> void {
+    write(label)
+    number(value)
+    write("\n")
+}
+
+fn report() -> void {
+    say("states ", states)
+    say("steps ", steps)
+    say("final states ", ends)
+    say("longest interleaving ", deepest)
+    say("starts ", starts)
+    say("wakes ", wakes)
+    say("retirements ", retires)
+    say("parked workers of another group told to retire ", toldToRetire)
+    say("blockers' tests that read WORK clear with a task queued ", clearHides)
+    say("blockers' tests that woke or started one with nothing queued ", staleTests)
+}
+
+fn scenario(which: u8) -> void {
+    var k: usize = 0
+    while k < TABLE {
+        table[k] = 0
+        k += 1
+    }
+    states = 0
+    steps = 0
+    ends = 0
+    deepest = 0
+    starts = 0
+    wakes = 0
+    retires = 0
+    toldToRetire = 0
+    staleTests = 0
+    clearHides = 0
+    current = which
+    var s: [N]u8 = undefined
+    k = 0
+    while k < N {
+        s[k] = 0
+        k += 1
+    }
+    s[SCEN] = which
+    if which == 0 {
+        s[TARGET] = 2
+        s[BOUND] = 4
+        s[STARTED] = 2
+        s[ACT] = 2
+        s[SEARCH] = 1
+        s[at(0) + PC] = RUN
+        s[at(0) + TASK] = T0
+        s[at(1) + PC] = LOOK
+    } else {
+        s[TARGET] = 1
+        s[TARGET + 1] = 1
+        s[BOUND] = 2
+        s[STARTED] = 2
+        s[ACT + 1] = 1
+        s[at(0) + PC] = RUN
+        s[at(0) + TASK] = Z
+        s[at(0) + GRP] = 1
+        s[at(1) + PC] = PARK3
+        s[STACK] = bit(1)
+    }
+    _ = insert(&s)
+    explore(&s, 0)
+    write(if which == 0 { "scenario A (the WORK flag):\n" } else { "scenario B (two groups, one bound):\n" })
+    report()
+}
+
+pub fn main() -> u8 {
+    scenario(0)
+    scenario(1)
+    _ = linux.syscall1(231, 13)
+    return 13
+}
