@@ -1,15 +1,16 @@
 #!/bin/bash
 # usage: run.sh [MODEL...]: builds each of gate G4's models (default: all
-# six) with this worktree's compiler, runs it at nice 15 for five minutes
-# at most, one at a time, keeps what it printed in MODEL.txt beside it and
-# removes the binary. Each model runs its rules as proposed and with each
-# rule taken away; it passes when the first shows no fault and every other
-# is caught. part1_wait and part2_move then exit 0, the models of parts 3
-# to 5 exit 13. run.sh exits 0 when every model passed.
+# eleven: the six of the first round and the five of the follow-up) with
+# this worktree's compiler, runs it at nice 15 for five minutes at most,
+# one at a time, keeps what it printed in MODEL.txt beside it and removes
+# the binary. Each model runs its rules as proposed and with each rule
+# taken away; it passes when the first shows no fault and every other is
+# caught. part1_wait and part2_move then exit 0, the others exit 13.
+# run.sh exits 0 when every model passed.
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here"
 models="$*"
-[ -z "$models" ] && models="part1_wait part2_move part3_spin part4_pcid part4_end part5_idle"
+[ -z "$models" ] && models="part1_wait part2_move part3_spin part4_pcid part4_end part5_idle f7_take r5_on r1_event l1_relend open_cases"
 status=0
 for m in $models; do
     case $m in
