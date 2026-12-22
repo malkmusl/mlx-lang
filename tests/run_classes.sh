@@ -57,10 +57,10 @@ t=tests/threads
 # (Its own part of the compiler: the fixtures landed first, as the step's
 # head start orders them.)
 own="this step's own compiler change, which follows on this branch"
-declare -A WAITING=(
-    [w7005_atomic_through_const]="step 14 (L0): MLX-W7005 goes out on the warning channel (diagnostic.warn), which is not on this branch yet"
-    [e6002_class_qualified]="step 14 (L0): the copy rule, the drop rule and the move states are its walk (sema/ownership.mlx); this step gives it types.isClassQualified to turn W6002 into E6002"
-)
+# (Nothing waits: step 14 (L0), on which MLX-W7005 and the ownership
+# rules as errors for class-qualified types stood, is merged under this
+# step.)
+declare -A WAITING=()
 
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }

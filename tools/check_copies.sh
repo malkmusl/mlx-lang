@@ -22,6 +22,13 @@
 # `bitcast` (`@bitCast` of a non-copyable type outside `unsafe`), `limit`
 # (a function with more non-copyable bindings, or deeper loops, than the
 # rules follow: what they do not follow there is not checked).
+# With them the one rule of the memory classes that is a warning for the
+# types that exist (step 16; spec/00-language/threads.xml, SharedPlaces):
+# `atomic` (MLX-W7005, an atomic store, read-modify-write or
+# compare-exchange through a `*const T` that is not shared), printed as
+#
+#     W7005 atomic PATH:LINE:COLUMN FUNCTION
+#
 #
 # A `deinit-move` is not a warning: an explicit `x.deinit()` on a whole
 # local is a move of `x` from this step on, so the automatic drop no
@@ -235,8 +242,8 @@ if [[ $except_only -eq 1 ]]; then
     exit 0
 fi
 
-rules="copy drop deinit assign moved loop try defer bitcast limit"
-echo "The ownership rules as warnings (MLX-W6002), by program ($total programs, $compiler):"
+rules="copy drop deinit assign moved loop try defer bitcast limit atomic"
+echo "The ownership rules as warnings (MLX-W6002; `atomic` is MLX-W7005), by program ($total programs, $compiler):"
 echo
 awk -F'\t' -v rules="$rules" '
     BEGIN { count = split(rules, rule, " ") }
@@ -244,7 +251,7 @@ awk -F'\t' -v rules="$rules" '
     $2 == "move" { moves[$1]++; next }
     { warned[$1]++; by[$1, $3]++ }
     END {
-        printf "%-46s %6s", "program", "W6002"
+        printf "%-46s %6s", "program", "places"
         for (i = 1; i <= count; i++) printf " %7s", rule[i]
         printf " %12s\n", "deinit-moves"
         for (p = 1; p <= programs; p++) {
