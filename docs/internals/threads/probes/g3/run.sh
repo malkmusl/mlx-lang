@@ -60,5 +60,14 @@ for model in $models; do
         variant deque no_half_single HALF_SINGLE
         variant deque no_half_claims HALF_CLAIMS
         ;;
+    work)
+        # section 6: the WORK flag, S4's groups
+        variant work all_on
+        variant work no_push_sets PUSH_SETS
+        variant work no_clear_first CLEAR_FIRST
+        variant work no_look_sets LOOK_SETS
+        variant work no_blocker_test BLOCKER_TEST
+        variant work no_retire_other RETIRE_OTHER
+        ;;
     esac
 done
