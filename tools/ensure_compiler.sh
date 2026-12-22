@@ -1514,6 +1514,15 @@ stores_integers_at_their_size() {
     passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
 }
 
+# Whether $1 forwards a load to a load of its own register class only
+# (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
+# one value of a float and an integer read from the same bytes one after
+# the other (an extern union's f64 and u64), and a call passed both from
+# the first one's register.
+forwards_loads_by_class() {
+    passes_tests "$1" 559_loads_by_class_runtime
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1607,6 +1616,7 @@ probes=(
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
+    "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
