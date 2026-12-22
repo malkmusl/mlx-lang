@@ -16,6 +16,8 @@
 # - /system/programs/privtest (projects/brix/tools/privtest) does on
 #   terminals of its own what a window does: the five minutes a password
 #   holds on one terminal, a changed size, the window's end;
+# - a user in no rule (65534) can neither end the service or its place, nor
+#   take out the rules or the logs' directory, nor read what is typed;
 # - the kernel's log names each use and refusal, and the password is
 #   nowhere on the serial line.
 #
@@ -191,6 +193,14 @@ if re.search(r": NO$", said, re.M) or len(re.findall(r": yes$", said, re.M)) != 
     fail("privtest: " + said)
 for line in re.findall(r"^(.*): yes$", said, re.M):
     print("ok   " + line)
+
+# What any user might do to the service, the rules and the password.
+said = run("as 65534:65534 privtest outsider")
+if re.search(r": NO$", said, re.M) or len(re.findall(r": yes$", said, re.M)) != 9:
+    fail("privtest outsider: " + said)
+for line in re.findall(r"^(.*): yes$", said, re.M):
+    print("ok   " + line)
+check("and the service still serves", run("as 1001:1001 priv whoami"), r"^root$")
 
 # Somebody else's listener where privd's was. (Only root can make room for
 # one: /system/services is root's.)

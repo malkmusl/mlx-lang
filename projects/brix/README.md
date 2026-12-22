@@ -4542,7 +4542,15 @@ the right and the wrong password, the exit status, pipes, Ctrl-C, Ctrl-Z
 and fg, the environment, a false service (told nothing), the log, and
 that the password is nowhere on the line; projects/brix/tools/privtest
 does there what needs terminals of its own (the five minutes, a changed
-size, a window's end).
+size, a window's end), and, as a user in no rule, what would end the
+service or take its place, take out the rules or the logs' directory, or
+read what is typed (each refused).
+
+What it does not hold against: a program of the caller's own user, which
+can draw the same question, read that user's keyboard and use the five
+minutes on a terminal it has a handle to, as with sudo; and the system's
+tables, which have no share for each user (32 channels, 7 session pairs):
+who takes them all keeps priv, and everything else, from working.
 
 ## Next
 
