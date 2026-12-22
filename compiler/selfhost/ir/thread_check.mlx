@@ -1,0 +1,165 @@
+// The thread check: what is decided on the whole lowered program, for
+// every instance of a generic function by itself, once the escape
+// analysis is solved (docs/internals/threads/SMART-THREADS.md, step 17;
+// spec/02-compiler/pipeline.xml, ThreadCheck).
+//
+// Its borrow-argument part (spec/00-language/ownership.xml, "Borrows",
+// Calls). Semantic analysis knows which of a call's arguments are borrows
+// and the lowering notes them on the call it makes (lir.BorrowMark); the
+// escape analysis says, for each, through what the callee keeps its
+// parameter, or an address read through it, other than as its result
+// (escape.mlx, hold: `keptAt`). A marked argument that is kept is refused
+// with MLX-E6007. Here: which marks are refused, and the words for each,
+// naming the callee and the place: a module's variable by its name, any
+// other store by its line, a call into code the compiler does not see by
+// its line.
+//
+// A program none of whose arguments is marked is not looked at: the driver
+// asks `refusals` only when there are marks, and escape.mlx solves what a
+// function keeps only then.
+const lir = @import("./lir.mlx")
+
+// Where a kept borrow goes.
+pub const PLACE_NONE: u8 = 0
+// A store into a module's variable: `global` is the variable.
+pub const PLACE_GLOBAL: u8 = 1
+// A store somewhere else: through a pointer, into memory read from
+// somewhere.
+pub const PLACE_STORE: u8 = 2
+// A call the analysis cannot follow: through a pointer, or of a function
+// that is not in the program (imported).
+pub const PLACE_CALL: u8 = 3
+// The marked call itself is one.
+pub const PLACE_THIS_CALL: u8 = 4
+
+pub const Place = struct {
+    kind: u8
+    // The module's variable (lir.Global's index), for PLACE_GLOBAL.
+    global: usize
+    // Where the store or the call is written (module << 32 | byte offset;
+    // NONE: nowhere in the source).
+    source: usize
+}
+
+pub fn refused(mark: *lir.BorrowMark) -> bool {
+    return mark.*.keptAt != lir.NONE
+}
+
+// How many of the program's marked arguments are refused.
+pub fn refusals(ir: *lir.Lir) -> usize {
+    var count: usize = 0
+    var at: usize = 0
+    while at < lir.borrowMarkCount(ir) {
+        if refused(lir.borrowMarkAt(ir, at)) { count += 1 }
+        at += 1
+    }
+    return count
+}
+
+// The address a store writes through, back to the instruction it starts
+// at: through the casts, copies and member addresses made of it.
+fn addressBase(ir: *lir.Lir, address: usize) -> usize {
+    var value = address
+    var steps: usize = 0
+    while steps < 16 && value != lir.NONE && value < lir.instCount(ir) {
+        const op = lir.instAt(ir, value).*.opcode
+        if op != lir.Opcode.gep && op != lir.Opcode.copy && op != lir.Opcode.cast && op != lir.Opcode.bitcast { return value }
+        value = lir.instAt(ir, value).*.arg0
+        steps += 1
+    }
+    return value
+}
+
+// Where the callee of a refused mark keeps the argument.
+pub fn place(ir: *lir.Lir, mark: *lir.BorrowMark) -> Place {
+    var result = Place.{ .kind = PLACE_NONE, .global = lir.NONE, .source = lir.NONE }
+    const at = mark.*.keptAt
+    if at == lir.NONE || at >= lir.instCount(ir) { return result }
+    result.source = lir.sourceOf(ir, at)
+    if at == mark.*.call {
+        result.kind = PLACE_THIS_CALL
+        return result
+    }
+    const inst = lir.instAt(ir, at)
+    const op = inst.*.opcode
+    if op == lir.Opcode.call || op == lir.Opcode.direct_call {
+        result.kind = PLACE_CALL
+        return result
+    }
+    result.kind = PLACE_STORE
+    const base = addressBase(ir, inst.*.arg0)
+    if base != lir.NONE && base < lir.instCount(ir) && lir.instAt(ir, base).*.opcode == lir.Opcode.global_address {
+        result.kind = PLACE_GLOBAL
+        result.global = lir.instAt(ir, base).*.arg0
+    }
+    return result
+}
+
+fn put(buffer: [*]u8, capacity: usize, length: usize, text: []const u8) -> usize {
+    var at = length
+    var index: usize = 0
+    while index < text.length && at < capacity {
+        buffer[at] = text[index]
+        at += 1
+        index += 1
+    }
+    return at
+}
+
+fn putNumber(buffer: [*]u8, capacity: usize, length: usize, number: usize) -> usize {
+    var at = length
+    var divisor: usize = 1
+    while number / divisor >= 10 { divisor *= 10 }
+    while divisor > 0 && at < capacity {
+        buffer[at] = @intCast(u8, 48 + (number / divisor) % 10)
+        at += 1
+        divisor /= 10
+    }
+    return at
+}
+
+// The words of a refusal, written into `buffer`; their length.
+//
+//     a borrow of `list` cannot be kept by `stash` (it stores it in `saved`)
+//     a borrow of `list` cannot be kept by `keep` (it stores it at src/a.mlx:12)
+//     a borrow of `list` cannot be kept by `run` (it hands it on at src/a.mlx:30, to code the compiler cannot follow)
+//     a borrow of `list` cannot be given to a function the compiler cannot follow: it may keep it
+//
+// `borrowed`: what the argument borrows; `callee`: the callee's name as
+// the program writes it ("" for a call through a pointer); `variable`:
+// the module's variable of a PLACE_GLOBAL; `path` and `line`: where a
+// store or a call of the other kinds is written ("" when nowhere).
+pub fn words(kind: u8, through: bool, borrowed: []const u8, callee: []const u8, variable: []const u8, path: []const u8, line: usize, buffer: [*]u8, capacity: usize) -> usize {
+    var length = put(buffer, capacity, 0, "a borrow of `")
+    length = put(buffer, capacity, length, borrowed)
+    if kind == PLACE_THIS_CALL || callee.length == 0 {
+        return put(buffer, capacity, length, "` cannot be given to a function the compiler cannot follow: it may keep it")
+    }
+    length = put(buffer, capacity, length, "` cannot be kept by `")
+    length = put(buffer, capacity, length, callee)
+    length = put(buffer, capacity, length, "` (it ")
+    const what = if through { "an address read through it" } else { "it" }
+    if kind == PLACE_GLOBAL {
+        length = put(buffer, capacity, length, "stores ")
+        length = put(buffer, capacity, length, what)
+        length = put(buffer, capacity, length, " in `")
+        length = put(buffer, capacity, length, variable)
+        return put(buffer, capacity, length, "`)")
+    }
+    if kind == PLACE_CALL {
+        length = put(buffer, capacity, length, "hands ")
+        length = put(buffer, capacity, length, what)
+        length = put(buffer, capacity, length, " on")
+    } else {
+        length = put(buffer, capacity, length, "stores ")
+        length = put(buffer, capacity, length, what)
+    }
+    if path.length != 0 {
+        length = put(buffer, capacity, length, " at ")
+        length = put(buffer, capacity, length, path)
+        length = put(buffer, capacity, length, ":")
+        length = putNumber(buffer, capacity, length, line)
+    }
+    if kind == PLACE_CALL { length = put(buffer, capacity, length, ", to code the compiler cannot follow") }
+    return put(buffer, capacity, length, ")")
+}

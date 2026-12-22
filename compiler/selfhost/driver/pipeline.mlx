@@ -14,9 +14,11 @@ const comptime_faults = @import("../sema/comptime_faults.mlx")
 const type_names = @import("../sema/type_names.mlx")
 const builtins = @import("../builtins.mlx")
 const literal_fit = @import("../sema/literal_fit.mlx")
+const borrows = @import("../sema/borrows.mlx")
 const lir = @import("../ir/lir.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
+const thread_check = @import("../ir/thread_check.mlx")
 const region_loads = @import("../ir/region_loads.mlx")
 const encoder_module = @import("../backend/x86_64/encoder.mlx")
 const codegen_module = @import("../backend/x86_64/codegen.mlx")
@@ -123,6 +125,10 @@ pub const Pipeline = struct {
             var type_store = types.init(allocator)
             var symbol_store = symbols.initStore(allocator, modules.moduleCount(loader) * 64 + 64)
             crash.contextAt("checking", input, 0)
+            // The call arguments that are borrows are kept here from the
+            // analysis to the lowering (none in a program without a
+            // class-qualified type).
+            borrows.marksInit(allocator)
             var status = Self.analyze(loader, &type_store, &symbol_store, &reporter)
             // (--report=frames without -o: the code is made, and nothing
             // written.)
@@ -595,6 +601,16 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
+        // A borrow given to a parameter that keeps it (ir/thread_check.mlx,
+        // on what ir/escape.mlx found for the callee): MLX-E6007 at each.
+        // A program without a marked argument is not looked at.
+        if lir.borrowMarkCount(&ir) != 0 && thread_check.refusals(&ir) != 0 {
+            const kept = Self.reportKeptBorrows(&ir, loader, symbol_store)
+            reporter_module.Reporter.failActiveStep(reporter, kept)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
         // An @arenaSwitch left once the optimizer removed unreachable code
         // (lir.Lir.switchesArenas, kept by optimize) on a target whose
         // threads share one arena: MLX-E9001 at the first one
@@ -768,6 +784,57 @@ pub const Pipeline = struct {
     // registers it can switch (x86_64: r14 and r15).
     fn hasArenaRegisters(options: options_module.Options) -> bool {
         return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
+    }
+
+    // The name written at `offset` of `source`.
+    fn nameAt(source: []const u8, offset: usize) -> []const u8 {
+        var end = offset
+        while end < source.length && (source[end] == 95 || (source[end] >= 48 && source[end] <= 57) || (source[end] >= 65 && source[end] <= 90) || (source[end] >= 97 && source[end] <= 122)) { end += 1 }
+        if offset >= source.length { return "" }
+        return source[offset..end]
+    }
+
+    // The marked arguments the thread check refuses, MLX-E6007 at each in
+    // the order the program was lowered, with the callee's name and the
+    // place where it keeps the argument (thread_check.words); how many.
+    fn reportKeptBorrows(ir: *lir.Lir, loader: *modules.Loader, symbol_store: *symbols.Store) -> usize {
+        var refused: usize = 0
+        var buffer: [512]u8 = undefined
+        var at: usize = 0
+        while at < lir.borrowMarkCount(ir) {
+            const mark = lir.borrowMarkAt(ir, at)
+            at += 1
+            if thread_check.refused(mark) {
+                refused += 1
+                const where = thread_check.place(ir, mark)
+                var callee: []const u8 = ""
+                if mark.*.callee != lir.NONE && mark.*.callee < lir.symbolCount(ir) {
+                    const symbol = lir.getSymbol(ir, mark.*.callee)
+                    if symbol.sourceModule != lir.NONE { callee = Self.nameAt(modules.moduleSource(loader, symbol.sourceModule), symbol.sourceOffset) }
+                }
+                var variable: []const u8 = ""
+                unsafe {
+                    if where.kind == thread_check.PLACE_GLOBAL && where.global < lir.globalCount(ir) {
+                        const global = lir.getGlobal(ir, where.global)
+                        if global.symbolIndex != lir.NONE {
+                            const declared = symbols.symbolAt(symbol_store, global.symbolIndex)
+                            variable = declared.*.namePointer[0..declared.*.nameLength]
+                        } else {
+                            variable = global.pointer[0..global.length]
+                        }
+                    }
+                    var path: []const u8 = ""
+                    var line: usize = 0
+                    if where.source != lir.NONE {
+                        path = modules.modulePath(loader, where.source >> 32)
+                        line = diagnostic.locate(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295).0
+                    }
+                    const length = thread_check.words(where.kind, mark.*.flags & lir.MARK_KEPT_THROUGH != 0, mark.*.namePointer[0..mark.*.nameLength], callee, variable, path, line, @ptrCast([*]u8, buffer[0..512]), 512)
+                    reporter_module.Reporter.failureAt(diagnostic.Code.borrow_escapes, diagnostic.Phase.lowering, mark.*.source & 4294967295, 1, buffer[0..length], modules.modulePath(loader, mark.*.source >> 32), modules.moduleSource(loader, mark.*.source >> 32))
+                }
+            }
+        }
+        return refused
     }
 
     // The first arena_switch of the program's instructions; instCount

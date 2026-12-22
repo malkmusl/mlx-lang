@@ -37,6 +37,18 @@
 # borrow_binding_runtime.mlx compile without a word and exit 13 at -O0 and
 # -O2.
 #
+# The call rule by itself, on a program made by hand, instruction by
+# instruction (tests/threads/borrow_arguments_lir.mlx, exits 13): what a
+# function keeps of a parameter, what it only hands back, and what the
+# thread check says of a marked argument given to each. It needs no class
+# qualifier and runs with every compiler that has the check.
+#
+# The rules of a function's body by themselves, told by hand what the walk
+# over a typed body will tell them (tests/threads/borrow_rules_model.mlx
+# on compiler/selfhost/sema/borrows.mlx, exits 13): each scene is a
+# function of the fixtures above with the words expected for it, and the
+# table of marked arguments the lowering reads.
+#
 # A fixture that needs what an earlier or a later step brings is not run
 # until the compiler has it, and is listed as waiting, with the step it
 # waits for: the class qualifiers and std.shared (step 16, L3), the block
@@ -167,6 +179,12 @@ runs() {
         if [[ $status -eq 13 ]]; then pass "$name $level: no diagnostic, exits 13"; else fail "$name $level exited $status"; fi
     done
 }
+
+# ---------------------------------------------------------------------------
+# The call rule on a program made by hand, and the rules of a body told by
+# hand.
+runs nothing borrow_arguments_lir
+runs nothing borrow_rules_model
 
 # ---------------------------------------------------------------------------
 # What a borrow came from stands still, and is used only as `const`.
