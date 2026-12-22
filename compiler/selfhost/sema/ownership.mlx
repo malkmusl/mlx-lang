@@ -38,8 +38,16 @@
 // the text order refused (a move in both arms, a move after an arm that
 // moved and returned) is accepted now.
 //
+// So a move a rule refuses with a warning is still a move for what follows
+// it in the text: a binding moved inside a loop is moved on one path
+// after the loop, and one a `defer` body moves is used by nothing after
+// that `defer`. Both were refused by the order of the text, and are.
+//
 // Not read: the bodies of generic functions (a parameter without a type,
-// or a comptime one), which sema does not type either.
+// or a comptime one), which sema does not type either. Not followed: a
+// function's non-copyable bindings beyond MAX_BINDINGS at once, and what
+// a loop nested deeper than MAX_LOOPS does to its bindings; each is said
+// (MLX-W6002, the rule `limit`), never passed over in silence.
 const lexer = @import("../lexer.mlx")
 const ast = @import("../ast/node.mlx")
 const ast_store = @import("../ast/store.mlx")
@@ -98,6 +106,10 @@ var binding_state: [MAX_BINDINGS]u8 = undefined
 // (Moved in the order of the text, as today's compiler has it: what makes
 // a refusal the error it was.)
 var binding_text_moved: [MAX_BINDINGS]bool = undefined
+// (Moved by a `defer` body written before this point of the text: the
+// body runs when its scope ends, so the binding's state is what it was,
+// but today's compiler had it moved from the `defer` on.)
+var binding_defer_moved: [MAX_BINDINGS]bool = undefined
 var binding_drop: [MAX_BINDINGS]bool = undefined
 // (The block it was declared in, by depth: gone when that block ends. 0
 // for a parameter and for a binding first met at its `@move`.)
@@ -109,6 +121,8 @@ var binding_moved_at: [MAX_BINDINGS]usize = undefined
 var binding_moved_by_deinit: [MAX_BINDINGS]bool = undefined
 // (Refused as moved inside a loop: its explicit deinit there is no move.)
 var binding_loop_refused: [MAX_BINDINGS]bool = undefined
+// (Said once a function: a binding or a loop beyond what the walk follows.)
+var limit_said = false
 var block_depth: usize = 0
 var defer_depth: usize = 0
 var defer_block: usize = 0
@@ -357,13 +371,28 @@ fn findBinding(symbol: usize) -> usize {
     return NONE
 }
 
-fn track(symbol: usize, state: u8, drop: bool, declared_block: usize) -> usize {
-    if binding_count >= MAX_BINDINGS { return NONE }
+// The walk's limit met at `node_index`: said once a function.
+fn sayLimit(node_index: usize, message: []const u8) -> void {
+    if limit_said { return }
+    limit_said = true
+    warnAt(node_index, "limit", message, "split the function: what the walk does not follow is not checked")
+}
+
+// A binding followed from `node_index` on (its declaration, or the
+// `@move` it was first met at); NONE when the function holds more than
+// the walk follows.
+fn track(symbol: usize, state: u8, drop: bool, declared_block: usize, node_index: usize) -> usize {
+    if binding_count >= MAX_BINDINGS {
+        const name = symbols_module.symbolAt(symbols, symbol)
+        sayLimit(node_index, words("this function holds more than 96 non-copyable bindings at once: the ownership rules do not follow `", name.*.namePointer[0..name.*.nameLength], "` and what is declared after it"))
+        return NONE
+    }
     const index = binding_count
     binding_symbol[index] = keyOf(symbol)
     binding_name[index] = symbol
     binding_state[index] = state
     binding_text_moved[index] = false
+    binding_defer_moved[index] = false
     binding_drop[index] = drop
     binding_block[index] = declared_block
     binding_defer[index] = defer_depth
@@ -385,7 +414,7 @@ fn bindingOf(node_index: usize, make: bool) -> usize {
     if !found.0 { return NONE }
     const known = findBinding(found.1)
     if known != NONE || !make || !isLocal(found.1) { return known }
-    return track(found.1, INITIALIZED, hasDrop(symbols_module.symbolAt(symbols, found.1).*.typeId, 0), 0)
+    return track(found.1, INITIALIZED, hasDrop(symbols_module.symbolAt(symbols, found.1).*.typeId, 0), 0, node_index)
 }
 
 fn mergeState(left: u8, right: u8) -> u8 {
@@ -424,7 +453,12 @@ fn mergeStates(with: [*]const u8, count: usize) -> void {
 fn useBinding(binding: usize, node_index: usize, context: u8) -> void {
     if defer_depth > binding_defer[binding] && binding_defer_use[binding] == 0 { binding_defer_use[binding] = defer_block }
     const state = binding_state[binding]
-    if state == INITIALIZED { return }
+    if state == INITIALIZED {
+        // (Moved by a `defer` written before this use: the order of the
+        // text had it moved here, and refused the use.)
+        if binding_defer_moved[binding] { refuseState(node_index, binding, "moved", "use of moved value") }
+        return
+    }
     if state == EMPTY {
         // (Its address taken, or a field of it stored: taken to fill it.)
         if context == ADDRESS {
@@ -454,16 +488,28 @@ fn moveBinding(node_index: usize, name_index: usize, by_deinit: bool) -> void {
         if by_deinit {
             warnAt(node_index, "deinit", words("`", name, ".deinit()` in a `defer`: the value is dropped when its scope ends anyway, and this runs its `deinit` a second time"), "delete the `defer`: the automatic drop runs `deinit` once")
         } else {
+            // (A second `@move` of it in the text, in this body or after
+            // it, was refused before, and is.)
+            if binding_state[binding] != INITIALIZED || binding_defer_moved[binding] { useBinding(binding, name_index, PLACE) }
             warnAt(node_index, "defer", words("`", name, "` is moved in a `defer` body, which runs on several exits"), "")
+            binding_defer_moved[binding] = true
+            binding_text_moved[binding] = true
+            binding_moved_at[binding] = node_index
         }
         return
     }
-    if binding_state[binding] != INITIALIZED {
+    if binding_state[binding] != INITIALIZED || binding_defer_moved[binding] {
         useBinding(binding, name_index, PLACE)
         if by_deinit { table.unmarkDeinitMove(@intFromPtr(nodes), node_index) }
-    } else if by_deinit && !binding_loop_refused[binding] {
-        const place = diagnostic.locate(source, lexer.tokenAt(tokens, placeToken(node_index)).start)
-        table.markDeinitMove(@intFromPtr(nodes), node_index, path, place.0, place.1, function_name_pointer, function_name_length)
+    } else if by_deinit {
+        if binding_loop_refused[binding] {
+            // (Refused as moved inside this loop: the call stays the
+            // call it was at every place of the loop that makes it.)
+            table.unmarkDeinitMove(@intFromPtr(nodes), node_index)
+        } else {
+            const place = diagnostic.locate(source, lexer.tokenAt(tokens, placeToken(node_index)).start)
+            table.markDeinitMove(@intFromPtr(nodes), node_index, path, place.0, place.1, function_name_pointer, function_name_length)
+        }
     }
     if binding_defer_use[binding] != 0 {
         warnAt(node_index, "defer", words("`", name, "` is used by a `defer` that runs after this move"), "")
@@ -720,19 +766,65 @@ fn walkIf(node_index: usize, context: u8, as_statement: bool) -> bool {
     }
     var before: [MAX_BINDINGS]u8 = undefined
     var after_then: [MAX_BINDINGS]u8 = undefined
+    var arm_fields: [MAX_FIELDS]usize = undefined
+    var arm_field_count: usize = 0
+    const fields_before = field_count
     const count = binding_count
     unsafe { saveStates(@ptrCast([*]u8, &before)) }
     const then_falls = walkArm(node.rhs, context, as_statement)
     unsafe { saveStates(@ptrCast([*]u8, &after_then)) }
     unsafe { restoreStates(@ptrCast([*]const u8, &before), count) }
+    if then_falls {
+        unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), 0) }
+    }
+    field_count = fields_before
     var else_falls = true
     if node.extra != NONE { else_falls = walkArm(node.extra, context, as_statement) }
+    if else_falls {
+        unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), arm_field_count) }
+    }
+    unsafe { joinFields(fields_before, @ptrCast([*]const usize, &arm_fields), arm_field_count) }
     if then_falls && else_falls {
         unsafe { mergeStates(@ptrCast([*]const u8, &after_then), count) }
     } else if then_falls {
         unsafe { restoreStates(@ptrCast([*]const u8, &after_then), count) }
     }
     return then_falls || else_falls
+}
+
+// The fields of `self` a type's own `deinit` has dropped are kept for each
+// path, as the states are: an arm starts from the fields dropped before
+// its branch, and after the branch the fields of every arm that reaches
+// the end are dropped. `keepFields` adds the fields dropped since `from`
+// to the `kept` ones of the arms read before; `joinFields` makes them the
+// fields dropped from `from` on.
+fn keepFields(from: usize, into: [*]usize, kept: usize) -> usize {
+    var count = kept
+    var index = from
+    while index < field_count {
+        var known = false
+        var seen: usize = 0
+        while seen < count {
+            if tokenIs(into[seen], tokenText(field_tokens[index])) { known = true }
+            seen += 1
+        }
+        if !known && count < MAX_FIELDS {
+            into[count] = field_tokens[index]
+            count += 1
+        }
+        index += 1
+    }
+    return count
+}
+
+fn joinFields(from: usize, kept_tokens: [*]const usize, kept: usize) -> void {
+    field_count = from
+    var index: usize = 0
+    while index < kept && field_count < MAX_FIELDS {
+        field_tokens[field_count] = kept_tokens[index]
+        field_count += 1
+        index += 1
+    }
 }
 
 fn walkArm(node_index: usize, context: u8, as_statement: bool) -> bool {
@@ -749,6 +841,9 @@ fn walkMatch(node_index: usize, context: u8, as_statement: bool) -> bool {
     walkExpression(node.lhs, PLACE)
     var before: [MAX_BINDINGS]u8 = undefined
     var merged: [MAX_BINDINGS]u8 = undefined
+    var arm_fields: [MAX_FIELDS]usize = undefined
+    var arm_field_count: usize = 0
+    const fields_before = field_count
     const count = binding_count
     unsafe { saveStates(@ptrCast([*]u8, &before)) }
     var any_falls = false
@@ -757,16 +852,19 @@ fn walkMatch(node_index: usize, context: u8, as_statement: bool) -> bool {
     while arm_index != NONE && arm_count < node.extra {
         const arm = get(arm_index)
         unsafe { restoreStates(@ptrCast([*]const u8, &before), count) }
+        field_count = fields_before
         if walkArm(arm.rhs, context, as_statement) {
             if any_falls {
                 unsafe { mergeStates(@ptrCast([*]const u8, &merged), count) }
             }
             unsafe { saveStates(@ptrCast([*]u8, &merged)) }
+            unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), arm_field_count) }
             any_falls = true
         }
         arm_index = arm.next
         arm_count += 1
     }
+    unsafe { joinFields(fields_before, @ptrCast([*]const usize, &arm_fields), arm_field_count) }
     if arm_count == 0 { return true }
     if any_falls {
         unsafe { restoreStates(@ptrCast([*]const u8, &merged), count) }
@@ -806,6 +904,7 @@ fn walkAssignment(node_index: usize) -> void {
     }
     binding_state[binding] = INITIALIZED
     binding_text_moved[binding] = false
+    binding_defer_moved[binding] = false
 }
 
 fn walkExpression(node_index: usize, context: u8) -> void {
@@ -1009,14 +1108,18 @@ fn walkLoop(node_index: usize) -> bool {
     if level < MAX_LOOPS {
         loop_label[level] = node.endToken
         loop_bindings[level] = binding_count
+    } else {
+        sayLimit(node_index, "this loop is nested deeper than 32 loops: the ownership rules do not follow what its `break` and `continue` leave")
     }
     var entry: [MAX_BINDINGS]u8 = undefined
     var text_moved: [MAX_BINDINGS]bool = undefined
+    var defer_moved: [MAX_BINDINGS]bool = undefined
     const count = binding_count
     unsafe { saveStates(@ptrCast([*]u8, &entry)) }
     var index: usize = 0
     while index < count {
         text_moved[index] = binding_text_moved[index]
+        defer_moved[index] = binding_defer_moved[index]
         index += 1
     }
     const reaches_back = walkLoopBody(node_index, level)
@@ -1024,9 +1127,14 @@ fn walkLoop(node_index: usize) -> bool {
     // outside that entered initialized must arrive initialized.
     var differs = false
     var refused_here: [MAX_BINDINGS]bool = undefined
+    // (What a binding refused here is after the loop: moved on the paths
+    // that ran the body.)
+    var moved_here: [MAX_BINDINGS]bool = undefined
+    var moved_state: [MAX_BINDINGS]u8 = undefined
     index = 0
     while index < count {
         refused_here[index] = false
+        moved_here[index] = false
         if reaches_back && binding_state[index] != entry[index] {
             if entry[index] == INITIALIZED {
                 const moved_at = binding_moved_at[index]
@@ -1034,8 +1142,16 @@ fn walkLoop(node_index: usize) -> bool {
                     const name = symbols_module.symbolAt(symbols, binding_name[index])
                     warnAt(moved_at, "loop", words("`", name.*.namePointer[0..name.*.nameLength], "` is moved inside a loop: the next iteration would move it again"), "declare it inside the loop, or give it a value again before the loop's next turn")
                 }
-                if moved_at != NONE && binding_moved_by_deinit[index] { table.unmarkDeinitMove(@intFromPtr(nodes), moved_at) }
-                // (Said once: the body is not read again for it.)
+                if moved_at != NONE && binding_moved_by_deinit[index] {
+                    table.unmarkDeinitMove(@intFromPtr(nodes), moved_at)
+                    // (The body is read again so that every explicit
+                    // `deinit` of it in this loop stays the call it was,
+                    // not the last one alone.)
+                    if !binding_loop_refused[index] { differs = true }
+                }
+                moved_here[index] = true
+                moved_state[index] = binding_state[index]
+                // (Said once: the head keeps it initialized.)
                 refused_here[index] = !binding_loop_refused[index]
                 binding_loop_refused[index] = true
             } else {
@@ -1055,11 +1171,16 @@ fn walkLoop(node_index: usize) -> bool {
         }
     }
     if differs {
-        // The second reading, from the merged head.
+        // The second reading, from the merged head. What the first one
+        // met at its `@move` in the body (a copyable local, a loop's
+        // capture) is met anew: the first reading's move of it is not a
+        // move before this one.
+        binding_count = count
         unsafe { restoreStates(@ptrCast([*]const u8, &entry), count) }
         index = 0
         while index < count {
             binding_text_moved[index] = text_moved[index]
+            binding_defer_moved[index] = defer_moved[index]
             index += 1
         }
         const again = walkLoopBody(node_index, level)
@@ -1088,6 +1209,14 @@ fn walkLoop(node_index: usize) -> bool {
             unsafe { mergeStates(@ptrCast([*]const u8, &breaks), count) }
         }
     }
+    // A binding moved in the body and refused for it is, after the loop,
+    // moved on the paths that ran the body: a use of it there was refused
+    // by the order of the text before, and is.
+    index = 0
+    while index < count && index < binding_count {
+        if moved_here[index] { binding_state[index] = mergeState(binding_state[index], moved_state[index]) }
+        index += 1
+    }
     return !endless || had_breaks
 }
 
@@ -1109,7 +1238,7 @@ fn walkDeclaration(node_index: usize) -> void {
     if !found.0 { return }
     const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
     if !isNoncopy(type_id) || kindOf(type_id) == types_module.Kind.function { return }
-    const tracked = track(found.1, state, hasDrop(type_id, 0), block_depth)
+    const tracked = track(found.1, state, hasDrop(type_id, 0), block_depth, node_index)
 }
 
 fn walkDefer(node_index: usize) -> void {
@@ -1196,6 +1325,7 @@ fn walkBlock(block_index: usize) -> bool {
                 binding_name[kept] = binding_name[index]
                 binding_state[kept] = binding_state[index]
                 binding_text_moved[kept] = binding_text_moved[index]
+                binding_defer_moved[kept] = binding_defer_moved[index]
                 binding_drop[kept] = binding_drop[index]
                 binding_block[kept] = binding_block[index]
                 binding_defer[kept] = binding_defer[index]
@@ -1217,7 +1347,7 @@ fn walkBlock(block_index: usize) -> bool {
 // an error just before (its notes are in the table). The errors it found:
 // uses of a value that today's compiler refuses too. Its warnings are in
 // the warning channel (diagnostic.mlx).
-pub fn function(function_source: []const u8, function_path: []const u8, function_tokens: Buffer, function_nodes: *NodeStore, function_types: *TypeStore, function_symbols: *SymbolStore, declaration: usize) -> usize {
+pub fn function(function_source: []const u8, function_path: []const u8, function_tokens: Buffer, function_nodes: *NodeStore, function_types: *TypeStore, function_symbols: *SymbolStore, declaration: usize, owner_type: usize) -> usize {
     source = function_source
     path = function_path
     tokens = function_tokens
@@ -1234,11 +1364,16 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
     lost_node = NONE
     refused_count = 0
     field_count = 0
+    limit_said = false
     const node = get(declaration)
     function_name_pointer = declarations.tokenPointer(source, tokens, node.mainToken)
     function_name_length = lexer.tokenAt(tokens, node.mainToken).length
-    // The by-value parameters of a non-copyable type.
-    own_deinit = tokenIs(node.mainToken, "deinit")
+    // The by-value parameters of a non-copyable type. And whether this is
+    // a type's own `deinit`, the method its automatic drop runs: a
+    // method named `deinit` whose first parameter points to its type (a
+    // function of a module with that name, or one that is given another
+    // type's value, drops no field of it).
+    own_deinit = tokenIs(node.mainToken, "deinit") && owner_type != 0
     self_symbol = NONE
     var parameter = node.lhs
     var first = true
@@ -1247,12 +1382,22 @@ pub fn function(function_source: []const u8, function_path: []const u8, function
         if found.0 {
             const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
             if first { self_symbol = found.1 }
-            if isNoncopy(type_id) && kindOf(type_id) != types_module.Kind.function { const tracked = track(found.1, INITIALIZED, hasDrop(type_id, 0), 0) }
+            if isNoncopy(type_id) && kindOf(type_id) != types_module.Kind.function { const tracked = track(found.1, INITIALIZED, hasDrop(type_id, 0), 0, parameter) }
         }
         first = false
         parameter = get(parameter).next
     }
     if own_deinit && self_symbol == NONE { own_deinit = false }
+    if own_deinit {
+        const receiver = pointee(symbols_module.symbolAt(symbols, self_symbol).*.typeId)
+        if receiver == 0 {
+            own_deinit = false
+        } else {
+            const owner = types_module.get(types, owner_type)
+            const pointed = types_module.get(types, receiver)
+            if pointed.*.kind != owner.*.kind || pointed.*.bits != owner.*.bits { own_deinit = false }
+        }
+    }
     const falls = walkBlock(node.rhs)
     return errors
 }
