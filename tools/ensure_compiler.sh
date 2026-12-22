@@ -1514,8 +1514,36 @@ stores_integers_at_their_size() {
     passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
 }
 
+# Whether $1 has the warning channel and the ownership rules (Smart
+# Threads L0, spec/00-language/ownership.xml): tests/threads/
+# warning_channel.mlx compiles with exit status 0, its two MLX-W6002
+# warnings and the line that counts them, and its program exits 13;
+# `--report=ownership` lists a warning with its function; and
+# tests/threads/drop_once_runtime.mlx exits 13 (an explicit `x.deinit()`
+# is a move of `x`: older compilers ran the automatic drop after it, a
+# second `deinit` of the one value, and said nothing of the copies).
+warns_of_ownership() {
+    local probe output="" report="" status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/warning_channel.mlx -o "$probe/warned" 2>&1) \
+        && [[ "$output" == *"warning_channel.mlx:21:18: warning: MLX-W6002: "* && "$output" == *"warnings: 2 (W6002: 2)" ]] \
+        && report=$("$1" --quiet --report=ownership tests/threads/warning_channel.mlx 2> /dev/null) \
+        && [[ "$report" == *"W6002 copy tests/threads/warning_channel.mlx:21:18 twice"* ]] \
+        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1; then
+        "$probe/warned" > /dev/null 2>&1 || status=$?
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/dropped" > /dev/null 2>&1 || status=$?
+        fi
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
 # Whether $1 keeps the raw boundary (Smart Threads step L1; spec
-# unsafe.xml, RawBoundary): tests/threads/raw_boundary_runtime.mlx, which
+# unsafe.xml, RawBoundary): tests/threads/unsafe_fn_runtime.mlx, which
 # declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
 # R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
 # names the calls of an `unsafe fn` outside unsafe in
@@ -1524,7 +1552,7 @@ stores_integers_at_their_size() {
 keeps_the_raw_boundary() {
     local probe status=0 ok=0 report
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    if "$1" --quiet tests/threads/raw_boundary_runtime.mlx -o "$probe/run" > /dev/null 2>&1; then
+    if "$1" --quiet tests/threads/unsafe_fn_runtime.mlx -o "$probe/run" > /dev/null 2>&1; then
         "$probe/run" > /dev/null 2>&1 || status=$?
     else
         status=1
@@ -1631,6 +1659,7 @@ probes=(
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
+    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move"
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, and --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce)"
 )
 

@@ -1408,6 +1408,63 @@ second old) and
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
 
+## Smart Threads, phase B: step 14, L0, parts 1 and 2 (branch wt-threads-lang)
+
+The warning channel and the ownership rules as warnings
+(docs/internals/threads/SMART-THREADS.md 4.3, step 14, "As built";
+spec/00-language/ownership.xml: the copy rule, the drop rule, a move
+state per path; spec/02-compiler/diagnostics.xml's <WarningChannel>).
+Part 3, the migration of the sources, waits at gate G1: no source of
+the tree is changed.
+
+- A warning does not refuse a program: it is rendered as an error is
+  (`--quiet`: its first line), counted in one line after the last
+  (`warnings: N (W6002: n)`), and the exit status stays. Every warning
+  is recorded with its rule and the function it lies in;
+  `mlx4 --report=ownership FILE` prints them.
+- `mlx build` shows an Mlx step's warnings when its job ends, keeps
+  them in the step's entry of the result cache and shows the same lines
+  again when the step comes from the cache; `--verbose` shows a current
+  step's. A dry run with `--verbose` prints each Mlx step's compiler
+  line (docs/reference/build-system.md).
+- MLX-W6002 is what the rules newly refuse for the types that exist:
+  a non-copyable place passed, assigned, put into a literal, read
+  through `p.*`, `a[i]` or `o.?`, a by-value receiver, `for o in`; a
+  fresh value with a `deinit` that is not bound; an explicit `deinit`
+  that is no move of a whole local; an assignment over a binding that
+  still holds a value; a `try` after a moved argument; a move a `defer`
+  forbids; a move in a loop; a use of what one path moved; `@bitCast`
+  of a non-copyable type outside `unsafe`. What was refused before is
+  an error as before (MLX-E6001, MLX-E6002).
+- **One change of what programs do**: an explicit `x.deinit()` on a
+  whole local is a move of `x`: the automatic drop no longer follows it
+  (it ran `deinit` a second time). 8 places: settings/colours.mlx:247,
+  nebula/actions/file.mlx:452, nebula/io/formats.mlx:580,
+  std/src/git.mlx:1175 and 1178, tests/387, 388 and 389. The programs:
+  nebula and control (host and brixOS), mlx-build-number, tests 387,
+  388, 389, 413. Every other program of the identity list is byte for
+  byte what the base compiler builds ((Ic): 736 of 744 the same, the 8
+  excepted), and so are the 168 other Mlx steps of build.mlx.
+- The counts for G1 (`tools/check_copies.sh`, every Mlx step of
+  build.mlx, 351 programs): 110 places in 30 files, all explicit
+  `deinit` calls (64 in a `defer`, 43 on a field outside its owner's
+  `deinit`, 2 through a pointer, 1 on no local binding): nebula 63,
+  libvoyager.so 39, comet 18, control 17, libmlxwebport.so 7,
+  nebula-icon 6; projects/nebula 63, std/src 29 (ui/chooser.mlx 17,
+  xdg/open.mlx 12), projects/voyager 10, the WebKit port 7, comet 1.
+  With the numbered tests 132 places, one a copy (tests/387).
+- tests/run_ownership.sh (39 checks), 19 fixtures in tests/threads,
+  tools/ensure_compiler.sh's probe `warns_of_ownership`,
+  tools/check_build.sh's dry-run lines.
+
+Open: the body of a generic function is not read; arrays, optionals
+and error unions of non-copyable types are copyable to the type store
+(a whole value of one passed twice is not spoken of) and are not
+dropped automatically; a function's walk tracks 96 bindings; a
+module's variable keeps the order of the text; (S), (P) and
+tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
+check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and

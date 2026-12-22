@@ -22,11 +22,10 @@
 # counted, not refused, without --raw-boundary=enforce: std's own sites
 # are in every report here, and only the fixture's lines are compared.
 #
-# Waiting for the join with step L0 (the warning channel), each said as
-# `wait` and not counted as passed:
-#   - w7006_raw_system_call.mlx as a warning line of a plain compile and
-#     in the summary `warnings: N (W7006: n)`;
-#   - w7004_spawn_thread_brixos.mlx likewise for MLX-W7004.
+# The warnings (MLX-W7006 for a call of an extern("syscall") function
+# outside unsafe, MLX-W7004 for @spawnThread built for brixOS) go to the
+# warning channel of step L0 with --raw-boundary=enforce, and are sites of
+# the report without it.
 #
 #   tests/run_raw_boundary.sh [compiler]
 set -euo pipefail
@@ -37,11 +36,9 @@ compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 failures=0
-waiting=0
 
 pass() { echo "ok   $1"; }
 fail() { echo "FAIL $1"; failures=$((failures + 1)); }
-waits() { echo "wait $1"; waiting=$((waiting + 1)); }
 
 # The words MLX-E7004 says for a rule (the start of its message, or what
 # it holds).
@@ -126,27 +123,46 @@ runs() {
     if [[ -z $found ]]; then pass "$name: no site of its own"; else fail "$name: sites in a file that has all inside unsafe: $found"; fi
 }
 
-for name in e7004_spawn_thread e7004_arena_switch e7004_align_cast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fill_word e7004_table_os e7004_heap_fields e7004_bit_cast e7004_union_members e7004_tagged_union e7004_atomic_pointer_arithmetic; do
+for name in e7004_spawn_outside_unsafe e7004_arena_switch e7004_aligncast e7004_unsafe_fn_call e7004_unsafe_fn_pointer e7004_fillword e7004_heap_pointer e7004_table_os e7004_heap_fields e7004_turns_literal e7004_bitcast_address e7004_union_member e7004_tagged_union_store e7004_atomic_pointer_arithmetic; do
     reports "$name"
     refuses "$name"
 done
 
-# The warnings: sites of the report; a plain compile is not refused, and
-# neither is one with --raw-boundary=enforce.
+# The warnings (MLX-W7006, MLX-W7004): sites of the report; with
+# --raw-boundary=enforce they are said on the warning channel, each at its
+# line, counted in the compile's `warnings:` line, and refuse nothing.
+# Without it a compile says none of them (until the tree's own sources
+# are wrapped: gate G1).
+# warned NAME CODE [OPTIONS]
+warned() {
+    local name=$1 code=$2 file=tests/threads/$1.mlx output status=0 count missing="" mark rule line
+    shift 2
+    if ! output=$("$compiler" --quiet --raw-boundary=enforce "$@" "$file" -o "$work/$name" 2>&1); then
+        fail "$name: refused with --raw-boundary=enforce: $(head -3 <<< "$output")"
+        return
+    fi
+    count=0
+    while read -r mark rule line; do
+        count=$((count + 1))
+        grep -F "$file:$line:" <<< "$output" | grep -qF "warning: MLX-$code: " || missing+=" $line"
+    done < <(marks "$file")
+    if [[ -z $missing && "$output" == *"warnings: $count ($code: $count)" ]]; then
+        pass "$name: MLX-$code at each marked line, \`warnings: $count ($code: $count)\`, and the compile is not refused"
+    else
+        fail "$name: no MLX-$code at line$missing, or no \`warnings: $count ($code: $count)\` line: $(tail -1 <<< "$output")"
+    fi
+    output=$("$compiler" --quiet "$@" "$file" -o "$work/$name" 2>&1) || status=1
+    if [[ $status -eq 0 && -z $output ]]; then pass "$name: a compile without --raw-boundary=enforce says nothing"; else fail "$name: a plain compile said: $(head -2 <<< "$output")"; fi
+}
 reports w7006_raw_system_call
+warned w7006_raw_system_call W7006
 status=0
-"$compiler" --quiet --raw-boundary=enforce tests/threads/w7006_raw_system_call.mlx -o "$work/w7006" 2> "$work/w7006.err" || status=1
-if [[ $status -eq 0 ]]; then
-    "$work/w7006" > /dev/null || status=$?
-    if [[ $status -eq 13 ]]; then pass "w7006_raw_system_call: a warning, not refused (also with --raw-boundary=enforce), and it runs"; else fail "w7006_raw_system_call exited $status"; fi
-else
-    fail "w7006_raw_system_call: refused: $(head -3 "$work/w7006.err")"
-fi
-waits "w7006_raw_system_call: the MLX-W7006 line and the summary of a plain compile (the warning channel is step L0's: the join)"
-reports w7004_spawn_thread_brixos --target=x86_64-brixos
-found=$(sites tests/threads/w7004_spawn_thread_brixos.mlx) || found="the report failed"
-if [[ -z $found ]]; then pass "w7004_spawn_thread_brixos: no MLX-W7004 when built for Linux"; else fail "w7004_spawn_thread_brixos: sites when built for Linux: $found"; fi
-waits "w7004_spawn_thread_brixos: the MLX-W7004 line of a plain compile (the warning channel is step L0's: the join)"
+"$work/w7006_raw_system_call" > /dev/null || status=$?
+if [[ $status -eq 13 ]]; then pass "w7006_raw_system_call runs"; else fail "w7006_raw_system_call exited $status"; fi
+reports w7004_spawn_brixos --target=x86_64-brixos
+warned w7004_spawn_brixos W7004 --target=x86_64-brixos
+found=$(sites tests/threads/w7004_spawn_brixos.mlx) || found="the report failed"
+if [[ -z $found ]]; then pass "w7004_spawn_brixos: no MLX-W7004 when built for Linux"; else fail "w7004_spawn_brixos: sites when built for Linux: $found"; fi
 
 # An `unsafe fn` where a `fn` is wanted: refused in every mode, at each
 # line marked `refused`.
@@ -171,8 +187,9 @@ else
     fail "blocking_modifier_refused: $output"
 fi
 
-runs raw_boundary_runtime
-runs raw_boundary_std_runtime
+runs unsafe_fn_runtime
+runs blocking_modifier_runtime
+runs turns_undefined_runtime
 
 # The tests the step leaves as they were.
 for name in 298_spawn_thread_runtime 315_tinypage_runtime 390_heap_runtime; do
@@ -199,7 +216,7 @@ else
 fi
 
 if [[ $failures -ne 0 ]]; then
-    echo "run_raw_boundary.sh: $failures failure(s), $waiting waiting for the join"
+    echo "run_raw_boundary.sh: $failures failure(s)"
     exit 1
 fi
-echo "run_raw_boundary.sh: all checks passed, $waiting waiting for the join"
+echo "run_raw_boundary.sh: all checks passed"

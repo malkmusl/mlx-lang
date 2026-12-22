@@ -18,6 +18,7 @@ const unknown_names = @import("./unknown_names.mlx")
 const array_lengths = @import("./array_lengths.mlx")
 const type_names = @import("./type_names.mlx")
 const comptime_faults = @import("./comptime_faults.mlx")
+const ownership_table = @import("./ownership_table.mlx")
 const unsafe_boundary = @import("./unsafe_boundary.mlx")
 
 pub const Buffer = lexer.Buffer
@@ -269,13 +270,20 @@ fn moduleMemberSymbol(source: []const u8, path: []const u8, tokens: Buffer, node
     return -> (false, 0)
 }
 
+// The type of an assignment's target that is a moved module-level value
+// (typing its name says "use of moved value"): the assignment gives it a
+// value again.
 fn reinitializationTarget(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize) -> (TypeId, TypeId) {
+    if node_index == ast.NONE { return -> (0, 0) }
     const target = ast_store.Store.get(nodes, node_index)
     if target.tag != ast.Tag.identifier { return -> (0, 0) }
     const token = lexer.tokenAt(tokens, target.mainToken)
     const found = symbols_module.lookup(scope, tokenPointer(source, tokens, target.mainToken), token.length)
     if !found.0 { return -> (0, 0) }
-    return -> (symbols_module.symbolAt(symbols, found.1).*.typeId, 0)
+    const symbol = symbols_module.symbolAt(symbols, found.1)
+    if symbol.*.state != symbols_module.State.moved { return -> (0, 0) }
+    symbol.*.state = symbols_module.State.initialized
+    return -> (symbol.*.typeId, 0)
 }
 
 fn aggregateFunctionFlags(node: Node) -> usize {
@@ -912,7 +920,7 @@ fn bindBreakLocal(source: []const u8, path: []const u8, tokens: Buffer, nodes: *
     if local_type == 0 { return }
     const token = lexer.tokenAt(tokens, node.mainToken)
     const pointer = tokenPointer(source, tokens, node.mainToken)
-    const flags = if node.tag == ast.Tag.constant_declaration { symbols_module.FLAG_CONSTANT } else { 0 }
+    const flags = if node.tag == ast.Tag.constant_declaration { symbols_module.FLAG_CONSTANT | symbols_module.FLAG_LOCAL } else { symbols_module.FLAG_LOCAL }
     var local = symbols_module.create(pointer, token.length, declaration, local_type, value_type, flags, symbols_module.State.initialized)
     const local_index = symbols_module.append(symbols, &local)
     const defined = symbols_module.define(scope, pointer, token.length, local_index)
@@ -1588,7 +1596,7 @@ fn guardedPlace(source: []const u8, path: []const u8, tokens: Buffer, nodes: *No
         const part = ast_store.Store.get(nodes, at)
         if part.tag != ast.Tag.field_expression && part.tag != ast.Tag.index_expression { return -> (false, 0, 0) }
         if part.lhs == ast.NONE || ast_store.Store.get(nodes, part.lhs).tag == ast.Tag.named_type { return -> (false, 0, 0) }
-        const base = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, part.lhs, return_type)
+        const base = expressionTyped(source, path, tokens, nodes, types, symbols, scope, part.lhs, return_type)
         if base.0 == 0 { return -> (false, 0, 0) }
         if part.tag == ast.Tag.field_expression {
             if unsafe_boundary.placeKind(types, path, base.0) != unsafe_boundary.PLACE_FREE { return -> (true, part.mainToken, base.0) }
@@ -1621,7 +1629,16 @@ fn noteCall(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeSt
     if types_module.isUnsafeFunction(types, callee_type) { unsafe_boundary.call(source, path, tokens, types, token, callee_type, false, "", "", false, false) }
 }
 
+// The type of an expression (and, of one that names a type, that type).
+// What it finds is also left for the ownership walk, which reads a
+// function's body once after it is typed (ownership_table.mlx).
 pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> (TypeId, TypeId) {
+    const typed = expressionTyped(source, path, tokens, nodes, types, symbols, scope, node_index, return_type)
+    if typed.0 != 0 { ownership_table.noteType(@intFromPtr(nodes), node_index, typed.0) }
+    return typed
+}
+
+fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> (TypeId, TypeId) {
     if node_index == ast.NONE { return -> (0, 0) }
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.integer_literal || node.tag == ast.Tag.character_literal {
@@ -1629,7 +1646,14 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
     }
     if node.tag == ast.Tag.float_literal { return -> (types_module.primitive(types, types_module.Kind.comptime_float_type), 0) }
     if node.tag == ast.Tag.boolean_literal { return -> (types_module.primitive(types, types_module.Kind.bool_type), 0) }
-    if node.tag == ast.Tag.unsafe_expression { return expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
+    if node.tag == ast.Tag.unsafe_expression {
+        // (`unsafe { expression }`: what is typed in it is inside unsafe.)
+        const outside = scope.*.insideUnsafe
+        scope.*.insideUnsafe = true
+        const inside = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
+        scope.*.insideUnsafe = outside
+        return inside
+    }
     if node.tag == ast.Tag.null_literal { return -> (types_module.primitive(types, types_module.Kind.null_type), 0) }
     if node.tag == ast.Tag.undefined_literal { return -> (types_module.primitive(types, types_module.Kind.undefined_type), 0) }
     if node.tag == ast.Tag.string_literal || node.tag == ast.Tag.byte_string_literal {
@@ -1716,13 +1740,30 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             if !module_model.hasImportType(node.extra) { return -> (0, 0) }
             return -> (module_model.decodeImportType(node.extra), 0)
         }
+        // `@move(binding)`: a binding's name. What state a local or a
+        // parameter is in (moved already, on one path only) is the
+        // ownership walk's to say (sema/ownership.mlx): typing reads an
+        // expression more than once and in no path's order. A
+        // module-level value has no path: it is moved from here on in
+        // the text, as ever.
         if builtin_kind == builtins.Kind.move && node.lhs != ast.NONE {
             const source_node = ast_store.Store.get(nodes, node.lhs)
             if source_node.tag != ast.Tag.identifier { return -> (0, 0) }
             const source_token = lexer.tokenAt(tokens, source_node.mainToken)
             const source_symbol = symbols_module.lookup(scope, tokenPointer(source, tokens, source_node.mainToken), source_token.length)
-            const move_token = lexer.tokenAt(tokens, node.mainToken)
-            if !source_symbol.0 || !symbols_module.markMoved(symbols_module.symbolAt(symbols, source_symbol.1), move_token.start, move_token.length) { return -> (0, 0) }
+            if !source_symbol.0 { return -> (0, 0) }
+            const moved_symbol = symbols_module.symbolAt(symbols, source_symbol.1)
+            if moved_symbol.*.flags & (symbols_module.FLAG_LOCAL | symbols_module.FLAG_PARAMETER) == 0 {
+                const move_token = lexer.tokenAt(tokens, node.mainToken)
+                if !symbols_module.markMoved(moved_symbol, move_token.start, move_token.length) { return -> (0, 0) }
+            }
+        }
+        // `@bitCast` from or to a non-copyable type makes a second owner
+        // or takes one apart: it needs `unsafe` (said by the walk).
+        if builtin_kind == builtins.Kind.bitCast && !scope.*.insideUnsafe {
+            const target_copyable = first_value_type == 0 || types_module.get(types, first_value_type).*.copyability == types_module.Copyability.copyable
+            const source_copyable = second_type == 0 || types_module.get(types, second_type).*.copyability == types_module.Copyability.copyable
+            if !target_copyable || !source_copyable { ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.BITCAST_OUTSIDE_UNSAFE) }
         }
         if builtin_kind == builtins.Kind.Vector && node.lhs != ast.NONE && second_value_type != 0 {
             // (Its lane count is any integer known at compile time: a
@@ -1799,12 +1840,15 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         }
         analyzeAhead(source, path, tokens, nodes, types, symbols, scope, found.1)
         const symbol = symbols_module.symbolAt(symbols, found.1)
+        // (A module-level value after its `@move`. Whether a local still
+        // holds its value here is the ownership walk's to say.)
         if symbol.*.state == symbols_module.State.moved || symbol.*.state == symbols_module.State.partially_moved {
             reportOwnership(source, path, tokens, node, diagnostic.Code.use_after_move, "use of moved value")
             reportMovedHere(source, path, symbol.*.movedAtByte, symbol.*.movedAtLength)
             const moved_help = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, token.start, token.start + token.length, "reinitialize the value before using it again, or avoid moving it more than once"), path, source)
             return -> (0, 0)
         }
+        ownership_table.noteSymbol(@intFromPtr(nodes), node_index, found.1)
         return -> (symbol.*.typeId, symbol.*.valueTypeId)
     }
     if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
@@ -2100,11 +2144,10 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             return -> (types_module.primitive(types, types_module.Kind.void_type), 0)
         }
         const guarded_before = unsafe_boundary.guardedFields()
-        var left = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
-        if operator == lexer.Kind.equal {
-            const reinitialized = reinitializationTarget(source, path, tokens, nodes, symbols, scope, node.lhs)
-            if reinitialized.0 != 0 { left = reinitialized }
-        }
+        // (A moved module-level value assigned again holds a value again:
+        // its name is not typed as a use.)
+        var left = reinitializationTarget(source, path, tokens, nodes, symbols, scope, if operator == lexer.Kind.equal { node.lhs } else { ast.NONE })
+        if left.0 == 0 { left = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) }
         const guarded_after = unsafe_boundary.guardedFields()
         const right = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
         if left.0 == 0 || right.0 == 0 { return -> (0, 0) }
@@ -2118,14 +2161,6 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
             const stepping = predicates.isPointerStep(types, operator, left.0, right.0)
             if !isAddressable(nodes, node.lhs) || !isMutable(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type) || (!stepping && (!types_module.isCoercible(types, right.0, left.0) || literal_fit.misfit(source, tokens, nodes, types, node.rhs, left.0))) { return -> (0, 0) }
             if operator != lexer.Kind.equal && !stepping && !predicates.isNumeric(types, left.0) && !predicates.isInteger(types, left.0) { return -> (0, 0) }
-            if operator == lexer.Kind.equal {
-                const target = ast_store.Store.get(nodes, node.lhs)
-                if target.tag == ast.Tag.identifier {
-                    const target_token = lexer.tokenAt(tokens, target.mainToken)
-                    const target_symbol = symbols_module.lookup(scope, tokenPointer(source, tokens, target.mainToken), target_token.length)
-                    if target_symbol.0 { symbols_module.symbolAt(symbols, target_symbol.1).*.state = symbols_module.State.initialized }
-                }
-            }
             return -> (types_module.primitive(types, types_module.Kind.void_type), 0)
         }
         if predicates.isComparison(operator) {
@@ -2166,6 +2201,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         noteCall(source, path, tokens, nodes, types, symbols, node, callee.0, callee_symbol.0, callee_symbol.1)
         var receiver: usize = ast.NONE
         if callee_symbol.0 {
+            ownership_table.noteSymbol(@intFromPtr(nodes), node_index, callee_symbol.1)
             const referenced_symbol = symbols_module.symbolAt(symbols, callee_symbol.1)
             const callee_node = ast_store.Store.get(nodes, node.lhs)
             if referenced_symbol.*.ownerTypeId != 0 && callee_node.tag == ast.Tag.field_expression && callee_node.lhs != ast.NONE {
@@ -2191,6 +2227,9 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
                     const place = guardedPlace(source, path, tokens, nodes, types, symbols, scope, receiver, return_type)
                     if place.0 { unsafe_boundary.address(source, path, tokens, types, place.1, place.2) }
                 }
+                ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.RECEIVER_POINTER)
+            } else {
+                ownership_table.noteFlag(@intFromPtr(nodes), node_index, ownership_table.RECEIVER_VALUE)
             }
         }
         var argument = node.rhs
@@ -2223,6 +2262,7 @@ pub fn expressionWithReturn(source: []const u8, path: []const u8, tokens: Buffer
         if condition.0 != types_module.primitive(types, types_module.Kind.bool_type) { return -> (0, 0) }
         const condition_value = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, node.lhs, 1000000)
         if condition_value.kind == comptime_module.Kind.boolean {
+            ownership_table.noteFlag(@intFromPtr(nodes), node_index, if condition_value.integer != 0 { ownership_table.TAKEN_THEN } else { ownership_table.TAKEN_ELSE })
             return expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, if condition_value.integer != 0 { node.rhs } else { node.extra }, return_type)
         }
         const then_value = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
