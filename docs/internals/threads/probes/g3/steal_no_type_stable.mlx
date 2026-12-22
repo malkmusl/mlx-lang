@@ -23,9 +23,10 @@
 // one 8-byte word, as the free list's head).
 //
 // What is checked, after every step:
-//   1 POSITION  a steal or a pop took index t of the deque and came back
-//               with an entry that is not the one at t (that one is lost,
-//               the returned one is seen twice)
+//   1 POSITION  a steal took index t of the deque and came back with an
+//               entry that is not the one at t, or with none (that one is
+//               lost, the returned one is seen twice; a pop reads its own
+//               buffer at the index it takes, and DOUBLE covers it)
 //   2 OTHER     a claim succeeded on a record that holds another job than
 //               the entry's
 //   3 TWICE     a job ran twice
@@ -34,6 +35,8 @@
 //   6 FREED     a thief read a buffer that a grow had given back
 //   7 STUCK     no thread can move and the owner has not ended
 //   8 LOST      every thread ended and a job never ran
+//  10 DOUBLE    a job's entry was taken twice (by a pop and a steal, or
+//               two steals): every job is pushed once
 // Exits 13 when every state passes; 2 at the first fault, with the
 // interleaving that leads to it; 3 when the table of states is full.
 //
@@ -50,6 +53,18 @@
 //                           taken again, its header set up anew)
 //   CLAIM_FIRST = false     the thief reads the job's scope (its cancel
 //                           word) between its two compare-exchanges
+//   TAKE_CLAIMS = false     a pop or a steal that won its entry runs the job
+//                           without the compare-exchange on the job's word
+//                           (the deque gives each entry to one taker, but
+//                           the joiner claims jobs outside the deque)
+// and the order of the deque's own steps, which RT 2.4's fences keep (in a
+// model that is sequentially consistent a fence left out is its two
+// accesses in the other order):
+//   PUSH_ORDER = false      a push stores `bottom` before the entry
+//   POP_ORDER = false       a pop loads `top` before its store of `bottom`
+//                           (x86 does that to a store and a later load
+//                           without the fence)
+//   STEAL_ORDER = false     a steal loads `bottom` before `top`
 const bootstrap = @import("../../../../../std/bootstrap/root.mlx")
 const linux = bootstrap.linux
 
@@ -58,6 +73,10 @@ const TYPE_STABLE: bool = false
 const KEEP_BUFFER: bool = true
 const KEEP_INDEX: bool = true
 const CLAIM_FIRST: bool = true
+const TAKE_CLAIMS: bool = true
+const PUSH_ORDER: bool = true
+const POP_ORDER: bool = true
+const STEAL_ORDER: bool = true
 
 const ATTEMPTS: u8 = 2
 const THIEVES: usize = 2
@@ -81,6 +100,7 @@ const SUB: usize = 25
 const OT: usize = 26              // the owner's top, bottom, entry
 const OB: usize = 27
 const OE: usize = 28
+const TAKEN: usize = 29           // the jobs whose entry was taken so far, a bit each
 const THIEF: usize = 32           // 8 bytes a thief: PC, T, B, BID, E, LEFT
 const PC: usize = 0
 const TT: usize = 1
@@ -142,6 +162,23 @@ fn claim(s: *[N]u8, record: usize, generation: u8) -> bool {
     return true
 }
 
+// A take of a job's entry by a pop or a steal: each job is pushed once,
+// so its entry is taken once at most. (An index is used again after a pop
+// gave it back; an entry is not.)
+fn taken(s: *[N]u8, job: u8) -> void {
+    const bit = @intCast(u8, 1) << @intCast(u3, job)
+    if (s.*[TAKEN] & bit) != 0 && fault == 0 { fault = 10 }
+    s.*[TAKEN] |= bit
+}
+
+// What a pop or a steal does with the job it won: the claim, or (with
+// TAKE_CLAIMS off) the job taken as running whatever its word says.
+fn takeClaim(s: *[N]u8, record: usize, generation: u8) -> bool {
+    if TAKE_CLAIMS { return claim(s, record, generation) }
+    s.*[STATE + record] = RUNNING
+    return true
+}
+
 // What runs is what the record holds now.
 fn run(s: *[N]u8, record: usize, job: u8) -> void {
     const holds = s.*[HOLDS + record]
@@ -177,13 +214,22 @@ fn next(s: *[N]u8) -> void {
 fn popStep(s: *[N]u8) -> bool {
     const sub = s.*[SUB]
     if sub == 0 {
-        s.*[OB] = s.*[BOTTOM] -% 1
-        s.*[BOTTOM] = s.*[OB]
+        if POP_ORDER {
+            s.*[OB] = s.*[BOTTOM] -% 1
+            s.*[BOTTOM] = s.*[OB]
+        } else {
+            s.*[OT] = s.*[TOP]
+        }
         s.*[SUB] = 1
         return false
     }
     if sub == 1 {
-        s.*[OT] = s.*[TOP]
+        if POP_ORDER {
+            s.*[OT] = s.*[TOP]
+        } else {
+            s.*[OB] = s.*[BOTTOM] -% 1
+            s.*[BOTTOM] = s.*[OB]
+        }
         s.*[SUB] = 2
         return false
     }
@@ -198,12 +244,14 @@ fn popStep(s: *[N]u8) -> bool {
         }
         s.*[OE] = entryAt(s, s.*[CUR], b)
         if t < b {
+            taken(s, s.*[OE])
             s.*[SUB] = 4
             return false
         }
         // The last entry: a compare-exchange on top against the thieves.
         if s.*[TOP] == t {
             s.*[TOP] = t + 1
+            taken(s, s.*[OE])
             s.*[SUB] = 3
         } else {
             s.*[OE] = 0
@@ -220,7 +268,7 @@ fn popStep(s: *[N]u8) -> bool {
     const job = s.*[OE]
     const record = @intCast(usize, jobRecord[job])
     if sub == 4 {
-        if claim(s, record, generationFor(s, job)) {
+        if takeClaim(s, record, generationFor(s, job)) {
             s.*[SUB] = 5
             return false
         }
@@ -280,11 +328,19 @@ fn ownerStep(s: *[N]u8) -> void {
             return
         }
         if sub == 2 {
-            s.*[slot(s, s.*[CUR], s.*[OB])] = job
+            if PUSH_ORDER {
+                s.*[slot(s, s.*[CUR], s.*[OB])] = job
+            } else {
+                s.*[BOTTOM] = s.*[OB] + 1
+            }
             s.*[SUB] = 3
             return
         }
-        s.*[BOTTOM] = s.*[OB] + 1
+        if PUSH_ORDER {
+            s.*[BOTTOM] = s.*[OB] + 1
+        } else {
+            s.*[slot(s, s.*[CUR], s.*[OB])] = job
+        }
         next(s)
         return
     }
@@ -369,12 +425,12 @@ fn thiefStep(s: *[N]u8, k: usize) -> void {
     const pc = s.*[at + PC]
     if pc == 0 {
         s.*[at + LEFT] -= 1
-        s.*[at + TT] = s.*[TOP]
+        if STEAL_ORDER { s.*[at + TT] = s.*[TOP] } else { s.*[at + TB] = s.*[BOTTOM] }
         s.*[at + PC] = 1
         return
     }
     if pc == 1 {
-        s.*[at + TB] = s.*[BOTTOM]
+        if STEAL_ORDER { s.*[at + TB] = s.*[BOTTOM] } else { s.*[at + TT] = s.*[TOP] }
         if s.*[at + TT] >= s.*[at + TB] {
             attemptOver(s, at)
             return
@@ -404,8 +460,9 @@ fn thiefStep(s: *[N]u8, k: usize) -> void {
             return
         }
         s.*[TOP] = t + 1
+        taken(s, s.*[at + TE])
         // Index t is taken: its entry is the one in the buffer in use.
-        if entryAt(s, s.*[CUR], t) != s.*[at + TE] && fault == 0 { fault = 1 }
+        if (entryAt(s, s.*[CUR], t) != s.*[at + TE] || s.*[at + TE] == 0) && fault == 0 { fault = 1 }
         s.*[at + PC] = if CLAIM_FIRST { 6 } else { 5 }
         return
     }
@@ -418,7 +475,7 @@ fn thiefStep(s: *[N]u8, k: usize) -> void {
     }
     if pc == 6 {
         if s.*[ENDED + @intCast(usize, jobScope[job])] != 0 || s.*[HOLDS + record] != job { windowsSeen += 1 }
-        if claim(s, record, generationFor(s, job)) {
+        if takeClaim(s, record, generationFor(s, job)) {
             thiefClaims += 1
             s.*[at + PC] = 7
             return
@@ -528,7 +585,7 @@ fn explore(s: *[N]u8, depth: usize) -> void {
 
 const opName: [8][]const u8 = [8][]const u8{ "", "spawn job ", "push job ", "pop", "join job ", "drain", "end scope ", "end" }
 const pcName: [9][]const u8 = [9][]const u8{ "reads top", "reads bottom", "reads the buffer's pointer", "reads the entry", "compare-exchange on top", "reads the job's scope", "claims (compare-exchange on the job)", "runs the job", "stores done" }
-const faultName: [10][]const u8 = [10][]const u8{ "", "POSITION: a steal or pop came back with an entry that is not the one at the index it took", "OTHER: a claim succeeded on a record that holds another job than the entry's", "TWICE: a job ran twice", "SCOPE: a job ran after its scope ended", "DEADREAD: a thief read a scope that had ended", "FREED: a thief read a buffer that a grow gave back", "STUCK: nothing can move and the owner has not ended", "LOST: a job never ran", "model: a second grow" }
+const faultName: [11][]const u8 = [11][]const u8{ "", "POSITION: a steal or pop came back with an entry that is not the one at the index it took", "OTHER: a claim succeeded on a record that holds another job than the entry's", "TWICE: a job ran twice", "SCOPE: a job ran after its scope ended", "DEADREAD: a thief read a scope that had ended", "FREED: a thief read a buffer that a grow gave back", "STUCK: nothing can move and the owner has not ended", "LOST: a job never ran", "model: a second grow", "DOUBLE: a job's entry was taken from the deque twice" }
 
 fn found(depth: usize) -> void {
     write("fault ")
@@ -550,7 +607,10 @@ fn found(depth: usize) -> void {
             write("  thief ")
             number(@intCast(usize, who))
             write(": ")
-            write(pcName[pathOp[k]])
+            // (With STEAL_ORDER off steps 0 and 1 read bottom, then top.)
+            var named = pathOp[k]
+            if !STEAL_ORDER && named < 2 { named = 1 - named }
+            write(pcName[named])
             write(" (its top ")
             number(@intCast(usize, pathSub[k]))
             write(")\n")

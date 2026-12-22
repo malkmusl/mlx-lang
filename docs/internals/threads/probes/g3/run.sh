@@ -32,6 +32,7 @@ for model in $models; do
         variant joinword no_finish_xchg FINISH_XCHG
         variant joinword no_finish_wake FINISH_WAKE
         variant joinword no_recheck RECHECK
+        variant joinword no_finish_last FINISH_LAST
         ;;
     steal)
         variant steal all_on
@@ -40,6 +41,10 @@ for model in $models; do
         variant steal no_keep_buffer KEEP_BUFFER
         variant steal no_keep_index KEEP_INDEX
         variant steal no_claim_first CLAIM_FIRST
+        variant steal no_take_claims TAKE_CLAIMS
+        variant steal no_push_order PUSH_ORDER
+        variant steal no_pop_order POP_ORDER
+        variant steal no_steal_order STEAL_ORDER
         # the wider bound: three steals a thief, a table of 2^25 states
         sed -e "s/^const ATTEMPTS: u8 = 2/const ATTEMPTS: u8 = 3/" -e "s/^const TABLE: usize = 1 << 22/const TABLE: usize = 1 << 25/" steal.mlx > steal_wide.mlx
         variant steal_wide all_on
