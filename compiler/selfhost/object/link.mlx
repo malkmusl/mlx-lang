@@ -493,8 +493,16 @@ fn stubOf(linker: *Linker, name: [*]const u8, length: usize) -> usize {
     return offset
 }
 
-fn patch(linker: *Linker, offset: usize, value: i64) -> void {
+// Patches the rel32 at `offset` with `value`, a displacement to `target`;
+// false (the error set) when it is beyond rel32's reach.
+fn patch(linker: *Linker, offset: usize, value: i64, target: Resolved) -> bool {
+    if !encoder_module.fitsRel32(value) { return outOfReach(linker, target) }
     encoder_module.patch32(linker.*.enc, offset, @intCast(i32, value))
+    return true
+}
+
+fn outOfReach(linker: *Linker, target: Resolved) -> bool {
+    return fail(linker, "a 32-bit displacement out of reach (over 2 GiB) to", target.namePointer, target.nameLength)
 }
 
 fn dataOffsetOf(value: usize, addend: i64) -> usize {
@@ -528,14 +536,12 @@ fn relocateCode(linker: *Linker, object: *Object, relocation: *relocatable.Reloc
         // the program's block first).
         if target.kind != IN_TLS { return fail(linker, "a thread-local reference to a name that is not thread-local data of the program", target.namePointer, target.nameLength) }
         const block = relocatable.alignUp(encoder_module.tlsSize(), encoder_module.tlsAlignment())
-        patch(linker, place, @intCast(i64, target.value) + addend - @intCast(i64, block))
-        return true
+        return patch(linker, place, @intCast(i64, target.value) + addend - @intCast(i64, block), target)
     }
     if target.kind == IN_TLS { return fail(linker, "a thread-local variable referred to other than from the thread pointer", target.namePointer, target.nameLength) }
     if isRelative(kind) {
         if target.kind == IN_CODE {
-            patch(linker, place, @intCast(i64, target.value) + addend - @intCast(i64, place))
-            return true
+            return patch(linker, place, @intCast(i64, target.value) + addend - @intCast(i64, place), target)
         }
         if target.kind == IN_DATA {
             encoder_module.addDataFixupAt(enc, place, dataOffsetOf(target.value, addend + 4))
@@ -552,8 +558,7 @@ fn relocateCode(linker: *Linker, object: *Object, relocation: *relocatable.Reloc
         const opcode = encoder_module.byteAt(enc, place - 1)
         if opcode == 0xE8 || opcode == 0xE9 {
             const stub = stubOf(linker, target.namePointer, target.nameLength)
-            patch(linker, place, @intCast(i64, stub) - @intCast(i64, place + 4))
-            return true
+            return patch(linker, place, @intCast(i64, stub) - @intCast(i64, place + 4), target)
         }
         if opcode == 0x8D && place >= 2 && encoder_module.byteAt(enc, place - 2) == 0x05 {
             encoder_module.setByte(enc, place - 2, 0x8B)
@@ -637,11 +642,14 @@ fn name(text: []const u8) -> [*]const u8 {
 }
 
 // call rel32 to `code_offset`.
-fn callTo(linker: *Linker, code_offset: usize) -> void {
+fn callTo(linker: *Linker, code_offset: usize) -> bool {
     const enc = linker.*.enc
     encoder_module.emit1(enc, 0xE8)
     const after = encoder_module.pos(enc) + 4
-    encoder_module.emitImm32(enc, @intCast(i32, @intCast(i64, code_offset) - @intCast(i64, after)))
+    const distance = @intCast(i64, code_offset) - @intCast(i64, after)
+    if !encoder_module.fitsRel32(distance) { return fail(linker, "a 32-bit displacement out of reach (over 2 GiB) to an init function from", name("__mlxcc_init"), 12) }
+    encoder_module.emitImm32(enc, @intCast(i32, distance))
+    return true
 }
 
 // rax = the address `target` + `addend` stands for.
@@ -651,7 +659,9 @@ fn loadAddress(linker: *Linker, target: Resolved, addend: i64) -> bool {
         // lea rax, [rip + disp32]
         encoder_module.emit3(enc, 0x48, 0x8D, 0x05)
         const after = encoder_module.pos(enc) + 4
-        encoder_module.emitImm32(enc, @intCast(i32, @intCast(i64, target.value) + addend - @intCast(i64, after)))
+        const distance = @intCast(i64, target.value) + addend - @intCast(i64, after)
+        if !encoder_module.fitsRel32(distance) { return outOfReach(linker, target) }
+        encoder_module.emitImm32(enc, @intCast(i32, distance))
         return true
     }
     if target.kind == IN_DATA {
@@ -692,7 +702,7 @@ fn genInit(linker: *Linker) -> bool {
     while index < linker.*.inits.*.length {
         unsafe {
             const offset = @ptrCast(*usize, vector.Vector.at(linker.*.inits.*, index)).*
-            callTo(linker, offset)
+            if !callTo(linker, offset) { return false }
         }
         index += 1
     }
@@ -766,8 +776,17 @@ pub fn link(linker: *Linker) -> bool {
     const main_resolved = resolveSymbol(linker, objectAt(linker, main_symbol.0), main_symbol.1)
     if main_resolved.kind != IN_CODE { return fail(linker, "main is not a function", name("main"), 4) }
     encoder_module.defineSymbolAt(linker.*.enc, name("main"), 4, main_resolved.value)
-    if !encoder_module.applyFixups(linker.*.enc) { return fail(linker, "internal error: a reference of the linker's own code is unresolved", name(""), 0) }
+    if !encoder_module.applyFixups(linker.*.enc) { return fail(linker, "a reference of the linker's own code unresolved or out of reach (over 2 GiB) to", encoder_module.unresolvedFixupPointer(linker.*.enc), encoder_module.unresolvedFixupLength(linker.*.enc)) }
     return true
+}
+
+// Whether the references to the GOT and the data area elf64_dynamic
+// resolves are within rel32's reach in the program's layout (a code or
+// data area over 2 GiB); false with the error set.
+fn linkFixupsReach(linker: *Linker, needed: [*]const [*]const u8, needed_count: usize, naming: elf64_dynamic.Naming) -> bool {
+    const shape = elf64_dynamic.layout(linker.*.enc, needed, needed_count, naming)
+    if encoder_module.linkFixupsReach(linker.*.enc, shape.gotOffset - shape.textOffset, shape.mlxDataOffset - shape.textOffset, shape.zeroOffset - shape.textOffset) { return true }
+    return fail(linker, "a 32-bit displacement out of reach (over 2 GiB) to", encoder_module.unresolvedFixupPointer(linker.*.enc), encoder_module.unresolvedFixupLength(linker.*.enc))
 }
 
 // Links and writes the program to `output`, needing the libraries
@@ -784,6 +803,7 @@ pub fn writeProgram(linker: *Linker, needed: [*]const [*]const u8, needed_count:
     // report of the stripped program says it, and the twin with the
     // symbols that names its frames is the one that says the same.
     naming.buildId = true
+    if !linkFixupsReach(linker, needed, needed_count, naming) { return false }
     if linker.*.stripped {
         if !elf64_dynamic.writeExecutableNamed(linker.*.allocator, linker.*.enc, needed, needed_count, naming, output) {
             return fail(linker, "cannot write", output, 0)

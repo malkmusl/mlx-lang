@@ -87,6 +87,15 @@ EOF_C
         [[ "$output $status" == "$expected" ]] || fail "$name: prints '$output' and exits $status, not '$expected'"
     }
 
+    # refused NAME MESSAGE INPUT...: link_check refuses to link the
+    # inputs, saying MESSAGE.
+    refused() {
+        local name=$1 message=$2
+        shift 2
+        if (cd "$work" && ./link_check "$name" "$@" > "$name.link" 2>&1); then fail "$name: link_check links what it should refuse ($message)"; fi
+        grep -qF -- "$message" "$work/$name.link" || fail "$name: link_check refuses otherwise than with '$message': $(head -3 "$work/$name.link")"
+    }
+
     # Undefined weak symbols: an import marked weak, bound to a library's
     # definition when one has it (getpid), 0 when none does, from code
     # (GOTPCREL, a call through PLT32, a lea) and from data.
@@ -120,6 +129,33 @@ EOF_S
     linked weak "bound null null bound null 3" weak.o
     linked weaklea " 0" weaklea.o
     echo "ok   undefined weak symbols: a library's definition when it has one, else 0 (code and data)"
+
+    # A displacement beyond rel32's reach (2 GiB: a code or data area that
+    # large) is refused, as GNU ld's "relocation truncated to fit", not
+    # wrapped.
+    cat > "$work/farcode.s" <<'EOF_S'
+        .text
+        .globl main
+        .type main, @function
+main:   leaq main+0x90000000(%rip), %rax
+        xorl %eax, %eax
+        ret
+EOF_S
+    cat > "$work/fardata.s" <<'EOF_S'
+        .data
+        .globl d
+d:      .quad 7
+        .text
+        .globl main
+        .type main, @function
+main:   leaq d+0x90000000(%rip), %rax
+        xorl %eax, %eax
+        ret
+EOF_S
+    (cd "$work" && gcc -c farcode.s fardata.s) || fail "gcc does not assemble the far tests"
+    refused farcode "out of reach (over 2 GiB) to main" farcode.o
+    refused fardata "out of reach (over 2 GiB)" fardata.o
+    echo "ok   a 32-bit displacement over 2 GiB is refused, not wrapped"
 else
     echo "skip gcc objects: no gcc"
 fi
