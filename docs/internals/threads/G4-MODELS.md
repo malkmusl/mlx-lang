@@ -25,7 +25,10 @@ docs/internals/threads/probes/g4/run.sh part1_wait     # one
 
 Run on 2026-12-22, after the two halves were joined: all six pass, in
 under eight seconds together (builds included), and print what they
-printed before the join, line for line.
+printed before the join, line for line. The follow-up (the section
+before the last) adds five models to the same script: `f7_take`,
+`r5_on`, `r1_event`, `l1_relend`, `open_cases`, each exiting 13 when it
+passes; all eleven pass, about twelve seconds together.
 
 **How they explore.** Not as `probes/rt2/epoch.mlx` and `probes/rt3/park.mlx`
 do, host threads run against each other for a while, which finds a window
@@ -305,7 +308,9 @@ alertable wait's winner then follows part (2)'s look again), the
 processor that takes a thread waiting for its first processor to leave
 it (finding 7 removes the need; a kernel that instead keeps an "on its
 processor" mark must have the taker wait for it), and orderings weaker
-than sequential consistency.
+than sequential consistency. (Since modelled by the follow-up: the alert
+racing a wake and the suspend on a thread on its way to sleep in
+`open_cases.mlx`, the taker that waits for `on` in `f7_take.mlx`.)
 
 ## Part (2): `memory_move` between two buckets, a wake on each
 
@@ -397,7 +402,8 @@ counted, until it takes the bucket's lock itself). A note, not a fault.
 
 Three threads, two words, two buckets, one or two moves, a wake on each
 word, one winner without a lock, one re-place whose rank falls once.
-Not covered: a chain of re-places across buckets, a rank that rises,
+Not covered: a chain of re-places across buckets (since modelled:
+`l1_relend.mlx`, the follow-up), a rank that rises,
 the `lent` written before the re-place (finding 2), the move's compare of
 `expected` (a load of the word under the source's lock, as the wait's
 compare), the ready queue (part (1)), the flush rules (part (3)).
@@ -860,7 +866,10 @@ not taken from the ready queue while its old processor is on it.) Part
 (1)'s model has it since its own check: `switch_late` and finding 7 of
 part (1), which takes the second of the two fixes named here (the
 processor's last writes to the record before the step under the queue's
-lock that marks the thread asleep).
+lock that marks the thread asleep). The follow-up models F7 with both
+ways out (`f7_take.mlx`): both stand; the second needs `on` cleared under
+the queue's lock after the processor's last write, and read by the taker
+under that lock.
 
 **F8 (breaks the guarantee; found by the check; the plan's text
 corrected).** F3's fix has two orders it did not state. (a) The switch
@@ -1229,7 +1238,12 @@ the interrupt to a processor that is not on the thread. Fix in RT's
 terms: the waiting processor's `on` is cleared, with `charge` and the
 other writes of finding 7, before the step under Q that marks the
 thread asleep (when that step finds `readied` it sets it again and runs
-the thread on); `leaveEnded` then never looks at that thread. This is
+the thread on); `leaveEnded` then never looks at that thread.
+(Corrected by the follow-up, `r5_on.mlx`: cleared by a store *before*
+that step, `on` leaves a moment in which the kill finds no processor on
+a thread that is not asleep yet and frees its slot under the step; `on`
+is cleared *in* that step's hold of Q, and stays set when the step finds
+`readied`. See "The follow-up" below.) This is
 also what step 27's sentence "a thread made ready is not taken from the
 ready queue while its old processor is still on it" comes to: with `on`
 cleared before the thread can be queued, no taker can meet it. F8 (b)'s
@@ -1300,16 +1314,293 @@ bucket summed by its reader.
 - No flush answer is waited for by a holder of a bucket or the queue
   without the waited-for processor answering in its spin (part (3)).
 
+## The follow-up: R1, R5, L1, F7 and the cases left open
+
+The review above reasoned R1, R5 and L1 from the code, and F7 was in no
+model of its own (part (1) has finding 7, one of F7's two ways out). The
+follow-up (a third agent, 2026-12-22) gives each a host model in the style
+of `part4_end.mlx` (actors, every interleaving, a fingerprint a state,
+each rule run as proposed and taken away), and models the cases part
+(1)'s and part (2)'s bounds list as not covered: an alert racing a wake
+that ends the same alertable wait, a suspend that lands on a thread on its
+way to sleep, and chains of re-places across several buckets. Five models
+under `probes/g4/`, run by the same `run.sh` (eleven models now; all
+eleven pass on 2026-12-22, in about twelve seconds together with the
+builds). Each new model exits 13 when every run found what it must. Each
+"found nothing" run has the same actors and steps as the variants beside
+it that fail, so it goes through the interleavings that break them.
+
+Step 18 was read as it stands in the threads-kernel worktree (its HEAD
+8048aecd4, step 18 still uncommitted there): `thread.mlx`'s `place`,
+`unplace`, `dequeue`, `move`, `lend`, `unlend`, `relend`, `inherit`,
+`leave`, `waiter`; `scheduler.mlx`'s `endThreads`, `left`, `leaveEnded`,
+`settle`, `readied`, `decide`, `disown`, `wordWait`, `wordWake`, `wake`,
+`wordHand`, `wordRequeue`, `alert`, `sendThread`, `tell`, `processorOf`,
+`suspendThread`, `suspend`, `expire`, `poll`, `switchFrom`;
+`native/threads.mlx`'s `waitWord`, `wakeWord`, `requeueWord`, `alerted`
+and thread_set's suspend. Where a finding depends on that shape, it says
+so.
+
+### F7: `f7_take.mlx`
+
+A waiting processor A (the bucket's hold, then its steps in the order a
+run gives), a wake K, another processor B that takes the thread from the
+queue and loads its registers. A's steps: the registers saved, `inCall`
+and the restart, the charge of its turn, `on` cleared, the step under the
+queue's lock that marks the thread asleep (or finds `readied` and runs it
+on), and in way (b) its own take of the next thread. Checked: no processor
+runs the thread from registers not saved; A writes nothing into the record
+once B runs it; at the end nothing is asleep with its wait decided, left
+in the queue, or `readied`.
+
+| run | states | found |
+|---|---|---|
+| (a) every write before the mark, `on` cleared in its hold (part (1)'s finding 7) | 34 | nothing |
+| (b) the writes after the mark; `on` cleared under the queue's lock after the last one; the taker takes no thread a processor is `on` | 39 | nothing |
+| `switch_late`: step 18's order (`suspend`: registers, `block`, `inCall`; `switchFrom`: `charge`, `leaveEnded`'s `on`), the taker does not wait | 27 | A writes the record while B runs it |
+| `save_late`: the registers saved after the mark (F7 as a switch of the fast path would do it) | 19 | B runs the thread from registers not saved |
+| `on_early`: (b), `on` cleared before the last writes | 23 | A writes the record while B runs it |
+| `no_wait`: (b)'s order, the taker does not wait | 28 | A writes the record while B runs it |
+
+Both ways out stand. Way (b) needs two rules the plan's sentence did not
+say: `on` is cleared under the queue's lock, after the processor's last
+write to the record, and the taker reads it under that lock. Step 18's
+shape: `suspend` saves the registers before `block`, so F7's case of
+registers not saved is not in step 18's order; `inCall`, the charge and
+`on` come after it (`switch_late`). Safe under the big lock; for step 27
+the plan has (a) as its rule (finding 7), and (b) as the alternative.
+Bound: one wait, one wake, one other processor.
+
+### R5: `r5_on.mlx`
+
+A waiting processor A, a wake K, a processor B that takes the thread,
+runs it and leaves it (as F8 orders: the registers saved, `on` cleared
+and the ended mark read under the queue's lock, then the old way), and
+the kill X under the big lock: the thread out of its bucket under the
+bucket's lock (its wait decided by the end), then under the queue's lock
+marked ended, out of the queue, `on` of every processor read; one on, the
+slot left to it (REMOTE); none, freed at once. A processor that leaves an
+ended thread frees a slot left to it, the old way, once. Checked: nothing
+reads or writes the thread's record or brief once its slot was freed (the
+slot may be another thread's by then); the slot is freed once; at the end
+it is freed.
+
+| run | states | found |
+|---|---|---|
+| `on` cleared in the hold of the step that marks the thread asleep; the wake's queue step checks the thread is still the one it decided | 206 | nothing |
+| `on` cleared in that hold; the wake keeps the bucket's lock across its queue step | 193 | nothing |
+| `on_before`: `on` cleared by a store just before that step, set again when it finds `readied` (the review's R5 text as it was) | 78 | the step reads a freed slot |
+| `on_after`: `on` cleared by `leaveEnded` after the switch (today's `switchFrom`) | 70 | B writes a freed slot (A freed it while B ran the thread) |
+| `wake_blind`: the wake readies the slot it decided without a check | 36 | the wake's queue step on a freed slot |
+| `kill_early`: the kill reads `on` before its hold of the queue's lock | 21 | the slot never freed |
+
+Findings:
+
+- **R5 is confirmed** (`on_after`: the interleaving of the review, A's
+  `leaveEnded` freeing the slot under B).
+- **R5's fix as the review wrote it is wrong** (`on_before`): cleared by
+  a store just before the step, `on` leaves a moment in which the thread
+  is not asleep and no processor is on it. The kill comes there, finds
+  nobody, and frees the slot; the step then reads the brief of a freed
+  slot, and when it finds `readied` there (a new thread's, once the slot
+  is given out again) runs it. And a suspend there gets no processor from
+  `processorOf`, answers that the thread stopped, and the step then finds
+  `readied` and runs it on (`open_cases.mlx`, `ON_BEFORE`, below). The
+  rule: `on` is cleared in the same hold of the queue's lock that marks the
+  thread asleep, and stays set when that hold finds `readied`. Step 27's
+  text is corrected.
+- **New: a fast-path winner against the kill** (`wake_blind`). A wake
+  decides under the bucket's lock and makes the thread ready under the
+  queue's lock; in between the kill takes the thread out of its bucket
+  (it is out already), finds it asleep and nobody on it, and frees the
+  slot; the wake's queue step then readies a freed slot, which can be
+  another thread's by then. Under the big lock today `decide`, `settle`
+  and `readied` are one hold. The rule: the queue step of a winner that
+  holds no big lock (a wake, a hand-over, a move's wake) checks under the
+  queue's lock that the slot still holds the thread it decided (its id)
+  and that it has not ended, or the winner keeps the bucket's lock until
+  its queue step is done (bucket, then queue: in order; the kill's take
+  of the thread from its bucket then waits for it). The winners under the
+  big lock (the deadline pass, an event, an end) cannot meet the kill.
+- `kill_early` is F8 (b) from the kill's side: the kill's read of `on` is
+  made in its hold of the queue's lock (as the review said; the model has
+  it).
+
+Bound: one wait, one wake, one other processor, one kill. Step 18's
+shape: none of this changes with step 18 (`leaveEnded`, `endThreads`,
+`decide` -> `readied` are step 12's); it is a rule for step 27.
+
+### R1: `r1_event.mlx`
+
+A waiter W on the fast path, an event's sender E (`sendThread`, under the
+big lock), and in one run a wake K. W: the bucket's lock, the key into the
+record (in some runs), armed, the look for an event (there: it disarms by
+compare-exchange and answers interrupted, or, when another decided first,
+goes to its last step), the word compared, into the bucket (the key
+written there in some runs), the bucket let go, its last step under the
+queue's lock. E: the event posted, the decision behind the run's gates,
+the bucket read from the record (none: nothing to take out), under its
+lock the thread out when it is there, the queue. Checked: at the end W is
+not asleep over the pending event; a decision lands only on an armed wait;
+W never runs while still in its bucket; no `readied` left.
+
+| run | states | found |
+|---|---|---|
+| as proposed (no gate, an idle value apart from `none`, the key before the arm), an event | 45 | nothing |
+| the same, an event and a wake | 145 | nothing |
+| the code's shape: the brief's gate, `decide`'s `wordKey` gate, `none` idle, the key at the enqueue | 18 | asleep for ever over the event |
+| `GATE_BRIEF` alone (the sender decides only for a brief that says blocked) | 18 | asleep for ever over the event |
+| `GATE_KEY` alone (`decide` refuses while `wordKey` is 0, written at the enqueue) | 28 | asleep for ever over the event |
+| `NONE_IDLE` alone | 31 | a wait decided that was not armed: W found the event and answered by itself, then the sender's compare-exchange met the idle `none` |
+| `KEY_LATE` alone (no gate; the key written at the enqueue) | 30 | W runs while still in its bucket: the sender decided, found no key and took nothing out, W enqueued itself |
+
+**R1 is confirmed, and each of its three parts is needed**: either gate
+alone loses the event; with `none` idle a sender decides a wait that is
+over (the outcome is then left for the thread's next wait); with the key
+written at the enqueue the "look again" finds nothing and a decided thread
+stays in its bucket. Step 27's text has the three; it now says they are
+modelled. A wake that comes later ends a wait slept over an event and the
+event is given then (late, not lost), which is why the faults are run
+without one. Step 18's shape: the brief's gate (`sendThread`, `tell`) and
+`decide`'s `wordKey` gate are step 12's, as merged; step 18 adds the same
+gate to `alert`, which stays under the big lock with the alertable waits
+(part (1)'s finding 8), so the gate in `alert` is safe as long as the
+alertable waits go the old way. Bound: one wait, one event, one wake. An
+end (`endThread`, `disown`'s owner_gone) and `tell` have the sender's
+shape.
+
+### L1 and the chains: `l1_relend.mlx`
+
+X waits with the flag `owner` in bucket A and lends to H1; H1 waits in B1
+(a plain wait, or with CHAIN 2 an owner wait that lends to H2 in B2); J
+(rank 2) waits in the last holder's bucket, behind the holders while they
+are lent X's rank 3. The winner (under the big lock) wakes X, then
+re-places each holder along the chain, each under its bucket's lock (the
+bucket read from the record, its lock, the holder looked for again, its
+`lent` written, out and in). A `memory_move` (without the big lock; both
+buckets by address; a bucket with an owner wait sends it the old way)
+moves J, or the holder itself, to a word in A; in some runs a wake of the
+holder's word. Checked: no deadlock; at the end every thread in the bucket
+its record names, once, each list in the order of the ranks, each holder's
+`lent` its lenders' best.
+
+| run | states | found |
+|---|---|---|
+| chain 1, B1 below A, LET_GO (A let go before the first re-place) | 70 | nothing |
+| chain 1, B1 below A, BY_ADDRESS (A kept only for a re-place in a bucket above it) | 62 | nothing |
+| chain 1, B1 below A, HELD (A kept across: step 18's shape) | 21 | a deadlock |
+| chain 1, B1 above A, HELD | 49 | nothing |
+| chain 1, LET_GO, the move takes the holder to A, a wake of its word | 244 | nothing |
+| chain 1, BY_ADDRESS, the same | 217 | nothing |
+| `NO_LOOK`: chain 1, LET_GO, the holder not looked for again, the move takes it to A | 31 | a bucket's list broken |
+| chain 2, B2 below B1 below A, LET_GO | 94 | nothing |
+| chain 2, the same, BY_ADDRESS | 86 | nothing |
+| chain 2, the same, HELD | 24 | a deadlock |
+| chain 2, LET_GO, the move takes the last holder to A, a wake of its word | 310 | nothing |
+| chain 2, A below B1 below B2, HELD | 185 | nothing |
+
+**L1 is confirmed**: the winner holds A and spins for the holder's
+bucket, the move holds that bucket (its address is lower) and spins for
+A. It depends on the addresses (HELD with the holder's bucket above A
+finds nothing), so a test would meet it only by chance. Two orders avoid
+it: the review's (A let go before the re-place, one bucket at a time), and
+the lock order's own (A kept only while the next bucket's address is
+above it, else let go first). The review's is simpler and is the one step
+27 has; the model shows the other is sound too, for the owner. Chains of
+two re-places, one bucket at a time, find nothing, also when the move
+takes a holder to another bucket meanwhile (the look again follows it);
+the re-place without the look again breaks a list (part (2)'s finding 1,
+for `relend`). Step 18's shape: `dequeue` -> `unlend` -> `relend`, and
+`inherit` -> `unlend`, are step 18's; step 12's `dequeue` lends nothing.
+Bound: one wake of a lender, one move, one other wake; chains of one and
+two; a rank that rises is not run (`lend` comes after the lender's own
+bucket is let go, finding 2 of part (2), so a rise is a re-place with no
+bucket held, as here).
+
+### The cases left open: `open_cases.mlx`
+
+**ALERT_WAKE.** A thread T announces a wait (ticket 1) and makes the
+alertable call the old way (under the big lock, one hold); woken, it waits
+again with the same ticket; ended interrupted, it ends the announced wait.
+A wake K without the big lock (compare-exchange under the bucket's lock,
+then the queue), and the alert A under the big lock (the ticket and
+`outcome` read, then the flags, then the decision; lost, the alert kept).
+Checked: an alert sent while the word held its ticket ends the announced
+wait; no wait decided twice.
+
+| run | states | found |
+|---|---|---|
+| as proposed | 80 | nothing |
+| `DROP_ON_LOSS`: an alert whose decision lost keeps nothing | 22 | T sleeps on in its second wait, the alert lost |
+| `ALERT_PLAIN`: the alert's decision a look, then a store (step 18's `alert` calls `decide`: `outcome != NONE`, then `settle`'s plain store) | 56 | decided twice: the wake decided between the look and the store, and the thread is queued twice |
+
+As proposed nothing: when the wake wins, the alert is kept and ends the
+next wait under the same ticket. Step 18 keeps an alert whose `decide`
+fails (it falls through to `alertWord`), which is right; but its `decide`
+is a look and a store, right under the big lock only. The plan's rule
+that every winner decides by one compare-exchange covers it (`decide` is
+the one function every winner calls); step 27's text names `alert` now.
+
+**SUSPEND_WAY.** A thread W that armed and is in its bucket, its
+processor A still on it; A's last step (`readied`: W runs on, then enters
+the kernel again and gives way if suspended; else asleep, `on` cleared in
+that hold); a wake K; thread_set's suspend C under the big lock (under
+the queue's lock the mark and the state read; running: `processorOf`, and
+the call made again while a processor is on it, three times at most;
+else the suspend answers that W stopped; then the resume); a processor B
+that takes W from the queue. Checked: W runs no user code after the
+suspend answered and before the resume; at the end no `readied` left, W
+not ready and unmarked outside the queue, not asleep with its wait decided.
+
+| run | states | found |
+|---|---|---|
+| as proposed | 260 | nothing |
+| `STATE_FIRST`: the suspend reads the state before it marks | 14 | W runs after the suspend answered that it stopped |
+| `ON_BEFORE`: A's `on` cleared just before its last step (R5's text as it was) | 132 | the same: `processorOf` finds nobody while W is on its way, the suspend answers, the last step finds `readied` and W runs on |
+
+As proposed nothing: a thread on its way to sleep counts as running, the
+suspend asks again, and the thread either sleeps (then it is stopped) or
+runs on and gives way at its next entry, as a running thread does today.
+Step 18's `suspendThread` marks, then reads the state, then asks
+`processorOf`: that order holds with the mark under the queue's lock and
+`on` cleared in the hold that marks the thread asleep; `ON_BEFORE` is a
+second reason for the R5 correction above.
+
+**Chains** of re-places across several buckets: in `l1_relend.mlx` above.
+
+### What the follow-up changed in the plan
+
+In step 27's text (SMART-THREADS.md), "What G4's review of the lock order
+adds to part (2)":
+
+- `on` is cleared in the hold of the queue's lock that marks the thread
+  asleep, not by a store before it (the R5 bullet; `r5_on.mlx`
+  `on_before`, `open_cases.mlx` `ON_BEFORE`);
+- F7's alternative (b) states its two rules (cleared under the queue's
+  lock after the last write; the taker reads it under that lock), and (a)
+  is named as the rule (`f7_take.mlx`);
+- new: the queue step of a winner without the big lock checks the slot
+  still holds the thread it decided, or the winner keeps the bucket's
+  lock until it is done (`r5_on.mlx` `wake_blind`);
+- the L1 bullet names the second order that avoids the deadlock (by
+  address) and that chains go one bucket at a time with the look again
+  (`l1_relend.mlx`);
+- the R1 bullet says its three parts are each needed (`r1_event.mlx`);
+- the alert's decision is a compare-exchange too (`open_cases.mlx`
+  `ALERT_PLAIN`).
+
 ## What the owner sees at G4
 
 The gate asks for no decision. The owner sees:
 
-- **The models**: six, under `probes/g4/`, run by one script
-  (`run.sh`), all passing on 2026-12-22 in under eight seconds
-  together: parts (1) to (5) as asked, each run as proposed (no fault)
-  and with each of its rules taken away (each caught). Their findings:
-  part (1)'s eight and part (2)'s two, F1 to F8 of parts (3) to (5),
-  and this review's L1 to L4 and R1 to R8. Every one that changes
+- **The models**: eleven, under `probes/g4/`, run by one script
+  (`run.sh`), all passing on 2026-12-22 in about twelve seconds
+  together: parts (1) to (5) as asked, and the follow-up's five (F7, R5,
+  R1, L1 with chains, and the open cases), each run as proposed (no
+  fault) and with each of its rules taken away (each caught). Their
+  findings: part (1)'s eight and part (2)'s two, F1 to F8 of parts (3)
+  to (5), this review's L1 to L4 and R1 to R8, and the follow-up's
+  corrections. Every one that changes
   the design is in step 27's text now; none is a fault of the code as
   merged or of step 18 under the big lock, except where a finding says
   so (F3 and R5 concern `endThreads` as it will be read off the lock).
@@ -1321,10 +1612,11 @@ The gate asks for no decision. The owner sees:
   calls' kind `WORD` apart, and `heldCycles` by kind at `-smp 16`, from
   the QEMU set that records the pool's fixtures (step 26's text).
 - **What the models do not cover**, each part's "Bounds" above, and
-  of this review: it is reasoned, not modelled. R1, R5 and L1 are the
-  ones a model would add most to (an event against a waiter between its
-  arm and its enqueue, with the code's gates; two processors `on` one
-  slot against the kill; a relend from a winner against a move); they
-  are owed if the owner wants them modelled before step 27.
+  of this review: it is reasoned, not modelled, except R1, R5, L1 and
+  F7, which the follow-up modelled (five more models, eleven in all,
+  "The follow-up" above): each is confirmed; R5's fix as first written
+  was wrong and is corrected; a new rule (a fast-path winner against the
+  kill) is in step 27's text; an alert racing a wake and a suspend on a
+  thread on its way to sleep find nothing with the rules as proposed.
 - **For later**: F6 (an answer's marking of the other tags, kept as
   written: a choice for when the tags are switched on).

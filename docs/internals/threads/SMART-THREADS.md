@@ -5265,7 +5265,22 @@ G4-MODELS.md F8). **A thread made ready is not taken from the
 ready queue while its old processor is still on it** (`on`): a wake
 can come between the wait's enqueue into its bucket and the switch's
 save of the registers, and another processor would run it from
-registers not saved yet (F7; part (1)'s model has the case). From here
+registers not saved yet (F7; part (1)'s model has the case). The rule
+is (a): every write of the old processor to the record comes before the
+step under the queue's lock that marks the thread asleep, and `on` is
+cleared in that step's hold (part (1)'s finding 7, and the R5 bullet
+below). The alternative (b), writes after that step and a taker that
+passes over a thread a processor is `on`, holds only when `on` is
+cleared after the old processor's last write to the record and before
+its own take of its next thread under the queue's lock (it takes the
+thread itself when it finds it queued), and the taker reads `on` in its
+hold of that lock: cleared after that take, the thread a taker passed
+over stays in the queue with nobody to take it. Cleared in a hold of
+the queue's lock is one way; a store ordered after the last write (a
+release store; x86 keeps two stores in order) is enough
+(`probes/g4/f7_take.mlx`: each taken away is caught; the taker that
+passes over and `take_first` were added by the follow-up's check).
+From here
 `counters`' kind `WORD` (step 26) counts the word calls that went the
 old way.
 
@@ -5354,8 +5369,11 @@ or of step 18 as it is being built, which is right under the big lock:
   reading; modelled by the independent check with one re-place.)
 
 *What G4's review of the lock order adds to part (2)* (G4-MODELS.md,
-the last section; reasoned from the code as merged and step 18's, not
-modelled). The order holds on every path but those named here:
+the section "The review of the lock order"; reasoned from the code as
+merged and step 18's; R1, R5 and L1 then modelled by G4's follow-up,
+"The follow-up", which corrected the R5 bullet and added the bullet on a
+winner without the big lock). The order holds on every path but those
+named here:
 - **No re-place with a bucket held.** Step 18's `dequeue` calls
   `unlend`, which calls `relend`, and `inherit` calls `unlend`: every
   winner that takes a lender out of its bucket (a wake, a hand-over,
@@ -5364,7 +5382,14 @@ modelled). The order holds on every path but those named here:
   `memory_move` that holds the holder's bucket and waits for the
   lender's (L1). Under a bucket's lock a winner only unlinks the lender
   and notes the holder; the holder's `relend` comes after that bucket
-  is let go, under the big lock, one bucket at a time.
+  is let go, under the big lock, one bucket at a time. (Modelled,
+  `probes/g4/l1_relend.mlx`: the deadlock is found when a bucket the
+  chain re-places in has a lower address than the lender's, and only
+  then; the rule finds nothing
+  with chains of two re-places and a move of a holder meanwhile, which
+  the look again follows. Keeping the lender's bucket only while the
+  next bucket's address is above it, and letting it go first otherwise,
+  is sound too; the rule above is the simpler.)
 - **The armed `outcome` is the only test of a word wait.** `sendThread`,
   `tell` and step 18's `alert` decide only for a brief that says
   `blocked` and `memory`, and `decide` refuses while `wordKey` is 0;
@@ -5373,12 +5398,24 @@ modelled). The order holds on every path but those named here:
   brief says; a thread in no word wait has an `outcome` of its own
   that is not `none` (today `NONE` is both idle and armed); the waiter
   writes its word's key and address into its record under the bucket's
-  lock before it arms, and clears them when it disarms.
+  lock before it arms, and clears them when it disarms. (Modelled,
+  `probes/g4/r1_event.mlx`: each part is needed. Either gate alone
+  sleeps over the event; with `none` idle a sender decides a wait the
+  waiter already answered, and the outcome is left for its next wait;
+  with the key written at the enqueue the sender finds no bucket, and
+  the decided thread runs while still in its bucket.)
 - **A pass decides by compare-exchange too.** `canGo`'s `settle` is a
   plain store after it read `NONE`, and `expire` readies every thread at
   the heap's top: off the lock a wake between the two is overwritten,
   and the thread is queued twice (R2). A pass readies a thread only
-  when its own compare-exchange decided it.
+  when its own compare-exchange decided it. The same for `decide`
+  itself, which every winner calls (a look at `outcome`, then
+  `settle`'s store): `thread_alert`, under the big lock, races a wake
+  on the fast path for the same alertable wait, and decided by a look
+  and a store it decides a wait the wake decided between them
+  (`probes/g4/open_cases.mlx`, `ALERT_PLAIN`). With the compare-exchange
+  an alert that loses is kept and ends the next wait under the same
+  ticket, as step 18's `alert` does.
 - **One lock for a brief's flags.** The marks (`reflag`, under the
   queue's lock) and `GONE`, `REMOTE`, `FIRST` (`|=` under the big lock)
   share a byte: every write of it is made under the queue's lock, or
@@ -5387,12 +5424,29 @@ modelled). The order holds on every path but those named here:
   bucket's lock in the order of their addresses, then the heap's, then
   the queue's (R4).
 - **The waiting processor's `on` goes with its last writes.** It is
-  cleared before the step under the queue's lock that marks the thread
-  asleep (and set again when that step finds `readied`): else the kill
-  finds two processors on one slot, and the first one's `leaveEnded`
-  frees the slot under the second (R5). The kill marks the thread
-  ended and reads `on` under the queue's lock; the switch reads the mark
-  after it took that lock.
+  cleared in the hold of the queue's lock that marks the thread asleep,
+  and stays set when that hold finds `readied`: cleared after it, the
+  kill finds two processors on one slot, and the first one's
+  `leaveEnded` frees the slot under the second (R5); cleared by a store
+  just before it (as this text first said), the kill can come between,
+  find nobody on a thread not asleep yet, and free the slot whose brief
+  the step then reads, and whose `readied` (another thread's, once the
+  slot is given out) it then runs; and a suspend there hears from
+  `processorOf` that no processor is on the thread, answers that it
+  stopped, and the step runs it on (`probes/g4/r5_on.mlx`,
+  `open_cases.mlx`). The kill marks the thread ended and reads `on`
+  under the queue's lock; the switch reads the mark after it took that
+  lock.
+- **A winner without the big lock meets the kill at its queue step.** A
+  wake (a hand-over, a move's wake) decides under the bucket's lock and
+  makes the thread ready under the queue's lock; in between the kill can
+  find the thread asleep, no processor on it, and free its slot. The
+  queue step checks under the queue's lock that the slot still holds the
+  thread it decided (its id) and that it has not ended, or the winner
+  keeps the bucket's lock until that step is done (in order; the kill's
+  take of the thread from its bucket then waits for it). Under the big
+  lock `decide` -> `readied` is one hold, so the code has no such check
+  (`probes/g4/r5_on.mlx`, `wake_blind`).
 - **The passes read the queue under its lock** (`scan`,
   `runnableBeyond`, `noteQuiet`, `pinnedWaits`, `kickPinned`): a walk
   that meets a thread taken meanwhile ends early, and `alone`,
