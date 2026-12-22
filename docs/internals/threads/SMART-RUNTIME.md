@@ -1217,6 +1217,23 @@ A thief or a joiner frees a record into its owner's free list (an
 intrusive stack whose head holds a record index and a tag, so one 8-byte
 compare-exchange is ABA-safe).
 
+**A take is a claim first** (gate G3; probe `g3/steal.mlx`). Whoever
+takes an entry from a deque (a pop, a steal, a range job's split)
+reads nothing of the record but its state word until its compare-exchange
+on that word succeeded: not the scope, not its cancel word, not the
+priority or the function. Between a steal's compare-exchange on the
+deque and the one on the job, the job's joiner may have claimed it, run
+it and ended its scope; only the claim tells. "Dropped where they are
+taken" (2.6) means: claimed, then the scope's cancel word read, then
+dropped or run. **A deque's indices are never set back.** Its `top` and
+`bottom` count for the life of the process (64 bits): when an outside
+slot is given back and taken again, or a worker retires and the next one
+takes its place in the fixed table, the new owner continues from them.
+Set back to 0, a thief that read `top` before and compare-exchanges it
+after takes an index that holds another entry by then: that entry is
+lost and the old one seen twice (probe `g3/steal.mlx`, rule
+KEEP_INDEX).
+
 **Arenas per task, and per run of an each body** (IF 9.6). A worker notes
 its arena's fill before a task and puts it back after: what the task made
 is gone; its result is in the job's result slot. Running a task deeper on
@@ -1252,7 +1269,17 @@ is.
    it; the joiner runs it on its own stack and arena, at any depth. The
    entry left in a deque is skipped by whoever pops it later: that
    thread's own compare-exchange fails, also when the record has been
-   used again since (the generation). Depth is then the program's own
+   used again since (the generation). For that **the entry holds the
+   generation**: a deque entry is one 8-byte word, the record's index
+   and the 32-bit generation it had when the entry was pushed, and a
+   taker compares against that, never against a generation read from
+   the record after it took the entry (which may be the next job's:
+   the stale entry then claims a job that is not its own, probe
+   `g3/steal.mlx`, rule ENTRY_GEN). Not a pointer with a short tag: a
+   16-bit generation comes round after 65,536 uses of one record, some
+   6 ms of spawns and joins, within one time slice of a preempted
+   thief; 32 bits take 2^32 uses while one thief sleeps between its
+   two compare-exchanges. Depth is then the program's own
    recursion, as in serial code, with the runtime's frames on top: a
    stack that runs out faults on its hole (IF 9.1) with std.crash's report
    naming the task; it never parks. (Probe `rt2/frames.mlx`: with this
@@ -1275,7 +1302,23 @@ is.
    bounds).
 4. **Else park** on the job's state word, with bit 31 set so that the
    finisher wakes it. The job runs on another thread; by induction over
-   the join tree it ends.
+   the join tree it ends. A worker that parks here **counts as blocked**
+   (2.5; the critic's H1, SMART-THREADS 3.6 #10): it raises `blocked` before it parks,
+   makes the blocker's test (WORK set and too few: wake or start one) and
+   lowers it after. Bit 31 is set by a compare-exchange from the value
+   just read (a plain store can put back `running` over a `done` the
+   finisher stored meanwhile, and nobody wakes the joiner); the wait is
+   `memory_wait` with that value; **after every return the joiner reads
+   the word again** and parks again while it is not done: a wake can be
+   stale, from the finisher of the job that held this record before (it
+   wakes after its exchange, by which time that job's joiner may have
+   returned and the record serve the next job). The finisher stores the
+   end state with **one exchange** and wakes only when the old value it
+   returned had bit 31 (a load and then a store lose the bit set in
+   between). Probes `g3/joinword.mlx` (every interleaving) and
+   `rt3/park.mlx`'s join round (host threads) take each of these four
+   rules out in turn: each is a hang or a join that returns early
+   (G3-MODELS.md).
 
 The round-1 rule (the awaited job run only by helping, then a park on a
 job that might be unstarted) deadlocked at depth 32 x threads; probe
@@ -1490,9 +1533,15 @@ grain, and work under about N x 10 µs does not get N workers.
   (WORK: a push sets it; a worker clears it in step 1 of its park, before
   its second look, and sets it again when that look finds a task; so a
   set bit can be stale, which costs a spare that finds nothing, and a
-  clear one cannot hide a task). Only **`kernel` waits** count: a lock's wait, a
-  join's park and an idle park do not, or 255 workers behind one mutex
-  would start spares up to the grant. Two threads make the same test,
+  clear one cannot hide a task). **`kernel` waits and a join's park**
+  count (a join's park since SMART-THREADS 3.6 #10, the critic's H1: a
+  worker parked in a join runs nothing until the job it waits for ends,
+  which may sit in a kernel wait; counted as running, it left queued work
+  with nobody below the pool's bound; probes `crit3/joinpark.mlx`,
+  `g3/joinword.mlx` and `rt3/park.mlx`'s join round). A lock's wait and
+  an idle park do not, or 255 workers behind one mutex would start
+  spares up to the grant; those are the word waits that pass flag `idle`
+  (IF 8, call 90), and a join's park does not pass it. Two threads make the same test,
   `active - blocked < target`, each at the moment it changes what the
   test reads: **the thread that is about to block** (std's wrapper, 2.6,
   raises `blocked` before the call and lowers it after; when the raise

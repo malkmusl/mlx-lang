@@ -4768,7 +4768,12 @@ heap's cache a thread behind `std.shared.heap`, the debug runs
 **H1** (a join's park counts as blocked) and **H3** (a chunk that held
 job records holds only job records of that size class for the life of
 the process; deque headers in the pool's fixed table; `Region` has a
-chunk cache of its own). std.crash's report of a full arena on a task
+chunk cache of its own), and the rules G3's models added (G3-MODELS.md,
+RT 2.3): a join's park sets bit 31 by a compare-exchange and reads the
+word again after every wake, the finisher stores done by one exchange; a
+deque entry holds the record's index and its 32-bit generation; a take
+reads nothing of a job but its word before its claim; a deque's indices
+are never set back. std.crash's report of a full arena on a task
 names the arena's size and, when the task's scope belongs to a thread
 whose `Options.arenaSize` is not the workers', both sizes (IF 9.6).
 *Tests*, host and QEMU set: step 21's and 25's fixtures run
