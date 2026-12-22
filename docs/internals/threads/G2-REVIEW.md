@@ -8,7 +8,7 @@ prepared so that the build line does not wait for it. **It passes no
 gate and decides nothing**: the findings below go to the owner with the
 decisions, and the fixes it proposes are proposals.
 
-`sema/borrows.mlx` does not exist yet: step 17 builds it now (the
+`sema/borrows.mlx` did not exist when this was prepared (it exists now as a head start without its walk, see the check below): step 17 builds it now (the
 worktree `threads-l4` has its fixtures, the spec text of "Borrows" in
 `spec/00-language/ownership.xml`, `std/src/owned.mlx`, and a first
 `ir/thread_check.mlx` for the call check). So this review attacks the
@@ -17,8 +17,52 @@ and K4, the capture table of SMART-THREADS 2.3 (LANG 5.5 with K1 and
 K5), the extents (LANG 5.4, IF 4's T1), the classes they rest on (2.1,
 LANG 3), and the two primitives `parallel_chunks` and `parallel_map`
 (3.4, 3.6 #17, IF 5.1). The spec text in `threads-l4` says the same as
-LANG 4.3 on every point below (its "Lives" and "Frozen" rules are LANG's
-sentences), so each finding on LANG is a finding on it too.
+LANG 4.3 on F1 and F2 (its "Lives" rules are LANG's sentences), so those
+findings are findings on it too; on F3 it says more than LANG and closes
+it (see the check above).
+
+## The check of this preparation (a second agent, the same day)
+
+A second, independent pass checked every finding below against the
+documents' text, reran the six programs of `today/`, read the step 17
+head start again (it moved meanwhile, see below) and attacked the angles
+the first pass left out, with 32 more programs (`89_` to `120_`) and five
+more runnable sequences in `today/`. What it changed here, each in place
+with its reason:
+
+- **F1, F2, F5, F6** stand; F1's proposed fix is reworded (probe `95`:
+  as first written it refused the r2 example "the `f` of a by-value
+  `ctx`"); F2 reaches pipeline stages too (probe `99`); F5 holds only if
+  std combines on workers, which no document says (it is a gap either
+  way); F6 gets a sixth point (probe `107`).
+- **F3** stands against the plan's text (K4 as the critic wrote it, LANG
+  "K4.", 4.6), but **not against the spec text of the step 17 head
+  start**, which the first pass said repeats it: `threads-l4`'s
+  `ownership.xml` "Frozen" says "a captured name is the binding itself,
+  and its use counts as a borrow in the argument list of that call. A
+  block that changes an owner while ... another argument of the call
+  borrows it, is refused", for every captured name, not only
+  class-qualified ones. That closes F3; the plan's sentence should follow
+  it.
+- **F4** is real, but by this review's own definition it is not "breaks
+  the guarantee": its programs read an `undefined` address before it is
+  assigned, which is hole (c). What it breaks is the plan's bound on hole
+  (c) ("so owners, guards, handles and scopes cannot be made this way",
+  LANG 2.6 (c); "Sealed owners have none of (a) to (c)", 2.5): it is
+  **wrong in the plan**, and the fix stays as proposed.
+- **New: G1 to G7** (below, after F11). Three of them break the
+  guarantee as written: **G1** a view held by a statement head (`for`
+  operand, payload capture) while the body changes the owner; **G2** a
+  view and a mutable use or a move of its owner in one expression that
+  is not an argument list; **G4** a generic function's body, which
+  neither today's compiler nor step 14 as built checks for moves (a
+  double drop, `today/generic_double_move.mlx` exits 2) and which step
+  17's walk will have no types for. **G3** widens K1 (a by-value tuple is
+  the caller's storage too, exits 2).
+- **`sema/borrows.mlx` exists now** as a head start in `threads-l4`
+  (commit d707f09c0: the rules as functions, the table of marks, without
+  the walk: "What is not here yet is the walk itself"). The pass on it as
+  code still waits for the walk.
 
 ## How it was done
 
@@ -81,11 +125,17 @@ write to what other threads lock. With a Mutex by value, the guard
 points into the callee's dead frame. None of the six holes is used: the
 plan says "sealed owners have none of (a) to (c)".
 
-**Proposed fix** (L4, step 17; one sentence, no analysis): an anchor
-that is a by-value parameter, or a part of one reached without a
-pointer, is a local of the callee for the result rule. A borrow is a
-result only when every anchor is a parameter **of address type**, that
-is, when what the result points into is the caller's. `fn first(l: *const
+**Proposed fix** (L4, step 17; one sentence, no analysis): a borrow made
+from a by-value parameter's own storage (r1, the first clause of r2, r3
+or r7 applied to the parameter or to a part of it reached without a
+pointer) is a borrow of a local of the callee for the result rule; a
+borrow loaded through an address the parameter holds (r2's "the `f` of
+a by-value `ctx`") is the caller's and may be the result. *(The check:
+an earlier wording, "every anchor is a parameter of address type",
+refused `fn pick(ctx: Ctx) -> *const X { return ctx.f.*.get() }`, probe
+`95`, because r2 anchors that borrow at `ctx`, a struct; the anchor's
+type cannot tell the two cases apart, what the borrow is made from
+can.)* `fn first(l: *const
 List(T)) -> *const T` stays; `peek` above is E6007 "a borrow of `b`, a
 parameter taken by value, dies with the call". Fixture
 `e6007_return_byvalue_param` with the three shapes.
@@ -119,7 +169,10 @@ reallocates (`80`).
 
 **Proposed fix** (L6a, step 21, in `sema/blocks.mlx` and R4): a capture
 of a borrow by value is a borrow of every anchor it carries **until the
-extent ends**, as a by-reference capture is (r5). R4 (d) and (d′) then
+extent ends**, as a by-reference capture is (r5). *(The check: every
+extent that is a literal needs it, S of `s.spawn` and P of `p.stage`,
+probe `99`, step 32; a `parallel_*` call needs nothing, its extent lies
+inside the view's block, probe `98`.)* R4 (d) and (d′) then
 refuse moving, freezing, deinitializing or using mutably any of those
 anchors anywhere in S's body after the spawn, whatever block the view
 was declared in. Fixtures `e6008_capture_inner_block` (27, 28, 29) and,
@@ -151,7 +204,7 @@ borrows of one owner, one of them mutable") compares ancestors, not
 only owners. Fixture `e6008_block_same_call` (L4's head start has it
 for the owner itself) gains the `p` and `q` shapes.
 
-### F4. K9 refuses `undefined` for a pointer to a sealed type, not for an aggregate or container that holds one (breaks the guarantee)
+### F4. K9 refuses `undefined` for a pointer to a sealed type, not for an aggregate or container that holds one (wrong in the plan; first rated "breaks the guarantee")
 
 Probes `63`, `64`, `18`.
 
@@ -167,6 +220,13 @@ leaves new elements undefined). `var h: Holder = undefined; h.s.*.spawn
 frame or arena on that worker (2.6 (c)), and `var hs: [2]Handle(u64) =
 undefined; hs[0].join()` joins a forged handle.
 
+*(The check: the programs read an address before it is assigned, which
+is hole (c), excluded from the guarantee by its own words; what is false
+is the plan's bound on (c), LANG 2.6 (c) "so owners, guards, handles and
+scopes cannot be made this way" and 2.5 "Sealed owners have none of (a)
+to (c)". The fix below is still what makes those sentences true, and
+step 16's E7010 in `threads-l3`, commit 67bcdb1b7, is the place.)*
+
 **Proposed fix** (L3, step 16): E7010 (E7013 in a sealed type's home
 rule) for `undefined` of **any type that holds by value, at any depth,
 a sealed or class-qualified type or an address whose pointee is one**;
@@ -175,13 +235,18 @@ the container and `[*]T` rules apply to such element types too
 the container). No type that exists today holds one, so nothing in the
 tree changes.
 
-### F5. `parallel_reduce`'s `combine` runs on workers and is no thread entry (breaks the guarantee once S3's pool runs)
+### F5. `parallel_reduce`'s `combine` may run on workers and is no thread entry (breaks the guarantee once S3's pool runs, if std combines there)
 
 Probe `38`.
 
 IF 5.1: `parallel_reduce(T, A, items, identity, map: @TaskEach(...),
-combine: fn(A, A) -> A)`. `combine` is a plain function value; std
-calls it on whichever worker merges two partial results. The thread
+combine: fn(A, A) -> A)`. `combine` is a plain function value. *(The
+check: no document says on which thread std calls it; RT 2.7 says only
+"per-chunk partial results combined in the tree order of the splits",
+and lazy binary splitting merges on the worker that finishes a split.
+If std combined only on the calling thread after the last run, there
+would be no race; the text must say one or the other, so F5 is at least
+a gap, and a hole if std merges on workers.)* The thread
 entries are literal bodies and, with K11, their `__drop` and
 `__result_drop` (3.6 #3); the `map` body does not call `combine`; so R5
 (globals), E7012 (foreign calls) and D3 (sibling waits) never start from
@@ -218,10 +283,14 @@ leave no arena address past the reset `78`) or by the overlap trap
    proposed MLX-E7006, checked per instance as `parallel_for`'s
    sendable check;
 5. trusted parameters: `items`; `source` and `target` (T1's exemption
-   from the call check, `69`).
+   from the call check, `69`);
+6. *(the check)* the pieces are `items[at .. at + min(size, len - at)]`,
+   computed without overflow (`107`: a `size` near the top of `usize`
+   wraps a naive `at + size`, and a wrapped end overlaps another run's
+   piece). A T1 audit point, inside the trusted primitive.
 
 **Proposed fix**: the two rows written into IF 4 and IF 5.1 with these
-five points before step 21; this document's 3.4 corrected (done in this
+six points before step 21; this document's 3.4 corrected (done in this
 commit, see "Corrections").
 
 ### F7. K3 makes `extern("syscall")` need `unsafe`, not a C extern with the same power (gap)
@@ -287,6 +356,155 @@ commit to "no access ... except a read through a capture into an
 extent that joins the reader, or the one item a `parallel_*` run is
 given".
 
+### Findings of the check (G1 to G7)
+
+Ordered by severity, like F1 to F11; probes `89` to `120`.
+
+#### G1. A view held by a statement head is no borrow binding (breaks the guarantee)
+
+Probes `89`, `90`, `91` (and `94`, the boundary); run-time sequence
+`today/for_operand_mutated.mlx` (exits 173 at -O0 and -O2).
+
+R4 (d) and (d′) hold an owner still "while a borrow binding ... is in
+scope", and a borrow binding is "the local **declared with it** as its
+initializer" (LANG 4.3 (b); the spec's "Lives": "A borrow is the
+initializer of a local declaration"). A `for` operand, an `if` or
+`while` payload capture and a loop's pointer capture are no local
+declarations:
+
+```mlx
+for x in list.items() {
+    try list.append(x + 1)     // accepted: no borrow binding of `list` is in scope
+}                              // the next iteration reads the block `append` gave back
+```
+
+The block goes back to the shared heap, so another thread may own it a
+moment later. LANG 2.6 (a) says of owners "a view of it used after a
+change is E6008"; this view is not refused. `for *x in list.items() {
+consume(@move(list)); seen = x.*; break }` (`90`) is the same with a
+move, which L0 allows there because the path leaves the loop; `if
+find(&box) |p| { box.deinit(); return p.* }` (`91`) with a deinit.
+`while list.items().len < 8 { try list.append(1) }` (`94`) is fine: the
+view ends with the condition.
+
+**Proposed fix** (L4, step 17): a borrow that is the operand of a `for`,
+or the subject of an `if`, `while` or `match` that binds a capture, is
+held by a borrow binding the statement declares, in scope for its body;
+the item, index and payload captures are borrow bindings with it as
+their parent. Fixtures `e6008_for_operand_changed`,
+`e6008_for_capture_moved`, `e6008_payload_deinit`.
+
+#### G2. A view and a mutable use or a move of its owner in one expression outside an argument list (breaks the guarantee)
+
+Probes `92`, `93`; run-time sequence `today/index_borrow_then_mutable.mlx`
+(exits 173).
+
+"Two borrows of one owner, one of them mutable, in one argument list or
+one literal are E6008 (`f(&o, o.items())`), and so are a borrow of `o`
+and a move of `o` (`f(o.view(), @move(o))`)". An index, a slice bound,
+an operator's operands are neither:
+
+```mlx
+const v = list.items()[grow(&list)]       // the slice is taken, `grow` reallocates, the index reads the old block
+const w = list.items()[take(@move(list))] // the same with a move
+```
+
+**Proposed fix** (L4, step 17): the rule is said of **one full
+expression** (an argument list, a literal, an index or slice, the
+operands of an operator), not of an argument list. Fixtures
+`e6008_index_mutable`, `e6008_index_move`.
+
+#### G3. K1 names structs and arrays; a by-value tuple is the caller's storage too (breaks the guarantee; K1 holds in part)
+
+Probe `102`; `today/k1_other_aggregates.mlx` exits 2 at -O0 and -O2: a
+`(Big, u64)` parameter follows a write to the global it was passed from,
+as `k1_paramalias` shows for a struct (an optional `?Big` is copied).
+
+Row 7 with K1: "A by-value struct or array parameter is always copied
+(it is the caller's storage)". A tuple is neither, so row 7 takes it
+"by reference if declared outside", and a task reads the caller's
+storage while the scope body writes it: K1's race again.
+
+**Proposed fix** (L6a, step 21): "a by-value parameter is always copied
+into the context" (a scalar is a copy anyway; the cost is K1's), with
+the fixture `param_alias_capture` gaining a tuple and a receiver (N5).
+
+#### G4. A generic function's body is checked neither for moves nor, as things stand, for borrows (breaks the guarantee)
+
+Probes `103`, `104`; `today/generic_double_move.mlx` builds and drops one
+value twice (exits 2 at -O0 and -O2), while the same body in a function
+that is not generic is MLX-E6001 (`generic_double_move_plain.mlx`).
+
+On this tree (origin/master) a second `@move` of a by-value parameter
+inside a generic function is accepted. Step 14 as built keeps that and
+says so (worktree `threads-lang`, `ownership.xml` "MoveStates": "The
+body of a generic function is not read by these rules (it is not
+analyzed before it is instantiated)"; its plan text: "sema does not type
+it"). With `T = owned.Box(u64)` the block goes back to the shared heap
+twice: R3 ("its `deinit` runs once") fails in safe code using none of
+the six holes. And step 17's walk "reads what typing left for each node
+(step 14's `sema/ownership_table.mlx`)" (`threads-l4`,
+`sema/borrows.mlx`'s header), while LANG 4.3's Calls keys its marks "by
+generic instance and AST node" and 5.3 checks block kinds "per generic
+instance": the two steps of phase B disagree about whether sema sees a
+generic function's instances, and the capture table (5.5) says nothing
+of instances at all (`104`: `T = []const u8` must be E7006, `T = u64` is
+row 7).
+
+**Proposed fix** (L0's limit, before step 21; for the owner to place):
+L0's move states and R4's walk run on each instance of a generic
+function (the per-instance types the lowering already makes), and 5.5
+says the capture table is applied per instance, as 5.3 says of block
+kinds. Until then, a generic function whose body moves a value of a
+type parameter, or holds a block literal, is refused in the safe-thread
+regime. This is the one finding of the check that touches code as
+merged: the compiler accepts `103`'s shape today.
+
+#### G5. "Non-copyable" in R4 and the capture table, against step 14's arrays of owners (gap)
+
+Probes `106`, and `49`'s premise. Step 14 as built: "An array, an
+optional and an error union of a non-copyable type are copyable to the
+type store". R4's r2 ("a local or a parameter `x` whose type is
+class-qualified and non-copyable"), row 6 ("any other non-copyable
+binding") and the definition of an owner read "non-copyable". If that is
+the type store's word, `&boxes[0]` of a `[2]owned.Box(u64)` is no borrow
+by r2's first clause, and no row of 5.5 matches the array (its class is
+`transferable`, which rows 7 and 8 do not list). **Proposed**: LANG says
+that for R4 and the table a type is non-copyable when it holds a
+non-copyable type by value, whatever the type store's copyability.
+
+#### G6. A union or error-union value built from a borrow (gap)
+
+Probe `114`. Derived borrows name "an aggregate, tuple or optional built
+from a borrow"; LANG 3.2 lists unions and error unions apart from
+structs. `const u = U{ .view = list.items() }; consume(@move(list))` is
+refused only if a union literal counts as an aggregate. **Proposed**:
+"any value built from a borrow (an aggregate, a tuple, an optional, an
+error union, a union)".
+
+#### G7. T1's `pipeline` row does not say its build literal is called once (gap)
+
+Probe `100`. Row 3 lets a `@Scope` literal move a captured owner because
+"it runs exactly once"; IF 4 says "called exactly once" for `scope`,
+`scopeAll` and `scopeWith`, and only "(the literal is the extent P)" for
+`pipeline`. **Proposed**: the same words in `pipeline`'s row (step 32).
+
+### What the check found right (the verdicts it reread)
+
+The verdicts of `01` to `88` were reread against the sentences they
+quote; apart from the ratings of F4 and F5 above, none was found wrong.
+The check's probes that the rules refuse: `105` (E6007, a Lazy's make
+block returning an owner around a captured borrow), `109` (E7006, an
+owner as `parallel_reduce`'s accumulator), `110` (E4016, a nested each
+capturing the outer item), `111` (E6007, a task returning a view of a
+by-reference Frozen), `112` (E6007, a scope literal returning an outer
+view), `113` (E6001, a spawn in a `defer` moving an owner), `116`
+(E6008, a scope body changing a viewed owner), `117` (E7006, V12), `118`
+(E7011 and E6007), `119` (E7007); safe as written: `94`, `98`, `101` (a
+trap), `108`, `115`, `120`. Row 7's premise that `const a = global`,
+`= arr[1]` and `= p.*` are copies holds today
+(`today/const_from_global.mlx` exits 0).
+
 ### Notes (no defect, but something step 17 or 21 must keep)
 
 - **N1. The call check rests on two escape facts nothing tests yet**
@@ -322,15 +540,15 @@ given".
 
 | | Fix (4.6, 3.6) | Sufficient? | Opens or leaves | Probes |
 |---|---|---|---|---|
-| K1 | a by-value aggregate parameter is copied into the context | **yes**. Still needed as merged (`today/k1_paramalias` exits 3); its way back, `const local = source`, is a real copy at -O0 and -O2 (`today/k1_constcopy` exits 0) | nothing; name receivers (N5) | 22, 23 |
+| K1 | a by-value aggregate parameter is copied into the context | **partly** (the check): still needed as merged (`today/k1_paramalias` exits 3) and its way back holds (`today/k1_constcopy` exits 0), but "struct or array" leaves out a tuple, which is the caller's storage too (`today/k1_other_aggregates` exits 2) | G3; name receivers (N5) | 22, 23, 102 |
 | K2 | `@atomicRmw` on an address type takes `xchg` only outside `unsafe` | **yes**. A function value, a slice and a block are no atomic types today (`atomic_arguments.mlx`, `isAtomicType`) | nothing | 85 |
 | K3 | `extern("syscall")` only inside `unsafe` (W7006) | **partly**: a C extern with an integer address is the same tool | F7 | 81 |
-| K4 | a sequential block's use of a captured class-qualified binding is a borrow in the call's argument list | **no**: a captured borrow binding of pointer type reaches the same owner | F3 | 53, 54, 55 |
+| K4 | a sequential block's use of a captured class-qualified binding is a borrow in the call's argument list | **no** as the plan words it: a captured borrow binding of pointer type reaches the same owner. The step 17 head start's spec words it for every captured name, which holds | F3 | 53, 54, 55, 116 |
 | K5 | row 4 by reference for a `const` only | **yes** for row 4 | F9 (the `const` `@shared` local it asks for); row 5's by-value form is F2 | 24, 25, 86 |
 | K6 | the language document caught up (3.6 #2, #6) | **yes** (no rule) | nothing | — |
-| K7 | L0's four sentences | **yes** for safety: a field target drops nothing, which is a stated leak, never a second drop | nothing new (step 14's code is not reviewed here: it is being built) | 84 |
+| K7 | L0's four sentences | **yes** for safety: a field target drops nothing, which is a stated leak, never a second drop | (the check) step 14 as built leaves generic functions' bodies unchecked: G4; arrays of owners copyable to the type store: G5 | 84, 103, 106 |
 | K8 | `guard_begin` at the entry of a by-value guard parameter | **yes** for liveness | a guard by value whose **data** is returned is F1, not K8's subject | 82, 02 |
-| K9 | no `undefined` pointer to a sealed or class-qualified type; `[*]T` and containers of such T | **no**: aggregates, arrays and containers of such pointers | F4 | 18, 63, 64 |
+| K9 | no `undefined` pointer to a sealed or class-qualified type; `[*]T` and containers of such T | **no**: aggregates, arrays and containers of such pointers (inside hole (c), but against the plan's bound on it) | F4 | 18, 63, 64 |
 | K10 | the parser flag cleared in the two expression parsers | **yes** (not a safety rule; no probe) | nothing | — |
 | K11 | `__drop` and `__result_drop` are thread entries; `SharedAllocator` sealed | **yes** for those two | a third non-literal entry: F5 | 83, 38 |
 | K12 | V15 (no container crosses), counts, `Turns` in S1b | **yes** (`std/src/thread.mlx` has `Turns` as merged) | nothing | — |
@@ -360,14 +578,24 @@ class-qualified half becomes an error with F1. **Recommendation: as
 written** (all six open and stated, (e) as a warning beside step 28,
 (a) at G3 with 5.8), **with F1 and F4 fixed before step 21**; reason:
 the fixes are restrictions on forms no program writes today, while
-closing any of the six costs a migration.
+closing any of the six costs a migration. *(The check adds: G1, G2 and
+G4 are not among the six holes either, and belong on the same "fix
+before step 21" list. G1 and G2 are one sentence each in step 17, on
+owners only, so no existing program changes; without G1 the plan's own
+claim for hole (a), "a view of it used after a change is E6008", is
+false for the most common loop there is. G4 is L0's stated limit on
+generic functions, which today's compiler shares, and is the one item
+whose cost is more than a sentence: either the move states and R4 run
+per instance, or a generic function that moves a value of a type
+parameter or holds a block literal is refused in the regime until they
+do.)*
 
 **5.6: what a task may read.** Found: the two primitives hold against
 every attack in `65` to `79`; what they lack are five sentences in their
 T1 rows (F6). Step 28 (L12a) reuses row 5, which has F2. **Recommendation:
 (a)** (step 21 with V12 and both primitives, V12 lifted for owners in
-step 28), **with F6's five sentences in IF 4 and IF 5.1 and F2 fixed
-before step 21**; reason: the primitives need no new analysis, only
+step 28), **with F6's six sentences in IF 4 and IF 5.1 and F2 fixed
+before step 21** (for every literal extent: S now, P with step 32); reason: the primitives need no new analysis, only
 their rows, and F2 is a hole in row 5, which exists from step 21 whether
 or not step 28 comes.
 
@@ -388,12 +616,14 @@ whole language.
 ## What G2 still needs before it can pass
 
 1. The owner's decisions 5.4 to 5.7 and 5.11 (above).
-2. The findings F1 to F5 fixed in the design, or an answer from the
-   owner that one is accepted as a stated limit (F5 and F7 could be;
-   F1 to F4 should not), and F6, F8, F9 written.
+2. The findings F1 to F5 and G1 to G4 fixed in the design, or an answer
+   from the owner that one is accepted as a stated limit (F5 and F7
+   could be; F1, F2, F3, G1, G2, G3, G4 should not; F4 restores the
+   plan's own bound on hole (c)), and F6, F8, F9, G5, G6, G7 written.
 3. The adversarial pass on `sema/borrows.mlx` **as code**, once step 17
    has landed: run this directory's probes that need no block literal
    (`01` to `07`, `11` to `16`, `20`, `49`, `50`, `56`, `57`, `59` to
-   `64`, `84`) against it as fixtures, and the rest when step 20 brings
+   `64`, `84`, and of the check's `89` to `97`, `103`, `114`) against it
+   as fixtures, and the rest when step 20 brings
    block literals. Each NOT REFUSED verdict above is a fixture that must
    turn into a refusal.
