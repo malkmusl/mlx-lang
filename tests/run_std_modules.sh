@@ -61,6 +61,8 @@
 #                                       their tracks, samples and codec data
 #   tests/417_aac_decode_runtime.mlx    std.aac: AAC-LC from MP4 and ADTS against
 #                                       the WAV it was encoded from
+#   tests/670_aac_fill_element_runtime.mlx  std.aac: a fill element whose
+#                                       esc_count is 0
 #   tests/418_h264_stream_runtime.mlx   std.h264: parameter sets, pictures, the
 #                                       DPB's output order (WebKit's test.mp4)
 #   tests/422_h264_cpu_decode_runtime.mlx
@@ -401,6 +403,7 @@ run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structur
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
+run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
 # The conformance suite is fetched and built outside this runner (its
