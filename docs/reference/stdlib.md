@@ -1772,17 +1772,18 @@ while conf.next(&lines, &entry) {
 ## Patterns (`std.glob`)
 
 **Implementation:** `std/src/glob.mlx`
-**Source tests:** `357_glob_runtime.mlx`, `774_glob_stars_runtime.mlx`
-(run by `tests/run_std_modules.sh`)
+**Source tests:** `357_glob_runtime.mlx`, `774_glob_stars_runtime.mlx`,
+`776_glob_quoted_sets_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The shell's patterns, as fnmatch has them: `*`, `?` and sets (`[a-z]`,
 `[!...]` or `[^...]`, a `]` first a member, a `[` without its `]` itself),
 over whole byte strings. `matches(pattern, text)` takes a backslash as
 making the next byte stand for itself; `matchesQuoted(pattern, literal,
-text)` takes the bytes a shell quoted instead (`literal[i] & 1`). flux's
-pathname expansion, `case` and `${...#...}`, and ls's `--ignore` and
-`--hide` use it. A pattern of many stars takes no longer than its length
-times the text's.
+text)` takes the bytes a shell quoted instead (`literal[i] & 1`), in a set
+too: a quoted `!`, `^` or `-` is one of its members. flux's pathname
+expansion, `case` and `${...#...}`, and ls's `--ignore` and `--hide` use
+it. A pattern of many stars takes no longer than its length times the
+text's.
 
 ## Starting programs (`std.spawn`)
 
