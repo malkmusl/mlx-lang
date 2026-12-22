@@ -689,7 +689,7 @@ an EPYC is the one it is brought up on; QEMU's q35 machine with `-device
 ahci`, `nvme`, `igb` and `qemu-xhci` stands in for it,
 tools/check_brix_q35.sh, check_brix_usb.sh, check_brix_net_igb.sh):
 SATA disks on every AHCI controller (ahci.mlx), NVMe namespaces
-(nvme.mlx), an Intel igb network controller (igb.mlx), USB boot keyboards
+(nvme.mlx), an Intel igb network controller (igb.mlx), USB keyboards
 and mice on every xHCI controller, also behind hubs (usb.mlx: there is no
 PS/2 there). Each wait is a deadline on the clock (clock.Deadline), never
 a count of register reads, which is a blink on one machine and minutes
@@ -730,6 +730,75 @@ own in /devices/keyboard (kernel/keysources.mlx): a key held on two goes
 down once and up at its last release, and a keyboard let go of releases
 only the keys no other keyboard holds. What the kernel has to say about
 it afterwards is in its log (/devices/klog), not on the console.
+
+The mouse is /devices/mouse, and what it gives is the kernel's own: one
+stream of records (spec/04-stdlib/os/brix.xml `<PointerRecord>`,
+std.os.brix's `PointerRecord`, declared once in
+std/bootstrap/os/pointer_record.mlx for the kernel and the programs),
+whichever pointing device spoke. A record is sixteen bytes, the lowest
+byte first:
+
+    0   u16  size      16; a reader steps from record to record by it
+    2   u16  buttons   those held: 0x01 left, 0x02 right, 0x04 middle,
+                       0x08 back, 0x10 forward
+    4   i16  dx        to the right, in the device's counts
+    6   i16  dy        down (screen sense)
+    8   i16  wheel     120 a notch; towards the hand (down the page) is
+                       positive
+    10  i16  pan       the wheel sideways, 120 a notch; right is positive
+    12  u32  reserved  0
+
+A read gives whole records only and waits while there are none (one that
+asks for fewer than sixteen bytes is invalid). The kernel keeps 256
+(kernel/pointers.mlx); when the reader falls behind, the two oldest
+become one, their movement and wheels added up with the later one's
+buttons, so the buttons of the last record are always those held. Each
+device is a source of its own there: a button held on two mice is let go
+at its last release, and a mouse pulled out holds nothing.
+
+- **PS/2** (kernel/mouse.mlx, the i8042's auxiliary port by IRQ 12;
+  kernel/ps2mouse.mlx decodes). At the boot the kernel asks the mouse
+  for its wheel the way Microsoft's IntelliMouse is asked: the sample
+  rates 200, 100, 80 and its id read (3: a wheel, four bytes a packet),
+  then 200, 200, 80 (4: the wheel and the two buttons at its side, the
+  wheel sideways in the fourth byte's other forms). A mouse that takes
+  neither stays at three bytes and has no wheel. Every wait there is a
+  deadline (50 ms for the controller to take a byte, 100 ms for an
+  answer), a keyboard's bytes that come in between are kept for the
+  keyboard, a machine without the controller or without a mouse on it
+  goes on at once, and the boot log says which it was:
+  `mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)`,
+  `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
+  packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
+  `mouse: no PS/2 controller`. The decoder keeps in step with the
+  packets: a first byte without its bit 3 is dropped, a packet begun
+  half a second ago is given up.
+- **USB** (kernel/usb.mlx; kernel/hidmouse.mlx reads the report
+  descriptor). A mouse is read by what its report descriptor says, not
+  by the boot protocol's three bytes: X and Y, the wheel (Generic
+  Desktop, Wheel) and the wheel sideways (Consumer, AC Pan) as fields
+  of 1 to 32 bits with a sign wherever they lie, in numbered reports
+  too, and the first five buttons. The log says what was found:
+  `usb: the mouse's reports: number 1, x 16 bits at 32, y 16 bits at 48,
+  wheel 8 bits at 64, no pan, 32 buttons at 0 (5 read)`, and the first
+  four reports follow as bytes (`usb: mouse report, 10 bytes: ...`). A
+  mouse whose descriptor
+  cannot be read, or names no X and Y that move the pointer, is read by
+  the boot protocol (three buttons, no wheel), and the log says that
+  instead. HID's wheel counts up when it is turned away from the hand:
+  the record has the other sign, times 120.
+
+The first turn of a wheel after the boot is a line of the log (`mouse: a
+wheel's first turn: a USB mouse, -120 (120 a notch; towards the hand
+counts up)`, and one for the first turn sideways), so a boot.log from a
+machine says whether the wheel reached the kernel and with which sign.
+A wheel's finer steps are not asked for: the kernel sets no HID
+Resolution Multiplier, so a mouse reports whole notches (120 each).
+tests/570 to 572 hold the ring, the PS/2 decoder and the descriptor
+reader (against the descriptors of several mice, written out there);
+tools/check_brix_usb.sh reads the records of QEMU's USB mouse and of its
+PS/2 mouse (movement, wheel, the wheel sideways, the buttons at the
+side) from the shell.
 
 The picture's mode is the monitor's own where the firmware can set it:
 the loader (image/efi.mlx) reads what the monitor says of itself (its
@@ -1557,7 +1626,10 @@ the parameter blocks, against Linux's.
 
 What is not there yet: disks served by their interrupts (AHCI, NVMe: a
 command is waited for), USB devices other than boot keyboards, mice and
-hubs.
+hubs; of pointing devices, those that say where the pointer is instead
+of how far it went (touchpads, tablets, touch screens), a wheel's finer
+steps (HID's Resolution Multiplier) and a PS/2 mouse plugged in after
+the boot (it is asked for its wheel at the boot only).
 
 (The font's glyphs were a `const` array, a value built where it was
 used: each row of each character drawn built all 1520 bytes of it in the
@@ -3848,9 +3920,10 @@ each a platform file the compiler picks for `--target=x86_64-brixos`:
   damage), the keyboard (/devices/keyboard: every keyboard's scancodes,
   PS/2 and USB as one, as evdev key codes, Pause as KEY_PAUSE:
   compositor/scancodes.mlx; the modifiers followed from the keys, no
-  keymap sent) and the mouse (/devices/mouse: kernel/mouse.mlx, the PS/2
-  auxiliary port by IRQ 12, three bytes a packet, the first with bit 3
-  set: the buttons and the motion, as wl_pointer events). No logind, no
+  keymap sent) and the mouse (/devices/mouse: the kernel's records of
+  every pointing device, PS/2 and USB as one: the five buttons, the
+  motion and the wheel, both ways, as wl_pointer events; a notch of the
+  wheel is 15 pixels of wl_pointer.axis, as on Linux). No logind, no
   DRM, no Vulkan, no Xwayland there.
 - **std.terminal.pty** opens the terminal's shell on a session pair
   (spec calls 48 and 49) and spawns it natively with roles; std.ui's
@@ -3886,7 +3959,10 @@ tools/check_brix_desktop.sh boots the image, sees the compositor take
 the screen after the splash with the keymap and the helpers' layers,
 opens the terminal with Alt+Enter (its window on the display, the blue
 of its title bar counted), types a command through the compositor into
-its shell (a file read back from the serial shell), moves the mouse
+its shell (a file read back from the serial shell), turns the mouse's
+wheel over the terminal (ten notches up show its history, ten down the
+end again: the text on the display counted, and the compositor's `axis:
+wheel` lines), moves the mouse
 through QEMU's monitor (the cursor's white counted right of the window),
 clicks the dock's apps button (the launcher comes up), starts the
 settings app on its Network page (`control network`: what the kernel

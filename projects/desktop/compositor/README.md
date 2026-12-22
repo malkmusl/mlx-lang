@@ -711,8 +711,18 @@ at rest; tools/check_brix_displays.sh); the keyboard
 (/devices/keyboard) gives the scancodes of every keyboard, PS/2 and USB,
 as one, mapped to evdev codes by [`scancodes.mlx`](scancodes.mlx) (Pause
 as KEY_PAUSE), the modifiers followed from the keys (no keymap is sent
-to clients: they type by their own US fallback); the mouse (/devices/mouse) gives PS/2 packets,
-turned into pointer motion and buttons. Clients connect over std.wayland's
+to clients: they type by their own US fallback); the mouse
+(/devices/mouse) gives the kernel's records of every pointing device,
+PS/2 and USB, as one stream (std.os.brix's `PointerRecord`: the buttons
+held, the movement, the wheel and the wheel sideways in 120ths of a
+notch), raised through the entries the Linux backend's evdev events
+take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
+(back) and BTN_EXTRA (forward), the movement as relative motion, the
+wheel as `wl_pointer.axis` of a wheel to the window under the pointer,
+15 pixels a notch as a mouse's wheel has on Linux (`--verbose` says each:
+`axis: wheel -3840 to Mlx Terminal`, a notch away from the hand in the
+axis's 256ths of a pixel; `axis: wheel sideways ...` for the other
+axis). Clients connect over std.wayland's
 brixOS transport (a listener node, /temporary/wayland-mlx, and channels;
 docs/reference/wayland.md); the keymap comes from
 /system/settings/keyboard/LAYOUT.xkb (compiled on the host by
