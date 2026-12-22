@@ -1799,7 +1799,9 @@ IntelliMouse knock) and from every USB mouse's report descriptor
 `725_kernel_ps2_mouse_flick_runtime.mlx` on the host; tools/check_brix_usb.sh
 in QEMU), and a notch of the wheel
 scrolls the window under the pointer (wl_pointer.axis; the desktop
-check turns it over the terminal). The login runs on it too, all native: the
+check turns it over the terminal), several notches in one event as many
+steps in a std.ui program (`726_ui_wheel_steps_runtime.mlx`). The login
+runs on it too, all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
 person's session in their home) and the greeter (aurora), with the
