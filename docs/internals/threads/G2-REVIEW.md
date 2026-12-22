@@ -627,3 +627,307 @@ whole language.
    as fixtures, and the rest when step 20 brings
    block literals. Each NOT REFUSED verdict above is a fixture that must
    turn into a refusal.
+
+## The follow-up (a third pass: sentences, fixtures, rows, K4, G4)
+
+A third agent did what the check left open. It passes no gate and
+decides nothing: every sentence below is **proposed by G2's review**,
+written where its rule lives and marked so there (LANG, IF 4 and 5.1,
+SMART-THREADS 2.2, 3.6 #12, 4.6, 4.8, step 17), and the decisions stay
+the owner's. Its files: `probes/g2/fixtures/` (34 fixtures in the
+planned syntax, a refused and an accepted one for each standing
+finding, each with a header that quotes its sentence; none builds
+today: master has no classes and no block literals) and six more
+programs in `probes/g2/today/` (G4).
+
+### The code ahead of the plan
+
+Read in the phase B worktrees (read-only); where they and the plan
+disagree the code is the fact, and the plan's text now says so:
+
+- **F4, its `undefined` half, is built.** Step 16 (`threads-l3`
+  67bcdb1b7, `sema/classes.mlx` `undefinedFault` and `flows`) refuses
+  `undefined` of any type that holds by value, at any depth (arrays,
+  optionals, error unions, tuples, structs, unions), a sealed type
+  (E7013), a class-qualified address, or a pointer, many-pointer or
+  slice to a sealed or class-qualified type (E7010). Probes `63` and
+  `18` are refused by it (by reading; nothing with `task.Scope` builds
+  yet). What stays open of F4 is the container half: step 16's
+  "Placement" rule and `uncheckedIndex` name a class-qualified T only,
+  so `std.ArrayList(*const task.Scope)` (`64`) still passes. LANG 2.1's
+  row and SMART-THREADS 3.6 #12 and 4.8 are corrected.
+- **F8 is decided by step 16 as built**, not as the review proposed:
+  `threads.xml` "ComputedClass" and `store.mlx` `classAt` take the
+  weakest member in the order local, transferable, shared, immutable,
+  plain, so a struct with a `@shared` place and an owner is
+  **transferable** (row 6), and `shared` ranks below `immutable`. Both
+  readings are sound (F8 above); LANG 3.2 is proposed to follow the code.
+- **G4 is a defect of the compiler as merged** (below), and LANG 4.2's
+  "In generic code the rule applies per instance" is false against it;
+  the sentence is marked.
+
+### The sentences against the 120 probes
+
+For each sentence: the probes it must refuse, the probes accepted for a
+good reason that it must not refuse (each read against the sentence),
+and any probe that changes sides. The accepted probes are `22`, `23`,
+`25`, `39`, `41` to `44`, `46`, `66`, `69`, `84`, `94`, `98`, `100`,
+`101`, `108`, `115`, `120` (and `52`, `81` outside the guarantee, `73`,
+`75` traps); none of the refused probes is made acceptable by a
+sentence.
+
+| | Where it lives | Refuses | Must not refuse (checked) | Changes sides | Fixtures (refused / accepted) |
+|---|---|---|---|---|---|
+| F1 | LANG 4.3 (b), 4th bullet; step 17 spec "Lives" | `01`, `02`, `03`, `96`, `97` | `95` (`ctx.f.*.get()`: loaded through an address); `42`, `120` (a Handle or Thread from a `*const Scope` parameter: r2's second clause, not the parameter's storage); a slice of a by-value `@immutable([]const u8)`; `Frozen.forever` (made in `unsafe`) | none. *(The first draft of this sentence named r3 without "or a slice"; it would have refused `tail(v)[1..]`, so the sentence says "without a pointer or a slice".)* | `e6007_return_byvalue_param` / `borrow_return_through_byvalue_param_runtime` |
+| F2 | LANG 5.5 (row 5) and R4 (d); step 21 | `27`, `28`, `29`, `80`, `99` | `98` (a `parallel_*` extent inside the view's block); `39`, `43`, `46` (row 7, no borrow); `86` stays E6008 | none | `e6008_capture_inner_block` / `capture_view_inner_block_runtime` |
+| F3 (K4) | LANG 4.3 "Sequential literals"; step 17 spec "Frozen" | `53`, `55` (`54`, `116` stay E6008) | `46` (its block uses the scope parameter, a const use, beside a slice argument); `88` stays E7016 | none | `e6008_block_same_call_ancestors` / `block_const_use_beside_view_runtime` |
+| F4 | LANG 2.1; SMART-THREADS 3.6 #12; step 16 spec "Placement" | `64` (`63`, `18`: step 16 as built) | `66` (`[0]u32 = undefined`); `var t: turns.Turns = undefined` (59 loops); containers of plain pointers | none | `e7011_container_of_sealed_pointers` / `undefined_plain_holder_runtime` |
+| F5 | LANG 4.8; IF 4 (`parallel_reduce`) | `38` | `109` stays E7006; `44` | none | `e7008_reduce_combine` / `reduce_combine_pure_runtime` |
+| F6 | IF 4 (two rows), IF 5.1 | `65` (trap), `70` (trap), `74` (E7006), `107` (no wrap) | `66`, `69` (`items` trusted for the nested extent), `108` (the body's checked index traps, not the primitive); `67`, `68`, `71`, `72`, `76` to `79` stay refused by their own rules; `73` stays a trap | none | `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`, `parallel_map_overlap_bytes_trap` / `parallel_chunks_edges_runtime` |
+| F7 | LANG 6.1; SMART-THREADS 3.6 #1; step 15 | `81` (from "outside the guarantee" to W7006: the point of F7) | no other probe calls an `extern` | `81`, by intent; outside the probes, every C call outside `unsafe` in a program that enters the regime (L1's count) | `w7006_c_extern_outside_unsafe` / `c_extern_in_unsafe_runtime` |
+| F8 | LANG 3.2 (as step 16 builds it) | — (a class, not a refusal) | — | `26`: from undecided to row 6 (transferable); under the review's "shared wins" it would have been row 4 | `e6009_mixed_struct_in_each` / `thread_class_mixed_runtime` |
+| F9 | LANG 3.4 | — (a place rule; `const n = hits` is E7007 already) | `25` stays accepted, now with its sentence | none | `e7007_const_shared_local_read` / `const_shared_local_runtime` |
+| G1 | LANG 4.3 (b), 1st bullet; step 17 spec "Lives" | `89`, `90`, `91` | `94` (a condition that binds nothing); `46` (`for *x in xs` over a slice parameter: no borrow); `108` (writes through `c`, a capture derived from the statement's own binding, which (d′) allows) | none | `e6008_for_operand_changed` / `statement_head_view_runtime` |
+| G2 | LANG 4.3 (d′); step 17 spec "Frozen" | `92`, `93` | `94`; `101` (`a.get().* + b.get().*`: two owners) | none | `e6008_index_mutable` / `index_view_const_runtime` |
+| G3 | LANG 5.5 (by-value parameters); SMART-THREADS 2.3 | — (a copy, not a refusal; `102` is answered) | `22`, `23` | none | `w7001_byvalue_tuple_param_copied` (the copy warns: it shows the capture is by copy) / `param_alias_capture_runtime` |
+| G4 | LANG 4.2 and 5.5; step 14 spec "MoveStates"; step 17 spec "Calls" | `103`; `104` | no other probe has a generic function | `104`'s `T = u64` instance under way (b): refused for its block literal, where way (a) accepts it as row 7 | `e6001_generic_double_move` / `generic_plain_instance_runtime` |
+| G5 | LANG 4.4; step 17 spec "Owner" | `49`'s premise; `106` becomes row 6 (by move) | `84`, `30`, `31` | `106`: from undecided to accepted (row 6) | `e6008_owner_array_element_viewed` / `owner_array_moved_into_task_runtime` |
+| G6 | LANG 4.3, derived borrows; step 17 spec "Derived" | `114` | — | none | `e6008_union_from_borrow` / `union_from_borrow_scoped_runtime` |
+| G7 | IF 4 (`pipeline`); step 32 | — | `100` (now accepted by a stated contract) | none | `e6009_stage_moves_owner` / `pipeline_build_moves_once_runtime` |
+
+F10 is the owner's (decision 5.4) and F11 was corrected by the first
+pass; neither has a sentence to build.
+
+### The rows IF 4 and IF 5.1 lacked
+
+Written into IF 4 (T1) and IF 5.1 as proposed: `parallel_chunks` and
+`parallel_map` with F6's six points (`size` 0 traps at entry; the pieces
+`items[at .. at + min(size, items.len - at)]`, the last holding the
+rest, zero items no run; overlap of the two byte ranges, which may have
+elements of different sizes; MLX-E7006 per instance for `T` and `S` that
+are not plain; `items`, `source` and `target` trusted; the bound
+computed without overflow, `at` advancing while `items.len - at >
+size`), their signatures and a semantics bullet; `parallel_reduce`'s
+`combine` a thread entry (F5); `pipeline` "called exactly once" (G7).
+
+### K4's wording (F3)
+
+The plan now says the same in LANG 4.3 "Sequential literals", LANG's
+round-3 critic section (a note under the critic's K4 fix, whose words
+are kept), SMART-THREADS 2.2 (a second example line), 4.6 (K4's row),
+4.8 (F3's row, unchanged) and step 17's text: **a sequential literal's
+use of any captured name is a borrow of that binding in the argument
+list of the call that receives the literal, mutable when the body uses
+it mutably; a mutable use stands for a mutable use of every ancestor
+(d′), so the two-borrows rule compares ancestors, not only owners.**
+
+Where the step 17 head start (`threads-l4`, 87a095f5f, read-only)
+differs:
+
+- Its spec text (`ownership.xml` "Frozen", fourth rule) says "a
+  captured name is the binding itself, and its use counts as a borrow
+  in the argument list of that call": the first half, for every name.
+  With its second rule ("a mutable use ... stands for a mutable use of
+  every ancestor") it closes F3; its third rule still says "two borrows
+  of one owner" without "compares ancestors", which the proposed
+  sentence makes explicit (and G2 widens to a full expression).
+- Its fixture `e6008_block_same_call.mlx` says in its header "its use
+  of a captured class-qualified binding" and has the owner shape only;
+  the `p` and `q` shapes are `probes/g2/fixtures/e6008_block_same_call_ancestors.mlx`.
+- Its copies of SMART-THREADS step 17 and of LANG's critic section
+  still read "a captured class-qualified binding"; this branch's text
+  replaces them when the two meet.
+- `sema/borrows.mlx` there has no walk yet, so there is no code to
+  compare.
+
+### G4 in the compiler as merged
+
+**What happens today.** On this worktree's `mlx4` (master 988ffb08b)
+and, the same, on step 14's as built (`threads-lang` 2ef2dc259, whose
+own spec says "The body of a generic function is not read by these
+rules"), at -O0 and -O2 (`probes/g2/today/`, `run.sh`):
+
+| Program | A generic function ... | Result | Not generic |
+|---|---|---|---|
+| `generic_double_move.mlx` | moves its by-value parameter twice | builds, **two drops** of one value (exits 2) | MLX-E6001 (`_plain`) |
+| `generic_use_after_move.mlx` | reads its parameter after moving it into a callee that dropped it | builds, reads what `deinit` wrote (exits 99) | MLX-E6001 (`_plain`) |
+| `generic_method_double_move.mlx` | is a method with a `comptime T` parameter of a type that is not generic | builds, two drops (exits 2) | — |
+| `generic_type_method_double_move.mlx` | (contrast) is a method of a generic type `Holder(T)` | MLX-E6001: analyzed per instance | — |
+| `generic_copy_owner.mlx` | is called with an owner type and copies its parameter twice (`const a = x`) | builds, **three drops** (exits 3) | MLX-E6002 (`_plain`) |
+
+These are single-threaded programs: a double free of a heap block, with
+or without threads. With `T = owned.Box(u64)` the block goes back to the
+shared heap twice.
+
+**Where sema skips the body.** `compiler/selfhost/sema/functions.mlx`:
+`isGeneric` (line 17: a parameter without a type, or a `comptime` one)
+is tested in `root` (line 259), which analyzes a module's functions, and
+in `analyzeAggregateMethods` (line 172), which analyzes a type's methods,
+also those of a generic type's instance. A generic function's body is
+therefore never given to `analyzeFunction`, where the move and copy
+checks run (`flow` today; step 14's `ownership.function`, called from
+`analyzeFunction`, `threads-lang` `sema/functions.mlx:101`, behind the
+same tests at lines 183 and 270). `analyzeInstanceBodies` (line 211)
+analyzes the methods of each generic *type* instance, which is why
+`Holder(T).twice` is refused. The body is typed only by the lowering,
+once an instance (`ir/lower.mlx` `ensureGenericInstance`, line 1986),
+which checks no ownership. Step 17's walk reads what typing leaves in
+step 14's `ownership_table` (`threads-l4`, `sema/borrows.mlx`'s header),
+so it has nothing for these bodies either.
+
+**How many generic functions move or drop a value of a type
+parameter.** Counted by a script over the sources (a text match on
+`comptime X: type` and `anytype` parameters and the bodies' `@move` and
+`.deinit()`; no code graph index exists in this worktree, and building
+one is not this role's; a recount with `mlx-codemap` is the check), type
+constructors (`fn ... -> type`) left out because their methods are
+analyzed per instance:
+
+- **The tree as merged: 361 generic functions** (std 27, projects 7,
+  compiler 254 of which 253 are the generated C bindings under
+  `compiler/libc/*/api` with `anytype` parameters, tests 73). **None
+  moves a value (`@move` appears in none of them) and none calls
+  `deinit` on one.** The implicit drop is the only form: a by-value
+  parameter of a type-parameter type is dropped at the function's end
+  when its type has a `deinit`; std has 26 such functions (`math`'s
+  `minOf`, `maxOf`, `clampOf`, `absoluteOf`; `hash`'s `wordOf`,
+  `hashFields`, `autoHash`, `eqlFields`, `autoEql`; the `print` and
+  `format` families with `anytype` arguments), projects 1, tests 36,
+  and by reading their callers they are instantiated with numbers,
+  plain structs and argument tuples.
+- **Phase B adds the shape G4 is about**, in std itself: the step 19
+  head start (`threads-s2` 3e37c6483) has three generic functions that
+  move a value of a type parameter, `std.sync.freeze` (`sync.mlx:187`,
+  IF 5.3's own signature), and `make` and `freeze` in
+  `std/src/sync/frozen.mlx` (lines 58, 146), and one that
+  deinitializes one through a pointer inside `unsafe` (`drop`, line 66).
+  `threads-lang`, `threads-l3` and `threads-l4` add none (`l3`'s
+  `e7013_sealed_generic` deinitializes a concrete `Token`, not a T).
+
+**The two ways out, with their cost.**
+
+- **(a) Sema checks each instance.** `sema/functions.mlx` gains for
+  generic functions what `analyzeInstanceBodies` does for generic types:
+  the instances sema meets at the calls it types (explicit or inferred
+  `comptime` arguments, LANG 5.3), each body typed with its arguments
+  bound (with the instance salt), then step 14's ownership walk and
+  step 17's borrow walk on it; a diagnostic is said once a node and
+  names the instance chain. *Gains:* generic code is checked like any
+  other; `std.sync.freeze` stays a free function; generic task code
+  gets its capture table per instance (`104`: row 7 for `u64`, E7006 for
+  `[]const u8`). *Costs:* every generic function's body is typed twice,
+  by sema and by the lowering, once an instance (the `print` and
+  `format` families have one instance an argument tuple type, so the
+  count follows the program's call sites); `if comptime` branches dead
+  for an instance must be skipped as the lowering skips them; bodies
+  sema has never typed (the `fmt` writers, the 253 C bindings) may show
+  errors sema's typing has never met; several hundred lines in the files
+  steps 14 and 17 are changing now (`sema/functions.mlx`,
+  `declarations.mlx`, the type store's instance records). A large
+  change, and the right end state.
+- **(b) The regime refuses such bodies.** One check where the lowering
+  lowers an instance of a generic function (it knows every
+  expression's type there): outside `unsafe`, an expression of a
+  non-copyable or class-qualified type or of an address of one, or a
+  block literal, is MLX-W6002 with the rule `generic` ("the body of a
+  generic function is not checked for moves and borrows: `T =
+  owned.Box(u64)` makes a non-copyable value here; make it a method of
+  a generic type"), an error in the safe-thread regime as every W6002
+  is (step 21's gate). The functions of T1 (`scope`, `parallel_*` are
+  generic and hold a `Scope` or block values) and the homes of sealed
+  types (`std.sync`'s `freeze`, `make`, `drop`) are left to their
+  audit. *Gains:* about a hundred lines in one place, no second typing;
+  by the count above no function in the tree as merged is refused, and
+  outside the regime the warning makes today's double drop visible in
+  every program (single-threaded ones too), which step 14's staging
+  then turns into an error. *Costs:* user generic code over owners and
+  borrows (a generic helper over `Box(T)`, a generic function with a
+  task literal) is refused in the regime until (a); `std.sync`'s three
+  functions are trusted by hand (or move into `Frozen(T)` as methods,
+  which are analyzed per instance today); probe `104`'s `u64` instance
+  changes sides.
+
+**Recommendation for the owner:** **(b) before step 21**, on step 14's
+warning channel (the warning for every program, the error in the
+regime through step 21's gate), and (a) as the lift, listed on page one
+as a restriction of the first version ("a generic function does not
+move, copy or borrow an owner in the safe-thread regime; a method of a
+generic type does"). Reason: (b) is small, refuses nothing in the tree
+as merged and closes a double free that exists today; (a) is the right
+end state but touches the two files steps 14 and 17 are building and
+doubles the typing of generic code. The compiler is not changed here.
+
+## What steps 16, 17 and 21 must build because of G2
+
+One line a finding (step; file; the sentence, in the document named;
+the fixtures in `probes/g2/fixtures/`). Steps 14, 15 and 32 are named
+where a finding belongs there. All proposed, none decided.
+
+- **F1** — step 17; `sema/borrows.mlx` (the result rule), spec
+  `ownership.xml` "Lives" third rule and "Escapes"; LANG 4.3 (b) "a
+  borrow made from a by-value parameter's own storage ... is no
+  result"; `e6007_return_byvalue_param`,
+  `borrow_return_through_byvalue_param_runtime`.
+- **F2** — step 21 (step 28 inherits it); `sema/blocks.mlx` (row 5) and
+  `sema/borrows.mlx` (anchors held to the extent's end); LANG 5.5 "a
+  capture of a borrow by value is a borrow of every anchor it carries
+  until the extent X ends"; `e6008_capture_inner_block`,
+  `capture_view_inner_block_runtime`.
+- **F3 (K4)** — step 17; `sema/borrows.mlx` (a block's uses as borrows
+  in the call's argument list, ancestors compared), spec "Frozen" third
+  and fourth rules; LANG 4.3 "Sequential literals" "any captured name
+  ... compares ancestors"; `e6008_block_same_call` (head start),
+  `e6008_block_same_call_ancestors`, `block_const_use_beside_view_runtime`.
+- **F4** — step 16; `sema/classes.mlx` (the container rule and
+  `uncheckedIndex` take `undefinedFault`'s test; the `undefined` half is
+  built), spec `threads.xml` "Placement"; LANG 2.1 "the container rule
+  and the `[*]T` index rule apply to every element type T that
+  `undefined` may not stand for"; `e7011_container_of_sealed_pointers`,
+  `undefined_plain_holder_runtime`.
+- **F5** — step 21; `sema/thread_table.mlx` and `ir/thread_check.mlx`
+  (a function value given to a T1 primitive is a thread entry),
+  `std/src/task.mlx`; LANG 4.8 and IF 4 `parallel_reduce`;
+  `e7008_reduce_combine`, `reduce_combine_pure_runtime`.
+- **F6** — step 21; `std/src/task.mlx` (the traps, the cutting without
+  overflow), `sema/thread_table.mlx` (the rows, E7006 per instance); IF
+  4 rows `parallel_chunks`, `parallel_map` and IF 5.1;
+  `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`,
+  `parallel_map_overlap_bytes_trap`, `parallel_chunks_edges_runtime`.
+- **F7** — step 15, the owner's choice; `sema/unsafe_boundary.mlx`;
+  LANG 6.1 "W7006 for every call of an `extern` function outside
+  `unsafe`"; `w7006_c_extern_outside_unsafe`, `c_extern_in_unsafe_runtime`.
+- **F8** — step 16, built (`store.mlx` `classAt`: transferable); LANG
+  3.2 follows the code; `thread_class_mixed_runtime` (step 16),
+  `e6009_mixed_struct_in_each` (step 21's capture table).
+- **F9** — step 16; `ir/lower.mlx` (a local `const` of a `@shared` type
+  lives in the frame and is read by loads), spec `threads.xml`; LANG
+  3.4 "a local `const` of a type that holds a `@shared` place is a
+  place"; `e7007_const_shared_local_read`, `const_shared_local_runtime`.
+- **G1** — step 17; `sema/borrows.mlx` (a `for` operand and a capturing
+  subject declare a borrow binding for the body), spec "Lives" first
+  rule; LANG 4.3 (b); `e6008_for_operand_changed`,
+  `statement_head_view_runtime`.
+- **G2** — step 17; `sema/borrows.mlx` (the two-borrows rule over one
+  full expression), spec "Frozen" third rule; LANG 4.3 (d′);
+  `e6008_index_mutable`, `index_view_const_runtime`.
+- **G3** — step 21; `sema/blocks.mlx` and `ir/lowering/blocks.mlx`
+  (every by-value parameter by copy); LANG 5.5 "a by-value parameter
+  ... is captured by copy, never by reference";
+  `w7001_byvalue_tuple_param_copied`, `param_alias_capture_runtime`.
+- **G4** — before step 21: way (b) in `ir/lower.mlx` (the per-instance
+  check, MLX-W6002 rule `generic`, on step 14's channel) and its error
+  through step 21's regime gate in `ir/thread_check.mlx`; way (a), the
+  lift, in `sema/functions.mlx`; LANG 4.2; `e6001_generic_double_move`,
+  `generic_plain_instance_runtime`, and `today/generic_*` as the
+  run-time witnesses.
+- **G5** — step 17; `sema/borrows.mlx` (r2's "non-copyable": holds one
+  by value), spec "Owner"; and step 21's capture table (row 6); LANG
+  4.4; `e6008_owner_array_element_viewed`,
+  `owner_array_moved_into_task_runtime`.
+- **G6** — step 17; `sema/borrows.mlx` (derived borrows through union
+  and error-union literals and coercions), spec "Derived" first rule;
+  LANG 4.3; `e6008_union_from_borrow`, `union_from_borrow_scoped_runtime`.
+- **G7** — step 21 (the T1 row's text in `sema/thread_table.mlx` and
+  the spec) and step 32 (`std/src/task.mlx` `pipeline`); IF 4
+  "`pipeline` calls `build` exactly once"; `e6009_stage_moves_owner`,
+  `pipeline_build_moves_once_runtime`.
