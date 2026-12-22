@@ -413,7 +413,7 @@ and K5; first matching row):
 | the same declared `var`, where the row says "by reference" | **E6009** "declare it `const` to share it" | E6009 | (by move) |
 | a borrow of an immutable or shared value (`const v = frozen.get()`) | its address by value, if what it borrows is declared outside | the same | E7006 |
 | an owner (`Box`, `owned.List`) | by move | E6009 | by move |
-| a `const` plain value | by reference if declared outside, else by copy. **A by-value struct or array parameter is always copied** (it is the caller's storage) | the same | by copy |
+| a `const` plain value | by reference if declared outside, else by copy. **A by-value struct, array or tuple parameter is always copied** (it is the caller's storage; "struct or array" left out the tuple, which is passed the same way: G2's check, G3) | the same | by copy |
 | a `var` plain value | by copy | by copy | by copy |
 
 A capture by copy or by reference is read-only inside the block
@@ -458,10 +458,11 @@ callable only inside `unsafe` and has no level (3.6, decision 6).
   (c) `var p: *u64 = undefined` read before it is assigned; (d) `[*]T`
   indexed without a bound (about 3,900 lines in 250 files of std); (e)
   `return &local`; (f) a value used after the turn that released it.
-  Sealed owners have none of (a) to (c) once G2's F1 and F4 are fixed
-  (as written, a borrow of a by-value owner may be returned, and an
-  aggregate or container of pointers to a sealed type may be
-  `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
+  Sealed owners have none of (a) to (c) once G2's F1, F4, G1 and G2
+  are fixed (as written, a borrow of a by-value owner may be returned,
+  a view held by a `for` head or used in one expression with a change
+  of its owner outlives the change, and an aggregate or container of
+  pointers to a sealed type may be `undefined`: G2-REVIEW.md); `mlx-codemap threads PROGRAM`
   lists per thread entry where (b) and (d) are possible.
 - **Traps, the deadlocks named in section 1, leaks through fields.**
 - **Restrictions of the first version**: the table in section 1 has
@@ -628,13 +629,15 @@ own piece of `target`. `S` and `T` are plain (no address inside); std
 traps at entry when `source` and `target` overlap. Both are T1 rows
 with the call as their extent and need no analysis that `parallel_for`
 does not need: a run's piece is a block parameter, which cannot be
-kept, stored or sent. Their rows need five sentences that
+kept, stored or sent. Their rows need six sentences that
 `parallel_for`'s does not have (G2's preparation, F6; an earlier text
 said "no rule", which its probes `65` to `79` do not bear out): a
 `size` of 0 traps at entry; the last piece holds the rest and zero
 items give no run; overlap is of the two **byte** ranges (`S` and `T`
 may differ in size); "plain" is checked per instance with MLX-E7006;
-`items`, `source` and `target` are the trusted parameters.
+`items`, `source` and `target` are the trusted parameters; and the
+pieces are `items[at .. at + min(size, len - at)]`, computed without
+overflow (the check of G2's preparation, probe `107`).
 
 ### 3.5 Diagnostics and gates
 
@@ -5140,21 +5143,30 @@ change).
 
 `G2-REVIEW.md` has each finding with its probes (`probes/g2/`), the K1
 to K12 table and the brief for decisions 5.4 to 5.7 and 5.11. The fixes
-below are proposed there; none is decided or built.
+below are proposed there; none is decided or built. F1 to F11 are the
+preparation's; G1 to G7 and the corrections to F1 to F6 are its check's
+(a second pass the same day, probes `89` to `120`).
 
 | | Finding (one line) | Proposed fix | Step |
 |---|---|---|---|
-| F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a by-value parameter is a local for the result rule: anchors must be parameters of address type | L4 (17) |
-| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is | L6a (21); L12a (28) inherits it |
-| F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for class-qualified or borrow bindings, and for every ancestor | L4 (17) |
-| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types | E7010 for `undefined` of any type that holds one by value; the container rule for such elements | L3 (16) |
-| F5 | `parallel_reduce`'s `combine` runs on workers and is no thread entry | a function value given to a T1 primitive is a thread entry | L6a (21) |
-| F6 | the two primitives' rows lack five sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
+| F1 | a borrow of a by-value owner or guard may be a result (its anchor is "a parameter") | a borrow made from a by-value parameter's own storage is a local's for the result rule; one loaded through an address the parameter holds stays the caller's (the first wording, "anchors of address type", refused r2's own `ctx.f` example) | L4 (17) |
+| F2 | a borrow captured by value (row 5) keeps its anchors still only while its binding is in scope | such a capture is a borrow of its anchors until the extent ends, as r5 is, for every extent that is a literal (S, and P of step 32) | L6a (21); L12a (28) inherits it |
+| F3 | K4 misses a captured borrow binding of pointer type (`p = &list`) | K4 for every captured name, and for every ancestor (the step 17 head start's spec text already says "a captured name") | L4 (17) |
+| F4 | K9 misses aggregates, arrays and containers of pointers to sealed or class-qualified types (inside hole (c), but against the plan's bound on it) | E7010 for `undefined` of any type that holds one by value; the container rule for such elements | L3 (16) |
+| F5 | `parallel_reduce`'s `combine` is no thread entry, and no document says it runs on the caller only | a function value given to a T1 primitive is a thread entry | L6a (21) |
+| F6 | the two primitives' rows lack six sentences | written into 3.4 here; IF 4 and 5.1 rows before step 21 | L6a (21) |
 | F7 | K3 covers `extern("syscall")`, not a C extern with an integer address | for the owner: W7006's rule for every extern call | L1 (15) |
 | F8 | the class of a struct with a `@shared` place and an owner is given twice (LANG 3.2) | shared wins | L3 (16) |
 | F9 | a local `const` `@shared` place (K5's advice) is not said to be a place | one sentence in LANG 3.4 and a fixture | L3 (16) |
 | F10 | decision 5.4 (b) has no meaning for `parallel_*` (no join) | for the owner, at 5.4 | — |
 | F11 | "no access to another thread's frame or arena" is too strong | corrected in section 1 and LANG 2.4 | — |
+| G1 | a view held by a statement head (a `for` operand, a payload capture) is no borrow binding; the body changes or moves the owner | the statement declares a borrow binding for its body; its captures are borrow bindings | L4 (17) |
+| G2 | a view and a mutable use or a move of its owner in one expression outside an argument list (`list.items()[grow(&list)]`) | the two-borrows rule is said of one full expression | L4 (17) |
+| G3 | K1 names structs and arrays; a by-value tuple is the caller's storage too (exits 2 today) | every by-value parameter is copied into the context | L6a (21) |
+| G4 | a generic function's body is not checked for moves (today, and step 14 as built: a double drop builds) and step 17's walk has no types for it | the move states and R4 per instance, or such generic functions refused in the regime until then | L0 (14), L4 (17); before 21 |
+| G5 | "non-copyable" in R4 and the table, while step 14 keeps arrays, optionals and error unions of owners copyable to the type store | non-copyable for R4: holds a non-copyable type by value | L4 (17) |
+| G6 | derived borrows name aggregates, tuples, optionals, not unions or error unions | "any value built from a borrow" | L4 (17) |
+| G7 | T1's `pipeline` row does not say its build literal is called once | "called exactly once", as `scope`'s row | S4 (32) |
 
 ---
 
@@ -5194,7 +5206,7 @@ and `64`. 5.10 and 5.13 block no step before phase D.
 
 | Open | Cost if left |
 |---|---|
-| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K3 in part (F7), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
+| **The twenty fixes of 4.6 are unreviewed**, and so are the two primitives of 3.6 #17 and the rule of step 28. Each fix was proposed by a critic and none attacked since. G2's preparation (4.8) attacked K1 to K12, the primitives and the rule of step 28 on paper: K4 and K9 fall short (F3, F4), K1 and K3 in part (G3, F7), K7 holds but step 14 as built leaves generic functions' bodies unchecked (G4), the rest hold; H1 to H8 are G3's and G4's | a fix that does not hold is found while its step is built, not before. Lowest risk: the one-sentence rules (H2, H5, K2, K5, K10). Highest: H1 and H3 in the pool, and K3's rule |
 | **QEMU was not run** for the designs' last rounds; the flush order, the park protocol and the join rule are host models | step 7 is the first real test of the kernel's hardest mechanism |
 | **Upcall and event handlers** run on whichever thread the kernel interrupts and are not thread entries for the compiler (LANG O3) | a handler that touches a global races with tasks unseen by R5; until typed registration exists a thread entry cannot register one (E7008) |
 | **Foreign calls inside old `unsafe` blocks** pass unmarked (LANG O7) | a C function that is not thread-safe, called from a task through one of std's 2,200 existing blocks, is found by review (`mlx-codemap threads` lists them), not by the compiler |

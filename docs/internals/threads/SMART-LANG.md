@@ -529,7 +529,12 @@ bounds it.
   v[0] = 1` with a `std.ArrayList`. With one process heap the freed
   block can be another thread's a moment later. Owners close this where
   they are used: a sealed owner frees only in its `deinit`, which runs
-  once (I1), and a view of it used after a change is E6008. Applying
+  once (I1), and a view of it used after a change is E6008. *(G2's
+  check, G1 and G2: as written only a view held by a borrow binding;
+  a view a `for` head or a payload capture holds, or one used in the
+  same expression as a change, is not refused; and G4: a `deinit` runs
+  twice in a generic function's body today. The sentence holds once
+  those are fixed, as G2-REVIEW.md proposes.)* Applying
   the rules to raw allocator calls and to today's containers would
   change which existing programs compile (739 `.items()` calls alone),
   so it is not done. Mitigation in debug runs (`MLX_THREAD_CHECK=1`):
