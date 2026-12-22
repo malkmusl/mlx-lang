@@ -83,6 +83,9 @@
 #                                       std.h265.decode: a Main 10 stream
 #                                       decoded on the CPU, bit-exact, and
 #                                       on a pool of threads
+#   tests/675_h265_sps_range_runtime.mlx  std.h265: SPS values near 2^31
+#                                       (window, latency, scaling lists,
+#                                       reference picture sets)
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
@@ -414,6 +417,7 @@ run 513_gpu_dp_fallback_runtime "a DisplayPort training that fails falling back 
 run 514_gpu_dp_adapter_runtime "the clock source after the clock's table, a passive adapter on a DisplayPort connector, the short pulse's bytes and a move between DisplayPort outputs, built for the host, against the user's whole card as a table: a table that leaves the controller on the PLL or on the DTO switched as dce_crtc_switch_to_clk_src does, there and on the way back, said, nothing written when the table switched it; a passive adapter to HDMI on a DisplayPort connector the firmware did not start, at boot and while brixOS runs (found over its DDC line as drm_dp_dual_mode_detect finds it, its EDID there, TMDS through the DIG with the connector's kind in the transmitter's blocks, within the adapter's clock), a type 1 adapter of 165 MHz, one to DVI without registers, a type 2 one to DVI (no HDMI through it), an active converter (said, not driven); a short pulse read at 2002h for a DisplayPort 1.4 monitor and at 200h below; a move from DisplayPort to DisplayPort while brixOS runs (the controller reset, the early blanking after the training and before the stream); an adapter that answers at its second read, one whose HDMI ID has no end mark, a clock register of FFh, the firmware's own picture through an adapter (its mode within the adapter's clock), a mode taken back on an adapter's output, the adapter there pulled and put back, a DisplayPort monitor that answers late, a 1.4 monitor's lanes 2 and 3 lost and its channel silent, a move from DisplayPort to a type 1 adapter"
 run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structures, every picture of a 64x64 stream with B frames and a CRA picture, the reference picture sets' current lists as slots, the output order, a random access from the CRA picture, a cut SPS refused"
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
+run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
 run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
