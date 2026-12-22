@@ -1,0 +1,1222 @@
+// brixOS's waits on words of memory (memory_wait, memory_wake,
+// memory_requeue, thread_alert, thread_event, a process's stop and its
+// end) with several processors, on the host: tools/check_brix_waits.sh
+// builds this with a copy of the kernel's sources in which only the
+// machine is put out (tools/brix_host_kernel.py), so the scheduler, the
+// call layer and the trap path's delivery of events are the kernel's own.
+//
+// An entry of the kernel runs under its one lock, so whatever processors
+// do at once is one order of whole entries. Here one program makes them,
+// one step at a time, on a processor drawn at random: every order can
+// come, also the ones a machine or an emulator meets once in a million
+// (an interrupt between the return to a thread's SYSCALL and that
+// instruction), and a run that fails comes again with its number.
+//
+// - answers: what the calls answer, by the spec's text
+//   (spec/04-stdlib/os/brix.xml, calls 90, 91, 95 and 101): each flag,
+//   each refusal, a thread that ended, another process's thread, an alert
+//   kept and one whose word moved on;
+// - handed: a wait that a hand-over decided answers 0 whatever comes
+//   before its thread runs: a deadline, an alert, an event, a stop, and
+//   an event that comes as the thread stands before its SYSCALL, whose
+//   upcall then waits itself;
+// - alertedThen: a wait an alert ended is not made again by a handler of
+//   an event that comes before its thread runs;
+// - late: a deadline that passed is the call's it was set for, not the
+//   next one's of an upcall;
+// - kills: a kill ends a process whatever waits before it in its queue;
+// - run: threads that lock and unlock as mlxlibc's PTHREAD_PRIO_INHERIT
+//   mutexes do, with ranks, deadlines, tries, alerts by a ticket
+//   (SMART-RUNTIME.md 1.3), a condition whose sleepers are requeued,
+//   threads that wait for a word whose holder ends, events of the process
+//   and of a thread with upcalls that wait and make the call again, stops
+//   and resumes, suspended threads, a second process that waits on the
+//   same addresses, and in some runs a kill in the middle. Held after
+//   every entry: the thread table's audit (Threads.check); one thread at
+//   a time in each mutex, and every thread's count under it; a wait ends
+//   with an answer that has its reason; no thread waits for ever; at the
+//   end no thread is left over.
+//
+//   kernel_waits [FIRST [LAST [THREAD + 1]]]: the runs FIRST to LAST (1
+//   to 400), with every step of one thread written.
+// Exit 13: all held.
+const std = @import("std")
+const crash = @import("std.crash")
+const trap = @import("../../projects/brix/kernel/trap.mlx")
+const scheduler = @import("../../projects/brix/kernel/scheduler.mlx")
+const smp = @import("../../projects/brix/kernel/smp.mlx")
+const cpu = @import("../../projects/brix/kernel/cpu.mlx")
+const process = @import("../../projects/brix/kernel/process.mlx")
+const thread = @import("../../projects/brix/kernel/thread.mlx")
+const Thread = thread.Thread
+const events = @import("../../projects/brix/kernel/events.mlx")
+const console = @import("../../projects/brix/kernel/console.mlx")
+const Frame = @import("../../projects/brix/kernel/frame.mlx").Frame
+const layout = @import("../../projects/brix/layout.mlx")
+const Status = @import("../../projects/brix/kernel/status.mlx").Status
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+fn num(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var left = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + left % 10)
+        left /= 10
+        if left == 0 { break }
+    }
+    say(digits[at..20])
+}
+fn line(what: []const u8, value: usize) -> void {
+    say(what)
+    say(" ")
+    num(value)
+    say("\n")
+}
+var failures: usize = 0
+fn fail(what: []const u8, value: usize) -> void {
+    failures += 1
+    if failures > 12 { return }
+    say("FAIL ")
+    line(what, value)
+}
+
+var seed: u64 = 1
+fn random(bound: usize) -> usize {
+    seed = seed *% 6364136223846793005 +% 1442695040888963407
+    return @intCast(usize, (seed >> 33) % @intCast(u64, bound))
+}
+
+const CPUS_MOST: usize = 8
+const THREADS: usize = 40
+const STACK: usize = 8192
+const BASE: usize = 0x100000
+const NATIVE: usize = 0x4000
+// The program's memory: words first, then the stacks.
+var room: [1 << 20]u8 = undefined
+var area: [CPUS_MOST * 2048]u8 = undefined
+
+fn memBase() -> usize { return (@intFromPtr(&room) + 4095) & ~@intCast(usize, 4095) }
+fn word(i: usize) -> usize { return memBase() + 4 * i }
+fn load(address: usize) -> usize { return @intCast(usize, unsafe { @ptrFromInt(*u32, address) }.*) }
+fn at32(address: usize) -> *u32 { return unsafe { @ptrFromInt(*u32, address) } }
+fn store(address: usize, value: usize) -> void { at32(address).* = @intCast(u32, value & 0xFFFFFFFF) }
+fn at64(address: usize) -> *usize { return unsafe { @ptrFromInt(*usize, address) } }
+fn load64(address: usize) -> usize { return at64(address).* }
+fn store64(address: usize, value: usize) -> void { at64(address).* = value }
+fn cas(address: usize, old: usize, new: usize) -> bool {
+    if load(address) != old { return false }
+    store(address, new)
+    return true
+}
+fn frameOf(id: usize) -> *Frame { return unsafe { @ptrFromInt(*Frame, ((@intFromPtr(&area) + 63) & ~@intCast(usize, 63)) + id * 1024 + 704) } }
+
+// The words.
+const MUTEXES: usize = 3
+const W_TICKET: usize = 2048
+const W_PARK: usize = 2200
+const W_COND: usize = 2400
+const W_GATE: usize = 2410
+const W_WIDE: usize = 2420
+const W_OWNED: usize = 2500
+// (In one bucket of the thread table, all of them.)
+fn mutexWord(i: usize) -> usize { return memBase() + 0x1000 + 0x404 * i }
+
+var counter: [MUTEXES]usize = undefined
+var expected: [MUTEXES]usize = undefined
+var inside: [MUTEXES]usize = undefined
+
+// What the threads (by their number) are at.
+var ids: [THREADS]usize = undefined
+var rounds: [THREADS]usize = undefined
+var done: [THREADS]bool = undefined
+var tmp: [THREADS]usize = undefined
+var mine: [THREADS]usize = undefined
+var mode: [THREADS]usize = undefined
+var lends: [THREADS]bool = undefined
+var cancel: [THREADS]bool = undefined
+// (The thread took its cancellation: no alert is for it any more.)
+var acknowledged: [THREADS]bool = undefined
+var alertTicketSent: [THREADS]usize = undefined
+var handedCount: usize = 0
+var alertsTaken: usize = 0
+var upcallsRun: usize = 0
+var timeouts: usize = 0
+var ownersGone: usize = 0
+var restarts: usize = 0
+var strangersWoke: usize = 0
+var strangersWoken: usize = 0
+var eventsOn: bool = false
+var tracing: usize = 0
+var stopsOn: bool = false
+var stopInterrupts: usize = 0
+
+const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
+const HOLDER: usize = 0x3FFFFFFF
+const OTHERS: usize = 0x80000000
+fn neg(status: isize) -> usize { return @bitCast(usize, -Status.code(status)) }
+
+// States of a thread's program (rip = BASE + 16 * state).
+const A0: usize = 1
+const A1: usize = 2
+const A2: usize = 3
+const A3: usize = 4
+const A5: usize = 6
+const CS0: usize = 7
+const CS1: usize = 8
+const U0: usize = 9
+const U1: usize = 10
+const U9: usize = 11
+const X9: usize = 12
+const B0: usize = 20
+const B1: usize = 21
+const B3: usize = 23
+const C1: usize = 31
+const C2: usize = 32
+const C4: usize = 34
+const H0: usize = 40
+const H1: usize = 41
+const H2: usize = 42
+const H3: usize = 43
+const E0: usize = 50
+const E1: usize = 51
+const E2: usize = 52
+const F0: usize = 60
+const F1: usize = 61
+const G0: usize = 70
+const G1: usize = 71
+const G2: usize = 72
+const HALT: usize = 90
+const P0: usize = 91
+const S0: usize = 92
+const S1: usize = 93
+
+fn go(f: *Frame, state: usize) -> void { f.*.rip = BASE + 16 * state }
+// The SYSCALL instruction right before `state`.
+fn syscall(f: *Frame, number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, state: usize) -> void {
+    f.*.rax = NATIVE + number
+    f.*.rdi = a1
+    f.*.rsi = a2
+    f.*.rdx = a3
+    f.*.r10 = a4
+    f.*.r8 = a5
+    f.*.r9 = a6
+    f.*.rip = BASE + 16 * state - 2
+}
+fn deadlineSoon() -> usize { return if random(3) == 0 { cpu.simNow + random(4000) } else { FOREVER } }
+
+var workers: usize = 0
+var cancellers: usize = 0
+
+fn alertable(f: *Frame, n: usize) -> void {
+    // A wait an alert ends: a sleep, or a word nobody wakes.
+    if random(2) == 0 { syscall(f, 3, 0, 0, if random(4) == 0 { cpu.simNow + random(3000) } else { FOREVER }, 0, 0, 0, B3) } else { syscall(f, 90, word(W_PARK + n), 0, if random(4) == 0 { cpu.simNow + random(3000) } else { FOREVER }, 16, 0, 0, B3) }
+}
+
+fn takesEvents(id: usize) -> bool {
+    const now = scheduler.processes().threadAt(id)
+    const p = scheduler.processes().runningPair().0
+    return @intCast(usize, p.*.eventThread) == now.slot()
+}
+
+// One step of the program of the thread that runs on `id`.
+fn user(id: usize) -> void {
+    const f = frameOf(id)
+    if tracing != 0 && f.*.r15 == tracing - 1 {
+        say("  t")
+        num(f.*.r15)
+        say(" cpu")
+        num(id)
+        say(" state ")
+        num((f.*.rip - BASE) / 16)
+        say(if f.*.rip & 15 == 14 { " SYSCALL " } else { " " })
+        num(f.*.rax)
+        say(" (")
+        num(f.*.rdi -% memBase())
+        say(", ")
+        num(f.*.rsi)
+        say(", ")
+        num(f.*.r10)
+        say(") rbx ")
+        num(f.*.rbx -% memBase())
+        say(" now ")
+        num(cpu.simNow)
+        say("\n")
+    }
+    if f.*.rip & 15 == 14 {
+        f.*.rip += 2
+        f.*.vector = layout.Vector.SYSCALL
+        trap.simEnter(f)
+        return
+    }
+    const n = f.*.r15
+    const me = ids[n]
+    const running = scheduler.processes().threadAt(id)
+    if f.*.rip < BASE + 16 * H0 || f.*.rip >= BASE + 16 * E0 {
+        if @intCast(usize, running.*.id) != me { fail("a thread runs with another's registers", n) }
+    }
+    const state = (f.*.rip - BASE) / 16
+    const m = mine[n]
+    const w = mutexWord(m)
+    if state == A0 {
+        if rounds[n] == 0 {
+            go(f, HALT)
+            return
+        }
+        rounds[n] -= 1
+        mine[n] = random(MUTEXES)
+        mode[n] = random(8)
+        lends[n] = true
+        if n < workers && !acknowledged[n] && random(3) == 0 { go(f, B0) } else { go(f, A1) }
+    } else if state == A1 {
+        const seen = load(w)
+        f.*.r12 = seen
+        const holder = seen & HOLDER
+        if holder == 0 { go(f, A2) } else if holder == me {
+            fail("the word names a thread that does not hold it", n)
+            go(f, HALT)
+        } else if mode[n] == 0 { go(f, A0) } else if seen & OTHERS == 0 { go(f, A3) } else {
+            syscall(f, 90, w, seen, if mode[n] < 3 { deadlineSoon() } else { FOREVER }, if lends[n] { 2 } else { 0 }, 0, 0, A5)
+        }
+    } else if state == A2 {
+        if cas(w, f.*.r12, me | (f.*.r12 & ~HOLDER)) { go(f, CS0) } else { go(f, A1) }
+    } else if state == A3 {
+        if cas(w, f.*.r12, f.*.r12 | OTHERS) { syscall(f, 90, w, f.*.r12 | OTHERS, if mode[n] < 3 { deadlineSoon() } else { FOREVER }, if lends[n] { 2 } else { 0 }, 0, 0, A5) } else { go(f, A1) }
+    } else if state == A5 {
+        if f.*.rax == 0 {
+            if load(w) & HOLDER == me {
+                handedCount += 1
+                go(f, CS0)
+            } else {
+                fail("a lock's wait answered 0 with the word another's", n)
+                go(f, A1)
+            }
+        } else if f.*.rax == neg(Status.timed_out) {
+            timeouts += 1
+            if load(w) & HOLDER == me { fail("a wait timed out with the word handed to it", n) }
+            go(f, A0)
+        } else {
+            if load(w) & HOLDER == me { fail("a wait ended otherwise with the word handed to it", f.*.rax) }
+            if f.*.rax == neg(Status.interrupted) {
+                if !eventsOn && !(stopsOn && takesEvents(id)) { fail("a lock's wait was interrupted with no event", n) }
+                if !eventsOn { stopInterrupts += 1 }
+            } else if f.*.rax != neg(Status.would_block) {
+                fail("a lock's wait ended with", 0 -% f.*.rax)
+            }
+            go(f, A1)
+        }
+    } else if state == CS0 {
+        if inside[m] != 0 { fail("two threads inside mutex", m) }
+        inside[m] = n + 1
+        tmp[n] = counter[m]
+        go(f, CS1)
+    } else if state == CS1 {
+        if random(3) != 0 { return }
+        counter[m] = tmp[n] + 1
+        expected[m] += 1
+        if inside[m] != n + 1 { fail("another thread inside mutex", m) }
+        inside[m] = 0
+        go(f, U0)
+    } else if state == U0 {
+        const seen = load(w)
+        if seen & HOLDER != me { fail("the holder is not in the word", n) }
+        f.*.r12 = seen
+        if seen & OTHERS == 0 { go(f, U1) } else { syscall(f, 91, w, 1, 2, 0, 0, 0, U9) }
+    } else if state == U1 {
+        if cas(w, f.*.r12, 0) { go(f, A0) } else { syscall(f, 91, w, 1, 2, 0, 0, 0, U9) }
+    } else if state == U9 {
+        if f.*.rax > 1 { fail("a hand-over answered", f.*.rax) }
+        go(f, A0)
+    } else if state == B0 {
+        store(word(W_TICKET + n), load(word(W_TICKET + n)) + 1)
+        go(f, B1)
+    } else if state == B1 {
+        if cancel[n] {
+            acknowledged[n] = true
+            store(word(W_TICKET + n), load(word(W_TICKET + n)) + 1)
+            go(f, A0)
+        } else { alertable(f, n) }
+    } else if state == B3 {
+        const ticket = load(word(W_TICKET + n))
+        if f.*.rax == neg(Status.interrupted) {
+            alertsTaken += 1
+            if !eventsOn && !(stopsOn && takesEvents(id)) && alertTicketSent[n] != ticket { fail("a wait ended by an alert that was not for it", n) }
+        } else if f.*.rax != neg(Status.timed_out) { fail("an alertable wait ended with", 0 -% f.*.rax) }
+        store(word(W_TICKET + n), ticket + 1)
+        go(f, A0)
+    } else if state == C1 {
+        // The canceller of thread `rbx`.
+        cancel[f.*.rbx] = true
+        go(f, C2)
+    } else if state == C2 {
+        const victim = f.*.rbx
+        const ticket = load(word(W_TICKET + victim))
+        alertTicketSent[victim] = ticket
+        syscall(f, 101, ids[victim], word(W_TICKET + victim), ticket, 0, 0, 0, C4)
+    } else if state == C4 {
+        if f.*.rax != 0 && !(f.*.rax == neg(Status.not_found) && done[f.*.rbx]) { fail("an alert answered", 0 -% f.*.rax) }
+        go(f, A0)
+    } else if state == H0 {
+        // The upcall: its context in rdi, an event's record in rsi. (r15
+        // is the interrupted code's.)
+        upcallsRun += 1
+        f.*.rbx = f.*.rdi
+        f.*.rbp = f.*.rsi
+        if load64(f.*.rbx + 184) == NATIVE + 90 && load64(f.*.rbx + 112) == neg(Status.interrupted) && random(2) == 0 {
+            restarts += 1
+            store64(f.*.rbx + 136, load64(f.*.rbx + 136) - 2)
+            store64(f.*.rbx + 112, NATIVE + 90)
+        }
+        if f.*.rbp == 0 {
+            // events_take: the process's event.
+            syscall(f, 27, f.*.rsp - 256, 1, 0, 0, 0, 0, H1)
+        } else { go(f, H1) }
+    } else if state == H1 {
+        // A wait of the handler's own.
+        if random(2) == 0 { syscall(f, 90, word(W_WIDE), load(word(W_WIDE)), cpu.simNow + random(500), 0, 0, 0, H2) } else { go(f, H3) }
+    } else if state == H2 {
+        if f.*.rax != neg(Status.timed_out) && f.*.rax != neg(Status.interrupted) { fail("the handler's own wait ended with", (0 -% f.*.rax) + 1000 * n) }
+        go(f, H3)
+    } else if state == H3 {
+        syscall(f, 29, f.*.rbx, 0, 0, 0, 0, 0, HALT)
+    } else if state == E0 {
+        // A sleeper of the condition: until the gate's count moves.
+        const seen = load(word(W_COND))
+        if seen >= 8 { go(f, HALT) } else { syscall(f, 90, word(W_COND), seen, FOREVER, 0, 0, 0, E1) }
+    } else if state == E1 {
+        if f.*.rax != 0 && f.*.rax != neg(Status.would_block) && !(f.*.rax == neg(Status.interrupted) && eventsOn) { fail("the condition's wait ended with", 0 -% f.*.rax) }
+        // One more came through the gate: pass the wake on (the ones a
+        // requeue moved wait on the gate's word).
+        syscall(f, 91, word(W_GATE), 1, 0, 0, 0, 0, E0)
+    } else if state == G0 {
+        // The one that signals the condition: wake one, move the rest.
+        if load(word(W_COND)) >= 8 {
+            // (And whoever moved after the last wake of the gate.)
+            syscall(f, 91, word(W_GATE), FOREVER, 0, 0, 0, 0, HALT)
+        } else {
+            store(word(W_COND), load(word(W_COND)) + 1)
+            f.*.r12 = load(word(W_COND))
+            syscall(f, 95, word(W_COND), word(W_GATE), 1, FOREVER, f.*.r12, 2, G1)
+        }
+    } else if state == G1 {
+        if f.*.rax >= 0xFFFFFFFFFFFFF000 { fail("the requeue answered", 0 -% f.*.rax) }
+        syscall(f, 91, word(W_GATE), 1, 0, 0, 0, 0, G2)
+    } else if state == G2 {
+        if random(4) == 0 { go(f, G0) }
+    } else if state == F0 {
+        // A waiter of the word whose holder ends without letting it go.
+        const seen = load(word(W_OWNED))
+        syscall(f, 90, word(W_OWNED), seen, FOREVER, 2, 0, 0, F1)
+    } else if state == F1 {
+        if f.*.rax == neg(Status.owner_gone) {
+            ownersGone += 1
+            go(f, HALT)
+        } else if f.*.rax == neg(Status.interrupted) && eventsOn {
+            go(f, F0)
+        } else {
+            fail("a wait for a word whose holder ends answered", 0 -% f.*.rax)
+            go(f, HALT)
+        }
+    } else if state == S0 {
+        // A thread of the second process: the same addresses are other
+        // words to it, and the first one's threads nobody it may name.
+        if rounds[n] == 0 {
+            go(f, HALT)
+            return
+        }
+        rounds[n] -= 1
+        mode[n] = random(4)
+        if mode[n] == 0 { syscall(f, 90, w, load(w), cpu.simNow + random(3000), 0, 0, 0, S1) }
+        if mode[n] == 1 { syscall(f, 90, w, load(w), cpu.simNow + random(3000), 2, 0, 0, S1) }
+        if mode[n] == 2 { syscall(f, 91, w, FOREVER, 0, 0, 0, 0, S1) }
+        if mode[n] == 3 { syscall(f, 101, ids[random(workers)], w, load(w), 0, 0, 0, S1) }
+        f.*.r12 = f.*.rsi
+        mine[n] = random(MUTEXES)
+    } else if state == S1 {
+        const got = f.*.rax
+        if mode[n] == 0 && got != 0 && got != neg(Status.timed_out) && got != neg(Status.would_block) { fail("another process's plain wait ended with", 0 -% got) }
+        if mode[n] == 1 && got != neg(Status.not_found) && got != neg(Status.would_block) && got != neg(Status.invalid) && got != neg(Status.owner_gone) { fail("another process's wait for a holder ended with", 0 -% got) }
+        // (Its own other thread may wait there, nobody else.)
+        if mode[n] == 2 { strangersWoke += got }
+        if mode[n] == 0 && got == 0 { strangersWoken += 1 }
+        if mode[n] == 3 && got != neg(Status.not_found) { fail("an alert to another process's thread answered", 0 -% got) }
+        go(f, S0)
+    } else if state == P0 {
+        syscall(f, 3, 0, 0, FOREVER, 0, 0, 0, P0)
+    } else if state == HALT {
+        if !done[n] { done[n] = true }
+        syscall(f, 89, 0, 0, 0, 0, 0, 0, HALT)
+    } else {
+        fail("a thread ran to state", state)
+        go(f, HALT)
+    }
+}
+
+fn started(p: *process.Process, n: usize, state: usize, first: bool) -> void {
+    const table = scheduler.processes()
+    const slot = if first { p.*.mainThread } else { table.createThread(p) }
+    if slot == thread.Threads.NONE {
+        fail("no slot for thread", n)
+        return
+    }
+    const t = table.recordOf(@intCast(usize, slot))
+    t.*.context.setStart(BASE + 16 * state, memBase() + (1 << 19) + (n + 1) * STACK - 64)
+    t.*.context.r15 = n
+    t.*.fsBase = 0
+    ids[n] = @intCast(usize, t.*.id)
+    done[n] = false
+    // (Ranks, which the scheduler gives none yet: lending does work.)
+    t.*.rank = @intCast(u8, 1 + random(12))
+}
+
+fn run(number: usize, cpus: usize, withEvents: bool, withStops: bool, withKill: bool) -> void {
+    seed = @intCast(u64, number) *% 0x9E3779B97F4A7C15 +% 12345
+    eventsOn = withEvents
+    stopsOn = withStops
+    const table = scheduler.processes()
+    cpu.simNow = 1000
+    smp.simSet(0, cpus)
+    table.init()
+    var k: usize = 0
+    while k < THREADS {
+        rounds[k] = 0
+        done[k] = true
+        cancel[k] = false
+        acknowledged[k] = false
+        alertTicketSent[k] = 0xFFFFFFFF
+        mine[k] = 0
+        ids[k] = 0
+        store(word(W_TICKET + k), 0)
+        store(word(W_PARK + k), 0)
+        k += 1
+    }
+    k = 0
+    while k < MUTEXES {
+        counter[k] = 0
+        expected[k] = 0
+        inside[k] = 0
+        store(mutexWord(k), 0)
+        k += 1
+    }
+    store(word(W_COND), 0)
+    store(word(W_GATE), 0)
+    process.simLow = memBase()
+    process.simHigh = memBase() + (1 << 20) - 8192
+    // The first process: one thread that waits for ever, the parent.
+    const parent = table.create(0).?
+    parent.*.space.root = 0x9000
+    started(parent, THREADS - 1, P0, true)
+    const p = table.create(parent.*.pid).?
+    p.*.space.root = 0x7000
+    if withEvents {
+        p.*.events.claim(events.Event.bit(events.Event.USER))
+        p.*.events.setUpcall(BASE + 16 * H0, memBase() + (1 << 19) - 16384, 16384)
+    }
+    const locks = 4 + random(8)
+    workers = locks / 2
+    k = 0
+    while k < locks {
+        rounds[k] = 5 + random(20)
+        started(p, k, A0, k == 0)
+        k += 1
+    }
+    var n = locks
+    // The cancellers of the first `workers`.
+    k = 0
+    while k < workers {
+        rounds[n] = 0
+        started(p, n, C1, false)
+        table.threadOf(@intCast(u32, ids[n])).?.*.context.rbx = k
+        n += 1
+        k += 1
+    }
+    // The condition's sleepers and who signals it.
+    k = 0
+    while k < 3 {
+        started(p, n, E0, false)
+        n += 1
+        k += 1
+    }
+    started(p, n, G0, false)
+    n += 1
+    // A word whose holder ends: the holder is one that only halts, later.
+    started(p, n, HALT, false)
+    const holder = n
+    n += 1
+    store(word(W_OWNED), ids[holder] | OTHERS)
+    _ = table.suspendThread(table.threadOf(@intCast(u32, ids[holder])).?.slot())
+    const waitersAt = n
+    k = 0
+    while k < 3 {
+        started(p, n, F0, false)
+        n += 1
+        k += 1
+    }
+    const q = table.create(parent.*.pid).?
+    q.*.space.root = 0xB000
+    rounds[THREADS - 2] = 60
+    rounds[THREADS - 3] = 60
+    started(q, THREADS - 2, S0, true)
+    started(q, THREADS - 3, S0, false)
+    strangersWoke = 0
+    strangersWoken = 0
+    var id: usize = 0
+    var idle: [CPUS_MOST]bool = undefined
+    while id < cpus {
+        idle[id] = true
+        frameOf(id).*.cs = layout.Selector.USER_CODE
+        id += 1
+    }
+    var step: usize = 0
+    var suspended: usize = 0
+    var quiet: usize = 0
+    var released = false
+    var killed = false
+    var after: usize = 0
+    // (From here on no event and no stop comes, which would end a wait
+    // that nothing else ends.)
+    const calm = 1000 + random(4000)
+    const killAt = if withKill { 200 + random(3000) } else { FOREVER }
+    while step < 400000 {
+        step += 1
+        cpu.simNow += 1 + random(40)
+        id = random(cpus)
+        smp.simSet(id, cpus)
+        const f = frameOf(id)
+        if idle[id] {
+            trap.simLook(f)
+        } else if smp.simPokes & (@intCast(usize, 1) << @intCast(u6, id)) != 0 && random(3) == 0 {
+            smp.simPokes &= ~(@intCast(usize, 1) << @intCast(u6, id))
+            f.*.vector = layout.Vector.WAKE
+            trap.simEnter(f)
+        } else if random(12) == 0 { trap.simSlice(f) } else { user(id) }
+        idle[id] = scheduler.simIdle
+        scheduler.simIdle = false
+        // What comes from outside.
+        if withEvents && step < calm && !killed && p.*.state == process.ProcessState.alive && random(60) == 0 {
+            const which = random(waitersAt)
+            const named = table.threadOf(@intCast(u32, ids[which]))
+            if random(2) == 0 { table.send(p, events.Event.USER, @intCast(u32, random(3)), 0) } else if named != null && table.stateOfThread(named.?.slot()) != thread.ThreadState.ended { _ = table.sendThread(p, named.?.slot(), events.Event.USER, @intCast(u32, random(3)), 0) }
+        }
+        if withStops && !killed && (step < calm || p.*.state == process.ProcessState.stopped) && random(150) == 0 {
+            if p.*.state == process.ProcessState.stopped { table.send(p, events.Event.RESUME, 0, 0) } else if p.*.state == process.ProcessState.alive { table.send(p, events.Event.HALT, 0, 0) }
+        }
+        if !killed && random(80) == 0 {
+            if suspended != 0 {
+                const back = table.threadOf(@intCast(u32, suspended))
+                if back != null { table.resumeThread(back.?.slot()) }
+                suspended = 0
+            } else {
+                const which = random(n)
+                const named = table.threadOf(@intCast(u32, ids[which]))
+                if which != holder && named != null && !table.suspendedThread(named.?.slot()) && table.stateOfThread(named.?.slot()) != thread.ThreadState.ended {
+                    _ = table.suspendThread(named.?.slot())
+                    suspended = ids[which]
+                }
+            }
+        }
+        if !released && step > 3000 {
+            released = true
+            // (Null when a kill ended the process before.)
+            const named = table.threadOf(@intCast(u32, ids[holder]))
+            if named != null { table.resumeThread(named.?.slot()) }
+        }
+        if step == killAt {
+            killed = true
+            table.send(p, events.Event.KILL, 0, 0)
+        }
+        const audit = table.*.threads.check()
+        if audit != 0 { fail("the audit", audit) }
+        if failures != 0 { break }
+        if p.*.state == process.ProcessState.zombie || p.*.state == process.ProcessState.free {
+            after += 1
+            if table.*.threads.used == 1 || after > 40000 { break }
+            continue
+        }
+        // Every processor idle, nothing suspended or stopped, no deadline:
+        // a thread that still waits waits for ever.
+        var busy = false
+        id = 0
+        while id < cpus {
+            if !idle[id] { busy = true }
+            id += 1
+        }
+        if busy || suspended != 0 || !released || p.*.state != process.ProcessState.alive || table.*.threads.timed != 0 { quiet = 0 } else { quiet += 1 }
+        if quiet > 400 {
+            fail("every processor idles at step", step)
+            k = 0
+            while k < n {
+                if !done[k] {
+                    const left = table.threadOf(@intCast(u32, ids[k]))
+                    say("  thread ")
+                    num(k)
+                    if left != null {
+                        say(" state ")
+                        num(@intCast(usize, @intFromEnum(table.stateOfThread(left.?.slot()))))
+                        say(" at ")
+                        num((left.?.*.context.rip - BASE) / 16)
+                        say(" call ")
+                        num(left.?.*.context.rax)
+                        say(" word ")
+                        num(left.?.*.wordAddress -% memBase())
+                    }
+                    say("\n")
+                }
+                k += 1
+            }
+            break
+        }
+    }
+    if step >= 400000 {
+        fail("the run did not end", number)
+        line("process state", @intCast(usize, @intFromEnum(p.*.state)))
+        line("killed", if killed { 1 } else { 0 })
+        line("kill at", killAt)
+        line("event thread", @intCast(usize, p.*.eventThread))
+        line("events queued", p.*.events.count)
+        line("suspended id", suspended)
+        k = 0
+        while k < n {
+            const left = table.threadOf(@intCast(u32, ids[k]))
+            if left != null {
+                const slot = left.?.slot()
+                say("  thread ")
+                num(k)
+                say(" slot ")
+                num(slot)
+                say(" state ")
+                num(@intCast(usize, @intFromEnum(table.stateOfThread(slot))))
+                say(" flags ")
+                num(@intCast(usize, table.*.threads.briefs[slot].flags))
+                say(" outcome ")
+                num(@intCast(usize, left.?.*.outcome))
+                say(" word ")
+                num(left.?.*.wordAddress -% memBase())
+                say(" at ")
+                num((left.?.*.context.rip - BASE) / 16)
+                say("\n")
+            }
+            k += 1
+        }
+    }
+    if !killed && failures == 0 && (!p.*.ending.exited || p.*.ending.code != 0) {
+        say("the process ended by kind ")
+        num(@intCast(usize, p.*.ending.kind))
+        say(" detail ")
+        num(@intCast(usize, p.*.ending.detail))
+        say(" at step ")
+        num(step)
+        fail(" code", @intCast(usize, p.*.ending.code))
+    }
+    if failures == 0 && strangersWoke != strangersWoken { fail("a wait of the second process was woken from the first, or not at all", strangersWoken) }
+    if !killed && failures == 0 {
+        k = 0
+        while k < MUTEXES {
+            if counter[k] != expected[k] { fail("a count under mutex", k) }
+            if load(mutexWord(k)) != 0 { fail("a mutex is left with", load(mutexWord(k))) }
+            k += 1
+        }
+        k = 0
+        while k < n {
+            if !done[k] { fail("a thread did not end", k) }
+            k += 1
+        }
+    }
+    if table.*.threads.used != 1 && (p.*.state == process.ProcessState.zombie || p.*.state == process.ProcessState.free) { fail("threads left", table.*.threads.used) }
+    if failures != 0 {
+        say("run ")
+        num(number)
+        say(" with processors ")
+        num(cpus)
+        say("\n")
+    }
+}
+
+// The cases that make their entries one by one: thread ME of a process on
+// processor 0, OTHER of it on processor 1, KEPT of it suspended, GONE's id
+// of a thread that ended, and FAR a thread of another process.
+const ME: usize = 0
+const OTHER: usize = 1
+const KEPT: usize = 2
+const GONE: usize = 3
+const FAR: usize = 4
+var own: *process.Process = undefined
+
+fn arrange(withEvents: bool) -> void {
+    const table = scheduler.processes()
+    cpu.simNow = 1000
+    smp.simSet(0, 2)
+    table.init()
+    eventsOn = withEvents
+    process.simLow = memBase()
+    process.simHigh = memBase() + (1 << 20) - 8192
+    var k: usize = 0
+    while k < 4096 {
+        store(word(k), 0)
+        k += 1
+    }
+    const parent = table.create(0).?
+    parent.*.space.root = 0x9000
+    started(parent, THREADS - 1, P0, true)
+    own = table.create(parent.*.pid).?
+    own.*.space.root = 0x7000
+    started(own, ME, HALT, true)
+    started(own, OTHER, HALT, false)
+    started(own, GONE, HALT, false)
+    k = 0
+    while k < 2 {
+        frameOf(k).*.cs = layout.Selector.USER_CODE
+        k += 1
+    }
+    const far = table.create(parent.*.pid).?
+    far.*.space.root = 0xB000
+    // (The parent waits first, then ME, OTHER and GONE come one by one.)
+    smp.simSet(0, 2)
+    trap.simLook(frameOf(0))
+    user(0)
+    user(0)
+    smp.simSet(1, 2)
+    trap.simLook(frameOf(1))
+    if frameOf(0).*.r15 != ME || frameOf(1).*.r15 != OTHER { fail("the cases' threads are not where they belong", frameOf(0).*.r15) }
+    const gone = table.threadOf(@intCast(u32, ids[GONE])).?
+    table.endThread(own, gone, 0)
+    table.leaveEnded(gone.slot())
+    started(own, KEPT, HALT, false)
+    _ = table.suspendThread(table.threadOf(@intCast(u32, ids[KEPT])).?.slot())
+    started(far, FAR, HALT, true)
+    _ = table.suspendThread(table.threadOf(@intCast(u32, ids[FAR])).?.slot())
+    if withEvents {
+        own.*.events.claim(events.Event.bit(events.Event.USER) | events.Event.bit(events.Event.RESUME))
+        own.*.events.setUpcall(BASE + 16 * H0, memBase() + (1 << 19) - 16384, 16384)
+    }
+}
+
+// The call by the thread on processor `id`: its answer; BLOCKS when it
+// waits (the processor idles).
+const BLOCKS: usize = 0x7777
+fn call(id: usize, number: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize {
+    const f = frameOf(id)
+    syscall(f, number, a1, a2, a3, a4, 0, 0, HALT)
+    return enter(id)
+}
+fn enter(id: usize) -> usize {
+    const f = frameOf(id)
+    smp.simSet(id, 2)
+    f.*.rip += 2
+    f.*.vector = layout.Vector.SYSCALL
+    trap.simEnter(f)
+    const audit = scheduler.processes().*.threads.check()
+    if audit != 0 { fail("the audit after a case's call", audit) }
+    return if scheduler.simIdle { BLOCKS } else { f.*.rax }
+}
+// Processor `id` idles: it looks again. Whether a thread runs there now.
+fn look(id: usize) -> bool {
+    smp.simSet(id, 2)
+    trap.simLook(frameOf(id))
+    return !scheduler.simIdle
+}
+// The wait of the thread that blocked on processor `id` is over: what its
+// call answers, made again.
+fn ends(id: usize) -> usize {
+    if !look(id) { return BLOCKS }
+    return if frameOf(id).*.rip & 15 == 14 { enter(id) } else { frameOf(id).*.rax }
+}
+fn same(what: []const u8, got: usize, expected: usize) -> void {
+    if got == expected { return }
+    say("  answered ")
+    num(if got > 1 << 63 { 0 -% got } else { got })
+    say(if got > 1 << 63 { " (a status), not " } else { ", not " })
+    num(if expected > 1 << 63 { 0 -% expected } else { expected })
+    say("\n")
+    fail(what, got)
+}
+
+const WAIT_ON: usize = 90
+const WAKE: usize = 91
+const REQUEUE: usize = 95
+const EVENT: usize = 100
+const ALERT: usize = 101
+const OWNER: usize = 2
+const WIDE: usize = 4
+const ALERTABLE: usize = 16
+const HAND: usize = 2
+
+fn answers() -> void {
+    arrange(false)
+    const w = word(100)
+    const ticket = word(120)
+    const outside = memBase() - 4096
+    const unsupported = neg(Status.unsupported)
+    const invalid = neg(Status.invalid)
+    const timedOut = neg(Status.timed_out)
+    const again = neg(Status.would_block)
+    const nobody = neg(Status.not_found)
+    const badly = neg(Status.bad_address)
+    // memory_wait, one refusal and one plain answer after the other.
+    store(w, 7)
+    same("wait: shared", call(0, WAIT_ON, w, 7, 0, 1), unsupported)
+    same("wait: idle", call(0, WAIT_ON, w, 7, 0, 8), invalid)
+    same("wait: a flag there is not", call(0, WAIT_ON, w, 7, 0, 32), invalid)
+    same("wait: a high flag there is not", call(0, WAIT_ON, w, 7, 0, 1 << 40), invalid)
+    same("wait: owner and wide", call(0, WAIT_ON, w, 7, 0, OWNER | WIDE), invalid)
+    same("wait: a wide word on 4 bytes", call(0, WAIT_ON, w + 4, 0, 0, WIDE), invalid)
+    same("wait: a word on 2 bytes", call(0, WAIT_ON, w + 2, 0, 0, 0), invalid)
+    same("wait: a word on 2 bytes, owner", call(0, WAIT_ON, w + 2, 0, 0, OWNER), invalid)
+    same("wait: not its memory", call(0, WAIT_ON, outside, 0, 0, 0), badly)
+    same("wait: not its memory, alertable", call(0, WAIT_ON, outside, 0, 0, ALERTABLE), badly)
+    same("wait: a wide word past its memory", call(0, WAIT_ON, process.simHigh, 0, 0, WIDE), badly)
+    same("wait: another value", call(0, WAIT_ON, w, 8, FOREVER, 0), again)
+    same("wait: another value, owner, and the word names nobody", call(0, WAIT_ON, w, 8, FOREVER, OWNER), again)
+    same("wait: do not block", call(0, WAIT_ON, w, 7, 0, 0), timedOut)
+    same("wait: a deadline that passed", call(0, WAIT_ON, w, 7, cpu.simNow, 0), timedOut)
+    // The holder a word names.
+    store(w, 0)
+    same("owner: the word names nobody", call(0, WAIT_ON, w, 0, FOREVER, OWNER), invalid)
+    store(w, OTHERS)
+    same("owner: bit 31 alone", call(0, WAIT_ON, w, OTHERS, FOREVER, OWNER), invalid)
+    store(w, ids[ME])
+    same("owner: the caller", call(0, WAIT_ON, w, ids[ME], FOREVER, OWNER), invalid)
+    store(w, ids[ME] | 0xC0000000)
+    same("owner: the caller, with bits 30 and 31", call(0, WAIT_ON, w, ids[ME] | 0xC0000000, FOREVER, OWNER), invalid)
+    store(w, ids[FAR])
+    same("owner: another process's thread", call(0, WAIT_ON, w, ids[FAR], FOREVER, OWNER), nobody)
+    store(w, ids[GONE])
+    same("owner: a thread that ended", call(0, WAIT_ON, w, ids[GONE], FOREVER, OWNER), neg(Status.owner_gone))
+    store(w, 0xFFF)
+    same("owner: an id past the table", call(0, WAIT_ON, w, 0xFFF, FOREVER, OWNER), neg(Status.owner_gone))
+    store(w, 1 << 12)
+    same("owner: an id with no slot", call(0, WAIT_ON, w, 1 << 12, FOREVER, OWNER), neg(Status.owner_gone))
+    store(w, ids[OTHER] | 0xC0000000)
+    same("owner: do not block", call(0, WAIT_ON, w, ids[OTHER] | 0xC0000000, 0, OWNER), timedOut)
+    // Wide.
+    const wide = word(110)
+    store64(wide, 0x100000005)
+    same("wide: the low half alone is not enough", call(0, WAIT_ON, wide, 5, 0, WIDE), again)
+    same("wide: nor the high one", call(0, WAIT_ON, wide, 0x100000006, 0, WIDE), again)
+    same("wide: the whole word", call(0, WAIT_ON, wide, 0x100000005, 0, WIDE), timedOut)
+    same("not wide: the low half", call(0, WAIT_ON, wide, 0x700000005, 0, 0), timedOut)
+    same("wide: it waits", call(0, WAIT_ON, wide, 0x100000005, FOREVER, WIDE), BLOCKS)
+    same("wide: a wake", call(1, WAKE, wide, 1, 0, 0), 1)
+    same("wide: woken", ends(0), 0)
+    // memory_wake.
+    same("wake: shared", call(0, WAKE, w, 1, 1, 0), unsupported)
+    same("wake: a flag there is not", call(0, WAKE, w, 1, 4, 0), invalid)
+    same("wake: hand over and a flag there is not", call(0, WAKE, w, 1, 6, 0), invalid)
+    same("wake: hand over to none", call(0, WAKE, w, 0, HAND, 0), invalid)
+    same("wake: a word on 2 bytes", call(0, WAKE, w + 2, 1, 0, 0), invalid)
+    same("wake: hand over, a word on 2 bytes", call(0, WAKE, w + 2, 1, HAND, 0), invalid)
+    same("wake: hand over, not its memory", call(0, WAKE, outside, 1, HAND, 0), badly)
+    same("wake: nobody waits", call(0, WAKE, w, FOREVER, 0, 0), 0)
+    store(w, ids[ME] | OTHERS)
+    same("hand over: nobody waits", call(0, WAKE, w, 1, HAND, 0), 0)
+    same("hand over: and the word is free", load(w), 0)
+    // memory_requeue (its flags in r9).
+    const other = word(130)
+    store(w, 7)
+    same("requeue: another value", requeue(w, other, 8, HAND), again)
+    same("requeue: shared", requeue(w, other, 7, 1), unsupported)
+    same("requeue: a flag there is not", requeue(w, other, 7, 4), invalid)
+    same("requeue: not its memory", requeue(w, outside, 7, HAND), badly)
+    same("requeue: nobody waits", requeue(w, other, 7, HAND), 0)
+    // thread_alert's refusals, and alerts whose word moved on.
+    store(ticket, 41)
+    same("alert: no thread", call(0, ALERT, 0, ticket, 41, 0), nobody)
+    same("alert: an id of more than 32 bits", call(0, ALERT, ids[OTHER] | 1 << 32, ticket, 41, 0), nobody)
+    same("alert: another process's thread", call(0, ALERT, ids[FAR], ticket, 41, 0), nobody)
+    same("alert: a thread that ended", call(0, ALERT, ids[GONE], ticket, 41, 0), nobody)
+    same("alert: a word on 2 bytes", call(0, ALERT, ids[OTHER], ticket + 2, 41, 0), invalid)
+    same("alert: a ticket of more than 32 bits", call(0, ALERT, ids[OTHER], ticket, 1 << 32 | 41, 0), invalid)
+    same("alert: not its memory", call(0, ALERT, ids[OTHER], outside, 41, 0), badly)
+    same("alert: another ticket", call(1, ALERT, ids[ME], ticket, 40, 0), 0)
+    same("alert: nothing is kept of it", call(0, WAIT_ON, w, 7, FOREVER, ALERTABLE), BLOCKS)
+    same("alert: the wait", call(1, ALERT, ids[ME], ticket, 41, 0), 0)
+    same("alert: ends", ends(0), neg(Status.interrupted))
+    same("alert: once", call(0, WAIT_ON, w, 7, FOREVER, ALERTABLE), BLOCKS)
+    same("alert: a wake then", call(1, WAKE, w, 1, 0, 0), 1)
+    same("alert: decided, an alert comes too late", call(1, ALERT, ids[ME], ticket, 41, 0), 0)
+    same("alert: the wake's answer stands", ends(0), 0)
+    // (That alert was kept.)
+    same("kept: a wait that does not block", call(0, WAIT_ON, w, 7, 0, ALERTABLE), timedOut)
+    same("kept: a wait with no flag", call(0, WAIT_ON, w, 7, FOREVER, 0), BLOCKS)
+    same("kept: an alert ends it as little", call(1, ALERT, ids[ME], ticket, 41, 0), 0)
+    same("kept: it waits on", ends(0), BLOCKS)
+    same("kept: until its wake", call(1, WAKE, w, 1, 0, 0), 1)
+    same("kept: which it answers", ends(0), 0)
+    same("kept: the next alertable wait", call(0, WAIT_ON, w, 7, FOREVER, ALERTABLE), neg(Status.interrupted))
+    same("kept: one alert, not two", call(0, WAIT_ON, w, 7, 0, ALERTABLE), timedOut)
+    same("kept: for itself", call(0, ALERT, ids[ME], ticket, 41, 0), 0)
+    store(ticket, 42)
+    same("kept: the word moved on", call(0, WAIT_ON, w, 7, FOREVER, ALERTABLE), BLOCKS)
+    store(ticket, 41)
+    same("kept: dropped, not kept on", ends(0), BLOCKS)
+    same("kept: an end of it", call(1, WAKE, w, 1, 0, 0), 1)
+    same("kept: at last", ends(0), 0)
+    same("kept: nothing left of it", call(0, WAIT_ON, w, 7, 0, ALERTABLE), timedOut)
+    // The native wait (a sleep), which takes alerts with no flag.
+    same("a sleep", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+    same("a sleep: another ticket", call(1, ALERT, ids[ME], ticket, 7, 0), 0)
+    same("a sleep: goes on", ends(0), BLOCKS)
+    same("a sleep: an alert", call(1, ALERT, ids[ME], ticket, 41, 0), 0)
+    same("a sleep: ends", ends(0), neg(Status.interrupted))
+    same("a sleep: not twice", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+    same("a sleep: the last alert", call(1, ALERT, ids[ME], ticket, 41, 0), 0)
+    same("a sleep: is over", ends(0), neg(Status.interrupted))
+    // A hand-over's word, and who is lent to.
+    store(w, ids[OTHER] | OTHERS)
+    same("hand over: a wait", call(0, WAIT_ON, w, ids[OTHER] | OTHERS, FOREVER, OWNER), BLOCKS)
+    same("hand over", call(1, WAKE, w, 1, HAND, 0), 1)
+    same("hand over: the word, nobody waits still", load(w), ids[ME])
+    same("hand over: the wait", ends(0), 0)
+    // The holder ends while a thread waits (KEPT, which never runs).
+    store(w, ids[KEPT] | OTHERS)
+    same("a holder's end: a wait", call(0, WAIT_ON, w, ids[KEPT] | OTHERS, FOREVER, OWNER), BLOCKS)
+    const table = scheduler.processes()
+    const kept = table.threadOf(@intCast(u32, ids[KEPT])).?
+    table.endThread(own, kept, 0)
+    table.leaveEnded(kept.slot())
+    same("a holder's end: the wait", ends(0), neg(Status.owner_gone))
+}
+
+fn requeue(source: usize, destination: usize, expected: usize, flags: usize) -> usize {
+    syscall(frameOf(0), REQUEUE, source, destination, 1, FOREVER, expected, flags, HALT)
+    return enter(0)
+}
+
+// An event for the thread on processor `id`, which stands before its
+// SYSCALL (it goes to make its call again): the interrupt that comes
+// before the instruction runs.
+fn interrupted(id: usize) -> void {
+    const f = frameOf(id)
+    smp.simSet(id, 2)
+    f.*.vector = layout.Vector.WAKE
+    trap.simEnter(f)
+}
+
+// ME waits for the word OTHER holds, and OTHER hands it over; `between`
+// is what comes before ME runs. Whatever it is, the wait answers 0 once,
+// and a wait of the upcall that runs in between has its own answer.
+fn handed(between: usize) -> void {
+    arrange(true)
+    const w = word(100)
+    const quiet = word(140)
+    const table = scheduler.processes()
+    store(w, ids[OTHER] | OTHERS)
+    const deadline = if between == 0 { cpu.simNow + 500 } else { FOREVER }
+    same("handed: a wait", call(0, WAIT_ON, w, ids[OTHER] | OTHERS, deadline, OWNER | ALERTABLE), BLOCKS)
+    if between == 0 { cpu.simNow += 1000 }
+    same("handed: the hand-over", call(1, WAKE, w, 1, HAND, 0), 1)
+    same("handed: the word", load(w), ids[ME])
+    const slot = table.threadOf(@intCast(u32, ids[ME])).?.slot()
+    if between == 1 {
+        same("handed: an alert", call(1, ALERT, ids[ME], quiet, 0, 0), 0)
+    } else if between == 2 {
+        same("handed: an event to the thread", call(1, EVENT, ids[ME], @intCast(usize, events.Event.USER) | 0x100, 1, 0), 0)
+    } else if between == 3 {
+        table.send(own, events.Event.USER, 2, 0)
+    } else if between == 4 {
+        // (The process stops as its first thread goes on, and goes on
+        // with an upcall for that.)
+        table.send(own, events.Event.HALT, 0, 0)
+        if look(0) { fail("handed: a stopped process runs", 0) }
+        table.send(own, events.Event.RESUME, 0, 0)
+    } else if between == 5 {
+        _ = table.suspendThread(slot)
+        if look(0) { fail("handed: a suspended thread runs", 0) }
+        table.resumeThread(slot)
+    }
+    if !look(0) { fail("handed: nobody runs", between) }
+    const f = frameOf(0)
+    if between == 6 {
+        same("handed: before its SYSCALL", f.*.rip & 15, 14)
+        same("handed: an event to the thread there", call(1, EVENT, ids[ME], @intCast(usize, events.Event.USER) | 0x100, 1, 0), 0)
+        interrupted(0)
+    } else if between == 7 {
+        same("handed: before its SYSCALL", f.*.rip & 15, 14)
+        table.send(own, events.Event.USER, 2, 0)
+        interrupted(0)
+    }
+    const upcall = (f.*.rip - BASE) / 16 == H0
+    if upcall != (between == 2 || between == 3 || between == 4 || between == 6 || between == 7) { fail("handed: whether an upcall runs", between) }
+    if upcall {
+        const context = f.*.rdi
+        same("handed: the call the upcall's context names", load64(context + 184), NATIVE + WAIT_ON)
+        same("handed: and its answer there", load64(context + 112), 0)
+        same("handed: the upcall's own wait", call(0, WAIT_ON, quiet, 0, cpu.simNow + 500, 0), BLOCKS)
+        cpu.simNow += 1000
+        same("handed: ends at its deadline", ends(0), neg(Status.timed_out))
+        // (An event of the process waits until it is taken.)
+        if between != 2 && between != 6 { same("handed: the event", call(0, 27, word(200), 4, 0, 0), 1) }
+        syscall(f, 29, context, 0, 0, 0, 0, 0, HALT)
+        _ = enter(0)
+        same("handed: the wait, after the upcall", f.*.rax, 0)
+        same("handed: behind its SYSCALL", f.*.rip, BASE + 16 * HALT)
+    } else {
+        same("handed: the wait", enter(0), 0)
+    }
+    same("handed: the word is the thread's still", load(w), ids[ME])
+    // Nothing is left for the next wait (but the alert).
+    same("handed: the next wait", call(0, WAIT_ON, quiet, 0, 0, 0), neg(Status.timed_out))
+    if between == 1 { same("handed: the alert, for the next that takes one", call(0, WAIT_ON, quiet, 0, FOREVER, ALERTABLE), neg(Status.interrupted)) }
+}
+
+// ME waits where an alert ends the wait, on a word (0) or a sleep (1); the
+// alert comes, then an event before ME runs. The upcall ended no call: its
+// context names none, so that a handler that has its calls made again
+// (mlxlibc's restartCall) does not make this one again, with the alert
+// spent; behind the upcall the call answers interrupted. The other way
+// round an event has ended the wait on the word as it is sent (2), and
+// the alert is kept for the call made again; a sleep is ended by the
+// alert still (3).
+fn alertedThen(order: usize) -> void {
+    arrange(true)
+    const quiet = word(140)
+    const onWord = order % 2 == 0
+    const kept = order == 2
+    same("alerted: a wait", if onWord { call(0, WAIT_ON, quiet, 0, FOREVER, ALERTABLE) } else { call(0, 3, 0, 0, FOREVER, 0) }, BLOCKS)
+    const event = @intCast(usize, events.Event.USER) | 0x100
+    if order < 2 { same("alerted: the alert", call(1, ALERT, ids[ME], quiet, 0, 0), 0) }
+    same("alerted: the event", call(1, EVENT, ids[ME], event, 1, 0), 0)
+    if order >= 2 { same("alerted: the alert after it", call(1, ALERT, ids[ME], quiet, 0, 0), 0) }
+    if !look(0) { fail("alerted: nobody runs", order) }
+    const f = frameOf(0)
+    if (f.*.rip - BASE) / 16 != H0 { fail("alerted: no upcall runs", order) }
+    const context = f.*.rdi
+    const number = NATIVE + (if onWord { WAIT_ON } else { 3 })
+    same("alerted: the call the upcall's context names", load64(context + 184), if kept { number } else { FOREVER })
+    same("alerted: its answer there", load64(context + 112), neg(Status.interrupted))
+    if kept {
+        store64(context + 136, load64(context + 136) - 2)
+        store64(context + 112, number)
+    }
+    syscall(f, 29, context, 0, 0, 0, 0, 0, HALT)
+    _ = enter(0)
+    if kept {
+        same("alerted: at its SYSCALL again", f.*.rip & 15, 14)
+        _ = enter(0)
+    }
+    same("alerted: the call's answer", f.*.rax, neg(Status.interrupted))
+    same("alerted: behind its SYSCALL", f.*.rip, BASE + 16 * HALT)
+    same("alerted: nothing is left", call(0, WAIT_ON, quiet, 0, 0, ALERTABLE), neg(Status.timed_out))
+    same("alerted: nor kept", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+}
+
+// ME's sleep is over at its deadline as an event comes: before it runs
+// (0), or as it stands before its SYSCALL (1). The upcall sleeps itself,
+// and is not told that the deadline it never had passed.
+fn late(order: usize) -> void {
+    arrange(true)
+    same("late: a sleep", call(0, 3, 0, 0, cpu.simNow + 500, 0), BLOCKS)
+    cpu.simNow += 1000
+    const event = @intCast(usize, events.Event.USER) | 0x100
+    if order == 0 { same("late: the event", call(1, EVENT, ids[ME], event, 1, 0), 0) }
+    if !look(0) { fail("late: nobody runs", order) }
+    const f = frameOf(0)
+    if order == 1 {
+        same("late: before its SYSCALL", f.*.rip & 15, 14)
+        same("late: the event", call(1, EVENT, ids[ME], event, 1, 0), 0)
+        interrupted(0)
+    }
+    if (f.*.rip - BASE) / 16 != H0 { fail("late: no upcall runs", order) }
+    const context = f.*.rdi
+    same("late: the call the upcall ended", load64(context + 184), NATIVE + 3)
+    same("late: its answer", load64(context + 112), neg(Status.interrupted))
+    same("late: the upcall's sleep", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+}
+
+// A kill behind what waits in the process's queue, a stop (0) or more
+// events than the queue holds that nobody takes (1), and one that comes
+// as the thread it is for ends (2 to 4).
+fn kills(behind: usize) -> void {
+    arrange(behind < 2 || behind == 4)
+    const table = scheduler.processes()
+    if behind >= 2 {
+        // (The kill reaches the thread the process's events go to just
+        // before that thread ends: the next one takes it, OTHER, or KEPT,
+        // which is suspended.)
+        if behind > 2 {
+            syscall(frameOf(1), 89, 0, 0, 0, 0, 0, 0, HALT)
+            _ = enter(1)
+        }
+        table.send(own, events.Event.KILL, 0, 0)
+        syscall(frameOf(0), 89, 0, 0, 0, 0, 0, 0, HALT)
+        _ = enter(0)
+    } else if behind == 0 {
+        same("kills: a sleep", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+        table.send(own, events.Event.HALT, 0, 0)
+    } else {
+        same("kills: a sleep", call(0, 3, 0, 0, FOREVER, 0), BLOCKS)
+        own.*.events.routed = 0
+        var k: u32 = 0
+        while k < 100 {
+            table.send(own, events.Event.USER, k, 0)
+            k += 1
+        }
+    }
+    if behind < 2 { table.send(own, events.Event.KILL, 0, 0) }
+    // (Both processors look for a thread, a slice each.)
+    var k: usize = 0
+    var idle: [2]bool = [2]bool{ true, behind > 2 }
+    while k < 8 && own.*.state != process.ProcessState.zombie {
+        const id = k % 2
+        smp.simSet(id, 2)
+        if idle[id] { trap.simLook(frameOf(id)) } else { trap.simSlice(frameOf(id)) }
+        idle[id] = scheduler.simIdle
+        k += 1
+    }
+    if own.*.state != process.ProcessState.zombie { fail("a kill behind what waits did not end the process", behind) }
+}
+
+fn argument(all: [][*]const u8, at: usize, otherwise: usize) -> usize {
+    if at >= all.length { return otherwise }
+    const text = std.text.cString(all[at])
+    var value: usize = 0
+    var k: usize = 0
+    while k < text.length {
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+pub fn main(all: [][*]const u8) -> u8 {
+    _ = crash.install()
+    _ = console.screen(false)
+    var number: usize = argument(all, 1, 1)
+    const most: usize = argument(all, 2, 400)
+    tracing = argument(all, 3, 0)
+    answers()
+    var between: usize = 0
+    while between < 8 {
+        handed(between)
+        between += 1
+    }
+    between = 0
+    while between < 4 {
+        alertedThen(between)
+        between += 1
+    }
+    late(0)
+    late(1)
+    var behind: usize = 0
+    while behind < 5 {
+        kills(behind)
+        behind += 1
+    }
+    if failures != 0 { return 1 }
+    say("ok   what the calls answer, a hand-over and an alert against all that comes between, a kill behind other events\n")
+    while number <= most && failures == 0 {
+        const cpus = 1 + number % 4 + (if number % 7 == 0 { 4 } else { 0 })
+        run(number, cpus, number % 2 == 0, number % 3 == 0, number % 5 == 0)
+        number += 1
+    }
+    line("runs", number - 1)
+    line("handed", handedCount)
+    line("alerts taken", alertsTaken)
+    line("upcalls", upcallsRun)
+    line("restarted", restarts)
+    line("timeouts", timeouts)
+    line("interrupted by a stop", stopInterrupts)
+    line("owners gone", ownersGone)
+    return if failures == 0 { 13 } else { 1 }
+}

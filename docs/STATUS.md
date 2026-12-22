@@ -1541,6 +1541,18 @@ QEMU only.
   (thread.mlx, `unlend`; no program could meet it while every rank is
   8). Fixed, with rows of up to 15 lenders and a random run with rings
   in the host test (`rows`, `ringRun`), which fails without the fix.
+- tools/check_brix_waits.sh (new, the step's review; no QEMU): the
+  kernel's own scheduler, call layer and event delivery on the host
+  with 1 to 8 processors, their entries in random orders and in chosen
+  ones (tests/threads/kernel_waits.mlx, tools/brix_host_kernel.py). It
+  found, and holds fixed: a hand-over that a wait of an upcall was given
+  when the event came as the thread stood before its SYSCALL, or after a
+  stop (trap.mlx, thread.mlx `stopCall`); an alert lost when a handler
+  made the `memory_wait` it had ended again (scheduler.mlx, `alert`);
+  and, older than the step, a kill lost behind a queued stop, in a full
+  event queue, or with the thread that ended before it took it
+  (events.mlx `add`, scheduler.mlx `setEventThread`). None of the
+  brixOS checks in QEMU ran with these fixes.
 - `read` and `write` of a stream take the position `STREAM_NOW` (all
   ones less one): `would_block` where they would wait. mlxlibc's
   non-blocking reads and writes are that one call: asked in two, a
