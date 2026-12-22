@@ -191,6 +191,19 @@ else
     fail "blocking_modifier_refused: $output"
 fi
 
+# A `@bitCast` outside unsafe is said once, whichever rule it breaks: one
+# of a non-copyable type that holds an address is the ownership rules'
+# (MLX-W6002) while the raw boundary only counts, and the raw boundary's
+# (MLX-E7004) once it refuses.
+file=tests/threads/w6002_bitcast_once.mlx
+reports w6002_bitcast_once
+refuses w6002_bitcast_once
+said() { grep -oE "^$file:(15|20|25|27):[0-9]+: (warning|error): MLX-[EW][0-9]+" | sed "s|^$file:||; s|:[0-9]*: | |; s|: MLX-| |"; }
+found=$("$compiler" --quiet "$file" -o "$work/once" 2>&1 | said) || true
+if [[ "$found" == $'15 warning W6002\n20 warning W6002' ]]; then pass "w6002_bitcast_once: MLX-W6002 once at each"; else fail "w6002_bitcast_once: $found"; fi
+found=$("$compiler" --quiet --raw-boundary=enforce "$file" -o /dev/null 2>&1 | said) || true
+if [[ "$found" == $'15 warning W6002\n20 error E7004' ]]; then pass "w6002_bitcast_once: with --raw-boundary=enforce, MLX-E7004 instead where it refuses"; else fail "w6002_bitcast_once, enforced: $found"; fi
+
 runs unsafe_fn_runtime
 runs blocking_modifier_runtime
 runs turns_undefined_runtime
