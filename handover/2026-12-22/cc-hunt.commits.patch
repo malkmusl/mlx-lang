@@ -1,0 +1,1944 @@
+From 8ae224c4f0557b4a3d3ccda1c56550bd1c0500d5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:55:07 +0000
+Subject: [PATCH 1/5] mlx-cc: an access through a volatile lvalue is made as
+ the program says
+
+The front end dropped `volatile`, so the optimizer joined volatile reads
+as any others: `*p == 1 || *p == 2` read its operand once, `*p + *p`
+loaded once, a store followed by another was dropped, and two 32-bit
+members read one after the other became one 64-bit load.
+
+`volatile` is part of a type now, as const is (types.volatileOf): of a
+declaration, a pointer's own, a member of a volatile object and `*this`
+in a volatile member function. ir.load and ir.storeValue make such an
+access the LIR's relaxed atomic load or store, a plain mov that no pass
+joins, widens, moves or drops; a volatile local stays in memory, and a
+function that copies a volatile structure whole goes to the stack
+machine. A const volatile integer is no constant expression.
+
+Objects of sources without `volatile` are the same bytes as before.
+Not part of it: `volatile` in the identity of C++ types (overloads,
+instances, mangling).
+
+Tests: compiler/cc/tests/volatileaccess.c, cpp/volatileaccess.cpp count
+each access through a guarded page.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/cpp.mlx                           |  16 ++-
+ compiler/cc/decl.mlx                          |  37 ++++--
+ compiler/cc/epoch.mlx                         |  14 +-
+ compiler/cc/eval.mlx                          |   6 +-
+ compiler/cc/expr.mlx                          |   1 +
+ compiler/cc/ir.mlx                            |  64 ++++++++-
+ compiler/cc/tests/cpp/volatileaccess.cpp      |  96 ++++++++++++++
+ compiler/cc/tests/cpp/volatileaccess.expected |  10 ++
+ compiler/cc/tests/volatileaccess.c            | 123 ++++++++++++++++++
+ compiler/cc/tests/volatileaccess.expected     |  18 +++
+ compiler/cc/types.mlx                         |  94 +++++++++----
+ compiler/cc/typing.mlx                        |   4 +-
+ 12 files changed, 431 insertions(+), 52 deletions(-)
+ create mode 100644 compiler/cc/tests/cpp/volatileaccess.cpp
+ create mode 100644 compiler/cc/tests/cpp/volatileaccess.expected
+ create mode 100644 compiler/cc/tests/volatileaccess.c
+ create mode 100644 compiler/cc/tests/volatileaccess.expected
+
+diff --git a/compiler/cc/cpp.mlx b/compiler/cc/cpp.mlx
+index fac143fc5..d9f2578cb 100644
+--- a/compiler/cc/cpp.mlx
++++ b/compiler/cc/cpp.mlx
+@@ -3900,7 +3900,7 @@ pub fn finishClass(ty: usize) -> void {
+     types.layoutStruct(ty, false)
+     if types.size(ty) == 0 { types.at(ty).*.size = 1 }
+     types.at(ty).*.incomplete = false
+-    types.syncConst(ty)
++    types.syncQualified(ty)
+     at(info(ty)).*.complete = true
+ }
+ 
+@@ -4542,9 +4542,10 @@ fn withThis(classTy: usize, fnType: usize) -> usize {
+     const t = types.functionReturning(types.baseOf(fnType))
+     types.at(t).*.variadic = types.at(fnType).*.variadic
+     types.at(t).*.constMethod = types.at(fnType).*.constMethod
++    types.at(t).*.volatileMethod = types.at(fnType).*.volatileMethod
+     types.at(t).*.refQualifier = types.at(fnType).*.refQualifier
+     types.at(t).*.emptyPacks = types.at(fnType).*.emptyPacks
+-    const p = types.newParam(types.pointerTo(classTy), names.K_THIS, 0)
++    const p = types.newParam(types.pointerTo(if types.at(fnType).*.volatileMethod { types.volatileOf(classTy) } else { classTy }), names.K_THIS, 0)
+     types.param(p).*.next = types.at(fnType).*.params
+     types.at(t).*.params = p
+     return t
+@@ -4555,6 +4556,8 @@ fn withThis(classTy: usize, fnType: usize) -> usize {
+ // was among them.
+ // The ref-qualifier the last trailingQualifiers read (0, 1 `&`, 2 `&&`).
+ pub var trailingRef: u8 = 0
++// Whether they had `volatile`.
++pub var trailingVolatile: bool = false
+ // (Whether they had `final`: kept until the member function they are of
+ // takes it, as the declarator reads them before memberFunction does.)
+ pub var trailingFinal: bool = false
+@@ -4562,6 +4565,7 @@ pub var trailingFinal: bool = false
+ pub fn trailingQualifiers() -> bool {
+     var isConst = false
+     trailingRef = 0
++    trailingVolatile = false
+     while true {
+         if cursor.consume(names.K_CONST) {
+             isConst = true
+@@ -4569,7 +4573,8 @@ pub fn trailingQualifiers() -> bool {
+             trailingRef = 1
+         } else if cursor.consume(names.P_ANDAND) {
+             trailingRef = 2
+-        } else if cursor.consume(names.K_VOLATILE) {
++        } else if cursor.consume(names.K_VOLATILE) || cursor.consume(names.K_GNU2_VOLATILE) {
++            trailingVolatile = true
+         } else if cursor.consume(names.K_NOEXCEPT) {
+             if cursor.is(names.P_LPAREN) { decl.skipParentheses() }
+         } else if cursor.consume(names.K_THROW) {
+@@ -4678,6 +4683,7 @@ pub fn memberFunction(classTy: usize, fnType: usize, nameToken: usize, name: u32
+     const text0 = base.nameOf(name)
+     const isStatic = declaredStatic || base.same(text0, "operatornew") || base.same(text0, "operatornew[]") || base.same(text0, "operatordelete") || base.same(text0, "operatordelete[]")
+     if trailingQualifiers() { types.at(fnType).*.constMethod = true }
++    if trailingVolatile { types.at(fnType).*.volatileMethod = true }
+     if trailingRef != 0 { types.at(fnType).*.refQualifier = trailingRef }
+     const declaredFinal = trailingFinal
+     trailingFinal = false
+@@ -8467,6 +8473,7 @@ fn withoutThis(fnType: usize) -> usize {
+     const t = types.functionReturning(types.baseOf(fnType))
+     types.at(t).*.variadic = types.at(fnType).*.variadic
+     types.at(t).*.constMethod = types.at(fnType).*.constMethod
++    types.at(t).*.volatileMethod = types.at(fnType).*.volatileMethod
+     types.at(t).*.refQualifier = types.at(fnType).*.refQualifier
+     var p = types.at(fnType).*.params
+     if p != 0 && types.param(p).*.name == names.K_THIS { p = types.param(p).*.next }
+@@ -10833,7 +10840,7 @@ fn layoutWithVirtualBases(c: usize) -> void {
+     if size == 0 { size = 1 }
+     types.at(ty).*.size = size
+     types.at(ty).*.alignment = layAlign
+-    types.syncConst(ty)
++    types.syncQualified(ty)
+     // The places of the virtual bases' offsets in the vtable.
+     const ignored = buildPrefix(c, 0, false, 0, 0, c)
+ }
+@@ -11797,6 +11804,7 @@ pub fn keepState() -> void {
+     base.keepState(@intFromPtr(&memberAccessClass), @sizeOf(@typeOf(memberAccessClass)))
+     base.keepState(@intFromPtr(&defaultedMade), @sizeOf(@typeOf(defaultedMade)))
+     base.keepState(@intFromPtr(&trailingRef), @sizeOf(@typeOf(trailingRef)))
++    base.keepState(@intFromPtr(&trailingVolatile), @sizeOf(@typeOf(trailingVolatile)))
+     base.keepState(@intFromPtr(&trailingFinal), @sizeOf(@typeOf(trailingFinal)))
+     base.keepState(@intFromPtr(&declaringConstexpr), @sizeOf(@typeOf(declaringConstexpr)))
+     base.keepState(@intFromPtr(&pendingExplicit), @sizeOf(@typeOf(pendingExplicit)))
+diff --git a/compiler/cc/decl.mlx b/compiler/cc/decl.mlx
+index f389875f6..e8195c91c 100644
+--- a/compiler/cc/decl.mlx
++++ b/compiler/cc/decl.mlx
+@@ -999,6 +999,7 @@ pub fn declspec(attr: usize) -> usize {
+     var ty = types.intOf()
+     var counter: u32 = 0
+     var isConst = false
++    var isVolatile = false
+     while isTypename(cursor.peek()) {
+         const token = cursor.peek()
+         const id = tokens.name(token)
+@@ -1007,6 +1008,7 @@ pub fn declspec(attr: usize) -> usize {
+         // `auto` a name is the declarator's.)
+         if standard.cpp && sawAuto && !keyword && tokens.kind(token) == tokens.IDENT { break }
+         if keyword && (id == names.K_CONST || id == names.K_GNU_CONST) { isConst = true }
++        if keyword && (id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE) { isVolatile = true }
+         if keyword && isStorageClass(id) {
+             if attr == 0 { cursor.fail("storage class specifier is not allowed in this context") }
+             const a = attrAt(attr)
+@@ -1143,12 +1145,20 @@ pub fn declspec(attr: usize) -> usize {
+     // initializer (localDeclaration), the trailing return type
+     // (`auto f() -> T`) or the first return (`auto f() { ... }`).
+     if sawAuto && counter == 0 && standard.cpp { ty = if sawDecltypeAuto { types.decltypeAutoResult() } else { types.autoResult() } }
++    if isVolatile { ty = types.volatileOf(ty) }
+     if isConst && standard.cpp { ty = types.constOf(ty) }
+     return ty
+ }
+ 
+ pub fn vaList() -> usize { return vaListType }
+ 
++// The type without its own volatile (a value read from a volatile object
++// has none), its const kept.
++fn withoutVolatile(ty: usize) -> usize {
++    if !types.isVolatile(ty) { return ty }
++    return if types.isConst(ty) { types.constOf(types.unqualified(ty)) } else { types.unqualified(ty) }
++}
++
+ // C23's `auto x = value`: the type of the initializer after the `=`
+ // here (arrays and functions decayed); the cursor stays at the `=`.
+ fn inferredType() -> usize {
+@@ -1163,7 +1173,7 @@ fn inferredType() -> usize {
+     typing.addType(e)
+     if braced {
+         cursor.restore(start)
+-        var ty = ast.typeOf(e)
++        var ty = withoutVolatile(ast.typeOf(e))
+         if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+         if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+         return ty
+@@ -1172,7 +1182,7 @@ fn inferredType() -> usize {
+     // lambda in it is one closure).
+     expr.keepParsed(valueStart, e, cursor.save())
+     cursor.restore(start)
+-    var ty = ast.typeOf(e)
++    var ty = withoutVolatile(ast.typeOf(e))
+     if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+     if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+     return ty
+@@ -1528,6 +1538,7 @@ pub fn pointersOnly(start: usize) -> usize {
+             if tokens.kind(cursor.peek()) != tokens.KEYWORD { break }
+             if id == names.K_CONST || id == names.K_GNU_CONST || id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE || id == names.K_RESTRICT || id == names.K_GNU_RESTRICT || id == names.K_GNU2_RESTRICT || id == names.K_ATOMIC {
+                 if standard.cpp && (id == names.K_CONST || id == names.K_GNU_CONST) { ty = types.constOf(ty) }
++                if id == names.K_VOLATILE || id == names.K_GNU2_VOLATILE { ty = types.volatileOf(ty) }
+                 cursor.advance()
+             } else if id == names.K_GNU2_ATTRIBUTE {
+                 const ignored = attributes()
+@@ -2018,6 +2029,7 @@ fn mentionsTemplateParameter(ty: usize) -> bool {
+ // a requires clause (kept for the template, template.mlx).
+ fn finishParameters(fnType: usize) -> void {
+     if cpp.trailingQualifiers() { types.at(fnType).*.constMethod = true }
++    types.at(fnType).*.volatileMethod = cpp.trailingVolatile
+     types.at(fnType).*.refQualifier = cpp.trailingRef
+     if cursor.is(names.P_ARROW) && template.inPattern() {
+         cursor.advance()
+@@ -2056,6 +2068,7 @@ fn finishParameters(fnType: usize) -> void {
+         }
+         scope.leave()
+         if cpp.trailingQualifiers() { types.at(fnType).*.constMethod = true }
++        if cpp.trailingVolatile { types.at(fnType).*.volatileMethod = true }
+         if cpp.trailingRef != 0 { types.at(fnType).*.refQualifier = cpp.trailingRef }
+     }
+     if cursor.is(names.K_REQUIRES) { template.trailingRequires() }
+@@ -2339,7 +2352,7 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
+     if standard.cpp {
+         // An empty class has a size (1), as C++ says.
+         if types.size(ty) == 0 { types.at(ty).*.size = 1 }
+-        types.syncConst(ty)
++        types.syncQualified(ty)
+         cpp.completeClass(ty)
+         return ty
+     }
+@@ -2352,10 +2365,10 @@ pub fn classBody(ty: usize, hasTag: bool, tagName: u32, written: u32, isUnion: b
+             const earlier = scope.at(here).*.ty
+             if types.kind(earlier) != kind { tokens.errorAt(cursor.peek(), "tag used with the wrong kind of type") }
+             if !types.at(earlier).*.incomplete { tokens.errorAt(cursor.peek(), "redefinition of a struct or union") }
+-            const twin = types.at(earlier).*.constVersion
++            const versions = types.at(earlier).*.qualifiedVersions
+             base.copy(earlier, ty, @sizeOf(types.Type))
+-            types.at(earlier).*.constVersion = twin
+-            types.syncConst(earlier)
++            types.at(earlier).*.qualifiedVersions = versions
++            types.syncQualified(earlier)
+             return earlier
+         }
+         const bound = scope.bindTag(tagName, ty)
+@@ -3213,10 +3226,11 @@ fn globalVariable(ty: usize, token: usize, attr: usize) -> void {
+         // C++: a const namespace-scope variable has internal linkage
+         // (one per file), unless declared extern or inline; an array of
+         // const elements is a const object too (glslang's Versions.h:
+-        // `const char* const post_depth_coverageEXTs[] = {...}`).
++        // `const char* const post_depth_coverageEXTs[] = {...}`); a const
++        // volatile one has external linkage.
+         var element = ty
+         while types.kind(element) == types.ARRAY { element = types.baseOf(element) }
+-        ast.obj(o).*.isStatic = a.*.isStatic || (standard.cpp && (types.isConst(ty) || types.isConst(element) || a.*.isConstexpr) && !a.*.isExtern && !a.*.isInline)
++        ast.obj(o).*.isStatic = a.*.isStatic || (standard.cpp && (((types.isConst(ty) || types.isConst(element)) && !types.isVolatile(element)) || a.*.isConstexpr) && !a.*.isExtern && !a.*.isInline)
+         if standard.cpp && externC == 0 && scope.currentNamespace() != 0 {
+             ast.obj(o).*.linkName = mangle.variableSymbol(scope.currentNamespace(), name)
+             ast.obj(o).*.symbol = ast.obj(o).*.linkName
+@@ -3327,7 +3341,8 @@ fn declarations(baseType: usize, attr: usize) -> void {
+             // (`const auto timeEpsilon = Seconds::fromMilliseconds(0.001);`
+             // keeps its const, and with it, at namespace scope, its
+             // internal linkage: WebKit's WebAnimationUtilities.h.)
+-            const inferred = inferredType()
++            var inferred = inferredType()
++            if types.isVolatile(ty) { inferred = types.volatileOf(inferred) }
+             ty = if types.isConst(ty) && !types.isConst(inferred) { types.constOf(inferred) } else { inferred }
+         }
+         if attrAt(attr).*.isConstexpr && constexprConstant(ty, found.1) {
+@@ -3552,7 +3567,9 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
+                 // (`auto dist = r + small / 2`, small constexpr); `auto
+                 // const x` is const.
+                 const declaredConst = types.isConst(ty)
++                const declaredVolatile = types.isVolatile(ty)
+                 ty = if types.kind(inferred) == types.STRUCT || types.kind(inferred) == types.UNION || types.isScalar(inferred) { types.unqualified(inferred) } else { inferred }
++                if declaredVolatile { ty = types.volatileOf(ty) }
+                 if declaredConst { ty = types.constOf(ty) }
+             }
+         } else if a.*.isAuto && !a.*.hasType && standard.atLeast(standard.C23) {
+@@ -3753,7 +3770,7 @@ pub fn localDeclaration(baseType: usize, attr: usize) -> usize {
+                 tail = made
+             } else if cursor.consume(names.P_ASSIGN) {
+                 // C++: a const integer local with a constant value is one.
+-                if standard.cpp && types.isConst(ty) && types.isInteger(ty) && !types.isWide(ty) {
++                if standard.cpp && types.isConst(ty) && !types.isVolatile(ty) && types.isInteger(ty) && !types.isWide(ty) {
+                     const start = cursor.save()
+                     // (The temporaries this reading makes are not the
+                     // initializer's, read again below: FTLOSRExitCompiler's
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index eb3a88717..4075dae17 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -739,4 +739,16 @@
+ //      reference in r10 was a small integer). Parameters interfere with
+ //      each other too, and with what is live at the label.
+ //      compiler/cc/tests/parameterentry.c, cpp/parameterentry.cpp.
+-pub const CODEGEN_EPOCH: u64 = 140
++// 141: an access through a volatile lvalue is made as the program says,
++//      one load or store each time it is evaluated (C11 5.1.2.3p6). The
++//      front end dropped the qualifier, so nothing after it could tell:
++//      `*p == 1 || *p == 2` read once, `*p + *p` loaded once, a store
++//      before another was dropped, and two 32-bit members read one after
++//      the other became one 64-bit load. `volatile` is part of the type
++//      now as const is (types.volatileOf, of a member of a volatile
++//      object and of `*this` in a volatile member function too), and
++//      ir.load and ir.storeValue make such an access the LIR's relaxed
++//      atomic one, which no pass touches; a function that copies a
++//      volatile structure whole is the stack machine's.
++//      compiler/cc/tests/volatileaccess.c, cpp/volatileaccess.cpp.
++pub const CODEGEN_EPOCH: u64 = 141
+diff --git a/compiler/cc/eval.mlx b/compiler/cc/eval.mlx
+index f28576f54..e9982fb08 100644
+--- a/compiler/cc/eval.mlx
++++ b/compiler/cc/eval.mlx
+@@ -245,7 +245,7 @@ pub fn constGlobal(o: usize) -> bool {
+     const obj = ast.obj(o)
+     if obj.*.hasConstValue { return true }
+     if obj.*.isLocal || obj.*.isFunction || obj.*.initData == 0 || obj.*.isTentative { return false }
+-    return types.isConst(obj.*.ty) && types.isInteger(obj.*.ty) && !types.isWide(obj.*.ty)
++    return types.isConst(obj.*.ty) && !types.isVolatile(obj.*.ty) && types.isInteger(obj.*.ty) && !types.isWide(obj.*.ty)
+ }
+ 
+ // A const floating-point global with its initial bytes written.
+@@ -254,7 +254,7 @@ pub fn constFloating(o: usize) -> bool {
+     // (A constexpr local: its value made at compile time.)
+     if obj.*.isLocal && obj.*.constantImage != 0 { return true }
+     if obj.*.isLocal || obj.*.isFunction || obj.*.initData == 0 || obj.*.isTentative { return false }
+-    return types.isConst(obj.*.ty) || obj.*.isConstexpr
++    return (types.isConst(obj.*.ty) && !types.isVolatile(obj.*.ty)) || obj.*.isConstexpr
+ }
+ 
+ // C++: an element of a const (or constexpr) integer array with its
+@@ -280,7 +280,7 @@ fn constElementArray(n: usize) -> usize {
+         return 0
+     }
+     const obj = ast.obj(o)
+-    if obj.*.isLocal || obj.*.isFunction || obj.*.initData == 0 || obj.*.isTentative { return 0 }
++    if obj.*.isLocal || obj.*.isFunction || obj.*.initData == 0 || obj.*.isTentative || types.isVolatile(ty) { return 0 }
+     if types.kind(obj.*.ty) != types.ARRAY || program.hasLateInitializer(o) { return 0 }
+     if !(types.isConst(types.baseOf(obj.*.ty)) || types.isConst(obj.*.ty) || obj.*.isConstexpr) { return 0 }
+     if types.size(types.baseOf(obj.*.ty)) != types.size(ty) { return 0 }
+diff --git a/compiler/cc/expr.mlx b/compiler/cc/expr.mlx
+index 93e07b825..cb077074d 100644
+--- a/compiler/cc/expr.mlx
++++ b/compiler/cc/expr.mlx
+@@ -2173,6 +2173,7 @@ pub fn structReference(operand: usize, nameToken: usize) -> usize {
+         } else if cpp.isClassType(memberTy) && !types.isConst(memberTy) {
+             ast.node(n).*.ty = types.constOf(memberTy)
+         }
++        if ast.node(n).*.ty != 0 && types.isVolatile(ast.typeOf(operand)) { ast.node(n).*.ty = types.volatileOf(ast.node(n).*.ty) }
+     }
+     return n
+ }
+diff --git a/compiler/cc/ir.mlx b/compiler/cc/ir.mlx
+index acd7ae84d..030e04828 100644
+--- a/compiler/cc/ir.mlx
++++ b/compiler/cc/ir.mlx
+@@ -106,6 +106,7 @@ pub const R_BIT_PRECISE: usize = 10
+ pub const R_NODE_KIND: usize = 11
+ pub const R_ENTRY: usize = 12
+ pub const R_SPECIAL_ASM: usize = 13
++pub const R_VOLATILE: usize = 14
+ 
+ var loweredCount: u64 = 0 // (per run)
+ var loweredInstructions: u64 = 0 // (per run)
+@@ -129,6 +130,7 @@ fn reasonName(reason: usize) -> []const u8 {
+     if reason == R_NODE_KIND { return "a node kind not lowered" }
+     if reason == R_ENTRY { return "entry thunks" }
+     if reason == R_SPECIAL_ASM { return "cpuid, rdtsc, xgetbv, the stack pointer, valgrind" }
++    if reason == R_VOLATILE { return "a volatile structure or wide integer copied whole" }
+     return "other"
+ }
+ 
+@@ -544,6 +546,12 @@ fn load(address: usize, ty: usize) -> usize {
+     if k == types.ARRAY || k == types.STRUCT || k == types.UNION || k == types.WIDE || k == types.FUNC || k == types.VOID { return address }
+     const size = @intCast(usize, types.size(ty))
+     const signed = !types.isUnsigned(ty) && k != types.BOOL && !isFloat(ty)
++    if types.isVolatile(ty) {
++        const read = volatileLoad(address, if isFloat(ty) { tU64 } else { tyOf(ty) }, size, signed)
++        if isFloat(ty) { return emit(lir.Opcode.bitcast, tyOf(ty), read, lir.NONE, lir.NONE) }
++        if types.isInteger(ty) { noteCanonicalFor(read, ty) }
++        return read
++    }
+     const value = emit(lir.Opcode.load, tyOf(ty), address, size, if signed { 1 } else { 0 })
+     if types.isInteger(ty) { noteCanonicalFor(value, ty) }
+     return value
+@@ -557,6 +565,22 @@ fn storeWidth(address: usize, value: usize, width: usize) -> void {
+     const stored = emit(lir.Opcode.store, lir.NONE, address, value, width)
+ }
+ 
++// An access through a volatile lvalue (C11 5.1.2.3p6: made as the
++// program says, one load or store each time it is evaluated): the LIR's
++// atomic one in relaxed order, a plain mov. No pass joins two of them,
++// forwards one to another, widens, splits, moves or drops one, and a
++// place of the frame they reach stays in the frame (the promotion of
++// places, region_loads and frame.mlx take loads and stores only).
++const ORDER_RELAXED: usize = 1
++
++fn volatileLoad(address: usize, typeId: usize, width: usize, signed: bool) -> usize {
++    return emit(lir.Opcode.atomic_load, typeId, address, width, (if signed { 1 } else { 0 }) | (ORDER_RELAXED << 4))
++}
++
++fn volatileStore(address: usize, value: usize, width: usize) -> void {
++    const stored = emit(lir.Opcode.atomic_store, lir.NONE, address, value, width | (ORDER_RELAXED << 8))
++}
++
+ // `value` of `ty` stored at `address` (a struct copied from the address
+ // `value` holds).
+ fn storeValue(address: usize, value: usize, ty: usize) -> void {
+@@ -569,6 +593,10 @@ fn storeValue(address: usize, value: usize, ty: usize) -> void {
+         copyBytes(address, value, @intCast(usize, types.size(ty)))
+         return
+     }
++    if types.isVolatile(ty) {
++        volatileStore(address, if isFloat(ty) { emit(lir.Opcode.bitcast, tU64, value, lir.NONE, lir.NONE) } else { value }, @intCast(usize, types.size(ty)))
++        return
++    }
+     storeWidth(address, value, @intCast(usize, types.size(ty)))
+ }
+ 
+@@ -941,12 +969,26 @@ fn checkArguments(n: usize) -> bool {
+         }
+         // (A struct aligned to 16 in memory starts at an even word of the
+         // list, call() pads before it; other such types are refused.)
++        if volatileRecord(ty) { return refuse(R_VOLATILE) }
+         if byStack && types.alignOf(ty) > 8 && (!isStructLike(ty) || types.alignOf(ty) > 16) { return refuse(R_STACK_ALIGNMENT) }
+         argument = ast.node(argument).*.next
+     }
+     return true
+ }
+ 
++// A volatile structure or wide integer: its value is its address here,
++// so a copy of it would be made by plain loads and stores. The stack
++// machine copies it, word by word as it stands.
++fn volatileRecord(ty: usize) -> bool { return ty != 0 && types.isVolatile(ty) && (isStructLike(ty) || isWideType(ty)) }
++
++// `*tmp` through a pointer to volatile: tmp is no alias of a local that
++// is not volatile itself (which would be held as a value), it holds that
++// local's address.
++fn volatileThrough(n: usize) -> void {
++    const t = ast.node(ast.node(n).*.lhs).*.variable
++    if types.isVolatile(ast.typeOf(n)) && hasLocalInfo(t) { breakAlias(t, ALIAS_BROKEN, "read or written through as volatile") }
++}
++
+ fn isSetjmpCall(n: usize) -> bool {
+     var x = n
+     while ast.kindOf(x) == ast.CAST { x = ast.node(x).*.lhs }
+@@ -1008,6 +1050,8 @@ fn check(n: usize) -> bool {
+     const k = node.*.kind
+     if !checkType(node.*.ty) { return false }
+     if !checkWide(n) { return refuse(R_WIDE) }
++    if isWideType(node.*.ty) && types.isVolatile(node.*.ty) { return refuse(R_VOLATILE) }
++    if k == ast.RETURN && node.*.lhs != 0 && volatileRecord(ast.typeOf(node.*.lhs)) { return refuse(R_VOLATILE) }
+     if k == ast.NULL_EXPR || k == ast.NUM || k == ast.JUMP { return true }
+     if k == ast.VAR {
+         if !checkType(ast.obj(node.*.variable).*.ty) { return false }
+@@ -1036,6 +1080,7 @@ fn check(n: usize) -> bool {
+         const inner = node.*.lhs
+         if ast.kindOf(inner) == ast.VAR {
+             // `*tmp`: the alias's use.
++            volatileThrough(n)
+             return checkType(ast.obj(ast.node(inner).*.variable).*.ty)
+         }
+         return check(inner)
+@@ -1044,6 +1089,7 @@ fn check(n: usize) -> bool {
+         const lhs = node.*.lhs
+         const rhs = node.*.rhs
+         if isSetjmpCall(rhs) { return refuse(R_SETJMP) }
++        if volatileRecord(ast.typeOf(lhs)) || volatileRecord(ast.typeOf(rhs)) { return refuse(R_VOLATILE) }
+         if ast.kindOf(lhs) == ast.VAR && hasLocalInfo(ast.node(lhs).*.variable) {
+             const t = ast.node(lhs).*.variable
+             if !checkType(ast.obj(t).*.ty) { return false }
+@@ -1090,6 +1136,7 @@ fn check(n: usize) -> bool {
+         }
+         if ast.kindOf(lhs) == ast.DEREF && ast.kindOf(ast.node(lhs).*.lhs) == ast.VAR {
+             if !checkType(ast.obj(ast.node(ast.node(lhs).*.lhs).*.variable).*.ty) { return false }
++            volatileThrough(lhs)
+             return check(rhs)
+         }
+         markAddressed(lhs)
+@@ -1242,6 +1289,7 @@ fn isSlotLocal(o: usize) -> bool {
+     const ty = obj.*.ty
+     if !types.isScalar(ty) && types.kind(ty) != types.REF { return false }
+     if types.size(ty) > 8 || types.isBitPrecise(ty) || types.kind(ty) == types.LDOUBLE { return false }
++    if types.isVolatile(ty) { return false }
+     return localFlag(o) & ADDRESSED == 0
+ }
+ 
+@@ -1575,7 +1623,8 @@ fn bitMask(width: i64) -> i64 {
+ // unsigned put the lock's byte back as it had read it, under a thread
+ // holding the lock (Voyager aborted in Lock::unlockSlow, "Invalid value
+ // for lock: 0"). Test: tests/bitfieldneighbor.c.
+-fn storeBitField(place: usize, value: usize, width: i64, offset: i64) -> void {
++// One of a volatile object is read and written so by volatile accesses.
++fn storeBitField(place: usize, value: usize, width: i64, offset: i64, isVolatile: bool) -> void {
+     const field = emit(lir.Opcode.bit_and, tU64, value, constant(tI64, bitMask(width)), lir.NONE)
+     var first = offset / 8
+     while first * 8 < offset + width {
+@@ -1587,10 +1636,11 @@ fn storeBitField(place: usize, value: usize, width: i64, offset: i64) -> void {
+         if shift < 0 { bits = emit(lir.Opcode.shr, tU64, bits, constant(tI64, 0 - shift), lir.NONE) }
+         bits = emit(lir.Opcode.bit_and, tU64, bits, constant(tI64, @bitCast(i64, mask)), lir.NONE)
+         const at = offsetBy(place, first)
+-        const old = loadWidth(at, tU64, @intCast(usize, piece), false)
++        const old = if isVolatile { volatileLoad(at, tU64, @intCast(usize, piece), false) } else { loadWidth(at, tU64, @intCast(usize, piece), false) }
+         const kept = ~mask & types.bitFieldPieceMask(0, piece * 8, 0, piece)
+         const cleared = emit(lir.Opcode.bit_and, tU64, old, constant(tI64, @bitCast(i64, kept)), lir.NONE)
+-        storeWidth(at, emit(lir.Opcode.bit_or, tU64, cleared, bits, lir.NONE), @intCast(usize, piece))
++        const merged = emit(lir.Opcode.bit_or, tU64, cleared, bits, lir.NONE)
++        if isVolatile { volatileStore(at, merged, @intCast(usize, piece)) } else { storeWidth(at, merged, @intCast(usize, piece)) }
+         first += piece
+     }
+ }
+@@ -1624,7 +1674,7 @@ fn assign(n: usize) -> usize {
+     if ast.kindOf(lhs) == ast.MEMBER && types.member(ast.node(lhs).*.member).*.bitWidth > 0 {
+         // A bit-field: merge the value into its unit.
+         const m = ast.node(lhs).*.member
+-        storeBitField(place, value, types.member(m).*.bitWidth, types.member(m).*.bitOffset)
++        storeBitField(place, value, types.member(m).*.bitWidth, types.member(m).*.bitOffset, types.isVolatile(ast.typeOf(lhs)))
+         return value
+     }
+     storeValue(place, value, ty)
+@@ -1638,7 +1688,7 @@ fn memberValue(n: usize) -> usize {
+     const width = types.member(m).*.bitWidth
+     if width <= 0 { return load(place, ast.typeOf(n)) }
+     const unit = types.member(m).*.ty
+-    const bits = loadWidth(place, tU64, @intCast(usize, types.size(unit)), false)
++    const bits = if types.isVolatile(ast.typeOf(n)) { volatileLoad(place, tU64, @intCast(usize, types.size(unit)), false) } else { loadWidth(place, tU64, @intCast(usize, types.size(unit)), false) }
+     // (A bool bit-field is 0 or 1, never sign-extended to -1.)
+     const signed = !types.bitFieldUnsigned(unit)
+     if !signed && width < 32 {
+@@ -1817,10 +1867,12 @@ fn setConstant(n: usize) -> (bool, i64) {
+ }
+ 
+ // Whether reading `n` once instead of at each comparison changes nothing:
+-// a variable, a member, a dereference or a conversion of such.
++// a variable, a member, a dereference or a conversion of such, none of
++// them volatile (each read of one is an access of its own).
+ fn pureOperand(n: usize) -> bool {
+     const node = ast.node(n)
+     const k = node.*.kind
++    if types.isVolatile(node.*.ty) { return false }
+     if k == ast.VAR { return node.*.variable != 0 }
+     if k == ast.MEMBER || k == ast.DEREF || k == ast.CAST { return node.*.lhs != 0 && pureOperand(node.*.lhs) }
+     return false
+diff --git a/compiler/cc/tests/cpp/volatileaccess.cpp b/compiler/cc/tests/cpp/volatileaccess.cpp
+new file mode 100644
+index 000000000..5cc21a8cd
+--- /dev/null
++++ b/compiler/cc/tests/cpp/volatileaccess.cpp
+@@ -0,0 +1,96 @@
++// C++'s volatile lvalues: a member of a volatile object, `*this` in a
++// volatile member function, a reference and a template's parameter
++// deduced from one. Each access is counted through a guarded page
++// (../volatileaccess.c).
++#include <signal.h>
++#include <cstdio>
++#include <cstring>
++#include <sys/mman.h>
++#include <ucontext.h>
++
++struct Port {
++    int value, other;
++    int twice() volatile { return value + value; }
++    int among() const volatile { return value == 4 || value == 5 || value == 9; }
++    void set(int v) volatile { value = v; other = v + 1; }
++    int difference() { return value - other; }
++};
++
++static Port *port;
++static volatile int accesses;
++
++static void onFault(int, siginfo_t *, void *context) {
++    accesses++;
++    mprotect(port, 4096, PROT_READ | PROT_WRITE);
++    static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_EFL] |= 0x100;
++}
++static void onStep(int, siginfo_t *, void *context) {
++    mprotect(port, 4096, PROT_NONE);
++    static_cast<ucontext_t *>(context)->uc_mcontext.gregs[REG_EFL] &= ~0x100L;
++}
++
++[[gnu::noinline]] static int called(volatile Port &p) { return p.twice() + p.among(); }
++[[gnu::noinline]] static int referred(volatile int &r) { return r * r; }
++template <class T> [[gnu::noinline]] int twiceAt(volatile T *p) { return p[0] + p[0]; }
++template <class T> [[gnu::noinline]] int total(T *p) { return *p + *p; }
++
++template <class F> static void count(const char *name, F f) {
++    mprotect(port, 4096, PROT_NONE);
++    accesses = 0;
++    int value = f();
++    int made = accesses;
++    mprotect(port, 4096, PROT_READ | PROT_WRITE);
++    std::printf("%s %d: %d\n", name, value, made);
++}
++
++// A constant one is no constant expression: read each time, and (C++
++// [basic.link]) of external linkage at namespace scope.
++const volatile int version = 11;
++template <class T> struct Box {
++    volatile T held;
++    T get() const { return held; }
++    void put(T value) { held = value; }
++};
++
++int main() {
++    struct sigaction action;
++    std::memset(&action, 0, sizeof action);
++    action.sa_flags = SA_SIGINFO;
++    action.sa_sigaction = onFault;
++    sigaction(SIGSEGV, &action, nullptr);
++    action.sa_sigaction = onStep;
++    sigaction(SIGTRAP, &action, nullptr);
++    port = static_cast<Port *>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
++    volatile Port *shared = port;
++    shared->set(9);
++    count("called", [&] { return called(*shared); });
++    count("referred", [&] { return referred(shared->value); });
++    count("twice at", [&] { return twiceAt(&shared->other); });
++    count("total", [&] { return total(&shared->value); });
++    count("set", [&] { shared->set(4); return 0; });
++
++    volatile Port held;
++    held.set(4);
++    Port plain;
++    plain.set(6);
++    std::printf("%d %d %d %d\n", held.twice(), held.among(), plain.twice(), plain.difference());
++    Box<double> real;
++    real.put(2.5);
++    Box<bool> flag;
++    flag.put(true);
++    std::printf("%g %d %d\n", real.get(), flag.get(), version + version);
++    volatile int x = 5;
++    auto y = x;
++    y += 1;
++    auto &z = x;
++    z = y;
++    const auto c = x;
++    int *volatile pointer = &y;
++    *pointer += 1;
++    [&x] { x = x + 1; }();
++    std::printf("%d %d %d\n", x, y, c);
++    volatile Port *made = new Port{ 1, 2 };
++    made->value++;
++    std::printf("%d %d\n", made->twice(), made->among());
++    return 0;
++}
+diff --git a/compiler/cc/tests/cpp/volatileaccess.expected b/compiler/cc/tests/cpp/volatileaccess.expected
+new file mode 100644
+index 000000000..93ed32eeb
+--- /dev/null
++++ b/compiler/cc/tests/cpp/volatileaccess.expected
+@@ -0,0 +1,10 @@
++called 19: 5
++referred 81: 2
++twice at 20: 2
++total 18: 2
++set 0: 2
++8 1 12 -1
++2.5 1 22
++7 7 6
++4 0
++exit 0
+diff --git a/compiler/cc/tests/volatileaccess.c b/compiler/cc/tests/volatileaccess.c
+new file mode 100644
+index 000000000..8158a89e2
+--- /dev/null
++++ b/compiler/cc/tests/volatileaccess.c
+@@ -0,0 +1,123 @@
++// Accesses through volatile lvalues are made as the program says, one
++// for one (C11 5.1.2.3p6). The front end dropped the qualifier, and the
++// passes joined such reads as any others: an equality chain read its
++// operand once, `*p + *p` loaded once, two 32-bit members read one after
++// the other became one 64-bit load. Each access is counted here through a
++// guarded page: it faults, the handler opens the page and single-steps
++// the instruction, the trap closes the page again.
++#define _GNU_SOURCE
++#include <signal.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <ucontext.h>
++
++struct Port { int status, data; unsigned mode : 3, rate : 13; double level; float gain; short bytes[4]; struct { char low, high; } part; };
++
++static struct Port *port;
++static volatile int accesses;
++
++static void onFault(int number, siginfo_t *info, void *context) {
++    (void)number;
++    (void)info;
++    accesses++;
++    mprotect(port, 4096, PROT_READ | PROT_WRITE);
++    ((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] |= 0x100;
++}
++static void onStep(int number, siginfo_t *info, void *context) {
++    (void)number;
++    (void)info;
++    mprotect(port, 4096, PROT_NONE);
++    ((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] &= ~0x100L;
++}
++
++#define NOINLINE __attribute__((noinline))
++// An equality chain: a read for each comparison made.
++NOINLINE static int among(volatile int *p) { return *p == 1 || *p == 2 || *p == 7; }
++NOINLINE static int noneOf(volatile int *p) { return *p != 1 && *p != 2; }
++NOINLINE static int memberAmong(volatile struct Port *p) { return p->data == 1 || p->data == 2 || p->data == 3; }
++// Reads of one place in one expression.
++NOINLINE static int sum(volatile int *p) { return *p + *p; }
++NOINLINE static double product(volatile struct Port *p) { return p->level * p->level + p->gain * p->gain; }
++NOINLINE static int bits(volatile struct Port *p) { return p->mode * 10000 + p->rate; }
++NOINLINE static int elements(volatile struct Port *p) { return p->bytes[1] * 10 + p->bytes[1] + p->part.low; }
++// Two 32-bit members copied one after the other.
++struct Pair { int a, b; };
++NOINLINE static long halves(volatile struct Port *p) {
++    struct Pair pair;
++    pair.a = p->status;
++    pair.b = p->data;
++    return (long)pair.a * 1000 + pair.b;
++}
++NOINLINE static struct Pair copied(volatile struct Port *p) {
++    struct Pair pair;
++    pair.a = p->status;
++    pair.b = p->data;
++    return pair;
++}
++// Writes: each one made, what was written read again.
++NOINLINE static int writes(volatile int *p) { *p = 5; *p = 6; *p = 7; return *p; }
++NOINLINE static int updates(volatile struct Port *p) { p->data += 4; p->data++; --p->data; return p->data; }
++NOINLINE static void rate(volatile struct Port *p) { p->rate = 77; p->mode = 5; }
++// Reads whose value nothing uses, and a loop on one.
++NOINLINE static void drained(volatile int *p) { *p; (void)*p; }
++NOINLINE static int polled(volatile int *p) { int n = 0; while (*p == 7 && n < 5) n++; return n; }
++// A pointer that is itself volatile, to memory that is not.
++static struct Port *volatile current;
++
++#define COUNT(name, format, ...) do { mprotect(port, 4096, PROT_NONE); accesses = 0; \
++    __typeof__(__VA_ARGS__) value = __VA_ARGS__; int made = accesses; mprotect(port, 4096, PROT_READ | PROT_WRITE); \
++    printf("%s " format ": %d\n", name, value, made); } while (0)
++
++// Volatile locals, globals and parameters keep their values.
++static volatile double level = 2.5;
++static volatile _Bool flag;
++NOINLINE static int parameter(volatile int p) { p += 3; p++; return p * p; }
++NOINLINE static int throughPlain(void) {
++    int plain = 3;
++    volatile int *p = (volatile int *)&plain;
++    *p = *p + *p;
++    p[0]++;
++    return plain;
++}
++
++int main(void) {
++    struct sigaction action;
++    memset(&action, 0, sizeof action);
++    action.sa_flags = SA_SIGINFO;
++    action.sa_sigaction = onFault;
++    sigaction(SIGSEGV, &action, 0);
++    action.sa_sigaction = onStep;
++    sigaction(SIGTRAP, &action, 0);
++    port = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    *port = (struct Port){ 7, 3, 4, 1000, 1.5, 2.5f, { 1, 2, 3, 4 }, { 5, 6 } };
++    volatile int *status = &port->status;
++    COUNT("among", "%d", among(status));
++    COUNT("none of", "%d", noneOf(status));
++    COUNT("member among", "%d", memberAmong(port));
++    COUNT("sum", "%d", sum(status));
++    COUNT("product", "%g", product(port));
++    COUNT("bits", "%d", bits(port));
++    COUNT("elements", "%d", elements(port));
++    COUNT("halves", "%ld", halves(port));
++    COUNT("copied", "%d", copied(port).b);
++    COUNT("writes", "%d", writes(status));
++    COUNT("updates", "%d", updates(port));
++    COUNT("rate", "%d", (rate(port), 0));
++    COUNT("drained", "%d", (drained(status), 0));
++    COUNT("polled", "%d", polled(status));
++    printf("%d %d %d\n", port->mode, port->rate, port->data);
++
++    current = port;
++    current->data = 8;
++    level += 0.25;
++    flag = 4;
++    volatile struct Port local = { 1, 2, 3, 4, 5.5, 6.5f, { 7, 8, 9, 10 }, { 11, 12 } };
++    local.bytes[2]++;
++    local.rate -= 1;
++    struct Port taken = local;
++    volatile long table[2][2] = { { 1, 2 }, { 3, 4 } };
++    printf("%d %g %d %d %d\n", current->data, level * level, flag, parameter(2), throughPlain());
++    printf("%d %d %g %g %d %d %ld\n", taken.mode, taken.rate, taken.level, (double)taken.gain, taken.bytes[2], taken.part.high, table[0][1] * 10 + table[1][0]);
++    return 0;
++}
+diff --git a/compiler/cc/tests/volatileaccess.expected b/compiler/cc/tests/volatileaccess.expected
+new file mode 100644
+index 000000000..06710cfd2
+--- /dev/null
++++ b/compiler/cc/tests/volatileaccess.expected
+@@ -0,0 +1,18 @@
++among 1: 3
++none of 1: 2
++member among 1: 3
++sum 14: 2
++product 8.5: 4
++bits 41000: 2
++elements 27: 3
++halves 7003: 2
++copied 3: 2
++writes 7: 4
++updates 7: 7
++rate 0: 4
++drained 0: 2
++polled 5: 6
++5 77 7
++8 7.5625 1 36 7
++3 3 5.5 6.5 10 12 23
++exit 0
+diff --git a/compiler/cc/types.mlx b/compiler/cc/types.mlx
+index 4eaf0250b..d161dea6b 100644
+--- a/compiler/cc/types.mlx
++++ b/compiler/cc/types.mlx
+@@ -64,12 +64,20 @@ pub const Type = struct {
+     // A C++ member function declared const (`int get() const`): an
+     // overload of its own.
+     constMethod: bool
++    // One declared volatile (`int get() volatile`): its `this` points to
++    // a volatile object (cpp.withThis).
++    volatileMethod: bool
+     // Its ref-qualifier: 0 none, 1 `&`, 2 `&&` (`E &&error() &&`).
+     refQualifier: u8
+     // C++: a const-qualified type (a copy of the type with `origin` the
+     // unqualified one, so the two are compatible); `const char *` and
+     // `char *` are overloads of their own and `K` in mangled names.
+     isConst: bool
++    // A volatile-qualified type (C's too), a copy as a const one is: each
++    // access through an lvalue of it is made as written (ir.mlx's load and
++    // storeValue). It is compatible with, and the same type (sameType) as,
++    // the type without it, and mangled names do not hold it.
++    isVolatile: bool
+     // A template parameter that is a pack (`typename... Args`).
+     isPack: bool
+     // A reference: an rvalue one (`T &&`).
+@@ -105,9 +113,10 @@ pub const Type = struct {
+     bits: i64
+     // A C++ class's description (cpp.mlx's Class; 0 for a plain struct).
+     info: usize
+-    // A class: its const version (one copy, kept up to date when the
+-    // class is completed), 0 until it is asked for.
+-    constVersion: usize
++    // A class: its qualified versions (const, volatile, both: one copy
++    // each, kept up to date when the class is completed), a list through
++    // their own fields of this name; 0 until one is asked for.
++    qualifiedVersions: usize
+     // An enum's enumerators: cells of (name, value, next), for `using enum`.
+     enumerators: usize
+     // A function: the names of its parameter packs expanded to nothing
+@@ -475,20 +484,28 @@ pub fn isRvalueReference(ty: usize) -> bool { return kind(ty) == REF && at(ty).*
+ 
+ pub fn isReference(ty: usize) -> bool { return at(ty).*.kind == REF }
+ 
++// The version of the class `ty` with these qualifiers: the class has one
++// of each, brought up to date when it is completed (syncQualified), as a
++// copy would miss that.
++fn qualifiedClass(ty: usize, withConst: bool, withVolatile: bool) -> usize {
++    const plain = unqualified(ty)
++    var twin = at(plain).*.qualifiedVersions
++    while twin != 0 {
++        if at(twin).*.isConst == withConst && at(twin).*.isVolatile == withVolatile { return twin }
++        twin = at(twin).*.qualifiedVersions
++    }
++    twin = copy(plain)
++    at(twin).*.isConst = withConst
++    at(twin).*.isVolatile = withVolatile
++    at(plain).*.qualifiedVersions = twin
++    return twin
++}
++
+ // The type with const (itself when it has it).
+ pub fn constOf(ty: usize) -> usize {
+     if at(ty).*.isConst { return ty }
+     const k = kind(ty)
+-    if k == STRUCT || k == UNION {
+-        // A class has one const version, brought up to date when the
+-        // class is completed (syncConst), as its copy would miss that.
+-        if at(ty).*.constVersion == 0 {
+-            const twin = copy(ty)
+-            at(twin).*.isConst = true
+-            at(ty).*.constVersion = twin
+-        }
+-        return at(ty).*.constVersion
+-    }
++    if k == STRUCT || k == UNION { return qualifiedClass(ty, true, at(ty).*.isVolatile) }
+     // A const array is an array of const elements (`const A &` of `A =
+     // S[2]` is `const S (&)[2]`, whose elements deduce `const T (&)[N]`).
+     if k == ARRAY && at(ty).*.arrayLength >= 0 { return arrayOf(constOf(baseOf(ty)), at(ty).*.arrayLength) }
+@@ -497,23 +514,44 @@ pub fn constOf(ty: usize) -> usize {
+     return result
+ }
+ 
+-// The class `ty` was completed (or changed): its const version, if
+-// any, follows it.
+-pub fn syncConst(ty: usize) -> void {
+-    const twin = at(ty).*.constVersion
+-    if twin == 0 { return }
+-    base.copy(twin, ty, @sizeOf(Type))
+-    at(twin).*.origin = ty
+-    at(twin).*.isConst = true
+-    at(twin).*.constVersion = 0
++// The type with volatile (itself when it has it); an array's elements
++// take it, and a reference or a function has none.
++pub fn volatileOf(ty: usize) -> usize {
++    if at(ty).*.isVolatile { return ty }
++    const k = kind(ty)
++    if k == REF || k == FUNC { return ty }
++    if k == STRUCT || k == UNION { return qualifiedClass(ty, at(ty).*.isConst, true) }
++    if k == ARRAY { return arrayOf(volatileOf(baseOf(ty)), at(ty).*.arrayLength) }
++    const result = copy(ty)
++    at(result).*.isVolatile = true
++    return result
++}
++
++// The class `ty` was completed (or changed): its qualified versions, if
++// any, follow it.
++pub fn syncQualified(ty: usize) -> void {
++    var twin = at(ty).*.qualifiedVersions
++    while twin != 0 {
++        const next = at(twin).*.qualifiedVersions
++        const withConst = at(twin).*.isConst
++        const withVolatile = at(twin).*.isVolatile
++        base.copy(twin, ty, @sizeOf(Type))
++        at(twin).*.origin = ty
++        at(twin).*.isConst = withConst
++        at(twin).*.isVolatile = withVolatile
++        at(twin).*.qualifiedVersions = next
++        twin = next
++    }
+ }
+ 
+ pub fn isConst(ty: usize) -> bool { return at(ty).*.isConst }
++pub fn isVolatile(ty: usize) -> bool { return at(ty).*.isVolatile }
+ 
+-// The type without its top-level const.
++// The type without its top-level const and volatile.
+ pub fn unqualified(ty: usize) -> usize {
+-    if at(ty).*.isConst && at(ty).*.origin != 0 { return at(ty).*.origin }
+-    return ty
++    var plain = ty
++    while (at(plain).*.isConst || at(plain).*.isVolatile) && at(plain).*.origin != 0 { plain = at(plain).*.origin }
++    return plain
+ }
+ 
+ // Whether two types are the same, const included at every level (the
+@@ -839,6 +877,8 @@ pub fn alignTo(value: i64, alignment: i64) -> i64 {
+ // The integer promotions (C11 6.3.1.1): types narrower than int become
+ // int.
+ pub fn promoted(ty: usize) -> usize {
++    // (A value has no qualifiers: `x << 1` of a volatile x is an int.)
++    if at(ty).*.isVolatile { return promoted(unqualified(ty)) }
+     // A bit-precise integer is not promoted (C23 6.3.1.1).
+     if at(ty).*.bits != 0 { return ty }
+     if isInteger(ty) && size(ty) < 4 { return intType }
+@@ -973,7 +1013,7 @@ pub fn layoutStruct(ty: usize, isPacked: bool) -> void {
+     at(ty).*.size = alignTo(bits, alignment * 8) / 8
+     at(ty).*.alignment = alignment
+     at(ty).*.incomplete = false
+-    syncConst(ty)
++    syncQualified(ty)
+ }
+ 
+ pub fn layoutUnion(ty: usize) -> void {
+@@ -990,7 +1030,7 @@ pub fn layoutUnion(ty: usize) -> void {
+     at(ty).*.size = alignTo(largest, alignment)
+     at(ty).*.alignment = alignment
+     at(ty).*.incomplete = false
+-    syncConst(ty)
++    syncQualified(ty)
+ }
+ 
+ // --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
+diff --git a/compiler/cc/typing.mlx b/compiler/cc/typing.mlx
+index bdf42646a..2994e13af 100644
+--- a/compiler/cc/typing.mlx
++++ b/compiler/cc/typing.mlx
+@@ -454,7 +454,9 @@ pub fn addType(n: usize) -> void {
+     } else if k == ast.COMMA {
+         node.*.ty = ast.typeOf(node.*.rhs)
+     } else if k == ast.MEMBER {
+-        node.*.ty = types.member(node.*.member).*.ty
++        // (A member of a volatile object is volatile, C11 6.5.2.3p3.)
++        const mt = types.member(node.*.member).*.ty
++        node.*.ty = if types.isVolatile(ast.typeOf(node.*.lhs)) { types.volatileOf(mt) } else { mt }
+     } else if k == ast.ADDR {
+         const lt = ast.typeOf(node.*.lhs)
+         if types.kind(lt) == types.ARRAY {
+-- 
+2.43.0
+
+
+From a2165bd538a4993a86a215a956d103fc952788c3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:56:19 +0000
+Subject: [PATCH 2/5] mlx-cc: setjmp as a condition or a statement keeps the
+ function's locals
+
+Only `r = setjmp(buf)` sent a function to the stack machine, whose locals
+are always in memory. `if (setjmp(buf) == 0)` and `setjmp(buf);`, the
+forms C11 7.13.1.1p4 names, went through the LIR: its locals live in
+callee-saved registers, which the second return restores to what they
+were at the first, and in places of the frame shared by liveness, which
+the path from the first return to the longjmp reuses. The check is made
+at the call itself now, wherever it stands.
+
+Test: compiler/cc/tests/setjmpconditions.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/epoch.mlx                       | 11 +++-
+ compiler/cc/ir.mlx                          |  7 ++-
+ compiler/cc/tests/setjmpconditions.c        | 60 +++++++++++++++++++++
+ compiler/cc/tests/setjmpconditions.expected |  7 +++
+ 4 files changed, 83 insertions(+), 2 deletions(-)
+ create mode 100644 compiler/cc/tests/setjmpconditions.c
+ create mode 100644 compiler/cc/tests/setjmpconditions.expected
+
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index 4075dae17..0e027e8da 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -751,4 +751,13 @@
+ //      atomic one, which no pass touches; a function that copies a
+ //      volatile structure whole is the stack machine's.
+ //      compiler/cc/tests/volatileaccess.c, cpp/volatileaccess.cpp.
+-pub const CODEGEN_EPOCH: u64 = 141
++// 142: a function that calls setjmp (or another function that returns
++//      twice) in any form is the stack machine's, not only one that
++//      assigns its result: as a condition or a statement of its own (`if
++//      (setjmp(buf) == 0)`, `setjmp(buf);`) the function was lowered to
++//      the LIR, whose locals live in callee-saved registers and in places
++//      of the frame shared by liveness: the second return found a local
++//      set since the first with its old value, and one not touched since
++//      with what the path to the longjmp had put in its place.
++//      compiler/cc/tests/setjmpconditions.c.
++pub const CODEGEN_EPOCH: u64 = 142
+diff --git a/compiler/cc/ir.mlx b/compiler/cc/ir.mlx
+index 030e04828..fab83fc68 100644
+--- a/compiler/cc/ir.mlx
++++ b/compiler/cc/ir.mlx
+@@ -989,6 +989,10 @@ fn volatileThrough(n: usize) -> void {
+     if types.isVolatile(ast.typeOf(n)) && hasLocalInfo(t) { breakAlias(t, ALIAS_BROKEN, "read or written through as volatile") }
+ }
+ 
++// A call that returns twice. The second return finds the callee-saved
++// registers and the frame's homes as the first left them, not as the code
++// between the two did: a function with one is the stack machine's, whose
++// locals are always in memory.
+ fn isSetjmpCall(n: usize) -> bool {
+     var x = n
+     while ast.kindOf(x) == ast.CAST { x = ast.node(x).*.lhs }
+@@ -1088,7 +1092,6 @@ fn check(n: usize) -> bool {
+     if k == ast.ASSIGN {
+         const lhs = node.*.lhs
+         const rhs = node.*.rhs
+-        if isSetjmpCall(rhs) { return refuse(R_SETJMP) }
+         if volatileRecord(ast.typeOf(lhs)) || volatileRecord(ast.typeOf(rhs)) { return refuse(R_VOLATILE) }
+         if ast.kindOf(lhs) == ast.VAR && hasLocalInfo(ast.node(lhs).*.variable) {
+             const t = ast.node(lhs).*.variable
+@@ -1169,6 +1172,8 @@ fn check(n: usize) -> bool {
+         return check(node.*.lhs)
+     }
+     if k == ast.FUNCALL {
++        // (Wherever it stands: a condition, a statement, an argument.)
++        if isSetjmpCall(n) { return refuse(R_SETJMP) }
+         if node.*.returnBuffer != 0 && hasLocalInfo(node.*.returnBuffer) { breakAlias(node.*.returnBuffer, ADDRESSED | ALIAS_BROKEN, "a call's result buffer") }
+         if !checkType(node.*.ty) { return false }
+         if !check(node.*.lhs) { return false }
+diff --git a/compiler/cc/tests/setjmpconditions.c b/compiler/cc/tests/setjmpconditions.c
+new file mode 100644
+index 000000000..234c861da
+--- /dev/null
++++ b/compiler/cc/tests/setjmpconditions.c
+@@ -0,0 +1,60 @@
++// setjmp in the other forms C allows it in (C11 7.13.1.1p4): a
++// controlling expression, compared or negated, and a statement of its
++// own. The second return finds the function's locals as they were: a
++// volatile one with the value set since, one not changed since with its
++// own (what was made between the two returns went into the frame's place
++// of one that only the second return reads).
++#include <setjmp.h>
++#include <stdio.h>
++
++static jmp_buf buf;
++static int guard;
++__attribute__((noinline)) static int id(int x) { return x; }
++__attribute__((noinline)) static void leave(int v) { longjmp(buf, v); }
++
++static int direct(void) {
++    volatile int n = 0;
++    if (setjmp(buf) == 0) {
++        n = 1;
++        longjmp(buf, 1);
++    }
++    return n;
++}
++
++static int counted(void) {
++    volatile int tries = 0;
++    setjmp(buf);
++    tries = tries + 1;
++    if (tries < 3 && ++guard < 10) longjmp(buf, 1);
++    return tries;
++}
++
++// Values the first return's path has no use for, more than the registers
++// a call keeps, and others made on that path.
++__attribute__((noinline)) static int kept(int n) {
++    int a = id(n), b = id(n + 1), c = id(n + 2), d = id(n + 3), e = id(n + 4), f = id(n + 5), g = id(n + 6), h = id(n + 7);
++    if (setjmp(buf)) return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8;
++    int k = id(101), l = id(102), m = id(103), o = id(104), p = id(105), q = id(106), r = id(107), s = id(108);
++    int t = id(201), u = id(202), v = id(203), w = id(204), x = id(205), y = id(206);
++    printf("%d\n", id(k) + id(l) + id(m) + id(o) + id(p) + id(q) + id(r) + id(s) + id(t) + id(u) + id(v) + id(w) + id(x) + id(y));
++    leave(k + t);
++    return 0;
++}
++
++static double keptReals(double x, double y) {
++    double a = id(x) * 0.5, b = id(y) * 0.25, c = a + b, d = a - b;
++    while (setjmp(buf) == 0) {
++        double e = id(7) * 1.5, f = id(8) * 2.5, g = id(9) * 3.5, h = id(10) * 4.5;
++        printf("%g %g\n", id(1) + e + f, id(2) + g * h);
++        leave(3);
++    }
++    return a * 1000 + b * 100 + c * 10 + d;
++}
++
++int main(void) {
++    printf("direct %d\n", direct());
++    printf("counted %d\n", counted());
++    printf("kept %d\n", kept(1));
++    printf("kept %g\n", keptReals(4, 8));
++    return 0;
++}
+diff --git a/compiler/cc/tests/setjmpconditions.expected b/compiler/cc/tests/setjmpconditions.expected
+new file mode 100644
+index 000000000..15e2e5539
+--- /dev/null
++++ b/compiler/cc/tests/setjmpconditions.expected
+@@ -0,0 +1,7 @@
++direct 1
++counted 3
++2057
++kept 204
++31.5 1419.5
++kept 2240
++exit 0
+-- 
+2.43.0
+
+
+From db31d0eac82a5b839a46c587761ec74294c49c8c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:56:49 +0000
+Subject: [PATCH 3/5] mlx-cc: an equality chain's constants have the value of
+ their own type
+
+ir.setConstant negated a constant without wrapping it to the type of the
+negation (`x == -1u || x == -2u`, x a long, tested for -1 and -2) and
+converted one to bool by cutting it to a byte (`(bool)256` was 0). Both
+go through one conversion now (C11 6.3.1.2, 6.3.1.3).
+
+Test: compiler/cc/tests/equalitywidths.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/epoch.mlx                     |  9 ++++-
+ compiler/cc/ir.mlx                        | 42 +++++++++++------------
+ compiler/cc/tests/equalitywidths.c        | 28 +++++++++++++++
+ compiler/cc/tests/equalitywidths.expected |  9 +++++
+ 4 files changed, 65 insertions(+), 23 deletions(-)
+ create mode 100644 compiler/cc/tests/equalitywidths.c
+ create mode 100644 compiler/cc/tests/equalitywidths.expected
+
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index 0e027e8da..9f3806b06 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -760,4 +760,11 @@
+ //      set since the first with its old value, and one not touched since
+ //      with what the path to the longjmp had put in its place.
+ //      compiler/cc/tests/setjmpconditions.c.
+-pub const CODEGEN_EPOCH: u64 = 142
++// 143: the constants of an equality chain made one test of a set
++//      (ir.equalitySet) have the value of their own type before they are
++//      converted to the comparison's: a negated one was not wrapped to
++//      its type (`x == -1u || x == -2u` with a long x tested for -1 and
++//      -2, not for 4294967295 and 4294967294), and one converted to bool
++//      kept its low byte (`(bool)256` was 0, `(bool)2` was 2, both are
++//      1). compiler/cc/tests/equalitywidths.c.
++pub const CODEGEN_EPOCH: u64 = 143
+diff --git a/compiler/cc/ir.mlx b/compiler/cc/ir.mlx
+index fab83fc68..c262bfe72 100644
+--- a/compiler/cc/ir.mlx
++++ b/compiler/cc/ir.mlx
+@@ -1845,30 +1845,28 @@ fn collectSetLeaves(n: usize, chain: u8, relation: u8) -> bool {
+     return true
+ }
+ 
+-// An integer constant (a number, or one converted to an integer type):
+-// its value.
++// An integer constant (a number, one negated or converted to an integer
++// type): its value, that of its own type (`-1u` is 4294967295 where a
++// long is compared with it, `(bool)256` is 1).
+ fn setConstant(n: usize) -> (bool, i64) {
+     const node = ast.node(n)
+-    if node.*.kind == ast.NUM {
+-        if !types.isInteger(node.*.ty) || isWideType(node.*.ty) { return -> (false, 0) }
+-        return -> (true, node.*.value)
+-    }
+-    if node.*.kind == ast.NEG && types.isInteger(node.*.ty) && !isWideType(node.*.ty) {
+-        // (Wrapped to the operand's width by equalitySet.)
+-        const inner = setConstant(node.*.lhs)
+-        if !inner.0 { return -> (false, 0) }
+-        return -> (true, @bitCast(i64, 0 -% @bitCast(u64, inner.1)))
+-    }
+-    if node.*.kind == ast.CAST && types.isInteger(node.*.ty) && !isWideType(node.*.ty) {
+-        const inner = setConstant(node.*.lhs)
+-        if !inner.0 { return -> (false, 0) }
+-        const size = types.size(node.*.ty)
+-        if size >= 8 { return -> (true, inner.1) }
+-        const shift = @intCast(u6, 64 - size * 8)
+-        if types.isUnsigned(node.*.ty) { return -> (true, @bitCast(i64, (@bitCast(u64, inner.1) << shift) >> shift)) }
+-        return -> (true, (inner.1 << shift) >> shift)
+-    }
+-    return -> (false, 0)
++    if !types.isInteger(node.*.ty) || isWideType(node.*.ty) || types.isBitPrecise(node.*.ty) { return -> (false, 0) }
++    if node.*.kind == ast.NUM { return -> (true, node.*.value) }
++    if node.*.kind != ast.NEG && node.*.kind != ast.CAST { return -> (false, 0) }
++    const inner = setConstant(node.*.lhs)
++    if !inner.0 { return -> (false, 0) }
++    if node.*.kind == ast.NEG { return -> (true, wrapped(@bitCast(i64, 0 -% @bitCast(u64, inner.1)), node.*.ty)) }
++    return -> (true, wrapped(inner.1, node.*.ty))
++}
++
++// `value` converted to the integer type `ty` (C11 6.3.1.2, 6.3.1.3).
++fn wrapped(value: i64, ty: usize) -> i64 {
++    if types.kind(ty) == types.BOOL { return if value != 0 { 1 } else { 0 } }
++    const size = types.size(ty)
++    if size >= 8 { return value }
++    const shift = @intCast(u6, 64 - size * 8)
++    if types.isUnsigned(ty) { return @bitCast(i64, (@bitCast(u64, value) << shift) >> shift) }
++    return (value << shift) >> shift
+ }
+ 
+ // Whether reading `n` once instead of at each comparison changes nothing:
+diff --git a/compiler/cc/tests/equalitywidths.c b/compiler/cc/tests/equalitywidths.c
+new file mode 100644
+index 000000000..e461bfdc9
+--- /dev/null
++++ b/compiler/cc/tests/equalitywidths.c
+@@ -0,0 +1,28 @@
++// The constants of an equality chain (`x == a || x == b || ...`, tested
++// as one set, ir.equalitySet) each have the value of their own type
++// before they are converted to the comparison's: `-1u` is 4294967295
++// where a long is compared with it, `(_Bool)256` is 1.
++#include <stdio.h>
++#define NOINLINE __attribute__((noinline))
++
++NOINLINE static int isUnsigned(long x) { return x == -1u || x == -2u; }
++NOINLINE static int isNone(unsigned long x) { return x != -1u && x != -2u; }
++NOINLINE static int isHalf(long x) { return x == -0x80000000 || x == -0x7fffffff; } // 2147483648, -2147483647
++NOINLINE static int isTruth(int x) { return x == (_Bool)256 || x == 3 || x == 5; }
++NOINLINE static int isTwo(int x) { return x == (_Bool)2 || x == 3 || x == 5; }
++NOINLINE static int isByte(int x) { return x == (unsigned char)-1 || x == (signed char)255 || x == (short)65537; } // 255, -1, 1
++NOINLINE static int isNarrow(unsigned x) { return x == (unsigned short)-1 || x == (unsigned)(short)-2 || x == -(unsigned short)3; }
++NOINLINE static int isWide(unsigned long x) { return x == -1l || x == -(unsigned long)2 || x == -3; }
++NOINLINE static int isCharacter(char c) { return c == -1 || c == 'a' || c == (char)200; }
++
++int main(void) {
++    printf("%d %d %d %d\n", isUnsigned(4294967295L), isUnsigned(-1L), isUnsigned(4294967294L), isUnsigned(-2L));
++    printf("%d %d\n", isNone(4294967295UL), isNone(-1UL));
++    printf("%d %d %d\n", isHalf(2147483648L), isHalf(-2147483648L), isHalf(-2147483647L));
++    printf("%d %d %d %d\n", isTruth(1), isTruth(0), isTwo(1), isTwo(2));
++    printf("%d %d %d %d\n", isByte(255), isByte(-1), isByte(1), isByte(0));
++    printf("%d %d %d %d\n", isNarrow(65535), isNarrow(-2u), isNarrow(-3u), isNarrow(65533));
++    printf("%d %d %d %d\n", isWide(-1ul), isWide(-2ul), isWide(-3ul), isWide(4294967295ul));
++    printf("%d %d %d %d\n", isCharacter(-1), isCharacter('a'), isCharacter((char)200), isCharacter(0));
++    return 0;
++}
+diff --git a/compiler/cc/tests/equalitywidths.expected b/compiler/cc/tests/equalitywidths.expected
+new file mode 100644
+index 000000000..737648074
+--- /dev/null
++++ b/compiler/cc/tests/equalitywidths.expected
+@@ -0,0 +1,9 @@
++1 0 1 0
++0 1
++1 0 1
++1 0 1 0
++1 1 1 0
++1 1 1 0
++1 1 1 0
++1 1 1 0
++exit 0
+-- 
+2.43.0
+
+
+From bf2294de27689a50dacb59b9ff3c9f9b0566a534 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:05:47 +0000
+Subject: [PATCH 4/5] mlx-cc: a structure aligned beyond 16 is passed by value
+ where it is read
+
+The argument area starts at rbp + 16 in the callee and is aligned to the
+largest alignment of an argument in it (System V 3.2.3). The callee
+rounded the offset from rbp instead of the one from the area's start,
+the caller did not align the area, and va_arg took every aligned
+argument to be at 16. gen.argumentAlignment is the one rule for all of
+them now; from 32 on the caller aligns the stack pointer and keeps the
+old one in the word above the area. Objects of gcc's and ours call each
+other so. __builtin_alloca inside the arguments of such a call is an
+error: it moves the words pushed so far, which are no fixed count there.
+
+Test: compiler/cc/tests/overalignedarguments.c.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/epoch.mlx                         | 11 ++-
+ compiler/cc/gen.mlx                           | 70 +++++++++++++++----
+ compiler/cc/genstmt.mlx                       |  6 +-
+ compiler/cc/ir.mlx                            |  6 +-
+ compiler/cc/tests/overalignedarguments.c      | 62 ++++++++++++++++
+ .../cc/tests/overalignedarguments.expected    |  9 +++
+ 6 files changed, 143 insertions(+), 21 deletions(-)
+ create mode 100644 compiler/cc/tests/overalignedarguments.c
+ create mode 100644 compiler/cc/tests/overalignedarguments.expected
+
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index 9f3806b06..18da7294c 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -767,4 +767,13 @@
+ //      -2, not for 4294967295 and 4294967294), and one converted to bool
+ //      kept its low byte (`(bool)256` was 0, `(bool)2` was 2, both are
+ //      1). compiler/cc/tests/equalitywidths.c.
+-pub const CODEGEN_EPOCH: u64 = 143
++// 144: an argument aligned beyond 16 and passed in memory lies at a
++//      multiple of its alignment from the start of the argument area, and
++//      the caller aligns the stack pointer for it (System V 3.2.3, as gcc
++//      and clang have it). The caller neither aligned nor padded, and the
++//      callee rounded the offset from rbp, not that from the area's start
++//      at rbp + 16: `struct { int v; } __attribute__((aligned(32)))` by
++//      value was read 16 bytes past where it was. va_arg aligns to the
++//      type's alignment, not to 16 always.
++//      compiler/cc/tests/overalignedarguments.c.
++pub const CODEGEN_EPOCH: u64 = 144
+diff --git a/compiler/cc/gen.mlx b/compiler/cc/gen.mlx
+index f9e90fc73..af068121b 100644
+--- a/compiler/cc/gen.mlx
++++ b/compiler/cc/gen.mlx
+@@ -810,6 +810,11 @@ fn pushStruct(ty: usize) -> void {
+     copyBytes(types.size(ty))
+ }
+ 
++// The calls being made whose argument area aligned the stack pointer
++// (pushArguments): the words between it and the frame are not `depth`,
++// so nothing in their arguments may move the stack.
++var realigned: usize = 0
++
+ // Where the next argument passed in memory ends (its offset from the
+ // stack pointer at the call plus its size): the gap before it is left
+ // for alignment.
+@@ -844,11 +849,26 @@ fn pushArgumentsFrom(argument: usize, stackPass: bool) -> void {
+     }
+ }
+ 
++// The alignment of an argument of type `ty` passed in memory (System V
++// 3.2.3): its place in the argument area is at a multiple of it from the
++// area's start, which is itself aligned to the largest one of the call.
++// (A typedef's aligned attribute on a scalar does not count, as gcc has
++// it.)
++pub fn argumentAlignment(ty: usize) -> i64 {
++    if !isStructLike(ty) && !isLongDouble(ty) { return 8 }
++    const alignment = types.alignOf(ty)
++    return if alignment < 8 { 8 } else { alignment }
++}
++
+ // Evaluates the arguments onto the stack: those passed in memory first
+-// (they stay), then those passed in registers (popped into them); the
+-// number of words left on the stack.
+-fn pushArguments(n: usize) -> i64 {
++// (they stay), then those passed in registers (popped into them). The
++// number of words left on the stack, and the largest alignment of an
++// argument in memory. From 32 on the stack pointer is aligned for it
++// here, whatever it was: the caller's is in the word above the area
++// (genCall loads it back).
++fn pushArguments(n: usize) -> (i64, i64) {
+     var memory: i64 = 0
++    var largest: i64 = 16
+     var gp: i64 = 0
+     var fp: i64 = 0
+     const node = ast.node(n)
+@@ -887,8 +907,8 @@ fn pushArguments(n: usize) -> i64 {
+         if byStack {
+             // In memory, in order, each at its alignment (a long double
+             // and a 16-byte aligned struct at 16).
+-            var alignment = types.alignOf(ty)
+-            if alignment < 8 { alignment = 8 }
++            const alignment = argumentAlignment(ty)
++            if alignment > largest { largest = alignment }
+             memory = types.alignTo(memory, alignment)
+             ast.node(argument).*.stackOffset = memory
+             memory += types.alignTo(types.size(ty), 8)
+@@ -896,7 +916,18 @@ fn pushArguments(n: usize) -> i64 {
+         argument = ast.node(argument).*.next
+     }
+     var stack = memory / 8
+-    if (depth + stack) % 2 == 1 {
++    if largest > 16 {
++        realigned += 1
++        x86.move(x86.RAX, x86.RSP)
++        x86.subtractStack(8)
++        x86.immediate(4, x86.RSP, 0 - largest)
++        x86.store(x86.RSP, 0, x86.RAX, 8)
++        depth = types.alignTo(depth, 2)
++        const area = types.alignTo(memory, largest)
++        if area > memory { x86.subtractStack(area - memory) }
++        depth += (area - memory) / 8
++        stack = area / 8
++    } else if (depth + stack) % 2 == 1 {
+         x86.subtractStack(8)
+         depth += 1
+         stack += 1
+@@ -909,7 +940,7 @@ fn pushArguments(n: usize) -> i64 {
+         if node.*.rhs != 0 { genExpression(node.*.rhs) } else { localAddress(x86.RAX, node.*.returnBuffer) }
+         pushRax()
+     }
+-    return stack
++    return (stack, largest)
+ }
+ 
+ // Stores a struct returned in rax/rdx and xmm0/xmm1 into its buffer.
+@@ -950,7 +981,9 @@ fn genCall(n: usize) -> void {
+     const node = ast.node(n)
+     const callee = node.*.lhs
+     const direct = ast.kindOf(callee) == ast.VAR && types.kind(ast.typeOf(callee)) == types.FUNC
+-    const stack = pushArguments(n)
++    const outside = depth
++    const pushed = pushArguments(n)
++    const stack = pushed.0
+     if !direct {
+         genExpression(callee)
+         x86.move(x86.R10, x86.RAX)
+@@ -1005,8 +1038,14 @@ fn genCall(n: usize) -> void {
+         x86.moveImmediate(x86.RAX, @intCast(i64, fp))
+         x86.callRegister(x86.R10)
+     }
+-    if stack > 0 { x86.addStack(stack * 8) }
+-    depth -= stack
++    if pushed.1 > 16 {
++        x86.load(x86.RSP, x86.RSP, stack * 8, 8, false)
++        depth = outside
++        realigned -= 1
++    } else {
++        if stack > 0 { x86.addStack(stack * 8) }
++        depth -= stack
++    }
+     // Narrow results come back with their upper bits unspecified.
+     const rt = node.*.ty
+     if types.kind(rt) == types.BOOL {
+@@ -1032,7 +1071,7 @@ fn genCall(n: usize) -> void {
+ // 16 bytes there. (Every struct was read from the overflow area, as if
+ // its class were MEMORY: `va_arg(ap, struct { int a, b; })` after a call
+ // that passed it in rsi read the caller's stack.)
+-// In memory an argument aligned beyond 8 is at 16, as a long double is.
++// In memory an argument aligned beyond 8 is at its alignment.
+ fn genVaArg(n: usize) -> void {
+     genExpression(ast.node(n).*.lhs)
+     x86.move(x86.RCX, x86.RAX)
+@@ -1103,9 +1142,10 @@ fn genVaArg(n: usize) -> void {
+     }
+     x86.defineLabel(overflow)
+     x86.load(x86.RAX, x86.RCX, 8, 8, false)
+-    if types.alignOf(ty) > 8 {
+-        x86.immediate(0, x86.RAX, 15)
+-        x86.immediate(4, x86.RAX, -16)
++    const alignment = argumentAlignment(ty)
++    if alignment > 8 {
++        x86.immediate(0, x86.RAX, alignment - 1)
++        x86.immediate(4, x86.RAX, 0 - alignment)
+     }
+     x86.leaOffset(x86.RDX, x86.RAX, types.alignTo(types.size(ty), 8))
+     x86.store(x86.RCX, 8, x86.RDX, 8)
+@@ -1233,6 +1273,7 @@ fn genBitop(n: usize) -> void {
+     const width = node.*.high
+     genExpression(node.*.lhs)
+     if op == builtins.ALLOCA {
++        if realigned > 0 { ast.errorAt(n, "not supported: __builtin_alloca in the arguments of a call with an argument aligned beyond 16") }
+         genAlloca()
+         return
+     }
+@@ -1896,6 +1937,7 @@ pub fn keepState() -> void {
+     base.keepState(@intFromPtr(&depth), @sizeOf(@typeOf(depth)))
+     base.keepState(@intFromPtr(&labelCounter), @sizeOf(@typeOf(labelCounter)))
+     base.keepState(@intFromPtr(&lateFunctions), @sizeOf(@typeOf(lateFunctions)))
++    base.keepState(@intFromPtr(&realigned), @sizeOf(@typeOf(realigned)))
+     base.keepState(@intFromPtr(&stackCursor), @sizeOf(@typeOf(stackCursor)))
+ }
+ // --- end of prefix snapshot state ---
+diff --git a/compiler/cc/genstmt.mlx b/compiler/cc/genstmt.mlx
+index c3e1bb6af..61e0ce923 100644
+--- a/compiler/cc/genstmt.mlx
++++ b/compiler/cc/genstmt.mlx
+@@ -312,9 +312,9 @@ pub fn assignOffsets(fn_obj: usize) -> (i64, i64, i64) {
+             gp += 1
+         }
+         if !inRegisters {
+-            var alignment = types.alignOf(ty)
+-            if alignment < 8 { alignment = 8 }
+-            top = types.alignTo(top, alignment)
++            // (Aligned from the area's start, at rbp + 16, which is
++            // aligned itself: gen.pushArguments.)
++            top = types.alignTo(top - 16, gen.argumentAlignment(ty)) + 16
+             ast.obj(p).*.offset = top
+             top += types.size(ty)
+         }
+diff --git a/compiler/cc/ir.mlx b/compiler/cc/ir.mlx
+index c262bfe72..729689aa4 100644
+--- a/compiler/cc/ir.mlx
++++ b/compiler/cc/ir.mlx
+@@ -125,7 +125,7 @@ fn reasonName(reason: usize) -> []const u8 {
+     if reason == R_ALLOCA { return "__builtin_alloca" }
+     if reason == R_ATOMIC16 { return "16-byte atomics" }
+     if reason == R_SETJMP { return "setjmp and the like" }
+-    if reason == R_STACK_ALIGNMENT { return "arguments in memory at an alignment of 16" }
++    if reason == R_STACK_ALIGNMENT { return "arguments in memory at an alignment beyond 16" }
+     if reason == R_BIT_PRECISE { return "_BitInt of an odd width" }
+     if reason == R_NODE_KIND { return "a node kind not lowered" }
+     if reason == R_ENTRY { return "entry thunks" }
+@@ -970,7 +970,7 @@ fn checkArguments(n: usize) -> bool {
+         // (A struct aligned to 16 in memory starts at an even word of the
+         // list, call() pads before it; other such types are refused.)
+         if volatileRecord(ty) { return refuse(R_VOLATILE) }
+-        if byStack && types.alignOf(ty) > 8 && (!isStructLike(ty) || types.alignOf(ty) > 16) { return refuse(R_STACK_ALIGNMENT) }
++        if byStack && gen.argumentAlignment(ty) > 16 { return refuse(R_STACK_ALIGNMENT) }
+         argument = ast.node(argument).*.next
+     }
+     return true
+@@ -2183,7 +2183,7 @@ fn call(n: usize) -> usize {
+             if isStructLike(ty) {
+                 // (System V: an argument aligned to 16 starts at a 16-byte
+                 // boundary of the argument area, the list's even words.)
+-                if types.alignOf(ty) > 8 && stackCount % 2 == 1 { addStackArg(zero()) }
++                if gen.argumentAlignment(ty) > 8 && stackCount % 2 == 1 { addStackArg(zero()) }
+                 pushStructWords(base.getWord(places + at * 8), types.size(ty))
+             } else {
+                 addStackArg(base.getWord(places + at * 8))
+diff --git a/compiler/cc/tests/overalignedarguments.c b/compiler/cc/tests/overalignedarguments.c
+new file mode 100644
+index 000000000..b8b0265ed
+--- /dev/null
++++ b/compiler/cc/tests/overalignedarguments.c
+@@ -0,0 +1,62 @@
++// Structures aligned beyond 16 passed by value: in memory, at a multiple
++// of their alignment from the start of the argument area, which the
++// caller aligns to the largest of them (System V 3.2.3). First, between
++// others, several of them, through ... and a pointer, in the arguments
++// of a call that is itself an argument, and as results.
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++
++struct Wide { int value; } __attribute__((aligned(32)));
++struct Wider { long a, b; } __attribute__((aligned(64)));
++struct Even { _Alignas(16) long a; long b, c; };
++typedef int aligned_int __attribute__((aligned(32)));
++#define NOINLINE __attribute__((noinline))
++static int at(const void *p, unsigned alignment) { return (uintptr_t)p % alignment == 0; }
++
++NOINLINE static int take(struct Wide w) { return w.value * 10 + at(&w, 32); }
++NOINLINE static struct Wide make(int v) { struct Wide w; w.value = v; return w; }
++NOINLINE static struct Wider pair(long a, long b) { struct Wider w; w.a = a; w.b = b; return w; }
++NOINLINE static long between(long first, struct Wider w, long last) { return first * 10000 + w.a * 1000 + w.b * 100 + last * 10 + at(&w, 64); }
++NOINLINE static long several(int a, int b, int c, int d, int e, int f, int g, struct Wide w, char h, struct Wider x, struct Even y, double z, struct Wide v) {
++    printf("%d %d %d %d %d %d %d | %d %d | %ld %ld | %ld %ld %ld | %g | %d\n", a, b, c, d, e, f, g, w.value, h, x.a, x.b, y.a, y.b, y.c, z, v.value);
++    return at(&w, 32) + at(&x, 64) + at(&y, 16) + at(&v, 32);
++}
++NOINLINE static long listed(int count, ...) {
++    va_list list;
++    long sum = 0;
++    va_start(list, count);
++    for (int i = 0; i < count; i++) {
++        sum = sum * 10 + va_arg(list, int);
++        sum = sum * 10 + va_arg(list, struct Wide).value;
++        struct Wider w = va_arg(list, struct Wider);
++        sum = (sum * 10 + w.a) * 10 + w.b;
++        sum = sum * 10 + (long)va_arg(list, double);
++    }
++    va_end(list);
++    return sum;
++}
++NOINLINE static int scalars(int a, int b, int c, int d, int e, int f, aligned_int g, int h) { return a + b + c + d + e + f + g * 10 + h * 100; }
++
++// Reached with the stack at every multiple of 16.
++NOINLINE static long deep(int n, struct Wider w) {
++    char pad[17];
++    pad[n] = (char)n;
++    if (n == 0) return w.a * 10 + w.b;
++    return deep(n - 1, pair(w.a + 1, w.b)) + at(&w, 64) + pad[n] - n;
++}
++
++int main(void) {
++    struct Wide w = { 42 };
++    printf("%d %d\n", take(w), take(make(7)));
++    struct Wider x = pair(3, 4);
++    printf("%ld %ld %ld\n", x.a, x.b, between(1, x, 9));
++    struct Even y = { 5, 6, 7 };
++    printf("%ld\n", several(1, 2, 3, 4, 5, 6, 7, w, 'a', x, y, 2.5, make(8)));
++    long (*through)(long, struct Wider, long) = between;
++    printf("%ld\n", through(2, pair(take(make(1)), (long)between(0, pair(0, 1), 2)), 3) + take(w));
++    printf("%ld\n", listed(2, 1, make(2), pair(3, 4), 5.0, 6, make(7), pair(8, 9), 1.0));
++    printf("%d\n", scalars(1, 2, 3, 4, 5, 6, 7, 8));
++    printf("%ld\n", deep(6, x));
++    return 0;
++}
+diff --git a/compiler/cc/tests/overalignedarguments.expected b/compiler/cc/tests/overalignedarguments.expected
+new file mode 100644
+index 000000000..8154e92cb
+--- /dev/null
++++ b/compiler/cc/tests/overalignedarguments.expected
+@@ -0,0 +1,9 @@
++421 71
++3 4 13491
++1 2 3 4 5 6 7 | 42 97 | 3 4 | 5 6 7 | 2.5 | 8
++4
++43552
++1234567891
++891
++100
++exit 0
+-- 
+2.43.0
+
+
+From 92ede56405dec1676b6bed92534e45c1e2c3da27 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:05:59 +0000
+Subject: [PATCH 5/5] mlx-cc: a small local aligned to 16 keeps its alignment
+ in the packed frame
+
+frame.compact placed each local by its size, 16 from 16 bytes on, else 8:
+`alignas(16) int i` whose address is taken was at 8 mod 16 when the
+function's places were packed. A frame_local instruction gives the
+place's alignment now when it is more than its size says.
+
+Test: compiler/cc/tests/cpp/alignedlocals.cpp.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/cc/epoch.mlx                        |  8 ++-
+ compiler/cc/ir.mlx                           | 24 ++++----
+ compiler/cc/tests/cpp/alignedlocals.cpp      | 63 ++++++++++++++++++++
+ compiler/cc/tests/cpp/alignedlocals.expected |  6 ++
+ compiler/selfhost/ir/frame.mlx               | 18 ++++--
+ compiler/selfhost/ir/lir.mlx                 |  7 ++-
+ 6 files changed, 107 insertions(+), 19 deletions(-)
+ create mode 100644 compiler/cc/tests/cpp/alignedlocals.cpp
+ create mode 100644 compiler/cc/tests/cpp/alignedlocals.expected
+
+diff --git a/compiler/cc/epoch.mlx b/compiler/cc/epoch.mlx
+index 18da7294c..333eaf5f1 100644
+--- a/compiler/cc/epoch.mlx
++++ b/compiler/cc/epoch.mlx
+@@ -776,4 +776,10 @@
+ //      value was read 16 bytes past where it was. va_arg aligns to the
+ //      type's alignment, not to 16 always.
+ //      compiler/cc/tests/overalignedarguments.c.
+-pub const CODEGEN_EPOCH: u64 = 144
++// 145: a local declared with an alignment of 16 keeps it when the frame
++//      is packed after optimization (frame.compact,
++//      lir.Opcode.frame_local's arg2): the pass knew a place by its size
++//      only and gave one of less than 16 bytes 8, so `alignas(16) int i`
++//      was at 8 mod 16 in a function whose places moved.
++//      compiler/cc/tests/cpp/alignedlocals.cpp.
++pub const CODEGEN_EPOCH: u64 = 145
+diff --git a/compiler/cc/ir.mlx b/compiler/cc/ir.mlx
+index 729689aa4..b1a369b4f 100644
+--- a/compiler/cc/ir.mlx
++++ b/compiler/cc/ir.mlx
+@@ -687,10 +687,11 @@ fn setLocalFlag(o: usize, flag: usize) -> void {
+ 
+ // The place of the frame (the back end's rbp offset) at the frame
+ // offset `offset` (genstmt.assignOffsets: negative below rbp), `size`
+-// bytes long (frame.compact packs the places left after optimization
+-// by it; NONE when unknown, and for the caller's area above rbp).
+-fn frameLocal(offset: i64, size: usize) -> usize {
+-    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 { lir.NONE } else { size }, lir.NONE)
++// bytes long at `alignment` (frame.compact packs the places left after
++// optimization by them; NONE when the size is unknown, and for the
++// caller's area above rbp).
++fn frameLocal(offset: i64, size: usize, alignment: i64) -> usize {
++    return emit(lir.Opcode.frame_local, tU64, @intCast(usize, @bitCast(u64, 0 - offset)), if offset > 0 { lir.NONE } else { size }, if alignment > 8 && size < 16 { @intCast(usize, alignment) } else { lir.NONE })
+ }
+ 
+ // The bytes a local's place in the frame takes (genstmt.assignOffsets,
+@@ -705,7 +706,7 @@ fn placeSize(o: usize) -> usize {
+ // local it is stored at points).
+ fn localAddress(o: usize) -> usize {
+     if hasLocalInfo(o) && localKind(o) != LOCAL_MEMORY { tokens.errorAt(ast.obj(o).*.token, base.join("internal error: the address of a local held as a value: ", base.join(base.nameOf(ast.obj(o).*.name), base.join(" kind ", base.join(base.decimal(@intCast(u64, localKind(o))), base.join(" flags ", base.join(base.decimal(@intCast(u64, localFlag(o))), base.join(" in ", base.nameOf(ast.obj(fnObj).*.name))))))))) }
+-    if hasLocalInfo(o) && localFlag(o) & INLINED_PLACE != 0 { return frameLocal(@bitCast(i64, @intCast(u64, localValue(o))), placeSize(o)) }
++    if hasLocalInfo(o) && localFlag(o) & INLINED_PLACE != 0 { return frameLocal(@bitCast(i64, @intCast(u64, localValue(o))), placeSize(o), ast.obj(o).*.alignment) }
+     const at = ast.obj(o).*.storedAt
+     if at != 0 {
+         // (The local holding the address may itself be a slot: a
+@@ -714,9 +715,9 @@ fn localAddress(o: usize) -> usize {
+             const slot = slotOf(at)
+             if slot.0 { return loadWidth(slot.1, tU64, lir.NONE, false) }
+         }
+-        return loadWidth(frameLocal(ast.obj(at).*.offset, 8), tU64, 8, false)
++        return loadWidth(frameLocal(ast.obj(at).*.offset, 8, 8), tU64, 8, false)
+     }
+-    return frameLocal(ast.obj(o).*.offset, placeSize(o))
++    return frameLocal(ast.obj(o).*.offset, placeSize(o), ast.obj(o).*.alignment)
+ }
+ 
+ // The local a VAR or a DEREF of an alias names: whether it is a slot,
+@@ -2883,11 +2884,12 @@ fn forwardAddressRound(program: *lir.Lir, count: usize) -> bool {
+     const mark = base.scratchMark()
+     // The candidates: per one, whether a slot (1) or a frame word (0),
+     // the slot or the word's byte from rbp, the place stored (offset,
+-    // bytes), whether it holds.
++    // bytes, alignment), whether it holds.
+     var kinds: [ADDRESS_CANDIDATES]usize = undefined
+     var keys: [ADDRESS_CANDIDATES]i64 = undefined
+     var offsets: [ADDRESS_CANDIDATES]usize = undefined
+     var sizes: [ADDRESS_CANDIDATES]usize = undefined
++    var alignments: [ADDRESS_CANDIDATES]usize = undefined
+     var holds: [ADDRESS_CANDIDATES]bool = undefined
+     var candidates: usize = 0
+     var i: usize = 0
+@@ -2917,6 +2919,7 @@ fn forwardAddressRound(program: *lir.Lir, count: usize) -> bool {
+                     keys[c] = key
+                     offsets[c] = value.arg0
+                     sizes[c] = value.arg1
++                    alignments[c] = value.arg2
+                     holds[c] = true
+                     candidates += 1
+                 } else if c < candidates && (offsets[c] != value.arg0 || sizes[c] != value.arg1) {
+@@ -3034,6 +3037,7 @@ fn forwardAddressRound(program: *lir.Lir, count: usize) -> bool {
+                         var place = lir.initInst(lir.Opcode.frame_local, tU64)
+                         place.arg0 = offsets[c]
+                         place.arg1 = sizes[c]
++                        place.arg2 = alignments[c]
+                         lir.setInst(program, i, place)
+                     } else {
+                         lir.setInst(program, i, lir.initInst(lir.Opcode.dead, lir.NONE))
+@@ -3946,10 +3950,10 @@ fn alignLocals() -> void {
+         const local = base.getWord(cell)
+         const alignment = ast.obj(local).*.alignment
+         // (The room: genstmt.assignOffsets.)
+-        const room = frameLocal(ast.obj(local).*.offset, @intCast(usize, types.size(ast.obj(local).*.ty) + alignment - 16))
++        const room = frameLocal(ast.obj(local).*.offset, @intCast(usize, types.size(ast.obj(local).*.ty) + alignment - 16), 16)
+         const up = emit(lir.Opcode.add, tU64, room, constant(tI64, alignment - 1), lir.NONE)
+         const aligned = emit(lir.Opcode.bit_and, tU64, up, constant(tI64, 0 - alignment), lir.NONE)
+-        storeWidth(frameLocal(ast.obj(base.getWord(cell + 8)).*.offset, 8), aligned, lir.NONE)
++        storeWidth(frameLocal(ast.obj(base.getWord(cell + 8)).*.offset, 8, 8), aligned, lir.NONE)
+         cell = base.getWord(cell + 16)
+     }
+ }
+diff --git a/compiler/cc/tests/cpp/alignedlocals.cpp b/compiler/cc/tests/cpp/alignedlocals.cpp
+new file mode 100644
+index 000000000..d20f1c4d9
+--- /dev/null
++++ b/compiler/cc/tests/cpp/alignedlocals.cpp
+@@ -0,0 +1,63 @@
++// An object declared with an alignment beyond its type's is aligned so
++// ([dcl.align]), a scalar of a few bytes too: the frame packed after
++// optimization (frame.compact) gave places of less than 16 bytes 8. In
++// a function, a function inlined into it, a loop's body, through an
++// address kept, of a class with such a member, and gnu's attribute.
++#include <cstdint>
++#include <cstdio>
++
++[[gnu::noinline]] static int aligned(const void *p, unsigned alignment) { return (uintptr_t)p % alignment == 0; }
++struct Flag { alignas(16) bool value; };
++struct Small { char c[3]; };
++
++[[gnu::noinline]] static void several(char c) {
++    char pad = c;
++    alignas(16) int i = 5;
++    alignas(32) long l = 6;
++    alignas(64) char ch = 7;
++    alignas(16) double d = 1.5;
++    alignas(8) char c8 = 1;
++    alignas(16) short s = 2;
++    alignas(16) Small three = { { 1, 2, 3 } };
++    Flag flag = { true };
++    int gnu __attribute__((aligned(16))) = 9;
++    printf("%d %d %d %d %d %d %d %d %d %d\n", aligned(&i, 16), aligned(&l, 32), aligned(&ch, 64), aligned(&d, 16), aligned(&c8, 8), aligned(&s, 16), aligned(&three, 16), aligned(&flag, 16), aligned(&gnu, 16), aligned(&pad, 1));
++    printf("%d %ld %d %g %d %d %d %d %d %d\n", i, l, ch, d, c8, s, three.c[2], flag.value, gnu, pad);
++}
++
++[[gnu::noinline]] static void few(char c) {
++    char pad = c;
++    alignas(16) int i = 5;
++    alignas(32) long l = 6;
++    alignas(16) double d = 1.5;
++    alignas(16) short s = 2;
++    alignas(16) Small three = { { 1, 2, 3 } };
++    printf("%d %d %d %d %d\n", aligned(&i, 16), aligned(&l, 32), aligned(&d, 16), aligned(&s, 16), aligned(&three, 16));
++    (void)pad;
++}
++
++static int inlined(int v) {
++    alignas(16) int kept = v;
++    int other = v + 1;
++    return aligned(&kept, 16) * 100 + aligned(&other, 4) * 10 + (kept + 1 == other);
++}
++
++[[gnu::noinline]] static int loops(int n) {
++    int count = 0;
++    char odd[3] = { 1, 2, 3 };
++    for (int k = 0; k < n; k++) {
++        alignas(16) int each = k;
++        const int *address = &each;
++        long between = k;
++        count += aligned(address, 16) + aligned(&between, 8) + (*address == k);
++    }
++    return count + aligned(odd, 1) + odd[1];
++}
++
++int main() {
++    several(3);
++    few(1);
++    printf("%d %d\n", inlined(1), inlined(2));
++    printf("%d\n", loops(4));
++    return 0;
++}
+diff --git a/compiler/cc/tests/cpp/alignedlocals.expected b/compiler/cc/tests/cpp/alignedlocals.expected
+new file mode 100644
+index 000000000..74f99163a
+--- /dev/null
++++ b/compiler/cc/tests/cpp/alignedlocals.expected
+@@ -0,0 +1,6 @@
++1 1 1 1 1 1 1 1 1 1
++5 6 7 1.5 1 2 3 1 9 3
++1 1 1 1 1
++111 111
++15
++exit 0
+diff --git a/compiler/selfhost/ir/frame.mlx b/compiler/selfhost/ir/frame.mlx
+index ea959beb6..d49605128 100644
+--- a/compiler/selfhost/ir/frame.mlx
++++ b/compiler/selfhost/ir/frame.mlx
+@@ -3,8 +3,8 @@
+ // depth below the frame pointer, arg1 the place's bytes) are fewer than
+ // the client laid out, as the regions region_loads folded and dropped
+ // are gone with their copies. The places still reached are renumbered
+-// from the top, each at its alignment (16 from 16 bytes on, else 8),
+-// and the client sizes the frame by what is left. Nothing moves when a
++// from the top, each at its alignment (arg2, or 16 from 16 bytes on,
++// else 8), and the client sizes the frame by what is left. Nothing moves when a
+ // place's size is unknown (arg1 NONE) or two places overlap (the
+ // layout is not one of distinct places), or when nothing is saved.
+ 
+@@ -45,10 +45,12 @@ pub fn compact(ir: *lir.Lir, allocator: allocator_module.Allocator, bytes: usize
+     // depth).
+     const depths_memory = allocator.alloc(places * @sizeOf(usize), @alignOf(usize))
+     const sizes_memory = allocator.alloc(places * @sizeOf(usize), @alignOf(usize))
++    const alignments_memory = allocator.alloc(places * @sizeOf(usize), @alignOf(usize))
+     const news_memory = allocator.alloc(places * @sizeOf(usize), @alignOf(usize))
+-    if depths_memory == null || sizes_memory == null || news_memory == null { return result }
++    if depths_memory == null || sizes_memory == null || alignments_memory == null || news_memory == null { return result }
+     const depths = unsafe { @ptrCast([*]usize, depths_memory.?) }
+     const sizes = unsafe { @ptrCast([*]usize, sizes_memory.?) }
++    const alignments = unsafe { @ptrCast([*]usize, alignments_memory.?) }
+     const news = unsafe { @ptrCast([*]usize, news_memory.?) }
+     var distinct: usize = 0
+     index = 0
+@@ -67,10 +69,13 @@ pub fn compact(ir: *lir.Lir, allocator: allocator_module.Allocator, bytes: usize
+             if found == distinct {
+                 depths[distinct] = inst.arg0
+                 sizes[distinct] = inst.arg1
++                alignments[distinct] = 8
+                 distinct += 1
+             } else if inst.arg1 > sizes[found] {
+                 sizes[found] = inst.arg1
+             }
++            if inst.arg1 >= 16 && alignments[found] < 16 { alignments[found] = 16 }
++            if inst.arg2 != lir.NONE && inst.arg2 > alignments[found] { alignments[found] = inst.arg2 }
+         }
+         index += 1
+     }
+@@ -79,14 +84,17 @@ pub fn compact(ir: *lir.Lir, allocator: allocator_module.Allocator, bytes: usize
+     while i < distinct {
+         const depth = depths[i]
+         const size = sizes[i]
++        const alignment = alignments[i]
+         var j = i
+         while j > 0 && depths[j - 1] > depth {
+             depths[j] = depths[j - 1]
+             sizes[j] = sizes[j - 1]
++            alignments[j] = alignments[j - 1]
+             j -= 1
+         }
+         depths[j] = depth
+         sizes[j] = size
++        alignments[j] = alignment
+         i += 1
+     }
+     // A place at depth d holds the bytes (d - size, d] below the frame
+@@ -101,8 +109,7 @@ pub fn compact(ir: *lir.Lir, allocator: allocator_module.Allocator, bytes: usize
+     if ok {
+         i = 0
+         while i < distinct {
+-            const alignment: usize = if sizes[i] >= 16 { 16 } else { 8 }
+-            depth = (depth + sizes[i] + alignment - 1) & ~(alignment - 1)
++            depth = (depth + sizes[i] + alignments[i] - 1) & ~(alignments[i] - 1)
+             news[i] = depth
+             i += 1
+         }
+@@ -131,6 +138,7 @@ pub fn compact(ir: *lir.Lir, allocator: allocator_module.Allocator, bytes: usize
+     }
+     allocator.free(depths_memory.?, places * @sizeOf(usize), @alignOf(usize))
+     allocator.free(sizes_memory.?, places * @sizeOf(usize), @alignOf(usize))
++    allocator.free(alignments_memory.?, places * @sizeOf(usize), @alignOf(usize))
+     allocator.free(news_memory.?, places * @sizeOf(usize), @alignOf(usize))
+     return result
+ }
+diff --git a/compiler/selfhost/ir/lir.mlx b/compiler/selfhost/ir/lir.mlx
+index d4a851535..4780c7e9f 100644
+--- a/compiler/selfhost/ir/lir.mlx
++++ b/compiler/selfhost/ir/lir.mlx
+@@ -115,9 +115,10 @@ pub const Opcode = enum(u8) {
+     // frame_local: the address of a place of the current frame, arg0 its
+     // offset as the backend's slots are given (the i64 bit pattern: the
+     // place is rbp - arg0; a negative one is the caller's arguments above
+-    // rbp), arg1 the place's bytes (NONE when unknown: frame.compact packs
+-    // the places by it). A load or a store through it reads or writes the
+-    // place itself.
++    // rbp), arg1 the place's bytes (NONE when unknown), arg2 its alignment
++    // when that is more than its size gives it (NONE: 16 from 16 bytes on,
++    // else 8; frame.compact packs the places by the two). A load or a
++    // store through it reads or writes the place itself.
+     frame_local,
+     // external: an instruction the backend leaves to its client, which
+     // runs the loop over the instructions itself and emits these (and
+-- 
+2.43.0
+

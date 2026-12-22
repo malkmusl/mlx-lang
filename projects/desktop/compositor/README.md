@@ -200,8 +200,8 @@ turns are not counted and the line's end begins at `dispatches`:
 - `asked by:` who raised the damage the period's frames took: `commits`
   (a client's commit), `animation` (the compositor's own: wobbling and
   opening windows, the dock's steps, the opening fade) and `counter` (the
-  frames-per-second counter in the title bars) count every frame they
-  took part in; `pointer` the frames the pointer alone asked for (a
+  frames-per-second counter in the title bars showing another number)
+  count every frame they took part in; `pointer` the frames the pointer alone asked for (a
   moved cursor, a dragged window); `other` the rest (keys, the helpers'
   messages, the settings).
 
@@ -243,7 +243,7 @@ picture is the same; the file is read again while the compositor runs
 | Setting | Off, the renderer ... | In the `perf:` line |
 | --- | --- | --- |
 | `card-kept-blurs = off` | makes every blur behind a surface anew out of each frame that draws it, and every damage near a blurred surface takes in all the blur reads | `blurs N made 0 kept` |
-| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
+| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons) in each frame that draws it; on, those come from what the card keeps, and the title's text is drawn over them | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
 | `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
 | `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
 | `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
@@ -267,7 +267,13 @@ switch, `canvas = cpu` in the same file).
 
 Each title bar shows the window's frames per second (the buffers it
 committed) and the desktop's (frames shown). Shown frames follow the
-monitor: at 60 Hz the desktop shows at most 60.
+monitor: at 60 Hz the desktop shows at most 60. The numbers are worked
+out once a second, and only a title that shows another number is drawn
+again: its text, not its bar, and no frame at all where nothing changed.
+Such a frame of the counter's own is not counted in the numbers (it is in
+the `perf:` line's count of frames, and under `counter`), so a desktop on
+which one program draws once a second says `1 fps` and makes one frame a
+second.
 
 ## Greeter mode
 
@@ -775,7 +781,8 @@ to clients: they type by their own US fallback); the mouse
 (/devices/mouse) gives the kernel's records of every pointing device,
 PS/2 and USB, as one stream (std.os.brix's `PointerRecord`: the buttons
 held, the movement, the wheel and the wheel sideways in 120ths of a
-notch), raised through the entries the Linux backend's evdev events
+notch), all that wait read in a turn of the loop, those from before the
+compositor opened it (a click during the boot) dropped, raised through the entries the Linux backend's evdev events
 take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
 (back) and BTN_EXTRA (forward), the movement as relative motion, the
 wheel as `wl_pointer.axis` of a wheel to the window under the pointer,

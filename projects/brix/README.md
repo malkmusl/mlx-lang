@@ -440,6 +440,40 @@ unmaps 200 TiB with threads and holds a single-threaded program's
 addresses to what they were, with 1, 4, 16 and 64 processors
 (tools/check_brix_places.sh).
 
+A word can say who holds what it guards, and a wait can be ended by
+one thread for another (step 18 of the same plan; kernel/thread.mlx:
+`lend`, `inherit`; native/threads.mlx). The threads that wait on a word
+are woken by priority, the highest first and the longest waiting among
+equals; every thread has the same priority until a program can set one,
+so today that is the order of the waits. memory_wait with the flag owner
+(2) reads the word's low 30 bits as the id of the thread that holds what
+the word guards (bit 31 is the waiters' to set, bit 30 the program's):
+while the wait lasts that thread is served by the caller's priority
+where its own is lower, and so is the thread it waits for in turn, 8
+threads on at most. When the holder ends, the threads that wait for it
+answer owner_gone (status 28). memory_wake with the flag hand over (2)
+releases such a word: the kernel writes the first waiter's id into it,
+with bit 31 while others still wait, before any thread runs again, and
+that thread's wait answers 0 whatever comes between the wake and its
+run; with no waiter the word is set to 0. The other waiters lend to the
+new holder from then on. No thread that comes by takes the lock in
+between. memory_requeue moves waiters in a wake's order, and a moved
+waiter keeps its wait's start and what it lends. With the flag wide (4)
+the word is a u64 compared whole. thread_alert (101) ends another
+thread's wait: the thread that will wait stores a ticket in a word and
+the alert names both; when the word still holds the ticket, a
+memory_wait with the flag alertable (16), or a wait, read or write that
+waits, ends interrupted, and a thread in no such wait keeps the alert
+for its next one, where the word is looked at again. An alert sent with
+an old ticket finds the word changed and does nothing. It is no event:
+no upcall runs. A thread's record says with flag 16 that threads wait
+for a word it holds (`sysinfo threads`: "threads wait for a word it
+holds"). mlxlibc's PTHREAD_PRIO_INHERIT mutexes are such words (its
+plain ones are as before), and its futex requeue is memory_requeue.
+threadtest's cases handover, owner, alert, requeue and wide run with 1,
+2 and 4 processors (tools/check_brix_threads.sh), and the table's order
+and lending on the host (tests/threads/thread_table.mlx).
+
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
 caller's process the set of processors it may run on (the scheduler
@@ -889,8 +923,11 @@ at its last release, and a mouse pulled out holds nothing.
   `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
   packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
   `mouse: no PS/2 controller`. The decoder keeps in step with the
-  packets: a first byte without its bit 3 is dropped, a packet begun
-  half a second ago is given up.
+  packets: a first byte without its bit 3 is dropped, a fourth byte that
+  looks like the next packet's first is taken for it (a byte was lost), a
+  packet begun half a second ago is given up. A packet of a mouse flicked
+  faster than nine bits count (its overflow bits set) says as far as a
+  packet goes and the buttons of the one before.
 - **USB** (kernel/usb.mlx; kernel/hidmouse.mlx reads the report
   descriptor). A mouse is read by what its report descriptor says, not
   by the boot protocol's three bytes: X and Y, the wheel (Generic
@@ -914,7 +951,7 @@ counts up)`, and one for the first turn sideways), so a boot.log from a
 machine says whether the wheel reached the kernel and with which sign.
 A wheel's finer steps are not asked for: the kernel sets no HID
 Resolution Multiplier, so a mouse reports whole notches (120 each).
-tests/570 to 573 hold the ring, the PS/2 decoder, the descriptor
+tests/570 to 573 and 725 hold the ring, the PS/2 decoder, the descriptor
 reader (against the descriptors of several mice, written out there, and
 thousands made up) and the PS/2 port's bring-up (against an i8042 with a
 keyboard and a mouse written out as a table, tests/support/
@@ -2534,7 +2571,36 @@ context's end says its sums in the log ("gpu: context 0 (process 41)'s
 submits: 812 seen done, they waited 240 ms before the card began them
 (1900 us the longest) and the card ran them 5300 ms (9100 us the
 longest)"), the way down the boot's ("gpu: all programs' submits at this
-boot: ..."). While the process that has the display (the compositor: the one
+boot: ...").
+
+What the card did over time is in the log as well, for a log that is
+read afterwards (boot.log): while the card works the timer's tick says a
+line every ten seconds, of the submits seen done since the line before
+(gpu_work.mlx, THE LOG'S PERIODS):
+
+    gpu: work, 10 s to 734 s: 813 submits seen done (the display's 560),
+    the ring at work 9120 ms; the display's waited 1310 ms (4100 us the
+    longest) and ran 7940 ms (31000 us the longest); the others' waited
+    820 ms (32000 us the longest) and ran 410 ms (3900 us the longest);
+    the order budget, 201 of the others' behind work in flight; engine
+    1340 MHz, memory 300 MHz; 52 C
+
+(one line in the log, the figures here made up). The first two numbers
+are the period's length and the uptime at its end, so the submits over
+the length are the submits a second, and the ring's time over it the
+load. A submit that waited long and ran short stood behind others' work;
+one that ran long is the program's own. The clocks are the ones the
+kernel keeps for the record, the temperature the watch's last reading;
+one that is not known is left out, and so are the waits and runs of a
+group that had no submit done. The order is the ring's (below): "the
+order one" after `gpuclock order one`, "no order" while the display's
+process has no context. No register is read for the line and it goes to
+the log alone, not to the serial line. A period in which no submit was
+seen done says nothing. The log keeps the first 256 KiB of a boot, so
+after 180 lines (half an hour of work) one a minute is said, and after 60
+of those one in ten minutes.
+
+While the process that has the display (the compositor: the one
 that mapped the display's pixels last) has a context on the card, the
 kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
 process's submits go to the ring at once; a submit of another process
@@ -4211,6 +4277,15 @@ desktop's frames a second while the compositor composes on the card)
 above a table of the processes that hold a context, the busiest first:
 each one's share of the card's time as a bar, the memory it holds of both
 kinds, its submits a second, and "lost" where a context of its was lost.
+Under the cards two lines say the last minute in figures, each with the
+lowest, the mean and the highest of its up to sixty seconds: the load and
+the submits a second ("Last 60 s, lowest / mean / highest: load 20 / 24 /
+28 %, submits 70 / 70 / 70 a second"), then how long the card ran a
+submit of the display's and how long one of the other programs' waited
+(each second's mean per submit; the mean between them that of all the
+minute's submits), and the longest run since the start (the kernel keeps
+that one for the boot, not for the minute, and the line says so). One
+photo of the tab taken after a scene has the whole scene in it.
 Under the submits' card stands what the card did with them ("running 41
 %, each waited 0.29 ms and ran 6.8 ms": the part of the time the card
 ran submits, and the mean wait and run of those done since the last

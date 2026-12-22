@@ -387,8 +387,10 @@ written down with this finding; before it the spec said how a Moved
 local is reinitialized and that an initialized local is "deinitialized
 exactly once", but nothing about assigning to an Initialized one):
 assigning to an Initialized local, owned parameter or field of one whose
-type has automatic deinitialization is MLX-E6007
-(OverwriteOfInitializedValue, added to spec/02-compiler's codes.xml).
+type has automatic deinitialization is MLX-E6010
+(OverwriteOfInitializedValue in spec/02-compiler's codes.xml; the rule
+was written down as MLX-E6007, which mlx4 gives a borrow that escapes,
+and MLX-E6009 is the thread plan's).
 
     var trace: u64 = 0
     fn note(d: u64) -> void { trace = trace * 10 + d }
@@ -415,7 +417,7 @@ tracking that reports use after move, MLX-E6001) do not look at an
 assignment's target state.
 
 Change: where an assignment to a local, parameter or field path is
-checked, refuse it with MLX-E6007 (a new `Code` entry) when the target
+checked, refuse it with MLX-E6010 when the target
 is Initialized and its type has a `deinit` (or contains a field that
 does). Places reached through a pointer stay unchecked.
 
