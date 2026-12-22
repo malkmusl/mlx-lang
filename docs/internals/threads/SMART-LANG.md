@@ -2451,7 +2451,13 @@ step 3).
 **L1: the raw boundary** (§4.7, §6.1).
 
 - `unsafe fn` and its type; E7004 for calls and coercions; lowering
-  marks the instructions of `unsafe` blocks.
+  marks the instructions of `unsafe` blocks. (As built at L1's head
+  start: no mark is stored. An instruction's flag word is full where it
+  matters (`cmpxchg`), and every instruction has its module and offset
+  already (`lir.sourceOf`), for which `unsafe_boundary.insideUnsafe`
+  answers from the module's `unsafe` ranges, kept for the whole compile.
+  The first reader, `thread_check`, asks there, and that step tests it;
+  until then nothing reads a mark.)
 - `@spawnThread`, `@arenaSwitch` and `@alignCast` need `unsafe`; the six
   spawn sites are migrated; W7004 on brixOS targets.
 - `@bitCast` from or to an address-bearing type, and the members of
