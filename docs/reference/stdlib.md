@@ -660,7 +660,9 @@ length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
 `137_bootstrap_arena_allocators_runtime.mlx`,
 `296_general_purpose_allocator_runtime.mlx`,
 `314_debug_allocator_runtime.mlx`, `315_tinypage_runtime.mlx`
-(`tests/run_debug_allocator.sh`)
+(`tests/run_debug_allocator.sh`),
+`775_page_allocator_alignment_runtime.mlx`,
+`780_allocator_lengths_runtime.mlx` (`tests/run_std_modules.sh`)
 
 `spec/04-stdlib/mem.xml` specifies an `Allocator` with `alloc`/`resize`/`free`
 operations, four allocator kinds (`PageAllocator`, `ArenaAllocator`,
@@ -694,13 +696,16 @@ pub const Allocator = struct {
 
 All four spec'd allocators are implemented: `page_allocator.mlx` (backed
 directly by `mmap`/`munmap` via `std.os.linux`, small blocks on tiny
-pages, below), `arena_allocator.mlx`
+pages, below; an alignment above a page is met by mapping more and giving
+the rest back), `arena_allocator.mlx`
 (bump-allocates out of one page-allocated block, with `reset`/`deinit`;
 as Zig's, its last block grows and shrinks in place, so a list growing at
 the arena's end is not copied and what it gives back is used again),
 `fixed_buffer_allocator.mlx` (bump-allocates over a caller-owned buffer,
 with `reset`), and `general_purpose_allocator.mlx`, the heap for blocks of
-any size freed in any order, for every thread of a process at once:
+any size freed in any order, for every thread of a process at once. Each
+refuses (null) a length that no address space holds, however it would
+wrap with the alignment:
 
 ```mlx
 var heap = std.general_purpose_allocator.init(std.page_allocator.init())
@@ -1171,7 +1176,10 @@ specialized over.
 **Implementation:** `std/src/containers/hash_map.mlx`,
 `std/src/containers/array_list.mlx`
 **Source tests:** `387_hash_map_runtime.mlx`, `388_array_list_runtime.mlx`,
-`389_hash_set_runtime.mlx`
+`389_hash_set_runtime.mlx`, `770_array_list_capacity_runtime.mlx`,
+`771_hash_map_capacity_runtime.mlx`,
+`777_zero_sized_elements_runtime.mlx`,
+`779_array_list_owned_slice_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The containers of the standard library, generic over their key, value and
 element types, in an allocator's memory, and freed by the language's drop
@@ -1231,17 +1239,21 @@ an `AutoHashMap(K, Nothing)` with `insert`, `contains`, `remove`,
 | `append(value)`, `appendSlice(values)`, `appendNTimes(value, n)`, `insert(index, value)` | false without memory |
 | `orderedRemove(index) -> T`, `swapRemove(index) -> T`, `pop() -> ?T` | |
 | `ensureTotalCapacity(n)`, `ensureUnusedCapacity(n)`, `resize(n)` | grown by half and a little more; `resize` leaves new elements undefined |
-| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> []T` | `toOwnedSlice`: the block at its size, the list's no more |
+| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> ?[]T` | `toOwnedSlice`: the block at its size, the list's no more (null, and the list as it was, without memory to cut it) |
 
-Out of memory is answered (false, null), not trapped. Tests 387 to 389
-put and take 100 000 entries each under `MLX_LEAK_CHECK` and show every
-block given back; they run once the compiler takes a struct type in a
-function body (`fn HashMap(...) -> type { return @noncopy(struct) { ... } }`).
+Out of memory is answered (false, null), not trapped, and at once for a
+count no memory holds (`appendNTimes(value, n)` with an `n` near 2^64,
+read from a file: false, the list as it was; tests 770 and 771).
+Elements, keys and values of a type of no size (`struct {}`) are counted
+and take no memory. Tests 387 to 389 put and take 100 000 entries each
+under `MLX_LEAK_CHECK` and show every block given back
+(`tests/run_std_modules.sh`).
 
 ## Hashing (`std.hash`)
 
 **Implementation:** `std/src/hash.mlx`
-**Source tests:** `386_hash_runtime.mlx` (`tests/run_std_modules.sh`),
+**Source tests:** `386_hash_runtime.mlx`,
+`772_hash_float_keys_runtime.mlx` (`tests/run_std_modules.sh`),
 `391_hash_aggregates_runtime.mlx`
 
 ```mlx
@@ -1260,8 +1272,8 @@ word, and `combine(seed, hash)` folds a hash into a running one, in
 order. `autoHash(T, value)` and `autoEql(T, a, b)` derive a hash and an
 equality from the type by reflection: integers (masked to their width and
 sign-extended, so a value hashes alike at every width), bools, enums,
-floats by their bits, pointers by address, optionals (null apart from
-any value), slices and arrays (plain elements as bytes in one wyhash
+floats by their bits (0.0 and -0.0 are two keys, a NaN is equal to
+itself), pointers by address, optionals (null apart from any value), slices and arrays (plain elements as bytes in one wyhash
 call, others element by element), structs and tuples field by field.
 `StringContext` is the context `std.StringHashMap` takes;
 `AutoContext(K)` is in `std/src/containers/hash_map.mlx` until the
@@ -1487,7 +1499,8 @@ can use it too.
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
-  about 2^50), `cbrt(x)` for any sign.
+  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range
+  (test 778).
 - `powr(x, y)` is `pow` with the whole exponents taken by squaring in
   pairs of doubles: the nearest double as a rule (`powr(2.0, 3.0)` is 8,
   `powr(10.0, -2.0)` is 0.01, which `exp(y ln x)` need not give; within
@@ -1768,15 +1781,18 @@ while conf.next(&lines, &entry) {
 ## Patterns (`std.glob`)
 
 **Implementation:** `std/src/glob.mlx`
-**Source tests:** `357_glob_runtime.mlx` (run by `tests/run_std_modules.sh`)
+**Source tests:** `357_glob_runtime.mlx`, `774_glob_stars_runtime.mlx`,
+`776_glob_quoted_sets_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The shell's patterns, as fnmatch has them: `*`, `?` and sets (`[a-z]`,
 `[!...]` or `[^...]`, a `]` first a member, a `[` without its `]` itself),
 over whole byte strings. `matches(pattern, text)` takes a backslash as
 making the next byte stand for itself; `matchesQuoted(pattern, literal,
-text)` takes the bytes a shell quoted instead (`literal[i] & 1`). flux's
-pathname expansion, `case` and `${...#...}`, and ls's `--ignore` and
-`--hide` use it.
+text)` takes the bytes a shell quoted instead (`literal[i] & 1`), in a set
+too: a quoted `!`, `^` or `-` is one of its members. flux's pathname
+expansion, `case` and `${...#...}`, and ls's `--ignore` and `--hide` use
+it. A pattern of many stars takes no longer than its length times the
+text's.
 
 ## Starting programs (`std.spawn`)
 

@@ -416,6 +416,32 @@
 #                                       the last place
 #   tests/759_kernel_msi_control_runtime.mlx  brixOS switching a device's
 #                                       MSI on: one message
+#   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
+#   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
+#   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
+#   tests/770_array_list_capacity_runtime.mlx  std.ArrayList: counts no
+#                                       memory holds refused
+#   tests/771_hash_map_capacity_runtime.mlx  std.HashMap: counts no memory
+#                                       holds refused
+#   tests/772_hash_float_keys_runtime.mlx  std.hash: floats as keys, hashed
+#                                       and compared by their bits
+#   tests/773_unicode_reserve_memory_runtime.mlx  std.unicode: a buffer
+#                                       that gets no memory to grow freed
+#                                       once
+#   tests/774_glob_stars_runtime.mlx    std.glob: many stars answered in time,
+#                                       against a matcher that tries all
+#   tests/776_glob_quoted_sets_runtime.mlx  std.glob: quoted "!", "^" and "-"
+#                                       of a set are its members
+#   tests/775_page_allocator_alignment_runtime.mlx  std.page_allocator:
+#                                       alignments above a page
+#   tests/777_zero_sized_elements_runtime.mlx  std.ArrayList, std.HashMap and
+#                                       std.AutoHashSet of struct {}
+#   tests/778_math_cbrt_range_runtime.mlx  std.math.cbrt from the smallest
+#                                       double to the largest
+#   tests/779_array_list_owned_slice_runtime.mlx  std.ArrayList.toOwnedSlice
+#                                       without memory to cut the block
+#   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
+#                                       2^64 refused
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -452,6 +478,7 @@ run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
+run 778_math_cbrt_range_runtime "cbrt within an ulp of the correctly rounded root from the smallest double to the largest, whole numbers from their cubes exactly, over every exponent"
 run 351_random_runtime "getrandom, xoshiro256**, splitmix64 and xorshift64*"
 run 352_terminal_tty_runtime "a pty's size, raw mode and process groups"
 run 353_fs_whole_files_runtime "files read and written whole, mkdir -p and the program's path"
@@ -460,8 +487,11 @@ run 411_xdg_open_runtime "a file opened with the desktop's application for it: i
 run 355_passwd_runtime "accounts and groups by name and number, malformed lines passed over"
 run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
+run 774_glob_stars_runtime "patterns of 200 stars, of sets between stars and of 4000 brackets that nearly match, answered in a moment; every pattern of up to five signs against every short text as a matcher that tries every place for every star says"
+run 776_glob_quoted_sets_runtime "a quoted ! or ^ of a set does not negate it, a quoted - makes no range, as bash has it; every pattern of up to four signs with every choice of quoted bytes as the same pattern with backslashes"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
 run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
+run 773_unicode_reserve_memory_runtime "std.unicode.reserve, produce, transform and toUpper with the first, second, ... allocation failing: every block freed once, with its length, the buffer as it was"
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
@@ -504,7 +534,17 @@ run 383_mime_xml_text_runtime "media types by a file's extension and first bytes
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
+run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
+run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
+run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, a block taken out and given back; 100000 appends and pops with every block given back"
+run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"
+run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
+run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
+run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size: counted, taken out and given back, no block asked for them; a map from it to values"
+run 779_array_list_owned_slice_runtime "a block taken out of a list is of the size of its slice: without memory to cut it null, the list as it was; every free with the length the block was given with"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
+run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
+run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"
