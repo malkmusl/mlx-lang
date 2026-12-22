@@ -228,7 +228,8 @@ and a double read from the same bytes stay two values,
 blocks only fallen into joined to the block before them, the most used
 locals and parameters of a function in rbx, r12, r13, r14 and r15,
 `int`, `unsigned` and byte locals among them, each register kept
-extended to the word)
+extended to the word, a parameter in its register from the function's
+first instruction on, `tests/parameterentry.c`)
 and its x86-64 back end (a block's intermediate values in rsi, rdi, r8,
 r9 and r10 until a call or the block's end, an operand read last
 operated on in its own register, loads and leas straight into theirs,
