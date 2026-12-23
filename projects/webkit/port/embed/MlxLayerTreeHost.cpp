@@ -44,6 +44,7 @@
 #include "TextureMapperLayer.h"
 #include "ThreadedScrollingCoordinator.h"
 #include "ThreadedScrollingTree.h"
+#include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -765,6 +766,7 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
     , m_mode(mode)
     , m_rootLayer(CoordinatedPlatformLayer::create())
     , m_paintingEngine(SkiaPaintingEngine::create(nullptr))
+    , m_darkPage(std::make_unique<MlxDarkPage>())
     , m_alive(std::make_shared<std::atomic<bool>>(true))
 {
     // (Damage propagated: each frame composes only what changed.)
@@ -906,12 +908,14 @@ void MlxLayerTreeHost::detachLayer(CoordinatedPlatformLayer& layer)
     }
     m_layersToRemove.add(layer);
     m_didChangeLayers = true;
+    m_darkPage->forget(layer.id());
 }
 
 Ref<CoordinatedImageBackingStore> MlxLayerTreeHost::imageBackingStore(Ref<NativeImage>&& image)
 {
     auto identifier = image->uniqueID();
     return m_imageBackingStores.ensure(identifier, [&] {
+        MlxDarkCompositedImages following(m_forcedDark);
         return CoordinatedImageBackingStore::create(WTF::move(image));
     }).iterator->value;
 }
@@ -1077,12 +1081,23 @@ void MlxLayerTreeHost::setForcedDark(bool dark)
 {
     if (m_forcedDark.exchange(dark) == dark)
         return;
+    {
+        Locker locker { m_layersLock };
+        m_darkPage->clear(m_layers);
+    }
     // (Every layer's contents painted again, in the new colours.)
     if (RefPtr page = m_page.get()) {
+        MlxDarkPage::dressScrollbars(*page, dark);
         page->forceRepaintAllFrames();
         page->scheduleRenderingUpdate({ });
     }
     wantWholeFrame();
+}
+
+void MlxLayerTreeHost::setGround(uint32_t ground)
+{
+    if (m_ground.exchange(ground) != ground)
+        wantWholeFrame();
 }
 
 // The next frame painted whole, whatever one is painted now, and no frame
@@ -1117,12 +1132,29 @@ void MlxLayerTreeHost::updateRendering()
     if (!m_updateWanted)
         m_updateWanted = MonotonicTime::now();
     mainThreadScrollingTree();
+    if (m_forcedDark.load())
+        MlxDarkPage::dressScrollbars(*page, true);
     page->updateRendering();
     if (m_overlayCompositingLayer) {
         FloatRect visible { { }, FloatSize(m_size) };
         m_overlayCompositingLayer->flushCompositingState(visible);
     }
+    if (m_forcedDark.load()) {
+        // (Scrollbars that this update made: dark with the next.)
+        if (MlxDarkPage::dressScrollbars(*page, true))
+            page->scheduleRenderingUpdate({ });
+        m_darkPage->willRecord(*page);
+    }
     page->finalizeRenderingUpdate({ FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions });
+    if (m_forcedDark.load()) {
+        bool again;
+        {
+            Locker locker { m_layersLock };
+            again = m_darkPage->didFlush(*page, m_layers);
+        }
+        if (again)
+            page->scheduleRenderingUpdate({ });
+    }
     if (m_pendingResize) {
         Locker locker { m_rootLayer->lock() };
         m_rootLayer->setSize(FloatSize(m_size));
@@ -1270,23 +1302,15 @@ void MlxLayerTreeHost::flushCompositingState(const OptionSet<CompositionReason>&
     }
     for (auto& layer : withTiles)
         layer->processPendingBackingStoreTileUpdates();
-    if (m_onGPU)
-        darkenSolidColors();
 }
 
-// CoordinatedPlatformLayer's contents colour (m_contentsColor, which WebKit
-// keeps to itself and hands only to the layer's targets), read through a
-// pointer to the member taken where C++ lets a private member be named:
-// an explicit instantiation's arguments.
+// What WebKit's compositing layers keep to themselves, read through a
+// pointer to the member taken where C++ lets a private member be named: an
+// explicit instantiation's arguments.
 template<typename Tag, typename Tag::Type member>
 struct MlxPrivateMember {
     friend typename Tag::Type mlxPrivateMember(Tag) { return member; }
 };
-struct MlxContentsColor {
-    using Type = Color CoordinatedPlatformLayer::*;
-    friend Type mlxPrivateMember(MlxContentsColor);
-};
-template struct MlxPrivateMember<MlxContentsColor, &CoordinatedPlatformLayer::m_contentsColor>;
 
 // A mask layer's image on the CPU. SkiaCompositingLayer::maskImage()
 // paints the mask into a Ganesh surface of the shared display's
@@ -1345,34 +1369,6 @@ static void mlxPrepareRasterMasks(SkiaCompositingLayer& layer)
         mlxPrepareRasterMasks(child.get());
 }
 
-// Forced dark on the GPU: a layer's solid colour (RenderLayerBacking's
-// directly composited background), which the CPU's compositor draws through
-// MlxDarkModeCanvas, is given to its TextureMapperLayer darkened (after
-// each flush, which gives it the page's colour when that changes). Its
-// tiles and images were darkened when they were recorded.
-void MlxLayerTreeHost::darkenSolidColors()
-{
-    bool dark = m_forcedDark.load();
-    auto darken = [dark](CoordinatedPlatformLayer& layer) {
-        Color color;
-        {
-            Locker locker { layer.lock() };
-            color = layer.*mlxPrivateMember(MlxContentsColor { });
-        }
-        if (!color.isValid())
-            return;
-        if (dark) {
-            auto [r, g, b, a] = color.toColorTypeLossy<SRGBA<float>>().resolved();
-            auto darkened = mlxForcedDarkColor(SkColor4f { r, g, b, a });
-            color = Color(SRGBA<float> { darkened.fR, darkened.fG, darkened.fB, darkened.fA });
-        }
-        layer.ensureTarget().setSolidColor(color);
-    };
-    darken(m_rootLayer);
-    for (auto& layer : m_committedLayers)
-        darken(layer);
-}
-
 // A frame on the GPU (ThreadedCompositor::paintToTextureMapper): the
 // animations applied, the damage collected, and only what it covers
 // cleared (the page's white) and composed when the framebuffer holds the
@@ -1409,7 +1405,7 @@ bool MlxLayerTreeHost::paintFrameOnGPU(const IntSize& size, std::optional<Damage
     if (changed)
         textureMapper.beginClip(TransformationMatrix(), *changed);
     if (!cleared.isEmpty()) {
-        auto background = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite) : SkColors::kWhite;
+        auto background = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite) : SkColor4f::FromColor(m_ground.load());
         glScissor(cleared.x(), cleared.y(), cleared.width(), cleared.height());
         glClearColor(background.fR, background.fG, background.fB, 1);
         glClearStencil(0);
@@ -1648,17 +1644,12 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
     std::optional<Damage> prior;
     if (targetValid)
         prior = Damage(IntSize(canvas.getBaseLayerSize().width(), canvas.getBaseLayerSize().height()));
-    if (m_forcedDark.load()) {
-        // Forced dark: the layers' contents were painted dark as they were
-        // recorded (SkiaPaintingEngineMlx.cpp); what the compositor fills
-        // itself, the canvas and a layer's solid colour (RenderLayerBacking's
-        // directly composited background), goes through the same filter
-        // here. Tiles and images are drawn as images: as they are.
-        MlxDarkModeCanvas dark(canvas);
-        return root.paint(dark, frameDamage, prior, SK_ColorWHITE);
-    }
+    // (Forced dark: the layers' contents were painted dark as they were
+    // recorded (SkiaPaintingEngineMlx.cpp), and a layer of one colour got it
+    // dark (MlxDarkPage::didFlush): what is left is the canvas under them.)
+    SkColor ground = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : m_ground.load();
     canvas.save();
-    bool running = root.paint(canvas, frameDamage, prior, SK_ColorWHITE);
+    bool running = root.paint(canvas, frameDamage, prior, ground);
     canvas.restore();
     return running;
 }
@@ -2034,10 +2025,10 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
         if (y < copyHeight) {
             memcpy(row, m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width(), static_cast<size_t>(copyWidth) * 4);
             for (int x = copyWidth; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         } else {
             for (int x = 0; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         }
     }
     if (m_frameDamageFull || m_frame.size != IntSize(width, height))
@@ -2054,7 +2045,7 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
 // The frame taken directly (m_presentsDirectly): on the compositor's
 // thread, between its frames, the last frame copied by the GPU into PIXELS
 // (the window's buffer, imported into ANGLE's device), what is past the
-// frame white; read back there if the copy fails.
+// frame its ground; read back there if the copy fails.
 bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage)
 {
     bool taken = false;
@@ -2085,7 +2076,7 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         for (int y = 0; y < height; ++y) {
             uint32_t* row = pixels + static_cast<size_t>(y) * stride;
             for (int x = y < copyHeight ? copyWidth : 0; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         }
         if (m_frameDamageFull || m_frame.size != IntSize(width, height))
             damage = { IntRect(0, 0, width, height) };
