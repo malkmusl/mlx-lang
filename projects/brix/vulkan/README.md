@@ -639,12 +639,15 @@ trusted:
   here first.
 - Whether s_endpgm waits for outstanding stores by itself: not said; the
   compiler always waits explicitly.
-- Stage (c), which `gpucheck graphics` asks: a target of every colour
-  format drawn to and read back by the ring's DMA after the colour block's
-  flush; the depth block on its micro tiles without HTILE; a texture read
-  back after it was drawn to; the pixels on an edge two triangles share
-  (PA_SC_EDGERULE's bits are not in the sources: the model has the
-  top-left rule); a linear filter's fraction (8 bits in the model).
+- Stage (c). `gpucheck graphics` asks for a target drawn to and read back
+  by the ring's DMA after the colour block's flush, the pixels on an edge
+  two triangles share (PA_SC_EDGERULE's bits are not in the sources: the
+  model has the top-left rule), a fan, a texture nearest and linear (the
+  filter's fraction is 8 bits in the model), depth and stencil on micro
+  tiles without HTILE. All of it into R8G8B8A8: the other targets
+  (B8G8R8A8's channel order, R8, R8G8 and their alpha) and a texture that
+  was drawn to before are asked only by the browser's own trial, for what
+  it uses.
 
 ## Next
 
