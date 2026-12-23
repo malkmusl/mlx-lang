@@ -304,6 +304,8 @@ REFUSED = [
     (r".", r"-?\d+ does not fit `\w+`, which takes (-128 to 255|-32768 to 65535|-2147483648 to 4294967295) here"),
     # No instruction to the processor: GNU as warns.
     (r"v\w*gather", r"takes a register of its own for the result"),
+    # No instruction to the processor, and GNU as says nothing.
+    (r"mov cs, ", r"does not write `cs`"),
     # GNU as takes 64 bits and says nothing.
     (r"push|pop", r"does not say how wide"),
 ]

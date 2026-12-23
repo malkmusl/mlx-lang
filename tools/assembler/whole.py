@@ -58,7 +58,8 @@ def ours(driver, text, names):
     lines = run.stdout.split("\n")
     if run.returncode != 0:
         return None, lines
-    return lines[0], sorted(tuple(line.split()[1:]) for line in lines if line.startswith("fixup"))
+    code, *rest = lines[0].split(" ")
+    return code, sorted(tuple(rest[at:at + 3]) for at in range(0, len(rest), 3))
 
 
 def gnu(text, directory):
