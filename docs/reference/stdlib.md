@@ -540,7 +540,8 @@ const raster = @import("std.pixels")
 // Of as many bytes as have come: known, more (are needed) or refused.
 var header: raster.Header = undefined
 if jpeg.header(&header, data, length, allocator) == raster.Look.known {
-    // header.width, header.height, header.orientation, header.animated
+    // header.width, header.height, header.orientation, header.animated,
+    // header.opaque (the format has nothing see-through)
 }
 
 // The whole file, at half the size, as premultiplied words.
@@ -548,6 +549,7 @@ var target: raster.Target = undefined
 target.width = header.width
 target.height = header.height
 target.shift = 1
+target.partial = false
 target.stride = raster.reduced(header.width, 1) * 4
 target.pixels = pixels
 const status = jpeg.decodeWords(&target, data, length, allocator)
@@ -557,7 +559,9 @@ const status = jpeg.decodeWords(&target, data, length, allocator)
 makes the smaller picture itself, WebP averages luma and chroma before
 they become colours, PNG and lossless WebP average the pixels. `rows`
 tells how many rows of the target are there: all of them, or fewer for a
-file that is damaged or cut short. `webp.Animation` gives an animation's
+file that is damaged or cut short. With `partial` the file is still
+coming: the rows are those its bytes hold (of a progressive JPEG all of
+them as soon as the first scan is there). `webp.Animation` gives an animation's
 frames as words one at a time, each decoded when `frameWords` asks for it.
 `tests/841_image_words_runtime.mlx` checks all of it.
 
