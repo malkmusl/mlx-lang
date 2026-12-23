@@ -209,7 +209,7 @@ naming the engine and the window system (PORT.md, "The user agent").
 
 ```
 ./mlx build webkit-mlx-voyager       mlx-out/webkit/mlx/bin/voyager (and libvoyager.so)
-voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [FILE|URL]
+voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--compositing=card|gpu|cpu] [FILE|URL]
 ```
 
 With no file or address Voyager opens its start page, `voyager://about`
