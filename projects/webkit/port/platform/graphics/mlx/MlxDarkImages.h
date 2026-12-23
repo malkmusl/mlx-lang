@@ -23,6 +23,7 @@
 
 #include "MlxDarkGround.h"
 
+#include <atomic>
 #include <memory>
 #include <skia/core/SkColor.h>
 #include <skia/core/SkColorFilter.h>
@@ -121,19 +122,21 @@ void mlxSetDarkCanvas(const SkCanvas*);
 uint64_t mlxDarkVectorImageKnown(uint64_t key);
 uint64_t mlxDarkRememberVectorImage(uint64_t key, const MlxDarkPixels&);
 
-// While one of these lives, with DARK, the images handed to the compositor
-// as they are (an <img> with a layer of its own) are the changed ones: for
-// the call that makes such a layer's CoordinatedImageBackingStore. What it
-// made stays: when the page turns dark or light, make it anew.
+// An <img> with a layer of its own never passes a recording: the
+// compositor shows it as it is. While one of these lives (in the call that
+// makes such a layer's CoordinatedImageBackingStore), the buffers made show
+// the changed image whenever DARK is true, asked each time they are
+// composited. DARK lives as long as the one who composites them.
 class MlxDarkCompositedImages {
 public:
-    explicit MlxDarkCompositedImages(bool dark);
+    explicit MlxDarkCompositedImages(const std::atomic<bool>& dark);
     ~MlxDarkCompositedImages();
+    static const std::atomic<bool>* current();
     // The changed one, null: IMAGE itself.
-    static sk_sp<SkImage> changed(const sk_sp<SkImage>&);
+    static sk_sp<SkImage> changed(const sk_sp<SkImage>& image);
 
 private:
-    bool m_before;
+    const std::atomic<bool>* m_before;
 };
 
 // A site's icon in the browser's own bars: PIXELS (premultiplied ARGB

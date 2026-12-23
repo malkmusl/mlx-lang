@@ -630,20 +630,23 @@ static thread_local const SkCanvas* darkCanvas;
 const SkCanvas* mlxDarkCanvas() { return darkCanvas; }
 void mlxSetDarkCanvas(const SkCanvas* canvas) { darkCanvas = canvas; }
 
-static thread_local bool compositedDark;
+static thread_local const std::atomic<bool>* compositedDark;
 
-MlxDarkCompositedImages::MlxDarkCompositedImages(bool dark)
+MlxDarkCompositedImages::MlxDarkCompositedImages(const std::atomic<bool>& dark)
     : m_before(compositedDark)
 {
-    compositedDark = dark;
+    compositedDark = &dark;
 }
 
 MlxDarkCompositedImages::~MlxDarkCompositedImages() { compositedDark = m_before; }
 
+const std::atomic<bool>* MlxDarkCompositedImages::current() { return compositedDark; }
+
 sk_sp<SkImage> MlxDarkCompositedImages::changed(const sk_sp<SkImage>& image)
 {
-    if (!compositedDark || !image)
+    if (!image)
         return nullptr;
+    // (Its ground is not known here: the page's.)
     MlxDarkImagePlace place;
     place.ground = mlxDarkColor(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
     return mlxDarkImage(*image, SkRect::Make(image->bounds()), place).image;
