@@ -963,7 +963,7 @@ port takes:
   (check_voyager.sh passes so on lavapipe), `=read` reads back on any;
   `MLX_TRACE_COMPOSITOR` says which, why, and each take's time. Forced dark: tiles and
   images were darkened when recorded; a layer's solid colour is given to
-  its TextureMapperLayer darkened after each flush (`darkenSolidColors`:
+  its TextureMapperLayer darkened after each flush (`MlxDarkPage::solid`:
   CoordinatedPlatformLayer keeps the colour private, read through a
   pointer to the member taken in an explicit instantiation), the
   background cleared darkened. WebGL canvases are textures in the same
@@ -1250,8 +1250,7 @@ scanners stay black on white. The changed picture is made for painting
 only: an image drawn into a canvas, a canvas read back, computed styles
 and media queries are the author's (projects/webkit/tests/dark/spy.html
 looks for traces). Layers with a ground in another layer, and what the
-compositor fills itself, go by the same rules (`MlxDarkPage`,
-`MlxDarkFillCanvas`).
+compositor fills itself, go by the same rules (`MlxDarkPage`).
 
 A user style sheet, which is Dark Reader's way, was the other choice: it
 rewrites a page's rules in the page, so scripts see it, it is done again
@@ -1277,7 +1276,9 @@ again. Both hold at once, without a reload, and are kept in
 voyager.conf.
 
 **Checks.** projects/webkit/tests/dark/colors.sh holds the colour rules
-without WebCore. tools/check_webkit_mlx_dark.sh paints the small pages of
+without WebCore, extremes.sh what a page made to be dear may cost (many
+things on each other, no numbers, pictures without end, two threads).
+tools/check_webkit_mlx_dark.sh paints the small pages of
 projects/webkit/tests/dark as they are and darkened and measures the
 pictures (tools/dark_measure.py) against what each page demands on its
 elements (`data-dark`): contrast, order of cards and ground, pictures
