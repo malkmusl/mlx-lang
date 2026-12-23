@@ -295,6 +295,12 @@ public:
         m_edgeBottom = !layer.isEmpty() && where.rect.fBottom < layer.fBottom - 1;
         m_state.clip = layer.isEmpty() ? m_bounds : layer.makeOffset(-where.rect.fLeft, -where.rect.fTop);
         m_state.clip.join(m_bounds);
+        if (where.laid != MlxDarkRecording::Laid::Over) {
+            Group group;
+            group.laid = where.laid == MlxDarkRecording::Laid::Kept ? Laid::Kept : Laid::Darkening;
+            m_groups.push_back(group);
+            m_state.group = 0;
+        }
     }
 
     MlxDarkOutcome run();
@@ -408,6 +414,7 @@ private:
     void resolveShadow(Draw&, const MlxDarkPlace&);
     void resolvePicture(Draw&, const MlxDarkPlace&);
     void resolveDrawing(Draw&, const MlxDarkPlace&);
+    void settle(Draw&, const MlxDarkImageVerdict&, const MlxDarkPlace&);
     void resolveInDrawing(Draw&);
     void resolveFade(Draw&, const MlxDarkPlace&, MlxDarkRole);
     const MlxDarkGround::Area* remembered(const Draw&, SkColor author) const;
@@ -437,8 +444,17 @@ private:
     }
     bool isMasked(int group) const { return group != none && m_groups[group].masked; }
     void setColor(int record, const SkColor4f&);
+    // A colour as it is seen through the layer's filter, and back.
+    SkColor4f lens(const SkColor4f& color) const
+    {
+        if (m_where.seen != MlxDarkRecording::Seen::Inverted)
+            return color;
+        return { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA };
+    }
     void setPaint(int record, const std::function<void(SkPaint&)>&);
     void remember();
+    // The recording's rectangle, in the layer's CSS pixels.
+    SkRect region() const { return SkRect::MakeLTRB(m_where.rect.fLeft * m_css, m_where.rect.fTop * m_css, m_where.rect.fRight * m_css, m_where.rect.fBottom * m_css); }
 
     SkRecord& m_record;
     const MlxDarkRecording& m_where;
@@ -465,6 +481,7 @@ private:
     std::vector<int> m_heads;
     std::vector<MlxDarkGround::Foreign> m_foreign;
     unsigned m_changed { 0 };
+    MlxDarkOutcome m_outcome;
 };
 
 // --- The first walk: what is there -------------------------------------------
@@ -592,6 +609,7 @@ void Pass::operator()(SkRecords::DrawAnnotation* op)
         if (data.kind == MlxDarkNote::VectorImage) {
             if (auto* draw = add(Kind::Drawing, rect, SkColors::kTransparent, SkBlendMode::kSrcOver)) {
                 m_notes.back().draw = static_cast<int>(draw - m_draws.data());
+                draw->note = note;
                 finish(*draw, true);
             }
         }
@@ -609,7 +627,7 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
     Draw draw;
     draw.record = m_index;
     draw.kind = kind;
-    draw.color = color;
+    draw.color = lens(color);
     SkRect visible = device;
     if (!visible.intersect(m_state.clip))
         return nullptr;
@@ -661,6 +679,9 @@ void Pass::finish(Draw& draw, bool ground, const SkPath* path)
                 ++below.lighter;
         }
     }
+    // (A drawing's shapes are nobody's ground: the drawing is.)
+    if (draw.kind != Kind::Drawing && draw.note != none && m_notes[draw.note].kind == MlxDarkNote::VectorImage)
+        return;
     if (ground && draw.area.width() >= 2 && draw.area.height() >= 2)
         setGround(draw.area, static_cast<int>(&draw - m_draws.data()), path);
 }
@@ -684,7 +705,7 @@ bool Pass::special(const SkPaint& paint, const SkRect& local)
             Draw shadow;
             shadow.record = m_index;
             shadow.kind = Kind::Shadow;
-            shadow.color = paint.getColor4f();
+            shadow.color = lens(paint.getColor4f());
             shadow.area = m_state.clip;
             shadow.group = m_state.group;
             shadow.note = m_note;
@@ -739,7 +760,9 @@ void Pass::addFade(Draw& draw, const SkGradientBaseShader& shader, const SkMatri
     if (!SkMatrix::Concat(m_state.matrix, local).invert(&fade.inverse))
         fade.shape = Fade::Shape::Other;
     auto colors = shader.colors();
-    fade.author.assign(colors.begin(), colors.end());
+    fade.author.reserve(colors.size());
+    for (auto& color : colors)
+        fade.author.push_back(lens(color));
     fade.positions.reserve(colors.size());
     for (size_t i = 0; i < colors.size(); ++i)
         fade.positions.push_back(shader.getPos(i));
@@ -751,7 +774,7 @@ void Pass::addFade(Draw& draw, const SkGradientBaseShader& shader, const SkMatri
         if (color.fA < 0.998f)
             draw.translucent = true;
     }
-    draw.color = mean;
+    draw.color = lens(mean);
     m_fades.push_back(std::move(fade));
 }
 
@@ -1080,6 +1103,8 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
     }
     SkPoint point { (x + m_where.rect.fLeft) * m_css, (y + m_where.rect.fTop) * m_css };
     if (m_where.beneath && m_where.beneath(point, place)) {
+        place.author = lens(place.author);
+        place.shown = lens(place.shown);
         auto author = place.author.toSkColor();
         auto shown = place.shown.toSkColor();
         bool known = false;
@@ -1090,8 +1115,8 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
         return place;
     }
     // The page's paper.
-    place.author = SkColors::kWhite;
-    place.shown = m_palette.color(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
+    place.author = lens(SkColors::kWhite);
+    place.shown = lens(m_palette.color(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite));
     place.picture = false;
     return place;
 }
@@ -1121,7 +1146,7 @@ void Pass::setColor(int index, const SkColor4f& color)
     ++m_changed;
     setPaint(index, [&](SkPaint& paint) {
         paint.setShader(nullptr);
-        paint.setColor4f(color);
+        paint.setColor4f(lens(color));
     });
 }
 
@@ -1194,6 +1219,10 @@ void Pass::resolveFade(Draw& draw, const MlxDarkPlace& place, MlxDarkRole role)
     if (!changed)
         return;
     ++m_changed;
+    std::vector<SkColor4f> stops;
+    stops.reserve(fade.shown.size());
+    for (auto& color : fade.shown)
+        stops.push_back(lens(color));
     setPaint(draw.record, [&](SkPaint& paint) {
         auto* shader = paint.getShader();
         SkMatrix local;
@@ -1203,7 +1232,7 @@ void Pass::resolveFade(Draw& draw, const MlxDarkPlace& place, MlxDarkRole role)
         SkShaderBase::GradientInfo info;
         info.fColorCount = 0;
         auto type = old->asGradient(&info, nullptr);
-        SkGradient colors { { { fade.shown.data(), fade.shown.size() }, { fade.positions.data(), fade.positions.size() }, old->getTileMode(), old->colorSpace() }, old->interpolation() };
+        SkGradient colors { { { stops.data(), stops.size() }, { fade.positions.data(), fade.positions.size() }, old->getTileMode(), old->colorSpace() }, old->interpolation() };
         const SkMatrix* matrix = wrapped ? &local : nullptr;
         sk_sp<SkShader> made;
         switch (type) {
@@ -1384,7 +1413,7 @@ void Pass::resolveShadow(Draw& draw, const MlxDarkPlace& place)
 {
     draw.author = place.author;
     draw.shown = place.shown;
-    if (isKept(draw) || sameColor(place.author, place.shown))
+    if (isKept(draw) || sameColor(place.author, place.shown) || m_where.seen != MlxDarkRecording::Seen::AsItIs)
         return;
     const SkImageFilter* filter = nullptr;
     setPaint(draw.record, [&](SkPaint& paint) { filter = paint.getImageFilter(); });
@@ -1423,18 +1452,8 @@ void Pass::resolveShadow(Draw& draw, const MlxDarkPlace& place)
     });
 }
 
-// What the note says of the picture.
-template<typename Place> static void tell(Place& place, MlxDarkNote kind, uint64_t id)
-{
-    if constexpr (requires { place.kind = kind; place.id = id; }) {
-        place.kind = kind;
-        place.id = id;
-    }
-}
-
 void Pass::resolvePicture(Draw& draw, const MlxDarkPlace& place)
 {
-    float outside = groupAlpha(draw.group);
     draw.author = place.author;
     draw.shown = place.shown;
     draw.picture = true;
@@ -1448,8 +1467,10 @@ void Pass::resolvePicture(Draw& draw, const MlxDarkPlace& place)
     at.ground = place.shown;
     at.shown = SkSize::Make(draw.width / m_css, draw.height / m_css);
     at.tiled = draw.kind == Kind::Pattern;
-    if (draw.note != none)
-        tell(at, m_notes[draw.note].kind, m_notes[draw.note].id);
+    if (draw.note != none) {
+        at.kind = m_notes[draw.note].kind;
+        at.id = m_notes[draw.note].id;
+    }
     auto* darkening = darkeningGroup(draw.group);
     at.multiplied = darkening && !sameColor(place.author, place.shown);
     MlxDarkImageVerdict verdict;
@@ -1520,31 +1541,50 @@ void Pass::resolvePicture(Draw& draw, const MlxDarkPlace& place)
         }
         draw.picture = false;
     }
+    settle(draw, verdict, place);
+}
+
+// What a picture leaves as a ground.
+void Pass::settle(Draw& draw, const MlxDarkImageVerdict& verdict, const MlxDarkPlace& place)
+{
     auto author = verdict.authorColor;
     auto shown = verdict.color;
-    float alpha = draw.color.fA * outside;
+    float alpha = draw.kind == Kind::Drawing ? 1 : draw.color.fA * groupAlpha(draw.group);
     if (verdict.kind != MlxDarkImageVerdict::Kind::Flat) {
         author.fA *= alpha;
         shown.fA *= alpha;
     }
     draw.author = mlxDarkOver(author, place.author);
     draw.shown = mlxDarkOver(shown, place.shown);
+    draw.picture = place.picture;
     if (verdict.kind == MlxDarkImageVerdict::Kind::Leave || verdict.kind == MlxDarkImageVerdict::Kind::Calm) {
         // Mostly there: a photo, and what lies on it stays.
-        if (author.fA >= 0.5f)
+        if (author.fA >= 0.5f) {
             draw.author = draw.shown;
-        else
-            draw.picture = false;
+            draw.picture = true;
+        }
     }
 }
 
+// A vector image as a whole; its shapes then follow its verdict.
 void Pass::resolveDrawing(Draw& draw, const MlxDarkPlace& place)
 {
     draw.author = place.author;
     draw.shown = place.shown;
     draw.picture = place.picture;
-    auto& note = m_notes[&draw - m_draws.data() >= 0 ? draw.note : none];
-    (void)note;
+    if (!m_where.pictures || isKept(draw))
+        return;
+    MlxDarkImagePlace at;
+    at.authorGround = place.author;
+    at.ground = place.shown;
+    at.shown = SkSize::Make(draw.width / m_css, draw.height / m_css);
+    at.multiplied = darkeningGroup(draw.group) && !sameColor(place.author, place.shown);
+    auto& note = m_notes[draw.note];
+    at.kind = note.kind;
+    at.id = note.id;
+    note.verdict = m_where.pictures->vector ? m_where.pictures->vector(note.id, at) : nullptr;
+    if (note.verdict)
+        settle(draw, *note.verdict, place);
 }
 
 // A shape of a vector image.
@@ -1590,8 +1630,12 @@ void Pass::resolve(int index)
             group->turned = !sameColor(place.author, place.shown);
             if (*group->turned && !isKept(draw)) {
                 auto mode = group->pictures ? SkBlendMode::kSrcOver : group->mode == SkBlendMode::kDarken ? SkBlendMode::kLighten : SkBlendMode::kScreen;
-                ++m_changed;
-                setPaint(group->record, [&](SkPaint& paint) { paint.setBlendMode(mode); });
+                if (group->record == none)
+                    m_outcome.groundTurned = true;
+                else {
+                    ++m_changed;
+                    setPaint(group->record, [&](SkPaint& paint) { paint.setBlendMode(mode); });
+                }
             }
         }
     }
@@ -1649,21 +1693,37 @@ void Pass::remember()
         auto place = placeOf(draw);
         areas.push_back({ toLayer(draw.area), draw.author.toSkColor(), draw.shown.toSkColor(), place.author.toSkColor(), place.shown.toSkColor(), draw.picture, draw.kept });
     }
-    auto region = toLayer(m_bounds);
-    m_where.ground->replace(region, std::move(areas));
-    m_where.ground->setForeign(region, std::move(m_foreign));
+    m_where.ground->replace(region(), std::move(areas));
+    m_where.ground->setForeign(region(), std::move(m_foreign));
 }
 
 MlxDarkOutcome Pass::run()
 {
     for (m_index = 0; m_index < m_record.count(); ++m_index)
         m_record.mutate(m_index, *this);
+    auto& outcome = m_outcome;
+    for (auto& draw : m_draws)
+        outcome.pictures |= draw.kind == Kind::Picture || draw.kind == Kind::Pattern || draw.kind == Kind::Drawing;
+    outcome.draws = static_cast<unsigned>(m_draws.size());
+    if (m_where.seen != MlxDarkRecording::Seen::AsItIs && (m_where.seen != MlxDarkRecording::Seen::Inverted || outcome.pictures)) {
+        // As recorded: only what it lies on is of interest, under its middle.
+        if (!m_draws.empty()) {
+            Draw all;
+            all.kind = Kind::Picture;
+            all.area = m_bounds;
+            all.middle = { m_bounds.centerX(), m_bounds.centerY() };
+            auto place = placeOf(all);
+            outcome.groundTurned = !sameColor(place.author, place.shown);
+            outcome.invert = outcome.groundTurned && m_where.seen != MlxDarkRecording::Seen::White;
+        }
+        if (m_where.ground)
+            m_where.ground->setForeign(region(), std::move(m_foreign));
+        return outcome;
+    }
     findChoices();
     for (size_t i = 0; i < m_draws.size(); ++i)
         resolve(static_cast<int>(i));
     remember();
-    MlxDarkOutcome outcome;
-    outcome.draws = static_cast<unsigned>(m_draws.size());
     outcome.changed = m_changed;
     // The share of the recording that was light and is dark, by its cells.
     unsigned turned = 0;

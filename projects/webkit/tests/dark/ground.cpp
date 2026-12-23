@@ -34,7 +34,7 @@ using namespace WebCore;
 
 // (MlxDarkImages.cpp's: the pass links without it.)
 namespace WebCore {
-SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const { return color; }
+SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const { return kind == Kind::Leave ? color : SkColor4f { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA }; }
 sk_sp<SkColorFilter> MlxDarkImageVerdict::filter() const { return nullptr; }
 }
 
@@ -538,6 +538,141 @@ static void layersApart()
     expect(page.ground.foreign().size() == 2, "the places are remembered", page.ground.foreign().size(), 2);
 }
 
+// What a whole layer is laid by, and seen through: a filter or a blend mode
+// that the compositor does, on a ground that turned.
+static bool turnedBeneath(SkPoint, MlxDarkPlace& place)
+{
+    place.author = SkColor4f::FromColor(white);
+    place.shown = SkColor4f::FromColor(0xFF1E2028);
+    return true;
+}
+static SkColor inverted(SkColor color) { return color ^ 0x00FFFFFF; }
+
+static void wholeLayers()
+{
+    auto words = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 300, 60), 0xFF000000);
+        text(canvas, 20, 40, 16, white);
+    };
+    {
+        // filter: invert(1) on white words on black: black on white is
+        // seen, so light on dark is wanted, through the filter.
+        Page page(800, 60);
+        page.where.beneath = turnedBeneath;
+        page.where.seen = MlxDarkRecording::Seen::Inverted;
+        auto outcome = page.paint(words);
+        auto paper = inverted(page.at(280, 10)), letters = inverted(ink(page, 20, 40, 16));
+        expect(tone(paper).l < 0.4f, "an inverted layer's paper is dark as seen", tone(paper).l, 0.4);
+        expect(contrast(paper, letters) >= 7, "an inverted layer's words can be read", contrast(paper, letters), 7);
+        expect(!outcome.invert, "its filter stays");
+    }
+    {
+        // With a photo in it, it is the caller who inverts.
+        Page page(800, 60);
+        page.where.beneath = turnedBeneath;
+        page.where.seen = MlxDarkRecording::Seen::Inverted;
+        auto outcome = page.paint([](SkCanvas& canvas, const SkRect&) { canvas.drawImage(picture(0xFF806040), 20, 10); });
+        expect(page.at(40, 30) == 0xFF806040, "an inverted photo stays as recorded");
+        expect(outcome.invert && outcome.pictures, "and is inverted once more by the caller");
+    }
+    for (bool turns : { true, false }) {
+        // filter: brightness(0): a black shape of a logo.
+        Page page(800, 60);
+        if (turns)
+            page.where.beneath = turnedBeneath;
+        else {
+            page.where.beneath = [](SkPoint, MlxDarkPlace& place) {
+                place.author = place.shown = SkColor4f::FromColor(0xFF9AB0C0);
+                return true;
+            };
+        }
+        page.where.seen = MlxDarkRecording::Seen::Black;
+        auto outcome = page.paint([](SkCanvas& canvas, const SkRect&) { rounded(canvas, box(20, 10, 60, 30), 0xFF3070D0); });
+        expect(page.at(40, 30) == 0xFF3070D0, "what a filter makes black stays as recorded");
+        expect(outcome.invert == turns, "and is inverted where its ground turned");
+    }
+    {
+        // mix-blend-mode: multiply: the picture stays, the caller lays it
+        // over; difference: nothing changes.
+        Page page(800, 60);
+        page.where.beneath = turnedBeneath;
+        page.where.laid = MlxDarkRecording::Laid::Darkening;
+        auto outcome = page.paint([](SkCanvas& canvas, const SkRect&) { text(canvas, 20, 40, 16, black); });
+        expect(outcome.groundTurned && !outcome.pictures, "a multiplied layer's ground turned, and there is no picture in it");
+        expect(tone(ink(page, 20, 40, 16)).l > 0.7f, "its words are light", tone(ink(page, 20, 40, 16)).l, 0.7);
+        Page other(800, 60);
+        other.where.beneath = turnedBeneath;
+        other.where.laid = MlxDarkRecording::Laid::Kept;
+        other.paint([](SkCanvas& canvas, const SkRect&) { text(canvas, 20, 40, 16, white); });
+        expect(ink(other, 20, 40, 16) == white, "a difference layer keeps its white");
+    }
+}
+
+// color-scheme: only light on a part of the page.
+static void keptParts()
+{
+    auto painter = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        text(canvas, 20, 40, 16, black);
+        fill(canvas, piece, box(100, 100, 400, 200), 0xFFFFF8E0);
+        text(canvas, 120, 140, 16, 0xFF402000);
+        canvas.drawImage(picture(0xFFFFFFFF), 200, 200);
+    };
+    Page page(800, 600), author(800, 600);
+    page.where.kept = { box(100, 100, 400, 200) };
+    author.paintAsItIs(painter);
+    page.paint(painter);
+    expect(tone(page.at(50, 80)).l < 0.4f, "the page round a part kept light is dark");
+    bool all = true;
+    for (int y = 100; y < 300; ++y)
+        all &= !memcmp(page.pixels.getAddr32(100, y), author.pixels.getAddr32(100, y), 400 * 4);
+    expect(all, "a part that wants only light is as the author made it, to the bit");
+}
+
+// The notes round a picture made of shapes.
+static const MlxDarkImageVerdict* logo(uint64_t id, const MlxDarkImagePlace& place)
+{
+    static MlxDarkImageVerdict verdict;
+    if (id != 7)
+        return nullptr;
+    verdict.kind = mlxDarkTone(place.authorGround).distance(mlxDarkTone(place.ground)) < 0.2f ? MlxDarkImageVerdict::Kind::Leave : MlxDarkImageVerdict::Kind::Lift;
+    return &verdict;
+}
+
+static void drawings()
+{
+    static const MlxDarkPictures some { photo, pattern, logo };
+    auto shape = [](SkCanvas& canvas, uint64_t id) {
+        mlxDarkNoteBegin(canvas, box(20, 20, 60, 60), MlxDarkNote::VectorImage, id);
+        SkPaint paint;
+        paint.setColor(0xFF203040);
+        canvas.drawRect(box(20, 20, 60, 60), paint);
+        paint.setColor(0xFFF8F8F8);
+        canvas.drawRect(box(30, 30, 20, 20), paint);
+        mlxDarkNoteEnd(canvas);
+        text(canvas, 100, 60, 16, black);
+    };
+    for (SkColor ground : { white, SkColor(0xFF203050) }) {
+        Page page(300, 100);
+        page.where.pictures = &some;
+        page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 300, 100), ground);
+            shape(canvas, 7);
+        });
+        bool turned = ground == white;
+        // (The stub's changed(): the opposite colour.)
+        expect((page.at(25, 25) == 0xFF203040) == !turned, "a logo of shapes follows its verdict on a ground that turned, only there");
+        expect((page.at(35, 35) == 0xFFF8F8F8) == !turned, "all of its shapes do");
+    }
+    Page page(300, 100);
+    page.where.pictures = &some;
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 300, 100), white);
+        shape(canvas, 8);
+    });
+    expect(contrast(ink(page, 100, 60, 16), page.at(250, 50)) >= 7, "the words after a drawing are the page's again");
+}
+
 static void times()
 {
     printf("  draws  record us  pass us  play us  pass/play\n");
@@ -597,6 +732,9 @@ int main(int count, char** arguments)
     shadows();
     pieces();
     layersApart();
+    wholeLayers();
+    keptParts();
+    drawings();
     printf("%d checks, %d failed\n", checked, failures);
     return failures ? 1 : 0;
 }

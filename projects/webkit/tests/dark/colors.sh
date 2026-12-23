@@ -48,7 +48,7 @@ flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 -O2 "-I$source
 compile() { # SOURCE: its object, made anew when the source or a header of the rules is newer
     local object
     object=$work/$(basename "$1").o
-    if [ ! -e "$object" ] || [ "$1" -nt "$object" ] || [ "$port/MlxDarkColors.h" -nt "$object" ] || { [ -e "$port/MlxDarkGround.h" ] && [ "$port/MlxDarkGround.h" -nt "$object" ]; }; then
+    if [ ! -e "$object" ] || [ "$1" -nt "$object" ] || [ "$port/MlxDarkColors.h" -nt "$object" ] || { [ -e "$port/MlxDarkGround.h" ] && [ "$port/MlxDarkGround.h" -nt "$object" ]; } || [ "$port/MlxDarkImages.h" -nt "$object" ]; then
         "$out/bin/mlx-cc" "${flags[@]}" -c "$1" -o "$object"
     fi
 }

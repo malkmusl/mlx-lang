@@ -122,6 +122,18 @@ struct MlxDarkRecording {
     // Parts of the layer (CSS pixels) that the author wants as they are
     // (color-scheme: only light).
     std::vector<SkRect> kept;
+    // How the whole layer lies on those beneath (mix-blend-mode on a layer
+    // that is composited): over them; or by a mode that reads right with the
+    // author's colours; or by one that only darkens (multiply, darken):
+    // where the ground turned, the caller lays the layer on it by the
+    // outcome's `lighten` or `over`.
+    enum class Laid : uint8_t { Over, Kept, Darkening } laid { Laid::Over };
+    // What a filter on the whole layer makes of lightness (filter: invert,
+    // brightness(0)): the layer's colours are chosen as they are seen
+    // through it. One that leaves a black or a white shape of everything,
+    // and an inverted picture, stay as recorded: where the outcome says
+    // that the ground turned, the caller inverts what the filter shows.
+    enum class Seen : uint8_t { AsItIs, Inverted, Black, White } seen { Seen::AsItIs };
     const MlxDarkPictures* pictures { nullptr };
 };
 
@@ -131,6 +143,11 @@ struct MlxDarkOutcome {
     // Of the recording's rectangle: the part whose ground was light and is
     // dark now (0 to 1).
     float turned { 0 };
+    // For the whole layer (`laid`, `seen`): what it lies on turned dark; it
+    // holds pictures; and what the filter shows is to be inverted.
+    bool groundTurned { false };
+    bool pictures { false };
+    bool invert { false };
 };
 
 // Gives every draw of RECORD its colour.
