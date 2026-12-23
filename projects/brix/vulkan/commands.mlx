@@ -37,6 +37,14 @@
 //   after an owed flush gets the flush before it and RAW_WAIT; a fill's
 //   last packet has CP_SYNC, a copy's none (radv_cp_dma_buffer_copy,
 //   radv_cp_dma_clear_buffer).
+// - vkCmdExecuteCommands: a SECONDARY command buffer's words, copied into
+//   the primary's stream after the primary's owed flush and copies. Its
+//   chunks are in the program's own memory, which the card never reads;
+//   what they point at (its uploads) is the card's like any other's. It
+//   writes every state it draws with itself, and the primary writes its
+//   own again afterwards (radv_CmdExecuteCommands invalidates the same
+//   way). RADV links a secondary by INDIRECT_BUFFER; the kernel here
+//   refuses that packet to a program.
 // - vkEndCommandBuffer: the owed flush, and when a copy has not been
 //   waited for the zero-byte DMA_DATA with CP_SYNC ("the kernel doesn't
 //   wait for it": radv_cp_dma_wait_for_idle), then the padding.
@@ -62,6 +70,9 @@ const gpucard = @import("std.gpucard")
 const device = @import("./device.mlx")
 const memory = @import("./memory.mlx")
 const pipeline = @import("./pipeline.mlx")
+const image = @import("./image.mlx")
+const formats = @import("./formats.mlx")
+const refuse = @import("./refuse.mlx")
 const packets = @import("./packets.mlx")
 const gp = @import("./graphics_packets.mlx")
 
@@ -79,7 +90,9 @@ const CHUNK_WORDS: usize = CHUNK_BYTES / 4
 pub const MOST_UPLOADS: usize = 32
 pub const UPLOAD_BYTES: usize = 65536
 const UPLOAD_ALIGNMENT: usize = 16
-const MOST_PUSH_BYTES: usize = 256
+// (A set's block: pipeline.mlx's SET_ALIGNMENT.)
+const SET_ALIGNMENT: usize = 64
+pub const MOST_PUSH_BYTES: usize = pipeline.MOST_PUSH_BYTES
 
 pub const Recording = struct {
     pub const INITIAL: u32 = 0
@@ -117,19 +130,30 @@ pub const DrawState = struct {
     // INDEX_TYPE as the stream has it (0xFFFFFFFF: not since the last
     // draw without indices).
     streamIndexType: u32
+    // IA_MULTI_VGT_PARAM as the stream has it (0: not yet).
+    grouping: u32
     viewport: vk.Viewport
     scissor: vk.Rect2D
     blendConstants: [4]u32
     // What the stream must get again before the next draw (render.mlx's
     // Dirty).
     dirty: u32
-    // Rendering: inside it, its area, its colour targets' views, the
+    // The depth bias (constant, clamp, slope), the line's width, and for
+    // the front and the back the stencil's compare mask, write mask and
+    // reference.
+    depthBias: [3]f32
+    lineWidth: f32
+    stencilCompare: [2]u32
+    stencilWrite: [2]u32
+    stencilReference: [2]u32
+    // Rendering: inside it, its area, its colour targets (bit t: there is
+    // one), the aspects of its depth and stencil attachment, the
     // render pass whose end dependency its end applies (0: dynamic
-    // rendering).
+    // rendering, and in a secondary).
     rendering: bool
     area: vk.Rect2D
-    targetCount: u32
-    views: [8]usize
+    targets: u32
+    aspects: u32
     pass: usize
 }
 
@@ -166,8 +190,10 @@ pub const CommandBufferObject = struct {
     copying: bool
     // Out of the card's memory while recording: vkEndCommandBuffer says so.
     failed: bool
-    // A command buffer of the graphics family, and its draws' state.
+    // A command buffer of the graphics family, and its draws' state; a
+    // secondary (its chunks are the program's memory).
     graphics: bool
+    secondary: bool
     draw: DrawState
 }
 
@@ -193,7 +219,7 @@ pub fn createCommandPool(handle: vk.Device, info: *const vk.CommandPoolCreateInf
 fn dropBuffer(owner: *DeviceObject, cb: *CommandBufferObject) -> void {
     var k: usize = 0
     while k < cb.*.chunkCount {
-        device.dropBlock(owner, &cb.*.chunks[k])
+        if cb.*.secondary { device.release(null, cb.*.chunks[k].bytes, CHUNK_BYTES) } else { device.dropBlock(owner, &cb.*.chunks[k]) }
         k += 1
     }
     k = 0
@@ -215,6 +241,16 @@ pub fn destroyCommandPool(handle: vk.Device, pool: vk.CommandPool, callbacks: ?*
         dropBuffer(owner, cb)
     }
     device.release(callbacks, pool, @sizeOf(CommandPoolObject))
+}
+
+// Every command buffer of the pool as new (its memory stays the pool's).
+pub fn resetCommandPool(handle: vk.Device, pool: vk.CommandPool, flags: vk.CommandPoolResetFlags) -> vk.Result {
+    var at = poolOf(pool).*.first
+    while at != 0 {
+        _ = resetCommandBuffer(at, 0)
+        at = bufferOf(at).*.next
+    }
+    return vk.Result.success
 }
 
 pub fn allocateCommandBuffers(handle: vk.Device, info: *const vk.CommandBufferAllocateInfo, into: ?[*]vk.CommandBuffer) -> vk.Result {
@@ -241,6 +277,7 @@ pub fn allocateCommandBuffers(handle: vk.Device, info: *const vk.CommandBufferAl
         pool.*.first = address
         made.*.state = Recording.INITIAL
         made.*.graphics = pool.*.family == GRAPHICS_FAMILY
+        made.*.secondary = info.*.level == vk.CommandBufferLevel.secondary
         into.?[k] = address
         k += 1
     }
@@ -293,10 +330,17 @@ fn restart(cb: *CommandBufferObject) -> void {
     cb.*.draw.indexBytes = 0
     cb.*.draw.indexType = 0
     cb.*.draw.streamIndexType = 0xFFFFFFFF
+    cb.*.draw.grouping = 0
     cb.*.draw.dirty = 0xFFFFFFFF
     cb.*.draw.rendering = false
-    cb.*.draw.targetCount = 0
+    cb.*.draw.targets = 0
+    cb.*.draw.aspects = 0
     cb.*.draw.pass = 0
+    cb.*.draw.lineWidth = 1.0
+    cb.*.draw.depthBias = [3]f32{ 0.0, 0.0, 0.0 }
+    cb.*.draw.stencilCompare = [2]u32{ 0, 0 }
+    cb.*.draw.stencilWrite = [2]u32{ 0, 0 }
+    cb.*.draw.stencilReference = [2]u32{ 0, 0 }
     k = 0
     while k < 4 {
         cb.*.draw.sets[k] = 0
@@ -322,7 +366,48 @@ pub fn beginCommandBuffer(buffer: vk.CommandBuffer, info: *const vk.CommandBuffe
     const cb = bufferOf(buffer)
     restart(cb)
     cb.*.state = Recording.RECORDING
+    if cb.*.secondary && (info.*.flags & vk.COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0 && info.*.pInheritanceInfo != null { inherit(cb, info.*.pInheritanceInfo.?) }
     return vk.Result.success
+}
+
+const Chained = struct {
+    sType: vk.StructureType
+    pNext: ?*const anyopaque
+}
+
+// A secondary that goes on inside its primary's rendering: the targets
+// that has, from the render pass or the formats of dynamic rendering.
+fn inherit(cb: *CommandBufferObject, info: *const vk.CommandBufferInheritanceInfo) -> void {
+    const d = &cb.*.draw
+    d.*.rendering = true
+    if info.*.renderPass != 0 {
+        const p = image.passOf(info.*.renderPass)
+        d.*.targets = image.targetsOfPass(p)
+        d.*.aspects = image.aspectsOfPass(p)
+        return
+    }
+    var next = info.*.pNext
+    while next != null {
+        const chained: *const Chained = unsafe { @ptrCast(*const Chained, next.?) }
+        if chained.*.sType == vk.StructureType.commandBufferInheritanceRenderingInfo {
+            const rendering: *const vk.CommandBufferInheritanceRenderingInfo = unsafe { @ptrCast(*const vk.CommandBufferInheritanceRenderingInfo, next.?) }
+            var k: usize = 0
+            while k < @intCast(usize, rendering.*.colorAttachmentCount) && k < 8 {
+                if rendering.*.pColorAttachmentFormats.?[k] != vk.Format.undefined_ { d.*.targets |= @intCast(u32, 1) << @intCast(u5, k) }
+                k += 1
+            }
+            if rendering.*.depthAttachmentFormat != vk.Format.undefined_ { d.*.aspects |= vk.IMAGE_ASPECT_DEPTH_BIT }
+            if rendering.*.stencilAttachmentFormat != vk.Format.undefined_ { d.*.aspects |= vk.IMAGE_ASPECT_STENCIL_BIT }
+        }
+        next = chained.*.pNext
+    }
+}
+
+// A command of this buffer refused: the line says why, and vkEndCommand
+// Buffer gives the error.
+pub fn refuseCommand(cb: *CommandBufferObject, what: []const u8, why: []const u8) -> void {
+    refuse.say(what, why)
+    cb.*.failed = true
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +416,14 @@ pub fn beginCommandBuffer(buffer: vk.CommandBuffer, info: *const vk.CommandBuffe
 // The chunk `index`, made when it is not there yet.
 fn chunk(cb: *CommandBufferObject, index: usize) -> bool {
     if index < cb.*.chunkCount { return true }
+    if cb.*.secondary && index < MOST_CHUNKS {
+        const own = device.allocate(null, CHUNK_BYTES, vk.SystemAllocationScope.object)
+        if own == 0 { return false }
+        cb.*.chunks[index].memory = 0
+        cb.*.chunks[index].bytes = own
+        cb.*.chunkCount = index + 1
+        return true
+    }
     if index >= MOST_CHUNKS || !device.ownBlock(ownerOf(cb), CHUNK_BYTES, gpucard.Access.READ | gpucard.Access.EXECUTE, false, &cb.*.chunks[index]) { return false }
     cb.*.chunkCount = index + 1
     return true
@@ -342,8 +435,13 @@ pub fn put(cb: *CommandBufferObject, word: u32) -> void {
     cb.*.at += 1
 }
 
-// The chunk padded to 8 words (at least 8).
+// The chunk padded to 8 words (at least 8); a secondary's words are
+// copied, and stay as they are.
 fn pad(cb: *CommandBufferObject) -> void {
+    if cb.*.secondary {
+        cb.*.lengths[cb.*.current] = cb.*.at
+        return
+    }
     if cb.*.at == 0 { put(cb, packets.NOP_PAD) }
     while cb.*.at % packets.PAD_WORDS != 0 { put(cb, packets.NOP_PAD) }
     cb.*.lengths[cb.*.current] = cb.*.at
@@ -371,8 +469,14 @@ pub fn reserve(cb: *CommandBufferObject, words: usize) -> bool {
 
 // `bytes` bytes of an upload piece: their processor's address, and their
 // card address in `address`; 0 when there is no room.
-pub fn upload(cb: *CommandBufferObject, bytes: usize, address: *u64) -> usize {
-    var at = (cb.*.uploadAt + UPLOAD_ALIGNMENT - 1) / UPLOAD_ALIGNMENT * UPLOAD_ALIGNMENT
+pub fn upload(cb: *CommandBufferObject, bytes: usize, address: *u64) -> usize { return uploadAt(cb, bytes, UPLOAD_ALIGNMENT, address) }
+
+pub fn uploadAt(cb: *CommandBufferObject, bytes: usize, alignment: usize, address: *u64) -> usize {
+    var at = (cb.*.uploadAt + alignment - 1) / alignment * alignment
+    if bytes > UPLOAD_BYTES {
+        cb.*.failed = true
+        return 0
+    }
     if cb.*.uploadCurrent < cb.*.uploadCount && at + bytes > UPLOAD_BYTES {
         cb.*.uploadCurrent += 1
         at = 0
@@ -537,7 +641,7 @@ pub fn endCommandBuffer(buffer: vk.CommandBuffer) -> vk.Result {
     const cb = bufferOf(buffer)
     emitFlush(cb)
     waitForCopies(cb)
-    if !cb.*.failed && reserve(cb, 0) { pad(cb) }
+    if !cb.*.failed && (cb.*.secondary || reserve(cb, 0)) { pad(cb) }
     cb.*.state = Recording.EXECUTABLE
     if cb.*.failed { return vk.Result.errorOutOfDeviceMemory }
     return vk.Result.success
@@ -569,14 +673,54 @@ pub fn cmdBindPipeline(buffer: vk.CommandBuffer, point: vk.PipelineBindPoint, gi
     cb.*.pipeline = given
 }
 
-pub fn cmdBindDescriptorSets(buffer: vk.CommandBuffer, point: vk.PipelineBindPoint, layout: vk.PipelineLayout, first: u32, count: u32, sets: ?[*]const vk.DescriptorSet, dynamicCount: u32, offsets: ?[*]const u32) -> void {
+// The set's block with its dynamic buffers' descriptors moved by
+// `offsets`, in the command buffer's own memory: its card address (0: no
+// room).
+fn movedSet(cb: *CommandBufferObject, set: *const pipeline.SetObject, layout: *const pipeline.SetLayoutObject, offsets: [*]const u32) -> u64 {
+    var address: u64 = 0
+    const block = uploadAt(cb, layout.*.bytes, SET_ALIGNMENT, &address)
+    if block == 0 { return 0 }
+    device.copyBytes(block, set.*.bytes, layout.*.bytes)
+    var b: usize = 0
+    while b < pipeline.MOST_BINDINGS {
+        const slot = &layout.*.slots[b]
+        if (layout.*.present >> @intCast(u5, b)) & 1 != 0 && slot.*.dynamic != pipeline.NOT_DYNAMIC {
+            var n: usize = 0
+            while n < @intCast(usize, slot.*.count) {
+                const words: [*]u32 = unsafe { @ptrFromInt([*]u32, block + @intCast(usize, slot.*.offset) + n * @intCast(usize, slot.*.stride)) }
+                const high = words[1] & packets.SQ_BUF_RSRC_WORD1__BASE_ADDRESS_HI
+                const base = (@intCast(u64, high) << 32 | @intCast(u64, words[0])) + @intCast(u64, offsets[@intCast(usize, slot.*.dynamic) + n])
+                words[0] = @intCast(u32, base & 0xFFFFFFFF)
+                words[1] = (words[1] & ~packets.SQ_BUF_RSRC_WORD1__BASE_ADDRESS_HI) | packets.put(packets.SQ_BUF_RSRC_WORD1__BASE_ADDRESS_HI, @intCast(u32, (base >> 32) & 0xFFFF))
+                n += 1
+            }
+        }
+        b += 1
+    }
+    return address
+}
+
+pub fn cmdBindDescriptorSets(buffer: vk.CommandBuffer, point: vk.PipelineBindPoint, given: vk.PipelineLayout, first: u32, count: u32, sets: ?[*]const vk.DescriptorSet, dynamicCount: u32, offsets: ?[*]const u32) -> void {
     const cb = bufferOf(buffer)
+    const layout = pipeline.pipelineLayoutOf(given)
+    var taken: u32 = 0
     var k: usize = 0
     while k < @intCast(usize, count) {
         const index = @intCast(usize, first) + k
-        const address = if sets.?[k] != 0 { pipeline.setOf(sets.?[k]).*.address } else { 0 }
-        if index < pipeline.MOST_SETS && point == vk.PipelineBindPoint.graphics { cb.*.draw.sets[index] = address }
-        if index < pipeline.MOST_SETS && point == vk.PipelineBindPoint.compute { cb.*.sets[index] = address }
+        if index >= pipeline.MOST_SETS || index >= @intCast(usize, layout.*.setCount) { return }
+        var address = if sets.?[k] != 0 { pipeline.setOf(sets.?[k]).*.address } else { 0 }
+        const slots = &layout.*.sets[index]
+        if slots.*.dynamicCount != 0 {
+            // (Fewer offsets than the set has dynamic buffers is not valid
+            // use; the set as it is then.)
+            if address != 0 && taken + slots.*.dynamicCount <= dynamicCount {
+                const moved: [*]const u32 = unsafe { @ptrFromInt([*]const u32, @intFromPtr(offsets.?) + 4 * @intCast(usize, taken)) }
+                address = movedSet(cb, pipeline.setOf(sets.?[k]), slots, moved)
+            }
+            taken += slots.*.dynamicCount
+        }
+        if point == vk.PipelineBindPoint.graphics { cb.*.draw.sets[index] = address }
+        if point == vk.PipelineBindPoint.compute { cb.*.sets[index] = address }
         k += 1
     }
 }
@@ -587,11 +731,54 @@ pub fn cmdPushConstants(buffer: vk.CommandBuffer, layout: vk.PipelineLayout, sta
     device.copyBytes(@intFromPtr(&cb.*.push) + @intCast(usize, offset), @intFromPtr(values.?), @intCast(usize, size))
 }
 
+// The addresses of sets 1, 2 and 3: six user words.
+pub fn putSets(cb: *CommandBufferObject, sets: *const [4]u64) -> void {
+    var k: usize = 1
+    while k < 4 {
+        put(cb, @intCast(u32, sets.*[k] & 0xFFFFFFFF))
+        put(cb, @intCast(u32, sets.*[k] >> 32))
+        k += 1
+    }
+}
+
+pub fn cmdExecuteCommands(buffer: vk.CommandBuffer, count: u32, buffers: ?[*]const vk.CommandBuffer) -> void {
+    const cb = bufferOf(buffer)
+    emitFlush(cb)
+    waitForCopies(cb)
+    var k: usize = 0
+    while k < @intCast(usize, count) {
+        const from = bufferOf(buffers.?[k])
+        if !from.*.secondary || from.*.failed || from.*.state != Recording.EXECUTABLE {
+            refuseCommand(cb, "vkCmdExecuteCommands", "a command buffer that is not a secondary one, recorded to its end")
+            return
+        }
+        var c: usize = 0
+        while c < from.*.chunkCount && c <= from.*.current {
+            const length = from.*.lengths[c]
+            if !reserve(cb, length) { return }
+            const words: [*]const u32 = unsafe { @ptrFromInt([*]const u32, from.*.chunks[c].bytes) }
+            var w: usize = 0
+            while w < length {
+                put(cb, words[w])
+                w += 1
+            }
+            c += 1
+        }
+        k += 1
+    }
+    // What the stream has now is the secondaries': written again.
+    cb.*.emitted = 0
+    cb.*.draw.emitted = 0
+    cb.*.draw.streamIndexType = 0xFFFFFFFF
+    cb.*.draw.grouping = 0
+    cb.*.draw.dirty = 0xFFFFFFFF
+}
+
 pub fn cmdDispatch(buffer: vk.CommandBuffer, x: u32, y: u32, z: u32) -> void {
     const cb = bufferOf(buffer)
     if cb.*.pipeline == 0 || x == 0 || y == 0 || z == 0 { return }
     const bound = pipeline.pipelineOf(cb.*.pipeline)
-    if !reserve(cb, pipeline.PIPELINE_WORDS + 2 + 7 + 7 + 8 + 5) { return }
+    if !reserve(cb, pipeline.PIPELINE_WORDS + 2 + 7 + 7 + 8 + 8 + 5) { return }
     if cb.*.emitted != cb.*.pipeline {
         var k: usize = 0
         while k < pipeline.PIPELINE_WORDS {
@@ -602,9 +789,9 @@ pub fn cmdDispatch(buffer: vk.CommandBuffer, x: u32, y: u32, z: u32) -> void {
     }
     emitFlush(cb)
     // The push constants' block, whole (the layout's range), as the
-    // shader's s[4:5] points at it; set 0's address in s[2:3].
-    const layout = pipeline.pipelineLayoutOf(bound.*.layout)
-    const pushBytes = if layout.*.pushBytes == 0 { UPLOAD_ALIGNMENT } else { @intCast(usize, layout.*.pushBytes) }
+    // shader's s[4:5] points at it; set 0's address in s[2:3], the other
+    // sets' in s[6:11] when it reads one.
+    const pushBytes = if bound.*.pushBytes == 0 { UPLOAD_ALIGNMENT } else { @intCast(usize, bound.*.pushBytes) }
     var pushAddress: u64 = 0
     const block = upload(cb, pushBytes, &pushAddress)
     if block == 0 { return }
@@ -619,6 +806,10 @@ pub fn cmdDispatch(buffer: vk.CommandBuffer, x: u32, y: u32, z: u32) -> void {
         setRegisters(cb, packets.COMPUTE_USER_DATA_0 + 16, 2)
         put(cb, @intCast(u32, pushAddress & 0xFFFFFFFF))
         put(cb, @intCast(u32, pushAddress >> 32))
+    }
+    if user >= 12 {
+        setRegisters(cb, packets.COMPUTE_USER_DATA_0 + 24, 6)
+        putSets(cb, &cb.*.sets)
     }
     put(cb, packets.header(packets.PKT3_DISPATCH_DIRECT, 3, true))
     put(cb, x)
@@ -744,8 +935,8 @@ pub fn cmdPipelineBarrier(buffer: vk.CommandBuffer, sourceStages: vk.PipelineSta
         target |= targetFlush(bufferBarriers.?[k].dstAccessMask, false)
         k += 1
     }
-    // (An image's layouts are all the same to a linear image without
-    // metadata: radv_handle_image_transition has nothing to do.)
+    // (An image's layouts are all the same to an image without metadata:
+    // radv_handle_image_transition has nothing to do.)
     k = 0
     while k < @intCast(usize, imageCount) {
         source |= sourceFlush(imageBarriers.?[k].srcAccessMask, true)
@@ -762,29 +953,23 @@ pub fn cmdCopyBuffer(buffer: vk.CommandBuffer, sourceBuffer: vk.Buffer, targetBu
     var k: usize = 0
     while k < @intCast(usize, count) {
         const region = &regions.?[k]
-        var source = from.*.address + region.*.srcOffset
-        var target = to.*.address + region.*.dstOffset
-        var rest = region.*.size
-        while rest != 0 {
-            const bytes = if rest > @intCast(u64, packets.DMA_MOST_BYTES) { @intCast(u64, packets.DMA_MOST_BYTES) } else { rest }
-            if !reserve(cb, 2 + 7 + 7 + 7) { return }
-            const raw = beforeCopy(cb)
-            dmaPacket(cb, 0, source, target, @intCast(u32, bytes) | raw)
-            cb.*.copying = true
-            source += bytes
-            target += bytes
-            rest -= bytes
-        }
+        copy(cb, from.*.address + region.*.srcOffset, to.*.address + region.*.dstOffset, region.*.size)
         k += 1
     }
 }
 
 pub fn cmdFillBuffer(buffer: vk.CommandBuffer, targetBuffer: vk.Buffer, offset: vk.DeviceSize, size: vk.DeviceSize, data: u32) -> void {
-    const cb = bufferOf(buffer)
     const to = memory.bufferOf(targetBuffer)
     var rest = size
     if rest == vk.WHOLE_SIZE { rest = (to.*.size - offset) / 4 * 4 }
-    var target = to.*.address + offset
+    fill(bufferOf(buffer), to.*.address + offset, rest, data)
+}
+
+// `size` bytes from the card address `address` filled with the word
+// `data`, both multiples of 4 (radv_cp_dma_clear_buffer).
+pub fn fill(cb: *CommandBufferObject, address: u64, size: u64, data: u32) -> void {
+    var target = address
+    var rest = size
     while rest != 0 {
         const bytes = if rest > @intCast(u64, packets.DMA_MOST_BYTES) { @intCast(u64, packets.DMA_MOST_BYTES) } else { rest }
         if !reserve(cb, 2 + 7 + 7 + 7) { return }
@@ -794,6 +979,23 @@ pub fn cmdFillBuffer(buffer: vk.CommandBuffer, targetBuffer: vk.Buffer, offset: 
         dmaPacket(cb, control, @intCast(u64, data), target, @intCast(u32, bytes) | raw)
         if last { pfpAfterSync(cb) }
         cb.*.copying = !last
+        target += bytes
+        rest -= bytes
+    }
+}
+
+// `size` bytes copied from one card address to another.
+pub fn copy(cb: *CommandBufferObject, sourceAddress: u64, targetAddress: u64, size: u64) -> void {
+    var source = sourceAddress
+    var target = targetAddress
+    var rest = size
+    while rest != 0 {
+        const bytes = if rest > @intCast(u64, packets.DMA_MOST_BYTES) { @intCast(u64, packets.DMA_MOST_BYTES) } else { rest }
+        if !reserve(cb, 2 + 7 + 7 + 7) { return }
+        const raw = beforeCopy(cb)
+        dmaPacket(cb, 0, source, target, @intCast(u32, bytes) | raw)
+        cb.*.copying = true
+        source += bytes
         target += bytes
         rest -= bytes
     }
