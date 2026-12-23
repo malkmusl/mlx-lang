@@ -14,6 +14,7 @@
 #include "MlxStorage.h"
 #include "MlxWebSocket.h"
 #include "PageConfiguration.h"
+#include "PlatformMediaSessionManager.h"
 #include "SocketProvider.h"
 #include "port/MlxWebPort.h"
 #include <wtf/FileSystem.h>
@@ -104,6 +105,28 @@ public:
     }
 };
 
+// The manager of the pages' media sessions, WebCore's own but for one
+// function. MediaSessionManagerInterface::sessionWillEndPlayback orders a
+// copy of the sessions (`auto sessions = this->sessions();`), which
+// changes nothing; mlx-cc makes that copy of the bytes alone, without
+// WeakListHashSet's copy constructor, as the class template's instance is
+// not complete there, and the walk over it never meets its end: with two
+// videos playing, the first to pause or to end was a crash (signal 11).
+// Nothing is what it does here too. To be taken out once mlx-cc is right.
+class MlxMediaSessionManager final : public PlatformMediaSessionManager {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(MlxMediaSessionManager);
+public:
+    static Ref<MlxMediaSessionManager> create(PageIdentifier identifier) { return adoptRef(*new MlxMediaSessionManager(identifier)); }
+
+private:
+    explicit MlxMediaSessionManager(PageIdentifier identifier)
+        : PlatformMediaSessionManager(identifier)
+    {
+    }
+
+    void sessionWillEndPlayback(PlatformMediaSessionInterface&, DelayCallingUpdateNowPlaying) final { }
+};
+
 void configure(PageConfiguration& configuration)
 {
     auto& p = profile();
@@ -115,6 +138,15 @@ void configure(PageConfiguration& configuration)
     // promise settled (only the autoplay attribute plays).
     if (!configuration.identifier)
         configuration.identifier = PageIdentifier::generate();
+    // (One for all pages, as WebCore makes it.)
+    configuration.mediaSessionManagerFactory = [](PageIdentifier identifier) -> RefPtr<MediaSessionManagerInterface> {
+        static NeverDestroyed<RefPtr<MlxMediaSessionManager>> manager;
+        if (!manager.get()) {
+            manager.get() = MlxMediaSessionManager::create(identifier);
+            manager.get()->resetRestrictions();
+        }
+        return manager.get();
+    };
     configuration.cookieJar = MlxNetwork::cookieJar();
     configuration.socketProvider = MlxWebSocket::socketProvider();
     configuration.storageNamespaceProvider = p.storage;
