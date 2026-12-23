@@ -1,0 +1,2751 @@
+// STAND-IN: compiler/cc/asm.mlx over ./memory.mlx, its character literals
+// written as numbers (mlx0 reads none). It goes when
+// ../assembler/assembler.mlx is merged.
+// An assembler of AT&T x86-64 text, in two uses:
+//
+//   - inline assembly (assemble): the instructions of a GNU asm
+//     statement in a function (builtins.asmExpression puts the operands'
+//     registers and constants into the template first) as their bytes,
+//     with local labels (`1:` with `1b`, `1f`, and named ones) for the
+//     jumps inside the text, and calls and jumps of symbols outside it
+//     (`call pas_segregated_page_deallocation_did_fail`: `symbols`
+//     below, which the code generator makes relocations of);
+//   - top-level assembly (assembleFile): the asm statements outside
+//     functions (LowLevelInterpreter.cpp's interpreter from
+//     LLIntAssembly.h, MacroAssemblerX86_64.cpp's probe trampoline) as a
+//     piece of the object's text: its labels' symbols (`.globl`, `.type`,
+//     `.size`; `.L` names are the text's own), alignment (`.balign`,
+//     `.p2align`, padded with GNU as's no-ops in code), data (`.byte` to
+//     `.quad`, `.ascii`, `.zero`), and its references to symbols as
+//     relocations (`call f`, `f@plt`, `f(%rip)`, `v@GOTPCREL(%rip)`,
+//     `.quad f`); program.buildObject places it after the functions.
+//
+// Jumps to labels of the text are relaxed as GNU as does: a short (rel8)
+// form first, the long one for those whose label is too far, the text
+// assembled again until every short jump reaches. The encodings are GNU
+// as's (compiler/cc/tests/asmencoding.c, fileasm.c).
+//
+// For boot code (brixOS's blob, projects/brix/image) top-level assembly
+// also has: `.code16`, `.code32` and `.code64` (the operand size
+// defaults and prefixes of those modes; 16-bit code addresses memory
+// absolutely, disp16); `.org OFFSET` (zeros up to it); `.set NAME, EXPR`
+// (a constant for expressions); the system instructions (cli, sti,
+// hlt, lgdt, lidt, ltr, invlpg, swapgs, rdmsr, wrmsr, iretq, lretq,
+// ljmp, in, out, fxsave, fxrstor, the control and segment registers);
+// segment overrides (`%gs:8`); `movabs $symbol, %reg` and `ljmp
+// $selector, $symbol` as relocations (R_X86_64_64, _32, and _16 for a
+// 16-bit displacement).
+const base = @import("./memory.mlx")
+
+// The bytes made, and why the text could not be assembled (empty when
+// it was).
+pub var code: usize = 0
+pub var codeLength: usize = 0
+var problemAt: usize = 0
+var problemLength: usize = 0
+pub fn problem() -> []const u8 { return base.bytes(problemAt, problemLength) }
+var capacity: usize = 0
+
+// The operands of the instruction being read, as records of OPERAND
+// bytes: kind, register, size, base, index, scale, displacement or
+// value, label or symbol text (address, length), whether a byte register
+// needs a REX prefix (spl, bpl, sil, dil), whether it is a high byte
+// (ah), the symbol's modifier (@plt, @GOTPCREL), a memory operand's
+// segment override (the prefix byte; 0 none).
+const OPERAND: usize = 104
+const MAX_OPERANDS: usize = 4
+var operands: usize = 0
+var operandCount: usize = 0
+
+const REG: usize = 1
+const XMM: usize = 2
+const IMM: usize = 3
+const MEM: usize = 4
+const LABEL: usize = 5
+// A control register (%cr0 ..), a segment register (%es .. %gs).
+const CREG: usize = 6
+const SREG: usize = 7
+// `*%rax`, `*(%rax)`: an indirect jump's or call's target.
+var indirect = false
+
+const MOD_NONE: i64 = 0
+const MOD_PLT: i64 = 1
+const MOD_GOTPCREL: i64 = 2
+
+// Whether the text is top-level assembly (assembleFile).
+var fileMode = false
+// The section being assembled into: the text, or one whose contents are
+// dropped (.note.GNU-stack and the like); the one before (.previous).
+const SECTION_TEXT: usize = 0
+const SECTION_DROPPED: usize = 1
+var section: usize = 0
+var previousSection: usize = 0
+var sectionStack: usize = 0
+var sectionDepth: usize = 0
+
+// The named labels and symbols of a pass: cells of LABEL_CELL bytes (the
+// name's id, its offset, flags, type, size, the next in order of first
+// sight, the next of its hash slot), found by the name's id.
+const LABEL_CELL: usize = 64
+const DEFINED: u64 = 1
+const GLOBAL: u64 = 2
+const WEAK: u64 = 4
+// A `.set` constant (its value in the offset word).
+const CONSTANT: u64 = 8
+pub const TYPE_NONE: u64 = 0
+pub const TYPE_FUNC: u64 = 1
+pub const TYPE_OBJECT: u64 = 2
+var labelSlots: usize = 0
+var labelSlotCount: usize = 0
+var labelCount: usize = 0
+var firstLabel: usize = 0
+var lastLabel: usize = 0
+// The numeric labels (`1:`): cells of value, offset, order, next.
+var numericLabels: usize = 0
+var order: usize = 0
+
+// The references to resolve: cells of FIXUP bytes (target text address
+// and length, the field's offset, order, next, the field's size, kind,
+// addend, the instruction's end, the relaxable jump's number or -1, the
+// symbol's modifier, the next of the instruction's open ones, whether
+// an address of 32 bits is signed).
+const FIXUP: usize = 104
+const F_JUMP: u64 = 1
+const F_RIP: u64 = 2
+const F_ABS: u64 = 3
+var fixups: usize = 0
+// The fixups of the instruction being read, whose end is not known yet.
+var openFixups: usize = 0
+
+// The jumps to labels of this pass, numbered in order, and which of them
+// the passes before found too far for rel8 (a byte each).
+var jumpCount: usize = 0
+var longJumps: usize = 0
+var longCapacity: usize = 0
+var changed = false
+
+// The rel32s of a call or jump to a symbol outside the text, as cells of
+// the symbol's name address, length, the rel32's offset in the code,
+// whether it is a call's, the next: the linker's to fill (as a C call's).
+pub var symbols: usize = 0
+
+// Top-level assembly's results: the relocations (cells of the field's
+// offset, the R_X86_64 kind, the symbol's name address and length (0:
+// the text itself, the addend an offset in it), the addend, the next),
+// the symbols (cells of name address, length, offset, binding (0 local,
+// 1 global, 2 weak), type, size, the next), the largest alignment.
+pub var relocations: usize = 0
+pub var fileSymbols: usize = 0
+pub var alignment: usize = 1
+
+pub const R_64: u64 = 1
+pub const R_PC32: u64 = 2
+pub const R_PLT32: u64 = 4
+pub const R_GOTPCREL: u64 = 9
+pub const R_32: u64 = 10
+pub const R_32S: u64 = 11
+pub const R_16: u64 = 12
+
+// The code's mode: 16, 32 or 64 (.code16, .code32, .code64).
+var mode: i64 = 64
+
+fn field(op: usize, offset: usize) -> i64 { return @bitCast(i64, base.getWord(operands + op * OPERAND + offset)) }
+fn setField(op: usize, offset: usize, v: i64) -> void { base.putWord(operands + op * OPERAND + offset, @bitCast(u64, v)) }
+fn kindOf(op: usize) -> usize { return @intCast(usize, field(op, 0)) }
+fn regOf(op: usize) -> i64 { return field(op, 8) }
+fn sizeOf(op: usize) -> i64 { return field(op, 16) }
+
+fn fail(message: []const u8) -> bool {
+    if problemLength == 0 {
+        problemAt = base.keep(message)
+        problemLength = message.length
+    }
+    return false
+}
+
+fn emit(b: i64) -> void {
+    if section == SECTION_DROPPED { return }
+    if codeLength >= capacity {
+        const bigger = capacity * 2 + 256
+        const moved = base.alloc(bigger)
+        if codeLength > 0 { base.copy(moved, code, codeLength) }
+        code = moved
+        capacity = bigger
+    }
+    base.put8(code + codeLength, @intCast(u8, @bitCast(u64, b) & 255))
+    codeLength += 1
+}
+
+fn emitWide(v: i64, size: i64) -> void {
+    var i: i64 = 0
+    while i < size {
+        emit((v >> @intCast(u6, i * 8)) & 255)
+        i += 1
+    }
+}
+
+fn patch(at: usize, v: i64, size: u64) -> void {
+    var k: u64 = 0
+    while k < size {
+        base.put8(code + at + @intCast(usize, k), @intCast(u8, (@bitCast(u64, v) >> @intCast(u6, k * 8)) & 255))
+        k += 1
+    }
+}
+
+// Assembles `text` (instructions separated by newlines or `;`) of
+// inline assembly: whether it could be (code and codeLength, symbols),
+// else the problem.
+pub fn assemble(text: []const u8) -> bool {
+    fileMode = false
+    return run(text)
+}
+
+// Assembles top-level assembly: whether it could be (code, codeLength,
+// relocations, fileSymbols, alignment), else the problem.
+pub fn assembleFile(text: []const u8) -> bool {
+    fileMode = true
+    return run(text)
+}
+
+fn run(text: []const u8) -> bool {
+    problemLength = 0
+    longJumps = 0
+    longCapacity = 0
+    var passes: usize = 0
+    while true {
+        startPass()
+        if !lines(text) { return false }
+        if !resolve() { return false }
+        if !changed { break }
+        passes += 1
+        if passes > 64 { return fail("the jumps' sizes do not settle") }
+    }
+    if fileMode { listSymbols() }
+    return true
+}
+
+fn startPass() -> void {
+    code = 0
+    codeLength = 0
+    capacity = 0
+    order = 0
+    numericLabels = 0
+    fixups = 0
+    openFixups = 0
+    symbols = 0
+    relocations = 0
+    fileSymbols = 0
+    alignment = 1
+    jumpCount = 0
+    changed = false
+    mode = 64
+    section = SECTION_TEXT
+    previousSection = SECTION_TEXT
+    sectionDepth = 0
+    if sectionStack == 0 { sectionStack = base.alloc(64 * 8) }
+    if operands == 0 { operands = base.alloc(OPERAND * MAX_OPERANDS) }
+    // (A table four times the labels the pass before had.)
+    var slots: usize = 64
+    while slots < labelCount * 4 { slots *= 2 }
+    labelSlotCount = slots
+    labelSlots = base.alloc(slots * 8)
+    var i: usize = 0
+    while i < slots {
+        base.putWord(labelSlots + i * 8, 0)
+        i += 1
+    }
+    labelCount = 0
+    firstLabel = 0
+    lastLabel = 0
+}
+
+// The statements of the text: apart at newlines and at `;` outside
+// quotes; a `#` outside quotes starts a comment.
+fn lines(text: []const u8) -> bool {
+    var start: usize = 0
+    var i: usize = 0
+    var quoted = false
+    var comment = false
+    var end: usize = 0
+    while i <= text.length {
+        if i == text.length || text[i] == 10 || (!quoted && !comment && text[i] == 59) {
+            if !comment { end = i }
+            if !line(text[start..end]) { return false }
+            start = i + 1
+            quoted = false
+            comment = false
+        } else if !comment {
+            if text[i] == 34 {
+                quoted = !quoted
+            } else if quoted && text[i] == 92 {
+                i += 1
+            } else if !quoted && text[i] == 35 {
+                comment = true
+                end = i
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+fn isSpace(c: u8) -> bool { return c == 32 || c == 9 || c == 13 }
+fn isWordChar(c: u8) -> bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 46 || c == 36 }
+fn isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+fn trim(text: []const u8) -> []const u8 {
+    var s: usize = 0
+    var e = text.length
+    while s < e && isSpace(text[s]) { s += 1 }
+    while e > s && isSpace(text[e - 1]) { e -= 1 }
+    return text[s..e]
+}
+
+// One statement: labels, then an instruction or a directive.
+fn line(raw: []const u8) -> bool {
+    var text = trim(raw)
+    while true {
+        // `name:` and `1:` before the instruction.
+        var n: usize = 0
+        while n < text.length && isWordChar(text[n]) { n += 1 }
+        if n > 0 && n < text.length && text[n] == 58 {
+            if section != SECTION_DROPPED {
+                if !defineLabel(text[0..n]) { return false }
+            }
+            text = trim(text[n + 1..text.length])
+            continue
+        }
+        break
+    }
+    if text.length == 0 { return true }
+    var m: usize = 0
+    while m < text.length && !isSpace(text[m]) { m += 1 }
+    const mnemonic = lower(text[0..m])
+    const rest = trim(text[m..text.length])
+    if mnemonic[0] == 46 { return directive(mnemonic, rest) }
+    if section == SECTION_DROPPED { return true }
+    // The prefixes, written before the instruction on its line.
+    if base.same(mnemonic, "lock") { return prefixThen(240, rest) }
+    if base.same(mnemonic, "rep") || base.same(mnemonic, "repe") || base.same(mnemonic, "repz") { return prefixThen(243, rest) }
+    if base.same(mnemonic, "repne") || base.same(mnemonic, "repnz") { return prefixThen(242, rest) }
+    openFixups = 0
+    if !readOperands(rest, isJump(mnemonic)) { return false }
+    if !instruction(mnemonic) { return false }
+    // The instruction's end, for its RIP-relative references.
+    var f = openFixups
+    while f != 0 {
+        base.putWord(f + 64, codeLength)
+        f = base.getWord(f + 88)
+    }
+    openFixups = 0
+    return true
+}
+
+fn prefixThen(prefix: i64, rest: []const u8) -> bool {
+    emit(prefix)
+    return line(rest)
+}
+
+fn lower(text: []const u8) -> []const u8 {
+    var upper = false
+    for c in text {
+        if c >= 65 && c <= 90 { upper = true }
+    }
+    if !upper { return text }
+    const at = base.alloc(text.length + 1)
+    var i: usize = 0
+    while i < text.length {
+        var c = text[i]
+        if c >= 65 && c <= 90 { c = c + 32 }
+        base.put8(at + i, c)
+        i += 1
+    }
+    return base.bytes(at, text.length)
+}
+
+fn isJump(mnemonic: []const u8) -> bool {
+    if mnemonic.length < 2 || mnemonic[0] != 106 { return base.same(mnemonic, "call") || base.same(mnemonic, "callq") }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Labels and symbols
+
+fn slotOf(id: u32) -> usize { return @intCast(usize, (@intCast(u64, id) *% 2654435761) & @intCast(u64, labelSlotCount - 1)) }
+
+// The cell of the name `id`, made when `make` and there is none (0).
+fn labelCell(id: u32, make: bool) -> usize {
+    var slot = slotOf(id)
+    while true {
+        const cell = base.getWord(labelSlots + slot * 8)
+        if cell == 0 { break }
+        if base.getWord(cell) == @intCast(u64, id) { return cell }
+        slot = (slot + 1) & (labelSlotCount - 1)
+    }
+    if !make { return 0 }
+    if (labelCount + 1) * 2 > labelSlotCount {
+        growLabels()
+        return labelCell(id, true)
+    }
+    const cell = base.alloc(LABEL_CELL)
+    base.putWord(cell, @intCast(u64, id))
+    base.putWord(cell + 8, 0)
+    base.putWord(cell + 16, 0)
+    base.putWord(cell + 24, TYPE_NONE)
+    base.putWord(cell + 32, 0)
+    base.putWord(cell + 40, 0)
+    base.putWord(labelSlots + slot * 8, cell)
+    if lastLabel == 0 { firstLabel = cell } else { base.putWord(lastLabel + 40, cell) }
+    lastLabel = cell
+    labelCount += 1
+    return cell
+}
+
+fn growLabels() -> void {
+    const oldSlots = labelSlots
+    const oldCount = labelSlotCount
+    labelSlotCount = oldCount * 4
+    labelSlots = base.alloc(labelSlotCount * 8)
+    var i: usize = 0
+    while i < labelSlotCount {
+        base.putWord(labelSlots + i * 8, 0)
+        i += 1
+    }
+    i = 0
+    while i < oldCount {
+        const cell = base.getWord(oldSlots + i * 8)
+        if cell != 0 {
+            var slot = slotOf(@intCast(u32, base.getWord(cell)))
+            while base.getWord(labelSlots + slot * 8) != 0 { slot = (slot + 1) & (labelSlotCount - 1) }
+            base.putWord(labelSlots + slot * 8, cell)
+        }
+        i += 1
+    }
+}
+
+fn isNumeric(name: []const u8) -> bool {
+    for c in name {
+        if !isDigit(c) { return false }
+    }
+    return name.length > 0
+}
+
+fn defineLabel(name: []const u8) -> bool {
+    if isNumeric(name) {
+        const cell = base.alloc(32)
+        base.putWord(cell, @bitCast(u64, number(name).1))
+        base.putWord(cell + 8, codeLength)
+        base.putWord(cell + 16, order)
+        base.putWord(cell + 24, numericLabels)
+        numericLabels = cell
+        order += 1
+        return true
+    }
+    const cell = labelCell(base.intern(name), true)
+    if base.getWord(cell + 16) & DEFINED != 0 { return fail(base.join("a label defined twice: ", name)) }
+    base.putWord(cell + 16, base.getWord(cell + 16) | DEFINED)
+    base.putWord(cell + 8, codeLength)
+    order += 1
+    return true
+}
+
+// A reference to resolve: to `name` (address, length) from the field of
+// `size` bytes about to be emitted.
+fn addFixup(nameAt: usize, nameLength: usize, size: u64, kind: u64, addend: i64, modifier: i64) -> usize {
+    const cell = base.alloc(FIXUP)
+    base.putWord(cell, nameAt)
+    base.putWord(cell + 8, nameLength)
+    base.putWord(cell + 16, codeLength)
+    base.putWord(cell + 24, order)
+    base.putWord(cell + 32, fixups)
+    base.putWord(cell + 40, size)
+    base.putWord(cell + 48, kind)
+    base.putWord(cell + 56, @bitCast(u64, addend))
+    base.putWord(cell + 64, codeLength + @intCast(usize, size))
+    base.putWord(cell + 72, @bitCast(u64, @intCast(i64, -1)))
+    base.putWord(cell + 80, @bitCast(u64, modifier))
+    base.putWord(cell + 88, 0)
+    base.putWord(cell + 96, 0)
+    fixups = cell
+    order += 1
+    return cell
+}
+
+// A jump of operand `op` to a label or symbol: `opcode8` its short form,
+// `opcode32` (one or two bytes, the first in the high byte) its long
+// one; a call is never short.
+fn jumpTo(op: usize, opcode8: i64, opcode32: i64, call: bool) -> void {
+    const nameAt = @intCast(usize, field(op, 56))
+    const nameLength = @intCast(usize, field(op, 64))
+    const modifier = field(op, 88)
+    var long = call || modifier == MOD_PLT
+    var number: usize = 0
+    if !long {
+        number = jumpCount
+        jumpCount += 1
+        long = number < longCapacity && base.get8(longJumps + number) != 0
+    }
+    if long {
+        if opcode32 > 255 { emit(opcode32 >> 8) }
+        emit(opcode32 & 255)
+        const cell = addFixup(nameAt, nameLength, 4, F_JUMP, 0, modifier)
+        base.putWord(cell + 72, if call { @bitCast(u64, @intCast(i64, -2)) } else { @bitCast(u64, @intCast(i64, -1)) })
+        emitWide(0, 4)
+    } else {
+        emit(opcode8)
+        const cell = addFixup(nameAt, nameLength, 1, F_JUMP, 0, modifier)
+        base.putWord(cell + 72, @intCast(u64, number))
+        emit(0)
+    }
+}
+
+fn markLong(number: usize) -> void {
+    if number >= longCapacity {
+        var bigger = longCapacity * 2 + 1024
+        while bigger <= number { bigger *= 2 }
+        const moved = base.alloc(bigger)
+        var i: usize = 0
+        while i < bigger {
+            base.put8(moved + i, if i < longCapacity { base.get8(longJumps + i) } else { 0 })
+            i += 1
+        }
+        longJumps = moved
+        longCapacity = bigger
+    }
+    base.put8(longJumps + number, 1)
+    changed = true
+}
+
+// The target of a fixup: (found, its offset).
+fn target(f: usize) -> (bool, usize) {
+    var name = base.bytes(base.getWord(f), base.getWord(f + 8))
+    const when = base.getWord(f + 24)
+    // `1b`: the latest `1:` before; `1f`: the first after.
+    if name.length >= 2 && isDigit(name[0]) && (name[name.length - 1] == 98 || name[name.length - 1] == 102) && isNumeric(name[0..name.length - 1]) {
+        const direction = name[name.length - 1]
+        const value = number(name[0..name.length - 1]).1
+        var found: usize = 0
+        var foundOrder: usize = 0
+        var l = numericLabels
+        while l != 0 {
+            if @bitCast(i64, base.getWord(l)) == value {
+                const lo = base.getWord(l + 16)
+                const fits = (direction == 98 && lo < when) || (direction == 102 && lo > when)
+                const better = found == 0 || (direction == 98 && lo > foundOrder) || (direction == 102 && lo < foundOrder)
+                if fits && better {
+                    found = l
+                    foundOrder = lo
+                }
+            }
+            l = base.getWord(l + 24)
+        }
+        if found == 0 { return -> (false, 0) }
+        return -> (true, base.getWord(found + 8))
+    }
+    const id = base.find(name)
+    if id == 0 { return -> (false, 0) }
+    const cell = labelCell(id, false)
+    if cell == 0 || base.getWord(cell + 16) & DEFINED == 0 { return -> (false, 0) }
+    return -> (true, base.getWord(cell + 8))
+}
+
+fn addRelocation(at: usize, kind: u64, nameAt: usize, nameLength: usize, addend: i64) -> void {
+    const cell = base.alloc(48)
+    base.putWord(cell, at)
+    base.putWord(cell + 8, kind)
+    base.putWord(cell + 16, nameAt)
+    base.putWord(cell + 24, nameLength)
+    base.putWord(cell + 32, @bitCast(u64, addend))
+    base.putWord(cell + 40, relocations)
+    relocations = cell
+}
+
+// Resolves the fixups: a short jump whose label is too far (or not in
+// the text) made long for the next pass (changed); else every field
+// filled, and what is outside the text left to the linker.
+fn resolve() -> bool {
+    var f = fixups
+    while f != 0 {
+        if base.getWord(f + 48) == F_JUMP && base.getWord(f + 40) == 1 {
+            const found = target(f)
+            const end = base.getWord(f + 64)
+            if !found.0 || !fits8(@intCast(i64, found.1) - @intCast(i64, end)) { markLong(base.getWord(f + 72)) }
+        }
+        f = base.getWord(f + 32)
+    }
+    if changed { return true }
+    f = fixups
+    while f != 0 {
+        const at = base.getWord(f + 16)
+        const size = base.getWord(f + 40)
+        const kind = base.getWord(f + 48)
+        const addend = @bitCast(i64, base.getWord(f + 56))
+        const end = base.getWord(f + 64)
+        const modifier = @bitCast(i64, base.getWord(f + 80))
+        const nameAt = base.getWord(f)
+        const nameLength = base.getWord(f + 8)
+        const name = base.bytes(nameAt, nameLength)
+        const found = target(f)
+        if found.0 && modifier != MOD_GOTPCREL && kind != F_ABS {
+            // In the text: relative to the instruction's end.
+            patch(at, @intCast(i64, found.1) + addend - @intCast(i64, end), size)
+        } else if kind == F_JUMP {
+            if !isSymbol(name) { return fail(base.join("a jump to a label not in the assembly: ", name)) }
+            if fileMode {
+                addRelocation(at, R_PLT32, nameAt, nameLength, @intCast(i64, at) - @intCast(i64, end))
+            } else {
+                // Not a label of the text: a symbol, as GNU as takes it.
+                const cell = base.alloc(40)
+                base.putWord(cell, nameAt)
+                base.putWord(cell + 8, nameLength)
+                base.putWord(cell + 16, at)
+                base.putWord(cell + 24, if base.getWord(f + 72) == @bitCast(u64, @intCast(i64, -2)) { 1 } else { 0 })
+                base.putWord(cell + 32, symbols)
+                symbols = cell
+            }
+        } else if !fileMode {
+            return fail(base.join("a symbol in a memory operand is not supported: ", name))
+        } else if kind == F_RIP {
+            if !isSymbol(name) { return fail(base.join("not a symbol: ", name)) }
+            addRelocation(at, if modifier == MOD_GOTPCREL { R_GOTPCREL } else { R_PC32 }, nameAt, nameLength, addend + @intCast(i64, at) - @intCast(i64, end))
+        } else {
+            // An address: of a place in the text (the text's own
+            // relocation), else of the symbol.
+            const relocationKind = if size == 8 { R_64 } else if size == 2 { R_16 } else if base.getWord(f + 96) != 0 { R_32S } else { R_32 }
+            if found.0 {
+                addRelocation(at, relocationKind, 0, 0, @intCast(i64, found.1) + addend)
+            } else {
+                if !isSymbol(name) { return fail(base.join("not a symbol: ", name)) }
+                addRelocation(at, relocationKind, nameAt, nameLength, addend)
+            }
+        }
+        f = base.getWord(f + 32)
+    }
+    return true
+}
+
+// The symbols of top-level assembly: every label but the `.L` ones and
+// the numeric ones, global when told so.
+fn listSymbols() -> void {
+    var cell = firstLabel
+    var last: usize = 0
+    while cell != 0 {
+        const flags = base.getWord(cell + 16)
+        const id = @intCast(u32, base.getWord(cell))
+        const name = base.nameOf(id)
+        if flags & DEFINED != 0 && flags & CONSTANT == 0 && !base.startsWith(name, ".L") {
+            const s = base.alloc(56)
+            base.putWord(s, base.nameAddress(id))
+            base.putWord(s + 8, name.length)
+            base.putWord(s + 16, base.getWord(cell + 8))
+            base.putWord(s + 24, if flags & WEAK != 0 { 2 } else if flags & GLOBAL != 0 { 1 } else { 0 })
+            base.putWord(s + 32, base.getWord(cell + 24))
+            base.putWord(s + 40, base.getWord(cell + 32))
+            base.putWord(s + 48, 0)
+            if last == 0 { fileSymbols = s } else { base.putWord(last + 48, s) }
+            last = s
+        }
+        cell = base.getWord(cell + 40)
+    }
+}
+
+// Whether `name` is a `.set` constant.
+fn isConstant(name: []const u8) -> bool {
+    const cell = labelCell(base.intern(name), false)
+    return cell != 0 && base.getWord(cell + 16) & CONSTANT != 0
+}
+
+fn isSymbolStart(c: u8) -> bool { return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 46 || c == 36 }
+
+// A name a symbol can have: a letter, `_`, `.` or `$` first, then those
+// and digits.
+fn isSymbol(name: []const u8) -> bool {
+    if name.length == 0 || isDigit(name[0]) { return false }
+    for c in name {
+        if !isWordChar(c) { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Operands
+
+fn readOperands(text: []const u8, jump: bool) -> bool {
+    operandCount = 0
+    indirect = false
+    if text.length == 0 { return true }
+    var start: usize = 0
+    var depth: i64 = 0
+    var i: usize = 0
+    while i <= text.length {
+        if i < text.length && text[i] == 40 { depth += 1 }
+        if i < text.length && text[i] == 41 { depth -= 1 }
+        if i == text.length || (text[i] == 44 && depth == 0) {
+            if operandCount == MAX_OPERANDS { return fail("too many operands") }
+            if !operand(trim(text[start..i]), operandCount, jump) { return false }
+            operandCount += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn clear(op: usize) -> void {
+    var k: usize = 0
+    while k < OPERAND {
+        base.putWord(operands + op * OPERAND + k, 0)
+        k += 8
+    }
+    setField(op, 24, -1)
+    setField(op, 32, -1)
+    setField(op, 40, 1)
+}
+
+// A displacement or value naming a symbol: `f`, `f+8`, `8+f`, `f-4`,
+// `f@GOTPCREL`, `f@plt`: (whether it is one, the symbol's text address
+// and length, the modifier, the constant).
+fn symbolic(text: []const u8) -> (bool, usize, usize, i64, i64) {
+    var i: usize = 0
+    while i < text.length {
+        const c = text[i]
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 46 || c == 36 {
+            if i > 0 && (isWordChar(text[i - 1])) {
+                i += 1
+                continue
+            }
+            var e = i
+            while e < text.length && isWordChar(text[e]) { e += 1 }
+            const name = text[i..e]
+            if isConstant(name) {
+                i = e
+                continue
+            }
+            var after = e
+            var modifier = MOD_NONE
+            if after < text.length && text[after] == 64 {
+                var m = after + 1
+                while m < text.length && isWordChar(text[m]) { m += 1 }
+                const word = lower(text[after + 1..m])
+                if base.same(word, "plt") {
+                    modifier = MOD_PLT
+                } else if base.same(word, "gotpcrel") {
+                    modifier = MOD_GOTPCREL
+                } else {
+                    return -> (false, 0, 0, 0, 0)
+                }
+                after = m
+            }
+            // The rest a constant, the symbol's place 0.
+            const rest = base.join(base.join(text[0..i], "0"), text[after..text.length])
+            const value = number(rest)
+            if !value.0 { return -> (false, 0, 0, 0, 0) }
+            return -> (true, base.keep(name), name.length, modifier, value.1)
+        }
+        if c == 39 {
+            // ('c': a character constant, no symbol.)
+            i += 3
+            continue
+        }
+        if isDigit(c) {
+            while i < text.length && isWordChar(text[i]) { i += 1 }
+            continue
+        }
+        i += 1
+    }
+    return -> (false, 0, 0, 0, 0)
+}
+
+fn operand(raw: []const u8, op: usize, jump: bool) -> bool {
+    clear(op)
+    var text = raw
+    if text.length == 0 { return fail("an operand is missing") }
+    if text[0] == 42 {
+        indirect = true
+        text = trim(text[1..text.length])
+    }
+    // `%gs:8`, `%fs:(%rax)`: a segment override on a memory operand.
+    var segmentPrefix: i64 = 0
+    if text.length > 4 && text[0] == 37 && text[3] == 58 {
+        const segment = indexIn(lower(text[1..3]), SEGMENTS)
+        if segment >= 0 {
+            segmentPrefix = nth(SEGMENT_PREFIXES, segment)
+            text = trim(text[4..text.length])
+            if text.length == 0 { return fail(base.join("an operand is missing after ", raw)) }
+        }
+    }
+    if text[0] == 37 {
+        if !readRegister(text[1..text.length], op) { return fail(base.join("not a register: ", text)) }
+        return true
+    }
+    if text[0] == 36 {
+        const value = number(text[1..text.length])
+        if value.0 {
+            setField(op, 0, @intCast(i64, IMM))
+            setField(op, 48, value.1)
+            return true
+        }
+        const s = symbolic(text[1..text.length])
+        if !s.0 || !fileMode { return fail(base.join("not a constant: ", text)) }
+        setField(op, 0, @intCast(i64, IMM))
+        setField(op, 48, s.4)
+        setField(op, 56, @intCast(i64, s.1))
+        setField(op, 64, @intCast(i64, s.2))
+        setField(op, 88, s.3)
+        return true
+    }
+    // A memory operand: `disp(base, index, scale)`, or a label. (The
+    // registers are the last parentheses; `(0 * 8)(%rsp)`'s first are
+    // the displacement's.)
+    var paren = text.length
+    if text[text.length - 1] == 41 {
+        var depth: i64 = 0
+        var k = text.length
+        while k > 0 {
+            k -= 1
+            if text[k] == 41 { depth += 1 }
+            if text[k] == 40 {
+                depth -= 1
+                if depth == 0 { break }
+            }
+        }
+        const inner = trim(text[k + 1..text.length - 1])
+        if depth == 0 && (inner.length == 0 || inner[0] == 37 || inner[0] == 44) { paren = k }
+    }
+    if paren == text.length && jump && !indirect {
+        setField(op, 0, @intCast(i64, LABEL))
+        var name = text
+        if name.length > 4 && base.same(lower(name[name.length - 4..name.length]), "@plt") {
+            name = name[0..name.length - 4]
+            setField(op, 88, MOD_PLT)
+        }
+        setField(op, 56, @intCast(i64, base.keep(name)))
+        setField(op, 64, @intCast(i64, name.length))
+        return true
+    }
+    setField(op, 0, @intCast(i64, MEM))
+    setField(op, 96, segmentPrefix)
+    const dispText = trim(text[0..paren])
+    if dispText.length > 0 {
+        const disp = number(dispText)
+        if disp.0 {
+            setField(op, 48, disp.1)
+        } else {
+            const s = symbolic(dispText)
+            if !s.0 { return fail(base.join("not a displacement: ", text)) }
+            setField(op, 48, s.4)
+            setField(op, 56, @intCast(i64, s.1))
+            setField(op, 64, @intCast(i64, s.2))
+            setField(op, 88, s.3)
+        }
+    }
+    if paren == text.length { return true }
+    var close = text.length
+    while close > paren && text[close - 1] != 41 { close -= 1 }
+    if close <= paren { return fail(base.join("a memory operand without its `)`: ", text)) }
+    const inner = text[paren + 1..close - 1]
+    // The parts: base, index, scale.
+    var part: usize = 0
+    var s: usize = 0
+    var j: usize = 0
+    while j <= inner.length {
+        if j == inner.length || inner[j] == 44 {
+            const piece = trim(inner[s..j])
+            if piece.length > 0 {
+                if part == 2 {
+                    const scale = number(piece)
+                    if !scale.0 || !(scale.1 == 1 || scale.1 == 2 || scale.1 == 4 || scale.1 == 8) { return fail(base.join("not a scale: ", piece)) }
+                    setField(op, 40, scale.1)
+                } else {
+                    if piece[0] != 37 { return fail(base.join("not a register: ", piece)) }
+                    const r = registerNumber(piece[1..piece.length])
+                    if r.0 < 0 || (r.1 != 8 && r.1 != 4 && r.0 != 16) { return fail(base.join("not an address register: ", piece)) }
+                    // (32-bit addresses: the 0x67 prefix.)
+                    if r.1 == 4 { setField(op, 72, 1) }
+                    setField(op, if part == 0 { 24 } else { 32 }, r.0)
+                }
+            }
+            part += 1
+            s = j + 1
+        }
+        j += 1
+    }
+    return true
+}
+
+// Whether operand `op` names a symbol (its displacement or value).
+fn hasSymbol(op: usize) -> bool { return field(op, 64) != 0 }
+
+const NAMES64 = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15"
+const NAMES32 = "eax ecx edx ebx esp ebp esi edi r8d r9d r10d r11d r12d r13d r14d r15d"
+const NAMES16 = "ax cx dx bx sp bp si di r8w r9w r10w r11w r12w r13w r14w r15w"
+const NAMES8 = "al cl dl bl spl bpl sil dil r8b r9b r10b r11b r12b r13b r14b r15b"
+const NAMES8L = "al cl dl bl spl bpl sil dil r8l r9l r10l r11l r12l r13l r14l r15l"
+const HIGH8 = "ah ch dh bh"
+// The segment registers in their encoding's order, and their override
+// prefixes.
+const SEGMENTS = "es cs ss ds fs gs"
+const SEGMENT_PREFIXES = "38 46 54 62 100 101"
+
+// The position of `name` among the blank-separated `list`, -1 for none.
+fn indexIn(name: []const u8, list: []const u8) -> i64 {
+    var index: i64 = 0
+    var s: usize = 0
+    var i: usize = 0
+    while i <= list.length {
+        if i == list.length || list[i] == 32 {
+            if base.same(list[s..i], name) { return index }
+            index += 1
+            s = i + 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+// A general register's number and size (rip: 16, size 8), -1 for none.
+fn registerNumber(raw: []const u8) -> (i64, i64) {
+    const name = lower(raw)
+    var r = indexIn(name, NAMES64)
+    if r >= 0 { return -> (r, 8) }
+    if base.same(name, "rip") { return -> (16, 8) }
+    r = indexIn(name, NAMES32)
+    if r >= 0 { return -> (r, 4) }
+    r = indexIn(name, NAMES16)
+    if r >= 0 { return -> (r, 2) }
+    r = indexIn(name, NAMES8)
+    if r < 0 { r = indexIn(name, NAMES8L) }
+    if r >= 0 { return -> (r, 1) }
+    return -> (-1, 0)
+}
+
+fn readRegister(raw: []const u8, op: usize) -> bool {
+    const name = lower(trim(raw))
+    if name.length >= 4 && (base.startsWith(name, "xmm") || base.startsWith(name, "ymm")) {
+        const x = number(name[3..name.length])
+        if !x.0 || x.1 < 0 || x.1 > 15 { return false }
+        setField(op, 0, @intCast(i64, XMM))
+        setField(op, 8, x.1)
+        setField(op, 16, if name[0] == 121 { 32 } else { 16 })
+        return true
+    }
+    const high = indexIn(name, HIGH8)
+    if high >= 0 {
+        setField(op, 0, @intCast(i64, REG))
+        setField(op, 8, high + 4)
+        setField(op, 16, 1)
+        setField(op, 80, 1)
+        return true
+    }
+    if name.length == 3 && name[0] == 99 && name[1] == 114 && isDigit(name[2]) {
+        setField(op, 0, @intCast(i64, CREG))
+        setField(op, 8, @intCast(i64, name[2] - 48))
+        setField(op, 16, if mode == 64 { 8 } else { 4 })
+        return true
+    }
+    const segment = indexIn(name, SEGMENTS)
+    if segment >= 0 {
+        setField(op, 0, @intCast(i64, SREG))
+        setField(op, 8, segment)
+        setField(op, 16, 2)
+        return true
+    }
+    const r = registerNumber(name)
+    if r.0 < 0 || r.0 == 16 { return false }
+    setField(op, 0, @intCast(i64, REG))
+    setField(op, 8, r.0)
+    setField(op, 16, r.1)
+    if r.1 == 1 && r.0 >= 4 && r.0 <= 7 { setField(op, 72, 1) }
+    return true
+}
+
+// A constant: numbers (decimal, 0x hex, 0b binary, 0 octal, 'c') with
+// + - * << >> & | ~ and parentheses.
+fn number(raw: []const u8) -> (bool, i64) {
+    const text = trim(raw)
+    if text.length == 0 { return -> (false, 0) }
+    numberTextAt = base.keep(text)
+    numberLength = text.length
+    numberAt = 0
+    numberFailed = false
+    const v = orExpression()
+    skipBlanks()
+    if numberFailed || numberAt != numberLength { return -> (false, 0) }
+    return -> (true, v)
+}
+
+var numberTextAt: usize = 0
+var numberLength: usize = 0
+var numberAt: usize = 0
+var numberFailed = false
+
+fn numberChar(at: usize) -> u8 { return base.get8(numberTextAt + at) }
+
+fn skipBlanks() -> void { while numberAt < numberLength && isSpace(numberChar(numberAt)) { numberAt += 1 } }
+
+fn peekIs(c: u8) -> bool {
+    skipBlanks()
+    return numberAt < numberLength && numberChar(numberAt) == c
+}
+
+fn orExpression() -> i64 {
+    var v = andExpression()
+    while peekIs(124) {
+        numberAt += 1
+        v = v | andExpression()
+    }
+    return v
+}
+
+fn andExpression() -> i64 {
+    var v = shiftExpression()
+    while peekIs(38) {
+        numberAt += 1
+        v = v & shiftExpression()
+    }
+    return v
+}
+
+fn shiftExpression() -> i64 {
+    var v = sumExpression()
+    while true {
+        if peekIs(60) && numberAt + 1 < numberLength && numberChar(numberAt + 1) == 60 {
+            numberAt += 2
+            v = v << @intCast(u6, sumExpression() & 63)
+        } else if peekIs(62) && numberAt + 1 < numberLength && numberChar(numberAt + 1) == 62 {
+            numberAt += 2
+            v = v >> @intCast(u6, sumExpression() & 63)
+        } else {
+            return v
+        }
+    }
+    return v
+}
+
+fn sumExpression() -> i64 {
+    var v = productExpression()
+    while true {
+        if peekIs(43) {
+            numberAt += 1
+            v = v +% productExpression()
+        } else if peekIs(45) {
+            numberAt += 1
+            v = v -% productExpression()
+        } else {
+            return v
+        }
+    }
+    return v
+}
+
+fn productExpression() -> i64 {
+    var v = unaryExpression()
+    while peekIs(42) {
+        numberAt += 1
+        v = v *% unaryExpression()
+    }
+    return v
+}
+
+fn unaryExpression() -> i64 {
+    if peekIs(45) {
+        numberAt += 1
+        return 0 -% unaryExpression()
+    }
+    if peekIs(43) {
+        numberAt += 1
+        return unaryExpression()
+    }
+    if peekIs(126) {
+        numberAt += 1
+        return ~unaryExpression()
+    }
+    if peekIs(40) {
+        numberAt += 1
+        const v = orExpression()
+        if !peekIs(41) {
+            numberFailed = true
+            return 0
+        }
+        numberAt += 1
+        return v
+    }
+    if peekIs(39) {
+        if numberAt + 2 < numberLength && numberChar(numberAt + 2) == 39 {
+            const c = numberChar(numberAt + 1)
+            numberAt += 3
+            return @intCast(i64, c)
+        }
+        numberFailed = true
+        return 0
+    }
+    skipBlanks()
+    if numberAt < numberLength && isSymbolStart(numberChar(numberAt)) {
+        // A `.set` constant.
+        const start = numberAt
+        while numberAt < numberLength && isWordChar(numberChar(numberAt)) { numberAt += 1 }
+        const name = base.bytes(numberTextAt + start, numberAt - start)
+        const cell = labelCell(base.intern(name), false)
+        if cell == 0 || base.getWord(cell + 16) & CONSTANT == 0 {
+            numberFailed = true
+            return 0
+        }
+        return @bitCast(i64, base.getWord(cell + 8))
+    }
+    if numberAt >= numberLength || !isDigit(numberChar(numberAt)) {
+        numberFailed = true
+        return 0
+    }
+    var radix: u64 = 10
+    if numberChar(numberAt) == 48 && numberAt + 1 < numberLength {
+        const x = numberChar(numberAt + 1)
+        if x == 120 || x == 88 {
+            radix = 16
+            numberAt += 2
+        } else if x == 98 || x == 66 {
+            radix = 2
+            numberAt += 2
+        } else if isDigit(x) {
+            radix = 8
+            numberAt += 1
+        }
+    }
+    var v: u64 = 0
+    var digits: u32 = 0
+    while numberAt < numberLength {
+        const c = numberChar(numberAt)
+        var d: u64 = 99
+        if c >= 48 && c <= 57 { d = @intCast(u64, c - 48) }
+        if c >= 97 && c <= 102 { d = @intCast(u64, c - 97) + 10 }
+        if c >= 65 && c <= 70 { d = @intCast(u64, c - 65) + 10 }
+        if d >= radix { break }
+        v = v *% radix +% d
+        digits += 1
+        numberAt += 1
+    }
+    if digits == 0 && radix != 8 { numberFailed = true }
+    return @bitCast(i64, v)
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+
+fn fits8(v: i64) -> bool { return v >= -128 && v <= 127 }
+fn fits32(v: i64) -> bool { return v >= -2147483648 && v <= 2147483647 }
+
+// Whether operand `op` is a byte register needing REX (spl..dil).
+fn byteRex(op: i64) -> bool {
+    if op < 0 { return false }
+    const o = @intCast(usize, op)
+    return kindOf(o) == REG && field(o, 72) != 0
+}
+
+// An instruction with a ModRM byte: the `prefix` (0x66, 0xF2, 0xF3 or
+// 0), a 0x66 for 16-bit operands, REX (W for 64-bit), the opcode bytes
+// (`length` of them, the first in the high byte), the ModRM with
+// `regField` and the register or memory operand `rm`, and its SIB and
+// displacement. `regOp` is the operand in the reg field, -1 for none.
+fn encode(prefix: i64, size: i64, opcode: i64, length: i64, regField: i64, rm: usize, regOp: i64) -> void {
+    if kindOf(rm) == MEM && field(rm, 96) != 0 { emit(field(rm, 96)) }
+    if kindOf(rm) == MEM && field(rm, 72) != 0 && mode == 64 { emit(103) }
+    // (The operand-size prefix: 16-bit operands, or 32-bit ones in
+    // 16-bit code.)
+    if (size == 2 && mode != 16) || (size == 4 && mode == 16) { emit(102) }
+    if prefix != 0 { emit(prefix) }
+    var rex: i64 = 0
+    if size == 8 { rex = rex | 8 }
+    if regField >= 8 { rex = rex | 4 }
+    const k = kindOf(rm)
+    if k == REG || k == XMM {
+        if regOf(rm) >= 8 { rex = rex | 1 }
+    } else {
+        if field(rm, 32) >= 8 { rex = rex | 2 }
+        if field(rm, 24) >= 8 && field(rm, 24) != 16 { rex = rex | 1 }
+    }
+    if mode == 64 && (rex != 0 || byteRex(@intCast(i64, rm)) || byteRex(regOp)) { emit(64 | rex) }
+    var i: i64 = length - 1
+    while i >= 0 {
+        emit((opcode >> @intCast(u6, i * 8)) & 255)
+        i -= 1
+    }
+    modrm(regField & 7, rm)
+}
+
+fn modrm(regField: i64, rm: usize) -> void {
+    const k = kindOf(rm)
+    if k == REG || k == XMM {
+        emit(192 | (regField << 3) | (regOf(rm) & 7))
+        return
+    }
+    const b = field(rm, 24)
+    const index = field(rm, 32)
+    const disp = field(rm, 48)
+    var ss: i64 = 0
+    const scale = field(rm, 40)
+    if scale == 2 { ss = 1 }
+    if scale == 4 { ss = 2 }
+    if scale == 8 { ss = 3 }
+    if b == 16 {
+        // disp(%rip)
+        emit((regField << 3) | 5)
+        displacement(rm, F_RIP)
+        return
+    }
+    if b < 0 && index < 0 && mode == 16 {
+        // 16-bit code: an absolute disp16.
+        emit((regField << 3) | 6)
+        if hasSymbol(rm) {
+            const cell = addFixup(@intCast(usize, field(rm, 56)), @intCast(usize, field(rm, 64)), 2, F_ABS, field(rm, 48), field(rm, 88))
+            base.putWord(cell + 88, openFixups)
+            openFixups = cell
+            emitWide(0, 2)
+        } else {
+            emitWide(field(rm, 48), 2)
+        }
+        return
+    }
+    if b < 0 {
+        // No base: disp32 with a SIB (index or none).
+        emit((regField << 3) | 4)
+        const noBase = if index >= 0 { index & 7 } else { 4 }
+        emit((ss << 6) | (noBase << 3) | 5)
+        displacement(rm, F_ABS)
+        return
+    }
+    var mode: i64 = 2
+    if hasSymbol(rm) {
+        mode = 2
+    } else if disp == 0 && (b & 7) != 5 { mode = 0 } else if fits8(disp) { mode = 1 }
+    if index < 0 && (b & 7) != 4 {
+        emit((mode << 6) | (regField << 3) | (b & 7))
+    } else {
+        emit((mode << 6) | (regField << 3) | 4)
+        const indexBits = if index >= 0 { index & 7 } else { 4 }
+        emit((ss << 6) | (indexBits << 3) | (b & 7))
+    }
+    if mode == 1 { emitWide(disp, 1) }
+    if mode == 2 { displacement(rm, F_ABS) }
+}
+
+// The 32-bit displacement of memory operand `rm`: its number, or a
+// symbol's place to resolve (RIP-relative, at the instruction's end; or
+// an address, sign-extended).
+fn displacement(rm: usize, kind: u64) -> void {
+    if !hasSymbol(rm) {
+        emitWide(field(rm, 48), 4)
+        return
+    }
+    const cell = addFixup(@intCast(usize, field(rm, 56)), @intCast(usize, field(rm, 64)), 4, kind, field(rm, 48), field(rm, 88))
+    base.putWord(cell + 96, 1)
+    base.putWord(cell + 88, openFixups)
+    openFixups = cell
+    emitWide(0, 4)
+}
+
+// The operation's size: the suffix's, else a general register
+// operand's (the last's first).
+fn operationSize(suffix: i64) -> i64 {
+    if suffix != 0 { return suffix }
+    var i = operandCount
+    while i > 0 {
+        i -= 1
+        if kindOf(i) == REG { return sizeOf(i) }
+    }
+    return 0
+}
+
+fn suffixSize(c: u8) -> i64 {
+    if c == 98 { return 1 }
+    if c == 119 { return 2 }
+    if c == 108 { return 4 }
+    if c == 113 { return 8 }
+    return 0
+}
+
+// `mnemonic` is `stem` with a size suffix or none: the suffix's size
+// (0 for none), -1 when it is not.
+fn stemSize(mnemonic: []const u8, stem: []const u8) -> i64 {
+    if base.same(mnemonic, stem) { return 0 }
+    if mnemonic.length == stem.length + 1 && base.startsWith(mnemonic, stem) {
+        const s = suffixSize(mnemonic[stem.length])
+        if s != 0 { return s }
+    }
+    return -1
+}
+
+const CONDITIONS = "o no b ae e ne be a s ns p np l ge le g"
+// The aliases, in the order of their codes' list below.
+const ALIASES = "c nae nb nc z nz na nbe pe po nge nl ng nle"
+const ALIAS_CODES = "2 2 3 3 4 5 6 7 10 11 12 13 14 15"
+
+fn conditionCode(name: []const u8) -> i64 {
+    const c = indexIn(name, CONDITIONS)
+    if c >= 0 { return c }
+    const a = indexIn(name, ALIASES)
+    if a < 0 { return -1 }
+    // The a-th number of ALIAS_CODES.
+    var index: i64 = 0
+    var s: usize = 0
+    var i: usize = 0
+    while i <= ALIAS_CODES.length {
+        if i == ALIAS_CODES.length || ALIAS_CODES[i] == 32 {
+            if index == a { return number(ALIAS_CODES[s..i]).1 }
+            index += 1
+            s = i + 1
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn need(count: usize, mnemonic: []const u8) -> bool {
+    if operandCount != count { return fail(base.join("the wrong number of operands for ", mnemonic)) }
+    return true
+}
+
+fn sizeKnown(size: i64, mnemonic: []const u8) -> bool {
+    if size == 0 { return fail(base.join("the operand size is not told: ", mnemonic)) }
+    return true
+}
+
+fn isRM(op: usize) -> bool { return kindOf(op) == REG || kindOf(op) == MEM }
+
+// The immediate of `size` bytes (at most 4: sign-extended for 8).
+fn immediate(v: i64, size: i64) -> void { emitWide(v, if size == 8 { 4 } else { size }) }
+
+const FIXED = "nop pause mfence lfence sfence int3 ud2 cpuid rdtsc rdtscp xgetbv xsetbv hlt leave ret retq cqo cqto cdq cltd cltq cdqe cwtl stosb stosw stosl stosd stosq movsb movsw movsl movsd movsq lodsb lodsw lodsl lodsq scasb scasw scasl scasq cmpsb cmpsw cmpsl cmpsq clc stc cld std pushfq popfq syscall pushf popf cli sti swapgs rdmsr wrmsr iretq iret iretl lretq lret lretl"
+const FIXED_BYTES = "90 f390 0faef0 0faee8 0faef8 cc 0f0b 0fa2 0f31 0f01f9 0f01d0 0f01d1 f4 c9 c3 c3 4899 4899 99 99 4898 4898 98 aa 66ab ab ab 48ab a4 66a5 a5 a5 48a5 ac 66ad ad 48ad ae 66af af 48af a6 66a7 a7 48a7 f8 f9 fc fd 9c 9d 0f05 9c 9d fa fb 0f01f8 0f32 0f30 48cf cf cf 48cb cb cb"
+
+fn hexDigit(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return @intCast(i64, c - 48) }
+    return @intCast(i64, c - 97) + 10
+}
+
+fn fixed(mnemonic: []const u8) -> bool {
+    const at = indexIn(mnemonic, FIXED)
+    if at < 0 { return false }
+    var index: i64 = 0
+    var s: usize = 0
+    var i: usize = 0
+    while i <= FIXED_BYTES.length {
+        if i == FIXED_BYTES.length || FIXED_BYTES[i] == 32 {
+            if index == at {
+                var j = s
+                while j + 1 < i {
+                    emit(hexDigit(FIXED_BYTES[j]) * 16 + hexDigit(FIXED_BYTES[j + 1]))
+                    j += 2
+                }
+                return true
+            }
+            index += 1
+            s = i + 1
+        }
+        i += 1
+    }
+    return false
+}
+
+const ALU = "add or adc sbb and sub xor cmp"
+const UNARY = "inc dec not neg mul imul div idiv"
+const UNARY_FIELDS = "0 1 2 3 4 5 6 7"
+const SHIFTS = "rol ror rcl rcr shl shr sal sar"
+const SHIFT_FIELDS = "0 1 2 3 4 5 4 7"
+
+// The `which`th blank-separated number of `list`.
+fn nth(list: []const u8, which: i64) -> i64 {
+    var index: i64 = 0
+    var s: usize = 0
+    var i: usize = 0
+    while i <= list.length {
+        if i == list.length || list[i] == 32 {
+            if index == which { return number(list[s..i]).1 }
+            index += 1
+            s = i + 1
+        }
+        i += 1
+    }
+    return 0
+}
+
+// A mnemonic among the blank-separated stems, with a size suffix or
+// none: (the stem's position, the suffix's size); -1 for none.
+fn stemIn(mnemonic: []const u8, list: []const u8) -> (i64, i64) {
+    var index: i64 = 0
+    var s: usize = 0
+    var i: usize = 0
+    while i <= list.length {
+        if i == list.length || list[i] == 32 {
+            const size = stemSize(mnemonic, list[s..i])
+            if size >= 0 { return -> (index, size) }
+            index += 1
+            s = i + 1
+        }
+        i += 1
+    }
+    return -> (-1, 0)
+}
+
+fn instruction(mnemonic: []const u8) -> bool {
+    if operandCount == 0 && fixed(mnemonic) { return true }
+    if base.same(mnemonic, "int") && operandCount == 1 && kindOf(0) == IMM {
+        // (GNU as makes `int $3` int3's CC.)
+        if field(0, 48) == 3 {
+            emit(204)
+        } else {
+            emit(205)
+            emit(field(0, 48))
+        }
+        return true
+    }
+    // `movabs $symbol, %reg`: the address, a relocation (top-level
+    // assembly).
+    if operandCount == 2 && kindOf(0) == IMM && hasSymbol(0) && kindOf(1) == REG && sizeOf(1) == 8 && mode == 64 && stemSize(mnemonic, "mov") >= 0 || operandCount == 2 && kindOf(0) == IMM && hasSymbol(0) && kindOf(1) == REG && sizeOf(1) == 8 && mode == 64 && stemSize(mnemonic, "movabs") >= 0 {
+        if !fileMode { return fail("a symbol as an immediate is not supported in inline assembly") }
+        var rex: i64 = 72
+        if regOf(1) >= 8 { rex = rex | 1 }
+        emit(rex)
+        emit(184 + (regOf(1) & 7))
+        const ignored = addFixup(@intCast(usize, field(0, 56)), @intCast(usize, field(0, 64)), 8, F_ABS, field(0, 48), field(0, 88))
+        emitWide(0, 8)
+        return true
+    }
+    if system(mnemonic) { return problemLength == 0 }
+    // Jumps.
+    var at: usize = 0
+    while at < operandCount {
+        if kindOf(at) == IMM && hasSymbol(at) { return fail(base.join("a symbol as an immediate is not supported: ", mnemonic)) }
+        at += 1
+    }
+    if base.same(mnemonic, "jmp") || base.same(mnemonic, "jmpq") {
+        if !need(1, mnemonic) { return false }
+        if kindOf(0) == LABEL {
+            jumpTo(0, 235, 233, false)
+            return true
+        }
+        encode(0, 4, 255, 1, 4, 0, -1)
+        return true
+    }
+    if base.same(mnemonic, "call") || base.same(mnemonic, "callq") {
+        if !need(1, mnemonic) { return false }
+        if kindOf(0) == LABEL {
+            // A label of the text, else a symbol (resolve).
+            jumpTo(0, 232, 232, true)
+            return true
+        }
+        encode(0, 4, 255, 1, 2, 0, -1)
+        return true
+    }
+    if mnemonic.length >= 2 && mnemonic[0] == 106 {
+        const cc = conditionCode(mnemonic[1..mnemonic.length])
+        if cc >= 0 {
+            if !need(1, mnemonic) { return false }
+            if kindOf(0) != LABEL { return fail("a conditional jump to a label is needed") }
+            jumpTo(0, 112 + cc, 3968 + cc, false)
+            return true
+        }
+    }
+    if mnemonic.length > 3 && base.startsWith(mnemonic, "set") {
+        const cc = conditionCode(mnemonic[3..mnemonic.length])
+        if cc >= 0 {
+            if !need(1, mnemonic) { return false }
+            encode(0, 1, 3984 + cc, 2, 0, 0, -1)
+            return true
+        }
+    }
+    if mnemonic.length > 4 && base.startsWith(mnemonic, "cmov") {
+        var cc = conditionCode(mnemonic[4..mnemonic.length])
+        var cmovSize: i64 = 0
+        if cc < 0 && suffixSize(mnemonic[mnemonic.length - 1]) != 0 {
+            cc = conditionCode(mnemonic[4..mnemonic.length - 1])
+            cmovSize = suffixSize(mnemonic[mnemonic.length - 1])
+        }
+        if cc >= 0 {
+            if !need(2, mnemonic) || kindOf(1) != REG { return fail("cmov needs a register destination") }
+            encode(0, operationSize(cmovSize), 3904 + cc, 2, regOf(1), 0, 1)
+            return true
+        }
+    }
+    const alu = stemIn(mnemonic, ALU)
+    if alu.0 >= 0 { return aluInstruction(alu.0, alu.1, mnemonic) }
+    const unary = stemIn(mnemonic, UNARY)
+    if unary.0 >= 0 {
+        // imul with two or three operands.
+        if unary.0 == 5 && operandCount >= 2 { return imul(unary.1, mnemonic) }
+        if !need(1, mnemonic) { return false }
+        const unarySize = operationSize(unary.1)
+        if !sizeKnown(unarySize, mnemonic) { return false }
+        var group: i64 = if unarySize == 1 { 246 } else { 247 }
+        if unary.0 <= 1 { group = if unarySize == 1 { 254 } else { 255 } }
+        encode(0, unarySize, group, 1, nth(UNARY_FIELDS, unary.0), 0, -1)
+        return true
+    }
+    const shift = stemIn(mnemonic, SHIFTS)
+    if shift.0 >= 0 { return shiftInstruction(nth(SHIFT_FIELDS, shift.0), shift.1, mnemonic) }
+    var size = stemSize(mnemonic, "mov")
+    if size >= 0 { return mov(size, mnemonic) }
+    size = stemSize(mnemonic, "movabs")
+    if size >= 0 { return mov(size, mnemonic) }
+    size = stemSize(mnemonic, "test")
+    if size >= 0 { return testInstruction(size, mnemonic) }
+    size = stemSize(mnemonic, "lea")
+    if size >= 0 {
+        if !need(2, mnemonic) || kindOf(0) != MEM || kindOf(1) != REG { return fail("lea needs a memory operand and a register") }
+        encode(0, sizeOf(1), 141, 1, regOf(1), 0, 1)
+        return true
+    }
+    size = stemSize(mnemonic, "xchg")
+    if size >= 0 {
+        if need(2, mnemonic) && kindOf(0) == REG && kindOf(1) == REG && sizeOf(0) >= 2 && (regOf(0) == 0 || regOf(1) == 0) && !(regOf(0) == 0 && regOf(1) == 0 && sizeOf(0) != 8) {
+            // xchg with the accumulator: 90+r (GNU as's form; xchg
+            // %eax,%eax stays 87 C0, 90 being nop).
+            const other = if regOf(0) == 0 { regOf(1) } else { regOf(0) }
+            const xsize = sizeOf(0)
+            if xsize == 2 { emit(102) }
+            var rex: i64 = 0
+            if xsize == 8 { rex = rex | 8 }
+            if other >= 8 { rex = rex | 1 }
+            if rex != 0 { emit(64 | rex) }
+            emit(144 + (other & 7))
+            return true
+        }
+        return regMem(size, 134, 1, mnemonic, true)
+    }
+    size = stemSize(mnemonic, "cmpxchg")
+    if size >= 0 { return regMem(size, 4016, 2, mnemonic, false) }
+    size = stemSize(mnemonic, "xadd")
+    if size >= 0 { return regMem(size, 4032, 2, mnemonic, false) }
+    size = stemSize(mnemonic, "push")
+    if size >= 0 { return pushPop(true, mnemonic) }
+    size = stemSize(mnemonic, "pop")
+    if size >= 0 { return pushPop(false, mnemonic) }
+    if extend(mnemonic) { return problemLength == 0 }
+    if bits(mnemonic) { return problemLength == 0 }
+    if avx(mnemonic) { return problemLength == 0 }
+    if vexPacked(mnemonic) { return problemLength == 0 }
+    if sseImmediate(mnemonic) { return problemLength == 0 }
+    if sse(mnemonic) { return problemLength == 0 }
+    return fail(base.join("an instruction the inline assembler does not know: ", mnemonic))
+}
+
+fn aluInstruction(n: i64, suffix: i64, mnemonic: []const u8) -> bool {
+    if !need(2, mnemonic) { return false }
+    const size = operationSize(suffix)
+    if !sizeKnown(size, mnemonic) { return false }
+    if kindOf(0) == IMM {
+        const v = field(0, 48)
+        if kindOf(1) == REG && regOf(1) == 0 && field(1, 80) == 0 && (size == 1 || !fits8(v)) {
+            // The accumulator's short form (GNU as's): add $1000, %eax.
+            if size == 2 { emit(102) }
+            if size == 8 { emit(72) }
+            emit(n * 8 + (if size == 1 { 4 } else { 5 }))
+            immediate(v, if size == 1 { 1 } else if size == 2 { 2 } else { 4 })
+            return true
+        }
+        if size == 1 {
+            encode(0, size, 128, 1, n, 1, -1)
+            immediate(v, 1)
+        } else if fits8(v) {
+            encode(0, size, 131, 1, n, 1, -1)
+            immediate(v, 1)
+        } else {
+            encode(0, size, 129, 1, n, 1, -1)
+            immediate(v, if size == 2 { 2 } else { 4 })
+        }
+        return true
+    }
+    if kindOf(0) == REG && isRM(1) {
+        encode(0, size, n * 8 + (if size == 1 { 0 } else { 1 }), 1, regOf(0), 1, 0)
+        return true
+    }
+    if kindOf(0) == MEM && kindOf(1) == REG {
+        encode(0, size, n * 8 + (if size == 1 { 2 } else { 3 }), 1, regOf(1), 0, 1)
+        return true
+    }
+    return fail(base.join("these operands are not supported for ", mnemonic))
+}
+
+fn imul(suffix: i64, mnemonic: []const u8) -> bool {
+    const size = operationSize(suffix)
+    if operandCount == 2 && kindOf(0) != IMM {
+        if kindOf(1) != REG || !isRM(0) { return fail("imul needs a register destination") }
+        encode(0, size, 4015, 2, regOf(1), 0, 1)
+        return true
+    }
+    // (`imul $imm, %reg`: the register both source and destination.)
+    const source: usize = if operandCount == 2 { 1 } else { 1 }
+    const destination: usize = if operandCount == 2 { 1 } else { 2 }
+    if kindOf(0) != IMM || !isRM(source) || kindOf(destination) != REG { return fail("imul $imm, r/m, reg is needed") }
+    const v = field(0, 48)
+    if fits8(v) {
+        encode(0, size, 107, 1, regOf(destination), source, @intCast(i64, destination))
+        immediate(v, 1)
+    } else {
+        encode(0, size, 105, 1, regOf(destination), source, @intCast(i64, destination))
+        immediate(v, if size == 2 { 2 } else { 4 })
+    }
+    return true
+}
+
+fn shiftInstruction(digit: i64, suffix: i64, mnemonic: []const u8) -> bool {
+    // `shl %reg` alone: by one.
+    const target: usize = if operandCount == 1 { 0 } else { 1 }
+    if operandCount == 0 || operandCount > 2 { return fail(base.join("the wrong number of operands for ", mnemonic)) }
+    var size = suffix
+    if size == 0 && kindOf(target) == REG { size = sizeOf(target) }
+    if !sizeKnown(size, mnemonic) { return false }
+    if operandCount == 1 || (kindOf(0) == IMM && field(0, 48) == 1) {
+        encode(0, size, if size == 1 { 208 } else { 209 }, 1, digit, target, -1)
+        return true
+    }
+    if kindOf(0) == IMM {
+        encode(0, size, if size == 1 { 192 } else { 193 }, 1, digit, target, -1)
+        immediate(field(0, 48), 1)
+        return true
+    }
+    if kindOf(0) == REG && regOf(0) == 1 && sizeOf(0) == 1 {
+        encode(0, size, if size == 1 { 210 } else { 211 }, 1, digit, target, -1)
+        return true
+    }
+    return fail(base.join("a shift by a constant or %cl is needed: ", mnemonic))
+}
+
+fn mov(suffix: i64, mnemonic: []const u8) -> bool {
+    if !need(2, mnemonic) { return false }
+    // (Moves of xmm registers: movq and movd, below.)
+    if kindOf(0) == XMM || kindOf(1) == XMM { return sse(if suffix == 8 { "movq" } else { "movd" }) }
+    // The control registers (0F 20, 0F 22) and the segment registers
+    // (8C, 8E).
+    if kindOf(0) == CREG || kindOf(1) == CREG {
+        const toControl = kindOf(1) == CREG
+        const control = if toControl { 1 } else { 0 }
+        const general = if toControl { 0 } else { 1 }
+        if kindOf(general) != REG { return fail("a control register moves to or from a general register") }
+        if regOf(general) >= 8 { emit(65) }
+        emit(15)
+        emit(if toControl { 34 } else { 32 })
+        emit(192 | (regOf(control) << 3) | (regOf(general) & 7))
+        return true
+    }
+    if kindOf(0) == SREG || kindOf(1) == SREG {
+        const toSegment = kindOf(1) == SREG
+        const segment = if toSegment { 1 } else { 0 }
+        const other = if toSegment { 0 } else { 1 }
+        if !isRM(other) { return fail("a segment register moves to or from a register or memory") }
+        encode(0, if mode == 16 { 2 } else { 4 }, if toSegment { 142 } else { 140 }, 1, regOf(segment), other, -1)
+        return true
+    }
+    const size = operationSize(suffix)
+    if !sizeKnown(size, mnemonic) { return false }
+    if kindOf(0) == IMM {
+        const v = field(0, 48)
+        if kindOf(1) == REG && size == 8 && !fits32(v) {
+            // movabs $imm64, %reg
+            var rex: i64 = 72
+            if regOf(1) >= 8 { rex = rex | 1 }
+            emit(rex)
+            emit(184 + (regOf(1) & 7))
+            emitWide(v, 8)
+            return true
+        }
+        if kindOf(1) == REG && size == 4 {
+            if mode == 16 { emit(102) }
+            if regOf(1) >= 8 && mode == 64 { emit(65) }
+            emit(184 + (regOf(1) & 7))
+            emitWide(v, 4)
+            return true
+        }
+        encode(0, size, if size == 1 { 198 } else { 199 }, 1, 0, 1, -1)
+        immediate(v, if size == 8 { 4 } else { size })
+        return true
+    }
+    if kindOf(0) == REG && isRM(1) {
+        encode(0, size, if size == 1 { 136 } else { 137 }, 1, regOf(0), 1, 0)
+        return true
+    }
+    if kindOf(0) == MEM && kindOf(1) == REG {
+        encode(0, size, if size == 1 { 138 } else { 139 }, 1, regOf(1), 0, 1)
+        return true
+    }
+    return fail("these operands are not supported for mov")
+}
+
+// Which of the XSAVE family `stem` is: its ModRM reg field (4 xsave, 5
+// xrstor, 6 xsaveopt; 7 for xsavec, 0F C7 /4), plus 8 for its 64 form;
+// -1 for none of them.
+fn xsaveForm(stem: []const u8) -> i64 {
+    var name = stem
+    var wide: i64 = 0
+    if name.length > 2 && name[name.length - 2] == 54 && name[name.length - 1] == 52 {
+        name = name[0..name.length - 2]
+        wide = 8
+    }
+    if base.same(name, "xsave") { return 4 + wide }
+    if base.same(name, "xrstor") { return 5 + wide }
+    if base.same(name, "xsaveopt") { return 6 + wide }
+    if base.same(name, "xsavec") { return 7 + wide }
+    return -1
+}
+
+// The system instructions with operands: lgdt, lidt (a memory operand),
+// ltr (r/m16), invlpg, fxsave, fxrstor, xsave, xsaveopt, xsavec, xrstor
+// (memory; the 64 forms with REX.W: the x87's pointers 64-bit; the
+// XSAVE ones take their states' mask in edx:eax), in and out (the
+// accumulator and %dx or a port), ljmp $selector, $offset (16- and
+// 32-bit code). Whether `mnemonic` is one (then its problem, if any).
+fn system(mnemonic: []const u8) -> bool {
+    var stem = mnemonic
+    if (base.startsWith(stem, "lgdt") || base.startsWith(stem, "lidt") || base.startsWith(stem, "ljmp")) && stem.length == 5 && suffixSize(stem[4]) != 0 { stem = stem[0..4] }
+    if base.same(stem, "lgdt") || base.same(stem, "lidt") {
+        if !need(1, mnemonic) || kindOf(0) != MEM {
+            _ = fail(base.join("a memory operand is needed for ", mnemonic))
+            return true
+        }
+        encode(0, 4, 3841, 2, if base.same(stem, "lgdt") { 2 } else { 3 }, 0, -1)
+        return true
+    }
+    if base.same(stem, "ltr") {
+        if !need(1, mnemonic) || !isRM(0) {
+            _ = fail("a register or memory operand is needed for ltr")
+            return true
+        }
+        encode(0, 4, 3840, 2, 3, 0, -1)
+        return true
+    }
+    if base.same(stem, "invlpg") || base.same(stem, "fxsave") || base.same(stem, "fxrstor") || base.same(stem, "fxsave64") || base.same(stem, "fxrstor64") {
+        if !need(1, mnemonic) || kindOf(0) != MEM {
+            _ = fail(base.join("a memory operand is needed for ", mnemonic))
+            return true
+        }
+        if base.same(stem, "invlpg") {
+            encode(0, 4, 3841, 2, 7, 0, -1)
+        } else {
+            encode(0, if stem.length > 7 { 8 } else { 4 }, 4014, 2, if base.startsWith(stem, "fxsave") { 0 } else { 1 }, 0, -1)
+        }
+        return true
+    }
+    if xsaveForm(stem) >= 0 {
+        if !need(1, mnemonic) || kindOf(0) != MEM {
+            _ = fail(base.join("a memory operand is needed for ", mnemonic))
+            return true
+        }
+        const form = xsaveForm(stem)
+        // 0F AE /4 xsave, /5 xrstor, /6 xsaveopt; 0F C7 /4 xsavec.
+        encode(0, if form >= 8 { 8 } else { 4 }, if form & 7 == 7 { 4039 } else { 4014 }, 2, if form & 7 == 7 { 4 } else { form & 7 }, 0, -1)
+        return true
+    }
+    if stem.length == 3 && (base.startsWith(stem, "in") || base.startsWith(stem, "ou")) || base.same(stem, "outb") || base.same(stem, "outw") || base.same(stem, "outl") {
+        const out = stem[0] == 111
+        const size = suffixSize(stem[stem.length - 1])
+        if size == 0 || size == 8 || !need(2, mnemonic) {
+            _ = fail(base.join("in and out take a size suffix: ", mnemonic))
+            return true
+        }
+        const port = if out { 1 } else { 0 }
+        const accumulator = if out { 0 } else { 1 }
+        if kindOf(accumulator) != REG || regOf(accumulator) != 0 || sizeOf(accumulator) != size || (kindOf(port) != IMM && !(kindOf(port) == REG && regOf(port) == 2 && sizeOf(port) == 2)) {
+            _ = fail(base.join("in and out move between the accumulator and %dx or a port: ", mnemonic))
+            return true
+        }
+        if (size == 2 && mode != 16) || (size == 4 && mode == 16) { emit(102) }
+        if kindOf(port) == IMM {
+            emit((if out { 230 } else { 228 }) + (if size == 1 { 0 } else { 1 }))
+            emit(field(port, 48))
+        } else {
+            emit((if out { 238 } else { 236 }) + (if size == 1 { 0 } else { 1 }))
+        }
+        return true
+    }
+    if base.same(stem, "ljmp") {
+        if mode == 64 || !need(2, mnemonic) || kindOf(0) != IMM || kindOf(1) != IMM || hasSymbol(0) {
+            _ = fail("ljmp $selector, $offset, in 16- or 32-bit code")
+            return true
+        }
+        const wide = mnemonic.length == 5 && mnemonic[4] == 119
+        if (mode == 16 && !wide) || (mode == 32 && wide) { emit(102) }
+        emit(234)
+        const size: u64 = if wide { 2 } else { 4 }
+        if hasSymbol(1) {
+            const ignored = addFixup(@intCast(usize, field(1, 56)), @intCast(usize, field(1, 64)), size, F_ABS, field(1, 48), field(1, 88))
+            emitWide(0, @intCast(i64, size))
+        } else {
+            emitWide(field(1, 48), @intCast(i64, size))
+        }
+        emitWide(field(0, 48), 2)
+        return true
+    }
+    return false
+}
+
+fn testInstruction(suffix: i64, mnemonic: []const u8) -> bool {
+    if !need(2, mnemonic) { return false }
+    const size = operationSize(suffix)
+    if !sizeKnown(size, mnemonic) { return false }
+    if kindOf(0) == IMM {
+        if kindOf(1) == REG && regOf(1) == 0 && field(1, 80) == 0 {
+            // test $imm, %eax: A9 (A8 for %al).
+            if size == 2 { emit(102) }
+            if size == 8 { emit(72) }
+            emit(if size == 1 { 168 } else { 169 })
+            immediate(field(0, 48), if size == 8 { 4 } else { size })
+            return true
+        }
+        encode(0, size, if size == 1 { 246 } else { 247 }, 1, 0, 1, -1)
+        immediate(field(0, 48), if size == 8 { 4 } else { size })
+        return true
+    }
+    // (test is symmetric: the register in the reg field.)
+    if kindOf(0) == REG && isRM(1) {
+        encode(0, size, if size == 1 { 132 } else { 133 }, 1, regOf(0), 1, 0)
+        return true
+    }
+    if kindOf(1) == REG && isRM(0) {
+        encode(0, size, if size == 1 { 132 } else { 133 }, 1, regOf(1), 0, 1)
+        return true
+    }
+    return fail("these operands are not supported for test")
+}
+
+// `op %reg, r/m` (xchg, cmpxchg, xadd): the opcode for bytes, +1 for
+// the wider sizes. xchg is symmetric.
+fn regMem(suffix: i64, opcode: i64, length: i64, mnemonic: []const u8, symmetric: bool) -> bool {
+    if !need(2, mnemonic) { return false }
+    const size = operationSize(suffix)
+    if !sizeKnown(size, mnemonic) { return false }
+    const op = opcode + (if size == 1 { 0 } else { 1 })
+    if kindOf(0) == REG && isRM(1) {
+        encode(0, size, op, length, regOf(0), 1, 0)
+        return true
+    }
+    if symmetric && kindOf(1) == REG && isRM(0) {
+        encode(0, size, op, length, regOf(1), 0, 1)
+        return true
+    }
+    return fail(base.join("these operands are not supported for ", mnemonic))
+}
+
+fn pushPop(push: bool, mnemonic: []const u8) -> bool {
+    if !need(1, mnemonic) { return false }
+    if kindOf(0) == REG {
+        if regOf(0) >= 8 { emit(65) }
+        emit((if push { 80 } else { 88 }) + (regOf(0) & 7))
+        return true
+    }
+    if push && kindOf(0) == IMM {
+        const v = field(0, 48)
+        if fits8(v) {
+            emit(106)
+            immediate(v, 1)
+        } else {
+            emit(104)
+            immediate(v, 4)
+        }
+        return true
+    }
+    if kindOf(0) == MEM {
+        encode(0, 4, if push { 255 } else { 143 }, 1, if push { 6 } else { 0 }, 0, -1)
+        return true
+    }
+    return fail(base.join("these operands are not supported for ", mnemonic))
+}
+
+// movzbl, movsbq, movslq and the like (also movzx, movsx with the
+// sizes told by the registers): whether `mnemonic` is one.
+fn extend(mnemonic: []const u8) -> bool {
+    var signed = false
+    var from: i64 = 0
+    var to: i64 = 0
+    if mnemonic.length == 6 && (base.startsWith(mnemonic, "movz") || base.startsWith(mnemonic, "movs")) {
+        signed = mnemonic[3] == 115
+        from = suffixSize(mnemonic[4])
+        to = suffixSize(mnemonic[5])
+        if from == 0 || to == 0 || from >= to { return false }
+    } else if base.same(mnemonic, "movzx") || base.same(mnemonic, "movsx") || base.same(mnemonic, "movsxd") {
+        signed = mnemonic[3] == 115
+        if operandCount == 2 && kindOf(0) == REG { from = sizeOf(0) }
+        if base.same(mnemonic, "movsxd") { from = 4 }
+        if operandCount == 2 && kindOf(1) == REG { to = sizeOf(1) }
+        if from == 0 || to == 0 {
+            const ignored = fail("the operand sizes are not told: movzx")
+            return true
+        }
+    } else {
+        return false
+    }
+    if !need(2, mnemonic) || kindOf(1) != REG || !isRM(0) {
+        const ignored = fail(base.join("a register destination is needed: ", mnemonic))
+        return true
+    }
+    if from == 4 {
+        encode(0, 8, 99, 1, regOf(1), 0, 1)
+        return true
+    }
+    // (A 32-bit result zero-extends to 64: movzbq is movzbl's REX.W form.)
+    var opcode: i64 = if from == 1 { 4022 } else { 4023 }
+    if signed { opcode += 8 }
+    encode(0, to, opcode, 2, regOf(1), 0, 1)
+    return true
+}
+
+const BIT_SCANS = "bsf bsr tzcnt lzcnt popcnt"
+const BIT_TESTS = "bt bts btr btc"
+
+// The bit instructions: whether `mnemonic` is one.
+fn bits(mnemonic: []const u8) -> bool {
+    const scan = stemIn(mnemonic, BIT_SCANS)
+    if scan.0 >= 0 {
+        if !need(2, mnemonic) || kindOf(1) != REG || !isRM(0) {
+            const ignored = fail(base.join("a register destination is needed: ", mnemonic))
+            return true
+        }
+        const size = operationSize(scan.1)
+        const prefix: i64 = if scan.0 >= 2 { 243 } else { 0 }
+        const opcode: i64 = if scan.0 == 0 || scan.0 == 2 { 4028 } else if scan.0 == 4 { 4024 } else { 4029 }
+        encode(prefix, size, opcode, 2, regOf(1), 0, 1)
+        return true
+    }
+    const t = stemIn(mnemonic, BIT_TESTS)
+    if t.0 >= 0 {
+        if !need(2, mnemonic) || !isRM(1) {
+            const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+            return true
+        }
+        const size = operationSize(t.1)
+        if kindOf(0) == IMM {
+            encode(0, size, 4026, 2, 4 + t.0, 1, -1)
+            immediate(field(0, 48), 1)
+        } else if kindOf(0) == REG {
+            encode(0, size, 4003 + t.0 * 8, 2, regOf(0), 1, 0)
+        } else {
+            const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+        }
+        return true
+    }
+    const swap = stemIn(mnemonic, "bswap")
+    if swap.0 >= 0 {
+        if !need(1, mnemonic) || kindOf(0) != REG {
+            const ignored = fail("bswap needs a register")
+            return true
+        }
+        var rex: i64 = 0
+        if sizeOf(0) == 8 { rex = rex | 8 }
+        if regOf(0) >= 8 { rex = rex | 1 }
+        if rex != 0 { emit(64 | rex) }
+        emit(15)
+        emit(200 + (regOf(0) & 7))
+        return true
+    }
+    // The MXCSR to and from memory (<xmmintrin.h>'s _mm_getcsr, _mm_setcsr).
+    if base.same(mnemonic, "stmxcsr") || base.same(mnemonic, "ldmxcsr") {
+        if !need(1, mnemonic) { return false }
+        if kindOf(0) != MEM { return fail(base.join("a memory operand is needed: ", mnemonic)) }
+        encode(0, 4, 4014, 2, if base.same(mnemonic, "stmxcsr") { 3 } else { 2 }, 0, -1)
+        return true
+    }
+    if base.same(mnemonic, "clflush") || base.same(mnemonic, "clflushopt") || base.startsWith(mnemonic, "prefetch") {
+        if !need(1, mnemonic) || kindOf(0) != MEM {
+            const ignored = fail(base.join("a memory operand is needed: ", mnemonic))
+            return true
+        }
+        if base.same(mnemonic, "clflush") {
+            encode(0, 4, 4014, 2, 7, 0, -1)
+        } else if base.same(mnemonic, "clflushopt") {
+            encode(102, 4, 4014, 2, 7, 0, -1)
+        } else {
+            var hint: i64 = -1
+            if base.same(mnemonic, "prefetchnta") { hint = 0 }
+            if base.same(mnemonic, "prefetcht0") { hint = 1 }
+            if base.same(mnemonic, "prefetcht1") { hint = 2 }
+            if base.same(mnemonic, "prefetcht2") { hint = 3 }
+            if hint < 0 {
+                const ignored = fail(base.join("an instruction the inline assembler does not know: ", mnemonic))
+                return true
+            }
+            encode(0, 4, 3864, 2, hint, 0, -1)
+        }
+        return true
+    }
+    return false
+}
+
+// SSE moves and arithmetic: (name, mandatory prefix, opcode for xmm
+// <- r/m, opcode for r/m <- xmm or 0).
+// An instruction with a VEX prefix (map 0F): `pp` its implied prefix
+// (0 none, 1 66, 2 F3, 3 F2), `wide` W, `long` L (256 bits), `other`
+// the vvvv register (-1 for none), then the opcode and ModRM; the two
+// bytes' form when it can be (as GNU as).
+fn vex(pp: i64, wide: bool, long: bool, other: i64, opcode: i64, regField: i64, rm: usize) -> void {
+    vexMap(pp, 1, wide, long, other, opcode, regField, rm)
+}
+
+// A VEX-encoded instruction:  the implied prefix (0 none, 1 66, 2
+// F3, 3 F2),  the opcode map (1 0F, 2 0F38, 3 0F3A; the two-byte
+// VEX form only for 0F), VEX.W, VEX.L,  the register of VEX.vvvv
+// (-1 none), the reg field and the register or memory operand .
+fn vexMap(pp: i64, map: i64, wide: bool, long: bool, other: i64, opcode: i64, regField: i64, rm: usize) -> void {
+    var x: i64 = 0
+    var b: i64 = 0
+    const k = kindOf(rm)
+    if k == REG || k == XMM {
+        if regOf(rm) >= 8 { b = 1 }
+    } else {
+        if field(rm, 32) >= 8 { x = 1 }
+        if field(rm, 24) >= 8 && field(rm, 24) != 16 { b = 1 }
+    }
+    const r: i64 = if regField >= 8 { 1 } else { 0 }
+    const vvvv: i64 = if other < 0 { 15 } else { 15 - other }
+    const l: i64 = if long { 4 } else { 0 }
+    if x == 0 && b == 0 && !wide && map == 1 {
+        emit(197)
+        emit(((1 - r) << 7) | (vvvv << 3) | l | pp)
+    } else {
+        emit(196)
+        emit(((1 - r) << 7) | ((1 - x) << 6) | ((1 - b) << 5) | map)
+        emit((if wide { 128 } else { 0 }) | (vvvv << 3) | l | pp)
+    }
+    emit(opcode)
+    modrm(regField & 7, rm)
+}
+
+const AVX_MOVES = "vmovaps vmovapd vmovups vmovupd vmovdqa vmovdqu"
+const AVX_MOVE_PREFIX = "0 1 0 1 1 2"
+const AVX_MOVE_LOAD = "40 40 16 16 111 111"
+const AVX_MOVE_STORE = "41 41 17 17 127 127"
+
+// The AVX moves of whole registers (the probe trampoline's), vzeroupper.
+fn avx(mnemonic: []const u8) -> bool {
+    if base.same(mnemonic, "vzeroupper") {
+        emit(197)
+        emit(248)
+        emit(119)
+        return true
+    }
+    const move = indexIn(mnemonic, AVX_MOVES)
+    if move < 0 { return false }
+    if !need(2, mnemonic) { return true }
+    const pp = nth(AVX_MOVE_PREFIX, move)
+    if kindOf(1) == XMM && (kindOf(0) == XMM || kindOf(0) == MEM) {
+        vex(pp, false, sizeOf(1) == 32, -1, nth(AVX_MOVE_LOAD, move), regOf(1), 0)
+        return true
+    }
+    if kindOf(0) == XMM && kindOf(1) == MEM {
+        vex(pp, false, sizeOf(0) == 32, -1, nth(AVX_MOVE_STORE, move), regOf(0), 1)
+        return true
+    }
+    const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+    return true
+}
+
+// The AVX instructions of 128-bit packed values that WebAssembly's SIMD
+// in JavaScriptCore's in-place interpreter has (the VEX.128 forms of the
+// SSE ones, a second source in VEX.vvvv). A code of VEX_CODES is FORM
+// PP MAP and the opcode's three decimal digits: form 1 `op rm, vvvv,
+// reg`, 2 `op rm, reg`, 3 `op $i, rm, vvvv, reg`, 4 `op $i, rm, reg`, 5
+// `op is4, rm, vvvv, reg` (the blends; is4's register in the immediate's
+// high half), 8 a general register or memory to reg (vmovd, vmovq), 9 an
+// XMM register to a general one (the masks). vcmpPREDps and vcmpPREDpd
+// are vcmpps and vcmppd with the predicate's number as the immediate.
+// The shifts by an immediate: VEX.66.0F of VEX_SHIFT_CODES's opcode
+// (its digits but the last) and the reg field's /n (the last), the
+// destination in VEX.vvvv.
+const VEX_NAMES = "vaddps vaddpd vsubps vsubpd vmulps vmulpd vdivps vdivpd vminps vminpd vmaxps vmaxpd vandps vandpd vandnps vandnpd vorps vorpd vxorps vxorpd vunpcklps vunpcklpd vunpckhps vunpckhpd vsqrtps vsqrtpd vcvtdq2pd vcvtdq2ps vcvtpd2ps vcvtps2pd vcvttpd2dq vcvttps2dq vcmpps vcmppd vshufps vshufpd vroundps vroundpd vblendvps vblendvpd vpblendvb vpblendw vbroadcastss vmovddup vmovd vmovq vpmovmskb vmovmskps vmovmskpd vptest vpabsb vpabsw vpabsd vpackssdw vpacksswb vpackusdw vpackuswb vpaddb vpaddw vpaddd vpaddq vpaddsb vpaddsw vpaddusb vpaddusw vpand vpandn vpor vpxor vpavgb vpavgw vpcmpeqb vpcmpeqw vpcmpeqd vpcmpeqq vpcmpgtb vpcmpgtw vpcmpgtd vpcmpgtq vpinsrb vpinsrw vpinsrd vpmaddubsw vpmaddwd vpmaxsb vpmaxsd vpmaxsw vpmaxub vpmaxud vpmaxuw vpminsb vpminsd vpminsw vpminub vpminud vpminuw vpmovsxbw vpmovsxwd vpmovsxdq vpmovzxbw vpmovzxwd vpmovzxdq vpmuldq vpmulhrsw vpmulhuw vpmulhw vpmulld vpmullw vpmuludq vpshufb vpshufd vpshuflw vpshufhw vpsllw vpslld vpsllq vpsraw vpsrad vpsrlw vpsrld vpsrlq vpsubb vpsubw vpsubd vpsubq vpsubsb vpsubsw vpsubusb vpsubusw vpunpckhbw vpunpckhwd vpunpckhdq vpunpckhqdq vpunpcklbw vpunpcklwd vpunpckldq vpunpcklqdq vpalignr vpsadbw vcvtps2dq vcvtpd2dq"
+const VEX_CODES = "101088 111088 101092 111092 101089 111089 101094 111094 101093 111093 101095 111095 101084 111084 101085 111085 101086 111086 101087 111087 101020 111020 101021 111021 201081 211081 221230 201091 211090 201090 211230 221091 301194 311194 301198 311198 413008 413009 513074 513075 513076 313014 212024 231018 811110 811110 911215 901080 911080 212023 212028 212029 212030 111107 111099 112043 111103 111252 111253 111254 111212 111236 111237 111220 111221 111219 111223 111235 111239 111224 111227 111116 111117 111118 112041 111100 111101 111102 112055 313032 311196 313034 112004 111245 112060 112061 111238 111222 112063 112062 112056 112057 111234 111218 112059 112058 212032 212035 212037 212048 212051 212053 112040 112011 111228 111229 112064 111213 111244 112000 411112 431112 421112 111241 111242 111243 111225 111226 111209 111210 111211 111248 111249 111250 111251 111232 111233 111216 111217 111104 111105 111106 111109 111096 111097 111098 111108 313015 111246 211091 231230"
+const VEX_SHIFTS = "vpsllw vpslld vpsllq vpsraw vpsrad vpsrlw vpsrld vpsrlq vpsrldq vpslldq"
+const VEX_SHIFT_CODES = "1136 1146 1156 1134 1144 1132 1142 1152 1153 1157"
+const VCMP_PREDICATES = "eq lt le unord neq nlt nle ord eq_uq nge ngt false neq_oq ge gt true"
+
+fn xmmOrMemory(op: usize) -> bool { return kindOf(op) == XMM || kindOf(op) == MEM }
+
+fn unsupported(mnemonic: []const u8) -> bool {
+    const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+    return true
+}
+
+fn vexPacked(mnemonic: []const u8) -> bool {
+    var name = mnemonic
+    var predicate: i64 = -1
+    if mnemonic.length > 6 && base.startsWith(mnemonic, "vcmp") && mnemonic[mnemonic.length - 2] == 112 {
+        const p = indexIn(mnemonic[4..mnemonic.length - 2], VCMP_PREDICATES)
+        if p >= 0 {
+            predicate = p
+            name = if mnemonic[mnemonic.length - 1] == 115 { "vcmpps" } else { "vcmppd" }
+        }
+    }
+    const shift = indexIn(name, VEX_SHIFTS)
+    if shift >= 0 && operandCount == 3 && kindOf(0) == IMM {
+        if kindOf(1) != XMM || kindOf(2) != XMM { return unsupported(mnemonic) }
+        const shiftCode = nth(VEX_SHIFT_CODES, shift)
+        vexMap(1, 1, false, false, regOf(2), shiftCode / 10, shiftCode % 10, 1)
+        emit(field(0, 48) & 255)
+        return true
+    }
+    const at = indexIn(name, VEX_NAMES)
+    if at < 0 { return false }
+    const code = nth(VEX_CODES, at)
+    var form = code / 100000
+    const pp = (code / 10000) % 10
+    const map = (code / 1000) % 10
+    const opcode = code % 1000
+    if predicate >= 0 { form = 1 }
+    if form == 1 {
+        if !need(3, mnemonic) { return true }
+        if !xmmOrMemory(0) || kindOf(1) != XMM || kindOf(2) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, regOf(1), opcode, regOf(2), 0)
+        if predicate >= 0 { emit(predicate) }
+        return true
+    }
+    if form == 2 {
+        if !need(2, mnemonic) { return true }
+        if !xmmOrMemory(0) || kindOf(1) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, -1, opcode, regOf(1), 0)
+        return true
+    }
+    if form == 3 {
+        if !need(4, mnemonic) { return true }
+        if kindOf(0) != IMM || !(xmmOrMemory(1) || kindOf(1) == REG) || kindOf(2) != XMM || kindOf(3) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, regOf(2), opcode, regOf(3), 1)
+        emit(field(0, 48) & 255)
+        return true
+    }
+    if form == 4 {
+        if !need(3, mnemonic) { return true }
+        if kindOf(0) != IMM || !xmmOrMemory(1) || kindOf(2) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, -1, opcode, regOf(2), 1)
+        emit(field(0, 48) & 255)
+        return true
+    }
+    if form == 5 {
+        if !need(4, mnemonic) { return true }
+        if kindOf(0) != XMM || !xmmOrMemory(1) || kindOf(2) != XMM || kindOf(3) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, regOf(2), opcode, regOf(3), 1)
+        emit(regOf(0) << 4)
+        return true
+    }
+    if form == 8 {
+        if !need(2, mnemonic) { return true }
+        if !isRM(0) || kindOf(1) != XMM { return unsupported(mnemonic) }
+        vexMap(pp, map, mnemonic[4] == 113, false, -1, opcode, regOf(1), 0)
+        return true
+    }
+    if form == 9 {
+        if !need(2, mnemonic) { return true }
+        if kindOf(0) != XMM || kindOf(1) != REG { return unsupported(mnemonic) }
+        vexMap(pp, map, false, false, -1, opcode, regOf(1), 0)
+        return true
+    }
+    return false
+}
+
+// The SSE instructions of an immediate: the shifts of packed integers
+// by a constant (66 0F 71/72/73 /n ib) and roundss, roundsd (66 0F 3A
+// 0A/0B /r ib).
+const SSE_SHIFTS = "psrlw psraw psllw psrld psrad pslld psrlq psllq psrldq pslldq"
+const SSE_SHIFT_OPCODES = "3953 3953 3953 3954 3954 3954 3955 3955 3955 3955"
+const SSE_SHIFT_FIELDS = "2 4 6 2 4 6 2 6 3 7"
+const SSE_SHIFT_REGISTER = "4049 4065 4081 4050 4066 4082 4051 4083 0 0"
+
+fn sseImmediate(mnemonic: []const u8) -> bool {
+    const shift = indexIn(mnemonic, SSE_SHIFTS)
+    if shift >= 0 {
+        if !need(2, mnemonic) || kindOf(1) != XMM { return true }
+        if kindOf(0) == IMM {
+            encode(102, 4, nth(SSE_SHIFT_OPCODES, shift), 2, nth(SSE_SHIFT_FIELDS, shift), 1, -1)
+            emit(field(0, 48))
+            return true
+        }
+        const byRegister = nth(SSE_SHIFT_REGISTER, shift)
+        if byRegister == 0 || kindOf(0) == REG || kindOf(0) == IMM {
+            const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+            return true
+        }
+        encode(102, 4, byRegister, 2, regOf(1), 0, -1)
+        return true
+    }
+    if base.same(mnemonic, "roundss") || base.same(mnemonic, "roundsd") {
+        if operandCount != 3 || kindOf(0) != IMM || kindOf(2) != XMM || (kindOf(1) != XMM && kindOf(1) != MEM) {
+            const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+            return true
+        }
+        encode(102, 4, if mnemonic[6] == 115 { 997898 } else { 997899 }, 3, regOf(2), 1, -1)
+        emit(field(0, 48))
+        return true
+    }
+    return false
+}
+
+// The two-operand SSE instructions: their prefix, the opcode of `op rm,
+// xmm` and of `op xmm, m` (0 for none); movlps, movhps, movlpd and movhpd
+// are movhlps and movlhps between registers.
+const SSE_NAMES = "andnps andnpd movups movaps movupd movapd movdqu movdqa movsd movss addsd subsd mulsd divsd sqrtsd minsd maxsd addss subss mulss divss sqrtss ucomisd comisd ucomiss comiss pxor por pand pandn xorps xorpd andps andpd orps orpd pcmpeqb pcmpeqd paddq psubq unpcklpd cvtsd2ss cvtss2sd movlps movhps movlpd movhpd movhlps movlhps"
+const SSE_PREFIX = "0 102 0 0 102 102 243 102 242 243 242 242 242 242 242 242 242 243 243 243 243 243 102 102 0 0 102 102 102 102 0 102 0 102 0 102 102 102 102 102 102 242 243 0 0 102 102 0 0"
+const SSE_LOAD = "3925 3925 3856 3880 3856 3880 3951 3951 3856 3856 3928 3932 3929 3934 3921 3933 3935 3928 3932 3929 3934 3921 3886 3887 3886 3887 4079 4075 4059 4063 3927 3927 3924 3924 3926 3926 3956 3958 4052 4091 3860 3930 3930 3858 3862 3858 3862 3858 3862"
+const SSE_STORE = "0 0 3857 3881 3857 3881 3967 3967 3857 3857 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 3859 3863 3859 3863 0 0"
+
+const SSE_EXTENSIONS = "pmovsxbw pmovsxbd pmovsxbq pmovsxwd pmovsxwq pmovsxdq pmovzxbw pmovzxbd pmovzxbq pmovzxwd pmovzxwq pmovzxdq"
+const SSE_EXTENSION_OPCODES = "32 33 34 35 36 37 48 49 50 51 52 53"
+
+fn sse(mnemonic: []const u8) -> bool {
+    if base.same(mnemonic, "movq") || base.same(mnemonic, "movd") {
+        // (movd of a 64-bit register is movq's encoding, as GNU as has it.)
+        const wide = mnemonic[3] == 113 || (operandCount == 2 && ((kindOf(0) == REG && sizeOf(0) == 8) || (kindOf(1) == REG && sizeOf(1) == 8)))
+        if !need(2, mnemonic) {
+            return true
+        }
+        if kindOf(1) == XMM && kindOf(0) == REG {
+            // movq %rax, %xmm0: 66 REX.W 0F 6E
+            encode(102, if wide { 8 } else { 4 }, 3950, 2, regOf(1), 0, -1)
+            return true
+        }
+        if kindOf(0) == XMM && kindOf(1) == REG {
+            encode(102, if wide { 8 } else { 4 }, 3966, 2, regOf(0), 1, -1)
+            return true
+        }
+        if kindOf(1) == XMM && (kindOf(0) == XMM || kindOf(0) == MEM) {
+            if wide {
+                // movq m64/xmm, xmm: F3 0F 7E
+                encode(243, 4, 3966, 2, regOf(1), 0, -1)
+            } else {
+                encode(102, 4, 3950, 2, regOf(1), 0, -1)
+            }
+            return true
+        }
+        if kindOf(0) == XMM && kindOf(1) == MEM {
+            if wide {
+                // movq xmm, m64: 66 0F D6
+                encode(102, 4, 4054, 2, regOf(0), 1, -1)
+            } else {
+                encode(102, 4, 3966, 2, regOf(0), 1, -1)
+            }
+            return true
+        }
+        if !wide { return false }
+        // movq between general registers and memory: mov's.
+        return mov(8, "movq")
+    }
+    if base.startsWith(mnemonic, "cvtsi2s") || base.startsWith(mnemonic, "cvttsd2si") || base.startsWith(mnemonic, "cvttss2si") || base.startsWith(mnemonic, "cvtsd2si") || base.startsWith(mnemonic, "cvtss2si") {
+        if !need(2, mnemonic) { return true }
+        const last = mnemonic[mnemonic.length - 1]
+        if base.startsWith(mnemonic, "cvtsi2s") {
+            // cvtsi2sd r/m, xmm: F2 (REX.W) 0F 2A
+            const toDouble = mnemonic[7] == 100
+            var fromSize: i64 = 4
+            if last == 113 || (kindOf(0) == REG && sizeOf(0) == 8) { fromSize = 8 }
+            encode(if toDouble { 242 } else { 243 }, fromSize, 3882, 2, regOf(1), 0, -1)
+            return true
+        }
+        const fromDouble = mnemonic[4] == 100 || mnemonic[5] == 100
+        const truncate = mnemonic[3] == 116
+        var toSize: i64 = 4
+        if last == 113 || (kindOf(1) == REG && sizeOf(1) == 8) { toSize = 8 }
+        encode(if fromDouble { 242 } else { 243 }, toSize, if truncate { 3884 } else { 3885 }, 2, regOf(1), 0, 1)
+        return true
+    }
+    // SSE4.1's sign and zero extensions (66 0F 38 20 ... 35 /r).
+    const extension = indexIn(mnemonic, SSE_EXTENSIONS)
+    if extension >= 0 {
+        if !need(2, mnemonic) { return true }
+        if !xmmOrMemory(0) || kindOf(1) != XMM { return unsupported(mnemonic) }
+        encode(102, 4, 997376 + nth(SSE_EXTENSION_OPCODES, extension), 3, regOf(1), 0, -1)
+        return true
+    }
+    const at = indexIn(mnemonic, SSE_NAMES)
+    if at < 0 { return legacy(mnemonic) }
+    if !need(2, mnemonic) { return true }
+    const prefix = nth(SSE_PREFIX, at)
+    if kindOf(1) == XMM && (kindOf(0) == XMM || kindOf(0) == MEM) {
+        encode(prefix, 4, nth(SSE_LOAD, at), 2, regOf(1), 0, -1)
+        return true
+    }
+    const store = nth(SSE_STORE, at)
+    if store != 0 && kindOf(0) == XMM && kindOf(1) == MEM {
+        encode(prefix, 4, store, 2, regOf(0), 1, -1)
+        return true
+    }
+    const ignored = fail(base.join("these operands are not supported for ", mnemonic))
+    return true
+}
+
+// The SSE2, SSSE3, SSE4.1 and SSE4.2 instructions of packed values the
+// intrinsics headers (<emmintrin.h> and the others) are written with:
+// the legacy encodings of VEX_NAMES' instructions, the same opcode in
+// its map behind the prefix pp implies, the destination a source. The
+// forms as GNU as spells them: `op rm, xmm` (1 and 2), `op $i, rm, xmm`
+// (3 and 4; cmpPREDps and cmpPREDpd with the predicate for the
+// immediate), the blends with xmm0 (5: `pblendvb %xmm0, rm, xmm`, their
+// own opcodes 66 0F 38 10, 14 and 15), the masks to a general register
+// (9), and pextrw (`pextrw $i, xmm, r32`: 66 0F C5).
+fn legacy(mnemonic: []const u8) -> bool {
+    var name = mnemonic
+    var predicate: i64 = -1
+    if mnemonic.length > 5 && base.startsWith(mnemonic, "cmp") && mnemonic[mnemonic.length - 2] == 112 {
+        const p = indexIn(mnemonic[3..mnemonic.length - 2], VCMP_PREDICATES)
+        if p >= 0 && p < 8 {
+            predicate = p
+            name = if mnemonic[mnemonic.length - 1] == 115 { "cmpps" } else { "cmppd" }
+        }
+    }
+    if base.same(name, "pextrw") {
+        if !need(3, mnemonic) { return true }
+        if kindOf(0) != IMM || kindOf(1) != XMM || kindOf(2) != REG { return unsupported(mnemonic) }
+        encode(102, 4, 4037, 2, regOf(2), 1, -1)
+        emit(field(0, 48) & 255)
+        return true
+    }
+    var blend: i64 = 0
+    if base.same(name, "pblendvb") { blend = 997392 }
+    if base.same(name, "blendvps") { blend = 997396 }
+    if base.same(name, "blendvpd") { blend = 997397 }
+    if blend != 0 {
+        if !need(3, mnemonic) { return true }
+        if kindOf(0) != XMM || regOf(0) != 0 || !xmmOrMemory(1) || kindOf(2) != XMM { return unsupported(mnemonic) }
+        encode(102, 4, blend, 3, regOf(2), 1, -1)
+        return true
+    }
+    const at = indexIn(base.join("v", name), VEX_NAMES)
+    if at < 0 { return false }
+    const code = nth(VEX_CODES, at)
+    var form = code / 100000
+    const pp = (code / 10000) % 10
+    const map = (code / 1000) % 10
+    var opcode = code % 1000
+    const prefix = nth("0 102 243 242", pp)
+    var length: i64 = 2
+    if map == 1 { opcode += 3840 }
+    if map == 2 {
+        opcode += 997376
+        length = 3
+    }
+    if map == 3 {
+        opcode += 997888
+        length = 3
+    }
+    if predicate >= 0 { form = 1 }
+    if form == 1 || form == 2 {
+        if !need(2, mnemonic) { return true }
+        if !xmmOrMemory(0) || kindOf(1) != XMM { return unsupported(mnemonic) }
+        encode(prefix, 4, opcode, length, regOf(1), 0, -1)
+        if predicate >= 0 { emit(predicate) }
+        return true
+    }
+    if form == 3 || form == 4 {
+        if !need(3, mnemonic) { return true }
+        if kindOf(0) != IMM || !(xmmOrMemory(1) || kindOf(1) == REG) || kindOf(2) != XMM { return unsupported(mnemonic) }
+        encode(prefix, 4, opcode, length, regOf(2), 1, -1)
+        emit(field(0, 48) & 255)
+        return true
+    }
+    if form == 9 {
+        if !need(2, mnemonic) { return true }
+        if kindOf(0) != XMM || kindOf(1) != REG { return unsupported(mnemonic) }
+        encode(prefix, 4, opcode, length, regOf(1), 0, -1)
+        return true
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Directives
+
+// The comma-separated pieces of `text` (outside quotes and parentheses):
+// cells of address, length, next.
+fn pieces(text: []const u8) -> usize {
+    var first: usize = 0
+    var last: usize = 0
+    var start: usize = 0
+    var depth: i64 = 0
+    var quoted = false
+    var i: usize = 0
+    while i <= text.length {
+        if i < text.length && text[i] == 34 { quoted = !quoted }
+        if i < text.length && quoted && text[i] == 92 {
+            i += 2
+            continue
+        }
+        if i < text.length && !quoted && text[i] == 40 { depth += 1 }
+        if i < text.length && !quoted && text[i] == 41 { depth -= 1 }
+        if i == text.length || (!quoted && depth == 0 && text[i] == 44) {
+            const piece = trim(text[start..i])
+            const cell = base.alloc(24)
+            base.putWord(cell, base.keep(piece))
+            base.putWord(cell + 8, piece.length)
+            base.putWord(cell + 16, 0)
+            if last == 0 { first = cell } else { base.putWord(last + 16, cell) }
+            last = cell
+            start = i + 1
+        }
+        i += 1
+    }
+    return first
+}
+
+fn pieceText(cell: usize) -> []const u8 { return base.bytes(base.getWord(cell), base.getWord(cell + 8)) }
+
+fn dataSize(name: []const u8) -> i64 {
+    if base.same(name, ".byte") { return 1 }
+    if base.same(name, ".short") || base.same(name, ".word") || base.same(name, ".value") || base.same(name, ".2byte") || base.same(name, ".hword") { return 2 }
+    if base.same(name, ".long") || base.same(name, ".int") || base.same(name, ".4byte") { return 4 }
+    if base.same(name, ".quad") || base.same(name, ".8byte") { return 8 }
+    return 0
+}
+
+fn isSection(name: []const u8) -> bool {
+    return base.same(name, ".text") || base.same(name, ".data") || base.same(name, ".bss") || base.same(name, ".section") || base.same(name, ".previous") || base.same(name, ".pushsection") || base.same(name, ".popsection")
+}
+
+// The section a `.section NAME` names: the text (code, read-only data),
+// or one that is dropped; 2 for one that is not supported.
+fn sectionNamed(text: []const u8) -> usize {
+    var e: usize = 0
+    while e < text.length && text[e] != 44 && !isSpace(text[e]) { e += 1 }
+    var name = text[0..e]
+    if name.length >= 2 && name[0] == 34 { name = name[1..name.length - 1] }
+    if base.same(name, ".text") || base.startsWith(name, ".text.") || base.same(name, ".rodata") || base.startsWith(name, ".rodata.") { return SECTION_TEXT }
+    if base.startsWith(name, ".note") || base.same(name, ".comment") || base.startsWith(name, ".debug") { return SECTION_DROPPED }
+    return 2
+}
+
+fn enterSection(next: usize, name: []const u8) -> bool {
+    if next == 2 { return fail(base.join("a section top-level assembly cannot have: ", name)) }
+    previousSection = section
+    section = next
+    return true
+}
+
+// The directives: sections, symbols, data, alignment.
+fn directive(name: []const u8, rest: []const u8) -> bool {
+    if isSection(name) {
+        if base.same(name, ".text") { return enterSection(SECTION_TEXT, name) }
+        if base.same(name, ".data") || base.same(name, ".bss") { return enterSection(2, name) }
+        if base.same(name, ".previous") {
+            const was = section
+            section = previousSection
+            previousSection = was
+            return true
+        }
+        if base.same(name, ".popsection") {
+            if sectionDepth == 0 { return fail(".popsection without .pushsection") }
+            sectionDepth -= 1
+            previousSection = base.getWord(sectionStack + sectionDepth * 16 + 8)
+            section = base.getWord(sectionStack + sectionDepth * 16)
+            return true
+        }
+        if base.same(name, ".pushsection") {
+            if sectionDepth == 32 { return fail("too many .pushsection") }
+            base.putWord(sectionStack + sectionDepth * 16, section)
+            base.putWord(sectionStack + sectionDepth * 16 + 8, previousSection)
+            sectionDepth += 1
+        }
+        return enterSection(sectionNamed(rest), rest)
+    }
+    // (Debugging information, unwinding tables, the syntax: nothing.)
+    if base.startsWith(name, ".cfi_") || base.same(name, ".file") || base.same(name, ".loc") || base.same(name, ".ident") || base.same(name, ".att_syntax") { return true }
+    if base.same(name, ".code16") || base.same(name, ".code32") || base.same(name, ".code64") {
+        mode = if name[5] == 49 { 16 } else if name[5] == 51 { 32 } else { 64 }
+        return true
+    }
+    if section == SECTION_DROPPED { return true }
+    if base.same(name, ".org") {
+        const to = number(rest)
+        if !to.0 || to.1 < 0 { return fail(base.join("not an offset: ", rest)) }
+        if @intCast(usize, to.1) < codeLength { return fail(base.join(".org goes back: ", rest)) }
+        while codeLength < @intCast(usize, to.1) { emit(0) }
+        return true
+    }
+    if base.same(name, ".set") || base.same(name, ".equ") {
+        const p = pieces(rest)
+        if p == 0 || base.getWord(p + 16) == 0 { return fail(base.join(".set needs a name and a value: ", rest)) }
+        const symbol = pieceText(p)
+        if !isSymbol(symbol) { return fail(base.join("not a symbol: ", symbol)) }
+        const value = number(pieceText(base.getWord(p + 16)))
+        if !value.0 { return fail(base.join("not a constant: ", rest)) }
+        const cell = labelCell(base.intern(symbol), true)
+        base.putWord(cell + 8, @bitCast(u64, value.1))
+        base.putWord(cell + 16, base.getWord(cell + 16) | CONSTANT)
+        return true
+    }
+    const size = dataSize(name)
+    if size != 0 { return data(size, rest) }
+    if base.same(name, ".balign") || base.same(name, ".align") || base.same(name, ".p2align") || base.same(name, ".balignw") || base.same(name, ".balignl") || base.same(name, ".p2alignw") || base.same(name, ".p2alignl") {
+        // (Inline assembly: passed over, the text's place in the function
+        // is not known.)
+        if !fileMode { return true }
+        return alignTo(name, rest)
+    }
+    if base.same(name, ".globl") || base.same(name, ".global") || base.same(name, ".weak") || base.same(name, ".local") {
+        var p = pieces(rest)
+        while p != 0 {
+            const symbol = pieceText(p)
+            if !isSymbol(symbol) { return fail(base.join("not a symbol: ", symbol)) }
+            const cell = labelCell(base.intern(symbol), true)
+            var flags = base.getWord(cell + 16)
+            if base.same(name, ".weak") { flags = flags | WEAK }
+            if base.same(name, ".local") { flags = flags & ~(GLOBAL | WEAK) } else { flags = flags | GLOBAL }
+            base.putWord(cell + 16, flags)
+            p = base.getWord(p + 16)
+        }
+        return true
+    }
+    // (Visibility: the program is linked whole, nothing is preempted.)
+    if base.same(name, ".hidden") || base.same(name, ".internal") || base.same(name, ".protected") { return true }
+    if base.same(name, ".type") {
+        const p = pieces(rest)
+        if p == 0 || base.getWord(p + 16) == 0 { return fail(base.join(".type needs a symbol and a type: ", rest)) }
+        const symbol = pieceText(p)
+        var kind = lower(pieceText(base.getWord(p + 16)))
+        if kind.length > 0 && (kind[0] == 64 || kind[0] == 37) { kind = kind[1..kind.length] }
+        const cell = labelCell(base.intern(symbol), true)
+        if base.same(kind, "function") || base.same(kind, "stt_func") {
+            base.putWord(cell + 24, TYPE_FUNC)
+        } else if base.same(kind, "object") || base.same(kind, "stt_object") {
+            base.putWord(cell + 24, TYPE_OBJECT)
+        } else if !base.same(kind, "notype") {
+            return fail(base.join("a symbol type not supported: ", kind))
+        }
+        return true
+    }
+    if base.same(name, ".size") {
+        const p = pieces(rest)
+        if p == 0 || base.getWord(p + 16) == 0 { return fail(base.join(".size needs a symbol and a size: ", rest)) }
+        const value = expression(pieceText(base.getWord(p + 16)))
+        if !value.0 { return fail(base.join("a size not known: ", rest)) }
+        base.putWord(labelCell(base.intern(pieceText(p)), true) + 32, @bitCast(u64, value.1))
+        return true
+    }
+    if base.same(name, ".zero") || base.same(name, ".skip") || base.same(name, ".space") {
+        const p = pieces(rest)
+        if p == 0 { return fail(base.join("not a size: ", rest)) }
+        const count = number(pieceText(p))
+        if !count.0 || count.1 < 0 { return fail(base.join("not a size: ", rest)) }
+        var fill: i64 = 0
+        if p != 0 && base.getWord(p + 16) != 0 {
+            const value = number(pieceText(base.getWord(p + 16)))
+            if !value.0 { return fail(base.join("not a constant: ", rest)) }
+            fill = value.1
+        }
+        var i: i64 = 0
+        while i < count.1 {
+            emit(fill)
+            i += 1
+        }
+        return true
+    }
+    if base.same(name, ".ascii") || base.same(name, ".asciz") || base.same(name, ".string") {
+        var p = pieces(rest)
+        while p != 0 {
+            if !stringData(pieceText(p)) { return false }
+            if !base.same(name, ".ascii") { emit(0) }
+            p = base.getWord(p + 16)
+        }
+        return true
+    }
+    if base.same(name, ".fill") {
+        // .fill REPEAT, SIZE, VALUE
+        const p = pieces(rest)
+        if p == 0 { return fail(".fill needs a count") }
+        const repeat = number(pieceText(p))
+        var size: i64 = 1
+        var value: i64 = 0
+        const second = base.getWord(p + 16)
+        if second != 0 {
+            size = number(pieceText(second)).1
+            if base.getWord(second + 16) != 0 { value = number(pieceText(base.getWord(second + 16))).1 }
+        }
+        if !repeat.0 || size < 1 || size > 8 { return fail(base.join("not supported: .fill ", rest)) }
+        var i: i64 = 0
+        while i < repeat.1 {
+            emitWide(value, if size > 4 { 4 } else { size })
+            if size > 4 { emitWide(0, size - 4) }
+            i += 1
+        }
+        return true
+    }
+    return fail(base.join("a directive the assembler does not know: ", name))
+}
+
+// A constant of the text: a number, or `. - label` (where the text is
+// now, less a label's place).
+fn expression(raw: []const u8) -> (bool, i64) {
+    const text = trim(raw)
+    const plain = number(text)
+    if plain.0 { return plain }
+    if text.length > 1 && text[0] == 46 && !isWordChar(text[1]) {
+        const rest = trim(text[1..text.length])
+        if rest.length > 1 && rest[0] == 45 {
+            const label = trim(rest[1..rest.length])
+            const id = base.find(label)
+            if id != 0 {
+                const cell = labelCell(id, false)
+                if cell != 0 && base.getWord(cell + 16) & DEFINED != 0 { return -> (true, @intCast(i64, codeLength) - @intCast(i64, base.getWord(cell + 8))) }
+            }
+        }
+    }
+    return -> (false, 0)
+}
+
+// `.byte` to `.quad`: numbers, or symbols' addresses (`.quad f`).
+fn data(size: i64, rest: []const u8) -> bool {
+    var p = pieces(rest)
+    while p != 0 {
+        const text = pieceText(p)
+        const v = number(text)
+        if v.0 {
+            emitWide(v.1, size)
+        } else {
+            const s = symbolic(text)
+            if !s.0 || size < 4 { return fail(base.join("not a constant: ", text)) }
+            if !fileMode { return fail(base.join("a symbol in data is not supported: ", text)) }
+            const ignored = addFixup(s.1, s.2, @intCast(u64, size), F_ABS, s.4, s.3)
+            emitWide(0, size)
+        }
+        p = base.getWord(p + 16)
+    }
+    return true
+}
+
+// A quoted string's bytes, its escapes made bytes.
+fn stringData(text: []const u8) -> bool {
+    if text.length < 2 || text[0] != 34 || text[text.length - 1] != 34 { return fail(base.join("not a string: ", text)) }
+    var i: usize = 1
+    while i < text.length - 1 {
+        var c = text[i]
+        if c == 92 && i + 1 < text.length - 1 {
+            i += 1
+            c = text[i]
+            if c == 110 { c = 10 } else if c == 116 { c = 9 } else if c == 114 { c = 13 } else if c == 98 { c = 8 } else if c == 102 { c = 12 } else if c >= 48 && c <= 55 {
+                var value: u32 = 0
+                var digits: usize = 0
+                while digits < 3 && i < text.length - 1 && text[i] >= 48 && text[i] <= 55 {
+                    value = value * 8 + @intCast(u32, text[i] - 48)
+                    i += 1
+                    digits += 1
+                }
+                i -= 1
+                c = @intCast(u8, value & 255)
+            }
+        }
+        emit(@intCast(i64, c))
+        i += 1
+    }
+    return true
+}
+
+// .balign N[, FILL[, MAX]], .p2align P[...], .align N (bytes on ELF
+// x86): padding to a multiple of N, with FILL, else (in the text) GNU
+// as's no-ops.
+fn alignTo(name: []const u8, rest: []const u8) -> bool {
+    const p = pieces(rest)
+    if p == 0 { return fail(base.join(name, " needs an alignment")) }
+    const first = number(pieceText(p))
+    if !first.0 || first.1 < 0 { return fail(base.join("not an alignment: ", rest)) }
+    var boundary = first.1
+    if base.startsWith(name, ".p2align") { boundary = @intCast(i64, 1) << @intCast(u6, first.1 & 63) }
+    if boundary <= 1 { return true }
+    if boundary & (boundary - 1) != 0 { return fail(base.join("not a power of two: ", rest)) }
+    var fill: i64 = -1
+    var most: i64 = boundary
+    const second = base.getWord(p + 16)
+    if second != 0 {
+        const text = pieceText(second)
+        if text.length > 0 {
+            const value = number(text)
+            if !value.0 { return fail(base.join("not a constant: ", text)) }
+            fill = value.1
+        }
+        const third = base.getWord(second + 16)
+        if third != 0 {
+            const value = number(pieceText(third))
+            if !value.0 { return fail(base.join("not a constant: ", pieceText(third))) }
+            most = value.1
+        }
+    }
+    if @intCast(usize, boundary) > alignment { alignment = @intCast(usize, boundary) }
+    const padding = (boundary - @intCast(i64, codeLength) % boundary) % boundary
+    if padding > most { return true }
+    if fill < 0 {
+        noOperations(padding)
+        return true
+    }
+    var unit: i64 = 1
+    if base.same(name, ".balignw") || base.same(name, ".p2alignw") { unit = 2 }
+    if base.same(name, ".balignl") || base.same(name, ".p2alignl") { unit = 4 }
+    var done: i64 = 0
+    while done + unit <= padding {
+        emitWide(fill, unit)
+        done += unit
+    }
+    while done < padding {
+        emit(fill)
+        done += 1
+    }
+    return true
+}
+
+// GNU as's no-ops for code padding (x86-64): 1 to 11 bytes each,
+// the longest first.
+const NOPS = "90 6690 0f1f00 0f1f4000 0f1f440000 660f1f440000 0f1f8000000000 0f1f840000000000 660f1f840000000000 662e0f1f840000000000 66662e0f1f840000000000"
+
+fn noOperations(count: i64) -> void {
+    var left = count
+    while left > 0 {
+        const take = if left > 11 { 11 } else { left }
+        // The take-th pattern of NOPS.
+        var index: i64 = 1
+        var s: usize = 0
+        var i: usize = 0
+        while i <= NOPS.length {
+            if i == NOPS.length || NOPS[i] == 32 {
+                if index == take {
+                    var j = s
+                    while j + 1 < i {
+                        emit(hexDigit(NOPS[j]) * 16 + hexDigit(NOPS[j + 1]))
+                        j += 2
+                    }
+                    break
+                }
+                index += 1
+                s = i + 1
+            }
+            i += 1
+        }
+        left -= take
+    }
+}
+
+// --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
+pub fn keepState() -> void {
+    base.keepState(@intFromPtr(&code), @sizeOf(@typeOf(code)))
+    base.keepState(@intFromPtr(&codeLength), @sizeOf(@typeOf(codeLength)))
+    base.keepState(@intFromPtr(&problemAt), @sizeOf(@typeOf(problemAt)))
+    base.keepState(@intFromPtr(&problemLength), @sizeOf(@typeOf(problemLength)))
+    base.keepState(@intFromPtr(&capacity), @sizeOf(@typeOf(capacity)))
+    base.keepState(@intFromPtr(&operands), @sizeOf(@typeOf(operands)))
+    base.keepState(@intFromPtr(&operandCount), @sizeOf(@typeOf(operandCount)))
+    base.keepState(@intFromPtr(&indirect), @sizeOf(@typeOf(indirect)))
+    base.keepState(@intFromPtr(&fileMode), @sizeOf(@typeOf(fileMode)))
+    base.keepState(@intFromPtr(&section), @sizeOf(@typeOf(section)))
+    base.keepState(@intFromPtr(&previousSection), @sizeOf(@typeOf(previousSection)))
+    base.keepState(@intFromPtr(&sectionStack), @sizeOf(@typeOf(sectionStack)))
+    base.keepState(@intFromPtr(&sectionDepth), @sizeOf(@typeOf(sectionDepth)))
+    base.keepState(@intFromPtr(&labelSlots), @sizeOf(@typeOf(labelSlots)))
+    base.keepState(@intFromPtr(&labelSlotCount), @sizeOf(@typeOf(labelSlotCount)))
+    base.keepState(@intFromPtr(&labelCount), @sizeOf(@typeOf(labelCount)))
+    base.keepState(@intFromPtr(&firstLabel), @sizeOf(@typeOf(firstLabel)))
+    base.keepState(@intFromPtr(&lastLabel), @sizeOf(@typeOf(lastLabel)))
+    base.keepState(@intFromPtr(&numericLabels), @sizeOf(@typeOf(numericLabels)))
+    base.keepState(@intFromPtr(&order), @sizeOf(@typeOf(order)))
+    base.keepState(@intFromPtr(&fixups), @sizeOf(@typeOf(fixups)))
+    base.keepState(@intFromPtr(&openFixups), @sizeOf(@typeOf(openFixups)))
+    base.keepState(@intFromPtr(&jumpCount), @sizeOf(@typeOf(jumpCount)))
+    base.keepState(@intFromPtr(&longJumps), @sizeOf(@typeOf(longJumps)))
+    base.keepState(@intFromPtr(&longCapacity), @sizeOf(@typeOf(longCapacity)))
+    base.keepState(@intFromPtr(&changed), @sizeOf(@typeOf(changed)))
+    base.keepState(@intFromPtr(&symbols), @sizeOf(@typeOf(symbols)))
+    base.keepState(@intFromPtr(&relocations), @sizeOf(@typeOf(relocations)))
+    base.keepState(@intFromPtr(&fileSymbols), @sizeOf(@typeOf(fileSymbols)))
+    base.keepState(@intFromPtr(&alignment), @sizeOf(@typeOf(alignment)))
+    base.keepState(@intFromPtr(&mode), @sizeOf(@typeOf(mode)))
+    base.keepState(@intFromPtr(&numberTextAt), @sizeOf(@typeOf(numberTextAt)))
+    base.keepState(@intFromPtr(&numberLength), @sizeOf(@typeOf(numberLength)))
+    base.keepState(@intFromPtr(&numberAt), @sizeOf(@typeOf(numberAt)))
+    base.keepState(@intFromPtr(&numberFailed), @sizeOf(@typeOf(numberFailed)))
+}
+// --- end of prefix snapshot state ---
