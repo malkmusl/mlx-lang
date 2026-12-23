@@ -19,6 +19,8 @@
 #include "include/core/SkPathBuilder.h"
 #include "include/core/SkPicture.h"
 #include "include/core/SkPictureRecorder.h"
+#include "include/core/SkShader.h"
+#include "include/utils/SkNWayCanvas.h"
 #include "include/core/SkRRect.h"
 #include "include/core/SkTextBlob.h"
 #include "include/effects/SkGradient.h"
@@ -63,10 +65,13 @@ static void expect(bool holds, const char* what, double value = 0, double wanted
 static MlxDarkTone tone(SkColor color) { return mlxDarkTone(SkColor4f::FromColor(color)); }
 static float contrast(SkColor one, SkColor other) { return tone(one).contrast(tone(other)); }
 
-// A picture is a photo here, but for one colour all over.
+// A picture is a photo here, but for the ones as wide as this.
+static constexpr int flatSize = 7;
 static MlxDarkImageVerdict photo(const SkImage& image, const SkRect&, const MlxDarkImagePlace&)
 {
     MlxDarkImageVerdict verdict;
+    if (image.width() == flatSize)
+        verdict.kind = MlxDarkImageVerdict::Kind::Flat;
     SkBitmap pixel;
     pixel.allocPixels(SkImageInfo::MakeN32Premul(1, 1));
     image.readPixels(nullptr, pixel.pixmap(), image.width() / 2, image.height() / 2);
@@ -75,8 +80,10 @@ static MlxDarkImageVerdict photo(const SkImage& image, const SkRect&, const MlxD
     return verdict;
 }
 
-static MlxDarkImageVerdict pattern(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>&)
+static MlxDarkImageVerdict pattern(const SkShader& shader, const MlxDarkImagePlace& place, sk_sp<SkShader>&)
 {
+    if (auto* image = shader.isAImage(nullptr, static_cast<SkTileMode*>(nullptr)); image && image->width() == flatSize)
+        return photo(*image, SkRect::Make(image->bounds()), place);
     return { };
 }
 
@@ -488,6 +495,84 @@ static void films()
     expect(tone(page.at(230, 130)).distance(tint) > 0.03f && tone(page.at(230, 130)).l < 0.35f, "a light card with words on a wave is a card", tone(page.at(230, 130)).l, tint.l);
 }
 
+// How many of a recording's draws read a picture's pixels or change colours
+// one by one while they are painted.
+struct DearDraws : SkNWayCanvas {
+    DearDraws()
+        : SkNWayCanvas(1280, 400)
+    {
+    }
+    void look(const SkPaint* paint) { count += paint && (paint->getColorFilter() || paint->getShader()); }
+    void onDrawImage2(const SkImage*, SkScalar, SkScalar, const SkSamplingOptions&, const SkPaint*) override { ++count; }
+    void onDrawImageRect2(const SkImage*, const SkRect&, const SkRect&, const SkSamplingOptions&, const SkPaint*, SrcRectConstraint) override { ++count; }
+    void onDrawRect(const SkRect&, const SkPaint& paint) override { look(&paint); }
+    void onDrawPaint(const SkPaint& paint) override { look(&paint); }
+    int count { 0 };
+};
+
+// Pictures of one colour all over (what stands where a picture is still to
+// come, a tile of one pixel): areas of their new colour, and painted so.
+static void placeholders()
+{
+    auto image = [](SkColor color) {
+        SkBitmap bitmap;
+        bitmap.allocPixels(SkImageInfo::MakeN32Premul(flatSize, flatSize));
+        bitmap.eraseColor(color);
+        return bitmap.asImage();
+    };
+    auto grey = image(0xFFD9D9D9), pale = image(0xFFEEF2F7), film = image(0x80D9D9D9);
+    auto painter = [&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1280, 400), white);
+        SkPaint paint;
+        canvas.drawImageRect(grey, SkRect::MakeWH(flatSize, flatSize), box(20, 20, 200, 200), SkSamplingOptions(SkFilterMode::kLinear), &paint, SkCanvas::kStrict_SrcRectConstraint);
+        canvas.drawImageRect(grey, SkRect::MakeWH(flatSize, flatSize), box(240, 20, 200, 200), SkSamplingOptions(SkFilterMode::kLinear), nullptr, SkCanvas::kStrict_SrcRectConstraint);
+        fill(canvas, piece, box(460, 20, 200, 200), 0xFFD9D9D9);
+        paint.setAlphaf(0.5f);
+        canvas.drawImage(grey, 700, 20, SkSamplingOptions(), &paint);
+        SkPaint tiles;
+        tiles.setShader(pale->makeShader(SkTileMode::kRepeat, SkTileMode::kRepeat, SkSamplingOptions()));
+        canvas.drawRect(box(800, 0, 400, 300), tiles);
+        text(canvas, 820, 60, 16, 0xFF333333);
+    };
+    Page page(1280, 400);
+    page.paint(painter);
+    auto area = tone(page.at(560, 120));
+    expect(area.l < 0.4f && tone(page.at(120, 120)).distance(area) < 0.01f, "a flat picture is an area of its colour", tone(page.at(120, 120)).l, area.l);
+    expect(tone(page.at(340, 120)).distance(area) < 0.01f, "one drawn without a paint as well", tone(page.at(340, 120)).l, area.l);
+    auto thin = tone(page.at(703, 23)), ground = tone(page.at(750, 23));
+    expect(thin.distance(ground) > 0.002f && thin.distance(ground) < area.distance(ground), "its half see-through picture is half seen", thin.l, area.l);
+    expect(tone(page.at(1100, 200)).l < 0.35f && contrast(page.at(1100, 200), page.at(823, 57)) > 4.5f, "a tile of one colour is a ground for text", tone(page.at(1100, 200)).l, 0.35f);
+
+    auto costs = [&](const Page::Painter& what) {
+        SkPictureRecorder recorder;
+        what(*recorder.beginRecording(1280, 400), box(0, 0, 1280, 400));
+        mlxDarkenRecording(recorder, page.where, page.palette);
+        DearDraws draws;
+        recorder.finishRecordingAsPicture()->playback(&draws);
+        return draws.count;
+    };
+    int dear = costs(painter);
+    expect(!dear, "they are painted without reading a pixel", dear, 0);
+
+    // What is not simply its colour everywhere stays a picture.
+    Page part(1280, 400);
+    auto odd = [&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1280, 400), white);
+        SkPaint paint;
+        canvas.drawImageRect(film, SkRect::MakeWH(flatSize, flatSize), box(20, 20, 200, 200), SkSamplingOptions(), &paint, SkCanvas::kStrict_SrcRectConstraint);
+        SkPaint once;
+        once.setShader(grey->makeShader(SkTileMode::kDecal, SkTileMode::kDecal, SkSamplingOptions()));
+        canvas.drawRect(box(0, 300, 1280, 100), once);
+        once.setShader(grey->makeShader(SkTileMode::kDecal, SkTileMode::kDecal, SkSamplingOptions(), SkMatrix::Translate(900, 320)));
+        canvas.drawRect(box(800, 300, 400, 100), once);
+    };
+    part.paint(odd);
+    auto bare = part.at(600, 100);
+    expect(part.at(1100, 380) == bare && part.at(903, 323) != bare, "a picture painted once is not spread", tone(part.at(1100, 380)).l, tone(bare).l);
+    auto see = tone(part.at(120, 120));
+    expect(see.distance(tone(bare)) > 0.002f && see.distance(tone(bare)) < area.distance(tone(bare)), "a film stays a film", see.l, tone(bare).l);
+}
+
 // A stack of colours, each sheet a little shorter than the one it lies on,
 // two of them layers of their own while they move.
 static void stacks()
@@ -851,6 +936,55 @@ static void shadows()
     expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l, "a shadow is a shadow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
     page.paint(painter(0xFFFFFFFF, 6));
     expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l + 0.01f, "a white shadow does not glow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
+
+    // A grey one is a black one then, moved and blurred as it was, and not
+    // painted through a filter more than that.
+    auto moved = [](SkColor color, bool within) {
+        return [=](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 400, 300), 0xFFF0F0F0);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            if (within)
+                paint.setImageFilter(SkImageFilters::ColorFilter(SkColorFilters::Blend(color, SkBlendMode::kSrcIn), SkImageFilters::DropShadowOnly(3, 11, 6, 6, SK_ColorBLACK, nullptr)));
+            else
+                paint.setImageFilter(SkImageFilters::DropShadowOnly(3, 11, 6, 6, color, nullptr));
+            canvas.drawRRect(SkRRect::MakeRectXY(box(100, 100, 200, 100), 6, 6), paint);
+        };
+    };
+    struct Filters : SkNWayCanvas {
+        Filters()
+            : SkNWayCanvas(400, 300)
+        {
+        }
+        void onDrawRRect(const SkRRect&, const SkPaint& paint) override
+        {
+            for (auto* filter = paint.getImageFilter(); filter; filter = filter->countInputs() ? filter->getInput(0) : nullptr)
+                ++count;
+        }
+        int count { 0 };
+    };
+    for (bool within : { false, true }) {
+        Page grey(400, 300), black(400, 300);
+        grey.paint(moved(0x80909090, within));
+        black.paint(moved(0x80000000, within));
+        int differing = 0;
+        for (int y = 0; y < 300; ++y) {
+            for (int x = 0; x < 400; ++x)
+                differing += grey.at(x, y) != black.at(x, y);
+        }
+        expect(!differing && black.at(203, 161) != black.at(5, 5), "a grey shadow is a black one", differing, 0);
+        auto stages = [&](bool dark) {
+            SkPictureRecorder recorder;
+            moved(0x80909090, within)(*recorder.beginRecording(400, 300), box(0, 0, 400, 300));
+            if (dark)
+                mlxDarkenRecording(recorder, grey.where, grey.palette);
+            Filters filters;
+            recorder.finishRecordingAsPicture()->playback(&filters);
+            return filters.count;
+        };
+        int before = stages(false), after = stages(true);
+        expect(before >= 3 && after == before, "through no filter more", after, before);
+    }
 }
 
 // White on white, told from it by its shadow alone (a menu, a dialog): what
@@ -1368,6 +1502,7 @@ int main(int count, char** arguments)
     stacks();
     veils();
     films();
+    placeholders();
     content();
     fields();
     boxes();

@@ -588,6 +588,7 @@ private:
         return { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA };
     }
     void setPaint(int record, const std::function<void(SkPaint&)>&);
+    bool paintFlat(int record);
     void remember();
     // The recording's rectangle, in the layer's CSS pixels.
     SkRect region() const { return SkRect::MakeLTRB(m_where.rect.fLeft * m_css, m_where.rect.fTop * m_css, m_where.rect.fRight * m_css, m_where.rect.fBottom * m_css); }
@@ -1811,6 +1812,59 @@ void Pass::setColor(int index, const SkColor4f& color)
     });
 }
 
+// A picture without a hole that is of one colour all over becomes a box to
+// paint with a colour: no pixel of it is read any more. False where it is
+// not that easy.
+bool Pass::paintFlat(int index)
+{
+    auto flat = [](SkPaint& paint) {
+        paint.setShader(nullptr);
+        paint.setColorFilter(nullptr);
+        paint.setStyle(SkPaint::kFill_Style);
+    };
+    struct Finder {
+        const decltype(flat)& flat;
+        SkPaint paint { };
+        SkRect rect { };
+        bool isImage { false };
+        bool isDone { false };
+        void take(const SkRecords::Optional<SkPaint>& from, const SkRect& area)
+        {
+            if (from)
+                paint = *from;
+            rect = area;
+            isImage = true;
+        }
+        void operator()(SkRecords::DrawImage* op) { take(op->paint, SkRect::MakeXYWH(op->left, op->top, op->image->width(), op->image->height())); }
+        void operator()(SkRecords::DrawImageRect* op)
+        {
+            // (Past its edges a picture is not painted.)
+            if (SkRect::Make(op->image->bounds()).contains(op->src))
+                take(op->paint, op->dst);
+        }
+        void operator()(SkRecords::DrawImageLattice*) { }
+        template<typename T> void operator()(T* op)
+        {
+            if constexpr ((T::kTags & SkRecords::kHasPaint_Tag) && requires { op->paint.getShader(); }) {
+                SkTileMode modes[2];
+                auto* shader = op->paint.getShader();
+                if (shader && shader->isAImage(nullptr, modes) && modes[0] != SkTileMode::kDecal && modes[1] != SkTileMode::kDecal) {
+                    flat(op->paint);
+                    isDone = true;
+                }
+            }
+        }
+    };
+    Finder finder { flat };
+    m_record.mutate(index, finder);
+    if (finder.isImage) {
+        flat(finder.paint);
+        new (m_record.replace<SkRecords::DrawRect>(index)) SkRecords::DrawRect { finder.paint, finder.rect };
+        return true;
+    }
+    return finder.isDone;
+}
+
 bool Pass::isKept(const Draw& draw) const
 {
     if (draw.kept || keptGroup(draw.group))
@@ -2040,6 +2094,35 @@ static bool shadowColor(const SkImageFilter* filter, SkColor& color, bool& blurs
         filter = filter->countInputs() ? filter->getInput(0) : nullptr;
     }
     return false;
+}
+
+// The drop shadow's FILTER with COLOR in the place of its own; null when it
+// is built in another way than WebCore's (its colour over the blur, moved).
+static sk_sp<SkImageFilter> shadowInColor(const SkImageFilter& filter, const SkColor4f& color)
+{
+    SkColorFilter* node = nullptr;
+    if (filter.isColorFilterNode(&node)) {
+        sk_sp<SkColorFilter> held(node);
+        SkColor old;
+        SkBlendMode mode;
+        if (!held->asAColorMode(&old, &mode) || mode != SkBlendMode::kSrcIn)
+            return nullptr;
+        return SkImageFilters::ColorFilter(SkColorFilters::Blend(color, nullptr, mode), sk_ref_sp(filter.getInput(0)));
+    }
+    auto* moved = filter.countInputs() == 1 ? filter.getInput(0) : nullptr;
+    if (!moved || !moved->isColorFilterNode(nullptr))
+        return nullptr;
+    // Only moved, wherever it is and however large?
+    auto way = [&](const SkRect& box) {
+        auto before = moved->computeFastBounds(box), after = filter.computeFastBounds(box);
+        bool same = std::abs(before.width() - after.width()) < 0.01f && std::abs(before.height() - after.height()) < 0.01f;
+        return same ? std::optional { SkPoint { after.fLeft - before.fLeft, after.fTop - before.fTop } } : std::nullopt;
+    };
+    auto offset = way(SkRect::MakeLTRB(0, 0, 64, 64)), other = way(SkRect::MakeLTRB(-4096, -2048, 4096, 8192));
+    if (!offset || !other || SkPoint::Distance(*offset, *other) > 0.01f)
+        return nullptr;
+    auto inner = shadowInColor(*moved, color);
+    return inner ? SkImageFilters::MatrixTransform(SkMatrix::Translate(offset->fX, offset->fY), SkFilterMode::kLinear, std::move(inner)) : nullptr;
 }
 
 // Whether DRAW, a box, casts a blurred shadow: it floats.
@@ -2336,16 +2419,21 @@ void Pass::resolveShadow(Draw& draw, const MlxDarkPlace& place)
     if (sameColor(result, color) && std::abs(result.fA - color.fA) < 0.002f)
         return;
     ++m_changed;
-    // (Of a filter: its alpha relative to what that gives. A blend, as the
-    // shadow's own: a matrix is computed in floats, over the whole of the
-    // shadow's layer.)
-    if (filter)
-        result.fA = std::min(1.f, result.fA / std::max(color.fA, 0.01f));
     setPaint(draw.record, [&](SkPaint& paint) {
-        if (!filter)
+        if (!filter) {
             paint.setColor4f(result);
-        else
-            paint.setImageFilter(SkImageFilters::ColorFilter(SkColorFilters::Blend(result, nullptr, SkBlendMode::kSrcIn), paint.refImageFilter()));
+            return;
+        }
+        if (auto changed = shadowInColor(*filter, result)) {
+            paint.setImageFilter(std::move(changed));
+            return;
+        }
+        // (Over what it gives, the alpha relative to that. A blend, as the
+        // shadow's own: a matrix is computed in floats, over the whole of
+        // the shadow's layer.)
+        auto over = result;
+        over.fA = std::min(1.f, result.fA / std::max(color.fA, 0.01f));
+        paint.setImageFilter(SkImageFilters::ColorFilter(SkColorFilters::Blend(over, nullptr, SkBlendMode::kSrcIn), paint.refImageFilter()));
     });
 }
 
@@ -2426,6 +2514,16 @@ void Pass::resolvePicture(Draw& draw, const MlxDarkPlace& place)
     m_record.mutate(draw.record, changer);
     if (verdict.kind == MlxDarkImageVerdict::Kind::Flat && !sameColor(place.author, place.shown)) {
         // One colour all over: an area of it.
+        if (verdict.color.fA >= 0.998f && paintFlat(draw.record)) {
+            float alpha = draw.color.fA;
+            draw.color = lens(verdict.authorColor);
+            draw.color.fA = alpha;
+            draw.kind = Kind::Area;
+            draw.frame = none;
+            setColor(draw.record, draw.color);
+            resolveArea(draw, place);
+            return;
+        }
         draw.color = verdict.authorColor;
         auto word = m_changed;
         auto role = draw.width >= 200 && draw.height >= 120 ? MlxDarkRole::Section : MlxDarkRole::Object;
