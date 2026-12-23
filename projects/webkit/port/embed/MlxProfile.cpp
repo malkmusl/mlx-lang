@@ -5,6 +5,8 @@
 #include "CookieJar.h"
 #include "CryptoClient.h"
 #include "CryptoKey.h"
+#include "MemoryCache.h"
+#include "MemoryRelease.h"
 #include "SerializedCryptoKeyWrap.h"
 #include "SerializedScriptValue.h"
 #include "WrappedCryptoKey.h"
@@ -17,7 +19,9 @@
 #include "SocketProvider.h"
 #include "port/MlxWebPort.h"
 #include <wtf/FileSystem.h>
+#include <wtf/MemoryPressureHandler.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/RAMSize.h>
 #include <wtf/text/CString.h>
 
 namespace WebCore {
@@ -42,8 +46,55 @@ static String under(const String& directory, ASCIILiteral name)
     return directory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(directory, String(name));
 }
 
+// How much of the pages' files and of what was made of them (decoded
+// pictures above all) is kept in memory, as WebKit2 has it for a browser
+// (Shared/CacheModel.cpp); WebCore's own 8 MB are less than one large
+// picture. Beyond it, and when the process has grown large, what is not
+// on the screen goes first: a picture is decoded again when it is shown
+// again.
+static void boundMemory()
+{
+    static bool done;
+    if (std::exchange(done, true))
+        return;
+    uint64_t memory = ramSize() / MB;
+    unsigned capacity = 16 * MB;
+    if (memory >= 2048)
+        capacity = 128 * MB;
+    else if (memory >= 1536)
+        capacity = 96 * MB;
+    else if (memory >= 1024)
+        capacity = 64 * MB;
+    else if (memory >= 512)
+        capacity = 32 * MB;
+    auto& cache = MemoryCache::singleton();
+    cache.setCapacities(capacity / 4, capacity / 2, capacity);
+    cache.setDeadDecodedDataDeletionInterval(60_s);
+
+    auto& pressure = MemoryPressureHandler::singleton();
+    pressure.setLowMemoryHandler([](Critical critical, Synchronous synchronous) {
+        releaseMemory(critical, synchronous);
+    });
+    // (All the tabs are this one process's: half of a large machine's
+    // memory is what WebKit2's rules for one tab's process are held to.)
+    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, std::nullopt, 30_s));
+    pressure.setShouldUsePeriodicMemoryMonitor(true);
+    pressure.install();
+
+    // The machine's own shortage, whoever takes the memory (WebKit2's
+    // MemoryPressureMonitor: from 90 of 100 in use, from 95 all that can
+    // go).
+    static NeverDestroyed<RunLoop::Timer> shortage(RunLoop::mainSingleton(), "MlxProfile::MemoryTimer"_s, [] {
+        auto left = mlxweb_memory_left();
+        if (left < 10)
+            MemoryPressureHandler::singleton().triggerMemoryPressureEvent(left < 5);
+    });
+    shortage->startRepeating(5_s);
+}
+
 void open(const String& dataDirectory, const String& cacheDirectory)
 {
+    boundMemory();
     auto& p = profile();
     p.data = dataDirectory;
     p.cache = cacheDirectory;
