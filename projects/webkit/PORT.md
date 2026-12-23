@@ -1700,11 +1700,13 @@ for an engine of the embedder's): `port/platform/graphics/mlx/MediaPlayerPrivate
 `SourceBufferPrivateMlx` (WebCore's generic SourceBufferPrivate does the
 track buffers, the coded frame processing and eviction; the port's
 subclass parses what a page appends and hands the samples back to the
-player), `MediaSampleMlx.h` (a sample's bytes and times, the tracks and
-descriptions of an initialization segment). It plays MP4: H.264
+player), `MediaSampleMlx.h` (a sample's bytes and times and what it is
+decoded with, the tracks and descriptions of an initialization segment).
+It plays MP4: H.264
 (`avc1`, `avc3`) and AAC-LC (`mp4a.40.2`; HE-AAC as its core) in
 `video/mp4`, `audio/mp4` and `audio/aac`, which is what YouTube serves
-through MSE besides VP9/AV1 in WebM, and what a GPU of the RX 580's
+through MSE to a browser without VP9, AV1 and Opus, up to 1080p at 60
+pictures a second (above that it has only the other two), and what a GPU of the RX 580's
 generation decodes; H.265 (`hvc1`, `hev1`, Main and Main 10) on a
 device's video decoder when it takes it, else on the CPU
 (std.h265.decode, below).
@@ -1751,13 +1753,45 @@ directory `MLX_WEBKIT_MEDIA_ICONS` names, else the source tree's
 `tools/check_mpris.sh` runs the player on synapse against dbus-send,
 gdbus and dbus-monitor (the properties, the commands, the signals).
 
+A page asks what plays in three ways, and all three have the same
+answer: `MediaSource.isTypeSupported` and `canPlayType`
+(`supportsCodec`), and `navigator.mediaCapabilities.decodingInfo`, which
+YouTube decides by: it needs the setting, which the embedder has to turn
+on (`setMediaCapabilitiesEnabled`: off in WebCore), and a factory of the
+engine's
+(`MediaPlayerPrivateMlx::registerMediaCapabilities`, from
+`MlxProfile::open`), without which everything is "not supported" and no
+video is ever loaded. YouTube asks for av01 up to 2160p60 (no), then for avc1
+from 144p to 1080p60 (yes, smooth), and sends that. The managed media
+source (`ManagedMediaSource`, on by WebCore's default) plays too, with its
+`startstreaming` and `endstreaming`. Encrypted media is off:
+`navigator.requestMediaKeySystemAccess` is not there.
+
 A plain file is loaded whole through the player's resource loader
 (WebCore's MediaResourceLoader over the port's loader strategy) and
-demuxed; a media source's samples come from its source buffers. Sound
-runs on a thread of the player's: it decodes the next audio sample and
-hands it to MLX Audio, which paces it; the frames handed over, less the
-stream's latency, are the clock the video follows and `currentTime()`
-reports (without an audio track, the monotonic time since play). Video
+demuxed; a media source's samples come from its source buffers. Every
+initialization segment of a source buffer is read, also in the middle of
+an append (`nextInitialization`), and its codec data
+(`MediaTrackConfigurationMlx`) goes with its own samples: the first
+picture of another quality brings its parameter sets and its size with
+it, without a seek, and the element's `resize` comes as it is shown.
+
+Sound runs on a thread of the player's: it decodes the next audio sample
+and hands it to MLX Audio, which paces it; the frames handed over, less
+the stream's latency, are the clock the video follows and `currentTime()`
+reports (without an audio track, or once it has ended, the time since
+play; where nothing more is buffered the clock stands). After a seek the
+first picture and the first sound begin together. The clock never waits
+for the picture. Decoding that is behind works ahead of the clock by what
+its pictures come out late (`VideoDecoding::lead`, half a second at
+most), leaves out the pictures no other needs, goes on at a later key
+picture when it is more than half a second behind and one is there, and
+shows a late picture when none after it is due yet: a machine that is too
+slow shows fewer pictures, never a frozen one. Of a page that is hidden a
+picture a second is read (`setPageIsVisible`), but Voyager does not tell
+its tabs behind that they are: their videos are decoded and read as if
+they were seen. `getVideoPlaybackQuality` and
+`requestVideoFrameCallback` tell what was shown and dropped. Video
 runs on a thread of its own too: the samples go through std.h264's
 picture order as they come (one picture ahead) and are decoded by the
 GPU's video decoder (`mlxweb_video_*`: std.gpu.video over
@@ -1781,6 +1815,14 @@ kernel, read back and, at its presentation time (the sample's, by the
 slot it was decoded into; a seek drops the frame waiting), handed to
 the layer as a NativeImage (`CoordinatedPlatformLayerBufferNativeImage`),
 also kept for `paint`.
+The GPU's decoder is checked before it is trusted: the first six
+pictures of each new size that are not of one colour are decoded by the
+CPU too and compared (`beginCheck`, `comparePicture`: every seventh pixel
+of every fifth row, one in a hundred may differ), as a driver may decode
+wrongly, or nothing, without a call that fails. When they differ, when a
+Vulkan call fails, or a picture is not read back, the CPU's decoder goes
+on from the last key picture (`videoUseCpu`, the player's `sinceSync`)
+and the trace says what happened: the step, its VkResult or the reason.
 Without a decoding device the pictures are decoded on the CPU by
 std.h264.decode (below), into the same slots, converted to BGRA with the
 same matrix (std.gpu.video's `streamColour` and `convertI420`) and shown
@@ -1816,7 +1858,11 @@ pictures given out wait in the pool, their slots held by std.h264
 (`holdOutputs`), until decoded (`mlxweb_video_next_output`). On one
 thread 320x240 decodes at about 180 pictures a second and 1080p High at
 about 7; four processors decode 1080p about three times as fast, and the
-pool grows with the processors.
+pool grows with the processors. Of noisy video, the dearest there is, a
+picture of 640x360 costs 20 ms of one processor's time, of 854x480 38 ms,
+of 1280x720 91 ms, its conversion to BGRA 1.6, 3.3 and 7.7 ms of it; of
+video that mostly stands still 640x360 costs 9 ms (whole-sample vectors
+are copied).
 
 std.h265.decode (std/src/h265/decode.mlx, with the standard's tables in
 std/src/h265/tables.mlx) decodes the pictures std.h265 starts the same
@@ -1851,14 +1897,28 @@ compensation reads and for the collocated picture's motion rows. One
 thread decodes x265's 1080p at about 7 pictures a second, three about
 12.
 `MLX_TRACE_MEDIA=1` traces the players on standard error ("media: ..."):
-the codecs a page asks about, loads, tracks, ready and network states,
-play, pause, seeks, the decoder opened (the GPU's or the CPU's) or not, every 120th frame's
-counts and the end.
+the codecs and capabilities a page asks about, loads, tracks, new
+initialization segments, ready and network states, play, pause, seeks,
+the decoder opened and on which device ("video decoder opened (the GPU's,
+AMD Radeon RX 580 ...)"), what it has to say ("video decoder: the GPU's
+first pictures are right ...", or what failed and "the CPU's decoder from
+here on"), every 120 pictures how many were shown, dropped and broken,
+where the clock is and what a picture costs, and the end.
 tools/check_voyager.sh's scenario 26 plays WebKit's test.mp4 (6 s of
 H.264 with a silent AAC track) by itself in Voyager
 (projects/voyager/tests/media.html: the page turns green on `playing`,
 blue on `ended`, and tells the end's time in its title; its H.265
 twin, hevc.html, plays a small hvc1 file decoded by std.h265.decode).
+Two pages play through media sources, with segments their own script
+makes (tests/mse.js: H.264 and AAC in fragmented MP4 whose every picture
+says its second and its number, so that the page checks the picture on
+the screen against the clock): mse.html starts an hour into a video of
+two, pauses, seeks within the buffer and out of it, changes the size with
+the next segment and by replacing the buffer, comes to the end, plays a
+second video on the same element and another element beside it;
+msepages.html puts another video in the place of the one playing at a
+click, plays one in a second tab while the first goes on, comes back, and
+is left while it plays.
 Scenario 27 types into two text areas and presses Backspace in each
 (edit.html): the typing style copies the computed font-family, which
 must hold no null family (the CSS value pool's key). The top area's is a
