@@ -43,14 +43,17 @@
 #   2. ANGLE's memory out of blocks (projects/webkit/tests/vulkan/
 #      allocations.cpp: the port's vk_mem_alloc over a driver that counts);
 #   3. every page (projects/webkit/tests/paint by default) composed by our
-#      driver, against the same page through lavapipe: no channel further
-#      apart than 2 (the tolerance pages.txt gives rounding). A page of
-#      which our driver was given up is said with the reason and counts as
-#      failed, although the CPU painted it;
+#      driver, against the same page through lavapipe: no more pixels than
+#      pages.txt allows the page further apart than its tolerance (none by
+#      more than 2 for a page it does not name). A page of which our driver
+#      was given up is said with the reason and counts as failed, although
+#      the CPU painted it;
 #   4. a page composed on the CPU because the card has no graphics ring:
-#      the reason in the log, lavapipe's picture;
+#      the reason in the log, the picture of MLX_COMPOSITING=cpu;
 #   5. the device lost at each of --lose's submits (over lavapipe, offered
-#      as our own): the line, the program's good end, the same picture.
+#      as our own): the line, the program's good end, the picture of
+#      MLX_COMPOSITING=cpu or, the submit not reached, lavapipe's. On
+#      composited.html, which has layers of every kind.
 # What it does not show: the real card. The host's card is a model of it.
 #
 # The program names its libraries by absolute paths; the test library takes
@@ -128,10 +131,10 @@ page() {
     in_place env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" MLX_VULKAN_CARD="$card" MLX_VULKAN_CARD_BORROW="$lavapipe" VK_DRIVER_FILES="$manifest" MLX_PAINTING=cpu MLX_TRACE_COMPOSITOR=1 "$@" \
         timeout 300 nice -n 5 "$program" --size "$size" --font "$repo_root/projects/webkit/tests/layout/LayoutTests/resources/Ahem.ttf" "${arguments[@]}" --png "$out.png" "$file" > "$out.out" 2> "$out.log"
 }
-# compare A.png B.png: "same", or how far apart (the farthest channel, the
-# pixels more than 2 apart); 1 when more than 2 apart, or no picture.
+# compare A.png B.png [TOLERANCE ALLOW]: how far apart; 1 when more than
+# ALLOW pixels (0) differ by more than TOLERANCE (0), or no picture.
 compare() {
-    python3 - "$1" "$2" << 'PY'
+    python3 - "$1" "$2" "${3:-0}" "${4:-0}" << 'PY'
 import sys, zlib, struct
 def read(path):
     data = open(path, 'rb').read()
@@ -173,14 +176,15 @@ if a[3] == b[3]:
     print('the same picture')
     sys.exit(0)
 c, most, far, any_ = a[2], 0, 0, 0
+tolerance, allow = int(sys.argv[3]), int(sys.argv[4])
 for k in range(0, len(a[3]), c):
     d = max(abs(x - y) for x, y in zip(a[3][k:k + c], b[3][k:k + c]))
     if d:
         any_ += 1
         most = max(most, d)
-        far += d > 2
-print('%d pixels differ, %d by more than 2, the farthest by %d' % (any_, far, most))
-sys.exit(1 if far else 0)
+        far += d > tolerance
+print('%d pixels differ, %d by more than %d, the farthest by %d' % (any_, far, tolerance, most))
+sys.exit(1 if far > allow else 0)
 PY
 }
 
@@ -249,7 +253,8 @@ for file in "${pages[@]}"; do
     page "$work/$name-lavapipe" lavapipe "$file" "${settings[@]}" || { bad "$name: exit $? through lavapipe"; continue; }
     status=0
     page "$work/$name-ours" host "$file" "${settings[@]}" || status=$?
-    said=$(compare "$work/$name-ours.png" "$work/$name-lavapipe.png")
+    read -r tolerance allow < <(awk -v page="$name.html" '$1 == page { print $2, $3; found = 1; exit } END { if (!found) print 2, 0 }' projects/webkit/tests/paint/pages.txt)
+    said=$(compare "$work/$name-ours.png" "$work/$name-lavapipe.png" "$tolerance" "$allow")
     same=$?
     why=$(grep -aE "host card: THE CARD WOULD HANG|the GPU is given up|compositor on the CPU" "$work/$name-ours.log" | sed -n 1p | cut -c 1-300)
     if [[ $status -ne 0 ]]; then
@@ -268,27 +273,28 @@ done
 echo "     $composed of ${#pages[@]} pages composed by our driver on the host's card"
 
 # The ways out.
-first=${pages[0]}
-name=$(basename "$first" .html)
+layers=$repo_root/projects/webkit/tests/paint/composited.html
+page "$work/way-cpu" lavapipe "$layers" MLX_COMPOSITING=cpu || bad "composited: exit $? with the CPU's compositor"
+page "$work/way-gpu" lavapipe "$layers" || bad "composited: exit $? through lavapipe"
 status=0
-page "$work/$name-compute" compute "$first" || status=$?
-said=$(compare "$work/$name-compute.png" "$work/$name-lavapipe.png")
-if [[ $? -eq 0 && $status -eq 0 ]] && grep -aq "no graphics ring" "$work/$name-compute.log"; then
-    good "a card without a graphics ring: the reason said, $name painted on the CPU"
+page "$work/way-compute" compute "$layers" || status=$?
+if said=$(compare "$work/way-compute.png" "$work/way-cpu.png") && [[ $status -eq 0 ]] && grep -aq "no graphics ring" "$work/way-compute.log"; then
+    good "a card without a graphics ring: the reason said, the CPU's picture"
 else
     bad "a card without a graphics ring: exit $status, $said"
 fi
 for n in $lose; do
     status=0
-    page "$work/$name-lost" borrowed "$first" MLX_COMPOSITOR_TRIAL=1 MLX_VULKAN_CARD_LOSE="$n" || status=$?
-    said=$(compare "$work/$name-lost.png" "$work/$name-lavapipe.png")
-    same=$?
-    lines=$(grep -ac "the GPU is given up" "$work/$name-lost.log")
-    lost=$(grep -ac "this submit is lost" "$work/$name-lost.log")
-    if [[ $status -eq 0 && $same -eq 0 && $lines -eq $lost ]]; then
-        good "submit $n lost: $([[ $lost -eq 0 ]] && echo "not reached" || echo "the CPU goes on"), $said"
+    page "$work/way-lost" borrowed "$layers" MLX_COMPOSITOR_TRIAL=1 MLX_VULKAN_CARD_LOSE="$n" || status=$?
+    given=$(grep -ac "the GPU is given up" "$work/way-lost.log")
+    lost=$(grep -ac "this submit is lost" "$work/way-lost.log")
+    # (The last submits may be lost after the picture was read.)
+    against=way-cpu
+    [[ $given -eq 0 ]] && against=way-gpu
+    if said=$(compare "$work/way-lost.png" "$work/$against.png") && [[ $status -eq 0 && $given -le $lost ]]; then
+        good "submit $n: $([[ $lost -eq 0 ]] && echo "not reached" || { [[ $given -eq 0 ]] && echo "lost after the picture" || echo "lost, the CPU goes on"; }), $said"
     else
-        bad "submit $n lost: exit $status, given up $lines times, $said"
+        bad "submit $n: lost $lost, given up $given times, exit $status, $said"
     fi
 done
 echo "check_voyager_driver.sh: $passed passed, $failed failed"

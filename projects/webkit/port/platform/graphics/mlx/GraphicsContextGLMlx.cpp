@@ -120,13 +120,19 @@ bool mlxGPUDriverIsOurs()
 void* mlxANGLEDisplay()
 {
     static EGLDisplay display = [] {
-        // (With our own driver no pipelines made when a program is linked,
-        // before it draws, for states it may never draw in: each costs a
-        // compile of its shaders on the processor, and one the driver
-        // refuses makes a program that does not link of a draw that is
-        // missing.)
-        const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
-        const char* warmUp[] = { "warmUpPipelineCacheAtLink", nullptr };
+        // (Without ANGLE's thread that cleans up behind finished work:
+        // where it is the first to see that the device was lost, it waits
+        // for good for a lock it holds itself (CleanUpThread::handleError
+        // out of CommandQueue::checkCompletedCommands), and every later
+        // call of ANGLE's with it, so the window froze instead of going on
+        // with the CPU. The thread that asks for the work cleans up then.
+        // With our own driver also no pipelines made when a program is
+        // linked, before it draws, for states it may never draw in: each
+        // costs a compile of its shaders on the processor, and one the
+        // driver refuses makes a program that does not link of a draw that
+        // is missing.)
+        static const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
+        static const char* without[] = { "asyncGarbageCleanup", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
         for (bool withHostMemory : { true, false }) {
             Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
@@ -134,8 +140,7 @@ void* mlxANGLEDisplay()
             };
             if (withHostMemory)
                 attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, reinterpret_cast<EGLAttrib>(hostMemory) });
-            if (mlxGPUDriverIsOurs())
-                attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, reinterpret_cast<EGLAttrib>(warmUp) });
+            attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, reinterpret_cast<EGLAttrib>(without) });
             attributes.append(EGL_NONE);
             EGLDisplay made = EGL_GetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes.span().data());
             if (made == EGL_NO_DISPLAY)
