@@ -211,6 +211,30 @@ static void testObjects()
             last = l + 0.001f;
         }
     }
+    // What bears words is lifted, the more the darker the author's grey was;
+    // a veil dims.
+    for (int page : { 0xff, 0xf6, 0xee }) {
+        auto before = rgb(page * 0x10101);
+        auto now = painted(mlxDarkColor(before, MlxDarkRole::Section, before, before));
+        auto ground = mlxDarkTone(now).l;
+        float last = ground + 0.003f;
+        for (int grey = page - 4; grey >= 0xd8; grey -= 4) {
+            auto color = rgb(grey * 0x10101);
+            auto result = painted(mlxDarkColor(color, MlxDarkRole::Button, before, now));
+            float l = mlxDarkTone(result).l;
+            expect(l >= last && l <= 0.4f, "a button lifted", color, before, now, result, l, last);
+            last = l - 0.001f;
+        }
+        for (int grey : { 0x68, 0x80, 0xa0 }) {
+            for (float alpha : { 0.2f, 0.5f, 0.8f }) {
+                auto color = rgb(grey * 0x10101);
+                color.fA = alpha;
+                auto result = mlxDarkColor(color, MlxDarkRole::Veil, before, now);
+                float l = mlxDarkTone(mlxDarkOver(result, now)).l;
+                expect(l < ground - 0.01f && std::abs(result.fA - alpha) < 0.01f, "a veil dims", color, before, now, result, l, ground);
+            }
+        }
+    }
     // Ink that the author left unreadable on his own dark ground.
     for (auto dark : darks) {
         for (auto& color : sweep(51)) {

@@ -9,6 +9,9 @@
 //   dark content surface, the greys under white cards lie below it. A pale
 //   tint (an error's red, a chosen row's blue) is lifted above its ground,
 //   as far from it as the author had it. Saturated and dark areas stay.
+//   What bears a few words (a button, a tag) is lifted above its ground
+//   too, also when the author's grey is a neutral: as dark designs have it.
+// - A grey veil that dims a light page dims the dark one.
 // - Ink (text, icons). Its contrast to what lies beneath it is kept: at
 //   least LEAST (4.5 for small text, 3 for large and for icons), never less
 //   than the author's own up to 7, above that eased (black on white, 21,
@@ -47,7 +50,9 @@ SkColor4f mlxDarkOver(const SkColor4f& color, const SkColor4f& ground);
 
 enum class MlxDarkRole : uint8_t {
     Section, // The page's ground, a large area, or one that bears lighter ones.
-    Object, // A button, a badge, a row, a box.
+    Object, // A box on it, a badge, an icon's ground.
+    Button, // A small box with words on it: a button, a tag, a row.
+    Veil, // A translucent grey over a part of the page.
     Text, // Small text.
     LargeText, // 24 pixels and up, or 18.66 bold; icons and signs.
     Line, // Borders, rules, the caret.
@@ -62,6 +67,14 @@ SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole, const SkColor4f& aut
 // COLOR with at least CONTRAST to GROUND, its hue kept: for ink that the
 // author left unreadable on a dark ground of his own.
 SkColor4f mlxDarkReadable(const SkColor4f& color, const SkColor4f& ground, float contrast);
+
+// A colour in whole bytes (SkColor4f::toSkColor(), which every draw asks
+// several times, without its detour over vectors).
+inline SkColor mlxDarkWord(const SkColor4f& color)
+{
+    auto byte = [](float part) { return part > 0 ? part < 1 ? static_cast<uint32_t>(part * 255 + 0.5f) : 255u : 0u; };
+    return byte(color.fA) << 24 | byte(color.fR) << 16 | byte(color.fG) << 8 | byte(color.fB);
+}
 
 // The same, remembered: a page has few colours, each worked out once.
 class MlxDarkPalette {

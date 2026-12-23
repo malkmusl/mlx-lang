@@ -212,7 +212,7 @@ static MlxDarkTone section(const MlxDarkTone& color, const MlxDarkTone& authorGr
     return result;
 }
 
-static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGround, const MlxDarkTone& ground)
+static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGround, const MlxDarkTone& ground, bool button)
 {
     float chroma = color.chroma();
     float apart = color.distance(authorGround);
@@ -220,7 +220,9 @@ static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGro
     float neutralL = objectLightness(color.l);
     MlxDarkTone result;
     // A grey with a touch of blue is a grey, the more so the darker it is.
-    float faint = 0.008f + 0.12f * std::clamp(0.97f - color.l, 0.f, 0.2f);
+    float faint = 0.008f;
+    if (color.b < 0 && std::abs(color.a) < -color.b)
+        faint += 0.12f * std::clamp(0.97f - color.l, 0.f, 0.2f);
     // Down: a paper under a paper, a hollow in it, as the author has them.
     bool down = false;
     if (color.l > 0.5f && chroma > faint) {
@@ -249,6 +251,10 @@ static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGro
         down = !lighter && color.l >= paper;
     } else
         result = color;
+    if (button && down) {
+        down = false;
+        result = toneOf(std::max(result.l, ground.l) + 0.8f * std::min(apart, 0.12f), result.a, result.b);
+    }
 
     // As far from its ground as it was: a tint wholly, a small dark box so
     // far that its edge is seen.
@@ -327,7 +333,8 @@ static MlxDarkTone line(const MlxDarkTone& color, const MlxDarkTone& authorGroun
     float now = color.contrast(ground);
     float chroma = color.chroma();
     float neutral = 1 - smooth(0.05f, 0.1f, chroma);
-    float aim = own <= 1.6f ? own : 1.6f + (own - 1.6f) * mix(0.35f, 0.2f, neutral);
+    // (A field's rim, of about 3:1, says that it is a field.)
+    float aim = own <= 1.6f ? own : own <= 3 ? 1.6f + (own - 1.6f) * 0.5f : 2.3f + (own - 3) * mix(0.35f, 0.18f, neutral);
     if (now >= aim && color.luminance > ground.luminance && neutral <= 0)
         return color;
     if (own < 1.02f)
@@ -386,8 +393,12 @@ SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole role, const SkColor4f
         result = section(tone, before, now);
         break;
     case MlxDarkRole::Object:
-        result = object(tone, before, now);
+    case MlxDarkRole::Button:
+        result = object(tone, before, now, role == MlxDarkRole::Button);
         break;
+    case MlxDarkRole::Veil:
+        // As thick as it was, of a black that dims what is dark already.
+        return mlxDarkColorOf(tinted(std::min(0.1f, now.l * 0.5f), 0, 0, 0), color.fA);
     case MlxDarkRole::Text:
         result = ink(tone, before, now, 4.5f);
         break;
@@ -419,7 +430,7 @@ size_t MlxDarkPalette::Hash::operator()(const Key& key) const
 
 const MlxDarkTone& MlxDarkPalette::tone(const SkColor4f& color)
 {
-    SkColor word = color.toSkColor() | 0xFF000000;
+    SkColor word = mlxDarkWord(color) | 0xFF000000;
     auto& known = m_tones[(word * 0x9e3779b1u) >> 24];
     if (known.color != word) {
         known.color = word;
@@ -430,7 +441,7 @@ const MlxDarkTone& MlxDarkPalette::tone(const SkColor4f& color)
 
 SkColor4f MlxDarkPalette::color(const SkColor4f& color, MlxDarkRole role, const SkColor4f& authorGround, const SkColor4f& ground)
 {
-    Key key { color.toSkColor(), authorGround.toSkColor(), ground.toSkColor(), static_cast<uint32_t>(role) };
+    Key key { mlxDarkWord(color), mlxDarkWord(authorGround), mlxDarkWord(ground), static_cast<uint32_t>(role) };
     auto found = m_colors.find(key);
     if (found != m_colors.end())
         return found->second;
