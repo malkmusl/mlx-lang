@@ -1289,6 +1289,27 @@ tools/check_webkit_mlx_paint.sh has the pages `@forcedark`.
 `webcore-dump --dark --force-dark` paints so; `--png-before`,
 `--evaluate` and `--paint-times` are for measuring.
 
+**Measured** (December 2026) on 56 saved pages of many kinds at 1280x800,
+each against its own light picture, with tools/dark_measure.py: ours,
+Chromium's automatic dark mode, and Dark Reader in Chromium.
+
+| | ours | Chromium | Dark Reader |
+|---|---|---|---|
+| texts measured | 3066 | 3043 | 3043 |
+| below 4.5:1 (large 3:1) and not before | 30 | 114 | 85 |
+| less contrast than the author's (or 7:1) | 62 | 146 | 518 |
+| cards and ground: order kept, flat, turned | 41, 6, 18 | 6, 2, 52 | 6, 3, 51 |
+| pale tints as distinct as before | 30 of 36 | 29 of 34 | 27 of 34 |
+| pictures that glare | 33 | 39 | 46 |
+| bright part of the page | 7.9 % | 7.9 % | 5.5 % |
+
+Dark Reader's pages have less that is bright: it darkens palettes and
+strong colours too, which stay here, and a page that says `only light`.
+Painting a page again takes 1.5 % more processor time than painting it
+light (all pages together; the median page 1.7 %, 0.9 ms, a few 4 %),
+composed on the processor; Dark Reader's scripts run 0.37 s on the median
+page, 5.6 s on the slowest.
+
 ### Images
 
 `ImageDecoder::create` (graphics/ImageDecoder.cpp) ends in
