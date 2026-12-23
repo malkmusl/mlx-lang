@@ -847,6 +847,13 @@ static float contrast(uint32_t one, uint32_t other)
     return std::max(a, b) / std::min(a, b);
 }
 
+// Whether PAPER is seen on GROUND, a light one, as a box lighter than that.
+static bool isLighterPaper(uint32_t paper, uint32_t ground)
+{
+    auto of = [](uint32_t rgb) { return lightness()((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); };
+    return apart(paper, ground) >= 4 && of(paper) > of(ground) + 0.008f && of(ground) > 0.8f;
+}
+
 // Dark writing or lines beside what is there else.
 static bool isWritten(const MlxDarkLook& look) { return look.strokes > 0.12f && look.written > 0.12f; }
 
@@ -951,6 +958,13 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
         recipe.way = look.clear > 0.1f ? Way::Plate : Way::Leave;
         break;
     }
+    // Paper lighter than the light ground around it (a cover on a grey page)
+    // is a white box, which stands out there: as a box of that colour does
+    // now. (So it is of one shade whether something white lies under the
+    // picture or not: WebCore leaves that out once it knows the picture.)
+    if ((recipe.way == Way::Turn || recipe.way == Way::CutOut) && !recipe.transparent && !setting.tiled && !setting.part && !setting.multiplied
+        && look.clear < 0.002f && look.soft < 0.02f && look.paperBorder > 0.3f && isLighterPaper(recipe.paper, setting.authorGround) && apart(setting.paperAsGround, setting.ground) >= 2)
+        recipe.sheet = 0xff000000 | setting.paperAsGround;
     return recipe;
 }
 
@@ -2308,6 +2322,24 @@ static void cookEach(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, u
     }
 }
 
+// RESULT on the recipe's sheet, where the picture itself is.
+static void layOnSheet(const MlxDarkPixels& source, uint32_t sheet, uint32_t* result, int stride)
+{
+    const uint32_t under = swappedIf(sheet, source.swapped);
+    for (int y = 0; y < source.height; ++y) {
+        auto* from = source.words + static_cast<size_t>(y) * source.stride;
+        auto* to = result + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < source.width; ++x) {
+            uint32_t rest = 255 - (to[x] >> 24);
+            if (!rest)
+                continue;
+            if (!source.opaque)
+                rest = std::min(rest, from[x] >> 24);
+            to[x] = rest == 255 ? under : to[x] + premultiplied(under & 0xffffff, static_cast<int>(rest));
+        }
+    }
+}
+
 void mlxCookDarkPixels(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, uint32_t* result, int stride)
 {
     using Way = MlxDarkRecipe::Way;
@@ -2334,6 +2366,8 @@ void mlxCookDarkPixels(const MlxDarkPixels& source, const MlxDarkRecipe& recipe,
     case Way::Flat:
         break;
     }
+    if (recipe.sheet)
+        layOnSheet(source, recipe.sheet, result, stride);
 }
 
 uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe& recipe, uint32_t ground, const MlxDarkInks* inks, const MlxDarkBox* shape)

@@ -80,7 +80,7 @@ static SkColor4f colorOf(uint32_t word) { return SkColor4f::FromColor(0xff000000
 class Changed : public SkRefCnt {
 public:
     Changed(sk_sp<const SkImage> source, const MlxDarkRecipe& recipe)
-        : m_info(SkImageInfo::Make(source->dimensions(), source->colorType(), kPremul_SkAlphaType, source->refColorSpace()))
+        : m_info(SkImageInfo::Make(source->dimensions(), source->colorType(), recipe.sheet && source->isOpaque() ? kOpaque_SkAlphaType : kPremul_SkAlphaType, source->refColorSpace()))
         , m_source(std::move(source))
         , m_recipe(recipe)
     {
@@ -295,6 +295,9 @@ static MlxDarkSetting settingOf(const MlxDarkLook& look, const MlxDarkImagePlace
     const SkColor4f mean { look.mean[0], look.mean[1], look.mean[2], 1 };
     setting.meanAsGround = wordOf(mlxDarkColor(mean, MlxDarkRole::Section, place.authorGround, place.ground));
     setting.meanAsLine = wordOf(mlxDarkColor(mean, MlxDarkRole::Line, place.authorGround, place.ground));
+    // (White, but for a JPEG's dirt.)
+    const SkColor4f paper = std::min({ look.paper[0], look.paper[1], look.paper[2] }) >= 250 ? SkColors::kWhite : SkColor4f { look.paper[0] / 255.f, look.paper[1] / 255.f, look.paper[2] / 255.f, 1 };
+    setting.paperAsGround = wordOf(mlxDarkColor(paper, MlxDarkRole::Object, place.authorGround, place.ground));
     return setting;
 }
 
@@ -353,8 +356,8 @@ static MlxDarkImageVerdict verdictOf(const MlxDarkLook& look, const MlxDarkRecip
         // The paper is gone: what is left lies on the ground.
         if (!recipe.transparent) {
             verdict.authorColor = { look.paper[0] / 255.f, look.paper[1] / 255.f, look.paper[2] / 255.f, 1 };
-            verdict.color = place.ground;
-            verdict.color.fA = 0;
+            verdict.color = recipe.sheet ? colorOf(recipe.sheet) : place.ground;
+            verdict.color.fA = recipe.sheet ? 1 : 0;
         }
         break;
     case Way::Plate:
@@ -616,7 +619,7 @@ const MlxDarkImageVerdict* mlxDarkVectorImage(uint64_t id, const MlxDarkImagePla
         recipe.way = Way::Turn;
     auto verdict = std::make_unique<MlxDarkImageVerdict>(verdictOf(look, recipe, place));
     if (recipe.way != Way::Leave)
-        verdict->shapes = std::make_shared<const MlxDarkImageVerdict::Shapes>(MlxDarkImageVerdict::Shapes { recipe, entry->inks, ground });
+        verdict->shapes = std::make_shared<const MlxDarkImageVerdict::Shapes>(MlxDarkImageVerdict::Shapes { recipe, entry->inks, recipe.sheet ? recipe.sheet & 0xffffff : ground });
     entry->shown.push_back({ authorGround, ground, std::move(verdict) });
     return entry->shown.back().verdict.get();
 }

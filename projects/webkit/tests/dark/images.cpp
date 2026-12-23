@@ -542,6 +542,29 @@ static void logos()
         }
     }
     expect(most < 1.12f, "a logo on white: no dirt round it", most, 1.12);
+
+    // White on a grey page it is a white box, which stays one: the shade a
+    // box has there, and the same when such a box lies under it (WebCore
+    // paints that only until it knows the picture).
+    for (SkColor page : { 0xfff5f5f5, 0xffe9ecef, 0xffe8f1fb }) {
+        SkColor ground = mlxDarkColor(SkColor4f::FromColor(page), MlxDarkRole::Section, SkColors::kWhite, SkColor4f::FromColor(darkGround)).toSkColor();
+        SkColor box = mlxDarkColor(SkColors::kWhite, MlxDarkRole::Object, SkColor4f::FromColor(page), SkColor4f::FromColor(ground)).toSkColor();
+        shown = judged("logo-on-grey", white, { Kind::Turn }, placeOn(page, ground));
+        expect(shown.at(250, 46) == box && (page == 0xffe8f1fb || tone(box).l > tone(ground).l + 0.01f), "a white logo on a grey page is a card", tone(shown.at(250, 46)).l, tone(box).l);
+        expect(shown.verdict.color.toSkColor() == box && shown.verdict.image->isOpaque(), "and a ground of that colour", tone(shown.verdict.color.toSkColor()).l, tone(box).l);
+        auto within = shownAt(white, placeOn(SK_ColorWHITE, box));
+        int apart = 0;
+        for (int y = 0; y < 48; ++y) {
+            for (int x = 0; x < 260; ++x) {
+                SkColor one = shown.at(x, y), other = within.at(x, y);
+                for (int shift : { 0, 8, 16 })
+                    apart = std::max<int>(apart, std::abs(static_cast<int>(one >> shift & 255) - static_cast<int>(other >> shift & 255)));
+            }
+        }
+        expect(apart <= 1, "whether or not a card is under it", apart, 1);
+    }
+    shown = judged("logo-on-darker", white, { Kind::Turn }, placeOn(0xff9aa4b0, 0xff3a4048));
+    expect(shown.at(250, 46) == 0xff3a4048, "on a grey that is none of a page's it lies on that");
 }
 
 // An office's logo: an upright flag, black over red over gold, between a

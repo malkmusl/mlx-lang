@@ -117,6 +117,8 @@ struct MlxDarkSetting {
     uint32_t meanAsGround { 0x1a1c24 };
     // And what it becomes as a line on it.
     uint32_t meanAsLine { 0x3a3d47 };
+    // What a box of the picture's paper would become there.
+    uint32_t paperAsGround { 0x1a1c24 };
 };
 
 // What becomes of its pixels.
@@ -135,6 +137,9 @@ struct MlxDarkRecipe {
     bool quick { false };
     // CutOut: it has no ground of its own (only its writing changes).
     bool transparent { false };
+    // Turn, CutOut: what takes the place of its paper (0xffRRGGBB); 0: the
+    // ground does, seen through it.
+    uint32_t sheet { 0 };
     // Darken, Tint: the colour that takes the place of MEAN.
     uint32_t color { 0 };
     uint32_t mean { 0 };
