@@ -12,16 +12,28 @@
 // said) is tried again every 2 seconds, playing to nobody meanwhile, so a
 // card that comes or is freed is taken. control switches them while
 // they play (switchOutput, switchInput).
+//
+// The sound cards here are Linux's (/dev/snd and /proc/asound: alsa.mlx,
+// reached through system.mlx, which says whether the system has them);
+// files are std.fs's, the timers system.mlx's, and the loop that watches
+// them all is dbus.loop.
 const std = @import("std")
 const audio = @import("std.audio")
 const wav = @import("std.wav")
 const state = @import("./state.mlx")
 const samples = @import("./samples.mlx")
-const alsa = @import("./alsa.mlx")
+const system = @import("./system.mlx")
 const mixer = @import("./mixer.mlx")
 const dbus = @import("std.dbus")
 
-const SYS_pwrite: usize = 18
+// The sound cards, where the system has them (system.hasAlsa).
+const alsa = system.alsa
+
+// The files opened here are closed in a program this one starts (std.fs
+// passes Linux's O_CLOEXEC on; on brixOS every handle is so).
+const CLOSE_ON_EXEC: usize = 524288
+// How often a card that is missing or busy is tried again.
+const RETRY_NS: usize = 2000000000
 
 pub fn outputOf(server: *state.Server) -> *state.Device {
     unsafe { return @ptrCast(*state.Device, &server.*.output) }
@@ -118,12 +130,13 @@ fn deviceOf(name: []const u8) -> u32 {
 // The PCM devices of the kind wanted, each followed by a NUL, sorted by
 // name; their total length.
 fn pcmNames(server: *state.Server, capture: bool, out: [*]u8, capacity: usize) -> usize {
+    if !system.hasAlsa() { return 0 }
     var path: [256]u8 = undefined
     const path_bytes: [*]u8 = &path
     const directory = sndDirectory(server)
     var length = copyText(path_bytes, 0, directory)
     path[length] = 0
-    const handle = std.fs.open(path_bytes, 65536 | std.linux.O_CLOEXEC, 0).descriptor
+    const handle = std.fs.open(path_bytes, std.fs.DIRECTORY | CLOSE_ON_EXEC, 0).descriptor
     if handle < 0 { return 0 }
     var buffer: [4096]u8 = undefined
     const bytes: [*]u8 = &buffer
@@ -205,7 +218,7 @@ pub fn labelOf(server: *state.Server, name: []const u8, out: [*]u8, capacity: us
     var info: [1024]u8 = undefined
     const info_bytes: [*]u8 = &info
     var info_length: usize = 0
-    const file = std.fs.open(path_bytes, std.linux.O_CLOEXEC, 0)
+    const file = std.fs.open(path_bytes, std.fs.READ_ONLY | CLOSE_ON_EXEC, 0)
     if file.descriptor >= 0 {
         const got = std.fs.read(file, info_bytes, 1024)
         _ = std.fs.close(file)
@@ -280,69 +293,29 @@ pub fn listCards(server: *state.Server, capture: bool, out: [*]u8, at: usize, ca
     return length
 }
 
-// Who has `path` open (a process's name from /proc), into the server's
-// holder; told when a card is busy.
+// Who has `path` open (system.holderOf: a process's name), into the
+// server's holder; told when a card is busy.
 fn findHolder(server: *state.Server, path: []const u8) -> void {
-    server.*.holderLength = 0
-    const proc_path: [*]const u8 = unsafe { @ptrCast([*]const u8, "/proc") }
-    const proc = std.fs.open(proc_path, 65536 | std.linux.O_CLOEXEC, 0).descriptor
-    if proc < 0 { return }
-    var buffer: [8192]u8 = undefined
-    const bytes: [*]u8 = &buffer
-    var reader = std.fs.entries(std.fs.File.{ .descriptor = proc }, bytes, 8192)
-    var entry: std.fs.Entry = undefined
-    var link: [300]u8 = undefined
-    const link_bytes: [*]u8 = &link
-    var target: [300]u8 = undefined
-    const target_bytes: [*]u8 = &target
-    while server.*.holderLength == 0 && std.fs.nextEntry(&reader, &entry) {
-        const pid = std.string.asSlice(entry.name)
-        if pid.length > 0 && pid[0] >= 49 && pid[0] <= 57 {
-            var length = copyText(link_bytes, 0, "/proc/")
-            length = copyText(link_bytes, length, pid)
-            const pid_end = length
-            length = copyText(link_bytes, length, "/fd")
-            link[length] = 0
-            const fds = std.fs.open(link_bytes, 65536 | std.linux.O_CLOEXEC, 0).descriptor
-            if fds >= 0 {
-                var fd_buffer: [4096]u8 = undefined
-                const fd_bytes: [*]u8 = &fd_buffer
-                var fd_reader = std.fs.entries(std.fs.File.{ .descriptor = fds }, fd_bytes, 4096)
-                var fd_entry: std.fs.Entry = undefined
-                while server.*.holderLength == 0 && std.fs.nextEntry(&fd_reader, &fd_entry) {
-                    var at = copyText(link_bytes, length, "/")
-                    at = copyText(link_bytes, at, std.string.asSlice(fd_entry.name))
-                    link[at] = 0
-                    const got = std.fs.readLink(link_bytes, target_bytes, 299)
-                    if got > 0 && std.text.same(target_bytes[0..@intCast(usize, got)], path) {
-                        var comm = copyText(link_bytes, pid_end, "/comm")
-                        link[comm] = 0
-                        const name: [*]u8 = &server.*.holder
-                        server.*.holderLength = firstLine(link_bytes, name, 63)
-                    }
-                }
-                _ = std.fs.close(std.fs.File.{ .descriptor = fds })
-            }
-        }
-    }
-    _ = std.fs.close(std.fs.File.{ .descriptor = proc })
+    const name: [*]u8 = &server.*.holder
+    server.*.holderLength = system.holderOf(path, name, 63)
 }
 
 // Opens a card's PCM device for playing or recording: `name` (pcmC1D0p,
-// or a path), or the first there is. 0, or a negative errno: the first
-// card's problem (EBUSY, and who has it), ENOENT when there is none.
+// or a path), or the first there is. 0, or what is wrong: the first
+// card's problem (state.BUSY, and who has it), state.NO_DEVICE when there
+// is none.
 fn openCard(server: *state.Server, device: *state.Device, name: []const u8, capture: bool) -> isize {
     if name.length > 0 {
         const path = if name[0] == 47 { setPath(device, name, "") } else { setPath(device, sndDirectory(server), "/") }
         if name[0] != 47 { _ = appendPath(device, name) }
         const result = alsa.open(device, path, capture, server.*.rate, server.*.period)
-        if result == std.linux.EBUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
+        if result == state.BUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
         return result
     }
     var names: [2048]u8 = undefined
     const names_bytes: [*]u8 = &names
     const total = pcmNames(server, capture, names_bytes, 2048)
-    var first_problem: isize = -2
+    var first_problem: isize = state.NO_DEVICE
     var start: usize = 0
     while start < total {
         var end = start
@@ -351,9 +324,9 @@ fn openCard(server: *state.Server, device: *state.Device, name: []const u8, capt
         _ = appendPath(device, names_bytes[start..end])
         const result = alsa.open(device, path, capture, server.*.rate, server.*.period)
         if result == 0 { return 0 }
-        if first_problem == -2 {
+        if first_problem == state.NO_DEVICE {
             first_problem = result
-            if result == std.linux.EBUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
+            if result == state.BUSY { findHolder(server, device.*.path[0..device.*.pathLength]) }
         }
         start = end + 1
     }
@@ -376,7 +349,7 @@ fn appendPath(device: *state.Device, text: []const u8) -> [*]const u8 {
 // Reads the file at `path` (NUL-terminated) whole into allocated memory:
 // its length, 0 when it cannot.
 fn readWhole(server: *state.Server, path: [*]const u8, device: *state.Device) -> usize {
-    const file = std.fs.open(path, std.linux.O_CLOEXEC, 0)
+    const file = std.fs.open(path, std.fs.READ_ONLY | CLOSE_ON_EXEC, 0)
     if file.descriptor < 0 { return 0 }
     var status: std.fs.Stat = undefined
     if std.fs.fileStatus(file, &status) != 0 || status.size <= 0 || status.size > 268435456 {
@@ -434,7 +407,7 @@ pub fn wantsCard(spec: []const u8) -> bool { return std.text.same(spec, "auto") 
 fn tell(server: *state.Server, what: []const u8, problem: isize) -> void {
     say(server, "audio: ")
     say(server, what)
-    if problem == std.linux.EBUSY {
+    if problem == state.BUSY {
         say(server, ": the sound card is busy")
         if server.*.holderLength > 0 {
             say(server, " (")
@@ -483,18 +456,17 @@ pub fn openOutput(server: *state.Server) -> bool {
     }
     if std.text.startsWith(spec, "file:") {
         const path = setPath(device, spec[5..spec.length], "")
-        // O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC.
-        const descriptor = std.fs.open(path, std.linux.O_WRONLY | std.linux.O_CREAT | std.linux.O_TRUNC | std.linux.O_CLOEXEC, 420).descriptor
-        if descriptor < 0 {
+        const file = std.fs.open(path, std.fs.WRITE_ONLY | std.fs.CREATE | std.fs.TRUNCATE | CLOSE_ON_EXEC, 420)
+        if file.descriptor < 0 {
             _ = std.io.eprintln("resonance: the output file could not be written")
             return false
         }
         device.*.kind = state.FILE
-        device.*.descriptor = descriptor
+        device.*.descriptor = file.descriptor
         writeFileHeader(device, server.*.rate)
         // The samples follow the header (which is written in place, again
         // and again, as they grow).
-        _ = unsafe { std.linux.syscall3(std.linux.SYS_lseek, @bitCast(usize, descriptor), wav.HEADER_SIZE, 0) }
+        _ = std.fs.seek(file, @intCast(isize, wav.HEADER_SIZE), std.fs.SEEK_START)
         return true
     }
     _ = std.io.eprintln("resonance: an output is auto, alsa[:NAME], file:PATH.wav or null")
@@ -563,40 +535,51 @@ pub fn retune(server: *state.Server) -> void {
 }
 
 // Watches what paces the server: the sound card (its descriptor; an
-// emulated one for reading), else the timer; the card being recorded
-// from; the retry timer while a card is missing or busy.
-pub fn arm(server: *state.Server) -> void {
+// emulated one for reading), else a timer, a period at a time; the card
+// being recorded from; and, while a card is missing or busy, a timer
+// that tries it again every 2 s. False when nothing paces the server (no
+// timer could be had, or the loop watches no more): it plays nothing then.
+pub fn arm(server: *state.Server) -> bool {
+    var paced = false
     const output = outputOf(server)
     if output.*.kind == state.ALSA {
-        _ = std.linux.event.watch(server.*.eventLoop, output.*.descriptor, state.CARD_OUT, !output.*.emulated)
+        paced = dbus.loop.watch(server.*.eventLoop, output.*.descriptor, state.CARD_OUT, !output.*.emulated)
         // Its buffer filled at once (a card has room until it is full).
         mixer.cardWritable(server)
     } else {
         // A period's worth of frames, every period.
-        server.*.timer = std.linux.event.createTimer(std.linux.CLOCK_MONOTONIC)
         const nanoseconds = @intCast(usize, server.*.period * 1000000000 / @intCast(u64, server.*.rate))
-        _ = std.linux.event.setTimer(server.*.timer, nanoseconds, nanoseconds)
-        _ = std.linux.event.watch(server.*.eventLoop, server.*.timer, state.TIMER, false)
+        server.*.timer = system.periodTimer(nanoseconds)
+        paced = server.*.timer >= 0 && dbus.loop.watch(server.*.eventLoop, server.*.timer, state.TIMER, false)
     }
+    if !paced { _ = std.io.eprintln("resonance: nothing paces the output (no timer, or the loop watches no more)") }
     const input = inputOf(server)
-    if input.*.kind == state.ALSA { _ = std.linux.event.watch(server.*.eventLoop, input.*.descriptor, state.CARD_IN, false) }
-    const retrying = server.*.outputProblem != 0 || server.*.inputProblem != 0
-    const retry_in: usize = if retrying { 2000000000 } else { 0 }
-    _ = std.linux.event.setTimer(server.*.retryTimer, retry_in, retry_in)
+    if input.*.kind == state.ALSA { _ = dbus.loop.watch(server.*.eventLoop, input.*.descriptor, state.CARD_IN, false) }
+    if server.*.outputProblem != 0 || server.*.inputProblem != 0 {
+        server.*.retryTimer = system.periodTimer(RETRY_NS)
+        if server.*.retryTimer < 0 || !dbus.loop.watch(server.*.eventLoop, server.*.retryTimer, state.RETRY, false) { _ = std.io.eprintln("resonance: no timer; the sound card is not tried again") }
+    }
+    return paced
 }
 
-// Stops watching the output and input (before they change).
+// Stops watching the output and input (before they change), and trying
+// the cards again.
 pub fn disarm(server: *state.Server) -> void {
     const output = outputOf(server)
     if output.*.kind == state.ALSA {
-        _ = std.linux.event.unwatch(server.*.eventLoop, output.*.descriptor)
+        _ = dbus.loop.unwatch(server.*.eventLoop, output.*.descriptor)
     } else if server.*.timer >= 0 {
-        _ = std.linux.event.unwatch(server.*.eventLoop, server.*.timer)
-        _ = std.fs.close(std.fs.File.{ .descriptor = server.*.timer })
+        _ = dbus.loop.unwatch(server.*.eventLoop, server.*.timer)
+        dbus.loop.close(server.*.timer)
         server.*.timer = -1
     }
     const input = inputOf(server)
-    if input.*.kind == state.ALSA { _ = std.linux.event.unwatch(server.*.eventLoop, input.*.descriptor) }
+    if input.*.kind == state.ALSA { _ = dbus.loop.unwatch(server.*.eventLoop, input.*.descriptor) }
+    if server.*.retryTimer >= 0 {
+        _ = dbus.loop.unwatch(server.*.eventLoop, server.*.retryTimer)
+        dbus.loop.close(server.*.retryTimer)
+        server.*.retryTimer = -1
+    }
 }
 
 fn closeOutput(server: *state.Server) -> void {
@@ -630,7 +613,7 @@ pub fn switchOutput(server: *state.Server, spec: []const u8) -> bool {
     }
     retune(server)
     mixer.retuneStreams(server)
-    arm(server)
+    _ = arm(server)
     return opened
 }
 
@@ -643,13 +626,13 @@ pub fn switchInput(server: *state.Server, spec: []const u8) -> bool {
         setInputSpec(server, "none")
         _ = openInput(server)
     }
-    arm(server)
+    _ = arm(server)
     return opened
 }
 
 // The retry timer: the cards that were missing or busy, again.
 pub fn retry(server: *state.Server) -> void {
-    _ = std.linux.event.readCounter(server.*.retryTimer)
+    system.timerTaken(server.*.retryTimer)
     if server.*.outputProblem != 0 {
         var probe: state.Device = undefined
         reset(&probe)
@@ -683,7 +666,7 @@ fn writeFileHeader(device: *state.Device, rate: u32) -> void {
     var header: [44]u8 = undefined
     const bytes: [*]u8 = &header
     wav.writeHeader(bytes, rate, 2, wav.FORMAT_PCM, 16, device.*.written)
-    _ = unsafe { std.linux.syscall4(SYS_pwrite, @bitCast(usize, device.*.descriptor), @intFromPtr(bytes), 44, 0) }
+    _ = std.fs.pwrite(std.fs.File.{ .descriptor = device.*.descriptor }, bytes, 44, 0)
 }
 
 // Plays `frames` frames of the device's bytes: how many it took (a sound
@@ -693,7 +676,7 @@ pub fn play(server: *state.Server, bytes: [*]u8, frames: usize) -> usize {
     if device.*.kind == state.ALSA { return alsa.write(device, bytes, frames) }
     if device.*.kind == state.FILE {
         const length = frames * 4
-        const written = std.linux.write(device.*.descriptor, bytes, length)
+        const written = std.fs.write(std.fs.File.{ .descriptor = device.*.descriptor }, bytes, length)
         if written > 0 { device.*.written += @intCast(usize, written) }
         // The header follows about once a second, so that the file is
         // whole even when the server is killed.
