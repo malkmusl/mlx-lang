@@ -74,7 +74,10 @@ struct MlxDarkLook {
     float modelled { 0 }; // of it, what differs a little over a distance
     float slabs { 0 }; // the ink in broad dark areas
     float colors { 0 }; // the colours that make nine tenths of the ink
+    float plain { 0 }; // of the ink away from edges, that of three colours
     float corner { 0 }; // paper at the four corners (0 to 4)
+    float strokes { 0 }; // short dark runs with nothing round them, a row
+    float written { 0 }; // of all runs with nothing round them, these
 };
 
 // SMALL-print: a bounded number of pixels is read (whole rows, spread over
@@ -100,7 +103,8 @@ struct MlxDarkSetting {
 struct MlxDarkRecipe {
     enum class Way : uint8_t { Leave, Calm, Lift, Turn, CutOut, Darken, Tint, Plate, Flat };
     Way way { Way::Leave };
-    uint8_t paper[3] { 255, 255, 255 };
+    // The white ground's colour (0xRRGGBB).
+    uint32_t paper { 0xffffff };
     // Calm: the alpha to draw it with.
     float alpha { 1 };
     // CutOut: the light behind it (0 to 255: dark things need it).
@@ -109,7 +113,7 @@ struct MlxDarkRecipe {
     bool onPaper { false };
     // Lift: it is painted anew all the time.
     bool quick { false };
-    // CutOut: it has no ground of its own.
+    // CutOut: it has no ground of its own (only its writing changes).
     bool transparent { false };
     // Darken, Tint: the colour that takes the place of MEAN.
     uint32_t color { 0 };
