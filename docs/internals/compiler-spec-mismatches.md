@@ -109,10 +109,13 @@ x86_64 only (the option is refused for other targets). Integers of 65 to
 overflow out of the operands and the result as a word of 1 or 0
 (compiler/selfhost/ir/lowering/wide.mlx `overflow`) and subtracts it from
 0 as a checked 64-bit subtraction, so the trap, the report and the place
-are the 64-bit ones' (lower.mlx `emitWideOverflow`); the product of two
-words widened without a sign into 128 bits is not checked, it always
-fits; their signed / of the smallest value by -1 is checked in report
-mode too (their division is the compiler's own loop and does not fault).
+are the 64-bit ones' (lower.mlx `emitWideOverflow`). A u128's sum and
+difference are checked by the carry out of their top word instead: the
+two operations on the top word are the checked 64-bit ones (`carried`).
+The product of two words widened without a sign into 128 bits is not
+checked, it always fits; a `const` bound to such a word reads as one.
+Their signed / of the smallest value by -1 is checked in report mode too
+(their division is the compiler's own loop and does not fault).
 `+% -% *%` never check. Indexing a many-pointer
 (`p[i]`, `p + i`) is address arithmetic and is not checked in any mode.
 
