@@ -20,21 +20,48 @@
 #                of the kernel's Linux layer
 #   usb          a USB sound card                                (not written yet)
 #   hda          HD Audio: the sound of HDMI and DisplayPort     (not written yet)
-#   server-null  the sound server on the output that plays to nobody
-#                                                                (not written yet)
-#   server-usb   the sound server on a USB sound card            (not written yet)
-#   server-hda   the sound server on HD Audio                    (not written yet)
+#   server-null  the sound server (resonance) in a person's session, on
+#                the output that plays to nobody: `mlx-audio status`
+#                names the output, `mlx-audio play` of a tone ends in
+#                time and leaves no underrun, no call of the kernel's
+#                Linux layer by the server or its tool
+#   server-usb   the same on a USB sound card, and the tone is in what
+#                QEMU's card played (skipped while the tree has no
+#                projects/brix/kernel/usbaudio.mlx)
+#   server-hda   the same on HD Audio (skipped while the tree has no
+#                projects/brix/kernel/hda.mlx)
+#   server       the three server parts
 #   voyager      Voyager's sound through the sound server        (not written yet)
+#
+# The server's parts boot brixOS with the login and the desktop, log the
+# account brix in (the password typed through QEMU's monitor) and type
+# into the serial shell, which is root's, what a program of the session
+# would run: as brix (the tool `as`) with the session's environment. The
+# sound server is MLX Audio's own, started by the session's bus from the
+# image's service file (/system/share/dbus-1/services). BRIX_AUDIO_IMAGE
+# names a boot image made elsewhere to boot instead of one built here
+# (build.mlx's: `./mlx build brix-lean.img`, then
+# BRIX_AUDIO_IMAGE=mlx-out/bin/brix/brix-lean.img): the check adds its own
+# three files to a copy of it (`as`, the tone, the login's log on the
+# console) and so shows what that image holds.
+#
+# STAND-IN, until the login starts a person's session under a bus of its
+# own (sentinel: `synapse --start org.mlx.Audio --run PROGRAM`): where
+# the session has no bus, `session_bus` below starts one the way the
+# login will, as brix at $XDG_RUNTIME_DIR/bus. It looks first: once the
+# session has its bus, nothing is started here.
 #
 # How a phase is added: write its function, `phase_NAME` (a `-` in the
 # name is a `_` in the function's), in place of its stub below. In it:
 #
 # - `build_image` first: the kernel, the shell (flux), sound-tone and a few
 #   coreutils as $work/brix.img, built once for all phases. A program a
-#   phase needs more is built there and added to the image's line.
-# - `start QEMU-ARGUMENTS` boots it (Q35, 1 GB, two processors, KVM where
-#   /dev/kvm can be used) with the serial line as the shell's; `stop` ends
-#   it: every phase stops the QEMU it started (one runs at a time).
+#   phase needs more is built there and added to the image's line. (The
+#   server's parts have an image of their own, `build_session_image`.)
+# - `start QEMU-ARGUMENTS` boots the image built last (Q35, 1 GB, two
+#   processors, KVM where /dev/kvm can be used) with the serial line as
+#   the shell's; `stop` ends it: every phase stops the QEMU it started
+#   (one runs at a time).
 # - `wait_for REGEX [COUNT]` waits up to a minute until the serial line
 #   has COUNT lines (1) that match (grep's basic expressions: a
 #   parenthesis is itself); `type_line COMMAND` types a line at the next
@@ -57,6 +84,12 @@
 # - A check that boots brixOS fails when a program of ours makes a call of
 #   the kernel's Linux layer: `no_linux_calls PROGRAM ...` reads the
 #   kernel's log for it.
+# - A phase in a person's session (the server's parts, `server_part`):
+#   `build_session_image`, `start`, `log_in`, then `run COMMAND` for
+#   every line typed (what it printed is $work/out, with "exit N" last;
+#   `$session COMMAND` runs it as the person), `session_bus` and
+#   `bus_said REGEX` for the session's bus, `native PROGRAM ...` for the
+#   kernel's log.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -67,7 +100,9 @@ chosen=()
 for argument in "$@"; do
     known=0
     for phase in "${phases[@]}"; do [[ $argument == "$phase" ]] && known=1; done
-    if (( known )); then chosen+=("$argument"); else compiler=$argument; fi
+    if [[ $argument == server ]]; then chosen+=(server-null server-usb server-hda)
+    elif (( known )); then chosen+=("$argument")
+    else compiler=$argument; fi
 done
 named=${#chosen[@]}
 (( named )) || chosen=("${phases[@]}")
@@ -90,11 +125,24 @@ cleanup() {
     rm -rf -- "$work" "$large"
 }
 trap cleanup EXIT
-fail() { echo "FAIL $1" >&2; [[ -f "$work/serial.txt" ]] && tr -d '\r' < "$work/serial.txt" | tail -n 40 >&2; exit 1; }
+fail() { echo "FAIL $1" >&2; [[ -f "$work/serial.txt" ]] && legible | tail -n 40 >&2; exit 1; }
+# The serial line as a person reads it: of a line typed into the shell,
+# which the line editor draws again at every key, the whole one alone.
+legible() {
+    output | awk '
+        $0 == "" { next }
+        held != "" && !(held ~ /^root@brix:/ && index($0, held) == 1) { print held }
+        { held = $0 }
+        END { if (held != "") print held }'
+}
 
-# The boot image of all phases, built at the first one's start.
+# The boot image `start` boots: the one built last.
+image=
+# The boot image of the phases that need no session, built at the first
+# one's start.
 built=0
 build_image() {
+    image=$work/brix.img
     (( built )) && return 0
     local brix=--target=x86_64-brixos program
     mkdir -p "$work/bin"
@@ -157,7 +205,7 @@ start() {
     : > "$work/serial.txt"
     prompts=0
     qemu-system-x86_64 -machine q35 "${accel[@]}" -m 1G -smp 2 -cpu max -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot \
-        -qmp "unix:$work/qmp,server,nowait" -serial stdio -kernel "$work/brix.img" "$@" < "$work/input" > "$work/serial.txt" 2>&1 &
+        -qmp "unix:$work/qmp,server,nowait" -serial stdio -kernel "$image" "$@" < "$work/input" > "$work/serial.txt" 2>&1 &
     qemu_pid=$!
     exec 3> "$work/input"
     for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor && -S $work/qmp ]] && break; sleep 0.1; done
@@ -198,6 +246,11 @@ not_written() {
         exit 2
     fi
     echo "skip $1: not written yet"
+    written=0
+}
+# A phase that cannot run here ($2: what it lacks): it did not run.
+skipped() {
+    echo "skip $1: $2"
     written=0
 }
 
@@ -252,9 +305,284 @@ phase_null() {
 
 phase_usb() { not_written usb; }
 phase_hda() { not_written hda; }
-phase_server_null() { not_written server-null; }
-phase_server_usb() { not_written server-usb; }
-phase_server_hda() { not_written server-hda; }
+
+# ---------------------------------------------------------------------------
+# The sound server in a person's session.
+
+# The account the parts log in (projects/brix/settings/users), its
+# runtime directory, and a command of its session: as that user, with
+# what sentinel gives a session (projects/desktop/login/session.mlx,
+# environmentOf). The tone the check puts into the image.
+person=1000
+runtime=/temporary/users/$person
+session="HOME=/users/brix USER=brix LOGNAME=brix PATH=/system/programs XDG_DATA_DIRS=/system/share XDG_RUNTIME_DIR=$runtime as $person:$person"
+tone=/system/share/sounds/tone.wav
+
+# Where DejaVu's fonts are on this system (the places build.mlx's
+# brixFont looks in): the greeter draws its card with them.
+fonts_directory() {
+    local directory
+    for directory in /usr/share/fonts/truetype/dejavu /usr/share/fonts/TTF /usr/share/fonts/dejavu /usr/local/share/fonts; do
+        [[ -f $directory/DejaVuSansMono.ttf && -f $directory/DejaVuSans.ttf ]] || continue
+        echo "$directory"
+        return 0
+    done
+    return 1
+}
+
+# The boot image of the server's parts, built at the first one's start:
+# brixOS with the login, the desktop and MLX Audio where build.mlx's
+# images have them (BRIX_AUDIO_IMAGE: such an image itself), and the
+# check's own three files: `as`, two seconds of 440 Hz ($tone: an image's
+# files are under /system), and the login's log on the console
+# (sentinel's lines and its session's are waited for).
+session_built=0
+build_session_image() {
+    image=$large/session.img
+    (( session_built )) && return 0
+    local brix=--target=x86_64-brixos settings=projects/brix/settings own pair pid pids=() fonts keymap=()
+    local service=$settings/share/dbus-1/services/org.mlx.Audio.service
+    # MLX Audio's service file as the images have it: what the sound
+    # server's own says (org.mlx.Audio.service.in), with brixOS's place
+    # for programs.
+    [[ -f $service ]] || fail "MLX Audio's service file for the image is not there: $service"
+    mkdir -p "$work/session/bin"
+    sed 's|@BINDIR@|/system/programs|' projects/desktop/audio/org.mlx.Audio.service.in | grep -v '^#' > "$work/session/service.in"
+    grep -v '^#' "$service" | cmp -s - "$work/session/service.in" || fail "$service does not say what projects/desktop/audio/org.mlx.Audio.service.in says, with /system/programs for @BINDIR@"
+    [[ -f $work/brix-image ]] || "$compiler" --quiet projects/brix/image/main.mlx -o "$work/brix-image"
+    "$compiler" --quiet $brix projects/brix/tools/as/main.mlx -o "$work/session/as"
+    python3 -B -c 'import sys; sys.path.insert(0, "tools"); import check_tone; check_tone.tone_file(sys.argv[1], 440, 2000)' "$work/session/tone.wav"
+    sed -e '$a log = console' "$settings/init/services/login.service" > "$work/session/login.service"
+    grep -q '^exec = sentinel ' "$work/session/login.service" || fail "login.service is not the shipped one"
+    own=("as=$work/session/as" "share/sounds/tone.wav=$work/session/tone.wav" "settings/init/services/login.service=$work/session/login.service")
+    if [[ -n ${BRIX_AUDIO_IMAGE:-} ]]; then
+        [[ -f $BRIX_AUDIO_IMAGE ]] || fail "BRIX_AUDIO_IMAGE: no file $BRIX_AUDIO_IMAGE"
+        "$work/brix-image" --add "$BRIX_AUDIO_IMAGE" "$image" "${own[@]}"
+        session_built=1
+        echo "ok   the server parts' boot image is $BRIX_AUDIO_IMAGE with the check's three files added"
+        return 0
+    fi
+    fonts=$(fonts_directory)
+    # (Six compilers at a time: the kernel's alone takes 1.5 GB.)
+    for pair in kernel=projects/brix/kernel/main.mlx flux=projects/shell/main.mlx impulse=projects/init/brixos.mlx impulsectl=projects/init/tool.mlx ignition=projects/desktop/splash/brixos.mlx \
+        kepler=projects/desktop/compositor/main.mlx launch=projects/desktop/launcher/main.mlx orbit=projects/desktop/dock/main.mlx horizon=projects/desktop/topbar/main.mlx \
+        synapse=projects/desktop/ipc/main.mlx sentinel=projects/desktop/login/main.mlx aurora=projects/desktop/greeter/main.mlx \
+        resonance=projects/desktop/audio/main.mlx mlx-audio=projects/desktop/audio/tool.mlx sound-tone=projects/brix/tools/soundtone.mlx bin/cat=projects/coreutils/cat/main.mlx bin/ls=projects/coreutils/ls/main.mlx; do
+        if [[ $pair == kernel=* ]]; then "$compiler" --quiet --target=x86_64-freestanding "${pair#*=}" -o "$work/session/kernel" &
+        else "$compiler" --quiet $brix "${pair#*=}" -o "$work/session/${pair%%=*}" & fi
+        pids+=($!)
+        (( ${#pids[@]} < 6 )) && continue
+        for pid in "${pids[@]}"; do wait "$pid" || fail "a program of the server parts' image did not compile"; done
+        pids=()
+    done
+    for pid in "${pids[@]}"; do wait "$pid" || fail "a program of the server parts' image did not compile"; done
+    if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
+        "$compiler" --quiet projects/brix/tools/keymap/main.mlx -o "$work/brix-keymap"
+        "$work/brix-keymap" us "$work/session/us.xkb"
+        keymap=("settings/keyboard/us.xkb=$work/session/us.xkb")
+    fi
+    "$work/brix-image" "$work/session/kernel" "$image" \
+        "flux=$work/session/flux" "impulse=$work/session/impulse" "impulsectl=$work/session/impulsectl" "ignition=$work/session/ignition" \
+        "kepler=$work/session/kepler" "launch=$work/session/launch" "orbit=$work/session/orbit" "horizon=$work/session/horizon" \
+        "synapse=$work/session/synapse" "sentinel=$work/session/sentinel" "aurora=$work/session/aurora" \
+        "resonance=$work/session/resonance" "mlx-audio=$work/session/mlx-audio" "sound-tone=$work/session/sound-tone" \
+        "share/dbus-1/services/org.mlx.Audio.service=$service" \
+        "settings/users=$settings/users" "settings/groups=$settings/groups" "settings/shadow=$settings/shadow" \
+        "share/wayland-sessions/brix.desktop=$settings/share/wayland-sessions/brix.desktop" \
+        "settings/init/services/serial-shell.service=$settings/init/services/serial-shell.service" \
+        "settings/init/services/ipcd.service=$settings/init/services/ipcd.service" \
+        "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" \
+        "${own[@]}" "$work/session/bin/"
+    session_built=1
+    echo "ok   the kernel, the login, the desktop, resonance, mlx-audio and a boot image with MLX Audio's service file build"
+}
+
+# A command line typed into the serial shell and awaited: what it printed
+# is in $work/out, its last line "exit N" (its status), and `took` says
+# how long it ran, in milliseconds (from the line's start to its end as
+# the serial line shows them, looked at ten times a second: the typing is
+# not in it). Unlike type_line this counts no prompts: in a session other
+# programs write to the console as well (the login), and a line of theirs
+# behind a prompt hides it.
+commands=0
+took=0
+run() {
+    local separator=";" began tries=0
+    commands=$((commands + 1))
+    # (A command put in the background ends with its "&", not a ";".)
+    [[ $1 == *"&" ]] && separator=""
+    printf '%s\r' "echo @@ $commands; $1$separator echo exit \$?; echo @@ $commands ended" >&3
+    wait_for "^@@ $commands\$"
+    began=$(date +%s%N)
+    wait_for "^@@ $commands ended\$"
+    took=$(( ($(date +%s%N) - began) / 1000000 ))
+    output > "$work/serial.now"
+    sed -n "/^@@ $commands\$/,/^@@ $commands ended\$/p" "$work/serial.now" | sed '1d;$d' | grep -v '^$' > "$work/out" || true
+    # (The next line is typed once the shell asks for it.)
+    until sed -n "/^@@ $commands ended\$/,\$p" "$work/serial.now" | grep -c '^root@brix:[^#]*# ' > /dev/null; do
+        (( tries++ < 100 )) || fail "no prompt after \"$1\""
+        sleep 0.05
+        output > "$work/serial.now"
+    done
+}
+# What the command run last printed, in one line (for a failure's message).
+printed() { tr '\n' ';' < "$work/out"; }
+
+# The greeter has the keyboard, the account brix logs in (its password
+# typed through QEMU's monitor, as tools/check_brix_login.sh types it),
+# and the session's compositor runs as brix. (A line of the login may
+# stand behind the shell's prompt: not anchored at its start.)
+log_in() {
+    local tries=0
+    wait_for '^root@brix:[^#]*# '
+    wait_for 'login: greeter started$'
+    # (The system's bus names the greeter once it is connected; its log
+    # is a file.)
+    while :; do
+        run 'cat /temporary/logs/ipcd.log'
+        grep -q '^ipc: :1\.[0-9]* is aurora (mlx)$' "$work/out" && break
+        (( tries++ < 100 )) || fail "the greeter did not come to the system's bus"
+        sleep 0.2
+    done
+    sleep 1
+    monitor "sendkey b" "sendkey r" "sendkey i" "sendkey x" "sendkey ret"
+    wait_for 'login: session started$'
+    wait_for 'kepler: logging to /users/brix/'
+}
+
+# The session's bus, for the part $1: the person's own, at
+# $XDG_RUNTIME_DIR/bus.
+#
+# STAND-IN, until the login starts a person's session under a bus of its
+# own (sentinel, `synapse --start org.mlx.Audio --run PROGRAM` as the
+# person): where nothing is at that path, a bus is started here the same
+# way, as brix with the session's environment, the sound server with it.
+# Its lines go to a file ($bus_log), so that they do not fall into what
+# the commands typed here print. A session that has its bus is left
+# alone: nothing is started then, and $bus_log stays empty.
+bus_log=
+session_bus() {
+    bus_log=
+    run "ls $runtime/bus"
+    if grep -q '^exit 0$' "$work/out"; then
+        echo "ok   $1: the session has its bus, $runtime/bus"
+        return 0
+    fi
+    bus_log=/temporary/session-bus.log
+    run "$session synapse --verbose --start org.mlx.Audio > $bus_log 2>&1 &"
+    bus_said "^ipc: listening at unix:path=$runtime/bus\$"
+    echo "ok   $1: a stand-in (the session has no bus of its own yet): a bus started as brix with the session's environment listens at $runtime/bus"
+}
+# Waits (up to 20 s) for a line the session's bus says (its --verbose
+# lines, "ipc: ..."), $1 a regular expression. Where the bus writes: the
+# console, for a bus the login started (the check's login.service logs
+# there; a line may stand behind a prompt, so the expression's "^" is
+# dropped); the stand-in's file. The one place to change when a session's
+# bus logs elsewhere.
+bus_said() {
+    local tries=0
+    while :; do
+        if [[ -n $bus_log ]]; then
+            run "cat $bus_log"
+            grep -q -- "$1" "$work/out" && return 0
+        else
+            output | grep -q -- "${1#^}" && return 0
+        fi
+        (( tries++ < 100 )) || fail "the session's bus did not say \"$1\""
+        sleep 0.2
+    done
+}
+
+# The kernel's log, read through `run`, names no call of the Linux layer
+# by one of the programs given (no_linux_calls's question, where the
+# console has other writers).
+native() {
+    local names
+    run 'cat /devices/klog'
+    grep -q '^brixOS: kernel at ' "$work/out" || fail "the kernel's log was not read"
+    names=$(IFS='|'; echo "$*")
+    if grep -E "^linux call: ($names) " "$work/out" > "$work/linux_calls"; then
+        fail "a call of the Linux layer: $(sort -u "$work/linux_calls" | head -n 10)"
+    fi
+}
+
+# One part, $1: brixOS with the QEMU options from $4 on, whose sound
+# output is named $2 (a basic regular expression); $3 names the WAV file
+# QEMU's sound device writes ("" where nothing is written down).
+server_part() {
+    local part=$1 name=$2 written_down=$3
+    shift 3
+    if [[ -z ${BRIX_AUDIO_IMAGE:-} ]] && ! fonts_directory > /dev/null; then
+        skipped "$part" "no DejaVu fonts for the greeter (looked where build.mlx's brixFont looks)"
+        return 0
+    fi
+    build_session_image
+    start "$@"
+    log_in
+    echo "ok   $part: brixOS boots to the greeter, brix logs in, the session's compositor runs"
+    # What plays at the machine is for who sits at it: the login gave the
+    # outputs to the person (node_own), theirs alone to open.
+    run 'ls -l /devices/sound'
+    grep -q '^crw------- 1 brix brix .* [0-7]$' "$work/out" || fail "$part: no sound output is brix's alone: $(printed)"
+    echo "ok   $part: the sound outputs are the logged-in person's ($(grep -c '^crw------- 1 brix brix ' "$work/out") in /devices/sound, brix's alone to open)"
+    # MLX Audio in the image: the server, its tool, and the service file
+    # where a session's bus looks (XDG_DATA_DIRS=/system/share).
+    run 'ls /system/programs/resonance /system/programs/mlx-audio /system/share/dbus-1/services/org.mlx.Audio.service'
+    grep -q '^exit 0$' "$work/out" || fail "$part: the image lacks MLX Audio (resonance, mlx-audio, its service file): $(printed)"
+    run 'cat /system/share/dbus-1/services/org.mlx.Audio.service'
+    grep -q '^Exec=/system/programs/resonance$' "$work/out" || fail "$part: the image's service file does not start /system/programs/resonance: $(printed)"
+    echo "ok   $part: the image holds resonance, mlx-audio and MLX Audio's service file, /system/share/dbus-1/services/org.mlx.Audio.service"
+    if [[ -z $written_down ]]; then
+        # A program of the person's plays to the output itself (before
+        # the server has it; not where QEMU writes the sound down: the
+        # server's tone is alone there).
+        run "$session sound-tone 0 440 200"
+        grep -q '^sound-tone: 9600 frames, 0 underruns$' "$work/out" && grep -q '^exit 0$' "$work/out" || fail "$part: sound-tone, run as brix, did not play to /devices/sound/0: $(printed)"
+        echo "ok   $part: a program run as the person opens /devices/sound/0 and plays (sound-tone: 9600 frames, 0 underruns)"
+    fi
+    session_bus "$part"
+    bus_said '^ipc: starting org.mlx.Audio: /system/programs/resonance$'
+    echo "ok   $part: the session's bus starts MLX Audio from the image's service file: /system/programs/resonance"
+    run "$session mlx-audio status"
+    cp "$work/out" "$work/status"
+    grep -q '^control = 1$' "$work/status" || fail "$part: mlx-audio status was not answered by the sound server: $(printed)"
+    (( took <= 5000 )) || fail "$part: mlx-audio status took $took ms, more than 5 s"
+    echo "ok   $part: mlx-audio status, typed for the session, is answered by resonance within 5 s (about $took ms)"
+    native resonance mlx-audio sound-tone synapse
+    echo "ok   $part: so far (the server's start, a status) resonance, mlx-audio, sound-tone and the bus (synapse) made no call of the kernel's Linux layer"
+    # The output it plays to, by its name.
+    grep -q "^\(output\|device = p\).*$name" "$work/status" || fail "$part: mlx-audio status names no output \"$name\": $(tr '\n' ';' < "$work/status")"
+    echo "ok   $part: mlx-audio status names the output: $(grep "^\(output\|device = p\).*$name" "$work/status" | head -n 1 | tr '\t' ' ')"
+    run "$session mlx-audio play $tone"
+    grep -q '^exit 0$' "$work/out" || fail "$part: mlx-audio play failed: $(printed)"
+    (( took <= 5000 )) || fail "$part: mlx-audio play of 2 s of sound took $took ms, more than 5 s"
+    echo "ok   $part: mlx-audio play of 2 s of 440 Hz returns within 5 s (about $took ms)"
+    run "$session mlx-audio status"
+    grep -q '^underruns = 0$' "$work/out" || fail "$part: mlx-audio status after the tone does not say \"underruns = 0\": $(printed)"
+    echo "ok   $part: after the tone mlx-audio status says underruns = 0"
+    # (The bus as well: finding the service file and the direct channel
+    # between the tool and the server are its part of this.)
+    native resonance mlx-audio sound-tone synapse
+    echo "ok   $part: resonance, mlx-audio, sound-tone and the bus (synapse) made no call of the kernel's Linux layer"
+    stop
+    [[ -z $written_down ]] || heard "$written_down" 440 2000
+}
+
+phase_server_null() { server_part server-null 'none' "" -device edu; }
+phase_server_usb() {
+    if [[ ! -f projects/brix/kernel/usbaudio.mlx ]]; then
+        skipped server-usb "no USB sound driver in the tree (projects/brix/kernel/usbaudio.mlx)"
+        return 0
+    fi
+    server_part server-usb 'USB: ' server-usb -device qemu-xhci,id=xhci -audiodev "wav,id=snd,path=$(wav server-usb)" -device usb-audio,audiodev=snd,bus=xhci.0
+}
+phase_server_hda() {
+    if [[ ! -f projects/brix/kernel/hda.mlx ]]; then
+        skipped server-hda "no HD Audio driver in the tree (projects/brix/kernel/hda.mlx)"
+        return 0
+    fi
+    server_part server-hda 'Line out' server-hda -device intel-hda -audiodev "wav,id=snd,path=$(wav server-hda)" -device hda-output,audiodev=snd
+}
 phase_voyager() { not_written voyager; }
 
 ran=()
