@@ -511,6 +511,15 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
         nextRequest.setHTTPBody(nullptr);
         nextRequest.clearHTTPContentType();
     }
+    // What was meant for one origin is not told another (the loaders set
+    // the Origin and the Referer that are due then, as they do after
+    // ResourceRequestBase::redirectedRequest, which drops the same).
+    if (!protocolHostAndPortAreEqual(request.url(), nextRequest.url())) {
+        nextRequest.clearHTTPAuthorization();
+        nextRequest.clearHTTPOrigin();
+    }
+    if (!nextRequest.url().protocolIs("https"_s) && WTF::protocolIs(nextRequest.httpReferrer(), "https"_s))
+        nextRequest.clearHTTPReferrer();
     return nextRequest;
 }
 
