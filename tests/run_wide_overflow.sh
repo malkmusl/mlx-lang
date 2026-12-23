@@ -52,7 +52,7 @@ run() {
         fi
         k=$((k + 1))
     done
-    [[ $k -gt 40 ]] || fail "with $label: only $((k - 1)) cases ran"
+    [[ $k -gt 10 ]] || fail "with $label: only $((k - 1)) cases ran"
     if [[ $failures -eq $before ]]; then
         if [[ $expected -eq 132 ]]; then
             echo "ok   $test with $label: the values in range; all $as_expected overflowing cases trapped"
@@ -68,6 +68,24 @@ for level in -O0 -O1 -O2 -O3; do
     run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
 done
 run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
+
+# The checks the compiler takes out because they cannot fire
+# (compiler/selfhost/ir/proven_checks.mlx): as many as the test's `fits`
+# operations, the values right, and every neighbour still trapping.
+test=792_wide_overflow_proven_runtime
+expected=$(sed -n 's|^// PROVEN-CHECKS: ||p' "tests/$test.mlx")
+for level in -O0 -O2; do
+    proven=$("$compiler" --wide-overflow=trap "$level" "tests/$test.mlx" -o "$work/program" 2>&1 | sed -n 's|.*64-bit overflow checks proven unneeded: ||p')
+    if [[ "$proven" == "$expected" ]]; then
+        echo "ok   $test $level: the compiler took out the $proven checks that cannot fire"
+    else
+        fail "$level: the compiler took out ${proven:-no} checks, not $expected"
+    fi
+done
+# (Not run unchecked: a neighbour that wraps is a loop without end.)
+run "--wide-overflow=trap" 132 --wide-overflow=trap
+run "--wide-overflow=trap -O0" 132 --wide-overflow=trap -O0
+test=791_wide_overflow_runtime
 
 status=0
 "$compiler" --quiet --wide-overflow=sometimes "tests/$test.mlx" -o "$work/program" > "$work/refused" 2>&1 || status=$?

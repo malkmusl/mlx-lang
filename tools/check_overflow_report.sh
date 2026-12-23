@@ -47,4 +47,38 @@ grep -q 'integer overflow' "$work/index.out" && fail "an index out of range is c
 grep -q ' at tests/support/overflow_report.mlx:26$' "$work/index.out" || fail "the index is not placed at line 26" "$work/index.out"
 echo "ok   an index out of range is not called an overflow"
 
+# --wide-overflow=report: the program goes on with the wrapped results
+# and each place is said once.
+"$compiler" --quiet --wide-overflow=report tests/support/overflow_goes_on.mlx -o "$work/goes_on"
+set +e
+"$work/goes_on" > "$work/goes_on.out" 2> "$work/goes_on.err"
+status=$?
+set -e
+[[ $status -eq 13 ]] || fail "the reporting program exited $status, not 13: a wrapped result or a value around it is wrong" "$work/goes_on.err"
+[[ ! -s "$work/goes_on.out" ]] || fail "a report went to the standard output" "$work/goes_on.out"
+said() {
+    local count
+    count=$(grep -c "^goes_on: integer overflow (the result wrapped, the program goes on) in tests/support/overflow_goes_on.mlx:$1+0x[0-9a-f]* at tests/support/overflow_goes_on.mlx:$2\$" "$work/goes_on.err" || true)
+    [[ $count -eq 1 ]] || fail "the overflow in $1, line $2, is said $count times, not once" "$work/goes_on.err"
+}
+said 17:spill 20
+said 17:spill 21
+said 26:often 30
+said 37:main 44
+said 37:main 46
+[[ $(wc -l < "$work/goes_on.err") -eq 5 ]] || fail "more is said than the five places" "$work/goes_on.err"
+echo "ok   --wide-overflow=report: the program goes on, wrapped, and each of its five places is said once"
+
+cat > "$work/silent.mlx" <<'PROGRAM'
+var big: u64 = 0xffffffffffffffff // (per run)
+fn main() -> u8 { return @intCast(u8, (big + 1) & 1) }
+PROGRAM
+status=0
+"$compiler" --quiet --wide-overflow=report "$work/silent.mlx" -o "$work/silent" > "$work/silent.out" 2>&1 || status=$?
+if [[ $status -ne 0 ]] && grep -q 'has no mlxOverflowReport' "$work/silent.out"; then
+    echo "ok   a program with nothing to report with is refused"
+else
+    fail "a program without mlxOverflowReport was built to report" "$work/silent.out"
+fi
+
 echo "check_overflow_report.sh: all checks passed"
