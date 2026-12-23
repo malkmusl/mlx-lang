@@ -279,6 +279,33 @@ for options in "" "--raw-boundary=enforce" "--raw-boundary=count"; do
     if [[ -z $missing ]]; then pass "e7004_unsafe_fn_not_fn ${options:-(no option)}: MLX-E7004 at each line"; else fail "e7004_unsafe_fn_not_fn $options: nothing said at line$missing"; fi
 done
 
+# A parameter written over a generic function's comptime parameters
+# (`value: T`) takes what fits its type in the call's instance, in every
+# mode: an integer is no address (MLX-E4001 at each line marked E4001),
+# an `unsafe fn` no `fn` (each line marked `refused`); what fits goes in.
+# (Where the argument has its type only in an instance of the caller, the
+# place is found when that instance's body is read: by every compile that
+# holds the boundary, not by one with --raw-boundary=count.)
+for options in "" "--raw-boundary=count"; do
+    for name in e4001_generic_argument e4001_generic_argument_instance; do
+        [[ -n $options && $name == e4001_generic_argument_instance ]] && continue
+        file=tests/threads/$name.mlx
+        if output=$("$compiler" --quiet $options "$file" -o /dev/null 2>&1); then
+            fail "$name $options: compiled"
+            continue
+        fi
+        missing=""
+        while read -r line; do
+            grep -F "$file:$line:" <<< "$output" | to_end grep -qF 'error: MLX-E4001: expected `' || missing+=" $line"
+        done < <(awk '/\/\/ E4001$/ { print NR }' "$file")
+        while read -r line; do
+            grep -F "$file:$line:" <<< "$output" | to_end grep -qF 'error: MLX-E7004: an `unsafe fn` is not a `fn`' || missing+=" $line"
+        done < <(awk '/\/\/ refused$/ { print NR }' "$file")
+        if [[ -z $missing ]]; then pass "$name ${options:-(no option)}: refused at each marked line"; else fail "$name $options: nothing said at line$missing"; fi
+    done
+done
+runs generic_argument_runtime
+
 # blocking(K): a K that is no kind is a syntax error at it.
 output=$("$compiler" --quiet tests/threads/blocking_modifier_refused.mlx -o /dev/null 2>&1 || true)
 if [[ "$output" == *"tests/threads/blocking_modifier_refused.mlx:3:10: error: MLX-E2001"* ]]; then
