@@ -21,7 +21,9 @@
 // size, of which each frame's damage is read back into the raster frame
 // (Threaded: asynchronously, the frame ready when its read is done).
 // On the CPU (no Vulkan device, setGPUCompositingAllowed(false),
-// MLX_COMPOSITING=cpu): SkiaCompositingLayer composes the layers straight
+// MLX_COMPOSITING=cpu, or a GPU that was tried and given up: its trial
+// picture wrong, MlxGPUTrial.h, or its device lost in the middle of a page,
+// which then goes on here): SkiaCompositingLayer composes the layers straight
 // into a raster frame of the compositor's own, exchanged for the last one
 // when it is done (m_frameLock: the rule).
 // Between the two, the card without graphics (MLX_COMPOSITING=card, or no
@@ -213,7 +215,7 @@ public:
     bool displayLinkFired(MonotonicTime);
 
 private:
-    bool presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage);
+    bool presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact);
 
     // GraphicsLayerFactory
     Ref<GraphicsLayer> createGraphicsLayer(GraphicsLayer::Type, GraphicsLayerClient&) final;
@@ -277,6 +279,13 @@ private:
     // context is lost.
     struct GPUCompositor;
     bool paintFrameOnGPU(const IntSize&, std::optional<Damage>& frameDamage, bool targetValid, bool& running);
+    // The GPU given up in the middle of a page (its device lost, or, on our
+    // own driver, a frame it drew with an error): the compositor's thread
+    // shows no frame of it any more (stopComposingOnGPU), and the main
+    // thread takes the page to the CPU's compositor, its layers made anew
+    // (goOnOnCPU).
+    void stopComposingOnGPU();
+    void goOnOnCPU();
     void darkenSolidColors();
     void didCompositeRenderingUpdate();
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
@@ -354,6 +363,8 @@ private:
     // the embedder's buffer when it is taken: presentFrame.)
     bool m_presentsDirectly { false };
     bool m_readPollScheduled { false };
+    // (From the GPU given up until the page is composed on the CPU.)
+    std::atomic<bool> m_gpuGone { false };
     String m_compositingReason;
     // (On the GPU: the damage the layers' TextureMapperLayers infer in the
     // view's coordinates, shared by all, as LayerTreeHost's.)
@@ -377,7 +388,8 @@ private:
     // the layers' targets, m_gpu. Atomic: m_newFrame, m_hasFrame,
     // m_forcedDark, m_visible, the counts. m_asynchronousReads and
     // m_presentsDirectly change only while the main thread waits for the
-    // compositor thread (the constructor, presentFrame). m_frameReady is
+    // compositor thread (the constructor, presentFrame, goOnOnCPU).
+    // m_frameReady is
     // set before the first rendering update.
     //
     // What the main thread does while a frame paints is for the next one:

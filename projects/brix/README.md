@@ -2500,7 +2500,7 @@ system (frames the processor maps), maps it into its own address space
 of the card, and submits streams: the kernel copies every stream into
 its own pages, checks each packet on that copy (only those a compute
 stream of our driver has; what was checked is what runs), and runs the
-copy on compute ring 0 in the program's address space; a fence says
+copy on compute ring 0 (or on the graphics ring: below) in the program's address space; a fence says
 when it is done. A process may have 4 contexts, 64 fences and 256
 mappings; the seven address spaces bound the contexts in all. A fault
 in a program's address space, a privileged register or instruction (told
@@ -2564,7 +2564,20 @@ of std.gpu's kernels are the processor's on the card, word for word, in
 comparison differ"). Its lines go into the kernel's log too.
 `gpucheck words` shows every word that differs. tests/524 runs its work
 on the host's card; tools/check_brix_vulkan.sh runs it in QEMU, where
-there is no card.
+there is no card. `gpucheck graphics` is the same for the graphics ring
+("Programs' work on the graphics ring", below) and is what to run before
+any program that draws there: a clear, a triangle of three colours, a
+fan, a texture by its nearest texels and one filtered, depth and stencil,
+each 256 by 256 pixels, drawn by our driver as a program draws, read back
+and held against the processor's pixel for pixel. A line each, the sum
+("gpucheck graphics: 7 of 7 pictures are the processor's on the card,
+pixel for pixel, in 61 ms (clear ok, triangle ok, ...)") and the wrong
+ones in the kernel's log too, with how many pixels differ, the rectangle
+they lie in and the first of them ("gpucheck graphics: triangle: NOT the
+processor's: 512 of 65536 pixels differ, all between (32, 0) and (63,
+255); the first, (32, 40), is 0x..., the processor's 0x..."). Every
+picture opens the card anew, so one that hangs costs itself only.
+tests/864 runs it over the kernel's own code on the host's card.
 A window whose upload buffer cannot be made fails its frame with
 that reason ("renderer: no memory in Vulkan for a window's upload
 buffer; composing on the processor from now on") instead of being left
@@ -2598,10 +2611,80 @@ status 21: no handle left in the process's table"), a few a context. So the kern
 and if not, why not. (A submit the kernel answers busy the driver asks
 again, for five seconds at the most: busy is the card not having run
 enough of the earlier work, not a failure.) A ring that does not move for 10 seconds
-is left down until the next boot, said in one line ("gpu: compute ring 0
-has not moved for 10 s ...: it stays down until the next boot; ..."):
-Linux's way back for it writes words whose reach on the display its
-sources do not say.
+has the shaders of the submit it stands in ended first, by the number of
+that context's address space ("gpu: compute ring 0 has stood still for
+10001 ms (...) in the work of context 1 (process 57): its waves are
+ended, nobody else's"; as Linux's soft recovery does it), which loses
+that context alone when the ring goes on ("gpu: compute ring 0 goes on,
+...") and else, half a second later, is left down until the next boot,
+said in one line ("gpu: compute ring 0 has not moved for 10 s ...: it
+stays down until the next boot; ..."): Linux's further way back for it
+writes words whose reach on the display its sources do not say.
+
+#### Programs' work on the graphics ring
+
+A program that draws (Voyager's pages, through ANGLE and our Vulkan
+driver) submits to the card's graphics ring, beside the desktop's compute
+ring 0. The kernel offers it once at a boot, after compute ring 0 is
+served, and says so or why not in one line: "gpu: programs' work on the
+graphics ring: the kernel's first work in an address space there ran in
+14 us; each submit begins from the clear state, and compute unit 8 of
+every shader array is kept from its draws", or "...: not at this boot,
+/system/settings/graphics-ring says off" (the switch, below), "..., the ring's own start did not pass or it takes no
+work" (step G5), "..., the kernel's first work in an address space there
+did not end; its processor is halted (...)" (or did not write its word).
+The card's record then says one graphics ring or none, and our driver has
+a graphics queue or none: a program without one draws on the processor.
+
+THE SWITCH is /system/settings/graphics-ring: with the word `off` in it
+programs do not get the ring; without the file, or with any other word,
+they may have it. It counts at once, for the programs that open the card
+after it ("gpu: /system/settings/graphics-ring says off: programs that
+open the card from here on have no graphics ring, those that draw go on
+until they end"), and at the next boot where the file is still there: on a
+system installed on a disk. One started from a stick has the image's
+settings again at each start. As root (`priv` for a shell of root's):
+
+    echo off > /system/settings/graphics-ring
+
+What a program's stream may hold is gpu_stream.mlx: every packet, every
+register and every bit of each that our driver writes, held against
+Linux's register headers and Mesa's radv, and nothing else. The kernel
+judges each word as it copies it and runs the copy, refuses the submit
+with the packet and the register in its line, and puts the state every
+program begins from in front of it (CONTEXT_CONTROL, CLEAR_STATE, the
+shader and configuration registers a program may set), so that nothing of
+the program before shows. One compute unit of every shader array stays
+free of draws: the desktop's dispatches find room beside a draw that
+takes all it can. The order is the desktop's first: a draw goes to the
+ring once the display's compute work given before it is done, three draws
+in flight at the most, each program in its turn, a program's own work in
+the order it gave it over both rings.
+
+A draw that never ends costs the program that drew it, and nobody else:
+after 5 seconds (2 while the desktop's work stands as well) the watchdog
+ends the waves of that context's address space ("gpu: the graphics ring
+has stood still for 5000 ms (...) in the work of context 3 (process 57):
+its waves are ended, nobody else's"), the context is lost ("...: its
+draws did not end"; the driver tells the program VK_ERROR_DEVICE_LOST) and
+the ring goes on. When it does not, its processor is halted and the ring
+stays down until the next boot, with every context that had draws on it
+lost, and the desktop's ring lives on ("gpu: the graphics ring has not
+moved for 5500 ms (...): its processor is halted and it stays down until
+the next boot; compute ring 0 and the desktop's work on it go on,
+programs draw without it"). WHAT THE KERNEL CANNOT PROMISE: both rings
+share one graphics block. A hang of a part they share (the shaders'
+sequencer, L2, the memory controller) that ending the waves does not
+cure stops compute ring 0 too; its own watchdog then leaves it down ten
+seconds later and the desktop goes on composed by the processor. The
+block's reset that would bring it back is not used: it stops every
+compute queue, and its reach on the display is not in the sources read.
+
+`gpucheck graphics` draws on it and holds every pixel (above). tests/860
+(the streams), 861 (the ring beside compute ring 0), 862 (hangs), 863
+(the offer) and 864 (gpucheck graphics over the driver and the kernel)
+hold all of it on a card that is a table; what the machine's card does
+only the machine shows.
 
 The card says what it does in the record programs already read. At a
 boot that serves the calls, a read of /devices/gpu0 gives, after the 136
