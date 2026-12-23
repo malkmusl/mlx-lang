@@ -82,7 +82,7 @@ def check_test_coverage() -> list[str]:
 
 
 LINK_RE = re.compile(r"\]\(([^)]+)\)")
-# Code is no link: `%[K](%rip)` is an operand of @asm.
+# Code is no link: it has brackets and parentheses of its own.
 FENCED_RE = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
 
 
