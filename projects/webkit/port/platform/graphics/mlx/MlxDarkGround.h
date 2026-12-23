@@ -78,8 +78,6 @@ public:
     };
 
     const Area* at(float x, float y) const;
-    // The area at RECT (to a pixel) with this colour of the author's.
-    const Area* same(const SkRect&, SkColor author) const;
     // REGION was painted again: AREAS lie there now.
     void replace(const SkRect& region, std::vector<Area>&&);
     bool isEmpty() const { return m_areas.empty(); }
@@ -134,6 +132,8 @@ struct MlxDarkRecording {
     // and an inverted picture, stay as recorded: where the outcome says
     // that the ground turned, the caller inverts what the filter shows.
     enum class Seen : uint8_t { AsItIs, Inverted, Black, White } seen { Seen::AsItIs };
+    // The whole layer's own, as the author has it (only a veil asks).
+    float opacity { 1 };
     const MlxDarkPictures* pictures { nullptr };
 };
 
@@ -155,9 +155,21 @@ MlxDarkOutcome mlxDarkenRecord(SkRecord&, const MlxDarkRecording&, MlxDarkPalett
 // The same for what RECORDER has recorded, before it is finished.
 MlxDarkOutcome mlxDarkenRecording(SkPictureRecorder&, const MlxDarkRecording&, MlxDarkPalette&);
 
-// What an area of one colour becomes that is no draw of a recording (a layer
-// of one colour, which the compositor fills): of SIZE in CSS pixels, in
-// something as wide as WHOLE, over PLACE.
-SkColor4f mlxDarkFill(const SkColor4f&, SkSize, float whole, const MlxDarkPlace&, MlxDarkPalette&);
+// An area of one colour that is no draw of a recording: a layer of one
+// colour, which the compositor fills.
+struct MlxDarkFilled {
+    SkColor4f color;
+    // In CSS pixels, and how wide what it lies in is.
+    SkSize size;
+    float whole;
+    // The layer's opacity as it is seen; whether a mask cuts it to a shape;
+    // whether nothing lies on it.
+    float opacity { 1 };
+    bool masked { false };
+    bool alone { false };
+};
+
+// What it becomes over PLACE.
+SkColor4f mlxDarkFill(const MlxDarkFilled&, const MlxDarkPlace&, MlxDarkPalette&);
 
 } // namespace WebCore

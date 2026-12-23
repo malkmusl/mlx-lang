@@ -16,6 +16,7 @@
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
 #include "MlxDarkImages.h"
+#include "NativeImage.h"
 #include "Page.h"
 #include "RenderBoxModelObject.h"
 #include "RenderDescendantIterator.h"
@@ -115,6 +116,12 @@ struct MlxDarkContentsColor {
     friend Type mlxDarkPrivateMember(MlxDarkContentsColor);
 };
 template struct MlxDarkPrivateMember<MlxDarkContentsColor, &GraphicsLayerCoordinated::m_contentsColor>;
+// (And the image a layer is.)
+struct MlxDarkContentsImage {
+    using Type = RefPtr<NativeImage> GraphicsLayerCoordinated::*;
+    friend Type mlxDarkPrivateMember(MlxDarkContentsImage);
+};
+template struct MlxDarkPrivateMember<MlxDarkContentsImage, &GraphicsLayerCoordinated::m_contentsImage>;
 
 static SkRect rectOf(const FloatRect& rect)
 {
@@ -148,6 +155,14 @@ static constexpr size_t mostBeneath = 64;
 
 static MlxDarkRecording::Seen seenThrough(const GraphicsLayer&);
 
+static float opacityOf(const GraphicsLayer& layer)
+{
+    float opacity = 1;
+    for (auto* node = &layer; node; node = node->parent())
+        opacity *= node->opacity();
+    return opacity;
+}
+
 static std::optional<SkColor4f> solidOf(const GraphicsLayerCoordinated& layer)
 {
     auto& color = layer.*mlxDarkPrivateMember(MlxDarkContentsColor { });
@@ -180,7 +195,7 @@ SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColo
     float whole = layer.size().width();
     for (auto* node = layer.parent(); node; node = node->parent())
         whole = std::max(whole, node->size().width());
-    auto shown = mlxDarkFill(author, size, whole, place, m_palette);
+    auto shown = mlxDarkFill({ author, size, whole, opacityOf(layer), !!layer.maskLayer(), layer.children().isEmpty() }, place, m_palette);
     m_solids.set(identifier, Solid { author.toSkColor(), size, shown, m_look });
     return shown;
 }
@@ -370,6 +385,7 @@ void MlxDarkPage::darken(SkPictureRecorder& recorder, const GraphicsLayerCoordin
     where.ground = &entry.ground;
     where.pictures = &mlxDarkPictures;
     where.seen = seenThrough(layer);
+    where.opacity = opacityOf(layer);
     if (auto* node = blended(layer)) {
         where.laid = laidBy(node->blendMode());
         entry.blended |= where.laid == MlxDarkRecording::Laid::Darkening;
@@ -426,6 +442,23 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
         auto shown = solid(*layer, *author);
         Locker locker { platformLayer->lock() };
         platformLayer->setContentsColor(Color(SRGBA<float> { shown.fR, shown.fG, shown.fB, shown.fA }));
+    }
+    // Images that are layers of their own: what they lie on. (One shown
+    // twice is changed for the first place found.)
+    if (looks) {
+        HashSet<uint32_t> said;
+        for (auto& platformLayer : layers) {
+            auto* layer = platformLayer->owner();
+            RefPtr image = layer ? layer->*mlxDarkPrivateMember(MlxDarkContentsImage { }) : nullptr;
+            if (!image || !image->platformImage() || !said.add(image->platformImage()->uniqueID()).isNewEntry)
+                continue;
+            auto rect = layer->contentsRect();
+            std::vector<Beneath> beneath;
+            collect(*layer, rectOf(rect), beneath);
+            MlxDarkPlace place { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
+            look(beneath, { rect.center().x(), rect.center().y() }, place);
+            MlxDarkCompositedImages::liesOn(image->platformImage()->uniqueID(), place.author, place.shown);
+        }
     }
     if (m_layers.isEmpty())
         return false;

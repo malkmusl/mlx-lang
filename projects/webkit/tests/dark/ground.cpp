@@ -15,6 +15,7 @@
 #include "include/core/SkImage.h"
 #include "include/core/SkImageFilter.h"
 #include "include/core/SkPath.h"
+#include "include/core/SkPathBuilder.h"
 #include "include/core/SkPicture.h"
 #include "include/core/SkPictureRecorder.h"
 #include "include/core/SkRRect.h"
@@ -34,7 +35,7 @@ using namespace WebCore;
 
 // (MlxDarkImages.cpp's: the pass links without it.)
 namespace WebCore {
-SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const { return kind == Kind::Leave ? color : SkColor4f { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA }; }
+SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color, const SkRect&, const SkRect&) const { return kind == Kind::Leave ? color : SkColor4f { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA }; }
 sk_sp<SkColorFilter> MlxDarkImageVerdict::filter() const { return nullptr; }
 }
 
@@ -229,7 +230,7 @@ static void lightPage(float scale)
         text(canvas, 20, 440, 16, 0xFFE8E8E8);
         text(canvas, 20, 480, 16, 0xFF9FB3C8);
         rounded(canvas, box(600, 440, 120, 36), white);
-        text(canvas, 610, 464, 14, 0xFF1D2733, 5);
+        text(canvas, 626, 464, 14, 0xFF1D2733, 5);
     });
     SkColor ground = page.at(5, 5), card = page.at(50, 70), alarm = page.at(365, 65);
     expect(tone(ground).l < 0.3f, "a light page is dark", tone(ground).l, 0.3);
@@ -247,7 +248,7 @@ static void lightPage(float scale)
     expect(line > 1.1f && line < 2, "a line is a fine line", line, 1.3);
     expect(page.at(5, 410) == 0xFF1D2733, "a dark footer stays");
     expect(ink(page, 20, 440, 16) == 0xFFE8E8E8 && ink(page, 20, 480, 16) == 0xFF9FB3C8, "its text stays");
-    expect(page.at(604, 458) == white && ink(page, 610, 464, 14) == 0xFF1D2733, "a white button on it stays, with its text");
+    expect(page.at(604, 458) == white && ink(page, 626, 464, 14) == 0xFF1D2733, "a white button on it stays, with its text");
 }
 
 static void darkPage()
@@ -374,9 +375,18 @@ static void content()
         canvas.drawRect(field, paint);
         paint.setShader(fade({ 20, 0 }, { 240, 0 }, { SkColors::kRed, SkColors::kYellow, SkColors::kGreen, SkColors::kCyan, SkColors::kBlue, SkColors::kMagenta, SkColors::kRed }));
         canvas.drawRect(box(20, 260, 220, 16), paint);
-        // A white button with a border, a legend of small boxes.
+        // A legend of small boxes.
         for (int i = 0; i < 4; ++i)
             fill(canvas, piece, box(300 + i * 13, 130, 10, 10), blues[i]);
+        // Round choices, each with a white ring that is a path.
+        const SkColor rounds[] = { 0xFFF5F5DC, 0xFFE0F2E9, 0xFF36454F };
+        for (int i = 0; i < 3; ++i) {
+            rounded(canvas, box(301 + i * 40, 161, 28, 28), rounds[i], 14);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setColor(white);
+            canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addOval(box(300 + i * 40, 160, 30, 30)).addOval(box(302 + i * 40, 162, 26, 26)).detach(), paint);
+        }
         fill(canvas, piece, box(0, 300, 800, 50), 0xFF111111);
         text(canvas, 20, 330, 16, 0xFFEEEEEE);
         fill(canvas, piece, box(20, 370, 350, 54), 0xFF1E1B4B);
@@ -398,10 +408,158 @@ static void content()
     expect(contrast(ink(page, 20, 90, 12), page.at(5, 5)) >= 7, "its names are read");
     expect(kept(box(20, 120, 220, 130)), "a colour picker's field is shown true");
     expect(kept(box(20, 260, 220, 16)), "a row of all hues is shown true");
+    expect(page.at(315, 175) == 0xFFF5F5DC && page.at(355, 175) == 0xFFE0F2E9 && page.at(395, 175) == 0xFF36454F, "round choices with a ring are shown true");
     expect(tone(page.at(305, 135)).l < 0.5f, "a legend's small box is not", tone(page.at(305, 135)).l, 0.5);
     expect(kept(box(0, 300, 800, 50)), "a black band stays, and what lies on it");
     expect(kept(box(20, 370, 350, 54)), "a dark panel stays");
     expect(tone(page.at(100, 455)).distance(tone(page.at(5, 5))) >= 0.04f, "a small dark button is seen on the dark page", tone(page.at(100, 455)).distance(tone(page.at(5, 5))), 0.04);
+}
+
+// Boxes as WebKit draws them: a rounded border is a fill of the whole box
+// with the box within it cut out, each side for itself; an arrow is two
+// turned strokes; a hairline is a path. Buttons, a veil, colours in a stack.
+// White on a coloured band of a light page: a field to write in turns, a
+// button stays; and both on a dark page.
+static void fields()
+{
+    auto draw = [](SkCanvas& canvas, const SkRect& piece, SkColor paper) {
+        fill(canvas, piece, box(0, 0, 800, 300), paper);
+        fill(canvas, piece, box(0, 0, 800, 80), 0xFF1D70B8);
+        fill(canvas, piece, box(20, 20, 290, 36), white);
+        text(canvas, 28, 43, 14, 0xFF404040, 8);
+        rounded(canvas, box(330, 20, 200, 36), white);
+        rounded(canvas, box(560, 20, 130, 36), white);
+        text(canvas, 590, 43, 14, 0xFF1D70B8, 5);
+    };
+    Page page(800, 300);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) { draw(canvas, piece, white); });
+    expect(page.at(5, 5) == 0xFF1D70B8, "a coloured band stays");
+    expect(tone(page.at(300, 25)).l < 0.35f && tone(page.at(340, 30)).l < 0.35f, "a white field on it is dark", tone(page.at(300, 25)).l, 0.35);
+    expect(contrast(ink(page, 28, 43, 14), page.at(300, 25)) >= 7, "what stands in it", contrast(ink(page, 28, 43, 14), page.at(300, 25)), 7);
+    expect(page.at(570, 30) == white && ink(page, 590, 43, 14) == 0xFF1D70B8, "a white button on it stays");
+    Page dark(800, 300);
+    dark.paint([&](SkCanvas& canvas, const SkRect& piece) { draw(canvas, piece, 0xFF16181D); });
+    expect(dark.at(300, 25) == white && dark.at(340, 30) == white && dark.at(570, 30) == white && dark.at(5, 5) == 0xFF1D70B8, "a dark page's fields stay");
+}
+
+static void boxes()
+{
+    const SkColor stack[] = { 0xFF9FD3DD, 0xFFF9FFDF, 0xFFFFB7C9, 0xFFCF6283 };
+    Page page(800, 600);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        SkPaint paint;
+        paint.setAntiAlias(true);
+        paint.setColor(0xFF515560);
+        const SkRect sides[] = { box(20, 20, 336, 41), box(20, 27, 336, 41), box(20, 20, 41, 48), box(315, 20, 41, 48) };
+        for (auto& side : sides) {
+            canvas.save();
+            canvas.clipRect(side);
+            canvas.clipRRect(SkRRect::MakeRectXY(box(21, 21, 334, 46), 3, 3), SkClipOp::kDifference, true);
+            canvas.drawRRect(SkRRect::MakeRectXY(box(20, 20, 336, 48), 4, 4), paint);
+            canvas.restore();
+        }
+        rounded(canvas, box(21, 21, 334, 46), white, 3);
+        text(canvas, 40, 48, 16, 0xFF404040);
+        paint.setColor(black);
+        canvas.save();
+        canvas.translate(500, 40);
+        canvas.rotate(45);
+        canvas.drawRect(box(0, 0, 8, 2), paint);
+        canvas.drawRect(box(0, 0, 2, 8), paint);
+        canvas.restore();
+        paint.setColor(0x14000000);
+        canvas.drawPath(SkPath::Rect(box(0, 100, 800, 1)), paint);
+        fill(canvas, piece, box(0, 104, 800, 5), 0xFFDDDDDD);
+        rounded(canvas, box(20, 120, 90, 32), 0xFFEFEFEF, 4);
+        text(canvas, 30, 140, 14, 0xFF202020, 5);
+        rounded(canvas, box(130, 116, 150, 48), 0xFFE4E4E4, 4);
+        text(canvas, 136, 132, 14, 0xFF202020, 5);
+        fill(canvas, piece, box(0, 170, 800, 40), 0xFFEFEFEF);
+        text(canvas, 30, 195, 14, 0xFF202020, 5);
+        float y = 230;
+        for (int i = 0; i < 4; ++i) {
+            float height = i ? 32 - 4 * i : 80;
+            fill(canvas, piece, box(20, y, 215, height), stack[i]);
+            y += height;
+        }
+        // (The same, each on the one before and shorter.)
+        for (int i = 0; i < 4; ++i)
+            rounded(canvas, box(560, 116, 100, 80 - 16 * i), stack[3 - i], 6);
+        fill(canvas, piece, box(400, 230, 400, 200), 0x806A6A6B);
+        // A rule painted as a box's shadow (box-shadow: 0 1px).
+        {
+            SkPaint shadow;
+            shadow.setImageFilter(SkImageFilters::DropShadowOnly(0, 1, 0, 0, SkColor4f::FromColor(0xFFC8CCD1), nullptr, nullptr));
+            canvas.save();
+            canvas.clipRect(box(420, 180, 120, 16), SkClipOp::kDifference);
+            canvas.drawRect(box(420, 180, 120, 16), shadow);
+            canvas.restore();
+        }
+        // A table's row: its second cell is empty.
+        for (int i = 0; i < 3; ++i) {
+            fill(canvas, piece, box(20 + i * 100, 385, 100, 24), 0xFFF3F3F3);
+            if (i != 1)
+                text(canvas, 26 + i * 100, 401, 13, black, 4);
+        }
+        // A flag, a pale word behind the page, a thin circle, a large drawing.
+        const SkColor stripes[] = { black, 0xFFDD0000, 0xFFFFCE00 };
+        for (int i = 0; i < 3; ++i)
+            fill(canvas, piece, box(260, 230 + i * 6, 30, 6), stripes[i]);
+        // The same as a drawing has it: thin, each a path of its own.
+        canvas.save();
+        canvas.translate(290, 228);
+        canvas.scale(0.7f, 1.95f);
+        for (int i = 0; i < 3; ++i) {
+            paint.setColor(stripes[i]);
+            canvas.drawPath(SkPathBuilder().moveTo(51.5f, 12.57f + i * 11).lineTo(46.13f, 12.57f + i * 11).lineTo(46.13f, 1.57f + i * 11).lineTo(51.50001f, 1.57f + i * 11).close().detach(), paint);
+        }
+        canvas.restore();
+        text(canvas, 260, 330, 80, 0xFFE8E8F0, 2);
+        paint.setColor(0xFFB9C0E0);
+        paint.setStyle(SkPaint::kStroke_Style);
+        paint.setStrokeWidth(1.5f);
+        canvas.drawPath(SkPath::Oval(box(20, 440, 140, 140)), paint);
+        paint.setStyle(SkPaint::kFill_Style);
+        paint.setColor(0xFF0000EE);
+        canvas.drawPath(SkPathBuilder(SkPathFillType::kEvenOdd).addOval(box(200, 440, 500, 150)).addOval(box(230, 460, 440, 110)).detach(), paint);
+    });
+    auto ground = page.at(700, 50);
+    expect(page.at(150, 60) == ground, "a white field within a border that is painted by its sides", tone(page.at(150, 60)).l, tone(ground).l);
+    expect(contrast(ink(page, 40, 48, 16), page.at(30, 30)) >= 7, "what is typed in it");
+    float rim = contrast(page.at(150, 20), ground);
+    expect(rim >= 1.5f && rim <= 4 && page.at(20, 44) == page.at(150, 20) && page.at(355, 44) == page.at(150, 20), "its border", rim, 1.5);
+    expect(contrast(page.at(502, 43), ground) >= 7, "an arrow of two strokes", contrast(page.at(502, 43), ground), 7);
+    float hair = contrast(page.at(300, 100), ground);
+    expect(hair > 1.05f && hair < 1.4f, "a hairline that is a path", hair, 1.2);
+    expect(tone(page.at(300, 106)).l > tone(ground).l + 0.03f && contrast(page.at(300, 106), ground) < 1.6f, "a thick rule is a line", contrast(page.at(300, 106), ground), 1.3);
+    expect(tone(page.at(24, 145)).l > tone(ground).l + 0.02f, "a grey button is lifted", tone(page.at(24, 145)).l, tone(ground).l);
+    expect(tone(page.at(140, 155)).l < tone(ground).l, "a hollow with words at its top lies below", tone(page.at(140, 155)).l, tone(ground).l);
+    expect(tone(page.at(24, 200)).l < tone(ground).l, "a grey band lies below", tone(page.at(24, 200)).l, tone(ground).l);
+    expect(page.at(30, 240) == stack[0] && page.at(30, 320) == stack[1] && page.at(30, 350) == stack[2] && page.at(30, 368) == stack[3], "a stack of colours is shown true");
+    expect(page.at(610, 190) == stack[3] && page.at(610, 174) == stack[2] && page.at(610, 158) == stack[1] && page.at(610, 130) == stack[0], "a sheaf of colours is shown true");
+    float cast = contrast(page.at(500, 196), ground);
+    expect(tone(page.at(500, 196)).l > tone(ground).l && cast > 1.2f && cast < 1.8f, "a rule that is a shadow", cast, 1.6);
+    {
+        // A layer of one colour: an icon by its mask, a veil by its opacity.
+        MlxDarkPalette palette;
+        MlxDarkPlace place { SkColors::kWhite, SkColor4f::FromColor(ground), false };
+        auto icon = mlxDarkFill({ SkColor4f::FromColor(0xFF404244), { 20, 20 }, 1280, 1, true, true }, place, palette);
+        expect(contrast(icon.toSkColor(), ground) >= 4.5f, "an icon that is a layer with a mask", contrast(icon.toSkColor(), ground), 4.5);
+        auto veil = mlxDarkFill({ SkColor4f::FromColor(0xFF6A6A6B), { 1280, 800 }, 1280, 0.5f }, place, palette);
+        expect(tone(veil.toSkColor()).l < tone(ground).l, "a veil that is a layer", tone(veil.toSkColor()).l, tone(ground).l);
+    }
+    expect(page.at(22, 390) == page.at(170, 390) && page.at(170, 390) == page.at(222, 390), "the cells of a row are alike");
+    expect(page.at(270, 233) == black && page.at(270, 239) == 0xFFDD0000 && page.at(270, 245) == 0xFFFFCE00, "a flag keeps its black");
+    expect(page.at(324, 240) == black && page.at(324, 262) == 0xFFDD0000 && page.at(324, 284) == 0xFFFFCE00, "a thin one of paths too");
+    float pale = contrast(ink(page, 260, 330, 80), ground);
+    expect(pale > 1.1f && pale < 1.6f, "a huge pale word stays pale", pale, 1.25);
+    float circle = 1;
+    for (float x = 18; x < 24; x += 0.5f)
+        circle = std::max(circle, contrast(page.at(x, 510), ground));
+    expect(circle > 1.2f && circle < 2.6f, "a thin circle stays thin", circle, 1.8);
+    expect(contrast(page.at(215, 515), ground) >= 2.9f, "a large drawing's dark shape is seen", contrast(page.at(215, 515), ground), 3);
+    expect(tone(page.at(600, 300)).l < tone(ground).l - 0.03f, "a grey veil dims", tone(page.at(600, 300)).l, tone(ground).l);
 }
 
 static void fades()
@@ -418,6 +576,14 @@ static void fades()
         canvas.drawRect(box(0, 200, 800, 100), paint);
         text(canvas, 20, 250, 16, black, 4);
         text(canvas, 700, 250, 16, white, 4);
+        // From a colour to nothing, as CSS has it: no grey in the middle.
+        SkColor4f stops[] = { SkColor4f::FromColor(0xFFD7D9E2), { 0, 0, 0, 0 } };
+        SkGradient::Interpolation css;
+        css.fInPremul = SkGradient::Interpolation::InPremul::kYes;
+        const SkPoint ends[] = { { 0, 500 }, { 0, 580 } };
+        paint.setShader(SkShaders::LinearGradient(ends, { { stops, SkTileMode::kClamp }, css }));
+        canvas.drawRect(box(0, 500, 800, 80), paint);
+        text(canvas, 20, 545, 15, 0xFF0035C7);
         canvas.save();
         canvas.clipShader(fade({ 0, 380 }, { 0, 390 }, { { 0, 0, 0, 0 }, { 0, 0, 0, 1 } }));
         paint.setShader(fade({ 0, 0 }, { 300, 0 }, { SkColor4f::FromColor(0xFF301060), SkColor4f::FromColor(0xFF601030) }));
@@ -428,6 +594,8 @@ static void fades()
     expect(contrast(ink(page, 20, 100, 16), page.at(15, 95)) >= 7, "text on it");
     expect(contrast(ink(page, 20, 250, 16), page.at(15, 245)) >= 7, "text on the light end", contrast(ink(page, 20, 250, 16), page.at(15, 245)), 7);
     expect(contrast(ink(page, 700, 250, 16), page.at(695, 245)) >= 7, "text on the dark end", contrast(ink(page, 700, 250, 16), page.at(695, 245)), 7);
+    float link = contrast(ink(page, 20, 545, 15), page.at(15, 540));
+    expect(link >= 6, "a link on a gradient to nothing", link, 6);
     float cut = std::min(contrast(page.at(30, 420), page.at(5, 420)), contrast(page.at(310, 420), page.at(5, 420)));
     expect(cut >= 3, "a gradient cut to text is read", cut, 3);
 }
@@ -462,6 +630,20 @@ static void groups()
             canvas.drawRect(box(120, 220, 400, 60), paint);
             within(canvas, SkBlendMode::kDstIn, 1, [&] { text(canvas, 120, 260, 30, black, 12); });
         });
+        // The same as WebKit's own drawing of it: letters, then the gradient
+        // in their shape; and a sign's colour in a box's.
+        within(canvas, SkBlendMode::kSrcOver, 1, [&] {
+            text(canvas, 120, 560, 30, black, 12);
+            within(canvas, SkBlendMode::kSrcIn, 1, [&] {
+                SkPaint paint;
+                paint.setShader(fade({ 120, 0 }, { 500, 0 }, { SkColor4f::FromColor(0xFF7C2D12), SkColor4f::FromColor(0xFF1E3A8A) }));
+                canvas.drawRect(box(120, 520, 400, 60), paint);
+            });
+        });
+        within(canvas, SkBlendMode::kSrcOver, 1, [&] {
+            rounded(canvas, box(30, 530, 40, 40), black, 0);
+            within(canvas, SkBlendMode::kSrcIn, 1, [&] { rounded(canvas, box(20, 520, 60, 60), 0xFF303030, 0); });
+        });
         // difference on a dark header
         fill(canvas, piece, box(0, 300, 800, 60), 0xFF101820);
         within(canvas, SkBlendMode::kDifference, 1, [&] { text(canvas, 20, 340, 20, white, 4); });
@@ -479,6 +661,9 @@ static void groups()
     expect(contrast(page.at(50, 250), ground) >= 3 && page.at(24, 224) == ground, "a sign cut by a mask", contrast(page.at(50, 250), ground), 3);
     float letters = std::min(contrast(ink(page, 120, 260, 30), ground), contrast(ink(page, 450, 260, 30), ground));
     expect(letters >= 3 && page.at(300, 225) == ground, "a gradient seen through letters", letters, 3);
+    letters = std::min(contrast(ink(page, 120, 560, 30), ground), contrast(ink(page, 450, 560, 30), ground));
+    expect(letters >= 3 && page.at(300, 525) == ground, "a gradient laid into letters", letters, 3);
+    expect(contrast(page.at(50, 550), ground) >= 3 && page.at(24, 524) == ground, "a colour laid into a sign", contrast(page.at(50, 550), ground), 3);
     expect(contrast(ink(page, 20, 340, 20), page.at(5, 340)) >= 7, "difference on a dark header");
     expect(contrast(ink(page, 20, 440, 20), page.at(5, 440)) >= 4.5f, "multiply on a coloured field", contrast(ink(page, 20, 440, 20), page.at(5, 440)), 4.5);
 }
@@ -798,6 +983,8 @@ int main(int count, char** arguments)
     photos();
     choices();
     content();
+    fields();
+    boxes();
     fades();
     groups();
     shadows();

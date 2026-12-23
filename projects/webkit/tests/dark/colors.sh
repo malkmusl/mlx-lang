@@ -66,9 +66,13 @@ fi
 if [ "$mode" = --table ]; then
     exec "$work/colors" --table
 fi
-compile "$port/MlxDarkGround.cpp"
-compile "$here/ground.cpp"
-link ground "$work/ground.cpp.o" "$work/MlxDarkGround.cpp.o" "$work/MlxDarkColors.cpp.o"
+objects=()
+# (Skia's library asks for the port's own blur and pixel routines.)
+for file in "$here/ground.cpp" "$port"/{MlxDarkGround,MlxDarkColors,SkiaBlurMlx,SkiaRoutinesMlx,SkiaPipelineMlx}.cpp; do
+    compile "$file"
+    objects+=("$work/$(basename "$file").o")
+done
+link ground "${objects[@]}"
 if [ "$mode" = --times ]; then
     exec "$work/ground" --times
 fi
