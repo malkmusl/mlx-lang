@@ -161,9 +161,6 @@ def scheme(dark, name=None):
 # the page's ground, is the theme's dark surface; black text on it light;
 # a pale tint a dark one of its hue; what is saturated or dark stays.
 FORCED_DARK = {(255, 255, 255): (0x1e, 0x20, 0x28), (0, 0, 0): (0xed, 0xee, 0xf5), (0xff, 0xe0, 0xa0): (0x51, 0x3b, 0x00)}
-# A picture's part that would vanish on the dark ground is lifted (the
-# image's blue quadrant, 2.0:1 as it is).
-LIFTED = {(0, 0, 255): (0x3e, 0x75, 0xf9)}
 
 
 def forced_dark_colour(colour):
@@ -173,8 +170,8 @@ def forced_dark_colour(colour):
 def forcedark():
     """forcedark.html with --dark --force-dark: the white canvas, the black
     Ahem text and the light box in forced dark's colours, the blue box as
-    it is; the image (2x, nearest neighbour) with its own pixels but the
-    blue ones, its translucent quadrant over the darkened canvas."""
+    it is; the image (2x, nearest neighbour) with its own pixels, its
+    translucent quadrant over the darkened canvas."""
     c = Canvas(forced_dark_colour((255, 255, 255)))
     for column in (0, 1, 3):
         c.fill(10 + column * 20, 10, 20, 20, forced_dark_colour((0, 0, 0)))
@@ -183,7 +180,7 @@ def forcedark():
     for y in range(40):
         for x in range(40):
             r, g, b, a = QUADRANTS[y][x]
-            c.fill(10 + x * 2, 120 + y * 2, 2, 2, LIFTED.get((r, g, b), (r, g, b)), a / 255)
+            c.fill(10 + x * 2, 120 + y * 2, 2, 2, (r, g, b), a / 255)
     c.save("forcedark-forcedark-expected.png")
 
 
