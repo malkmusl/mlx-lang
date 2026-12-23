@@ -3,11 +3,11 @@
 // SkiaCompositingLayer draws. WebKit's SkiaBackingStore.cpp (not compiled:
 // lists/webcore-mlx-skipped.txt) keeps each tile in a GL texture and draws
 // it as a Ganesh image; the port composites on the CPU (PORT.md,
-// "Compositing"), so a tile here is a raster surface the painted buffers
+// "Compositing"), so a tile here is a raster image: of the painted buffer
 // (CoordinatedUnacceleratedTileBuffer, BGRA, painted by the port's
-// SkiaPaintingEngine on its worker threads) are copied into on the
-// compositor thread, and drawn as a raster image of it. The header's
-// texture member stays empty.
+// SkiaPaintingEngine on its worker threads) when that is the whole tile,
+// else of a raster surface the buffers of its parts are copied into on the
+// compositor thread. The header's texture member stays empty.
 #include "config.h"
 #include "SkiaBackingStore.h"
 
@@ -171,21 +171,45 @@ void SkiaBackingStore::Tile::processPendingUpdateIfNeeded()
     m_pendingUpdates.clear();
 }
 
+// The surface that a part of the tile is painted into: of the tile's SIZE,
+// opaque when the BUFFER is, with what the tile shows so far.
 void SkiaBackingStore::Tile::ensureTexture(const IntSize& size, CoordinatedTileBuffer& buffer)
 {
-    // (A raster surface of the tile's size, opaque when the buffer is.)
+    // (The surface's image taken before is let go before it is painted: it
+    // would keep the old pixels, a copy of them all.)
+    auto shown = std::exchange(m_cachedImage, nullptr);
     auto alpha = buffer.supportsAlpha() ? kPremul_SkAlphaType : kOpaque_SkAlphaType;
     if (m_surface && m_surface->width() == size.width() && m_surface->height() == size.height() && m_surface->imageInfo().alphaType() == alpha)
         return;
     auto info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, alpha, SkColorSpace::MakeSRGB());
     m_surface = SkSurfaces::Raster(info);
-    if (m_surface)
+    if (!m_surface)
+        return;
+    // (A whole buffer that was the tile until now.)
+    SkPixmap pixels;
+    if (shown && shown->peekPixels(&pixels) && pixels.info() == info)
+        m_surface->writePixels(pixels, 0, 0);
+    else
         m_surface->getCanvas()->clear(SkColors::kTransparent);
-    m_cachedImage = nullptr;
+}
+
+// An image of BUFFER's PIXELS themselves, which keeps the buffer. Nobody
+// paints it again: a buffer is made for one painting of one tile
+// (SkiaPaintingEngine::replay), and that is complete.
+static sk_sp<SkImage> imageOf(const SkPixmap& pixels, CoordinatedTileBuffer& buffer)
+{
+    buffer.ref();
+    auto image = SkImages::RasterFromPixmap(pixels, [](const void*, void* kept) {
+        static_cast<CoordinatedTileBuffer*>(kept)->deref();
+    }, &buffer);
+    if (!image)
+        buffer.deref();
+    return image;
 }
 
 // A painted buffer (the tile's DIRTYRECT, from the tile's origin; the tile
-// at TILERECT of the layer, in device pixels) copied into the tile.
+// at TILERECT of the layer, in device pixels) made the tile when it is all
+// of it, else copied into it.
 void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& tileRect, CoordinatedTileBuffer& buffer)
 {
     FloatRect rect(tileRect);
@@ -198,33 +222,34 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
     if (buffer.isBackedByOpenGL())
         return;
     buffer.waitUntilPaintingComplete();
-    ensureTexture(tileRect.size(), buffer);
-    if (!m_surface)
-        return;
     auto& painted = static_cast<CoordinatedUnacceleratedTileBuffer&>(buffer);
     auto size = painted.size();
     auto info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, buffer.supportsAlpha() ? kPremul_SkAlphaType : kOpaque_SkAlphaType, SkColorSpace::MakeSRGB());
     SkPixmap pixels(info, painted.data(), painted.stride());
-    // (writePixels copies the pixels: the image of the surface taken before
-    // keeps the old ones, so it is let go.)
-    m_cachedImage = nullptr;
-    m_surface->writePixels(pixels, dirtyRect.x(), dirtyRect.y());
+    if (size == tileRect.size() && dirtyRect == IntRect({ }, size)) {
+        if (auto image = imageOf(pixels, buffer)) {
+            m_surface = nullptr;
+            m_cachedImage = WTF::move(image);
+            return;
+        }
+    }
+    ensureTexture(tileRect.size(), buffer);
+    if (m_surface)
+        m_surface->writePixels(pixels, dirtyRect.x(), dirtyRect.y());
 }
 
 sk_sp<SkImage> SkiaBackingStore::Tile::image() const
 {
-    if (!m_surface)
-        return nullptr;
-    if (!m_cachedImage)
+    if (!m_cachedImage && m_surface)
         m_cachedImage = m_surface->makeImageSnapshot();
     return m_cachedImage;
 }
 
 SkRect SkiaBackingStore::Tile::imageSourceRect() const
 {
-    if (!m_surface)
-        return SkRect::MakeEmpty();
-    return SkRect::MakeWH(m_surface->width(), m_surface->height());
+    if (m_surface)
+        return SkRect::MakeWH(m_surface->width(), m_surface->height());
+    return m_cachedImage ? SkRect::Make(m_cachedImage->bounds()) : SkRect::MakeEmpty();
 }
 
 bool SkiaBackingStore::Tile::isPadded() const

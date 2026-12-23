@@ -68,6 +68,10 @@ pub const State = struct {
     // What dispatch took so far: a connection accepted, bytes of a client
     // received, a client that hung up (Display.handled).
     handled: usize
+    // Which globals a client sees (Display.setGlobalFilter).
+    hasFilter: bool
+    filter: GlobalFilter
+    filterContext: *anyopaque
 }
 
 pub const ClientState = struct {
@@ -104,6 +108,9 @@ pub const ClientState = struct {
     failureCode: u32
     failureText: [96]u8
     failureTextLength: usize
+    // A word of the server's own for the client (Client.tag): what it
+    // decided about it when it connected.
+    tag: usize
 }
 
 // Why a client is being disconnected (Client.failure).
@@ -150,6 +157,24 @@ pub const Client = struct {
     }
     pub fn flush(self: Self) -> void { _ = transport.flush(self.state.*.connection) }
     pub fn descriptor(self: Self) -> isize { return self.state.*.connection.*.descriptor }
+    // A word the server keeps with the client (0 at first): what it
+    // decided about it, read back wherever a request of the client's is
+    // handled.
+    pub fn tag(self: Self) -> usize { return self.state.*.tag }
+    pub fn setTag(self: Self, value: usize) -> void { self.state.*.tag = value }
+    // Who holds the other end, as the kernel says: the process, its user
+    // and group as they were when it connected (Linux: SO_PEERCRED;
+    // brixOS: channel_peer). False when it cannot be told.
+    pub fn peer(self: Self, pid: *u32, uid: *u32, gid: *u32) -> bool {
+        return transport.peerCredentials(self.state.*.connection.*.descriptor, pid, uid, gid)
+    }
+    // The peer's program as the kernel names it, into `out` (its length;
+    // 0: not named), and whether it is one of the system's own programs
+    // (brixOS: channel_peer_info; a name without that is no identity).
+    // Linux names none here: a server there goes by `peer`.
+    pub fn peerProgram(self: Self, out: [*]u8, capacity: usize, system: *bool) -> usize {
+        return transport.peerProgram(self.state.*.connection.*.descriptor, out, capacity, system)
+    }
 }
 
 // A server-side object: client plus object id. Id 0 is the null object.
@@ -176,6 +201,8 @@ pub const DestroyHandler = fn(context: *anyopaque, object: Object) -> void
 // Called after wl_registry.bind created `resource` with the requested version.
 pub const BindHandler = fn(context: *anyopaque, client: Client, resource: Object, version: u32) -> void
 pub const ClientHandler = fn(context: *anyopaque, client: Client) -> void
+// Whether `client` sees the global of `interface` (Display.setGlobalFilter).
+pub const GlobalFilter = fn(context: *anyopaque, client: Client, interface: Interface) -> bool
 
 const ResourceEntry = struct {
     interface: Interface
@@ -221,6 +248,7 @@ fn ignoreRequest(context: *anyopaque, request: Request) -> void {}
 fn ignoreDestroy(context: *anyopaque, object: Object) -> void {}
 fn ignoreBind(context: *anyopaque, client: Client, resource: Object, version: u32) -> void {}
 fn ignoreClient(context: *anyopaque, client: Client) -> void {}
+fn everyGlobal(context: *anyopaque, client: Client, interface: Interface) -> bool { return true }
 
 fn dummyContext() -> *anyopaque {
     unsafe { return @ptrFromInt(*anyopaque, 1) }
@@ -267,6 +295,9 @@ pub const Display = struct {
         state.*.serial = 0
         state.*.running = true
         state.*.handled = 0
+        state.*.hasFilter = false
+        state.*.filter = everyGlobal
+        state.*.filterContext = dummyContext()
         display.*.state = state
     }
 
@@ -298,6 +329,19 @@ pub const Display = struct {
     // Advertises a global. Returns its registry name (0 when out of memory).
     pub fn createGlobal(self: Self, interface: Interface, version: u32, handler: BindHandler, context: *anyopaque) -> u32 {
         return createGlobalState(self.state, interface, version, handler, context)
+    }
+
+    // Which globals a client sees: `filter` is asked for each global a
+    // registry of the client would be told of, and again when the client
+    // binds one. A global it answers false for does not exist for that
+    // client: its registries never name it, and a bind of its name is the
+    // protocol error an unknown name is ("invalid global"). The answer
+    // for a client must not change while it is connected (decide it when
+    // the client is created, Client.setTag): a registry is not told again.
+    pub fn setGlobalFilter(self: Self, filter: GlobalFilter, context: *anyopaque) -> void {
+        self.state.*.hasFilter = true
+        self.state.*.filter = filter
+        self.state.*.filterContext = context
     }
 
     // Withdraws a global: registries receive global_remove.
@@ -371,6 +415,10 @@ fn replaceHandlers(state: *State, old: usize, new: usize) -> usize {
             replaced += 1
         }
         index += 1
+    }
+    if state.*.hasFilter && @intFromPtr(state.*.filter) == old {
+        unsafe { state.*.filter = @ptrFromInt(GlobalFilter, new) }
+        replaced += 1
     }
     const record = callbacksOf(state.*.callbacks)
     if @intFromPtr(record.*.created) == old {
@@ -701,6 +749,7 @@ fn createClient(state: *State, descriptor: isize) -> ?*ClientState {
     client.*.failureInterface = Interface.wl_display
     client.*.failureCode = 0
     client.*.failureTextLength = 0
+    client.*.tag = 0
     var objects: Vector = undefined
     Vector.initAt(&objects, allocator, @sizeOf(ResourceEntry), @alignOf(ResourceEntry), 64)
     var server_objects: Vector = undefined
@@ -793,8 +842,15 @@ fn flushAll(state: *State) -> void {
 // ---------------------------------------------------------------------------
 // Globals and registries
 
+// Whether the client sees the global (Display.setGlobalFilter).
+fn sees(client: *ClientState, global: *const GlobalEntry) -> bool {
+    const state = client.*.display
+    if !state.*.hasFilter { return true }
+    return state.*.filter(state.*.filterContext, Client.{ .state = client }, global.*.interface)
+}
+
 fn sendGlobal(client: *ClientState, registry: u32, global: *const GlobalEntry) -> void {
-    if client.*.dead { return }
+    if client.*.dead || !sees(client, global) { return }
     const message = writerOf(client)
     wire.begin(message, registry, 0)
     wire.putUint(message, global.*.name)
@@ -823,7 +879,7 @@ fn forEachRegistry(state: *State, global_index: usize, removal: bool) -> void {
             if entry.*.status == STATUS_LIVE && entry.*.isRegistry {
                 const global = globalAt(state, global_index)
                 if removal {
-                    sendGlobalRemove(client, @intCast(u32, id), global.*.name)
+                    if sees(client, global) { sendGlobalRemove(client, @intCast(u32, id), global.*.name) }
                 } else {
                     sendGlobal(client, @intCast(u32, id), global)
                 }
@@ -979,6 +1035,8 @@ fn handleBind(state: *State, client: *ClientState, payload: [*]const u8) -> void
     const global = findGlobal(state, name)
     var ok = global != null
     if ok { ok = string.eql(interface_name, string.fromSlice(interfaces.interfaceName(global.?.*.interface))) }
+    // (A global the client does not see is none to it.)
+    if ok { ok = sees(client, global.?) }
     if !ok {
         postErrorRaw(client, id, ERROR_INVALID_OBJECT, "invalid global".pointer, 14)
         return

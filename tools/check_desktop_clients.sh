@@ -1960,7 +1960,7 @@ SCRIPT
     "${bus[@]}" WAYLAND_DISPLAY=host-topbar-bus XDG_DATA_HOME="$work/data" XDG_DATA_DIRS="$work/none" MLX_CANVAS=cpu \
         LANG=de_DE.UTF-8 TZ="CET-1CEST,M3.5.0,M10.5.0/3" MLX_TOPBAR_TIME=1727445900 MLX_TOPBAR_POWER="$work/power" MLX_TOPBAR_VERBOSE=1 \
         timeout 60 "$work/kepler" --verbose --no-fps --renderer cpu --socket nested-topbar-bus \
-        --terminal "$work/vector" --launcher none --dock none --topbar "$work/horizon" --run "$work/vector" > "$work/topbar-bus.log" 2>&1 || status=$?
+        --terminal "$work/vector" --launcher none --dock none --topbar "$work/horizon" --grant "$work/session-lock-test" --run "$work/vector" > "$work/topbar-bus.log" 2>&1 || status=$?
     wait "$host_pid" || fail "topbar on the bus: the test host failed" "$work/topbar-bus-host.log"
     wait "$writer_pid" 2> /dev/null || true
     kill "$services_pid" "$audiod_pid" "$ipcd_pid" 2> /dev/null || true
@@ -2161,7 +2161,7 @@ SCRIPT
     "${bus[@]}" WAYLAND_DISPLAY=host-cc XDG_DATA_HOME="$work/data" XDG_DATA_DIRS="$work/none" MLX_CANVAS=cpu \
         LANG=de_DE.UTF-8 TZ="CET-1CEST,M3.5.0,M10.5.0/3" MLX_TOPBAR_TIME=1727445900 MLX_TOPBAR_POWER="$work/power" MLX_TOPBAR_NET="$work/net" MLX_TOPBAR_VERBOSE=1 \
         timeout 60 "$work/kepler" --verbose --no-fps --renderer cpu --socket nested-cc \
-        --terminal "$work/vector" --launcher none --dock none --topbar "$work/horizon" --run "$work/cc.sh" > "$work/cc.log" 2>&1 || status=$?
+        --terminal "$work/vector" --launcher none --dock none --topbar "$work/horizon" --grant "$work/mlx-capture" --run "$work/cc.sh" > "$work/cc.log" 2>&1 || status=$?
     wait "$host_pid" || fail "control centre: the test host failed" "$work/cc-host.log"
     kill "$portal_pid" "$audiod_pid" "$ipcd_pid" 2> /dev/null || true
     wait "$portal_pid" "$audiod_pid" "$ipcd_pid" 2> /dev/null || true

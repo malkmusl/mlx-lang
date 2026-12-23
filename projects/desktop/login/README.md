@@ -167,8 +167,10 @@ program and its user: channel_peer on brixOS, the socket's credentials on
 Linux), never from what the caller says of itself:
 
 1. `org.mlx.IPC.Check(caller, "login.power")`: the bus's policy for the
-   app (an app that is not sandboxed has it unless `ipc.conf` says
-   otherwise).
+   app. It is the system's alone: the compositor (for the top bar's
+   session menu) and the greeter have it, as system programs the kernel
+   names (`kepler`, `aurora`: MLXIPC's README, "The system's own"); the
+   system bus's `ipc.conf` can give it to another.
 2. `org.freedesktop.DBus.GetConnectionUnixUser(caller)`: the caller's user
    must be the one who holds the seat: the person logged in, or the
    greeter's user while nobody is.

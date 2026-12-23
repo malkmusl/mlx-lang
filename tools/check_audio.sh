@@ -142,7 +142,9 @@ cat > "$work/services/org.mlx.Audio.service" <<SERVICE
 Name=org.mlx.Audio
 Exec=$work/resonance --verbose --output file:$work/mix.wav --input sine:440
 SERVICE
-"$work/synapse" --verbose --services "$work/services" > "$work/bus.log" 2>&1 &
+# (mlx-ipc permit changes the apps' permissions, which is the settings
+# program's alone, ipc.manage: the bus is told that this mlx-ipc may.)
+"$work/synapse" --verbose --grant "$work/mlx-ipc" --services "$work/services" > "$work/bus.log" 2>&1 &
 bus_pid=$!
 for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break; sleep 0.1; done
 export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"

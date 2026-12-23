@@ -89,7 +89,7 @@ SCRIPT
     local host=$!
     for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
     WAYLAND_DISPLAY="host-$name" timeout 60 "$work/kepler" --renderer cpu --size 640x400 --no-fps --socket "nested-$name" \
-        --dock none --topbar none --launcher none --xwayland none --run "$work/$name.sh" > "$work/compositor.log" 2>&1 || true
+        --dock none --topbar none --launcher none --xwayland none --grant "$work/mlx-capture" --run "$work/$name.sh" > "$work/compositor.log" 2>&1 || true
     wait "$host" || true
     grep -q "^saved $work/$name.mkv" "$work/record.log" || fail "$name: mlx-capture did not save the recording"
 }

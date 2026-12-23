@@ -9,11 +9,12 @@ const types = @import("./types.mlx")
 const state = @import("./state.mlx")
 const standard = @import("./standard.mlx")
 const cpp = @import("./cpp.mlx")
+const eval = @import("./eval.mlx")
+const interp = @import("./interp.mlx")
 const expr = @import("./expr.mlx")
 const template = @import("./template.mlx")
 const scope = @import("./scope.mlx")
 const mangle = @import("./mangle.mlx")
-const eval = @import("./eval.mlx")
 
 // A wide integer (_BitInt over 64 bits) lives in memory: the result of
 // an operation on one gets a temporary of the function's (of
@@ -36,7 +37,20 @@ pub fn isLvalue(n: usize) -> bool {
     if k == ast.DEREF { return true }
     if k == ast.MEMBER { return types.member(ast.node(n).*.member).*.bitWidth == 0 }
     if k == ast.COMMA { return isLvalue(ast.node(n).*.rhs) }
+    if k == ast.ASSIGN { return ast.node(n).*.order == ast.ASSIGNED_OBJECT && isLvalue(ast.node(n).*.lhs) }
     return false
+}
+
+// Whether `n` is C++'s conditional of two objects of one type, but for
+// const: the object chosen, an lvalue ([expr.cond]/4), of a scalar type
+// kept as a conditional (a class's is made `*(c ? &a : &b)`,
+// expr.conditional). A reference binds to it (bindReference).
+pub fn choosesObject(n: usize) -> bool {
+    if !standard.cpp || ast.kindOf(n) != ast.COND { return false }
+    const a = ast.node(n).*.then
+    const b = ast.node(n).*.els
+    if !(isLvalue(a) || choosesObject(a)) || !(isLvalue(b) || choosesObject(b)) || expr.isRvalueArgument(a) || expr.isRvalueArgument(b) { return false }
+    return types.sameType(types.unqualified(ast.typeOf(a)), types.unqualified(ast.typeOf(b)))
 }
 
 // C++'s decltype of the expression `n`: for a name or a member access
@@ -62,7 +76,7 @@ pub fn decltypeOf(n: usize, named: bool) -> usize {
     if k == ast.COMMA && ast.node(n).*.rhs != 0 && !ast.node(n).*.xvalue { return decltypeOf(ast.node(n).*.rhs, false) }
     if ast.node(n).*.xvalue { return types.rvalueReferenceTo(ty) }
     if expr.isRvalueArgument(n) { return ty }
-    if isLvalue(n) { return types.referenceTo(ty) }
+    if isLvalue(n) || choosesObject(n) { return types.referenceTo(ty) }
     return ty
 }
 
@@ -147,7 +161,7 @@ fn bindReference(expression: usize, ref: usize, explicit_downcast: bool) -> usiz
         ast.node(n).*.ty = ref
         return n
     }
-    if ast.kindOf(expression) == ast.COND && isLvalue(ast.node(expression).*.then) && isLvalue(ast.node(expression).*.els) {
+    if (ast.kindOf(expression) == ast.COND && isLvalue(ast.node(expression).*.then) && isLvalue(ast.node(expression).*.els)) || (sameObject && choosesObject(expression)) {
         // `c ? a : b` of two objects: the address of the one chosen.
         const n = ast.make(ast.COND, token)
         ast.node(n).*.cond = ast.node(expression).*.cond
@@ -189,25 +203,93 @@ pub fn dereferenced(expression: usize) -> usize {
     return n
 }
 
+// The offset of the class of the pointer to a member type `from` in that
+// of `to`, a class derived from it; negative the other way (`static_cast`
+// of a derived class's to a base's); 0 of unrelated ones.
+fn memberClassOffset(from: usize, to: usize) -> i64 {
+    const first = types.memberClassOf(from)
+    const second = types.memberClassOf(to)
+    if first == second || first == 0 || second == 0 { return 0 }
+    const up = cpp.baseOffset(second, first)
+    if up >= 0 { return up }
+    const down = cpp.baseOffset(first, second)
+    return if down > 0 { 0 - down } else { 0 }
+}
+
+fn typedVariable(o: usize, token: usize) -> usize {
+    const n = ast.variableNode(o, token)
+    addType(n)
+    return n
+}
+
+// The pointer to a member `value` plus `amount`, as one of type `ty`; a
+// null one (0) stays null.
+fn movedMemberPointer(value: usize, amount: i64, ty: usize) -> usize {
+    const token = ast.tokenOf(value)
+    if eval.isConstant(value) {
+        const given = eval.evaluate(value)
+        const moved = ast.number(if given != 0 { given + amount } else { 0 }, token)
+        ast.node(moved).*.ty = ty
+        return moved
+    }
+    const by = ast.number(amount, token)
+    ast.node(by).*.ty = types.longOf()
+    if interp.isFunctionMember(ty) {
+        // (`&C::f`, a constexpr one: no null one, an address constant.)
+        const word = eval.functionMember(value)
+        if word.0 && interp.holdsFunction(ty, word.1) {
+            const address = ast.unary(ast.ADDR, typedVariable(interp.functionHeld(word.1), token), token)
+            ast.node(address).*.ty = ty
+            ast.node(by).*.value = amount +% interp.bitsHeld(word.1)
+            const known = ast.binary(ast.ADD, address, by, token)
+            ast.node(known).*.ty = ty
+            return known
+        }
+    }
+    const held = temporaryOf(ty, token)
+    const kept = ast.binary(ast.ASSIGN, typedVariable(held, token), value, token)
+    ast.node(kept).*.ty = ty
+    const sum = ast.binary(ast.ADD, typedVariable(held, token), by, token)
+    ast.node(sum).*.ty = ty
+    const choice = ast.make(ast.COND, token)
+    ast.node(choice).*.cond = typedVariable(held, token)
+    ast.node(choice).*.then = sum
+    ast.node(choice).*.els = typedVariable(held, token)
+    ast.node(choice).*.ty = ty
+    const n = ast.binary(ast.COMMA, kept, choice, token)
+    ast.node(n).*.ty = ty
+    return n
+}
+
 pub fn cast(expression: usize, ty: usize) -> usize {
     addType(expression)
     if types.isReference(ty) { return toReference(expression, ty) }
-    if standard.cpp && ast.kindOf(expression) == ast.NUM && types.isMemberPointer(ty) && types.isMemberPointer(ast.typeOf(expression)) && types.kind(types.baseOf(ty)) != types.FUNC {
-        // A constant pointer to a base's data member made one to a
-        // derived class's (`int D::*pb = &D::b`, b a member of the base
-        // B): its offset moved by the base's (0, the null one, kept).
-        const from = types.memberClassOf(ast.typeOf(expression))
-        const to = types.memberClassOf(ty)
-        const offset = if from != to && from != 0 && to != 0 { cpp.baseOffset(to, from) } else { 0 }
-        if offset > 0 && ast.node(expression).*.value != 0 {
-            const moved = ast.number(ast.node(expression).*.value + offset, ast.tokenOf(expression))
-            ast.node(moved).*.ty = ty
-            return moved
-        }
+    if standard.cpp && types.isMemberPointer(ty) && (expr.namesOverloads(expression) || expr.namesTemplate(expression)) && !types.isMemberPointer(ast.typeOf(expression)) {
+        // (`&C::f`, a static function the first of the name, or f a
+        // member template alone.)
+        const member = cpp.overloadPointedTo(expression, ty)
+        if member != 0 { return cast(member, ty) }
+    }
+    if standard.cpp && types.isMemberPointer(ty) && types.isMemberPointer(ast.typeOf(expression)) {
+        const overload = cpp.overloadPointedTo(expression, ty)
+        if overload != 0 { return cast(overload, ty) }
+        // A pointer to a base's member made one to a derived class's
+        // (`int D::*pb = &D::b`, b a member of the base B), or back: a
+        // data member's offset moved by the base's, a member function's
+        // the adjustment of `this` in its high 16 bits
+        // (cpp.memberPointerConstant); 0, the null one, kept.
+        const offset = memberClassOffset(ast.typeOf(expression), ty)
+        const isFunction = types.kind(types.baseOf(ty)) == types.FUNC
+        if isFunction && (offset > 32767 || offset < 0 - 32767) { ast.errorAt(expression, "a pointer to a member function of a base over 32767 bytes away in the class is not supported") }
+        if offset != 0 { return movedMemberPointer(expression, if isFunction { offset << 48 } else { offset }, ty) }
     }
     if standard.cpp && types.kind(ty) == types.PTR && types.kind(types.baseOf(ty)) == types.FUNC {
         // A function template's instance for the pointer's signature.
-        const instance = expr.templateForPointer(expression, ty)
+        var instance = expr.templateForPointer(expression, ty)
+        if instance == 0 && types.isMemberPointer(ast.typeOf(expression)) && ast.kindOf(expression) == ast.ADDR && ast.kindOf(ast.node(expression).*.lhs) == ast.VAR {
+            // (`&C::f` of a member function f and a static template f.)
+            instance = cpp.staticInstanceFor(ast.node(ast.node(expression).*.lhs).*.variable, types.baseOf(ty), ast.tokenOf(expression))
+        }
         if instance != 0 { return cast(expr.variableValue(instance, ast.tokenOf(expression)), ty) }
     }
     if standard.cpp && types.kind(ty) == types.PTR && types.kind(types.baseOf(ty)) == types.FUNC && expr.namesOverloads(expression) {
@@ -218,6 +300,7 @@ pub fn cast(expression: usize, ty: usize) -> usize {
         // instances: the function itself.)
         if exact != 0 && ast.obj(exact).*.usingOf != 0 { exact = ast.obj(exact).*.usingOf }
         const named = if ast.kindOf(expression) == ast.ADDR { ast.node(ast.node(expression).*.lhs).*.variable } else { ast.node(expression).*.variable }
+        if exact == 0 && ast.obj(named).*.classType != 0 { exact = cpp.staticInstanceFor(named, types.baseOf(ty), ast.tokenOf(expression)) }
         if exact != 0 {
             ast.obj(exact).*.isReferenced = true
             ast.obj(exact).*.addressTaken = true
@@ -465,7 +548,7 @@ pub fn addType(n: usize) -> void {
             node.*.ty = types.voidOf()
         } else if isStructLike(tt) {
             node.*.ty = tt
-        } else if isLvalue(node.*.then) && isLvalue(node.*.els) && types.sameType(types.unqualified(tt), types.unqualified(et)) && (standard.cpp || !types.isNumeric(tt)) {
+        } else if ((isLvalue(node.*.then) && isLvalue(node.*.els)) || choosesObject(n)) && types.sameType(types.unqualified(tt), types.unqualified(et)) && (standard.cpp || !types.isNumeric(tt)) {
             // Two objects of one type: the result is the one chosen (an
             // object itself in C++: a reference can bind to it), const
             // when either is. (In C it is a value, two chars an int.)
@@ -517,7 +600,9 @@ pub fn addType(n: usize) -> void {
     } else if k == ast.COMMA {
         node.*.ty = ast.typeOf(node.*.rhs)
     } else if k == ast.MEMBER {
-        node.*.ty = types.member(node.*.member).*.ty
+        // (A member of a volatile object is volatile, C11 6.5.2.3p3.)
+        const mt = types.member(node.*.member).*.ty
+        node.*.ty = if types.isVolatile(ast.typeOf(node.*.lhs)) { types.volatileOf(mt) } else { mt }
     } else if k == ast.ADDR {
         const lt = ast.typeOf(node.*.lhs)
         if types.kind(lt) == types.ARRAY {

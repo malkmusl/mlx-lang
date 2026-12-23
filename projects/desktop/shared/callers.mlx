@@ -1,0 +1,159 @@
+// Who called: a service of the desktop that gives a caller what is not
+// an ordinary program's to have (every program's notifications) asks
+// here whether the caller is one of the system's own programs that has
+// it. The decision is the bus's, in one place for every service
+// (MLXIPC's permissions: org.mlx.IPC.Check(s caller, s permission) -> b,
+// projects/desktop/ipc/policy.mlx, "The system's own"); the bus knows
+// each connection's process from the kernel (on brixOS with the mark of
+// a system program, std.appid), never from what the caller says.
+//
+// The question goes over a connection of its own, so the service's own
+// connection loses no message while the answer is waited for (the bus
+// answers such a Check itself, at once). A caller's answer is kept: a
+// connection's name is never given out again while the bus runs, and who
+// its process is was decided when it connected.
+//
+// On another bus (dbus-daemon in somebody else's session: no org.mlx.IPC)
+// the service asks the bus for the caller's process and judges it itself
+// with the same rule (std.appid.systemProgram: on Linux a program of the
+// user's whose file is beside the service's own), for the programs
+// `programs` names (each followed by a space).
+//
+//     var callers: callers_module.Callers = undefined
+//     callers_module.init(&callers, allocator, environment, "notifications.manage", "horizon ")
+//     if !callers_module.may(&callers, request.*.sender) { ... AccessDenied ... }
+const std = @import("std")
+const dbus = @import("std.dbus")
+const appid = @import("std.appid")
+
+const BUS: []const u8 = "org.freedesktop.DBus"
+const BUS_PATH: []const u8 = "/org/freedesktop/DBus"
+// The bus answers itself; a bus that does not within this is taken for
+// a no (milliseconds).
+const PATIENCE: isize = 3000
+const KEPT: usize = 16
+const NAME: usize = 64
+
+const Known = struct {
+    name: [NAME]u8
+    length: usize
+    allowed: bool
+}
+
+pub const Callers = struct {
+    allocator: std.allocator.Allocator
+    environment: [*][*]const u8
+    permission: []const u8
+    programs: []const u8
+    client: dbus.Client
+    // The asking connection: not tried yet, open, or not to be had.
+    tried: bool
+    open: bool
+    known: [KEPT]Known
+    count: usize
+    next: usize
+}
+
+pub fn init(callers: *Callers, allocator: std.allocator.Allocator, environment: [*][*]const u8, permission: []const u8, programs: []const u8) -> void {
+    callers.*.allocator = allocator
+    callers.*.environment = environment
+    callers.*.permission = permission
+    callers.*.programs = programs
+    callers.*.tried = false
+    callers.*.open = false
+    callers.*.count = 0
+    callers.*.next = 0
+}
+
+fn clientOf(callers: *Callers) -> *dbus.Client {
+    unsafe { return @ptrCast(*dbus.Client, &callers.*.client) }
+}
+
+fn among(list: []const u8, name: []const u8) -> bool {
+    var start: usize = 0
+    while start < list.length {
+        var end = start
+        while end < list.length && list[end] != 32 { end += 1 }
+        if std.text.same(list[start..end], name) { return true }
+        start = end + 1
+    }
+    return false
+}
+
+// A question to the bus about `caller` with one answer of four bytes (a
+// boolean or a u32): 1 answered (into `value`), 0 an error that says the
+// bus has no such thing, -1 anything else (no answer, a refusal).
+fn ask(callers: *Callers, path: []const u8, interface: []const u8, member: []const u8, caller: []const u8, second: []const u8, value: *u32) -> isize {
+    const client = clientOf(callers)
+    var body: [256]u8 = undefined
+    const bytes: [*]u8 = &body
+    var writing: dbus.Writer = undefined
+    dbus.begin(&writing, bytes, 256, false)
+    dbus.putString(&writing, caller)
+    if second.length > 0 { dbus.putString(&writing, second) }
+    if writing.failed { return -1 }
+    const serial = dbus.call(client, BUS, path, interface, member, if second.length > 0 { "ss" } else { "s" }, bytes, writing.length)
+    var reply: dbus.Header = undefined
+    if serial == 0 || !dbus.waitReply(client, serial, &reply, PATIENCE) {
+        // The connection is of no use any more: the next question makes
+        // a new one.
+        dbus.disconnect(client, callers.*.allocator)
+        callers.*.open = false
+        callers.*.tried = false
+        return -1
+    }
+    if reply.kind == dbus.ERROR {
+        const name = reply.errorName
+        const absent = std.text.same(name, "org.freedesktop.DBus.Error.UnknownMethod") || std.text.same(name, "org.freedesktop.DBus.Error.UnknownInterface") || std.text.same(name, "org.freedesktop.DBus.Error.UnknownObject")
+        return if absent { 0 } else { -1 }
+    }
+    if reply.kind != dbus.METHOD_RETURN || !std.text.same(reply.sender, BUS) || reply.signature.length != 1 { return -1 }
+    var reading = dbus.reader(dbus.bodyOf(client, &reply), reply.bodyLength, reply.big)
+    value.* = dbus.readU32(&reading)
+    return if reading.failed { -1 } else { 1 }
+}
+
+// On a bus that is not MLXIPC: the caller's process, judged here.
+fn judged(callers: *Callers, caller: []const u8) -> bool {
+    if appid.NATIVE { return false }
+    var pid: u32 = 0
+    var user: u32 = 0
+    if ask(callers, BUS_PATH, BUS, "GetConnectionUnixProcessID", caller, "", &pid) != 1 || pid == 0 { return false }
+    if ask(callers, BUS_PATH, BUS, "GetConnectionUnixUser", caller, "", &user) != 1 { return false }
+    var directory: [256]u8 = undefined
+    const directory_bytes: [*]u8 = &directory
+    const directory_length = appid.ownDirectory(directory_bytes, 255)
+    var name: [64]u8 = undefined
+    const name_bytes: [*]u8 = &name
+    const length = appid.systemProgram(pid, user, -1, @intCast(u32, std.process.userId() & 0xFFFFFFFF), directory_bytes[0..directory_length], name_bytes, 64)
+    return length > 0 && among(callers.*.programs, name_bytes[0..length])
+}
+
+// Whether the connection `caller` (a call's sender, as the bus wrote
+// it) may: no when it cannot be learned.
+pub fn may(callers: *Callers, caller: []const u8) -> bool {
+    if caller.length == 0 || caller.length > NAME { return false }
+    var index: usize = 0
+    while index < callers.*.count {
+        const kept: [*]const u8 = &callers.*.known[index].name
+        if std.text.same(kept[0..callers.*.known[index].length], caller) { return callers.*.known[index].allowed }
+        index += 1
+    }
+    if !callers.*.tried {
+        callers.*.tried = true
+        callers.*.open = dbus.connectSession(clientOf(callers), callers.*.allocator, callers.*.environment)
+    }
+    if !callers.*.open { return false }
+    var answer: u32 = 0
+    const asked = ask(callers, "/org/mlx/IPC", "org.mlx.IPC", "Check", caller, callers.*.permission, &answer)
+    // (No answer is not kept: the next call asks again.)
+    if asked < 0 { return false }
+    const allowed = if asked == 1 { answer == 1 } else { judged(callers, caller) }
+    const slot = callers.*.next % KEPT
+    callers.*.next += 1
+    if callers.*.count < KEPT { callers.*.count += 1 }
+    const into: [*]u8 = &callers.*.known[slot].name
+    callers.*.known[slot].length = std.text.append(into, 0, NAME, caller)
+    callers.*.known[slot].allowed = allowed
+    return allowed
+}

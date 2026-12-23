@@ -20,7 +20,46 @@ const template = @import("./template.mlx")
 const cpp = @import("./cpp.mlx")
 
 // A block, after its `{`.
-pub fn compoundStatement() -> usize {
+pub fn compoundStatement() -> usize { return readBlock(false) }
+
+// The statement of a statement expression's block being read, its first
+// token (0: none), when the block's value may be its (expressionStatement);
+// the cleanup stack's height where the block starts; the temporary its last
+// expression's value was kept in (0: none, or no need to).
+var valueStatement: usize = 0
+var valueHeight: usize = 0
+var valueKept: usize = 0
+
+// GNU C++'s `({ ... })`, after its `{`: a prvalue, its last expression's
+// value taken before the temporaries of that expression and the objects of
+// the block are destroyed. The temporaries of the expression around it are
+// none of its statements'.
+pub fn statementExpression(token: usize) -> usize {
+    const outer = state.takeTemporaries()
+    const outerHeight = valueHeight
+    valueHeight = state.cleanupCount()
+    valueKept = 0
+    const n = ast.make(ast.STMT_EXPR, token)
+    ast.node(n).*.body = ast.node(readBlock(true)).*.body
+    const kept = valueKept
+    valueStatement = 0
+    valueKept = 0
+    valueHeight = outerHeight
+    state.setTemporaries(outer)
+    if kept == 0 { return n }
+    if cpp.isClassType(ast.obj(kept).*.ty) {
+        ast.node(n).*.ty = types.voidOf()
+        return cpp.resultMade(kept, n, token)
+    }
+    const value = ast.unary(ast.EXPR_STMT, ast.variableNode(kept, token), token)
+    typing.addType(value)
+    var last = ast.node(n).*.body
+    while ast.node(last).*.next != 0 { last = ast.node(last).*.next }
+    ast.node(last).*.next = value
+    return n
+}
+
+fn readBlock(valued: bool) -> usize {
     const n = ast.make(ast.BLOCK, cursor.peek())
     var head: usize = 0
     var tail: usize = 0
@@ -37,6 +76,7 @@ pub fn compoundStatement() -> usize {
         } else if cursor.is(names.K_USING) {
             decl.usingDeclaration()
         } else {
+            if valued { valueStatement = cursor.peek() }
             item = statement()
         }
         if item != 0 {
@@ -211,6 +251,23 @@ fn skipBalanced() -> void {
 fn expressionStatement() -> usize {
     const token = cursor.peek()
     if cursor.consume(names.P_SEMI) { return ast.make(ast.BLOCK, token) }
+    if valueStatement == token {
+        // One of a statement expression's block: its value when it is the
+        // last.
+        valueStatement = 0
+        const height = valueHeight
+        var e = expr.expression()
+        cursor.expect(names.P_SEMI)
+        if cursor.is(names.P_RBRACE) {
+            e = cpp.decayed(e)
+            if cpp.isClassType(ast.typeOf(e)) || types.kind(ast.typeOf(e)) != types.VOID && (state.hasTemporaries() || state.cleanupCount() != height) {
+                const kept = cpp.prvalueTemporary(types.unqualified(ast.typeOf(e)), token)
+                e = cpp.makeResult(kept, e, token)
+                valueKept = kept
+            }
+        }
+        return ast.unary(ast.EXPR_STMT, cpp.flushTemporaries(e, false, token), token)
+    }
     const n = ast.unary(ast.EXPR_STMT, fullExpression(false), token)
     cursor.expect(names.P_SEMI)
     return n
@@ -227,11 +284,13 @@ fn fullExpression(keepValue: bool) -> usize {
     return cpp.flushTemporaries(n, keepValue, token)
 }
 
-fn jump(label: u32, token: usize, what: []const u8) -> usize {
+// A break or a continue, to `label`, leaving the objects of the cleanup
+// stack above `height`.
+fn jump(label: u32, height: usize, token: usize, what: []const u8) -> usize {
     if label == 0 { tokens.errorAt(token, what) }
     const n = ast.make(ast.JUMP, token)
     ast.node(n).*.label = label
-    if standard.cpp { return cpp.jumpStatement(n) }
+    if standard.cpp { return cpp.jumpStatement(n, height) }
     return n
 }
 
@@ -585,7 +644,8 @@ fn constexprWithDeclaration(token: usize) -> usize {
 fn whileDeclaration(n: usize, token: usize) -> usize {
     const outerBreak = state.breakTarget()
     const outerContinue = state.continueTarget()
-    const outerCleanups = state.loopCleanups()
+    const outerBreakCleanups = state.breakCleanups()
+    const outerContinueCleanups = state.continueCleanups()
     ast.node(n).*.breakLabel = state.newLabel()
     ast.node(n).*.continueLabel = state.newLabel()
     state.setBreakTarget(ast.node(n).*.breakLabel)
@@ -602,7 +662,7 @@ fn whileDeclaration(n: usize, token: usize) -> usize {
     const variable = expr.variableValue(scope.at(binding).*.obj, nameToken)
     const check = ast.make(ast.IF, token)
     ast.node(check).*.cond = ast.unary(ast.NOT, cpp.toCondition(variable), token)
-    ast.node(check).*.then = jump(state.breakTarget(), token, "stray break")
+    ast.node(check).*.then = jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
     const body = statement()
     const block = ast.make(ast.BLOCK, token)
     ast.node(block).*.body = init
@@ -616,7 +676,8 @@ fn whileDeclaration(n: usize, token: usize) -> usize {
     ast.node(n).*.then = block
     state.setBreakTarget(outerBreak)
     state.setContinueTarget(outerContinue)
-    state.setLoopCleanups(outerCleanups)
+    state.setBreakCleanups(outerBreakCleanups)
+    state.setContinueCleanups(outerContinueCleanups)
     return n
 }
 
@@ -715,15 +776,17 @@ fn switchOn(token: usize, given: usize) -> usize {
         cursor.expect(names.P_RPAREN)
         const outerSwitch = state.switchNode()
         const outerBreak = state.breakTarget()
-        const outerCleanups = state.loopCleanups()
+        const outerBreakCleanups = state.breakCleanups()
         state.setSwitchNode(n)
         ast.node(n).*.breakLabel = state.newLabel()
         state.setBreakTarget(ast.node(n).*.breakLabel)
-        state.setLoopCleanups(state.cleanupCount())
+        // (A continue in the switch goes on to the loop around it: it
+        // leaves the loop body's objects too.)
+        state.setBreakCleanups(state.cleanupCount())
         ast.node(n).*.then = statement()
         state.setSwitchNode(outerSwitch)
         state.setBreakTarget(outerBreak)
-        state.setLoopCleanups(outerCleanups)
+        state.setBreakCleanups(outerBreakCleanups)
         return n
 }
 
@@ -768,7 +831,8 @@ fn statementRest(token: usize) -> usize {
         const height = state.cleanupCount()
         const outerBreak = state.breakTarget()
         const outerContinue = state.continueTarget()
-        const outerCleanups = state.loopCleanups()
+        const outerBreakCleanups = state.breakCleanups()
+        const outerContinueCleanups = state.continueCleanups()
         ast.node(n).*.breakLabel = state.newLabel()
         ast.node(n).*.continueLabel = state.newLabel()
         state.setBreakTarget(ast.node(n).*.breakLabel)
@@ -790,7 +854,8 @@ fn statementRest(token: usize) -> usize {
             const loop = cpp.rangeFor(n, token)
             state.setBreakTarget(outerBreak)
             state.setContinueTarget(outerContinue)
-            state.setLoopCleanups(outerCleanups)
+            state.setBreakCleanups(outerBreakCleanups)
+            state.setContinueCleanups(outerContinueCleanups)
             var result = loop
             const ending = cpp.leaveScope(height, cursor.peek())
             if ending != 0 || rangeInit != 0 {
@@ -834,7 +899,7 @@ fn statementRest(token: usize) -> usize {
             const variable = expr.variableValue(scope.at(binding).*.obj, nameToken)
             const check = ast.make(ast.IF, token)
             ast.node(check).*.cond = ast.unary(ast.NOT, cpp.toCondition(variable), token)
-            ast.node(check).*.then = jump(state.breakTarget(), token, "stray break")
+            ast.node(check).*.then = jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
             const body = statement()
             const block = ast.make(ast.BLOCK, token)
             ast.node(block).*.body = declared
@@ -855,7 +920,8 @@ fn statementRest(token: usize) -> usize {
         }
         state.setBreakTarget(outerBreak)
         state.setContinueTarget(outerContinue)
-        state.setLoopCleanups(outerCleanups)
+        state.setBreakCleanups(outerBreakCleanups)
+        state.setContinueCleanups(outerContinueCleanups)
         var result = n
         if standard.cpp {
             // The objects declared in the for's head are destroyed after
@@ -878,7 +944,8 @@ fn statementRest(token: usize) -> usize {
         cursor.expect(names.P_RPAREN)
         const outerBreak = state.breakTarget()
         const outerContinue = state.continueTarget()
-        const outerCleanups = state.loopCleanups()
+        const outerBreakCleanups = state.breakCleanups()
+        const outerContinueCleanups = state.continueCleanups()
         ast.node(n).*.breakLabel = state.newLabel()
         ast.node(n).*.continueLabel = state.newLabel()
         state.setBreakTarget(ast.node(n).*.breakLabel)
@@ -887,14 +954,16 @@ fn statementRest(token: usize) -> usize {
         ast.node(n).*.then = statement()
         state.setBreakTarget(outerBreak)
         state.setContinueTarget(outerContinue)
-        state.setLoopCleanups(outerCleanups)
+        state.setBreakCleanups(outerBreakCleanups)
+        state.setContinueCleanups(outerContinueCleanups)
         return n
     }
     if cursor.consume(names.K_DO) {
         const n = ast.make(ast.DO, token)
         const outerBreak = state.breakTarget()
         const outerContinue = state.continueTarget()
-        const outerCleanups = state.loopCleanups()
+        const outerBreakCleanups = state.breakCleanups()
+        const outerContinueCleanups = state.continueCleanups()
         ast.node(n).*.breakLabel = state.newLabel()
         ast.node(n).*.continueLabel = state.newLabel()
         state.setBreakTarget(ast.node(n).*.breakLabel)
@@ -903,7 +972,8 @@ fn statementRest(token: usize) -> usize {
         ast.node(n).*.then = statement()
         state.setBreakTarget(outerBreak)
         state.setContinueTarget(outerContinue)
-        state.setLoopCleanups(outerCleanups)
+        state.setBreakCleanups(outerBreakCleanups)
+        state.setContinueCleanups(outerContinueCleanups)
         cursor.expect(names.K_WHILE)
         cursor.expect(names.P_LPAREN)
         ast.node(n).*.cond = fullExpression(true)
@@ -925,16 +995,19 @@ fn statementRest(token: usize) -> usize {
         }
         ast.node(n).*.name = tokens.name(cursor.expectIdent())
         cursor.expect(names.P_SEMI)
-        state.addGoto(n)
-        return n
+        // (C++: in a block, for the objects it leaves: resolveGotos.)
+        const block = if standard.cpp && state.cleanupCount() != 0 { ast.make(ast.BLOCK, token) } else { 0 }
+        if block != 0 { ast.node(block).*.body = n }
+        state.addGoto(n, block)
+        return if block != 0 { block } else { n }
     }
     if cursor.consume(names.K_BREAK) {
         cursor.expect(names.P_SEMI)
-        return jump(state.breakTarget(), token, "stray break")
+        return jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
     }
     if cursor.consume(names.K_CONTINUE) {
         cursor.expect(names.P_SEMI)
-        return jump(state.continueTarget(), token, "stray continue")
+        return jump(state.continueTarget(), state.continueCleanups(), token, "stray continue")
     }
     if cursor.isIdent() && cursor.isToken(cursor.peekNext(), names.P_COLON) {
         const n = ast.make(ast.LABEL, token)
@@ -944,8 +1017,10 @@ fn statementRest(token: usize) -> usize {
         cursor.advance()
         decl.stdAttributes()
         const ignored = decl.attributes()
-        ast.node(n).*.lhs = caseBody()
+        // (Before its statement, which may be a declaration: `again: T t;`,
+        // t not made yet at the label.)
         state.addLabel(n)
+        ast.node(n).*.lhs = caseBody()
         return n
     }
     if cursor.consume(names.P_LBRACE) { return compoundStatement() }
@@ -964,22 +1039,26 @@ fn caseBody() -> usize {
     return statement()
 }
 
-// Points every goto of the function at its label.
+// Points every goto of the function at its label (called where the
+// function's body ends, the function still being read: C++'s gotos get
+// the destruction of the objects they leave).
 pub fn resolveGotos() -> void {
     var g = state.gotos()
     while g != 0 {
         const n = state.cellNode(g)
         var l = state.labels()
-        var found: u32 = 0
-        while l != 0 {
-            if ast.node(state.cellNode(l)).*.name == ast.node(n).*.name {
-                found = ast.node(state.cellNode(l)).*.label
-                break
-            }
-            l = state.cellNext(l)
-        }
-        if found == 0 { ast.errorAt(n, "use of undeclared label") }
-        ast.node(n).*.label = found
+        while l != 0 && ast.node(state.cellNode(l)).*.name != ast.node(n).*.name { l = state.cellNext(l) }
+        if l == 0 { ast.errorAt(n, "use of undeclared label") }
+        ast.node(n).*.label = ast.node(state.cellNode(l)).*.label
+        if state.gotoBlock(g) != 0 { cpp.gotoStatement(state.gotoBlock(g), n, state.gotoCleanups(g), state.labelCleanups(l)) }
         g = state.cellNext(g)
     }
 }
+
+// --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
+pub fn keepState() -> void {
+    base.keepState(@intFromPtr(&valueStatement), @sizeOf(@typeOf(valueStatement)))
+    base.keepState(@intFromPtr(&valueHeight), @sizeOf(@typeOf(valueHeight)))
+    base.keepState(@intFromPtr(&valueKept), @sizeOf(@typeOf(valueKept)))
+}
+// --- end of prefix snapshot state ---

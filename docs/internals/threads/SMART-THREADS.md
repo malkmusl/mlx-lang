@@ -5762,6 +5762,23 @@ failed before:
   kernel answers EDEADLK at once, and `lock` asked again. It is a report
   now; brixOS's kernel looks for no cycle, and both threads sleep.
 
+*Checked by the review.* (Ic), the compiler before the review against the
+one with the cast's change, and that one against the one with the
+`@shared` place of a function, over one tree each: 810 items, 810 the
+same both times (50 refused by both).
+(Is), one compiler, the tree before the review against the one after it:
+796 the same, 14 not: mlx4 for both systems and the ten tests that hold
+its sources (the two compiler changes), and tests 295 and 296, which
+import the typed std.sync (its new texts, no code of theirs). The chain
+from mlx0 and from the previous compiler to the fixed point. The checks of
+the older rules against the compilers before them: `e6007_dropped_at_end`
+compiles there and `e6008_reading_call` misses its places;
+`unicode_tables_threads` answers wrong primaries in 22 of 100 runs on
+std.unicode as it was; `class_cast_runtime` passes there too: it holds
+the shapes a wrong form of that change would break, and that no code is
+made is (Is)'s to say. Not run: everything in QEMU, so nothing of the step
+has run on brixOS; its eleven fixtures build for it.
+
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
 **20. L5: sequential blocks; errors in `!T`** (LANG 5.1-5.3). The

@@ -841,9 +841,13 @@ bool isForcedDark(Engine*, Tab*);
 // rendering update runs on the frame clock: its compositor's
 // MlxLayerTreeHost.) With VOYAGER_TRACE, the shown tab's compositor's
 // counts when they change, twice a second at most ("voyager: compositor
-// paints P frames F [textures T] fps R": the layers painted on the main
-// thread, the frames composed, on the GPU the textures of the compositors'
-// share group, the frames a second on the compositor thread).
+// paints P frames F [textures T] slowest paint A wait B flush C tiles D ms
+// damage WxH N pixels fps R": the layers painted on the main thread, the
+// frames composed, on the GPU the textures of the compositors' share
+// group; then of the frames of the last second the largest times and the
+// largest damage (MlxLayerTreeHost::LastSecond), and the frames a second.
+// When nothing changed between two of them that is no frame rate, and the
+// line ends "idle between, in the last second N": the frames made).
 int engineCycle(Engine* engine)
 {
     RunLoop::cycle();
@@ -880,10 +884,16 @@ int engineCycle(Engine* engine)
             engine->lastTrace = now;
             engine->tracedPaints = paints;
             engine->tracedFrames = frames;
+            auto last = shown->host->lastSecond();
+            char textures[32] = "";
             if (shown->host->composesOnGPU())
-                fprintf(stderr, "voyager: compositor paints %u frames %u textures %u fps %.1f\n", paints, frames, shown->host->textures(), shown->host->framesPerSecond());
+                snprintf(textures, sizeof(textures), " textures %u", shown->host->textures());
+            char pace[64];
+            if (last.rate)
+                snprintf(pace, sizeof(pace), "fps %.1f", *last.rate);
             else
-                fprintf(stderr, "voyager: compositor paints %u frames %u fps %.1f\n", paints, frames, shown->host->framesPerSecond());
+                snprintf(pace, sizeof(pace), "idle between, in the last second %u", last.frames);
+            fprintf(stderr, "voyager: compositor paints %u frames %u%s slowest paint %.1f wait %.1f flush %.1f tiles %.1f ms damage %dx%d %llu pixels %s\n", paints, frames, textures, last.paint.milliseconds(), last.wait.milliseconds(), last.flush.milliseconds(), last.tiles.milliseconds(), last.damage.width(), last.damage.height(), static_cast<unsigned long long>(last.pixels), pace);
         }
     }
     return shown->host->hasNewFrame() ? 1 : 0;

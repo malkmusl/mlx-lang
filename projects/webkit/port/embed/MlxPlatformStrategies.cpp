@@ -313,7 +313,9 @@ void MlxPlatformStrategies::initialize()
     // (Every buffer of the process on the CPU: no GPU is used, so the
     // layers' tiles and images are raster ones, PORT.md "Compositing".)
     ProcessCapabilities::setCanUseAcceleratedBuffers(false);
-    // (Skia's row blends and fills, the port's: SkiaRoutinesMlx.cpp.)
+    // (Skia's glyph masks, row blends, fills and pipeline stages, the
+    // port's, SkiaRoutinesMlx.cpp: set before any page, and so before any
+    // thread that paints one.)
     installMlxSkiaRoutines();
 #if ENABLE(VIDEO)
     // The media engine (MP4, AAC, H.264 over the Mlx side; PORT.md,
