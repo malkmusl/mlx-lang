@@ -1609,7 +1609,7 @@ QEMU only.
 docs/internals/threads/SMART-THREADS.md 4.3, step 19 ("Step 19 as
 built"); spec/04-stdlib/sync.xml is the text. Branch wt-threads-s2,
 2026-12-22, on steps 15 to 18. **Run on the host only**: the check for
-brixOS (`tools/check_brix_sync.sh`, ten fixtures) builds and has never
+brixOS (`tools/check_brix_sync.sh`, eleven fixtures) builds and has never
 run, since runs in QEMU were stopped before its turn; the real machine is the
 first place the native side (memory_wait's owner and hand over,
 memory_requeue, regions over a channel, the main thread's record) runs.
@@ -1633,7 +1633,10 @@ tools/check_brix_waits.sh.)
   `blocking(kernel)` (`tools/count_std_sync.py`).
 - mlx4: a cast between an address's classes makes no instruction; a
   value made by reading stands for itself; a borrow does not leave the
-  scope whose end drops what it was made through (E6007).
+  scope whose end drops what it was made through (E6007); `@bitCast`
+  between bytes in memory and a float, a bool, an enum, an address or an
+  optional gives the value (it gave the bytes' address), and is refused
+  across sizes (E4001).
 - Two races of std found on the way: std.unicode's table of the Han
   characters' places was read before it was filled (wrong collation
   primaries for the threads that came second), std.fontconfig's destroy
