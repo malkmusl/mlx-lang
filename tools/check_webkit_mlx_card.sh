@@ -144,7 +144,7 @@ for page in "${pages[@]}"; do
     result=$(grep -o "[0-9]* pixels differ from.*" "$work/bare.txt" | sed 's/ from .* by more than [0-9]*//' | tail -1)
     frames=$(grep -c "^card frame composed" "$work/card.txt")
     left=$(grep "^card frame left" "$work/card.txt" | sed -n 's/.*does not know /does not know /p' | sort | uniq -c | sort -rn | sed 's/^ *\([0-9]*\) /\1 x /' | paste -sd ';')
-    held=$(grep -o "[0-9]* pixels differ, by [0-9]* at most.*" "$work/card.txt" | grep -v "^0 " | sort -t' ' -k5 -rn | head -1)
+    held=$(grep -o "[0-9]* pixels differ, by [0-9]* at most.*" "$work/card.txt" | grep -v "^0 " | sort -t' ' -k5 -rn | sed -n 1p)
     off=$(grep "card canvas is off" "$work/card.txt" | tail -1)
     [[ $frames -gt 0 ]] && composed=$(( composed + 1 ))
     if [[ $status -eq 0 && -z "$off" ]]; then
