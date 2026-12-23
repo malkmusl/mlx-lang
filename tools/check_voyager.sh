@@ -1058,14 +1058,15 @@ echo "ok   videos and tabs: the next video by a click, a second tab's while the 
 # (the trace's "parked"), and go on from where they stood; seeks during
 # seeks; a source buffer taken away as its segment is read; a duration
 # that grows; no sound track, no video track, no end; the segments as one
-# file. The page looks at its pictures and its clocks itself.
+# file (its last step, whose title "done" replaces at once). The page
+# looks at its pictures and its clocks itself.
 write_runner "$work/voyager-players" mseplayers.html "MLX_TRACE_MEDIA=1"
 printf 'wait 75000\nclose\n' > "$work/players.script"
 run_scenario players "$work/players.script" "$work/voyager-players"
 log=$work/voyager.log
 wrong=$(grep "^voyager: title players:failed" "$log" | to_end head -1)
 [[ -z "$wrong" ]] || { cat "$log" >&2; fail "several players: ${wrong#voyager: title }"; }
-for step in six parked seeks removed grows silent sound endless file done; do
+for step in six parked seeks removed grows silent sound endless done; do
     grep -q "^voyager: title players:$step\$" "$log" || { cat "$log" >&2; fail "several players: the page did not come to its step \"$step\" in 75 s"; }
 done
 parked=$(grep -c "^media: parked at" "$log")
