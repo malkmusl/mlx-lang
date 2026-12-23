@@ -78,51 +78,196 @@ pub fn passHeight(pass: usize, height: usize) -> usize {
 // Filters (png_read_filter_row): ROW and PREVIOUS point at the first byte
 // after the filter byte; PIXEL the bytes of a pixel (at least 1).
 
+const LOW7: u64 = 0x7f7f7f7f7f7f7f7f
+const HIGH: u64 = 0x8080808080808080
+const LANES: u64 = 0x00ff00ff00ff00ff
+const ONES: u64 = 0x0001000100010001
+const TOPS: u64 = 0x8000800080008000
+
+inline fn load32(address: usize) -> u64 { return @intCast(u64, zs.get32(address)) }
+inline fn load64(address: usize) -> u64 { return zs.get64(address) }
+
+// Eight sums of bytes, each modulo 256.
+inline fn added(a: u64, b: u64) -> u64 { return ((a & LOW7) + (b & LOW7)) ^ ((a ^ b) & HIGH) }
+
+// The means of the bytes of A and B, rounded down.
+inline fn halved(a: u64, b: u64) -> u64 { return (a & b) + (((a ^ b) >> 1) & LOW7) }
+
+// Four bytes, each in a 16-bit lane, and back.
+inline fn halfSpread(value: u64) -> u64 { return (value | (value << 16)) & 0x0000ffff0000ffff }
+inline fn spreadHalves(value: u64) -> u64 { return (value | (value << 8)) & LANES }
+inline fn joinedPairs(value: u64) -> u64 { return (value | (value >> 8)) & 0x0000ffff0000ffff }
+inline fn joinedHalves(value: u64) -> u64 { return (value | (value >> 16)) & 0xffffffff }
+
+// 255 in the lanes whose top bit is set.
+inline fn laneMask(value: u64) -> u64 { return ((value & TOPS) >> 7) - ((value & TOPS) >> 15) }
+
+// The bytes of a pixel before it (LEFT), above it (UP) and above that
+// (CORNER): which one Paeth's predictor takes, the nearest to
+// left + up - corner. With LOW and HIGH the smaller and the larger of
+// left and up, that is HIGH when 3 corner - left - up is LOW at most, LOW
+// when it is HIGH at least, and the corner between.
 fn paeth(left: usize, up: usize, corner: usize) -> usize {
-    const p = @intCast(i64, left) + @intCast(i64, up) - @intCast(i64, corner)
-    var pa = p - @intCast(i64, left)
-    var pb = p - @intCast(i64, up)
-    var pc = p - @intCast(i64, corner)
-    if pa < 0 { pa = -pa }
-    if pb < 0 { pb = -pb }
-    if pc < 0 { pc = -pc }
-    if pa <= pb && pa <= pc { return left }
-    if pb <= pc { return up }
+    const middle = 3 * @intCast(i64, corner) - @intCast(i64, left) - @intCast(i64, up)
+    var low = left
+    var high = up
+    if left > up {
+        low = up
+        high = left
+    }
+    if middle <= @intCast(i64, low) { return high }
+    if middle >= @intCast(i64, high) { return low }
     return corner
+}
+
+fn undoSub(row: usize, count: usize, pixel: usize) -> void {
+    var index: usize = 0
+    // The pixel before, in all places of a word.
+    var left: u64 = 0
+    if pixel == 4 {
+        while index + 8 <= count {
+            const word = load64(row + index)
+            const result = added(added(word, word << 32), left)
+            unsafe { @ptrFromInt(*u64, row + index).* = result }
+            left = (result >> 32) | (result & 0xffffffff00000000)
+            index += 8
+        }
+    } else if pixel == 3 {
+        while index + 8 <= count {
+            const word = load64(row + index) & 0xffffffffffff
+            const result = added(added(word, (word << 24) & 0xffffff000000), left)
+            unsafe {
+                @ptrFromInt(*u32, row + index).* = @intCast(u32, result & 0xffffffff)
+                @ptrFromInt(*u16, row + index + 4).* = @intCast(u16, (result >> 32) & 0xffff)
+            }
+            left = (result >> 24) & 0xffffff
+            left |= left << 24
+            index += 6
+        }
+    } else if pixel == 1 || pixel == 2 || pixel == 8 {
+        while index + 8 <= count {
+            var word = load64(row + index)
+            if pixel == 1 { word = added(word, word << 8) }
+            if pixel < 3 {
+                word = added(word, word << 16)
+                word = added(word, word << 32)
+            }
+            const result = added(word, left)
+            unsafe { @ptrFromInt(*u64, row + index).* = result }
+            left = result
+            if pixel == 1 { left = (result >> 56) *% 0x0101010101010101 }
+            if pixel == 2 { left = (result >> 48) *% ONES }
+            index += 8
+        }
+    }
+    if index == 0 { index = pixel }
+    while index < count {
+        const sum = get8(row + index) + get8(row + index - pixel)
+        unsafe { @ptrFromInt(*u8, row + index).* = @intCast(u8, sum & 255) }
+        index += 1
+    }
+}
+
+fn undoUp(row: usize, previous: usize, count: usize) -> void {
+    var index: usize = 0
+    while index + 16 <= count {
+        const first = added(load64(row + index), load64(previous + index))
+        const second = added(load64(row + index + 8), load64(previous + index + 8))
+        unsafe {
+            @ptrFromInt(*u64, row + index).* = first
+            @ptrFromInt(*u64, row + index + 8).* = second
+        }
+        index += 16
+    }
+    while index < count {
+        const sum = get8(row + index) + get8(previous + index)
+        unsafe { @ptrFromInt(*u8, row + index).* = @intCast(u8, sum & 255) }
+        index += 1
+    }
+}
+
+fn undoAverage(row: usize, previous: usize, count: usize, pixel: usize) -> void {
+    var index: usize = 0
+    var left: u64 = 0
+    if pixel == 4 {
+        while index + 4 <= count {
+            left = added(load32(row + index), halved(left, load32(previous + index)))
+            unsafe { @ptrFromInt(*u32, row + index).* = @intCast(u32, left) }
+            index += 4
+        }
+    } else if pixel == 3 {
+        while index + 4 <= count {
+            left = added(load32(row + index), halved(left, load32(previous + index))) & 0xffffff
+            unsafe {
+                @ptrFromInt(*u16, row + index).* = @intCast(u16, left & 0xffff)
+                @ptrFromInt(*u8, row + index + 2).* = @intCast(u8, left >> 16)
+            }
+            index += 3
+        }
+    }
+    while index < count {
+        const before = if index >= pixel { get8(row + index - pixel) } else { 0 }
+        const sum = get8(row + index) + ((before + get8(previous + index)) >> 1)
+        unsafe { @ptrFromInt(*u8, row + index).* = @intCast(u8, sum & 255) }
+        index += 1
+    }
+}
+
+// Paeth for pixels of three and four bytes, all of a pixel's at once in
+// the lanes of a word.
+fn undoPaeth(row: usize, previous: usize, count: usize, pixel: usize) -> void {
+    var index: usize = 0
+    if pixel == 3 || pixel == 4 {
+        var left: u64 = 0
+        var corner: u64 = 0
+        while index + 4 <= count {
+            const up = spreadHalves(halfSpread(load32(previous + index)))
+            const there = spreadHalves(halfSpread(load32(row + index)))
+            // 3 corner - left - up, above a bias.
+            const middle = (corner * 3 | TOPS) - up + ONES * 1024 - left
+            const smaller = laneMask((up | TOPS) - left)
+            const low = (left & smaller) | (up & (smaller ^ LANES))
+            const high = left + up - low
+            const takeLow = laneMask(middle - high - ONES * 1024)
+            const notHigh = laneMask(middle - low - ONES * 1025)
+            const either = (low & takeLow) | (corner & (takeLow ^ LANES))
+            left = (there + ((either & notHigh) | (high & (notHigh ^ LANES)))) & LANES
+            corner = up
+            const pixels = joinedHalves(joinedPairs(left))
+            if pixel == 4 {
+                unsafe { @ptrFromInt(*u32, row + index).* = @intCast(u32, pixels) }
+            } else {
+                unsafe {
+                    @ptrFromInt(*u16, row + index).* = @intCast(u16, pixels & 0xffff)
+                    @ptrFromInt(*u8, row + index + 2).* = @intCast(u8, (pixels >> 16) & 0xff)
+                }
+            }
+            index += pixel
+        }
+    }
+    while index < count {
+        var left: usize = 0
+        var corner: usize = 0
+        if index >= pixel {
+            left = get8(row + index - pixel)
+            corner = get8(previous + index - pixel)
+        }
+        const sum = get8(row + index) + paeth(left, get8(previous + index), corner)
+        unsafe { @ptrFromInt(*u8, row + index).* = @intCast(u8, sum & 255) }
+        index += 1
+    }
 }
 
 // Undoes FILTER (1 sub, 2 up, 3 average, 4 Paeth) over COUNT bytes.
 pub fn unfilter(filter: usize, row: usize, previous: usize, count: usize, pixel: usize) -> void {
-    var index: usize = 0
     if filter == 1 {
-        index = pixel
-        while index < count {
-            put8(row + index, get8(row + index) + get8(row + index - pixel))
-            index += 1
-        }
+        undoSub(row, count, pixel)
     } else if filter == 2 {
-        while index < count {
-            put8(row + index, get8(row + index) + get8(previous + index))
-            index += 1
-        }
+        undoUp(row, previous, count)
     } else if filter == 3 {
-        while index < count {
-            var left: usize = 0
-            if index >= pixel { left = get8(row + index - pixel) }
-            put8(row + index, get8(row + index) + ((left + get8(previous + index)) >> 1))
-            index += 1
-        }
+        undoAverage(row, previous, count, pixel)
     } else if filter == 4 {
-        while index < count {
-            var left: usize = 0
-            var corner: usize = 0
-            if index >= pixel {
-                left = get8(row + index - pixel)
-                corner = get8(previous + index - pixel)
-            }
-            put8(row + index, get8(row + index) + paeth(left, get8(previous + index), corner))
-            index += 1
-        }
+        undoPaeth(row, previous, count, pixel)
     }
 }
 
