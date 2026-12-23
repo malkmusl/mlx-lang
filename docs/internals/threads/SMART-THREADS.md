@@ -5696,6 +5696,11 @@ failed before:
   was let go, so taking it again ended a correct program. The record
   names the 16 highest levels now, not the first 16, in 48 bytes
   (`tests/threads/sync_held.mlx`).
+- **A `@shared` place of a function type took no function**, so
+  `Mutex(fn() -> u8, level)` did not compile (`sync_mutex.mlx`).
+- **A cycle of two PiMutexes on Linux** was a loop of system calls: the
+  kernel answers EDEADLK at once, and `lock` asked again. It is a report
+  now; brixOS's kernel looks for no cycle, and both threads sleep.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
