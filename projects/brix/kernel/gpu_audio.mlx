@@ -12,9 +12,11 @@
 // apply_single_controller_ctx_to_hw, dce110_enable_audio_stream; link/
 // hwss/link_hwss_dio.c: setup_dio_audio_output, enable_dio_audio_packet):
 //
-//   on:  dce_aud_wall_dto_setup        the audio clock (a DTO) from the
+//   the card's audio clock (`planDto`):
+//        dce_aud_wall_dto_setup        the audio clock (a DTO) from the
 //                                      pixel clock, or from the
 //                                      DisplayPort reference clock
+//   on (`planEnable`):
 //        HDMI: dce110_se_hdmi_audio_setup  the info frames' block's audio
 //                                      clock, the audio packets a line
 //                                      holds, N and CTS of the audio clock
@@ -33,7 +35,8 @@
 //        DisplayPort: dce110_se_dp_audio_enable  the audio clock, the
 //                                      time stamps, the secondary packets
 //        dce110_se_audio_mute_control(false)  the samples sent: last
-//   off: dce110_se_audio_mute_control(true)
+//   off (`planDisable`):
+//        dce110_se_audio_mute_control(true)
 //        DisplayPort: dce110_se_disable_dp_audio
 //        dce_aud_az_disable
 //        HDMI: gpu_mode.mlx's `packetsOff` (the audio info frame)
@@ -48,6 +51,14 @@
 //   the endpoint's descriptors before the timing, the enabling after the
 //   stream is unblanked). Here they are one run of steps for an output
 //   whose picture already runs, in the same order.
+// - The audio clock is the card's, not an output's, and `planDto` is
+//   Linux's way with it (dce110_setup_audio_dto, dce110_hw_sequencer.c:
+//   2143-2228): whoever turns sound on and off plans it once whenever the
+//   outputs with sound change, for the first HDMI output with sound, else
+//   for the first DisplayPort one, and writes nothing for it when the
+//   last one goes. Linux does that inside every mode set; here it is
+//   done when an output's sound comes or goes, which is when the answer
+//   can change.
 // - A field Linux writes with REG_UPDATE (read, set, write) is a `live`
 //   step, which gpu_set.mlx carries out the same way at that moment; so
 //   is a field of an endpoint's register (Linux reads the data word after
@@ -65,10 +76,20 @@
 //   dce_adjust_dp_ref_freq_for_ss: the spread's percentage is in the
 //   ROM's tables, which no plan reads yet.
 // - Linux gives no endpoint to a monitor without audio descriptors; this
-//   also refuses a format the monitor's descriptors do not list, an
-//   endpoint the card has not, and a blanking with no room for a packet
-//   (where Linux's unsigned arithmetic wraps), and holds the packets a
-//   line to the five bits their field has.
+//   also refuses an endpoint the card has not, and a blanking with no
+//   room for a packet (where Linux's unsigned arithmetic wraps), and
+//   holds the packets a line to the five bits their field has. What the
+//   kernel plays (48000 Hz, two channels, 16 bits) is no reason to
+//   refuse: a monitor that takes sound takes that, whatever its
+//   descriptors list, and Linux gives every such monitor its endpoint.
+// - The endpoints are six (`ENDPOINTS`), the RX 580's, where Linux reads
+//   their number from the card's kind and its straps (dce112_resource.c's
+//   num_audio, dc_resource.c's update_num_audio): a Polaris 11 or 12
+//   has five, and this would plan for a sixth it has not.
+// - The picture's and the sound's delay (the endpoint's lip sync words)
+//   are written 0. Linux writes the monitor's latency there when its
+//   EDID gives one (dce_audio.c:698-712: video_latency and audio_latency
+//   of the HDMI block); edid.mlx does not read it.
 // - The audio info frame's bytes (AFMT_AUDIO_INFO0 and 1) are not written:
 //   Linux 6.6 writes neither, and no number of theirs has a line of Linux
 //   behind it.
@@ -88,12 +109,41 @@
 // endpoint's data word answers for whatever its index holds. Whoever
 // carries the plan out writes every step and says a difference in the
 // log; the masks are kept whole for that.
-const scanout = @import("./gpu_display.mlx")
 const mode = @import("./gpu_mode.mlx")
 const edid = @import("./edid.mlx")
-const sound = @import("./sound.mlx")
 
 pub const Wire = enum(u8) { hdmi, displayport }
+
+// Why `planEnable` plans no sound for an output.
+pub const Refusal = enum(u8) {
+    // It did plan it.
+    none,
+    // The monitor's EDID names no audio descriptor, or no speaker.
+    no_sound,
+    // HDMI: the card's straps do not allow HDMI audio.
+    straps,
+    // The card has no endpoint of that number.
+    no_endpoint,
+    // The pixel clock is not known (0).
+    no_clock,
+    // HDMI: the timing's blanking has no room for an audio packet.
+    no_room,
+    // The steps do not fit into the plan's room.
+    too_long
+}
+
+// A refusal's words for the log (after "gpu: no sound on OUTPUT: ").
+pub fn refusalText(why: Refusal) -> []const u8 {
+    return match why {
+        Refusal.none => "",
+        Refusal.no_sound => "the monitor takes no sound",
+        Refusal.straps => "the card's straps do not allow HDMI sound",
+        Refusal.no_endpoint => "the card has no such audio endpoint",
+        Refusal.no_clock => "the pixel clock is not known",
+        Refusal.no_room => "the blanking has no room for an audio packet",
+        Refusal.too_long => "its writes are more than a plan holds",
+    }
+}
 
 // N and CTS of an HDMI audio clock packet.
 pub const Acr = struct { n: u32, cts: u32 }
@@ -273,8 +323,6 @@ const TABLE_LINES: usize = 576
 // The rates' bits in a descriptor's second byte (dc/dc_types.h: union
 // audio_sample_rates): 32, 44.1, 48, 88.2, 96, 176.4, 192 kHz from bit 0.
 const RATES = [_]usize{ 32000, 44100, 48000, 88200, 96000, 176400, 192000 }
-// Linear PCM's sample sizes in a descriptor's third byte, from bit 0.
-const SIZES = [_]usize{ 16, 20, 24 }
 
 // N and CTS by the pixel clock (dce_stream_encoder.c:1061-1078, audio_
 // clock_info_table, eight bits a colour): the clock in 10 kHz, then N and
@@ -348,6 +396,17 @@ pub fn acr(pixelClockKhz: u32, rate: u32) -> Acr {
 // free_audio, called with the stream encoder's id).
 pub fn endpointOf(o: *const mode.Output) -> u8 { return @intCast(u8, o.*.frontEnd & 0xFF) }
 
+// The bits of the rates above `rate` samples a second.
+fn above(rate: usize) -> usize {
+    var bits: usize = 0
+    var k: usize = 0
+    while k < RATES.length {
+        if RATES[k] > rate { bits = bits | (@intCast(usize, 1) << @intCast(u6, k)) }
+        k += 1
+    }
+    return bits
+}
+
 // The rates of `rates` (a descriptor's second byte) that `channels`
 // channels have room for in the blanking of an HDMI timing (check_audio_
 // bandwidth_hdmi, dce_audio.c:124-241; eight bits a colour, no pixel
@@ -380,10 +439,10 @@ fn ratesWithRoom(t: *const edid.Timing, clock: usize, channels: usize, rates: us
         to176 = true
     }
     var left = rates
-    if to176 { left = left & ~@intCast(usize, 0x40) }
-    if to96 { left = left & ~@intCast(usize, 0x60) }
-    if to88 { left = left & ~@intCast(usize, 0x70) }
-    if to48 { left = left & ~@intCast(usize, 0x78) }
+    if to176 { left = left & ~above(176400) }
+    if to96 { left = left & ~above(96000) }
+    if to88 { left = left & ~above(88200) }
+    if to48 { left = left & ~above(48000) }
     return left
 }
 
@@ -416,37 +475,6 @@ fn descriptorOf(info: *const edid.AudioInfo, code: usize) -> usize {
         k += 1
     }
     return found
-}
-
-// Whether a linear PCM descriptor of the monitor's lists the format: its
-// channels, its rate (of those the timing has room for, on HDMI) and its
-// sample size.
-fn lists(info: *const edid.AudioInfo, wire: Wire, t: *const edid.Timing, clock: usize, format: sound.Format) -> bool {
-    var rateBit: usize = 0
-    var k: usize = 0
-    while k < RATES.length {
-        if @intCast(usize, format.rate) == RATES[k] { rateBit = @intCast(usize, 1) << @intCast(u6, k) }
-        k += 1
-    }
-    var sizeBit: usize = 0
-    k = 0
-    while k < SIZES.length {
-        if @intCast(usize, format.bits) == SIZES[k] { sizeBit = @intCast(usize, 1) << @intCast(u6, k) }
-        k += 1
-    }
-    const channels = @intCast(usize, format.channels)
-    if rateBit == 0 || sizeBit == 0 || channels == 0 { return false }
-    const count = sadsOf(info)
-    k = 0
-    while k < count {
-        if formatOf(info, k) == AUDIO_FORMAT_CODE_LINEARPCM && channels <= channelsOf(info, k) && thirdOf(info, k) & sizeBit != 0 {
-            var rates = ratesOf(info, k)
-            if wire == Wire.hdmi { rates = ratesWithRoom(t, clock, channelsOf(info, k), rates) }
-            if rates & rateBit != 0 { return true }
-        }
-        k += 1
-    }
-    return false
 }
 
 // The channels the front end sends, from the monitor's speakers (speakers_
@@ -500,11 +528,29 @@ fn all(b: *mode.Builder, endpoint: usize, number: usize, mask: usize, value: usi
     one.*.transient = true
 }
 
-// dce_aud_wall_dto_setup (dce_audio.c:784-873). "Source select and DTO
-// select must be programmed before module and phase" (its comment). HDMI:
-// DTO0 from the controller's pixel clock, the module the clock in 100 Hz.
-// DisplayPort: DTO1 from the DisplayPort reference clock, which comes
-// from the clock generator's `generator` kHz.
+// The steps that give the card's audio clock to the output `o`: dce_aud_
+// wall_dto_setup (dce_audio.c:784-873). "Source select and DTO select must
+// be programmed before module and phase" (its comment). HDMI: DTO0 from
+// the controller's pixel clock, the module the clock in 100 Hz.
+// DisplayPort: DTO1 from the DisplayPort reference clock, which is worked
+// out from the clock generator's output as the card's ROM says it
+// (`generatorKhz`, gpu_mode.mlx's `Tmds.generator`; 0: the ROM does not
+// say, and Linux's 3600 MHz is taken) and the reference clock's divider,
+// read from the card as the plan is made; the pixel clock has no part in
+// it. The clock is one for the whole card: see the file's head for when
+// this is planned and for which output. False, and nothing added: HDMI
+// with a pixel clock that is not known (0).
+pub fn planDto(b: *mode.Builder, o: *const mode.Output, wire: Wire, pixelClockKhz: u32, generatorKhz: u32) -> bool {
+    const clock = @intCast(usize, pixelClockKhz)
+    const generator = if generatorKhz != 0 { @intCast(usize, generatorKhz) } else { mode.GENERATOR_DEFAULT }
+    if wire == Wire.hdmi && clock == 0 { return false }
+    const live = b.*.live
+    b.*.live = true
+    wallDto(b, o, wire, clock, generator)
+    b.*.live = live
+    return true
+}
+
 fn wallDto(b: *mode.Builder, o: *const mode.Output, wire: Wire, clock: usize, generator: usize) -> void {
     if wire == Wire.hdmi {
         _ = b.update(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO0_SOURCE_SEL | DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO_SEL, into(DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO0_SOURCE_SEL, o.*.index), "the audio clock from this controller's pixel clock (DTO 0)")
@@ -679,42 +725,47 @@ fn samples(b: *mode.Builder, front: usize, sent: bool) -> void {
 
 // The steps that put sound on the output `o`, whose picture runs with
 // `timing` at `pixelClockKhz`, through the endpoint `endpoint`
-// (`endpointOf(o)`), for a monitor whose EDID says `info`, and for sound
-// of `format` (which changes no write: N and CTS are written for 32, 44.1
-// and 48 kHz alike, and the endpoint is told all the monitor takes).
-// The last two parameters are what Linux's writes need beyond the others.
+// (`endpointOf(o)`), for a monitor whose EDID says `info`. What is played
+// changes no write (N and CTS are written for 32, 44.1 and 48 kHz alike,
+// and the endpoint is told all the monitor takes) and is no reason to
+// refuse (the file's head). The card's audio clock is not among them:
+// `planDto`.
 // `timing`: on HDMI its totals, the size shown and whether it is
 // interlaced are read (the audio packets a line holds, the rates the
 // blanking has room for); its clock is not (the pixel clock is
 // `pixelClockKhz` alone), and on DisplayPort none of it is (a link holds
-// every rate). `generatorKhz`: the card's clock generator's output as
-// its ROM says it (gpu_mode.mlx's `Tmds.generator`; 0: the ROM does not
-// say, and Linux's 3600 MHz is taken), from which and from the reference
-// clock's divider, read from the card as the plan is made, the
-// DisplayPort reference clock is worked out (HDMI does not read it).
+// every rate).
 // The plan the builder points at gives none of this: a plan of audio's
 // own, with nothing in it yet, will do.
-// False, and nothing added: the monitor takes no sound; it lists no
-// linear PCM of that format; the card has no such endpoint; on HDMI, the
-// card's straps do not allow HDMI audio (Linux's hdmi_audio_native: an
-// HDMI connector signals DVI then), or the timing's blanking has no room
-// for an audio packet. (DisplayPort audio does not ask the straps: dc/
-// core/dc_resource.c, update_num_audio.)
-pub fn planEnable(b: *mode.Builder, o: *const mode.Output, wire: Wire, info: *const edid.AudioInfo, pixelClockKhz: u32, format: sound.Format, endpoint: u8, timing: *const edid.Timing, generatorKhz: u32) -> bool {
+// Not `Refusal.none`: why not, and nothing was added: the monitor takes
+// no sound; the card has no such endpoint; the pixel clock is not known;
+// on HDMI, the card's straps do not allow HDMI audio (Linux's hdmi_audio_
+// native: an HDMI connector signals DVI then), or the timing's blanking
+// has no room for an audio packet. (DisplayPort audio does not ask the
+// straps: dc/core/dc_resource.c, update_num_audio.)
+// `Refusal.too_long`: the steps did not fit into what was left of the
+// plan's room (gpu_mode.mlx's STEPS). Steps were added then, and the
+// plan's count is above its room, which is how a plan of gpu_mode.mlx's
+// says that it is none: nothing of it may be carried out.
+pub fn planEnable(b: *mode.Builder, o: *const mode.Output, wire: Wire, info: *const edid.AudioInfo, pixelClockKhz: u32, endpoint: u8, timing: *const edid.Timing) -> Refusal {
     const card = b.*.card
     const clock = @intCast(usize, pixelClockKhz)
-    const generator = if generatorKhz != 0 { @intCast(usize, generatorKhz) } else { mode.GENERATOR_DEFAULT }
     const e = @intCast(usize, endpoint)
-    if !info.*.takes || e >= ENDPOINTS || clock == 0 { return false }
+    if !info.*.takes { return Refusal.no_sound }
+    if e >= ENDPOINTS { return Refusal.no_endpoint }
+    if clock == 0 { return Refusal.no_clock }
     if wire == Wire.hdmi {
+        // (The straps are read from the card here, as gpu_mode.mlx's
+        // TMDS plan reads them into its `Tmds.strapsAllow`: this plan is
+        // audio's own, made for an output whose picture's plan may be
+        // long gone, and the builder's plan holds no TMDS part to ask.)
         const allowed = card.reg(mode.CC_DC_HDMI_STRAPS) & mode.CC_DC_HDMI_STRAPS__HDMI_DISABLE == 0 && ((card.reg(mode.DC_PINSTRAPS) & mode.DC_PINSTRAPS__DC_PINSTRAPS_AUDIO) / low(mode.DC_PINSTRAPS__DC_PINSTRAPS_AUDIO)) & 2 != 0
-        if !allowed || !hasRoom(timing) { return false }
+        if !allowed { return Refusal.straps }
+        if !hasRoom(timing) { return Refusal.no_room }
     }
-    if !lists(info, wire, timing, clock, format) { return false }
     const live = b.*.live
     b.*.live = true
     const front = o.*.front
-    wallDto(b, o, wire, clock, generator)
     if wire == Wire.hdmi {
         audioClock(b, front)
         hdmiAudio(b, front, timing, clock)
@@ -729,7 +780,9 @@ pub fn planEnable(b: *mode.Builder, o: *const mode.Output, wire: Wire, info: *co
     }
     samples(b, front, true)
     b.*.live = live
-    return true
+    const count = if b.*.backwards { b.*.plan.*.backCount } else { b.*.plan.*.count }
+    if count > mode.STEPS { return Refusal.too_long }
+    return Refusal.none
 }
 
 // The steps that take the sound off the output again: no samples; on
@@ -739,7 +792,8 @@ pub fn planEnable(b: *mode.Builder, o: *const mode.Output, wire: Wire, info: *co
 // as the plan is made: this is planned against the card with the sound
 // on). The audio clock of the info frames' block, the audio clock
 // packets' automatic sending and the DTO stay as they are (the file's
-// head).
+// head). As with `planEnable`, a plan whose count is above its room
+// afterwards is none.
 pub fn planDisable(b: *mode.Builder, o: *const mode.Output, wire: Wire, endpoint: u8) -> void {
     const e = @intCast(usize, endpoint)
     if e >= ENDPOINTS { return }
