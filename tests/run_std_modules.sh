@@ -970,6 +970,7 @@ run 918_asm_narrow_results_runtime "@asm's results of 8, 16 and 32 bits with dir
 run 919_asm_frames_runtime "@asm in frames of every kind: rsp a multiple of 16 in a thread, a handler, a recursion; twelve operands in a large frame"
 run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
 run 922_asm_vector_results_runtime "results of an @asm in several vector registers at once"
+run 923_asm_numbers_runtime "the numbers of an @asm's text, from -2^63 to 2^64 - 1: constants of u64, comparisons, quotients"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
 # skipped, as tests/run_vulkan.sh skips what needs lavapipe.
