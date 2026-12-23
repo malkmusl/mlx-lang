@@ -1719,7 +1719,8 @@ std.h264 (parameter sets, slice headers, picture order counts, the
 reference marking and the decoded picture buffer: what a decoder that
 takes whole pictures, the GPU's through std.vulkan's video extensions,
 needs per access unit) and std.audio (a playback stream on MLX Audio
-over its MLXIPC channel: `write` blocks as the server takes the frames).
+over its MLXIPC channel: `writeSome` hands over what the server asks for
+and waits no longer than it is told).
 
 The desktop's media controls see Voyager as an MPRIS player on MLXIPC:
 port/mlx/mediasession.mlx owns `org.mpris.MediaPlayer2.voyager` and
@@ -1769,7 +1770,13 @@ source (`ManagedMediaSource`, on by WebCore's default) plays too, with its
 
 A plain file is loaded whole through the player's resource loader
 (WebCore's MediaResourceLoader over the port's loader strategy) and
-demuxed; a media source's samples come from its source buffers. Every
+demuxed, before its first picture: a large one starts late, and one whose
+answer ends early is a network error, not the part that came. Its samples
+come from the sample tables, or, when it is fragmented, from the list of
+its fragments (`mlxweb_media_next_sample` for both). A media source's
+samples come from its source buffers; its duration is the page's, else the
+initialization segment's (the track's, or `mehd`), else there is none
+(Infinity), and it grows with what is appended behind it. Every
 initialization segment of a source buffer is read, also in the middle of
 an append (`nextInitialization`), and its codec data
 (`MediaTrackConfigurationMlx`) goes with its own samples: the first
@@ -1780,7 +1787,14 @@ Sound runs on a thread of the player's: it decodes the next audio sample
 and hands it to MLX Audio, which paces it; the frames handed over, less
 the stream's latency, are the clock the video follows and `currentTime()`
 reports (without an audio track, or once it has ended, the time since
-play; where nothing more is buffered the clock stands). After a seek the
+play; where nothing more is buffered the clock stands). Nothing waits for
+the sound server: a stream is opened by a thread of its own
+(`AudioOpening`), the first one waited for a second at most, then the clock
+goes by the time and the sound joins in when the stream is there; a server
+that takes nothing for two seconds is let go of, and asked again five
+seconds later. The thread that shows the page joins the sound's when a
+player ends, so a server that stands still stood the browser still before.
+After a seek the
 first picture and the first sound begin together. The clock never waits
 for the picture. Decoding that is behind works ahead of the clock by what
 its pictures come out late (`VideoDecoding::lead`, half a second at
@@ -1788,9 +1802,10 @@ most), leaves out the pictures no other needs, goes on at a later key
 picture when it is more than half a second behind and one is there, and
 shows a late picture when none after it is due yet: a machine that is too
 slow shows fewer pictures, never a frozen one. Of a page that is hidden a
-picture a second is read (`setPageIsVisible`), but Voyager does not tell
-its tabs behind that they are: their videos are decoded and read as if
-they were seen. `getVideoPlaybackQuality` and
+picture a second is read (`setPageIsVisible`; all of them once the page has
+drawn the video on a canvas, as WebCore wants it), and Voyager's tabs behind
+are hidden pages (`engineSelect`: `document.hidden`, `visibilitychange`,
+animation frames that rest). `getVideoPlaybackQuality` and
 `requestVideoFrameCallback` tell what was shown and dropped. Video
 runs on a thread of its own too: the samples go through std.h264's
 picture order as they come (one picture ahead) and are decoded by the
@@ -1823,6 +1838,19 @@ wrongly, or nothing, without a call that fails. When they differ, when a
 Vulkan call fails, or a picture is not read back, the CPU's decoder goes
 on from the last key picture (`videoUseCpu`, the player's `sinceSync`)
 and the trace says what happened: the step, its VkResult or the reason.
+A player that does not play keeps its two threads, its decoder (on the
+card: video memory, and one of the few decoder handles the kernel has), its
+pictures and its stream on MLX Audio, to go on at once, but only the three
+that stood still last do (`idleLimit`). The others are parked: their
+threads end with all that is theirs, the last picture stays on show, and
+play() or a seek begins again from the key picture before the time
+(`park`, `unpark`, `goTo`). A page with many videos, or one that drops
+video elements which JavaScript or WebCore still holds, costs three
+decoders, not one each. What such an element was given of a media source
+stays in memory with it, about twice its bytes, until the page is left.
+That WebCore holds dropped elements at all is a fault of mlx-cc before
+CODEGEN_EPOCH 189 (a `return;` in a destructor's body leaves the members
+undestroyed: `tools/check_voyager_players.sh collected`).
 Without a decoding device the pictures are decoded on the CPU by
 std.h264.decode (below), into the same slots, converted to BGRA with the
 same matrix (std.gpu.video's `streamColour` and `convertI420`) and shown
@@ -1903,7 +1931,8 @@ the decoder opened and on which device ("video decoder opened (the GPU's,
 AMD Radeon RX 580 ...)"), what it has to say ("video decoder: the GPU's
 first pictures are right ...", or what failed and "the CPU's decoder from
 here on"), every 120 pictures how many were shown, dropped and broken,
-where the clock is and what a picture costs, and the end.
+where the clock is and what a picture costs, players parked, a sound
+server that does not answer, and the end.
 tools/check_voyager.sh's scenario 26 plays WebKit's test.mp4 (6 s of
 H.264 with a silent AAC track) by itself in Voyager
 (projects/voyager/tests/media.html: the page turns green on `playing`,
@@ -1918,7 +1947,11 @@ the next segment and by replacing the buffer, comes to the end, plays a
 second video on the same element and another element beside it;
 msepages.html puts another video in the place of the one playing at a
 click, plays one in a second tab while the first goes on, comes back, and
-is left while it plays.
+is left while it plays. A third, mseplayers.html, has several players at
+once: six that start and stop, then stand and are parked, seeks during
+seeks, a source buffer taken away as it is read, a duration that grows,
+videos without sound, sound without a video, a source without an end, and
+the segments as one fragmented file.
 Scenario 27 types into two text areas and presses Backspace in each
 (edit.html): the typing style copies the computed font-family, which
 must hold no null family (the CSS value pool's key). The top area's is a
@@ -1952,6 +1985,14 @@ top bar shows the player (title, artist and cover from YouTube's
 MediaSession), its buttons play, pause, skip and seek, Raise shows the
 tab. Without the extension the CPU decodes the pictures
 (std.h264.decode, above).
+
+When YouTube shows its page and no picture, the trace tells whose turn it
+was: after "media: load a media source" come "source track 1: H.264 video"
+and "source track 2: AAC audio" as soon as the stream server sends a video.
+Where nothing comes after it, the server sent none: it answers with 200 and
+a hundred bytes, again and again (`MLX_NETWORK_TRACE=1` shows the POSTs to
+googlevideo.com), when it takes the address for a robot's, and other
+browsers at that address get the same.
 Seeking resets the decoders, the demuxer's cursors (to the sync sample
 before the time) and the clock; a media source's seek waits for its
 buffers (`waitForTarget`) and re-enqueues from the time.
