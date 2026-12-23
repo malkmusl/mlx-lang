@@ -20,7 +20,6 @@ const vkvideo = @import("std.vulkan.video")
 const loader = @import("std.vulkan.loader")
 const environment_module = @import("./environment.mlx")
 const sync = @import("std.sync.word")
-const vk = @import("std.vulkan")
 extern("c") fn malloc(size: usize) -> usize
 extern("c") fn free(address: usize) -> void
 extern("c") fn getenv(name: [*]const u8) -> usize
@@ -480,6 +479,9 @@ const VideoDecoder = struct {
     checkedHeight: u32
     toCompare: u32
     toLookAt: u32
+    // The step the GPU's decoder last failed at (a C string of std.gpu's,
+    // 0 when not known).
+    failedStep: usize
     // What there is to say of the decoder (videoReport), zero-terminated.
     report: [REPORT_CAPACITY]u8
     reportLength: usize
@@ -510,6 +512,7 @@ pub fn videoOpen() -> usize {
     v.*.checking = false
     v.*.checkedWidth = 0
     v.*.checkedHeight = 0
+    v.*.failedStep = 0
     v.*.reportLength = 0
     const choice = getenv("MLX_VIDEO_DECODER\x00".pointer)
     var wantGpu = true
@@ -699,21 +702,10 @@ fn closeCard() -> void {
     environment_module.release(&card.environment)
 }
 
-// A player's decoder ends: its session and its nv12 kernel (which
-// gvideo.destroy leaves to the device's end), then the device when it
-// was found broken and this was its last player.
+// A player's decoder ends, and the device with it when it was found
+// broken and this was its last player.
 fn closeGpu(v: *VideoDecoder) -> void {
     sync.lockWord(&cardWord)
-    const context = &card.context
-    _ = vk.deviceWaitIdle(context.*.commands, context.*.device)
-    if v.*.decoder.*.kernelReady {
-        const kernel = &v.*.decoder.*.kernel
-        vk.destroyPipeline(context.*.commands, context.*.device, kernel.*.pipeline, null)
-        vk.destroyPipelineLayout(context.*.commands, context.*.device, kernel.*.pipelineLayout, null)
-        vk.destroyDescriptorSetLayout(context.*.commands, context.*.device, kernel.*.setLayout, null)
-        vk.destroyShaderModule(context.*.commands, context.*.device, kernel.*.module, null)
-        v.*.decoder.*.kernelReady = false
-    }
     gvideo.destroy(v.*.decoder)
     card.players -= 1
     if card.players == 0 && card.broken {
@@ -724,9 +716,11 @@ fn closeGpu(v: *VideoDecoder) -> void {
     sync.unlockWord(&cardWord)
 }
 
-// What a decode on the card answered, the card let go again.
-fn cardAnswered(status: gvideo.Status) -> gvideo.Status {
+// What a decode on the card answered, the card let go again: a failure
+// with the step it was at.
+fn cardAnswered(v: *VideoDecoder, status: gvideo.Status) -> gvideo.Status {
     if status == gvideo.Status.failed { card.broken = true }
+    if status != gvideo.Status.ok { v.*.failedStep = if cardStepKnown { @intFromPtr(cardStep) } else { 0 } }
     sync.unlockWord(&cardWord)
     return status
 }
@@ -821,6 +815,11 @@ fn beginCheck(v: *VideoDecoder, h: *h264.Decoder) -> void {
 fn comparePicture(v: *VideoDecoder, slot: usize, pixels: [*]u8, stride: usize) -> bool {
     const width = @intCast(usize, v.*.width)
     const height = @intCast(usize, v.*.height)
+    // (`pixels` has the GPU's size: videoReadFrame looks at both.)
+    if v.*.width != gvideo.width(v.*.decoder) || v.*.height != gvideo.height(v.*.decoder) {
+        say(v, "the GPU's picture has another size than the CPU's")
+        return false
+    }
     const memory = malloc(width * height * 4)
     if memory == 0 { return true }
     const wanted: [*]u8 = unsafe { @ptrFromInt([*]u8, memory) }
@@ -893,7 +892,8 @@ fn leaveGpu(v: *VideoDecoder) -> void {
     v.*.kind = KIND_CPU
 }
 
-// What the GPU's decoder failed at.
+// What the GPU's decoder failed at (the step by cardAnswered: the card is
+// another player's by now).
 fn sayFailure(v: *VideoDecoder, status: gvideo.Status) -> void {
     say(v, "the GPU's decoder failed: ")
     const reason = gvideo.failureReason(v.*.decoder)
@@ -901,8 +901,8 @@ fn sayFailure(v: *VideoDecoder, status: gvideo.Status) -> void {
         say(v, reason)
         return
     }
-    if cardStepKnown {
-        sayCString(v, cardStep)
+    if v.*.failedStep != 0 {
+        sayCString(v, unsafe { @ptrFromInt([*]const u8, v.*.failedStep) })
         say(v, " and what follows it, ")
     }
     say(v, "VkResult ")
@@ -954,7 +954,7 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
         if v.*.kind == KIND_GPU && v.*.gpuHevc == 1 {
             sync.lockWord(&cardWord)
             v.*.decoder.*.context.*.trace = @intFromPtr(noteCardStep)
-            const status = cardAnswered(gvideo.decodeH265(v.*.decoder, h265At(h264Address), data))
+            const status = cardAnswered(v, gvideo.decodeH265(v.*.decoder, h265At(h264Address), data))
             if status != gvideo.Status.unsupported {
                 v.*.hevcOnCpu = false
                 if status == gvideo.Status.ok || status == gvideo.Status.corrupt { return videoStatus(status) }
@@ -989,7 +989,7 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
         }
         sync.lockWord(&cardWord)
         v.*.decoder.*.context.*.trace = @intFromPtr(noteCardStep)
-        const answered = cardAnswered(gvideo.decode(v.*.decoder, h, data))
+        const answered = cardAnswered(v, gvideo.decode(v.*.decoder, h, data))
         if answered == gvideo.Status.ok { return OK }
         // (No slices: the stream's fault, not the device's.)
         if answered == gvideo.Status.corrupt { return CORRUPT }
@@ -1119,7 +1119,14 @@ pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u
             leaveGpu(v)
             return if readCpuFrame(v, @intCast(usize, slot), pixels, stride) { 1 } else { 0 }
         }
-        if !comparePicture(v, @intCast(usize, slot), pixels, stride) { leaveGpu(v) }
+        const width = gvideo.width(v.*.decoder)
+        const height = gvideo.height(v.*.decoder)
+        if !comparePicture(v, @intCast(usize, slot), pixels, stride) {
+            leaveGpu(v)
+            // (The CPU's picture is not of the size the caller made room
+            // for: the next one is.)
+            if v.*.width != width || v.*.height != height { return 0 }
+        }
     }
     return if read { 1 } else { 0 }
 }
