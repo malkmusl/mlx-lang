@@ -1080,7 +1080,9 @@ wait 800
 shot $work/session-lock-after.ppm
 close
 SCRIPT
-run_scenario session-lock "$work/session-lock.script" --no-fps --run "$work/session-lock-run.sh"
+# (The stand-in locker may lock: the compositor is told so on its command
+# line. Nothing else gives a program that right, rights.mlx.)
+run_scenario session-lock "$work/session-lock.script" --no-fps --grant "$work/session-lock-test" --run "$work/session-lock-run.sh"
 log="$work/session-lock-compositor.log"
 for line in "^lock: locked$" "^lock: the locker went without unlocking; the session stays locked$" "^lock-test: unlocked$" "^lock: unlocked$"; do
     grep -q "$line" "$log" || { echo "session lock: no \"$line\"" >&2; cat "$log" >&2; exit 1; }
@@ -1138,7 +1140,9 @@ pointer 660 630
 wait 1500
 close
 SCRIPT
-run_scenario capture "$work/capture.script" --no-fps --run "$work/control" --run "$work/capture.sh"
+# (Capture started from a script is refused, rights.mlx: this compositor
+# is told on its command line that this mlx-capture may.)
+run_scenario capture "$work/capture.script" --no-fps --grant "$work/mlx-capture" --run "$work/control" --run "$work/capture.sh"
 grep -q "org.mlx.settings  Settings" "$work/capture-list.log" || { echo "the window list does not name control" >&2; cat "$work/capture-list.log" "$work/capture-compositor.log" >&2; exit 1; }
 [[ $(grep -c "^saved " "$work/capture.log") -eq 3 ]] || { echo "mlx-capture did not save three captures" >&2; cat "$work/capture.log" "$work/capture-compositor.log" >&2; exit 1; }
 python3 - "$work" <<'PY'
@@ -1203,7 +1207,7 @@ lavapipe=/usr/share/vulkan/icd.d/lvp_icd.json
 if [[ $renderer == cpu && -f $lavapipe ]]; then
     sed -e "s|capture-screen.png|capture-vulkan.png|; s|capture.log|capture-vulkan.log|g; s|capture-list.log|capture-vulkan-list.log|" "$work/capture.sh" > "$work/capture-vulkan.sh"
     chmod +x "$work/capture-vulkan.sh"
-    VK_DRIVER_FILES=$lavapipe MLX_CANVAS=cpu run_scenario capture-vulkan "$work/capture.script" --no-fps --renderer vulkan --run "$work/control" --run "$work/capture-vulkan.sh"
+    VK_DRIVER_FILES=$lavapipe MLX_CANVAS=cpu run_scenario capture-vulkan "$work/capture.script" --no-fps --renderer vulkan --grant "$work/mlx-capture" --run "$work/control" --run "$work/capture-vulkan.sh"
     grep -q "^renderer: vulkan" "$work/capture-vulkan-compositor.log" && grep -q "^renderer: the output is captured: what frames change is copied into host memory$" "$work/capture-vulkan-compositor.log" \
         || { echo "the Vulkan renderer kept no copy of the captured output in host memory" >&2; cat "$work/capture-vulkan-compositor.log" >&2; exit 1; }
     [[ $(grep -c "^saved " "$work/capture-vulkan.log") -eq 3 ]] || { echo "mlx-capture did not save three captures with the Vulkan renderer" >&2; cat "$work/capture-vulkan.log" >&2; exit 1; }

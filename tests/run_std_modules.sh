@@ -448,6 +448,16 @@
 #                                       name by whom; a listener's end
 #   tests/782_priv_log_line_runtime.mlx  priv's line of the kernel's log:
 #                                       long paths, the caller's words
+#   tests/783_kernel_system_program_runtime.mlx
+#                                       brixOS's system programs: which
+#                                       process runs one, what its channel
+#                                       ends say, against forged names
+#   tests/786_compositor_lock_hotkey_runtime.mlx
+#                                       the compositor: the lock hotkey
+#                                       under a window that took the
+#                                       hotkeys
+#   tests/785_bus_rights_runtime.mlx    what only the system's own programs
+#                                       have on MLXIPC: names, permissions
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -734,6 +744,9 @@ run 770_priv_rules_runtime "who may run what as whom with brixOS's priv (project
 run 780_kernel_linux_group_permission_runtime "brixOS's Linux setpgid and TIOCSPGRP (linux/system.mlx, System.setGroup and putInFront), built for the host over a table of six processes: a process moves itself and its children and nobody else, user 0 too; into a group of its own or one that a process of its user's is in, an ended one's too; another user's group is EPERM there and in front of a terminal, one nobody is in EPERM and ESRCH, and the terminal keeps the front group it had"
 run 781_kernel_tree_owner_runtime "brixOS's trees and whose they are (names.mlx, vfs.mlx, channel.mlx), built for the host over nodes and frames in the test's memory: REMOVE_SNAPSHOT takes out a tree only from a directory the caller may write and only one that is all theirs; a snapshot's nodes are their originals' owners', a link's too; another user's node gets a second name only from who may read and write it; a listener's channel end goes once, with the last name, and no copy of a tree has a listener"
 run 782_priv_log_line_runtime "the line of the kernel's log that says who ran what with brixOS's priv (projects/brix/priv/line.mlx), built for the host: short ones whole; a path of 1,000 bytes shown by its start and its end with the program's name, the account and the whole outcome behind it within the kernel's 320 bytes; spaces and what cannot be printed are ? in the caller's words, which read as no outcome of their own"
+run 783_kernel_system_program_runtime "which programs are brixOS's own (system_program.mlx, Process.setProgram, channel.Peer), built for the host over the kernel's tree, process table and channels: a file in /system/programs that is user 0's alone, not a name, a path, a second name elsewhere, a link or an interpreter; a channel end says what its holder was when it took it, loses that when the holder replaces its program by another's, and a pid used again inherits nothing"
+run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
+run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 # The kernel's code over memory of the test's own: a copy of projects/brix's
 # modules in which two things are changed, each in one place. The kernel's
 # view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can

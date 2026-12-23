@@ -52,7 +52,11 @@ done
 # clock that paces them. The counter in the title bars, which makes no
 # frames of its own. And what a misbehaving client's requests do to
 # the compositor's request handling (refused, never fatal to it).
-for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx tests/690_compositor_client_requests_runtime.mlx tests/703_compositor_title_counter_runtime.mlx; do
+# And what a program may do beyond its own windows (rights.mlx): the rule
+# against forged names, and the gate (the window lists, capture, the
+# session lock, data control, layer surfaces) for nobody's client and for
+# the compositor's own.
+for test in tests/268_compositor_damage_runtime.mlx tests/270_compositor_input_region_runtime.mlx tests/290_compositor_commit_damage_runtime.mlx tests/446_compositor_framebuffer_runtime.mlx tests/690_compositor_client_requests_runtime.mlx tests/703_compositor_title_counter_runtime.mlx tests/784_compositor_rights_runtime.mlx; do
     if ! "$compiler" --quiet "$test" -o "$work/test" 2> "$work/errors"; then
         echo "FAIL (compile) $test"
         cat "$work/errors"
