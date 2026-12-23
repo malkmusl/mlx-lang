@@ -124,7 +124,11 @@
 #      video, seeks in and out of the buffer, another size, the end, a
 #      second video and a second element; and videos under a reader's
 #      clicks (msepages.html): the next one without a load, a second
-#      tab's, the first's again, another page while it plays.
+#      tab's, the first's again, another page while it plays; and six
+#      videos that start and stop on one page, seeks during seeks, a
+#      source buffer taken away as it is read, videos without sound and
+#      sound without a video, a source without an end, a fragmented file
+#      (mseplayers.html).
 #
 #   tools/check_voyager.sh [--no-build] [--voyager PROGRAM] [--keep DIR]
 #     (--keep: the screenshots and Voyager's log, kept in DIR)
@@ -1048,6 +1052,25 @@ red=$(box_of "$work/pages-tab.ppm" fe0000)
 blue=$(box_of "$work/pages-again.ppm" 0000ff)
 [[ -n "$red" && -n "$blue" ]] || fail "videos and tabs: the tabs do not show their own video (red: ${red:-none}, blue: ${blue:-none})"
 echo "ok   videos and tabs: the next video by a click, a second tab's while the first plays on, back again, and away while it plays"
+# 26e: several players on one page and what goes wrong with them
+# (mseplayers.html; its head says the steps): six that start and stop,
+# then stand, when only the last three keep their threads and decoder
+# (the trace's "parked"), and go on from where they stood; seeks during
+# seeks; a source buffer taken away as its segment is read; a duration
+# that grows; no sound track, no video track, no end; the segments as one
+# file. The page looks at its pictures and its clocks itself.
+write_runner "$work/voyager-players" mseplayers.html "MLX_TRACE_MEDIA=1"
+printf 'wait 75000\nclose\n' > "$work/players.script"
+run_scenario players "$work/players.script" "$work/voyager-players"
+log=$work/voyager.log
+wrong=$(grep "^voyager: title players:failed" "$log" | to_end head -1)
+[[ -z "$wrong" ]] || { cat "$log" >&2; fail "several players: ${wrong#voyager: title }"; }
+for step in six parked seeks removed grows silent sound endless file done; do
+    grep -q "^voyager: title players:$step\$" "$log" || { cat "$log" >&2; fail "several players: the page did not come to its step \"$step\" in 75 s"; }
+done
+parked=$(grep -c "^media: parked at" "$log")
+(( parked >= 3 )) || { cat "$log" >&2; fail "several players: $parked of six videos that stand gave back their threads, not 3"; }
+echo "ok   several players: six start and stop, the ones that stand give back their decoders ($parked times), seeks during seeks, a buffer removed as it is read, without sound, without a video, without an end, a fragmented file"
 # 27: typing into text areas (edit.html) and a Backspace in each: the
 # delete command copies the computed font-family into the typing style,
 # which asks the CSS value pool for each family. The top area's font is
