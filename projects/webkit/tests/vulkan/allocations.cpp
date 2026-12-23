@@ -311,11 +311,11 @@ int main()
                 if (Random(2))
                     result = MakeImage(allocator, size, alignment, !Random(40), &held);
                 else
-                    result = MakeBuffer(allocator, size, alignment, device.flags[1 + Random(2)], Random(2), &held);
+                    result = MakeBuffer(allocator, size, alignment, device.flags[Random(3)], Random(2), &held);
                 Check(result == VK_SUCCESS, "an allocation");
                 all.push_back(held);
                 ++made;
-                if (!held.image)
+                if (!held.image && held.type)
                 {
                     void *data = nullptr;
                     Check(vma::MapMemory(allocator, held.allocation, &data) == VK_SUCCESS, "a map");
