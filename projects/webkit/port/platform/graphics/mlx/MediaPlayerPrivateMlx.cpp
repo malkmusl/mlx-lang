@@ -280,6 +280,20 @@ public:
         }, this);
     }
 
+    // No other picture comes: the last one, which a player that ended or
+    // stands keeps on show, holds its own memory and not that of four.
+    void close()
+    {
+        Vector<void*> free;
+        {
+            Locker locker { m_lock };
+            m_closed = true;
+            free = std::exchange(m_free, { });
+        }
+        for (auto* bytes : free)
+            fastFree(bytes);
+    }
+
 private:
     explicit FrameMemory(size_t size)
         : m_size(size)
@@ -290,7 +304,7 @@ private:
     {
         {
             Locker locker { m_lock };
-            if (m_free.size() < 4) {
+            if (!m_closed && m_free.size() < 4) {
                 m_free.append(bytes);
                 return;
             }
@@ -301,6 +315,7 @@ private:
     const size_t m_size;
     Lock m_lock;
     Vector<void*> m_free WTF_GUARDED_BY_LOCK(m_lock);
+    bool m_closed WTF_GUARDED_BY_LOCK(m_lock) { false };
 };
 
 // A decoded picture: the sample's time, and whether it is to be seen (a
@@ -1710,6 +1725,8 @@ void MediaPlayerPrivateMlx::videoLoop()
         mlxweb_video_close(video.decoder);
     if (video.stream)
         mlxweb_media_h264_destroy(video.stream);
+    if (video.memory)
+        video.memory->close();
 }
 
 // What comes from here on is read with `configuration`: the pictures of
@@ -2023,8 +2040,11 @@ void MediaPlayerPrivateMlx::presentFrame(VideoDecoding& video, uint32_t slot, co
     }
     size_t rowBytes = static_cast<size_t>(width) * 4;
     size_t size = rowBytes * height;
-    if (!video.memory || video.memory->size() != size)
+    if (!video.memory || video.memory->size() != size) {
+        if (video.memory)
+            video.memory->close();
         video.memory = FrameMemory::create(size);
+    }
     void* pixels = nullptr;
     auto data = video.memory->take(pixels);
     auto before = MonotonicTime::now();

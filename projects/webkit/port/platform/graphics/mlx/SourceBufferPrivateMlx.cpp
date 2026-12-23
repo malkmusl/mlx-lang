@@ -105,8 +105,10 @@ Ref<MediaPromise> SourceBufferPrivateMlx::appendInternal(Ref<SharedBuffer>&& buf
         if (used < part.size())
             break;
     }
+    // (Copied: taken out in place, the memory of the largest append would
+    // stay with the buffer.)
     if (consumed)
-        m_pending.removeAt(0, consumed);
+        m_pending = Vector<uint8_t>(m_pending.subspan(consumed));
     return MediaPromise::createAndResolve();
 }
 
