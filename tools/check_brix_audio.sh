@@ -24,7 +24,7 @@
 #                the output that plays to nobody: `mlx-audio status`
 #                names the output, `mlx-audio play` of a tone ends in
 #                time and leaves no underrun, no call of the kernel's
-#                Linux layer by the server or its tool
+#                Linux layer by the server, its tool or the bus
 #   server-usb   the same on a USB sound card, and the tone is in what
 #                QEMU's card played (skipped while the tree has no
 #                projects/brix/kernel/usbaudio.mlx)
@@ -318,13 +318,13 @@ runtime=/temporary/users/$person
 session="HOME=/users/brix USER=brix LOGNAME=brix PATH=/system/programs XDG_DATA_DIRS=/system/share XDG_RUNTIME_DIR=$runtime as $person:$person"
 tone=/system/share/sounds/tone.wav
 
-# Where DejaVu's fonts are on this system (the places build.mlx's
-# brixFont looks in): the greeter draws its card with them.
-fonts_directory() {
+# Where the DejaVu font $1 is on this system (the places build.mlx's
+# brixFont looks in): the greeter draws its card with two of them.
+font_file() {
     local directory
-    for directory in /usr/share/fonts/truetype/dejavu /usr/share/fonts/TTF /usr/share/fonts/dejavu /usr/local/share/fonts; do
-        [[ -f $directory/DejaVuSansMono.ttf && -f $directory/DejaVuSans.ttf ]] || continue
-        echo "$directory"
+    for directory in /usr/share/fonts/truetype/dejavu /usr/share/fonts/TTF /usr/share/fonts/dejavu /usr/share/fonts/dejavu-sans-fonts /usr/share/fonts/dejavu-sans-mono-fonts /usr/local/share/fonts; do
+        [[ -f $directory/$1 ]] || continue
+        echo "$directory/$1"
         return 0
     done
     return 1
@@ -340,7 +340,7 @@ session_built=0
 build_session_image() {
     image=$large/session.img
     (( session_built )) && return 0
-    local brix=--target=x86_64-brixos settings=projects/brix/settings own pair pid pids=() fonts keymap=()
+    local brix=--target=x86_64-brixos settings=projects/brix/settings own pair pid pids=() keymap=()
     local service=$settings/share/dbus-1/services/org.mlx.Audio.service
     # MLX Audio's service file as the images have it: what the sound
     # server's own says (org.mlx.Audio.service.in), with brixOS's place
@@ -362,7 +362,6 @@ build_session_image() {
         echo "ok   the server parts' boot image is $BRIX_AUDIO_IMAGE with the check's three files added"
         return 0
     fi
-    fonts=$(fonts_directory)
     # (Six compilers at a time: the kernel's alone takes 1.5 GB.)
     for pair in kernel=projects/brix/kernel/main.mlx flux=projects/shell/main.mlx impulse=projects/init/brixos.mlx impulsectl=projects/init/tool.mlx ignition=projects/desktop/splash/brixos.mlx \
         kepler=projects/desktop/compositor/main.mlx launch=projects/desktop/launcher/main.mlx orbit=projects/desktop/dock/main.mlx horizon=projects/desktop/topbar/main.mlx \
@@ -391,7 +390,7 @@ build_session_image() {
         "share/wayland-sessions/brix.desktop=$settings/share/wayland-sessions/brix.desktop" \
         "settings/init/services/serial-shell.service=$settings/init/services/serial-shell.service" \
         "settings/init/services/ipcd.service=$settings/init/services/ipcd.service" \
-        "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$fonts/DejaVuSansMono.ttf" "fonts/DejaVuSans.ttf=$fonts/DejaVuSans.ttf" \
+        "${keymap[@]}" "fonts/DejaVuSansMono.ttf=$(font_file DejaVuSansMono.ttf)" "fonts/DejaVuSans.ttf=$(font_file DejaVuSans.ttf)" \
         "${own[@]}" "$work/session/bin/"
     session_built=1
     echo "ok   the kernel, the login, the desktop, resonance, mlx-audio and a boot image with MLX Audio's service file build"
@@ -419,7 +418,7 @@ run() {
     output > "$work/serial.now"
     sed -n "/^@@ $commands\$/,/^@@ $commands ended\$/p" "$work/serial.now" | sed '1d;$d' | grep -v '^$' > "$work/out" || true
     # (The next line is typed once the shell asks for it.)
-    until sed -n "/^@@ $commands ended\$/,\$p" "$work/serial.now" | grep -c '^root@brix:[^#]*# ' > /dev/null; do
+    until sed -n "/^@@ $commands ended\$/,\$p" "$work/serial.now" | grep -q '^root@brix:[^#]*# '; do
         (( tries++ < 100 )) || fail "no prompt after \"$1\""
         sleep 0.05
         output > "$work/serial.now"
@@ -473,7 +472,7 @@ session_bus() {
     bus_said "^ipc: listening at unix:path=$runtime/bus\$"
     echo "ok   $1: a stand-in (the session has no bus of its own yet): a bus started as brix with the session's environment listens at $runtime/bus"
 }
-# Waits (up to 20 s) for a line the session's bus says (its --verbose
+# Waits (20 s and more) for a line the session's bus says (its --verbose
 # lines, "ipc: ..."), $1 a regular expression. Where the bus writes: the
 # console, for a bus the login started (the check's login.service logs
 # there; a line may stand behind a prompt, so the expression's "^" is
@@ -512,7 +511,7 @@ native() {
 server_part() {
     local part=$1 name=$2 written_down=$3
     shift 3
-    if [[ -z ${BRIX_AUDIO_IMAGE:-} ]] && ! fonts_directory > /dev/null; then
+    if [[ -z ${BRIX_AUDIO_IMAGE:-} ]] && ! { font_file DejaVuSansMono.ttf && font_file DejaVuSans.ttf; } > /dev/null; then
         skipped "$part" "no DejaVu fonts for the greeter (looked where build.mlx's brixFont looks)"
         return 0
     fi
@@ -539,6 +538,9 @@ server_part() {
         run "$session sound-tone 0 440 200"
         grep -q '^sound-tone: 9600 frames, 0 underruns$' "$work/out" && grep -q '^exit 0$' "$work/out" || fail "$part: sound-tone, run as brix, did not play to /devices/sound/0: $(printed)"
         echo "ok   $part: a program run as the person opens /devices/sound/0 and plays (sound-tone: 9600 frames, 0 underruns)"
+        run "as 65534:65534 sound-tone 0 440 200"
+        grep -q '^sound-tone: /devices/sound/0: denied$' "$work/out" && grep -q '^exit 1$' "$work/out" || fail "$part: sound-tone, run as another user, was not refused /devices/sound/0: $(printed)"
+        echo "ok   $part: a program run as another user may not: \"/devices/sound/0: denied\", exit 1"
     fi
     session_bus "$part"
     bus_said '^ipc: starting org.mlx.Audio: /system/programs/resonance$'
