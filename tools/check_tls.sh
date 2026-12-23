@@ -427,6 +427,13 @@ reason: unknown authority (WA1); the issuer is not fetched from $from (an addres
 failed: bad certificate" -- $(on_aia found) -- "${google[@]}" --aia 0 --far
 asked "nothing asked there" ""
 
+# The whole handshake by the library's own loop (tls.handshake), where the
+# client has more to send before the server says more.
+check "tls.handshake: TLS 1.2" "version: TLSv1.2
+chain: 2" -- -tls1_2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --blocking
+check "tls.handshake: a HelloRetryRequest" "version: TLSv1.3
+hellos: 2" -- -groups P-384 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --blocking
+
 # Sessions taken up: the client connects again and again to one server.
 # "Reused" is what OpenSSL says of it.
 check "TLS 1.3 resumed, AES-128-GCM: no signature, a ticket each time" "round 1: new, 3 signatures
