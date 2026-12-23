@@ -1,0 +1,1466 @@
+// HD Audio controllers and their codecs: the sound card QEMU plays
+// (`-device intel-hda -device hda-output`), a board's sound chip, and the
+// audio function of a graphics card (a Radeon's HDMI and DisplayPort
+// sound). A controller is a PCI function of class 04:03; its registers
+// are a memory BAR (BAR0), reached through hands (Wire: a test built for
+// the host stands a table of registers in their place,
+// tests/904_kernel_hda_runtime.mlx with tests/support/hda_card.mlx).
+// Every controller is driven.
+//
+// - The link is reset, the codecs that answer are counted, the command
+//   and response rings run (CORB and RIRB; a controller that answers a
+//   verb through them with nothing takes its commands one at a time
+//   through the immediate registers from then on, as Linux ends up).
+//   Each codec is asked for its widgets a verb at a time; hdacodec.mlx
+//   says which pins are outputs and which converter each one plays.
+// - An output that is started has one of the controller's output stream
+//   descriptors, a sound slot (sound.mlx) and three pages: a buffer of
+//   ENTRIES periods (10 milliseconds each: a hundredth of the rate in
+//   frames) that the controller plays round and round, and the list
+//   that describes it. The stream runs while the slot is wanted; it
+//   starts on a buffer of silence, and whenever the controller has
+//   played an entry (its interrupt, or the tick where none came) that
+//   entry is filled again from the slot's ring: nothing is taken before
+//   the first entry was played, so a start counts no underrun. What a
+//   writer wrote is so heard three to four periods after it was taken,
+//   and the stream goes on until that is played after the writer let
+//   go: a short sound is heard whole.
+// - An analog output (a line out, a speaker, headphones) is started as
+//   soon as its codec is known; a digital one (HDMI, DisplayPort) by
+//   whoever puts the picture on that output (startOutput), the general
+//   way: the verbs a Radeon's codec has of its own are not sent here.
+//
+// The HD Audio specification was not at hand. Where it has a rule that
+// no file of Linux holds (how a buffer's list is to be aligned, how few
+// entries it may have), the choice here satisfies any reading: the list
+// is a whole page of its own, it has four entries, and no entry lies
+// across two pages.
+//
+// The steps are taken on the timer tick and when a controller's
+// interrupt comes (a message, MSI, to layout.Vector.HDA); every wait is
+// a deadline a step looks at, never a loop. The boot runs the same steps
+// until all is at rest. No lock: every entry into the kernel takes the
+// kernel's (sound.mlx's head).
+//
+// Registers and bits by Linux 6.6, the file and line beside each: R is
+// include/sound/hda_register.h, C sound/hda/hdac_controller.c, S
+// sound/hda/hdac_stream.c, H sound/pci/hda/hda_controller.c, I
+// sound/pci/hda/hda_intel.c, D sound/hda/hdac_device.c, V
+// include/sound/hda_verbs.h.
+const layout = @import("./../layout.mlx")
+const memory = @import("./memory.mlx")
+const Pci = @import("./pci.mlx").Pci
+const Bytes = @import("./bytes.mlx").Bytes
+const console = @import("./console.mlx")
+const clock = @import("./clock.mlx")
+const smp = @import("./smp.mlx")
+const sound = @import("./sound.mlx")
+const codecs = @import("./hdacodec.mlx")
+const Page = memory.Page
+
+pub const MAX_CONTROLLERS: usize = 4
+// The codecs of a controller that are walked, a codec's widgets and
+// outputs that are kept.
+pub const MAX_CODECS: usize = 4
+pub const MAX_WIDGETS: usize = 64
+pub const MAX_PATHS: usize = 8
+// The entries of an output's buffer, a period each.
+pub const ENTRIES: usize = 4
+
+// A controller's registers, as the driver reaches them: `width` bytes
+// (1, 2 or 4) read at an address or written there.
+pub const Wire = struct {
+    read: fn(usize, usize) -> usize
+    write: fn(usize, usize, usize) -> void
+}
+
+// An output of a codec: the codec's address, the pin and the converter
+// it plays, whether it is digital (HDMI, DisplayPort), and what the pin
+// last said: something is plugged in, its ELD is valid.
+pub const PinInfo = struct {
+    codec: u8
+    pin: u8
+    converter: u8
+    digital: bool
+    present: bool
+    eldValid: bool
+}
+
+// The registers (R:14-75): the capabilities, the link's control, the
+// codecs that woke, the interrupts, the command ring (CORB), the response
+// ring (RIRB), the immediate command.
+const GCAP: usize = 0x00
+const GCAP_64OK: usize = 0x1
+const GCAP_ISS_SHIFT: usize = 8
+const GCAP_OSS_SHIFT: usize = 12
+const GCTL: usize = 0x08
+const GCTL_RESET: usize = 0x1
+const GCTL_UNSOL: usize = 0x100
+const STATESTS: usize = 0x0E
+// (STATESTS_INT_MASK, R:156, with HDA_MAX_CODECS 8, hdaudio.h:261.)
+const STATESTS_MASK: usize = 0xFF
+const INTCTL: usize = 0x20
+const INTSTS: usize = 0x24
+// The streams that are held back while their bit is set, to start them
+// together (R:40).
+const SSYNC: usize = 0x38
+const INT_ALL_STREAM: usize = 0xFF // R:179
+const INT_CTRL_EN: usize = 0x40000000 // R:180
+const INT_GLOBAL_EN: usize = 0x80000000 // R:181
+const CORBLBASE: usize = 0x40
+const CORBUBASE: usize = 0x44
+const CORBWP: usize = 0x48
+const CORBRP: usize = 0x4A
+const CORBRP_RST: usize = 0x8000
+const CORBCTL: usize = 0x4C
+const CORBCTL_RUN: usize = 0x2
+const CORBSIZE: usize = 0x4E
+const RIRBLBASE: usize = 0x50
+const RIRBUBASE: usize = 0x54
+const RIRBWP: usize = 0x58
+const RIRBWP_RST: usize = 0x8000
+const RINTCNT: usize = 0x5A
+const RIRBCTL: usize = 0x5C
+const RBCTL_IRQ_EN: usize = 0x1
+const RBCTL_DMA_EN: usize = 0x2
+const RIRBSTS: usize = 0x5D
+const RIRB_INT_MASK: usize = 0x05 // R:153
+const RIRBSIZE: usize = 0x5E
+const IC: usize = 0x60
+const IR: usize = 0x64
+const IRS: usize = 0x68
+const IRS_BUSY: usize = 0x1
+const IRS_VALID: usize = 0x2
+// Both rings have 256 entries (the size written is 0x02: C:54-55,
+// C:75-76; AZX_MAX_CORB_ENTRIES, R:184-185), in one page: the commands,
+// 4 bytes each, at its start, the responses, 8 bytes each, from 2048 on
+// (C:49-50, C:68-69).
+const RING_256: usize = 0x02
+const RING_ENTRIES: usize = 256
+const RIRB_AT: usize = 2048
+// A response's second word: the codec it is from, and that nobody asked
+// for it (C:181, C:213).
+const RIRB_EX_CODEC: usize = 0xF
+const RIRB_EX_UNSOL: usize = 0x10
+
+// A stream descriptor (R:77-92; number `index` is at SD + SD_EACH *
+// index, S:98-99, the input streams first, then the output ones,
+// I:1987-1988): control (reset, run, the interrupt enables, the stream's
+// tag) with the status in its top byte (written as 1 to clear), the
+// position in the buffer in bytes, the buffer's length, the last entry
+// of its list, the format, the list's address.
+const SD: usize = 0x80
+const SD_EACH: usize = 0x20
+const SD_CTL: usize = 0x00
+const SD_STS: usize = 0x03
+const SD_LPIB: usize = 0x04
+const SD_CBL: usize = 0x08
+const SD_LVI: usize = 0x0C
+const SD_FORMAT: usize = 0x12
+const SD_BDLPL: usize = 0x18
+const SD_BDLPU: usize = 0x1C
+const SD_CTL_STREAM_RESET: usize = 0x01 // R:159
+const SD_CTL_DMA_START: usize = 0x02 // R:160
+const SD_INT_MASK: usize = 0x1C // R:168-171
+const SD_STS_FIFO_READY: usize = 0x20 // R:176
+const SD_CTL_STREAM_TAG_MASK: usize = 0xF00000 // R:164
+const SD_CTL_STREAM_TAG_SHIFT: usize = 20 // R:165
+// An entry of the list is 16 bytes: the address, the length in bytes,
+// and bit 0 of the last word for an interrupt when it was played
+// (setup_bdle, S:440-479).
+const BDL_ENTRY: usize = 16
+const BDL_IOC: usize = 0x1
+// A stream's tag is its descriptor's number + 1, 1 to 15 (H:1297-1306).
+const MOST_TAG: usize = 15
+
+// How long each wait may take (Linux's limits): the link into its reset
+// and out of it (C:396, C:415), the time it is held there and the codecs'
+// time to wake after it (C:434-437, C:442-443: half a millisecond and
+// one; here a whole one and two), the read pointer's reset (C:19-36), a
+// verb's answer (C:253), a function group's way to D0 (D:1079-1101) and
+// how often it is asked meanwhile, a stream's reset (S:236, S:244), a
+// started stream's FIFO (Linux looks 5000 times, S:719; here two
+// ticks), and the boot's patience with all of it.
+const MILLISECOND: usize = 1000000
+const RESET_MS: usize = 100
+const HELD_MS: usize = 1
+const WAKE_MS: usize = 2
+const POINTER_MS: usize = 1
+const ANSWER_MS: usize = 1000
+const POWER_MS: usize = 500
+const POWER_ASK_MS: usize = 10
+const STREAM_RESET_MS: usize = 1
+const FIFO_MS: usize = 20
+const BOOT_MS: usize = 3000
+// The verbs a step sends at most (a controller that answers within the
+// write would keep the kernel otherwise).
+const BURST: usize = 64
+// The verbs that wait to be sent.
+const ORDERS: usize = 160
+// What a start of an output queues at most.
+const START_VERBS: usize = 48
+
+// Where a controller is on its way up.
+const State = enum(u8) {
+    // The link told to go into its reset, until it says it is there.
+    entering,
+    // Held in reset for a moment.
+    held,
+    // Told to come out, until it says it has.
+    leaving,
+    // The codecs' time to say they are there.
+    waking,
+    // The command ring's read pointer told to reset, until it says so,
+    // and told to stop resetting, until it says so.
+    pointer_set,
+    pointer_clear,
+    // Up: verbs go out, streams run.
+    running,
+    // It did not come up; left alone.
+    failed
+}
+
+// Who waits for a verb's answer.
+const NOBODY: u8 = 0
+const WALK: u8 = 1
+const SENSE: u8 = 2
+
+const Order = struct {
+    word: u32
+    purpose: u8
+    which: u8
+}
+
+// What a codec's walk asks next.
+const Step = enum(u8) {
+    vendor,
+    revision,
+    groups,
+    group_type,
+    power,
+    widgets,
+    group_amp_out,
+    group_amp_in,
+    caps,
+    pin_caps,
+    config,
+    amp_out,
+    amp_in,
+    list_length,
+    list,
+    sense
+}
+
+const Codec = struct {
+    address: usize
+    // Its widgets are known and its outputs can be started.
+    ready: bool
+    // What it says it is (its revision read once, here: the verbs of a
+    // maker's own differ by it).
+    vendor: u32
+    revision: u32
+    // The audio function group's node, and its amplifiers' capabilities
+    // (a widget's, where it has none of its own).
+    group: usize
+    groupAmpOut: u32
+    groupAmpIn: u32
+    widgets: [MAX_WIDGETS]codecs.Widget
+    ampOut: [MAX_WIDGETS]u32
+    ampIn: [MAX_WIDGETS]u32
+    widgetCount: usize
+    paths: [MAX_PATHS]codecs.Path
+    pathCount: usize
+    // By path: what the pin last said, and whether the output is started.
+    plugged: [MAX_PATHS]bool
+    eld: [MAX_PATHS]bool
+    started: [MAX_PATHS]bool
+}
+
+// The walk of one codec: the step, the node or the place it is at, a
+// function group's nodes, the connection list being read, and the time
+// before which it asks nothing (a group on its way to D0).
+const Walk = struct {
+    active: bool
+    codec: usize
+    step: Step
+    // A verb of the walk waits for its answer.
+    asked: bool
+    at: usize
+    end: usize
+    first: usize
+    listLength: usize
+    listLong: bool
+    listing: codecs.Listing
+    notBefore: usize
+    powerUntil: usize
+}
+
+const Controller = struct {
+    pci: usize
+    regs: usize
+    wire: Wire
+    // How its interrupt comes (0: it has none, the tick serves it; else
+    // Pci.BY_MSI or Pci.BY_MSIX).
+    signalled: usize
+    state: State
+    until: usize
+    // Addresses of 64 bits taken (and, without: a page above them was
+    // given back, which was said); the input and output stream
+    // descriptors.
+    wide: bool
+    high: bool
+    saidHigh: bool
+    inputs: usize
+    outputs: usize
+    // The page of the two rings; the last command written and the last
+    // response read; commands by the immediate registers instead.
+    ring: usize
+    corbAt: usize
+    rirbAt: usize
+    immediate: bool
+    // The verbs that wait, the oldest at `orderHead`; whether that one
+    // was sent, and until when its answer is waited for.
+    orders: [ORDERS]Order
+    orderHead: usize
+    orderCount: usize
+    flying: bool
+    flyingUntil: usize
+    // The codecs that answered the reset, by address, and those still to
+    // walk.
+    mask: usize
+    toWalk: usize
+    codecs: [MAX_CODECS]Codec
+    codecCount: usize
+    walk: Walk
+
+    fn read8(self: *const Self, offset: usize) -> usize {
+        const read = self.*.wire.read
+        return read(self.*.regs + offset, 1)
+    }
+    fn read16(self: *const Self, offset: usize) -> usize {
+        const read = self.*.wire.read
+        return read(self.*.regs + offset, 2)
+    }
+    fn read32(self: *const Self, offset: usize) -> usize {
+        const read = self.*.wire.read
+        return read(self.*.regs + offset, 4)
+    }
+    fn write8(self: *const Self, offset: usize, value: usize) -> void {
+        const write = self.*.wire.write
+        write(self.*.regs + offset, 1, value)
+    }
+    fn write16(self: *const Self, offset: usize, value: usize) -> void {
+        const write = self.*.wire.write
+        write(self.*.regs + offset, 2, value)
+    }
+    fn write32(self: *const Self, offset: usize, value: usize) -> void {
+        const write = self.*.wire.write
+        write(self.*.regs + offset, 4, value)
+    }
+}
+
+// Where a started output is.
+const Phase = enum(u8) {
+    free,
+    // Its stream told to reset, until it says it does; told to stop
+    // resetting, until it says so.
+    reset_up,
+    reset_down,
+    // Set up, not running: nobody writes.
+    ready,
+    // Told to run, held back by its bit in SSYNC until its FIFO is
+    // ready.
+    starting,
+    running
+}
+
+const Output = struct {
+    phase: Phase
+    controller: usize
+    codec: usize
+    path: usize
+    // Which of the controller's output stream descriptors, and its
+    // number among all of them.
+    stream: usize
+    index: usize
+    slot: usize
+    word: u32
+    // An entry's frames: 10 milliseconds of the rate.
+    period: usize
+    // The list's page and the buffer's two (two entries in each).
+    list: usize
+    pages: [2]usize
+    // The entry to fill next, and how many were filled in a row with
+    // nothing of a writer's.
+    next: usize
+    quiet: usize
+    until: usize
+    // stopOutput was called: once the stream is reset the output is
+    // free.
+    ending: bool
+}
+
+var controllers: [MAX_CONTROLLERS]Controller = undefined // (per run)
+var controllerCount: usize = 0 // (per run)
+var outputs: [sound.MAX_OUTPUTS]Output = undefined // (per run)
+
+// The hands for a controller in the machine: its registers in memory.
+fn memoryRead(address: usize, width: usize) -> usize {
+    if width == 1 { return @intCast(usize, unsafe { @ptrFromInt(*u8, address) }.*) }
+    if width == 2 { return @intCast(usize, unsafe { @ptrFromInt(*u16, address) }.*) }
+    return @intCast(usize, unsafe { @ptrFromInt(*u32, address) }.*)
+}
+
+fn memoryWrite(address: usize, width: usize, value: usize) -> void {
+    if width == 1 {
+        const byte = unsafe { @ptrFromInt(*u8, address) }
+        byte.* = @intCast(u8, value & 0xFF)
+    } else if width == 2 {
+        const word = unsafe { @ptrFromInt(*u16, address) }
+        word.* = @intCast(u16, value & 0xFFFF)
+    } else {
+        const long = unsafe { @ptrFromInt(*u32, address) }
+        long.* = @intCast(u32, value & 0xFFFFFFFF)
+    }
+}
+
+fn now() -> usize { return clock.system().monotonic() }
+
+fn sayAddress(pci: usize) -> void {
+    console.out.hexByte((pci >> 16) & 0xFF)
+    console.out.write(":")
+    console.out.hexByte((pci >> 11) & 0x1F)
+    console.out.write(".")
+    console.out.decimal((pci >> 8) & 0x7)
+}
+
+fn sayController(c: *const Controller, text: []const u8) -> void {
+    console.out.write("hda: controller ")
+    sayAddress(c.*.pci)
+    console.out.write(text)
+}
+
+// A whole page for a device that takes addresses of 32 bits unless it
+// says otherwise (GCAP): one above them is given back. 0 when there is
+// none it could reach.
+fn devicePage(c: *Controller) -> usize {
+    const frame = memory.allFrames().allocate()
+    if frame != 0 && !c.*.wide && frame >> 32 != 0 {
+        memory.allFrames().free(frame)
+        c.*.high = true
+        return 0
+    }
+    return frame
+}
+
+// ---- The controller's way up.
+
+// No controller yet, no output: what probe starts from.
+pub fn begin() -> void {
+    controllerCount = 0
+    var k: usize = 0
+    while k < outputs.length {
+        outputs[k].phase = Phase.free
+        k += 1
+    }
+}
+
+// A controller found (the PCI function at `pci`, its registers at
+// `registers` through `wire`, its interrupt as `signalled` says: 0 for
+// none): its link is told to reset, the rest is the steps'. Its number;
+// sound.NONE when there are too many, or no memory for its rings.
+pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usize {
+    if controllerCount >= MAX_CONTROLLERS { return sound.NONE }
+    const c = &controllers[controllerCount]
+    c.*.pci = pci
+    c.*.regs = registers
+    c.*.wire = wire
+    c.*.signalled = signalled
+    const capabilities = c.read16(GCAP)
+    c.*.wide = capabilities & GCAP_64OK != 0
+    c.*.high = false
+    c.*.saidHigh = false
+    c.*.inputs = (capabilities >> @intCast(u6, GCAP_ISS_SHIFT)) & 0xF
+    c.*.outputs = (capabilities >> @intCast(u6, GCAP_OSS_SHIFT)) & 0xF
+    c.*.ring = devicePage(c)
+    if c.*.ring == 0 {
+        sayController(c, ": no memory it can reach for its rings\n")
+        return sound.NONE
+    }
+    c.*.corbAt = 0
+    c.*.rirbAt = 0
+    c.*.immediate = false
+    c.*.orderHead = 0
+    c.*.orderCount = 0
+    c.*.flying = false
+    c.*.mask = 0
+    c.*.toWalk = 0
+    c.*.codecCount = 0
+    c.*.walk.active = false
+    // (snd_hdac_bus_reset_link, C:422-460: the codecs' old bits cleared
+    // while the link is up, then the reset.)
+    if c.read8(GCTL) & GCTL_RESET != 0 { c.write16(STATESTS, STATESTS_MASK) }
+    c.write32(GCTL, c.read32(GCTL) & ~GCTL_RESET)
+    c.*.state = State.entering
+    c.*.until = now() + RESET_MS * MILLISECOND
+    controllerCount += 1
+    return controllerCount - 1
+}
+
+fn fail(c: *Controller, why: []const u8) -> void {
+    sayController(c, why)
+    c.*.state = State.failed
+}
+
+// The next steps of a controller's way up, as far as they go without a
+// wait.
+fn raise(c: *Controller, time: usize) -> void {
+    if c.*.state == State.entering {
+        if c.read8(GCTL) & GCTL_RESET != 0 && time < c.*.until { return }
+        c.*.state = State.held
+        c.*.until = time + HELD_MS * MILLISECOND
+        return
+    }
+    if c.*.state == State.held {
+        if time < c.*.until { return }
+        c.write8(GCTL, c.read8(GCTL) | GCTL_RESET)
+        c.*.state = State.leaving
+        c.*.until = time + RESET_MS * MILLISECOND
+    }
+    if c.*.state == State.leaving {
+        if c.read8(GCTL) & GCTL_RESET == 0 {
+            if time >= c.*.until { fail(c, " does not leave its reset\n") }
+            return
+        }
+        c.*.state = State.waking
+        c.*.until = time + WAKE_MS * MILLISECOND
+        return
+    }
+    if c.*.state == State.waking {
+        if time < c.*.until { return }
+        c.*.mask = c.read16(STATESTS) & STATESTS_MASK
+        // (azx_int_clear, C:485-501: what is pending is cleared.)
+        var index: usize = 0
+        while index < c.*.inputs + c.*.outputs {
+            c.write8(SD + SD_EACH * index + SD_STS, SD_INT_MASK)
+            index += 1
+        }
+        c.write16(STATESTS, STATESTS_MASK)
+        c.write8(RIRBSTS, RIRB_INT_MASK)
+        c.write32(INTSTS, INT_CTRL_EN | INT_ALL_STREAM)
+        // (snd_hdac_bus_init_cmd_io, C:43-90: the command ring.)
+        c.write32(CORBLBASE, c.*.ring & 0xFFFFFFFF)
+        c.write32(CORBUBASE, c.*.ring >> 32)
+        c.write8(CORBSIZE, RING_256)
+        c.write16(CORBWP, 0)
+        c.write16(CORBRP, CORBRP_RST)
+        c.*.state = State.pointer_set
+        c.*.until = time + POINTER_MS * MILLISECOND
+    }
+    if c.*.state == State.pointer_set {
+        if c.read16(CORBRP) & CORBRP_RST == 0 && time < c.*.until { return }
+        c.write16(CORBRP, 0)
+        c.*.state = State.pointer_clear
+        c.*.until = time + POINTER_MS * MILLISECOND
+    }
+    if c.*.state == State.pointer_clear {
+        if c.read16(CORBRP) != 0 && time < c.*.until { return }
+        c.write8(CORBCTL, CORBCTL_RUN)
+        // The response ring: its status says so after every response
+        // (C:79-85), also where no interrupt comes of it (INTCTL below:
+        // the tick reads the ring then). Linux leaves that bit off
+        // without interrupts (C:82-83); QEMU's controller reads the next
+        // command only once that status was taken, so it is always on.
+        c.write32(RIRBLBASE, (c.*.ring + RIRB_AT) & 0xFFFFFFFF)
+        c.write32(RIRBUBASE, c.*.ring >> 32)
+        c.write8(RIRBSIZE, RING_256)
+        c.write16(RIRBWP, RIRBWP_RST)
+        c.write16(RINTCNT, 1)
+        c.write8(RIRBCTL, RBCTL_DMA_EN | RBCTL_IRQ_EN)
+        c.write32(GCTL, c.read32(GCTL) | GCTL_UNSOL)
+        // (azx_int_enable, C:463-469. Without a message nothing is
+        // enabled: the tick reads what there is.)
+        if c.*.signalled != 0 { c.write32(INTCTL, c.read32(INTCTL) | INT_CTRL_EN | INT_GLOBAL_EN) }
+        c.*.state = State.running
+        sayController(c, " (")
+        console.out.decimal(c.*.outputs)
+        console.out.write(if c.*.outputs == 1 { " output stream" } else { " output streams" })
+        console.out.write(if c.*.signalled != 0 { ", interrupts by MSI" } else { ", polled" })
+        var count: usize = 0
+        var address: usize = 0
+        while address < 8 {
+            if c.*.mask & (@intCast(usize, 1) << @intCast(u6, address)) != 0 { count += 1 }
+            address += 1
+        }
+        console.out.write("), ")
+        console.out.decimal(count)
+        console.out.write(if count == 1 { " codec\n" } else { " codecs\n" })
+        c.*.toWalk = c.*.mask
+    }
+}
+
+// ---- Verbs.
+
+// A verb for the codec at `address` put in line; false when the line is
+// full.
+fn ask(c: *Controller, address: usize, word: u32, purpose: u8, which: usize) -> bool {
+    if c.*.orderCount >= ORDERS { return false }
+    const at = (c.*.orderHead + c.*.orderCount) % ORDERS
+    c.*.orders[at] = Order.{ .word = word | @intCast(u32, (address & 0xF) << 28), .purpose = purpose, .which = @intCast(u8, which & 0xFF) }
+    c.*.orderCount += 1
+    return true
+}
+
+// The oldest verb sent: through the command ring (snd_hdac_bus_send_cmd,
+// C:145-179), or through the immediate registers when they are not busy
+// (azx_single_send_cmd, H:861-886).
+fn send(c: *Controller, time: usize) -> void {
+    const word = @intCast(usize, c.*.orders[c.*.orderHead].word)
+    if c.*.immediate {
+        if c.read16(IRS) & IRS_BUSY != 0 { return }
+        c.write16(IRS, c.read16(IRS) | IRS_VALID)
+        c.write32(IC, word)
+        c.write16(IRS, c.read16(IRS) | IRS_BUSY)
+    } else {
+        c.*.corbAt = (c.*.corbAt + 1) % RING_ENTRIES
+        Bytes.write32(Bytes.pointer(layout.Memory.virtual(c.*.ring)), c.*.corbAt * 4, word)
+        c.write16(CORBWP, c.*.corbAt)
+    }
+    c.*.flying = true
+    c.*.flyingUntil = time + ANSWER_MS * MILLISECOND
+}
+
+fn codecAt(c: *Controller, address: usize) -> ?*Codec {
+    var k: usize = 0
+    while k < c.*.codecCount {
+        if c.*.codecs[k].address == address { return &c.*.codecs[k] }
+        k += 1
+    }
+    return null
+}
+
+// The answer to the verb that was sent, to whoever asked.
+fn answered(c: *Controller, response: u32, time: usize) -> void {
+    const order = c.*.orders[c.*.orderHead]
+    c.*.orderHead = (c.*.orderHead + 1) % ORDERS
+    c.*.orderCount -= 1
+    c.*.flying = false
+    const address = @intCast(usize, order.word >> 28)
+    const which = @intCast(usize, order.which)
+    if order.purpose == WALK {
+        walkAnswer(c, response, time)
+    } else if order.purpose == SENSE {
+        const found = codecAt(c, address)
+        if found != null && which < found.?.*.pathCount {
+            found.?.*.plugged[which] = response & codecs.PINSENSE_PRESENCE != 0
+            found.?.*.eld[which] = response & codecs.PINSENSE_ELDV != 0
+        }
+    }
+}
+
+// A response nobody asked for (a pin whose plug changed: its tag is the
+// output's number + 1): the pin is asked what is there now.
+fn unsolicited(c: *Controller, address: usize, response: usize) -> void {
+    const found = codecAt(c, address)
+    if found == null { return }
+    const tag = response >> @intCast(u6, codecs.UNSOL_RES_TAG_SHIFT)
+    if tag == 0 || tag > found.?.*.pathCount { return }
+    const pin = @intCast(usize, found.?.*.paths[tag - 1].pin)
+    _ = ask(c, address, codecs.order(pin, codecs.VERB_GET_PIN_SENSE, 0), SENSE, tag - 1)
+}
+
+// What the controller has for the driver: the response ring's new
+// entries (snd_hdac_bus_update_rirb, C:190-234), or the immediate
+// response (azx_single_wait_for_response, H:840-858); and a verb whose
+// answer does not come.
+fn receive(c: *Controller, time: usize) -> void {
+    if c.*.immediate {
+        if c.*.flying && c.read16(IRS) & IRS_VALID != 0 { answered(c, @intCast(u32, c.read32(IR) & 0xFFFFFFFF), time) }
+    } else {
+        // (The response interrupt's status first, then the ring, as
+        // azx_interrupt does, H:1093-1110; QEMU's controller reads no
+        // further command while it is set.)
+        if c.read8(RIRBSTS) & RIRB_INT_MASK != 0 { c.write8(RIRBSTS, RIRB_INT_MASK) }
+        if c.read16(RIRBWP) != 0xFFFF {
+            const ring = Bytes.pointer(layout.Memory.virtual(c.*.ring + RIRB_AT))
+            // (The pointer is read again for every entry; one look
+            // takes no more entries than the ring has.)
+            var seen: usize = 0
+            while seen < RING_ENTRIES && c.*.rirbAt != c.read16(RIRBWP) & (RING_ENTRIES - 1) {
+                seen += 1
+                c.*.rirbAt = (c.*.rirbAt + 1) % RING_ENTRIES
+                const response = Bytes.read32(ring, c.*.rirbAt * 8)
+                const more = Bytes.read32(ring, c.*.rirbAt * 8 + 4)
+                if more & RIRB_EX_UNSOL != 0 {
+                    unsolicited(c, more & RIRB_EX_CODEC, response)
+                } else if c.*.flying {
+                    answered(c, @intCast(u32, response & 0xFFFFFFFF), time)
+                }
+            }
+        }
+    }
+    if c.*.flying && time >= c.*.flyingUntil {
+        c.*.flying = false
+        if !c.*.immediate {
+            // (As Linux ends up after its other tries, H:805-826: the
+            // rings stopped, the verb sent again the other way.)
+            sayController(c, " answers no verb through its rings: immediate commands\n")
+            c.write8(RIRBCTL, 0)
+            c.write8(CORBCTL, 0)
+            c.*.immediate = true
+            return
+        }
+        const order = c.*.orders[c.*.orderHead]
+        c.*.orderHead = (c.*.orderHead + 1) % ORDERS
+        c.*.orderCount -= 1
+        if order.purpose == WALK { walkEnd(c, "does not answer") }
+    }
+}
+
+// ---- A codec's walk.
+
+fn sayCodec(c: *const Controller, codec: *const Codec) -> void {
+    console.out.write("hda: codec ")
+    console.out.decimal(codec.*.address)
+    console.out.write(" of ")
+    sayAddress(c.*.pci)
+}
+
+// The walk of the codec at hand given up; the next codec's turn.
+fn walkEnd(c: *Controller, why: []const u8) -> void {
+    sayCodec(c, &c.*.codecs[c.*.walk.codec])
+    console.out.write(" ")
+    console.out.write(why)
+    console.out.write("\n")
+    c.*.walk.active = false
+}
+
+// The next codec that woke gets its walk; whether there was one.
+fn walkBegin(c: *Controller) -> bool {
+    var address: usize = 0
+    while address < 8 {
+        const bit = @intCast(usize, 1) << @intCast(u6, address)
+        if c.*.toWalk & bit != 0 {
+            c.*.toWalk = c.*.toWalk & ~bit
+            if c.*.codecCount >= MAX_CODECS { return false }
+            const codec = &c.*.codecs[c.*.codecCount]
+            codec.*.address = address
+            codec.*.ready = false
+            codec.*.widgetCount = 0
+            codec.*.pathCount = 0
+            c.*.walk.active = true
+            c.*.walk.codec = c.*.codecCount
+            c.*.walk.step = Step.vendor
+            c.*.walk.asked = false
+            c.*.walk.notBefore = 0
+            c.*.codecCount += 1
+            return true
+        }
+        address += 1
+    }
+    return false
+}
+
+// The verb of the walk's step put in line.
+fn walkAsk(c: *Controller) -> void {
+    const walk = &c.*.walk
+    const codec = &c.*.codecs[walk.*.codec]
+    const node = if walk.*.step == Step.vendor || walk.*.step == Step.revision || walk.*.step == Step.groups {
+        codecs.NODE_ROOT
+    } else if walk.*.step == Step.group_type {
+        walk.*.at
+    } else if walk.*.step == Step.power || walk.*.step == Step.widgets || walk.*.step == Step.group_amp_out || walk.*.step == Step.group_amp_in {
+        codec.*.group
+    } else if walk.*.step == Step.sense {
+        @intCast(usize, codec.*.paths[walk.*.at].pin)
+    } else {
+        @intCast(usize, codec.*.widgets[walk.*.at].nid)
+    }
+    const word = match walk.*.step {
+        .vendor => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_VENDOR_ID),
+        .revision => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_REV_ID),
+        .groups => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_NODE_COUNT),
+        .group_type => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_FUNCTION_TYPE),
+        .power => codecs.order(node, codecs.VERB_GET_POWER_STATE, 0),
+        .widgets => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_NODE_COUNT),
+        .group_amp_out => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_AMP_OUT_CAP),
+        .group_amp_in => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_AMP_IN_CAP),
+        .caps => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_AUDIO_WIDGET_CAP),
+        .pin_caps => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_PIN_CAP),
+        .config => codecs.order(node, codecs.VERB_GET_CONFIG_DEFAULT, 0),
+        .amp_out => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_AMP_OUT_CAP),
+        .amp_in => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_AMP_IN_CAP),
+        .list_length => codecs.order(node, codecs.VERB_PARAMETERS, codecs.PAR_CONNLIST_LEN),
+        .list => codecs.order(node, codecs.VERB_GET_CONNECT_LIST, walk.*.listing.seen),
+        .sense => codecs.order(node, codecs.VERB_GET_PIN_SENSE, 0)
+    }
+    walk.*.asked = ask(c, codec.*.address, word, WALK, 0)
+}
+
+// After the widget at hand's step `done`: the next thing to ask of it,
+// by what it is; the next widget when there is nothing more; false when
+// that was the last widget.
+fn walkOn(c: *Controller, done: Step) -> bool {
+    const walk = &c.*.walk
+    const codec = &c.*.codecs[walk.*.codec]
+    var after = done
+    while true {
+        const widget = &codec.*.widgets[walk.*.at]
+        const caps = widget.*.caps
+        if after == Step.caps {
+            after = Step.pin_caps
+            if widget.*.kind == codecs.WID_PIN {
+                walk.*.step = Step.pin_caps
+                return true
+            }
+        }
+        if after == Step.pin_caps {
+            after = Step.config
+            if widget.*.kind == codecs.WID_PIN {
+                walk.*.step = Step.config
+                return true
+            }
+        }
+        if after == Step.config {
+            after = Step.amp_out
+            if caps & codecs.WCAP_OUT_AMP != 0 && caps & codecs.WCAP_AMP_OVRD != 0 {
+                walk.*.step = Step.amp_out
+                return true
+            }
+        }
+        if after == Step.amp_out {
+            after = Step.amp_in
+            if caps & codecs.WCAP_IN_AMP != 0 && caps & codecs.WCAP_AMP_OVRD != 0 {
+                walk.*.step = Step.amp_in
+                return true
+            }
+        }
+        if after == Step.amp_in {
+            after = Step.list
+            if caps & codecs.WCAP_CONN_LIST != 0 {
+                walk.*.step = Step.list_length
+                return true
+            }
+        }
+        walk.*.at += 1
+        if walk.*.at >= codec.*.widgetCount { return false }
+        walk.*.step = Step.caps
+        return true
+    }
+    return false
+}
+
+// Every widget is known: the codec's outputs, and what each one's pin
+// says is plugged in (asked where the pin can tell, and said by itself
+// from then on where it can do that).
+fn walkPaths(c: *Controller) -> void {
+    const walk = &c.*.walk
+    const codec = &c.*.codecs[walk.*.codec]
+    codec.*.pathCount = codecs.paths(codec.*.widgets[0..codec.*.widgetCount], codec.*.paths[0..])
+    var k: usize = 0
+    while k < codec.*.pathCount {
+        codec.*.plugged[k] = true
+        codec.*.eld[k] = false
+        codec.*.started[k] = false
+        k += 1
+    }
+    walk.*.at = 0
+    walk.*.step = Step.sense
+    walkSense(c)
+}
+
+// The next output whose pin can tell what is plugged in is asked; with
+// none left the codec is done.
+fn walkSense(c: *Controller) -> void {
+    const walk = &c.*.walk
+    const codec = &c.*.codecs[walk.*.codec]
+    while walk.*.at < codec.*.pathCount {
+        const pin = codecs.indexOf(codec.*.widgets[0..codec.*.widgetCount], codec.*.paths[walk.*.at].pin)
+        const widget = &codec.*.widgets[pin]
+        if widget.*.caps & codecs.WCAP_UNSOL_CAP != 0 {
+            _ = ask(c, codec.*.address, codecs.order(@intCast(usize, widget.*.nid), codecs.VERB_SET_UNSOLICITED_ENABLE, codecs.UNSOL_ENABLED | (walk.*.at + 1)), NOBODY, 0)
+        }
+        if widget.*.pinCaps & codecs.PINCAP_PRES_DETECT != 0 { return }
+        walk.*.at += 1
+    }
+    walkDone(c)
+}
+
+// The codec is known: said, and its analog outputs started.
+fn walkDone(c: *Controller) -> void {
+    const walk = &c.*.walk
+    const codec = &c.*.codecs[walk.*.codec]
+    walk.*.active = false
+    codec.*.ready = true
+    sayCodec(c, codec)
+    console.out.write(" (")
+    console.out.hex(@intCast(usize, codec.*.vendor))
+    console.out.write("): ")
+    console.out.decimal(codec.*.widgetCount)
+    console.out.write(" widgets, ")
+    console.out.decimal(codec.*.pathCount)
+    console.out.write(if codec.*.pathCount == 1 { " output\n" } else { " outputs\n" })
+    var index: usize = 0
+    while index < controllerCount && &controllers[index] != c { index += 1 }
+    var k: usize = 0
+    while k < codec.*.pathCount {
+        if !codec.*.paths[k].digital {
+            const slot = startOutput(index, codec.*.paths[k].pin, sound.Kind.analog, "Line out", sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 })
+            if slot == sound.NONE {
+                sayCodec(c, codec)
+                console.out.write(": no output for pin ")
+                console.out.decimal(@intCast(usize, codec.*.paths[k].pin))
+                console.out.write(" (no stream, no sound slot or no memory)\n")
+            }
+        }
+        k += 1
+    }
+}
+
+// The answer to the walk's verb: what it says kept, the next step
+// chosen.
+fn walkAnswer(c: *Controller, response: u32, time: usize) -> void {
+    const walk = &c.*.walk
+    if !walk.*.active { return }
+    const codec = &c.*.codecs[walk.*.codec]
+    walk.*.asked = false
+    const value = @intCast(usize, response)
+    if walk.*.step == Step.vendor {
+        // (probe_codec, H:1127-1146: all ones is no codec.)
+        if response == 0xFFFFFFFF || response == 0 { return walkEnd(c, "is not there") }
+        codec.*.vendor = response
+        walk.*.step = Step.revision
+    } else if walk.*.step == Step.revision {
+        codec.*.revision = response
+        walk.*.step = Step.groups
+    } else if walk.*.step == Step.groups {
+        // (The first node and how many: D:361-367.)
+        walk.*.at = (value >> 16) & 0x7F
+        walk.*.end = walk.*.at + (value & 0x7F)
+        if walk.*.at == 0 || walk.*.end == walk.*.at { return walkEnd(c, "has no function group") }
+        walk.*.step = Step.group_type
+    } else if walk.*.step == Step.group_type {
+        if value & 0xFF == codecs.GROUP_AUDIO {
+            // (hda_set_power_state, hda_codec.c:2785-2823: the group
+            // to D0, then asked until it is there.)
+            codec.*.group = walk.*.at
+            _ = ask(c, codec.*.address, codecs.order(codec.*.group, codecs.VERB_SET_POWER_STATE, codecs.PWRST_D0), NOBODY, 0)
+            walk.*.powerUntil = time + POWER_MS * MILLISECOND
+            walk.*.step = Step.power
+        } else {
+            walk.*.at += 1
+            if walk.*.at >= walk.*.end { return walkEnd(c, "has no audio function group") }
+        }
+    } else if walk.*.step == Step.power {
+        if (value >> @intCast(u6, codecs.PWRST_ACTUAL_SHIFT)) & 0xF == codecs.PWRST_D0 || response & codecs.PWRST_ERROR != 0 || time >= walk.*.powerUntil {
+            walk.*.step = Step.widgets
+        } else {
+            walk.*.notBefore = time + POWER_ASK_MS * MILLISECOND
+        }
+    } else if walk.*.step == Step.widgets {
+        walk.*.first = (value >> 16) & 0x7F
+        const count = value & 0xFF
+        if count == 0 || count == 0xFF { return walkEnd(c, "has no widgets") }
+        codec.*.widgetCount = if count > MAX_WIDGETS { MAX_WIDGETS } else { count }
+        walk.*.step = Step.group_amp_out
+    } else if walk.*.step == Step.group_amp_out {
+        codec.*.groupAmpOut = response
+        walk.*.step = Step.group_amp_in
+    } else if walk.*.step == Step.group_amp_in {
+        codec.*.groupAmpIn = response
+        var k: usize = 0
+        while k < codec.*.widgetCount {
+            codec.*.widgets[k].nid = @intCast(u8, (walk.*.first + k) & 0x7F)
+            k += 1
+        }
+        walk.*.at = 0
+        walk.*.step = Step.caps
+    } else {
+        const widget = &codec.*.widgets[if walk.*.step == Step.sense { 0 } else { walk.*.at }]
+        if walk.*.step == Step.caps {
+            widget.*.caps = response
+            widget.*.kind = codecs.kindOf(response)
+            widget.*.pinCaps = 0
+            widget.*.config = 0
+            widget.*.count = 0
+            codec.*.ampOut[walk.*.at] = codec.*.groupAmpOut
+            codec.*.ampIn[walk.*.at] = codec.*.groupAmpIn
+            // (snd_hda_codec_set_power_to_all, hda_codec.c:2734-2752.)
+            if response & codecs.WCAP_POWER != 0 {
+                _ = ask(c, codec.*.address, codecs.order(@intCast(usize, widget.*.nid), codecs.VERB_SET_POWER_STATE, codecs.PWRST_D0), NOBODY, 0)
+            }
+            if !walkOn(c, Step.caps) { return walkPaths(c) }
+        } else if walk.*.step == Step.pin_caps {
+            widget.*.pinCaps = response
+            if !walkOn(c, Step.pin_caps) { return walkPaths(c) }
+        } else if walk.*.step == Step.config {
+            widget.*.config = response
+            if !walkOn(c, Step.config) { return walkPaths(c) }
+        } else if walk.*.step == Step.amp_out {
+            codec.*.ampOut[walk.*.at] = response
+            if !walkOn(c, Step.amp_out) { return walkPaths(c) }
+        } else if walk.*.step == Step.amp_in {
+            codec.*.ampIn[walk.*.at] = response
+            if !walkOn(c, Step.amp_in) { return walkPaths(c) }
+        } else if walk.*.step == Step.list_length {
+            walk.*.listLength = @intCast(usize, response & codecs.CLIST_LENGTH)
+            walk.*.listLong = response & codecs.CLIST_LONG != 0
+            walk.*.listing = codecs.listing()
+            if walk.*.listLength == 0 {
+                if !walkOn(c, Step.list) { return walkPaths(c) }
+            } else {
+                walk.*.step = Step.list
+            }
+        } else if walk.*.step == Step.list {
+            codecs.listed(widget, &walk.*.listing, walk.*.listLength, walk.*.listLong, response)
+            if walk.*.listing.seen >= walk.*.listLength {
+                if !walkOn(c, Step.list) { return walkPaths(c) }
+            }
+        } else {
+            codec.*.plugged[walk.*.at] = response & codecs.PINSENSE_PRESENCE != 0
+            codec.*.eld[walk.*.at] = response & codecs.PINSENSE_ELDV != 0
+            walk.*.at += 1
+            return walkSense(c)
+        }
+    }
+}
+
+// The walk's turn: the next codec begun when none is walked, the step's
+// verb asked when none waits.
+fn walkTurn(c: *Controller, time: usize) -> void {
+    if !c.*.walk.active && (c.*.toWalk == 0 || !walkBegin(c)) { return }
+    if c.*.walk.asked || time < c.*.walk.notBefore { return }
+    walkAsk(c)
+}
+
+// ---- Outputs.
+
+fn descriptor(o: *const Output) -> usize { return SD + SD_EACH * o.*.index }
+
+// A frame's bytes: two channels of 16 bits (what startOutput takes).
+const FRAME: usize = 4
+
+// Where entry `entry` of an output's buffer is (physical): two in each
+// page, so that none lies across two pages.
+fn entryAt(o: *const Output, entry: usize) -> usize { return o.*.pages[entry / 2] + (entry % 2) * entryBytes(o) }
+
+// An entry's bytes: a period's frames.
+fn entryBytes(o: *const Output) -> usize { return o.*.period * FRAME }
+
+// The stream stopped (snd_hdac_stream_stop, S:183-191: run and the
+// interrupt enables off by the low byte alone, since the status is the
+// top byte of the same word and a write of the word would take it; the
+// status cleared, the controller's enable for it off) and told to reset
+// (snd_hdac_stream_reset, S:224-250). One that was still held back is
+// let go first.
+fn streamReset(c: *Controller, o: *Output, time: usize) -> void {
+    const at = descriptor(o)
+    const bit = @intCast(usize, 1) << @intCast(u6, o.*.index)
+    c.write8(at + SD_CTL, c.read8(at + SD_CTL) & ~(SD_CTL_DMA_START | SD_INT_MASK) & 0xFF)
+    c.write8(at + SD_STS, SD_INT_MASK)
+    if o.*.phase == Phase.starting { c.write32(SSYNC, c.read32(SSYNC) & ~bit) }
+    c.write32(INTCTL, c.read32(INTCTL) & ~bit)
+    c.write8(at + SD_CTL, c.read8(at + SD_CTL) | SD_CTL_STREAM_RESET)
+    o.*.phase = Phase.reset_up
+    o.*.until = time + STREAM_RESET_MS * MILLISECOND
+}
+
+// The stream's registers written for the output's buffer and format
+// (snd_hdac_stream_setup, S:256-322): its tag, the buffer's length, the
+// format word, the list's last entry and its address.
+fn streamSetup(c: *Controller, o: *Output) -> void {
+    const at = descriptor(o)
+    c.write8(at + SD_STS, SD_INT_MASK)
+    c.write32(at + SD_CTL, (c.read32(at + SD_CTL) & ~SD_CTL_STREAM_TAG_MASK) | ((o.*.index + 1) << @intCast(u6, SD_CTL_STREAM_TAG_SHIFT)))
+    c.write32(at + SD_CBL, ENTRIES * entryBytes(o))
+    c.write16(at + SD_FORMAT, @intCast(usize, o.*.word))
+    c.write16(at + SD_LVI, ENTRIES - 1)
+    c.write32(at + SD_BDLPL, o.*.list & 0xFFFFFFFF)
+    c.write32(at + SD_BDLPU, o.*.list >> 32)
+}
+
+// The output's stream given back, and its pages
+// (snd_hdac_stream_cleanup, S:328-336).
+fn streamEnd(c: *Controller, o: *Output) -> void {
+    const at = descriptor(o)
+    c.write32(at + SD_BDLPL, 0)
+    c.write32(at + SD_BDLPU, 0)
+    c.write32(at + SD_CTL, 0)
+    const frames = memory.allFrames()
+    frames.free(o.*.list)
+    frames.free(o.*.pages[0])
+    frames.free(o.*.pages[1])
+    c.*.codecs[o.*.codec].started[o.*.path] = false
+    o.*.phase = Phase.free
+}
+
+// The entries the controller has played since the last look are filled
+// again, each with a period from the slot's ring (silence where a writer
+// has none).
+fn refill(c: *Controller, o: *Output) -> void {
+    const playing = (c.read32(descriptor(o) + SD_LPIB) / entryBytes(o)) % ENTRIES
+    while o.*.next != playing {
+        const own = sound.take(o.*.slot, Bytes.pointer(layout.Memory.virtual(entryAt(o, o.*.next))), o.*.period)
+        o.*.quiet = if own != 0 { 0 } else { o.*.quiet + 1 }
+        o.*.next = (o.*.next + 1) % ENTRIES
+    }
+}
+
+// An output's next steps, as far as they go without a wait.
+fn serveOutput(c: *Controller, o: *Output, time: usize) -> void {
+    const at = descriptor(o)
+    const bit = @intCast(usize, 1) << @intCast(u6, o.*.index)
+    if o.*.phase == Phase.reset_up {
+        if c.read8(at + SD_CTL) & SD_CTL_STREAM_RESET == 0 && time < o.*.until { return }
+        c.write8(at + SD_CTL, c.read8(at + SD_CTL) & ~SD_CTL_STREAM_RESET & 0xFF)
+        o.*.phase = Phase.reset_down
+        o.*.until = time + STREAM_RESET_MS * MILLISECOND
+    }
+    if o.*.phase == Phase.reset_down {
+        if c.read8(at + SD_CTL) & SD_CTL_STREAM_RESET != 0 && time < o.*.until { return }
+        if o.*.ending { return streamEnd(c, o) }
+        streamSetup(c, o)
+        o.*.phase = Phase.ready
+    }
+    if o.*.phase == Phase.ready {
+        if !sound.wanted(o.*.slot) { return }
+        // The buffer starts as silence: the first entry played is the
+        // first one filled from the ring. The start as Linux has it
+        // (azx_pcm_trigger, H:202-275): the stream held back by its bit
+        // in SSYNC, its interrupt let through and the stream told to
+        // run with its interrupts on (snd_hdac_stream_start, S:130-161),
+        // then, below, its FIFO awaited and the stream let go.
+        Bytes.zeroWords(layout.Memory.virtual(o.*.pages[0]), Page.SIZE)
+        Bytes.zeroWords(layout.Memory.virtual(o.*.pages[1]), Page.SIZE)
+        o.*.next = 0
+        o.*.quiet = 0
+        c.write32(SSYNC, c.read32(SSYNC) | bit)
+        c.write32(INTCTL, c.read32(INTCTL) | bit)
+        c.write8(at + SD_CTL, c.read8(at + SD_CTL) | SD_CTL_DMA_START | SD_INT_MASK)
+        o.*.phase = Phase.starting
+        o.*.until = time + FIFO_MS * MILLISECOND
+    }
+    if o.*.phase == Phase.starting {
+        // (snd_hdac_stream_sync, S:712-749; a FIFO that never says it is
+        // ready does not keep the stream.)
+        if c.read8(at + SD_STS) & SD_STS_FIFO_READY == 0 && time < o.*.until { return }
+        c.write32(SSYNC, c.read32(SSYNC) & ~bit)
+        o.*.phase = Phase.running
+        return
+    }
+    if o.*.phase == Phase.running {
+        // (Its status taken note of: written back to clear it,
+        // snd_hdac_bus_handle_stream_irq, C:571-592.)
+        if c.read8(at + SD_STS) & SD_INT_MASK != 0 { c.write8(at + SD_STS, SD_INT_MASK) }
+        refill(c, o)
+        // Nobody writes any more and what was taken has been played.
+        if !sound.wanted(o.*.slot) && o.*.quiet >= ENTRIES { streamReset(c, o, time) }
+    }
+}
+
+// A controller's work: its way up, then the answers that came, the verbs
+// that wait (one at a time), the outputs.
+fn serve(index: usize) -> void {
+    const c = &controllers[index]
+    const time = now()
+    if c.*.state != State.running {
+        if c.*.state == State.failed { return }
+        raise(c, time)
+        if c.*.state != State.running { return }
+    }
+    var round: usize = 0
+    while round < BURST {
+        receive(c, time)
+        walkTurn(c, time)
+        if c.*.flying || c.*.orderCount == 0 { break }
+        send(c, time)
+        round += 1
+    }
+    var k: usize = 0
+    while k < outputs.length {
+        if outputs[k].phase != Phase.free && outputs[k].controller == index { serveOutput(c, &outputs[k], time) }
+        k += 1
+    }
+}
+
+// Whether a controller still has something under way that a later step
+// finishes by itself.
+fn unsettled(index: usize) -> bool {
+    const c = &controllers[index]
+    if c.*.state == State.failed { return false }
+    if c.*.state != State.running || c.*.walk.active || c.*.toWalk != 0 || c.*.orderCount != 0 { return true }
+    var k: usize = 0
+    while k < outputs.length {
+        if outputs[k].controller == index && (outputs[k].phase == Phase.reset_up || outputs[k].phase == Phase.reset_down) { return true }
+        k += 1
+    }
+    return false
+}
+
+// The controllers' steps taken until all is at rest (every controller up
+// or given up, every codec walked, nothing in line), for `milliseconds`
+// at most; whether it is.
+pub fn settle(milliseconds: usize) -> bool {
+    const deadline = clock.Deadline.after(milliseconds)
+    while true {
+        var busy = false
+        var index: usize = 0
+        while index < controllerCount {
+            serve(index)
+            if unsettled(index) { busy = true }
+            index += 1
+        }
+        if !busy { return true }
+        if deadline.passed() { return false }
+        clock.pause(500)
+    }
+    return false
+}
+
+// Every HD Audio controller (PCI class 04:03, MAX_CONTROLLERS at most)
+// brought up, its interrupt a message where the controller and the
+// processor have one, then the steps taken until all is at rest.
+pub fn probe() -> void {
+    begin()
+    var n: usize = 0
+    while controllerCount < MAX_CONTROLLERS {
+        // (PCI_CLASS_MULTIMEDIA_HD_AUDIO 0x0403, include/linux/pci_ids.h:48.)
+        const address = Pci.findClass(0x040300, 0xFFFF00, n)
+        if address == Pci.NONE { break }
+        n += 1
+        Pci.enableMemory(address)
+        const base = Pci.memBase(address, 0)
+        const registers = if base == 0 { 0 } else { memory.Device.map(base, Page.SIZE, memory.Device.UNCACHED) }
+        if registers == 0 {
+            console.out.write("hda: controller ")
+            sayAddress(address)
+            console.out.write(": its registers cannot be reached\n")
+            continue
+        }
+        const apic = smp.localApic()
+        const how = if apic.0 { Pci.enableMessages(address, layout.Vector.HDA, apic.1) } else { 0 }
+        _ = attach(address, registers, Wire.{ .read = memoryRead, .write = memoryWrite }, how)
+    }
+    if controllerCount == 0 { return }
+    if !settle(BOOT_MS) { console.out.write("hda: not everything came to rest (it is looked at as the system runs)\n") }
+}
+
+// The timer's tick: every controller's steps.
+pub fn tick() -> void {
+    if controllerCount == 0 { return }
+    const was = console.logOnly(true)
+    var index: usize = 0
+    while index < controllerCount {
+        serve(index)
+        index += 1
+    }
+    _ = console.logOnly(was)
+}
+
+// A controller's message came (layout.Vector.HDA; they share it): what
+// each one says is pending is taken note of there (azx_interrupt,
+// H:1064-1117: a stream's status and, in the controller's steps, the
+// response ring's, written back to clear them, until nothing is pending,
+// ten times at most), its work done.
+pub fn interrupted() -> void {
+    const was = console.logOnly(true)
+    var index: usize = 0
+    while index < controllerCount {
+        const c = &controllers[index]
+        if c.*.state == State.running && c.*.signalled != 0 {
+            var round: usize = 0
+            while round < 10 {
+                const status = c.read32(INTSTS)
+                if status == 0 || status == 0xFFFFFFFF { break }
+                // (A stream that is not running an output of ours has
+                // nobody else to clear its status.)
+                var stream: usize = 0
+                while stream < c.*.inputs + c.*.outputs {
+                    if status & (@intCast(usize, 1) << @intCast(u6, stream)) != 0 { c.write8(SD + SD_EACH * stream + SD_STS, SD_INT_MASK) }
+                    stream += 1
+                }
+                serve(index)
+                round += 1
+            }
+        }
+        index += 1
+    }
+    _ = console.logOnly(was)
+}
+
+// ---- What others ask.
+
+// The controller that is the PCI function at `pci`; sound.NONE when it
+// is not one of ours.
+pub fn controllerAt(pci: usize) -> usize {
+    var index: usize = 0
+    while index < controllerCount {
+        if controllers[index].pci == pci { return index }
+        index += 1
+    }
+    return sound.NONE
+}
+
+// The outputs of a controller's codecs that are known so far, into
+// `into`: how many.
+pub fn pins(controller: usize, into: []PinInfo) -> usize {
+    if controller >= controllerCount { return 0 }
+    const c = &controllers[controller]
+    var count: usize = 0
+    var k: usize = 0
+    while k < c.*.codecCount {
+        const codec = &c.*.codecs[k]
+        var p: usize = 0
+        while codec.*.ready && p < codec.*.pathCount && count < into.length {
+            const path = codec.*.paths[p]
+            into[count] = PinInfo.{ .codec = @intCast(u8, codec.*.address & 0xF), .pin = path.pin, .converter = path.converter, .digital = path.digital, .present = codec.*.plugged[p], .eldValid = codec.*.eld[p] }
+            count += 1
+            p += 1
+        }
+        k += 1
+    }
+    return count
+}
+
+// An output started on the pin `pin` of one of the controller's codecs:
+// a sound slot of `kind` named `name`, a stream of `format` (two
+// channels of 16 bits at a rate HD Audio has a word for, 48000 Hz at
+// most), the way from the pin to its converter made to pass sound. The
+// slot; sound.NONE, and nothing written anywhere, when the pin is no
+// output that is known and not started, no stream descriptor or sound
+// slot is free, or there is no memory the controller can reach (said in
+// the log once, where it is the controller's 32 bits). The verbs go out and the stream is set up in the steps
+// that follow; the stream itself runs once somebody writes.
+pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u8, format: sound.Format) -> usize {
+    if controller >= controllerCount { return sound.NONE }
+    const c = &controllers[controller]
+    if c.*.state != State.running { return sound.NONE }
+    const word = codecs.formatWord(format.rate, format.channels, format.bits)
+    if word == 0 || format.channels != 2 { return sound.NONE }
+    // (Two entries share a page: a period of more than half a page, a
+    // rate above 51200 Hz, is not played.)
+    const period = @intCast(usize, format.rate) / 100
+    if period == 0 || 2 * period * FRAME > Page.SIZE { return sound.NONE }
+    // The codec and its output.
+    var codecIndex: usize = 0
+    var path: usize = 0
+    var known = false
+    while codecIndex < c.*.codecCount && !known {
+        const codec = &c.*.codecs[codecIndex]
+        path = 0
+        while codec.*.ready && path < codec.*.pathCount {
+            if codec.*.paths[path].pin == pin && !codec.*.started[path] {
+                known = true
+                break
+            }
+            path += 1
+        }
+        if !known { codecIndex += 1 }
+    }
+    if !known { return sound.NONE }
+    const codec = &c.*.codecs[codecIndex]
+    // A stream descriptor no output has, a record for the output.
+    var stream: usize = 0
+    var record: usize = outputs.length
+    while stream < c.*.outputs {
+        var used = false
+        var k: usize = 0
+        while k < outputs.length {
+            if outputs[k].phase == Phase.free {
+                record = k
+            } else if outputs[k].controller == controller && outputs[k].stream == stream {
+                used = true
+            }
+            k += 1
+        }
+        if !used { break }
+        stream += 1
+    }
+    const index = c.*.inputs + stream
+    if stream >= c.*.outputs || index + 1 > MOST_TAG || record >= outputs.length { return sound.NONE }
+    // The verbs, while there is room in the line for all of them.
+    const widgets = codec.*.widgets[0..codec.*.widgetCount]
+    const way = codec.*.paths[path]
+    var verbs: [START_VERBS]u32 = undefined
+    const enabling = codecs.enableVerbs(widgets, way, codec.*.ampOut[0..codec.*.widgetCount], codec.*.ampIn[0..codec.*.widgetCount], verbs[0..])
+    if enabling > START_VERBS { return sound.NONE }
+    const all = enabling + codecs.streamVerbs(way, index + 1, word, verbs[enabling..])
+    if all > START_VERBS || c.*.orderCount + all > ORDERS { return sound.NONE }
+    // The pages (whole frames of the kernel's: the list's, the
+    // buffer's two), then the slot.
+    const frames = memory.allFrames()
+    const list = devicePage(c)
+    const first = if list == 0 { 0 } else { devicePage(c) }
+    const second = if first == 0 { 0 } else { devicePage(c) }
+    const slot = if second == 0 { sound.NONE } else { sound.add(kind, name, format) }
+    if slot == sound.NONE {
+        if list != 0 { frames.free(list) }
+        if first != 0 { frames.free(first) }
+        if second != 0 { frames.free(second) }
+        if c.*.high && !c.*.saidHigh {
+            c.*.saidHigh = true
+            sayController(c, " takes addresses of 32 bits and the memory that is free lies above them: no output is started\n")
+        }
+        return sound.NONE
+    }
+    const o = &outputs[record]
+    o.*.controller = controller
+    o.*.codec = codecIndex
+    o.*.path = path
+    o.*.stream = stream
+    o.*.index = index
+    o.*.slot = slot
+    o.*.word = word
+    o.*.period = period
+    o.*.list = list
+    o.*.pages[0] = first
+    o.*.pages[1] = second
+    o.*.next = 0
+    o.*.quiet = 0
+    o.*.ending = false
+    codec.*.started[path] = true
+    // The list: every entry a period, an interrupt after each.
+    const entries = Bytes.pointer(layout.Memory.virtual(list))
+    var entry: usize = 0
+    while entry < ENTRIES {
+        Bytes.write64(entries, entry * BDL_ENTRY, entryAt(o, entry))
+        Bytes.write32(entries, entry * BDL_ENTRY + 8, entryBytes(o))
+        Bytes.write32(entries, entry * BDL_ENTRY + 12, BDL_IOC)
+        entry += 1
+    }
+    var k: usize = 0
+    while k < all {
+        _ = ask(c, codec.*.address, verbs[k], NOBODY, 0)
+        k += 1
+    }
+    streamReset(c, o, now())
+    return slot
+}
+
+// The output in `slot` ended: the slot's device is gone at once (a
+// writer hears it at its next write), the stream is stopped and reset,
+// the converter has no stream any more; the stream descriptor and the
+// pages are free once the reset is through.
+pub fn stopOutput(slot: usize) -> void {
+    if controllerCount == 0 { return }
+    var k: usize = 0
+    while k < outputs.length {
+        const o = &outputs[k]
+        if o.*.phase != Phase.free && !o.*.ending && o.*.slot == slot {
+            const c = &controllers[o.*.controller]
+            const codec = &c.*.codecs[o.*.codec]
+            sound.remove(slot)
+            var verbs: [2]u32 = undefined
+            const count = codecs.stopVerbs(codec.*.paths[o.*.path], verbs[0..])
+            var v: usize = 0
+            while v < count {
+                _ = ask(c, codec.*.address, verbs[v], NOBODY, 0)
+                v += 1
+            }
+            o.*.ending = true
+            if o.*.phase == Phase.ready || o.*.phase == Phase.starting || o.*.phase == Phase.running { streamReset(c, o, now()) }
+            return
+        }
+        k += 1
+    }
+}

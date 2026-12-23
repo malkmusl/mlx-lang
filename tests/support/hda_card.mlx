@@ -1,0 +1,600 @@
+// An HD Audio controller with one codec on its link as a table, for the
+// test of the kernel's driver (tests/904_kernel_hda_runtime.mlx,
+// projects/brix/kernel/hda.mlx and hdacodec.mlx): the registers by
+// offset, the command and response rings and a stream's buffer
+// descriptor list read and written in the driver's own pages (as the
+// controller reaches them: by the addresses the driver wrote), a codec
+// that answers verbs from a widget list, every register write and every
+// verb in order.
+//
+// The controller is QEMU 11.1.2's intel-hda as it answered a kernel that
+// printed what it read and wrote (23 Dec 2026, `-device intel-hda
+// -device hda-output`; QEMU's source was not read): GCAP 0x4401 (four
+// input and four output streams, addresses of 64 bits), CORBSIZE and
+// RIRBSIZE 0x42, the link's reset bit read back as written, the read
+// pointer's reset bit read back until it is written 0, a verb answered
+// within the write of CORBWP, and no further command read from the ring
+// once RINTCNT responses came, until RIRBSTS, which says so, is cleared
+// (with RIRBCTL's interrupt bit off it never says so, and that QEMU
+// answered one verb and no more: the driver went on by the immediate
+// registers, which answer within the write too); a stream told to run
+// says at once that its FIFO is ready (SD_STS 0x20) and runs; SSYNC
+// reads 0 whatever is written, and holds no stream back. What a driver
+// does besides, and QEMU's controller was not asked, is as the
+// registers are described in Linux's include/sound/hda_register.h:
+// status bits clear when written as 1, a stream's reset bit reads back
+// and resets the stream's registers, LPIB counts the bytes played and
+// starts again at the buffer's end; and, for a controller that has
+// SSYNC (`sync`), a stream whose bit is set there does not move.
+//
+// Two codecs:
+// - QEMU's hda-output, verb by verb as that QEMU answered (vendor
+//   0x1af40012, revision 0x100101; the root's node count 0x10001, node
+//   1 an audio function group with node count 0x20002, amplifier
+//   capabilities 0 and power state 0; node 2 an output converter,
+//   capabilities 0x1d, output amplifier 0x80034a4a; node 3 a pin,
+//   capabilities 0x400101, pin capabilities 0x10, configuration default
+//   0x4010, one connection: node 2).
+// - A Radeon's HDMI and DisplayPort codec in its shape, not a dump of a
+//   card: vendor 0x1002aa01 and the revision the test gives, in the two
+//   shapes Linux tells apart (patch_atihdmi: before 0x0300 and from it
+//   on, patch_hdmi.c:4082-4085); six pins at the nodes 3, 5, ... 13 with
+//   the converters at 2, 4, ... 12 (six audio endpoints on Polaris 10,
+//   dce112_resource.c:392-406). Those node numbers are what Linux
+//   assumes of such a codec ("assume widget NID starting from 3, with
+//   step 2", patch_hdmi.c:4404-4415): only the card can confirm them,
+//   and the driver does not rest on them (it scans the list). Each pin
+//   has a connection list of one entry, its converter: Linux drops a
+//   pin without a list (patch_hdmi.c:1339-1344) and takes the converter
+//   from the list (1026-1032). The capability words are this table's
+//   own, of the bits the driver reads: a converter is a digital audio
+//   output, a pin is digital, has a connection list, says by itself
+//   when its plug changes, can tell what is plugged in and is an HDMI
+//   and DisplayPort output on a jack.
+//
+// What the card can be made to do otherwise is a variable each, below.
+const device_memory = @import("./device_memory.mlx")
+const memory = @import("../../projects/brix/kernel/memory.mlx")
+const hda = @import("../../projects/brix/kernel/hda.mlx")
+const codecs = @import("../../projects/brix/kernel/hdacodec.mlx")
+
+// Where the driver is told the registers are (no memory is there: every
+// access comes through `wire`).
+pub const BASE: usize = 0x7F000000
+const ROOM: usize = 0x480
+pub const STREAMS: usize = 16
+
+// The registers the table acts on (the driver's own names for them are
+// private to it; these are hda_register.h's offsets).
+pub const GCAP: usize = 0x00
+pub const GCTL: usize = 0x08
+pub const STATESTS: usize = 0x0E
+pub const INTCTL: usize = 0x20
+pub const INTSTS: usize = 0x24
+pub const SSYNC: usize = 0x38
+pub const CORBLBASE: usize = 0x40
+pub const CORBWP: usize = 0x48
+pub const CORBRP: usize = 0x4A
+pub const CORBCTL: usize = 0x4C
+pub const CORBSIZE: usize = 0x4E
+pub const RIRBLBASE: usize = 0x50
+pub const RIRBWP: usize = 0x58
+pub const RINTCNT: usize = 0x5A
+pub const RIRBCTL: usize = 0x5C
+pub const RIRBSTS: usize = 0x5D
+pub const RIRBSIZE: usize = 0x5E
+pub const IC: usize = 0x60
+pub const IR: usize = 0x64
+pub const IRS: usize = 0x68
+pub const SD: usize = 0x80
+pub const SD_EACH: usize = 0x20
+pub const SD_CTL: usize = 0x00
+pub const SD_STS: usize = 0x03
+pub const SD_LPIB: usize = 0x04
+pub const SD_CBL: usize = 0x08
+pub const SD_LVI: usize = 0x0C
+pub const SD_FORMAT: usize = 0x12
+pub const SD_BDLPL: usize = 0x18
+pub const SD_BDLPU: usize = 0x1C
+
+// ---- What the test asks of the card (before `reset`, or between the
+// driver's steps).
+// The stream descriptors it has: input ones first.
+pub var inputs: usize = 4
+pub var outputs: usize = 4
+// It runs the two rings (without: CORBCTL and RIRBCTL stay 0 and only
+// the immediate registers take a verb).
+pub var rings = true
+// The rings run but no verb through them is answered.
+pub var deaf = false
+// It takes addresses of 64 bits; its link never comes out of its reset.
+pub var wide = true
+pub var stuck = false
+// It has SSYNC (a stream whose bit is set there is held back), and a
+// stream's FIFO never says it is ready.
+pub var sync = false
+pub var fifoNever = false
+// The codec is at address 0 (without: nothing wakes after the reset).
+pub var codecThere = true
+// How often the function group still says D3 when asked for its power
+// state.
+pub var sleepy: usize = 0
+// What a pin's sense says.
+pub var sense: u32 = 0
+
+// ---- What it saw.
+// Every register write, in order: where, how wide, what.
+pub const WRITES: usize = 8192
+pub var writtenAt: [WRITES]u16 = undefined
+pub var writtenWide: [WRITES]u8 = undefined
+pub var writtenWith: [WRITES]u32 = undefined
+pub var written: usize = 0
+// Every verb the codec was sent, in order.
+pub const VERBS: usize = 2048
+pub var verbs: [VERBS]u32 = undefined
+pub var verbCount: usize = 0
+// How often each stream was reset; and how often the card was sent to a
+// page the driver does not hold (never forgotten).
+pub var resets: [STREAMS]usize = undefined
+pub var strays: usize = 0
+
+// The codec.
+pub const MOST_WIDGETS: usize = 16
+pub var vendor: u32 = 0
+pub var revision: u32 = 0
+pub var widgets: [MOST_WIDGETS]codecs.Widget = undefined
+pub var ampOut: [MOST_WIDGETS]u32 = undefined
+pub var ampIn: [MOST_WIDGETS]u32 = undefined
+pub var widgetCount: usize = 0
+
+var registers: [ROOM]u8 = undefined
+// The responses since RIRBSTS was last cleared, and each stream's entry
+// being played.
+var responses: usize = 0
+var playing: [STREAMS]usize = undefined
+
+fn get(offset: usize, width: usize) -> usize {
+    var value: usize = 0
+    var k: usize = 0
+    while k < width {
+        value = value | (@intCast(usize, registers[offset + k]) << @intCast(u6, k * 8))
+        k += 1
+    }
+    return value
+}
+
+fn set(offset: usize, width: usize, value: usize) -> void {
+    var k: usize = 0
+    while k < width {
+        registers[offset + k] = @intCast(u8, (value >> @intCast(u6, k * 8)) & 0xFF)
+        k += 1
+    }
+}
+
+// A register as the test reads it (no access of the driver's).
+pub fn register(offset: usize, width: usize) -> usize { return read(BASE + offset, width) }
+pub fn stream(index: usize, offset: usize, width: usize) -> usize { return register(SD + SD_EACH * index + offset, width) }
+
+// The bytes at a physical address the driver named; a stray, and null,
+// when the driver does not hold that page.
+fn reach(address: usize) -> ?[*]u8 {
+    if address < 4096 || memory.allFrames().holderCount(address) == 0 {
+        strays += 1
+        return null
+    }
+    return device_memory.bytesAt(address)
+}
+
+fn word(address: usize) -> usize {
+    const at = reach(address)
+    if at == null { return 0 }
+    const bytes = at.?
+    return @intCast(usize, bytes[0]) | (@intCast(usize, bytes[1]) << 8) | (@intCast(usize, bytes[2]) << 16) | (@intCast(usize, bytes[3]) << 24)
+}
+
+fn store(address: usize, value: usize) -> void {
+    const at = reach(address)
+    if at == null { return }
+    const bytes = at.?
+    bytes[0] = @intCast(u8, value & 0xFF)
+    bytes[1] = @intCast(u8, (value >> 8) & 0xFF)
+    bytes[2] = @intCast(u8, (value >> 16) & 0xFF)
+    bytes[3] = @intCast(u8, (value >> 24) & 0xFF)
+}
+
+// ---- The codec.
+
+// A widget for a list: `connections` are the nodes its inputs come from.
+pub fn widget(nid: u8, caps: u32, pinCaps: u32, config: u32, connections: []const u8) -> codecs.Widget {
+    var made: codecs.Widget = undefined
+    made.nid = nid
+    made.kind = codecs.kindOf(caps)
+    made.caps = caps
+    made.pinCaps = pinCaps
+    made.config = config
+    var k: usize = 0
+    while k < made.connections.length {
+        made.connections[k] = if k < connections.length { connections[k] } else { 0 }
+        k += 1
+    }
+    made.count = @intCast(u8, connections.length)
+    return made
+}
+
+fn add(made: codecs.Widget, itsAmpOut: u32, itsAmpIn: u32) -> void {
+    widgets[widgetCount] = made
+    ampOut[widgetCount] = itsAmpOut
+    ampIn[widgetCount] = itsAmpIn
+    widgetCount += 1
+}
+
+// QEMU's hda-output.
+pub fn qemuOutput() -> void {
+    vendor = 0x1AF40012
+    revision = 0x00100101
+    widgetCount = 0
+    add(widget(2, 0x0000001D, 0, 0, ""), 0x80034A4A, 0)
+    add(widget(3, 0x00400101, 0x00000010, 0x00004010, "\x02"), 0, 0)
+}
+
+// A Radeon's codec of that revision.
+pub const RADEON_PINS: usize = 6
+// A converter: an audio output (type 0), stereo, digital. A pin: type 4,
+// stereo, digital, unsolicited responses, a connection list; an output
+// that detects presence, HDMI and DisplayPort; a jack (port connectivity
+// 0) at the location HDMI (0x18), a digital output (device 5) by another
+// digital connector (6).
+const RADEON_CONVERTER: u32 = 0x00000201
+const RADEON_PIN: u32 = 0x00400381
+const RADEON_PIN_CAPS: u32 = 0x01000094
+const RADEON_CONFIG: u32 = 0x18560010
+pub fn radeon(itsRevision: u32) -> void {
+    vendor = 0x1002AA01
+    revision = itsRevision
+    widgetCount = 0
+    var n: usize = 0
+    while n < RADEON_PINS {
+        const converter = @intCast(u8, 2 + 2 * n)
+        var from: [1]u8 = undefined
+        from[0] = converter
+        add(widget(converter, RADEON_CONVERTER, 0, 0, ""), 0, 0)
+        add(widget(converter + 1, RADEON_PIN, RADEON_PIN_CAPS, RADEON_CONFIG + @intCast(u32, n), from[0..1]), 0, 0)
+        n += 1
+    }
+}
+
+// What the codec answers to a verb (the word without the codec's
+// address).
+fn answer(verb: usize) -> usize {
+    const nid = (verb >> 20) & 0x7F
+    const which = (verb >> 8) & 0xFFF
+    const payload = verb & 0xFF
+    // (A verb of four bits, with a payload of sixteen: the stream format
+    // and an amplifier set.)
+    if (verb >> 16) & 0xF == 0x2 || (verb >> 16) & 0xF == 0x3 { return 0 }
+    if nid == 0 {
+        if which != codecs.VERB_PARAMETERS { return 0 }
+        if payload == codecs.PAR_VENDOR_ID { return @intCast(usize, vendor) }
+        if payload == codecs.PAR_REV_ID { return @intCast(usize, revision) }
+        if payload == codecs.PAR_NODE_COUNT { return 0x00010001 }
+        return 0
+    }
+    if nid == 1 {
+        if which == codecs.VERB_GET_POWER_STATE {
+            if sleepy == 0 { return 0 }
+            sleepy -= 1
+            return 0x33
+        }
+        if which != codecs.VERB_PARAMETERS { return 0 }
+        if payload == codecs.PAR_FUNCTION_TYPE { return codecs.GROUP_AUDIO }
+        if payload == codecs.PAR_NODE_COUNT && widgetCount != 0 { return (@intCast(usize, widgets[0].nid) << 16) | widgetCount }
+        return 0
+    }
+    const at = codecs.indexOf(widgets[0..widgetCount], @intCast(u8, nid))
+    if at >= widgetCount { return 0 }
+    const it = &widgets[at]
+    if which == codecs.VERB_PARAMETERS {
+        if payload == codecs.PAR_AUDIO_WIDGET_CAP { return @intCast(usize, it.*.caps) }
+        if payload == codecs.PAR_PIN_CAP { return @intCast(usize, it.*.pinCaps) }
+        if payload == codecs.PAR_AMP_OUT_CAP { return @intCast(usize, ampOut[at]) }
+        if payload == codecs.PAR_AMP_IN_CAP { return @intCast(usize, ampIn[at]) }
+        if payload == codecs.PAR_CONNLIST_LEN { return @intCast(usize, it.*.count) }
+        return 0
+    }
+    if which == codecs.VERB_GET_CONFIG_DEFAULT { return @intCast(usize, it.*.config) }
+    if which == codecs.VERB_GET_PIN_SENSE { return @intCast(usize, sense) }
+    if which == codecs.VERB_GET_CONNECT_LIST {
+        // (Four entries of eight bits, from the one asked for.)
+        var value: usize = 0
+        var k: usize = 0
+        while k < 4 && payload + k < @intCast(usize, it.*.count) {
+            value = value | (@intCast(usize, it.*.connections[payload + k]) << @intCast(u6, k * 8))
+            k += 1
+        }
+        return value
+    }
+    return 0
+}
+
+// A verb reaches the link: kept, and answered when it is for the codec
+// that is there; whether it was.
+fn command(verb: usize, into: *usize) -> bool {
+    if verbCount < VERBS { verbs[verbCount] = @intCast(u32, verb & 0xFFFFFFFF) }
+    verbCount += 1
+    if !codecThere || verb >> 28 != 0 { return false }
+    into.* = answer(verb & 0x0FFFFFFF)
+    return true
+}
+
+// ---- The controller.
+
+// A response into the ring, where it runs; `more` is its second word
+// (the codec's address, and bit 4 for one nobody asked for).
+fn respond(response: usize, more: usize) -> void {
+    if get(RIRBCTL, 1) & 0x2 == 0 { return }
+    const at = (get(RIRBWP, 2) + 1) & 0xFF
+    const base = get(RIRBLBASE, 4) | (get(RIRBLBASE + 4, 4) << 32)
+    store(base + at * 8, response)
+    store(base + at * 8 + 4, more)
+    set(RIRBWP, 2, at)
+    responses += 1
+    if responses == get(RINTCNT, 2) && get(RIRBCTL, 1) & 0x1 != 0 { set(RIRBSTS, 1, get(RIRBSTS, 1) | 0x1) }
+}
+
+// The commands in the ring that were not read yet, while the ring runs
+// and the responses are taken.
+fn run() -> void {
+    while get(CORBCTL, 1) & 0x2 != 0 && get(CORBRP, 2) & 0xFF != get(CORBWP, 2) & 0xFF && responses != get(RINTCNT, 2) {
+        const at = (get(CORBRP, 2) + 1) & 0xFF
+        const base = get(CORBLBASE, 4) | (get(CORBLBASE + 4, 4) << 32)
+        set(CORBRP, 2, at)
+        var response: usize = 0
+        if command(word(base + at * 4), &response) && !deaf { respond(response, 0) }
+    }
+}
+
+// The codec says by itself that the plug of the output with that tag
+// changed.
+pub fn unsolicited(tag: usize) -> void { respond(tag << 26, 0x10) }
+
+// What is pending, as INTSTS says it: a stream whose status has a bit
+// its control enables, the response ring's status, each where INTCTL
+// lets it through, and bit 31 when there is one and interrupts are on
+// at all.
+fn pendingWord() -> usize {
+    const enabled = get(INTCTL, 4)
+    var status: usize = 0
+    var index: usize = 0
+    while index < inputs + outputs {
+        const at = SD + SD_EACH * index
+        if get(at + SD_STS, 1) & get(at + SD_CTL, 1) & 0x1C != 0 && enabled & (@intCast(usize, 1) << @intCast(u6, index)) != 0 { status = status | (@intCast(usize, 1) << @intCast(u6, index)) }
+        index += 1
+    }
+    if get(RIRBSTS, 1) & 0x1 != 0 && get(RIRBCTL, 1) & 0x1 != 0 && enabled & 0x40000000 != 0 { status = status | 0x40000000 }
+    if status != 0 && enabled & 0x80000000 != 0 { status = status | 0x80000000 }
+    return status
+}
+
+// Whether the controller raises its interrupt now.
+pub fn pending() -> bool { return pendingWord() & 0x80000000 != 0 }
+
+fn read(address: usize, width: usize) -> usize {
+    const offset = address - BASE
+    if offset + width > ROOM { return 0xFFFFFFFF }
+    if offset == INTSTS { return pendingWord() }
+    return get(offset, width)
+}
+
+fn note(offset: usize, width: usize, value: usize) -> void {
+    if written < WRITES {
+        writtenAt[written] = @intCast(u16, offset & 0xFFFF)
+        writtenWide[written] = @intCast(u8, width)
+        writtenWith[written] = @intCast(u32, value & 0xFFFFFFFF)
+    }
+    written += 1
+}
+
+fn write(address: usize, width: usize, value: usize) -> void {
+    const offset = address - BASE
+    if offset + width > ROOM { return }
+    note(offset, width, value)
+    if offset == GCTL {
+        const was = get(GCTL, 4)
+        set(GCTL, width, if stuck { value & ~@intCast(usize, 0x1) } else { value })
+        // Out of the reset: the codec says it is there.
+        if was & 0x1 == 0 && get(GCTL, 4) & 0x1 != 0 && codecThere { set(STATESTS, 2, get(STATESTS, 2) | 0x1) }
+        return
+    }
+    if offset == STATESTS {
+        set(STATESTS, 2, get(STATESTS, 2) & ~value)
+        return
+    }
+    if offset == GCAP || offset == INTSTS || offset == CORBSIZE || offset == RIRBSIZE { return }
+    if offset == SSYNC {
+        if sync { set(SSYNC, 4, value) }
+        return
+    }
+    if offset == CORBWP {
+        set(CORBWP, 2, value & 0xFF)
+        run()
+        return
+    }
+    if offset == CORBRP {
+        set(CORBRP, 2, value & 0x80FF)
+        return
+    }
+    if offset == CORBCTL {
+        set(CORBCTL, 1, if rings { value & 0x3 } else { 0 })
+        run()
+        return
+    }
+    if offset == RIRBWP {
+        if value & 0x8000 != 0 { set(RIRBWP, 2, 0) }
+        return
+    }
+    if offset == RIRBCTL {
+        set(RIRBCTL, 1, if rings { value & 0x7 } else { 0 })
+        return
+    }
+    if offset == RIRBSTS {
+        const was = get(RIRBSTS, 1)
+        set(RIRBSTS, 1, was & ~value)
+        if was & 0x1 != 0 && get(RIRBSTS, 1) & 0x1 == 0 {
+            responses = 0
+            run()
+        }
+        return
+    }
+    if offset == IRS {
+        // Its valid bit clears when written as 1; its busy bit sends
+        // the immediate command, and the response is there at once.
+        if value & 0x2 != 0 { set(IRS, 2, get(IRS, 2) & ~@intCast(usize, 0x2)) }
+        if value & 0x1 != 0 {
+            var response: usize = 0
+            if command(get(IC, 4), &response) {
+                set(IR, 4, response)
+                set(IRS, 2, get(IRS, 2) | 0x2)
+            }
+        }
+        return
+    }
+    if offset >= SD && offset < SD + SD_EACH * (inputs + outputs) {
+        const index = (offset - SD) / SD_EACH
+        const at = SD + SD_EACH * index
+        const which = offset - at
+        if which == SD_CTL {
+            const was = get(at + SD_CTL, 1)
+            // (The status is the dword's top byte, its three interrupt
+            // bits cleared by ones.)
+            if width == 4 { set(at + SD_STS, 1, get(at + SD_STS, 1) & ~((value >> 24) & 0x1C)) }
+            set(at + SD_CTL, if width == 4 { 3 } else { width }, value)
+            // Told to run: the FIFO is ready; told to stop: it is not.
+            if get(at + SD_CTL, 1) & 0x2 != 0 && !fifoNever {
+                registers[at + SD_STS] = registers[at + SD_STS] | 0x20
+            } else if get(at + SD_CTL, 1) & 0x2 == 0 {
+                registers[at + SD_STS] = registers[at + SD_STS] & 0xDF
+            }
+            if was & 0x1 == 0 && get(at + SD_CTL, 1) & 0x1 != 0 {
+                // Into its reset: every register of the stream as after
+                // the controller's own.
+                var k: usize = 1
+                while k < SD_EACH {
+                    registers[at + k] = 0
+                    k += 1
+                }
+                registers[at] = 0x1
+                playing[index] = 0
+                resets[index] += 1
+            }
+            return
+        }
+        if which == SD_STS {
+            set(at + SD_STS, 1, get(at + SD_STS, 1) & ~(value & 0x1C))
+            return
+        }
+        if which == SD_LPIB { return }
+    }
+    set(offset, width, value)
+}
+
+// The card as the driver reaches it.
+pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write } }
+
+// The controller as after power-on (in its reset, nothing pending), the
+// writes and verbs it saw forgotten. The codec's widgets and what the
+// test asked stay.
+pub fn reset() -> void {
+    var k: usize = 0
+    while k < ROOM {
+        registers[k] = 0
+        k += 1
+    }
+    set(GCAP, 2, (if wide { 0x0001 } else { 0x0000 }) | (inputs << 8) | (outputs << 12))
+    set(CORBSIZE, 1, 0x42)
+    set(RIRBSIZE, 1, 0x42)
+    k = 0
+    while k < STREAMS {
+        resets[k] = 0
+        playing[k] = 0
+        k += 1
+    }
+    responses = 0
+    written = 0
+    verbCount = 0
+}
+
+// Where entry `entry` of the buffer of stream `index` is, by the list
+// the driver gave the stream; null when the driver does not hold the
+// page.
+pub fn entryBytes(index: usize, entry: usize) -> ?[*]u8 {
+    const at = SD + SD_EACH * index
+    const list = get(at + SD_BDLPL, 4) | (get(at + SD_BDLPU, 4) << 32)
+    return reach(word(list + entry * 16) | (word(list + entry * 16 + 4) << 32))
+}
+
+// What the list says of that entry: its length in bytes, and whether an
+// interrupt follows it.
+pub fn entryLength(index: usize, entry: usize) -> usize {
+    const at = SD + SD_EACH * index
+    const list = get(at + SD_BDLPL, 4) | (get(at + SD_BDLPU, 4) << 32)
+    return word(list + entry * 16 + 8)
+}
+pub fn entryInterrupts(index: usize, entry: usize) -> bool {
+    const at = SD + SD_EACH * index
+    const list = get(at + SD_BDLPL, 4) | (get(at + SD_BDLPU, 4) << 32)
+    return word(list + entry * 16 + 12) & 0x1 != 0
+}
+
+// The stream `index` plays the entry it is at to its end: the position
+// moves on (to 0 after the last entry), the status says an entry was
+// completed where the list asks for it. False when the stream does not
+// run, or is held back.
+pub fn complete(index: usize) -> bool {
+    const at = SD + SD_EACH * index
+    if get(at + SD_CTL, 1) & 0x2 == 0 { return false }
+    if get(SSYNC, 4) & (@intCast(usize, 1) << @intCast(u6, index)) != 0 { return false }
+    const entry = playing[index]
+    if entryBytes(index, entry) == null { return false }
+    var position = get(at + SD_LPIB, 4) + entryLength(index, entry)
+    playing[index] = entry + 1
+    if playing[index] > get(at + SD_LVI, 2) || position >= get(at + SD_CBL, 4) {
+        playing[index] = 0
+        position = 0
+    }
+    set(at + SD_LPIB, 4, position)
+    if entryInterrupts(index, entry) { set(at + SD_STS, 1, get(at + SD_STS, 1) | 0x4) }
+    return true
+}
+
+// The number of the first write of `value` to register `offset` since
+// write number `from`; WRITES when there was none.
+pub fn writeOf(offset: usize, value: usize, from: usize) -> usize {
+    var k = from
+    while k < written && k < WRITES {
+        if @intCast(usize, writtenAt[k]) == offset && @intCast(usize, writtenWith[k]) == value { return k }
+        k += 1
+    }
+    return WRITES
+}
+
+// How often register `offset` was written since write number `from`, and
+// whether a verb (with the codec's address) was sent since verb number
+// `from`.
+pub fn writesTo(offset: usize, from: usize) -> usize {
+    var count: usize = 0
+    var k = from
+    while k < written && k < WRITES {
+        if @intCast(usize, writtenAt[k]) == offset { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+pub fn sent(verb: u32, from: usize) -> bool {
+    var k = from
+    while k < verbCount && k < VERBS {
+        if verbs[k] == verb { return true }
+        k += 1
+    }
+    return false
+}
