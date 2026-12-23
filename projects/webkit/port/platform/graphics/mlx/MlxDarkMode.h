@@ -26,10 +26,12 @@ namespace WebCore {
 
 class CoordinatedPlatformLayer;
 class Document;
+class GraphicsContext;
 class GraphicsLayer;
 class GraphicsLayerCoordinated;
 class IntRect;
 class Page;
+class RenderLayerModelObject;
 
 // Whether DOCUMENT is to be left as it is: its root's or its meta
 // color-scheme is "only light", or it is no page (a picture, a drawing, a
@@ -78,6 +80,9 @@ public:
     // The share of what the layers show that was light and is dark now
     // (the largest layer's): whether the page is darkened at all.
     float darkened() const;
+    // What lies in LAYER beneath a thing that covers OWN of it, at POINT
+    // (LAYER's coordinates); false when nothing is known.
+    bool beneath(const GraphicsLayer& layer, SkPoint point, const SkRect& own, MlxDarkPlace&);
 
 private:
     struct Layer {
@@ -88,6 +93,10 @@ private:
         float area { 0 };
         bool blended { false };
         bool filtered { false };
+        // When it was last to be painted again for its ground, how often
+        // that came soon after the time before, and the earliest next one.
+        unsigned repaints { 0 };
+        MonotonicTime repaintNext;
     };
     // What lies beneath a layer, from the top: another's areas, one
     // colour, or a picture.
@@ -99,15 +108,17 @@ private:
         // Less than 1: a veil of one colour over what lies beneath it.
         float alpha { 1 };
     };
-    // A layer's one colour: the author's, what it is now, and when that was
-    // looked for.
+    // A layer's one colour: the author's, what it is now, what it lies on,
+    // and when that was looked for.
     struct Solid {
         SkColor author;
         SkSize size;
         SkColor4f shown;
         uint64_t looked;
+        std::optional<MlxDarkPlace> place { };
     };
-    SkColor4f solid(const GraphicsLayerCoordinated&, const SkColor4f& author);
+    SkColor4f solid(const GraphicsLayerCoordinated&, const SkColor4f& author, bool looks = true);
+    bool repaints(Layer&, MonotonicTime now);
     void collect(const GraphicsLayer&, const SkRect& region, std::vector<Beneath>&);
     void collectTree(const GraphicsLayer&, SkMatrix toIt, SkRect within, unsigned depth, std::vector<Beneath>&);
     void collectOne(const GraphicsLayer&, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>&);
@@ -118,10 +129,12 @@ private:
     HashMap<PlatformLayerIdentifier, std::unique_ptr<Layer>> m_layers;
     HashMap<PlatformLayerIdentifier, Solid> m_solids;
     uint64_t m_look { 1 };
+    // How many layers of one colour ask each for the one beneath it.
+    unsigned m_solidDepth { 0 };
     MlxDarkPalette m_palette;
     // The parts that are to stay (color-scheme: only light), by layer.
     struct Kept {
-        const GraphicsLayer* layer;
+        PlatformLayerIdentifier layer;
         SkRect rect;
     };
     Vector<Kept> m_kept;
@@ -129,6 +142,8 @@ private:
     MonotonicTime m_keptSince;
     bool m_painted { false };
     MonotonicTime m_checked;
+    // How long to wait after a look that took long.
+    Seconds m_pause;
     // Whether a rendering update for the next check is on its way.
     std::shared_ptr<bool> m_waits { std::make_shared<bool>(false) };
 };
@@ -139,10 +154,13 @@ private:
 //     MlxDarkModeCanvas dark(*target);
 //     GraphicsContextSkia context(dark, ...);
 //     view->paint(context, rect);
+// BENEATH: what lies at a point of it (CSS pixels) beneath all that is drawn
+// into it (none: the page's white).
 class MlxDarkModeCanvas {
     WTF_MAKE_NONCOPYABLE(MlxDarkModeCanvas);
 public:
-    explicit MlxDarkModeCanvas(SkCanvas& target);
+    using Beneath = std::function<bool(SkPoint, MlxDarkPlace&)>;
+    explicit MlxDarkModeCanvas(SkCanvas& target, Beneath&& = { });
     ~MlxDarkModeCanvas();
     operator SkCanvas&() { return *m_canvas; }
 
@@ -151,6 +169,24 @@ private:
     SkPictureRecorder m_recorder;
     SkCanvas* m_canvas;
     MlxDarkPage::Recording m_listens { m_canvas };
+    Beneath m_beneath;
+};
+
+// A picture that a view transition takes of RENDERER's layer (RECT of it)
+// into the context TARGET, painted as the page is: into this context, which
+// is TARGET unless the page is painted dark (dom/ViewTransitionMlx.cpp). No
+// script can read it.
+class MlxDarkSnapshot {
+    WTF_MAKE_NONCOPYABLE(MlxDarkSnapshot);
+public:
+    MlxDarkSnapshot(GraphicsContext& target, const RenderLayerModelObject& renderer, const IntRect& rect);
+    ~MlxDarkSnapshot();
+    operator GraphicsContext&() const { return m_context ? *m_context : m_target; }
+
+private:
+    GraphicsContext& m_target;
+    std::unique_ptr<MlxDarkModeCanvas> m_dark;
+    std::unique_ptr<GraphicsContext> m_context;
 };
 
 } // namespace WebCore

@@ -321,6 +321,10 @@ private:
     Lock m_layersLock;
     HashSet<Ref<CoordinatedPlatformLayer>> m_layers WTF_GUARDED_BY_LOCK(m_layersLock);
     HashSet<Ref<CoordinatedPlatformLayer>> m_layersToRemove;
+    // The layer behind a layer (its backdrop filter's), by the identifier of
+    // the one it is behind: GraphicsLayerCoordinated's destructor leaves it
+    // with a pointer to itself.
+    HashMap<PlatformLayerIdentifier, Ref<CoordinatedPlatformLayer>> m_backdrops;
     Lock m_pendingLayersLock;
     HashSet<Ref<CoordinatedPlatformLayer>> m_pendingLayers WTF_GUARDED_BY_LOCK(m_pendingLayersLock);
     HashSet<Ref<CoordinatedPlatformLayer>> m_pendingLayersToRemove WTF_GUARDED_BY_LOCK(m_pendingLayersLock);
