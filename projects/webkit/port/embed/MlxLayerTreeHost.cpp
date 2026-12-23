@@ -11,6 +11,7 @@
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
 #include "AsyncScrollingCoordinator.h"
+#include "BackForwardCache.h"
 #include "Chrome.h"
 #include "CoordinatedImageBackingStore.h"
 #include "Damage.h"
@@ -29,6 +30,9 @@
 #include "NativeImage.h"
 #include "Page.h"
 #include "PlatformDisplay.h"
+#include "RenderLayer.h"
+#include "RenderLayerCompositor.h"
+#include "RenderView.h"
 #include "ScrollableArea.h"
 #include "Scrollbar.h"
 #include "ScrollbarTheme.h"
@@ -2150,10 +2154,9 @@ void MlxLayerTreeHost::stopComposingOnGPU()
 
 // The page taken from the GPU's compositor, given up, to the CPU's: the
 // compositor's thread lets go of all that is the GPU's; the tiles are
-// painted on the CPU; and the page's layers are made anew, by accelerated
-// compositing turned off and on again as WebCore's settings do it, since a
-// layer hands what it holds (its tiles, its images, its size) to a
-// compositor once.
+// painted on the CPU; and the page's layers are made anew, since a layer
+// hands what it holds (its tiles, its images, its size) to a compositor
+// once.
 void MlxLayerTreeHost::goOnOnCPU()
 {
     RefPtr page = m_page.get();
@@ -2193,9 +2196,38 @@ void MlxLayerTreeHost::goOnOnCPU()
     m_scheduledWhileWaitingForRenderer = false;
     m_gpuGone = false;
     wantWholeFrame();
-    page->settings().setAcceleratedCompositingEnabled(false);
-    page->layoutIfNeeded(LayoutOptions::UpdateCompositingLayers);
-    page->settings().setAcceleratedCompositingEnabled(true);
+    // (Those of the pages kept to go back to too: they are loaded again.)
+    BackForwardCache::singleton().removeAllItemsForPage(*page);
+    auto eachView = [&](auto&& function) {
+        Vector<Ref<LocalFrame>> frames;
+        for (RefPtr<WebCore::Frame> frame = &page->mainFrame(); frame; frame = frame->tree().traverseNext()) {
+            if (RefPtr local = dynamicDowncast<LocalFrame>(frame))
+                frames.append(local.releaseNonNull());
+        }
+        // (A frame before the one it is in, which shows its layers.)
+        for (size_t k = frames.size(); k--;) {
+            CheckedPtr view = frames[k]->contentRenderer();
+            if (view && view->layer())
+                function(*view);
+        }
+    };
+    eachView([](RenderView& view) {
+        view.compositor().enableCompositingMode(false);
+        view.compositor().clearBackingForAllLayers();
+    });
+    // (A layer that is not a page's element's, an overlay's, stays as it is
+    // and gives this compositor nothing: it is not shown any more.)
+    {
+        Locker locker { m_layersLock };
+        m_layers.clear();
+    }
+    m_didChangeLayers = true;
+    page->layoutIfNeeded();
+    eachView([](RenderView& view) {
+        view.layer()->setDescendantsNeedUpdateBackingAndHierarchyTraversal();
+        view.layer()->setDescendantsNeedCompositingRequirementsTraversal();
+        view.compositor().updateCompositingLayers(CompositingUpdateType::AfterLayout);
+    });
     updateRendering();
     if (getenv("MLX_TRACE_COMPOSITOR"))
         fprintf(stderr, "compositor on the CPU from here on: %s\n", m_compositingReason.utf8().data());
