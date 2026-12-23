@@ -461,9 +461,19 @@ draws take none; `tests/872` holds the heavy commands to a quarter of it.
 and formats it is told; `tests/870` asks for every vertex format of Vulkan
 1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
 54 things that are not built and holds the refusals. ANGLE gives a context
-of OpenGL ES 2.0 on this driver (WebGL 1, and all that WebKit's compositor
-asks); ES 3.0 wants more than one mip level, array and 3D images, more
-formats and occlusion queries.
+of OpenGL ES 2.0 on this driver, with all that WebKit's compositor asks; ES
+3.0 wants more than one mip level, array and 3D images, more formats and
+occlusion queries.
+
+Vulkan 1.0 demands more than is built, and there is no word in it to say so:
+the limits of an image's levels, layers and sizes are the specification's
+least, vkGetPhysicalDeviceImageFormatProperties answers one level, layer and
+sample, and what goes past that is refused where it is made (an image, a
+pipeline of points or lines), once in the log with the reason. ANGLE does
+not ask. It takes mipmaps, cube maps, points and lines for given, which a
+page's WebGL wants and WebKit's compositor does not: so WebKit's port offers
+no WebGL on this driver (`MLX_WEBGL=1` does, for the tests; projects/webkit/
+PORT.md, "What stands on our own driver").
 
 The graphics queue family (graphics, compute and transfer: family 1),
 the extensions and every format feature are offered only when the card's

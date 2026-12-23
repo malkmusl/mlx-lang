@@ -826,6 +826,30 @@ the first to see the loss. A frame presented directly copies only what
 changed into the window's buffer when that holds the frame before.
 tools/check_voyager_driver.sh runs all of it on Linux.
 
+**What stands on our own driver** (projects/brix/vulkan, "What is reported
+is what is built"), seen on the host's model of the card, not on the card:
+ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
+the compositor draws the pages of the paint check as through lavapipe (16
+pages, no channel further apart than 1). Of the compositing check's 103
+pages, 101 have layers to compose and all are the same within 2 steps, but
+that TextureMapper's tiles on steep planes arrive in another order from run
+to run, on lavapipe too. Voyager scrolls a long page with the CPU
+compositor's pixels; at 3840x1080 a scrolled frame is about 200 draws and
+two submits (the draw, the copy into the window's pages), with nothing
+allocated or mapped. The device lost at any submit ends in the CPU's
+picture.
+
+- Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
+  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
+  images and queries of the driver.
+- WebGL is not offered there: a page that asks is told there is none (one
+  line in the log), as on the CPU's path before. The driver has one level,
+  one layer and one sample an image and draws triangles alone, and ANGLE
+  does not ask a driver for mipmaps, cube maps, points and lines, it takes
+  them for given: a page would find black textures. `MLX_WEBGL=1` gives
+  WebGL 1 as far as it goes, and tools/check_voyager_driver.sh draws the
+  paint check's three WebGL 1 pages with it.
+
 What WebKit has for compositing, and what the port takes:
 
 - **The layers: WebKit's coordinated graphics, as they are.**
@@ -1280,6 +1304,9 @@ system's EGL:
   animated by requestAnimationFrame draws on the frame clock, about 38
   frames a second in Voyager on lavapipe ("What M8's second part
   leaves").
+
+On our own driver (brixOS, the RX 580) a page is offered no WebGL yet
+("What stands on our own driver" above).
 
 tools/check_webkit_mlx_webgl.sh runs WebKit's tests of fast/canvas/webgl
 and webgl (tests/layout/webgl.txt; webcore-dump's `internals.settings`
