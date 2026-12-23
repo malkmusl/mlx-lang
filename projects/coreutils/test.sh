@@ -1185,6 +1185,12 @@ for nl_flags in '' '-ba' '-w4 -s: ' '-nln -w3' '-v10 -i5' '-nrz' '-bn'; do
     /usr/bin/nl $nl_flags "$work_dir/nl1" > "$work_dir/expected"
     cmp "$work_dir/actual" "$work_dir/expected" || fail "nl $nl_flags output differs"
 done
+status=0
+printf 'a\nb\n' | "$bin_dir/nl" -v 9223372036854775807 -i 9223372036854775807 > "$work_dir/actual" 2>&1 || status=$?
+[[ $status -eq 0 ]] || fail 'nl up to the last number'
+status=0
+printf 'a\nb\nc\nd\n' | "$bin_dir/nl" -i 9223372036854775807 > "$work_dir/actual" 2>&1 || status=$?
+[[ $status -eq 1 ]] && grep -q '^nl: line number overflow$' "$work_dir/actual" || fail 'nl past the last number'
 printf 'a\nb' | "$bin_dir/nl" > "$work_dir/actual"
 printf 'a\nb' | /usr/bin/nl > "$work_dir/expected"
 cmp "$work_dir/actual" "$work_dir/expected" || fail 'nl no-trailing-newline differs'
@@ -1564,12 +1570,28 @@ if "$bin_dir/sort" -c "$work_dir/sort1" > /dev/null 2>&1; then
     fail 'sort -c on unsorted input should exit nonzero'
 fi
 
+# Numbers past 64 bits: a field or a character there is none, a size is the
+# whole input, and expr says that a result does not fit.
+huge=99999999999999999999
+for key in "$huge" "1.$huge" "1,2.$huge" "$huge,$huge"; do
+    diff <(timeout 10 "$bin_dir/sort" -k "$key" "$work_dir/sort1") <(/usr/bin/sort -k "$key" "$work_dir/sort1") > /dev/null || fail "sort -k $key output differs"
+done
+(cd "$work_dir" && timeout 10 "$bin_dir/split" -b "$huge" sort1 huge-) || fail 'split -b with a size past 64 bits'
+cmp "$work_dir/sort1" "$work_dir/huge-aa" || fail 'split -b with a size past 64 bits is not one file'
+for sum in '9223372036854775807 + 1' '-9223372036854775807 - 2' '9223372036854775807 * 2' '-9223372036854775808 / -1'; do
+    status=0
+    (set -f; "$bin_dir/expr" $sum) > "$work_dir/actual" 2>&1 || status=$?
+    [[ $status -eq 2 ]] && grep -q 'out of range' "$work_dir/actual" || fail "expr $sum does not say that it is out of range"
+done
+[[ "$("$bin_dir/expr" 9223372036854775806 + 1)" == 9223372036854775807 ]] || fail 'expr up to the largest number'
+
 printf '1 a\n2 b\n3 c\n' > "$work_dir/join1"
 printf '1 x\n2 y\n4 z\n' > "$work_dir/join2"
 diff <("$bin_dir/join" "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join default output differs'
 diff <("$bin_dir/join" -a 1 "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join -a 1 "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join -a 1 output differs'
 diff <("$bin_dir/join" -a1 -a2 "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join -a1 -a2 "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join -a1 -a2 (attached) output differs'
 diff <("$bin_dir/join" -v 1 "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join -v 1 "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join -v 1 output differs'
+diff <(timeout 10 "$bin_dir/join" -o "1.$huge" "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join -o "1.$huge" "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join -o of a field past 64 bits differs'
 diff <("$bin_dir/join" -o 1.1,2.2,1.2 "$work_dir/join1" "$work_dir/join2") <(/usr/bin/join -o 1.1,2.2,1.2 "$work_dir/join1" "$work_dir/join2") > /dev/null || fail 'join -o output differs'
 printf '1:a\n2:b\n' > "$work_dir/join3"
 printf '1:x\n2:y\n' > "$work_dir/join4"

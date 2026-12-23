@@ -194,6 +194,16 @@ static void dates(void)
     printf("later %s difference %lld compare %d equal %d\n", text, (long long)g_date_time_difference(later, date),
         g_date_time_compare(date, later), g_date_time_equal(date, date));
     g_free(text);
+    printf("a time past the last year %d, before the first %d\n", g_date_time_add(date, G_MAXINT64) != NULL, g_date_time_add(date, G_MININT64) != NULL);
+    GMutex mutex;
+    GCond cond;
+    g_mutex_init(&mutex);
+    g_cond_init(&cond);
+    g_mutex_lock(&mutex);
+    printf("woken by a time long past %d\n", g_cond_wait_until(&cond, &mutex, G_MININT64));
+    g_mutex_unlock(&mutex);
+    g_mutex_clear(&mutex);
+    g_cond_clear(&cond);
     GTimeZone *zone = g_time_zone_new_offset(5 * 3600 + 30 * 60);
     GDateTime *shifted = g_date_time_new(zone, 2000, 1, 1, 0, 0, 0);
     text = g_date_time_format_iso8601(shifted);
