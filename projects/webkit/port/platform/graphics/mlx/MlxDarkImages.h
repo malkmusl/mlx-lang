@@ -111,9 +111,10 @@ MlxDarkImageVerdict mlxDarkImage(const SkImage&, const SkRect& source, const Mlx
 MlxDarkImageVerdict mlxDarkImageShader(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>& result);
 
 // What becomes of the shapes between the notes of the SVG image ID: null
-// when nothing is known of it. (Remembered: valid until
-// mlxDarkImagesForget() or until many more were noted.)
-const MlxDarkImageVerdict* mlxDarkVectorImage(uint64_t id, const MlxDarkImagePlace&);
+// when nothing is known of it. (Remembered, and the caller's own share of
+// it: the compositor's thread asks for pictures too, and what is remembered
+// is let go for them at any time.)
+std::shared_ptr<const MlxDarkImageVerdict> mlxDarkVectorImage(uint64_t id, const MlxDarkImagePlace&);
 
 // These three in one, for the pass.
 extern const MlxDarkPictures mlxDarkPictures;

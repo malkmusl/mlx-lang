@@ -9,7 +9,8 @@
 # looks for traces of the dark mode in what a script can read. Each page is
 # painted twice, composed on the GPU as Voyager does and on the processor
 # (MLX_COMPOSITING set: that one alone). Before the pages the rules they
-# rest on, without WebCore: colors.sh and images.sh there.
+# rest on, without WebCore, and what they cost a page made to be dear:
+# colors.sh, images.sh and extremes.sh there.
 #
 #   tools/check_webkit_mlx_dark.sh [--no-build] [-j N] [--program PROGRAM]
 #                                  [--toolchain DIR] [--keep DIR] [PAGE...]
@@ -61,7 +62,7 @@ if [[ ${#chosen[@]} -eq 0 ]]; then
     # (Skia as this tree has it, whatever the toolchain.)
     skia=()
     [[ -f mlx-out/webkit/lib/libSkia.a ]] && skia=(--skia "$repo_root/mlx-out/webkit/lib/libSkia.a")
-    for rules in colors images; do
+    for rules in colors images extremes; do
         "$pages/$rules.sh" --toolchain "$toolchain" "${skia[@]}" > "$work/$rules.log" 2>&1 || { cat "$work/$rules.log" >&2; failed=$(( failed + 1 )); }
         grep "^ok\|^FAIL" "$work/$rules.log"
     done

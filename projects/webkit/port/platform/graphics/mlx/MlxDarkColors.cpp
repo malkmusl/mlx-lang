@@ -461,7 +461,7 @@ size_t MlxDarkPalette::Hash::operator()(const Key& key) const
     return static_cast<size_t>(hash ^ (hash >> 32));
 }
 
-const MlxDarkTone& MlxDarkPalette::tone(const SkColor4f& color)
+MlxDarkTone MlxDarkPalette::tone(const SkColor4f& color)
 {
     SkColor word = mlxDarkWord(color) | 0xFF000000;
     auto& known = m_tones[(word * 0x9e3779b1u) >> 24];

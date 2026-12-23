@@ -97,7 +97,7 @@ struct MlxDarkLook {
 };
 
 // SMALL-print: a bounded number of pixels is read (whole rows, spread over
-// the height: at most about 32,000).
+// the height: about 32,000, or twelve rows of a wide picture).
 MlxDarkLook mlxLookAtPixels(const MlxDarkPixels&);
 
 // How a picture is used (MlxDarkImagePlace without its colours).
