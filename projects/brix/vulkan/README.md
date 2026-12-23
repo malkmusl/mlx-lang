@@ -557,7 +557,7 @@ needed to build:
   for ANGLE's 212 modules, and every one its selection can emit in a few
   operand patterns (`tools/gcn-encoding/main.mlx` lists them; the images',
   the interpolation's, the typed loads', the exports' and the
-  permutations' too), 11744 in all: LLVM must make our words of our text,
+  permutations' too), some 11700 in all: LLVM must make our words of our text,
   and our text of our words. Where llvm-mc is not installed it says so and
   passes.
 
