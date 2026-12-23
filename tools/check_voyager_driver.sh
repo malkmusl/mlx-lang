@@ -62,6 +62,10 @@
 set -uo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
+# to_end READER...: a pipe's reader that stops early (grep -q, head), and after
+# it the pipe read to its end: the writer is not killed by SIGPIPE, which
+# pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).
+to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 webkit=$repo_root
@@ -91,7 +95,7 @@ done
 program=${WEBCORE_DUMP:-$webkit/mlx-out/webkit/mlx/bin/webcore-dump}
 library=$repo_root/mlx-out/lib/host-card/libmlxvulkan.so.1
 # (The library the program names: its RUNPATH-less absolute path.)
-place=$(LC_ALL=C grep -aoE '/[^[:cntrl:][:space:]]*/libmlxvulkan\.so(\.1)?' "$program" 2> /dev/null | sort -u | head -n 1)
+place=$(LC_ALL=C grep -aoE '/[^[:cntrl:][:space:]]*/libmlxvulkan\.so(\.1)?' "$program" 2> /dev/null | sort -u | to_end head -n 1)
 [[ -n "$trial" || -x "$program" ]] || fail "$program is missing: a finished WebKit build (--webkit TREE, or ./mlx build webkit-mlx-webcore-dump)"
 [[ -n "$place" ]] || place=$webkit/mlx-out/lib/libmlxvulkan.so.1
 place=$(readlink -f "$place")
@@ -236,7 +240,7 @@ if "$cc" "${angle_flags[@]}" -c projects/webkit/port/angle/vk_mem_alloc_wrapper.
     timeout 120 "$work/allocations" > "$work/allocations.txt" 2>&1 && cmp -s "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; then
     good "ANGLE's memory out of blocks (allocations.cpp)"
 else
-    bad "ANGLE's memory (allocations.cpp): $( { tail -n 1 "$work/allocations.build"; diff "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; } 2> /dev/null | head -n 3 | tr '\n' ' ')"
+    bad "ANGLE's memory (allocations.cpp): $( { tail -n 1 "$work/allocations.build"; diff "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; } 2> /dev/null | to_end head -n 3 | tr '\n' ' ')"
 fi
 
 # The pages: those named, else the paint tests' (without the WebGL ones,
