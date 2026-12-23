@@ -48,6 +48,7 @@
 #include "IntRect.h"
 #include "IntSize.h"
 #include "PlatformWheelEvent.h"
+#include "port/embed/MlxCardCanvas.h"
 #include <atomic>
 #include <memory>
 #include <optional>
@@ -83,7 +84,7 @@ class ScrollingCoordinator;
 class ScrollingTree;
 class Settings;
 class SkiaPaintingEngine;
-class MlxCardCompositor;
+
 class MlxDisplayLinkObserver;
 
 class MlxLayerTreeHost final : public GraphicsLayerFactory, public CoordinatedPlatformLayer::Client, public DisplayRefreshMonitorFactory, public CanMakeWeakPtr<MlxLayerTreeHost> {
@@ -147,8 +148,9 @@ public:
     // row; what the frame does not cover is cleared), DAMAGE the
     // rectangles that changed since the last take (all of it after a
     // resize or a first take); false when no frame is composed yet.
-    // (INTACT: the pixels hold the frame taken last, of this size: only
-    // what changed since is copied.)
+    // (INTACT: nobody but takes of this size wrote into these pixels, or
+    // into others that frames were taken into: a window's buffers in turn.
+    // Only what these lack of the last frame is copied.)
     bool takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact = false);
     // Whether takeFrame's frame is copied into the pixels by the GPU (the
     // pixels then memory the GPU can import: a wl_shm pool's).
@@ -261,10 +263,11 @@ private:
     void scheduleReadPoll();
     bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
     bool paintLayers(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
-    // The frame composed on the card into PIXELS, FRAMECANVAS's (LAST: the
+    // The frame composed on the card into PIXELS, FRAMECANVAS's (PAGES: the
+    // card may write into them itself, MlxFramePixels; LAST: the
     // frame before, null when there is none), or by the processor what the
     // card does not take.
-    bool paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
+    bool paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, bool pages, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
     // The GPU's compositor (its GL context, TextureMapper and framebuffer,
     // on the compositor thread): the frame of SIZE composed (only its
     // damage when TARGETVALID), the damage in FRAMEDAMAGE; false when its
@@ -380,7 +383,7 @@ private:
     // that goes away (invalidate) waits on the compositor's queue for the
     // frame that paints, and none follows.
     struct Frame {
-        Vector<uint32_t> pixels;
+        MlxFramePixels pixels;
         IntSize size;
 
         // A frame of SIZE, transparent.
@@ -397,6 +400,14 @@ private:
     Frame m_frame;
     Vector<IntRect> m_frameDamage WTF_GUARDED_BY_LOCK(m_frameLock);
     bool m_frameDamageFull WTF_GUARDED_BY_LOCK(m_frameLock) { true };
+    // The pixels frames were taken into, the last first, and where they are
+    // not the frame that was taken last. (The main thread's.)
+    struct Taken {
+        uint32_t* pixels;
+        int stride;
+        SkRegion lacks;
+    };
+    Vector<Taken> m_taken;
     // Whether the next frame may paint only what changed since the last.
     bool m_frameValid WTF_GUARDED_BY_LOCK(m_frameLock) { false };
     // Whether m_frame is to be taken.

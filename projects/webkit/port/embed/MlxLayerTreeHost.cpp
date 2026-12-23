@@ -1666,12 +1666,12 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
     return paintLayers(canvas, frameDamage, targetValid);
 }
 
-bool MlxLayerTreeHost::paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+bool MlxLayerTreeHost::paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, bool pages, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
 {
     mlxBeginFilterFrame();
     auto size = frameCanvas.getBaseLayerSize();
     bool running = paintLayers(m_card->begin(IntSize(size.width(), size.height())), frameDamage, last);
-    m_card->finish(pixels, last, willPaint, [&](const SkPicture& picture) {
+    m_card->finish(pixels, pages, last, willPaint, [&](const SkPicture& picture) {
         MlxCompositingCanvas canvas(frameCanvas, willPaint);
         picture.playback(&canvas);
     });
@@ -1703,7 +1703,7 @@ bool MlxLayerTreeHost::paintLayers(SkCanvas& canvas, std::optional<Damage>& fram
 
 MlxLayerTreeHost::Frame MlxLayerTreeHost::Frame::ofSize(const IntSize& size)
 {
-    return { Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u), size };
+    return { MlxFramePixels(static_cast<size_t>(size.width()) * size.height()), size };
 }
 
 // The frame to be painted: its SIZE, and whether it may paint only what
@@ -1753,7 +1753,7 @@ bool MlxLayerTreeHost::paintTarget(const IntSize& size, bool valid, std::optiona
         completeTarget(region);
     };
     if (m_card && m_card->ready())
-        running = paintFrameOnCard(*surface->getCanvas(), m_target.pixels.mutableSpan().data(), valid ? m_frame.pixels.span().data() : nullptr, damage, willPaint);
+        running = paintFrameOnCard(*surface->getCanvas(), m_target.pixels.mutableSpan().data(), true, valid ? m_frame.pixels.span().data() : nullptr, damage, willPaint);
     else
         running = paintFrame(*surface->getCanvas(), damage, valid, willPaint);
     return painted;
@@ -2050,22 +2050,50 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
     m_newFrame = false;
     if (!m_frameReadable || m_frame.size.isEmpty())
         return false;
-    if (intact && !m_frameDamageFull && m_frame.size == IntSize(width, height)) {
-        // The pixels hold the frame taken before: what changed since, the
-        // damage of the frames composed since, is copied.
-        IntRect whole({ }, m_frame.size);
-        for (auto rect : m_frameDamage) {
-            rect.intersect(whole);
-            for (int y = rect.y(); y < rect.maxY(); ++y)
-                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
+    if (!intact || m_frame.size != IntSize(width, height))
+        m_taken.shrink(0);
+    else {
+        // What changed since the last take, every buffer lacks.
+        auto whole = SkIRect::MakeWH(width, height);
+        SkRegion changed;
+        if (m_frameDamageFull)
+            changed.setRect(whole);
+        else {
+            for (const auto& rect : m_frameDamage)
+                changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+            changed.op(whole, SkRegion::kIntersect_Op);
         }
-        damage = WTF::move(m_frameDamage);
+        for (auto& each : m_taken)
+            each.lacks.op(changed, SkRegion::kUnion_Op);
+        size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+        Taken taken { pixels, stride, SkRegion(whole) };
+        if (index != notFound) {
+            taken = m_taken[index];
+            m_taken.removeAt(index);
+        }
+        // This one lacks them no longer.
+        size_t copied = 0;
+        for (SkRegion::Iterator each(taken.lacks); !each.done(); each.next()) {
+            const auto& rect = each.rect();
+            for (int y = rect.fTop; y < rect.fBottom; ++y)
+                memcpy(pixels + static_cast<size_t>(y) * stride + rect.fLeft, m_frame.pixels.span().data() + static_cast<size_t>(y) * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
+            copied += static_cast<size_t>(rect.width()) * rect.height();
+        }
+        taken.lacks.setEmpty();
+        m_taken.insert(0, WTF::move(taken));
+        if (m_taken.size() > 3)
+            m_taken.shrink(3);
+        if (m_frameDamageFull)
+            damage = { IntRect(0, 0, width, height) };
+        else
+            damage = WTF::move(m_frameDamage);
         m_frameDamage = { };
+        m_frameDamageFull = false;
         if (trace) {
             IntRect bounds;
             for (auto& rect : damage)
                 bounds.unite(rect);
-            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+            fprintf(stderr, "compositor take %.1f ms (%zu pixels copied, %zu rectangles changed, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), copied, damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
         }
         return true;
     }
@@ -2172,7 +2200,7 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
         SkPixmap pixels;
         if (m_card && m_card->ready() && canvas.peekPixels(&pixels) && pixels.colorType() == kN32_SkColorType && pixels.rowBytes() == static_cast<size_t>(size.width()) * 4)
-            m_animationsRunning = paintFrameOnCard(canvas, pixels.writable_addr32(0, 0), nullptr, frameDamage, [](const SkRegion*) { });
+            m_animationsRunning = paintFrameOnCard(canvas, pixels.writable_addr32(0, 0), false, nullptr, frameDamage, [](const SkRegion*) { });
         else
             m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
     }

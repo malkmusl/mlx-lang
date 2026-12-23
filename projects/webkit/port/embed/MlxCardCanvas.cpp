@@ -88,6 +88,15 @@ public:
 
     bool off() const { return m_off.load(); }
 
+    // The pages of frames that go: the card lets go of all it was given
+    // (and takes those that stay again with their next frame).
+    void dropPages()
+    {
+        Locker locker { m_lock };
+        if (m_card)
+            mlxweb_card_drop_windows(m_card);
+    }
+
     uint64_t newKey() { return ownKeys + m_keys++; }
 
     // A frame that goes to the processor, WHY: the first of each reason is
@@ -1080,9 +1089,23 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
                 return refused();
         }
     }
+    // What lies under opaque drawing that comes after it is not painted (a
+    // page's white under its background under its tiles).
+    Vector<bool> hidden(FillWith { }, recorder.ops.size(), false);
+    SkRegion above;
+    for (size_t i = recorder.ops.size(); i--;) {
+        const auto& op = recorder.ops[i];
+        hidden[i] = above.contains(op.box);
+        bool replaces = !op.quad && ((op.flags & MLXWEB_CARD_SPRITE_COPIES) || ((op.flags & MLXWEB_CARD_SPRITE_OPAQUE) && op.scale == 256));
+        if (replaces && !hidden[i] && above.computeRegionComplexity() < 256)
+            above.op(op.box, SkRegion::kUnion_Op);
+    }
     // The masks, then the operations in their order.
     Vector<uint32_t> masks(FillWith { }, recorder.covers.size(), MLXWEB_CARD_FULL);
+    size_t index = 0;
     for (const auto& op : recorder.ops) {
+        if (hidden[index++])
+            continue;
         if (op.image && !putImage(card, *op.image))
             return refused();
         uint64_t source = op.image ? op.image->uniqueID() : 0;
@@ -1125,6 +1148,59 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
             return refused();
     }
     return Outcome::Composed;
+}
+
+// A frame's pixels: pages of 64 KiB, the largest that a card asks for.
+MlxFramePixels::MlxFramePixels(size_t count)
+    : m_count(count)
+{
+    constexpr size_t page = 64 * 1024;
+    size_t bytes = roundUpToMultipleOf<page>(count * sizeof(uint32_t));
+    if (!bytes)
+        return;
+    m_pixels = static_cast<uint32_t*>(fastAlignedMalloc(page, bytes));
+    memset(m_pixels, 0, bytes);
+}
+
+MlxFramePixels::~MlxFramePixels()
+{
+    if (!m_pixels)
+        return;
+    MlxCard::singleton().dropPages();
+    fastFree(m_pixels);
+}
+
+// REGION of the card's picture into PIXELS, whole pages of the frame's
+// size, by the card itself, or read where it is not given them.
+bool MlxCardCompositor::writeInto(uint32_t* pixels, const SkRegion& region)
+{
+    {
+        auto& process = MlxCard::singleton();
+        Locker locker { process.m_lock };
+        size_t card = process.open(m_says);
+        if (!card)
+            return false;
+        uint32_t width = m_size.width();
+        uint32_t height = m_size.height();
+        SkRegion boxes(region);
+        if (region.computeRegionComplexity() > 32)
+            boxes.setRect(region.getBounds());
+        bool written = true;
+        for (SkRegion::Iterator each(boxes); written && !each.done(); each.next()) {
+            const auto& rect = each.rect();
+            int32_t box[4] = { rect.fLeft, rect.fTop, rect.width(), rect.height() };
+            written = mlxweb_card_present(card, m_key, box, pixels, width, width, height);
+        }
+        if (written && mlxweb_card_finish(card)) {
+            mlxweb_card_forget(card, m_key + 1);
+            return true;
+        }
+        if (mlxweb_card_failed(card)) {
+            process.turnOff(nullptr);
+            return false;
+        }
+    }
+    return readInto(pixels, region);
 }
 
 // REGION of the card's picture into PIXELS, which have the frame's size.
@@ -1197,7 +1273,7 @@ static MlxCardDifference compare(const uint32_t* made, const uint32_t* right, si
     return difference;
 }
 
-void MlxCardCompositor::finish(uint32_t* target, const uint32_t* last, NOESCAPE const Function<void(const SkRegion*)>& willPaint, NOESCAPE const Function<void(const SkPicture&)>& play)
+void MlxCardCompositor::finish(uint32_t* target, bool pages, const uint32_t* last, NOESCAPE const Function<void(const SkRegion*)>& willPaint, NOESCAPE const Function<void(const SkPicture&)>& play)
 {
     auto& recorder = *m_recorder;
     auto picture = recorder.end();
@@ -1233,11 +1309,22 @@ void MlxCardCompositor::finish(uint32_t* target, const uint32_t* last, NOESCAPE 
     bool check = checks && composed && (m_checked < 2 || (recorder.kinds & ~m_kindsChecked));
     if (composed && !check) {
         willPaint(recorder.painted ? &region : nullptr);
-        composed = readInto(target, region);
+        composed = pages ? writeInto(target, region) : readInto(target, region);
     }
     if (composed && check) {
         Vector<uint32_t> made(static_cast<size_t>(m_size.width()) * m_size.height());
-        composed = readInto(made.mutableSpan().data(), region);
+        // (By the way the frames after it go.)
+        if (pages) {
+            composed = writeInto(target, region);
+            for (SkRegion::Iterator each(region); composed && !each.done(); each.next()) {
+                const auto& rect = each.rect();
+                for (int y = rect.fTop; y < rect.fBottom; ++y) {
+                    size_t at = static_cast<size_t>(y) * m_size.width() + rect.fLeft;
+                    memcpy(made.mutableSpan().data() + at, target + at, static_cast<size_t>(rect.width()) * 4);
+                }
+            }
+        } else
+            composed = readInto(made.mutableSpan().data(), region);
         play(*picture);
         if (composed) {
             // (Sprites are Skia's to the bit. What is sampled is within

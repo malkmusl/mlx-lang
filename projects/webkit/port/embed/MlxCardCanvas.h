@@ -19,8 +19,10 @@
 #include "IntSize.h"
 #include <memory>
 #include <optional>
+#include <span>
 #include <wtf/Function.h>
 #include <wtf/Noncopyable.h>
+#include <wtf/StdLibExtras.h>
 #include <wtf/TZoneMallocInlines.h>
 #include <wtf/text/WTFString.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -33,6 +35,35 @@ class SkPicture;
 namespace WebCore {
 
 class MlxCardRecorder;
+
+// A frame's pixels, N32 and transparent at first, in whole pages that are
+// theirs alone: the card writes into them itself, and lets go of them
+// before they are given back.
+class MlxFramePixels {
+    WTF_MAKE_NONCOPYABLE(MlxFramePixels);
+public:
+    MlxFramePixels() = default;
+    explicit MlxFramePixels(size_t count);
+    MlxFramePixels(MlxFramePixels&& other)
+        : m_pixels(std::exchange(other.m_pixels, nullptr))
+        , m_count(std::exchange(other.m_count, 0))
+    {
+    }
+    MlxFramePixels& operator=(MlxFramePixels&& other)
+    {
+        std::swap(m_pixels, other.m_pixels);
+        std::swap(m_count, other.m_count);
+        return *this;
+    }
+    ~MlxFramePixels();
+
+    std::span<const uint32_t> span() const { return unsafeMakeSpan(m_pixels, m_count); }
+    std::span<uint32_t> mutableSpan() { return unsafeMakeSpan(m_pixels, m_count); }
+
+private:
+    uint32_t* m_pixels { nullptr };
+    size_t m_count { 0 };
+};
 
 class MlxCardCompositor {
     WTF_MAKE_NONCOPYABLE(MlxCardCompositor);
@@ -51,13 +82,14 @@ public:
     // The canvas a frame of SIZE is painted on, one frame at a time.
     SkCanvas& begin(const IntSize&);
 
-    // What was painted made a frame in TARGET, which has the size's pixels;
+    // What was painted made a frame in TARGET, which has the size's pixels
+    // (written by the card itself when they are MlxFramePixels: PAGES);
     // LAST, the frame before, what the card may lack of it (null when there
     // is none: the frame was painted whole). WILLPAINT is told of the
     // region that is painted into TARGET before it is (null: all of it),
     // and not when nothing was painted; PLAY paints the picture into it by
     // the processor.
-    void finish(uint32_t* target, const uint32_t* last, NOESCAPE const Function<void(const SkRegion*)>& willPaint, NOESCAPE const Function<void(const SkPicture&)>& play);
+    void finish(uint32_t* target, bool pages, const uint32_t* last, NOESCAPE const Function<void(const SkRegion*)>& willPaint, NOESCAPE const Function<void(const SkPicture&)>& play);
 
     // Whether the last frame was the card's.
     bool composed() const { return m_composed; }
@@ -67,6 +99,7 @@ private:
     enum class Outcome : uint8_t { Composed, Refused, Unknown };
     Outcome compose(const uint32_t* last);
     bool readInto(uint32_t* pixels, const SkRegion&);
+    bool writeInto(uint32_t* pixels, const SkRegion&);
 
     bool m_says;
     bool m_composed { false };
