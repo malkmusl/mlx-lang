@@ -453,10 +453,10 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the first triangle's proof.
 
-Tests 865 to 871 are the proof of the rest: small Vulkan programs that draw
+Tests 865 to 872 are the proof of the rest: small Vulkan programs that draw
 and hold every pixel against an answer worked out on the processor (images
 and blending, depth and stencil, draws, descriptor sets and textures,
-threads, vertex formats, refusals). The same programs run on Mesa's
+threads, vertex formats, refusals, the room a command may take). The same programs run on Mesa's
 lavapipe with the same answers:
 
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
