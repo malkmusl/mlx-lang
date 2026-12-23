@@ -156,63 +156,34 @@ def scheme(dark, name=None):
     c.save(name or ("scheme-dark-expected.png" if dark else "scheme-expected.png"))
 
 
+# Forced dark mode's colours of these pages, as the rules of
+# MlxDarkColors.h have them (tests/dark/colors.sh holds the rules): white,
+# the page's ground, is the theme's dark surface; black text on it light;
+# a pale tint a dark one of its hue; what is saturated or dark stays.
+FORCED_DARK = {(255, 255, 255): (0x1e, 0x20, 0x28), (0, 0, 0): (0xed, 0xee, 0xf5), (0xff, 0xe0, 0xa0): (0x51, 0x3b, 0x00)}
+# A picture's part that would vanish on the dark ground is lifted (the
+# image's blue quadrant, 2.0:1 as it is).
+LIFTED = {(0, 0, 255): (0x3e, 0x75, 0xf9)}
+
+
 def forced_dark_colour(colour):
-    """A colour as forced dark paints it (MlxDarkMode.cpp's
-    mlxForcedDarkColor): its OKLab lightness inverted between the dark
-    background's (0.215) and the text's (0.945), its hue and chroma kept
-    (less chroma until it is in sRGB)."""
-    def linear(c):
-        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-    def encoded(c):
-        return 12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
-
-    def to_rgb(l_, a_, b_):
-        l3 = (l_ + 0.3963377774 * a_ + 0.2158037573 * b_) ** 3
-        m3 = (l_ - 0.1055613458 * a_ - 0.0638541728 * b_) ** 3
-        s3 = (l_ - 0.0894841775 * a_ - 1.2914855480 * b_) ** 3
-        return (4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3,
-                -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3,
-                -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3)
-
-    r, g, b = (linear(c / 255) for c in colour)
-    l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b) ** (1 / 3)
-    m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b) ** (1 / 3)
-    s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b) ** (1 / 3)
-    lab = (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-           1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-           0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
-    lightness = 0.215 + (0.945 - 0.215) * (1 - min(max(lab[0], 0), 1))
-    inside = lambda rgb: all(-0.0001 <= c <= 1.0001 for c in rgb)
-    rgb = to_rgb(lightness, lab[1], lab[2])
-    if not inside(rgb):
-        low, high = 0.0, 1.0
-        for _ in range(16):
-            middle = (low + high) / 2
-            if inside(to_rgb(lightness, lab[1] * middle, lab[2] * middle)):
-                low = middle
-            else:
-                high = middle
-        rgb = to_rgb(lightness, lab[1] * low, lab[2] * low)
-    return tuple(round(encoded(min(max(c, 0), 1)) * 255) for c in rgb)
+    return FORCED_DARK.get(colour, colour)
 
 
 def forcedark():
     """forcedark.html with --dark --force-dark: the white canvas, the black
-    Ahem text and the boxes in forced dark's colours; the image (2x,
-    nearest neighbour) with its own pixels, its translucent quadrant over
-    the darkened canvas."""
-    canvas = forced_dark_colour((255, 255, 255))
-    c = Canvas(canvas)
-    text = forced_dark_colour((0, 0, 0))
+    Ahem text and the light box in forced dark's colours, the blue box as
+    it is; the image (2x, nearest neighbour) with its own pixels but the
+    blue ones, its translucent quadrant over the darkened canvas."""
+    c = Canvas(forced_dark_colour((255, 255, 255)))
     for column in (0, 1, 3):
-        c.fill(10 + column * 20, 10, 20, 20, text)
+        c.fill(10 + column * 20, 10, 20, 20, forced_dark_colour((0, 0, 0)))
     c.fill(10, 50, 100, 50, forced_dark_colour((0x33, 0x66, 0xcc)))
     c.fill(130, 50, 100, 50, forced_dark_colour((0xff, 0xe0, 0xa0)))
     for y in range(40):
         for x in range(40):
             r, g, b, a = QUADRANTS[y][x]
-            c.fill(10 + x * 2, 120 + y * 2, 2, 2, (r, g, b), a / 255)
+            c.fill(10 + x * 2, 120 + y * 2, 2, 2, LIFTED.get((r, g, b), (r, g, b)), a / 255)
     c.save("forcedark-forcedark-expected.png")
 
 
@@ -225,9 +196,8 @@ def mediadark():
 
 def composited(dark=False):
     """composited.html: layers translated, scaled, turned, translucent;
-    with --dark --force-dark (DARK) each layer's colours in forced dark's
-    (the layers' contents painted dark), composited over the darkened
-    canvas."""
+    with --dark --force-dark (DARK) over the darkened canvas, their
+    saturated colours as they are."""
     colour = forced_dark_colour if dark else (lambda c: c)
     c = Canvas(colour((255, 255, 255)))
     c.fill(10, 20, 100, 50, colour((255, 0, 0)))
