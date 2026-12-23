@@ -29,10 +29,12 @@ namespace WebCore {
 // The errors the current context holds, all taken: GL_NO_ERROR, or
 // GL_CONTEXT_LOST_KHR when that is among them, or the last. (A context whose
 // device is lost does nothing any more and says so at every call: glFlush
-// here, so that one lost before is heard again.)
-inline GLenum mlxTakeGLError()
+// here, FLUSH, so that one lost before is heard again; what follows a flush
+// or a read of the caller's own needs none.)
+inline GLenum mlxTakeGLError(bool flush = true)
 {
-    glFlush();
+    if (flush)
+        glFlush();
     GLenum found = GL_NO_ERROR;
     for (int i = 0; i < 16; ++i) {
         GLenum error = glGetError();
