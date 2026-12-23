@@ -224,6 +224,40 @@ pub const FLAG_NUMBER: u8 = 64
 // (escape.mlx, hold). No code depends on it.
 pub const FLAG_HANDS_BACK: u8 = 128
 
+// On an add, sub or mul of 64-bit integers: the operation is checked
+// (spec operators.xml, Arithmetic). An unsigned one overflows when it
+// carries or borrows out of the word, a signed one when the result's sign
+// is not the exact result's; the backend reads the processor's flags
+// right after the operation (x86_64: jc or jo to a trap of the function's
+// cold end, AArch64: b.cs, b.cc or b.vs) and the result is the wrapped
+// one where it goes on (--wide-overflow=report). No pass may drop such an
+// instruction as unread, fold it when its constants overflow, or make it
+// a common value of an unchecked one (the flags are part of its
+// identity, optimize.sameValue); none moves an instruction. The lowering
+// sets one of the two (lower.mlx, emitArithmeticPolicy, checkNegation).
+pub const FLAG_CHECKED_UNSIGNED: u8 = 16
+pub const FLAG_CHECKED_SIGNED: u8 = 32
+
+pub fn isChecked(inst: Inst) -> bool {
+    return inst.flags & (FLAG_CHECKED_UNSIGNED | FLAG_CHECKED_SIGNED) != 0 && (inst.opcode == Opcode.add || inst.opcode == Opcode.sub || inst.opcode == Opcode.mul)
+}
+
+// What an unreachable_inst that a failed check jumps to says in its
+// arg0 (NONE: nothing, a place that is not reached): the trap's
+// instruction carries it (x86_64: ud1 with the reason in its operand
+// byte, where a plain trap is ud2; AArch64: udf with the reason as its
+// immediate), and std.crash and the kernel's report read it back.
+pub const TRAP_OVERFLOW: usize = 1
+
+// A place of the code outside the instructions' order (a function's
+// cold end: the traps of its checked operations) and the source it
+// belongs to, for the line table (object/symbol_table.mlx merges them
+// in by offset).
+pub const ColdMark = struct {
+    offset: usize
+    source: usize
+}
+
 pub fn resultOnly(inst: Inst) -> bool {
     return inst.opcode == Opcode.external_value && inst.flags & FLAG_RESULT_ONLY != 0
 }
@@ -466,6 +500,9 @@ pub const Lir = struct {
     tlsImage: usize
     // The call arguments that are borrows (BorrowMark).
     borrowMarks: *BorrowMarks
+    // The cold places of the code (ColdMark), in the order of their
+    // offsets.
+    coldMarks: *vector.Vector
 }
 
 // The largest frame the x86_64 backend enters without its probe.
@@ -496,6 +533,8 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
         const borrow_marks = @ptrCast(*BorrowMarks, allocator.alloc(@sizeOf(BorrowMarks), @alignOf(BorrowMarks)).?)
         borrow_marks.*.length = 0
         borrow_marks.*.capacity = 0
+        const cold_marks = @ptrCast(*vector.Vector, allocator.alloc(@sizeOf(vector.Vector), @alignOf(vector.Vector)).?)
+        vector.Vector.initAt(cold_marks, allocator, @sizeOf(ColdMark), @alignOf(ColdMark), 16)
         return Lir.{
             .instructions = instructions,
             .extraData = extra_data,
@@ -512,6 +551,7 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
             .tlsSize = 0,
             .tlsImage = NONE,
             .borrowMarks = borrow_marks,
+            .coldMarks = cold_marks,
         }
     }
 }
@@ -520,8 +560,12 @@ pub fn init(allocator: Allocator) -> Lir {
     return initCapacity(allocator, 64, 64)
 }
 
+// (An instruction's address by its number: a many-pointer's index, which
+// is address arithmetic. As @intFromPtr(items) + index * @sizeOf(Inst)
+// it was a checked product and a checked sum on every read of an
+// instruction.)
 pub inline fn instAt(lir: *Lir, index: usize) -> *Inst {
-    unsafe { return @ptrFromInt(*Inst, @intFromPtr(lir.*.instructions.*.items) + index * @sizeOf(Inst)) }
+    unsafe { return &@ptrCast([*]Inst, lir.*.instructions.*.items)[index] }
 }
 
 pub fn addInst(lir: *Lir, inst: Inst) -> usize {
@@ -569,7 +613,7 @@ pub inline fn borrowMarkCount(lir: *Lir) -> usize {
 }
 
 pub fn borrowMarkAt(lir: *Lir, index: usize) -> *BorrowMark {
-    unsafe { return @ptrFromInt(*BorrowMark, @intFromPtr(lir.*.borrowMarks.*.items) + index * @sizeOf(BorrowMark)) }
+    unsafe { return &@ptrCast([*]BorrowMark, lir.*.borrowMarks.*.items)[index] }
 }
 
 // Notes that argument `argument` of the call at `call` is a borrow of
@@ -597,6 +641,17 @@ pub fn addBorrowMark(lir: *Lir, call: usize, argument: usize, flags: usize, sour
     mark.*.callee = NONE
     mark.*.keptAt = NONE
     marks.*.length += 1
+}
+
+pub fn addColdMark(lir: *Lir, offset: usize, source: usize) -> void {
+    const mark = ColdMark.{ .offset = offset, .source = source }
+    unsafe { const added = vector.Vector.appendAt(lir.*.coldMarks, @ptrCast([*]const u8, &mark)) }
+}
+
+pub fn coldMarkCount(lir: *Lir) -> usize { return lir.*.coldMarks.*.length }
+
+pub fn coldMarkAt(lir: *Lir, index: usize) -> ColdMark {
+    unsafe { return @ptrCast(*ColdMark, vector.Vector.at(lir.*.coldMarks.*, index)).* }
 }
 
 pub fn sourceOf(lir: *Lir, index: usize) -> usize {
@@ -644,20 +699,20 @@ pub fn addExtra(lir: *Lir, value: usize) -> usize {
         extra_data.*.capacity = capacity
     }
     const index = extra_data.*.length
-    unsafe { @ptrFromInt(*usize, @intFromPtr(extra_data.*.items) + index * @sizeOf(usize)).* = value }
+    unsafe { @ptrCast([*]usize, extra_data.*.items)[index] = value }
     extra_data.*.length += 1
     return index
 }
 
 pub inline fn getExtra(lir: *Lir, index: usize) -> usize {
     unsafe {
-        return @ptrFromInt(*usize, @intFromPtr(lir.*.extraData.*.items) + index * @sizeOf(usize)).*
+        return @ptrCast([*]usize, lir.*.extraData.*.items)[index]
     }
 }
 
 pub fn setExtra(lir: *Lir, index: usize, value: usize) -> void {
     unsafe {
-        @ptrFromInt(*usize, @intFromPtr(lir.*.extraData.*.items) + index * @sizeOf(usize)).* = value
+        @ptrCast([*]usize, lir.*.extraData.*.items)[index] = value
     }
 }
 
@@ -670,7 +725,7 @@ pub fn addSymbol(lir: *Lir, pointer: [*]const u8, length: usize) -> usize {
     }
     const index = symbols.*.length
     unsafe {
-        const destination = @ptrFromInt(*Symbol, @intFromPtr(symbols.*.items) + index * @sizeOf(Symbol))
+        const destination = &@ptrCast([*]Symbol, symbols.*.items)[index]
         destination.*.pointer = pointer
         destination.*.length = length
         destination.*.flags = 0
@@ -685,7 +740,7 @@ pub fn addSymbol(lir: *Lir, pointer: [*]const u8, length: usize) -> usize {
 
 pub fn setSymbolOwner(lir: *Lir, index: usize, pointer: [*]const u8, length: usize) -> void {
     unsafe {
-        const symbol = @ptrFromInt(*Symbol, @intFromPtr(lir.*.symbols.*.items) + index * @sizeOf(Symbol))
+        const symbol = &@ptrCast([*]Symbol, lir.*.symbols.*.items)[index]
         symbol.*.ownerPointer = pointer
         symbol.*.ownerLength = length
     }
@@ -787,20 +842,20 @@ pub fn addGenericModuleSymbol(lir: *Lir, module_id: usize, pointer: [*]const u8,
 
 pub inline fn getSymbol(lir: *Lir, index: usize) -> Symbol {
     unsafe {
-        return @ptrFromInt(*Symbol, @intFromPtr(lir.*.symbols.*.items) + index * @sizeOf(Symbol)).*
+        return @ptrCast([*]Symbol, lir.*.symbols.*.items)[index]
     }
 }
 
 pub fn addSymbolFlags(lir: *Lir, index: usize, flags: usize) -> void {
     unsafe {
-        const symbol = @ptrFromInt(*Symbol, @intFromPtr(lir.*.symbols.*.items) + index * @sizeOf(Symbol))
+        const symbol = &@ptrCast([*]Symbol, lir.*.symbols.*.items)[index]
         symbol.*.flags = symbol.*.flags | flags
     }
 }
 
 pub fn setSymbolSource(lir: *Lir, index: usize, module_id: usize, offset: usize) -> void {
     unsafe {
-        const symbol = @ptrFromInt(*Symbol, @intFromPtr(lir.*.symbols.*.items) + index * @sizeOf(Symbol))
+        const symbol = &@ptrCast([*]Symbol, lir.*.symbols.*.items)[index]
         symbol.*.sourceModule = module_id
         symbol.*.sourceOffset = offset
     }
@@ -1037,6 +1092,7 @@ pub fn deinit(lir: *Lir) -> void {
     vector.Vector.deinit(lir.*.globalAddresses.*)
     vector.Vector.deinit(lir.*.sources.*)
     vector.Vector.deinit(lir.*.codeOffsets.*)
+    vector.Vector.deinit(lir.*.coldMarks.*)
     unsafe {
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.instructions), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.extraData), @sizeOf(vector.Vector), @alignOf(vector.Vector))
@@ -1045,6 +1101,7 @@ pub fn deinit(lir: *Lir) -> void {
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.stringLiterals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globalAddresses), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+        lir.*.allocator.free(@ptrCast([*]u8, lir.*.coldMarks), @sizeOf(vector.Vector), @alignOf(vector.Vector))
         if lir.*.borrowMarks.*.capacity != 0 { lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks.*.items), lir.*.borrowMarks.*.capacity * @sizeOf(BorrowMark), @alignOf(BorrowMark)) }
         lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks), @sizeOf(BorrowMarks), @alignOf(BorrowMarks))
     }

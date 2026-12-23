@@ -166,8 +166,34 @@ the fixtures this page's sibling documents).
   a widening, a store or a call: `add(2147483647, 201)` of two `i32` used
   to come back as 2147483848, above the `i32` maximum, where only the
   unsigned types were checked (`tests/524_narrow_overflow_runtime.mlx`,
-  `tests/run_narrow_overflow.sh`). 64-bit arithmetic is not checked
-  yet: `i64`, `u64`, `isize` and `usize` wrap.
+  `tests/run_narrow_overflow.sh`).
+- **Integers of 64 bits and wider** (`i64`, `u64`, `isize`, `usize`, up
+  to `i128` and `u128`) trap on overflow as the narrower ones do: the
+  operation, then a jump on the processor's flags to one trap at the
+  function's end, which a crash report names "integer overflow" with the
+  function and the line. Checks whose operands cannot overflow are taken
+  out (a counter stepped under its own test, values widened from
+  narrower types, masked ones); the others cost an instruction or a few
+  each time, which shows in loops of nothing but arithmetic. Arithmetic
+  that is meant modulo 2^64 (hashes, generators, lanes of several numbers
+  in one word, address arithmetic) is written `+% -% *%` and is never
+  checked. The compiler's `--wide-overflow=` chooses otherwise for one
+  build: `report` says each overflowing place once (the program's
+  `mlxOverflowReport`, which `std.crash` and the kernel have) and goes on
+  with the wrapped result, which `build.mlx` uses for the kernel and the
+  programs a brixOS image cannot be entered without, for now; `wrap`
+  makes no check at all, as the compiler did before it had one. On
+  AArch64 there is no such check yet: the default there is `wrap`, and
+  the other two are refused (docs/internals/compiler-spec-mismatches.md,
+  OPS-6). The saturating `+| -| *| <<|` of 64-bit integers stop at their
+  bounds at run time as at compile time
+  (`tests/790_wide_saturating_runtime.mlx`); those of the types wider
+  than a word are not written yet (the compiler refuses them).
+  (`tests/684_wide_checked_traps_runtime.mlx`,
+  `tests/791_wide_overflow_runtime.mlx`,
+  `tests/793_wider_overflow_runtime.mlx`,
+  `tests/792_wide_overflow_proven_runtime.mlx`,
+  `tests/run_wide_overflow.sh`, `tools/check_overflow_report.sh`.)
 - **Division by zero** follows the same safe-trap/comptime-compile-error
   split as checked overflow.
 

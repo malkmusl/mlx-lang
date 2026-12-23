@@ -116,7 +116,11 @@ pub export fn gettimeofday(value: usize, zone: usize) -> i32 {
 
 pub export fn settimeofday(value: usize, zone: usize) -> i32 {
     if value == 0 { return 0 }
-    var spec: [2]i64 = [2]i64{ @bitCast(i64, sys.get64(value)), @bitCast(i64, sys.get64(value + 8)) * 1000 }
+    // (tv_usec outside a second is EINVAL, the kernel's answer, before
+    // it is made nanoseconds.)
+    const microseconds = @bitCast(i64, sys.get64(value + 8))
+    if microseconds < 0 || microseconds >= 1000000 { return errno.failWith(sys.EINVAL) }
+    var spec: [2]i64 = [2]i64{ @bitCast(i64, sys.get64(value)), microseconds * 1000 }
     return clock_settime(0, @intFromPtr(&spec))
 }
 
@@ -172,7 +176,23 @@ fn yearDay(year: i64, month: i64, day: i64) -> i64 {
     return tz.daysFromCivil(year, month, day) - tz.daysFromCivil(year, 1, 1)
 }
 
-fn fillTm(seconds: i64, offset: i64, dst: bool, zone_name: usize, tm: usize) -> void {
+// The seconds whose year a struct tm's int holds: the first of the year
+// INT_MIN + 1900 to the last of the year INT_MAX + 1900 (glibc's range
+// too). A time_t outside has no broken-down time: EOVERFLOW.
+const TM_LEAST: i64 = -67768040609740800
+const TM_MOST: i64 = 67768036191676799
+
+fn hasFields(seconds: i64) -> bool { return seconds >= TM_LEAST && seconds <= TM_MOST }
+
+// Fills `tm` for `seconds` in a zone `offset` east of UTC; false, with
+// errno EOVERFLOW and `tm` as it was, when the time has no fields. (A
+// zone's offset is within days: the sum of two numbers in range stays in
+// the word, and is looked at again.)
+fn fillTm(seconds: i64, offset: i64, dst: bool, zone_name: usize, tm: usize) -> bool {
+    if !hasFields(seconds) || offset > 1000000000 || offset < -1000000000 || !hasFields(seconds + offset) {
+        errno.set(sys.EOVERFLOW)
+        return false
+    }
     const civil = tz.civil(seconds + offset)
     sys.putI32(tm + TM_SEC, @intCast(i32, civil.second))
     sys.putI32(tm + TM_MIN, @intCast(i32, civil.minute))
@@ -185,6 +205,7 @@ fn fillTm(seconds: i64, offset: i64, dst: bool, zone_name: usize, tm: usize) -> 
     sys.putI32(tm + TM_ISDST, if dst { 1 } else { 0 })
     sys.put64(tm + TM_GMTOFF, @bitCast(u64, offset))
     sys.putPointer(tm + TM_ZONE, zone_name)
+    return true
 }
 
 var utcName: [4]u8 = [4]u8{ 85, 84, 67, 0 }
@@ -192,7 +213,7 @@ var gmtName: [4]u8 = [4]u8{ 71, 77, 84, 0 }
 var staticTm: [56]u8 = undefined
 
 pub export fn gmtime_r(source: usize, tm: usize) -> usize {
-    fillTm(@bitCast(i64, sys.get64(source)), 0, false, @intFromPtr(&gmtName), tm)
+    if !fillTm(@bitCast(i64, sys.get64(source)), 0, false, @intFromPtr(&gmtName), tm) { return 0 }
     return tm
 }
 
@@ -330,8 +351,13 @@ fn isDaylight(zone: *const tz.Zone, offset: i64) -> bool {
 
 fn localTime(zone: *const tz.Zone, source: usize, tm: usize) -> usize {
     const seconds = @bitCast(i64, sys.get64(source))
+    // (Before the zone's rules count with it.)
+    if !hasFields(seconds) {
+        errno.set(sys.EOVERFLOW)
+        return 0
+    }
     const offset = tz.offsetAt(zone, seconds)
-    fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm)
+    if !fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm) { return 0 }
     return tm
 }
 
@@ -353,7 +379,7 @@ fn fromFields(tm: usize) -> i64 {
 
 pub export fn timegm(tm: usize) -> i64 {
     const seconds = fromFields(tm)
-    fillTm(seconds, 0, false, @intFromPtr(&gmtName), tm)
+    if !fillTm(seconds, 0, false, @intFromPtr(&gmtName), tm) { return -1 }
     return seconds
 }
 
@@ -361,6 +387,12 @@ pub export fn mktime(tm: usize) -> i64 {
     // (As if tzset ran first.)
     const zone = ensureZone(true)
     const local = fromFields(tm)
+    // (Fields that name no time a struct tm holds, ints at their ends:
+    // refused before the zone's rules count with them.)
+    if !hasFields(local) {
+        errno.set(sys.EOVERFLOW)
+        return -1
+    }
     // The offset at the guessed instant, then at the corrected one.
     var offset = tz.offsetAt(zone, local)
     var seconds = local - offset
@@ -380,13 +412,18 @@ pub export fn mktime(tm: usize) -> i64 {
             offset = tz.offsetAt(zone, seconds)
         }
     }
-    fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm)
+    if !fillTm(seconds, offset, isDaylight(zone, offset), zoneName(offset), tm) { return -1 }
     return seconds
 }
 
 pub export fn timelocal(tm: usize) -> i64 { return mktime(tm) }
 
-pub export fn difftime(later: i64, earlier: i64) -> f64 { return @floatFromInt(f64, later - earlier) }
+// (Two times at the ends of time_t are further apart than an i64 says:
+// the difference of times of unlike sign is taken in doubles.)
+pub export fn difftime(later: i64, earlier: i64) -> f64 {
+    if (later < 0) != (earlier < 0) { return @floatFromInt(f64, later) - @floatFromInt(f64, earlier) }
+    return @floatFromInt(f64, later - earlier)
+}
 
 fn dayName(weekday: i64) -> []const u8 {
     match weekday {
@@ -661,7 +698,7 @@ pub export fn asctime(tm: usize) -> usize { return asctime_r(tm, @intFromPtr(&as
 
 pub export fn ctime_r(source: usize, buffer: usize) -> usize {
     var tm: [56]u8 = undefined
-    _ = localtime_r(source, @intFromPtr(&tm))
+    if localtime_r(source, @intFromPtr(&tm)) == 0 { return 0 }
     return asctime_r(@intFromPtr(&tm), buffer)
 }
 

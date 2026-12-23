@@ -350,6 +350,153 @@ pub fn arithmetic(c: *Context, opcode: lir.Opcode, type_id: usize, a: usize, b: 
     return canon(c, type_id, result.0, result.1)
 }
 
+// Whether `v`'s high word is the constant 0 (a word widened as an
+// unsigned one, a small constant): seen in the value itself, a pair of
+// words made here, through the words taken out of such a pair again (a
+// conversion to the same width).
+pub fn highIsZero(c: *Context, v: usize) -> bool {
+    if v == lir.NONE { return false }
+    const inst = lir.getInst(c.*.ir, v)
+    if inst.opcode != lir.Opcode.tuple_literal || inst.arg1 != 2 { return false }
+    var at = lir.getExtra(c.*.ir, inst.arg0 + 1)
+    var steps: usize = 0
+    while steps < 4 {
+        const word = lir.getInst(c.*.ir, at)
+        if word.opcode == lir.Opcode.const_i { return word.arg0 == 0 }
+        if word.opcode != lir.Opcode.tuple_element || word.arg1 > 1 { return false }
+        const pair = lir.getInst(c.*.ir, word.arg0)
+        if pair.opcode != lir.Opcode.tuple_literal || pair.arg1 != 2 { return false }
+        at = lir.getExtra(c.*.ir, pair.arg0 + word.arg1)
+        steps += 1
+    }
+    return false
+}
+
+// Whether the checked operation `opcode` on the wide values `a` and `b`
+// of `type_id`, whose canonical result is `result`, overflowed the
+// type: 1 or 0 in a word, or lir.NONE where it cannot (the lowering
+// traps on it, lower.mlx lowerWideOperator). Found from the operands
+// and the result, as for a 64-bit saturating operator: an unsigned sum
+// below one of its terms, a difference of a larger from a smaller (a
+// u128's are checked by their carry instead: carried); a
+// signed sum whose sign differs from both terms', a difference of terms
+// of different signs whose sign is not the left one's (the canonical
+// top word carries the type's sign at bit 63); a product by its
+// magnitudes (productOverflow); the signed quotient of the smallest
+// value by -1.
+pub fn overflow(c: *Context, opcode: lir.Opcode, type_id: usize, a: usize, b: usize, result: usize) -> usize {
+    const signed = isSignedInteger(c.*.types, type_id)
+    const zero = constant(c, 0)
+    if opcode == lir.Opcode.add {
+        if !signed { return compare(c, lir.CmpPredicate.ult, result, a) }
+        const rh = high(c, result)
+        return cmp(c, lir.CmpPredicate.lt, op(c, lir.Opcode.bit_and, op(c, lir.Opcode.bit_xor, high(c, a), rh), op(c, lir.Opcode.bit_xor, high(c, b), rh)), zero)
+    }
+    if opcode == lir.Opcode.sub {
+        if !signed { return compare(c, lir.CmpPredicate.ult, a, b) }
+        const ah = high(c, a)
+        return cmp(c, lir.CmpPredicate.lt, op(c, lir.Opcode.bit_and, op(c, lir.Opcode.bit_xor, ah, high(c, b)), op(c, lir.Opcode.bit_xor, ah, high(c, result))), zero)
+    }
+    if opcode == lir.Opcode.mul { return productOverflow(c, type_id, a, b, signed) }
+    if opcode == lir.Opcode.div && signed {
+        const ones = allOnes(c)
+        const by_minus_one = op(c, lir.Opcode.bit_and, cmp(c, lir.CmpPredicate.eq, low(c, b), ones), cmp(c, lir.CmpPredicate.eq, high(c, b), ones))
+        return op(c, lir.Opcode.bit_and, isSmallest(c, type_id, a), by_minus_one)
+    }
+    return lir.NONE
+}
+
+// The checked sum or difference of two u128: it overflows exactly when
+// a carry or a borrow leaves the top word, in the addition of the top
+// words or in that of the carry from the low ones, so those two
+// operations are the 64-bit checked ones (lir.FLAG_CHECKED_UNSIGNED: a
+// jump on the processor's carry after each) and nothing else is worked
+// out. Only for the unsigned type of all 128 bits: a narrower one
+// overflows inside the top word, and two signed overflows of the top
+// word's two additions can undo each other (overflow tells those).
+pub fn carried(c: *Context, opcode: lir.Opcode, type_id: usize, a: usize, b: usize) -> usize {
+    const word = types_store.Store.integer(c.*.types, false, 64)
+    const al = low(c, a)
+    const bl = low(c, b)
+    const lo = op(c, opcode, al, bl)
+    const moved = if opcode == lir.Opcode.add { cmp(c, lir.CmpPredicate.ult, lo, al) } else { cmp(c, lir.CmpPredicate.ult, al, bl) }
+    var first = lir.binary(opcode, word, high(c, a), high(c, b))
+    first.flags = lir.FLAG_CHECKED_UNSIGNED
+    var second = lir.binary(opcode, word, add(c, first), moved)
+    second.flags = lir.FLAG_CHECKED_UNSIGNED
+    return pack(c, type_id, lo, add(c, second))
+}
+
+// Whether `type_id` is the type carried() checks: unsigned, 128 bits.
+pub fn carries(c: *Context, type_id: usize) -> bool {
+    return !isSignedInteger(c.*.types, type_id) && bitsOf(c, type_id) >= 128
+}
+
+// Whether the negation of the wide `v` of `type_id` overflowed: of the
+// smallest value of a signed type, of every value but 0 of an unsigned.
+pub fn negationOverflow(c: *Context, type_id: usize, v: usize) -> usize {
+    if isSignedInteger(c.*.types, type_id) { return isSmallest(c, type_id, v) }
+    return cmp(c, lir.CmpPredicate.ne, op(c, lir.Opcode.bit_or, low(c, v), high(c, v)), constant(c, 0))
+}
+
+// Whether the canonical signed `v` is its type's smallest value: the low
+// word 0, the top word the sign bit and its copies above it.
+fn isSmallest(c: *Context, type_id: usize, v: usize) -> usize {
+    const top = bitsOf(c, type_id) - 64
+    const smallest_high = constant(c, 0 -% (@intCast(usize, 1) << @intCast(u6, top - 1)))
+    return op(c, lir.Opcode.bit_and, cmp(c, lir.CmpPredicate.eq, low(c, v), constant(c, 0)), cmp(c, lir.CmpPredicate.eq, high(c, v), smallest_high))
+}
+
+// Whether the product of the wide `a` and `b` is outside `type_id`. The
+// magnitudes' product (the values themselves of an unsigned type) is
+// worked out to its low 128 bits with what was lost above them: both
+// high words not 0, a high half of a cross product, a carry into bit
+// 128. It overflows when bits were lost or the magnitude is above the
+// largest the type holds: 2^N - 1, or signed 2^(N-1) - 1 and one more
+// for a negative product. lir.NONE for two words widened without a sign
+// into 128 bits, whose product always fits.
+fn productOverflow(c: *Context, type_id: usize, a: usize, b: usize, signed: bool) -> usize {
+    const bits = bitsOf(c, type_id)
+    if !signed && bits >= 128 && highIsZero(c, a) && highIsZero(c, b) { return lir.NONE }
+    const zero = constant(c, 0)
+    var al = low(c, a)
+    var ah = high(c, a)
+    var bl = low(c, b)
+    var bh = high(c, b)
+    var negative = zero
+    if signed {
+        const a_mask = maskOf(c, cmp(c, lir.CmpPredicate.lt, ah, zero))
+        const b_mask = maskOf(c, cmp(c, lir.CmpPredicate.lt, bh, zero))
+        const ma = negateIf(c, al, ah, a_mask)
+        const mb = negateIf(c, bl, bh, b_mask)
+        al = ma.0
+        ah = ma.1
+        bl = mb.0
+        bh = mb.1
+        negative = op(c, lir.Opcode.bit_and, op(c, lir.Opcode.bit_xor, a_mask, b_mask), constant(c, 1))
+    }
+    const lo = op(c, lir.Opcode.mul, al, bl)
+    const first = op(c, lir.Opcode.mul, al, bh)
+    const second = op(c, lir.Opcode.mul, ah, bl)
+    const base = mulHigh(c, al, bl)
+    const partial = op(c, lir.Opcode.add, base, first)
+    const hi = op(c, lir.Opcode.add, partial, second)
+    var lost = op(c, lir.Opcode.bit_and, cmp(c, lir.CmpPredicate.ne, ah, zero), cmp(c, lir.CmpPredicate.ne, bh, zero))
+    lost = op(c, lir.Opcode.bit_or, lost, cmp(c, lir.CmpPredicate.ne, op(c, lir.Opcode.bit_or, mulHigh(c, al, bh), mulHigh(c, ah, bl)), zero))
+    lost = op(c, lir.Opcode.bit_or, lost, op(c, lir.Opcode.bit_or, cmp(c, lir.CmpPredicate.ult, partial, base), cmp(c, lir.CmpPredicate.ult, hi, partial)))
+    // The largest magnitude: its low word all ones (and one more: 0),
+    // its top word the type's bits (and the carry of that one more).
+    const top = bits - 64
+    var limit_low = allOnes(c)
+    var limit_high = if top >= 64 { allOnes(c) } else { constant(c, (@intCast(usize, 1) << @intCast(u6, top)) - 1) }
+    if signed {
+        limit_low = op(c, lir.Opcode.add, limit_low, negative)
+        limit_high = op(c, lir.Opcode.add, constant(c, (@intCast(usize, 1) << @intCast(u6, top - 1)) - 1), negative)
+    }
+    const above = op(c, lir.Opcode.bit_or, cmp(c, lir.CmpPredicate.ugt, hi, limit_high), op(c, lir.Opcode.bit_and, cmp(c, lir.CmpPredicate.eq, hi, limit_high), cmp(c, lir.CmpPredicate.ugt, lo, limit_low)))
+    return op(c, lir.Opcode.bit_or, lost, above)
+}
+
 // A wide value of `type_id` shifted by the one-word count `n`.
 pub fn shift(c: *Context, type_id: usize, v: usize, n: usize, left: bool) -> usize {
     const shifted = shiftWords(c, low(c, v), high(c, v), n, left, isSignedInteger(c.*.types, type_id))
