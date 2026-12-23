@@ -1271,9 +1271,10 @@ frame is painted right.
 
 **The moon.** A page of which something is changed that one sees
 (`MlxDarkPage::darkened`, 0.2 percent of it: one light card on a long
-dark page) has a moon in the toolbar, right of the address. A click leaves the site as it is, the moon then an outline; the
-next darkens it again. Both hold at once, without a reload, and are kept
-in voyager.conf.
+dark page) has a moon in the toolbar, right of the address. A click
+leaves the site as it is, the moon then an outline; the next darkens it
+again. Both hold at once, without a reload, and are kept in
+voyager.conf.
 
 **Checks.** projects/webkit/tests/dark/colors.sh holds the colour rules
 without WebCore. tools/check_webkit_mlx_dark.sh paints the small pages of
