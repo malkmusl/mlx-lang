@@ -5533,9 +5533,9 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 *Single-threaded*: (S), (Is). Large.
 
 *Step 19 as built* (2026-12-22; `spec/04-stdlib/sync.xml` is the text;
-`tools/check_std_sync.sh` runs the eleven fixtures on the host.
+`tools/check_std_sync.sh` runs the twelve fixtures on the host.
 **Nothing of it has run on brixOS yet**: `tools/check_brix_sync.sh`, which
-boots ten of them, was waiting for its turn when runs in QEMU were stopped
+boots eleven of them, was waiting for its turn when runs in QEMU were stopped
 (2026-12-22); what it boots builds):
 
 - The typed layer is the files of `std/src/sync/`, named through
@@ -5573,7 +5573,7 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   take only the word layer import `std/src/sync/word.mlx`, which has no
   data (sql, fontconfig, shaping, http, x509, unicode, the WebKit port's
   `http.mlx`).
-- **The held record**: 40 bytes in the thread block at `HELD_AT` = 136
+- **The held record**: 48 bytes in the thread block at `HELD_AT` = 136
   for a thread of std.thread. The main thread has no block as built (RT
   3.2 has "the main thread's is a static"): its record is a static of
   `std/src/sync/held.mlx`, and the main thread is told from its stack
@@ -5662,6 +5662,40 @@ boots ten of them, was waiting for its turn when runs in QEMU were stopped
   half of the first three does run on the host, in step 18's
   `tools/check_brix_waits.sh` (400 random orders pass on this tree); std's
   half, the channels and the regions do not.
+
+*Step 19, review* (2026-12-23). What was wrong, each held by a test that
+failed before:
+
+- **`@bitCast` from bytes in memory gave their address** for every type
+  of words that is no integer (a float, a bool, an enum, a function, an
+  address, a slice, an optional, a wide integer), and the cast to bytes
+  took such a value for an address. The fault is older than the step, but
+  `moveOut` (`std/src/owned/block.mlx`) moves everything out of memory
+  with this cast: `Channel(f64)`, `Channel(fn() -> u8)` and
+  `Mutex(bool, 1).into()` answered garbage. `lower.mlx` loads and stores
+  the words, and refuses such a cast across sizes (E4001): it read past
+  the value in code that needs no `unsafe`
+  (`tests/threads/bitcast_words_runtime.mlx`, `e4001_bitcast_size.mlx`,
+  a probe in `tools/ensure_compiler.sh`).
+- **A `Ref(T)` made addresses in safe code.** Its test for a plain T let
+  `@immutable` and `@shared` addresses, functions and sealed types
+  through, and a Ref is a number anybody writes: `Ref(usize)` to write,
+  `Ref(@immutable(*const u64))` with the same offset to read, and rule R8
+  was gone. T is held to numbers, bools, enums and what is made of them.
+- **`Channel(T).init`** multiplied without a look at the end of a usize:
+  a `Channel(u64)` of 2^61 + 1 places was a block of 8 bytes that took
+  every item. It is OutOfMemory now. A channel of items with no bytes
+  was OutOfMemory and is a channel now, and a channel of `@immutable`
+  addresses compiles (the borrow rules took the item for a view into the
+  ring's memory).
+- **`Condition.broadcast` had no end of its own**: a waiter whose
+  condition is still not met waits again at once, and the same broadcast
+  woke it again (1,637 wakes for 16 threads in one run). A wait list
+  counts its records, and a broadcast grants as many as there were.
+- **The seventeenth held level** stayed the highest one after its lock
+  was let go, so taking it again ended a correct program. The record
+  names the 16 highest levels now, not the first 16, in 48 bytes
+  (`tests/threads/sync_held.mlx`).
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 

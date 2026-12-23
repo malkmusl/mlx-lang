@@ -27,20 +27,24 @@ const main_stack = @import("./main_stack.mlx")
 // The level of a lock under which no other is taken.
 pub const LEAF: u16 = 0xFFFF
 
-// How many held levels a record names; a thread that holds more is
-// checked against the highest of them all the same (`top`).
+// How many held levels a record names: the highest ones. Of a thread
+// that holds more, the lowest are counted, and of those the highest is
+// known until it is let go: a lock is refused for a level that is held,
+// never for one that was.
 pub const NAMED: usize = 16
 
 pub const Held = struct {
     count: u32                  // the typed locks held
-    top: u32                    // the highest held level and 1 (0: none held)
-    levels: [16]u16             // the first NAMED of them, in the order taken
+    top: u32                    // the highest held level known and 1 (0: none)
+    named: u32                  // how many of them `levels` names
+    below: u32                  // the highest of the others and 1 (0: none, or not known)
+    levels: [16]u16             // in the order taken
 
-    pub fn init() -> Held { return Held.{ .count = 0, .top = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } }
+    pub fn init() -> Held { return Held.{ .count = 0, .top = 0, .named = 0, .below = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } }
 }
 
 // The main thread's.
-var mainHeld: Held = Held.{ .count = 0, .top = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
+var mainHeld: Held = Held.{ .count = 0, .top = 0, .named = 0, .below = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
 
 // The calling thread's record: null on a foreign thread.
 pub fn record() -> ?*Held {
@@ -72,34 +76,39 @@ pub fn drop(level: u16) -> void {
     const mine = record()
     if mine == null { return }
     const held = mine.?
-    if held.*.count == 0 { return }
-    const named = if held.*.count > 16 { 16 } else { @intCast(usize, held.*.count) }
-    held.*.count -= 1
     // The last one taken at this level, of those named.
-    var at = named
-    var found = false
+    var at = @intCast(usize, held.*.named)
     while at > 0 {
+        if held.*.levels[at - 1] == level { break }
         at -= 1
-        if held.*.levels[at] == level {
-            found = true
-            break
-        }
     }
-    // (One past the named ones: the named stay, and `top` with them.)
-    if !found { return }
-    while at + 1 < named {
-        held.*.levels[at] = held.*.levels[at + 1]
-        at += 1
+    if at != 0 {
+        strike(held, at - 1)
+    } else {
+        // One of the others, or none of this thread's.
+        if held.*.count == held.*.named { return }
+        if held.*.below == @intCast(u32, level) + 1 { held.*.below = 0 }
     }
-    if held.*.count >= 16 { return }
-    var top: u32 = 0
+    held.*.count -= 1
+    if held.*.count == held.*.named { held.*.below = 0 }
+    var top = held.*.below
     at = 0
-    while at < @intCast(usize, held.*.count) {
+    while at < @intCast(usize, held.*.named) {
         const one = @intCast(u32, held.*.levels[at]) + 1
         if one > top { top = one }
         at += 1
     }
     held.*.top = top
+}
+
+// The level at `index` named no more.
+fn strike(held: *Held, index: usize) -> void {
+    held.*.named -= 1
+    var at = index
+    while at < @intCast(usize, held.*.named) {
+        held.*.levels[at] = held.*.levels[at + 1]
+        at += 1
+    }
 }
 
 // Before a wait for another thread (a sibling wait, a join): the thread
@@ -125,7 +134,25 @@ pub fn count() -> u32 {
 }
 
 fn push(held: *Held, level: u16) -> void {
-    if held.*.count < 16 { held.*.levels[@intCast(usize, held.*.count)] = level }
+    if held.*.named == 16 {
+        // The lowest of the seventeen is named no more.
+        var lowest: usize = 0
+        var at: usize = 1
+        while at < 16 {
+            if held.*.levels[at] < held.*.levels[lowest] { lowest = at }
+            at += 1
+        }
+        var out = level
+        if held.*.levels[lowest] < level {
+            out = held.*.levels[lowest]
+            strike(held, lowest)
+        }
+        if @intCast(u32, out) + 1 > held.*.below { held.*.below = @intCast(u32, out) + 1 }
+    }
+    if held.*.named < 16 {
+        held.*.levels[@intCast(usize, held.*.named)] = level
+        held.*.named += 1
+    }
     held.*.count += 1
     const one = @intCast(u32, level) + 1
     if one > held.*.top { held.*.top = one }
@@ -170,8 +197,14 @@ fn order(level: u16, top: u32) -> void {
 // The wait-under-a-lock trap (behind MLX-E7016).
 fn waits(top: u32) -> void {
     var line: [224]u8 = undefined
-    var at = text.append(&line, 0, 224, "std.sync: a wait for another thread while a typed lock is held (level ")
-    at = level_text(&line, at, 224, top - 1)
+    var at = text.append(&line, 0, 224, "std.sync: a wait for another thread while a typed lock is held (")
+    if top == 0 {
+        // (Only locks past the named ones, and the highest let go.)
+        at = text.append(&line, at, 224, "one of more than 16 at once")
+    } else {
+        at = text.append(&line, at, 224, "level ")
+        at = level_text(&line, at, 224, top - 1)
+    }
     at = text.append(&line, at, 224, ")")
     at = thread_text(&line, at, 224)
     fail(line[0..at])
