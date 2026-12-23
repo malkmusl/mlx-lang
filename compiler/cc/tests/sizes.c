@@ -7,13 +7,18 @@
    that name no time_t, the distance of the two ends of time_t, a number
    scanned from more digits than a long has, a seek the system refuses
    after reading ahead, a deadline whose nanoseconds are no part of a
-   second. */
+   second. And the smallest numbers' amounts, a printf width or precision
+   of more digits than an int has, output longer than an int counts, a
+   strftime width of any length, a block of 2^64 bytes to write. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <malloc.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <string.h>
 #include <time.h>
 #include <stdint.h>
@@ -26,6 +31,14 @@
 void *pvalloc(size_t size);
 void *sbrk(intptr_t increment);
 int futimes(int descriptor, const struct timeval times[2]);
+
+static int formatted(char *room, size_t size, const char *pattern, ...) {
+    va_list list;
+    va_start(list, pattern);
+    int made = vsnprintf(room, size, pattern, list);
+    va_end(list);
+    return made;
+}
 
 int main(void) {
     errno = 0;
@@ -120,5 +133,36 @@ int main(void) {
     until.tv_sec = 0;
     printf(" %d\n", pthread_cond_timedwait(&condition, &mutex, &until) == ETIMEDOUT);
     pthread_mutex_unlock(&mutex);
+
+    volatile int least = INT_MIN;
+    volatile long least_long = LONG_MIN;
+    printf("abs %d %ld %lld %jd\n", abs(least), labs(least_long), llabs(least_long), imaxabs(least_long));
+
+    static const char *const patterns[] = {
+        "%99999999999999999999999d", "%.99999999999999999999999d", "%2147483648d", "%.18446744073709551615x",
+        "%-99999999999999999999s", "%2147483647d", "%.2147483647d", "%2147483646d%d", "%2147483647d%d", "%99999999999999999999f",
+    };
+    for (int i = 0; i < 10; i++) {
+        char room[32];
+        errno = 0;
+        int made = formatted(room, sizeof room, patterns[i], 1, 2);
+        printf("width %s %d %d\n", patterns[i], made, made < 0 && errno == EOVERFLOW);
+    }
+
+    memset(&fields, 0, sizeof fields);
+    fields.tm_year = 100; fields.tm_mday = 1;
+    char stamp[32];
+    size_t stamped_length = strftime(stamp, sizeof stamp, "%99999999999999999999d", &fields);
+    printf("strftime %zu", stamped_length);
+    stamped_length = strftime(stamp, sizeof stamp, "%_10Y", &fields);
+    printf(" %zu %s", stamped_length, stamp);
+    fields.tm_gmtoff = LONG_MIN;
+    stamped_length = strftime(stamp, sizeof stamp, "%z", &fields);
+    printf(" %zu %s\n", stamped_length, stamp);
+
+    file = tmpfile();
+    printf("fwrite %zu\n", fwrite("a", SIZE_MAX / 2 + 1, 2, file));
+    fclose(file);
+    printf("killpg %d\n", killpg(INT_MIN, 0));
     return 0;
 }
