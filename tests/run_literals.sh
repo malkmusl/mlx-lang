@@ -10,7 +10,9 @@
 # tests/895_integer_literal_float_runtime.mlx runs (an integer literal
 # where a float is wanted is that float) and
 # tests/896_integer_literal_typed_runtime.mlx (one beside an integer is a
-# value of its type, the smallest and the largest too), and the programs in
+# value of its type, the smallest and the largest too) and
+# tests/897_wide_branch_values_runtime.mlx (one given to an i128 or u128,
+# and values of several words out of an if and a match), and the programs in
 # tests/support/literal_values_invalid, a number its place does not hold,
 # are rejected.
 #
@@ -48,6 +50,7 @@ run 302_string_escapes_runtime "\\xHH, \\u{H..H}, the old escapes and character 
 run 303_slice_address_runtime "a slice stored through its address keeps its length"
 run 895_integer_literal_float_runtime "an integer literal is the f32 or f64 its place wants, exactly"
 run 896_integer_literal_typed_runtime "an integer literal beside an integer, in a match and in a range is a value of that type, up to its bounds"
+run 897_wide_branch_values_runtime "a literal given to an i128 is that number, and an if and a match give every word of their value"
 
 fixtures=escapes_invalid
 expect() {

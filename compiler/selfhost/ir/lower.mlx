@@ -4199,7 +4199,8 @@ fn lowerFloatLiteral(builder: *LirBuilder, main_token: usize) -> usize {
 // `@floatCast`; otherwise the f32 would read the low half of the f64 bits.
 // The type a `return` converts its value to: in a function returning an
 // error union, a value that is neither an error nor a union is the
-// payload (an f64 literal narrows to an `!f32`'s f32).
+// payload (an f64 literal narrows to an `!f32`'s f32), and an error is
+// returned as one (ret_error).
 fn returnValueType(builder: *LirBuilder, value_node: usize) -> usize {
     const return_type = builder.*.currentReturnType
     if return_type == lir.NONE || return_type == 0 || value_node == ast.NONE { return return_type }
@@ -4208,7 +4209,8 @@ fn returnValueType(builder: *LirBuilder, value_node: usize) -> usize {
     const value_type = expressionType(builder, value_node)
     if value_type == 0 { return return_type }
     const value_kind = types_store.Store.get(builder.*.typeStore, value_type).*.kind
-    if value_kind == types_store.Kind.error_set || value_kind == types_store.Kind.error_union { return return_type }
+    if value_kind == types_store.Kind.error_set { return value_type }
+    if value_kind == types_store.Kind.error_union { return return_type }
     return union_type.*.rhs
 }
 
@@ -4231,6 +4233,7 @@ const Placement = enum(u8) {
 // an f32 and a value an optional or a wide integer comes after
 // (narrowFloat, widenToType).
 fn lowerNodeAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
+    if isErrorUnionType(builder, wanted) { return lowerAsErrorUnion(builder, node_index, wanted) }
     if !mayBeUntyped(builder, node_index) || !takesNumber(builder, wanted) { return lowerNode(builder, node_index) }
     if placement(builder, expressionType(builder, node_index), wanted) == Placement.unchanged { return lowerNode(builder, node_index) }
     const node = ast_store.Store.get(getNodes(builder), node_index)
@@ -4249,6 +4252,47 @@ fn lowerNodeAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize 
     }
     const restored = lir.setSource(builder.*.lir, before)
     return value
+}
+
+fn isErrorUnionType(builder: *LirBuilder, type_id: usize) -> bool {
+    return type_id != 0 && type_id < builder.*.typeStore.*.types.*.length && types_store.Store.get(builder.*.typeStore, type_id).*.kind == types_store.Kind.error_union
+}
+
+// The value of `node_index` given where an error union is taken other
+// than by `return`: a union as it is, a value of its payload's type as
+// the tag 0 and the value's words, an error as the tag and zeros. (The
+// value alone was the tag: `const e: E!u32 = 3` was the error 3, and so
+// was the 5 of `if c { f() } else { 5 }`.)
+fn lowerAsErrorUnion(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
+    const given = expressionType(builder, node_index)
+    if given == 0 || given == wanted || isErrorUnionType(builder, given) || isUndefined(builder, node_index) { return lowerNode(builder, node_index) }
+    const payload_type = types_store.Store.get(builder.*.typeStore, wanted).*.rhs
+    const failed = types_store.Store.get(builder.*.typeStore, given).*.kind == types_store.Kind.error_set
+    const value = if failed { lowerNode(builder, node_index) } else { widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, node_index, payload_type), payload_type), payload_type) }
+    if value == lir.NONE { return value }
+    const words = typeWordCount(builder, wanted)
+    const zero = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
+    const extra_start = builder.*.lir.*.extraData.*.length
+    lir.addExtra(builder.*.lir, if failed { value } else { zero })
+    var word: usize = 1
+    while word < words {
+        lir.addExtra(builder.*.lir, if failed { zero } else { value })
+        word += 1
+    }
+    if !failed && words > 2 {
+        word = 1
+        while word < words {
+            var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+            extract.arg0 = value
+            extract.arg1 = word - 1
+            lir.setExtra(builder.*.lir, extra_start + word, lir.addInst(builder.*.lir, extract))
+            word += 1
+        }
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, wanted)
+    result.arg0 = extra_start
+    result.arg1 = words
+    return lir.addInst(builder.*.lir, result)
 }
 
 // Whether the value of `node_index` can be a number of no type yet, by
@@ -4279,15 +4323,17 @@ fn numberIn(builder: *LirBuilder, type_id: usize) -> usize {
 }
 
 // What a value of the type `given` where a `wanted` is taken is there: a
-// comptime integer (also one in a tuple) is converted to a float, and
-// checked against an integer type; any other value is what it is.
+// comptime integer (also one in a tuple) is converted to a float and to an
+// integer of several words, and checked against another integer type; any
+// other value is what it is.
 fn placement(builder: *LirBuilder, given: usize, wanted: usize) -> Placement {
     if given == 0 || given == wanted || given >= builder.*.typeStore.*.types.*.length || !takesNumber(builder, wanted) { return Placement.unchanged }
     const source = types_store.Store.get(builder.*.typeStore, given)
     const target = types_store.Store.get(builder.*.typeStore, numberIn(builder, wanted))
     if source.*.kind == types_store.Kind.comptime_int_type {
         if target.*.kind == types_store.Kind.float || target.*.kind == types_store.Kind.comptime_float_type { return Placement.converted }
-        return if target.*.kind == types_store.Kind.integer { Placement.checked } else { Placement.unchanged }
+        if target.*.kind != types_store.Kind.integer { return Placement.unchanged }
+        return if target.*.bits > 64 { Placement.converted } else { Placement.checked }
     }
     if source.*.kind != types_store.Kind.tuple || target.*.kind != types_store.Kind.tuple || source.*.extraLength != target.*.extraLength { return Placement.unchanged }
     var result = Placement.unchanged
@@ -4307,16 +4353,22 @@ fn isUntypedInteger(builder: *LirBuilder, node_index: usize) -> bool {
 }
 
 // The comptime integer (or the named tuple holding one) at `node_index`
-// as the number a `wanted` takes: a float's bits, worked out now, or the
-// integer as it is written. One that is no such float exactly or that the
-// integer type does not hold, and one given to a float that is worked out
-// where the program runs, is said (the 0 in its place goes nowhere: the
-// build stops).
+// as the number a `wanted` takes: a float's bits, worked out now, the
+// words of an integer wider than 64 bits (0xffffffffffffffff given to an
+// i128 is no -1), or the integer as it is written. One that is no such
+// float exactly or that the integer type does not hold, and one given to
+// a float that is worked out where the program runs, is said (the 0 in
+// its place goes nowhere: the build stops).
 fn lowerIntegerAs(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     const number = numberIn(builder, wanted)
     const target = types_store.Store.get(builder.*.typeStore, number)
-    if placement(builder, expressionType(builder, node_index), wanted) == Placement.checked {
-        const fitted = comptime_module.coerce(builder.*.typeStore, lowerComptimeValue(builder, node_index), number)
+    if target.*.kind == types_store.Kind.integer {
+        const known = lowerComptimeValue(builder, node_index)
+        const fitted = comptime_module.coerce(builder.*.typeStore, known, number)
+        if isWideType(builder, number) && known.kind == comptime_value.Kind.integer && !comptime_module.isError(fitted) {
+            const word_type = types_store.Store.integer(builder.*.typeStore, comptime_module.isNegative(builder.*.typeStore, known), 64)
+            return wideOperand(builder, lir.addInst(builder.*.lir, lir.constI(word_type, @bitCast(usize, known.integer))), word_type, number)
+        }
         // (One whose own value is wrong is reported as it is lowered.)
         if fitted.typeId != number || !comptime_module.isError(fitted) { return lowerNode(builder, node_index) }
         recordFailureWith(builder, firstTokenOf(builder, node_index), Failure.comptime_fault, fitted)
@@ -4458,13 +4510,14 @@ fn lowerStringLiteral(builder: *LirBuilder, main_token: usize) -> usize {
 
 // `wanted`, when not 0, is the tuple type the literal is given to, which
 // has a number type where the literal has a comptime integer: those
-// elements are lowered for it, and the value has `wanted`'s floats.
+// elements are lowered for it, and the value has `wanted`'s floats and
+// wide integers.
 fn lowerTupleLiteral(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     const nodes = getNodes(builder)
     const node = ast_store.Store.get(nodes, node_index)
     const own_type = expressionType(builder, node_index)
     var literal_type = own_type
-    if placement(builder, own_type, wanted) == Placement.converted { literal_type = floatsPlaced(builder, own_type, numberIn(builder, wanted)) }
+    if placement(builder, own_type, wanted) == Placement.converted { literal_type = numbersPlaced(builder, own_type, numberIn(builder, wanted)) }
     var physical_count: usize = 0
     var physical_child = node.lhs
     var physical_child_count: usize = 0
@@ -4516,9 +4569,10 @@ fn elementType(builder: *LirBuilder, tuple_type: usize, index: usize, node_index
     return types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, tuple_type).*.extraStart + index)
 }
 
-// The tuple type `given` with the float of `wanted` at each place where it
-// has a comptime integer and that a float (in a tuple of tuples too).
-fn floatsPlaced(builder: *LirBuilder, given: usize, wanted: usize) -> usize {
+// The tuple type `given` with the float or the wide integer of `wanted` at
+// each place where it has a comptime integer and that one of them (in a
+// tuple of tuples too).
+fn numbersPlaced(builder: *LirBuilder, given: usize, wanted: usize) -> usize {
     const count = types_store.Store.get(builder.*.typeStore, given).*.extraLength
     const elements_start = builder.*.typeStore.*.extraIds.*.length
     var element: usize = 0
@@ -4530,7 +4584,7 @@ fn floatsPlaced(builder: *LirBuilder, given: usize, wanted: usize) -> usize {
     while element < count {
         var placed = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, given).*.extraStart + element)
         const place = types_store.Store.extraAt(builder.*.typeStore, types_store.Store.get(builder.*.typeStore, wanted).*.extraStart + element)
-        if placement(builder, placed, place) == Placement.converted { placed = if isTupleType(builder, placed) { floatsPlaced(builder, placed, numberIn(builder, place)) } else { numberIn(builder, place) } }
+        if placement(builder, placed, place) == Placement.converted { placed = if isTupleType(builder, placed) { numbersPlaced(builder, placed, numberIn(builder, place)) } else { numberIn(builder, place) } }
         types_store.Store.setExtra(builder.*.typeStore, elements_start + element, placed)
         element += 1
     }
@@ -6159,9 +6213,9 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
         return lowerNode(builder, argument)
     }
     if kind == builtins.Kind.ptrCast || kind == builtins.Kind.ptrFromInt || kind == builtins.Kind.intCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.enumFromInt || kind == builtins.Kind.floatCast || kind == builtins.Kind.floatFromInt || kind == builtins.Kind.intFromFloat || kind == builtins.Kind.alignCast {
-        const value = lowerNode(builder, argument)
-        if value == lir.NONE { return lir.NONE }
         const result_type_id = expressionType(builder, node_index)
+        const value = if kind == builtins.Kind.intCast && isWideType(builder, result_type_id) { lowerNodeAs(builder, argument, result_type_id) } else { lowerNode(builder, argument) }
+        if value == lir.NONE { return lir.NONE }
         const source_type_id = expressionType(builder, argument)
         if kind == builtins.Kind.bitCast {
             if castsAcrossSizes(builder, source_type_id, result_type_id) {
@@ -9064,16 +9118,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
 
     const result_type_id = resultType(builder, node_index, wanted)
     const branch_type_id = if wanted != 0 { wanted } else { result_type_id }
-    var has_secondary_result = false
-    if result_type_id != 0 {
-        const result_type = types_store.Store.get(builder.*.typeStore, result_type_id)
-        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || ((isTaggedOptional(builder, result_type_id) || isWideType(builder, result_type_id)) && typeWordCount(builder, result_type_id) == 2)
-    }
-    const result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
-    var secondary_result_address = lir.NONE
-    if has_secondary_result {
-        secondary_result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
-    }
+    const place = resultPlace(builder, result_type_id)
     const then_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     const else_block = builder.*.blockCounter
@@ -9089,25 +9134,8 @@ fn lowerIf(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     // 1.0 } else { x }` with an f32 x is that f32. Its f64 bits were
     // stored in the four bytes of an f32: 0.0.)
     var then_value = widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, n.rhs, branch_type_id), result_type_id), result_type_id)
-    if then_value != lir.NONE && has_secondary_result && typeWordCount(builder, valueType(builder, then_value)) == 1 && valueType(builder, then_value) != result_type_id { then_value = widenToType(builder, then_value, result_type_id) }
-    if then_value != lir.NONE {
-        var then_store = lir.initInst(lir.Opcode.store, lir.NONE)
-        then_store.arg0 = result_address
-        then_store.arg1 = then_value
-        then_store.arg2 = storageWidth(builder, result_type_id)
-        addStore(builder, then_store)
-        if has_secondary_result {
-            var then_extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
-            then_extract.arg0 = then_value
-            then_extract.arg1 = 1
-            const then_secondary = lir.addInst(builder.*.lir, then_extract)
-            var then_secondary_store = lir.initInst(lir.Opcode.store, lir.NONE)
-            then_secondary_store.arg0 = secondary_result_address
-            then_secondary_store.arg1 = then_secondary
-            then_secondary_store.arg2 = 8
-            lir.addInst(builder.*.lir, then_secondary_store)
-        }
-    }
+    if then_value != lir.NONE && place.words > 1 && typeWordCount(builder, valueType(builder, then_value)) == 1 && valueType(builder, then_value) != result_type_id { then_value = widenToType(builder, then_value, result_type_id) }
+    if then_value != lir.NONE { storeResult(builder, place, then_value, storageWidth(builder, result_type_id)) }
     lir.addInst(builder.*.lir, lir.branch(end_block))
 
     // Else block
@@ -9115,53 +9143,19 @@ fn lowerIf(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     var else_value = lir.NONE
     if n.extra != ast.NONE {
         else_value = widenToType(builder, narrowFloat(builder, lowerNodeAs(builder, n.extra, branch_type_id), result_type_id), result_type_id)
-        if else_value != lir.NONE {
-            var else_store = lir.initInst(lir.Opcode.store, lir.NONE)
-            else_store.arg0 = result_address
-            else_store.arg1 = else_value
-            else_store.arg2 = storageWidth(builder, result_type_id)
-            addStore(builder, else_store)
-            if has_secondary_result {
-                var else_extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
-                else_extract.arg0 = else_value
-                else_extract.arg1 = 1
-                const else_secondary = lir.addInst(builder.*.lir, else_extract)
-                var else_secondary_store = lir.initInst(lir.Opcode.store, lir.NONE)
-                else_secondary_store.arg0 = secondary_result_address
-                else_secondary_store.arg1 = else_secondary
-                else_secondary_store.arg2 = 8
-                lir.addInst(builder.*.lir, else_secondary_store)
-            }
-        }
+        if else_value != lir.NONE { storeResult(builder, place, else_value, storageWidth(builder, result_type_id)) }
     }
     lir.addInst(builder.*.lir, lir.branch(end_block))
 
     // End block
     lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
     if then_value == lir.NONE || else_value == lir.NONE { return lir.NONE }
-    var result_load = lir.initInst(lir.Opcode.load, result_type_id)
-    result_load.arg0 = result_address
-    result_load.arg1 = storageWidth(builder, result_type_id)
-    // A narrow signed result comes back sign-extended, as any load of it.
-    if isSignedIntegerType(builder, result_type_id) { result_load.arg2 = 1 }
-    const primary_result = addLoad(builder, result_load)
-    if !has_secondary_result { return primary_result }
-
-    var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
-    secondary_load.arg0 = secondary_result_address
-    secondary_load.arg1 = 8
-    const secondary_result = lir.addInst(builder.*.lir, secondary_load)
-    const result_extra_start = builder.*.lir.*.extraData.*.length
-    lir.addExtra(builder.*.lir, primary_result)
-    lir.addExtra(builder.*.lir, secondary_result)
-    var tuple_result = lir.initInst(lir.Opcode.tuple_literal, result_type_id)
-    tuple_result.arg0 = result_extra_start
-    tuple_result.arg1 = 2
-    return lir.addInst(builder.*.lir, tuple_result)
+    return loadResult(builder, place, result_type_id)
 }
 
 // The type an `if` or a `match` given where a `wanted` is taken has: the
-// floats of `wanted` for its comptime integers, else its own.
+// floats and wide integers of `wanted` for its comptime integers, else its
+// own.
 fn resultType(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     const own = expressionType(builder, node_index)
     return if placement(builder, own, wanted) == Placement.converted { wanted } else { own }
@@ -9311,16 +9305,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     // lowerIf (the first slot only holds one word).
     const result_type_id = resultType(builder, node_index, wanted)
     const arm_type_id = if wanted != 0 { wanted } else { result_type_id }
-    var has_secondary_result = false
-    if result_type_id != 0 {
-        const result_type = types_store.Store.get(builder.*.typeStore, result_type_id)
-        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || ((isTaggedOptional(builder, result_type_id) || isWideType(builder, result_type_id)) && typeWordCount(builder, result_type_id) == 2)
-    }
-    const result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
-    var secondary_result_address = lir.NONE
-    if has_secondary_result {
-        secondary_result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
-    }
+    const place = resultPlace(builder, result_type_id)
     const end_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     var arm_index = node.rhs
@@ -9336,7 +9321,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
             if else_value == lir.NONE {
                 all_arms_have_values = false
             } else {
-                storeMatchResult(builder, result_address, secondary_result_address, else_value, matchStoreWidth(builder, result_type_id, arm.rhs))
+                storeResult(builder, place, else_value, matchStoreWidth(builder, result_type_id, arm.rhs))
             }
             lir.addInst(builder.*.lir, lir.branch(end_block))
             arm_index = arm.next
@@ -9360,7 +9345,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
         if arm_value == lir.NONE {
             all_arms_have_values = false
         } else {
-            storeMatchResult(builder, result_address, secondary_result_address, arm_value, matchStoreWidth(builder, result_type_id, arm.rhs))
+            storeResult(builder, place, arm_value, matchStoreWidth(builder, result_type_id, arm.rhs))
         }
         lir.addInst(builder.*.lir, lir.branch(end_block))
         lir.addInst(builder.*.lir, lir.blockLabelInst(next_block))
@@ -9372,24 +9357,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize, wanted: usize) -> usize {
     if !has_else { lir.addInst(builder.*.lir, lir.branch(end_block)) }
     lir.addInst(builder.*.lir, lir.blockLabelInst(end_block))
     if !all_arms_have_values { return lir.NONE }
-    var result_load = lir.initInst(lir.Opcode.load, result_type_id)
-    result_load.arg0 = result_address
-    result_load.arg1 = storageWidth(builder, result_type_id)
-    // A narrow signed result comes back sign-extended, as any load of it.
-    if isSignedIntegerType(builder, result_type_id) { result_load.arg2 = 1 }
-    const primary_result = addLoad(builder, result_load)
-    if !has_secondary_result { return primary_result }
-    var secondary_load = lir.initInst(lir.Opcode.load, lir.NONE)
-    secondary_load.arg0 = secondary_result_address
-    secondary_load.arg1 = 8
-    const secondary_result = lir.addInst(builder.*.lir, secondary_load)
-    const result_extra_start = builder.*.lir.*.extraData.*.length
-    lir.addExtra(builder.*.lir, primary_result)
-    lir.addExtra(builder.*.lir, secondary_result)
-    var tuple_result = lir.initInst(lir.Opcode.tuple_literal, result_type_id)
-    tuple_result.arg0 = result_extra_start
-    tuple_result.arg1 = 2
-    return lir.addInst(builder.*.lir, tuple_result)
+    return loadResult(builder, place, result_type_id)
 }
 
 // How many bytes an arm stores: the match's own width, which the result
@@ -9400,24 +9368,79 @@ fn matchStoreWidth(builder: *LirBuilder, result_type_id: usize, arm_node: usize)
     return storageWidth(builder, expressionType(builder, arm_node))
 }
 
-// Stores one match arm's value: its first word, and its second word when
-// the result is a slice or tuple (`secondary_address` is not NONE).
-fn storeMatchResult(builder: *LirBuilder, address: usize, secondary_address: usize, value: usize, width: usize) -> void {
-    var result_store = lir.initInst(lir.Opcode.store, lir.NONE)
-    result_store.arg0 = address
-    result_store.arg1 = value
-    result_store.arg2 = width
-    addStore(builder, result_store)
-    if secondary_address == lir.NONE { return }
-    var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
-    extract.arg0 = value
-    extract.arg1 = 1
-    const secondary = lir.addInst(builder.*.lir, extract)
-    var secondary_store = lir.initInst(lir.Opcode.store, lir.NONE)
-    secondary_store.arg0 = secondary_address
-    secondary_store.arg1 = secondary
-    secondary_store.arg2 = 8
-    lir.addInst(builder.*.lir, secondary_store)
+// Where an `if` or a `match` keeps its value until its end: a slot for
+// the first word, one for the second (a slice's length, an optional's
+// tag, an i128's high word) and one for all words after them (a `?i128`,
+// a tuple of three values, an `E![]u8`). Only the first two were kept,
+// and of an error union the first.
+const ResultPlace = struct {
+    first: usize
+    second: usize
+    others: usize
+    words: usize
+}
+
+fn resultPlace(builder: *LirBuilder, type_id: usize) -> ResultPlace {
+    const words = typeWordCount(builder, type_id)
+    const first = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
+    var second = lir.NONE
+    var others = lir.NONE
+    if words > 1 { second = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE)) }
+    if words > 2 {
+        var allocation = lir.initInst(lir.Opcode.alloca, lir.NONE)
+        allocation.arg0 = (words - 2) * 8
+        others = lir.addInst(builder.*.lir, allocation)
+    }
+    return ResultPlace.{ .first = first, .second = second, .others = others, .words = words }
+}
+
+// Stores a branch's or an arm's value, whose first word is `width` bytes.
+fn storeResult(builder: *LirBuilder, place: ResultPlace, value: usize, width: usize) -> void {
+    var store = lir.initInst(lir.Opcode.store, lir.NONE)
+    store.arg0 = place.first
+    store.arg1 = value
+    store.arg2 = width
+    addStore(builder, store)
+    var word: usize = 1
+    while word < place.words {
+        var extract = lir.initInst(lir.Opcode.tuple_element, lir.NONE)
+        extract.arg0 = value
+        extract.arg1 = word
+        var word_store = lir.initInst(lir.Opcode.store, lir.NONE)
+        word_store.arg1 = lir.addInst(builder.*.lir, extract)
+        word_store.arg0 = if word == 1 { place.second } else { pieceAddress(builder, place.others, (word - 2) * 8) }
+        word_store.arg2 = 8
+        lir.addInst(builder.*.lir, word_store)
+        word += 1
+    }
+}
+
+fn loadResult(builder: *LirBuilder, place: ResultPlace, type_id: usize) -> usize {
+    var load = lir.initInst(lir.Opcode.load, type_id)
+    load.arg0 = place.first
+    load.arg1 = storageWidth(builder, type_id)
+    // A narrow signed result comes back sign-extended, as any load of it.
+    if isSignedIntegerType(builder, type_id) { load.arg2 = 1 }
+    const primary = addLoad(builder, load)
+    if place.words == 1 { return primary }
+    const extra_start = builder.*.lir.*.extraData.*.length
+    var word: usize = 0
+    while word < place.words {
+        lir.addExtra(builder.*.lir, primary)
+        word += 1
+    }
+    word = 1
+    while word < place.words {
+        var word_load = lir.initInst(lir.Opcode.load, lir.NONE)
+        word_load.arg0 = if word == 1 { place.second } else { pieceAddress(builder, place.others, (word - 2) * 8) }
+        word_load.arg1 = 8
+        lir.setExtra(builder.*.lir, extra_start + word, lir.addInst(builder.*.lir, word_load))
+        word += 1
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
+    result.arg0 = extra_start
+    result.arg1 = place.words
+    return lir.addInst(builder.*.lir, result)
 }
 
 fn lowerWhile(builder: *LirBuilder, node_index: usize) -> usize {
