@@ -1250,9 +1250,11 @@ The linker holds neither its input nor its output in memory (Voyager's:
 
 A file that changes while it is linked: one that is replaced, as all of
 our tools do it, is linked as it was; one written over in place is
-refused at the end ("written over while it was linked"); one cut short
-in place ends the link with SIGBUS and a crash report that names it.
-None leaves a program.
+refused ("written over while it was linked", whatever else was found
+wrong with it by then); one cut short in place ends the link with SIGBUS
+and a crash report that names it. None leaves a program. An archive that
+was cut short before is refused too: what its lost members defined would
+be taken for imports. So is a section aligned to more than 1 GiB.
 
 The encoder gives the linker `restart` (its own code, half a million
 instructions for a large program, comes in pieces) and `appendBytes`

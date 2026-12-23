@@ -467,6 +467,26 @@ EOF_S
     cmp -s "$work/own.o" "$work/placed" || fail "the program in its input's place is another"
     echo "ok   a pipe, a descriptor and a program in its input's place"
 
+    # An archive cut short is refused: what was in the rest of it would be
+    # taken for names of the libraries, and the program would link.
+    size=$(stat -c %s "$work/libhelper.a")
+    for cut in 30 68 $((size / 2)) $((size - 2)); do
+        head -c "$cut" "$work/libhelper.a" > "$work/cut.a"
+        (cd "$work" && ! ./mlx-ld -o cut hello.o cut.a 2> cut.err) || fail "mlx-ld links an archive cut short at $cut"
+        grep -qF "an archive cut short or damaged: cut.a" "$work/cut.err" || fail "an archive cut short at $cut is not named: $(head -3 "$work/cut.err")"
+    done
+    (cat "$work/libhelper.a"; echo "no member") > "$work/cut.a"
+    (cd "$work" && ! ./mlx-ld -o cut hello.o cut.a 2> /dev/null) || fail "mlx-ld links an archive that ends in something else"
+    # (The first member's name, one letter of it another.)
+    cp "$work/libhelper.a" "$work/cut.a"
+    (cd "$work" && member=$(grep -abo 'helper.o/' cut.a | tail -1) && printf / | dd of=cut.a bs=1 seek="${member%%:*}" conv=notrunc status=none && ! ./mlx-ld -o cut hello.o cut.a 2> cut.err) || fail "mlx-ld passes over a member with a damaged name"
+    grep -qF "an archive cut short or damaged: cut.a" "$work/cut.err" || fail "an archive with a damaged name is not named: $(head -3 "$work/cut.err")"
+    printf '    .data\n    .p2align 31\nfar: .long 1\n' > "$work/far.s"
+    (cd "$work" && gcc -c far.s) || fail "gcc does not assemble far.s"
+    (cd "$work" && ! ./mlx-ld -o far hello.o libhelper.a far.o 2> far.err) || fail "mlx-ld places data at two gigabytes"
+    grep -qF "not a relocatable object or an archive: far.o" "$work/far.err" || fail "a section aligned to 2 GiB is not named: $(head -3 "$work/far.err")"
+    echo "ok   an archive cut short or damaged is refused"
+
     # An input that changes while it is read. mlx-ld waits for its last
     # input, a pipe, with the archive before it already mapped: an archive
     # replaced meanwhile (mlx-ar, another build) is linked as it was; one
@@ -491,6 +511,10 @@ EOF_S
     }
     changing replaced sh -c './mlx-ar rcs changing.a helper.o && ./mlx-ar rcs changing.a common_a.o' || fail "mlx-ld does not link an archive that was replaced: $(head -3 "$work/replaced.err")"
     cmp -s "$work/replaced" "$work/steady" || fail "an archive replaced while it was linked changes the program"
+    changing written sh -c 'sleep 0.01; cat libhelper.a > changing.a' && fail "mlx-ld links an archive written over meanwhile"
+    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive written over is not named: $(head -3 "$work/written.err")"
+    changing written sh -c 'sleep 0.01; head -c "$(stat -c %s changing.a)" /dev/zero | dd of=changing.a conv=notrunc status=none' && fail "mlx-ld links an archive made zeros meanwhile"
+    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive made zeros is not named: $(head -3 "$work/written.err")"
     changing cut sh -c ': > changing.a' 2> /dev/null && fail "mlx-ld links an archive cut short meanwhile"
     [[ ! -e "$work/written" && ! -e "$work/cut" ]] || fail "an archive that changed left a program"
     echo "ok   an archive replaced while it is linked is harmless, one written over is refused"
