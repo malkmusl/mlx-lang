@@ -1703,7 +1703,7 @@ rights.
 |---|---|---|
 | `wl_compositor`, `wl_subcompositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `wl_output`, `zxdg_output_manager_v1`, `xdg_wm_base`, `xdg_wm_dialog_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_presentation`, `wp_tearing_control_manager_v1`, `wp_content_type_manager_v1`, `zxdg_decoration_manager_v1`, `org_kde_kwin_server_decoration_manager`, `ext_background_effect_manager_v1`, `wp_cursor_shape_manager_v1` | everybody | a program's own surfaces and how they are shown |
 | `wl_seat` | everybody | input goes to the surface that has the focus or the pointer |
-| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | everybody | copy and paste: offers go to the client with the keyboard |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | everybody | copy and paste: offers go to the client with the keyboard, and only it sets the selection (a program with the layers or the clipboard right sets the clipboard without the keyboard: a panel's button) |
 | `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1` | everybody | they act while the client's own surface has the focus |
 | `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1` | everybody | a program may keep the screen on while it shows, and hear that the user is idle (no more than that) |
 | `xdg_activation_v1` | everybody | a token is good only from the client with the keyboard, or from a layer surface of a program with the layers right |
