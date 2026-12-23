@@ -380,3 +380,4 @@ level.
 | `tests/918_asm_narrow_results_runtime.mlx` | narrow results and flags |
 | `tests/919_asm_frames_runtime.mlx` | the stack: threads, handlers, recursion, large frames |
 | `tests/921_asm_page_runtime.mlx` | this page's examples and the specification's |
+| `tests/922_asm_vector_results_runtime.mlx` | results in several vector registers at once |
