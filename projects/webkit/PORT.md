@@ -814,8 +814,8 @@ there is no card either, or when asked.
 **The GPU given up.** Our own driver for the RX 580 is new, so with it the
 compositor first draws a picture of everything it draws with and holds it
 against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
-for every driver, `=0` for none). A wrong picture, a GL error in a frame,
-or a device that is lost gives the GPU up for the process, with one line
+for every driver, `=0` for none). A wrong picture, a GL error in a frame, or
+a device that is lost gives the GPU up for the process, with one line
 (`webkit: the GPU is given up, pages are composed on the CPU from here on:
 ...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
 its state over once, so the layers of every frame of the page are made anew
@@ -825,21 +825,20 @@ until the CPU's first. ANGLE's display is made without its clean-up thread
 the first to see the loss. Both verdicts, the trial's and this one, are on
 standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
 `mlxweb_card_note`): that log is what is read of a boot. A frame presented
-directly copies only what
-changed into the window's buffer when that holds the frame before.
-tools/check_voyager_driver.sh runs all of it on Linux.
+directly copies only what changed into the window's buffer when that holds
+the frame before. tools/check_voyager_driver.sh runs all of it on Linux.
 
 **What stands on our own driver** (projects/brix/vulkan, "What is reported
 is what is built"), seen on the host's model of the card, not on the card:
 ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
 the compositor draws the pages of the paint check as through lavapipe (16
-pages, no channel further apart than 1). The compositing check's 103
-pages are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has
-two pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager scrolls a long page with the CPU
-compositor's pixels; at 3840x1080 a scrolled frame is about 200 draws and
-two submits (the draw, the copy into the window's pages), with nothing
-allocated or mapped. The device lost at any submit ends in the CPU's
-picture.
+pages, no channel further apart than 1). The compositing check's 103 pages
+are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has two
+pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager
+scrolls a long page with the CPU compositor's pixels; at 3840x1080 a
+scrolled frame is about 200 draws and two submits (the draw, the copy into
+the window's pages), with nothing allocated or mapped. The device lost at
+any submit ends in the CPU's picture.
 
 - Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
   (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
