@@ -434,6 +434,13 @@ the device's memory and address space (`device.mlx`), the compiler
 (`render.mlx`) each have a lock word. A pipeline cache keeps nothing: the
 compiler is quick.
 
+**Rooms.** A command of the shipped library has 1 MiB of its thread's arena
+for the values it hands on by address (`compiler/libc/vulkan/dispatch.mlx`);
+nothing in it comes back before the command ends, and one that wants more
+ends the program. What repeats within a command must not leave any there:
+what a compile took is given back (`compile.mlx`), the copies, barriers and
+draws take none; `tests/872` holds the heavy commands to a quarter of it.
+
 **What is reported is what is built.** ANGLE believes the features, limits
 and formats it is told; `tests/870` asks for every vertex format of Vulkan
 1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
@@ -453,11 +460,11 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the first triangle's proof.
 
-Tests 865 to 871 are the proof of the rest: small Vulkan programs that draw
+Tests 865 to 872 are the proof of the rest: small Vulkan programs that draw
 and hold every pixel against an answer worked out on the processor (images
 and blending, depth and stencil, draws, descriptor sets and textures,
-threads, vertex formats, refusals). The same programs run on Mesa's
-lavapipe with the same answers:
+threads, vertex formats, refusals, the room a command may take). The same
+programs run on Mesa's lavapipe with the same answers:
 
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
 
@@ -477,6 +484,27 @@ components a shader does not read). Three things were found that way and
 taken over: PA_SC_MODE_CNTL_1, DB_EQAA and DB_COUNT_CONTROL in the
 preamble, the alpha of formats without one, the row of 256 bytes. No code
 of Mesa's is in the driver, and nothing of this is needed to build it.
+
+## The driver in the Vulkan library (library/)
+
+Voyager's ANGLE calls Vulkan through libmlxvulkan.so.1
+(compiler/libc/vulkan). Three root modules make that library with this
+driver in it:
+
+- `library/brix.mlx`: brixOS's, over the kernel's card (card_brix.mlx). The
+  driver is offered only when the card has both rings for programs and the
+  driver has every command of `needs.mlx`; else `reason.mlx` gives the one
+  line for the log.
+- `library/host.mlx`: a test build (`./mlx build vulkan-host-card`), over the
+  host's card, described as the kernel describes one that serves programs
+  and held to its bounds for a process. `MLX_VULKAN_CARD` chooses it; it is
+  in nothing that ships.
+- `library/borrowed.mlx`: in the test build, a system's driver offered as if
+  it were ours, to lose its device at a submit of one's choice.
+
+`tools/check_voyager_driver.sh` draws WebKit's pages through it, against
+lavapipe; how to run one page is at its top. A command ANGLE comes to need
+goes into `needs.mlx`.
 
 ## Where the numbers come from
 
@@ -618,12 +646,15 @@ trusted:
   here first.
 - Whether s_endpgm waits for outstanding stores by itself: not said; the
   compiler always waits explicitly.
-- Stage (c), which `gpucheck graphics` asks: a target of every colour
-  format drawn to and read back by the ring's DMA after the colour block's
-  flush; the depth block on its micro tiles without HTILE; a texture read
-  back after it was drawn to; the pixels on an edge two triangles share
-  (PA_SC_EDGERULE's bits are not in the sources: the model has the
-  top-left rule); a linear filter's fraction (8 bits in the model).
+- Stage (c). `gpucheck graphics` asks for a target drawn to and read back
+  by the ring's DMA after the colour block's flush, the pixels on an edge
+  two triangles share (PA_SC_EDGERULE's bits are not in the sources: the
+  model has the top-left rule), a fan, a texture nearest and linear (the
+  filter's fraction is 8 bits in the model), depth and stencil on micro
+  tiles without HTILE. All of it into R8G8B8A8: the other targets
+  (B8G8R8A8's channel order, R8, R8G8 and their alpha) and a texture that
+  was drawn to before are asked only by the browser's own trial, for what
+  it uses.
 
 ## Next
 
