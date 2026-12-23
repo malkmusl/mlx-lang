@@ -188,7 +188,11 @@ A float literal that meets an `f32` becomes an `f32` value, with no
 assignment, an argument for an `f32` parameter (also through a function
 pointer), a returned value, a structure field, and the other operand of
 arithmetic or a comparison with an `f32`
-(`tests/267_f32_literal_runtime.mlx`).
+(`tests/267_f32_literal_runtime.mlx`); also a branch of an `if` or an arm
+of a `match` whose other branch is an `f32` (`if on { 1.0 } else { level
+}`), and an element of a tuple given where a tuple with an `f32` there is
+wanted (`tests/788_float_literal_branch_runtime.mlx`, on x86_64 and
+AArch64).
 
 A float literal is the `f64` nearest to its decimal value, a tie going to
 the even one, as `strtod` reads it: `1.7976931348623157e308` is the

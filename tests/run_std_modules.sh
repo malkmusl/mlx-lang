@@ -545,6 +545,8 @@
 #                                       without memory to cut the block
 #   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
 #                                       2^64 refused
+#   tests/788_float_literal_branch_runtime.mlx  a float literal beside an
+#                                       f32 in an if, a match, a tuple
 #   tests/722_kernel_archive_store_runtime.mlx
 #                                       brixOS's store of packed files
 #                                       (Store) over the kernel's frames,
@@ -670,6 +672,7 @@ run 779_array_list_owned_slice_runtime "a block taken out of a list is of the si
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
 run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
 run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
+run 788_float_literal_branch_runtime "a float literal in a branch of an if or an arm of a match whose other branch is an f32 is that f32, to the bit: in either branch, negated, in an else-if, worked out of literals, kept, given on, returned and worked with; a tuple's literals where f32s are wanted; integer literals beside integers of 8 to 128 bits; an if decided at compile time has the type of the branch it takes"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"

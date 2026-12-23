@@ -4213,7 +4213,8 @@ fn returnValueType(builder: *LirBuilder, value_node: usize) -> usize {
 }
 
 fn narrowFloat(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
-    if value == lir.NONE || !isFloatType(builder, type_id, 32) { return value }
+    if value == lir.NONE { return value }
+    if !isFloatType(builder, type_id, 32) { return narrowTuple(builder, value, type_id) }
     const source = lir.getInst(builder.*.lir, value).typeId
     // Arithmetic on float literals alone is worked out in f64 (comptime
     // float), so it narrows like an f64.
@@ -4223,6 +4224,67 @@ fn narrowFloat(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
     conversion.arg0 = value
     conversion.arg1 = source
     return lir.addInst(builder.*.lir, conversion)
+}
+
+// A tuple with float literals where the tuple type it is given to has f32s
+// (`return -> (0.5, x)` from a function returning `(f32, f32)`): the words
+// of `value`, those literals narrowed.
+fn narrowTuple(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
+    const source_id = valueType(builder, value)
+    if source_id == type_id || !isTupleType(builder, type_id) || !isTupleType(builder, source_id) { return value }
+    const words = typeWordCount(builder, source_id)
+    var narrows = false
+    var word: usize = 0
+    while word < words {
+        if isLiteralWord(builder, source_id, type_id, word) { narrows = true }
+        word += 1
+    }
+    if !narrows { return value }
+    const start = builder.*.lir.*.extraData.*.length
+    word = 0
+    while word < words {
+        lir.addExtra(builder.*.lir, lir.NONE)
+        word += 1
+    }
+    word = 0
+    while word < words {
+        const literal = isLiteralWord(builder, source_id, type_id, word)
+        var extract = lir.initInst(lir.Opcode.tuple_element, if literal { types_store.Store.primitive(builder.*.typeStore, types_store.Kind.comptime_float_type) } else { lir.NONE })
+        extract.arg0 = value
+        extract.arg1 = word
+        var component = lir.addInst(builder.*.lir, extract)
+        if literal { component = narrowFloat(builder, component, types_store.Store.float(builder.*.typeStore, 32)) }
+        lir.setExtra(builder.*.lir, start + word, component)
+        word += 1
+    }
+    var result = lir.initInst(lir.Opcode.tuple_literal, type_id)
+    result.arg0 = start
+    result.arg1 = words
+    return lir.addInst(builder.*.lir, result)
+}
+
+// Whether the word `word` of a `source_id` given as a `type_id` is a float
+// literal where that has an f32 (in a tuple of tuples too).
+fn isLiteralWord(builder: *LirBuilder, source_id: usize, type_id: usize, word: usize) -> bool {
+    if isFloatType(builder, type_id, 32) { return source_id == types_store.Store.primitive(builder.*.typeStore, types_store.Kind.comptime_float_type) }
+    if !isTupleType(builder, source_id) || !isTupleType(builder, type_id) { return false }
+    const source = types_store.Store.get(builder.*.typeStore, source_id)
+    const target = types_store.Store.get(builder.*.typeStore, type_id)
+    var before: usize = 0
+    var index: usize = 0
+    while index < source.*.extraLength && index < target.*.extraLength {
+        const given = types_store.Store.extraAt(builder.*.typeStore, source.*.extraStart + index)
+        const count = typeWordCount(builder, given)
+        if word < before + count { return isLiteralWord(builder, given, types_store.Store.extraAt(builder.*.typeStore, target.*.extraStart + index), word - before) }
+        before += count
+        index += 1
+    }
+    return false
+}
+
+fn isTupleType(builder: *LirBuilder, type_id: usize) -> bool {
+    if type_id == 0 || type_id >= builder.*.typeStore.*.types.*.length { return false }
+    return types_store.Store.get(builder.*.typeStore, type_id).*.kind == types_store.Kind.tuple
 }
 
 fn isFloatType(builder: *LirBuilder, type_id: usize, bits: usize) -> bool {
@@ -6860,15 +6922,15 @@ fn expressionTypeBare(builder: *LirBuilder, node_index: usize) -> usize {
         return left_type
     }
     if node.tag == ast.Tag.if_statement {
-        // `if c { 1 } else { size }` is a usize: a branch that is a bare
-        // literal takes the other branch's type.
+        // One whose condition is known at compile time is the branch it
+        // takes, and has that branch's type, as sema has it: `const v = if
+        // FAST { 0.1 } else { x }` with an f32 x is the literal, which a
+        // later f64 parameter takes (the f32 it was kept as was read as
+        // the f64).
+        const known = lowerComptimeValue(builder, node.lhs)
+        if known.kind == comptime_value.Kind.boolean { return expressionType(builder, if known.integer != 0 { node.rhs } else { node.extra }) }
         const then_type = expressionType(builder, node.rhs)
         if node.extra == ast.NONE || then_type == 0 { return if node.extra == ast.NONE { then_type } else { expressionType(builder, node.extra) } }
-        const then_value = types_store.Store.get(builder.*.typeStore, then_type)
-        if then_value.*.kind == types_store.Kind.comptime_int_type || then_value.*.kind == types_store.Kind.comptime_float_type {
-            const else_type = expressionType(builder, node.extra)
-            if else_type != 0 { return else_type }
-        }
         return branchesType(builder, then_type, expressionType(builder, node.extra))
     }
     if node.tag == ast.Tag.match_statement && node.rhs != ast.NONE {
@@ -6911,15 +6973,17 @@ fn throughImmutable(builder: *LirBuilder, node_index: usize) -> bool {
 }
 
 // The type of an `if` or a `match` whose first branch is a `first` when
-// another is an `other`: the other when it is the first's optional. (`if
-// c { value } else { maybe }` was the first branch's `T`, one word: the
-// tag of the `?T` the else branch gave was dropped, and its null read as
-// present when the result became a `?T`, tests/488.)
+// another is an `other`: the one of the two the other coerces to, as sema
+// has it (declarations.mlx expressionWithReturn). `if c { 1 } else { size
+// }` is a usize, `match k { 0 => 0.5, else => x }` of an f32 x an f32
+// (the first arm's literal left it a comptime float, and the f32's four
+// bytes were read as an f64), `if c { value } else { maybe }` the `?T`
+// (as the first branch's `T`, one word, it dropped the tag the else
+// branch gave, and its null read as present, tests/488).
 fn branchesType(builder: *LirBuilder, first: usize, other: usize) -> usize {
     if first == 0 || other == 0 || other == first || other >= builder.*.typeStore.*.types.*.length { return first }
-    const other_value = types_store.Store.get(builder.*.typeStore, other)
-    if other_value.*.kind == types_store.Kind.optional && other_value.*.lhs == first { return other }
-    return first
+    if types_store.Store.isCoercible(builder.*.typeStore, other, first) { return first }
+    return if types_store.Store.isCoercible(builder.*.typeStore, first, other) { other } else { first }
 }
 
 fn storageWidth(builder: *LirBuilder, type_id: usize) -> usize {
@@ -8822,7 +8886,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
     var has_secondary_result = false
     if result_type_id != 0 {
         const result_type = types_store.Store.get(builder.*.typeStore, result_type_id)
-        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || (isTaggedOptional(builder, result_type_id) && typeWordCount(builder, result_type_id) == 2)
+        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || ((isTaggedOptional(builder, result_type_id) || isWideType(builder, result_type_id)) && typeWordCount(builder, result_type_id) == 2)
     }
     const result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
     var secondary_result_address = lir.NONE
@@ -8840,7 +8904,10 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
 
     // Then block
     lir.addInst(builder.*.lir, lir.blockLabelInst(then_block))
-    var then_value = widenToType(builder, lowerNode(builder, n.rhs), result_type_id)
+    // (Each branch's value as the type the `if` has: the 1.0 of `if c {
+    // 1.0 } else { x }` with an f32 x is that f32. Its f64 bits were
+    // stored in the four bytes of an f32: 0.0.)
+    var then_value = widenToType(builder, narrowFloat(builder, lowerNode(builder, n.rhs), result_type_id), result_type_id)
     if then_value != lir.NONE && has_secondary_result && typeWordCount(builder, valueType(builder, then_value)) == 1 && valueType(builder, then_value) != result_type_id { then_value = widenToType(builder, then_value, result_type_id) }
     if then_value != lir.NONE {
         var then_store = lir.initInst(lir.Opcode.store, lir.NONE)
@@ -8866,7 +8933,7 @@ fn lowerIf(builder: *LirBuilder, node_index: usize) -> usize {
     lir.addInst(builder.*.lir, lir.blockLabelInst(else_block))
     var else_value = lir.NONE
     if n.extra != ast.NONE {
-        else_value = widenToType(builder, lowerNode(builder, n.extra), result_type_id)
+        else_value = widenToType(builder, narrowFloat(builder, lowerNode(builder, n.extra), result_type_id), result_type_id)
         if else_value != lir.NONE {
             var else_store = lir.initInst(lir.Opcode.store, lir.NONE)
             else_store.arg0 = result_address
@@ -9020,8 +9087,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
     if decided.0 {
         const chosen = lowerNode(builder, decided.1)
         const chosen_type_id = expressionType(builder, node_index)
-        if isTaggedOptional(builder, chosen_type_id) || isOptionalSlice(builder, chosen_type_id) { return widenToType(builder, chosen, chosen_type_id) }
-        return chosen
+        return widenToType(builder, narrowFloat(builder, chosen, chosen_type_id), chosen_type_id)
     }
     var subject = lowerNode(builder, node.lhs)
     if subject == lir.NONE { return lir.NONE }
@@ -9046,11 +9112,8 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
     var has_secondary_result = false
     if result_type_id != 0 {
         const result_type = types_store.Store.get(builder.*.typeStore, result_type_id)
-        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || (isTaggedOptional(builder, result_type_id) && typeWordCount(builder, result_type_id) == 2)
+        has_secondary_result = result_type.*.kind == types_store.Kind.slice || result_type.*.kind == types_store.Kind.tuple || isOptionalSlice(builder, result_type_id) || ((isTaggedOptional(builder, result_type_id) || isWideType(builder, result_type_id)) && typeWordCount(builder, result_type_id) == 2)
     }
-    // An optional result: each arm's value made one (`5` where the match
-    // is a `?u8` is present, with its tag), as an `if`'s branches are.
-    const widens = isTaggedOptional(builder, result_type_id) || isOptionalSlice(builder, result_type_id)
     const result_address = lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.alloca, lir.NONE))
     var secondary_result_address = lir.NONE
     if has_secondary_result {
@@ -9067,8 +9130,7 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
         const arm = ast_store.Store.get(nodes, arm_index)
         if arm.lhs == ast.NONE {
             has_else = true
-            var else_value = lowerNode(builder, arm.rhs)
-            if widens { else_value = widenToType(builder, else_value, result_type_id) }
+            const else_value = widenToType(builder, narrowFloat(builder, lowerNode(builder, arm.rhs), result_type_id), result_type_id)
             if else_value == lir.NONE {
                 all_arms_have_values = false
             } else {
@@ -9089,8 +9151,10 @@ fn lowerMatch(builder: *LirBuilder, node_index: usize) -> usize {
         lir.addInst(builder.*.lir, lir.condBranch(condition, arm_block, next_block))
 
         lir.addInst(builder.*.lir, lir.blockLabelInst(arm_block))
-        var arm_value = lowerNode(builder, arm.rhs)
-        if widens { arm_value = widenToType(builder, arm_value, result_type_id) }
+        // The arm's value as the type the match has, as an `if`'s branches
+        // are: `5` where it is a `?u8` is present, with its tag, and 0.5
+        // where it is an f32 is that f32.
+        const arm_value = widenToType(builder, narrowFloat(builder, lowerNode(builder, arm.rhs), result_type_id), result_type_id)
         if arm_value == lir.NONE {
             all_arms_have_values = false
         } else {
