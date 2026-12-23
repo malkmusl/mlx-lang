@@ -548,6 +548,14 @@ round 3: resumed, 0 signatures" "a new
 b new
 b resumed" -- "${changing[@]}" "a:p256:$version" "b:rsa:$version" "b:rsa:$version" -- "${ca[@]}" --resume a.test --again 2
     done
+    # (The ticket goes with a session id that says whether it was taken.)
+    check_python "TLS 1.2 without the dress for middleboxes: a ticket taken, one not known" "round 1: new, 3 signatures
+round 2: resumed, 0 signatures
+round 3: new, 1 signatures
+round 4: resumed, 0 signatures" "a new
+a resumed
+b new
+b resumed" -- "${changing[@]}" a:p256:1.2 a:p256:1.2 b:p256:1.2 b:p256:1.2 -- "${ca[@]}" --resume a.test --again 3 --no-middlebox
     check_python "a TLS 1.2 session, the server of TLS 1.3 since, and the other way round" "round 1: new, 3 signatures
 round 2: new, 1 signatures
 round 3: resumed, 0 signatures
