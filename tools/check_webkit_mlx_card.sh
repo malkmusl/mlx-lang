@@ -20,9 +20,16 @@
 # nothing was looked at.
 #
 # The card is what std.gpu finds: here a Vulkan driver of the machine's
-# (lavapipe: VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json).
+# (lavapipe: VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json). With
+# `--card host` it is our own driver for the RX 580, the one that brixOS has
+# inside libmlxwebport.so, over a card of the host's (./mlx build
+# webkit-host-card: projects/webkit/tests/card/host_driver.mlx), which holds
+# its streams to the kernel's rules and interprets the shaders it compiled:
+# the pages of tests/card and tests/paint then, and at the end a device that
+# is lost at each of the first submits (the line, and the processor's
+# picture). A model of the card, not the card.
 #
-#   tools/check_webkit_mlx_card.sh [--no-build] [-j N] [--keep DIR] [--part N/M] [PAGE...]
+#   tools/check_webkit_mlx_card.sh [--no-build] [-j N] [--card host] [--keep DIR] [--part N/M] [PAGE...]
 #     (--part 1/3: every third page, from the first)
 set -uo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -36,12 +43,14 @@ jobs=2
 keep=""
 part=1
 parts=1
+card=""
 chosen=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --no-build) build=0 ;;
         -j) jobs=$2; shift ;;
         --keep) keep=$2; shift ;;
+        --card) card=$2; [[ $card == host ]] || fail "--card host, or none: the machine's own Vulkan driver"; shift ;;
         --part) part=${2%/*}; parts=${2#*/}; shift ;;
         -*) fail "unknown argument $1" ;;
         *) chosen+=("$1") ;;
@@ -49,11 +58,16 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 if [[ $build -eq 1 ]]; then
-    targets="libc webkit-mlx-port webkit-mlx-webcore-dump"
+    targets="libc webkit-mlx-port webkit-mlx-webcore-dump${card:+ webkit-host-card}"
     ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build $targets"; }
 fi
 program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 [[ -x "$program" ]] || fail "$program is missing"
+if [[ -n "$card" ]]; then
+    [[ -f mlx-out/lib/host-card/libmlxcard.so ]] || fail "mlx-out/lib/host-card/libmlxcard.so is missing: ./mlx build webkit-host-card"
+    echo "{\"file_format_version\": \"1.0.0\", \"ICD\": {\"library_path\": \"$repo_root/mlx-out/lib/host-card/libmlxcard.so\", \"api_version\": \"1.1.0\"}}" > "$work/host-card.json"
+    VK_DRIVER_FILES=$work/host-card.json
+fi
 [[ -n "${VK_DRIVER_FILES:-}" || -n "$(ls /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json 2> /dev/null)" ]] || fail "no Vulkan driver manifest (mesa-vulkan-drivers for lavapipe)"
 
 layout=projects/webkit/tests/layout
@@ -73,7 +87,7 @@ if [[ ${#pages[@]} -eq 0 ]]; then
     for page in projects/webkit/tests/card/*.html projects/webkit/tests/paint/*.html; do
         [[ $page == */webgl* ]] || pages+=("$page")
     done
-    while read -r test _; do
+    [[ -n "$card" ]] || while read -r test _; do
         case $test in "#"*|"") continue ;; esac
         pages+=("$layout/LayoutTests/$test")
     done < "$layout/compositing.txt"
@@ -83,10 +97,11 @@ paint() { # paint MODE PAGE OUT [FLAG...]
     local mode=$1 page=$2 out=$3 held=1
     [[ $mode == bare ]] && { mode=card; held=0; }
     shift 3
-    env -i HOME="$work/home" TMPDIR="$work/tmp" TZ=US/Pacific FONTCONFIG_FILE="$work/fonts.conf" ${VK_DRIVER_FILES:+VK_DRIVER_FILES="$VK_DRIVER_FILES"} \
+    env -i HOME="$work/home" TMPDIR="$work/tmp" TZ=US/Pacific FONTCONFIG_FILE="$work/fonts.conf" ${VK_DRIVER_FILES:+VK_DRIVER_FILES="$VK_DRIVER_FILES"} ${lose:+MLX_VULKAN_CARD_LOSE="$lose"} \
         MLX_COMPOSITING="$mode" MLX_CARD_CHECK=$held MLX_TRACE_COMPOSITOR=1 timeout 120 "$program" --test --size 800x600 --timeout 30 --font "$ahem" --png "$out" "$@" "$repo_root/$page"
 }
 
+lose=""
 passed=0
 failed=0
 composed=0
@@ -141,6 +156,27 @@ for page in "${pages[@]}"; do
     fi
     echo "$verdict $page: ${result:-exit $status: $(grep -v '^  ' "$work/card.txt" | tail -1)}; $frames composed on the card${left:+, left to the processor: $left}${held:+; held against it: $held}${off:+; $off}$note"
 done
+if [[ -n "$card" && ${#chosen[@]} -eq 0 && $part -eq $parts ]]; then
+    # (The first four submits are the painter's own test picture; a frame of
+    # this page is one or two.)
+    page=projects/webkit/tests/paint/composited.html
+    paint cpu "$page" "$work/cpu.png" > /dev/null 2>&1
+    for lose in 1 2 3 4 5 6; do
+        status=0
+        paint card "$page" "$work/card.png" > /dev/null 2> "$work/card.txt" || status=$?
+        off=$(grep "card canvas is off" "$work/card.txt" | tail -1)
+        lost=$(grep -c "this submit is lost" "$work/card.txt")
+        if [[ $status -eq 0 ]] && cmp -s "$work/cpu.png" "$work/card.png" && { [[ $lost -eq 0 ]] || [[ -n "$off" ]]; }; then
+            passed=$(( passed + 1 ))
+            verdict=PASS
+        else
+            failed=$(( failed + 1 ))
+            verdict=FAIL
+        fi
+        echo "$verdict submit $lose: $([[ $lost -eq 0 ]] && echo "not reached" || echo "lost, exit $status, $off")"
+    done
+    lose=""
+fi
 echo "check_webkit_mlx_card.sh: $passed of $(( passed + failed )) pages pass, $composed of them with frames composed on the card"
 [[ $failed -eq 0 ]] || fail "$failed pages are not the processor's"
 [[ $composed -gt 0 ]] || fail "no frame was composed on the card"
