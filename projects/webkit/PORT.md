@@ -1155,6 +1155,13 @@ one submit of three kernels (`card/kernels.mlx`, whole numbers only):
 - the *blur*: three boxes in each direction (not used by the pages yet: see
   below).
 
+**Its memory** is taken in blocks of 64 MB and held to what the pages need:
+two blocks are taken without a thought; beyond that a new one only when
+nothing that eight frames have not named could give its place (a picture of
+4 MB or more: two frames). A block with nothing in it goes back to the
+kernel after 60 frames. A window that closes, or takes another size, takes
+its frames along.
+
 What lies wholly under later opaque tiles is not painted. Only the damage
 is, and the card writes it into the host's frame itself, whose pages it
 imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
@@ -1166,22 +1173,33 @@ into the window's buffer what that one of the two buffers lacks of the page
 **What it does not know** goes to the CPU, the whole frame, from the picture
 written down; the reasons are counted, the first, tenth, hundredth... said:
 `compositing on the processor for 10 frames so far: the card canvas does not
-know a perspective`, the only one that the pages below show. Filters, a
+know a perspective`, the only one that the pages below show. So does a frame
+that the card has no room for: a picture larger than 64 MB or 16384 pixels a
+side, more pictures at once than its blocks hold, more clips than the frame's
+data. That is no fault of the card: the next frame is its again. A pattern
+that repeats and lies between pixels is the CPU's too (drawn as pictures
+side by side it showed its seams). Filters, a
 backdrop's blur, masks and groups under an opacity are painted by Skia into
 surfaces as before; those go up as images and are composed on the card.
 
 **What keeps it honest.** The painter draws a test picture before anything
 else and compares it word by word. The first two frames of each size, and
 the first with each new kind of drawing, are painted by the CPU as well,
-shown as the CPU made them, and compared: sprites must be equal, sampled
-pixels within 3, edges within 12, and a hard edge at an angle may put single
-pixels on the other side (Skia cuts an edge's corners to 64ths of a pixel).
+shown as the CPU made them, and compared: sprites must be equal, faded ones
+within 1, sampled pixels within 3, edges within 12, turned edges within 28
+(the kernel takes a pixel's distance from the edge for its coverage, Skia
+the area inside), and what lies over one another within the sum of its own,
+40 at most. Of a turned edge a sixteenth of the pixels may be further off:
+its corners, and those of a hard edge that are on its other side (Skia cuts
+an edge's corners to 64ths of a pixel).
 A difference, an error of the device or a frame that does not end turns the
 canvas off for the process with one line, `compositing on the processor from
 here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
 is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
-wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
-sprites, quads, uploads, submits, dispatches, groups and times.
+wants to see the card's pixels), `MLX_CARD_CHECK=all` makes it with every
+frame; `MLX_TRACE_COMPOSITOR=1` says each frame's sprites, quads, uploads,
+submits, dispatches, groups and times, and the card's memory: what pictures
+hold of what is taken.
 
 **Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
 times of the processor on the painting thread for one frame (two runs each
@@ -1205,7 +1223,14 @@ of tests/card and of the compositing check, against the CPU's pictures; with
 `--card host` through our own driver on the model of the card, and devices
 lost), by hand in Voyager's window (its pictures while the long page and the
 one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
-the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
+the long page's through our driver on the model), and tests/890, 891 and 892
+(the kernels, the painter and its memory alone).
+tools/check_webkit_mlx_canvas.sh asks what a page does not (webcore-canvas,
+projects/webkit/tests/card/canvas.cpp: the canvas between the browser's calls
+and Skia, without a page): frames refused in the middle, pictures too large,
+two windows, tabs opened and closed, sizes changed, turned tiles that must
+meet, thousands of frames drawn at chance, and with `--card host` the card
+lost at each of the first twelve submits.
 
 Open: a blur of the card's (the kernel is there; Skia's intermediate
 surfaces would have to become surfaces of the card), perspective, and the
