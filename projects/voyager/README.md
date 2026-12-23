@@ -17,7 +17,7 @@ field loads a page of text, an image and a form; a new tab with a long
 page scrolled by the wheel, another with planets on their orbits (CSS
 animations on the compositor thread); the sidebar folded and opened;
 the desktop switched to dark: the toolbar fades and the page follows in
-its own dark design, then a page without one is forced dark; a download
+its own dark design, then a page without one is painted dark; a download
 with the progress ring round the toolbar's button and the popover
 filling up to Done; voyager://version.](screenshots/tour.gif)
 
@@ -87,8 +87,9 @@ design of their own.</td>
 <code>prefers-color-scheme: dark</code>; this one has a dark design and
 is shown in it.</td>
 <td><img src="screenshots/forced-dark.png" alt="A page without a dark design, painted dark"><br>
-<b>Forced dark.</b> A page without a dark design of its own is painted
-dark by the engine, its colours' hues kept.</td>
+<b>Automatic dark.</b> What a page has light all the same is painted
+dark by the engine: by what each thing is, its hues kept, photos as they
+are.</td>
 </tr>
 <tr>
 <td><img src="screenshots/hn-forced-dark.png" alt="Hacker News in forced dark"><br>
@@ -97,12 +98,27 @@ dark by the engine, its colours' hues kept.</td>
 </tr>
 </table>
 
-There is no setting of Voyager's own for it: the scheme is the desktop's
-(std.ui.appearance: `~/.config/mlx/appearance.conf`, which the Settings
-app and the top bar write; `MLX_COLOR_SCHEME=dark|light` overrides it).
-Switched while Voyager runs, the toolbar fades to it and the pages follow
-at once, without a reload. On a light desktop pages are shown as they
-are.
+The scheme is the desktop's (std.ui.appearance:
+`~/.config/mlx/appearance.conf`, which the Settings app and the top bar
+write; `MLX_COLOR_SCHEME=dark|light` overrides it). Switched while
+Voyager runs, the toolbar fades to it and the pages follow at once,
+without a reload. On a light desktop pages are shown as they are.
+
+When something in a page was darkened, a moon stands right of the
+address. A click shows this site as it is (the moon is then an outline),
+another darkens it again; Voyager remembers it. Ctrl+Shift+D does so for
+all sites. Both are kept in `~/.config/mlx/voyager.conf`, which can be
+written by hand as well:
+
+```
+force-dark = on
+
+[force-dark]
+example.org = off
+```
+
+A line holds for the hosts under its name too (`wiki.example.org`), the
+longest name deciding; `file` stands for pages from files.
 
 ## Form controls in the port's theme
 
@@ -200,6 +216,7 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Ctrl+L | the address field, all of it selected |
 | Enter, Escape (in the field) | load the address; give the keys back to the page |
 | Ctrl+Shift+B | fold or open the sidebar |
+| Ctrl+Shift+D | on a dark desktop: darken light pages, or show all as they are |
 | Alt+Left, Alt+Right | back, forward |
 | Ctrl+C, Ctrl+V | copy, paste (the compositor's clipboard; Ctrl+X too in the address field) |
 | Middle click, Ctrl+click on a link | open it in a tab behind |
