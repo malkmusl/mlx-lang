@@ -1,72 +1,92 @@
 // The shader compiler's intermediate form, and the reading of a SPIR-V
 // shader into it: the first two parts of the compiler the study designs
 // (its 5.4: reading and typing, the intermediate form, variables to
-// values, lowering what the card lacks), for the compute stage and, from
-// the driver's stage (c), the vertex and fragment stages (the study's
-// 5.3).
+// values, lowering what the card lacks), for the compute, vertex and
+// fragment stages.
 //
 // THE FORM (the study's decision 8.3.2): values in SSA, every value one
-// node; the control flow kept as SPIR-V structures it, a tree of lists:
-// a list holds nodes, ifs and loops in order; an if has a then-list and an
-// else-list, a loop a header list (run every time round, ending in its
-// condition), a body list and a continue list. Where control flow joins,
-// the values that differ are BLOCK PARAMETERS: an if's parameter takes
-// its then-value or its else-value, a loop's its value from before the
-// loop or from the end of the continue list (no phis). A value is a word
-// (32 bits: an integer, or a float's bits) or a boolean; a boolean is a
-// LANE MASK on the card, one bit a lane. A vector or a matrix is split
-// into its components as it is read (a matrix column after column), so
-// that every node is one word. A node that repeats an earlier one of its
-// list (a kernel's builder writes the same expression where it needs it)
-// is merged into it (`mergeRepeats`). Every value is marked uniform (one
-// value for the wave: a scalar register) or varying (one a lane: a vector
-// register) by `markUniform`.
+// node; the control flow kept as SPIR-V structures it, a tree of lists
+// (`ItemKind`): a list holds in order
+//   nodes;
+//   ifs, with a then-list and an else-list;
+//   loops, for those that end only at their top: a header list (run every
+//   time round, ending in its condition), a body list and a continue list;
+//   blocks, a list that jumps out of it, or out of what stands in it, go
+//   to the end of: what a break, a continue, a case's end, a return and a
+//   discard are;
+//   endless loops, a list run again and again that only jumps leave: every
+//   other loop, inside a block.
+// Where control flow joins, the values that differ are PARAMETERS: an if's
+// takes its then-value or its else-value, a loop's its value from before
+// the loop or from the end of the continue list, a block's the copy made
+// on each way to its end. A value is a word (32 bits: an integer, or a
+// float's bits) or a boolean; a boolean is a LANE MASK on the card, one
+// bit a lane. A vector, a matrix, a structure or an array is split into its
+// components as it is read (a matrix column after column), so that every
+// node is one word. A node that repeats an earlier one of its list (a
+// kernel's builder writes the same expression where it needs it) is merged
+// into it (`mergeRepeats`). Every value is marked uniform (one value for
+// the wave: a scalar register) or varying (one a lane: a vector register)
+// by `markUniform`.
 //
 // READING takes what std.spirv.module validated (its structure) and
-// refuses, naming the opcode, everything outside this stage: what is
-// taken is one entry point of GLCompute, Vertex or Fragment (with
-// OriginUpperLeft) with one function; 32-bit integers, 32-bit floats and
-// booleans, their vectors of 2 to 4 and float matrices of 2 to 4 columns;
-// function variables of these (made into values here: the card has no
-// stack); push constant blocks and, in set 0, uniform blocks (any binding:
-// members at their Offset, matrices at their MatrixStride, column- or
-// row-major, arrays at their ArrayStride, every index a constant) and in a
-// compute shader storage buffers of words; the built-ins
-// GlobalInvocationId, LocalInvocationId and WorkgroupId (compute),
-// VertexIndex and InstanceIndex (vertex) and Position (a vertex output, on
-// its own or in gl_PerVertex); a vertex shader's inputs by Location (the
-// pipeline's vertex input description, `vertexInputs`, says where each is
-// fetched from) and outputs by Location; a fragment shader's inputs by
-// Location, interpolated with perspective at the pixel's centre or Flat,
-// and its outputs by Location (the colour targets); the integer and
-// float arithmetic, comparisons and logic of SPIR-V and the conversions
-// between them, the vector and matrix operations (OpVectorTimesScalar,
-// OpMatrixTimesScalar, OpMatrixTimesVector, OpVectorTimesMatrix,
-// OpMatrixTimesMatrix, OpDot, OpTranspose), the composite ones
-// (construct, extract, insert, shuffle) and of GLSL.std.450 FAbs, SAbs,
-// Floor, Fract, the min, max and clamp of floats, unsigned and signed
-// words, FMix and Step; selections (OpSelectionMerge) and loops
-// (OpLoopMerge) whose condition is at their top and which end only there
-// (a boolean their header makes is not read after them). Not at this
-// stage: discard (OpKill), textures, the square root and the other
-// functions whose result the card rounds its own way, FragCoord and the
-// other fragment built-ins, centroid, sample and noperspective inputs.
-// Division and remainder are
-// lowered as they are read (`udivide`, `sdivide`): by a constant power of
-// two into a shift or a mask, by any other constant into the high half of
-// a product with the divisor's fixed-point reciprocal and a shift
-// (`planDivision`: exact for every dividend, and no float in it), else by
-// the sequence Mesa's nir_lower_idiv.c gives for 32 bits (emit_udiv,
-// "ported from LLVM's AMDGPUTargetLowering::LowerUDIVREM", and emit_idiv
-// for the signed ones), with the reciprocal of the card's float unit. A
-// float division is a times the reciprocal of b (RADV's lower_fdiv), a
-// negation a multiplication by -1.0 (ACO's fneg).
+// refuses, naming the opcode, everything it does not know. What is taken:
+//   One entry point of GLCompute, Vertex or Fragment (with OriginUpperLeft).
+//   FUNCTIONS are written out where they are called (`inlined`); a pointer
+//   handed to one is the pointer.
+//   TYPES: 32-bit integers and floats, booleans, their vectors, float
+//   matrices, structures and arrays of all of these. Anything of another
+//   width is refused.
+//   VARIABLES of functions, of the module (Private) and a stage's outputs,
+//   with their initialisers, are made into values here, one slot a
+//   component: the card has no stack. An element whose index the shader
+//   works out is chosen among all of them (`chosen`).
+//   BLOCKS: push constants (by constant indices), uniform and storage
+//   buffers of words by any index (stored to by a compute shader only), at
+//   the Offset, MatrixStride (column- or row-major) and ArrayStride they
+//   say. With the pipeline's layout (`Binding`) up to four sets and arrays
+//   of buffers and images; without one, set 0 with binding b's descriptor
+//   at byte 16 * b.
+//   THE STAGES' ENDS: a vertex shader's inputs by Location (the pipeline's
+//   vertex input description, `vertexInputs`, says where each is fetched
+//   from), VertexIndex, InstanceIndex, and its Position, PointSize and
+//   outputs by Location; a fragment shader's inputs by Location, with
+//   perspective, NoPerspective or Flat, at the pixel's centre, FragCoord,
+//   FrontFacing, PointCoord, and its outputs by Location and FragDepth;
+//   GlobalInvocationId, LocalInvocationId, LocalInvocationIndex and
+//   WorkgroupId.
+//   CONTROL FLOW of any structured shape: selections, switches whose cases
+//   go on into the next, loops left and gone on in from anywhere, returns
+//   in the middle, OpKill, OpPhi.
+//   INSTRUCTIONS: SPIR-V's arithmetic, comparisons, logic and conversions
+//   of words and floats, the vector, matrix and composite ones, the
+//   differences between pixels, GLSL.std.450 (shader_math.mlx), and images
+//   of one, two and three dimensions, arrays and cubes: samples (at level 0:
+//   the driver's images have one level), with comparison, projection and
+//   constant offset, gathers of floats, fetches and size queries. (The
+//   driver makes images of two dimensions only: the others have been
+//   compiled, not run.)
+// Refused: storage images and texel buffers, multisampled images, inputs
+// per sample or at the centroid, clip and cull distances that are written,
+// atomics, group operations, OpDemoteToHelperInvocation.
+//
+// DIVISION and remainder are lowered as they are read (`udivide`,
+// `sdivide`): by a constant power of two into a shift or a mask, by any
+// other constant into the high half of a product with the divisor's
+// fixed-point reciprocal and a shift (`planDivision`: exact for every
+// dividend, and no float in it), else by the sequence Mesa's
+// nir_lower_idiv.c gives for 32 bits (emit_udiv, "ported from LLVM's
+// AMDGPUTargetLowering::LowerUDIVREM", and emit_idiv for the signed ones),
+// with the reciprocal of the card's float unit. A float division is a times
+// the reciprocal of b (RADV's lower_fdiv), a negation a multiplication by
+// -1.0 (ACO's fneg).
 //
 // A SHADER'S OUTPUTS are slots like a function's variables, and what they
 // hold when the function returns is exported (`exports`): a vertex
-// shader's position (target pos0) and its outputs by location in
-// increasing order as parameters 0, 1, ...; a fragment shader's outputs
-// to the colour targets of their locations (mrt n).
+// shader's position (target pos0), its point size (pos1) and its outputs
+// by location in increasing order as parameters 0, 1, ...; a fragment
+// shader's outputs to the colour targets of their locations (mrt n), its
+// depth to mrtz.
 
 const spv = @import("std.spirv.core")
 const module = @import("std.spirv.module")
@@ -362,9 +382,6 @@ pub const Failure = enum(u8) {
     programTooLarge,
     // No memory for the compiler's own tables.
     memory,
-    // (No longer given: a boolean made in a loop and read after it is a
-    // block parameter now.)
-    loopBoolean,
     // A vertex input the pipeline does not describe, or of another number
     // type than its format's.
     interface,
@@ -1571,7 +1588,7 @@ fn initialise(first: u32, count: u32, initialiser: u32) -> bool {
     return true
 }
 
-// A variable of the module (its storage class and type). What this stage
+// A variable of the module (its storage class and type). What the compiler
 // does not have is refused where the shader uses it (idC stays NONE).
 fn moduleVariable(w: []const u32, at: usize) -> bool {
     const opcode = w[0] & 0xFFFF
@@ -5245,7 +5262,7 @@ fn makeExports() -> bool {
         }
         if !written { return fail(Failure.undefinedValue, 0, 0) }
         if !exportOf(EXP_POS0, slots, 0xF) { return false }
-        // (clip distances: not what this stage exports)
+        // (clip distances: not exported)
         var which: usize = 0
         while which < 2 {
             k = 0
