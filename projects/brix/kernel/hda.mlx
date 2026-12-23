@@ -66,6 +66,9 @@ pub const MAX_WIDGETS: usize = 64
 pub const MAX_PATHS: usize = 8
 // The entries of an output's buffer, a period each.
 pub const ENTRIES: usize = 4
+// What startOutput answers, besides a slot and sound.NONE, for a pin
+// whose old output is still ending: ask again on a later tick.
+pub const BUSY: usize = sound.NONE - 1
 
 // A controller's registers, as the driver reaches them: `width` bytes
 // (1, 2 or 4) read at an address or written there.
@@ -325,6 +328,12 @@ const Controller = struct {
     orderCount: usize
     flying: bool
     flyingUntil: usize
+    // The immediate command register was busy when a verb was to go
+    // out (and has not been seen free since), until when it is waited
+    // for, and that the verbs in line were said to be given up.
+    busy: bool
+    busyUntil: usize
+    busySaid: bool
     // The codecs that answered the reset, by address, and those still to
     // walk.
     mask: usize
@@ -493,6 +502,7 @@ pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usi
     c.*.orderHead = 0
     c.*.orderCount = 0
     c.*.flying = false
+    c.*.busy = false
     c.*.mask = 0
     c.*.toWalk = 0
     c.*.codecCount = 0
@@ -611,13 +621,43 @@ fn ask(c: *Controller, address: usize, word: u32, purpose: u8, which: usize) -> 
     return true
 }
 
+// The oldest verb out of the line, nobody having answered it; a walk
+// that waited for it is given up, and `why` is what is said of its
+// codec.
+fn giveUp(c: *Controller, why: []const u8) -> void {
+    const order = c.*.orders[c.*.orderHead]
+    c.*.orderHead = (c.*.orderHead + 1) % ORDERS
+    c.*.orderCount -= 1
+    if order.purpose == WALK { walkEnd(c, why) }
+}
+
 // The oldest verb sent: through the command ring (snd_hdac_bus_send_cmd,
 // C:145-179), or through the immediate registers when they are not busy
-// (azx_single_send_cmd, H:861-886).
-fn send(c: *Controller, time: usize) -> void {
+// (azx_single_send_cmd, H:861-886); whether it was. A busy register is
+// looked at once a step. Linux gives a verb up when the register stays
+// busy for its wait (H:879-884): so here, after a verb's time, and
+// until the register is seen free again each further step gives up the
+// verb that is then the oldest, without a wait of its own (said once
+// for the verbs in line).
+fn send(c: *Controller, time: usize) -> bool {
     const word = @intCast(usize, c.*.orders[c.*.orderHead].word)
     if c.*.immediate {
-        if c.read16(IRS) & IRS_BUSY != 0 { return }
+        if c.read16(IRS) & IRS_BUSY != 0 {
+            if !c.*.busy {
+                c.*.busy = true
+                c.*.busySaid = false
+                c.*.busyUntil = time + ANSWER_MS * MILLISECOND
+            } else if time >= c.*.busyUntil {
+                if !c.*.busySaid {
+                    c.*.busySaid = true
+                    sayController(c, ": its immediate command register stays busy, the verbs in line are given up\n")
+                }
+                giveUp(c, "cannot be asked")
+                if c.*.orderCount == 0 { c.*.busySaid = false }
+            }
+            return false
+        }
+        c.*.busy = false
         c.write16(IRS, c.read16(IRS) | IRS_VALID)
         c.write32(IC, word)
         c.write16(IRS, c.read16(IRS) | IRS_BUSY)
@@ -628,6 +668,7 @@ fn send(c: *Controller, time: usize) -> void {
     }
     c.*.flying = true
     c.*.flyingUntil = time + ANSWER_MS * MILLISECOND
+    return true
 }
 
 fn codecAt(c: *Controller, address: usize) -> ?*Codec {
@@ -710,10 +751,7 @@ fn receive(c: *Controller, time: usize) -> void {
             c.*.immediate = true
             return
         }
-        const order = c.*.orders[c.*.orderHead]
-        c.*.orderHead = (c.*.orderHead + 1) % ORDERS
-        c.*.orderCount -= 1
-        if order.purpose == WALK { walkEnd(c, "does not answer") }
+        giveUp(c, "does not answer")
     }
 }
 
@@ -905,7 +943,7 @@ fn walkDone(c: *Controller) -> void {
     var k: usize = 0
     while k < codec.*.pathCount {
         if !codec.*.paths[k].digital {
-            const slot = startOutput(index, codec.*.paths[k].pin, sound.Kind.analog, "Line out", sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 })
+            const slot = startOutput(index, @intCast(u8, codec.*.address & 0xF), codec.*.paths[k].pin, sound.Kind.analog, "Line out", sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 })
             if slot == sound.NONE {
                 sayCodec(c, codec)
                 console.out.write(": no output for pin ")
@@ -1159,7 +1197,7 @@ fn serveOutput(c: *Controller, o: *Output, time: usize) -> void {
 }
 
 // A controller's work: its way up, then the answers that came, the verbs
-// that wait (one at a time), the outputs.
+// that wait (one at a time, while they can be sent), the outputs.
 fn serve(index: usize) -> void {
     const c = &controllers[index]
     const time = now()
@@ -1173,7 +1211,8 @@ fn serve(index: usize) -> void {
         receive(c, time)
         walkTurn(c, time)
         if c.*.flying || c.*.orderCount == 0 { break }
-        send(c, time)
+        // (A verb that could not go waits for a later step.)
+        if !send(c, time) { break }
         round += 1
     }
     var k: usize = 0
@@ -1322,16 +1361,30 @@ pub fn pins(controller: usize, into: []PinInfo) -> usize {
     return count
 }
 
-// An output started on the pin `pin` of one of the controller's codecs:
-// a sound slot of `kind` named `name`, a stream of `format` (two
-// channels of 16 bits at a rate HD Audio has a word for, 48000 Hz at
-// most), the way from the pin to its converter made to pass sound. The
-// slot; sound.NONE, and nothing written anywhere, when the pin is no
-// output that is known and not started, no stream descriptor or sound
-// slot is free, or there is no memory the controller can reach (said in
-// the log once, where it is the controller's 32 bits). The verbs go out and the stream is set up in the steps
-// that follow; the stream itself runs once somebody writes.
-pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u8, format: sound.Format) -> usize {
+// An output started on the pin `pin` of the controller's codec at the
+// address `codec` (as pins says them): a sound slot of `kind` named
+// `name`, a stream of `format` (two channels of 16 bits at a rate HD
+// Audio has a word for, 48000 Hz at most), the way from the pin to its
+// converter made to pass sound. The verbs go out and the stream is set
+// up in the steps that follow; the stream itself runs once somebody
+// writes.
+//
+// The slot, or one of two answers that are no slot, with nothing written
+// anywhere for either:
+// - BUSY: the pin's old output is still ending. stopOutput was called
+//   for it and its stream's reset is not through: that takes one step
+//   (the next tick, 10 milliseconds at most, or an interrupt before it)
+//   where the controller follows its reset bit as soon as it is told,
+//   as QEMU's does, and three ticks at most, 30 milliseconds, where it
+//   takes its time over both halves of the reset (each is waited for a
+//   millisecond, STREAM_RESET_MS). The same call on a later tick gets
+//   the slot.
+// - sound.NONE: what cannot be. The pin is no output that is known, or
+//   it is started and nobody ended it; the format is none the driver
+//   plays; no stream descriptor or sound slot is free; or there is no
+//   memory the controller can reach (said in the log once, where it is
+//   the controller's 32 bits).
+pub fn startOutput(controller: usize, codec: u8, pin: u8, kind: sound.Kind, name: []const u8, format: sound.Format) -> usize {
     if controller >= controllerCount { return sound.NONE }
     const c = &controllers[controller]
     if c.*.state != State.running { return sound.NONE }
@@ -1341,24 +1394,24 @@ pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u
     // rate above 51200 Hz, is not played.)
     const period = @intCast(usize, format.rate) / 100
     if period == 0 || 2 * period * FRAME > Page.SIZE { return sound.NONE }
-    // The codec and its output.
+    // The codec at that address, and its output on that pin.
     var codecIndex: usize = 0
+    while codecIndex < c.*.codecCount && c.*.codecs[codecIndex].address != @intCast(usize, codec) { codecIndex += 1 }
+    if codecIndex >= c.*.codecCount || !c.*.codecs[codecIndex].ready { return sound.NONE }
+    const its = &c.*.codecs[codecIndex]
     var path: usize = 0
-    var known = false
-    while codecIndex < c.*.codecCount && !known {
-        const codec = &c.*.codecs[codecIndex]
-        path = 0
-        while codec.*.ready && path < codec.*.pathCount {
-            if codec.*.paths[path].pin == pin && !codec.*.started[path] {
-                known = true
-                break
-            }
-            path += 1
+    while path < its.*.pathCount && its.*.paths[path].pin != pin { path += 1 }
+    if path >= its.*.pathCount { return sound.NONE }
+    if its.*.started[path] {
+        // Started: for good, or its old output is on its way out.
+        var k: usize = 0
+        while k < outputs.length {
+            const old = &outputs[k]
+            if old.*.phase != Phase.free && old.*.controller == controller && old.*.codec == codecIndex && old.*.path == path && old.*.ending { return BUSY }
+            k += 1
         }
-        if !known { codecIndex += 1 }
+        return sound.NONE
     }
-    if !known { return sound.NONE }
-    const codec = &c.*.codecs[codecIndex]
     // A stream descriptor no output has, a record for the output.
     var stream: usize = 0
     var record: usize = outputs.length
@@ -1379,10 +1432,10 @@ pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u
     const index = c.*.inputs + stream
     if stream >= c.*.outputs || index + 1 > MOST_TAG || record >= outputs.length { return sound.NONE }
     // The verbs, while there is room in the line for all of them.
-    const widgets = codec.*.widgets[0..codec.*.widgetCount]
-    const way = codec.*.paths[path]
+    const widgets = its.*.widgets[0..its.*.widgetCount]
+    const way = its.*.paths[path]
     var verbs: [START_VERBS]u32 = undefined
-    const enabling = codecs.enableVerbs(widgets, way, codec.*.ampOut[0..codec.*.widgetCount], codec.*.ampIn[0..codec.*.widgetCount], verbs[0..])
+    const enabling = codecs.enableVerbs(widgets, way, its.*.ampOut[0..its.*.widgetCount], its.*.ampIn[0..its.*.widgetCount], verbs[0..])
     if enabling > START_VERBS { return sound.NONE }
     const all = enabling + codecs.streamVerbs(way, index + 1, word, verbs[enabling..])
     if all > START_VERBS || c.*.orderCount + all > ORDERS { return sound.NONE }
@@ -1418,7 +1471,7 @@ pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u
     o.*.next = 0
     o.*.quiet = 0
     o.*.ending = false
-    codec.*.started[path] = true
+    its.*.started[path] = true
     // The list: every entry a period, an interrupt after each.
     const entries = Bytes.pointer(layout.Memory.virtual(list))
     var entry: usize = 0
@@ -1430,7 +1483,7 @@ pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u
     }
     var k: usize = 0
     while k < all {
-        _ = ask(c, codec.*.address, verbs[k], NOBODY, 0)
+        _ = ask(c, its.*.address, verbs[k], NOBODY, 0)
         k += 1
     }
     streamReset(c, o, now())
@@ -1439,8 +1492,11 @@ pub fn startOutput(controller: usize, pin: u8, kind: sound.Kind, name: []const u
 
 // The output in `slot` ended: the slot's device is gone at once (a
 // writer hears it at its next write), the stream is stopped and reset,
-// the converter has no stream any more; the stream descriptor and the
-// pages are free once the reset is through.
+// the converter has no stream any more. The stream descriptor, the
+// pages and the pin itself are free once the reset is through, one to
+// three ticks later (startOutput says why): until then startOutput
+// answers BUSY for this pin, and whoever ends an output to start it
+// again at once (a mode change) asks again on a later tick.
 pub fn stopOutput(slot: usize) -> void {
     if controllerCount == 0 { return }
     var k: usize = 0
