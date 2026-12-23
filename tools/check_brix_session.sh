@@ -31,7 +31,10 @@ to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status";
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+# DejaVu lives in different places per distribution (Debian and Ubuntu;
+# Arch), the same bytes wherever it is (build.mlx, brixFont).
 fonts=/usr/share/fonts/truetype/dejavu
+[[ -f $fonts/DejaVuSans.ttf ]] || fonts=/usr/share/fonts/TTF
 if ! command -v qemu-system-x86_64 > /dev/null; then
     echo "skip: no qemu-system-x86_64"
     exit 0
