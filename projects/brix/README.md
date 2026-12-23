@@ -285,8 +285,10 @@ are named for what they hold:
     /users/root        the user's home (the shell starts there)
     /temporary         scratch space (init/control, the init's FIFO;
                        logs/NAME.log, the services' output;
-                       screen-picture, the last frame of the program
-                       that left the screen, for the one that takes it)
+                       screen/picture, the last frame of the program
+                       that left the screen, for the one that takes it:
+                       in a directory everyone may take names out of,
+                       which /temporary itself, 01777, is not)
     /volumes           each disk's volume (diskN: brixfs, or ext2
                        read-only) and the brixfs volumes' snapshots
 
