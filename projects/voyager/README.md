@@ -215,6 +215,12 @@ voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing
 With no file or address Voyager opens its start page, `voyager://about`
 (the desktop starts it that way: `Exec=voyager %u`, the `%u` dropped
 when there is nothing to open).
+Pages are composed on the graphics card: by its graphics (`gpu`: ANGLE on
+Vulkan) where they are to be had, else by its compute kernels (`card`, the
+way the desktop's programs draw), else on the CPU; `--compositing` asks for
+one, and `VOYAGER_TRACE=1` says which it became and why
+([`projects/webkit/PORT.md`](../webkit/PORT.md), "Compositing on the card
+without a graphics ring").
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it

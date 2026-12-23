@@ -406,7 +406,8 @@ void MlxLayerTreeHost::setGPUCompositingAllowed(bool allowed)
 
 // Whether a host is to compose on the GPU, and why (compositingReason):
 // MLX_COMPOSITING=cpu, or the embedder's setGPUCompositingAllowed(false),
-// the CPU; a GPU given up before (its trial wrong, its device lost), the
+// the CPU; MLX_COMPOSITING=card, the card's compute kernels (MlxCardCanvas.h,
+// which are tried wherever this says no but for the two before); a GPU given up before (its trial wrong, its device lost), the
 // CPU; without a Vulkan device (no ANGLE display), the CPU; otherwise
 // the GPU, on any Vulkan device, software ones (lavapipe, llvmpipe,
 // SwiftShader) included: the reason names the device and its type.
