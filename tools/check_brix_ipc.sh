@@ -15,11 +15,13 @@
 #      org.mlx.Audio: /system/programs/resonance"), is held meanwhile and
 #      is answered by resonance once it owns the name;
 #   3. `mlx-audio status` is answered over a direct channel ("ipc: a direct
-#      channel from :1.N to org.mlx.Audio"), and `mlx-audio tone` writes a
-#      second of a tone to resonance over one: 96000 bytes of samples,
-#      where a channel message takes 1024 (resonance has no output device
-#      here; it takes the stream at its period's pace all the same, and
-#      the tool ends once the server said all of it was played);
+#      channel from :1.N to org.mlx.Audio"), `mlx-audio tone` writes a
+#      second of a tone to resonance over one (96000 bytes of samples,
+#      where a channel message takes 1024), and `mlx-audio record` reads a
+#      second back over one (192000 bytes). resonance has no sound device
+#      here: it takes and gives the streams at its period's pace all the
+#      same, the tone's tool ends once the server said all of it was
+#      played, and the recording's says the frames it got;
 #   4. two native programs: `mlx-ipc --native serve` owns a name,
 #      `mlx-ipc --native connect` gets its greeting through a direct
 #      channel, and `mlx-ipc --native chbench` calls it over one with
@@ -182,7 +184,9 @@ wait_for '^brixOS: kernel at 0x200000'
 
 run "export DBUS_SESSION_BUS_ADDRESS=unix:path=/temporary/bus"
 run "export XDG_RUNTIME_DIR=/temporary"
-run "synapse --verbose --address /temporary/bus --services $services > /temporary/bus.log 2>&1 &"
+# (The policy: who records asks first, and nobody is there to answer.)
+run "echo allow mlx-audio use audio.record > /temporary/ipc.conf"
+run "synapse --verbose --address /temporary/bus --policy /temporary/ipc.conf --services $services > /temporary/bus.log 2>&1 &"
 until_seen "mlx-ipc names" '^org.freedesktop.DBus$' || fail "2: synapse does not answer at /temporary/bus: $(cat "$work/out")"
 
 # 2. A call to a name nobody owns starts its service. (resonance answers
@@ -216,7 +220,14 @@ if ! grep -qx 'exit 0' "$work/out"; then
     why
     fail "3: mlx-audio tone 440 1 (96000 bytes of samples over the channel, then the server's word that they were played): wanted exit 0" "$work/why"
 fi
-echo "ok   3: mlx-audio status answered over a direct channel (ipc: a direct channel from :1.N to org.mlx.Audio); a second of a tone, 96000 bytes, written to resonance over one and drained"
+run "mlx-audio record /temporary/recorded.wav 1"
+if ! grep -qx 'recorded 48000 frames' "$work/out" || ! grep -qx 'exit 0' "$work/out"; then
+    why
+    fail "3: mlx-audio record /temporary/recorded.wav 1 (a second from resonance over the channel): wanted \"recorded 48000 frames\" and exit 0" "$work/why"
+fi
+bus_log
+[[ $(grep -Ecx 'ipc: a direct channel from :1\.[0-9]+ to org\.mlx\.Audio' "$work/bus.log" || true) == 3 ]] || fail "3: synapse did not name a direct channel for each of status, tone and record (3)" "$work/bus.log"
+echo "ok   3: mlx-audio status answered over a direct channel (ipc: a direct channel from :1.N to org.mlx.Audio); a second of a tone, 96000 bytes, written to resonance over one and drained; a second, 48000 frames, recorded from it over one"
 
 # 4. Two native programs and a channel between them.
 run "mlx-ipc --native serve org.example.Native > /temporary/serve.out 2>&1 &"
