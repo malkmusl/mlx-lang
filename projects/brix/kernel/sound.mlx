@@ -1,0 +1,378 @@
+// The sound outputs: for each one a ring of frames, between the program
+// that plays through it and the driver that feeds its device. A driver
+// adds its output when the device is there and takes frames whenever the
+// device needs some: a USB sound card's packet every millisecond (48
+// frames at 48000 Hz, 44 or 45 at 44100 Hz), an HD Audio stream's period.
+// The handle a program opens holds the output and writes frames into the
+// ring, a period (PERIOD frames, 10 ms at 48000 Hz) or more at a time; the
+// ring has room for RING frames, four periods.
+//
+// - A slot has one device at most and one holder at most. Nobody else
+//   writes, and what a holder leaves in the ring when it lets go is not
+//   played: the next one starts with an empty ring and both counts at 0.
+// - A frame is the format's channels times its bits / 8 bytes, FRAME_MOST
+//   at most (two channels of 32 bits, eight of 8): the rings are static,
+//   each with room for RING frames of that size, and a format whose frame
+//   is larger gets no slot.
+// - A write takes whole frames, as many as fit; a full ring takes none
+//   (would_block).
+// - A take always fills what it was asked for. Nobody holding the output,
+//   or nothing written yet: silence (zeros). Once frames were written the
+//   device is wanted until the holder lets go: a take that then finds
+//   fewer frames than it asked for fills the rest with silence and counts
+//   one underrun. The device does not stop for it, and no frame is given
+//   twice.
+// - The device goes (remove) while it is held: the holder's writes answer
+//   peer_gone from then on and the handle's state is writable, so that a
+//   writer waiting for room is woken to hear it. The slot is free for
+//   another device at once (its generation says that it is another), but
+//   its holder is still the old one, whose writes go on answering
+//   peer_gone and of whose frames the new device plays none, until it
+//   lets go.
+// - The record a program reads of an output: `record`.
+// - A driver calls add and remove and nothing else for programs to see
+//   its output: who shows the outputs (vfs.mlx: the node /devices/sound/N
+//   and the log's line) is told of each that comes and each that goes
+//   (`came`, `went`).
+//
+// No lock here, and nothing here waits: every entry into the kernel takes
+// the kernel's lock (smp.mlx; trap.mlx), an interrupt as well as a system
+// call on another processor, so a driver's take and a handle's write
+// never run at the same time. The pointer records are kept the same way
+// (pointers.mlx, mouse.mlx).
+//
+// No hardware here: a test built for the host drives it
+// (tests/900_kernel_sound_runtime.mlx).
+const Bytes = @import("./bytes.mlx").Bytes
+const Status = @import("./status.mlx").Status
+
+pub const MAX_OUTPUTS: usize = 8
+// No slot: what add answers when it has none.
+pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
+// Frames: a period (what a writer writes at a time and waits for room
+// for), and what a ring holds.
+pub const PERIOD: u32 = 480
+pub const RING: u32 = 1920
+pub const RECORD_BYTES: usize = 128
+
+// What an output is, as its record says it (the numbers are the native
+// interface's).
+pub const Kind = enum(u32) { none, usb, hdmi, displayport, analog }
+
+// Frames a second, samples a frame, bits a sample (whole bytes, the
+// lowest first).
+pub const Format = struct { rate: u32, channels: u32, bits: u32 }
+
+const RECORD_VERSION: usize = 1
+const NAME_BYTES: usize = 64
+// The bytes a frame has at most.
+const FRAME_MOST: usize = 8
+const RING_FRAMES: usize = @intCast(usize, RING)
+const PERIOD_FRAMES: usize = @intCast(usize, PERIOD)
+
+const Slot = struct {
+    // A device is in the slot (add, until remove).
+    present: bool
+    // Counts the devices the slot had.
+    generation: u32
+    kind: Kind
+    format: Format
+    // The bytes of a frame of `format`; 0 while the slot never had a
+    // device.
+    frame: usize
+    name: [NAME_BYTES]u8
+    nameLength: usize
+    // A handle holds the slot (hold, until release).
+    held: bool
+    // The device the holder held went (remove), until the holder lets go.
+    gone: bool
+    // The holder wrote frames (so there is a holder): until it lets go.
+    started: bool
+    // The ring: `waiting` frames, the oldest at frame `head`, on around
+    // the ring's end.
+    head: usize
+    waiting: usize
+    // Since it was held: the writer's frames taken, and the takes that
+    // found too few. They only count (the ring's places are `head` and
+    // `waiting`), and wrap where 64 bits end.
+    played: u64
+    underruns: u64
+    ring: [RING_FRAMES * FRAME_MOST]u8
+}
+
+// Who shows the outputs to programs, told of slot N when an output came
+// into it (add) and when its device went (remove): the tree sets both
+// where it makes /devices/sound (vfs.mlx's showSound). null: nobody, as in
+// a test that drives this file alone.
+pub var came: ?fn(slot: usize) -> void = null // (per run)
+pub var went: ?fn(slot: usize) -> void = null // (per run)
+
+var slots: [MAX_OUTPUTS]Slot = undefined // (per run)
+// The slots are made at the first call (what a variable holds before it
+// is written is not for the kernel to count on).
+var made: bool = false // (per run)
+
+fn make() -> void {
+    var slot: usize = 0
+    while slot < MAX_OUTPUTS {
+        const output = &slots[slot]
+        output.*.present = false
+        output.*.generation = 0
+        output.*.kind = Kind.none
+        output.*.format = Format.{ .rate = 0, .channels = 0, .bits = 0 }
+        output.*.frame = 0
+        output.*.nameLength = 0
+        output.*.held = false
+        output.*.gone = false
+        empty(output)
+        slot += 1
+    }
+    made = true
+}
+
+// The slot of that number; null when there is none.
+fn find(slot: usize) -> ?*Slot {
+    if slot >= MAX_OUTPUTS { return null }
+    if !made { make() }
+    return &slots[slot]
+}
+
+// Nothing in the ring, nothing written, nothing counted: what a device
+// and a holder start with.
+fn empty(output: *Slot) -> void {
+    output.*.started = false
+    output.*.head = 0
+    output.*.waiting = 0
+    output.*.played = 0
+    output.*.underruns = 0
+}
+
+// Whether the output plays: its holder wrote frames, and the device they
+// were written for is still the one there.
+fn playing(output: *const Slot) -> bool { return output.*.started && !output.*.gone }
+
+// The bytes of a frame of `format`; 0 for a format no output has: no
+// rate, no channel, samples of no whole bytes, or a frame of more than
+// FRAME_MOST bytes. (Two numbers of 32 bits: their product fits.)
+fn frameBytes(format: Format) -> usize {
+    const channels = @intCast(usize, format.channels)
+    const bits = @intCast(usize, format.bits)
+    if format.rate == 0 || channels == 0 || bits == 0 || bits % 8 != 0 { return 0 }
+    const frame = channels * (bits / 8)
+    return if frame > FRAME_MOST { 0 } else { frame }
+}
+
+// How much of `name` the record has: NAME_BYTES bytes at most, and no
+// character of it cut in the middle (a UTF-8 character's bytes after the
+// first are 10xxxxxx, three of them at most).
+fn nameCut(name: []const u8) -> usize {
+    if name.length <= NAME_BYTES { return name.length }
+    var length = NAME_BYTES
+    while length > NAME_BYTES - 3 && name[length] & 0xC0 == 0x80 { length -= 1 }
+    return length
+}
+
+// A driver's side.
+
+// An output for a device that is there, in the lowest slot without one:
+// the slot, or NONE when all are taken or the format is none a ring holds
+// (frameBytes). A slot whose device went is taken even while the handle
+// of that device still holds it: see the head.
+pub fn add(kind: Kind, name: []const u8, format: Format) -> usize {
+    const frame = frameBytes(format)
+    if frame == 0 { return NONE }
+    var slot: usize = 0
+    while slot < MAX_OUTPUTS {
+        const output = find(slot).?
+        if !output.*.present {
+            output.*.present = true
+            output.*.generation +%= 1
+            output.*.kind = kind
+            output.*.format = format
+            output.*.frame = frame
+            output.*.nameLength = nameCut(name)
+            Bytes.copy(&output.*.name, name.pointer, output.*.nameLength)
+            empty(output)
+            if came != null { came.?(slot) }
+            return slot
+        }
+        slot += 1
+    }
+    return NONE
+}
+
+// The device went. Its holder, if it has one, hears it at its next write.
+pub fn remove(slot: usize) -> void {
+    const found = find(slot)
+    if found == null { return }
+    const output = found.?
+    if !output.*.present { return }
+    output.*.present = false
+    output.*.gone = output.*.held
+    if went != null { went.?(slot) }
+}
+
+// Whether the device should run: its output is held and frames were
+// written. It stays so when the ring runs empty, until the holder lets
+// go.
+pub fn wanted(slot: usize) -> bool {
+    const found = find(slot)
+    return found != null && playing(found.?)
+}
+
+// `frames` frames for the device, into `into`: the oldest in the ring,
+// and silence for those the ring does not have. How many were the
+// writer's. A driver asks for what its device needs now (a packet's
+// frames, a period's), from the tick or its interrupt: two copies and a
+// fill at most, no wait. (A number that is no slot, or a slot that never
+// had a device, has no frame: nothing is written for it.)
+pub fn take(slot: usize, into: [*]u8, frames: usize) -> usize {
+    const found = find(slot)
+    if found == null { return 0 }
+    const output = found.?
+    const frame = output.*.frame
+    const target = @intFromPtr(into)
+    var own: usize = 0
+    if playing(output) {
+        own = if frames < output.*.waiting { frames } else { output.*.waiting }
+        // Up to the ring's end, then from its start.
+        const ring = @intFromPtr(&output.*.ring)
+        const ahead = RING_FRAMES - output.*.head
+        const first = if own < ahead { own } else { ahead }
+        Bytes.copy(into, Bytes.pointer(ring + output.*.head * frame), first * frame)
+        Bytes.copy(Bytes.pointer(target + first * frame), Bytes.pointer(ring), (own - first) * frame)
+        output.*.head = if own < ahead { output.*.head + own } else { own - ahead }
+        output.*.waiting -= own
+        output.*.played +%= @intCast(u64, own)
+        if own < frames { output.*.underruns +%= 1 }
+    }
+    Bytes.fill(Bytes.pointer(target + own * frame), (frames - own) * frame, 0)
+    return own
+}
+
+// The node's side.
+
+// Whether a device is in the slot.
+pub fn present(slot: usize) -> bool {
+    const found = find(slot)
+    return found != null && found.?.*.present
+}
+
+// The slot's output for one handle: false when it is held already (also
+// by the handle of a device that went, until that one lets go), or when
+// no device is there.
+pub fn hold(slot: usize) -> bool {
+    const found = find(slot)
+    if found == null { return false }
+    const output = found.?
+    if !output.*.present || output.*.held { return false }
+    output.*.held = true
+    return true
+}
+
+// The holder lets go: what it left in the ring is not played, and the
+// next holder starts from nothing.
+pub fn release(slot: usize) -> void {
+    const found = find(slot)
+    if found == null { return }
+    const output = found.?
+    if !output.*.held { return }
+    output.*.held = false
+    output.*.gone = false
+    empty(output)
+}
+
+// The holder's frames, `bytes` bytes of them at `from`: the whole frames
+// that fit are taken, and the answer is their bytes (less than `bytes`
+// when the ring has not the room, or when `bytes` is no whole number of
+// frames: 0 when it is less than one). would_block when the ring is full;
+// peer_gone when the holder's device went, or none is there; invalid when
+// nobody holds the output (only a holder writes) or the number is no
+// slot.
+pub fn write(slot: usize, from: [*]const u8, bytes: usize) -> isize {
+    const found = find(slot)
+    if found == null { return Status.invalid }
+    const output = found.?
+    if !output.*.present || output.*.gone { return Status.peer_gone }
+    if !output.*.held { return Status.invalid }
+    const room = RING_FRAMES - output.*.waiting
+    if room == 0 { return Status.would_block }
+    const frame = output.*.frame
+    const offered = bytes / frame
+    const count = if offered < room { offered } else { room }
+    // After the newest frame: up to the ring's end, then from its start.
+    const ring = @intFromPtr(&output.*.ring)
+    const source = @intFromPtr(from)
+    const ahead = RING_FRAMES - output.*.head
+    const tail = if output.*.waiting < ahead { output.*.head + output.*.waiting } else { output.*.waiting - ahead }
+    const first = if count < RING_FRAMES - tail { count } else { RING_FRAMES - tail }
+    Bytes.copy(Bytes.pointer(ring + tail * frame), from, first * frame)
+    Bytes.copy(Bytes.pointer(ring), Bytes.pointer(source + first * frame), (count - first) * frame)
+    output.*.waiting += count
+    if count != 0 { output.*.started = true }
+    return @intCast(isize, count * frame)
+}
+
+// The handle's state for a writer that waits: a period fits. Also when
+// the device went or none is there: a write answers at once then, with
+// what happened.
+pub fn writable(slot: usize) -> bool {
+    const found = find(slot)
+    if found == null { return true }
+    const output = found.?
+    if !output.*.present || output.*.gone { return true }
+    return RING_FRAMES - output.*.waiting >= PERIOD_FRAMES
+}
+
+// The output's record (RECORD_BYTES bytes, little-endian) into `into`,
+// which has room for `capacity` bytes: RECORD_BYTES, or 0 when no device
+// is in the slot or the record does not fit (it is given whole).
+//
+//   0  u32  the record's version, 1
+//   4  u32  the kind (Kind)
+//   8  u32  frames a second
+//  12  u32  channels
+//  16  u32  bits a sample
+//  20  u32  a period's frames (PERIOD)
+//  24  u32  the ring's frames (RING)
+//  28  u32  the name's length in bytes
+//  32  u64  frames played since the output was held
+//  40  u64  underruns since then
+//  48       16 bytes kept free: zero
+//  64       the name, UTF-8, 64 bytes at most; zeros after it
+pub fn record(slot: usize, into: [*]u8, capacity: usize) -> usize {
+    const found = find(slot)
+    if found == null || capacity < RECORD_BYTES { return 0 }
+    const output = found.?
+    if !output.*.present { return 0 }
+    Bytes.fill(into, RECORD_BYTES, 0)
+    Bytes.write32(into, 0, RECORD_VERSION)
+    Bytes.write32(into, 4, @intCast(usize, @intFromEnum(output.*.kind)))
+    Bytes.write32(into, 8, @intCast(usize, output.*.format.rate))
+    Bytes.write32(into, 12, @intCast(usize, output.*.format.channels))
+    Bytes.write32(into, 16, @intCast(usize, output.*.format.bits))
+    Bytes.write32(into, 20, PERIOD_FRAMES)
+    Bytes.write32(into, 24, RING_FRAMES)
+    Bytes.write32(into, 28, output.*.nameLength)
+    Bytes.write64(into, 32, @intCast(usize, output.*.played))
+    Bytes.write64(into, 40, @intCast(usize, output.*.underruns))
+    Bytes.copy(Bytes.pointer(@intFromPtr(into) + 64), &output.*.name, output.*.nameLength)
+    return RECORD_BYTES
+}
+
+// A number that is another one after every add in the slot: a handle
+// that remembers it knows whether the device it opened is still the one
+// there. 0 for a slot that never had a device.
+pub fn generation(slot: usize) -> u32 {
+    const found = find(slot)
+    return if found == null { 0 } else { found.?.*.generation }
+}
+
+// For the test alone: the count of frames played set to `played`, as if
+// that many had been taken since the output was held (the test sets it
+// just before 2^32 and 2^64, and plays on across them).
+pub fn seedForTest(slot: usize, played: u64) -> void {
+    const found = find(slot)
+    if found == null { return }
+    found.?.*.played = played
+}

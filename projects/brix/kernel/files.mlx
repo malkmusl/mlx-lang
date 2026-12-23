@@ -6,6 +6,7 @@ const display = @import("./display.mlx")
 const console = @import("./console.mlx")
 const keyboard = @import("./keyboard.mlx")
 const mouse = @import("./mouse.mlx")
+const sound = @import("./sound.mlx")
 const pipes = @import("./pipe.mlx")
 const wait = @import("./wait.mlx")
 const threads = @import("./thread.mlx")
@@ -97,6 +98,15 @@ pub const Position = struct {
 
 // The first free position's address (0: none).
 var freePositions: usize = 0 // (per run)
+
+// A sound output (/devices/sound/N; sound.mlx's slot N) is held by the
+// open that asked to write and by the descriptors copied from it (dup, a
+// branch, handle_duplicate, a handle given to another process): how many
+// of those there are for each slot. The first is the open itself, which
+// takes sound.mlx's hold (busy when another has it); the output is let go
+// with the last. (A copy whose write right was left out counts all the
+// same: it is one of the holder's.)
+var soundHolders: [sound.MAX_OUTPUTS]usize = [_]usize{ 0, 0, 0, 0, 0, 0, 0, 0 } // (per run)
 
 pub const Descriptor = struct {
     kind: Kind
@@ -193,6 +203,7 @@ pub const Stat = struct {
             .mouse => S_IFCHR,
             .listener => S_IFSOCK,
             .network => S_IFCHR,
+            .sound => S_IFCHR,
             .free => 0
         }
     }
@@ -431,9 +442,17 @@ pub const Descriptors = struct {
 
     fn writes(kind: Kind) -> bool { return kind == Kind.pipe_write || kind == Kind.pipe_both }
 
+    // Whether `d` is one of a sound output's holder: a descriptor of the
+    // output's node that was opened to write (its access mode, which a
+    // copy keeps whatever rights it leaves out).
+    fn holdsSound(d: *const Descriptor) -> bool {
+        return d.*.kind == Kind.node && d.*.flags & Open.ACCESS != Open.READ_ONLY && vfs.fileSystem().node(d.*.index).*.kind == NodeKind.sound
+    }
+
     // One more descriptor of what `d` is (a node is held, a pipe counts
     // its ends).
     fn retain(d: *const Descriptor) -> void {
+        if holdsSound(d) { soundHolders[vfs.fileSystem().node(d.*.index).soundSlot()] += 1 }
         if d.*.kind == Kind.node { vfs.fileSystem().retain(d.*.index) }
         if d.*.shared != null { d.*.shared.?.*.holders += 1 }
         if d.*.kind == Kind.channel { channels.table().retain(d.*.index) }
@@ -452,6 +471,12 @@ pub const Descriptors = struct {
     }
 
     fn release(d: *const Descriptor) -> void {
+        // (Before the node is let go: its last descriptor frees it.)
+        if holdsSound(d) {
+            const output = vfs.fileSystem().node(d.*.index).soundSlot()
+            soundHolders[output] -= 1
+            if soundHolders[output] == 0 { sound.release(output) }
+        }
         if d.*.kind == Kind.node { vfs.fileSystem().release(d.*.index) }
         if d.*.shared != null { d.*.shared.?.drop() }
         if d.*.kind == Kind.node && d.*.directory != vfs.Vfs.NONE { vfs.fileSystem().release(d.*.directory) }
@@ -631,12 +656,19 @@ pub const Descriptors = struct {
 
     // A descriptor of the node `index` (opened with `flags`): its number,
     // or -errno; too_large to read or write a disk's file larger than the
-    // tree can hold (its end would read as zeros).
+    // tree can hold (its end would read as zeros); busy for a sound
+    // output opened to write while another open holds it (one writes:
+    // sound.mlx), peer_gone for one whose device went meanwhile.
     pub fn openNode(self: *Self, index: usize, flags: usize) -> isize {
         const n = vfs.fileSystem().node(index)
         if n.*.size > vfs.Vfs.MAX_SIZE && n.*.kind == NodeKind.file && (Open.reads(flags) || Open.writes(flags)) { return Status.too_large }
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
+        if n.*.kind == NodeKind.sound && flags & Open.ACCESS != Open.READ_ONLY {
+            if n.soundGone() { return Status.peer_gone }
+            if !sound.hold(n.soundSlot()) { return Status.busy }
+            soundHolders[n.soundSlot()] = 1
+        }
         const slot = self.at(@bitCast(usize, fd))
         slot.*.kind = Kind.node
         slot.*.index = index
@@ -966,6 +998,18 @@ pub const Descriptors = struct {
             at.* += count
             return @intCast(isize, count)
         }
+        if n.*.kind == NodeKind.sound {
+            // A sound output's record as it is now (sound.mlx); peer_gone
+            // once its device went.
+            var record: [sound.RECORD_BYTES]u8 = undefined
+            if n.soundGone() || sound.record(n.soundSlot(), &record, sound.RECORD_BYTES) == 0 { return Status.peer_gone }
+            if at.* >= sound.RECORD_BYTES { return 0 }
+            var count = sound.RECORD_BYTES - at.*
+            if count > capacity { count = capacity }
+            Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&record) + at.*) }, count)
+            at.* += count
+            return @intCast(isize, count)
+        }
         if n.*.kind == NodeKind.gpu {
             // A graphics card's record as it is now (gpu_programs.mlx).
             const record = gpuCards.read(n.*.archiveIndex, at.*, into, capacity)
@@ -1060,6 +1104,24 @@ pub const Descriptors = struct {
             return @intCast(isize, length)
         }
         if n.*.kind == NodeKind.keyboard || n.*.kind == NodeKind.mouse || n.*.kind == NodeKind.framebuffer || n.*.kind == NodeKind.listener || n.*.kind == NodeKind.klog || n.*.kind == NodeKind.network || n.*.kind == NodeKind.gpu { return Status.wrong_kind }
+        if n.*.kind == NodeKind.sound {
+            // The holder's frames for its output, the whole ones that
+            // fit (sound.mlx; the position names nothing: they follow
+            // those written before). With no room for a frame it waits
+            // until a period fits or the device goes (a write that asked
+            // for what fits now is answered would_block for that by the
+            // call layer); peer_gone once the device went.
+            const output = n.soundSlot()
+            if n.soundGone() { return Status.peer_gone }
+            const put = sound.write(output, from, length)
+            if put == Status.would_block {
+                if d.*.flags & O_NONBLOCK != 0 { return Status.would_block }
+                waiting.* = wait.Wait.on(wait.WaitKind.sound, @intCast(isize, output), 0)
+                waiting.*.options = @intCast(usize, sound.generation(output))
+                return wait.BLOCKED
+            }
+            return put
+        }
         if n.*.kind == NodeKind.null_device || n.*.kind == NodeKind.zero_device { return @intCast(isize, length) }
         if n.*.kind == NodeKind.directory { return Status.is_directory }
         if n.*.kind == NodeKind.disk {
@@ -1204,7 +1266,12 @@ pub const Descriptors = struct {
         const d = slot.?
         if d.*.kind == Kind.socket { return socketApi.writable(d.*.index) }
         if writes(d.*.kind) { return pipes.table().at(d.*.index).writable() }
-        return d.*.kind == Kind.node
+        if d.*.kind != Kind.node { return false }
+        // (A sound output: a period fits; or its device went, and a
+        // write says so at once.)
+        const n = vfs.fileSystem().node(d.*.index)
+        if n.*.kind == NodeKind.sound { return n.soundGone() || sound.writable(n.soundSlot()) }
+        return true
     }
 
     // getdents64: ".", "..", then the directory's entries, from the
