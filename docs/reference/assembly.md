@@ -52,7 +52,9 @@ inside `unsafe`, around the assembly alone.
 
 `PLACE` is `reg` (the compiler picks a general register), `vec` (it picks
 an xmm register), or one register by name: `rax`, `r12`, `xmm3`. Take
-`reg` and `vec` unless the instruction wants a certain register.
+`reg` and `vec` unless the instruction wants a certain register: the count
+of `shl {x}, cl` is `.n = in(rcx, n)`. (With `reg` it is refused, wherever
+the compiler would have put it.)
 
 In the text `{x}` is the operand in its type's width: `eax` for a `u32`,
 `rax` for a `u64`. `{x:8}`, `:16`, `:32` and `:64` are its other views,
