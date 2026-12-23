@@ -178,6 +178,9 @@
 #   tests/372_sql_runtime.mlx           std.sql: SQLite's number texts,
 #                                       WebKit's SQL parsed, statements
 #                                       run, a file written and read back
+#   tests/947_sql_damaged_database_runtime.mlx  std.sql and the cookie
+#                                       jar: database files whose numbers
+#                                       are wrong
 #   tests/373_colorprofile_runtime.mlx  std.colorprofile: transforms whose
 #                                       pixels are Little CMS's (matrix-
 #                                       shaper, grey, 16-bit grid,
@@ -193,6 +196,9 @@
 #                                       cached, matched, sorted, listed
 #   tests/660_truetype_composite_limits_runtime.mlx  std.truetype: fonts
 #                                       made to cost it without end refused
+#   tests/948_damaged_web_fonts_runtime.mlx  std.truetype, std.shaping:
+#                                       fonts whose numbers leave an
+#                                       integer
 #   tests/392_demangle_runtime.mlx     std.demangle: C++ names as c++filt
 #                                       writes them, and mlx-cc's own
 #   tests/413_git_runtime.mlx          std.git: names, deltas, commits, the
@@ -656,10 +662,12 @@ run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp'
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
 run 372_sql_runtime "SQLite's reals and numbers, WebKit's SQL parsed, GROUP BY, collations, CHECK, a file of 3000 rows read back"
+run 947_sql_damaged_database_runtime "database files with cell pointers, counts, free blocks, payloads of 2^63 bytes and freelists that are wrong: SQLite's answer or no cookies, and the program goes on"
 run 373_colorprofile_runtime "ICC transforms as Little CMS makes them: BGRA to sRGB, grey, 16-bit, perceptual; the sRGB curve"
 run 374_xml_sax_runtime "XML parsed as libxml2's push parser parses it: SAX2 events, entities, errors, chunks, encodings"
 run 375_fontconfig_runtime "Fontconfig's case folding, names and substitutions; fonts read, cached, matched, sorted and listed as Fontconfig 2.15 does"
 run 660_truetype_composite_limits_runtime "std.truetype: composites nested past 64 levels refused, not run off the stack; a chain of 60 still drawn; components fanning out past 1024 records refused, 110 loaded; a face height of -32768 opened without a trap; components past 32767 points refused, not cut short"
+run 948_damaged_web_fonts_runtime "fonts with offsets below 0, an element that ends past the file, a variation store of 100 GB, and 16 units an em at the largest sizes: refused or drawn, and the program goes on"
 run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tokens, Digest responses (RFC 2617's example) and Authorization values"
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
