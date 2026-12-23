@@ -1,25 +1,1264 @@
 // What a text does to the registers, the flags, the stack and the addresses
-// it is given (spec/00-language/asm.xml, Effects and Escape).
+// it is given (spec/00-language/asm.xml, Effects and Escape), read from the
+// table's lines of its instructions.
 //
-// For now the most it may do by what the @asm says; it is not followed yet.
+// The text is followed along every way through it. At a place where ways
+// meet stands what holds on all of them: the parts of registers that hold
+// something, the flags, the stack's depth, and what each register and each
+// word of the text's own stack may be made from. Ways are followed until
+// nothing changes, and only then a second time to say what is wrong. A part
+// of the text that the text calls is followed from each call, with what
+// holds there.
+const words = @import("./words.mlx")
+const names = @import("./names.mlx")
 const blocks = @import("./block.mlx")
+const forms = @import("./forms.mlx")
 const code = @import("./code.mlx")
 
+const NONE = blocks.NONE
+const Instruction = code.Instruction
+
+const STACK_BYTES: i64 = 4096
+const RAX: u8 = 0
+const RCX: u8 = 1
+
+// The flags as the tables' letters order them, a bit for each.
+const OF: u8 = 1
+const SF: u8 = 2
+const ZF: u8 = 4
+const PF: u8 = 16
+const CF: u8 = 32
+
+// What a value may come from. The operands that hold something at the start
+// and the symbols are its sources, a bit for each (the last bit stands for
+// all that find no other).
+pub const Origin = struct {
+    // It is a source, or computed from it.
+    made: u64
+    // It was read from memory through a source, or through what was.
+    read: u64
+    // It may be an address into the constant memory of these sources.
+    constant: u64
+    // It may be an address in the text's own stack.
+    own: bool
+    // Of a word of the stack: what was pushed there held nothing.
+    empty: bool
+}
+
+pub fn nothing() -> Origin { return Origin.{ .made = 0, .read = 0, .constant = 0, .own = false, .empty = false } }
+
+fn join(to: *Origin, from: *const Origin) -> void {
+    to.*.made = to.*.made | from.*.made
+    to.*.read = to.*.read | from.*.read
+    to.*.constant = to.*.constant | from.*.constant
+    to.*.own = to.*.own || from.*.own
+    to.*.empty = to.*.empty || from.*.empty
+}
+
+fn within(small: *const Origin, large: *const Origin) -> bool { return small.*.made & ~large.*.made == 0 && small.*.read & ~large.*.read == 0 && small.*.constant & ~large.*.constant == 0 && (large.*.own || !small.*.own) && (large.*.empty || !small.*.empty) }
+
+// What holds at a place of the text.
+pub const State = struct {
+    // Four bits for each register, one for each part that holds something:
+    // of a general one bits 0-7, 8-15, 16-31 and 32-63, of a vector 0-31,
+    // 32-63, 64-127 and 128-255.
+    general: u64
+    vectors: u64
+    flags: u8
+    // The instruction that set the direction flag + 1; 0: it is clear.
+    backward: usize
+    // How many bytes the stack is deeper than at the start; false: a text
+    // that does not come back may have put rsp anywhere.
+    depth: i64
+    known: bool
+    // Whether an upper half of a ymm register may be in use.
+    upper: bool
+    registers: [32]Origin
+    // The words of the stack, from the start down; `anywhere`: what was
+    // stored in it at a place that is not known.
+    slots: [*]Origin
+    anywhere: Origin
+}
+
+// The text, or a part of it that is called, being followed.
+pub const Level = struct {
+    outer: ?*Level
+    inner: ?*Level
+    // The instruction it starts with; a called part's depth there.
+    entry: usize
+    isCalled: bool
+    base: i64
+    // What holds where ways meet (by Follower.meeting's numbers), whether
+    // anything comes there, and whether it changed since it was followed.
+    states: [*]State
+    have: [*]bool
+    changed: [*]bool
+    next: usize
+    // What holds behind a called part's `ret`.
+    hasOut: bool
+    out: *State
+    now: *State
+}
+
+// A call followed before: the same is not done twice.
+const Known = struct {
+    next: ?*Known
+    entry: usize
+    from: *State
+    out: *State
+    hasOut: bool
+    told: bool
+}
+
+const MOST_CALLS: usize = 256
+
+pub const Follower = struct {
+    assembly: *code.Assembly
+    unit: *blocks.Unit
+    result: *blocks.Result
+    // Whether what is wrong is said now.
+    telling: bool
+    slotCount: usize
+    // The number of a place where ways meet, or NONE, for each instruction
+    // and the text's end; and the instructions of those numbers.
+    meeting: [*]usize
+    meetings: [*]usize
+    meetingCount: usize
+    reached: [*]bool
+    // Of each register the operand whose place it is, or NONE.
+    owners: [32]usize
+    // Of each source its operand; the bit of the sources in constant memory.
+    sources: [64]usize
+    keptValues: u64
+    keptContents: u64
+    returned: u64
+    calls: ?*Known
+}
+
 pub fn follow(assembly: *code.Assembly, result: *blocks.Result) -> void {
-    const unit = assembly.*.unit
+    var follower = open(assembly, result)
+    const first = newState(&follower)
+    begin(&follower, first)
+    const level = newLevel(&follower, null)
+    level.*.entry = 0
+    level.*.isCalled = false
+    level.*.base = 0
+    run(&follower, level, first)
+    tell(&follower, level)
+    end(&follower, level)
+    finish(&follower)
+}
+
+// (tools/assembler/processor.mlx opens one too: it holds what `step` says of
+// each instruction against what the processor does.)
+pub fn open(assembly: *code.Assembly, result: *blocks.Result) -> Follower {
+    var follower: Follower = undefined
+    follower.assembly = assembly
+    follower.unit = assembly.*.unit
+    follower.result = result
+    follower.telling = false
+    follower.keptValues = 0
+    follower.keptContents = 0
+    follower.returned = 0
+    follower.calls = null
+    findMeetings(&follower)
+    return follower
+}
+
+fn allocate(follower: *Follower, size: usize) -> [*]u8 { return follower.*.unit.*.allocator.alloc(size + 1, 16).? }
+
+// ---------------------------------------------------------------------------
+// Before the first instruction
+
+// The places ways come to from elsewhere, and the most stack the text can
+// take (each instruction once: a part that calls itself is refused).
+fn findMeetings(follower: *Follower) -> void {
+    const assembly = follower.*.assembly
+    const count = assembly.*.count
+    unsafe {
+        follower.*.meeting = @ptrCast([*]usize, allocate(follower, (count + 1) * 8))
+        follower.*.meetings = @ptrCast([*]usize, allocate(follower, (count + 2) * 8))
+        follower.*.reached = @ptrCast([*]bool, allocate(follower, count))
+    }
+    var index: usize = 0
+    while index <= count {
+        follower.*.meeting[index] = NONE
+        if index < count { follower.*.reached[index] = false }
+        index += 1
+    }
+    follower.*.meeting[0] = 0
+    follower.*.meeting[count] = 0
+    var bytes: i64 = 8
+    index = 0
+    while index < count {
+        const made = &assembly.*.instructions[index]
+        if made.*.kind != code.PLAIN && made.*.kind != code.ALIGN { follower.*.meeting[made.*.target] = 0 }
+        if made.*.kind == code.CALL { bytes += 8 }
+        if made.*.kind == code.PLAIN {
+            if forms.has(made.*.form, forms.PUSH) { bytes += 8 }
+            const moved = stackMove(made)
+            if moved > 0 && moved <= STACK_BYTES { bytes += moved }
+        }
+        index += 1
+    }
+    follower.*.slotCount = @intCast(usize, if bytes > STACK_BYTES { STACK_BYTES } else { bytes }) / 8 + 1
+    follower.*.meetingCount = 0
+    index = 0
+    while index <= count {
+        if follower.*.meeting[index] == 0 {
+            follower.*.meeting[index] = follower.*.meetingCount
+            follower.*.meetings[follower.*.meetingCount] = index
+            follower.*.meetingCount += 1
+        }
+        index += 1
+    }
+}
+
+pub fn newState(follower: *Follower) -> *State {
+    var made: *State = undefined
+    unsafe {
+        made = @ptrCast(*State, allocate(follower, @sizeOf(State)))
+        made.*.slots = @ptrCast([*]Origin, allocate(follower, follower.*.slotCount * @sizeOf(Origin)))
+    }
+    return made
+}
+
+pub fn newLevel(follower: *Follower, outer: ?*Level) -> *Level {
+    const count = follower.*.meetingCount
+    var made: *Level = undefined
+    var slots: [*]Origin = undefined
+    unsafe {
+        made = @ptrCast(*Level, allocate(follower, @sizeOf(Level)))
+        made.*.states = @ptrCast([*]State, allocate(follower, count * @sizeOf(State)))
+        made.*.have = @ptrCast([*]bool, allocate(follower, count))
+        made.*.changed = @ptrCast([*]bool, allocate(follower, count))
+        slots = @ptrCast([*]Origin, allocate(follower, count * follower.*.slotCount * @sizeOf(Origin)))
+    }
+    var index: usize = 0
+    while index < count {
+        unsafe { made.*.states[index].slots = @ptrFromInt([*]Origin, @intFromPtr(slots) + index * follower.*.slotCount * @sizeOf(Origin)) }
+        index += 1
+    }
+    made.*.outer = outer
+    made.*.inner = null
+    made.*.out = newState(follower)
+    made.*.now = newState(follower)
+    return made
+}
+
+// What holds when the text starts.
+pub fn begin(follower: *Follower, state: *State) -> void {
+    const block = follower.*.unit.*.block
+    state.*.general = 15 << (4 * @intCast(u64, blocks.RSP)) | 15 << (4 * @intCast(u64, blocks.RBP))
+    state.*.vectors = 0
+    state.*.flags = 0
+    state.*.backward = 0
+    state.*.depth = 0
+    state.*.known = true
+    state.*.upper = false
+    state.*.anywhere = nothing()
+    var index: usize = 0
+    while index < 32 {
+        state.*.registers[index] = nothing()
+        follower.*.owners[index] = NONE
+        index += 1
+    }
+    state.*.registers[@intCast(usize, blocks.RSP)].own = true
+    index = 0
+    while index < follower.*.slotCount {
+        state.*.slots[index] = nothing()
+        index += 1
+    }
+    var source: usize = 0
+    index = 0
+    while index < 64 {
+        follower.*.sources[index] = NONE
+        index += 1
+    }
+    index = 0
+    while index < block.*.operandCount {
+        const operand = &block.*.operands[index]
+        if operand.*.kind == blocks.VALUE { follower.*.owners[@intCast(usize, operand.*.register)] = index }
+        if operand.*.kind == blocks.SYMBOL || (operand.*.kind == blocks.VALUE && operand.*.flags & blocks.GIVEN != 0) {
+            if source < 63 { follower.*.sources[source] = index }
+            source += 1
+        }
+        if operand.*.kind == blocks.VALUE && operand.*.flags & blocks.GIVEN != 0 {
+            state.*.registers[@intCast(usize, operand.*.register)] = originOf(follower, index)
+            // (A value is extended to the whole register.)
+            hold(state, operand.*.register, if operand.*.register >= blocks.VECTORS { forms.LOW_128 } else { forms.WHOLE })
+        }
+        index += 1
+    }
+}
+
+fn bitOf(follower: *const Follower, operand: usize) -> u64 {
+    var source: usize = 0
+    while source < 63 {
+        if follower.*.sources[source] == operand { return @intCast(u64, 1) << @intCast(u6, source) }
+        source += 1
+    }
+    return @intCast(u64, 1) << 63
+}
+
+fn originOf(follower: *const Follower, operand: usize) -> Origin {
+    const bit = bitOf(follower, operand)
+    const isConstant = follower.*.unit.*.block.*.operands[operand].flags & blocks.READ_ONLY != 0 && bit >> 63 == 0
+    return Origin.{ .made = bit, .read = 0, .constant = if isConstant { bit } else { 0 }, .own = false, .empty = false }
+}
+
+// ---------------------------------------------------------------------------
+// States
+
+pub fn copy(follower: *const Follower, from: *const State, to: *State) -> void {
+    to.*.general = from.*.general
+    to.*.vectors = from.*.vectors
+    to.*.flags = from.*.flags
+    to.*.backward = from.*.backward
+    to.*.depth = from.*.depth
+    to.*.known = from.*.known
+    to.*.upper = from.*.upper
+    to.*.anywhere = from.*.anywhere
+    var index: usize = 0
+    while index < 32 {
+        to.*.registers[index] = from.*.registers[index]
+        index += 1
+    }
+    index = 0
+    while index < follower.*.slotCount {
+        to.*.slots[index] = from.*.slots[index]
+        index += 1
+    }
+}
+
+// Makes `to` hold for `from` too; whether that changed it.
+fn meet(follower: *const Follower, from: *const State, to: *State) -> bool {
+    var changed = false
+    if to.*.general & ~from.*.general != 0 || to.*.vectors & ~from.*.vectors != 0 || to.*.flags & ~from.*.flags != 0 { changed = true }
+    to.*.general = to.*.general & from.*.general
+    to.*.vectors = to.*.vectors & from.*.vectors
+    to.*.flags = to.*.flags & from.*.flags
+    if to.*.backward == 0 && from.*.backward != 0 {
+        to.*.backward = from.*.backward
+        changed = true
+    }
+    if from.*.upper && !to.*.upper {
+        to.*.upper = true
+        changed = true
+    }
+    // (Of a text that comes back another depth is an error, told once.)
+    if to.*.known && (!from.*.known || (from.*.depth != to.*.depth && !follower.*.unit.*.block.*.returns)) {
+        to.*.known = false
+        changed = true
+    }
+    if meetOrigin(&from.*.anywhere, &to.*.anywhere) { changed = true }
+    var index: usize = 0
+    while index < 32 {
+        if meetOrigin(&from.*.registers[index], &to.*.registers[index]) { changed = true }
+        index += 1
+    }
+    index = 0
+    while index < follower.*.slotCount {
+        if meetOrigin(&from.*.slots[index], &to.*.slots[index]) { changed = true }
+        index += 1
+    }
+    return changed
+}
+
+fn meetOrigin(from: *const Origin, to: *Origin) -> bool {
+    if within(from, to) { return false }
+    join(to, from)
+    return true
+}
+
+fn sameState(follower: *const Follower, left: *const State, right: *const State) -> bool {
+    if left.*.general != right.*.general || left.*.vectors != right.*.vectors || left.*.flags != right.*.flags || left.*.backward != right.*.backward { return false }
+    if left.*.depth != right.*.depth || left.*.known != right.*.known || left.*.upper != right.*.upper || !sameOrigin(&left.*.anywhere, &right.*.anywhere) { return false }
+    var index: usize = 0
+    while index < 32 {
+        if !sameOrigin(&left.*.registers[index], &right.*.registers[index]) { return false }
+        index += 1
+    }
+    index = 0
+    while index < follower.*.slotCount {
+        if !sameOrigin(&left.*.slots[index], &right.*.slots[index]) { return false }
+        index += 1
+    }
+    return true
+}
+
+fn sameOrigin(left: *const Origin, right: *const Origin) -> bool { return left.*.made == right.*.made && left.*.read == right.*.read && left.*.constant == right.*.constant && left.*.own == right.*.own && left.*.empty == right.*.empty }
+
+// The parts of register `register` that hold something.
+fn held(state: *const State, register: u8) -> u8 {
+    const all = if register >= blocks.VECTORS { state.*.vectors } else { state.*.general }
+    return @intCast(u8, (all >> @intCast(u6, 4 * @intCast(u32, register & 15))) & 15)
+}
+
+fn hold(state: *State, register: u8, parts: u8) -> void {
+    const bits = @intCast(u64, parts) << @intCast(u6, 4 * @intCast(u32, register & 15))
+    if register >= blocks.VECTORS { state.*.vectors = state.*.vectors | bits } else { state.*.general = state.*.general | bits }
+}
+
+fn lose(state: *State, register: u8, parts: u8) -> void {
+    const bits = @intCast(u64, parts) << @intCast(u6, 4 * @intCast(u32, register & 15))
+    if register >= blocks.VECTORS { state.*.vectors = state.*.vectors & ~bits } else { state.*.general = state.*.general & ~bits }
+}
+
+fn partsOf(bits: u32, high: bool) -> u8 { return if high { 2 } else if bits == 8 { 1 } else if bits == 16 { 3 } else if bits == 32 { 7 } else { 15 } }
+
+// How many bits `parts` of a register are.
+fn bitsIn(register: u8, parts: u8) -> i64 {
+    const isVector = register >= blocks.VECTORS
+    var bits: i64 = 0
+    if parts & 1 != 0 { bits += if isVector { 32 } else { 8 } }
+    if parts & 2 != 0 { bits += if isVector { 32 } else { 8 } }
+    if parts & 4 != 0 { bits += if isVector { 64 } else { 16 } }
+    if parts & 8 != 0 { bits += if isVector { 128 } else { 32 } }
+    return bits
+}
+
+// ---------------------------------------------------------------------------
+// The ways
+
+fn run(follower: *Follower, level: *Level, from: *const State) -> void {
+    var index: usize = 0
+    while index < follower.*.meetingCount {
+        level.*.have[index] = false
+        level.*.changed[index] = false
+        index += 1
+    }
+    level.*.hasOut = false
+    level.*.next = 0
+    const start = follower.*.meeting[level.*.entry]
+    copy(follower, from, &level.*.states[start])
+    level.*.have[start] = true
+    level.*.changed[start] = true
+    while level.*.next < follower.*.meetingCount {
+        const number = level.*.next
+        level.*.next += 1
+        if level.*.changed[number] {
+            level.*.changed[number] = false
+            pass(follower, level, number)
+        }
+    }
+}
+
+// Says what is wrong, now that everything that holds is known.
+fn tell(follower: *Follower, level: *Level) -> void {
+    follower.*.telling = true
+    var number: usize = 0
+    while number < follower.*.meetingCount {
+        if level.*.have[number] { pass(follower, level, number) }
+        number += 1
+    }
+    follower.*.telling = false
+}
+
+// From a place where ways meet to the next.
+fn pass(follower: *Follower, level: *Level, number: usize) -> void {
+    const now = level.*.now
+    copy(follower, &level.*.states[number], now)
+    var index = follower.*.meetings[number]
+    const count = follower.*.assembly.*.count
+    if index == count { return }
+    while true {
+        if !step(follower, level, now, index) { return }
+        index += 1
+        if follower.*.meeting[index] != NONE {
+            come(follower, level, now, index, index - 1)
+            return
+        }
+    }
+}
+
+// A way comes to `target` with what holds there, from instruction `from`.
+fn come(follower: *Follower, level: *Level, state: *State, target: usize, from: usize) -> void {
+    const number = follower.*.meeting[target]
+    const count = follower.*.assembly.*.count
+    if follower.*.telling {
+        const there = &level.*.states[number]
+        if target == count {
+            const last = &follower.*.assembly.*.instructions[from]
+            if !follower.*.unit.*.block.*.returns {
+                wrong(follower, blocks.FLOW, last, "the text comes to its end, and its type is `noreturn`", "")
+            } else if state.*.known && state.*.depth != 0 {
+                wrong(follower, blocks.FLOW, last, counted(follower, "the text ends ", state.*.depth, " bytes deeper in the stack than it started", 0, ""), "")
+            }
+        } else if state.*.known && there.*.known && state.*.depth != there.*.depth {
+            wrong(follower, blocks.FLOW, &follower.*.assembly.*.instructions[target], counted(follower, "the ways that meet here are ", there.*.depth, " and ", state.*.depth, " bytes deep in the stack"), "")
+        }
+        return
+    }
+    if !level.*.have[number] {
+        copy(follower, state, &level.*.states[number])
+        level.*.have[number] = true
+    } else if !meet(follower, state, &level.*.states[number]) {
+        return
+    }
+    level.*.changed[number] = true
+    if number < level.*.next { level.*.next = number }
+}
+
+// A call of a part of the text: whether it comes back, `state` then being
+// what holds behind it.
+fn call(follower: *Follower, level: *Level, state: *State, index: usize) -> bool {
+    const made = &follower.*.assembly.*.instructions[index]
+    const entry = made.*.target
+    if entry == follower.*.assembly.*.count {
+        // (It ends at the text's end instead of a `ret`.)
+        come(follower, level, state, entry, index)
+        return false
+    }
+    // A part that calls itself takes as much stack as nobody knows.
+    var above: ?*Level = level
+    while above != null {
+        if above.?.*.isCalled && above.?.*.entry == entry {
+            wrong(follower, blocks.FLOW, made, spoken(follower, made, " moves the stack pointer by what is not known"), "room of a size that is not known comes as an operand")
+            return false
+        }
+        above = above.?.*.outer
+    }
+    var known = follower.*.calls
+    var count: usize = 0
+    var last: ?*Known = null
+    while known != null {
+        if known.?.*.entry == entry && known.?.*.from.*.depth == state.*.depth {
+            if sameState(follower, known.?.*.from, state) && (known.?.*.told || !follower.*.telling) {
+                if known.?.*.hasOut { copy(follower, known.?.*.out, state) }
+                return known.?.*.hasOut
+            }
+            if last == null { last = known }
+            count += 1
+        }
+        known = known.?.*.next
+    }
+    // (Of a part called very often with other things each time, what holds
+    // at all calls is taken: a text cannot make the compiler wait.)
+    if count >= MOST_CALLS { meet(follower, last.?.*.from, state) }
+    if level.*.inner == null { level.*.inner = newLevel(follower, level) }
+    const inner = level.*.inner.?
+    inner.*.entry = entry
+    inner.*.isCalled = true
+    inner.*.base = state.*.depth
+    var remembered: *Known = undefined
+    unsafe { remembered = @ptrCast(*Known, allocate(follower, @sizeOf(Known))) }
+    remembered.*.entry = entry
+    remembered.*.from = newState(follower)
+    remembered.*.out = newState(follower)
+    remembered.*.told = follower.*.telling
+    copy(follower, state, remembered.*.from)
+    const telling = follower.*.telling
+    follower.*.telling = false
+    run(follower, inner, remembered.*.from)
+    if telling { tell(follower, inner) }
+    follower.*.telling = telling
+    remembered.*.hasOut = inner.*.hasOut
+    if inner.*.hasOut {
+        copy(follower, inner.*.out, remembered.*.out)
+        copy(follower, inner.*.out, state)
+    }
+    remembered.*.next = follower.*.calls
+    follower.*.calls = remembered
+    return remembered.*.hasOut
+}
+
+// ---------------------------------------------------------------------------
+// What is said
+
+fn wrong(follower: *Follower, number: u32, made: *const Instruction, message: []const u8, help: []const u8) -> void {
+    if !follower.*.telling { return }
+    blocks.reportAt(follower.*.unit, number, made.*.place, made.*.word.length, message, help, made.*.usedAt)
+}
+
+// "`INSTRUCTION` ..."
+fn spoken(follower: *Follower, made: *const Instruction, rest: []const u8) -> []const u8 { return blocks.say(follower.*.unit, "`", made.*.word, "`", rest, "") }
+
+fn counted(follower: *Follower, a: []const u8, first: i64, b: []const u8, second: i64, c: []const u8) -> []const u8 {
+    var to = words.writer(follower.*.unit.*.allocator)
+    words.write(&to, a)
+    words.writeNumber(&to, first)
+    words.write(&to, b)
+    if c.length > 0 {
+        words.writeNumber(&to, second)
+        words.write(&to, c)
+    }
+    return words.written(&to)
+}
+
+// ---------------------------------------------------------------------------
+// Reading and writing registers
+
+// Register `register` is read, `parts` of it; what it may come from is
+// added to `value`.
+fn readRegister(follower: *Follower, state: *State, made: *const Instruction, register: u8, parts: u8, value: *Origin) -> void {
+    const there = held(state, register) & parts
+    if there != parts {
+        if follower.*.telling {
+            const name = names.nameOf(register)
+            if there == 0 {
+                wrong(follower, blocks.EFFECT, made, blocks.say(follower.*.unit, "`", made.*.word, "` reads ", name, ", which holds nothing here"), "give it to the text as an operand")
+            } else {
+                var to = words.writer(follower.*.unit.*.allocator)
+                words.write(&to, "`")
+                words.write(&to, made.*.word)
+                words.write(&to, "` reads ")
+                words.writeNumber(&to, bitsIn(register, parts))
+                words.write(&to, " bits of ")
+                words.write(&to, name)
+                words.write(&to, ", and ")
+                words.writeNumber(&to, bitsIn(register, there))
+                words.write(&to, " of them hold something")
+                wrong(follower, blocks.EFFECT, made, words.written(&to), "")
+            }
+        }
+        // (Said once: from here on it counts as given.)
+        hold(state, register, parts)
+    }
+    join(value, &state.*.registers[@intCast(usize, register)])
+}
+
+// Whether the text may write `register`; it is said when not.
+fn mayWrite(follower: *Follower, made: *const Instruction, register: u8) -> void {
+    const block = follower.*.unit.*.block
+    if register == blocks.RSP { return }
+    if register == blocks.RBP {
+        if block.*.returns { wrong(follower, blocks.FLOW, made, spoken(follower, made, " writes rbp, which holds the function's frame"), "") }
+        return
+    }
+    follower.*.result.*.writes = follower.*.result.*.writes | blocks.registerBit(register)
+    const owner = follower.*.owners[@intCast(usize, register)]
+    if owner != NONE {
+        const operand = &block.*.operands[owner]
+        if operand.*.flags & (blocks.RESULT | blocks.LOST) == 0 && follower.*.telling { wrong(follower, blocks.EFFECT, made, blocks.say(follower.*.unit, "`", made.*.word, "` writes `", operand.*.name, "`, an `in` operand"), "`spent` when its new value is not wanted, `inout` when it is") }
+        return
+    }
+    if block.*.clobbers & blocks.registerBit(register) != 0 || !follower.*.telling { return }
+    const name = names.nameOf(register)
+    wrong(follower, blocks.EFFECT, made, blocks.say(follower.*.unit, "`", made.*.word, "` writes ", name, ", which this @asm does not name"), blocks.say(follower.*.unit, "an operand with the place ", name, " for a result, `clobber(", name, ")` when it is lost"))
+}
+
+// `parts` of `register` are written with `value`; `sure`: whatever the
+// instruction finds.
+fn writeRegister(follower: *Follower, state: *State, made: *const Instruction, register: u8, parts: u8, sure: bool, value: *const Origin) -> void {
+    mayWrite(follower, made, register)
+    const at = @intCast(usize, register)
+    // What stays there counts as far as it holds something.
+    if sure && held(state, register) & ~parts == 0 { state.*.registers[at] = value.* } else { join(&state.*.registers[at], value) }
+    if value.*.empty {
+        lose(state, register, parts)
+        state.*.registers[at].empty = false
+    } else if sure { hold(state, register, parts) }
+}
+
+// The parts that writing `bits` of a general register writes: a register's
+// upper half becomes 0 when 32 bits are.
+fn extended(made: *const Instruction, bits: u32, high: bool, reads: bool) -> u8 { return if bits == 32 && !(reads && forms.has(made.*.form, forms.PERHAPS)) { 15 } else { partsOf(bits, high) } }
+
+// ---------------------------------------------------------------------------
+// Memory
+
+// An address: what it may come from, and where in the text's stack it is.
+const Address = struct {
+    origin: Origin
+    // Whether it lies nowhere but in the stack; its distance from the start
+    // when that is known, else NONE.
+    inStack: bool
+    distance: i64
+    isKnown: bool
+    // How many bytes are there; 0: nobody knows.
+    size: i64
+}
+
+fn addressOf(follower: *Follower, state: *State, made: *const Instruction, operand: *const code.Operand, bits: u32) -> Address {
+    var address = Address.{ .origin = nothing(), .inStack = false, .distance = 0, .isKnown = false, .size = @intCast(i64, bits / 8) }
+    if operand.*.symbol != NONE {
+        address.origin = originOf(follower, operand.*.symbol)
+        return address
+    }
+    const parts: u8 = if operand.*.addressBits == 32 { 7 } else { 15 }
+    if operand.*.base != code.NO_REGISTER { readRegister(follower, state, made, operand.*.base, parts, &address.origin) }
+    if operand.*.index != code.NO_REGISTER {
+        if operand.*.indexBits != 0 { readRegister(follower, state, made, operand.*.index + blocks.VECTORS, if operand.*.indexBits == 256 { forms.WHOLE } else { forms.LOW_128 }, &address.origin) } else { readRegister(follower, state, made, operand.*.index, parts, &address.origin) }
+    }
+    if operand.*.segment == 4 || operand.*.segment == 5 {
+        address.origin.own = false
+        return address
+    }
+    if operand.*.base == blocks.RSP && operand.*.addressBits == 64 {
+        address.inStack = true
+        address.isKnown = operand.*.index == code.NO_REGISTER && state.*.known
+        address.distance = state.*.depth - operand.*.value
+    } else {
+        address.inStack = address.origin.own && address.origin.made == 0 && address.origin.read == 0
+    }
+    return address
+}
+
+// The memory an instruction names is reached: in the stack only what the
+// text put there.
+fn reach(follower: *Follower, state: *const State, operand: *const code.Operand, address: *const Address, made: *const Instruction) -> void {
+    if !address.*.isKnown || !follower.*.telling || !follower.*.unit.*.block.*.returns { return }
+    if operand.*.value >= 0 && address.*.distance > 0 && address.*.distance >= address.*.size { return }
+    blocks.reportAt(follower.*.unit, blocks.FLOW, operand.*.place, operand.*.text.length, blocks.say(follower.*.unit, "`", operand.*.text, "` is not in what the text pushed", "", ""), "", made.*.usedAt)
+}
+
+// What is read there.
+fn load(follower: *const Follower, state: *const State, address: *const Address, value: *Origin) -> void {
+    if address.*.origin.own {
+        const first = if address.*.isKnown && address.*.size > 0 { (address.*.distance - address.*.size) / 8 } else { 0 }
+        const last = if address.*.isKnown && address.*.size > 0 { (address.*.distance + 7) / 8 } else { @intCast(i64, follower.*.slotCount) }
+        var slot = if first < 0 { 0 } else { first }
+        while slot < last && slot < @intCast(i64, follower.*.slotCount) {
+            join(value, &state.*.slots[@intCast(usize, slot)])
+            slot += 1
+        }
+        join(value, &state.*.anywhere)
+        // (Through another register something may have been put there since.)
+        var register: usize = 0
+        while register < 16 && value.*.empty {
+            if state.*.registers[register].own && register != @intCast(usize, blocks.RSP) { value.*.empty = false }
+            register += 1
+        }
+        if state.*.anywhere.own { value.*.empty = false }
+    }
+    value.*.read = value.*.read | address.*.origin.made | address.*.origin.read
+}
+
+// `value` is stored there.
+fn store(follower: *Follower, state: *State, made: *const Instruction, address: *const Address, value: *const Origin) -> void {
+    if address.*.origin.constant != 0 && !address.*.isKnown && follower.*.telling {
+        var source: usize = 0
+        while address.*.origin.constant >> @intCast(u6, source) & 1 == 0 { source += 1 }
+        const name = follower.*.unit.*.block.*.operands[follower.*.sources[source]].name
+        wrong(follower, blocks.EFFECT, made, blocks.say(follower.*.unit, "`", made.*.word, "` stores through `", name, "`, an address of constant memory"), "")
+    }
+    if !address.*.inStack { keep(follower, state, value) }
+    if !address.*.origin.own { return }
+    if !address.*.isKnown || address.*.size == 0 {
+        join(&state.*.anywhere, value)
+        return
+    }
+    // The words of the stack it touches; one it covers holds nothing else.
+    const low = address.*.distance - address.*.size
+    var slot = if low < 0 { 0 } else { low / 8 }
+    while slot * 8 < address.*.distance && slot < @intCast(i64, follower.*.slotCount) {
+        const at = @intCast(usize, slot)
+        if slot * 8 >= low && slot * 8 + 8 <= address.*.distance { state.*.slots[at] = value.* } else { join(&state.*.slots[at], value) }
+        slot += 1
+    }
+}
+
+// `value` goes where the text's end does not end it.
+fn keep(follower: *Follower, state: *const State, value: *const Origin) -> void {
+    follower.*.keptValues = follower.*.keptValues | value.*.made
+    follower.*.keptContents = follower.*.keptContents | value.*.read
+    if !value.*.own { return }
+    // With an address in the stack goes all that lies there.
+    keepStack(follower, state)
+}
+
+fn keepStack(follower: *Follower, state: *const State) -> void {
+    var all = state.*.anywhere
+    var slot: usize = 0
+    while slot < follower.*.slotCount {
+        join(&all, &state.*.slots[slot])
+        slot += 1
+    }
+    follower.*.keptValues = follower.*.keptValues | all.made
+    follower.*.keptContents = follower.*.keptContents | all.read
+}
+
+// ---------------------------------------------------------------------------
+// The stack
+
+// How many bytes deeper the instruction makes the stack by writing rsp as
+// one that is followed does; else 0.
+fn stackMove(made: *const Instruction) -> i64 {
+    if made.*.operandCount != 2 || made.*.width != 64 { return 0 }
+    const to = &made.*.operands[0]
+    const from = &made.*.operands[1]
+    if to.*.kind != code.REGISTER || to.*.class != names.GENERAL || to.*.register != blocks.RSP { return 0 }
+    const name = made.*.form.*.name
+    if from.*.kind == code.IMMEDIATE && words.same(name, "sub") { return from.*.value }
+    if from.*.kind == code.IMMEDIATE && words.same(name, "add") { return 0 - from.*.value }
+    if from.*.kind == code.MEMORY && words.same(name, "lea") && isPlainStack(from) { return 0 - from.*.value }
+    return 0
+}
+
+fn isPlainStack(operand: *const code.Operand) -> bool { return operand.*.base == blocks.RSP && operand.*.index == code.NO_REGISTER && operand.*.addressBits == 64 }
+
+// rsp is written.
+fn moveStack(follower: *Follower, level: *const Level, state: *State, made: *const Instruction) -> void {
+    const name = made.*.form.*.name
+    const from = &made.*.operands[1]
+    const isKnown = made.*.operandCount == 2 && made.*.width == 64 && ((from.*.kind == code.IMMEDIATE && (words.same(name, "add") || words.same(name, "sub"))) || (from.*.kind == code.MEMORY && words.same(name, "lea") && isPlainStack(from)))
+    if !isKnown {
+        if follower.*.unit.*.block.*.returns { wrong(follower, blocks.FLOW, made, spoken(follower, made, " moves the stack pointer by what is not known"), "room of a size that is not known comes as an operand") }
+        state.*.known = false
+        return
+    }
+    const by = stackMove(made)
+    if by < 0 { shrink(follower, level, state, made, 0 - by) } else { grow(follower, state, made, by) }
+}
+
+fn grow(follower: *Follower, state: *State, made: *const Instruction, by: i64) -> void {
+    if !state.*.known { return }
+    state.*.depth += by
+    if state.*.depth > STACK_BYTES {
+        if follower.*.unit.*.block.*.returns { wrong(follower, blocks.FLOW, made, counted(follower, "the text takes ", state.*.depth, " bytes of stack, and ", STACK_BYTES, " are there"), "more room comes as an operand") }
+        state.*.depth -= by
+        state.*.known = false
+        return
+    }
+    if @intCast(usize, state.*.depth) > follower.*.result.*.stack { follower.*.result.*.stack = @intCast(usize, state.*.depth) }
+}
+
+fn shrink(follower: *Follower, level: *const Level, state: *State, made: *const Instruction, by: i64) -> void {
+    if !state.*.known { return }
+    if state.*.depth - by < level.*.base {
+        if follower.*.unit.*.block.*.returns { wrong(follower, blocks.FLOW, made, spoken(follower, made, " takes from the stack what the text did not put there"), "") }
+        state.*.known = false
+        return
+    }
+    state.*.depth -= by
+}
+
+// The top of the stack, `size` bytes.
+fn top(state: *const State, size: i64) -> Address {
+    var address = Address.{ .origin = nothing(), .inStack = true, .distance = state.*.depth, .isKnown = state.*.known, .size = size }
+    address.origin.own = true
+    return address
+}
+
+// ---------------------------------------------------------------------------
+// The flags
+
+// The flags a condition asks for.
+fn flagsOf(condition: u8) -> u8 {
+    const pair = condition / 2
+    return if pair == 0 { OF } else if pair == 1 { CF } else if pair == 2 { ZF } else if pair == 3 { CF | ZF } else if pair == 4 { SF } else if pair == 5 { PF } else if pair == 6 { SF | OF } else { ZF | SF | OF }
+}
+
+fn readFlags(follower: *Follower, state: *State, made: *const Instruction) -> void {
+    const form = made.*.form
+    if form.*.flags.length != 6 { return }
+    var wanted: u8 = 0
+    for letter, at in form.*.flags {
+        const bit = @intCast(u8, 1) << @intCast(u3, at)
+        if letter == 114 || letter == words.PLUS { wanted = wanted | bit }
+        if letter == 63 { wanted = flagsOf(made.*.condition) }
+    }
+    if wanted & ~state.*.flags == 0 { return }
+    wrong(follower, blocks.EFFECT, made, spoken(follower, made, " reads the flags, which hold nothing here"), "")
+    state.*.flags = state.*.flags | wanted
+}
+
+// The last bit shifted out of nothing is anything (`sar` shifts signs).
+fn isShift(name: []const u8) -> bool { return words.isIn(name, "shl sal shr shld shrd") }
+
+fn writeFlags(state: *State, made: *const Instruction) -> void {
+    const form = made.*.form
+    if form.*.flags.length != 6 { return }
+    var lost: u8 = 0
+    if forms.has(form, forms.COUNT) {
+        // Turned by nothing, nothing changes; by all of it, CF is anything.
+        const count = made.*.operands[made.*.operandCount - 1].value & (if made.*.width == 64 { 63 } else { 31 })
+        if count == 0 { return }
+        if count >= @intCast(i64, made.*.width) && isShift(form.*.name) { lost = CF }
+    } else if made.*.width < 32 && isShift(form.*.name) && made.*.operands[made.*.operandCount - 1].kind == code.REGISTER {
+        // (By `cl`, which may be 31, of a register that has not as many.)
+        lost = CF
+    }
+    // (Repeated no time, it leaves them as they were.)
+    const sure = made.*.prefix != 242 && made.*.prefix != 243
+    for letter, at in form.*.flags {
+        const bit = @intCast(u8, 1) << @intCast(u3, at)
+        if (letter == 119 || letter == words.PLUS) && sure { state.*.flags = state.*.flags | bit }
+        if letter == 117 { state.*.flags = state.*.flags & ~bit }
+    }
+    state.*.flags = state.*.flags & ~lost
+}
+
+// ---------------------------------------------------------------------------
+// One instruction
+
+// Whether it combines a register with itself so that nothing of it counts.
+fn isWithItself(made: *const Instruction) -> bool {
+    if !forms.has(made.*.form, forms.SAME) { return false }
+    var first = NONE
+    var index: usize = 0
+    var count: usize = 0
+    while index < made.*.operandCount {
+        const operand = &made.*.operands[index]
+        if made.*.form.*.slots[index].reads {
+            if operand.*.kind != code.REGISTER { return false }
+            if first == NONE { first = index }
+            const other = &made.*.operands[first]
+            if other.*.register != operand.*.register || other.*.bits != operand.*.bits || other.*.high != operand.*.high { return false }
+            count += 1
+        }
+        index += 1
+    }
+    return count == 2
+}
+
+// The mnemonics that make an address of one again.
+const ADDRESSES = "mov movabs lea add adc sub sbb inc dec and or xchg xadd cmov? push pop movq vmovq movdqa movdqu movaps movups vmovdqa vmovdqu vmovaps vmovups"
+
+fn numberOf(operand: *const code.Operand) -> u8 { return if operand.*.class == names.VECTOR { operand.*.register + blocks.VECTORS } else { operand.*.register } }
+
+fn isTracked(operand: *const code.Operand) -> bool { return operand.*.kind == code.REGISTER && (operand.*.class == names.GENERAL || operand.*.class == names.VECTOR) }
+
+// The parts of a vector register, of a form for both lengths those of its
+// own.
+fn shortened(made: *const Instruction, slot: *const forms.Slot, parts: u8) -> u8 { return if slot.*.bits == 0 && made.*.length == 128 { parts & forms.LOW_128 } else { parts } }
+
+fn reachesFurther(made: *const Instruction, at: usize) -> bool { return at == 0 && made.*.operandCount == 2 && made.*.operands[1].kind == code.REGISTER && words.isIn(made.*.form.*.name, "bt btc btr bts") }
+
+// What instruction `index` does to `state`; whether the text goes on
+// behind it.
+pub fn step(follower: *Follower, level: *Level, state: *State, index: usize) -> bool {
+    const made = &follower.*.assembly.*.instructions[index]
+    if made.*.kind == code.ALIGN { return true }
+    follower.*.reached[index] = true
+    const form = made.*.form
+    const block = follower.*.unit.*.block
+    // What it reads: registers, and memory. (What it changes in memory is
+    // not stored anew there: `other` is without it.)
+    var value = nothing()
+    var loaded = nothing()
+    var other = nothing()
+    var addresses: [4]Address = undefined
+    const itself = isWithItself(made)
+    var at: usize = 0
+    while at < made.*.operandCount {
+        const slot = &form.*.slots[at]
+        const operand = &made.*.operands[at]
+        if isTracked(operand) {
+            if slot.*.reads && forms.has(form, forms.PUSH) && held(state, operand.*.register) != forms.WHOLE {
+                // A save, or room: nothing is what comes back from there.
+                join(&value, &state.*.registers[@intCast(usize, operand.*.register)])
+                value.empty = true
+            } else if slot.*.reads && !itself {
+                const parts = if operand.*.class == names.VECTOR { shortened(made, slot, slot.*.readParts) } else { partsOf(operand.*.bits, operand.*.high) }
+                readRegister(follower, state, made, numberOf(operand), parts, &value)
+            }
+        } else if operand.*.kind == code.MEMORY {
+            const bits = if slot.*.class == forms.INDEXED { 0 } else if slot.*.memoryBits != 0 { slot.*.memoryBits } else if slot.*.class == forms.VECTOR { made.*.length } else { made.*.width }
+            addresses[at] = addressOf(follower, state, made, operand, bits)
+            // (A bit's number in a register reaches memory beside it.)
+            if reachesFurther(made, at) {
+                addresses[at].isKnown = false
+                addresses[at].size = 0
+            }
+            // (A `pop` finds its address with rsp as it is afterwards.)
+            if forms.has(form, forms.POP) && addresses[at].isKnown { addresses[at].distance -= @intCast(i64, bits / 8) }
+            if slot.*.reads || slot.*.writes { reach(follower, state, operand, &addresses[at], made) }
+            if slot.*.reads {
+                load(follower, state, &addresses[at], &loaded)
+                if !slot.*.writes { load(follower, state, &addresses[at], &other) }
+            }
+            if slot.*.address { join(&value, &addresses[at].origin) }
+            // The processor's whole state holds every vector register.
+            if slot.*.writes && slot.*.class == forms.GENERAL && form.*.widths.length == 0 && (bits == 0 || bits == 4096) { allVectors(state, &value) }
+        }
+        at += 1
+    }
+    var pointers: [6]Address = undefined
+    at = 0
+    while at < form.*.implicitCount {
+        const implicit = &form.*.implicits[at]
+        if implicit.*.kind == forms.MEMORY {
+            pointers[at] = Address.{ .origin = nothing(), .inStack = false, .distance = 0, .isKnown = false, .size = 0 }
+            readRegister(follower, state, made, implicit.*.register, 15, &pointers[at].origin)
+            pointers[at].inStack = pointers[at].origin.own && pointers[at].origin.made == 0 && pointers[at].origin.read == 0
+            if implicit.*.reads {
+                load(follower, state, &pointers[at], &loaded)
+                load(follower, state, &pointers[at], &other)
+            }
+        } else if implicit.*.reads {
+            var unused = nothing()
+            const parts = if implicit.*.register >= blocks.VECTORS { forms.LOW_128 } else { partsOf(if implicit.*.bits == 0 { made.*.width } else { implicit.*.bits }, implicit.*.high) }
+            readRegister(follower, state, made, implicit.*.register, parts, if implicit.*.moved { &unused } else { &value })
+        }
+        at += 1
+    }
+    const isRepeated = made.*.prefix == 242 || made.*.prefix == 243
+    var counter = nothing()
+    if isRepeated { readRegister(follower, state, made, RCX, 15, &counter) }
+    readFlags(follower, state, made)
+    // An address stays one through some instructions only; a difference of
+    // two is none.
+    if !words.isIn(form.*.name, ADDRESSES) || (made.*.width != 0 && made.*.width != 64) { value.constant = 0 }
+    if made.*.operandCount == 2 && (words.same(form.*.name, "sub") || words.same(form.*.name, "sbb")) && isTracked(&made.*.operands[0]) && isTracked(&made.*.operands[1]) && made.*.width == 64 {
+        value.constant = state.*.registers[@intCast(usize, made.*.operands[0].register)].constant & ~state.*.registers[@intCast(usize, made.*.operands[1].register)].constant
+    }
+    join(&other, &value)
+    if forms.has(form, forms.KEEPS) { keep(follower, state, &other) }
+
+    if forms.has(form, forms.CALL) && made.*.kind == code.PLAIN {
+        callOut(follower, state, made)
+        return true
+    }
+    if forms.has(form, forms.PUSH) {
+        const size: i64 = if made.*.width == 16 { 2 } else { 8 }
+        grow(follower, state, made, size)
+        const there = top(state, size)
+        var pushed = other
+        join(&pushed, &loaded)
+        store(follower, state, made, &there, &pushed)
+    }
+    join(&value, &loaded)
+    if forms.has(form, forms.POP) {
+        const size: i64 = if made.*.width == 16 { 2 } else { 8 }
+        const there = top(state, size)
+        value = nothing()
+        load(follower, state, &there, &value)
+        shrink(follower, level, state, made, size)
+        other = value
+    }
+    // (Which of many was loaded last, the count said.)
+    if isRepeated { join(&value, &counter) }
+    // A comparison's answer is made from nothing.
+    if forms.has(form, forms.TRUTH) { value = nothing() }
+
+    // What it writes.
+    at = 0
+    while at < made.*.operandCount {
+        const slot = &form.*.slots[at]
+        const operand = &made.*.operands[at]
+        if slot.*.writes && operand.*.kind == code.MEMORY { store(follower, state, made, &addresses[at], &other) }
+        if slot.*.writes && isTracked(operand) {
+            const register = numberOf(operand)
+            if register == blocks.RSP {
+                moveStack(follower, level, state, made)
+            } else if register >= blocks.VECTORS {
+                // (VEX's instructions clear what is above the register.)
+                writeRegister(follower, state, made, register, if form.*.vex { forms.WHOLE } else { slot.*.writeParts }, true, &value)
+                if made.*.length == 256 && slot.*.bits != 128 { state.*.upper = true }
+            } else {
+                // (What may stay is part of what it holds.)
+                const isPerhaps = forms.has(form, forms.PERHAPS)
+                var old = value
+                join(&old, &state.*.registers[@intCast(usize, register)])
+                writeRegister(follower, state, made, register, extended(made, operand.*.bits, operand.*.high, slot.*.reads), true, if isPerhaps { &old } else { &value })
+            }
+        }
+        at += 1
+    }
+    at = 0
+    while at < form.*.implicitCount {
+        const implicit = &form.*.implicits[at]
+        if implicit.*.writes {
+            if implicit.*.kind == forms.MEMORY {
+                store(follower, state, made, &pointers[at], &other)
+            } else if implicit.*.moved {
+                mayWrite(follower, made, implicit.*.register)
+                if isRepeated { join(&state.*.registers[@intCast(usize, implicit.*.register)], &counter) }
+            } else {
+                const parts = if implicit.*.register >= blocks.VECTORS { if form.*.vex { forms.WHOLE } else { forms.LOW_128 } } else { extended(made, if implicit.*.bits == 0 { made.*.width } else { implicit.*.bits }, implicit.*.high, implicit.*.reads) }
+                writeRegister(follower, state, made, implicit.*.register, parts, !isRepeated, &value)
+            }
+        }
+        at += 1
+    }
+    if isRepeated { mayWrite(follower, made, RCX) }
+    writeMany(follower, state, made)
+    writeFlags(state, made)
+    if forms.has(form, forms.SET_DIRECTION) { state.*.backward = index + 1 }
+    if forms.has(form, forms.CLEAR_DIRECTION) { state.*.backward = 0 }
+
+    // Where it goes on.
+    if made.*.kind == code.CALL {
+        grow(follower, state, made, 8)
+        const there = top(state, 8)
+        const address = nothing()
+        store(follower, state, made, &there, &address)
+        return call(follower, level, state, index)
+    }
+    if made.*.kind == code.JUMP || made.*.kind == code.SHORT {
+        come(follower, level, state, made.*.target, index)
+        return forms.has(form, forms.BRANCH)
+    }
+    if forms.has(form, forms.RETURN) {
+        comeBack(follower, level, state, made)
+        return false
+    }
+    if forms.has(form, forms.LEAVES) || forms.has(form, forms.JUMP) {
+        if block.*.returns { wrong(follower, blocks.FLOW, made, spoken(follower, made, " leaves the text, and its type is not `noreturn`"), "") }
+        // What runs there finds the registers and the stack.
+        var register: usize = 0
+        while register < 32 {
+            keep(follower, state, &state.*.registers[register])
+            register += 1
+        }
+        keepStack(follower, state)
+        return false
+    }
+    return !forms.has(form, forms.STOPS)
+}
+
+fn allVectors(state: *const State, value: *Origin) -> void {
+    var register: usize = 16
+    while register < 32 {
+        join(value, &state.*.registers[register])
+        register += 1
+    }
+}
+
+// The instructions that write every vector register, or their upper halves.
+fn writeMany(follower: *Follower, state: *State, made: *const Instruction) -> void {
+    const form = made.*.form
+    const all = forms.has(form, forms.VECTORS_WRITTEN)
+    if all || forms.has(form, forms.VECTORS_PERHAPS) {
+        const empty = nothing()
+        var register: u8 = 16
+        while register < 32 {
+            writeRegister(follower, state, made, register, if forms.has(form, forms.ZERO_ALL) { forms.WHOLE } else { forms.LOW_128 }, all, &empty)
+            register += 1
+        }
+    }
+    if forms.has(form, forms.ZERO_UPPER) || forms.has(form, forms.ZERO_ALL) {
+        state.*.vectors = state.*.vectors | 9838263505978427528
+        state.*.upper = false
+    }
+}
+
+// A `ret`: the end of a part that the text calls.
+fn comeBack(follower: *Follower, level: *Level, state: *State, made: *const Instruction) -> void {
+    if !level.*.isCalled {
+        wrong(follower, blocks.FLOW, made, spoken(follower, made, " ends no part of the text that the text calls"), "the function returns by itself after the text")
+        return
+    }
+    if state.*.known && state.*.depth != level.*.base {
+        if follower.*.unit.*.block.*.returns { wrong(follower, blocks.FLOW, made, counted(follower, blocks.say(follower.*.unit, "`", made.*.word, "` ends a part of the text ", "", ""), state.*.depth - level.*.base, " bytes deeper in the stack than it started", 0, ""), "") }
+        state.*.depth = level.*.base
+    }
+    if state.*.known { state.*.depth -= 8 }
+    if follower.*.telling { return }
+    if level.*.hasOut {
+        meet(follower, state, level.*.out)
+    } else {
+        copy(follower, state, level.*.out)
+        level.*.hasOut = true
+    }
+}
+
+// A call of a function outside: what System V's convention says of it.
+fn callOut(follower: *Follower, state: *State, made: *const Instruction) -> void {
+    const block = follower.*.unit.*.block
+    const arena = blocks.registerBit(blocks.R14) | blocks.registerBit(blocks.R15)
+    if !block.*.callsOut {
+        wrong(follower, blocks.EFFECT, made, spoken(follower, made, " loses what the System V convention does not keep"), "add `clobber(sysv)`")
+    } else if block.*.clobbers & arena != 0 {
+        wrong(follower, blocks.EFFECT, made, spoken(follower, made, " needs r14 and r15, which this text has taken"), "")
+    } else if state.*.known && state.*.depth & 15 != 0 {
+        wrong(follower, blocks.FLOW, made, "the stack is no multiple of 16 at this call", "")
+    }
+    grow(follower, state, made, 8)
+    if state.*.known { state.*.depth -= 8 }
+    // It may read whatever may carry an argument, and give back what it
+    // read there.
+    var given = state.*.anywhere
+    var slot: usize = 0
+    while slot < follower.*.slotCount {
+        join(&given, &state.*.slots[slot])
+        slot += 1
+    }
+    var register: u8 = 0
+    while register < 32 {
+        if blocks.SYSV_LOSES & blocks.registerBit(register) != 0 && held(state, register) != 0 { join(&given, &state.*.registers[@intCast(usize, register)]) }
+        register += 1
+    }
+    keep(follower, state, &given)
+    given.constant = 0
+    given.own = false
+    const empty = nothing()
+    register = 0
+    while register < 32 {
+        if blocks.SYSV_LOSES & blocks.registerBit(register) != 0 {
+            const gives = register == RAX || register == 2 || register == 16 || register == 17
+            if block.*.callsOut { mayWrite(follower, made, register) }
+            lose(state, register, forms.WHOLE)
+            state.*.registers[@intCast(usize, register)] = if gives { given } else { empty }
+            if gives { hold(state, register, if register >= blocks.VECTORS { forms.LOW_128 } else { forms.WHOLE }) }
+        }
+        register += 1
+    }
+    state.*.flags = 0
+}
+
+// ---------------------------------------------------------------------------
+// The end
+
+// What holds at the text's end is what the @asm says of it.
+fn end(follower: *Follower, level: *const Level) -> void {
+    const unit = follower.*.unit
     const block = unit.*.block
-    var fates: [*]blocks.Fate = undefined
-    unsafe { fates = @ptrCast([*]blocks.Fate, unit.*.allocator.alloc((block.*.operandCount + 1) * @sizeOf(blocks.Fate), 8).?) }
-    result.*.writes = block.*.clobbers
+    const assembly = follower.*.assembly
+    const number = follower.*.meeting[assembly.*.count]
+    if !level.*.have[number] { return }
+    const state = &level.*.states[number]
+    if !block.*.returns {
+        // (A text without an instruction.)
+        if assembly.*.count == 0 { blocks.reportAt(unit, blocks.FLOW, 0, 1, "the text comes to its end, and its type is `noreturn`", "", NONE) }
+        return
+    }
+    follower.*.result.*.upperHalves = state.*.upper
+    follower.*.telling = true
+    if state.*.backward != 0 { wrong(follower, blocks.FLOW, &assembly.*.instructions[state.*.backward - 1], "the direction flag is set at the end", "write `cld` before the end") }
+    follower.*.telling = false
     var index: usize = 0
     while index < block.*.operandCount {
         const operand = &block.*.operands[index]
-        const isValue = operand.*.kind == blocks.VALUE || operand.*.kind == blocks.SYMBOL
-        if operand.*.kind == blocks.VALUE && operand.*.flags & (blocks.RESULT | blocks.LOST) != 0 { result.*.writes = result.*.writes | blocks.registerBit(operand.*.register) }
-        fates[index] = blocks.Fate.{ .kept = isValue, .contentsKept = isValue, .returned = isValue }
+        if operand.*.kind == blocks.FLAG && flagsOf(operand.*.register) & ~state.*.flags != 0 {
+            blocks.reportAt(unit, blocks.EFFECT, NONE, index, blocks.say(unit, "`", operand.*.name, "` asks for the flags at the end, where they hold nothing", "", ""), "", NONE)
+        }
+        if operand.*.kind == blocks.VALUE && operand.*.flags & blocks.RESULT != 0 {
+            const origin = &state.*.registers[@intCast(usize, operand.*.register)]
+            follower.*.returned = follower.*.returned | origin.*.made | origin.*.read
+            const isVector = operand.*.register >= blocks.VECTORS
+            const wanted: u8 = if isVector { if operand.*.bits == 32 { forms.LOW_32 } else { forms.LOW_64 } } else { partsOf(@intCast(u32, operand.*.bits), false) }
+            const there = held(state, operand.*.register) & wanted
+            if there == 0 {
+                blocks.reportAt(unit, blocks.EFFECT, NONE, index, blocks.say(unit, "output `", operand.*.name, "` is not written on every way to the end", "", ""), "", NONE)
+            } else if there != wanted {
+                blocks.reportAt(unit, blocks.EFFECT, NONE, index, counted(follower, blocks.say(unit, "output `", operand.*.name, "` has ", "", ""), @intCast(i64, operand.*.bits), " bits, and ", bitsIn(operand.*.register, there), " of them are written"), "", NONE)
+            }
+        }
         index += 1
     }
-    result.*.upperHalves = true
-    result.*.stack = 4096
-    unsafe { result.*.fates = @ptrCast([*]const blocks.Fate, fates) }
+}
+
+fn finish(follower: *Follower) -> void {
+    const unit = follower.*.unit
+    const block = unit.*.block
+    const assembly = follower.*.assembly
+    // The first of the instructions in a row that nothing reaches. (Behind
+    // what is wrong already that is no news.)
+    if unit.*.problemCount == 0 {
+        follower.*.telling = true
+        var before = true
+        var index: usize = 0
+        while index < assembly.*.count {
+            const made = &assembly.*.instructions[index]
+            if made.*.kind != code.ALIGN {
+                if !follower.*.reached[index] && before { wrong(follower, blocks.FLOW, made, "nothing reaches this instruction", "") }
+                before = follower.*.reached[index]
+            }
+            index += 1
+        }
+    }
+    var fates: [*]blocks.Fate = undefined
+    unsafe { fates = @ptrCast([*]blocks.Fate, allocate(follower, block.*.operandCount * @sizeOf(blocks.Fate))) }
+    var index: usize = 0
+    while index < block.*.operandCount {
+        const operand = &block.*.operands[index]
+        const isSource = operand.*.kind == blocks.SYMBOL || (operand.*.kind == blocks.VALUE && operand.*.flags & blocks.GIVEN != 0)
+        const bit = if isSource { bitOf(follower, index) } else { 0 }
+        fates[index] = blocks.Fate.{ .kept = follower.*.keptValues & bit != 0, .contentsKept = follower.*.keptContents & bit != 0, .returned = follower.*.returned & bit != 0 }
+        index += 1
+    }
+    unsafe { follower.*.result.*.fates = @ptrCast([*]const blocks.Fate, fates) }
 }
