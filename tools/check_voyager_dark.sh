@@ -21,7 +21,9 @@
 #   5. the desktop turned light, then dark, while the page is shown: it
 #      follows at once, without a reload;
 #   6. voyager:// pages keep their own dark design and have no moon, nor
-#      has any page on a light desktop;
+#      has any page on a light desktop; a page dark by its own design
+#      (projects/voyager/tests/night.html) keeps its colours, its one
+#      light card is darkened, for which there is a moon;
 #   7. a page's script finds nothing out (projects/webkit/tests/dark/
 #      spy.html).
 #
@@ -255,6 +257,13 @@ if wanted 6; then
     [[ $(ground bright) == ffffff ]] || fail "light.html is not white on a light desktop (#$(ground bright))"
     ! grep -q "moon" "$work/bright.log" || fail "a moon on a light desktop"
     echo "ok   voyager:// pages in their own dark design, a light desktop's pages as they are, both without a moon"
+    desktop dark
+    printf 'wait 5000\nshot %s\nclose\n' "$work/night.ppm" > "$work/night.script"
+    show night "$repo_root/projects/voyager/tests/night.html"
+    [[ $(ground night) == 0f172a ]] || fail "night.html, dark by its own design, is not as it is (#$(ground night))"
+    dark "$(pixel "$work/night.ppm" 250 400)" || fail "night.html's light card is not dark (#$(pixel "$work/night.ppm" 250 400))"
+    said night "tab 1 moon full" "no moon for night.html, whose light card is darkened"
+    echo "ok   a page dark by its own design as it is, its one light card darkened, with a moon"
 fi
 
 # 7

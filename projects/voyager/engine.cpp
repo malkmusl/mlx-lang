@@ -1288,9 +1288,9 @@ int engineForcedDark(Engine* engine, int id)
     if (!tab)
         return 0;
     auto darkness = mayDarken(*engine, *tab);
-    // (A hundredth of what is seen: a white hairline is no reason for a
-    // moon.)
-    if (darkness == Darkness::Darkened && tab->host && tab->host->darkPage().darkened() < 0.01f)
+    // (The share is of the whole page, long as it is: a card on a dark page
+    // is reason enough for a moon, a white hairline is none.)
+    if (darkness == Darkness::Darkened && tab->host && tab->host->darkPage().darkened() < 0.002f)
         darkness = Darkness::Unchanged;
     return static_cast<int>(darkness);
 }
