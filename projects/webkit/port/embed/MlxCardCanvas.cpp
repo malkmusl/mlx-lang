@@ -30,6 +30,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
 #include <wtf/Lock.h>
 #include <wtf/MonotonicTime.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/SetForScope.h>
 #include <wtf/Vector.h>
 
 namespace WebCore {
@@ -98,6 +99,15 @@ public:
     }
 
     uint64_t newKey() { return ownKeys + m_keys++; }
+
+    // A picture that goes (0: none).
+    void forget(uint64_t& key)
+    {
+        Locker locker { m_lock };
+        if (m_card && key)
+            mlxweb_card_forget(m_card, key);
+        key = 0;
+    }
 
     // A frame that goes to the processor, WHY: the first of each reason is
     // said, and then every tenfold of them.
@@ -179,6 +189,9 @@ struct MlxCardOp {
         double down { 0 };
     };
     bool quad { false };
+    // (Skia blends it with its other pipeline: a picture not in N32, or a
+    // pattern.)
+    bool converted { false };
     SkIRect box;
     sk_sp<SkImage> image;
     uint32_t flags { 0 };
@@ -211,7 +224,6 @@ enum : unsigned {
     KindMasked = 8,
     KindMatrix = 16,
     KindOpacity = 32,
-    // (A picture not in N32: Skia blends it with its other pipeline.)
     KindConverted = 64,
     // (An edge that is not antialiased, and on no whole pixel.)
     KindHard = 128,
@@ -242,7 +254,7 @@ public:
         began = false;
         unknown = nullptr;
         kinds = 0;
-        hardEdges = 0;
+        turnedEdges = 0;
         ++m_frames;
         // (Covers of clips that no frame has any more.)
         covers.removeAllMatching([&](auto& each) { return each.used + 2 < m_frames; });
@@ -270,8 +282,8 @@ public:
     // The first call the card does not know.
     const char* unknown { nullptr };
     unsigned kinds { 0 };
-    // (How long the hard edges are together, in pixels.)
-    int hardEdges { 0 };
+    // (How long the hard and the turned edges are together, in pixels.)
+    int turnedEdges { 0 };
 
 private:
     void giveUp(const char* what)
@@ -528,29 +540,74 @@ private:
 
     void note(const MlxCardOp& op)
     {
-        if (op.image && op.image->colorType() != kN32_SkColorType)
+        unsigned kinds = kindsOf(op);
+        this->kinds |= kinds;
+        if (kinds & KindHard || (op.quad && op.e.down))
+            turnedEdges += 2 * (op.box.width() + op.box.height());
+    }
+
+public:
+    static unsigned kindsOf(const MlxCardOp& op)
+    {
+        unsigned kinds = 0;
+        if (op.converted)
             kinds |= KindConverted;
         if (!op.quad) {
             if (op.scale != 256 || (op.flags & (MLXWEB_CARD_SPRITE_SOLID | MLXWEB_CARD_SPRITE_COPIES)) == MLXWEB_CARD_SPRITE_SOLID)
                 kinds |= KindOpacity;
-            return;
+            return kinds;
         }
+        if (op.alpha != 32768 || ((op.flags & MLXWEB_CARD_QUAD_SOLID) && op.color >> 24 != 255))
+            kinds |= KindOpacity;
         if (op.flags & MLXWEB_CARD_QUAD_BILINEAR)
             kinds |= KindScaled;
         if (op.u.down || op.e.down)
             kinds |= KindTurned;
         if (op.flags & MLXWEB_CARD_QUAD_EDGES)
             kinds |= KindEdges;
-        if (op.flags & MLXWEB_CARD_QUAD_HARD) {
+        if (op.flags & MLXWEB_CARD_QUAD_HARD)
             kinds |= KindHard;
-            hardEdges += 2 * (op.box.width() + op.box.height());
-        }
         if (op.flags & MLXWEB_CARD_QUAD_MASKED)
             kinds |= KindMasked;
         if (op.flags & MLXWEB_CARD_QUAD_MATRIX)
             kinds |= KindMatrix;
+        return kinds;
     }
 
+    // How far a channel of the card's frame may be from Skia's where all
+    // is right. Sprites are Skia's to the bit, faded ones within one. What
+    // is sampled is within three of it, and an edge's coverage within
+    // twelve, a turned one's (a pixel's distance from the edge, not the
+    // area of it that is inside) within twenty-eight. Of what is drawn over
+    // one another each adds its own.
+    int allowed() const
+    {
+        constexpr int mostAllowed = 40;
+        int most = 0;
+        Vector<int> own;
+        own.reserveInitialCapacity(ops.size());
+        for (const auto& op : ops) {
+            unsigned kinds = kindsOf(op);
+            int here = 0;
+            if (kinds & KindEdges && kinds & KindTurned)
+                here = 28;
+            else if (kinds & (KindEdges | KindMasked | KindTurned))
+                here = 12;
+            else if (kinds & (KindScaled | KindMatrix | KindConverted))
+                here = 3;
+            else if (kinds)
+                here = 1;
+            own.append(here);
+            for (size_t i = 0; here && here < mostAllowed && i + 1 < own.size(); ++i) {
+                if (own[i] && SkIRect::Intersects(ops[i].box, op.box))
+                    here += own[i];
+            }
+            most = std::max(most, std::min(here, mostAllowed));
+        }
+        return most;
+    }
+
+private:
     // Where RECT lands under MATRIX, in OP: its box, and the edges when
     // they do not lie on whole pixels. False when nothing of it shows or
     // the card cannot.
@@ -567,6 +624,11 @@ private:
                 op.box = rounded;
                 return !op.box.isEmpty() && op.box.intersect(m_frame);
             }
+            // (An edge further out than two pixels is as good as one
+            // there, and a ground tens of thousands of pixels high has no
+            // number of the card's.)
+            if (!device.intersect(SkRect::Make(m_frame.makeOutset(2, 2))))
+                return false;
             op.quad = true;
             op.flags |= MLXWEB_CARD_QUAD_EDGES;
             op.box = device.roundOut();
@@ -674,6 +736,8 @@ private:
             return giveUp(mode ? SkBlendMode_Name(*mode) : "a blender");
         if (image->isAlphaOnly())
             return giveUp("an image of alpha alone");
+        if (image->width() > MLXWEB_CARD_MOST_SIDE || image->height() > MLXWEB_CARD_MOST_SIDE || static_cast<int64_t>(image->width()) * image->height() > MLXWEB_CARD_MOST_PIXELS)
+            return giveUp("an image as large as that");
         if (sampling.useCubic || sampling.isAniso() || sampling.mipmap != SkMipmapMode::kNone)
             return giveUp("a cubic or a mipmapped image");
         if (matrix.hasPerspective())
@@ -694,6 +758,7 @@ private:
         auto whole = SkMatrix::Concat(matrix, fromSource);
         MlxCardOp op;
         op.image = sk_ref_sp(image);
+        op.converted = m_patterns || image->colorType() != kN32_SkColorType;
         if (!place(op, matrix, destination, antialias))
             return;
         bool matrixed = false;
@@ -851,9 +916,15 @@ private:
         auto whole = SkMatrix::Concat(matrix, local);
         auto integral = [](float value) { return value == std::floor(value); };
         bool plain = whole.getScaleX() == 1 && whole.getScaleY() == 1 && integral(whole.getTranslateX()) && integral(whole.getTranslateY());
+        // (Sampled between pixels, one on a tile's edge is partly of the tile
+        // beside it: drawn as images, each up to its own edge, the seams
+        // showed.)
+        if (!plain && (modes[0] == SkTileMode::kRepeat || modes[1] == SkTileMode::kRepeat))
+            return giveUp("a pattern scaled or on no whole pixels");
         SkSamplingOptions sampling(plain ? SkFilterMode::kNearest : SkFilterMode::kLinear);
         SkPaint each = paint;
         each.setShader(nullptr);
+        SetForScope patterns(m_patterns, true);
         for (int row = rows.first; row <= rows.second; ++row) {
             for (int column = columns.first; column <= columns.second; ++column) {
                 auto tile = SkRect::MakeXYWH(local.getTranslateX() + column * wide, local.getTranslateY() + row * high, wide, high);
@@ -934,6 +1005,7 @@ private:
     Vector<uint64_t> m_clips { 1 };
     uint64_t m_frames { 0 };
     uint64_t m_shaders { 0 };
+    bool m_patterns { false };
     int m_level { 1 };
 };
 
@@ -955,7 +1027,31 @@ MlxCardCompositor::MlxCardCompositor(bool says)
 {
 }
 
-MlxCardCompositor::~MlxCardCompositor() = default;
+MlxCardCompositor::~MlxCardCompositor()
+{
+    forget();
+}
+
+// What the card has of this host's own: frames, 16 MB each at 3840x1080,
+// that no other of its frames would ask for.
+void MlxCardCompositor::forget()
+{
+    auto& process = MlxCard::singleton();
+    process.forget(m_key);
+    process.forget(m_last);
+}
+
+size_t MlxCardCompositor::held()
+{
+    auto& process = MlxCard::singleton();
+    if (process.off())
+        return 0;
+    Locker locker { process.m_lock };
+    uint64_t counts[MLXWEB_CARD_COUNTS] = { };
+    if (size_t card = process.open(false))
+        mlxweb_card_counts(card, counts);
+    return counts[8];
+}
 
 bool MlxCardCompositor::ready()
 {
@@ -971,7 +1067,7 @@ SkCanvas& MlxCardCompositor::begin(const IntSize& size)
     if (!m_recorder || size != m_size) {
         m_size = size;
         m_recorder.reset(new MlxCardRecorder(size));
-        m_key = 0;
+        forget();
         m_checked = 0;
     }
     m_recorder->begin();
@@ -1036,7 +1132,7 @@ static bool putImage(size_t card, const SkImage& image)
 }
 
 // The frame that was written down painted into the card's picture of it.
-// Unknown: the card has no room for it, and is as good as before.
+// Unknown: this one does not go, and the card is as good as before.
 MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
 {
     auto& process = MlxCard::singleton();
@@ -1049,23 +1145,26 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
         process.count(recorder.unknown);
         return Outcome::Unknown;
     }
-    auto refused = [&] {
-        // (Failed: off for good. Else this frame alone does not go: what
-        // was begun of it ends here.)
-        if (!mlxweb_card_failed(card) && mlxweb_card_finish(card))
+    auto refused = [&](const char* why) {
+        // (Failed: off for good. Else this frame alone does not go, for
+        // WHY: what was begun of it ends here.)
+        if (!mlxweb_card_failed(card) && mlxweb_card_finish(card)) {
+            process.count(why);
             return Outcome::Unknown;
+        }
         process.turnOff(nullptr);
         return Outcome::Refused;
     };
+    static constexpr const char* noRoom = "pictures it has no room for";
+    static constexpr const char* full = "clips as many as those (the next frame's have more room)";
     // The card's picture, and what it lacks of the last frame that this
     // one does not paint.
     if (!m_key)
-        m_key = process.newKey() << 1;
-    uint64_t lastKey = m_key + 1;
+        m_key = process.newKey();
     SkRegion rest(m_lacks);
     switch (mlxweb_card_surface(card, m_key, m_size.width(), m_size.height())) {
     case 0:
-        return refused();
+        return refused(noRoom);
     case 2:
         m_lacks.setRect(recorder.frame());
         rest = m_lacks;
@@ -1077,16 +1176,21 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
         rest.setEmpty();
     if (!rest.isEmpty()) {
         if (!last)
-            return Outcome::Unknown;
+            return refused("a part of a frame before there was one");
         auto box = rest.getBounds();
         size_t width = m_size.width();
-        if (!mlxweb_card_image(card, lastKey, box.width(), box.height(), last + box.fTop * width + box.fLeft, width * 4))
-            return refused();
+        // (A key of its own each time: a key's pixels are what they were
+        // when it was given, and a frame that did not go leaves one.)
+        if (m_last)
+            mlxweb_card_forget(card, m_last);
+        m_last = process.newKey();
+        if (!mlxweb_card_image(card, m_last, box.width(), box.height(), last + box.fTop * width + box.fLeft, width * 4))
+            return refused(noRoom);
         for (SkRegion::Iterator each(rest); !each.done(); each.next()) {
             const auto& rect = each.rect();
             int32_t to[4] = { rect.fLeft, rect.fTop, rect.width(), rect.height() };
-            if (!mlxweb_card_sprite(card, m_key, to, lastKey, rect.fLeft - box.fLeft, rect.fTop - box.fTop, MLXWEB_CARD_SPRITE_COPIES, 0, 256))
-                return refused();
+            if (!mlxweb_card_sprite(card, m_key, to, m_last, rect.fLeft - box.fLeft, rect.fTop - box.fTop, MLXWEB_CARD_SPRITE_COPIES, 0, 256))
+                return refused(noRoom);
         }
     }
     // What lies under opaque drawing that comes after it is not painted (a
@@ -1107,22 +1211,20 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
         if (hidden[index++])
             continue;
         if (op.image && !putImage(card, *op.image))
-            return refused();
+            return refused(noRoom);
         uint64_t source = op.image ? op.image->uniqueID() : 0;
         int32_t box[4] = { op.box.fLeft, op.box.fTop, op.box.width(), op.box.height() };
         if (!op.quad) {
             if (!mlxweb_card_sprite(card, m_key, box, source, op.x, op.y, op.flags, op.color, op.scale))
-                return refused();
+                return refused(noRoom);
             continue;
         }
         uint32_t record[MLXWEB_CARD_QUAD_ROOM] = { };
         record[MLXWEB_CARD_Q_FLAGS] = op.flags;
         record[MLXWEB_CARD_Q_COLOR] = op.color;
         record[MLXWEB_CARD_Q_ALPHA] = op.alpha;
-        if (!putPlane(record + MLXWEB_CARD_Q_U, op.u, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_V, op.v, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_E, op.e, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_F, op.f, op.box.fLeft, op.box.fTop) || !(op.wide < 32000) || !(op.high < 32000)) {
-            process.count("an image as large as that");
-            return Outcome::Unknown;
-        }
+        if (!putPlane(record + MLXWEB_CARD_Q_U, op.u, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_V, op.v, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_E, op.e, op.box.fLeft, op.box.fTop) || !putPlane(record + MLXWEB_CARD_Q_F, op.f, op.box.fLeft, op.box.fTop) || !(op.wide < 32000) || !(op.high < 32000))
+            return refused("a drawing as large as that");
         record[MLXWEB_CARD_Q_WIDE] = static_cast<uint32_t>(std::lround(op.wide * 65536));
         record[MLXWEB_CARD_Q_HIGH] = static_cast<uint32_t>(std::lround(op.high * 65536));
         if (op.image) {
@@ -1139,13 +1241,13 @@ MlxCardCompositor::Outcome MlxCardCompositor::compose(const uint32_t* last)
             if (mask == MLXWEB_CARD_FULL)
                 mask = mlxweb_card_mask(card, cover.bytes.span().data(), cover.stride, cover.stride, cover.bytes.size() / cover.stride);
             if (mask == MLXWEB_CARD_FULL)
-                return refused();
+                return refused(full);
             record[MLXWEB_CARD_Q_MASK] = mask + op.coverByte;
             record[MLXWEB_CARD_Q_MASK_STRIDE] = cover.stride;
         }
         uint32_t words = mlxweb_card_words(card, record, MLXWEB_CARD_QUAD_ROOM);
         if (words == MLXWEB_CARD_FULL || !mlxweb_card_quad(card, m_key, box, source, words, op.box.fLeft, op.box.fTop))
-            return refused();
+            return refused(full);
     }
     return Outcome::Composed;
 }
@@ -1182,6 +1284,9 @@ bool MlxCardCompositor::writeInto(uint32_t* pixels, const SkRegion& region)
             return false;
         uint32_t width = m_size.width();
         uint32_t height = m_size.height();
+        // (Another host's frame came between and took its place.)
+        if (!mlxweb_card_has(card, m_key, width, height))
+            return false;
         SkRegion boxes(region);
         if (region.computeRegionComplexity() > 32)
             boxes.setRect(region.getBounds());
@@ -1192,7 +1297,7 @@ bool MlxCardCompositor::writeInto(uint32_t* pixels, const SkRegion& region)
             written = mlxweb_card_present(card, m_key, box, pixels, width, width, height);
         }
         if (written && mlxweb_card_finish(card)) {
-            mlxweb_card_forget(card, m_key + 1);
+            mlxweb_card_forget(card, std::exchange(m_last, 0));
             return true;
         }
         if (mlxweb_card_failed(card)) {
@@ -1212,6 +1317,8 @@ bool MlxCardCompositor::readInto(uint32_t* pixels, const SkRegion& region)
     if (!card)
         return false;
     size_t width = m_size.width();
+    if (!mlxweb_card_has(card, m_key, m_size.width(), m_size.height()))
+        return false;
     // (Each is a copy and a wait of its own: many small ones are one box,
     // which the card's picture has whole.)
     SkRegion boxes(region);
@@ -1226,7 +1333,7 @@ bool MlxCardCompositor::readInto(uint32_t* pixels, const SkRegion& region)
         }
     }
     // (Its place for the last frame's pixels is not kept.)
-    mlxweb_card_forget(card, m_key + 1);
+    mlxweb_card_forget(card, std::exchange(m_last, 0));
     return true;
 }
 
@@ -1302,11 +1409,11 @@ void MlxCardCompositor::finish(uint32_t* target, bool pages, const uint32_t* las
     // processor's: held against it.
     // (Those show the processor's picture. MLX_CARD_CHECK=0 is for a check
     // that wants to see the card's: tools/check_webkit_mlx_card.sh.)
-    static bool checks = [] {
-        const char* wanted = getenv("MLX_CARD_CHECK");
-        return !wanted || strcmp(wanted, "0");
-    }();
-    bool check = checks && composed && (m_checked < 2 || (recorder.kinds & ~m_kindsChecked));
+    // (=all: every frame, tools/check_webkit_mlx_canvas.sh.)
+    static const char* wanted = getenv("MLX_CARD_CHECK");
+    static bool checks = !wanted || strcmp(wanted, "0");
+    static bool checksAll = wanted && !strcmp(wanted, "all");
+    bool check = checks && composed && (checksAll || m_checked < 2 || (recorder.kinds & ~m_kindsChecked));
     if (composed && !check) {
         willPaint(recorder.painted ? &region : nullptr);
         composed = pages ? writeInto(target, region) : readInto(target, region);
@@ -1327,18 +1434,18 @@ void MlxCardCompositor::finish(uint32_t* target, bool pages, const uint32_t* las
             composed = readInto(made.mutableSpan().data(), region);
         play(*picture);
         if (composed) {
-            // (Sprites are Skia's to the bit. What is sampled is within
-            // three of it, and an edge's coverage within twelve. A hard
-            // edge has a pixel on the other side now and then, where the
-            // pixel's centre lies on it but for a 64th.)
-            int allowed = recorder.kinds & (KindEdges | KindMasked | KindTurned) ? 12 : recorder.kinds & (KindScaled | KindMatrix | KindConverted) ? 3 : recorder.kinds ? 1 : 0;
+            // (Beyond that are a turned edge's corners, and a pixel of a
+            // hard one now and then that is on its other side, where the
+            // pixel's centre lies on it but for a 64th. A card that is wrong
+            // is so in more pixels than a sixteenth of such edges.)
+            int allowed = recorder.allowed();
             auto difference = compare(made.span().data(), target, m_size.width(), region, allowed);
-            size_t strays = recorder.kinds & KindHard ? recorder.hardEdges / 16 + 4 : 0;
+            size_t strays = recorder.turnedEdges ? recorder.turnedEdges / 16 + 4 : 0;
             if (trace)
                 fprintf(stderr, "card frame held against the processor's: %zu pixels differ, by %d at most (%d,%d: %08x for %08x), %zu beyond, kinds %u\n", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, made[difference.worst.fY * m_size.width() + difference.worst.fX], target[difference.worst.fY * m_size.width() + difference.worst.fX], difference.beyond, recorder.kinds);
             if (difference.beyond > strays) {
                 char reason[200];
-                snprintf(reason, sizeof(reason), "its picture is not the processor's: %zu pixels differ, by %d at %d,%d of %dx%d (drawing kinds %u)", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, m_size.width(), m_size.height(), recorder.kinds);
+                snprintf(reason, sizeof(reason), "its picture is not the processor's: %zu pixels differ, %zu by more than %d, by %d at %d,%d of %dx%d (drawing kinds %u)", difference.pixels, difference.beyond, allowed, difference.most, difference.worst.fX, difference.worst.fY, m_size.width(), m_size.height(), recorder.kinds);
                 auto& process = MlxCard::singleton();
                 Locker locker { process.m_lock };
                 process.turnOff(reason);
@@ -1360,9 +1467,9 @@ void MlxCardCompositor::finish(uint32_t* target, bool pages, const uint32_t* las
         size_t sprites = 0;
         for (const auto& op : recorder.ops)
             sprites += !op.quad;
-        fprintf(stderr, "card frame %s: %zu sprites, %zu quads, uploaded %llu KB in %llu, %llu submits, %llu dispatches, %llu groups, recorded %.2f ms, done %.2f ms%s%s\n", composed ? "composed" : "left to the processor", sprites, recorder.ops.size() - sprites,
+        fprintf(stderr, "card frame %s: %zu sprites, %zu quads, uploaded %llu KB in %llu, %llu submits, %llu dispatches, %llu groups, recorded %.2f ms, done %.2f ms, %llu of %llu MB of the card's held%s%s\n", composed ? "composed" : "left to the processor", sprites, recorder.ops.size() - sprites,
             static_cast<unsigned long long>((after[4] - before[4]) / 1024), static_cast<unsigned long long>(after[5] - before[5]), static_cast<unsigned long long>(after[1] - before[1]), static_cast<unsigned long long>(after[2] - before[2]), static_cast<unsigned long long>(after[3] - before[3]),
-            (recorded - started).milliseconds(), (MonotonicTime::now() - started).milliseconds(), recorder.unknown ? ", does not know " : "", recorder.unknown ? recorder.unknown : "");
+            (recorded - started).milliseconds(), (MonotonicTime::now() - started).milliseconds(), static_cast<unsigned long long>(after[8] >> 20), static_cast<unsigned long long>(after[7] >> 20), recorder.unknown ? ", does not know " : "", recorder.unknown ? recorder.unknown : "");
     }
     // (The images are not held until the next frame: a tile's surface
     // would copy itself before it is painted again.)
