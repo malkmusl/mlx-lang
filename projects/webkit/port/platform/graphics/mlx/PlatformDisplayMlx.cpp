@@ -22,12 +22,14 @@
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <atomic>
+#include <port/MlxWebCard.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/MakeString.h>
 
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/gpu/ganesh/GrDirectContext.h>
@@ -57,6 +59,12 @@ const char* mlxGPUGivenUp()
     return s_gpuGivenUp.load(std::memory_order_acquire);
 }
 
+void mlxSayOfGPU(const char* line)
+{
+    fprintf(stderr, "%s\n", line);
+    mlxweb_card_note(line, strlen(line));
+}
+
 void mlxGiveUpGPU(const char* reason)
 {
     char* kept = strdup(reason);
@@ -65,7 +73,7 @@ void mlxGiveUpGPU(const char* reason)
         free(kept);
         return;
     }
-    fprintf(stderr, "webkit: the GPU is given up, pages are composed on the CPU from here on: %s\n", kept);
+    mlxSayOfGPU(makeString("webkit: the GPU is given up, pages are composed on the CPU from here on: "_s, String::fromLatin1(kept)).latin1().data());
 }
 
 bool mlxEnsureSharedDisplay()

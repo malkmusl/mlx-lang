@@ -815,17 +815,45 @@ there is no card either, or when asked.
 **The GPU given up.** Our own driver for the RX 580 is new, so with it the
 compositor first draws a picture of everything it draws with and holds it
 against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
-for every driver, `=0` for none). A wrong picture, a GL error in a frame,
-or a device that is lost gives the GPU up for the process, with one line
+for every driver, `=0` for none). A wrong picture, a GL error in a frame, or
+a device that is lost gives the GPU up for the process, with one line
 (`webkit: the GPU is given up, pages are composed on the CPU from here on:
 ...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
 its state over once, so the layers of every frame of the page are made anew
 (`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
 until the CPU's first. ANGLE's display is made without its clean-up thread
 (`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
-the first to see the loss. A frame presented directly copies only what
-changed into the window's buffer when that holds the frame before.
-tools/check_voyager_driver.sh runs all of it on Linux.
+the first to see the loss. Both verdicts, the trial's and this one, are on
+standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
+`mlxweb_card_note`): that log is what is read of a boot. A frame presented
+directly copies only what changed into the window's buffer when that holds
+the frame before. tools/check_voyager_driver.sh runs all of it on Linux.
+
+**What stands on our own driver** (projects/brix/vulkan, "What is reported
+is what is built"), seen on the host's model of the card, not on the card:
+ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
+the compositor draws the pages of the paint check as through lavapipe (16
+pages, no channel further apart than 1). The compositing check's 103 pages
+are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has two
+pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager
+scrolls a long page with the CPU compositor's pixels; at 3840x1080 a
+scrolled frame is about 200 draws and two submits (the draw, the copy into
+the window's pages), with nothing allocated or mapped. The device lost at
+any submit ends in the CPU's picture.
+
+- Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
+  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
+  images and queries of the driver.
+- WebGL is not offered there: a page that asks is told there is none (one
+  line in the log), as on the CPU's path before. The driver has one level,
+  one layer and one sample an image and draws triangles alone, and ANGLE
+  does not ask a driver for mipmaps, cube maps, points and lines, it takes
+  them for given: a page would find black textures. `MLX_WEBGL=1` gives
+  WebGL 1 as far as it goes, and tools/check_voyager_driver.sh draws the
+  paint check's three WebGL 1 pages with it. Of the 62 pages of
+  tests/layout/webgl.txt 53 are then lavapipe's picture; the others want
+  points (2), mipmaps (2), WebGL 2 (3), or are the same drawing with the
+  edges of one sample instead of four (2).
 
 What WebKit has for compositing, and what the port takes:
 
@@ -1167,6 +1195,13 @@ one submit of three kernels (`card/kernels.mlx`, whole numbers only):
 - the *blur*: three boxes in each direction (not used by the pages yet: see
   below).
 
+**Its memory** is taken in blocks of 64 MB and held to what the pages need:
+two blocks are taken without a thought; beyond that a new one only when
+nothing that eight frames have not named could give its place (a picture of
+4 MB or more: two frames). A block with nothing in it goes back to the
+kernel after 60 frames. A window that closes, or takes another size, takes
+its frames along.
+
 What lies wholly under later opaque tiles is not painted. Only the damage
 is, and the card writes it into the host's frame itself, whose pages it
 imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
@@ -1178,22 +1213,33 @@ into the window's buffer what that one of the two buffers lacks of the page
 **What it does not know** goes to the CPU, the whole frame, from the picture
 written down; the reasons are counted, the first, tenth, hundredth... said:
 `compositing on the processor for 10 frames so far: the card canvas does not
-know a perspective`, the only one that the pages below show. Filters, a
+know a perspective`, the only one that the pages below show. So does a frame
+that the card has no room for: a picture larger than 64 MB or 16384 pixels a
+side, more pictures at once than its blocks hold, more clips than the frame's
+data. That is no fault of the card: the next frame is its again. A pattern
+that repeats and lies between pixels is the CPU's too (drawn as pictures
+side by side it showed its seams). Filters, a
 backdrop's blur, masks and groups under an opacity are painted by Skia into
 surfaces as before; those go up as images and are composed on the card.
 
 **What keeps it honest.** The painter draws a test picture before anything
 else and compares it word by word. The first two frames of each size, and
 the first with each new kind of drawing, are painted by the CPU as well,
-shown as the CPU made them, and compared: sprites must be equal, sampled
-pixels within 3, edges within 12, and a hard edge at an angle may put single
-pixels on the other side (Skia cuts an edge's corners to 64ths of a pixel).
+shown as the CPU made them, and compared: sprites must be equal, faded ones
+within 1, sampled pixels within 3, edges within 12, turned edges within 28
+(the kernel takes a pixel's distance from the edge for its coverage, Skia
+the area inside), and what lies over one another within the sum of its own,
+40 at most. Of a turned edge a sixteenth of the pixels may be further off:
+its corners, and those of a hard edge that are on its other side (Skia cuts
+an edge's corners to 64ths of a pixel).
 A difference, an error of the device or a frame that does not end turns the
 canvas off for the process with one line, `compositing on the processor from
 here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
 is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
-wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
-sprites, quads, uploads, submits, dispatches, groups and times.
+wants to see the card's pixels), `MLX_CARD_CHECK=all` makes it with every
+frame; `MLX_TRACE_COMPOSITOR=1` says each frame's sprites, quads, uploads,
+submits, dispatches, groups and times, and the card's memory: what pictures
+hold of what is taken.
 
 **Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
 times of the processor on the painting thread for one frame (two runs each
@@ -1217,7 +1263,14 @@ of tests/card and of the compositing check, against the CPU's pictures; with
 `--card host` through our own driver on the model of the card, and devices
 lost), by hand in Voyager's window (its pictures while the long page and the
 one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
-the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
+the long page's through our driver on the model), and tests/890, 891 and 892
+(the kernels, the painter and its memory alone).
+tools/check_webkit_mlx_canvas.sh asks what a page does not (webcore-canvas,
+projects/webkit/tests/card/canvas.cpp: the canvas between the browser's calls
+and Skia, without a page): frames refused in the middle, pictures too large,
+two windows, tabs opened and closed, sizes changed, turned tiles that must
+meet, thousands of frames drawn at chance, and with `--card host` the card
+lost at each of the first twelve submits.
 
 Open: a blur of the card's (the kernel is there; Skia's intermediate
 surfaces would have to become surfaces of the card), perspective, and the
@@ -1292,6 +1345,9 @@ system's EGL:
   animated by requestAnimationFrame draws on the frame clock, about 38
   frames a second in Voyager on lavapipe ("What M8's second part
   leaves").
+
+On our own driver (brixOS, the RX 580) a page is offered no WebGL yet
+("What stands on our own driver" above).
 
 tools/check_webkit_mlx_webgl.sh runs WebKit's tests of fast/canvas/webgl
 and webgl (tests/layout/webgl.txt; webcore-dump's `internals.settings`

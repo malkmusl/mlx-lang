@@ -165,15 +165,20 @@ WHAT `shader.Facts` SAYS beside what it said before:
   `kills`: the shader may drop pixels (DB_SHADER_CONTROL.KILL_ENABLE);
   `writesDepth`: it exports a depth to MRTZ (SPI_SHADER_Z_FORMAT 32_R and
   DB_SHADER_CONTROL.Z_EXPORT_ENABLE). Every colour target is exported as
-  SPI_SHADER_32_ABGR, as before.
+  SPI_SHADER_32_ABGR, as before, but only the pipeline's own targets
+  (`ir.targets`, compile.mlx): the card has no room for an export to a
+  target without a format. `colourTargets` says which are written; a target
+  below the highest of them that is not written gets SPI_SHADER_32_R all the
+  same, since a format with none before it stops the card.
   `pointCoord`: bit n when interpolated input n is gl_PointCoord: its
   SPI_PS_INPUT_CNTL needs PT_SPRITE_TEX (its `interpLocation` is NONE).
   SPI_BARYC_CNTL is to be FRONT_FACE_ALL_BITS with POS_FLOAT_LOCATION 0
   (the pixel's centre), and SPI_PS_IN_CONTROL's NUM_INTERP is
   `interpolated` as before.
 - vertex: `positionExports`, 1, or 2 when the shader writes gl_PointSize
-  (`pointSize`: then PA_CL_VS_OUT_CNTL has USE_VTX_POINT_SIZE and
-  VS_OUT_MISC_VEC_ENA and SPI_SHADER_POS_FORMAT a second 4COMP).
+  (`pointSize`: then PA_CL_VS_OUT_CNTL has USE_VTX_POINT_SIZE,
+  VS_OUT_MISC_VEC_ENA and VS_OUT_MISC_SIDE_BUS_ENA and SPI_SHADER_POS_
+  FORMAT a second 4COMP; the last position export is the one that is done).
 
 IMAGES are sampled at level 0 (the driver makes one level): the
 descriptor's BASE_LEVEL and LAST_LEVEL are 0 and the sampler's LODs are not
@@ -407,7 +412,7 @@ head names the files).
 | `shader_ir.mlx`, `shader_code.mlx`, `shader_math.mlx` | The compiler's vertex and fragment stages beside compute (the contract above) |
 | `wave.mlx`, `card_texture.mlx` | The interpreter's float instructions, the typed fetch, the interpolation, the exports, and the card's texture unit |
 | `graphics_packets.mlx` | The graphics ring's packets, registers and descriptor words (Mesa's sid.h and gfx8.json, Linux's vid.h and gfx_8_0_*.h) |
-| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (vertices, triangle lists, strips and fans, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear targets of one, two and four bytes, blending, depth and stencil in micro tiles, depth bias, kill and exported depth); the colour block's cache, past L2 |
+| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (vertices, triangle lists, strips and fans, the clipper's six planes, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear targets of one, two and four bytes, 5-6-5 and 1-5-5-5 among them, blending, depth and stencil in micro tiles, depth bias, kill and exported depth); the colour block's cache, past L2 |
 | `formats.mlx`, `tiling.mlx` | The images' formats and where a pixel is |
 | `image.mlx` | Images, views (with the usage structure ANGLE chains), samplers, render passes of one subpass and framebuffers |
 | `graphics.mlx`, `compile.mlx` | Graphics pipelines: a VS and a FS compiled, one shader at a time, the pipeline's register words as radv_pipeline_emit_pm4 orders them, vertex formats, blending, depth and stencil, the dynamic states |
@@ -418,16 +423,19 @@ head names the files).
 **Images.** `VK_IMAGE_TILING_OPTIMAL` is reported and every colour image is
 laid out linearly inside, which Vulkan allows and which leaves the card's
 tiling out: the row a multiple of 256 bytes, as Mesa lays its own linear
-images out. R8G8B8A8, B8G8R8A8, R8 and R8G8 UNORM, one level, one layer, one
-sample; sampled, drawn to, copied. A format without an alpha says to the
-colour block that its alpha is 1.
+images out. R8G8B8A8, B8G8R8A8, R8, R8G8, R5G6B5 and A1R5G5B5 UNORM, one
+level, one layer, one sample; sampled, drawn to, copied. A format without an
+alpha says to the colour block that its alpha is 1. (The two packed ones are
+no luxury: a page's RGB565 texture has no other format in ANGLE's table, and
+ANGLE without it ended the browser.)
 
 **Depth and stencil.** The depth block of GFX8 takes no linear surface. It
 needs a tiled one, but no more than the simplest: one-dimensional thin micro
 tiles, 8 by 8 pixels in the order x0 y0 x1 y1 x2 y2, no bank or pipe
 swizzled. HTILE is off. The depth plane (32-bit float) comes first, the
 stencil plane (8 bits) behind it with the same pitch. So D32_SFLOAT,
-S8_UINT and D32_SFLOAT_S8_UINT are built in full: every comparison, every
+S8_UINT, D32_SFLOAT_S8_UINT and D16_UNORM (16 bits a pixel, its bias in
+65536ths) are built in full: every comparison, every
 stencil operation, both faces, the masks and references by command, the
 bias, clears in a pass and outside of one. What is refused, loudly: a copy
 of such an image, the depth bounds test, depth clamp.
@@ -458,9 +466,19 @@ draws take none; `tests/872` holds the heavy commands to a quarter of it.
 and formats it is told; `tests/870` asks for every vertex format of Vulkan
 1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
 54 things that are not built and holds the refusals. ANGLE gives a context
-of OpenGL ES 2.0 on this driver (WebGL 1, and all that WebKit's compositor
-asks); ES 3.0 wants more than one mip level, array and 3D images, more
-formats and occlusion queries.
+of OpenGL ES 2.0 on this driver, with all that WebKit's compositor asks; ES
+3.0 wants more than one mip level, array and 3D images, more formats and
+occlusion queries.
+
+Vulkan 1.0 demands more than is built, and there is no word in it to say so:
+the limits of an image's levels, layers and sizes are the specification's
+least, vkGetPhysicalDeviceImageFormatProperties answers one level, layer and
+sample, and what goes past that is refused where it is made (an image, a
+pipeline of points or lines), once in the log with the reason. ANGLE does
+not ask. It takes mipmaps, cube maps, points and lines for given, which a
+page's WebGL wants and WebKit's compositor does not: so WebKit's port offers
+no WebGL on this driver (`MLX_WEBGL=1` does, for the tests; projects/webkit/
+PORT.md, "What stands on our own driver").
 
 The graphics queue family (graphics, compute and transfer: family 1),
 the extensions and every format feature are offered only when the card's
@@ -473,17 +491,21 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the first triangle's proof.
 
-Tests 865 to 872 are the proof of the rest: small Vulkan programs that draw
+Tests 865 to 874 are the proof of the rest: small Vulkan programs that draw
 and hold every pixel against an answer worked out on the processor (images
 and blending, depth and stencil, draws, descriptor sets and textures,
-threads, vertex formats, refusals, the room a command may take). The same
+threads, vertex formats, refusals, the room a command may take, the packed
+formats; 873 is the model's clipper on the host card alone). The same
 programs run on Mesa's lavapipe with the same answers:
 
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
 
 `tools/check_voyager_driver.sh` runs WebKit's own pages through the real
 ANGLE on this driver over the host card and holds the pictures against
-lavapipe's.
+lavapipe's. `tools/check_vulkan_words.py MESA DUMP` reads the words of such
+a run (MLX_VULKAN_CARD_DUMP): every packet, every register by name, no bit
+that no field has, and the registers that have one right value on this card
+against it, each with the place in the reference it was read at.
 
 **Held against radv.** The host card's model was written by the same hands
 as the driver, so a register both have wrong would pass. Mesa's radv

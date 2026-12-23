@@ -2319,7 +2319,7 @@ hold("WRITE_ALLOWED (DST_SEL, WR_ONE_ADDR, WR_CONFIRM)", stream_value("WRITE_ALL
 write_doc = vid_text[vid_text.index("WRITE_DATA_DST_SEL(x)"):vid_text.index("WR_ONE_ADDR")]
 hold("WRITE_DATA's destinations: 0 a register, 1 memory, 2 L2, 3 GDS, 5 memory direct", int(all(t in write_doc for t in ("0 - register", "1 - memory (sync - via GRBM)", "2 - gl2", "3 - gds", "5 - memory (async - direct)"))), 1)
 hold("WRITE_MEMORY_ASYNC", stream_value("WRITE_MEMORY_ASYNC"), 5)
-hold("WRITE_DATA: 1, 2 and 5 taken on the compute ring, 5 alone on the graphics ring", int("good = target == 1 || target == 2 || target == WRITE_MEMORY_ASYNC" in stream_text and "good = word & ~WRITE_ALLOWED == 0 && (word & WRITE_DST) >> WRITE_DST_SHIFT == WRITE_MEMORY_ASYNC" in stream_text), 1)
+hold("WRITE_DATA: 1, 2 and 5 taken on the compute ring, 5 alone on the graphics ring", int("good = word & ~WRITE_ALLOWED == 0 && (target == 1 || target == 2 || target == WRITE_MEMORY_ASYNC)" in stream_text and "good = word & ~WRITE_ALLOWED == 0 && (word & WRITE_DST) >> WRITE_DST_SHIFT == WRITE_MEMORY_ASYNC" in stream_text), 1)
 # DMA_DATA: the selects to the next field, the addresses taken and GDS not,
 # the data word, the sync, the register address spaces; seven words with
 # its header.
@@ -2330,19 +2330,21 @@ hold("DMA_SRC_GDS", stream_value("DMA_SRC_GDS"), 1 << shift_of("PACKET3_DMA_DATA
 dma_doc = vid_text[vid_text.index("#define\tPACKET3_DMA_DATA"):vid_text.index("PACKET3_DMA_DATA_CP_SYNC")]
 hold("DMA_DATA's selects: an address 0 and 3, GDS 1, the data 2", int(all(t in dma_doc for t in ("0 - DST_ADDR using DAS", "1 - GDS", "3 - DST_ADDR using L2", "0 - SRC_ADDR using SAS", "2 - DATA", "3 - SRC_ADDR using L2"))), 1)
 hold("DMA_SYNC", stream_value("DMA_SYNC"), 1 << bit_of("PACKET3_DMA_DATA_CP_SYNC"))
-hold("DMA_SAS", stream_value("DMA_SAS"), 1 << bit_of("PACKET3_DMA_DATA_CMD_SAS"))
-hold("DMA_DAS", stream_value("DMA_DAS"), 1 << bit_of("PACKET3_DMA_DATA_CMD_DAS"))
 hold("DMA_DIS_WC", stream_value("DMA_DIS_WC"), 1 << bit_of("PACKET3_DMA_DATA_DIS_WC"))
 hold("DMA_RAW_WAIT", stream_value("DMA_RAW_WAIT"), 1 << bit_of("PACKET3_DMA_DATA_CMD_RAW_WAIT"))
 hold("DMA_BYTES (BYTE_COUNT, up to DIS_WC)", stream_value("DMA_BYTES"), (1 << bit_of("PACKET3_DMA_DATA_DIS_WC")) - 1 if "BYTE_COUNT [20:0]" in dma_doc else None)
+hold("DMA_DATA's command on both rings: BYTE_COUNT, DIS_WC and RAW_WAIT, so no register's address (SAS, DAS)", int(stream_text.count("return n != 6 || word & ~(DMA_BYTES | DMA_DIS_WC | DMA_RAW_WAIT) == 0") == 1 and stream_text.count("good = copyWord(n, word)") == 2 and (stream_value("DMA_BYTES") | stream_value("DMA_DIS_WC") | stream_value("DMA_RAW_WAIT")) & (1 << bit_of("PACKET3_DMA_DATA_CMD_SAS") | 1 << bit_of("PACKET3_DMA_DATA_CMD_DAS")) == 0), 1)
 hold("DMA_DATA_SRC_SEL_DATA, the kernel's fill", work_value("DMA_DATA_SRC_SEL_DATA"), 2 << shift_of("PACKET3_DMA_DATA_SRC_SEL"))
 hold("DMA_DATA_CP_SYNC, the kernel's fill", work_value("DMA_DATA_CP_SYNC"), 1 << bit_of("PACKET3_DMA_DATA_CP_SYNC"))
 hold("the kernel's fill a packet is under BYTE_COUNT's 21 bits and the driver's most", int(work_value("FILL_BYTES") < (1 << 21) and work_value("FILL_BYTES") <= eval(re.search(r"pub const DMA_MOST_BYTES: usize = (\d+)", driver_packets).group(1))), 1)
 # RELEASE_MEM and EVENT_WRITE_EOP: the interrupt select (vid.h's INT_SEL, up
 # to DATA_SEL) 0 in a program's; their lengths as gfx_v8_0.c writes them.
-hold("INT_SEL", stream_value("INT_SEL"), field(shift_of("INT_SEL"), shift_of("DATA_SEL")))
+# RELEASE_MEM's event is the one gfx_v8_0_ring_emit_fence_compute writes,
+# its caches vid.h's, its data select 0 to 3 and its destination 0 or 1.
+hold("RELEASE_ALLOWED: DATA_SEL to 3, DST_SEL to 1, no INT_SEL", stream_value("RELEASE_ALLOWED"), 3 << shift_of("DATA_SEL") | 1 << shift_of("DST_SEL"))
+hold("RELEASE_CACHES", stream_value("RELEASE_CACHES"), sum(1 << bit_of(name) for name in ("EOP_TCL1_VOL_ACTION_EN", "EOP_TC_VOL_ACTION_EN", "EOP_TC_WB_ACTION_EN", "EOP_TCL1_ACTION_EN", "EOP_TC_ACTION_EN")))
 hold("INT_SEL's values: 1 an interrupt alone, 2 when the write is confirmed", int("1 - interrupt only (DATA_SEL = 0)" in vid_text and "2 - interrupt when data write is confirmed" in vid_text), 1)
-hold("RELEASE_MEM, DMA_DATA: 6 words on the compute ring (gfx_v8_0.c, vid.h)", int("PACKET3(PACKET3_RELEASE_MEM, 5)" in gfx_c and "7. COMMAND [30:21] | BYTE_COUNT [20:0]" in dma_doc and "if op == RELEASE_MEM || op == DMA_DATA { return count == 6 }" in stream_text), 1)
+hold("RELEASE_MEM, DMA_DATA: 6 words on the compute ring (gfx_v8_0.c, vid.h)", int("PACKET3(PACKET3_RELEASE_MEM, 5)" in gfx_c and "7. COMMAND [30:21] | BYTE_COUNT [20:0]" in dma_doc and "if op == RELEASE_MEM || op == DMA_DATA || op == ACQUIRE_MEM { return count == 6 }" in stream_text), 1)
 hold("EVENT_WRITE_EOP: 5 words (gfx_v8_0.c)", int("PACKET3(PACKET3_EVENT_WRITE_EOP, 4)" in gfx_c and "if op == EVENT_WRITE_EOP { return count == 5 }" in stream_text), 1)
 # The events: VGT_EVENT_TYPE's numbers, with the index vid.h's table of
 # EVENT_INDEX gives a partial flush (4) and an end of pipe (5).
@@ -2355,6 +2357,8 @@ def event_words(name):
     m = re.search(r"const %s = \[_\]u32\{([^}]*)\}" % name, stream_text)
     return [int(v, 0) for v in m.group(1).split(",")]
 hold("EVENTS", int(event_words("EVENTS") == [4 << 8 | events["CS_PARTIAL_FLUSH"], 4 << 8 | events["VS_PARTIAL_FLUSH"], 4 << 8 | events["PS_PARTIAL_FLUSH"], events["PIPELINESTAT_START"], events["PIPELINESTAT_STOP"], events["FLUSH_AND_INV_DB_META"], events["FLUSH_AND_INV_CB_META"]]), 1)
+hold("RELEASE_EVENT, the compute ring's end of pipe", stream_value("RELEASE_EVENT"), 5 << 8 | events["CACHE_FLUSH_AND_INV_TS_EVENT"])
+hold("FLUSH_EVENT, the compute ring's one event", stream_value("FLUSH_EVENT"), 4 << 8 | events["CS_PARTIAL_FLUSH"])
 hold("END_EVENTS", int(event_words("END_EVENTS") == [5 << 8 | events["FLUSH_AND_INV_CB_DATA_TS"], 5 << 8 | events["FLUSH_AND_INV_DB_DATA_TS"]]), 1)
 # The raster configuration a stream may set is the one gfx_v8_0_raster_
 # config gives Polaris 10.
@@ -2370,6 +2374,9 @@ if raster is not None:
     hold("RASTER_CONFIG_1", stream_value("RASTER_CONFIG_1"), raster_word(raster.group(2)))
 else:
     hold("gfx_v8_0_raster_config's Polaris 10", 0, 1)
+# The pixel's W and the weights it needs one of.
+hold("PS_INPUTS_W", stream_value("PS_INPUTS_W"), gfx8_masks.get("SPI_PS_INPUT_ENA__POS_W_FLOAT_ENA_MASK"))
+hold("PS_INPUTS_PERSPECTIVE", stream_value("PS_INPUTS_PERSPECTIVE"), sum(gfx8_masks.get("SPI_PS_INPUT_ENA__PERSP_%s_ENA_MASK" % name, 0) for name in ("SAMPLE", "CENTER", "CENTROID", "PULL_MODEL")))
 # Every register and field the table names, against Linux's headers (the
 # names are registers/gfx8.mlx's, generated from Mesa's database: tests/520
 # holds those; what Linux names as well is held here a second time).
