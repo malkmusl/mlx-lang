@@ -403,6 +403,17 @@ size_t MlxDarkPalette::Hash::operator()(const Key& key) const
     return static_cast<size_t>(hash ^ (hash >> 32));
 }
 
+const MlxDarkTone& MlxDarkPalette::tone(const SkColor4f& color)
+{
+    SkColor word = color.toSkColor() | 0xFF000000;
+    auto& known = m_tones[(word * 0x9e3779b1u) >> 24];
+    if (known.color != word) {
+        known.color = word;
+        known.tone = mlxDarkTone(SkColor4f::FromColor(word));
+    }
+    return known.tone;
+}
+
 SkColor4f MlxDarkPalette::color(const SkColor4f& color, MlxDarkRole role, const SkColor4f& authorGround, const SkColor4f& ground)
 {
     Key key { color.toSkColor(), authorGround.toSkColor(), ground.toSkColor(), static_cast<uint32_t>(role) };

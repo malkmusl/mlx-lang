@@ -66,7 +66,19 @@ fi
 if [ "$mode" = --table ]; then
     exec "$work/colors" --table
 fi
-if [ -z "$mode" ]; then
-    "$work/colors" || { echo "FAIL the colour rules" >&2; exit 1; }
-    echo "ok   the colour rules"
+compile "$port/MlxDarkGround.cpp"
+compile "$here/ground.cpp"
+link ground "$work/ground.cpp.o" "$work/MlxDarkGround.cpp.o" "$work/MlxDarkColors.cpp.o"
+if [ "$mode" = --times ]; then
+    exec "$work/ground" --times
 fi
+failed=0
+for name in colors ground; do
+    if "$work/$name"; then
+        echo "ok   the $name"
+    else
+        echo "FAIL the $name" >&2
+        failed=1
+    fi
+done
+exit $failed

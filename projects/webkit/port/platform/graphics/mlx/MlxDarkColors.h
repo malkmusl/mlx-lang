@@ -63,6 +63,8 @@ SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole, const SkColor4f& aut
 class MlxDarkPalette {
 public:
     SkColor4f color(const SkColor4f& color, MlxDarkRole, const SkColor4f& authorGround, const SkColor4f& ground);
+    // mlxDarkTone() of the colour in whole bytes, as opaque.
+    const MlxDarkTone& tone(const SkColor4f&);
 
 private:
     struct Key {
@@ -76,6 +78,11 @@ private:
         size_t operator()(const Key&) const;
     };
     std::unordered_map<Key, SkColor4f, Hash> m_colors;
+    struct Known {
+        SkColor color { 0 }; // (No opaque colour: empty.)
+        MlxDarkTone tone { };
+    };
+    Known m_tones[256];
 };
 
 } // namespace WebCore

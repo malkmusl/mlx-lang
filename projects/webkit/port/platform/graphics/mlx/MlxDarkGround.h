@@ -1,0 +1,141 @@
+// Painting a page dark (PORT.md, "Forced dark mode"): the pass over a
+// recording that gives every draw its colour.
+//
+// WebCore paints the page into an SkRecord as it paints any other. Before
+// the record becomes an SkPicture, one pass goes over it. It follows the
+// matrix, the clip and the layers, and finds for every draw the ground: the
+// topmost area painted before it at that place (or, where the layer is
+// transparent, what lies there in the layers beneath), as the author has it
+// and as it is painted now. It also sees what comes on top of an area. So it
+// knows what a draw is for, asks MlxDarkColors.h for its colour, and changes
+// the paint where it stands in the record. Nothing else of the page knows.
+//
+// - What lies on a ground that did not change does not change: the white
+//   text of a dark header, the veil over a photo and the black headline on
+//   it, the white button on a blue field.
+// - A large light area turns dark wherever it lies; a small one on a dark
+//   ground is a button and stays.
+// - A row of small empty boxes of quite different colours is a choice of
+//   colours: they are shown true.
+// - Pictures are MlxDarkImages.h's.
+//
+// Part of a layer is painted again all the time (a link under the pointer):
+// the piece must fit what is around it. So a layer remembers its areas
+// (MlxDarkGround), and an area cut by the piece's edge takes the colour that
+// lies next to it.
+#pragma once
+
+#include "MlxDarkColors.h"
+
+#include <functional>
+#include <skia/core/SkColor.h>
+#include <skia/core/SkPoint.h>
+#include <skia/core/SkRect.h>
+#include <skia/core/SkRefCnt.h>
+#include <skia/core/SkSize.h>
+#include <stdint.h>
+#include <vector>
+
+class SkCanvas;
+class SkImage;
+class SkPictureRecorder;
+class SkRecord;
+class SkShader;
+
+namespace WebCore {
+
+struct MlxDarkImagePlace;
+struct MlxDarkImageVerdict;
+
+// Notes that whoever paints leaves in a recording (as annotations: nothing
+// is drawn), for the pass, which takes them out: what the draws between
+// begin and end are.
+enum class MlxDarkNote : uint8_t { None, VectorImage, Bitmap, Canvas, Video };
+void mlxDarkNoteBegin(SkCanvas&, const SkRect& bounds, MlxDarkNote, uint64_t id);
+void mlxDarkNoteEnd(SkCanvas&);
+
+// What lies at a place (opaque colours; a picture's are its mean).
+struct MlxDarkPlace {
+    SkColor4f author { SkColors::kWhite };
+    SkColor4f shown { SkColors::kWhite };
+    bool picture { false };
+};
+
+// The areas a layer's recordings painted, in the layer's own coordinates
+// (CSS pixels), the later on top: what lies where, and what became of it.
+class MlxDarkGround {
+public:
+    struct Area {
+        SkRect rect;
+        // The colours as seen (words, opaque), and of what lay beneath.
+        SkColor author;
+        SkColor shown;
+        SkColor beneathAuthor;
+        SkColor beneathShown;
+        bool picture;
+        // One of a choice of colours, shown true.
+        bool choice;
+    };
+
+    const Area* at(float x, float y) const;
+    // The area at RECT (to a pixel) with this colour of the author's.
+    const Area* same(const SkRect&, SkColor author) const;
+    // REGION was painted again: AREAS lie there now.
+    void replace(const SkRect& region, std::vector<Area>&&);
+    bool isEmpty() const { return m_areas.empty(); }
+    void clear();
+
+    // The places where a draw of this layer lay on another layer, and what
+    // it found: when that changes, the layer is to be painted again.
+    struct Foreign {
+        SkPoint point;
+        SkColor author;
+        SkColor shown;
+    };
+    const std::vector<Foreign>& foreign() const { return m_foreign; }
+    void setForeign(const SkRect& region, std::vector<Foreign>&&);
+
+private:
+    std::vector<Area> m_areas;
+    std::vector<Foreign> m_foreign;
+};
+
+// MlxDarkImages.h's functions, or none (pictures then stay).
+struct MlxDarkPictures {
+    MlxDarkImageVerdict (*image)(const SkImage&, const SkRect& source, const MlxDarkImagePlace&);
+    MlxDarkImageVerdict (*shader)(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>& result);
+    const MlxDarkImageVerdict* (*vector)(uint64_t id, const MlxDarkImagePlace&);
+};
+
+// The recording and where it belongs.
+struct MlxDarkRecording {
+    // Its rectangle and the whole layer's, in the layer's own pixels, and
+    // how many of those make a CSS pixel.
+    SkRect rect { SkRect::MakeEmpty() };
+    SkRect layer { SkRect::MakeEmpty() };
+    float scale { 1 };
+    // What the layer remembers (null: nothing).
+    MlxDarkGround* ground { nullptr };
+    // What lies at a point (of the layer, CSS pixels) in the layers beneath;
+    // false when nothing is known: then it is the page's white.
+    std::function<bool(SkPoint, MlxDarkPlace&)> beneath;
+    // Parts of the layer (CSS pixels) that the author wants as they are
+    // (color-scheme: only light).
+    std::vector<SkRect> kept;
+    const MlxDarkPictures* pictures { nullptr };
+};
+
+struct MlxDarkOutcome {
+    unsigned draws { 0 };
+    unsigned changed { 0 };
+    // Of the recording's rectangle: the part whose ground was light and is
+    // dark now (0 to 1).
+    float turned { 0 };
+};
+
+// Gives every draw of RECORD its colour.
+MlxDarkOutcome mlxDarkenRecord(SkRecord&, const MlxDarkRecording&, MlxDarkPalette&);
+// The same for what RECORDER has recorded, before it is finished.
+MlxDarkOutcome mlxDarkenRecording(SkPictureRecorder&, const MlxDarkRecording&, MlxDarkPalette&);
+
+} // namespace WebCore

@@ -1,0 +1,602 @@
+// The pass that paints a recording dark (port/platform/graphics/mlx/
+// MlxDarkGround.h), on small scenes painted as WebCore paints them: each
+// is recorded, changed, painted and its pixels are looked at. Also: a page
+// painted again piece by piece looks as it did in one, and --times: what
+// the pass costs. colors.sh builds and runs it.
+#include "config.h"
+#include "MlxDarkGround.h"
+#include "MlxDarkImages.h"
+
+#include "include/core/SkBitmap.h"
+#include "include/core/SkBlendMode.h"
+#include "include/core/SkCanvas.h"
+#include "include/core/SkColorFilter.h"
+#include "include/core/SkFont.h"
+#include "include/core/SkImage.h"
+#include "include/core/SkImageFilter.h"
+#include "include/core/SkPath.h"
+#include "include/core/SkPicture.h"
+#include "include/core/SkPictureRecorder.h"
+#include "include/core/SkRRect.h"
+#include "include/core/SkTextBlob.h"
+#include "include/effects/SkGradient.h"
+#include "include/effects/SkImageFilters.h"
+#include "include/utils/SkCustomTypeface.h"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <functional>
+#include <random>
+#include <stdio.h>
+#include <string.h>
+
+using namespace WebCore;
+
+// (MlxDarkImages.cpp's: the pass links without it.)
+namespace WebCore {
+SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const { return color; }
+sk_sp<SkColorFilter> MlxDarkImageVerdict::filter() const { return nullptr; }
+}
+
+static int failures;
+static int checked;
+
+static void expect(bool holds, const char* what, double value = 0, double wanted = 0)
+{
+    ++checked;
+    if (holds)
+        return;
+    if (++failures <= 60)
+        printf("FAIL %s: %.3f, wanted %.3f\n", what, value, wanted);
+}
+
+static MlxDarkTone tone(SkColor color) { return mlxDarkTone(SkColor4f::FromColor(color)); }
+static float contrast(SkColor one, SkColor other) { return tone(one).contrast(tone(other)); }
+
+// A picture is a photo here, but for one colour all over.
+static MlxDarkImageVerdict photo(const SkImage& image, const SkRect&, const MlxDarkImagePlace&)
+{
+    MlxDarkImageVerdict verdict;
+    SkBitmap pixel;
+    pixel.allocPixels(SkImageInfo::MakeN32Premul(1, 1));
+    image.readPixels(nullptr, pixel.pixmap(), image.width() / 2, image.height() / 2);
+    verdict.authorColor = verdict.color = SkColor4f::FromColor(pixel.getColor(0, 0));
+    verdict.spread = 0.2f;
+    return verdict;
+}
+
+static MlxDarkImageVerdict pattern(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>&)
+{
+    return { };
+}
+
+static const MlxDarkPictures pictures { photo, pattern, nullptr };
+
+// A font whose every glyph is a box as high as an x, 0.8 em wide.
+static sk_sp<SkTypeface> face(bool bold)
+{
+    static sk_sp<SkTypeface> faces[2];
+    if (!faces[bold]) {
+        SkCustomTypefaceBuilder builder;
+        SkFontMetrics metrics { };
+        metrics.fTop = metrics.fAscent = -0.8f;
+        metrics.fBottom = metrics.fDescent = 0.2f;
+        metrics.fXMax = 1;
+        builder.setMetrics(metrics);
+        builder.setFontStyle(bold ? SkFontStyle::Bold() : SkFontStyle::Normal());
+        for (int glyph = 0; glyph < 4; ++glyph)
+            builder.setGlyph(glyph, 1, SkPath::Rect(SkRect::MakeLTRB(0, -0.55f, 0.8f, 0)));
+        faces[bold] = builder.detach();
+    }
+    return faces[bold];
+}
+
+struct Page {
+    using Painter = std::function<void(SkCanvas&, const SkRect& piece)>;
+
+    Page(int width, int height, float scale = 1)
+        : scale(scale)
+        , width(width)
+        , height(height)
+    {
+        pixels.allocPixels(SkImageInfo::MakeN32Premul(std::lround(width * scale), std::lround(height * scale)));
+        pixels.eraseColor(SK_ColorTRANSPARENT);
+        where.scale = scale;
+        where.layer = SkRect::MakeWH(width * scale, height * scale);
+        where.ground = &ground;
+        where.pictures = &pictures;
+    }
+
+    // Paints RECT (CSS pixels) as SkiaPaintingEngine::record does.
+    MlxDarkOutcome paint(const Painter& painter, SkRect rect, bool dark = true)
+    {
+        SkIRect piece;
+        SkRect::MakeLTRB(rect.fLeft * scale, rect.fTop * scale, rect.fRight * scale, rect.fBottom * scale).roundOut(&piece);
+        SkPictureRecorder recorder;
+        auto& canvas = *recorder.beginRecording(piece.width(), piece.height());
+        SkPaint clear;
+        clear.setColor(SK_ColorTRANSPARENT);
+        clear.setBlendMode(SkBlendMode::kSrc);
+        canvas.clipRect(SkRect::MakeWH(piece.width(), piece.height()));
+        canvas.translate(-piece.fLeft, -piece.fTop);
+        canvas.scale(scale, scale);
+        canvas.drawRect(rect, clear);
+        painter(canvas, rect);
+        where.rect = SkRect::Make(piece);
+        MlxDarkOutcome outcome;
+        if (dark)
+            outcome = mlxDarkenRecording(recorder, where, palette);
+        auto picture = recorder.finishRecordingAsPicture();
+        SkCanvas target(pixels);
+        target.clipRect(SkRect::Make(piece));
+        target.translate(piece.fLeft, piece.fTop);
+        target.drawPicture(picture);
+        return outcome;
+    }
+    MlxDarkOutcome paint(const Painter& painter) { return paint(painter, SkRect::MakeWH(width, height)); }
+    void paintAsItIs(const Painter& painter) { paint(painter, SkRect::MakeWH(width, height), false); }
+
+    SkColor at(float x, float y) const { return pixels.getColor(std::lround(x * scale), std::lround(y * scale)); }
+
+    float scale;
+    int width;
+    int height;
+    MlxDarkGround ground;
+    MlxDarkPalette palette;
+    MlxDarkRecording where;
+    SkBitmap pixels;
+};
+
+// WebCore's ways to paint.
+static void fill(SkCanvas& canvas, const SkRect& piece, SkRect rect, SkColor color)
+{
+    // (BackgroundPainter cuts a background to what is painted again.)
+    if (!rect.intersect(piece))
+        return;
+    SkPaint paint;
+    paint.setColor(color);
+    canvas.drawRect(rect, paint);
+}
+
+static void rounded(SkCanvas& canvas, const SkRect& rect, SkColor color, float radius = 6)
+{
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setColor(color);
+    canvas.drawRRect(SkRRect::MakeRectXY(rect, radius, radius), paint);
+}
+
+static void text(SkCanvas& canvas, float x, float y, float size, SkColor color, int letters = 10, bool bold = false)
+{
+    SkFont font(face(bold), size);
+    std::vector<SkGlyphID> glyphs(letters, 1);
+    std::vector<SkScalar> places;
+    for (int i = 0; i < letters; ++i)
+        places.push_back(i * size);
+    auto blob = SkTextBlob::MakeFromPosTextH(glyphs.data(), glyphs.size() * sizeof(SkGlyphID), { places.data(), places.size() }, 0, font, SkTextEncoding::kGlyphID);
+    SkPaint paint;
+    paint.setAntiAlias(true);
+    paint.setColor(color);
+    canvas.drawTextBlob(blob, x, y, paint);
+}
+// (Its ink: in the middle of the first letter.)
+static SkColor ink(const Page& page, float x, float y, float size) { return page.at(x + size * 0.4f, y - size * 0.27f); }
+
+static sk_sp<SkImage> picture(SkColor color, int width = 60, int height = 40)
+{
+    SkBitmap pixels;
+    pixels.allocPixels(SkImageInfo::MakeN32Premul(width, height));
+    pixels.eraseColor(color);
+    return pixels.asImage();
+}
+
+static sk_sp<SkShader> fade(SkPoint from, SkPoint to, std::vector<SkColor4f> colors)
+{
+    SkPoint points[2] { from, to };
+    return SkShaders::LinearGradient(points, SkGradient { { { colors.data(), colors.size() }, SkTileMode::kClamp }, { } });
+}
+
+static bool same(const SkBitmap& one, const SkBitmap& other)
+{
+    for (int y = 0; y < one.height(); ++y) {
+        if (memcmp(one.getAddr32(0, y), other.getAddr32(0, y), one.width() * 4))
+            return false;
+    }
+    return true;
+}
+
+static SkRect box(float x, float y, float width, float height) { return SkRect::MakeXYWH(x, y, width, height); }
+
+constexpr SkColor white = 0xFFFFFFFF;
+constexpr SkColor black = 0xFF000000;
+
+static void lightPage(float scale)
+{
+    Page page(800, 600, scale);
+    page.paint([](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), 0xFFF0F2F5);
+        text(canvas, 20, 40, 16, 0xFF333333);
+        rounded(canvas, box(40, 60, 300, 200), white);
+        text(canvas, 60, 100, 16, black);
+        text(canvas, 60, 140, 14, 0xFF0645AD);
+        text(canvas, 60, 180, 14, 0xFF767676);
+        rounded(canvas, box(60, 200, 120, 36), 0xFF1A73E8); // a button
+        text(canvas, 70, 224, 14, white, 5);
+        rounded(canvas, box(360, 60, 300, 40), 0xFFF8D7DA); // an alarm
+        text(canvas, 370, 86, 14, 0xFF721C24);
+        fill(canvas, piece, box(40, 280, 300, 1), 0xFFDDDDDD);
+        fill(canvas, piece, box(0, 400, 800, 200), 0xFF1D2733); // a dark footer
+        text(canvas, 20, 440, 16, 0xFFE8E8E8);
+        text(canvas, 20, 480, 16, 0xFF9FB3C8);
+        rounded(canvas, box(600, 440, 120, 36), white);
+        text(canvas, 610, 464, 14, 0xFF1D2733, 5);
+    });
+    SkColor ground = page.at(5, 5), card = page.at(50, 70), alarm = page.at(365, 65);
+    expect(tone(ground).l < 0.3f, "a light page is dark", tone(ground).l, 0.3);
+    expect(tone(card).l > tone(ground).l + 0.015f && tone(card).l < 0.35f, "a white card lies above the page", tone(card).l, tone(ground).l);
+    expect(contrast(ink(page, 20, 40, 16), ground) >= 7, "dark grey text", contrast(ink(page, 20, 40, 16), ground), 7);
+    expect(contrast(ink(page, 60, 100, 16), card) >= 10, "black text on the card", contrast(ink(page, 60, 100, 16), card), 10);
+    expect(contrast(ink(page, 60, 140, 14), card) >= 4.5f, "a link", contrast(ink(page, 60, 140, 14), card), 4.5);
+    expect(tone(ink(page, 60, 140, 14)).b < -0.05f, "a link is blue still", tone(ink(page, 60, 140, 14)).b, -0.05);
+    expect(contrast(ink(page, 60, 180, 14), card) >= 4.5f, "grey text", contrast(ink(page, 60, 180, 14), card), 4.5);
+    expect(contrast(ink(page, 60, 180, 14), card) < contrast(ink(page, 60, 100, 16), card), "grey text stays behind black");
+    expect(page.at(64, 218) == 0xFF1A73E8 && ink(page, 70, 224, 14) == white, "a blue button with white text stays");
+    expect(contrast(ink(page, 370, 86, 14), alarm) >= 4.5f, "text on a tint", contrast(ink(page, 370, 86, 14), alarm), 4.5);
+    expect(tone(alarm).a > 0.03f && tone(alarm).l < 0.45f, "an alarm is red and dark", tone(alarm).a, 0.03);
+    float line = contrast(page.at(100, 280.4f), ground);
+    expect(line > 1.1f && line < 2, "a line is a fine line", line, 1.3);
+    expect(page.at(5, 410) == 0xFF1D2733, "a dark footer stays");
+    expect(ink(page, 20, 440, 16) == 0xFFE8E8E8 && ink(page, 20, 480, 16) == 0xFF9FB3C8, "its text stays");
+    expect(page.at(604, 458) == white && ink(page, 610, 464, 14) == 0xFF1D2733, "a white button on it stays, with its text");
+}
+
+static void darkPage()
+{
+    auto painter = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), 0xFF0D1117);
+        rounded(canvas, box(20, 20, 300, 200), 0xFF161B22);
+        text(canvas, 40, 60, 14, 0xFFC9D1D9);
+        text(canvas, 40, 90, 14, 0xFF58A6FF);
+        text(canvas, 40, 120, 14, 0xFF222222);
+        fill(canvas, piece, box(20, 230, 300, 1), 0xFF30363D);
+        rounded(canvas, box(40, 160, 90, 30), 0xFFF0F6FC);
+        text(canvas, 50, 180, 12, 0xFF24292F, 4);
+        SkPaint paint;
+        paint.setShader(fade({ 0, 300 }, { 0, 400 }, { SkColor4f::FromColor(0xFF161B22), SkColor4f::FromColor(0xFF0D1117) }));
+        canvas.drawRect(box(0, 300, 800, 100), paint);
+        fill(canvas, piece, box(0, 420, 800, 60), 0x14FFFFFF);
+    };
+    Page before(800, 600), page(800, 600);
+    before.paintAsItIs(painter);
+    auto outcome = page.paint(painter);
+    expect(!outcome.changed && same(before.pixels, page.pixels), "a dark page stays, to the bit", outcome.changed, 0);
+    expect(outcome.turned == 0, "nothing of it turned", outcome.turned, 0);
+
+    // A light part of it is darkened.
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        painter(canvas, piece);
+        fill(canvas, piece, box(350, 20, 400, 260), white);
+        text(canvas, 370, 60, 16, black);
+    });
+    expect(tone(page.at(360, 30)).l < 0.35f, "a large white part of a dark page turns", tone(page.at(360, 30)).l, 0.35);
+    expect(contrast(ink(page, 370, 60, 16), page.at(360, 30)) >= 7, "and its text");
+    expect(ink(page, 40, 60, 14) == 0xFFC9D1D9, "the rest stays");
+}
+
+static void photos()
+{
+    auto image = picture(0xFF8899AA);
+    auto light = picture(0xFFF4F0EA);
+    auto painter = [&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        canvas.drawImageRect(image, box(0, 0, 400, 300), SkSamplingOptions());
+        text(canvas, 20, 100, 32, white, 6, true);
+        fill(canvas, piece, box(0, 150, 400, 150), 0xB3FFFFFF); // a veil
+        text(canvas, 20, 200, 32, black, 6, true); // the headline on it
+        text(canvas, 20, 250, 14, 0xFF222222);
+        SkPaint paint;
+        paint.setShader(fade({ 0, 0 }, { 0, 100 }, { { 1, 1, 1, 0.9f }, { 1, 1, 1, 0 } }));
+        canvas.drawRect(box(200, 0, 200, 100), paint);
+        rounded(canvas, box(300, 200, 80, 30), white);
+        text(canvas, 310, 220, 12, black, 4);
+        // A light photo, black text on it.
+        canvas.drawImageRect(light, box(400, 0, 400, 300), SkSamplingOptions());
+        text(canvas, 420, 100, 32, black, 6, true);
+        // A card on the photo that covers it.
+        fill(canvas, piece, box(420, 140, 300, 140), white);
+        text(canvas, 440, 200, 16, black);
+        text(canvas, 20, 400, 16, black);
+    };
+    Page before(800, 600), page(800, 600);
+    before.paintAsItIs(painter);
+    page.paint(painter);
+    bool kept = true;
+    for (int y = 0; y < 300; ++y)
+        kept &= !memcmp(before.pixels.getAddr32(0, y), page.pixels.getAddr32(0, y), 400 * 4);
+    expect(kept, "a photo with veil, gradient, headline and button stays to the bit");
+    expect(ink(page, 420, 100, 32) == black, "black text on a light photo stays");
+    expect(tone(page.at(430, 150)).l < 0.35f && contrast(ink(page, 440, 200, 16), page.at(430, 150)) > 7, "a large card on a photo turns", tone(page.at(430, 150)).l, 0.35);
+    expect(contrast(ink(page, 20, 400, 16), page.at(5, 390)) > 7, "text beneath the photo turns");
+}
+
+static void choices()
+{
+    const SkColor shirts[] = { 0xFFD32F2F, 0xFF1976D2, 0xFF388E3C, 0xFFFFEB3B, 0xFFFFFFFF, 0xFF212121 };
+    const SkColor days[] = { 0xFFEBEDF0, 0xFF9BE9A8, 0xFF40C463, 0xFF9BE9A8, 0xFFEBEDF0, 0xFFEBEDF0, 0xFF30A14E, 0xFFEBEDF0 };
+    Page page(800, 600);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        for (int i = 0; i < 6; ++i)
+            rounded(canvas, box(20 + i * 40, 20, 28, 28), shirts[i], 14);
+        for (int i = 0; i < 8; ++i)
+            fill(canvas, piece, box(20 + i * 14, 100, 10, 10), days[i]);
+        // Tags of one line with their words are no such choice.
+        for (int i = 0; i < 4; ++i) {
+            rounded(canvas, box(20 + i * 90, 200, 80, 24), shirts[i] | 0xFFCCCCCC, 12);
+            text(canvas, 30 + i * 90, 216, 10, black, 5);
+        }
+    });
+    for (int i = 0; i < 6; ++i)
+        expect(page.at(34 + i * 40, 34) == shirts[i], "a choice of colours is shown true", i, i);
+    expect(page.at(25, 105) != days[0] && tone(page.at(25, 105)).l < 0.5f, "a calendar's empty day is dark", tone(page.at(25, 105)).l, 0.5);
+    for (int i = 0; i < 4; ++i)
+        expect(contrast(ink(page, 30 + i * 90, 216, 10), page.at(24 + i * 90, 212)) >= 4.5f, "a tag's words", contrast(ink(page, 30 + i * 90, 216, 10), page.at(24 + i * 90, 212)), 4.5);
+}
+
+static void fades()
+{
+    Page page(800, 600);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        SkPaint paint;
+        // A page's light gradient, one from light to dark, one cut to text.
+        paint.setShader(fade({ 0, 0 }, { 0, 200 }, { SkColor4f::FromColor(0xFFF8FBFF), SkColor4f::FromColor(0xFFDCE9F7) }));
+        canvas.drawRect(box(0, 0, 800, 200), paint);
+        text(canvas, 20, 100, 16, black);
+        paint.setShader(fade({ 0, 0 }, { 800, 0 }, { SkColor4f::FromColor(0xFFFFFFFF), SkColor4f::FromColor(0xFF102040) }));
+        canvas.drawRect(box(0, 200, 800, 100), paint);
+        text(canvas, 20, 250, 16, black, 4);
+        text(canvas, 700, 250, 16, white, 4);
+        canvas.save();
+        canvas.clipShader(fade({ 0, 380 }, { 0, 390 }, { { 0, 0, 0, 0 }, { 0, 0, 0, 1 } }));
+        paint.setShader(fade({ 0, 0 }, { 300, 0 }, { SkColor4f::FromColor(0xFF301060), SkColor4f::FromColor(0xFF601030) }));
+        canvas.drawRect(box(20, 400, 300, 40), paint);
+        canvas.restore();
+    });
+    expect(tone(page.at(5, 5)).l < 0.35f && tone(page.at(5, 190)).l < 0.4f, "a light gradient is dark", tone(page.at(5, 190)).l, 0.4);
+    expect(contrast(ink(page, 20, 100, 16), page.at(15, 95)) >= 7, "text on it");
+    expect(contrast(ink(page, 20, 250, 16), page.at(15, 245)) >= 7, "text on the light end", contrast(ink(page, 20, 250, 16), page.at(15, 245)), 7);
+    expect(contrast(ink(page, 700, 250, 16), page.at(695, 245)) >= 7, "text on the dark end", contrast(ink(page, 700, 250, 16), page.at(695, 245)), 7);
+    float cut = std::min(contrast(page.at(30, 420), page.at(5, 420)), contrast(page.at(310, 420), page.at(5, 420)));
+    expect(cut >= 3, "a gradient cut to text is read", cut, 3);
+}
+
+static void groups()
+{
+    Page page(800, 600);
+    auto within = [](SkCanvas& canvas, SkBlendMode mode, float alpha, auto&& paints) {
+        SkPaint paint;
+        paint.setBlendMode(mode);
+        paint.setAlphaf(alpha);
+        canvas.saveLayer(nullptr, &paint);
+        paints();
+        canvas.restore();
+    };
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        within(canvas, SkBlendMode::kMultiply, 1, [&] { text(canvas, 20, 40, 20, 0xFF203080, 4); });
+        within(canvas, SkBlendMode::kDifference, 1, [&] { text(canvas, 20, 80, 20, white, 4); });
+        within(canvas, SkBlendMode::kScreen, 1, [&] { text(canvas, 20, 120, 20, 0xFF804020, 4); });
+        within(canvas, SkBlendMode::kDarken, 1, [&] { text(canvas, 20, 160, 20, 0xFF404040, 4); });
+        within(canvas, SkBlendMode::kSrcOver, 0.6f, [&] { text(canvas, 20, 200, 20, black, 4); });
+        // A mask cuts a dark box to a sign.
+        within(canvas, SkBlendMode::kSrcOver, 1, [&] {
+            rounded(canvas, box(20, 220, 60, 60), 0xFF202020, 0);
+            within(canvas, SkBlendMode::kDstIn, 1, [&] { rounded(canvas, box(30, 230, 40, 40), black, 0); });
+        });
+        // difference on a dark header
+        fill(canvas, piece, box(0, 300, 800, 60), 0xFF101820);
+        within(canvas, SkBlendMode::kDifference, 1, [&] { text(canvas, 20, 340, 20, white, 4); });
+        fill(canvas, piece, box(0, 400, 800, 100), 0xFFFFD54F);
+        within(canvas, SkBlendMode::kMultiply, 1, [&] { text(canvas, 20, 440, 20, 0xFF333333, 4); });
+    });
+    SkColor ground = page.at(5, 5);
+    struct {
+        const char* what;
+        float y;
+        float least;
+    } texts[] = { { "multiply", 40, 4.5f }, { "difference", 80, 7 }, { "screen", 120, 1.5f }, { "darken", 160, 4.5f }, { "a faded group", 200, 4.5f } };
+    for (auto& each : texts)
+        expect(contrast(ink(page, 20, each.y, 20), ground) >= each.least, each.what, contrast(ink(page, 20, each.y, 20), ground), each.least);
+    expect(contrast(page.at(50, 250), ground) >= 3 && page.at(24, 224) == ground, "a sign cut by a mask", contrast(page.at(50, 250), ground), 3);
+    expect(contrast(ink(page, 20, 340, 20), page.at(5, 340)) >= 7, "difference on a dark header");
+    expect(contrast(ink(page, 20, 440, 20), page.at(5, 440)) >= 4.5f, "multiply on a coloured field", contrast(ink(page, 20, 440, 20), page.at(5, 440)), 4.5);
+}
+
+static void shadows()
+{
+    auto painter = [](SkColor color, float blur) {
+        return [=](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 400, 300), 0xFFF0F0F0);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setImageFilter(SkImageFilters::DropShadowOnly(0, 0, blur, blur, color, nullptr));
+            canvas.drawRRect(SkRRect::MakeRectXY(box(100, 100, 200, 100), 6, 6), paint);
+            rounded(canvas, box(100, 100, 200, 100), white);
+        };
+    };
+    Page page(400, 300);
+    page.paint(painter(0x80000000, 6));
+    expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l, "a shadow is a shadow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
+    page.paint(painter(0xFFFFFFFF, 6));
+    expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l + 0.01f, "a white shadow does not glow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
+}
+
+// A page of all kinds, for the pieces and the times.
+struct Item {
+    int kind;
+    SkRect rect;
+    SkColor color;
+    float size;
+};
+
+static std::vector<Item> manyItems(unsigned seed, int width, int height, int count)
+{
+    std::mt19937 random(seed);
+    auto pick = [&](int from, int to) { return from + static_cast<int>(random() % (to - from + 1)); };
+    const SkColor papers[] = { white, 0xFFF5F5F5, 0xFFFAFAFA, 0xFFEEF2F7, 0xFFFFF3CD, 0xFF222831, 0xFFE8F5E9 };
+    const SkColor inks[] = { black, 0xFF333333, 0xFF666666, 0xFF0645AD, 0xFFB00020, 0xFF00695C };
+    const SkColor accents[] = { 0xFF1A73E8, 0xFFFF6A00, 0xFF2E7D32, 0xFFF8D7DA, 0xFFD1ECF1, 0xFFEEEEEE };
+    std::vector<Item> items;
+    items.push_back({ 0, SkRect::MakeWH(width, height), 0xFFFAFAFA, 0 });
+    for (int i = 0; i < count; ++i) {
+        int kind = pick(0, 9);
+        float x = pick(0, width - 40), y = pick(0, height - 40);
+        if (kind == 0)
+            items.push_back({ 0, box(x, y, pick(200, 700), pick(100, 500)), papers[pick(0, 6)], 0 });
+        else if (kind <= 2)
+            items.push_back({ 1, box(x, y, pick(20, 200), pick(16, 60)), accents[pick(0, 5)], 0 });
+        else if (kind == 3)
+            items.push_back({ 0, box(x, y, pick(50, 600), 1), 0xFFDDDDDD, 0 });
+        else
+            items.push_back({ 2, box(x, y, 100, 20), inks[pick(0, 5)], static_cast<float>(pick(11, 30)) });
+    }
+    return items;
+}
+
+static Page::Painter painterOf(const std::vector<Item>& items)
+{
+    return [&items](SkCanvas& canvas, const SkRect& piece) {
+        for (auto& item : items) {
+            SkRect reach = item.rect;
+            reach.outset(0, 0);
+            if (item.kind == 2)
+                reach = box(item.rect.fLeft, item.rect.fTop, 10 * item.size, item.size * 1.3f);
+            if (!SkRect::Intersects(reach, piece))
+                continue;
+            if (item.kind == 0)
+                fill(canvas, piece, item.rect, item.color);
+            else if (item.kind == 1)
+                rounded(canvas, item.rect, item.color);
+            else
+                text(canvas, item.rect.fLeft, item.rect.fTop + item.size, item.size, item.color);
+        }
+    };
+}
+
+static void pieces()
+{
+    // Painted again in pieces, a page looks as it did in one.
+    std::mt19937 random(7);
+    long wrong = 0, looked = 0;
+    int bad = 0;
+    for (unsigned seed = 1; seed <= 6; ++seed) {
+        auto items = manyItems(seed, 1200, 900, 60);
+        auto painter = painterOf(items);
+        Page whole(1200, 900), page(1200, 900);
+        whole.paint(painter);
+        page.paint(painter);
+        for (int i = 0; i < 40; ++i) {
+            float x = random() % 1100, y = random() % 850;
+            auto rect = box(x, y, 20 + random() % 500, 16 + random() % 300);
+            rect.intersect(SkRect::MakeWH(1200, 900));
+            page.paint(painter, rect);
+            bool piece = true;
+            for (int row = rect.fTop; row < rect.fBottom; ++row) {
+                for (int column = rect.fLeft; column < rect.fRight; ++column) {
+                    ++looked;
+                    auto apart = tone(whole.pixels.getColor(column, row)).distance(tone(page.pixels.getColor(column, row)));
+                    if (apart > 0.02f) {
+                        ++wrong;
+                        piece = false;
+                    }
+                }
+            }
+            bad += !piece;
+        }
+    }
+    expect(wrong * 1000 < looked, "a page painted again in pieces looks the same (wrong of 1000 pixels)", 1000. * wrong / looked, 1);
+    printf("     pieces: %d of 240 with a pixel that differs, %.3f %% of the pixels\n", bad, 100. * wrong / looked);
+}
+
+static void layersApart()
+{
+    // A layer without a ground of its own: what lies in the one beneath.
+    auto painter = [](SkCanvas& canvas, const SkRect&) {
+        text(canvas, 20, 40, 16, black);
+        text(canvas, 420, 40, 16, white);
+    };
+    Page page(800, 60);
+    page.where.beneath = [](SkPoint point, MlxDarkPlace& place) {
+        place.author = SkColor4f::FromColor(point.fX < 400 ? white : 0xFF102030);
+        place.shown = SkColor4f::FromColor(point.fX < 400 ? 0xFF1E2028 : 0xFF102030);
+        return true;
+    };
+    page.paint(painter);
+    expect(contrast(ink(page, 20, 40, 16), 0xFF1E2028) >= 10, "text over a layer that turned", contrast(ink(page, 20, 40, 16), 0xFF1E2028), 10);
+    expect(ink(page, 420, 40, 16) == white, "text over a layer that stayed");
+    expect(page.ground.foreign().size() == 2, "the places are remembered", page.ground.foreign().size(), 2);
+}
+
+static void times()
+{
+    printf("  draws  record us  pass us  play us  pass/play\n");
+    for (int count : { 100, 1000, 10000 }) {
+        auto items = manyItems(3, 1280, count * 4 + 800, count);
+        auto painter = painterOf(items);
+        double record = 1e9, pass = 1e9, play = 1e9;
+        MlxDarkOutcome outcome;
+        for (int turn = 0; turn < 15; ++turn) {
+            using clock = std::chrono::steady_clock;
+            auto since = [](clock::time_point from) { return std::chrono::duration<double, std::micro>(clock::now() - from).count(); };
+            int width = 1280, height = count * 4 + 800;
+            MlxDarkGround ground;
+            static MlxDarkPalette palette;
+            MlxDarkRecording where;
+            where.rect = where.layer = SkRect::MakeWH(width, height);
+            where.ground = &ground;
+            where.pictures = &pictures;
+            SkPictureRecorder recorder;
+            auto start = clock::now();
+            auto& canvas = *recorder.beginRecording(width, height);
+            painter(canvas, where.rect);
+            record = std::min(record, since(start));
+            start = clock::now();
+            outcome = mlxDarkenRecording(recorder, where, palette);
+            pass = std::min(pass, since(start));
+            auto picture = recorder.finishRecordingAsPicture();
+            if (turn >= (count > 1000 ? 1 : 3))
+                continue;
+            SkBitmap tile;
+            tile.allocPixels(SkImageInfo::MakeN32Premul(width, 800));
+            start = clock::now();
+            for (int y = 0; y < height; y += 800) {
+                SkCanvas target(tile);
+                target.translate(0, -y);
+                target.drawPicture(picture);
+            }
+            play = std::min(play, since(start));
+        }
+        printf("%7u %10.0f %8.0f %8.0f %8.2f %%\n", outcome.draws, record, pass, play, 100 * pass / play);
+    }
+}
+
+int main(int count, char** arguments)
+{
+    if (count > 1 && !strcmp(arguments[1], "--times")) {
+        times();
+        return 0;
+    }
+    lightPage(1);
+    lightPage(2);
+    darkPage();
+    photos();
+    choices();
+    fades();
+    groups();
+    shadows();
+    pieces();
+    layersApart();
+    printf("%d checks, %d failed\n", checked, failures);
+    return failures ? 1 : 0;
+}
