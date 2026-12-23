@@ -248,6 +248,19 @@
 #   tests/524_gpucheck_runtime.mlx      gpucheck (brixOS's tool): std.gpu's
 #                                       kernels on a card, every word
 #                                       against the processor's
+#   tests/860_gpu_stream_runtime.mlx    what a program's command stream may
+#                                       hold (projects/brix/kernel/gpu_stream.
+#                                       mlx): packets, registers, bits
+#   tests/861_gpu_graphics_ring_calls_runtime.mlx  programs' work on the
+#                                       graphics ring beside compute ring 0,
+#                                       on the card as a table
+#   tests/862_gpu_graphics_hang_runtime.mlx  draws and dispatches that never
+#                                       end: whose work they cost
+#   tests/863_gpu_graphics_offer_runtime.mlx  when the ring is offered, and
+#                                       /system/settings/graphics-ring
+#   tests/864_gpucheck_graphics_runtime.mlx  gpucheck graphics: seven
+#                                       pictures through the driver and the
+#                                       kernel's calls, every pixel held
 #   tests/540_gpucard_work_runtime.mlx  std.gpucard's reading of the card's
 #                                       work now (the record's second part:
 #                                       decodeWork, look, loadPerMille)
