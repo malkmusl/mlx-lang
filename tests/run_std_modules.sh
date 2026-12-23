@@ -152,6 +152,9 @@
 #                                       word in hosts, scopes, no_proxy,
 #                                       max-age and the files of cookies
 #                                       and policies
+#   tests/942_http_parameters_of_any_length_runtime.mlx  a header's
+#                                       parameters longer than the room
+#                                       for them, a policies' file cut off
 #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
 #                                       limit on an inflated message
 #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
@@ -663,6 +666,7 @@ run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS s
 run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
 run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
 run 940_net_numbers_of_any_length_runtime "numbers with more digits than a word holds are refused, not wrapped, and end no program: a host all digits as an address, in a certificate's check and a ClientHello, an IPv6 scope, a no_proxy port and range, max-age with a clock that failed, the files of cookies and of HSTS policies read again"
+run 942_http_parameters_of_any_length_runtime "parameters longer than the room for them, or cut off, are refused and end no program: a challenge's realm and nonce, coded values, a boundary, quoted numbers of HSTS and permessage-deflate, a line of the policies' file, and the client against a Basic realm of 300 bytes"
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
