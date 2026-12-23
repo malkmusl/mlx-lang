@@ -1765,6 +1765,15 @@ locker locks and unlocks it: the lock hotkey, the one hotkey that works
 then, starts `lock-command` again. A second locker while one lives is
 refused (`finished`).
 
+The lock hotkey is the compositor's alone: a window that took the
+hotkeys (keyboard-shortcuts-inhibit: a remote desktop, a machine in a
+window) gets Super and every other hotkey, not this one
+(tests/786_compositor_lock_hotkey_runtime.mlx). Any program can show a
+window over the whole screen that looks like the lock screen; none can
+be the lock screen or keep the real one from coming. Whoever is not
+sure what is asking for the password presses the lock hotkey: what is
+on the screen then is the locker.
+
 The lock hotkey (`key-lock`, Super+L) and the top bar's session menu run
 the program `lock-command` names in the settings file (`umbra` by
 default; a name on `PATH` or a path). The session menu's Log Out asks the
