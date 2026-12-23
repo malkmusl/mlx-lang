@@ -387,28 +387,96 @@ numbers of `packets.mlx` and the address spaces are held against Mesa's
 and Linux's files by `tools/check_vulkan_driver.py MESA LINUX` (its
 head names the files).
 
-## The driver, stage (c): the first triangle into a buffer
+## The driver, stage (c): graphics, and what ANGLE asks of it
 
 | File | What it is |
 | --- | --- |
-| `shader_ir.mlx`, `shader_code.mlx` | The compiler's vertex and fragment stages beside compute: floats, vectors and matrices (split into scalars), the float instructions ACO selects, the typed vertex fetch (`tbuffer_load_format_x`, RADV's per-binding descriptor), the interpolation (`v_interp_p1/p2/mov`, m0 the primitive's mask), the exports (pos0, the parameters, mrt n) |
-| `wave.mlx` | The interpreter's float instructions (each one's specials and denormals refused), the typed fetch, the interpolation and the exports, a graphics wave started with its primitive |
-| `graphics_packets.mlx` | The graphics ring's packets and registers (Mesa's sid.h and gfx8.json, Linux's vid.h and gfx_8_0_*.h) |
-| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (the vertices, triangles, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear 8888 targets, blending); the colour block's cache, past L2 |
-| `image.mlx` | Linear colour images (R8G8B8A8 and B8G8R8A8 UNORM) laid out as addrlib lays out a linear aligned surface (the row a multiple of 16 pixels, grown until the image is a multiple of 64), views, render passes (one subpass, the implicit dependencies of Mesa's runtime added) and framebuffers, the 1.1 binding and needs forms |
-| `graphics.mlx` | Graphics pipelines: a VS and a FS compiled, the pipeline's register words as radv_pipeline_emit_pm4 orders them |
-| `render.mlx`, `clear.mlx` | Dynamic rendering (VK_KHR_dynamic_rendering, with its dependencies VK_KHR_depth_stencil_resolve and VK_KHR_create_renderpass2), render passes on it, vertex and index buffers, viewport and scissor, vkCmdDraw and vkCmdDrawIndexed, the clear as a drawn rectangle, the copy of an image into a buffer, vkCmdDispatchBase and vkCmdSetDeviceMask |
-| `commands.mlx`, `queue.mlx` | The graphics queue's flush (radv_cs_emit_cache_flush's !is_mec form), its preamble (radv_emit_graphics for GFX8 with a clear state) |
+| `shader_ir.mlx`, `shader_code.mlx`, `shader_math.mlx` | The compiler's vertex and fragment stages beside compute (the contract above) |
+| `wave.mlx`, `card_texture.mlx` | The interpreter's float instructions, the typed fetch, the interpolation, the exports, and the card's texture unit |
+| `graphics_packets.mlx` | The graphics ring's packets, registers and descriptor words (Mesa's sid.h and gfx8.json, Linux's vid.h and gfx_8_0_*.h) |
+| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (vertices, triangle lists, strips and fans, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear targets of one, two and four bytes, blending, depth and stencil in micro tiles, depth bias, kill and exported depth); the colour block's cache, past L2 |
+| `formats.mlx`, `tiling.mlx` | The images' formats and where a pixel is |
+| `image.mlx` | Images, views (with the usage structure ANGLE chains), samplers, render passes of one subpass and framebuffers |
+| `graphics.mlx`, `compile.mlx` | Graphics pipelines: a VS and a FS compiled, one shader at a time, the pipeline's register words as radv_pipeline_emit_pm4 orders them, vertex formats, blending, depth and stencil, the dynamic states |
+| `render.mlx`, `clear.mlx` | Render passes and dynamic rendering, vertex and index buffers, viewport, scissor and the other dynamic states, draws, clears in a pass as drawn rectangles, copies and clears of whole images by the ring's DMA |
+| `commands.mlx`, `queue.mlx` | Command buffers of both levels, descriptor sets bound with dynamic offsets, the graphics queue's flush (radv_cs_emit_cache_flush's !is_mec form), its preamble (radv_emit_graphics for GFX8 with a clear state), submits |
+| `refuse.mlx` | What is not built says so in the log, once with its reason |
+
+**Images.** `VK_IMAGE_TILING_OPTIMAL` is reported and every colour image is
+laid out linearly inside, which Vulkan allows and which leaves the card's
+tiling out: the row a multiple of 256 bytes, as Mesa lays its own linear
+images out. R8G8B8A8, B8G8R8A8, R8 and R8G8 UNORM, one level, one layer, one
+sample; sampled, drawn to, copied. A format without an alpha says to the
+colour block that its alpha is 1.
+
+**Depth and stencil.** The depth block of GFX8 takes no linear surface. It
+needs a tiled one, but no more than the simplest: one-dimensional thin micro
+tiles, 8 by 8 pixels in the order x0 y0 x1 y1 x2 y2, no bank or pipe
+swizzled. HTILE is off. The depth plane (32-bit float) comes first, the
+stencil plane (8 bits) behind it with the same pitch. So D32_SFLOAT,
+S8_UINT and D32_SFLOAT_S8_UINT are built in full: every comparison, every
+stencil operation, both faces, the masks and references by command, the
+bias, clears in a pass and outside of one. What is refused, loudly: a copy
+of such an image, the depth bounds test, depth clamp.
+
+**Triangle fans** without indices (ANGLE's clears and rectangles) are drawn
+as lists of their triangles by indices the driver writes beside the stream;
+indexed ones by the card itself (DI_PT_TRIFAN with WD_SWITCH_ON_EOP, as radv
+draws them on GFX8).
+
+**Descriptor sets.** Up to four, each a block of the pool's memory; a set
+with dynamic buffers is copied into a block of the command buffer's own with
+the offsets of the draw added.
+
+**Threads.** What several threads may do at once by Vulkan's rules holds:
+the device's memory and address space (`device.mlx`), the compiler
+(`compile.mlx`, one shader at a time) and the pipelines of the clears
+(`render.mlx`) each have a lock word. A pipeline cache keeps nothing: the
+compiler is quick.
+
+**What is reported is what is built.** ANGLE believes the features, limits
+and formats it is told; `tests/870` asks for every vertex format of Vulkan
+1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
+54 things that are not built and holds the refusals. ANGLE gives a context
+of OpenGL ES 2.0 on this driver (WebGL 1, and all that WebKit's compositor
+asks); ES 3.0 wants more than one mip level, array and 3D images, more
+formats and occlusion queries.
 
 The graphics queue family (graphics, compute and transfer: family 1),
 the extensions and every format feature are offered only when the card's
-record lists a graphics ring; brixOS's kernel lists none yet, so nothing
-changes there. Tests 515 (the host card's graphics ring, word for word)
+record lists a graphics ring; brixOS's kernel lists one at a boot where
+its own first work on that ring passed and /system/settings/graphics-ring
+does not say `off`. Tests 515 (the host card's graphics ring, word for word)
 and 516 (the driver through the loader, pixel for pixel against
 `tests/support/reference_raster.mlx`, and against a second reference
 written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
-mode) are the proof.
+mode) are the first triangle's proof.
+
+Tests 865 to 871 are the proof of the rest: small Vulkan programs that draw
+and hold every pixel against an answer worked out on the processor (images
+and blending, depth and stencil, draws, descriptor sets and textures,
+threads, vertex formats, refusals). The same programs run on Mesa's
+lavapipe with the same answers:
+
+    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
+
+`tools/check_voyager_driver.sh` runs WebKit's own pages through the real
+ANGLE on this driver over the host card and holds the pictures against
+lavapipe's.
+
+**Held against radv.** The host card's model was written by the same hands
+as the driver, so a register both have wrong would pass. Mesa's radv
+(25.2.8, on a machine without a card, its null winsys taught to answer) was
+therefore given the programs of 865 to 868 for a Polaris 10, and the words
+it records were held against ours, draw by draw: every context, shader and
+user config register, the flushes between draws, the image and sampler
+descriptors. They agree but for differences without an effect (more late
+allocation waves, a color export of 32 bits a channel where radv packs 16,
+components a shader does not read). Three things were found that way and
+taken over: PA_SC_MODE_CNTL_1, DB_EQAA and DB_COUNT_CONTROL in the
+preamble, the alpha of formats without one, the row of 256 bytes. No code
+of Mesa's is in the driver, and nothing of this is needed to build it.
 
 ## The driver in the Vulkan library (library/)
 
@@ -571,6 +639,12 @@ trusted:
   here first.
 - Whether s_endpgm waits for outstanding stores by itself: not said; the
   compiler always waits explicitly.
+- Stage (c), which `gpucheck graphics` asks: a target of every colour
+  format drawn to and read back by the ring's DMA after the colour block's
+  flush; the depth block on its micro tiles without HTILE; a texture read
+  back after it was drawn to; the pixels on an edge two triangles share
+  (PA_SC_EDGERULE's bits are not in the sources: the model has the
+  top-left rule); a linear filter's fraction (8 bits in the model).
 
 ## Next
 
@@ -587,9 +661,10 @@ the interpreter of stage (b), built ahead of it.
   memory imported, stage (d)'s; 256 is the manifest's path, which a
   driver linked in does not take; 276 builds a module and runs no
   driver.
-- (c) The first triangle into a buffer: vertex and fragment shaders
-  (floats, vectors, exports, interpolation), a model of the fixed stages
-  for the host card.
+- (c) Graphics: built (above) as far as ANGLE and WebKit's compositor
+  ask, proven on the host card. What remains: the card's own answers, then
+  mip levels, array and 3D images, more formats, blits, points and lines,
+  primitive restart, queries (ES 3.0).
 - (d) What std.gpu's clients use beyond compute: sharing, the display in
   place, timestamps, floats in compute, swapchains.
 - (e) Vulkan 1.0 as required: textures, tiling, every mandatory format,
