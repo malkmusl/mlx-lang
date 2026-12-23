@@ -1,0 +1,280 @@
+diff --git a/projects/brix/vulkan/device.mlx b/projects/brix/vulkan/device.mlx
+index 1be9e4a04..b88df6a7e 100644
+--- a/projects/brix/vulkan/device.mlx
++++ b/projects/brix/vulkan/device.mlx
+@@ -11,7 +11,21 @@
+ // COMPUTE_PGM_HI is 0 for every shader (the study's 4.2: address32_hi is
+ // the driver's own allocator's constant); everything else above it, so
+ // that every 64-bit pointer's high word is used from the first frame.
++//
++// THE KERNEL COUNTS what a process holds (kernel/gpu_work.mlx: 256
++// mappings, 512 pieces of memory), and a browser has more pipelines,
++// pools and command buffers than that. So the driver's own small blocks
++// are pieces of larger ones, its arenas (ARENA_BYTES each, one kind of
++// rights and place each), taken and given back by ownBlock and dropBlock
++// as whole blocks are.
++//
++// ONE LOCK a device has (`locked`): over its card addresses, its arenas,
++// the blocks it holds and what each heap gave. It is held over the
++// kernel's calls that make and map memory, never over a wait or a
++// submit. The other locks of the driver (compile.mlx's, render.mlx's)
++// are taken before it, never after.
+ const std = @import("std")
++const sync = @import("std.sync.word")
+ const vk = @import("std.vulkan")
+ const icd = @import("std.vulkan.icd")
+ const gpucard = @import("std.gpucard")
+@@ -182,13 +196,30 @@ pub const QueueObject = struct {
+     index: u32
+ }
+ 
+-// A piece of the card's memory: its handle, its bytes (whole pages), its
+-// card address, the processor's address of it (0: not mapped).
++// A piece of the card's memory: its handle, its bytes (whole pages, or an
++// arena's piece), its card address, the processor's address of it (0: not
++// mapped), and the arena it is a piece of (0: a block of its own).
+ pub const Block = struct {
+     memory: u32
+     size: usize
+     address: u64
+     bytes: usize
++    arena: usize
++}
++
++// An arena: a block of the driver's own the small ones are taken from,
++// its rights and whether it is code's, its free ranges.
++pub const ARENA_BYTES: usize = 0x80000
++pub const MOST_ARENAS: usize = 128
++// A piece's boundary and granule: a shader's (RADV_SHADER_ALLOC_ALIGNMENT)
++// is the largest any of them needs.
++pub const PIECE: usize = 256
++
++const Arena = struct {
++    block: Block
++    rights: usize
++    code: bool
++    free: Space
+ }
+ 
+ pub const PAGE: usize = 4096
+@@ -266,6 +297,31 @@ pub const DeviceObject = struct {
+     // ends, and nothing reaches it once the device is gone).
+     held: [MOST_HELD]Held
+     heldCount: usize
++    // The lock over the space, the arenas, `held` and `heapUsed` (above),
++    // and the arenas there are (an Arena's address; 0: none).
++    locked: u32
++    arenas: [MOST_ARENAS]usize
++}
++
++fn lockOf(device: *DeviceObject) -> @shared(*u32) { return unsafe { @ptrFromInt(@shared(*u32), @intFromPtr(&device.*.locked)) } }
++
++fn lock(device: *DeviceObject) -> void { sync.lockWord(lockOf(device)) }
++
++fn unlock(device: *DeviceObject) -> void { sync.unlockWord(lockOf(device)) }
++
++// `bytes` of heap `heap` counted as given: false when it has no more.
++pub fn takeHeap(device: *DeviceObject, heap: u32, bytes: u64) -> bool {
++    lock(device)
++    const fits = bytes <= device.*.memory.memoryHeaps[heap].size - device.*.heapUsed[heap]
++    if fits { device.*.heapUsed[heap] += bytes }
++    unlock(device)
++    return fits
++}
++
++pub fn giveHeap(device: *DeviceObject, heap: u32, bytes: u64) -> void {
++    lock(device)
++    device.*.heapUsed[heap] -= bytes
++    unlock(device)
+ }
+ 
+ pub fn deviceOf(handle: vk.Device) -> *DeviceObject { return unsafe { @ptrFromInt(*DeviceObject, handle) } }
+@@ -360,11 +416,19 @@ pub fn spaceGive(space: *Space, at: u64, size: u64) -> void {
+ // `code`), and for the processor when `processor`: true with `block`
+ // filled, or false (nothing left made).
+ pub fn makeBlock(device: *DeviceObject, size: usize, flags: usize, rights: usize, code: bool, processor: bool, block: *Block) -> bool {
++    lock(device)
++    const made = makeWhole(device, size, flags, rights, code, processor, block)
++    unlock(device)
++    return made
++}
++
++fn makeWhole(device: *DeviceObject, size: usize, flags: usize, rights: usize, code: bool, processor: bool, block: *Block) -> bool {
+     const pages = (size + PAGE - 1) / PAGE * PAGE
+     block.*.memory = 0
+     block.*.size = pages
+     block.*.address = 0
+     block.*.bytes = 0
++    block.*.arena = 0
+     const made = cardMemory(device.*.context, pages, flags)
+     if made <= 0 { return false }
+     block.*.memory = @intCast(u32, made)
+@@ -382,7 +446,7 @@ pub fn makeBlock(device: *DeviceObject, size: usize, flags: usize, rights: usize
+     if processor {
+         const mapped = cardMapMemory(block.*.memory, pages)
+         if mapped <= 0 {
+-            dropBlock(device, block)
++            dropWhole(device, block)
+             return false
+         }
+         block.*.bytes = @bitCast(usize, mapped)
+@@ -404,10 +468,18 @@ pub fn makeBlock(device: *DeviceObject, size: usize, flags: usize, rights: usize
+ // stays 0): the memory is the program's, mapped by it, and dropping the
+ // block unmaps nothing of it.
+ pub fn hostBlock(device: *DeviceObject, address: usize, size: usize, rights: usize, block: *Block) -> bool {
++    lock(device)
++    const made = hostWhole(device, address, size, rights, block)
++    unlock(device)
++    return made
++}
++
++fn hostWhole(device: *DeviceObject, address: usize, size: usize, rights: usize, block: *Block) -> bool {
+     block.*.memory = 0
+     block.*.size = size
+     block.*.address = 0
+     block.*.bytes = 0
++    block.*.arena = 0
+     if size == 0 || address % PAGE != 0 || size % PAGE != 0 { return false }
+     const made = cardMemoryOf(device.*.context, address, size)
+     if made <= 0 { return false }
+@@ -445,8 +517,10 @@ pub fn mapBlock(device: *DeviceObject, block: *Block) -> bool {
+     const mapped = cardMapMemory(block.*.memory, block.*.size)
+     if mapped <= 0 { return false }
+     block.*.bytes = @bitCast(usize, mapped)
++    lock(device)
+     const at = heldAt(device, block.*.memory)
+     if at < device.*.heldCount { device.*.held[at].bytes = block.*.bytes }
++    unlock(device)
+     return true
+ }
+ 
+@@ -455,6 +529,12 @@ pub fn mapBlock(device: *DeviceObject, block: *Block) -> bool {
+ // card's mappings go with the context, and with them the memory).
+ pub fn dropLeft(device: *DeviceObject) -> void {
+     var k: usize = 0
++    while k < MOST_ARENAS {
++        if device.*.arenas[k] != 0 { release(null, device.*.arenas[k], @sizeOf(Arena)) }
++        device.*.arenas[k] = 0
++        k += 1
++    }
++    k = 0
+     while k < device.*.heldCount {
+         const left = device.*.held[k]
+         if left.bytes != 0 { _ = cardUnmapMemory(left.bytes, left.size) }
+@@ -466,6 +546,12 @@ pub fn dropLeft(device: *DeviceObject) -> void {
+ 
+ pub fn dropBlock(device: *DeviceObject, block: *Block) -> void {
+     if block.*.memory == 0 { return }
++    lock(device)
++    if block.*.arena != 0 { givePiece(block) } else { dropWhole(device, block) }
++    unlock(device)
++}
++
++fn dropWhole(device: *DeviceObject, block: *Block) -> void {
+     const at = heldAt(device, block.*.memory)
+     if at < device.*.heldCount {
+         device.*.heldCount -= 1
+@@ -483,10 +569,61 @@ pub fn dropBlock(device: *DeviceObject, block: *Block) -> void {
+     block.*.address = 0
+ }
+ 
++fn arenaOf(address: usize) -> *Arena { return unsafe { @ptrFromInt(*Arena, address) } }
++
++// A piece of `size` bytes of an arena of these rights: false when there is
++// none and none can be made.
++fn takePiece(device: *DeviceObject, size: usize, rights: usize, code: bool, block: *Block) -> bool {
++    var k: usize = 0
++    while k < MOST_ARENAS {
++        if device.*.arenas[k] == 0 {
++            const address = allocate(null, @sizeOf(Arena), vk.SystemAllocationScope.device)
++            if address == 0 { return false }
++            const made = arenaOf(address)
++            made.*.rights = rights
++            made.*.code = code
++            if !makeWhole(device, ARENA_BYTES, device.*.ownFlags, rights, code, true, &made.*.block) {
++                release(null, address, @sizeOf(Arena))
++                return false
++            }
++            spaceInit(&made.*.free, made.*.block.address, made.*.block.address + @intCast(u64, ARENA_BYTES))
++            device.*.arenas[k] = address
++        }
++        const arena = arenaOf(device.*.arenas[k])
++        if arena.*.rights == rights && arena.*.code == code {
++            const at = spaceTake(&arena.*.free, @intCast(u64, size), @intCast(u64, PIECE))
++            if at != 0 {
++                block.*.memory = arena.*.block.memory
++                block.*.size = size
++                block.*.address = at
++                block.*.bytes = arena.*.block.bytes + @intCast(usize, at - arena.*.block.address)
++                block.*.arena = device.*.arenas[k]
++                return true
++            }
++        }
++        k += 1
++    }
++    return false
++}
++
++fn givePiece(block: *Block) -> void {
++    spaceGive(&arenaOf(block.*.arena).*.free, block.*.address, @intCast(u64, block.*.size))
++    block.*.memory = 0
++    block.*.bytes = 0
++    block.*.address = 0
++    block.*.arena = 0
++}
++
+ // The flags of the driver's own blocks (streams, descriptor sets, push
+ // constants, code): the processor writes them, the card reads them; in
+ // the system's memory when the card reaches it, else in the part of the
+-// card's memory the processor reaches.
++// card's memory the processor reaches. (An arena's piece holds what the
++// last one left there; a block of its own is zeroed.)
+ pub fn ownBlock(device: *DeviceObject, size: usize, rights: usize, code: bool, block: *Block) -> bool {
+-    return makeBlock(device, size, device.*.ownFlags, rights, code, true, block)
++    if size > ARENA_BYTES / 2 { return makeBlock(device, size, device.*.ownFlags, rights, code, true, block) }
++    const whole = (size + PIECE - 1) / PIECE * PIECE
++    lock(device)
++    const made = takePiece(device, whole, rights, code, block)
++    unlock(device)
++    return made
+ }
+diff --git a/projects/brix/vulkan/memory.mlx b/projects/brix/vulkan/memory.mlx
+index 2af7a7fdf..2befdb132 100644
+--- a/projects/brix/vulkan/memory.mlx
++++ b/projects/brix/vulkan/memory.mlx
+@@ -193,12 +193,16 @@ pub fn allocateMemory(handle: vk.Device, info: *const vk.MemoryAllocateInfo, cal
+     const heap = owner.*.memory.memoryTypes[info.*.memoryTypeIndex].heapIndex
+     const size = info.*.allocationSize
+     const pages = (size + @intCast(u64, device.PAGE) - 1) / @intCast(u64, device.PAGE) * @intCast(u64, device.PAGE)
+-    if pages > owner.*.memory.memoryHeaps[heap].size - owner.*.heapUsed[heap] { return vk.Result.errorOutOfDeviceMemory }
++    if !device.takeHeap(owner, heap, pages) { return vk.Result.errorOutOfDeviceMemory }
+     const address = device.allocate(callbacks, @sizeOf(MemoryObject), vk.SystemAllocationScope.object)
+-    if address == 0 { return vk.Result.errorOutOfHostMemory }
++    if address == 0 {
++        device.giveHeap(owner, heap, pages)
++        return vk.Result.errorOutOfHostMemory
++    }
+     const made = memoryOf(address)
+     const rights = gpucard.Access.READ | gpucard.Access.WRITE
+     if !device.makeBlock(owner, @intCast(usize, size), flagsOf(owner, info.*.memoryTypeIndex), rights, false, false, &made.*.block) {
++        device.giveHeap(owner, heap, pages)
+         device.release(callbacks, address, @sizeOf(MemoryObject))
+         return vk.Result.errorOutOfDeviceMemory
+     }
+@@ -208,7 +212,6 @@ pub fn allocateMemory(handle: vk.Device, info: *const vk.MemoryAllocateInfo, cal
+     made.*.mapped = false
+     made.*.imported = false
+     made.*.host = 0
+-    owner.*.heapUsed[heap] += pages
+     into.* = address
+     return vk.Result.success
+ }
+@@ -217,7 +220,7 @@ pub fn freeMemory(handle: vk.Device, memory: vk.DeviceMemory, callbacks: ?*const
+     if memory == 0 { return }
+     const owner = device.deviceOf(handle)
+     const made = memoryOf(memory)
+-    if !made.*.imported { owner.*.heapUsed[made.*.heapIndex] -= @intCast(u64, made.*.block.size) }
++    if !made.*.imported { device.giveHeap(owner, made.*.heapIndex, @intCast(u64, made.*.block.size)) }
+     device.dropBlock(owner, &made.*.block)
+     device.release(callbacks, memory, @sizeOf(MemoryObject))
+ }

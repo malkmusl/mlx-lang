@@ -1,0 +1,1475 @@
+From 9ad93927a6f0ae0a87dc8bcc57535e4220d1d8c1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:10:59 +0000
+Subject: [PATCH] Voyager's card canvas: the kernels a frame is composed with
+
+Two draws and a blur in fixed point, for a page's frame composed by
+std.gpu's compute kernels, the path the desktop's programs draw their
+windows with: the sprite (pixels copied, over the target, faded, one
+colour) with Skia's own row arithmetic, the quad (any affine map, nearest
+or bilinear, opacity, edges, a mask, a colour matrix) with the port's
+raster pipeline's, and the blur. reference.mlx is the same arithmetic on
+the processor.
+
+Test 890 compiles them with our Vulkan driver's shader compiler, runs the
+card's words in the interpreter and holds every word against the
+reference; what is known without one (whole pixels, full and empty masks,
+the three boxes run one after the other) is held by itself.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/port/mlx/card/kernels.mlx   | 433 +++++++++++++++
+ projects/webkit/port/mlx/card/layout.mlx    | 137 +++++
+ projects/webkit/port/mlx/card/reference.mlx | 258 +++++++++
+ tests/890_card_canvas_kernels_runtime.mlx   | 576 ++++++++++++++++++++
+ tests/run_std_modules.sh                    |   1 +
+ 5 files changed, 1405 insertions(+)
+ create mode 100644 projects/webkit/port/mlx/card/kernels.mlx
+ create mode 100644 projects/webkit/port/mlx/card/layout.mlx
+ create mode 100644 projects/webkit/port/mlx/card/reference.mlx
+ create mode 100644 tests/890_card_canvas_kernels_runtime.mlx
+
+diff --git a/projects/webkit/port/mlx/card/kernels.mlx b/projects/webkit/port/mlx/card/kernels.mlx
+new file mode 100644
+index 000000000..829897dbb
+--- /dev/null
++++ b/projects/webkit/port/mlx/card/kernels.mlx
+@@ -0,0 +1,433 @@
++// The card canvas's compute kernels as SPIR-V (layout.mlx says what they
++// read), built with std.spirv.builder. Integers alone: the driver of our
++// card compiles no floats in a compute shader, and the processor's
++// reference (reference.mlx) computes the same words.
++const std = @import("std")
++const spv = @import("std.spirv.core")
++const builder = @import("std.spirv.builder")
++const compute = @import("std.spirv.compute")
++const layout = @import("./layout.mlx")
++
++const ONE: u32 = 32768
++
++// A kernel being written: the builder and the ids of its declarations.
++// Every value is of the type uint: the operations that read a word signed
++// (sLessThan, shiftRightArithmetic) say so themselves.
++const Writer = struct {
++    b: builder.Builder
++    k: compute.Kernel
++    // (A pointer to a uint of the function's own.)
++    local: u32
++}
++
++fn two(w: *Writer, opcode: spv.Op, left: u32, right: u32) -> u32 { return builder.binary(&w.*.b, opcode, w.*.k.uint, left, right) }
++fn holds(w: *Writer, opcode: spv.Op, left: u32, right: u32) -> u32 { return builder.binary(&w.*.b, opcode, w.*.k.boolean, left, right) }
++fn number(w: *Writer, value: u32) -> u32 { return compute.constant(&w.*.b, &w.*.k, value) }
++fn add(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iAdd, left, right) }
++fn subtract(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iSub, left, right) }
++fn times(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iMul, left, right) }
++fn both(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.bitwiseAnd, left, right) }
++fn either(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.bitwiseOr, left, right) }
++fn right(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftRightLogical, value, number(w, places)) }
++fn left(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftLeftLogical, value, number(w, places)) }
++fn signedRight(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftRightArithmetic, value, number(w, places)) }
++fn choose(w: *Writer, condition: u32, yes: u32, no: u32) -> u32 { return compute.select(&w.*.b, w.*.k.uint, condition, yes, no) }
++fn push(w: *Writer, index: u32) -> u32 { return compute.pushWord(&w.*.b, &w.*.k, index) }
++fn word(w: *Writer, binding: usize, index: u32) -> u32 { return compute.load(&w.*.b, &w.*.k, w.*.k.buffers[binding], index) }
++fn set(w: *Writer, variable: u32, value: u32) -> void { builder.store(&w.*.b, variable, value) }
++fn get(w: *Writer, variable: u32) -> u32 { return builder.load(&w.*.b, w.*.k.uint, variable) }
++fn has(w: *Writer, flags: u32, flag: u32) -> u32 { return compute.flagSet(&w.*.b, &w.*.k, flags, flag) }
++fn no(w: *Writer, condition: u32) -> u32 { return builder.unary(&w.*.b, spv.Op.logicalNot, w.*.k.boolean, condition) }
++fn openIf(w: *Writer, condition: u32) -> u32 { return compute.openIf(&w.*.b, condition) }
++fn closeIf(w: *Writer, merge: u32) -> void { compute.closeIf(&w.*.b, merge) }
++fn least(w: *Writer, a: u32, b: u32) -> u32 { return choose(w, holds(w, spv.Op.sLessThan, a, b), a, b) }
++fn most(w: *Writer, a: u32, b: u32) -> u32 { return choose(w, holds(w, spv.Op.sGreaterThan, a, b), a, b) }
++
++fn start(w: *Writer, allocator: std.allocator.Allocator, push_words: u32, buffers: u32) -> u32 {
++    builder.init(&w.*.b, allocator, spv.version(1, 3))
++    compute.declare(&w.*.b, &w.*.k, push_words, buffers, false)
++    w.*.local = builder.typePointer(&w.*.b, spv.StorageClass.function, w.*.k.uint)
++    const main = builder.function(&w.*.b, w.*.k.voidType, spv.FUNCTION_CONTROL_NONE, w.*.k.functionType)
++    _ = builder.label(&w.*.b)
++    return main
++}
++
++fn finish(w: *Writer, allocator: std.allocator.Allocator, main: u32, result: *[*]u32) -> usize {
++    builder.returnVoid(&w.*.b)
++    builder.functionEnd(&w.*.b)
++    compute.finish(&w.*.b, &w.*.k, main, layout.GROUP, layout.GROUP)
++    const count = builder.wordCount(&w.*.b)
++    const memory = allocator.alloc(count * 4, 4)
++    if memory == null {
++        builder.deinit(&w.*.b)
++        return 0
++    }
++    unsafe { result.* = @ptrCast([*]u32, memory.?) }
++    builder.writeWords(&w.*.b, result.*)
++    builder.deinit(&w.*.b)
++    return count
++}
++
++// The words of a kernel's four 8-bit channels, two at a time: red and
++// blue, alpha and green.
++fn redBlue(w: *Writer, pixel: u32) -> u32 { return both(w, pixel, number(w, 0x00FF00FF)) }
++fn alphaGreen(w: *Writer, pixel: u32) -> u32 { return both(w, right(w, pixel, 8), number(w, 0x00FF00FF)) }
++
++// (SOURCE * SCALE + TARGET * REST) / 256 a channel (SkBlendARGB32,
++// SkPMLerp, the port's row blends).
++fn blendWords(w: *Writer, source: u32, scale: u32, target: u32, rest: u32) -> u32 {
++    const rb = both(w, right(w, add(w, times(w, redBlue(w, source), scale), times(w, redBlue(w, target), rest)), 8), number(w, 0x00FF00FF))
++    const ag = both(w, add(w, times(w, alphaGreen(w, source), scale), times(w, alphaGreen(w, target), rest)), number(w, 0xFF00FF00))
++    return either(w, rb, ag)
++}
++
++// 256 less ALPHA times SCALE (SkAlphaMulInv256).
++fn restOf(w: *Writer, alpha: u32, scale: u32) -> u32 {
++    const product = subtract(w, number(w, 0xFFFF), times(w, alpha, scale))
++    return right(w, add(w, product, right(w, product, 8)), 8)
++}
++
++// ---------------------------------------------------------------------------
++// The sprite (binding 0: the image, binding 1: the target)
++
++pub fn buildSprite(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
++    var writer: Writer = undefined
++    const w: *Writer = &writer
++    const main = start(w, allocator, layout.SPRITE_WORDS, 2)
++    const pixel = builder.localVariable(&w.*.b, w.*.local)
++    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
++    const x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
++    const y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
++    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, x, push(w, layout.SPRITE_WIDTH)), holds(w, spv.Op.uLessThan, y, push(w, layout.SPRITE_HEIGHT)))
++    const body = openIf(w, inside)
++    const flags = push(w, layout.SPRITE_FLAGS)
++    set(w, pixel, push(w, layout.SPRITE_COLOR))
++    const image = openIf(w, no(w, has(w, flags, layout.SPRITE_SOLID)))
++    const texel = word(w, 0, add(w, push(w, layout.SPRITE_SOURCE), add(w, times(w, y, push(w, layout.SPRITE_SOURCE_STRIDE)), x)))
++    set(w, pixel, choose(w, has(w, flags, layout.SPRITE_OPAQUE), either(w, texel, number(w, 0xFF000000)), texel))
++    closeIf(w, image)
++    const target = compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], add(w, push(w, layout.SPRITE_TARGET), add(w, times(w, y, push(w, layout.SPRITE_TARGET_STRIDE)), x)))
++    const blended = openIf(w, no(w, has(w, flags, layout.SPRITE_COPIES)))
++    const source = get(w, pixel)
++    const scale = push(w, layout.SPRITE_SCALE)
++    const below = builder.load(&w.*.b, w.*.k.uint, target)
++    set(w, pixel, blendWords(w, source, scale, below, restOf(w, right(w, source, 24), scale)))
++    closeIf(w, blended)
++    builder.store(&w.*.b, target, get(w, pixel))
++    closeIf(w, body)
++    return finish(w, allocator, main, result)
++}
++
++// ---------------------------------------------------------------------------
++// The quad (binding 0: the image, binding 1: the target, binding 2: the
++// records and the masks)
++
++// A place that grows by ACROSS a pixel to the right and by DOWN a pixel
++// down, LOW holding 12 bits more of both.
++fn placeAt(w: *Writer, record: u32, word_at: u32, x: u32, y: u32) -> u32 {
++    const low = word(w, 2, add(w, record, number(w, word_at + 3)))
++    const fine = add(w, times(w, x, both(w, low, number(w, 0xFFFF))), times(w, y, right(w, low, 16)))
++    const coarse = add(w, times(w, x, word(w, 2, add(w, record, number(w, word_at + 1)))), times(w, y, word(w, 2, add(w, record, number(w, word_at + 2)))))
++    return add(w, word(w, 2, add(w, record, number(w, word_at))), add(w, coarse, signedRight(w, fine, 12)))
++}
++
++// How much of a pixel lies between 0 and FAR, 0 to 256, its centre PLACE.
++fn coveredOf(w: *Writer, place: u32, far: u32) -> u32 {
++    const half = number(w, 32768)
++    const length = subtract(w, least(w, add(w, place, half), far), most(w, subtract(w, place, half), w.*.k.zero))
++    return right(w, least(w, most(w, length, w.*.k.zero), number(w, 65536)), 8)
++}
++
++fn between(w: *Writer, place: u32, far: u32) -> u32 {
++    return holds(w, spv.Op.logicalAnd, holds(w, spv.Op.sGreaterThanEqual, place, w.*.k.zero), holds(w, spv.Op.sLessThan, place, far))
++}
++
++// A byte in 2^15ths of 1.0 (the port's fromBytes).
++fn fromByte(w: *Writer, byte: u32) -> u32 { return right(w, add(w, times(w, byte, number(w, 0x8081)), number(w, 0x40)), 8) }
++
++fn rounded(w: *Writer, products: u32) -> u32 { return right(w, add(w, products, number(w, ONE / 2)), 15) }
++
++// Channel SHIFT of two pixels one above the other (the port's mixedColumn).
++fn columnOf(w: *Writer, above: u32, below: u32, shift: u32, weight: u32, rest: u32) -> u32 {
++    const mixed = add(w, times(w, compute.channel(&w.*.b, &w.*.k, above, shift), rest), times(w, compute.channel(&w.*.b, &w.*.k, below, shift), weight))
++    return both(w, right(w, add(w, mixed, number(w, 64)), 7), number(w, 0xFFFF))
++}
++
++pub fn buildQuad(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
++    var writer: Writer = undefined
++    const w: *Writer = &writer
++    const main = start(w, allocator, layout.PUSH_WORDS, 3)
++    const covered = builder.localVariable(&w.*.b, w.*.local)
++    const texel = builder.localVariable(&w.*.b, w.*.local)
++    const made = builder.localVariable(&w.*.b, w.*.local)
++    // (Alpha, red, green, blue.)
++    var channels: [4]u32 = undefined
++    var index: usize = 0
++    while index < 4 {
++        channels[index] = builder.localVariable(&w.*.b, w.*.local)
++        index += 1
++    }
++    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
++    const id_x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
++    const id_y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
++    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, id_x, push(w, layout.PUSH_WIDTH)), holds(w, spv.Op.uLessThan, id_y, push(w, layout.PUSH_HEIGHT)))
++    const body = openIf(w, inside)
++    const record = push(w, layout.PUSH_RECORD)
++    const x = add(w, push(w, layout.PUSH_X), id_x)
++    const y = add(w, push(w, layout.PUSH_Y), id_y)
++    const flags = word(w, 2, add(w, record, number(w, layout.Q_FLAGS)))
++    const zero = w.*.k.zero
++    const full = number(w, 255)
++
++    // The coverage: the quad's edges, the clip's mask.
++    set(w, covered, full)
++    const edged = openIf(w, has(w, flags, layout.QUAD_EDGES | layout.QUAD_HARD))
++    const e = placeAt(w, record, layout.Q_E, x, y)
++    const f = placeAt(w, record, layout.Q_F, x, y)
++    const wide = word(w, 2, add(w, record, number(w, layout.Q_WIDE)))
++    const high = word(w, 2, add(w, record, number(w, layout.Q_HIGH)))
++    const part = right(w, add(w, times(w, times(w, coveredOf(w, e, wide), coveredOf(w, f, high)), full), number(w, 32768)), 16)
++    const whole = choose(w, holds(w, spv.Op.logicalAnd, between(w, e, wide), between(w, f, high)), full, zero)
++    set(w, covered, choose(w, has(w, flags, layout.QUAD_HARD), whole, part))
++    closeIf(w, edged)
++    const masked = openIf(w, has(w, flags, layout.QUAD_MASKED))
++    const mask_at = add(w, word(w, 2, add(w, record, number(w, layout.Q_MASK))), add(w, times(w, y, word(w, 2, add(w, record, number(w, layout.Q_MASK_STRIDE)))), x))
++    const mask_byte = both(w, two(w, spv.Op.shiftRightLogical, word(w, 2, right(w, mask_at, 2)), left(w, both(w, mask_at, number(w, 3)), 3)), full)
++    // (SkMulDiv255Round.)
++    const product = add(w, times(w, get(w, covered), mask_byte), number(w, 128))
++    set(w, covered, right(w, add(w, product, right(w, product, 8)), 8))
++    closeIf(w, masked)
++
++    const seen = openIf(w, holds(w, spv.Op.iNotEqual, get(w, covered), zero))
++    const coverage = get(w, covered)
++    const target = compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], add(w, push(w, layout.PUSH_TARGET), add(w, times(w, id_y, push(w, layout.PUSH_TARGET_STRIDE)), id_x)))
++    const below = builder.load(&w.*.b, w.*.k.uint, target)
++    const color = word(w, 2, add(w, record, number(w, layout.Q_COLOR)))
++    // One colour: Skia's blitter of a colour (SkARGB32_Blitter), the colour
++    // scaled by the coverage, over the target. (An image replaces it.)
++    const scale = add(w, coverage, number(w, 1))
++    const tinted = blendWords(w, color, scale, zero, zero)
++    set(w, made, blendWords(w, tinted, number(w, 256), below, subtract(w, number(w, 256), right(w, tinted, 24))))
++
++    const imaged = openIf(w, no(w, has(w, flags, layout.QUAD_SOLID)))
++    const u = placeAt(w, record, layout.Q_U, x, y)
++    const v = placeAt(w, record, layout.Q_V, x, y)
++    const source = word(w, 2, add(w, record, number(w, layout.Q_SOURCE)))
++    const stride = word(w, 2, add(w, record, number(w, layout.Q_SOURCE_STRIDE)))
++    const least_x = word(w, 2, add(w, record, number(w, layout.Q_LEAST_X)))
++    const most_x = word(w, 2, add(w, record, number(w, layout.Q_MOST_X)))
++    const least_y = word(w, 2, add(w, record, number(w, layout.Q_LEAST_Y)))
++    const most_y = word(w, 2, add(w, record, number(w, layout.Q_MOST_Y)))
++    const bilinear = has(w, flags, layout.QUAD_BILINEAR)
++    const opaque_bits = choose(w, has(w, flags, layout.QUAD_OPAQUE), number(w, 0xFF000000), zero)
++
++    const mixes = openIf(w, bilinear)
++    const from_x = subtract(w, u, number(w, 32768))
++    const from_y = subtract(w, v, number(w, 32768))
++    const column = signedRight(w, from_x, 16)
++    const row = signedRight(w, from_y, 16)
++    const near_x = least(w, most(w, column, least_x), most_x)
++    const next_x = least(w, most(w, add(w, column, number(w, 1)), least_x), most_x)
++    const near_row = add(w, source, times(w, least(w, most(w, row, least_y), most_y), stride))
++    const next_row = add(w, source, times(w, least(w, most(w, add(w, row, number(w, 1)), least_y), most_y), stride))
++    const weight_x = right(w, add(w, both(w, from_x, number(w, 0xFFFF)), number(w, 1)), 1)
++    const weight_y = right(w, add(w, both(w, from_y, number(w, 0xFFFF)), number(w, 1)), 1)
++    const rest_x = subtract(w, number(w, ONE), weight_x)
++    const rest_y = subtract(w, number(w, ONE), weight_y)
++    const upper_left = either(w, word(w, 0, add(w, near_row, near_x)), opaque_bits)
++    const upper_right = either(w, word(w, 0, add(w, near_row, next_x)), opaque_bits)
++    const lower_left = either(w, word(w, 0, add(w, next_row, near_x)), opaque_bits)
++    const lower_right = either(w, word(w, 0, add(w, next_row, next_x)), opaque_bits)
++    index = 0
++    while index < 4 {
++        const shift = 24 - @intCast(u32, index) * 8
++        const mixed = right(w, add(w, add(w, times(w, columnOf(w, upper_left, lower_left, shift, weight_y, rest_y), rest_x), times(w, columnOf(w, upper_right, lower_right, shift, weight_y, rest_y), weight_x)), number(w, ONE / 2)), 15)
++        set(w, channels[index], right(w, add(w, times(w, mixed, number(w, 0x8081)), number(w, 0x8000)), 16))
++        index += 1
++    }
++    closeIf(w, mixes)
++
++    set(w, texel, zero)
++    const nearest = openIf(w, no(w, bilinear))
++    const at_x = least(w, most(w, signedRight(w, u, 16), least_x), most_x)
++    const at_y = least(w, most(w, signedRight(w, v, 16), least_y), most_y)
++    const pixel = either(w, word(w, 0, add(w, source, add(w, times(w, at_y, stride), at_x))), opaque_bits)
++    set(w, texel, pixel)
++    index = 0
++    while index < 4 {
++        set(w, channels[index], fromByte(w, compute.channel(&w.*.b, &w.*.k, pixel, 24 - @intCast(u32, index) * 8)))
++        index += 1
++    }
++    closeIf(w, nearest)
++
++    // The colour matrix, on colours that are not premultiplied.
++    const matrixed = openIf(w, has(w, flags, layout.QUAD_MATRIX))
++    const one = number(w, ONE)
++    const alpha = get(w, channels[0])
++    const divisor = choose(w, holds(w, spv.Op.iEqual, alpha, zero), one, alpha)
++    var plain: [4]u32 = undefined
++    index = 1
++    while index < 4 {
++        const divided = two(w, spv.Op.uDiv, add(w, times(w, get(w, channels[index]), one), right(w, divisor, 1)), divisor)
++        plain[index - 1] = choose(w, holds(w, spv.Op.uGreaterThan, divided, one), one, divided)
++        index += 1
++    }
++    plain[3] = alpha
++    var turned: [4]u32 = undefined
++    index = 0
++    while index < 4 {
++        const row_at = layout.Q_MATRIX + @intCast(u32, index) * 5
++        var sum = number(w, 2048)
++        var term: usize = 0
++        while term < 4 {
++            sum = add(w, sum, times(w, plain[term], word(w, 2, add(w, record, number(w, row_at + @intCast(u32, term))))))
++            term += 1
++        }
++        const moved = add(w, signedRight(w, sum, 12), word(w, 2, add(w, record, number(w, row_at + 4))))
++        turned[index] = least(w, most(w, moved, zero), one)
++        index += 1
++    }
++    set(w, channels[0], turned[3])
++    index = 1
++    while index < 4 {
++        set(w, channels[index], rounded(w, times(w, turned[index - 1], turned[3])))
++        index += 1
++    }
++    closeIf(w, matrixed)
++
++    // The opacity and the coverage (in 2^15ths: 65536ths of 255 parts and a
++    // half, whole), then over the target, or in its place.
++    const opacity = word(w, 2, add(w, record, number(w, layout.Q_ALPHA)))
++    const part_covered = two(w, spv.Op.uDiv, add(w, times(w, coverage, number(w, 65536)), full), number(w, 510))
++    const replaces = has(w, flags, layout.QUAD_REPLACES)
++    var scaled: [4]u32 = undefined
++    index = 0
++    while index < 4 {
++        const faded = rounded(w, times(w, get(w, channels[index]), opacity))
++        scaled[index] = rounded(w, times(w, faded, part_covered))
++        index += 1
++    }
++    const rest = choose(w, replaces, subtract(w, one, part_covered), subtract(w, one, scaled[0]))
++    var pieces: [4]u32 = undefined
++    index = 0
++    while index < 4 {
++        const byte = compute.channel(&w.*.b, &w.*.k, below, 24 - @intCast(u32, index) * 8)
++        const sum = right(w, add(w, add(w, times(w, scaled[index], full), times(w, byte, rest)), number(w, ONE / 2)), 15)
++        pieces[index] = choose(w, holds(w, spv.Op.uGreaterThan, sum, full), full, sum)
++        index += 1
++    }
++    const mixed_pixel = compute.packAlpha(&w.*.b, &w.*.k, pieces[0], pieces[1], pieces[2], pieces[3])
++    // Whole pixels over whole pixels: rounded once (the port's storeOver).
++    const top = get(w, texel)
++    const top_rest = subtract(w, full, right(w, top, 24))
++    const kept_rb = add(w, times(w, redBlue(w, below), top_rest), number(w, 0x00800080))
++    const kept_ag = add(w, times(w, alphaGreen(w, below), top_rest), number(w, 0x00800080))
++    const sum_rb = add(w, redBlue(w, right(w, add(w, kept_rb, redBlue(w, right(w, kept_rb, 8))), 8)), redBlue(w, top))
++    const sum_ag = add(w, redBlue(w, right(w, add(w, kept_ag, redBlue(w, right(w, kept_ag, 8))), 8)), alphaGreen(w, top))
++    const over_pixel = either(w, capped(w, sum_rb), left(w, capped(w, sum_ag), 8))
++    const untouched = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.iEqual, opacity, one), holds(w, spv.Op.iEqual, coverage, full))
++    const plainly = holds(w, spv.Op.logicalAnd, untouched, holds(w, spv.Op.iEqual, both(w, flags, number(w, layout.QUAD_BILINEAR | layout.QUAD_MATRIX)), zero))
++    set(w, made, choose(w, plainly, choose(w, replaces, top, over_pixel), mixed_pixel))
++    closeIf(w, imaged)
++    builder.store(&w.*.b, target, get(w, made))
++    closeIf(w, seen)
++    closeIf(w, body)
++    return finish(w, allocator, main, result)
++}
++
++// Two channels in a word, each at most 255 (they came to 510 at most).
++fn capped(w: *Writer, sums: u32) -> u32 {
++    const over = both(w, sums, number(w, 0x01000100))
++    return both(w, either(w, sums, subtract(w, over, right(w, over, 8))), number(w, 0x00FF00FF))
++}
++
++// ---------------------------------------------------------------------------
++// The blur (binding 0: the source, binding 1: the target, binding 2: the
++// weights): one direction. The weights are how often a pixel lies in the
++// three boxes of Skia's blur (SkiaBlurMlx.cpp), whole numbers, and their sum
++// is what the sum is divided by: rounded once, as the boxes' is.
++
++pub fn buildBlur(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
++    var writer: Writer = undefined
++    const w: *Writer = &writer
++    const main = start(w, allocator, layout.BLUR_WORDS, 3)
++    const tap = builder.localVariable(&w.*.b, w.*.local)
++    const total = builder.localVariable(&w.*.b, w.*.local)
++    var sums: [4]u32 = undefined
++    var index: usize = 0
++    while index < 4 {
++        sums[index] = builder.localVariable(&w.*.b, w.*.local)
++        index += 1
++    }
++    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
++    const id_x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
++    const id_y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
++    const zero = w.*.k.zero
++    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, id_x, push(w, layout.BLUR_WIDTH)), holds(w, spv.Op.uLessThan, id_y, push(w, layout.BLUR_HEIGHT)))
++    const body = openIf(w, inside)
++    const flags = push(w, layout.BLUR_FLAGS)
++    const down = has(w, flags, layout.BLUR_DOWN)
++    const clamps = has(w, flags, layout.BLUR_CLAMPS)
++    const x = add(w, push(w, layout.BLUR_X), id_x)
++    const y = add(w, push(w, layout.BLUR_Y), id_y)
++    const width = push(w, layout.BLUR_SOURCE_WIDTH)
++    const height = push(w, layout.BLUR_SOURCE_HEIGHT)
++    const reach = push(w, layout.BLUR_REACH)
++    const weights = push(w, layout.BLUR_WEIGHTS)
++    const one = number(w, 1)
++    const taps = add(w, add(w, reach, reach), one)
++    set(w, tap, zero)
++    set(w, total, zero)
++    index = 0
++    while index < 4 {
++        set(w, sums[index], zero)
++        index += 1
++    }
++    const header = builder.newId(&w.*.b)
++    const condition_block = builder.newId(&w.*.b)
++    const loop_body = builder.newId(&w.*.b)
++    const continue_block = builder.newId(&w.*.b)
++    const loop_end = builder.newId(&w.*.b)
++    builder.branch(&w.*.b, header)
++    _ = builder.labelWith(&w.*.b, header)
++    builder.loopMerge(&w.*.b, loop_end, continue_block)
++    builder.branch(&w.*.b, condition_block)
++    _ = builder.labelWith(&w.*.b, condition_block)
++    const at = get(w, tap)
++    builder.branchConditional(&w.*.b, holds(w, spv.Op.uLessThan, at, taps), loop_body, loop_end)
++
++    _ = builder.labelWith(&w.*.b, loop_body)
++    const away = subtract(w, at, reach)
++    const sample_x = add(w, x, choose(w, down, zero, away))
++    const sample_y = add(w, y, choose(w, down, away, zero))
++    const held_x = least(w, most(w, sample_x, zero), subtract(w, width, one))
++    const held_y = least(w, most(w, sample_y, zero), subtract(w, height, one))
++    const there = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.iEqual, held_x, sample_x), holds(w, spv.Op.iEqual, held_y, sample_y))
++    const texel = word(w, 0, add(w, push(w, layout.BLUR_SOURCE), add(w, times(w, held_y, push(w, layout.BLUR_SOURCE_STRIDE)), held_x)))
++    const weight = word(w, 2, add(w, weights, at))
++    const counted = choose(w, holds(w, spv.Op.logicalOr, clamps, there), weight, zero)
++    set(w, total, add(w, get(w, total), weight))
++    index = 0
++    while index < 4 {
++        set(w, sums[index], add(w, get(w, sums[index]), times(w, compute.channel(&w.*.b, &w.*.k, texel, 24 - @intCast(u32, index) * 8), counted)))
++        index += 1
++    }
++    builder.branch(&w.*.b, continue_block)
++    _ = builder.labelWith(&w.*.b, continue_block)
++    set(w, tap, add(w, get(w, tap), one))
++    builder.branch(&w.*.b, header)
++
++    _ = builder.labelWith(&w.*.b, loop_end)
++    const divisor = get(w, total)
++    const half = right(w, add(w, divisor, one), 1)
++    var pieces: [4]u32 = undefined
++    index = 0
++    while index < 4 {
++        pieces[index] = two(w, spv.Op.uDiv, add(w, get(w, sums[index]), half), divisor)
++        index += 1
++    }
++    const target = add(w, push(w, layout.BLUR_TARGET), add(w, times(w, id_y, push(w, layout.BLUR_TARGET_STRIDE)), id_x))
++    builder.store(&w.*.b, compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], target), compute.packAlpha(&w.*.b, &w.*.k, pieces[0], pieces[1], pieces[2], pieces[3]))
++    closeIf(w, body)
++    return finish(w, allocator, main, result)
++}
+diff --git a/projects/webkit/port/mlx/card/layout.mlx b/projects/webkit/port/mlx/card/layout.mlx
+new file mode 100644
+index 000000000..fc7e84f24
+--- /dev/null
++++ b/projects/webkit/port/mlx/card/layout.mlx
+@@ -0,0 +1,137 @@
++// The card canvas (PORT.md, "Compositing on the card without a graphics
++// ring"): what its kernels, the painter and the processor's reference agree
++// on. painter.mlx is the painter, kernels.mlx the kernels, reference.mlx the
++// same arithmetic on the processor.
++//
++// NUMBERS. A colour is a word 0xAARRGGBB, premultiplied, as Skia's N32 and
++// the window's shared memory have it. A colour channel between two steps
++// is in 2^15ths of 1.0 (the port's lowp stages, SkiaPipelineMlx.cpp); a
++// coverage 0 to 255. A place is in 65536ths of a pixel, and what it grows
++// by a pixel across or down has 12 bits more (`*_LOW`: the two steps' low
++// bits, 16 each), so that over 8192 pixels it is right to 2^-15 of one.
++//
++// A SPRITE is a rectangle of the target whose pixels come one for one from
++// an image at whole pixels, or all from one colour: most of a page's
++// frame, its tiles. The push constants say all of it.
++//
++// A QUAD is anything else: a rectangle of the target whose pixels are
++// looked up in an image through an affine map (nearest or bilinear), with
++// an opacity, edges that cover a pixel in part, a mask of coverage (a
++// clip's, rasterised by Skia) and a colour matrix. Its record is
++// QUAD_WORDS words in the data buffer.
++
++pub const GROUP: u32 = 8
++
++// ---- The sprite's push constants.
++pub const SPRITE_WIDTH: u32 = 0
++pub const SPRITE_HEIGHT: u32 = 1
++// (In pixels: the first of the rectangle in the target's buffer, and the
++// target's rows apart.)
++pub const SPRITE_TARGET: u32 = 2
++pub const SPRITE_TARGET_STRIDE: u32 = 3
++pub const SPRITE_FLAGS: u32 = 4
++pub const SPRITE_SOURCE: u32 = 5
++pub const SPRITE_SOURCE_STRIDE: u32 = 6
++pub const SPRITE_COLOR: u32 = 7
++// (The opacity plus one: 1 to 256.)
++pub const SPRITE_SCALE: u32 = 8
++pub const SPRITE_WORDS: u32 = 9
++
++// (The pixels replace the target's: nothing is blended.)
++pub const SPRITE_COPIES: u32 = 1
++// (Every pixel is the colour; no image.)
++pub const SPRITE_SOLID: u32 = 2
++// (The image's alpha is not read: it is opaque.)
++pub const SPRITE_OPAQUE: u32 = 4
++
++// ---- The quad's push constants.
++pub const PUSH_WIDTH: u32 = 0
++pub const PUSH_HEIGHT: u32 = 1
++pub const PUSH_TARGET: u32 = 2
++pub const PUSH_TARGET_STRIDE: u32 = 3
++// (The record's first word in the data buffer.)
++pub const PUSH_RECORD: u32 = 4
++// (The rectangle's first pixel from the record's origin.)
++pub const PUSH_X: u32 = 5
++pub const PUSH_Y: u32 = 6
++pub const PUSH_WORDS: u32 = 7
++
++// ---- The quad's record.
++pub const Q_FLAGS: u32 = 0
++pub const Q_SOURCE: u32 = 1
++pub const Q_SOURCE_STRIDE: u32 = 2
++pub const Q_COLOR: u32 = 3
++// (The opacity in 2^15ths.)
++pub const Q_ALPHA: u32 = 4
++// (The place in the image of the centre of the origin's pixel, and what it
++// grows by across and down.)
++pub const Q_U: u32 = 5
++pub const Q_U_ACROSS: u32 = 6
++pub const Q_U_DOWN: u32 = 7
++pub const Q_U_LOW: u32 = 8
++pub const Q_V: u32 = 9
++pub const Q_V_ACROSS: u32 = 10
++pub const Q_V_DOWN: u32 = 11
++pub const Q_V_LOW: u32 = 12
++// (The pixels that may be read, the last ones included.)
++pub const Q_LEAST_X: u32 = 13
++pub const Q_MOST_X: u32 = 14
++pub const Q_LEAST_Y: u32 = 15
++pub const Q_MOST_Y: u32 = 16
++// (How far the centre of a pixel is from the quad's left and upper edge,
++// in the target's pixels, and how far the edges opposite are from them.)
++pub const Q_E: u32 = 17
++pub const Q_E_ACROSS: u32 = 18
++pub const Q_E_DOWN: u32 = 19
++pub const Q_E_LOW: u32 = 20
++pub const Q_F: u32 = 21
++pub const Q_F_ACROSS: u32 = 22
++pub const Q_F_DOWN: u32 = 23
++pub const Q_F_LOW: u32 = 24
++pub const Q_WIDE: u32 = 25
++pub const Q_HIGH: u32 = 26
++// (The mask's byte for the origin's pixel, counted from the data buffer's
++// first byte, and its rows apart.)
++pub const Q_MASK: u32 = 27
++pub const Q_MASK_STRIDE: u32 = 28
++// (The colour matrix, rows for red, green, blue and alpha, each of the
++// same four and what is added: 2^12ths, the last in 2^15ths of 1.0.)
++pub const Q_MATRIX: u32 = 29
++pub const QUAD_WORDS: u32 = 49
++// (Records start this many words apart.)
++pub const QUAD_ROOM: usize = 64
++
++pub const QUAD_SOLID: u32 = 1
++pub const QUAD_BILINEAR: u32 = 2
++pub const QUAD_OPAQUE: u32 = 4
++// (Edges that cover a pixel in part; or a pixel is in when its centre is.)
++pub const QUAD_EDGES: u32 = 8
++pub const QUAD_HARD: u32 = 16
++pub const QUAD_MASKED: u32 = 32
++pub const QUAD_MATRIX: u32 = 64
++// (The source replaces the target, by the coverage; else it goes over it.)
++pub const QUAD_REPLACES: u32 = 128
++
++// ---- The blur's push constants (one direction of a separable blur).
++pub const BLUR_WIDTH: u32 = 0
++pub const BLUR_HEIGHT: u32 = 1
++pub const BLUR_TARGET: u32 = 2
++pub const BLUR_TARGET_STRIDE: u32 = 3
++pub const BLUR_SOURCE: u32 = 4
++pub const BLUR_SOURCE_STRIDE: u32 = 5
++// (The source's size: beyond it there is nothing, or its edge again.)
++pub const BLUR_SOURCE_WIDTH: u32 = 6
++pub const BLUR_SOURCE_HEIGHT: u32 = 7
++// (The target's first pixel in the source, signed.)
++pub const BLUR_X: u32 = 8
++pub const BLUR_Y: u32 = 9
++pub const BLUR_FLAGS: u32 = 10
++// (The weights in the data buffer, 2^16ths, from the farthest to the left
++// on, and how many: 2 * BLUR_REACH + 1.)
++pub const BLUR_WEIGHTS: u32 = 11
++pub const BLUR_REACH: u32 = 12
++pub const BLUR_WORDS: u32 = 13
++
++pub const BLUR_DOWN: u32 = 1
++// (The source's edge goes on beyond it; else nothing is there.)
++pub const BLUR_CLAMPS: u32 = 2
+diff --git a/projects/webkit/port/mlx/card/reference.mlx b/projects/webkit/port/mlx/card/reference.mlx
+new file mode 100644
+index 000000000..a549ea6fd
+--- /dev/null
++++ b/projects/webkit/port/mlx/card/reference.mlx
+@@ -0,0 +1,258 @@
++// The card canvas's kernels on the processor (kernels.mlx, with the same
++// arithmetic a line a line): what the painter's own check of a device holds
++// the card's test picture against (painter.mlx, `check`), and the tests
++// each kernel.
++const layout = @import("./layout.mlx")
++
++const ONE: u32 = 32768
++
++fn bits(value: i32) -> u32 { return @bitCast(u32, value) }
++fn signed(value: u32) -> i32 { return @bitCast(i32, value) }
++fn least(a: i32, b: i32) -> i32 { return if a < b { a } else { b } }
++fn most(a: i32, b: i32) -> i32 { return if a > b { a } else { b } }
++
++fn redBlue(pixel: u32) -> u32 { return pixel & 0x00FF00FF }
++fn alphaGreen(pixel: u32) -> u32 { return (pixel >> 8) & 0x00FF00FF }
++
++fn blendWords(source: u32, scale: u32, target: u32, rest: u32) -> u32 {
++    const rb = ((redBlue(source) *% scale +% redBlue(target) *% rest) >> 8) & 0x00FF00FF
++    const ag = (alphaGreen(source) *% scale +% alphaGreen(target) *% rest) & 0xFF00FF00
++    return rb | ag
++}
++
++fn restOf(alpha: u32, scale: u32) -> u32 {
++    const product = 0xFFFF -% alpha *% scale
++    return (product +% (product >> 8)) >> 8
++}
++
++pub fn sprite(push: *const [16]u32, source: [*]const u32, target: [*]u32) -> void {
++    const flags = push.*[layout.SPRITE_FLAGS]
++    var y: u32 = 0
++    while y < push.*[layout.SPRITE_HEIGHT] {
++        var x: u32 = 0
++        while x < push.*[layout.SPRITE_WIDTH] {
++            var pixel = push.*[layout.SPRITE_COLOR]
++            if (flags & layout.SPRITE_SOLID) == 0 {
++                pixel = source[@intCast(usize, push.*[layout.SPRITE_SOURCE] + y * push.*[layout.SPRITE_SOURCE_STRIDE] + x)]
++                if (flags & layout.SPRITE_OPAQUE) != 0 { pixel |= 0xFF000000 }
++            }
++            const at = @intCast(usize, push.*[layout.SPRITE_TARGET] + y * push.*[layout.SPRITE_TARGET_STRIDE] + x)
++            if (flags & layout.SPRITE_COPIES) == 0 {
++                const scale = push.*[layout.SPRITE_SCALE]
++                pixel = blendWords(pixel, scale, target[at], restOf(pixel >> 24, scale))
++            }
++            target[at] = pixel
++            x += 1
++        }
++        y += 1
++    }
++}
++
++fn placeAt(record: [*]const u32, word_at: u32, x: u32, y: u32) -> i32 {
++    const at = @intCast(usize, word_at)
++    const low = record[at + 3]
++    const fine = x *% (low & 0xFFFF) +% y *% (low >> 16)
++    return signed(record[at] +% x *% record[at + 1] +% y *% record[at + 2] +% bits(signed(fine) >> 12))
++}
++
++fn coveredOf(place: i32, far: i32) -> u32 {
++    const length = least(place +% 32768, far) -% most(place -% 32768, 0)
++    return bits(least(most(length, 0), 65536)) >> 8
++}
++
++fn fromByte(byte: u32) -> u32 { return (byte * 0x8081 + 0x40) >> 8 }
++fn rounded(products: u32) -> u32 { return (products +% ONE / 2) >> 15 }
++fn channel(pixel: u32, shift: u32) -> u32 { return (pixel >> shift) & 255 }
++
++fn columnOf(above: u32, below: u32, shift: u32, weight: u32) -> u32 {
++    return ((channel(above, shift) * (ONE - weight) + channel(below, shift) * weight + 64) >> 7) & 0xFFFF
++}
++
++fn capped(sums: u32) -> u32 {
++    const over = sums & 0x01000100
++    return (sums | (over - (over >> 8))) & 0x00FF00FF
++}
++
++pub fn quad(push: *const [16]u32, source: [*]const u32, target: [*]u32, data: [*]const u32) -> void {
++    var id_y: u32 = 0
++    while id_y < push.*[layout.PUSH_HEIGHT] {
++        var id_x: u32 = 0
++        while id_x < push.*[layout.PUSH_WIDTH] {
++            const at = @intCast(usize, push.*[layout.PUSH_TARGET] + id_y * push.*[layout.PUSH_TARGET_STRIDE] + id_x)
++            const record: [*]const u32 = unsafe { data + @intCast(usize, push.*[layout.PUSH_RECORD]) }
++            target[at] = quadPixel(record, push.*[layout.PUSH_X] +% id_x, push.*[layout.PUSH_Y] +% id_y, source, target[at], data)
++            id_x += 1
++        }
++        id_y += 1
++    }
++}
++
++fn quadPixel(record: [*]const u32, x: u32, y: u32, source: [*]const u32, below: u32, data: [*]const u32) -> u32 {
++    const flags = record[layout.Q_FLAGS]
++    var coverage: u32 = 255
++    if (flags & (layout.QUAD_EDGES | layout.QUAD_HARD)) != 0 {
++        const e = placeAt(record, layout.Q_E, x, y)
++        const f = placeAt(record, layout.Q_F, x, y)
++        const wide = signed(record[layout.Q_WIDE])
++        const high = signed(record[layout.Q_HIGH])
++        if (flags & layout.QUAD_HARD) != 0 { coverage = if e >= 0 && e < wide && f >= 0 && f < high { 255 } else { 0 } } else { coverage = (coveredOf(e, wide) * coveredOf(f, high) * 255 + 32768) >> 16 }
++    }
++    if (flags & layout.QUAD_MASKED) != 0 {
++        const mask_at = record[layout.Q_MASK] +% y *% record[layout.Q_MASK_STRIDE] +% x
++        const mask = (data[@intCast(usize, mask_at >> 2)] >> ((mask_at & 3) << 3)) & 255
++        const product = coverage * mask + 128
++        coverage = (product + (product >> 8)) >> 8
++    }
++    if coverage == 0 { return below }
++    if (flags & layout.QUAD_SOLID) != 0 {
++        const tinted = blendWords(record[layout.Q_COLOR], coverage + 1, 0, 0)
++        return blendWords(tinted, 256, below, 256 - (tinted >> 24))
++    }
++    const u = placeAt(record, layout.Q_U, x, y)
++    const v = placeAt(record, layout.Q_V, x, y)
++    const origin = record[layout.Q_SOURCE]
++    const stride = record[layout.Q_SOURCE_STRIDE]
++    const least_x = signed(record[layout.Q_LEAST_X])
++    const most_x = signed(record[layout.Q_MOST_X])
++    const least_y = signed(record[layout.Q_LEAST_Y])
++    const most_y = signed(record[layout.Q_MOST_Y])
++    const opaque_bits: u32 = if (flags & layout.QUAD_OPAQUE) != 0 { 0xFF000000 } else { 0 }
++    var channels: [4]u32 = undefined
++    var texel: u32 = 0
++    if (flags & layout.QUAD_BILINEAR) != 0 {
++        const from_x = u -% 32768
++        const from_y = v -% 32768
++        const column = from_x >> 16
++        const row = from_y >> 16
++        const near_x = bits(least(most(column, least_x), most_x))
++        const next_x = bits(least(most(column + 1, least_x), most_x))
++        const near_row = origin +% bits(least(most(row, least_y), most_y)) *% stride
++        const next_row = origin +% bits(least(most(row + 1, least_y), most_y)) *% stride
++        const weight_x = ((bits(from_x) & 0xFFFF) + 1) >> 1
++        const weight_y = ((bits(from_y) & 0xFFFF) + 1) >> 1
++        const upper_left = source[@intCast(usize, near_row +% near_x)] | opaque_bits
++        const upper_right = source[@intCast(usize, near_row +% next_x)] | opaque_bits
++        const lower_left = source[@intCast(usize, next_row +% near_x)] | opaque_bits
++        const lower_right = source[@intCast(usize, next_row +% next_x)] | opaque_bits
++        var index: usize = 0
++        while index < 4 {
++            const shift = 24 - @intCast(u32, index) * 8
++            const mixed = (columnOf(upper_left, lower_left, shift, weight_y) *% (ONE - weight_x) +% columnOf(upper_right, lower_right, shift, weight_y) *% weight_x +% ONE / 2) >> 15
++            channels[index] = (mixed *% 0x8081 +% 0x8000) >> 16
++            index += 1
++        }
++    } else {
++        const at_x = bits(least(most(u >> 16, least_x), most_x))
++        const at_y = bits(least(most(v >> 16, least_y), most_y))
++        texel = source[@intCast(usize, origin +% at_y *% stride +% at_x)] | opaque_bits
++        var index: usize = 0
++        while index < 4 {
++            channels[index] = fromByte(channel(texel, 24 - @intCast(u32, index) * 8))
++            index += 1
++        }
++    }
++    if (flags & layout.QUAD_MATRIX) != 0 {
++        const alpha = channels[0]
++        const divisor = if alpha == 0 { ONE } else { alpha }
++        var plain: [4]u32 = undefined
++        var index: usize = 1
++        while index < 4 {
++            const divided = (channels[index] *% ONE +% (divisor >> 1)) / divisor
++            plain[index - 1] = if divided > ONE { ONE } else { divided }
++            index += 1
++        }
++        plain[3] = alpha
++        var turned: [4]u32 = undefined
++        index = 0
++        while index < 4 {
++            const row_at = @intCast(usize, layout.Q_MATRIX) + index * 5
++            var sum: u32 = 2048
++            var term: usize = 0
++            while term < 4 {
++                sum = sum +% plain[term] *% record[row_at + term]
++                term += 1
++            }
++            const moved = (signed(sum) >> 12) +% signed(record[row_at + 4])
++            turned[index] = bits(least(most(moved, 0), @intCast(i32, ONE)))
++            index += 1
++        }
++        channels[0] = turned[3]
++        index = 1
++        while index < 4 {
++            channels[index] = rounded(turned[index - 1] * turned[3])
++            index += 1
++        }
++    }
++    const opacity = record[layout.Q_ALPHA]
++    const replaces = (flags & layout.QUAD_REPLACES) != 0
++    if opacity == ONE && coverage == 255 && (flags & (layout.QUAD_BILINEAR | layout.QUAD_MATRIX)) == 0 {
++        if replaces { return texel }
++        const rest = 255 - (texel >> 24)
++        const kept_rb = redBlue(below) *% rest +% 0x00800080
++        const kept_ag = alphaGreen(below) *% rest +% 0x00800080
++        const sum_rb = redBlue((kept_rb +% redBlue(kept_rb >> 8)) >> 8) + redBlue(texel)
++        const sum_ag = redBlue((kept_ag +% redBlue(kept_ag >> 8)) >> 8) + alphaGreen(texel)
++        return capped(sum_rb) | (capped(sum_ag) << 8)
++    }
++    const part = (coverage * 65536 + 255) / 510
++    var scaled: [4]u32 = undefined
++    var index: usize = 0
++    while index < 4 {
++        scaled[index] = rounded(rounded(channels[index] * opacity) * part)
++        index += 1
++    }
++    const rest = if replaces { ONE - part } else { ONE -% scaled[0] }
++    var made: u32 = 0
++    index = 0
++    while index < 4 {
++        const shift = 24 - @intCast(u32, index) * 8
++        const sum = (scaled[index] *% 255 +% channel(below, shift) *% rest +% ONE / 2) >> 15
++        made |= (if sum > 255 { @intCast(u32, 255) } else { sum }) << shift
++        index += 1
++    }
++    return made
++}
++
++pub fn blur(push: *const [16]u32, source: [*]const u32, target: [*]u32, data: [*]const u32) -> void {
++    const flags = push.*[layout.BLUR_FLAGS]
++    const down = (flags & layout.BLUR_DOWN) != 0
++    const clamps = (flags & layout.BLUR_CLAMPS) != 0
++    const width = signed(push.*[layout.BLUR_SOURCE_WIDTH])
++    const height = signed(push.*[layout.BLUR_SOURCE_HEIGHT])
++    const reach = signed(push.*[layout.BLUR_REACH])
++    var y: u32 = 0
++    while y < push.*[layout.BLUR_HEIGHT] {
++        var x: u32 = 0
++        while x < push.*[layout.BLUR_WIDTH] {
++            var sums: [4]u32 = [4]u32{ 0, 0, 0, 0 }
++            var total: u32 = 0
++            var tap: i32 = 0
++            while tap <= 2 * reach {
++                const sample_x = signed(push.*[layout.BLUR_X] +% x) + (if down { @intCast(i32, 0) } else { tap - reach })
++                const sample_y = signed(push.*[layout.BLUR_Y] +% y) + (if down { tap - reach } else { @intCast(i32, 0) })
++                const held_x = least(most(sample_x, 0), width - 1)
++                const held_y = least(most(sample_y, 0), height - 1)
++                const weight = data[@intCast(usize, push.*[layout.BLUR_WEIGHTS] + bits(tap))]
++                total = total +% weight
++                if clamps || (held_x == sample_x && held_y == sample_y) {
++                    const texel = source[@intCast(usize, push.*[layout.BLUR_SOURCE] + bits(held_y) * push.*[layout.BLUR_SOURCE_STRIDE] + bits(held_x))]
++                    var index: usize = 0
++                    while index < 4 {
++                        sums[index] = sums[index] +% channel(texel, 24 - @intCast(u32, index) * 8) *% weight
++                        index += 1
++                    }
++                }
++                tap += 1
++            }
++            var made: u32 = 0
++            var index: usize = 0
++            while index < 4 {
++                made |= ((sums[index] +% ((total + 1) >> 1)) / total) << (24 - @intCast(u32, index) * 8)
++                index += 1
++            }
++            target[@intCast(usize, push.*[layout.BLUR_TARGET] + y * push.*[layout.BLUR_TARGET_STRIDE] + x)] = made
++            x += 1
++        }
++        y += 1
++    }
++}
+diff --git a/tests/890_card_canvas_kernels_runtime.mlx b/tests/890_card_canvas_kernels_runtime.mlx
+new file mode 100644
+index 000000000..122eab868
+--- /dev/null
++++ b/tests/890_card_canvas_kernels_runtime.mlx
+@@ -0,0 +1,576 @@
++// The card canvas's kernels (projects/webkit/port/mlx/card/kernels.mlx,
++// what Voyager composes a page's frame with on our card without a graphics
++// ring), compiled by our Vulkan driver's shader compiler (projects/brix/
++// vulkan/shader.mlx) and run in the interpreter of the card's words
++// (wave.mlx), every pixel against the processor's reference
++// (reference.mlx):
++// - the sprite: pixels copied, premultiplied ones over the target, with an
++//   opacity, an opaque image's, one colour; rectangles that are no whole
++//   groups; and the row blends' own arithmetic (SkBlitRow: a source of
++//   alpha A takes 256 - A parts of the target) for every alpha;
++// - the quad: through maps at chance (moved by parts of a pixel, scaled,
++//   turned), nearest and bilinear, with an opacity, edges that cover pixels
++//   in part and edges that do not, masks at every byte's place in a word,
++//   colour matrices, one colour, in the target's place and over it;
++//   and what is known without the reference: a map that moves by whole
++//   pixels gives the picture's own pixels, a full mask changes nothing, an
++//   empty one draws nothing, the identity matrix neither;
++// - the blur: both directions, its edge going on or not, weights of three
++//   boxes, against the boxes run one after the other.
++//
++// With an argument the test says which check failed and the instructions a
++// pixel costs.
++const std = @import("std")
++const shader = @import("../projects/brix/vulkan/shader.mlx")
++const wave = @import("../projects/brix/vulkan/wave.mlx")
++const kernels = @import("../projects/webkit/port/mlx/card/kernels.mlx")
++const reference = @import("../projects/webkit/port/mlx/card/reference.mlx")
++const layout = @import("../projects/webkit/port/mlx/card/layout.mlx")
++const crash = @import("std.crash")
++
++fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
++
++fn sayNumber(value: usize) -> void {
++    var text: [24]u8 = undefined
++    const bytes: [*]u8 = &text
++    say(bytes[0..std.text.appendUnsigned(bytes, 0, 24, value)])
++}
++
++fn sayHex(value: u32) -> void {
++    var shift: u32 = 32
++    while shift > 0 {
++        shift -= 4
++        const digit = @intCast(u8, (value >> shift) & 15)
++        var one: [1]u8 = [1]u8{ if digit < 10 { 48 + digit } else { 87 + digit } }
++        say(one[0..])
++    }
++}
++
++var show = false // (per run)
++var failed: u8 = 0 // (per run)
++
++fn check(number: u8, holds: bool) -> void {
++    if holds { return }
++    if failed == 0 { failed = number }
++    if show {
++        say("check ")
++        sayNumber(@intCast(usize, number))
++        say(" fails\n")
++    }
++}
++
++var seed: u64 = 0x9E3779B97F4A7C15 // (per run)
++
++fn random() -> u32 {
++    seed ^= seed << 13
++    seed ^= seed >> 7
++    seed ^= seed << 17
++    return @intCast(u32, seed >> 32)
++}
++
++fn below(limit: u32) -> u32 { return random() % limit }
++
++fn premultiplied() -> u32 {
++    const kind = below(4)
++    const alpha = if kind == 0 { @intCast(u32, 255) } else if kind == 1 { @intCast(u32, 0) } else { below(256) }
++    var word = alpha << 24
++    var shift: u32 = 0
++    while shift < 24 {
++        word |= below(alpha + 1) << shift
++        shift += 8
++    }
++    return word
++}
++
++// ---- The card's words run.
++
++const WORDS: usize = 8192
++const SET_BASE: u64 = 0x10000
++const PUSH_BASE: u64 = 0x20000
++var setWords: [16]u32 = undefined
++var pushBlock: [32]u32 = undefined
++// (The image, the target, the data; what the reference paints.)
++var buffers: [3][WORDS]u32 = undefined
++var expected: [WORDS]u32 = undefined
++var programs: [3][65536]u32 = undefined
++var facts: [3]shader.Facts = undefined
++var memory: wave.Memory = undefined
++var result: wave.Result = undefined
++
++fn bufferBase(b: usize) -> u64 { return 0x100000 * (@intCast(u64, b) + 1) }
++
++const Build = fn(std.allocator.Allocator, *[*]u32) -> usize
++
++fn compile(which: usize, build: Build) -> bool {
++    const allocator = std.page_allocator.init()
++    var spirv: [*]u32 = undefined
++    const count = build(allocator, &spirv)
++    if count == 0 { return false }
++    var words: []const u32 = undefined
++    unsafe { words = spirv[0..count] }
++    var failure: shader.Failure = undefined
++    if !shader.compile(words, allocator, programs[which][0..], &facts[which], &failure) {
++        if show {
++            say("compile: ")
++            say(shader.failureText(failure.kind))
++            say(" opcode ")
++            sayNumber(@intCast(usize, failure.opcode))
++            say("\n")
++        }
++        return false
++    }
++    if show {
++        say("kernel ")
++        sayNumber(which)
++        say(": ")
++        sayNumber(facts[which].words)
++        say(" words, ")
++        sayNumber(@intCast(usize, facts[which].vgprs))
++        say(" vector and ")
++        sayNumber(@intCast(usize, facts[which].sgprs))
++        say(" scalar registers\n")
++    }
++    return true
++}
++
++fn dispatch(which: usize, push: *const [16]u32, width: u32, height: u32) -> bool {
++    wave.emptyMemory(&memory)
++    var b: usize = 0
++    while b < 4 {
++        const at = if b < 3 { bufferBase(b) } else { 0 }
++        setWords[b * 4] = @intCast(u32, at & 0xFFFFFFFF)
++        setWords[b * 4 + 1] = @intCast(u32, at >> 32)
++        setWords[b * 4 + 2] = if b < 3 { @intCast(u32, WORDS * 4) } else { 0 }
++        setWords[b * 4 + 3] = 0
++        b += 1
++    }
++    var k: usize = 0
++    while k < 32 {
++        pushBlock[k] = if k < 16 { push.*[k] } else { 0 }
++        k += 1
++    }
++    _ = wave.addRegion(&memory, SET_BASE, setWords[0..], false)
++    _ = wave.addRegion(&memory, PUSH_BASE, pushBlock[0..], false)
++    b = 0
++    while b < 3 {
++        _ = wave.addRegion(&memory, bufferBase(b), buffers[b][0..], b == 1)
++        b += 1
++    }
++    const known = &facts[which]
++    var launch: wave.Launch = undefined
++    launch.vgprs = known.*.vgprs
++    launch.sgprs = known.*.sgprs
++    launch.userCount = known.*.userSgprs
++    launch.user[2] = @intCast(u32, SET_BASE & 0xFFFFFFFF)
++    launch.user[3] = @intCast(u32, SET_BASE >> 32)
++    launch.user[4] = @intCast(u32, PUSH_BASE & 0xFFFFFFFF)
++    launch.user[5] = @intCast(u32, PUSH_BASE >> 32)
++    launch.groupIdX = known.*.groupIdX
++    launch.groupIdY = known.*.groupIdY
++    launch.groupIdZ = known.*.groupIdZ
++    launch.localIdComponents = known.*.localIdComponents
++    launch.groupSizeX = known.*.groupSizeX
++    launch.groupSizeY = known.*.groupSizeY
++    launch.groupSizeZ = known.*.groupSizeZ
++    launch.rcpError = 0
++    launch.maxSteps = 50000000
++    wave.dispatch(programs[which][0..known.*.words], &launch, (width + 7) / 8, (height + 7) / 8, 1, &memory, &result)
++    if result.stop != wave.Stop.done && show {
++        say("run stopped: ")
++        sayNumber(@intCast(usize, @intFromEnum(result.stop)))
++        say(" at word ")
++        sayNumber(@intCast(usize, result.pc))
++        say(" detail ")
++        sayNumber(@intCast(usize, result.detail))
++        say("\n")
++    }
++    return result.stop == wave.Stop.done
++}
++
++fn fill() -> void {
++    var k: usize = 0
++    while k < WORDS {
++        buffers[0][k] = premultiplied()
++        buffers[1][k] = premultiplied()
++        expected[k] = buffers[1][k]
++        k += 1
++    }
++}
++
++fn same() -> bool {
++    var k: usize = 0
++    while k < WORDS {
++        if buffers[1][k] != expected[k] {
++            if show {
++                say("  word ")
++                sayNumber(k)
++                say(": ")
++                sayHex(buffers[1][k])
++                say(", the processor's ")
++                sayHex(expected[k])
++                say("\n")
++            }
++            return false
++        }
++        k += 1
++    }
++    return true
++}
++
++// ---- The sprite.
++
++fn testSprite() -> void {
++    if !compile(0, kernels.buildSprite) {
++        check(1, false)
++        return
++    }
++    var round: u32 = 0
++    while round < 48 {
++        fill()
++        var push: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
++        push[layout.SPRITE_WIDTH] = 1 + below(33)
++        push[layout.SPRITE_HEIGHT] = 1 + below(20)
++        push[layout.SPRITE_TARGET] = below(700)
++        push[layout.SPRITE_TARGET_STRIDE] = 40 + below(30)
++        push[layout.SPRITE_FLAGS] = round & 7
++        push[layout.SPRITE_SOURCE] = below(700)
++        push[layout.SPRITE_SOURCE_STRIDE] = 34 + below(30)
++        push[layout.SPRITE_COLOR] = premultiplied()
++        push[layout.SPRITE_SCALE] = if (round & 8) == 0 { @intCast(u32, 256) } else { 1 + below(256) }
++        reference.sprite(&push, &buffers[0], &expected)
++        check(2, dispatch(0, &push, push[layout.SPRITE_WIDTH], push[layout.SPRITE_HEIGHT]))
++        check(3, same())
++        if show && round == 2 {
++            say("sprite of one colour: ")
++            sayNumber(@intCast(usize, result.steps) * 100 / (@intCast(usize, push[layout.SPRITE_WIDTH]) * @intCast(usize, push[layout.SPRITE_HEIGHT])))
++            say(" hundredths of a wave's instruction a pixel\n")
++        }
++        round += 1
++    }
++    // Every alpha over every byte: S + ((D * (256 - A)) >> 8), SkPMSrcOver.
++    var alpha: u32 = 0
++    while alpha < 256 {
++        buffers[0][alpha] = (alpha << 24) | (alpha << 16) | (alpha << 8) | (alpha >> 1)
++        alpha += 1
++    }
++    var push: [16]u32 = [16]u32{ 256, 16, 0, 256, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0 }
++    var level: u32 = 0
++    while level < 16 {
++        alpha = 0
++        while alpha < 256 {
++            const at = @intCast(usize, level * 256 + alpha)
++            const byte = level * 17
++            const target = 0xFF000000 | (byte << 16) | (byte << 8) | byte
++            buffers[1][at] = target
++            const source = buffers[0][@intCast(usize, alpha)]
++            var sum: u32 = 0
++            var shift: u32 = 0
++            while shift < 32 {
++                sum |= (((source >> shift) & 255) + ((((target >> shift) & 255) * (256 - alpha)) >> 8)) << shift
++                shift += 8
++            }
++            expected[at] = sum
++            alpha += 1
++        }
++        level += 1
++    }
++    var k: usize = 4096
++    while k < WORDS {
++        expected[k] = buffers[1][k]
++        k += 1
++    }
++    check(4, dispatch(0, &push, 256, 16))
++    check(5, same())
++}
++
++// ---- The quad.
++
++const RECORD: usize = 64
++const MASK_BYTES: u32 = 1024
++
++fn signedBelow(limit: u32) -> u32 {
++    const value = @intCast(i32, below(limit * 2 + 1)) - @intCast(i32, limit)
++    return @bitCast(u32, value)
++}
++
++fn low() -> u32 { return below(4096) | (below(4096) << 16) }
++
++fn emptyRecord() -> void {
++    var k: usize = 0
++    while k < 64 {
++        buffers[2][RECORD + k] = 0
++        k += 1
++    }
++}
++
++fn put(at: u32, value: u32) -> void { buffers[2][RECORD + @intCast(usize, at)] = value }
++
++fn testQuad() -> void {
++    if !compile(1, kernels.buildQuad) {
++        check(11, false)
++        return
++    }
++    var k: usize = 0
++    while k < WORDS {
++        buffers[2][k] = if (k & 3) == 0 { @intCast(u32, 0xFFFFFFFF) } else if (k & 3) == 1 { @intCast(u32, 0) } else { random() }
++        k += 1
++    }
++    var round: u32 = 0
++    while round < 160 {
++        fill()
++        emptyRecord()
++        const width = 1 + below(30)
++        const height = 1 + below(20)
++        var push: [16]u32 = [16]u32{ width, height, below(300), 40 + below(20), @intCast(u32, RECORD), below(9), below(9), 0, 0, 0, 0, 0, 0, 0, 0, 0 }
++        // (Each bit of the round's number is a flag; every eighth round a
++        // colour.)
++        var flags: u32 = 0
++        if (round & 1) != 0 { flags |= layout.QUAD_BILINEAR }
++        if (round & 2) != 0 { flags |= layout.QUAD_OPAQUE }
++        if (round & 4) != 0 { flags |= layout.QUAD_MASKED }
++        if (round & 8) != 0 { flags |= if (round & 32) != 0 { layout.QUAD_HARD } else { layout.QUAD_EDGES } }
++        if (round & 16) != 0 { flags |= layout.QUAD_MATRIX }
++        if (round & 64) != 0 { flags |= layout.QUAD_REPLACES }
++        if round % 11 == 7 { flags = (flags | layout.QUAD_SOLID) & (layout.QUAD_SOLID | layout.QUAD_MASKED | layout.QUAD_EDGES | layout.QUAD_HARD) }
++        put(layout.Q_FLAGS, flags)
++        put(layout.Q_SOURCE, below(100))
++        put(layout.Q_SOURCE_STRIDE, 48)
++        put(layout.Q_COLOR, premultiplied())
++        put(layout.Q_ALPHA, if round % 3 == 0 { below(32769) } else { @intCast(u32, 32768) })
++        const turned = below(2) == 1
++        put(layout.Q_U, signedBelow(20 << 16))
++        put(layout.Q_U_ACROSS, if turned { signedBelow(3 << 16) } else { 32768 + below(3 << 16) })
++        put(layout.Q_U_DOWN, if turned { signedBelow(3 << 16) } else { @intCast(u32, 0) })
++        put(layout.Q_U_LOW, low())
++        put(layout.Q_V, signedBelow(20 << 16))
++        put(layout.Q_V_ACROSS, if turned { signedBelow(3 << 16) } else { @intCast(u32, 0) })
++        put(layout.Q_V_DOWN, 32768 + below(3 << 16))
++        put(layout.Q_V_LOW, low())
++        put(layout.Q_LEAST_X, below(4))
++        put(layout.Q_MOST_X, 20 + below(28))
++        put(layout.Q_LEAST_Y, below(4))
++        put(layout.Q_MOST_Y, 20 + below(28))
++        put(layout.Q_E, signedBelow(12 << 16))
++        put(layout.Q_E_ACROSS, if turned { signedBelow(65536) } else { @intCast(u32, 65536) })
++        put(layout.Q_E_DOWN, if turned { signedBelow(65536) } else { @intCast(u32, 0) })
++        put(layout.Q_E_LOW, if turned { low() } else { @intCast(u32, 0) })
++        put(layout.Q_F, signedBelow(12 << 16))
++        put(layout.Q_F_ACROSS, if turned { signedBelow(65536) } else { @intCast(u32, 0) })
++        put(layout.Q_F_DOWN, if turned { signedBelow(65536) } else { @intCast(u32, 65536) })
++        put(layout.Q_F_LOW, if turned { low() } else { @intCast(u32, 0) })
++        put(layout.Q_WIDE, below(25 << 16))
++        put(layout.Q_HIGH, below(25 << 16))
++        put(layout.Q_MASK, MASK_BYTES + below(64))
++        put(layout.Q_MASK_STRIDE, 40 + below(9))
++        var term: u32 = 0
++        while term < 20 {
++            put(layout.Q_MATRIX + term, if term % 5 == 4 { signedBelow(8192) } else { signedBelow(4 << 12) })
++            term += 1
++        }
++        reference.quad(&push, &buffers[0], &expected, &buffers[2])
++        check(12, dispatch(1, &push, width, height))
++        if !same() {
++            check(13, false)
++            if show {
++                say("  round ")
++                sayNumber(@intCast(usize, round))
++                say(" flags ")
++                sayHex(flags)
++                say("\n")
++            }
++            return
++        }
++        if show && (round == 1 || round == 13 || round == 31 || round == 0) {
++            say("quad of flags ")
++            sayHex(flags)
++            say(": ")
++            sayNumber(@intCast(usize, result.steps) * 100 / (@intCast(usize, width) * @intCast(usize, height)))
++            say(" hundredths of a wave's instruction a pixel\n")
++        }
++        round += 1
++    }
++    // What needs no reference. The picture's own pixels over a target of
++    // nothing, moved by whole pixels: nearest, and bilinear with every
++    // weight on one pixel.
++    var kind: u32 = 0
++    while kind < 6 {
++        fill()
++        emptyRecord()
++        put(layout.Q_FLAGS, if kind == 0 { @intCast(u32, 0) } else if kind == 1 { layout.QUAD_BILINEAR } else if kind == 2 { layout.QUAD_MASKED } else if kind == 3 { layout.QUAD_MASKED | layout.QUAD_BILINEAR } else if kind == 4 { layout.QUAD_MATRIX | layout.QUAD_REPLACES } else { layout.QUAD_EDGES })
++        put(layout.Q_SOURCE_STRIDE, 64)
++        put(layout.Q_ALPHA, 32768)
++        put(layout.Q_U, (3 << 16) + 32768)
++        put(layout.Q_U_ACROSS, 65536)
++        put(layout.Q_V, (2 << 16) + 32768)
++        put(layout.Q_V_DOWN, 65536)
++        put(layout.Q_MOST_X, 63)
++        put(layout.Q_MOST_Y, 63)
++        put(layout.Q_E, 32768)
++        put(layout.Q_E_ACROSS, 65536)
++        put(layout.Q_F, 32768)
++        put(layout.Q_F_DOWN, 65536)
++        put(layout.Q_WIDE, 32 << 16)
++        put(layout.Q_HIGH, 32 << 16)
++        put(layout.Q_MASK, MASK_BYTES)
++        put(layout.Q_MASK_STRIDE, 32)
++        var term: u32 = 0
++        while term < 4 {
++            put(layout.Q_MATRIX + term * 6, 4096)
++            term += 1
++        }
++        k = 0
++        while k < 256 {
++            buffers[2][@intCast(usize, MASK_BYTES / 4) + k] = if kind == 3 { @intCast(u32, 0) } else { @intCast(u32, 0xFFFFFFFF) }
++            k += 1
++        }
++        k = 0
++        while k < 1024 {
++            if kind != 3 { buffers[1][k] = 0 }
++            const wanted = buffers[0][(k / 32 + 2) * 64 + k % 32 + 3]
++            expected[k] = if kind == 3 { buffers[1][k] } else { wanted }
++            k += 1
++        }
++        while k < WORDS {
++            expected[k] = buffers[1][k]
++            k += 1
++        }
++        var push: [16]u32 = [16]u32{ 32, 32, 0, 32, @intCast(u32, RECORD), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
++        check(14, dispatch(1, &push, 32, 32))
++        if kind == 4 {
++            // (Colours taken apart from their alpha and put together again:
++            // within one.)
++            k = 0
++            var off: u32 = 0
++            while k < 1024 {
++                var shift: u32 = 0
++                while shift < 32 {
++                    const a = (buffers[1][k] >> shift) & 255
++                    const b = (expected[k] >> shift) & 255
++                    const apart = if a > b { a - b } else { b - a }
++                    if apart > off { off = apart }
++                    shift += 8
++                }
++                k += 1
++            }
++            check(15, off <= 1)
++        } else { check(@intCast(u8, 16 + kind), same()) }
++        kind += 1
++    }
++}
++
++// ---- The blur.
++
++// How often a pixel DISTANCE + REACH away lies in three boxes of WIDTH
++// pixels, one after the other.
++fn threeBoxes(width: usize, weights: [*]u32) -> usize {
++    var ones: [256]u32 = undefined
++    var k: usize = 0
++    while k < 256 {
++        ones[k] = if k < width { @intCast(u32, 1) } else { 0 }
++        k += 1
++    }
++    var length = width
++    var again: usize = 0
++    while again < 2 {
++        var next: [256]u32 = undefined
++        k = 0
++        while k < 256 {
++            var sum: u32 = 0
++            var j: usize = 0
++            while j < width {
++                if k >= j { sum += ones[k - j] }
++                j += 1
++            }
++            next[k] = sum
++            k += 1
++        }
++        ones = next
++        length += width - 1
++        again += 1
++    }
++    k = 0
++    while k < length {
++        weights[k] = ones[k]
++        k += 1
++    }
++    return length
++}
++
++fn testBlur() -> void {
++    if !compile(2, kernels.buildBlur) {
++        check(31, false)
++        return
++    }
++    var round: u32 = 0
++    while round < 12 {
++        fill()
++        const width = 1 + 2 * below(5)
++        const weights: [*]u32 = unsafe { @ptrFromInt([*]u32, @intFromPtr(&buffers[2])) }
++        const length = threeBoxes(@intCast(usize, width), weights)
++        const reach = @intCast(u32, length / 2)
++        const wide = 1 + below(40)
++        const high = 1 + below(24)
++        var push: [16]u32 = [16]u32{ wide, high, below(100), 64, below(100), 48, 1 + below(40), 1 + below(30), 0, 0, 0, 0, reach, 0, 0, 0 }
++        push[layout.BLUR_X] = signedBelow(6)
++        push[layout.BLUR_Y] = signedBelow(6)
++        push[layout.BLUR_FLAGS] = round & 3
++        reference.blur(&push, &buffers[0], &expected, &buffers[2])
++        check(32, dispatch(2, &push, wide, high))
++        check(33, same())
++        round += 1
++    }
++    // A row blurred against the boxes themselves: sums of 5 pixels three
++    // times, nothing beyond the row, rounded once at the end.
++    fill()
++    const weights: [*]u32 = unsafe { @ptrFromInt([*]u32, @intFromPtr(&buffers[2])) }
++    _ = threeBoxes(5, weights)
++    var push: [16]u32 = [16]u32{ 60, 1, 0, 60, 0, 60, 60, 1, 0, 0, 0, 0, 6, 0, 0, 0 }
++    var k: usize = 0
++    while k < 60 {
++        expected[k] = 0
++        k += 1
++    }
++    var shift: u32 = 0
++    while shift < 32 {
++        var sums: [80]u32 = undefined
++        k = 0
++        while k < 80 {
++            sums[k] = if k >= 10 && k < 70 { (buffers[0][k - 10] >> shift) & 255 } else { 0 }
++            k += 1
++        }
++        var again: usize = 0
++        while again < 3 {
++            var next: [80]u32 = undefined
++            k = 0
++            while k < 80 {
++                var sum: u32 = 0
++                var j: usize = 0
++                while j < 5 {
++                    if k + j >= 2 && k + j - 2 < 80 { sum += sums[k + j - 2] }
++                    j += 1
++                }
++                next[k] = sum
++                k += 1
++            }
++            sums = next
++            again += 1
++        }
++        k = 0
++        while k < 60 {
++            expected[k] |= ((sums[k + 10] + 63) / 125) << shift
++            k += 1
++        }
++        shift += 8
++    }
++    check(34, dispatch(2, &push, 60, 1))
++    check(35, same())
++}
++
++pub fn main(arguments: [][*]const u8) -> u8 {
++    show = arguments.length > 1
++    testSprite()
++    testQuad()
++    testBlur()
++    if failed != 0 { return failed }
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 9f2a33713..c03195109 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -747,6 +747,7 @@ run 782_priv_log_line_runtime "the line of the kernel's log that says who ran wh
+ run 783_kernel_system_program_runtime "which programs are brixOS's own (system_program.mlx, Process.setProgram, channel.Peer), built for the host over the kernel's tree, process table and channels: a file in /system/programs that is user 0's alone, not a name, a path, a second name elsewhere, a link or an interpreter; a channel end says what its holder was when it took it, loses that when the holder replaces its program by another's, and a pid used again inherits nothing"
+ run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
+ run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
++run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
+ # The kernel's code over memory of the test's own: a copy of projects/brix's
+ # modules in which two things are changed, each in one place. The kernel's
+ # view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
+-- 
+2.43.0
+
