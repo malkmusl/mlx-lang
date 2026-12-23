@@ -418,8 +418,8 @@ static void content()
 // Boxes as WebKit draws them: a rounded border is a fill of the whole box
 // with the box within it cut out, each side for itself; an arrow is two
 // turned strokes; a hairline is a path. Buttons, a veil, colours in a stack.
-// White on a coloured band of a light page: a field to write in turns, a
-// button stays; and both on a dark page.
+// White on a coloured band of a light page and on a dark page: a field to
+// write in turns, a button stays.
 static void fields()
 {
     auto draw = [](SkCanvas& canvas, const SkRect& piece, SkColor paper) {
@@ -439,7 +439,8 @@ static void fields()
     expect(page.at(570, 30) == white && ink(page, 590, 43, 14) == 0xFF1D70B8, "a white button on it stays");
     Page dark(800, 300);
     dark.paint([&](SkCanvas& canvas, const SkRect& piece) { draw(canvas, piece, 0xFF16181D); });
-    expect(dark.at(300, 25) == white && dark.at(340, 30) == white && dark.at(570, 30) == white && dark.at(5, 5) == 0xFF1D70B8, "a dark page's fields stay");
+    expect(tone(dark.at(300, 25)).l < 0.35f && tone(dark.at(340, 30)).l < 0.35f && contrast(ink(dark, 28, 43, 14), dark.at(300, 25)) >= 7, "a dark page's white fields turn too", tone(dark.at(300, 25)).l, 0.35);
+    expect(dark.at(570, 30) == white && dark.at(5, 5) == 0xFF1D70B8, "its white button stays");
 }
 
 static void boxes()
@@ -685,6 +686,62 @@ static void shadows()
     expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l, "a shadow is a shadow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
     page.paint(painter(0xFFFFFFFF, 6));
     expect(tone(page.at(200, 95)).l <= tone(page.at(5, 5)).l + 0.01f, "a white shadow does not glow", tone(page.at(200, 95)).l, tone(page.at(5, 5)).l);
+}
+
+// White on white, told from it by its shadow alone (a menu, a dialog): what
+// floats is lighter than the page in the dark, and stays so when a piece is
+// painted again.
+static void floating()
+{
+    auto painter = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 600, 400), white);
+        SkPaint paint;
+        paint.setAntiAlias(true);
+        paint.setImageFilter(SkImageFilters::DropShadowOnly(0, 6, 9, 9, 0x59000000, nullptr));
+        canvas.drawRect(box(40, 60, 200, 160), paint);
+        fill(canvas, piece, box(40, 60, 200, 160), white);
+        text(canvas, 60, 100, 15, 0xFF282D37, 6);
+        // (The same without one: one with the page.)
+        fill(canvas, piece, box(320, 60, 200, 160), white);
+    };
+    Page page(600, 400);
+    page.paint(painter);
+    SkColor menu = page.at(60, 80), ground = page.at(5, 5);
+    expect(tone(menu).l > tone(ground).l + 0.03f && tone(menu).l < 0.36f, "a menu on the page is above it", tone(menu).l, tone(ground).l + 0.03);
+    expect(contrast(ink(page, 60, 100, 15), menu) >= 7, "what stands in it", contrast(ink(page, 60, 100, 15), menu), 7);
+    expect(page.at(420, 140) == ground, "a white box without a shadow is the page");
+    page.paint(painter, box(100, 150, 300, 200));
+    expect(page.at(160, 190) == menu && page.at(300, 190) == ground, "a menu painted again in part");
+}
+
+// The rim of a white card on a photo; a white button on a band that became
+// deeper; a line painted as a gradient.
+static void rims()
+{
+    auto photograph = picture(0xFF6A4E4D);
+    Page page(800, 600);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        canvas.drawImageRect(photograph, box(0, 0, 800, 200), SkSamplingOptions());
+        rounded(canvas, box(460, 40, 300, 134), 0xFFD7DCE1);
+        rounded(canvas, box(461, 41, 298, 132), white);
+        text(canvas, 480, 80, 15, 0xFF282D37, 8);
+        SkPaint paint;
+        SkColor4f grey = SkColor4f::FromColor(0xFFD1D6DB), none = grey;
+        none.fA = 0;
+        paint.setShader(fade({ 400, 220 }, { 400, 380 }, { none, grey, none }));
+        canvas.drawRect(box(400, 220, 1, 160), paint);
+        fill(canvas, piece, box(0, 400, 800, 200), 0xFFFF7A1A);
+        rounded(canvas, box(30, 440, 150, 40), white, 20);
+        text(canvas, 63, 465, 14, black, 6);
+    });
+    expect(tone(page.at(700, 100)).l < 0.35f, "a card on a photo is dark", tone(page.at(700, 100)).l, 0.35);
+    float rim = contrast(page.at(460, 100), page.at(700, 100));
+    expect(rim > 1.05f && rim < 2, "its rim is a fine one", rim, 2);
+    float line = contrast(page.at(400, 300), page.at(300, 300));
+    expect(line > 1.05f && line < 2, "a line that is a gradient stays a line", line, 2);
+    expect(tone(page.at(400, 500)).l < 0.55f, "a glaring band is deeper", tone(page.at(400, 500)).l, 0.55);
+    expect(page.at(50, 450) == white && ink(page, 63, 465, 14) == black, "a white button on it stays");
 }
 
 // A page of all kinds, for the pieces and the times.
@@ -988,6 +1045,8 @@ int main(int count, char** arguments)
     fades();
     groups();
     shadows();
+    floating();
+    rims();
     pieces();
     layersApart();
     wholeLayers();

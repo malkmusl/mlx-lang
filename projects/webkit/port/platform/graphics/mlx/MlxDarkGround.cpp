@@ -26,6 +26,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/effects/SkImageFilters.h>
 #include "src/core/SkRecord.h"
 #include "src/core/SkRecords.h"
+#include "src/core/SkTextBlobPriv.h"
 #include "src/shaders/SkShaderBase.h"
 #include "src/shaders/gradients/SkGradientBaseShader.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
@@ -207,6 +208,10 @@ struct Draw {
     int group { none };
     int note { none };
     int fade { none };
+    // The last of the shadows painted for it, just before; the box that it
+    // is the rim of, painted just after.
+    int shadow { none };
+    int rimOf { none };
     Kind kind;
     bool translucent { false };
     // Ends at the recording's edge, so it may go on in the layer (a fill is
@@ -237,6 +242,9 @@ struct Draw {
     SkPoint middle;
     float width { 0 };
     float height { 0 };
+    // A text's first word and last.
+    float starts { 0 };
+    float ends { 0 };
     SkColor4f color;
     // As seen (opaque), before and now: what it is as a ground.
     SkColor4f author;
@@ -277,10 +285,18 @@ SkColor4f between(const SkColor4f& one, const SkColor4f& other, float part)
     return { one.fR + (other.fR - one.fR) * part, one.fG + (other.fG - one.fG) * part, one.fB + (other.fB - one.fB) * part, one.fA + (other.fA - one.fA) * part };
 }
 
+// Whether the edges of the two are nowhere farther apart than FAR.
+bool around(const SkRect& one, const SkRect& other, float far)
+{
+    return std::abs(one.fLeft - other.fLeft) <= far && std::abs(one.fTop - other.fTop) <= far && std::abs(one.fRight - other.fRight) <= far && std::abs(one.fBottom - other.fBottom) <= far;
+}
+
 SkColor4f opaque(const SkColor4f& color)
 {
     return { color.fR, color.fG, color.fB, 1 };
 }
+
+struct AreaFacts;
 
 class Pass {
 public:
@@ -437,10 +453,12 @@ private:
     // --- The second: the colours.
     SkRect inLayer(const SkRect& rect) const { return SkRect::MakeLTRB((rect.fLeft + m_where.rect.fLeft) * m_css, (rect.fTop + m_where.rect.fTop) * m_css, (rect.fRight + m_where.rect.fLeft) * m_css, (rect.fBottom + m_where.rect.fTop) * m_css); }
     MlxDarkPlace placeOf(Draw&);
-    bool isBanded(const Draw&, const MlxDarkPlace&);
+    AreaFacts factsOf(const Draw&, const SkColor4f& color, const SkColor4f& author);
+    bool joinsField(const Draw&, const MlxDarkPlace&);
     MlxDarkPlace placeAt(int draw, float x, float y);
     void resolve(int);
     void resolveArea(Draw&, const MlxDarkPlace&);
+    bool floats(const Draw&);
     void resolveInk(Draw&, const MlxDarkPlace&);
     void resolveLine(int, const MlxDarkPlace&);
     void resolveShadow(Draw&, const MlxDarkPlace&);
@@ -680,6 +698,8 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
     draw.area = visible;
     if (!draw.area.intersect(m_bounds))
         return nullptr;
+    draw.starts = draw.area.fLeft;
+    draw.ends = draw.area.fRight;
     draw.group = m_state.group;
     draw.note = m_note;
     draw.width = device.width() * m_css;
@@ -709,6 +729,13 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
             case 2: draw.middle.fX = visible.fLeft + half; break;
             default: draw.middle.fX = visible.fRight - half; break;
             }
+        }
+        // (A frame is of the box that it holds, which may end within it: not
+        // of the picture around both.)
+        if (draw.kind == Kind::Line) {
+            int inside = groundAt(hole.centerX(), hole.centerY());
+            if (inside != none && m_draws[inside].kind == Kind::Area && around(m_draws[inside].area, hole, 3 / m_css))
+                draw.middle = { hole.centerX(), hole.centerY() };
         }
     } else
         draw.hole.setEmpty();
@@ -744,8 +771,8 @@ void Pass::finish(Draw& draw, bool ground, const SkPath* path)
             // (On its middle line, as a button's name.)
             if (std::abs(draw.area.centerY() - below.area.centerY()) * m_css <= 5) {
                 below.named = true;
-                below.before = std::min(below.before, (draw.area.fLeft - below.area.fLeft) * m_css);
-                below.after = std::min(below.after, (below.area.fRight - draw.area.fRight) * m_css);
+                below.before = std::min(below.before, (draw.starts - below.area.fLeft) * m_css);
+                below.after = std::min(below.after, (below.area.fRight - draw.ends) * m_css);
             }
         } else if (draw.kind == Kind::Line)
             ++below.lines;
@@ -758,6 +785,15 @@ void Pass::finish(Draw& draw, bool ground, const SkPath* path)
             if (std::min({ own.fR, own.fG, own.fB }) > 0.92f && own.fR + own.fG + own.fB > its.fR + its.fG + its.fB + 0.02f)
                 ++below.lighter;
         }
+    }
+    if (int last = static_cast<int>(&draw - m_draws.data()) - 1; last >= 0 && draw.kind == Kind::Area && draw.width >= 48 && draw.height >= 24) {
+        auto& before = m_draws[last];
+        if (before.kind == Kind::Shadow && !before.hole.isEmpty() && around(before.hole, draw.area, 3 / m_css))
+            draw.shadow = last;
+        // (A round border first, then what it holds, is how WebCore keeps
+        // the one from shining through at the other's edge.)
+        else if ((before.kind == Kind::Sign || before.kind == Kind::Line) && draw.ground != last && before.fade == none && draw.fade == none && before.area != draw.area && before.area.contains(draw.area) && around(before.area, draw.area, 6 / m_css))
+            before.rimOf = last + 1;
     }
     // (A drawing's shapes are nobody's ground: the drawing is.)
     if (draw.kind != Kind::Drawing && draw.note != none && m_notes[draw.note].kind == MlxDarkNote::VectorImage)
@@ -777,9 +813,15 @@ bool Pass::special(const SkPaint& paint, const SkRect& local)
         return true;
     }
     if (paint.getImageFilter() || paint.getMaskFilter()) {
-        if (auto* draw = add(Kind::Shadow, local, paint.getColor4f(), mode))
+        // (What a box's shadow leaves out is the box; or it is painted under
+        // the whole of it.)
+        SkRect box = m_state.hole;
+        if (!box.intersect(m_state.clip) || !box.intersect(m_bounds))
+            box.setEmpty();
+        if (auto* draw = add(Kind::Shadow, local, paint.getColor4f(), mode)) {
+            draw->hole = box.isEmpty() ? draw->area : box;
             finish(*draw, false);
-        else {
+        } else {
             // (A box's shadow is painted far beside it and moved there by
             // the filter: it lies where the clip lets it.)
             Draw shadow;
@@ -789,6 +831,7 @@ bool Pass::special(const SkPaint& paint, const SkRect& local)
             shadow.area = m_state.clip;
             shadow.group = m_state.group;
             shadow.note = m_note;
+            shadow.hole = box;
             if (!shadow.area.isEmpty()) {
                 shadow.ground = groundAt(shadow.area.centerX(), shadow.area.centerY());
                 m_draws.push_back(shadow);
@@ -1009,7 +1052,7 @@ void Pass::sign(const SkPaint& paint, const SkRect& rect, const SkPath* path)
     float thin = std::min(rect.width(), rect.height()) * scale * m_css;
     if (strokes)
         outer.outset(paint.getStrokeWidth() / 2, paint.getStrokeWidth() / 2);
-    else if (path && thin <= 4 && std::max(rect.width(), rect.height()) * scale * m_css >= 24 * thin) {
+    else if (path && thin <= 8 && std::max(rect.width(), rect.height()) * scale * m_css >= (thin <= 4 ? 24 : 40) * thin) {
         // What is long and thin is a line, whatever draws it (a border's side
         // is a box with slanting ends).
         box(paint, rect);
@@ -1026,10 +1069,7 @@ void Pass::sign(const SkPaint& paint, const SkRect& rect, const SkPath* path)
         return;
     if (path && draw->ground != none && draw->width >= 10 && draw->height >= 10) {
         // A ring that runs along the edge of what it lies on: a border.
-        auto& area = m_draws[draw->ground].area;
-        float far = 6 / m_css;
-        bool along = std::abs(area.fLeft - draw->area.fLeft) <= far && std::abs(area.fTop - draw->area.fTop) <= far && std::abs(area.fRight - draw->area.fRight) <= far && std::abs(area.fBottom - draw->area.fBottom) <= far;
-        if (along && (strokes || !path->contains(rect.centerX(), rect.centerY()))) {
+        if (around(m_draws[draw->ground].area, draw->area, 6 / m_css) && (strokes || !path->contains(rect.centerX(), rect.centerY()))) {
             draw->kind = Kind::Line;
             finish(*draw, false);
             return;
@@ -1054,19 +1094,49 @@ void Pass::operator()(SkRecords::DrawTextBlob* op)
     if (special(op->paint, op->blob->bounds().makeOffset(op->x, op->y)) || (op->paint.getAlphaf() <= 0.002f && !op->paint.getShader()))
         return;
     auto bounds = op->blob->bounds().makeOffset(op->x, op->y);
+    // Its font, and where the words themselves begin and end on their line.
     float size = 16;
     bool bold = false;
-    SkTextBlob::Iter runs(*op->blob);
-    SkTextBlob::Iter::ExperimentalRun run;
-    if (runs.experimentalNext(&run)) {
-        size = run.font.getSize();
-        if (auto* typeface = run.font.getTypeface())
-            bold = typeface->fontStyle().weight() >= SkFontStyle::kSemiBold_Weight;
+    bool level = true;
+    float line = 0;
+    float starts = SK_ScalarInfinity;
+    float ends = -SK_ScalarInfinity;
+    for (SkTextBlobRunIterator run(op->blob.get()); !run.done(); run.next()) {
+        bool first = starts > ends;
+        if (first) {
+            size = run.font().getSize();
+            if (auto* typeface = run.font().getTypeface())
+                bold = typeface->fontStyle().weight() >= SkFontStyle::kSemiBold_Weight;
+        }
+        bool across = run.positioning() == SkTextBlobRunIterator::kHorizontal_Positioning;
+        if (!run.glyphCount() || !(across || run.positioning() == SkTextBlobRunIterator::kFull_Positioning)) {
+            level = false;
+            break;
+        }
+        auto* places = run.pos();
+        unsigned last = run.glyphCount() - 1;
+        float y = run.offset().y() + (across ? 0 : places[1]);
+        if (first)
+            line = y;
+        level = level && std::abs(y - line) < 0.5f && (across || std::abs(places[2 * last + 1] - places[1]) < 0.5f);
+        float x = run.offset().x();
+        float begins = x + places[0];
+        float closes = x + places[across ? last : 2 * last];
+        starts = std::min({ starts, begins, closes });
+        ends = std::max({ ends, begins, closes });
     }
-    // (The bounds are the font's largest glyph's: the text's own height.)
-    if (bounds.height() > size * 1.5f && std::abs(run.positions ? run.positions[0].fY : 0) < 0.5f) {
-        bounds.fTop = op->y - size * 0.8f;
-        bounds.fBottom = op->y + size * 0.2f;
+    // (The bounds are the font's largest glyph's: the text's own height, and
+    // the last letter's width about.)
+    if (level) {
+        if (bounds.height() > size * 1.5f) {
+            bounds.fTop = op->y + line - size * 0.8f;
+            bounds.fBottom = op->y + line + size * 0.2f;
+        }
+        starts = std::max(op->x + starts, bounds.fLeft);
+        ends = std::clamp(op->x + ends + size * 0.6f, starts, std::max(starts, bounds.fRight));
+    } else {
+        starts = bounds.fLeft;
+        ends = bounds.fRight;
     }
     auto mode = op->paint.asBlendMode().value_or(SkBlendMode::kSrcOver);
     auto* draw = add(Kind::Ink, bounds, op->paint.getColor4f(), mode);
@@ -1075,6 +1145,9 @@ void Pass::operator()(SkRecords::DrawTextBlob* op)
     float scale = std::max(std::abs(m_state.matrix.getScaleY()), std::abs(m_state.matrix.getSkewY()));
     draw->height = size * scale * m_css;
     draw->bold = bold;
+    auto words = m_state.matrix.mapRect(SkRect::MakeLTRB(starts, bounds.fTop, ends, bounds.fBottom));
+    draw->starts = std::clamp(words.fLeft, draw->area.fLeft, draw->area.fRight);
+    draw->ends = std::clamp(words.fRight, draw->starts, draw->area.fRight);
     if (auto* shader = op->paint.getShader()) {
         SkMatrix inner;
         sk_sp<SkShader> wrapped = as_SB(shader)->makeAsALocalMatrixShader(&inner);
@@ -1438,31 +1511,6 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
     return place;
 }
 
-// Whether DRAW lies in PLACE on an area that stayed (a coloured band, a dark
-// panel) in a page that did not.
-bool Pass::isBanded(const Draw& draw, const MlxDarkPlace& place)
-{
-    if (place.picture || !sameColor(place.author, place.shown))
-        return false;
-    for (int below = draw.ground; below != none; below = m_draws[below].ground) {
-        auto& area = m_draws[below];
-        if (area.kind != Kind::Area && area.kind != Kind::Sign)
-            return false;
-        if (!sameColor(area.author, area.shown))
-            return true;
-        // (The ground of all: a dark page.)
-        bool wide = area.cutLeft || area.cutRight || area.area.width() >= 0.9f * m_bounds.width();
-        bool high = area.cutTop || area.cutBottom || area.area.height() >= 0.9f * m_bounds.height();
-        if (wide && high)
-            return false;
-        if (area.ground == none) {
-            auto under = placeOf(area);
-            return !sameColor(under.author, under.shown);
-        }
-    }
-    return false;
-}
-
 void Pass::setPaint(int index, const std::function<void(SkPaint&)>& change)
 {
     struct Changer {
@@ -1612,11 +1660,18 @@ struct AreaFacts {
     // Words are on its middle line; at its start, with room after them.
     bool named { false };
     bool begun { false };
-    // On a band (a field) that stayed in a page that turned.
-    bool banded { false };
+    // As high as a field to write in and right beside it.
+    bool joined { false };
     // The whole layer's.
     float opacity { 1 };
 };
+
+// A field to write in, light on what stayed: long and low, empty or with
+// words at its start (in the middle: a button, white to be seen).
+static bool isField(const AreaFacts& area, const MlxDarkPlace& place, const MlxDarkTone& own)
+{
+    return (area.alone || area.begun || (!area.named && !place.picture)) && area.width >= 100 && area.height >= 20 && area.height <= 64 && area.width >= 3 * area.height && area.color.fA >= 0.85f && own.l > 0.9f;
+}
 
 // What it is for; nothing: it stays.
 static std::optional<MlxDarkRole> roleOf(const AreaFacts& area, const MlxDarkPlace& place, MlxDarkPalette& palette)
@@ -1628,16 +1683,21 @@ static std::optional<MlxDarkRole> roleOf(const AreaFacts& area, const MlxDarkPla
     MlxDarkTone own = palette.tone(opaque(color));
     if (sameColor(place.author, place.shown)) {
         // On a dark ground, a photo or a field that stayed: only what is
-        // light, covers it and is large (or a band across it) turns.
-        // Or a field to write in, on a light page's coloured band: long and
-        // low, empty or with words at its start (in the middle: a button,
-        // white to be seen).
+        // light, covers it and is large (or a band across it) turns, a field
+        // to write in, on a dark page's ground as on a coloured band, and
+        // the button that is one with it.
         bool large = (width >= 160 && height >= 64 && width * height >= 24000) || (width >= 480 && height >= 24 && width >= area.whole * 0.6f && !area.alone);
-        bool field = area.banded && (area.alone || area.begun || !area.named) && width >= 100 && height >= 20 && height <= 64 && width >= 3 * height && own.l > 0.9f;
+        bool field = area.joined || isField(area, place, own);
         if (!(large || field) || color.fA < 0.85f || own.l < 0.8f || (own.chroma() > 0.09f && !area.faded))
             return { };
         return MlxDarkRole::Section;
     }
+    // On a strong colour that only became deeper, a white button is still
+    // one, and stands as it does on such a colour that stayed.
+    MlxDarkTone before = palette.tone(place.author);
+    MlxDarkTone now = palette.tone(place.shown);
+    if (!place.picture && before.chroma() > 0.1f && now.chroma() > 0.08f && now.l >= 0.4f && now.l < before.l && !(width >= 160 && height >= 64 && width * height >= 24000))
+        return { };
     // A veil over a part of the page darkens it still.
     float alpha = color.fA * area.opacity;
     if (!area.faded && alpha < 0.85f && alpha >= 0.15f && own.l < 0.8f && isNeutral(own) && width >= 240 && height >= 120)
@@ -1661,6 +1721,94 @@ static std::optional<MlxDarkRole> roleOf(const AreaFacts& area, const MlxDarkPla
     return MlxDarkRole::Object;
 }
 
+// The colour a drop shadow's filter gives (GraphicsContextSkia's), and
+// whether it blurs.
+static bool shadowColor(const SkImageFilter* filter, SkColor& color, bool& blurs)
+{
+    for (int depth = 0; filter && depth < 6; ++depth) {
+        SkColorFilter* node = nullptr;
+        if (filter->isColorFilterNode(&node)) {
+            sk_sp<SkColorFilter> held(node);
+            SkBlendMode mode;
+            if (!held->asAColorMode(&color, &mode))
+                return false;
+            // (An inset one: the colour outside, a black shadow within.)
+            auto* inner = filter->countInputs() ? filter->getInput(0) : nullptr;
+            SkColor other;
+            bool blursWithin = inner != nullptr;
+            if (inner && shadowColor(inner, other, blursWithin))
+                blurs = blursWithin;
+            else {
+                // (A blur by nothing is a blur by its type: does it spread?)
+                auto box = SkRect::MakeWH(100, 100);
+                blurs = inner && inner->computeFastBounds(box).width() > box.width() + 0.5f;
+            }
+            return true;
+        }
+        filter = filter->countInputs() ? filter->getInput(0) : nullptr;
+    }
+    return false;
+}
+
+// Whether DRAW, a box, casts a blurred shadow: it floats.
+bool Pass::floats(const Draw& draw)
+{
+    for (int index = draw.shadow; index >= 0 && index > draw.shadow - 6 && m_draws[index].kind == Kind::Shadow; --index) {
+        auto& shadow = m_draws[index];
+        if (!around(shadow.hole, draw.area, 3 / m_css))
+            break;
+        const SkImageFilter* filter = nullptr;
+        setPaint(shadow.record, [&](SkPaint& paint) { filter = paint.getImageFilter(); });
+        SkColor word = mlxDarkWord(shadow.color);
+        bool blurs = true;
+        if (filter && !shadowColor(filter, word, blurs))
+            continue;
+        if (blurs && SkColorGetA(word) >= 8)
+            return true;
+    }
+    return false;
+}
+
+AreaFacts Pass::factsOf(const Draw& draw, const SkColor4f& color, const SkColor4f& author)
+{
+    AreaFacts facts { color, author };
+    // An edge that the recording cuts: how far it goes on is not known.
+    facts.width = draw.cutLeft || draw.cutRight ? 100000 : draw.width;
+    facts.height = draw.cutTop || draw.cutBottom ? 100000 : draw.height;
+    facts.whole = m_where.layer.isEmpty() ? m_bounds.width() * m_css : m_where.layer.width() * m_css;
+    facts.cut = draw.cutLeft && draw.cutTop && draw.cutRight && draw.cutBottom;
+    facts.faded = draw.fade != none;
+    facts.masked = isMasked(draw.group);
+    facts.lighter = draw.lighter;
+    facts.alone = !draw.texts && !draw.others && !draw.lines;
+    facts.named = draw.named;
+    facts.begun = draw.named && draw.after >= 2 * draw.before + 8;
+    facts.opacity = m_where.opacity;
+    return facts;
+}
+
+// Whether DRAW, small and light on PLACE, is as high as a field to write in
+// that lies there and begins where that ends: a search's button.
+bool Pass::joinsField(const Draw& draw, const MlxDarkPlace& place)
+{
+    if (draw.fade != none || draw.width > 72 || draw.height < 20 || draw.height > 64)
+        return false;
+    int own = static_cast<int>(&draw - m_draws.data());
+    int last = std::min(own + 8, static_cast<int>(m_draws.size()) - 1);
+    for (int index = std::max(own - 8, 0); index <= last; ++index) {
+        auto& other = m_draws[index];
+        if (index == own || other.kind != Kind::Area || other.ground != draw.ground || other.fade != none)
+            continue;
+        if (std::abs(other.area.fTop - draw.area.fTop) * m_css > 1.5f || std::abs(other.area.fBottom - draw.area.fBottom) * m_css > 1.5f)
+            continue;
+        if (std::min(std::abs(other.area.fRight - draw.area.fLeft), std::abs(draw.area.fRight - other.area.fLeft)) * m_css > 3)
+            continue;
+        if (isField(factsOf(other, other.color, mlxDarkOver(other.color, place.author)), place, m_palette.tone(opaque(other.color))))
+            return true;
+    }
+    return false;
+}
+
 void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
 {
     float outside = groupAlpha(draw.group);
@@ -1681,20 +1829,8 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
         }
         return;
     }
-    AreaFacts facts { color, draw.author };
-    // An edge that the recording cuts: how far it goes on is not known.
-    facts.width = draw.cutLeft || draw.cutRight ? 100000 : draw.width;
-    facts.height = draw.cutTop || draw.cutBottom ? 100000 : draw.height;
-    facts.whole = m_where.layer.isEmpty() ? m_bounds.width() * m_css : m_where.layer.width() * m_css;
-    facts.cut = draw.cutLeft && draw.cutTop && draw.cutRight && draw.cutBottom;
-    facts.faded = draw.fade != none;
-    facts.masked = isMasked(draw.group);
-    facts.lighter = draw.lighter;
-    facts.alone = !draw.texts && !draw.others && !draw.lines;
-    facts.named = draw.named;
-    facts.begun = draw.named && draw.after >= 2 * draw.before + 8;
-    facts.banded = isBanded(draw, place);
-    facts.opacity = m_where.opacity;
+    auto facts = factsOf(draw, color, draw.author);
+    facts.joined = sameColor(place.author, place.shown) && joinsField(draw, place);
     auto wanted = roleOf(facts, place, m_palette);
     auto word = mlxDarkWord(draw.author);
     auto* before = draw.translucent || draw.fade != none ? nullptr : remembered(draw, word);
@@ -1714,14 +1850,26 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
         return;
     auto role = *wanted;
     if (draw.fade != none) {
-        resolveFade(draw, place, role);
+        // (Some draw their lines as gradients.)
+        resolveFade(draw, place, std::min(draw.width, draw.height) <= 4 ? MlxDarkRole::Line : role);
         return;
     }
     SkColor4f result;
     if (before)
         result = SkColor4f::FromColor(before->shown);
-    else
+    else {
         result = m_palette.color(color, role, place.author, place.shown);
+        // Paper on the same paper: seen by its shadow alone, which a dark
+        // page does not show. What floats is lighter there; what does not is
+        // one with it.
+        if (color.fA >= 0.85f && !place.picture && sameColor(draw.author, place.author) && !sameColor(place.author, place.shown)) {
+            if (draw.shadow != none && floats(draw)) {
+                result = mlxDarkRaised(place.shown);
+                result.fA = color.fA;
+            } else if (color.fA >= 0.998f)
+                result = place.shown;
+        }
+    }
     if (!sameColor(result, color) || std::abs(result.fA - color.fA) > 0.002f) {
         draw.shown = mlxDarkOver(result, place.shown);
         result.fA = std::min(1.f, result.fA / std::max(outside, 0.01f));
@@ -1811,35 +1959,6 @@ void Pass::resolveLine(int index, const MlxDarkPlace& place)
         result.fA = std::min(1.f, result.fA / std::max(outside, 0.01f));
         setColor(draw.record, result);
     }
-}
-
-// The colour a drop shadow's filter gives (GraphicsContextSkia's), and
-// whether it blurs.
-static bool shadowColor(const SkImageFilter* filter, SkColor& color, bool& blurs)
-{
-    for (int depth = 0; filter && depth < 6; ++depth) {
-        SkColorFilter* node = nullptr;
-        if (filter->isColorFilterNode(&node)) {
-            sk_sp<SkColorFilter> held(node);
-            SkBlendMode mode;
-            if (!held->asAColorMode(&color, &mode))
-                return false;
-            // (An inset one: the colour outside, a black shadow within.)
-            auto* inner = filter->countInputs() ? filter->getInput(0) : nullptr;
-            SkColor other;
-            bool blursWithin = inner != nullptr;
-            if (inner && shadowColor(inner, other, blursWithin))
-                blurs = blursWithin;
-            else {
-                // (A blur by nothing is a blur by its type: does it spread?)
-                auto box = SkRect::MakeWH(100, 100);
-                blurs = inner && inner->computeFastBounds(box).width() > box.width() + 0.5f;
-            }
-            return true;
-        }
-        filter = filter->countInputs() ? filter->getInput(0) : nullptr;
-    }
-    return false;
 }
 
 void Pass::resolveShadow(Draw& draw, const MlxDarkPlace& place)
@@ -2052,6 +2171,15 @@ void Pass::resolve(int index)
         }
     }
     auto place = placeOf(draw);
+    if (draw.rimOf != none) {
+        // A line of the box within, not of what lies around both.
+        auto [x, y] = m_draws[draw.rimOf].middle;
+        auto within = placeAt(draw.rimOf, x, y);
+        if (!within.picture && !sameColor(within.author, within.shown)) {
+            place = within;
+            draw.kind = Kind::Line;
+        }
+    }
     if (auto* group = darkeningGroup(draw.group); group && !keptGroup(draw.group)) {
         // Ink on paper by multiplying; on a dark ground by its opposite,
         // screen, with turned colours. A picture comes without its paper

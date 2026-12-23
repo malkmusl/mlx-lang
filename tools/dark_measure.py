@@ -49,6 +49,7 @@ Demands (data-dark="A; B"), each of the element's own rectangle:
   hue N                 its ground's hue as before, within N degrees
   mark N                what is drawn in it (a logo, an icon) has N:1
                         against the ground around it
+  faint N               and no more than N:1
   mark-hue N            that mark's hue as before, within N degrees
   no-glare [P]          at most P (10) percent of it bright
   shadow                its shadow no lighter than the page farther out
@@ -512,13 +513,14 @@ def demand(before, after, items, item, words):
         turn = hue_apart(old, new)
         kept = chroma(new) >= 0.012 or chroma(old) < 0.012
         return turn <= value and kept, "%.0f degrees, #%02x%02x%02x, was #%02x%02x%02x" % ((turn,) + new + old)
-    if name in ("mark", "mark-hue"):
+    if name in ("mark", "faint", "mark-hue"):
         found = mark(before, after, item)
         if not found:
             return False, "nothing drawn in it"
         old, new, _, around = found
-        if name == "mark":
-            return contrast(new, around) >= 0.95 * value, "%.1f:1, #%02x%02x%02x on #%02x%02x%02x" % ((contrast(new, around),) + new + around)
+        if name != "mark-hue":
+            seen = contrast(new, around)
+            return (seen >= 0.95 * value if name == "mark" else seen <= value), "%.1f:1, #%02x%02x%02x on #%02x%02x%02x" % ((seen,) + new + around)
         turn = hue_apart(old, new)
         return turn <= value and (chroma(new) >= 0.012 or chroma(old) < 0.012), "%.0f degrees, #%02x%02x%02x, was #%02x%02x%02x" % ((turn,) + new + old)
     if name == "shadow":

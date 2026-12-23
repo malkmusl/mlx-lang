@@ -11,6 +11,8 @@
 //   as far from it as the author had it. Saturated and dark areas stay.
 //   What bears a few words (a button, a tag) is lifted above its ground
 //   too, also when the author's grey is a neutral: as dark designs have it.
+//   What floats over paper of its own colour is lighter than that, and what
+//   lies on it as much.
 // - A grey veil that dims a light page dims the dark one.
 // - Ink (text, icons). Its contrast to what lies beneath it is kept: at
 //   least LEAST (4.5 for small text, 3 for large and for icons), never less
@@ -63,6 +65,11 @@ enum class MlxDarkRole : uint8_t {
 // COLOR is judged as it looks there, and the answer looks right there: its
 // alpha is the author's, or more when no colour would do.
 SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole, const SkColor4f& authorGround, const SkColor4f& ground);
+
+// The paper of what floats over GROUND (as it is painted) and has its colour:
+// a menu, a dialog, a card, of which the author shows a shadow. On white it
+// is the desktop's own raised surface, #282b36.
+SkColor4f mlxDarkRaised(const SkColor4f& ground);
 
 // COLOR with at least CONTRAST to GROUND, its hue kept: for ink that the
 // author left unreadable on a dark ground of his own.

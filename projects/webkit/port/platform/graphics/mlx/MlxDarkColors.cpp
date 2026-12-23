@@ -169,6 +169,20 @@ static MlxDarkTone toneOf(float l, float a, float b)
     return mlxDarkTone({ toEncoded(rgb.r), toEncoded(rgb.g), toEncoded(rgb.b), 1 });
 }
 
+// What floats is so much lighter than the paper beneath it; not beyond the
+// lightness that ink still stands out from.
+static constexpr float raise = 0.045f;
+static constexpr float highest = 0.34f;
+
+// How much the paper AUTHORGROUND, painted as GROUND, is raised.
+static float raisedBy(const MlxDarkTone& authorGround, const MlxDarkTone& ground)
+{
+    if (authorGround.l < paper || authorGround.chroma() > 0.03f)
+        return 0;
+    float by = ground.l - paperLightness(authorGround.l);
+    return by > 0.01f && by < 0.12f ? by : 0;
+}
+
 // (L, A, B) with the desktop's slight blue as far as the author's colour,
 // of CHROMA, has no hue of its own.
 static MlxDarkTone tinted(float l, float a, float b, float chroma)
@@ -193,8 +207,18 @@ static MlxDarkTone section(const MlxDarkTone& color, const MlxDarkTone& authorGr
     if (color.l <= mix(darkSection, darkField, saturated))
         return color;
     // (A large saturated field: not glaring, deep in its hue.)
-    float l = mix(sectionLightness(color.l), mix(0.5f, 0.45f, smooth(darkField, 0.75f, color.l)), saturated);
-    auto result = tinted(l, color.a, color.b, chroma);
+    float neutralL = sectionLightness(color.l);
+    if (color.l >= paper)
+        neutralL += raisedBy(authorGround, ground);
+    // (A tint is to be seen as one: as dark as a grey of its lightness it
+    // were black.)
+    float pale = std::max(neutralL, 0.26f + 0.3f * (1 - color.l));
+    float base = mix(neutralL, pale, smooth(0.015f, 0.05f, chroma));
+    float l = mix(base, mix(0.5f, 0.45f, smooth(darkField, 0.75f, color.l)), saturated);
+    // (Hardly a hue, but one that the desktop's blue is not: a green or
+    // creamy box on white. In the dark it takes more of it to see that.)
+    float own = color.b < 0 && std::abs(color.a) < -color.b ? 0 : smooth(0.004f, 0.007f, chroma) * (1 - smooth(0.012f, 0.03f, chroma)) * smooth(0.006f, 0.014f, color.distance(authorGround));
+    auto result = tinted(l, color.a * (1 + own), color.b * (1 + own), chroma);
     // A tinted section stays as far from what it lies on as it was, by its
     // chroma: its lightness is a paper's.
     // (On a dark ground that stayed: as far as it was from white.)
@@ -218,6 +242,8 @@ static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGro
     float apart = color.distance(authorGround);
     bool lighter = color.l > authorGround.l;
     float neutralL = objectLightness(color.l);
+    if (color.l >= paper)
+        neutralL += raisedBy(authorGround, ground);
     MlxDarkTone result;
     // A grey with a touch of blue is a grey, the more so the darker it is.
     float faint = 0.008f;
@@ -367,6 +393,13 @@ static SkColor4f through(const SkColor4f& target, const SkColor4f& ground, float
     for (int i = 0; i < 3; ++i)
         result[i] = std::clamp((target[i] - (1 - needed) * ground[i]) / needed, 0.f, 1.f);
     return result;
+}
+
+SkColor4f mlxDarkRaised(const SkColor4f& ground)
+{
+    auto tone = mlxDarkTone(ground);
+    float l = std::max(tone.l, std::min(tone.l + raise, highest));
+    return mlxDarkColorOf(tinted(l, tone.a, tone.b, tone.chroma()));
 }
 
 SkColor4f mlxDarkReadable(const SkColor4f& color, const SkColor4f& ground, float contrast)
