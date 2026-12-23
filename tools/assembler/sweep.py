@@ -7,13 +7,14 @@ limit of its numbers, and compares the bytes. GNU as is what the assembler
 follows: a difference is a failure, and so is what GNU as refuses and the
 assembler takes. What the assembler refuses and GNU as takes must be a
 reason of REFUSED. llvm-mc is the second witness: where its bytes differ,
-its disassembler must read both the same.
+its disassembler must read both the same. Without it GNU as is asked alone.
 """
 import bisect
 import collections
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -337,10 +338,11 @@ def main():
             texts.append(text)
             wrongs.append(wrong)
             owners.append(row)
+    witness = shutil.which("llvm-mc") is not None
     with tempfile.TemporaryDirectory() as directory:
         mine = ours(driver, texts)
         theirs, warned = gnu(texts, directory)
-        second = llvm(texts, directory)
+        second = llvm(texts, directory) if witness else [None] * len(texts)
     kinds = collections.Counter()
     shown = collections.Counter()
     covered = collections.Counter()
@@ -351,7 +353,7 @@ def main():
         if i in warned and "no instruction mnemonic suffix given" in warned[i]:
             b = "! " + warned[i]
         # (Another width may be another form's: then both witnesses take it.)
-        if not a.startswith("!") and wrongs[i] and (second[i] is None or second[i].startswith("!")):
+        if witness and not a.startswith("!") and wrongs[i] and (second[i] is None or second[i].startswith("!")):
             b = "! the width is wrong"
         if not a.startswith("!") and a == b:
             kinds["same"] += 1
@@ -362,7 +364,7 @@ def main():
                     differ.append((text, bytes_, second[i]))
                 else:
                     kinds["llvm-mc the same"] += 1
-            else:
+            elif witness:
                 kinds["llvm-mc refuses"] += 1
                 if verbose:
                     key = ("llvm", owners[i].name)
@@ -376,7 +378,7 @@ def main():
         kind = "both refuse" if a.startswith("!") and b.startswith("!") else "only the assembler refuses" if a.startswith("!") else "only GNU as refuses" if b.startswith("!") else "different bytes"
         if kind == "only the assembler refuses" and any(re.match(t, text) and re.search(m, a) for t, m in REFUSED):
             kind = "refused on purpose"
-        if kind == "only GNU as refuses" and TAKEN.match(text) and "ambiguous" in b and not second[i].startswith("!"):
+        if kind == "only GNU as refuses" and TAKEN.match(text) and "ambiguous" in b and not (second[i] or "").startswith("!"):
             kind = "taken on purpose"
         kinds[kind] += 1
         if kind in ("taken on purpose", "both refuse", "refused on purpose"):
@@ -402,6 +404,7 @@ def main():
                     kinds["llvm-mc another width of the same instruction"] += 1
                 else:
                     kinds["llvm-mc another instruction"] += 1
+                    failures += 1
                     key = ("another", text.split()[0])
                     shown[key] += 1
                     if shown[key] <= 1:

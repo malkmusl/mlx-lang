@@ -52,7 +52,9 @@ inside `unsafe`, around the assembly alone.
 
 `PLACE` is `reg` (the compiler picks a general register), `vec` (it picks
 an xmm register), or one register by name: `rax`, `r12`, `xmm3`. Take
-`reg` and `vec` unless the instruction wants a certain register.
+`reg` and `vec` unless the instruction wants a certain register: the count
+of `shl {x}, cl` is `.n = in(rcx, n)`. (With `reg` it is refused, wherever
+the compiler would have put it.)
 
 In the text `{x}` is the operand in its type's width: `eax` for a `u32`,
 `rax` for a `u64`. `{x:8}`, `:16`, `:32` and `:64` are its other views,
@@ -361,7 +363,12 @@ keeps and restores them, and such a text calls nothing outside itself.
 `tests/run_inline_assembly.sh` holds every error (`tests/asm/*.mlx`, each
 message at its line and column) and this page's examples against the test
 that runs them; `--levels` runs the tests below at every optimization
-level.
+level, and `--random COUNT` as many programs of random functions with
+texts among them, each function against the same one in Mlx alone
+(`tools/assembler/random_functions.py`). `tools/check_assembler.sh`
+compares the assembler with GNU as and llvm-mc in some 140 000
+instructions and has the processor run every form it can, to see that it
+reads and writes what the assembler says of it.
 
 | Test | holds |
 | --- | --- |
@@ -376,7 +383,13 @@ level.
 | `tests/908_asm_arena_runtime.mlx`, `tests/909_asm_arena_signal_runtime.mlx` | `r14` and `r15`: values, thread-local variables, threads, signals during the text |
 | `tests/910_asm_crash_line_runtime.mlx` | the line of the text in a crash report |
 | `tests/911_asm_align_runtime.mlx` | `.balign`, the constants' alignment |
+| `tests/912_asm_encodings_runtime.mlx`, `tests/913_asm_both_assemblers_runtime.mlx` | the bytes of every instruction, against GNU as and against `mlx-cc`'s assembler |
+| `tests/914_asm_refusals_runtime.mlx`, `tests/915_asm_effects_runtime.mlx` | the assembler's messages, and what it reads out of a text (`tests/support/asm_text.mlx` asks it) |
+| `tests/916_asm_threads_runtime.mlx`, `tests/920_asm_macros_runtime.mlx` | four threads at once; macros |
 | `tests/917_asm_upper_halves_runtime.mlx` | `vzeroupper` after a text that needs it |
 | `tests/918_asm_narrow_results_runtime.mlx` | narrow results and flags |
 | `tests/919_asm_frames_runtime.mlx` | the stack: threads, handlers, recursion, large frames |
 | `tests/921_asm_page_runtime.mlx` | this page's examples and the specification's |
+| `tests/922_asm_vector_results_runtime.mlx` | results in several vector registers at once |
+| `tests/923_asm_numbers_runtime.mlx` | the numbers of a text up to the limits of 64 bits |
+| `tests/924_asm_instances_runtime.mlx` | the instances of a generic function, and what a text may lean on around it |
