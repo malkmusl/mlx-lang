@@ -194,6 +194,17 @@ of a `match` whose other branch is an `f32` (`if on { 1.0 } else { level
 wanted (`tests/788_float_literal_branch_runtime.mlx`, on x86_64 and
 AArch64).
 
+An integer literal may stand where a float is wanted, in all of those
+places, and is that float: `const x: f32 = 3` is 3.0, `r + 1` with an `f32`
+r adds 1.0, `d == 0` compares with 0.0. So is an integer worked out of
+literals (`2 * N + 1` with `const N = 3`). It has to be exact: 16777217 is
+no `f32` (one has 24 bits of precision), 9007199254740993 no `f64`, and
+giving either to one is MLX-E4001; `16777217.0` and `@floatFromInt(f32,
+n)` round. An integer that is no literal, `var i = 3` or a `u32`, never
+becomes a float by itself
+(`tests/895_integer_literal_float_runtime.mlx`,
+`tests/support/literal_values_invalid`).
+
 A float literal is the `f64` nearest to its decimal value, a tie going to
 the even one, as `strtod` reads it: `1.7976931348623157e308` is the
 largest `f64`, `5e-324` the smallest above zero, and digits past the

@@ -6,6 +6,11 @@
 # are rejected with the message that names the escapes, and
 # tests/303_slice_address_runtime.mlx runs (a slice stored through its
 # address keeps its length; the address of a local of several words).
+# Numbers without a type (types.xml, Conversions; comptime.xml, Integers):
+# tests/895_integer_literal_float_runtime.mlx runs (an integer literal
+# where a float is wanted is that float), and the programs in
+# tests/support/literal_values_invalid, a number its place does not hold,
+# are rejected.
 #
 #   tests/run_literals.sh [compiler]
 set -euo pipefail
@@ -39,11 +44,13 @@ run() {
 }
 run 302_string_escapes_runtime "\\xHH, \\u{H..H}, the old escapes and character literals"
 run 303_slice_address_runtime "a slice stored through its address keeps its length"
+run 895_integer_literal_float_runtime "an integer literal is the f32 or f64 its place wants, exactly"
 
+fixtures=escapes_invalid
 expect() {
     local fixture=$1 message=$2
     local output=""
-    if output=$("$compiler" --quiet "tests/support/escapes_invalid/$fixture.mlx" -o "$work/$fixture" 2>&1); then
+    if output=$("$compiler" --quiet "tests/support/$fixtures/$fixture.mlx" -o "$work/$fixture" 2>&1); then
         echo "FAIL $fixture compiled"
         failures=$((failures + 1))
         return
@@ -61,6 +68,12 @@ expect unknown_escape "$message"
 expect short_hex "$message"
 expect open_unicode "$message"
 expect character_escape "$message"
+
+fixtures=literal_values_invalid
+expect float_inexact 'float_inexact.mlx:3:24: error: MLX-E4001: this integer is no `f32` exactly'
+expect float_inexact_operand 'float_inexact_operand.mlx:4:47: error: MLX-E4001: this integer is no `f64` exactly'
+expect float_inexact_variable 'float_inexact_variable.mlx:2:25: error: MLX-E4001: this integer is no `f32` exactly'
+expect float_run_time 'float_run_time.mlx:6:24: error: MLX-E4001: an integer worked out where the program runs does not become a `f32` by itself'
 
 if [[ $failures -ne 0 ]]; then
     echo "$failures literal checks failed"
