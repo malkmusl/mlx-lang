@@ -1184,24 +1184,28 @@ wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
 sprites, quads, uploads, submits, dispatches, groups and times.
 
 **Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
-times of the processor on the painting thread for one frame:
+times of the processor on the painting thread for one frame (two runs each
+of the first, on a busy machine):
 
 | | the CPU's compositor | the card canvas |
 | --- | --- | --- |
-| a long page scrolled | 7.2 ms | 2.9 ms |
+| a long page scrolled | 7.2 and 8.7 ms | 2.9 and 4.0 ms |
 | three layers of 600x400 moved, turned, faded | 15.3 ms | 1.6 ms |
 | the long page scrolled under a bar with a blurred backdrop | 17.8 ms | 14.8 ms |
 
 Such a scrolled frame is 78 tiles: 1 submit, 79 dispatches, 118,170 groups
 of 64 pixels (half of them the copy into the host's pages), and 0 to 7,240
-KB uploaded (3,620 when a row of tiles is new; 18,185 for the first frame).
+KB uploaded (3,620 for each row of tiles that is new; 18,185 for the first
+frame).
 The animated one uploads nothing. How long the RX 580 takes for it is not
 known here; lavapipe's time (100 to 300 ms) says nothing of it.
 
 **Checked** by tools/check_webkit_mlx_card.sh (every page of the paint check,
 of tests/card and of the compositing check, against the CPU's pictures; with
 `--card host` through our own driver on the model of the card, and devices
-lost), and tests/890 and 891 (the kernels and the painter alone).
+lost), by hand in Voyager's window (its pictures while the long page and the
+one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
+the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
 
 Open: a blur of the card's (the kernel is there; Skia's intermediate
 surfaces would have to become surfaces of the card), perspective, and the
