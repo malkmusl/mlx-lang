@@ -10,8 +10,8 @@
 //
 // Keys are 32 bytes, nonces 12, tags 16; `out` may be the input itself.
 
-const code = @import("./x86_64/chacha.mlx")
 const machine = @import("./machine.mlx")
+const native = @import("./x86_64/chacha.mlx")
 
 const MASK32: u64 = 4294967295
 const MASK44: u64 = 17592186044415
@@ -101,9 +101,10 @@ fn block(key: [*]const u8, counter: u64, nonce: [*]const u8, out: [*]u8) -> void
 // `counter` on, into `out`.
 pub fn chacha20(key: [*]const u8, counter: u64, nonce: [*]const u8, input: [*]const u8, length: usize, out: [*]u8) -> void {
     if machine.has(machine.SHUFFLE) {
-        const area = enter(key, counter, nonce)
-        streamNear(area, input, length, out)
-        leave(area, length)
+        var near: Near = undefined
+        enter(&near, key, counter, nonce)
+        streamNear(&near, input, length, out)
+        leave(&near)
         return
     }
     var stream: [64]u8 = undefined
@@ -319,23 +320,26 @@ fn polyWipe(mac: *Poly1305) -> void {
 
 pub fn poly1305(key: [*]const u8, message: []const u8, tag: [*]u8) -> void {
     if machine.has(machine.WORDS) {
-        const area = machine.take()
-        machine.load(area + TEXT, key, 32)
-        keyNear(area)
-        const whole = message.length / 16 * 16
-        hashNear(area, message.pointer, whole)
-        if whole < message.length {
+        var near: Near = undefined
+        machine.load(&near.part, key, 32)
+        keyNear(&near)
+        const rest = message.length % 16
+        const whole = message.length - rest
+        hashNear(&near, message.pointer, whole)
+        if rest > 0 {
             // The last block: a 1 after the bytes, zeroes to 16, and no
             // 2^128.
-            area[TEXT] = 0
-            area[TEXT + 1] = 0
-            machine.load(area + TEXT, message.pointer + whole, message.length - whole)
-            const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
-            text[message.length - whole] = 1
-            hashBlocks(area, area + TEXT, 1, 0)
+            var last: [16]u8 = [16]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+            var index: usize = 0
+            while index < rest {
+                last[index] = message.pointer[whole + index]
+                index += 1
+            }
+            last[rest] = 1
+            hashBlocks(&near, &last, 1, 0)
         }
-        tagNear(area, tag)
-        leave(area, 64 + message.length)
+        tagNear(&near, tag)
+        leave(&near)
         return
     }
     var mac: Poly1305 = undefined
@@ -405,112 +409,98 @@ fn same(a: [*]const u8, b: [*]const u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// In the processor's own instructions (tools/crypto/chacha.s), in one of
-// std.crypto.machine's areas, piece by piece.
+// In the processor's own instructions (std/src/crypto/x86_64/chacha.mlx),
+// on whole blocks where the caller has them and on a copy of what is left.
 
-const Stream = fn([*]u64, [*]const u64, usize, [*]u64) -> void
-const Blocks = fn([*]u64, [*]const u64, [*]const u64, usize, u64) -> void
+const Near = struct {
+    // ChaCha20's sixteen words, two to a limb.
+    words: [8]u64
+    // Poly1305's h, r and s.
+    hash: [3]u64
+    factor: [2]u64
+    pad: [2]u64
+    // A block that is not where it could be worked on.
+    part: [8]u64
+}
 
-// The area: ChaCha20's sixteen words, two to a limb; Poly1305's h (three
-// limbs), r and s (two each); then the text.
-const WORDS: usize = 0
-const HASH: usize = 8
-const FACTOR: usize = 11
-const PAD: usize = 13
-const TEXT: usize = 16
+// So much is encrypted and then hashed at a time (whole blocks of both):
+// the hash finds it near.
+const PIECE: usize = 8192
 
-inline fn pieceOf(left: usize) -> usize { return if left > machine.PIECE { machine.PIECE } else { left } }
+// (A pointer to a part of it is made where it is used: one a function
+// returned would put the whole into the aggregate arena.)
 
-// The area back, after texts of `length` bytes at most.
-fn leave(area: [*]u64, length: usize) -> void { machine.give(area, TEXT + (pieceOf(length) + 63) / 64 * 8) }
+// What it held goes: the key is in it.
+fn leave(near: *Near) -> void { machine.wipe(unsafe { @ptrCast([*]u8, near) }, @sizeOf(Near)) }
 
-fn enter(key: [*]const u8, counter: u64, nonce: [*]const u8) -> [*]u64 {
-    const area = machine.take()
+fn enter(near: *Near, key: [*]const u8, counter: u64, nonce: [*]const u8) -> void {
     // "expand 32-byte k"
-    area[WORDS] = 3684054920433006693
-    area[WORDS + 1] = 7719281312240119090
-    machine.load(area + WORDS + 2, key, 32)
-    area[WORDS + 6] = (counter & MASK32) | (readLittle32(nonce, 0) << 32)
-    area[WORDS + 7] = readLittle64(nonce, 4)
-    return area
+    near.*.words[0] = 3684054920433006693
+    near.*.words[1] = 7719281312240119090
+    machine.load(unsafe { @ptrCast([*]u64, &near.*.words[2]) }, key, 32)
+    near.*.words[6] = (counter & MASK32) | (readLittle32(nonce, 0) << 32)
+    near.*.words[7] = readLittle64(nonce, 4)
 }
 
-// The first `length` bytes at TEXT XORed with the stream (and what follows
-// them up to 64 changed).
-fn streamText(area: [*]u64, length: usize) -> void {
-    if comptime machine.X86_64 {
-        machine.at(Stream, code.code(), code.chacha_blocks)(area + TEXT, area + TEXT, (length + 63) / 64, area + WORDS)
+fn streamBlocks(near: *Near, input: [*]const u8, blocks: usize, out: [*]u8) -> void {
+    if comptime machine.X86_64 { native.chachaBlocks(out, input, blocks, &near.*.words) }
+}
+
+// `input` XORed with the stream; a rest below a block ends the stream.
+fn streamNear(near: *Near, input: [*]const u8, length: usize, out: [*]u8) -> void {
+    const rest = length % 64
+    const whole = length - rest
+    if whole > 0 { streamBlocks(near, input, whole / 64, out) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        machine.load(&near.*.part, input + whole, rest)
+        streamBlocks(near, part, 1, part)
+        machine.store(out + whole, &near.*.part, rest)
     }
 }
 
-fn streamNear(area: [*]u64, input: [*]const u8, length: usize, out: [*]u8) -> void {
-    var at: usize = 0
-    while at < length {
-        const taken = pieceOf(length - at)
-        machine.load(area + TEXT, input + at, taken)
-        streamText(area, taken)
-        machine.store(out + at, area + TEXT, taken)
-        at += taken
+fn hashBlocks(near: *Near, data: [*]const u8, blocks: usize, high: u64) -> void {
+    if comptime machine.X86_64 { native.poly1305Blocks(&near.*.hash, &near.*.factor, data, blocks, high) }
+}
+
+// `data` into Poly1305, zeroes after it up to a whole block.
+fn hashNear(near: *Near, data: [*]const u8, length: usize) -> void {
+    const rest = length % 16
+    const whole = length - rest
+    if whole > 0 { hashBlocks(near, data, whole / 16, 1) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        near.*.part[0] = 0
+        near.*.part[1] = 0
+        machine.load(&near.*.part, data + whole, rest)
+        hashBlocks(near, part, 1, 1)
     }
 }
 
-fn hashBlocks(area: [*]u64, data: [*]const u64, blocks: usize, high: u64) -> void {
-    if comptime machine.X86_64 {
-        machine.at(Blocks, code.code(), code.poly_blocks)(area + HASH, area + FACTOR, data, blocks, high)
-    }
-}
-
-// The first `length` bytes at TEXT into Poly1305, zeroes after them up to
-// a whole block.
-fn hashText(area: [*]u64, length: usize) -> void {
-    const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
-    var end = length
-    while end % 16 != 0 {
-        text[end] = 0
-        end += 1
-    }
-    if end > 0 { hashBlocks(area, area + TEXT, end / 16, 1) }
-}
-
-fn hashNear(area: [*]u64, data: [*]const u8, length: usize) -> void {
-    var at: usize = 0
-    while at < length {
-        const taken = pieceOf(length - at)
-        machine.load(area + TEXT, data + at, taken)
-        hashText(area, taken)
-        at += taken
-    }
-}
-
-// The one-time key, r clamped, from the 32 bytes at TEXT.
-fn keyNear(area: [*]u64) -> void {
-    area[HASH] = 0
-    area[HASH + 1] = 0
-    area[HASH + 2] = 0
-    area[FACTOR] = area[TEXT] & 1152921487695413247
-    area[FACTOR + 1] = area[TEXT + 1] & 1152921487695413244
-    area[PAD] = area[TEXT + 2]
-    area[PAD + 1] = area[TEXT + 3]
+// The one-time key, r clamped, from the first 32 bytes of the part.
+fn keyNear(near: *Near) -> void {
+    near.*.hash = [3]u64{ 0, 0, 0 }
+    near.*.factor[0] = near.*.part[0] & 1152921487695413247
+    near.*.factor[1] = near.*.part[1] & 1152921487695413244
+    near.*.pad[0] = near.*.part[2]
+    near.*.pad[1] = near.*.part[3]
 }
 
 // The one-time key of the stream's block 0; the counter stands at 1 then.
-fn keyFromStream(area: [*]u64) -> void {
-    var index: usize = 0
-    while index < 8 {
-        area[TEXT + index] = 0
-        index += 1
-    }
-    streamText(area, 64)
-    keyNear(area)
+fn keyFromStream(near: *Near) -> void {
+    near.*.part = [8]u64{ 0, 0, 0, 0, 0, 0, 0, 0 }
+    const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+    streamBlocks(near, part, 1, part)
+    keyNear(near)
 }
 
 // h mod 2^130 - 5, + s, mod 2^128.
-fn tagNear(area: [*]u64, tag: [*]u8) -> void {
-    const h0 = area[HASH]
-    const h1 = area[HASH + 1]
-    const h2 = area[HASH + 2]
+fn tagNear(near: *Near, tag: [*]u8) -> void {
+    const h0 = near.*.hash[0]
+    const h1 = near.*.hash[1]
+    const h2 = near.*.hash[2]
     // h - p = h + 5 - 2^130: taken when it does not go below zero. (h is
-    // below 2p: poly_blocks leaves no more than a few above 2^130.) A
+    // below 2p: poly1305Blocks leaves no more than a few above 2^130.) A
     // carry is where a top bit was lost.
     const g0 = h0 +% 5
     const g1 = h1 +% ((h0 & ~g0) >> 63)
@@ -518,46 +508,47 @@ fn tagNear(area: [*]u64, tag: [*]u8) -> void {
     const mask = 0 -% (((g2 >> 2) +% 7) >> 3)
     const t0 = (h0 & ~mask) | (g0 & mask)
     const t1 = (h1 & ~mask) | (g1 & mask)
-    const s0 = area[PAD]
+    const s0 = near.*.pad[0]
     const low = t0 +% s0
-    area[TEXT] = low
-    area[TEXT + 1] = t1 +% area[PAD + 1] +% (((t0 & s0) | ((t0 | s0) & ~low)) >> 63)
-    machine.store(tag, area + TEXT, 16)
+    near.*.part[0] = low
+    near.*.part[1] = t1 +% near.*.pad[1] +% (((t0 & s0) | ((t0 | s0) & ~low)) >> 63)
+    machine.store(tag, &near.*.part, 16)
 }
 
-fn closeNear(area: [*]u64, aadLength: usize, length: usize, tag: [*]u8) -> void {
-    area[TEXT] = aadLength
-    area[TEXT + 1] = length
-    hashBlocks(area, area + TEXT, 1, 1)
-    tagNear(area, tag)
+fn closeNear(near: *Near, aadLength: usize, length: usize, tag: [*]u8) -> void {
+    const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+    near.*.part[0] = aadLength
+    near.*.part[1] = length
+    hashBlocks(near, part, 1, 1)
+    tagNear(near, tag)
 }
 
 fn sealNear(key: [*]const u8, nonce: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
-    const area = enter(key, 0, nonce)
-    keyFromStream(area)
-    hashNear(area, aad.pointer, aad.length)
+    var near: Near = undefined
+    enter(&near, key, 0, nonce)
+    keyFromStream(&near)
+    hashNear(&near, aad.pointer, aad.length)
     var at: usize = 0
     while at < length {
-        const taken = pieceOf(length - at)
-        machine.load(area + TEXT, plain + at, taken)
-        streamText(area, taken)
-        machine.store(out + at, area + TEXT, taken)
-        hashText(area, taken)
+        const taken = if length - at > PIECE { PIECE } else { length - at }
+        streamNear(&near, plain + at, taken, out + at)
+        hashNear(&near, out + at, taken)
         at += taken
     }
-    closeNear(area, aad.length, length, tag)
-    leave(area, 64 + (if aad.length > length { aad.length } else { length }))
+    closeNear(&near, aad.length, length, tag)
+    leave(&near)
 }
 
 fn openNear(key: [*]const u8, nonce: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, out: [*]u8) -> bool {
-    const area = enter(key, 0, nonce)
-    keyFromStream(area)
-    hashNear(area, aad.pointer, aad.length)
-    hashNear(area, sealed, length)
+    var near: Near = undefined
+    enter(&near, key, 0, nonce)
+    keyFromStream(&near)
+    hashNear(&near, aad.pointer, aad.length)
+    hashNear(&near, sealed, length)
     var computed: [16]u8 = undefined
-    closeNear(area, aad.length, length, &computed)
+    closeNear(&near, aad.length, length, &computed)
     const good = same(&computed, tag)
-    if good { streamNear(area, sealed, length, out) }
-    leave(area, 64 + (if aad.length > length { aad.length } else { length }))
+    if good { streamNear(&near, sealed, length, out) }
+    leave(&near)
     return good
 }
