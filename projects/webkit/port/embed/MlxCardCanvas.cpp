@@ -1463,6 +1463,8 @@ void MlxCardCompositor::finish(uint32_t* target, bool pages, const uint32_t* las
         m_lacks.op(region, SkRegion::kUnion_Op);
     m_composed = composed;
     if (trace) {
+        // (Of a card that is lost or closed there are none any more.)
+        memcpy(after, before, sizeof(after));
         count(after);
         size_t sprites = 0;
         for (const auto& op : recorder.ops)
