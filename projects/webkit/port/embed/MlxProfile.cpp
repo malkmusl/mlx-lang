@@ -5,6 +5,7 @@
 #include "CookieJar.h"
 #include "CryptoClient.h"
 #include "CryptoKey.h"
+#include "MediaPlayerPrivateMlx.h"
 #include "SerializedCryptoKeyWrap.h"
 #include "SerializedScriptValue.h"
 #include "WrappedCryptoKey.h"
@@ -14,6 +15,7 @@
 #include "MlxStorage.h"
 #include "MlxWebSocket.h"
 #include "PageConfiguration.h"
+#include "PlatformMediaSessionManager.h"
 #include "SocketProvider.h"
 #include "port/MlxWebPort.h"
 #include <wtf/FileSystem.h>
@@ -53,6 +55,9 @@ void open(const String& dataDirectory, const String& cacheDirectory)
         FileSystem::makeAllDirectories(p.cache);
     p.storage = MlxStorageNamespaceProvider::create(under(p.data, "LocalStorage"_s));
     p.databases = MlxDatabaseProvider::create(under(p.data, "IndexedDB"_s));
+    // What navigator.mediaCapabilities answers, before the first media
+    // element registers the media engine.
+    MediaPlayerPrivateMlx::registerMediaCapabilities();
     // The downloads' list (MlxDownloads: a restart finds it).
     if (!p.data.isEmpty())
         MlxDownloads::openDatabase(under(p.data, "downloads.sqlite"_s));
@@ -104,11 +109,48 @@ public:
     }
 };
 
+// The manager of the pages' media sessions, WebCore's own but for one
+// function. MediaSessionManagerInterface::sessionWillEndPlayback orders a
+// copy of the sessions (`auto sessions = this->sessions();`), which
+// changes nothing; mlx-cc makes that copy of the bytes alone, without
+// WeakListHashSet's copy constructor, as the class template's instance is
+// not complete there, and the walk over it never meets its end: with two
+// videos playing, the first to pause or to end was a crash (signal 11).
+// Nothing is what it does here too. To be taken out once mlx-cc is right.
+class MlxMediaSessionManager final : public PlatformMediaSessionManager {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(MlxMediaSessionManager);
+public:
+    static Ref<MlxMediaSessionManager> create(PageIdentifier identifier) { return adoptRef(*new MlxMediaSessionManager(identifier)); }
+
+private:
+    explicit MlxMediaSessionManager(PageIdentifier identifier)
+        : PlatformMediaSessionManager(identifier)
+    {
+    }
+
+    void sessionWillEndPlayback(PlatformMediaSessionInterface&, DelayCallingUpdateNowPlaying) final { }
+};
+
 void configure(PageConfiguration& configuration)
 {
     auto& p = profile();
     if (!p.storage)
         open(String(), String());
+    // The page's identity, which WebCore finds a page's media session
+    // manager by (Page::mediaSessionManager): without one a script's
+    // play(), and the controls' play button, do nothing at all, with no
+    // promise settled (only the autoplay attribute plays).
+    if (!configuration.identifier)
+        configuration.identifier = PageIdentifier::generate();
+    // (One for all pages, as WebCore makes it.)
+    configuration.mediaSessionManagerFactory = [](PageIdentifier identifier) -> RefPtr<MediaSessionManagerInterface> {
+        static NeverDestroyed<RefPtr<MlxMediaSessionManager>> manager;
+        if (!manager.get()) {
+            manager.get() = MlxMediaSessionManager::create(identifier);
+            manager.get()->resetRestrictions();
+        }
+        return manager.get();
+    };
     configuration.cookieJar = MlxNetwork::cookieJar();
     configuration.socketProvider = MlxWebSocket::socketProvider();
     configuration.storageNamespaceProvider = p.storage;

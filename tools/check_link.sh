@@ -9,7 +9,9 @@
 #     one through an archive mlx-ar made, link into a program on libc
 #     that runs as gcc's own link of them does;
 #   - link_check at the linker's edges (weak symbols, relocations,
-#     sections of the kinds gcc writes), each program run.
+#     sections of the kinds gcc writes), each program run;
+#   - what mlx-ld leaves when it fails, the disk is full or an input
+#     changes under it, and how little memory it takes.
 #
 #   tools/check_link.sh [compiler]
 set -euo pipefail
@@ -265,8 +267,8 @@ EOF_S
     done
     cp "$work/many_main.o" "$work/badnames.o"
     printf '\376\377' | dd of="$work/badnames.o" bs=1 seek=62 conv=notrunc status=none
-    refused badlink "not a relocatable object: badlink.o" badlink.o
-    refused badnames "not a relocatable object: badnames.o" badnames.o
+    refused badlink "not a relocatable object or an archive: badlink.o" badlink.o
+    refused badnames "not a relocatable object or an archive: badnames.o" badnames.o
     echo "ok   an object whose section links lie outside it is refused"
 
     # .preinit_array, .init_array by priority (.init_array.00101 before
@@ -386,6 +388,148 @@ EOF_S
         readelf -d "$work/sodir" | to_end grep -q 'NEEDED.*\[libfoo\.so\.1\.2\]' || fail "libfoo.so.1.2 is not a needed library"
     fi
     echo "ok   mlx-ld tells a library from an object by the file's own name"
+
+    # The program is written beside its place and takes it once it is
+    # whole: another link to the one before keeps it, a symbolic link
+    # stays one, and a link that fails leaves the one before and nothing
+    # else.
+    (cd "$work" && ./mlx-ld -o placed common_a.o common_b.o && ln placed placed.before && ln -s placed placed.link && cp placed placed.copy) || fail "mlx-ld does not link the first program"
+    (cd "$work" && ./mlx-ld -o placed.link hello.o libhelper.a) || fail "mlx-ld does not link through a symbolic link"
+    [[ -L "$work/placed.link" ]] || fail "mlx-ld replaces the symbolic link and not its file"
+    cmp -s "$work/placed.before" "$work/placed.copy" || fail "mlx-ld writes into the program another name links to"
+    cmp -s "$work/placed" "$work/placed.copy" && fail "mlx-ld did not write the program"
+    cp "$work/placed" "$work/placed.copy"
+    echo mine > "$work/placed.new"
+    (cd "$work" && ./mlx-ld -o placed hello.o libhelper.a) || fail "mlx-ld does not link the program again"
+    [[ "$(cat "$work/placed.new")" == mine ]] || fail "mlx-ld takes a file of the user's own away"
+    (cd "$work" && ! ./mlx-ld -o placed hello.o hello.o libhelper.a 2> placed.err) || fail "mlx-ld links main twice"
+    (cd "$work" && ! ./mlx-ld -o /dev/full hello.o libhelper.a 2> full.err) || fail "mlx-ld writes to a full disk"
+    grep -qF "no space left on the disk" "$work/full.err" || fail "a full disk is not named: $(head -3 "$work/full.err")"
+    # (Not a megabyte of the 16 fits: the write itself fails.)
+    printf 'char big[1 << 20] = { 1 };\n' > "$work/large.c"
+    (cd "$work" && gcc -c -fPIE large.c) || fail "gcc does not compile large.c"
+    (cd "$work" && ! (trap '' XFSZ; ulimit -f 512; exec ./mlx-ld -o placed hello.o libhelper.a large.o 2> limit.err)) || fail "mlx-ld writes over the limit"
+    grep -qF "cannot write" "$work/limit.err" || fail "a file over the limit is not named: $(head -3 "$work/limit.err")"
+    cmp -s "$work/placed" "$work/placed.copy" || fail "a link that failed changed the program before it"
+    [[ ! -e "$work/placed.mlx-new" ]] || fail "a link that failed left placed.mlx-new"
+    # (What a link that was killed left goes; what no link left stays.)
+    mkdir "$work/placed.mlx-new"
+    ln -s hello.o "$work/placed.mlx-new-1"
+    head -c 100000 /dev/zero | tee "$work/placed.mlx-new-2" > "$work/placed.mlx-new-7"
+    (cd "$work" && ./mlx-ld -o placed hello.o libhelper.a) || fail "mlx-ld does not link beside what others left"
+    cmp -s "$work/placed" "$work/placed.copy" || fail "what a link that was killed left is in the program"
+    [[ -d "$work/placed.mlx-new" && -L "$work/placed.mlx-new-1" && ! -e "$work/placed.mlx-new-2" && ! -e "$work/placed.mlx-new-7" ]] || fail "mlx-ld leaves or takes away the wrong files: $(cd "$work" && ls -d placed.mlx-new*)"
+    rm -r -- "$work/placed.mlx-new" "$work/placed.mlx-new-1"
+    # (As long a name as there can be.)
+    long=$(printf 'n%.0s' {1..255})
+    (cd "$work" && ./mlx-ld -o "$long" hello.o libhelper.a && ln "$long" placed.long && ./mlx-ld -o "$long" common_a.o common_b.o) || fail "mlx-ld does not write a program with a long name"
+    cmp -s "$work/placed.long" "$work/placed" || fail "a program with a long name is written over in place"
+    rm -f -- "$work/$long" "$work/placed.long"
+    (cd "$work" && ln -s loop loop && ! ./mlx-ld -o loop hello.o libhelper.a 2> /dev/null) || fail "mlx-ld replaces a symbolic link to itself"
+    echo "ok   the program takes its place whole or not at all"
+
+    # Several that write one file at the same time (two builds in one
+    # tree): each one's takes the place, whole; whoever looks meanwhile
+    # finds a whole one.
+    (cd "$work" && ./link_check --twice both 2> both.err) || fail "of three that write one file at once not each one's is there: $?"
+    [[ "$(cd "$work" && echo both*)" == "both both.err" ]] || fail "three that write one file at once leave something else"
+    (cd "$work" && printf 'char big[2 << 20] = { 1 };\nint main(void) { return big[0] - 1; }\n' > crowd.c && gcc -c -fPIE crowd.c && ./mlx-ld -o crowd crowd.o && cp crowd crowd.copy) || fail "mlx-ld does not link crowd.o"
+    linkers=()
+    for _ in 1 2 3 4; do
+        (cd "$work" && for _ in {1..25}; do ./mlx-ld -o crowd crowd.o 2>> crowd.err || exit 1; done) &
+        linkers+=($!)
+    done
+    partial=0
+    for _ in {1..100}; do cmp -s "$work/crowd" "$work/crowd.copy" || partial=1; done
+    failed=0
+    for linker in "${linkers[@]}"; do wait "$linker" || failed=1; done
+    (( failed == 0 )) || fail "a link fails because another one writes the same file: $(head -3 "$work/crowd.err")"
+    (( partial == 0 )) || fail "a program is seen while it is written"
+    [[ "$(cd "$work" && echo crowd.mlx-new*)" == "crowd.mlx-new*" ]] || fail "links at the same time leave $(cd "$work" && echo crowd.mlx-new*)"
+    echo "ok   links that write one file at the same time all do, and nobody finds part of a program"
+
+    # What is written in order goes to a pipe too; a program is not, and
+    # says so. What a descriptor names is written itself, but never over
+    # an input.
+    (cd "$work" && ./mlx-ld -Map placed.map -o placed hello.o libhelper.a && ./mlx-ld -Map /dev/stdout -o placed hello.o libhelper.a | cat > piped.map) || fail "mlx-ld writes no map to a pipe"
+    cmp -s "$work/placed.map" "$work/piped.map" || fail "the map in a pipe is another"
+    (cd "$work" && ./mlx-ar rcs /dev/stdout helper.o common_a.o | cat > piped.a && ./mlx-ar rcs plain.a helper.o common_a.o) || fail "mlx-ar writes no archive to a pipe"
+    cmp -s "$work/plain.a" "$work/piped.a" || fail "the archive in a pipe is another"
+    (cd "$work" && ! ./mlx-ld -o /dev/stdout hello.o libhelper.a 2> piped.err | cat > /dev/null) || fail "mlx-ld writes a program to a pipe"
+    grep -qF "as a pipe takes it" "$work/piped.err" || fail "a program for a pipe is not named: $(head -3 "$work/piped.err")"
+    (cd "$work" && ./mlx-ld -o /dev/stdout hello.o libhelper.a > redirected) || fail "mlx-ld does not write the program to its output"
+    cmp -s "$work/redirected" "$work/placed" || fail "the program in the output is another"
+    cp "$work/hello.o" "$work/own.o"
+    (cd "$work" && ! ./mlx-ld -o /dev/fd/9 own.o libhelper.a 9<> own.o 2> own.err) || fail "mlx-ld writes a program over its input"
+    grep -qF "over its own input" "$work/own.err" || fail "a program over its input is not named: $(head -3 "$work/own.err")"
+    cmp -s "$work/own.o" "$work/hello.o" || fail "mlx-ld damages the input it would write over"
+    (cd "$work" && ./mlx-ld -o own.o own.o libhelper.a) || fail "mlx-ld does not replace its input"
+    cmp -s "$work/own.o" "$work/placed" || fail "the program in its input's place is another"
+    echo "ok   a pipe, a descriptor and a program in its input's place"
+
+    # An archive cut short is refused: what was in the rest of it would be
+    # taken for names of the libraries, and the program would link.
+    size=$(stat -c %s "$work/libhelper.a")
+    for cut in 30 68 $((size / 2)) $((size - 2)); do
+        head -c "$cut" "$work/libhelper.a" > "$work/cut.a"
+        (cd "$work" && ! ./mlx-ld -o cut hello.o cut.a 2> cut.err) || fail "mlx-ld links an archive cut short at $cut"
+        grep -qF "an archive cut short or damaged: cut.a" "$work/cut.err" || fail "an archive cut short at $cut is not named: $(head -3 "$work/cut.err")"
+    done
+    (cat "$work/libhelper.a"; echo "no member") > "$work/cut.a"
+    (cd "$work" && ! ./mlx-ld -o cut hello.o cut.a 2> /dev/null) || fail "mlx-ld links an archive that ends in something else"
+    # (The first member's name, one letter of it another.)
+    cp "$work/libhelper.a" "$work/cut.a"
+    (cd "$work" && member=$(grep -abo 'helper.o/' cut.a | tail -1) && printf / | dd of=cut.a bs=1 seek="${member%%:*}" conv=notrunc status=none && ! ./mlx-ld -o cut hello.o cut.a 2> cut.err) || fail "mlx-ld passes over a member with a damaged name"
+    grep -qF "an archive cut short or damaged: cut.a" "$work/cut.err" || fail "an archive with a damaged name is not named: $(head -3 "$work/cut.err")"
+    printf '    .data\n    .p2align 31\nfar: .long 1\n' > "$work/far.s"
+    (cd "$work" && gcc -c far.s) || fail "gcc does not assemble far.s"
+    (cd "$work" && ! ./mlx-ld -o far hello.o libhelper.a far.o 2> far.err) || fail "mlx-ld places data at two gigabytes"
+    grep -qF "not a relocatable object or an archive: far.o" "$work/far.err" || fail "a section aligned to 2 GiB is not named: $(head -3 "$work/far.err")"
+    echo "ok   an archive cut short or damaged is refused"
+
+    # An input that changes while it is read. mlx-ld waits for its last
+    # input, a pipe, with the archive before it already mapped: an archive
+    # replaced meanwhile (mlx-ar, another build) is linked as it was; one
+    # written over is refused; one cut short ends the link. In neither is
+    # there a program.
+    mkfifo "$work/last.o"
+    (cd "$work" && ./mlx-ld -o steady libhelper.a hello.o) || fail "mlx-ld does not link steady"
+    # changing NAME COMMAND...: links with COMMAND run in between.
+    changing() {
+        local name=$1 linker
+        shift
+        rm -f -- "$work/$name"
+        cp "$work/libhelper.a" "$work/changing.a"
+        (cd "$work" && exec ./mlx-ld -o "$name" changing.a last.o 2> "$name.err") &
+        linker=$!
+        # (The pipe opens once mlx-ld is at it.)
+        exec 7> "$work/last.o"
+        (cd "$work" && "$@")
+        cat "$work/hello.o" >&7
+        exec 7>&-
+        wait "$linker"
+    }
+    changing replaced sh -c './mlx-ar rcs changing.a helper.o && ./mlx-ar rcs changing.a common_a.o' || fail "mlx-ld does not link an archive that was replaced: $(head -3 "$work/replaced.err")"
+    cmp -s "$work/replaced" "$work/steady" || fail "an archive replaced while it was linked changes the program"
+    changing written sh -c 'sleep 0.01; cat libhelper.a > changing.a' && fail "mlx-ld links an archive written over meanwhile"
+    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive written over is not named: $(head -3 "$work/written.err")"
+    changing written sh -c 'sleep 0.01; head -c "$(stat -c %s changing.a)" /dev/zero | dd of=changing.a conv=notrunc status=none' && fail "mlx-ld links an archive made zeros meanwhile"
+    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive made zeros is not named: $(head -3 "$work/written.err")"
+    changing cut sh -c ': > changing.a' 2> /dev/null && fail "mlx-ld links an archive cut short meanwhile"
+    [[ ! -e "$work/written" && ! -e "$work/cut" ]] || fail "an archive that changed left a program"
+    echo "ok   an archive replaced while it is linked is harmless, one written over is refused"
+
+    # A link holds what it is at, not its input or its output: 96 MiB of
+    # data go through mlx-ld with 64 MiB of memory (beside the 1 GiB of
+    # addresses every program has for its values).
+    printf 'char big[96 << 20] = { 1 };\nint main(void) { return big[0] - 1; }\n' > "$work/large.c"
+    (cd "$work" && gcc -c -fPIE large.c) || fail "gcc does not compile large.c"
+    (cd "$work" && ulimit -d $((1048576 + 65536)) && exec ./mlx-ld -o large large.o) || fail "mlx-ld holds a large object in memory"
+    "$work/large" || fail "the program of a large object does not run"
+    rm -f -- "$work/large"
+    (cd "$work" && ulimit -d $((1048576 + 65536)) && exec ./mlx-ar rcs large.a large.o) || fail "mlx-ar holds a large object in memory"
+    rm -f -- "$work/large.a" "$work/large.o"
+    echo "ok   a link and an archive of 96 MiB take less than 64 MiB of memory"
 
     # Zero data (.bss, an all-zero .data table the start fills) is in
     # memory only: a 16 MiB static array does not make a 16 MiB file.

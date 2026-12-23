@@ -45,6 +45,13 @@ MediaSourcePrivate::AddStatus MediaSourcePrivateMlx::addSourceBuffer(const Conte
     }
     auto buffer = SourceBufferPrivateMlx::create(*this, contentType);
     outPrivate = buffer.copyRef();
+    // (removeSourceBuffer() takes it out again. The base tells these the
+    // duration when it changes, which grows with what a buffer gets.)
+    {
+        Locker locker { m_lock };
+        m_sourceBuffers.append(buffer.copyRef());
+    }
+    buffer->setMediaSourceDuration(duration());
     return AddStatus::Ok;
 }
 

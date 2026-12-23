@@ -1,779 +1,7 @@
-From 240911cdf465c3e0d64f177b3892676df9260953 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Wed, 23 Dec 2026 00:59:36 +0000
-Subject: [PATCH 01/44] std: no fault ends a program without the crash report,
- and a decoder's pool waits for workers that have not run
-
-A decoder's pool (std.h264.decode, std.h265.decode) made and ended at
-once gave back the stacks of workers that had not begun on them:
-startExport had the kernel write the worker's id from the worker alone,
-and destroyPool reads 0 as "it has ended". The worker then began on
-memory given back: signal 11, and mostly not a word, there was no stack
-to say it on. The id is now written before startExport returns.
-
-The ways a fault went without a report:
-- a std.thread thread and a decoder's worker had no stack for their
-  faults, so that a stack that ran out ended the process: each has one
-  now (addresses only, touched by nothing but a fault);
-- a handler that stands before std.crash's and blocks every signal
-  (JavaScriptCore's, for every SIGSEGV of Voyager) made a fault in the
-  report itself the end: the handler takes the signals back first;
-- the report was written once, after the frames were named, which takes
-  seconds in a program of Voyager's size: the reason, the registers (rip
-  among them) and what the program did go out first;
-- a worker inherited blocked fault signals; a terminal that took no
-  bytes for a moment lost the rest; a main thread that had ended left
-  the frames without names.
-
-tools/check_crash_silent.sh holds each of them.
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
----
- std/src/crash.mlx                   |  85 ++++++++++++++++-------
- std/src/crash_os.brixos.mlx         |   8 +++
- std/src/crash_os.mlx                |  75 +++++++++++++++++++--
- std/src/thread.mlx                  |  16 +++--
- std/src/thread_os.brixos.mlx        |   6 ++
- std/src/thread_os.mlx               |  58 ++++++++++++----
- tests/threads/crash_silent_ways.mlx | 101 ++++++++++++++++++++++++++++
- tests/threads/decoder_pool_ends.mlx |  38 +++++++++++
- tools/check_crash_silent.sh         | 100 +++++++++++++++++++++++++++
- 9 files changed, 438 insertions(+), 49 deletions(-)
- create mode 100644 tests/threads/crash_silent_ways.mlx
- create mode 100644 tests/threads/decoder_pool_ends.mlx
- create mode 100755 tools/check_crash_silent.sh
-
-diff --git a/std/src/crash.mlx b/std/src/crash.mlx
-index bc93c383b..102d04de3 100644
---- a/std/src/crash.mlx
-+++ b/std/src/crash.mlx
-@@ -44,6 +44,15 @@
- // functions sorted by address once into memory the handler maps, so a
- // program of a few hundred thousand functions is named by binary search.
- //
-+// The reason, the registers and what the program was doing are written
-+// before the frames are named (which takes seconds in a program of
-+// hundreds of megabytes of symbols), so that they are said whatever ends
-+// the process meanwhile. Where another part of the program put a handler
-+// of its own before this one and calls it (JavaScriptCore's, for
-+// WebAssembly's traps), the handler takes the signals back at its first
-+// step (os.take): that one may block them all, and a fault in the report
-+// would then end the process without a word.
-+//
- // It also keeps the crash: a line in $XDG_STATE_HOME/mlx/crashes.log
- // (~/.local/state/mlx/crashes.log) through std.diagnostics, which MLX
- // Observatory reads to flag the functions that crashed (std.gpu keeps the
-@@ -52,23 +61,24 @@
- //
- //     crash <TAB> seconds since 1970 <TAB> program <TAB> reason <TAB> frame <TAB> frame ...
- //
--// The handler runs on a stack of its own (the thread's that installed
--// it: a thread started by hand runs it on its own stack until std.thread
--// gives each thread one), so a stack overflow is reported too, and
--// allocates nothing (it maps what it needs), so an exhausted
--// arena is reported as well. Naming a frame takes nothing of the
--// compiler's value arena (the demangler's tables and text are in the
--// data here), and what describing it takes is given back after each frame
--// where the arena is found: in mlxlibc, whose exports run on a 64 KiB
--// arena of their own frame (--stack-arena), the handler has those 64 KiB
--// for its whole run, and a deep stack of long C++ names took them all. Should naming a frame fail (a
--// fault in the handler itself), the handler runs again, says what it had
--// so far, the original crash's reason and the rest of the frames as the
--// file and the offset, and ends the program as the original crash would
--// have (failedWhileNaming, which says what is left of a report that
--// failed earlier or twice too: the signal, the address and the place it
--// stopped at are kept at the handler's first step). Freestanding, the message is the last line of
--// the session log.
-+// The handler runs on a stack of its own (the thread's: install() gives
-+// the calling thread one, std.thread each it starts, mlxlibc each of
-+// its pthreads; HANDLER_STACK_SIZE says how much it needs), so a stack
-+// overflow is reported too, and allocates nothing (it maps what it
-+// needs), so an exhausted arena is reported as well. Naming a frame
-+// takes nothing of the compiler's value arena (the demangler's tables
-+// and text are in the data here), and what describing it takes is given
-+// back after each frame where the arena is found: in mlxlibc, whose
-+// exports run on a 64 KiB arena of their own frame (--stack-arena), the
-+// handler has those 64 KiB for its whole run, and a deep stack of long
-+// C++ names took them all. Should naming a frame fail (a fault in the
-+// handler itself), the handler runs again, says what it had so far, the
-+// original crash's reason and the rest of the frames as the file and
-+// the offset, and ends the program as the original crash would have
-+// (failedWhileNaming, which says what is left of a report that failed
-+// earlier or twice too: the signal, the address and the place it
-+// stopped at are kept at the handler's first step). Freestanding, the
-+// message is the last line of the session log.
- //
- // After the frames every report says the build id of its program, when
- // it has one (the GNU build-id note mlx-ld writes; the Mlx compiler's own
-@@ -224,6 +234,7 @@ fn releaseGate() -> void {
- }
- var reportMessage: usize = 0
- var reportMessageLength: usize = 0
-+var reportWritten: usize = 0
- var reportRecord: usize = 0
- var reportRecordLength: usize = 0
- var reportFrames: [64]usize = undefined
-@@ -395,6 +406,10 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-     // Another thread that holds the gate is saying its crash (it ends the
-     // process), or naming an address (it lets go, and wakes this one).
-     _ = takeGate(os.threadId())
-+    // The signals this handler's own and open again (another part's
-+    // handler that blocked them may have called this one): should
-+    // anything below fault, it runs again and says so.
-+    os.take()
-     entered += 1
-     // A fault while the backup files are written, after the report: the
-     // end the crash has, nothing said again.
-@@ -619,6 +634,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-         put(message, &message_length, "  registers")
-         var index: usize = 0
-         while index < 16 {
-+            // (rip before rsp, the last: where it stopped, before any
-+            // name is found.)
-+            if index == 15 {
-+                put(message, &message_length, " rip=")
-+                putHex(message, &message_length, rip)
-+            }
-             put(message, &message_length, " ")
-             put(message, &message_length, REGISTER_NAMES[index])
-             put(message, &message_length, "=")
-@@ -647,6 +668,13 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-         }
-         put(message, &message_length, "\n")
-     }
-+    // What is known goes out before the frames are named: that reads the
-+    // files' symbol tables, seconds in a program of Voyager's size, and
-+    // whatever ends the process meanwhile (its other threads run on) takes
-+    // no more than the names.
-+    reportMessageLength = message_length
-+    reportRecordLength = record_length
-+    sayMessage(message, message_length)
-     // A failure: from where fail() was called (fail itself is no news).
-     const first_frame: usize = if failed_text != 0 && frame_count > 1 { 1 } else { 0 }
-     if failed_text != 0 { reportStatus = 1 }
-@@ -697,7 +725,7 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-     reportMessageLength = message_length
-     reportRecordLength = record_length
-     sayBuildIds(maps, maps_length, scratch, message, &message_length)
--    _ = io.writeAllBytes(io.stderr(), message, message_length)
-+    sayMessage(message, message_length)
-     reportSaid = true
-     if testFault == FAULT_KEEPING { storeAt(8) }
-     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
-@@ -858,14 +886,13 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
-         put(message, &message_length, "  (the report failed twice, the second time of signal ")
-         putNumber(message, &message_length, @intCast(usize, signal))
-         put(message, &message_length, " in the crash handler; the frames from there are their addresses)\n")
--        _ = io.writeAllBytes(io.stderr(), message, message_length)
-+        sayMessage(message, message_length)
-         reportSaid = true
-         // Which build it was, after it (no file's frames are in this
-         // report for mlx-name-frames to name).
--        const twice_said = message_length
-         unnamedCount = 0
-         sayBuildIds(maps, reportMapsLength, scratch, message, &message_length)
--        if message_length > twice_said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, twice_said), message_length - twice_said) }
-+        sayMessage(message, message_length)
-         os.exit(reportStatus)
-     }
-     // The frames as files and offsets (the maps the failed run read).
-@@ -898,15 +925,14 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
-     }
-     if reportWalked && frames_left { put(message, &message_length, "; the frames from there are unnamed") }
-     put(message, &message_length, ")\n")
--    _ = io.writeAllBytes(io.stderr(), message, message_length)
-+    sayMessage(message, message_length)
-     reportSaid = true
-     // The build ids, on their own: the report is out whatever becomes of
-     // them, and they are what names its frames afterwards. (Not again
-     // when saying them is what the run before failed at, after its
-     // frames: the record is still to keep.)
--    const said = message_length
-     if !reportWalked || frames_left { sayBuildIds(maps, reportMapsLength, scratch, message, &message_length) }
--    if message_length > said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, said), message_length - said) }
-+    sayMessage(message, message_length)
-     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
-     os.exit(reportStatus)
- }
-@@ -957,7 +983,16 @@ fn sayBare(note: []const u8) -> void {
-     put(bytes, &bareLength, " (")
-     put(bytes, &bareLength, note)
-     put(bytes, &bareLength, ")\n")
--    _ = io.writeAllBytes(io.stderr(), bytes, bareLength)
-+    os.say(bytes, bareLength)
-+}
-+
-+// The report's bytes that are not on stderr yet (reportWritten: how many
-+// are), `length` in all.
-+fn sayMessage(message: [*]u8, length: usize) -> void {
-+    if length <= reportWritten { return }
-+    const from = reportWritten
-+    reportWritten = length
-+    os.say(offsetPointer(message, from), length - from)
- }
- 
- // What the program is doing, for the report: a crash (or a failure,
-diff --git a/std/src/crash_os.brixos.mlx b/std/src/crash_os.brixos.mlx
-index a670f0329..78081ef0d 100644
---- a/std/src/crash_os.brixos.mlx
-+++ b/std/src/crash_os.brixos.mlx
-@@ -9,6 +9,7 @@
- // mapped.
- const brix = @import("../bootstrap/os/brix.mlx")
- const upcalls = @import("../bootstrap/os/upcalls.mlx")
-+const io = @import("./io.mlx")
- 
- pub const Crashed = fn(signal: i32, info: usize, context: usize) -> void
- 
-@@ -145,6 +146,13 @@ fn onFault(record: upcalls.Record, context: usize) -> void {
-     handler(signal, @intFromPtr(info), @intFromPtr(registers))
- }
- 
-+// The handler's first step: nothing to do, no other handler stands
-+// before the one upcall and it masks nothing a fault needs.
-+pub fn take() -> void {}
-+
-+// The report's bytes to standard error.
-+pub fn say(bytes: [*]const u8, length: usize) -> void { _ = io.writeAllBytes(io.stderr(), bytes, length) }
-+
- // `crashed` for the faults, through the one upcall (on its own stack:
- // `stack` is not needed); false when the upcall could not be set.
- pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
-diff --git a/std/src/crash_os.mlx b/std/src/crash_os.mlx
-index 198b63655..b1dc298d1 100644
---- a/std/src/crash_os.mlx
-+++ b/std/src/crash_os.mlx
-@@ -26,6 +26,16 @@ const SignalAction = struct {
-     mask: usize
- }
- 
-+// The action install() gave the signals, for take() to give again: a
-+// module's, not a local of the handler's (residency, below, says why).
-+var installedAction: SignalAction = SignalAction.{ .handler = 0, .flags = 0, .restorer = 0, .mask = 0 }
-+const SIGNALS: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
-+// The same signals as a mask (bit N - 1 is signal N), and SIGPIPE's.
-+var faultSignals: [1]u64 = [1]u64{ 0xcf8 }
-+var pipeSignal: [1]u64 = [1]u64{ 0x1000 }
-+const SIG_BLOCK: usize = 0
-+const SIG_UNBLOCK: usize = 1
-+
- pub fn threadId() -> u32 { return @intCast(u32, linux.syscall0(linux.SYS_gettid)) }
- 
- pub fn processId() -> usize { return @bitCast(usize, linux.getpid()) }
-@@ -66,14 +76,23 @@ pub fn pageMapped(address: usize) -> bool {
- 
- // The process's mappings as /proc/self/maps lists them; 0 bytes where the
- // kernel has no such file (std.crash reads the program's file instead).
--pub fn processMaps(into: [*]u8, capacity: usize) -> usize { return fs.readFile("/proc/self/maps".pointer, into, capacity) }
-+// /proc/self is the main thread's: where that one has ended before the
-+// others its files are empty, and the calling thread's say the same.
-+pub fn processMaps(into: [*]u8, capacity: usize) -> usize {
-+    const length = fs.readFile("/proc/self/maps".pointer, into, capacity)
-+    return if length != 0 { length } else { fs.readFile("/proc/thread-self/maps".pointer, into, capacity) }
-+}
- 
- // The program's own file, opened (by the link itself: the path it names
- // may be another file by now); its path into `into`.
--pub fn openOwnImage() -> isize { return linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0) }
-+pub fn openOwnImage() -> isize {
-+    const file = linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0)
-+    return if file >= 0 { file } else { linux.syscall3(linux.SYS_open, @intFromPtr("/proc/thread-self/exe".pointer), 0, 0) }
-+}
- 
- pub fn ownImagePath(into: [*]u8, capacity: usize) -> usize {
--    const linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
-+    var linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
-+    if linked <= 0 { linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/thread-self/exe".pointer), @intFromPtr(into), capacity) }
-     return if linked > 0 { @bitCast(usize, linked) } else { 0 }
- }
- 
-@@ -118,15 +137,57 @@ pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
-     var restorer: usize = 0
-     unsafe { restorer = @intFromPtr(mlxCompositorSignalReturn) }
-     // SA_NODEFER: a handler that faults runs again, and knows it.
--    var action = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
-+    installedAction = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
-+    return setActions()
-+}
-+
-+fn setActions() -> bool {
-     var ok = true
--    const signals: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
--    for signal in signals {
--        if linux.syscall4(linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8) != 0 { ok = false }
-+    var index: usize = 0
-+    while index < 7 {
-+        if linux.syscall4(linux.SYS_rt_sigaction, SIGNALS[index], @intFromPtr(&installedAction), 0, 8) != 0 { ok = false }
-+        index += 1
-     }
-     return ok
- }
- 
-+// The handler's first step: the signals its own again and open. Another
-+// part's handler may stand before it and have blocked every signal while
-+// it calls this one (JavaScriptCore's, WTF's Signals.cpp: WebAssembly's
-+// traps): a fault while the report is made is then no second run of the
-+// handler, which says what the first had, but the kernel's end of the
-+// process without a word. SIGPIPE is blocked: a report whose reader has
-+// gone is still kept (crashes.log).
-+pub fn take() -> void {
-+    if installedAction.handler != 0 { _ = setActions() }
-+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_UNBLOCK, @intFromPtr(&faultSignals), 0, 8)
-+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_BLOCK, @intFromPtr(&pipeSignal), 0, 8)
-+}
-+
-+// The report's bytes to standard error, all of them: a write a signal
-+// interrupts goes on, and one the terminal has no room for (another
-+// program made the descriptor all share non-blocking) is tried again for
-+// two seconds after the last byte it took.
-+pub fn say(bytes: [*]const u8, length: usize) -> void {
-+    var at: usize = 0
-+    var refused: usize = 0
-+    while at < length && refused < 200 {
-+        const wrote = linux.syscall3(linux.SYS_write, 2, @intFromPtr(bytes) + at, length - at)
-+        if wrote > 0 {
-+            at += @bitCast(usize, wrote)
-+            refused = 0
-+        } else if wrote == -11 {
-+            // (10 ms: poll without a descriptor.)
-+            _ = linux.syscall3(linux.SYS_poll, 0, 0, 10)
-+            refused += 1
-+        } else if wrote == -4 {
-+            refused += 1
-+        } else {
-+            return
-+        }
-+    }
-+}
-+
- fn appendText(into: [*]u8, at: *usize, text: []const u8) -> void {
-     for byte in text {
-         into[at.*] = byte
-diff --git a/std/src/thread.mlx b/std/src/thread.mlx
-index f4ad7692c..138c7ac3e 100644
---- a/std/src/thread.mlx
-+++ b/std/src/thread.mlx
-@@ -8,7 +8,10 @@
- //
- // A thread's memory is a pair of mappings (SMART-THREADS.md 3.2):
- //
--//   stack mapping:  [ 64 KiB hole | stack: 1 MiB, or Options.stackSize ]
-+//   stack mapping:  [ the faults' stack | 64 KiB hole | stack: 1 MiB, or Options.stackSize ]
-+//                   (thread_os's SIGNAL_STACK bytes, which std.crash's
-+//                   handler runs on: touched only by a fault; none on
-+//                   brixOS)
- //   arena mapping:  r14 + 0    the fill word, alone on its cache line
- //                   r14 + 64   the thread block (Block), in a 4 KiB header
- //                   r14 + 4096 values, up to r15
-@@ -180,7 +183,7 @@ const DETACHED: u32 = 2
- const KEPT: u32 = 3
- 
- const Pair = struct {
--    stack: usize                // the stack mapping's base (the hole's)
-+    stack: usize                // the hole's base (the faults' stack ends there)
-     stackSize: usize            // past the hole
-     arena: usize                // r14
-     arenaEnd: usize             // r15
-@@ -237,8 +240,8 @@ fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
-         failed.* = Spawned.tooManyThreads
-         return MOST_THREADS
-     }
--    const stack = os.map(HOLE + stackSize)
--    if stack == 0 {
-+    const stackMapping = os.map(os.SIGNAL_STACK + HOLE + stackSize)
-+    if stackMapping == 0 {
-         sync.unlockWord(&registry)
-         failed.* = Spawned.outOfMemory
-         return MOST_THREADS
-@@ -251,12 +254,13 @@ fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
-         if arena == 0 {
-             // Nothing ran on the stack: the process's mappings are what
-             // they were.
--            os.unmap(stack, HOLE + stackSize)
-+            os.unmap(stackMapping, os.SIGNAL_STACK + HOLE + stackSize)
-             sync.unlockWord(&registry)
-             failed.* = Spawned.outOfMemory
-             return MOST_THREADS
-         }
-     }
-+    const stack = stackMapping + os.SIGNAL_STACK
-     os.makeHole(stack, HOLE)
-     unsafe { key = pairCount }
-     const pair = unsafe { @ptrCast(*Pair, &pairs[key]) }
-@@ -363,6 +367,8 @@ fn run(key: usize) -> usize {
-             at += 1
-         }
-     }
-+    // (Each time: the kernel's record of it is the thread's.)
-+    if os.SIGNAL_STACK != 0 { os.useSignalStack(pair.*.stack - os.SIGNAL_STACK) }
-     pair.*.entry(pair.*.argument)
-     return 0
- }
-diff --git a/std/src/thread_os.brixos.mlx b/std/src/thread_os.brixos.mlx
-index 888e1d69b..9dab59b5b 100644
---- a/std/src/thread_os.brixos.mlx
-+++ b/std/src/thread_os.brixos.mlx
-@@ -21,6 +21,12 @@ pub fn unmap(address: usize, length: usize) -> void { _ = brix.unmap(address, le
- // before K2d).
- pub fn makeHole(address: usize, length: usize) -> void { _ = brix.unmap(address, length) }
- 
-+// No stack for a thread's faults: brixOS brings a fault as an upcall on
-+// the upcall's own stack (std.crash's crash_os).
-+pub const SIGNAL_STACK: usize = 0
-+
-+pub fn useSignalStack(address: usize) -> void {}
-+
- // The function every thread std starts runs (std.thread's), one for the
- // program: thread_create's entry is an address, and the entry below is
- // the export that calls it.
-diff --git a/std/src/thread_os.mlx b/std/src/thread_os.mlx
-index 0efdaa284..102609e60 100644
---- a/std/src/thread_os.mlx
-+++ b/std/src/thread_os.mlx
-@@ -16,6 +16,24 @@ const PR_SET_NAME: usize = 15
- const PR_GET_NAME: usize = 16
- const CLOCK_THREAD_CPUTIME_ID: usize = 3
- const NONE: usize = 18446744073709551615
-+const SS_DISABLE: usize = 2
-+const SIG_SETMASK: usize = 2
-+
-+// The stack a thread's fault handler runs on (std.crash's report: as much
-+// as its HANDLER_STACK_SIZE): below the hole under the thread's own
-+// stack, so that a stack that ran out is reported, where the kernel would
-+// end the process without a word for want of room for the signal's frame.
-+// Mapped with the stack and not touched before a fault: it costs
-+// addresses, no memory.
-+pub const SIGNAL_STACK: usize = 262144
-+
-+// The calling thread's faults are handled on the SIGNAL_STACK bytes at
-+// `address` from now on, until it ends.
-+pub fn useSignalStack(address: usize) -> void {
-+    // stack_t: sp, flags, size.
-+    var stack: [3]usize = [3]usize{ address, 0, SIGNAL_STACK }
-+    _ = linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&stack), 0)
-+}
- 
- // `length` bytes, read and write, zeroed, placed anywhere: the address,
- // 0 when the system has no room (ENOMEM).
-@@ -64,24 +82,40 @@ pub fn selfId() -> u32 { return @intCast(u32, @bitCast(usize, thread.getTid()) &
- // std.h265's decoders): a thread on the stack whose top is `stackTop`
- // running the export `entry`(argument) with the caller's thread pointer
- // and arena (an export of a plugin maps its own). The kernel writes the
--// thread's id to `idWord` and at its end 0, and wakes it (waitExit). The
--// export ends by endExport. Whether it started.
-+// thread's id to `idWord` before this returns, and at its end 0, and
-+// wakes it (waitExit): 0 is "it has ended", never "it has not run yet"
-+// (the id written by the new thread alone, a pool ended right after it
-+// was made gave back the stack of a worker still to begin on it). The
-+// export begins with leaveSignals and ends by endExport. Whether it
-+// started.
- pub fn startExport(entry: fn(argument: usize) -> usize, argument: usize, stackTop: usize, idWord: *u32) -> bool {
--    const flags = thread.THREAD_CLONE_FLAGS | thread.CLONE_CHILD_SETTID | thread.CLONE_CHILD_CLEARTID
--    return @spawnThread(flags, stackTop, 0, @intFromPtr(idWord), 0, entry, argument) > 0
-+    const flags = thread.THREAD_CLONE_FLAGS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID
-+    return @spawnThread(flags, stackTop, @intFromPtr(idWord), @intFromPtr(idWord), 0, entry, argument) > 0
- }
- 
--// What such a worker does before it returns from its export: nothing on
--// Linux (the thread @spawnThread started ends when its entry returns).
--pub fn endExport() -> void {}
-+// What such a worker does before it returns from its export: it gives
-+// back the stack leaveSignals mapped for its faults (the thread
-+// @spawnThread started ends when its entry returns).
-+pub fn endExport() -> void {
-+    var none: [3]usize = [3]usize{ 0, SS_DISABLE, 0 }
-+    var was: [3]usize = [3]usize{ 0, SS_DISABLE, 0 }
-+    if linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&none), @intFromPtr(&was)) != 0 { return }
-+    if was[1] & SS_DISABLE == 0 && was[2] == SIGNAL_STACK { unmap(was[0], SIGNAL_STACK) }
-+}
- 
--// Such a worker takes no signal but a fault's own (SIGILL, SIGTRAP,
--// SIGABRT, SIGBUS, SIGFPE, SIGSEGV, which the crash report takes on the
--// thread that faulted: blocked, the kernel would end the process without
--// one): the process's other threads take them.
-+// The first thing such a worker does: it takes no signal but a fault's
-+// own (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, which the crash
-+// report takes on the thread that faulted: blocked, the kernel would end
-+// the process without one; the mask it inherited may have them): the
-+// process's other threads take them. And it gets a stack for them of its
-+// own, since the program's worker stack has none below it (endExport
-+// gives it back; without memory for one a fault is still reported, on the
-+// worker's own stack, but not that this ran out).
- pub fn leaveSignals() -> void {
-     var others: u64 = 18446744073709551615 & ~@intCast(u64, 0x4f8)
--    _ = thread.syscall4(linux.SYS_rt_sigprocmask, 0, @intFromPtr(&others), 0, 8)
-+    _ = thread.syscall4(linux.SYS_rt_sigprocmask, SIG_SETMASK, @intFromPtr(&others), 0, 8)
-+    const stack = map(SIGNAL_STACK)
-+    if stack != 0 { useSignalStack(stack) }
- }
- 
- // The calling thread runs on the processors of `bits` alone from now on
-diff --git a/tests/threads/crash_silent_ways.mlx b/tests/threads/crash_silent_ways.mlx
-new file mode 100644
-index 000000000..0795f21e8
---- /dev/null
-+++ b/tests/threads/crash_silent_ways.mlx
-@@ -0,0 +1,101 @@
-+// The ways a fault could end a program without std.crash's report
-+// (tools/check_crash_silent.sh); argv[1] picks one:
-+//   raw       a std.thread thread's stack runs out;
-+//   export    a decoder's worker (thread_os.startExport: std.h264's and
-+//             std.h265's pools) runs out of its stack;
-+//   wrapped   the fault goes through a handler another part put before
-+//             ours, which blocks every signal while it runs and then
-+//             calls ours, as JavaScriptCore's does (WTF's Signals.cpp):
-+//             with MLX_CRASH_TEST_FAULT the report's own fault too;
-+//   blocked   a decoder's worker started by a thread that has every
-+//             signal blocked, whose mask it inherits, runs out of its stack;
-+//   leader    a thread faults after the main thread ended, whose files in
-+//             /proc/self are then empty.
-+const std = @import("std")
-+const crash = @import("std.crash")
-+const thread = @import("std.thread")
-+const thread_os = @import("../../std/src/thread_os.mlx")
-+
-+fn deeper(depth: usize) -> usize {
-+    var padding: [64]usize = undefined
-+    padding[depth % 64] = depth
-+    return deeper(depth + 1) + padding[depth % 64]
-+}
-+
-+fn store(address: usize) -> void { unsafe { @ptrFromInt(*usize, address).* = 1 } }
-+
-+fn rawWorker(argument: usize) -> void { _ = deeper(argument) }
-+
-+export fn silentWaysWorker(argument: usize) -> usize {
-+    thread_os.leaveSignals()
-+    _ = deeper(argument)
-+    thread_os.endExport()
-+    return 0
-+}
-+
-+fn lateWorker(argument: usize) -> void {
-+    // (Until the main thread is gone: /proc/self/maps is then empty.)
-+    var room: [64]u8 = undefined
-+    while std.fs.readFile("/proc/self/maps".pointer, &room, 64) != 0 { _ = std.linux.syscall3(std.linux.SYS_poll, 0, 0, 1) }
-+    store(argument)
-+}
-+
-+fn startWorker() -> void {
-+    var id: u32 = 0
-+    const stack = std.linux.mapAnonymous(1048576)
-+    if !thread_os.startExport(silentWaysWorker, 0, stack + 1048576, &id) { std.linux.exitGroup(3) }
-+    while true {
-+        const seen = @atomicLoad(u32, &id, acquire)
-+        if seen == 0 { break }
-+        thread_os.waitExit(&id, seen, 0, 0)
-+    }
-+}
-+
-+// The kernel's record of a signal's action.
-+const Action = struct {
-+    handler: usize
-+    flags: usize
-+    restorer: usize
-+    mask: usize
-+}
-+
-+var before: Action = undefined
-+
-+fn wrapper(signal: i32, info: usize, context: usize) -> void {
-+    var next: fn(signal: i32, info: usize, context: usize) -> void = undefined
-+    unsafe { next = @ptrFromInt(fn(signal: i32, info: usize, context: usize) -> void, before.handler) }
-+    next(signal, info, context)
-+}
-+
-+fn wrap(signal: usize) -> void {
-+    _ = std.linux.syscall4(std.linux.SYS_rt_sigaction, signal, 0, @intFromPtr(&before), 8)
-+    var action = before
-+    action.handler = @intFromPtr(wrapper)
-+    action.flags = before.flags & ~1073741824
-+    action.mask = 18446744073709551615
-+    _ = std.linux.syscall4(std.linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8)
-+}
-+
-+pub fn main(arguments: [][*]const u8) -> u8 {
-+    _ = crash.install()
-+    const how: u8 = if arguments.length > 1 { arguments[1][0] } else { 0 }
-+    if how == 114 {
-+        var spawned: thread.RawThread = undefined
-+        if thread.spawnRawInto(thread.Start.default(rawWorker, 0), &spawned) != thread.Spawned.started { return 2 }
-+        spawned.join()
-+    } else if how == 101 {
-+        startWorker()
-+    } else if how == 98 {
-+        var every: usize = 18446744073709551615
-+        _ = std.linux.syscall4(std.linux.SYS_rt_sigprocmask, 2, @intFromPtr(&every), 0, 8)
-+        startWorker()
-+    } else if how == 108 {
-+        var spawned: thread.RawThread = undefined
-+        if thread.spawnRawInto(thread.Start.default(lateWorker, 8), &spawned) != thread.Spawned.started { return 2 }
-+        _ = std.linux.syscall1(std.linux.SYS_exit, 0)
-+    } else if how == 119 {
-+        wrap(11)
-+        store(8)
-+    }
-+    return 4
-+}
-diff --git a/tests/threads/decoder_pool_ends.mlx b/tests/threads/decoder_pool_ends.mlx
-new file mode 100644
-index 000000000..d37c21dba
---- /dev/null
-+++ b/tests/threads/decoder_pool_ends.mlx
-@@ -0,0 +1,38 @@
-+// The decoders' pools (std.h264.decode, std.h265.decode) made and ended
-+// at once, as a player that is dropped with its page does: the workers'
-+// stacks, their decoders and the pool itself are given back only when
-+// every worker has ended, one that has not run yet among them (its id
-+// word is written before startExport returns: read as 0, "ended", it
-+// began on memory given back, and the process ended by a fault on a
-+// stack that was gone). argv[1]: how many times (default 200).
-+// tools/check_crash_silent.sh.
-+const std = @import("std")
-+const crash = @import("std.crash")
-+const h264 = @import("std.h264.decode")
-+const h265 = @import("std.h265.decode")
-+
-+pub fn main(arguments: [][*]const u8) -> u8 {
-+    _ = crash.install()
-+    var times: usize = 200
-+    if arguments.length > 1 {
-+        times = 0
-+        var at: usize = 0
-+        while arguments[1][at] != 0 {
-+            times = times * 10 + @intCast(usize, arguments[1][at] - 48)
-+            at += 1
-+        }
-+    }
-+    const allocator = std.heap.allocator()
-+    var turn: usize = 0
-+    while turn < times {
-+        const avc = h264.createPool(allocator, h264.MAX_THREADS)
-+        if avc == null { return 2 }
-+        h264.destroyPool(avc.?)
-+        const hevc = h265.createPool(allocator, h265.MAX_THREADS)
-+        if hevc == null { return 3 }
-+        h265.destroyPool(hevc.?)
-+        turn += 1
-+    }
-+    std.io.println("decoder_pool_ends: every worker ended before its stack went")
-+    return 13
-+}
-diff --git a/tools/check_crash_silent.sh b/tools/check_crash_silent.sh
-new file mode 100755
-index 000000000..3f55e3b09
---- /dev/null
-+++ b/tools/check_crash_silent.sh
-@@ -0,0 +1,100 @@
-+#!/usr/bin/env bash
-+# No fault ends a program without std.crash's report: the ways one once
-+# did (tests/threads/crash_silent_ways.mlx, decoder_pool_ends.mlx), on
-+# Linux:
-+#   - the stack of a std.thread thread, and of a decoder's worker, runs
-+#     out: the report is written on a stack of the thread's own;
-+#   - the same for a worker whose starter had every signal blocked;
-+#   - a handler of another part stands before std.crash's and blocks every
-+#     signal (JavaScriptCore's in Voyager): the report's own fault, at
-+#     each place it is made to fail, is still told;
-+#   - the main thread has ended before the thread that faults: the frames
-+#     have their names all the same;
-+#   - the report's reader has gone (a closed pipe): the crash is kept in
-+#     crashes.log; standard error takes no more bytes for a while (a full
-+#     pipe that does not block): the report comes whole;
-+#   - a decoder's pool made and ended at once waits for its workers, also
-+#     for those that have not run yet (the stack of one was given back
-+#     before it began on it: a fault with no stack to tell it on).
-+#
-+#   tools/check_crash_silent.sh [compiler]
-+set -euo pipefail
-+
-+repo_root=$(cd "$(dirname "$0")/.." && pwd)
-+cd "$repo_root"
-+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
-+
-+work=$(mktemp -d)
-+trap 'rm -rf -- "$work"' EXIT
-+fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
-+
-+"$compiler" --quiet tests/threads/crash_silent_ways.mlx -o "$work/ways"
-+"$compiler" --quiet tests/threads/decoder_pool_ends.mlx -o "$work/pools"
-+export XDG_STATE_HOME="$work/state"
-+
-+# MODE [VAR=VALUE]: the program's report in MODE.out, its status 139.
-+ways() {
-+    local mode=$1 status=0
-+    shift
-+    env "$@" timeout 30 "$work/ways" "$mode" > "$work/$mode.out" 2>&1 || status=$?
-+    [[ $status -eq 139 ]] || fail "$mode $* ended with $status, not 139" "$work/$mode.out"
-+    # (A report that failed before it had the reason says the number.)
-+    grep -Eq '^ways: crashed: (segmentation fault|signal 11) touching 0x' "$work/$mode.out" || fail "$mode $*: no report" "$work/$mode.out"
-+    [[ $# -gt 0 ]] || grep -q '^  registers r8=.* rip=0x[0-9a-f]* rsp=0x[0-9a-f]*$' "$work/$mode.out" || fail "$mode $*: no registers" "$work/$mode.out"
-+}
-+
-+for mode in raw export blocked; do
-+    ways "$mode"
-+    grep -q '^ways: .*the stack ran out' "$work/$mode.out" || fail "$mode: the report does not say that the stack ran out" "$work/$mode.out"
-+    grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:deeper+0x' "$work/$mode.out" || fail "$mode: the function is not named" "$work/$mode.out"
-+done
-+echo "ok   a thread's and a decoder worker's stack that ran out are reported, with every signal blocked by the starter too"
-+
-+ways leader
-+grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:store+0x' "$work/leader.out" || fail "leader: the function is not named" "$work/leader.out"
-+echo "ok   a fault after the main thread ended has its frames named"
-+
-+ways wrapped
-+grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:store+0x' "$work/wrapped.out" || fail "wrapped: the function is not named" "$work/wrapped.out"
-+for place in 1 2 3 4 5; do ways wrapped "MLX_CRASH_TEST_FAULT=$place"; done
-+echo "ok   behind a handler that blocks every signal: the report, and the report of one that fails, at each of 5 places"
-+
-+rm -rf "$work/state"
-+status=0
-+"$work/ways" wrapped 2> >(exec true) > /dev/null || status=$?
-+[[ $status -eq 139 ]] || fail "a report nobody reads ended with $status, not 139"
-+grep -q "crash_silent_ways.mlx:[0-9]*:store" "$work/state/mlx/crashes.log" || fail "a report nobody reads is not kept" "$work/state/mlx/crashes.log"
-+python3 - "$work/ways" > "$work/full.out" << 'PY' || fail "the report over a full pipe" "$work/full.out"
-+import fcntl, os, subprocess, sys, time
-+reader, writer = os.pipe()
-+fcntl.fcntl(writer, fcntl.F_SETFL, os.O_NONBLOCK)
-+filler = 0
-+try:
-+    while True:
-+        filler += os.write(writer, b"." * 4096)
-+except BlockingIOError:
-+    pass
-+program = subprocess.Popen([sys.argv[1], "wrapped"], stderr=writer)
-+os.close(writer)
-+time.sleep(0.5)
-+got = b""
-+while True:
-+    piece = os.read(reader, 65536)
-+    if not piece:
-+        break
-+    got += piece
-+text = got[filler:].decode()
-+print(text)
-+sys.exit(0 if program.wait() == 139 and text.startswith("ways: crashed: ") and "main+0x" in text else 1)
-+PY
-+echo "ok   a report whose reader has gone is kept, one to a pipe that was full for half a second is whole"
-+
-+for run in 1 2 3; do
-+    status=0
-+    timeout 60 "$work/pools" 60 > "$work/pools.out" 2>&1 || status=$?
-+    [[ $status -eq 13 ]] || fail "decoder_pool_ends run $run ended with $status, not 13" "$work/pools.out"
-+done
-+status=0
-+timeout 60 taskset -c "$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')" "$work/pools" 60 > "$work/pools.out" 2>&1 || status=$?
-+[[ $status -eq 13 ]] || fail "decoder_pool_ends on one processor ended with $status, not 13" "$work/pools.out"
-+echo "ok   the pools of std.h264.decode and std.h265.decode made and ended at once, 60 times a run, on every processor and on one"
--- 
-2.43.0
-
-
 From a72b65554c0eacefa1bcd8109329400cae40137e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:09:59 +0000
-Subject: [PATCH 02/44] std.http: HPACK, HTTP/2's header compression
+Subject: [PATCH 01/53] std.http: HPACK, HTTP/2's header compression
 
 std.http.hpack (RFC 7541) decodes a header block field by field into a
 callback and encodes one into a std.http.buffer: the static table, a
@@ -1965,7 +1193,7 @@ index b7a9faec2..b39699301 100755
 From 2f3a6227ee182efa79a8c56488ed49bd5965a694 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:15:46 +0000
-Subject: [PATCH 03/44] std.http: HTTP/2, the client's side of a connection
+Subject: [PATCH 02/53] std.http: HTTP/2, the client's side of a connection
 
 std.http.http2 (RFC 9113) without a socket: the server's bytes go in, the
 bytes for it come out, what happened to each request is told in callbacks.
@@ -3711,7 +2939,7 @@ index b39699301..8183011ff 100755
 From 141ff99ba63450c4e8bcb9423502d4a4a858a630 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:16:19 +0000
-Subject: [PATCH 04/44] std.x509: a chain that verified is remembered for a
+Subject: [PATCH 03/53] std.x509: a chain that verified is remembered for a
  while
 
 Every connection verified its server's whole chain again: with HTTP/1.1's
@@ -4689,7 +3917,7 @@ index 000000000..5e71e04fe
 From 2dcbc74ab456d3d36f83e021c406de7341134c89 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:16:32 +0000
-Subject: [PATCH 05/44] tests: std.x509's memory is test 830 (820 was taken)
+Subject: [PATCH 04/53] tests: std.x509's memory is test 830 (820 was taken)
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -4751,7 +3979,7 @@ index 8183011ff..4d29d57d8 100755
 From dd20e3ad15151a1c4805d68c6cbc06909d6d709a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:20:18 +0000
-Subject: [PATCH 06/44] std.tls.server: ALPN and tickets
+Subject: [PATCH 05/53] std.tls.server: ALPN and tickets
 
 acceptWith takes options: the protocols the server speaks (the one it
 likes best among those the client offers is chosen, no_application_protocol
@@ -5494,7 +4722,7 @@ index 000000000..65d397380
 From 1db3f666d06b79c7d2fa023fae3d1ffd2562ad55 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:22:11 +0000
-Subject: [PATCH 07/44] std.net: names remembered for their time, a race of a
+Subject: [PATCH 06/53] std.net: names remembered for their time, a race of a
  host's addresses, one wait for many sockets
 
 std.net.dns asks for the A and the AAAA records together (it asked for
@@ -7069,7 +6297,7 @@ index 4d29d57d8..1c16cdf66 100755
 From 8afb3f02fae3a433ac2656a836dafe8f6b196027 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:25:28 +0000
-Subject: [PATCH 08/44] std.http: http1, HTTP/1.1's answers read from pieces of
+Subject: [PATCH 07/53] std.http: http1, HTTP/1.1's answers read from pieces of
  any size
 
 The reader the engine needs: no socket, no waiting; the framing undone,
@@ -7590,7 +6818,7 @@ index 1c16cdf66..a5a3e5ca1 100755
 From 24fbab600fdcb8f4e98759301d3e1625c1ff0c94 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:30:07 +0000
-Subject: [PATCH 09/44] std.http.client: a kept connection the server closed is
+Subject: [PATCH 08/53] std.http.client: a kept connection the server closed is
  replaced without an error
 
 A GET (or another request that may be repeated) that met the end of a
@@ -8167,7 +7395,7 @@ index a5a3e5ca1..b6f51ab1f 100755
 From 811fea44daf467b3092fd097dcedc0dc29c3e041 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:49:55 +0000
-Subject: [PATCH 10/44] std.http.engine: requests side by side for a whole
+Subject: [PATCH 09/53] std.http.engine: requests side by side for a whole
  process, over HTTP/2 and HTTP/1.1
 
 One thread waits for all connections (std.net.poll), a few workers open
@@ -11205,7 +10433,7 @@ index 000000000..bbd6793dd
 From f4b812c25b4a4537b5e8aa914d17088cae68c930 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:52:17 +0000
-Subject: [PATCH 11/44] std.webp: the decoder five times as fast, the same
+Subject: [PATCH 10/53] std.webp: the decoder five times as fast, the same
  pixels
 
 The loop filter, the predictions and inverse transforms, the upsampling
@@ -15061,7 +14289,7 @@ index d73a9fa88..dc9c4276d 100644
 From 2fd5bca839b76a4de95ea43703e7749bbed444f3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:54:13 +0000
-Subject: [PATCH 12/44] std.tls: a session is taken up again (setResumption)
+Subject: [PATCH 11/53] std.tls: a session is taken up again (setResumption)
 
 A connection to a host met before offers the session the server gave the
 last one: TLS 1.3 by a ticket used once, with a new key exchange, TLS 1.2
@@ -18687,7 +17915,7 @@ index 000000000..866367f82
 From 75c707c2ff27a54e9930598a3abc883c8109442a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:55:55 +0000
-Subject: [PATCH 13/44] std.http.engine: a new connection takes up the TLS
+Subject: [PATCH 12/53] std.http.engine: a new connection takes up the TLS
  session of the last
 
 secure.Visit says whose visit a connection is: the origin's partition
@@ -18960,7 +18188,7 @@ index 80b0d2190..16492de56 100755
 From 30360ca3a42401533c1da00dbf502573be0155e2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:57:07 +0000
-Subject: [PATCH 14/44] std.http.coding: gzip and deflate undone while an
+Subject: [PATCH 13/53] std.http.coding: gzip and deflate undone while an
  answer comes
 
 For those who read bodies in pieces, as std.http.engine gives them:
@@ -19417,7 +18645,7 @@ index 16492de56..1673bfe43 100755
 From f0dccafa2bea6ee1c926ca3c604f58ca04c2cb78 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:57:17 +0000
-Subject: [PATCH 15/44] webkit port: the profile's end lets go of TLS sessions
+Subject: [PATCH 14/53] webkit port: the profile's end lets go of TLS sessions
  and verified chains
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -19469,7 +18697,7 @@ index 9c12a4f8c..597760e67 100644
 From 80f41116f4a2c0d79509fcd06260dc4516640cfa Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:05:09 +0000
-Subject: [PATCH 16/44] std.tls.handshake: sends what the server waits for
+Subject: [PATCH 15/53] std.tls.handshake: sends what the server waits for
  before it waits
 
 After a HelloRetryRequest and in TLS 1.2 the loop over blocking functions
@@ -19578,7 +18806,7 @@ index a9c9affd7..79be7c1e3 100644
 From 1b1a7ac19da7b674b2c05cde3f59e810ab014426 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:06:01 +0000
-Subject: [PATCH 17/44] std.jpeg: the decoder six to twelve times as fast, and
+Subject: [PATCH 16/53] std.jpeg: the decoder six to twelve times as fast, and
  decoding at 1/2, 1/4, 1/8
 
 The inverse DCT, the fancy upsampling and the colours work on several
@@ -21430,7 +20658,7 @@ index dc9c4276d..e5e3e64b3 100644
 From 652bbb39096cc60d7687527af076a9b8300f7766 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:23:46 +0000
-Subject: [PATCH 18/44] std.http.http2: an answer whose bytes are all there is
+Subject: [PATCH 17/53] std.http.http2: an answer whose bytes are all there is
  whole, reset or not
 
 Servers (node's among them) sometimes reset a stream once all of the
@@ -21544,7 +20772,7 @@ index 9c4a35be0..9e16130c3 100644
 From 5a00cbd9c9cb20e7a2996d4ea05d058ae665f858 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:26:39 +0000
-Subject: [PATCH 19/44] std.tls: TLS 1.2's ticket goes with a session id in any
+Subject: [PATCH 18/53] std.tls: TLS 1.2's ticket goes with a session id in any
  dress
 
 Without the dress for middleboxes (setMiddleboxes, which only tests turn
@@ -21601,7 +20829,7 @@ index 322df661f..06a20d60b 100755
 From ef31b655b478df9fa3cc2536339af626416204d7 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:26:42 +0000
-Subject: [PATCH 20/44] std.tls: TLS 1.2 sends data a round trip earlier
+Subject: [PATCH 19/53] std.tls: TLS 1.2 sends data a round trip earlier
  (setFalseStart)
 
 A whole handshake of TLS 1.2 waited for the server's Finished before the
@@ -21929,7 +21157,7 @@ index 000000000..d92132863
 From e48cb22313b7c9fe404f31b4a0bb67b7f7829f07 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:11 +0000
-Subject: [PATCH 21/44] std.crypto.machine: products, AES, GHASH, ChaCha20,
+Subject: [PATCH 20/53] std.crypto.machine: products, AES, GHASH, ChaCha20,
  Poly1305 and SHA in the processor's own instructions
 
 For x86-64: Montgomery's products modulo P-256's and P-384's primes and
@@ -24964,7 +24192,7 @@ index 000000000..6848e90b6
 From 26b0d83b4692baddf71d4598b6b8fc38b14df206 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:13 +0000
-Subject: [PATCH 22/44] std.crypto: ECDSA, ECDH, X25519, Ed25519 and RSA up to
+Subject: [PATCH 21/53] std.crypto: ECDSA, ECDH, X25519, Ed25519 and RSA up to
  two hundred times as fast
 
 Verifying on P-256 took 20 ms of a 2.1 GHz Xeon and takes 0.1, on P-384
@@ -28245,7 +27473,7 @@ index 45fc32c18..3c00cd38a 100644
 From 273ab94ba2cf792e2b7173663d1c8c06e3c57012 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:15 +0000
-Subject: [PATCH 23/44] std.aes, std.sha1, std.sha2, std.crypto.gcm and chacha:
+Subject: [PATCH 22/53] std.aes, std.sha1, std.sha2, std.crypto.gcm and chacha:
  twenty to a hundred and sixty times as fast
 
 In the processor's instructions (std.crypto.machine) where it has them. A
@@ -29541,7 +28769,7 @@ index 61865b3dd..b097e0b02 100644
 From 730149d1c3c408e1e78c0525b96fdeb4f30df6ee Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:28:09 +0000
-Subject: [PATCH 24/44] std.http.engine: an answer over TLS is read where the
+Subject: [PATCH 23/53] std.http.engine: an answer over TLS is read where the
  client opened it
 
 Every piece was copied out of the TLS client's buffer into the engine's
@@ -29625,7 +28853,7 @@ index 17289b5bd..4ab0ed02f 100644
 From 9ff677c81d636fa186525ce105eafe32f177fef5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:28:28 +0000
-Subject: [PATCH 25/44] std.flate: inflate twice as fast; std.crc: Adler-32 by
+Subject: [PATCH 24/53] std.flate: inflate twice as fast; std.crc: Adler-32 by
  words
 
 The fast loop fills a word of 64 bits at a time and decodes literals,
@@ -30206,7 +29434,7 @@ index 1145c8c6c..4317e2002 100644
 From 1fef234214b174845062f15bf60d036288437249 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:33:40 +0000
-Subject: [PATCH 26/44] docs: std.tls's sessions name test 833
+Subject: [PATCH 25/53] docs: std.tls's sessions name test 833
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -30236,7 +29464,7 @@ index 3c2573019..b5432f87b 100644
 From a8981130212dd3c9df6eb4ee7ea8ebfb27bd36ea Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:38:06 +0000
-Subject: [PATCH 27/44] tests: std.crypto against OpenSSL, Wycheproof and
+Subject: [PATCH 26/53] tests: std.crypto against OpenSSL, Wycheproof and
  itself, and under valgrind for its secrets
 
 Test 840 runs the processor's instructions and the Mlx code beside them
@@ -31929,7 +31157,7 @@ index 000000000..da6caf83a
 From ab07e419efc5bdb004768cadd749ea140b7469bc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:38:16 +0000
-Subject: [PATCH 28/44] docs: std.crypto.machine, how it is built and how it is
+Subject: [PATCH 27/53] docs: std.crypto.machine, how it is built and how it is
  checked
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -32039,7 +31267,7 @@ index a2f22a4be..1e5e844f0 100644
 From 0cee7f8b90bab0a5e38df9975f35a019a5f8d6a6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:43:24 +0000
-Subject: [PATCH 29/44] std.http.engine: a server's streams at once are known
+Subject: [PATCH 28/53] std.http.engine: a server's streams at once are known
  to its next connection
 
 A server that takes few streams at once (MAX_CONCURRENT_STREAMS below
@@ -32318,7 +31546,7 @@ index bbd6793dd..1873b4ca4 100644
 From 29b67027019d5d82faeb9d99fe10107e23d94b25 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:50:59 +0000
-Subject: [PATCH 30/44] std.png: the decoder three to seven times as fast;
+Subject: [PATCH 29/53] std.png: the decoder three to seven times as fast;
  std.pixels
 
 The filters are undone eight bytes at a time (Paeth a pixel at a time, in
@@ -33417,7 +32645,7 @@ index 4ec746aa0..0b1f67355 100644
 From bae9f811239a38084f240fe88ec5950ddc1f48e8 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:00 +0000
-Subject: [PATCH 31/44] std.jpeg: header and decodeWords; reduced sizes exact
+Subject: [PATCH 30/53] std.jpeg: header and decodeWords; reduced sizes exact
  out of range too
 
 header tells the size and the EXIF orientation from as much of a file as
@@ -33831,7 +33059,7 @@ index 977ad0a01..f5331ed3e 100644
 From 3acc586354001430809b756c5865889049639357 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:01 +0000
-Subject: [PATCH 32/44] std.webp: header, decodeWords, and an animation's
+Subject: [PATCH 31/53] std.webp: header, decodeWords, and an animation's
  frames one at a time
 
 decodeWords decodes into the caller's memory as premultiplied words. A
@@ -34470,7 +33698,7 @@ index e5e3e64b3..81a881016 100644
 From 4b6debfa0e2da6e695042436f1f403051eacb844 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:02 +0000
-Subject: [PATCH 33/44] tests: 841, pictures' sizes from their first bytes,
+Subject: [PATCH 32/53] tests: 841, pictures' sizes from their first bytes,
  words, reduced sizes
 
 And std.pixels in the library's reference and overview.
@@ -34994,7 +34222,7 @@ index 9b4a8f86c..7f551d912 100755
 From 4f6cc3e1c8d5fe0c6cf303186dc90572995b1a33 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:00:26 +0000
-Subject: [PATCH 34/44] std.pixels: what is opaque by its header, and pictures
+Subject: [PATCH 33/53] std.pixels: what is opaque by its header, and pictures
  still coming
 
 Header.opaque says that a format has nothing see-through (JPEG, lossy
@@ -35320,7 +34548,7 @@ index 714a59dff..5baf0be94 100644
 From 8765430c56e49fe74fc3b36f91ab9ac113863516 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:12:21 +0000
-Subject: [PATCH 35/44] webkit port: requests side by side, HTTP/2, and a main
+Subject: [PATCH 34/53] webkit port: requests side by side, HTTP/2, and a main
  thread that is not held up
 
 The network of the port was six sessions of std.http.client on six
@@ -38599,7 +37827,7 @@ index a18dda23c..d946665d4 100644
 From 07fbf37a962342d822f336a40355e92fda1b95cb Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:13:08 +0000
-Subject: [PATCH 36/44] webkit port: the network check has a page of many
+Subject: [PATCH 35/53] webkit port: the network check has a page of many
  requests, over both HTTPs
 
 crowd.html: three hundred scripts, sixty short answers beside an endless
@@ -38905,7 +38133,7 @@ index 000000000..26d47e4ed
 From 749d1ff3bab440c36394e7dd39d5f04856b64b18 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:13:09 +0000
-Subject: [PATCH 37/44] docs: std.http.engine and what is under it, std.net's
+Subject: [PATCH 36/53] docs: std.http.engine and what is under it, std.net's
  names, race and poll
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -39021,7 +38249,7 @@ index c0319c026..ce93a1e04 100644
 From 07bb144f7896b343ffb7e3b44eab8d8f72a32ccc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:14:58 +0000
-Subject: [PATCH 38/44] PORT.md: how many requests at once are checked
+Subject: [PATCH 37/53] PORT.md: how many requests at once are checked
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -39053,7 +38281,7 @@ index 8540e3dcd..2121c9bb7 100644
 From 20ef803e30bc107d27aca25c2fd145148d742d62 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:03 +0000
-Subject: [PATCH 39/44] webkit port: pictures are decoded when they are
+Subject: [PATCH 38/53] webkit port: pictures are decoded when they are
  painted, not on the main thread
 
 A picture's size, orientation and whether it moves come from its first
@@ -40474,7 +39702,7 @@ index 000000000..a80760ef7
 From 298c1e5f7bdc2093d456f4920638e1a552efb487 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:04 +0000
-Subject: [PATCH 40/44] webkit port: how much of files and decoded pictures is
+Subject: [PATCH 39/53] webkit port: how much of files and decoded pictures is
  kept in memory
 
 WebCore's memory cache is as large as WebKit2 makes it for a browser, not
@@ -40573,7 +39801,7 @@ index f4be99865..8516f0556 100644
 From 8619b6179015bff30a79a19ff015efda48aee829 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:05 +0000
-Subject: [PATCH 41/44] webkit port: the network check has a page of pictures
+Subject: [PATCH 40/53] webkit port: the network check has a page of pictures
 
 Every format, sizes known before the file is all there (the test server's
 ?slowly), pictures that are cut off or none, and an animation's frames.
@@ -41193,7 +40421,7 @@ index 2b9f691a3..198966ec6 100644
 From d9de95ad697f6a0bf92ff06c912995ac6cddd1cc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:28 +0000
-Subject: [PATCH 42/44] PORT.md: the passage on the network's check stands with
+Subject: [PATCH 41/53] PORT.md: the passage on the network's check stands with
  the network
 
 The last commit put it into the middle of the one on downloads.
@@ -41241,7 +40469,7 @@ index 2121c9bb7..cde5519ce 100644
 From 2f89763d546472a0e87f2ff97fe5e3a5c437b8b5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:16:05 +0000
-Subject: [PATCH 43/44] PORT.md: when, where and how large pictures are
+Subject: [PATCH 42/53] PORT.md: when, where and how large pictures are
  decoded, and what is kept
 
 This describes 20ef803e3 and 298c1e5f7. (The commit that 20ef803e3's
@@ -41349,7 +40577,7 @@ index cde5519ce..25234409a 100644
 From f7d05357ccf4957194ee1c167fd9b9e758281829 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:18:57 +0000
-Subject: [PATCH 44/44] std.http.client: a PUT is not sent twice
+Subject: [PATCH 43/53] std.http.client: a PUT is not sent twice
 
 A kept connection that ends without an answer has its request asked again
 on another since 24fbab600, a PUT's and a DELETE's too, as RFC 9110 9.2.2
@@ -41436,6 +40664,2501 @@ index 7f551d912..a523f91bb 100755
  run 820_http_hpack_runtime "std.http.hpack: the header blocks of RFC 7541's Appendix C decoded, and encoded to the same bytes, on one table each, one of them of 256 bytes; every byte through the Huffman code and back; 1500 blocks between tables that shrink and grow; and what is no block refused: indexes past the tables, integers and strings that run over, paddings that are none, a small block that names one large entry ten thousand times"
  run 821_http_http2_runtime "std.http.http2 against frames written by hand: streams mixed and fed a byte at a time, padding, CONTINUATION, 1xx, trailers, HEAD; RST_STREAM with its codes, GOAWAY, a cancelled stream's late frames; a reader that stands still holds up its own stream only, a body goes as far as the server's windows; 29 mistakes that end the connection and 19 that end one stream, each with RFC 9113's code; ten floods (settings, pings, empty data, CONTINUATION, priorities, window updates, 1xx, resets, a block too long, a list that swells) end it, an event stream of 80 minutes does not"
  run 822_net_names_race_runtime "std.net's wait for many sockets ended from outside; the race of a host's addresses (one that never answers costs a quarter of a second, one that refuses nothing); a name's A and AAAA records asked together of a name server of the test's own, one that never answers one of them, answers what was not asked, loses a query, fails; and std.net.names (as root, with a resolv.conf of its own): a name asked for once in its time, by eight threads at once too, forgotten when asked to"
+-- 
+2.43.0
+
+
+From 5da8f5964143d1f96ff2da79d8db2b621a0d9b95 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:27:54 +0000
+Subject: [PATCH 44/53] webkit port: requests that wait for an answer to be
+ stored hold no worker
+
+A request for a URL whose answer is on its way to the HTTP cache's files
+waited for it on one of the network's thirty-two workers, and storing it
+takes a worker too: with as many such requests before it in the queue
+nobody was left to store it, and names, handshakes and the cache stood
+still for good. A page that asks for one URL a few hundred times did
+that. The requests are kept in a list now and begin again once the answer
+is stored. Test 842 plays the port's C++ side; it hung four times out of
+five before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/port/mlx/http.mlx          |  71 ++++++++---
+ tests/842_webkit_port_requests_runtime.mlx | 138 +++++++++++++++++++++
+ tests/run_std_modules.sh                   |   4 +
+ 3 files changed, 196 insertions(+), 17 deletions(-)
+ create mode 100644 tests/842_webkit_port_requests_runtime.mlx
+
+diff --git a/projects/webkit/port/mlx/http.mlx b/projects/webkit/port/mlx/http.mlx
+index be59b0eef..7801ac17d 100644
+--- a/projects/webkit/port/mlx/http.mlx
++++ b/projects/webkit/port/mlx/http.mlx
+@@ -149,7 +149,8 @@ const Load = struct {
+     keeps: bool
+     kept: buffer.Buffer
+     damaged: bool
+-    // Another load on its way to the cache's files.
++    // Another load on its way to the cache's files, or one that waits for
++    // such a load.
+     nextStoring: ?*Load
+ }
+ 
+@@ -159,10 +160,11 @@ var threadMaker: usize = 0
+ var jar: cookiejar.Jar = undefined
+ var isJarReady = false
+ // The loads whose ends were told and whose answers are not in the cache's
+-// files yet: a request for the same URL, and the profile's end, wait for
+-// them (with storingWord; storedCount is waited on).
++// files yet, and the requests for the same URLs, which wait for them (with
++// storingWord). A request that waits is on no worker: storing takes one,
++// and there are only so many.
+ var firstStoring: ?*Load = null
+-var storedCount: u32 = 0
++var firstWaiting: ?*Load = null
+ // Whether a worker is on its way to write the cookies' changes.
+ var saving = false
+ // The locks (std.sync words): of what is made once, of the jar (held for
+@@ -412,11 +414,7 @@ fn begin(address: usize) -> void {
+     const lines = linesOf(load)
+     load.*.cached = httpcache.enabled() && mode != CACHE_BYPASS && std.text.same(method, "GET") && !httpcache.forbidsStoring(lines)
+     var validators = std.ArrayList(u8).init(std.heap.allocator())
+-    while load.*.cached {
+-        const seen = @atomicLoad(u32, &storedCount, acquire)
+-        if !isStoring(urlOf(load)) { break }
+-        unsafe { sync.wait(@ptrCast(@shared(*u32), &storedCount), seen) }
+-    }
++    if load.*.cached && waitsForStoring(load) { return }
+     load.*.requestTime = httpcache.now()
+     if load.*.cached && !httpcache.isConditional(lines) {
+         var stored = httpcache.Stored.init()
+@@ -622,20 +620,59 @@ fn noteStored(load: *Load) -> void {
+     var at = &firstStoring
+     while at.* != null && @intFromPtr(at.*.?) != @intFromPtr(load) { at = &at.*.?.*.nextStoring }
+     if at.* != null { at.* = load.*.nextStoring }
++    // Those that waited for its URL, unless another answer for it is on its
++    // way there: they begin again.
++    var ready: ?*Load = null
++    if !isStoringNow(urlOf(load)) {
++        at = &firstWaiting
++        while at.* != null {
++            const one = at.*.?
++            if std.text.same(urlOf(one), urlOf(load)) {
++                at.* = one.*.nextStoring
++                one.*.nextStoring = ready
++                ready = one
++            } else {
++                at = &one.*.nextStoring
++            }
++        }
++    }
+     sync.unlockWord(&storingWord)
+-    _ = @atomicRmw(u32, &storedCount, add, 1, release)
+-    sync.wake(unsafe { @ptrCast(@shared(*u32), &storedCount) }, sync.ALL)
++    while ready != null {
++        const one = ready.?
++        ready = one.*.nextStoring
++        one.*.nextStoring = null
++        if !engine.work(&network, begin, @intFromPtr(one)) { begin(@intFromPtr(one)) }
++    }
+ }
+ 
+-// Whether an answer for URL ("": any) is on its way to the files.
+-fn isStoring(url: []const u8) -> bool {
+-    sync.lockWord(&storingWord)
++// With storingWord held: whether an answer for URL is on its way to the
++// files.
++fn isStoringNow(url: []const u8) -> bool {
+     var at = firstStoring
+-    while at != null && url.length > 0 && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
+-    sync.unlockWord(&storingWord)
++    while at != null && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
+     return at != null
+ }
+ 
++// Whether an answer for LOAD's URL is on its way to the files: LOAD begins
++// again once it is there.
++fn waitsForStoring(load: *Load) -> bool {
++    sync.lockWord(&storingWord)
++    const waits = isStoringNow(urlOf(load))
++    if waits {
++        load.*.nextStoring = firstWaiting
++        firstWaiting = load
++    }
++    sync.unlockWord(&storingWord)
++    return waits
++}
++
++fn isAnyStoring() -> bool {
++    sync.lockWord(&storingWord)
++    const any = firstStoring != null
++    sync.unlockWord(&storingWord)
++    return any
++}
++
+ // ---------------------------------------------------------------------------
+ // After the network (on a worker)
+ 
+@@ -702,7 +739,7 @@ pub fn openProfile(cookiePath: usize, cacheDirectory: usize) -> void {
+ pub fn closeProfile() -> void {
+     // The answers that came are stored first; no longer than two seconds.
+     var waited: u32 = 0
+-    while isStoring("") && waited < 1000 {
++    while isAnyStoring() && waited < 1000 {
+         _ = std.time.sleepNanoseconds(2000000)
+         waited += 1
+     }
+diff --git a/tests/842_webkit_port_requests_runtime.mlx b/tests/842_webkit_port_requests_runtime.mlx
+new file mode 100644
+index 000000000..439a2c214
+--- /dev/null
++++ b/tests/842_webkit_port_requests_runtime.mlx
+@@ -0,0 +1,138 @@
++// The WebKit port's requests (projects/webkit/port/mlx/http.mlx), without
++// WebKit: this program is the C++ side, a server of tests/support the
++// other. What is held here:
++//
++//   - a thousand requests at once for one URL, while the first answers
++//     go to the HTTP cache's files: every one is answered. (Requests that
++//     wait for an answer to be stored hold no worker: storing it takes
++//     one.)
++//
++// Exits 13 when every check holds, else the number of the first check
++// that failed.
++const std = @import("std")
++const net = @import("std.net")
++const buffer = @import("std.http.buffer")
++const thread = @import("std.thread")
++const crash = @import("std.crash")
++const word = @import("std.sync.word")
++const tls_server = @import("std.tls.server")
++const http = @import("../projects/webkit/port/mlx/http.mlx")
++const server = @import("./support/http_server.mlx")
++const process = std.linux.process
++
++fn same(a: []const u8, b: []const u8) -> bool { return std.text.same(a, b) }
++
++// ---------------------------------------------------------------------------
++// The C++ side
++
++fn port(argument: usize) -> void { http.runThread(@intCast(u32, argument)) }
++
++fn makeThread(kind: u32) -> u32 {
++    var made: thread.RawThread = undefined
++    return if unsafe { thread.spawnRawInto(thread.Start.default(port, @intCast(usize, kind)), &made) } == thread.Spawned.started { 1 } else { 0 }
++}
++
++const Asked = struct {
++    load: usize
++    status: u32
++    source: u32
++    body: buffer.Buffer
++    failure: u32
++    ended: u32
++}
++
++fn askedAt(context: usize) -> *Asked { return unsafe { @ptrFromInt(*Asked, context) } }
++
++fn onHead(context: usize, head: *const http.Head) -> u32 {
++    askedAt(context).*.status = head.*.status
++    askedAt(context).*.source = head.*.source
++    return 1
++}
++
++fn onData(context: usize, bytes: usize, length: usize) -> void {
++    const from: [*]const u8 = unsafe { @ptrFromInt([*]const u8, bytes) }
++    askedAt(context).*.body.put(from[0..length])
++}
++
++fn onEnd(context: usize, failure: u32, reason: usize) -> void {
++    askedAt(context).*.failure = failure
++    @atomicStore(u32, &askedAt(context).*.ended, 1, release)
++}
++
++fn ask(url: []const u8, a: *Asked) -> bool {
++    a.* = Asked.{ .load = 0, .status = 0, .source = 0, .body = buffer.init(std.heap.allocator()), .failure = 0, .ended = 0 }
++    const none = @intFromPtr("\x00".pointer)
++    const request = http.Request.{ .method = @intFromPtr("GET\x00".pointer), .url = @intFromPtr(url.pointer), .headers = none, .partition = none, .body = 0, .bodyLength = 0, .hasBody = 0, .cacheMode = http.CACHE_DEFAULT, .withCookies = 0, .urgency = 3, .incremental = 0, .reserved = 0, .context = @intFromPtr(a), .onHead = @intFromPtr(onHead), .onData = @intFromPtr(onData), .onEnd = @intFromPtr(onEnd) }
++    a.*.load = http.start(&request)
++    return a.*.load != 0
++}
++
++// Whether it ended with BODY, within SECONDS from the first call on.
++var since: u64 = 0
++
++fn gives(a: *Asked, status: u32, body: []const u8, seconds: u64) -> bool {
++    if since == 0 { since = std.time.monotonicNanoseconds() }
++    while @atomicLoad(u32, &a.*.ended, acquire) == 0 {
++        if std.time.monotonicNanoseconds() - since > seconds * 1000000000 { return false }
++        _ = std.time.sleepNanoseconds(1000000)
++    }
++    http.consumed(a.*.load, a.*.body.length())
++    http.release(a.*.load)
++    const right = a.*.failure == 0 && a.*.status == status && same(a.*.body.bytes(), body)
++    a.*.body.free()
++    return right
++}
++
++// ---------------------------------------------------------------------------
++
++const MANY: usize = 1000
++
++fn checks(base: []const u8, directory: []const u8) -> u8 {
++    http.setThreads(@intFromPtr(makeThread))
++    http.openProfile(@intFromPtr("\x00".pointer), @intFromPtr(directory.pointer))
++    var url = buffer.init(std.heap.allocator())
++    url.put(base)
++    url.put("/slow/0\x00")
++    const memory = std.heap.allocator().alloc(MANY * @sizeOf(Asked), 16)
++    if memory == null { return 3 }
++    const all: [*]Asked = unsafe { @ptrCast([*]Asked, memory.?) }
++    var i: usize = 0
++    while i < MANY {
++        if !ask(url.bytes(), &all[i]) { return 4 }
++        i += 1
++    }
++    i = 0
++    while i < MANY {
++        if !gives(&all[i], 200, "slow", 30) { return 5 }
++        i += 1
++    }
++    http.closeProfile()
++    return 0
++}
++
++pub fn main() -> u8 {
++    _ = crash.install()
++    const any = net.ipv4(127, 0, 0, 1, 0)
++    const listener = net.listen(&any, 128)
++    var bound: net.Address = undefined
++    if listener < 0 || !net.localAddress(listener, &bound) { return 1 }
++    var seed: [32]u8 = undefined
++    var chain: [1]tls_server.Certificate = undefined
++    const settings = server.Settings.{ .kind = server.Kind.plain, .chain = &chain, .seed = &seed, .shared = server.counters(), .keeps = 0, .streams = 0, .page = "" }
++    const pid = server.begin(listener, &settings)
++    net.close(listener)
++    if pid <= 0 { return 2 }
++    var base = buffer.init(std.heap.allocator())
++    base.put("http://127.0.0.1:")
++    base.putDecimal(@intCast(u64, bound.port))
++    var directory = buffer.init(std.heap.allocator())
++    directory.put("/tmp/mlx-test-842-")
++    directory.putDecimal(@intCast(u64, pid))
++    directory.put("\x00")
++    const failed = checks(base.bytes(), directory.bytes())
++    _ = process.kill(pid, 9)
++    _ = std.fs.removeTree(directory.bytes().pointer)
++    // (Without waiting for the network's threads.)
++    std.linux.exitGroup(if failed == 0 { 13 } else { @intCast(usize, failed) })
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index a523f91bb..8c88945d3 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -140,6 +140,9 @@
+ #                                       that lies about it
+ #   tests/825_http_coding_runtime.mlx   std.http.coding: gzip and deflate
+ #                                       undone in pieces of any size
++#   tests/842_webkit_port_requests_runtime.mlx
++#                                       the WebKit port's http.mlx, this
++#                                       program its C++ side
+ #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
+ #                                       limit on an inflated message
+ #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
+@@ -608,6 +611,7 @@ run 830_x509_remembered_runtime "std.x509's memory of what verified (verifyServe
+ run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions servers gave: TLS 1.3's taken once, TLS 1.2's kept until a newer one; their time by both clocks and seven days after the certificate was shown; the number kept bounded, of a key and in all; an owner's forgotten, and nothing put back by a connection begun before; freed; four threads at once"
+ run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
+ run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
++run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
+ run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
+ run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
+ run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+-- 
+2.43.0
+
+
+From 82e3d2565b4dfb8d3b3fb149796625936794d1a2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:29:27 +0000
+Subject: [PATCH 45/53] std.http.engine: an answer cut by a reset is not a
+ whole one
+
+A body of HTTP/1.1 without a length goes on to the connection's end. A
+reset, a record over TLS that is not the server's, or a fatal alert
+counted as that end too, so half an answer was told as a whole one, and
+the WebKit port kept it in the HTTP cache. It is Error.receive now; a FIN
+and TLS's close_notify are ends as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ std/src/http/engine.mlx           | 24 ++++++++++++++----------
+ tests/824_http_engine_runtime.mlx |  8 ++++++++
+ tests/support/http_server.mlx     | 21 +++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/std/src/http/engine.mlx b/std/src/http/engine.mlx
+index a302e8fb6..ecfadf27a 100644
+--- a/std/src/http/engine.mlx
++++ b/std/src/http/engine.mlx
+@@ -1371,7 +1371,7 @@ fn watch(e: *Engine, c: *Connection) -> void {
+     if !c.*.isHttp2 {
+         if c.*.exchange != null { stopExchange(e, c.*.exchange.?, Error.silent) } else { close(e, c) }
+     } else if c.*.pinged != 0 {
+-        broken(e, c)
++        broken(e, c, true)
+     } else if c.*.h2.streams == 0 {
+         close(e, c)
+     } else {
+@@ -1428,8 +1428,12 @@ fn bury(e: *Engine) -> void {
+     }
+ }
+ 
+-// The connection ended, or went wrong.
+-fn broken(e: *Engine, c: *Connection) -> void {
++// The connection ended, or (TORN) went wrong: reset, silent, or with
++// bytes over TLS that are not the server's. (An answer that goes on to the
++// connection's end is whole with the first, not with the second. A FIN
++// without TLS's word of it is an end, as every browser has it: servers do
++// that.)
++fn broken(e: *Engine, c: *Connection, torn: bool) -> void {
+     if c.*.isHttp2 {
+         if !c.*.h2.seenSettings {
+             // It agreed on HTTP/2 and does not speak it.
+@@ -1441,7 +1445,7 @@ fn broken(e: *Engine, c: *Connection) -> void {
+         const x = c.*.exchange.?
+         const begun = http1.begun(&c.*.reader)
+         c.*.exchange = null
+-        if http1.ended(&c.*.reader) == http1.Got.end { finish(e, x, plain(Error.none)) } else if begun { finish(e, x, plain(Error.receive)) } else { lost(e, x, true) }
++        if http1.ended(&c.*.reader) == http1.Got.end && !torn { finish(e, x, plain(Error.none)) } else if begun { finish(e, x, plain(Error.receive)) } else { lost(e, x, true) }
+     }
+     close(e, c)
+ }
+@@ -1462,7 +1466,7 @@ fn give(e: *Engine, c: *Connection, x: *Exchange) -> void {
+         x.*.stream = http2.open(&c.*.h2, @intFromPtr(x), &request)
+         if x.*.stream == null {
+             again(e, x)
+-            broken(e, c)
++            broken(e, c, true)
+         }
+         return
+     }
+@@ -1494,7 +1498,7 @@ fn readFrom(e: *Engine, c: *Connection) -> void {
+             const got = net.receiveNow(c.*.fd, e.*.scratch, SCRATCH)
+             if got == net.EAGAIN || got == net.EINTR { return }
+             if got <= 0 {
+-                broken(e, c)
++                broken(e, c, got < 0)
+                 return
+             }
+             const count = @intCast(usize, got)
+@@ -1509,7 +1513,7 @@ fn readFrom(e: *Engine, c: *Connection) -> void {
+             const got = net.receiveNow(c.*.fd, tls.inputSpace(client), room)
+             if got == net.EAGAIN || got == net.EINTR { return }
+             if got <= 0 {
+-                broken(e, c)
++                broken(e, c, got < 0)
+                 return
+             }
+             tls.inputAdded(client, @intCast(usize, got))
+@@ -1521,7 +1525,7 @@ fn readFrom(e: *Engine, c: *Connection) -> void {
+             const got = tls.received(client)
+             if got.length == 0 {
+                 if state != tls.State.connected {
+-                    broken(e, c)
++                    broken(e, c, state != tls.State.closed)
+                     return
+                 }
+                 break
+@@ -1538,7 +1542,7 @@ fn take(e: *Engine, c: *Connection, bytes: []const u8) -> void {
+     if c.*.isHttp2 {
+         http2.received(&c.*.h2, bytes, e.*.now)
+         if c.*.h2.seenSettings { c.*.origin.*.streams = c.*.h2.maxStreams }
+-        if c.*.h2.dead { broken(e, c) }
++        if c.*.h2.dead { broken(e, c, true) }
+         return
+     }
+     var at: usize = 0
+@@ -1627,7 +1631,7 @@ fn writeTo(e: *Engine, c: *Connection) -> void {
+     // The socket takes nothing any more. An answer may still be there (a
+     // server that refuses a body says so and closes).
+     c.*.mute = true
+-    if c.*.isHttp2 || c.*.exchange == null { broken(e, c) }
++    if c.*.isHttp2 || c.*.exchange == null { broken(e, c, true) }
+ }
+ 
+ // Sends what there is to send, as far as the socket takes it; false when
+diff --git a/tests/824_http_engine_runtime.mlx b/tests/824_http_engine_runtime.mlx
+index b65d65ea2..cae0bebae 100644
+--- a/tests/824_http_engine_runtime.mlx
++++ b/tests/824_http_engine_runtime.mlx
+@@ -385,6 +385,10 @@ fn http1Checks(e: *engine.Engine, plain: *Served, brief: *Served) -> u8 {
+     }
+     if !fails(&site, "GET", "/cut", "", engine.Error.receive, "") { return 34 }
+     if !fails(&site, "GET", "/garbage", "", engine.Error.malformed, "") { return 35 }
++    // A body to the connection's end is whole when that is an end, and
++    // not when it is a reset.
++    if !gives(&site, "GET", "/open", "", 200, "all of it") { return 90 }
++    if !fails(&site, "GET", "/torn", "", engine.Error.receive, "") { return 91 }
+     // Six that are not answered: a seventh waits, is given up, and one
+     // more gets its turn when one of the six is given up.
+     {
+@@ -531,6 +535,10 @@ fn http2Checks(e: *engine.Engine, https: *Served, liar: *Served, few: *Served) -
+     {
+         const strange = Site.{ .e = e, .base = liar.*.base.bytes(), .partition = "" }
+         if !gives(&strange, "POST", "/sum", "abc", 200, "3 294") || !crowd(&strange, 20, 20000) { return 73 }
++        // To the connection's end: the server's word of it is one, a record
++        // that is not the server's is none.
++        if !gives(&strange, "GET", "/open", "", 200, "all of it") { return 92 }
++        if !fails(&strange, "GET", "/torn", "", engine.Error.receive, "") { return 93 }
+     }
+     // Wants HTTP/1.1 for this one. (From then on for all.)
+     if !gives(&site, "GET", "/old", "", 200, "old") || !gives(&site, "GET", "/slow/0", "", 200, "slow") { return 74 }
+diff --git a/tests/support/http_server.mlx b/tests/support/http_server.mlx
+index 1873b4ca4..b7ae0d5e1 100644
+--- a/tests/support/http_server.mlx
++++ b/tests/support/http_server.mlx
+@@ -10,6 +10,10 @@
+ //   /never          no answer
+ //   /endless        a body without end
+ //   /cut            a body of 1000 bytes that ends after 10
++//   /open           HTTP/1.1: a body to the connection's end, "all of it"
++//   /torn           HTTP/1.1: the same, and the connection is not closed
++//                   but reset; over TLS a record follows that is not the
++//                   server's
+ //   /garbage        no answer that is HTTP
+ //   /fickle         HTTP/1.1: the connection closed instead of an answer,
+ //                   if it had answered before; else "fresh"
+@@ -305,6 +309,23 @@ fn serve1(p: *Pipe) -> void {
+         } else if message.sameBytes(target, "/cut") {
+             _ = send(p, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n0123456789")
+             return
++        } else if message.sameBytes(target, "/open") {
++            _ = send(p, "HTTP/1.1 200 OK\r\n\r\nall of it")
++            return
++        } else if message.sameBytes(target, "/torn") {
++            _ = send(p, "HTTP/1.1 200 OK\r\n\r\nall of it")
++            if p.*.tls != null {
++                _ = net.send(p.*.fd, "\x17\x03\x03\x00\x21nobody who has the keys sent this")
++                _ = waits(p, 5000)
++                linux.exitGroup(0)
++            }
++            // (SO_LINGER, no time at all: closing it is a reset.)
++            var linger: [2]i32 = [2]i32{ 1, 0 }
++            const at: [*]const i32 = &linger
++            _ = linux.syscall6(linux.SYS_setsockopt, @bitCast(usize, p.*.fd), 1, 13, @intFromPtr(at), 8, 0)
++            net.close(p.*.fd)
++            less(&c.*.alive)
++            linux.exitGroup(0)
+         } else if message.sameBytes(target, "/garbage") {
+             _ = send(p, "SMTP 220 hello\r\n\r\n")
+             return
+-- 
+2.43.0
+
+
+From accdb57cd1e8bec2dc6665e6fb8eaa90a719bdb4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:31:06 +0000
+Subject: [PATCH 46/53] std.http.engine: a POST is not sent twice when the
+ server says nothing
+
+A server that agreed on HTTP/2, took the request and closed before its
+first SETTINGS was taken for one that does not speak HTTP/2, and the
+request went again over HTTP/1.1, whatever its method: a POST it had done
+was done twice. A request that is not idempotent goes again only when
+something came that is not HTTP/2, which says that nothing was understood.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ std/src/http/engine.mlx           | 10 ++++++++--
+ tests/824_http_engine_runtime.mlx | 21 +++++++++++++++------
+ tests/support/http_server.mlx     | 22 +++++++++++++++++++++-
+ 3 files changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/std/src/http/engine.mlx b/std/src/http/engine.mlx
+index ecfadf27a..00360d361 100644
+--- a/std/src/http/engine.mlx
++++ b/std/src/http/engine.mlx
+@@ -315,6 +315,9 @@ pub const Connection = struct {
+     left: ?*tls.Client
+     isHttp2: bool
+     h2: http2.Connection
++    // It agreed on HTTP/2 and what came first was not: it did nothing of
++    // what it was asked.
++    isStranger: bool
+     // HTTP/1.1: the request on it, its bytes to be sent, the answer.
+     exchange: ?*Exchange
+     reader: http1.Reader
+@@ -1217,6 +1220,7 @@ fn openOne(e: *Engine, o: *Origin) -> bool {
+     c.*.client = null
+     c.*.left = null
+     c.*.isHttp2 = false
++    c.*.isStranger = false
+     c.*.exchange = null
+     c.*.body = ""
+     c.*.served = 0
+@@ -1436,7 +1440,9 @@ fn bury(e: *Engine) -> void {
+ fn broken(e: *Engine, c: *Connection, torn: bool) -> void {
+     if c.*.isHttp2 {
+         if !c.*.h2.seenSettings {
+-            // It agreed on HTTP/2 and does not speak it.
++            // It agreed on HTTP/2 and does not speak it. (Closed before it
++            // said anything, it may have read what it was sent.)
++            c.*.isStranger = c.*.h2.dead
+             c.*.origin.*.http1Only = true
+             c.*.origin.*.speaks = Speaks.http1
+         }
+@@ -1615,7 +1621,7 @@ fn streamEnded(context: usize, user: usize, ending: http2.Ending, code: u32) ->
+         }
+         lost(e, x, false)
+     } else if ending == http2.Ending.lost {
+-        lost(e, x, c.*.h2.seenSettings)
++        lost(e, x, c.*.h2.seenSettings || (!c.*.isStranger && !isIdempotent(x.*.method)))
+     } else {
+         finish(e, x, plain(if ending == http2.Ending.malformed { Error.malformed } else { Error.receive }))
+     }
+diff --git a/tests/824_http_engine_runtime.mlx b/tests/824_http_engine_runtime.mlx
+index cae0bebae..23c653bf3 100644
+--- a/tests/824_http_engine_runtime.mlx
++++ b/tests/824_http_engine_runtime.mlx
+@@ -449,7 +449,7 @@ fn http1Checks(e: *engine.Engine, plain: *Served, brief: *Served) -> u8 {
+     return 0
+ }
+ 
+-fn http2Checks(e: *engine.Engine, https: *Served, liar: *Served, few: *Served) -> u8 {
++fn http2Checks(e: *engine.Engine, https: *Served, liar: *Served, few: *Served, mute: *Served) -> u8 {
+     const c = https.*.shared
+     const site = Site.{ .e = e, .base = https.*.base.bytes(), .partition = "" }
+     const opened = e.*.http2Count
+@@ -540,6 +540,14 @@ fn http2Checks(e: *engine.Engine, https: *Served, liar: *Served, few: *Served) -
+         if !gives(&strange, "GET", "/open", "", 200, "all of it") { return 92 }
+         if !fails(&strange, "GET", "/torn", "", engine.Error.receive, "") { return 93 }
+     }
++    // Agreed on HTTP/2, took the request and closed: who knows whether a
++    // POST was done, so it is not sent again; a GET is, over HTTP/1.1.
++    {
++        const silent = Site.{ .e = e, .base = mute.*.base.bytes(), .partition = "" }
++        const reader = Site.{ .e = e, .base = mute.*.base.bytes(), .partition = "reader" }
++        if !fails(&silent, "POST", "/sum", "abc", engine.Error.receive, "") || server.read(&mute.*.shared.*.requests) != 1 { return 94 }
++        if !gives(&reader, "GET", "/slow/0", "", 200, "slow") || server.read(&mute.*.shared.*.requests) != 3 { return 95 }
++    }
+     // Wants HTTP/1.1 for this one. (From then on for all.)
+     if !gives(&site, "GET", "/old", "", 200, "old") || !gives(&site, "GET", "/slow/0", "", 200, "slow") { return 74 }
+     // Connected ahead: the request finds its connection there.
+@@ -564,13 +572,13 @@ fn someWork(argument: usize) -> void {
+     _ = @atomicRmw(u32, &worked, add, @intCast(u32, argument), seq_cst)
+ }
+ 
+-fn checks(roots: *x509.TrustStore, plain: *Served, brief: *Served, https: *Served, liar: *Served, few: *Served) -> u8 {
++fn checks(roots: *x509.TrustStore, plain: *Served, brief: *Served, https: *Served, liar: *Served, few: *Served, mute: *Served) -> u8 {
+     var e: engine.Engine = undefined
+     if !engine.init(&e, counted(), engine.Threads.{ .context = @intFromPtr(&e), .spawn = spawn }) { return 10 }
+     e.store = roots
+     var failed = http1Checks(&e, plain, brief)
+     if failed != 0 { return failed }
+-    failed = http2Checks(&e, https, liar, few)
++    failed = http2Checks(&e, https, liar, few, mute)
+     if failed != 0 { return failed }
+     // A hundred pieces of work, all done.
+     {
+@@ -661,15 +669,16 @@ pub fn main() -> u8 {
+     var roots: x509.TrustStore = undefined
+     x509.storeInit(&roots, std.heap.allocator())
+     if rootLength == 0 || serverLength == 0 || !x509.storeAddDer(&roots, rootDer[0..rootLength]) { return 1 }
+-    var served: [5]Served = undefined
++    var served: [6]Served = undefined
+     var ok = serve(server.Kind.plain, &chain, &serverSeed, 0, 0, &served[0])
+     ok = serve(server.Kind.plain, &chain, &serverSeed, 2, 0, &served[1]) && ok
+     ok = serve(server.Kind.secure, &chain, &serverSeed, 0, 0, &served[2]) && ok
+     ok = serve(server.Kind.liar, &chain, &serverSeed, 0, 0, &served[3]) && ok
+     ok = serve(server.Kind.secure, &chain, &serverSeed, 0, 2, &served[4]) && ok
+-    const failed = if ok { checks(&roots, &served[0], &served[1], &served[2], &served[3], &served[4]) } else { 2 }
++    ok = serve(server.Kind.mute, &chain, &serverSeed, 0, 0, &served[5]) && ok
++    const failed = if ok { checks(&roots, &served[0], &served[1], &served[2], &served[3], &served[4], &served[5]) } else { 2 }
+     k = 0
+-    while k < 5 {
++    while k < 6 {
+         if served[k].pid > 0 { _ = process.kill(served[k].pid, 9) }
+         k += 1
+     }
+diff --git a/tests/support/http_server.mlx b/tests/support/http_server.mlx
+index b7ae0d5e1..e464d37fe 100644
+--- a/tests/support/http_server.mlx
++++ b/tests/support/http_server.mlx
+@@ -65,6 +65,9 @@ pub const Kind = enum(u8) {
+     secure,
+     // https://, agrees on HTTP/2 and speaks HTTP/1.1
+     liar
++    // https://, agrees on HTTP/2, takes a request and closes without a
++    // word; HTTP/1.1 it speaks
++    mute
+ }
+ 
+ pub fn counters() -> *Counters {
+@@ -165,6 +168,19 @@ fn serve(fd: isize, settings: *const Settings) -> void {
+     options.alpn = "\x02h2\x08http/1.1"
+     if !tls_server.acceptWith(&server, fd, settings.*.chain, 1, settings.*.seed, &options) { return }
+     p.tls = &server
++    if settings.*.kind == Kind.mute && message.sameBytes(tls_server.protocol(&server), "h2") {
++        var taken: [4096]u8 = undefined
++        var count: usize = 0
++        // (More than the connection's preface: a request.)
++        while count < 100 {
++            const got = receive(&p, &taken, 4096)
++            if got <= 0 { break }
++            count += @intCast(usize, got)
++        }
++        if count >= 100 { _ = more(&settings.*.shared.*.requests) }
++        tls_server.close(&server)
++        return
++    }
+     if settings.*.kind == Kind.secure && message.sameBytes(tls_server.protocol(&server), "h2") { serve2(&p) } else { serve1(&p) }
+     tls_server.close(&server)
+ }
+@@ -244,7 +260,11 @@ fn serve1(p: *Pipe) -> void {
+         head.put(held.bytes()[0..end])
+         held.drop(end)
+         var line: message.RequestLine = undefined
+-        if !message.parseRequestLine(head.bytes(), &line) { return }
++        if !message.parseRequestLine(head.bytes(), &line) {
++            // (HTTP/2's preface, for one.)
++            _ = answer(p, "400 Bad Request", "Connection: close\r\n", "")
++            return
++        }
+         const target = line.target
+         var folded: [8192]u8 = undefined
+         var length: usize = 0
+-- 
+2.43.0
+
+
+From 2539c6339f281af3ef9ec3c88eae5a3bd183d804 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:35:43 +0000
+Subject: [PATCH 47/53] std.tls: a handshake message in tiny records is not
+ copied for each of them
+
+A message that was not whole yet was moved onto itself for every record
+that brought a piece of it: a ServerHello of 200000 bytes in records of
+one byte cost eight seconds of the processor's time, and any server a
+page names can send that. It is moved only when a message before it was
+used; the same takes twenty milliseconds.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ std/src/tls.mlx                      |  5 +++-
+ tests/683_tls_key_change_runtime.mlx | 34 ++++++++++++++++++++++++++--
+ tests/run_std_modules.sh             |  2 +-
+ 3 files changed, 37 insertions(+), 4 deletions(-)
+
+diff --git a/std/src/tls.mlx b/std/src/tls.mlx
+index a00a408ce..ce539b490 100644
+--- a/std/src/tls.mlx
++++ b/std/src/tls.mlx
+@@ -2084,9 +2084,12 @@ fn handleMessages(client: *Client, from: [*]const u8, length: usize) -> usize {
+ // The same of what was gathered: whether there was a message.
+ fn handleGathered(client: *Client) -> bool {
+     const used = handleMessages(client, client.*.handshake, client.*.handshakeLength)
++    // (Nothing is moved for a message that goes on: it may come a byte a
++    // record.)
++    if used == 0 { return false }
+     std.mem.copy(client.*.handshake, client.*.handshake + used, client.*.handshakeLength - used)
+     client.*.handshakeLength -= used
+-    return used > 0
++    return true
+ }
+ 
+ // The bytes of a record of handshake messages: handled where they are,
+diff --git a/tests/683_tls_key_change_runtime.mlx b/tests/683_tls_key_change_runtime.mlx
+index 3b1a5867f..c816b1afd 100644
+--- a/tests/683_tls_key_change_runtime.mlx
++++ b/tests/683_tls_key_change_runtime.mlx
+@@ -8,8 +8,9 @@
+ // SHA-256) or an X25519 share is illegal_parameter (RFC 8446 4.1.4); the
+ // HRR's suite and group still go on. A key_share of group 0, never
+ // offered, with a P-384 point is illegal_parameter (it was taken to the
+-// P-384 branch with a private key never made). Exits 13 when every check holds,
+-// else the number of the first check that failed.
++// P-384 branch with a private key never made). A message in records of a
++// byte each costs what its bytes cost, not their square. Exits 13 when
++// every check holds, else the number of the first check that failed.
+ const std = @import("std")
+ const tls = @import("std.tls")
+ 
+@@ -98,6 +99,14 @@ fn feedRecord(client: *tls.Client, body: []const u8) -> void {
+ // The phase's number (Phase is tls's own): 2 encryptedExtensions.
+ fn phaseOf(client: *tls.Client) -> usize { return @intCast(usize, @intFromEnum(client.*.phase)) }
+ 
++// The processor time this program took so far, in milliseconds.
++fn spent() -> i64 {
++    var at = [2]i64{ 0, 0 }
++    const words: [*]i64 = &at
++    _ = std.linux.syscall2(228, 2, @intFromPtr(words))
++    return at[0] * 1000 + at[1] / 1000000
++}
++
+ pub fn main() -> u8 {
+     const allocator: std.allocator.Allocator = std.page_allocator.init()
+     var x25519: [32]u8 = undefined
+@@ -185,5 +194,26 @@ pub fn main() -> u8 {
+         i += 1
+     }
+     tls.clientFree(&d)
++    // 14, 15: a ServerHello that says it has 250000 bytes, a byte a record
++    // (each was copied onto itself for every byte: gigabytes).
++    var e: tls.Client = undefined
++    if !tls.clientInit(&e, allocator) { return 14 }
++    _ = tls.start(&e)
++    const before = spent()
++    const piece = [5]u8{ 2, 3, 208, 144, 0 }
++    i = 0
++    while i < 200000 {
++        const which = if i < 4 { i } else { 4 }
++        feedRecord(&e, piece[which..which + 1])
++        if tls.process(&e) != tls.State.handshaking { return 14 }
++        i += 1
++    }
++    const took = spent() - before
++    if took > 1000 {
++        _ = std.io.print("ms ")
++        _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, took))
++        return 15
++    }
++    tls.clientFree(&e)
+     return 13
+ }
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 8c88945d3..235c2ffec 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -588,7 +588,7 @@ run 377_http_cookies_runtime "cookies read with libsoup's rules, written back an
+ run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
+ run 379_http_multipart_websocket_runtime "multipart bodies cut and written as libsoup does; WebSocket keys, accepts, protocols, extensions and permessage-deflate messages"
+ run 682_websocket_deflate_limit_runtime "permessage-deflate: a frame inflating past maxMessage too large, one of maxMessage exactly and 8 MiB under the default inflated whole"
+-run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused"
++run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused; a message in records of a byte each costs no more than its bytes"
+ run 380_uri_message_runtime "URIs split, resolved (RFC 3986's examples), normalized and coded; HTTP heads read as libsoup reads them, written, framed, redirected"
+ run 381_net_runtime "IPv4 and IPv6 addresses, socket addresses, a TCP connection on the loopback, DNS queries and answers, names answered without a server, a name with the dot of the root at its end, what is no name"
+ run 461_logserve_runtime "logserve without the network: a request's head read (waited for, GET and HEAD, other methods, no HTTP/1, over the limit), the fixed pages a path names, the kernel log's gpu: lines, a saved log that is the log's beginning, a link's record in words, the text that grows; the limit's 2048, a query, a NUL and encoded dots in a path, a head a byte at a time"
+-- 
+2.43.0
+
+
+From 11019429630611bc9023d02015da2b0d11b0b491 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 05:37:29 +0000
+Subject: [PATCH 48/53] std.http.secure: a handshake that trickles in is given
+ up
+
+Each wait for the server had a limit, the handshake none: a server that
+sent a byte now and then (or a flood of records that say nothing) held
+the thread for as long as it liked, and twenty-six of them all the places
+std.http.engine opens connections in, so that no page got one. The whole
+handshake may take twice as long as one wait now, a minute in the engine.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ std/src/http/secure.mlx           | 20 ++++++++++++++++--
+ tests/824_http_engine_runtime.mlx | 35 +++++++++++++++++++++++++++++++
+ 2 files changed, 53 insertions(+), 2 deletions(-)
+
+diff --git a/std/src/http/secure.mlx b/std/src/http/secure.mlx
+index 075796c31..b491be80f 100644
+--- a/std/src/http/secure.mlx
++++ b/std/src/http/secure.mlx
+@@ -9,6 +9,7 @@ const x509 = @import("../x509.mlx")
+ const net = @import("../net.mlx")
+ const issuers_module = @import("./issuers.mlx")
+ const allocator_module = @import("../../bootstrap/allocator.mlx")
++const time = @import("../../bootstrap/time.mlx")
+ 
+ pub const Allocator = allocator_module.Allocator
+ 
+@@ -33,7 +34,9 @@ pub const Terms = struct {
+     // The protocols offered, as ALPN lists them (each with its length
+     // before it).
+     protocols: []const u8
+-    // The longest wait for the server, each time.
++    // The longest wait for the server, each time; the whole handshake may
++    // take twice that (negative: as long as it takes). A server that sends
++    // a byte now and then would hold the caller's thread for good.
+     timeoutMs: isize
+     // Null: no session is offered and none kept.
+     visit: ?Visit
+@@ -88,6 +91,7 @@ pub fn open(allocator: Allocator, fd: isize, host: []const u8, terms: *const Ter
+ 
+ fn shake(client: *tls.Client, fd: isize, terms: *const Terms, trouble: *Trouble) -> bool {
+     _ = tls.start(client)
++    const since = time.milliseconds()
+     while true {
+         if !flush(client, fd) { return failed(client, trouble, tls.Failure.eof) }
+         const state = tls.process(client)
+@@ -111,11 +115,23 @@ fn shake(client: *tls.Client, fd: isize, terms: *const Terms, trouble: *Trouble)
+         // What the step left to send goes before the wait: after a
+         // HelloRetryRequest (a server that wants P-256 or P-384, as a TLS
+         // proxy's may) the server waits for the second ClientHello.
+-        if !flush(client, fd) || !fill(client, fd, terms.*.timeoutMs) { return failed(client, trouble, tls.Failure.eof) }
++        const wait = waitLeft(terms.*.timeoutMs, since)
++        if wait == 0 || !flush(client, fd) || !fill(client, fd, wait) { return failed(client, trouble, tls.Failure.eof) }
+     }
+     return false
+ }
+ 
++// How long the next wait may take in a handshake begun at SINCE (0: there
++// is no more time).
++fn waitLeft(timeoutMs: isize, since: usize) -> isize {
++    if timeoutMs < 0 { return timeoutMs }
++    const whole = @intCast(usize, timeoutMs) * 2
++    const gone = time.milliseconds() - since
++    if gone >= whole { return 0 }
++    const left = @intCast(isize, whole - gone)
++    return if left < timeoutMs { left } else { timeoutMs }
++}
++
+ // Why is kept for the caller: what the TLS client says of it, else
+ // `otherwise` (the transport's end, or a state that is none of a
+ // handshake's).
+diff --git a/tests/824_http_engine_runtime.mlx b/tests/824_http_engine_runtime.mlx
+index 23c653bf3..5b4d15808 100644
+--- a/tests/824_http_engine_runtime.mlx
++++ b/tests/824_http_engine_runtime.mlx
+@@ -32,6 +32,7 @@ const buffer = @import("std.http.buffer")
+ const headers = @import("std.http.headers")
+ const thread = @import("std.thread")
+ const crash = @import("std.crash")
++const tls = @import("std.tls")
+ const tls_server = @import("std.tls.server")
+ const certs = @import("../tools/http-test-server/certs.mlx")
+ const server = @import("./support/http_server.mlx")
+@@ -316,6 +317,39 @@ fn serve(kind: server.Kind, chain: [*]const tls_server.Certificate, seed: [*]con
+     return out.*.pid > 0
+ }
+ 
++// A server that sends its handshake a byte at a time and never comes to
++// its end: whether it is given up when it has taken twice as long as one
++// wait may. (It holds a thread that others wait for.)
++fn slowShake(roots: *x509.TrustStore) -> bool {
++    const any = net.ipv4(127, 0, 0, 1, 0)
++    const listener = net.listen(&any, 8)
++    var bound: net.Address = undefined
++    if listener < 0 || !net.localAddress(listener, &bound) { return false }
++    const pid = process.fork()
++    if pid == 0 {
++        _ = process.prctl(1, 9)
++        var peer: net.Address = undefined
++        const fd = net.accept(listener, &peer)
++        var i: usize = 0
++        // (A ServerHello of 65535 bytes, a record for each.)
++        while i < 80 && net.send(fd, if i == 0 { "\x16\x03\x03\x00\x01\x02" } else if i == 1 { "\x16\x03\x03\x00\x01\x00" } else { "\x16\x03\x03\x00\x01\xff" }) {
++            _ = std.time.sleepNanoseconds(100000000)
++            i += 1
++        }
++        std.linux.exitGroup(0)
++    }
++    net.close(listener)
++    const fd = net.connect(&bound, 5000)
++    const terms = secure.Terms.{ .store = roots, .insecure = false, .issuers = null, .protocols = "", .timeoutMs = 500, .visit = null }
++    var trouble: secure.Trouble = undefined
++    const since = std.time.milliseconds()
++    const client = secure.open(std.heap.allocator(), fd, "localhost", &terms, &trouble)
++    const took = std.time.milliseconds() - since
++    net.close(fd)
++    _ = process.kill(pid, 9)
++    return client == null && trouble.failure == tls.Failure.eof && took >= 500 && took < 4000
++}
++
+ fn http1Checks(e: *engine.Engine, plain: *Served, brief: *Served) -> u8 {
+     const c = plain.*.shared
+     const site = Site.{ .e = e, .base = plain.*.base.bytes(), .partition = "" }
+@@ -573,6 +607,7 @@ fn someWork(argument: usize) -> void {
+ }
+ 
+ fn checks(roots: *x509.TrustStore, plain: *Served, brief: *Served, https: *Served, liar: *Served, few: *Served, mute: *Served) -> u8 {
++    if !slowShake(roots) { return 96 }
+     var e: engine.Engine = undefined
+     if !engine.init(&e, counted(), engine.Threads.{ .context = @intFromPtr(&e), .spawn = spawn }) { return 10 }
+     e.store = roots
+-- 
+2.43.0
+
+
+From 346ca0353ae036bb48ad70bd3c002a1209e0b4ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 06:22:38 +0000
+Subject: [PATCH 49/53] tools/check_crypto.sh asks what no random question
+ comes to
+
+The verifiers were damaged in 35 places and the check asked: 20 of the
+damages went through, among them a carry lost once in 2^32 in P-256's
+subtraction, r and s at or above the order, coordinates at or above the
+prime, and every single test of a PSS block. The code had none of these
+faults, but the check would not have seen one come.
+
+Asked now as well: products, sums and differences of numbers whose limbs
+lie on the edge of a carry; signatures and points that are right modulo
+the order or the prime and one too large, r = x - n among them; RSA
+blocks wrong in one place and signed with the key; signatures of another
+length; Ed25519 keys in an encoding that is not their one; a GCM counter
+and a Poly1305 sum that go over their end. Of the 35 all are caught but
+four: two are walls behind a wall (r or s of 0, infinity), one is no
+fault at all, and an Ed25519 key off the curve no question here reaches.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ tests/support/crypto_answers.mlx |  53 +++++
+ tools/check_crypto.sh            |   7 +-
+ tools/crypto/compare.py          | 323 +++++++++++++++++++++++++++++++
+ 3 files changed, 382 insertions(+), 1 deletion(-)
+
+diff --git a/tests/support/crypto_answers.mlx b/tests/support/crypto_answers.mlx
+index 3a0a80683..26a038b06 100644
+--- a/tests/support/crypto_answers.mlx
++++ b/tests/support/crypto_answers.mlx
+@@ -18,6 +18,7 @@ const gcm = @import("std.crypto.gcm")
+ const hash = @import("std.crypto.hash")
+ const machine = @import("std.crypto.machine")
+ const rsa = @import("std.crypto.rsa")
++const code = @import("../../std/src/crypto/x86_64/field.mlx")
+ 
+ const Bytes = std.ArrayList(u8)
+ 
+@@ -145,6 +146,56 @@ fn power(out: [*]u8) -> void {
+     allocator.free(block.?, size, 8)
+ }
+ 
++const Binary = fn([*]u64, [*]const u64, [*]const u64) -> void
++const Unary = fn([*]u64, [*]const u64) -> void
++
++// a b / R, a a / R, a + b and a - b modulo the prime of P-256 or P-384 in
++// the functions made for it.
++fn special(which: usize, results: [*]u64, a: [*]const u64, b: [*]const u64, n: usize) -> void {
++    if comptime machine.X86_64 {
++        const first = which == 0
++        machine.at(Binary, code.code(), if first { code.p256_mul } else { code.p384_mul })(results, a, b)
++        machine.at(Unary, code.code(), if first { code.p256_square } else { code.p384_square })(results + n, a)
++        machine.at(Binary, code.code(), if first { code.p256_add } else { code.p384_add })(results + 2 * n, a, b)
++        machine.at(Binary, code.code(), if first { code.p256_sub } else { code.p384_sub })(results + 3 * n, a, b)
++    }
++}
++
++// 0, 1 (P-256's prime, P-384's) or 2 (any modulus of up to 64 limbs), the
++// modulus, a and b below it: a b / R, a a / R, a + b and a - b.
++fn arithmetic(out: [*]u8) -> void {
++    var modulus: bignum.Modulus = undefined
++    var storage: [200]u64 = undefined
++    bignum.modulusStorage(&modulus, &storage, 64)
++    if !bignum.modulusInit(&modulus, field(1), length(1)) {
++        sayWhether(false, 0)
++        return
++    }
++    const n = modulus.n
++    const area = machine.take()
++    const a = area + 3 * n
++    const b = a + n
++    const results = b + n
++    var ok = bignum.fromBytes(a, n, field(2), length(2)) && bignum.fromBytes(b, n, field(3), length(3))
++    if number(0) < 2 && machine.has(machine.WORDS) {
++        special(number(0), results, a, b, n)
++    } else {
++        var near: bignum.Modulus = undefined
++        bignum.bring(&modulus, &near, area)
++        bignum.montMulNear(&near, results, a, b)
++        bignum.montMulNear(&near, results + n, a, a)
++        bignum.modAddNear(&near, results + 2 * n, a, b)
++        bignum.modSubNear(&near, results + 3 * n, a, b)
++    }
++    var index: usize = 0
++    while index < 4 {
++        bignum.toBytes(results + index * n, n, out + 1 + index * n * 8, n * 8)
++        index += 1
++    }
++    machine.give(area, 9 * n)
++    sayWhether(ok, 4 * n * 8)
++}
++
+ fn respond(operation: usize) -> void {
+     const out: [*]u8 = &answer
+     if operation == 1 {
+@@ -226,6 +277,8 @@ fn respond(operation: usize) -> void {
+         say(2 * size)
+     } else if operation == 20 {
+         power(out)
++    } else if operation == 21 {
++        arithmetic(out)
+     } else {
+         say(0)
+     }
+diff --git a/tools/check_crypto.sh b/tools/check_crypto.sh
+index b366a6b9b..7c47b309e 100755
+--- a/tools/check_crypto.sh
++++ b/tools/check_crypto.sh
+@@ -12,7 +12,12 @@
+ #     do: ECDSA, ECDH and signing on P-256, P-384 and P-521 with the
+ #     corners of their formulas and what must be refused, X25519, Ed25519,
+ #     RSA verification of 1024 to 5120 bits, powers modulo any odd number,
+-#     hashes, HMAC, AES, AES-GCM and ChaCha20-Poly1305. The seed is said,
++#     hashes, HMAC, AES, AES-GCM and ChaCha20-Poly1305. Also what no
++#     random question comes to: products, sums and differences of numbers
++#     whose limbs lie on the edge of a carry; numbers right modulo the
++#     order or the prime and one too large; RSA blocks and Ed25519 keys
++#     wrong in one place that is otherwise signed as it should be; a GCM
++#     counter and a Poly1305 sum that go over their end. The seed is said,
+ #     to ask the same again;
+ #   - no branch and no address depends on a secret: key pairs, ECDH,
+ #     signing, X25519, Ed25519, a private power, the ciphers and HMAC run
+diff --git a/tools/crypto/compare.py b/tools/crypto/compare.py
+index da6caf83a..a3d9e436f 100644
+--- a/tools/crypto/compare.py
++++ b/tools/crypto/compare.py
+@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
+ HASH, HMAC, ECDSA, ECDH, EC_PUBLIC, EC_SIGN, EC_MULTIPLY = 1, 2, 3, 4, 5, 6, 7
+ X25519, X25519_BASE, ED_VERIFY, ED_PUBLIC, ED_SIGN = 8, 9, 10, 11, 12
+ RSA_PKCS1, RSA_PSS, GCM_SEAL, GCM_OPEN, CHACHA_SEAL, CHACHA_OPEN, AES, POWER = 13, 14, 15, 16, 17, 18, 19, 20
++ARITHMETIC = 21
+ 
+ HASHES = {1: hashes.SHA1(), 2: hashes.SHA256(), 3: hashes.SHA384(), 4: hashes.SHA512()}
+ HASH_NAMES = {1: "sha1", 2: "sha256", 3: "sha384", 4: "sha512"}
+@@ -39,9 +40,17 @@ HASH_CODES = {"SHA-1": 1, "SHA-256": 2, "SHA-384": 3, "SHA-512": 4}
+ YES, NO = b"\1", b"\0"
+ 
+ 
++def generator(curve):
++    encoded = curve.point(1)
++    return int.from_bytes(encoded[1:1 + curve.size], "big"), int.from_bytes(encoded[1 + curve.size:], "big")
++
++
+ class Curve:
+     def __init__(self, code, curve, size, order, prime):
+         self.code, self.curve, self.size, self.n, self.p = code, curve, size, order, prime
++        # The curve is y^2 = x^3 - 3x + b, and G is on it.
++        x, y = generator(self)
++        self.b = (y * y - x**3 + 3 * x) % prime
+ 
+     def scalar(self, k):
+         return k.to_bytes(self.size, "big")
+@@ -131,6 +140,100 @@ def ecdsa_from(curve, d, u, v):
+     return (e << spare).to_bytes(curve.size, "big"), curve.scalar(r), curve.scalar(s), k != 0
+ 
+ 
++# Points as pairs of numbers, None the one at infinity (slow, and only for
++# points nobody knows a scalar of).
++def lifted(curve, x):
++    """The point with this x, if there is one."""
++    p = curve.p
++    square = (x**3 - 3 * x + curve.b) % p
++    y = pow(square, (p + 1) // 4, p)
++    if y * y % p != square:
++        return None
++    return x, random.choice([y, p - y])
++
++
++def plus(curve, first, second):
++    p = curve.p
++    if first is None or second is None:
++        return first or second
++    if first[0] == second[0]:
++        if (first[1] + second[1]) % p == 0:
++            return None
++        slope = (3 * first[0]**2 - 3) * pow(2 * first[1], -1, p) % p
++    else:
++        slope = (second[1] - first[1]) * pow(second[0] - first[0], -1, p) % p
++    x = (slope**2 - first[0] - second[0]) % p
++    return x, (slope * (first[0] - x) - first[1]) % p
++
++
++def times(curve, scalar, point):
++    total = None
++    while scalar:
++        if scalar & 1:
++            total = plus(curve, total, point)
++        point = plus(curve, point, point)
++        scalar >>= 1
++    return total
++
++
++def one_too_large(q, curve, d, key):
++    n, c = curve.n, bytes([curve.code])
++    # Signatures (a digest, r, s) that hold but for a number that is one
++    # order or one prime too large: right modulo it, and refused.
++    def signed(r, nonce, s):
++        """A digest whose signature with NONCE has this R and S."""
++        e = (s * nonce - r * d) % n
++        return (e << (curve.size * 8 - n.bit_length())).to_bytes(curve.size, "big")
++    past = 2**(8 * curve.size)
++    for nonce in [1, 2, random.randrange(1, n)]:
++        x = int.from_bytes(curve.point(nonce)[1:1 + curve.size], "big")
++        low = random.randrange(1, min(n, past - n))
++        e = signed(x % n, nonce, low)
++        q.ask("ecdsa, a small s", ECDSA, [c, key, e, curve.scalar(x % n), curve.scalar(low)], YES)
++        q.ask("ecdsa s + n", ECDSA, [c, key, e, curve.scalar(x % n), curve.scalar(low + n)], NO)
++        # r + n is the point's x only while it is below the prime: here it
++        # is that x and the prime.
++        far = x + curve.p - n
++        if 0 < far < n and far != x % n:
++            q.ask("ecdsa r + n = x + p", ECDSA, [c, key, signed(far, nonce, low), curve.scalar(far), curve.scalar(low)], NO)
++    # A point whose x lies between the order and the prime: r is x - n and
++    # not x. (No key's owner finds a nonce for such a point; a key made for
++    # the signature does: Q = (s R - e G) / r.)
++    if n < curve.p:
++        found = 0
++        x = n
++        while found < 3:
++            x += random.randrange(1, 1000)
++            point = lifted(curve, x)
++            if point is None:
++                continue
++            found += 1
++            s = random.randrange(1, n)
++            e = random.randrange(1, n)
++            r = x - n
++            made = plus(curve, times(curve, s * pow(r, -1, n) % n, point), times(curve, -e * pow(r, -1, n) % n, generator(curve)))
++            digest_e = (e << (curve.size * 8 - n.bit_length())).to_bytes(curve.size, "big")
++            bent = b"\4" + curve.scalar(made[0]) + curve.scalar(made[1])
++            q.ask("ecdsa r = x - n", ECDSA, [c, bent, digest_e, curve.scalar(r), curve.scalar(s)], YES)
++            q.ask("ecdsa r = x above n", ECDSA, [c, bent, digest_e, curve.scalar(x), curve.scalar(s)], NO)
++    # Points of the curve with the prime added to a coordinate.
++    small = 0
++    x = 0
++    while small < 3:
++        x += random.randrange(1, 50)
++        point = lifted(curve, x)
++        if point is None:
++            continue
++        small += 1
++        for scalar in [1, 2, n - 1]:
++            wanted = times(curve, scalar, point)
++            q.ask("ecdh with a small x", ECDH, [c, curve.scalar(scalar), b"\4" + curve.scalar(x) + curve.scalar(point[1])], YES + curve.scalar(wanted[0]))
++        q.ask("ecdh x + p", ECDH, [c, curve.scalar(1), b"\4" + curve.scalar(x + curve.p) + curve.scalar(point[1])], NO)
++        q.ask("ecdh compressed x + p", ECDH, [c, curve.scalar(1), bytes([2 + (point[1] & 1)]) + curve.scalar(x + curve.p)], NO)
++        if point[1] + curve.p < past:
++            q.ask("ecdh y + p", ECDH, [c, curve.scalar(1), b"\4" + curve.scalar(x) + curve.scalar(point[1] + curve.p)], NO)
++
++
+ def elliptic(q, curve, cases):
+     n, c = curve.n, bytes([curve.code])
+     # The ladder's corners: small and large scalars, keys that are small
+@@ -203,6 +306,7 @@ def elliptic(q, curve, cases):
+     q.ask("ecdsa -s", ECDSA, [c, key, digest, r, curve.scalar(n - int.from_bytes(s, "big"))], YES)
+     if int.from_bytes(r, "big") + n < 2**(8 * curve.size):
+         q.ask("ecdsa r + n", ECDSA, [c, key, digest, curve.scalar(int.from_bytes(r, "big") + n), s], NO)
++    one_too_large(q, curve, d, key)
+     for bad in [0, n, n + 1, 2**(8 * curve.size) - 1]:
+         q.ask("ecdh scalar %x" % bad, ECDH, [c, curve.scalar(bad), key], NO)
+         q.ask("public key of %x" % bad, EC_PUBLIC, [c, curve.scalar(bad)], NO)
+@@ -228,7 +332,38 @@ def elliptic(q, curve, cases):
+         q.ask("compressed point", ECDH, [c, one, encoded], expected)
+ 
+ 
++def edwards_encodings(q):
++    """Keys of a point in another dress than its one: y with the prime added,
++    0 with a sign (RFC 8032 5.1.3 refuses both). Of a key whose point has
++    order 1, 2 or 4 signatures can be made without any secret: R = s B
++    holds where the hash is a multiple of 4. So each question is asked for
++    the right encoding too, which holds."""
++    prime, order = 2**255 - 19, 2**252 + 27742317777372353535851937790883648493
++    root = pow(2, (prime - 1) // 4, prime)
++    # (s B out of the library: the public key of a seed, whose scalar is
++    # known. That is clamped, so it is taken modulo the order.)
++    seed = random.randbytes(32)
++    clamped = bytearray(hashlib.sha512(seed).digest()[:32])
++    clamped[0] &= 248
++    clamped[31] = clamped[31] & 127 | 64
++    scalar = int.from_bytes(clamped, "little") % order
++    r = ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
++    signature = r + scalar.to_bytes(32, "little")
++
++    def encoded(y, sign):
++        return (y | sign << 255).to_bytes(32, "little")
++    odd = root & 1
++    for name, key, answer in [("order 1", encoded(1, 0), YES), ("order 1, y + p", encoded(1 + prime, 0), NO), ("order 1, -0", encoded(1, 1), NO), ("order 1, y + p, -0", encoded(1 + prime, 1), NO),
++                              ("order 2", encoded(prime - 1, 0), YES), ("order 2, -0", encoded(prime - 1, 1), NO),
++                              ("order 4", encoded(0, odd), YES), ("order 4, the other", encoded(0, 1 - odd), YES), ("order 4, y + p", encoded(prime, odd), NO), ("order 4, y + p, the other", encoded(prime, 1 - odd), NO)]:
++        message = b""
++        while int.from_bytes(hashlib.sha512(r + key + message).digest(), "little") % order % 4:
++            message = random.randbytes(8)
++        q.ask("ed25519, a key of " + name, ED_VERIFY, [key, message, signature], answer)
++
++
+ def edwards(q, cases):
++    edwards_encodings(q)
+     raw = (serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+     for index in range(cases):
+         scalar, other = random.randbytes(32), x25519.X25519PrivateKey.from_private_bytes(random.randbytes(32))
+@@ -258,6 +393,92 @@ def edwards(q, cases):
+         q.ask("ed25519 s + L", ED_VERIFY, [public, message, signature[:32] + s.to_bytes(32, "little")], NO)
+ 
+ 
++# DigestInfo up to the digest (RFC 8017 9.2, note 1).
++DIGEST_INFO = {1: "3021300906052b0e03021a05000414", 2: "3031300d060960864801650304020105000420",
++               3: "3041300d060960864801650304020205000430", 4: "3051300d060960864801650304020305000440"}
++
++
++def mask_of(code, seed, length):
++    name = HASH_NAMES[code]
++    return b"".join(hashlib.new(name, seed + index.to_bytes(4, "big")).digest() for index in range(length // 20 + 1))[:length]
++
++
++def pss_block(bits, code, digest, salt, zero=0, one=1, end=0xbc, top=0):
++    """RFC 8017 9.1.1's block for a modulus of BITS bits, as an integer; the
++    rest says what is wrong with it: a byte of the zeroes, the 1 after
++    them, the last byte, the bits above the block's."""
++    name, size = HASH_NAMES[code], len(digest)
++    length = (bits - 1 + 7) // 8
++    hashed = hashlib.new(name, bytes(8) + digest + salt).digest()
++    db = bytearray(length - size - len(salt) - 2) + bytes([one]) + salt
++    if zero:
++        db[random.randrange(1, length - size - len(salt) - 2)] = zero
++    block = bytearray(a ^ b for a, b in zip(db, mask_of(code, hashed, len(db))))
++    spare = 8 * length - (bits - 1)
++    block[0] &= 0xff >> spare
++    if top:
++        block[0] |= 0x80
++    return int.from_bytes(bytes(block) + hashed + bytes([end]), "big")
++
++
++def rsa_forged(q, private, bits, n, e):
++    """Blocks with one thing wrong, signed with the key as right ones are:
++    what a verifier that looks at a part of the block only takes."""
++    secret, modulus = private.private_numbers(), private.public_key().public_numbers().n
++    size = len(n)
++
++    def signed(block):
++        """block^d, by way of the two primes."""
++        first, second = pow(block, secret.dmp1, secret.p), pow(block, secret.dmq1, secret.q)
++        return (second + (first - second) * secret.iqmp % secret.p * secret.q).to_bytes(size, "big")
++    code = random.choice([1, 2, 3])
++    digest = random.randbytes(HASHES[code].digest_size)
++    info = bytes.fromhex(DIGEST_INFO[code]) + digest
++    without = bytes([info[0], info[1] - 2, info[2], info[3] - 2]) + info[4:info[3] + 2] + info[info[3] + 4:]
++    fill = size - 3 - len(info)
++    ask = lambda name, block, answer: q.ask("rsa pkcs1, " + name, RSA_PKCS1, [n, e, bytes([code]), digest, signed(int.from_bytes(block, "big"))], answer)
++    right = b"\0\1" + b"\xff" * fill + b"\0" + info
++    ask("built here", right, YES)
++    ask("of type 2", b"\0\2" + right[2:], NO)
++    ask("of type 0", b"\0\0" + right[2:], NO)
++    ask("a byte of the padding", right[:10] + b"\xfe" + right[11:], NO)
++    ask("no zero after the padding", right[:2 + fill] + b"\1" + info, NO)
++    ask("short padding and bytes at the end", b"\0\1" + b"\xff" * 8 + b"\0" + info + random.randbytes(fill - 8), NO)
++    ask("short padding and bytes before", b"\0\1" + b"\xff" * 8 + b"\0" + random.randbytes(fill - 8) + info, NO)
++    ask("without the NULL", b"\0\1" + b"\xff" * (fill + 2) + b"\0" + without, NO)
++    ask("another hash's name", right.replace(bytes.fromhex(DIGEST_INFO[code]), bytes.fromhex(DIGEST_INFO[code])[:-6] + b"\x7f" + bytes.fromhex(DIGEST_INFO[code])[-5:]), NO)
++    good = signed(int.from_bytes(right, "big"))
++    for name, bent in [("a zero before it", b"\0" + good), ("a zero after it", good + b"\0"), ("a byte short", good[1:]), ("nothing", b""), ("its last byte cut", good[:-1]), ("many zeroes before it", bytes(600) + good)]:
++        q.ask("rsa pkcs1, " + name, RSA_PKCS1, [n, e, bytes([code]), digest, bent], NO)
++    # (A signature that begins with a zero, without it.)
++    if bits == 1024:
++        while True:
++            other = random.randbytes(HASHES[code].digest_size)
++            short = signed(int.from_bytes(right[:-len(digest)] + other, "big"))
++            if short[0] == 0:
++                break
++        q.ask("rsa pkcs1, begins with a zero", RSA_PKCS1, [n, e, bytes([code]), other, short], YES)
++        q.ask("rsa pkcs1, that zero cut off", RSA_PKCS1, [n, e, bytes([code]), other, short[1:]], NO)
++    salt = random.randbytes(random.choice([0, 20, HASHES[code].digest_size]))
++    for name, wrong in [("built here", {}), ("a zero is none", {"zero": 1}), ("a zero is none", {"zero": 0x80}), ("no 1", {"one": 0}), ("a 2 for the 1", {"one": 2}), ("0xbd at the end", {"end": 0xbd}), ("0 at the end", {"end": 0}), ("a bit above", {"top": 1})]:
++        if "top" in wrong and bits % 8 == 1:
++            continue
++        for _ in range(20):
++            block = pss_block(bits, code, digest, salt, **wrong)
++            if block < modulus:
++                break
++            salt = random.randbytes(len(salt)) if salt else salt
++        else:
++            continue
++        # (Where the block is a byte shorter than the modulus what it is
++        # signed as is the same number.)
++        q.ask("rsa pss, " + name, RSA_PSS, [n, e, bytes([code]), digest, signed(block), bytes([len(salt)])], NO if wrong else YES)
++        if not wrong:
++            for other in {0, 20, 32, 48, len(salt) + 1} - {len(salt)}:
++                if size >= HASHES[code].digest_size + other + 2:
++                    q.ask("rsa pss, another length of salt", RSA_PSS, [n, e, bytes([code]), digest, signed(block), bytes([other])], NO)
++
++
+ def rsa_signatures(q, cases):
+     for bits in (1024, 2048, 3072, 4096, 2056, 5120):
+         for exponent in (65537, 3):
+@@ -287,6 +508,7 @@ def rsa_signatures(q, cases):
+                 bad = bytearray(digest)
+                 bad[random.randrange(len(bad))] ^= 1 << random.randrange(8)
+                 q.ask("rsa pss of another digest", RSA_PSS, fields[:3] + [bytes(bad)] + fields[4:], NO)
++            rsa_forged(q, private, bits, n, e)
+ 
+ 
+ def powers(q, cases):
+@@ -310,7 +532,107 @@ def powers(q, cases):
+         q.ask("a modulus that is none", POWER, [even, b"\1", b"\3"], NO)
+ 
+ 
++# Limbs on the edge of a carry: by chance alone some carries are wanted
++# once in 2^32 numbers and less, and a signature with one of them wrong is
++# not found by asking for signatures.
++EDGES = [0, 1, 2, 0xffffffff, 2**32, 2**64 - 2**32, 2**64 - 2**32 + 1, 0xfffffffeffffffff, 2**64 - 2, 2**64 - 1, 2**63, 2**63 - 1]
++
++
++def edged(modulus, limbs):
++    """A number below the modulus, most of its limbs on an edge."""
++    way = random.randrange(12)
++    if way == 0:
++        return random.choice([0, 1, 2, modulus - 1, modulus - 2, 2**(64 * limbs) % modulus, modulus // 2, modulus // 2 + 1])
++    if way == 1:
++        return random.randrange(modulus)
++    if way == 2:
++        return (modulus - 1 - random.getrandbits(random.randrange(1, 64 * limbs))) % modulus
++    return sum(random.choice(EDGES + [random.getrandbits(64)] * 3) << (64 * i) for i in range(limbs)) % modulus
++
++
++def arithmetic(q, cases):
++    for index in range(100 * cases):
++        which = index % 3
++        if which < 2:
++            modulus = CURVES[which].p
++        else:
++            limbs = random.choice([1, 2, 3, 4, 4, 4, 5, 6, 6, 8, 9, 16, 33, 64])
++            modulus = sum(random.choice(EDGES + [random.getrandbits(64)] * 3) << (64 * i) for i in range(limbs)) | 1 | 2**(64 * limbs - random.randrange(1, 64))
++        limbs = (modulus.bit_length() + 63) // 64
++        size, r = 8 * limbs, 2**(64 * limbs)
++        a, b = edged(modulus, limbs), edged(modulus, limbs)
++        if index % 8 == 0 and a:
++            # A product (of numbers as they are kept, times R) of a wanted value.
++            if which < 2:
++                b = edged(modulus, limbs) * r * pow(a, -1, modulus) % modulus
++        inverse = pow(r, -1, modulus)
++        results = [a * b * inverse % modulus, a * a * inverse % modulus, (a + b) % modulus, (a - b) % modulus]
++        q.ask("arithmetic, %d limbs" % limbs, ARITHMETIC, [bytes([which])] + [x.to_bytes(size, "big") for x in (modulus, a, b)],
++              YES + b"".join(x.to_bytes(size, "big") for x in results))
++
++
++def ghash_times(x, y):
++    """The product of two of GHASH's numbers, the first bit the highest."""
++    product = 0
++    for bit in range(127, -1, -1):
++        if x >> bit & 1:
++            product ^= y
++        y = y >> 1 ^ (0xe1 << 120 if y & 1 else 0)
++    return product
++
++
++def wrapping_nonce(key, left):
++    """A nonce of 16 bytes with which GCM's 32-bit counter comes to its
++    end `left` blocks after the first."""
++    zero = Cipher(algorithms.AES(key), modes.ECB()).encryptor().update(bytes(16))
++    h = int.from_bytes(zero, "big")
++    inverse, power = 1 << 127, h
++    for _ in range(127):
++        power = ghash_times(power, power)
++        inverse = ghash_times(inverse, power)
++    first = random.getrandbits(96) << 32 | 2**32 - left
++    return ghash_times(ghash_times(first, inverse) ^ 128, inverse).to_bytes(16, "big")
++
++
++POLY = 2**130 - 5
++
++
++def text_of_sum(key, nonce, wanted):
++    """A text of 48 bytes whose Poly1305 sum, before the key's second half
++    is added, is `wanted` modulo 2^130 - 5: the last reduction's cases."""
++    stream = Cipher(algorithms.ChaCha20(key, bytes(4) + nonce), None).encryptor().update(bytes(128))
++    r = int.from_bytes(stream[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
++    back = pow(r, -1, POLY)
++    while True:
++        start = random.randbytes(32)
++        total = 0
++        for at in (0, 16):
++            total = (total + int.from_bytes(start[at:at + 16], "little") + 2**128) * r % POLY
++        last = ((wanted * back - 2**128 - (48 << 64)) * back - total - 2**128) % POLY
++        if last < 2**128:
++            sealed = start + last.to_bytes(16, "little")
++            return bytes(a ^ b for a, b in zip(sealed, stream[64:112]))
++
++
++def symmetric_corners(q, cases):
++    for index in range(max(4, cases // 4)):
++        key = random.randbytes(random.choice([16, 24, 32]))
++        iv = wrapping_nonce(key, random.choice([1, 2, 3, 7, 8, 9, 10, 16, 17, 30]))
++        text = random.randbytes(random.choice([16, 160, 500, 1000]))
++        sealed = AESGCM(key).encrypt(iv, text, b"")
++        q.ask("aes-gcm seal over the counter's end", GCM_SEAL, [key, iv, b"", text], YES + sealed)
++        q.ask("aes-gcm open over the counter's end", GCM_OPEN, [key, iv, b"", sealed[:-16], sealed[-16:]], YES + text)
++    for wanted in list(range(6)) + [POLY - 1, POLY - 2, 2**128, 2**128 - 1, 2**64, 2**129]:
++        for _ in range(max(1, cases // 20)):
++            key, nonce = random.randbytes(32), random.randbytes(12)
++            text = text_of_sum(key, nonce, wanted)
++            sealed = ChaCha20Poly1305(key).encrypt(nonce, text, b"")
++            q.ask("chacha20-poly1305 seal, sum %d" % wanted, CHACHA_SEAL, [key, nonce, b"", text], sealed)
++            q.ask("chacha20-poly1305 open, sum %d" % wanted, CHACHA_OPEN, [key, nonce, b"", sealed[:-16], sealed[-16:]], YES + text)
++
++
+ def symmetric(q, cases):
++    symmetric_corners(q, cases)
+     lengths = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 111, 112, 113, 119, 127, 128, 129, 143, 191, 192, 193, 255, 256, 257, 383, 384, 385, 1000, 1024, 16384]
+     for index in range(cases):
+         length = lengths[index] if index < len(lengths) else random.randrange(random.choice([40, 300, 3000]))
+@@ -502,6 +824,7 @@ def main():
+     parts = [("P-256", lambda q: elliptic(q, CURVES[0], cases)), ("P-384", lambda q: elliptic(q, CURVES[1], cases)),
+              ("P-521", lambda q: elliptic(q, CURVES[2], max(4, cases // 8))), ("curve25519", lambda q: edwards(q, cases)),
+              ("rsa", lambda q: rsa_signatures(q, cases)), ("powers", lambda q: powers(q, cases)),
++             ("arithmetic", lambda q: arithmetic(q, cases)),
+              ("symmetric", lambda q: symmetric(q, cases))]
+     for name, part in parts:
+         if options.only and name not in options.only.split(","):
+-- 
+2.43.0
+
+
+From 5c4cc0288e8b76b5f1e9b68108d63dfeb072ccfd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 06:36:14 +0000
+Subject: [PATCH 50/53] tests: 843, HTTP/2 under a server that means harm
+
+Four hundred connections of made up frames, with requests opened, read,
+reprioritized and cancelled meanwhile, a bit turned here and there and
+memory that runs out, all of it before pages that are not there. The
+client held: 850000 requests in forty thousand such connections, none got
+another's bytes. Damaged on purpose in ten places (a stream freed too
+early, one found by its bucket alone, padding not looked at, a block that
+goes on on another stream ...) it fails in nine; the tenth, a line's end
+inside a header, is test 821's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ tests/843_http_http2_hostile_runtime.mlx | 488 +++++++++++++++++++++++
+ tests/run_std_modules.sh                 |   4 +
+ 2 files changed, 492 insertions(+)
+ create mode 100644 tests/843_http_http2_hostile_runtime.mlx
+
+diff --git a/tests/843_http_http2_hostile_runtime.mlx b/tests/843_http_http2_hostile_runtime.mlx
+new file mode 100644
+index 000000000..70eafe0b4
+--- /dev/null
++++ b/tests/843_http_http2_hostile_runtime.mlx
+@@ -0,0 +1,488 @@
++// std.http.http2 under a server that means harm: connections on which
++// requests are opened, read, reprioritized and cancelled, also from within
++// a head, while frames right and wrong come in pieces of any size: heads in
++// CONTINUATIONs and with padding, bodies, resets, GOAWAYs, settings,
++// windows, frames of any kind with bytes of any kind, for streams that
++// are, were or never were; a bit turned here and there; now and then the
++// memory runs out.
++//
++// Every body byte says which stream it is of, and so does every head: no
++// request gets another's (while no bit was turned). A request hears
++// nothing before its head, after its end or after it is cancelled, and one
++// end. All memory ends at a page that is not there and is gone when it is
++// freed, and so do the pieces that come: a byte read or written beyond, or
++// after, stops the program. Nothing is left when the connection is freed.
++//
++//     843 [SEED ROUNDS]     (without: seed 1, 400 rounds, a second)
++//
++// Exit status: 13 when all held; else what did not (the round is said).
++const std = @import("std")
++const http2 = @import("std.http.http2")
++const hpack = @import("std.http.hpack")
++const buffer = @import("std.http.buffer")
++
++const Kind = hpack.Kind
++
++// xorshift64: the same rounds on every machine.
++var state: u64 = 1
++fn next() -> u64 {
++    state ^= state << 13
++    state ^= state >> 7
++    state ^= state << 17
++    return state
++}
++fn random(below: usize) -> usize { return @intCast(usize, (next() >> 11) % @intCast(u64, below)) }
++fn byte(value: usize) -> u8 { return @intCast(u8, value & 255) }
++
++var failed: i32 = 0
++fn wrong(number: i32) -> void {
++    if failed == 0 { failed = number }
++}
++
++// -- Memory that ends at a page that is not there
++
++const PAGE: usize = 4096
++fn at(address: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, address) } }
++fn sixteens(length: usize) -> usize { return (length + 15) & ~@intCast(usize, 15) }
++fn pages(length: usize) -> usize { return (length + PAGE - 1) & ~(PAGE - 1) }
++
++// LENGTH bytes (16s of them) that end where the page after them is missing;
++// 0 when there are none.
++fn guarded(length: usize) -> usize {
++    const room = pages(sixteens(length))
++    const mapped = std.linux.mmap(0, room + 2 * PAGE, 0, 34, -1, 0)
++    if mapped < 0 { return 0 }
++    const start = @bitCast(usize, mapped) + PAGE
++    // (mprotect, to be read and written.)
++    if room > 0 && std.linux.syscall3(10, start, room, 3) != 0 { return 0 }
++    return start + room - sixteens(length)
++}
++fn unguard(address: usize, length: usize) -> void {
++    const room = pages(sixteens(length))
++    std.linux.munmap(address + sixteens(length) - room - PAGE, room + 2 * PAGE)
++}
++
++const FILL: u8 = 0xaa
++var live: usize = 0
++// The memory ends after this many more blocks (0: never).
++var blocksLeft: usize = 0
++
++fn take(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
++    if blocksLeft == 1 { return null }
++    if blocksLeft > 1 { blocksLeft -= 1 }
++    const block = guarded(length)
++    if block == 0 || alignment > 16 { return null }
++    std.mem.set(at(block), FILL, sixteens(length))
++    live += 1
++    return at(block)
++}
++fn give(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
++    var i = length
++    while i < sixteens(length) {
++        // (Between the block's end and the page's.)
++        if memory[i] != FILL { wrong(1) }
++        i += 1
++    }
++    live -= 1
++    unguard(@intFromPtr(memory), length)
++}
++fn resize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, wanted: usize) -> bool { return false }
++fn remap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, wanted: usize) -> ?[*]u8 {
++    const to = take(context, wanted, alignment)
++    if to == null { return null }
++    std.mem.copy(to.?, memory, if length < wanted { length } else { wanted })
++    if length > 0 { give(context, memory, length, alignment) }
++    return to
++}
++var nothing: usize = 0
++fn allocator() -> std.allocator.Allocator {
++    return std.allocator.Allocator.{ .context = unsafe { @ptrCast(*anyopaque, &nothing) }, .allocFn = take, .resizeFn = resize, .remapFn = remap, .freeFn = give }
++}
++
++// -- The requests, and what is said of them
++
++const MOST: usize = 1000
++const Asked = struct {
++    stream: ?*http2.Stream
++    id: usize
++    // Opened, and neither cancelled nor ended.
++    open: bool
++    headed: bool
++    // The server has sent its head.
++    answered: bool
++    unread: usize
++}
++var asked: [1000]Asked = undefined
++var count: usize = 0
++var c: http2.Connection = undefined
++// No bit was turned on this connection: what comes is what was sent.
++var clean: bool = true
++var requests: usize = 0
++var heads: usize = 0
++var pieces: usize = 0
++var ends: usize = 0
++var cancelled: usize = 0
++
++// What every byte of a stream's body is.
++fn mark(id: usize) -> u8 { return byte(id / 2 * 7 + 3) }
++
++const NAME: []const u8 = "x-stream: "
++
++fn same(a: []const u8, b: []const u8) -> bool {
++    if a.length != b.length { return false }
++    var i: usize = 0
++    while i < a.length {
++        if a[i] != b[i] { return false }
++        i += 1
++    }
++    return true
++}
++
++// The lines are lines, and the one that names the stream names this one.
++fn checkLines(lines: []const u8, id: usize) -> void {
++    var own = buffer.init(std.heap.allocator())
++    own.put(NAME)
++    own.putDecimal(@intCast(u64, id))
++    var from: usize = 0
++    while from < lines.length {
++        var end = from
++        while end < lines.length && lines[end] != 13 && lines[end] != 10 { end += 1 }
++        if end == from || end + 1 >= lines.length || lines[end] != 13 || lines[end + 1] != 10 {
++            wrong(2)
++            break
++        }
++        const line = lines[from..end]
++        if clean && line.length > NAME.length && same(line[0..NAME.length], NAME) && !same(line, own.bytes()) { wrong(3) }
++        from = end + 2
++    }
++    own.free()
++}
++
++fn onHead(context: usize, user: usize, status: u32, lines: []const u8, last: bool) -> bool {
++    if context != 77 || user >= count || !asked[user].open || asked[user].headed {
++        wrong(4)
++        return false
++    }
++    asked[user].headed = true
++    heads += 1
++    checkLines(lines, asked[user].id)
++    if random(12) > 0 { return true }
++    // Cancelled from within: nothing more is said of it.
++    asked[user].open = false
++    cancelled += 1
++    return false
++}
++
++fn onData(context: usize, user: usize, bytes: []const u8) -> void {
++    if context != 77 || user >= count || !asked[user].open || !asked[user].headed {
++        wrong(5)
++        return
++    }
++    pieces += 1
++    for one in bytes {
++        if clean && one != mark(asked[user].id) { wrong(6) }
++    }
++    asked[user].unread += bytes.length
++    if random(3) == 0 { read(user) }
++}
++
++fn onEnded(context: usize, user: usize, ending: http2.Ending, code: u32) -> void {
++    if context != 77 || user >= count || !asked[user].open || (ending == http2.Ending.done && !asked[user].headed) {
++        wrong(7)
++        return
++    }
++    asked[user].open = false
++    ends += 1
++}
++
++fn read(user: usize) -> void {
++    http2.consumed(&c, if asked[user].open { asked[user].stream } else { null }, asked[user].unread)
++    asked[user].unread = 0
++}
++
++// -- The client's side
++
++var body: [70000]u8 = undefined
++
++fn ask() -> void {
++    if count >= MOST || !http2.takes(&c) { return }
++    const user = count
++    count += 1
++    requests += 1
++    asked[user] = Asked.{ .stream = null, .id = @intCast(usize, c.nextId), .open = true, .headed = false, .answered = false, .unread = 0 }
++    const request = http2.Request.{
++        .method = if random(5) == 0 { "HEAD" } else if random(3) == 0 { "POST" } else { "GET" },
++        .scheme = "https",
++        .authority = "a.test",
++        .path = "/x",
++        .lines = "Cookie: a=b; ccccccccccccccccccccccccccc=d\r\nX: y\r\n",
++        .body = if random(3) == 0 { body[0..random(body.length)] } else { "" },
++        .urgency = byte(random(8)),
++        .incremental = random(2) == 0
++    }
++    const stream = http2.open(&c, user, &request)
++    asked[user].stream = stream
++    if stream == null {
++        // No memory: the connection is given up, as std.http.engine does.
++        asked[user].open = false
++        http2.abandon(&c)
++    }
++}
++
++fn act() -> void {
++    const what = random(6)
++    if what < 2 {
++        ask()
++    } else if what == 5 {
++        http2.ping(&c)
++    } else if count > 0 {
++        const user = count - 1 - random(if count < 12 { count } else { 12 })
++        if what == 3 {
++            read(user)
++        } else if asked[user].open && what == 2 {
++            asked[user].open = false
++            cancelled += 1
++            http2.cancel(&c, asked[user].stream.?)
++        } else if asked[user].open {
++            http2.reprioritize(&c, asked[user].stream.?, byte(random(8)), random(2) == 0)
++        }
++    }
++    http2.pump(&c)
++    if random(3) > 0 { c.out.clear() }
++}
++
++// -- The server's side
++
++var encoder: hpack.Encoder = undefined
++var wire: buffer.Buffer = undefined
++
++fn put32(value: usize) -> void {
++    wire.putByte(byte(value >> 24))
++    wire.putByte(byte(value >> 16))
++    wire.putByte(byte(value >> 8))
++    wire.putByte(byte(value))
++}
++fn frameHead(length: usize, kind: usize, flags: usize, id: usize) -> void {
++    put32((length << 8) | kind)
++    wire.putByte(byte(flags))
++    put32(id)
++}
++fn noise(length: usize) -> void {
++    for _ in 0..length { wire.putByte(byte(random(256))) }
++}
++
++// Mostly one of the last streams; now and then one that never was.
++fn anyId() -> usize {
++    const what = random(600)
++    if what == 0 { return random(8) }
++    if what == 1 { return @intCast(usize, c.nextId) + random(5) }
++    if what == 2 { return 0x7fffffff - random(3) }
++    if count == 0 { return 1 }
++    return asked[if random(4) == 0 { random(count) } else { count - 1 - random(if count < 6 { count } else { 6 }) }].id
++}
++
++fn encode(block: *buffer.Buffer, name: []const u8, value: []const u8) -> void {
++    hpack.encode(&encoder, block, name, value, if random(3) == 0 { Kind.plain } else { Kind.indexed })
++}
++
++// Statuses and fields no answer may have, or that say another thing.
++const STATUSES: [8][]const u8 = [8][]const u8{ "100", "103", "204", "304", "101", "2000", "", "99" }
++const NAMES: [12][]const u8 = [12][]const u8{ "content-length", "content-length", "content-length", "x", "x\nset-cookie", ":path", ":status", "Upper", "connection", "", "x: y", "transfer-encoding" }
++const VALUES: [12][]const u8 = [12][]const u8{ "10", "99999999999999999999", "-1", "a\r\nset-cookie: q=1", "a", "/", "200", "a", "close", "a", "a", "chunked" }
++
++fn sendHead(id: usize) -> void {
++    var block = buffer.init(std.heap.allocator())
++    hpack.begin(&encoder, &block)
++    const status = random(300)
++    if status > 0 { encode(&block, ":status", if status <= STATUSES.length { STATUSES[status - 1] } else { "200" }) }
++    var digits = buffer.init(std.heap.allocator())
++    digits.putDecimal(@intCast(u64, id))
++    encode(&block, "x-stream", digits.bytes())
++    digits.free()
++    const field = random(300)
++    if field < NAMES.length { encode(&block, NAMES[field], VALUES[field]) }
++    const all = block.bytes()
++
++    const padding = if random(5) == 0 { 1 + random(20) } else { 0 }
++    const prioritized = random(5) == 0
++    var from = if random(3) == 0 { random(all.length + 1) } else { all.length }
++    var flags: usize = if random(15) == 0 { 1 } else { 0 }
++    if from == all.length { flags |= 4 }
++    if padding > 0 { flags |= 8 }
++    if prioritized { flags |= 32 }
++    frameHead(from + padding + (if prioritized { 5 } else { 0 }), 1, flags, id)
++    if padding > 0 { wire.putByte(byte(padding - 1)) }
++    if prioritized { noise(5) }
++    wire.put(all[0..from])
++    if padding > 1 { noise(padding - 1) }
++    while from < all.length {
++        const length = 1 + random(all.length - from)
++        frameHead(length, 9, if from + length == all.length { 4 } else { 0 }, if random(2000) == 0 { id + 2 } else { id })
++        wire.put(all[from..from + length])
++        from += length
++    }
++    block.free()
++}
++
++fn sendData(id: usize) -> void {
++    const length = if random(20) == 0 { random(16000) } else if random(8) == 0 { 0 } else { random(1500) }
++    const padding = if random(6) == 0 { 1 + random(256) } else { 0 }
++    frameHead(length + padding, 0, (if random(15) == 0 { 1 } else { 0 }) | (if padding > 0 { 8 } else { 0 }), id)
++    if padding > 0 { wire.putByte(byte(if random(2000) == 0 { 255 } else { padding - 1 })) }
++    for _ in 0..length { wire.putByte(mark(id)) }
++    if padding > 1 { noise(padding - 1) }
++}
++
++fn sendFrame() -> void {
++    const what = random(100)
++    if what < 76 {
++        const id = anyId()
++        const user = if (id & 1) == 1 { id / 2 } else { count }
++        const answered = user < count && asked[user].answered
++        // (Once in a while the wrong one of the two.)
++        if answered != (random(60) == 0) {
++            sendData(id)
++        } else {
++            sendHead(id)
++            if user < count { asked[user].answered = true }
++        }
++    } else if what < 78 {
++        frameHead(4, 3, 0, anyId())
++        put32(random(15))
++    } else if what < 82 {
++        frameHead(4, 8, 0, if random(2) == 0 { 0 } else { anyId() })
++        put32(if random(30) == 0 { 0 } else if random(40) == 0 { 0x7fffffff } else { random(100000) })
++    } else if what < 86 {
++        // A table, streams at once, a window, a frame's size.
++        frameHead(6, 4, 0, 0)
++        const setting = 1 + random(7)
++        wire.putByte(0)
++        wire.putByte(byte(setting))
++        put32(if setting == 5 { 16384 + random(1000) } else if setting == 4 { random(200000) } else if setting == 2 { 0 } else { random(8000) })
++    } else if what < 88 {
++        frameHead(8, 6, random(2), 0)
++        noise(8)
++    } else if what < 90 {
++        frameHead(5, 2, 0, anyId())
++        noise(5)
++    } else if what == 90 && random(6) == 0 {
++        frameHead(8, 7, 0, 0)
++        put32(anyId())
++        put32(random(3))
++    } else if what == 91 && random(6) == 0 {
++        frameHead(4, 5, 4, anyId())
++        put32(2)
++    } else if what == 92 {
++        const length = random(30)
++        frameHead(length, 10 + random(20), random(256), anyId())
++        noise(length)
++    } else if what == 93 && random(5) == 0 {
++        clean = false
++        const length = random(40)
++        frameHead(length, random(11), random(256), anyId())
++        noise(length)
++    }
++}
++
++// What is on the wire arrives, in pieces.
++fn arrive(now: u64) -> void {
++    const all = wire.bytes()
++    if all.length > 0 && random(60) == 0 {
++        clean = false
++        const place = wire.memory + wire.start + random(all.length)
++        place[0] ^= byte(@intCast(usize, 1) << @intCast(u64, random(8)))
++    }
++    var from: usize = 0
++    while from < all.length {
++        var length = 1 + random(if random(3) == 0 { 20 } else { 5000 })
++        if length > all.length - from { length = all.length - from }
++        const block = guarded(length)
++        if block == 0 {
++            wrong(8)
++            return
++        }
++        const piece = at(block) + (sixteens(length) - length)
++        std.mem.copy(piece, all.pointer + from, length)
++        http2.received(&c, piece[0..length], now)
++        unguard(block, length)
++        from += length
++        if random(6) == 0 { act() }
++    }
++    wire.clear()
++}
++
++// -- A connection
++
++fn connection(seed: u64) -> void {
++    state = seed *% 0x9e3779b97f4a7c15 | 1
++    _ = next()
++    blocksLeft = if random(12) == 0 { 2 + random(200) } else { 0 }
++    count = 0
++    clean = true
++    http2.init(&c, allocator(), http2.Events.{ .context = 77, .head = onHead, .data = onData, .ended = onEnded })
++    hpack.encoderInit(&encoder, std.heap.allocator())
++    if random(20) > 0 { frameHead(0, 4, 0, 0) }
++    var turns = 5 + random(150)
++    var now: u64 = 1000
++    ask()
++    while turns > 0 && !c.dead {
++        if random(2) == 0 { ask() }
++        for _ in 0..random(6) { sendFrame() }
++        now += @intCast(u64, random(300))
++        arrive(now)
++        act()
++        turns -= 1
++    }
++    // A connection given up ends what is open on it.
++    http2.abandon(&c)
++    for user in 0..count {
++        if asked[user].open { wrong(9) }
++    }
++    http2.free(&c)
++    hpack.encoderFree(&encoder)
++    wire.clear()
++    if live != 0 { wrong(10) }
++}
++
++fn numberOf(digits: [*]const u8) -> u64 {
++    var value: u64 = 0
++    var i: usize = 0
++    while digits[i] >= 48 && digits[i] <= 57 {
++        value = value *% 10 +% @intCast(u64, digits[i] - 48)
++        i += 1
++    }
++    return value
++}
++
++fn say(what: []const u8, number: u64) -> void {
++    _ = std.io.print(what)
++    _ = std.io.writeUnsigned(std.io.stdout(), number)
++    _ = std.io.print("\n")
++}
++
++pub fn main(arguments: [][*]const u8) -> i32 {
++    const seed = if arguments.length > 2 { numberOf(arguments[1]) } else { 1 }
++    const rounds = if arguments.length > 2 { numberOf(arguments[2]) } else { 400 }
++    std.mem.set(&body, 98, body.length)
++    wire = buffer.init(std.heap.allocator())
++    var round: u64 = 0
++    while round < rounds {
++        connection(seed *% 1000003 +% round)
++        if failed != 0 {
++            say("round ", round)
++            return failed
++        }
++        round += 1
++    }
++    wire.free()
++    if arguments.length > 2 {
++        say("requests  ", @intCast(u64, requests))
++        say("heads     ", @intCast(u64, heads))
++        say("pieces    ", @intCast(u64, pieces))
++        say("ends      ", @intCast(u64, ends))
++        say("cancelled ", @intCast(u64, cancelled))
++    }
++    // (The rounds are worth something: most requests come to a head.)
++    if heads * 2 < requests || pieces < heads / 3 || ends == 0 || cancelled == 0 { return 11 }
++    return 13
++}
+diff --git a/tests/run_std_modules.sh b/tests/run_std_modules.sh
+index 235c2ffec..69d1097bd 100755
+--- a/tests/run_std_modules.sh
++++ b/tests/run_std_modules.sh
+@@ -143,6 +143,9 @@
+ #   tests/842_webkit_port_requests_runtime.mlx
+ #                                       the WebKit port's http.mlx, this
+ #                                       program its C++ side
++#   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
++#                                       hundreds of connections of a
++#                                       server that means harm
+ #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
+ #                                       limit on an inflated message
+ #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
+@@ -612,6 +615,7 @@ run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions server
+ run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
+ run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
+ run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
++run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
+ run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
+ run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
+ run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+-- 
+2.43.0
+
+
+From 9d165f53a88acc3e385c53b85d730f88d0d4072a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 06:38:18 +0000
+Subject: [PATCH 51/53] webkit port: a redirect to another origin takes no
+ Authorization along
+
+A request that was sent on to another origin kept its Authorization and
+Origin headers, and from https to http its Referer: the port made the next
+request itself and left out what ResourceRequestBase::redirectedRequest
+drops. A script's synchronous request with a Bearer token gave it to
+whatever server the first one named (asynchronous ones go through the
+loader, which takes it away). It was so before the engine as well.
+
+The network check has a page for it, credentials: the other origin got the
+header before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/port/embed/MlxNetwork.cpp     |  9 ++++++
+ .../tests/network/expected/credentials.txt    |  6 ++++
+ projects/webkit/tests/network/pages.txt       |  1 +
+ .../tests/network/site/credentials.html       | 28 ++++++++++++++++++
+ tools/http-test-server/main.mlx               | 29 ++++++++++++++++++-
+ 5 files changed, 72 insertions(+), 1 deletion(-)
+ create mode 100644 projects/webkit/tests/network/expected/credentials.txt
+ create mode 100644 projects/webkit/tests/network/site/credentials.html
+
+diff --git a/projects/webkit/port/embed/MlxNetwork.cpp b/projects/webkit/port/embed/MlxNetwork.cpp
+index dd2abcb80..13bd4aa5d 100644
+--- a/projects/webkit/port/embed/MlxNetwork.cpp
++++ b/projects/webkit/port/embed/MlxNetwork.cpp
+@@ -511,6 +511,15 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
+         nextRequest.setHTTPBody(nullptr);
+         nextRequest.clearHTTPContentType();
+     }
++    // What was meant for one origin is not told another (the loaders set
++    // the Origin and the Referer that are due then, as they do after
++    // ResourceRequestBase::redirectedRequest, which drops the same).
++    if (!protocolHostAndPortAreEqual(request.url(), nextRequest.url())) {
++        nextRequest.clearHTTPAuthorization();
++        nextRequest.clearHTTPOrigin();
++    }
++    if (!nextRequest.url().protocolIs("https"_s) && WTF::protocolIs(nextRequest.httpReferrer(), "https"_s))
++        nextRequest.clearHTTPReferrer();
+     return nextRequest;
+ }
+ 
+diff --git a/projects/webkit/tests/network/expected/credentials.txt b/projects/webkit/tests/network/expected/credentials.txt
+new file mode 100644
+index 000000000..48e84d451
+--- /dev/null
++++ b/projects/webkit/tests/network/expected/credentials.txt
+@@ -0,0 +1,6 @@
++url http://127.0.0.1:PORT/credentials.html
++title credentials done
++nearby: 200 with
++elsewhere: NetworkError
++/credentials/with: 1 requests, 0 conditional
++/credentials/without: 1 requests, 0 conditional
+diff --git a/projects/webkit/tests/network/pages.txt b/projects/webkit/tests/network/pages.txt
+index b19bdb641..0760763be 100644
+--- a/projects/webkit/tests/network/pages.txt
++++ b/projects/webkit/tests/network/pages.txt
+@@ -25,6 +25,7 @@ see-other-post /see-other-form.html
+ fetch /fetch.html fetch done
+ xhr /xhr.html xhr done
+ websocket /websocket.html websocket done
++credentials /credentials.html credentials done
+ secure https:/secure.html
+ secure-fetch https:/fetch.html fetch done
+ secure-websocket https:/websocket.html websocket done
+diff --git a/projects/webkit/tests/network/site/credentials.html b/projects/webkit/tests/network/site/credentials.html
+new file mode 100644
+index 000000000..318736d0c
+--- /dev/null
++++ b/projects/webkit/tests/network/site/credentials.html
+@@ -0,0 +1,28 @@
++<!DOCTYPE html>
++<title>credentials</title>
++<p id=out>loading</p>
++<script>
++// A synchronous request with an Authorization header that is sent on: to
++// the same origin it goes along, to another origin it stays behind (what
++// comes from there the page may not read either way); what the server saw
++// says which.
++const out = [];
++function ask(path) {
++    const request = new XMLHttpRequest();
++    request.open('GET', path, false);
++    request.setRequestHeader('Authorization', 'Bearer secret');
++    try {
++        request.send();
++        return request.status + ' ' + request.responseText;
++    } catch (e) {
++        return e.name;
++    }
++}
++out.push('nearby: ' + ask('/nearby'));
++out.push('elsewhere: ' + ask('/elsewhere'));
++fetch('/credentials/seen')
++    .then(r => r.text())
++    .then(t => { out.push(t.trim()); })
++    .catch(e => { out.push('failed: ' + e); })
++    .then(() => { document.getElementById('out').innerText = out.join('\n'); document.title = 'credentials done'; });
++</script>
+diff --git a/tools/http-test-server/main.mlx b/tools/http-test-server/main.mlx
+index 198966ec6..19a03e040 100644
+--- a/tools/http-test-server/main.mlx
++++ b/tools/http-test-server/main.mlx
+@@ -45,6 +45,12 @@
+ //   /cache/no-store    text, Cache-Control: no-store
+ //   /cache/requests    how many requests each /cache/ path had, and how
+ //                      many of them were conditional (no-store itself)
++//   /elsewhere         302 to /credentials of the same port of localhost,
++//                      another origin than 127.0.0.1 (/nearby: of the
++//                      same host)
++//   /credentials       text: whether the request had an Authorization
++//                      header ("with" or "without")
++//   /credentials/seen  how many requests of each kind it had
+ //   /quit              the server stops
+ //
+ //   With CA_FILE, every request is noted in requests.log beside it (its
+@@ -543,7 +549,9 @@ fn serve(c: *Conn, root: []const u8, allocator: std.allocator.Allocator) -> void
+         var close = false
+         var condition: []const u8 = ""
+         const conditional = headerOf(head, "If-None-Match", folded[0..4096], &condition) || headerOf(head, "If-Modified-Since", folded[0..4096], &condition) || headerOf(head, "Range", folded[0..4096], &condition)
+-        noteRequest(line.method, target, conditional)
++        var credentials: []const u8 = ""
++        const hasCredentials = headerOf(head, "Authorization", folded[0..4096], &credentials)
++        noteRequest(line.method, if !same(target, "/credentials") { target } else if hasCredentials { "/credentials/with" } else { "/credentials/without" }, conditional)
+         if startsWith(target, "/redirect/") {
+             const rest = target[10..target.length]
+             var n: usize = 0
+@@ -584,6 +592,25 @@ fn serve(c: *Conn, root: []const u8, allocator: std.allocator.Allocator) -> void
+             countRequests(sinkOf(&page), "/cache/etag")
+             countRequests(sinkOf(&page), "/cache/no-store")
+             respond(&out, 200, "OK", "Content-Type: text/plain\r\nCache-Control: no-store\r\n", text(&page))
++        } else if same(target, "/elsewhere") || same(target, "/nearby") {
++            var host: []const u8 = ""
++            _ = headerOf(head, "Host", folded[0..4096], &host)
++            page.length = 0
++            const sink = sinkOf(&page)
++            headers.put(sink, "Location: ")
++            if same(target, "/elsewhere") && startsWith(host, "127.0.0.1:") {
++                headers.put(sink, "http://localhost")
++                headers.put(sink, host[9..host.length])
++            }
++            headers.put(sink, "/credentials\r\n")
++            respond(&out, 302, "Found", text(&page), "")
++        } else if same(target, "/credentials") {
++            respond(&out, 200, "OK", "Content-Type: text/plain\r\nCache-Control: no-store\r\n", if hasCredentials { "with" } else { "without" })
++        } else if same(target, "/credentials/seen") {
++            page.length = 0
++            countRequests(sinkOf(&page), "/credentials/with")
++            countRequests(sinkOf(&page), "/credentials/without")
++            respond(&out, 200, "OK", "Content-Type: text/plain\r\nCache-Control: no-store\r\n", text(&page))
+         } else if same(target, "/cookies") {
+             var cookie: []const u8 = "(none)"
+             _ = headerOf(head, "Cookie", folded[0..4096], &cookie)
+-- 
+2.43.0
+
+
+From 8035b2fc5da73b03ddd8cb9907f3bdaefb74e6e2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:36:03 +0000
+Subject: [PATCH 52/53] webkit port: the browser does not end itself above 3 GB
+
+Since the process's memory is looked at every 30 seconds (298c1e5f7),
+WebKit2's limit for the process of one tab in the background stood for the
+whole browser: with all its tabs above 3 GB together, or with one page that
+held as much, it aborted, however much memory the machine had left. The
+page grown holds 3.25 GB; webcore-dump --memory-poll looks more often.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  3 ++-
+ projects/webkit/port/embed/MlxProfile.cpp     |  8 ++++++--
+ .../webkit/tests/network/expected/grown.txt   |  3 +++
+ projects/webkit/tests/network/pages.txt       |  1 +
+ projects/webkit/tests/network/site/grown.html | 19 +++++++++++++++++++
+ projects/webkit/tests/webcore-dump.cpp        | 17 +++++++++++++++--
+ tools/check_webkit_mlx_network.sh             |  5 +++++
+ 7 files changed, 51 insertions(+), 5 deletions(-)
+ create mode 100644 projects/webkit/tests/network/expected/grown.txt
+ create mode 100644 projects/webkit/tests/network/site/grown.html
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 25234409a..6ecd10b8a 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1330,7 +1330,8 @@ machine's memory but 3 GB where there is as much
+ (`MemoryPressureHandler`, every 30 s), or less than a tenth of the
+ machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+ every 5 s), WebCore gives back what it can make again, decoded pictures
+-first.
++first. The process never ends itself for its size, as WebKit2's processes
++of one tab do above 3 GB: it is the whole browser.
+ 
+ ### Fonts and text
+ 
+diff --git a/projects/webkit/port/embed/MlxProfile.cpp b/projects/webkit/port/embed/MlxProfile.cpp
+index 8516f0556..1f602be3d 100644
+--- a/projects/webkit/port/embed/MlxProfile.cpp
++++ b/projects/webkit/port/embed/MlxProfile.cpp
+@@ -76,8 +76,12 @@ static void boundMemory()
+         releaseMemory(critical, synchronous);
+     });
+     // (All the tabs are this one process's: half of a large machine's
+-    // memory is what WebKit2's rules for one tab's process are held to.)
+-    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, std::nullopt, 30_s));
++    // memory is what WebKit2's rules for one tab's process are held to.
++    // Those also end the process of a tab that stays above 3 GB. This one
++    // is the whole browser, so it never ends itself: the limit for that,
++    // which stands where none is given, is beyond any machine's memory.)
++    static constexpr double beyondAnyMemory = 1 << 20;
++    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, beyondAnyMemory, 30_s));
+     pressure.setShouldUsePeriodicMemoryMonitor(true);
+     pressure.install();
+ 
+diff --git a/projects/webkit/tests/network/expected/grown.txt b/projects/webkit/tests/network/expected/grown.txt
+new file mode 100644
+index 000000000..864efa38d
+--- /dev/null
++++ b/projects/webkit/tests/network/expected/grown.txt
+@@ -0,0 +1,3 @@
++url http://127.0.0.1:PORT/grown.html
++title grown done
++13 parts held, the last full of 13
+diff --git a/projects/webkit/tests/network/pages.txt b/projects/webkit/tests/network/pages.txt
+index 0760763be..112a9247b 100644
+--- a/projects/webkit/tests/network/pages.txt
++++ b/projects/webkit/tests/network/pages.txt
+@@ -32,6 +32,7 @@ secure-websocket https:/websocket.html websocket done
+ crypto /crypto.html crypto done
+ crypto-rsa /crypto-rsa.html crypto rsa done
+ pictures /pictures.html pictures done
++grown /grown.html grown done
+ download /download.html download done
+ download-type /download-type.html download type done
+ download-post /download-post.html
+diff --git a/projects/webkit/tests/network/site/grown.html b/projects/webkit/tests/network/site/grown.html
+new file mode 100644
+index 000000000..2424184bb
+--- /dev/null
++++ b/projects/webkit/tests/network/site/grown.html
+@@ -0,0 +1,19 @@
++<!DOCTYPE html>
++<!-- A page that holds 3.25 GB while the process's memory is looked at each
++     second (webcore-dump's memory-poll): the browser, whose tabs are all in
++     this one process, goes on. WebKit2 ends a tab's process above 3 GB. -->
++<title>grown</title>
++<pre id="out">none</pre>
++<script>
++const held = [];
++for (let k = 0; k < 13; ++k)
++    held.push(new Uint8Array(256 * 1024 * 1024).fill(k + 1));
++let seconds = 0;
++const timer = setInterval(() => {
++    if (++seconds < 4)
++        return;
++    clearInterval(timer);
++    document.getElementById("out").textContent = `${held.length} parts held, the last full of ${held[12][256 * 1024 * 1024 - 1]}`;
++    document.title = "grown done";
++}, 1000);
++</script>
+diff --git a/projects/webkit/tests/webcore-dump.cpp b/projects/webkit/tests/webcore-dump.cpp
+index 11bb51c48..c041843c8 100644
+--- a/projects/webkit/tests/webcore-dump.cpp
++++ b/projects/webkit/tests/webcore-dump.cpp
+@@ -3,7 +3,7 @@
+ // (DumpRenderTree's externalRepresentation, RenderTreeAsText.cpp), and
+ // painted (M4).
+ //
+-//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
++//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
+ //                  [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]...
+ //                  [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL
+ //
+@@ -61,6 +61,10 @@
+ // several files), as Voyager's chooser would; the page's scripts then do
+ // what they do with the files (a form sent, FileReader, FormData).
+ //
++// --memory-poll SECONDS looks that often, not every 30 seconds, how much
++// memory the process has taken (WTF's MemoryPressureHandler, which the
++// port's MlxProfile sets up).
++//
+ // --test runs the page as WebKitTestRunner runs a layout test of its own
+ // (the testRunner object below: dumpAsText, waitUntilDone, notifyDone),
+ // and prints what it prints: the console's messages, then the text of the
+@@ -153,6 +157,7 @@
+ #include <unistd.h>
+ #include <wtf/FileSystem.h>
+ #include <wtf/MainThread.h>
++#include <wtf/MemoryPressureHandler.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/text/CString.h>
+ #include <wtf/text/MakeString.h>
+@@ -186,7 +191,7 @@ static void dumpInlineBoxes(const RenderElement& root)
+ 
+ static int usage()
+ {
+-    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
++    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
+     return 2;
+ }
+ 
+@@ -774,6 +779,7 @@ int main(int argc, char** argv)
+     int tolerance = 2;
+     long allowed = 0;
+     double timeout = 60;
++    double memoryPoll = 0;
+     Vector<const char*> fonts;
+     const char* target = nullptr;
+     const char* scheme = nullptr;
+@@ -822,6 +828,8 @@ int main(int argc, char** argv)
+             profile = argv[++i];
+         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc)
+             timeout = atof(argv[++i]);
++        else if (!strcmp(argv[i], "--memory-poll") && i + 1 < argc)
++            memoryPoll = atof(argv[++i]);
+         else if (!strcmp(argv[i], "--downloads") && i + 1 < argc)
+             downloads = argv[++i];
+         else if (!strcmp(argv[i], "--download-pause-at") && i + 1 < argc)
+@@ -881,6 +889,11 @@ int main(int argc, char** argv)
+         }
+     }
+     MlxProfile::open(profileDirectory, profileDirectory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(profileDirectory, "cache"_s));
++    if (memoryPoll > 0) {
++        auto& pressure = MemoryPressureHandler::singleton();
++        pressure.setMemoryFootprintPollIntervalForTesting(Seconds(memoryPoll));
++        pressure.setShouldUsePeriodicMemoryMonitor(true);
++    }
+ 
+     // --scheme: the test scheme, every URL asked of it noted.
+     static Vector<String> schemeRequests;
+diff --git a/tools/check_webkit_mlx_network.sh b/tools/check_webkit_mlx_network.sh
+index 1b4c1f5f9..bf29cf1c0 100755
+--- a/tools/check_webkit_mlx_network.sh
++++ b/tools/check_webkit_mlx_network.sh
+@@ -55,6 +55,10 @@
+ # later persist-read.html, in a second run, sends only the first
+ # (cookies-set.txt, cookies-kept.txt).
+ #
++# Much memory (site/grown.html, PORT.md "Images"): a page that holds 3.25 GB
++# while the process's memory is looked at each second does not end the
++# browser. (It needs a machine with that much to spare.)
++#
+ # Many requests (crowd.html, PORT.md "Network"): tools/http-test-server's
+ # crowd.mlx serves it over HTTP/1.1 (page crowd) and over HTTP/2 (page
+ # crowd-http2) with the servers of std.http.engine's tests: three hundred
+@@ -156,6 +160,7 @@ while read -r name path wait; do
+         download-large) extra+=(--download-pause-at 1048576) ;;
+         download-cancel) extra+=(--download-cancel-at 1048576) ;;
+         upload) extra=(--upload "$network/uploads/upload-a.txt") ;;
++        grown) extra=(--memory-poll 1) ;;
+         upload-*) extra=(--upload "$network/uploads/upload-a.txt" --upload "$network/uploads/upload-b.txt") ;;
+     esac
+     dump "$url" "${scheme[@]}" "${extra[@]}" ${wait:+--wait-title "$wait"} | sed -e "s/127\.0\.0\.1:\($port\|$tls_port\)/127.0.0.1:PORT/g" -e 's/WebKitFormBoundary[A-Za-z0-9]*/WebKitFormBoundary/g' -e 's/[[:space:]]*$//' > "$work/$name.txt"
+-- 
+2.43.0
+
+
+From 76917286a33b80f3ed76afb4e208f746efc718a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:36:04 +0000
+Subject: [PATCH 53/53] webkit port: an animation larger than 8K is no picture
+
+An animated WebP is decoded onto canvases as large as its header says, and
+some five of them are there while it plays: an animation of 300 x 200 whose
+header claimed 6000 x 6000 pixels took 770 MB, and a header may claim 2 GB
+for each canvas. One is at most 2^25 pixels now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                           |   4 +++-
+ .../platform/image-decoders/MlxImageDecoder.cpp   |  10 ++++++++++
+ .../webkit/tests/network/expected/pictures.txt    |   1 +
+ projects/webkit/tests/network/make_pictures.py    |  11 +++++++++++
+ projects/webkit/tests/network/site/pictures.html  |   4 ++--
+ .../webkit/tests/network/site/pictures/vast.webp  | Bin 0 -> 188 bytes
+ 6 files changed, 27 insertions(+), 3 deletions(-)
+ create mode 100644 projects/webkit/tests/network/site/pictures/vast.webp
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 6ecd10b8a..ffade7909 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1331,7 +1331,9 @@ machine's memory but 3 GB where there is as much
+ machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+ every 5 s), WebCore gives back what it can make again, decoded pictures
+ first. The process never ends itself for its size, as WebKit2's processes
+-of one tab do above 3 GB: it is the whole browser.
++of one tab do above 3 GB: it is the whole browser. An animation's canvas
++is at most 8K video's (2^25 pixels): some five of them are there while it
++plays, and a header may claim 2 GB for each.
+ 
+ ### Fonts and text
+ 
+diff --git a/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp b/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
+index a33d19e52..796904dd3 100644
+--- a/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
++++ b/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
+@@ -7,6 +7,12 @@
+ 
+ namespace WebCore {
+ 
++// The largest animation: a canvas as large as a picture of 8K video. Some
++// five of its canvases are there while it plays (the decoder's two, the
++// frames that are shown and to come), and a file of a few hundred bytes may
++// claim one of 2 GB.
++static constexpr uint64_t mostAnimatedPixels = 1 << 25;
++
+ MlxImageDecoder::MlxImageDecoder(uint32_t format, ASCIILiteral extension, AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
+     : ScalableImageDecoder(alphaOption, gammaAndColorProfileOption)
+     , m_format(format)
+@@ -31,6 +37,10 @@ void MlxImageDecoder::tryDecodeSize(bool allDataReceived)
+         setFailed();
+         return;
+     }
++    if (facts.animated && static_cast<uint64_t>(facts.width) * facts.height > mostAnimatedPixels) {
++        setFailed();
++        return;
++    }
+     m_orientation = ImageOrientation(static_cast<int>(facts.orientation));
+     m_isAnimated = facts.animated;
+     setSize(IntSize(static_cast<int>(facts.width), static_cast<int>(facts.height)));
+diff --git a/projects/webkit/tests/network/expected/pictures.txt b/projects/webkit/tests/network/expected/pictures.txt
+index debdb0468..65054892b 100644
+--- a/projects/webkit/tests/network/expected/pictures.txt
++++ b/projects/webkit/tests/network/expected/pictures.txt
+@@ -49,6 +49,7 @@ cut.jpg: loaded 900x600
+   smaller 254,0,0,255 127,255,129,255 128,128,128,255 128,128,128,255
+   bitmap 900x600 254,0,0,255 127,255,129,255 128,128,128,255 128,128,128,255
+ no.png: no picture
++vast.webp: no picture
+ missing.png: no picture
+ moving.webp: loaded 64x64, showed 255,0,0,255 then 0,255,0,255 then 0,0,255,255
+ large.jpg, slowly: 900x600, complete false before it was there, then loaded 254,0,0,255 127,255,129,255 191,191,255,255 240,200,14,255
+diff --git a/projects/webkit/tests/network/make_pictures.py b/projects/webkit/tests/network/make_pictures.py
+index 8459ad800..4bc905b41 100644
+--- a/projects/webkit/tests/network/make_pictures.py
++++ b/projects/webkit/tests/network/make_pictures.py
+@@ -30,6 +30,16 @@ def quarters(width, height, see_through=True):
+     return ground.convert("RGB")
+ 
+ 
++def vast(animation, out):
++    """The animation, whose header (VP8X) now claims 6000 x 6000 pixels."""
++    with open(animation, "rb") as file:
++        whole = bytearray(file.read())
++    assert whole[12:16] == b"VP8X"
++    whole[24:30] = 2 * (6000 - 1).to_bytes(3, "little")
++    with open(out, "wb") as file:
++        file.write(whole)
++
++
+ def main():
+     os.makedirs(SITE, exist_ok=True)
+ 
+@@ -50,6 +60,7 @@ def main():
+     quarters(48, 48).save(path("icon.ico"), sizes=[(16, 16), (48, 48)])
+     frames = [Image.new("RGB", (64, 64), colour) for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
+     frames[0].save(path("moving.webp"), save_all=True, append_images=frames[1:], duration=60, loop=0, lossless=True)
++    vast(path("moving.webp"), path("vast.webp"))
+     quarters(900, 600).save(path("large.webp"), lossless=True, exact=True)
+     quarters(900, 600, False).save(path("large.jpg"), quality=60)
+     with open(path("large.jpg"), "rb") as file:
+diff --git a/projects/webkit/tests/network/site/pictures.html b/projects/webkit/tests/network/site/pictures.html
+index 0d719fb94..f9863b67b 100644
+--- a/projects/webkit/tests/network/site/pictures.html
++++ b/projects/webkit/tests/network/site/pictures.html
+@@ -3,7 +3,7 @@
+      each format's size and pixels as a canvas reads them, drawn as they
+      are, decoded beforehand (decode(): on a decoding thread), smaller, and
+      as an ImageBitmap that is not premultiplied; files that are no
+-     pictures or are cut off; an animation; and a file that comes slowly, whose size is
++     pictures, claim to be vast or are cut off; an animation; and a file that comes slowly, whose size is
+      known, and whose upper rows are there, before the rest of it is. -->
+ <title>pictures</title>
+ <pre id="out"></pre>
+@@ -75,7 +75,7 @@ async function showMoving(name) {
+ }
+ 
+ (async () => {
+-    for (const name of ["a.png", "palette.png", "lossless.webp", "alpha.webp", "lossy.webp", "baseline.jpg", "progressive.jpg", "turned.jpg", "icon.ico", "large.webp", "large.jpg", "cut.jpg", "no.png", "missing.png"])
++    for (const name of ["a.png", "palette.png", "lossless.webp", "alpha.webp", "lossy.webp", "baseline.jpg", "progressive.jpg", "turned.jpg", "icon.ico", "large.webp", "large.jpg", "cut.jpg", "no.png", "vast.webp", "missing.png"])
+         await show(name);
+     await showMoving("moving.webp");
+     for (const name of ["large.jpg", "a.png", "lossy.webp"])
+diff --git a/projects/webkit/tests/network/site/pictures/vast.webp b/projects/webkit/tests/network/site/pictures/vast.webp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1710914858666b5f35676be9c3f9013964d245f
+GIT binary patch
+literal 188
+zcmWIYbaUInz`zjh>J$(bU=hIuWHSMAzBmXu`g!`Y0eKMM=;!OE0pl>(Gk}l{P&rVa
+q4?j>`-~IqU1G~WA{(tOBi~chLbz@b}fU5q&{|=JW3tapURSy7YAR;yZ
+
+literal 0
+HcmV?d00001
+
 -- 
 2.43.0
 

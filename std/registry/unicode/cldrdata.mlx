@@ -33,13 +33,17 @@
 //     strings: where each starts, then their bytes (UTF-8, each ending
 //         in NUL).
 // `./mlx build unicode` runs it (mlx-out/share/mlx-unicode/cldr.dat).
+//
+// The packages are half a gigabyte of JSON, ten million values of 400,000
+// different strings: each file is read as it comes out of its package, a
+// value is kept as three numbers (its locale, key and string), and a
+// string is kept once.
 const std = @import("std")
 const crash = @import("std.crash")
-const flate = @import("std.flate")
+const gzip = @import("std.flate.gzip")
 const tar = @import("std.tar")
 const json = @import("std.json")
 
-const SYS_mmap: usize = 9
 const SYS_exit_group: usize = 231
 
 const NONE: u32 = 4294967295
@@ -72,23 +76,13 @@ fn fallbackCalendar(name: []const u8) -> []const u8 {
 }
 
 // ---------------------------------------------------------------------------
-// Memory: an arena, reserved and never freed.
-
-const ARENA_SIZE: usize = 68719476736
-var arenaNext: usize = 0
-var arenaEnd: usize = 0
+// Memory: tables with room for the most they can hold, of which only what
+// is used takes memory; all of them are kept to the end.
 
 fn alloc(size: usize) -> usize {
-    if arenaNext == 0 {
-        const reserved = std.linux.syscall6(SYS_mmap, 0, ARENA_SIZE, 3, 16418, @bitCast(usize, @intCast(isize, -1)), 0)
-        if reserved < 0 { fail("no memory") }
-        arenaNext = @bitCast(usize, reserved)
-        arenaEnd = arenaNext + ARENA_SIZE
-    }
-    const at = (arenaNext + 15) / 16 * 16
-    if at + size > arenaEnd { fail("out of memory") }
-    arenaNext = at + size
-    return at
+    const memory = std.page_allocator.init().alloc(size + 8, 16)
+    if memory == null { fail("out of memory") }
+    return @intFromPtr(memory.?)
 }
 
 fn bytes(address: usize, length: usize) -> []const u8 {
@@ -111,10 +105,10 @@ fn fail(message: []const u8) -> void {
     say("cldr-data: ")
     say(message)
     say("\n")
-    const ignored = std.linux.syscall1(SYS_exit_group, 1)
+    const ignored = unsafe { std.linux.syscall1(SYS_exit_group, 1) }
 }
 
-fn same(a: []const u8, b: []const u8) -> bool { return std.text.same(a, b) }
+fn same(a: []const u8, b: []const u8) -> bool { return a.length == b.length && std.mem.eql(a.pointer, b.pointer, a.length) }
 
 fn join(first: []const u8, second: []const u8) -> []const u8 {
     const at = alloc(first.length + second.length + 1)
@@ -146,44 +140,70 @@ fn before(a: []const u8, b: []const u8) -> bool {
     return a.length < b.length
 }
 
-fn readWhole(path: []const u8) -> []const u8 {
-    const capacity: usize = 268435456
-    const data = alloc(capacity)
-    const length = std.fs.readFileResult(join(path, "").pointer, unsafe { @ptrFromInt([*]u8, data) }, capacity)
-    if length < 0 { fail(join("cannot read ", path)) }
-    return bytes(data, @bitCast(usize, length))
+// ---------------------------------------------------------------------------
+// Strings, each kept once: their bytes one after the other, a NUL after
+// each, and an open-addressing table of their ids (each with 32 bits of its
+// hash, so that another string's bytes are hardly ever looked at).
+
+const MAX_STRINGS: usize = 1048576
+const MAX_TEXT: usize = 1073741824
+const SLOTS: usize = 2097152
+const EMPTY: u64 = 18446744073709551615
+var stringText: usize = 0
+// Where each starts, and after the last one where the next will.
+var stringStart: [*]u32 = undefined
+var stringCount: usize = 0
+var slots: [*]u64 = undefined
+
+fn stringAt(id: usize) -> []const u8 {
+    const start = @intCast(usize, stringStart[id])
+    return bytes(stringText + start, @intCast(usize, stringStart[id + 1]) - start - 1)
 }
 
-// ---------------------------------------------------------------------------
-// Strings, each kept once: an open-addressing table of their ids.
-
-const MAX_STRINGS: usize = 2097152
-const SLOTS: usize = 4194304
-var stringAt: [*][]const u8 = undefined
-var stringCount: usize = 0
-var slots: [*]u32 = undefined
-
 fn hashOf(text: []const u8) -> u64 {
-    var h: u64 = 14695981039346656037
-    for byte in text {
-        h ^= @intCast(u64, byte)
-        h *%= 1099511628211
+    const address = @intFromPtr(text.pointer)
+    var h: u64 = 14695981039346656037 ^ @intCast(u64, text.length)
+    var index: usize = 0
+    while index + 8 <= text.length {
+        unsafe { h = (h ^ @ptrFromInt(*const u64, address + index).*) *% 11400714819323198485 }
+        h ^= h >> 32
+        index += 8
     }
-    return h
+    while index < text.length {
+        h = (h ^ @intCast(u64, text[index])) *% 1099511628211
+        index += 1
+    }
+    h ^= h >> 29
+    h *%= 13787848793156543929
+    return h ^ (h >> 32)
+}
+
+// The slot of `text` in the table, or the free one it goes to.
+fn slotOf(text: []const u8, hash: u64) -> usize {
+    const tag = hash >> 32
+    var slot = @intCast(usize, hash) & (SLOTS - 1)
+    while slots[slot] != EMPTY {
+        if slots[slot] >> 32 == tag && same(stringAt(@intCast(usize, slots[slot] & 4294967295)), text) { return slot }
+        slot = (slot + 1) & (SLOTS - 1)
+    }
+    return slot
 }
 
 fn intern(text: []const u8) -> u32 {
-    var slot = @intCast(usize, hashOf(text) % @intCast(u64, SLOTS))
-    while slots[slot] != NONE {
-        if same(stringAt[slots[slot]], text) { return slots[slot] }
-        slot = (slot + 1) % SLOTS
+    const hash = hashOf(text)
+    const slot = slotOf(text, hash)
+    if slots[slot] == EMPTY {
+        const start = @intCast(usize, stringStart[stringCount])
+        // (A hash of all ones with the last id would be EMPTY: there is
+        // no such id.)
+        if stringCount == MAX_STRINGS { fail("too many strings") }
+        if start + text.length + 1 > MAX_TEXT { fail("too much text") }
+        std.mem.copy(writable(stringText + start), text.pointer, text.length)
+        stringStart[stringCount + 1] = @intCast(u32, start + text.length + 1)
+        slots[slot] = ((hash >> 32) << 32) | @intCast(u64, stringCount)
+        stringCount += 1
     }
-    if stringCount == MAX_STRINGS { fail("too many strings") }
-    // Kept in the arena (the text it came from is not).
-    stringAt[stringCount] = join(text, "")
-    slots[slot] = @intCast(u32, stringCount)
-    stringCount += 1
-    return slots[slot]
+    return @intCast(u32, slots[slot] & 4294967295)
 }
 
 // Keys: the strings used as keys, numbered apart.
@@ -194,13 +214,22 @@ var keyCount: usize = 0
 
 fn keyOf(text: []const u8) -> u32 {
     const id = intern(text)
-    if keyOfString[id] == NONE {
+    if keyOfString[id] == 0 {
         if keyCount == MAX_KEYS { fail("too many keys") }
-        keyOfString[id] = @intCast(u32, keyCount)
         keyString[keyCount] = id
         keyCount += 1
+        // (One more than the number: 0 is a string that is no key.)
+        keyOfString[id] = @intCast(u32, keyCount)
     }
-    return keyOfString[id]
+    return keyOfString[id] - 1
+}
+
+// The key a string is, NONE when it is not one.
+fn existingKey(text: []const u8) -> u32 {
+    const slot = slotOf(text, hashOf(text))
+    if slots[slot] == EMPTY { return NONE }
+    const key = keyOfString[@intCast(usize, slots[slot] & 4294967295)]
+    return if key == 0 { NONE } else { key - 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -211,20 +240,18 @@ var localeName: [*][]const u8 = undefined
 var localeCount: usize = 0
 
 fn localeOf(name: []const u8) -> u32 {
-    var index: usize = 0
-    while index < localeCount {
-        if same(localeName[index], name) { return @intCast(u32, index) }
-        index += 1
-    }
+    const known = findLocale(name)
+    if known != NONE { return known }
     if localeCount == MAX_LOCALES { fail("too many locales") }
-    localeName[localeCount] = join(name, "")
     // Its name is a string of the file.
-    _ = intern(name)
+    localeName[localeCount] = stringAt(@intCast(usize, intern(name)))
     localeCount += 1
     return @intCast(u32, localeCount - 1)
 }
 
 const MAX_VALUES: usize = 33554432
+const KEY_BITS: u64 = 1048575
+const VALUE_BITS: u64 = 4294967295
 var values: [*]u64 = undefined
 var valueCount: usize = 0
 
@@ -234,69 +261,84 @@ fn addValue(locale: u32, key: []const u8, value: []const u8) -> void {
     valueCount += 1
 }
 
+fn keyAt(key: u32) -> []const u8 { return stringAt(@intCast(usize, keyString[@intCast(usize, key)])) }
+fn keyIn(value: u64) -> usize { return @intCast(usize, (value >> 32) & KEY_BITS) }
+
+// The path of the value being read: keys with slashes between them.
+const PATH_ROOM: usize = 65536
+const STRING_ROOM: usize = 1048576
+var path: usize = 0
+var keyText: usize = 0
+var valueText: usize = 0
+
+// The path's first `length` bytes and `key` after them: how long it is
+// then.
+fn extended(length: usize, key: []const u8) -> usize {
+    if length + key.length + 1 > PATH_ROOM { fail("a path too long") }
+    var at = length
+    if at > 0 {
+        writable(path)[at] = 47
+        at += 1
+    }
+    std.mem.copy(writable(path + at), key.pointer, key.length)
+    return at + key.length
+}
+
 // The values of a JSON file, each with its path of keys below SKIP levels
 // (main/LOCALE, or supplemental): arrays' elements by their index.
-fn flatten(locale: u32, text: []const u8, skip: usize) -> void {
+fn flatten(locale: u32, text: []const u8, skip: usize, package: []const u8) -> void {
     var tokenizer: json.Tokenizer = undefined
     json.initAt(&tokenizer, text.pointer, text.length)
     var token: json.Token = undefined
-    var keys: [64][]const u8 = undefined
+    // How long the path of each open object or array is.
+    var lengths: [65]usize = undefined
     var isArray: [64]bool = undefined
     var index: [64]usize = undefined
+    var digits: [24]u8 = undefined
     var depth: usize = 0
-    var pending: []const u8 = ""
-    var hasPending = false
-    var decoded: [*]u8 = writable(alloc(1048576))
+    var key: []const u8 = ""
+    var hasKey = false
+    // In what says who and what made the data, which is not data.
+    var aside = false
+    lengths[0] = 0
     while json.next(&tokenizer, &token) {
         const kind = token.kind
         if kind == json.TokenKind.key {
-            const raw = token.value
-            const length = json.decodeString(raw, decoded, 1048576)
+            const length = json.decodeString(token.value, writable(keyText), STRING_ROOM)
             if length < 0 { fail("a bad key") }
-            pending = join(decoded[0..@intCast(usize, length)], "")
-            hasPending = true
-            continue
-        }
-        // An element of an array is keyed by its index.
-        if !hasPending && depth > 0 && isArray[depth - 1] {
-            var digits: [24]u8 = undefined
-            const view: [*]u8 = unsafe { @ptrCast([*]u8, &digits) }
-            const length = std.text.appendUnsigned(view, 0, 24, index[depth - 1])
-            pending = join(view[0..length], "")
-            hasPending = true
-            if kind != json.TokenKind.objectEnd && kind != json.TokenKind.arrayEnd { index[depth - 1] += 1 }
-        }
-        if kind == json.TokenKind.objectStart || kind == json.TokenKind.arrayStart {
-            if depth == 64 { fail("too deep") }
-            keys[depth] = if hasPending { pending } else { "" }
-            isArray[depth] = kind == json.TokenKind.arrayStart
-            index[depth] = 0
-            depth += 1
-            hasPending = false
+            key = bytes(keyText, @intCast(usize, length))
+            hasKey = true
             continue
         }
         if kind == json.TokenKind.objectEnd || kind == json.TokenKind.arrayEnd {
             depth -= 1
-            hasPending = false
+            hasKey = false
             continue
         }
-        // A value: its path is the open keys below SKIP and the pending one.
-        var path: []const u8 = ""
-        var level: usize = 1 + skip
-        while level < depth {
-            path = if path.length == 0 { keys[level] } else { join(join(path, "/"), keys[level]) }
-            level += 1
+        // An element of an array is keyed by its index.
+        if !hasKey && depth > 0 && isArray[depth - 1] {
+            const view: [*]u8 = unsafe { @ptrCast([*]u8, &digits) }
+            key = view[0..std.text.appendUnsigned(view, 0, 24, index[depth - 1])]
+            hasKey = true
+            index[depth - 1] += 1
         }
-        if hasPending { path = if path.length == 0 { pending } else { join(join(path, "/"), pending) } }
-        hasPending = false
-        // Who and what made the data is not data.
-        if depth <= 1 + skip { continue }
-        if std.text.same(keys[1 + skip], "identity") || (skip == 1 && std.text.same(keys[1 + skip], "version")) { continue }
+        if !hasKey { key = "" }
+        hasKey = false
+        if kind == json.TokenKind.objectStart || kind == json.TokenKind.arrayStart {
+            if depth == 64 { fail("too deep") }
+            isArray[depth] = kind == json.TokenKind.arrayStart
+            index[depth] = 0
+            if depth == 1 + skip { aside = same(key, "identity") || (skip == 1 && same(key, "version")) }
+            lengths[depth + 1] = if depth <= skip { 0 } else { extended(lengths[depth], key) }
+            depth += 1
+            continue
+        }
+        if depth <= 1 + skip || aside { continue }
         var value: []const u8 = ""
         if kind == json.TokenKind.string {
-            const length = json.decodeString(token.value, decoded, 1048576)
+            const length = json.decodeString(token.value, writable(valueText), STRING_ROOM)
             if length < 0 { fail("a bad string") }
-            value = decoded[0..@intCast(usize, length)]
+            value = bytes(valueText, @intCast(usize, length))
         } else if kind == json.TokenKind.trueValue {
             value = "true"
         } else if kind == json.TokenKind.falseValue {
@@ -306,10 +348,10 @@ fn flatten(locale: u32, text: []const u8, skip: usize) -> void {
         } else {
             continue
         }
-        if !wantedValue(path) { continue }
-        addValue(locale, path, value)
+        const whole = bytes(path, extended(lengths[depth], key))
+        if wantedValue(whole) { addValue(locale, whole, value) }
     }
-    if json.failed(&tokenizer) { fail(json.errorMessage(json.errorCode(&tokenizer))) }
+    if json.failed(&tokenizer) { fail(join(join(json.errorMessage(json.errorCode(&tokenizer)), " in a file of "), package)) }
 }
 
 // Of the units (main/LOCALE/units), what formatting takes: the unit
@@ -343,18 +385,33 @@ fn wanted(list: []const []const u8, name: []const u8) -> bool {
     return false
 }
 
+// The file being read, with what fills up its last block.
+var contents: usize = 0
+var contentsRoom: usize = 0
+
+// The next `length` bytes of the package into `contents`; false when it is
+// at its end.
+fn take(reader: *gzip.Reader, length: usize, package: []const u8) -> bool {
+    if length > contentsRoom {
+        if contentsRoom > 0 { std.page_allocator.init().free(writable(contents), contentsRoom + 8, 16) }
+        contentsRoom = length * 2
+        contents = alloc(contentsRoom)
+    }
+    const got = gzip.read(reader, writable(contents), length)
+    if got > 0 && reader.*.direct { fail(join("not a gzip file: ", package)) }
+    if got < 0 || (got > 0 && @bitCast(usize, got) < length) { fail(join("damaged: ", package)) }
+    return got > 0 || length == 0
+}
+
 // The files of a package's tarball that are taken.
-fn readPackage(path: []const u8) -> void {
-    const archive = readWhole(path)
-    const size = flate.gzipSize(archive.pointer, archive.length)
-    if size == 0 { fail(join("not a gzip file: ", path)) }
-    const output = writable(alloc(size + 16))
-    if flate.gunzip(archive.pointer, archive.length, output, size) != size { fail(join("damaged: ", path)) }
-    var r = tar.reader(output, size)
-    var entry: tar.Entry = undefined
-    while tar.next(&r, &entry) {
-        const name = tar.name(&entry)
-        if !endsWith(name, ".json") { continue }
+fn readPackage(package: []const u8) -> void {
+    var reader: gzip.Reader = undefined
+    if !gzip.openRead(&reader, std.heap.allocator(), package.pointer) { fail(join("cannot read ", package)) }
+    var header: tar.Header = undefined
+    while take(&reader, tar.BLOCK, package) && tar.parseHeader(writable(contents), &header) {
+        if !take(&reader, tar.dataBlocks(header.size), package) { fail(join("damaged: ", package)) }
+        const name = tar.headerName(&header)
+        if header.kind != tar.FILE || !endsWith(name, ".json") { continue }
         // package/main/LOCALE/FILE.json, package/supplemental/FILE.json
         var parts: [5][]const u8 = undefined
         var count: usize = 0
@@ -368,42 +425,22 @@ fn readPackage(path: []const u8) -> void {
             }
             at += 1
         }
-        const text = entry.data[0..entry.size]
+        const text = bytes(contents, header.size)
         if count == 4 && same(parts[1], "main") {
             const file = parts[3][0..parts[3].length - 5]
-            if wanted(MAIN_FILES[0..33], file) { flatten(localeOf(parts[2]), text, 2) }
+            if wanted(MAIN_FILES[0..33], file) { flatten(localeOf(parts[2]), text, 2, package) }
         } else if count == 3 && same(parts[1], "supplemental") {
             const file = parts[2][0..parts[2].length - 5]
-            if wanted(SUPPLEMENTAL_FILES[0..16], file) { flatten(localeOf(SUPPLEMENTAL), text, 1) }
+            if wanted(SUPPLEMENTAL_FILES[0..16], file) { flatten(localeOf(SUPPLEMENTAL), text, 1, package) }
         }
     }
+    // (To its end, where the checksum is.)
+    while take(&reader, tar.BLOCK, package) {}
+    gzip.readerClose(&reader)
 }
 
 // ---------------------------------------------------------------------------
 // The calendars' values a type has of the one it takes from.
-
-// The key id of a string that is a key, NONE otherwise.
-fn existingKey(text: []const u8) -> u32 {
-    var slot = @intCast(usize, hashOf(text) % @intCast(u64, SLOTS))
-    while slots[slot] != NONE {
-        if same(stringAt[slots[slot]], text) { return keyOfString[slots[slot]] }
-        slot = (slot + 1) % SLOTS
-    }
-    return NONE
-}
-
-// The value of LOCALE's KEY in the sorted values, NONE when it has none.
-fn valueAt(locale: u64, key: u32) -> u32 {
-    const wanted = (locale << 52) | (@intCast(u64, key) << 32)
-    var low: usize = 0
-    var high = valueCount
-    while low < high {
-        const middle = low + (high - low) / 2
-        if values[middle] < wanted { low = middle + 1 } else { high = middle }
-    }
-    if low < valueCount && (values[low] >> 32) == (wanted >> 32) { return @intCast(u32, values[low] & 4294967295) }
-    return NONE
-}
 
 // The tables of a calendar type whose keys say what it has: its eras,
 // the skeletons of its patterns and intervals (a type has "yyyyMMMd"
@@ -412,82 +449,101 @@ fn keptWhole(rest: []const u8) -> bool {
     return std.text.startsWith(rest, "/eras/") || std.text.startsWith(rest, "/dateTimeFormats/availableFormats/") || std.text.startsWith(rest, "/dateTimeFormats/intervalFormats/")
 }
 
-// Each value of dates/calendars/TYPE/REST that the same locale has for
-// dates/calendars/FALLBACK/REST goes (but those of keptWhole's tables).
-fn dropInheritedCalendarValues() -> void {
+// The key (by its rank) a calendar's key takes its value from when it has
+// none: dates/calendars/FALLBACK/REST for dates/calendars/TYPE/REST, NONE
+// when there is none, or when the value is kept whatever the other is.
+fn inheritedKey(key: []const u8, keyRank: [*]const u32) -> u32 {
     const prefix = "dates/calendars/"
-    const dropped: [*]bool = unsafe { @ptrFromInt([*]bool, alloc(valueCount + 16)) }
-    var index: usize = 0
-    while index < valueCount {
-        dropped[index] = false
-        const v = values[index]
-        const key = stringAt[keyString[@intCast(usize, (v >> 32) & 1048575)]]
-        if std.text.startsWith(key, prefix) {
-            var end = prefix.length
-            while end < key.length && key[end] != 47 { end += 1 }
-            const kind = key[prefix.length..end]
-            const rest = key[end..key.length]
-            const fallback = fallbackCalendar(kind)
-            if fallback.length > 0 && !keptWhole(rest) {
-                const other = existingKey(join(join(prefix, fallback), rest))
-                if other != NONE && valueAt(v >> 52, other) == @intCast(u32, v & 4294967295) { dropped[index] = true }
-            }
-        }
-        index += 1
-    }
+    if !std.text.startsWith(key, prefix) { return NONE }
+    var end = prefix.length
+    while end < key.length && key[end] != 47 { end += 1 }
+    const rest = key[end..key.length]
+    const fallback = fallbackCalendar(key[prefix.length..end])
+    if fallback.length == 0 || keptWhole(rest) { return NONE }
+    std.mem.copy(writable(path), prefix.pointer, prefix.length)
+    std.mem.copy(writable(path + prefix.length), fallback.pointer, fallback.length)
+    std.mem.copy(writable(path + prefix.length + fallback.length), rest.pointer, rest.length)
+    const other = existingKey(bytes(path, prefix.length + fallback.length + rest.length))
+    return if other == NONE { NONE } else { keyRank[@intCast(usize, other)] }
+}
+
+// Each value of the sorted ones that the same locale has for the key it
+// inherits from (inheritedKey, by rank) goes.
+fn dropInheritedCalendarValues(inherited: [*]const u32) -> void {
+    // The locale's value of each key (the first, should it have two), its
+    // locale plus one above it: another locale's is none.
+    const own: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(keyCount * 8)) }
     var kept: usize = 0
-    index = 0
-    while index < valueCount {
-        if !dropped[index] {
-            values[kept] = values[index]
-            kept += 1
+    var start: usize = 0
+    while start < valueCount {
+        const locale = values[start] >> 52
+        const mark = (locale + 1) << 32
+        var end = start
+        while end < valueCount && values[end] >> 52 == locale { end += 1 }
+        var index = end
+        while index > start {
+            index -= 1
+            own[keyIn(values[index])] = mark | (values[index] & VALUE_BITS)
         }
-        index += 1
+        while start < end {
+            const v = values[start]
+            const other = inherited[keyIn(v)]
+            if other == NONE || own[@intCast(usize, other)] != mark | (v & VALUE_BITS) {
+                values[kept] = v
+                kept += 1
+            }
+            start += 1
+        }
     }
     valueCount = kept
 }
 
 // ---------------------------------------------------------------------------
-// Sorting: a merge sort of u64 (the values), and one of key ids by their
+// Sorting: a radix sort of the values, and a merge sort of key ids by their
 // strings.
 
-fn sortValues(data: [*]u64, count: usize) -> void {
-    const scratch: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(count * 8 + 8)) }
-    var from = data
-    var to = scratch
-    var width: usize = 1
-    while width < count {
-        var start: usize = 0
-        while start < count {
-            const middle = if start + width < count { start + width } else { count }
-            const end = if start + 2 * width < count { start + 2 * width } else { count }
-            var i = start
-            var j = middle
-            var k = start
-            while k < end {
-                if i < middle && (j >= end || from[i] <= from[j]) {
-                    to[k] = from[i]
-                    i += 1
-                } else {
-                    to[k] = from[j]
-                    j += 1
-                }
-                k += 1
-            }
-            start += 2 * width
+// The values in order: by locale, key and value, as many bits of each as
+// there are (MAX_LOCALES, MAX_KEYS, MAX_STRINGS).
+fn sortValues() -> void {
+    const DIGITS = [5]u6{ 0, 11, 32, 41, 52 }
+    var from = values
+    var to: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(valueCount * 8)) }
+    const scratch = to
+    var starts: [2048]usize = undefined
+    for shift in DIGITS {
+        const mask: u64 = if shift == 32 || shift == 41 { 511 } else { 2047 }
+        var digit: usize = 0
+        while digit < 2048 {
+            starts[digit] = 0
+            digit += 1
+        }
+        var index: usize = 0
+        while index < valueCount {
+            starts[@intCast(usize, (from[index] >> shift) & mask)] += 1
+            index += 1
+        }
+        var at: usize = 0
+        digit = 0
+        while digit < 2048 {
+            const count = starts[digit]
+            starts[digit] = at
+            at += count
+            digit += 1
+        }
+        index = 0
+        while index < valueCount {
+            const slot = @intCast(usize, (from[index] >> shift) & mask)
+            to[starts[slot]] = from[index]
+            starts[slot] += 1
+            index += 1
         }
         const swap = from
         from = to
         to = swap
-        width *= 2
     }
-    if from != data {
-        var index: usize = 0
-        while index < count {
-            data[index] = from[index]
-            index += 1
-        }
-    }
+    // (An odd number of digits: the values are in what was the scratch.)
+    values = from
+    unsafe { std.page_allocator.init().free(@ptrCast([*]u8, to), (if to == scratch { valueCount } else { MAX_VALUES }) * 8 + 8, 16) }
 }
 
 fn sortKeys(order: [*]u32, count: usize) -> void {
@@ -504,7 +560,7 @@ fn sortKeys(order: [*]u32, count: usize) -> void {
             var j = middle
             var k = start
             while k < end {
-                if i < middle && (j >= end || !before(stringAt[keyString[from[j]]], stringAt[keyString[from[i]]])) {
+                if i < middle && (j >= end || !before(keyAt(from[j]), keyAt(from[i]))) {
                     to[k] = from[i]
                     i += 1
                 } else {
@@ -587,13 +643,17 @@ fn set32(at: usize, value: u32) -> void {
 }
 
 fn writeWhole(path: []const u8, data: [*]const u8, length: usize) -> void {
-    if !std.fs.writeFile(join(path, "").pointer, data, length, 420) { fail(join("cannot write ", path)) }
+    if !std.fs.replaceFile(join(path, "").pointer, data, length, 420) { fail(join("cannot write ", path)) }
 }
 
 fn generate(directory: []const u8, output: []const u8) -> void {
+    stringText = alloc(MAX_TEXT)
+    path = alloc(PATH_ROOM)
+    keyText = alloc(STRING_ROOM)
+    valueText = alloc(STRING_ROOM)
     unsafe {
-        stringAt = @ptrFromInt([*][]const u8, alloc(MAX_STRINGS * 16))
-        slots = @ptrFromInt([*]u32, alloc(SLOTS * 4))
+        stringStart = @ptrFromInt([*]u32, alloc(MAX_STRINGS * 4))
+        slots = @ptrFromInt([*]u64, alloc(SLOTS * 8))
         keyOfString = @ptrFromInt([*]u32, alloc(MAX_STRINGS * 4))
         keyString = @ptrFromInt([*]u32, alloc(MAX_KEYS * 4))
         localeName = @ptrFromInt([*][]const u8, alloc(MAX_LOCALES * 16))
@@ -603,18 +663,41 @@ fn generate(directory: []const u8, output: []const u8) -> void {
     }
     var index: usize = 0
     while index < SLOTS {
-        slots[index] = NONE
-        index += 1
-    }
-    index = 0
-    while index < MAX_STRINGS {
-        keyOfString[index] = NONE
+        slots[index] = EMPTY
         index += 1
     }
     // Locale names first, so the empty string is not the first string.
     for name in PACKAGES { readPackage(join(join(join(directory, "/"), name), "-48.0.0.tgz")) }
-    sortValues(values, valueCount)
-    dropInheritedCalendarValues()
+
+    // Keys in order of their strings.
+    const keyOrder: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(keyCount * 4)) }
+    index = 0
+    while index < keyCount {
+        keyOrder[index] = @intCast(u32, index)
+        index += 1
+    }
+    sortKeys(keyOrder, keyCount)
+    const keyRank: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(keyCount * 4)) }
+    index = 0
+    while index < keyCount {
+        keyRank[keyOrder[index]] = @intCast(u32, index)
+        index += 1
+    }
+    const inherited: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(keyCount * 4)) }
+    index = 0
+    while index < keyCount {
+        inherited[index] = inheritedKey(keyAt(keyOrder[index]), keyRank)
+        index += 1
+    }
+    // The values by locale and rank of key from here on.
+    index = 0
+    while index < valueCount {
+        const v = values[index]
+        values[index] = (v & ~(KEY_BITS << 32)) | (@intCast(u64, keyRank[keyIn(v)]) << 32)
+        index += 1
+    }
+    sortValues()
+    dropInheritedCalendarValues(inherited)
 
     // The parents CLDR names, from the supplemental data.
     const supplemental = findLocale(SUPPLEMENTAL)
@@ -623,19 +706,19 @@ fn generate(directory: []const u8, output: []const u8) -> void {
     while index < valueCount {
         const v = values[index]
         if @intCast(u32, v >> 52) == supplemental {
-            const key = stringAt[keyString[@intCast(usize, (v >> 32) & 1048575)]]
+            const key = keyAt(keyOrder[keyIn(v)])
             const prefix = "parentLocales/parentLocale/"
             if std.text.startsWith(key, prefix) && parentCount < 4096 {
                 parentKeys[parentCount] = key[prefix.length..key.length]
-                parentValues[parentCount] = stringAt[@intCast(usize, v & 4294967295)]
+                parentValues[parentCount] = stringAt(@intCast(usize, v & VALUE_BITS))
                 parentCount += 1
             }
         }
         index += 1
     }
 
-    // Locales in order of their names; keys in order of theirs.
-    const localeOrder: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4 + 4)) }
+    // Locales in order of their names.
+    const localeOrder: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4)) }
     index = 0
     while index < localeCount {
         var at = index
@@ -646,33 +729,20 @@ fn generate(directory: []const u8, output: []const u8) -> void {
         localeOrder[at] = @intCast(u32, index)
         index += 1
     }
-    const localeRank: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4 + 4)) }
+    const localeRank: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4)) }
     index = 0
     while index < localeCount {
         localeRank[localeOrder[index]] = @intCast(u32, index)
         index += 1
     }
-    const keyOrder: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(keyCount * 4 + 4)) }
-    index = 0
-    while index < keyCount {
-        keyOrder[index] = @intCast(u32, index)
-        index += 1
-    }
-    sortKeys(keyOrder, keyCount)
-    const keyRank: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(keyCount * 4 + 4)) }
-    index = 0
-    while index < keyCount {
-        keyRank[keyOrder[index]] = @intCast(u32, index)
-        index += 1
-    }
 
-    // Each locale's values as (key rank << 32 | value), sorted, from where
-    // they start in `values` (which is in order of locale ids).
-    const firstOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8 + 16)) }
-    const countOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8 + 16)) }
-    const ranked: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(valueCount * 8 + 8)) }
+    // Where each locale's values are (they lie in order of locale ids),
+    // each left as (key rank << 32 | value).
+    const firstOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8)) }
+    const countOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8)) }
     index = 0
     while index < localeCount {
+        firstOf[index] = 0
         countOf[index] = 0
         index += 1
     }
@@ -681,29 +751,21 @@ fn generate(directory: []const u8, output: []const u8) -> void {
         const locale = @intCast(usize, values[index] >> 52)
         if countOf[locale] == 0 { firstOf[locale] = index }
         countOf[locale] += 1
-        ranked[index] = (@intCast(u64, keyRank[@intCast(usize, (values[index] >> 32) & 1048575)]) << 32) | (values[index] & 4294967295)
-        index += 1
-    }
-    index = 0
-    while index < localeCount {
-        if countOf[index] > 0 {
-            const view: [*]u64 = unsafe { @ptrFromInt([*]u64, @intFromPtr(ranked) + firstOf[index] * 8) }
-            sortValues(view, countOf[index])
-        }
+        values[index] &= (KEY_BITS << 32) | VALUE_BITS
         index += 1
     }
 
     // What each locale keeps: what its parent has otherwise.
     // (Room for the markers too: at most a parent's values each.)
-    const kept: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(valueCount * 16 + 8)) }
+    const kept: [*]u64 = unsafe { @ptrFromInt([*]u64, alloc(valueCount * 16)) }
     // What a locale has not that its parent has: CLDR's "no value" for it
     // (en-001's short zone names), kept as its marker, which a lookup
     // takes for none.
     const absent = @intCast(u64, intern(ABSENT))
     var keptCount: usize = 0
-    const keptFirst: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8 + 16)) }
-    const keptCountOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8 + 16)) }
-    const parentIndex: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4 + 4)) }
+    const keptFirst: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8)) }
+    const keptCountOf: [*]usize = unsafe { @ptrFromInt([*]usize, alloc(localeCount * 8)) }
+    const parentIndex: [*]u32 = unsafe { @ptrFromInt([*]u32, alloc(localeCount * 4)) }
     var rank: usize = 0
     while rank < localeCount {
         const locale = @intCast(usize, localeOrder[rank])
@@ -712,12 +774,12 @@ fn generate(directory: []const u8, output: []const u8) -> void {
         keptFirst[locale] = keptCount
         var i: usize = 0
         var j: usize = 0
-        const own: [*]u64 = unsafe { @ptrFromInt([*]u64, @intFromPtr(ranked) + firstOf[locale] * 8) }
+        const own: [*]u64 = unsafe { @ptrFromInt([*]u64, @intFromPtr(values) + firstOf[locale] * 8) }
         const ownCount = countOf[locale]
         var theirs: [*]u64 = own
         var theirCount: usize = 0
         if parent != NONE {
-            unsafe { theirs = @ptrFromInt([*]u64, @intFromPtr(ranked) + firstOf[parent] * 8) }
+            unsafe { theirs = @ptrFromInt([*]u64, @intFromPtr(values) + firstOf[parent] * 8) }
             theirCount = countOf[parent]
         }
         // The two in order of their keys: what differs is kept, what the
@@ -790,7 +852,7 @@ fn generate(directory: []const u8, output: []const u8) -> void {
     var stringBytes: usize = 0
     index = 0
     while index < usedCount {
-        stringBytes += stringAt[usedOrder[index]].length + 1
+        stringBytes += stringAt(@intCast(usize, usedOrder[index])).length + 1
         index += 1
     }
 
@@ -849,14 +911,14 @@ fn generate(directory: []const u8, output: []const u8) -> void {
     index = 0
     while index < usedCount {
         put32(@intCast(u32, offset))
-        offset += stringAt[usedOrder[index]].length + 1
+        offset += stringAt(@intCast(usize, usedOrder[index])).length + 1
         index += 1
     }
     put32(@intCast(u32, offset))
     set32(sections + 16, @intCast(u32, fileLength))
     index = 0
     while index < usedCount {
-        for byte in stringAt[usedOrder[index]] {
+        for byte in stringAt(@intCast(usize, usedOrder[index])) {
             file[fileLength] = byte
             fileLength += 1
         }
