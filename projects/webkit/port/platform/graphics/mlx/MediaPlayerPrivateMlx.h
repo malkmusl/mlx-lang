@@ -24,6 +24,13 @@
 // each thread lets go of what it has and starts its decoder anew; the
 // first picture after it is shown at once, paused or not, and the sound
 // waits for it.
+//
+// A player that does not play keeps its threads, its decoder, its
+// pictures and its stream on MLX Audio, to go on at once. Only a few
+// players of the process do (idleLimit): the ones that stand longest give
+// all of it back (park) and get it again when they play or are sought. A
+// page with many videos would hold a decoder each otherwise, and so would
+// every video a page has dropped whose element is not collected.
 #pragma once
 
 #if ENABLE(VIDEO)
@@ -190,6 +197,7 @@ private:
     void stopClock() WTF_REQUIRES_LOCK(m_lock);
     void extend(Stream&, const MediaTime&) WTF_REQUIRES_LOCK(m_lock);
     void restart(Stream&, bool keepEnd) WTF_REQUIRES_LOCK(m_lock);
+    void goTo(const MediaTime&) WTF_REQUIRES_LOCK(m_lock);
     void firstFrameDone() WTF_REQUIRES_LOCK(m_lock);
     bool waitForClock(const MediaTime&, const Stream&, unsigned generation) WTF_REQUIRES_LOCK(m_lock);
     RefPtr<MediaSampleMlx> nextSample(Stream&, bool& ended) WTF_REQUIRES_LOCK(m_lock);
@@ -199,6 +207,14 @@ private:
     void startThreads();
     void stopThreads();
     void checkEnded();
+
+    // The players that do not play (the main thread's).
+    static Vector<MediaPlayerPrivateMlx*>& idlePlayers();
+    static void parkIdlePlayers();
+    void becomeIdle();
+    bool canPark() const;
+    void park();
+    void unpark();
 
     void audioLoop();
     void playAudioSample(AudioDecoding&, MediaSampleMlx&);
@@ -222,7 +238,9 @@ private:
     void presentBlack(VideoDecoding&);
     void traceFrames(VideoDecoding&);
 
-    MediaPlayer* m_player;
+    // (Gone before this player when a task of the main thread holds this
+    // one, or a thread that ends.)
+    ThreadSafeWeakPtr<MediaPlayer> m_player;
     // Made on the main thread, copied by the others.
     WeakPtr<MediaPlayerPrivateMlx> m_weakThis;
     const Ref<const Logger> m_logger;
@@ -252,6 +270,8 @@ private:
     RefPtr<Thread> m_audioThread;
     RefPtr<Thread> m_videoThread;
     bool m_threadsShouldExit WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The threads were told to end and have not been waited for (park).
+    bool m_parked { false };
     // The demuxer (port/mlx/media.mlx's) of a file.
     size_t m_demuxer WTF_GUARDED_BY_LOCK(m_lock) { 0 };
     Stream m_audio WTF_GUARDED_BY_LOCK(m_lock);

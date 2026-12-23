@@ -463,9 +463,16 @@ void MediaPlayerPrivateMlx::load(const URL& url, const LoadOptions&)
     cancelLoad();
     m_networkState = MediaPlayer::NetworkState::Loading;
     m_readyState = MediaPlayer::ReadyState::HaveNothing;
-    m_player->networkStateChanged();
-    m_player->readyStateChanged();
-    m_loader = m_player->mediaResourceLoader();
+    if (RefPtr player = m_player.get()) {
+        player->networkStateChanged();
+        player->readyStateChanged();
+    }
+    if (RefPtr player = m_player.get())
+        m_loader = player->mediaResourceLoader();
+    if (!m_loader) {
+        setNetworkState(MediaPlayer::NetworkState::NetworkError);
+        return;
+    }
     m_resourceClient = MlxMediaResourceClient::create(*this);
     ResourceRequest request { URL { url } };
     m_resource = m_loader->requestResource(WTF::move(request), PlatformMediaResourceLoader::BufferData);
@@ -478,6 +485,7 @@ void MediaPlayerPrivateMlx::load(const URL& url, const LoadOptions&)
 
 void MediaPlayerPrivateMlx::cancelLoad()
 {
+    idlePlayers().removeFirst(this);
     stopThreads();
     if (m_resource) {
         m_resource->setClient(nullptr);
@@ -555,8 +563,10 @@ void MediaPlayerPrivateMlx::load(const URL&, const LoadOptions&, MediaSourcePriv
     cancelLoad();
     m_networkState = MediaPlayer::NetworkState::Loading;
     m_readyState = MediaPlayer::ReadyState::HaveNothing;
-    m_player->networkStateChanged();
-    m_player->readyStateChanged();
+    if (RefPtr player = m_player.get()) {
+        player->networkStateChanged();
+        player->readyStateChanged();
+    }
     m_mediaSource = MediaSourcePrivateMlx::create(client, *this);
     client.setPrivateAndOpen(*m_mediaSource);
 }
@@ -573,7 +583,8 @@ void MediaPlayerPrivateMlx::readyStateFromMediaSourceChanged()
 
 void MediaPlayerPrivateMlx::characteristicsFromMediaSourceChanged()
 {
-    m_player->characteristicChanged();
+    if (RefPtr player = m_player.get())
+        player->characteristicChanged();
 }
 
 // The page called endOfStream(). (A track's end comes from its source
@@ -585,7 +596,8 @@ void MediaPlayerPrivateMlx::mediaSourceHasRetrievedAllData()
 
 void MediaPlayerPrivateMlx::notifyActiveSourceBuffersChanged()
 {
-    m_player->activeSourceBuffersChanged();
+    if (RefPtr player = m_player.get())
+        player->activeSourceBuffersChanged();
 }
 
 void MediaPlayerPrivateMlx::enqueueSample(Ref<MediaSampleMlx>&& sample, TrackID trackID)
@@ -640,7 +652,8 @@ void MediaPlayerPrivateMlx::notifyWhenReadyForMoreSamples(TrackID trackID, Sourc
 
 void MediaPlayerPrivateMlx::mediaSourceDurationChanged()
 {
-    m_player->durationChanged();
+    if (RefPtr player = m_player.get())
+        player->durationChanged();
 }
 
 const Logger& MediaPlayerPrivateMlx::logger() const
@@ -666,9 +679,11 @@ void MediaPlayerPrivateMlx::addSourceTrack(TrackID id, bool isVideo, Ref<MediaTr
     }
     if (isVideo) {
         m_naturalSize = size;
-        m_player->sizeChanged();
+        if (RefPtr player = m_player.get())
+            player->sizeChanged();
     }
-    m_player->characteristicChanged();
+    if (RefPtr player = m_player.get())
+        player->characteristicChanged();
     startThreads();
 }
 
@@ -691,7 +706,8 @@ void MediaPlayerPrivateMlx::removeSourceTrack(TrackID id)
         }
         m_condition.notifyAll();
     }
-    m_player->characteristicChanged();
+    if (RefPtr player = m_player.get())
+        player->characteristicChanged();
 }
 
 void MediaPlayerPrivateMlx::mediaSourceBufferedChanged()
@@ -774,9 +790,11 @@ void MediaPlayerPrivateMlx::fileLoaded()
     m_buffered = PlatformTimeRanges(MediaTime::zeroTime(), m_duration.isValid() ? m_duration : MediaTime::zeroTime());
     m_loadingProgressed = true;
     setNetworkState(MediaPlayer::NetworkState::Loaded);
-    m_player->durationChanged();
-    m_player->sizeChanged();
-    m_player->characteristicChanged();
+    if (RefPtr player = m_player.get()) {
+        player->durationChanged();
+        player->sizeChanged();
+        player->characteristicChanged();
+    }
     setReadyState(MediaPlayer::ReadyState::HaveEnoughData);
     startThreads();
 }
@@ -817,7 +835,8 @@ void MediaPlayerPrivateMlx::setNetworkState(MediaPlayer::NetworkState state)
         return;
     MEDIA_TRACE("network state %d", static_cast<int>(state));
     m_networkState = state;
-    m_player->networkStateChanged();
+    if (RefPtr player = m_player.get())
+        player->networkStateChanged();
 }
 
 void MediaPlayerPrivateMlx::setReadyState(MediaPlayer::ReadyState state)
@@ -826,7 +845,8 @@ void MediaPlayerPrivateMlx::setReadyState(MediaPlayer::ReadyState state)
         return;
     MEDIA_TRACE("ready state %d", static_cast<int>(state));
     m_readyState = state;
-    m_player->readyStateChanged();
+    if (RefPtr player = m_player.get())
+        player->readyStateChanged();
 }
 
 bool MediaPlayerPrivateMlx::didLoadingProgress() const
@@ -901,10 +921,17 @@ void MediaPlayerPrivateMlx::setPageIsVisible(bool visible)
 
 void MediaPlayerPrivateMlx::play()
 {
+    idlePlayers().removeFirst(this);
+    // What it had is gone: from the key picture before the time again, as
+    // after a seek.
+    bool again = m_parked;
+    unpark();
     {
         Locker locker { m_lock };
         if (m_playing)
             return;
+        if (again)
+            goTo(m_clockBase);
         m_playing = true;
         m_resumed = true;
         // With sound its thread starts the clock, with a picture to be
@@ -914,8 +941,13 @@ void MediaPlayerPrivateMlx::play()
         MEDIA_TRACE("play at %.3f s (%s%s)", m_clockBase.toDouble(), m_audio.track ? "audio" : "", m_video.track ? (m_audio.track ? ", video" : "video") : "");
         m_condition.notifyAll();
     }
+#if ENABLE(MEDIA_SOURCE)
+    if (again && m_mediaSource)
+        m_mediaSource->reenqueueMediaForTime(currentTime());
+#endif
     startThreads();
-    m_player->playbackStateChanged();
+    if (RefPtr player = m_player.get())
+        player->playbackStateChanged();
     MediaSessionMlx::singleton().playbackChanged();
 }
 
@@ -930,7 +962,9 @@ void MediaPlayerPrivateMlx::pause()
         MEDIA_TRACE("pause at %.3f s, %u frames shown, %u dropped", m_clockBase.toDouble(), m_shownFrames.load(), m_droppedFrames.load());
         m_condition.notifyAll();
     }
-    m_player->playbackStateChanged();
+    becomeIdle();
+    if (RefPtr player = m_player.get())
+        player->playbackStateChanged();
     MediaSessionMlx::singleton().playbackChanged();
 }
 
@@ -970,26 +1004,17 @@ Ref<MediaTimePromise> MediaPlayerPrivateMlx::seekToTarget(const SeekTarget& targ
 #if ENABLE(MEDIA_SOURCE)
     wait = !!m_mediaSource;
 #endif
+    unpark();
+    bool playing = false;
     {
         Locker locker { m_lock };
-        m_clockRunning = false;
-        m_clockBase = time;
-        m_displayFrom = time;
-        m_showFrame = true;
+        goTo(time);
         m_waitingForTarget = wait;
-#if ENABLE(MEDIA_SOURCE)
-        for (auto& queue : m_queues.values()) {
-            queue.samples.clear();
-            queue.ended = false;
-        }
-#endif
-        for (auto* stream : { &m_audio, &m_video }) {
-            restart(*stream, false);
-            if (m_demuxer && stream->track)
-                mlxweb_media_seek(m_demuxer, stream->track->index, static_cast<uint64_t>(std::max<int64_t>(0, time.toTimeScale(stream->track->timescale).timeValue())) + stream->track->editMediaTime);
-        }
-        m_condition.notifyAll();
+        playing = m_playing;
     }
+    startThreads();
+    if (!playing)
+        becomeIdle();
     MediaSessionMlx::singleton().playbackChanged(true);
 #if ENABLE(MEDIA_SOURCE)
     if (m_mediaSource) {
@@ -1016,7 +1041,8 @@ Ref<MediaTimePromise> MediaPlayerPrivateMlx::seekToTarget(const SeekTarget& targ
     }
 #endif
     UNUSED_VARIABLE(seek);
-    m_player->timeChanged();
+    if (RefPtr player = m_player.get())
+        player->timeChanged();
     return MediaTimePromise::createAndResolve(time);
 }
 
@@ -1120,6 +1146,27 @@ void MediaPlayerPrivateMlx::restart(Stream& stream, bool keepEnd)
     m_condition.notifyAll();
 }
 
+// Everything goes on at `time`: the clock stands there, what was taken or
+// enqueued before is let go of, and the next picture is shown.
+void MediaPlayerPrivateMlx::goTo(const MediaTime& time)
+{
+    m_clockRunning = false;
+    m_clockBase = time;
+    m_displayFrom = time;
+    m_showFrame = true;
+#if ENABLE(MEDIA_SOURCE)
+    for (auto& queue : m_queues.values()) {
+        queue.samples.clear();
+        queue.ended = false;
+    }
+#endif
+    for (auto* stream : { &m_audio, &m_video }) {
+        restart(*stream, false);
+        if (m_demuxer && stream->track)
+            mlxweb_media_seek(m_demuxer, stream->track->index, static_cast<uint64_t>(std::max<int64_t>(0, time.toTimeScale(stream->track->timescale).timeValue())) + stream->track->editMediaTime);
+    }
+}
+
 // The first picture is shown (or none comes): the sound goes ahead, or
 // the clock without sound.
 void MediaPlayerPrivateMlx::firstFrameDone()
@@ -1129,6 +1176,9 @@ void MediaPlayerPrivateMlx::firstFrameDone()
     m_showFrame = false;
     if (m_playing && !m_waitingForTarget && !m_clockRunning && !audioLeads())
         startClock(m_clockBase, MonotonicTime::now());
+    // (It may be parked from now on.)
+    if (!m_playing)
+        callOnMainThread([] { parkIdlePlayers(); });
     m_condition.notifyAll();
 }
 
@@ -1155,6 +1205,8 @@ bool MediaPlayerPrivateMlx::waitForClock(const MediaTime& time, const Stream& st
 
 void MediaPlayerPrivateMlx::startThreads()
 {
+    if (m_parked)
+        return;
     if (!m_audioThread && hasAudio()) {
         m_audioThread = Thread::create("MediaPlayerPrivateMlx audio"_s, [this] {
             audioLoop();
@@ -1165,6 +1217,8 @@ void MediaPlayerPrivateMlx::startThreads()
             videoLoop();
         });
     }
+    if (paused() && !idlePlayers().contains(this))
+        becomeIdle();
 }
 
 void MediaPlayerPrivateMlx::stopThreads()
@@ -1180,8 +1234,64 @@ void MediaPlayerPrivateMlx::stopThreads()
         m_videoThread->waitForCompletion();
     m_audioThread = nullptr;
     m_videoThread = nullptr;
+    m_parked = false;
     Locker locker { m_lock };
     m_threadsShouldExit = false;
+}
+
+// ---- Players that do not play ----
+
+// The players that do not play and yet keep their decoder.
+static constexpr size_t idleLimit = 3;
+
+// The one that stands longest first.
+Vector<MediaPlayerPrivateMlx*>& MediaPlayerPrivateMlx::idlePlayers()
+{
+    static NeverDestroyed<Vector<MediaPlayerPrivateMlx*>> players;
+    return players;
+}
+
+void MediaPlayerPrivateMlx::becomeIdle()
+{
+    idlePlayers().removeFirst(this);
+    idlePlayers().append(this);
+    parkIdlePlayers();
+}
+
+void MediaPlayerPrivateMlx::parkIdlePlayers()
+{
+    auto players = idlePlayers();
+    players.removeAllMatching([](auto* player) { return !player->canPark(); });
+    for (size_t index = 0; index + idleLimit < players.size(); ++index)
+        players[index]->park();
+}
+
+// Whether it has threads to give back, and nothing is asked of them (a
+// first picture, a seek).
+bool MediaPlayerPrivateMlx::canPark() const
+{
+    if (m_parked || (!m_audioThread && !m_videoThread))
+        return false;
+    Locker locker { m_lock };
+    return !m_playing && !m_waitingForTarget && !(m_showFrame && m_video.track && !m_video.ended);
+}
+
+// The threads end by themselves, and all that is theirs with them.
+void MediaPlayerPrivateMlx::park()
+{
+    m_parked = true;
+    Locker locker { m_lock };
+    MEDIA_TRACE("parked at %.3f s: its decoder and its threads end", m_clockBase.toDouble());
+    m_threadsShouldExit = true;
+    m_condition.notifyAll();
+}
+
+void MediaPlayerPrivateMlx::unpark()
+{
+    if (!m_parked)
+        return;
+    MEDIA_TRACE("not parked any more");
+    stopThreads();
 }
 
 // The stream's next sample in decoding order; null when none is there
@@ -1245,8 +1355,9 @@ RefPtr<MediaSampleMlx> MediaPlayerPrivateMlx::takeSample(Stream& stream, unsigne
             if (m_clockRunning && !told) {
                 told = true;
                 callOnMainThread([weakThis = m_weakThis] {
-                    if (RefPtr protectedThis = weakThis.get())
-                        protectedThis->m_player->timeChanged();
+                    RefPtr protectedThis = weakThis.get();
+                    if (RefPtr player = protectedThis ? protectedThis->m_player.get() : nullptr)
+                        player->timeChanged();
                 });
             }
         }
@@ -1299,8 +1410,11 @@ void MediaPlayerPrivateMlx::checkEnded()
         m_condition.notifyAll();
     }
     m_ended = true;
-    m_player->timeChanged();
-    m_player->playbackStateChanged();
+    if (RefPtr player = m_player.get()) {
+        player->timeChanged();
+        player->playbackStateChanged();
+    }
+    becomeIdle();
     MediaSessionMlx::singleton().playbackChanged();
 }
 
@@ -1953,7 +2067,8 @@ void MediaPlayerPrivateMlx::show(VideoDecoding& video, Ref<NativeImage>&& image,
             if (!protectedThis || protectedThis->m_naturalSize == size)
                 return;
             protectedThis->m_naturalSize = size;
-            protectedThis->m_player->sizeChanged();
+            if (RefPtr player = protectedThis->m_player.get())
+                player->sizeChanged();
         });
     }
 #if USE(COORDINATED_GRAPHICS)
