@@ -170,6 +170,11 @@ export XDG_CONFIG_HOME="$work/config"
 export XDG_STATE_HOME="$work/state"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 mkdir -p "$XDG_CONFIG_HOME/mlx" "$work/home"
+# No session bus: started from a shell of a desktop, the caller's
+# DBUS_SESSION_BUS_ADDRESS would lead Voyager (its sound through std.audio,
+# its media session) to that desktop's bus and sound server. Without it
+# the bus is looked for in XDG_RUNTIME_DIR, where there is none.
+unset DBUS_SESSION_BUS_ADDRESS
 trap '[[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null; rm -rf -- "$work"' EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler" || fail "the compositor does not compile"
