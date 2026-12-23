@@ -1,0 +1,1546 @@
+// Pictures on a dark page, by their pixels (MlxDarkPixels.h): the look, the
+// recipe and the cooking.
+#include "config.h"
+#include "MlxDarkPixels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <initializer_list>
+#include <functional>
+#include <memory>
+#include <vector>
+
+namespace WebCore {
+
+// --- Colours -------------------------------------------------------------
+
+struct Channels {
+    int r, g, b, a;
+};
+
+static inline Channels channelsOf(uint32_t word, bool swapped)
+{
+    int one = (word >> 16) & 255;
+    int other = word & 255;
+    return { swapped ? other : one, static_cast<int>((word >> 8) & 255), swapped ? one : other, static_cast<int>(word >> 24) };
+}
+
+static inline int smallest(const Channels& c) { return std::min(c.r, std::min(c.g, c.b)); }
+static inline int largest(const Channels& c) { return std::max(c.r, std::max(c.g, c.b)); }
+
+// OKLab's lightness of a colour, by its luminance (exact for greys, within
+// 0.05 for others: enough to sort by).
+class Lightness {
+public:
+    Lightness()
+    {
+        for (int i = 0; i < 256; ++i) {
+            float c = i / 255.f;
+            m_linear[i] = c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
+        }
+    }
+    float linear(int value) const { return m_linear[value]; }
+    float operator()(int r, int g, int b) const { return std::cbrt(0.2126f * m_linear[r] + 0.7152f * m_linear[g] + 0.0722f * m_linear[b]); }
+
+private:
+    float m_linear[256];
+};
+
+static const Lightness& lightness()
+{
+    static const Lightness table;
+    return table;
+}
+
+// --- The look ------------------------------------------------------------
+
+static constexpr int mostPixels = 20000;
+static constexpr int mostRows = 96;
+
+struct Bin {
+    uint32_t weight;
+    uint32_t r, g, b;
+};
+
+// A pixel of the row being read, its colour unpremultiplied.
+struct Pixel {
+    uint8_t r, g, b, a;
+};
+
+// Row Y of PIXELS; ONPAPER: as it looks on white paper, opaque.
+static void readRow(const MlxDarkPixels& pixels, int y, Pixel* row, bool onPaper = false)
+{
+    const uint32_t* words = pixels.words + static_cast<size_t>(y) * pixels.stride;
+    uint32_t last = 0;
+    Pixel pixel { 0, 0, 0, 0 };
+    if (pixels.opaque)
+        pixel.a = 255;
+    bool first = true;
+    for (int x = 0; x < pixels.width; ++x) {
+        uint32_t word = words[x];
+        if (word != last || first) {
+            last = word;
+            first = false;
+            Channels c = channelsOf(word, pixels.swapped);
+            if (pixels.opaque)
+                c.a = 255;
+            else if (pixels.premultiplied && c.a && c.a < 255) {
+                c.r = std::min(255, c.r * 255 / c.a);
+                c.g = std::min(255, c.g * 255 / c.a);
+                c.b = std::min(255, c.b * 255 / c.a);
+            }
+            if (onPaper && c.a < 255) {
+                int rest = (255 - c.a) * 255;
+                c = { (c.r * c.a + rest) / 255, (c.g * c.a + rest) / 255, (c.b * c.a + rest) / 255, 255 };
+            }
+            pixel = { static_cast<uint8_t>(c.r), static_cast<uint8_t>(c.g), static_cast<uint8_t>(c.b), static_cast<uint8_t>(c.a) };
+        }
+        row[x] = pixel;
+    }
+}
+
+static inline int difference(const Pixel& one, const Pixel& other)
+{
+    int r = std::abs(one.r - other.r);
+    int g = std::abs(one.g - other.g);
+    int b = std::abs(one.b - other.b);
+    return std::max(r, std::max(g, b));
+}
+
+// Paper: white or nearly so, without a colour of its own.
+static inline bool whitish(const Pixel& p)
+{
+    int low = std::min(p.r, std::min(p.g, p.b));
+    int high = std::max(p.r, std::max(p.g, p.b));
+    return p.a >= 250 && low >= 232 && high - low <= 14;
+}
+
+// The dark and the light of a picture that may be a code.
+class Modules {
+public:
+    explicit Modules(const MlxDarkPixels& pixels)
+        : width(pixels.width)
+        , height(pixels.height)
+        , m_dark(static_cast<size_t>(width) * height)
+    {
+        std::vector<Pixel> row(width);
+        for (int y = 0; y < height; ++y) {
+            readRow(pixels, y, row.data());
+            uint8_t* to = m_dark.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x)
+                to[x] = row[x].a >= 128 && row[x].r + row[x].g + row[x].b < 384;
+        }
+    }
+
+    bool dark(int x, int y) const { return m_dark[static_cast<size_t>(y) * width + x]; }
+    const uint8_t* row(int y) const { return m_dark.data() + static_cast<size_t>(y) * width; }
+
+    // The lengths of the five runs that end at END (excluded) in ROW, the
+    // middle one's start in MIDDLE, look like a finder pattern: runs of 1,
+    // 1, 3, 1 and 1 modules. Its module, or 0.
+    static float finder(const int runs[5])
+    {
+        float module = (runs[0] + runs[1] + runs[2] + runs[3] + runs[4]) / 7.f;
+        auto near = [&](int run, float modules) { return std::abs(run - modules * module) <= std::max(0.42f * module, 0.7f); };
+        return module >= 1 && near(runs[0], 1) && near(runs[1], 1) && near(runs[2], 3) && near(runs[3], 1) && near(runs[4], 1) ? module : 0;
+    }
+
+    // The same down the column at X through the dark Y.
+    float finderDown(int x, int y, float& center) const
+    {
+        int runs[5] = { 0, 0, 0, 0, 0 };
+        int top = y;
+        for (int part = 2; part >= 0; --part) {
+            for (; top >= 0 && dark(x, top) == !(part & 1); --top)
+                ++runs[part];
+        }
+        int end = y + 1;
+        for (int part = 2; part < 5; ++part) {
+            for (; end < height && dark(x, end) == !(part & 1); ++end)
+                ++runs[part];
+        }
+        center = (top + 1 + end) / 2.f;
+        return finder(runs);
+    }
+
+    const int width;
+    const int height;
+
+private:
+    std::vector<uint8_t> m_dark;
+};
+
+// A code for scanners: a QR code (its three finder patterns, in a right
+// angle) or a bar code (the same many bars at several heights). Asked only
+// for pictures of black and white.
+static bool isCode(const MlxDarkPixels& pixels)
+{
+    const int width = pixels.width;
+    const int height = pixels.height;
+    if (width < 21 || height < 16 || static_cast<int64_t>(width) * height > 4000000)
+        return false;
+    Modules modules(pixels);
+    struct Finder {
+        float x, y, module;
+    };
+    std::vector<Finder> finders;
+    const int step = std::max(1, height / 256);
+    for (int y = 0; y < height && finders.size() < 64; y += step) {
+        const uint8_t* row = modules.row(y);
+        int runs[5] = { 0, 0, 0, 0, 0 };
+        int count = 0;
+        int start = 0;
+        for (int x = 1; x <= width; ++x) {
+            if (x < width && row[x] == row[x - 1])
+                continue;
+            for (int i = 0; i < 4; ++i)
+                runs[i] = runs[i + 1];
+            runs[4] = x - start;
+            start = x;
+            if (++count < 5 || !row[x - 1])
+                continue;
+            float module = Modules::finder(runs);
+            if (!module)
+                continue;
+            float at = x - (runs[0] + runs[1] + runs[2] + runs[3] + runs[4]) / 2.f;
+            float center = 0;
+            float down = modules.finderDown(static_cast<int>(at), y, center);
+            if (!down || std::abs(down - module) > std::max(0.35f * module, 0.7f))
+                continue;
+            bool known = false;
+            for (auto& other : finders)
+                known |= std::abs(other.x - at) < 3 * module && std::abs(other.y - center) < 3 * module;
+            if (!known)
+                finders.push_back({ at, center, module });
+        }
+    }
+    for (auto& corner : finders) {
+        for (auto& one : finders) {
+            for (auto& other : finders) {
+                float ax = one.x - corner.x, ay = one.y - corner.y;
+                float bx = other.x - corner.x, by = other.y - corner.y;
+                float a = std::sqrt(ax * ax + ay * ay), b = std::sqrt(bx * bx + by * by);
+                if (std::min(a, b) >= 10 * corner.module && std::abs(a - b) < 0.12f * a && std::abs(ax * bx + ay * by) < 0.12f * a * b)
+                    return true;
+            }
+        }
+    }
+    // Bars: rows a tenth of the height apart that are the same.
+    const uint8_t* first = modules.row(height * 2 / 10);
+    int bars = 0;
+    for (int x = 1; x < width; ++x)
+        bars += first[x] != first[x - 1];
+    if (bars < 40)
+        return false;
+    for (int i = 3; i < 7; ++i) {
+        const uint8_t* row = modules.row(height * i / 10);
+        int differ = 0;
+        for (int x = 0; x < width; ++x)
+            differ += row[x] != first[x];
+        if (differ > width / 50)
+            return false;
+    }
+    return true;
+}
+
+static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixels)
+{
+    // A map's tile, one of many that make one picture: as they are, or they
+    // would no longer fit each other. (Something in the middle of pure
+    // white is none.)
+    if (pixels.opaque && pixels.width == pixels.height && (pixels.width == 256 || pixels.width == 512)
+        && (look.paperBorder < 0.995f || look.paperShare > 0.999f || std::min({ look.paper[0], look.paper[1], look.paper[2] }) < 250))
+        return MlxDarkNature::Unknown;
+    const bool opaque = look.onPaper || (look.clear < 0.002f && look.soft < 0.02f);
+    // One colour, over all of it or none of it.
+    if (look.spread < 0.004f && look.clear < 0.002f && look.fading < 0.01f && look.colors <= 1 && look.edges + look.shaded < 0.002f && (look.paperShare < 0.001f || look.paperShare > 0.999f))
+        return MlxDarkNature::Plain;
+    // Black and white by halves: maybe a code.
+    float black = look.dark * (1 - look.paperShare - look.clear);
+    float white = look.paperShare + look.clear;
+    if (black > 0.12f && black < 0.7f && black + white > 0.7f && look.colored < 0.3f && look.runs < 0.12f && isCode(pixels))
+        return MlxDarkNature::Code;
+    const float shades = look.modelled * look.deep;
+    if (!opaque) {
+        if (look.fading > 0.5f && look.colored < 0.3f) {
+            if (look.dark > 0.9f)
+                return MlxDarkNature::Shade;
+            if (look.light > 0.9f || look.paperShare > 0.9f)
+                return MlxDarkNature::Veil;
+        }
+        return shades > 0.15f && look.colors > 3 ? MlxDarkNature::Cutout : MlxDarkNature::Art;
+    }
+    // Text and lines, framed or not, their shades only the letters' rims.
+    if (look.paperShare > 0.75f && look.runs <= 0.05f && shades < 0.1f && (look.colored < 0.1f ? look.dark >= 0.15f : look.paperBorder > 0.7f && look.corner >= 3))
+        return MlxDarkNature::Drawing;
+    if (look.paperShare > 0.6f && look.flat > 0.5f && look.modelled < 0.1f && look.runs <= 0.1f && look.slabs < 0.3f)
+        return MlxDarkNature::Drawing;
+    if (look.paperBorder > 0.85f && look.corner >= 3 && look.paperShare > 0.2f) {
+        if (look.runs <= 0.11f && look.slabs < 0.3f && (look.modelled <= 0.45f || (look.runs <= 0.03f && look.deep <= 0.2f)))
+            return MlxDarkNature::Drawing;
+        if (look.modelled < 0.06f && look.flat > 0.6f && look.slabs < 0.3f)
+            return MlxDarkNature::Drawing;
+        return MlxDarkNature::Thing;
+    }
+    if (!look.dark && look.middle < 0.03f && look.lightness > 0.8f && look.spread < 0.09f && pixels.width > 0)
+        return MlxDarkNature::Texture;
+    return MlxDarkNature::Photo;
+}
+
+static MlxDarkLook lookAt(const MlxDarkPixels& pixels, bool onPaper)
+{
+    MlxDarkLook look;
+    look.onPaper = onPaper;
+    const int width = pixels.width;
+    const int height = pixels.height;
+    if (width <= 0 || height <= 0) {
+        look.nature = MlxDarkNature::Empty;
+        return look;
+    }
+
+    // The edge first: is there a white ground, and which white.
+    struct Edge {
+        int paper { 0 };
+        int clear { 0 };
+        int count { 0 };
+        int sum[3] { 0, 0, 0 };
+    } edge;
+    Pixel one[1];
+    auto visit = [&](int x, int y) {
+        MlxDarkPixels single { pixels.words + static_cast<size_t>(y) * pixels.stride + x, 1, 1, 1, pixels.swapped, pixels.premultiplied, pixels.opaque };
+        readRow(single, 0, one, onPaper);
+        ++edge.count;
+        if (one[0].a < 16)
+            ++edge.clear;
+        else if (whitish(one[0])) {
+            ++edge.paper;
+            edge.sum[0] += one[0].r;
+            edge.sum[1] += one[0].g;
+            edge.sum[2] += one[0].b;
+            return true;
+        }
+        return false;
+    };
+    const int inset = std::min(width, height) >= 48 ? 1 : 0;
+    const int along = std::min(width, 64);
+    const int down = std::min(height, 48);
+    for (int i = 0; i < along; ++i) {
+        int x = static_cast<int>((i + 0.5f) * width / along);
+        visit(x, inset);
+        visit(x, height - 1 - inset);
+    }
+    for (int i = 0; i < down; ++i) {
+        int y = static_cast<int>((i + 0.5f) * height / down);
+        visit(inset, y);
+        visit(width - 1 - inset, y);
+    }
+    look.paperBorder = static_cast<float>(edge.paper) / edge.count;
+    for (int corner = 0; corner < 4; ++corner)
+        look.corner += visit(corner & 1 ? width - 1 - inset : inset, corner & 2 ? height - 1 - inset : inset) ? 1 : 0;
+    int paper[3] = { 255, 255, 255 };
+    if (edge.paper) {
+        for (int i = 0; i < 3; ++i)
+            paper[i] = edge.sum[i] / edge.paper;
+    }
+    for (int i = 0; i < 3; ++i)
+        look.paper[i] = static_cast<uint8_t>(paper[i]);
+
+    // Then whole rows.
+    const int rows = std::min({ height, mostRows, std::max(12, mostPixels / width) });
+    std::vector<Pixel> row(width);
+    std::vector<Pixel> above(width);
+    uint64_t fading = 0;
+    auto bins = std::make_unique<Bin[]>(4096);
+    std::memset(bins.get(), 0, sizeof(Bin) * 4096);
+    uint64_t total = 0, clear = 0, soft = 0, paperPixels = 0, ink = 0;
+    uint64_t sameNeighbours = 0, shadedNeighbours = 0, hardNeighbours = 0;
+    uint64_t runs = 0, coverage = 0, slab = 0, slabs = 0;
+    unsigned sheets = 0, white = 0;
+    uint64_t spans = 0, gaps = 0;
+    // (Shades are told over a distance that grows with the picture: a large
+    // photo's neighbours hardly differ.)
+    const int reach = std::clamp(width / 160, 1, 16);
+    uint64_t deep = 0, modelled = 0;
+    uint64_t red = 0, green = 0, blue = 0;
+    for (int i = 0; i < rows; ++i) {
+        int y = static_cast<int>((i + 0.5f) * height / rows);
+        row.swap(above);
+        readRow(pixels, y, row.data(), onPaper);
+        // (The row above, where every row is read: small pictures.)
+        const bool hasAbove = i && rows == height;
+        int start = -1;
+        int lastHard = 0;
+        // How what is there begins, after what is transparent: with white?
+        // (And how it ends.)
+        bool begins = !pixels.opaque && !onPaper;
+        int firstSolid = -1, lastSolid = -1;
+        uint64_t clearBefore = 0, clearInside = 0;
+        auto endRun = [&](int end) {
+            if (start < 0)
+                return;
+            ++runs;
+            if (end - start > std::max(24, width / 5))
+                slabs += slab;
+            start = -1;
+            slab = 0;
+        };
+        for (int x = 0; x < width; ++x) {
+            const Pixel& p = row[x];
+            ++total;
+            if (p.a < 16) {
+                ++clear;
+                ++clearBefore;
+                endRun(x);
+                continue;
+            }
+            if (p.a >= 250) {
+                if (firstSolid >= 0)
+                    clearInside += clearBefore;
+                clearBefore = 0;
+                if (begins) {
+                    begins = false;
+                    firstSolid = x;
+                    ++sheets;
+                    white += whitish(p);
+                }
+                lastSolid = x;
+            }
+            coverage += p.a;
+            red += static_cast<uint64_t>(p.r) * p.a;
+            green += static_cast<uint64_t>(p.g) * p.a;
+            blue += static_cast<uint64_t>(p.b) * p.a;
+            if (p.a < 240) {
+                ++soft;
+                // A shadow's or a gradient's alpha: another than beside it,
+                // but not by much.
+                int beside = x ? std::abs(p.a - row[x - 1].a) : 0;
+                int over = hasAbove ? std::abs(p.a - above[x].a) : 0;
+                if (std::max(beside, over) >= 1 && std::max(beside, over) <= 40)
+                    ++fading;
+            }
+            Bin& bin = bins[((p.r >> 4) << 8) | ((p.g >> 4) << 4) | (p.b >> 4)];
+            bin.weight += p.a;
+            bin.r += p.r * p.a;
+            bin.g += p.g * p.a;
+            bin.b += p.b * p.a;
+            if (p.a == 255 && std::abs(p.r - paper[0]) <= 10 && std::abs(p.g - paper[1]) <= 10 && std::abs(p.b - paper[2]) <= 10) {
+                ++paperPixels;
+                endRun(x);
+                continue;
+            }
+            ++ink;
+            if (p.a >= 240 && std::max(p.r, std::max(p.g, p.b)) < 90)
+                ++slab;
+            if (start < 0) {
+                start = x;
+                lastHard = x;
+                continue;
+            }
+            int step = std::max(difference(p, row[x - 1]), std::abs(p.a - row[x - 1].a));
+            if (step <= 1)
+                ++sameNeighbours;
+            else if (step <= 24)
+                ++shadedNeighbours;
+            else {
+                ++hardNeighbours;
+                lastHard = x;
+            }
+            // (Two pixels after an edge and before: a letter's soft rim is
+            // no shade.)
+            if (x - lastHard >= reach + 2) {
+                ++deep;
+                int along = std::max(difference(p, row[x - reach]), std::abs(p.a - row[x - reach].a));
+                if (along >= 3 && along <= 48)
+                    ++modelled;
+            }
+        }
+        endRun(width);
+        if (lastSolid >= 0 && !pixels.opaque && !onPaper) {
+            ++sheets;
+            white += whitish(row[lastSolid]);
+            spans += lastSolid - firstSolid + 1;
+            gaps += clearInside;
+        }
+    }
+    if (!pixels.opaque && !onPaper) {
+        uint64_t there = total - clear;
+        // A white sheet with a transparent margin or round corners: the
+        // same as one without. (White all over is a white sign.)
+        bool whole = spans && (clear * 5 < total * 2 || gaps * 12 < spans);
+        bool sheet = whole && white * 10 >= sheets * 6 && sheets * 3 >= static_cast<unsigned>(rows) && paperPixels * 10 >= there * 3 && paperPixels * 100 < there * 97;
+        if (sheet || (clear + soft) * 50 < total) {
+            if (clear + soft)
+                return lookAt(pixels, true);
+            look.onPaper = true;
+        }
+    }
+    look.clear = static_cast<float>(clear) / total;
+    look.paperShare = static_cast<float>(paperPixels) / total;
+    if (!coverage || clear == total) {
+        look.nature = MlxDarkNature::Empty;
+        return look;
+    }
+    look.soft = static_cast<float>(soft) / (total - clear);
+    look.fading = static_cast<float>(fading) / (total - clear);
+    look.mean[0] = red / 255.f / coverage;
+    look.mean[1] = green / 255.f / coverage;
+    look.mean[2] = blue / 255.f / coverage;
+    look.mean[3] = coverage / 255.f / total;
+    uint64_t neighbours = sameNeighbours + shadedNeighbours + hardNeighbours;
+    if (neighbours) {
+        look.flat = static_cast<float>(sameNeighbours) / neighbours;
+        look.shaded = static_cast<float>(shadedNeighbours) / neighbours;
+        look.edges = static_cast<float>(hardNeighbours) / neighbours;
+    }
+    look.modelled = deep ? static_cast<float>(modelled) / deep : 0;
+    look.deep = ink ? static_cast<float>(deep) / ink : 0;
+    look.slabs = ink ? static_cast<float>(slabs) / ink : 0;
+    look.runs = runs ? static_cast<float>(ink) / runs / width : 0;
+
+    // The colours: each bin's mean, its lightness once.
+    std::vector<uint32_t> weights;
+    double sum = 0, squares = 0, all = 0;
+    double inkWeight = 0, black = 0, dark = 0, light = 0, colored = 0;
+    for (int i = 0; i < 4096; ++i) {
+        const Bin& bin = bins[i];
+        if (!bin.weight)
+            continue;
+        int r = bin.r / bin.weight, g = bin.g / bin.weight, b = bin.b / bin.weight;
+        float l = lightness()(r, g, b);
+        all += bin.weight;
+        sum += static_cast<double>(bin.weight) * l;
+        squares += static_cast<double>(bin.weight) * l * l;
+        if (std::abs(r - paper[0]) <= 10 && std::abs(g - paper[1]) <= 10 && std::abs(b - paper[2]) <= 10 && look.paperShare > 0)
+            continue;
+        weights.push_back(bin.weight);
+        inkWeight += bin.weight;
+        if (l < 0.4f)
+            black += bin.weight;
+        if (l < 0.52f)
+            dark += bin.weight;
+        else if (l > 0.8f)
+            light += bin.weight;
+        if (std::max(r, std::max(g, b)) - std::min(r, std::min(g, b)) > 40)
+            colored += bin.weight;
+    }
+    look.lightness = static_cast<float>(sum / all);
+    look.spread = static_cast<float>(std::sqrt(std::max(0., squares / all - (sum / all) * (sum / all))));
+    if (inkWeight > 0) {
+        look.black = static_cast<float>(black / inkWeight);
+        look.dark = static_cast<float>(dark / inkWeight);
+        look.light = static_cast<float>(light / inkWeight);
+        look.middle = 1 - look.dark - look.light;
+        look.colored = static_cast<float>(colored / inkWeight);
+        std::sort(weights.begin(), weights.end(), std::greater<uint32_t>());
+        double taken = 0;
+        for (uint32_t weight : weights) {
+            taken += weight;
+            ++look.colors;
+            if (taken >= 0.9 * inkWeight)
+                break;
+        }
+    }
+    look.nature = natureOf(look, pixels);
+    return look;
+}
+
+MlxDarkLook mlxLookAtPixels(const MlxDarkPixels& pixels) { return lookAt(pixels, false); }
+
+// --- The recipe ------------------------------------------------------------
+
+static inline int apart(uint32_t one, uint32_t other)
+{
+    int r = std::abs(static_cast<int>((one >> 16) & 255) - static_cast<int>((other >> 16) & 255));
+    int g = std::abs(static_cast<int>((one >> 8) & 255) - static_cast<int>((other >> 8) & 255));
+    int b = std::abs(static_cast<int>(one & 255) - static_cast<int>(other & 255));
+    return std::max(r, std::max(g, b));
+}
+
+MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setting)
+{
+    using Way = MlxDarkRecipe::Way;
+    MlxDarkRecipe recipe;
+    if (!setting.turned)
+        return recipe;
+    std::copy(look.paper, look.paper + 3, recipe.paper);
+    recipe.onPaper = look.onPaper;
+    auto channel = [](float value) { return static_cast<uint32_t>(std::clamp(value * 255 + 0.5f, 0.f, 255.f)); };
+    recipe.mean = channel(look.mean[0]) << 16 | channel(look.mean[1]) << 8 | channel(look.mean[2]);
+
+    // A pattern that is light: dark, with its pattern.
+    if (setting.tiled && look.clear + look.soft < 0.02f && look.nature != MlxDarkNature::Plain && look.lightness > 0.75f && look.spread < 0.15f) {
+        recipe.way = Way::Darken;
+        recipe.color = setting.meanAsGround;
+        return recipe;
+    }
+    switch (look.nature) {
+    case MlxDarkNature::Unknown:
+    case MlxDarkNature::Empty:
+    case MlxDarkNature::Shade:
+        break;
+    case MlxDarkNature::Photo:
+        if (look.lightness > 0.86f && look.dark < 0.05f) {
+            recipe.way = Way::Calm;
+            recipe.alpha = 0.88f;
+        }
+        break;
+    case MlxDarkNature::Drawing:
+        recipe.way = Way::Turn;
+        break;
+    case MlxDarkNature::Thing:
+        recipe.way = Way::CutOut;
+        recipe.light = static_cast<uint8_t>(255 * std::clamp((look.black - 0.25f) / 0.4f, 0.f, 1.f));
+        break;
+    case MlxDarkNature::Art:
+        // The page's own ground, drawn over something (a corner, a fold):
+        // the page's ground now.
+        if (look.spread < 0.012f && look.light + look.paperShare > 0.9f && apart(recipe.mean, setting.authorGround) <= 24) {
+            recipe.way = Way::Tint;
+            recipe.color = apart(recipe.mean, setting.authorGround) <= 6 ? setting.ground : setting.meanAsGround;
+        } else if (look.spread < 0.04f && look.lightness > 0.85f && look.colored < 0.1f && apart(recipe.mean, setting.authorGround) <= 20) {
+            // Pale on the pale page: as faint on the dark one.
+            recipe.way = Way::Darken;
+            recipe.color = setting.meanAsGround;
+        } else if (look.dark > (setting.part ? 0.005f : 0.08f))
+            recipe.way = Way::Lift;
+        break;
+    case MlxDarkNature::Cutout:
+        if (look.dark > 0.6f) {
+            recipe.way = Way::CutOut;
+            recipe.transparent = true;
+            recipe.light = static_cast<uint8_t>(255 * std::clamp((look.black - 0.3f) / 0.4f, 0.f, 1.f));
+        }
+        break;
+    case MlxDarkNature::Texture:
+        recipe.way = Way::Darken;
+        recipe.color = setting.meanAsGround;
+        break;
+    case MlxDarkNature::Veil:
+        recipe.way = Way::Tint;
+        recipe.color = setting.ground;
+        break;
+    case MlxDarkNature::Plain:
+        recipe.way = Way::Flat;
+        break;
+    case MlxDarkNature::Code:
+        recipe.way = look.clear > 0.1f ? Way::Plate : Way::Leave;
+        break;
+    }
+    return recipe;
+}
+
+// --- Single colours ------------------------------------------------------
+
+struct Lab {
+    float l, a, b;
+};
+
+static float encoded(float c)
+{
+    c = std::clamp(c, 0.f, 1.f);
+    return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+}
+
+static Lab labOf(int red, int green, int blue)
+{
+    float r = lightness().linear(red);
+    float g = lightness().linear(green);
+    float b = lightness().linear(blue);
+    float l = std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
+    float m = std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
+    float s = std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
+    return { 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s, 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s, 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s };
+}
+
+// LAB as 0xRRGGBB, with less chroma where sRGB has not that much.
+static uint32_t wordOf(Lab lab)
+{
+    float rgb[3];
+    for (int step = 0; step < 12; ++step) {
+        float l = lab.l + 0.3963377774f * lab.a + 0.2158037573f * lab.b;
+        float m = lab.l - 0.1055613458f * lab.a - 0.0638541728f * lab.b;
+        float s = lab.l - 0.0894841775f * lab.a - 1.2914855480f * lab.b;
+        l = l * l * l;
+        m = m * m * m;
+        s = s * s * s;
+        rgb[0] = 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+        rgb[1] = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+        rgb[2] = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+        if (std::min({ rgb[0], rgb[1], rgb[2] }) > -0.002f && std::max({ rgb[0], rgb[1], rgb[2] }) < 1.002f)
+            break;
+        lab.a *= 0.9f;
+        lab.b *= 0.9f;
+    }
+    auto channel = [](float value) { return static_cast<uint32_t>(encoded(value) * 255 + 0.5f); };
+    return channel(rgb[0]) << 16 | channel(rgb[1]) << 8 | channel(rgb[2]);
+}
+
+// The lightness from which on a line can be seen on the dark ground (3.8
+// to 1 on std.ui.theme's), the one black gets.
+static constexpr float readable = 0.57f;
+static constexpr float brightest = 0.945f;
+
+// Ink on a ground that is dark now: what is light enough stays; what is
+// darker is mirrored at that lightness, black to nearly white; a colour
+// (navy, dark green) moves only as far as it must, to stay itself.
+static uint32_t lifted(int r, int g, int b)
+{
+    Lab lab = labOf(r, g, b);
+    if (lab.l >= readable)
+        return r << 16 | g << 8 | b;
+    float chroma = std::clamp(std::sqrt(lab.a * lab.a + lab.b * lab.b) / 0.09f, 0.f, 1.f);
+    float reach = (brightest - readable) / readable * (1 - 0.6f * chroma);
+    lab.l = readable + (readable - lab.l) * reach;
+    return wordOf(lab);
+}
+
+// The dark in something that has light in it too: enough to be seen as an
+// area, its order kept.
+static uint32_t raised(int r, int g, int b)
+{
+    Lab lab = labOf(r, g, b);
+    if (lab.l >= readable)
+        return r << 16 | g << 8 | b;
+    constexpr float darkest = 0.42f;
+    lab.l = darkest + lab.l * (readable - darkest) / readable;
+    return wordOf(lab);
+}
+
+// A colour at a time through FUNCTION, the last ones remembered: line art
+// has few, and one after the other.
+template<uint32_t function(int, int, int)> class Remembered {
+public:
+    uint32_t operator()(uint32_t rgb)
+    {
+        uint32_t& key = m_keys[(rgb * 2654435761u) >> 24];
+        uint32_t& value = m_values[&key - m_keys];
+        if (key != (rgb | 0x1000000)) {
+            key = rgb | 0x1000000;
+            value = function((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+        }
+        return value;
+    }
+
+private:
+    uint32_t m_keys[256] = { };
+    uint32_t m_values[256] = { };
+};
+
+static inline uint32_t premultiplied(uint32_t rgb, int alpha)
+{
+    if (alpha == 255)
+        return 0xff000000 | rgb;
+    uint32_t r = (((rgb >> 16) & 255) * alpha + 127) / 255;
+    uint32_t g = (((rgb >> 8) & 255) * alpha + 127) / 255;
+    uint32_t b = ((rgb & 255) * alpha + 127) / 255;
+    return static_cast<uint32_t>(alpha) << 24 | r << 16 | g << 8 | b;
+}
+
+static inline uint32_t swappedIf(uint32_t word, bool swapped)
+{
+    return swapped ? (word & 0xff00ff00) | ((word >> 16) & 255) | ((word & 255) << 16) : word;
+}
+
+// --- Drawings on paper ---------------------------------------------------
+
+// A pixel of a drawing without its paper. Of a colour's three parts (white
+// what all channels have, black what no channel has, and the pure hue
+// between them) the white is the paper: transparent. The black is ink:
+// light now. The hue stays, with some light added where it is a dark one
+// (blue most). All of it is linear, so what lay between ink and paper (a
+// letter's rim, a tint) lies between the light ink and nothing: no halo.
+static inline uint32_t turned(int r, int g, int b)
+{
+    int white = std::min(r, std::min(g, b));
+    int black = 255 - std::max(r, std::max(g, b));
+    int alpha = 255 - white;
+    int hue = alpha - black;
+    r -= white;
+    g -= white;
+    b -= white;
+    int lack = 118 * hue - (54 * r + 183 * g + 19 * b);
+    int light = (black * 236 + std::max(0, lack)) >> 8;
+    r = std::min(alpha, r + light);
+    g = std::min(alpha, g + light);
+    b = std::min(alpha, b + light);
+    return static_cast<uint32_t>(alpha) << 24 | r << 16 | g << 8 | b;
+}
+
+static void cookDrawing(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, uint32_t* result, int stride)
+{
+    // (Nearly paper is paper: a JPEG's dirt would show on the dark ground.)
+    uint8_t level[3][256];
+    for (int i = 0; i < 3; ++i) {
+        int full = std::max(200, recipe.paper[i] - 6);
+        for (int value = 0; value < 256; ++value)
+            level[i][value] = static_cast<uint8_t>(std::min(255, (value * 255 + full / 2) / full));
+    }
+    for (int y = 0; y < source.height; ++y) {
+        const uint32_t* from = source.words + static_cast<size_t>(y) * source.stride;
+        uint32_t* to = result + static_cast<size_t>(y) * stride;
+        uint32_t last = 0;
+        uint32_t made = 0;
+        bool first = true;
+        for (int x = 0; x < source.width; ++x) {
+            uint32_t word = from[x];
+            if (word != last || first) {
+                first = false;
+                last = word;
+                Channels c = channelsOf(word, source.swapped);
+                if (!source.opaque && c.a < 255) {
+                    // (Over its paper, as the author's page shows it.)
+                    int rest = 255 - c.a;
+                    if (!source.premultiplied) {
+                        c.r = c.r * c.a / 255;
+                        c.g = c.g * c.a / 255;
+                        c.b = c.b * c.a / 255;
+                    }
+                    c.r = std::min(255, c.r + rest);
+                    c.g = std::min(255, c.g + rest);
+                    c.b = std::min(255, c.b + rest);
+                }
+                made = swappedIf(turned(level[0][c.r], level[1][c.g], level[2][c.b]), source.swapped);
+            }
+            to[x] = made;
+        }
+    }
+}
+
+// --- Art on transparency -------------------------------------------------
+
+// The dark parts of a picture that hang together (side by side or corner to
+// corner), each with what it borders on: nothing (the page's ground), or
+// other, lighter colours of the picture.
+class DarkParts {
+public:
+    using Place = MlxDarkInks::Place;
+    static constexpr Place Open = Place::Open;
+    static constexpr Place Mixed = Place::Mixed;
+    static constexpr Place Inside = Place::Inside;
+
+    DarkParts(int width, int height)
+        : m_width(width)
+        , m_labels(static_cast<size_t>(width) * height)
+        , m_parents { 0 }
+        , m_parts(1)
+    {
+    }
+
+    // Row by row, from the left: a dark pixel.
+    void add(int x, int y)
+    {
+        uint32_t* here = &m_labels[static_cast<size_t>(y) * m_width + x];
+        uint32_t label = 0;
+        auto join = [&](uint32_t other) {
+            if (!other || other == label)
+                return;
+            other = root(other);
+            if (label && label != other) {
+                m_parents[std::max(label, other)] = std::min(label, other);
+                label = std::min(label, other);
+            } else
+                label = other;
+        };
+        if (x)
+            join(here[-1]);
+        if (y) {
+            const uint32_t* above = here - m_width;
+            join(above[0]);
+            if (x)
+                join(above[-1]);
+            if (x + 1 < m_width)
+                join(above[1]);
+        }
+        if (!label) {
+            label = static_cast<uint32_t>(m_parents.size());
+            m_parents.push_back(label);
+            m_parts.push_back({ });
+        }
+        *here = label;
+    }
+
+    uint32_t at(size_t index) const { return m_labels[index]; }
+    void borders(uint32_t label, bool open)
+    {
+        Part& part = m_parts[label];
+        ++(open ? part.open : part.closed);
+    }
+
+    void finish()
+    {
+        for (uint32_t i = static_cast<uint32_t>(m_parents.size()); i-- > 1;) {
+            uint32_t to = root(i);
+            if (to != i) {
+                m_parts[to].open += m_parts[i].open;
+                m_parts[to].closed += m_parts[i].closed;
+            }
+        }
+        for (uint32_t i = 1; i < m_parents.size(); ++i) {
+            const Part& part = m_parts[root(i)];
+            uint32_t all = part.open + part.closed;
+            m_parts[i].place = part.closed * 25 >= all * 23 && all ? Inside : part.closed * 10 >= all * 3 && all ? Mixed : Open;
+        }
+    }
+    Place place(size_t index) const { return m_parts[m_labels[index]].place; }
+
+private:
+    struct Part {
+        uint32_t open { 0 };
+        uint32_t closed { 0 };
+        Place place { Open };
+    };
+
+    uint32_t root(uint32_t label)
+    {
+        while (m_parents[label] != label) {
+            m_parents[label] = m_parents[m_parents[label]];
+            label = m_parents[label];
+        }
+        return label;
+    }
+
+    int m_width;
+    std::vector<uint32_t> m_labels;
+    std::vector<uint32_t> m_parents;
+    std::vector<Part> m_parts;
+};
+
+// Line art's pixels sorted. A letter lies on the page: it turns light. A
+// badge has a sign in its dark, or dark round its colours: its dark only
+// comes off the ground, or the two would run into one. A dark sign inside
+// a colour stays: it is read against that.
+struct ArtMap {
+    enum Kind : uint8_t { Nothing, Dark, Other };
+    DarkParts parts;
+    std::vector<uint8_t> kinds;
+
+    explicit ArtMap(const MlxDarkPixels& source)
+        : parts(source.width, source.height)
+        , kinds(static_cast<size_t>(source.width) * source.height)
+    {
+        const int width = source.width;
+        const int height = source.height;
+        std::vector<Pixel> row(width);
+        uint32_t last = 0;
+        bool lastDark = false;
+        for (int y = 0; y < height; ++y) {
+            readRow(source, y, row.data());
+            uint8_t* kind = kinds.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) {
+                const Pixel& p = row[x];
+                if (p.a < 48)
+                    continue;
+                uint32_t rgb = static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b | 0x1000000;
+                if (rgb != last) {
+                    last = rgb;
+                    lastDark = lightness()(p.r, p.g, p.b) < readable - 0.04f;
+                }
+                kind[x] = lastDark ? Dark : Other;
+                if (lastDark)
+                    parts.add(x, y);
+            }
+        }
+        for (int y = 0; y < height; ++y) {
+            const uint8_t* kind = kinds.data() + static_cast<size_t>(y) * width;
+            for (int x = 0; x < width; ++x) {
+                if (kind[x] != Dark)
+                    continue;
+                uint32_t label = parts.at(static_cast<size_t>(y) * width + x);
+                auto border = [&](bool inside, ptrdiff_t step) {
+                    uint8_t beside = inside ? kind[x + step] : static_cast<uint8_t>(Nothing);
+                    if (beside != Dark)
+                        parts.borders(label, beside == Nothing);
+                };
+                border(x > 0, -1);
+                border(x + 1 < width, 1);
+                border(y > 0, -static_cast<ptrdiff_t>(width));
+                border(y + 1 < height, width);
+            }
+        }
+        parts.finish();
+    }
+};
+
+static void cookArt(const MlxDarkPixels& source, uint32_t* result, int stride)
+{
+    const int width = source.width;
+    const int height = source.height;
+    ArtMap map(source);
+    const auto& kinds = map.kinds;
+    const auto& parts = map.parts;
+    std::vector<Pixel> row(width);
+    Remembered<lifted> lift;
+    Remembered<raised> raise;
+    for (int y = 0; y < height; ++y) {
+        readRow(source, y, row.data());
+        uint32_t* to = result + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < width; ++x) {
+            const Pixel& p = row[x];
+            if (!p.a) {
+                to[x] = 0;
+                continue;
+            }
+            uint32_t rgb = static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b;
+            size_t i = static_cast<size_t>(y) * width + x;
+            if (kinds[i] == ArtMap::Dark) {
+                auto place = parts.place(i);
+                rgb = place == DarkParts::Open ? lift(rgb) : place == DarkParts::Mixed ? raise(rgb) : rgb;
+            } else if (kinds[i] == ArtMap::Nothing) {
+                // A rim's faintest pixel: as the one beside it.
+                rgb = lift(rgb);
+                for (ptrdiff_t step : { x ? ptrdiff_t(-1) : 0, x + 1 < width ? ptrdiff_t(1) : 0, y ? -ptrdiff_t(width) : 0, y + 1 < height ? ptrdiff_t(width) : 0 }) {
+                    if (kinds[i + step] == ArtMap::Dark && parts.place(i + step) != DarkParts::Open)
+                        rgb = raise(static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b);
+                }
+            }
+            to[x] = swappedIf(premultiplied(rgb, p.a), source.swapped);
+        }
+    }
+}
+
+// Line art that is painted anew all the time (a canvas in motion): each
+// colour by itself.
+static void cookArtQuickly(const MlxDarkPixels& source, uint32_t* result, int stride)
+{
+    Remembered<lifted> lift;
+    std::vector<Pixel> row(source.width);
+    for (int y = 0; y < source.height; ++y) {
+        readRow(source, y, row.data());
+        const uint32_t* from = source.words + static_cast<size_t>(y) * source.stride;
+        uint32_t* to = result + static_cast<size_t>(y) * stride;
+        uint32_t last = 0;
+        uint32_t made = 0;
+        for (int x = 0; x < source.width; ++x) {
+            if (from[x] != last) {
+                last = from[x];
+                const Pixel& p = row[x];
+                made = swappedIf(premultiplied(lift(static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b), p.a), source.swapped);
+            }
+            to[x] = made;
+        }
+    }
+}
+
+MlxDarkInks mlxDarkInks(const MlxDarkPixels& source)
+{
+    MlxDarkInks result;
+    if (source.opaque || source.width <= 0 || source.height <= 0)
+        return result;
+    ArtMap map(source);
+    struct Vote {
+        uint32_t color { 0 };
+        uint32_t count[3] { 0, 0, 0 };
+        uint32_t all() const { return count[0] + count[1] + count[2]; }
+    };
+    std::vector<Vote> votes;
+    std::vector<Pixel> row(source.width);
+    for (int y = 0; y < source.height; ++y) {
+        readRow(source, y, row.data());
+        for (int x = 0; x < source.width; ++x) {
+            size_t i = static_cast<size_t>(y) * source.width + x;
+            const Pixel& p = row[x];
+            if (map.kinds[i] != ArtMap::Dark || p.a < 250)
+                continue;
+            uint32_t rgb = static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b;
+            Vote* vote = nullptr;
+            for (auto& known : votes) {
+                if (apart(known.color, rgb) <= 6) {
+                    vote = &known;
+                    break;
+                }
+            }
+            if (!vote) {
+                if (votes.size() >= 64)
+                    continue;
+                votes.push_back({ rgb });
+                vote = &votes.back();
+            }
+            ++vote->count[static_cast<int>(map.parts.place(i))];
+        }
+    }
+    std::sort(votes.begin(), votes.end(), [](const Vote& one, const Vote& other) { return one.all() > other.all(); });
+    for (auto& vote : votes) {
+        if (result.count == MlxDarkInks::most)
+            break;
+        // (In doubt the line that would vanish decides.)
+        auto place = vote.count[0] * 4 >= vote.all() ? MlxDarkInks::Place::Open : vote.count[1] >= vote.count[2] ? MlxDarkInks::Place::Mixed : MlxDarkInks::Place::Inside;
+        result.inks[result.count++] = { vote.color, place };
+    }
+    return result;
+}
+
+// --- Things photographed on white ----------------------------------------
+
+// The light behind a dark thing: a soft grey, strongest in the middle,
+// nothing at the picture's edge.
+class Backlight {
+public:
+    Backlight(int width, int height, int strength)
+        : m_across(profile(width))
+        , m_down(profile(height))
+        , m_strength(strength)
+    {
+    }
+
+    int at(int x, int y) const { return m_across[x] * m_down[y] / 255 * m_strength / 255; }
+
+    // The premultiplied WORD (0xAARRGGBB) over it.
+    static uint32_t under(uint32_t word, int light)
+    {
+        int rest = 255 - static_cast<int>(word >> 24);
+        if (!rest || !light)
+            return word;
+        light = light * rest / 255;
+        return word + (static_cast<uint32_t>(light) << 24 | static_cast<uint32_t>(light * 84 / 255) << 16 | static_cast<uint32_t>(light * 88 / 255) << 8 | static_cast<uint32_t>(light * 101 / 255));
+    }
+
+private:
+    static std::vector<uint8_t> profile(int length)
+    {
+        std::vector<uint8_t> result(length);
+        float edge = std::max(2.f, length * 0.4f);
+        for (int i = 0; i < length; ++i) {
+            float t = std::min(1.f, std::min(i + 0.5f, length - i - 0.5f) / edge);
+            result[i] = static_cast<uint8_t>(255 * t * t * (3 - 2 * t));
+        }
+        return result;
+    }
+
+    std::vector<uint8_t> m_across;
+    std::vector<uint8_t> m_down;
+    int m_strength;
+};
+
+// The white around the thing found from the picture's edge inwards, with
+// the soft shadow that lies on it; true when the thing's outline is clear.
+static bool findGround(const std::vector<Pixel>& pixels, int width, int height, const uint8_t paper[3], std::vector<uint8_t>& ground)
+{
+    const size_t count = pixels.size();
+    const int low = std::min(paper[0], std::min(paper[1], paper[2]));
+    enum : uint8_t { Thing = 0, White = 1, Shadow = 2 };
+    ground.assign(count, Thing);
+    auto least = [&](size_t i) { return std::min(pixels[i].r, std::min(pixels[i].g, pixels[i].b)); };
+    auto most = [&](size_t i) { return std::max(pixels[i].r, std::max(pixels[i].g, pixels[i].b)); };
+    std::vector<uint32_t> stack;
+    // First what is the paper's very white, then what is nearly: a JPEG's
+    // dirt beside the thing.
+    auto flood = [&](int tolerance) {
+        auto enter = [&](size_t i) {
+            if (ground[i] == Thing && least(i) >= low - tolerance && most(i) - least(i) <= tolerance + 3) {
+                ground[i] = White;
+                stack.push_back(static_cast<uint32_t>(i));
+            }
+        };
+        for (int x = 0; x < width; ++x) {
+            enter(x);
+            enter(count - width + x);
+        }
+        for (int y = 0; y < height; ++y) {
+            enter(static_cast<size_t>(y) * width);
+            enter(static_cast<size_t>(y) * width + width - 1);
+        }
+        while (!stack.empty()) {
+            size_t i = stack.back();
+            stack.pop_back();
+            int x = static_cast<int>(i % width);
+            if (x > 0)
+                enter(i - 1);
+            if (x + 1 < width)
+                enter(i + 1);
+            if (i >= static_cast<size_t>(width))
+                enter(i - width);
+            if (i + width < count)
+                enter(i + width);
+        }
+    };
+    flood(3);
+    std::vector<uint8_t> certain(ground);
+    for (size_t i = 0; i < count; ++i) {
+        if (ground[i])
+            stack.push_back(static_cast<uint32_t>(i));
+    }
+    flood(9);
+    // (Where the second went further by more than such dirt does, it is in
+    // something white: a mattress, a basin. That is not cut out.)
+    size_t broad = 0;
+    for (int y = 3; y + 3 < height; ++y) {
+        for (int x = 3; x + 3 < width; ++x) {
+            size_t i = static_cast<size_t>(y) * width + x;
+            auto further = [&](size_t j) { return ground[j] && !certain[j]; };
+            broad += further(i) && further(i - 3) && further(i + 3) && further(i - 3 * width) && further(i + 3 * width) && further(i - 2 - 2 * width) && further(i + 2 + 2 * width);
+        }
+    }
+    if (broad * 2500 > count)
+        return false;
+    // What is left over of the dirt: specks.
+    std::vector<uint32_t> rim;
+    std::vector<uint8_t> seen(count);
+    for (size_t i = 0; i < count; ++i) {
+        if (!ground[i])
+            continue;
+        int x = static_cast<int>(i % width);
+        for (ptrdiff_t step : { x + 1 < width ? ptrdiff_t(1) : 0, x ? ptrdiff_t(-1) : 0, i + width < count ? ptrdiff_t(width) : 0, i >= static_cast<size_t>(width) ? -ptrdiff_t(width) : 0 }) {
+            size_t start = i + step;
+            if (ground[start] || seen[start])
+                continue;
+            constexpr size_t speck = 14;
+            std::vector<uint32_t> found { static_cast<uint32_t>(start) };
+            seen[start] = 1;
+            int darkest = 255;
+            for (size_t at = 0; at < found.size() && found.size() <= speck; ++at) {
+                size_t j = found[at];
+                darkest = std::min<int>(darkest, least(j));
+                int column = static_cast<int>(j % width);
+                for (int down = -1; down <= 1; ++down) {
+                    for (int across = -1; across <= 1; ++across) {
+                        if (column + across < 0 || column + across >= width || (!down && !across))
+                            continue;
+                        ptrdiff_t next = static_cast<ptrdiff_t>(j) + down * static_cast<ptrdiff_t>(width) + across;
+                        if (next < 0 || static_cast<size_t>(next) >= count || ground[next] || seen[next])
+                            continue;
+                        seen[next] = 1;
+                        found.push_back(static_cast<uint32_t>(next));
+                    }
+                }
+            }
+            if (found.size() <= speck && darkest > 190) {
+                for (uint32_t j : found)
+                    ground[j] = White;
+            }
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (ground[i] != White)
+            continue;
+        int x = static_cast<int>(i % width);
+        if ((x && !ground[i - 1]) || (x + 1 < width && !ground[i + 1]) || (i >= static_cast<size_t>(width) && !ground[i - width]) || (i + width < count && !ground[i + width]))
+            rim.push_back(static_cast<uint32_t>(i));
+    }
+
+    // A shadow: grey, darker by little steps.
+    std::vector<uint32_t> front = rim;
+    size_t shadow = 0;
+    while (!front.empty() && shadow * 6 < count) {
+        std::vector<uint32_t> next;
+        for (uint32_t i : front) {
+            int x = static_cast<int>(i % width);
+            int here = least(i);
+            auto grow = [&](bool inside, size_t to) {
+                if (!inside || ground[to] != Thing)
+                    return;
+                int there = least(to);
+                if (most(to) - there > 14 || there < 110 || there > here + 1 || here - there > 6)
+                    return;
+                ground[to] = Shadow;
+                ++shadow;
+                next.push_back(static_cast<uint32_t>(to));
+            };
+            grow(x > 0, static_cast<size_t>(i) - 1);
+            grow(x + 1 < width, static_cast<size_t>(i) + 1);
+            grow(i >= static_cast<uint32_t>(width), static_cast<size_t>(i) - width);
+            grow(static_cast<size_t>(i) + width < count, static_cast<size_t>(i) + width);
+        }
+        front.swap(next);
+    }
+    if (shadow * 6 >= count)
+        return false;
+
+    // The outline: two pixels into the thing it must be another colour
+    // than the ground beside it, nearly all the way round (a white shirt's
+    // is not: the ground would have run into it).
+    size_t outline = 0, clear = 0;
+    for (int y = 2; y + 2 < height; ++y) {
+        for (int x = 2; x + 2 < width; ++x) {
+            size_t i = static_cast<size_t>(y) * width + x;
+            if (ground[i] != Thing || !(ground[i - 1] | ground[i + 1] | ground[i - width] | ground[i + width]))
+                continue;
+            ++outline;
+            int beside = ground[i - 1] ? least(i - 1) : ground[i + 1] ? least(i + 1) : ground[i - width] ? least(i - width) : least(i + width);
+            int darkest = least(i);
+            for (int down = -2; down <= 2; ++down) {
+                for (int across = -2; across <= 2; ++across) {
+                    size_t j = i + static_cast<ptrdiff_t>(down) * width + across;
+                    if (ground[j] == Thing)
+                        darkest = std::min<int>(darkest, least(j));
+                }
+            }
+            clear += beside - darkest >= 26;
+        }
+    }
+    // (Much shadow and an outline with gaps: a white bed's folds.)
+    return outline && clear * 100 >= outline * (shadow * 33 > count ? 98 : 93);
+}
+
+enum : uint8_t { Writing = 1, Rim = 2 };
+
+// The writing beside a thing (a chart's numbers, a caption): many small
+// dark parts without a colour. It turns as a drawing's.
+static void findWriting(const std::vector<Pixel>& pixels, int width, int height, const std::vector<uint8_t>& ground, std::vector<uint8_t>& kinds)
+{
+    const size_t count = pixels.size();
+    kinds.assign(count, 0);
+    const size_t largest = std::max<size_t>(12, count / 300);
+    const int tallest = std::max(10, height / 7);
+    std::vector<uint8_t> seen(count);
+    std::vector<uint32_t> part;
+    std::vector<uint32_t> writing;
+    unsigned parts = 0;
+    for (size_t start = 0; start < count; ++start) {
+        if (ground[start] || seen[start])
+            continue;
+        part.assign(1, static_cast<uint32_t>(start));
+        seen[start] = 1;
+        int top = height, bottom = 0, darkest = 255, colored = 0;
+        for (size_t at = 0; at < part.size(); ++at) {
+            size_t i = part[at];
+            int x = static_cast<int>(i % width);
+            int y = static_cast<int>(i / width);
+            top = std::min(top, y);
+            bottom = std::max(bottom, y);
+            const Pixel& p = pixels[i];
+            int least = std::min(p.r, std::min(p.g, p.b));
+            int most = std::max(p.r, std::max(p.g, p.b));
+            darkest = std::min(darkest, most);
+            colored += most - least > 48;
+            for (int down = -1; down <= 1; ++down) {
+                for (int across = -1; across <= 1; ++across) {
+                    int column = x + across, line = y + down;
+                    if (column < 0 || column >= width || line < 0 || line >= height)
+                        continue;
+                    size_t next = static_cast<size_t>(line) * width + column;
+                    if (!ground[next] && !seen[next]) {
+                        seen[next] = 1;
+                        part.push_back(static_cast<uint32_t>(next));
+                    }
+                }
+            }
+        }
+        if (part.size() <= largest && bottom - top < tallest && darkest < 150 && static_cast<size_t>(colored) * 4 < part.size()) {
+            ++parts;
+            writing.insert(writing.end(), part.begin(), part.end());
+        }
+    }
+    if (parts < 8)
+        return;
+    for (uint32_t i : writing)
+        kinds[i] = Writing;
+}
+
+// The thing's pixels within two of the ground.
+static void findRim(int width, int height, const std::vector<uint8_t>& ground, std::vector<uint8_t>& kinds)
+{
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            size_t i = static_cast<size_t>(y) * width + x;
+            if (!ground[i] || (x && x + 1 < width && y && y + 1 < height && ground[i - 1] && ground[i + 1] && ground[i - width] && ground[i + width]))
+                continue;
+            for (int down = std::max(0, y - 2); down <= std::min(height - 1, y + 2); ++down) {
+                int reach = 2 - std::abs(down - y);
+                for (int across = std::max(0, x - reach); across <= std::min(width - 1, x + reach); ++across)
+                    kinds[static_cast<size_t>(down) * width + across] |= Rim;
+            }
+        }
+    }
+}
+
+static void cookThing(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, uint32_t* result, int stride)
+{
+    const int width = source.width;
+    const int height = source.height;
+    Backlight backlight(width, height, recipe.light);
+    std::vector<Pixel> pixels(static_cast<size_t>(width) * height);
+    for (int y = 0; y < height; ++y)
+        readRow(source, y, pixels.data() + static_cast<size_t>(y) * width, recipe.onPaper);
+    if (recipe.transparent) {
+        for (int y = 0; y < height; ++y) {
+            uint32_t* to = result + static_cast<size_t>(y) * stride;
+            for (int x = 0; x < width; ++x) {
+                const Pixel& p = pixels[static_cast<size_t>(y) * width + x];
+                to[x] = swappedIf(Backlight::under(premultiplied(static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b, p.a), backlight.at(x, y)), source.swapped);
+            }
+        }
+        return;
+    }
+    std::vector<uint8_t> ground;
+    const bool found = findGround(pixels, width, height, recipe.paper, ground);
+    std::vector<uint8_t> kinds;
+    if (found) {
+        findWriting(pixels, width, height, ground, kinds);
+        findRim(width, height, ground, kinds);
+    }
+    const int low = std::min(recipe.paper[0], std::min(recipe.paper[1], recipe.paper[2])) - 4;
+    for (int y = 0; y < height; ++y) {
+        uint32_t* to = result + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < width; ++x) {
+            size_t i = static_cast<size_t>(y) * width + x;
+            const Pixel& p = pixels[i];
+            uint32_t rgb = static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b;
+            if (!found) {
+                // No clear outline: the whole a good deal darker.
+                int alpha = 184;
+                if (!source.opaque)
+                    alpha = alpha * channelsOf(source.words[static_cast<size_t>(y) * source.stride + x], source.swapped).a / 255;
+                to[x] = swappedIf(premultiplied(rgb, alpha), source.swapped);
+                continue;
+            }
+            if (kinds[i] & Writing) {
+                to[x] = swappedIf(turned(p.r, p.g, p.b), source.swapped);
+                continue;
+            }
+            uint32_t word;
+            int least = std::min(p.r, std::min(p.g, p.b));
+            if (ground[i]) {
+                // The ground: nothing; its shadow: black, as much as it darkens.
+                word = static_cast<uint32_t>(std::max(0, (low - least) * 255 / low)) << 24;
+            } else {
+                word = 0xff000000 | rgb;
+                if (!(kinds[i] & Rim)) {
+                    to[x] = swappedIf(word, source.swapped);
+                    continue;
+                }
+                // Its rim is thing and ground mixed: the thing's colour (the
+                // darkest near by), as much as there is of it.
+                const Pixel* inner = &p;
+                int darkest = least;
+                for (int down = std::max(0, y - 2); down <= std::min(height - 1, y + 2); ++down) {
+                    for (int across = std::max(0, x - 2); across <= std::min(width - 1, x + 2); ++across) {
+                        size_t j = static_cast<size_t>(down) * width + across;
+                        if (ground[j])
+                            continue;
+                        const Pixel& other = pixels[j];
+                        int value = std::min(other.r, std::min(other.g, other.b));
+                        if (value < darkest) {
+                            darkest = value;
+                            inner = &other;
+                        }
+                    }
+                }
+                if (darkest < low - 24 && least > darkest) {
+                    int alpha = std::clamp((low - least) * 255 / (low - darkest), 0, 255);
+                    word = premultiplied(static_cast<uint32_t>(inner->r) << 16 | inner->g << 8 | inner->b, alpha);
+                }
+            }
+            to[x] = swappedIf(Backlight::under(word, backlight.at(x, y)), source.swapped);
+        }
+    }
+}
+
+// --- The rest --------------------------------------------------------------
+
+// The pattern's steps from its mean, a little smaller: the eye sees them
+// better in the dark.
+static uint32_t darkenedPattern(int r, int g, int b, const MlxDarkRecipe& recipe)
+{
+    auto step = [&](int value, int shift) {
+        int mean = (recipe.mean >> shift) & 255;
+        int color = (recipe.color >> shift) & 255;
+        return static_cast<uint32_t>(std::clamp(color + (value - mean) * 7 / 10, 0, 255)) << shift;
+    };
+    return step(r, 16) | step(g, 8) | step(b, 0);
+}
+
+static void cookEach(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, uint32_t* result, int stride)
+{
+    using Way = MlxDarkRecipe::Way;
+    std::vector<Pixel> row(source.width);
+    for (int y = 0; y < source.height; ++y) {
+        readRow(source, y, row.data());
+        uint32_t* to = result + static_cast<size_t>(y) * stride;
+        for (int x = 0; x < source.width; ++x) {
+            const Pixel& p = row[x];
+            uint32_t word = 0;
+            if (recipe.way == Way::Darken) {
+                word = premultiplied(darkenedPattern(p.r, p.g, p.b, recipe), p.a);
+            } else if (recipe.way == Way::Tint)
+                word = premultiplied(recipe.color & 0xffffff, p.a);
+            else {
+                // (A plate: the code on white.)
+                uint32_t rest = 255 - p.a;
+                word = premultiplied(static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b, p.a) + (rest << 24 | rest << 16 | rest << 8 | rest);
+            }
+            to[x] = swappedIf(word, source.swapped);
+        }
+    }
+}
+
+void mlxCookDarkPixels(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, uint32_t* result, int stride)
+{
+    using Way = MlxDarkRecipe::Way;
+    switch (recipe.way) {
+    case Way::Turn:
+        cookDrawing(source, recipe, result, stride);
+        break;
+    case Way::Lift:
+        if (recipe.quick)
+            cookArtQuickly(source, result, stride);
+        else
+            cookArt(source, result, stride);
+        break;
+    case Way::CutOut:
+        cookThing(source, recipe, result, stride);
+        break;
+    case Way::Darken:
+    case Way::Tint:
+    case Way::Plate:
+        cookEach(source, recipe, result, stride);
+        break;
+    case Way::Leave:
+    case Way::Calm:
+    case Way::Flat:
+        break;
+    }
+}
+
+uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe& recipe, uint32_t ground, const MlxDarkInks* inks)
+{
+    int r = (color >> 16) & 255;
+    int g = (color >> 8) & 255;
+    int b = color & 255;
+    uint32_t rgb = color & 0xffffff;
+    switch (recipe.way) {
+    case MlxDarkRecipe::Way::Lift: {
+        auto place = MlxDarkInks::Place::Open;
+        for (int i = 0; inks && i < inks->count; ++i) {
+            if (apart(inks->inks[i].color, rgb) <= 8) {
+                place = inks->inks[i].place;
+                break;
+            }
+        }
+        rgb = place == MlxDarkInks::Place::Open ? lifted(r, g, b) : place == MlxDarkInks::Place::Mixed ? raised(r, g, b) : rgb;
+        break;
+    }
+    case MlxDarkRecipe::Way::Turn: {
+        // (Its paper is the ground now, opaque: what a shape covers stays
+        // covered.)
+        uint32_t made = turned(r, g, b);
+        uint32_t rest = 255 - (made >> 24);
+        rgb = (((made >> 16) & 255) + ((ground >> 16) & 255) * rest / 255) << 16 | (((made >> 8) & 255) + ((ground >> 8) & 255) * rest / 255) << 8 | ((made & 255) + (ground & 255) * rest / 255);
+        break;
+    }
+    case MlxDarkRecipe::Way::Darken:
+        rgb = darkenedPattern(r, g, b, recipe);
+        break;
+    case MlxDarkRecipe::Way::Tint:
+        rgb = recipe.color & 0xffffff;
+        break;
+    default:
+        break;
+    }
+    return (color & 0xff000000) | rgb;
+}
+
+const char* mlxDarkNatureName(MlxDarkNature nature)
+{
+    static const char* const names[] = { "unknown", "photo", "drawing", "thing", "art", "cutout", "texture", "shade", "veil", "plain", "code", "empty" };
+    return names[static_cast<int>(nature)];
+}
+
+const char* mlxDarkWayName(MlxDarkRecipe::Way way)
+{
+    static const char* const names[] = { "leave", "calm", "lift", "turn", "cut-out", "darken", "tint", "plate", "flat" };
+    return names[static_cast<int>(way)];
+}
+
+} // namespace WebCore

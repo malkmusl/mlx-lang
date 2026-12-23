@@ -1,0 +1,685 @@
+// The pictures of a page that is painted dark (MlxDarkImages.h).
+#include "config.h"
+#include "MlxDarkImages.h"
+
+#include "MlxDarkColors.h"
+#include "MlxDarkPixels.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <list>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+#include <skia/core/SkBitmap.h>
+#include <skia/core/SkCanvas.h>
+#include <skia/core/SkImageGenerator.h>
+#include <skia/core/SkPicture.h>
+#include <skia/core/SkPictureRecorder.h>
+#include <skia/core/SkPixmap.h>
+#include <skia/utils/SkNWayCanvas.h>
+#include "src/shaders/SkImageShader.h"
+#include "src/shaders/SkLocalMatrixShader.h"
+#include "src/shaders/SkPictureShader.h"
+#include "src/shaders/SkShaderBase.h"
+WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+
+namespace WebCore {
+
+using Kind = MlxDarkImageVerdict::Kind;
+using Way = MlxDarkRecipe::Way;
+using Clock = std::chrono::steady_clock;
+
+// --- Counters ------------------------------------------------------------
+
+static std::atomic<uint64_t> looks;
+static std::atomic<uint64_t> lookNanoseconds;
+static std::atomic<uint64_t> changes;
+static std::atomic<uint64_t> changeNanoseconds;
+
+class Timed {
+public:
+    Timed(std::atomic<uint64_t>& count, std::atomic<uint64_t>& time)
+        : m_time(time)
+        , m_start(Clock::now())
+    {
+        count.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~Timed() { m_time.fetch_add(static_cast<uint64_t>(std::chrono::nanoseconds(Clock::now() - m_start).count()), std::memory_order_relaxed); }
+
+private:
+    std::atomic<uint64_t>& m_time;
+    Clock::time_point m_start;
+};
+
+// --- Pixels --------------------------------------------------------------
+
+// The pixels of IMAGE, when they are in memory as 8-bit colours.
+static bool pixelsOf(const SkImage& image, MlxDarkPixels& result)
+{
+    SkPixmap map;
+    if (!image.peekPixels(&map) || map.width() < 1 || map.height() < 1 || map.rowBytes() % 4)
+        return false;
+    if (map.colorType() != kBGRA_8888_SkColorType && map.colorType() != kRGBA_8888_SkColorType)
+        return false;
+    result = { static_cast<const uint32_t*>(map.addr()), map.width(), map.height(), static_cast<int>(map.rowBytes() / 4), map.colorType() == kRGBA_8888_SkColorType, map.alphaType() != kUnpremul_SkAlphaType, map.isOpaque() };
+    return true;
+}
+
+static uint32_t wordOf(const SkColor4f& color) { return color.toSkColor() & 0xffffff; }
+static SkColor4f colorOf(uint32_t word) { return SkColor4f::FromColor(0xff000000 | word); }
+
+// --- A changed picture ---------------------------------------------------
+
+// Made on the thread that needs it first; the others wait. The original is
+// let go then.
+class Changed : public SkRefCnt {
+public:
+    Changed(sk_sp<const SkImage> source, const MlxDarkRecipe& recipe)
+        : m_info(SkImageInfo::Make(source->dimensions(), source->colorType(), kPremul_SkAlphaType, source->refColorSpace()))
+        , m_source(std::move(source))
+        , m_recipe(recipe)
+    {
+    }
+
+    const SkImageInfo& info() const { return m_info; }
+    size_t bytes() const { return m_info.computeMinByteSize(); }
+    bool isMade() const { return m_made.load(std::memory_order_acquire); }
+
+    // Empty when there is no memory for it.
+    const SkBitmap& pixels()
+    {
+        if (isMade())
+            return m_pixels;
+        std::lock_guard lock(m_lock);
+        if (isMade())
+            return m_pixels;
+        Timed timed(changes, changeNanoseconds);
+        MlxDarkPixels source;
+        if (pixelsOf(*m_source, source) && m_pixels.tryAllocPixels(m_info)) {
+            mlxCookDarkPixels(source, m_recipe, m_pixels.getAddr32(0, 0), static_cast<int>(m_pixels.rowBytes() / 4));
+            m_pixels.setImmutable();
+        }
+        m_source = nullptr;
+        m_made.store(true, std::memory_order_release);
+        return m_pixels;
+    }
+
+private:
+    SkImageInfo m_info;
+    sk_sp<const SkImage> m_source;
+    MlxDarkRecipe m_recipe;
+    std::mutex m_lock;
+    std::atomic<bool> m_made { false };
+    SkBitmap m_pixels;
+};
+
+class ChangedGenerator final : public SkImageGenerator {
+public:
+    explicit ChangedGenerator(sk_sp<Changed> changed)
+        : SkImageGenerator(changed->info())
+        , m_changed(std::move(changed))
+    {
+    }
+
+private:
+    bool onGetPixels(const SkImageInfo& info, void* pixels, size_t rowBytes, const Options&) override
+    {
+        SkPixmap map;
+        return m_changed->pixels().peekPixels(&map) && map.readPixels(info, pixels, rowBytes);
+    }
+
+    sk_sp<Changed> m_changed;
+};
+
+// The image to paint: its pixels themselves once they are there.
+static sk_sp<SkImage> imageOf(const sk_sp<Changed>& changed)
+{
+    if (changed->isMade())
+        return changed->pixels().isNull() ? nullptr : changed->pixels().asImage();
+    return SkImages::DeferredFromGenerator(std::make_unique<ChangedGenerator>(changed));
+}
+
+// --- What is remembered --------------------------------------------------
+
+struct MlxDarkImageVerdict::Shapes {
+    MlxDarkRecipe recipe;
+    MlxDarkInks inks;
+    uint32_t ground;
+};
+
+// A canvas (or an animated picture) is looked at again, ever more seldom
+// while it stays what it is.
+struct Watch {
+    unsigned paints { 0 };
+    unsigned nextLook { 0 };
+    unsigned lookStep { 1 };
+    Clock::time_point lastLook;
+    Clock::time_point lastPaint;
+    // Paints that came soon after the one before.
+    unsigned hurried { 0 };
+    // What the last look said other than what holds.
+    MlxDarkNature doubt { MlxDarkNature::Unknown };
+};
+
+struct Entry {
+    uint64_t key;
+    MlxDarkLook look;
+    MlxDarkInks inks;
+    Watch watch;
+    struct Made {
+        MlxDarkRecipe recipe;
+        sk_sp<Changed> changed;
+        sk_sp<SkImage> image;
+    };
+    std::vector<Made> made;
+    // A vector image's verdicts, by the ground it lies on.
+    struct Shown {
+        uint32_t authorGround;
+        uint32_t ground;
+        std::unique_ptr<MlxDarkImageVerdict> verdict;
+    };
+    std::vector<Shown> shown;
+};
+
+// The kinds of keys, in the upper bits.
+static constexpr uint64_t bitmapKey = 0;
+static constexpr uint64_t canvasKey = 1ull << 62;
+static constexpr uint64_t vectorKey = 1ull << 63;
+
+class Memory {
+public:
+    static constexpr size_t mostEntries = 1024;
+    static constexpr uint64_t mostBytes = 64 << 20;
+
+    std::recursive_mutex lock;
+
+    // The entry of KEY as the last used, null when there is none.
+    Entry* find(uint64_t key)
+    {
+        auto found = m_index.find(key);
+        if (found == m_index.end())
+            return nullptr;
+        m_entries.splice(m_entries.begin(), m_entries, found->second);
+        return &*found->second;
+    }
+    Entry& add(uint64_t key)
+    {
+        m_entries.push_front({ });
+        m_entries.front().key = key;
+        m_index[key] = m_entries.begin();
+        while (m_entries.size() > mostEntries)
+            dropLast();
+        return m_entries.front();
+    }
+    void grew(uint64_t bytes)
+    {
+        m_bytes += bytes;
+        while (m_bytes > mostBytes && m_entries.size() > 1)
+            dropLast();
+    }
+    void clear()
+    {
+        m_entries.clear();
+        m_index.clear();
+        m_bytes = 0;
+    }
+    size_t size() const { return m_entries.size(); }
+    uint64_t bytes() const { return m_bytes; }
+
+private:
+    void dropLast()
+    {
+        for (auto& made : m_entries.back().made)
+            m_bytes -= made.changed->bytes();
+        m_index.erase(m_entries.back().key);
+        m_entries.pop_back();
+    }
+
+    std::list<Entry> m_entries;
+    std::unordered_map<uint64_t, std::list<Entry>::iterator> m_index;
+    uint64_t m_bytes { 0 };
+};
+
+static Memory& memory()
+{
+    static auto& memory = *new Memory;
+    return memory;
+}
+
+// --- The verdict -----------------------------------------------------------
+
+static float lightnessOf(const SkColor4f& color)
+{
+    auto linear = [](float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); };
+    return std::cbrt(0.2126f * linear(color.fR) + 0.7152f * linear(color.fG) + 0.0722f * linear(color.fB));
+}
+
+// Whether the ground was light and is dark.
+static bool isTurned(const MlxDarkImagePlace& place)
+{
+    if (place.authorGround == place.ground)
+        return false;
+    float author = lightnessOf(place.authorGround);
+    float now = lightnessOf(place.ground);
+    return now < 0.5f && author - now > 0.2f;
+}
+
+static MlxDarkSetting settingOf(const MlxDarkLook& look, const MlxDarkImagePlace& place, bool part)
+{
+    MlxDarkSetting setting;
+    setting.tiled = place.tiled;
+    setting.part = part;
+    setting.turned = true;
+    setting.authorGround = wordOf(place.authorGround);
+    setting.ground = wordOf(place.ground);
+    setting.meanAsGround = wordOf(mlxDarkColor({ look.mean[0], look.mean[1], look.mean[2], 1 }, MlxDarkRole::Section, place.authorGround, place.ground));
+    return setting;
+}
+
+static Kind kindOf(Way way)
+{
+    switch (way) {
+    case Way::Leave:
+        return Kind::Leave;
+    case Way::Calm:
+        return Kind::Calm;
+    case Way::Lift:
+        return Kind::Lift;
+    case Way::Turn:
+        return Kind::Turn;
+    case Way::CutOut:
+        return Kind::CutOut;
+    case Way::Darken:
+        return Kind::Darken;
+    case Way::Tint:
+        return Kind::Tint;
+    case Way::Plate:
+        return Kind::Plate;
+    case Way::Flat:
+        return Kind::Flat;
+    }
+    return Kind::Leave;
+}
+
+// The verdict without its picture.
+static MlxDarkImageVerdict verdictOf(const MlxDarkLook& look, const MlxDarkRecipe& recipe, const MlxDarkImagePlace& place)
+{
+    MlxDarkImageVerdict verdict;
+    verdict.kind = kindOf(recipe.way);
+    verdict.spread = look.spread;
+    verdict.authorColor = verdict.color = { look.mean[0], look.mean[1], look.mean[2], look.mean[3] };
+    auto of = [&](uint32_t word) {
+        verdict.color = colorOf(word);
+        verdict.color.fA = look.mean[3];
+    };
+    switch (recipe.way) {
+    case Way::Calm:
+        verdict.alpha = recipe.alpha;
+        verdict.color.fA *= recipe.alpha;
+        break;
+    case Way::Lift:
+        of(mlxCookDarkColor(recipe.mean, recipe, wordOf(place.ground)));
+        break;
+    case Way::Darken:
+    case Way::Tint:
+        of(recipe.color);
+        break;
+    case Way::Turn:
+    case Way::CutOut:
+        // The paper is gone: what is left lies on the ground.
+        if (!recipe.transparent) {
+            verdict.authorColor = { look.paper[0] / 255.f, look.paper[1] / 255.f, look.paper[2] / 255.f, 1 };
+            verdict.color = place.ground;
+            verdict.color.fA = 0;
+        }
+        break;
+    case Way::Plate:
+        verdict.color = SkColors::kWhite;
+        break;
+    case Way::Flat:
+        verdict.authorColor.fA = 1;
+        break;
+    case Way::Leave:
+        break;
+    }
+    return verdict;
+}
+
+// What takes too long to change, or too much memory, is only drawn darker.
+static void keepWithinReason(MlxDarkRecipe& recipe, int64_t pixels)
+{
+    int64_t most = recipe.way == Way::CutOut ? 6'000'000 : recipe.way == Way::Lift ? 12'000'000 : 24'000'000;
+    if (!recipe.changesPixels() || pixels <= most)
+        return;
+    if (recipe.way == Way::CutOut || recipe.way == Way::Turn) {
+        recipe.way = Way::Calm;
+        recipe.alpha = 0.72f;
+    } else
+        recipe.way = Way::Leave;
+}
+
+// A canvas' picture is another each time it is painted, its pixels the
+// canvas' own. What it is, is asked at its first paints, then ever more
+// seldom, and never more than four times a second; another answer counts
+// when it comes twice.
+static void lookAgain(Entry& entry, const MlxDarkPixels& pixels, bool isNew)
+{
+    constexpr std::chrono::milliseconds atLeast { 250 };
+    constexpr unsigned longestStep = 64;
+    auto& watch = entry.watch;
+    auto now = Clock::now();
+    if (!isNew && now - watch.lastPaint < std::chrono::milliseconds(100))
+        watch.hurried = std::min(watch.hurried + 1, 8u);
+    else if (watch.hurried)
+        --watch.hurried;
+    watch.lastPaint = now;
+    ++watch.paints;
+    bool blank = entry.look.nature == MlxDarkNature::Empty || entry.look.nature == MlxDarkNature::Plain;
+    if (!isNew && !(blank && now - watch.lastLook >= atLeast / 4) && (watch.paints < watch.nextLook || now - watch.lastLook < atLeast))
+        return;
+    MlxDarkLook look;
+    {
+        Timed timed(looks, lookNanoseconds);
+        look = mlxLookAtPixels(pixels);
+    }
+    watch.lastLook = now;
+    bool same = look.nature == entry.look.nature;
+    if (isNew || blank || same || watch.doubt == look.nature) {
+        entry.look = look;
+        watch.doubt = MlxDarkNature::Unknown;
+        watch.lookStep = same ? std::min(watch.lookStep * 2, longestStep) : 1;
+    } else {
+        watch.doubt = look.nature;
+        watch.lookStep = 1;
+    }
+    watch.nextLook = watch.paints + watch.lookStep;
+}
+
+MlxDarkImageVerdict mlxDarkImage(const SkImage& image, const SkRect& source, const MlxDarkImagePlace& place)
+{
+    MlxDarkImageVerdict unchanged;
+    // (No look at the pixels where nothing would come of it.)
+    unchanged.authorColor = unchanged.color = { 0.5f, 0.5f, 0.5f, image.isOpaque() ? 1.f : 0.25f };
+    unchanged.spread = 0.2f;
+    if (place.kind == MlxDarkNote::Video || !isTurned(place))
+        return unchanged;
+    MlxDarkPixels pixels;
+    if (!pixelsOf(image, pixels))
+        return unchanged;
+
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    const bool watched = place.kind == MlxDarkNote::Canvas && place.id;
+    const uint64_t key = watched ? canvasKey | place.id : bitmapKey | image.uniqueID();
+    auto* entry = memory.find(key);
+    if (watched) {
+        bool isNew = !entry;
+        if (isNew)
+            entry = &memory.add(key);
+        lookAgain(*entry, pixels, isNew);
+    } else if (!entry) {
+        entry = &memory.add(key);
+        Timed timed(looks, lookNanoseconds);
+        entry->look = mlxLookAtPixels(pixels);
+    }
+
+    auto& look = entry->look;
+    bool part = source.width() * source.height() * 2 < static_cast<float>(pixels.width) * pixels.height;
+    auto recipe = mlxDarkRecipe(look, settingOf(look, place, part));
+    if (watched) {
+        // A canvas is a page's own drawing, or none of ours: a game's or a
+        // photo editor's picture is not cut out, dimmed or painted over.
+        if (recipe.way == Way::CutOut || recipe.way == Way::Calm || recipe.way == Way::Plate)
+            recipe.way = Way::Leave;
+        recipe.quick = recipe.way == Way::Lift && entry->watch.hurried >= 4;
+    }
+    keepWithinReason(recipe, static_cast<int64_t>(pixels.width) * pixels.height);
+    auto verdict = verdictOf(look, recipe, place);
+    if (!recipe.changesPixels())
+        return verdict;
+    if (watched) {
+        verdict.image = imageOf(sk_make_sp<Changed>(sk_ref_sp(&image), recipe));
+        return verdict;
+    }
+    for (auto& made : entry->made) {
+        if (made.recipe == recipe) {
+            if (made.changed->isMade() && made.image->isLazyGenerated())
+                made.image = imageOf(made.changed);
+            verdict.image = made.image;
+            return verdict;
+        }
+    }
+    auto changed = sk_make_sp<Changed>(sk_ref_sp(&image), recipe);
+    auto made = imageOf(changed);
+    verdict.image = made;
+    entry->made.push_back({ recipe, changed, std::move(made) });
+    memory.grew(changed->bytes());
+    return verdict;
+}
+
+// --- Patterns ------------------------------------------------------------
+
+// A pattern's picture is one image, drawn once or a few times.
+class ImageReplacer final : public SkNWayCanvas {
+public:
+    ImageReplacer(SkCanvas& target, const SkRect& bounds, const MlxDarkImagePlace& place)
+        : SkNWayCanvas(static_cast<int>(std::ceil(bounds.fRight)), static_cast<int>(std::ceil(bounds.fBottom)))
+        , m_place(place)
+    {
+        addCanvas(&target);
+    }
+
+    MlxDarkImageVerdict verdict;
+    bool changed { false };
+
+private:
+    void onDrawImageRect2(const SkImage* image, const SkRect& source, const SkRect& destination, const SkSamplingOptions& sampling, const SkPaint* paint, SrcRectConstraint constraint) override
+    {
+        verdict = mlxDarkImage(*image, source, m_place);
+        changed |= !!verdict.image;
+        SkNWayCanvas::onDrawImageRect2(verdict.image ? verdict.image.get() : image, source, destination, sampling, paint, constraint);
+    }
+
+    MlxDarkImagePlace m_place;
+};
+
+MlxDarkImageVerdict mlxDarkImageShader(const SkShader& shader, const MlxDarkImagePlace& place, sk_sp<SkShader>& result)
+{
+    result = nullptr;
+    const auto* base = as_SB(&shader);
+    SkMatrix matrix = SkMatrix::I();
+    sk_sp<SkShader> held;
+    while (base->type() == SkShaderBase::ShaderType::kLocalMatrix) {
+        auto* wrapper = static_cast<const SkLocalMatrixShader*>(base);
+        matrix.preConcat(wrapper->localMatrix());
+        held = wrapper->wrappedShader();
+        base = as_SB(held.get());
+    }
+    if (base->type() == SkShaderBase::ShaderType::kImage) {
+        auto* own = static_cast<const SkImageShader*>(base);
+        auto image = own->image();
+        auto verdict = mlxDarkImage(*image, SkRect::Make(image->bounds()), place);
+        if (verdict.image)
+            result = verdict.image->makeShader(own->tileModeX(), own->tileModeY(), own->sampling(), &matrix);
+        return verdict;
+    }
+    if (base->type() == SkShaderBase::ShaderType::kPicture) {
+        auto* own = static_cast<const SkPictureShader*>(base);
+        auto picture = own->picture();
+        if (picture->approximateOpCount() <= 16) {
+            SkPictureRecorder recorder;
+            auto bounds = picture->cullRect();
+            ImageReplacer replacer(*recorder.beginRecording(bounds), bounds, place);
+            picture->playback(&replacer);
+            auto replaced = recorder.finishRecordingAsPicture();
+            if (replacer.changed) {
+                auto tile = own->tile();
+                result = replaced->makeShader(own->tileModeX(), own->tileModeY(), own->filter(), &matrix, &tile);
+            }
+            return replacer.verdict;
+        }
+    }
+    MlxDarkImageVerdict unchanged;
+    unchanged.authorColor = unchanged.color = { 0.5f, 0.5f, 0.5f, 0.25f };
+    unchanged.spread = 0.2f;
+    return unchanged;
+}
+
+// --- SVG images ------------------------------------------------------------
+
+uint64_t mlxDarkVectorImageKnown(uint64_t key)
+{
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    key |= vectorKey;
+    return memory.find(key) ? key : 0;
+}
+
+uint64_t mlxDarkRememberVectorImage(uint64_t key, const MlxDarkPixels& pixels)
+{
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    auto& entry = memory.add(key | vectorKey);
+    Timed timed(looks, lookNanoseconds);
+    entry.look = mlxLookAtPixels(pixels);
+    if (entry.look.nature == MlxDarkNature::Art)
+        entry.inks = mlxDarkInks(pixels);
+    return entry.key;
+}
+
+const MlxDarkImageVerdict* mlxDarkVectorImage(uint64_t id, const MlxDarkImagePlace& place)
+{
+    static const MlxDarkImageVerdict& unchanged = *new MlxDarkImageVerdict;
+    if (!isTurned(place))
+        return &unchanged;
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    auto* entry = memory.find(id);
+    if (!entry)
+        return nullptr;
+    uint32_t authorGround = wordOf(place.authorGround);
+    uint32_t ground = wordOf(place.ground);
+    for (auto& shown : entry->shown) {
+        if (shown.authorGround == authorGround && shown.ground == ground)
+            return shown.verdict.get();
+    }
+    auto& look = entry->look;
+    auto recipe = mlxDarkRecipe(look, settingOf(look, place, false));
+    // (Shapes have nothing to cut out, and a drawing's one colour is a
+    // drawing's.)
+    if (recipe.way == Way::CutOut || recipe.way == Way::Calm || recipe.way == Way::Plate)
+        recipe.way = Way::Leave;
+    if (recipe.way == Way::Flat)
+        recipe.way = Way::Turn;
+    auto verdict = std::make_unique<MlxDarkImageVerdict>(verdictOf(look, recipe, place));
+    if (recipe.way != Way::Leave)
+        verdict->shapes = std::make_shared<const MlxDarkImageVerdict::Shapes>(MlxDarkImageVerdict::Shapes { recipe, entry->inks, ground });
+    entry->shown.push_back({ authorGround, ground, std::move(verdict) });
+    return entry->shown.back().verdict.get();
+}
+
+SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const
+{
+    if (!shapes)
+        return color;
+    auto result = colorOf(mlxCookDarkColor(0xff000000 | wordOf(color), shapes->recipe, shapes->ground, &shapes->inks));
+    result.fA = color.fA;
+    return result;
+}
+
+// (A colour matrix, the nearest to it: the darkest lighter by a part of
+// what is missing to white, or lightness turned round, hue kept.)
+sk_sp<SkColorFilter> MlxDarkImageVerdict::filter() const
+{
+    if (!shapes)
+        return nullptr;
+    if (shapes->recipe.way == Way::Lift) {
+        constexpr float more = 0.35f;
+        const float matrix[20] = {
+            1 - more, 0, 0, 0, more,
+            0, 1 - more, 0, 0, more,
+            0, 0, 1 - more, 0, more,
+            0, 0, 0, 1, 0,
+        };
+        return SkColorFilters::Matrix(matrix);
+    }
+    auto ground = colorOf(shapes->recipe.way == Way::Turn ? shapes->ground : shapes->recipe.color);
+    float low = std::min({ ground.fR, ground.fG, ground.fB });
+    float range = shapes->recipe.way == Way::Turn ? 0.92f - low : 0.3f;
+    // c - luma + (ground at luma 1, light at luma 0)
+    float r = -0.2126f * (1 + range), g = -0.7152f * (1 + range), b = -0.0722f * (1 + range);
+    const float matrix[20] = {
+        1 + r, g, b, 0, ground.fR + range,
+        r, 1 + g, b, 0, ground.fG + range,
+        r, g, 1 + b, 0, ground.fB + range,
+        0, 0, 0, 1, 0,
+    };
+    return SkColorFilters::Matrix(matrix);
+}
+
+const MlxDarkPictures mlxDarkPictures { mlxDarkImage, mlxDarkImageShader, mlxDarkVectorImage };
+
+// --- The rest ----------------------------------------------------------------
+
+static thread_local const SkCanvas* darkCanvas;
+
+const SkCanvas* mlxDarkCanvas() { return darkCanvas; }
+void mlxSetDarkCanvas(const SkCanvas* canvas) { darkCanvas = canvas; }
+
+static thread_local bool compositedDark;
+
+MlxDarkCompositedImages::MlxDarkCompositedImages(bool dark)
+    : m_before(compositedDark)
+{
+    compositedDark = dark;
+}
+
+MlxDarkCompositedImages::~MlxDarkCompositedImages() { compositedDark = m_before; }
+
+sk_sp<SkImage> MlxDarkCompositedImages::changed(const sk_sp<SkImage>& image)
+{
+    if (!compositedDark || !image)
+        return nullptr;
+    MlxDarkImagePlace place;
+    place.ground = mlxDarkColor(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
+    return mlxDarkImage(*image, SkRect::Make(image->bounds()), place).image;
+}
+
+bool mlxDarkIcon(uint32_t* pixels, int width, int height, int stride, SkColor ground)
+{
+    MlxDarkImagePlace place;
+    place.ground = SkColor4f::FromColor(ground);
+    if (!isTurned(place))
+        return false;
+    MlxDarkPixels icon { pixels, width, height, stride };
+    auto look = mlxLookAtPixels(icon);
+    auto recipe = mlxDarkRecipe(look, settingOf(look, place, false));
+    // (Half of it dark at least: a colourful sign with a dark line is seen.)
+    if (recipe.way != Way::Lift || look.dark < 0.5f)
+        return false;
+    std::vector<uint32_t> result(static_cast<size_t>(width) * height);
+    mlxCookDarkPixels(icon, recipe, result.data(), width);
+    for (int y = 0; y < height; ++y)
+        std::copy_n(result.data() + static_cast<size_t>(y) * width, width, pixels + static_cast<size_t>(y) * stride);
+    return true;
+}
+
+void mlxDarkImagesForget()
+{
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    memory.clear();
+}
+
+MlxDarkImagesCount mlxDarkImagesCount()
+{
+    auto& memory = WebCore::memory();
+    std::lock_guard lock(memory.lock);
+    return { looks.load(), lookNanoseconds.load() / 1e6, changes.load(), changeNanoseconds.load() / 1e6, static_cast<unsigned>(memory.size()), memory.bytes() };
+}
+
+} // namespace WebCore

@@ -1,0 +1,152 @@
+// What a picture is, told from its pixels, and what a dark page makes of
+// it: the plain functions behind MlxDarkImages.h, without Skia or WebCore
+// (tests/dark/images.cpp runs them on pictures of its own).
+//
+//     MlxDarkPixels pixels { words, width, height, stride };
+//     MlxDarkLook look = mlxLookAtPixels(pixels);     // 0.05 to 0.3 ms
+//     MlxDarkRecipe recipe = mlxDarkRecipe(look, setting);
+//     if (recipe.changesPixels())
+//         mlxCookDarkPixels(pixels, recipe, result, width);
+#pragma once
+
+#include <stdint.h>
+
+namespace WebCore {
+
+// A picture's part: WORDS of ARGB (0xAARRGGBB, or 0xAABBGGRR when SWAPPED),
+// STRIDE words a row.
+struct MlxDarkPixels {
+    const uint32_t* words;
+    int width;
+    int height;
+    int stride;
+    bool swapped { false };
+    bool premultiplied { true };
+    bool opaque { false };
+};
+
+// What it shows.
+enum class MlxDarkNature : uint8_t {
+    Unknown, // In doubt: treated as a photo.
+    Photo, // Opaque, no plain light ground.
+    Drawing, // Lines, letters, areas of few colours on white paper.
+    Thing, // Something with a photo's shades on a white ground.
+    Art, // Lines and areas of few colours on transparency.
+    Cutout, // Something with a photo's shades on transparency.
+    Texture, // Light all over with little in it.
+    Shade, // Black fading away (a shadow, a dimming gradient).
+    Veil, // White fading away (the page's ground over something).
+    Plain, // One colour.
+    Code, // Black and white modules or bars for a scanner.
+    Empty, // Nothing to see.
+};
+
+struct MlxDarkLook {
+    MlxDarkNature nature { MlxDarkNature::Unknown };
+    // White paper with a transparent margin: all here is said of it lying
+    // on white.
+    bool onPaper { false };
+    // The white ground: its channels' mean, 235 to 255.
+    uint8_t paper[3] { 255, 255, 255 };
+    // The whole's mean colour (unpremultiplied) and coverage, 0 to 1, and
+    // how its lightness (OKLab) varies.
+    float mean[4] { 0, 0, 0, 0 };
+    float lightness { 0 };
+    float spread { 0 };
+    // Of what is not transparent or paper: the parts darker than readable
+    // on a dark ground, in between, and light, and the part with colour.
+    float black { 0 }; // the darkest of the dark
+    float dark { 0 };
+    float middle { 0 };
+    float light { 0 };
+    float colored { 0 };
+    // What it was told from (tests print them).
+    float paperShare { 0 };
+    float paperBorder { 0 };
+    float clear { 0 }; // transparent pixels
+    float soft { 0 }; // half transparent pixels among the others
+    float fading { 0 }; // pixels of an alpha that changes slowly
+    float shaded { 0 }; // neighbours that differ a little, in the ink
+    float flat { 0 }; // neighbours that are the same, in the ink
+    float edges { 0 }; // neighbours that differ much, in the ink
+    float runs { 0 }; // the ink runs' mean length, of the width
+    float deep { 0 }; // the ink that is no edge
+    float modelled { 0 }; // of it, what differs a little over a distance
+    float slabs { 0 }; // the ink in broad dark areas
+    float colors { 0 }; // the colours that make nine tenths of the ink
+    float corner { 0 }; // paper at the four corners (0 to 4)
+};
+
+// SMALL-print: a bounded number of pixels is read (whole rows, spread over
+// the height: at most about 32,000).
+MlxDarkLook mlxLookAtPixels(const MlxDarkPixels&);
+
+// How a picture is used (MlxDarkImagePlace without its colours).
+struct MlxDarkSetting {
+    bool tiled { false };
+    // Only a part of it is shown (icons on one sheet): said of any dark
+    // sign on it.
+    bool part { false };
+    // The author's ground beneath it is light and was made dark.
+    bool turned { true };
+    // The author's ground beneath it, and the one painted now (0xRRGGBB).
+    uint32_t authorGround { 0xffffff };
+    uint32_t ground { 0x1a1c24 };
+    // What the picture's mean colour becomes as a ground (0xRRGGBB).
+    uint32_t meanAsGround { 0x1a1c24 };
+};
+
+// What becomes of its pixels.
+struct MlxDarkRecipe {
+    enum class Way : uint8_t { Leave, Calm, Lift, Turn, CutOut, Darken, Tint, Plate, Flat };
+    Way way { Way::Leave };
+    uint8_t paper[3] { 255, 255, 255 };
+    // Calm: the alpha to draw it with.
+    float alpha { 1 };
+    // CutOut: the light behind it (0 to 255: dark things need it).
+    uint8_t light { 0 };
+    // Turn, CutOut: the picture as it lies on white (MlxDarkLook).
+    bool onPaper { false };
+    // Lift: it is painted anew all the time.
+    bool quick { false };
+    // CutOut: it has no ground of its own.
+    bool transparent { false };
+    // Darken, Tint: the colour that takes the place of MEAN.
+    uint32_t color { 0 };
+    uint32_t mean { 0 };
+
+    bool changesPixels() const { return way != Way::Leave && way != Way::Calm && way != Way::Flat; }
+    bool operator==(const MlxDarkRecipe&) const = default;
+};
+MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook&, const MlxDarkSetting&);
+
+// SOURCE made by RECIPE into RESULT (premultiplied, the words' order the
+// source's), STRIDE words a row.
+void mlxCookDarkPixels(const MlxDarkPixels& source, const MlxDarkRecipe&, uint32_t* result, int stride);
+
+// The dark colours of line art on transparency and where they lie, for a
+// picture that is painted shape by shape (from a small rendering of it).
+struct MlxDarkInks {
+    enum class Place : uint8_t {
+        Open, // On the page's ground.
+        Mixed, // Round or under lighter colours.
+        Inside, // On another colour of the picture.
+    };
+    struct Ink {
+        uint32_t color;
+        Place place;
+    };
+    static constexpr int most = 16;
+    Ink inks[most];
+    int count { 0 };
+};
+MlxDarkInks mlxDarkInks(const MlxDarkPixels&);
+
+// One colour (0xAARRGGBB, not premultiplied) by the recipe, on GROUND
+// (0xRRGGBB) as it is now: a shape's of such a picture.
+uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe&, uint32_t ground, const MlxDarkInks* = nullptr);
+
+const char* mlxDarkNatureName(MlxDarkNature);
+const char* mlxDarkWayName(MlxDarkRecipe::Way);
+
+} // namespace WebCore
