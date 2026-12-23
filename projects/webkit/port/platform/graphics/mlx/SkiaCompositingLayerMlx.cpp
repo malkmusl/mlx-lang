@@ -11,7 +11,8 @@
 // surfaces, a filter runs on Skia's raster filters, its flushes do
 // nothing (the GPU's compositor is TextureMapper's, which this file is
 // not part of). A filter's result is kept while its source does not
-// change (MlxFilterResults). lists/webcore-mlx-skipped.txt keeps the
+// change (MlxFilterResults), and the surfaces' memory goes from one frame
+// to the next (MlxSurfaceMemory). lists/webcore-mlx-skipped.txt keeps the
 // file out of the unified sources.
 
 #include "config.h"
@@ -35,6 +36,11 @@
 #include "SkiaCompositingLayerOverlapRegions.h"
 #include "SkiaDamageRegion.h"
 #include "SkiaUtilities.h"
+#include "src/image/SkSurface_Raster.h"
+#include <wtf/FastMalloc.h>
+#include <wtf/Lock.h>
+#include <wtf/MonotonicTime.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
 #include <wtf/SetForScope.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -44,6 +50,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkFont.h>
 #include <skia/core/SkImage.h>
 #include <skia/core/SkPathBuilder.h>
+#include <skia/core/SkPixelRef.h>
 #include <skia/core/SkPixmap.h>
 #include <skia/core/SkRRect.h>
 #include <skia/core/SkSurface.h>
@@ -80,6 +87,133 @@ public:
 
 private:
     MlxRasterCompositingContext m_context;
+};
+
+// The memory of the intermediate surfaces, used again. A frosted bar over
+// a page that moves has a new surface for every frame, and Skia's own
+// raster surfaces fetch their memory new from the system each time and
+// clear it (page by page, the first touch of each) before SkiaCompositingLayer
+// clears it itself: a quarter to two fifths of what composing such a page
+// cost. A block goes back when its surface and every image of it are gone,
+// on whatever thread, and is taken for the next surface that fits it well;
+// one that nobody took for two seconds goes back to the heap.
+class MlxSurfaceMemory {
+public:
+    static MlxSurfaceMemory& shared()
+    {
+        static LazyNeverDestroyed<MlxSurfaceMemory> memory;
+        static std::once_flag once;
+        std::call_once(once, [] {
+            memory.construct();
+        });
+        return memory;
+    }
+
+    // A raster surface whose pixels are what they were before: the caller
+    // clears it (all three of SkiaCompositingLayer's do). Nullptr for one
+    // too small, too large or not to be had: Skia's own then.
+    sk_sp<SkSurface> surface(const SkImageInfo& info, const SkSurfaceProps* props)
+    {
+        size_t size = info.isEmpty() ? 0 : info.computeMinByteSize();
+        if (SkImageInfo::ByteSizeOverflowed(size) || size < minimumBytes || size > maximumBytes)
+            return nullptr;
+        size_t capacity = size;
+        void* pixels = take(capacity);
+        if (!pixels)
+            return nullptr;
+
+        struct Pixels final : public SkPixelRef {
+            Pixels(const SkImageInfo& info, void* pixels, size_t capacity)
+                : SkPixelRef(info.width(), info.height(), pixels, info.minRowBytes())
+                , m_capacity(capacity)
+            {
+            }
+            ~Pixels() override { MlxSurfaceMemory::shared().giveBack(pixels(), m_capacity); }
+            size_t m_capacity;
+        };
+        return sk_make_sp<SkSurface_Raster>(info, sk_sp<SkPixelRef>(new Pixels(info, pixels, capacity)), props);
+    }
+
+    // (With each frame: what was not needed for a while goes.)
+    void beginFrame()
+    {
+        release(MonotonicTime::now() - 2_s);
+    }
+
+    void forget()
+    {
+        release(MonotonicTime::infinity());
+    }
+
+private:
+    static constexpr size_t minimumBytes = 64 * KB;
+    static constexpr size_t maximumBytes = 24 * MB;
+    static constexpr size_t maximumCount = 4;
+
+    struct Block {
+        void* pixels;
+        size_t capacity;
+        MonotonicTime since;
+    };
+
+    // CAPACITY: the bytes needed, then those of the block given.
+    void* take(size_t& capacity)
+    {
+        {
+            Locker locker { m_lock };
+            std::optional<size_t> best;
+            for (size_t i = 0; i < m_blocks.size(); ++i) {
+                size_t has = m_blocks[i].capacity;
+                if (has >= capacity && has / 2 <= capacity && (!best || has < m_blocks[*best].capacity))
+                    best = i;
+            }
+            if (best) {
+                auto block = m_blocks[*best];
+                m_blocks.removeAt(*best);
+                m_bytes -= block.capacity;
+                capacity = block.capacity;
+                return block.pixels;
+            }
+        }
+        capacity = roundUpToMultipleOf<minimumBytes>(capacity);
+        void* pixels = nullptr;
+        return tryFastMalloc(capacity).getValue(pixels) ? pixels : nullptr;
+    }
+
+    void giveBack(void* pixels, size_t capacity)
+    {
+        {
+            Locker locker { m_lock };
+            if (m_blocks.size() < maximumCount && m_bytes + capacity <= maximumBytes) {
+                m_blocks.append({ pixels, capacity, MonotonicTime::now() });
+                m_bytes += capacity;
+                return;
+            }
+        }
+        fastFree(pixels);
+    }
+
+    // Those that lie unused since BEFORE or longer.
+    void release(MonotonicTime before)
+    {
+        Vector<void*, maximumCount> gone;
+        {
+            Locker locker { m_lock };
+            m_blocks.removeAllMatching([&](auto& block) {
+                if (block.since > before)
+                    return false;
+                m_bytes -= block.capacity;
+                gone.append(block.pixels);
+                return true;
+            });
+        }
+        for (auto* pixels : gone)
+            fastFree(pixels);
+    }
+
+    Lock m_lock;
+    Vector<Block, maximumCount> m_blocks WTF_GUARDED_BY_LOCK(m_lock);
+    size_t m_bytes WTF_GUARDED_BY_LOCK(m_lock) { 0 };
 };
 
 // The results of a compositor's filters (its thread's: each host has one),
@@ -220,19 +354,23 @@ thread_local MlxFilterResults* MlxFilterResults::s_results;
 void mlxBeginFilterFrame()
 {
     MlxFilterResults::ofThread().beginFrame();
+    MlxSurfaceMemory::shared().beginFrame();
 }
 
 void mlxForgetFilterResults()
 {
     MlxFilterResults::forget();
+    MlxSurfaceMemory::shared().forget();
 }
 
 } // namespace WebCore
 
-// A render target of the CPU's context: a raster surface.
+// A render target of the CPU's context: a raster surface, not cleared.
 namespace SkSurfaces {
 static sk_sp<SkSurface> RenderTarget(WebCore::MlxRasterCompositingContext*, skgpu::Budgeted, const SkImageInfo& imageInfo, int, GrSurfaceOrigin, const SkSurfaceProps* surfaceProps)
 {
+    if (auto surface = WebCore::MlxSurfaceMemory::shared().surface(imageInfo, surfaceProps))
+        return surface;
     return Raster(imageInfo, surfaceProps);
 }
 }

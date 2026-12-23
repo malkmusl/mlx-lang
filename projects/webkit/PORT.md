@@ -857,7 +857,11 @@ port takes:
   the same, whatever else the frame's damage touches: a spinner in a
   dialog that blurs the whole page (1060x760) filters for 2 ms a frame
   instead of 280. What is under the backdrop is still painted, and the
-  result composited, each frame. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  result composited, each frame. The surfaces' memory goes from one frame
+  to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
+  nobody took for two seconds back to the heap): fetched new and cleared
+  twice for every frame, it was a quarter to two fifths of what composing
+  a page with a frosted bar cost. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
   and filters.html (blend.html is known to fail on the GPU's compositor:
   TextureMapper, WebKitGTK's too, does not blend a layer with what is
   under it).
@@ -1363,7 +1367,13 @@ HarfBuzz; Skia's typefaces (`SkFontHost_FreeType`) call FreeType.
   then an `SkTypeface` and `SkScalerContext` of the port's over
   std.truetype, and mlx-freetype goes.
 - **Shaping**: ComplexTextControllerSkia.cpp on mlx-harfbuzz
-  (std.shaping) at first; then the port's
+  (std.shaping) at first. WebKit shapes a page word by word, and a word
+  has nothing to do with most of a font's lookups: std.shaping.digest
+  notes once per font which glyphs each lookup and each of its subtables
+  can begin at (three words of 64 bits that say "surely not" or
+  "perhaps"), and std.shaping passes over what surely does nothing. The
+  same glyphs, a word in 8 to 20 microseconds instead of 17 to 105
+  (tools/check_harfbuzz.sh). Later the port's
   `ComplexTextController::collectComplexTextRunsForCharacters` over
   std.shaping (open point: `SkiaHarfBuzzFont.h` is included by
   FontPlatformData's Skia half, so `hb_font_t` stays in a header WebKit
