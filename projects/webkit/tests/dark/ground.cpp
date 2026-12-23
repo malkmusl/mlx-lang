@@ -511,6 +511,45 @@ static void films()
     });
     expect(cut.at(1000, 200) == bare && cut.at(700, 150) == bare, "a band beside a wave is not on it", tone(cut.at(1000, 200)).l, tone(bare).l);
     expect(tone(cut.at(300, 20)).distance(tone(bare)) > 0.02f && cut.at(100, 50) != cut.at(300, 20), "a wave cut to its shape is still one", tone(cut.at(300, 20)).l, tone(bare).l);
+
+    // And one filled with a gradient: its curve's control points reach down
+    // to the middle of the band, what is seen of it does not.
+    Page curve(1280, 400);
+    curve.paint([](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1280, 400), white);
+        SkPaint paint;
+        paint.setShader(fade({ 0, 0 }, { 760, 0 }, { SkColor4f::FromColor(0x59C9B6DE), SkColor4f::FromColor(0x59BDCDEF) }));
+        canvas.drawPath(SkPathBuilder().moveTo(0, 0).lineTo(760, 0).quadTo(300, 60, 0, 220).close().detach(), paint);
+        fill(canvas, piece, box(0, 180, 1280, 44), white);
+        text(canvas, 600, 208, 15, black);
+    });
+    expect(curve.at(1000, 200) == bare && curve.at(700, 150) == bare, "a band beside a wave with a gradient is not on it", tone(curve.at(1000, 200)).l, tone(bare).l);
+    expect(tone(curve.at(300, 20)).distance(tone(bare)) > 0.02f, "a wave with a gradient is still one", tone(curve.at(300, 20)).l, tone(bare).l);
+
+    // A border with a gradient is not what lies in it.
+    for (bool strokes : { false, true }) {
+        Page ring(400, 300);
+        ring.paint([&](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 400, 300), white);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setShader(fade({ 50, 0 }, { 350, 0 }, { SkColor4f::FromColor(0xFF101040), SkColor4f::FromColor(0xFF402010) }));
+            auto outer = SkRRect::MakeRectXY(box(50, 50, 300, 100), 12, 12);
+            if (strokes) {
+                paint.setStyle(SkPaint::kStroke_Style);
+                paint.setStrokeWidth(3);
+                canvas.drawRRect(outer, paint);
+            } else {
+                auto inner = outer;
+                inner.inset(3, 3);
+                canvas.drawDRRect(outer, inner, paint);
+            }
+            SkPaint ink;
+            ink.setColor(black);
+            canvas.drawPath(SkPathBuilder().moveTo(100, 80).lineTo(130, 95).lineTo(100, 110).close().detach(), ink);
+        });
+        expect(tone(ring.at(106, 95)).l > 0.6f, strokes ? "a sign within a line with a gradient" : "a sign within a border with a gradient", tone(ring.at(106, 95)).l, 0.6f);
+    }
 }
 
 // How many of a recording's draws read a picture's pixels or change colours

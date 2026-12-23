@@ -528,7 +528,7 @@ private:
             m_state.hole = device;
     }
     Draw* add(Kind, const SkRect& local, const SkColor4f& color, SkBlendMode);
-    void fill(const SkPaint&, const SkRect& device, bool unbounded);
+    void fill(const SkPaint&, const SkRect& device, bool unbounded, const SkPath* = nullptr);
     void box(const SkPaint&, const SkRect&);
     void sign(const SkPaint&, const SkRect&, const SkPath*);
     void picture(const SkPaint*, const SkImage*, const SkRect& destination, const SkRect& source);
@@ -1057,8 +1057,10 @@ void Pass::addFade(Draw& draw, const SkGradientBaseShader& shader, const SkMatri
 }
 
 // A fill of the shape in LOCAL (its bounds) with PAINT.
-void Pass::fill(const SkPaint& paint, const SkRect& rect, bool unbounded)
+void Pass::fill(const SkPaint& paint, const SkRect& rect, bool unbounded, const SkPath* path)
 {
+    // (A stroke is what is round something, nobody's ground.)
+    bool ground = paint.getStyle() != SkPaint::kStroke_Style;
     // (DrawPaint: the clip, in the recording's pixels.)
     SkRect local = rect;
     SkMatrix matrix = m_state.matrix;
@@ -1080,18 +1082,18 @@ void Pass::fill(const SkPaint& paint, const SkRect& rect, bool unbounded)
                     addFade(*draw, *static_cast<const SkGradientBaseShader*>(base), wrapped ? inner : SkMatrix::I());
                     if (unbounded)
                         std::swap(m_state.matrix, matrix);
-                    finish(*draw, draw->kind == Kind::Area);
+                    finish(*draw, ground && draw->kind == Kind::Area, path);
                 }
             } else if (auto* draw = add(Kind::Pattern, local, paint.getColor4f(), mode)) {
                 for (int group = draw->group; group != none; group = m_groups[group].parent)
                     m_groups[group].pictures = true;
-                finish(*draw, true);
+                finish(*draw, ground, path);
             }
         } else {
             auto color = shader ? constant : paint.getColor4f();
             if (color.fA > 0.002f) {
                 if (auto* draw = add(kind, local, color, mode))
-                    finish(*draw, draw->kind == Kind::Area);
+                    finish(*draw, ground && draw->kind == Kind::Area, path);
             }
         }
     }
@@ -1144,7 +1146,10 @@ void Pass::operator()(SkRecords::DrawDRRect* op)
     float thick = std::max({ inner.fLeft - outer.fLeft, inner.fTop - outer.fTop, outer.fRight - inner.fRight, outer.fBottom - inner.fBottom });
     float scale = std::max(std::abs(m_state.matrix.getScaleX()), std::abs(m_state.matrix.getSkewX()));
     if (op->paint.getShader()) {
+        SkRect hole = m_state.hole;
+        cut(inner);
         fill(op->paint, outer, false);
+        m_state.hole = hole;
         return;
     }
     if (auto* draw = add(thick * scale * m_css <= 6 ? Kind::Line : Kind::Sign, outer, op->paint.getColor4f(), op->paint.asBlendMode().value_or(SkBlendMode::kSrcOver)))
@@ -1203,7 +1208,7 @@ void Pass::sign(const SkPaint& paint, const SkRect& rect, const SkPath* path)
         return;
     }
     if (paint.getShader() || m_state.cutToShape) {
-        fill(paint, outer, false);
+        fill(paint, outer, false, path && !isBox(*path) ? path : nullptr);
         return;
     }
     if (special(paint, outer) || paint.getAlphaf() <= 0.002f)
