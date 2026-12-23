@@ -1772,7 +1772,12 @@ window) gets Super and every other hotkey, not this one
 window over the whole screen that looks like the lock screen; none can
 be the lock screen or keep the real one from coming. Whoever is not
 sure what is asking for the password presses the lock hotkey: what is
-on the screen then is the locker.
+on the screen then is the locker. (As far as the settings file goes:
+which key locks and which program is started for it are read from
+compositor.conf, the user's own file, which a program of the user's can
+write. A changed `lock-command` cannot lock, only the system's locker
+has that right, but it is what the hotkey then starts. Keeping these
+two out of a file the user's programs can write is not done yet.)
 
 The lock hotkey (`key-lock`, Super+L) and the top bar's session menu run
 the program `lock-command` names in the settings file (`umbra` by
