@@ -280,6 +280,21 @@ static void remembered()
     expect(after.rememberedBytes <= 24 << 20, "a picture on four hundred grounds, remembered (bytes)", after.rememberedBytes, 24 << 20);
     expect(after.changes - before.changes < 40, "and copied", after.changes - before.changes, 40);
 
+    // A pale layer's image on a ground that is white and grey in turn: on
+    // the grey it stays, and the compositor asks while the last copy is yet
+    // to be painted.
+    auto pale = drawn(200, 200, [](int x, int y) { return ((x - 100) * (x - 100) + (y - 100) * (y - 100)) / 400 % 5 ? 0u : 0xfff2f2f2u; }, false);
+    int stays = 0, copies = 0;
+    for (int i = 0; i < 12; ++i) {
+        const auto ground = SkColor4f::FromColor(0xff1a1c24 + i);
+        copies += !!mlxDarkImage(*pale, SkRect::Make(pale->bounds()), { SkColor4f::FromColor(0xfff0f0f0 + i), ground }).image;
+        stays += !mlxDarkImage(*pale, SkRect::Make(pale->bounds()), { SkColor4f::FromColor(0xffb0b0b0 + i), ground }).image;
+        MlxDarkCompositedImages::liesOn(pale->uniqueID(), SkColor4f::FromColor(0xfff0f0f0 + i), SkColor4f::FromColor(0xff1a1c34 + i));
+        if (auto changed = i < 6 ? nullptr : MlxDarkCompositedImages::changed(pale))
+            expect(!changed->isLazyGenerated(), "the compositor gets a copy that is painted");
+    }
+    expect(copies == 12 && stays == 12, "a pale picture is changed on white and stays on grey", copies * 100 + stays, 1212);
+
     // A picture new with every frame.
     for (int i = 0; i < 3000; ++i) {
         auto frame = drawn(64, 64, [&](int x, int y) { return x % 9 < 3 && y % 9 < 6 && x > 8 && y > 8 && x < 56 && y < 56 ? 0xff101010u + (i & 7) : 0xffffffffu; }, true);

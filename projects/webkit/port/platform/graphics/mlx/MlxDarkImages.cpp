@@ -822,8 +822,12 @@ sk_sp<SkImage> MlxDarkCompositedImages::changed(const sk_sp<SkImage>& image)
         auto shown = mlxDarkImage(*image, SkRect::Make(image->bounds()), place).image;
         if (!shown || !shown->isLazyGenerated())
             return shown;
+        // (Not the last answer's: a copy that had to wait is none.)
         auto* entry = memory.find(bitmapKey | image->uniqueID());
-        pixels = entry->made[entry->answer->made].changed;
+        auto found = std::find_if(entry->made.begin(), entry->made.end(), [&](auto& made) { return made.image == shown; });
+        if (found == entry->made.end())
+            return nullptr;
+        pixels = found->changed;
     }
     // Made now, and outside of the lock: the GPU's compositor uploads
     // pixels, it does not draw a lazy image.
