@@ -99,7 +99,7 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E7001` | `InvalidDereference` | — |
 | `MLX-E7002` | `AlignmentViolation` | `tests/18_invalid_pointer_alignment.mlx` — see [Unsafe and safety](09-unsafe-and-safety.md) |
 | `MLX-E7003` | `InvalidUnionAccess` | — |
-| `MLX-E7004` | `UnsafeOperationOutsideUnsafeBlock` | `tests/14_unsafe_ptr_builtin.mlx` — see [Unsafe and safety](09-unsafe-and-safety.md) |
+| `MLX-E7004` | `UnsafeOperationOutsideUnsafeBlock` | `tests/14_unsafe_ptr_builtin.mlx`; the raw boundary's rules, each with a `help:` line that says what to write: `tests/threads/e7004_*.mlx` (a call of an `extern("syscall")` function: `e7004_raw_system_call.mlx`) — see [Unsafe and safety](09-unsafe-and-safety.md) |
 | `MLX-E7005` | `InvalidAtomicOrdering` | — |
 | `MLX-E7007` | `UnsynchronizedSharedAccess` | `tests/threads/e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx` — see [the reference](../reference/diagnostics-selfhost.md) |
 | `MLX-E7009` | `WriteThroughImmutable` | `tests/threads/e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx` |
@@ -131,9 +131,8 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-W3002` | `UnusedImport` | — |
 | `MLX-W4001` | `UnreachableCode` | — |
 | `MLX-W6001` | `RedundantMove` | `tests/21_redundant_move_warning.mlx` — see [Ownership](06-ownership.md) |
-| `MLX-W7004` | `LinuxThreadOnBrix` | with `--raw-boundary=enforce`: `tests/threads/w7004_spawn_brixos.mlx` |
+| `MLX-W7004` | `LinuxThreadOnBrix` | `tests/threads/w7004_spawn_brixos.mlx`, built with `--target=x86_64-brixos` |
 | `MLX-W7005` | `AtomicWriteThroughConst` | `tests/threads/w7005_atomic_through_const.mlx` |
-| `MLX-W7006` | `RawSystemCall` | with `--raw-boundary=enforce`: `tests/threads/w7006_raw_system_call.mlx` |
 
 `-Werror` promotes every warning to an error without changing its code.
 

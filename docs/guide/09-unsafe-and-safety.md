@@ -68,6 +68,49 @@ pointer's static type is often not needed at all, and then it needs no
 where a `*anyopaque` is wanted, a `*[N]T` where a `[*]T` is, and a string
 or a slice gives its address as `.pointer`.
 
+## The raw boundary
+
+Pointer casts are not the only operations that make an address the type
+system did not hand out, or start what the language does not see. These
+stand inside `unsafe` too, and outside it each is `MLX-E7004` at its
+place, in every compile (`spec/00-language/unsafe.xml`, `<RawBoundary>`):
+
+| Rule | What needs `unsafe` |
+| --- | --- |
+| `raw-system-call` | a call of a function declared `extern("syscall")`: the kernel makes addresses from its integers |
+| `unsafe-fn-call` | a call of a declared `unsafe fn` (`std.sync.Lock`'s operations, `std.thread.spawnRaw`) |
+| `table-function` | a call of a function of table T2: `std.turns.used`, `std.os.linux.mmap`, the system layer's wrappers that take an address as an integer |
+| `table-literal`, `table-store` | a literal of, or a store into a field of, `std.turns.Turns` or `std.heap.Heap` |
+| `bit-cast` | `@bitCast` from or to a type that holds an address |
+| `align-cast` | `@alignCast` |
+| `union-member` | a member of an untagged union that holds an address |
+| `union-store`, `union-address` | a store into, or the address of, a member of a tagged union that holds an address |
+| `atomic-address` | `@atomicRmw` other than `xchg` on a pointer |
+| `spawn-thread`, `arena-switch` | `@spawnThread`, `@arenaSwitch` |
+
+The message names the place, says why, and its `help:` line says what to
+write:
+
+```text
+tests/threads/e7004_raw_system_call.mlx:17:21: error: MLX-E7004: `rawWrite` is an extern("syscall") function: the kernel makes addresses from its integers, so a call of it requires unsafe
+tests/threads/e7004_raw_system_call.mlx:17:21: help: write `unsafe { rawWrite(...) }` around the call alone, or call std's wrapper of it, which takes slices, typed pointers and handles
+```
+
+Put the smallest expression that needs it inside `unsafe`, not the
+function's body: `const count = unsafe { rawWrite(1, 1, @intFromPtr(text.pointer), text.length) }`.
+A function that takes an address as an integer and hands it on is itself
+an `unsafe fn`, so that its callers say `unsafe` where they answer for the
+address; one that takes slices, typed pointers and handles stays a plain
+`fn` with the call wrapped inside.
+
+Code written before these rules compiles with `mlx4 --raw-boundary=count`,
+which refuses none of them, and `mlx4 --report=raw-boundary FILE` lists
+its places, a line each (`E7004 RULE PATH:LINE:COLUMN FUNCTION`). The
+repository's own sources have none: `tools/check_raw_boundary.sh` fails on
+the first. `@spawnThread` in a program built for brixOS is the warning
+`MLX-W7004` wherever it stands: it is Linux's clone, and
+`std.thread.spawnRaw` starts a thread there.
+
 An invalid alignment value (not a power of two) is rejected even inside
 `unsafe {}` — the unsafe boundary opts into raw-pointer construction, not
 into malformed types:

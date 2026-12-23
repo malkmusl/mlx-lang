@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# Counts the places of the raw boundary in the tree's programs (docs/
-# internals/threads/SMART-THREADS.md, step 15 and gate G1; spec/00-language/
-# unsafe.xml, RawBoundary): how many lines step L1 asks an `unsafe` around
-# before its rules refuse a program. Nothing is built: each program is
-# analyzed with `mlx4 --report=raw-boundary`, which prints a line a place,
+# The tree has no place of the raw boundary outside `unsafe` (docs/
+# internals/threads/SMART-THREADS.md, step 15; spec/00-language/
+# unsafe.xml, RawBoundary): the compiler refuses one in every compile, and
+# this check says of every program of the tree at once where one stands,
+# without building anything. Each program is analyzed with
+# `mlx4 --report=raw-boundary`, which refuses no place and prints a line
+# for each,
 #
-#     E7004 RULE PATH:LINE:COLUMN FUNCTION    refused with --raw-boundary=enforce
-#     W7006 raw-system-call ...               a call of an extern("syscall")
-#                                             function outside unsafe
+#     E7004 RULE PATH:LINE:COLUMN FUNCTION    an error in a compile
 #     W7004 linux-thread ...                  @spawnThread built for brixOS
+#                                             (a warning in a compile)
 #
 # The rules of E7004: `spawn-thread`, `arena-switch`, `align-cast`,
 # `bit-cast` (from or to a type that holds an address), `union-member`,
@@ -16,7 +17,8 @@
 # `unsafe-fn-call` (a declared `unsafe fn`: std.sync.Lock's operations,
 # std.thread's spawnRaw), `table-function` (table T2), `table-literal`,
 # `table-store` (table T3), `atomic-address` (`@atomicRmw` other than
-# `xchg` on an address).
+# `xchg` on an address), `raw-system-call` (a call of an
+# `extern("syscall")` function).
 #
 # The programs are tools/check_threads_identity.sh's list (`list` prints
 # each with its compiler arguments, which are build.mlx's): the toolchain,
@@ -26,15 +28,19 @@
 # each place once.
 #
 #   tools/check_raw_boundary.sh [-j JOBS] [--compiler COMPILER] [--tests]
-#       [--top N] [--sites FILE] [GROUP ...]
+#       [--count] [--top N] [--sites FILE] [GROUP ...]
 #
-#   --top N: the N files with the most places (25). --sites FILE: every
-#   place once, written to FILE. GROUP: a group of the list (toolchain,
-#   desktop, brix, ...); by default every group but tests.
+#   --count: only count (a tree written before the rules, or one being
+#   wrapped): a place does not fail the check. --top N: the N files with
+#   the most places (25). --sites FILE: every place once, written to FILE.
+#   GROUP: a group of the list (toolchain, desktop, brix, ...); by default
+#   every group but tests.
 #
-# It exits 0 when every program was analyzed (whatever it counted), 1 when
-# the compiler refused one (a numbered test it refuses is a fixture of an
-# error, and only counted), 2 when it could not run.
+# It exits 0 when every program was analyzed and none has a place, 1 when
+# one has (without --count) or the compiler refused one for another
+# reason (a numbered test it refuses is a fixture of an error, and only
+# counted), 2 when it could not run. tests/run_raw_boundary.sh runs it
+# with --tests.
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -42,6 +48,7 @@ cd "$repo_root"
 jobs=2
 compiler=""
 with_tests=0
+only_count=0
 top=25
 sites_file=""
 groups=()
@@ -50,6 +57,7 @@ while [[ $# -gt 0 ]]; do
         -j) jobs=$2; shift 2 ;;
         --compiler) compiler=$2; shift 2 ;;
         --tests) with_tests=1; shift ;;
+        --count) only_count=1; shift ;;
         --top) top=$2; shift 2 ;;
         --sites) sites_file=$2; shift 2 ;;
         -*) echo "check_raw_boundary.sh: unknown option $1" >&2; exit 2 ;;
@@ -117,8 +125,8 @@ while IFS=$'\t' read -r group item arguments; do
     fi
     awk -v item="$item" '$1 ~ /^[EW][0-9]+$/ { print item "\t" $1 "\t" $2 "\t" $3 "\t" $4 }' "$work/reports/$number" >> "$work/lines"
     awk -v item="$item" '
-        $1 ~ /^E[0-9]+$/ { errors++ } $1 == "W7006" { calls++ } $1 == "W7004" { threads++ }
-        END { printf "%s\t%d\t%d\t%d\n", item, errors, calls, threads }' "$work/reports/$number" >> "$work/programs"
+        $1 ~ /^E[0-9]+$/ { errors++ } $1 == "W7004" { threads++ }
+        END { printf "%s\t%d\t%d\n", item, errors, threads }' "$work/reports/$number" >> "$work/programs"
 done < "$work/list"
 
 awk -F'\t' '!seen[$2 "\t" $3 "\t" $4]++ { print $2 "\t" $3 "\t" $4 "\t" $5 }' "$work/lines" > "$work/places"
@@ -128,23 +136,28 @@ echo "Programs analyzed: $((total - refused)) of $total."
 echo "Places, each counted once: $(awk 'END { print NR }' "$work/places") (the sum over the programs is $(awk 'END { print NR }' "$work/lines"))."
 echo "By code and rule:"
 awk -F'\t' '{ by[$1 " " $2]++ } END { for (key in by) printf "%7d  %s\n", by[key], key }' "$work/places" | sort -k2,2 -k1,1nr
-echo "MLX-W7006 (calls of extern(\"syscall\") functions outside unsafe): $(awk -F'\t' '$1 == "W7006" { n++ } END { print n + 0 }' "$work/places") places in $(awk -F'\t' '$1 == "W7006" { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if (!seen[path]++) n++ } END { print n + 0 }' "$work/places") files."
-echo "MLX-E7004 (with --raw-boundary=enforce): $(awk -F'\t' '$1 == "E7004" { n++ } END { print n + 0 }' "$work/places") places in $(awk -F'\t' '$1 == "E7004" { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if (!seen[path]++) n++ } END { print n + 0 }' "$work/places") files."
-echo "By directory (E7004 / W7006 / W7004):"
+echo "MLX-E7004: $(awk -F'\t' '$1 == "E7004" { n++ } END { print n + 0 }' "$work/places") places in $(awk -F'\t' '$1 == "E7004" { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if (!seen[path]++) n++ } END { print n + 0 }' "$work/places") files."
+echo "By directory (E7004 / W7004):"
 awk -F'\t' '
     { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); n = split(path, part, "/"); dir = part[1]; if (n > 2) dir = dir "/" part[2]
-      if ($1 == "E7004") e[dir]++; else if ($1 == "W7006") c[dir]++; else t[dir]++; all[dir]++ }
-    END { for (dir in all) printf "%7d %7d %7d  %s\n", e[dir], c[dir], t[dir], dir }' "$work/places" | sort -k4,4
-echo "The $top files with the most places (E7004 / W7006 / W7004):"
+      if ($1 == "E7004") e[dir]++; else t[dir]++; all[dir]++ }
+    END { for (dir in all) printf "%7d %7d  %s\n", e[dir], t[dir], dir }' "$work/places" | sort -k3,3
+echo "The $top files with the most places (E7004 / W7004):"
 awk -F'\t' '
-    { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if ($1 == "E7004") e[path]++; else if ($1 == "W7006") c[path]++; else t[path]++; all[path]++ }
-    END { for (path in all) printf "%7d %7d %7d %7d  %s\n", all[path], e[path], c[path], t[path], path }' "$work/places" | sort -k1,1nr -k5,5 > "$work/files"
-awk -v top="$top" 'NR <= top { printf "%7d %7d %7d  %s\n", $2, $3, $4, $5 }' "$work/files"
+    { path = $3; sub(/:[0-9]+:[0-9]+$/, "", path); if ($1 == "E7004") e[path]++; else t[path]++; all[path]++ }
+    END { for (path in all) printf "%7d %7d %7d  %s\n", all[path], e[path], t[path], path }' "$work/places" | sort -k1,1nr -k4,4 > "$work/files"
+awk -v top="$top" 'NR <= top { printf "%7d %7d  %s\n", $2, $3, $4 }' "$work/files"
 echo "(of $(awk 'END { print NR }' "$work/files") files)"
-echo "By program (E7004 / W7006 / W7004), the programs with a place:"
-awk -F'\t' 'NF == 4 && ($2 + $3 + $4) > 0 { printf "%7d %7d %7d  %s\n", $2, $3, $4, $1 }' "$work/programs" | sort -k4,4
-echo "Programs with no place: $(awk -F'\t' 'NF == 4 && ($2 + $3 + $4) == 0 { n++ } END { print n + 0 }' "$work/programs")."
+echo "By program (E7004 / W7004), the programs with a place:"
+awk -F'\t' 'NF == 3 && ($2 + $3) > 0 { printf "%7d %7d  %s\n", $2, $3, $1 }' "$work/programs" | sort -k3,3
+echo "Programs with no place: $(awk -F'\t' 'NF == 3 && ($2 + $3) == 0 { n++ } END { print n + 0 }' "$work/programs")."
 if [[ $refused -ne 0 ]]; then
     echo "check_raw_boundary.sh: $refused program(s) refused"
+    exit 1
+fi
+places=$(awk 'END { print NR }' "$work/places")
+if [[ $places -ne 0 && $only_count -eq 0 ]]; then
+    echo "check_raw_boundary.sh: $places place(s) outside unsafe; the first:"
+    awk -F'\t' 'NR <= 10 { print "  " $1 " " $2 " " $3 " " $4 }' "$work/places"
     exit 1
 fi

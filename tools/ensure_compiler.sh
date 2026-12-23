@@ -353,7 +353,7 @@ builds_freestanding_plugins() {
 lowers_thread_builtins() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    printf 'fn entry(argument: usize) -> usize { return argument }\n\npub fn main() -> u8 {\n    var stack: [512]usize = undefined\n    const started = @spawnThread(0, @intFromPtr(&stack), 0, 0, 0, entry, 1)\n    if started == 1 || @threadPointer() == 1 { return 1 }\n    return 0\n}\n' > "$probe/probe.mlx"
+    printf 'fn entry(argument: usize) -> usize { return argument }\n\npub fn main() -> u8 {\n    var stack: [512]usize = undefined\n    const started = unsafe { @spawnThread(0, @intFromPtr(&stack), 0, 0, 0, entry, 1) }\n    if started == 1 || @threadPointer() == 1 { return 1 }\n    return 0\n}\n' > "$probe/probe.mlx"
     local ok=1
     if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1; then ok=0; fi
     rm -rf -- "$probe"
@@ -367,7 +367,7 @@ builds_mlxlibc() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     printf 'var table: [3]u16 = [3]u16{ 7, 8, 9 }\n\nfn load(address: usize) -> i32 {\n    unsafe { return @ptrFromInt(*i32, address).* }\n}\n\npub fn main() -> u8 {\n    var value: i32 = -1\n    if load(@intFromPtr(&value)) >= 0 { return 1 }\n    if table[2] != 9 { return 2 }\n    if @frameAddress() <= @intFromPtr(&value) { return 3 }\n    return 0\n}\n' > "$probe/probe.mlx"
-    printf 'extern("syscall") fn syscall1(number: usize, a1: usize) -> isize {}\n\nexport fn start() -> void {\n    const exited = syscall1(231, 7)\n}\n\nexport fn init() -> void {}\n' > "$probe/entry.mlx"
+    printf 'extern("syscall") fn syscall1(number: usize, a1: usize) -> isize {}\n\nexport fn start() -> void {\n    const exited = unsafe { syscall1(231, 7) }\n}\n\nexport fn init() -> void {}\n' > "$probe/entry.mlx"
     local ok=1
     if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1 && "$probe/probe" && "$1" --quiet --plugin --stack-arena --no-libc --entry=start --init=init "$probe/entry.mlx" -o "$probe/entry.so" > /dev/null 2>&1; then
         chmod +x "$probe/entry.so"
@@ -1659,6 +1659,27 @@ forwards_loads_by_class() {
     passes_tests "$1" 559_loads_by_class_runtime
 }
 
+# Whether $1 holds the raw boundary in every compile (Smart Threads step
+# L1 after gate G1's wrapping; spec unsafe.xml, RawBoundary): it refuses
+# tests/threads/e7004_raw_system_call.mlx, with MLX-E7004 at the call of
+# an extern("syscall") function outside unsafe and a `help:` line that
+# says what to write, and compiles it with --raw-boundary=count. Earlier
+# compilers counted by default and refused only with
+# --raw-boundary=enforce, and said MLX-W7006 of such a call.
+refuses_raw_places() {
+    local probe output ok=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/e7004_raw_system_call.mlx -o "$probe/refused" 2>&1); then
+        ok=1
+    else
+        grep -q 'error: MLX-E7004: `rawWrite` is an extern("syscall") function' <<< "$output" || ok=1
+        grep -q 'help: write `unsafe { rawWrite(...) }`' <<< "$output" || ok=1
+    fi
+    "$1" --quiet --raw-boundary=count tests/threads/e7004_raw_system_call.mlx -o "$probe/counted" > /dev/null 2>&1 || ok=1
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1756,8 +1777,9 @@ probes=(
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
     "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
-    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary (MLX-E7004 with --raw-boundary=enforce) and --report=raw-wrappers"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
+    "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

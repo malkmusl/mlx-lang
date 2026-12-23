@@ -512,11 +512,34 @@ made. This one needs types, so it is said when the body is typed
 tests/threads/e7004_class_cast.mlx:14:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
 ```
 
-`--raw-boundary=enforce` says MLX-E7004 of the other operations of the raw
-boundary as well (`spec/00-language/unsafe.xml`, `<RawBoundary>`); without
-it `--report=raw-boundary` lists them. A generic function's body is read
-for the instances the program makes, and a place in it is said once
-(`tests/threads/e7004_generic_body.mlx`).
+MLX-E7004 is said of the other operations of the raw boundary as well
+(`spec/00-language/unsafe.xml`, `<RawBoundary>`: `@spawnThread`,
+`@arenaSwitch`, `@alignCast`, `@bitCast` of a type that holds an address,
+members of unions that hold one, calls of `unsafe fn`s and of table T2's
+functions, literals of and stores into table T3's types, `@atomicRmw`
+arithmetic on an address, and a call of an `extern("syscall")` function),
+each with a `help:` line that says what to write
+(`tests/threads/e7004_unsafe_fn_call.mlx`,
+`tests/threads/e7004_raw_system_call.mlx`):
+
+```text
+tests/threads/e7004_unsafe_fn_call.mlx:18:5: error: MLX-E7004: `poke` is an `unsafe fn`: a call of it requires unsafe
+tests/threads/e7004_unsafe_fn_call.mlx:18:5: help: write `unsafe { poke(...) }` around the call alone: the caller answers there for what the signature cannot say
+tests/threads/e7004_raw_system_call.mlx:17:21: error: MLX-E7004: `rawWrite` is an extern("syscall") function: the kernel makes addresses from its integers, so a call of it requires unsafe
+tests/threads/e7004_raw_system_call.mlx:17:21: help: write `unsafe { rawWrite(...) }` around the call alone, or call std's wrapper of it, which takes slices, typed pointers and handles
+```
+
+After the last place one more error names the first file. A generic
+function's body is read for the instances the program makes, and a place
+in it is said once (`tests/threads/e7004_generic_body.mlx`); a compile
+without `-o` makes the instances for this and writes nothing.
+`--raw-boundary=count` compiles code written before these rules and
+refuses none of them, and `--report=raw-boundary` lists the places
+(`tools/check_raw_boundary.sh` holds the repository at none). The call of
+an `extern("syscall")` function was the warning MLX-W7006 while the
+repository's own calls were wrapped; that code is not said any more.
+`@spawnThread` in a program built for brixOS is the warning MLX-W7004
+(`tests/threads/w7004_spawn_brixos.mlx`).
 
 [Unsafe and safety](../guide/09-unsafe-and-safety.md) lists the casts that
 are not needed in the first place.
