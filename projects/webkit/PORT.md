@@ -1394,52 +1394,103 @@ ScrollbarThemeAdwaita's (overlay scrollbars in the scheme's grey).
 
 ### Forced dark mode
 
-With forced dark on, a page with no dark design of its own is painted
-dark on a dark desktop (on a light desktop pages are painted as they
-are; with it off, the default, a page keeps its own look and only gets
-`prefers-color-scheme: dark`). Voyager's setting is `force-dark = on` in
-`$XDG_CONFIG_HOME/mlx/voyager.conf`, switched (and written) by
-Ctrl+Shift+D, `VOYAGER_FORCE_DARK=1` or `0` overriding it; the engine
-gets it with the desktop's scheme (`setDark`'s bit 1). It works as
-Chrome's "Auto Dark Mode for Web Contents" does, by the port's
-painting layer (`MlxDarkMode.h`), not by WebKit: the embedder paints the
-view through `MlxDarkModeCanvas`, a Skia canvas (an `SkNWayCanvas` in
-front of the target) whose draws change their paint: a solid colour
-(boxes, borders, text, SVG's paths) gets its OKLab lightness inverted
-between the desktop's dark background's (0.215) and its text's (0.945),
-its hue and chroma kept (less chroma where it leaves sRGB), so white
-pages turn #1b1b1b, black text light and brand colours stay what they
-are; a gradient or other shader goes through a colour matrix of the same
-inversion in sRGB's luma (chroma kept); raster images (images, image
-backgrounds, canvases, video frames: drawn as images, or as image
-shaders) are drawn as they are. A user style sheet was the other way:
-it cannot reach colours in images of SVG, gradients, `!important` author
-rules and inline styles without rewriting a page's CSS, and it would
-take a page's media queries and computed styles for its own; at paint
-time every colour that reaches the canvas is covered, by one function,
-and nothing of the page changes (scripts read their own colours).
-Whether a page designs for dark (`mlxPageHasDarkDesign`): its root's or
-its meta `color-scheme` allowing dark (`Document::resolvedColorScheme`),
-or a media query on `prefers-color-scheme` with `dark` in a style sheet
-of it, in one it imports or in a rule nested in another (WebCore keeps
-which rules a dynamic media query affects, but not by feature: the
-sheets' rules are read). `webcore-dump --dark --force-dark` paints so (flags for the tests);
-tools/check_webkit_mlx_paint.sh paints `forcedark.html@forcedark` (a
-light page: its canvas, Ahem text and boxes inverted, its image's pixels
-kept), and pages with designs of their own (`scheme.html@forcedark`,
-color-scheme; `mediadark.html@forcedark`, a media query alone) left as
-they are. Content WebCore paints into an image buffer of its own first
-(CSS filters, masks) is composited as an image: not darkened. With
-compositing (M8) the filter is where the layers are painted: a layer's
-contents are recorded through `MlxDarkModeCanvas` (SkiaPaintingEngineMlx.cpp,
-when the host is told the page is forced dark: `setForcedDark` repaints
-every layer), so its tiles hold darkened colours and its images as they
-are, and the compositor paints through one too, for what it draws itself
-(a layer's solid colour, the view's background); the tiles and image
-layers it draws are images, untouched. tools/check_webkit_mlx_paint.sh
-paints composited now (webcore-dump's default): `forcedark.html@forcedark`
-keeps its image's pixels through the layers, `composited.html@forcedark`
-darkens layers with transforms and opacity.
+On a dark desktop a page that is light all the same is painted dark. That
+is the default; a page that is dark stays as it is, one with a dark
+design is drawn in it (`prefers-color-scheme: dark`), one that says `only
+light` is left alone, and on a light desktop every page is as it is.
+
+**Who decides.** What is seen, not what the page says of itself: the
+painting layer (below) changes light areas and leaves dark ones, so a
+page that allows dark and is white all the same (`color-scheme: light
+dark`, a media query for its scrollbar) is darkened, a dark site is not,
+and there is no verdict that could turn over while a page loads.
+`mlxPageHasDarkDesign` only keeps out what must not be touched: `only
+light` at the root or in the meta tag, and what is no HTML page. Voyager
+asks its own file for the rest: `$XDG_CONFIG_HOME/mlx/voyager.conf`
+(projects/voyager/darkness.mlx) has `force-dark = on` for all sites and a
+group `[force-dark]` with a line for each that is to be otherwise; the
+moon in the toolbar and Ctrl+Shift+D write it, line by line, whatever
+else stands in it stays. `VOYAGER_FORCE_DARK=1` or `0` overrides it. The
+engine gets it with the desktop's scheme (`setDark`'s bit 1) and asks
+`voyager_site_dark` once a document and after each change; Voyager's own
+pages (`voyager:`) have a dark design and are not asked for.
+
+**How.** WebCore paints the page into a recording as it paints any
+other. Before the recording is played back one pass goes over it
+(MlxDarkGround.h): it follows matrix, clip and layers, knows for each
+draw what lies beneath it and what comes on top, and changes its paint
+where it stands. So a colour is chosen by its role, in OKLab
+(MlxDarkColors.h): white is the desktop's dark content surface and the
+greys under white cards lie below it, in their order; a pale tint is
+lifted above its ground as far as the author had it; dark sections,
+headers, photos and saturated buttons stay, and so does what lies on
+them; text keeps its hue and at least 4.5:1 (3:1 when large), never less
+than the author's own up to 7:1; lines stay fine. Pictures are told by
+their pixels (MlxDarkImages.h): photos stay, dark line art is lifted,
+drawings lose their white paper, light textures turn dark, codes for
+scanners stay black on white. The changed picture is made for painting
+only: an image drawn into a canvas, a canvas read back, computed styles
+and media queries are the author's (projects/webkit/tests/dark/spy.html
+looks for traces). Layers with a ground in another layer, and what the
+compositor fills itself, go by the same rules (`MlxDarkPage`,
+`MlxDarkFillCanvas`).
+
+A user style sheet, which is Dark Reader's way, was the other choice: it
+rewrites a page's rules in the page, so scripts see it, it is done again
+after each change of the page's styles, and it does not know what lies
+beneath a text. A filter in front of the canvas, Chrome's way and this
+port's before, sees one draw at a time: white cards sink below a grey
+page.
+
+**No white flash.** `MlxLayerTreeHost` has a ground (`setGround`), seen
+wherever nothing of the page is yet: a new tab, a page whose answer has
+not come, a window grown before the page is laid out for it. Voyager
+sets it to the dark surface as long as the desktop is dark, whatever the
+page will be, gives the scheme before the first turn of the engine's
+loop, and says how a page is painted before each rendering update
+(`keepDark` in `triggerRenderingUpdate`), so that a new document's first
+frame is painted right.
+
+**The moon.** A page of which something is changed that one sees
+(`MlxDarkPage::darkened`, 0.2 percent of it: one light card on a long
+dark page) has a moon in the toolbar, right of the address. A click
+leaves the site as it is, the moon then an outline; the next darkens it
+again. Both hold at once, without a reload, and are kept in
+voyager.conf.
+
+**Checks.** projects/webkit/tests/dark/colors.sh holds the colour rules
+without WebCore. tools/check_webkit_mlx_dark.sh paints the small pages of
+projects/webkit/tests/dark as they are and darkened and measures the
+pictures (tools/dark_measure.py) against what each page demands on its
+elements (`data-dark`): contrast, order of cards and ground, pictures
+kept, logos still seen, no glare. tools/check_voyager_dark.sh records
+every frame Voyager commits, from the start through a new tab, a slow
+answer, a reload and two sizes of the window, none of them bright, and
+tries the moon, the shortcut, the file and the desktop's switch.
+tools/check_webkit_mlx_paint.sh has the pages `@forcedark`.
+`webcore-dump --dark --force-dark` paints so; `--png-before`,
+`--evaluate` and `--paint-times` are for measuring.
+
+**Measured** (December 2026) on 56 saved pages of many kinds at 1280x800,
+each against its own light picture, with tools/dark_measure.py: ours,
+Chromium's automatic dark mode, and Dark Reader in Chromium.
+
+| | ours | Chromium | Dark Reader |
+|---|---|---|---|
+| texts measured | 3066 | 3043 | 3043 |
+| below 4.5:1 (large 3:1) and not before | 30 | 114 | 85 |
+| less contrast than the author's (or 7:1) | 62 | 146 | 518 |
+| cards and ground: order kept, flat, turned | 41, 6, 18 | 6, 2, 52 | 6, 3, 51 |
+| pale tints as distinct as before | 30 of 36 | 29 of 34 | 27 of 34 |
+| pictures that glare | 33 | 39 | 46 |
+| bright part of the page | 7.9 % | 7.9 % | 5.5 % |
+
+Dark Reader's pages have less that is bright: it darkens palettes and
+strong colours too, which stay here, and a page that says `only light`.
+Painting a page again takes 1.5 % more processor time than painting it
+light (all pages together; the median page 1.7 %, 0.9 ms, a few 4 %),
+composed on the processor; Dark Reader's scripts run 0.37 s on the median
+page, 5.6 s on the slowest.
 
 ### Images
 

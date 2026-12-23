@@ -88,6 +88,7 @@ class Settings;
 class SkiaPaintingEngine;
 
 class MlxDisplayLinkObserver;
+class MlxDarkPage;
 
 class MlxLayerTreeHost final : public GraphicsLayerFactory, public CoordinatedPlatformLayer::Client, public DisplayRefreshMonitorFactory, public CanMakeWeakPtr<MlxLayerTreeHost> {
     WTF_MAKE_NONCOPYABLE(MlxLayerTreeHost);
@@ -136,11 +137,16 @@ public:
     static void ensureScrollbarsController(Page&, ScrollableArea&);
 
     // The view's size (the frame's), whether its frames are wanted (a tab
-    // shown), whether its layers are painted in forced dark.
+    // shown), whether its layers are painted in forced dark, and what is
+    // seen where nothing of the page is (before it has painted, past a
+    // frame smaller than the window): 0xFFRRGGBB, white at first.
     void setSize(const IntSize&);
     void setVisible(bool);
     void setForcedDark(bool);
     bool paintsForcedDark() const { return m_forcedDark.load(); }
+    // (Main thread: the grounds of its layers, for painting them dark.)
+    MlxDarkPage& darkPage() { return *m_darkPage; }
+    void setGround(uint32_t);
 
     // WebCore's rendering update: style, layout, animation frames, the
     // layers' changes flushed (tiles recorded), the scene committed, a
@@ -286,7 +292,6 @@ private:
     // (goOnOnCPU).
     void stopComposingOnGPU();
     void goOnOnCPU();
-    void darkenSolidColors();
     void didCompositeRenderingUpdate();
     void addReasonLocked(CompositionReason, MonotonicTime asked) WTF_REQUIRES_LOCK(m_stateLock);
     void waitForTilesLocked() WTF_REQUIRES_LOCK(m_stateLock);
@@ -303,6 +308,8 @@ private:
     // (Written on the main thread, under m_frameLock.)
     IntSize m_size;
     std::atomic<bool> m_forcedDark { false };
+    const std::unique_ptr<MlxDarkPage> m_darkPage;
+    std::atomic<uint32_t> m_ground { 0xFFFFFFFF };
     std::atomic<bool> m_visible { true };
     bool m_invalidated { false };
     // (False once the host is gone: what was dispatched to the main

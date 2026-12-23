@@ -40,11 +40,12 @@
 #      Ctrl+W closes them, the last one closing the window; Ctrl+Shift+B
 #      folds the sidebar to its narrow strip and opens it again (the page
 #      moves left by the difference and back);
-#  13. forced dark mode, which follows the desktop (Voyager has no
-#      setting for it): on a dark desktop second.html, which has no dark
-#      design of its own, is painted dark (its white square dark, its blue
-#      kept a blue); the desktop switched to light while it runs, it is
-#      painted as it is again (the square white);
+#  13. forced dark mode (more of it: tools/check_voyager_dark.sh): on a
+#      dark desktop start.html, which is light, is painted dark without a
+#      setting, its blue link kept a blue; the desktop switched to light
+#      while it runs, it is painted as it is again; on a dark desktop
+#      Ctrl+Shift+D leaves all pages as they are and keeps that in
+#      voyager.conf (force-dark = off);
 #  14. Voyager's internal pages (the voyager: scheme): voyager://about,
 #      started with, is "About Voyager" on the theme's light background,
 #      with Voyager's version (0.1.BUILD: projects/voyager/VERSION and the
@@ -553,8 +554,9 @@ for shot in light dark; do
     [[ $scheme == "$expected" ]] || fail "the prefers-color-scheme box is #$scheme, not #$expected, when $shot"
 done
 echo "ok   a switch of the desktop's scheme: the toolbar and the page follow it, without a reload"
-# 13: forced dark mode (on: VOYAGER_FORCE_DARK=1), following the desktop.
-write_runner "$work/voyager-forced" second.html VOYAGER_FORCE_DARK=1
+# 13: forced dark mode, on without a setting, following the desktop.
+write_runner "$work/voyager-forced" start.html
+rm -f "$XDG_CONFIG_HOME/mlx/voyager.conf"
 echo "color-scheme = dark" > "$XDG_CONFIG_HOME/mlx/appearance.conf"
 x0=$page_x0
 y0=$page_y0
@@ -572,35 +574,28 @@ switcher=$!
 run_scenario forced "$work/forced.script" "$work/voyager-forced"
 wait "$switcher"
 log=$work/voyager.log
-grep -q "^voyager: tab 1 forced dark yes$" "$log" || { cat "$log" >&2; fail "second.html, which has no dark design, was not painted in forced dark on a dark desktop"; }
-square=$(pixel_of "$work/forced.ppm" $(( x0 + 100 )) $(( y0 + 100 )))
-blue=$(pixel_of "$work/forced.ppm" $(( x0 + 10 )) $(( y0 + 10 )))
-[[ $(lightness_of "$square") == dark ]] || fail "the white square of second.html is not dark in forced dark (#$square)"
+grep -q "^voyager: tab 1 forced dark yes$" "$log" || { cat "$log" >&2; fail "start.html, which is light, was not painted in forced dark on a dark desktop"; }
+canvas=$(pixel_of "$work/forced.ppm" $(( x0 + 500 )) $(( y0 + 300 )))
+blue=$(pixel_of "$work/forced.ppm" $(( x0 + 40 )) $(( y0 + 30 )))
+[[ $(lightness_of "$canvas") == dark ]] || fail "the white canvas of start.html is not dark in forced dark (#$canvas)"
 r=$((16#${blue:0:2})); b=$((16#${blue:4:2}))
-(( b > r + 40 )) || fail "the blue of second.html is not kept a blue in forced dark (#$blue)"
-echo "ok   forced dark: on a dark desktop a page without a dark design is painted dark (white #$square, its blue #$blue)"
+(( b > r + 40 )) || fail "the blue of start.html is not kept a blue in forced dark (#$blue)"
+echo "ok   forced dark: on a dark desktop a light page is painted dark without a setting (white #$canvas, its blue #$blue)"
 grep -q "^voyager: tab 1 forced dark no$" "$log" || { cat "$log" >&2; fail "the page stayed in forced dark when the desktop turned light"; }
-square=$(pixel_of "$work/unforced.ppm" $(( x0 + 100 )) $(( y0 + 100 )))
-[[ $square == ffffff ]] || fail "the square is not white again on a light desktop (#$square)"
+canvas=$(pixel_of "$work/unforced.ppm" $(( x0 + 500 )) $(( y0 + 300 )))
+[[ $canvas == ffffff ]] || fail "the canvas is not white again on a light desktop (#$canvas)"
 echo "ok   the desktop switched to light: the page is painted as it is again"
-# 13b: forced dark off by default: on a dark desktop a page without a dark
-# design is as it is; Ctrl+Shift+D turns forced dark on (and writes
-# voyager.conf's force-dark).
-write_runner "$work/voyager-unforced" second.html
+# 13b: Ctrl+Shift+D: every page as it is on a dark desktop too, kept in
+# voyager.conf.
 echo "color-scheme = dark" > "$XDG_CONFIG_HOME/mlx/appearance.conf"
-rm -f "$XDG_CONFIG_HOME/mlx/voyager.conf"
-printf 'wait 12000\nshot %s\ndown 29\ndown 42\ndown 32\nup 32\nup 42\nup 29\nwait 4000\nshot %s\nclose\n' "$work/plain.ppm" "$work/toggled.ppm" > "$work/toggle.script"
-run_scenario toggle "$work/toggle.script" "$work/voyager-unforced"
-log=$work/voyager.log
-square=$(pixel_of "$work/plain.ppm" $(( x0 + 100 )) $(( y0 + 100 )))
-[[ $square == ffffff ]] || { cat "$log" >&2; fail "second.html was painted dark on a dark desktop with forced dark off (#$square)"; }
-grep -q "^voyager: tab 1 forced dark yes$" "$log" || { cat "$log" >&2; fail "Ctrl+Shift+D did not turn forced dark on"; }
-square=$(pixel_of "$work/toggled.ppm" $(( x0 + 100 )) $(( y0 + 100 )))
-[[ $(lightness_of "$square") == dark ]] || fail "the square is not dark after Ctrl+Shift+D (#$square)"
-grep -q "^force-dark = on$" "$XDG_CONFIG_HOME/mlx/voyager.conf" 2> /dev/null || fail "Ctrl+Shift+D did not write force-dark = on to voyager.conf"
+printf 'wait 12000\ndown 29\ndown 42\ndown 32\nup 32\nup 42\nup 29\nwait 4000\nshot %s\nclose\n' "$work/toggled.ppm" > "$work/toggle.script"
+run_scenario toggle "$work/toggle.script" "$work/voyager-forced"
+canvas=$(pixel_of "$work/toggled.ppm" $(( x0 + 500 )) $(( y0 + 300 )))
+[[ $canvas == ffffff ]] || { cat "$work/voyager.log" >&2; fail "start.html is not as it is after Ctrl+Shift+D (#$canvas)"; }
+grep -q "^force-dark = off$" "$XDG_CONFIG_HOME/mlx/voyager.conf" 2> /dev/null || fail "Ctrl+Shift+D did not write force-dark = off to voyager.conf"
 rm -f "$XDG_CONFIG_HOME/mlx/voyager.conf"
 echo "color-scheme = light" > "$XDG_CONFIG_HOME/mlx/appearance.conf"
-echo "ok   forced dark is off by default (a page without a dark design stays white on a dark desktop); Ctrl+Shift+D turns it on and keeps it in voyager.conf"
+echo "ok   Ctrl+Shift+D leaves the pages as they are and keeps that in voyager.conf"
 # 14: the internal pages.
 write_runner "$work/voyager-internal" voyager://about
 address_script() {

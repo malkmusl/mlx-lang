@@ -17,6 +17,8 @@
 #include "GraphicsContextSkia.h"
 #include "ScrollerImpAdwaita.h"
 #include "TextureMapperFlags.h"
+#include "port/embed/MlxLayerTreeHost.h"
+#include "port/platform/graphics/mlx/MlxDarkMode.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkImage.h>
 #include <skia/core/SkSurface.h>
@@ -49,6 +51,24 @@ void ScrollerCoordinated::setHostLayer(CoordinatedPlatformLayer* layer)
     Locker locker { m_lock };
     m_hostLayer = layer;
     m_needsUpdate = true;
+}
+
+// Whether LAYER's page is painted dark: its client is its host (null when
+// it is gone).
+template<typename Tag, typename Tag::Type member>
+struct MlxScrollerPrivateMember {
+    friend typename Tag::Type mlxScrollerPrivateMember(Tag) { return member; }
+};
+struct MlxScrollerLayerClient {
+    using Type = CoordinatedPlatformLayer::Client* CoordinatedPlatformLayer::*;
+    friend Type mlxScrollerPrivateMember(MlxScrollerLayerClient);
+};
+template struct MlxScrollerPrivateMember<MlxScrollerLayerClient, &CoordinatedPlatformLayer::m_client>;
+
+static bool paintsForcedDark(CoordinatedPlatformLayer& layer)
+{
+    auto* host = static_cast<MlxLayerTreeHost*>(layer.*mlxScrollerPrivateMember(MlxScrollerLayerClient { }));
+    return host && host->paintsForcedDark();
 }
 
 // The scrollbar drawn again when the scrolled area's values (its visible
@@ -97,6 +117,21 @@ void ScrollerCoordinated::updateValues()
     else
         state.thumbLength = std::max<int>(values.visibleSize * values.proportion, AdwaitaScrollbarPainter::minimumThumbSize);
     state.thumbPosition = (values.visibleSize - state.thumbLength) * values.value;
+    // (Automatic dark mode: Adwaita's own colours are dark by
+    // useDarkAppearanceForScrollbars, MlxDarkPage::dressScrollbars; the
+    // page's scrollbar-color is turned as the page's colours are.)
+    if (state.scrollbarColor && state.useDarkAppearanceForScrollbars && paintsForcedDark(*hostLayer)) {
+        auto of = [](const Color& color) {
+            auto [r, g, b, a] = color.toColorTypeLossy<SRGBA<float>>().resolved();
+            return SkColor4f { r, g, b, a };
+        };
+        auto track = of(state.scrollbarColor->trackColor);
+        auto under = mlxDarkOver(track, SkColors::kWhite);
+        auto darkTrack = mlxForcedDarkColor(track);
+        auto thumb = mlxDarkColor(of(state.scrollbarColor->thumbColor), MlxDarkRole::LargeText, under, mlxForcedDarkColor(under));
+        state.scrollbarColor->trackColor = Color(SRGBA<float> { darkTrack.fR, darkTrack.fG, darkTrack.fB, darkTrack.fA });
+        state.scrollbarColor->thumbColor = Color(SRGBA<float> { thumb.fR, thumb.fG, thumb.fB, thumb.fA });
+    }
     state.frameRect = rect;
 
     float contentsScale;

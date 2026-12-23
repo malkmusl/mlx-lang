@@ -1,70 +1,156 @@
-// Forced dark mode (PORT.md, "Forced dark mode"): a page that has no dark
-// design of its own, painted dark on a dark desktop, as Chrome's "Auto
-// Dark Mode for Web Contents" does, by the port's painting layer: the
-// view is painted through MlxDarkModeCanvas, a Skia canvas in front of the
-// target that changes each draw's colours (WebKit's painting code is
-// unchanged).
+// Automatic dark mode (PORT.md, "Forced dark mode"): a light page painted
+// dark on a dark desktop, by the port's painting layer. WebCore paints as
+// ever; its recordings are changed before they are played back
+// (MlxDarkGround.h), each draw by what it lies on and what it is for
+// (MlxDarkColors.h), pictures by what they show (MlxDarkImages.h). The
+// document, its styles and what a script can read are not touched.
 //
-//     if (mlxPageNeedsForcedDark(document)) {
-//         MlxDarkModeCanvas dark(*target);
-//         GraphicsContextSkia context(dark, ...);
-//         view->paint(context, rect);
-//     }
+// This file is the joint with WebCore: whether a page may be darkened, the
+// grounds of a page's composited layers, and the canvas for what is painted
+// without them.
 #pragma once
 
-#include <skia/core/SkColor.h>
-#include <skia/core/SkRefCnt.h>
+#include "MlxDarkGround.h"
+
+#include "Color.h"
+#include "FloatRect.h"
+#include "PlatformLayerIdentifier.h"
+#include <skia/core/SkPictureRecorder.h>
 #include <skia/utils/SkNWayCanvas.h>
 #include <wtf/HashMap.h>
-
-class SkColorFilter;
+#include <wtf/HashSet.h>
+#include <wtf/MonotonicTime.h>
+#include <wtf/Vector.h>
 
 namespace WebCore {
 
+class CoordinatedPlatformLayer;
 class Document;
+class GraphicsLayer;
+class GraphicsLayerCoordinated;
+class IntRect;
+class Page;
 
-// Whether DOCUMENT designs for dark itself: its root's or its meta
-// color-scheme allows dark, or a style sheet of it (or one it imports, a
-// rule nested in another) has a media query on prefers-color-scheme: dark.
+// Whether DOCUMENT is to be left as it is: its root's or its meta
+// color-scheme is "only light", or it is no page (a picture, a drawing, a
+// video, a plug-in's). A page that is dark is not told apart here: its
+// painting leaves dark parts as they are.
 bool mlxPageHasDarkDesign(Document&);
 
-// The colour as forced dark paints it: its lightness inverted in OKLab
-// (white to the desktop's dark background's lightness, black to its
-// text's), its hue and chroma kept (within sRGB), its alpha kept.
+// The colour as the page's ground has it: white is std.ui.theme's dark
+// surface, light papers lie below it in their order, a colour that is dark
+// stays.
 SkColor4f mlxForcedDarkColor(const SkColor4f&);
 
-// A canvas drawing into TARGET with forced dark's colours: solid colours
-// (shapes, borders, text, SVG's paths) by mlxForcedDarkColor; gradients
-// and other shaders through a colour matrix of the same inversion (in
-// sRGB's luma); raster images (images, image backgrounds, canvases,
-// video frames) as they are.
-class MlxDarkModeCanvas final : public SkNWayCanvas {
+// What a page's layers have painted: what lies beneath a layer without a
+// ground of its own (MlxLayerTreeHost has one, on the main thread).
+class MlxDarkPage {
+    WTF_MAKE_NONCOPYABLE(MlxDarkPage);
 public:
-    explicit MlxDarkModeCanvas(SkCanvas& target);
-    ~MlxDarkModeCanvas() override;
+    MlxDarkPage() = default;
+
+    // While a layer is recorded into CANVAS to be darkened (null: not to
+    // be): WebCore's pictures leave their notes in it (MlxDarkImages.h).
+    class Recording {
+        WTF_MAKE_NONCOPYABLE(Recording);
+    public:
+        explicit Recording(const SkCanvas*);
+        ~Recording();
+    };
+
+    // PAGE's scrollbars, which no recording holds, in their dark design
+    // (DARK), or by the page's again. Whether one was changed.
+    static bool dressScrollbars(Page&, bool dark);
+    // PAGE's layers are about to be recorded: what of them is to stay.
+    void willRecord(Page&);
+    // What RECORDER recorded of LAYER (RECT of its pixels, at SCALE) is
+    // painted dark.
+    void darken(SkPictureRecorder&, const GraphicsLayerCoordinated& layer, const IntRect& rect, float scale);
+    // The changes of the page's layers (LAYERS: all of them) are flushed to
+    // their platform layers: a layer of one colour, which the compositor
+    // fills, gets that colour dark; those that lie on others by a blend mode
+    // or a filter are laid as their ground now needs it; one whose ground in
+    // another layer changed is to be painted again. Whether PAGE needs
+    // another rendering update for it.
+    bool didFlush(Page&, const HashSet<Ref<CoordinatedPlatformLayer>>& layers);
+    void forget(PlatformLayerIdentifier);
+    void clear(const HashSet<Ref<CoordinatedPlatformLayer>>& layers);
+    // The share of what the layers show that was light and is dark now
+    // (the largest layer's): whether the page is darkened at all.
+    float darkened() const;
 
 private:
-    SkPaint filtered(const SkPaint&);
-    SkColor darkened(SkColor);
+    struct Layer {
+        MlxDarkGround ground;
+        // (Not owned: gone with forget().)
+        const GraphicsLayerCoordinated* layer { nullptr };
+        MlxDarkOutcome outcome;
+        float area { 0 };
+        bool blended { false };
+        bool filtered { false };
+    };
+    // What lies beneath a layer, from the top: another's areas, one
+    // colour, or a picture.
+    struct Beneath {
+        SkMatrix toIt;
+        SkRect within;
+        MlxDarkGround* ground { nullptr };
+        MlxDarkPlace place;
+        // Less than 1: a veil of one colour over what lies beneath it.
+        float alpha { 1 };
+    };
+    // A layer's one colour: the author's, what it is now, and when that was
+    // looked for.
+    struct Solid {
+        SkColor author;
+        SkSize size;
+        SkColor4f shown;
+        uint64_t looked;
+    };
+    SkColor4f solid(const GraphicsLayerCoordinated&, const SkColor4f& author);
+    void collect(const GraphicsLayer&, const SkRect& region, std::vector<Beneath>&);
+    void collectTree(const GraphicsLayer&, SkMatrix toIt, SkRect within, unsigned depth, std::vector<Beneath>&);
+    void collectOne(const GraphicsLayer&, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>&);
+    static bool look(const std::vector<Beneath>&, SkPoint, MlxDarkPlace&);
+    static MlxDarkPlace beneathVeil(const std::vector<Beneath>&, const SkRect&, const MlxDarkPlace&);
+    static bool lookForSheet(const std::vector<Beneath>&, SkPoint, MlxDarkGround::Area&);
 
-    void onDrawPaint(const SkPaint&) override;
-    void onDrawBehind(const SkPaint&) override;
-    void onDrawPoints(PointMode, size_t count, const SkPoint[], const SkPaint&) override;
-    void onDrawRect(const SkRect&, const SkPaint&) override;
-    void onDrawRegion(const SkRegion&, const SkPaint&) override;
-    void onDrawOval(const SkRect&, const SkPaint&) override;
-    void onDrawArc(const SkRect&, SkScalar, SkScalar, bool, const SkPaint&) override;
-    void onDrawRRect(const SkRRect&, const SkPaint&) override;
-    void onDrawDRRect(const SkRRect&, const SkRRect&, const SkPaint&) override;
-    void onDrawPath(const SkPath&, const SkPaint&) override;
-    void onDrawGlyphRunList(const sktext::GlyphRunList&, const SkPaint&) override;
-    void onDrawTextBlob(const SkTextBlob*, SkScalar x, SkScalar y, const SkPaint&) override;
-    void onDrawPatch(const SkPoint cubics[12], const SkColor colors[4], const SkPoint texCoords[4], SkBlendMode, const SkPaint&) override;
-    void onDrawVerticesObject(const SkVertices*, SkBlendMode, const SkPaint&) override;
-    void onDrawEdgeAAQuad(const SkRect&, const SkPoint[4], QuadAAFlags, const SkColor4f&, SkBlendMode) override;
+    HashMap<PlatformLayerIdentifier, std::unique_ptr<Layer>> m_layers;
+    HashMap<PlatformLayerIdentifier, Solid> m_solids;
+    uint64_t m_look { 1 };
+    MlxDarkPalette m_palette;
+    // The parts that are to stay (color-scheme: only light), by layer.
+    struct Kept {
+        const GraphicsLayer* layer;
+        SkRect rect;
+    };
+    Vector<Kept> m_kept;
+    uint64_t m_keptStyle { 0 };
+    MonotonicTime m_keptSince;
+    bool m_painted { false };
+    MonotonicTime m_checked;
+    // Whether a rendering update for the next check is on its way.
+    std::shared_ptr<bool> m_waits { std::make_shared<bool>(false) };
+};
 
-    sk_sp<SkColorFilter> m_shaderFilter;
-    HashMap<uint32_t, uint32_t> m_colors;
+// A page painted without layers (a print, a picture of a view): what is
+// drawn into the canvas this is, is painted dark into TARGET at the end.
+//
+//     MlxDarkModeCanvas dark(*target);
+//     GraphicsContextSkia context(dark, ...);
+//     view->paint(context, rect);
+class MlxDarkModeCanvas {
+    WTF_MAKE_NONCOPYABLE(MlxDarkModeCanvas);
+public:
+    explicit MlxDarkModeCanvas(SkCanvas& target);
+    ~MlxDarkModeCanvas();
+    operator SkCanvas&() { return *m_canvas; }
+
+private:
+    SkCanvas& m_target;
+    SkPictureRecorder m_recorder;
+    SkCanvas* m_canvas;
+    MlxDarkPage::Recording m_listens { m_canvas };
 };
 
 } // namespace WebCore

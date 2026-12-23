@@ -1,252 +1,802 @@
-// Forced dark mode (MlxDarkMode.h): whether a page designs for dark, the
-// colour transform, and the canvas that applies it as the view paints.
+// Automatic dark mode's joint with WebCore (MlxDarkMode.h).
 #include "config.h"
 #include "MlxDarkMode.h"
 
-#include "CSSStyleSheet.h"
+#include "AffineTransform.h"
+#include "CoordinatedPlatformLayer.h"
 #include "Document.h"
-#include "GenericMediaQuerySerialization.h"
-#include "MediaQuery.h"
-#include "StyleRule.h"
-#include "StyleRuleImport.h"
-#include "StyleSheetContents.h"
-#include "StyleSheetList.h"
-#include <cmath>
-#include <skia/core/SkColorFilter.h>
+#include "ElementInlines.h"
+#include "FilterOperation.h"
+#include "FilterOperations.h"
+#include "GraphicsLayerCoordinated.h"
+#include "HTMLHeadElement.h"
+#include "HTMLMetaElement.h"
+#include "HTMLNames.h"
+#include "IntRect.h"
+#include "LocalFrame.h"
+#include "LocalFrameView.h"
+#include "MlxDarkImages.h"
+#include "NativeImage.h"
+#include "Page.h"
+#include "RenderBoxModelObject.h"
+#include "RenderDescendantIterator.h"
+#include "RenderLayer.h"
+#include "RenderLayerBacking.h"
+#include "RenderLayerScrollableArea.h"
+#include "RenderObjectInlines.h"
+#include "RenderView.h"
+#include "RenderWidget.h"
+#include "StyleColorScheme.h"
+#include "TransformationMatrix.h"
+#include "TypedElementDescendantIteratorInlines.h"
 #include <skia/core/SkPaint.h>
-#include <skia/core/SkShader.h>
-#include <wtf/text/StringBuilder.h>
+#include <skia/core/SkPicture.h>
+#include <wtf/RunLoop.h>
 
 namespace WebCore {
 
-// --- Whether the page designs for dark ---------------------------------
+// --- Whether the page may be darkened ------------------------------------
 
-static bool queriesAskForDark(const MQ::MediaQueryList& queries)
+#if ENABLE(DARK_MODE_CSS)
+static bool wantsLightOnly(const RenderElement& renderer)
 {
-    for (auto& query : queries) {
-        if (!query.condition)
+    auto& scheme = renderer.style().colorScheme();
+    return scheme.only && !scheme.colorScheme().contains(ColorScheme::Dark);
+}
+
+// (Document keeps no "only" of its meta element's.)
+static bool metaWantsLightOnly(Document& document)
+{
+    RefPtr head = document.head();
+    if (!head)
+        return false;
+    for (Ref meta : descendantsOfType<HTMLMetaElement>(*head)) {
+        if (!equalLettersIgnoringASCIICase(meta->attributeWithoutSynchronization(HTMLNames::nameAttr), "color-scheme"_s))
             continue;
-        StringBuilder text;
-        MQ::serialize(text, *query.condition);
-        auto string = text.toString();
-        if (string.contains("prefers-color-scheme"_s) && string.contains("dark"_s))
-            return true;
+        auto& content = meta->attributeWithoutSynchronization(HTMLNames::contentAttr);
+        bool only = false;
+        bool dark = false;
+        for (auto word : StringView(content).split(' ')) {
+            only |= equalLettersIgnoringASCIICase(word, "only"_s);
+            dark |= equalLettersIgnoringASCIICase(word, "dark"_s);
+        }
+        return only && !dark;
     }
     return false;
 }
 
-static bool rulesAskForDark(const Vector<Ref<StyleRuleBase>>& rules, unsigned depth)
+static bool wantsLightOnly(Document& document)
 {
-    for (auto& rule : rules) {
-        if (RefPtr group = dynamicDowncast<StyleRuleGroup>(rule.get())) {
-            if (RefPtr media = dynamicDowncast<StyleRuleMedia>(rule.get()); media && queriesAskForDark(media->mediaQueries()))
-                return true;
-            if (depth < 16 && rulesAskForDark(group->childRules(), depth + 1))
-                return true;
+    if (RefPtr root = document.documentElement()) {
+        if (CheckedPtr renderer = root->renderer()) {
+            if (!renderer->style().colorScheme().isNormal())
+                return wantsLightOnly(*renderer);
         }
     }
-    return false;
+    return metaWantsLightOnly(document);
 }
-
-static bool contentsAskForDark(StyleSheetContents& contents, unsigned depth)
-{
-    for (auto& import : contents.importRules()) {
-        if (queriesAskForDark(import->mediaQueries()))
-            return true;
-        if (RefPtr imported = import->styleSheet(); imported && depth < 8 && contentsAskForDark(*imported, depth + 1))
-            return true;
-    }
-    return rulesAskForDark(contents.childRules(), 0);
-}
+#endif
 
 bool mlxPageHasDarkDesign(Document& document)
 {
-#if ENABLE(DARK_MODE_CSS)
-    if (document.resolvedColorScheme(nullptr).contains(ColorScheme::Dark))
+    if (document.isImageDocument() || document.isMediaDocument() || document.isPluginDocument() || document.isSVGDocument())
         return true;
-#endif
-    Ref sheets = document.styleSheets();
-    for (unsigned i = 0; i < sheets->length(); ++i) {
-        RefPtr sheet = dynamicDowncast<CSSStyleSheet>(sheets->item(i).get());
-        if (!sheet)
-            continue;
-        if (queriesAskForDark(sheet->mediaQueries()) || contentsAskForDark(sheet->contents(), 0))
-            return true;
-    }
+#if ENABLE(DARK_MODE_CSS)
+    return wantsLightOnly(document);
+#else
     return false;
-}
-
-// --- The colour transform ----------------------------------------------
-
-// The lightness (OKLab) a white page and black text get: std.ui.theme's
-// dark background (#1a1c24) and its text (#ebeef5).
-static constexpr float darkestLightness = 0.215f;
-static constexpr float lightestLightness = 0.945f;
-
-static float toLinear(float c)
-{
-    return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f);
-}
-
-static float toEncoded(float c)
-{
-    return c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
-}
-
-struct Lab {
-    float l, a, b;
-};
-
-static Lab toLab(float r, float g, float b)
-{
-    r = toLinear(r);
-    g = toLinear(g);
-    b = toLinear(b);
-    float l = std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
-    float m = std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
-    float s = std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
-    return {
-        0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
-        1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
-        0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s,
-    };
-}
-
-// LAB in linear sRGB (out of [0, 1] when out of gamut).
-static void toLinearRGB(const Lab& lab, float rgb[3])
-{
-    float l = lab.l + 0.3963377774f * lab.a + 0.2158037573f * lab.b;
-    float m = lab.l - 0.1055613458f * lab.a - 0.0638541728f * lab.b;
-    float s = lab.l - 0.0894841775f * lab.a - 1.2914855480f * lab.b;
-    l = l * l * l;
-    m = m * m * m;
-    s = s * s * s;
-    rgb[0] = 4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
-    rgb[1] = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
-    rgb[2] = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
-}
-
-static bool inGamut(const float rgb[3])
-{
-    for (int i = 0; i < 3; ++i) {
-        if (rgb[i] < -0.0001f || rgb[i] > 1.0001f)
-            return false;
-    }
-    return true;
+#endif
 }
 
 SkColor4f mlxForcedDarkColor(const SkColor4f& color)
 {
-    Lab lab = toLab(std::clamp(color.fR, 0.f, 1.f), std::clamp(color.fG, 0.f, 1.f), std::clamp(color.fB, 0.f, 1.f));
-    Lab dark { darkestLightness + (lightestLightness - darkestLightness) * (1 - std::clamp(lab.l, 0.f, 1.f)), lab.a, lab.b };
-    float rgb[3];
-    toLinearRGB(dark, rgb);
-    // (Out of sRGB: less chroma, the same hue, until it fits.)
-    if (!inGamut(rgb)) {
-        float low = 0;
-        float high = 1;
-        for (int step = 0; step < 16; ++step) {
-            float middle = (low + high) / 2;
-            Lab trial { dark.l, dark.a * middle, dark.b * middle };
-            toLinearRGB(trial, rgb);
-            if (inGamut(rgb))
-                low = middle;
-            else
-                high = middle;
-        }
-        toLinearRGB({ dark.l, dark.a * low, dark.b * low }, rgb);
-    }
-    return { toEncoded(std::clamp(rgb[0], 0.f, 1.f)), toEncoded(std::clamp(rgb[1], 0.f, 1.f)), toEncoded(std::clamp(rgb[2], 0.f, 1.f)), color.fA };
+    return mlxDarkColor(color, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
 }
 
-// The same inversion for shaders (gradients), linear in encoded sRGB: the
-// luma Y of a colour goes to A - B Y, what is not luma (its chroma) is
-// kept: c' = c + (A - (1 + B) Y), white to #1b1b1b and black to #ebebeb
-// as mlxForcedDarkColor has them.
-static sk_sp<SkColorFilter> shaderFilter()
+MlxDarkPage::Recording::Recording(const SkCanvas* canvas)
 {
-    constexpr float a = 0.92f;
-    constexpr float b = a - 0.106f;
-    constexpr float k = 1 + b;
-    constexpr float yr = 0.2126f, yg = 0.7152f, yb = 0.0722f;
-    const float matrix[20] = {
-        1 - k * yr, -k * yg, -k * yb, 0, a,
-        -k * yr, 1 - k * yg, -k * yb, 0, a,
-        -k * yr, -k * yg, 1 - k * yb, 0, a,
-        0, 0, 0, 1, 0,
-    };
-    return SkColorFilters::Matrix(matrix);
+    mlxSetDarkCanvas(canvas);
 }
 
-// --- The canvas ----------------------------------------------------------
+MlxDarkPage::Recording::~Recording()
+{
+    mlxSetDarkCanvas(nullptr);
+}
+
+// --- The layers ------------------------------------------------------------
+
+// (A layer's one colour, as the author has it, which GraphicsLayerCoordinated
+// keeps to itself: read as MlxLayerTreeHost.cpp does.)
+template<typename Tag, typename Tag::Type member>
+struct MlxDarkPrivateMember {
+    friend typename Tag::Type mlxDarkPrivateMember(Tag) { return member; }
+};
+struct MlxDarkContentsColor {
+    using Type = Color GraphicsLayerCoordinated::*;
+    friend Type mlxDarkPrivateMember(MlxDarkContentsColor);
+};
+template struct MlxDarkPrivateMember<MlxDarkContentsColor, &GraphicsLayerCoordinated::m_contentsColor>;
+// (And the image a layer is.)
+struct MlxDarkContentsImage {
+    using Type = RefPtr<NativeImage> GraphicsLayerCoordinated::*;
+    friend Type mlxDarkPrivateMember(MlxDarkContentsImage);
+};
+template struct MlxDarkPrivateMember<MlxDarkContentsImage, &GraphicsLayerCoordinated::m_contentsImage>;
+
+static SkRect rectOf(const FloatRect& rect)
+{
+    return SkRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height());
+}
+
+// From LAYER's own coordinates to those in which its parent places its
+// children (the parent's own and its bounds' origin).
+static SkMatrix toParent(const GraphicsLayer& layer)
+{
+    auto position = layer.position();
+    SkMatrix matrix = SkMatrix::Translate(position.x(), position.y());
+    auto& transform = layer.transform();
+    if (!transform.isIdentity()) {
+        float x = layer.anchorPoint().x() * layer.size().width();
+        float y = layer.anchorPoint().y() * layer.size().height();
+        matrix.preTranslate(x, y);
+        matrix.preConcat(static_cast<SkMatrix>(transform.toAffineTransform()));
+        matrix.preTranslate(-x, -y);
+    }
+    return matrix;
+}
+
+static SkRect mappedBack(const SkMatrix& toIt, const SkRect& rect)
+{
+    SkMatrix back;
+    return toIt.invert(&back) ? back.mapRect(rect) : SkRect::MakeEmpty();
+}
+
+static constexpr size_t mostBeneath = 64;
+
+static MlxDarkRecording::Seen seenThrough(const GraphicsLayer&);
+
+static float opacityOf(const GraphicsLayer& layer)
+{
+    float opacity = 1;
+    for (auto* node = &layer; node; node = node->parent())
+        opacity *= node->opacity();
+    return opacity;
+}
+
+static std::optional<SkColor4f> solidOf(const GraphicsLayerCoordinated& layer)
+{
+    auto& color = layer.*mlxDarkPrivateMember(MlxDarkContentsColor { });
+    if (!color.isValid() || !color.isVisible())
+        return { };
+    auto [r, g, b, a] = color.toColorTypeLossy<SRGBA<float>>().resolved();
+    return SkColor4f { r, g, b, a };
+}
+
+// What LAYER's one colour AUTHOR is now: by the rules for an area of a
+// recording, on what lies beneath it.
+SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColor4f& author)
+{
+    auto rect = layer.contentsRect();
+    auto size = SkSize::Make(rect.width(), rect.height());
+    auto identifier = layer.coordinatedPlatformLayer().id();
+    auto known = m_solids.find(identifier);
+    if (known != m_solids.end() && known->value.looked == m_look && known->value.author == author.toSkColor() && known->value.size == size)
+        return known->value.shown;
+    // (Known before the layers beneath are asked, of which one may ask back.)
+    m_solids.set(identifier, Solid { author.toSkColor(), size, mlxForcedDarkColor(author), m_look });
+    if (seenThrough(layer) != MlxDarkRecording::Seen::AsItIs) {
+        m_solids.set(identifier, Solid { author.toSkColor(), size, author, m_look });
+        return author;
+    }
+    std::vector<Beneath> beneath;
+    collect(layer, rectOf(rect), beneath);
+    MlxDarkPlace place { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
+    look(beneath, { rect.center().x(), rect.center().y() }, place);
+    if (author.fA * opacityOf(layer) < 0.95f && size.width() >= 240 && size.height() >= 120)
+        place = beneathVeil(beneath, rectOf(rect), place);
+    float whole = layer.size().width();
+    for (auto* node = layer.parent(); node; node = node->parent())
+        whole = std::max(whole, node->size().width());
+    // (What lies on a bar may be layers beside it, not in it.)
+    bool alone = layer.children().isEmpty() && size.width() <= 160;
+    auto shown = mlxDarkFill({ author, size, whole, opacityOf(layer), !!layer.maskLayer(), alone }, place, m_palette);
+    m_solids.set(identifier, Solid { author.toSkColor(), size, shown, m_look });
+    return shown;
+}
+
+void MlxDarkPage::collectOne(const GraphicsLayer& layer, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>& found)
+{
+    if (!layer.contentsAreVisible())
+        return;
+    auto& coordinated = downcast<GraphicsLayerCoordinated>(layer);
+    auto color = solidOf(coordinated);
+    if (layer.opacity() < 0.5f && !color)
+        return;
+    auto add = [&](Beneath&& beneath, const SkRect& extent) {
+        beneath.toIt = toIt;
+        beneath.within = mappedBack(toIt, extent);
+        if (beneath.within.intersect(within))
+            found.push_back(beneath);
+    };
+    // A picture, a canvas or a video lies over what the layer draws, its
+    // one colour beneath it.
+    if (layer.usesContentsLayer())
+        add({ .place = { SkColors::kGray, SkColors::kGray, true } }, rectOf(layer.contentsRect()));
+    if (layer.drawsContent()) {
+        auto entry = m_layers.find(coordinated.coordinatedPlatformLayer().id());
+        if (entry != m_layers.end() && !entry->value->ground.isEmpty())
+            add({ .ground = &entry->value->ground }, SkRect::MakeWH(layer.size().width(), layer.size().height()));
+    }
+    // (A dialog's veil: what is beneath it shows.)
+    if (float alpha = color ? color->fA * layer.opacity() : 0; alpha >= 0.1f) {
+        auto shown = solid(coordinated, *color);
+        color->fA = shown.fA = 1;
+        add({ .place = { *color, shown, false }, .alpha = alpha > 0.95f ? 1 : alpha }, rectOf(layer.contentsRect()));
+    }
+}
+
+// LAYER (a child of the layer in whose children's coordinates TOPARENTS
+// ends) and what is in it, the last painted first.
+void MlxDarkPage::collectTree(const GraphicsLayer& layer, SkMatrix toParents, SkRect within, unsigned depth, std::vector<Beneath>& found)
+{
+    if (found.size() >= mostBeneath || depth > 100 || (layer.opacity() < 0.5f && !layer.children().isEmpty()))
+        return;
+    SkMatrix back;
+    if (!toParent(layer).invert(&back))
+        return;
+    SkMatrix toIt = SkMatrix::Concat(back, toParents);
+    if (layer.masksToBounds() && !within.intersect(mappedBack(toIt, SkRect::MakeWH(layer.size().width(), layer.size().height()))))
+        return;
+    auto& children = layer.children();
+    if (!children.isEmpty()) {
+        SkMatrix toChildren = toIt;
+        toChildren.postTranslate(layer.boundsOrigin().x(), layer.boundsOrigin().y());
+        for (size_t i = children.size(); i--;)
+            collectTree(children[i], toChildren, within, depth + 1, found);
+    }
+    collectOne(layer, toIt, within, found);
+}
+
+// What lies beneath REGION of LAYER, the topmost first.
+void MlxDarkPage::collect(const GraphicsLayer& layer, const SkRect& region, std::vector<Beneath>& found)
+{
+    SkMatrix toIt;
+    const GraphicsLayer* node = &layer;
+    while (auto* parent = node->parent()) {
+        toIt = SkMatrix::Concat(toParent(*node), toIt);
+        auto& children = parent->children();
+        size_t index = children.findIf([&](auto& child) { return child.ptr() == node; });
+        if (index == notFound)
+            return; // (A mask's, a reflection's.)
+        while (index--)
+            collectTree(children[index], toIt, region, 0, found);
+        toIt.postTranslate(-parent->boundsOrigin().x(), -parent->boundsOrigin().y());
+        collectOne(*parent, toIt, region, found);
+        if (found.size() >= mostBeneath)
+            return;
+        node = parent;
+    }
+}
+
+bool MlxDarkPage::look(const std::vector<Beneath>& layers, SkPoint point, MlxDarkPlace& place)
+{
+    // The veils on the way down, laid over what is found, the lowest first.
+    std::array<const Beneath*, 4> veils;
+    size_t count = 0;
+    auto over = [](SkColor4f color, float alpha, const SkColor4f& ground) {
+        color.fA = alpha;
+        return mlxDarkOver(color, ground);
+    };
+    auto veiled = [&] {
+        while (count) {
+            auto& veil = *veils[--count];
+            place.author = over(veil.place.author, veil.alpha, place.author);
+            place.shown = over(veil.place.shown, veil.alpha, place.shown);
+        }
+        return true;
+    };
+    for (auto& layer : layers) {
+        auto& within = layer.within;
+        if (point.fX < within.fLeft || point.fX >= within.fRight || point.fY < within.fTop || point.fY >= within.fBottom)
+            continue;
+        if (!layer.ground) {
+            if (layer.alpha < 1 && count < veils.size()) {
+                veils[count++] = &layer;
+                continue;
+            }
+            place = layer.place;
+            return veiled();
+        }
+        auto there = layer.toIt.mapPoint(point);
+        if (auto* area = layer.ground->at(there.fX, there.fY)) {
+            place = { SkColor4f::FromColor(area->author), SkColor4f::FromColor(area->shown), area->picture };
+            return veiled();
+        }
+    }
+    if (!count)
+        return false;
+    place = { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
+    return veiled();
+}
+
+// What a light veil over RECT lies on; PLACE where nothing is known.
+MlxDarkPlace MlxDarkPage::beneathVeil(const std::vector<Beneath>& layers, const SkRect& rect, const MlxDarkPlace& place)
+{
+    constexpr int steps = 5;
+    std::array<MlxDarkPlace, steps * steps> places;
+    size_t count = 0;
+    for (int i = 0; i < steps * steps; ++i)
+        count += look(layers, { rect.fLeft + rect.width() * (i % steps + 0.5f) / steps, rect.fTop + rect.height() * (i / steps + 0.5f) / steps }, places[count]);
+    return count ? places[mlxDarkBeneathVeil(places.data(), count)] : place;
+}
+
+// The area seen at POINT, its rectangle as the layer above has it; none
+// where a veil or something else than an area is.
+bool MlxDarkPage::lookForSheet(const std::vector<Beneath>& layers, SkPoint point, MlxDarkGround::Area& sheet)
+{
+    for (auto& layer : layers) {
+        auto& within = layer.within;
+        if (point.fX < within.fLeft || point.fX >= within.fRight || point.fY < within.fTop || point.fY >= within.fBottom)
+            continue;
+        if (!layer.ground)
+            return false;
+        auto there = layer.toIt.mapPoint(point);
+        if (auto* area = layer.ground->at(there.fX, there.fY)) {
+            sheet = *area;
+            sheet.rect = mappedBack(layer.toIt, area->rect);
+            return true;
+        }
+    }
+    return false;
+}
+
+// What the filters on LAYER and those around it make of black and white.
+static MlxDarkRecording::Seen seenThrough(const GraphicsLayer& layer)
+{
+    double black = 0;
+    double white = 1;
+    bool any = false;
+    for (auto* node = &layer; node; node = node->parent()) {
+        for (auto& operation : node->filters()) {
+            auto amount = [&] { return downcast<BasicComponentTransferFilterOperation>(operation.get()).amount(); };
+            auto change = [&](auto&& of) {
+                any = true;
+                black = std::clamp(of(black), 0., 1.);
+                white = std::clamp(of(white), 0., 1.);
+            };
+            switch (operation->type()) {
+            case FilterOperation::Type::Invert:
+                change([a = amount()](double v) { return a + v * (1 - 2 * a); });
+                break;
+            case FilterOperation::Type::Brightness:
+                change([a = amount()](double v) { return v * a; });
+                break;
+            case FilterOperation::Type::Contrast:
+                change([a = amount()](double v) { return (v - 0.5) * a + 0.5; });
+                break;
+            default:
+                break;
+            }
+        }
+    }
+    if (!any)
+        return MlxDarkRecording::Seen::AsItIs;
+    if (black > white + 0.3)
+        return MlxDarkRecording::Seen::Inverted;
+    if (std::max(black, white) < 0.3)
+        return MlxDarkRecording::Seen::Black;
+    if (std::min(black, white) > 0.75)
+        return MlxDarkRecording::Seen::White;
+    return MlxDarkRecording::Seen::AsItIs;
+}
+
+// LAYER or the nearest around it that is laid on by a blend mode.
+static const GraphicsLayer* blended(const GraphicsLayer& layer)
+{
+    for (auto* node = &layer; node; node = node->parent()) {
+        if (node->blendMode() != BlendMode::Normal)
+            return node;
+    }
+    return nullptr;
+}
+
+static const GraphicsLayer* filtered(const GraphicsLayer& layer)
+{
+    for (auto* node = &layer; node; node = node->parent()) {
+        if (!node->filters().isEmpty())
+            return node;
+    }
+    return nullptr;
+}
+
+static MlxDarkRecording::Laid laidBy(BlendMode mode)
+{
+    switch (mode) {
+    case BlendMode::Normal:
+    case BlendMode::Overlay:
+    case BlendMode::HardLight:
+    case BlendMode::SoftLight:
+    case BlendMode::Luminosity:
+        return MlxDarkRecording::Laid::Over;
+    case BlendMode::Multiply:
+    case BlendMode::Darken:
+    case BlendMode::ColorBurn:
+    case BlendMode::PlusDarker:
+        return MlxDarkRecording::Laid::Darkening;
+    default:
+        return MlxDarkRecording::Laid::Kept;
+    }
+}
+
+void MlxDarkPage::darken(SkPictureRecorder& recorder, const GraphicsLayerCoordinated& layer, const IntRect& rect, float scale)
+{
+    // (A mask's shape is no colour.)
+    if (layer.paintingPhase().containsAny({ GraphicsLayerPaintingPhase::Mask, GraphicsLayerPaintingPhase::ClipPath, GraphicsLayerPaintingPhase::ChildClippingMask }))
+        return;
+    m_painted = true;
+    auto& entry = *m_layers.ensure(layer.coordinatedPlatformLayer().id(), [] {
+        return std::make_unique<Layer>();
+    }).iterator->value;
+    entry.layer = &layer;
+    MlxDarkRecording where;
+    where.rect = SkRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height());
+    where.layer = SkRect::MakeWH(layer.size().width() * scale, layer.size().height() * scale);
+    where.scale = scale;
+    where.ground = &entry.ground;
+    where.pictures = &mlxDarkPictures;
+    where.seen = seenThrough(layer);
+    where.opacity = opacityOf(layer);
+    if (auto* node = blended(layer)) {
+        where.laid = laidBy(node->blendMode());
+        entry.blended |= where.laid == MlxDarkRecording::Laid::Darkening;
+    }
+    entry.filtered |= where.seen != MlxDarkRecording::Seen::AsItIs;
+    for (auto& kept : m_kept) {
+        if (kept.layer == &layer)
+            where.kept.push_back(kept.rect);
+    }
+    // (Collected when the first draw without a ground asks.)
+    std::vector<Beneath> beneath;
+    bool collected = false;
+    auto region = SkRect::MakeXYWH(rect.x() / scale, rect.y() / scale, rect.width() / scale, rect.height() / scale);
+    where.beneath = [&](SkPoint point, MlxDarkPlace& place) {
+        if (!std::exchange(collected, true))
+            collect(layer, region, beneath);
+        return look(beneath, point, place);
+    };
+    // (Beside the layer as well, as far as a sheet may reach.)
+    std::vector<Beneath> around;
+    where.sheet = [&](SkPoint point, MlxDarkGround::Area& sheet) {
+        if (around.empty())
+            collect(layer, region.makeOutset(400, 400), around);
+        return lookForSheet(around, point, sheet);
+    };
+    where.choose = [&](const SkRect& rect) {
+        for (auto& lower : around) {
+            if (lower.ground)
+                lower.ground->choose(lower.toIt.mapRect(rect));
+        }
+    };
+    auto outcome = mlxDarkenRecording(recorder, where, m_palette);
+    // (A piece counts as much as it covers.)
+    float whole = std::max(1.f, where.layer.width() * where.layer.height());
+    float part = std::min(1.f, where.rect.width() * where.rect.height() / whole);
+    if (part < 0.99f) {
+        outcome.turned = entry.outcome.turned + (outcome.turned - entry.outcome.turned) * std::max(part, entry.area ? 0 : 1.f);
+        outcome.pictures |= entry.outcome.pictures;
+        outcome.groundTurned |= entry.outcome.groundTurned;
+        outcome.invert |= entry.outcome.invert;
+    }
+    entry.area = whole / (scale * scale);
+    entry.outcome = outcome;
+}
+
+bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLayer>>& layers)
+{
+    // What lies on another layer looks again at it: at once when something
+    // was painted, else (things only moved) four times a second.
+    auto now = MonotonicTime::now();
+    bool looks = std::exchange(m_painted, false) || now - m_checked >= 250_ms;
+    if (looks) {
+        m_checked = now;
+        ++m_look;
+    }
+    // Layers of one colour. (WebCore gives them the author's when it
+    // changes.)
+    for (auto& platformLayer : layers) {
+        auto* layer = platformLayer->owner();
+        auto author = layer ? solidOf(*layer) : std::nullopt;
+        if (!author)
+            continue;
+        // (Between two looks: as the last one found.)
+        auto known = m_solids.find(platformLayer->id());
+        if (!looks && known != m_solids.end() && known->value.author == author->toSkColor())
+            known->value.looked = m_look;
+        auto shown = solid(*layer, *author);
+        Locker locker { platformLayer->lock() };
+        platformLayer->setContentsColor(Color(SRGBA<float> { shown.fR, shown.fG, shown.fB, shown.fA }));
+    }
+    // Images that are layers of their own: what they lie on. (One shown
+    // twice is changed for the first place found.)
+    if (looks) {
+        HashSet<uint32_t> said;
+        for (auto& platformLayer : layers) {
+            auto* layer = platformLayer->owner();
+            RefPtr image = layer ? layer->*mlxDarkPrivateMember(MlxDarkContentsImage { }) : nullptr;
+            if (!image || !image->platformImage() || !said.add(image->platformImage()->uniqueID()).isNewEntry)
+                continue;
+            auto rect = layer->contentsRect();
+            std::vector<Beneath> beneath;
+            collect(*layer, rectOf(rect), beneath);
+            MlxDarkPlace place { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
+            look(beneath, { rect.center().x(), rect.center().y() }, place);
+            MlxDarkCompositedImages::liesOn(image->platformImage()->uniqueID(), place.author, place.shown);
+        }
+    }
+    if (m_layers.isEmpty())
+        return false;
+    // Layers laid on by a mode that darkens, over a ground that turned; and
+    // those whose filter makes one dark shape of them.
+    for (auto& entry : m_layers.values()) {
+        if (entry->blended) {
+            if (auto* node = blended(*entry->layer)) {
+                auto mode = node->blendMode();
+                if (entry->outcome.groundTurned)
+                    mode = entry->outcome.pictures ? BlendMode::Normal : mode == BlendMode::Darken ? BlendMode::Lighten : BlendMode::Screen;
+                auto& platformLayer = downcast<GraphicsLayerCoordinated>(*node).coordinatedPlatformLayer();
+                Locker locker { platformLayer.lock() };
+                platformLayer.setBlendMode(mode);
+            } else
+                entry->blended = false;
+        }
+        if (entry->filtered) {
+            if (auto* node = filtered(*entry->layer)) {
+                Vector<Ref<FilterOperation>> operations;
+                for (auto& operation : node->filters())
+                    operations.append(operation);
+                if (entry->outcome.invert)
+                    operations.append(BasicComponentTransferFilterOperation::create(0.93, FilterOperation::Type::Invert));
+                auto& platformLayer = downcast<GraphicsLayerCoordinated>(*node).coordinatedPlatformLayer();
+                Locker locker { platformLayer.lock() };
+                platformLayer.setFilters(FilterOperations { WTF::move(operations) });
+            } else
+                entry->filtered = false;
+        }
+    }
+    if (!looks) {
+        // (One update more after the last change, for the last look.)
+        if (!std::exchange(*m_waits, true)) {
+            RunLoop::mainSingleton().dispatchAfter(260_ms, [page = WeakPtr { page }, waits = m_waits] {
+                *waits = false;
+                if (RefPtr protectedPage = page.get())
+                    protectedPage->scheduleRenderingUpdate({ });
+            });
+        }
+        return false;
+    }
+    bool again = false;
+    std::vector<Beneath> beneath;
+    for (auto& entry : m_layers.values()) {
+        if (auto rect = entry->ground.takeAgain(); !rect.isEmpty()) {
+            const_cast<GraphicsLayerCoordinated*>(entry->layer)->setNeedsDisplayInRect(FloatRect(rect.fLeft, rect.fTop, rect.width(), rect.height()));
+            again = true;
+        }
+        auto& places = entry->ground.foreign();
+        if (places.empty())
+            continue;
+        beneath.clear();
+        auto size = entry->layer->size();
+        collect(*entry->layer, SkRect::MakeWH(size.width(), size.height()), beneath);
+        bool inverted = entry->filtered && seenThrough(*entry->layer) == MlxDarkRecording::Seen::Inverted;
+        for (auto& place : places) {
+            MlxDarkPlace found;
+            if (!look(beneath, place.point, found))
+                continue;
+            if (inverted) {
+                found.author = { 1 - found.author.fR, 1 - found.author.fG, 1 - found.author.fB, 1 };
+                found.shown = { 1 - found.shown.fR, 1 - found.shown.fG, 1 - found.shown.fB, 1 };
+            }
+            // (Another kind of ground, not another shade: nothing flickers.)
+            auto apart = [&](SkColor before, const SkColor4f& after) {
+                return m_palette.tone(SkColor4f::FromColor(before)).distance(m_palette.tone(after));
+            };
+            if (apart(place.author, found.author) > 0.25f || apart(place.shown, found.shown) > 0.18f) {
+                const_cast<GraphicsLayerCoordinated*>(entry->layer)->setNeedsDisplay();
+                again = true;
+                break;
+            }
+        }
+    }
+    return again;
+}
+
+void MlxDarkPage::forget(PlatformLayerIdentifier identifier)
+{
+    m_solids.remove(identifier);
+    auto entry = m_layers.find(identifier);
+    if (entry == m_layers.end())
+        return;
+    m_kept.removeAllMatching([&](auto& kept) { return kept.layer == entry->value->layer; });
+    m_layers.remove(entry);
+}
+
+void MlxDarkPage::clear(const HashSet<Ref<CoordinatedPlatformLayer>>& layers)
+{
+    // (What was laid otherwise than the author has it, his way again.)
+    for (auto& platformLayer : layers) {
+        auto* layer = m_solids.contains(platformLayer->id()) ? platformLayer->owner() : nullptr;
+        if (!layer)
+            continue;
+        Locker locker { platformLayer->lock() };
+        platformLayer->setContentsColor(layer->*mlxDarkPrivateMember(MlxDarkContentsColor { }));
+    }
+    for (auto& entry : m_layers.values()) {
+        entry->outcome = { };
+        auto* blendedNode = entry->blended ? blended(*entry->layer) : nullptr;
+        auto* filteredNode = entry->filtered ? filtered(*entry->layer) : nullptr;
+        if (blendedNode) {
+            auto& platformLayer = downcast<GraphicsLayerCoordinated>(*blendedNode).coordinatedPlatformLayer();
+            Locker locker { platformLayer.lock() };
+            platformLayer.setBlendMode(blendedNode->blendMode());
+        }
+        if (filteredNode) {
+            auto& platformLayer = downcast<GraphicsLayerCoordinated>(*filteredNode).coordinatedPlatformLayer();
+            Locker locker { platformLayer.lock() };
+            platformLayer.setFilters(filteredNode->filters());
+        }
+    }
+    m_layers.clear();
+    m_solids.clear();
+    m_kept.clear();
+    m_keptStyle = 0;
+}
+
+float MlxDarkPage::darkened() const
+{
+    float turned = 0;
+    float largest = 1;
+    for (auto& entry : m_layers.values()) {
+        turned += entry->outcome.turned * entry->area;
+        largest = std::max(largest, entry->area);
+    }
+    return std::min(1.f, turned / largest);
+}
+
+// --- Parts that are to stay --------------------------------------------------
+
+#if ENABLE(DARK_MODE_CSS)
+static bool isKeptAbove(const RenderElement& renderer)
+{
+    CheckedPtr parent = renderer.parent();
+    return parent && !is<RenderView>(*parent) && wantsLightOnly(*parent);
+}
+#endif
+
+// (WebCore draws a scrollbar dark on a page whose own ground is dark: its
+// overlay style is "light" then. No script sees that.)
+bool MlxDarkPage::dressScrollbars(Page& page, bool dark)
+{
+    bool changed = false;
+    for (RefPtr<Frame> frame = &page.mainFrame(); frame; frame = frame->tree().traverseNext()) {
+        RefPtr local = dynamicDowncast<LocalFrame>(*frame);
+        RefPtr view = local ? local->view() : nullptr;
+        if (!view || !local->document())
+            continue;
+        bool turns = dark && (local->isMainFrame() || !mlxPageHasDarkDesign(*local->document()));
+        if (!turns)
+            view->recalculateScrollbarOverlayStyle();
+        else if (!view->useDarkAppearanceForScrollbars()) {
+            view->setScrollbarOverlayStyle(ScrollbarOverlayStyle::Light);
+            view->setNeedsCompositingGeometryUpdate();
+            changed = true;
+        }
+        auto* areas = view->scrollableAreas();
+        if (!areas)
+            continue;
+        for (CheckedRef area : *areas) {
+            CheckedPtr scrolled = dynamicDowncast<RenderLayerScrollableArea>(area.get());
+            if (!scrolled)
+                continue;
+            auto style = turns ? ScrollbarOverlayStyle::Light : ScrollbarOverlayStyle::Default;
+            if (scrolled->scrollbarOverlayStyle() == style || (turns && scrolled->useDarkAppearanceForScrollbars()))
+                continue;
+            scrolled->setScrollbarOverlayStyle(style);
+            scrolled->layer().setNeedsCompositingGeometryUpdate();
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void MlxDarkPage::willRecord(Page& page)
+{
+#if ENABLE(DARK_MODE_CSS)
+    // (Looked for when styles changed, twice a second at most: each
+    // element is asked.)
+    uint64_t version = 0;
+    for (RefPtr<Frame> frame = &page.mainFrame(); frame; frame = frame->tree().traverseNext()) {
+        if (RefPtr local = dynamicDowncast<LocalFrame>(*frame); local && local->document())
+            version = version * 31 + local->document()->styleRecalcCount() + 1;
+    }
+    auto now = MonotonicTime::now();
+    if (version == m_keptStyle || (m_keptStyle && now - m_keptSince < 500_ms))
+        return;
+    m_keptStyle = version;
+    m_keptSince = now;
+    m_kept.clear();
+    auto keep = [&](const RenderElement& renderer, LayoutRect rect) {
+        CheckedPtr container = renderer.containerForRepaint().renderer;
+        if (!container || !container->layer() || !container->layer()->backing())
+            return;
+        rect = renderer.computeRectForRepaint(rect, container.get());
+        auto& backing = *container->layer()->backing();
+        auto add = [&](const GraphicsLayer* layer, LayoutSize moved = { }) {
+            if (!layer)
+                return;
+            FloatRect place { rect };
+            place.move(-layer->offsetFromRenderer());
+            place.move(moved);
+            m_kept.append({ layer, rectOf(place) });
+        };
+        add(backing.graphicsLayer());
+        add(backing.foregroundLayer());
+        if (auto* scrolled = backing.scrolledContentsLayer()) {
+            ScrollOffset offset;
+            if (auto* area = container->layer()->scrollableArea())
+                offset = area->scrollOffset();
+            add(scrolled, toLayoutSize(offset));
+        }
+    };
+    for (RefPtr<Frame> frame = &page.mainFrame(); frame; frame = frame->tree().traverseNext()) {
+        RefPtr local = dynamicDowncast<LocalFrame>(*frame);
+        RefPtr document = local ? local->document() : nullptr;
+        CheckedPtr view = document ? document->renderView() : nullptr;
+        if (!view)
+            continue;
+        // A frame that is to stay: all of it, in its own layer or in the
+        // page's around it.
+        if (!local->isMainFrame() && mlxPageHasDarkDesign(*document)) {
+            keep(*view, view->documentRect());
+            if (CheckedPtr owner = local->ownerRenderer())
+                keep(*owner, owner->borderBoundingBox());
+            continue;
+        }
+        for (CheckedRef element : descendantsOfType<RenderElement>(*view)) {
+            if (!wantsLightOnly(element.get()))
+                continue;
+            CheckedPtr box = dynamicDowncast<RenderBoxModelObject>(element.get());
+            // (Also one in it with a layer of its own.)
+            if (box && (!isKeptAbove(element.get()) || box->isComposited()))
+                keep(element.get(), box->borderBoundingBox());
+        }
+    }
+#else
+    UNUSED_PARAM(page);
+#endif
+}
+
+// --- Without layers ------------------------------------------------------------
 
 MlxDarkModeCanvas::MlxDarkModeCanvas(SkCanvas& target)
-    : SkNWayCanvas(target.imageInfo().width(), target.imageInfo().height())
-    , m_shaderFilter(shaderFilter())
+    : m_target(target)
+    , m_canvas(m_recorder.beginRecording(target.imageInfo().width(), target.imageInfo().height()))
 {
-    addCanvas(&target);
-    // (The target's matrix and clip from the start, as this canvas's own.)
-    setMatrix(target.getLocalToDevice());
+    m_canvas->setMatrix(target.getLocalToDevice());
 }
 
 MlxDarkModeCanvas::~MlxDarkModeCanvas()
 {
-    removeAll();
-}
-
-SkColor MlxDarkModeCanvas::darkened(SkColor color)
-{
-    // (Colours repeat: each worked out once.)
-    uint32_t key = color + 1;
-    if (key > 1 && key != std::numeric_limits<uint32_t>::max()) {
-        auto found = m_colors.find(key);
-        if (found != m_colors.end())
-            return found->value;
-    }
-    SkColor result = mlxForcedDarkColor(SkColor4f::FromColor(color)).toSkColor();
-    if (key > 1 && key != std::numeric_limits<uint32_t>::max() && m_colors.size() < 4096)
-        m_colors.add(key, result);
-    return result;
-}
-
-SkPaint MlxDarkModeCanvas::filtered(const SkPaint& paint)
-{
-    SkPaint result(paint);
-    if (auto* shader = paint.getShader()) {
-        // (An image as a shader is an image background: as it is.)
-        if (!shader->isAImage())
-            result.setColorFilter(m_shaderFilter->makeComposed(paint.refColorFilter()));
-        return result;
-    }
-    result.setColor(darkened(paint.getColor()));
-    return result;
-}
-
-void MlxDarkModeCanvas::onDrawPaint(const SkPaint& paint) { SkNWayCanvas::onDrawPaint(filtered(paint)); }
-void MlxDarkModeCanvas::onDrawBehind(const SkPaint& paint) { SkNWayCanvas::onDrawBehind(filtered(paint)); }
-void MlxDarkModeCanvas::onDrawPoints(PointMode mode, size_t count, const SkPoint points[], const SkPaint& paint) { SkNWayCanvas::onDrawPoints(mode, count, points, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawRect(const SkRect& rect, const SkPaint& paint) { SkNWayCanvas::onDrawRect(rect, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawRegion(const SkRegion& region, const SkPaint& paint) { SkNWayCanvas::onDrawRegion(region, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawOval(const SkRect& rect, const SkPaint& paint) { SkNWayCanvas::onDrawOval(rect, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawArc(const SkRect& rect, SkScalar start, SkScalar sweep, bool center, const SkPaint& paint) { SkNWayCanvas::onDrawArc(rect, start, sweep, center, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawRRect(const SkRRect& rect, const SkPaint& paint) { SkNWayCanvas::onDrawRRect(rect, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawDRRect(const SkRRect& outer, const SkRRect& inner, const SkPaint& paint) { SkNWayCanvas::onDrawDRRect(outer, inner, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawPath(const SkPath& path, const SkPaint& paint) { SkNWayCanvas::onDrawPath(path, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawGlyphRunList(const sktext::GlyphRunList& list, const SkPaint& paint) { SkNWayCanvas::onDrawGlyphRunList(list, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawTextBlob(const SkTextBlob* blob, SkScalar x, SkScalar y, const SkPaint& paint) { SkNWayCanvas::onDrawTextBlob(blob, x, y, filtered(paint)); }
-void MlxDarkModeCanvas::onDrawVerticesObject(const SkVertices* vertices, SkBlendMode mode, const SkPaint& paint) { SkNWayCanvas::onDrawVerticesObject(vertices, mode, filtered(paint)); }
-
-void MlxDarkModeCanvas::onDrawPatch(const SkPoint cubics[12], const SkColor colors[4], const SkPoint texCoords[4], SkBlendMode mode, const SkPaint& paint)
-{
-    SkColor dark[4];
-    for (int i = 0; colors && i < 4; ++i)
-        dark[i] = darkened(colors[i]);
-    SkNWayCanvas::onDrawPatch(cubics, colors ? dark : nullptr, texCoords, mode, filtered(paint));
-}
-
-void MlxDarkModeCanvas::onDrawEdgeAAQuad(const SkRect& rect, const SkPoint clip[4], QuadAAFlags flags, const SkColor4f& color, SkBlendMode mode)
-{
-    SkNWayCanvas::onDrawEdgeAAQuad(rect, clip, flags, mlxForcedDarkColor(color), mode);
+    MlxDarkRecording where;
+    where.rect = where.layer = SkRect::MakeWH(m_target.imageInfo().width(), m_target.imageInfo().height());
+    where.scale = std::max(0.01f, m_target.getTotalMatrix().getScaleX());
+    where.pictures = &mlxDarkPictures;
+    MlxDarkPalette palette;
+    mlxDarkenRecording(m_recorder, where, palette);
+    auto picture = m_recorder.finishRecordingAsPicture();
+    m_target.save();
+    m_target.resetMatrix();
+    m_target.drawPicture(picture);
+    m_target.restore();
 }
 
 } // namespace WebCore
