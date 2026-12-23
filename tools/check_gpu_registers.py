@@ -41,6 +41,23 @@
 #   display/dc/gpio/hw_ddc.c                   the pad's time to settle
 #   drivers/gpu/drm/drm_edid.c                 (of the kernel's tree) the
 #   include/drm/drm_edid.h                     EDID's addresses and tries
+# and for the card's audio (gpu_audio.mlx, edid.mlx's `audio`):
+#   include/asic_reg/dce/dce_11_0_d.h,
+#   include/asic_reg/dce/dce_11_0_sh_mask.h    the endpoints' registers as
+#                                              dce_audio.c is built with
+#                                              them
+#   display/dc/dce/dce_audio.c                 the audio DTO, the
+#                                              endpoint's values
+#   display/dc/dce/dce_stream_encoder.c        N and CTS, the packets'
+#                                              values
+#   display/dc/dce112/dce112_resource.c        how many endpoints
+#   display/dc/dc_types.h                      the formats' codes, the
+#                                              rates' and speakers' bits
+#   display/dc/inc/hw/hw_shared.h              the channels' bits
+#   display/include/audio_types.h              the name's length
+#   drivers/gpu/drm/drm_edid.c, include/drm/drm_edid.h
+#                                              (of the kernel's tree) the
+#                                              EDID's audio blocks
 # and for a DisplayPort link (gpu_aux.mlx, gpu_link.mlx):
 #   include/drm/display/drm_dp.h               (of the kernel's tree) the
 #                                              monitor's registers
@@ -494,6 +511,159 @@ for register, field, mask, shift in IN_PLACE:
     elif sh[mk] != (mask << shift) or sh[sk] != shift:
         wrong += 1
         print("FIELD differs %s: the header has mask %#x shift %d, the code mask %#x shift %d" % (mk, sh[mk], sh[sk], mask << shift, shift))
+
+# ---- The card's audio (gpu_audio.mlx; edid.mlx's `audio`): the registers
+# and fields by their names in the headers, the endpoints' registers by
+# their ix names as dce_audio.c is built (with dce_11_0's headers, and
+# dce_11_2's where it has them), Linux's values by the lines they are in.
+audio_needed = ("dce_audio.c", "dce_11_0_d.h", "dce_11_0_sh_mask.h", "dc_types.h", "hw_shared.h", "audio_types.h",
+                "drm_edid.c", "drm_edid.h")
+audio_missing = [name for name in audio_needed if not os.path.exists(os.path.join(hdr, name))]
+if audio_missing:
+    sys.exit("the card's audio is not held: not in %s: %s" % (hdr, " ".join(audio_missing)))
+audio_held = held
+audio_bad = bad
+d0 = defines(os.path.join(hdr, "dce_11_0_d.h"))
+sh0 = defines(os.path.join(hdr, "dce_11_0_sh_mask.h"))
+audio_text = open(os.path.join(here, "gpu_audio.mlx")).read()
+aud = source("dce_audio.c")
+enc = source("dce_stream_encoder.c")
+types = source("dc_types.h")
+
+def enum_of(text, name):
+    # An enum's members and their numbers, in order.
+    m = re.search(r"enum %s \{(.*?)\};" % name, text, re.S)
+    members = {}
+    value = 0
+    for item in re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" in item:
+            item, expression = [part.strip() for part in item.split("=")]
+            value = eval(expression, {}, dict(members))
+        members[item] = value
+        value += 1
+    return members
+
+def bits_of(text, name):
+    # A bit field struct's members, the lowest bit first.
+    m = re.search(r"struct %s \{(.*?)\}" % name, text, re.S)
+    return re.findall(r"\b(\w+):1;", m.group(1))
+
+codes = enum_of(types, "audio_format_code")
+phases = set(int(a) * int(b) for a, b in re.findall(r"audio_dto_phase\s*=\s*(\d+) \* (\d+);", aud))
+rooms = [int(x) for x in re.findall(r"samples < (\d+)\)", aud)]
+clocks = sorted(set(int(x) for x in re.findall(r"requested_pixel_clock_100Hz <= (\d+)\)", aud)))
+lines = set(int(x) for x in re.findall(r"v_active <= (\d+)\)", aud))
+AUDIO_VALUES = {
+    "AUDIO_DTO_PHASE": phases.pop() if len(phases) == 1 else None,
+    "DP_SEC_AUD_N_DEFAULT": one(r"#define\s+DP_SEC_AUD_N__DP_SEC_AUD_N__DEFAULT\s+(0x[0-9a-fA-F]+)", enc),
+    "DP_SEC_TIMESTAMP_MODE_AUTO_CALC": one(r"#define\s+DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE__AUTO_CALC\s+(\d+)", enc),
+    "AUDIO_INFO_LINE": one(r"HDMI_AUDIO_INFO_LINE,\s*VBI_LINE_0 \+ (\d+)\)", enc),
+    "BLANKING_OTHER": one(r"for other hdmi features \*/\s*max_packets_per_line -= (\d+);", enc),
+    "BLANKING_CONTROL": one(r"for Control Period \*/\s*max_packets_per_line -= (\d+);", enc),
+    "PACKET_PIXELS": one(r"max_packets_per_line /= (\d+);", enc),
+    "CHANNEL_NUMBER_L": one(r"AFMT_60958_CS_CHANNEL_NUMBER_L, (\d+)", enc),
+    "CHANNEL_NUMBER_R": one(r"AFMT_60958_CS_CHANNEL_NUMBER_R, (\d+)", enc),
+    "STREAM_FORMATS_AC3": one(r"AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS,\s*(0x[0-9a-fA-F]+)\)", aud),
+    "ENDPOINTS": one(r"polaris_10_resource_cap = \{[^}]*?\.num_audio = (\d+)", source("dce112_resource.c")),
+    "ENDPOINT_STEP": d["mmAZF0ENDPOINT1_AZALIA_F0_CODEC_ENDPOINT_INDEX"] - d["mmAZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX"],
+    "NAME_MOST": one(r"#define\s+MAX_HW_AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS\s+(\d+)", source("audio_types.h")),
+    "ROOM_88_2": rooms[0] if len(rooms) == 4 else None,
+    "ROOM_96": rooms[1] if len(rooms) == 4 else None,
+    "ROOM_176_4": rooms[2] if len(rooms) == 4 else None,
+    "ROOM_192": rooms[3] if len(rooms) == 4 else None,
+    "TABLE_CLOCK_LOW": clocks[0] if len(clocks) == 2 else None,
+    "TABLE_CLOCK_HIGH": clocks[1] if len(clocks) == 2 else None,
+    "TABLE_LINES": lines.pop() if len(lines) == 1 else None,
+    "ACR_N_32": one(r"n_32khz = (\d+);", enc),
+    "ACR_N_44": one(r"n_44khz = (\d+);", enc),
+    "ACR_N_48": one(r"n_48khz = (\d+);", enc),
+}
+for code in ("LINEARPCM", "AC3", "1BITAUDIO", "DST", "COUNT"):
+    AUDIO_VALUES["AUDIO_FORMAT_CODE_" + code] = codes.get("AUDIO_FORMAT_CODE_" + code)
+# (The same blanking and packet in dce_audio.c's count of samples.)
+hold("BLANKING_OTHER in dce_audio.c", AUDIO_VALUES["BLANKING_OTHER"], one(r"h_blank -= (\d+);\s*/\*for Control Period", aud))
+hold("BLANKING_CONTROL in dce_audio.c", AUDIO_VALUES["BLANKING_CONTROL"], one(r"/\*for Control Period \*/\s*h_blank -= (\d+);", aud))
+hold("PACKET_PIXELS in dce_audio.c", AUDIO_VALUES["PACKET_PIXELS"], one(r"samples /= (\d+);\s*samples \*= crtc_info->v_active", aud))
+audio_registers = 0
+audio_fields = 0
+audio_values = 0
+audio_constants = {}
+for m in re.finditer(r"^(?:pub )?const (\w+): usize = (0x[0-9A-Fa-f]+|\d+)\s*$", audio_text, re.M):
+    name, value = m.group(1), int(m.group(2), 0)
+    audio_constants[name] = value
+    if name in ("WORD", "ACR_ROW"):
+        continue
+    if name in AUDIO_VALUES:
+        audio_values += 1
+        hold(name, value, AUDIO_VALUES[name])
+        continue
+    endpoint = name.startswith("AZALIA_F0_CODEC_PIN_CONTROL_")
+    if "__" in name:
+        audio_fields += 1
+        if endpoint:
+            hold(name + " (dce_11_0)", value, sh0.get(name + "_MASK"))
+            if (name + "_MASK") in sh or "_ACP_DATA__" not in name:
+                hold(name + " (dce_11_2)", value, sh.get(name + "_MASK"))
+        else:
+            hold(name, value, sh.get(name + "_MASK"))
+        continue
+    audio_registers += 1
+    if endpoint:
+        hold("ix" + name + " (dce_11_0)", value, d0.get("ix" + name))
+        if ("ix" + name) in d or not name.endswith("_ACP_DATA"):
+            hold("ix" + name + " (dce_11_2)", value, d.get("ix" + name))
+    elif value < 0x100:
+        # In a front end's block.
+        pre = "DIG" if ("mmDIG0_" + name) in d else "DP"
+        for n in range(len(digs)):
+            hold("%s%d_%s" % (pre, n, name), digs[n] + value, d.get("mm%s%d_%s" % (pre, n, name)))
+    else:
+        hold(name, value, d.get("mm" + name))
+        if name.startswith("AZALIA_F0_CODEC_ENDPOINT_"):
+            for e in range(audio_constants.get("ENDPOINTS", 0)):
+                hold("AZF0ENDPOINT%d_%s" % (e, name), value + audio_constants.get("ENDPOINT_STEP", 0) * e, d.get("mmAZF0ENDPOINT%d_%s" % (e, name)))
+hold("gpu_audio.mlx's Linux values not there", len(set(AUDIO_VALUES) - set(audio_constants)), 0)
+# The registers reached by a count from the first: the fourteen
+# descriptors, the name's five words and its eighteen characters, four a
+# word from the lowest eight bits.
+for n in range(14):
+    hold("AUDIO_DESCRIPTOR%d" % n, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0", 0) + n, d0.get("ixAZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR%d" % n))
+for n in range(18):
+    word = "AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO%d" % (4 + n // 4)
+    hold(word, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4", 0) + n // 4, d0.get("ix" + word))
+    hold("%s__DESCRIPTION%d" % (word, n), 0xFF << (8 * (n % 4)), sh0.get("%s__DESCRIPTION%d_MASK" % (word, n)))
+# N and CTS by the clock.
+rows = re.search(r"audio_clock_info_table\[16\] = \{(.*?)\};", enc, re.S)
+linux_acr = [int(x) for x in re.findall(r"\d+", rows.group(1))]
+ours_acr = table(audio_text, "ACR_TABLE")
+hold("ACR_TABLE's length", len(ours_acr), len(linux_acr))
+hold("ACR_ROW", audio_constants.get("ACR_ROW"), len(linux_acr) // 16)
+for n in range(min(len(ours_acr), len(linux_acr))):
+    hold("ACR_TABLE[%d]" % n, ours_acr[n], linux_acr[n])
+# The rates' bits, the speakers' and the channels' (gpu_audio.mlx's
+# `channelsFor` and edid.mlx take them in this order from bit 0).
+rates = [int(float(x.replace("_", ".")) * 1000) for x in re.findall(r"RATE_(\d+(?:_\d)?):1;", types)]
+ours_rates = table(audio_text, "RATES")
+hold("RATES' length", len(ours_rates), len(rates))
+for n in range(min(len(ours_rates), len(rates))):
+    hold("RATES[%d]" % n, ours_rates[n], rates[n])
+hold("the speakers' bits in the order taken", int(bits_of(types, "audio_speaker_flags") == ["FL_FR", "LFE", "FC", "RL_RR", "RC", "FLC_FRC", "RLC_RRC", "SUPPORT_AI"]), 1)
+hold("the channels' bits in the order taken", int(bits_of(source("hw_shared.h"), "audio_cea_channels_bits") == ["FL", "FR", "LFE", "FC", "RL_RC", "RR", "RC_RLC_FLC", "RRC_FRC"]), 1)
+# edid.mlx's audio blocks.
+edid_text = open(os.path.join(here, "edid.mlx")).read()
+edid_values = {
+    "SPEAKERS_DEFAULT": one(r"#define\s+DEFAULT_SPEAKER_LOCATION\s+(\d+)", types),
+    "CTA_DB_AUDIO": one(r"#define\s+CTA_DB_AUDIO\s+(\d+)", source("drm_edid.c")),
+    "CTA_DB_SPEAKER": one(r"#define\s+CTA_DB_SPEAKER\s+(\d+)", source("drm_edid.c")),
+    "EDID_DETAIL_MONITOR_NAME": one(r"#define\s+EDID_DETAIL_MONITOR_NAME\s+(0x[0-9a-fA-F]+)", source("drm_edid.h")),
+}
+for name in sorted(edid_values):
+    m = re.search(r"^(?:pub )?const %s: usize = (0x[0-9A-Fa-f]+|\d+)\s*$" % name, edid_text, re.M)
+    hold("edid.mlx's " + name, int(m.group(1), 0) if m else None, edid_values[name])
+print("the card's audio: %d register, %d field and %d value constants of gpu_audio.mlx read; %d numbers of it and of edid.mlx's audio held against Linux's headers and files, %d wrong" % (audio_registers, audio_fields, audio_values, held - audio_held, bad - audio_bad))
 
 print("%d register constants and %d field constants read; %d numbers held against the headers, %d wrong; %d fields decoded in place held, %d differ" % (registers, fields, held, bad, len(IN_PLACE), wrong))
 display_bad = bad
