@@ -69,6 +69,103 @@ The shader's entry state is the study's own choice for pointers (its
 registers: the number of words, the vector and scalar registers used, the
 group size, the push words and bindings read.
 
+## The contract of the driver and the compiler: layouts and registers
+
+What the driver (pipeline.mlx, graphics.mlx, commands.mlx, render.mlx) and
+the compiler (shader.mlx) both hold to. The head of `shader_code.mlx`
+says the same at the code.
+
+THE LAYOUT. `shader.compileWith(spirv, &layout, allocator, words, &facts,
+&failure)` takes the pipeline layout as a table; `shader.compile` without
+one is what it was (set 0 alone, binding b's buffer descriptor at byte 16 *
+b), which std.gpu's compute pipelines and the driver's own shaders keep.
+
+    pub const BindingKind = enum(u8) {
+        uniformBuffer, storageBuffer,           // 4 words (16 bytes)
+        combinedImageSampler,                   // 12 words (48 bytes)
+        sampledImage, storageImage, inputAttachment,  // 8 words (32 bytes)
+        sampler,                                // 4 words (16 bytes)
+    }
+    pub const Binding = struct {
+        set: u32        // 0 to 3
+        binding: u32
+        count: u32      // the array's elements (1: no array)
+        kind: BindingKind
+        offset: u32     // of its first descriptor in the set's block, bytes
+    }
+    pub const Layout = struct { bindings: []const Binding }
+
+An array's descriptors stand one after the other, each as long as its
+kind says. A dynamic uniform or storage buffer is a uniformBuffer or
+storageBuffer here: the driver writes the moved descriptor where the set
+the shader sees has it. A combined image sampler is the image's eight
+words (T#), then the sampler's four (S#). Every offset is a multiple of
+16, and a set's block starts at a multiple of 32. A binding the shader
+uses and the table does not have, or has as another kind, refuses the
+pipeline (`Failure.interface`).
+
+THE REGISTERS. Every address is 64 bits in an even pair, low word first.
+The first registers are the ones the compute path has used on the card
+from the start; sets 1 to 3 come after them, and only a shader that reads
+one of them has them (`facts.userSgprs` is the USER_SGPR field: the
+greater number then).
+
+    compute     s0, s1    unused (the scratch descriptor's place)
+                s2, s3    set 0's address
+                s4, s5    the push constants' address
+                s6 .. s11 sets 1, 2, 3 (userSgprs 12), else not there (6)
+                then      the work group's id x, y, z (s6, s7, s8 with
+                          userSgprs 6; s12, s13, s14 with 12)
+                v0 .. v2  the invocation's id in its group
+    vertex      s0, s1    unused
+                s2, s3    the vertex buffers' descriptors' address,
+                          binding b's at byte 16 * b
+                s4, s5    the base vertex, the first instance
+                s6, s7    set 0's address
+                s8, s9    the push constants' address
+                s10 .. s15  sets 1, 2, 3 (userSgprs 16), else 10
+                v0, v1    the vertex's index, its instance
+    fragment    s0, s1    unused
+                s2, s3    set 0's address
+                s4, s5    the push constants' address
+                s6 .. s11 sets 1, 2, 3 (userSgprs 12), else 6
+                then      the primitive's mask (s6 or s12), put there by
+                          the card after the user registers
+                v0 ..     what SPI_PS_INPUT_ENA names, in the register's
+                          order (below)
+
+So user data register n of the stage is s[n]: set 1's address goes to
+USER_DATA_6 and 7 of compute and fragment and to 10 and 11 of vertex. The
+driver may write the addresses of all the layout's sets always: registers
+above USER_SGPR are not loaded, and `facts.sets` (bit s) says which are
+read. An address of a set nobody bound may be 0: the shader does not read
+it, or the program is wrong by Vulkan's rules.
+
+WHAT `shader.Facts` SAYS beside what it said before:
+
+- `sets`: bit s when the shader reads set s; `setBindings[s]`: bit b when
+  it reads binding b of set s (`bindings` is still set 0's).
+- fragment: `psInputEna`, the word for SPI_PS_INPUT_ENA and
+  SPI_PS_INPUT_ADDR alike (PERSP_CENTER_ENA always; POS_X_FLOAT_ENA ..
+  POS_W_FLOAT_ENA for gl_FragCoord, FRONT_FACE_ENA for gl_FrontFacing);
+  `entryVgprs`, the vector registers that loads (for RSRC1's count);
+  `kills`: the shader may drop pixels (DB_SHADER_CONTROL.KILL_ENABLE);
+  `writesDepth`: it exports a depth to MRTZ (SPI_SHADER_Z_FORMAT 32_R and
+  DB_SHADER_CONTROL.Z_EXPORT_ENABLE). Every colour target is exported as
+  SPI_SHADER_32_ABGR, as before.
+  `pointCoord`: bit n when interpolated input n is gl_PointCoord: its
+  SPI_PS_INPUT_CNTL needs PT_SPRITE_TEX (its `interpLocation` is NONE).
+  SPI_BARYC_CNTL is to be FRONT_FACE_ALL_BITS with POS_FLOAT_LOCATION 0
+  (the pixel's centre), and SPI_PS_IN_CONTROL's NUM_INTERP is
+  `interpolated` as before.
+- vertex: `positionExports`, 1, or 2 when the shader writes gl_PointSize
+  (`pointSize`: then PA_CL_VS_OUT_CNTL has USE_VTX_POINT_SIZE and
+  VS_OUT_MISC_VEC_ENA and SPI_SHADER_POS_FORMAT a second 4COMP).
+
+IMAGES are sampled at level 0 (the driver makes one level): the
+descriptor's BASE_LEVEL and LAST_LEVEL are 0 and the sampler's LODs are not
+looked at beyond that.
+
 ## The driver, stage (a): the device is found and listed
 
 | File | What it is |
