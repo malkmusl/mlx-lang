@@ -509,7 +509,7 @@ made. This one needs types, so it is said when the body is typed
 (`tests/threads/e7004_class_cast.mlx`):
 
 ```text
-tests/threads/e7004_class_cast.mlx:14:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
+tests/threads/e7004_class_cast.mlx:19:13: error: MLX-E7004: `@bitCast` to `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value
 ```
 
 MLX-E7004 is said of the other operations of the raw boundary as well
