@@ -1,0 +1,249 @@
+// Signals in the middle of an @asm that has taken r14 and r15
+// (spec/00-language/asm.xml, Arena; spec/02-compiler/x86_64.xml, Arenas):
+// a handler, an export or a function whose address is taken, places values
+// in the interrupted thread's arena and counts in that thread's own
+// variable, though the registers the kernel gives it are the text's.
+//
+//   1  two signals that waited are delivered together at a system call of
+//      the text: the second handler runs as if it had interrupted the
+//      first one's first instruction. The text has its own r14 and r15
+//      back afterwards;
+//   2  a handler that sends itself another signal;
+//   3  many signals from two other threads, wherever they hit, on the
+//      main thread and on a second one;
+//   4  a second signal after each single instruction of the first
+//      handler's beginning, and here and there up to its return, in a
+//      child stepped by ptrace: every place where the registers are not
+//      right yet (not looked at where ptrace is refused).
+//
+// Exits 13 when all hold, else the number of the check that failed.
+const thread = @import("std.thread")
+const linux = @import("std").linux
+
+const Four = struct { a: u64, b: u64, c: u64, d: u64 }
+
+const SIGUSR1: usize = 10
+const SIGUSR2: usize = 12
+
+threadlocal var counter: u64 = 0
+threadlocal var others: u64 = 0
+threadlocal var nested: u64 = 0
+var failed: u32 = 0
+
+noinline fn four(x: u64) -> Four { return Four.{ .a = x, .b = x *% 3, .c = x *% 5, .d = x *% 7 } }
+
+fn holds(value: *const Four, x: u64) -> bool { return value.*.a == x && value.*.b == x *% 3 && value.*.c == x *% 5 && value.*.d == x *% 7 }
+
+fn place(x: u64) -> void {
+    const one = four(x)
+    const two = four(x + 1)
+    if !holds(&one, x) || !holds(&two, x + 1) { @atomicStore(u32, &failed, 1, release) }
+}
+
+fn ownId() -> usize { return @bitCast(usize, unsafe { linux.syscall0(linux.SYS_gettid) }) }
+
+fn ownProcess() -> usize { return @bitCast(usize, unsafe { linux.syscall0(linux.SYS_getpid) }) }
+
+fn sendSelf(signal: usize) -> void { _ = unsafe { linux.syscall3(linux.SYS_tgkill, ownProcess(), ownId(), signal) } }
+
+export fn mlxTestSignal(signal: i32, info: usize, context: usize) -> void {
+    place(info)
+    counter += 1
+    if nested != 0 {
+        nested -= 1
+        sendSelf(SIGUSR2)
+        place(context)
+    }
+}
+
+fn plain(signal: i32, info: usize, context: usize) -> void {
+    place(context)
+    others += 1
+}
+
+const Left = struct { answer: i64, base: u64, limit: u64 }
+
+// rt_sigprocmask(SIG_UNBLOCK), the signals waiting: they come at the end of
+// the call. What the text finds in r14 and r15 then is what it had.
+noinline fn unblock(mask: *const usize) -> Left {
+    return unsafe { @asm(Left, "
+            mov r14, 0x1234567
+            mov r15, -9
+            syscall
+            mov {base}, r14
+            mov {limit}, r15
+        ", .answer = inout(rax, @intCast(i64, 14)), .how = in(rdi, @intCast(u64, 1)), .set = in(rsi, mask), .old = in(rdx, @intCast(u64, 0)), .size = in(r10, @intCast(u64, 8)),
+        .base = out(reg), .limit = out(reg), clobber(rcx, r11, r14, r15)) }
+}
+
+// `turns` times nothing, with other values in both registers all the time.
+noinline fn spin(turns: u64) -> void {
+    unsafe { @asm(void, "
+            mov r14, 3
+        next:
+            lea r15, [r14 + r14*4]
+            xor r14, r15
+            dec {turns}
+            jnz next
+        ", .turns = spent(reg, turns), clobber(r14, r15)) }
+}
+
+// SIGUSR1 and SIGUSR2.
+const BOTH: usize = 0x200 | 0x800
+
+// What waited together, and one that sends another.
+fn waited() -> i32 {
+    var mask = BOTH
+    var pass: u64 = 0
+    while pass < 100 {
+        const kept = four(pass)
+        counter = 0
+        others = 0
+        nested = pass & 1
+        _ = linux.process.changeSignalMask(0, mask)
+        sendSelf(SIGUSR1)
+        sendSelf(SIGUSR2)
+        if counter != 0 { return 1 }
+        const left = unblock(&mask)
+        if left.answer != 0 || left.base != 0x1234567 || left.limit != 0xFFFFFFFFFFFFFFF7 { return 2 }
+        const next = four(pass + 1)
+        // (The one a handler sends itself comes at once.)
+        if counter != 1 || others != 1 + (pass & 1) { return 3 }
+        if !holds(&kept, pass) || !holds(&next, pass + 1) { return 4 }
+        pass += 1
+    }
+    return 0
+}
+
+var targets: [2]usize = [2]usize{ 0, 0 }
+var sending: u32 = 0
+var process: usize = 0
+
+// A sender: its signal to both receivers, 6000 times.
+fn sender(signal: usize) -> void {
+    var sent: usize = 0
+    while sent < 6000 {
+        _ = unsafe { linux.syscall3(linux.SYS_tgkill, process, targets[sent & 1], signal) }
+        sent += 1
+    }
+    _ = @atomicRmw(u32, &sending, sub, 1, seq_cst)
+}
+
+fn receive() -> void {
+    counter = 0
+    others = 0
+    nested = 0
+    const kept = four(77)
+    var passes: u64 = 0
+    while @atomicLoad(u32, &sending, acquire) != 0 {
+        const before = four(passes)
+        spin(200)
+        const after = four(passes + 1)
+        if !holds(&before, passes) || !holds(&after, passes + 1) { @atomicStore(u32, &failed, 1, release) }
+        passes += 1
+    }
+    if !holds(&kept, 77) || counter == 0 || others == 0 { @atomicStore(u32, &failed, 1, release) }
+}
+
+fn receiver(unused: usize) -> void {
+    @atomicStore(usize, &targets[1], ownId(), release)
+    receive()
+}
+
+const SYS_PTRACE: usize = 101
+const TRACE_ME: usize = 0
+const GO_ON: usize = 7
+const STEP: usize = 9
+
+// The child of check 4: `signal` in the middle of a text, then the other
+// one, which the tracer sends. It ends by 13.
+fn stepped(signal: usize) -> usize {
+    if unsafe { linux.syscall4(SYS_PTRACE, TRACE_ME, 0, 0, 0) } != 0 { return 90 }
+    var mask = BOTH
+    const kept = four(3)
+    counter = 0
+    others = 0
+    nested = 0
+    _ = linux.process.changeSignalMask(0, mask)
+    sendSelf(signal)
+    const left = unblock(&mask)
+    if left.answer != 0 || left.base != 0x1234567 || left.limit != 0xFFFFFFFFFFFFFFF7 { return 91 }
+    const next = four(4)
+    while @atomicLoad(u64, &counter, acquire) == 0 || @atomicLoad(u64, &others, acquire) == 0 { @pause() }
+    if !holds(&kept, 3) || !holds(&next, 4) || @atomicLoad(u32, &failed, acquire) != 0 { return 92 }
+    return 13
+}
+
+// How such a child ends when `second` comes after `steps` instructions of
+// `first`'s handler: its wait status.
+fn step(first: usize, second: usize, steps: usize) -> usize {
+    const child = linux.process.fork()
+    if child == 0 { linux.exitGroup(stepped(first)) }
+    if child < 0 { return 90 << 8 }
+    const pid = @bitCast(usize, child)
+    var status: u32 = 0
+    var taken: usize = 0
+    var inside = false
+    while true {
+        if unsafe { linux.syscall4(linux.SYS_wait4, pid, @intFromPtr(&status), 0, 0) } != child { return 93 << 8 }
+        if status & 255 != 127 { return @intCast(usize, status) }
+        const stopped = @intCast(usize, status >> 8 & 255)
+        var request = GO_ON
+        var signal: usize = if stopped == 5 { 0 } else { stopped }
+        if inside {
+            // (The first stop is before the first instruction; a signal
+            // can go in from the next one on.)
+            if stopped != 5 { return 94 << 8 }
+            taken += 1
+            if taken > steps {
+                inside = false
+                signal = second
+            } else {
+                request = STEP
+            }
+        } else if stopped == first && taken == 0 {
+            inside = true
+            request = STEP
+        }
+        if unsafe { linux.syscall4(SYS_PTRACE, request, pid, 0, signal) } != 0 { return 95 << 8 }
+    }
+    return 0
+}
+
+// 0, or the number of steps at which it failed.
+fn everyStep(first: usize, second: usize, most: usize) -> usize {
+    var steps: usize = 1
+    while steps <= most {
+        const status = step(first, second, steps)
+        if status == 90 << 8 { return 0 }
+        if status != 13 << 8 { return steps }
+        // (The registers are right after 70 or so: from there on a few of
+        // the places do.)
+        steps += if steps < 90 { 1 } else { 13 }
+    }
+    return 0
+}
+
+pub fn main() -> i32 {
+    process = ownProcess()
+    if !unsafe { linux.process.handleWithInfo(SIGUSR1, @intFromPtr(mlxTestSignal)) } { return 20 }
+    if !unsafe { linux.process.handleWithInfo(SIGUSR2, @intFromPtr(plain)) } { return 21 }
+    const answer = waited()
+    if answer != 0 { return answer }
+    if @atomicLoad(u32, &failed, acquire) != 0 { return 5 }
+    if everyStep(SIGUSR1, SIGUSR2, 320) != 0 { return 7 }
+    if everyStep(SIGUSR2, SIGUSR1, 90) != 0 { return 8 }
+    targets[0] = ownId()
+    @atomicStore(u32, &sending, 2, release)
+    var threads: [3]thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(receiver, 0), &threads[0]) } != thread.Spawned.started { return 22 }
+    while @atomicLoad(usize, &targets[1], acquire) == 0 { @pause() }
+    if unsafe { thread.spawnRawInto(thread.Start.default(sender, SIGUSR1), &threads[1]) } != thread.Spawned.started { return 23 }
+    if unsafe { thread.spawnRawInto(thread.Start.default(sender, SIGUSR2), &threads[2]) } != thread.Spawned.started { return 24 }
+    receive()
+    threads[1].join()
+    threads[2].join()
+    threads[0].join()
+    if @atomicLoad(u32, &failed, acquire) != 0 { return 6 }
+    return 13
+}
