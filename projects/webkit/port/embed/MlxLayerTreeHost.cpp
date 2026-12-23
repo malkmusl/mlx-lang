@@ -811,8 +811,7 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
     // frame opens it.
     if (!m_onGPU && s_gpuCompositingAllowed.load()) {
         m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
-        if (m_card)
-            m_compositingReason = makeString(m_compositingReason, "; the card's compute canvas from the first frame on, if it opens"_s);
+        m_mayComposeOnCard = !!m_card;
     }
     // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
     // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
@@ -826,7 +825,7 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
             fprintf(stderr, "compositor's tiles painted on the %s\n", onGPU ? "GPU" : "CPU");
     }
     if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : "CPU", m_compositingReason.utf8().data());
+        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : m_mayComposeOnCard ? "card without graphics, if it opens, else the CPU" : "CPU", m_compositingReason.utf8().data());
     if (m_onGPU) {
         m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
         m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);

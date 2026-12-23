@@ -624,7 +624,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         // Vulkan device and whether it is a CPU's.)
         if (engine.trace && !engine.tracedCompositing) {
             engine.tracedCompositing = true;
-            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : "CPU", tab->host->compositingReason().utf8().data());
+            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : tab->host->mayComposeOnCard() ? "card without graphics, if it opens, else the CPU" : "CPU", tab->host->compositingReason().utf8().data());
         }
         tab->host->setSize(size);
         tab->host->setFrameReadyCallback([&engine] {

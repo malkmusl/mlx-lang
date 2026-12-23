@@ -109,6 +109,9 @@ public:
     static void setGPUCompositingAllowed(bool);
     // Whether this host composes on the GPU.
     bool composesOnGPU() const { return m_onGPU; }
+    // Whether the card without its graphics is tried by the first frame
+    // (MlxCardCanvas.h): it says itself what came of it.
+    bool mayComposeOnCard() const { return m_mayComposeOnCard; }
     // Why the host composes where it does (the device, or what chose).
     const String& compositingReason() const { return m_compositingReason; }
 
@@ -344,6 +347,7 @@ private:
     // when frames are the processor's.)
     std::unique_ptr<MlxCardCompositor> m_card;
     bool m_onGPU { false };
+    bool m_mayComposeOnCard { false };
     // (On the GPU, Threaded: frames read back asynchronously.)
     bool m_asynchronousReads { false };
     // (On the GPU in the Threaded mode, the frame copied by the GPU into
