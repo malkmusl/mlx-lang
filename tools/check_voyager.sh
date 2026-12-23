@@ -129,6 +129,11 @@
 #      source buffer taken away as it is read, videos without sound and
 #      sound without a video, a source without an end, a fragmented file
 #      (mseplayers.html).
+#  26f. a video's sound is heard (tone.html: 4 s of pictures with a
+#      440 Hz tone): on a session bus and a sound server of the check's
+#      own (synapse, which starts resonance on the first use; its mix
+#      goes into a file and to no sound card) Voyager's stream is on MLX
+#      Audio, and the mix has 4 s of 440 Hz (tools/check_tone.py).
 #
 #   tools/check_voyager.sh [--no-build] [--voyager PROGRAM] [--keep DIR]
 #     (--keep: the screenshots and Voyager's log, kept in DIR)
@@ -173,9 +178,12 @@ mkdir -p "$XDG_CONFIG_HOME/mlx" "$work/home"
 # No session bus: started from a shell of a desktop, the caller's
 # DBUS_SESSION_BUS_ADDRESS would lead Voyager (its sound through std.audio,
 # its media session) to that desktop's bus and sound server. Without it
-# the bus is looked for in XDG_RUNTIME_DIR, where there is none.
+# the bus is looked for in XDG_RUNTIME_DIR, where there is none. The part
+# that wants a bus (26f) starts its own and names it to its Voyager; the
+# trap ends that bus when the check ends early.
 unset DBUS_SESSION_BUS_ADDRESS
-trap '[[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null; rm -rf -- "$work"' EXIT
+sound_bus=
+trap '[[ -n "$sound_bus" ]] && kill "$sound_bus" 2> /dev/null; [[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null; rm -rf -- "$work"' EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler" || fail "the compositor does not compile"
 "$compiler" --quiet tools/wayland-test-host/main.mlx -o "$work/test-host" || fail "the test host does not compile"
@@ -1077,6 +1085,52 @@ done
 parked=$(grep -c "^media: parked at" "$log")
 (( parked >= 3 )) || { cat "$log" >&2; fail "several players: $parked of six videos that stand gave back their threads, not 3"; }
 echo "ok   several players: six start and stop, the ones that stand give back their decoders ($parked times), seeks during seeks, a buffer removed as it is read, without sound, without a video, without an end, a fragmented file"
+# 26f: a video's sound is heard (tone.html: tone.mp4, 4 s of H.264 with a
+# 440 Hz sine at half scale in AAC, stereo at 44100 Hz). The parts above
+# have no sound server; this one has the check's own, started as
+# tools/check_audio.sh starts them: a session bus (synapse) at an address
+# only this part's Voyager is told, which starts resonance on the first
+# use (the service file), and resonance mixes into a file: no sound card
+# (the output a file, no input), no PulseAudio socket, so the tone is
+# heard by the check alone. The bus looks for services in the check's
+# directory only (XDG_DATA_DIRS, HOME). The page reports playing and the
+# end through its title, the trace says where the sound goes, resonance's
+# log names the stream, and the mix has the tone: 440 Hz, 4 s of it.
+"$compiler" --quiet projects/desktop/ipc/main.mlx -o "$work/synapse" || fail "the session bus does not compile"
+"$compiler" --quiet projects/desktop/audio/main.mlx -o "$work/resonance" || fail "the sound server does not compile"
+mkdir -p "$work/services"
+cat > "$work/services/org.mlx.Audio.service" << EOF
+[D-BUS Service]
+Name=org.mlx.Audio
+Exec=$work/resonance --verbose --output file:$work/voyager-mix.wav --input none --no-pulse
+EOF
+HOME="$work/home" XDG_DATA_DIRS="$work/services" "$work/synapse" --verbose --address "$work/sound-bus" --services "$work/services" > "$work/sound-bus.log" 2>&1 &
+sound_bus=$!
+for _ in $(seq 1 50); do [[ -S "$work/sound-bus" ]] && break; sleep 0.1; done
+[[ -S "$work/sound-bus" ]] || { cat "$work/sound-bus.log" >&2; fail "the check's session bus did not start"; }
+write_runner "$work/voyager-tone" tone.html "MLX_TRACE_MEDIA=1" "DBUS_SESSION_BUS_ADDRESS=unix:path=$work/sound-bus"
+printf 'wait 16000\nclose\n' > "$work/tone.script"
+run_scenario tone "$work/tone.script" "$work/voyager-tone"
+# The server ended first, which writes the file's final header; then the bus.
+sound_server=$(pgrep -P "$sound_bus" -x resonance || true)
+if [[ -n "$sound_server" ]]; then
+    kill "$sound_server"
+    for _ in $(seq 1 30); do kill -0 "$sound_server" 2> /dev/null || break; sleep 0.1; done
+fi
+kill "$sound_bus" 2> /dev/null
+wait "$sound_bus" 2> /dev/null
+sound_bus=
+log=$work/voyager.log
+tone_failed() { cat "$log" "$work/sound-bus.log" >&2; fail "$1"; }
+grep -q "^voyager: title tone:playing" "$log" || tone_failed "the video with the tone did not start playing (no tone:playing title)"
+ended=$(grep -o "^voyager: title tone:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
+[[ -n "$ended" ]] && (( ended >= 3 && ended <= 5 )) || tone_failed "the video with the tone did not end at its 4 s (${ended:-no end})"
+grep -q "^media: sound of 44100 Hz, 2 channels: a stream on MLX Audio$" "$log" || tone_failed "the video's sound is not a stream on MLX Audio (the trace's \"media: sound of\" line)"
+grep -q '^audio: .* plays "Voyager" to .* (44100 Hz, 2 channels)$' "$work/sound-bus.log" || tone_failed "the check's sound server did not get Voyager's stream"
+[[ -s "$work/voyager-mix.wav" ]] || tone_failed "the check's sound server wrote no mix"
+[[ -f tools/check_tone.py ]] || fail "tools/check_tone.py is missing: it measures the tone in the mix (tools/check_brix_audio.sh's helper)"
+heard=$(python3 -I tools/check_tone.py "$work/voyager-mix.wav" 440 4000 2>&1) || tone_failed "the mix does not have the video's tone, 440 Hz for 4 s: $heard"
+echo "ok   a video's sound is heard: the video ends at $ended s, its sound a stream on MLX Audio, the check's own server's mix with the tone (${heard//$'\n'/; })"
 # 27: typing into text areas (edit.html) and a Backspace in each: the
 # delete command copies the computed font-family into the typing style,
 # which asks the CSS value pool for each family. The top area's font is
