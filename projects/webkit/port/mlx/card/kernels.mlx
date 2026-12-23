@@ -1,0 +1,433 @@
+// The card canvas's compute kernels as SPIR-V (layout.mlx says what they
+// read), built with std.spirv.builder. Integers alone: the driver of our
+// card compiles no floats in a compute shader, and the processor's
+// reference (reference.mlx) computes the same words.
+const std = @import("std")
+const spv = @import("std.spirv.core")
+const builder = @import("std.spirv.builder")
+const compute = @import("std.spirv.compute")
+const layout = @import("./layout.mlx")
+
+const ONE: u32 = 32768
+
+// A kernel being written: the builder and the ids of its declarations.
+// Every value is of the type uint: the operations that read a word signed
+// (sLessThan, shiftRightArithmetic) say so themselves.
+const Writer = struct {
+    b: builder.Builder
+    k: compute.Kernel
+    // (A pointer to a uint of the function's own.)
+    local: u32
+}
+
+fn two(w: *Writer, opcode: spv.Op, left: u32, right: u32) -> u32 { return builder.binary(&w.*.b, opcode, w.*.k.uint, left, right) }
+fn holds(w: *Writer, opcode: spv.Op, left: u32, right: u32) -> u32 { return builder.binary(&w.*.b, opcode, w.*.k.boolean, left, right) }
+fn number(w: *Writer, value: u32) -> u32 { return compute.constant(&w.*.b, &w.*.k, value) }
+fn add(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iAdd, left, right) }
+fn subtract(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iSub, left, right) }
+fn times(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.iMul, left, right) }
+fn both(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.bitwiseAnd, left, right) }
+fn either(w: *Writer, left: u32, right: u32) -> u32 { return two(w, spv.Op.bitwiseOr, left, right) }
+fn right(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftRightLogical, value, number(w, places)) }
+fn left(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftLeftLogical, value, number(w, places)) }
+fn signedRight(w: *Writer, value: u32, places: u32) -> u32 { return two(w, spv.Op.shiftRightArithmetic, value, number(w, places)) }
+fn choose(w: *Writer, condition: u32, yes: u32, no: u32) -> u32 { return compute.select(&w.*.b, w.*.k.uint, condition, yes, no) }
+fn push(w: *Writer, index: u32) -> u32 { return compute.pushWord(&w.*.b, &w.*.k, index) }
+fn word(w: *Writer, binding: usize, index: u32) -> u32 { return compute.load(&w.*.b, &w.*.k, w.*.k.buffers[binding], index) }
+fn set(w: *Writer, variable: u32, value: u32) -> void { builder.store(&w.*.b, variable, value) }
+fn get(w: *Writer, variable: u32) -> u32 { return builder.load(&w.*.b, w.*.k.uint, variable) }
+fn has(w: *Writer, flags: u32, flag: u32) -> u32 { return compute.flagSet(&w.*.b, &w.*.k, flags, flag) }
+fn no(w: *Writer, condition: u32) -> u32 { return builder.unary(&w.*.b, spv.Op.logicalNot, w.*.k.boolean, condition) }
+fn openIf(w: *Writer, condition: u32) -> u32 { return compute.openIf(&w.*.b, condition) }
+fn closeIf(w: *Writer, merge: u32) -> void { compute.closeIf(&w.*.b, merge) }
+fn least(w: *Writer, a: u32, b: u32) -> u32 { return choose(w, holds(w, spv.Op.sLessThan, a, b), a, b) }
+fn most(w: *Writer, a: u32, b: u32) -> u32 { return choose(w, holds(w, spv.Op.sGreaterThan, a, b), a, b) }
+
+fn start(w: *Writer, allocator: std.allocator.Allocator, push_words: u32, buffers: u32) -> u32 {
+    builder.init(&w.*.b, allocator, spv.version(1, 3))
+    compute.declare(&w.*.b, &w.*.k, push_words, buffers, false)
+    w.*.local = builder.typePointer(&w.*.b, spv.StorageClass.function, w.*.k.uint)
+    const main = builder.function(&w.*.b, w.*.k.voidType, spv.FUNCTION_CONTROL_NONE, w.*.k.functionType)
+    _ = builder.label(&w.*.b)
+    return main
+}
+
+fn finish(w: *Writer, allocator: std.allocator.Allocator, main: u32, result: *[*]u32) -> usize {
+    builder.returnVoid(&w.*.b)
+    builder.functionEnd(&w.*.b)
+    compute.finish(&w.*.b, &w.*.k, main, layout.GROUP, layout.GROUP)
+    const count = builder.wordCount(&w.*.b)
+    const memory = allocator.alloc(count * 4, 4)
+    if memory == null {
+        builder.deinit(&w.*.b)
+        return 0
+    }
+    unsafe { result.* = @ptrCast([*]u32, memory.?) }
+    builder.writeWords(&w.*.b, result.*)
+    builder.deinit(&w.*.b)
+    return count
+}
+
+// The words of a kernel's four 8-bit channels, two at a time: red and
+// blue, alpha and green.
+fn redBlue(w: *Writer, pixel: u32) -> u32 { return both(w, pixel, number(w, 0x00FF00FF)) }
+fn alphaGreen(w: *Writer, pixel: u32) -> u32 { return both(w, right(w, pixel, 8), number(w, 0x00FF00FF)) }
+
+// (SOURCE * SCALE + TARGET * REST) / 256 a channel (SkBlendARGB32,
+// SkPMLerp, the port's row blends).
+fn blendWords(w: *Writer, source: u32, scale: u32, target: u32, rest: u32) -> u32 {
+    const rb = both(w, right(w, add(w, times(w, redBlue(w, source), scale), times(w, redBlue(w, target), rest)), 8), number(w, 0x00FF00FF))
+    const ag = both(w, add(w, times(w, alphaGreen(w, source), scale), times(w, alphaGreen(w, target), rest)), number(w, 0xFF00FF00))
+    return either(w, rb, ag)
+}
+
+// 256 less ALPHA times SCALE (SkAlphaMulInv256).
+fn restOf(w: *Writer, alpha: u32, scale: u32) -> u32 {
+    const product = subtract(w, number(w, 0xFFFF), times(w, alpha, scale))
+    return right(w, add(w, product, right(w, product, 8)), 8)
+}
+
+// ---------------------------------------------------------------------------
+// The sprite (binding 0: the image, binding 1: the target)
+
+pub fn buildSprite(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
+    var writer: Writer = undefined
+    const w: *Writer = &writer
+    const main = start(w, allocator, layout.SPRITE_WORDS, 2)
+    const pixel = builder.localVariable(&w.*.b, w.*.local)
+    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
+    const x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
+    const y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
+    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, x, push(w, layout.SPRITE_WIDTH)), holds(w, spv.Op.uLessThan, y, push(w, layout.SPRITE_HEIGHT)))
+    const body = openIf(w, inside)
+    const flags = push(w, layout.SPRITE_FLAGS)
+    set(w, pixel, push(w, layout.SPRITE_COLOR))
+    const image = openIf(w, no(w, has(w, flags, layout.SPRITE_SOLID)))
+    const texel = word(w, 0, add(w, push(w, layout.SPRITE_SOURCE), add(w, times(w, y, push(w, layout.SPRITE_SOURCE_STRIDE)), x)))
+    set(w, pixel, choose(w, has(w, flags, layout.SPRITE_OPAQUE), either(w, texel, number(w, 0xFF000000)), texel))
+    closeIf(w, image)
+    const target = compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], add(w, push(w, layout.SPRITE_TARGET), add(w, times(w, y, push(w, layout.SPRITE_TARGET_STRIDE)), x)))
+    const blended = openIf(w, no(w, has(w, flags, layout.SPRITE_COPIES)))
+    const source = get(w, pixel)
+    const scale = push(w, layout.SPRITE_SCALE)
+    const below = builder.load(&w.*.b, w.*.k.uint, target)
+    set(w, pixel, blendWords(w, source, scale, below, restOf(w, right(w, source, 24), scale)))
+    closeIf(w, blended)
+    builder.store(&w.*.b, target, get(w, pixel))
+    closeIf(w, body)
+    return finish(w, allocator, main, result)
+}
+
+// ---------------------------------------------------------------------------
+// The quad (binding 0: the image, binding 1: the target, binding 2: the
+// records and the masks)
+
+// A place that grows by ACROSS a pixel to the right and by DOWN a pixel
+// down, LOW holding 12 bits more of both.
+fn placeAt(w: *Writer, record: u32, word_at: u32, x: u32, y: u32) -> u32 {
+    const low = word(w, 2, add(w, record, number(w, word_at + 3)))
+    const fine = add(w, times(w, x, both(w, low, number(w, 0xFFFF))), times(w, y, right(w, low, 16)))
+    const coarse = add(w, times(w, x, word(w, 2, add(w, record, number(w, word_at + 1)))), times(w, y, word(w, 2, add(w, record, number(w, word_at + 2)))))
+    return add(w, word(w, 2, add(w, record, number(w, word_at))), add(w, coarse, signedRight(w, fine, 12)))
+}
+
+// How much of a pixel lies between 0 and FAR, 0 to 256, its centre PLACE.
+fn coveredOf(w: *Writer, place: u32, far: u32) -> u32 {
+    const half = number(w, 32768)
+    const length = subtract(w, least(w, add(w, place, half), far), most(w, subtract(w, place, half), w.*.k.zero))
+    return right(w, least(w, most(w, length, w.*.k.zero), number(w, 65536)), 8)
+}
+
+fn between(w: *Writer, place: u32, far: u32) -> u32 {
+    return holds(w, spv.Op.logicalAnd, holds(w, spv.Op.sGreaterThanEqual, place, w.*.k.zero), holds(w, spv.Op.sLessThan, place, far))
+}
+
+// A byte in 2^15ths of 1.0 (the port's fromBytes).
+fn fromByte(w: *Writer, byte: u32) -> u32 { return right(w, add(w, times(w, byte, number(w, 0x8081)), number(w, 0x40)), 8) }
+
+fn rounded(w: *Writer, products: u32) -> u32 { return right(w, add(w, products, number(w, ONE / 2)), 15) }
+
+// Channel SHIFT of two pixels one above the other (the port's mixedColumn).
+fn columnOf(w: *Writer, above: u32, below: u32, shift: u32, weight: u32, rest: u32) -> u32 {
+    const mixed = add(w, times(w, compute.channel(&w.*.b, &w.*.k, above, shift), rest), times(w, compute.channel(&w.*.b, &w.*.k, below, shift), weight))
+    return both(w, right(w, add(w, mixed, number(w, 64)), 7), number(w, 0xFFFF))
+}
+
+pub fn buildQuad(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
+    var writer: Writer = undefined
+    const w: *Writer = &writer
+    const main = start(w, allocator, layout.PUSH_WORDS, 3)
+    const covered = builder.localVariable(&w.*.b, w.*.local)
+    const texel = builder.localVariable(&w.*.b, w.*.local)
+    const made = builder.localVariable(&w.*.b, w.*.local)
+    // (Alpha, red, green, blue.)
+    var channels: [4]u32 = undefined
+    var index: usize = 0
+    while index < 4 {
+        channels[index] = builder.localVariable(&w.*.b, w.*.local)
+        index += 1
+    }
+    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
+    const id_x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
+    const id_y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
+    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, id_x, push(w, layout.PUSH_WIDTH)), holds(w, spv.Op.uLessThan, id_y, push(w, layout.PUSH_HEIGHT)))
+    const body = openIf(w, inside)
+    const record = push(w, layout.PUSH_RECORD)
+    const x = add(w, push(w, layout.PUSH_X), id_x)
+    const y = add(w, push(w, layout.PUSH_Y), id_y)
+    const flags = word(w, 2, add(w, record, number(w, layout.Q_FLAGS)))
+    const zero = w.*.k.zero
+    const full = number(w, 255)
+
+    // The coverage: the quad's edges, the clip's mask.
+    set(w, covered, full)
+    const edged = openIf(w, has(w, flags, layout.QUAD_EDGES | layout.QUAD_HARD))
+    const e = placeAt(w, record, layout.Q_E, x, y)
+    const f = placeAt(w, record, layout.Q_F, x, y)
+    const wide = word(w, 2, add(w, record, number(w, layout.Q_WIDE)))
+    const high = word(w, 2, add(w, record, number(w, layout.Q_HIGH)))
+    const part = right(w, add(w, times(w, times(w, coveredOf(w, e, wide), coveredOf(w, f, high)), full), number(w, 32768)), 16)
+    const whole = choose(w, holds(w, spv.Op.logicalAnd, between(w, e, wide), between(w, f, high)), full, zero)
+    set(w, covered, choose(w, has(w, flags, layout.QUAD_HARD), whole, part))
+    closeIf(w, edged)
+    const masked = openIf(w, has(w, flags, layout.QUAD_MASKED))
+    const mask_at = add(w, word(w, 2, add(w, record, number(w, layout.Q_MASK))), add(w, times(w, y, word(w, 2, add(w, record, number(w, layout.Q_MASK_STRIDE)))), x))
+    const mask_byte = both(w, two(w, spv.Op.shiftRightLogical, word(w, 2, right(w, mask_at, 2)), left(w, both(w, mask_at, number(w, 3)), 3)), full)
+    // (SkMulDiv255Round.)
+    const product = add(w, times(w, get(w, covered), mask_byte), number(w, 128))
+    set(w, covered, right(w, add(w, product, right(w, product, 8)), 8))
+    closeIf(w, masked)
+
+    const seen = openIf(w, holds(w, spv.Op.iNotEqual, get(w, covered), zero))
+    const coverage = get(w, covered)
+    const target = compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], add(w, push(w, layout.PUSH_TARGET), add(w, times(w, id_y, push(w, layout.PUSH_TARGET_STRIDE)), id_x)))
+    const below = builder.load(&w.*.b, w.*.k.uint, target)
+    const color = word(w, 2, add(w, record, number(w, layout.Q_COLOR)))
+    // One colour: Skia's blitter of a colour (SkARGB32_Blitter), the colour
+    // scaled by the coverage, over the target. (An image replaces it.)
+    const scale = add(w, coverage, number(w, 1))
+    const tinted = blendWords(w, color, scale, zero, zero)
+    set(w, made, blendWords(w, tinted, number(w, 256), below, subtract(w, number(w, 256), right(w, tinted, 24))))
+
+    const imaged = openIf(w, no(w, has(w, flags, layout.QUAD_SOLID)))
+    const u = placeAt(w, record, layout.Q_U, x, y)
+    const v = placeAt(w, record, layout.Q_V, x, y)
+    const source = word(w, 2, add(w, record, number(w, layout.Q_SOURCE)))
+    const stride = word(w, 2, add(w, record, number(w, layout.Q_SOURCE_STRIDE)))
+    const least_x = word(w, 2, add(w, record, number(w, layout.Q_LEAST_X)))
+    const most_x = word(w, 2, add(w, record, number(w, layout.Q_MOST_X)))
+    const least_y = word(w, 2, add(w, record, number(w, layout.Q_LEAST_Y)))
+    const most_y = word(w, 2, add(w, record, number(w, layout.Q_MOST_Y)))
+    const bilinear = has(w, flags, layout.QUAD_BILINEAR)
+    const opaque_bits = choose(w, has(w, flags, layout.QUAD_OPAQUE), number(w, 0xFF000000), zero)
+
+    const mixes = openIf(w, bilinear)
+    const from_x = subtract(w, u, number(w, 32768))
+    const from_y = subtract(w, v, number(w, 32768))
+    const column = signedRight(w, from_x, 16)
+    const row = signedRight(w, from_y, 16)
+    const near_x = least(w, most(w, column, least_x), most_x)
+    const next_x = least(w, most(w, add(w, column, number(w, 1)), least_x), most_x)
+    const near_row = add(w, source, times(w, least(w, most(w, row, least_y), most_y), stride))
+    const next_row = add(w, source, times(w, least(w, most(w, add(w, row, number(w, 1)), least_y), most_y), stride))
+    const weight_x = right(w, add(w, both(w, from_x, number(w, 0xFFFF)), number(w, 1)), 1)
+    const weight_y = right(w, add(w, both(w, from_y, number(w, 0xFFFF)), number(w, 1)), 1)
+    const rest_x = subtract(w, number(w, ONE), weight_x)
+    const rest_y = subtract(w, number(w, ONE), weight_y)
+    const upper_left = either(w, word(w, 0, add(w, near_row, near_x)), opaque_bits)
+    const upper_right = either(w, word(w, 0, add(w, near_row, next_x)), opaque_bits)
+    const lower_left = either(w, word(w, 0, add(w, next_row, near_x)), opaque_bits)
+    const lower_right = either(w, word(w, 0, add(w, next_row, next_x)), opaque_bits)
+    index = 0
+    while index < 4 {
+        const shift = 24 - @intCast(u32, index) * 8
+        const mixed = right(w, add(w, add(w, times(w, columnOf(w, upper_left, lower_left, shift, weight_y, rest_y), rest_x), times(w, columnOf(w, upper_right, lower_right, shift, weight_y, rest_y), weight_x)), number(w, ONE / 2)), 15)
+        set(w, channels[index], right(w, add(w, times(w, mixed, number(w, 0x8081)), number(w, 0x8000)), 16))
+        index += 1
+    }
+    closeIf(w, mixes)
+
+    set(w, texel, zero)
+    const nearest = openIf(w, no(w, bilinear))
+    const at_x = least(w, most(w, signedRight(w, u, 16), least_x), most_x)
+    const at_y = least(w, most(w, signedRight(w, v, 16), least_y), most_y)
+    const pixel = either(w, word(w, 0, add(w, source, add(w, times(w, at_y, stride), at_x))), opaque_bits)
+    set(w, texel, pixel)
+    index = 0
+    while index < 4 {
+        set(w, channels[index], fromByte(w, compute.channel(&w.*.b, &w.*.k, pixel, 24 - @intCast(u32, index) * 8)))
+        index += 1
+    }
+    closeIf(w, nearest)
+
+    // The colour matrix, on colours that are not premultiplied.
+    const matrixed = openIf(w, has(w, flags, layout.QUAD_MATRIX))
+    const one = number(w, ONE)
+    const alpha = get(w, channels[0])
+    const divisor = choose(w, holds(w, spv.Op.iEqual, alpha, zero), one, alpha)
+    var plain: [4]u32 = undefined
+    index = 1
+    while index < 4 {
+        const divided = two(w, spv.Op.uDiv, add(w, times(w, get(w, channels[index]), one), right(w, divisor, 1)), divisor)
+        plain[index - 1] = choose(w, holds(w, spv.Op.uGreaterThan, divided, one), one, divided)
+        index += 1
+    }
+    plain[3] = alpha
+    var turned: [4]u32 = undefined
+    index = 0
+    while index < 4 {
+        const row_at = layout.Q_MATRIX + @intCast(u32, index) * 5
+        var sum = number(w, 2048)
+        var term: usize = 0
+        while term < 4 {
+            sum = add(w, sum, times(w, plain[term], word(w, 2, add(w, record, number(w, row_at + @intCast(u32, term))))))
+            term += 1
+        }
+        const moved = add(w, signedRight(w, sum, 12), word(w, 2, add(w, record, number(w, row_at + 4))))
+        turned[index] = least(w, most(w, moved, zero), one)
+        index += 1
+    }
+    set(w, channels[0], turned[3])
+    index = 1
+    while index < 4 {
+        set(w, channels[index], rounded(w, times(w, turned[index - 1], turned[3])))
+        index += 1
+    }
+    closeIf(w, matrixed)
+
+    // The opacity and the coverage (in 2^15ths: 65536ths of 255 parts and a
+    // half, whole), then over the target, or in its place.
+    const opacity = word(w, 2, add(w, record, number(w, layout.Q_ALPHA)))
+    const part_covered = two(w, spv.Op.uDiv, add(w, times(w, coverage, number(w, 65536)), full), number(w, 510))
+    const replaces = has(w, flags, layout.QUAD_REPLACES)
+    var scaled: [4]u32 = undefined
+    index = 0
+    while index < 4 {
+        const faded = rounded(w, times(w, get(w, channels[index]), opacity))
+        scaled[index] = rounded(w, times(w, faded, part_covered))
+        index += 1
+    }
+    const rest = choose(w, replaces, subtract(w, one, part_covered), subtract(w, one, scaled[0]))
+    var pieces: [4]u32 = undefined
+    index = 0
+    while index < 4 {
+        const byte = compute.channel(&w.*.b, &w.*.k, below, 24 - @intCast(u32, index) * 8)
+        const sum = right(w, add(w, add(w, times(w, scaled[index], full), times(w, byte, rest)), number(w, ONE / 2)), 15)
+        pieces[index] = choose(w, holds(w, spv.Op.uGreaterThan, sum, full), full, sum)
+        index += 1
+    }
+    const mixed_pixel = compute.packAlpha(&w.*.b, &w.*.k, pieces[0], pieces[1], pieces[2], pieces[3])
+    // Whole pixels over whole pixels: rounded once (the port's storeOver).
+    const top = get(w, texel)
+    const top_rest = subtract(w, full, right(w, top, 24))
+    const kept_rb = add(w, times(w, redBlue(w, below), top_rest), number(w, 0x00800080))
+    const kept_ag = add(w, times(w, alphaGreen(w, below), top_rest), number(w, 0x00800080))
+    const sum_rb = add(w, redBlue(w, right(w, add(w, kept_rb, redBlue(w, right(w, kept_rb, 8))), 8)), redBlue(w, top))
+    const sum_ag = add(w, redBlue(w, right(w, add(w, kept_ag, redBlue(w, right(w, kept_ag, 8))), 8)), alphaGreen(w, top))
+    const over_pixel = either(w, capped(w, sum_rb), left(w, capped(w, sum_ag), 8))
+    const untouched = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.iEqual, opacity, one), holds(w, spv.Op.iEqual, coverage, full))
+    const plainly = holds(w, spv.Op.logicalAnd, untouched, holds(w, spv.Op.iEqual, both(w, flags, number(w, layout.QUAD_BILINEAR | layout.QUAD_MATRIX)), zero))
+    set(w, made, choose(w, plainly, choose(w, replaces, top, over_pixel), mixed_pixel))
+    closeIf(w, imaged)
+    builder.store(&w.*.b, target, get(w, made))
+    closeIf(w, seen)
+    closeIf(w, body)
+    return finish(w, allocator, main, result)
+}
+
+// Two channels in a word, each at most 255 (they came to 510 at most).
+fn capped(w: *Writer, sums: u32) -> u32 {
+    const over = both(w, sums, number(w, 0x01000100))
+    return both(w, either(w, sums, subtract(w, over, right(w, over, 8))), number(w, 0x00FF00FF))
+}
+
+// ---------------------------------------------------------------------------
+// The blur (binding 0: the source, binding 1: the target, binding 2: the
+// weights): one direction. The weights are how often a pixel lies in the
+// three boxes of Skia's blur (SkiaBlurMlx.cpp), whole numbers, and their sum
+// is what the sum is divided by: rounded once, as the boxes' is.
+
+pub fn buildBlur(allocator: std.allocator.Allocator, result: *[*]u32) -> usize {
+    var writer: Writer = undefined
+    const w: *Writer = &writer
+    const main = start(w, allocator, layout.BLUR_WORDS, 3)
+    const tap = builder.localVariable(&w.*.b, w.*.local)
+    const total = builder.localVariable(&w.*.b, w.*.local)
+    var sums: [4]u32 = undefined
+    var index: usize = 0
+    while index < 4 {
+        sums[index] = builder.localVariable(&w.*.b, w.*.local)
+        index += 1
+    }
+    const id = builder.load(&w.*.b, w.*.k.uvec3, w.*.k.globalId)
+    const id_x = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 0)
+    const id_y = builder.compositeExtract(&w.*.b, w.*.k.uint, id, 1)
+    const zero = w.*.k.zero
+    const inside = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.uLessThan, id_x, push(w, layout.BLUR_WIDTH)), holds(w, spv.Op.uLessThan, id_y, push(w, layout.BLUR_HEIGHT)))
+    const body = openIf(w, inside)
+    const flags = push(w, layout.BLUR_FLAGS)
+    const down = has(w, flags, layout.BLUR_DOWN)
+    const clamps = has(w, flags, layout.BLUR_CLAMPS)
+    const x = add(w, push(w, layout.BLUR_X), id_x)
+    const y = add(w, push(w, layout.BLUR_Y), id_y)
+    const width = push(w, layout.BLUR_SOURCE_WIDTH)
+    const height = push(w, layout.BLUR_SOURCE_HEIGHT)
+    const reach = push(w, layout.BLUR_REACH)
+    const weights = push(w, layout.BLUR_WEIGHTS)
+    const one = number(w, 1)
+    const taps = add(w, add(w, reach, reach), one)
+    set(w, tap, zero)
+    set(w, total, zero)
+    index = 0
+    while index < 4 {
+        set(w, sums[index], zero)
+        index += 1
+    }
+    const header = builder.newId(&w.*.b)
+    const condition_block = builder.newId(&w.*.b)
+    const loop_body = builder.newId(&w.*.b)
+    const continue_block = builder.newId(&w.*.b)
+    const loop_end = builder.newId(&w.*.b)
+    builder.branch(&w.*.b, header)
+    _ = builder.labelWith(&w.*.b, header)
+    builder.loopMerge(&w.*.b, loop_end, continue_block)
+    builder.branch(&w.*.b, condition_block)
+    _ = builder.labelWith(&w.*.b, condition_block)
+    const at = get(w, tap)
+    builder.branchConditional(&w.*.b, holds(w, spv.Op.uLessThan, at, taps), loop_body, loop_end)
+
+    _ = builder.labelWith(&w.*.b, loop_body)
+    const away = subtract(w, at, reach)
+    const sample_x = add(w, x, choose(w, down, zero, away))
+    const sample_y = add(w, y, choose(w, down, away, zero))
+    const held_x = least(w, most(w, sample_x, zero), subtract(w, width, one))
+    const held_y = least(w, most(w, sample_y, zero), subtract(w, height, one))
+    const there = holds(w, spv.Op.logicalAnd, holds(w, spv.Op.iEqual, held_x, sample_x), holds(w, spv.Op.iEqual, held_y, sample_y))
+    const texel = word(w, 0, add(w, push(w, layout.BLUR_SOURCE), add(w, times(w, held_y, push(w, layout.BLUR_SOURCE_STRIDE)), held_x)))
+    const weight = word(w, 2, add(w, weights, at))
+    const counted = choose(w, holds(w, spv.Op.logicalOr, clamps, there), weight, zero)
+    set(w, total, add(w, get(w, total), weight))
+    index = 0
+    while index < 4 {
+        set(w, sums[index], add(w, get(w, sums[index]), times(w, compute.channel(&w.*.b, &w.*.k, texel, 24 - @intCast(u32, index) * 8), counted)))
+        index += 1
+    }
+    builder.branch(&w.*.b, continue_block)
+    _ = builder.labelWith(&w.*.b, continue_block)
+    set(w, tap, add(w, get(w, tap), one))
+    builder.branch(&w.*.b, header)
+
+    _ = builder.labelWith(&w.*.b, loop_end)
+    const divisor = get(w, total)
+    const half = right(w, add(w, divisor, one), 1)
+    var pieces: [4]u32 = undefined
+    index = 0
+    while index < 4 {
+        pieces[index] = two(w, spv.Op.uDiv, add(w, get(w, sums[index]), half), divisor)
+        index += 1
+    }
+    const target = add(w, push(w, layout.BLUR_TARGET), add(w, times(w, id_y, push(w, layout.BLUR_TARGET_STRIDE)), id_x))
+    builder.store(&w.*.b, compute.element(&w.*.b, &w.*.k, w.*.k.buffers[1], target), compute.packAlpha(&w.*.b, &w.*.k, pieces[0], pieces[1], pieces[2], pieces[3]))
+    closeIf(w, body)
+    return finish(w, allocator, main, result)
+}
