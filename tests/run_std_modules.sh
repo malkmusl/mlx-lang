@@ -56,6 +56,8 @@
 #                                       instructions and in Mlx: the same
 #                                       answers (FIPS 180, RFC 6979, the
 #                                       corners of the curves' formulas)
+#   tests/941_crypto_counters_runtime.mlx  std.crypto.chacha from any
+#                                       counter, at its end too
 #   tests/364_x509_runtime.mlx          std.asn1 and std.x509: fields,
 #                                       names, hostnames (RFC 6125),
 #                                       chains, the system's CA bundle
@@ -613,6 +615,7 @@ run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept a
 run 680_dbus_bare_array_runtime "a header field of signature \"a\", a variant holding \"a\" and \"(a\" refused without a trap; \"ay\" still skipped"
 run 362_crypto_symmetric_runtime "HMAC, HKDF, AES-128/192/256, AES-GCM, ChaCha20, Poly1305 and their AEAD"
 run 840_crypto_machine_runtime "std.crypto's two implementations, the processor's instructions and Mlx, with every feature alone, without any and with all: the same digests, MACs, sealed texts, keys, secrets and signatures at lengths around every block's edge; FIPS 180's million letters, RFC 6979 on P-256 and P-384; signatures whose verification doubles a point or meets infinity, r and s of 0, n and n + 1; twelve threads on eight areas; nothing kept after a thousand connections' work"
+run 941_crypto_counters_runtime "ChaCha20's keystream from counters at the end of 32 and of 64 bits goes on at 0, the same in the processor's instructions and in Mlx"
 run 363_crypto_public_key_runtime "X25519, Ed25519, ECDSA and ECDH on P-256, P-384 and P-521, RSA PKCS #1 v1.5 and PSS"
 run 364_x509_runtime "DER, certificates' fields and names, hostnames, chains to an anchor, the CA bundle"
 run 365_png_decode_runtime "PNG images of each colour type, interlaced and transparent, decoded to RGBA; damaged ones refused"
