@@ -964,6 +964,104 @@ static void fades()
     expect(cut >= 3, "a gradient cut to text is read", cut, 3);
 }
 
+// The farthest that a colour is from what it is in the other.
+static int apart(const SkBitmap& one, const SkBitmap& other)
+{
+    int most = 0;
+    for (int y = 0; y < one.height(); ++y) {
+        auto *first = reinterpret_cast<const uint8_t*>(one.getAddr32(0, y)), *second = reinterpret_cast<const uint8_t*>(other.getAddr32(0, y));
+        for (int x = 0; x < one.width() * 4; ++x)
+            most = std::max(most, first[x] > second[x] ? first[x] - second[x] : second[x] - first[x]);
+    }
+    return most;
+}
+
+// What the pointer is over is painted again alone, in another colour, and
+// again as it was: each time as in the whole page (a remembered ground is
+// one of whole bytes: 2 off).
+static void hovered()
+{
+    struct {
+        const char* what;
+        SkRect rect;
+        SkColor ground, color, other;
+    } boxes[] = {
+        { "a table's row", box(20, 40, 700, 36), white, 0xFFF9FAFB, 0xFFEFF6FF },
+        { "a button", box(20, 100, 120, 32), white, 0xFFF3F4F6, 0xFFE5E7EB },
+        { "a link in a bar", box(200, 100, 90, 28), white, white, 0xFFEEF2FF },
+        { "a card", box(20, 220, 260, 160), 0xFFF3F4F6, white, 0xFFFAFAFA },
+        { "a tile", box(320, 220, 160, 90), 0xFFF3F4F6, 0xFFE5E7EB, 0xFFDBEAFE },
+        { "a white button", box(520, 220, 140, 40), 0xFF1D4ED8, white, 0xFFDBEAFE },
+    };
+    for (float scale : { 1.f, 1.5f }) {
+        for (auto& hovered : boxes) {
+            auto painter = [&](bool over) {
+                return [&, over](SkCanvas& canvas, const SkRect& piece) {
+                    fill(canvas, piece, box(0, 0, 800, 600), white);
+                    fill(canvas, piece, box(0, 200, 500, 300), 0xFFF3F4F6);
+                    fill(canvas, piece, box(500, 200, 300, 300), 0xFF1D4ED8);
+                    for (auto& each : boxes) {
+                        auto color = over && &each == &hovered ? each.other : each.color;
+                        if (each.rect.width() == 700) { // (A row is painted by its cells.)
+                            fill(canvas, piece, box(20, 40, 350, 36), color);
+                            fill(canvas, piece, box(370, 40, 350, 36), color);
+                            text(canvas, 380, 64, 14, 0xFF374151, 3);
+                        } else
+                            fill(canvas, piece, each.rect, color);
+                        text(canvas, each.rect.fLeft + 12, each.rect.fTop + 22, 14, 0xFF374151, 3);
+                    }
+                };
+            };
+            Page page(800, 600, scale), over(800, 600, scale), out(800, 600, scale);
+            out.paint(painter(false));
+            over.paint(painter(true));
+            page.paint(painter(false));
+            for (int turn = 0; turn < 3; ++turn) {
+                page.paint(painter(true), hovered.rect);
+                expect(apart(page.pixels, over.pixels) <= 2, hovered.what, apart(page.pixels, over.pixels), 2);
+                page.paint(painter(false), hovered.rect);
+                expect(apart(page.pixels, out.pixels) <= 2, hovered.what, apart(page.pixels, out.pixels), 2);
+            }
+        }
+    }
+}
+
+// A view transition: a picture of the page as it was, taken dark, and over
+// it the page as it is now, each added to the other (plus-lighter).
+static void transitions()
+{
+    constexpr SkColor old = 0xFF1E2028, oldInk = 0xFFE0E4EC;
+    auto taken = [](SkCanvas& canvas) {
+        mlxDarkNoteBegin(canvas, box(0, 0, 300, 100), MlxDarkNote::Taken, 1);
+        canvas.drawImage(picture(old, 300, 100), 0, 0);
+        canvas.drawImage(picture(oldInk, 20, 20), 200, 40);
+        mlxDarkNoteEnd(canvas);
+    };
+    auto now = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 300, 100), white);
+        text(canvas, 20, 60, 16, 0xFF1F2937, 6);
+        rounded(canvas, box(150, 20, 100, 60), 0xFFF3F4F6);
+    };
+    Page before(300, 100), plain(300, 100), page(300, 100), added(300, 100);
+    before.paint([&](SkCanvas& canvas, const SkRect&) { taken(canvas); });
+    expect(before.at(5, 5) == old && before.at(210, 50) == oldInk, "a picture taken of the dark page stays as it is");
+    expect(before.ground.isEmpty(), "and is nobody's ground");
+    plain.paint(now);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        taken(canvas);
+        now(canvas, piece);
+    });
+    expect(same(plain.pixels, page.pixels), "the page over it is as without it");
+    added.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kPlus);
+        canvas.saveLayer(nullptr, &paint);
+        now(canvas, piece);
+        canvas.restore();
+    });
+    expect(same(plain.pixels, added.pixels), "and when it is added to it");
+}
+
 static void groups()
 {
     Page page(800, 600);
@@ -1527,13 +1625,13 @@ static void keptParts()
 }
 
 // The notes round a picture made of shapes.
-static const MlxDarkImageVerdict* logo(uint64_t id, const MlxDarkImagePlace& place)
+static std::shared_ptr<const MlxDarkImageVerdict> logo(uint64_t id, const MlxDarkImagePlace& place)
 {
-    static MlxDarkImageVerdict verdict;
     if (id != 7)
         return nullptr;
-    verdict.kind = mlxDarkTone(place.authorGround).distance(mlxDarkTone(place.ground)) < 0.2f ? MlxDarkImageVerdict::Kind::Leave : MlxDarkImageVerdict::Kind::Lift;
-    return &verdict;
+    auto verdict = std::make_shared<MlxDarkImageVerdict>();
+    verdict->kind = mlxDarkTone(place.authorGround).distance(mlxDarkTone(place.ground)) < 0.2f ? MlxDarkImageVerdict::Kind::Leave : MlxDarkImageVerdict::Kind::Lift;
+    return verdict;
 }
 
 static void drawings()
@@ -1647,6 +1745,8 @@ int main(int count, char** arguments)
     boxes();
     fades();
     groups();
+    transitions();
+    hovered();
     shadows();
     floating();
     rims();

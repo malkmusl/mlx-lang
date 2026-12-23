@@ -28,6 +28,7 @@
 #include "MlxDarkColors.h"
 
 #include <functional>
+#include <memory>
 #include <skia/core/SkColor.h>
 #include <skia/core/SkPoint.h>
 #include <skia/core/SkRect.h>
@@ -50,8 +51,9 @@ struct MlxDarkImageVerdict;
 
 // Notes that whoever paints leaves in a recording (as annotations: nothing
 // is drawn), for the pass, which takes them out: what the draws between
-// begin and end are.
-enum class MlxDarkNote : uint8_t { None, VectorImage, Bitmap, Canvas, Video };
+// begin and end are. (Taken: a picture taken of the page as it is painted
+// now, a view transition's: it is dark already, and nobody's ground.)
+enum class MlxDarkNote : uint8_t { None, VectorImage, Bitmap, Canvas, Video, Taken };
 void mlxDarkNoteBegin(SkCanvas&, const SkRect& bounds, MlxDarkNote, uint64_t id);
 void mlxDarkNoteEnd(SkCanvas&);
 
@@ -67,6 +69,8 @@ struct MlxDarkPlace {
 // page's ground, so where a third of them was darkened, the place that most
 // of those are; the most of all otherwise.
 size_t mlxDarkBeneathVeil(const MlxDarkPlace* places, size_t count);
+
+enum MlxDarkSide : uint8_t { MlxDarkLeft, MlxDarkTop, MlxDarkRight, MlxDarkBottom };
 
 // The areas a layer's recordings painted, in the layer's own coordinates
 // (CSS pixels), the later on top: what lies where, and what became of it.
@@ -84,6 +88,8 @@ public:
         bool choice;
         // A light one that others shine through.
         bool veil { false };
+        // Sides (of 1 << MlxDarkSide) where only the piece ended.
+        uint8_t cut { 0 };
     };
 
     const Area* at(float x, float y) const;
@@ -103,6 +109,7 @@ public:
     };
     const std::vector<Foreign>& foreign() const { return m_foreign; }
     void setForeign(const SkRect& region, std::vector<Foreign>&&);
+    void forgetForeign() { m_foreign.clear(); }
 
     // RECT was found to be a choice of colours, a stack of sheets: those of
     // this layer are shown true from now on, and RECT is to be painted again
@@ -122,7 +129,7 @@ private:
 struct MlxDarkPictures {
     MlxDarkImageVerdict (*image)(const SkImage&, const SkRect& source, const MlxDarkImagePlace&);
     MlxDarkImageVerdict (*shader)(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>& result);
-    const MlxDarkImageVerdict* (*vector)(uint64_t id, const MlxDarkImagePlace&);
+    std::shared_ptr<const MlxDarkImageVerdict> (*vector)(uint64_t id, const MlxDarkImagePlace&);
 };
 
 // The recording and where it belongs.

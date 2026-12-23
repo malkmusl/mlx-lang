@@ -999,6 +999,7 @@ void MlxLayerTreeHost::invalidate()
     }
     for (auto& layer : layers)
         layer->invalidateClient();
+    m_backdrops.clear();
     {
         Locker locker { m_pendingLayersLock };
         m_pendingLayers = { };
@@ -1022,6 +1023,9 @@ void MlxLayerTreeHost::attachLayer(CoordinatedPlatformLayer& layer)
         m_layers.add(layer);
     }
     m_didChangeLayers = true;
+    // (A layer that is not its owner's own is the one behind it.)
+    if (auto& front = layer.owner()->coordinatedPlatformLayer(); &front != &layer)
+        m_backdrops.set(front.id(), Ref { layer });
 }
 
 void MlxLayerTreeHost::detachLayer(CoordinatedPlatformLayer& layer)
@@ -1033,6 +1037,10 @@ void MlxLayerTreeHost::detachLayer(CoordinatedPlatformLayer& layer)
     m_layersToRemove.add(layer);
     m_didChangeLayers = true;
     m_darkPage->forget(layer.id());
+    // What was behind it goes too: it would stay among the layers for good,
+    // its owner freed. (One let go by itself is not its owner's any more.)
+    if (auto backdrop = m_backdrops.take(layer.id()))
+        backdrop->setOwner(nullptr);
 }
 
 Ref<CoordinatedImageBackingStore> MlxLayerTreeHost::imageBackingStore(Ref<NativeImage>&& image)

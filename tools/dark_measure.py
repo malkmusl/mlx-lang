@@ -283,12 +283,18 @@ def needed(run):
     return 3.0 if large else 4.5
 
 
+SCROLLBAR = 15
+
+
 def edges(picture, item, off=6):
     """(the colour inside a box's edge, the one around it), None when the
     view does not show both. Rounded corners are kept away from."""
     x, y, w, h = item["x"], item["y"], item["w"], item["h"]
     inside, outside = [], []
     depth = min(4, w / 4, h / 4)
+    # (What a box that is as wide as the page has beside it is the page's
+    # scrollbar, in a browser that shows one.)
+    width = picture.width - (SCROLLBAR if x + w >= picture.width - SCROLLBAR else 0)
     for k in range(1, 12):
         along = 0.15 + 0.7 * k / 12
         for (ix, iy), (ox, oy) in (((x + w * along, y + depth), (x + w * along, y - off)),
@@ -296,7 +302,7 @@ def edges(picture, item, off=6):
                                    ((x + depth, y + h * along), (x - off, y + h * along)),
                                    ((x + w - 1 - depth, y + h * along), (x + w + off, y + h * along))):
             ix, iy, ox, oy = int(ix), int(iy), int(ox), int(oy)
-            if 0 <= ix < picture.width and 0 <= iy < picture.height and 0 <= ox < picture.width and 0 <= oy < picture.height:
+            if 0 <= ix < width and 0 <= iy < picture.height and 0 <= ox < width and 0 <= oy < picture.height:
                 inside.append(picture.at(ix, iy))
                 outside.append(picture.at(ox, oy))
     if len(inside) < 11:
