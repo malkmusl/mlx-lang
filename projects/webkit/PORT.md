@@ -1355,6 +1355,12 @@ neither, PlatformMlx defines the platform half itself:
   window.
 - **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
   closes its connection (HTTP/1.1).
+- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
+  tests/network/crowd.html loads three hundred scripts, then sixty short
+  answers beside an endless one that it reads slowly and drops, from
+  tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
+  the server counted: at most six connections, or one, and the stream
+  cancelled.
 - **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network's
   workers, behind WebCore's memory cache): a private cache as RFC 9111
   has one, in the profile's cache directory (http/). GET responses of a
@@ -1412,12 +1418,6 @@ NAME.EXT was taken meanwhile). Pause stops the reading and keeps the
 partial file; resume asks for the rest (`Range: bytes=N-`, If-Range
 the response's ETag or Last-Modified): a 206 goes on, a 200 starts
 again; a download that is no GET cannot be resumed and pausing it
-- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
-  tests/network/crowd.html loads three hundred scripts, then sixty short
-  answers beside an endless one that it reads slowly and drops, from
-  tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
-  the server counted: at most six connections, or one, and the stream
-  cancelled.
 cancels it; cancel (and a failure) removes the partial file. Each
 download has its rate, start and end, type and state (running,
 paused, done, failed, cancelled), and the list is kept in the profile
