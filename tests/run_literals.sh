@@ -89,6 +89,9 @@ expect negative_pattern 'negative_pattern.mlx:5:9: error: MLX-E4001: the value o
 expect negative_index 'negative_index.mlx:3:36: error: MLX-E4001: the value of this expression does not fit in `usize`'
 expect large_comparison 'large_comparison.mlx:3:46: error: MLX-E4001: the value of this expression does not fit in `u8`'
 expect large_branch 'large_branch.mlx:2:43: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect bitcast_float 'bitcast_float.mlx:4:29: error: MLX-E4001: a float of no type has the bits of an `f64`, and `u32` is not of its size'
+expect bitcast_float_generic 'bitcast_float_generic.mlx:3:53: error: MLX-E4001: a float of no type has the bits of an `f64`, and `u16` is not of its size'
+expect bitcast_large 'bitcast_large.mlx:3:28: error: MLX-E4001: the value of this expression does not fit in `u8`'
 expect large_range 'large_range.mlx:5:12: error: MLX-E4001: the value of this expression does not fit in `u8`'
 
 if [[ $failures -ne 0 ]]; then

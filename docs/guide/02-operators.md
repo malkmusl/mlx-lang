@@ -165,6 +165,11 @@ else { 1 }` given to a `u8`. A negative mask is the case to know: `~7` is
 (`tests/896_integer_literal_typed_runtime.mlx`,
 `tests/support/literal_values_invalid`).
 
+In a `@bitCast` a literal is an integer of the result's width, so
+`@bitCast(u32, -1)` is `0xffffffff` and `@bitCast(i8, 255)` is -1. A float
+literal is an `f64` there: `@bitCast(u32, 0.1)` does not compile, and
+`@bitCast(u32, @floatCast(f32, 0.1))` says whose bits are meant.
+
 ## Float negation
 
 `-x` on an `f32` or `f64` flips the sign bit, as IEEE 754 negation does:
