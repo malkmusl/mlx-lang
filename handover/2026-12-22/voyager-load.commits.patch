@@ -1,779 +1,7 @@
-From 240911cdf465c3e0d64f177b3892676df9260953 Mon Sep 17 00:00:00 2001
-From: Claude <noreply@anthropic.com>
-Date: Wed, 23 Dec 2026 00:59:36 +0000
-Subject: [PATCH 01/52] std: no fault ends a program without the crash report,
- and a decoder's pool waits for workers that have not run
-
-A decoder's pool (std.h264.decode, std.h265.decode) made and ended at
-once gave back the stacks of workers that had not begun on them:
-startExport had the kernel write the worker's id from the worker alone,
-and destroyPool reads 0 as "it has ended". The worker then began on
-memory given back: signal 11, and mostly not a word, there was no stack
-to say it on. The id is now written before startExport returns.
-
-The ways a fault went without a report:
-- a std.thread thread and a decoder's worker had no stack for their
-  faults, so that a stack that ran out ended the process: each has one
-  now (addresses only, touched by nothing but a fault);
-- a handler that stands before std.crash's and blocks every signal
-  (JavaScriptCore's, for every SIGSEGV of Voyager) made a fault in the
-  report itself the end: the handler takes the signals back first;
-- the report was written once, after the frames were named, which takes
-  seconds in a program of Voyager's size: the reason, the registers (rip
-  among them) and what the program did go out first;
-- a worker inherited blocked fault signals; a terminal that took no
-  bytes for a moment lost the rest; a main thread that had ended left
-  the frames without names.
-
-tools/check_crash_silent.sh holds each of them.
-
-Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
----
- std/src/crash.mlx                   |  85 ++++++++++++++++-------
- std/src/crash_os.brixos.mlx         |   8 +++
- std/src/crash_os.mlx                |  75 +++++++++++++++++++--
- std/src/thread.mlx                  |  16 +++--
- std/src/thread_os.brixos.mlx        |   6 ++
- std/src/thread_os.mlx               |  58 ++++++++++++----
- tests/threads/crash_silent_ways.mlx | 101 ++++++++++++++++++++++++++++
- tests/threads/decoder_pool_ends.mlx |  38 +++++++++++
- tools/check_crash_silent.sh         | 100 +++++++++++++++++++++++++++
- 9 files changed, 438 insertions(+), 49 deletions(-)
- create mode 100644 tests/threads/crash_silent_ways.mlx
- create mode 100644 tests/threads/decoder_pool_ends.mlx
- create mode 100755 tools/check_crash_silent.sh
-
-diff --git a/std/src/crash.mlx b/std/src/crash.mlx
-index bc93c383b..102d04de3 100644
---- a/std/src/crash.mlx
-+++ b/std/src/crash.mlx
-@@ -44,6 +44,15 @@
- // functions sorted by address once into memory the handler maps, so a
- // program of a few hundred thousand functions is named by binary search.
- //
-+// The reason, the registers and what the program was doing are written
-+// before the frames are named (which takes seconds in a program of
-+// hundreds of megabytes of symbols), so that they are said whatever ends
-+// the process meanwhile. Where another part of the program put a handler
-+// of its own before this one and calls it (JavaScriptCore's, for
-+// WebAssembly's traps), the handler takes the signals back at its first
-+// step (os.take): that one may block them all, and a fault in the report
-+// would then end the process without a word.
-+//
- // It also keeps the crash: a line in $XDG_STATE_HOME/mlx/crashes.log
- // (~/.local/state/mlx/crashes.log) through std.diagnostics, which MLX
- // Observatory reads to flag the functions that crashed (std.gpu keeps the
-@@ -52,23 +61,24 @@
- //
- //     crash <TAB> seconds since 1970 <TAB> program <TAB> reason <TAB> frame <TAB> frame ...
- //
--// The handler runs on a stack of its own (the thread's that installed
--// it: a thread started by hand runs it on its own stack until std.thread
--// gives each thread one), so a stack overflow is reported too, and
--// allocates nothing (it maps what it needs), so an exhausted
--// arena is reported as well. Naming a frame takes nothing of the
--// compiler's value arena (the demangler's tables and text are in the
--// data here), and what describing it takes is given back after each frame
--// where the arena is found: in mlxlibc, whose exports run on a 64 KiB
--// arena of their own frame (--stack-arena), the handler has those 64 KiB
--// for its whole run, and a deep stack of long C++ names took them all. Should naming a frame fail (a
--// fault in the handler itself), the handler runs again, says what it had
--// so far, the original crash's reason and the rest of the frames as the
--// file and the offset, and ends the program as the original crash would
--// have (failedWhileNaming, which says what is left of a report that
--// failed earlier or twice too: the signal, the address and the place it
--// stopped at are kept at the handler's first step). Freestanding, the message is the last line of
--// the session log.
-+// The handler runs on a stack of its own (the thread's: install() gives
-+// the calling thread one, std.thread each it starts, mlxlibc each of
-+// its pthreads; HANDLER_STACK_SIZE says how much it needs), so a stack
-+// overflow is reported too, and allocates nothing (it maps what it
-+// needs), so an exhausted arena is reported as well. Naming a frame
-+// takes nothing of the compiler's value arena (the demangler's tables
-+// and text are in the data here), and what describing it takes is given
-+// back after each frame where the arena is found: in mlxlibc, whose
-+// exports run on a 64 KiB arena of their own frame (--stack-arena), the
-+// handler has those 64 KiB for its whole run, and a deep stack of long
-+// C++ names took them all. Should naming a frame fail (a fault in the
-+// handler itself), the handler runs again, says what it had so far, the
-+// original crash's reason and the rest of the frames as the file and
-+// the offset, and ends the program as the original crash would have
-+// (failedWhileNaming, which says what is left of a report that failed
-+// earlier or twice too: the signal, the address and the place it
-+// stopped at are kept at the handler's first step). Freestanding, the
-+// message is the last line of the session log.
- //
- // After the frames every report says the build id of its program, when
- // it has one (the GNU build-id note mlx-ld writes; the Mlx compiler's own
-@@ -224,6 +234,7 @@ fn releaseGate() -> void {
- }
- var reportMessage: usize = 0
- var reportMessageLength: usize = 0
-+var reportWritten: usize = 0
- var reportRecord: usize = 0
- var reportRecordLength: usize = 0
- var reportFrames: [64]usize = undefined
-@@ -395,6 +406,10 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-     // Another thread that holds the gate is saying its crash (it ends the
-     // process), or naming an address (it lets go, and wakes this one).
-     _ = takeGate(os.threadId())
-+    // The signals this handler's own and open again (another part's
-+    // handler that blocked them may have called this one): should
-+    // anything below fault, it runs again and says so.
-+    os.take()
-     entered += 1
-     // A fault while the backup files are written, after the report: the
-     // end the crash has, nothing said again.
-@@ -619,6 +634,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-         put(message, &message_length, "  registers")
-         var index: usize = 0
-         while index < 16 {
-+            // (rip before rsp, the last: where it stopped, before any
-+            // name is found.)
-+            if index == 15 {
-+                put(message, &message_length, " rip=")
-+                putHex(message, &message_length, rip)
-+            }
-             put(message, &message_length, " ")
-             put(message, &message_length, REGISTER_NAMES[index])
-             put(message, &message_length, "=")
-@@ -647,6 +668,13 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-         }
-         put(message, &message_length, "\n")
-     }
-+    // What is known goes out before the frames are named: that reads the
-+    // files' symbol tables, seconds in a program of Voyager's size, and
-+    // whatever ends the process meanwhile (its other threads run on) takes
-+    // no more than the names.
-+    reportMessageLength = message_length
-+    reportRecordLength = record_length
-+    sayMessage(message, message_length)
-     // A failure: from where fail() was called (fail itself is no news).
-     const first_frame: usize = if failed_text != 0 && frame_count > 1 { 1 } else { 0 }
-     if failed_text != 0 { reportStatus = 1 }
-@@ -697,7 +725,7 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
-     reportMessageLength = message_length
-     reportRecordLength = record_length
-     sayBuildIds(maps, maps_length, scratch, message, &message_length)
--    _ = io.writeAllBytes(io.stderr(), message, message_length)
-+    sayMessage(message, message_length)
-     reportSaid = true
-     if testFault == FAULT_KEEPING { storeAt(8) }
-     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
-@@ -858,14 +886,13 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
-         put(message, &message_length, "  (the report failed twice, the second time of signal ")
-         putNumber(message, &message_length, @intCast(usize, signal))
-         put(message, &message_length, " in the crash handler; the frames from there are their addresses)\n")
--        _ = io.writeAllBytes(io.stderr(), message, message_length)
-+        sayMessage(message, message_length)
-         reportSaid = true
-         // Which build it was, after it (no file's frames are in this
-         // report for mlx-name-frames to name).
--        const twice_said = message_length
-         unnamedCount = 0
-         sayBuildIds(maps, reportMapsLength, scratch, message, &message_length)
--        if message_length > twice_said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, twice_said), message_length - twice_said) }
-+        sayMessage(message, message_length)
-         os.exit(reportStatus)
-     }
-     // The frames as files and offsets (the maps the failed run read).
-@@ -898,15 +925,14 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
-     }
-     if reportWalked && frames_left { put(message, &message_length, "; the frames from there are unnamed") }
-     put(message, &message_length, ")\n")
--    _ = io.writeAllBytes(io.stderr(), message, message_length)
-+    sayMessage(message, message_length)
-     reportSaid = true
-     // The build ids, on their own: the report is out whatever becomes of
-     // them, and they are what names its frames afterwards. (Not again
-     // when saying them is what the run before failed at, after its
-     // frames: the record is still to keep.)
--    const said = message_length
-     if !reportWalked || frames_left { sayBuildIds(maps, reportMapsLength, scratch, message, &message_length) }
--    if message_length > said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, said), message_length - said) }
-+    sayMessage(message, message_length)
-     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
-     os.exit(reportStatus)
- }
-@@ -957,7 +983,16 @@ fn sayBare(note: []const u8) -> void {
-     put(bytes, &bareLength, " (")
-     put(bytes, &bareLength, note)
-     put(bytes, &bareLength, ")\n")
--    _ = io.writeAllBytes(io.stderr(), bytes, bareLength)
-+    os.say(bytes, bareLength)
-+}
-+
-+// The report's bytes that are not on stderr yet (reportWritten: how many
-+// are), `length` in all.
-+fn sayMessage(message: [*]u8, length: usize) -> void {
-+    if length <= reportWritten { return }
-+    const from = reportWritten
-+    reportWritten = length
-+    os.say(offsetPointer(message, from), length - from)
- }
- 
- // What the program is doing, for the report: a crash (or a failure,
-diff --git a/std/src/crash_os.brixos.mlx b/std/src/crash_os.brixos.mlx
-index a670f0329..78081ef0d 100644
---- a/std/src/crash_os.brixos.mlx
-+++ b/std/src/crash_os.brixos.mlx
-@@ -9,6 +9,7 @@
- // mapped.
- const brix = @import("../bootstrap/os/brix.mlx")
- const upcalls = @import("../bootstrap/os/upcalls.mlx")
-+const io = @import("./io.mlx")
- 
- pub const Crashed = fn(signal: i32, info: usize, context: usize) -> void
- 
-@@ -145,6 +146,13 @@ fn onFault(record: upcalls.Record, context: usize) -> void {
-     handler(signal, @intFromPtr(info), @intFromPtr(registers))
- }
- 
-+// The handler's first step: nothing to do, no other handler stands
-+// before the one upcall and it masks nothing a fault needs.
-+pub fn take() -> void {}
-+
-+// The report's bytes to standard error.
-+pub fn say(bytes: [*]const u8, length: usize) -> void { _ = io.writeAllBytes(io.stderr(), bytes, length) }
-+
- // `crashed` for the faults, through the one upcall (on its own stack:
- // `stack` is not needed); false when the upcall could not be set.
- pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
-diff --git a/std/src/crash_os.mlx b/std/src/crash_os.mlx
-index 198b63655..b1dc298d1 100644
---- a/std/src/crash_os.mlx
-+++ b/std/src/crash_os.mlx
-@@ -26,6 +26,16 @@ const SignalAction = struct {
-     mask: usize
- }
- 
-+// The action install() gave the signals, for take() to give again: a
-+// module's, not a local of the handler's (residency, below, says why).
-+var installedAction: SignalAction = SignalAction.{ .handler = 0, .flags = 0, .restorer = 0, .mask = 0 }
-+const SIGNALS: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
-+// The same signals as a mask (bit N - 1 is signal N), and SIGPIPE's.
-+var faultSignals: [1]u64 = [1]u64{ 0xcf8 }
-+var pipeSignal: [1]u64 = [1]u64{ 0x1000 }
-+const SIG_BLOCK: usize = 0
-+const SIG_UNBLOCK: usize = 1
-+
- pub fn threadId() -> u32 { return @intCast(u32, linux.syscall0(linux.SYS_gettid)) }
- 
- pub fn processId() -> usize { return @bitCast(usize, linux.getpid()) }
-@@ -66,14 +76,23 @@ pub fn pageMapped(address: usize) -> bool {
- 
- // The process's mappings as /proc/self/maps lists them; 0 bytes where the
- // kernel has no such file (std.crash reads the program's file instead).
--pub fn processMaps(into: [*]u8, capacity: usize) -> usize { return fs.readFile("/proc/self/maps".pointer, into, capacity) }
-+// /proc/self is the main thread's: where that one has ended before the
-+// others its files are empty, and the calling thread's say the same.
-+pub fn processMaps(into: [*]u8, capacity: usize) -> usize {
-+    const length = fs.readFile("/proc/self/maps".pointer, into, capacity)
-+    return if length != 0 { length } else { fs.readFile("/proc/thread-self/maps".pointer, into, capacity) }
-+}
- 
- // The program's own file, opened (by the link itself: the path it names
- // may be another file by now); its path into `into`.
--pub fn openOwnImage() -> isize { return linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0) }
-+pub fn openOwnImage() -> isize {
-+    const file = linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0)
-+    return if file >= 0 { file } else { linux.syscall3(linux.SYS_open, @intFromPtr("/proc/thread-self/exe".pointer), 0, 0) }
-+}
- 
- pub fn ownImagePath(into: [*]u8, capacity: usize) -> usize {
--    const linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
-+    var linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
-+    if linked <= 0 { linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/thread-self/exe".pointer), @intFromPtr(into), capacity) }
-     return if linked > 0 { @bitCast(usize, linked) } else { 0 }
- }
- 
-@@ -118,15 +137,57 @@ pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
-     var restorer: usize = 0
-     unsafe { restorer = @intFromPtr(mlxCompositorSignalReturn) }
-     // SA_NODEFER: a handler that faults runs again, and knows it.
--    var action = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
-+    installedAction = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
-+    return setActions()
-+}
-+
-+fn setActions() -> bool {
-     var ok = true
--    const signals: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
--    for signal in signals {
--        if linux.syscall4(linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8) != 0 { ok = false }
-+    var index: usize = 0
-+    while index < 7 {
-+        if linux.syscall4(linux.SYS_rt_sigaction, SIGNALS[index], @intFromPtr(&installedAction), 0, 8) != 0 { ok = false }
-+        index += 1
-     }
-     return ok
- }
- 
-+// The handler's first step: the signals its own again and open. Another
-+// part's handler may stand before it and have blocked every signal while
-+// it calls this one (JavaScriptCore's, WTF's Signals.cpp: WebAssembly's
-+// traps): a fault while the report is made is then no second run of the
-+// handler, which says what the first had, but the kernel's end of the
-+// process without a word. SIGPIPE is blocked: a report whose reader has
-+// gone is still kept (crashes.log).
-+pub fn take() -> void {
-+    if installedAction.handler != 0 { _ = setActions() }
-+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_UNBLOCK, @intFromPtr(&faultSignals), 0, 8)
-+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_BLOCK, @intFromPtr(&pipeSignal), 0, 8)
-+}
-+
-+// The report's bytes to standard error, all of them: a write a signal
-+// interrupts goes on, and one the terminal has no room for (another
-+// program made the descriptor all share non-blocking) is tried again for
-+// two seconds after the last byte it took.
-+pub fn say(bytes: [*]const u8, length: usize) -> void {
-+    var at: usize = 0
-+    var refused: usize = 0
-+    while at < length && refused < 200 {
-+        const wrote = linux.syscall3(linux.SYS_write, 2, @intFromPtr(bytes) + at, length - at)
-+        if wrote > 0 {
-+            at += @bitCast(usize, wrote)
-+            refused = 0
-+        } else if wrote == -11 {
-+            // (10 ms: poll without a descriptor.)
-+            _ = linux.syscall3(linux.SYS_poll, 0, 0, 10)
-+            refused += 1
-+        } else if wrote == -4 {
-+            refused += 1
-+        } else {
-+            return
-+        }
-+    }
-+}
-+
- fn appendText(into: [*]u8, at: *usize, text: []const u8) -> void {
-     for byte in text {
-         into[at.*] = byte
-diff --git a/std/src/thread.mlx b/std/src/thread.mlx
-index f4ad7692c..138c7ac3e 100644
---- a/std/src/thread.mlx
-+++ b/std/src/thread.mlx
-@@ -8,7 +8,10 @@
- //
- // A thread's memory is a pair of mappings (SMART-THREADS.md 3.2):
- //
--//   stack mapping:  [ 64 KiB hole | stack: 1 MiB, or Options.stackSize ]
-+//   stack mapping:  [ the faults' stack | 64 KiB hole | stack: 1 MiB, or Options.stackSize ]
-+//                   (thread_os's SIGNAL_STACK bytes, which std.crash's
-+//                   handler runs on: touched only by a fault; none on
-+//                   brixOS)
- //   arena mapping:  r14 + 0    the fill word, alone on its cache line
- //                   r14 + 64   the thread block (Block), in a 4 KiB header
- //                   r14 + 4096 values, up to r15
-@@ -180,7 +183,7 @@ const DETACHED: u32 = 2
- const KEPT: u32 = 3
- 
- const Pair = struct {
--    stack: usize                // the stack mapping's base (the hole's)
-+    stack: usize                // the hole's base (the faults' stack ends there)
-     stackSize: usize            // past the hole
-     arena: usize                // r14
-     arenaEnd: usize             // r15
-@@ -237,8 +240,8 @@ fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
-         failed.* = Spawned.tooManyThreads
-         return MOST_THREADS
-     }
--    const stack = os.map(HOLE + stackSize)
--    if stack == 0 {
-+    const stackMapping = os.map(os.SIGNAL_STACK + HOLE + stackSize)
-+    if stackMapping == 0 {
-         sync.unlockWord(&registry)
-         failed.* = Spawned.outOfMemory
-         return MOST_THREADS
-@@ -251,12 +254,13 @@ fn takePair(stackSize: usize, span: usize, failed: *Spawned) -> usize {
-         if arena == 0 {
-             // Nothing ran on the stack: the process's mappings are what
-             // they were.
--            os.unmap(stack, HOLE + stackSize)
-+            os.unmap(stackMapping, os.SIGNAL_STACK + HOLE + stackSize)
-             sync.unlockWord(&registry)
-             failed.* = Spawned.outOfMemory
-             return MOST_THREADS
-         }
-     }
-+    const stack = stackMapping + os.SIGNAL_STACK
-     os.makeHole(stack, HOLE)
-     unsafe { key = pairCount }
-     const pair = unsafe { @ptrCast(*Pair, &pairs[key]) }
-@@ -363,6 +367,8 @@ fn run(key: usize) -> usize {
-             at += 1
-         }
-     }
-+    // (Each time: the kernel's record of it is the thread's.)
-+    if os.SIGNAL_STACK != 0 { os.useSignalStack(pair.*.stack - os.SIGNAL_STACK) }
-     pair.*.entry(pair.*.argument)
-     return 0
- }
-diff --git a/std/src/thread_os.brixos.mlx b/std/src/thread_os.brixos.mlx
-index 888e1d69b..9dab59b5b 100644
---- a/std/src/thread_os.brixos.mlx
-+++ b/std/src/thread_os.brixos.mlx
-@@ -21,6 +21,12 @@ pub fn unmap(address: usize, length: usize) -> void { _ = brix.unmap(address, le
- // before K2d).
- pub fn makeHole(address: usize, length: usize) -> void { _ = brix.unmap(address, length) }
- 
-+// No stack for a thread's faults: brixOS brings a fault as an upcall on
-+// the upcall's own stack (std.crash's crash_os).
-+pub const SIGNAL_STACK: usize = 0
-+
-+pub fn useSignalStack(address: usize) -> void {}
-+
- // The function every thread std starts runs (std.thread's), one for the
- // program: thread_create's entry is an address, and the entry below is
- // the export that calls it.
-diff --git a/std/src/thread_os.mlx b/std/src/thread_os.mlx
-index 0efdaa284..102609e60 100644
---- a/std/src/thread_os.mlx
-+++ b/std/src/thread_os.mlx
-@@ -16,6 +16,24 @@ const PR_SET_NAME: usize = 15
- const PR_GET_NAME: usize = 16
- const CLOCK_THREAD_CPUTIME_ID: usize = 3
- const NONE: usize = 18446744073709551615
-+const SS_DISABLE: usize = 2
-+const SIG_SETMASK: usize = 2
-+
-+// The stack a thread's fault handler runs on (std.crash's report: as much
-+// as its HANDLER_STACK_SIZE): below the hole under the thread's own
-+// stack, so that a stack that ran out is reported, where the kernel would
-+// end the process without a word for want of room for the signal's frame.
-+// Mapped with the stack and not touched before a fault: it costs
-+// addresses, no memory.
-+pub const SIGNAL_STACK: usize = 262144
-+
-+// The calling thread's faults are handled on the SIGNAL_STACK bytes at
-+// `address` from now on, until it ends.
-+pub fn useSignalStack(address: usize) -> void {
-+    // stack_t: sp, flags, size.
-+    var stack: [3]usize = [3]usize{ address, 0, SIGNAL_STACK }
-+    _ = linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&stack), 0)
-+}
- 
- // `length` bytes, read and write, zeroed, placed anywhere: the address,
- // 0 when the system has no room (ENOMEM).
-@@ -64,24 +82,40 @@ pub fn selfId() -> u32 { return @intCast(u32, @bitCast(usize, thread.getTid()) &
- // std.h265's decoders): a thread on the stack whose top is `stackTop`
- // running the export `entry`(argument) with the caller's thread pointer
- // and arena (an export of a plugin maps its own). The kernel writes the
--// thread's id to `idWord` and at its end 0, and wakes it (waitExit). The
--// export ends by endExport. Whether it started.
-+// thread's id to `idWord` before this returns, and at its end 0, and
-+// wakes it (waitExit): 0 is "it has ended", never "it has not run yet"
-+// (the id written by the new thread alone, a pool ended right after it
-+// was made gave back the stack of a worker still to begin on it). The
-+// export begins with leaveSignals and ends by endExport. Whether it
-+// started.
- pub fn startExport(entry: fn(argument: usize) -> usize, argument: usize, stackTop: usize, idWord: *u32) -> bool {
--    const flags = thread.THREAD_CLONE_FLAGS | thread.CLONE_CHILD_SETTID | thread.CLONE_CHILD_CLEARTID
--    return @spawnThread(flags, stackTop, 0, @intFromPtr(idWord), 0, entry, argument) > 0
-+    const flags = thread.THREAD_CLONE_FLAGS | thread.CLONE_PARENT_SETTID | thread.CLONE_CHILD_CLEARTID
-+    return @spawnThread(flags, stackTop, @intFromPtr(idWord), @intFromPtr(idWord), 0, entry, argument) > 0
- }
- 
--// What such a worker does before it returns from its export: nothing on
--// Linux (the thread @spawnThread started ends when its entry returns).
--pub fn endExport() -> void {}
-+// What such a worker does before it returns from its export: it gives
-+// back the stack leaveSignals mapped for its faults (the thread
-+// @spawnThread started ends when its entry returns).
-+pub fn endExport() -> void {
-+    var none: [3]usize = [3]usize{ 0, SS_DISABLE, 0 }
-+    var was: [3]usize = [3]usize{ 0, SS_DISABLE, 0 }
-+    if linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&none), @intFromPtr(&was)) != 0 { return }
-+    if was[1] & SS_DISABLE == 0 && was[2] == SIGNAL_STACK { unmap(was[0], SIGNAL_STACK) }
-+}
- 
--// Such a worker takes no signal but a fault's own (SIGILL, SIGTRAP,
--// SIGABRT, SIGBUS, SIGFPE, SIGSEGV, which the crash report takes on the
--// thread that faulted: blocked, the kernel would end the process without
--// one): the process's other threads take them.
-+// The first thing such a worker does: it takes no signal but a fault's
-+// own (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV, which the crash
-+// report takes on the thread that faulted: blocked, the kernel would end
-+// the process without one; the mask it inherited may have them): the
-+// process's other threads take them. And it gets a stack for them of its
-+// own, since the program's worker stack has none below it (endExport
-+// gives it back; without memory for one a fault is still reported, on the
-+// worker's own stack, but not that this ran out).
- pub fn leaveSignals() -> void {
-     var others: u64 = 18446744073709551615 & ~@intCast(u64, 0x4f8)
--    _ = thread.syscall4(linux.SYS_rt_sigprocmask, 0, @intFromPtr(&others), 0, 8)
-+    _ = thread.syscall4(linux.SYS_rt_sigprocmask, SIG_SETMASK, @intFromPtr(&others), 0, 8)
-+    const stack = map(SIGNAL_STACK)
-+    if stack != 0 { useSignalStack(stack) }
- }
- 
- // The calling thread runs on the processors of `bits` alone from now on
-diff --git a/tests/threads/crash_silent_ways.mlx b/tests/threads/crash_silent_ways.mlx
-new file mode 100644
-index 000000000..0795f21e8
---- /dev/null
-+++ b/tests/threads/crash_silent_ways.mlx
-@@ -0,0 +1,101 @@
-+// The ways a fault could end a program without std.crash's report
-+// (tools/check_crash_silent.sh); argv[1] picks one:
-+//   raw       a std.thread thread's stack runs out;
-+//   export    a decoder's worker (thread_os.startExport: std.h264's and
-+//             std.h265's pools) runs out of its stack;
-+//   wrapped   the fault goes through a handler another part put before
-+//             ours, which blocks every signal while it runs and then
-+//             calls ours, as JavaScriptCore's does (WTF's Signals.cpp):
-+//             with MLX_CRASH_TEST_FAULT the report's own fault too;
-+//   blocked   a decoder's worker started by a thread that has every
-+//             signal blocked, whose mask it inherits, runs out of its stack;
-+//   leader    a thread faults after the main thread ended, whose files in
-+//             /proc/self are then empty.
-+const std = @import("std")
-+const crash = @import("std.crash")
-+const thread = @import("std.thread")
-+const thread_os = @import("../../std/src/thread_os.mlx")
-+
-+fn deeper(depth: usize) -> usize {
-+    var padding: [64]usize = undefined
-+    padding[depth % 64] = depth
-+    return deeper(depth + 1) + padding[depth % 64]
-+}
-+
-+fn store(address: usize) -> void { unsafe { @ptrFromInt(*usize, address).* = 1 } }
-+
-+fn rawWorker(argument: usize) -> void { _ = deeper(argument) }
-+
-+export fn silentWaysWorker(argument: usize) -> usize {
-+    thread_os.leaveSignals()
-+    _ = deeper(argument)
-+    thread_os.endExport()
-+    return 0
-+}
-+
-+fn lateWorker(argument: usize) -> void {
-+    // (Until the main thread is gone: /proc/self/maps is then empty.)
-+    var room: [64]u8 = undefined
-+    while std.fs.readFile("/proc/self/maps".pointer, &room, 64) != 0 { _ = std.linux.syscall3(std.linux.SYS_poll, 0, 0, 1) }
-+    store(argument)
-+}
-+
-+fn startWorker() -> void {
-+    var id: u32 = 0
-+    const stack = std.linux.mapAnonymous(1048576)
-+    if !thread_os.startExport(silentWaysWorker, 0, stack + 1048576, &id) { std.linux.exitGroup(3) }
-+    while true {
-+        const seen = @atomicLoad(u32, &id, acquire)
-+        if seen == 0 { break }
-+        thread_os.waitExit(&id, seen, 0, 0)
-+    }
-+}
-+
-+// The kernel's record of a signal's action.
-+const Action = struct {
-+    handler: usize
-+    flags: usize
-+    restorer: usize
-+    mask: usize
-+}
-+
-+var before: Action = undefined
-+
-+fn wrapper(signal: i32, info: usize, context: usize) -> void {
-+    var next: fn(signal: i32, info: usize, context: usize) -> void = undefined
-+    unsafe { next = @ptrFromInt(fn(signal: i32, info: usize, context: usize) -> void, before.handler) }
-+    next(signal, info, context)
-+}
-+
-+fn wrap(signal: usize) -> void {
-+    _ = std.linux.syscall4(std.linux.SYS_rt_sigaction, signal, 0, @intFromPtr(&before), 8)
-+    var action = before
-+    action.handler = @intFromPtr(wrapper)
-+    action.flags = before.flags & ~1073741824
-+    action.mask = 18446744073709551615
-+    _ = std.linux.syscall4(std.linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8)
-+}
-+
-+pub fn main(arguments: [][*]const u8) -> u8 {
-+    _ = crash.install()
-+    const how: u8 = if arguments.length > 1 { arguments[1][0] } else { 0 }
-+    if how == 114 {
-+        var spawned: thread.RawThread = undefined
-+        if thread.spawnRawInto(thread.Start.default(rawWorker, 0), &spawned) != thread.Spawned.started { return 2 }
-+        spawned.join()
-+    } else if how == 101 {
-+        startWorker()
-+    } else if how == 98 {
-+        var every: usize = 18446744073709551615
-+        _ = std.linux.syscall4(std.linux.SYS_rt_sigprocmask, 2, @intFromPtr(&every), 0, 8)
-+        startWorker()
-+    } else if how == 108 {
-+        var spawned: thread.RawThread = undefined
-+        if thread.spawnRawInto(thread.Start.default(lateWorker, 8), &spawned) != thread.Spawned.started { return 2 }
-+        _ = std.linux.syscall1(std.linux.SYS_exit, 0)
-+    } else if how == 119 {
-+        wrap(11)
-+        store(8)
-+    }
-+    return 4
-+}
-diff --git a/tests/threads/decoder_pool_ends.mlx b/tests/threads/decoder_pool_ends.mlx
-new file mode 100644
-index 000000000..d37c21dba
---- /dev/null
-+++ b/tests/threads/decoder_pool_ends.mlx
-@@ -0,0 +1,38 @@
-+// The decoders' pools (std.h264.decode, std.h265.decode) made and ended
-+// at once, as a player that is dropped with its page does: the workers'
-+// stacks, their decoders and the pool itself are given back only when
-+// every worker has ended, one that has not run yet among them (its id
-+// word is written before startExport returns: read as 0, "ended", it
-+// began on memory given back, and the process ended by a fault on a
-+// stack that was gone). argv[1]: how many times (default 200).
-+// tools/check_crash_silent.sh.
-+const std = @import("std")
-+const crash = @import("std.crash")
-+const h264 = @import("std.h264.decode")
-+const h265 = @import("std.h265.decode")
-+
-+pub fn main(arguments: [][*]const u8) -> u8 {
-+    _ = crash.install()
-+    var times: usize = 200
-+    if arguments.length > 1 {
-+        times = 0
-+        var at: usize = 0
-+        while arguments[1][at] != 0 {
-+            times = times * 10 + @intCast(usize, arguments[1][at] - 48)
-+            at += 1
-+        }
-+    }
-+    const allocator = std.heap.allocator()
-+    var turn: usize = 0
-+    while turn < times {
-+        const avc = h264.createPool(allocator, h264.MAX_THREADS)
-+        if avc == null { return 2 }
-+        h264.destroyPool(avc.?)
-+        const hevc = h265.createPool(allocator, h265.MAX_THREADS)
-+        if hevc == null { return 3 }
-+        h265.destroyPool(hevc.?)
-+        turn += 1
-+    }
-+    std.io.println("decoder_pool_ends: every worker ended before its stack went")
-+    return 13
-+}
-diff --git a/tools/check_crash_silent.sh b/tools/check_crash_silent.sh
-new file mode 100755
-index 000000000..3f55e3b09
---- /dev/null
-+++ b/tools/check_crash_silent.sh
-@@ -0,0 +1,100 @@
-+#!/usr/bin/env bash
-+# No fault ends a program without std.crash's report: the ways one once
-+# did (tests/threads/crash_silent_ways.mlx, decoder_pool_ends.mlx), on
-+# Linux:
-+#   - the stack of a std.thread thread, and of a decoder's worker, runs
-+#     out: the report is written on a stack of the thread's own;
-+#   - the same for a worker whose starter had every signal blocked;
-+#   - a handler of another part stands before std.crash's and blocks every
-+#     signal (JavaScriptCore's in Voyager): the report's own fault, at
-+#     each place it is made to fail, is still told;
-+#   - the main thread has ended before the thread that faults: the frames
-+#     have their names all the same;
-+#   - the report's reader has gone (a closed pipe): the crash is kept in
-+#     crashes.log; standard error takes no more bytes for a while (a full
-+#     pipe that does not block): the report comes whole;
-+#   - a decoder's pool made and ended at once waits for its workers, also
-+#     for those that have not run yet (the stack of one was given back
-+#     before it began on it: a fault with no stack to tell it on).
-+#
-+#   tools/check_crash_silent.sh [compiler]
-+set -euo pipefail
-+
-+repo_root=$(cd "$(dirname "$0")/.." && pwd)
-+cd "$repo_root"
-+compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
-+
-+work=$(mktemp -d)
-+trap 'rm -rf -- "$work"' EXIT
-+fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
-+
-+"$compiler" --quiet tests/threads/crash_silent_ways.mlx -o "$work/ways"
-+"$compiler" --quiet tests/threads/decoder_pool_ends.mlx -o "$work/pools"
-+export XDG_STATE_HOME="$work/state"
-+
-+# MODE [VAR=VALUE]: the program's report in MODE.out, its status 139.
-+ways() {
-+    local mode=$1 status=0
-+    shift
-+    env "$@" timeout 30 "$work/ways" "$mode" > "$work/$mode.out" 2>&1 || status=$?
-+    [[ $status -eq 139 ]] || fail "$mode $* ended with $status, not 139" "$work/$mode.out"
-+    # (A report that failed before it had the reason says the number.)
-+    grep -Eq '^ways: crashed: (segmentation fault|signal 11) touching 0x' "$work/$mode.out" || fail "$mode $*: no report" "$work/$mode.out"
-+    [[ $# -gt 0 ]] || grep -q '^  registers r8=.* rip=0x[0-9a-f]* rsp=0x[0-9a-f]*$' "$work/$mode.out" || fail "$mode $*: no registers" "$work/$mode.out"
-+}
-+
-+for mode in raw export blocked; do
-+    ways "$mode"
-+    grep -q '^ways: .*the stack ran out' "$work/$mode.out" || fail "$mode: the report does not say that the stack ran out" "$work/$mode.out"
-+    grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:deeper+0x' "$work/$mode.out" || fail "$mode: the function is not named" "$work/$mode.out"
-+done
-+echo "ok   a thread's and a decoder worker's stack that ran out are reported, with every signal blocked by the starter too"
-+
-+ways leader
-+grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:store+0x' "$work/leader.out" || fail "leader: the function is not named" "$work/leader.out"
-+echo "ok   a fault after the main thread ended has its frames named"
-+
-+ways wrapped
-+grep -q '^  at tests/threads/crash_silent_ways.mlx:[0-9]*:store+0x' "$work/wrapped.out" || fail "wrapped: the function is not named" "$work/wrapped.out"
-+for place in 1 2 3 4 5; do ways wrapped "MLX_CRASH_TEST_FAULT=$place"; done
-+echo "ok   behind a handler that blocks every signal: the report, and the report of one that fails, at each of 5 places"
-+
-+rm -rf "$work/state"
-+status=0
-+"$work/ways" wrapped 2> >(exec true) > /dev/null || status=$?
-+[[ $status -eq 139 ]] || fail "a report nobody reads ended with $status, not 139"
-+grep -q "crash_silent_ways.mlx:[0-9]*:store" "$work/state/mlx/crashes.log" || fail "a report nobody reads is not kept" "$work/state/mlx/crashes.log"
-+python3 - "$work/ways" > "$work/full.out" << 'PY' || fail "the report over a full pipe" "$work/full.out"
-+import fcntl, os, subprocess, sys, time
-+reader, writer = os.pipe()
-+fcntl.fcntl(writer, fcntl.F_SETFL, os.O_NONBLOCK)
-+filler = 0
-+try:
-+    while True:
-+        filler += os.write(writer, b"." * 4096)
-+except BlockingIOError:
-+    pass
-+program = subprocess.Popen([sys.argv[1], "wrapped"], stderr=writer)
-+os.close(writer)
-+time.sleep(0.5)
-+got = b""
-+while True:
-+    piece = os.read(reader, 65536)
-+    if not piece:
-+        break
-+    got += piece
-+text = got[filler:].decode()
-+print(text)
-+sys.exit(0 if program.wait() == 139 and text.startswith("ways: crashed: ") and "main+0x" in text else 1)
-+PY
-+echo "ok   a report whose reader has gone is kept, one to a pipe that was full for half a second is whole"
-+
-+for run in 1 2 3; do
-+    status=0
-+    timeout 60 "$work/pools" 60 > "$work/pools.out" 2>&1 || status=$?
-+    [[ $status -eq 13 ]] || fail "decoder_pool_ends run $run ended with $status, not 13" "$work/pools.out"
-+done
-+status=0
-+timeout 60 taskset -c "$(taskset -pc $$ | sed 's/.*: //; s/[,-].*//')" "$work/pools" 60 > "$work/pools.out" 2>&1 || status=$?
-+[[ $status -eq 13 ]] || fail "decoder_pool_ends on one processor ended with $status, not 13" "$work/pools.out"
-+echo "ok   the pools of std.h264.decode and std.h265.decode made and ended at once, 60 times a run, on every processor and on one"
--- 
-2.43.0
-
-
 From a72b65554c0eacefa1bcd8109329400cae40137e Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:09:59 +0000
-Subject: [PATCH 02/52] std.http: HPACK, HTTP/2's header compression
+Subject: [PATCH 01/56] std.http: HPACK, HTTP/2's header compression
 
 std.http.hpack (RFC 7541) decodes a header block field by field into a
 callback and encodes one into a std.http.buffer: the static table, a
@@ -1965,7 +1193,7 @@ index b7a9faec2..b39699301 100755
 From 2f3a6227ee182efa79a8c56488ed49bd5965a694 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:15:46 +0000
-Subject: [PATCH 03/52] std.http: HTTP/2, the client's side of a connection
+Subject: [PATCH 02/56] std.http: HTTP/2, the client's side of a connection
 
 std.http.http2 (RFC 9113) without a socket: the server's bytes go in, the
 bytes for it come out, what happened to each request is told in callbacks.
@@ -3711,7 +2939,7 @@ index b39699301..8183011ff 100755
 From 141ff99ba63450c4e8bcb9423502d4a4a858a630 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:16:19 +0000
-Subject: [PATCH 04/52] std.x509: a chain that verified is remembered for a
+Subject: [PATCH 03/56] std.x509: a chain that verified is remembered for a
  while
 
 Every connection verified its server's whole chain again: with HTTP/1.1's
@@ -4689,7 +3917,7 @@ index 000000000..5e71e04fe
 From 2dcbc74ab456d3d36f83e021c406de7341134c89 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:16:32 +0000
-Subject: [PATCH 05/52] tests: std.x509's memory is test 830 (820 was taken)
+Subject: [PATCH 04/56] tests: std.x509's memory is test 830 (820 was taken)
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -4751,7 +3979,7 @@ index 8183011ff..4d29d57d8 100755
 From dd20e3ad15151a1c4805d68c6cbc06909d6d709a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:20:18 +0000
-Subject: [PATCH 06/52] std.tls.server: ALPN and tickets
+Subject: [PATCH 05/56] std.tls.server: ALPN and tickets
 
 acceptWith takes options: the protocols the server speaks (the one it
 likes best among those the client offers is chosen, no_application_protocol
@@ -5494,7 +4722,7 @@ index 000000000..65d397380
 From 1db3f666d06b79c7d2fa023fae3d1ffd2562ad55 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:22:11 +0000
-Subject: [PATCH 07/52] std.net: names remembered for their time, a race of a
+Subject: [PATCH 06/56] std.net: names remembered for their time, a race of a
  host's addresses, one wait for many sockets
 
 std.net.dns asks for the A and the AAAA records together (it asked for
@@ -7069,7 +6297,7 @@ index 4d29d57d8..1c16cdf66 100755
 From 8afb3f02fae3a433ac2656a836dafe8f6b196027 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:25:28 +0000
-Subject: [PATCH 08/52] std.http: http1, HTTP/1.1's answers read from pieces of
+Subject: [PATCH 07/56] std.http: http1, HTTP/1.1's answers read from pieces of
  any size
 
 The reader the engine needs: no socket, no waiting; the framing undone,
@@ -7590,7 +6818,7 @@ index 1c16cdf66..a5a3e5ca1 100755
 From 24fbab600fdcb8f4e98759301d3e1625c1ff0c94 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:30:07 +0000
-Subject: [PATCH 09/52] std.http.client: a kept connection the server closed is
+Subject: [PATCH 08/56] std.http.client: a kept connection the server closed is
  replaced without an error
 
 A GET (or another request that may be repeated) that met the end of a
@@ -8167,7 +7395,7 @@ index a5a3e5ca1..b6f51ab1f 100755
 From 811fea44daf467b3092fd097dcedc0dc29c3e041 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:49:55 +0000
-Subject: [PATCH 10/52] std.http.engine: requests side by side for a whole
+Subject: [PATCH 09/56] std.http.engine: requests side by side for a whole
  process, over HTTP/2 and HTTP/1.1
 
 One thread waits for all connections (std.net.poll), a few workers open
@@ -11205,7 +10433,7 @@ index 000000000..bbd6793dd
 From f4b812c25b4a4537b5e8aa914d17088cae68c930 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:52:17 +0000
-Subject: [PATCH 11/52] std.webp: the decoder five times as fast, the same
+Subject: [PATCH 10/56] std.webp: the decoder five times as fast, the same
  pixels
 
 The loop filter, the predictions and inverse transforms, the upsampling
@@ -15061,7 +14289,7 @@ index d73a9fa88..dc9c4276d 100644
 From 2fd5bca839b76a4de95ea43703e7749bbed444f3 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:54:13 +0000
-Subject: [PATCH 12/52] std.tls: a session is taken up again (setResumption)
+Subject: [PATCH 11/56] std.tls: a session is taken up again (setResumption)
 
 A connection to a host met before offers the session the server gave the
 last one: TLS 1.3 by a ticket used once, with a new key exchange, TLS 1.2
@@ -18687,7 +17915,7 @@ index 000000000..866367f82
 From 75c707c2ff27a54e9930598a3abc883c8109442a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:55:55 +0000
-Subject: [PATCH 13/52] std.http.engine: a new connection takes up the TLS
+Subject: [PATCH 12/56] std.http.engine: a new connection takes up the TLS
  session of the last
 
 secure.Visit says whose visit a connection is: the origin's partition
@@ -18960,7 +18188,7 @@ index 80b0d2190..16492de56 100755
 From 30360ca3a42401533c1da00dbf502573be0155e2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:57:07 +0000
-Subject: [PATCH 14/52] std.http.coding: gzip and deflate undone while an
+Subject: [PATCH 13/56] std.http.coding: gzip and deflate undone while an
  answer comes
 
 For those who read bodies in pieces, as std.http.engine gives them:
@@ -19417,7 +18645,7 @@ index 16492de56..1673bfe43 100755
 From f0dccafa2bea6ee1c926ca3c604f58ca04c2cb78 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 01:57:17 +0000
-Subject: [PATCH 15/52] webkit port: the profile's end lets go of TLS sessions
+Subject: [PATCH 14/56] webkit port: the profile's end lets go of TLS sessions
  and verified chains
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -19469,7 +18697,7 @@ index 9c12a4f8c..597760e67 100644
 From 80f41116f4a2c0d79509fcd06260dc4516640cfa Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:05:09 +0000
-Subject: [PATCH 16/52] std.tls.handshake: sends what the server waits for
+Subject: [PATCH 15/56] std.tls.handshake: sends what the server waits for
  before it waits
 
 After a HelloRetryRequest and in TLS 1.2 the loop over blocking functions
@@ -19578,7 +18806,7 @@ index a9c9affd7..79be7c1e3 100644
 From 1b1a7ac19da7b674b2c05cde3f59e810ab014426 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:06:01 +0000
-Subject: [PATCH 17/52] std.jpeg: the decoder six to twelve times as fast, and
+Subject: [PATCH 16/56] std.jpeg: the decoder six to twelve times as fast, and
  decoding at 1/2, 1/4, 1/8
 
 The inverse DCT, the fancy upsampling and the colours work on several
@@ -21430,7 +20658,7 @@ index dc9c4276d..e5e3e64b3 100644
 From 652bbb39096cc60d7687527af076a9b8300f7766 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:23:46 +0000
-Subject: [PATCH 18/52] std.http.http2: an answer whose bytes are all there is
+Subject: [PATCH 17/56] std.http.http2: an answer whose bytes are all there is
  whole, reset or not
 
 Servers (node's among them) sometimes reset a stream once all of the
@@ -21544,7 +20772,7 @@ index 9c4a35be0..9e16130c3 100644
 From 5a00cbd9c9cb20e7a2996d4ea05d058ae665f858 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:26:39 +0000
-Subject: [PATCH 19/52] std.tls: TLS 1.2's ticket goes with a session id in any
+Subject: [PATCH 18/56] std.tls: TLS 1.2's ticket goes with a session id in any
  dress
 
 Without the dress for middleboxes (setMiddleboxes, which only tests turn
@@ -21601,7 +20829,7 @@ index 322df661f..06a20d60b 100755
 From ef31b655b478df9fa3cc2536339af626416204d7 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:26:42 +0000
-Subject: [PATCH 20/52] std.tls: TLS 1.2 sends data a round trip earlier
+Subject: [PATCH 19/56] std.tls: TLS 1.2 sends data a round trip earlier
  (setFalseStart)
 
 A whole handshake of TLS 1.2 waited for the server's Finished before the
@@ -21929,7 +21157,7 @@ index 000000000..d92132863
 From e48cb22313b7c9fe404f31b4a0bb67b7f7829f07 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:11 +0000
-Subject: [PATCH 21/52] std.crypto.machine: products, AES, GHASH, ChaCha20,
+Subject: [PATCH 20/56] std.crypto.machine: products, AES, GHASH, ChaCha20,
  Poly1305 and SHA in the processor's own instructions
 
 For x86-64: Montgomery's products modulo P-256's and P-384's primes and
@@ -24964,7 +24192,7 @@ index 000000000..6848e90b6
 From 26b0d83b4692baddf71d4598b6b8fc38b14df206 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:13 +0000
-Subject: [PATCH 22/52] std.crypto: ECDSA, ECDH, X25519, Ed25519 and RSA up to
+Subject: [PATCH 21/56] std.crypto: ECDSA, ECDH, X25519, Ed25519 and RSA up to
  two hundred times as fast
 
 Verifying on P-256 took 20 ms of a 2.1 GHz Xeon and takes 0.1, on P-384
@@ -28245,7 +27473,7 @@ index 45fc32c18..3c00cd38a 100644
 From 273ab94ba2cf792e2b7173663d1c8c06e3c57012 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:27:15 +0000
-Subject: [PATCH 23/52] std.aes, std.sha1, std.sha2, std.crypto.gcm and chacha:
+Subject: [PATCH 22/56] std.aes, std.sha1, std.sha2, std.crypto.gcm and chacha:
  twenty to a hundred and sixty times as fast
 
 In the processor's instructions (std.crypto.machine) where it has them. A
@@ -29541,7 +28769,7 @@ index 61865b3dd..b097e0b02 100644
 From 730149d1c3c408e1e78c0525b96fdeb4f30df6ee Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:28:09 +0000
-Subject: [PATCH 24/52] std.http.engine: an answer over TLS is read where the
+Subject: [PATCH 23/56] std.http.engine: an answer over TLS is read where the
  client opened it
 
 Every piece was copied out of the TLS client's buffer into the engine's
@@ -29625,7 +28853,7 @@ index 17289b5bd..4ab0ed02f 100644
 From 9ff677c81d636fa186525ce105eafe32f177fef5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:28:28 +0000
-Subject: [PATCH 25/52] std.flate: inflate twice as fast; std.crc: Adler-32 by
+Subject: [PATCH 24/56] std.flate: inflate twice as fast; std.crc: Adler-32 by
  words
 
 The fast loop fills a word of 64 bits at a time and decodes literals,
@@ -30206,7 +29434,7 @@ index 1145c8c6c..4317e2002 100644
 From 1fef234214b174845062f15bf60d036288437249 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:33:40 +0000
-Subject: [PATCH 26/52] docs: std.tls's sessions name test 833
+Subject: [PATCH 25/56] docs: std.tls's sessions name test 833
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -30236,7 +29464,7 @@ index 3c2573019..b5432f87b 100644
 From a8981130212dd3c9df6eb4ee7ea8ebfb27bd36ea Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:38:06 +0000
-Subject: [PATCH 27/52] tests: std.crypto against OpenSSL, Wycheproof and
+Subject: [PATCH 26/56] tests: std.crypto against OpenSSL, Wycheproof and
  itself, and under valgrind for its secrets
 
 Test 840 runs the processor's instructions and the Mlx code beside them
@@ -31929,7 +31157,7 @@ index 000000000..da6caf83a
 From ab07e419efc5bdb004768cadd749ea140b7469bc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:38:16 +0000
-Subject: [PATCH 28/52] docs: std.crypto.machine, how it is built and how it is
+Subject: [PATCH 27/56] docs: std.crypto.machine, how it is built and how it is
  checked
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -32039,7 +31267,7 @@ index a2f22a4be..1e5e844f0 100644
 From 0cee7f8b90bab0a5e38df9975f35a019a5f8d6a6 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:43:24 +0000
-Subject: [PATCH 29/52] std.http.engine: a server's streams at once are known
+Subject: [PATCH 28/56] std.http.engine: a server's streams at once are known
  to its next connection
 
 A server that takes few streams at once (MAX_CONCURRENT_STREAMS below
@@ -32318,7 +31546,7 @@ index bbd6793dd..1873b4ca4 100644
 From 29b67027019d5d82faeb9d99fe10107e23d94b25 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:50:59 +0000
-Subject: [PATCH 30/52] std.png: the decoder three to seven times as fast;
+Subject: [PATCH 29/56] std.png: the decoder three to seven times as fast;
  std.pixels
 
 The filters are undone eight bytes at a time (Paeth a pixel at a time, in
@@ -33417,7 +32645,7 @@ index 4ec746aa0..0b1f67355 100644
 From bae9f811239a38084f240fe88ec5950ddc1f48e8 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:00 +0000
-Subject: [PATCH 31/52] std.jpeg: header and decodeWords; reduced sizes exact
+Subject: [PATCH 30/56] std.jpeg: header and decodeWords; reduced sizes exact
  out of range too
 
 header tells the size and the EXIF orientation from as much of a file as
@@ -33831,7 +33059,7 @@ index 977ad0a01..f5331ed3e 100644
 From 3acc586354001430809b756c5865889049639357 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:01 +0000
-Subject: [PATCH 32/52] std.webp: header, decodeWords, and an animation's
+Subject: [PATCH 31/56] std.webp: header, decodeWords, and an animation's
  frames one at a time
 
 decodeWords decodes into the caller's memory as premultiplied words. A
@@ -34470,7 +33698,7 @@ index e5e3e64b3..81a881016 100644
 From 4b6debfa0e2da6e695042436f1f403051eacb844 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 02:51:02 +0000
-Subject: [PATCH 33/52] tests: 841, pictures' sizes from their first bytes,
+Subject: [PATCH 32/56] tests: 841, pictures' sizes from their first bytes,
  words, reduced sizes
 
 And std.pixels in the library's reference and overview.
@@ -34994,7 +34222,7 @@ index 9b4a8f86c..7f551d912 100755
 From 4f6cc3e1c8d5fe0c6cf303186dc90572995b1a33 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:00:26 +0000
-Subject: [PATCH 34/52] std.pixels: what is opaque by its header, and pictures
+Subject: [PATCH 33/56] std.pixels: what is opaque by its header, and pictures
  still coming
 
 Header.opaque says that a format has nothing see-through (JPEG, lossy
@@ -35320,7 +34548,7 @@ index 714a59dff..5baf0be94 100644
 From 8765430c56e49fe74fc3b36f91ab9ac113863516 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:12:21 +0000
-Subject: [PATCH 35/52] webkit port: requests side by side, HTTP/2, and a main
+Subject: [PATCH 34/56] webkit port: requests side by side, HTTP/2, and a main
  thread that is not held up
 
 The network of the port was six sessions of std.http.client on six
@@ -38599,7 +37827,7 @@ index a18dda23c..d946665d4 100644
 From 07fbf37a962342d822f336a40355e92fda1b95cb Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:13:08 +0000
-Subject: [PATCH 36/52] webkit port: the network check has a page of many
+Subject: [PATCH 35/56] webkit port: the network check has a page of many
  requests, over both HTTPs
 
 crowd.html: three hundred scripts, sixty short answers beside an endless
@@ -38905,7 +38133,7 @@ index 000000000..26d47e4ed
 From 749d1ff3bab440c36394e7dd39d5f04856b64b18 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 03:13:09 +0000
-Subject: [PATCH 37/52] docs: std.http.engine and what is under it, std.net's
+Subject: [PATCH 36/56] docs: std.http.engine and what is under it, std.net's
  names, race and poll
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
@@ -39021,7 +38249,7 @@ index c0319c026..ce93a1e04 100644
 From 07bb144f7896b343ffb7e3b44eab8d8f72a32ccc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:14:58 +0000
-Subject: [PATCH 38/52] PORT.md: how many requests at once are checked
+Subject: [PATCH 37/56] PORT.md: how many requests at once are checked
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
@@ -39053,7 +38281,7 @@ index 8540e3dcd..2121c9bb7 100644
 From 20ef803e30bc107d27aca25c2fd145148d742d62 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:03 +0000
-Subject: [PATCH 39/52] webkit port: pictures are decoded when they are
+Subject: [PATCH 38/56] webkit port: pictures are decoded when they are
  painted, not on the main thread
 
 A picture's size, orientation and whether it moves come from its first
@@ -40474,7 +39702,7 @@ index 000000000..a80760ef7
 From 298c1e5f7bdc2093d456f4920638e1a552efb487 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:04 +0000
-Subject: [PATCH 40/52] webkit port: how much of files and decoded pictures is
+Subject: [PATCH 39/56] webkit port: how much of files and decoded pictures is
  kept in memory
 
 WebCore's memory cache is as large as WebKit2 makes it for a browser, not
@@ -40573,7 +39801,7 @@ index f4be99865..8516f0556 100644
 From 8619b6179015bff30a79a19ff015efda48aee829 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:05 +0000
-Subject: [PATCH 41/52] webkit port: the network check has a page of pictures
+Subject: [PATCH 40/56] webkit port: the network check has a page of pictures
 
 Every format, sizes known before the file is all there (the test server's
 ?slowly), pictures that are cut off or none, and an animation's frames.
@@ -41193,7 +40421,7 @@ index 2b9f691a3..198966ec6 100644
 From d9de95ad697f6a0bf92ff06c912995ac6cddd1cc Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:15:28 +0000
-Subject: [PATCH 42/52] PORT.md: the passage on the network's check stands with
+Subject: [PATCH 41/56] PORT.md: the passage on the network's check stands with
  the network
 
 The last commit put it into the middle of the one on downloads.
@@ -41241,7 +40469,7 @@ index 2121c9bb7..cde5519ce 100644
 From 2f89763d546472a0e87f2ff97fe5e3a5c437b8b5 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:16:05 +0000
-Subject: [PATCH 43/52] PORT.md: when, where and how large pictures are
+Subject: [PATCH 42/56] PORT.md: when, where and how large pictures are
  decoded, and what is kept
 
 This describes 20ef803e3 and 298c1e5f7. (The commit that 20ef803e3's
@@ -41349,7 +40577,7 @@ index cde5519ce..25234409a 100644
 From f7d05357ccf4957194ee1c167fd9b9e758281829 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 04:18:57 +0000
-Subject: [PATCH 44/52] std.http.client: a PUT is not sent twice
+Subject: [PATCH 43/56] std.http.client: a PUT is not sent twice
 
 A kept connection that ends without an answer has its request asked again
 on another since 24fbab600, a PUT's and a DELETE's too, as RFC 9110 9.2.2
@@ -41443,7 +40671,7 @@ index 7f551d912..a523f91bb 100755
 From 5da8f5964143d1f96ff2da79d8db2b621a0d9b95 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 05:27:54 +0000
-Subject: [PATCH 45/52] webkit port: requests that wait for an answer to be
+Subject: [PATCH 44/56] webkit port: requests that wait for an answer to be
  stored hold no worker
 
 A request for a URL whose answer is on its way to the HTTP cache's files
@@ -41755,7 +40983,7 @@ index a523f91bb..8c88945d3 100755
 From 82e3d2565b4dfb8d3b3fb149796625936794d1a2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 05:29:27 +0000
-Subject: [PATCH 46/52] std.http.engine: an answer cut by a reset is not a
+Subject: [PATCH 45/56] std.http.engine: an answer cut by a reset is not a
  whole one
 
 A body of HTTP/1.1 without a length goes on to the connection's end. A
@@ -41935,7 +41163,7 @@ index 1873b4ca4..b7ae0d5e1 100644
 From accdb57cd1e8bec2dc6665e6fb8eaa90a719bdb4 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 05:31:06 +0000
-Subject: [PATCH 47/52] std.http.engine: a POST is not sent twice when the
+Subject: [PATCH 46/56] std.http.engine: a POST is not sent twice when the
  server says nothing
 
 A server that agreed on HTTP/2, took the request and closed before its
@@ -42112,7 +41340,7 @@ index b7ae0d5e1..e464d37fe 100644
 From 2539c6339f281af3ef9ec3c88eae5a3bd183d804 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 05:35:43 +0000
-Subject: [PATCH 48/52] std.tls: a handshake message in tiny records is not
+Subject: [PATCH 47/56] std.tls: a handshake message in tiny records is not
  copied for each of them
 
 A message that was not whole yet was moved onto itself for every record
@@ -42225,7 +41453,7 @@ index 8c88945d3..235c2ffec 100755
 From 11019429630611bc9023d02015da2b0d11b0b491 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 05:37:29 +0000
-Subject: [PATCH 49/52] std.http.secure: a handshake that trickles in is given
+Subject: [PATCH 48/56] std.http.secure: a handshake that trickles in is given
  up
 
 Each wait for the server had a limit, the handshake none: a server that
@@ -42364,7 +41592,7 @@ index 23c653bf3..5b4d15808 100644
 From 346ca0353ae036bb48ad70bd3c002a1209e0b4ec Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 06:22:38 +0000
-Subject: [PATCH 50/52] tools/check_crypto.sh asks what no random question
+Subject: [PATCH 49/56] tools/check_crypto.sh asks what no random question
  comes to
 
 The verifiers were damaged in 35 places and the check asked: 20 of the
@@ -42888,7 +42116,7 @@ index da6caf83a..a3d9e436f 100644
 From 5c4cc0288e8b76b5f1e9b68108d63dfeb072ccfd Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 06:36:14 +0000
-Subject: [PATCH 51/52] tests: 843, HTTP/2 under a server that means harm
+Subject: [PATCH 50/56] tests: 843, HTTP/2 under a server that means harm
 
 Four hundred connections of made up frames, with requests opened, read,
 reprioritized and cancelled meanwhile, a bit turned here and there and
@@ -43430,7 +42658,7 @@ index 235c2ffec..69d1097bd 100755
 From 9d165f53a88acc3e385c53b85d730f88d0d4072a Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 06:38:18 +0000
-Subject: [PATCH 52/52] webkit port: a redirect to another origin takes no
+Subject: [PATCH 51/56] webkit port: a redirect to another origin takes no
  Authorization along
 
 A request that was sent on to another origin kept its Authorization and
@@ -43587,6 +42815,1884 @@ index 198966ec6..19a03e040 100644
          } else if same(target, "/cookies") {
              var cookie: []const u8 = "(none)"
              _ = headerOf(head, "Cookie", folded[0..4096], &cookie)
+-- 
+2.43.0
+
+
+From 8035b2fc5da73b03ddd8cb9907f3bdaefb74e6e2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:36:03 +0000
+Subject: [PATCH 52/56] webkit port: the browser does not end itself above 3 GB
+
+Since the process's memory is looked at every 30 seconds (298c1e5f7),
+WebKit2's limit for the process of one tab in the background stood for the
+whole browser: with all its tabs above 3 GB together, or with one page that
+held as much, it aborted, however much memory the machine had left. The
+page grown holds 3.25 GB; webcore-dump --memory-poll looks more often.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  3 ++-
+ projects/webkit/port/embed/MlxProfile.cpp     |  8 ++++++--
+ .../webkit/tests/network/expected/grown.txt   |  3 +++
+ projects/webkit/tests/network/pages.txt       |  1 +
+ projects/webkit/tests/network/site/grown.html | 19 +++++++++++++++++++
+ projects/webkit/tests/webcore-dump.cpp        | 17 +++++++++++++++--
+ tools/check_webkit_mlx_network.sh             |  5 +++++
+ 7 files changed, 51 insertions(+), 5 deletions(-)
+ create mode 100644 projects/webkit/tests/network/expected/grown.txt
+ create mode 100644 projects/webkit/tests/network/site/grown.html
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 25234409a..6ecd10b8a 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1330,7 +1330,8 @@ machine's memory but 3 GB where there is as much
+ (`MemoryPressureHandler`, every 30 s), or less than a tenth of the
+ machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+ every 5 s), WebCore gives back what it can make again, decoded pictures
+-first.
++first. The process never ends itself for its size, as WebKit2's processes
++of one tab do above 3 GB: it is the whole browser.
+ 
+ ### Fonts and text
+ 
+diff --git a/projects/webkit/port/embed/MlxProfile.cpp b/projects/webkit/port/embed/MlxProfile.cpp
+index 8516f0556..1f602be3d 100644
+--- a/projects/webkit/port/embed/MlxProfile.cpp
++++ b/projects/webkit/port/embed/MlxProfile.cpp
+@@ -76,8 +76,12 @@ static void boundMemory()
+         releaseMemory(critical, synchronous);
+     });
+     // (All the tabs are this one process's: half of a large machine's
+-    // memory is what WebKit2's rules for one tab's process are held to.)
+-    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, std::nullopt, 30_s));
++    // memory is what WebKit2's rules for one tab's process are held to.
++    // Those also end the process of a tab that stays above 3 GB. This one
++    // is the whole browser, so it never ends itself: the limit for that,
++    // which stands where none is given, is beyond any machine's memory.)
++    static constexpr double beyondAnyMemory = 1 << 20;
++    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, beyondAnyMemory, 30_s));
+     pressure.setShouldUsePeriodicMemoryMonitor(true);
+     pressure.install();
+ 
+diff --git a/projects/webkit/tests/network/expected/grown.txt b/projects/webkit/tests/network/expected/grown.txt
+new file mode 100644
+index 000000000..864efa38d
+--- /dev/null
++++ b/projects/webkit/tests/network/expected/grown.txt
+@@ -0,0 +1,3 @@
++url http://127.0.0.1:PORT/grown.html
++title grown done
++13 parts held, the last full of 13
+diff --git a/projects/webkit/tests/network/pages.txt b/projects/webkit/tests/network/pages.txt
+index 0760763be..112a9247b 100644
+--- a/projects/webkit/tests/network/pages.txt
++++ b/projects/webkit/tests/network/pages.txt
+@@ -32,6 +32,7 @@ secure-websocket https:/websocket.html websocket done
+ crypto /crypto.html crypto done
+ crypto-rsa /crypto-rsa.html crypto rsa done
+ pictures /pictures.html pictures done
++grown /grown.html grown done
+ download /download.html download done
+ download-type /download-type.html download type done
+ download-post /download-post.html
+diff --git a/projects/webkit/tests/network/site/grown.html b/projects/webkit/tests/network/site/grown.html
+new file mode 100644
+index 000000000..2424184bb
+--- /dev/null
++++ b/projects/webkit/tests/network/site/grown.html
+@@ -0,0 +1,19 @@
++<!DOCTYPE html>
++<!-- A page that holds 3.25 GB while the process's memory is looked at each
++     second (webcore-dump's memory-poll): the browser, whose tabs are all in
++     this one process, goes on. WebKit2 ends a tab's process above 3 GB. -->
++<title>grown</title>
++<pre id="out">none</pre>
++<script>
++const held = [];
++for (let k = 0; k < 13; ++k)
++    held.push(new Uint8Array(256 * 1024 * 1024).fill(k + 1));
++let seconds = 0;
++const timer = setInterval(() => {
++    if (++seconds < 4)
++        return;
++    clearInterval(timer);
++    document.getElementById("out").textContent = `${held.length} parts held, the last full of ${held[12][256 * 1024 * 1024 - 1]}`;
++    document.title = "grown done";
++}, 1000);
++</script>
+diff --git a/projects/webkit/tests/webcore-dump.cpp b/projects/webkit/tests/webcore-dump.cpp
+index 11bb51c48..c041843c8 100644
+--- a/projects/webkit/tests/webcore-dump.cpp
++++ b/projects/webkit/tests/webcore-dump.cpp
+@@ -3,7 +3,7 @@
+ // (DumpRenderTree's externalRepresentation, RenderTreeAsText.cpp), and
+ // painted (M4).
+ //
+-//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
++//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
+ //                  [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]...
+ //                  [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL
+ //
+@@ -61,6 +61,10 @@
+ // several files), as Voyager's chooser would; the page's scripts then do
+ // what they do with the files (a form sent, FileReader, FormData).
+ //
++// --memory-poll SECONDS looks that often, not every 30 seconds, how much
++// memory the process has taken (WTF's MemoryPressureHandler, which the
++// port's MlxProfile sets up).
++//
+ // --test runs the page as WebKitTestRunner runs a layout test of its own
+ // (the testRunner object below: dumpAsText, waitUntilDone, notifyDone),
+ // and prints what it prints: the console's messages, then the text of the
+@@ -153,6 +157,7 @@
+ #include <unistd.h>
+ #include <wtf/FileSystem.h>
+ #include <wtf/MainThread.h>
++#include <wtf/MemoryPressureHandler.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/text/CString.h>
+ #include <wtf/text/MakeString.h>
+@@ -186,7 +191,7 @@ static void dumpInlineBoxes(const RenderElement& root)
+ 
+ static int usage()
+ {
+-    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
++    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
+     return 2;
+ }
+ 
+@@ -774,6 +779,7 @@ int main(int argc, char** argv)
+     int tolerance = 2;
+     long allowed = 0;
+     double timeout = 60;
++    double memoryPoll = 0;
+     Vector<const char*> fonts;
+     const char* target = nullptr;
+     const char* scheme = nullptr;
+@@ -822,6 +828,8 @@ int main(int argc, char** argv)
+             profile = argv[++i];
+         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc)
+             timeout = atof(argv[++i]);
++        else if (!strcmp(argv[i], "--memory-poll") && i + 1 < argc)
++            memoryPoll = atof(argv[++i]);
+         else if (!strcmp(argv[i], "--downloads") && i + 1 < argc)
+             downloads = argv[++i];
+         else if (!strcmp(argv[i], "--download-pause-at") && i + 1 < argc)
+@@ -881,6 +889,11 @@ int main(int argc, char** argv)
+         }
+     }
+     MlxProfile::open(profileDirectory, profileDirectory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(profileDirectory, "cache"_s));
++    if (memoryPoll > 0) {
++        auto& pressure = MemoryPressureHandler::singleton();
++        pressure.setMemoryFootprintPollIntervalForTesting(Seconds(memoryPoll));
++        pressure.setShouldUsePeriodicMemoryMonitor(true);
++    }
+ 
+     // --scheme: the test scheme, every URL asked of it noted.
+     static Vector<String> schemeRequests;
+diff --git a/tools/check_webkit_mlx_network.sh b/tools/check_webkit_mlx_network.sh
+index 1b4c1f5f9..bf29cf1c0 100755
+--- a/tools/check_webkit_mlx_network.sh
++++ b/tools/check_webkit_mlx_network.sh
+@@ -55,6 +55,10 @@
+ # later persist-read.html, in a second run, sends only the first
+ # (cookies-set.txt, cookies-kept.txt).
+ #
++# Much memory (site/grown.html, PORT.md "Images"): a page that holds 3.25 GB
++# while the process's memory is looked at each second does not end the
++# browser. (It needs a machine with that much to spare.)
++#
+ # Many requests (crowd.html, PORT.md "Network"): tools/http-test-server's
+ # crowd.mlx serves it over HTTP/1.1 (page crowd) and over HTTP/2 (page
+ # crowd-http2) with the servers of std.http.engine's tests: three hundred
+@@ -156,6 +160,7 @@ while read -r name path wait; do
+         download-large) extra+=(--download-pause-at 1048576) ;;
+         download-cancel) extra+=(--download-cancel-at 1048576) ;;
+         upload) extra=(--upload "$network/uploads/upload-a.txt") ;;
++        grown) extra=(--memory-poll 1) ;;
+         upload-*) extra=(--upload "$network/uploads/upload-a.txt" --upload "$network/uploads/upload-b.txt") ;;
+     esac
+     dump "$url" "${scheme[@]}" "${extra[@]}" ${wait:+--wait-title "$wait"} | sed -e "s/127\.0\.0\.1:\($port\|$tls_port\)/127.0.0.1:PORT/g" -e 's/WebKitFormBoundary[A-Za-z0-9]*/WebKitFormBoundary/g' -e 's/[[:space:]]*$//' > "$work/$name.txt"
+-- 
+2.43.0
+
+
+From 76917286a33b80f3ed76afb4e208f746efc718a6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 07:36:04 +0000
+Subject: [PATCH 53/56] webkit port: an animation larger than 8K is no picture
+
+An animated WebP is decoded onto canvases as large as its header says, and
+some five of them are there while it plays: an animation of 300 x 200 whose
+header claimed 6000 x 6000 pixels took 770 MB, and a header may claim 2 GB
+for each canvas. One is at most 2^25 pixels now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                           |   4 +++-
+ .../platform/image-decoders/MlxImageDecoder.cpp   |  10 ++++++++++
+ .../webkit/tests/network/expected/pictures.txt    |   1 +
+ projects/webkit/tests/network/make_pictures.py    |  11 +++++++++++
+ projects/webkit/tests/network/site/pictures.html  |   4 ++--
+ .../webkit/tests/network/site/pictures/vast.webp  | Bin 0 -> 188 bytes
+ 6 files changed, 27 insertions(+), 3 deletions(-)
+ create mode 100644 projects/webkit/tests/network/site/pictures/vast.webp
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index 6ecd10b8a..ffade7909 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1331,7 +1331,9 @@ machine's memory but 3 GB where there is as much
+ machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+ every 5 s), WebCore gives back what it can make again, decoded pictures
+ first. The process never ends itself for its size, as WebKit2's processes
+-of one tab do above 3 GB: it is the whole browser.
++of one tab do above 3 GB: it is the whole browser. An animation's canvas
++is at most 8K video's (2^25 pixels): some five of them are there while it
++plays, and a header may claim 2 GB for each.
+ 
+ ### Fonts and text
+ 
+diff --git a/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp b/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
+index a33d19e52..796904dd3 100644
+--- a/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
++++ b/projects/webkit/port/platform/image-decoders/MlxImageDecoder.cpp
+@@ -7,6 +7,12 @@
+ 
+ namespace WebCore {
+ 
++// The largest animation: a canvas as large as a picture of 8K video. Some
++// five of its canvases are there while it plays (the decoder's two, the
++// frames that are shown and to come), and a file of a few hundred bytes may
++// claim one of 2 GB.
++static constexpr uint64_t mostAnimatedPixels = 1 << 25;
++
+ MlxImageDecoder::MlxImageDecoder(uint32_t format, ASCIILiteral extension, AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
+     : ScalableImageDecoder(alphaOption, gammaAndColorProfileOption)
+     , m_format(format)
+@@ -31,6 +37,10 @@ void MlxImageDecoder::tryDecodeSize(bool allDataReceived)
+         setFailed();
+         return;
+     }
++    if (facts.animated && static_cast<uint64_t>(facts.width) * facts.height > mostAnimatedPixels) {
++        setFailed();
++        return;
++    }
+     m_orientation = ImageOrientation(static_cast<int>(facts.orientation));
+     m_isAnimated = facts.animated;
+     setSize(IntSize(static_cast<int>(facts.width), static_cast<int>(facts.height)));
+diff --git a/projects/webkit/tests/network/expected/pictures.txt b/projects/webkit/tests/network/expected/pictures.txt
+index debdb0468..65054892b 100644
+--- a/projects/webkit/tests/network/expected/pictures.txt
++++ b/projects/webkit/tests/network/expected/pictures.txt
+@@ -49,6 +49,7 @@ cut.jpg: loaded 900x600
+   smaller 254,0,0,255 127,255,129,255 128,128,128,255 128,128,128,255
+   bitmap 900x600 254,0,0,255 127,255,129,255 128,128,128,255 128,128,128,255
+ no.png: no picture
++vast.webp: no picture
+ missing.png: no picture
+ moving.webp: loaded 64x64, showed 255,0,0,255 then 0,255,0,255 then 0,0,255,255
+ large.jpg, slowly: 900x600, complete false before it was there, then loaded 254,0,0,255 127,255,129,255 191,191,255,255 240,200,14,255
+diff --git a/projects/webkit/tests/network/make_pictures.py b/projects/webkit/tests/network/make_pictures.py
+index 8459ad800..4bc905b41 100644
+--- a/projects/webkit/tests/network/make_pictures.py
++++ b/projects/webkit/tests/network/make_pictures.py
+@@ -30,6 +30,16 @@ def quarters(width, height, see_through=True):
+     return ground.convert("RGB")
+ 
+ 
++def vast(animation, out):
++    """The animation, whose header (VP8X) now claims 6000 x 6000 pixels."""
++    with open(animation, "rb") as file:
++        whole = bytearray(file.read())
++    assert whole[12:16] == b"VP8X"
++    whole[24:30] = 2 * (6000 - 1).to_bytes(3, "little")
++    with open(out, "wb") as file:
++        file.write(whole)
++
++
+ def main():
+     os.makedirs(SITE, exist_ok=True)
+ 
+@@ -50,6 +60,7 @@ def main():
+     quarters(48, 48).save(path("icon.ico"), sizes=[(16, 16), (48, 48)])
+     frames = [Image.new("RGB", (64, 64), colour) for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
+     frames[0].save(path("moving.webp"), save_all=True, append_images=frames[1:], duration=60, loop=0, lossless=True)
++    vast(path("moving.webp"), path("vast.webp"))
+     quarters(900, 600).save(path("large.webp"), lossless=True, exact=True)
+     quarters(900, 600, False).save(path("large.jpg"), quality=60)
+     with open(path("large.jpg"), "rb") as file:
+diff --git a/projects/webkit/tests/network/site/pictures.html b/projects/webkit/tests/network/site/pictures.html
+index 0d719fb94..f9863b67b 100644
+--- a/projects/webkit/tests/network/site/pictures.html
++++ b/projects/webkit/tests/network/site/pictures.html
+@@ -3,7 +3,7 @@
+      each format's size and pixels as a canvas reads them, drawn as they
+      are, decoded beforehand (decode(): on a decoding thread), smaller, and
+      as an ImageBitmap that is not premultiplied; files that are no
+-     pictures or are cut off; an animation; and a file that comes slowly, whose size is
++     pictures, claim to be vast or are cut off; an animation; and a file that comes slowly, whose size is
+      known, and whose upper rows are there, before the rest of it is. -->
+ <title>pictures</title>
+ <pre id="out"></pre>
+@@ -75,7 +75,7 @@ async function showMoving(name) {
+ }
+ 
+ (async () => {
+-    for (const name of ["a.png", "palette.png", "lossless.webp", "alpha.webp", "lossy.webp", "baseline.jpg", "progressive.jpg", "turned.jpg", "icon.ico", "large.webp", "large.jpg", "cut.jpg", "no.png", "missing.png"])
++    for (const name of ["a.png", "palette.png", "lossless.webp", "alpha.webp", "lossy.webp", "baseline.jpg", "progressive.jpg", "turned.jpg", "icon.ico", "large.webp", "large.jpg", "cut.jpg", "no.png", "vast.webp", "missing.png"])
+         await show(name);
+     await showMoving("moving.webp");
+     for (const name of ["large.jpg", "a.png", "lossy.webp"])
+diff --git a/projects/webkit/tests/network/site/pictures/vast.webp b/projects/webkit/tests/network/site/pictures/vast.webp
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1710914858666b5f35676be9c3f9013964d245f
+GIT binary patch
+literal 188
+zcmWIYbaUInz`zjh>J$(bU=hIuWHSMAzBmXu`g!`Y0eKMM=;!OE0pl>(Gk}l{P&rVa
+q4?j>`-~IqU1G~WA{(tOBi~chLbz@b}fU5q&{|=JW3tapURSy7YAR;yZ
+
+literal 0
+HcmV?d00001
+
+-- 
+2.43.0
+
+
+From 5aea83774314d175cd3d8ad5f0f4a595c3257339 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 08:32:35 +0000
+Subject: [PATCH 54/56] webkit port: pictures asked for last are decoded first
+
+Of a page scrolled fast every picture that came by was asked for, and the
+ones in view at the end waited for all of them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ .../platform/image-decoders/MlxPicture.cpp    | 58 ++++++++++++++++---
+ .../port/platform/image-decoders/MlxPicture.h |  5 +-
+ 2 files changed, 54 insertions(+), 9 deletions(-)
+
+diff --git a/projects/webkit/port/platform/image-decoders/MlxPicture.cpp b/projects/webkit/port/platform/image-decoders/MlxPicture.cpp
+index 77187a47d..4c116867f 100644
+--- a/projects/webkit/port/platform/image-decoders/MlxPicture.cpp
++++ b/projects/webkit/port/platform/image-decoders/MlxPicture.cpp
+@@ -6,9 +6,11 @@
+ #include <wtf/Condition.h>
+ #include <wtf/FastMalloc.h>
+ #include <wtf/HashMap.h>
++#include <wtf/MonotonicTime.h>
+ #include <wtf/NeverDestroyed.h>
+ #include <wtf/NumberOfCores.h>
+ #include <wtf/StdLibExtras.h>
++#include <wtf/Vector.h>
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkColorSpace.h>
+ #include <skia/core/SkImageGenerator.h>
+@@ -202,24 +204,66 @@ SkBitmap MlxPicture::bitmap()
+     return m_bitmap;
+ }
+ 
++namespace {
++
++// A thread that waits to decode a picture: asked for as the ORDER-th, in
++// the BURST-th tenth of a second in which any were.
++struct DecodingTurn {
++    uint64_t burst;
++    uint64_t order;
++    bool has { false };
++    Condition given { };
++
++    bool isBefore(const DecodingTurn& other) const { return burst != other.burst ? burst > other.burst : order < other.order; }
++};
++
++} // namespace
++
++// The pictures asked for last go first: those of a page scrolled fast are
++// asked for as they come by, and the ones in view at the end would wait for
++// all that nobody looks at any more. Of those asked for together, which are
++// one screen's, the first goes first.
+ void MlxPicture::decodeInTurn()
+ {
++    static constexpr auto lengthOfBurst = 100_ms;
+     static Lock lock;
+-    static Condition done;
++    static NeverDestroyed<Vector<DecodingTurn*>> waiting;
+     static unsigned decoding;
++    static uint64_t bursts;
++    static uint64_t asked;
++    static MonotonicTime burstBegan;
+     static const unsigned most = std::max(1, WTF::numberOfProcessorCores() / 2);
+     {
+         Locker locker { lock };
+-        while (decoding >= most)
+-            done.wait(lock);
+-        ++decoding;
++        if (auto now = MonotonicTime::now(); now - burstBegan > lengthOfBurst) {
++            burstBegan = now;
++            ++bursts;
++        }
++        DecodingTurn turn { bursts, ++asked };
++        if (decoding < most)
++            ++decoding;
++        else {
++            waiting->append(&turn);
++            while (!turn.has)
++                turn.given.wait(lock);
++        }
+     }
+     bitmap();
+-    {
+-        Locker locker { lock };
++    Locker locker { lock };
++    if (waiting->isEmpty()) {
+         --decoding;
++        return;
++    }
++    // (This one's place is the next one's.)
++    size_t next = 0;
++    for (size_t i = 1; i < waiting->size(); ++i) {
++        if (waiting->at(i)->isBefore(*waiting->at(next)))
++            next = i;
+     }
+-    done.notifyOne();
++    auto* turn = waiting->at(next);
++    waiting->removeAt(next);
++    turn->has = true;
++    turn->given.notifyOne();
+ }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/projects/webkit/port/platform/image-decoders/MlxPicture.h b/projects/webkit/port/platform/image-decoders/MlxPicture.h
+index a80760ef7..b5709e4bf 100644
+--- a/projects/webkit/port/platform/image-decoders/MlxPicture.h
++++ b/projects/webkit/port/platform/image-decoders/MlxPicture.h
+@@ -44,8 +44,9 @@ public:
+     SkBitmap bitmap();
+ 
+     // Makes the pixels, for WebCore's decoding threads, one for each
+-    // picture: only so many decode at a time, in the order they came, so
+-    // that a page full of pictures leaves processors for the page.
++    // picture: only so many decode at a time, so that a page full of
++    // pictures leaves processors for the page, and those asked for last
++    // first.
+     void decodeInTurn();
+ 
+     // Whether IMAGE was made of a file still coming.
+-- 
+2.43.0
+
+
+From d7e21a8dab60566cb5883357a8deea70005dd8c0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 08:32:36 +0000
+Subject: [PATCH 55/56] webkit port: pictures scaled four times as fast, large
+ areas by several threads
+
+The CPU's compositor paints a frame on one thread, and most of it was a
+video or a picture scaled to a wide window, 32 ns a pixel. Upright ones
+are mixed row by row now (8 ns for opaque pixels), what has nothing in it
+is left out (2 ns), and an area of more than 64 K pixels goes in parts to
+up to four threads more. tests/skia: opaque pictures, ones with nothing in
+parts of them, and large areas painted in parts, last part first.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ projects/webkit/PORT.md                       |  13 +-
+ projects/webkit/lists/webcore-mlx-sources.txt |   3 +-
+ .../port/embed/MlxPlatformStrategies.cpp      |   2 +
+ .../platform/graphics/mlx/MlxSkiaPipeline.h   |  12 +
+ .../platform/graphics/mlx/SkiaPipelineMlx.cpp | 339 +++++++++++++++---
+ .../graphics/mlx/SkiaPipelineWorkersMlx.cpp   |  92 +++++
+ projects/webkit/tests/skia/pipeline.cpp       |  91 ++++-
+ projects/webkit/tests/skia/routines.expected  |  21 +-
+ 8 files changed, 514 insertions(+), 59 deletions(-)
+ create mode 100644 projects/webkit/port/platform/graphics/mlx/SkiaPipelineWorkersMlx.cpp
+
+diff --git a/projects/webkit/PORT.md b/projects/webkit/PORT.md
+index a45c99e3e..ba41a6b62 100644
+--- a/projects/webkit/PORT.md
++++ b/projects/webkit/PORT.md
+@@ -1050,7 +1050,14 @@ alone among them). Several, for a layer or an image filter, add up, and a
+ blend such as the hue shows more of a small difference (124 of 255 once in
+ random drawings).
+ tests/skia/check.sh compares all of them with Skia's (`--times`: their
+-CPU time a pixel). The compositor
++CPU time a pixel). A picture that is scaled upright (a video in the
++compositor, a large picture in a tile) has its two rows mixed column by
++column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
++for another, 2 where there is nothing in it, which is left out. An area
++of more than 64 K pixels is painted in parts, rows together, by the
++thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
++`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
++The compositor
+ paints through `MlxCompositingCanvas`, which draws a damaged part of a
+ tile at whole pixels as the whole tile under a clip (a sprite: rows
+ copied or blended) rather than as an image shader, and which leaves out
+@@ -1296,7 +1303,9 @@ image of it is. Who makes them:
+   at 1/2); a PNG and a lossless WebP do not, all their pixels are read and
+   averaged. When it is later drawn larger it is decoded again, whole. No more
+   pictures are decoded at a time than half the processors
+-  (`MlxPicture::decodeInTurn`), however many a page has.
++  (`MlxPicture::decodeInTurn`), however many a page has, and those asked
++  for last come first: of a page scrolled fast the pictures in view at the
++  end do not wait for all that came by.
+ - The painting threads for every other picture: in the layers of a
+   composited element, and those that were painted before, WebCore wants the
+   image at once, on the main thread, so that nothing flashes. It gets one
+diff --git a/projects/webkit/lists/webcore-mlx-sources.txt b/projects/webkit/lists/webcore-mlx-sources.txt
+index fba4d3abb..a4c1aec0e 100644
+--- a/projects/webkit/lists/webcore-mlx-sources.txt
++++ b/projects/webkit/lists/webcore-mlx-sources.txt
+@@ -22,6 +22,7 @@ platform/unix/SharedMemoryUnix.cpp
+ 
+ // The port's own beside SkiaRoutinesMlx.cpp (port/SourcesMlx.txt has the
+ // rest of them): Skia's blur in whole words, its raster pipeline in
+-// integers.
++// integers, the threads that share its large areas.
+ port/platform/graphics/mlx/SkiaBlurMlx.cpp @no-unify
+ port/platform/graphics/mlx/SkiaPipelineMlx.cpp @no-unify
++port/platform/graphics/mlx/SkiaPipelineWorkersMlx.cpp @no-unify
+diff --git a/projects/webkit/port/embed/MlxPlatformStrategies.cpp b/projects/webkit/port/embed/MlxPlatformStrategies.cpp
+index 659395c26..7732d9561 100644
+--- a/projects/webkit/port/embed/MlxPlatformStrategies.cpp
++++ b/projects/webkit/port/embed/MlxPlatformStrategies.cpp
+@@ -30,6 +30,7 @@
+ #include "ProcessWarming.h"
+ #include "SecurityOrigin.h"
+ #include "port/MlxWebPort.h"
++#include "port/platform/graphics/mlx/MlxSkiaPipeline.h"
+ #include "port/platform/graphics/mlx/MlxSkiaRoutines.h"
+ #include <wtf/RunLoop.h>
+ #include <wtf/text/CString.h>
+@@ -331,6 +332,7 @@ void MlxPlatformStrategies::initialize()
+     // port's, SkiaRoutinesMlx.cpp: set before any page, and so before any
+     // thread that paints one.)
+     installMlxSkiaRoutines();
++    startMlxSkiaPipelineWorkers();
+ #if ENABLE(VIDEO)
+     // The media engine (MP4, AAC, H.264 over the Mlx side; PORT.md,
+     // "Media"), registered before any player asks for one.
+diff --git a/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h b/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
+index e4834e2f1..4e6345b5e 100644
+--- a/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
++++ b/projects/webkit/port/platform/graphics/mlx/MlxSkiaPipeline.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ 
+ #if USE(SKIA)
++#include <cstddef>
+ 
+ namespace WebCore {
+ 
+@@ -9,6 +10,17 @@ namespace WebCore {
+ // from then on. (Part of installMlxSkiaRoutines().)
+ void installMlxSkiaPipeline();
+ 
++// Something that calls WORK with CONTEXT and each part below COUNT once, on
++// this thread and others, and returns when all of it is done. Large areas
++// are painted with it, their rows in parts: the same pixels, sooner. None (as
++// it is until one is set): each thread paints its own alone.
++using MlxSkiaWorkSharer = void (*)(size_t count, void (*work)(void* context, size_t part), void* context);
++void setMlxSkiaWorkSharer(MlxSkiaWorkSharer);
++
++// Sets one that has the machine's other processors help
++// (SkiaPipelineWorkersMlx.cpp).
++void startMlxSkiaPipelineWorkers();
++
+ } // namespace WebCore
+ 
+ #endif // USE(SKIA)
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
+index a53b0619a..5d615b939 100644
+--- a/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineMlx.cpp
+@@ -125,9 +125,12 @@ struct Batch {
+     // The numbers are none that these stages compute with: this batch and
+     // what follows it go to Skia's floats.
+     bool unsupported { false };
+-    // The coordinates: while SEEDED, pixel I's are X + I + 0.5 and Y + 0.5
+-    // moved by the translation; else they are in the arrays.
++    // The coordinates: while SEEDED, pixel I's are X + I + 0.5 and Y + 0.5,
++    // SCALED or not, moved by the translation; else they are in the arrays.
+     bool seeded { false };
++    bool scaled { false };
++    float scaleX { 1 };
++    float scaleY { 1 };
+     float translateX { 0 };
+     float translateY { 0 };
+     float across[maximum];
+@@ -143,8 +146,15 @@ struct Batch {
+     uint32_t* pixelTarget() { return pixels[destination.pixels == pixels[0]]; }
+ 
+     // Skia's floats, in their order: the coordinates are the same bits.
+-    float seedX(size_t i) const { return (static_cast<float>(static_cast<uint32_t>(x + i)) + 0.5f) + translateX; }
+-    float seedY() const { return (static_cast<float>(static_cast<uint32_t>(y)) + 0.5f) + translateY; }
++    float seedX(size_t i) const { return moved(static_cast<uint32_t>(x + i), scaleX, translateX); }
++    float seedY() const { return moved(static_cast<uint32_t>(y), scaleY, translateY); }
++    float moved(uint32_t pixel, float scale, float translate) const
++    {
++        const float middle = static_cast<float>(pixel) + 0.5f;
++        return scaled ? translate + middle * scale : middle + translate;
++    }
++    // As the shader's seed has them.
++    bool areAtPixels() const { return seeded && !scaled && !translateX && !translateY; }
+     void computeCoordinates()
+     {
+         if (!seeded)
+@@ -173,13 +183,14 @@ template<typename Pixel> static Pixel* rowOf(Program stage, const Batch& batch)
+ static void seedShader(Batch& batch, Program&)
+ {
+     batch.seeded = true;
++    batch.scaled = false;
+     batch.translateX = batch.translateY = 0;
+ }
+ 
+ static void matrixTranslate(Batch& batch, Program& stage)
+ {
+     const float* matrix = &contextOf<float>(stage);
+-    if (batch.seeded && !batch.translateX && !batch.translateY) {
++    if (batch.areAtPixels()) {
+         batch.translateX = matrix[0];
+         batch.translateY = matrix[1];
+         return;
+@@ -194,6 +205,14 @@ static void matrixTranslate(Batch& batch, Program& stage)
+ static void matrixScaleTranslate(Batch& batch, Program& stage)
+ {
+     const float* matrix = &contextOf<float>(stage);
++    if (batch.areAtPixels()) {
++        batch.scaled = true;
++        batch.scaleX = matrix[0];
++        batch.scaleY = matrix[1];
++        batch.translateX = matrix[2];
++        batch.translateY = matrix[3];
++        return;
++    }
+     batch.computeCoordinates();
+     for (size_t i = 0; i < batch.count; ++i) {
+         batch.across[i] = matrix[2] + batch.across[i] * matrix[0];
+@@ -263,7 +282,7 @@ public:
+     // otherwise a 64th is far enough.
+     bool areConsecutive(const Batch& batch, double offset, int& first) const
+     {
+-        if (!batch.seeded)
++        if (!batch.seeded || batch.scaled)
+             return false;
+         double start = static_cast<double>(batch.x) + 0.5 + batch.translateX + offset;
+         if (!(start > -8192 && start + batch.count < 8191))
+@@ -301,65 +320,168 @@ static void gather8888(Batch& batch, Program& stage)
+         batch.source = { target };
+         return;
+     }
+-    batch.computeCoordinates();
+     uint32_t* target = batch.pixelTarget();
++    if (batch.seeded) {
++        const uint32_t* row = pixels + static_cast<ptrdiff_t>(rows.of(batch.seedY())) * picture.stride;
++        for (size_t i = 0; i < count; ++i)
++            target[i] = row[columns.of(batch.seedX(i))];
++        batch.source = { target };
++        return;
++    }
++    batch.computeCoordinates();
+     for (size_t i = 0; i < count; ++i)
+         target[i] = pixels[static_cast<ptrdiff_t>(rows.of(batch.down[i])) * picture.stride + columns.of(batch.across[i])];
+     batch.source = { target };
+ }
+ 
++// Between two words of two channels each, by a weight of 15 bits: FROM
++// times the rest and TO times the weight, not rounded yet. (With the
++// difference of the two, which may borrow from one channel to the other:
++// the product borrows as much, and the sum has it back.)
++static inline uint64_t between(uint64_t from, uint64_t to, uint64_t weight) { return (from << 15) + (to - from) * weight; }
++
+ // Two pixels one above the other, mixed: 8 bits of fraction a channel.
+-static inline Channels mixedColumn(const uint32_t* top, const uint32_t* bottom, int x, uint32_t weight)
++static inline Channels mixedColumn(uint32_t topPixel, uint32_t bottomPixel, uint64_t weight)
+ {
+-    uint64_t above = top[x], below = bottom[x];
++    const uint64_t above = topPixel, below = bottomPixel;
+     auto mixed = [weight](uint64_t above, uint64_t below) {
+-        return ((above * (one - weight) + below * weight + 64 * each) >> 7) & 0xFFFF * each;
++        return ((between(above, below, weight) + 64 * each) >> 7) & 0xFFFF * each;
+     };
+     return { mixed((above | above << 16) & 0xFF * each, (below | below << 16) & 0xFF * each),
+         mixed((above >> 8 | above << 8) & 0xFF * each, (below >> 8 | below << 8) & 0xFF * each) };
+ }
+ 
+-// Two such columns beside each other, mixed.
+-static inline Channels mixed(const Channels& left, const Channels& right, uint32_t weight)
++// Two such columns beside each other, mixed: as channels, and as a pixel.
++static inline Channels mixed(const Channels& left, const Channels& right, uint64_t weight)
+ {
+     auto channels = [weight](uint64_t left, uint64_t right) {
+-        uint64_t both = ((left * (one - weight) + right * weight + one / 2 * each) >> 15) & 0xFFFF * each;
++        uint64_t both = ((between(left, right, weight) + one / 2 * each) >> 15) & 0xFFFF * each;
+         return ((both * 0x8081 + 0x8000 * each) >> 16) & 0xFFFF * each;
+     };
+     return { channels(left.redBlue, right.redBlue), channels(left.greenAlpha, right.greenAlpha) };
+ }
++static inline uint32_t mixedPixel(const Channels& left, const Channels& right, uint64_t weight)
++{
++    auto bytes = [weight](uint64_t left, uint64_t right) {
++        return ((between(left, right, weight) + (1 << 22) * each) >> 23) & 0xFF * each;
++    };
++    return toPixel(bytes(left.redBlue, right.redBlue), bytes(left.greenAlpha, right.greenAlpha));
++}
++
++// COUNT columns of two rows from FIRST on (those beside the picture are its
++// first and its last), mixed into TARGET. The answer has the bits that all
++// their pixels have.
++static uint32_t mixColumns(const uint32_t* top, const uint32_t* bottom, const Places& places, int first, int count, uint32_t weight, Channels* target)
++{
++    const int inside = std::clamp(-first, 0, count), outside = std::clamp(places.last() + 1 - first, inside, count);
++    uint32_t all = 0xFFFFFFFF;
++    if (inside) {
++        all &= top[0] & bottom[0];
++        std::fill(target, target + inside, mixedColumn(top[0], bottom[0], weight));
++    }
++    if (outside < count) {
++        const int last = places.last();
++        all &= top[last] & bottom[last];
++        std::fill(target + outside, target + count, mixedColumn(top[last], bottom[last], weight));
++    }
++    const uint32_t* above = top + first + inside;
++    const uint32_t* below = bottom + first + inside;
++    Channels* const end = target + outside;
++    for (target += inside; target < end; ++target, ++above, ++below) {
++        all &= *above & *below;
++        *target = mixedColumn(*above, *below, weight);
++    }
++    return all;
++}
++
++// Whether two rows have nothing (0: transparent) in COUNT columns from FIRST
++// on, asked of all of them only when it is likely.
++static bool areEmpty(const uint32_t* top, const uint32_t* bottom, const Places& places, int first, int count)
++{
++    const int from = places.within(first), to = places.within(first + count - 1);
++    if (top[from] | bottom[from] | top[to] | bottom[to])
++        return false;
++    uint32_t any = 0;
++    for (int i = from; i < to; ++i)
++        any |= top[i] | bottom[i];
++    return !any;
++}
++
++static bool isStoredAsItIs(Program);
++static bool isPaintedOver(Program);
++static Program lastOf(Program);
+ 
+ // (Of a coordinate beyond the floats' range it is no number, and neither
+ // is the colour there: the floats' to paint.)
+ static inline float fraction(float value) { return value - std::floor(value); }
+ 
++// A row of a picture that is upright, scaled down to half at most, up or
++// not at all: the two rows that it lies between are mixed first, column by
++// column, then the columns. The places go in steps of 2^-32: a pixel's
++// colour goes over into the next one's, so that it does not matter whether
++// the floats have rounded to this side of a whole number or that one. False
++// for the coordinates this is not for.
++static bool bilerpRow(Batch& batch, Program& stage, const GatherCtx& picture, const uint32_t* top, const uint32_t* bottom, uint32_t weightDown)
++{
++    static constexpr double farthest = 1 << 30;
++    static constexpr int mostColumns = 2 * Batch::maximum + 2;
++    const double step = batch.scaled ? batch.scaleX : 1;
++    const double start = (static_cast<double>(batch.x) + 0.5) * step + batch.translateX + 0.5;
++    if (!(step >= 0 && step <= 2 && start > -farthest && start < farthest))
++        return false;
++    // (Half of a weight's last bit more: they are rounded.)
++    const int64_t from = static_cast<int64_t>(start * 0x1p32) + (1 << 16);
++    const int first = static_cast<int>(from >> 32) - 1;
++    uint64_t place = from & 0xFFFFFFFF;
++    const uint64_t steps = static_cast<uint64_t>(step * 0x1p32);
++    const int columns = static_cast<int>((place + steps * (batch.count - 1)) >> 32) + 2;
++    const Places places(picture.width, false);
++    // (Where a layer has nothing, as most of what lies over a page has, what
++    // is below stays.)
++    if (areEmpty(top, bottom, places, first, columns) && isPaintedOver(stage)) {
++        stage = lastOf(stage);
++        return true;
++    }
++    Channels mixedColumns[mostColumns];
++    const uint32_t all = mixColumns(top, bottom, places, first, columns, weightDown, mixedColumns);
++    // Opaque pixels, whose channels nothing works with before they are
++    // stored, are rounded to bytes at once.
++    if (all >> 24 == 0xFF && isStoredAsItIs(stage)) {
++        uint32_t* target = batch.pixelTarget();
++        batch.source = { target };
++        for (uint32_t* const end = target + batch.count; target < end; ++target, place += steps) {
++            const Channels* left = mixedColumns + (place >> 32);
++            *target = mixedPixel(left[0], left[1], place >> 17 & (one - 1));
++        }
++    } else {
++        Channels* target = batch.channelTarget();
++        batch.source = { nullptr, target, 1 };
++        for (Channels* const end = target + batch.count; target < end; ++target, place += steps) {
++            const Channels* left = mixedColumns + (place >> 32);
++            *target = mixed(left[0], left[1], place >> 17 & (one - 1));
++        }
++    }
++    return true;
++}
++
+ static void bilerpClamp8888(Batch& batch, Program& stage)
+ {
+     const auto& picture = contextOf<GatherCtx>(stage);
+     const auto* pixels = static_cast<const uint32_t*>(picture.pixels);
+     const Places columns(picture.width, picture.roundDownAtInteger), rows(picture.height, picture.roundDownAtInteger);
+     const size_t count = batch.count;
+-    Channels* target = batch.channelTarget();
+-    int first;
+-    if (columns.areConsecutive(batch, -0.5, first)) {
+-        const float y = batch.seedY();
+-        const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
+-        const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
+-        const float down = fraction(y + 0.5f);
++    if (batch.seeded && !picture.roundDownAtInteger) {
++        const float y = batch.seedY(), down = fraction(y + 0.5f);
+         if (!(down >= 0)) {
+             batch.unsupported = true;
+             return;
+         }
+-        const uint32_t weightDown = fixed(down), weightAcross = fixed(fraction(batch.seedX(0) + 0.5f));
+-        Channels left = mixedColumn(top, bottom, columns.within(first), weightDown);
+-        for (size_t i = 0; i < count; ++i) {
+-            Channels right = mixedColumn(top, bottom, columns.within(first + static_cast<int>(i) + 1), weightDown);
+-            target[i] = mixed(left, right, weightAcross);
+-            left = right;
+-        }
+-        batch.source = { nullptr, target, 1 };
+-        return;
++        const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
++        const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
++        if (bilerpRow(batch, stage, picture, top, bottom, fixed(down)))
++            return;
+     }
++    Channels* target = batch.channelTarget();
+     batch.computeCoordinates();
+     for (size_t i = 0; i < count; ++i) {
+         const float x = batch.across[i], y = batch.down[i];
+@@ -371,7 +493,8 @@ static void bilerpClamp8888(Batch& batch, Program& stage)
+             return;
+         }
+         const uint32_t weightDown = fixed(down);
+-        target[i] = mixed(mixedColumn(top, bottom, columns.of(x - 0.5f), weightDown), mixedColumn(top, bottom, columns.of(x + 0.5f), weightDown), fixed(across));
++        const int left = columns.of(x - 0.5f), right = columns.of(x + 0.5f);
++        target[i] = mixed(mixedColumn(top[left], bottom[left], weightDown), mixedColumn(top[right], bottom[right], weightDown), fixed(across));
+     }
+     batch.source = { nullptr, target, 1 };
+ }
+@@ -787,6 +910,73 @@ static SkOpts::StageFn functionOf(const Stage& stage) { return reinterpret_cast<
+ static bool isStage(Program stage, SkRasterPipelineOp op) { return stageOf(stage).run && stageOf(stage).op == op; }
+ static bool isLast(Program stage) { return !stageOf(stage + 1).run; }
+ 
++// Whether the stages after STAGE do no more with an opaque pixel than put
++// it where it goes.
++static bool isStoredAsItIs(Program stage)
++{
++    while (stageOf(++stage).run) {
++        switch (stageOf(stage).op) {
++        case SkRasterPipelineOp::clamp_01:
++        case SkRasterPipelineOp::swap_rb:
++        case SkRasterPipelineOp::swap_rb_dst:
++        case SkRasterPipelineOp::load_8888_dst:
++        case SkRasterPipelineOp::srcover:
++        case SkRasterPipelineOp::srcover_rgba_8888:
++        case SkRasterPipelineOp::store_8888:
++            break;
++        default:
++            return false;
++        }
++    }
++    return true;
++}
++
++static Program lastOf(Program stage)
++{
++    while (!isLast(stage))
++        ++stage;
++    return stage;
++}
++
++// Whether they lay it over the pixels that they store to, so that a
++// transparent one changes nothing. (It may be laid over what the stages
++// before have made instead, a gradient, which is to be stored then.)
++static bool isPaintedOver(Program stage)
++{
++    if (!isStoredAsItIs(stage))
++        return false;
++    const MemoryCtx* loaded = nullptr;
++    bool isOver = false, exchanged = false;
++    while (stageOf(++stage).run) {
++        switch (stageOf(stage).op) {
++        case SkRasterPipelineOp::load_8888_dst:
++            loaded = &contextOf<MemoryCtx>(stage);
++            exchanged = false;
++            break;
++        case SkRasterPipelineOp::swap_rb_dst:
++            exchanged ^= !isOver;
++            break;
++        case SkRasterPipelineOp::swap_rb:
++            exchanged ^= isOver;
++            break;
++        case SkRasterPipelineOp::srcover:
++            if (!loaded || isOver)
++                return false;
++            isOver = true;
++            break;
++        case SkRasterPipelineOp::store_8888: {
++            const auto& stored = contextOf<MemoryCtx>(stage);
++            return isLast(stage) && isOver && !exchanged && loaded->pixels == stored.pixels && loaded->stride == stored.stride;
++        }
++        case SkRasterPipelineOp::srcover_rgba_8888:
++            return isLast(stage) && !isOver;
++        default:
++            break;
++        }
++    }
++    return false;
++}
++
+ // The same pipeline in Skia's floats.
+ static void runInFloats(size_t left, size_t top, size_t right, size_t bottom, Program program, size_t length, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
+ {
+@@ -799,30 +989,89 @@ static void runInFloats(size_t left, size_t top, size_t right, size_t bottom, Pr
+     SkOpts::start_pipeline_highp(left, top, right, bottom, copy.get(), patches, tail);
+ }
+ 
+-static void startPipeline(size_t left, size_t top, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++// What a pipeline paints: PROGRAM's LENGTH stages, WIDTH pixels at a time.
++struct Area {
++    size_t left;
++    size_t top;
++    size_t right;
++    size_t bottom;
++    Program program;
++    size_t length;
++    size_t width;
++};
++
++struct Place {
++    size_t x;
++    size_t y;
++};
++
++// Paints the rows from TOP to BOTTOM of AREA. The answer is where the floats
++// have to go on, in the row BOTTOM when they do not.
++static Place paintRows(const Area& area, size_t top, size_t bottom)
+ {
+-    size_t length = 0, width = Batch::maximum;
+-    for (; stageOf(program + length).run; ++length) {
+-        if (stageOf(program + length).isNarrow)
+-            width = kMaxStride;
+-    }
+     static constexpr Channels transparent { 0, 0 };
++    const Program end = area.program + area.length;
+     for (size_t y = top; y < bottom; ++y) {
+-        for (size_t x = left; x < right; x += width) {
++        for (size_t x = area.left; x < area.right; x += area.width) {
+             Batch batch;
+             batch.x = x;
+             batch.y = y;
+-            batch.count = std::min(width, right - x);
++            batch.count = std::min(area.width, area.right - x);
+             batch.source = batch.destination = { nullptr, &transparent, 0 };
+-            for (Program stage = program; stage < program + length && !batch.unsupported; ++stage)
++            for (Program stage = area.program; stage < end && !batch.unsupported; ++stage)
+                 stageOf(stage).run(batch, stage);
+-            if (batch.unsupported) {
+-                runInFloats(x, y, right, y + 1, program, length, patches, tail);
+-                runInFloats(left, y + 1, right, bottom, program, length, patches, tail);
+-                return;
+-            }
++            if (batch.unsupported)
++                return { x, y };
+         }
+     }
++    return { area.left, bottom };
++}
++
++static MlxSkiaWorkSharer s_shareWork;
++
++// The rows in parts of about so many pixels, an eighth of a millisecond's to
++// half a one's, when there are several of them.
++static constexpr size_t pixelsOfPart = 32 * 1024;
++static constexpr size_t mostParts = 32;
++
++struct Parts {
++    const Area& area;
++    size_t count;
++    Place ends[mostParts];
++
++    size_t top(size_t part) const { return area.top + (area.bottom - area.top) * part / count; }
++    static void paint(void* parts, size_t part)
++    {
++        auto& self = *static_cast<Parts*>(parts);
++        self.ends[part] = paintRows(self.area, self.top(part), self.top(part + 1));
++    }
++};
++
++static void startPipeline(size_t left, size_t top, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
++{
++    if (left >= right || top >= bottom)
++        return;
++    Area area { left, top, right, bottom, program, 0, Batch::maximum };
++    for (; stageOf(program + area.length).run; ++area.length) {
++        if (stageOf(program + area.length).isNarrow)
++            area.width = kMaxStride;
++    }
++    // (Numbers kept in the pipeline's memory are one row's at a time.)
++    Parts parts { area, 1 };
++    if (s_shareWork && area.width == Batch::maximum)
++        parts.count = std::clamp<size_t>((right - left) * (bottom - top) / pixelsOfPart, 1, std::min(mostParts, bottom - top));
++    if (parts.count == 1)
++        Parts::paint(&parts, 0);
++    else
++        s_shareWork(parts.count, Parts::paint, &parts);
++    for (size_t part = 0; part < parts.count; ++part) {
++        const auto [x, y] = parts.ends[part];
++        const size_t end = parts.top(part + 1);
++        if (y >= end)
++            continue;
++        runInFloats(x, y, right, y + 1, program, area.length, patches, tail);
++        runInFloats(left, y + 1, right, end, program, area.length, patches, tail);
++    }
+ }
+ 
+ } // namespace
+@@ -835,6 +1084,8 @@ void installMlxSkiaPipeline()
+     SkOpts::start_pipeline_lowp = startPipeline;
+ }
+ 
++void setMlxSkiaWorkSharer(MlxSkiaWorkSharer shareWork) { s_shareWork = shareWork; }
++
+ } // namespace WebCore
+ 
+ #endif // USE(SKIA)
+diff --git a/projects/webkit/port/platform/graphics/mlx/SkiaPipelineWorkersMlx.cpp b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineWorkersMlx.cpp
+new file mode 100644
+index 000000000..55a099b7f
+--- /dev/null
++++ b/projects/webkit/port/platform/graphics/mlx/SkiaPipelineWorkersMlx.cpp
+@@ -0,0 +1,92 @@
++// The threads that help to paint large areas (SkiaPipelineMlx.cpp). The CPU's
++// compositor makes a frame on one thread, and a video or a picture scaled to
++// a wide window is most of it: millions of pixels, each row for itself.
++#include "config.h"
++#include "MlxSkiaPipeline.h"
++
++#if USE(SKIA)
++#include <algorithm>
++#include <atomic>
++#include <wtf/Condition.h>
++#include <wtf/Lock.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/NumberOfCores.h>
++#include <wtf/ThreadSafeRefCounted.h>
++#include <wtf/WorkerPool.h>
++
++namespace WebCore {
++
++namespace {
++
++// Work in parts, taken one after the other by whoever comes. The one whose
++// work it is takes parts too and waits only for those that others are at: a
++// helper that comes when all are taken finds nothing to do, and does not
++// touch the context, which may be gone.
++class SharedWork final : public ThreadSafeRefCounted<SharedWork> {
++public:
++    static Ref<SharedWork> create(size_t count, void (*work)(void*, size_t), void* context) { return adoptRef(*new SharedWork(count, work, context)); }
++
++    void help()
++    {
++        size_t done = 0;
++        for (size_t part; (part = m_next.fetch_add(1, std::memory_order_relaxed)) < m_count; ++done)
++            m_work(m_context, part);
++        if (!done)
++            return;
++        Locker locker { m_lock };
++        m_done += done;
++        if (m_done == m_count)
++            m_allDone.notifyOne();
++    }
++
++    void wait()
++    {
++        Locker locker { m_lock };
++        while (m_done < m_count)
++            m_allDone.wait(m_lock);
++    }
++
++private:
++    SharedWork(size_t count, void (*work)(void*, size_t), void* context)
++        : m_count(count)
++        , m_work(work)
++        , m_context(context)
++    {
++    }
++
++    const size_t m_count;
++    void (*const m_work)(void*, size_t);
++    void* const m_context;
++    std::atomic<size_t> m_next { 0 };
++    Lock m_lock;
++    Condition m_allDone;
++    size_t m_done WTF_GUARDED_BY_LOCK(m_lock) { 0 };
++};
++
++unsigned numberOfHelpers()
++{
++    static const unsigned number = std::clamp(WTF::numberOfProcessorCores() - 1, 0, 4);
++    return number;
++}
++
++void shareWork(size_t count, void (*work)(void*, size_t), void* context)
++{
++    static NeverDestroyed<Ref<WorkerPool>> pool = WorkerPool::create("SkiaPipeline"_s, numberOfHelpers(), 10_s);
++    Ref shared = SharedWork::create(count, work, context);
++    for (size_t helper = std::min<size_t>(numberOfHelpers(), count - 1); helper; --helper)
++        pool->get().postTask([shared = shared.copyRef()] { shared->help(); });
++    shared->help();
++    shared->wait();
++}
++
++} // namespace
++
++void startMlxSkiaPipelineWorkers()
++{
++    if (numberOfHelpers())
++        setMlxSkiaWorkSharer(shareWork);
++}
++
++} // namespace WebCore
++
++#endif // USE(SKIA)
+diff --git a/projects/webkit/tests/skia/pipeline.cpp b/projects/webkit/tests/skia/pipeline.cpp
+index 599cb8378..83a028f48 100644
+--- a/projects/webkit/tests/skia/pipeline.cpp
++++ b/projects/webkit/tests/skia/pipeline.cpp
+@@ -4,6 +4,7 @@
+ // has, as Skia's blitter puts them together, and pictures drawn through a
+ // canvas. A channel may be 1 of 255 beside the floats', not more.
+ #include "config.h"
++#include "MlxSkiaPipeline.h"
+ #include "MlxSkiaRoutines.h"
+ #include "test.h"
+ 
+@@ -105,10 +106,16 @@ struct Memory {
+     uint8_t mask[stride * height];
+     float alphas[kMaxStride];
+ 
+-    explicit Memory(bool anyBytes)
++    // An OPAQUE one has now and then a pixel that is not.
++    explicit Memory(bool anyBytes, bool opaque = false)
+     {
+         for (uint32_t& pixel : picture)
+             pixel = anyBytes ? random32() : premultiplied();
++        if (opaque) {
++            const uint32_t seldom = 1 + random32() % 5000;
++            for (uint32_t& pixel : picture)
++                pixel = random32() % seldom ? 0xFF000000 | random32() : premultiplied();
++        }
+         for (uint32_t& pixel : loaded)
+             pixel = anyBytes ? random32() : premultiplied();
+         for (uint32_t& pixel : before)
+@@ -337,11 +344,11 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
+     pipeline.append(Op::store_8888, context(pixels.target));
+ }
+ 
+-static void testStages(const char* what, Source source, int rounds, bool anyBytes, bool wide = false)
++static void testStages(const char* what, Source source, int rounds, bool anyBytes, bool wide = false, bool opaque = false)
+ {
+     Comparison comparison;
+     for (int round = 0; round < rounds; ++round) {
+-        Memory pixels(anyBytes);
++        Memory pixels(anyBytes, opaque);
+         SkSTArenaAlloc<4096> memory;
+         SkRasterPipeline pipeline(&memory);
+         appendPipeline(pipeline, memory, pixels, source, wide);
+@@ -545,6 +552,71 @@ static void testCanvas()
+ 
+ // The floats' least and greatest of two against the C library's: every
+ // pair of the numbers at the edges, and any bits.
++// Large areas, which are painted in parts: as in one piece, whatever the
++// parts' order, and as the floats paint them. The pictures have parts with
++// nothing in them. Some of the coordinates are out of the integers' range.
++static long parts;
++static void lastFirst(size_t count, void (*work)(void*, size_t), void* context)
++{
++    parts += count;
++    while (count--)
++        work(context, count);
++}
++
++static void testParts()
++{
++    static constexpr int wide = 700, high = 430;
++    Comparison comparison;
++    long different = 0;
++    std::vector<uint32_t> before(wide * high), target(wide * high), whole, floats;
++    MemoryCtx memoryOfTarget { target.data(), wide };
++    for (int round = 0; round < 60; ++round) {
++        Memory pixels(false, chance(30));
++        for (int row = 0, from = random32() % pictureHeight, empty = random32() % pictureWidth; row < pictureHeight; ++row)
++            memset(pixels.picture + row * pictureStride, 0, (row < from ? pictureWidth : empty) * sizeof(uint32_t));
++        for (uint32_t& pixel : before)
++            pixel = premultiplied();
++        GatherCtx picture { };
++        picture.pixels = pixels.picture;
++        picture.stride = pictureStride;
++        picture.width = pictureWidth;
++        picture.height = pictureHeight;
++        SkSTArenaAlloc<4096> memory;
++        SkRasterPipeline pipeline(&memory);
++        farAway = round % 4 == 3;
++        appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
++        pipeline.append(chance(20) ? Op::gather_8888 : Op::bilerp_clamp_8888, &picture);
++        pipeline.append(Op::clamp_01);
++        const bool over = chance(70);
++        if (over) {
++            pipeline.append(Op::load_8888_dst, &memoryOfTarget);
++            pipeline.append(Op::srcover);
++        }
++        pipeline.append(Op::store_8888, &memoryOfTarget);
++        const int left = random32() % 50, top = random32() % 50;
++        auto run = [&] {
++            target = before;
++            pipeline.run(left, top, wide - left, high - top);
++            return target;
++        };
++        gForceHighPrecisionRasterPipeline = true;
++        floats = run();
++        gForceHighPrecisionRasterPipeline = false;
++        whole = run();
++        WebCore::setMlxSkiaWorkSharer(lastFirst);
++        run();
++        WebCore::setMlxSkiaWorkSharer(nullptr);
++        comparison.add(floats.data(), whole.data(), whole.size());
++        for (size_t i = 0; i < whole.size(); ++i)
++            different += whole[i] != target[i];
++    }
++    farAway = false;
++    comparison.report("pipeline, large areas");
++    printf("pipeline, large areas in %ld parts: %ld pixels beside those of one\n", parts, different);
++    if (different || parts < 300)
++        fail();
++}
++
+ static void testFloats()
+ {
+     static const uint32_t edges[] = { 0, 0x80000000, 1, 0x80000001, 0x007FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x3F7FFFFF, 0x3F800001, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001 };
+@@ -583,12 +655,14 @@ void testPipelines()
+     testEveryByte();
+     testCanvas();
+     testFloats();
++    testStages("pipeline, bilinear of opaque pixels", Bilinear, 8000, false, false, true);
+     farAway = true;
+     testStages("pipeline, nearest pixels far away", Gather, 2000, false);
+     testStages("pipeline, bilinear far away", Bilinear, 2000, false);
+     testStages("pipeline, any stops far away", AnyStops, 2000, false);
+     farAway = false;
+     testSums();
++    testParts();
+     SkOpts::start_pipeline_lowp = lowp;
+     SkOpts::start_pipeline_highp = highp;
+ }
+@@ -600,10 +674,18 @@ void timePipelines()
+     for (uint32_t& pixel : picture)
+         pixel = premultiplied();
+     MemoryCtx memory { target.data(), size };
++    std::vector<uint32_t> opaque(size * size);
++    for (uint32_t& pixel : opaque)
++        pixel = 0xFF000000 | random32();
+     GatherCtx gather { };
+     gather.pixels = picture.data();
+     gather.stride = size;
+     gather.width = gather.height = size;
++    GatherCtx gatherOpaque = gather;
++    gatherOpaque.pixels = opaque.data();
++    const std::vector<uint32_t> nothing(size * size);
++    GatherCtx gatherNothing = gather;
++    gatherNothing.pixels = nothing.data();
+     float whole[] = { 3, 2 }, part[] = { 3.3f, 2.6f }, scaled[] = { 0.7f, 0.8f, 3.3f, 2.6f }, turned[] = { 0.0011f, 0.0007f, 0.1f, 0.001f, 0.0011f, 0.1f }, half = 0.5f;
+     EvenlySpaced2StopGradientCtx stops { { 0.5f, -0.3f, 0.2f, 0 }, { 0.1f, 0.9f, 0.3f, 1 } };
+     using Stages = std::vector<std::pair<Op, void*>>;
+@@ -613,6 +695,9 @@ void timePipelines()
+         { "picture moved by pixels, copied", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::clamp_01, nullptr }, { Op::store_8888, &memory } } },
+         { "picture moved by parts of one, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, part }, { Op::bilerp_clamp_8888, &gather }, { Op::swap_rb, nullptr }, { Op::clamp_01, nullptr }, { Op::swap_rb, nullptr }, { Op::srcover_rgba_8888, &memory } } },
+         { "picture scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gather }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
++        { "opaque picture scaled, copied", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherOpaque }, { Op::clamp_01, nullptr }, { Op::store_8888, &memory } } },
++        { "opaque picture scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherOpaque }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
++        { "picture with nothing in it scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherNothing }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
+         { "picture as a tinted mask, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::swap_rb, nullptr }, { Op::move_src_dst, nullptr }, tint, { Op::srcin, nullptr }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
+         { "gradient, over", { { Op::seed_shader, nullptr }, { Op::matrix_2x3, turned }, { Op::clamp_x_1, nullptr }, { Op::evenly_spaced_2_stop_gradient, &stops }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
+         { "colour at half coverage, over", { tint, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::lerp_1_float, &half }, { Op::store_8888, &memory } } },
+diff --git a/projects/webkit/tests/skia/routines.expected b/projects/webkit/tests/skia/routines.expected
+index eaf02f2fb..d5a77f8dd 100644
+--- a/projects/webkit/tests/skia/routines.expected
++++ b/projects/webkit/tests/skia/routines.expected
+@@ -13,25 +13,28 @@ blur filter, repeated: 0 of 112000 pixels differ
+ blur filter, mirrored: 0 of 112000 pixels differ
+ blur filter, transparent beside: 0 of 112000 pixels differ
+ pipeline, loaded pixels: 10404 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+-pipeline, nearest pixels: 9262 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+-pipeline, bilinear: 28773 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, nearest pixels: 9240 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, bilinear: 28005 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+ pipeline, two stops: 14396 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+-pipeline, even stops: 12867 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+-pipeline, any stops: 13218 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, even stops: 12869 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, any stops: 13216 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+ pipeline, one colour: 16160 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
+ pipeline, nearest pixels of any bytes: 4753 of 2385000 pixels beside the floats', by 1 at most; 3000 runs in integers, 0 in floats
+ pipeline, bilinear of any bytes: 10529 of 2385000 pixels beside the floats', by 1 at most; 3000 runs in integers, 0 in floats
+ pipeline, colours out of range: 48 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 3469 in floats
+ pipeline, every byte over every byte: 0 of 2829056 pixels differ
+ pipeline, every byte over every byte as channels: 7153 of 2829056 pixels beside the floats', by 1 at most; 512 runs in integers, 0 in floats
+-pictures on a canvas: 39453 of 60000000 pixels beside the floats', by 1 at most; 153710 runs in integers, 0 in floats
++pictures on a canvas: 39444 of 60000000 pixels beside the floats', by 1 at most; 153710 runs in integers, 0 in floats
+ gradients on a canvas: 42258 of 60000000 pixels beside the floats', by 1 at most; 37253 runs in integers, 0 in floats
+ shapes and layers on a canvas: 17708 of 60000000 pixels beside the floats', by 1 at most; 38285 runs in integers, 1309 in floats
+ least and greatest of two floats: 0 of 1000324 pairs differ
+-pipeline, nearest pixels far away: 2175 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 97 in floats
+-pipeline, bilinear far away: 5455 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 948 in floats
+-pipeline, any stops far away: 2127 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 870 in floats
+-pipeline, sums of any bytes: 13048 of 3180000 pixels beside the floats', by 1 at most; 4000 runs in integers, 3487 in floats
++pipeline, bilinear of opaque pixels: 21848 of 6360000 pixels beside the floats', by 1 at most; 8000 runs in integers, 0 in floats
++pipeline, nearest pixels far away: 2477 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 105 in floats
++pipeline, bilinear far away: 5559 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 970 in floats
++pipeline, any stops far away: 1714 of 1590000 pixels beside the floats', by 1 at most; 2000 runs in integers, 881 in floats
++pipeline, sums of any bytes: 13172 of 3180000 pixels beside the floats', by 1 at most; 4000 runs in integers, 3460 in floats
++pipeline, large areas: 39840 of 18060000 pixels beside the floats', by 1 at most; 120 runs in integers, 54 in floats
++pipeline, large areas in 477 parts: 0 pixels beside those of one
+ rows of a colour: 0 of 7680000 pixels differ
+ rows of pixels: 0 of 7680000 pixels differ
+ fills of 16 bits: 0 of 20480000 pixels differ
+-- 
+2.43.0
+
+
+From c6c73ffd9ed482f4350b8984168ee182390a1e18 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 08:57:38 +0000
+Subject: [PATCH 56/56] std.shaping: lookups that have nothing for a word's
+ glyphs are passed over
+
+A word went through every lookup of its script and features, and each
+searched its subtables' coverage in the font for every glyph. A face keeps
+three words for each lookup and subtable now that say which glyphs it
+cannot do anything to (HarfBuzz's set digests), and a ligature of another
+letter than the next is left out at once. A word takes 20 us instead of
+105 in Inter, 8 instead of 20 in Liberation Sans; every font here shapes
+all of tools/check_harfbuzz.sh's texts to the same glyphs as before.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ std/src/shaping/apply.mlx  |  65 +++++++++--
+ std/src/shaping/arabic.mlx |   3 +-
+ std/src/shaping/digest.mlx | 215 +++++++++++++++++++++++++++++++++++++
+ std/src/shaping/memory.mlx |  10 +-
+ std/src/shaping/shape.mlx  |  28 ++++-
+ 5 files changed, 305 insertions(+), 16 deletions(-)
+ create mode 100644 std/src/shaping/digest.mlx
+
+diff --git a/std/src/shaping/apply.mlx b/std/src/shaping/apply.mlx
+index e32b3fe68..5186b2920 100644
+--- a/std/src/shaping/apply.mlx
++++ b/std/src/shaping/apply.mlx
+@@ -16,6 +16,7 @@ const font = @import("./font.mlx")
+ const buffer = @import("./buffer.mlx")
+ const layout = @import("./layout.mlx")
+ const p = @import("./props.mlx")
++const digest = @import("./digest.mlx")
+ 
+ const GlyphInfo = buffer.GlyphInfo
+ const GlyphPosition = buffer.GlyphPosition
+@@ -69,6 +70,9 @@ pub const Apply = struct {
+     lookupMask: u32
+     lookupIndex: u32
+     lookupProps: u32
++    // What the table's lookups cover (digest.mlx; 0 for a table that is
++    // not the face's).
++    lookups: usize
+     nestingLeft: u32
+     hasGlyphClasses: bool
+     autoZwnj: bool
+@@ -100,6 +104,7 @@ pub fn init(c: *Apply, tableIndex: u32, f: usize, b: usize) -> void {
+     c.*.lookupMask = 1
+     c.*.lookupIndex = 0xFFFFFFFF
+     c.*.lookupProps = 0
++    c.*.lookups = digest.lookupsOf(c.*.face, tableIndex, &c.*.t)
+     c.*.nestingLeft = MAX_NESTING
+     c.*.hasGlyphClasses = layout.gdefHasGlyphClasses(&c.*.gdef)
+     c.*.autoZwnj = true
+@@ -113,6 +118,13 @@ pub fn init(c: *Apply, tableIndex: u32, f: usize, b: usize) -> void {
+     initIters(c)
+ }
+ 
++// Applies the lookups of the table at `data`, made in memory, instead.
++pub fn useTable(c: *Apply, data: usize, length: usize) -> void {
++    c.*.t.data = data
++    c.*.t.length = length
++    c.*.lookups = 0
++}
++
+ pub fn fini(c: *Apply) -> void {
+     m.release(c.*.positions)
+     c.*.positions = 0
+@@ -769,11 +781,25 @@ fn ligatureSubst(c: *Apply, st: usize) -> bool {
+     if index >= m.u16at(t, st + 4) { return false }
+     const ligSet = layout.sub16(t, st, 6 + @intCast(usize, index) * 2)
+     const n = @intCast(usize, layout.u16of(t, ligSet, 0))
++    // A letter has dozens of ligatures, nearly all with another letter than
++    // the next: those fail at it, unless it is one that is passed over.
++    const next = b.*.idx + 1
++    const isLast = next >= b.*.len
++    const isNextKnown = isLast || maySkip(c, &c.*.input, buffer.info(b, next)) == MAY_NO
++    const nextGlyph = if isLast { 0xFFFFFFFF } else { buffer.info(b, next).*.codepoint }
++    var hasFailed = false
+     var i: usize = 0
+     while i < n {
+         const lig = layout.sub16(t, ligSet, 2 + i * 2)
+-        if lig != 0 && ligatureApply(c, lig) { return true }
+         i += 1
++        if lig == 0 { continue }
++        const count = m.u16at(t, lig + 2)
++        if isNextKnown && count > 1 && count <= MAX_CONTEXT && m.u16at(t, lig + 4) != nextGlyph {
++            if !hasFailed { buffer.unsafeToConcat(b, b.*.idx, if isLast { b.*.len } else { next + 1 }) }
++            hasFailed = true
++            continue
++        }
++        if ligatureApply(c, lig) { return true }
+     }
+     return false
+ }
+@@ -1352,9 +1378,22 @@ fn applySubtable(c: *Apply, kind: u32, st: usize) -> bool {
+     return false
+ }
+ 
+-// Tries the subtables of the lookup at `l` at the current glyph.
+-pub fn applyLookupHere(c: *Apply, l: usize) -> bool {
++// Tries the subtables of the lookup at `l`, the context's lookupIndex, at
++// the current glyph: only those whose digests have it, when there are any.
++fn applyLookupHere(c: *Apply, l: usize, known: usize) -> bool {
+     const t = &c.*.t
++    if known != 0 {
++        const glyph = buffer.cur(bb(c)).*.codepoint
++        if !digest.mayHave(&digest.lookupAt(known).*.digest, glyph) { return false }
++        var at = digest.firstSubtable(known)
++        const end = at + digest.lookupAt(known).*.count * digest.SUBTABLE_SIZE
++        while at < end {
++            const s = digest.subtableAt(at)
++            if digest.mayHave(&s.*.digest, glyph) && applySubtable(c, s.*.kind, s.*.offset) { return true }
++            at += digest.SUBTABLE_SIZE
++        }
++        return false
++    }
+     const kind = layout.lookupType(t, l)
+     const n = layout.subtableCount(t, l)
+     var i: u32 = 0
+@@ -1384,7 +1423,7 @@ fn recurse(c: *Apply, lookupIndex: u32) -> bool {
+     c.*.lookupIndex = lookupIndex
+     setLookupProps(c, layout.lookupProps(&c.*.t, l))
+     var ret = false
+-    if l != 0 { ret = applyLookupHere(c, l) }
++    if l != 0 { ret = applyLookupHere(c, l, digest.lookupOf(c.*.lookups, &c.*.t, c.*.tableIndex, lookupIndex)) }
+     c.*.lookupIndex = savedIndex
+     setLookupProps(c, savedProps)
+     c.*.nestingLeft += 1
+@@ -1402,12 +1441,26 @@ pub fn isReverse(t: *m.Table, l: usize) -> bool {
+     return kind == 8
+ }
+ 
++// Whether the lookup `known` may have something for a glyph of the buffer.
++fn mayApply(c: *Apply, b: *buffer.Buffer, known: usize) -> bool {
++    const covered = &digest.lookupAt(known).*.digest
++    var i: u32 = 0
++    while i < b.*.len {
++        const g = buffer.info(b, i)
++        if digest.mayHave(covered, g.*.codepoint) && (g.*.mask & c.*.lookupMask) != 0 { return true }
++        i += 1
++    }
++    return false
++}
++
+ // Applies the lookup at `l` (whose props the context's are set to) to the
+ // whole buffer (HarfBuzz's apply_string).
+ pub fn applyString(c: *Apply, l: usize) -> bool {
+     const b = bb(c)
+     if b.*.len == 0 || c.*.lookupMask == 0 { return false }
+     const t = &c.*.t
++    const known = digest.lookupOf(c.*.lookups, t, c.*.tableIndex, c.*.lookupIndex)
++    if known != 0 && !mayApply(c, b, known) { return false }
+     setLookupProps(c, layout.lookupProps(t, l))
+     var ret = false
+     if c.*.tableIndex == 1 || !isReverse(t, l) {
+@@ -1417,7 +1470,7 @@ pub fn applyString(c: *Apply, l: usize) -> bool {
+             var applied = false
+             const cur = buffer.cur(b)
+             if (cur.*.mask & c.*.lookupMask) != 0 && checkGlyphProperty(c, cur, c.*.lookupProps) {
+-                applied = applyLookupHere(c, l)
++                applied = applyLookupHere(c, l, known)
+             }
+             if applied {
+                 ret = true
+@@ -1431,7 +1484,7 @@ pub fn applyString(c: *Apply, l: usize) -> bool {
+         while true {
+             const cur = buffer.cur(b)
+             if (cur.*.mask & c.*.lookupMask) != 0 && checkGlyphProperty(c, cur, c.*.lookupProps) {
+-                if applyLookupHere(c, l) { ret = true }
++                if applyLookupHere(c, l, known) { ret = true }
+             }
+             if b.*.idx == 0 { break }
+             b.*.idx -= 1
+diff --git a/std/src/shaping/arabic.mlx b/std/src/shaping/arabic.mlx
+index 9e26bd90d..8779cf30b 100644
+--- a/std/src/shaping/arabic.mlx
++++ b/std/src/shaping/arabic.mlx
+@@ -698,8 +698,7 @@ pub fn fallbackShape(pl: *plan.Plan, f: usize, b: *buffer.Buffer) -> bool {
+     var i: usize = 0
+     while i < n {
+         const t = m.getWord(fp + 8 + i * 16 + 8)
+-        c.t.data = t
+-        c.t.length = @intCast(usize, m.get32(t))
++        apply.useTable(&c, t, @intCast(usize, m.get32(t)))
+         apply.setLookupMask(&c, m.get32(fp + 8 + i * 16))
+         apply.initIters(&c)
+         _ = apply.applyString(&c, 4)
+diff --git a/std/src/shaping/digest.mlx b/std/src/shaping/digest.mlx
+new file mode 100644
+index 000000000..369f3c957
+--- /dev/null
++++ b/std/src/shaping/digest.mlx
+@@ -0,0 +1,215 @@
++// Which glyphs a lookup of GSUB or GPOS can do anything to, answered
++// without reading the font (HarfBuzz's hb_set_digest_t and its lookup
++// accelerators). A word of text goes through every lookup of its script
++// and features, dozens of them, and most have nothing for its glyphs; to
++// find that out took a search in the coverage table of every subtable for
++// every glyph.
++//
++// A `Digest` is what is known of a set of glyphs in three words: a glyph
++// it does not have is not in the set, one it has may be. A `Lookup` is the
++// digest of all a lookup covers and its subtables (an extension's is the
++// one it stands for), each with its own. A face keeps those of its lookups
++// (its slots A_GSUB and A_GPOS), each made when it is first applied.
++//
++// Every subtable starts with the coverage of the glyph it is applied at
++// and does nothing, nor notes anything in the buffer, when the glyph is not
++// in it (apply.mlx): so one whose digest lacks the glyph is passed over.
++const m = @import("./memory.mlx")
++const face = @import("./face.mlx")
++const layout = @import("./layout.mlx")
++
++pub const Digest = struct {
++    // A bit for each of 64 neighbours; of 64 runs of 16; of 64 runs of 512.
++    fine: u64
++    middle: u64
++    coarse: u64
++}
++
++const ALL: u64 = 0xFFFFFFFFFFFFFFFF
++
++pub inline fn mayHave(d: *const Digest, glyph: u32) -> bool {
++    return ((d.*.fine >> @intCast(u6, glyph & 63)) & (d.*.middle >> @intCast(u6, (glyph >> 4) & 63)) & (d.*.coarse >> @intCast(u6, (glyph >> 9) & 63)) & 1) != 0
++}
++
++// Whether a glyph of `a` may be in `b`.
++pub inline fn mayMeet(a: *const Digest, b: *const Digest) -> bool {
++    return (a.*.fine & b.*.fine) != 0 && (a.*.middle & b.*.middle) != 0 && (a.*.coarse & b.*.coarse) != 0
++}
++
++pub fn clear(d: *Digest) -> void {
++    d.*.fine = 0
++    d.*.middle = 0
++    d.*.coarse = 0
++}
++
++pub inline fn add(d: *Digest, glyph: u32) -> void {
++    d.*.fine |= @intCast(u64, 1) << @intCast(u6, glyph & 63)
++    d.*.middle |= @intCast(u64, 1) << @intCast(u6, (glyph >> 4) & 63)
++    d.*.coarse |= @intCast(u64, 1) << @intCast(u6, (glyph >> 9) & 63)
++}
++
++// The bits of `first` to `last` (first <= last), 64 of them again and again.
++fn bitsOf(first: u32, last: u32) -> u64 {
++    if last - first >= 63 { return ALL }
++    const from = ALL << @intCast(u6, first & 63)
++    const to = ALL >> @intCast(u6, 63 - (last & 63))
++    return if (first & 63) <= (last & 63) { from & to } else { from | to }
++}
++
++pub fn addRange(d: *Digest, first: u32, last: u32) -> void {
++    if first > last { return }
++    d.*.fine |= bitsOf(first, last)
++    d.*.middle |= bitsOf(first >> 4, last >> 4)
++    d.*.coarse |= bitsOf(first >> 9, last >> 9)
++}
++
++fn addAll(d: *Digest, other: *const Digest) -> void {
++    d.*.fine |= other.*.fine
++    d.*.middle |= other.*.middle
++    d.*.coarse |= other.*.coarse
++}
++
++// Adds what the coverage table at `off` covers; the bytes read for it.
++fn addCoverage(d: *Digest, t: *m.Table, off: usize) -> usize {
++    if off == 0 { return 0 }
++    const format = m.u16at(t, off)
++    const count = @intCast(usize, m.u16at(t, off + 2))
++    var i: usize = 0
++    if format == 1 {
++        while i < count {
++            add(d, m.u16at(t, off + 4 + i * 2))
++            i += 1
++        }
++        return count * 2
++    }
++    if format == 2 {
++        while i < count {
++            const r = off + 4 + i * 6
++            addRange(d, m.u16at(t, r), m.u16at(t, r + 2))
++            i += 1
++        }
++        return count * 6
++    }
++    return 0
++}
++
++// ---------------------------------------------------------------------------
++// The lookups of a table
++
++pub const Subtable = struct {
++    offset: usize
++    kind: u32
++    unused: u32
++    digest: Digest
++}
++
++// (Its subtables follow it.)
++pub const Lookup = struct {
++    count: usize
++    digest: Digest
++}
++
++pub const SUBTABLE_SIZE: usize = @sizeOf(Subtable)
++
++pub inline fn lookupAt(address: usize) -> *Lookup { return unsafe { @ptrFromInt(*Lookup, address) } }
++pub inline fn subtableAt(address: usize) -> *Subtable { return unsafe { @ptrFromInt(*Subtable, address) } }
++pub inline fn firstSubtable(lookup: usize) -> usize { return lookup + @sizeOf(Lookup) }
++
++// A table's lookups: how many, the bytes read and kept for them so far, then
++// for each the address of its Lookup, 0 until it is made.
++const COUNT: usize = 0
++const SPENT: usize = 4
++const FIRST: usize = 8
++
++// No more is made for a table after this many bytes, nor for a lookup of
++// more subtables: a font may have 65535 lookups that are all the same large
++// one. The others are applied without.
++const MOST_BYTES: u32 = 8 * 1024 * 1024
++const MOST_SUBTABLES: u32 = 2048
++
++pub fn lookupsFreeCallback(address: usize) -> void {
++    var i: usize = 0
++    const count = @intCast(usize, m.get32(address + COUNT))
++    while i < count {
++        m.release(m.getWord(address + FIRST + i * 8))
++        i += 1
++    }
++    m.release(address)
++}
++
++// The lookups of `t`, GSUB (`tableIndex` 0) or GPOS of face `fc`; 0 when
++// there is no memory for them.
++pub fn lookupsOf(fc: usize, tableIndex: u32, t: *m.Table) -> usize {
++    const slot = if tableIndex == 0 { face.A_GSUB } else { face.A_GPOS }
++    const kept = face.accel(fc, slot)
++    if kept != 0 { return kept }
++    const count = layout.lookupCount(t)
++    const made = m.alloc(FIRST + @intCast(usize, count) * 8)
++    if made == 0 { return 0 }
++    m.put32(made + COUNT, count)
++    return face.keepAccel(fc, slot, made, @intFromPtr(lookupsFreeCallback))
++}
++
++// Lookup `index` of `lookups`, those of `t`; 0: it is to be applied as the
++// font has it.
++pub fn lookupOf(lookups: usize, t: *m.Table, tableIndex: u32, index: u32) -> usize {
++    if lookups == 0 || index >= m.get32(lookups + COUNT) { return 0 }
++    const at = lookups + FIRST + @intCast(usize, index) * 8
++    const kept = m.atomicLoadWord(at)
++    if kept != 0 { return kept }
++    if m.atomicLoad32(lookups + SPENT) >= MOST_BYTES { return 0 }
++    const made = makeLookup(lookups, t, tableIndex, layout.lookup(t, index))
++    if made == 0 || m.swapWord(at, 0, made) { return made }
++    m.release(made)
++    return m.atomicLoadWord(at)
++}
++
++fn makeLookup(lookups: usize, t: *m.Table, tableIndex: u32, l: usize) -> usize {
++    const n = layout.subtableCount(t, l)
++    if l == 0 || n > MOST_SUBTABLES { return 0 }
++    const size = @sizeOf(Lookup) + @intCast(usize, n) * SUBTABLE_SIZE
++    const made = m.alloc(size)
++    if made == 0 { return 0 }
++    const lookup = lookupAt(made)
++    const kind = layout.lookupType(t, l)
++    var spent = size
++    var at = firstSubtable(made)
++    var i: u32 = 0
++    while i < n {
++        const s = subtableAt(at)
++        s.*.kind = kind
++        s.*.offset = layout.subtable(t, l, i)
++        // An extension stands for a subtable of another kind.
++        const extension: u32 = if tableIndex == 0 { 7 } else { 9 }
++        if kind == extension && s.*.offset != 0 {
++            s.*.kind = if m.u16at(t, s.*.offset) == 1 { m.u16at(t, s.*.offset + 2) } else { extension }
++            s.*.offset = layout.sub32(t, s.*.offset, 4)
++        }
++        if s.*.offset != 0 && s.*.kind != extension {
++            spent += addCoverage(&s.*.digest, t, coverageOf(t, tableIndex, s.*.kind, s.*.offset))
++            if s.*.digest.fine != 0 {
++                addAll(&lookup.*.digest, &s.*.digest)
++                lookup.*.count += 1
++                at += SUBTABLE_SIZE
++            }
++        }
++        i += 1
++    }
++    // (Threads may add at once: at most what each makes goes over.)
++    _ = m.atomicAdd32(lookups + SPENT, if spent < @intCast(usize, MOST_BYTES) { @intCast(u32, spent) } else { MOST_BYTES })
++    return made
++}
++
++// The coverage of the glyphs that the subtable at `st` can be applied at; 0
++// when it is applied at none.
++fn coverageOf(t: *m.Table, tableIndex: u32, kind: u32, st: usize) -> usize {
++    const contextKind: u32 = if tableIndex == 0 { 5 } else { 7 }
++    if kind == contextKind && m.u16at(t, st) == 3 {
++        return if m.u16at(t, st + 2) == 0 { 0 } else { layout.sub16(t, st, 6) }
++    }
++    if kind == contextKind + 1 && m.u16at(t, st) == 3 {
++        const inputAt = 4 + @intCast(usize, m.u16at(t, st + 2)) * 2
++        return if m.u16at(t, st + inputAt) == 0 { 0 } else { layout.sub16(t, st, inputAt + 2) }
++    }
++    return layout.sub16(t, st, 2)
++}
+diff --git a/std/src/shaping/memory.mlx b/std/src/shaping/memory.mlx
+index a07110f8c..37cfea430 100644
+--- a/std/src/shaping/memory.mlx
++++ b/std/src/shaping/memory.mlx
+@@ -53,15 +53,15 @@ fn currentAllocator() -> Allocator {
+     return allocator
+ }
+ 
+-pub fn get8(address: usize) -> u8 { unsafe { return @ptrFromInt(*u8, address).* } }
++pub inline fn get8(address: usize) -> u8 { unsafe { return @ptrFromInt(*u8, address).* } }
+ pub fn put8(address: usize, value: u8) -> void { unsafe { @ptrFromInt(*u8, address).* = value } }
+-pub fn get16(address: usize) -> u16 { unsafe { return @ptrFromInt(*u16, address).* } }
++pub inline fn get16(address: usize) -> u16 { unsafe { return @ptrFromInt(*u16, address).* } }
+ pub fn put16(address: usize, value: u16) -> void { unsafe { @ptrFromInt(*u16, address).* = value } }
+-pub fn get32(address: usize) -> u32 { unsafe { return @ptrFromInt(*u32, address).* } }
++pub inline fn get32(address: usize) -> u32 { unsafe { return @ptrFromInt(*u32, address).* } }
+ pub fn put32(address: usize, value: u32) -> void { unsafe { @ptrFromInt(*u32, address).* = value } }
+ pub fn get64(address: usize) -> u64 { unsafe { return @ptrFromInt(*u64, address).* } }
+ pub fn put64(address: usize, value: u64) -> void { unsafe { @ptrFromInt(*u64, address).* = value } }
+-pub fn getWord(address: usize) -> usize { unsafe { return @ptrFromInt(*usize, address).* } }
++pub inline fn getWord(address: usize) -> usize { unsafe { return @ptrFromInt(*usize, address).* } }
+ pub fn putWord(address: usize, value: usize) -> void { unsafe { @ptrFromInt(*usize, address).* = value } }
+ pub fn getI32(address: usize) -> i32 { return @bitCast(i32, get32(address)) }
+ pub fn putI32(address: usize, value: i32) -> void { put32(address, @bitCast(u32, value)) }
+@@ -234,7 +234,7 @@ pub fn i32at(t: *const Table, offset: usize) -> i32 { return @bitCast(i32, u32at
+ pub fn fits(t: *const Table, offset: usize, size: usize) -> bool { return offset <= t.*.length && size <= t.*.length - offset }
+ 
+ // Big-endian values at an address (the caller has checked the bounds).
+-pub fn be16(address: usize) -> u32 { return (@intCast(u32, get8(address)) << 8) | @intCast(u32, get8(address + 1)) }
++pub inline fn be16(address: usize) -> u32 { return (@intCast(u32, get8(address)) << 8) | @intCast(u32, get8(address + 1)) }
+ pub fn be32(address: usize) -> u32 { return (@intCast(u32, get8(address)) << 24) | (@intCast(u32, get8(address + 1)) << 16) | (@intCast(u32, get8(address + 2)) << 8) | @intCast(u32, get8(address + 3)) }
+ 
+ // ---------------------------------------------------------------------------
+diff --git a/std/src/shaping/shape.mlx b/std/src/shaping/shape.mlx
+index 18f52c885..0828c9d65 100644
+--- a/std/src/shaping/shape.mlx
++++ b/std/src/shaping/shape.mlx
+@@ -14,6 +14,7 @@ const font = @import("./font.mlx")
+ const buffer = @import("./buffer.mlx")
+ const layout = @import("./layout.mlx")
+ const p = @import("./props.mlx")
++const digest = @import("./digest.mlx")
+ const apply = @import("./apply.mlx")
+ const plan = @import("./plan.mlx")
+ const shapers = @import("./shapers.mlx")
+@@ -609,6 +610,15 @@ fn substituteStart(f: usize, b: *buffer.Buffer) -> void {
+     }
+ }
+ 
++fn glyphsIn(b: *buffer.Buffer, glyphs: *digest.Digest) -> void {
++    digest.clear(glyphs)
++    var i: u32 = 0
++    while i < b.*.len {
++        digest.add(glyphs, buffer.info(b, i).*.codepoint)
++        i += 1
++    }
++}
++
+ // Applies the map's lookups of one table, stage by stage (hb_ot_map_t::
+ // apply).
+ fn applyMap(c: *Context, tableIndex: u32) -> void {
+@@ -616,6 +626,10 @@ fn applyMap(c: *Context, tableIndex: u32) -> void {
+     const b = c.*.buf
+     var ac: apply.Apply = undefined
+     apply.init(&ac, tableIndex, c.*.font, @intFromPtr(b))
++    // What glyphs the buffer has, to leave out the lookups that have
++    // nothing for any of them; known until a lookup or a pause changes some.
++    var glyphs: digest.Digest = undefined
++    var isKnown = false
+     const ls = plan.lookups(map, tableIndex)
+     const ss = plan.stages(map, tableIndex)
+     var i: u32 = 0
+@@ -626,7 +640,12 @@ fn applyMap(c: *Context, tableIndex: u32) -> void {
+         while i < last {
+             const lm = plan.vecAt(ls, i)
+             const lookupIndex = m.get32(lm + plan.LM_INDEX)
+-            const l = layout.lookup(&ac.t, lookupIndex)
++            const known = digest.lookupOf(ac.lookups, &ac.t, tableIndex, lookupIndex)
++            if known != 0 && !isKnown {
++                glyphsIn(b, &glyphs)
++                isKnown = true
++            }
++            const l = if known != 0 && !digest.mayMeet(&glyphs, &digest.lookupAt(known).*.digest) { 0 } else { layout.lookup(&ac.t, lookupIndex) }
+             if l != 0 {
+                 const flags = m.get32(lm + plan.LM_FLAGS)
+                 ac.lookupIndex = lookupIndex
+@@ -635,12 +654,15 @@ fn applyMap(c: *Context, tableIndex: u32) -> void {
+                 ac.autoZwnj = (flags & plan.MF_AUTO_ZWNJ) != 0
+                 ac.random = (flags & plan.MF_RANDOM) != 0
+                 ac.perSyllable = (flags & plan.MF_PER_SYLLABLE) != 0
+-                _ = apply.applyString(&ac, l)
++                if apply.applyString(&ac, l) { isKnown = false }
+             }
+             i += 1
+         }
+         const pause = m.get32(stage + plan.ST_PAUSE)
+-        if pause != 0 { _ = shapers.pause(pause, c.*.plan, c.*.font, b) }
++        if pause != 0 {
++            _ = shapers.pause(pause, c.*.plan, c.*.font, b)
++            isKnown = false
++        }
+         s += 1
+     }
+     apply.fini(&ac)
 -- 
 2.43.0
 

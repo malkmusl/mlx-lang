@@ -18,21 +18,34 @@ programs on brixOS link in.
 | --- | ---: | --- |
 | `isa.mlx` | 1492 | The instructions GFX8 has, with their formats and numbers: 946, generated (below) |
 | `encode.mlx` | 479 | An instruction as a record, and its words for the card; the operand numbers, the inline constants, the wait word |
-| `decode.mlx` | 699 | The words back into the record, and the record as text in LLVM's syntax (the disassembler) |
-| `wave.mlx` | 1669 | The interpreter: a wave of 64 lanes, a compute dispatch started as the card starts it |
-| `shader_ir.mlx` | 1155 | The compiler's front: SPIR-V read into SSA values with block parameters, division lowered, uniform and varying values marked |
-| `shader_code.mlx` | 1435 | The compiler's back: selection, control flow on the exec mask, registers, waits, wait states, assembly, the shader's facts |
-| `shader.mlx` | 72 | The compiler as the driver calls it: `shader.compile(spirv, allocator, words, &facts, &failure)` |
+| `decode.mlx` | 765 | The words back into the record, and the record as text in LLVM's syntax (the disassembler) |
+| `wave.mlx` | 2712 | The interpreter: a wave of 64 lanes, a compute dispatch started as the card starts it, or a wave of vertices or of pixels in their quads |
+| `card_texture.mlx` | 446 | The card's texture unit: an image's and a sampler's descriptor read, a sample, gather, load or size answered |
+| `shader_ir.mlx` | 5430 | The compiler's front: SPIR-V read into SSA values with block parameters, functions written out where they are called, division lowered, uniform and varying values marked |
+| `shader_math.mlx` | 459 | GLSL.std.450 in the card's instructions |
+| `shader_code.mlx` | 2848 | The compiler's back: selection, control flow on the exec mask, registers, waits, wait states, assembly, the shader's facts |
+| `shader.mlx` | 97 | The compiler as the driver calls it: `shader.compileWith(spirv, &layout, allocator, words, &facts, &failure)`, `shader.compile` without a layout |
 
-What the compiler takes at this stage: a GLCompute shader with one
-function, 32-bit integers and booleans, function variables, push constant
-words, storage buffers of words (set 0, any binding), the built-ins
-GlobalInvocationId, LocalInvocationId and WorkgroupId, SPIR-V's integer
-arithmetic, comparisons and logic, selections, and loops whose condition
-is at their top. That is what std.gpu's nine kernels use. Everything else
-is refused with the opcode and the word where it stands (no floats in
-SPIR-V yet, no switch, no break, no function calls, no spilling, no
-boolean of a loop's header read after the loop).
+What the compiler takes is said at the head of `shader_ir.mlx`: compute,
+vertex and fragment shaders of 32-bit integers, floats and booleans with
+their vectors, matrices, structures and arrays; function calls; control
+flow of any structured shape (switches, breaks, returns in the middle,
+discard, OpPhi); uniform buffers by any index; up to four descriptor sets
+and arrays in them; images sampled, gathered, fetched and asked for their
+size; differences between pixels; GLSL.std.450 but for its doubles and its
+interpolation at other places. That is what ANGLE
+writes for WebGL 1, for WebKit's compositor and for its own work: the 212
+modules in `tests/support/angle_shaders.bin`, taken from WebKit running
+its test pages. Everything else is refused with the opcode and the word
+where it stands: storage images, texel buffers, multisampled images,
+inputs per sample, atomics, clip distances.
+Registers are never spilled to memory. A shader that holds more values at
+once than the card has vector registers for (256 less the entry ones: 44
+vectors of four live at once fit, 80 do not) is refused; no module of
+ANGLE's own comes near.
+What a compile costs in memory: its tables, 24 MB, made at the first
+compile and kept; at most 81 KB of values, given back when it is done; and
+at most 640 KB of stack: a module nested deeper is refused.
 Division and remainder by a variable are Mesa's reciprocal sequence
 (nir_lower_idiv.c's emit_udiv and emit_idiv, about nineteen operations
 with a float reciprocal in them), by a constant power of two a shift or a
@@ -194,9 +207,9 @@ negotiated as for any driver. `vkinfo` (projects/brix/tools/vkinfo, in the
 image), the compositor (its `card.brixos.mlx`) and the desktop's programs
 (one line each, `projects/desktop/shared/card.brixos.mlx`'s `offer`) do
 so. The compiler's large tables (shader_ir.mlx's and shader_code.mlx's,
-16 MiB together) are made at the first compile, not kept in the
+24 MB together) are made at the first compile, not kept in the
 program's data: a program that carries the driver and finds no card
-holds 0.4 MiB of zeroed data for it, not 16.
+holds 0.4 MiB of zeroed data for it, not 24.
 
 What it answers: the instance is Vulkan 1.1 and answers every
 instance-level command of 1.0 and 1.1 (all of them queries); at stage
@@ -434,6 +447,13 @@ the device's memory and address space (`device.mlx`), the compiler
 (`render.mlx`) each have a lock word. A pipeline cache keeps nothing: the
 compiler is quick.
 
+**Rooms.** A command of the shipped library has 1 MiB of its thread's arena
+for the values it hands on by address (`compiler/libc/vulkan/dispatch.mlx`);
+nothing in it comes back before the command ends, and one that wants more
+ends the program. What repeats within a command must not leave any there:
+what a compile took is given back (`compile.mlx`), the copies, barriers and
+draws take none; `tests/872` holds the heavy commands to a quarter of it.
+
 **What is reported is what is built.** ANGLE believes the features, limits
 and formats it is told; `tests/870` asks for every vertex format of Vulkan
 1.0 and holds the answer against what a pipeline takes, `tests/871` asks for
@@ -453,11 +473,11 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the first triangle's proof.
 
-Tests 865 to 871 are the proof of the rest: small Vulkan programs that draw
+Tests 865 to 872 are the proof of the rest: small Vulkan programs that draw
 and hold every pixel against an answer worked out on the processor (images
 and blending, depth and stencil, draws, descriptor sets and textures,
-threads, vertex formats, refusals). The same programs run on Mesa's
-lavapipe with the same answers:
+threads, vertex formats, refusals, the room a command may take). The same
+programs run on Mesa's lavapipe with the same answers:
 
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
 
@@ -534,14 +554,17 @@ needed to build:
 - `tools/check_gcn_encoding.sh [compiler]` gives LLVM's assembler for the
   card (`llvm-mc -triple=amdgcn -mcpu=tonga`, the same generation as
   Polaris) every instruction the compiler emits for the nine kernels and
-  every one its selection can emit in a few operand patterns
-  (`tools/gcn-encoding/main.mlx` lists them): LLVM must make our words of
-  our text, and our text of our words. Where llvm-mc is not installed it
-  says so and passes.
+  for ANGLE's 212 modules, and every one its selection can emit in a few
+  operand patterns (`tools/gcn-encoding/main.mlx` lists them; the images',
+  the interpolation's, the typed loads', the exports' and the
+  permutations' too), some 11700 in all: LLVM must make our words of our text,
+  and our text of our words. Where llvm-mc is not installed it says so and
+  passes.
 
 ## How the proof works
 
-Five tests, each built for the host by `tests/run_std_modules.sh`:
+For the compute stage five tests, for the graphics stages four more
+(below), each built for the host by `tests/run_std_modules.sh`:
 
 - `tests/495_gcn_encoding_runtime.mlx`: an instruction of every format
   the card has (SOP2 to EXP, VOP3 with its modifiers and the carry forms,
@@ -597,6 +620,44 @@ Five tests, each built for the host by `tests/run_std_modules.sh`:
   a literal moved before an if and a loop holds through them; a loop's
   round makes its values anew.
 
+The graphics stages' shaders, 875 to 878:
+
+- `tests/875_shader_modules_runtime.mlx`: ANGLE's 212 modules, each
+  compiled with the layout it declares, run on the model with made-up
+  vertices, quads, blocks, textures and samplers, and every number it
+  exports held against an interpreter of the SPIR-V itself
+  (`tools/gcn-shader/reference.mlx`, written apart from the compiler).
+  Results to a few units in the last place, the functions the
+  specification gives room (sine, powers, logarithms) within that room.
+- `tests/876_shader_refusals_runtime.mlx`: the same modules with words
+  changed at chance, refused or compiled and never a crash; the values a
+  compile takes; nesting past the stack; what is refused by name.
+- `tests/877_card_texture_runtime.mlx`: the texture unit on descriptors
+  written bit by bit from the GCN3 document, against texels worked out by
+  hand.
+- `tests/878_wave_graphics_runtime.mlx`: the interpreter's part of the
+  graphics stages: images with their waits, whole quads and DPP, the
+  interpolation, the exports, what the document says of infinities, NaNs
+  and buffers read past their end (`wave.byDocument`, which the host
+  card's draws set).
+
+`tools/gcn-shader` does the first two for any SPIR-V file: `-c FILE.spv`
+runs it against the interpreter of the SPIR-V, `-f FILE.spv` changes words
+of it 2000 times, `-d` prints the code. And through the real ANGLE:
+WebKit's WebGL pages and 36 programs of GLSL written to reach every path
+(`tools/gcn-shader/programs.html` and `programs-large.html`: loops,
+arrays, matrices, derivatives, points, a sphere tracer, four lights, a blur
+with an array of 180 vectors), drawn over the host card and over lavapipe:
+
+    ./mlx build vulkan-host-card
+    tools/check_voyager_driver.sh --size 340x260 --run host tools/gcn-shader/programs.html
+    tools/check_voyager_driver.sh --size 340x260 --run lavapipe tools/gcn-shader/programs.html
+
+Of 76800 pixels 128 in the first and 311 in the second are further apart
+than two steps of 255 (85 and 189 further than eight): those looked at
+stand exactly on a texel's edge or on a discontinuity of the program, or
+are differences between neighbours, where a last bit is much.
+
 The interpreter runs the words, not the compiler's records, and refuses
 rather than guesses: what the sources do not say of the card stops a run
 and names the place (wave.mlx's head lists each case). It also keeps the
@@ -639,6 +700,15 @@ trusted:
   here first.
 - Whether s_endpgm waits for outstanding stores by itself: not said; the
   compiler always waits explicitly.
+- The texture unit's filter: the model weighs four texels in 256ths; how
+  the card rounds the sum is not in the sources. Nor is which of the two
+  filters a sample at level 0 takes when the sampler has both (the model:
+  the magnification's).
+- v_fract_f32 of a negative number nearer to 0 than 2^-25: the model gives
+  1.0, the document's formula rounded; the card may keep it below 1.
+- A DPP instruction that reads a lane that is off: not said, and never
+  done: a difference taken inside a condition or after a discard goes
+  through a register that is 0 in such lanes.
 - Stage (c). `gpucheck graphics` asks for a target drawn to and read back
   by the ring's DMA after the colour block's flush, the pixels on an edge
   two triangles share (PA_SC_EDGERULE's bits are not in the sources: the
@@ -672,5 +742,5 @@ the interpreter of stage (b), built ahead of it.
   place, timestamps, floats in compute, swapchains.
 - (e) Vulkan 1.0 as required: textures, tiling, every mandatory format,
   the conformance suite; the compiler grown to SPIR-V 1.0's whole shader
-  subset (spilling, calls, switch).
+  subset (spilling, storage images, atomics, levels of detail).
 - (f) 1.1 to 1.3.
