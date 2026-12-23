@@ -1,0 +1,709 @@
+// Reads the texts of an @asm statement by statement: labels, directives,
+// macros and repetitions, and the instructions, which encode.mlx takes.
+//
+// A macro's lines are put together from its body and its arguments, each
+// byte with the place it is told at: the body's, also for what an argument
+// brought. What came from an argument is marked, so a `{name}` in it is
+// never taken for a parameter (words.ARGUMENT). The texts being read lie on
+// a stack of their own: a macro may use itself as deep as it has lines.
+const words = @import("./words.mlx")
+const names = @import("./names.mlx")
+const blocks = @import("./block.mlx")
+const code = @import("./code.mlx")
+const operands = @import("./operands.mlx")
+const encode = @import("./encode.mlx")
+
+const NONE = blocks.NONE
+const Text = words.Text
+const Assembly = code.Assembly
+
+const MAX_LINES: usize = 100000
+
+const Macro = struct {
+    name: []const u8
+    parameters: [*]Text
+    parameterCount: usize
+    body: Text
+}
+
+// A text being read: the @asm's own, a macro's lines, or a repetition's.
+const Frame = struct {
+    text: Text
+    at: usize
+    // The outermost use of a macro it comes from, or NONE.
+    usedAt: usize
+    // The conditions open when it began.
+    conditions: usize
+    // A repetition: the times left; `.irp`: its body, its name and the
+    // words left.
+    times: usize
+    body: Text
+    name: Text
+    list: Text
+}
+
+const Condition = struct {
+    // Whether its lines are read, whether a part of it was, whether
+    // `.else` stood.
+    taken: bool
+    done: bool
+    otherwise: bool
+    place: usize
+    word: []const u8
+}
+
+const Reader = struct {
+    assembly: *Assembly
+    macros: [*]Macro
+    macroCount: usize
+    macroCapacity: usize
+    frames: [*]Frame
+    frameCount: usize
+    frameCapacity: usize
+    conditions: [*]Condition
+    conditionCount: usize
+    conditionCapacity: usize
+    lines: usize
+    stopped: bool
+}
+
+pub fn read(assembly: *Assembly) -> void {
+    const unit = assembly.*.unit
+    const allocator = unit.*.allocator
+    var reader: Reader = undefined
+    reader.assembly = assembly
+    reader.macroCount = 0
+    reader.macroCapacity = 8
+    reader.frameCount = 0
+    reader.frameCapacity = 8
+    reader.conditionCount = 0
+    reader.conditionCapacity = 8
+    reader.lines = 0
+    reader.stopped = false
+    unsafe {
+        reader.macros = @ptrCast([*]Macro, allocator.alloc(8 * @sizeOf(Macro), 8).?)
+        reader.frames = @ptrCast([*]Frame, allocator.alloc(8 * @sizeOf(Frame), 8).?)
+        reader.conditions = @ptrCast([*]Condition, allocator.alloc(8 * @sizeOf(Condition), 8).?)
+    }
+    // The texts as one, a newline between them.
+    var size: usize = 0
+    var part: usize = 0
+    while part < unit.*.block.*.partCount {
+        size += unit.*.block.*.parts[part].bytes.length + 1
+        part += 1
+    }
+    var whole = words.builder(allocator, size)
+    part = 0
+    while part < unit.*.block.*.partCount {
+        const bytes = unit.*.block.*.parts[part].bytes
+        const start = part << 32
+        for byte, at in bytes { words.put(&whole, byte, start + at) }
+        words.put(&whole, words.NEWLINE, start + bytes.length)
+        part += 1
+    }
+    push(&reader, words.textOf(&whole), NONE, 1)
+    while reader.frameCount > 0 && !reader.stopped { step(&reader) }
+    unit.*.usedAt = NONE
+}
+
+fn wrong(reader: *Reader, text: Text, message: []const u8, help: []const u8) -> void {
+    blocks.report(reader.*.assembly.*.unit, blocks.TEXT, words.startOf(text, 0), text.length, message, help)
+    reader.*.assembly.*.broken = true
+}
+
+fn say(reader: *Reader, a: []const u8, b: []const u8, c: []const u8) -> []const u8 { return blocks.say(reader.*.assembly.*.unit, a, b, c, "", "") }
+
+fn push(reader: *Reader, text: Text, usedAt: usize, times: usize) -> void {
+    if reader.*.frameCount == reader.*.frameCapacity {
+        const size = reader.*.frameCapacity * @sizeOf(Frame)
+        unsafe { reader.*.frames = @ptrCast([*]Frame, words.grown(reader.*.assembly.*.unit.*.allocator, @ptrCast([*]u8, reader.*.frames), size, size * 2, 8)) }
+        reader.*.frameCapacity = reader.*.frameCapacity * 2
+    }
+    const empty = words.slice(text, 0, 0)
+    reader.*.frames[reader.*.frameCount] = Frame.{ .text = text, .at = 0, .usedAt = usedAt, .conditions = reader.*.conditionCount, .times = times, .body = empty, .name = empty, .list = empty }
+    reader.*.frameCount += 1
+}
+
+// Reads one statement of the innermost text, or ends that text.
+fn step(reader: *Reader) -> void {
+    const frame = &reader.*.frames[reader.*.frameCount - 1]
+    reader.*.assembly.*.unit.*.usedAt = frame.*.usedAt
+    if frame.*.at >= frame.*.text.length {
+        endFrame(reader, frame)
+        return
+    }
+    const statement = next(frame.*.text, &frame.*.at)
+    if statement.length == 0 { return }
+    if reader.*.frameCount > 1 {
+        reader.*.lines += 1
+        if reader.*.lines > MAX_LINES {
+            const outermost = reader.*.frames[1].usedAt
+            blocks.reportAt(reader.*.assembly.*.unit, blocks.TEXT, if outermost != NONE { outermost } else { words.placeOf(statement, 0) }, statement.length, "the macros of this text make more than 100000 lines", "", NONE)
+            reader.*.assembly.*.broken = true
+            reader.*.stopped = true
+            return
+        }
+    }
+    const skipped = reader.*.conditionCount > 0 && !reader.*.conditions[reader.*.conditionCount - 1].taken
+    if skipped {
+        skip(reader, statement)
+        return
+    }
+    // What other assemblers end a statement with.
+    var end: usize = 0
+    while end < statement.length && statement.bytes[end] != words.SEMICOLON && statement.bytes[end] != words.HASH { end += 1 }
+    if end < statement.length {
+        const mark = words.slice(statement, end, end + 1)
+        if mark.bytes[0] == words.HASH {
+            wrong(reader, mark, "`#` starts no comment", "a comment starts with `//`")
+        } else {
+            wrong(reader, mark, "`;` ends no instruction", "one instruction stands on a line, and a comment starts with `//`")
+        }
+    }
+    const part = words.trim(words.slice(statement, 0, end))
+    if part.length > 0 { take(reader, part) }
+}
+
+fn endFrame(reader: *Reader, frame: *Frame) -> void {
+    // What `.if` opened in a text ends in it.
+    if reader.*.conditionCount > frame.*.conditions {
+        const open = reader.*.conditions[reader.*.conditionCount - 1]
+        blocks.report(reader.*.assembly.*.unit, blocks.TEXT, open.place, 3, "`.if` has no `.endif`", "")
+        reader.*.assembly.*.broken = true
+        reader.*.conditionCount = frame.*.conditions
+    }
+    if frame.*.name.length > 0 {
+        if nextWord(reader, frame) { return }
+    } else if frame.*.times > 1 {
+        frame.*.times -= 1
+        frame.*.at = 0
+        return
+    }
+    reader.*.frameCount -= 1
+}
+
+// `.irp`: the body again with the next word of the list; false when there
+// is none.
+fn nextWord(reader: *Reader, frame: *Frame) -> bool {
+    if frame.*.times == 0 { return false }
+    const list = frame.*.list
+    const end = comma(list, 0)
+    const word = words.trim(words.slice(list, 0, end))
+    if end >= list.length { frame.*.times = 0 } else { frame.*.list = words.slice(list, end + 1, list.length) }
+    frame.*.text = replaced(reader, frame.*.body, &frame.*.name, &word, 1)
+    frame.*.at = 0
+    return true
+}
+
+// The statement at `at`, which moves behind it: a line up to its comment.
+fn next(text: Text, at: *usize) -> Text {
+    const start = at.*
+    var end = start
+    while end < text.length && text.bytes[end] != words.NEWLINE && !(text.bytes[end] == words.SLASH && end + 1 < text.length && text.bytes[end + 1] == words.SLASH) { end += 1 }
+    at.* = end
+    while at.* < text.length && text.bytes[at.*] != words.NEWLINE { at.* += 1 }
+    at.* += 1
+    return words.trim(words.slice(text, start, end))
+}
+
+// The first comma from `start` that stands outside parentheses and
+// brackets, or the text's length.
+fn comma(text: Text, start: usize) -> usize {
+    var depth: usize = 0
+    var at = start
+    while at < text.length {
+        const byte = text.bytes[at]
+        if byte == words.OPEN || byte == words.BRACKET { depth += 1 }
+        if (byte == words.CLOSE || byte == words.BRACKET_END) && depth > 0 { depth -= 1 }
+        if byte == words.COMMA && depth == 0 { return at }
+        at += 1
+    }
+    return at
+}
+
+// The statement's first word: up to a blank.
+fn firstWord(text: Text) -> Text {
+    var end: usize = 0
+    while end < text.length && !words.isBlank(text.bytes[end]) { end += 1 }
+    return words.slice(text, 0, end)
+}
+
+fn restOf(text: Text, first: Text) -> Text { return words.trim(words.slice(text, first.length, text.length)) }
+
+// ---------------------------------------------------------------------------
+// One statement
+
+fn take(reader: *Reader, raw: Text) -> void {
+    const assembly = reader.*.assembly
+    var statement = raw
+    // A body is kept as it stands: its names are its parameters' first.
+    var first = firstWord(statement)
+    if first.bytes[0] == words.DOT && repeats(reader, statement, first) { return }
+    if !constants(reader, &statement) { return }
+    // Labels before the instruction.
+    while true {
+        var end: usize = 0
+        while end < statement.length && words.isWord(statement.bytes[end]) { end += 1 }
+        if end == 0 || end >= statement.length || statement.bytes[end] != words.COLON { break }
+        label(reader, words.slice(statement, 0, end))
+        statement = words.trim(words.slice(statement, end + 1, statement.length))
+    }
+    if statement.length == 0 { return }
+    first = firstWord(statement)
+    if first.bytes[0] == words.DOT {
+        if !repeats(reader, statement, first) { directive(reader, statement, first) }
+        return
+    }
+    const macro = macroNamed(reader, words.bytesOf(first))
+    if macro != NONE {
+        useMacro(reader, macro, statement, first)
+        return
+    }
+    // A prefix stands before its instruction.
+    var prefix = words.slice(statement, 0, 0)
+    if words.isIn(words.bytesOf(first), "lock rep repe repz repne repnz") && first.length < statement.length {
+        prefix = first
+        statement = restOf(statement, first)
+        first = firstWord(statement)
+    }
+    encode.instruction(assembly, prefix, first, restOf(statement, first))
+}
+
+fn label(reader: *Reader, name: Text) -> void {
+    const assembly = reader.*.assembly
+    const word = words.bytesOf(name)
+    if words.isDigit(word[0]) {
+        for byte in word {
+            if !words.isDigit(byte) {
+                wrong(reader, name, say(reader, "`", word, "` is no number"), "")
+                return
+            }
+        }
+    } else if names.isTaken(word) {
+        taken(reader, name)
+        return
+    } else if code.labelNamed(assembly, word) != NONE {
+        wrong(reader, name, say(reader, "label `", word, "` stands twice"), "a number may repeat: `1:`, then `jnz 1b` or `jz 1f`")
+        return
+    }
+    code.addLabel(assembly, word, words.placeOf(name, 0))
+}
+
+fn taken(reader: *Reader, name: Text) -> void { wrong(reader, name, say(reader, "`", words.bytesOf(name), "` is a word of the assembler: it names nothing else"), "") }
+
+// Writes the digits of `const` operands where the text names them; false
+// when its braces are wrong.
+fn constants(reader: *Reader, statement: *Text) -> bool {
+    const assembly = reader.*.assembly
+    const unit = assembly.*.unit
+    const text = statement.*
+    var at: usize = 0
+    var some = false
+    var open = NONE
+    while at < text.length {
+        if operands.isReference(text, at) && constantAt(unit, text, at) != NONE { some = true }
+        if text.bytes[at] == words.BRACE_END && open == NONE { open = at }
+        if (text.bytes[at] == words.BRACE || text.bytes[at] == words.BRACE_END) && open != NONE && text.bytes[open] == text.bytes[at] {
+            break
+        }
+        if text.bytes[at] == words.BRACE { open = at }
+        if text.bytes[at] == words.BRACE_END { open = NONE }
+        at += 1
+    }
+    if open != NONE {
+        operands.unclosed(assembly, text, open)
+        assembly.*.broken = true
+        return false
+    }
+    if !some { return true }
+    var made = words.builder(unit.*.allocator, text.length + 24)
+    at = 0
+    while at < text.length {
+        const index = if operands.isReference(text, at) { constantAt(unit, text, at) } else { NONE }
+        if index == NONE {
+            words.put(&made, text.bytes[at], text.places[at])
+            at += 1
+            continue
+        }
+        var found: operands.Reference = undefined
+        if !operands.reference(assembly, text, at, &found) {
+            assembly.*.broken = true
+            return false
+        }
+        var digits = words.writer(unit.*.allocator)
+        words.writeNumber(&digits, unit.*.block.*.operands[index].value)
+        for byte in words.written(&digits) { words.put(&made, byte, text.places[at]) }
+        at = found.end
+    }
+    statement.* = words.textOf(&made)
+    return true
+}
+
+// The `const` operand that `{name` at `at` names, or NONE.
+fn constantAt(unit: *const blocks.Unit, text: Text, at: usize) -> usize {
+    var end = at + 1
+    while end < text.length && text.bytes[end] != words.BRACE_END && text.bytes[end] != words.COLON { end += 1 }
+    const index = blocks.operandNamed(unit, words.bytesOf(words.trim(words.slice(text, at + 1, end))))
+    return if index != NONE && unit.*.block.*.operands[index].kind == blocks.CONSTANT { index } else { NONE }
+}
+
+// ---------------------------------------------------------------------------
+// Directives
+
+const DATA = ".byte .short .word .value .hword .2byte .long .int .4byte .quad .8byte .octa .16byte .ascii .asciz .string .string8 .zero .skip .space .fill .float .single .double .tfloat .sleb128 .uleb128 .incbin .insn"
+
+fn directive(reader: *Reader, statement: Text, first: Text) -> void {
+    const assembly = reader.*.assembly
+    const word = words.bytesOf(first)
+    const rest = restOf(statement, first)
+    if words.same(word, ".balign") {
+        var value: i64 = 0
+        if rest.length > 0 && !operands.number(assembly, rest, &value) {
+            assembly.*.broken = true
+            return
+        }
+        if value < 1 || value > 64 || value & (value - 1) != 0 {
+            wrong(reader, if rest.length > 0 { rest } else { first }, "`.balign` takes a power of two, 64 at most", "")
+            return
+        }
+        const made = code.room(assembly)
+        made.*.kind = code.ALIGN
+        made.*.place = words.placeOf(first, 0)
+        made.*.word = word
+        made.*.target = @intCast(usize, value)
+        if made.*.target > assembly.*.alignment { assembly.*.alignment = made.*.target }
+        code.keep(assembly)
+        return
+    }
+    if words.same(word, ".set") {
+        const end = comma(rest, 0)
+        const name = words.trim(words.slice(rest, 0, end))
+        var good = name.length > 0 && end < rest.length && !words.isDigit(name.bytes[0])
+        for byte in words.bytesOf(name) {
+            if !words.isWord(byte) { good = false }
+        }
+        if !good {
+            wrong(reader, if rest.length > 0 { rest } else { first }, "`.set` takes a name, a comma and a number", "")
+            return
+        }
+        if names.isTaken(words.bytesOf(name)) {
+            taken(reader, name)
+            return
+        }
+        var value: i64 = 0
+        if !operands.number(assembly, words.slice(rest, end + 1, rest.length), &value) {
+            assembly.*.broken = true
+            return
+        }
+        code.setConstant(assembly, words.bytesOf(name), value)
+        return
+    }
+    if words.same(word, ".if") {
+        var value: i64 = 0
+        if rest.length == 0 { wrong(reader, first, "`.if` takes a number", "") } else if !operands.number(assembly, rest, &value) { assembly.*.broken = true }
+        pushCondition(reader, first, value != 0)
+        return
+    }
+    if words.same(word, ".else") || words.same(word, ".endif") {
+        condition(reader, first)
+        return
+    }
+    if words.same(word, ".endm") || words.same(word, ".endr") {
+        wrong(reader, first, say(reader, "`", word, "` ends nothing"), "")
+        return
+    }
+    if words.isIn(word, DATA) {
+        wrong(reader, first, say(reader, "`", word, "` puts data into the text"), "a table is a constant of the module, named with `symbol(...)`")
+        return
+    }
+    wrong(reader, first, say(reader, "`", word, "` is no directive of @asm"), "")
+}
+
+fn pushCondition(reader: *Reader, first: Text, taken: bool) -> void {
+    if reader.*.conditionCount == reader.*.conditionCapacity {
+        const size = reader.*.conditionCapacity * @sizeOf(Condition)
+        unsafe { reader.*.conditions = @ptrCast([*]Condition, words.grown(reader.*.assembly.*.unit.*.allocator, @ptrCast([*]u8, reader.*.conditions), size, size * 2, 8)) }
+        reader.*.conditionCapacity = reader.*.conditionCapacity * 2
+    }
+    reader.*.conditions[reader.*.conditionCount] = Condition.{ .taken = taken, .done = taken, .otherwise = false, .place = words.placeOf(first, 0), .word = words.bytesOf(first) }
+    reader.*.conditionCount += 1
+}
+
+// `.else` and `.endif`, of an `.if` of the same text.
+fn condition(reader: *Reader, first: Text) -> void {
+    const word = words.bytesOf(first)
+    const frame = &reader.*.frames[reader.*.frameCount - 1]
+    const open = if reader.*.conditionCount > frame.*.conditions { reader.*.conditionCount } else { 0 }
+    if open == 0 || (words.same(word, ".else") && reader.*.conditions[open - 1].otherwise) {
+        wrong(reader, first, say(reader, "`", word, "` ends nothing"), "")
+        return
+    }
+    if words.same(word, ".endif") {
+        reader.*.conditionCount -= 1
+        return
+    }
+    const now = &reader.*.conditions[open - 1]
+    now.*.otherwise = true
+    now.*.taken = !now.*.done
+}
+
+// A statement in a part of an `.if` that is not read: only what opens and
+// closes such parts counts.
+fn skip(reader: *Reader, statement: Text) -> void {
+    const first = firstWord(statement)
+    const word = words.bytesOf(first)
+    if words.same(word, ".if") {
+        pushCondition(reader, first, false)
+        // (Its `.else` is not read either.)
+        reader.*.conditions[reader.*.conditionCount - 1].done = true
+    } else if words.same(word, ".else") || words.same(word, ".endif") {
+        condition(reader, first)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Macros and repetitions
+
+// `.macro`, `.irp` and `.rept`: whether the statement is one of them.
+fn repeats(reader: *Reader, statement: Text, first: Text) -> bool {
+    const word = words.bytesOf(first)
+    const isMacro = words.same(word, ".macro")
+    const isList = words.same(word, ".irp")
+    if !isMacro && !isList && !words.same(word, ".rept") { return false }
+    var rest = restOf(statement, first)
+    const body = bodyOf(reader, first, isMacro)
+    if body.length == NONE { return true }
+    if isMacro {
+        define(reader, first, rest, body)
+        return true
+    }
+    if !constants(reader, &rest) { return true }
+    const frame = &reader.*.frames[reader.*.frameCount - 1]
+    const usedAt = frame.*.usedAt
+    if isList {
+        const end = comma(rest, 0)
+        const name = words.trim(words.slice(rest, 0, end))
+        if name.length == 0 || !isPlain(name) {
+            wrong(reader, if rest.length > 0 { rest } else { first }, "`.irp` takes a name and words, commas between them", "")
+            return true
+        }
+        if end >= rest.length { return true }
+        push(reader, words.slice(body, 0, 0), usedAt, 1)
+        const made = &reader.*.frames[reader.*.frameCount - 1]
+        made.*.body = body
+        made.*.name = name
+        made.*.list = words.slice(rest, end + 1, rest.length)
+        return true
+    }
+    var times: i64 = 0
+    if rest.length == 0 {
+        wrong(reader, first, "`.rept` takes a number of times", "")
+        return true
+    }
+    if !operands.number(reader.*.assembly, rest, &times) {
+        reader.*.assembly.*.broken = true
+        return true
+    }
+    if times < 0 {
+        wrong(reader, rest, "`.rept` takes a number of times", "")
+        return true
+    }
+    if times > 0 { push(reader, body, usedAt, @intCast(usize, times)) }
+    return true
+}
+
+fn isPlain(name: Text) -> bool {
+    for byte in words.bytesOf(name) {
+        if !words.isWord(byte) { return false }
+    }
+    return !words.isDigit(name.bytes[0])
+}
+
+// The lines up to the `.endm` or `.endr` that belongs to `first`; the text
+// goes on behind it. Its length is NONE when there is no end.
+fn bodyOf(reader: *Reader, first: Text, isMacro: bool) -> Text {
+    const frame = &reader.*.frames[reader.*.frameCount - 1]
+    const start = frame.*.at
+    var at = start
+    var depth: usize = 0
+    while at < frame.*.text.length {
+        const before = at
+        const statement = next(frame.*.text, &at)
+        if statement.length == 0 { continue }
+        const word = words.bytesOf(firstWord(statement))
+        const opens = if isMacro { words.same(word, ".macro") } else { words.same(word, ".irp") || words.same(word, ".rept") }
+        if opens { depth += 1 }
+        if words.same(word, if isMacro { ".endm" } else { ".endr" }) {
+            if depth == 0 {
+                frame.*.at = at
+                return words.slice(frame.*.text, start, before)
+            }
+            depth -= 1
+        }
+    }
+    wrong(reader, first, say(reader, "`", words.bytesOf(first), if isMacro { "` has no `.endm`" } else { "` has no `.endr`" }), "")
+    frame.*.at = frame.*.text.length
+    var none = words.slice(frame.*.text, start, start)
+    none.length = NONE
+    return none
+}
+
+fn macroNamed(reader: *const Reader, name: []const u8) -> usize {
+    var index: usize = 0
+    while index < reader.*.macroCount {
+        if words.same(reader.*.macros[index].name, name) { return index }
+        index += 1
+    }
+    return NONE
+}
+
+// `.macro NAME PARAMETER, ...`
+fn define(reader: *Reader, first: Text, rest: Text, body: Text) -> void {
+    const allocator = reader.*.assembly.*.unit.*.allocator
+    const name = firstWord(rest)
+    if name.length == 0 || !isPlain(name) {
+        wrong(reader, if rest.length > 0 { rest } else { first }, "`.macro` takes a name and parameters, commas between them", "")
+        return
+    }
+    // (A label may have an instruction's name, a macro would hide it.)
+    if names.isTaken(words.bytesOf(name)) || encode.isKnown(words.bytesOf(name)) {
+        taken(reader, name)
+        return
+    }
+    if macroNamed(reader, words.bytesOf(name)) != NONE {
+        wrong(reader, name, say(reader, "macro `", words.bytesOf(name), "` stands twice"), "")
+        return
+    }
+    const list = restOf(rest, name)
+    var count: usize = 0
+    var at: usize = 0
+    while list.length > 0 && at <= list.length {
+        at = comma(list, at) + 1
+        count += 1
+    }
+    var made: Macro = undefined
+    made.name = words.bytesOf(name)
+    made.body = body
+    made.parameterCount = count
+    unsafe { made.parameters = @ptrCast([*]Text, allocator.alloc((count + 1) * @sizeOf(Text), 8).?) }
+    at = 0
+    count = 0
+    while count < made.parameterCount {
+        const end = comma(list, at)
+        const parameter = words.trim(words.slice(list, at, end))
+        if parameter.length == 0 || !isPlain(parameter) {
+            wrong(reader, list, "`.macro` takes a name and parameters, commas between them", "")
+            return
+        }
+        made.parameters[count] = parameter
+        count += 1
+        at = end + 1
+    }
+    if reader.*.macroCount == reader.*.macroCapacity {
+        const size = reader.*.macroCapacity * @sizeOf(Macro)
+        unsafe { reader.*.macros = @ptrCast([*]Macro, words.grown(allocator, @ptrCast([*]u8, reader.*.macros), size, size * 2, 8)) }
+        reader.*.macroCapacity = reader.*.macroCapacity * 2
+    }
+    reader.*.macros[reader.*.macroCount] = made
+    reader.*.macroCount += 1
+}
+
+fn useMacro(reader: *Reader, index: usize, statement: Text, first: Text) -> void {
+    const allocator = reader.*.assembly.*.unit.*.allocator
+    const macro = &reader.*.macros[index]
+    const list = restOf(statement, first)
+    var given: usize = 0
+    var at: usize = 0
+    while list.length > 0 && at <= list.length {
+        at = comma(list, at) + 1
+        given += 1
+    }
+    if given != macro.*.parameterCount {
+        var to = words.writer(allocator)
+        words.write(&to, "`")
+        words.write(&to, macro.*.name)
+        words.write(&to, "` takes ")
+        words.writeNumber(&to, @intCast(i64, macro.*.parameterCount))
+        words.write(&to, " arguments, ")
+        words.writeNumber(&to, @intCast(i64, given))
+        words.write(&to, " given")
+        wrong(reader, statement, words.written(&to), "")
+        return
+    }
+    var values: [*]Text = undefined
+    unsafe { values = @ptrCast([*]Text, allocator.alloc((given + 1) * @sizeOf(Text), 8).?) }
+    at = 0
+    given = 0
+    while given < macro.*.parameterCount {
+        const end = comma(list, at)
+        values[given] = words.trim(words.slice(list, at, end))
+        given += 1
+        at = end + 1
+    }
+    const text = replaced(reader, macro.*.body, macro.*.parameters, values, given)
+    const outer = reader.*.frames[reader.*.frameCount - 1].usedAt
+    push(reader, text, if outer != NONE { outer } else { words.placeOf(first, 0) }, 1)
+}
+
+// `body` with the `count` names of `parameters` in `{...}` replaced by
+// `values`, and `{parameter:32}` by a view of the operand or the register
+// the value is.
+fn replaced(reader: *Reader, body: Text, parameters: [*]const Text, values: [*]const Text, count: usize) -> Text {
+    var made = words.builder(reader.*.assembly.*.unit.*.allocator, body.length + 32)
+    var good = true
+    var at: usize = 0
+    while at < body.length {
+        var value = NONE
+        var end = at + 1
+        var middle = NONE
+        if operands.isReference(body, at) && body.places[at] & words.ARGUMENT == 0 {
+            while end < body.length && body.bytes[end] != words.BRACE_END && body.bytes[end] != words.NEWLINE {
+                if body.bytes[end] == words.COLON && middle == NONE { middle = end }
+                end += 1
+            }
+            const name = words.bytesOf(words.trim(words.slice(body, at + 1, if middle == NONE { end } else { middle })))
+            var index: usize = 0
+            while index < count && end < body.length && body.bytes[end] == words.BRACE_END {
+                if words.same(words.bytesOf(parameters[index]), name) { value = index }
+                index += 1
+            }
+        }
+        if value == NONE {
+            words.put(&made, body.bytes[at], body.places[at])
+            at += 1
+            continue
+        }
+        var text = words.bytesOf(values[value])
+        if middle != NONE {
+            text = view(reader, text, words.bytesOf(words.trim(words.slice(body, middle + 1, end))))
+            if text.length == 0 {
+                const said = blocks.say(reader.*.assembly.*.unit, "`", words.bytesOf(words.slice(body, at, end + 1)), "` is no view: `", words.bytesOf(parameters[value]), "` is `")
+                wrong(reader, words.slice(body, at, end + 1), say(reader, said, words.bytesOf(values[value]), "` here"), "an operand or a register has views")
+                good = false
+            }
+        }
+        for byte in text { words.put(&made, byte, body.places[at] | words.ARGUMENT) }
+        at = end + 1
+    }
+    // (With a wrong view in it nothing of the body is read: the rest would
+    // only say the same once more.)
+    return if good { words.textOf(&made) } else { words.slice(body, 0, 0) }
+}
+
+// The view `width` of an argument, `{x}` or a register; empty when it has
+// none.
+fn view(reader: *Reader, argument: []const u8, width: []const u8) -> []const u8 {
+    const general = words.indexIn(width, "8 16 32 64")
+    const vector = words.indexIn(width, "128 256")
+    if general < 0 && vector < 0 { return "" }
+    if argument.length > 2 && argument[0] == words.BRACE && argument[argument.length - 1] == words.BRACE_END {
+        // (Whether the operand has it is seen where it is read.)
+        var end: usize = 1
+        while end < argument.length - 1 && argument[end] != words.COLON { end += 1 }
+        return blocks.say(reader.*.assembly.*.unit, "{", argument[1..end], ":", width, "}")
+    }
+    const register = names.registerOf(argument)
+    if register.kind == names.GENERAL && !register.high && general >= 0 { return names.viewOf(register.number, @intCast(u32, 8) << @intCast(u5, general), false) }
+    if register.kind == names.VECTOR && vector >= 0 { return names.viewOf(register.number + blocks.VECTORS, @intCast(u32, 128) << @intCast(u5, vector), false) }
+    return ""
+}

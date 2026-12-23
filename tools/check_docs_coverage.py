@@ -82,13 +82,15 @@ def check_test_coverage() -> list[str]:
 
 
 LINK_RE = re.compile(r"\]\(([^)]+)\)")
+# Code is no link: it has brackets and parentheses of its own.
+FENCED_RE = re.compile(r"^```.*?^```", re.MULTILINE | re.DOTALL)
 
 
 def check_links() -> list[str]:
     errors = []
     for f in all_doc_files():
         with open(f, encoding="utf-8") as fh:
-            text = fh.read()
+            text = FENCED_RE.sub("", fh.read())
         for match in LINK_RE.finditer(text):
             target = match.group(1)
             if target.startswith(("http://", "https://", "mailto:")):

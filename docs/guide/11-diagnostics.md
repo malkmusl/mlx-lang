@@ -114,6 +114,10 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E8001` | `UnsupportedAbiType` | — |
 | `MLX-E8002` | `InvalidExternSignature` | — |
 | `MLX-E8003` | `MissingCpuFeature` | — |
+| `MLX-E8010` | `InvalidAssemblyText` | — ([Inline assembly](../reference/assembly.md): decided, not in the compiler yet; so are the three below) |
+| `MLX-E8011` | `InvalidAssemblyOperand` | — |
+| `MLX-E8012` | `UndeclaredAssemblyEffect` | — |
+| `MLX-E8013` | `InvalidAssemblyFlow` | — |
 
 ## Lowering, codegen, object writer, linker (`MLX-E9xxx`)
 

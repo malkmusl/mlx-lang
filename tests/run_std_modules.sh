@@ -255,6 +255,9 @@
 #                                       the headers of the same for brixOS,
 #                                       of a versioned plugin and of a
 #                                       freestanding program (no .bss)
+#   tests/900_asm_operands_runtime.mlx  to 921: inline assembly, @asm
+#                                       (docs/reference/assembly.md, whose
+#                                       last table says what each holds)
 #   tests/521_cts_framework_runtime.mlx  the Vulkan conformance suite's
 #                                       framework (projects/cts) built by
 #                                       mlx-cc and mlx-ld on mlxlibc and
@@ -949,6 +952,23 @@ run 676_aac_mid_side_groups_runtime "AAC M/S flags of a short-window channel pai
 run 935_aac_cut_sections_runtime "AAC blocks cut at every length of their section data refused, none read for ever"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
+# Inline assembly (its errors, and 907 with its shared object and plugins:
+# tests/run_inline_assembly.sh).
+run 900_asm_operands_runtime "@asm's operands: every class, width and place, operands that change places, one result and a struct of them, constants"
+run 901_asm_saved_registers_runtime "values alive around an @asm that uses each register in turn, by every class and by clobber, in functions with more values than registers"
+run 902_asm_encoder_state_runtime "what the back end holds of rax, an xmm register, the flags and a stack slot is not believed after an @asm"
+run 903_asm_barrier_runtime "an @asm sees what was stored before it, what is loaded after it is loaded anew; two equal ones run twice, one whose result nobody reads runs"
+run 904_asm_escape_runtime "a local whose address an @asm keeps outlives its function, one it only reads or writes through stays in the frame"
+run 905_asm_copies_runtime "an @asm with labels in inline functions, generic instances, a defer on two ways out and a loop"
+run 906_asm_symbols_runtime "@asm's symbol: constants, variables, addends, an instruction with bytes behind the address, functions called"
+run 908_asm_arena_runtime "an @asm that takes r14 and r15: the value arena and the thread-local variables afterwards, on four threads"
+run 909_asm_arena_signal_runtime "signals in the middle of an @asm that has taken r14 and r15: the handlers have the thread's arena and variables"
+run 910_asm_crash_line_runtime "a crash inside an @asm: std.crash names the function, the line of the text and the callers"
+run 911_asm_align_runtime "@asm's .balign to 16, 32 and 64, and the alignment of the constants symbol names"
+run 917_asm_upper_halves_runtime "a vzeroupper after an @asm that leaves ymm's upper halves in use, none after any other"
+run 918_asm_narrow_results_runtime "@asm's results of 8, 16 and 32 bits with dirt above them, and every condition of a flag"
+run 919_asm_frames_runtime "@asm in frames of every kind: rsp a multiple of 16 in a thread, a handler, a recursion; twelve operands in a large frame"
+run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
 # skipped, as tests/run_vulkan.sh skips what needs lavapipe.

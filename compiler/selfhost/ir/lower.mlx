@@ -6,6 +6,11 @@ const lir = @import("./lir.mlx")
 const inline_module = @import("./inline.mlx")
 const aggregate_copy = @import("./lowering/aggregate_copy.mlx")
 const wide = @import("./lowering/wide.mlx")
+const assembly = @import("./lowering/assembly.mlx")
+const items = @import("../ast/assembly.mlx")
+const assembler = @import("../backend/x86_64/assembler/assembler.mlx")
+const asm_registers = @import("../backend/x86_64/asm_registers.mlx")
+const comptime_faults = @import("../sema/comptime_faults.mlx")
 const decimal = @import("./lowering/decimal.mlx")
 const ast = @import("../ast/node.mlx")
 const ast_store = @import("../ast/store.mlx")
@@ -417,6 +422,10 @@ pub const LirBuilder = struct {
     // can set (x86_64's r14 and r15; setArenaRegisters): `@arenaSwitch`
     // has a lowering only there.
     arenaRegisters: bool
+    // The program is a shared object (--shared, --plugin): what it exports
+    // may be another object's when it runs, so an @asm's `symbol` does not
+    // take it (setSharedObject).
+    sharedObject: bool
     // The program's module-level `threadlocal var`s (layOutThreadLocals):
     // laid out once, each one's offset in the thread-local area by sema
     // symbol (lir.NONE for every other symbol; made only in a program that
@@ -596,6 +605,7 @@ pub fn init(
             .constantImageCount = 0,
             .staticAddresses = false,
             .arenaRegisters = true,
+            .sharedObject = false,
             .threadLocalsLaidOut = false,
             .threadLocalOffsets = @ptrFromInt([*]usize, 0),
             .threadLocalCount = 0,
@@ -663,6 +673,8 @@ pub const WIDE_REPORT: u8 = 2
 pub fn setWideOverflow(builder: *LirBuilder, mode: u8) -> void {
     builder.*.wideOverflow = mode
 }
+
+pub fn setSharedObject(builder: *LirBuilder, shared: bool) -> void { builder.*.sharedObject = shared }
 
 pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
     builder.*.arenaRegisters = enabled
@@ -6352,6 +6364,7 @@ fn lowerBuiltin(builder: *LirBuilder, node_index: usize) -> usize {
     }
     // (Last: no other builtin pays the test.)
     if kind == builtins.Kind.arenaSwitch { return lowerArenaSwitch(builder, node_index) }
+    if kind == builtins.Kind.assembly { return lowerAssembly(builder, node_index) }
     return lir.NONE
 }
 
@@ -6391,6 +6404,485 @@ fn isFloatLiteral(builder: *LirBuilder, node_index: usize) -> bool {
         at = node.lhs
     }
     return false
+}
+
+// ---- @asm (spec/00-language/asm.xml) ----
+//
+// One Opcode.external with its block (lir.AssemblyBlock). Everything an
+// @asm can have wrong but its missing `unsafe` is said here, for a body
+// sema read and an instance of a generic function alike: its type and
+// texts, the operands' places, types and values, then what the assembler
+// finds in the text (lowering/assembly.mlx has the words). It is
+// assembled here, before any pass: the escape analysis takes from the
+// text what becomes of the addresses given to it.
+//
+// A target without an assembler keeps the place alone (arg0: its module
+// << 32 | the byte its name starts at), and the driver refuses the first
+// one left once unreachable code is removed (MLX-E9001).
+
+fn lowerAssembly(builder: *LirBuilder, node_index: usize) -> usize {
+    const nodes = getNodes(builder)
+    const node = ast_store.Store.get(nodes, node_index)
+    const type_id = resolveTypeNode(builder, node.lhs)
+    if type_id == 0 {
+        recordUnresolvedType(builder, node.lhs)
+        return lir.NONE
+    }
+    const result_type = types_store.Store.get(builder.*.typeStore, type_id)
+    const no_result = result_type.*.kind == types_store.Kind.void_type || result_type.*.kind == types_store.Kind.noreturn_type
+    const returns = result_type.*.kind != types_store.Kind.noreturn_type
+    const fields = result_type.*.kind == types_store.Kind.struct_type
+    if !builder.*.arenaRegisters {
+        var marker = lir.initInst(lir.Opcode.external, if no_result || fields { lir.NONE } else { type_id })
+        marker.arg0 = builder.*.currentModuleId << 32 | tokenStart(builder, node.mainToken)
+        marker.arg1 = 0
+        marker.arg2 = 0
+        const kept = lir.addInst(builder.*.lir, marker)
+        if !returns { lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE)) }
+        if !fields { return kept }
+        return assemblyStorage(builder, type_id)
+    }
+    checkSealedUse(builder, ast_store.Store.get(nodes, node.lhs).mainToken, type_id)
+    var report: assembly.Report = undefined
+    report.allocator = builder.*.allocator
+    report.types = builder.*.typeStore
+    report.symbols = builder.*.symbolStore
+    report.module = builder.*.currentModuleId
+    unsafe { report.source = builder.*.sourcePointer[0..builder.*.sourceLength] }
+    report.path = currentPath(builder)
+    report.count = 0
+    const type_token = firstTokenOf(builder, node.lhs)
+    const type_start = tokenStart(builder, type_token)
+    const type_length = comptime_faults.lastByte(getTokens(builder).*, nodes, node.lhs, 0) - type_start
+
+    // The items, their records first.
+    const read = items.readerOf(builder.*.sourcePointer, builder.*.sourceLength, getTokens(builder).*, nodes, node_index)
+    var reader = read.0
+    const text_count = read.1
+    var counting = read.0
+    var item: items.Item = undefined
+    var item_count: usize = 0
+    while items.next(&counting, &item) { item_count += 1 }
+    var operands: [*]assembly.Operand = undefined
+    var texts: [*]assembly.Text = undefined
+    var sources: [*]assembly.Source = undefined
+    unsafe {
+        operands = @ptrCast([*]assembly.Operand, builder.*.allocator.alloc((item_count + 1) * @sizeOf(assembly.Operand), 8).?)
+        texts = @ptrCast([*]assembly.Text, builder.*.allocator.alloc((text_count + 1) * @sizeOf(assembly.Text), 8).?)
+        sources = @ptrCast([*]assembly.Source, builder.*.allocator.alloc((text_count + 1) * @sizeOf(assembly.Source), 8).?)
+    }
+    if result_type.*.kind == types_store.Kind.tuple { assembly.say(&report, diagnostic.Code.invalid_assembly_operand, type_start, type_length, "a tuple does not name its outputs", "write a struct: its fields name the outputs") }
+
+    // The texts.
+    var text_node = if node.lhs != ast.NONE { ast_store.Store.get(nodes, node.lhs).next } else { ast.NONE }
+    var index: usize = 0
+    while index < text_count && text_node != ast.NONE {
+        if !assemblyText(builder, text_node, &texts[index], &sources[index]) {
+            const start = tokenStart(builder, firstTokenOf(builder, text_node))
+            assembly.say(&report, diagnostic.Code.comptime_runtime_dependency, start, comptime_faults.lastByte(getTokens(builder).*, nodes, text_node, 0) - start, "a text of `@asm` is a string literal or a constant that is one", "")
+        }
+        text_node = ast_store.Store.get(nodes, text_node).next
+        index += 1
+    }
+
+    // The operands: the values given are lowered here, in the order they
+    // are written.
+    var count: usize = 0
+    var clobbers: usize = 0
+    var named: usize = 0
+    var all_vectors = false
+    var calls_out = false
+    var features: u64 = 0
+    var outputs: usize = 0
+    while items.next(&reader, &item) {
+        if item.class == items.CLOBBER || item.class == items.FEATURES {
+            var word = item.place
+            while word != ast.NONE {
+                const start = tokenStart(builder, word)
+                const length = tokenLength(builder, word)
+                const text = assembly.words(&report, start, length)
+                if item.class == items.FEATURES {
+                    const feature = assembler.featureNamed(text)
+                    if feature == 0 { assembly.sayWord(&report, start, length, "", " is no feature this compiler knows", "") }
+                    features = features | feature
+                } else if assembly.same(text, "vec") {
+                    all_vectors = true
+                } else if assembly.same(text, "sysv") {
+                    calls_out = true
+                } else {
+                    const register = @intCast(usize, assembler.registerNamed(text))
+                    if register == assembly.NO_REGISTER {
+                        const always = assembly.same(text, "memory") || assembly.same(text, "cc") || assembly.same(text, "flags")
+                        assembly.sayWord(&report, start, length, "", " is no register", if always { "the flags and memory are always taken to be changed: leave it out" } else { "write a register's 64-bit name (`rax`, `r8`, `xmm0`), `vec` or `sysv`" })
+                    } else if register == 4 || register == 5 {
+                        assembly.sayWord(&report, start, length, "", " holds the function's frame: it is no place", "")
+                    } else {
+                        named = named | asm_registers.bitOf(register)
+                    }
+                }
+                word = items.wordAfter(getTokens(builder).*, word)
+            }
+            continue
+        }
+        const operand = &operands[count]
+        operand.* = assembly.emptyOperand()
+        operand.*.class = item.class
+        operand.*.nameStart = tokenStart(builder, item.name)
+        operand.*.nameLength = tokenLength(builder, item.name)
+        var earlier: usize = 0
+        while earlier < count && !assembly.same(assembly.words(&report, operands[earlier].nameStart, operands[earlier].nameLength), assembly.words(&report, operand.*.nameStart, operand.*.nameLength)) { earlier += 1 }
+        if earlier < count { assembly.sayWord(&report, operand.*.nameStart, operand.*.nameLength, "operand ", " stands twice", "") }
+        if item.place != ast.NONE {
+            operand.*.placeStart = tokenStart(builder, item.place)
+            operand.*.placeLength = tokenLength(builder, item.place)
+        }
+        if assembly.hasRegister(item.class) { assembly.readPlace(&report, operand) }
+        if item.class == items.FLAG {
+            operand.*.condition = @intCast(usize, assembler.conditionNamed(assembly.words(&report, operand.*.placeStart, operand.*.placeLength)))
+            if operand.*.condition == assembly.NO_REGISTER { assembly.sayWord(&report, operand.*.placeStart, operand.*.placeLength, "", " is no condition", "") }
+        }
+        if assembly.isResult(item.class) {
+            outputs += 1
+            assemblyResult(builder, &report, operand, type_id, no_result, fields, type_start, type_length)
+        }
+        if assembly.isGiven(item.class) {
+            operand.*.valueNode = item.value
+            assemblyValue(builder, &report, operand, item.value)
+        }
+        if item.class == items.CONST { assemblyConstant(builder, &report, operand, item.value) }
+        if item.class == items.SYMBOL { assemblySymbol(builder, &report, operand, item.value) }
+        if item.class == items.INOUT && operand.*.given.fits && operand.*.result.fits && operand.*.given.bits != operand.*.result.bits { assembly.sayWidths(&report, operand) }
+        count += 1
+    }
+
+    // The results against the type.
+    if fields {
+        index = 0
+        while index < result_type.*.extraLength {
+            const field = types_store.Store.fieldAt(builder.*.typeStore, result_type.*.extraStart + index)
+            var given: usize = 0
+            while given < count && !(assembly.isResult(operands[given].class) && operands[given].nameLength == field.*.nameLength && mem.eql(field.*.namePointer, assemblyName(builder, &operands[given]), field.*.nameLength)) { given += 1 }
+            if given == count { unsafe { assembly.sayNoOutput(&report, type_start, type_length, field.*.namePointer[0..field.*.nameLength], type_id) } }
+            index += 1
+        }
+    } else if !no_result && result_type.*.kind != types_store.Kind.tuple && outputs != 1 {
+        assembly.sayCount(&report, type_start, type_length, type_id, outputs)
+    }
+
+    // The registers. (`vec` and `sysv` are every register of theirs that
+    // is no operand's; one written by its name is lost whatever else says
+    // so.)
+    if all_vectors { clobbers = clobbers | 4294901760 }
+    if calls_out { clobbers = clobbers | @intCast(usize, assembler.SYSV_LOSES) }
+    var places: usize = 0
+    if report.count == 0 {
+        places = assembly.placeAll(&report, operands, count, clobbers | named, named)
+        clobbers = (clobbers | named) & ~places
+    }
+    var block = lir.NONE
+    if report.count == 0 { block = assembly.assemble(&report, builder.*.lir, sources, texts, text_count, operands, count, clobbers, calls_out, features, returns) }
+    if report.count != 0 || block == lir.NONE {
+        builder.*.instanceErrors += 1
+        if !returns { lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE)) }
+        if no_result { return lir.NONE }
+        if fields { return assemblyStorage(builder, type_id) }
+        return lir.addInst(builder.*.lir, lir.constI(type_id, 0))
+    }
+
+    // The instruction.
+    const given_start = builder.*.lir.*.extraData.*.length
+    var given_count: usize = 0
+    index = 0
+    while index < count {
+        if assembly.isGiven(operands[index].class) {
+            lir.addExtra(builder.*.lir, operands[index].value)
+            given_count += 1
+        }
+        index += 1
+    }
+    var instruction = lir.initInst(lir.Opcode.external, lir.NONE)
+    if outputs == 1 {
+        index = 0
+        while !assembly.isResult(operands[index].class) { index += 1 }
+        instruction.typeId = operands[index].resultType
+    } else if outputs > 1 {
+        var elements_start = lir.NONE
+        index = 0
+        while index < count {
+            if assembly.isResult(operands[index].class) {
+                const added = types_store.Store.appendExtra(builder.*.typeStore, operands[index].resultType)
+                if elements_start == lir.NONE { elements_start = added }
+            }
+            index += 1
+        }
+        instruction.typeId = types_store.Store.tuple(builder.*.typeStore, elements_start, outputs)
+    }
+    instruction.arg0 = block
+    instruction.arg1 = given_start
+    instruction.arg2 = given_count
+    const made = lir.addInst(builder.*.lir, instruction)
+    if borrows.markCount() != 0 {
+        var position: usize = 0
+        index = 0
+        while index < count {
+            if assembly.isGiven(operands[index].class) {
+                const noted = noteBorrowArgument(builder, borrowInstance(builder), operands[index].valueNode, made, position)
+                position += 1
+            }
+            index += 1
+        }
+    }
+    if !returns {
+        lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE))
+        return lir.NONE
+    }
+    if no_result { return lir.NONE }
+    if !fields { return made }
+
+    // A struct: each result into its field.
+    const base = assemblyStorage(builder, type_id)
+    var element: usize = 0
+    index = 0
+    while index < count {
+        const operand = &operands[index]
+        if assembly.isResult(operand.*.class) {
+            var value = made
+            if outputs > 1 {
+                var extract = lir.initInst(lir.Opcode.tuple_element, operand.*.resultType)
+                extract.arg0 = made
+                extract.arg1 = element
+                value = lir.addInst(builder.*.lir, extract)
+            }
+            const metadata = fieldMetadataByName(builder, type_id, assemblyName(builder, operand), operand.*.nameLength)
+            if result_type.*.flags & types_store.FLAG_PACKED != 0 {
+                packedFieldStore(builder, base, PackedField.{ .found = true, .aggregateTypeId = type_id, .fieldTypeId = metadata.typeId, .bitOffset = metadata.offset }, value)
+            } else {
+                const offset = lir.addInst(builder.*.lir, lir.constI(lir.NONE, metadata.offset))
+                var address = lir.initInst(lir.Opcode.gep, lir.NONE)
+                address.arg0 = base
+                address.arg1 = offset
+                address.arg2 = 1
+                storeAggregateValue(builder, lir.addInst(builder.*.lir, address), value, metadata.typeId)
+            }
+            element += 1
+        }
+        index += 1
+    }
+    return base
+}
+
+fn assemblyName(builder: *LirBuilder, operand: *const assembly.Operand) -> [*]const u8 {
+    unsafe { return @ptrFromInt([*]const u8, @intFromPtr(builder.*.sourcePointer) + operand.*.nameStart) }
+}
+
+// Room for the struct an @asm gives (a packed one's word zeroed: its
+// fields are put into it).
+fn assemblyStorage(builder: *LirBuilder, type_id: usize) -> usize {
+    var size = types_store.Store.sizeOf(builder.*.typeStore, type_id)
+    if size < 8 { size = 8 }
+    var allocation = lir.initInst(lir.Opcode.alloca, type_id)
+    allocation.arg0 = size
+    const base = lir.addInst(builder.*.lir, allocation)
+    if types_store.Store.get(builder.*.typeStore, type_id).*.flags & types_store.FLAG_PACKED != 0 {
+        var zeroed = lir.initInst(lir.Opcode.store, lir.NONE)
+        zeroed.arg0 = base
+        zeroed.arg1 = lir.addInst(builder.*.lir, lir.constI(packedWordType(builder, type_id), 0))
+        zeroed.arg2 = types_store.Store.sizeOf(builder.*.typeStore, type_id)
+        lir.addInst(builder.*.lir, zeroed)
+    }
+    return base
+}
+
+// The text at `node_index`: a string literal, or a constant (a module's,
+// another module's, a local one) whose initializer is one.
+fn assemblyText(builder: *LirBuilder, node_index: usize, text: *assembly.Text, source: *assembly.Source) -> bool {
+    text.* = assembly.Text.{ .module = builder.*.currentModuleId, .start = 0, .length = 0, .bytes = builder.*.sourcePointer, .byteCount = 0 }
+    source.* = assembly.Source.{ .pointer = builder.*.sourcePointer, .length = builder.*.sourceLength, .path = currentPath(builder) }
+    const previous_module = builder.*.currentModuleId
+    var at = node_index
+    var found = false
+    var steps: usize = 0
+    while at != ast.NONE && steps < 16 {
+        const node = ast_store.Store.get(getNodes(builder), at)
+        if node.tag == ast.Tag.string_literal {
+            const start = tokenStart(builder, node.mainToken)
+            text.* = assembly.decode(builder.*.allocator, builder.*.currentModuleId, builder.*.sourcePointer, start, tokenLength(builder, node.mainToken))
+            source.* = assembly.Source.{ .pointer = builder.*.sourcePointer, .length = builder.*.sourceLength, .path = currentPath(builder) }
+            found = true
+            break
+        }
+        if node.tag != ast.Tag.identifier && node.tag != ast.Tag.field_expression { break }
+        if node.tag == ast.Tag.identifier && steps == 0 {
+            const binding = findBindingRecord(builder, tokenPointer(builder, node.mainToken), tokenLength(builder, node.mainToken))
+            if @intFromPtr(binding) != 0 {
+                at = binding.*.stringNode
+                steps += 1
+                if at == node_index { break }
+                continue
+            }
+        }
+        at = constantInitializer(builder, at)
+        steps += 1
+    }
+    if builder.*.currentModuleId != previous_module { switchToModule(builder, previous_module) }
+    return found
+}
+
+// The initializer of the constant `node_index` names, in the module that
+// declares it (which is current afterwards); ast.NONE of anything else.
+fn constantInitializer(builder: *LirBuilder, node_index: usize) -> usize {
+    const referenced = referencedSymbolFound(builder, node_index)
+    if !referenced.0 { return ast.NONE }
+    const symbol = symbols_store.Store.get(builder.*.symbolStore, referenced.1)
+    if symbol.*.flags & symbol_module.FLAG_CONSTANT == 0 || symbol.*.declaration == ast.NONE { return ast.NONE }
+    const module_id = moduleForSymbol(builder, referenced.1)
+    if module_id != builder.*.currentModuleId { switchToModule(builder, module_id) }
+    if symbol.*.declaration >= getNodes(builder).*.length { return ast.NONE }
+    const declaration = ast_store.Store.get(getNodes(builder), symbol.*.declaration)
+    if declaration.tag != ast.Tag.constant_declaration { return ast.NONE }
+    return declaration.rhs
+}
+
+// The value given to the operand: lowered, and its type held against the
+// operand's place.
+fn assemblyValue(builder: *LirBuilder, report: *assembly.Report, operand: *assembly.Operand, value_node: usize) -> void {
+    const start = tokenStart(builder, firstTokenOf(builder, value_node))
+    const length = comptime_faults.lastByte(getTokens(builder).*, getNodes(builder), value_node, 0) - start
+    const type_id = expressionType(builder, value_node)
+    if type_id == 0 || type_id == lir.NONE {
+        // (In a body sema did not read: what it names is not there.)
+        recordFailure(builder, firstTokenOf(builder, value_node), Failure.type_unresolved)
+        report.*.count += 1
+        return
+    }
+    operand.*.given = assembly.shapeOf(builder.*.typeStore, type_id, false)
+    if !operand.*.given.fits {
+        assembly.sayNoRegister(report, type_id, start, length)
+        return
+    }
+    if !assembly.fitsPlace(report, operand, operand.*.given, type_id, start, length) { return }
+    operand.*.value = widenToType(builder, narrowFloat(builder, lowerNode(builder, value_node), type_id), type_id)
+    if operand.*.value == lir.NONE { report.*.count += 1 }
+}
+
+// The type the operand gives: the @asm's, or its field's of that name.
+fn assemblyResult(builder: *LirBuilder, report: *assembly.Report, operand: *assembly.Operand, type_id: usize, no_result: bool, fields: bool, type_start: usize, type_length: usize) -> void {
+    if no_result {
+        assembly.sayUnwanted(report, operand, type_id)
+        return
+    }
+    if types_store.Store.get(builder.*.typeStore, type_id).*.kind == types_store.Kind.tuple { return }
+    operand.*.resultType = type_id
+    if fields {
+        const metadata = fieldMetadataByName(builder, type_id, assemblyName(builder, operand), operand.*.nameLength)
+        if !metadata.found {
+            assembly.sayNoField(report, operand, type_id)
+            return
+        }
+        operand.*.resultType = metadata.typeId
+    }
+    const start = if fields { operand.*.nameStart } else { type_start }
+    const length = if fields { operand.*.nameLength } else { type_length }
+    const is_bool = types_store.Store.get(builder.*.typeStore, operand.*.resultType).*.kind == types_store.Kind.bool_type
+    if operand.*.class == items.FLAG {
+        if !is_bool { assembly.sayType(report, operand.*.placeStart, operand.*.placeLength, "a bool goes into `flag`, not a ", operand.*.resultType, "", "") }
+        return
+    }
+    operand.*.result = assembly.shapeOf(builder.*.typeStore, operand.*.resultType, true)
+    if !operand.*.result.fits {
+        assembly.sayType(report, start, length, "a ", operand.*.resultType, " is no output", "take the integer and convert it; `flag(...)` gives a bool")
+        return
+    }
+    const fits = assembly.fitsPlace(report, operand, operand.*.result, operand.*.resultType, operand.*.placeStart, operand.*.placeLength)
+}
+
+// `const(value)`: an integer known at compile time.
+fn assemblyConstant(builder: *LirBuilder, report: *assembly.Report, operand: *assembly.Operand, value_node: usize) -> void {
+    const known = lowerComptimeValue(builder, value_node)
+    if comptime_module.isInteger(builder.*.typeStore, known) && !comptime_module.isError(known) {
+        operand.*.number = @intCast(i64, known.integer)
+        return
+    }
+    const start = tokenStart(builder, firstTokenOf(builder, value_node))
+    assembly.say(report, diagnostic.Code.comptime_runtime_dependency, start, comptime_faults.lastByte(getTokens(builder).*, getNodes(builder), value_node, 0) - start, "`const` takes an integer known at compile time", "")
+}
+
+// `symbol(NAME)`: a variable or a constant of a module, or an `export fn`.
+// (An address known when the program is linked, reached from the
+// instruction; a constant's is that of its bytes in memory nothing
+// writes, at the largest power of two not above their number, 64 at
+// most.)
+fn assemblySymbol(builder: *LirBuilder, report: *assembly.Report, operand: *assembly.Operand, name_node: usize) -> void {
+    const start = tokenStart(builder, firstTokenOf(builder, name_node))
+    const length = comptime_faults.lastByte(getTokens(builder).*, getNodes(builder), name_node, 0) - start
+    var refused: []const u8 = ""
+    var help: []const u8 = "give its address as an `in` operand"
+    const previous_module = builder.*.currentModuleId
+    const node = ast_store.Store.get(getNodes(builder), name_node)
+    var symbol_index = lir.NONE
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.field_expression {
+        var referenced = referencedSymbolFound(builder, name_node)
+        // (`const table = other.table`: the other module's.)
+        var steps: usize = 0
+        while referenced.0 && steps < 16 {
+            const symbol = symbols_store.Store.get(builder.*.symbolStore, referenced.1)
+            if symbol.*.flags & symbol_module.FLAG_CONSTANT == 0 || symbol.*.ownerTypeId != 0 { break }
+            const module_id = moduleForSymbol(builder, referenced.1)
+            if module_id != builder.*.currentModuleId { switchToModule(builder, module_id) }
+            if symbol.*.declaration == ast.NONE || symbol.*.declaration >= getNodes(builder).*.length { break }
+            const declaration = ast_store.Store.get(getNodes(builder), symbol.*.declaration)
+            if declaration.tag != ast.Tag.constant_declaration || declaration.rhs == ast.NONE { break }
+            const initializer = ast_store.Store.get(getNodes(builder), declaration.rhs)
+            if initializer.tag != ast.Tag.identifier && initializer.tag != ast.Tag.field_expression { break }
+            const next = referencedSymbolFound(builder, declaration.rhs)
+            if !next.0 { break }
+            referenced = next
+            steps += 1
+        }
+        if builder.*.currentModuleId != previous_module { switchToModule(builder, previous_module) }
+        if referenced.0 { symbol_index = referenced.1 }
+    }
+    if symbol_index == lir.NONE {
+        refused = if node.tag == ast.Tag.identifier { "a local" } else { "no name of a variable, a constant or a function" }
+    } else {
+        const symbol = symbols_store.Store.get(builder.*.symbolStore, symbol_index)
+        if symbol.*.flags & symbol_module.FLAG_FUNCTION != 0 {
+            if symbol.*.flags & symbol_module.FLAG_EXTERN != 0 {
+                refused = "a foreign function"
+            } else if symbol.*.flags & symbol_module.FLAG_EXPORT == 0 || symbol.*.ownerTypeId != 0 {
+                refused = "a function that is no `export fn`"
+                help = "make it an `export fn`, or give its address as an `in` operand"
+            } else if builder.*.sharedObject {
+                refused = "a function another object may replace"
+            } else {
+                operand.*.function = functionSymbolId(builder, symbol_index, symbol, moduleForSymbol(builder, symbol_index))
+            }
+        } else if symbol.*.flags & symbol_module.FLAG_THREADLOCAL != 0 {
+            refused = "a threadlocal"
+        } else if symbol.*.flags & (symbol_module.FLAG_PARAMETER | symbol_module.FLAG_LOCAL) != 0 {
+            refused = "a local"
+        } else if symbol.*.flags & symbol_module.FLAG_EXTERN != 0 || (symbol.*.flags & symbol_module.FLAG_EXPORT != 0 && symbol.*.flags & symbol_module.FLAG_CONSTANT == 0 && builder.*.sharedObject) {
+            refused = "a variable another object may replace"
+        } else if symbol.*.flags & symbol_module.FLAG_CONSTANT != 0 {
+            operand.*.global = staticImageFor(builder, symbol_index)
+            operand.*.constantMemory = true
+            if operand.*.global == lir.NONE {
+                refused = "no constant whose bytes are known at compile time"
+                help = "give what it holds as an `in` operand"
+            } else {
+                var alignment: usize = 1
+                const size = types_store.Store.sizeOf(builder.*.typeStore, symbol.*.typeId)
+                while alignment < 64 && alignment * 2 <= size { alignment *= 2 }
+                lir.alignGlobal(builder.*.lir, operand.*.global, alignment)
+            }
+        } else if isGlobalSymbol(symbol) {
+            operand.*.global = globalIndexFor(builder, symbol_index)
+        } else {
+            refused = "no variable, constant or function of a module"
+        }
+    }
+    if refused.length == 0 { return }
+    assembly.saySymbol(report, start, length, refused, help)
 }
 
 // An integer narrower than 64 bits keeps the rest of its register as its
@@ -7130,6 +7622,7 @@ fn expressionTypeBare(builder: *LirBuilder, node_index: usize) -> usize {
         if kind == builtins.Kind.arenaSwitch || kind == builtins.Kind.pause { return types_store.Store.primitive(builder.*.typeStore, types_store.Kind.void_type) }
         if kind == builtins.Kind.cycles { return types_store.Store.integer(builder.*.typeStore, false, 64) }
         if kind == builtins.Kind.tlsImage { return tlsImageType(builder) }
+        if kind == builtins.Kind.assembly { return resolveTypeNode(builder, node.lhs) }
         return 0
     }
     if node.tag == ast.Tag.field_expression && node.lhs != ast.NONE {
@@ -10198,11 +10691,20 @@ fn lowerBindingInitializer(builder: *LirBuilder, initializer_index: usize, type_
     return lowerNodeAs(builder, initializer_index, type_id)
 }
 
+// (The struct an @asm gives is built for it alone.)
+fn isAssembly(builder: *LirBuilder, node_index: usize) -> bool {
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    if node.tag != ast.Tag.builtin_call { return false }
+    unsafe { return builtins.lookup(builder.*.sourcePointer[0..builder.*.sourceLength], getTokens(builder).*, node.mainToken) == builtins.Kind.assembly }
+}
+
 // Aggregates are values held by address, so a value that is not freshly
 // built (a literal or `undefined`) may be another variable's storage, a
 // field or element inside one, or what a call returned from either.
 fn isFreshAggregate(builder: *LirBuilder, node_index: usize) -> bool {
-    const tag = ast_store.Store.get(getNodes(builder), node_index).tag
+    const node = ast_store.Store.get(getNodes(builder), node_index)
+    const tag = node.tag
+    if tag == ast.Tag.unsafe_expression && node.lhs != ast.NONE { return isAssembly(builder, node.lhs) }
     return tag == ast.Tag.aggregate_literal || tag == ast.Tag.array_literal || tag == ast.Tag.tuple_literal || isUndefined(builder, node_index)
 }
 

@@ -1,0 +1,526 @@
+// The instructions the assembler knows: one line of a table for each form,
+// which says how it is encoded and everything it does. The encoder and the
+// analysis of a text's effects read the same line, so an instruction cannot
+// be there without its effects.
+//
+// The tables are forms_general.mlx, forms_vector.mlx and forms_avx.mlx, each
+// sorted by the bytes of the mnemonics, so a form is found without any
+// preparation. A line has these fields, apart by spaces, `-` for nothing:
+//
+//   NAME WIDTHS OPERANDS CODE FLAGS FEATURE MORE...
+//
+// NAME: the mnemonic. `?` stands for a
+//   condition (`j?`, `set?`, `cmov?`) or a comparison's predicate
+//   (`cmp?ps`). Lines of one name are tried in their order, and the first
+//   whose operands fit is taken.
+// WIDTHS: the letters b, w, d, q of the widths it is there for (8, 16, 32,
+//   64 bits), which a register or a word before an address tells; one alone
+//   needs no telling, and a capital one is taken when nothing tells
+//   (`push 5`), but never of memory.
+// OPERANDS: in the text's order, the destination first. KIND, then what the
+//   instruction does with it: nothing for reading, `=` for writing, `+` for
+//   both, `@` for an address that is only computed. Kinds:
+//     r rm m o a R hr B   a general register: in the ModRM byte's register
+//                         field; or memory; memory alone; in the opcode; rax;
+//                         in the field for registers and memory, but no
+//                         memory; in VEX's extra field; in both fields
+//     x xm X hx lx        an xmm register at these places (`l`: in the last
+//                         byte); y... ymm, v... either (all of one line alike);
+//                         `mv` memory as wide as they are
+//     xt Xt               the upper 64 bits of an xmm register
+//     xi32 xi64 yi32      memory indexed by a vector register
+//     sr cr dr fs gs      segment, control and debug registers
+//     i s8 u8 i64 one three  a number as wide as the instruction (32 bits at
+//                         most), one of 8 bits that is extended with its
+//                         sign, one of 8 bits, one of 64, 1 and 3
+//     cl dx xmm0          that register, not encoded
+//     j j8                a label, or a function; with a short form only
+//   Behind a kind the width when it is not the instruction's: rm8, m128, and
+//   for xmm the bits of the register that count (xm32: 32 bits of memory,
+//   or the register's low 32). `:N` before the mark: the register's part when
+//   it is another than the memory's width; N behind the mark: what is read
+//   of an operand that is written whole.
+// CODE: V for VEX, the prefix (66 F2 F3 67), W (REX.W or VEX.W), L1, the
+//   opcode's map (0F 0F38 0F3A), and the opcode with /N, the ModRM byte's
+//   register field, or :NN, a byte that follows. A form with the letter b
+//   among others has the opcode of its byte form here: the wider ones have
+//   one more.
+// FLAGS: OF, SF, ZF, AF, PF, CF in this order. `.` left as it was, `w`
+//   written, `u` undefined afterwards, `r` read, `+` read and written, `m`
+//   written or left as it was (a shift by cl, which may be 0), `?` read when
+//   the condition asks for it.
+// FEATURE: names of features.xml's list joined by `&`; behind `|` those of
+//   the ymm form when they differ.
+// MORE: what is not in the operands. A register, or rax rcx rdx in the
+//   instruction's width as A C D, with the marks of operands; `*` a pointer or
+//   a counter that is moved on; [rsi] memory. And words:
+//     lock rep repe       it may have this prefix (repe: repne too)
+//     same                of a register combined with itself nothing is read
+//     truth               the result is a comparison's answer
+//     perhaps             a register it writes may stay as it was, and then
+//                         also the upper half of one of 32 bits
+//     count               nothing changes the flags when the number is 0
+//     plain               no 66 prefix for a width of 16 bits
+//     d64                 64 bits wide without REX.W
+//     push pop            on the stack
+//     branch jump call return leaves stops   how it goes on
+//     keeps               what it reads goes to the machine or a port
+//     cld std             the direction flag
+//     vectors             all xmm registers (`~`: perhaps)
+//     zeroupper zeroall   the upper halves
+const words = @import("./words.mlx")
+const names = @import("./names.mlx")
+const general = @import("./forms_general.mlx")
+const vector = @import("./forms_vector.mlx")
+const avx = @import("./forms_avx.mlx")
+
+// What an operand of a form is.
+pub const GENERAL: u8 = 1
+pub const VECTOR: u8 = 2
+pub const SEGMENT: u8 = 3
+pub const CONTROL: u8 = 4
+pub const DEBUG: u8 = 5
+pub const IMMEDIATE: u8 = 6
+pub const TARGET: u8 = 7
+pub const INDEXED: u8 = 8 // memory by a vector register
+
+// Where its number goes.
+pub const NOWHERE: u8 = 0
+pub const IN_REG: u8 = 1
+pub const IN_RM: u8 = 2
+pub const IN_VEX: u8 = 3
+pub const IN_OPCODE: u8 = 4
+pub const IN_BOTH: u8 = 5
+pub const IN_LAST: u8 = 6
+
+// The parts of a register that are followed: of a general one bits 0-7,
+// 8-15, 16-31, 32-63; of a vector 0-31, 32-63, 64-127, 128-255.
+pub const LOW_32: u8 = 1
+pub const LOW_64: u8 = 3
+pub const TOP_64: u8 = 4
+pub const LOW_128: u8 = 7
+pub const WHOLE: u8 = 15
+
+pub const Slot = struct {
+    class: u8
+    place: u8
+    // Whether it may be a register, whether memory.
+    register: bool
+    memory: bool
+    // The width of a general register or of memory; 0: the instruction's.
+    // Of a vector register 128, 256 or 0, either.
+    bits: u32
+    memoryBits: u32
+    // The one register it may be, or names.NONE.
+    fixed: u8
+    // An immediate: its width (0: the instruction's), whether it is
+    // extended with its sign.
+    signed: bool
+    reads: bool
+    writes: bool
+    address: bool
+    // A vector register's parts that are read and written.
+    readParts: u8
+    writeParts: u8
+}
+
+pub const REGISTER: u8 = 1
+pub const MEMORY: u8 = 2
+
+// Something an instruction uses without naming it.
+pub const Implicit = struct {
+    kind: u8
+    // 0 to 15, 16 for xmm0.
+    register: u8
+    // Its width; 0: the instruction's.
+    bits: u32
+    high: bool
+    reads: bool
+    writes: bool
+    // A pointer or a counter that is moved on: nothing else is made of it.
+    moved: bool
+}
+
+pub const LOCK: u32 = 1
+pub const REP: u32 = 2
+pub const REPE: u32 = 4
+pub const SAME: u32 = 8
+pub const TRUTH: u32 = 16
+pub const COUNT: u32 = 32
+pub const PLAIN: u32 = 64
+pub const D64: u32 = 128
+pub const PUSH: u32 = 256
+pub const POP: u32 = 512
+pub const BRANCH: u32 = 1024
+pub const JUMP: u32 = 2048
+pub const CALL: u32 = 4096
+pub const RETURN: u32 = 8192
+pub const LEAVES: u32 = 16384
+pub const STOPS: u32 = 32768
+pub const KEEPS: u32 = 65536
+pub const CLEAR_DIRECTION: u32 = 131072
+pub const SET_DIRECTION: u32 = 262144
+pub const ZERO_UPPER: u32 = 524288
+pub const ZERO_ALL: u32 = 1048576
+pub const VECTORS_WRITTEN: u32 = 2097152
+pub const VECTORS_PERHAPS: u32 = 4194304
+pub const PERHAPS: u32 = 8388608
+const MARKS = "lock rep repe same truth count plain d64 push pop branch jump call return leaves stops keeps cld std zeroupper zeroall vectors= vectors~ perhaps"
+
+pub const MAX_SLOTS: usize = 4
+pub const MAX_IMPLICITS: usize = 6
+pub const NO_DIGIT: u8 = 255
+pub const NO_TAIL: u32 = 256
+
+pub const Form = struct {
+    line: []const u8
+    name: []const u8
+    widths: []const u8
+    operands: []const u8
+    slots: [4]Slot
+    slotCount: usize
+    vex: bool
+    // 0, 0x66, 0xf2 or 0xf3.
+    prefix: u8
+    shortAddress: bool
+    wide: bool
+    long: bool
+    // 0: one byte; 1: 0F; 2: 0F38; 3: 0F3A.
+    map: u8
+    opcode: u8
+    digit: u8
+    tail: u32
+    // Six letters, or `-`.
+    flags: []const u8
+    features: []const u8
+    implicits: [6]Implicit
+    implicitCount: usize
+    marks: u32
+}
+
+pub fn has(form: *const Form, mark: u32) -> bool { return form.*.marks & mark != 0 }
+
+// ---------------------------------------------------------------------------
+// Finding
+
+// The lines of `name`, one after the other: from `cursor` (0: the first).
+pub const Search = struct {
+    name: []const u8
+    table: []const u8
+    at: usize
+}
+
+pub fn search(name: []const u8) -> Search {
+    var table: usize = 0
+    while table < 3 {
+        const text = tableOf(table)
+        const at = lineOf(text, name)
+        if at < text.length { return Search.{ .name = name, .table = text, .at = at } }
+        table += 1
+    }
+    return Search.{ .name = name, .table = "", .at = 0 }
+}
+
+// Each table: its lines, every one ended by a newline.
+pub fn tableOf(number: usize) -> []const u8 {
+    return if number == 0 { general.FORMS } else if number == 1 { vector.FORMS } else { avx.FORMS }
+}
+
+// The next line of the search, or an empty one.
+pub fn next(from: *Search) -> []const u8 {
+    if from.*.at >= from.*.table.length { return "" }
+    const end = endOf(from.*.table, from.*.at)
+    const line = from.*.table[from.*.at..end]
+    if !words.same(nameIn(line), from.*.name) { return "" }
+    from.*.at = end + 1
+    return line
+}
+
+pub fn endOf(text: []const u8, start: usize) -> usize {
+    var end = start
+    while end < text.length && text[end] != words.NEWLINE { end += 1 }
+    return end
+}
+
+fn nameIn(line: []const u8) -> []const u8 {
+    var end: usize = 0
+    while end < line.length && line[end] != words.SPACE { end += 1 }
+    return line[0..end]
+}
+
+// Where the first line of `name` starts, or the text's length.
+fn lineOf(text: []const u8, name: []const u8) -> usize {
+    var low: usize = 0
+    var high = text.length
+    while low < high {
+        // The line around the middle.
+        var start = low + (high - low) / 2
+        while start > low && text[start - 1] != words.NEWLINE { start -= 1 }
+        const end = endOf(text, start)
+        if words.order(nameIn(text[start..end]), name) < 0 { low = end + 1 } else { high = start }
+    }
+    if low >= text.length { return text.length }
+    return if words.same(nameIn(text[low..endOf(text, low)]), name) { low } else { text.length }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a line
+
+// The next field of `line` from `at`, which moves behind it.
+fn field(line: []const u8, at: *usize) -> []const u8 {
+    while at.* < line.length && line[at.*] == words.SPACE { at.* += 1 }
+    const start = at.*
+    while at.* < line.length && line[at.*] != words.SPACE { at.* += 1 }
+    return line[start..at.*]
+}
+
+pub fn read(line: []const u8, form: *Form) -> void {
+    var at: usize = 0
+    form.*.line = line
+    form.*.name = field(line, &at)
+    form.*.widths = field(line, &at)
+    if form.*.widths[0] == words.MINUS { form.*.widths = "" }
+    form.*.operands = field(line, &at)
+    readCode(field(line, &at), form)
+    form.*.flags = field(line, &at)
+    form.*.features = field(line, &at)
+    form.*.slotCount = 0
+    if form.*.operands[0] != words.MINUS {
+        var start: usize = 0
+        var end: usize = 0
+        while end <= form.*.operands.length {
+            if end == form.*.operands.length || form.*.operands[end] == words.COMMA {
+                readSlot(form.*.operands[start..end], &form.*.slots[form.*.slotCount])
+                form.*.slotCount += 1
+                start = end + 1
+            }
+            end += 1
+        }
+    }
+    form.*.marks = 0
+    form.*.implicitCount = 0
+    while true {
+        const word = field(line, &at)
+        if word.length == 0 { break }
+        const mark = words.indexIn(word, MARKS)
+        if mark >= 0 {
+            form.*.marks = form.*.marks | @intCast(u32, 1) << @intCast(u5, mark)
+        } else {
+            readImplicit(word, &form.*.implicits[form.*.implicitCount])
+            form.*.implicitCount += 1
+        }
+    }
+}
+
+fn hexDigit(byte: u8) -> u8 { return if byte <= 57 { byte - 48 } else { byte - 55 } }
+
+fn readCode(code: []const u8, form: *Form) -> void {
+    form.*.vex = false
+    form.*.prefix = 0
+    form.*.shortAddress = false
+    form.*.wide = false
+    form.*.long = false
+    form.*.map = 0
+    form.*.opcode = 0
+    form.*.digit = NO_DIGIT
+    form.*.tail = NO_TAIL
+    var start: usize = 0
+    var end: usize = 0
+    while end <= code.length {
+        if end < code.length && code[end] != words.DOT {
+            end += 1
+            continue
+        }
+        const word = code[start..end]
+        const last = end == code.length
+        start = end + 1
+        end += 1
+        if last {
+            form.*.opcode = hexDigit(word[0]) * 16 + hexDigit(word[1])
+            if word.length > 2 && word[2] == 47 { form.*.digit = hexDigit(word[3]) }
+            if word.length > 2 && word[2] == words.COLON { form.*.tail = @intCast(u32, hexDigit(word[3])) * 16 + @intCast(u32, hexDigit(word[4])) }
+        } else if words.same(word, "V") {
+            form.*.vex = true
+        } else if words.same(word, "W") {
+            form.*.wide = true
+        } else if words.same(word, "L1") {
+            form.*.long = true
+        } else if words.same(word, "67") {
+            form.*.shortAddress = true
+        } else if words.same(word, "0F") {
+            form.*.map = 1
+        } else if words.same(word, "0F38") {
+            form.*.map = 2
+        } else if words.same(word, "0F3A") {
+            form.*.map = 3
+        } else {
+            form.*.prefix = hexDigit(word[0]) * 16 + hexDigit(word[1])
+        }
+    }
+}
+
+fn numberAt(word: []const u8, at: *usize) -> u32 {
+    var value: u32 = 0
+    while at.* < word.length && words.isDigit(word[at.*]) {
+        value = value * 10 + @intCast(u32, word[at.*] - 48)
+        at.* += 1
+    }
+    return value
+}
+
+// The parts of a vector register that `bits` low bits are.
+fn partsOf(bits: u32) -> u8 { return if bits == 0 || bits > 128 { WHOLE } else if bits <= 32 { LOW_32 } else if bits <= 64 { LOW_64 } else { LOW_128 } }
+
+fn readSlot(word: []const u8, slot: *Slot) -> void {
+    slot.*.class = GENERAL
+    slot.*.place = NOWHERE
+    slot.*.register = true
+    slot.*.memory = false
+    slot.*.bits = 0
+    slot.*.memoryBits = 0
+    slot.*.fixed = names.NONE
+    slot.*.signed = false
+    slot.*.address = false
+    slot.*.readParts = 0
+    slot.*.writeParts = 0
+    var at: usize = 0
+    // (`xmm0` alone has a digit that is no width.)
+    if words.startsWith(word, "xmm0") {
+        at = 4
+    } else {
+        while at < word.length && ((word[at] >= 97 && word[at] <= 122) || (word[at] >= 65 && word[at] <= 90)) { at += 1 }
+    }
+    const kind = word[0..at]
+    const bits = numberAt(word, &at)
+    var part = bits
+    if at < word.length && word[at] == words.COLON {
+        at += 1
+        part = numberAt(word, &at)
+    }
+    const mark: u8 = if at < word.length { word[at] } else { 0 }
+    at += 1
+    const readBits = numberAt(word, &at)
+    slot.*.writes = mark == 61 || mark == words.PLUS
+    slot.*.reads = mark == 0 || mark == words.PLUS
+    slot.*.address = mark == 64
+    slot.*.bits = bits
+    slot.*.memoryBits = bits
+    if words.same(kind, "r") {
+        slot.*.place = IN_REG
+    } else if words.same(kind, "rm") {
+        slot.*.place = IN_RM
+        slot.*.memory = true
+    } else if words.same(kind, "m") {
+        slot.*.place = IN_RM
+        slot.*.memory = true
+        slot.*.register = false
+    } else if words.same(kind, "R") {
+        slot.*.place = IN_RM
+    } else if words.same(kind, "o") {
+        slot.*.place = IN_OPCODE
+    } else if words.same(kind, "hr") {
+        slot.*.place = IN_VEX
+    } else if words.same(kind, "B") {
+        slot.*.place = IN_BOTH
+    } else if words.same(kind, "a") {
+        slot.*.fixed = 0
+    } else if words.same(kind, "cl") {
+        slot.*.fixed = 1
+        slot.*.bits = 8
+    } else if words.same(kind, "dx") {
+        slot.*.fixed = 2
+        slot.*.bits = 16
+    } else if words.same(kind, "i") || words.same(kind, "s") || words.same(kind, "u") || words.same(kind, "one") || words.same(kind, "three") {
+        slot.*.class = IMMEDIATE
+        slot.*.register = false
+        slot.*.signed = kind[0] == 115
+        slot.*.fixed = if kind[0] == 111 { 1 } else if kind[0] == 116 { 3 } else { names.NONE }
+    } else if words.same(kind, "j") {
+        slot.*.class = TARGET
+        slot.*.register = false
+    } else if words.same(kind, "sr") || words.same(kind, "cr") || words.same(kind, "dr") {
+        slot.*.class = if kind[0] == 115 { SEGMENT } else if kind[0] == 99 { CONTROL } else { DEBUG }
+        slot.*.place = IN_REG
+        slot.*.bits = if kind[0] == 115 { 16 } else { 64 }
+    } else if words.same(kind, "fs") || words.same(kind, "gs") {
+        slot.*.class = SEGMENT
+        slot.*.fixed = if kind[0] == 102 { 4 } else { 5 }
+        slot.*.bits = 16
+    } else {
+        readVectorSlot(kind, bits, part, readBits, slot)
+    }
+}
+
+fn readVectorSlot(kind: []const u8, bits: u32, part: u32, readBits: u32, slot: *Slot) -> void {
+    slot.*.class = VECTOR
+    // Which of x, y and v: the length; where the rest says.
+    var length: u32 = 128
+    var parts = partsOf(if part == 0 { 128 } else { part })
+    for letter in kind {
+        if letter == 121 || letter == 89 { length = 256 }
+        if letter == 118 || letter == 86 { length = 0 }
+        if letter == 116 { parts = TOP_64 }
+    }
+    if length != 128 { parts = WHOLE }
+    slot.*.bits = length
+    const first = kind[0]
+    const last = kind[kind.length - 1]
+    slot.*.place = IN_REG
+    if words.same(kind, "xmm0") {
+        slot.*.place = NOWHERE
+        slot.*.fixed = 0
+    } else if first == 104 {
+        slot.*.place = IN_VEX
+    } else if first == 108 {
+        slot.*.place = IN_LAST
+    } else if first == 88 || first == 89 || first == 86 {
+        slot.*.place = IN_RM
+    } else if words.same(kind, "mv") {
+        slot.*.place = IN_RM
+        slot.*.register = false
+        slot.*.memory = true
+        slot.*.memoryBits = 0
+    } else if last == 109 {
+        slot.*.place = IN_RM
+        slot.*.memory = true
+        slot.*.memoryBits = if bits == 0 { length } else { bits }
+    } else if last == 105 {
+        slot.*.class = INDEXED
+        slot.*.place = IN_RM
+        slot.*.register = false
+        slot.*.memory = true
+        slot.*.memoryBits = bits
+    }
+    if slot.*.reads { slot.*.readParts = if readBits == 0 { parts } else { partsOf(readBits) } }
+    if slot.*.writes { slot.*.writeParts = if readBits == 0 { parts } else { LOW_128 } }
+}
+
+fn readImplicit(word: []const u8, implicit: *Implicit) -> void {
+    var end = word.length
+    const mark = word[end - 1]
+    implicit.*.moved = mark == words.STAR
+    implicit.*.writes = mark == 61 || mark == words.PLUS || implicit.*.moved
+    implicit.*.reads = mark != 61
+    if implicit.*.writes { end -= 1 }
+    implicit.*.kind = REGISTER
+    implicit.*.high = false
+    var name = word[0..end]
+    if name[0] == words.BRACKET {
+        implicit.*.kind = MEMORY
+        name = name[1..name.length - 1]
+    }
+    if words.same(name, "xmm0") {
+        implicit.*.register = 16
+        implicit.*.bits = 128
+        return
+    }
+    if name.length == 1 {
+        implicit.*.register = if name[0] == 65 { 0 } else if name[0] == 67 { 1 } else { 2 }
+        implicit.*.bits = 0
+        return
+    }
+    const register = names.registerOf(name)
+    implicit.*.register = register.number
+    implicit.*.bits = if implicit.*.kind == MEMORY { 0 } else { register.bits }
+    implicit.*.high = register.high
+}
