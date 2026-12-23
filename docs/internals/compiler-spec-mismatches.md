@@ -90,17 +90,56 @@ Spec: the spec now says so, as an exception to be removed
 memory-model.xml Overflow `wideRuntime`). tests/684_wide_checked_wraps_runtime.mlx
 holds the wrapping until then.
 
-Where: compiler/selfhost/ir/lower.mlx, `emitArithmeticPolicy`
-(`if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }`) and
-`checkNegation` (`if !isIntegerKind(builder, type_id) || bits >= 64 ||
-!builder.*.runtimeSafety { return negated }`).
+Status: the check exists behind an option, and the default is unchanged
+until its cost is accepted.
 
-Change: with the OPS-1 overflow flags, `emitTrapIf` under
-`runtimeSafety`; in `checkNegation` at 64 bits, trap when a signed
-operand is the minimum and when an unsigned one is not 0. Before it
-lands, run the whole tree's tests: hash and checksum code written for
-mlx4 may rely on u64 `+` and `*` wrapping and needs `+%` and `*%`. Then
-remove the spec's exception and turn tests/684 into a test of the traps.
+    mlx4 --wide-overflow=wrap     (the default: as above)
+    mlx4 --wide-overflow=trap     64-bit + - *, their assignment forms and
+                                  unary - trap as the narrower ones do,
+                                  under the same safety rules; signed / of
+                                  the smallest value by -1 traps too
+                                  instead of the processor's divide fault
+                                  (its % still faults: OPS-4)
+    mlx4 --wide-overflow=report   an overflow calls the program's
+                                  mlxOverflowReport with its place and the
+                                  arithmetic goes on wrapped
+
+x86_64 only (the option is refused for other targets); u128 and i128 are
+not checked in any mode. `+% -% *%` never check. Indexing a many-pointer
+(`p[i]`, `p + i`) is address arithmetic and is not checked in any mode.
+
+The code: the operation itself, then `jo` (signed) or `jc` (unsigned) to
+a block at the function's end (compiler/selfhost/backend/x86_64/codegen:
+arithmetic.mlx, state.mlx `flushTrapSites`); the block is `ud1` with the
+reason (encoder.mlx `emitTrapReason`), and its line is the operation's,
+so std.crash's report and the kernel's say "integer overflow" with the
+function, file and line (the narrower integers' traps carry the reason
+too). (An unsigned product with a constant written as a comparison of
+the other factor with the largest that fits, before a shift or lea, was
+tried and cost twice the instructions of the flags' way in the compiler
+compiling itself: the branch in the middle of the block costs more than
+the one-operand mul.) In report mode
+the block calls a thunk that keeps the flags, every register and the
+floating-point state (state.mlx `emitOverflowThunk`); std.crash has the
+programs' mlxOverflowReport, projects/brix/kernel/overflow.mlx the
+kernel's: each place once, no lock, no memory, one report at a time.
+
+Checks that cannot fire are taken out (compiler/selfhost/ir/
+proven_checks.mlx: known bits of the operands, a value under its own
+test, a counter in memory stepped under its test); without --quiet the
+compiler says how many it made and how many it proved.
+
+Tests: tests/791_wide_overflow_runtime.mlx and
+tests/792_wide_overflow_proven_runtime.mlx with tests/run_wide_overflow.sh
+(every case traps in trap mode at -O0 to -O3 and goes on in the default;
+each proof next to a neighbour that still traps), tools/check_overflow_report.sh
+(the report's text; report mode says each place once and goes on).
+tests/684_wide_checked_wraps_runtime.mlx holds the default.
+
+To make trap the default: write `+%` and `*%` where code relies on
+wrapping (the tree's own tests name the places when built with
+--wide-overflow=report), then remove the spec's exception and turn
+tests/684 into a test of the traps.
 
 ## OPS-3: a run-time left shift that loses bits is not checked
 
