@@ -402,8 +402,9 @@ head names the files).
 
 The graphics queue family (graphics, compute and transfer: family 1),
 the extensions and every format feature are offered only when the card's
-record lists a graphics ring; brixOS's kernel lists none yet, so nothing
-changes there. Tests 515 (the host card's graphics ring, word for word)
+record lists a graphics ring; brixOS's kernel lists one at a boot where
+its own first work on that ring passed and /system/settings/graphics-ring
+does not say `off`. Tests 515 (the host card's graphics ring, word for word)
 and 516 (the driver through the loader, pixel for pixel against
 `tests/support/reference_raster.mlx`, and against a second reference
 written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
