@@ -2570,6 +2570,48 @@ has checked. `verifyPath`, `verifyChain` and `verifyFetching` ask no
 chain from memory (a CA's signature they do). Test
 `830_x509_remembered_runtime.mlx`.
 
+### Sessions taken up again (`std.tls`, `std.tls.sessions`)
+
+`tls.setResumption(client, owner, partition, port)`, before `tls.start`,
+lets a connection offer a session the server gave an earlier one, and
+keeps those this one gets. A server that takes it up sends no
+certificate and no signature; in TLS 1.2 a round trip goes, too.
+`tls.wasResumed` says so, `tls.peerCertificate` gives the certificates of
+the handshake the session goes back to. It is off unless asked for, and
+without a trust store and a server name.
+
+- *Whose a session is.* It is found by the host, the port, the owner, the
+  partition, the trust store (`TrustStore.identity`) and whether issuers
+  are fetched. `owner` is a number of the caller's (a private window, a
+  profile; 0 for none), `partition` the site a request is made for: a
+  ticket is a name the server gave this client, and must not tie its
+  visits from two sites together.
+- *Which are kept.* Those of a connection whose chain verified with
+  nothing wrong; not of one the caller accepted against its flags; in TLS
+  1.2 only with the extended master secret.
+- *How long.* What the server says, at most seven days (TLS 1.2: a day),
+  and never more than seven days after the server last showed its
+  certificate, however often it was resumed since; by the clock and by
+  the monotonic clock, and not when the clock was set back. Before one is
+  offered its chain must be good still (`x509.stillVerified`: from
+  memory, or verified again). A server that comes with another
+  certificate, and a handshake that fails, drop the host's sessions.
+- *TLS 1.3* uses a ticket once, with a new key exchange each time
+  (psk_dhe_ke); nothing is sent before the server answers (no 0-RTT). TLS
+  1.2's tickets and session ids are used until a newer one comes.
+- 256 are kept, eight of a key, in memory only, wiped when they go.
+  `tls.forgetSessions(owner)` lets go of an owner's,
+  `tls.forgetEverything()` of all of them, the verified chains and the
+  fetched issuers. A connection open at that moment keeps none after it.
+
+It also remembers which group a server asked for with a
+HelloRetryRequest, so that the next hello has that key share and the round
+trip is saved.
+
+Tests `831_tls_sessions_runtime.mlx` (the table) and
+`832_tls_resumed_runtime.mlx` (against std.tls.server and answers made by
+hand); `tools/check_tls.sh` against OpenSSL.
+
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
 A server is to send every certificate between its own and a root; some

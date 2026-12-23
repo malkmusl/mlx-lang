@@ -41,6 +41,15 @@
 #     (neither asked), an address nearer than the server's (the client's
 #     --far: not asked), each refused with its reason; the fetched
 #     intermediate trusted for nothing when its root is not;
+#   - sessions taken up (tls.setResumption, the client's --resume and
+#     --again): each suite of TLS 1.3 and 1.2, on each curve, with a
+#     HelloRetryRequest and without the second time, TLS 1.2 by ticket
+#     and by id; a server that gives none; the secrets compared; the
+#     clock an hour on, past the ticket's time, set back, past the
+#     certificate's end; a chain accepted against its flags never taken
+#     up; servers that do not know the ticket, changed their certificate
+#     or version since (tools/tls-test/changing.py), and a
+#     HelloRetryRequest with a cookie (cookie.py), when python3 is there;
 #   - wget (projects/wget, std.http.client) saying why the handshake
 #     failed: the authority not trusted, named; the server's alert; and
 #     fetching a missing intermediate with no change of its own;
@@ -89,20 +98,27 @@ issuers_port=$(sed -n '1s/^port //p' "$work/issuers.log")
 tools/tls-test/make_certs.sh "$certs" "http://127.0.0.1:$issuers_port"
 head -c 1048576 /dev/urandom > "$certs/big.bin"
 big_sum=$(sha256sum < "$certs/big.bin" | cut -d' ' -f1)
-port=$((20000 + RANDOM % 30000))
+# (Below the ports the system gives to clients; one that is taken all the
+# same is passed over by serve.)
+port=$((20000 + RANDOM % 11000))
 
 # Starts s_server for one connection with the arguments given, in the
 # certificates' directory (for -WWW's files), logging to $work/server.log.
 serve() {
+    local tries=0
     port=$((port + 1))
     # (Emptied here, not only by the server once it runs: the wait below
     # must not see the ACCEPT of the server before.)
     : > "$work/server.log"
     (cd "$certs" && exec openssl s_server -accept "$port" -naccept 1 -keylogfile "$work/server.keylog" "$@") > "$work/server.log" 2>&1 &
     server_pid=$!
-    local tries=0
     while ! grep -q ACCEPT "$work/server.log" 2> /dev/null; do
         tries=$((tries + 1))
+        if grep -q 'Address already in use' "$work/server.log" 2> /dev/null; then
+            wait "$server_pid" 2> /dev/null || true
+            serve "$@"
+            return
+        fi
         if [[ $tries -gt 100 ]]; then echo "FAIL s_server did not start: $*"; cat "$work/server.log"; exit 1; fi
         sleep 0.05
     done
@@ -410,6 +426,133 @@ flags: 1
 reason: unknown authority (WA1); the issuer is not fetched from $from (an address nearer to this machine than the server's)
 failed: bad certificate" -- $(on_aia found) -- "${google[@]}" --aia 0 --far
 asked "nothing asked there" ""
+
+# Sessions taken up: the client connects again and again to one server.
+# "Reused" is what OpenSSL says of it.
+check "TLS 1.3 resumed, AES-128-GCM: no signature, a ticket each time" "round 1: new, 3 signatures
+round 2: resumed, 0 signatures
+round 3: resumed, 0 signatures
+round 4: resumed, 0 signatures
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+Reused, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256" -- -naccept 4 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 3
+same_secrets "TLS 1.3 key schedule with a ticket's key"
+check "TLS 1.3 resumed, AES-256-GCM (SHA-384 binders), RSA" "round 2: resumed, 0 signatures
+Reused, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384" -- -naccept 2 -cert rsa.pem -key rsa.key -ciphersuites TLS_AES_256_GCM_SHA384 "${common[@]}" -- "${ca[@]}" --resume a.test --again 1
+same_secrets "TLS 1.3 key schedule with a ticket's key, SHA-384"
+check "TLS 1.3 resumed, ChaCha20-Poly1305, P-384 and ALPN" "round 2: resumed, 0 signatures
+alpn: h2
+Reused, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256" -- -naccept 2 -cert p384.pem -key p384.key -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -alpn h2,http/1.1 "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --alpn h2,http/1.1
+for group in P-256 P-384; do
+    name=secp${group#P-}r1
+    check "a server of $group alone: its share at once the second time" "round 2: resumed, 0 signatures
+group: $name
+hellos: 2
+hellos: 1" -- -naccept 2 -cert p256.pem -key p256.key -groups "$group" "${common[@]}" -- "${ca[@]}" --resume a.test --again 1
+    check "resumed through a HelloRetryRequest for $group" "round 2: resumed, 0 signatures
+group: $name
+hellos: 2" -- -naccept 2 -cert p256.pem -key p256.key -groups "$group" "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --group X25519
+    if grep -qx 'hellos: 1' "$work/out"; then echo "FAIL no HelloRetryRequest with --group X25519"; failures=$((failures + 1)); fi
+done
+check "resumed through a HelloRetryRequest, SHA-384" "round 2: resumed, 0 signatures
+hellos: 2
+Reused, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384" -- -naccept 2 -cert p256.pem -key p256.key -groups P-256 -ciphersuites TLS_AES_256_GCM_SHA384 "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --group X25519
+same_secrets "TLS 1.3 key schedule with a ticket's key after a HelloRetryRequest"
+check "a share of P-256 first, a server of X25519 alone" "group: x25519
+hellos: 2" -- -cert p256.pem -key p256.key -groups X25519 "${common[@]}" -- "${ca[@]}" --group P-256
+check "TLS 1.3 tickets that are sessions the server keeps (-no_ticket)" "round 2: resumed, 0 signatures
+round 3: resumed, 0 signatures" -- -naccept 3 -no_ticket -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 2
+check "a server that gives no ticket: new each time, the chain remembered" "round 1: new, 3 signatures
+round 2: new, 1 signatures" -- -naccept 2 -num_tickets 0 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1
+check "resumption not asked for: new each time" "round 2: new, 1 signatures" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --again 1
+for suite in ECDHE-ECDSA-AES128-GCM-SHA256 ECDHE-ECDSA-AES256-GCM-SHA384 ECDHE-ECDSA-CHACHA20-POLY1305; do
+    check "TLS 1.2 resumed by its ticket, $suite" "round 2: resumed, 0 signatures
+round 3: resumed, 0 signatures
+Reused, TLSv1.2, Cipher is $suite" -- -naccept 3 -tls1_2 -cert p256.pem -key p256.key -cipher "$suite" "${common[@]}" -- "${ca[@]}" --resume a.test --again 2
+    same_secrets "TLS 1.2 resumed, $suite"
+done
+check "TLS 1.2 resumed by its id, RSA, a client of TLS 1.2 only" "round 1: new, 3 signatures
+round 2: resumed, 0 signatures
+round 3: resumed, 0 signatures
+Reused, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256" -- -naccept 3 -tls1_2 -no_ticket -cert rsa.pem -key rsa.key -cipher ECDHE-RSA-AES128-GCM-SHA256 "${common[@]}" -- "${ca[@]}" --resume a.test --again 2 --tls12
+# (The chain is verified again then: its half hour in memory is over.)
+check "a TLS 1.3 session with the clock an hour on" "round 2: resumed, 1 signatures" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --then 3000
+check "a TLS 1.3 session after its server's two hours" "round 2: new, 2 signatures" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --then 7300
+check "a TLS 1.2 session after its server's two hours" "round 2: new, 2 signatures" -- -naccept 2 -tls1_2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --then 7300
+check "the clock set back: no session, no chain from memory" "round 2: new, 2 signatures" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --time $(($(date +%s) + 3000)) --then -100
+check "the certificate at its end meanwhile" "round 1: new, 3 signatures
+flags: 8
+failed: bad certificate" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- "${ca[@]}" --resume a.test --again 1 --then 40000000
+# (And verified each time, twice: to say why, too.)
+check "a chain accepted against its flags is not taken up again" "flags: 2
+round 1: new, 5 signatures
+round 2: new, 5 signatures" -- -naccept 2 -cert p256.pem -key p256.key "${common[@]}" -- other.test "$certs/ca.pem" --resume a.test --again 1 --accept
+
+# Servers of their own in Python (tools/tls-test): check_python NAME
+# "EXPECTED LINES" "THE SERVER'S LINES" -- PROGRAM ARGUMENTS -- CLIENT
+# ARGUMENTS.
+check_python() {
+    local name=$1 expected=$2 said=$3 server=() tries=0 missing=0 line
+    shift 4
+    while [[ $1 != -- ]]; do server+=("$1"); shift; done
+    shift
+    : > "$work/server.log"
+    python3 "${server[@]}" > "$work/server.log" 2>&1 &
+    server_pid=$!
+    until grep -q '^port ' "$work/server.log" 2> /dev/null; do
+        tries=$((tries + 1))
+        if [[ $tries -gt 200 ]]; then echo "FAIL ${server[0]} did not start"; cat "$work/server.log"; exit 1; fi
+        sleep 0.05
+    done
+    timeout 60 "$work/client" "$(sed -n '1s/^port //p' "$work/server.log")" "$@" > "$work/out" 2> "$work/err" || true
+    finish_server
+    while IFS= read -r line; do
+        if ! grep -qxF -- "$line" "$work/out"; then echo "FAIL $name: no line \"$line\""; missing=1; fi
+    done <<< "$expected"
+    if [[ "$(tail -n +2 "$work/server.log")" != "$said" ]]; then echo "FAIL $name: the server did not say \"$said\""; missing=1; fi
+    if [[ $missing -ne 0 ]]; then
+        echo "--- client:"; head -60 "$work/out"; cat "$work/err"
+        echo "--- server:"; cat "$work/server.log"
+        failures=$((failures + 1))
+        return
+    fi
+    echo "ok   $name"
+}
+if command -v python3 > /dev/null; then
+    changing=(tools/tls-test/changing.py "$certs")
+    cookie=(tools/tls-test/cookie.py "$certs/p256-chain.pem" "$certs/p256.key")
+    # (OpenSSL 3.0 loses the session id for middleboxes when it sends a
+    # cookie: its own client only gets through with -no_middlebox, too.)
+    check_python "a HelloRetryRequest with a cookie and no group" "group: x25519
+hellos: 2
+flags: 0" "new" -- "${cookie[@]}" 1 -- "${ca[@]}" --no-middlebox
+    check_python "a HelloRetryRequest with a cookie and a group" "group: secp256r1
+hellos: 2
+flags: 0" "new" -- "${cookie[@]}" 1 P-256 -- "${ca[@]}" --no-middlebox
+    for version in 1.3 1.2; do
+        check_python "TLS $version: a server that does not know the ticket (started anew), then one that does" "round 2: resumed, 0 signatures
+round 3: new, 1 signatures
+round 4: resumed, 0 signatures" "a new
+a resumed
+b new
+b resumed" -- "${changing[@]}" "a:p256:$version" "a:p256:$version" "b:p256:$version" "b:p256:$version" -- "${ca[@]}" --resume a.test --again 3
+        check_python "TLS $version: another certificate meanwhile: verified, and no session of the old one offered" "round 1: new, 3 signatures
+round 2: new, 2 signatures
+round 3: resumed, 0 signatures" "a new
+b new
+b resumed" -- "${changing[@]}" "a:p256:$version" "b:rsa:$version" "b:rsa:$version" -- "${ca[@]}" --resume a.test --again 2
+    done
+    check_python "a TLS 1.2 session, the server of TLS 1.3 since, and the other way round" "round 1: new, 3 signatures
+round 2: new, 1 signatures
+round 3: resumed, 0 signatures
+round 4: new, 1 signatures
+round 5: resumed, 0 signatures" "a new
+b new
+b resumed
+a new
+a resumed" -- "${changing[@]}" a:p256:1.2 b:p256:1.3 b:p256:1.3 a:p256:1.2 a:p256:1.2 -- "${ca[@]}" --resume a.test --again 4
+else
+    echo "skip servers with a cookie, and those that change between two connections: no python3"
+fi
 
 # wget (std.http.client) says why: check_wget NAME "TEXT" -- SERVER
 # ARGUMENTS; TEXT must be in what it says. Its trust store is the

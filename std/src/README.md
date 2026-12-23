@@ -113,7 +113,9 @@ and 559); `x509/verified.mlx` (`std.x509.verified`) remembers what
 verified, so that the next connection to a host does not verify its
 chain again (`verifyServer`; test 830). `tls.mlx` (`std.tls`, with
 `tls/record.mlx`, `tls/schedule.mlx`, `tls/wire.mlx`) is a TLS 1.3 and
-1.2 client that does no I/O of its own; `tools/check_tls.sh` runs it
+1.2 client that does no I/O of its own; `tls/sessions.mlx`
+(`std.tls.sessions`) keeps the sessions servers gave to come back with
+(`setResumption`; tests 831 and 832); `tools/check_tls.sh` runs it
 against `openssl s_server`, and tests 362 to 364 check the rest against
 the standards' vectors.
 
