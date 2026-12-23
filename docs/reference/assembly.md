@@ -371,7 +371,7 @@ level.
 | `tests/903_asm_barrier_runtime.mlx` | stores before, loads after, two equal texts, a result nobody reads |
 | `tests/904_asm_escape_runtime.mlx` | what becomes of an address a text is given |
 | `tests/905_asm_copies_runtime.mlx` | labels in inline functions, generic instances, `defer`, loops |
-| `tests/906_asm_symbols_runtime.mlx` | `symbol`: constants, variables, functions, addends |
+| `tests/906_asm_symbols_runtime.mlx` | `symbol`: constants, variables, functions, addends, another module's (`tests/support/asm_other.mlx`) |
 | `tests/907_asm_shared_object_runtime.mlx` | a shared object and plugins (with `tests/support/asm_shared_object.mlx`) |
 | `tests/908_asm_arena_runtime.mlx`, `tests/909_asm_arena_signal_runtime.mlx` | `r14` and `r15`: values, thread-local variables, threads, signals during the text |
 | `tests/910_asm_crash_line_runtime.mlx` | the line of the text in a crash report |
