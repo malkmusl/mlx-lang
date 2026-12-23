@@ -1,0 +1,352 @@
+// std.webp.filter: VP8's loop filter (libwebp 1.3.2's dsp/dec.c), the
+// pixels along an edge four at a time instead of one: every other pixel
+// of a row of eight, each in a 16-bit lane of a word. The two halves
+// are the same code at neighbouring addresses (a half reads the byte
+// after its own four and puts it back as it was), and an edge between
+// columns is turned into rows first and back afterwards.
+//
+// The sums are kept above zero by a bias per lane, so that no lane
+// borrows from the next, and what a comparison decides stands in the
+// lane's top bit. A lane that is not to be filtered gets the filter
+// value 0, which changes nothing.
+const io = @import("./io.mlx")
+
+inline fn get64(address: usize) -> u64 { return io.get64(address) }
+
+const LOW: u64 = 0x00ff00ff00ff00ff
+const HIGH: u64 = 0xff00ff00ff00ff00
+const TOP: u64 = 0x8000800080008000
+const ONE: u64 = 0x0001000100010001
+// What differences are biased by.
+const BIAS: u64 = 0x0400040004000400
+const HALF: u64 = 0x0080008000800080
+const OVER: u64 = 0x0100010001000100
+
+// The thresholds of a macroblock's edges, each in every lane with the
+// bias that puts the answer into the top bit: 4 * |p0 - q0| + |p1 - q1|
+// against the edge's (the sum and the difference of the two, each from
+// below and from above), a difference of neighbours against the inner
+// limit, and against the one for a high variance.
+pub const Limits = struct {
+    sumLow: u64
+    sumHigh: u64
+    differenceLow: u64
+    differenceHigh: u64
+    innerLow: u64
+    innerHigh: u64
+    varianceLow: u64
+    varianceHigh: u64
+}
+
+// EDGE is the threshold as VP8 states it (the filter compares with twice
+// it and one).
+pub fn setEdge(l: *Limits, edge: u64) -> void {
+    const t = 2 * edge + 1
+    l.*.sumLow = (0x8000 - 5 * 1024 + t) * ONE
+    l.*.sumHigh = (0x8000 + 5 * 1024 + t) * ONE
+    l.*.differenceLow = (0x8000 - 3 * 1024 + t) * ONE
+    l.*.differenceHigh = (0x8000 + 3 * 1024 + t) * ONE
+}
+
+pub fn setInner(l: *Limits, inner: u64, variance: u64) -> void {
+    l.*.innerLow = (0x8000 - 1024 + inner) * ONE
+    l.*.innerHigh = (0x8000 + 1024 + inner) * ONE
+    l.*.varianceLow = (0x8000 - 1024 + variance) * ONE
+    l.*.varianceHigh = (0x8000 + 1024 + variance) * ONE
+}
+
+// All ones in the lanes whose top bit is set in BITS (nothing else is).
+inline fn wide(bits: u64) -> u64 { return (bits << 1) -% (bits >> 15) }
+
+// 255 in the lanes whose top bit is set.
+inline fn byteMask(value: u64) -> u64 { return (((value >> 15) & ONE) << 8) -% ((value >> 15) & ONE) }
+
+// Each lane V + 0x8000 with V clamped to 0..255.
+inline fn clamped(value: u64) -> u64 { return (value | byteMask(value -% OVER)) & byteMask(value) }
+
+// Each lane V + 256 (V from -256 to 511) with V clamped to 0..255.
+fn clampedSum(value: u64) -> u64 {
+    const over = (value >> 9) & ONE
+    const kept = ((value >> 8) & ONE) | over
+    return (value | ((over << 8) -% over)) & ((kept << 8) -% kept)
+}
+
+// Lanes VALUE as the bytes of theirs in the row at ADDRESS.
+inline fn merged(address: usize, value: u64) -> u64 { return (get64(address) & HIGH) | value }
+
+// The edge between macroblocks: the four pixels along it at P and every
+// second byte after, STEP from one pixel to the next across it
+// (FilterLoop26).
+fn outer4(p: usize, step: usize, l: *const Limits) -> void {
+    const p2At = p - 3 * step
+    const p1At = p - 2 * step
+    const p0At = p - step
+    const q1At = p + step
+    const q2At = p + 2 * step
+    const p1 = get64(p1At) & LOW
+    const p0 = get64(p0At) & LOW
+    const q0 = get64(p) & LOW
+    const q1 = get64(q1At) & LOW
+    const across = q0 +% BIAS -% p0
+    const outside = p1 +% BIAS -% q1
+    const sum = (across << 2) +% outside
+    const difference = (across << 2) -% outside
+    var wanted = (sum +% l.*.sumLow) & (l.*.sumHigh -% sum) & (difference +% l.*.differenceLow) & (l.*.differenceHigh -% difference) & TOP
+    if wanted == 0 { return }
+    const p2 = get64(p2At) & LOW
+    const q2 = get64(q2At) & LOW
+    const p3 = get64(p - 4 * step) & LOW
+    const q3 = get64(p + 3 * step) & LOW
+    const innerLow = l.*.innerLow
+    const innerHigh = l.*.innerHigh
+    const a = p3 +% BIAS -% p2
+    const b = p2 +% BIAS -% p1
+    const c = p1 +% BIAS -% p0
+    const d = q1 +% BIAS -% q0
+    const e = q2 +% BIAS -% q1
+    const f = q3 +% BIAS -% q2
+    wanted = wanted & (a +% innerLow) & (innerHigh -% a) & (b +% innerLow) & (innerHigh -% b) & (c +% innerLow) & (innerHigh -% c) & (d +% innerLow) & (innerHigh -% d) & (e +% innerLow) & (innerHigh -% e) & (f +% innerLow) & (innerHigh -% f)
+    if wanted == 0 { return }
+    const varianceLow = l.*.varianceLow
+    const varianceHigh = l.*.varianceHigh
+    const calm = wanted & (c +% varianceLow) & (varianceHigh -% c) & (d +% varianceLow) & (varianceHigh -% d)
+    // The filter's value + 128: 3 * (q0 - p0) + (p1 - q1), each clamped.
+    const value = clamped(3 *% across +% clamped(outside +% ((0x8000 - 1024 + 128) * ONE)) +% ((0x8000 - 3072) * ONE))
+    var newP0 = p0
+    var newQ0 = q0
+    if calm != 0 {
+        const x = ((value ^ HALF) & wide(calm)) ^ HALF
+        const nine = 9 *% x
+        // (27 * a + 63) >> 7 and so on, each plus its own factor.
+        const by27 = ((3 *% nine +% (63 * ONE)) >> 7) & (127 * ONE)
+        const by18 = ((2 *% nine +% (63 * ONE)) >> 7) & (127 * ONE)
+        const by9 = ((nine +% (63 * ONE)) >> 7) & (127 * ONE)
+        var r2 = p2 +% by9 +% ((256 - 9) * ONE)
+        var r1 = p1 +% by18 +% ((256 - 18) * ONE)
+        var r0 = p0 +% by27 +% ((256 - 27) * ONE)
+        var s0 = q0 +% ((256 + 27) * ONE) -% by27
+        var s1 = q1 +% ((256 + 18) * ONE) -% by18
+        var s2 = q2 +% ((256 + 9) * ONE) -% by9
+        if (((r2 & r1 & r0 & s0 & s1 & s2 & OVER) ^ OVER) | ((r2 | r1 | r0 | s0 | s1 | s2) & (2 * OVER))) != 0 {
+            r2 = clampedSum(r2)
+            r1 = clampedSum(r1)
+            r0 = clampedSum(r0)
+            s0 = clampedSum(s0)
+            s1 = clampedSum(s1)
+            s2 = clampedSum(s2)
+        }
+        newP0 = r0 & LOW
+        newQ0 = s0 & LOW
+        const m2 = merged(p2At, r2 & LOW)
+        const m1 = merged(p1At, r1 & LOW)
+        const n1 = merged(q1At, s1 & LOW)
+        const n2 = merged(q2At, s2 & LOW)
+        unsafe {
+            @ptrFromInt(*u64, p2At).* = m2
+            @ptrFromInt(*u64, p1At).* = m1
+            @ptrFromInt(*u64, q1At).* = n1
+            @ptrFromInt(*u64, q2At).* = n2
+        }
+    }
+    const varied = wanted ^ calm
+    if varied != 0 {
+        const x = ((value ^ HALF) & wide(varied)) ^ HALF
+        const up = ((x +% (3 * ONE)) >> 3) & (63 * ONE)
+        const down = ((x +% (4 * ONE)) >> 3) & (63 * ONE)
+        newP0 = clampedSum(newP0 +% (up -% ((up >> 5) & ONE)) +% ((256 - 16) * ONE))
+        newQ0 = clampedSum(newQ0 +% ((256 + 16) * ONE) -% (down -% ((down >> 5) & ONE)))
+    }
+    const m0 = merged(p0At, newP0)
+    const n0 = merged(p, newQ0)
+    unsafe {
+        @ptrFromInt(*u64, p0At).* = m0
+        @ptrFromInt(*u64, p).* = n0
+    }
+}
+
+// The same of an edge inside a macroblock (FilterLoop24).
+fn inner4(p: usize, step: usize, l: *const Limits) -> void {
+    const p1At = p - 2 * step
+    const p0At = p - step
+    const q1At = p + step
+    const p1 = get64(p1At) & LOW
+    const p0 = get64(p0At) & LOW
+    const q0 = get64(p) & LOW
+    const q1 = get64(q1At) & LOW
+    const across = q0 +% BIAS -% p0
+    const outside = p1 +% BIAS -% q1
+    const sum = (across << 2) +% outside
+    const difference = (across << 2) -% outside
+    var wanted = (sum +% l.*.sumLow) & (l.*.sumHigh -% sum) & (difference +% l.*.differenceLow) & (l.*.differenceHigh -% difference) & TOP
+    if wanted == 0 { return }
+    const p2 = get64(p - 3 * step) & LOW
+    const q2 = get64(p + 2 * step) & LOW
+    const p3 = get64(p - 4 * step) & LOW
+    const q3 = get64(p + 3 * step) & LOW
+    const innerLow = l.*.innerLow
+    const innerHigh = l.*.innerHigh
+    const a = p3 +% BIAS -% p2
+    const b = p2 +% BIAS -% p1
+    const c = p1 +% BIAS -% p0
+    const d = q1 +% BIAS -% q0
+    const e = q2 +% BIAS -% q1
+    const f = q3 +% BIAS -% q2
+    wanted = wanted & (a +% innerLow) & (innerHigh -% a) & (b +% innerLow) & (innerHigh -% b) & (c +% innerLow) & (innerHigh -% c) & (d +% innerLow) & (innerHigh -% d) & (e +% innerLow) & (innerHigh -% e) & (f +% innerLow) & (innerHigh -% f)
+    if wanted == 0 { return }
+    const varianceLow = l.*.varianceLow
+    const varianceHigh = l.*.varianceHigh
+    const varied = wanted & ~((c +% varianceLow) & (varianceHigh -% c) & (d +% varianceLow) & (varianceHigh -% d))
+    // The filter's value + 128: 3 * (q0 - p0), and where the variance is
+    // high (p1 - q1) clamped with it.
+    var value = 3 *% across +% ((0x8000 - 3072 + 128) * ONE)
+    var still: u64 = 0
+    if varied != 0 {
+        still = wide(varied)
+        value = value +% ((clamped(outside +% ((0x8000 - 1024 + 128) * ONE)) & still) | (HALF & ~still)) -% HALF
+    }
+    value = ((clamped(value) ^ HALF) & wide(wanted)) ^ HALF
+    const up = ((value +% (3 * ONE)) >> 3) & (63 * ONE)
+    const down = ((value +% (4 * ONE)) >> 3) & (63 * ONE)
+    const upper = up -% ((up >> 5) & ONE)
+    const lower = down -% ((down >> 5) & ONE)
+    // Half of it for the outer pixels, not where the variance is high.
+    const eight = 8 * ONE
+    const half = (((((lower +% ONE) >> 1) & (31 * ONE)) ^ eight) & ~still) ^ eight
+    var r1 = p1 +% half +% ((256 - 8) * ONE)
+    var r0 = p0 +% upper +% ((256 - 16) * ONE)
+    var s0 = q0 +% ((256 + 16) * ONE) -% lower
+    var s1 = q1 +% ((256 + 8) * ONE) -% half
+    if (((r1 & r0 & s0 & s1 & OVER) ^ OVER) | ((r1 | r0 | s0 | s1) & (2 * OVER))) != 0 {
+        r1 = clampedSum(r1)
+        r0 = clampedSum(r0)
+        s0 = clampedSum(s0)
+        s1 = clampedSum(s1)
+    }
+    const m1 = merged(p1At, r1 & LOW)
+    const m0 = merged(p0At, r0 & LOW)
+    const n0 = merged(p, s0 & LOW)
+    const n1 = merged(q1At, s1 & LOW)
+    unsafe {
+        @ptrFromInt(*u64, p1At).* = m1
+        @ptrFromInt(*u64, p0At).* = m0
+        @ptrFromInt(*u64, p).* = n0
+        @ptrFromInt(*u64, q1At).* = n1
+    }
+}
+
+// The same of the simple filter (SimpleVFilter16, luma only).
+fn simple4(p: usize, step: usize, l: *const Limits) -> void {
+    const p0At = p - step
+    const p1 = get64(p - 2 * step) & LOW
+    const p0 = get64(p0At) & LOW
+    const q0 = get64(p) & LOW
+    const q1 = get64(p + step) & LOW
+    const across = q0 +% BIAS -% p0
+    const outside = p1 +% BIAS -% q1
+    const sum = (across << 2) +% outside
+    const difference = (across << 2) -% outside
+    const wanted = (sum +% l.*.sumLow) & (l.*.sumHigh -% sum) & (difference +% l.*.differenceLow) & (l.*.differenceHigh -% difference) & TOP
+    if wanted == 0 { return }
+    const raw = clamped(3 *% across +% clamped(outside +% ((0x8000 - 1024 + 128) * ONE)) +% ((0x8000 - 3072) * ONE))
+    const value = ((raw ^ HALF) & wide(wanted)) ^ HALF
+    const up = ((value +% (3 * ONE)) >> 3) & (63 * ONE)
+    const down = ((value +% (4 * ONE)) >> 3) & (63 * ONE)
+    const r0 = clampedSum(p0 +% (up -% ((up >> 5) & ONE)) +% ((256 - 16) * ONE))
+    const s0 = clampedSum(q0 +% ((256 + 16) * ONE) -% (down -% ((down >> 5) & ONE)))
+    const m0 = merged(p0At, r0)
+    const n0 = merged(p, s0)
+    unsafe {
+        @ptrFromInt(*u64, p0At).* = m0
+        @ptrFromInt(*u64, p).* = n0
+    }
+}
+
+// Eight rows of eight pixels at SOURCE, their columns as rows at TARGET.
+fn transpose(source: usize, sourceStep: usize, target: usize, targetStep: usize) -> void {
+    const source4 = source + 4 * sourceStep
+    const a0 = get64(source)
+    const a4 = get64(source4)
+    const a1 = get64(source + sourceStep)
+    const a5 = get64(source4 + sourceStep)
+    const b0 = (a0 & 0xffffffff) | (a4 << 32)
+    const b4 = (a0 >> 32) | (a4 & 0xffffffff00000000)
+    const b1 = (a1 & 0xffffffff) | (a5 << 32)
+    const b5 = (a1 >> 32) | (a5 & 0xffffffff00000000)
+    const a2 = get64(source + 2 * sourceStep)
+    const a6 = get64(source4 + 2 * sourceStep)
+    const a3 = get64(source + 3 * sourceStep)
+    const a7 = get64(source4 + 3 * sourceStep)
+    const b2 = (a2 & 0xffffffff) | (a6 << 32)
+    const b6 = (a2 >> 32) | (a6 & 0xffffffff00000000)
+    const b3 = (a3 & 0xffffffff) | (a7 << 32)
+    const b7 = (a3 >> 32) | (a7 & 0xffffffff00000000)
+    const pairs: u64 = 0x0000ffff0000ffff
+    const t0 = ((b0 >> 16) ^ b2) & pairs
+    const t1 = ((b1 >> 16) ^ b3) & pairs
+    const c0 = b0 ^ (t0 << 16)
+    const c2 = b2 ^ t0
+    const c1 = b1 ^ (t1 << 16)
+    const c3 = b3 ^ t1
+    const u0 = ((c0 >> 8) ^ c1) & LOW
+    const u1 = ((c2 >> 8) ^ c3) & LOW
+    const target4 = target + 4 * targetStep
+    unsafe {
+        @ptrFromInt(*u64, target).* = c0 ^ (u0 << 8)
+        @ptrFromInt(*u64, target + targetStep).* = c1 ^ u0
+        @ptrFromInt(*u64, target + 2 * targetStep).* = c2 ^ (u1 << 8)
+        @ptrFromInt(*u64, target + 3 * targetStep).* = c3 ^ u1
+    }
+    const t2 = ((b4 >> 16) ^ b6) & pairs
+    const t3 = ((b5 >> 16) ^ b7) & pairs
+    const c4 = b4 ^ (t2 << 16)
+    const c6 = b6 ^ t2
+    const c5 = b5 ^ (t3 << 16)
+    const c7 = b7 ^ t3
+    const u2 = ((c4 >> 8) ^ c5) & LOW
+    const u3 = ((c6 >> 8) ^ c7) & LOW
+    unsafe {
+        @ptrFromInt(*u64, target4).* = c4 ^ (u2 << 8)
+        @ptrFromInt(*u64, target4 + targetStep).* = c5 ^ u2
+        @ptrFromInt(*u64, target4 + 2 * targetStep).* = c6 ^ (u3 << 8)
+        @ptrFromInt(*u64, target4 + 3 * targetStep).* = c7 ^ u3
+    }
+}
+
+pub const OUTER: u64 = 0
+pub const INNER: u64 = 1
+pub const SIMPLE: u64 = 2
+
+// The edge above the eight pixels at A and the eight at B, STEP from a
+// row to the next: a luma edge's two halves, or the same edge of the two
+// chroma planes.
+pub fn rows(kind: u64, a: usize, b: usize, step: usize, l: *const Limits) -> void {
+    if kind == OUTER {
+        outer4(a, step, l)
+        outer4(b, step, l)
+        outer4(a + 1, step, l)
+        outer4(b + 1, step, l)
+    } else if kind == INNER {
+        inner4(a, step, l)
+        inner4(b, step, l)
+        inner4(a + 1, step, l)
+        inner4(b + 1, step, l)
+    } else {
+        simple4(a, step, l)
+        simple4(b, step, l)
+        simple4(a + 1, step, l)
+        simple4(b + 1, step, l)
+    }
+}
+
+// The edge left of the eight rows at A and of the eight at B.
+pub fn columns(kind: u64, a: usize, b: usize, step: usize, l: *const Limits) -> void {
+    // Eight rows of sixteen, and the byte an odd half reads after them.
+    var turned: [17]u64 = undefined
+    const at = @intFromPtr(&turned)
+    unsafe { @ptrFromInt(*u64, at + 128).* = 0 }
+    transpose(a - 4, step, at, 16)
+    transpose(b - 4, step, at + 8, 16)
+    rows(kind, at + 64, at + 72, 16, l)
+    transpose(at, 16, a - 4, step)
+    transpose(at + 8, 16, b - 4, step)
+}

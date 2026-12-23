@@ -1,13 +1,10 @@
 // std.webp.vp8: the lossy (VP8 key frame) decoder of libwebp 1.3.2,
-// step for step: the boolean decoder (utils/bit_reader*, 56 bits at a
-// time as on x86-64), the frame header, segments, loop filter and token
-// partitions (dec/vp8_dec.c), the intra modes and coefficient
-// probabilities (tree_dec.c), the quantizers (quant_dec.c), and the
-// reconstruction row by row: prediction, inverse transforms, the loop
-// filter, and the rows handed to the output with the filter's delay
-// (frame_dec.c, dsp/dec.c). The full inverse transform is computed as
-// libwebp's SSE2 code computes it (16-bit lanes), which only matters for
-// coefficients no encoder makes.
+// the same bytes out: the boolean decoder, the frame header, segments,
+// loop filter and token partitions (dec/vp8_dec.c), the intra modes and
+// coefficient probabilities (tree_dec.c), the quantizers (quant_dec.c),
+// and the reconstruction row by row: prediction and inverse transforms
+// (blocks.mlx), the loop filter (filter.mlx), and the rows handed to the
+// output with the filter's delay (frame_dec.c).
 //
 // The decoder reads from an Io (std.webp.io): `data` and `dataSize`
 // hold the VP8 payload (the frame header onwards). getHeaders reads the
@@ -18,6 +15,8 @@
 // default asks for none.
 const io = @import("./io.mlx")
 const alpha = @import("./alpha.mlx")
+const filter = @import("./filter.mlx")
+const blocks = @import("./blocks.mlx")
 
 pub const Allocator = io.Allocator
 pub const Io = io.Io
@@ -37,15 +36,6 @@ const V_OFF: usize = U_OFF + 16
 
 // Intra modes.
 const B_DC_PRED: u64 = 0
-const B_TM_PRED: u64 = 1
-const B_VE_PRED: u64 = 2
-const B_HE_PRED: u64 = 3
-const B_RD_PRED: u64 = 4
-const B_VR_PRED: u64 = 5
-const B_LD_PRED: u64 = 6
-const B_VL_PRED: u64 = 7
-const B_HD_PRED: u64 = 8
-const B_HU_PRED: u64 = 9
 const DC_PRED: u64 = 0
 const TM_PRED: u64 = 1
 const V_PRED: u64 = 2
@@ -55,8 +45,6 @@ const B_DC_PRED_NOLEFT: u64 = 5
 const B_DC_PRED_NOTOPLEFT: u64 = 6
 
 const NUM_MB_SEGMENTS: usize = 4
-const MAX_NUM_PARTITIONS: usize = 8
-const NUM_TYPES: usize = 4
 const NUM_BANDS: usize = 8
 const NUM_CTX: usize = 3
 const NUM_PROBAS: usize = 11
@@ -85,17 +73,23 @@ fn filterExtraRows(filterType: usize) -> usize {
     return 0
 }
 
-// The boolean decoder (VP8BitReader): `value` holds the bits read ahead,
-// `bits` how many of them are left beyond the 8 being decoded, `range`
-// the range less one.
+// The boolean decoder (VP8BitReader). `value` holds the bits read ahead,
+// the eight being decoded at its top; `bits` is how many follow them (less
+// than none: more must be read first), `range` the range less one.
 pub const BoolReader = struct {
     value: u64
     range: u64
     bits: i64
     buf: usize
     bufEnd: usize
-    bufMax: usize
     eof: bool
+    // No encoder writes 255 for a partition's first byte: the number read
+    // is then not below the range, and what libwebp makes of such data
+    // depends on how it keeps the number. These partitions are read as it
+    // reads them, `value` ending with the bits read ahead, `spoiltBits`
+    // the bits left (and `bits` always less than none).
+    spoilt: bool
+    spoiltBits: i64
 }
 
 pub const QuantMatrix = struct {
@@ -198,11 +192,6 @@ pub const Decoder = struct {
 pub fn setBuffer(br: *BoolReader, start: usize, size: usize) -> void {
     br.*.buf = start
     br.*.bufEnd = start + size
-    if size >= 8 {
-        br.*.bufMax = start + size - 8 + 1
-    } else {
-        br.*.bufMax = start
-    }
 }
 
 pub fn initBitReader(br: *BoolReader, start: usize, size: usize) -> void {
@@ -210,8 +199,10 @@ pub fn initBitReader(br: *BoolReader, start: usize, size: usize) -> void {
     br.*.value = 0
     br.*.bits = 0 - 8
     br.*.eof = false
+    br.*.spoilt = size > 0 && get8(start) == 255
+    br.*.spoiltBits = 0 - 8
     setBuffer(br, start, size)
-    loadNewBytes(br)
+    if br.*.spoilt { loadSpoilt(br) } else { loadNewBytes(br) }
 }
 
 // VP8RemapBitReader: the data moved by OFFSET bytes.
@@ -219,82 +210,105 @@ pub fn remap(br: *BoolReader, delta: i64) -> void {
     if br.*.buf != 0 {
         br.*.buf = io.offset(br.*.buf, delta)
         br.*.bufEnd = io.offset(br.*.bufEnd, delta)
-        br.*.bufMax = io.offset(br.*.bufMax, delta)
     }
 }
 
-fn loadFinalBytes(br: *BoolReader) -> void {
-    if br.*.buf < br.*.bufEnd {
+// Seven more bytes below the bits left (`bits` is negative), or one of
+// the last eight, or, after them, zeros once.
+fn loadNewBytes(br: *BoolReader) -> void {
+    const missing = @intCast(u6, 0 - br.*.bits)
+    const at = br.*.buf
+    if br.*.bufEnd - at >= 8 {
+        // Eight bytes turned to big-endian order.
+        const halves = io.get64(at)
+        const pairs = (halves >> 32) | (halves << 32)
+        const bytes = ((pairs >> 16) & 0x0000ffff0000ffff) | ((pairs & 0x0000ffff0000ffff) << 16)
+        const word = ((bytes >> 8) & 0x00ff00ff00ff00ff) | ((bytes & 0x00ff00ff00ff00ff) << 8)
+        br.*.value = br.*.value | ((word >> 8) << missing)
+        br.*.buf = at + 7
+        br.*.bits += 56
+    } else if at < br.*.bufEnd {
+        br.*.value = br.*.value | (get8(at) << (48 + missing))
+        br.*.buf = at + 1
         br.*.bits += 8
-        br.*.value = get8(br.*.buf) | ((br.*.value & 0x00ffffffffffffff) << 8)
-        br.*.buf += 1
     } else if !br.*.eof {
-        br.*.value = (br.*.value & 0x00ffffffffffffff) << 8
         br.*.bits += 8
         br.*.eof = true
     } else {
+        br.*.value = br.*.value >> missing
         br.*.bits = 0
     }
 }
 
-// Seven more bytes, big-endian, below the bits left.
-fn loadNewBytes(br: *BoolReader) -> void {
-    if br.*.buf < br.*.bufMax {
-        const p = br.*.buf
-        const bits = (get8(p) << 48) | (get8(p + 1) << 40) | (get8(p + 2) << 32) | (get8(p + 3) << 24) | (get8(p + 4) << 16) | (get8(p + 5) << 8) | get8(p + 6)
-        br.*.buf = p + 7
-        br.*.value = bits | ((br.*.value & 0xff) << 56)
-        br.*.bits += 56
+// VP8LoadNewBytes and VP8GetBit of a spoilt partition.
+fn loadSpoilt(br: *BoolReader) -> void {
+    const kept = br.*.value & 0x00ffffffffffffff
+    if br.*.bufEnd - br.*.buf >= 8 {
+        var k: usize = 0
+        while k < 7 {
+            br.*.value = (br.*.value << 8) | get8(br.*.buf + k)
+            k += 1
+        }
+        br.*.buf += 7
+        br.*.spoiltBits += 56
+    } else if br.*.buf < br.*.bufEnd {
+        br.*.value = (kept << 8) | get8(br.*.buf)
+        br.*.buf += 1
+        br.*.spoiltBits += 8
+    } else if !br.*.eof {
+        br.*.value = kept << 8
+        br.*.spoiltBits += 8
+        br.*.eof = true
     } else {
-        loadFinalBytes(br)
+        br.*.spoiltBits = 0
     }
 }
 
-inline fn log2Floor(v: u64) -> u64 {
-    var n: u64 = 0
-    var x = v
-    while x > 1 {
-        x = x >> 1
-        n += 1
-    }
-    return n
-}
-
-pub fn getBit(br: *BoolReader, prob: u64) -> u64 {
-    var range = br.*.range
-    if br.*.bits < 0 { loadNewBytes(br) }
-    const pos = @intCast(u64, br.*.bits)
-    const split = (range * prob) >> 8
-    const value = (br.*.value >> pos) & 0xffffffff
+fn getSpoiltBit(br: *BoolReader, prob: u64) -> u64 {
+    if br.*.spoiltBits < 0 { loadSpoilt(br) }
+    const left = @intCast(u6, br.*.spoiltBits)
+    const split = (br.*.range * prob) >> 8
+    var now = renewed(split)
     var bit: u64 = 0
-    if value > split {
-        range -= split
-        br.*.value -= (split + 1) << pos
+    if ((br.*.value >> left) & 0xffffffff) > split {
+        now = renewed(br.*.range - split - 1)
+        br.*.value = br.*.value -% ((split + 1) << left)
         bit = 1
-    } else {
-        range = split + 1
     }
-    const shift = 7 ^ log2Floor(range)
-    range = range << shift
-    br.*.bits -= @intCast(i64, shift)
-    br.*.range = range - 1
+    br.*.spoiltBits -= @intCast(i64, now & 0xff)
+    br.*.range = now >> 8
     return bit
 }
 
-// V or -V, by a bit of probability one half.
-fn getSigned(br: *BoolReader, v: i64) -> i64 {
-    if br.*.bits < 0 { loadNewBytes(br) }
-    const pos = @intCast(u64, br.*.bits)
-    const split = br.*.range >> 1
-    const value = (br.*.value >> pos) & 0xffffffff
-    br.*.bits -= 1
-    if value > split {
-        br.*.range = ((br.*.range + 0xffffffff) & 0xffffffff) | 1
-        br.*.value -= (split + 1) << pos
-        return 0 - v
+inline fn table16(table: *const [256]u16, index: u64) -> u64 { unsafe { return @intCast(u64, @ptrFromInt(*const u16, @intFromPtr(table) + 2 * @intCast(usize, index)).*) } }
+
+// How a range less one is brought to 127 and more again: the shift in the
+// low byte, the new range less one above it.
+inline fn renewed(range: u64) -> u64 { return table16(&RENEWED, range) }
+
+pub fn getBit(br: *BoolReader, prob: u64) -> u64 {
+    if br.*.bits < 0 {
+        if br.*.spoilt { return getSpoiltBit(br, prob) }
+        loadNewBytes(br)
     }
-    br.*.range = br.*.range | 1
-    return v
+    const range = br.*.range
+    const value = br.*.value
+    const split = (range * prob) >> 8
+    const edge = (split + 1) << 56
+    if value >= edge {
+        const now = renewed(range - split - 1)
+        const shift = now & 0xff
+        br.*.value = (value - edge) << shift
+        br.*.range = now >> 8
+        br.*.bits -= @intCast(i64, shift)
+        return 1
+    }
+    const now = renewed(split)
+    const shift = now & 0xff
+    br.*.value = value << shift
+    br.*.range = now >> 8
+    br.*.bits -= @intCast(i64, shift)
+    return 0
 }
 
 pub fn getValue(br: *BoolReader, count: u64) -> u64 {
@@ -602,10 +616,7 @@ pub fn getHeaders(d: *Decoder, i: *Io) -> bool {
 
 // The 4x4 mode tree (kYModesIntra4): positive entries go on in the tree,
 // the others are a mode negated.
-fn modeTree(i: usize) -> i64 {
-    var tree: [18]i8 = [18]i8{ 0, 1, -1, 2, -2, 3, 4, 6, -3, 5, -4, -5, -6, 7, -7, 8, -8, -9 }
-    return @intCast(i64, tree[i])
-}
+inline fn modeTree(i: usize) -> i64 { return @intCast(i64, MODE_TREE[i]) }
 
 fn parseIntraMode(d: *Decoder, mbX: usize) -> void {
     const br = &d.*.br
@@ -685,22 +696,6 @@ pub fn parseIntraModeRow(d: *Decoder) -> bool {
     return !d.*.br.eof
 }
 
-// The band of coefficient N (kBands; 16 is the end).
-fn band(n: usize) -> usize {
-    var bands: [17]u8 = [17]u8{ 0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0 }
-    return @intCast(usize, bands[n])
-}
-
-fn zigzag(n: usize) -> usize {
-    var order: [16]u8 = [16]u8{ 0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15 }
-    return @intCast(usize, order[n])
-}
-
-// The probabilities of TYPE for coefficient N in context CTX.
-inline fn probas(d: *Decoder, t: usize, n: usize, ctx: usize) -> usize {
-    return @intFromPtr(&d.*.bands) + (t * NUM_BANDS + band(n)) * 33 + ctx * 11
-}
-
 // GetLargeValue: a coefficient of 2 and more.
 fn getLargeValue(br: *BoolReader, p: usize) -> i64 {
     var v: i64 = 0
@@ -722,14 +717,12 @@ fn getLargeValue(br: *BoolReader, p: usize) -> i64 {
             const bit1 = getBit(br, get8(p + 8))
             const bit0 = getBit(br, get8(p + 9 + @intCast(usize, bit1)))
             const cat = 2 * bit1 + bit0
-            // kCat3456: the probabilities of the extra bits.
-            var cats: [26]u8 = [26]u8{ 173, 148, 140, 0, 176, 155, 140, 135, 0, 180, 157, 141, 134, 130, 0, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129 }
             var at: usize = 0
             if cat == 1 { at = 4 }
             if cat == 2 { at = 9 }
             if cat == 3 { at = 15 }
-            while at < 26 && cats[at] != 0 {
-                v += v + @intCast(i64, getBit(br, @intCast(u64, cats[at])))
+            while at < 26 && EXTRA_BITS[at] != 0 {
+                v += v + @intCast(i64, getBit(br, @intCast(u64, EXTRA_BITS[at])))
                 at += 1
             }
             v += 3 + (@intCast(i64, 8) << cat)
@@ -738,31 +731,153 @@ fn getLargeValue(br: *BoolReader, p: usize) -> i64 {
     return v
 }
 
-// GetCoeffs: the coefficients of a block from N on, dequantized by DQ0
-// (the first) and DQ1 into OUT (natural order); the position after the
-// last non-zero one.
-fn getCoeffs(d: *Decoder, br: *BoolReader, t: usize, ctx: usize, dq0: i64, dq1: i64, start: usize, out: usize) -> usize {
+inline fn bandOffset(n: usize) -> usize { unsafe { return @intCast(usize, @ptrFromInt(*const u16, @intFromPtr(&BAND_OFFSETS) + 2 * n).*) } }
+inline fn zigzagOffset(n: usize) -> usize { unsafe { return @intCast(usize, @ptrFromInt(*const u8, @intFromPtr(&ZIGZAG_OFFSETS) + n).*) } }
+
+// GetCoeffs: the coefficients of a block from START on, dequantized by the
+// two factors at DQ (the first coefficient's, the others') into OUT
+// (natural order); the position after the last non-zero one. PROBAS are
+// the probabilities of the block's type. The reader's state stands in
+// locals meanwhile.
+fn getCoeffs(probas: usize, br: *BoolReader, ctx: usize, dq: *const [2]i64, start: usize, out: usize) -> usize {
+    if br.*.spoilt { return getSpoiltCoeffs(probas, br, ctx, dq, start, out) }
+    var value = br.*.value
+    var range = br.*.range
+    var bits = br.*.bits
     var n = start
-    var p = probas(d, t, n, ctx)
+    var p = probas + bandOffset(n) + ctx * 11
+    while n < 16 {
+        // Whether the block ends here.
+        if bits < 0 {
+            br.*.value = value
+            br.*.bits = bits
+            loadNewBytes(br)
+            value = br.*.value
+            bits = br.*.bits
+        }
+        {
+            const split = (range * get8(p)) >> 8
+            const edge = (split + 1) << 56
+            if value < edge {
+                const now = renewed(split)
+                br.*.value = value << (now & 0xff)
+                br.*.bits = bits - @intCast(i64, now & 0xff)
+                br.*.range = now >> 8
+                return n
+            }
+            const now = renewed(range - split - 1)
+            value = (value - edge) << (now & 0xff)
+            bits -= @intCast(i64, now & 0xff)
+            range = now >> 8
+        }
+        // The zeros before the next one.
+        while true {
+            if bits < 0 {
+                br.*.value = value
+                br.*.bits = bits
+                loadNewBytes(br)
+                value = br.*.value
+                bits = br.*.bits
+            }
+            const split = (range * get8(p + 1)) >> 8
+            const edge = (split + 1) << 56
+            if value >= edge {
+                const now = renewed(range - split - 1)
+                value = (value - edge) << (now & 0xff)
+                bits -= @intCast(i64, now & 0xff)
+                range = now >> 8
+                break
+            }
+            const now = renewed(split)
+            value = value << (now & 0xff)
+            bits -= @intCast(i64, now & 0xff)
+            range = now >> 8
+            n += 1
+            p = probas + bandOffset(n)
+            if n == 16 {
+                br.*.value = value
+                br.*.bits = bits
+                br.*.range = range
+                return 16
+            }
+        }
+        // Its size: one, or more.
+        if bits < 0 {
+            br.*.value = value
+            br.*.bits = bits
+            loadNewBytes(br)
+            value = br.*.value
+            bits = br.*.bits
+        }
+        var v: i64 = 1
+        {
+            const split = (range * get8(p + 2)) >> 8
+            const edge = (split + 1) << 56
+            if value < edge {
+                const now = renewed(split)
+                value = value << (now & 0xff)
+                bits -= @intCast(i64, now & 0xff)
+                range = now >> 8
+                p = probas + bandOffset(n + 1) + 11
+            } else {
+                const now = renewed(range - split - 1)
+                br.*.value = (value - edge) << (now & 0xff)
+                br.*.bits = bits - @intCast(i64, now & 0xff)
+                br.*.range = now >> 8
+                v = getLargeValue(br, p)
+                value = br.*.value
+                bits = br.*.bits
+                range = br.*.range
+                p = probas + bandOffset(n + 1) + 22
+            }
+        }
+        if bits < 0 {
+            br.*.value = value
+            br.*.bits = bits
+            loadNewBytes(br)
+            value = br.*.value
+            bits = br.*.bits
+        }
+        // Its sign, a bit of even chance (VP8GetSigned), without a branch:
+        // all ones when it is set.
+        const middle = ((range >> 1) + 1) << 56
+        const negative = @bitCast(u64, ~(@bitCast(i64, (value >> 1) - (middle >> 1)) >> 63))
+        value = (value - (middle & negative)) << 1
+        range = (range +% negative) | 1
+        bits -= 1
+        const factor = unsafe { @ptrFromInt(*const i64, @intFromPtr(dq) + 8 * ((n + 15) >> 4)).* }
+        const sign = @bitCast(i64, negative)
+        const product = ((v ^ sign) - sign) * factor
+        unsafe { @ptrFromInt(*u16, out + zigzagOffset(n)).* = @intCast(u16, @bitCast(u64, product) & 0xffff) }
+        n += 1
+    }
+    br.*.value = value
+    br.*.bits = bits
+    br.*.range = range
+    return 16
+}
+
+// The same from a spoilt partition, a bit at a time.
+fn getSpoiltCoeffs(probas: usize, br: *BoolReader, ctx: usize, dq: *const [2]i64, start: usize, out: usize) -> usize {
+    var n = start
+    var p = probas + bandOffset(n) + ctx * 11
     while n < 16 {
         if getBit(br, get8(p)) == 0 { return n }
         while getBit(br, get8(p + 1)) == 0 {
             n += 1
-            p = probas(d, t, n, 0)
+            p = probas + bandOffset(n)
             if n == 16 { return 16 }
         }
-        const next = probas(d, t, n + 1, 0)
-        var v: i64 = 0
-        if getBit(br, get8(p + 2)) == 0 {
-            v = 1
-            p = next + 11
-        } else {
+        var v: i64 = 1
+        var next = probas + bandOffset(n + 1) + 11
+        if getBit(br, get8(p + 2)) != 0 {
             v = getLargeValue(br, p)
-            p = next + 22
+            next += 11
         }
-        var dq = dq0
-        if n > 0 { dq = dq1 }
-        putI16(out + 2 * zigzag(n), getSigned(br, v) * dq)
+        p = next
+        if getBit(br, 128) != 0 { v = 0 - v }
+        if n > 0 { v = v * dq.*[1] } else { v = v * dq.*[0] }
+        putI16(out + zigzagOffset(n), v)
         n += 1
     }
     return 16
@@ -818,6 +933,7 @@ fn transformWHT(input: usize, out: usize) -> void {
 fn parseResiduals(d: *Decoder, mb: usize, tokenBr: *BoolReader) -> bool {
     const block = d.*.mbData + d.*.mbX * MB_DATA_SIZE
     const q = &d.*.dqm[@intCast(usize, get8(block + MB_SEGMENT))]
+    const probas = @intFromPtr(&d.*.bands)
     var dst = block + MB_COEFFS
     const leftMb = d.*.mbInfo - 2
     var nonZeroY: u64 = 0
@@ -830,7 +946,7 @@ fn parseResiduals(d: *Decoder, mb: usize, tokenBr: *BoolReader) -> bool {
         const dcAddress = @intFromPtr(&dc)
         io.zero(dcAddress, 32)
         const ctx = @intCast(usize, get8(mb + 1) + get8(leftMb + 1))
-        const nz = getCoeffs(d, tokenBr, 1, ctx, q.*.y2[0], q.*.y2[1], 0, dcAddress)
+        const nz = getCoeffs(probas + PROBAS_SIZE, tokenBr, ctx, &q.*.y2, 0, dcAddress)
         var flag: u64 = 0
         if nz > 0 { flag = 1 }
         put8(mb + 1, flag)
@@ -857,7 +973,7 @@ fn parseResiduals(d: *Decoder, mb: usize, tokenBr: *BoolReader) -> bool {
         var x: usize = 0
         while x < 4 {
             const ctx = @intCast(usize, l + (tnz & 1))
-            const nz = getCoeffs(d, tokenBr, acType, ctx, q.*.y1[0], q.*.y1[1], first, dst)
+            const nz = getCoeffs(probas + acType * PROBAS_SIZE, tokenBr, ctx, &q.*.y1, first, dst)
             l = 0
             if nz > first { l = 1 }
             tnz = ((tnz >> 1) | (l << 7)) & 0xff
@@ -883,7 +999,7 @@ fn parseResiduals(d: *Decoder, mb: usize, tokenBr: *BoolReader) -> bool {
             var x: usize = 0
             while x < 2 {
                 const ctx = @intCast(usize, l + (tnz & 1))
-                const nz = getCoeffs(d, tokenBr, 2, ctx, q.*.uv[0], q.*.uv[1], 0, dst)
+                const nz = getCoeffs(probas + 2 * PROBAS_SIZE, tokenBr, ctx, &q.*.uv, 0, dst)
                 l = 0
                 if nz > 0 { l = 1 }
                 tnz = ((tnz >> 1) | (l << 3)) & 0xff
@@ -961,433 +1077,7 @@ pub fn restoreFlags(d: *Decoder, flags: u64) -> void {
 }
 
 // ---------------------------------------------------------------------------
-// Prediction and transforms (dsp/dec.c)
-
-inline fn clip8b(v: i64) -> u64 {
-    if v >= 0 && v < 256 { return @intCast(u64, v) }
-    if v < 0 { return 0 }
-    return 255
-}
-
-// The low 16 bits of V, signed (an SSE2 16-bit lane).
-inline fn w16(v: i64) -> i64 {
-    const low = @bitCast(u64, v) & 0xffff
-    if low >= 0x8000 { return @intCast(i64, low) - 65536 }
-    return @intCast(i64, low)
-}
-
-// _mm_mulhi_epi16.
-inline fn mulhi(a: i64, k: i64) -> i64 { return (a * k) >> 16 }
-
-// Transform_SSE2 on one block: the inverse DCT of IN's 16 coefficients
-// added to the 4x4 samples at DST, in 16-bit lanes.
-fn transformOne(input: usize, dst: usize) -> void {
-    var tmp: [16]i64 = undefined
-    var i: usize = 0
-    while i < 4 {
-        const in0 = getI16(input + 2 * i)
-        const in1 = getI16(input + 2 * (4 + i))
-        const in2 = getI16(input + 2 * (8 + i))
-        const in3 = getI16(input + 2 * (12 + i))
-        const a = w16(in0 + in2)
-        const b = w16(in0 - in2)
-        const c = w16(w16(in1 - in3) + w16(mulhi(in1, 0 - 30068) - mulhi(in3, 20091)))
-        const d = w16(w16(in1 + in3) + w16(mulhi(in1, 20091) + mulhi(in3, 0 - 30068)))
-        tmp[4 * i] = w16(a + d)
-        tmp[4 * i + 1] = w16(b + c)
-        tmp[4 * i + 2] = w16(b - c)
-        tmp[4 * i + 3] = w16(a - d)
-        i += 1
-    }
-    i = 0
-    while i < 4 {
-        const t0 = tmp[i]
-        const t1 = tmp[4 + i]
-        const t2 = tmp[8 + i]
-        const t3 = tmp[12 + i]
-        const dc = w16(t0 + 4)
-        const a = w16(dc + t2)
-        const b = w16(dc - t2)
-        const c = w16(w16(t1 - t3) + w16(mulhi(t1, 0 - 30068) - mulhi(t3, 20091)))
-        const d = w16(w16(t1 + t3) + w16(mulhi(t1, 20091) + mulhi(t3, 0 - 30068)))
-        const row = dst + i * BPS
-        put8(row, clip8b(@intCast(i64, get8(row)) + (w16(a + d) >> 3)))
-        put8(row + 1, clip8b(@intCast(i64, get8(row + 1)) + (w16(b + c) >> 3)))
-        put8(row + 2, clip8b(@intCast(i64, get8(row + 2)) + (w16(b - c) >> 3)))
-        put8(row + 3, clip8b(@intCast(i64, get8(row + 3)) + (w16(a - d) >> 3)))
-        i += 1
-    }
-}
-
-inline fn mul1(a: i64) -> i64 { return ((a * 20091) >> 16) + a }
-inline fn mul2(a: i64) -> i64 { return (a * 35468) >> 16 }
-
-inline fn store(dst: usize, x: usize, y: usize, v: i64) -> void {
-    const at = dst + x + y * BPS
-    put8(at, clip8b(@intCast(i64, get8(at)) + (v >> 3)))
-}
-
-fn store2(dst: usize, y: usize, dc: i64, d: i64, c: i64) -> void {
-    store(dst, 0, y, dc + d)
-    store(dst, 1, y, dc + c)
-    store(dst, 2, y, dc - c)
-    store(dst, 3, y, dc - d)
-}
-
-// TransformAC3: a block with only coefficients 0, 1 and 4.
-fn transformAC3(input: usize, dst: usize) -> void {
-    const a = getI16(input) + 4
-    const c4 = mul2(getI16(input + 8))
-    const d4 = mul1(getI16(input + 8))
-    const c1 = mul2(getI16(input + 2))
-    const d1 = mul1(getI16(input + 2))
-    store2(dst, 0, a + d4, d1, c1)
-    store2(dst, 1, a + c4, d1, c1)
-    store2(dst, 2, a - c4, d1, c1)
-    store2(dst, 3, a - d4, d1, c1)
-}
-
-fn transformDC(input: usize, dst: usize) -> void {
-    const dc = getI16(input) + 4
-    var j: usize = 0
-    while j < 4 {
-        var i: usize = 0
-        while i < 4 {
-            store(dst, i, j, dc)
-            i += 1
-        }
-        j += 1
-    }
-}
-
-// DoTransform: by the block's two bits (3: all, 2: AC3, 1: DC only).
-fn doTransform(bits: u64, input: usize, dst: usize) -> void {
-    const kind = (bits >> 30) & 3
-    if kind == 3 {
-        transformOne(input, dst)
-    } else if kind == 2 {
-        transformAC3(input, dst)
-    } else if kind == 1 {
-        transformDC(input, dst)
-    }
-}
-
-fn doUVTransform(bits: u64, input: usize, dst: usize) -> void {
-    if (bits & 0xff) != 0 {
-        if (bits & 0xaa) != 0 {
-            transformOne(input, dst)
-            transformOne(input + 32, dst + 4)
-            transformOne(input + 64, dst + 4 * BPS)
-            transformOne(input + 96, dst + 4 * BPS + 4)
-        } else {
-            if getI16(input) != 0 { transformDC(input, dst) }
-            if getI16(input + 32) != 0 { transformDC(input + 32, dst + 4) }
-            if getI16(input + 64) != 0 { transformDC(input + 64, dst + 4 * BPS) }
-            if getI16(input + 96) != 0 { transformDC(input + 96, dst + 4 * BPS + 4) }
-        }
-    }
-}
-
-inline fn above(dst: usize, x: usize) -> u64 { return get8(dst - BPS + x) }
-inline fn leftOf(dst: usize, y: usize) -> u64 { return get8(dst + y * BPS - 1) }
-
-fn trueMotion(dst: usize, size: usize) -> void {
-    const corner = @intCast(i64, get8(dst - BPS - 1))
-    var y: usize = 0
-    while y < size {
-        const l = @intCast(i64, leftOf(dst, y)) - corner
-        var x: usize = 0
-        while x < size {
-            put8(dst + y * BPS + x, clip8b(@intCast(i64, above(dst, x)) + l))
-            x += 1
-        }
-        y += 1
-    }
-}
-
-fn fillBlock(dst: usize, size: usize, value: u64) -> void {
-    var j: usize = 0
-    while j < size {
-        io.fill(dst + j * BPS, value, size)
-        j += 1
-    }
-}
-
-fn verticalPred(dst: usize, size: usize) -> void {
-    var j: usize = 0
-    while j < size {
-        io.copy(dst + j * BPS, dst - BPS, size)
-        j += 1
-    }
-}
-
-fn horizontalPred(dst: usize, size: usize) -> void {
-    var j: usize = 0
-    while j < size {
-        io.fill(dst + j * BPS, leftOf(dst, j), size)
-        j += 1
-    }
-}
-
-// The 16x16 and 8x8 predictions (VP8PredLuma16, VP8PredChroma8) by mode,
-// with the DC ones that lack the top or left samples (SIZE 16 or 8,
-// SHIFT the log2 of twice the size).
-fn predictBlock(dst: usize, size: usize, shift: u64, mode: u64) -> void {
-    if mode == TM_PRED {
-        trueMotion(dst, size)
-    } else if mode == V_PRED {
-        verticalPred(dst, size)
-    } else if mode == H_PRED {
-        horizontalPred(dst, size)
-    } else if mode == DC_PRED {
-        var dc: u64 = @intCast(u64, size)
-        var j: usize = 0
-        while j < size {
-            dc += leftOf(dst, j) + above(dst, j)
-            j += 1
-        }
-        fillBlock(dst, size, dc >> shift)
-    } else if mode == B_DC_PRED_NOTOP {
-        var dc: u64 = @intCast(u64, size >> 1)
-        var j: usize = 0
-        while j < size {
-            dc += leftOf(dst, j)
-            j += 1
-        }
-        fillBlock(dst, size, dc >> (shift - 1))
-    } else if mode == B_DC_PRED_NOLEFT {
-        var dc: u64 = @intCast(u64, size >> 1)
-        var j: usize = 0
-        while j < size {
-            dc += above(dst, j)
-            j += 1
-        }
-        fillBlock(dst, size, dc >> (shift - 1))
-    } else {
-        fillBlock(dst, size, 0x80)
-    }
-}
-
-inline fn avg3(a: u64, b: u64, c: u64) -> u64 { return (a + 2 * b + c + 2) >> 2 }
-inline fn avg2(a: u64, b: u64) -> u64 { return (a + b + 1) >> 1 }
-inline fn dst4(dst: usize, x: usize, y: usize, v: u64) -> void { put8(dst + x + y * BPS, v) }
-
-// The 4x4 predictions (VP8PredLuma4).
-fn predict4(dst: usize, mode: u64) -> void {
-    if mode == B_DC_PRED {
-        var dc: u64 = 4
-        var i: usize = 0
-        while i < 4 {
-            dc += above(dst, i) + leftOf(dst, i)
-            i += 1
-        }
-        fillBlock(dst, 4, dc >> 3)
-    } else if mode == B_TM_PRED {
-        trueMotion(dst, 4)
-    } else if mode == B_VE_PRED {
-        const v0 = avg3(get8(dst - BPS - 1), above(dst, 0), above(dst, 1))
-        const v1 = avg3(above(dst, 0), above(dst, 1), above(dst, 2))
-        const v2 = avg3(above(dst, 1), above(dst, 2), above(dst, 3))
-        const v3 = avg3(above(dst, 2), above(dst, 3), above(dst, 4))
-        var j: usize = 0
-        while j < 4 {
-            dst4(dst, 0, j, v0)
-            dst4(dst, 1, j, v1)
-            dst4(dst, 2, j, v2)
-            dst4(dst, 3, j, v3)
-            j += 1
-        }
-    } else if mode == B_HE_PRED {
-        const A = get8(dst - 1 - BPS)
-        const B = leftOf(dst, 0)
-        const C = leftOf(dst, 1)
-        const D = leftOf(dst, 2)
-        const E = leftOf(dst, 3)
-        io.fill(dst, avg3(A, B, C), 4)
-        io.fill(dst + BPS, avg3(B, C, D), 4)
-        io.fill(dst + 2 * BPS, avg3(C, D, E), 4)
-        io.fill(dst + 3 * BPS, avg3(D, E, E), 4)
-    } else if mode == B_RD_PRED {
-        const I = leftOf(dst, 0)
-        const J = leftOf(dst, 1)
-        const K = leftOf(dst, 2)
-        const L = leftOf(dst, 3)
-        const X = get8(dst - 1 - BPS)
-        const A = above(dst, 0)
-        const B = above(dst, 1)
-        const C = above(dst, 2)
-        const D = above(dst, 3)
-        dst4(dst, 0, 3, avg3(J, K, L))
-        const ijk = avg3(I, J, K)
-        dst4(dst, 1, 3, ijk)
-        dst4(dst, 0, 2, ijk)
-        const xij = avg3(X, I, J)
-        dst4(dst, 2, 3, xij)
-        dst4(dst, 1, 2, xij)
-        dst4(dst, 0, 1, xij)
-        const axi = avg3(A, X, I)
-        dst4(dst, 3, 3, axi)
-        dst4(dst, 2, 2, axi)
-        dst4(dst, 1, 1, axi)
-        dst4(dst, 0, 0, axi)
-        const bax = avg3(B, A, X)
-        dst4(dst, 3, 2, bax)
-        dst4(dst, 2, 1, bax)
-        dst4(dst, 1, 0, bax)
-        const cba = avg3(C, B, A)
-        dst4(dst, 3, 1, cba)
-        dst4(dst, 2, 0, cba)
-        dst4(dst, 3, 0, avg3(D, C, B))
-    } else if mode == B_LD_PRED {
-        const A = above(dst, 0)
-        const B = above(dst, 1)
-        const C = above(dst, 2)
-        const D = above(dst, 3)
-        const E = above(dst, 4)
-        const F = above(dst, 5)
-        const G = above(dst, 6)
-        const H = above(dst, 7)
-        dst4(dst, 0, 0, avg3(A, B, C))
-        const bcd = avg3(B, C, D)
-        dst4(dst, 1, 0, bcd)
-        dst4(dst, 0, 1, bcd)
-        const cde = avg3(C, D, E)
-        dst4(dst, 2, 0, cde)
-        dst4(dst, 1, 1, cde)
-        dst4(dst, 0, 2, cde)
-        const def = avg3(D, E, F)
-        dst4(dst, 3, 0, def)
-        dst4(dst, 2, 1, def)
-        dst4(dst, 1, 2, def)
-        dst4(dst, 0, 3, def)
-        const efg = avg3(E, F, G)
-        dst4(dst, 3, 1, efg)
-        dst4(dst, 2, 2, efg)
-        dst4(dst, 1, 3, efg)
-        const fgh = avg3(F, G, H)
-        dst4(dst, 3, 2, fgh)
-        dst4(dst, 2, 3, fgh)
-        dst4(dst, 3, 3, avg3(G, H, H))
-    } else if mode == B_VR_PRED {
-        const I = leftOf(dst, 0)
-        const J = leftOf(dst, 1)
-        const K = leftOf(dst, 2)
-        const X = get8(dst - 1 - BPS)
-        const A = above(dst, 0)
-        const B = above(dst, 1)
-        const C = above(dst, 2)
-        const D = above(dst, 3)
-        const xa = avg2(X, A)
-        dst4(dst, 0, 0, xa)
-        dst4(dst, 1, 2, xa)
-        const ab = avg2(A, B)
-        dst4(dst, 1, 0, ab)
-        dst4(dst, 2, 2, ab)
-        const bc = avg2(B, C)
-        dst4(dst, 2, 0, bc)
-        dst4(dst, 3, 2, bc)
-        dst4(dst, 3, 0, avg2(C, D))
-        dst4(dst, 0, 3, avg3(K, J, I))
-        dst4(dst, 0, 2, avg3(J, I, X))
-        const ixa = avg3(I, X, A)
-        dst4(dst, 0, 1, ixa)
-        dst4(dst, 1, 3, ixa)
-        const xab = avg3(X, A, B)
-        dst4(dst, 1, 1, xab)
-        dst4(dst, 2, 3, xab)
-        const abc = avg3(A, B, C)
-        dst4(dst, 2, 1, abc)
-        dst4(dst, 3, 3, abc)
-        dst4(dst, 3, 1, avg3(B, C, D))
-    } else if mode == B_VL_PRED {
-        const A = above(dst, 0)
-        const B = above(dst, 1)
-        const C = above(dst, 2)
-        const D = above(dst, 3)
-        const E = above(dst, 4)
-        const F = above(dst, 5)
-        const G = above(dst, 6)
-        const H = above(dst, 7)
-        dst4(dst, 0, 0, avg2(A, B))
-        const bc = avg2(B, C)
-        dst4(dst, 1, 0, bc)
-        dst4(dst, 0, 2, bc)
-        const cd = avg2(C, D)
-        dst4(dst, 2, 0, cd)
-        dst4(dst, 1, 2, cd)
-        const de = avg2(D, E)
-        dst4(dst, 3, 0, de)
-        dst4(dst, 2, 2, de)
-        dst4(dst, 0, 1, avg3(A, B, C))
-        const bcd = avg3(B, C, D)
-        dst4(dst, 1, 1, bcd)
-        dst4(dst, 0, 3, bcd)
-        const cde = avg3(C, D, E)
-        dst4(dst, 2, 1, cde)
-        dst4(dst, 1, 3, cde)
-        const def = avg3(D, E, F)
-        dst4(dst, 3, 1, def)
-        dst4(dst, 2, 3, def)
-        dst4(dst, 3, 2, avg3(E, F, G))
-        dst4(dst, 3, 3, avg3(F, G, H))
-    } else if mode == B_HD_PRED {
-        const I = leftOf(dst, 0)
-        const J = leftOf(dst, 1)
-        const K = leftOf(dst, 2)
-        const L = leftOf(dst, 3)
-        const X = get8(dst - 1 - BPS)
-        const A = above(dst, 0)
-        const B = above(dst, 1)
-        const C = above(dst, 2)
-        const ix = avg2(I, X)
-        dst4(dst, 0, 0, ix)
-        dst4(dst, 2, 1, ix)
-        const ji = avg2(J, I)
-        dst4(dst, 0, 1, ji)
-        dst4(dst, 2, 2, ji)
-        const kj = avg2(K, J)
-        dst4(dst, 0, 2, kj)
-        dst4(dst, 2, 3, kj)
-        dst4(dst, 0, 3, avg2(L, K))
-        dst4(dst, 3, 0, avg3(A, B, C))
-        dst4(dst, 2, 0, avg3(X, A, B))
-        const ixa = avg3(I, X, A)
-        dst4(dst, 1, 0, ixa)
-        dst4(dst, 3, 1, ixa)
-        const jix = avg3(J, I, X)
-        dst4(dst, 1, 1, jix)
-        dst4(dst, 3, 2, jix)
-        const kji = avg3(K, J, I)
-        dst4(dst, 1, 2, kji)
-        dst4(dst, 3, 3, kji)
-        dst4(dst, 1, 3, avg3(L, K, J))
-    } else {
-        const I = leftOf(dst, 0)
-        const J = leftOf(dst, 1)
-        const K = leftOf(dst, 2)
-        const L = leftOf(dst, 3)
-        dst4(dst, 0, 0, avg2(I, J))
-        const jk = avg2(J, K)
-        dst4(dst, 2, 0, jk)
-        dst4(dst, 0, 1, jk)
-        const kl = avg2(K, L)
-        dst4(dst, 2, 1, kl)
-        dst4(dst, 0, 2, kl)
-        dst4(dst, 1, 0, avg3(I, J, K))
-        const jkl = avg3(J, K, L)
-        dst4(dst, 3, 0, jkl)
-        dst4(dst, 1, 1, jkl)
-        const kll = avg3(K, L, L)
-        dst4(dst, 3, 1, kll)
-        dst4(dst, 1, 2, kll)
-        dst4(dst, 3, 2, L)
-        dst4(dst, 2, 2, L)
-        dst4(dst, 0, 3, L)
-        dst4(dst, 1, 3, L)
-        dst4(dst, 2, 3, L)
-        dst4(dst, 3, 3, L)
-    }
-}
+// Reconstruction (the predictions and transforms in blocks.mlx)
 
 fn checkMode(mbX: usize, mbY: usize, mode: u64) -> u64 {
     if mode == B_DC_PRED {
@@ -1403,6 +1093,32 @@ fn checkMode(mbX: usize, mbY: usize, mode: u64) -> u64 {
 
 // The position of the 4x4 block N in the work buffer (kScan).
 inline fn scan(n: usize) -> usize { return (n & 3) * 4 + (n >> 2) * 4 * BPS }
+
+// Four, eight or sixteen bytes from SOURCE to TARGET.
+inline fn move4(target: usize, source: usize) -> void { unsafe { @ptrFromInt(*u32, target).* = @ptrFromInt(*u32, source).* } }
+inline fn move8(target: usize, source: usize) -> void { unsafe { @ptrFromInt(*u64, target).* = @ptrFromInt(*u64, source).* } }
+
+fn move16(target: usize, source: usize) -> void {
+    unsafe {
+        const from = @ptrFromInt([*]u64, source)
+        const to = @ptrFromInt([*]u64, target)
+        const a = from[0]
+        const b = from[1]
+        to[0] = a
+        to[1] = b
+    }
+}
+
+// The column left of the next macroblock: the last four of the 16 (or 8)
+// samples of each row, the row above with them.
+fn keepRight(dst: usize, size: usize) -> void {
+    var row = dst - BPS
+    const end = dst + size * BPS
+    while row < end {
+        unsafe { @ptrFromInt(*u32, row - 4).* = @ptrFromInt(*u32, row + size - 4).* }
+        row += BPS
+    }
+}
 
 // ReconstructRow: the row's macroblocks predicted and transformed in the
 // work buffer, then copied into the row cache.
@@ -1431,29 +1147,23 @@ fn reconstructRow(d: *Decoder) -> void {
         io.fill(uDst - BPS - 1, 127, 8 + 1)
         io.fill(vDst - BPS - 1, 127, 8 + 1)
     }
+    const yStride = d.*.cacheYStride
+    const uvStride = d.*.cacheUVStride
     var mbX: usize = 0
     while mbX < d.*.mbW {
         const block = d.*.mbData + mbX * MB_DATA_SIZE
         if mbX > 0 {
-            var k: usize = 0
-            while k < 17 {
-                io.copy(yDst + k * BPS - BPS - 4, yDst + k * BPS - BPS + 12, 4)
-                k += 1
-            }
-            k = 0
-            while k < 9 {
-                io.copy(uDst + k * BPS - BPS - 4, uDst + k * BPS - BPS + 4, 4)
-                io.copy(vDst + k * BPS - BPS - 4, vDst + k * BPS - BPS + 4, 4)
-                k += 1
-            }
+            keepRight(yDst, 16)
+            keepRight(uDst, 8)
+            keepRight(vDst, 8)
         }
         const topYuv = d.*.yuvT + 32 * mbX
         const coeffs = block + MB_COEFFS
         var bits = io.get32(block + MB_NON_ZERO_Y)
         if mbY > 0 {
-            io.copy(yDst - BPS, topYuv, 16)
-            io.copy(uDst - BPS, topYuv + 16, 8)
-            io.copy(vDst - BPS, topYuv + 24, 8)
+            move16(yDst - BPS, topYuv)
+            move8(uDst - BPS, topYuv + 16)
+            move8(vDst - BPS, topYuv + 24)
         }
         if get8(block + MB_IS_I4X4) != 0 {
             const topRight = yDst - BPS + 16
@@ -1461,56 +1171,70 @@ fn reconstructRow(d: *Decoder) -> void {
                 if mbX >= d.*.mbW - 1 {
                     io.fill(topRight, get8(topYuv + 15), 4)
                 } else {
-                    io.copy(topRight, topYuv + 32, 4)
+                    move4(topRight, topYuv + 32)
                 }
             }
-            io.copy(topRight + 4 * BPS, topRight, 4)
-            io.copy(topRight + 8 * BPS, topRight, 4)
-            io.copy(topRight + 12 * BPS, topRight, 4)
+            move4(topRight + 4 * BPS, topRight)
+            move4(topRight + 8 * BPS, topRight)
+            move4(topRight + 12 * BPS, topRight)
             var n: usize = 0
             while n < 16 {
                 const dst = yDst + scan(n)
-                predict4(dst, get8(block + MB_IMODES + n))
-                doTransform(bits, coeffs + n * 32, dst)
+                blocks.predict4(dst, get8(block + MB_IMODES + n))
+                blocks.transform(bits >> 30, coeffs + n * 32, dst)
                 bits = (bits << 2) & 0xffffffff
                 n += 1
             }
         } else {
-            predictBlock(yDst, 16, 5, checkMode(mbX, mbY, get8(block + MB_IMODES)))
-            if bits != 0 {
-                var n: usize = 0
-                while n < 16 {
-                    doTransform(bits, coeffs + n * 32, yDst + scan(n))
-                    bits = (bits << 2) & 0xffffffff
-                    n += 1
-                }
+            blocks.predict(yDst, 16, 5, checkMode(mbX, mbY, get8(block + MB_IMODES)))
+            var n: usize = 0
+            while bits != 0 {
+                blocks.transform(bits >> 30, coeffs + n * 32, yDst + scan(n))
+                bits = (bits << 2) & 0xffffffff
+                n += 1
             }
         }
         {
             const bitsUV = io.get32(block + MB_NON_ZERO_UV)
             const mode = checkMode(mbX, mbY, get8(block + MB_UVMODE))
-            predictBlock(uDst, 8, 4, mode)
-            predictBlock(vDst, 8, 4, mode)
-            doUVTransform(bitsUV, coeffs + 16 * 32, uDst)
-            doUVTransform(bitsUV >> 8, coeffs + 20 * 32, vDst)
+            blocks.predict(uDst, 8, 4, mode)
+            blocks.predict(vDst, 8, 4, mode)
+            blocks.transformChroma(bitsUV & 0xff, coeffs + 16 * 32, uDst)
+            blocks.transformChroma((bitsUV >> 8) & 0xff, coeffs + 20 * 32, vDst)
         }
         if mbY < d.*.mbH - 1 {
-            io.copy(topYuv, yDst + 15 * BPS, 16)
-            io.copy(topYuv + 16, uDst + 7 * BPS, 8)
-            io.copy(topYuv + 24, vDst + 7 * BPS, 8)
+            move16(topYuv, yDst + 15 * BPS)
+            move8(topYuv + 16, uDst + 7 * BPS)
+            move8(topYuv + 24, vDst + 7 * BPS)
         }
-        const yOut = d.*.cacheY + mbX * 16
-        const uOut = d.*.cacheU + mbX * 8
-        const vOut = d.*.cacheV + mbX * 8
+        var out = d.*.cacheY + mbX * 16
+        var from = yDst
         j = 0
         while j < 16 {
-            io.copy(yOut + j * d.*.cacheYStride, yDst + j * BPS, 16)
+            unsafe {
+                const a = @ptrFromInt(*u64, from).*
+                const b = @ptrFromInt(*u64, from + 8).*
+                @ptrFromInt(*u64, out).* = a
+                @ptrFromInt(*u64, out + 8).* = b
+            }
+            out += yStride
+            from += BPS
             j += 1
         }
+        // (The two chroma planes stand side by side in the work buffer.)
+        out = d.*.cacheU + mbX * 8
+        const between = d.*.cacheV - d.*.cacheU
+        from = uDst
         j = 0
         while j < 8 {
-            io.copy(uOut + j * d.*.cacheUVStride, uDst + j * BPS, 8)
-            io.copy(vOut + j * d.*.cacheUVStride, vDst + j * BPS, 8)
+            unsafe {
+                const a = @ptrFromInt(*u64, from).*
+                const b = @ptrFromInt(*u64, from + V_OFF - U_OFF).*
+                @ptrFromInt(*u64, out).* = a
+                @ptrFromInt(*u64, out + between).* = b
+            }
+            out += uvStride
+            from += BPS
             j += 1
         }
         mbX += 1
@@ -1520,195 +1244,64 @@ fn reconstructRow(d: *Decoder) -> void {
 // ---------------------------------------------------------------------------
 // The loop filter (dsp/dec.c and its clip tables)
 
-inline fn sclip1(v: i64) -> i64 {
-    if v < 0 - 128 { return 0 - 128 }
-    if v > 127 { return 127 }
-    return v
-}
-
-inline fn sclip2(v: i64) -> i64 {
-    if v < 0 - 16 { return 0 - 16 }
-    if v > 15 { return 15 }
-    return v
-}
-
-inline fn clip1(v: i64) -> u64 { return clip8b(v) }
-
-inline fn abs0(v: i64) -> i64 {
-    if v < 0 { return 0 - v }
-    return v
-}
-
-inline fn px(p: usize, k: i64, step: usize) -> i64 {
-    if k >= 0 { return @intCast(i64, get8(p + @intCast(usize, k) * step)) }
-    return @intCast(i64, get8(p - @intCast(usize, 0 - k) * step))
-}
-
-inline fn setPx(p: usize, k: i64, step: usize, v: u64) -> void {
-    if k >= 0 {
-        put8(p + @intCast(usize, k) * step, v)
-    } else {
-        put8(p - @intCast(usize, 0 - k) * step, v)
-    }
-}
-
-fn doFilter2(p: usize, step: usize) -> void {
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    const a = 3 * (q0 - p0) + sclip1(p1 - q1)
-    const a1 = sclip2((a + 4) >> 3)
-    const a2 = sclip2((a + 3) >> 3)
-    setPx(p, 0 - 1, step, clip1(p0 + a2))
-    setPx(p, 0, step, clip1(q0 - a1))
-}
-
-fn doFilter4(p: usize, step: usize) -> void {
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    const a = 3 * (q0 - p0)
-    const a1 = sclip2((a + 4) >> 3)
-    const a2 = sclip2((a + 3) >> 3)
-    const a3 = (a1 + 1) >> 1
-    setPx(p, 0 - 2, step, clip1(p1 + a3))
-    setPx(p, 0 - 1, step, clip1(p0 + a2))
-    setPx(p, 0, step, clip1(q0 - a1))
-    setPx(p, 1, step, clip1(q1 - a3))
-}
-
-fn doFilter6(p: usize, step: usize) -> void {
-    const p2 = px(p, 0 - 3, step)
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    const q2 = px(p, 2, step)
-    const a = sclip1(3 * (q0 - p0) + sclip1(p1 - q1))
-    const a1 = (27 * a + 63) >> 7
-    const a2 = (18 * a + 63) >> 7
-    const a3 = (9 * a + 63) >> 7
-    setPx(p, 0 - 3, step, clip1(p2 + a3))
-    setPx(p, 0 - 2, step, clip1(p1 + a2))
-    setPx(p, 0 - 1, step, clip1(p0 + a1))
-    setPx(p, 0, step, clip1(q0 - a1))
-    setPx(p, 1, step, clip1(q1 - a2))
-    setPx(p, 2, step, clip1(q2 - a3))
-}
-
-fn hev(p: usize, step: usize, thresh: i64) -> bool {
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    return abs0(p1 - p0) > thresh || abs0(q1 - q0) > thresh
-}
-
-fn needsFilter(p: usize, step: usize, t: i64) -> bool {
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    return 4 * abs0(p0 - q0) + abs0(p1 - q1) <= t
-}
-
-fn needsFilter2(p: usize, step: usize, t: i64, it: i64) -> bool {
-    const p3 = px(p, 0 - 4, step)
-    const p2 = px(p, 0 - 3, step)
-    const p1 = px(p, 0 - 2, step)
-    const p0 = px(p, 0 - 1, step)
-    const q0 = px(p, 0, step)
-    const q1 = px(p, 1, step)
-    const q2 = px(p, 2, step)
-    const q3 = px(p, 3, step)
-    if 4 * abs0(p0 - q0) + abs0(p1 - q1) > t { return false }
-    return abs0(p3 - p2) <= it && abs0(p2 - p1) <= it && abs0(p1 - p0) <= it && abs0(q3 - q2) <= it && abs0(q2 - q1) <= it && abs0(q1 - q0) <= it
-}
-
-// The simple filter across an edge of 16 pixels: HSTEP across it,
-// VSTEP along it.
-fn simpleFilter16(p: usize, hstep: usize, vstep: usize, thresh: i64) -> void {
-    const thresh2 = 2 * thresh + 1
-    var i: usize = 0
-    while i < 16 {
-        if needsFilter(p + i * vstep, hstep, thresh2) { doFilter2(p + i * vstep, hstep) }
-        i += 1
-    }
-}
-
-// FilterLoop26 (macroblock edges, SIX true) and FilterLoop24 (inner).
-fn filterLoop(p: usize, hstep: usize, vstep: usize, size: usize, thresh: i64, ithresh: i64, hevThresh: i64, six: bool) -> void {
-    const thresh2 = 2 * thresh + 1
-    var q = p
-    var n: usize = 0
-    while n < size {
-        if needsFilter2(q, hstep, thresh2, ithresh) {
-            if hev(q, hstep, hevThresh) {
-                doFilter2(q, hstep)
-            } else if six {
-                doFilter6(q, hstep)
-            } else {
-                doFilter4(q, hstep)
-            }
-        }
-        q += vstep
-        n += 1
-    }
-}
-
-// DoFilter: the macroblock at MB_X of the row being finished.
+// DoFilter: the macroblock at MB_X of the row being finished (the edges
+// themselves in filter.mlx).
 fn doFilter(d: *Decoder, mbX: usize, mbY: usize) -> void {
     const yBps = d.*.cacheYStride
     const fInfo = d.*.fInfo + 4 * mbX
-    const yDst = d.*.cacheY + mbX * 16
-    const limit = @intCast(i64, get8(fInfo))
-    const ilevel = @intCast(i64, get8(fInfo + 1))
+    const y = d.*.cacheY + mbX * 16
+    const limit = get8(fInfo)
     const inner = get8(fInfo + 2) != 0
     if limit == 0 { return }
+    var limits: filter.Limits = undefined
     if d.*.filterType == 1 {
-        if mbX > 0 { simpleFilter16(yDst, 1, yBps, limit + 4) }
+        filter.setEdge(&limits, limit + 4)
+        if mbX > 0 { filter.columns(filter.SIMPLE, y, y + 8 * yBps, yBps, &limits) }
         if inner {
-            simpleFilter16(yDst + 4, 1, yBps, limit)
-            simpleFilter16(yDst + 8, 1, yBps, limit)
-            simpleFilter16(yDst + 12, 1, yBps, limit)
-        }
-        if mbY > 0 { simpleFilter16(yDst, yBps, 1, limit + 4) }
-        if inner {
-            simpleFilter16(yDst + 4 * yBps, yBps, 1, limit)
-            simpleFilter16(yDst + 8 * yBps, yBps, 1, limit)
-            simpleFilter16(yDst + 12 * yBps, yBps, 1, limit)
-        }
-    } else {
-        const uvBps = d.*.cacheUVStride
-        const uDst = d.*.cacheU + mbX * 8
-        const vDst = d.*.cacheV + mbX * 8
-        const hevThresh = @intCast(i64, get8(fInfo + 3))
-        if mbX > 0 {
-            filterLoop(yDst, 1, yBps, 16, limit + 4, ilevel, hevThresh, true)
-            filterLoop(uDst, 1, uvBps, 8, limit + 4, ilevel, hevThresh, true)
-            filterLoop(vDst, 1, uvBps, 8, limit + 4, ilevel, hevThresh, true)
-        }
-        if inner {
-            filterLoop(yDst + 4, 1, yBps, 16, limit, ilevel, hevThresh, false)
-            filterLoop(yDst + 8, 1, yBps, 16, limit, ilevel, hevThresh, false)
-            filterLoop(yDst + 12, 1, yBps, 16, limit, ilevel, hevThresh, false)
-            filterLoop(uDst + 4, 1, uvBps, 8, limit, ilevel, hevThresh, false)
-            filterLoop(vDst + 4, 1, uvBps, 8, limit, ilevel, hevThresh, false)
+            filter.setEdge(&limits, limit)
+            filter.columns(filter.SIMPLE, y + 4, y + 4 + 8 * yBps, yBps, &limits)
+            filter.columns(filter.SIMPLE, y + 8, y + 8 + 8 * yBps, yBps, &limits)
+            filter.columns(filter.SIMPLE, y + 12, y + 12 + 8 * yBps, yBps, &limits)
         }
         if mbY > 0 {
-            filterLoop(yDst, yBps, 1, 16, limit + 4, ilevel, hevThresh, true)
-            filterLoop(uDst, uvBps, 1, 8, limit + 4, ilevel, hevThresh, true)
-            filterLoop(vDst, uvBps, 1, 8, limit + 4, ilevel, hevThresh, true)
+            filter.setEdge(&limits, limit + 4)
+            filter.rows(filter.SIMPLE, y, y + 8, yBps, &limits)
         }
         if inner {
-            filterLoop(yDst + 4 * yBps, yBps, 1, 16, limit, ilevel, hevThresh, false)
-            filterLoop(yDst + 8 * yBps, yBps, 1, 16, limit, ilevel, hevThresh, false)
-            filterLoop(yDst + 12 * yBps, yBps, 1, 16, limit, ilevel, hevThresh, false)
-            filterLoop(uDst + 4 * uvBps, uvBps, 1, 8, limit, ilevel, hevThresh, false)
-            filterLoop(vDst + 4 * uvBps, uvBps, 1, 8, limit, ilevel, hevThresh, false)
+            filter.setEdge(&limits, limit)
+            filter.rows(filter.SIMPLE, y + 4 * yBps, y + 4 * yBps + 8, yBps, &limits)
+            filter.rows(filter.SIMPLE, y + 8 * yBps, y + 8 * yBps + 8, yBps, &limits)
+            filter.rows(filter.SIMPLE, y + 12 * yBps, y + 12 * yBps + 8, yBps, &limits)
         }
+        return
+    }
+    const uvBps = d.*.cacheUVStride
+    const u = d.*.cacheU + mbX * 8
+    const v = d.*.cacheV + mbX * 8
+    filter.setInner(&limits, get8(fInfo + 1), get8(fInfo + 3))
+    filter.setEdge(&limits, limit + 4)
+    if mbX > 0 {
+        filter.columns(filter.OUTER, y, y + 8 * yBps, yBps, &limits)
+        filter.columns(filter.OUTER, u, v, uvBps, &limits)
+    }
+    if inner {
+        filter.setEdge(&limits, limit)
+        filter.columns(filter.INNER, y + 4, y + 4 + 8 * yBps, yBps, &limits)
+        filter.columns(filter.INNER, y + 8, y + 8 + 8 * yBps, yBps, &limits)
+        filter.columns(filter.INNER, y + 12, y + 12 + 8 * yBps, yBps, &limits)
+        filter.columns(filter.INNER, u + 4, v + 4, uvBps, &limits)
+    }
+    if mbY > 0 {
+        filter.setEdge(&limits, limit + 4)
+        filter.rows(filter.OUTER, y, y + 8, yBps, &limits)
+        filter.rows(filter.OUTER, u, v, uvBps, &limits)
+    }
+    if inner {
+        filter.setEdge(&limits, limit)
+        filter.rows(filter.INNER, y + 4 * yBps, y + 4 * yBps + 8, yBps, &limits)
+        filter.rows(filter.INNER, y + 8 * yBps, y + 8 * yBps + 8, yBps, &limits)
+        filter.rows(filter.INNER, y + 12 * yBps, y + 12 * yBps + 8, yBps, &limits)
+        filter.rows(filter.INNER, u + 4 * uvBps, v + 4 * uvBps, uvBps, &limits)
     }
 }
 
@@ -1969,6 +1562,42 @@ pub fn decode(d: *Decoder, i: *Io) -> bool {
 
 // ---------------------------------------------------------------------------
 // Tables
+
+// The 4x4 mode tree (kYModesIntra4).
+const MODE_TREE: [18]i8 = [18]i8{ 0, 1, -1, 2, -2, 3, 4, 6, -3, 5, -4, -5, -6, 7, -7, 8, -8, -9 }
+
+// The probabilities of the extra bits of the four largest kinds of
+// coefficient, a zero after each kind's (kCat3456).
+const EXTRA_BITS: [26]u8 = [26]u8{ 173, 148, 140, 0, 176, 155, 140, 135, 0, 180, 157, 141, 134, 130, 0, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129 }
+
+// Where the probabilities of coefficient N's band stand among a type's
+// (kBands; 16 is the end).
+const PROBAS_SIZE: usize = NUM_BANDS * NUM_CTX * NUM_PROBAS
+const BAND_OFFSETS: [17]u16 = [17]u16{ 0, 33, 66, 99, 198, 132, 165, 198, 198, 198, 198, 198, 198, 198, 198, 231, 0 }
+
+// Where coefficient N stands in a block, in bytes (kZigzag).
+const ZIGZAG_OFFSETS: [16]u8 = [16]u8{ 0, 2, 8, 16, 10, 4, 6, 12, 18, 24, 26, 20, 14, 22, 28, 30 }
+
+// By a range less one, how far it is shifted to be 127 or more, and what
+// it is then, times 256 (kVP8Log2Range and kVP8NewRange).
+const RENEWED: [256]u16 = [256]u16{
+    32519, 32518, 48902, 32517, 40709, 48901, 57093, 32516, 36612, 40708, 44804, 48900, 52996, 57092, 61188, 32515,
+    34563, 36611, 38659, 40707, 42755, 44803, 46851, 48899, 50947, 52995, 55043, 57091, 59139, 61187, 63235, 32514,
+    33538, 34562, 35586, 36610, 37634, 38658, 39682, 40706, 41730, 42754, 43778, 44802, 45826, 46850, 47874, 48898,
+    49922, 50946, 51970, 52994, 54018, 55042, 56066, 57090, 58114, 59138, 60162, 61186, 62210, 63234, 64258, 32513,
+    33025, 33537, 34049, 34561, 35073, 35585, 36097, 36609, 37121, 37633, 38145, 38657, 39169, 39681, 40193, 40705,
+    41217, 41729, 42241, 42753, 43265, 43777, 44289, 44801, 45313, 45825, 46337, 46849, 47361, 47873, 48385, 48897,
+    49409, 49921, 50433, 50945, 51457, 51969, 52481, 52993, 53505, 54017, 54529, 55041, 55553, 56065, 56577, 57089,
+    57601, 58113, 58625, 59137, 59649, 60161, 60673, 61185, 61697, 62209, 62721, 63233, 63745, 64257, 64769, 32512,
+    32768, 33024, 33280, 33536, 33792, 34048, 34304, 34560, 34816, 35072, 35328, 35584, 35840, 36096, 36352, 36608,
+    36864, 37120, 37376, 37632, 37888, 38144, 38400, 38656, 38912, 39168, 39424, 39680, 39936, 40192, 40448, 40704,
+    40960, 41216, 41472, 41728, 41984, 42240, 42496, 42752, 43008, 43264, 43520, 43776, 44032, 44288, 44544, 44800,
+    45056, 45312, 45568, 45824, 46080, 46336, 46592, 46848, 47104, 47360, 47616, 47872, 48128, 48384, 48640, 48896,
+    49152, 49408, 49664, 49920, 50176, 50432, 50688, 50944, 51200, 51456, 51712, 51968, 52224, 52480, 52736, 52992,
+    53248, 53504, 53760, 54016, 54272, 54528, 54784, 55040, 55296, 55552, 55808, 56064, 56320, 56576, 56832, 57088,
+    57344, 57600, 57856, 58112, 58368, 58624, 58880, 59136, 59392, 59648, 59904, 60160, 60416, 60672, 60928, 61184,
+    61440, 61696, 61952, 62208, 62464, 62720, 62976, 63232, 63488, 63744, 64000, 64256, 64512, 64768, 65024, 65280
+}
 
 // The default coefficient probabilities (tree_dec.c CoeffsProba0), [type][band][context][11].
 const COEFFS_PROBA0: []const u8 = "\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\xfd\x88\xfe\xff\xe4\xdb\x80\x80\x80\x80\x80\xbd\x81\xf2\xff\xe3\xd5\xff\xdb\x80\x80\x80\x6a\x7e\xe3\xfc\xd6\xd1\xff\xff\x80\x80\x80\x01\x62\xf8\xff\xec\xe2\xff\xff\x80\x80\x80\xb5\x85\xee\xfe\xdd\xea\xff\x9a\x80\x80\x80\x4e\x86\xca\xf7\xc6\xb4\xff\xdb\x80\x80\x80\x01\xb9\xf9\xff\xf3\xff\x80\x80\x80\x80\x80\xb8\x96\xf7\xff\xec\xe0\x80\x80\x80\x80\x80\x4d\x6e\xd8\xff\xec\xe6\x80\x80\x80\x80\x80\x01\x65\xfb\xff\xf1\xff\x80\x80\x80\x80\x80\xaa\x8b\xf1\xfc\xec\xd1\xff\xff\x80\x80\x80\x25\x74\xc4\xf3\xe4\xff\xff\xff\x80\x80\x80\x01\xcc\xfe\xff\xf5\xff\x80\x80\x80\x80\x80\xcf\xa0\xfa\xff\xee\x80\x80\x80\x80\x80\x80\x66\x67\xe7\xff\xd3\xab\x80\x80\x80\x80\x80\x01\x98\xfc\xff\xf0\xff\x80\x80\x80\x80\x80\xb1\x87\xf3\xff\xea\xe1\x80\x80\x80\x80\x80\x50\x81\xd3\xff\xc2\xe0\x80\x80\x80\x80\x80\x01\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80\xf6\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80\xff\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\xc6\x23\xed\xdf\xc1\xbb\xa2\xa0\x91\x9b\x3e\x83\x2d\xc6\xdd\xac\xb0\xdc\x9d\xfc\xdd\x01\x44\x2f\x92\xd0\x95\xa7\xdd\xa2\xff\xdf\x80\x01\x95\xf1\xff\xdd\xe0\xff\xff\x80\x80\x80\xb8\x8d\xea\xfd\xde\xdc\xff\xc7\x80\x80\x80\x51\x63\xb5\xf2\xb0\xbe\xf9\xca\xff\xff\x80\x01\x81\xe8\xfd\xd6\xc5\xf2\xc4\xff\xff\x80\x63\x79\xd2\xfa\xc9\xc6\xff\xca\x80\x80\x80\x17\x5b\xa3\xf2\xaa\xbb\xf7\xd2\xff\xff\x80\x01\xc8\xf6\xff\xea\xff\x80\x80\x80\x80\x80\x6d\xb2\xf1\xff\xe7\xf5\xff\xff\x80\x80\x80\x2c\x82\xc9\xfd\xcd\xc0\xff\xff\x80\x80\x80\x01\x84\xef\xfb\xdb\xd1\xff\xa5\x80\x80\x80\x5e\x88\xe1\xfb\xda\xbe\xff\xff\x80\x80\x80\x16\x64\xae\xf5\xba\xa1\xff\xc7\x80\x80\x80\x01\xb6\xf9\xff\xe8\xeb\x80\x80\x80\x80\x80\x7c\x8f\xf1\xff\xe3\xea\x80\x80\x80\x80\x80\x23\x4d\xb5\xfb\xc1\xd3\xff\xcd\x80\x80\x80\x01\x9d\xf7\xff\xec\xe7\xff\xff\x80\x80\x80\x79\x8d\xeb\xff\xe1\xe3\xff\xff\x80\x80\x80\x2d\x63\xbc\xfb\xc3\xd9\xff\xe0\x80\x80\x80\x01\x01\xfb\xff\xd5\xff\x80\x80\x80\x80\x80\xcb\x01\xf8\xff\xff\x80\x80\x80\x80\x80\x80\x89\x01\xb1\xff\xe0\xff\x80\x80\x80\x80\x80\xfd\x09\xf8\xfb\xcf\xd0\xff\xc0\x80\x80\x80\xaf\x0d\xe0\xf3\xc1\xb9\xf9\xc6\xff\xff\x80\x49\x11\xab\xdd\xa1\xb3\xec\xa7\xff\xea\x80\x01\x5f\xf7\xfd\xd4\xb7\xff\xff\x80\x80\x80\xef\x5a\xf4\xfa\xd3\xd1\xff\xff\x80\x80\x80\x9b\x4d\xc3\xf8\xbc\xc3\xff\xff\x80\x80\x80\x01\x18\xef\xfb\xda\xdb\xff\xcd\x80\x80\x80\xc9\x33\xdb\xff\xc4\xba\x80\x80\x80\x80\x80\x45\x2e\xbe\xef\xc9\xda\xff\xe4\x80\x80\x80\x01\xbf\xfb\xff\xff\x80\x80\x80\x80\x80\x80\xdf\xa5\xf9\xff\xd5\xff\x80\x80\x80\x80\x80\x8d\x7c\xf8\xff\xff\x80\x80\x80\x80\x80\x80\x01\x10\xf8\xff\xff\x80\x80\x80\x80\x80\x80\xbe\x24\xe6\xff\xec\xff\x80\x80\x80\x80\x80\x95\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80\x01\xe2\xff\x80\x80\x80\x80\x80\x80\x80\x80\xf7\xc0\xff\x80\x80\x80\x80\x80\x80\x80\x80\xf0\x80\xff\x80\x80\x80\x80\x80\x80\x80\x80\x01\x86\xfc\xff\xff\x80\x80\x80\x80\x80\x80\xd5\x3e\xfa\xff\xff\x80\x80\x80\x80\x80\x80\x37\x5d\xff\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\xca\x18\xd5\xeb\xba\xbf\xdc\xa0\xf0\xaf\xff\x7e\x26\xb6\xe8\xa9\xb8\xe4\xae\xff\xbb\x80\x3d\x2e\x8a\xdb\x97\xb2\xf0\xaa\xff\xd8\x80\x01\x70\xe6\xfa\xc7\xbf\xf7\x9f\xff\xff\x80\xa6\x6d\xe4\xfc\xd3\xd7\xff\xae\x80\x80\x80\x27\x4d\xa2\xe8\xac\xb4\xf5\xb2\xff\xff\x80\x01\x34\xdc\xf6\xc6\xc7\xf9\xdc\xff\xff\x80\x7c\x4a\xbf\xf3\xb7\xc1\xfa\xdd\xff\xff\x80\x18\x47\x82\xdb\x9a\xaa\xf3\xb6\xff\xff\x80\x01\xb6\xe1\xf9\xdb\xf0\xff\xe0\x80\x80\x80\x95\x96\xe2\xfc\xd8\xcd\xff\xab\x80\x80\x80\x1c\x6c\xaa\xf2\xb7\xc2\xfe\xdf\xff\xff\x80\x01\x51\xe6\xfc\xcc\xcb\xff\xc0\x80\x80\x80\x7b\x66\xd1\xf7\xbc\xc4\xff\xe9\x80\x80\x80\x14\x5f\x99\xf3\xa4\xad\xff\xcb\x80\x80\x80\x01\xde\xf8\xff\xd8\xd5\x80\x80\x80\x80\x80\xa8\xaf\xf6\xfc\xeb\xcd\xff\xff\x80\x80\x80\x2f\x74\xd7\xff\xd3\xd4\xff\xff\x80\x80\x80\x01\x79\xec\xfd\xd4\xd6\xff\xff\x80\x80\x80\x8d\x54\xd5\xfc\xc9\xca\xff\xdb\x80\x80\x80\x2a\x50\xa0\xf0\xa2\xb9\xff\xcd\x80\x80\x80\x01\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80\xf4\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80\xee\x01\xff\x80\x80\x80\x80\x80\x80\x80\x80"
