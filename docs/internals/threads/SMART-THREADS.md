@@ -650,7 +650,10 @@ check `ir/thread_check.mlx` runs only for programs that use a
 class-qualified type or a block literal, its thread parts only in the
 safe-thread regime; W6002, W7005 and W7006 are errors in that regime,
 decided there for the sites in functions that survive
-unreachable-function removal (sema cannot know reachability); the tag
+unreachable-function removal (sema cannot know reachability) *(as
+built, step 15: W7006 was an error for every program from 2026-12-23,
+MLX-E7004 rule `raw-system-call`, so the regime has no W7006 site to
+decide)*; the tag
 check of tagged unions is emitted only there; the frame probe only in
 programs in which a function that survives unreachable-function removal
 contains an `@arenaSwitch`.
@@ -699,7 +702,10 @@ Everything else stands as SMART-INTERFACE.md states it.
 Every step builds and passes alone. "Passes" always includes the
 **base set**: the existing runtime tests; `tools/check_bootstrap.sh`
 (the previous canonical compiler builds the closure, `mlx0` parses it);
-`tools/ensure_compiler.sh` with one new probe per compiler step; the
+`tools/ensure_compiler.sh` with one new probe per compiler step; from
+step 15 on `tests/run_raw_boundary.sh`, whose last part is
+`tools/check_raw_boundary.sh --tests` (no program of the tree has a
+place of the raw boundary outside `unsafe`); the
 `tools/check_brix*.sh` that pass on HEAD (34 scripts besides
 `check_brix_all.sh` at f5a157fd3, 35 with step 1's
 `check_brix_passes.sh`; step 1 records which pass in
@@ -851,7 +857,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 13 | K2d | placed addresses handed out again | K2 | medium | yes |
 | **B** | | **Safe arena and ownership** | | | |
 | 14 (parts 1 and 2 built and reviewed, 2026-12-22; part 3 done after G1, 2026-12-22: 110 places to 0, 132 with the numbered tests to 1, tests/387's copy left; its review: 107 more in nebula's own tests, to 0) | L0 | the warning channel; ownership conformance; the counts | M0 (may land first) | medium, then a migration sized by its own counts (G1: 110 places in 30 files, 5 explicit `deinit` calls that became moves) | yes, with K7's sentences (in step 14) |
-| 15 (built up to G1, 2026-12-22: the rules count, `--raw-boundary=enforce` refuses; the wrapping waits for G1) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
+| 15 (built; wrapped after G1 and the default flipped, 2026-12-23: every compile holds the rules, the tree has no place; nothing of it run on brixOS) | L1 | the raw boundary: `unsafe fn`, casts, unions, tables T2/T3, raw system calls | C0, L0 (the channel) | medium, then wrapping (G1) | yes, with K2 and K3 (3.6 #1, #4) |
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
@@ -5080,7 +5086,8 @@ it does not refuse; each wrapping edit is (Is): the same loaded bytes
 (probe: statement and expression wrapping are byte-identical). Medium,
 plus the wrapping.
 
-*As built (the head start, before G1)*: because the wrapping follows
+*As built (the head start, before G1; the default is flipped since, see
+"Wrapped after G1" below)*: because the wrapping follows
 G1, the new rules **count before they refuse**. `mlx4
 --raw-boundary=count` is the default: every place is kept
 (`sema/unsafe_boundary.mlx`) and the program compiles as before;
@@ -5124,6 +5131,112 @@ trees before and after, one compiler: the 717 items that load no module
 of the compiler are the same; the 27 that do (mlx4 twice, mlx-cc,
 mlx-cheaders, observatory twice, the 21 `selfhost` tests) differ, as the
 compiler does.
+
+*Wrapped after G1, and the default flipped* (2026-12-23; branches
+`wt-raw-wrap`, 23 commits on 78855a16d, then `wt-integ` merged in, and
+`wt-raw-enforce`). The owner's go at G1 was for "766 direct system calls
+and 109 unsafe places wrapped cleanly, so that the compiler can forbid
+new ones".
+
+- **The wrapping.** Each place is `unsafe { ... }` around the smallest
+  expression or statement that needs it, never a function's body, and
+  adds no line. About 1,910 places in 384 files: about 810 in `std/` and
+  `compiler/` (some 120 files), 345 in `projects/brix` and `tools`, 690
+  in the other projects, `tests/` and the examples, and 66 in WebKit's
+  generators (below). That is more than
+  G1's count because the list of programs is not the tree (57 places in
+  12 files of `projects/brix/tools` and `tools`, about 100 in std's
+  files and 224 calls of `turns.used` in Nebula's tests are in no listed
+  program) and because the review below made more functions unsafe.
+- **The review of a wrapper is its signature** (3.6 #1). A function that
+  takes an address as an integer, or a pointer it cannot vouch for, and
+  hands it to the kernel is an `unsafe fn`, and its callers say `unsafe`;
+  one with slices, typed pointers and handles stays a `fn` with the call
+  wrapped inside. Table T2 grew from 16 rows to **77 rows in 14
+  modules** (the closure cannot say `unsafe fn`): the system layer's
+  wrappers of `std/bootstrap/os` (linux `ioctl`, `fcntl`, process,
+  event, socket and thread calls; `pages.mlx`; `host.mlx`;
+  `upcalls.mlx`), std.crash's and std.live's layers over them
+  (`crash_os`, `live_os`, `live_read`) and `turns.leftUntil`. Outside
+  the closure these became `unsafe fn`s in source: std's `thread_os`
+  `unmap`, `makeHole`, `start`, `startExport`, `region_os.unmap`,
+  `gpucard` `memoryOf`, `map`, `unmap`, the Wayland backend's
+  `unmapSharedMemory`; the kernel's `Cpu.usePageTables`, `enterUser`,
+  `resume`; the Vulkan card's `memoryOf`, `map`, `unmap`, `unmapMemory`
+  up to the driver's entry; the shell's `host.setSignalHandler`; ALSA's
+  `ioctl`, the capture stream's `dropMemory`, the compositor device's
+  `unmap`; and the helpers of the memory and thread check tools.
+- **W7004 at none**: Linux's clone stands in modules only a Linux build
+  loads (`compiler/libc/sys_calls.mlx` for `pthread_create`,
+  `projects/desktop/splash/crew.mlx`, `tests/threads/support/clone.mlx`,
+  each with a `.brixos.mlx` twin that starts none).
+- **Same bytes.** (Is), per commit and per part with the tool's
+  comparison: every program that does not hold the compiler loads the
+  bytes it loaded before. Two differences, both meant: the 19 programs
+  that hold the compiler are 5,799 bytes larger (the table), and
+  ignition for brixOS no longer compiles the clone it never ran
+  (`bands.mlx`'s `start` is 304 bytes where it was 400). No wrong line
+  (an unchecked length or address, a stale pointer) was found among the
+  places read; that reading was a sample of the length-bearing calls,
+  not an audit of each.
+- **The flip.** `driver/options.mlx`'s `enforceRawBoundary` is true:
+  every compile says MLX-E7004 at each place, with a `help:` line that
+  says what to write (`unsafe { name(...) }` around the call alone, and
+  the safe form where there is one), and fails. By 3.6 #1 a call of an
+  `extern("syscall")` function outside `unsafe` is one of the rules
+  (`raw-system-call`, MLX-E7004) for every program; **MLX-W7006 is no
+  code any more**. MLX-W7004 stays the warning for `@spawnThread` built
+  for brixOS, on step 14's channel, with its help. `--raw-boundary=count`
+  compiles code written before the rules and refuses nothing, and a
+  compile that prints `--report=raw-boundary` counts too. Both modes
+  make the same file of a source without a place ((Ic), the compiler
+  before the flip against the one after it, files compared whole: 1,016
+  programs, the identity list's 847 and the 169 other Mlx steps of
+  build.mlx, 966 the same and 50 refused by both, which are fixtures of
+  errors), and the check costs about 3% of a compile of the compiler (a
+  generic body is read for each instance). That reading comes after the
+  body's lowering and not where the lowering stopped: read first, it
+  said less of another error in the body than the lowering does
+  (`expression type could not be resolved` for `` `P` has no field
+  `nope` ``) and tests/run_array_lengths.sh lost 17 of its messages. An
+  `@alignCast` from or to a class is refused by the boundary's own rule
+  now, with that rule's words; the class's words are what
+  `--raw-boundary=count` says (tests/run_classes.sh holds both).
+  `tools/ensure_compiler.sh` has the probe `refuses_raw_places`; its two
+  probes that held a raw place say `unsafe`.
+- **The check.** `tools/check_raw_boundary.sh` fails on the first place
+  (`--count` only counts), and `tests/run_raw_boundary.sh` runs it over
+  the identity list, every other Mlx step of build.mlx (group `build`)
+  and the numbered tests after the fixtures: each
+  rule refused by default and with `--raw-boundary=enforce`, with its
+  words and its help at each marked line; each fixture with its marked
+  lines written as the help says compiles and says nothing; each
+  compiles as before with `--raw-boundary=count`. It belongs to the base
+  set (4.0). *Counted after the merge*: the identity list's **847
+  programs, 0 places**; the 61 Mlx files the merge of `wt-integ`
+  brought, each as a root for Linux and for brixOS: 0. *Found by the
+  flip, not by the count*: WebKit's 37 generators
+  (`projects/webkit/generators`) are steps of build.mlx and in no list
+  of the identity check, and held **66 direct system calls in 16
+  files**; they no longer built. Each call is wrapped (no function there
+  takes an address as an integer; the 37 programs are the same files as
+  before), and the check reads build.mlx's 332 Mlx steps since: 0
+  places. The fixtures of `tests/threads` that keep their
+  places, because the place is their point: 16 `e7004_*` (three more
+  are refused in every mode), and
+  `w7004_spawn_brixos`, `w6002_bitcast_once`.
+- **Left open, the owner's to decide**: whether `std.fs.unmapFile`
+  (a safe wrapper over the now-unsafe `host.unmapFile`) joins T2;
+  whether mlxlibc's own `sys.syscall0` to `6`, `sys.mmap`, `munmap`,
+  `futexWait`, `futexWake` (about 500 callers inside `compiler/libc`)
+  and `std/src/sql/os.mlx`'s integer-path functions become unsafe;
+  whether a `[*]T` with a caller's count is "a pointer it cannot vouch
+  for" (about 8 functions more in `projects/brix`); the card
+  interface's `submit`, which makes a slice of an integer;
+  `tools/raw_wrappers.baseline`, which lists such functions for std.
+  The modules of `compiler/libc/glib/api` and `soup/api` that hold
+  `@ptrFromInt` outside unsafe are read by the header generator only and
+  do not compile as roots: the cast rule, not this step's.
 
 **16. L3: the classes** (LANG 3). `@immutable`, `@shared`, `@owned`,
 `@local`, `@sealed` in `parser/type.mlx`, `sema/types/kind.mlx`,
