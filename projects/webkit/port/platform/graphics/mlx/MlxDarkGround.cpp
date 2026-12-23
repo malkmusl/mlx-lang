@@ -60,6 +60,27 @@ void mlxDarkNoteEnd(SkCanvas& canvas)
     canvas.drawAnnotation(SkRect::MakeEmpty(), noteEnds, nullptr);
 }
 
+size_t mlxDarkBeneathVeil(const MlxDarkPlace* places, size_t count)
+{
+    auto darkened = [&](size_t i) { return places[i].author != places[i].shown; };
+    size_t turned = 0;
+    for (size_t i = 0; i < count; ++i)
+        turned += darkened(i);
+    size_t best = 0, most = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (turned * 3 >= count && !darkened(i))
+            continue;
+        size_t like = 0;
+        for (size_t j = 0; j < count; ++j)
+            like += places[j].author == places[i].author && places[j].shown == places[i].shown && places[j].picture == places[i].picture;
+        if (like > most) {
+            most = like;
+            best = i;
+        }
+    }
+    return best;
+}
+
 // --- What a layer remembers ------------------------------------------------
 
 static bool holds(const SkRect& rect, float x, float y)
@@ -72,6 +93,20 @@ const MlxDarkGround::Area* MlxDarkGround::at(float x, float y) const
     for (size_t i = m_areas.size(); i--;) {
         if (holds(m_areas[i].rect, x, y))
             return &m_areas[i];
+    }
+    return nullptr;
+}
+
+const MlxDarkGround::Area* MlxDarkGround::veil(float x, float y, const SkColor4f& color) const
+{
+    auto near = [](SkColor one, SkColor other) {
+        auto apart = [](U8CPU a, U8CPU b) { return a > b ? a - b : b - a; };
+        return std::max({ apart(SkColorGetR(one), SkColorGetR(other)), apart(SkColorGetG(one), SkColorGetG(other)), apart(SkColorGetB(one), SkColorGetB(other)) }) <= 1;
+    };
+    for (size_t i = m_areas.size(); i--;) {
+        auto& area = m_areas[i];
+        if (area.veil && holds(area.rect, x, y) && !area.picture && near(area.author, mlxDarkWord(mlxDarkOver(color, SkColor4f::FromColor(area.beneathAuthor)))))
+            return &area;
     }
     return nullptr;
 }
@@ -254,6 +289,8 @@ struct Draw {
     bool goesOn { false };
     // Its middle is outside of the recording: what lay there before.
     bool elsewhere { false };
+    // A light veil: what it lies on, all over it (m_veils).
+    int veil { none };
     // The author's own choice of colour to show, or a part he wants kept.
     bool kept { false };
     // Only the shape of what is painted into it: no ground.
@@ -288,6 +325,12 @@ struct Draw {
     unsigned lines { 0 };
     unsigned others { 0 };
     unsigned lighter { 0 };
+};
+
+struct Veil {
+    static constexpr int steps = 5;
+    static SkPoint point(const SkRect& area, int i) { return { area.fLeft + area.width() * (i % steps + 0.5f) / steps, area.fTop + area.height() * (i / steps + 0.5f) / steps }; }
+    int grounds[steps * steps];
 };
 
 struct Shape {
@@ -491,6 +534,8 @@ private:
     // --- The second: the colours.
     SkRect inLayer(const SkRect& rect) const { return SkRect::MakeLTRB((rect.fLeft + m_where.rect.fLeft) * m_css, (rect.fTop + m_where.rect.fTop) * m_css, (rect.fRight + m_where.rect.fLeft) * m_css, (rect.fBottom + m_where.rect.fTop) * m_css); }
     MlxDarkPlace placeOf(Draw&);
+    MlxDarkPlace placeOfVeil(Draw&);
+    MlxDarkPlace placeBeneath(SkPoint, bool noted = true);
     AreaFacts factsOf(const Draw&, const SkColor4f& color, const SkColor4f& author);
     bool joinsField(const Draw&, const MlxDarkPlace&);
     MlxDarkPlace placeAt(int draw, float x, float y);
@@ -562,6 +607,7 @@ private:
     std::vector<Group> m_groups;
     std::vector<Draw> m_draws;
     std::vector<Fade> m_fades;
+    std::vector<Veil> m_veils;
     std::vector<Frame> m_frames;
     std::vector<NoteRange> m_notes;
     std::vector<int> m_openNotes;
@@ -808,6 +854,16 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
         };
         while (draw.ground != none && (m_draws[draw.ground].mask || covered(m_draws[draw.ground]) || ends(m_draws[draw.ground])))
             draw.ground = m_draws[draw.ground].ground;
+    }
+    // (A pale gradient's colours are told later: it is none.)
+    if (float alpha = draw.color.fA * groupAlpha(draw.group); kind == Kind::Area && draw.hole.isEmpty() && alpha >= 0.15f && alpha < 0.95f && (draw.width >= 240 || draw.cutLeft || draw.cutRight) && (draw.height >= 120 || draw.cutTop || draw.cutBottom)
+        && std::min({ draw.color.fR, draw.color.fG, draw.color.fB }) > 0.75f) {
+        draw.veil = static_cast<int>(m_veils.size());
+        auto& veil = m_veils.emplace_back();
+        for (int i = 0; i < Veil::steps * Veil::steps; ++i) {
+            auto point = Veil::point(draw.area, i);
+            veil.grounds[i] = groundAt(point.fX, point.fY);
+        }
     }
     m_draws.push_back(draw);
     return &m_draws.back();
@@ -1658,6 +1714,8 @@ MlxDarkPlace Pass::placeAt(int index, float x, float y)
 // What DRAW lies on.
 MlxDarkPlace Pass::placeOf(Draw& draw)
 {
+    if (draw.veil != none && draw.fade == none)
+        return placeOfVeil(draw);
     auto [x, y] = draw.middle;
     if (draw.ground != none)
         return placeAt(draw.ground, x, y);
@@ -1672,7 +1730,38 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
             return place;
         }
     }
-    SkPoint point { (x + m_where.rect.fLeft) * m_css, (y + m_where.rect.fTop) * m_css };
+    return placeBeneath(draw.middle);
+}
+
+// What a light veil lies on: as it was told before for a piece of it, or by
+// what is all over it.
+MlxDarkPlace Pass::placeOfVeil(Draw& draw)
+{
+    if (m_where.ground && !m_whole) {
+        auto color = draw.color;
+        color.fA *= groupAlpha(draw.group);
+        if (auto* area = m_where.ground->veil((draw.middle.fX + m_where.rect.fLeft) * m_css, (draw.middle.fY + m_where.rect.fTop) * m_css, color))
+            return { SkColor4f::FromColor(area->beneathAuthor), SkColor4f::FromColor(area->beneathShown), false };
+    }
+    constexpr int count = Veil::steps * Veil::steps;
+    std::array<MlxDarkPlace, count> places;
+    for (int i = 0; i < count; ++i) {
+        auto point = Veil::point(draw.area, i);
+        if (int ground = m_veils[draw.veil].grounds[i]; ground != none)
+            places[i] = placeAt(ground, point.fX, point.fY);
+        else
+            places[i] = placeBeneath(point, false);
+    }
+    int best = static_cast<int>(mlxDarkBeneathVeil(places.data(), count));
+    return m_veils[draw.veil].grounds[best] == none ? placeBeneath(Veil::point(draw.area, best)) : places[best];
+}
+
+// What lies at a point in the layers beneath, or the page's paper. (NOTED:
+// when that changes, this is to be painted again.)
+MlxDarkPlace Pass::placeBeneath(SkPoint local, bool noted)
+{
+    MlxDarkPlace place;
+    SkPoint point { (local.fX + m_where.rect.fLeft) * m_css, (local.fY + m_where.rect.fTop) * m_css };
     if (m_where.beneath && m_where.beneath(point, place)) {
         place.author = lens(place.author);
         place.shown = lens(place.shown);
@@ -1681,7 +1770,7 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
         bool known = false;
         for (auto& other : m_foreign)
             known |= other.author == author && other.shown == shown && std::abs(other.point.fX - point.fX) < 64 && std::abs(other.point.fY - point.fY) < 64;
-        if (!known && m_foreign.size() < 64)
+        if (noted && !known && m_foreign.size() < 64)
             m_foreign.push_back({ point, author, shown });
         return place;
     }
@@ -2078,13 +2167,19 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
         // Paper on the same paper: seen by its shadow alone, which a dark
         // page does not show. What floats is lighter there; what does not is
         // one with it.
-        if (color.fA >= 0.85f && !place.picture && sameColor(draw.author, place.author) && !sameColor(place.author, place.shown)) {
+        auto own = m_palette.tone(opaque(color));
+        const bool white = color.fA >= 0.85f && own.l > 0.98f && own.chroma() < 0.01f;
+        if (white && draw.ground != none && m_draws[draw.ground].veil != none && m_draws[draw.ground].fade == none && draw.width >= 200 && draw.height >= 48 && !sameColor(place.author, place.shown)) {
+            // (A dialog on its veil, whatever shines through that.)
+            result = mlxDarkRaised(opaque(result));
+            result.fA = color.fA;
+        } else if (color.fA >= 0.85f && !place.picture && sameColor(draw.author, place.author) && !sameColor(place.author, place.shown)) {
             if (draw.shadow != none && floats(draw)) {
                 result = mlxDarkRaised(place.shown);
                 result.fA = color.fA;
             } else if (color.fA >= 0.998f)
                 result = place.shown;
-        } else if (auto own = m_palette.tone(opaque(color)); place.picture && draw.shadow != none && color.fA >= 0.85f && own.l > 0.98f && own.chroma() < 0.01f && floats(draw)) {
+        } else if (white && place.picture && draw.shadow != none && floats(draw)) {
             // (A menu over a photo and the page below it.)
             result = mlxDarkRaised(opaque(result));
             result.fA = color.fA;
@@ -2504,7 +2599,7 @@ void Pass::remember()
         if (!draw.resolved)
             continue;
         auto place = placeOf(draw);
-        MlxDarkGround::Area area { inLayer(draw.area), mlxDarkWord(draw.author), mlxDarkWord(draw.shown), mlxDarkWord(place.author), mlxDarkWord(place.shown), draw.picture, draw.kept };
+        MlxDarkGround::Area area { inLayer(draw.area), mlxDarkWord(draw.author), mlxDarkWord(draw.shown), mlxDarkWord(place.author), mlxDarkWord(place.shown), draw.picture, draw.kept, draw.veil != none };
         if (draw.hole.isEmpty()) {
             areas.push_back(area);
             continue;

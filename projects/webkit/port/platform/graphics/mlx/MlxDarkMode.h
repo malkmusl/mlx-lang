@@ -112,6 +112,7 @@ private:
     void collectTree(const GraphicsLayer&, SkMatrix toIt, SkRect within, unsigned depth, std::vector<Beneath>&);
     void collectOne(const GraphicsLayer&, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>&);
     static bool look(const std::vector<Beneath>&, SkPoint, MlxDarkPlace&);
+    static MlxDarkPlace beneathVeil(const std::vector<Beneath>&, const SkRect&, const MlxDarkPlace&);
     static bool lookForSheet(const std::vector<Beneath>&, SkPoint, MlxDarkGround::Area&);
 
     HashMap<PlatformLayerIdentifier, std::unique_ptr<Layer>> m_layers;

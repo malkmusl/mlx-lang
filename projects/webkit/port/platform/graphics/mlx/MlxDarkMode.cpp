@@ -192,6 +192,8 @@ SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColo
     collect(layer, rectOf(rect), beneath);
     MlxDarkPlace place { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
     look(beneath, { rect.center().x(), rect.center().y() }, place);
+    if (author.fA * opacityOf(layer) < 0.95f && size.width() >= 240 && size.height() >= 120)
+        place = beneathVeil(beneath, rectOf(rect), place);
     float whole = layer.size().width();
     for (auto* node = layer.parent(); node; node = node->parent())
         whole = std::max(whole, node->size().width());
@@ -315,6 +317,17 @@ bool MlxDarkPage::look(const std::vector<Beneath>& layers, SkPoint point, MlxDar
         return false;
     place = { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
     return veiled();
+}
+
+// What a light veil over RECT lies on; PLACE where nothing is known.
+MlxDarkPlace MlxDarkPage::beneathVeil(const std::vector<Beneath>& layers, const SkRect& rect, const MlxDarkPlace& place)
+{
+    constexpr int steps = 5;
+    std::array<MlxDarkPlace, steps * steps> places;
+    size_t count = 0;
+    for (int i = 0; i < steps * steps; ++i)
+        count += look(layers, { rect.fLeft + rect.width() * (i % steps + 0.5f) / steps, rect.fTop + rect.height() * (i / steps + 0.5f) / steps }, places[count]);
+    return count ? places[mlxDarkBeneathVeil(places.data(), count)] : place;
 }
 
 // The area seen at POINT, its rectangle as the layer above has it; none

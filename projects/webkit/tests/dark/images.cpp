@@ -721,6 +721,17 @@ static void icons()
     // (Also where the header lies above the page.)
     judged("shape-red-raised", tab, { Kind::Leave }, placeOn(SK_ColorWHITE, 0xff282a32));
 
+    // A chart without a paper is mostly such a colour as well, but has axes.
+    auto bars = made(260, 150, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        const int heights[] = { 50, 90, 70, 110 };
+        for (int i = 0; i < 4; ++i)
+            canvas.drawRect(SkRect::MakeXYWH(40 + i * 52, 130 - heights[i], 32, heights[i]), ink(0xff1c5fc0));
+        canvas.drawRect(SkRect::MakeXYWH(28, 8, 2, 124), ink(0xff111111));
+        canvas.drawRect(SkRect::MakeXYWH(28, 130, 220, 2), ink(0xff111111));
+    });
+    shown = judged("bars-bare", bars, { Kind::Lift });
+    expect(contrast(shown.at(29, 60), darkGround) > 4.5f, "a bare chart's axes are seen", contrast(shown.at(29, 60), darkGround), 4.5);
+
     // Pale circles behind a headline: as pale on the dark page.
     auto circles = made(240, 240, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
         canvas.drawCircle(100, 120, 80, ink(0xffbec2da, 2));
@@ -731,6 +742,18 @@ static void icons()
     for (int x = 0; x < 240; ++x)
         most = std::max(most, contrast(shown.at(x, 120), darkGround));
     expect(most > 1.15f && most < 2.2f, "pale circles are seen, and pale", most, 2.2);
+
+    // One of them alone, so thin in the small rendering of an SVG image that
+    // it is less than a pixel wide: a line still, no veil.
+    auto thin = made(256, 256, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        auto line = ink(0xffbec2da, 1);
+        canvas.scale(256 / 1044.f, 256 / 1044.f);
+        canvas.drawCircle(640.5f, 828.167f, 191.5f, line);
+        canvas.drawCircle(758, 676, 6, ink(0xffbec2da));
+    });
+    shown = judged("circle-thin", thin, { Kind::Darken });
+    auto moon = shown.at(static_cast<int>(758 * 256 / 1044.f), static_cast<int>(676 * 256 / 1044.f));
+    expect(contrast(moon, darkGround) > 1.15f, "a thin pale circle is seen", contrast(moon, darkGround), 1.15);
 }
 
 static void drawings()

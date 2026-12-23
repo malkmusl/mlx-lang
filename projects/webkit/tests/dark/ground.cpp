@@ -424,6 +424,43 @@ static void content()
     expect(tone(page.at(100, 455)).distance(tone(page.at(5, 5))) >= 0.04f, "a small dark button is seen on the dark page", tone(page.at(100, 455)).distance(tone(page.at(5, 5))), 0.04);
 }
 
+// A dialog's white veil fades into the page's ground: into the dark one,
+// also with a banner that stays dark in the middle of it, and in pieces.
+static void veils()
+{
+    auto painter = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1280, 800), white);
+        fill(canvas, piece, box(60, 80, 1160, 440), 0xFF4A2C1F);
+        fill(canvas, piece, box(0, 0, 1280, 800), 0xA6FFFFFF);
+        fill(canvas, piece, box(440, 300, 340, 160), white);
+    };
+    Page page(1280, 800);
+    page.paint(painter);
+    auto whole = page.at(20, 20), banner = page.at(100, 100);
+    expect(tone(whole).l < 0.35f && tone(banner).l < 0.4f, "a veil over a page with a dark banner is dark", tone(whole).l, tone(banner).l);
+    auto dialog = page.at(600, 380);
+    expect(tone(dialog).l > tone(page.at(400, 380)).l && tone(dialog).l > tone(whole).l && tone(dialog).l < 0.35f, "the dialog lies above it and above the banner", tone(dialog).l, tone(page.at(400, 380)).l);
+    page.paint(painter, box(200, 100, 200, 100));
+    expect(page.at(220, 120) == banner, "and in a piece over the banner", tone(page.at(220, 120)).l, tone(banner).l);
+
+    // Over the banner alone it belongs to that.
+    auto bannered = [](bool open) {
+        return [open](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 1280, 800), white);
+            fill(canvas, piece, box(60, 80, 1160, 640), 0xFF4A2C1F);
+            if (open)
+                fill(canvas, piece, box(100, 100, 400, 300), 0xA6FFFFFF);
+        };
+    };
+    Page panel(1280, 800);
+    panel.paint(bannered(true));
+    expect(tone(panel.at(300, 200)).l > 0.75f, "a light panel on a dark banner stays", tone(panel.at(300, 200)).l, 0.75);
+    Page opened(1280, 800);
+    opened.paint(bannered(false));
+    opened.paint(bannered(true), box(100, 100, 400, 300));
+    expect(opened.at(300, 200) == panel.at(300, 200), "and one that opens on it", tone(opened.at(300, 200)).l, tone(panel.at(300, 200)).l);
+}
+
 // A stack of colours, each sheet a little shorter than the one it lies on,
 // two of them layers of their own while they move.
 static void stacks()
@@ -1302,6 +1339,7 @@ int main(int count, char** arguments)
     photos();
     choices();
     stacks();
+    veils();
     content();
     fields();
     boxes();

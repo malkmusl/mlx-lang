@@ -299,7 +299,8 @@ static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixe
         if (look.fading > 0.5f && look.colored < 0.3f && look.strokes < 1) {
             if (look.dark > 0.9f)
                 return MlxDarkNature::Shade;
-            if (look.light > 0.9f || look.paperShare > 0.9f)
+            // (And so is a veil; pale lines count as no strokes.)
+            if ((look.light > 0.9f || look.paperShare > 0.9f) && (look.runs > 0.04f || look.clear < 0.8f))
                 return MlxDarkNature::Veil;
         }
         return shades > 0.15f && look.colors > 3 ? MlxDarkNature::Cutout : MlxDarkNature::Art;
@@ -912,11 +913,11 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
             // Pale on the pale page: as faint on the dark one.
             recipe.way = Way::Darken;
             recipe.color = setting.meanAsGround;
-        } else if (look.spread < 0.05f && look.lightness > 0.78f && look.dark < 0.005f && spanOf(recipe.mean) <= 64 && contrast(recipe.mean, setting.authorGround) < 1.8f) {
+        } else if (look.spread < 0.05f && look.lightness > 0.78f && look.dark < 0.005f && spanOf(recipe.mean) <= 64 && contrast(recipe.mean, setting.authorGround) < 1.9f) {
             // Pale lines, hardly more than seen (circles behind a headline).
             recipe.way = Way::Darken;
             recipe.color = setting.meanAsLine;
-        } else if (look.colored > 0.9f && look.flat > 0.9f && look.deep > 0.8f && look.colors <= 2 && contrast(recipe.mean, setting.ground) >= 2.2f) {
+        } else if (look.colored > 0.9f && look.flat > 0.9f && look.deep > 0.8f && look.colors <= 2 && look.spread < 0.03f && contrast(recipe.mean, setting.ground) >= 2.2f) {
             // One broad strong colour (a header's red shape) is no line art:
             // like the areas of that colour beside it, it stays.
         } else if (look.dark > (setting.part ? 0.005f : 0.06f) || (look.dark > 0.005f && isWritten(look)))

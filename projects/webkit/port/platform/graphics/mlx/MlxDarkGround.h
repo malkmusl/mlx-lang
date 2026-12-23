@@ -62,6 +62,12 @@ struct MlxDarkPlace {
     bool picture { false };
 };
 
+// What a light veil lies on (a dialog's, over a page with a dark banner in
+// its middle), of the PLACES at points spread over it: it fades into the
+// page's ground, so where a third of them was darkened, the place that most
+// of those are; the most of all otherwise.
+size_t mlxDarkBeneathVeil(const MlxDarkPlace* places, size_t count);
+
 // The areas a layer's recordings painted, in the layer's own coordinates
 // (CSS pixels), the later on top: what lies where, and what became of it.
 class MlxDarkGround {
@@ -76,9 +82,13 @@ public:
         bool picture;
         // One of a choice of colours, shown true.
         bool choice;
+        // A light one that others shine through.
+        bool veil { false };
     };
 
     const Area* at(float x, float y) const;
+    // The area of a translucent COLOR there, also with others on it.
+    const Area* veil(float x, float y, const SkColor4f& color) const;
     // REGION was painted again: AREAS lie there now.
     void replace(const SkRect& region, std::vector<Area>&&);
     bool isEmpty() const { return m_areas.empty(); }
