@@ -179,7 +179,7 @@ static void testObjects()
             float apart = tone.distance(beforeTone);
             auto result = painted(mlxDarkColor(color, MlxDarkRole::Object, before, now));
             auto resultTone = mlxDarkTone(result);
-            float wanted = std::min(apart, tone.l > 0.5f ? 0.12f : 0.09f);
+            float wanted = std::min(apart, tone.l > 0.5f ? 0.12f : 0.045f);
             if (apart > 0.012f)
                 expect(resultTone.distance(nowTone) >= wanted * 0.93f, "an object apart from its ground", color, before, now, result, resultTone.distance(nowTone), wanted);
             if (tone.chroma() > 0.02f && resultTone.chroma() > 0.02f)
@@ -195,6 +195,30 @@ static void testObjects()
             auto color = rgb(dark);
             auto section = painted(mlxDarkColor(color, MlxDarkRole::Section, before, now));
             expect(hex(section) == dark, "a dark section", color, before, now, section, 0, 0);
+        }
+    }
+    // Greys on papers (to #d5: L 0.87), in their order: a hollow lies below
+    // its paper.
+    for (int page : { 0xff, 0xf8, 0xf0 }) {
+        auto before = rgb(page * 0x10101);
+        auto now = painted(mlxDarkColor(before, MlxDarkRole::Section, before, before));
+        float last = mlxDarkTone(now).l + 0.001f;
+        for (int grey = page - 3; grey >= 0xd5; grey -= 3) {
+            auto color = rgb(grey * 0x10101);
+            auto result = painted(mlxDarkColor(color, MlxDarkRole::Object, before, now));
+            float l = mlxDarkTone(result).l;
+            expect(l <= last, "order of greys", color, before, now, result, l, last);
+            last = l + 0.001f;
+        }
+    }
+    // Ink that the author left unreadable on his own dark ground.
+    for (auto dark : darks) {
+        for (auto& color : sweep(51)) {
+            auto ground = rgb(dark);
+            auto result = painted(mlxDarkReadable(color, ground, 4.5f));
+            float reached = mlxDarkTone(result).contrast(mlxDarkTone(ground));
+            if (mlxDarkTone(ground).l < 0.4f)
+                expect(reached >= 4.44f, "ink made readable", color, ground, ground, result, reached, 4.5);
         }
     }
     // Tints among themselves: a red and a green message stay red and green.

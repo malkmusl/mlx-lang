@@ -4,6 +4,7 @@
 
 #include "MlxDarkImages.h"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <optional>
 #include <string.h>
@@ -186,6 +187,8 @@ struct Group {
     float alpha { 1 };
     // A mask is laid on it: what it fills has the mask's shape.
     bool masked { false };
+    // The mask is a text's (background-clip: text).
+    bool lettered { false };
     bool pictures { false };
     // (Darkening: whether its ground turned, once that is known.)
     std::optional<bool> turned;
@@ -236,6 +239,7 @@ struct Draw {
     SkColor4f shown;
     // What lies on it.
     unsigned texts { 0 };
+    unsigned lines { 0 };
     unsigned others { 0 };
     unsigned lighter { 0 };
 };
@@ -403,6 +407,7 @@ private:
     int groundAt(float x, float y) const;
     void erase(const SkRect&);
     void findChoices();
+    void findField(Draw&);
 
     // --- The second: the colours.
     MlxDarkPlace placeOf(Draw&);
@@ -443,6 +448,7 @@ private:
         return nullptr;
     }
     bool isMasked(int group) const { return group != none && m_groups[group].masked; }
+    bool isLettered(int group) const { return group != none && m_groups[group].lettered; }
     void setColor(int record, const SkColor4f&);
     // A colour as it is seen through the layer's filter, and back.
     SkColor4f lens(const SkColor4f& color) const
@@ -663,12 +669,18 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
 // DRAW is complete: it lies on its ground, and is one itself (GROUND).
 void Pass::finish(Draw& draw, bool ground, const SkPath* path)
 {
-    if (keptGroup(draw.group))
+    if (keptGroup(draw.group)) {
+        auto& group = m_groups[draw.group];
+        if (draw.kind == Kind::Ink && group.parent != none && m_groups[group.parent].masked)
+            m_groups[group.parent].lettered = true;
         return;
+    }
     if (draw.ground != none && (draw.note == none || draw.kind == Kind::Drawing || m_notes[draw.note].kind != MlxDarkNote::VectorImage)) {
         auto& below = m_draws[draw.ground];
         if (draw.kind == Kind::Ink)
             ++below.texts;
+        else if (draw.kind == Kind::Line)
+            ++below.lines;
         else if (draw.kind != Kind::Shadow)
             ++below.others;
         if (draw.kind == Kind::Area && draw.width >= 64 && draw.height >= 32 && draw.color.fA > 0.8f && draw.fade == none) {
@@ -960,15 +972,24 @@ void Pass::picture(const SkPaint* paint, const SkImage* image, const SkRect& des
     }
 }
 
-// Boxes in which a page lets choose a colour: at least three in a row or a
-// column, of one size, with nothing on them, and all of different colours
-// (a chart's legend is a scale of one colour, a calendar's days are alike).
+// Colours that are the content:
+//
+// - Boxes in which a page lets choose a colour or shows its palette: at
+//   least three in a row or a column, of one size, with nothing on them, and
+//   nearly all different; of several hues, or large and each another colour
+//   (the small ones of a chart's legend are a scale of one colour, a
+//   calendar's days are alike).
+// - A colour picker's: a field of one hue, or a gradient to it, that fades
+//   to black (and to white) in one more gradient of just its size; and any
+//   gradient through many hues.
 void Pass::findChoices()
 {
     std::vector<int> boxes;
     for (size_t i = 0; i < m_draws.size(); ++i) {
         auto& draw = m_draws[i];
-        if (draw.kind != Kind::Area || draw.fade != none || draw.texts || draw.others > 1 || draw.translucent || draw.note != none)
+        if (draw.fade != none && draw.note == none && !isMasked(draw.group))
+            findField(draw);
+        if (draw.kind != Kind::Area || draw.fade != none || draw.texts || draw.others || draw.translucent || draw.note != none)
             continue;
         if (draw.width < 10 || draw.height < 10 || draw.width > 120 || draw.height > 120 || draw.width > 3 * draw.height || draw.height > 3 * draw.width)
             continue;
@@ -1020,7 +1041,11 @@ void Pass::findChoices()
                 std::sort(colors.begin(), colors.end());
                 size_t kinds = std::unique(names.begin(), names.end()) - names.begin();
                 size_t different = std::unique(colors.begin(), colors.end()) - colors.begin();
-                if (kinds >= 3 && different * 4 >= count * 3) {
+                bool large = first.width >= 28 && first.height >= 28 && first.width * first.height >= 1000;
+                bool apart = large && different == count;
+                for (size_t i = start + 1; apart && i < end; ++i)
+                    apart = m_palette.tone(m_draws[boxes[i]].color).distance(m_palette.tone(m_draws[boxes[i - 1]].color)) >= 0.04f;
+                if ((kinds >= 3 && different * 4 >= count * 3) || apart) {
                     for (size_t i = start; i < end; ++i)
                         m_draws[boxes[i]].kept = true;
                 }
@@ -1028,6 +1053,50 @@ void Pass::findChoices()
             start = end;
         }
     }
+}
+
+void Pass::findField(Draw& draw)
+{
+    auto& fade = m_fades[draw.fade];
+    // Hues: sixths of the circle that a strong colour is in.
+    unsigned hues = 0;
+    bool toBlack = false;
+    bool toNothing = false;
+    for (auto& stop : fade.author) {
+        MlxDarkTone tone = m_palette.tone(opaque(stop));
+        if (stop.fA > 0.9f && tone.chroma() > 0.12f)
+            hues |= 1u << std::clamp(static_cast<int>((std::atan2(tone.b, tone.a) + 3.14159265f) / 1.04719755f), 0, 5);
+        toBlack |= stop.fA > 0.99f && tone.l < 0.02f;
+        toNothing |= stop.fA < 0.01f;
+    }
+    if (std::popcount(hues) >= 4) {
+        draw.kept = true;
+        return;
+    }
+    if (!toBlack || !toNothing || fade.author.size() != 2 || draw.width < 40 || draw.height < 40 || draw.width > 640 || draw.height > 640)
+        return;
+    std::vector<Draw*> under;
+    for (int index = draw.ground; index != none && under.size() < 3; index = m_draws[index].ground) {
+        auto& other = m_draws[index];
+        if (other.kind != Kind::Area || std::abs(other.area.fLeft - draw.area.fLeft) > 1 || std::abs(other.area.fTop - draw.area.fTop) > 1 || std::abs(other.area.fRight - draw.area.fRight) > 1 || std::abs(other.area.fBottom - draw.area.fBottom) > 1)
+            break;
+        under.push_back(&other);
+    }
+    // (One of them has the hue.)
+    bool strong = false;
+    for (auto* other : under) {
+        if (other->fade == none)
+            strong |= other->color.fA > 0.9f && m_palette.tone(opaque(other->color)).chroma() > 0.1f;
+        else {
+            for (auto& stop : m_fades[other->fade].author)
+                strong |= stop.fA > 0.9f && m_palette.tone(opaque(stop)).chroma() > 0.1f;
+        }
+    }
+    if (!strong)
+        return;
+    draw.kept = true;
+    for (auto* other : under)
+        other->kept = true;
 }
 
 // --- The second walk: the colours ----------------------------------------------
@@ -1259,6 +1328,55 @@ void Pass::resolveFade(Draw& draw, const MlxDarkPlace& place, MlxDarkRole role)
     });
 }
 
+// An area by what is known of it: its colour (translucent as it is), its
+// size in CSS pixels, and the width that it lies in.
+struct AreaFacts {
+    SkColor4f color;
+    SkColor4f author;
+    float width { 0 };
+    float height { 0 };
+    float whole { 0 };
+    bool cut { false };
+    bool faded { false };
+    bool masked { false };
+    bool lighter { false };
+    bool alone { false };
+};
+
+// What it is for; nothing: it stays.
+static std::optional<MlxDarkRole> roleOf(const AreaFacts& area, const MlxDarkPlace& place, MlxDarkPalette& palette)
+{
+    auto& color = area.color;
+    float width = area.width;
+    float height = area.height;
+    MlxDarkTone tone = palette.tone(area.author);
+    MlxDarkTone own = palette.tone(opaque(color));
+    if (sameColor(place.author, place.shown)) {
+        // On a dark ground, a photo or a field that stayed: only what is
+        // light, covers it and is large turns.
+        bool large = width >= 160 && height >= 64 && width * height >= 24000;
+        if (!large || color.fA < 0.85f || own.l < 0.8f || (own.chroma() > 0.09f && !area.faded))
+            return { };
+        return MlxDarkRole::Section;
+    }
+    if (!area.faded && color.fA < 0.85f && color.fA >= 0.15f && own.l < 0.4f && width >= 240 && height >= 120)
+        return { }; // A veil over a part of the page: it darkens still.
+    // A dark band, a dark panel: the author's dark design.
+    if (!area.faded && !area.masked && color.fA >= 0.85f && tone.l < 0.5f && height >= 24 && (width * height >= 16000 || (width >= 240 && width >= area.whole * 0.6f)))
+        return { };
+
+    bool large = width >= 200 && height >= 120 && width * height >= 90000;
+    // A strong tint means something, however large; under lighter papers it
+    // is a ground like others.
+    bool meant = tone.l > 0.6f && tone.chroma() > 0.012f && tone.chroma() < 0.1f && tone.distance(palette.tone(place.author)) >= 0.055f;
+    if ((area.lighter && tone.l >= 0.8f) || (large && !(meant && !area.cut)))
+        return MlxDarkRole::Section;
+    // Nothing on it and small, or cut to an icon's shape by a mask: a sign.
+    if (!area.faded && ((area.alone && width <= 24 && height <= 24) || (area.masked && width <= 200 && height <= 200)) && tone.contrast(palette.tone(place.author)) >= 1.5f)
+        return MlxDarkRole::LargeText;
+    return MlxDarkRole::Object;
+}
+
 void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
 {
     float outside = groupAlpha(draw.group);
@@ -1269,38 +1387,30 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
     draw.picture = place.picture && color.fA < 0.85f;
     if (isKept(draw))
         return;
-    bool stayed = sameColor(place.author, place.shown);
-    MlxDarkTone tone = m_palette.tone(draw.author);
+    if (isLettered(draw.group)) {
+        // (Its shape is a text's.)
+        if (!sameColor(place.author, place.shown)) {
+            if (draw.fade != none)
+                resolveFade(draw, place, MlxDarkRole::LargeText);
+            else
+                resolveInk(draw, place);
+        }
+        return;
+    }
+    AreaFacts facts { color, draw.author };
     // An edge that the recording cuts: how far it goes on is not known.
-    float width = draw.cutLeft || draw.cutRight ? 100000 : draw.width;
-    float height = draw.cutTop || draw.cutBottom ? 100000 : draw.height;
-    MlxDarkTone own = m_palette.tone(color);
-
-    bool turns = false;
-    if (stayed) {
-        // On a dark ground, a photo or a field that stayed: only what is
-        // light, covers it and is large turns.
-        bool large = width >= 160 && height >= 64 && width * height >= 24000;
-        if (!large || color.fA < 0.85f || own.l < 0.8f || (own.chroma() > 0.09f && draw.fade == none))
-            return;
-        turns = true;
-    }
-    if (draw.fade == none && color.fA < 0.85f && color.fA >= 0.15f && own.l < 0.4f && width >= 240 && height >= 120)
-        return; // A veil over a part of the page: it darkens still.
-
-    bool large = width >= 200 && height >= 120 && width * height >= 90000;
-    // A strong tint means something, however large; under lighter papers it
-    // is a ground like others.
-    bool meant = tone.l > 0.6f && tone.chroma() > 0.012f && tone.chroma() < 0.1f && tone.distance(m_palette.tone(place.author)) >= 0.055f;
-    bool under = draw.lighter && tone.l >= 0.8f;
-    auto role = turns || under || (large && !(meant && !(draw.cutLeft && draw.cutTop && draw.cutRight && draw.cutBottom))) ? MlxDarkRole::Section : MlxDarkRole::Object;
-    // Nothing on it and small, or cut to an icon's shape by a mask: a sign.
-    bool alone = !draw.texts && !draw.others;
-    if (role == MlxDarkRole::Object && draw.fade == none) {
-        bool dot = alone && width <= 24 && height <= 24;
-        if ((dot || (isMasked(draw.group) && width <= 200 && height <= 200)) && tone.contrast(m_palette.tone(place.author)) >= 1.5f)
-            role = MlxDarkRole::LargeText;
-    }
+    facts.width = draw.cutLeft || draw.cutRight ? 100000 : draw.width;
+    facts.height = draw.cutTop || draw.cutBottom ? 100000 : draw.height;
+    facts.whole = m_where.layer.isEmpty() ? m_bounds.width() * m_css : m_where.layer.width() * m_css;
+    facts.cut = draw.cutLeft && draw.cutTop && draw.cutRight && draw.cutBottom;
+    facts.faded = draw.fade != none;
+    facts.masked = isMasked(draw.group);
+    facts.lighter = draw.lighter;
+    facts.alone = !draw.texts && !draw.others && !draw.lines;
+    auto wanted = roleOf(facts, place, m_palette);
+    if (!wanted)
+        return;
+    auto role = *wanted;
     if (draw.fade != none) {
         resolveFade(draw, place, role);
         return;
@@ -1326,10 +1436,24 @@ void Pass::resolveInk(Draw& draw, const MlxDarkPlace& place)
     color.fA *= outside;
     draw.author = mlxDarkOver(color, place.author);
     draw.shown = mlxDarkOver(color, place.shown);
-    if (isKept(draw) || sameColor(place.author, place.shown))
+    if (isKept(draw))
         return;
     bool large = draw.kind == Kind::Sign || draw.height >= 24 || (draw.bold && draw.height >= 18.66f);
     auto role = large ? MlxDarkRole::LargeText : MlxDarkRole::Text;
+    if (sameColor(place.author, place.shown)) {
+        // As the author has it; but the dark text he forgot on a ground that
+        // is dark only since his page follows the desktop is made readable.
+        // (Of the ground's own colour: it is not to be read.)
+        if (draw.kind != Kind::Ink || draw.fade != none || place.picture || draw.color.fA < 0.5f)
+            return;
+        MlxDarkTone ground = m_palette.tone(place.shown);
+        float contrast = m_palette.tone(mlxDarkOver(draw.color, place.shown)).contrast(ground);
+        if (ground.l > 0.4f || contrast >= 1.6f || contrast <= 1.05f)
+            return;
+        draw.shown = mlxDarkReadable(draw.color, place.shown, large ? 3 : 4.5f);
+        setColor(draw.record, draw.shown);
+        return;
+    }
     if (draw.fade != none) {
         resolveFade(draw, place, role);
         return;
@@ -1651,7 +1775,7 @@ void Pass::resolve(int index)
         // what stands out is ink.
         MlxDarkTone tone = m_palette.tone(draw.color);
         bool wide = draw.width >= 480 && draw.height >= 24;
-        bool bears = draw.texts || draw.others;
+        bool bears = draw.texts || draw.others || draw.lines;
         bool pale = tone.contrast(m_palette.tone(place.author)) < 1.5f;
         if (wide || pale || (bears && tone.l < 0.5f && draw.width >= 16 && draw.height >= 16))
             resolveArea(draw, place);
@@ -1737,6 +1861,13 @@ MlxDarkOutcome Pass::run()
 }
 
 } // namespace
+
+SkColor4f mlxDarkFill(const SkColor4f& color, SkSize size, float whole, const MlxDarkPlace& place, MlxDarkPalette& palette)
+{
+    AreaFacts facts { color, mlxDarkOver(color, place.author), size.width(), size.height(), whole };
+    auto role = roleOf(facts, place, palette);
+    return role ? palette.color(color, *role, place.author, place.shown) : color;
+}
 
 MlxDarkOutcome mlxDarkenRecord(SkRecord& record, const MlxDarkRecording& where, MlxDarkPalette& palette)
 {

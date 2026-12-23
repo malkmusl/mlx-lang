@@ -118,7 +118,7 @@ static constexpr float groundFloor = 0.18f;
 static constexpr float tintA = 0.0014f;
 static constexpr float tintB = -0.0152f;
 // A neutral below this lightness is an object's grey, not a paper's.
-static constexpr float paper = 0.935f;
+static constexpr float paper = 0.87f;
 // The lightest that white text still has 7:1 on.
 static constexpr float darkSide = 0.46f;
 
@@ -184,6 +184,8 @@ static MlxDarkTone withChroma(float l, const MlxDarkTone& hue, float chroma)
     return toneOf(l, hue.a * scale, hue.b * scale);
 }
 
+static const MlxDarkTone whiteTone;
+
 static MlxDarkTone section(const MlxDarkTone& color, const MlxDarkTone& authorGround, const MlxDarkTone& ground)
 {
     float chroma = color.chroma();
@@ -195,7 +197,8 @@ static MlxDarkTone section(const MlxDarkTone& color, const MlxDarkTone& authorGr
     auto result = tinted(l, color.a, color.b, chroma);
     // A tinted section stays as far from what it lies on as it was, by its
     // chroma: its lightness is a paper's.
-    float apart = std::min(color.distance(authorGround), 0.12f);
+    // (On a dark ground that stayed: as far as it was from white.)
+    float apart = std::min({ color.distance(authorGround), 1.5f * color.distance(whiteTone), 0.12f });
     if (chroma > 0.012f && saturated < 1 && apart > 0.01f && result.distance(ground) < apart) {
         float needed = chroma;
         for (int step = 0; step < 12 && result.distance(ground) < apart; ++step) {
@@ -216,12 +219,14 @@ static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGro
     bool lighter = color.l > authorGround.l;
     float neutralL = objectLightness(color.l);
     MlxDarkTone result;
-    // Down: a paper under a paper, as the author has them.
+    // A grey with a touch of blue is a grey, the more so the darker it is.
+    float faint = 0.008f + 0.12f * std::clamp(0.97f - color.l, 0.f, 0.2f);
+    // Down: a paper under a paper, a hollow in it, as the author has them.
     bool down = false;
-    if (color.l > 0.5f && chroma > 0.008f) {
+    if (color.l > 0.5f && chroma > faint) {
         // A pale tint: above its ground, the more the darker it was, with at
         // least its chroma.
-        float tint = smooth(0.008f, 0.018f, chroma);
+        float tint = smooth(faint, faint + 0.01f, chroma);
         float tintL = std::min(ground.l, 0.32f) + 0.035f + 0.5f * std::max(0.f, authorGround.l - color.l);
         tintL = std::min(tintL, darkSide);
         float l = mix(neutralL, tintL, tint);
@@ -245,15 +250,15 @@ static MlxDarkTone object(const MlxDarkTone& color, const MlxDarkTone& authorGro
     } else
         result = color;
 
-    // As far from its ground as it was: a tint wholly, a dark box so far
-    // that its edge is seen.
-    float limit = color.l > 0.5f ? 0.12f : 0.09f;
+    // As far from its ground as it was: a tint wholly, a small dark box so
+    // far that its edge is seen.
+    float limit = color.l > 0.5f ? 0.12f : 0.045f;
     float needed = std::min(apart, limit);
     if (needed > 0.004f && result.distance(ground) < needed) {
         float across = std::sqrt((result.a - ground.a) * (result.a - ground.a) + (result.b - ground.b) * (result.b - ground.b));
         float along = needed > across ? std::sqrt(needed * needed - across * across) : 0;
         float l = ground.l + along + 0.002f;
-        if (down && ground.l - along > 0.13f)
+        if (down && ground.l - along > 0.1f)
             l = ground.l - along - 0.002f;
         else if (ground.l > 0.6f)
             l = ground.l - along - 0.002f;
@@ -355,6 +360,15 @@ static SkColor4f through(const SkColor4f& target, const SkColor4f& ground, float
     for (int i = 0; i < 3; ++i)
         result[i] = std::clamp((target[i] - (1 - needed) * ground[i]) / needed, 0.f, 1.f);
     return result;
+}
+
+SkColor4f mlxDarkReadable(const SkColor4f& color, const SkColor4f& ground, float contrast)
+{
+    auto seen = mlxDarkTone(color.fA < 0.998f ? mlxDarkOver(color, ground) : color);
+    auto now = mlxDarkTone(ground);
+    if (seen.contrast(now) >= contrast)
+        return color;
+    return mlxDarkColorOf(atContrast(seen, now, contrast, seen.a, seen.b));
 }
 
 SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole role, const SkColor4f& authorGround, const SkColor4f& ground)

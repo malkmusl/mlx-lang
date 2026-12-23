@@ -257,7 +257,7 @@ static void darkPage()
         rounded(canvas, box(20, 20, 300, 200), 0xFF161B22);
         text(canvas, 40, 60, 14, 0xFFC9D1D9);
         text(canvas, 40, 90, 14, 0xFF58A6FF);
-        text(canvas, 40, 120, 14, 0xFF222222);
+        text(canvas, 40, 120, 14, 0xFF484F58);
         fill(canvas, piece, box(20, 230, 300, 1), 0xFF30363D);
         rounded(canvas, box(40, 160, 90, 30), 0xFFF0F6FC);
         text(canvas, 50, 180, 12, 0xFF24292F, 4);
@@ -271,6 +271,18 @@ static void darkPage()
     auto outcome = page.paint(painter);
     expect(!outcome.changed && same(before.pixels, page.pixels), "a dark page stays, to the bit", outcome.changed, 0);
     expect(outcome.turned == 0, "nothing of it turned", outcome.turned, 0);
+
+    // Dark text that its author forgot on it is made readable, not that of
+    // the ground's own colour, nor a faint one.
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        painter(canvas, piece);
+        text(canvas, 400, 60, 16, 0xFF1F2937);
+        text(canvas, 400, 90, 16, 0xFF0D1117);
+        text(canvas, 400, 120, 16, 0x20FFFFFF);
+    });
+    expect(contrast(ink(page, 400, 60, 16), page.at(390, 50)) >= 4.45f, "dark text forgotten on a dark page", contrast(ink(page, 400, 60, 16), page.at(390, 50)), 4.5);
+    expect(ink(page, 400, 90, 16) == 0xFF0D1117, "text of the ground's colour stays hidden");
+    expect(contrast(ink(page, 400, 120, 16), page.at(390, 50)) < 2, "faint text stays faint");
 
     // A light part of it is darkened.
     page.paint([&](SkCanvas& canvas, const SkRect& piece) {
@@ -343,6 +355,55 @@ static void choices()
         expect(contrast(ink(page, 30 + i * 90, 216, 10), page.at(24 + i * 90, 212)) >= 4.5f, "a tag's words", contrast(ink(page, 30 + i * 90, 216, 10), page.at(24 + i * 90, 212)), 4.5);
 }
 
+// A palette of one colour, a colour picker, a row of all hues; and dark
+// parts of a light page.
+static void content()
+{
+    const SkColor blues[] = { 0xFFE3F2FD, 0xFF90CAF9, 0xFF1E88E5, 0xFF0D47A1 };
+    auto painter = [&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), white);
+        for (int i = 0; i < 4; ++i) {
+            fill(canvas, piece, box(20 + i * 100, 20, 90, 56), blues[i]);
+            text(canvas, 20 + i * 100, 90, 12, 0xFF222222, 6);
+        }
+        auto field = box(20, 120, 220, 130);
+        SkPaint paint;
+        paint.setShader(fade({ 20, 0 }, { 240, 0 }, { SkColors::kWhite, SkColor4f::FromColor(0xFF0088FF) }));
+        canvas.drawRect(field, paint);
+        paint.setShader(fade({ 0, 250 }, { 0, 120 }, { SkColors::kBlack, SkColors::kTransparent }));
+        canvas.drawRect(field, paint);
+        paint.setShader(fade({ 20, 0 }, { 240, 0 }, { SkColors::kRed, SkColors::kYellow, SkColors::kGreen, SkColors::kCyan, SkColors::kBlue, SkColors::kMagenta, SkColors::kRed }));
+        canvas.drawRect(box(20, 260, 220, 16), paint);
+        // A white button with a border, a legend of small boxes.
+        for (int i = 0; i < 4; ++i)
+            fill(canvas, piece, box(300 + i * 13, 130, 10, 10), blues[i]);
+        fill(canvas, piece, box(0, 300, 800, 50), 0xFF111111);
+        text(canvas, 20, 330, 16, 0xFFEEEEEE);
+        fill(canvas, piece, box(20, 370, 350, 54), 0xFF1E1B4B);
+        fill(canvas, piece, box(20, 450, 90, 32), 0xFF1F2028);
+        text(canvas, 30, 470, 14, white, 4);
+    };
+    Page author(800, 600), page(800, 600);
+    author.paintAsItIs(painter);
+    page.paint(painter);
+    auto kept = [&](SkRect rect) {
+        for (int y = rect.fTop; y < rect.fBottom; ++y) {
+            if (memcmp(author.pixels.getAddr32(rect.fLeft, y), page.pixels.getAddr32(rect.fLeft, y), rect.width() * 4))
+                return false;
+        }
+        return true;
+    };
+    for (int i = 0; i < 4; ++i)
+        expect(page.at(60 + i * 100, 50) == blues[i], "a palette's colour is shown true", i, i);
+    expect(contrast(ink(page, 20, 90, 12), page.at(5, 5)) >= 7, "its names are read");
+    expect(kept(box(20, 120, 220, 130)), "a colour picker's field is shown true");
+    expect(kept(box(20, 260, 220, 16)), "a row of all hues is shown true");
+    expect(tone(page.at(305, 135)).l < 0.5f, "a legend's small box is not", tone(page.at(305, 135)).l, 0.5);
+    expect(kept(box(0, 300, 800, 50)), "a black band stays, and what lies on it");
+    expect(kept(box(20, 370, 350, 54)), "a dark panel stays");
+    expect(tone(page.at(100, 455)).distance(tone(page.at(5, 5))) >= 0.04f, "a small dark button is seen on the dark page", tone(page.at(100, 455)).distance(tone(page.at(5, 5))), 0.04);
+}
+
 static void fades()
 {
     Page page(800, 600);
@@ -394,6 +455,13 @@ static void groups()
             rounded(canvas, box(20, 220, 60, 60), 0xFF202020, 0);
             within(canvas, SkBlendMode::kDstIn, 1, [&] { rounded(canvas, box(30, 230, 40, 40), black, 0); });
         });
+        // background-clip: text: a gradient under a mask of letters.
+        within(canvas, SkBlendMode::kSrcOver, 1, [&] {
+            SkPaint paint;
+            paint.setShader(fade({ 120, 0 }, { 500, 0 }, { SkColor4f::FromColor(0xFF7C2D12), SkColor4f::FromColor(0xFF1E3A8A) }));
+            canvas.drawRect(box(120, 220, 400, 60), paint);
+            within(canvas, SkBlendMode::kDstIn, 1, [&] { text(canvas, 120, 260, 30, black, 12); });
+        });
         // difference on a dark header
         fill(canvas, piece, box(0, 300, 800, 60), 0xFF101820);
         within(canvas, SkBlendMode::kDifference, 1, [&] { text(canvas, 20, 340, 20, white, 4); });
@@ -409,6 +477,8 @@ static void groups()
     for (auto& each : texts)
         expect(contrast(ink(page, 20, each.y, 20), ground) >= each.least, each.what, contrast(ink(page, 20, each.y, 20), ground), each.least);
     expect(contrast(page.at(50, 250), ground) >= 3 && page.at(24, 224) == ground, "a sign cut by a mask", contrast(page.at(50, 250), ground), 3);
+    float letters = std::min(contrast(ink(page, 120, 260, 30), ground), contrast(ink(page, 450, 260, 30), ground));
+    expect(letters >= 3 && page.at(300, 225) == ground, "a gradient seen through letters", letters, 3);
     expect(contrast(ink(page, 20, 340, 20), page.at(5, 340)) >= 7, "difference on a dark header");
     expect(contrast(ink(page, 20, 440, 20), page.at(5, 440)) >= 4.5f, "multiply on a coloured field", contrast(ink(page, 20, 440, 20), page.at(5, 440)), 4.5);
 }
@@ -727,6 +797,7 @@ int main(int count, char** arguments)
     darkPage();
     photos();
     choices();
+    content();
     fades();
     groups();
     shadows();

@@ -59,6 +59,10 @@ enum class MlxDarkRole : uint8_t {
 // alpha is the author's, or more when no colour would do.
 SkColor4f mlxDarkColor(const SkColor4f& color, MlxDarkRole, const SkColor4f& authorGround, const SkColor4f& ground);
 
+// COLOR with at least CONTRAST to GROUND, its hue kept: for ink that the
+// author left unreadable on a dark ground of his own.
+SkColor4f mlxDarkReadable(const SkColor4f& color, const SkColor4f& ground, float contrast);
+
 // The same, remembered: a page has few colours, each worked out once.
 class MlxDarkPalette {
 public:

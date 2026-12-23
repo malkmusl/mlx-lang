@@ -155,4 +155,9 @@ MlxDarkOutcome mlxDarkenRecord(SkRecord&, const MlxDarkRecording&, MlxDarkPalett
 // The same for what RECORDER has recorded, before it is finished.
 MlxDarkOutcome mlxDarkenRecording(SkPictureRecorder&, const MlxDarkRecording&, MlxDarkPalette&);
 
+// What an area of one colour becomes that is no draw of a recording (a layer
+// of one colour, which the compositor fills): of SIZE in CSS pixels, in
+// something as wide as WHOLE, over PLACE.
+SkColor4f mlxDarkFill(const SkColor4f&, SkSize, float whole, const MlxDarkPlace&, MlxDarkPalette&);
+
 } // namespace WebCore
