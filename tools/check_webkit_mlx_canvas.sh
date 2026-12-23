@@ -77,9 +77,12 @@ run "at chance, each frame held by the canvas" all chance "$frames"
 if [[ -n "$card" ]]; then
     for submit in 1 2 3 4 5 6 7 8 9 10 11 12; do
         status=0
-        MLX_COMPOSITING=card MLX_CARD_CHECK=0 MLX_VULKAN_CARD_LOSE=$submit timeout 600 "$program" lost > "$work/out.txt" 2>&1 || status=$?
+        MLX_COMPOSITING=card MLX_CARD_CHECK=0 MLX_TRACE_COMPOSITOR=1 MLX_VULKAN_CARD_LOSE=$submit timeout 600 "$program" lost > "$work/out.txt" 2>&1 || status=$?
         lost=$(grep -c "this submit is lost" "$work/out.txt")
         off=$(grep "card canvas is off" "$work/out.txt" | tail -1)
+        # (What the trace says of a frame around the loss: no count that
+        # went below zero.)
+        grep -q "^card frame.*[0-9]\{13\}" "$work/out.txt" && { status=1; off="$(grep -m1 "^card frame.*[0-9]\{13\}" "$work/out.txt")"; }
         if [[ $status -eq 0 ]] && { [[ $lost -eq 0 ]] || [[ -n "$off" ]]; }; then
             passed=$(( passed + 1 ))
             verdict=PASS
@@ -87,7 +90,7 @@ if [[ -n "$card" ]]; then
             failed=$(( failed + 1 ))
             verdict=FAIL
         fi
-        echo "$verdict submit $submit: $([[ $lost -eq 0 ]] && echo "not reached" || echo "lost, every frame right, $off")"
+        echo "$verdict submit $submit: $([[ $lost -eq 0 ]] && echo "not reached" || echo "lost, $([[ $verdict == PASS ]] && echo "every frame right" || echo "exit $status"), $off")"
     done
 fi
 echo "check_webkit_mlx_canvas.sh: $passed of $(( passed + failed )) pass"
