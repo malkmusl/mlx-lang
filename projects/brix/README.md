@@ -2564,7 +2564,20 @@ of std.gpu's kernels are the processor's on the card, word for word, in
 comparison differ"). Its lines go into the kernel's log too.
 `gpucheck words` shows every word that differs. tests/524 runs its work
 on the host's card; tools/check_brix_vulkan.sh runs it in QEMU, where
-there is no card.
+there is no card. `gpucheck graphics` is the same for the graphics ring
+("Programs' work on the graphics ring", below) and is what to run before
+any program that draws there: a clear, a triangle of three colours, a
+fan, a texture by its nearest texels and one filtered, depth and stencil,
+each 256 by 256 pixels, drawn by our driver as a program draws, read back
+and held against the processor's pixel for pixel. A line each, the sum
+("gpucheck graphics: 7 of 7 pictures are the processor's on the card,
+pixel for pixel, in 61 ms (clear ok, triangle ok, ...)") and the wrong
+ones in the kernel's log too, with how many pixels differ, the rectangle
+they lie in and the first of them ("gpucheck graphics: triangle: NOT the
+processor's: 512 of 65536 pixels differ, all between (32, 0) and (63,
+255); the first, (32, 40), is 0x..., the processor's 0x..."). Every
+picture opens the card anew, so one that hangs costs itself only.
+tests/864 runs it over the kernel's own code on the host's card.
 A window whose upload buffer cannot be made fails its frame with
 that reason ("renderer: no memory in Vulkan for a window's upload
 buffer; composing on the processor from now on") instead of being left
