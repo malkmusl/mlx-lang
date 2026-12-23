@@ -1,0 +1,1646 @@
+// std.http.engine: the HTTP connections of a whole program, and the
+// requests on them: a program with many requests at once (a browser)
+// makes one engine and starts requests on it from any thread; what comes
+// back is told in callbacks. HTTP/2 (std.http.http2) where the server
+// speaks it, many requests side by side on one connection; HTTP/1.1
+// (std.http.http1) elsewhere, on SIX connections a host at most. The
+// small, synchronous client for small programs is std.http.client.
+//
+//     var e: engine.Engine = undefined
+//     engine.init(&e, allocator, engine.Threads.{ .context = 0, .spawn = spawn })
+//     e.store = &anchors
+//     var x: ?*engine.Exchange = null
+//     const why = engine.start(&e, &engine.Request.{ .method = "GET",
+//         .url = url, ... , .handler = handler }, &x)
+//     ... handler.head(context, status, phrase, lines)
+//     ... handler.data(context, bytes), as often as it takes; the one who
+//         reads them says engine.consumed(x, count)
+//     ... handler.done(context, result), once, and nothing after it
+//     engine.release(x)
+//
+// A connection belongs to an origin: scheme, host, port, the proxy it
+// goes through and the partition it is asked for in (for a browser the
+// site of the page: connections, like cookies' jars, tell visits apart).
+// A request goes to one that is there; idle ones are kept for a while
+// and closed; one that the server closed meanwhile is replaced, and a
+// request that met its end asked again, without a word to the one who
+// asked, if asking twice does no harm (RFC 9110 9.2.2). A certificate
+// that is good for other hosts too does not make one host's connection
+// another's (RFC 9113 9.1.1 allows it): that needs what only the host's
+// own handshake shows.
+//
+// Threads. One, the loop (run), moves the bytes of every connection and
+// calls the handlers: they take what they are given and return, and wait
+// for nothing. Opening a connection waits (names, a handshake, a proxy)
+// and computes (signatures): that is done by workers (serve), as many as
+// are needed at once and no more than WORKERS, which also do what a
+// program gives them (work). So a request that waits for its answer
+// holds no thread. The threads themselves are the program's, asked for
+// with Threads.spawn: a browser's have to be C++'s.
+const std = @import("std")
+const builtin = @import("builtin")
+const net = @import("../net.mlx")
+const poll = @import("../net/poll.mlx")
+const tls = @import("../tls.mlx")
+const x509 = @import("../x509.mlx")
+const uri = @import("../uri.mlx")
+const word = @import("../sync/word.mlx")
+const turns_module = @import("../turns.mlx")
+const time = @import("../../bootstrap/time.mlx")
+const buffer = @import("./buffer.mlx")
+const headers = @import("./headers.mlx")
+const message = @import("./message.mlx")
+const http1 = @import("./http1.mlx")
+const http2 = @import("./http2.mlx")
+const secure = @import("./secure.mlx")
+const proxy_module = @import("./proxy.mlx")
+const issuers_module = @import("./issuers.mlx")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// HTTP/1.1 connections to an origin at once.
+pub const SIX: usize = 6
+// Connections at once, all in all (a place in the loop's wait each, one
+// of which is the wake's).
+pub const CONNECTIONS: usize = if poll.MOST < 256 { poll.MOST - 4 } else { 256 }
+// Threads for what waits, and connections being opened at once: some
+// workers are left for what the program gives them.
+pub const WORKERS: usize = 32
+const OPENING: usize = 26
+// The workers that stay when there is nothing to do.
+const STAY: usize = 2
+const LEAVE_MS: u64 = 10000
+
+// How long an idle connection is kept. (Few servers keep one of
+// HTTP/1.1 longer; one of HTTP/2 is worth more.)
+const IDLE1_MS: u64 = 60000
+const IDLE2_MS: u64 = 180000
+// A request that may not be asked twice goes on no connection that was
+// idle for longer: servers close them after five seconds and more, and
+// the news may be on its way.
+const FRESH_MS: u64 = 4000
+// Each wait while a connection is opened.
+const CONNECT_MS: isize = 30000
+// After a connection could not be opened to an origin that has others:
+// no more of them for a while.
+const REFUSED_MS: u64 = 5000
+// How long a server may say nothing before its answer's head, and in it.
+const HEAD_MS: u64 = 300000
+const BODY_MS: u64 = 600000
+// An HTTP/2 connection that was quiet: asked whether it is still there,
+// when a request begins on it, and while requests wait on it; and how
+// long that answer may take.
+const QUIET_MS: u64 = 15000
+const WAITING_MS: u64 = 30000
+const PING_MS: u64 = 10000
+// How often requests are looked over for those that waited too long.
+const SWEEP_MS: u64 = 10000
+// What an HTTP/1.1 answer may have unread before its connection is left
+// alone (HTTP/2 has its windows).
+const UNREAD: usize = 4194304
+// Bytes read are told to the loop in pieces of this size.
+const TOLD: usize = 262144
+// What one connection may bring in a turn of the loop, before the others
+// have theirs.
+const SHARE: usize = 524288
+const SCRATCH: usize = 65536
+// A request is sent again at most as often.
+const TRIES: u32 = 3
+// Origins without connections remembered (which protocol they speak).
+const ORIGINS: usize = 512
+const BUCKETS: usize = 64
+
+pub const Error = enum(u8) {
+    none,
+    // Not an http:// or https:// URL.
+    badUrl,
+    // The host has no address.
+    resolve,
+    // No address could be connected to (Result.connectError).
+    connect,
+    // The proxy did not open the tunnel (Result.proxyStatus).
+    proxy,
+    // The TLS handshake failed (Result.trouble).
+    tls,
+    // The connection ended before the answer was whole.
+    receive,
+    // The answer is none as HTTP has them.
+    malformed,
+    // The server said nothing for too long.
+    silent,
+    noMemory,
+    // Cancelled, or the engine was stopped.
+    stopped
+}
+
+// How a request ended.
+pub const Result = struct {
+    why: Error
+    // -errno of the last address tried (std.net.connect).
+    connectError: isize
+    // The proxy's status (0: it gave no answer that is HTTP).
+    proxyStatus: u32
+    trouble: ?*const secure.Trouble
+}
+
+// The one who asked. All three are called on the loop's thread, and may
+// call start, consumed, cancel, prioritize and release.
+pub const Handler = struct {
+    context: usize
+    // The answer's head: its status, its phrase (none with HTTP/2) and its
+    // fields, "Name: value" and CR LF each. False: it is not wanted.
+    head: fn(context: usize, status: u32, phrase: []const u8, lines: []const u8) -> bool
+    // Bytes of the body as they came (its content coding on them), there
+    // for the call. No more than a few MiB come that consumed was not
+    // called for.
+    data: fn(context: usize, bytes: []const u8) -> void
+    // The end, once for every request started.
+    done: fn(context: usize, result: *const Result) -> void
+}
+
+pub const Request = struct {
+    method: []const u8
+    url: []const u8
+    // Header lines, "Name: value" and CR LF each. (Host, Connection and
+    // Content-Length are the engine's.)
+    lines: []const u8
+    // The body, there until done; hasBody: a method that has one may
+    // have one of no bytes.
+    body: []const u8
+    hasBody: bool
+    partition: []const u8
+    // The proxy https:// goes through, when it applies to the host; the
+    // same one for the same settings: connections are kept by it.
+    proxy: ?*const proxy_module.Proxy
+    // 0 (most urgent) to 7 (RFC 9218), and whether the answer is of use
+    // in pieces.
+    urgency: u8
+    incremental: bool
+    handler: Handler
+
+    pub fn get(url: []const u8, handler: Handler) -> Request {
+        return Request.{ .method = "GET", .url = url, .lines = "", .body = "", .hasBody = false, .partition = "", .proxy = null, .urgency = 3, .incremental = false, .handler = handler }
+    }
+}
+
+pub const Kind = enum(u8) {
+    // A thread that calls run(engine).
+    loop,
+    // A thread that calls serve(engine).
+    worker
+}
+
+pub const Threads = struct {
+    context: usize
+    spawn: fn(context: usize, kind: Kind) -> bool
+}
+
+const State = enum(u8) {
+    fresh,
+    waiting,
+    running,
+    over
+}
+
+// A request on its way.
+pub const Exchange = struct {
+    engine: *Engine
+    // The one who started it, the engine, and the list of commands: who
+    // is last frees it.
+    references: u32
+    // Under the engine's lock: what the caller wants of the loop.
+    command: ?*Exchange
+    queued: bool
+    unwanted: bool
+    read: usize
+    wish: u8
+    // The loop's.
+    work: ?*Exchange
+    takenUnwanted: bool
+    takenRead: usize
+    takenWish: u8
+    state: State
+    previous: ?*Exchange
+    next: ?*Exchange
+    origin: ?*Origin
+    connection: ?*Connection
+    stream: ?*http2.Stream
+    // Whether the connection had answered requests before this one.
+    reused: bool
+    headed: bool
+    tries: u32
+    began: u64
+    unread: usize
+    // What was asked, all of it in `text` but the body.
+    text: buffer.Buffer
+    https: bool
+    port: u16
+    method: []const u8
+    host: []const u8
+    authority: []const u8
+    target: []const u8
+    partition: []const u8
+    lines: []const u8
+    body: []const u8
+    proxy: ?*const proxy_module.Proxy
+    urgency: u8
+    incremental: bool
+    // Only a connection is wanted (preconnect).
+    warms: bool
+    handler: Handler
+}
+
+const Speaks = enum(u8) {
+    unknown,
+    http1,
+    http2
+}
+
+const Origin = struct {
+    chain: ?*Origin
+    hash: u64
+    // Its texts lie behind it.
+    size: usize
+    https: bool
+    port: u16
+    proxy: ?*const proxy_module.Proxy
+    host: []const u8
+    partition: []const u8
+    speaks: Speaks
+    // It wants HTTP/1.1, whatever it said (HTTP_1_1_REQUIRED, or no
+    // HTTP/2 came after it was agreed on).
+    http1Only: bool
+    // The requests that have no connection yet, the most urgent first.
+    first: ?*Exchange
+    last: ?*Exchange
+    waits: usize
+    // Its connections, and those of them being opened.
+    connections: usize
+    opening: usize
+    refusedUntil: u64
+    used: u64
+    dirty: bool
+    nextDirty: ?*Origin
+}
+
+const Job = struct {
+    next: ?*Job
+    run: fn(argument: usize) -> void
+    argument: usize
+    // Its memory is the queue's.
+    own: bool
+}
+
+pub const Connection = struct {
+    engine: *Engine
+    origin: *Origin
+    previous: ?*Connection
+    next: ?*Connection
+    // For the lists of those that were opened, and of those that are
+    // over.
+    link: ?*Connection
+    job: Job
+    isOpen: bool
+    isOver: bool
+    fd: isize
+    client: ?*tls.Client
+    isHttp2: bool
+    h2: http2.Connection
+    // HTTP/1.1: the request on it, its bytes to be sent, the answer.
+    exchange: ?*Exchange
+    reader: http1.Reader
+    out: buffer.Buffer
+    body: []const u8
+    // How many requests it took.
+    served: usize
+    since: u64
+    heard: u64
+    pinged: u64
+    // The socket took no more when last asked; it takes none any more.
+    blocked: bool
+    mute: bool
+    place: usize
+    // How opening it went.
+    opened: proxy_module.Opened
+    result: Error
+    trouble: secure.Trouble
+}
+
+pub const Engine = struct {
+    allocator: Allocator
+    threads: Threads
+    // Settings, before the first request: the anchors of https:// (none:
+    // no https://), whether a chain that does not verify is taken, whether
+    // issuers a server left out are fetched, whether HTTP/2 is offered.
+    store: ?*x509.TrustStore
+    insecure: bool
+    fetchIssuers: bool
+    speakHttp2: bool
+    // Under the lock.
+    lock: u32
+    firstCommand: ?*Exchange
+    lastCommand: ?*Exchange
+    arrived: ?*Connection
+    firstJob: ?*Job
+    lastJob: ?*Job
+    workers: usize
+    idle: usize
+    leaving: usize
+    looping: bool
+    stopping: bool
+    worked: u64
+    signal: u32
+    wake: poll.Wake
+    // The loop's.
+    set: poll.Set
+    scratch: [*]u8
+    now: u64
+    swept: u64
+    first: ?*Connection
+    last: ?*Connection
+    connections: usize
+    opening: usize
+    over: ?*Connection
+    buckets: [64]?*Origin
+    origins: usize
+    dirty: ?*Origin
+    // A request waits because there are too many connections.
+    starved: bool
+    // For whoever measures: connections opened, of them HTTP/2's,
+    // requests asked again.
+    openedCount: usize
+    http2Count: usize
+    againCount: usize
+}
+
+pub fn init(e: *Engine, allocator: Allocator, threads: Threads) -> bool {
+    e.*.allocator = allocator
+    e.*.threads = threads
+    e.*.store = null
+    e.*.insecure = false
+    e.*.fetchIssuers = true
+    e.*.speakHttp2 = true
+    e.*.lock = 0
+    e.*.firstCommand = null
+    e.*.lastCommand = null
+    e.*.arrived = null
+    e.*.firstJob = null
+    e.*.lastJob = null
+    e.*.workers = 0
+    e.*.idle = 0
+    e.*.leaving = 0
+    e.*.looping = false
+    e.*.stopping = false
+    e.*.worked = 0
+    e.*.signal = 0
+    e.*.now = now()
+    e.*.swept = e.*.now
+    e.*.first = null
+    e.*.last = null
+    e.*.connections = 0
+    e.*.opening = 0
+    e.*.over = null
+    var i: usize = 0
+    while i < BUCKETS {
+        e.*.buckets[i] = null
+        i += 1
+    }
+    e.*.origins = 0
+    e.*.dirty = null
+    e.*.starved = false
+    e.*.openedCount = 0
+    e.*.http2Count = 0
+    e.*.againCount = 0
+    const scratch = allocator.alloc(SCRATCH, 16)
+    if scratch == null { return false }
+    e.*.scratch = scratch.?
+    if !poll.init(&e.*.set, allocator) {
+        allocator.free(scratch.?, SCRATCH, 16)
+        return false
+    }
+    if !poll.wakeInit(&e.*.wake) {
+        poll.free(&e.*.set)
+        allocator.free(scratch.?, SCRATCH, 16)
+        return false
+    }
+    return true
+}
+
+// Every request ends (stopped), the connections are closed, and run and
+// serve return once they are done. Nothing is started after it.
+pub fn stop(e: *Engine) -> void {
+    lock(e)
+    e.*.stopping = true
+    const looping = e.*.looping
+    unlock(e)
+    if looping { poll.wakeUp(&e.*.wake) }
+}
+
+// The engine's memory, once its threads have returned.
+pub fn free(e: *Engine) -> void {
+    var i: usize = 0
+    while i < BUCKETS {
+        while e.*.buckets[i] != null {
+            const o = e.*.buckets[i].?
+            e.*.buckets[i] = o.*.chain
+            freeOrigin(e, o)
+        }
+        i += 1
+    }
+    poll.wakeFree(&e.*.wake)
+    poll.free(&e.*.set)
+    e.*.allocator.free(e.*.scratch, SCRATCH, 16)
+}
+
+// The lock and the signal are words of the engine's, which is one struct
+// that many threads point into: they are used as std.sync's words are.
+fn shared(at: *u32) -> @shared(*u32) { return unsafe { @ptrCast(@shared(*u32), at) } }
+fn lock(e: *Engine) -> void { word.lockWord(shared(&e.*.lock)) }
+fn unlock(e: *Engine) -> void { word.unlockWord(shared(&e.*.lock)) }
+
+fn now() -> u64 { return @intCast(u64, time.milliseconds()) }
+
+// ---------------------------------------------------------------------------
+// What any thread may call
+
+// Starts a request, which INTO is set to before its handler is called
+// for the first time, and which the caller releases; INTO stays null when
+// it cannot be started (badUrl, noMemory, stopped): the handler is not
+// called then.
+pub fn start(e: *Engine, r: *const Request, into: *?*Exchange) -> Error { return begin(e, r, false, into) }
+
+// Has a connection ready for requests to come to URL's origin (or a
+// request on its way learn what it speaks), if there is none.
+pub fn preconnect(e: *Engine, url: []const u8, partition: []const u8, proxy: ?*const proxy_module.Proxy) -> void {
+    var r = Request.get(url, Handler.{ .context = 0, .head = noHead, .data = noData, .done = noDone })
+    r.partition = partition
+    r.proxy = proxy
+    var x: ?*Exchange = null
+    if begin(e, &r, true, &x) == Error.none { release(x.?) }
+}
+
+fn noHead(context: usize, status: u32, phrase: []const u8, lines: []const u8) -> bool { return false }
+fn noData(context: usize, bytes: []const u8) -> void {}
+fn noDone(context: usize, result: *const Result) -> void {}
+
+fn begin(e: *Engine, r: *const Request, warms: bool, into: *?*Exchange) -> Error {
+    into.* = null
+    var u: uri.Uri = undefined
+    if !uri.parse(r.*.url, &u) || !u.hasScheme || !u.hasAuthority || u.host.length == 0 || uri.hostName(&u).length > 255 || (!uri.isHttp(&u) && !uri.isHttps(&u)) || !isToken(r.*.method) {
+        return Error.badUrl
+    }
+    const memory = e.*.allocator.alloc(@sizeOf(Exchange), 16)
+    if memory == null { return Error.noMemory }
+    const x: *Exchange = unsafe { @ptrCast(*Exchange, memory.?) }
+    x.*.engine = e
+    x.*.references = 2
+    x.*.command = null
+    x.*.queued = false
+    x.*.unwanted = false
+    x.*.read = 0
+    x.*.wish = 255
+    x.*.work = null
+    x.*.state = State.fresh
+    x.*.previous = null
+    x.*.next = null
+    x.*.origin = null
+    x.*.connection = null
+    x.*.stream = null
+    x.*.reused = false
+    x.*.headed = false
+    x.*.tries = 0
+    x.*.began = 0
+    x.*.unread = 0
+    x.*.https = uri.isHttps(&u)
+    x.*.port = uri.portOf(&u)
+    x.*.body = if r.*.hasBody { r.*.body } else { "" }
+    x.*.proxy = null
+    if x.*.https { x.*.proxy = r.*.proxy }
+    x.*.urgency = r.*.urgency & 7
+    x.*.incremental = r.*.incremental
+    x.*.warms = warms
+    x.*.handler = r.*.handler
+    // The texts, one after the other; where each is, once all are there.
+    x.*.text = buffer.init(e.*.allocator)
+    const text = &x.*.text
+    var ends: [6]usize = undefined
+    text.*.put(r.*.method)
+    ends[0] = text.*.length()
+    for c in uri.hostName(&u) { text.*.putByte(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    ends[1] = text.*.length()
+    uri.writeHostHeader(uri.Sink.{ .context = @intFromPtr(text), .write = textWrite }, &u)
+    ends[2] = text.*.length()
+    uri.writeTarget(uri.Sink.{ .context = @intFromPtr(text), .write = textWrite }, &u)
+    ends[3] = text.*.length()
+    text.*.put(r.*.partition)
+    ends[4] = text.*.length()
+    putLines(text, r.*.lines)
+    if r.*.hasBody {
+        text.*.put("Content-Length: ")
+        text.*.putDecimal(@intCast(u64, r.*.body.length))
+        text.*.put("\r\n")
+    }
+    ends[5] = text.*.length()
+    if text.*.failed {
+        text.*.free()
+        e.*.allocator.free(memory.?, @sizeOf(Exchange), 16)
+        return Error.noMemory
+    }
+    const all = text.*.bytes()
+    x.*.method = all[0..ends[0]]
+    x.*.host = all[ends[0]..ends[1]]
+    x.*.authority = all[ends[1]..ends[2]]
+    x.*.target = all[ends[2]..ends[3]]
+    x.*.partition = all[ends[3]..ends[4]]
+    x.*.lines = all[ends[4]..ends[5]]
+    // To the loop, which is made with the first request.
+    lock(e)
+    const make = !e.*.looping && !e.*.stopping
+    if make { e.*.looping = true }
+    const stopping = e.*.stopping
+    unlock(e)
+    if stopping || (make && !e.*.threads.spawn(e.*.threads.context, Kind.loop)) {
+        if make { e.*.looping = false }
+        text.*.free()
+        e.*.allocator.free(memory.?, @sizeOf(Exchange), 16)
+        return if stopping { Error.stopped } else { Error.noMemory }
+    }
+    into.* = x
+    tell(x, false, 0, 255)
+    return Error.none
+}
+
+fn textWrite(context: usize, data: []const u8) -> void {
+    const text: *buffer.Buffer = unsafe { @ptrFromInt(*buffer.Buffer, context) }
+    text.*.put(data)
+}
+
+fn isToken(text: []const u8) -> bool {
+    if text.length == 0 || text.length > 32 { return false }
+    for c in text {
+        if c <= 32 || c >= 127 || c == 58 { return false }
+    }
+    return true
+}
+
+// The caller's header lines, each with its end, without what the engine
+// says itself.
+fn putLines(text: *buffer.Buffer, lines: []const u8) -> void {
+    var at: usize = 0
+    while at < lines.length {
+        const lf = headers.indexOf(lines, 10, at)
+        var end = if lf < lines.length { lf } else { lines.length }
+        const from = at
+        at = end + 1
+        if end > from && lines[end - 1] == 13 { end -= 1 }
+        const line = lines[from..end]
+        if line.length == 0 || headers.startsWithIgnoringCase(line, "host:") || headers.startsWithIgnoringCase(line, "connection:") || headers.startsWithIgnoringCase(line, "content-length:") || headers.startsWithIgnoringCase(line, "transfer-encoding:") { continue }
+        text.*.put(line)
+        text.*.put("\r\n")
+    }
+}
+
+// The caller wants no more of it: its stream is given up at once (or its
+// place among those that wait). done is still called, unless it was.
+pub fn cancel(x: *Exchange) -> void { tell(x, true, 0, 255) }
+
+// COUNT bytes that data gave were read: so many more may come.
+pub fn consumed(x: *Exchange, count: usize) -> void { tell(x, false, count, 255) }
+
+// Another urgency (0 to 7).
+pub fn prioritize(x: *Exchange, urgency: u8, incremental: bool) -> void { tell(x, false, 0, (urgency & 7) * 2 + (if incremental { 1 } else { 0 })) }
+
+// The caller is done with X.
+pub fn release(x: *Exchange) -> void {
+    if @atomicRmw(u32, &x.*.references, sub, 1, acq_rel) != 1 { return }
+    const allocator = x.*.engine.*.allocator
+    x.*.text.free()
+    allocator.free(unsafe { @ptrCast([*]u8, x) }, @sizeOf(Exchange), 16)
+}
+
+fn tell(x: *Exchange, unwanted: bool, read: usize, wish: u8) -> void {
+    const e = x.*.engine
+    var wakes = false
+    lock(e)
+    if unwanted { x.*.unwanted = true }
+    if wish != 255 { x.*.wish = wish }
+    x.*.read += read
+    if !x.*.queued && (read == 0 || x.*.read >= TOLD) {
+        x.*.queued = true
+        _ = @atomicRmw(u32, &x.*.references, add, 1, monotonic)
+        x.*.command = null
+        if e.*.lastCommand == null {
+            e.*.firstCommand = x
+            wakes = true
+        } else {
+            e.*.lastCommand.?.*.command = x
+        }
+        e.*.lastCommand = x
+    }
+    unlock(e)
+    if wakes { poll.wakeUp(&e.*.wake) }
+}
+
+// Has RUN(ARGUMENT) called on a worker; false when there is none and
+// none can be made.
+pub fn work(e: *Engine, run_: fn(argument: usize) -> void, argument: usize) -> bool {
+    const memory = e.*.allocator.alloc(@sizeOf(Job), 16)
+    if memory == null { return false }
+    const job: *Job = unsafe { @ptrCast(*Job, memory.?) }
+    job.* = Job.{ .next = null, .run = run_, .argument = argument, .own = true }
+    if queue(e, job) { return true }
+    e.*.allocator.free(memory.?, @sizeOf(Job), 16)
+    return false
+}
+
+fn queue(e: *Engine, job: *Job) -> bool {
+    lock(e)
+    job.*.next = null
+    if e.*.lastJob == null { e.*.firstJob = job } else { e.*.lastJob.?.*.next = job }
+    e.*.lastJob = job
+    e.*.worked = now()
+    // A worker for it, if none sleeps that is not another job's already.
+    var jobs: usize = 0
+    var j = e.*.firstJob
+    while j != null && jobs <= e.*.idle {
+        jobs += 1
+        j = j.?.*.next
+    }
+    const make = jobs > e.*.idle && e.*.workers < WORKERS
+    if make { e.*.workers += 1 }
+    unlock(e)
+    if make && !e.*.threads.spawn(e.*.threads.context, Kind.worker) {
+        lock(e)
+        e.*.workers -= 1
+        // (Others will do it, if there are any.)
+        const alone = e.*.workers == 0
+        if alone { unqueue(e, job) }
+        unlock(e)
+        if alone { return false }
+    }
+    _ = @atomicRmw(u32, &e.*.signal, add, 1, release)
+    word.wake(shared(&e.*.signal), 1)
+    return true
+}
+
+fn unqueue(e: *Engine, job: *Job) -> void {
+    var before: ?*Job = null
+    var at = e.*.firstJob
+    while at != null && @intFromPtr(at.?) != @intFromPtr(job) {
+        before = at
+        at = at.?.*.next
+    }
+    if at == null { return }
+    if before == null { e.*.firstJob = job.*.next } else { before.?.*.next = job.*.next }
+    if job.*.next == null { e.*.lastJob = before }
+}
+
+// A worker's life; the thread is over when it returns.
+pub fn serve(e: *Engine) -> void {
+    var turns = turns_module.idle()
+    turns_module.beginAt(&turns, @arena().0, false)
+    while true {
+        lock(e)
+        const job = e.*.firstJob
+        if job != null {
+            e.*.firstJob = job.?.*.next
+            if e.*.firstJob == null { e.*.lastJob = null }
+            unlock(e)
+            const run_ = job.?.*.run
+            const argument = job.?.*.argument
+            if job.?.*.own { e.*.allocator.free(unsafe { @ptrCast([*]u8, job.?) }, @sizeOf(Job), 16) }
+            run_(argument)
+            turns_module.turnThread(&turns)
+            continue
+        }
+        if e.*.leaving > 0 {
+            e.*.leaving -= 1
+            e.*.workers -= 1
+            unlock(e)
+            return
+        }
+        e.*.idle += 1
+        const seen = @atomicLoad(u32, &e.*.signal, acquire)
+        unlock(e)
+        unsafe { word.wait(shared(&e.*.signal), seen) }
+        lock(e)
+        e.*.idle -= 1
+        unlock(e)
+    }
+}
+
+// COUNT of the workers may go.
+fn dismiss(e: *Engine, count: usize) -> void {
+    lock(e)
+    e.*.leaving = count
+    unlock(e)
+    _ = @atomicRmw(u32, &e.*.signal, add, 1, release)
+    word.wake(shared(&e.*.signal), 0x7fffffff)
+}
+
+// ---------------------------------------------------------------------------
+// The loop
+
+// The loop's life; the thread is over when it returns (after stop).
+pub fn run(e: *Engine) -> void {
+    var turns = turns_module.idle()
+    turns_module.beginAt(&turns, @arena().0, false)
+    while turn(e) { turns_module.turnThread(&turns) }
+}
+
+fn turn(e: *Engine) -> bool {
+    // What each connection waits for, and until when at most.
+    const set = &e.*.set
+    set.*.clear()
+    _ = set.*.add(e.*.wake.receiver, true, false)
+    var until: u64 = 0xffffffffffffffff
+    e.*.now = now()
+    var c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if !this.*.isOpen { continue }
+        const reads = !isFull(this)
+        this.*.place = set.*.add(this.*.fd, reads, hasOutput(this))
+        if reads && this.*.client != null && tls.hasBufferedInput(this.*.client.?) { until = 0 }
+        const next = deadline(this)
+        if next < until { until = next }
+        if !isIdle(this) && e.*.swept + SWEEP_MS < until { until = e.*.swept + SWEEP_MS }
+    }
+    if e.*.dirty != null { until = 0 }
+    if e.*.workers > STAY && e.*.worked + LEAVE_MS < until { until = e.*.worked + LEAVE_MS }
+    _ = set.*.wait(if until == 0xffffffffffffffff { -1 } else if until <= e.*.now { 0 } else { @bitCast(isize, @intCast(usize, until - e.*.now)) })
+    e.*.now = now()
+    if set.*.ready(0) { poll.woken(&e.*.wake) }
+    if e.*.stopping { return !windDown(e) }
+    takeCommands(e)
+    // What came.
+    c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if !this.*.isOpen { continue }
+        const ready = set.*.ready(this.*.place)
+        if ready { this.*.blocked = false }
+        if ready || (this.*.client != null && tls.hasBufferedInput(this.*.client.?)) { readFrom(e, this) }
+        if this.*.isOpen { watch(e, this) }
+    }
+    takeOpened(e)
+    if e.*.now >= e.*.swept + SWEEP_MS { sweep(e) }
+    if e.*.workers > STAY && e.*.now >= e.*.worked + LEAVE_MS {
+        dismiss(e, e.*.workers - STAY)
+        e.*.worked = e.*.now
+    }
+    dispatchAll(e)
+    c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if this.*.isOpen { writeTo(e, this) }
+    }
+    bury(e)
+    return true
+}
+
+// What the callers asked for since the last turn.
+fn takeCommands(e: *Engine) -> void {
+    lock(e)
+    var list = e.*.firstCommand
+    e.*.firstCommand = null
+    e.*.lastCommand = null
+    var x = list
+    while x != null {
+        const this = x.?
+        this.*.work = this.*.command
+        this.*.queued = false
+        this.*.takenUnwanted = this.*.unwanted
+        this.*.takenRead = this.*.read
+        this.*.takenWish = this.*.wish
+        this.*.read = 0
+        this.*.wish = 255
+        x = this.*.command
+    }
+    unlock(e)
+    while list != null {
+        const this = list.?
+        list = this.*.work
+        if this.*.state == State.fresh { admit(e, this) }
+        if this.*.state != State.over {
+            if this.*.takenRead > 0 { gaveBack(this, this.*.takenRead) }
+            if this.*.takenWish != 255 { reorder(e, this, this.*.takenWish >> 1, this.*.takenWish & 1 != 0) }
+            if this.*.takenUnwanted { stopExchange(e, this, Error.stopped) }
+        }
+        release(this)
+    }
+}
+
+fn admit(e: *Engine, x: *Exchange) -> void {
+    const o = originOf(e, x)
+    if o == null {
+        finish(e, x, plain(Error.noMemory))
+        return
+    }
+    if x.*.warms {
+        // (Nothing is there, and nobody asked for it yet.)
+        if o.?.*.connections == 0 && o.?.*.waits == 0 && mayOpen(e, o.?, 1) { _ = openOne(e, o.?) }
+        finish(e, x, plain(Error.none))
+        return
+    }
+    x.*.origin = o
+    enqueue(e, o.?, x, false)
+}
+
+fn plain(why: Error) -> Result { return Result.{ .why = why, .connectError = 0, .proxyStatus = 0, .trouble = null } }
+
+// The end of a request, said to the one who asked.
+fn finish(e: *Engine, x: *Exchange, result: Result) -> void {
+    var said = result
+    x.*.state = State.over
+    x.*.connection = null
+    x.*.stream = null
+    x.*.origin = null
+    x.*.handler.done(x.*.handler.context, &said)
+    release(x)
+}
+
+fn gaveBack(x: *Exchange, count: usize) -> void {
+    const read = if count > x.*.unread { x.*.unread } else { count }
+    x.*.unread -= read
+    if x.*.connection == null { return }
+    const c = x.*.connection.?
+    if c.*.isHttp2 { http2.consumed(&c.*.h2, x.*.stream, read) } else { c.*.heard = c.*.engine.*.now }
+}
+
+fn reorder(e: *Engine, x: *Exchange, urgency: u8, incremental: bool) -> void {
+    if x.*.urgency == urgency && x.*.incremental == incremental { return }
+    x.*.urgency = urgency
+    x.*.incremental = incremental
+    if x.*.state == State.waiting {
+        const o = x.*.origin.?
+        dequeue(o, x)
+        enqueue(e, o, x, false)
+    } else if x.*.stream != null {
+        http2.reprioritize(&x.*.connection.?.*.h2, x.*.stream.?, urgency, incremental)
+    }
+}
+
+// The request is given up, wherever it is.
+fn stopExchange(e: *Engine, x: *Exchange, why: Error) -> void {
+    if x.*.state == State.waiting {
+        dequeue(x.*.origin.?, x)
+    } else if x.*.connection != null {
+        const c = x.*.connection.?
+        if c.*.isHttp2 {
+            http2.cancel(&c.*.h2, x.*.stream.?)
+            http2.consumed(&c.*.h2, null, x.*.unread)
+            restIfIdle(e, c)
+        } else {
+            // (What is left of its answer is not worth waiting for.)
+            c.*.exchange = null
+            close(e, c)
+        }
+    }
+    finish(e, x, plain(why))
+}
+
+// It may be asked again: at the head of those as urgent.
+fn again(e: *Engine, x: *Exchange) -> void {
+    const o = x.*.origin.?
+    x.*.tries += 1
+    e.*.againCount += 1
+    x.*.connection = null
+    x.*.stream = null
+    enqueue(e, o, x, true)
+}
+
+// The connection was lost under a request that had no answer yet, or a
+// part of one.
+fn lost(e: *Engine, x: *Exchange, touched: bool) -> void {
+    const may = !x.*.headed && x.*.tries < TRIES && (!touched || (x.*.reused && isIdempotent(x.*.method)))
+    if may { again(e, x) } else { finish(e, x, plain(Error.receive)) }
+}
+
+fn isIdempotent(method: []const u8) -> bool { return message.isSafeMethod(method) || message.sameBytes(method, "PUT") || message.sameBytes(method, "DELETE") }
+
+// Requests that wait for their answer's head for too long; those that
+// have no connection, for whom there may be one now.
+fn sweep(e: *Engine) -> void {
+    e.*.swept = e.*.now
+    var c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if !this.*.isOpen || !this.*.isHttp2 { continue }
+        var s = this.*.h2.first
+        while s != null {
+            const x: *Exchange = unsafe { @ptrFromInt(*Exchange, s.?.*.user) }
+            s = s.?.*.next
+            if !x.*.headed && e.*.now >= x.*.began + HEAD_MS { stopExchange(e, x, Error.silent) }
+        }
+    }
+    // Origins nobody has been to for long, or too many.
+    var i: usize = 0
+    while i < BUCKETS {
+        var before: ?*Origin = null
+        var o = e.*.buckets[i]
+        while o != null {
+            const this = o.?
+            o = this.*.chain
+            if this.*.waits > 0 { touch(e, this) }
+            if this.*.connections == 0 && this.*.waits == 0 && !this.*.dirty && (e.*.origins > ORIGINS || e.*.now >= this.*.used + 3600000) {
+                if before == null { e.*.buckets[i] = this.*.chain } else { before.?.*.chain = this.*.chain }
+                freeOrigin(e, this)
+                e.*.origins -= 1
+            } else {
+                before = this
+            }
+        }
+        i += 1
+    }
+}
+
+// The engine stops: whether all is over.
+fn windDown(e: *Engine) -> bool {
+    takeCommands(e)
+    var i: usize = 0
+    while i < BUCKETS {
+        var o = e.*.buckets[i]
+        while o != null {
+            while o.?.*.first != null { stopExchange(e, o.?.*.first.?, Error.stopped) }
+            o = o.?.*.chain
+        }
+        i += 1
+    }
+    takeOpened(e)
+    var c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if !this.*.isOpen { continue }
+        if this.*.isHttp2 {
+            while this.*.h2.first != null { stopExchange(e, unsafe { @ptrFromInt(*Exchange, this.*.h2.first.?.*.user) }, Error.stopped) }
+        } else if this.*.exchange != null {
+            stopExchange(e, this.*.exchange.?, Error.stopped)
+        }
+        if this.*.isOpen { close(e, this) }
+    }
+    bury(e)
+    lock(e)
+    const quiet = e.*.firstCommand == null && e.*.arrived == null
+    unlock(e)
+    if e.*.opening > 0 || !quiet { return false }
+    dismiss(e, WORKERS)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Origins, and the requests that wait at them
+
+fn hashOf(x: *const Exchange) -> u64 {
+    var h: u64 = 14695981039346656037
+    for c in x.*.host { h = (h ^ @intCast(u64, c)) *% 1099511628211 }
+    h = (h ^ @intCast(u64, x.*.port)) *% 1099511628211
+    h = (h ^ (if x.*.https { 1 } else { 0 })) *% 1099511628211
+    for c in x.*.partition { h = (h ^ @intCast(u64, c)) *% 1099511628211 }
+    return h ^ (h >> 32)
+}
+
+fn sameProxy(a: ?*const proxy_module.Proxy, b: ?*const proxy_module.Proxy) -> bool {
+    if a == null || b == null { return a == null && b == null }
+    return @intFromPtr(a.?) == @intFromPtr(b.?)
+}
+
+fn originOf(e: *Engine, x: *const Exchange) -> ?*Origin {
+    const hash = hashOf(x)
+    const bucket = @intCast(usize, hash & (BUCKETS - 1))
+    var o = e.*.buckets[bucket]
+    while o != null {
+        const this = o.?
+        if this.*.hash == hash && this.*.https == x.*.https && this.*.port == x.*.port && message.sameBytes(this.*.host, x.*.host) && message.sameBytes(this.*.partition, x.*.partition) && sameProxy(this.*.proxy, x.*.proxy) {
+            this.*.used = e.*.now
+            return o
+        }
+        o = this.*.chain
+    }
+    const size = @sizeOf(Origin) + x.*.host.length + x.*.partition.length
+    const memory = e.*.allocator.alloc(size, 16)
+    if memory == null { return null }
+    const texts = memory.? + @sizeOf(Origin)
+    std.mem.copy(texts, x.*.host.pointer, x.*.host.length)
+    std.mem.copy(texts + x.*.host.length, x.*.partition.pointer, x.*.partition.length)
+    const this: *Origin = unsafe { @ptrCast(*Origin, memory.?) }
+    this.* = Origin.{ .chain = e.*.buckets[bucket], .hash = hash, .size = size, .https = x.*.https, .port = x.*.port, .proxy = x.*.proxy, .host = texts[0..x.*.host.length], .partition = texts[x.*.host.length..x.*.host.length + x.*.partition.length], .speaks = Speaks.unknown, .http1Only = !x.*.https || !e.*.speakHttp2, .first = null, .last = null, .waits = 0, .connections = 0, .opening = 0, .refusedUntil = 0, .used = e.*.now, .dirty = false, .nextDirty = null }
+    e.*.buckets[bucket] = this
+    e.*.origins += 1
+    return this
+}
+
+fn freeOrigin(e: *Engine, o: *Origin) -> void { e.*.allocator.free(unsafe { @ptrCast([*]u8, o) }, o.*.size, 16) }
+
+// It has something to give out, or a place for it.
+fn touch(e: *Engine, o: *Origin) -> void {
+    if o.*.dirty { return }
+    o.*.dirty = true
+    o.*.nextDirty = e.*.dirty
+    e.*.dirty = o
+}
+
+fn enqueue(e: *Engine, o: *Origin, x: *Exchange, ahead: bool) -> void {
+    var after = o.*.last
+    while after != null && (after.?.*.urgency > x.*.urgency || (ahead && after.?.*.urgency == x.*.urgency)) { after = after.?.*.previous }
+    x.*.previous = after
+    if after == null {
+        x.*.next = o.*.first
+        o.*.first = x
+    } else {
+        x.*.next = after.?.*.next
+        after.?.*.next = x
+    }
+    if x.*.next == null { o.*.last = x } else { x.*.next.?.*.previous = x }
+    x.*.state = State.waiting
+    o.*.waits += 1
+    touch(e, o)
+}
+
+fn dequeue(o: *Origin, x: *Exchange) -> void {
+    if x.*.previous == null { o.*.first = x.*.next } else { x.*.previous.?.*.next = x.*.next }
+    if x.*.next == null { o.*.last = x.*.previous } else { x.*.next.?.*.previous = x.*.previous }
+    x.*.previous = null
+    x.*.next = null
+    o.*.waits -= 1
+}
+
+fn dispatchAll(e: *Engine) -> void {
+    if e.*.starved && e.*.connections < CONNECTIONS && e.*.opening < OPENING {
+        // There is room again for whom there was none.
+        e.*.starved = false
+        var i: usize = 0
+        while i < BUCKETS {
+            var o = e.*.buckets[i]
+            while o != null {
+                if o.?.*.waits > 0 { touch(e, o.?) }
+                o = o.?.*.chain
+            }
+            i += 1
+        }
+    }
+    while e.*.dirty != null {
+        const o = e.*.dirty.?
+        e.*.dirty = o.*.nextDirty
+        o.*.dirty = false
+        dispatch(e, o)
+    }
+}
+
+// The origin's requests to its connections, and more connections if there
+// are not enough.
+fn dispatch(e: *Engine, o: *Origin) -> void {
+    while o.*.first != null {
+        const x = o.*.first.?
+        const c = connectionFor(e, o, x)
+        if c == null { break }
+        dequeue(o, x)
+        give(e, c.?, x)
+    }
+    while o.*.first != null && mayOpen(e, o, o.*.waits) {
+        if openOne(e, o) { continue }
+        if o.*.connections == 0 { failWaiting(e, o, plain(Error.noMemory)) }
+        break
+    }
+}
+
+fn failWaiting(e: *Engine, o: *Origin, result: Result) -> void {
+    while o.*.first != null {
+        const x = o.*.first.?
+        dequeue(o, x)
+        finish(e, x, result)
+    }
+}
+
+fn connectionFor(e: *Engine, o: *Origin, x: *Exchange) -> ?*Connection {
+    while true {
+        var best: ?*Connection = null
+        var c = e.*.first
+        while c != null {
+            const this = c.?
+            c = this.*.next
+            if !this.*.isOpen || @intFromPtr(this.*.origin) != @intFromPtr(o) { continue }
+            if this.*.isHttp2 {
+                if !o.*.http1Only && http2.takes(&this.*.h2) { return this }
+                continue
+            }
+            // (One that met the end of a kept connection gets a new one:
+            // the others may have come to theirs, too.)
+            if this.*.exchange != null || (this.*.served > 0 && (x.*.tries > 0 || (e.*.now >= this.*.since + FRESH_MS && !isIdempotent(x.*.method)))) { continue }
+            // (The one used last: the others may go.)
+            if best == null || this.*.since > best.?.*.since { best = this }
+        }
+        if best == null { return null }
+        // The server may have closed it since the loop looked.
+        readFrom(e, best.?)
+        if best.?.*.isOpen && !best.?.*.mute { return best }
+    }
+    return null
+}
+
+// Whether another connection may be opened for WANTED requests.
+fn mayOpen(e: *Engine, o: *Origin, wanted: usize) -> bool {
+    if o.*.opening >= wanted || (o.*.connections > 0 && e.*.now < o.*.refusedUntil) { return false }
+    if o.*.http1Only || o.*.speaks == Speaks.http1 {
+        // (An idle one that does not do for the request that waits makes
+        // room for one that does.)
+        if o.*.connections >= SIX && !makeRoom(e, o) { return false }
+    } else {
+        // One, which shows what the server speaks; another only for one
+        // that takes no more requests, ever or because the server allows
+        // it a few at once.
+        if o.*.opening > 0 { return false }
+        var taking: usize = 0
+        var c = e.*.first
+        while c != null {
+            const this = c.?
+            c = this.*.next
+            if this.*.isOpen && @intFromPtr(this.*.origin) == @intFromPtr(o) && (!this.*.isHttp2 || (http2.lives(&this.*.h2) && this.*.h2.maxStreams >= 16)) { return false }
+            taking += if @intFromPtr(this.*.origin) == @intFromPtr(o) { 1 } else { 0 }
+        }
+        if taking >= SIX { return false }
+    }
+    if e.*.opening >= OPENING || (e.*.connections >= CONNECTIONS && !makeRoom(e, null)) {
+        e.*.starved = true
+        return false
+    }
+    return true
+}
+
+// The connection idle for longest (of O's, or of all) is closed for
+// another.
+fn makeRoom(e: *Engine, o: ?*Origin) -> bool {
+    var oldest: ?*Connection = null
+    var c = e.*.first
+    while c != null {
+        const this = c.?
+        c = this.*.next
+        if this.*.isOpen && isIdle(this) && (o == null || @intFromPtr(this.*.origin) == @intFromPtr(o.?)) && (oldest == null || this.*.since < oldest.?.*.since) { oldest = this }
+    }
+    if oldest == null { return false }
+    close(e, oldest.?)
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Opening connections
+
+fn openOne(e: *Engine, o: *Origin) -> bool {
+    const memory = e.*.allocator.alloc(@sizeOf(Connection), 16)
+    if memory == null { return false }
+    const c: *Connection = unsafe { @ptrCast(*Connection, memory.?) }
+    c.*.engine = e
+    c.*.origin = o
+    c.*.link = null
+    c.*.job = Job.{ .next = null, .run = open, .argument = @intFromPtr(c), .own = false }
+    c.*.isOpen = false
+    c.*.isOver = false
+    c.*.fd = -1
+    c.*.client = null
+    c.*.isHttp2 = false
+    c.*.exchange = null
+    c.*.body = ""
+    c.*.served = 0
+    c.*.since = e.*.now
+    c.*.heard = e.*.now
+    c.*.pinged = 0
+    c.*.blocked = false
+    c.*.mute = false
+    c.*.place = 0
+    c.*.result = Error.none
+    http1.init(&c.*.reader, e.*.allocator)
+    c.*.out = buffer.init(e.*.allocator)
+    secure.noTrouble(&c.*.trouble)
+    if !queue(e, &c.*.job) {
+        e.*.allocator.free(memory.?, @sizeOf(Connection), 16)
+        return false
+    }
+    c.*.previous = e.*.last
+    c.*.next = null
+    if e.*.last == null { e.*.first = c } else { e.*.last.?.*.next = c }
+    e.*.last = c
+    e.*.connections += 1
+    e.*.opening += 1
+    e.*.openedCount += 1
+    o.*.connections += 1
+    o.*.opening += 1
+    return true
+}
+
+// On a worker: the connection made, and its TLS handshake.
+fn open(argument: usize) -> void {
+    const c: *Connection = unsafe { @ptrFromInt(*Connection, argument) }
+    const e = c.*.engine
+    const o = c.*.origin
+    const outcome = proxy_module.open(o.*.proxy, o.*.host, o.*.port, CONNECT_MS, &c.*.opened)
+    if outcome != proxy_module.Outcome.connected {
+        c.*.result = if outcome == proxy_module.Outcome.resolve { Error.resolve } else if outcome == proxy_module.Outcome.connect { Error.connect } else { Error.proxy }
+    } else {
+        c.*.fd = c.*.opened.fd
+        if o.*.https { handshake(e, c) }
+    }
+    lock(e)
+    c.*.link = e.*.arrived
+    e.*.arrived = c
+    unlock(e)
+    poll.wakeUp(&e.*.wake)
+}
+
+fn handshake(e: *Engine, c: *Connection) -> void {
+    const o = c.*.origin
+    if e.*.store == null {
+        c.*.trouble.failure = tls.Failure.internal
+    } else {
+        // (An issuer the server leaves out is fetched from no address
+        // nearer than the server's. A tunnel's other end is not known.)
+        var fetcher: issuers_module.Fetcher = undefined
+        issuers_module.init(&fetcher)
+        fetcher.server = if c.*.opened.tunnelled { issuers_module.Reach.public } else { issuers_module.reachOf(&c.*.opened.peer) }
+        var issuers: ?*issuers_module.Fetcher = null
+        if e.*.fetchIssuers { issuers = &fetcher }
+        const terms = secure.Terms.{ .store = e.*.store.?, .insecure = e.*.insecure, .issuers = issuers, .protocols = if o.*.http1Only { "\x08http/1.1" } else { "\x02h2\x08http/1.1" }, .timeoutMs = CONNECT_MS }
+        c.*.client = secure.open(e.*.allocator, c.*.fd, o.*.host, &terms, &c.*.trouble)
+    }
+    if c.*.client == null {
+        net.close(c.*.fd)
+        c.*.fd = -1
+        c.*.result = Error.tls
+        return
+    }
+    c.*.isHttp2 = !o.*.http1Only && message.sameBytes(tls.alpnProtocol(c.*.client.?), "h2")
+}
+
+// The connections the workers opened, or could not.
+fn takeOpened(e: *Engine) -> void {
+    lock(e)
+    var list = e.*.arrived
+    e.*.arrived = null
+    unlock(e)
+    while list != null {
+        const c = list.?
+        list = c.*.link
+        c.*.link = null
+        const o = c.*.origin
+        e.*.opening -= 1
+        o.*.opening -= 1
+        touch(e, o)
+        if c.*.result != Error.none {
+            const result = Result.{ .why = c.*.result, .connectError = c.*.opened.connectError, .proxyStatus = c.*.opened.status, .trouble = &c.*.trouble }
+            leave(e, c)
+            // Others may do; else nobody's request gets anywhere.
+            if o.*.connections > 0 { o.*.refusedUntil = e.*.now + REFUSED_MS } else { failWaiting(e, o, result) }
+            continue
+        }
+        c.*.isOpen = true
+        c.*.since = e.*.now
+        c.*.heard = e.*.now
+        if c.*.isHttp2 {
+            e.*.http2Count += 1
+            o.*.speaks = Speaks.http2
+            http2.init(&c.*.h2, e.*.allocator, http2.Events.{ .context = @intFromPtr(c), .head = streamHead, .data = streamData, .ended = streamEnded })
+        } else {
+            o.*.speaks = Speaks.http1
+        }
+        if e.*.stopping { close(e, c) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Connections
+
+fn isIdle(c: *const Connection) -> bool { return if c.*.isHttp2 { c.*.h2.streams == 0 } else { c.*.exchange == null } }
+
+// Whether it has more for the one who asked than he reads.
+fn isFull(c: *const Connection) -> bool { return !c.*.isHttp2 && c.*.exchange != null && c.*.exchange.?.*.unread >= UNREAD }
+
+fn hasOutput(c: *const Connection) -> bool {
+    if c.*.mute { return false }
+    if c.*.client != null && tls.hasPendingOutput(c.*.client.?) { return true }
+    // (HTTP/2's bodies wait for windows: what could go is in `out`.)
+    return if c.*.isHttp2 { c.*.h2.out.length() > 0 } else { c.*.out.length() > 0 || c.*.body.length > 0 }
+}
+
+// Until when it may stay as it is.
+fn deadline(c: *const Connection) -> u64 {
+    if c.*.isHttp2 {
+        if c.*.pinged != 0 { return c.*.pinged + PING_MS }
+        return if c.*.h2.streams == 0 { c.*.since + IDLE2_MS } else { c.*.heard + WAITING_MS }
+    }
+    if c.*.exchange == null { return c.*.since + keepFor(c) }
+    if isFull(c) { return 0xffffffffffffffff }
+    return c.*.heard + (if c.*.exchange.?.*.headed { BODY_MS } else { HEAD_MS })
+}
+
+// How long an HTTP/1.1 connection is kept idle: shorter than the server
+// says it keeps it.
+fn keepFor(c: *const Connection) -> u64 {
+    const said = @intCast(u64, c.*.reader.keepsFor) * 1000
+    if c.*.reader.keepsFor == 0 || said > IDLE1_MS { return IDLE1_MS }
+    return if said > 2000 { said - 1000 } else { said / 2 }
+}
+
+// Its deadline has come, or not.
+fn watch(e: *Engine, c: *Connection) -> void {
+    if c.*.pinged != 0 && c.*.heard > c.*.pinged { c.*.pinged = 0 }
+    if c.*.isHttp2 && c.*.h2.streams == 0 && !http2.lives(&c.*.h2) {
+        // (The server takes no more, and all it had are answered.)
+        close(e, c)
+        return
+    }
+    if e.*.now < deadline(c) { return }
+    if !c.*.isHttp2 {
+        if c.*.exchange != null { stopExchange(e, c.*.exchange.?, Error.silent) } else { close(e, c) }
+    } else if c.*.pinged != 0 {
+        broken(e, c)
+    } else if c.*.h2.streams == 0 {
+        close(e, c)
+    } else {
+        http2.ping(&c.*.h2)
+        c.*.pinged = e.*.now
+    }
+}
+
+fn restIfIdle(e: *Engine, c: *Connection) -> void {
+    if isIdle(c) { c.*.since = e.*.now }
+    touch(e, c.*.origin)
+}
+
+// Off the lists; its memory goes at the turn's end (whoever called may
+// still look at it).
+fn leave(e: *Engine, c: *Connection) -> void {
+    c.*.isOpen = false
+    c.*.isOver = true
+    if c.*.previous == null { e.*.first = c.*.next } else { c.*.previous.?.*.next = c.*.next }
+    if c.*.next == null { e.*.last = c.*.previous } else { c.*.next.?.*.previous = c.*.previous }
+    e.*.connections -= 1
+    c.*.origin.*.connections -= 1
+    touch(e, c.*.origin)
+    c.*.link = e.*.over
+    e.*.over = c
+}
+
+// A connection that has no request on it any more is closed.
+fn close(e: *Engine, c: *Connection) -> void {
+    if c.*.isHttp2 && !c.*.h2.dead { http2.goAway(&c.*.h2) }
+    // (What is left of a request of HTTP/1.1 is nobody's any more.)
+    if c.*.isHttp2 && !c.*.mute { _ = pushOut(c) }
+    if c.*.client != null {
+        tls.close(c.*.client.?)
+        const pending = tls.pendingOutput(c.*.client.?)
+        if !c.*.mute && !c.*.blocked && pending.length > 0 { _ = net.sendNow(c.*.fd, pending) }
+        secure.free(e.*.allocator, c.*.client.?)
+        c.*.client = null
+    }
+    net.close(c.*.fd)
+    leave(e, c)
+}
+
+// The memory of the connections that are over.
+fn bury(e: *Engine) -> void {
+    while e.*.over != null {
+        const c = e.*.over.?
+        e.*.over = c.*.link
+        if c.*.isHttp2 && c.*.result == Error.none { http2.free(&c.*.h2) }
+        http1.free(&c.*.reader)
+        c.*.out.free()
+        e.*.allocator.free(unsafe { @ptrCast([*]u8, c) }, @sizeOf(Connection), 16)
+    }
+}
+
+// The connection ended, or went wrong.
+fn broken(e: *Engine, c: *Connection) -> void {
+    if c.*.isHttp2 {
+        if !c.*.h2.seenSettings {
+            // It agreed on HTTP/2 and does not speak it.
+            c.*.origin.*.http1Only = true
+            c.*.origin.*.speaks = Speaks.http1
+        }
+        http2.abandon(&c.*.h2)
+    } else if c.*.exchange != null {
+        const x = c.*.exchange.?
+        const begun = http1.begun(&c.*.reader)
+        c.*.exchange = null
+        if http1.ended(&c.*.reader) == http1.Got.end { finish(e, x, plain(Error.none)) } else if begun { finish(e, x, plain(Error.receive)) } else { lost(e, x, true) }
+    }
+    close(e, c)
+}
+
+// A request on a connection that takes it.
+fn give(e: *Engine, c: *Connection, x: *Exchange) -> void {
+    x.*.connection = c
+    x.*.state = State.running
+    x.*.began = e.*.now
+    x.*.reused = c.*.served > 0
+    c.*.served += 1
+    if c.*.isHttp2 {
+        const request = http2.Request.{ .method = x.*.method, .scheme = if x.*.https { "https" } else { "http" }, .authority = x.*.authority, .path = x.*.target, .lines = x.*.lines, .body = x.*.body, .urgency = x.*.urgency, .incremental = x.*.incremental }
+        if c.*.pinged == 0 && e.*.now >= c.*.heard + QUIET_MS {
+            http2.ping(&c.*.h2)
+            c.*.pinged = e.*.now
+        }
+        x.*.stream = http2.open(&c.*.h2, @intFromPtr(x), &request)
+        if x.*.stream == null {
+            again(e, x)
+            broken(e, c)
+        }
+        return
+    }
+    c.*.exchange = x
+    c.*.heard = e.*.now
+    http1.expect(&c.*.reader, x.*.method)
+    const sink = c.*.out.sink()
+    message.writeRequestLine(sink, x.*.method, x.*.target, message.Version.http11)
+    message.writeHeader(sink, "Host", x.*.authority)
+    message.writeHeader(sink, "Connection", "keep-alive")
+    headers.put(sink, x.*.lines)
+    message.writeHeadEnd(sink)
+    c.*.body = x.*.body
+    if c.*.out.failed {
+        c.*.exchange = null
+        finish(e, x, plain(Error.noMemory))
+        close(e, c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bytes in
+
+// What the connection has received, as much as is its share.
+fn readFrom(e: *Engine, c: *Connection) -> void {
+    var share = SHARE
+    while c.*.isOpen && share > 0 && !isFull(c) {
+        if c.*.client == null {
+            const got = net.receiveNow(c.*.fd, e.*.scratch, SCRATCH)
+            if got == net.EAGAIN || got == net.EINTR { return }
+            if got <= 0 {
+                broken(e, c)
+                return
+            }
+            const count = @intCast(usize, got)
+            share = if count > share { 0 } else { share - count }
+            c.*.heard = e.*.now
+            take(e, c, e.*.scratch[0..count])
+            continue
+        }
+        const client = c.*.client.?
+        if !tls.hasBufferedInput(client) {
+            const room = tls.inputRoom(client)
+            const got = net.receiveNow(c.*.fd, tls.inputSpace(client), room)
+            if got == net.EAGAIN || got == net.EINTR { return }
+            if got <= 0 {
+                broken(e, c)
+                return
+            }
+            tls.inputAdded(client, @intCast(usize, got))
+            c.*.heard = e.*.now
+        }
+        while c.*.isOpen && share > 0 && !isFull(c) {
+            const state = tls.process(client)
+            const count = tls.read(client, e.*.scratch, SCRATCH)
+            if count == 0 {
+                if state != tls.State.connected {
+                    broken(e, c)
+                    return
+                }
+                break
+            }
+            share = if count > share { 0 } else { share - count }
+            take(e, c, e.*.scratch[0..count])
+        }
+    }
+}
+
+// Bytes of the connection's protocol.
+fn take(e: *Engine, c: *Connection, bytes: []const u8) -> void {
+    if c.*.isHttp2 {
+        http2.received(&c.*.h2, bytes, e.*.now)
+        if c.*.h2.dead { broken(e, c) }
+        return
+    }
+    var at: usize = 0
+    while c.*.isOpen {
+        if c.*.exchange == null {
+            // Nobody asked for more than line ends.
+            while at < bytes.length && (bytes[at] == 13 || bytes[at] == 10) { at += 1 }
+            if at < bytes.length { close(e, c) }
+            return
+        }
+        const x = c.*.exchange.?
+        var piece: []const u8 = ""
+        const got = http1.next(&c.*.reader, bytes, &at, &piece)
+        if got == http1.Got.more { return }
+        if got == http1.Got.head {
+            x.*.headed = true
+            const head = http1.head(&c.*.reader)
+            const lineEnd = message.firstLineEnd(head)
+            var line: message.StatusLine = undefined
+            _ = message.parseStatusLine(head[0..lineEnd], &line)
+            // (Its lines, without the blank one.)
+            var end = head.length
+            if end > 0 { end -= 1 }
+            if end > 0 && head[end - 1] == 13 { end -= 1 }
+            if !x.*.handler.head(x.*.handler.context, c.*.reader.status, line.phrase, if end > lineEnd + 1 { head[lineEnd + 1..end] } else { "" }) { stopExchange(e, x, Error.stopped) }
+        } else if got == http1.Got.data {
+            x.*.unread += piece.length
+            x.*.handler.data(x.*.handler.context, piece)
+        } else {
+            // (An answer before the request was all sent: its rest would
+            // be read as the next one.)
+            const keeps = got == http1.Got.end && c.*.reader.keeps && c.*.body.length == 0 && c.*.out.length() == 0
+            c.*.exchange = null
+            finish(e, x, plain(if got == http1.Got.end { Error.none } else { Error.malformed }))
+            if keeps { restIfIdle(e, c) } else { close(e, c) }
+        }
+    }
+}
+
+// HTTP/2's streams: what http2 says of them.
+fn streamHead(context: usize, user: usize, status: u32, lines: []const u8, last: bool) -> bool {
+    const x: *Exchange = unsafe { @ptrFromInt(*Exchange, user) }
+    x.*.headed = true
+    if x.*.handler.head(x.*.handler.context, status, "", lines) { return true }
+    const c: *Connection = unsafe { @ptrFromInt(*Connection, context) }
+    finish(c.*.engine, x, plain(Error.stopped))
+    touch(c.*.engine, c.*.origin)
+    return false
+}
+
+fn streamData(context: usize, user: usize, bytes: []const u8) -> void {
+    const x: *Exchange = unsafe { @ptrFromInt(*Exchange, user) }
+    x.*.unread += bytes.length
+    x.*.handler.data(x.*.handler.context, bytes)
+}
+
+fn streamEnded(context: usize, user: usize, ending: http2.Ending, code: u32) -> void {
+    const c: *Connection = unsafe { @ptrFromInt(*Connection, context) }
+    const x: *Exchange = unsafe { @ptrFromInt(*Exchange, user) }
+    const e = c.*.engine
+    x.*.stream = null
+    // (What is still to be read of it holds nobody up.)
+    if x.*.unread > 0 { http2.consumed(&c.*.h2, null, x.*.unread) }
+    if ending == http2.Ending.done {
+        finish(e, x, plain(Error.none))
+    } else if ending == http2.Ending.refused || ending == http2.Ending.http11 {
+        if ending == http2.Ending.http11 {
+            c.*.origin.*.http1Only = true
+            c.*.origin.*.speaks = Speaks.http1
+        }
+        lost(e, x, false)
+    } else if ending == http2.Ending.lost {
+        lost(e, x, c.*.h2.seenSettings)
+    } else {
+        finish(e, x, plain(if ending == http2.Ending.malformed { Error.malformed } else { Error.receive }))
+    }
+    restIfIdle(e, c)
+}
+
+// ---------------------------------------------------------------------------
+// Bytes out
+
+fn writeTo(e: *Engine, c: *Connection) -> void {
+    if c.*.blocked || c.*.mute { return }
+    if pushOut(c) { return }
+    // The socket takes nothing any more. An answer may still be there (a
+    // server that refuses a body says so and closes).
+    c.*.mute = true
+    if c.*.isHttp2 || c.*.exchange == null { broken(e, c) }
+}
+
+// Sends what there is to send, as far as the socket takes it; false when
+// it is broken.
+fn pushOut(c: *Connection) -> bool {
+    while true {
+        if c.*.isHttp2 { http2.pump(&c.*.h2) }
+        const out = if c.*.isHttp2 { &c.*.h2.out } else { &c.*.out }
+        // An HTTP/1.1 request's head and the first of its body go in one
+        // piece.
+        if !c.*.isHttp2 && c.*.body.length > 0 && out.*.length() < 4096 {
+            const some = if c.*.body.length > 16384 { 16384 } else { c.*.body.length }
+            out.*.put(c.*.body[0..some])
+            if out.*.failed { return false }
+            c.*.body = c.*.body[some..c.*.body.length]
+        }
+        var pending = out.*.bytes()
+        if c.*.client != null {
+            const client = c.*.client.?
+            if pending.length > 0 { out.*.drop(tls.write(client, pending.pointer, pending.length)) }
+            pending = tls.pendingOutput(client)
+        }
+        if pending.length == 0 { return true }
+        const sent = net.sendNow(c.*.fd, pending)
+        if sent == net.EAGAIN || sent == net.EINTR {
+            c.*.blocked = true
+            return true
+        }
+        if sent <= 0 { return false }
+        c.*.heard = c.*.engine.*.now
+        if c.*.client != null { tls.outputSent(c.*.client.?, @intCast(usize, sent)) } else { out.*.drop(@intCast(usize, sent)) }
+    }
+    return true
+}

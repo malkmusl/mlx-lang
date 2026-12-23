@@ -1,0 +1,642 @@
+// std.http.engine against servers in processes of their own
+// (tests/support/http_server.mlx): HTTP/1.1 over plain sockets, HTTP/2
+// and HTTP/1.1 over TLS, one that agrees on HTTP/2 and does not speak
+// it. What is held here:
+//
+//   - connections are shared: requests after one another on one, forty at
+//     once on six (HTTP/1.1) or one (HTTP/2), partitions apart;
+//   - a connection the server closed is replaced without a word, a POST
+//     that may have been done is not repeated; one kept no longer than
+//     the server said;
+//   - HTTP/2's refusals: REFUSED_STREAM and GOAWAY asked again,
+//     HTTP_1_1_REQUIRED and a server that speaks no HTTP/2 over HTTP/1.1;
+//     a server that takes two requests at a time gets no more;
+//   - three hundred small answers, while an answer without end is read by
+//     nobody: it holds up nothing but itself, and is given up at once
+//     when it is not wanted any more;
+//   - urgent requests before the others;
+//   - uploads of 3 MB, an answer before one has been sent, HEAD, cookies'
+//     lines as they came;
+//   - failures: nobody there, a certificate of an unknown root (in
+//     words), an answer cut short, one that is no HTTP; and stop, which
+//     ends what is on its way and leaves no memory behind.
+//
+// Exits 13 when every check holds, else the number of the first check
+// that failed.
+const std = @import("std")
+const net = @import("std.net")
+const x509 = @import("std.x509")
+const engine = @import("std.http.engine")
+const secure = @import("std.http.secure")
+const buffer = @import("std.http.buffer")
+const headers = @import("std.http.headers")
+const thread = @import("std.thread")
+const crash = @import("std.crash")
+const tls_server = @import("std.tls.server")
+const certs = @import("../tools/http-test-server/certs.mlx")
+const server = @import("./support/http_server.mlx")
+const process = std.linux.process
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var i: usize = 0
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn has(text: []const u8, part: []const u8) -> bool {
+    var i: usize = 0
+    while i + part.length <= text.length {
+        if same(text[i..i + part.length], part) { return true }
+        i += 1
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// The engine's threads, std.thread's
+
+var threads: [80]thread.RawThread = undefined
+var threadCount: u32 = 0
+
+fn loopThread(argument: usize) -> void { engine.run(unsafe { @ptrFromInt(*engine.Engine, argument) }) }
+fn workerThread(argument: usize) -> void { engine.serve(unsafe { @ptrFromInt(*engine.Engine, argument) }) }
+
+fn spawn(context: usize, kind: engine.Kind) -> bool {
+    const at = @intCast(usize, @atomicRmw(u32, &threadCount, add, 1, seq_cst))
+    if at >= 80 { return false }
+    return unsafe { thread.spawnRawInto(thread.Start.default(if kind == engine.Kind.loop { loopThread } else { workerThread }, context), &threads[at]) } == thread.Spawned.started
+}
+
+fn joinThreads() -> void {
+    var i: usize = 0
+    while i < @intCast(usize, @atomicLoad(u32, &threadCount, seq_cst)) {
+        threads[i].join()
+        i += 1
+    }
+    @atomicStore(u32, &threadCount, 0, seq_cst)
+}
+
+// ---------------------------------------------------------------------------
+// An allocator that counts what it gave and did not get back
+
+var held: usize = 0
+
+fn countedAlloc(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    _ = @atomicRmw(usize, &held, add, length, seq_cst)
+    return std.heap.allocator().alloc(length, alignment)
+}
+fn countedResize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> bool { return false }
+fn countedRemap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, newLength: usize) -> ?[*]u8 { return null }
+fn countedFree(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
+    _ = @atomicRmw(usize, &held, sub, length, seq_cst)
+    std.heap.allocator().free(memory, length, alignment)
+}
+fn counted() -> std.allocator.Allocator { return std.allocator.Allocator.{ .context = unsafe { @ptrCast(*anyopaque, &held) }, .allocFn = countedAlloc, .resizeFn = countedResize, .remapFn = countedRemap, .freeFn = countedFree } }
+
+// ---------------------------------------------------------------------------
+// One who asks
+
+const Asked = struct {
+    exchange: ?*engine.Exchange
+    // Whether the body is read as it comes; else only counted.
+    reads: bool
+    status: u32
+    lines: buffer.Buffer
+    phrase: buffer.Buffer
+    body: buffer.Buffer
+    count: usize
+    // The body was /bytes'.
+    right: bool
+    why: engine.Error
+    words: buffer.Buffer
+    ended: u32
+    // When it ended: the how manyeth.
+    place: u32
+}
+
+var ends: u32 = 0
+
+fn onHead(context: usize, status: u32, phrase: []const u8, lines: []const u8) -> bool {
+    const a: *Asked = unsafe { @ptrFromInt(*Asked, context) }
+    a.*.status = status
+    a.*.phrase.put(phrase)
+    a.*.lines.put(lines)
+    return status != 404 || !has(lines, "unwanted")
+}
+
+fn onData(context: usize, bytes: []const u8) -> void {
+    const a: *Asked = unsafe { @ptrFromInt(*Asked, context) }
+    var i: usize = 0
+    while i < bytes.length && a.*.right {
+        if bytes[i] != server.patternAt(a.*.count + i) { a.*.right = false }
+        i += 1
+    }
+    a.*.count += bytes.length
+    if a.*.body.length() < 65536 { a.*.body.put(bytes) }
+    if a.*.reads { engine.consumed(a.*.exchange.?, bytes.length) }
+}
+
+fn onDone(context: usize, result: *const engine.Result) -> void {
+    const a: *Asked = unsafe { @ptrFromInt(*Asked, context) }
+    a.*.why = result.*.why
+    if result.*.trouble != null {
+        var text: [256]u8 = undefined
+        a.*.words.put(text[0..secure.words(result.*.trouble.?, &text, 256)])
+    }
+    a.*.place = @atomicRmw(u32, &ends, add, 1, seq_cst)
+    @atomicStore(u32, &a.*.ended, 1, release)
+}
+
+fn prepare(a: *Asked) -> void {
+    const allocator = std.heap.allocator()
+    a.* = Asked.{ .exchange = null, .reads = true, .status = 0, .lines = buffer.init(allocator), .phrase = buffer.init(allocator), .body = buffer.init(allocator), .count = 0, .right = true, .why = engine.Error.none, .words = buffer.init(allocator), .ended = 0, .place = 0 }
+}
+
+const Site = struct {
+    e: *engine.Engine
+    base: []const u8
+    partition: []const u8
+}
+
+fn urlOf(site: *const Site, path: []const u8, out: *buffer.Buffer) -> void {
+    out.*.put(site.*.base)
+    out.*.put(path)
+}
+
+fn ask(site: *const Site, method: []const u8, path: []const u8, body: []const u8, urgency: u8, a: *Asked) -> bool {
+    var url = buffer.init(std.heap.allocator())
+    urlOf(site, path, &url)
+    var r = engine.Request.get(url.bytes(), engine.Handler.{ .context = @intFromPtr(a), .head = onHead, .data = onData, .done = onDone })
+    r.method = method
+    r.body = body
+    r.hasBody = same(method, "POST") || same(method, "PUT")
+    r.partition = site.*.partition
+    r.urgency = urgency
+    r.lines = "User-Agent: test\r\nCookie: c=3; d=4\r\nHost: nonsense\r\n"
+    const why = engine.start(site.*.e, &r, &a.*.exchange)
+    url.free()
+    // (It may have ended already.)
+    if why != engine.Error.none { a.*.why = why }
+    return why == engine.Error.none
+}
+
+// Whether it ended within MS.
+fn endedIn(a: *Asked, ms: usize) -> bool {
+    var left = ms
+    while @atomicLoad(u32, &a.*.ended, acquire) == 0 {
+        if left == 0 { return false }
+        _ = std.time.sleepNanoseconds(1000000)
+        left -= 1
+    }
+    return true
+}
+
+fn drop(a: *Asked) -> void {
+    if a.*.exchange != null { engine.release(a.*.exchange.?) }
+    a.*.exchange = null
+    a.*.lines.free()
+    a.*.phrase.free()
+    a.*.body.free()
+    a.*.words.free()
+}
+
+// A request answered with STATUS and TEXT.
+fn gives(site: *const Site, method: []const u8, path: []const u8, body: []const u8, status: u32, text: []const u8) -> bool {
+    var a: Asked = undefined
+    prepare(&a)
+    if !ask(site, method, path, body, 3, &a) { return false }
+    const ok = endedIn(&a, 20000) && a.why == engine.Error.none && a.status == status && same(a.body.bytes(), text)
+    if !ok { say(path, &a) }
+    if @atomicLoad(u32, &a.ended, acquire) != 0 { drop(&a) }
+    return ok
+}
+
+fn say(path: []const u8, a: *Asked) -> void {
+    _ = std.io.eprint(path)
+    _ = std.io.eprint(": status ")
+    var t = buffer.init(std.heap.allocator())
+    t.putDecimal(@intCast(u64, a.*.status))
+    t.put(" why ")
+    t.putDecimal(@intCast(u64, @intFromEnum(a.*.why)))
+    t.put(" bytes ")
+    t.putDecimal(@intCast(u64, a.*.count))
+    t.put(" ended ")
+    t.putDecimal(@intCast(u64, @atomicLoad(u32, &a.*.ended, acquire)))
+    t.put(" ")
+    t.put(a.*.words.bytes())
+    _ = std.io.eprintln(t.bytes())
+    t.free()
+}
+
+// A request that fails for WHY.
+fn fails(site: *const Site, method: []const u8, path: []const u8, body: []const u8, why: engine.Error, words: []const u8) -> bool {
+    var a: Asked = undefined
+    prepare(&a)
+    if !ask(site, method, path, body, 3, &a) { return false }
+    const ok = endedIn(&a, 20000) && a.why == why && has(a.words.bytes(), words)
+    if !ok { say(path, &a) }
+    if @atomicLoad(u32, &a.ended, acquire) != 0 { drop(&a) }
+    return ok
+}
+
+fn many(count: usize) -> [*]Asked {
+    const memory = std.heap.allocator().alloc(count * @sizeOf(Asked), 16)
+    const all: [*]Asked = unsafe { @ptrCast([*]Asked, memory.?) }
+    var i: usize = 0
+    while i < count {
+        prepare(&all[i])
+        i += 1
+    }
+    return all
+}
+
+fn freeMany(all: [*]Asked, count: usize) -> void {
+    var i: usize = 0
+    while i < count {
+        drop(&all[i])
+        i += 1
+    }
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, all) }, count * @sizeOf(Asked), 16)
+}
+
+// COUNT requests for /bytes/N of different N at once, all right.
+fn crowd(site: *const Site, count: usize, within: usize) -> bool {
+    const all = many(count)
+    var i: usize = 0
+    var ok = true
+    while i < count {
+        var path = buffer.init(std.heap.allocator())
+        path.put("/bytes/")
+        path.putDecimal(@intCast(u64, i * 97 % 20000))
+        if !ask(site, "GET", path.bytes(), "", 3, &all[i]) { return false }
+        path.free()
+        i += 1
+    }
+    i = 0
+    while i < count {
+        if !endedIn(&all[i], within) || all[i].why != engine.Error.none || !all[i].right || all[i].count != i * 97 % 20000 {
+            if ok { say("crowd", &all[i]) }
+            ok = false
+        }
+        i += 1
+    }
+    if ok { freeMany(all, count) }
+    return ok
+}
+
+// ---------------------------------------------------------------------------
+
+fn putBase(out: *buffer.Buffer, scheme: []const u8, port: u16) -> void {
+    out.*.put(scheme)
+    out.*.put("://127.0.0.1:")
+    out.*.putDecimal(@intCast(u64, port))
+}
+
+const Served = struct {
+    shared: *server.Counters
+    pid: isize
+    base: buffer.Buffer
+}
+
+fn serve(kind: server.Kind, chain: [*]const tls_server.Certificate, seed: [*]const u8, keeps: u32, streams: u32, out: *Served) -> bool {
+    const any = net.ipv4(127, 0, 0, 1, 0)
+    const listener = net.listen(&any, 128)
+    var bound: net.Address = undefined
+    if listener < 0 || !net.localAddress(listener, &bound) { return false }
+    out.*.shared = server.counters()
+    const settings = server.Settings.{ .kind = kind, .chain = chain, .seed = seed, .shared = out.*.shared, .keeps = keeps, .streams = streams }
+    out.*.pid = server.begin(listener, &settings)
+    net.close(listener)
+    out.*.base = buffer.init(std.heap.allocator())
+    putBase(&out.*.base, if kind == server.Kind.plain { "http" } else { "https" }, bound.port)
+    return out.*.pid > 0
+}
+
+fn http1Checks(e: *engine.Engine, plain: *Served, brief: *Served) -> u8 {
+    const c = plain.*.shared
+    const site = Site.{ .e = e, .base = plain.*.base.bytes(), .partition = "" }
+    // One after the other: one connection.
+    if !gives(&site, "GET", "/slow/0", "", 200, "slow") || !gives(&site, "GET", "/none", "", 404, "none") || !gives(&site, "POST", "/sum", "abc", 200, "3 294") || !gives(&site, "POST", "/sum", "", 200, "0 0") || !gives(&site, "HEAD", "/none", "", 404, "") { return 20 }
+    if server.read(&c.*.accepted) != 1 { return 21 }
+    // Forty at once: six connections, and no more.
+    if !crowd(&site, 40, 20000) { return 22 }
+    if server.read(&c.*.accepted) > 6 || server.read(&c.*.most) > 6 { return 23 }
+    // Another partition: a connection of its own.
+    const before = server.read(&c.*.accepted)
+    const other = Site.{ .e = e, .base = plain.*.base.bytes(), .partition = "other.example" }
+    if !gives(&other, "GET", "/slow/0", "", 200, "slow") || server.read(&c.*.accepted) != before + 1 { return 24 }
+    // What the server sees.
+    {
+        var a: Asked = undefined
+        prepare(&a)
+        if !ask(&site, "GET", "/echo", "", 3, &a) || !endedIn(&a, 20000) { return 25 }
+        const text = a.body.bytes()
+        if !has(text, "GET /echo HTTP/1.1\r\nHost: 127.0.0.1:") || !has(text, "Cookie: c=3; d=4\r\n") || !has(text, "User-Agent: test\r\n") || has(text, "nonsense") { return 26 }
+        if !same(a.phrase.bytes(), "Fine") || !has(a.lines.bytes(), "Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2\r\n") || has(a.lines.bytes(), "HTTP/1.1") || has(a.lines.bytes(), "\r\n\r\n") { return 27 }
+        drop(&a)
+    }
+    // A kept connection the server closes instead of answering: a GET is
+    // asked again, a POST is not.
+    if !gives(&site, "GET", "/fickle", "", 200, "fresh") { return 28 }
+    if !fails(&site, "POST", "/fickle", "once", engine.Error.receive, "") { return 29 }
+    // One closed after an answer, without a word: the next request goes
+    // on another.
+    var i: usize = 0
+    while i < 6 {
+        if !gives(&site, if i % 2 == 0 { "GET" } else { "POST" }, "/last", "", 200, "last") { return 30 }
+        i += 1
+    }
+    // Large ones, up and down.
+    {
+        const size: usize = 3000000
+        const memory = std.heap.allocator().alloc(size, 16).?
+        var sum: u64 = 0
+        i = 0
+        while i < size {
+            memory[i] = server.patternAt(i)
+            sum += @intCast(u64, memory[i])
+            i += 1
+        }
+        var text = buffer.init(std.heap.allocator())
+        text.putDecimal(@intCast(u64, size))
+        text.put(" ")
+        text.putDecimal(sum)
+        if !gives(&site, "POST", "/sum", memory[0..size], 200, text.bytes()) { return 31 }
+        // Refused before it was all sent: the answer is told.
+        if !gives(&site, "POST", "/large", memory[0..size], 413, "too large") { return 32 }
+        text.free()
+        std.heap.allocator().free(memory, size, 16)
+        var a: Asked = undefined
+        prepare(&a)
+        if !ask(&site, "GET", "/bytes/9000000", "", 3, &a) || !endedIn(&a, 20000) || a.count != 9000000 || !a.right { return 33 }
+        drop(&a)
+    }
+    if !fails(&site, "GET", "/cut", "", engine.Error.receive, "") { return 34 }
+    if !fails(&site, "GET", "/garbage", "", engine.Error.malformed, "") { return 35 }
+    // Six that are not answered: a seventh waits, is given up, and one
+    // more gets its turn when one of the six is given up.
+    {
+        const all = many(8)
+        i = 0
+        while i < 8 {
+            if !ask(&site, "GET", if i < 6 { "/never" } else { "/slow/0" }, "", 3, &all[i]) { return 36 }
+            i += 1
+        }
+        if endedIn(&all[7], 200) || endedIn(&all[6], 0) { return 37 }
+        engine.cancel(all[6].exchange.?)
+        if !endedIn(&all[6], 5000) || all[6].why != engine.Error.stopped { return 38 }
+        engine.cancel(all[0].exchange.?)
+        if !endedIn(&all[0], 5000) || !endedIn(&all[7], 5000) || all[7].why != engine.Error.none { return 39 }
+        i = 1
+        while i < 6 {
+            engine.cancel(all[i].exchange.?)
+            if !endedIn(&all[i], 5000) { return 40 }
+            i += 1
+        }
+        freeMany(all, 8)
+    }
+    // Urgent ones first: six are busy, twelve wait, then come two that
+    // cannot.
+    {
+        const all = many(20)
+        i = 0
+        while i < 20 {
+            if !ask(&site, "GET", "/slow/60", "", if i < 6 { 3 } else if i < 18 { 5 } else { 1 }, &all[i]) { return 41 }
+            i += 1
+        }
+        // (One that waits longest is wanted more, too.)
+        engine.prioritize(all[17].exchange.?, 0, false)
+        i = 0
+        while i < 20 {
+            if !endedIn(&all[i], 5000) { return 41 }
+            i += 1
+        }
+        i = 7
+        while i < 17 {
+            if all[i].place < all[17].place || all[i].place < all[18].place || all[i].place < all[19].place { return 42 }
+            i += 1
+        }
+        freeMany(all, 20)
+    }
+    // A server that keeps connections for two seconds: closed before it
+    // does.
+    {
+        const short = Site.{ .e = e, .base = brief.*.base.bytes(), .partition = "" }
+        if !gives(&short, "GET", "/slow/0", "", 200, "slow") { return 43 }
+        i = 0
+        while server.read(&brief.*.shared.*.alive) != 0 && i < 1900 {
+            _ = std.time.sleepNanoseconds(1000000)
+            i += 1
+        }
+        if i < 500 || i >= 1900 { return 44 }
+    }
+    return 0
+}
+
+fn http2Checks(e: *engine.Engine, https: *Served, liar: *Served, few: *Served) -> u8 {
+    const c = https.*.shared
+    const site = Site.{ .e = e, .base = https.*.base.bytes(), .partition = "" }
+    const opened = e.*.http2Count
+    // The first ones, all at once: one connection.
+    if !crowd(&site, 40, 20000) { return 50 }
+    if server.read(&c.*.accepted) != 1 || e.*.http2Count != opened + 1 { return 51 }
+    if !gives(&site, "GET", "/none", "", 404, "none") || !gives(&site, "HEAD", "/bytes/0", "", 200, "") || !gives(&site, "POST", "/sum", "abc", 200, "3 294") || !gives(&site, "POST", "/sum", "", 200, "0 0") { return 52 }
+    {
+        var a: Asked = undefined
+        prepare(&a)
+        if !ask(&site, "GET", "/echo", "", 1, &a) || !endedIn(&a, 20000) { return 53 }
+        const text = a.body.bytes()
+        if !has(text, ":method: GET\r\n") || !has(text, ":authority: 127.0.0.1:") || !has(text, "cookie: c=3\r\ncookie: d=4\r\n") || !has(text, "priority: u=1\r\n") || has(text, "nonsense") || has(text, "connection") { return 54 }
+        if !has(a.lines.bytes(), "set-cookie: a=1; Path=/\r\nset-cookie: b=2\r\n") { return 55 }
+        drop(&a)
+    }
+    // An answer without end that nobody reads, and three hundred small
+    // ones beside it.
+    {
+        var endless: Asked = undefined
+        prepare(&endless)
+        endless.reads = false
+        if !ask(&site, "GET", "/endless", "", 3, &endless) { return 56 }
+        var waited: usize = 0
+        while server.read(&c.*.endless) < 1000000 && waited < 10000 {
+            _ = std.time.sleepNanoseconds(1000000)
+            waited += 1
+        }
+        if !crowd(&site, 300, 20000) { return 57 }
+        if server.read(&c.*.accepted) != 1 { return 58 }
+        // It stopped at its window.
+        const sent = server.read(&c.*.endless)
+        if sent < 1000000 || sent > 6291456 { return 59 }
+        if endedIn(&endless, 0) { return 60 }
+        // Read some, more comes.
+        engine.consumed(endless.exchange.?, 4000000)
+        waited = 0
+        while server.read(&c.*.endless) <= sent && waited < 5000 {
+            _ = std.time.sleepNanoseconds(1000000)
+            waited += 1
+        }
+        if server.read(&c.*.endless) <= sent { return 61 }
+        engine.cancel(endless.exchange.?)
+        if !endedIn(&endless, 5000) || endless.why != engine.Error.stopped { return 62 }
+        waited = 0
+        while server.read(&c.*.cancelled) != 1 && waited < 5000 {
+            _ = std.time.sleepNanoseconds(1000000)
+            waited += 1
+        }
+        if server.read(&c.*.cancelled) != 1 { return 63 }
+        drop(&endless)
+    }
+    // Refused twice, and GOAWAY twice: asked again, a POST too.
+    if !gives(&site, "GET", "/refuse/2", "", 200, "taken") { return 64 }
+    @atomicStore(u32, &c.*.turned, 0, seq_cst)
+    if !gives(&site, "POST", "/goaway/2", "", 200, "taken") { return 65 }
+    @atomicStore(u32, &c.*.turned, 0, seq_cst)
+    // Refused for ever: it ends.
+    if !fails(&site, "GET", "/refuse/100", "", engine.Error.receive, "") { return 66 }
+    // GOAWAY after an answer: the next on another connection.
+    if !gives(&site, "GET", "/last", "", 200, "last") || !gives(&site, "GET", "/slow/0", "", 200, "slow") { return 67 }
+    if !fails(&site, "GET", "/reset", "", engine.Error.receive, "") { return 68 }
+    // Uploads.
+    {
+        const size: usize = 3000000
+        const memory = std.heap.allocator().alloc(size, 16).?
+        var i: usize = 0
+        while i < size {
+            memory[i] = 1
+            i += 1
+        }
+        if !gives(&site, "POST", "/sum", memory[0..size], 200, "3000000 3000000") { return 69 }
+        if !gives(&site, "POST", "/large", memory[0..size], 413, "too large") { return 70 }
+        std.heap.allocator().free(memory, size, 16)
+    }
+    // A server that takes two at a time.
+    {
+        const pair = Site.{ .e = e, .base = few.*.base.bytes(), .partition = "" }
+        if !gives(&pair, "GET", "/slow/0", "", 200, "slow") || !crowd(&pair, 30, 20000) { return 71 }
+        if server.read(&few.*.shared.*.streams) > 2 || server.read(&few.*.shared.*.most) > 6 { return 72 }
+    }
+    // Agreed on HTTP/2, spoken HTTP/1.1.
+    {
+        const strange = Site.{ .e = e, .base = liar.*.base.bytes(), .partition = "" }
+        if !gives(&strange, "POST", "/sum", "abc", 200, "3 294") || !crowd(&strange, 20, 20000) { return 73 }
+    }
+    // Wants HTTP/1.1 for this one. (From then on for all.)
+    if !gives(&site, "GET", "/old", "", 200, "old") || !gives(&site, "GET", "/slow/0", "", 200, "slow") { return 74 }
+    // Connected ahead: the request finds its connection there.
+    {
+        const ahead = Site.{ .e = e, .base = https.*.base.bytes(), .partition = "ahead" }
+        const before = server.read(&c.*.accepted)
+        engine.preconnect(e, ahead.base, "ahead", null)
+        var waited: usize = 0
+        while server.read(&c.*.accepted) == before && waited < 5000 {
+            _ = std.time.sleepNanoseconds(1000000)
+            waited += 1
+        }
+        if !gives(&ahead, "GET", "/slow/0", "", 200, "slow") || server.read(&c.*.accepted) != before + 1 { return 75 }
+    }
+    return 0
+}
+
+fn checks(roots: *x509.TrustStore, plain: *Served, brief: *Served, https: *Served, liar: *Served, few: *Served) -> u8 {
+    var e: engine.Engine = undefined
+    if !engine.init(&e, counted(), engine.Threads.{ .context = @intFromPtr(&e), .spawn = spawn }) { return 10 }
+    e.store = roots
+    var failed = http1Checks(&e, plain, brief)
+    if failed != 0 { return failed }
+    failed = http2Checks(&e, https, liar, few)
+    if failed != 0 { return failed }
+    // Nobody there; no URL of HTTP; no root for the certificate.
+    const nobody = Site.{ .e = &e, .base = "http://127.0.0.1:1", .partition = "" }
+    if !fails(&nobody, "GET", "/", "", engine.Error.connect, "") { return 80 }
+    {
+        var a: Asked = undefined
+        prepare(&a)
+        const wrong = Site.{ .e = &e, .base = "ftp://127.0.0.1", .partition = "" }
+        if ask(&wrong, "GET", "/", "", 3, &a) || a.why != engine.Error.badUrl { return 81 }
+        drop(&a)
+    }
+    // Stopped with requests on their way, of each kind.
+    const all = many(9)
+    const slow = Site.{ .e = &e, .base = plain.*.base.bytes(), .partition = "" }
+    const slow2 = Site.{ .e = &e, .base = https.*.base.bytes(), .partition = "fresh" }
+    var i: usize = 0
+    while i < 9 {
+        if !ask(if i < 8 { &slow } else { &slow2 }, "GET", "/never", "", 3, &all[i]) { return 82 }
+        i += 1
+    }
+    _ = std.time.sleepNanoseconds(300000000)
+    engine.stop(&e)
+    i = 0
+    while i < 9 {
+        if !endedIn(&all[i], 5000) || all[i].why != engine.Error.stopped { return 83 }
+        i += 1
+    }
+    freeMany(all, 9)
+    {
+        var a: Asked = undefined
+        prepare(&a)
+        if ask(&slow, "GET", "/", "", 3, &a) || a.why != engine.Error.stopped { return 84 }
+        drop(&a)
+    }
+    joinThreads()
+    engine.free(&e)
+    // An engine that knows no root.
+    var none: x509.TrustStore = undefined
+    x509.storeInit(&none, std.heap.allocator())
+    if !engine.init(&e, counted(), engine.Threads.{ .context = @intFromPtr(&e), .spawn = spawn }) { return 85 }
+    e.store = &none
+    const strange = Site.{ .e = &e, .base = https.*.base.bytes(), .partition = "" }
+    if !fails(&strange, "GET", "/", "", engine.Error.tls, "certificate: unknown authority") { return 86 }
+    engine.stop(&e)
+    joinThreads()
+    engine.free(&e)
+    x509.storeFree(&none)
+    if held != 0 {
+        var t = buffer.init(std.heap.allocator())
+        t.putDecimal(@intCast(u64, held))
+        t.put(" bytes left")
+        _ = std.io.eprintln(t.bytes())
+        return 87
+    }
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    var rootSeed: [32]u8 = undefined
+    var serverSeed: [32]u8 = undefined
+    var k: usize = 0
+    while k < 32 {
+        rootSeed[k] = @intCast(u8, 17 + k * 5)
+        serverSeed[k] = @intCast(u8, 200 - k * 3)
+        k += 1
+    }
+    var rootDer: [certs.ROOM]u8 = undefined
+    var serverDer: [certs.ROOM]u8 = undefined
+    const rootLength = certs.make("engine test root", &rootSeed, "engine test root", &rootSeed, 1, true, &rootDer)
+    const serverLength = certs.make("localhost", &serverSeed, "engine test root", &rootSeed, 2, false, &serverDer)
+    var chain: [1]tls_server.Certificate = undefined
+    chain[0] = tls_server.Certificate.{ .der = &serverDer, .length = serverLength }
+    var roots: x509.TrustStore = undefined
+    x509.storeInit(&roots, std.heap.allocator())
+    if rootLength == 0 || serverLength == 0 || !x509.storeAddDer(&roots, rootDer[0..rootLength]) { return 1 }
+    var served: [5]Served = undefined
+    var ok = serve(server.Kind.plain, &chain, &serverSeed, 0, 0, &served[0])
+    ok = serve(server.Kind.plain, &chain, &serverSeed, 2, 0, &served[1]) && ok
+    ok = serve(server.Kind.secure, &chain, &serverSeed, 0, 0, &served[2]) && ok
+    ok = serve(server.Kind.liar, &chain, &serverSeed, 0, 0, &served[3]) && ok
+    ok = serve(server.Kind.secure, &chain, &serverSeed, 0, 2, &served[4]) && ok
+    const failed = if ok { checks(&roots, &served[0], &served[1], &served[2], &served[3], &served[4]) } else { 2 }
+    k = 0
+    while k < 5 {
+        if served[k].pid > 0 { _ = process.kill(served[k].pid, 9) }
+        k += 1
+    }
+    // (Without waiting for the engine's threads.)
+    if failed != 0 { std.linux.exitGroup(@intCast(usize, failed)) }
+    return 13
+}
