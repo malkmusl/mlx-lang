@@ -435,7 +435,14 @@ are not constants are computed by a function of its own listed in
 `__thread`) live in `.tdata`, reached from the thread pointer
 (`mov %fs:0` and `R_X86_64_TPOFF32`); the linker lays them out as the
 program's TLS image (`PT_TLS`), which the dynamic loader copies for
-each thread (`tests/threadlocal.c`). The linker (`compiler/selfhost/object/link.mlx`) resolves
+each thread (`tests/threadlocal.c`; an address in an initializer is a
+relocation there). A C++ one that needs code (a class's, a run-time
+initializer, a destructor) is made by each thread: those of a file
+together at the thread's first use of one of them, through a function
+of the object's own (`_ZTW...`, as g++ calls it), an inline one, a
+template's and a block's at its own first use; the C library's
+`__cxa_thread_atexit_impl` destroys them as the thread ends, the last
+made first (`tests/cpp/threadobjects.cpp`, `tests/cpp/threadunits`). The linker (`compiler/selfhost/object/link.mlx`) resolves
 the references between the objects, makes a stub and a GOT slot for
 every name no object defines (the libraries' functions and variables
 such as `stdout` alike), and makes `_start` and `__mlxcc_init`, which
@@ -506,6 +513,8 @@ and floating type, pointers and arrays, structs, unions, bit-fields,
 anonymous members, flexible array members, enums, typedefs, every
 statement and operator, GNU case ranges and statement expressions,
 `typeof`, `__attribute__((packed, aligned, transparent_union))`,
+`__attribute__((cleanup(f)))` (f called with the variable's address
+whatever leaves its scope; `tests/cleanupattribute.c`),
 designated initializers
 (GNU ranges too), compound literals, string literals of every kind (`L`,
 `u`, `U`, `u8`, universal character names), `_Generic`,
@@ -543,7 +552,8 @@ overloads of their own, constructors (initializer lists, member default
 initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
-`break`, `continue` and `goto`), for temporaries at the end of their
+`break`, `continue` and `goto`, out of a statement expression too: what
+the expression around it has made ends there), for temporaries at the end of their
 expression (one a reference is bound to, or whose member or element it
 is bound to, a reference member set by braces too, lives as long as the
 reference: `extendBound`, in a static object of its own for a static
@@ -1156,7 +1166,9 @@ decltype(x)`; in a member template's signature it is seen), overloads
 of a name joined across bases by `using B::f...;`,
 exceptions (`try`, `throw` are refused),
 `constexpr` over classes, pointers or floating-point values,
-destruction of globals at exit, a diagnosis
+destruction of globals, static locals and the main thread's
+thread-local objects at exit, `new`, `delete` and virtual functions in a
+constant expression, a diagnosis
 of writing through const (`const int x; x = 2` and `mutable` pass:
 const chooses overloads and member functions only), a local class's member
 functions naming the function's locals or the class itself,
@@ -1201,8 +1213,7 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
 - No variable-length arrays, `_Atomic` qualifier (the `__atomic_*` and
   `__sync_*` builtins are there), `_Complex`, GCC vector types. A
   thread-local variable is the program's own (local exec): one in a
-  shared library, or a C++ `thread_local` object constructed per
-  thread, is not supported (the main thread's is constructed at start). Inline
+  shared library is not supported. Inline
   `asm` has no floating-point register operands (`x`, `t`; the
   intrinsics headers get by with `__builtin_mlxcc_asm`), no `asm goto`,
   no data naming a symbol and no other sections; the x87 instructions,

@@ -210,6 +210,20 @@ cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunit
 "$work/inlineunits" > "$work/inlineunits.out" || fail "inlineunits of one run exits with $?"
 cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunits of one run prints otherwise (expected < > got): $(diff "$tests/inlineunits/expected" "$work/inlineunits.out" | head -6)"
 echo "ok   an inline variable of two files is constructed once"
+# thread_local objects two files share, by their declarations (threadunits):
+# each thread makes its own at its first use in either file and destroys
+# them at its end; an inline one, a template's and a variable template's
+# instance are one object of both, as two objects and as two files of one
+# run.
+"$cc" -c -o "$work/threadunits_a.o" "$tests/threadunits/a.cpp" 2> "$work/threadunits.err" || fail "-c of threadunits/a.cpp: $(head -3 "$work/threadunits.err")"
+"$cc" -c -o "$work/threadunits_b.o" "$tests/threadunits/b.cpp" 2>> "$work/threadunits.err" || fail "-c of threadunits/b.cpp: $(head -3 "$work/threadunits.err")"
+"$cc" -x c++ -o "$work/threadunits" "$work/threadunits_a.o" "$work/threadunits_b.o" 2>> "$work/threadunits.err" || fail "linking threadunits: $(head -3 "$work/threadunits.err")"
+"$work/threadunits" > "$work/threadunits.out" || fail "threadunits exits with $?"
+cmp -s "$tests/threadunits/expected" "$work/threadunits.out" || fail "threadunits prints otherwise (expected < > got): $(diff "$tests/threadunits/expected" "$work/threadunits.out" | head -6)"
+"$cc" -o "$work/threadunits" "$tests/threadunits/a.cpp" "$tests/threadunits/b.cpp" 2> "$work/threadunits.err" || fail "threadunits in one run: $(head -3 "$work/threadunits.err")"
+"$work/threadunits" > "$work/threadunits.out" || fail "threadunits of one run exits with $?"
+cmp -s "$tests/threadunits/expected" "$work/threadunits.out" || fail "threadunits of one run prints otherwise (expected < > got): $(diff "$tests/threadunits/expected" "$work/threadunits.out" | head -6)"
+echo "ok   the thread_local objects of two files are each thread's own, destroyed at its end"
 symbols=$(nm "$work/lambdaodr_b.o" | awk '{ print $NF }' | sort | tr '\n' ' ')
 for name in _ZZ7countervENKUlvE_clEv _ZZZ7countervENKUlvE_clEvE1n _ZZZZ13nestedCountervENKUlvE_clEvENKUlvE_clEvE1s _ZZZ14mutableCountervENUlvE_clEvE1n _ZNK6Widget4makeMUlvE_clEv _ZNK12sharedLambdaMUlvE_clEv _ZZZ21counterThroughPointervENKUlvE_clEvE1n; do
     [[ " $symbols" == *" $name "* ]] || fail "lambdaodr_b.o lacks $name"

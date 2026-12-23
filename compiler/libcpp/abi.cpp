@@ -52,6 +52,14 @@ static int *atomicLockOf(const volatile void *object) {
     return &atomicLocks[(at >> 4 ^ at >> 10) & 63];
 }
 
+// A thread_local object's destruction when its thread ends: the C
+// library's list. (The compiler names no shared object, `dso` 0: an
+// address in the one that asks, which glibc keeps loaded meanwhile.)
+extern "C" int __cxa_thread_atexit_impl(void (*destroy)(void *), void *object, void *dso);
+extern "C" int __cxa_thread_atexit(void (*destroy)(void *), void *object, void *dso) noexcept {
+    return __cxa_thread_atexit_impl(destroy, object, dso ? dso : reinterpret_cast<void *>(destroy));
+}
+
 extern "C" void __mlxcc_atomic_lock(const volatile void *object) noexcept {
     int *lock = atomicLockOf(object);
     while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {

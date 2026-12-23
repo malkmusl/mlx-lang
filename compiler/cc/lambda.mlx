@@ -56,6 +56,8 @@ const Lambda = struct {
     contextKey: u32
     contextLocal: u32
     contextPrefix: u32
+    // Its `[`.
+    start: usize
 }
 
 fn at(l: usize) -> *Lambda {
@@ -195,11 +197,56 @@ fn ownMember(m: usize, token: usize) -> usize {
     return n
 }
 
+// The function in which something written outside its lambda is read (a
+// default argument, a member's default initializer), 0 when nothing is:
+// no name there is one the lambda captures.
+var outsideIn: usize = 0
+
+// The lambda around what is read now put aside, when `apart`, for
+// something written elsewhere; `backToLambda` brings it back.
+pub fn leaveLambda(apart: bool) -> (usize, usize) {
+    const outer: (usize, usize) = (current, outsideIn)
+    if apart {
+        current = 0
+        outsideIn = state.currentFunction()
+    }
+    return outer
+}
+
+pub fn backToLambda(outer: (usize, usize)) -> void {
+    current = outer.0
+    outsideIn = outer.1
+}
+
+// Whether what is read now is outside the lambda whose body reads it.
+fn isOutside() -> bool { return current == 0 && outsideIn != 0 && outsideIn == state.currentFunction() }
+
+// A static local of the functions around (a local class's initializer
+// names it), 0 for none.
+fn outerStatic(nameToken: usize) -> usize {
+    if !scope.exposeSuspended { return 0 }
+    var outward: usize = 0
+    while outward < 16 {
+        const binding = scope.findSuspendedOut(outward, tokens.name(nameToken))
+        if binding != 0 {
+            if scope.at(binding).*.kind != scope.VARIABLE { return 0 }
+            const o = scope.at(binding).*.obj
+            if !ast.obj(o).*.isLocal { return expr.variableValue(o, nameToken) }
+            // (One of the function that makes the object, not to be named
+            // here: the static one is further out.)
+            if types.isConst(ast.obj(o).*.ty) { return 0 }
+        }
+        outward += 1
+    }
+    return 0
+}
+
 // A name the body of the lambda being read uses that is no name of
 // its own: a local of the function around (captured now when the
 // lambda captures implicitly), or a member of the enclosing class
 // through the captured `this`; 0 for none.
 pub fn captured(nameToken: usize) -> usize {
+    if isOutside() { return outerStatic(nameToken) }
     if current == 0 { return instanceCaptured(nameToken) }
     const l = current
     const name = tokens.name(nameToken)
@@ -419,6 +466,7 @@ fn closureThis(classTy: usize) -> usize {
 
 // `this` in a lambda's body: the captured one; 0 outside a lambda.
 pub fn thisKeyword(token: usize) -> usize {
+    if isOutside() { return 0 }
     if current == 0 {
         // A generic lambda's operator() read for its instance (the
         // function around gone): its closure's captured `this`.
@@ -641,6 +689,116 @@ fn genericSignatureCode(open: usize) -> []const u8 {
 }
 
 // `[...]` at the `[`: the closure object.
+// Some expressions are read for their type, unevaluated, then again for
+// the program: the arguments a class template's are deduced from
+// (cpp.deducedClass), the elements of a braced list (cpp.bracedArgument).
+// The lambdas read so (readingKey): the types found in the first reading
+// hold in the second when it finds the same closure classes.
+var readForType = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+
+// The key of the lambda at `start` as it is read now: in this function
+// (a template's instances share the tokens), this lambda and with this
+// element of a pack.
+fn readingKey(start: usize) -> usize {
+    var text = base.join(base.decimal(@intCast(u64, start)), "@")
+    text = base.join(text, base.decimal(@intCast(u64, state.currentFunction())))
+    text = base.join(base.join(text, "@"), base.decimal(@intCast(u64, current)))
+    return @intCast(usize, base.intern(base.join(base.join(text, "@"), base.decimal(@bitCast(u64, scope.packIndex +% 1)))))
+}
+
+// The closure object of `l`, whose lambda is at the cursor again: its
+// init-captures read anew (what makes them goes into this object); 0 when
+// what it captures is not what it was.
+fn closureAgain(l: usize, token: usize) -> usize {
+    const start = cursor.peek()
+    const pending = state.currentTemporaries()
+    cursor.expect(names.P_LBRACKET)
+    const read = introducer(l)
+    var valid = true
+    var fresh = madeCapture(read)
+    var c = at(l).*.captures
+    while c != 0 && valid {
+        const o = base.getWord(c)
+        if base.getWord(c + 16) < 2 {
+            valid = state.isLocalHere(o)
+        } else if fresh == 0 || !types.sameType(ast.typeOf(o), ast.typeOf(base.getWord(fresh))) {
+            valid = false
+        } else {
+            fresh = madeCapture(base.getWord(fresh + 24))
+        }
+        c = base.getWord(c + 24)
+    }
+    if !valid {
+        state.setTemporaries(pending)
+        return 0
+    }
+    fresh = madeCapture(read)
+    c = at(l).*.captures
+    while c != 0 {
+        if base.getWord(c + 16) >= 2 {
+            base.putWord(c, base.getWord(fresh))
+            fresh = madeCapture(base.getWord(fresh + 24))
+        }
+        c = base.getWord(c + 24)
+    }
+    cursor.restore(start)
+    skipLambda()
+    return closure(l, token)
+}
+
+// The first of the capture cells from `c` on whose member is made from an
+// expression (2, 3), 0 for none.
+fn madeCapture(c: usize) -> usize {
+    var cell = c
+    while cell != 0 && base.getWord(cell + 16) < 2 { cell = base.getWord(cell + 24) }
+    return cell
+}
+
+// The captures of lambda `l`, after its `[`: how it captures what its
+// body names, and the cells of (local, byReference) and (initializer,
+// name, kind) of the explicit ones, and of what the body names of an
+// outer lambda's.
+fn introducer(l: usize) -> usize {
+    var explicit: usize = 0
+    var explicitTail: usize = 0
+    var first = true
+    while !cursor.consume(names.P_RBRACKET) {
+        if !first { cursor.expect(names.P_COMMA) }
+        first = false
+        var c: usize = 0
+        if cursor.consume(names.P_ASSIGN) {
+            at(l).*.mode = 1
+        } else if cursor.consume(names.P_AMP) {
+            if cursor.isIdent() && initCaptureAhead() {
+                c = initCapture(true)
+            } else if cursor.isIdent() {
+                c = namedCapture(cursor.expectIdent(), true)
+            } else {
+                at(l).*.mode = 2
+            }
+        } else if cursor.consume(names.K_THIS) {
+            at(l).*.capturesThis = true
+        } else if cursor.isIdent() && initCaptureAhead() {
+            c = initCapture(false)
+        } else {
+            c = namedCapture(cursor.expectIdent(), false)
+        }
+        if c != 0 {
+            if explicit == 0 { explicit = c } else { base.putWord(explicitTail + 24, c) }
+            explicitTail = c
+        }
+    }
+    // In a lambda's body, `[=]`/`[&]`: what the body names of the outer
+    // lambda's captures, captured as init-captures.
+    if current != 0 && at(l).*.mode != 0 {
+        const more = outerCaptures(l, explicit)
+        if more != 0 {
+            if explicit == 0 { explicit = more } else { base.putWord(explicitTail + 24, more) }
+        }
+    }
+    return explicit
+}
+
 pub fn expression(token: usize) -> usize {
     const start = cursor.peek()
     // Its context; the class made for it before, when it is read again.
@@ -656,6 +814,14 @@ pub fn expression(token: usize) -> usize {
             hasContext = contextPrefix != 0 && findContext(false) && table.get(&closureSeen, seenKey(start)) == 0
         }
     }
+    // (`Exit x { [&] { ... } };`, `std::tuple { a, [x = f()] { ... } }`,
+    // `call({ [&] { ... } })`: read for its type before.)
+    const again = if readForType.count == 0 { 0 } else { table.get(&readForType, readingKey(start)) }
+    if again != 0 {
+        const made = closureAgain(again, token)
+        if made != 0 { return made }
+        cursor.restore(start)
+    }
     cursor.expect(names.P_LBRACKET)
     count += 1
     // (Numbered in the file, and named apart from another file's: two
@@ -666,6 +832,7 @@ pub fn expression(token: usize) -> usize {
     const className = base.intern(classText)
     const l = base.alloc(@sizeOf(Lambda))
     at(l).*.outer = current
+    at(l).*.start = start
     if hasContext {
         table.set(&closureSeen, seenKey(start), l)
         at(l).*.contextKey = contextKey
@@ -675,46 +842,11 @@ pub fn expression(token: usize) -> usize {
     // The enclosing `this` (a member function's), while its scope is here.
     const thisBinding = scope.find(names.K_THIS)
     if thisBinding != 0 && scope.at(thisBinding).*.kind == scope.VARIABLE { at(l).*.enclosingThis = scope.at(thisBinding).*.obj }
-    // Explicit captures are looked up before the scopes are put aside:
-    // cells of (local, byReference) to capture once the class exists.
-    var explicit: usize = 0
-    var explicitTail: usize = 0
-    while !cursor.consume(names.P_RBRACKET) {
-        if explicit != 0 || at(l).*.mode != 0 || at(l).*.capturesThis { cursor.expect(names.P_COMMA) }
-        if cursor.consume(names.P_ASSIGN) {
-            at(l).*.mode = 1
-        } else if cursor.consume(names.P_AMP) {
-            if cursor.isIdent() && initCaptureAhead() {
-                const c = initCapture(true)
-                if explicit == 0 { explicit = c } else { base.putWord(explicitTail + 24, c) }
-                explicitTail = c
-            } else if cursor.isIdent() {
-                const c = namedCapture(cursor.expectIdent(), true)
-                if explicit == 0 { explicit = c } else { base.putWord(explicitTail + 24, c) }
-                explicitTail = c
-            } else {
-                at(l).*.mode = 2
-            }
-        } else if cursor.consume(names.K_THIS) {
-            at(l).*.capturesThis = true
-        } else if cursor.isIdent() && initCaptureAhead() {
-            const c = initCapture(false)
-            if explicit == 0 { explicit = c } else { base.putWord(explicitTail + 24, c) }
-            explicitTail = c
-        } else {
-            const c = namedCapture(cursor.expectIdent(), false)
-            if explicit == 0 { explicit = c } else { base.putWord(explicitTail + 24, c) }
-            explicitTail = c
-        }
-    }
-    // In a lambda's body, `[=]`/`[&]`: what the body names of the outer
-    // lambda's captures, captured as init-captures.
-    if current != 0 && at(l).*.mode != 0 {
-        const more = outerCaptures(l, explicit)
-        if more != 0 {
-            if explicit == 0 { explicit = more } else { base.putWord(explicitTail + 24, more) }
-        }
-    }
+    // (In a member's default initializer that of the object being made,
+    // whatever function makes it.)
+    if current == 0 && cpp.initOwnerClass != 0 { at(l).*.enclosingThis = ast.newObj(names.K_THIS, types.pointerTo(cpp.initOwnerClass), token) }
+    // Explicit captures are looked up before the scopes are put aside.
+    const explicit = introducer(l)
     // The closure class and its operator(): declared at file scope.
     const context = template.beginContext()
     const ty = cpp.newClass(className)
@@ -902,7 +1034,7 @@ fn functionPointerConversion(l: usize, ty: usize, paramsOpen: usize, body: usize
 }
 
 // Whether the type is a lambda's closure class (`__lambda#N...`).
-fn isClosure(ty: usize) -> bool {
+pub fn isClosure(ty: usize) -> bool {
     if !cpp.isClassType(ty) { return false }
     const name = base.nameOf(types.at(ty).*.name)
     const marker = "__lambda#"
@@ -1245,6 +1377,7 @@ fn localNamed(nameToken: usize) -> usize {
 // made from the captured variables.
 fn closure(l: usize, token: usize) -> usize {
     const ty = at(l).*.ty
+    if expr.unevaluated > 0 && !decl.sfinaeFailed { table.set(&readForType, readingKey(at(l).*.start), l) }
     // (A prvalue: `f([]{ ... })` binds `C &&`.)
     const tmp = cpp.prvalueTemporary(ty, token)
     var n: usize = 0
@@ -1279,7 +1412,7 @@ fn closure(l: usize, token: usize) -> usize {
         ast.node(target).*.member = at(l).*.thisMember
         typing.addType(target)
         // (In a lambda's body: the class's `this` there.)
-        const value = if inLambdaBody(l) { classThis(at(l).*.outer, token) } else { expr.variableValue(at(l).*.enclosingThis, token) }
+        const value = if inLambdaBody(l) { classThis(at(l).*.outer, token) } else if cpp.initOwnerClass != 0 { cpp.thisPointer(token) } else { expr.variableValue(at(l).*.enclosingThis, token) }
         const made = ast.binary(ast.ASSIGN, target, value, token)
         typing.addType(made)
         n = if n == 0 { made } else { ast.binary(ast.COMMA, n, made, token) }
@@ -1303,6 +1436,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&callName), @sizeOf(@typeOf(callName)))
     base.keepState(@intFromPtr(&invokeName), @sizeOf(@typeOf(invokeName)))
     base.keepState(@intFromPtr(&conversionName), @sizeOf(@typeOf(conversionName)))
+    base.keepState(@intFromPtr(&outsideIn), @sizeOf(@typeOf(outsideIn)))
     base.keepState(@intFromPtr(&initializerCode), @sizeOf(@typeOf(initializerCode)))
     base.keepState(@intFromPtr(&initializerKey), @sizeOf(@typeOf(initializerKey)))
     base.keepState(@intFromPtr(&initializerFunction), @sizeOf(@typeOf(initializerFunction)))
@@ -1312,6 +1446,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&closureSeen), @sizeOf(@typeOf(closureSeen)))
     base.keepState(@intFromPtr(&closureNumbers), @sizeOf(@typeOf(closureNumbers)))
     base.keepState(@intFromPtr(&closureNames), @sizeOf(@typeOf(closureNames)))
+    base.keepState(@intFromPtr(&readForType), @sizeOf(@typeOf(readForType)))
     base.keepState(@intFromPtr(&generatedConversions), @sizeOf(@typeOf(generatedConversions)))
 }
 // --- end of prefix snapshot state ---

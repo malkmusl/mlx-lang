@@ -82,8 +82,14 @@ pub const Class = struct {
     // destructor; `= default` for the default and the copy constructor.
     constructors: usize
     destructor: usize
+    // A destructor declared in any form (`~C() = default;` too, not the
+    // one finishMembers makes): the class has no implicit move.
+    declaredDestructor: bool
     defaultedDefault: bool
     defaultedCopy: bool
+    // `C(const C &) = default;`, `C &operator=(const C &) = default;`.
+    defaultedCopyConstructor: bool
+    defaultedCopyAssign: bool
     // `C(const C &) = delete;`, `C(C &&) = delete;`.
     deletedCopy: bool
     deletedMove: bool
@@ -1180,13 +1186,52 @@ fn copyDeleted(ty: usize) -> bool {
     return false
 }
 
+// Whether the class has the move constructor and assignment no
+// declaration makes ([class.copy.ctor]/8, [class.copy.assign]/4): it
+// declares no copy, move or destructor of its own (in any form).
+fn movesImplicitly(c: usize) -> bool {
+    return !(at(c).*.declaredCopy || at(c).*.declaredCopyAssign || at(c).*.declaredMove || at(c).*.declaredDestructor)
+}
+
+// Whether an rvalue of the class `ty`, made or assigned (`assigned`)
+// member by member, has its members moved: by its defaulted or implicit
+// move, or because nothing else can take it (its copy is deleted: an
+// object handed on by the compiler, which C++ would have made in place);
+// a class without a move of its own is copied from an rvalue too.
+fn movesMembers(ty: usize, assigned: bool) -> bool {
+    const c = info(ty)
+    if c == 0 || movesImplicitly(c) { return true }
+    if if assigned { at(c).*.defaultedMoveAssign } else { at(c).*.defaultedMove } { return true }
+    return memberCopyDeleted(ty, assigned)
+}
+
+// Whether the copy constructor (assignment, when `assigned`) of `ty` is
+// deleted: written so, by a move declared without it, or, where it is
+// implicit or defaulted, by a member's.
+fn memberCopyDeleted(ty: usize, assigned: bool) -> bool {
+    var plain = ty
+    while types.kind(plain) == types.ARRAY { plain = types.baseOf(plain) }
+    const c = info(plain)
+    if c == 0 { return false }
+    const declared = if assigned { at(c).*.declaredCopyAssign } else { at(c).*.declaredCopy }
+    if if assigned { at(c).*.deletedCopyAssign } else { at(c).*.deletedCopy } { return true }
+    if !declared && at(c).*.declaredMove { return true }
+    if declared && !(if assigned { at(c).*.defaultedCopyAssign } else { at(c).*.defaultedCopyConstructor }) { return false }
+    var m = types.at(plain).*.members
+    while m != 0 {
+        if memberCopyDeleted(types.member(m).*.ty, assigned) { return true }
+        m = types.member(m).*.next
+    }
+    return false
+}
+
 // Of such a class: whether it has a move constructor, defaulted or
 // implicit, that is not deleted: each member is made from an rvalue, by
 // its own or, when it has none, its copy constructor.
 fn movable(ty: usize) -> bool {
     const c = info(ty)
     if at(c).*.deletedMove { return false }
-    if !at(c).*.defaultedMove && (at(c).*.declaredCopy || at(c).*.declaredCopyAssign || at(c).*.declaredMove || at(c).*.destructor != 0) { return false }
+    if !at(c).*.defaultedMove && !movesImplicitly(c) { return false }
     var m = types.at(ty).*.members
     while m != 0 {
         var element = types.member(m).*.ty
@@ -1257,7 +1302,7 @@ pub fn isStandardLayout(ty: usize) -> bool {
 pub fn isAggregateClass(ty: usize) -> bool {
     const c = info(ty)
     if c == 0 { return types.kind(ty) == types.STRUCT || types.kind(ty) == types.UNION }
-    return at(c).*.constructors == 0 && at(c).*.ctorTemplates == 0 && !at(c).*.defaultedDefault && !at(c).*.defaultedCopy && !isDynamic(c)
+    return at(c).*.constructors == 0 && at(c).*.ctorTemplates == 0 && !at(c).*.defaultedDefault && !at(c).*.defaultedCopy && !isDynamic(c) && !lambda.isClosure(ty)
 }
 
 // Whether the member function `f` takes (after its object) one
@@ -1513,7 +1558,10 @@ pub fn isInitializerList(ty: usize) -> bool {
 // Whether a local or global of the type is made and unmade here rather
 // than by C's initializers.
 pub fn isObjectType(ty: usize) -> bool {
-    return isClassType(if types.kind(ty) == types.ARRAY { types.baseOf(ty) } else { ty }) && (needsConstruction(ty) || hasDestructor(ty) || needsSpecialCopy(ty))
+    // (`T grid[2][2];`: an array of arrays too.)
+    var element = ty
+    while types.kind(element) == types.ARRAY { element = types.baseOf(element) }
+    return isClassType(element) && (needsConstruction(ty) || hasDestructor(ty) || needsSpecialCopy(ty))
 }
 
 pub fn sameClassPublic(first: usize, second: usize) -> bool { return sameClass(first, second) }
@@ -1604,12 +1652,14 @@ pub fn convertValue(value: usize, ty: usize) -> usize {
         // A derived object for a base by value: the base's part copied
         // (the base's copy constructor, not the derived class's).
         if types.isReference(ty) { return value }
+        copying = true
         return temporaryObject(target, argumentList(value, 0), 1, ast.tokenOf(value))
     }
     // Through the value's own conversion operator (`operator const P &()`).
     const converted = classConversion(value, target)
     if converted != 0 { return converted }
     const args = argumentList(value, 0)
+    copying = true
     return temporaryObject(target, args, 1, ast.tokenOf(value))
 }
 
@@ -1924,13 +1974,22 @@ fn initializeMember(where: usize, m: usize, token: usize) -> usize {
     // function `root()` of WebCore's InlineItemsBuilder, are put aside;
     // its `this` stays, for a lambda capturing it.)
     const aside = ownInitializer(prefix, m) && !scope.isFileScope()
+    var use: (usize, bool) = (scope.prefixFloor, scope.exposeSuspended)
     if aside {
         const thisBinding = scope.find(names.K_THIS)
         const thisObject = if thisBinding != 0 && scope.at(thisBinding).*.kind == scope.VARIABLE { scope.at(thisBinding).*.obj } else { 0 }
-        scope.suspend()
+        use = scope.leaveUse()
+        if types.member(m).*.initInBlock {
+            // (A local class's: the types and enumerators of the function
+            // around a lambda stay in sight.)
+            scope.prefixFloor = use.0
+            scope.exposeSuspended = use.1
+        }
         scope.enter()
         if thisObject != 0 { const bound = scope.bindVariable(names.K_THIS, thisObject) }
     }
+    // (Nor a lambda's around it, what that captures and names.)
+    const outside = lambda.leaveLambda(aside)
     if prefix != 0 { scope.enterPrefix(prefix) }
     // (`this` and the class's members: those of the object the member is
     // in.)
@@ -1962,15 +2021,16 @@ fn initializeMember(where: usize, m: usize, token: usize) -> usize {
         made = braceInitializer(where, mt, token)
         cursor.restore(saved)
     } else {
-        made = construct(where, mt, argumentList(memberInitializer(m), 0), 1, token)
+        made = constructCopying(where, mt, memberInitializer(m), token)
     }
     lambda.initializerCode = savedCode
     lambda.initializerKey = savedKey
     lambda.initializerFunction = savedFunction
     if prefix != 0 { scope.leaveNamespace() }
+    lambda.backToLambda(outside)
     if aside {
         scope.leave()
-        scope.resume()
+        scope.backToUse(use)
     }
     initOwnerClass = savedClass
     initWhere = savedWhere
@@ -2041,7 +2101,51 @@ fn noMatchingConstructor(ty: usize, args: usize, count: usize, token: usize) -> 
     tokens.errorAt(token, base.keepBuilt(mark))
 }
 
+// Set for the construct() that comes next: it makes the object by a
+// copy-initialization (`T x = v`, an argument, a returned value, an
+// element of braces), which takes an `explicit` constructor or conversion
+// function of another type's value only when nothing else takes it
+// ([over.match.copy]; the standard then has no answer at all).
+pub var copying = false
+
+// The object at `address` copy-initialized from `value`.
+fn constructCopying(address: usize, ty: usize, value: usize, token: usize) -> usize {
+    const args = argumentList(value, 0)
+    copying = true
+    return construct(address, ty, args, 1, token)
+}
+
+// Whether a constructor of the class `c` taking one argument is
+// `explicit` (or a template of one).
+fn hasExplicitConstructor(c: usize) -> bool {
+    var o = at(c).*.constructors
+    while o != 0 {
+        if ast.obj(o).*.isExplicit { return true }
+        o = ast.obj(o).*.nextOverload
+    }
+    var t = at(c).*.ctorTemplates
+    while t != 0 {
+        if template.declaredExplicit(t) { return true }
+        t = template.nextTemplate(t)
+    }
+    return false
+}
+
+// Whether a constructor of the class `c` that is not explicit takes the
+// value `args` holds (`full`: the object's address before it).
+fn convertedByConstructor(c: usize, args: usize, full: usize) -> bool {
+    expr.convertingOnly = true
+    const plain = if at(c).*.constructors != 0 { expr.bestOverload(at(c).*.constructors, full, 2) } else { 0 }
+    expr.convertingOnly = false
+    if plain != 0 { return true }
+    if at(c).*.ctorTemplates == 0 { return false }
+    template.convertingOnly = true
+    return template.candidateInstance(at(c).*.ctorTemplates, args, 1, 0) != 0
+}
+
 pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: usize) -> usize {
+    const converts = copying && count == 1
+    copying = false
     // (A base subobject of a class with virtual bases: its VTT.)
     const vtt = pendingVtt
     pendingVtt = 0
@@ -2121,6 +2225,9 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             if !types.compatible(ast.typeOf(source), ty) { tokens.errorAt(token, "an array cannot be constructed from arguments") }
             const loop = countedLoop(number(types.at(ty).*.arrayLength, types.longOf(), token), token)
             const from = deref(elementAddress(addressOf(source, token), element, variable(loop.1, token), token), token)
+            // (An rvalue's elements are moved: `std::unique_ptr<T> p[2];`,
+            // a std::array of them, in a class moved.)
+            if expr.isRvalueArgument(source) { ast.node(from).*.xvalue = true }
             const outer = state.takeTemporaries()
             const made = construct(elementAddress(address, element, variable(loop.1, token), token), element, argumentList(from, 0), 1, token)
             ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, ended(made, outer, token), token)
@@ -2140,10 +2247,20 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
     const c = info(ty)
     if c != 0 && (at(c).*.constructors != 0 || at(c).*.ctorTemplates != 0) {
         const full = argumentsWith(address, args, count)
+        // (Copied from another type's value: by a converting constructor,
+        // else by the value's conversion function.)
+        var convertingOnly = false
+        var byConversion = false
+        if converts && !sameClass(ast.typeOf(base.getWord(args)), ty) && hasExplicitConstructor(c) {
+            convertingOnly = convertedByConstructor(c, args, full)
+            byConversion = !convertingOnly && isClassType(ast.typeOf(base.getWord(args))) && implicitConversionFor(base.getWord(args), ty) != 0
+        }
         var plain: usize = 0
         var plainScore: i64 = -1
-        if at(c).*.constructors != 0 {
+        if at(c).*.constructors != 0 && !byConversion {
+            expr.convertingOnly = convertingOnly
             plain = expr.bestOverload(at(c).*.constructors, full, count + 1)
+            expr.convertingOnly = false
             if plain != 0 { plainScore = expr.overloadScore(plain, full, count + 1) - 4 }
             // An object of the class is copied by a copy (or move)
             // constructor, else member by member: not through a
@@ -2183,7 +2300,8 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         // `template<typename U> Bag(Bag<T, U>&&)` of WTF's noncopyable
         // Bag.)
         const deletedCopyOnly = count == 1 && at(c).*.deletedCopy && !at(c).*.declaredMove && expr.isRvalueArgument(base.getWord(args))
-        if at(c).*.ctorTemplates != 0 && (deletedCopyOnly || !(count == 1 && sameClass(ast.typeOf(base.getWord(args)), ty))) {
+        if at(c).*.ctorTemplates != 0 && !byConversion && (deletedCopyOnly || !(count == 1 && sameClass(ast.typeOf(base.getWord(args)), ty))) {
+            template.convertingOnly = convertingOnly
             instance = template.candidateInstance(at(c).*.ctorTemplates, args, count, 0)
             if instance != 0 { instanceScore = expr.argumentScore(instance, args, count) }
         }
@@ -2197,6 +2315,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         if plain != 0 {
             const callee = methodNode(at(c).*.constructors, address, token)
             ast.node(callee).*.value = 1
+            expr.convertingCall = convertingOnly
             if at(c).*.hasVBases { return withVtt(address, ty, vtt, callee, args, count, token) }
             return expr.buildCall(callee, args, count, token)
         }
@@ -2235,7 +2354,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // An object of another class with a conversion operator to
             // this one (`string_view v = str;`): converted, then copied.
             if !memberwise {
-                const converted = classConversion(value, ty)
+                const converted = if converts { classConversion(value, ty) } else { directConversion(value, ty) }
                 if converted != 0 {
                     // (What the operator returns is the object, or an object
                     // it refers to, copied.)
@@ -2274,7 +2393,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // T(uniqueRef)` of a UniqueRef<T> through its operator T &:
             // copied, not the first member made of it.)
             if isClassType(vt) && info(vt) != info(ty) {
-                const converted = classConversion(value, ty)
+                const converted = if converts { classConversion(value, ty) } else { directConversion(value, ty) }
                 if converted != 0 {
                     // (What the operator returns is the object, or an object
                     // it refers to, copied.)
@@ -2359,22 +2478,20 @@ fn aggregateConstruct(address: usize, ty: usize, args: usize, count: usize, toke
             while e < types.at(mt).*.arrayLength {
                 const at_ = elementAddress(where, element, number(e, types.longOf(), token), token)
                 if index < count {
-                    n = sequence(n, construct(at_, element, args + index * 8, 1, token), token)
+                    n = sequence(n, constructCopying(at_, element, base.getWord(args + index * 8), token), token)
                     index += 1
                 } else {
-                    n = sequence(n, construct(at_, element, 0, 0, token), token)
+                    n = sequence(n, leftOut(at_, element, token), token)
                 }
                 e += 1
             }
         } else {
             if index < count {
-                n = sequence(n, construct(where, mt, args + index * 8, 1, token), token)
+                n = sequence(n, constructCopying(where, mt, base.getWord(args + index * 8), token), token)
             } else if types.member(m).*.init != 0 {
                 n = sequence(n, initializeMember(where, m, token), token)
-            } else if types.kind(mt) == types.ARRAY && !needsConstruction(mt) {
-                n = sequence(n, zeroAt(where, types.size(mt), token), token)
             } else {
-                n = sequence(n, construct(where, mt, 0, 0, token), token)
+                n = sequence(n, leftOut(where, mt, token), token)
             }
             index += 1
         }
@@ -2525,13 +2642,15 @@ fn membersNeedSpecialCopy(ty: usize) -> bool {
 // the class has no copy constructor: the bytes, or member by member
 // when a member has constructors.
 fn copyConstruct(address: usize, ty: usize, source: usize, token: usize, vtt: usize) -> usize {
-    return copyConstructAs(address, ty, source, token, vtt, 0)
+    typing.addType(source)
+    return copyConstructAs(address, ty, source, expr.isRvalueArgument(source) && movesMembers(ty, false), token, vtt, 0)
 }
 
-// copyConstruct, the VTT taken from the expression `vtt` (0: a complete
-// object), or from the local `vttLocal` as it says at run time (a copy
-// constructor defaulted outside its class).
-fn copyConstructAs(address: usize, ty: usize, source: usize, token: usize, vtt: usize, vttLocal: usize) -> usize {
+// copyConstruct, the members moved with `moving`, the VTT taken from the
+// expression `vtt` (0: a complete object), or from the local `vttLocal`
+// as it says at run time (a copy constructor defaulted outside its
+// class).
+fn copyConstructAs(address: usize, ty: usize, source: usize, moving: bool, token: usize, vtt: usize, vttLocal: usize) -> usize {
     typing.addType(source)
     const c = info(ty)
     const withVBases = c != 0 && at(c).*.hasVBases
@@ -2555,7 +2674,6 @@ fn copyConstructAs(address: usize, ty: usize, source: usize, token: usize, vtt: 
     }
     // The source by its address, taken once; an rvalue's members are
     // moved (the implicit move constructor: `MoveOnly n = std::move(m)`).
-    const moving = expr.isRvalueArgument(source)
     const ptr = newTemp(types.pointerTo(ty), token)
     var n = typed(ast.binary(ast.ASSIGN, variable(ptr, token), addressOf(source, token), token))
     if withVBases {
@@ -2863,6 +2981,7 @@ fn convertedObject(value: usize, ty: usize, token: usize) -> usize {
     decl.sfinae = true
     decl.sfinaeFailed = false
     const pending = state.takeTemporaries()
+    copying = true
     const made = temporaryObject(ty, argumentList(value, 0), 1, token)
     const failed = decl.sfinaeFailed
     const madeTemporaries = state.takeTemporaries()
@@ -3265,10 +3384,10 @@ pub fn bracedValue(n: usize, ty: usize) -> usize {
     // (A default argument's braces: read in the scope they were written
     // in, the class's.)
     const prefix = @intCast(u32, ast.node(n).*.lhs)
-    if prefix == 0 || scope.isWithin(prefix) { return bracedValueHere(n, ty) }
-    scope.enterPrefix(prefix)
+    if ast.node(n).*.init == 0 && (prefix == 0 || scope.isWithin(prefix)) { return bracedValueHere(n, ty) }
+    const outer = enterDefault(n)
     const made = bracedValueHere(n, ty)
-    scope.leaveNamespace()
+    leaveDefault(outer)
     return made
 }
 
@@ -3295,8 +3414,21 @@ fn bracedValueHere(n: usize, ty: usize) -> usize {
     return made
 }
 
+// The type `auto` (or `auto *`, `const auto`) stands for in `new auto(v)`
+// and `auto(v)`: that of the one value given, decayed, an object of its
+// own and no reference.
+fn autoFrom(named: usize, args: usize, count: usize, token: usize) -> usize {
+    if count != 1 || ast.kindOf(base.getWord(args)) == ast.BRACED { tokens.errorAt(token, "auto takes its type from one value here") }
+    typing.addType(base.getWord(args))
+    var ty = types.referenced(ast.typeOf(base.getWord(args)))
+    if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
+    if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+    return types.matchAuto(named, types.unqualified(ty))
+}
+
 // `T(args)`: a temporary of a class, a conversion of a scalar.
-pub fn functionalCast(ty: usize, args: usize, count: usize, token: usize) -> usize {
+pub fn functionalCast(named: usize, args: usize, count: usize, token: usize) -> usize {
+    const ty = if types.hasAutoResult(named) { autoFrom(named, args, count, token) } else { named }
     if isClassType(ty) && count == 1 && ast.kindOf(base.getWord(args)) == ast.BRACED && templateRecordOf(ty) != 0 && template.recordName(templateRecordOf(ty)) == base.intern("initializer_list") {
         // `std::initializer_list<R>({{0x00, 0xff}})`: the list the braces
         // make.
@@ -3335,6 +3467,9 @@ pub fn functionalCast(ty: usize, args: usize, count: usize, token: usize) -> usi
 // temporary) as moved on: not destroyed at the end of the expression.
 // False when it is no temporary.
 fn markMoved(value: usize) -> bool {
+    // (`T y = static_cast<T &&>(T(1));`: named through a reference, moved
+    // from and destroyed as any object.)
+    if ast.node(value).*.xvalue { return false }
     const k = ast.kindOf(value)
     if k == ast.FUNCALL && ast.node(value).*.returnBuffer != 0 {
         ast.obj(ast.node(value).*.returnBuffer).*.noDestroy = true
@@ -3397,6 +3532,30 @@ pub fn relayedParameter(token: usize) -> usize {
     return variable(o, token)
 }
 
+// The address of the object `o`, made for a call, which the callee
+// destroys. While a statement expression with a jump out of it is around
+// (openMarks), one that is reached before the call has to end it: the
+// node names it for the walk (findMade), one of a branch gets a flag.
+fn madeArgument(o: usize, token: usize) -> usize {
+    const n = addressOf(variable(o, token), token)
+    if openMarks == 0 || !hasDestructor(ast.obj(o).*.ty) { return n }
+    ast.node(n).*.variable = o
+    if !state.isPendingTemporary(o) {
+        ast.obj(o).*.noDestroy = true
+        state.addTemporary(o)
+    }
+    if argumentFlags == 0 || ast.obj(o).*.destroyGuard != 0 { return n }
+    const flag = branchFlag(token)
+    ast.obj(o).*.destroyGuard = flag
+    argumentFlags = state.cell(flag, argumentFlags)
+    return sequence(setFlag(flag, 1, token), n, token)
+}
+
+// The flags of the arguments made in the branches of a `c ? a : b` being
+// handed to a call, cells ending with flagsStart; 0 outside one.
+var argumentFlags: usize = 0
+const flagsStart: usize = 1
+
 // The argument (already consumed) for a parameter of class `ty` passed
 // by its address: the address of the object made for the call, which
 // the callee destroys (a temporary, a call's result, else a copy).
@@ -3408,24 +3567,31 @@ pub fn indirectArgument(value: usize, ty: usize, token: usize) -> usize {
     if k == ast.FUNCALL && ast.node(value).*.returnBuffer != 0 {
         const buffer = ast.node(value).*.returnBuffer
         ast.obj(buffer).*.noDestroy = true
-        n = ast.binary(ast.COMMA, value, addressOf(variable(buffer, token), token), token)
+        n = ast.binary(ast.COMMA, value, madeArgument(buffer, token), token)
     } else if k == ast.COMMA && !ast.node(value).*.xvalue && isTemporaryValue(ast.node(value).*.rhs) {
         n = ast.binary(ast.COMMA, ast.node(value).*.lhs, indirectArgument(ast.node(value).*.rhs, ty, token), token)
     } else if k == ast.VAR && !ast.node(value).*.xvalue && isTemporaryObject(ast.node(value).*.variable) {
-        n = addressOf(value, token)
+        n = madeArgument(ast.node(value).*.variable, token)
     } else if k == ast.COND && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.then)), ty) && sameClass(types.unqualified(ast.typeOf(ast.node(value).*.els)), ty) {
         // `c ? a : b`: the address of the branch's object.
+        const outer = argumentFlags
+        argumentFlags = flagsStart
         n = ast.make(ast.COND, token)
-        ast.node(n).*.cond = ast.node(value).*.cond
         ast.node(n).*.then = indirectArgument(ast.node(value).*.then, ty, token)
         ast.node(n).*.els = indirectArgument(ast.node(value).*.els, ty, token)
+        ast.node(n).*.cond = ast.node(value).*.cond
+        while argumentFlags != flagsStart {
+            ast.node(n).*.cond = sequence(setFlag(state.cellNode(argumentFlags), 0, token), ast.node(n).*.cond, token)
+            argumentFlags = state.cellNext(argumentFlags)
+        }
+        argumentFlags = outer
     } else {
         const tmp = newTemp(ty, token)
         const outer = state.aggregate()
         state.setAggregate(0)
         const init = construct(addressOf(variable(tmp, token), token), ty, argumentList(value, 0), 1, token)
         state.setAggregate(outer)
-        n = ast.binary(ast.COMMA, init, addressOf(variable(tmp, token), token), token)
+        n = ast.binary(ast.COMMA, init, madeArgument(tmp, token), token)
     }
     ast.node(n).*.ty = pointer
     return n
@@ -3491,6 +3657,9 @@ var sought: usize = 0
 var soughtCount: usize = 0
 var foundInOrder: usize = 0
 var foundCount: usize = 0
+var foundRoom: usize = 0
+// (Counted on: those found and the statement expressions reached.)
+var foundEver: usize = 0
 
 fn soughtIndex(o: usize) -> usize {
     var index: usize = 0
@@ -3508,11 +3677,12 @@ fn orderTemporaries(e: usize) -> void {
         if !ast.obj(state.cellNode(c)).*.noDestroy { count += 1 }
         c = state.cellNext(c)
     }
-    if e == 0 || count < 2 { return }
+    if e == 0 || (count < 2 && openMarks == 0) { return }
     typing.addType(e)
     const mark = base.scratchMark()
     sought = base.scratchWords(count * 2)
     foundInOrder = base.scratchWords(count)
+    foundRoom = count
     soughtCount = count
     foundCount = 0
     // (As they were read, the first one first.)
@@ -3535,29 +3705,102 @@ fn orderTemporaries(e: usize) -> void {
     }
     index = 0
     while index < foundCount {
-        state.addTemporary(base.getWord(foundInOrder + index * 8))
+        const o = base.getWord(foundInOrder + index * 8)
+        if !ast.obj(o).*.noDestroy { state.addTemporary(o) }
         index += 1
     }
     soughtCount = 0
     base.releaseScratch(mark)
 }
 
+// The temporaries the expression `e` makes taken off the list: the
+// compiler computed its value, the program makes none of them.
+pub fn dropMade(e: usize) -> void {
+    var count: usize = 0
+    var c = state.currentTemporaries()
+    while c != 0 {
+        count += 1
+        c = state.cellNext(c)
+    }
+    if count == 0 { return }
+    const mark = base.scratchMark()
+    sought = base.scratchWords(count * 2)
+    foundInOrder = base.scratchWords(count)
+    foundRoom = count
+    soughtCount = count
+    foundCount = 0
+    var index: usize = 0
+    c = state.currentTemporaries()
+    while c != 0 {
+        base.putWord(sought + index * 16, state.cellNode(c))
+        base.putWord(sought + index * 16 + 8, 0)
+        index += 1
+        c = state.cellNext(c)
+    }
+    droppingMade = true
+    findMade(e)
+    droppingMade = false
+    index = 0
+    while index < foundCount {
+        state.removeTemporary(base.getWord(foundInOrder + index * 8))
+        index += 1
+    }
+    soughtCount = 0
+    base.releaseScratch(mark)
+}
+
+var droppingMade = false
+
 fn noteMade(o: usize) -> void {
     if o == 0 || ast.obj(o).*.name != 0 || !ast.obj(o).*.isLocal { return }
     const index = soughtIndex(o)
     if index == soughtCount || base.getWord(sought + index * 16 + 8) != 0 { return }
     base.putWord(sought + index * 16 + 8, 2)
+    addFound(o)
+}
+
+fn addFound(o: usize) -> void {
+    if foundCount == foundRoom {
+        const larger = base.alloc(foundRoom * 16 + 64)
+        var index: usize = 0
+        while index < foundCount {
+            base.putWord(larger + index * 8, base.getWord(foundInOrder + index * 8))
+            index += 1
+        }
+        foundInOrder = larger
+        foundRoom = foundRoom * 2 + 8
+    }
     base.putWord(foundInOrder + foundCount * 8, o)
     foundCount += 1
+    foundEver += 1
+}
+
+// The arguments found since there were `before`, taken over by the call
+// they are for (madeArgument's; only noted for a jump before it).
+fn dropArguments(before: usize) -> void {
+    var from = before
+    var kept = before
+    while from < foundCount {
+        const o = base.getWord(foundInOrder + from * 8)
+        if !ast.obj(o).*.noDestroy {
+            base.putWord(foundInOrder + kept * 8, o)
+            kept += 1
+        }
+        from += 1
+    }
+    foundCount = kept
 }
 
 // The temporaries the expression or statement `n` makes, noted in order.
 fn findMade(n: usize) -> void {
-    if n == 0 || foundCount == soughtCount { return }
+    if n == 0 || (foundCount == soughtCount && openMarks == 0) { return }
     const node = ast.node(n)
     const k = node.*.kind
+    if k == ast.STMT_EXPR && !droppingMade { reachMark(n) }
     if k == ast.VAR {
         noteMade(node.*.variable)
+    } else if k == ast.ADDR && node.*.variable != 0 && !droppingMade {
+        addFound(node.*.variable)
     } else if k == ast.COMMA {
         // (`(made at tmp, tmp)`: tmp is made when its constructor returns,
         // not where its address is given to it.)
@@ -3609,28 +3852,35 @@ fn findMadeByCall(n: usize) -> void {
         argument = ast.node(argument).*.next
     }
     var makers: u32 = 0
-    var before = foundCount
+    const start = foundCount
+    var before = foundEver
     if node.*.order & ast.ORDER_CALLEE != 0 {
         findMade(node.*.lhs)
-        if foundCount != before { makers += 1 }
+        if foundEver != before { makers += 1 }
     }
     var step: usize = 0
     while step < count {
-        before = foundCount
+        before = foundEver
         findMade(base.getWord(list + ast.argumentAt(node.*.order, count, step) * 8))
-        if foundCount != before { makers += 1 }
+        if foundEver != before { makers += 1 }
         step += 1
     }
     if node.*.order & ast.ORDER_CALLEE == 0 { findMade(node.*.lhs) }
     if makers > 1 && node.*.order == 0 { node.*.order = ast.ORDER_LAST }
     base.releaseScratch(mark)
+    if openMarks != 0 { dropArguments(start) }
     noteMade(node.*.returnBuffer)
 }
 
 // The destruction of the object `o` (a temporary, or one on the cleanup
 // stack); one made in a branch only when its flag says it was made.
 fn destroyTemporary(o: usize, token: usize) -> usize {
-    const d = destroy(addressOf(variable(o, token), token), ast.obj(o).*.ty, true, token)
+    var d = destroy(addressOf(variable(o, token), token), ast.obj(o).*.ty, true, token)
+    if ast.obj(o).*.endedBy != 0 {
+        const args = base.alloc(8)
+        base.putWord(args, addressOf(variable(o, token), token))
+        d = sequence(typed(expr.buildCall(variable(ast.obj(o).*.endedBy, token), args, 1, token)), d, token)
+    }
     const guard = ast.obj(o).*.destroyGuard
     if guard == 0 || isNothing(d) { return d }
     const c = ast.make(ast.COND, token)
@@ -3643,12 +3893,38 @@ fn destroyTemporary(o: usize, token: usize) -> usize {
 
 // A flag for the temporaries of a branch (destroyGuard): a local int.
 pub fn branchFlag(token: usize) -> usize {
-    return newTemp(types.intOf(), token)
+    const flag = newTemp(types.intOf(), token)
+    ast.obj(flag).*.isBranchFlag = true
+    return flag
+}
+
+// Whether `n` is a setFlag of such a flag: nothing to a constant
+// expression, whose temporaries the compiler ends.
+pub fn setsBranchFlag(n: usize) -> bool {
+    return ast.kindOf(n) == ast.ASSIGN && ast.kindOf(ast.node(n).*.lhs) == ast.VAR && ast.obj(ast.node(ast.node(n).*.lhs).*.variable).*.isBranchFlag
 }
 
 // `flag = value`, an expression.
 pub fn setFlag(flag: usize, value: i64, token: usize) -> usize {
     return typed(ast.binary(ast.ASSIGN, variable(flag, token), number(value, types.intOf(), token), token))
+}
+
+// `__attribute__((cleanup(f)))` of the local `o`, f's token `named`: f is
+// called with o's address where o ends, before its destructor.
+pub fn endWith(o: usize, named: usize) -> void {
+    const saved = cursor.save()
+    cursor.restore(named)
+    const callee = expr.assign()
+    cursor.restore(saved)
+    const args = base.alloc(8)
+    base.putWord(args, addressOf(variable(o, named), named))
+    // (The call made once here: the function chosen, and an error in the
+    // declaration when there is none.)
+    const call = expr.buildCall(callee, args, 1, named)
+    const chosen = ast.node(call).*.lhs
+    if ast.kindOf(chosen) != ast.VAR || types.kind(ast.obj(ast.node(chosen).*.variable).*.ty) != types.FUNC { tokens.errorAt(named, "cleanup's argument is not a function") }
+    ast.obj(o).*.endedBy = ast.node(chosen).*.variable
+    if state.cleanupCount() == 0 || state.cleanupAt(state.cleanupCount() - 1) != o { state.pushCleanup(o) }
 }
 
 // (Those the expression `e` made.)
@@ -3671,7 +3947,7 @@ fn destroyTemporaries(e: usize, token: usize) -> usize {
 pub fn makeResult(result: usize, value: usize, token: usize) -> usize {
     const outer = state.aggregate()
     state.setAggregate(result)
-    const made = construct(addressOf(variable(result, token), token), ast.obj(result).*.ty, argumentList(value, 0), 1, token)
+    const made = constructCopying(addressOf(variable(result, token), token), ast.obj(result).*.ty, value, token)
     state.setAggregate(outer)
     return typing.cast(made, types.voidOf())
 }
@@ -3814,6 +4090,12 @@ fn madeStatic(o: usize, owner: usize, token: usize) -> usize {
     ast.obj(kept).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     ast.obj(kept).*.isThreadLocal = ast.obj(owner).*.isThreadLocal
     ast.obj(kept).*.runtimeInit = true
+    if ast.obj(kept).*.isThreadLocal && hasDestructor(ty) {
+        const cell = base.alloc(16)
+        base.putWord(cell, kept)
+        base.putWord(cell + 8, keptPerThread)
+        keptPerThread = cell
+    }
     const place = newTemp(types.pointerTo(ty), token)
     ast.obj(o).*.storedAt = place
     return typed(ast.binary(ast.ASSIGN, variable(place, token), addressOf(variable(kept, token), token), token))
@@ -3919,10 +4201,87 @@ fn destroyAbove(height: usize, skip: usize, token: usize) -> usize {
     return block
 }
 
+// A statement expression in a full expression: the temporaries the
+// expression has made when it is reached are known only once all of it is
+// read (orderTemporaries), after the jumps out of the block. So the block
+// starts with a mark on the cleanup stack; each jump past it gets a block,
+// empty, in the place of their destruction (cells of the block, next: the
+// mark's initData), filled when the expression ends (reachMark); its
+// `definition` then has the temporaries (a count, the objects), for the
+// gotos, resolved last.
+pub fn expressionMark(token: usize) -> usize {
+    const mark = ast.newObj(0, types.voidOf(), token)
+    ast.obj(mark).*.isExpressionMark = true
+    state.pushCleanup(mark)
+    return mark
+}
+
+// The statement expressions with jumps out of them whose expression has
+// not ended.
+var openMarks: usize = 0
+
+// The statement expression `n` is read: its mark is found by it, when
+// something jumps past it.
+pub fn markExpression(n: usize, mark: usize) -> void {
+    if ast.obj(mark).*.initData == 0 && !ast.obj(mark).*.isReferenced { return }
+    ast.node(n).*.variable = mark
+    openMarks += 1
+}
+
+fn appendMarked(block: usize, mark: usize, token: usize) -> void {
+    if ast.obj(mark).*.definition != 0 {
+        endTemporaries(block, ast.obj(mark).*.definition, token)
+        return
+    }
+    const place = ast.make(ast.BLOCK, token)
+    appendStatement(block, place)
+    const cell = base.alloc(16)
+    base.putWord(cell, place)
+    base.putWord(cell + 8, ast.obj(mark).*.initData)
+    ast.obj(mark).*.initData = cell
+}
+
+// The temporaries of the list `made` (a count, the objects) ended in
+// `block`, the last made first.
+fn endTemporaries(block: usize, made: usize, token: usize) -> void {
+    var index = base.getWord(made)
+    while index > 0 {
+        index -= 1
+        appendStatement(block, statementOf(destroyTemporary(base.getWord(made + 8 + index * 8), token), token))
+    }
+}
+
+// The statement expression `n` reached in the order the expression around
+// it is evaluated in, the temporaries found so far (foundInOrder) made.
+fn reachMark(n: usize) -> void {
+    const mark = ast.node(n).*.variable
+    if mark == 0 { return }
+    ast.node(n).*.variable = 0
+    openMarks -= 1
+    foundEver += 1
+    const made = base.alloc(8 + foundCount * 8)
+    base.putWord(made, foundCount)
+    var index: usize = 0
+    while index < foundCount {
+        base.putWord(made + 8 + index * 8, base.getWord(foundInOrder + index * 8))
+        index += 1
+    }
+    ast.obj(mark).*.definition = made
+    var cell = ast.obj(mark).*.initData
+    while cell != 0 {
+        endTemporaries(base.getWord(cell), made, ast.tokenOf(base.getWord(cell)))
+        cell = base.getWord(cell + 8)
+    }
+}
+
 // Appends to `block` the end of the object `o` of the cleanup stack: off
 // the list of objects an exception destroys first, also when it was
 // moved out, then destroyed.
 fn appendDestruction(block: usize, o: usize, wasMovedOut: bool, token: usize) -> void {
+    if ast.obj(o).*.isExpressionMark {
+        appendMarked(block, o, token)
+        return
+    }
     if ast.obj(o).*.ehListed { appendStatement(block, statementOf(unlisted(o, token), token)) }
     if wasMovedOut { return }
     appendStatement(block, statementOf(destroyTemporary(o, token), token))
@@ -3934,6 +4293,18 @@ pub fn leaveScope(height: usize, token: usize) -> usize {
     const s = destroyFrom(height, token)
     state.popCleanups(height)
     return s
+}
+
+// The same after the expression `e`, in the expression.
+pub fn leaveScopeAfter(e: usize, height: usize, token: usize) -> usize {
+    var n = e
+    while state.cleanupCount() > height {
+        const o = state.cleanupAt(state.cleanupCount() - 1)
+        if ast.obj(o).*.ehListed { n = sequence(n, unlisted(o, token), token) }
+        n = sequence(n, destroyTemporary(o, token), token)
+        state.popCleanups(state.cleanupCount() - 1)
+    }
+    return n
 }
 
 // The goto `n` in the block made for it: the objects in scope there
@@ -3970,6 +4341,8 @@ pub fn jumpStatement(n: usize, height: usize) -> usize {
 // anything else is consumed (copied when an object, moved when a
 // temporary).
 pub var movedOut: usize = 0
+// Whether the value (returnValue's) is made in the caller's buffer.
+var madeInPlace = false
 
 pub fn returnValue(value: usize, ty: usize) -> usize {
     // `return arr;` of a local of another class (`Ref<Array>` for a
@@ -3986,65 +4359,80 @@ pub fn returnValue(value: usize, ty: usize) -> usize {
     // (An rvalue reference parameter or local too: `return params;` of a
     // `WriteParams&&` lambda parameter for an ExceptionOr<WriteParams>
     // result, WebCore's FileSystemWritableFileStreamSink.)
-    if ast.kindOf(value) == ast.DEREF && ast.kindOf(ast.node(value).*.lhs) == ast.VAR && isClassType(ast.typeOf(value)) && !sameClass(types.unqualified(ast.typeOf(value)), types.unqualified(ty)) {
+    // (And for a result of its own class, from C++20 on.)
+    if ast.kindOf(value) == ast.DEREF && ast.kindOf(ast.node(value).*.lhs) == ast.VAR && isClassType(ast.typeOf(value)) && (standard.cppYear >= 2020 || !sameClass(types.unqualified(ast.typeOf(value)), types.unqualified(ty))) {
         const local = ast.obj(ast.node(ast.node(value).*.lhs).*.variable)
         if local.*.isLocal && types.isRvalueReference(local.*.ty) && !types.isConst(types.referenced(local.*.ty)) { ast.node(value).*.xvalue = true }
     }
     const converted = convertValue(value, ty)
     movedOut = 0
+    madeInPlace = false
     if ast.kindOf(converted) == ast.VAR {
         const o = ast.node(converted).*.variable
         var index = state.cleanupCount()
         while index > 0 {
             index -= 1
-            if state.cleanupAt(index) == o {
-                // A local with a destructor: its bytes taken over (not
-                // destroyed) when they may move; else moved out by its
-                // move constructor (an object pointing into itself, a
-                // Vector's inline buffer) and destroyed as any local.
-                if isTriviallyCopyable(ast.obj(o).*.ty) || !ast.obj(o).*.isLocal || !types.inMemory(ty) {
-                    movedOut = o
-                    return converted
-                }
-                if !types.isReference(ast.obj(o).*.ty) && !types.isConst(ast.obj(o).*.ty) { ast.node(converted).*.xvalue = true }
-                break
+            if state.cleanupAt(index) == o && ast.obj(o).*.endedBy == 0 && (isTriviallyCopyable(ast.obj(o).*.ty) || !ast.obj(o).*.isLocal || !types.inMemory(ty)) {
+                // A local with a destructor whose bytes may move: taken
+                // over, not destroyed.
+                movedOut = o
+                return converted
             }
         }
+        // Any other local, a parameter too, is moved out by its move
+        // constructor (an object pointing into itself, a Vector's inline
+        // buffer), then destroyed as any local.
+        if ast.obj(o).*.isLocal && ast.obj(o).*.name != 0 && !types.isReference(ast.obj(o).*.ty) && !types.isConst(ast.obj(o).*.ty) { ast.node(converted).*.xvalue = true }
     }
     const result = consumed(converted)
-    elideIntoResult(result)
+    madeInPlace = elideIntoResult(result)
     return result
 }
 
 // `return T(args);` (or a call's result of T) in a function whose
 // result goes to the caller's buffer: the object made right there, as
-// C++17 has it (its `this` the caller's object, no copy of its bytes).
-fn elideIntoResult(value: usize) -> void {
+// C++17 has it (its `this` the caller's object, no copy of its bytes);
+// whether it is.
+fn elideIntoResult(value: usize) -> bool {
+    const rt = types.baseOf(ast.obj(state.currentFunction()).*.ty)
+    const hidden = resultBuffer(rt)
+    return hidden != 0 && isClassType(rt) && makeInResult(value, rt, hidden)
+}
+
+// The hidden parameter of the function being read holding the address of
+// the caller's buffer for its result, an `rt`; 0 when it goes back in
+// registers.
+fn resultBuffer(rt: usize) -> usize {
     const f = state.currentFunction()
-    if f == 0 || ast.obj(f).*.params == 0 { return }
-    const rt = types.baseOf(ast.obj(f).*.ty)
-    if !isClassType(rt) || !types.inMemory(rt) { return }
+    if f == 0 || ast.obj(f).*.params == 0 || !types.inMemory(rt) { return 0 }
     const hidden = base.getWord(ast.obj(f).*.params)
-    if ast.obj(hidden).*.name != 0 || types.kind(ast.obj(hidden).*.ty) != types.PTR || !sameClass(types.baseOf(ast.obj(hidden).*.ty), rt) { return }
-    makeInResult(value, rt, hidden)
+    return if ast.obj(hidden).*.isResultBuffer { hidden } else { 0 }
 }
 
 // The prvalue `value` of the class `rt` made where the hidden parameter
-// `hidden` points (`return (check(), f());`: f's result).
-fn makeInResult(value: usize, rt: usize, hidden: usize) -> void {
+// `hidden` points (`return (check(), f());`: f's result); whether it is.
+fn makeInResult(value: usize, rt: usize, hidden: usize) -> bool {
     const x = prvalueOf(value)
     const node = ast.node(x)
-    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return }
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return false }
     if node.*.kind == ast.FUNCALL && node.*.returnBuffer != 0 {
         ast.obj(node.*.returnBuffer).*.storedAt = hidden
-    } else if node.*.kind == ast.VAR && x != value {
+        return true
+    }
+    if node.*.kind == ast.VAR && x != value {
         // (An unnamed temporary of the function's: the object made.)
         const tmp = node.*.variable
-        if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic { ast.obj(tmp).*.storedAt = hidden }
-    } else if node.*.kind == ast.COND {
-        makeInResult(node.*.then, rt, hidden)
-        makeInResult(node.*.els, rt, hidden)
+        if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic {
+            ast.obj(tmp).*.storedAt = hidden
+            return true
+        }
     }
+    if node.*.kind == ast.COND {
+        const first = makeInResult(node.*.then, rt, hidden)
+        const second = makeInResult(node.*.els, rt, hidden)
+        return first && second
+    }
+    return false
 }
 
 // Named return value optimization: `return local;` of a class that
@@ -4063,7 +4451,7 @@ pub fn nrvoCandidate(value: usize, rt: usize) -> usize {
     const f = state.currentFunction()
     if f == 0 || ast.kindOf(value) != ast.VAR || !isClassType(rt) || !types.inMemory(rt) || isTriviallyCopyable(rt) { return 0 }
     const o = ast.node(value).*.variable
-    if !ast.obj(o).*.isLocal || ast.obj(o).*.isStatic || ast.obj(o).*.storedAt != 0 || types.isReference(ast.obj(o).*.ty) { return 0 }
+    if !ast.obj(o).*.isLocal || ast.obj(o).*.isStatic || ast.obj(o).*.storedAt != 0 || ast.obj(o).*.endedBy != 0 || types.isReference(ast.obj(o).*.ty) { return 0 }
     if !sameClass(types.unqualified(ast.obj(o).*.ty), types.unqualified(rt)) || types.size(ast.obj(o).*.ty) != types.size(rt) { return 0 }
     if ast.obj(f).*.params == 0 { return 0 }
     const hidden = base.getWord(ast.obj(f).*.params)
@@ -4075,6 +4463,18 @@ pub fn nrvoCandidate(value: usize, rt: usize) -> usize {
         cell = base.getWord(cell + 8)
     }
     return o
+}
+
+// `return local;` with the local made in the caller's buffer
+// (nrvoChoice): the function's other objects are destroyed, and it
+// returns, the local where it is.
+pub fn returnInPlace(local: usize, token: usize) -> usize {
+    const block = ast.make(ast.BLOCK, token)
+    appendStatement(block, destroyAbove(0, local, token))
+    const n = ast.make(ast.RETURN, token)
+    ast.node(n).*.lhs = variable(local, token)
+    appendStatement(block, n)
+    return block
 }
 
 // Another kind of return in the function being read: no NRVO there.
@@ -4124,12 +4524,16 @@ pub fn resolveNrvo(f: usize) -> void {
 
 // A return (the RETURN `n`, its value read): the value is kept, the
 // temporaries and every object of the function are destroyed, then the
-// function returns.
+// function returns. A value made in the caller's buffer stays there: what
+// the destruction of the function's objects does to it (a scope exit's
+// `[&result]`) is done to the result.
 pub fn returnStatement(n: usize) -> usize {
     const token = ast.tokenOf(n)
     const value = ast.node(n).*.lhs
     const skip = movedOut
+    const inPlace = madeInPlace
     movedOut = 0
+    madeInPlace = false
     if state.cleanupCount() == 0 && !state.hasTemporaries() { return n }
     const block = ast.make(ast.BLOCK, token)
     if value != 0 {
@@ -4143,6 +4547,7 @@ pub fn returnStatement(n: usize) -> usize {
                 ast.node(value).*.ty = ty
             }
             const tmp = newTemp(ty, token)
+            if inPlace { ast.obj(tmp).*.storedAt = resultBuffer(ty) }
             appendStatement(block, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(tmp, token), value, token)), token))
             const kept = variable(tmp, token)
             if isRef { ast.node(kept).*.ty = ast.typeOf(value) }
@@ -5197,6 +5602,7 @@ pub fn memberFunction(classTy: usize, fnType: usize, nameToken: usize, name: u32
         }
     }
     noteSpecialMember(classTy, fnType, isCtor, name)
+    if isDtor && !makingImplicitDestructor { at(c).*.declaredDestructor = true }
     var generatedBody: usize = 0
     // (A defaulted comparison is constexpr, C++20's [dcl.fct.def.default]:
     // WTF::Range's operator== in B3's constant effects table.)
@@ -5227,6 +5633,9 @@ pub fn memberFunction(classTy: usize, fnType: usize, nameToken: usize, name: u32
         const dp = types.at(fnType).*.params
         if defaulted && !isDtor && dp != 0 && types.param(dp).*.next == 0 && types.isRvalueReference(types.param(dp).*.ty) && sameClass(types.unqualified(types.referenced(types.param(dp).*.ty)), classTy) {
             if isCtor { at(c).*.defaultedMove = true } else if name == assignName { at(c).*.defaultedMoveAssign = true }
+        }
+        if defaulted && !isDtor && dp != 0 && types.param(dp).*.next == 0 && types.kind(types.param(dp).*.ty) == types.REF && !types.isRvalueReference(types.param(dp).*.ty) && sameClass(types.unqualified(types.referenced(types.param(dp).*.ty)), classTy) {
+            if isCtor { at(c).*.defaultedCopyConstructor = true } else if name == assignName { at(c).*.defaultedCopyAssign = true }
         }
         // (A deleted copy or move constructor: no object of the class is
         // made so, __is_constructible says.)
@@ -5524,16 +5933,12 @@ pub fn staticMember(classTy: usize, declared: usize, nameToken: usize, attr: usi
     const c = info(classTy)
     const name = tokens.name(nameToken)
     var ty = declared
-    if types.isAutoResult(types.unqualified(ty)) && (cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE)) {
+    if types.hasAutoResult(ty) && (cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE)) {
         // `static constexpr auto found_info = info;`: the initializer's
         // type (read once for it).
         const start = cursor.save()
         cursor.advance()
-        const e = expr.assign()
-        typing.addType(e)
-        ty = types.unqualified(types.referenced(ast.typeOf(e)))
-        if types.kind(ty) == types.ARRAY { ty = types.pointerTo(types.baseOf(ty)) }
-        if types.kind(ty) == types.FUNC { ty = types.pointerTo(ty) }
+        ty = typing.deducedType(ty, expr.readAhead(), false)
         cursor.restore(start)
     }
     if types.unqualified(ty) == deducedMarker() {
@@ -5565,8 +5970,18 @@ pub fn staticMember(classTy: usize, declared: usize, nameToken: usize, attr: usi
     obj.*.linkName = mangle.variableSymbol(at(c).*.prefix, name)
     obj.*.symbol = obj.*.linkName
     obj.*.alignment = types.alignOf(ty)
+    obj.*.isThreadLocal = decl.attrAt(attr).*.isThreadLocal
     state.addGlobal(o)
     const bound = scope.bindVariable(name, o)
+    const defined = cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE) || decl.attrAt(attr).*.isInline
+    const making = if defined && obj.*.isThreadLocal { startThreadObject(o) } else { 0 }
+    staticMemberInitialized(o, nameToken, attr)
+    if making != 0 { endThreadObject(o, making, nameToken) }
+}
+
+fn staticMemberInitialized(o: usize, nameToken: usize, attr: usize) -> void {
+    const obj = ast.obj(o)
+    const ty = obj.*.ty
     if (cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE)) && (isObjectType(ty) || (isClassType(ty) && cursor.is(names.P_ASSIGN) && !cursor.isToken(cursor.peekNext(), names.P_LBRACE)) || bracedCopyAhead(ty)) {
         // (`static constexpr std::optional<R> range { std::nullopt };`:
         // constructed when the program starts, as a global object is.)
@@ -5599,6 +6014,7 @@ pub fn staticMember(classTy: usize, declared: usize, nameToken: usize, attr: usi
 // tokens, read in each constructor.
 pub fn memberInitializerTokens(m: usize) -> void {
     types.member(m).*.initPrefix = scope.currentNamespace()
+    types.member(m).*.initInBlock = !scope.isFileScope() || scope.exposeSuspended
     if cursor.consume(names.P_ASSIGN) {
         types.member(m).*.init = cursor.peek()
     } else if cursor.is(names.P_LBRACE) {
@@ -6410,7 +6826,8 @@ pub fn memberwiseAssignment(token: usize) -> usize {
     const classTy = ast.obj(state.currentFunction()).*.classType
     const self = deref(thisPointer(token), token)
     typing.addType(self)
-    return memberwiseAssign(self, sourceParameter(token), classTy, token)
+    const from = sourceParameter(token)
+    return memberwiseAssign(self, from, classTy, expr.isRvalueArgument(from), token)
 }
 
 pub fn constructorPrologue(fnObj: usize) -> usize {
@@ -6423,10 +6840,12 @@ pub fn constructorPrologue(fnObj: usize) -> usize {
         if at(c).*.hasVBases {
             const vttLocal = newTemp(voidPointer(), token)
             const read = typed(ast.binary(ast.ASSIGN, variable(vttLocal, token), deref(typing.cast(self, types.pointerTo(voidPointer())), token), token))
-            const madeWith = copyConstructAs(self, classTy, sourceParameter(token), token, 0, vttLocal)
+            const from = sourceParameter(token)
+            const madeWith = copyConstructAs(self, classTy, from, expr.isRvalueArgument(from), token, 0, vttLocal)
             return ast.unary(ast.EXPR_STMT, sequence(read, madeWith, token), token)
         }
-        const made = copyConstruct(self, classTy, sourceParameter(token), token, 0)
+        const from = sourceParameter(token)
+        const made = copyConstructAs(self, classTy, from, expr.isRvalueArgument(from), token, 0, 0)
         return ast.unary(ast.EXPR_STMT, made, token)
     }
     // The initializers given: cells of (member or 0 for the base, args,
@@ -6770,6 +7189,19 @@ pub fn destructorEpilogue(fnObj: usize, token: usize) -> usize {
     return block
 }
 
+// `return;` in a destructor: the members and the bases are destroyed all
+// the same ([class.dtor]), by the epilogue after the body, so it goes to
+// the body's end (functionBody), the objects of its scopes destroyed.
+// (A jump whose `value` is 1, for the constant evaluator: out of the
+// loops and switches around it.)
+pub fn leaveDestructorBody(token: usize) -> usize {
+    if state.bodyEnd() == 0 { state.setBodyEnd(state.newLabel()) }
+    const n = ast.make(ast.JUMP, token)
+    ast.node(n).*.label = state.bodyEnd()
+    ast.node(n).*.value = 1
+    return jumpStatement(n, 0)
+}
+
 // The body of a function with what C++ adds around it: the constructor's
 // prologue, the destructor's epilogue, the destruction of the parameters
 // passed by value.
@@ -6777,10 +7209,21 @@ pub fn functionBody(fnObj: usize, prologue: usize, body: usize, token: usize) ->
     var epilogue: usize = 0
     if ast.obj(fnObj).*.isDestructor { epilogue = destructorEpilogue(fnObj, token) }
     const cleanups = leaveScope(0, token)
-    if prologue == 0 && epilogue == 0 && cleanups == 0 { return body }
+    var whole = body
+    if state.bodyEnd() != 0 {
+        // The body's `return`s go to its end (leaveDestructorBody): out
+        // of a loop that runs once.
+        whole = ast.make(ast.DO, token)
+        ast.node(whole).*.then = body
+        ast.node(whole).*.cond = number(0, types.intOf(), token)
+        ast.node(whole).*.breakLabel = state.bodyEnd()
+        ast.node(whole).*.continueLabel = state.newLabel()
+        ast.node(whole).*.value = 1
+    }
+    if prologue == 0 && epilogue == 0 && cleanups == 0 { return whole }
     const block = ast.make(ast.BLOCK, token)
     appendStatement(block, prologue)
-    appendStatement(block, body)
+    appendStatement(block, whole)
     appendStatement(block, epilogue)
     appendStatement(block, cleanups)
     return block
@@ -7130,7 +7573,7 @@ fn listTemporary(listType: usize, token: usize) -> (usize, usize) {
     state.setAggregate(array)
     while i < count {
         const where = elementAddress(addressOf(variable(array, token), token), element, number(@intCast(i64, i), types.longOf(), token), token)
-        n = sequence(n, construct(where, element, argumentList(base.getWord(values + i * 8), 0), 1, token), token)
+        n = sequence(n, constructCopying(where, element, base.getWord(values + i * 8), token), token)
         i += 1
     }
     state.setAggregate(outer)
@@ -7139,7 +7582,15 @@ fn listTemporary(listType: usize, token: usize) -> (usize, usize) {
         if before != 0 { n = sequence(before, n, token) }
     }
     base.releaseScratch(mark)
-    if !staticListArrays && hasDestructor(arrayType) { state.addTemporary(array) }
+    if !staticListArrays && hasDestructor(arrayType) {
+        // (Made when its last element is: destroyed before the temporaries
+        // its elements were made from, orderTemporaries.)
+        if state.hasTemporaries() && !isNothing(n) {
+            n = ast.binary(ast.COMMA, n, variable(array, token), token)
+            ast.node(n).*.ty = arrayType
+        }
+        state.addTemporary(array)
+    }
     const first = typing.cast(addressOf(variable(array, token), token), types.pointerTo(types.constOf(element)))
     const list = temporaryObject(listType, argumentList(first, number(@intCast(i64, count), types.ulongOf(), token)), 2, token)
     // (The array is a temporary bound to the list as a reference would be,
@@ -7182,13 +7633,13 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         const e = typed(assignWithin())
         const from = ast.typeOf(e)
         if cursor.is(names.P_ELLIPSIS) || expr.conversionRank(from, plain) > 0 || types.kind(types.referenced(from)) == types.VOID {
-            return construct(address, ty, argumentList(e, 0), 1, token)
+            return constructCopying(address, ty, e, token)
         }
         state.setTemporaries(outerTemporaries)
         cursor.restore(start)
         return elidedAggregate(address, plain, token)
     }
-    return construct(address, ty, argumentList(typed(assignWithin()), 0), 1, token)
+    return constructCopying(address, ty, typed(assignWithin()), token)
 }
 
 // The aggregate class `ty` at `address` made of the elements at the
@@ -7223,10 +7674,8 @@ fn elidedAggregate(address: usize, ty: usize, token: usize) -> usize {
             }
         } else if types.member(m).*.init != 0 {
             n = sequence(n, initializeMember(where, m, token), token)
-        } else if needsConstruction(mt) {
-            n = sequence(n, construct(where, mt, 0, 0, token), token)
         } else if types.member(m).*.bitWidth == 0 {
-            n = sequence(n, zeroAt(where, types.size(mt), token), token)
+            n = sequence(n, leftOut(where, mt, token), token)
         }
         m = types.member(m).*.next
     }
@@ -7234,6 +7683,7 @@ fn elidedAggregate(address: usize, ty: usize, token: usize) -> usize {
 }
 
 fn elidedArray(address: usize, ty: usize, token: usize) -> usize {
+    if literalAhead(ty) { return literalInto(address, ty, token) }
     const element = types.baseOf(ty)
     var n = nothing(token)
     var index: i64 = 0
@@ -7256,11 +7706,39 @@ fn elidedArray(address: usize, ty: usize, token: usize) -> usize {
                 index += made.1
             }
         } else {
-            n = sequence(n, construct(where, element, 0, 0, token), token)
+            n = sequence(n, leftOut(where, element, token), token)
             index += 1
         }
     }
     return n
+}
+
+// Whether the string literal at the cursor is the value of the array
+// type `ty` (`"ab"` for a `char tag[4]` of a class made in code).
+fn literalAhead(ty: usize) -> bool {
+    return types.kind(ty) == types.ARRAY && tokens.kind(cursor.peek()) == tokens.STRING && types.isInteger(types.baseOf(ty))
+}
+
+// The array `ty` at `address` given that literal, the rest of it zero.
+fn literalInto(address: usize, ty: usize, token: usize) -> usize {
+    const literal = cursor.peek()
+    cursor.advance()
+    const element = types.baseOf(ty)
+    var n = zeroAt(address, types.size(ty), token)
+    var index: i64 = 0
+    while index < types.at(ty).*.arrayLength && index < types.at(tokens.at(literal).*.ty).*.arrayLength {
+        const unit = initializer.literalUnit(literal, element, index)
+        if unit != 0 { n = sequence(n, typed(ast.binary(ast.ASSIGN, deref(elementAddress(address, element, number(index, types.longOf(), token), token), token), number(unit, element, token), token)), token) }
+        index += 1
+    }
+    return n
+}
+
+// The object of type `ty` at `address` that braces around it leave out,
+// as `{}` makes it (a reference's a temporary, construct's).
+fn leftOut(address: usize, ty: usize, token: usize) -> usize {
+    if types.isReference(ty) { return construct(address, ty, 0, 0, token) }
+    return valueInitialized(address, ty, token)
 }
 
 // Whether the element at the cursor is a pack expansion of an empty
@@ -7303,7 +7781,14 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
     const seen = scope.packSeen
     scope.packSeen = 0
     const where = elementAddress(address, element, number(index, types.longOf(), token), token)
-    var n = construct(where, element, argumentList(typed(assignWithin()), 0), 1, token)
+    if types.kind(element) == types.ARRAY && types.at(element).*.arrayLength > 0 {
+        // `T grid[2][2] = { a, b, c };`: an array's elements without its
+        // braces.
+        const elided = elidedArray(where, element, token)
+        scope.packSeen = seen
+        return -> (elided, 1)
+    }
+    var n = elementInto(where, element, token)
     var made: i64 = 1
     if standard.cpp && cursor.is(names.P_ELLIPSIS) && scope.packIndex < 0 {
         const holder = scope.packSeen
@@ -7316,7 +7801,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
             scope.packIndex = e
             cursor.restore(start)
             const at_ = elementAddress(address, element, number(index + e, types.longOf(), token), token)
-            n = sequence(n, construct(at_, element, argumentList(typed(assignWithin()), 0), 1, token), token)
+            n = sequence(n, constructCopying(at_, element, typed(assignWithin()), token), token)
             scope.packIndex = -1
             e += 1
         }
@@ -7389,6 +7874,13 @@ fn braceInitializer(address: usize, ty: usize, token: usize) -> usize {
     cursor.expect(names.P_LBRACE)
     const k = types.kind(ty)
     var n = nothing(token)
+    if literalAhead(ty) {
+        // `char tag[4] { "ab" }`.
+        n = literalInto(address, ty, token)
+        const last = cursor.consume(names.P_COMMA)
+        cursor.expect(names.P_RBRACE)
+        return n
+    }
     if k == types.ARRAY {
         const element = types.baseOf(ty)
         var index: i64 = 0
@@ -7720,7 +8212,7 @@ fn initializeFrom(local: usize, address: usize, ty: usize, value: usize, token: 
             return value
         }
     }
-    return construct(address, ty, argumentList(value, 0), 1, token)
+    return constructCopying(address, ty, value, token)
 }
 
 // The guard symbol of the static local being declared (set by decl.mlx):
@@ -7733,9 +8225,11 @@ var guardReleaseFunction: usize = 0
 
 // A static local's guard: two words, the first's low byte set once the
 // object is made, the second the thread making it (libcpp's abi.cpp).
-fn newGuard(token: usize) -> usize {
-    const flag = decl.newAnonymousGlobal(types.arrayOf(types.ulongOf(), 2), token)
+// (A thread's object: a byte of the thread's own.)
+fn newGuard(perThread: bool, token: usize) -> usize {
+    const flag = decl.newAnonymousGlobal(if perThread { types.ucharOf() } else { types.arrayOf(types.ulongOf(), 2) }, token)
     ast.obj(flag).*.initData = base.alloc(16)
+    ast.obj(flag).*.isThreadLocal = perThread
     if staticGuardName != 0 {
         ast.obj(flag).*.name = staticGuardName
         ast.obj(flag).*.symbol = staticGuardName
@@ -7757,7 +8251,7 @@ pub fn onceForProgram(o: usize, first: usize, last: usize) -> usize {
     const name = if mangled { symbol[2..symbol.length] } else { base.join(base.decimal(@intCast(u64, symbol.length)), symbol) }
     const savedName = staticGuardName
     staticGuardName = base.intern(base.join("_ZGV", name))
-    const flag = newGuard(token)
+    const flag = newGuard(false, token)
     staticGuardName = savedName
     const made = types.pointerTo(types.ucharOf())
     const guard = ast.make(ast.IF, token)
@@ -7777,7 +8271,17 @@ pub fn onceForProgram(o: usize, first: usize, last: usize) -> usize {
 
 // `init` run once whatever the threads: `if (!made) { if
 // (__mlxcc_guard_acquire(guard)) { init; __mlxcc_guard_release(guard); } }`.
+// (A thread's own: `if (!made) { init; made = 1; }`.)
 fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
+    if ast.obj(flag).*.isThreadLocal {
+        const block = ast.make(ast.BLOCK, token)
+        appendStatement(block, statementOf(init, token))
+        appendStatement(block, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(flag, token), number(1, types.ucharOf(), token), token)), token))
+        const first = ast.make(ast.IF, token)
+        ast.node(first).*.cond = typed(ast.unary(ast.NOT, variable(flag, token), token))
+        ast.node(first).*.then = block
+        return first
+    }
     const words = types.pointerTo(types.ulongOf())
     if guardAcquireFunction == 0 {
         guardAcquireFunction = runtimeFunction("__mlxcc_guard_acquire", "__mlxcc_guard_acquire", words, types.intOf())
@@ -7817,12 +8321,12 @@ pub fn boundStatically(o: usize, assigned: usize) -> usize {
 
 pub fn staticReference(o: usize, bound: usize, assigned: usize, token: usize) -> usize {
     const before = extendReference(o, bound, token)
-    return staticLocalOnce(if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
+    return staticLocalOnce(o, if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
 }
 
-pub fn staticLocalOnce(assignments: usize, token: usize) -> usize {
-    const flag = newGuard(token)
-    return onceGuarded(flag, flushTemporaries(assignments, false, token), token)
+pub fn staticLocalOnce(o: usize, assignments: usize, token: usize) -> usize {
+    const flag = newGuard(ast.obj(o).*.isThreadLocal, token)
+    return onceGuarded(flag, withThreadEnd(o, flushTemporaries(assignments, false, token), token), token)
 }
 
 pub fn staticLocalObject(o: usize, token: usize) -> usize {
@@ -7840,7 +8344,7 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         const size = types.size(ty)
         ast.obj(o).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     }
-    const flag = newGuard(token)
+    const flag = newGuard(ast.obj(o).*.isThreadLocal, token)
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
     const outer = state.aggregate()
@@ -7855,20 +8359,26 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         init = braceInitializer(address, ty, token)
         staticListArrays = outerStatic
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(assignWithin(), 0), 1, token)
+        init = constructCopying(address, ty, assignWithin(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
     state.setAggregate(outer)
     init = staticMade(o, init, token)
-    if isNothing(init) { return 0 }
     // (Made at compile time when its constructor can be run on constants,
     // as a global is: [basic.start.static] asks for it, and
     // `is_constant_evaluated()` in the constructor tells.)
-    typing.addType(init)
-    if interp.constantObject(o, init) { return 0 }
-    // (Its bytes are not its value before the declaration runs.)
-    ast.obj(o).*.runtimeInit = true
+    if !isNothing(init) {
+        typing.addType(init)
+        if interp.constantObject(o, init) {
+            init = nothing(token)
+        } else {
+            // (Its bytes are not its value before the declaration runs.)
+            ast.obj(o).*.runtimeInit = true
+        }
+    }
+    init = withThreadEnd(o, init, token)
+    if isNothing(init) { return 0 }
     return onceGuarded(flag, init, token)
 }
 
@@ -7883,7 +8393,6 @@ pub fn constexprLocalImage(local: usize, token: usize) -> void {
     if size <= 0 || (types.kind(ty) == types.ARRAY && types.at(ty).*.arrayLength < 0) { return }
     const start = cursor.save()
     const outerTemporaries = state.takeTemporaries()
-    state.setTemporaries(outerTemporaries)
     const k = types.kind(types.unqualified(ty))
     if k == types.FLOAT || k == types.DOUBLE || k == types.WIDE {
         // (`constexpr double inverseMax = 1.0 / max;`: its bits, from
@@ -7944,7 +8453,7 @@ pub fn constexprLocalImage(local: usize, token: usize) -> void {
         const ignored = cursor.consume(names.P_ASSIGN)
         init = braceInitializer(address, ty, token)
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(expr.assign(), 0), 1, token)
+        init = constructCopying(address, ty, expr.assign(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
@@ -7986,7 +8495,7 @@ pub fn constantArgument(value: usize, ty: usize, token: usize) -> usize {
     ast.obj(o).*.isConstexpr = true
     ast.obj(o).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     const outerTemporaries = state.takeTemporaries()
-    var init = construct(addressOf(variable(o, token), token), ty, argumentList(value, 0), 1, token)
+    var init = constructCopying(addressOf(variable(o, token), token), ty, value, token)
     init = flushTemporaries(init, false, token)
     if !isNothing(init) {
         typing.addType(init)
@@ -8065,7 +8574,7 @@ pub fn globalObject(o: usize, token: usize) -> void {
         }
     } else if cursor.consume(names.P_ASSIGN) {
         const value = assignWithin()
-        init = construct(address, ty, argumentList(value, 0), 1, token)
+        init = constructCopying(address, ty, value, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
@@ -8080,6 +8589,294 @@ pub fn globalObject(o: usize, token: usize) -> void {
             ast.obj(o).*.runtimeInit = true
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Objects of a thread (thread_local)
+//
+// Each thread makes its own and destroys it when it ends. A block's is
+// made the first time the thread's control passes its declaration, under
+// a flag of the thread's (onceGuarded). One at namespace scope is made
+// before the thread's first use of it: `x` is `(flag ? 0 : make(), x)`,
+// where make is a function of the unit that makes all its objects of a
+// thread, in order, and the flag is the unit's ([basic.start.dynamic]);
+// an inline variable's or a template's member's makes that object alone,
+// under a flag every unit shares. One defined in another unit is made
+// through a pointer to that unit's function, `_ZTH<name>`: each unit that
+// names the object defines a weak null one, which stays for an object made
+// by a constant.
+
+// The objects bound to a thread_local reference or member just made whose
+// destruction withThreadEnd registers: cells (object, next), last first.
+var keptPerThread: usize = 0
+var threadAtExitFunction: usize = 0
+// The functions that end an object of a type: cells (type, function,
+// next).
+var threadEnders: usize = 0
+// The unit's: its objects' functions, first to last, the function that
+// calls them, and its flag.
+var unitThreadObjects: usize = 0
+var unitThreadObjectsTail: usize = 0
+var unitThreadInit: usize = 0
+var unitThreadFlag: usize = 0
+
+var madeFunctions: u64 = 0
+
+// A function of the unit's own, named `text` and a number, whose body the
+// caller makes between state.startFunction and endMade.
+fn madeFunction(text: []const u8, token: usize) -> usize {
+    madeFunctions += 1
+    const o = ast.newObj(base.intern(base.join(text, base.decimal(madeFunctions))), types.functionReturning(types.voidOf()), token)
+    ast.obj(o).*.isFunction = true
+    ast.obj(o).*.isStatic = true
+    ast.obj(o).*.isDefinition = true
+    ast.obj(o).*.isReferenced = true
+    state.addGlobal(o)
+    return o
+}
+
+fn endMade(o: usize, body: usize, saved: usize) -> void {
+    ast.obj(o).*.body = body
+    ast.obj(o).*.locals = state.locals()
+    state.endFunction()
+    state.restore(saved)
+}
+
+// Whether two types (classes, or arrays of them) are one.
+fn sameObjects(first: usize, second: usize) -> bool {
+    var a = types.unqualified(first)
+    var b = types.unqualified(second)
+    while types.kind(a) == types.ARRAY && types.kind(b) == types.ARRAY {
+        if types.at(a).*.arrayLength != types.at(b).*.arrayLength { return false }
+        a = types.unqualified(types.baseOf(a))
+        b = types.unqualified(types.baseOf(b))
+    }
+    return sameClass(a, b)
+}
+
+// The function that destroys an object of the type `ty` at the address
+// it is given.
+fn threadEnder(ty: usize, token: usize) -> usize {
+    var c = threadEnders
+    while c != 0 {
+        if sameObjects(base.getWord(c), ty) { return base.getWord(c + 8) }
+        c = base.getWord(c + 16)
+    }
+    const o = madeFunction("__mlxcc_thread_end@", token)
+    c = base.alloc(24)
+    base.putWord(c, ty)
+    base.putWord(c + 8, o)
+    base.putWord(c + 16, threadEnders)
+    threadEnders = c
+    const address = types.pointerTo(types.voidOf())
+    types.at(ast.obj(o).*.ty).*.params = types.newParam(address, 0, token)
+    const saved = state.save()
+    const outer = expr.unevaluated
+    expr.unevaluated = 0
+    state.startFunction(o)
+    const object = decl.newLocal(0, address, token)
+    const cell = base.alloc(16)
+    base.putWord(cell, object)
+    ast.obj(o).*.params = cell
+    const block = ast.make(ast.BLOCK, token)
+    appendStatement(block, statementOf(destroy(typing.cast(variable(object, token), types.pointerTo(ty)), ty, true, token), token))
+    endMade(o, block, saved)
+    expr.unevaluated = outer
+    return o
+}
+
+// `__cxa_thread_atexit(end, &o, 0)`: `o` destroyed when the thread ends.
+fn threadEnd(o: usize, token: usize) -> usize {
+    const address = types.pointerTo(types.voidOf())
+    if threadAtExitFunction == 0 {
+        threadAtExitFunction = runtimeFunction("__cxa_thread_atexit", "__cxa_thread_atexit", address, types.intOf())
+        const second = types.newParam(address, 0, 0)
+        types.param(second).*.next = types.newParam(address, 0, 0)
+        types.param(types.at(ast.obj(threadAtExitFunction).*.ty).*.params).*.next = second
+    }
+    const ender = threadEnder(types.unqualified(ast.obj(o).*.ty), token)
+    ast.obj(ender).*.addressTaken = true
+    const args = base.alloc(3 * 8)
+    base.putWord(args, typing.cast(typed(ast.unary(ast.ADDR, ast.variableNode(ender, token), token)), address))
+    base.putWord(args + 8, typing.cast(addressOf(variable(o, token), token), address))
+    base.putWord(args + 16, typing.cast(number(0, types.longOf(), token), address))
+    return typing.cast(expr.buildCall(ast.variableNode(threadAtExitFunction, token), args, 3, token), types.voidOf())
+}
+
+// What makes the static object `o` (`init`, nothing for one made by a
+// constant), and for a thread's what has it destroyed, after what it
+// keeps alive.
+fn withThreadEnd(o: usize, init: usize, token: usize) -> usize {
+    const kept = keptPerThread
+    keptPerThread = 0
+    if !ast.obj(o).*.isThreadLocal { return init }
+    var n = withKeptEnds(init, kept, token)
+    if !types.isReference(ast.obj(o).*.ty) && hasDestructor(ast.obj(o).*.ty) { n = sequence(n, threadEnd(o, token), token) }
+    return n
+}
+
+fn withKeptEnds(init: usize, kept: usize, token: usize) -> usize {
+    if kept == 0 { return init }
+    return sequence(withKeptEnds(init, base.getWord(kept + 8), token), threadEnd(base.getWord(kept), token), token)
+}
+
+// Before the initializer of the thread's object `o` at namespace scope:
+// what it makes goes to a function of its own.
+pub fn startThreadObject(o: usize) -> usize {
+    const f = madeFunction("__mlxcc_thread_object@", ast.obj(o).*.token)
+    const saved = state.save()
+    state.startFunction(f)
+    if lambda.initializerCode != 0 { lambda.initializerFunction = f }
+    program.collectInits()
+    const making = base.alloc(16)
+    base.putWord(making, f)
+    base.putWord(making + 8, saved)
+    return making
+}
+
+// After it: the function's body, when making or destroying it takes any
+// code.
+pub fn endThreadObject(o: usize, making: usize, token: usize) -> void {
+    const f = base.getWord(making)
+    var cell = program.collectedInits()
+    const ends = withThreadEnd(o, nothing(token), token)
+    const declared = ast.obj(o).*.threadInit
+    if cell == 0 && isNothing(ends) {
+        ast.obj(f).*.isReferenced = false
+        ast.obj(f).*.isDefinition = false
+        endMade(f, 0, base.getWord(making + 8))
+        if declared == 0 { ast.obj(o).*.threadInit = o }
+        return
+    }
+    const shared = ast.obj(o).*.isWeak
+    const body = ast.make(ast.BLOCK, token)
+    var whole = body
+    if shared {
+        const savedName = staticGuardName
+        staticGuardName = base.intern(base.join("_ZGV", encodingOf(o)))
+        ast.obj(o).*.threadFlag = newGuard(true, token)
+        staticGuardName = savedName
+        whole = firstTime(ast.obj(o).*.threadFlag, body, token)
+    }
+    while cell != 0 {
+        appendStatement(body, statementOf(base.getWord(cell), token))
+        cell = base.getWord(cell + 8)
+    }
+    appendStatement(body, statementOf(ends, token))
+    endMade(f, whole, base.getWord(making + 8))
+    if shared {
+        ast.obj(o).*.threadInit = f
+        if declared != 0 { entranceTo(declared, f) }
+        return
+    }
+    const entry = base.alloc(16)
+    base.putWord(entry, f)
+    if unitThreadObjects == 0 { unitThreadObjects = entry } else { base.putWord(unitThreadObjectsTail + 8, entry) }
+    unitThreadObjectsTail = entry
+    if unitThreadInit == 0 {
+        unitThreadInit = madeFunction("__mlxcc_thread_objects@", token)
+        const savedName = staticGuardName
+        staticGuardName = 0
+        unitThreadFlag = newGuard(true, token)
+        staticGuardName = savedName
+    }
+    ast.obj(o).*.threadInit = unitThreadInit
+    ast.obj(o).*.threadFlag = unitThreadFlag
+    // (For the units that only declare it, and for the uses read before
+    // this definition.)
+    if ast.obj(o).*.isStatic && declared == 0 { return }
+    const entrance = if declared != 0 { declared } else { threadEntrance(o, token) }
+    ast.obj(entrance).*.isWeak = false
+    ast.obj(entrance).*.isStatic = ast.obj(o).*.isStatic
+    entranceTo(entrance, unitThreadInit)
+}
+
+fn entranceTo(entrance: usize, maker: usize) -> void {
+    const r = base.alloc(@sizeOf(ast.Relocation))
+    ast.relocation(r).*.target = maker
+    ast.obj(entrance).*.relocations = r
+}
+
+// `if (!flag) { flag = 1; body }`, of a thread's flag.
+fn firstTime(flag: usize, body: usize, token: usize) -> usize {
+    appendStatement(body, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(flag, token), number(1, types.ucharOf(), token), token)), token))
+    const first = ast.make(ast.IF, token)
+    ast.node(first).*.cond = typed(ast.unary(ast.NOT, variable(flag, token), token))
+    ast.node(first).*.then = body
+    return first
+}
+
+// What follows `_ZGV` and `_ZTH` in the names made of the variable `o`'s:
+// `x` of a symbol `_Zx`, `1x` of the plain name `x`.
+fn encodingOf(o: usize) -> []const u8 {
+    const symbol = base.nameOf(if ast.obj(o).*.linkName != 0 { ast.obj(o).*.linkName } else { ast.obj(o).*.name })
+    if symbol.length > 2 && symbol[0] == '_' && symbol[1] == 'Z' { return symbol[2..symbol.length] }
+    return base.join(base.decimal(@intCast(u64, symbol.length)), symbol)
+}
+
+// The pointer `_ZTH<name>` for the thread's object `o`: to the function
+// that makes it, null in the units that only declare it, whose weak one
+// the defining unit's takes the place of.
+fn threadEntrance(o: usize, token: usize) -> usize {
+    const name = base.intern(base.join("_ZTH", encodingOf(o)))
+    const entrance = decl.newAnonymousGlobal(types.pointerTo(types.functionReturning(types.voidOf())), token)
+    ast.obj(entrance).*.isStatic = false
+    ast.obj(entrance).*.isWeak = true
+    ast.obj(entrance).*.name = name
+    ast.obj(entrance).*.linkName = name
+    ast.obj(entrance).*.symbol = name
+    ast.obj(entrance).*.initData = base.alloc(8)
+    return entrance
+}
+
+// Whether a use of the thread's object `o` has to make it first.
+pub fn madePerThread(o: usize) -> bool {
+    if ast.obj(o).*.threadInit == o || ast.obj(o).*.isLocal { return false }
+    if ast.obj(o).*.threadInit != 0 { return true }
+    // (Defined, and nothing makes it but its bytes: a block's, made at its
+    // declaration.)
+    if ast.obj(o).*.isDefinition || ast.obj(o).*.initData != 0 { return false }
+    ast.obj(o).*.threadInit = threadEntrance(o, ast.obj(o).*.token)
+    return true
+}
+
+// `flag ? 0 : make()`, before a use of the thread's object `o`.
+pub fn threadObjectMade(o: usize, token: usize) -> usize {
+    const maker = ast.obj(o).*.threadInit
+    const guard = ast.make(ast.IF, token)
+    var call: usize = 0
+    if ast.obj(o).*.threadFlag == 0 {
+        // (Declared here, made by the unit that defines it.)
+        ast.node(guard).*.cond = toCondition(variable(maker, token))
+        call = expr.buildCall(variable(maker, token), 0, 0, token)
+    } else {
+        ast.node(guard).*.cond = typed(ast.unary(ast.NOT, variable(ast.obj(o).*.threadFlag, token), token))
+        call = expr.buildCall(ast.variableNode(maker, token), 0, 0, token)
+    }
+    ast.node(guard).*.then = ast.unary(ast.EXPR_STMT, call, token)
+    return statementExpression(guard, token)
+}
+
+// At the end of the unit: the body of the function that makes all its
+// objects of a thread.
+pub fn finishThreadObjects() -> void {
+    if unitThreadInit != 0 {
+        const token = ast.obj(unitThreadInit).*.token
+        const saved = state.save()
+        state.startFunction(unitThreadInit)
+        const body = ast.make(ast.BLOCK, token)
+        const whole = firstTime(unitThreadFlag, body, token)
+        var entry = unitThreadObjects
+        while entry != 0 {
+            appendStatement(body, ast.unary(ast.EXPR_STMT, expr.buildCall(ast.variableNode(base.getWord(entry), token), 0, 0, token), token))
+            entry = base.getWord(entry + 8)
+        }
+        endMade(unitThreadInit, whole, saved)
+    }
+    unitThreadObjects = 0
+    unitThreadInit = 0
+    unitThreadFlag = 0
+    threadEnders = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -8470,16 +9267,17 @@ pub fn rangeFor(n: usize, token: usize) -> usize {
     const rangeTy = ast.typeOf(range)
     // `auto &&range = expression;`: by its address, what it is bound to
     // kept for the loop, the expression's other temporaries ended before
-    // it (C++23, P2718: kept for the loop too).
+    // it (C++23, P2718: all kept for the loop, the last one made ending
+    // first).
     const init = ast.make(ast.BLOCK, token)
     const holder = newTemp(types.pointerTo(rangeTy), token)
     const height = state.cleanupCount()
     const bound = typing.toReference(range, types.referenceTo(rangeTy))
-    const before = extendReference(holder, bound, token)
     if standard.cppYear >= 2023 {
         orderTemporaries(bound)
         extendPending()
     }
+    const before = extendReference(holder, bound, token)
     const keep = ast.binary(ast.ASSIGN, variable(holder, token), bound, token)
     ast.node(keep).*.ty = types.pointerTo(rangeTy)
     appendStatement(init, initializerStatement(before, keep, height, token))
@@ -8532,18 +9330,7 @@ pub fn rangeFor(n: usize, token: usize) -> usize {
         if types.isConst(types.referenced(declaredTy)) { elementTy = if types.isReference(declaredTy) { types.referenceTo(types.constOf(deduced)) } else { types.constOf(deduced) } }
     }
     if !structured && decl.attrAt(attr).*.isAuto && !decl.attrAt(attr).*.hasType {
-        var inferred = ast.typeOf(current)
-        // (`auto row` of an array of arrays decays to a pointer to the
-        // row's first; `auto &row` is the row, an array to loop over.)
-        if types.kind(inferred) == types.ARRAY && !types.isReference(declaredTy) { inferred = types.pointerTo(types.baseOf(inferred)) }
-        // (`auto x` is a copy, its own const only: `for (auto cookie :
-        // cookies)` of a const Vector moves its copies, WebCore's
-        // CookieStore.)
-        if !types.isReference(declaredTy) {
-            inferred = types.unqualified(types.referenced(inferred))
-            if types.isConst(declaredTy) { inferred = types.constOf(inferred) }
-        }
-        elementTy = if types.isReference(declaredTy) { types.referenceTo(inferred) } else { inferred }
+        elementTy = typing.deducedType(declaredTy, current, false)
     }
     scope.enter()
     const outside = state.cleanupCount()
@@ -8826,37 +9613,71 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
     completeIfNeeded(plain)
     const refers = (isRef || types.kind(plain) == types.ARRAY) && typing.isLvalue(value)
     const isRvalue = refers && isRef && !types.isConst(baseType) && expr.isRvalueArgument(value)
-    if refers {
-        // (An array by value: a copy made element by element from the
-        // one referred to.)
-        const copied = !isRef && types.kind(plain) == types.ARRAY
-        const referName = if copied { base.intern(base.join(base.nameOf(hiddenName), "_source")) } else { hiddenName }
+    if refers && !isRef {
+        // An array by value: a copy, made element by element, the
+        // temporaries of what it is copied from ending with it.
+        const height = state.cleanupCount()
+        const copy = decl.newLocal(hiddenName, if types.isConst(baseType) { constElements(plain) } else { plain }, token)
+        const from = types.pointerTo(plain)
+        const source = newTemp(from, token)
+        const isMoved = expr.isRvalueArgument(value)
+        const kept = typed(ast.binary(ast.ASSIGN, variable(source, token), typing.cast(typing.toReference(value, if isMoved { types.rvalueReferenceTo(valueTy) } else { types.referenceTo(valueTy) }), from), token))
+        const given = deref(variable(source, token), token)
+        if isMoved { ast.node(given).*.xvalue = true }
+        const outer = state.aggregate()
+        state.setAggregate(copy)
+        const made = construct(addressOf(variable(copy, token), token), plain, argumentList(given, 0), 1, token)
+        state.setAggregate(outer)
+        appendStatement(block, localMade(copy, sequence(kept, made, token), height, token))
+    } else if refers {
         // (`auto &&[a, b] = f();`, an rvalue: `&` takes one with const.)
         const refTy = if isRvalue { types.rvalueReferenceTo(valueTy) } else { types.referenceTo(valueTy) }
-        const hidden = decl.newLocal(referName, refTy, token)
+        const hidden = decl.newLocal(hiddenName, refTy, token)
         appendStatement(block, referenceMade(hidden, value, token))
-        if copied {
-            const copy = decl.newLocal(hiddenName, plain, token)
-            var e: i64 = 0
-            while e < types.at(plain).*.arrayLength {
-                const start = tokens.copy(token)
-                var tail = madeIdent(start, hiddenName)
-                tail = madePunct(tail, "[", names.P_LBRACKET)
-                tail = madeInteger(tail, @intCast(usize, e))
-                tail = madePunct(tail, "]", names.P_RBRACKET)
-                tail = madePunct(tail, "=", names.P_ASSIGN)
-                tail = madeIdent(tail, referName)
-                tail = madePunct(tail, "[", names.P_LBRACKET)
-                tail = madeInteger(tail, @intCast(usize, e))
-                tail = madePunct(tail, "]", names.P_RBRACKET)
-                appendStatement(block, statementOf(flushTemporaries(partExpression(start, tail), false, token), token))
-                e += 1
-            }
-        }
     } else {
         const hidden = decl.newLocal(hiddenName, valueTy, token)
         appendStatement(block, localObjectFrom(hidden, value, token))
     }
+    bindParts(block, hiddenName, valueTy, refers && !isRvalue, false, list, count, token)
+}
+
+// The array type `ty` with its elements const.
+pub fn constElements(ty: usize) -> usize {
+    const element = types.baseOf(ty)
+    return types.arrayOf(if types.kind(element) == types.ARRAY { constElements(element) } else { types.constOf(element) }, types.at(ty).*.arrayLength)
+}
+
+// `static auto [a, b] = e;` (static, thread_local or both), at what
+// follows the names: a static variable holds the value or refers to it,
+// declared and made as any other; the names are its parts' at each
+// passage. The statements go to `block`.
+pub fn bindStatic(block: usize, baseType: usize, attr: usize, reference: usize, list: usize, count: usize, token: usize) -> void {
+    // (Named by its parts, the same in every file: `_ZZ1fvE...`.)
+    var name: []const u8 = "__mlxcc_binding"
+    var i: usize = 0
+    while i < count {
+        name = base.join(base.join(name, "_"), base.nameOf(tokens.name(base.getWord(list + i * 8))))
+        i += 1
+    }
+    const hiddenName = base.intern(name)
+    const start = tokens.copy(token)
+    var tail = start
+    if reference != 0 { tail = madePunct(tail, base.nameOf(tokens.name(reference)), tokens.name(reference)) }
+    tail = madeIdent(tail, hiddenName)
+    tokens.at(tail).*.next = cursor.peek()
+    cursor.restore(tokens.next(start))
+    appendStatement(block, decl.localDeclaration(baseType, attr))
+    const hidden = scope.at(scope.find(hiddenName)).*.obj
+    const valueTy = types.referenced(ast.obj(hidden).*.ty)
+    if types.kind(types.unqualified(valueTy)) == types.PTR { tokens.errorAt(token, "a static structured binding of an array by value is not supported: bind it by reference") }
+    bindParts(block, hiddenName, valueTy, reference != 0, true, list, count, token)
+}
+
+// Binds the names to the parts of the variable `hiddenName`, of the type
+// `valueTy`; `isLvalue`: it refers to an object that is not its own,
+// `static`: it is made once.
+fn bindParts(block: usize, hiddenName: u32, valueTy: usize, isLvalue: bool, static: bool, list: usize, count: usize, token: usize) -> void {
+    const plain = types.unqualified(valueTy)
     var member: usize = if types.kind(plain) == types.STRUCT { types.at(dataClass(plain)).*.members } else { 0 }
     const tuple = isClassType(plain) && tupleLike(plain)
     // Another class tuple-like by a specialization of std::tuple_size
@@ -8886,10 +9707,16 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
         const start = tokens.copy(nameToken)
         var tail = start
         if types.kind(plain) == types.ARRAY {
+            // (The element itself, as a member below.)
             tail = madeIdent(tail, hiddenName)
             tail = madePunct(tail, "[", names.P_LBRACKET)
             tail = madeInteger(tail, i)
             tail = madePunct(tail, "]", names.P_RBRACKET)
+            const named = partExpression(start, tail)
+            const local = decl.newLocal(tokens.name(nameToken), ast.typeOf(named), nameToken)
+            ast.obj(local).*.part = named
+            i += 1
+            continue
         } else if tuple {
             tail = madeIdent(tail, base.intern("std"))
             tail = madePunct(tail, "::", names.P_SCOPE)
@@ -8920,21 +9747,44 @@ pub fn bindStructured(block: usize, baseType: usize, isRef: bool, list: usize, c
             i += 1
             continue
         }
-        const part = if getter != 0 { tuplePart(if getter == 3 { getterSpace } else { 0 }, getter == 1, i, hiddenName, refers && !isRvalue) } else { partExpression(start, tail) }
+        const part = if getter != 0 { tuplePart(if getter == 3 { getterSpace } else { 0 }, getter == 1, i, hiddenName, isLvalue) } else { partExpression(start, tail) }
         const partTy = if getter != 0 { typing.decltypeOf(part, false) } else { 0 }
         if getter != 0 && !types.isReference(partTy) {
             // (A part get returns by value: the name is the object
             // holding it, as a reference would keep it alive.)
+            if static { tokens.errorAt(nameToken, "a static structured binding of a part `get` returns by value is not supported") }
             const held = decl.newLocal(tokens.name(nameToken), ast.typeOf(part), nameToken)
             appendStatement(block, localObjectFrom(held, part, nameToken))
+            ast.obj(held).*.tuplePart = tuplePartOf(valueTy, i)
             i += 1
             continue
         }
         const refTy = if getter != 0 { partTy } else { types.referenceTo(types.referenced(ast.typeOf(part))) }
         const local = decl.newLocal(tokens.name(nameToken), refTy, nameToken)
         appendStatement(block, referenceMade(local, part, nameToken))
+        ast.obj(local).*.tuplePart = tuplePartOf(valueTy, i)
         i += 1
     }
+}
+
+fn tuplePartOf(ty: usize, index: usize) -> usize {
+    const cell = base.alloc(16)
+    base.putWord(cell, ty)
+    base.putWord(cell + 8, index)
+    return cell
+}
+
+// `std::tuple_element<index, class>::type`, the type a structured
+// binding's part `cell` (ast.Obj's tuplePart) is declared with.
+pub fn tuplePartType(cell: usize) -> usize {
+    scope.enter()
+    const bound = scope.bindTypedef(base.intern("__mlxcc_tuple"), base.getWord(cell))
+    const saved = cursor.save()
+    cursor.restore(generatedTokens(base.join(base.join("std::tuple_element<", base.decimal(@intCast(u64, base.getWord(cell + 8)))), ", __mlxcc_tuple>::type;")))
+    const ty = decl.typeName()
+    cursor.restore(saved)
+    scope.leave()
+    return ty
 }
 
 // `hidden.get<index>()` (with `asMember`), else `get<index>(hidden)`,
@@ -9149,6 +9999,44 @@ pub fn readingClass() -> bool { return classDepth > 0 && state.currentFunction()
 // call's (std::source_location::current()).
 pub var defaultSite: usize = 0
 
+// A default argument (DEFAULT_ARG, or BRACED for braces) is read when a
+// call needs it: `lhs` is the prefix it was written in, `init` 1 when it
+// stands outside every block (then the caller's names are not in sight
+// while it is read; one declared in a block, a local class or a lambda
+// may name what is local there, and is called there).
+pub fn writtenHere(n: usize) -> void {
+    ast.node(n).*.lhs = @intCast(usize, scope.currentNamespace())
+    ast.node(n).*.init = if scope.isFileScope() && !scope.exposeSuspended { 1 } else { 0 }
+}
+
+// What enterDefault put aside.
+const DefaultUse = struct {
+    floor: usize
+    exposed: bool
+    outside: (usize, usize)
+    owner: usize
+    apart: bool
+}
+
+// Where the default argument `n` was written, for reading it: `int
+// size(int n = sizeof(T))` called where a local type, a variable or a
+// class T is in sight means its own T.
+fn enterDefault(n: usize) -> DefaultUse {
+    const apart = ast.node(n).*.init != 0
+    const use = if apart { scope.leaveUse() } else { (scope.prefixFloor, scope.exposeSuspended) }
+    const outer = DefaultUse.{ .floor = use.0, .exposed = use.1, .outside = lambda.leaveLambda(apart), .owner = initOwnerClass, .apart = apart }
+    if apart { initOwnerClass = 0 }
+    scope.enterPrefix(@intCast(u32, ast.node(n).*.lhs))
+    return outer
+}
+
+fn leaveDefault(outer: DefaultUse) -> void {
+    scope.leaveNamespace()
+    if outer.apart { scope.backToUse((outer.floor, outer.exposed)) }
+    lambda.backToLambda(outer.outside)
+    initOwnerClass = outer.owner
+}
+
 // The default argument `n` (ast.DEFAULT_ARG) read now, where it was
 // written, for the call at `site`.
 pub fn defaultArgument(n: usize, site: usize) -> usize {
@@ -9158,12 +10046,15 @@ pub fn defaultArgument(n: usize, site: usize) -> usize {
     if defaultSite == 0 { defaultSite = site }
     const saved = cursor.save()
     cursor.restore(@intCast(usize, ast.node(n).*.value))
-    scope.enterPrefix(@intCast(u32, ast.node(n).*.high))
+    const outer = enterDefault(n)
     // (`Spec = { }`: braces, made into the parameter's type by the call,
     // read then in this scope again.)
     const e = if cursor.is(names.P_LBRACE) { bracedArgument(cursor.peek()) } else { expr.assign() }
-    if ast.kindOf(e) == ast.BRACED { ast.node(e).*.lhs = @intCast(usize, ast.node(n).*.high) }
-    scope.leaveNamespace()
+    if ast.kindOf(e) == ast.BRACED {
+        ast.node(e).*.lhs = ast.node(n).*.lhs
+        ast.node(e).*.init = ast.node(n).*.init
+    }
+    leaveDefault(outer)
     cursor.restore(saved)
     defaultSite = outerSite
     return e
@@ -9508,6 +10399,14 @@ pub fn explicitDestructor(address: usize, token: usize) -> usize {
         if named != 0 && (types.compatible(named, ty) || (info(named) != 0 && info(named) == c)) { fits = true }
     }
     if !fits { tokens.errorAt(name, "not the destructor of this class") }
+    if c != 0 && at(c).*.destructor == 0 && types.kind(ty) != types.UNION && hasDestructor(ty) && !expr.unchanging(address) {
+        // (No destructor function: destroyed member by member, the
+        // object's expression evaluated once, `(--iter)->~T()` of Skia's
+        // AutoSTArray.)
+        const kept = newTemp(ast.typeOf(address), token)
+        const taken = typed(ast.binary(ast.ASSIGN, variable(kept, token), address, token))
+        return sequence(taken, destroy(variable(kept, token), ty, false, token), token)
+    }
     const call = if c != 0 { destroy(address, ty, false, token) } else { nothing(token) }
     // (Nothing to destroy, a scalar's or a trivial destructor: the
     // object's expression still evaluated, `(--iter)->~T()` of Skia's
@@ -9629,12 +10528,55 @@ fn callableWith(binding: usize, nameToken: usize, directives: bool) -> usize {
 // one to that type, else one to an arithmetic type or a pointer when
 // `target` is one; 0 for none.
 pub fn conversionTo(classTy: usize, target: usize) -> usize {
-    return conversionOf(classTy, target, true)
+    return conversionOf(classTy, target, true, objectOfType(classTy))
 }
 
 // The same, without the `explicit` ones: an implicit conversion.
 pub fn implicitConversionTo(classTy: usize, target: usize) -> usize {
-    return conversionOf(classTy, target, false)
+    return conversionOf(classTy, target, false, objectOfType(classTy))
+}
+
+// The same two for the object `value`.
+fn conversionFor(value: usize, target: usize) -> usize {
+    return conversionOf(ast.typeOf(value), target, true, objectOf(value))
+}
+
+pub fn implicitConversionFor(value: usize, target: usize) -> usize {
+    return conversionOf(ast.typeOf(value), target, false, objectOf(value))
+}
+
+// What an object is to the conversion functions of its class: a const
+// one, an lvalue, an rvalue (neither: not known, its type alone was
+// asked about).
+const CONST_OBJECT: u8 = 1
+const LVALUE_OBJECT: u8 = 2
+const RVALUE_OBJECT: u8 = 4
+
+fn objectOfType(ty: usize) -> u8 {
+    const isConst: u8 = if types.isConst(types.referenced(ty)) { CONST_OBJECT } else { 0 }
+    if types.isRvalueReference(ty) { return isConst | RVALUE_OBJECT }
+    if types.isReference(ty) { return isConst | LVALUE_OBJECT }
+    return isConst
+}
+
+fn objectOf(value: usize) -> u8 {
+    const isConst = types.isConst(types.referenced(ast.typeOf(value))) || expr.constexprObject(value) || (ast.kindOf(value) == ast.DEREF && isConstThis(ast.node(value).*.lhs))
+    return (if isConst { CONST_OBJECT } else { 0 }) | (if expr.isRvalueArgument(value) { RVALUE_OBJECT } else { LVALUE_OBJECT })
+}
+
+// How well the conversion function `o` takes `object` ([over.ics.rank]
+// for the object parameter, as expr.scoreWith weighs a member function's):
+// 0 not at all, more the better. (`operator int() &&` beside `operator
+// int() const &`: the first for an rvalue, the second for an lvalue.)
+fn takesObject(o: usize, object: u8) -> u8 {
+    const fnType = types.at(ast.obj(o).*.ty)
+    if object & CONST_OBJECT != 0 && !fnType.*.constMethod { return 0 }
+    if fnType.*.refQualifier == 2 && object & LVALUE_OBJECT != 0 { return 0 }
+    if fnType.*.refQualifier == 1 && object & RVALUE_OBJECT != 0 && !fnType.*.constMethod { return 0 }
+    var rank: u8 = 1
+    if fnType.*.refQualifier == 2 && object & RVALUE_OBJECT != 0 { rank += 2 }
+    if !fnType.*.constMethod { rank += 1 }
+    return rank
 }
 
 // A conversion function template of the class `classTy` (memberTemplate).
@@ -9677,30 +10619,27 @@ pub fn conversionTemplateTo(classTy: usize, target: usize) -> (usize, usize) {
     return -> (bare, bareArgs)
 }
 
-fn conversionOf(classTy: usize, target: usize, explicitToo: bool) -> usize {
+fn conversionOf(classTy: usize, target: usize, explicitToo: bool, object: u8) -> usize {
     // (A class template's instance named only so far, `const
     // std::function<...> &` of a parameter: completed for its
     // conversions.)
     const ignored = completeIfNeeded(classTy)
     var c = info(classTy)
     var fallback: usize = 0
+    var fallbackRank: u8 = 0
     // (A conversion function to the very target first: as good as a
     // template's instance, and not a template: WTF's CodePtr's `explicit
     // operator bool() const` over its deleted `template <class T>
     // operator T()`.)
     var exact = c
     while exact != 0 {
-        var cell = at(exact).*.conversions
-        while cell != 0 {
-            const o = base.getWord(cell)
-            if (explicitToo || !ast.obj(o).*.isExplicit) && types.compatible(types.referenced(base.getWord(cell + 8)), types.referenced(target)) && types.kind(types.referenced(target)) == types.BOOL { return o }
-            cell = base.getWord(cell + 16)
-        }
+        if types.kind(types.referenced(target)) != types.BOOL { break }
+        const found = exactConversion(exact, target, explicitToo, object)
+        if found != 0 { return found }
         exact = nextInLine(exact, info(classTy))
     }
     // (A conversion function template's instance to the very target
     // before another conversion's; on a const object a const one only.)
-    const constObject = types.isConst(types.referenced(classTy))
     // (One to a bare parameter, `template <class To> operator To()`, after
     // the more specialized ones and after a conversion function of the
     // very target that is no template ([over.match.best]: a non-template
@@ -9709,17 +10648,19 @@ fn conversionOf(classTy: usize, target: usize, explicitToo: bool) -> usize {
     // <To> by its own template, which keeps the exception; the bare one
     // made the result of the value alone, every JIT operation's exception
     // lost (a direct eval's exception escaped its try).)
-    const specialized = templateConversion(c, target, explicitToo, constObject, false)
+    const specialized = templateConversion(c, target, explicitToo, object, false)
     if specialized != 0 { return specialized }
     while c != 0 {
+        const found = exactConversion(c, target, explicitToo, object)
+        if found != 0 { return found }
         var cell = at(c).*.conversions
         while cell != 0 {
-            if !explicitToo && ast.obj(base.getWord(cell)).*.isExplicit {
+            const rank = takesObject(base.getWord(cell), object)
+            if (!explicitToo && ast.obj(base.getWord(cell)).*.isExplicit) || rank <= fallbackRank {
                 cell = base.getWord(cell + 16)
                 continue
             }
             const to = types.referenced(base.getWord(cell + 8))
-            if types.compatible(to, types.referenced(target)) { return base.getWord(cell) }
             // Nothing converts to an enum but to that enum.
             // (An arithmetic value to an arithmetic type, a pointer to a
             // pointer or to bool: not a pointer to a number.)
@@ -9730,16 +10671,20 @@ fn conversionOf(classTy: usize, target: usize, explicitToo: bool) -> usize {
             // took StringView's endsWith(char16_t) for endsWith(StringView).)
             const toMemberPointer = types.isMemberPointer(to)
             const fits = if toPointer || toMemberPointer { (targetPointer && !toMemberPointer) || types.kind(types.referenced(target)) == types.BOOL } else { !targetPointer }
-            if fallback == 0 && fits && types.kind(target) != types.ENUM && ((types.isScalar(to) && types.isScalar(target)) || (types.kind(to) == types.BOOL && types.isNumeric(target))) { fallback = base.getWord(cell) }
+            var taken = fits && types.kind(target) != types.ENUM && ((types.isScalar(to) && types.isScalar(target)) || (types.kind(to) == types.BOOL && types.isNumeric(target)))
             // (To a class derived from the target: `Ref<RegisteredSymbol>`
             // binding a `SymbolImpl &`.)
             // (The class made first when it is a template's instance named
             // only so far: Ref<Float32Array>'s operator T & binding an
             // ArrayBufferView &, GenericTypedArrayView<Float32Adaptor> not
             // made yet: refconversionbase.)
-            if fallback == 0 && isClassType(to) && isClassType(types.referenced(target)) {
+            if !taken && isClassType(to) && isClassType(types.referenced(target)) {
                 const made = completeIfNeeded(to)
-                if isBaseOf(types.unqualified(types.referenced(target)), to) { fallback = base.getWord(cell) }
+                if isBaseOf(types.unqualified(types.referenced(target)), to) { taken = true }
+            }
+            if taken {
+                fallback = base.getWord(cell)
+                fallbackRank = rank
             }
             cell = base.getWord(cell + 16)
         }
@@ -9749,15 +10694,37 @@ fn conversionOf(classTy: usize, target: usize, explicitToo: bool) -> usize {
     // conversion made for that pointer, not one made for another.)
     const generic = lambda.genericPointerConversion(classTy, types.referenced(target))
     if generic != 0 { return generic }
-    const bare = templateConversion(info(classTy), target, explicitToo, constObject, true)
+    const bare = templateConversion(info(classTy), target, explicitToo, object, true)
     if bare != 0 { return bare }
     return fallback
+}
+
+// The conversion function of the class `c` itself to `target`'s very type
+// that takes `object` best; 0 for none.
+fn exactConversion(c: usize, target: usize, explicitToo: bool, object: u8) -> usize {
+    var chosen: usize = 0
+    var chosenRank: u8 = 0
+    var cell = at(c).*.conversions
+    while cell != 0 {
+        const o = base.getWord(cell)
+        if (explicitToo || !ast.obj(o).*.isExplicit) && types.compatible(types.referenced(base.getWord(cell + 8)), types.referenced(target)) {
+            const rank = takesObject(o, object)
+            if rank > chosenRank {
+                chosen = o
+                chosenRank = rank
+            }
+        }
+        cell = base.getWord(cell + 16)
+    }
+    return chosen
 }
 
 // The instance of a conversion function template of the class `c` (or a
 // base) converting to `target`: of those to a bare parameter when `bare`,
 // of the others otherwise; 0 for none.
-fn templateConversion(c: usize, target: usize, explicitToo: bool, constObject: bool, bare: bool) -> usize {
+fn templateConversion(c: usize, target: usize, explicitToo: bool, object: u8, bare: bool) -> usize {
+    var chosen: usize = 0
+    var chosenRank: u8 = 0
     var t = c
     while t != 0 {
         var cell = at(t).*.conversionTemplates
@@ -9768,16 +10735,19 @@ fn templateConversion(c: usize, target: usize, explicitToo: bool, constObject: b
                 continue
             }
             const instance = template.conversionInstance(candidate, target)
-            if instance != 0 && constObject && !types.at(ast.obj(instance).*.ty).*.constMethod {
-                cell = base.getWord(cell + 8)
-                continue
-            }
             if instance != 0 && (explicitToo || !ast.obj(instance).*.isExplicit) {
-                ast.obj(instance).*.isReferenced = true
-                template.ensureDefined(instance)
-                return instance
+                const rank = takesObject(instance, object)
+                if rank > chosenRank {
+                    chosen = instance
+                    chosenRank = rank
+                }
             }
             cell = base.getWord(cell + 8)
+        }
+        if chosen != 0 {
+            ast.obj(chosen).*.isReferenced = true
+            template.ensureDefined(chosen)
+            return chosen
         }
         t = nextInLine(t, c)
     }
@@ -9790,7 +10760,7 @@ pub fn convertFrom(value: usize, target: usize) -> usize {
     typing.addType(value)
     const ty = ast.typeOf(value)
     if !isClassType(ty) || isClassType(types.referenced(target)) { return 0 }
-    const o = conversionTo(ty, target)
+    const o = conversionFor(value, target)
     if o == 0 { return 0 }
     return expr.buildCall(methodNode(o, addressOf(value, ast.tokenOf(value)), ast.tokenOf(value)), 0, 0, ast.tokenOf(value))
 }
@@ -9802,18 +10772,18 @@ pub fn scalarConversion(value: usize) -> usize {
 }
 
 // The conversion operator of `value`'s class (or a base) to a scalar (a
-// pointer with `pointer`, any scalar implicitly without), for the
-// object's constness: on a const object a const one, on another the
-// non-const one of a pair (`operator T *()` over `operator const T *()
-// const` in Skia's AutoSTMalloc); its call, 0 for none.
+// pointer with `pointer`, any scalar implicitly without) that takes the
+// object best: on a const object a const one, on another the non-const
+// one of a pair (`operator T *()` over `operator const T *() const` in
+// Skia's AutoSTMalloc); its call, 0 for none.
 fn conversionCall(value: usize, pointer: bool) -> usize {
     typing.addType(value)
-    const whole = types.referenced(ast.typeOf(value))
-    const ty = types.unqualified(whole)
+    const ty = types.unqualified(types.referenced(ast.typeOf(value)))
     if !isClassType(ty) { return 0 }
-    const constObject = types.isConst(whole)
+    const object = objectOf(value)
     const ignored = completeIfNeeded(ty)
     var chosen: usize = 0
+    var chosenRank: u8 = 0
     var cell = classAndBases(info(ty))
     while cell != 0 {
         var conv = at(base.getWord(cell)).*.conversions
@@ -9821,10 +10791,10 @@ fn conversionCall(value: usize, pointer: bool) -> usize {
             const o = base.getWord(conv)
             const target = types.referenced(base.getWord(conv + 8))
             const fits = if pointer { types.kind(target) == types.PTR } else { !ast.obj(o).*.isExplicit && types.isScalar(target) }
-            const constMethod = types.at(ast.obj(o).*.ty).*.constMethod
-            if fits && !(constObject && !constMethod) {
-                if chosen == 0 { chosen = o }
-                if !constObject && !constMethod && types.at(ast.obj(chosen).*.ty).*.constMethod { chosen = o }
+            const rank: u8 = if fits { takesObject(o, object) } else { 0 }
+            if rank > chosenRank {
+                chosen = o
+                chosenRank = rank
             }
             conv = base.getWord(conv + 16)
         }
@@ -9843,13 +10813,20 @@ pub fn pointerConversion(value: usize) -> usize {
 
 // `value` of a class converted to another class `target` (not one of
 // its bases) through its conversion operator (`operator const P &()`);
-// 0 when it has none.
-pub fn classConversion(value: usize, target: usize) -> usize {
+// 0 when it has none. An explicit one only when it has no other.
+pub fn classConversion(value: usize, target: usize) -> usize { return conversionToClass(value, target, false) }
+
+// The same where the class itself is written, `T(value)`: an explicit one
+// as well as another ([over.match.copy]).
+fn directConversion(value: usize, target: usize) -> usize { return conversionToClass(value, target, true) }
+
+fn conversionToClass(value: usize, target: usize, direct: bool) -> usize {
     typing.addType(value)
     const ty = ast.typeOf(value)
     const wanted = types.referenced(target)
     if !isClassType(ty) || !isClassType(wanted) || sameClass(ty, wanted) || isBaseOf(wanted, ty) { return 0 }
-    const o = conversionTo(ty, wanted)
+    var o = if direct { 0 } else { implicitConversionFor(value, wanted) }
+    if o == 0 { o = conversionFor(value, wanted) }
     if o == 0 { return 0 }
     const token = ast.tokenOf(value)
     return expr.buildCall(methodNode(o, addressOf(value, token), token), 0, 0, token)
@@ -10488,7 +11465,7 @@ pub fn assignOperator(lhs: usize, rhs: usize, token: usize) -> usize {
     // (`operator=(C &&) = default` beside a declared copy assignment:
     // an rvalue of the class moved member by member.)
     if chosen != 0 && info(types.unqualified(ty)) != 0 && at(info(types.unqualified(ty))).*.defaultedMoveAssign && expr.isRvalueArgument(rhs) && sameClass(ast.typeOf(rhs), ty) && !types.isRvalueReference(firstParameterType(chosen)) {
-        return memberwiseAssign(lhs, rhs, ty, token)
+        return memberwiseAssign(lhs, rhs, ty, true, token)
     }
     if chosen != 0 {
         const address = addressOf(lhs, token)
@@ -10564,12 +11541,12 @@ pub fn assignOperator(lhs: usize, rhs: usize, token: usize) -> usize {
         // of dEQP, a struct of handles copied member by member.)
         if !convertible(ast.typeOf(rhs), ty) && !isBaseOf(ty, ast.typeOf(rhs)) {
             const made = classConversion(rhs, ty)
-            if made != 0 { return memberwiseAssign(lhs, made, ty, token) }
+            if made != 0 { return memberwiseAssign(lhs, made, ty, expr.isRvalueArgument(made) && movesMembers(ty, true), token) }
         }
         if !convertible(ast.typeOf(rhs), ty) { tokens.errorAt(token, "no operator= for these operands") }
         return assignOperator(lhs, convertValue(rhs, ty), token)
     }
-    return memberwiseAssign(lhs, rhs, ty, token)
+    return memberwiseAssign(lhs, rhs, ty, expr.isRvalueArgument(rhs) && movesMembers(ty, true), token)
 }
 
 // Whether assigning an object of the class `ty` (an rvalue with
@@ -10596,11 +11573,10 @@ fn deletedAssignment(ty: usize, moving: bool) -> []const u8 {
 }
 
 // `lhs = rhs` of one class, member by member, the source by its address
-// (an rvalue's members moved: `operator=(T &&) = default`).
-fn memberwiseAssign(lhs: usize, rhs: usize, ty: usize, token: usize) -> usize {
+// (its members moved with `moving`: `operator=(T &&) = default`).
+fn memberwiseAssign(lhs: usize, rhs: usize, ty: usize, moving: bool, token: usize) -> usize {
     // (A union: its bytes, as copyConstructAs copies one.)
     if types.kind(types.unqualified(ty)) == types.UNION { return typed(ast.binary(ast.ASSIGN, lhs, rhs, token)) }
-    const moving = expr.isRvalueArgument(rhs)
     const ptr = newTemp(types.pointerTo(ty), token)
     const target = newTemp(types.pointerTo(ty), token)
     var n = sequence(typed(ast.binary(ast.ASSIGN, variable(ptr, token), addressOf(rhs, token), token)), typed(ast.binary(ast.ASSIGN, variable(target, token), addressOf(lhs, token), token)), token)
@@ -10622,16 +11598,7 @@ fn memberwiseAssign(lhs: usize, rhs: usize, ty: usize, token: usize) -> usize {
         const mt = types.member(member).*.ty
         var e: usize = 0
         if types.kind(mt) == types.ARRAY && types.at(mt).*.arrayLength > 0 {
-            // An array member: element by element.
-            const element = types.baseOf(mt)
-            const loop = countedLoop(number(types.at(mt).*.arrayLength, types.longOf(), token), token)
-            const toElement = deref(elementAddress(addressOf(to, token), element, variable(loop.1, token), token), token)
-            const fromElement = deref(elementAddress(addressOf(from, token), element, variable(loop.1, token), token), token)
-            if moving { ast.node(fromElement).*.xvalue = true }
-            var each = assignOperator(toElement, fromElement, token)
-            if each == 0 { each = typed(ast.binary(ast.ASSIGN, toElement, fromElement, token)) }
-            ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, each, token)
-            e = statementExpression(loop.0, token)
+            e = arrayAssign(to, from, moving, token)
         } else if types.kind(mt) != types.ARRAY {
             e = assignOperator(to, from, token)
             if e == 0 { e = typed(ast.binary(ast.ASSIGN, to, from, token)) }
@@ -10645,6 +11612,27 @@ fn memberwiseAssign(lhs: usize, rhs: usize, ty: usize, token: usize) -> usize {
     const whole = ast.binary(ast.COMMA, n, result, token)
     ast.node(whole).*.ty = ty
     return whole
+}
+
+// The array `from` (a member of an object assigned) assigned to `to`,
+// element by element, the elements of its arrays in turn.
+fn arrayAssign(to: usize, from: usize, moving: bool, token: usize) -> usize {
+    const ty = ast.typeOf(to)
+    const element = types.baseOf(ty)
+    const loop = countedLoop(number(types.at(ty).*.arrayLength, types.longOf(), token), token)
+    const toElement = deref(elementAddress(addressOf(to, token), element, variable(loop.1, token), token), token)
+    const fromElement = deref(elementAddress(addressOf(from, token), element, variable(loop.1, token), token), token)
+    if moving { ast.node(fromElement).*.xvalue = true }
+    var each: usize = 0
+    const outer = state.takeTemporaries()
+    if types.kind(element) == types.ARRAY {
+        each = arrayAssign(toElement, fromElement, moving, token)
+    } else {
+        each = assignOperator(toElement, fromElement, token)
+        if each == 0 { each = typed(ast.binary(ast.ASSIGN, toElement, fromElement, token)) }
+    }
+    ast.node(loop.0).*.then = ast.unary(ast.EXPR_STMT, ended(each, outer, token), token)
+    return statementExpression(loop.0, token)
 }
 
 // `lhs op= rhs` with a class operand: operator op=; 0 for none.
@@ -10878,6 +11866,13 @@ pub fn newExpression(token: usize) -> usize {
             cursor.expect(names.P_RBRACKET)
         }
     }
+    // (`typedef T Row[3]; new Row`: new T[3], a pointer to its first
+    // element and to be deleted by delete[].)
+    if count == 0 && types.kind(ty) == types.ARRAY {
+        if types.at(ty).*.arrayLength < 0 { tokens.errorAt(token, "the length of the array to make is not known") }
+        count = number(types.at(ty).*.arrayLength, types.longOf(), token)
+        ty = types.baseOf(ty)
+    }
     var argList: usize = 0
     var argCount: usize = 0
     // `new T()`, `new T{}`: value-initialized (zeroed first unless a
@@ -10903,6 +11898,11 @@ pub fn newExpression(token: usize) -> usize {
         const read = readArguments(closer)
         argList = read.0
         argCount = read.1
+    }
+    if types.hasAutoResult(ty) {
+        ty = autoFrom(ty, argList, argCount, token)
+        const completed = completeIfNeeded(ty)
+        if isClassType(ty) && isAbstract(ty) { noObjectOfAbstract(ty, token) }
     }
     const ptrType = types.pointerTo(ty)
     const result = newTemp(ptrType, token)
@@ -11008,7 +12008,7 @@ fn arrayElements(block: usize, result: usize, n: usize, ty: usize, args: usize, 
     var index: usize = 0
     while index < count {
         const element = typed(expr.newAdd(variable(result, token), number(@intCast(i64, index), types.longOf(), token), token))
-        appendStatement(block, ast.unary(ast.EXPR_STMT, construct(element, ty, argumentList(base.getWord(args + index * 8), 0), 1, token), token))
+        appendStatement(block, ast.unary(ast.EXPR_STMT, constructCopying(element, ty, base.getWord(args + index * 8), token), token))
         index += 1
     }
     if needsConstruction(ty) {
@@ -12672,13 +13672,20 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&initOwnerClass), @sizeOf(@typeOf(initOwnerClass)))
     base.keepState(@intFromPtr(&initWhere), @sizeOf(@typeOf(initWhere)))
     base.keepState(@intFromPtr(&initOffset), @sizeOf(@typeOf(initOffset)))
+    base.keepState(@intFromPtr(&copying), @sizeOf(@typeOf(copying)))
     base.keepState(@intFromPtr(&bracedType), @sizeOf(@typeOf(bracedType)))
     base.keepState(@intFromPtr(&bracedManyType), @sizeOf(@typeOf(bracedManyType)))
+    base.keepState(@intFromPtr(&argumentFlags), @sizeOf(@typeOf(argumentFlags)))
     base.keepState(@intFromPtr(&sought), @sizeOf(@typeOf(sought)))
     base.keepState(@intFromPtr(&soughtCount), @sizeOf(@typeOf(soughtCount)))
     base.keepState(@intFromPtr(&foundInOrder), @sizeOf(@typeOf(foundInOrder)))
     base.keepState(@intFromPtr(&foundCount), @sizeOf(@typeOf(foundCount)))
+    base.keepState(@intFromPtr(&foundRoom), @sizeOf(@typeOf(foundRoom)))
+    base.keepState(@intFromPtr(&foundEver), @sizeOf(@typeOf(foundEver)))
+    base.keepState(@intFromPtr(&droppingMade), @sizeOf(@typeOf(droppingMade)))
+    base.keepState(@intFromPtr(&openMarks), @sizeOf(@typeOf(openMarks)))
     base.keepState(@intFromPtr(&movedOut), @sizeOf(@typeOf(movedOut)))
+    base.keepState(@intFromPtr(&madeInPlace), @sizeOf(@typeOf(madeInPlace)))
     base.keepState(@intFromPtr(&memberAccessHidden), @sizeOf(@typeOf(memberAccessHidden)))
     base.keepState(@intFromPtr(&memberAccessClass), @sizeOf(@typeOf(memberAccessClass)))
     base.keepState(@intFromPtr(&defaultedMade), @sizeOf(@typeOf(defaultedMade)))
@@ -12706,6 +13713,14 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&staticGuardName), @sizeOf(@typeOf(staticGuardName)))
     base.keepState(@intFromPtr(&guardAcquireFunction), @sizeOf(@typeOf(guardAcquireFunction)))
     base.keepState(@intFromPtr(&guardReleaseFunction), @sizeOf(@typeOf(guardReleaseFunction)))
+    base.keepState(@intFromPtr(&keptPerThread), @sizeOf(@typeOf(keptPerThread)))
+    base.keepState(@intFromPtr(&threadAtExitFunction), @sizeOf(@typeOf(threadAtExitFunction)))
+    base.keepState(@intFromPtr(&threadEnders), @sizeOf(@typeOf(threadEnders)))
+    base.keepState(@intFromPtr(&unitThreadObjects), @sizeOf(@typeOf(unitThreadObjects)))
+    base.keepState(@intFromPtr(&unitThreadObjectsTail), @sizeOf(@typeOf(unitThreadObjectsTail)))
+    base.keepState(@intFromPtr(&unitThreadInit), @sizeOf(@typeOf(unitThreadInit)))
+    base.keepState(@intFromPtr(&unitThreadFlag), @sizeOf(@typeOf(unitThreadFlag)))
+    base.keepState(@intFromPtr(&madeFunctions), @sizeOf(@typeOf(madeFunctions)))
     base.keepState(@intFromPtr(&deducedType), @sizeOf(@typeOf(deducedType)))
     base.keepState(@intFromPtr(&bindingCount), @sizeOf(@typeOf(bindingCount)))
     base.keepState(@intFromPtr(&defaultSite), @sizeOf(@typeOf(defaultSite)))
