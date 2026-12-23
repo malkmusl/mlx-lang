@@ -1206,21 +1206,50 @@ archives as GNU ar makes them, long names through the `//` member;
 `link.mlx` takes objects and archives (a member is included once a
 symbol it defines is needed, until nothing more is), resolves the global
 symbols (a strong definition over a weak one, two strong ones an
-error), and places everything into one encoder: `_start` first, then
-every object's code (16-byte aligned), the data sections as entries of
-the data area. A relative reference to a function or variable of the
-program is patched to its distance (to data through the encoder's
-`data_rel32` fixups, which `elf64_dynamic` resolves once the data area
-is placed); one to a name no object defines is an import: a call goes
-to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address becomes a
-`mov` from the slot; a GOT-relative reference to a name of the program
-reads a word of the data area. The addresses held by data (`R_X86_64_64`)
-and those words are written at start by `__mlxcc_init`, which the linker
-generates and which then calls the objects' `.init_array` functions;
-`_start` calls it before `main(argc, argv, envp)` and exits with main's
-result. The program is then `elf64_dynamic`'s, with the libraries and
-the interpreter the caller names. The encoder gained `appendBytes`,
-`defineSymbolAt`, `addFixupAt`, `addDataFixupAt`, `byteAt` and `setByte`
+error), and places everything: `_start` first, then every object's code
+(16-byte aligned), the data sections as entries of the data area. A
+relative reference to a function or variable of the program is patched
+to its distance; one to a name no object defines is an import: a call
+goes to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address
+becomes a `mov` from the slot; a GOT-relative reference to a name of the
+program reads a word of the data area. The addresses held by data
+(`R_X86_64_64`) and those words are written at start by `__mlxcc_init`,
+which the linker generates and which then calls the objects'
+`.init_array` functions; `_start` calls it before `main(argc, argv,
+envp)` and exits with main's result. The program is then
+`elf64_dynamic`'s, with the libraries and the interpreter the caller
+names.
+
+The linker holds neither its input nor its output in memory (Voyager's:
+2.4 GB of objects, a program of 1.6 GB, linked in 260 MB):
+
+- `link_input.mlx` maps the files and reads the objects where they lie.
+  What is kept of one is where its sections, symbols and relocations
+  are, and a number for each global symbol's name (`names.mlx`: each
+  name once, its text in the mapped file). The pages go back to the
+  system after each object (`fs.releaseMapped`); a member of an archive
+  that nothing needs is looked at once, for the names it defines.
+- `link.mlx` goes through the objects once for each thing that must be
+  known before the next can be: names, placement, definitions,
+  relocations (imports, stubs, GOT words), then the image, an object's
+  code relocated in the buffer it is written from.
+- `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
+  objects' own records, in a pass more.
+- `link_output.mlx` writes the file, in order through one buffer, to
+  `PATH.new`, renamed over `PATH` when it is whole: a link that fails, is
+  killed or finds the disk full leaves the program before it, never part
+  of a new one (where the disk has no room for both, the old one goes
+  first). It writes rather than maps: a full disk is an error, not a
+  SIGBUS. `mlx-ar` and the objects of mlx-cc go the same way.
+
+A file that changes while it is linked: one that is replaced, as all of
+our tools do it, is linked as it was; one written over in place is
+refused at the end ("written over while it was linked"); one cut short
+in place ends the link with SIGBUS and a crash report that names it.
+None leaves a program.
+
+The encoder gives the linker `restart` (its own code, half a million
+instructions for a large program, comes in pieces) and `appendBytes`
 for this. `tools/check_link.sh` checks the round trip of an object and
 an archive and links two gcc `-fPIE` objects (one from an archive
 `mlx-ar` made) into a program that runs as gcc's link of them does;

@@ -1,0 +1,628 @@
+// The symbol table a linked program is written with (link.mlx), unless -s.
+//
+// The program's .symtab and .strtab: every
+// function and variable (STT_FUNC, STT_OBJECT) the objects linked define,
+// local and global, with its binding, type and size, at its address in
+// the program; a section symbol for .text and one for .data; the linker's
+// own code (_start, __mlxcc_init, NAME@plt for each import's stub). The
+// locals come first (sh_info is the first global's index). A global is
+// the definition the program uses; another object's definition of the
+// name (a weak copy of an inline function) is a local of the same name,
+// since that object's own calls may still reach its copy. A function its object
+// gives no size (mlx-cc's do not) gets the distance to the next function
+// of its section. Each name is kept once in .strtab.
+//
+// .mlx_lines, in the form of the Mlx compiler's line table (see
+// symbol_table.mlx) but marked MLXFUNCS, comes from the objects' `@at PATH:LINE`
+// symbols: mlx-cc marks the start of each function it compiles with one
+// (where the function was defined), so the table has an entry at each
+// function's start and the crash report (std.crash) says the file and
+// line of the function. The hook for a line table of each statement: an
+// object would carry more marks (the first instruction of each line),
+// and they would come in here the same way.
+//
+// All of it goes to the file as it is made, in one pass over the objects:
+// the names one after the other, the locals' records from the start of
+// .symtab and the globals' from its end (the first global is the last
+// record), whose size the linker counted beforehand. Of a name the
+// program's table of names (names.mlx) keeps its place in .strtab; only
+// the line table, whose size comes first in it, is kept to the end.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const mem = @import("../../../std/bootstrap/mem.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const elf = @import("../../../std/bootstrap/elf.mlx")
+const encoder_module = @import("../backend/x86_64/encoder.mlx")
+const elf64 = @import("./elf64.mlx")
+const elf64_dynamic = @import("./elf64_dynamic.mlx")
+const relocatable = @import("./relocatable.mlx")
+const names_module = @import("./names.mlx")
+const link_input = @import("./link_input.mlx")
+const link_output = @import("./link_output.mlx")
+
+pub const Allocator = allocator_module.Allocator
+const Names = names_module.Names
+const Output = link_output.Output
+const Object = link_input.Object
+
+const NONE: usize = relocatable.NONE
+const STT_OBJECT: u8 = 1
+const STT_FUNC: u8 = 2
+const STT_SECTION: u8 = 3
+const SYMBOL_SIZE: usize = 24
+const SECTION_HEADER_SIZE: usize = 64
+// elf64_dynamic's sections: .text is the sixth, .data (the data area)
+// the ninth.
+const TEXT_SECTION: usize = 6
+const DATA_SECTION: usize = 9
+// .bss (the zero data), right after .data when there is any.
+const ZERO_SECTION: usize = 10
+// A stub: jmp [rip + slot], two int3.
+const STUB_SIZE: usize = 8
+const MARK_PREFIX_LENGTH: usize = 4
+const OFFSET_BITS: usize = 40
+const OFFSET_MASK: usize = 1099511627775
+// .strtab's offsets are 32 bits wide.
+const MOST_STRINGS: usize = 4294967295
+
+// In a name's flags (names.mlx): the program defines it.
+pub const DEFINED: u32 = 8
+
+// A stub of an imported function: `jmp [rip + GOT slot]` at `offset`.
+pub const Stub = struct {
+    name: u32
+    offset: usize
+}
+
+// What the tables are of.
+pub const Program = struct {
+    allocator: Allocator
+    // The objects (link_input.Object, by address), the names, the stubs.
+    objects: *vector.Vector
+    names: *Names
+    stubs: *vector.Vector
+    // The addresses of the code, the data area and the zero data.
+    textBase: usize
+    dataBase: usize
+    zeroBase: usize
+    // The linker's own code: where _start ends, where __mlxcc_fini
+    // (NONE: none) and __mlxcc_init start, where it all ends.
+    startEnd: usize
+    finiAt: usize
+    initAt: usize
+    codeLength: usize
+    // How many of the objects' symbols go in, local and global, and how
+    // many marks there are at most.
+    locals: usize
+    globals: usize
+    marks: usize
+}
+
+const Tables = struct {
+    program: *const Program
+    output: *Output
+    locals: link_output.Run
+    globals: link_output.Run
+    stringsAt: usize
+    // The line table's entries, two words each (the code offset, then
+    // file << 32 | line), whether their offsets only ever grew, and the
+    // files (their numbers are the names' in `files`).
+    entries: [*]usize
+    entryCount: usize
+    ascending: bool
+    files: Names
+    lastFile: u32
+    // The starts of the functions of the object being looked through
+    // (section << OFFSET_BITS | offset), sorted, for their sizes; as much
+    // again to sort them in.
+    starts: [*]usize
+    startRoom: usize
+    // Why it failed: nothing for the file's own failure.
+    problem: []const u8
+}
+
+fn wordsAt(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+fn words(allocator: Allocator, count: usize) -> usize {
+    const memory = allocator.alloc(count * 8 + 8, 8)
+    if memory == null { return 0 }
+    return @intFromPtr(memory.?)
+}
+
+fn freeWords(allocator: Allocator, memory: [*]usize, count: usize) -> void { allocator.free(bytesAt(@intFromPtr(memory)), count * 8 + 8, 8) }
+
+pub fn objectAt(program: *const Program, index: usize) -> *Object {
+    unsafe { return @ptrFromInt(*Object, @ptrCast(*usize, vector.Vector.at(program.*.objects.*, index)).*) }
+}
+
+// ---------------------------------------------------------------------------
+// Sorting
+
+// Heap sort of `count` elements of `stride` words, by their first word.
+fn swapElements(list: [*]usize, stride: usize, first: usize, second: usize) -> void {
+    var word: usize = 0
+    while word < stride {
+        const kept = list[first * stride + word]
+        list[first * stride + word] = list[second * stride + word]
+        list[second * stride + word] = kept
+        word += 1
+    }
+}
+
+fn siftDown(list: [*]usize, stride: usize, start: usize, end: usize) -> void {
+    var root = start
+    while root * 2 + 1 < end {
+        var child = root * 2 + 1
+        if child + 1 < end && list[(child + 1) * stride] > list[child * stride] { child += 1 }
+        if list[root * stride] >= list[child * stride] { return }
+        swapElements(list, stride, root, child)
+        root = child
+    }
+}
+
+pub fn sortElements(list: [*]usize, count: usize, stride: usize) -> void {
+    if count < 2 { return }
+    var start = count / 2
+    while start > 0 {
+        start -= 1
+        siftDown(list, stride, start, count)
+    }
+    var end = count
+    while end > 1 {
+        end -= 1
+        swapElements(list, stride, 0, end)
+        siftDown(list, stride, 0, end)
+    }
+}
+
+// Where the ascending run that starts at `from` of the `count` words ends.
+fn runEnd(list: [*]const usize, from: usize, count: usize) -> usize {
+    var at = from + 1
+    while at < count && list[at - 1] <= list[at] { at += 1 }
+    return if at > count { count } else { at }
+}
+
+// Sorts `count` words by merging the runs that ascend already (an object's
+// functions come in a few: its marks, its local ones, its global ones);
+// `spare` has room for as many. Where they are then: `list` or `spare`.
+fn sortWords(list: [*]usize, spare: [*]usize, count: usize) -> [*]usize {
+    var from = list
+    var to = spare
+    while runEnd(from, 0, count) < count {
+        var start: usize = 0
+        while start < count {
+            const middle = runEnd(from, start, count)
+            const end = if middle < count { runEnd(from, middle, count) } else { count }
+            var left = start
+            var right = middle
+            var at = start
+            while at < end {
+                if right >= end || (left < middle && from[left] <= from[right]) {
+                    to[at] = from[left]
+                    left += 1
+                } else {
+                    to[at] = from[right]
+                    right += 1
+                }
+                at += 1
+            }
+            start = end
+        }
+        const other = from
+        from = to
+        to = other
+    }
+    return from
+}
+
+// ---------------------------------------------------------------------------
+// The records
+
+fn putSymbol(t: *Tables, local: bool, name_offset: usize, info: u8, section: usize, value: usize, size: usize) -> void {
+    const place = link_output.runRoom(t.*.output, if local { &t.*.locals } else { &t.*.globals }, SYMBOL_SIZE)
+    unsafe {
+        @ptrFromInt(*u32, place).* = @intCast(u32, name_offset)
+        @ptrFromInt(*u8, place + 4).* = info
+        @ptrFromInt(*u8, place + 5).* = 0
+        @ptrFromInt(*u16, place + 6).* = @intCast(u16, section)
+        @ptrFromInt(*u64, place + 8).* = @intCast(u64, value)
+        @ptrFromInt(*u64, place + 16).* = @intCast(u64, size)
+    }
+}
+
+// Appends `length` bytes of `text`, `suffix` and a NUL to .strtab;
+// where they start (NONE: the file's failure, or too many).
+fn appendName(t: *Tables, text: [*]const u8, length: usize, suffix: []const u8) -> usize {
+    const start = link_output.position(t.*.output) - t.*.stringsAt
+    const whole = length + suffix.length + 1
+    if start + whole > MOST_STRINGS {
+        t.*.problem = "the program's names take over 4 GiB (link with -s)"
+        return NONE
+    }
+    const place = link_output.room(t.*.output, whole)
+    if place == 0 { return NONE }
+    const bytes = bytesAt(place)
+    mem.copy(bytes, text, length)
+    var index = length
+    for byte in suffix {
+        bytes[index] = byte
+        index += 1
+    }
+    bytes[index] = 0
+    return start
+}
+
+// The offset of the name `number` in .strtab, added the first time.
+fn nameOffset(t: *Tables, number: u32) -> usize {
+    const known = names_module.at(t.*.program.*.names, number)
+    if known.*.string != 0 { return @intCast(usize, known.*.string) }
+    const start = appendName(t, names_module.textOf(known), @intCast(usize, known.*.length), "")
+    if start == NONE { return NONE }
+    known.*.string = @intCast(u32, start)
+    return start
+}
+
+fn internText(t: *Tables, names: *Names, text: [*]const u8, length: usize) -> u32 {
+    const number = names_module.intern(names, text, length, names_module.hashOf(text, length))
+    if number == names_module.NONE { t.*.problem = "out of memory for the symbol table" }
+    return number
+}
+
+fn textOf(text: []const u8) -> [*]const u8 {
+    unsafe { return @ptrCast([*]const u8, text) }
+}
+
+// A function of the linker's own.
+fn putOwn(t: *Tables, name: []const u8, local: bool, start: usize, end: usize) -> bool {
+    const number = internText(t, t.*.program.*.names, textOf(name), name.length)
+    if number == names_module.NONE { return false }
+    const offset = nameOffset(t, number)
+    if offset == NONE { return false }
+    const info = if local { STT_FUNC } else { (relocatable.GLOBAL << 4) | STT_FUNC }
+    putSymbol(t, local, offset, info, TEXT_SECTION, t.*.program.*.textBase + start, end - start)
+    return true
+}
+
+// The line table's entry for a mark `@at PATH:LINE` at `offset` in the
+// code. False when out of memory.
+fn addMark(t: *Tables, text: [*]const u8, length: usize, offset: usize) -> bool {
+    var colon = length
+    while colon > MARK_PREFIX_LENGTH && text[colon - 1] != 58 { colon -= 1 }
+    if colon <= MARK_PREFIX_LENGTH + 1 { return true }
+    var line: usize = 0
+    var at = colon
+    while at < length {
+        if text[at] < 48 || text[at] > 57 { return true }
+        line = line * 10 + @intCast(usize, text[at] - 48)
+        at += 1
+    }
+    const path_length = colon - 1 - MARK_PREFIX_LENGTH
+    const path = text + MARK_PREFIX_LENGTH
+    // The file: the last mark's, or known by its path, else added.
+    var file = t.*.lastFile
+    if file != names_module.NONE {
+        const last = names_module.at(&t.*.files, file)
+        if @intCast(usize, last.*.length) != path_length || !mem.eql(names_module.textOf(last), path, path_length) { file = names_module.NONE }
+    }
+    if file == names_module.NONE {
+        file = internText(t, &t.*.files, path, path_length)
+        if file == names_module.NONE { return false }
+        t.*.lastFile = file
+    }
+    const count = t.*.entryCount
+    if count > 0 && t.*.entries[count * 2 - 2] >= offset { t.*.ascending = false }
+    t.*.entries[count * 2] = offset
+    t.*.entries[count * 2 + 1] = (@intCast(usize, file) << 32) | (line & 4294967295)
+    t.*.entryCount = count + 1
+    return true
+}
+
+// The first function start after `key` (NONE: none) of the `count`
+// sorted ones.
+fn startAfter(starts: [*]const usize, count: usize, key: usize) -> usize {
+    var low: usize = 0
+    var high = count
+    while low < high {
+        const middle = (low + high) / 2
+        if starts[middle] <= key { low = middle + 1 } else { high = middle }
+    }
+    return if low < count { starts[low] } else { NONE }
+}
+
+// Whether `symbol` is a mark of mlx-cc's.
+fn isMark(object: *const Object, symbol: *const link_input.Symbol) -> bool {
+    return symbol.*.binding == relocatable.LOCAL && link_input.isMarkName(object, symbol.*.name)
+}
+
+// Whether the symbol goes into .symtab: a function or variable of the
+// program with a name. (What the linker counts by: count.)
+fn belongs(object: *const Object, symbol: *const link_input.Symbol) -> bool {
+    if symbol.*.kind != STT_FUNC && symbol.*.kind != STT_OBJECT { return false }
+    if symbol.*.section == NONE || symbol.*.section == relocatable.ABSOLUTE { return false }
+    const kind = object.*.sections[symbol.*.section].kind
+    if kind != relocatable.TEXT && kind != relocatable.DATA && kind != relocatable.BSS { return false }
+    return link_input.nameLength(object, symbol.*.name) != 0 && !isMark(object, symbol)
+}
+
+// Whether the global symbol `index` of the object `object_index` is the
+// definition the program uses.
+fn isChosen(names: *Names, reference: u32, object_index: usize, index: usize) -> bool {
+    if reference == link_input.NO_REFERENCE { return false }
+    const name = names_module.at(names, reference & link_input.NAME_BITS)
+    return name.*.flags & DEFINED != 0 && @intCast(usize, name.*.object) == object_index && @intCast(usize, name.*.symbol) == index
+}
+
+// Adds the symbol to the counts of `program`.
+pub fn count(program: *Program, object: *const Object, object_index: usize, index: usize, symbol: *const link_input.Symbol) -> void {
+    if symbol.*.binding == relocatable.LOCAL && symbol.*.section != NONE && symbol.*.section != relocatable.ABSOLUTE && object.*.sections[symbol.*.section].kind == relocatable.TEXT { program.*.marks += 1 }
+    if !belongs(object, symbol) { return }
+    if isChosen(program.*.names, link_input.referenceAt(object, index), object_index, index) { program.*.globals += 1 } else { program.*.locals += 1 }
+}
+
+// The functions and variables of an object, and its marks.
+fn addObject(t: *Tables, object_index: usize) -> bool {
+    const program = t.*.program
+    const object = objectAt(program, object_index)
+    const symbol_count = object.*.symbolCount
+    var symbol: link_input.Symbol = undefined
+    // Where its functions start, for the sizes it does not give.
+    var starts: usize = 0
+    var index: usize = 0
+    while index < symbol_count {
+        link_input.symbolAt(object, index, &symbol)
+        index += 1
+        if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE { continue }
+        if object.*.sections[symbol.section].kind != relocatable.TEXT { continue }
+        if symbol.kind != STT_FUNC && !isMark(object, &symbol) { continue }
+        t.*.starts[starts] = (symbol.section << OFFSET_BITS) | symbol.value
+        starts += 1
+    }
+    const sorted = sortWords(t.*.starts, t.*.starts + t.*.startRoom, starts)
+    index = 0
+    while index < symbol_count {
+        const symbol_index = index
+        link_input.symbolAt(object, index, &symbol)
+        index += 1
+        if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE { continue }
+        const section = &object.*.sections[symbol.section]
+        var text: [*]const u8 = undefined
+        unsafe { text = @ptrFromInt([*]const u8, symbol.name) }
+        if isMark(object, &symbol) {
+            if section.*.kind == relocatable.TEXT && !addMark(t, text, link_input.nameLength(object, symbol.name), section.*.placed + symbol.value) { return false }
+            continue
+        }
+        if !belongs(object, &symbol) { continue }
+        var shndx = DATA_SECTION
+        var address: usize = 0
+        if section.*.kind == relocatable.TEXT {
+            shndx = TEXT_SECTION
+            address = program.*.textBase + section.*.placed + symbol.value
+        } else if encoder_module.inZeroData(section.*.placed) {
+            shndx = ZERO_SECTION
+            address = program.*.zeroBase + (section.*.placed - encoder_module.ZERO_DATA) + symbol.value
+        } else {
+            address = program.*.dataBase + section.*.placed + symbol.value
+        }
+        // The definition the program uses is the global; another object's
+        // of the same name (an inline function's copy a weak definition
+        // elsewhere replaced) is still called by its own object's code: a
+        // local of that name.
+        const reference = link_input.referenceAt(object, symbol_index)
+        const global = isChosen(program.*.names, reference, object_index, symbol_index)
+        var binding = symbol.binding
+        if !global && reference != link_input.NO_REFERENCE { binding = relocatable.LOCAL }
+        var size = symbol.size
+        if size == 0 && symbol.kind == STT_FUNC && section.*.kind == relocatable.TEXT {
+            const next = startAfter(sorted, starts, (symbol.section << OFFSET_BITS) | symbol.value)
+            if next != NONE && next >> OFFSET_BITS == symbol.section {
+                size = (next & OFFSET_MASK) - symbol.value
+            } else if section.*.length > symbol.value {
+                size = section.*.length - symbol.value
+            }
+        }
+        var number = reference & link_input.NAME_BITS
+        if reference == link_input.NO_REFERENCE {
+            number = internText(t, program.*.names, text, link_input.nameLength(object, symbol.name))
+            if number == names_module.NONE { return false }
+        }
+        const name_offset = nameOffset(t, number)
+        if name_offset == NONE { return false }
+        putSymbol(t, !global, name_offset, (binding << 4) | symbol.kind, shndx, address, size)
+    }
+    return true
+}
+
+// The line table: the entries by offset, then the files' paths.
+fn writeLines(t: *Tables) -> bool {
+    const output = t.*.output
+    // (An offset twice: which of the two comes first is the sort's
+    // doing.)
+    if !t.*.ascending { sortElements(t.*.entries, t.*.entryCount, 2) }
+    // (MLXFUNCS: the entries are where functions start and the line
+    // each was defined on; the Mlx compiler's MLXLINES has every
+    // line's.)
+    if !link_output.writeText(output, "MLXFUNCS") { return false }
+    var counts: [8]u8 = undefined
+    var room: [*]u8 = undefined
+    unsafe { room = @ptrCast([*]u8, &counts) }
+    elf.writeU32(room, 0, @intCast(u32, t.*.entryCount))
+    elf.writeU32(room, 4, @intCast(u32, t.*.files.count))
+    if !link_output.write(output, @intFromPtr(room), 8) { return false }
+    var entry: usize = 0
+    while entry < t.*.entryCount {
+        const place = link_output.room(output, 12)
+        if place == 0 { return false }
+        unsafe {
+            @ptrFromInt(*u32, place).* = @intCast(u32, t.*.entries[entry * 2] & 4294967295)
+            @ptrFromInt(*u32, place + 4).* = @intCast(u32, t.*.entries[entry * 2 + 1] >> 32)
+            @ptrFromInt(*u32, place + 8).* = @intCast(u32, t.*.entries[entry * 2 + 1] & 4294967295)
+        }
+        entry += 1
+    }
+    var file: usize = 0
+    while file < t.*.files.count {
+        const path = names_module.at(&t.*.files, @intCast(u32, file))
+        if !link_output.write(output, path.*.text, @intCast(usize, path.*.length)) || !link_output.writeText(output, "\0") { return false }
+        file += 1
+    }
+    return true
+}
+
+// Writes the tables after the image, up to its section headers
+// (`shape`.sectionOffset), which is in the file: a .shstrtab that names
+// them too, .symtab, .strtab, .mlx_lines (when it has entries), then the
+// section headers, and says so in the ELF header. `tail` holds the image's
+// own .shstrtab, which stays where it is, unused, and section headers.
+// False with the reason in `problem` (empty: the file's failure).
+pub fn write(program: *const Program, output: *Output, tail: [*]const u8, shape: *const elf64_dynamic.Layout, problem: *[]const u8) -> bool {
+    var t: Tables = undefined
+    t.program = program
+    t.output = output
+    t.problem = ""
+    t.entryCount = 0
+    t.ascending = true
+    t.lastFile = names_module.NONE
+    const allocator = program.*.allocator
+    var largest: usize = 0
+    var index: usize = 0
+    while index < program.*.objects.*.length {
+        const object = objectAt(program, index)
+        if object.*.included && object.*.symbolCount > largest { largest = object.*.symbolCount }
+        index += 1
+    }
+    t.startRoom = largest + 1
+    const entries = words(allocator, program.*.marks * 2 + 2)
+    const starts = words(allocator, t.startRoom * 2)
+    if entries == 0 || starts == 0 || !names_module.initAt(&t.files, allocator) {
+        problem.* = "out of memory for the symbol table"
+        return false
+    }
+    t.entries = wordsAt(entries)
+    t.starts = wordsAt(starts)
+    const wrote = writeTables(&t, tail, shape)
+    problem.* = t.problem
+    freeWords(allocator, t.entries, program.*.marks * 2 + 2)
+    freeWords(allocator, t.starts, t.startRoom * 2)
+    names_module.deinit(&t.files)
+    return wrote
+}
+
+fn u64At(bytes: [*]const u8, at: usize) -> usize {
+    unsafe { return @intCast(usize, @ptrFromInt(*const u64, @intFromPtr(bytes) + at).*) }
+}
+
+fn writeTables(t: *Tables, tail: [*]const u8, shape: *const elf64_dynamic.Layout) -> bool {
+    const program = t.*.program
+    const output = t.*.output
+    const old_headers = tail + (shape.*.sectionOffset - shape.*.shstrtabOffset)
+    const section_count = shape.*.sectionCount
+    const names_index = elf64_dynamic.namesSection(shape)
+    const names_size = u64At(old_headers, names_index * SECTION_HEADER_SIZE + 32)
+    const added = ".symtab\0.strtab\0.mlx_lines\0"
+    // Where it goes: what is known before the names are written.
+    const names_at = shape.*.sectionOffset
+    const new_names_size = names_size + added.length
+    const symbols_at = elf64.alignUp(names_at + new_names_size, 8)
+    // The null symbol, two section symbols, _start, __mlxcc_init, the
+    // stubs, __mlxcc_fini when there is one.
+    const local_count = program.*.locals + program.*.stubs.*.length + 3 + (if program.*.finiAt != NONE { 1 } else { 0 })
+    const symbols_size = (local_count + program.*.globals + 2) * SYMBOL_SIZE
+    const strings_at = symbols_at + symbols_size
+    if !link_output.write(output, @intFromPtr(tail), names_size) || !link_output.writeText(output, added) { return false }
+    if !link_output.padTo(output, symbols_at, 0) || !link_output.skipTo(output, strings_at) { return false }
+    t.*.stringsAt = strings_at
+    if !link_output.writeText(output, "\0") { return false }
+    if !link_output.runAt(output, &t.*.locals, symbols_at, false) || !link_output.runAt(output, &t.*.globals, strings_at, true) {
+        t.*.problem = "out of memory for the symbol table"
+        return false
+    }
+    // The null symbol, the sections, then the linker's own code.
+    putSymbol(t, true, 0, 0, 0, 0, 0)
+    putSymbol(t, true, 0, STT_SECTION, TEXT_SECTION, program.*.textBase, 0)
+    putSymbol(t, true, 0, STT_SECTION, DATA_SECTION, program.*.dataBase, 0)
+    if !putOwn(t, "_start", false, 0, program.*.startEnd) { return false }
+    if !putOwn(t, "__mlxcc_init", true, program.*.initAt, program.*.codeLength) { return false }
+    if program.*.finiAt != NONE && !putOwn(t, "__mlxcc_fini", true, program.*.finiAt, program.*.initAt) { return false }
+    var index: usize = 0
+    while index < program.*.stubs.*.length {
+        unsafe {
+            const stub = @ptrCast(*Stub, vector.Vector.at(program.*.stubs.*, index))
+            const name = names_module.at(program.*.names, stub.*.name)
+            const stub_name = appendName(t, names_module.textOf(name), @intCast(usize, name.*.length), "@plt")
+            if stub_name == NONE { return false }
+            putSymbol(t, true, stub_name, STT_FUNC, TEXT_SECTION, program.*.textBase + stub.*.offset, STUB_SIZE)
+        }
+        index += 1
+    }
+    index = 0
+    while index < program.*.objects.*.length {
+        const object = objectAt(program, index)
+        if object.*.included {
+            if !addObject(t, index) { return false }
+            link_input.release(object)
+        }
+        index += 1
+    }
+    const ended = link_output.endRun(output, &t.*.locals) && link_output.endRun(output, &t.*.globals)
+    if !ended { return false }
+    if t.*.locals.offset != symbols_at + (local_count + 1) * SYMBOL_SIZE || t.*.globals.offset != t.*.locals.offset {
+        t.*.problem = "the linker counted its symbols wrong (a mistake of its own)"
+        return false
+    }
+    const string_length = link_output.position(output) - strings_at
+    // The line table and the section headers.
+    const with_lines = t.*.entryCount > 0
+    const lines_at = elf64.alignUp(strings_at + string_length, 8)
+    var line_length: usize = 0
+    if with_lines {
+        if !link_output.padTo(output, lines_at, 0) || !writeLines(t) { return false }
+        line_length = link_output.position(output) - lines_at
+    }
+    const headers_at = elf64.alignUp(link_output.position(output), 8)
+    if !link_output.padTo(output, headers_at, 0) { return false }
+    const new_count = section_count + (if with_lines { 3 } else { 2 })
+    const place = link_output.room(output, new_count * SECTION_HEADER_SIZE)
+    if place == 0 { return false }
+    const headers = bytesAt(place)
+    mem.zero(headers, new_count * SECTION_HEADER_SIZE)
+    mem.copy(headers, old_headers, section_count * SECTION_HEADER_SIZE)
+    elf.writeU64(headers, names_index * SECTION_HEADER_SIZE + 24, @intCast(u64, names_at))
+    elf.writeU64(headers, names_index * SECTION_HEADER_SIZE + 32, @intCast(u64, new_names_size))
+    // .symtab: linked to .strtab, sh_info the first global.
+    var header = section_count * SECTION_HEADER_SIZE
+    elf.writeU32(headers, header, @intCast(u32, names_size))
+    elf.writeU32(headers, header + 4, 2)
+    elf.writeU64(headers, header + 24, @intCast(u64, symbols_at))
+    elf.writeU64(headers, header + 32, @intCast(u64, symbols_size))
+    elf.writeU32(headers, header + 40, @intCast(u32, section_count + 1))
+    elf.writeU32(headers, header + 44, @intCast(u32, local_count + 1))
+    elf.writeU64(headers, header + 48, 8)
+    elf.writeU64(headers, header + 56, @intCast(u64, SYMBOL_SIZE))
+    header += SECTION_HEADER_SIZE
+    elf.writeU32(headers, header, @intCast(u32, names_size + 8))
+    elf.writeU32(headers, header + 4, 3)
+    elf.writeU64(headers, header + 24, @intCast(u64, strings_at))
+    elf.writeU64(headers, header + 32, @intCast(u64, string_length))
+    elf.writeU64(headers, header + 48, 1)
+    if with_lines {
+        header += SECTION_HEADER_SIZE
+        elf.writeU32(headers, header, @intCast(u32, names_size + 16))
+        elf.writeU32(headers, header + 4, 1)
+        elf.writeU64(headers, header + 24, @intCast(u64, lines_at))
+        elf.writeU64(headers, header + 32, @intCast(u64, line_length))
+        elf.writeU64(headers, header + 48, 4)
+    }
+    // The ELF header: where the section headers are now, and how many.
+    var fields: [8]u8 = undefined
+    var room: [*]u8 = undefined
+    unsafe { room = @ptrCast([*]u8, &fields) }
+    elf.writeU64(room, 0, @intCast(u64, headers_at))
+    if !link_output.writeAt(output, @intFromPtr(room), 8, 40) { return false }
+    elf.writeU16(room, 0, @intCast(u16, new_count))
+    return link_output.writeAt(output, @intFromPtr(room), 2, 60)
+}

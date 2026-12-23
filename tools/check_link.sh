@@ -9,7 +9,9 @@
 #     one through an archive mlx-ar made, link into a program on libc
 #     that runs as gcc's own link of them does;
 #   - link_check at the linker's edges (weak symbols, relocations,
-#     sections of the kinds gcc writes), each program run.
+#     sections of the kinds gcc writes), each program run;
+#   - what mlx-ld leaves when it fails, the disk is full or an input
+#     changes under it, and how little memory it takes.
 #
 #   tools/check_link.sh [compiler]
 set -euo pipefail
@@ -265,8 +267,8 @@ EOF_S
     done
     cp "$work/many_main.o" "$work/badnames.o"
     printf '\376\377' | dd of="$work/badnames.o" bs=1 seek=62 conv=notrunc status=none
-    refused badlink "not a relocatable object: badlink.o" badlink.o
-    refused badnames "not a relocatable object: badnames.o" badnames.o
+    refused badlink "not a relocatable object or an archive: badlink.o" badlink.o
+    refused badnames "not a relocatable object or an archive: badnames.o" badnames.o
     echo "ok   an object whose section links lie outside it is refused"
 
     # .preinit_array, .init_array by priority (.init_array.00101 before
@@ -386,6 +388,70 @@ EOF_S
         readelf -d "$work/sodir" | to_end grep -q 'NEEDED.*\[libfoo\.so\.1\.2\]' || fail "libfoo.so.1.2 is not a needed library"
     fi
     echo "ok   mlx-ld tells a library from an object by the file's own name"
+
+    # The program is written beside its place and takes it once it is
+    # whole: another link to the one before keeps it, a symbolic link
+    # stays one, and a link that fails leaves the one before and nothing
+    # else.
+    (cd "$work" && ./mlx-ld -o placed common_a.o common_b.o && ln placed placed.before && ln -s placed placed.link && cp placed placed.copy) || fail "mlx-ld does not link the first program"
+    (cd "$work" && ./mlx-ld -o placed.link hello.o libhelper.a) || fail "mlx-ld does not link through a symbolic link"
+    [[ -L "$work/placed.link" ]] || fail "mlx-ld replaces the symbolic link and not its file"
+    cmp -s "$work/placed.before" "$work/placed.copy" || fail "mlx-ld writes into the program another name links to"
+    cmp -s "$work/placed" "$work/placed.copy" && fail "mlx-ld did not write the program"
+    cp "$work/placed" "$work/placed.copy"
+    (cd "$work" && ! ./mlx-ld -o placed hello.o hello.o libhelper.a 2> placed.err) || fail "mlx-ld links main twice"
+    (cd "$work" && ! ./mlx-ld -o /dev/full hello.o libhelper.a 2> full.err) || fail "mlx-ld writes to a full disk"
+    grep -qF "no space left on the disk" "$work/full.err" || fail "a full disk is not named: $(head -3 "$work/full.err")"
+    # (Not a megabyte of the 16 fits: the write itself fails.)
+    printf 'char big[1 << 20] = { 1 };\n' > "$work/large.c"
+    (cd "$work" && gcc -c -fPIE large.c) || fail "gcc does not compile large.c"
+    (cd "$work" && ! (trap '' XFSZ; ulimit -f 512; exec ./mlx-ld -o placed hello.o libhelper.a large.o 2> limit.err)) || fail "mlx-ld writes over the limit"
+    grep -qF "cannot write" "$work/limit.err" || fail "a file over the limit is not named: $(head -3 "$work/limit.err")"
+    cmp -s "$work/placed" "$work/placed.copy" || fail "a link that failed changed the program before it"
+    [[ ! -e "$work/placed.new" ]] || fail "a link that failed left placed.new"
+    echo "ok   the program takes its place whole or not at all"
+
+    # An input that changes while it is read. mlx-ld waits for its last
+    # input, a pipe, with the archive before it already mapped: an archive
+    # replaced meanwhile (mlx-ar, another build) is linked as it was; one
+    # written over is refused; one cut short ends the link. In neither is
+    # there a program.
+    mkfifo "$work/last.o"
+    (cd "$work" && ./mlx-ld -o steady libhelper.a hello.o) || fail "mlx-ld does not link steady"
+    # changing NAME COMMAND...: links with COMMAND run in between.
+    changing() {
+        local name=$1 linker
+        shift
+        rm -f -- "$work/$name"
+        cp "$work/libhelper.a" "$work/changing.a"
+        (cd "$work" && exec ./mlx-ld -o "$name" changing.a last.o 2> "$name.err") &
+        linker=$!
+        # (The pipe opens once mlx-ld is at it.)
+        exec 7> "$work/last.o"
+        (cd "$work" && "$@")
+        cat "$work/hello.o" >&7
+        exec 7>&-
+        wait "$linker"
+    }
+    changing replaced sh -c './mlx-ar rcs changing.a helper.o && ./mlx-ar rcs changing.a common_a.o' || fail "mlx-ld does not link an archive that was replaced: $(head -3 "$work/replaced.err")"
+    cmp -s "$work/replaced" "$work/steady" || fail "an archive replaced while it was linked changes the program"
+    changing written sh -c 'sleep 0.01; cat libhelper.a > changing.a' && fail "mlx-ld links an archive written over meanwhile"
+    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive written over is not named: $(head -3 "$work/written.err")"
+    changing cut sh -c ': > changing.a' 2> /dev/null && fail "mlx-ld links an archive cut short meanwhile"
+    [[ ! -e "$work/written" && ! -e "$work/cut" ]] || fail "an archive that changed left a program"
+    echo "ok   an archive replaced while it is linked is harmless, one written over is refused"
+
+    # A link holds what it is at, not its input or its output: 96 MiB of
+    # data go through mlx-ld with 64 MiB of memory (beside the 1 GiB of
+    # addresses every program has for its values).
+    printf 'char big[96 << 20] = { 1 };\nint main(void) { return big[0] - 1; }\n' > "$work/large.c"
+    (cd "$work" && gcc -c -fPIE large.c) || fail "gcc does not compile large.c"
+    (cd "$work" && ulimit -d $((1048576 + 65536)) && exec ./mlx-ld -o large large.o) || fail "mlx-ld holds a large object in memory"
+    "$work/large" || fail "the program of a large object does not run"
+    rm -f -- "$work/large"
+    (cd "$work" && ulimit -d $((1048576 + 65536)) && exec ./mlx-ar rcs large.a large.o) || fail "mlx-ar holds a large object in memory"
+    rm -f -- "$work/large.a" "$work/large.o"
+    echo "ok   a link and an archive of 96 MiB take less than 64 MiB of memory"
 
     # Zero data (.bss, an all-zero .data table the start fills) is in
     # memory only: a 16 MiB static array does not make a 16 MiB file.
