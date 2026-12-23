@@ -13,12 +13,15 @@
 // and so do the pixels of one whose numbers these do not cover
 // (Batch::unsupported).
 //
-// A colour is the floats' or, where the rounding to bytes lies between the
-// two, 1 of 255 beside it, never more: the places in a picture and in a
-// gradient's stops come from the same floats and are equal, a stage rounds
-// a channel by 2^-16 of 1.0 at most and the weights of bilinear pixels by
-// 2^-12, which after a dozen stages is a tenth of 1 of 255. Bytes blended
-// over bytes are the floats' own. (tests/skia/check.sh compares them.)
+// The colour a pipeline stores is the floats' or, where the rounding to
+// bytes lies between the two, 1 of 255 beside it: the places in a picture
+// and in a gradient's stops come from the same floats and are equal, a
+// stage rounds a channel by 2^-16 of 1.0 at most and the weights of
+// bilinear pixels by 2^-12, which after a dozen stages is a tenth of 1 of
+// 255. Bytes blended over bytes are the floats' own. That is one pipeline:
+// what is painted with several, a layer or an image filter's picture, adds
+// theirs up, and a blend that makes much of little (the hue of a grey, a
+// dodge) shows more of it. (tests/skia/check.sh compares them.)
 #include "config.h"
 #include "MlxSkiaPipeline.h"
 
@@ -45,8 +48,8 @@ using namespace SkRasterPipelineContexts;
 // A colour between two stages: four channels of 32 bits, two a word, 1.0
 // is 2^15. A channel times a factor (1.0 at most) fits its 32 bits, a
 // channel itself 17: a sum may pass 1.0, as the floats' does where a pixel
-// is not premultiplied, until clamp_01 or the store takes it back. An
-// alpha never does.
+// is not premultiplied, until clamp_01 or the store takes it back; such a
+// one is not added to again (blend()). An alpha never does.
 struct Channels {
     uint64_t redBlue;
     uint64_t greenAlpha;
@@ -326,6 +329,8 @@ static inline Channels mixed(const Channels& left, const Channels& right, uint32
     return { channels(left.redBlue, right.redBlue), channels(left.greenAlpha, right.greenAlpha) };
 }
 
+// (Of a coordinate beyond the floats' range it is no number, and neither
+// is the colour there: the floats' to paint.)
 static inline float fraction(float value) { return value - std::floor(value); }
 
 static void bilerpClamp8888(Batch& batch, Program& stage)
@@ -340,7 +345,12 @@ static void bilerpClamp8888(Batch& batch, Program& stage)
         const float y = batch.seedY();
         const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
         const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
-        const uint32_t weightDown = fixed(fraction(y + 0.5f)), weightAcross = fixed(fraction(batch.seedX(0) + 0.5f));
+        const float down = fraction(y + 0.5f);
+        if (!(down >= 0)) {
+            batch.unsupported = true;
+            return;
+        }
+        const uint32_t weightDown = fixed(down), weightAcross = fixed(fraction(batch.seedX(0) + 0.5f));
         Channels left = mixedColumn(top, bottom, columns.within(first), weightDown);
         for (size_t i = 0; i < count; ++i) {
             Channels right = mixedColumn(top, bottom, columns.within(first + static_cast<int>(i) + 1), weightDown);
@@ -355,8 +365,13 @@ static void bilerpClamp8888(Batch& batch, Program& stage)
         const float x = batch.across[i], y = batch.down[i];
         const uint32_t* top = pixels + static_cast<ptrdiff_t>(rows.of(y - 0.5f)) * picture.stride;
         const uint32_t* bottom = pixels + static_cast<ptrdiff_t>(rows.of(y + 0.5f)) * picture.stride;
-        const uint32_t weightDown = fixed(fraction(y + 0.5f));
-        target[i] = mixed(mixedColumn(top, bottom, columns.of(x - 0.5f), weightDown), mixedColumn(top, bottom, columns.of(x + 0.5f), weightDown), fixed(fraction(x + 0.5f)));
+        const float down = fraction(y + 0.5f), across = fraction(x + 0.5f);
+        if (!(down + across >= 0)) [[unlikely]] {
+            batch.unsupported = true;
+            return;
+        }
+        const uint32_t weightDown = fixed(down);
+        target[i] = mixed(mixedColumn(top, bottom, columns.of(x - 0.5f), weightDown), mixedColumn(top, bottom, columns.of(x + 0.5f), weightDown), fixed(across));
     }
     batch.source = { nullptr, target, 1 };
 }
@@ -369,14 +384,17 @@ public:
     bool set(float t, const float* const factors[4], const float* const biases[4], size_t stop)
     {
         uint32_t channels[4];
-        uint32_t outside = 0;
         for (int i = 0; i < 4; ++i) {
-            int value = static_cast<int>((t * factors[i][stop] + biases[i][stop]) * one + 0.5f);
-            outside |= static_cast<uint32_t>(value + 8) > one + 16;
-            channels[i] = value < 0 ? 0 : value > static_cast<int>(one) ? one : value;
+            // (Asked of the float: a colour that is no number, at a place
+            // beyond the floats' range, has no integer.)
+            float value = (t * factors[i][stop] + biases[i][stop]) * one + 0.5f;
+            if (!(value > -8 && value < one + 9)) [[unlikely]]
+                return false;
+            int channel = static_cast<int>(value);
+            channels[i] = channel < 0 ? 0 : channel > static_cast<int>(one) ? one : channel;
         }
         color = { channels[0] | static_cast<uint64_t>(channels[2]) << 32, channels[1] | static_cast<uint64_t>(channels[3]) << 32 };
-        return !outside;
+        return true;
     }
 
     Channels color;
@@ -454,10 +472,13 @@ static void moveSrcDst(Batch& batch, Program&) { batch.destination = batch.sourc
 static void load8888(Batch& batch, Program& stage) { batch.source = { rowOf<const uint32_t>(stage, batch) }; }
 static void load8888Dst(Batch& batch, Program& stage) { batch.destination = { rowOf<const uint32_t>(stage, batch) }; }
 
+// Not 0 if one of WORD's channels is above 2^15 (with 2^15 - 1 more it has
+// bit 16 or 17).
+static inline uint64_t aboveOne(uint64_t word) { return (word + (one - 1) * each) & 0x30000 * each; }
+
 static inline uint64_t atMostOne(uint64_t word)
 {
-    // (A channel above 2^15: with 2^15 - 1 more it has bit 16 or 17.)
-    if ((word + (one - 1) * each) & 0x30000 * each) [[unlikely]] {
+    if (aboveOne(word)) [[unlikely]] {
         uint64_t low = std::min<uint64_t>(word & 0xFFFFFFFF, one), high = std::min<uint64_t>(word >> 32, one);
         return low | high << 32;
     }
@@ -560,16 +581,26 @@ static void premul(Batch& batch, Program&)
 // Blends.
 
 // Each pixel's source and destination through BLEND, red and blue in the
-// source's order.
-template<typename Blend> static void blend(Batch& batch, Blend blend)
+// source's order. One that ADDS makes up to 3.0 of channels of 1.0, which
+// are as many bits as there are: of more than 1.0 (pixels that are not
+// premultiplied, blended before) it is left to the floats.
+template<bool adds = false, typename Blend> static void blend(Batch& batch, Blend blend)
 {
     const BatchColor source = batch.source, destination = batch.destination;
     const bool exchanged = source.exchanged != destination.exchanged;
     Channels* target = batch.channelTarget();
+    uint64_t sums = 0;
     for (size_t i = 0; i < batch.count; ++i) {
+        const Channels above = source.at(i);
         Channels below = destination.at(i);
         below.redBlue = turned(below.redBlue, exchanged);
-        target[i] = blend(source.at(i), below);
+        if constexpr (adds)
+            sums |= aboveOne(above.redBlue) | aboveOne(above.greenAlpha) | aboveOne(below.redBlue) | aboveOne(below.greenAlpha);
+        target[i] = blend(above, below);
+    }
+    if (sums) [[unlikely]] {
+        batch.unsupported = true;
+        return;
     }
     batch.source = { nullptr, target, 1, source.exchanged };
 }
@@ -603,7 +634,7 @@ static inline uint64_t product(uint64_t first, uint64_t second)
 
 static void multiply(Batch& batch, Program&)
 {
-    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
+    blend<true>(batch, [](const Channels& source, const Channels& destination) -> Channels {
         const uint32_t sourceRest = one - source.alpha(), destinationRest = one - destination.alpha();
         return { rounded(product(source.redBlue, destination.redBlue) + source.redBlue * destinationRest + destination.redBlue * sourceRest),
             rounded(product(source.greenAlpha, destination.greenAlpha) + source.greenAlpha * destinationRest + destination.greenAlpha * sourceRest) };
@@ -612,7 +643,7 @@ static void multiply(Batch& batch, Program&)
 
 static void screen(Batch& batch, Program&)
 {
-    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
+    blend<true>(batch, [](const Channels& source, const Channels& destination) -> Channels {
         return { rounded((source.redBlue + destination.redBlue) * one - product(source.redBlue, destination.redBlue)),
             rounded((source.greenAlpha + destination.greenAlpha) * one - product(source.greenAlpha, destination.greenAlpha)) };
     });
@@ -695,7 +726,7 @@ static void srcover(Batch& batch, Program& stage)
         stage = store;
         return;
     }
-    blend(batch, [](const Channels& source, const Channels& destination) -> Channels {
+    blend<true>(batch, [](const Channels& source, const Channels& destination) -> Channels {
         const uint32_t rest = one - source.alpha();
         return { source.redBlue + rounded(destination.redBlue * rest), source.greenAlpha + rounded(destination.greenAlpha * rest) };
     });

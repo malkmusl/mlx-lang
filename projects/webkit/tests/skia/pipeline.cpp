@@ -130,6 +130,9 @@ static void addStop(GradientCtx& context, size_t stop, float t, const float fact
 
 enum Source { Load, Gather, Bilinear, TwoStops, EvenStops, AnyStops, Uniform, SourceCount };
 
+// Some of the coordinates are to be beyond the floats' range.
+static bool farAway;
+
 static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, float spreadX, float spreadY)
 {
     pipeline.append(Op::seed_shader);
@@ -162,6 +165,12 @@ static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, 
         if (chance(30))
             matrix[0] = 0;
         pipeline.append(Op::matrix_2x3, matrix);
+    }
+    if (farAway && chance(50)) {
+        float* far = memory.makeArrayDefault<float>(4);
+        far[0] = far[1] = 1, far[2] = far[3] = 0;
+        far[random32() % 2] = chance(50) ? 1e30f : chance(50) ? 3e38f : -3e38f;
+        pipeline.append(Op::matrix_scale_translate, far);
     }
 }
 
@@ -357,6 +366,46 @@ static void testStages(const char* what, Source source, int rounds, bool anyByte
     comparison.report(what);
 }
 
+// Pictures of any bytes multiplied and laid over each other, up to four:
+// channels that are not premultiplied add up.
+static void testSums()
+{
+    Comparison comparison;
+    static const Op blends[] = { Op::multiply, Op::multiply, Op::srcover, Op::screen };
+    for (int round = 0; round < 4000; ++round) {
+        Memory pixels(true);
+        MemoryCtx loaded { pixels.loaded, stride }, target { pixels.target, stride };
+        GatherCtx picture { };
+        picture.pixels = pixels.picture;
+        picture.stride = pictureStride;
+        picture.width = pictureWidth;
+        picture.height = pictureHeight;
+        SkSTArenaAlloc<4096> memory;
+        SkRasterPipeline pipeline(&memory);
+        pipeline.append(Op::load_8888, &loaded);
+        for (int more = random32() % 4; more; --more) {
+            pipeline.append(Op::move_src_dst);
+            appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
+            pipeline.append(chance(50) ? Op::gather_8888 : Op::bilerp_clamp_8888, &picture);
+            pipeline.append(blends[random32() % 4]);
+        }
+        pipeline.append(Op::clamp_01);
+        pipeline.append(Op::load_8888_dst, &target);
+        pipeline.append(blends[random32() % 4]);
+        pipeline.append(Op::store_8888, &target);
+        std::vector<uint32_t> results[2];
+        for (bool floats : { true, false }) {
+            memcpy(pixels.target, pixels.before, sizeof(pixels.target));
+            gForceHighPrecisionRasterPipeline = floats;
+            pipeline.run(0, 0, width, height);
+            results[floats].assign(pixels.target, pixels.target + stride * height);
+        }
+        comparison.add(results[true].data(), results[false].data(), results[true].size());
+    }
+    gForceHighPrecisionRasterPipeline = false;
+    comparison.report("pipeline, sums of any bytes");
+}
+
 // Every premultiplied source byte and alpha over every byte below, as
 // bytes and as channels (a source times 1.0): one row an alpha.
 static void testEveryByte()
@@ -534,6 +583,12 @@ void testPipelines()
     testEveryByte();
     testCanvas();
     testFloats();
+    farAway = true;
+    testStages("pipeline, nearest pixels far away", Gather, 2000, false);
+    testStages("pipeline, bilinear far away", Bilinear, 2000, false);
+    testStages("pipeline, any stops far away", AnyStops, 2000, false);
+    farAway = false;
+    testSums();
     SkOpts::start_pipeline_lowp = lowp;
     SkOpts::start_pipeline_highp = highp;
 }
