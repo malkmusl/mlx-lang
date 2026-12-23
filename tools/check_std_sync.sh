@@ -59,7 +59,7 @@
 #     names its holder: 8 threads, 160,000 additions; 1,000 unlocks with
 #     a waiter, each handing the lock over (the thread that unlocked
 #     cannot take it back); 20,000 numbers through one place under two
-#     conditions; std.sync.move from one word to another; three
+#     conditions; std.sync.move from one word to another; four
 #     mistakes, each with its report and status 1;
 #   - unicode_tables_threads (20 times a run): std.unicode's collation
 #     tables, made on first use, asked for by 8 threads while they are
@@ -189,6 +189,7 @@ while [[ $run_index -lt $runs ]]; do
     trap_of pi-again again "PiMutex.lock() by the thread that holds it" ':lock+0x' sync_pi
     trap_of pi-foreign foreign "PiMutex.unlock() by a thread that does not hold it" ':unlock+0x' sync_pi
     trap_of pi-ended ended "the thread that held a PiMutex has ended" ':lock+0x' sync_pi
+    trap_of pi-cycle cycle "PiMutex.lock() while its holder waits for a lock of this thread (a cycle)" ':lock+0x' sync_pi
     for _ in $(seq 20); do run unicode 13 "$work/unicode_tables_threads"; done
 done
 echo "ok   Mutex, Guard and TryGuard: 8 threads, 800,000 additions under one mutex; held counts ($runs runs)"
@@ -201,7 +202,7 @@ echo "ok   Region: 100 regions of 6,000 to 8,400 linked nodes sent between threa
 echo "ok   a region between processes: 200 of up to 150,000 nodes sent and sent back, the sender's view gone each time; 6,000 strange messages refused, nothing left open ($runs runs)"
 echo "ok   Frozen, FrozenSlice, FrozenRegion and Shared: 80,000 handles each made and ended by 8 threads; the value ended once ($runs runs)"
 echo "ok   the lock-order trap and the wait-under-a-lock trap: 7 mistakes, each one report and status 1 ($runs runs)"
-echo "ok   PiMutex and PiCondition: 160,000 additions, 1,000 hand-overs, 20,000 numbers under two conditions; sleepers moved from word to word; 3 mistakes, each one report and status 1 ($runs runs)"
+echo "ok   PiMutex and PiCondition: 160,000 additions, 1,000 hand-overs, 20,000 numbers under two conditions; sleepers moved from word to word; 4 mistakes, each one report and status 1 ($runs runs)"
 echo "ok   std.unicode's collation tables on first use by 8 threads: every primary right ($((runs * 20)) runs)"
 echo "ok   what does not compile: 12 programs, a Channel, a freezeCopy or a Ref of what they do not take"
 echo "WAITING the compile-time forms of the two traps (MLX-E7016, MLX-E7017): the deadlock rules (step 25, L8), not this step's"
