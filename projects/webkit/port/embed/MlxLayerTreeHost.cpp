@@ -44,6 +44,7 @@
 #include "TextureMapperLayer.h"
 #include "ThreadedScrollingCoordinator.h"
 #include "ThreadedScrollingTree.h"
+#include "port/embed/MlxCardCanvas.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -410,6 +411,10 @@ static bool gpuCompositingWanted(String& reason)
     }
     if (!s_gpuCompositingAllowed.load()) {
         reason = "the embedder's choice"_s;
+        return false;
+    }
+    if (mode && !strcmp(mode, "card")) {
+        reason = "MLX_COMPOSITING=card"_s;
         return false;
     }
     if (!mlxANGLEDisplay()) {
@@ -802,6 +807,13 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
         if (!m_onGPU && m_mode == Mode::Synchronous)
             m_compositorQueue = nullptr;
     }
+    // Else the card without its graphics, when there is one: the first
+    // frame opens it.
+    if (!m_onGPU && s_gpuCompositingAllowed.load()) {
+        m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
+        if (m_card)
+            m_compositingReason = makeString(m_compositingReason, "; the card's compute canvas from the first frame on, if it opens"_s);
+    }
     // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
     // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
     // thread's Skia context's proxy.)
@@ -869,6 +881,7 @@ void MlxLayerTreeHost::invalidate()
             layer->invalidateTarget();
         mlxForgetFilterResults();
         m_gpu = nullptr;
+        m_card = nullptr;
     };
     if (m_compositorQueue)
         m_compositorQueue->dispatchSync(WTF::move(letGo));
@@ -1650,6 +1663,23 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
 {
     mlxBeginFilterFrame();
     MlxCompositingCanvas canvas(frameCanvas, willPaint);
+    return paintLayers(canvas, frameDamage, targetValid);
+}
+
+bool MlxLayerTreeHost::paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+{
+    mlxBeginFilterFrame();
+    auto size = frameCanvas.getBaseLayerSize();
+    bool running = paintLayers(m_card->begin(IntSize(size.width(), size.height())), frameDamage, last);
+    m_card->finish(pixels, last, willPaint, [&](const SkPicture& picture) {
+        MlxCompositingCanvas canvas(frameCanvas, willPaint);
+        picture.playback(&canvas);
+    });
+    return running;
+}
+
+bool MlxLayerTreeHost::paintLayers(SkCanvas& canvas, std::optional<Damage>& frameDamage, bool targetValid)
+{
     auto& root = m_rootLayer->ensureSkiaTarget();
     root.setTransform({ });
     mlxPrepareRasterMasks(root);
@@ -1718,10 +1748,14 @@ bool MlxLayerTreeHost::paintTarget(const IntSize& size, bool valid, std::optiona
         return false;
     }
     bool painted = false;
-    running = paintFrame(*surface->getCanvas(), damage, valid, [&](const SkRegion* region) {
+    Function<void(const SkRegion*)> willPaint = [&](const SkRegion* region) {
         painted = true;
         completeTarget(region);
-    });
+    };
+    if (m_card && m_card->ready())
+        running = paintFrameOnCard(*surface->getCanvas(), m_target.pixels.mutableSpan().data(), valid ? m_frame.pixels.span().data() : nullptr, damage, willPaint);
+    else
+        running = paintFrame(*surface->getCanvas(), damage, valid, willPaint);
     return painted;
 }
 
@@ -1886,7 +1920,7 @@ void MlxLayerTreeHost::renderFrame()
         if (m_onGPU)
             fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f), tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), (painted - composed).milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
         else
-            fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+            fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
     countFrame(WTF::move(record));
     if (!m_asynchronousReads && handedOver && m_frameReady)
@@ -2136,7 +2170,11 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
         });
     } else {
         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
-        m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
+        SkPixmap pixels;
+        if (m_card && m_card->ready() && canvas.peekPixels(&pixels) && pixels.colorType() == kN32_SkColorType && pixels.rowBytes() == static_cast<size_t>(size.width()) * 4)
+            m_animationsRunning = paintFrameOnCard(canvas, pixels.writable_addr32(0, 0), nullptr, frameDamage, [](const SkRegion*) { });
+        else
+            m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
     }
     record.painted(size, std::nullopt);
     record.paint = MonotonicTime::now() - record.asked;

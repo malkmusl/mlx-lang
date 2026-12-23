@@ -24,6 +24,9 @@
 // MLX_COMPOSITING=cpu): SkiaCompositingLayer composes the layers straight
 // into a raster frame of the compositor's own, exchanged for the last one
 // when it is done (m_frameLock: the rule).
+// Between the two, the card without graphics (MLX_COMPOSITING=card, or no
+// GL on it): SkiaCompositingLayer's drawing done by compute kernels
+// (MlxCardCanvas.h), any frame that they cannot by the CPU.
 //
 // Threaded (Voyager): a compositor thread composes when something asks for
 // a frame (a rendering update, a scroll of the scrolling thread, a running
@@ -80,6 +83,7 @@ class ScrollingCoordinator;
 class ScrollingTree;
 class Settings;
 class SkiaPaintingEngine;
+class MlxCardCompositor;
 class MlxDisplayLinkObserver;
 
 class MlxLayerTreeHost final : public GraphicsLayerFactory, public CoordinatedPlatformLayer::Client, public DisplayRefreshMonitorFactory, public CanMakeWeakPtr<MlxLayerTreeHost> {
@@ -256,6 +260,11 @@ private:
     void takeReads(bool wait);
     void scheduleReadPoll();
     bool paintFrame(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
+    bool paintLayers(SkCanvas&, std::optional<Damage>& frameDamage, bool targetValid);
+    // The frame composed on the card into PIXELS, FRAMECANVAS's (LAST: the
+    // frame before, null when there is none), or by the processor what the
+    // card does not take.
+    bool paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint);
     // The GPU's compositor (its GL context, TextureMapper and framebuffer,
     // on the compositor thread): the frame of SIZE composed (only its
     // damage when TARGETVALID), the damage in FRAMEDAMAGE; false when its
@@ -328,6 +337,9 @@ private:
     Function<void()> m_frameReady;
     std::atomic<bool> m_animationsRunning { false };
     std::unique_ptr<GPUCompositor> m_gpu;
+    // (Not on the GPU: the card's compute kernels, MlxCardCanvas.h; null
+    // when frames are the processor's.)
+    std::unique_ptr<MlxCardCompositor> m_card;
     bool m_onGPU { false };
     // (On the GPU, Threaded: frames read back asynchronously.)
     bool m_asynchronousReads { false };
