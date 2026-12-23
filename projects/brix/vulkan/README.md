@@ -645,11 +645,18 @@ The graphics stages' shaders, 875 to 878:
 runs it against the interpreter of the SPIR-V, `-f FILE.spv` changes words
 of it 2000 times, `-d` prints the code. And through the real ANGLE:
 WebKit's WebGL pages and 36 programs of GLSL written to reach every path
-(loops, switches, arrays, matrices, derivatives, packings, points, a sphere
-tracer, four lights, a blur with an array of 180 vectors), drawn over the
-host card and over lavapipe: the pictures agree but for rounding (one step
-of 255) and for pixels that stand exactly on a texel's edge or on a
-discontinuity of the program.
+(`tools/gcn-shader/programs.html` and `programs-large.html`: loops,
+arrays, matrices, derivatives, points, a sphere tracer, four lights, a blur
+with an array of 180 vectors), drawn over the host card and over lavapipe:
+
+    ./mlx build vulkan-host-card
+    tools/check_voyager_driver.sh --size 340x260 --run host tools/gcn-shader/programs.html
+    tools/check_voyager_driver.sh --size 340x260 --run lavapipe tools/gcn-shader/programs.html
+
+Of 76800 pixels 128 in the first and 311 in the second are further apart
+than two steps of 255 (85 and 189 further than eight): those looked at
+stand exactly on a texel's edge or on a discontinuity of the program, or
+are differences between neighbours, where a last bit is much.
 
 The interpreter runs the words, not the compiler's records, and refuses
 rather than guesses: what the sources do not say of the card stops a run
