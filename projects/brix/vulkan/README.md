@@ -165,15 +165,20 @@ WHAT `shader.Facts` SAYS beside what it said before:
   `kills`: the shader may drop pixels (DB_SHADER_CONTROL.KILL_ENABLE);
   `writesDepth`: it exports a depth to MRTZ (SPI_SHADER_Z_FORMAT 32_R and
   DB_SHADER_CONTROL.Z_EXPORT_ENABLE). Every colour target is exported as
-  SPI_SHADER_32_ABGR, as before.
+  SPI_SHADER_32_ABGR, as before, but only the pipeline's own targets
+  (`ir.targets`, compile.mlx): the card has no room for an export to a
+  target without a format. `colourTargets` says which are written; a target
+  below the highest of them that is not written gets SPI_SHADER_32_R all the
+  same, since a format with none before it stops the card.
   `pointCoord`: bit n when interpolated input n is gl_PointCoord: its
   SPI_PS_INPUT_CNTL needs PT_SPRITE_TEX (its `interpLocation` is NONE).
   SPI_BARYC_CNTL is to be FRONT_FACE_ALL_BITS with POS_FLOAT_LOCATION 0
   (the pixel's centre), and SPI_PS_IN_CONTROL's NUM_INTERP is
   `interpolated` as before.
 - vertex: `positionExports`, 1, or 2 when the shader writes gl_PointSize
-  (`pointSize`: then PA_CL_VS_OUT_CNTL has USE_VTX_POINT_SIZE and
-  VS_OUT_MISC_VEC_ENA and SPI_SHADER_POS_FORMAT a second 4COMP).
+  (`pointSize`: then PA_CL_VS_OUT_CNTL has USE_VTX_POINT_SIZE,
+  VS_OUT_MISC_VEC_ENA and VS_OUT_MISC_SIDE_BUS_ENA and SPI_SHADER_POS_
+  FORMAT a second 4COMP; the last position export is the one that is done).
 
 IMAGES are sampled at level 0 (the driver makes one level): the
 descriptor's BASE_LEVEL and LAST_LEVEL are 0 and the sampler's LODs are not
