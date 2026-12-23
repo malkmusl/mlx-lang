@@ -167,6 +167,16 @@ certificate names, bounded in bytes and time, at no address nearer to
 this machine than the server's; tests 559 and 730) on
 `net.mlx` (`std.net`: TCP over IPv4 and IPv6, addresses, `std.net.dns`'s
 resolver over /etc/hosts and /etc/resolv.conf; test 381),
+`http/engine.mlx` (`std.http.engine`: the connections of a whole program
+and many requests at once on them, HTTP/2 or HTTP/1.1, told in callbacks,
+one thread for all their bytes; tests 824 and 833) on `http/http2.mlx`
+(RFC 9113 without a socket; test 821), `http/hpack.mlx` (RFC 7541; test
+820), `http/http1.mlx` (HTTP/1.1's answers piece by piece; test 823),
+`http/coding.mlx` (gzip and deflate undone piece by piece; test 825),
+`http/buffer.mlx`, `http/secure.mlx` (the TLS handshake of an https
+connection), `net/names.mlx` (addresses kept for their records' time),
+`net/race.mlx` (RFC 8305: the first address that answers) and
+`net/poll.mlx` (one wait for many sockets; test 822),
 `http/auth.mlx` (RFC 7235's challenges told apart, Basic tokens, Digest
 responses and Authorization values; test 376), `http/hsts.mlx` (RFC
 6797: Strict-Transport-Security read strictly, an enforcer's policies

@@ -2581,6 +2581,52 @@ HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
 runs a session against a server of its own in a child process on the
 loopback.
 
+### Many requests at once (`std.http.engine`)
+
+`std/src/http/engine.mlx` is the client of a program with many requests on
+their way (the browser's port of WebKit: `projects/webkit/PORT.md`,
+"Network"): one engine for the process, requests started from any thread,
+their answers told in callbacks (`Handler`: `head`, `data` as often as it
+takes, `done` once). HTTP/2 where the server agrees on it by ALPN, HTTP/1.1
+elsewhere. Redirects, cookies and caches are its caller's.
+
+- *Connections* belong to an origin: scheme, host, port, proxy and the
+  partition the caller names (a browser: the site of the page). HTTP/2 has
+  one of an origin, HTTP/1.1 six (`SIX`), all together `CONNECTIONS` at
+  most; idle ones are closed after a while. A connection the server closed
+  meanwhile is replaced, and the request on it sent again when repeating it
+  does no harm (RFC 9110 9.2.2: a GET, never a POST that may have
+  arrived). A certificate that names other hosts too does not make one
+  host's connection another's.
+- *Threads*: one (`run`) moves the bytes of every connection and calls the
+  handlers, which must not wait; up to 32 (`serve`), as many as are needed,
+  open connections (names, handshakes, a proxy's CONNECT) and do what the
+  program gives them (`work`). A request that waits for its answer holds
+  none. The program makes the threads when `Threads.spawn` asks.
+- *What is not read* does not come: `consumed(x, count)` says that bytes
+  were used, and a stream's window (HTTP/1.1: the socket) waits for that.
+- `cancel` frees the stream at once (HTTP/2) or closes the connection
+  (HTTP/1.1); `prioritize` changes the urgency (RFC 9218's, 0 to 7) of a
+  request on its way; `preconnect` opens a connection for one to come.
+
+Under it, each without a socket and usable alone: `std.http.http2` (RFC
+9113: streams, flow control with a window of 6 MiB for a stream and 16 MiB
+for a connection, priorities; limits on what a server may cost: header
+blocks and CONTINUATION frames, and a budget for frames that bring
+nothing, resets, settings and pings among them), `std.http.hpack` (RFC
+7541, the decoded list bounded), `std.http.http1` (answers read as their
+bytes come), `std.http.coding` (gzip and deflate undone in pieces),
+`std.http.buffer`, and `std.http.secure` (the TLS handshake, which
+std.http.client uses too). A body whose Content-Length has arrived is
+whole, also when the server resets the stream then instead of ending it.
+
+Tests: `820_http_hpack_runtime.mlx` (RFC 7541's examples),
+`821_http_http2_runtime.mlx` (frames made by hand, hostile ones among
+them), `823_http_http1_runtime.mlx`, `824_http_engine_runtime.mlx` and
+`833_http_engine_resumed_runtime.mlx` (against `tests/support/http_server.mlx`,
+a server of both protocols in processes of its own),
+`825_http_coding_runtime.mlx`.
+
 ### Proxies (`std.http.proxy`)
 
 `std/src/http/proxy.mlx` is the HTTP proxy that connections to TLS
@@ -2985,6 +3031,20 @@ that also says what became of it (`Lookup`: `found`, `no_server`,
 names up, `bad_name`: the text is no name, and no server was asked).
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
+
+Three modules stand on it, for programs with many connections
+(`tests/822_net_names_race_runtime.mlx`):
+
+- `std.net.names` keeps the addresses of names for the time their records
+  say (between 5 seconds and an hour), one table for the process, and asks
+  once for a name that several threads want at the same moment; `forget`
+  is for a caller that could reach none of them.
+- `std.net.race` connects to the first of a host's addresses that answers
+  (RFC 8305): the two families in turn, each a quarter of a second after
+  the one before it or at once when that one failed.
+- `std.net.poll` waits for many sockets at once, and another thread can end
+  the wait (`wakeUp`): poll(2) and an eventfd on Linux, the system's one
+  wait and a pipe on brixOS.
 
 `spec/04-stdlib/posix.xml` requires the raw syscalls a network stack would
 sit on (`socket bind listen accept connect send recv sendmsg recvmsg poll`),
