@@ -302,6 +302,8 @@ REFUSED = [
     # A number that has more bits than the instruction: GNU as cuts it,
     # with a warning at most.
     (r".", r"-?\d+ does not fit `\w+`, which takes (-128 to 255|-32768 to 65535|-2147483648 to 4294967295) here"),
+    # No instruction to the processor: GNU as warns.
+    (r"v\w*gather", r"takes a register of its own for the result"),
     # GNU as takes 64 bits and says nothing.
     (r"push|pop", r"does not say how wide"),
 ]
