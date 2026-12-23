@@ -3,7 +3,7 @@
 // (DumpRenderTree's externalRepresentation, RenderTreeAsText.cpp), and
 // painted (M4).
 //
-//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
+//     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
 //                  [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]...
 //                  [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL
 //
@@ -60,6 +60,10 @@
 // (a gesture), and the chooser gets PATH (each PATH when the input takes
 // several files), as Voyager's chooser would; the page's scripts then do
 // what they do with the files (a form sent, FileReader, FormData).
+//
+// --memory-poll SECONDS looks that often, not every 30 seconds, how much
+// memory the process has taken (WTF's MemoryPressureHandler, which the
+// port's MlxProfile sets up).
 //
 // --test runs the page as WebKitTestRunner runs a layout test of its own
 // (the testRunner object below: dumpAsText, waitUntilDone, notifyDone),
@@ -153,6 +157,7 @@
 #include <unistd.h>
 #include <wtf/FileSystem.h>
 #include <wtf/MainThread.h>
+#include <wtf/MemoryPressureHandler.h>
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
@@ -186,7 +191,7 @@ static void dumpInlineBoxes(const RenderElement& root)
 
 static int usage()
 {
-    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
+    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--memory-poll SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
     return 2;
 }
 
@@ -774,6 +779,7 @@ int main(int argc, char** argv)
     int tolerance = 2;
     long allowed = 0;
     double timeout = 60;
+    double memoryPoll = 0;
     Vector<const char*> fonts;
     const char* target = nullptr;
     const char* scheme = nullptr;
@@ -822,6 +828,8 @@ int main(int argc, char** argv)
             profile = argv[++i];
         else if (!strcmp(argv[i], "--timeout") && i + 1 < argc)
             timeout = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--memory-poll") && i + 1 < argc)
+            memoryPoll = atof(argv[++i]);
         else if (!strcmp(argv[i], "--downloads") && i + 1 < argc)
             downloads = argv[++i];
         else if (!strcmp(argv[i], "--download-pause-at") && i + 1 < argc)
@@ -881,6 +889,11 @@ int main(int argc, char** argv)
         }
     }
     MlxProfile::open(profileDirectory, profileDirectory.isEmpty() ? String() : FileSystem::pathByAppendingComponent(profileDirectory, "cache"_s));
+    if (memoryPoll > 0) {
+        auto& pressure = MemoryPressureHandler::singleton();
+        pressure.setMemoryFootprintPollIntervalForTesting(Seconds(memoryPoll));
+        pressure.setShouldUsePeriodicMemoryMonitor(true);
+    }
 
     // --scheme: the test scheme, every URL asked of it noted.
     static Vector<String> schemeRequests;

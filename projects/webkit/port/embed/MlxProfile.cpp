@@ -76,8 +76,12 @@ static void boundMemory()
         releaseMemory(critical, synchronous);
     });
     // (All the tabs are this one process's: half of a large machine's
-    // memory is what WebKit2's rules for one tab's process are held to.)
-    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, std::nullopt, 30_s));
+    // memory is what WebKit2's rules for one tab's process are held to.
+    // Those also end the process of a tab that stays above 3 GB. This one
+    // is the whole browser, so it never ends itself: the limit for that,
+    // which stands where none is given, is beyond any machine's memory.)
+    static constexpr double beyondAnyMemory = 1 << 20;
+    pressure.setConfiguration(MemoryPressureHandler::Configuration(std::max<uint64_t>(std::min<uint64_t>(3 * GB, ramSize()), ramSize() / 2), 0.33, 0.5, beyondAnyMemory, 30_s));
     pressure.setShouldUsePeriodicMemoryMonitor(true);
     pressure.install();
 

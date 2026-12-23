@@ -55,6 +55,10 @@
 # later persist-read.html, in a second run, sends only the first
 # (cookies-set.txt, cookies-kept.txt).
 #
+# Much memory (site/grown.html, PORT.md "Images"): a page that holds 3.25 GB
+# while the process's memory is looked at each second does not end the
+# browser. (It needs a machine with that much to spare.)
+#
 # Many requests (crowd.html, PORT.md "Network"): tools/http-test-server's
 # crowd.mlx serves it over HTTP/1.1 (page crowd) and over HTTP/2 (page
 # crowd-http2) with the servers of std.http.engine's tests: three hundred
@@ -156,6 +160,7 @@ while read -r name path wait; do
         download-large) extra+=(--download-pause-at 1048576) ;;
         download-cancel) extra+=(--download-cancel-at 1048576) ;;
         upload) extra=(--upload "$network/uploads/upload-a.txt") ;;
+        grown) extra=(--memory-poll 1) ;;
         upload-*) extra=(--upload "$network/uploads/upload-a.txt" --upload "$network/uploads/upload-b.txt") ;;
     esac
     dump "$url" "${scheme[@]}" "${extra[@]}" ${wait:+--wait-title "$wait"} | sed -e "s/127\.0\.0\.1:\($port\|$tls_port\)/127.0.0.1:PORT/g" -e 's/WebKitFormBoundary[A-Za-z0-9]*/WebKitFormBoundary/g' -e 's/[[:space:]]*$//' > "$work/$name.txt"

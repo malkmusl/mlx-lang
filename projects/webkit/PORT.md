@@ -1330,7 +1330,8 @@ machine's memory but 3 GB where there is as much
 (`MemoryPressureHandler`, every 30 s), or less than a tenth of the
 machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
 every 5 s), WebCore gives back what it can make again, decoded pictures
-first.
+first. The process never ends itself for its size, as WebKit2's processes
+of one tab do above 3 GB: it is the whole browser.
 
 ### Fonts and text
 
