@@ -16,6 +16,7 @@ const font = @import("./font.mlx")
 const buffer = @import("./buffer.mlx")
 const layout = @import("./layout.mlx")
 const p = @import("./props.mlx")
+const digest = @import("./digest.mlx")
 
 const GlyphInfo = buffer.GlyphInfo
 const GlyphPosition = buffer.GlyphPosition
@@ -69,6 +70,9 @@ pub const Apply = struct {
     lookupMask: u32
     lookupIndex: u32
     lookupProps: u32
+    // What the table's lookups cover (digest.mlx; 0 for a table that is
+    // not the face's).
+    lookups: usize
     nestingLeft: u32
     hasGlyphClasses: bool
     autoZwnj: bool
@@ -100,6 +104,7 @@ pub fn init(c: *Apply, tableIndex: u32, f: usize, b: usize) -> void {
     c.*.lookupMask = 1
     c.*.lookupIndex = 0xFFFFFFFF
     c.*.lookupProps = 0
+    c.*.lookups = digest.lookupsOf(c.*.face, tableIndex, &c.*.t)
     c.*.nestingLeft = MAX_NESTING
     c.*.hasGlyphClasses = layout.gdefHasGlyphClasses(&c.*.gdef)
     c.*.autoZwnj = true
@@ -111,6 +116,13 @@ pub fn init(c: *Apply, tableIndex: u32, f: usize, b: usize) -> void {
     c.*.lastBaseUntil = 0
     c.*.positions = m.alloc(@intCast(usize, MAX_NESTING + 1) * @intCast(usize, MAX_CONTEXT) * 4)
     initIters(c)
+}
+
+// Applies the lookups of the table at `data`, made in memory, instead.
+pub fn useTable(c: *Apply, data: usize, length: usize) -> void {
+    c.*.t.data = data
+    c.*.t.length = length
+    c.*.lookups = 0
 }
 
 pub fn fini(c: *Apply) -> void {
@@ -769,11 +781,25 @@ fn ligatureSubst(c: *Apply, st: usize) -> bool {
     if index >= m.u16at(t, st + 4) { return false }
     const ligSet = layout.sub16(t, st, 6 + @intCast(usize, index) * 2)
     const n = @intCast(usize, layout.u16of(t, ligSet, 0))
+    // A letter has dozens of ligatures, nearly all with another letter than
+    // the next: those fail at it, unless it is one that is passed over.
+    const next = b.*.idx + 1
+    const isLast = next >= b.*.len
+    const isNextKnown = isLast || maySkip(c, &c.*.input, buffer.info(b, next)) == MAY_NO
+    const nextGlyph = if isLast { 0xFFFFFFFF } else { buffer.info(b, next).*.codepoint }
+    var hasFailed = false
     var i: usize = 0
     while i < n {
         const lig = layout.sub16(t, ligSet, 2 + i * 2)
-        if lig != 0 && ligatureApply(c, lig) { return true }
         i += 1
+        if lig == 0 { continue }
+        const count = m.u16at(t, lig + 2)
+        if isNextKnown && count > 1 && count <= MAX_CONTEXT && m.u16at(t, lig + 4) != nextGlyph {
+            if !hasFailed { buffer.unsafeToConcat(b, b.*.idx, if isLast { b.*.len } else { next + 1 }) }
+            hasFailed = true
+            continue
+        }
+        if ligatureApply(c, lig) { return true }
     }
     return false
 }
@@ -1352,9 +1378,22 @@ fn applySubtable(c: *Apply, kind: u32, st: usize) -> bool {
     return false
 }
 
-// Tries the subtables of the lookup at `l` at the current glyph.
-pub fn applyLookupHere(c: *Apply, l: usize) -> bool {
+// Tries the subtables of the lookup at `l`, the context's lookupIndex, at
+// the current glyph: only those whose digests have it, when there are any.
+fn applyLookupHere(c: *Apply, l: usize, known: usize) -> bool {
     const t = &c.*.t
+    if known != 0 {
+        const glyph = buffer.cur(bb(c)).*.codepoint
+        if !digest.mayHave(&digest.lookupAt(known).*.digest, glyph) { return false }
+        var at = digest.firstSubtable(known)
+        const end = at + digest.lookupAt(known).*.count * digest.SUBTABLE_SIZE
+        while at < end {
+            const s = digest.subtableAt(at)
+            if digest.mayHave(&s.*.digest, glyph) && applySubtable(c, s.*.kind, s.*.offset) { return true }
+            at += digest.SUBTABLE_SIZE
+        }
+        return false
+    }
     const kind = layout.lookupType(t, l)
     const n = layout.subtableCount(t, l)
     var i: u32 = 0
@@ -1384,7 +1423,7 @@ fn recurse(c: *Apply, lookupIndex: u32) -> bool {
     c.*.lookupIndex = lookupIndex
     setLookupProps(c, layout.lookupProps(&c.*.t, l))
     var ret = false
-    if l != 0 { ret = applyLookupHere(c, l) }
+    if l != 0 { ret = applyLookupHere(c, l, digest.lookupOf(c.*.lookups, &c.*.t, c.*.tableIndex, lookupIndex)) }
     c.*.lookupIndex = savedIndex
     setLookupProps(c, savedProps)
     c.*.nestingLeft += 1
@@ -1402,12 +1441,26 @@ pub fn isReverse(t: *m.Table, l: usize) -> bool {
     return kind == 8
 }
 
+// Whether the lookup `known` may have something for a glyph of the buffer.
+fn mayApply(c: *Apply, b: *buffer.Buffer, known: usize) -> bool {
+    const covered = &digest.lookupAt(known).*.digest
+    var i: u32 = 0
+    while i < b.*.len {
+        const g = buffer.info(b, i)
+        if digest.mayHave(covered, g.*.codepoint) && (g.*.mask & c.*.lookupMask) != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
 // Applies the lookup at `l` (whose props the context's are set to) to the
 // whole buffer (HarfBuzz's apply_string).
 pub fn applyString(c: *Apply, l: usize) -> bool {
     const b = bb(c)
     if b.*.len == 0 || c.*.lookupMask == 0 { return false }
     const t = &c.*.t
+    const known = digest.lookupOf(c.*.lookups, t, c.*.tableIndex, c.*.lookupIndex)
+    if known != 0 && !mayApply(c, b, known) { return false }
     setLookupProps(c, layout.lookupProps(t, l))
     var ret = false
     if c.*.tableIndex == 1 || !isReverse(t, l) {
@@ -1417,7 +1470,7 @@ pub fn applyString(c: *Apply, l: usize) -> bool {
             var applied = false
             const cur = buffer.cur(b)
             if (cur.*.mask & c.*.lookupMask) != 0 && checkGlyphProperty(c, cur, c.*.lookupProps) {
-                applied = applyLookupHere(c, l)
+                applied = applyLookupHere(c, l, known)
             }
             if applied {
                 ret = true
@@ -1431,7 +1484,7 @@ pub fn applyString(c: *Apply, l: usize) -> bool {
         while true {
             const cur = buffer.cur(b)
             if (cur.*.mask & c.*.lookupMask) != 0 && checkGlyphProperty(c, cur, c.*.lookupProps) {
-                if applyLookupHere(c, l) { ret = true }
+                if applyLookupHere(c, l, known) { ret = true }
             }
             if b.*.idx == 0 { break }
             b.*.idx -= 1
