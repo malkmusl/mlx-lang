@@ -772,6 +772,7 @@ void MediaPlayerPrivateMlx::fileLoaded()
         if (!count)
             MEDIA_TRACE("file of %zu bytes not demuxed (status %d)", m_fileBytes.size(), static_cast<int>(status));
         MediaTime duration = MediaTime::zeroTime();
+        MediaTime end = MediaTime::zeroTime();
         for (size_t index = 0; index < count; ++index) {
             Track track;
             track.index = index;
@@ -790,6 +791,17 @@ void MediaPlayerPrivateMlx::fileLoaded()
             if (!chosen)
                 chosen = WTF::move(track);
         }
+        // A fragmented file that does not say how long it is: to the end of
+        // its last sample.
+        mlxweb_media_sample sample;
+        for (size_t index = 0; duration == MediaTime::zeroTime() && mlxweb_media_sample_at(m_demuxer, index, &sample); ++index) {
+            for (auto* track : { &audio, &video }) {
+                if (*track && (*track)->index == sample.track)
+                    end = std::max(end, MediaTime(sample.pts - static_cast<int64_t>((*track)->editMediaTime) + static_cast<int64_t>(sample.duration), (*track)->timescale));
+            }
+        }
+        if (duration == MediaTime::zeroTime())
+            duration = end;
         if (duration > MediaTime::zeroTime())
             m_duration = duration;
         m_audio.track = audio;

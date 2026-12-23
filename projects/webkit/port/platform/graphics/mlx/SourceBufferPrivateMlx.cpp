@@ -189,7 +189,8 @@ bool SourceBufferPrivateMlx::processInitialization()
         if (!before.containsIf([&](auto& old) { return old.id == track.id; }))
             player->addSourceTrack(track.id, track.isVideo, Ref { *track.configuration });
     }
-    segment.duration = duration;
+    // (Not known: without an end, until the page or the data says one.)
+    segment.duration = duration > MediaTime::zeroTime() ? duration : MediaTime::positiveInfiniteTime();
     didReceiveInitializationSegment(WTF::move(segment));
     return true;
 }
