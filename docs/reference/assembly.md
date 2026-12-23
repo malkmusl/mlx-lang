@@ -4,10 +4,6 @@
 (every rule, every message). **Source test:** `921_asm_page_runtime.mlx`
 holds the examples of this page and runs them.
 
-> **State:** this is the language as it is decided. The compiler does not
-> take `@asm` yet; this note and the spec's `implemented="no"` go when it
-> does, and the tests named here come with it.
-
 `@asm` puts the processor's own instructions into a function. The compiler
 assembles them itself, and it knows what every instruction reads and
 writes: forget a register, a result or a `pop`, and the compile fails at
@@ -359,3 +355,28 @@ keeps and restores them, and such a text calls nothing outside itself.
 | `%%rax`, `%k[x]`, `%b[x]` | `rax`, `{x:32}`, `{x:8}` |
 | `"=@ccc"(x)` | `.x = flag(c)` |
 | `"m"(x)` | the address: `in(reg, &x)`, and `[{x}]` in the text |
+
+## Its tests
+
+`tests/run_inline_assembly.sh` holds every error (`tests/asm/*.mlx`, each
+message at its line and column) and this page's examples against the test
+that runs them; `--levels` runs the tests below at every optimization
+level.
+
+| Test | holds |
+| --- | --- |
+| `tests/900_asm_operands_runtime.mlx` | operands of every class, width and place |
+| `tests/901_asm_saved_registers_runtime.mlx` | the values alive around a text, for each register it may take |
+| `tests/902_asm_encoder_state_runtime.mlx` | what the compiler holds in registers and flags is read again after a text |
+| `tests/903_asm_barrier_runtime.mlx` | stores before, loads after, two equal texts, a result nobody reads |
+| `tests/904_asm_escape_runtime.mlx` | what becomes of an address a text is given |
+| `tests/905_asm_copies_runtime.mlx` | labels in inline functions, generic instances, `defer`, loops |
+| `tests/906_asm_symbols_runtime.mlx` | `symbol`: constants, variables, functions, addends |
+| `tests/907_asm_shared_object_runtime.mlx` | a shared object and plugins (with `tests/support/asm_shared_object.mlx`) |
+| `tests/908_asm_arena_runtime.mlx`, `tests/909_asm_arena_signal_runtime.mlx` | `r14` and `r15`: values, thread-local variables, threads, signals during the text |
+| `tests/910_asm_crash_line_runtime.mlx` | the line of the text in a crash report |
+| `tests/911_asm_align_runtime.mlx` | `.balign`, the constants' alignment |
+| `tests/917_asm_upper_halves_runtime.mlx` | `vzeroupper` after a text that needs it |
+| `tests/918_asm_narrow_results_runtime.mlx` | narrow results and flags |
+| `tests/919_asm_frames_runtime.mlx` | the stack: threads, handlers, recursion, large frames |
+| `tests/921_asm_page_runtime.mlx` | this page's examples and the specification's |

@@ -1,0 +1,680 @@
+// What of an @asm's lowering needs no builder (ir/lower.mlx,
+// lowerAssembly, has the rest): the operands as records, which registers
+// and widths a type has, the texts with their escapes decoded and the way
+// back from a byte of one to its place in the source, and the messages of
+// spec/00-language/asm.xml, each said once at its place however many
+// copies and instances of the @asm there are.
+const allocator_module = @import("../../../../std/bootstrap/allocator.mlx")
+const array_list = @import("../../../../std/bootstrap/array_list.mlx")
+const vector = @import("../../../../std/bootstrap/vector.mlx")
+const fmt = @import("../../../../std/bootstrap/fmt.mlx")
+const lir = @import("../lir.mlx")
+const diagnostic = @import("../../diagnostic.mlx")
+const items = @import("../../ast/assembly.mlx")
+const types_store = @import("../../sema/types/store.mlx")
+const symbols_store = @import("../../sema/symbols/store.mlx")
+const type_names = @import("../../sema/type_names.mlx")
+const registers = @import("../../backend/x86_64/asm_registers.mlx")
+const assembler = @import("../../backend/x86_64/assembler/assembler.mlx")
+
+pub const Allocator = allocator_module.Allocator
+pub const NONE: usize = lir.NONE
+pub const NO_REGISTER: usize = 255
+
+// One operand as the source has it.
+pub const Operand = struct {
+    class: usize
+    // Its name, in the source of the @asm's module.
+    nameStart: usize
+    nameLength: usize
+    // Where its place stands, and the register: NO_REGISTER while `reg`
+    // or `vec` has none yet, or where there is none to have.
+    placeStart: usize
+    placeLength: usize
+    register: usize
+    vector: bool
+    // Of a flag: the condition's number.
+    condition: usize
+    // Of a value given: its type, its bits, how it is extended, whether it
+    // is an address of constant memory, and the LIR value.
+    given: Shape
+    value: usize
+    valueNode: usize
+    // Of a result: its type and the same of it.
+    resultType: usize
+    result: Shape
+    // `const`'s number; `symbol`'s function or global (the other NONE).
+    number: i64
+    function: usize
+    global: usize
+    constantMemory: bool
+}
+
+pub fn emptyOperand() -> Operand {
+    const none = Shape.{ .fits = false, .vector = false, .bits = 64, .signed = false, .readOnly = false }
+    return Operand.{
+        .class = items.NO_CLASS,
+        .nameStart = 0,
+        .nameLength = 0,
+        .placeStart = 0,
+        .placeLength = 0,
+        .register = NO_REGISTER,
+        .vector = false,
+        .condition = 0,
+        .given = none,
+        .value = NONE,
+        .valueNode = NONE,
+        .resultType = 0,
+        .result = none,
+        .number = 0,
+        .function = NONE,
+        .global = NONE,
+        .constantMemory = false,
+    }
+}
+
+pub fn hasRegister(class: usize) -> bool { return class >= items.IN && class <= items.SCRATCH }
+pub fn isGiven(class: usize) -> bool { return class == items.IN || class == items.SPENT || class == items.INOUT }
+pub fn isResult(class: usize) -> bool { return class == items.OUT || class == items.INOUT || class == items.FLAG }
+
+// How a value of a type lies in a register.
+pub const Shape = struct {
+    // Whether it does at all.
+    fits: bool
+    vector: bool
+    bits: usize
+    signed: bool
+    readOnly: bool
+}
+
+fn shape(is_vector: bool, bits: usize, signed: bool, read_only: bool) -> Shape {
+    return Shape.{ .fits = bits == 8 || bits == 16 || bits == 32 || bits == 64, .vector = is_vector, .bits = bits, .signed = signed, .readOnly = read_only }
+}
+
+// (spec, Operands, Types: an integer or an enum of 8 to 64 bits, a bool, a
+// pointer, a many-pointer, an optional of either, a function; an f32 or
+// an f64.) A result (`result`) is no enum, no bool and no function.
+pub fn shapeOf(types: *types_store.Store, type_id: usize, result: bool) -> Shape {
+    const none = Shape.{ .fits = false, .vector = false, .bits = 0, .signed = false, .readOnly = false }
+    if type_id == 0 || type_id == NONE { return none }
+    const value = types_store.Store.get(types, type_id)
+    if value.*.flags & (types_store.FLAG_SHARED_PLACE | types_store.FLAG_OWNED) != 0 { return none }
+    if value.*.copyability != types_store.Copyability.copyable { return none }
+    if value.*.kind == types_store.Kind.integer { return shape(false, value.*.bits, value.*.flags & types_store.FLAG_SIGNED != 0, false) }
+    if value.*.kind == types_store.Kind.float { return if value.*.bits == 32 || value.*.bits == 64 { shape(true, value.*.bits, false, false) } else { none } }
+    if value.*.kind == types_store.Kind.pointer || value.*.kind == types_store.Kind.many_pointer { return shape(false, 64, false, value.*.flags & (types_store.FLAG_CONSTANT | types_store.FLAG_IMMUTABLE) != 0) }
+    if value.*.kind == types_store.Kind.optional && value.*.lhs != 0 {
+        const child = types_store.Store.get(types, value.*.lhs)
+        if child.*.kind == types_store.Kind.pointer || child.*.kind == types_store.Kind.many_pointer { return shapeOf(types, value.*.lhs, result) }
+        return none
+    }
+    if result { return none }
+    if value.*.kind == types_store.Kind.bool_type { return shape(false, 8, false, false) }
+    if value.*.kind == types_store.Kind.function { return shape(false, 64, false, false) }
+    if value.*.kind == types_store.Kind.enum_type && value.*.backing != types_store.NONE && value.*.backing != 0 { return shapeOf(types, value.*.backing, false) }
+    return none
+}
+
+// ---- The texts ----
+
+// A text: where its literal stands, and its bytes.
+pub const Text = struct {
+    module: usize
+    // The byte after the opening quote, and how many there are before the
+    // closing one.
+    start: usize
+    length: usize
+    bytes: [*]const u8
+    byteCount: usize
+    // Two for each escape in the literal, in their order: the byte of the
+    // text it begins with and where in the literal it stands; the byte
+    // after it and where that stands. Between escapes the two advance
+    // together.
+    marks: [*]usize
+    markCount: usize
+}
+
+pub fn decode(allocator: Allocator, module: usize, source: [*]const u8, token_start: usize, token_length: usize) -> Text {
+    const length = if token_length >= 2 { token_length - 2 } else { 0 }
+    var bytes = array_list.ArrayList.init(allocator, length + 1)
+    var raw: [*]const u8 = undefined
+    unsafe { raw = @ptrFromInt([*]const u8, @intFromPtr(source) + token_start + 1) }
+    var escapes: usize = 0
+    for byte in raw[0..length] {
+        if byte == 92 { escapes += 1 }
+    }
+    const marks: [*]usize = unsafe { @ptrCast([*]usize, allocator.alloc((escapes * 4 + 1) * @sizeOf(usize), 8).?) }
+    var count: usize = 0
+    var at: usize = 0
+    while at < length {
+        const escape = raw[at] == 92
+        if escape {
+            marks[count * 2] = bytes.length
+            marks[count * 2 + 1] = at
+            count += 1
+        }
+        const unit = lir.literalUnit(raw, length, at)
+        if unit.1 { bytes = lir.appendUtf8(bytes, unit.0) } else { bytes = array_list.ArrayList.append(bytes, @intCast(u8, unit.0)) }
+        at = unit.2
+        if escape {
+            marks[count * 2] = bytes.length
+            marks[count * 2 + 1] = at
+            count += 1
+        }
+    }
+    return Text.{ .module = module, .start = token_start + 1, .length = length, .bytes = bytes.items, .byteCount = bytes.length, .marks = marks, .markCount = count }
+}
+
+// Where in the source the byte `wanted` of a text stands (a byte an
+// escape makes stands where the escape begins).
+pub fn sourceByte(text: *const Text, wanted: usize) -> usize {
+    // The last mark that is not behind it.
+    var low: usize = 0
+    var high = text.*.markCount
+    while low < high {
+        const middle = (low + high) / 2
+        if text.*.marks[middle * 2] <= wanted { low = middle + 1 } else { high = middle }
+    }
+    var at = wanted
+    if low != 0 {
+        at = text.*.marks[low * 2 - 1]
+        // (Of an even number of marks the last is the end of an escape.)
+        if low & 1 == 0 { at += wanted - text.*.marks[low * 2 - 2] }
+    }
+    return text.*.start + (if at < text.*.length { at } else { text.*.length })
+}
+
+// ---- Messages ----
+
+// The places errors were said at, so that another copy of the @asm says
+// none of them again: (module, byte, code) of each.
+var said: vector.Vector = undefined
+var said_ready: bool = false
+
+const Said = struct {
+    module: usize
+    start: usize
+    code: usize
+}
+
+const LIMIT: usize = 8
+
+// What is being said of one @asm.
+pub const Report = struct {
+    allocator: Allocator
+    types: *types_store.Store
+    symbols: *symbols_store.Store
+    // The @asm's module.
+    module: usize
+    source: []const u8
+    path: []const u8
+    // How many errors it has (those said for another copy too).
+    count: usize
+}
+
+pub const Message = struct {
+    bytes: [512]u8
+    length: usize
+}
+
+pub fn put(message: *Message, text: []const u8) -> void {
+    for byte in text {
+        if message.*.length < 512 {
+            message.*.bytes[message.*.length] = byte
+            message.*.length += 1
+        }
+    }
+}
+
+fn putNumber(message: *Message, value: usize) -> void {
+    var digits: [24]u8 = undefined
+    var length: usize = 0
+    unsafe { length = fmt.unsignedDecimal(value, @ptrCast([*]u8, &digits), 24) }
+    put(message, digits[0..length])
+}
+
+pub fn putType(message: *Message, report: *Report, type_id: usize) -> void {
+    unsafe { type_names.write(report.*.types, report.*.symbols, type_id, @ptrCast([*]u8, &message.*.bytes), &message.*.length, 400) }
+}
+
+pub fn words(report: *Report, start: usize, length: usize) -> []const u8 {
+    if start + length > report.*.source.length { return "" }
+    return report.*.source[start..start + length]
+}
+
+fn nameOf(report: *Report, operand: *const Operand) -> []const u8 { return words(report, operand.*.nameStart, operand.*.nameLength) }
+
+// Says an error at bytes `start` to `start + length` of a module's source
+// (`path`), and its help line, unless it was said there before or the
+// @asm has eight. True when it was said now.
+pub fn sayIn(report: *Report, module: usize, source: []const u8, path: []const u8, code: diagnostic.Code, start: usize, length: usize, text: []const u8, help: []const u8) -> bool {
+    report.*.count += 1
+    if report.*.count > LIMIT { return false }
+    if !said_ready {
+        said_ready = true
+        vector.Vector.initAt(&said, report.*.allocator, @sizeOf(Said), @alignOf(Said), 16)
+    }
+    const number = @intCast(usize, @intFromEnum(code))
+    var index: usize = 0
+    while index < said.length {
+        var entry: Said = undefined
+        unsafe { entry = @ptrCast(*Said, vector.Vector.at(said, index)).* }
+        if entry.module == module && entry.start == start && entry.code == number { return false }
+        index += 1
+    }
+    var made = Said.{ .module = module, .start = start, .code = number }
+    unsafe { const added = vector.Vector.appendAt(&said, @ptrCast([*]const u8, &made)) }
+    const rendered = diagnostic.render(diagnostic.create(code, diagnostic.Phase.lowering, diagnostic.Severity.failure, 0, start, start + length, text), path, source)
+    if help.length > 0 { const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, start, start + length, help), path, source) }
+    return true
+}
+
+pub fn say(report: *Report, code: diagnostic.Code, start: usize, length: usize, text: []const u8, help: []const u8) -> void {
+    const now = sayIn(report, report.*.module, report.*.source, report.*.path, code, start, length, text, help)
+}
+
+fn sayMessage(report: *Report, start: usize, length: usize, message: *Message, help: []const u8) -> void {
+    say(report, diagnostic.Code.invalid_assembly_operand, start, length, message.*.bytes[0..message.*.length], help)
+}
+
+// `{word}` and `{word}{after}`: a quoted word of the source and what the
+// message says of it.
+pub fn sayWord(report: *Report, start: usize, length: usize, before: []const u8, after: []const u8, help: []const u8) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, before)
+    put(&message, "`")
+    put(&message, words(report, start, length))
+    put(&message, "`")
+    put(&message, after)
+    sayMessage(report, start, length, &message, help)
+}
+
+pub fn sayType(report: *Report, start: usize, length: usize, before: []const u8, type_id: usize, after: []const u8, help: []const u8) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, before)
+    putType(&message, report, type_id)
+    put(&message, after)
+    sayMessage(report, start, length, &message, help)
+}
+
+// ---- The places ----
+
+// Reads the operand's place: `reg`, `vec` or a register's 64-bit name.
+pub fn readPlace(report: *Report, operand: *Operand) -> void {
+    const word = words(report, operand.*.placeStart, operand.*.placeLength)
+    if same(word, "reg") { return }
+    if same(word, "vec") {
+        operand.*.vector = true
+        return
+    }
+    const register = @intCast(usize, assembler.registerNamed(word))
+    if register == NO_REGISTER {
+        sayWord(report, operand.*.placeStart, operand.*.placeLength, "", " is no place", "write `reg`, `vec` or a register's 64-bit name (`rax`, `r8`, `xmm0`)")
+        return
+    }
+    if register == @intCast(usize, assembler.RSP) || register == @intCast(usize, assembler.RBP) {
+        sayWord(report, operand.*.placeStart, operand.*.placeLength, "", " holds the function's frame: it is no place", "")
+        return
+    }
+    if register == @intCast(usize, assembler.R14) || register == @intCast(usize, assembler.R15) {
+        var help = Message.{ .bytes = undefined, .length = 0 }
+        put(&help, "`clobber(")
+        put(&help, word)
+        put(&help, ")` lets the text use it")
+        sayWord(report, operand.*.placeStart, operand.*.placeLength, "", " holds the thread's value arena: it is no place", help.bytes[0..help.length])
+        return
+    }
+    operand.*.register = register
+    operand.*.vector = register >= @intCast(usize, assembler.VECTORS)
+}
+
+pub fn same(left: []const u8, right: []const u8) -> bool {
+    if left.length != right.length { return false }
+    var index: usize = 0
+    while index < left.length {
+        if left[index] != right[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// Whether a value of `value` goes where the operand's place says; an error
+// at `start` otherwise.
+pub fn fitsPlace(report: *Report, operand: *const Operand, value: Shape, type_id: usize, start: usize, length: usize) -> bool {
+    if value.vector == operand.*.vector { return true }
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "a ")
+    putType(&message, report, type_id)
+    put(&message, if value.vector { " goes into `vec`, not into `" } else { " goes into `reg`, not into `" })
+    put(&message, words(report, operand.*.placeStart, operand.*.placeLength))
+    put(&message, "`")
+    sayMessage(report, start, length, &message, "")
+    return false
+}
+
+// Whether the text of a value is one number: digits, letters (0x1F), _
+// and a point.
+fn oneNumber(text: []const u8) -> bool {
+    for byte in text {
+        if !((byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95 || byte == 46) { return false }
+    }
+    return true
+}
+
+// A type that goes into no register, at the value.
+pub fn sayNoRegister(report: *Report, type_id: usize, start: usize, length: usize) -> void {
+    const value = types_store.Store.get(report.*.types, type_id)
+    if value.*.kind == types_store.Kind.slice {
+        say(report, diagnostic.Code.invalid_assembly_operand, start, length, "a slice does not go into a register", "give its pointer and its length")
+        return
+    }
+    if value.*.kind == types_store.Kind.comptime_int_type || value.*.kind == types_store.Kind.comptime_float_type {
+        var help = Message.{ .bytes = undefined, .length = 0 }
+        const number = words(report, start, length)
+        const literal = oneNumber(number)
+        put(&help, if value.*.kind != types_store.Kind.comptime_int_type { "`@floatCast(f64, " } else { if literal && number.length > 9 { "`@intCast(u64, " } else { "`@intCast(u32, " } })
+        put(&help, if literal { number } else { "..." })
+        put(&help, ")` has a width")
+        say(report, diagnostic.Code.invalid_assembly_operand, start, length, "a number without a type does not say its width", help.bytes[0..help.length])
+        return
+    }
+    sayType(report, start, length, "a ", type_id, " does not go into a register", "give its address")
+}
+
+// An `inout` whose value and result differ in width.
+pub fn sayWidths(report: *Report, operand: *const Operand) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "`")
+    put(&message, nameOf(report, operand))
+    put(&message, "` is given ")
+    putNumber(&message, operand.*.given.bits)
+    put(&message, " bits and gives ")
+    putNumber(&message, operand.*.result.bits)
+    sayMessage(report, operand.*.nameStart, operand.*.nameLength, &message, "")
+}
+
+pub fn sayCount(report: *Report, start: usize, length: usize, type_id: usize, count: usize) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "one output is wanted for a ")
+    putType(&message, report, type_id)
+    put(&message, ", ")
+    putNumber(&message, count)
+    put(&message, " are there")
+    sayMessage(report, start, length, &message, "for several write a struct with a field for each")
+}
+
+pub fn sayNoField(report: *Report, operand: *const Operand, type_id: usize) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "output `")
+    put(&message, nameOf(report, operand))
+    put(&message, "` is no field of ")
+    putType(&message, report, type_id)
+    sayMessage(report, operand.*.nameStart, operand.*.nameLength, &message, "")
+}
+
+pub fn sayNoOutput(report: *Report, start: usize, length: usize, field: []const u8, type_id: usize) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "field `")
+    put(&message, field)
+    put(&message, "` of ")
+    putType(&message, report, type_id)
+    put(&message, " has no output")
+    sayMessage(report, start, length, &message, "")
+}
+
+pub fn sayUnwanted(report: *Report, operand: *const Operand, type_id: usize) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "`")
+    put(&message, nameOf(report, operand))
+    put(&message, "` is an output, and the type is `")
+    putType(&message, report, type_id)
+    put(&message, "`")
+    sayMessage(report, operand.*.nameStart, operand.*.nameLength, &message, "")
+}
+
+pub fn saySymbol(report: *Report, start: usize, length: usize, what: []const u8, help: []const u8) -> void {
+    var message = Message.{ .bytes = undefined, .length = 0 }
+    put(&message, "`symbol` does not take `")
+    put(&message, words(report, start, length))
+    put(&message, "`: it is ")
+    put(&message, what)
+    sayMessage(report, start, length, &message, help)
+}
+
+// The registers of all operands: those the source names, held against each
+// other and against `clobbers` (bits, `named` those written one by one,
+// where `vec` and `sysv` leave an operand's register out), then `reg` and
+// `vec` in the order they are written. The set of all of them.
+pub fn placeAll(report: *Report, operands: [*]Operand, count: usize, clobbers: usize, named: usize) -> usize {
+    var taken: usize = 0
+    var index: usize = 0
+    while index < count {
+        const operand = &operands[index]
+        if hasRegister(operand.*.class) && operand.*.register != NO_REGISTER {
+            const bit = registers.bitOf(operand.*.register)
+            if taken & bit != 0 {
+                var other: usize = 0
+                while operands[other].register != operand.*.register || !hasRegister(operands[other].class) { other += 1 }
+                var message = Message.{ .bytes = undefined, .length = 0 }
+                put(&message, "`")
+                put(&message, registers.nameOf(operand.*.register))
+                put(&message, "` is the place of `")
+                put(&message, nameOf(report, &operands[other]))
+                put(&message, "` and of `")
+                put(&message, nameOf(report, operand))
+                put(&message, "`")
+                sayMessage(report, operand.*.placeStart, operand.*.placeLength, &message, "")
+            } else if named & bit != 0 {
+                var message = Message.{ .bytes = undefined, .length = 0 }
+                put(&message, "`")
+                put(&message, registers.nameOf(operand.*.register))
+                put(&message, "` is the place of `")
+                put(&message, nameOf(report, operand))
+                put(&message, "` and in `clobber`")
+                sayMessage(report, operand.*.placeStart, operand.*.placeLength, &message, "`spent` is an operand the text may change")
+            }
+            taken = taken | bit
+        }
+        index += 1
+    }
+    index = 0
+    while index < count {
+        const operand = &operands[index]
+        if hasRegister(operand.*.class) && operand.*.register == NO_REGISTER {
+            const register = registers.choose(operand.*.vector, taken | clobbers)
+            if register == NO_REGISTER {
+                sayWord(report, operand.*.nameStart, operand.*.nameLength, "no register is left for ", "", "")
+            } else {
+                operand.*.register = register
+                taken = taken | registers.bitOf(register)
+            }
+        }
+        index += 1
+    }
+    return taken
+}
+
+// ---- The assembler ----
+
+fn flagsOf(report: *Report, operand: *const Operand) -> u8 {
+    var flags: u8 = 0
+    if isGiven(operand.*.class) { flags = flags | assembler.GIVEN }
+    if operand.*.class == items.OUT || operand.*.class == items.INOUT { flags = flags | assembler.RESULT }
+    if operand.*.class == items.SPENT || operand.*.class == items.SCRATCH { flags = flags | assembler.LOST }
+    if operand.*.class == items.SYMBOL {
+        if operand.*.constantMemory { flags = flags | assembler.READ_ONLY }
+        if operand.*.function != NONE { flags = flags | assembler.FUNCTION }
+    } else {
+        if isGiven(operand.*.class) && operand.*.given.readOnly { flags = flags | assembler.READ_ONLY }
+        if hasRegister(operand.*.class) && !isWord(report, operand) { flags = flags | assembler.FIXED }
+    }
+    return flags
+}
+
+fn isWord(report: *Report, operand: *const Operand) -> bool {
+    const word = words(report, operand.*.placeStart, operand.*.placeLength)
+    return same(word, "reg") || same(word, "vec")
+}
+
+// The texts assembled with the operands in their registers: the block the
+// back end emits, or NONE when there were errors (said). `sourceAt` maps a
+// text to its module.
+pub fn assemble(report: *Report, ir: *lir.Lir, sources: [*]const Source, texts: [*]const Text, text_count: usize, operands: [*]const Operand, count: usize, clobbers: usize, calls_out: bool, features: u64, returns: bool) -> usize {
+    const allocator = report.*.allocator
+    var parts: [*]assembler.Part = undefined
+    var given: [*]assembler.Operand = undefined
+    unsafe {
+        parts = @ptrCast([*]assembler.Part, allocator.alloc((text_count + 1) * @sizeOf(assembler.Part), 8).?)
+        given = @ptrCast([*]assembler.Operand, allocator.alloc((count + 1) * @sizeOf(assembler.Operand), 8).?)
+    }
+    var index: usize = 0
+    while index < text_count {
+        parts[index].bytes = texts[index].bytes[0..texts[index].byteCount]
+        index += 1
+    }
+    index = 0
+    while index < count {
+        const operand = &operands[index]
+        var kind = assembler.VALUE
+        if operand.*.class == items.CONST { kind = assembler.CONSTANT }
+        if operand.*.class == items.SYMBOL { kind = assembler.SYMBOL }
+        if operand.*.class == items.FLAG { kind = assembler.FLAG }
+        given[index].name = nameOf(report, operand)
+        given[index].kind = kind
+        given[index].flags = flagsOf(report, operand)
+        given[index].register = if operand.*.class == items.FLAG { @intCast(u8, operand.*.condition) } else { @intCast(u8, operand.*.register & 255) }
+        given[index].bits = @intCast(u8, if isGiven(operand.*.class) { operand.*.given.bits } else { if operand.*.class == items.OUT { operand.*.result.bits } else { 64 } })
+        given[index].value = operand.*.number
+        index += 1
+    }
+    var block = assembler.Block.{
+        .parts = parts,
+        .partCount = text_count,
+        .operands = given,
+        .operandCount = count,
+        .clobbers = @intCast(u32, clobbers),
+        .callsOut = calls_out,
+        .features = features,
+        .returns = returns,
+    }
+    var result: assembler.Result = undefined
+    if !assembler.assemble(allocator, &block, &result) {
+        index = 0
+        while index < result.problemCount {
+            const problem = result.problems[index]
+            if problem.place != assembler.NONE {
+                sayProblem(report, sources, texts, text_count, problem)
+            } else {
+                // (Of an operand, not of the text: `length` is its number.)
+                const operand = &operands[if problem.length < count { problem.length } else { 0 }]
+                say(report, codeOf(problem.code), operand.*.nameStart, operand.*.nameLength, problem.message, problem.help)
+            }
+            index += 1
+        }
+        return NONE
+    }
+    return keep(report, ir, sources, texts, operands, count, clobbers, returns, &result)
+}
+
+// The module a text's literal stands in.
+pub const Source = struct {
+    pointer: [*]const u8
+    length: usize
+    path: []const u8
+}
+
+fn codeOf(number: u32) -> diagnostic.Code {
+    if number == 8003 { return diagnostic.Code.missing_cpu_feature }
+    if number == 8010 { return diagnostic.Code.invalid_assembly_text }
+    if number == 8012 { return diagnostic.Code.undeclared_assembly_effect }
+    if number == 8013 { return diagnostic.Code.invalid_assembly_flow }
+    return diagnostic.Code.invalid_assembly_operand
+}
+
+fn sayProblem(report: *Report, sources: [*]const Source, texts: [*]const Text, text_count: usize, problem: assembler.Problem) -> void {
+    const part = if problem.place >> 32 < text_count { problem.place >> 32 } else { 0 }
+    const text = &texts[part]
+    const source = sources[part]
+    const start = sourceByte(text, problem.place & 4294967295)
+    const end = sourceByte(text, (problem.place & 4294967295) + problem.length)
+    const now = sayIn(report, text.*.module, source.pointer[0..source.length], source.path, codeOf(problem.code), start, if end > start { end - start } else { 1 }, problem.message, problem.help)
+    if !now || problem.usedAt == assembler.NONE { return }
+    const used = if problem.usedAt >> 32 < text_count { problem.usedAt >> 32 } else { 0 }
+    const at = sourceByte(&texts[used], problem.usedAt & 4294967295)
+    var note = diagnostic.create(diagnostic.Code.none, diagnostic.Phase.lowering, diagnostic.Severity.note, 0, at, at + 1, "the macro is used here")
+    const noted = diagnostic.render(diagnostic.withCause(note, codeOf(problem.code)), sources[used].path, sources[used].pointer[0..sources[used].length])
+}
+
+fn keep(report: *Report, ir: *lir.Lir, sources: [*]const Source, texts: [*]const Text, operands: [*]const Operand, count: usize, clobbers: usize, returns: bool, result: *assembler.Result) -> usize {
+    const allocator = report.*.allocator
+    var given: [*]lir.AssemblyPlace = undefined
+    var results: [*]lir.AssemblyPlace = undefined
+    var fates: [*]u8 = undefined
+    var fixups: [*]lir.AssemblyFixup = undefined
+    var lines: [*]lir.ColdMark = undefined
+    unsafe {
+        given = @ptrCast([*]lir.AssemblyPlace, allocator.alloc((count + 1) * @sizeOf(lir.AssemblyPlace), 8).?)
+        results = @ptrCast([*]lir.AssemblyPlace, allocator.alloc((count + 1) * @sizeOf(lir.AssemblyPlace), 8).?)
+        fates = allocator.alloc(count + 1, 1).?
+        fixups = @ptrCast([*]lir.AssemblyFixup, allocator.alloc((result.*.fixupCount + 1) * @sizeOf(lir.AssemblyFixup), 8).?)
+        lines = @ptrCast([*]lir.ColdMark, allocator.alloc((result.*.lineCount + 1) * @sizeOf(lir.ColdMark), 8).?)
+    }
+    // (What a register held before the text it does not hold after it: the
+    // operands' registers, what it writes, and what it was allowed to.)
+    var writes = @intCast(usize, result.*.writes) | clobbers
+    var given_count: usize = 0
+    var result_count: usize = 0
+    var index: usize = 0
+    while index < count {
+        const operand = &operands[index]
+        if hasRegister(operand.*.class) { writes = writes | registers.bitOf(operand.*.register) }
+        if isGiven(operand.*.class) {
+            given[given_count] = lir.AssemblyPlace.{ .register = operand.*.register, .bits = operand.*.given.bits, .signed = operand.*.given.signed, .flag = false, .source = report.*.module << 32 | operand.*.nameStart }
+            const fate = result.*.fates[index]
+            var bits: u8 = 0
+            if fate.kept { bits = bits | lir.ASSEMBLY_KEEPS }
+            if fate.contentsKept { bits = bits | lir.ASSEMBLY_KEEPS_CONTENTS }
+            if fate.returned { bits = bits | lir.ASSEMBLY_RETURNS }
+            fates[given_count] = bits
+            given_count += 1
+        }
+        if isResult(operand.*.class) {
+            const flag = operand.*.class == items.FLAG
+            results[result_count] = lir.AssemblyPlace.{ .register = if flag { operand.*.condition } else { operand.*.register }, .bits = if flag { 8 } else { operand.*.result.bits }, .signed = !flag && operand.*.result.signed, .flag = flag, .source = report.*.module << 32 | operand.*.nameStart }
+            result_count += 1
+        }
+        index += 1
+    }
+    index = 0
+    while index < result.*.fixupCount {
+        const fixup = result.*.fixups[index]
+        const operand = &operands[fixup.operand]
+        // (The field's own four bytes lie before the end it is counted from.)
+        fixups[index] = lir.AssemblyFixup.{ .at = fixup.at, .symbol = operand.*.function, .global = operand.*.global, .addend = fixup.addend + 4, .call = fixup.call }
+        index += 1
+    }
+    index = 0
+    while index < result.*.lineCount {
+        const line = result.*.lines[index]
+        const part = line.place >> 32
+        lines[index] = lir.ColdMark.{ .offset = line.offset, .source = texts[part].module << 32 | sourceByte(&texts[part], line.place & 4294967295) }
+        index += 1
+    }
+    return lir.addAssembly(ir, lir.AssemblyBlock.{
+        .code = result.*.code,
+        .codeLength = result.*.codeLength,
+        .alignment = if result.*.alignment == 0 { 1 } else { result.*.alignment },
+        .writes = writes,
+        .upperHalves = result.*.upperHalves,
+        .returns = returns,
+        .given = given,
+        .givenCount = given_count,
+        .results = results,
+        .resultCount = result_count,
+        .fates = fates,
+        .fixups = fixups,
+        .fixupCount = result.*.fixupCount,
+        .lines = lines,
+        .lineCount = result.*.lineCount,
+    })
+}

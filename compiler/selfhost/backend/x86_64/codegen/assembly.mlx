@@ -1,0 +1,197 @@
+// The code of an @asm (spec/02-compiler/x86_64.xml, InlineAssembly): its
+// bytes are there since the lowering (lir.AssemblyBlock); what is emitted
+// here is the way in and out. In order:
+//
+//   the callee-saved registers it changes are kept in the frame (a
+//   function that keeps no local in rbx keeps its caller's there),
+//   the values go from wherever they are into their registers, extended,
+//   the text, at a multiple of its largest .balign,
+//   the flags, then the registers of the results, into slots,
+//   the kept registers come back.
+//
+// The register cache and the lazy loads of the block are in their slots by
+// then (state.settleLazy: an external writes the cache registers), and no
+// float value lives in a register across it (ir/registers.mlx). What the
+// encoder holds of rax, the flags, the copies of slots in xmm registers
+// and the last store is forgotten after the text.
+const encoder = @import("../encoder.mlx")
+const target = @import("../target.mlx")
+const lir_module = @import("../../../ir/lir.mlx")
+const state_module = @import("./state.mlx")
+const arenas = @import("./arenas.mlx")
+
+const State = state_module.State
+
+const VECTORS: usize = 16
+// rbx, r12, r13, r14, r15.
+const KEPT = [5]u8{ 3, 12, 13, 14, 15 }
+const KEPT_COUNT: usize = 5
+// The first of r14 and r15 there.
+const KEPT_ARENA: usize = 3
+
+fn registerOf(number: usize) -> target.Register { return @enumFromInt(target.Register, @intCast(u8, number)) }
+
+fn has(set: usize, register: usize) -> bool { return set >> @intCast(u6, register) & 1 != 0 }
+
+// Whether the instruction is an @asm, which is emitted.
+pub fn emit(state: *State, index: usize, instruction: lir_module.Inst) -> bool {
+    if !lir_module.isAssembly(state.*.lir, instruction) { return false }
+    const block = lir_module.assemblyAt(state.*.lir, instruction.arg0)
+    const enc = state.*.enc
+    var kept: [5]i32 = [5]i32{ 0, 0, 0, 0, 0 }
+    var keeps = false
+    var at: usize = 0
+    if block.*.returns {
+        while at < KEPT_COUNT {
+            // (Of r14 and r15 both or none: what looks one up in the
+            // frame looks up the other, codegen/arenas.mlx.)
+            if has(block.*.writes, @intCast(usize, KEPT[at])) || (at >= KEPT_ARENA && block.*.writes & arenas.ARENA_REGISTERS != 0) {
+                kept[at] = State.takeSlot(state)
+                encoder.emitMovMemReg(enc, kept[at], registerOf(@intCast(usize, KEPT[at])))
+                keeps = true
+            }
+            at += 1
+        }
+    }
+    loadValues(state, instruction, block)
+    // (Nothing of a store before the text is forwarded to after it, and
+    // the no-operations are no place a peephole reaches back over.)
+    encoder.forgetEverything(enc)
+    encoder.emitNoOperations(enc, (block.*.alignment - encoder.pos(enc) % block.*.alignment) % block.*.alignment)
+    const start = encoder.pos(enc)
+    encoder.appendBytes(enc, block.*.code, block.*.codeLength)
+    addFixups(state, block, start)
+    at = 0
+    while at < block.*.lineCount {
+        lir_module.addColdMark(state.*.lir, start + block.*.lines[at].offset, block.*.lines[at].source)
+        at += 1
+    }
+    if block.*.lineCount > 0 { lir_module.addColdMark(state.*.lir, encoder.pos(enc), lir_module.sourceOf(state.*.lir, index)) }
+    if block.*.upperHalves && block.*.returns { encoder.emit3(enc, 0xC5, 0xF8, 0x77) }
+    encoder.forgetEverything(enc)
+    if !block.*.returns { return true }
+    storeResults(state, index, block, keeps)
+    at = 0
+    while at < KEPT_COUNT {
+        if kept[at] != 0 { encoder.emitMovRegMem(enc, registerOf(@intCast(usize, KEPT[at])), kept[at]) }
+        at += 1
+    }
+    if kept[KEPT_ARENA] != 0 { arenas.note(state, start, encoder.pos(enc), kept[KEPT_ARENA], kept[KEPT_ARENA + 1]) }
+    return true
+}
+
+// The values given, a parallel move: one that is in a register another one
+// goes to is read from its slot; the slots are written before the first
+// register is loaded.
+fn loadValues(state: *State, instruction: lir_module.Inst, block: *lir_module.AssemblyBlock) -> void {
+    const enc = state.*.enc
+    var into: usize = 0
+    var at: usize = 0
+    while at < block.*.givenCount {
+        into = into | @intCast(usize, 1) << @intCast(u6, block.*.given[at].register)
+        at += 1
+    }
+    var from_slot: [32]i32 = undefined
+    at = 0
+    while at < block.*.givenCount {
+        const value = lir_module.getExtra(state.*.lir, instruction.arg1 + at)
+        const place = block.*.given[at]
+        from_slot[at] = 0
+        if place.register >= VECTORS {
+            from_slot[at] = State.allocateOp(state, value)
+        } else {
+            const held = State.lazyRegister(state, value)
+            const number = @intCast(usize, @intFromEnum(held.1))
+            if held.0 && number != place.register && has(into, number) { from_slot[at] = State.allocateOp(state, value) }
+        }
+        at += 1
+    }
+    at = 0
+    while at < block.*.givenCount {
+        const value = lir_module.getExtra(state.*.lir, instruction.arg1 + at)
+        const place = block.*.given[at]
+        if place.register >= VECTORS {
+            encoder.emitMovXmmMemUncached(enc, place.register - VECTORS, from_slot[at], place.bits)
+        } else {
+            const register = registerOf(place.register)
+            if from_slot[at] != 0 { encoder.emitMovRegMem(enc, register, from_slot[at]) } else { State.loadOp(state, register, value) }
+            if place.bits < 64 { encoder.emitExtend(enc, register, place.bits, place.signed) }
+        }
+        at += 1
+    }
+}
+
+fn addFixups(state: *State, block: *lir_module.AssemblyBlock, start: usize) -> void {
+    var at: usize = 0
+    while at < block.*.fixupCount {
+        const fixup = block.*.fixups[at]
+        if fixup.symbol != lir_module.NONE {
+            const symbol = lir_module.getSymbol(state.*.lir, fixup.symbol)
+            encoder.addAssemblyFixup(state.*.enc, if fixup.call { encoder.FixupKind.call_rel32 } else { encoder.FixupKind.lea_rip_rel32 }, start + fixup.at, symbol.pointer, symbol.length, fixup.addend)
+        } else {
+            const global = lir_module.getGlobal(state.*.lir, fixup.global)
+            if global.readOnly {
+                encoder.addAssemblyFixup(state.*.enc, encoder.FixupKind.lea_rip_rel32, start + fixup.at, global.pointer, global.length, fixup.addend)
+            } else {
+                encoder.addAssemblyDataFixup(state.*.enc, start + fixup.at, encoder.dataEntryAt(state.*.enc, fixup.global).offset, fixup.addend)
+            }
+        }
+        at += 1
+    }
+}
+
+// The results into the value's slots, a word each in their order, the
+// flags first: neither a mov nor a setcc changes them.
+fn storeResults(state: *State, index: usize, block: *lir_module.AssemblyBlock, keeps: bool) -> void {
+    const enc = state.*.enc
+    if block.*.resultCount == 0 { return }
+    if state.*.lastUse[index] == lir_module.NONE && State.valueHome(state, index) == 0 && State.floatHome(state, index) == 0 { return }
+    const only = block.*.results[0]
+    // (One in a general register goes where any result left in rax goes:
+    // its own register, the cache, the next instruction's operand. Not
+    // before a register comes back that may be its own.)
+    if block.*.resultCount == 1 && !keeps && (only.flag || only.register < VECTORS) {
+        if only.flag {
+            encoder.emit3(enc, 0x0F, @intCast(u8, 0x90 + only.register), 0xC0)
+            encoder.emitExtend(enc, target.Register.rax, 8, false)
+        } else {
+            encoder.emitMovRegReg(enc, target.Register.rax, registerOf(only.register))
+            if only.bits < 64 { encoder.emitExtend(enc, target.Register.rax, only.bits, only.signed) }
+        }
+        State.storeRaxResult(state, index)
+        return
+    }
+    // (The slots in their order: a component's says that those before it
+    // have one, State.getComponent.)
+    var at: usize = 0
+    while at < block.*.resultCount {
+        const taken = State.allocateComponentOp(state, index, at)
+        at += 1
+    }
+    at = 0
+    while at < block.*.resultCount {
+        const place = block.*.results[at]
+        if place.flag {
+            const slot = State.allocateComponentOp(state, index, at)
+            encoder.emitMovMemImm32(enc, slot, 0)
+            encoder.emitSetccMem(enc, place.register, slot)
+        }
+        at += 1
+    }
+    at = 0
+    while at < block.*.resultCount {
+        const place = block.*.results[at]
+        if !place.flag {
+            const slot = State.allocateComponentOp(state, index, at)
+            if place.register >= VECTORS {
+                if place.bits < 64 { encoder.emitMovMemImm32(enc, slot, 0) }
+                encoder.emitMovMemXmm(enc, slot, place.register - VECTORS, place.bits)
+            } else {
+                const register = registerOf(place.register)
+                if place.bits < 64 { encoder.emitExtend(enc, register, place.bits, place.signed) }
+                encoder.emitMovMemReg(enc, slot, register)
+            }
+        }
+        at += 1
+    }
+}

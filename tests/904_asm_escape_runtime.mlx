@@ -1,0 +1,201 @@
+// What becomes of an address an @asm is given (spec/00-language/asm.xml,
+// Escape), read from its text: a local whose address the text keeps, itself
+// or a value made from it, outlives its function; one that is only read,
+// written or compared through stays in the function's frame, which the
+// texts see by their own rsp.
+//
+// Exits 13 when all hold, else the number of the check that failed.
+const linux = @import("std").linux
+
+const Point = struct { x: u64, y: u64 }
+const Box = struct { inner: *Point, tag: u64 }
+
+var kept: ?*Point = null
+var keptWord: ?*u64 = null
+var keptBox: ?*Point = null
+
+export fn mlxAsmKeep(point: *Point) -> void { kept = point }
+
+// Writes over what a returned function's frame was.
+noinline fn overwrite(depth: u64) -> u64 {
+    var bytes: [96]u64 = undefined
+    var index: usize = 0
+    while index < 96 {
+        @atomicStore(u64, &bytes[index], 0x5555555555555555 + depth, monotonic)
+        index += 1
+    }
+    return if depth == 0 { bytes[7] } else { overwrite(depth - 1) ^ bytes[9] }
+}
+
+fn holds(point: ?*Point, seed: u64) -> bool {
+    if overwrite(6) == 1 { return false }
+    if point == null { return false }
+    return point.?.*.x == seed && point.?.*.y == seed + 1
+}
+
+// ---------------------------------------------------------------- kept
+
+noinline fn keepStored(seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "mov [{k}], {p}", .p = in(reg, &local), .k = symbol(kept)) }
+}
+// A value made from it: past its first field.
+noinline fn keepInside(seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "add {p}, 4\nlea {t}, [{p}*2]\nshr {t}, 1\nadd {t}, 4\nmov [{k}], {t}", .p = spent(reg, &local), .t = scratch(reg), .k = symbol(keptWord)) }
+}
+// Over the text's own stack, and through a vector register.
+noinline fn keepPushed(seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "push {p}\nmov rax, 0\npop rax\nmovq xmm3, rax\nmovdqa xmm5, xmm3\nmovq [{k}], xmm5", .p = in(reg, &local), .k = symbol(kept), clobber(rax, xmm3, xmm5)) }
+}
+// On one way only.
+noinline fn keepSometimes(seed: u64, wanted: bool) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "test {w}, {w}\njz over\nmov [{k}], {p}\nover:", .p = in(reg, &local), .w = in(reg, wanted), .k = symbol(kept)) }
+}
+// By a function the text calls.
+noinline fn keepCalled(seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "call {f}", .p = spent(rdi, &local), .f = symbol(mlxAsmKeep), clobber(sysv)) }
+}
+// Of the memory behind an operand: what `box` holds is kept, not `box`.
+noinline fn keepContents(seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    var box = Box.{ .inner = &local, .tag = 7 }
+    unsafe { @asm(void, "mov {t}, [{b}]\nmov [{k}], {t}", .b = in(reg, &box), .t = scratch(reg), .k = symbol(keptBox)) }
+}
+// Copied out of an array of pointers as bytes.
+noinline fn keepCopied(seed: u64) -> void {
+    var one = Point.{ .x = seed, .y = seed + 1 }
+    var two = Point.{ .x = seed + 5, .y = seed + 6 }
+    var row = [2]*Point{ &one, &two }
+    unsafe { @asm(void, "lea rdi, [{k}]\nadd rsi, 8\nmov ecx, 8\nrep movsb", .from = spent(rsi, &row[0]), .k = symbol(kept), clobber(rdi, rcx)) }
+}
+// A result that is one, handed on as a number and as an address.
+noinline fn returned(seed: u64) -> *u64 {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    return unsafe { @asm(*u64, "lea {r}, [{p} + 8]", .p = in(reg, &local), .r = out(reg)) }
+}
+noinline fn returnedInside(seed: u64) -> *Point {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    var box = Box.{ .inner = &local, .tag = 7 }
+    return unsafe { @asm(*Point, "mov {r}, [{b}]", .b = in(reg, &box), .r = out(reg)) }
+}
+noinline fn returnedInPlace(seed: u64) -> [*]u8 {
+    var bytes: [32]u8 = undefined
+    var index: usize = 0
+    while index < 32 { bytes[index] = @intCast(u8, seed + index) index += 1 }
+    return unsafe { @asm([*]u8, "add {p}, 16", .p = inout(reg, &bytes[0])) }
+}
+// Written through another operand: into an object that outlives this one.
+noinline fn keepThrough(slot: *?*Point, seed: u64) -> void {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    unsafe { @asm(void, "mov [{s}], {p}", .p = in(reg, &local), .s = in(reg, slot)) }
+}
+
+// ------------------------------------------------------------ not kept
+
+// Whether `p` is in this thread's stack, not far above the text's rsp.
+const NEAR = "
+        cmp {p}, rsp
+        setae {above}
+        lea {t}, [rsp + 0x8000]
+        cmp {p}, {t}
+        setb {below:8}
+        and {above}, {below:8}
+    "
+
+noinline fn lent(seed: u64) -> bool {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    const near = unsafe {
+        @asm(u8, "inc qword [{p}]\nmov {t}, [{p} + 8]\nadd [{p}], {t}", NEAR, .p = in(reg, &local), .t = scratch(reg), .below = scratch(reg), .above = out(reg))
+    }
+    return near == 1 && local.x == seed + 1 + seed + 1
+}
+noinline fn lentLarge(seed: u64) -> bool {
+    var bytes: [1024]u8 = undefined
+    const near = unsafe {
+        @asm(u8, NEAR, "
+                mov rdi, {p}
+                mov eax, 0x41
+                mov ecx, 1024
+                rep stosb
+            ", .p = in(reg, &bytes[0]), .t = scratch(reg), .below = scratch(reg), .above = out(rbx), clobber(rax, rcx, rdi))
+    }
+    var sum: u64 = seed
+    var index: usize = 0
+    while index < 1024 { sum += @intCast(u64, bytes[index]) index += 1 }
+    return near == 1 && sum == seed + 1024 * 0x41
+}
+// Given to a system call, which keeps nothing.
+noinline fn lentToSystem() -> bool {
+    var time: [2]i64 = [2]i64{ -1, -1 }
+    const Answer = struct { answer: i64, above: u8 }
+    const got = unsafe {
+        @asm(Answer, NEAR, "syscall", .answer = inout(rax, @intCast(i64, 228)), .clock = in(rdi, @intCast(u64, 1)), .p = in(rsi, &time[0]),
+            .t = scratch(rdx), .below = scratch(rbx), .above = out(r12), clobber(rcx, r11))
+    }
+    return got.answer == 0 && got.above == 1 && time[0] >= 0 && time[1] >= 0
+}
+// Pushed and popped and lost again: the text's own stack keeps nothing.
+noinline fn lentPushed(seed: u64) -> bool {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    const near = unsafe {
+        @asm(u8, NEAR, "push {p}\nadd qword [{p}], 1\npop {t}\nadd qword [{t}], 1", .p = in(reg, &local), .t = scratch(reg), .below = scratch(reg), .above = out(reg))
+    }
+    return near == 1 && local.x == seed + 2
+}
+// What is read through an address and given back is no address of the local.
+noinline fn lentRead(seed: u64) -> bool {
+    var local = Point.{ .x = seed, .y = seed + 1 }
+    const Both = struct { value: u64, above: u8 }
+    const got = unsafe {
+        @asm(Both, NEAR, "mov {value}, [{p} + 8]", .p = in(reg, &local), .t = scratch(reg), .below = scratch(reg), .above = out(reg), .value = out(reg))
+    }
+    return got.above == 1 && got.value == seed + 1
+}
+// Two locals, of which the text keeps one.
+noinline fn lentBeside(seed: u64) -> bool {
+    var mine = Point.{ .x = seed, .y = seed + 1 }
+    var other = Point.{ .x = seed + 2, .y = seed + 3 }
+    const near = unsafe {
+        @asm(u8, NEAR, "mov [{k}], {o}\nadd qword [{p}], 10", .p = in(reg, &mine), .o = in(reg, &other), .k = symbol(kept), .t = scratch(reg), .below = scratch(reg), .above = out(reg))
+    }
+    return near == 1 && mine.x == seed + 10
+}
+
+fn main() -> u8 {
+    keepStored(100)
+    if !holds(kept, 100) { return 1 }
+    keepInside(200)
+    if overwrite(6) == 1 || keptWord.?.* != 201 { return 2 }
+    keepPushed(300)
+    if !holds(kept, 300) { return 3 }
+    keepSometimes(400, true)
+    keepSometimes(500, false)
+    if !holds(kept, 400) { return 4 }
+    keepCalled(600)
+    if !holds(kept, 600) { return 5 }
+    keepContents(700)
+    if !holds(keptBox, 700) { return 6 }
+    keepCopied(800)
+    if !holds(kept, 805) { return 7 }
+    const second = returned(900)
+    if overwrite(6) == 1 || second.* != 901 { return 8 }
+    const inside = returnedInside(1000)
+    if !holds(inside, 1000) { return 9 }
+    const bytes = returnedInPlace(20)
+    if overwrite(6) == 1 || bytes[0] != 36 || bytes[15] != 51 { return 10 }
+    var slot: ?*Point = null
+    keepThrough(&slot, 1100)
+    if !holds(slot, 1100) { return 11 }
+
+    if !lent(5) { return 20 }
+    if !lentLarge(6) { return 21 }
+    if !lentToSystem() { return 22 }
+    if !lentPushed(7) { return 23 }
+    if !lentRead(8) { return 24 }
+    if !lentBeside(9) || !holds(kept, 11) { return 25 }
+    return 13
+}
