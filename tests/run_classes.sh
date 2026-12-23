@@ -198,6 +198,15 @@ for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member
     e4001_bitcast_size; do
     refused "$name"
 done
+# (An `@alignCast` from or to a class is refused in a tree counted with
+# --raw-boundary=count too, and there with the class's words.)
+said=$("$compiler" --quiet --raw-boundary=count "$t/e7004_class_cast.mlx" -o "$work/refused" 2>&1) && fail "e7004_class_cast compiled with --raw-boundary=count"
+if grep -qF ': error: MLX-E7004: `@alignCast` from `@immutable(*const u64)`, a class-qualified type, requires unsafe' <<< "$said" \
+    && grep -qF ': error: MLX-E7004: `@alignCast` to `@shared(*u64)`, a class-qualified type, requires unsafe' <<< "$said"; then
+    pass "e7004_class_cast with --raw-boundary=count: \`@alignCast\` from and to a class is refused with the class's words"
+else
+    fail "e7004_class_cast with --raw-boundary=count: the class's words of the two \`@alignCast\` are not said"
+fi
 warns w7005_atomic_through_const
 for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime class_cast_runtime bitcast_words_runtime; do
     runs "$name"
