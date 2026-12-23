@@ -1516,6 +1516,16 @@ passes_tests() {
     return $ok
 }
 
+# Whether $1 reads the words of a value out of the bytes `@bitCast` is
+# given, and stores them where it makes bytes (tests/threads/
+# bitcast_words_runtime.mlx exits 13); older compilers gave the bytes'
+# ADDRESS for a float, a bool, an enum, a function, an address, a slice, an
+# optional and a wide integer, and with it what std moves out of memory
+# (std/src/owned/block.mlx, moveOut: a channel's item, a mutex's value).
+casts_bytes_to_words() {
+    passes_tests "$1" threads/bitcast_words_runtime
+}
+
 # Whether $1 lowers @intFromEnum as a number of the enum's tag type, as
 # sema types it (tests/548_int_from_enum_signed_runtime.mlx exits 13);
 # older compilers lowered it as a usize, so an enum(i8)'s -2 compared
@@ -1739,6 +1749,7 @@ probes=(
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
     "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
     "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
