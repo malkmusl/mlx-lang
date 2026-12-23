@@ -6,10 +6,19 @@
 # set gives the card's tables (gpu_blocks.mlx), against Linux's files, so
 # that none is from memory:
 #
-#   tools/check_gpu_registers.py HEADERS
+#   tools/check_gpu_registers.py [--only audio] HEADERS
 #
-# HEADERS is a directory with these files of Linux 6.6 (they are not in
-# this repository; from drivers/gpu/drm/amd/ of the kernel's tree):
+# HEADERS is a directory with the files of Linux 6.6 listed below (they
+# are not in this repository), side by side in it; or drivers/gpu/drm/amd
+# of Linux's own tree, or of a part of it such as mlx-out/linux-6.6, each
+# file where Linux has it (found by its name below HEADERS; one "of the
+# kernel's tree" by its path from that tree's root). `--only audio` holds
+# the card's audio alone and ends: that group stands on its own files.
+# The other groups build on one another, in the order printed. A group
+# whose file is missing is passed over with a line saying so, and those
+# that build on it with it: the lines say what was held.
+#
+# The files, from drivers/gpu/drm/amd/ of the kernel's tree:
 #   include/asic_reg/dce/dce_11_2_d.h          the registers' numbers
 #   include/asic_reg/dce/dce_11_2_sh_mask.h    their fields
 #   include/asic_reg/gmc/gmc_8_1_d.h           MC_VM_FB_LOCATION
@@ -217,12 +226,18 @@
 # that are no register). The display's files (gpu_display.mlx and the
 # others above) still type their numbers and are held as they were.
 #
-# Prints what it held and ends with 1 when anything differs.
+# Prints what it held and ends with 1 when anything differs, when nothing
+# could be held, or when `--only audio` could not hold the audio.
 import os, re, sys
 
-if len(sys.argv) != 2:
-    sys.exit("usage: check_gpu_registers.py HEADERS (see the file's head)")
-hdr = sys.argv[1]
+arguments = sys.argv[1:]
+only = None
+if len(arguments) == 3 and arguments[0] == "--only":
+    only = arguments[1]
+    arguments = arguments[2:]
+if len(arguments) != 1 or arguments[0].startswith("--") or only not in (None, "audio"):
+    sys.exit("usage: check_gpu_registers.py [--only audio] HEADERS (see the file's head)")
+hdr = arguments[0]
 here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "projects", "brix", "kernel")
 
 # The generated register modules: "module.NAME" and "module.ENUM.NAME" to
@@ -256,6 +271,49 @@ def item_number(item):
         sys.exit("%s: no generated register of that name (projects/brix/registers)" % item)
     return GENERATED[item]
 
+# The files "of the kernel's tree", by their paths from that tree's root
+# (as the head names them).
+KERNEL_TREE = {
+    "drm_edid.c": "drivers/gpu/drm/drm_edid.c",
+    "drm_edid.h": "include/drm/drm_edid.h",
+    "pci_regs.h": "include/uapi/linux/pci_regs.h",
+    "drm_dp.h": "include/drm/display/drm_dp.h",
+    "drm_dp_helper.c": "drivers/gpu/drm/display/drm_dp_helper.c",
+    "drm_dp_dual_mode_helper.c": "drivers/gpu/drm/display/drm_dp_dual_mode_helper.c",
+    "drm_dp_dual_mode_helper.h": "include/drm/display/drm_dp_dual_mode_helper.h",
+}
+AMD = os.path.join("drivers", "gpu", "drm", "amd")
+below = None
+
+def where(name):
+    # Where the file `name` of HEADERS is: in the directory itself; in a
+    # tree, the one file of that name below it; one of the kernel's tree,
+    # when HEADERS is that tree's drivers/gpu/drm/amd, at its path from
+    # the tree's root. (The directory's own path for a file that is
+    # nowhere: it is not there.)
+    global below
+    flat = os.path.join(hdr, name)
+    if os.path.exists(flat):
+        return flat
+    if below is None:
+        below = {}
+        for directory, _, files in os.walk(hdr):
+            for file in files:
+                below.setdefault(file, []).append(os.path.join(directory, file))
+    found = below.get(name, [])
+    if len(found) > 1:
+        sys.exit("%s is more than once below %s: %s" % (name, hdr, " ".join(sorted(found))))
+    if found:
+        return found[0]
+    if name in KERNEL_TREE and os.path.abspath(hdr).endswith(os.sep + AMD):
+        there = os.path.join(os.path.abspath(hdr)[:-len(AMD)], KERNEL_TREE[name])
+        if os.path.exists(there):
+            return there
+    return flat
+
+def lacking(names):
+    return [name for name in names if not os.path.exists(where(name))]
+
 def defines(path):
     out = {}
     with open(path, errors="replace") as f:
@@ -265,10 +323,224 @@ def defines(path):
                 out[m.group(1)] = int(m.group(2), 0)
     return out
 
-d = defines(os.path.join(hdr, "dce_11_2_d.h"))
-sh = defines(os.path.join(hdr, "dce_11_2_sh_mask.h"))
-gmc = defines(os.path.join(hdr, "gmc_8_1_d.h"))
-vid = open(os.path.join(hdr, "vid.h")).read()
+def source(name):
+    return open(where(name), errors="replace").read()
+
+def one(pattern, text):
+    m = re.search(pattern, text)
+    return int(m.group(1), 0) if m else None
+
+bad = 0
+held = 0
+# What was wrong in the groups that are done (each counts from 0).
+audio_bad = 0
+display_bad = 0
+rom_bad = 0
+wrong = 0
+
+def hold(what, got, want):
+    global bad, held
+    held += 1
+    if got != want:
+        bad += 1
+        print("WRONG %s: the code has %#x, the header %s" % (what, got, "nothing" if want is None else hex(want)))
+
+def table(text, name):
+    m = re.search(r"const %s = \[_\]usize\{([^}]*)\}" % name, text)
+    return [int(x, 0) for x in m.group(1).replace(" ", "").split(",")]
+
+# Whether a group was held at all.
+some_held = False
+
+def leave(message):
+    # A group whose file is missing is passed over with a line saying so.
+    # The groups after the card's audio build on one another (each uses
+    # what those before it read), so those after it are passed over with
+    # it. The status is that of what was held; 1 when that is nothing.
+    print(message)
+    print("not looked at for that: the groups after it, which build on what it reads")
+    sys.exit(1 if bad or rom_bad or wrong or display_bad or audio_bad or not some_held else 0)
+
+# ---- The card's audio (gpu_audio.mlx; edid.mlx's `audio`): the registers
+# and fields by their names in the headers, the endpoints' registers by
+# their ix names as dce_audio.c is built (with dce_11_0's headers, and
+# dce_11_2's where it has them), Linux's values by the lines they are in.
+# It stands on its own files alone (the display's two headers among them,
+# and gpu_display.mlx's front ends), so it is held with or without the
+# other groups: `--only audio` ends after it.
+AUDIO_NEEDED = ("dce_11_2_d.h", "dce_11_2_sh_mask.h", "dce_11_0_d.h", "dce_11_0_sh_mask.h", "dce_audio.c",
+                "dce_stream_encoder.c", "dce112_resource.c", "dc_types.h", "hw_shared.h", "audio_types.h",
+                "drm_edid.c", "drm_edid.h")
+
+def audio_group():
+    # False: a file is missing, and nothing was held.
+    missing = lacking(AUDIO_NEEDED)
+    if missing:
+        print("the card's audio is not held: not in %s: %s" % (hdr, " ".join(missing)))
+        return False
+    before_held = held
+    before_bad = bad
+    d = defines(where("dce_11_2_d.h"))
+    sh = defines(where("dce_11_2_sh_mask.h"))
+    digs = table(open(os.path.join(here, "gpu_display.mlx")).read(), "DIG")
+    d0 = defines(where("dce_11_0_d.h"))
+    sh0 = defines(where("dce_11_0_sh_mask.h"))
+    audio_text = open(os.path.join(here, "gpu_audio.mlx")).read()
+    aud = source("dce_audio.c")
+    enc = source("dce_stream_encoder.c")
+    types = source("dc_types.h")
+
+    def enum_of(text, name):
+        # An enum's members and their numbers, in order.
+        m = re.search(r"enum %s \{(.*?)\};" % name, text, re.S)
+        members = {}
+        value = 0
+        for item in re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" in item:
+                item, expression = [part.strip() for part in item.split("=")]
+                value = eval(expression, {}, dict(members))
+            members[item] = value
+            value += 1
+        return members
+
+    def bits_of(text, name):
+        # A bit field struct's members, the lowest bit first.
+        m = re.search(r"struct %s \{(.*?)\}" % name, text, re.S)
+        return re.findall(r"\b(\w+):1;", m.group(1))
+
+    codes = enum_of(types, "audio_format_code")
+    phases = set(int(a) * int(b) for a, b in re.findall(r"audio_dto_phase\s*=\s*(\d+) \* (\d+);", aud))
+    rooms = [int(x) for x in re.findall(r"samples < (\d+)\)", aud)]
+    clocks = sorted(set(int(x) for x in re.findall(r"requested_pixel_clock_100Hz <= (\d+)\)", aud)))
+    lines = set(int(x) for x in re.findall(r"v_active <= (\d+)\)", aud))
+    AUDIO_VALUES = {
+        "AUDIO_DTO_PHASE": phases.pop() if len(phases) == 1 else None,
+        "DP_SEC_AUD_N_DEFAULT": one(r"#define\s+DP_SEC_AUD_N__DP_SEC_AUD_N__DEFAULT\s+(0x[0-9a-fA-F]+)", enc),
+        "DP_SEC_TIMESTAMP_MODE_AUTO_CALC": one(r"#define\s+DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE__AUTO_CALC\s+(\d+)", enc),
+        "AUDIO_INFO_LINE": one(r"HDMI_AUDIO_INFO_LINE,\s*VBI_LINE_0 \+ (\d+)\)", enc),
+        "BLANKING_OTHER": one(r"for other hdmi features \*/\s*max_packets_per_line -= (\d+);", enc),
+        "BLANKING_CONTROL": one(r"for Control Period \*/\s*max_packets_per_line -= (\d+);", enc),
+        "PACKET_PIXELS": one(r"max_packets_per_line /= (\d+);", enc),
+        "CHANNEL_NUMBER_L": one(r"AFMT_60958_CS_CHANNEL_NUMBER_L, (\d+)", enc),
+        "CHANNEL_NUMBER_R": one(r"AFMT_60958_CS_CHANNEL_NUMBER_R, (\d+)", enc),
+        "STREAM_FORMATS_AC3": one(r"AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS,\s*(0x[0-9a-fA-F]+)\)", aud),
+        "ENDPOINTS": one(r"polaris_10_resource_cap = \{[^}]*?\.num_audio = (\d+)", source("dce112_resource.c")),
+        "ENDPOINT_STEP": d["mmAZF0ENDPOINT1_AZALIA_F0_CODEC_ENDPOINT_INDEX"] - d["mmAZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX"],
+        "NAME_MOST": one(r"#define\s+MAX_HW_AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS\s+(\d+)", source("audio_types.h")),
+        "ROOM_88_2": rooms[0] if len(rooms) == 4 else None,
+        "ROOM_96": rooms[1] if len(rooms) == 4 else None,
+        "ROOM_176_4": rooms[2] if len(rooms) == 4 else None,
+        "ROOM_192": rooms[3] if len(rooms) == 4 else None,
+        "TABLE_CLOCK_LOW": clocks[0] if len(clocks) == 2 else None,
+        "TABLE_CLOCK_HIGH": clocks[1] if len(clocks) == 2 else None,
+        "TABLE_LINES": lines.pop() if len(lines) == 1 else None,
+        "ACR_N_32": one(r"n_32khz = (\d+);", enc),
+        "ACR_N_44": one(r"n_44khz = (\d+);", enc),
+        "ACR_N_48": one(r"n_48khz = (\d+);", enc),
+    }
+    for code in ("LINEARPCM", "AC3", "1BITAUDIO", "DST", "COUNT"):
+        AUDIO_VALUES["AUDIO_FORMAT_CODE_" + code] = codes.get("AUDIO_FORMAT_CODE_" + code)
+    # (The same blanking and packet in dce_audio.c's count of samples.)
+    hold("BLANKING_OTHER in dce_audio.c", AUDIO_VALUES["BLANKING_OTHER"], one(r"h_blank -= (\d+);\s*/\*for Control Period", aud))
+    hold("BLANKING_CONTROL in dce_audio.c", AUDIO_VALUES["BLANKING_CONTROL"], one(r"/\*for Control Period \*/\s*h_blank -= (\d+);", aud))
+    hold("PACKET_PIXELS in dce_audio.c", AUDIO_VALUES["PACKET_PIXELS"], one(r"samples /= (\d+);\s*samples \*= crtc_info->v_active", aud))
+    audio_registers = 0
+    audio_fields = 0
+    audio_values = 0
+    audio_constants = {}
+    for m in re.finditer(r"^(?:pub )?const (\w+): usize = (0x[0-9A-Fa-f]+|\d+)\s*$", audio_text, re.M):
+        name, value = m.group(1), int(m.group(2), 0)
+        audio_constants[name] = value
+        if name in ("WORD", "ACR_ROW"):
+            continue
+        if name in AUDIO_VALUES:
+            audio_values += 1
+            hold(name, value, AUDIO_VALUES[name])
+            continue
+        endpoint = name.startswith("AZALIA_F0_CODEC_PIN_CONTROL_")
+        if "__" in name:
+            audio_fields += 1
+            if endpoint:
+                hold(name + " (dce_11_0)", value, sh0.get(name + "_MASK"))
+                if (name + "_MASK") in sh or "_ACP_DATA__" not in name:
+                    hold(name + " (dce_11_2)", value, sh.get(name + "_MASK"))
+            else:
+                hold(name, value, sh.get(name + "_MASK"))
+            continue
+        audio_registers += 1
+        if endpoint:
+            hold("ix" + name + " (dce_11_0)", value, d0.get("ix" + name))
+            if ("ix" + name) in d or not name.endswith("_ACP_DATA"):
+                hold("ix" + name + " (dce_11_2)", value, d.get("ix" + name))
+        elif value < 0x100:
+            # In a front end's block.
+            pre = "DIG" if ("mmDIG0_" + name) in d else "DP"
+            for n in range(len(digs)):
+                hold("%s%d_%s" % (pre, n, name), digs[n] + value, d.get("mm%s%d_%s" % (pre, n, name)))
+        else:
+            hold(name, value, d.get("mm" + name))
+            if name.startswith("AZALIA_F0_CODEC_ENDPOINT_"):
+                for e in range(audio_constants.get("ENDPOINTS", 0)):
+                    hold("AZF0ENDPOINT%d_%s" % (e, name), value + audio_constants.get("ENDPOINT_STEP", 0) * e, d.get("mmAZF0ENDPOINT%d_%s" % (e, name)))
+    hold("gpu_audio.mlx's Linux values not there", len(set(AUDIO_VALUES) - set(audio_constants)), 0)
+    # The registers reached by a count from the first: the fourteen
+    # descriptors, the name's five words and its eighteen characters, four a
+    # word from the lowest eight bits.
+    for n in range(14):
+        hold("AUDIO_DESCRIPTOR%d" % n, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0", 0) + n, d0.get("ixAZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR%d" % n))
+    for n in range(18):
+        word = "AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO%d" % (4 + n // 4)
+        hold(word, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4", 0) + n // 4, d0.get("ix" + word))
+        hold("%s__DESCRIPTION%d" % (word, n), 0xFF << (8 * (n % 4)), sh0.get("%s__DESCRIPTION%d_MASK" % (word, n)))
+    # N and CTS by the clock.
+    rows = re.search(r"audio_clock_info_table\[16\] = \{(.*?)\};", enc, re.S)
+    linux_acr = [int(x) for x in re.findall(r"\d+", rows.group(1))]
+    ours_acr = table(audio_text, "ACR_TABLE")
+    hold("ACR_TABLE's length", len(ours_acr), len(linux_acr))
+    hold("ACR_ROW", audio_constants.get("ACR_ROW"), len(linux_acr) // 16)
+    for n in range(min(len(ours_acr), len(linux_acr))):
+        hold("ACR_TABLE[%d]" % n, ours_acr[n], linux_acr[n])
+    # The rates' bits, the speakers' and the channels' (gpu_audio.mlx's
+    # `channelsFor` and edid.mlx take them in this order from bit 0).
+    rates = [int(float(x.replace("_", ".")) * 1000) for x in re.findall(r"RATE_(\d+(?:_\d)?):1;", types)]
+    ours_rates = table(audio_text, "RATES")
+    hold("RATES' length", len(ours_rates), len(rates))
+    for n in range(min(len(ours_rates), len(rates))):
+        hold("RATES[%d]" % n, ours_rates[n], rates[n])
+    hold("the speakers' bits in the order taken", int(bits_of(types, "audio_speaker_flags") == ["FL_FR", "LFE", "FC", "RL_RR", "RC", "FLC_FRC", "RLC_RRC", "SUPPORT_AI"]), 1)
+    hold("the channels' bits in the order taken", int(bits_of(source("hw_shared.h"), "audio_cea_channels_bits") == ["FL", "FR", "LFE", "FC", "RL_RC", "RR", "RC_RLC_FLC", "RRC_FRC"]), 1)
+    # edid.mlx's audio blocks.
+    edid_text = open(os.path.join(here, "edid.mlx")).read()
+    edid_values = {
+        "SPEAKERS_DEFAULT": one(r"#define\s+DEFAULT_SPEAKER_LOCATION\s+(\d+)", types),
+        "CTA_DB_AUDIO": one(r"#define\s+CTA_DB_AUDIO\s+(\d+)", source("drm_edid.c")),
+        "CTA_DB_SPEAKER": one(r"#define\s+CTA_DB_SPEAKER\s+(\d+)", source("drm_edid.c")),
+        "EDID_DETAIL_MONITOR_NAME": one(r"#define\s+EDID_DETAIL_MONITOR_NAME\s+(0x[0-9a-fA-F]+)", source("drm_edid.h")),
+    }
+    for name in sorted(edid_values):
+        m = re.search(r"^(?:pub )?const %s: usize = (0x[0-9A-Fa-f]+|\d+)\s*$" % name, edid_text, re.M)
+        hold("edid.mlx's " + name, int(m.group(1), 0) if m else None, edid_values[name])
+    print("the card's audio: %d register, %d field and %d value constants of gpu_audio.mlx read; %d numbers of it and of edid.mlx's audio held against Linux's headers and files, %d wrong" % (audio_registers, audio_fields, audio_values, held - before_held, bad - before_bad))
+    return True
+
+audio_is_held = audio_group()
+some_held = audio_is_held
+audio_bad = bad
+if only == "audio":
+    sys.exit(1 if audio_bad or not audio_is_held else 0)
+bad = 0
+held = 0
+display_needed = ("dce_11_2_d.h", "dce_11_2_sh_mask.h", "gmc_8_1_d.h", "vid.h")
+display_missing = lacking(display_needed)
+if display_missing:
+    leave("the display's registers are not held: not in %s: %s" % (hdr, " ".join(display_missing)))
+d = defines(where("dce_11_2_d.h"))
+sh = defines(where("dce_11_2_sh_mask.h"))
+gmc = defines(where("gmc_8_1_d.h"))
+vid = open(where("vid.h")).read()
 
 # Constants that are no registers: counts, an encoder's modes, waits, the
 # placing of a surface, Linux's values.
@@ -285,44 +557,23 @@ NOT_REGISTERS = {"CONTROLLERS", "BACK_ENDS", "FRONT_ENDS", "MODE_DISPLAYPORT", "
 # and plain values (the name in the code: what Linux's file gives).
 tmds_needed = ("bif_5_0_d.h", "dce112_resource.c", "signal_types.h", "dce_stream_encoder.c", "dce_link_encoder.c",
                "clk_mgr_internal.h", "dce_clk_mgr.c", "atombios.h")
-tmds_missing = [name for name in tmds_needed if not os.path.exists(os.path.join(hdr, name))]
+tmds_missing = lacking(tmds_needed)
 if tmds_missing:
-    sys.exit("a TMDS output's mode set is not held: not in %s: %s" % (hdr, " ".join(tmds_missing)))
+    leave("a TMDS output's mode set is not held: not in %s: %s" % (hdr, " ".join(tmds_missing)))
 
-def source(name):
-    return open(os.path.join(hdr, name), errors="replace").read()
-
-def one(pattern, text):
-    m = re.search(pattern, text)
-    return int(m.group(1), 0) if m else None
-
-elsewhere = dict(defines(os.path.join(hdr, "bif_5_0_d.h")))
-elsewhere.update(defines(os.path.join(hdr, "dce112_resource.c")))
+elsewhere = dict(defines(where("bif_5_0_d.h")))
+elsewhere.update(defines(where("dce112_resource.c")))
 scratch_bits = {}
 for m in re.finditer(r"#define\s+(ATOM_S\d_\w+)\s+(0x[0-9a-fA-F]+)L?\b", source("atombios.h")):
     scratch_bits.setdefault(m.group(1), int(m.group(2), 0))
 LINUX_VALUES = dict(scratch_bits)
-LINUX_VALUES.update(defines(os.path.join(hdr, "signal_types.h")))
+LINUX_VALUES.update(defines(where("signal_types.h")))
 for m in re.finditer(r"^\s*(DENTIST_\w+)\s*=\s*(0x[0-9a-fA-F]+|\d+)", source("clk_mgr_internal.h"), re.M):
     LINUX_VALUES[m.group(1)] = int(m.group(2), 0)
 LINUX_VALUES["HDMI_SCRAMBLED"] = one(r"#define\s+HDMI_CLOCK_CHANNEL_RATE_MORE_340M\s+(\d+)", source("dce_stream_encoder.c"))
 LINUX_VALUES["HDMI_FAST"] = one(r"HDMI_6GB_EN[^;]*?adjusted_pix_clk_khz >= (\d+)", source("dce_link_encoder.c"))
 LINUX_VALUES["DP_COMPONENT_PIXEL_DEPTH_8BPC"] = one(r"DP_COMPONENT_PIXEL_DEPTH_8BPC\s*=\s*(0x[0-9a-fA-F]+|\d+)", source("stream_encoder.h"))
 LINUX_VALUES["GENERATOR_DEFAULT"] = one(r"dentist_vco_freq_khz == 0\)\s*clk_mgr_dce->base\.dentist_vco_freq_khz = (\d+);", source("dce_clk_mgr.c"))
-
-bad = 0
-held = 0
-
-def hold(what, got, want):
-    global bad, held
-    held += 1
-    if got != want:
-        bad += 1
-        print("WRONG %s: the code has %#x, the header %s" % (what, got, "nothing" if want is None else hex(want)))
-
-def table(text, name):
-    m = re.search(r"const %s = \[_\]usize\{([^}]*)\}" % name, text)
-    return [int(x, 0) for x in m.group(1).replace(" ", "").split(",")]
 
 display = open(os.path.join(here, "gpu_display.mlx")).read()
 offsets = table(display, "OFFSETS")
@@ -512,182 +763,29 @@ for register, field, mask, shift in IN_PLACE:
         wrong += 1
         print("FIELD differs %s: the header has mask %#x shift %d, the code mask %#x shift %d" % (mk, sh[mk], sh[sk], mask << shift, shift))
 
-# ---- The card's audio (gpu_audio.mlx; edid.mlx's `audio`): the registers
-# and fields by their names in the headers, the endpoints' registers by
-# their ix names as dce_audio.c is built (with dce_11_0's headers, and
-# dce_11_2's where it has them), Linux's values by the lines they are in.
-audio_needed = ("dce_audio.c", "dce_11_0_d.h", "dce_11_0_sh_mask.h", "dc_types.h", "hw_shared.h", "audio_types.h",
-                "drm_edid.c", "drm_edid.h")
-audio_missing = [name for name in audio_needed if not os.path.exists(os.path.join(hdr, name))]
-if audio_missing:
-    sys.exit("the card's audio is not held: not in %s: %s" % (hdr, " ".join(audio_missing)))
-audio_held = held
-audio_bad = bad
-d0 = defines(os.path.join(hdr, "dce_11_0_d.h"))
-sh0 = defines(os.path.join(hdr, "dce_11_0_sh_mask.h"))
-audio_text = open(os.path.join(here, "gpu_audio.mlx")).read()
-aud = source("dce_audio.c")
-enc = source("dce_stream_encoder.c")
-types = source("dc_types.h")
-
-def enum_of(text, name):
-    # An enum's members and their numbers, in order.
-    m = re.search(r"enum %s \{(.*?)\};" % name, text, re.S)
-    members = {}
-    value = 0
-    for item in re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S).split(","):
-        item = item.strip()
-        if not item:
-            continue
-        if "=" in item:
-            item, expression = [part.strip() for part in item.split("=")]
-            value = eval(expression, {}, dict(members))
-        members[item] = value
-        value += 1
-    return members
-
-def bits_of(text, name):
-    # A bit field struct's members, the lowest bit first.
-    m = re.search(r"struct %s \{(.*?)\}" % name, text, re.S)
-    return re.findall(r"\b(\w+):1;", m.group(1))
-
-codes = enum_of(types, "audio_format_code")
-phases = set(int(a) * int(b) for a, b in re.findall(r"audio_dto_phase\s*=\s*(\d+) \* (\d+);", aud))
-rooms = [int(x) for x in re.findall(r"samples < (\d+)\)", aud)]
-clocks = sorted(set(int(x) for x in re.findall(r"requested_pixel_clock_100Hz <= (\d+)\)", aud)))
-lines = set(int(x) for x in re.findall(r"v_active <= (\d+)\)", aud))
-AUDIO_VALUES = {
-    "AUDIO_DTO_PHASE": phases.pop() if len(phases) == 1 else None,
-    "DP_SEC_AUD_N_DEFAULT": one(r"#define\s+DP_SEC_AUD_N__DP_SEC_AUD_N__DEFAULT\s+(0x[0-9a-fA-F]+)", enc),
-    "DP_SEC_TIMESTAMP_MODE_AUTO_CALC": one(r"#define\s+DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE__AUTO_CALC\s+(\d+)", enc),
-    "AUDIO_INFO_LINE": one(r"HDMI_AUDIO_INFO_LINE,\s*VBI_LINE_0 \+ (\d+)\)", enc),
-    "BLANKING_OTHER": one(r"for other hdmi features \*/\s*max_packets_per_line -= (\d+);", enc),
-    "BLANKING_CONTROL": one(r"for Control Period \*/\s*max_packets_per_line -= (\d+);", enc),
-    "PACKET_PIXELS": one(r"max_packets_per_line /= (\d+);", enc),
-    "CHANNEL_NUMBER_L": one(r"AFMT_60958_CS_CHANNEL_NUMBER_L, (\d+)", enc),
-    "CHANNEL_NUMBER_R": one(r"AFMT_60958_CS_CHANNEL_NUMBER_R, (\d+)", enc),
-    "STREAM_FORMATS_AC3": one(r"AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS,\s*(0x[0-9a-fA-F]+)\)", aud),
-    "ENDPOINTS": one(r"polaris_10_resource_cap = \{[^}]*?\.num_audio = (\d+)", source("dce112_resource.c")),
-    "ENDPOINT_STEP": d["mmAZF0ENDPOINT1_AZALIA_F0_CODEC_ENDPOINT_INDEX"] - d["mmAZF0ENDPOINT0_AZALIA_F0_CODEC_ENDPOINT_INDEX"],
-    "NAME_MOST": one(r"#define\s+MAX_HW_AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS\s+(\d+)", source("audio_types.h")),
-    "ROOM_88_2": rooms[0] if len(rooms) == 4 else None,
-    "ROOM_96": rooms[1] if len(rooms) == 4 else None,
-    "ROOM_176_4": rooms[2] if len(rooms) == 4 else None,
-    "ROOM_192": rooms[3] if len(rooms) == 4 else None,
-    "TABLE_CLOCK_LOW": clocks[0] if len(clocks) == 2 else None,
-    "TABLE_CLOCK_HIGH": clocks[1] if len(clocks) == 2 else None,
-    "TABLE_LINES": lines.pop() if len(lines) == 1 else None,
-    "ACR_N_32": one(r"n_32khz = (\d+);", enc),
-    "ACR_N_44": one(r"n_44khz = (\d+);", enc),
-    "ACR_N_48": one(r"n_48khz = (\d+);", enc),
-}
-for code in ("LINEARPCM", "AC3", "1BITAUDIO", "DST", "COUNT"):
-    AUDIO_VALUES["AUDIO_FORMAT_CODE_" + code] = codes.get("AUDIO_FORMAT_CODE_" + code)
-# (The same blanking and packet in dce_audio.c's count of samples.)
-hold("BLANKING_OTHER in dce_audio.c", AUDIO_VALUES["BLANKING_OTHER"], one(r"h_blank -= (\d+);\s*/\*for Control Period", aud))
-hold("BLANKING_CONTROL in dce_audio.c", AUDIO_VALUES["BLANKING_CONTROL"], one(r"/\*for Control Period \*/\s*h_blank -= (\d+);", aud))
-hold("PACKET_PIXELS in dce_audio.c", AUDIO_VALUES["PACKET_PIXELS"], one(r"samples /= (\d+);\s*samples \*= crtc_info->v_active", aud))
-audio_registers = 0
-audio_fields = 0
-audio_values = 0
-audio_constants = {}
-for m in re.finditer(r"^(?:pub )?const (\w+): usize = (0x[0-9A-Fa-f]+|\d+)\s*$", audio_text, re.M):
-    name, value = m.group(1), int(m.group(2), 0)
-    audio_constants[name] = value
-    if name in ("WORD", "ACR_ROW"):
-        continue
-    if name in AUDIO_VALUES:
-        audio_values += 1
-        hold(name, value, AUDIO_VALUES[name])
-        continue
-    endpoint = name.startswith("AZALIA_F0_CODEC_PIN_CONTROL_")
-    if "__" in name:
-        audio_fields += 1
-        if endpoint:
-            hold(name + " (dce_11_0)", value, sh0.get(name + "_MASK"))
-            if (name + "_MASK") in sh or "_ACP_DATA__" not in name:
-                hold(name + " (dce_11_2)", value, sh.get(name + "_MASK"))
-        else:
-            hold(name, value, sh.get(name + "_MASK"))
-        continue
-    audio_registers += 1
-    if endpoint:
-        hold("ix" + name + " (dce_11_0)", value, d0.get("ix" + name))
-        if ("ix" + name) in d or not name.endswith("_ACP_DATA"):
-            hold("ix" + name + " (dce_11_2)", value, d.get("ix" + name))
-    elif value < 0x100:
-        # In a front end's block.
-        pre = "DIG" if ("mmDIG0_" + name) in d else "DP"
-        for n in range(len(digs)):
-            hold("%s%d_%s" % (pre, n, name), digs[n] + value, d.get("mm%s%d_%s" % (pre, n, name)))
-    else:
-        hold(name, value, d.get("mm" + name))
-        if name.startswith("AZALIA_F0_CODEC_ENDPOINT_"):
-            for e in range(audio_constants.get("ENDPOINTS", 0)):
-                hold("AZF0ENDPOINT%d_%s" % (e, name), value + audio_constants.get("ENDPOINT_STEP", 0) * e, d.get("mmAZF0ENDPOINT%d_%s" % (e, name)))
-hold("gpu_audio.mlx's Linux values not there", len(set(AUDIO_VALUES) - set(audio_constants)), 0)
-# The registers reached by a count from the first: the fourteen
-# descriptors, the name's five words and its eighteen characters, four a
-# word from the lowest eight bits.
-for n in range(14):
-    hold("AUDIO_DESCRIPTOR%d" % n, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0", 0) + n, d0.get("ixAZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR%d" % n))
-for n in range(18):
-    word = "AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO%d" % (4 + n // 4)
-    hold(word, audio_constants.get("AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4", 0) + n // 4, d0.get("ix" + word))
-    hold("%s__DESCRIPTION%d" % (word, n), 0xFF << (8 * (n % 4)), sh0.get("%s__DESCRIPTION%d_MASK" % (word, n)))
-# N and CTS by the clock.
-rows = re.search(r"audio_clock_info_table\[16\] = \{(.*?)\};", enc, re.S)
-linux_acr = [int(x) for x in re.findall(r"\d+", rows.group(1))]
-ours_acr = table(audio_text, "ACR_TABLE")
-hold("ACR_TABLE's length", len(ours_acr), len(linux_acr))
-hold("ACR_ROW", audio_constants.get("ACR_ROW"), len(linux_acr) // 16)
-for n in range(min(len(ours_acr), len(linux_acr))):
-    hold("ACR_TABLE[%d]" % n, ours_acr[n], linux_acr[n])
-# The rates' bits, the speakers' and the channels' (gpu_audio.mlx's
-# `channelsFor` and edid.mlx take them in this order from bit 0).
-rates = [int(float(x.replace("_", ".")) * 1000) for x in re.findall(r"RATE_(\d+(?:_\d)?):1;", types)]
-ours_rates = table(audio_text, "RATES")
-hold("RATES' length", len(ours_rates), len(rates))
-for n in range(min(len(ours_rates), len(rates))):
-    hold("RATES[%d]" % n, ours_rates[n], rates[n])
-hold("the speakers' bits in the order taken", int(bits_of(types, "audio_speaker_flags") == ["FL_FR", "LFE", "FC", "RL_RR", "RC", "FLC_FRC", "RLC_RRC", "SUPPORT_AI"]), 1)
-hold("the channels' bits in the order taken", int(bits_of(source("hw_shared.h"), "audio_cea_channels_bits") == ["FL", "FR", "LFE", "FC", "RL_RC", "RR", "RC_RLC_FLC", "RRC_FRC"]), 1)
-# edid.mlx's audio blocks.
-edid_text = open(os.path.join(here, "edid.mlx")).read()
-edid_values = {
-    "SPEAKERS_DEFAULT": one(r"#define\s+DEFAULT_SPEAKER_LOCATION\s+(\d+)", types),
-    "CTA_DB_AUDIO": one(r"#define\s+CTA_DB_AUDIO\s+(\d+)", source("drm_edid.c")),
-    "CTA_DB_SPEAKER": one(r"#define\s+CTA_DB_SPEAKER\s+(\d+)", source("drm_edid.c")),
-    "EDID_DETAIL_MONITOR_NAME": one(r"#define\s+EDID_DETAIL_MONITOR_NAME\s+(0x[0-9a-fA-F]+)", source("drm_edid.h")),
-}
-for name in sorted(edid_values):
-    m = re.search(r"^(?:pub )?const %s: usize = (0x[0-9A-Fa-f]+|\d+)\s*$" % name, edid_text, re.M)
-    hold("edid.mlx's " + name, int(m.group(1), 0) if m else None, edid_values[name])
-print("the card's audio: %d register, %d field and %d value constants of gpu_audio.mlx read; %d numbers of it and of edid.mlx's audio held against Linux's headers and files, %d wrong" % (audio_registers, audio_fields, audio_values, held - audio_held, bad - audio_bad))
-
 print("%d register constants and %d field constants read; %d numbers held against the headers, %d wrong; %d fields decoded in place held, %d differ" % (registers, fields, held, bad, len(IN_PLACE), wrong))
 display_bad = bad
+some_held = True
 bad = 0
 held = 0
 
 # ---- The video BIOS reading and the table interpreter.
 needed = ("smu_7_1_1_d.h", "atom.h", "atom.c", "atombios.h", "atomfirmware.h", "ObjectID.h", "pci_regs.h")
-missing = [name for name in needed if not os.path.exists(os.path.join(hdr, name))]
+missing = lacking(needed)
 if missing:
-    print("the video BIOS code is not held: not in %s: %s" % (hdr, " ".join(missing)))
-    sys.exit(1)
+    leave("the video BIOS code is not held: not in %s: %s" % (hdr, " ".join(missing)))
 
 def text_of(name):
-    return open(os.path.join(hdr, name), errors="replace").read()
+    return open(where(name), errors="replace").read()
 
-atom_h = defines(os.path.join(hdr, "atom.h"))
+atom_h = defines(where("atom.h"))
 atom_c = text_of("atom.c")
 bios_h = text_of("atombios.h")
 bios_defines = {}
 for m in re.finditer(r"#define\s+(\w+)\s+(0x[0-9a-fA-F]+|\d+)L?\b", bios_h):
     bios_defines.setdefault(m.group(1), int(m.group(2), 0))
-objects = defines(os.path.join(hdr, "ObjectID.h"))
-smu = defines(os.path.join(hdr, "smu_7_1_1_d.h"))
+objects = defines(where("ObjectID.h"))
+smu = defines(where("smu_7_1_1_d.h"))
 pci = {}
 for m in re.finditer(r"#define\s+(\w+)\s+\(?(~?)(0x[0-9a-fA-F]+|\d+)U?\)?", text_of("pci_regs.h")):
     pci.setdefault(m.group(1), (~int(m.group(3), 0) & 0xFFFFFFFF) if m.group(2) else int(m.group(3), 0))
@@ -963,10 +1061,9 @@ held = 0
 #   dce112/dce112_resource.c      the speed, how many DDC lines
 #   drm_edid.c include/drm/drm_edid.h   the EDID's addresses and tries
 plug_needed = ("link_hpd.c", "dce_i2c_hw.h", "dce_i2c_hw.c", "hw_ddc.c", "drm_edid.c", "drm_edid.h")
-plug_missing = [name for name in plug_needed if not os.path.exists(os.path.join(hdr, name))]
+plug_missing = lacking(plug_needed)
 if plug_missing:
-    print("the hot plug lines and the EDID over DDC are not held: not in %s: %s" % (hdr, " ".join(plug_missing)))
-    sys.exit(1)
+    leave("the hot plug lines and the EDID over DDC are not held: not in %s: %s" % (hdr, " ".join(plug_missing)))
 plug_text = open(os.path.join(here, "gpu_plug.mlx")).read()
 ddc_text = open(os.path.join(here, "gpu_ddc.mlx")).read()
 
@@ -1084,9 +1181,9 @@ print("hot plug lines and DDC: %d numbers of gpu_plug.mlx and gpu_ddc.mlx held a
 # ---- A DisplayPort link: gpu_aux.mlx and gpu_link.mlx.
 link_needed = ("drm_dp.h", "drm_edid.h", "drm_edid.c", "drm_dp_helper.c", "dc_ddc_types.h", "dc_dp_types.h", "dce_aux.c", "dce_aux.h",
                "link_dp_training.c", "link_dp_training_8b_10b.h", "link_dpms.c", "link_service_types.h")
-link_missing = [name for name in link_needed if not os.path.exists(os.path.join(hdr, name))]
+link_missing = lacking(link_needed)
 if link_missing:
-    sys.exit("a DisplayPort link is not held: not in %s: %s" % (hdr, " ".join(link_missing)))
+    leave("a DisplayPort link is not held: not in %s: %s" % (hdr, " ".join(link_missing)))
 link_before = held
 link_bad_before = bad
 
@@ -1220,8 +1317,8 @@ hold("DP_SINK_COUNT_MASK", watch["DP_SINK_COUNT_MASK"], int(sink.group(2), 16) i
 hold("the short pulse's bytes", int(re.search(r"var six: \[(\d+)\]u8", watch_text).group(1)), one(r"union hpd_irq_data \{.*?uint8_t raw\[(\d+)\];", re.sub(r"\n", " ", source("dc_dp_types.h"))))
 # (From DisplayPort 1.4 on: the event status indicators, as
 # link_dp_irq_handler.c's dp_read_hpd_rx_irq_data reads and takes them.)
-if not os.path.exists(os.path.join(hdr, "link_dp_irq_handler.c")):
-    sys.exit("the short pulse's bytes are not held: not in %s: link_dp_irq_handler.c" % hdr)
+if not os.path.exists(where("link_dp_irq_handler.c")):
+    leave("the short pulse's bytes are not held: not in %s: link_dp_irq_handler.c" % hdr)
 irq = re.sub(r"\s+", " ", source("link_dp_irq_handler.c"))
 ESI = ("DP_SINK_COUNT_ESI", "DP_DEVICE_SERVICE_IRQ_VECTOR_ESI0", "DP_LANE0_1_STATUS_ESI", "DP_LANE2_3_STATUS_ESI", "DP_LANE_ALIGN_STATUS_UPDATED_ESI", "DP_SINK_STATUS_ESI")
 for name in ("DP_DPCD_REV_14",) + ESI:
@@ -1237,9 +1334,9 @@ print("DisplayPort hot plug: %d numbers of gpu_dpwatch.mlx held against Linux's 
 # (drivers/gpu/drm/display/drm_dp_dual_mode_helper.c and include/drm/
 # display/drm_dp_dual_mode_helper.h of the kernel's tree).
 adapter_before, adapter_bad_before = held, bad
-adapter_missing = [name for name in ("drm_dp_dual_mode_helper.h", "drm_dp_dual_mode_helper.c", "link_detection.c") if not os.path.exists(os.path.join(hdr, name))]
+adapter_missing = lacking(("drm_dp_dual_mode_helper.h", "drm_dp_dual_mode_helper.c", "link_detection.c"))
 if adapter_missing:
-    sys.exit("a passive adapter is not held: not in %s: %s" % (hdr, " ".join(adapter_missing)))
+    leave("a passive adapter is not held: not in %s: %s" % (hdr, " ".join(adapter_missing)))
 adapter_text = open(os.path.join(here, "gpu_adapter.mlx")).read()
 dual = values_of("drm_dp_dual_mode_helper.h")
 for key, value in values_of("drm_dp_dual_mode_helper.c").items():
@@ -1292,22 +1389,22 @@ engines_needed = ("gmc_8_1_sh_mask.h", "oss_3_0_d.h", "oss_3_0_sh_mask.h", "bif_
                   "smu_7_1_3_d.h", "smu_7_1_3_sh_mask.h", "cikd.h", "gmc_v8_0.c", "amdgpu_gmc.c", "amdgpu_gmc.h", "amdgpu_vm.h",
                   "amdgpu_gart.h", "amdgpu.h", "tonga_ih.c", "amdgpu_ih.h", "gfx_v8_0.c", "sdma_v3_0.c", "amdgpu_ucode.h",
                   "amdgpu_cgs.c", "smu7_smumgr.c", "polaris10_smumgr.c", "amdgpu_device.c", "vi.c", "rv770.c")
-engines_missing = [name for name in engines_needed if not os.path.exists(os.path.join(hdr, name))]
+engines_missing = lacking(engines_needed)
 if engines_missing:
-    sys.exit("the card's engines are not held: not in %s: %s" % (hdr, " ".join(engines_missing)))
+    leave("the card's engines are not held: not in %s: %s" % (hdr, " ".join(engines_missing)))
 engines_before = held
 engines_bad_before = bad
 engines_text = open(os.path.join(here, "gpu_engines.mlx")).read()
 regs = {}
 for name in ("gmc_8_1_d.h", "oss_3_0_d.h", "bif_5_0_d.h", "gfx_8_0_d.h", "smu_7_1_3_d.h"):
-    for key, value in defines(os.path.join(hdr, name)).items():
+    for key, value in defines(where(name)).items():
         regs.setdefault(key, value)
 masks = {}
 for name in ("gmc_8_1_sh_mask.h", "oss_3_0_sh_mask.h", "bif_5_0_sh_mask.h", "gfx_8_0_sh_mask.h", "smu_7_1_3_sh_mask.h", "dce_11_2_sh_mask.h"):
-    for key, value in defines(os.path.join(hdr, name)).items():
+    for key, value in defines(where(name)).items():
         masks.setdefault(key, value)
 DISPLAYS = {"VGA_RENDER_CONTROL", "VGA_HDP_CONTROL", "DMIF_STATUS", "DMIF_ADDR_CALC"}
-cikd = defines(os.path.join(hdr, "cikd.h"))
+cikd = defines(where("cikd.h"))
 gmc_c = text_of("gmc_v8_0.c")
 gmc_common = text_of("amdgpu_gmc.c")
 ih_c = text_of("tonga_ih.c")
@@ -1578,9 +1675,9 @@ print("the card's engines: %d numbers of gpu_engines.mlx (and engine_card.mlx's 
 # and that no register these steps write is the display's.
 smc_sdma_needed = ("smu7_ppsmc.h", "smu7.h", "smu74.h", "smu_ucode_xfer_vi.h", "smu7_smumgr.h", "hwmgr.c", "amd_shared.h",
                    "ivsrcid_vislands30.h", "tonga_sdma_pkt_open.h", "amdgpu_doorbell.h", "amdgpu_ib.c", "amdgpu_drv.c", "vid.h")
-smc_sdma_missing = [name for name in smc_sdma_needed if not os.path.exists(os.path.join(hdr, name))]
+smc_sdma_missing = lacking(smc_sdma_needed)
 if smc_sdma_missing:
-    sys.exit("stages 3 and 4 are not held: not in %s: %s" % (hdr, " ".join(smc_sdma_missing)))
+    leave("stages 3 and 4 are not held: not in %s: %s" % (hdr, " ".join(smc_sdma_missing)))
 # And for F1's AVFS levels, of Linux 6.6's drivers/gpu/drm/amd:
 #   pm/powerplay/inc/smu74_discrete.h   the SMC's DPM table and its levels
 #   pm/powerplay/inc/hwmgr.h            VOLTAGE_SCALE
@@ -1589,20 +1686,20 @@ if smc_sdma_missing:
 #   pm/amdgpu_dpm.c                     amdgpu_pm_load_smu_firmware
 #   amdgpu/amdgpu_device.c              amdgpu_device_fw_loading
 avfs_needed = ("smu74_discrete.h", "hwmgr.h", "pp_endian.h", "amd_powerplay.c", "amdgpu_dpm.c", "amdgpu_device.c")
-avfs_missing = [name for name in avfs_needed if not os.path.exists(os.path.join(hdr, name))]
+avfs_missing = lacking(avfs_needed)
 if avfs_missing:
-    sys.exit("F1's AVFS levels are not held: not in %s: %s" % (hdr, " ".join(avfs_missing)))
+    leave("F1's AVFS levels are not held: not in %s: %s" % (hdr, " ".join(avfs_missing)))
 loaded_before = held
 loaded_bad_before = bad
 loaded_text = open(os.path.join(here, "gpu_smc_sdma.mlx")).read()
 ppsmc = {m.group(1): int(m.group(2), 0) for m in re.finditer(r"#define\s+(PPSMC_\w+)\s+\(\(uint16_t\)\s*(0x[0-9a-fA-F]+)\)", text_of("smu7_ppsmc.h"))}
-xfer = defines(os.path.join(hdr, "smu_ucode_xfer_vi.h"))
-pkt = defines(os.path.join(hdr, "tonga_sdma_pkt_open.h"))
-vid = defines(os.path.join(hdr, "vid.h"))
-smu7_h = defines(os.path.join(hdr, "smu7.h"))
-smu7_smumgr_h = defines(os.path.join(hdr, "smu7_smumgr.h"))
-amd_shared = defines(os.path.join(hdr, "amd_shared.h"))
-ivsrc = defines(os.path.join(hdr, "ivsrcid_vislands30.h"))
+xfer = defines(where("smu_ucode_xfer_vi.h"))
+pkt = defines(where("tonga_sdma_pkt_open.h"))
+vid = defines(where("vid.h"))
+smu7_h = defines(where("smu7.h"))
+smu7_smumgr_h = defines(where("smu7_smumgr.h"))
+amd_shared = defines(where("amd_shared.h"))
+ivsrc = defines(where("ivsrcid_vislands30.h"))
 doorbell_h = text_of("amdgpu_doorbell.h")
 ib_c = text_of("amdgpu_ib.c")
 drv_c = text_of("amdgpu_drv.c")
@@ -1777,7 +1874,7 @@ LOADED_LINUX.update({
     "SMU74_Discrete_DpmTable__BootMVdd": packed_offset("SMU74_Discrete_DpmTable", "BootMVdd"),
     "AVFS_VR_CONFIG": int(re.search(r"vr_config = (0x[0-9a-fA-F]+);", setup_c).group(1), 0),
     "AVFS_BOOT_MVDD": int(re.search(r"u16_boot_mvdd = PP_HOST_TO_SMC_US\((\d+) \* VOLTAGE_SCALE\);", setup_c).group(1)),
-    "VOLTAGE_SCALE": defines(os.path.join(hdr, "hwmgr.h")).get("VOLTAGE_SCALE"),
+    "VOLTAGE_SCALE": defines(where("hwmgr.h")).get("VOLTAGE_SCALE"),
     "AVFS_WORDS": sum(((piece_bytes[x] or 0) + 3) // 4 for x in pieces) if len(pieces) == 4 else None,
     "AVFS_LARGEST": max((piece_bytes[x] or 0) for x in pieces) if pieces else None,
     # haltEngines' idle waits (gfx_v8_0_is_idle, gfx_v8_0_rlc_is_idle).
@@ -1969,9 +2066,9 @@ print("stages 3 and 4: %d numbers of gpu_smc_sdma.mlx held against Linux's files
 # and that no register these steps write is the display's.
 stage5_needed = ("gfx_8_0_enum.h", "vi_structs.h", "clearstate_vi.h", "amdgpu_gfx.c", "amdgpu_ids.h", "amdgpu_ring.c", "vid.h",
                  "gfx_v8_0.c", "gmc_v8_0.c", "amdgpu_doorbell.h", "ivsrcid_vislands30.h", "amdgpu_drv.c")
-stage5_missing = [name for name in stage5_needed if not os.path.exists(os.path.join(hdr, name))]
+stage5_missing = lacking(stage5_needed)
 if stage5_missing:
-    sys.exit("stage 5 is not held: not in %s: %s" % (hdr, " ".join(stage5_missing)))
+    leave("stage 5 is not held: not in %s: %s" % (hdr, " ".join(stage5_missing)))
 stage5_before = held
 stage5_bad_before = bad
 compute_text = open(os.path.join(here, "gpu_compute.mlx")).read()
@@ -2045,7 +2142,7 @@ gfx_start = function_body(gfx_c_plain, "static int gfx_v8_0_cp_gfx_start")
 compute_vmid = function_body(gfx_c_plain, "static void gfx_v8_0_init_compute_vmid")
 early_gmc = function_body(gmc8_c, "static int gmc_v8_0_early_init")
 doorbell_text = text_of("amdgpu_doorbell.h")
-ivsrc8 = defines(os.path.join(hdr, "ivsrcid_vislands30.h"))
+ivsrc8 = defines(where("ivsrcid_vislands30.h"))
 
 # The tiling words: the Polaris 10 case of gfx_v8_0_tiling_mode_table_init
 # with its macros, the headers' shifts and the enum's names.
@@ -2120,9 +2217,9 @@ STAGE5_LINUX = {
     "SHARED_APERTURE_BASES": int(re.search(r"adev->gmc.shared_aperture_start = (0x[0-9a-fA-F]+)ULL;", early_gmc).group(1), 0) >> 48 if "adev->gmc.shared_aperture_start >> 48" in constants_init else None,
     "DEFAULT_SH_MEM_BASES": int(re.search(r"#define DEFAULT_SH_MEM_BASES\s+\((0x[0-9a-fA-F]+)\)", gfx_c_plain).group(1), 0) if "DEFAULT_SH_MEM_BASES | (DEFAULT_SH_MEM_BASES << 16)" in compute_vmid else None,
     "FIRST_KFD_VMID": int(re.search(r"adev->vm_manager.first_kfd_vmid = (\d+);", gmc8_c).group(1)),
-    "AMDGPU_NUM_VMID": defines(os.path.join(hdr, "amdgpu_ids.h")).get("AMDGPU_NUM_VMID"),
+    "AMDGPU_NUM_VMID": defines(where("amdgpu_ids.h")).get("AMDGPU_NUM_VMID"),
     # (gpu_ring.mlx: the address spaces a buffer may name.)
-    "SPACES": defines(os.path.join(hdr, "amdgpu_ids.h")).get("AMDGPU_NUM_VMID"),
+    "SPACES": defines(where("amdgpu_ids.h")).get("AMDGPU_NUM_VMID"),
     "SPM_VMID": int(re.search(r"update_spm_vmid\(adev, (0x[0-9a-fA-F]+)\);", gfx_c_plain).group(1), 0),
     "KIQ_ME": kiq_place[0],
     "KIQ_PIPE": kiq_place[1],
@@ -2263,9 +2360,9 @@ print("stage 5: %d numbers of gpu_compute.mlx, gpu_ring.mlx and gpu_clear_state.
 # only where it differs.
 stage67_needed = ("amdgpu_vm.h", "amdgpu_vm.c", "amdgpu_vm_pt.c", "amdgpu_vm_cpu.c", "amdgpu_ib.c", "amdgpu_ids.c", "amdgpu_ttm.c",
                   "amdgpu_vram_mgr.c", "amdgpu_gmc.c", "oss_3_0_sh_mask.h")
-stage67_missing = [name for name in stage67_needed if not os.path.exists(os.path.join(hdr, name))]
+stage67_missing = lacking(stage67_needed)
 if stage67_missing:
-    sys.exit("stages 6 and 7 are not held: not in %s: %s" % (hdr, " ".join(stage67_missing)))
+    leave("stages 6 and 7 are not held: not in %s: %s" % (hdr, " ".join(stage67_missing)))
 stage67_before = held
 stage67_bad_before = bad
 graphics_text = open(os.path.join(here, "gpu_graphics.mlx")).read()
@@ -2279,7 +2376,7 @@ ids_c = text_of("amdgpu_ids.c")
 ttm_c = text_of("amdgpu_ttm.c")
 vram_mgr_c = text_of("amdgpu_vram_mgr.c")
 gmc_common_c = text_of("amdgpu_gmc.c")
-oss_masks = defines(os.path.join(hdr, "oss_3_0_sh_mask.h"))
+oss_masks = defines(where("oss_3_0_sh_mask.h"))
 csb_at = gfx_c.index("static u32 gfx_v8_0_get_csb_size(struct amdgpu_device *adev)\n{")
 csb_size = gfx_c[csb_at:gfx_c.index("\n}\n", csb_at)]
 pipeline_sync = function_body(gfx_c, "static void gfx_v8_0_ring_emit_pipeline_sync")
@@ -2416,8 +2513,8 @@ for name in sorted(written67):
 hold("DMIF_ADDR_CALC is written only where its fields differ", int("const dmifWrite = g.*.dmifWas & engines.DMIF_FIELDS != config & engines.DMIF_FIELDS" in graphics_text and "if dmifWrite {\n            compute.put(e, c, engines.DMIF_ADDR_CALC, config)" in graphics_text), 1)
 # The two words held to the fields their registers have: DMIF_ADDR_CALC's
 # two (dce_11_2_sh_mask.h), HDP_ADDR_CONFIG's nine (oss_3_0_sh_mask.h).
-dmif_masks = defines(os.path.join(hdr, "dce_11_2_sh_mask.h"))
-hdp_masks = defines(os.path.join(hdr, "oss_3_0_sh_mask.h"))
+dmif_masks = defines(where("dce_11_2_sh_mask.h"))
+hdp_masks = defines(where("oss_3_0_sh_mask.h"))
 dmif_fields = 0
 for k, v in dmif_masks.items():
     if k.startswith("DMIF_ADDR_CALC__") and k.endswith("_MASK"):
@@ -2432,16 +2529,16 @@ print("stages 6 and 7: %d numbers of gpu_graphics.mlx, gpu_space.mlx, gpu_first_
 
 # ---- The programs' work: gpu_work.mlx (the native calls 80 to 85). Beside
 # the files above: Mesa mesa-24.0.0's src/amd/common/sid.h (as sid.h).
-if not os.path.exists(os.path.join(hdr, "sid.h")):
-    sys.exit("the programs' work is not held: not in %s: sid.h (Mesa mesa-24.0.0's src/amd/common/sid.h)" % hdr)
+if not os.path.exists(where("sid.h")):
+    leave("the programs' work is not held: not in %s: sid.h (Mesa mesa-24.0.0's src/amd/common/sid.h)" % hdr)
 calls_before = held
 calls_bad_before = bad
 work_text = open(os.path.join(here, "gpu_work.mlx")).read()
 gpucard_text = open(os.path.join(here, "..", "..", "..", "std", "src", "gpucard.mlx")).read()
 driver_packets = open(os.path.join(here, "..", "vulkan", "packets.mlx")).read()
-vid_text = open(os.path.join(hdr, "vid.h")).read()
-vid_values = defines(os.path.join(hdr, "vid.h"))
-gfx8_regs = defines(os.path.join(hdr, "gfx_8_0_d.h"))
+vid_text = open(where("vid.h")).read()
+vid_values = defines(where("vid.h"))
+gfx8_regs = defines(where("gfx_8_0_d.h"))
 sid_h = text_of("sid.h")
 device_c = text_of("amdgpu_device.c")
 
@@ -2534,7 +2631,7 @@ def raster_word(text):
     for macro, value in re.findall(r"(\w+)\((\d+)\)", text):
         total |= int(value) << gfx8_masks.get("PA_SC_RASTER_CONFIG%s__%s__SHIFT" % ("_1" if macro.startswith("SE_PAIR") or macro.endswith("_1") else "", macro), 99)
     return total
-gfx8_masks = defines(os.path.join(hdr, "gfx_8_0_sh_mask.h"))
+gfx8_masks = defines(where("gfx_8_0_sh_mask.h"))
 if raster is not None:
     hold("RASTER_CONFIG (gfx_v8_0.c's Polaris 10)", stream_value("RASTER_CONFIG"), raster_word(raster.group(1)))
     hold("RASTER_CONFIG_1", stream_value("RASTER_CONFIG_1"), raster_word(raster.group(2)))
@@ -2595,8 +2692,8 @@ print("the programs' work: %d numbers of gpu_work.mlx held against Linux's and M
 names_before = held
 names_bad_before = bad
 BLOCK_HEADERS = ("gmc_8_1", "oss_3_0", "bif_5_0", "gfx_8_0", "smu_7_1_3", "dce_11_2")
-block_regs = dict((m, defines(os.path.join(hdr, m + "_d.h"))) for m in BLOCK_HEADERS)
-block_masks = dict((m, defines(os.path.join(hdr, m + "_sh_mask.h"))) for m in BLOCK_HEADERS)
+block_regs = dict((m, defines(where(m + "_d.h"))) for m in BLOCK_HEADERS)
+block_masks = dict((m, defines(where(m + "_sh_mask.h"))) for m in BLOCK_HEADERS)
 block_enums = {}
 for m in re.finditer(r"typedef enum (\w+) \{(.*?)\} \w+;", text_of("gfx_8_0_enum.h"), re.S):
     block_enums[m.group(1)] = dict((a, int(v, 0)) for a, v in re.findall(r"(\w+)\s*=\s*(0x[0-9a-fA-F]+|\d+)", m.group(2)))
@@ -2655,4 +2752,4 @@ for name in moved_files:
                 print("TYPED %s:%d: register %s is a number written in its place: name it through ../registers" % (name, number, first))
 hold("every register the engines' files read or write is named (%d accesses), none a number in its place" % accesses, literal, 0)
 print("the engines' registers: %d constants of the engines' files name a generated register, field or enum value; %d numbers held, %d wrong" % (len(named), held - names_before, bad - names_bad_before))
-sys.exit(1 if bad or rom_bad or wrong or display_bad else 0)
+sys.exit(1 if bad or rom_bad or wrong or display_bad or audio_bad else 0)
