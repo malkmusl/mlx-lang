@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Checked arithmetic on integers of 64 bits under --wide-overflow (spec
+# Checked arithmetic on integers of 64 bits and wider under --wide-overflow (spec
 # operators.xml, Arithmetic; compiler/selfhost/ir/lower.mlx,
 # emitArithmeticPolicy): tests/791_wide_overflow_runtime.mlx's values in
 # range in every mode and at every optimization level, and each of its
@@ -65,6 +65,15 @@ run() {
 run "the default" 0
 run "--wide-overflow=wrap" 0 --wide-overflow=wrap
 for level in -O0 -O1 -O2 -O3; do
+    run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
+done
+run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
+
+# Integers wider than a word (u128, i128, u100, i72): the same check,
+# worked out in the lowering (compiler/selfhost/ir/lowering/wide.mlx).
+test=793_wider_overflow_runtime
+run "the default" 0
+for level in -O0 -O2; do
     run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
 done
 run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off

@@ -166,8 +166,21 @@ the fixtures this page's sibling documents).
   a widening, a store or a call: `add(2147483647, 201)` of two `i32` used
   to come back as 2147483848, above the `i32` maximum, where only the
   unsigned types were checked (`tests/524_narrow_overflow_runtime.mlx`,
-  `tests/run_narrow_overflow.sh`). 64-bit arithmetic is not checked
-  yet: `i64`, `u64`, `isize` and `usize` wrap.
+  `tests/run_narrow_overflow.sh`).
+- **Integers of 64 bits and wider** (`i64`, `u64`, `isize`, `usize`, up
+  to `i128` and `u128`) wrap by default where the narrower ones trap. The
+  compiler's `--wide-overflow=trap` checks them as the spec asks: the
+  operation, then a jump on the processor's flags to one trap at the
+  function's end, which a crash report names "integer overflow" with the
+  function and the line; `--wide-overflow=report` says each overflowing
+  place once (the program's `mlxOverflowReport`, which `std.crash` and
+  the kernel have) and goes on with the wrapped result. x86_64 only.
+  The saturating `+| -| *| <<|` of 64-bit integers stop at their bounds
+  at run time as at compile time (`tests/790_wide_saturating_runtime.mlx`);
+  those of the types wider than a word are not written yet (the compiler
+  refuses them). (`tests/791_wide_overflow_runtime.mlx`,
+  `tests/793_wider_overflow_runtime.mlx`, `tests/run_wide_overflow.sh`;
+  docs/internals/compiler-spec-mismatches.md, OPS-2.)
 - **Division by zero** follows the same safe-trap/comptime-compile-error
   split as checked overflow.
 

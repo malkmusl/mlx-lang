@@ -104,8 +104,16 @@ until its cost is accepted.
                                   mlxOverflowReport with its place and the
                                   arithmetic goes on wrapped
 
-x86_64 only (the option is refused for other targets); u128 and i128 are
-not checked in any mode. `+% -% *%` never check. Indexing a many-pointer
+x86_64 only (the option is refused for other targets). Integers of 65 to
+128 bits are checked in the same two modes: the lowering works the
+overflow out of the operands and the result as a word of 1 or 0
+(compiler/selfhost/ir/lowering/wide.mlx `overflow`) and subtracts it from
+0 as a checked 64-bit subtraction, so the trap, the report and the place
+are the 64-bit ones' (lower.mlx `emitWideOverflow`); the product of two
+words widened without a sign into 128 bits is not checked, it always
+fits; their signed / of the smallest value by -1 is checked in report
+mode too (their division is the compiler's own loop and does not fault).
+`+% -% *%` never check. Indexing a many-pointer
 (`p[i]`, `p + i`) is address arithmetic and is not checked in any mode.
 
 The code: the operation itself, then `jo` (signed) or `jc` (unsigned) to
@@ -129,7 +137,8 @@ proven_checks.mlx: known bits of the operands, a value under its own
 test, a counter in memory stepped under its test); without --quiet the
 compiler says how many it made and how many it proved.
 
-Tests: tests/791_wide_overflow_runtime.mlx and
+Tests: tests/791_wide_overflow_runtime.mlx,
+tests/793_wider_overflow_runtime.mlx (u128, i128, u100, i72) and
 tests/792_wide_overflow_proven_runtime.mlx with tests/run_wide_overflow.sh
 (every case traps in trap mode at -O0 to -O3 and goes on in the default;
 each proof next to a neighbour that still traps), tools/check_overflow_report.sh
