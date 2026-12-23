@@ -7,6 +7,12 @@
 
 namespace WebCore {
 
+// The largest animation: a canvas as large as a picture of 8K video. Some
+// five of its canvases are there while it plays (the decoder's two, the
+// frames that are shown and to come), and a file of a few hundred bytes may
+// claim one of 2 GB.
+static constexpr uint64_t mostAnimatedPixels = 1 << 25;
+
 MlxImageDecoder::MlxImageDecoder(uint32_t format, ASCIILiteral extension, AlphaOption alphaOption, GammaAndColorProfileOption gammaAndColorProfileOption)
     : ScalableImageDecoder(alphaOption, gammaAndColorProfileOption)
     , m_format(format)
@@ -28,6 +34,10 @@ void MlxImageDecoder::tryDecodeSize(bool allDataReceived)
     if (known == 1 && !allDataReceived)
         return;
     if (known != 2 || facts.width > static_cast<size_t>(std::numeric_limits<int>::max()) || facts.height > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        setFailed();
+        return;
+    }
+    if (facts.animated && static_cast<uint64_t>(facts.width) * facts.height > mostAnimatedPixels) {
         setFailed();
         return;
     }

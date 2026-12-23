@@ -30,6 +30,16 @@ def quarters(width, height, see_through=True):
     return ground.convert("RGB")
 
 
+def vast(animation, out):
+    """The animation, whose header (VP8X) now claims 6000 x 6000 pixels."""
+    with open(animation, "rb") as file:
+        whole = bytearray(file.read())
+    assert whole[12:16] == b"VP8X"
+    whole[24:30] = 2 * (6000 - 1).to_bytes(3, "little")
+    with open(out, "wb") as file:
+        file.write(whole)
+
+
 def main():
     os.makedirs(SITE, exist_ok=True)
 
@@ -50,6 +60,7 @@ def main():
     quarters(48, 48).save(path("icon.ico"), sizes=[(16, 16), (48, 48)])
     frames = [Image.new("RGB", (64, 64), colour) for colour in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
     frames[0].save(path("moving.webp"), save_all=True, append_images=frames[1:], duration=60, loop=0, lossless=True)
+    vast(path("moving.webp"), path("vast.webp"))
     quarters(900, 600).save(path("large.webp"), lossless=True, exact=True)
     quarters(900, 600, False).save(path("large.jpg"), quality=60)
     with open(path("large.jpg"), "rb") as file:
