@@ -1722,6 +1722,17 @@ fits_generic_arguments() {
     return $ok
 }
 
+# Whether $1 has inline assembly (spec/00-language/asm.xml): operands of
+# every class and kind, a text that takes the arena's registers under
+# signals, narrow results and flags, and a register a text writes and
+# does not name refused at its line (MLX-E8012).
+assembles_texts() {
+    local output
+    passes_tests "$1" 900_asm_operands_runtime 909_asm_arena_signal_runtime 918_asm_narrow_results_runtime || return 1
+    output=$("$1" --quiet tests/asm/effects.mlx -o /dev/null 2>&1) && return 1
+    grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1824,6 +1835,7 @@ probes=(
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
     "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
+    "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
