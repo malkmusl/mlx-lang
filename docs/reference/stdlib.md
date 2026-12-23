@@ -2378,7 +2378,9 @@ examples among others.
 std.crypto against its standards' vectors in `362_crypto_symmetric_runtime.mlx`
 (HMAC, HKDF, PBKDF2, AES, GCM, key wrap, ChaCha20-Poly1305) and
 `363_crypto_public_key_runtime.mlx` (X25519, Ed25519, ECDSA and ECDH on P-256,
-P-384 and P-521); std.asn1 and std.x509 on a small PKI in
+P-384 and P-521); its two implementations, the processor's and Mlx's,
+against each other in `840_crypto_machine_runtime.mlx` ("What the processor
+does itself" below); std.asn1 and std.x509 on a small PKI in
 `364_x509_runtime.mlx`, and on chains as servers send them (a root's
 cross-signed copy, expired, after the root's intermediate; two
 intermediates of one name, the first leading nowhere; a root's
@@ -2421,7 +2423,43 @@ worked out and p q = n checked; 6 KB, kept where it was initialized):
 and `generateKey(key, allocator, bits, e)`. The private operation runs
 by the CRT on std.crypto.bignum and its result is checked with e before
 it is given out. Test 384 checks the arithmetic and signatures and
-ciphers against values Python computed, and a generated key.
+ciphers against values Python computed, and a generated key. A
+`PublicKey`'s numbers are on the heap: `publicKeyDeinit` (and
+`privateKeyDeinit`, for the public part too) gives them back.
+
+### What the processor does itself (`std.crypto.machine`)
+
+On x86-64 the products modulo P-256's and P-384's primes, 2^255 - 19 and
+any odd number, AES, GHASH, ChaCha20, Poly1305 and SHA-1/2 are there in
+the processor's own instructions as well as in Mlx. Which of them run is
+asked of the processor once (`machine.has`): `WORDS` every x86-64 has,
+`SHUFFLE` (SSSE3), `AES` (AES-NI and PCLMULQDQ) and `SHA` most; elsewhere,
+and on other processors, the Mlx code runs, with the same results.
+`machine.limit` turns features off, for tests.
+
+Mlx has no inline assembly. The functions are written in
+`tools/crypto/*.s`; `tools/crypto/generate.py` writes their bytes into
+`std/src/crypto/x86_64/*.mlx` as string literals, which a program keeps
+beside its code, in memory that may be read and run and not written, and
+they are called where they lie. GNU as is needed only to change them, not
+to build anything; `tools/check_crypto.sh` compares what is checked in
+with its sources. They work on memory of std.crypto.machine's own (eight
+areas of 12 KiB, `take` and `give`, wiped when they are given back), and a
+thread that finds none free yields until one is.
+
+What is done with a secret takes the same steps and reads the same memory
+whatever the secret is, in both (AES without the processor's instructions
+is bitsliced). The curves' functions look at a secret only to refuse it: a
+scalar or nonce of 0 or not below the order, a product at infinity, r or s
+of 0. What verifies public values may look at them.
+
+`tools/check_crypto.sh` asks tests/support/crypto_answers.mlx thousands of
+questions, with the processor's instructions and without, and compares
+with OpenSSL (Python's cryptography) and, with `--wycheproof DIRECTORY`,
+with Project Wycheproof's vectors. It also runs
+tests/support/crypto_secrets.mlx under valgrind, which takes the secrets
+for undefined memory and so reports every branch and every address made of
+one: only the refusals above may be found.
 
 ## HTTP (`std.http.*`)
 

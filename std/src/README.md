@@ -94,8 +94,8 @@ and the output order (test 418 on WebKit's test.mp4). Frames only.
 `flate/gzip.mlx` (`std.flate.gzip`) reads and writes gzip files in
 pieces for Mlx programs, what zlib's gz* functions do (test 385).
 
-`crypto/` (`std.crypto.*`) is what TLS and WebCrypto compute with, all
-in Mlx and constant time where a secret is involved: `crypto/hash.mlx`
+`crypto/` (`std.crypto.*`) is what TLS and WebCrypto compute with,
+constant time where a secret is involved: `crypto/hash.mlx`
 (SHA-1/2 behind one state, HMAC, HKDF), `crypto/gcm.mlx` (AES-GCM),
 `crypto/chacha.mlx` (ChaCha20, Poly1305, their AEAD),
 `crypto/bignum.mlx` (Montgomery arithmetic up to 4096 bits),
@@ -104,8 +104,15 @@ allocator's memory, division, gcd, inverses, `powm`, primes found; test
 384), `crypto/rsa.mlx` (PKCS #1 v1.5 and PSS verification; with a
 private key, both signatures, PKCS #1 v1.5 and OAEP encryption and
 decryption by the CRT, key generation; test 384), `crypto/ecc.mlx`
-(P-256 and P-384: ECDSA, ECDH) and `crypto/curve25519.mlx` (X25519,
-Ed25519). `asn1.mlx` (`std.asn1`) reads DER; `x509.mlx` (`std.x509`)
+(P-256, P-384 and P-521: ECDSA, ECDH) and `crypto/curve25519.mlx`
+(X25519, Ed25519). All of it is in Mlx; what takes the time (products
+modulo a number, AES, GHASH, ChaCha20, Poly1305, SHA-1/2) is on x86-64
+in the processor's own instructions as well, chosen when the program runs
+by what the processor has: `crypto/machine.mlx`, which calls the machine
+code `tools/crypto/generate.py` wrote into `crypto/x86_64/` from
+`tools/crypto/*.s` where it lies among the program's literals. Test 840
+compares the two; `tools/check_crypto.sh` compares both with OpenSSL and,
+given them, Project Wycheproof's vectors. `asn1.mlx` (`std.asn1`) reads DER; `x509.mlx` (`std.x509`)
 parses certificates, verifies chains against a trust store (the system's
 CA bundle) and hostnames (RFC 6125), and asks a fetcher its caller
 gives for an issuer the server left out (`verifyFetching`; tests 558
