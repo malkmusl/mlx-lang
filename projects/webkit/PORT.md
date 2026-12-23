@@ -1269,9 +1269,9 @@ loop, and says how a page is painted before each rendering update
 (`keepDark` in `triggerRenderingUpdate`), so that a new document's first
 frame is painted right.
 
-**The moon.** A page of which at least a hundredth was changed
-(`MlxDarkPage::darkened`) has a moon in the toolbar, right of the
-address. A click leaves the site as it is, the moon then an outline; the
+**The moon.** A page of which something is changed that one sees
+(`MlxDarkPage::darkened`, 0.2 percent of it: one light card on a long
+dark page) has a moon in the toolbar, right of the address. A click leaves the site as it is, the moon then an outline; the
 next darkens it again. Both hold at once, without a reload, and are kept
 in voyager.conf.
 
