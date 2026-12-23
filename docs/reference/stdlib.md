@@ -2617,7 +2617,9 @@ server that chose a protocol by ALPN. std.http's connections ask for it.
 
 Tests `831_tls_sessions_runtime.mlx` (the table) and
 `832_tls_resumed_runtime.mlx` (against std.tls.server and answers made by
-hand); `tools/check_tls.sh` against OpenSSL.
+hand); `833_http_engine_resumed_runtime.mlx` (std.http.engine's
+connections, for one partition and another); `tools/check_tls.sh` against
+OpenSSL.
 
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
