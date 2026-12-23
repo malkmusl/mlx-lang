@@ -977,6 +977,7 @@ run 920_asm_macros_runtime "@asm's macros: .macro, .rept, .irp, .set and .if mak
 run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
 run 922_asm_vector_results_runtime "results of an @asm in several vector registers at once"
 run 923_asm_numbers_runtime "the numbers of an @asm's text, from -2^63 to 2^64 - 1: constants of u64, comparisons, quotients"
+run 924_asm_instances_runtime "the instances of a generic function with an @asm, and what a text may lean on around it"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
 # skipped, as tests/run_vulkan.sh skips what needs lavapipe.

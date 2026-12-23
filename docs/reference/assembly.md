@@ -390,3 +390,4 @@ reads and writes what the assembler says of it.
 | `tests/921_asm_page_runtime.mlx` | this page's examples and the specification's |
 | `tests/922_asm_vector_results_runtime.mlx` | results in several vector registers at once |
 | `tests/923_asm_numbers_runtime.mlx` | the numbers of a text up to the limits of 64 bits |
+| `tests/924_asm_instances_runtime.mlx` | the instances of a generic function, and what a text may lean on around it |
