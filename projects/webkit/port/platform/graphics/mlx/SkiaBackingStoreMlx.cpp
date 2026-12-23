@@ -13,6 +13,7 @@
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
 #include "CoordinatedTileBuffer.h"
+#include "port/embed/MlxCardCanvas.h"
 #include "SkiaDamageRegion.h"
 #include "SkiaUtilities.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -20,6 +21,7 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkImage.h>
 #include <skia/core/SkPixmap.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include <wtf/HashMap.h>
 #include <wtf/TZoneMallocInlines.h>
 
 namespace WebCore {
@@ -171,6 +173,24 @@ void SkiaBackingStore::Tile::processPendingUpdateIfNeeded()
     m_pendingUpdates.clear();
 }
 
+// What was painted into a tile's surface since its last image (that
+// image's id, and the rows): a compositor on the card uploads only those
+// of the next one (MlxCardCanvas.h). By the surface, on the compositor's
+// thread, from the painting to the next image.
+struct MlxPaintedSince {
+    uint32_t image;
+    int top;
+    int bottom;
+};
+
+static HashMap<const SkSurface*, MlxPaintedSince>& paintedSince()
+{
+    static thread_local HashMap<const SkSurface*, MlxPaintedSince>* surfaces;
+    if (!surfaces)
+        surfaces = new HashMap<const SkSurface*, MlxPaintedSince>;
+    return *surfaces;
+}
+
 // The surface that a part of the tile is painted into: of the tile's SIZE,
 // opaque when the BUFFER is, with what the tile shows so far.
 void SkiaBackingStore::Tile::ensureTexture(const IntSize& size, CoordinatedTileBuffer& buffer)
@@ -179,18 +199,24 @@ void SkiaBackingStore::Tile::ensureTexture(const IntSize& size, CoordinatedTileB
     // would keep the old pixels, a copy of them all.)
     auto shown = std::exchange(m_cachedImage, nullptr);
     auto alpha = buffer.supportsAlpha() ? kPremul_SkAlphaType : kOpaque_SkAlphaType;
-    if (m_surface && m_surface->width() == size.width() && m_surface->height() == size.height() && m_surface->imageInfo().alphaType() == alpha)
+    if (m_surface && m_surface->width() == size.width() && m_surface->height() == size.height() && m_surface->imageInfo().alphaType() == alpha) {
+        if (shown)
+            paintedSince().set(m_surface.get(), MlxPaintedSince { shown->uniqueID(), size.height(), 0 });
         return;
+    }
     auto info = SkImageInfo::Make(size.width(), size.height(), kBGRA_8888_SkColorType, alpha, SkColorSpace::MakeSRGB());
     m_surface = SkSurfaces::Raster(info);
     if (!m_surface)
         return;
     // (A whole buffer that was the tile until now.)
     SkPixmap pixels;
-    if (shown && shown->peekPixels(&pixels) && pixels.info() == info)
+    if (shown && shown->peekPixels(&pixels) && pixels.info() == info) {
         m_surface->writePixels(pixels, 0, 0);
-    else
+        paintedSince().set(m_surface.get(), MlxPaintedSince { shown->uniqueID(), size.height(), 0 });
+    } else {
         m_surface->getCanvas()->clear(SkColors::kTransparent);
+        paintedSince().remove(m_surface.get());
+    }
 }
 
 // An image of BUFFER's PIXELS themselves, which keeps the buffer. Nobody
@@ -234,14 +260,23 @@ void SkiaBackingStore::Tile::update(const IntRect& dirtyRect, const IntRect& til
         }
     }
     ensureTexture(tileRect.size(), buffer);
-    if (m_surface)
-        m_surface->writePixels(pixels, dirtyRect.x(), dirtyRect.y());
+    if (!m_surface)
+        return;
+    m_surface->writePixels(pixels, dirtyRect.x(), dirtyRect.y());
+    auto since = paintedSince().find(m_surface.get());
+    if (since != paintedSince().end()) {
+        since->value.top = std::min(since->value.top, dirtyRect.y());
+        since->value.bottom = std::max(since->value.bottom, dirtyRect.y() + size.height());
+    }
 }
 
 sk_sp<SkImage> SkiaBackingStore::Tile::image() const
 {
-    if (!m_cachedImage && m_surface)
+    if (!m_cachedImage && m_surface) {
         m_cachedImage = m_surface->makeImageSnapshot();
+        if (auto since = paintedSince().take(m_surface.get()); since.image && m_cachedImage)
+            mlxCardImageFollows(since.image, m_cachedImage->uniqueID(), since.top, since.bottom);
+    }
     return m_cachedImage;
 }
 

@@ -1,0 +1,614 @@
+// Descriptor sets as a program hands them to the driver
+// (projects/brix/vulkan/pipeline.mlx, commands.mlx), 64 by 64 pixels:
+//
+// - 10: uniform buffers in sets 0 to 3, two of them dynamic, an empty set
+//   between; the dynamic offsets of each draw, a set bound again with other
+//   ones, a set kept when a pipeline of a compatible layout is bound;
+// - 20: two hundred draws, each with an offset of its own (the moved sets
+//   take blocks of the command buffer's);
+// - 30: a set written between two submits, a copy of a descriptor, a write
+//   that runs from a binding into the next one, an update template;
+// - 40: a pool that is full, reset, sets freed one by one;
+// - 50: textures: a combined image sampler nearest and linear, the four
+//   ways to go on past the edge, an image drawn to before, one of each
+//   format, one the next draw changes.
+//
+// On the host card; the same on lavapipe with VK_DRIVER_FILES
+// (tests/support/vulkan_scene.mlx).
+const std = @import("std")
+const vk = @import("std.vulkan")
+const scene = @import("./support/vulkan_scene.mlx")
+const shaders = @import("./support/spirv/scene_shaders.mlx")
+
+const check = scene.check
+const S: u32 = 64
+
+var colour: scene.Image = undefined
+var back: scene.Buffer = undefined
+var pass: vk.RenderPass = 0
+var frame: vk.Framebuffer = 0
+var uniforms: scene.Buffer = undefined
+const BLACK: scene.Clear = scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.0, 1.0 }, .depth = 0.0, .stencil = 0 }
+
+fn begin() -> void {
+    scene.begin()
+    scene.beginPass(scene.cb, pass, frame, S, S, BLACK, vk.SubpassContents.inline_)
+}
+
+fn finish(number: u8, tolerance: u32) -> void {
+    scene.endPass()
+    scene.readBack(&colour, &back, false)
+    check(number, scene.submit() == vk.Result.success)
+    check(number + 1, scene.matches(&colour, &back, tolerance))
+}
+
+const Slot = struct { binding: u32, kind: vk.DescriptorType, count: u32 }
+
+fn setLayout(slots: []const Slot) -> vk.DescriptorSetLayout {
+    var bindings: [8]vk.DescriptorSetLayoutBinding = undefined
+    var k: usize = 0
+    while k < slots.length {
+        bindings[k] = vk.DescriptorSetLayoutBinding.init()
+        bindings[k].binding = slots[k].binding
+        bindings[k].descriptorType = slots[k].kind
+        bindings[k].descriptorCount = slots[k].count
+        bindings[k].stageFlags = vk.SHADER_STAGE_FRAGMENT_BIT
+        k += 1
+    }
+    var info = vk.DescriptorSetLayoutCreateInfo.init()
+    info.bindingCount = @intCast(u32, slots.length)
+    info.pBindings = &bindings
+    var made: vk.DescriptorSetLayout = 0
+    _ = vk.createDescriptorSetLayout(&scene.dc, scene.device, &info, null, &made)
+    return made
+}
+
+fn poolOf(sets: u32, flags: u32) -> vk.DescriptorPool {
+    var sizes: [3]vk.DescriptorPoolSize = undefined
+    const kinds = [3]vk.DescriptorType{ vk.DescriptorType.uniformBuffer, vk.DescriptorType.uniformBufferDynamic, vk.DescriptorType.combinedImageSampler }
+    var k: usize = 0
+    while k < 3 {
+        sizes[k] = vk.DescriptorPoolSize.init()
+        sizes[k].type_ = kinds[k]
+        sizes[k].descriptorCount = 4 * sets
+        k += 1
+    }
+    var info = vk.DescriptorPoolCreateInfo.init()
+    info.flags = flags
+    info.maxSets = sets
+    info.poolSizeCount = 3
+    info.pPoolSizes = &sizes
+    var made: vk.DescriptorPool = 0
+    _ = vk.createDescriptorPool(&scene.dc, scene.device, &info, null, &made)
+    return made
+}
+
+fn setOf(pool: vk.DescriptorPool, layout: vk.DescriptorSetLayout) -> vk.DescriptorSet {
+    var info = vk.DescriptorSetAllocateInfo.init()
+    info.descriptorPool = pool
+    info.descriptorSetCount = 1
+    info.pSetLayouts = unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &layout) }
+    var made: vk.DescriptorSet = 0
+    if vk.allocateDescriptorSets(&scene.dc, scene.device, &info, unsafe { @ptrCast([*]vk.DescriptorSet, &made) }) != vk.Result.success { return 0 }
+    return made
+}
+
+fn uniformAt(offset: u64) -> vk.DescriptorBufferInfo {
+    var b = vk.DescriptorBufferInfo.init()
+    b.buffer = uniforms.handle
+    b.offset = offset
+    b.range = 32
+    return b
+}
+
+fn writeUniform(set: vk.DescriptorSet, binding: u32, kind: vk.DescriptorType, offset: u64) -> void {
+    const b = uniformAt(offset)
+    var w = vk.WriteDescriptorSet.init()
+    w.dstSet = set
+    w.dstBinding = binding
+    w.descriptorCount = 1
+    w.descriptorType = kind
+    w.pBufferInfo = unsafe { @ptrCast([*]const vk.DescriptorBufferInfo, &b) }
+    vk.updateDescriptorSets(&scene.dc, scene.device, 1, unsafe { @ptrCast([*]const vk.WriteDescriptorSet, &w) }, 0, null)
+}
+
+// The vec4 at the byte `offset` of the uniforms, in 255ths.
+fn uniform(offset: usize, r: u32, g: u32, b: u32, a: u32) -> void {
+    const f = scene.floatsOf(&uniforms)
+    f[offset / 4] = @floatFromInt(f32, r) / 255.0
+    f[offset / 4 + 1] = @floatFromInt(f32, g) / 255.0
+    f[offset / 4 + 2] = @floatFromInt(f32, b) / 255.0
+    f[offset / 4 + 3] = @floatFromInt(f32, a) / 255.0
+}
+
+fn bind(layout: vk.PipelineLayout, first: u32, sets: []const vk.DescriptorSet, offsets: []const u32) -> void { vk.cmdBindDescriptorSets(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, layout, first, @intCast(u32, sets.length), sets.pointer, @intCast(u32, offsets.length), offsets.pointer) }
+
+const UNIFORM: vk.DescriptorType = vk.DescriptorType.uniformBuffer
+const DYNAMIC: vk.DescriptorType = vk.DescriptorType.uniformBufferDynamic
+
+fn fourSets() -> void {
+    scene.vertexCount = 0
+    const none = [0]Slot{}
+    const one = [1]Slot{Slot.{ .binding = 0, .kind = UNIFORM, .count = 1 }}
+    const moving = [2]Slot{ Slot.{ .binding = 0, .kind = DYNAMIC, .count = 1 }, Slot.{ .binding = 1, .kind = DYNAMIC, .count = 1 } }
+    const last = [2]Slot{ Slot.{ .binding = 4, .kind = UNIFORM, .count = 1 }, Slot.{ .binding = 1, .kind = UNIFORM, .count = 1 } }
+    const layouts = [4]vk.DescriptorSetLayout{ setLayout(one[0..]), setLayout(moving[0..]), setLayout(none[0..]), setLayout(last[0..]) }
+    const layout = scene.layoutOf(&layouts, 4)
+    const pool = poolOf(8, 0)
+    const sets = [4]vk.DescriptorSet{ setOf(pool, layouts[0]), setOf(pool, layouts[1]), setOf(pool, layouts[2]), setOf(pool, layouts[3]) }
+    check(10, layout != 0 && pool != 0 && sets[0] != 0 && sets[1] != 0 && sets[2] != 0 && sets[3] != 0)
+    writeUniform(sets[0], 0, UNIFORM, 0)
+    writeUniform(sets[1], 0, DYNAMIC, 256)
+    writeUniform(sets[1], 1, DYNAMIC, 512)
+    writeUniform(sets[3], 1, UNIFORM, 1024)
+    writeUniform(sets[3], 4, UNIFORM, 1280)
+    uniform(0, 1, 0, 0, 0)
+    uniform(256, 0, 2, 0, 0)
+    uniform(512, 0, 0, 4, 0)
+    uniform(768, 0, 0, 0, 8)
+    uniform(1024, 16, 0, 0, 0)
+    uniform(1280, 0, 32, 0, 0)
+    uniform(1536, 0, 0, 64, 0)
+    var p = scene.pipe(pass)
+    p.layout = layout
+    p.fragment = shaders.Kind.sums
+    shaders.place(&p.places, 0, 0)
+    shaders.place(&p.places, 1, 0)
+    shaders.place(&p.places, 1, 1)
+    shaders.place(&p.places, 3, 1)
+    shaders.place(&p.places, 3, 4)
+    const all = scene.pipeline(&p)
+    // (a pipeline that reads one of them alone, of the same layout)
+    p.places = shaders.noPlaces()
+    shaders.place(&p.places, 1, 1)
+    const few = scene.pipeline(&p)
+    check(11, all != 0 && few != 0)
+    var k: usize = 0
+    while k < 4 {
+        const x = @floatFromInt(f32, 16 * k)
+        _ = scene.rectangle(x, 0.0, x + 16.0, 64.0, 0.5, 0.0, 0.0, 0.0, 0.0, false)
+        k += 1
+    }
+    begin()
+    scene.use(scene.cb, all, S, S)
+    const zeros = [2]u32{ 0, 0 }
+    bind(layout, 0, sets[0..], zeros[0..])
+    scene.draw(scene.cb, 0, 6)
+    // 256 + 512 and 512 + 256
+    const moved = [2]u32{ 512, 256 }
+    bind(layout, 1, sets[1..2], moved[0..])
+    scene.draw(scene.cb, 6, 6)
+    // the other pipeline: the sets stay
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, few)
+    scene.draw(scene.cb, 12, 6)
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, all)
+    const other = [2]u32{ 0, 1024 }
+    bind(layout, 1, sets[1..2], other[0..])
+    scene.draw(scene.cb, 18, 6)
+    scene.expect(64, 0, 0, 0, 255)
+    scene.paint(0, 0, 16, 64, 17, 34, 4, 0)
+    scene.paint(16, 0, 32, 64, 17, 32, 0, 8)
+    scene.wanted[scene.wantedAt(16, 0)] = 17
+    var y: usize = 0
+    while y < 64 {
+        var x: usize = 16
+        while x < 32 {
+            // (768 twice: the alpha 8 and 8)
+            scene.put(x, y, 17, 32, 0, 16)
+            x += 1
+        }
+        y += 1
+    }
+    scene.paint(32, 0, 48, 64, 0, 0, 0, 8)
+    scene.paint(48, 0, 64, 64, 17, 34, 64, 0)
+    finish(12, 0)
+    // Two hundred draws, a pixel wide and 20 high each, the first dynamic
+    // offset their own.
+    scene.vertexCount = 0
+    k = 0
+    while k < 200 {
+        const x = @floatFromInt(f32, k % 64)
+        const y0 = @floatFromInt(f32, k / 64 * 16)
+        _ = scene.rectangle(x, y0, x + 1.0, y0 + 16.0, 0.5, 0.0, 0.0, 0.0, 0.0, false)
+        uniform(2048 + 256 * k, @intCast(u32, k), @intCast(u32, 255 - k), 7, 0)
+        k += 1
+    }
+    writeUniform(sets[1], 0, DYNAMIC, 2048)
+    begin()
+    scene.use(scene.cb, all, S, S)
+    bind(layout, 0, sets[0..], zeros[0..])
+    k = 0
+    scene.expect(64, 0, 0, 0, 255)
+    while k < 200 {
+        const offsets = [2]u32{ @intCast(u32, 256 * k), 256 }
+        bind(layout, 1, sets[1..2], offsets[0..])
+        scene.draw(scene.cb, @intCast(u32, 6 * k), 6)
+        const green = 255 - k + 32
+        scene.paint(k % 64, k / 64 * 16, k % 64 + 1, k / 64 * 16 + 16, @intCast(u8, k + 17), if green > 255 { 255 } else { @intCast(u8, green) }, 7, 8)
+        k += 1
+    }
+    finish(20, 0)
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    k = 0
+    while k < 4 {
+        vk.destroyDescriptorSetLayout(&scene.dc, scene.device, layouts[k], null)
+        k += 1
+    }
+    scene.dropPipeline(all)
+    scene.dropPipeline(few)
+}
+
+fn updates() -> void {
+    scene.vertexCount = 0
+    const slots = [3]Slot{ Slot.{ .binding = 0, .kind = UNIFORM, .count = 1 }, Slot.{ .binding = 1, .kind = UNIFORM, .count = 1 }, Slot.{ .binding = 2, .kind = UNIFORM, .count = 1 } }
+    const setLayout_ = setLayout(slots[0..])
+    const layout = scene.layoutOf(unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout_) }, 1)
+    const pool = poolOf(3, vk.DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT)
+    var sets = [3]vk.DescriptorSet{ setOf(pool, setLayout_), setOf(pool, setLayout_), setOf(pool, setLayout_) }
+    check(30, layout != 0 && sets[0] != 0 && sets[1] != 0 && sets[2] != 0)
+    uniform(0, 10, 0, 0, 0)
+    uniform(256, 0, 20, 0, 0)
+    uniform(512, 0, 0, 30, 0)
+    uniform(768, 40, 40, 0, 0)
+    uniform(1024, 0, 0, 0, 50)
+    // One write over the three bindings.
+    const three = [3]vk.DescriptorBufferInfo{ uniformAt(0), uniformAt(256), uniformAt(512) }
+    var w = vk.WriteDescriptorSet.init()
+    w.dstSet = sets[0]
+    w.dstBinding = 0
+    w.descriptorCount = 3
+    w.descriptorType = UNIFORM
+    w.pBufferInfo = &three
+    vk.updateDescriptorSets(&scene.dc, scene.device, 1, unsafe { @ptrCast([*]const vk.WriteDescriptorSet, &w) }, 0, null)
+    // The second: a copy of two of them, one written.
+    var c = vk.CopyDescriptorSet.init()
+    c.srcSet = sets[0]
+    c.srcBinding = 1
+    c.dstSet = sets[1]
+    c.dstBinding = 0
+    c.descriptorCount = 2
+    vk.updateDescriptorSets(&scene.dc, scene.device, 0, null, 1, unsafe { @ptrCast([*]const vk.CopyDescriptorSet, &c) })
+    writeUniform(sets[1], 2, UNIFORM, 1024)
+    // The third: a template.
+    var entry = vk.DescriptorUpdateTemplateEntry.init()
+    entry.dstBinding = 0
+    entry.descriptorCount = 3
+    entry.descriptorType = UNIFORM
+    entry.offset = 8
+    entry.stride = 40
+    var info = vk.DescriptorUpdateTemplateCreateInfo.init()
+    info.descriptorUpdateEntryCount = 1
+    info.pDescriptorUpdateEntries = unsafe { @ptrCast([*]const vk.DescriptorUpdateTemplateEntry, &entry) }
+    info.templateType = vk.DescriptorUpdateTemplateType.descriptorSet
+    info.descriptorSetLayout = setLayout_
+    var template: vk.DescriptorUpdateTemplate = 0
+    check(31, vk.createDescriptorUpdateTemplate(&scene.dc, scene.device, &info, null, &template) == vk.Result.success)
+    var data: [16]u64 = undefined
+    const offsets = [3]u64{ 768, 512, 1024 }
+    var k: usize = 0
+    while k < 3 {
+        data[1 + 5 * k] = uniforms.handle
+        data[2 + 5 * k] = offsets[k]
+        data[3 + 5 * k] = 32
+        k += 1
+    }
+    vk.updateDescriptorSetWithTemplate(&scene.dc, scene.device, sets[2], template, unsafe { @ptrCast(*const anyopaque, &data) })
+    vk.destroyDescriptorUpdateTemplate(&scene.dc, scene.device, template, null)
+    var p = scene.pipe(pass)
+    p.layout = layout
+    p.fragment = shaders.Kind.sums
+    shaders.place(&p.places, 0, 0)
+    shaders.place(&p.places, 0, 1)
+    shaders.place(&p.places, 0, 2)
+    const pipe = scene.pipeline(&p)
+    k = 0
+    while k < 3 {
+        const x = @floatFromInt(f32, 20 * k)
+        _ = scene.rectangle(x, 0.0, x + 20.0, 64.0, 0.5, 0.0, 0.0, 0.0, 0.0, false)
+        k += 1
+    }
+    var turn: u8 = 0
+    while turn < 2 {
+        begin()
+        scene.use(scene.cb, pipe, S, S)
+        k = 0
+        while k < 3 {
+            bind(layout, 0, sets[k..k + 1], sets_none[0..])
+            scene.draw(scene.cb, @intCast(u32, 6 * k), 6)
+            k += 1
+        }
+        scene.expect(64, 0, 0, 0, 255)
+        scene.paint(0, 0, 20, 64, if turn == 0 { 10 } else { 50 }, if turn == 0 { 20 } else { 60 }, 30, 0)
+        scene.paint(20, 0, 40, 64, 0, 20, 30, 50)
+        scene.paint(40, 0, 60, 64, 40, 40, 30, 50)
+        finish(32 + 2 * turn, 0)
+        // (the submit is done: the first set's first binding anew; 10 more)
+        uniform(1280, 50, 40, 0, 0)
+        writeUniform(sets[0], 0, UNIFORM, 1280)
+        turn += 1
+    }
+    // The pool is full; one freed makes room for one, a reset for all.
+    var info2 = vk.DescriptorSetAllocateInfo.init()
+    info2.descriptorPool = pool
+    info2.descriptorSetCount = 1
+    info2.pSetLayouts = unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout_) }
+    var extra: vk.DescriptorSet = 0
+    const into: [*]vk.DescriptorSet = unsafe { @ptrCast([*]vk.DescriptorSet, &extra) }
+    if scene.ours { check(40, vk.allocateDescriptorSets(&scene.dc, scene.device, &info2, into) == vk.Result.errorOutOfPoolMemory) }
+    check(41, vk.freeDescriptorSets(&scene.dc, scene.device, pool, 1, unsafe { @ptrCast([*]const vk.DescriptorSet, &sets[1]) }) == vk.Result.success)
+    check(42, vk.allocateDescriptorSets(&scene.dc, scene.device, &info2, into) == vk.Result.success)
+    check(43, vk.resetDescriptorPool(&scene.dc, scene.device, pool, 0) == vk.Result.success)
+    k = 0
+    while k < 3 {
+        check(44, vk.allocateDescriptorSets(&scene.dc, scene.device, &info2, into) == vk.Result.success)
+        k += 1
+    }
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    vk.destroyDescriptorSetLayout(&scene.dc, scene.device, setLayout_, null)
+    scene.dropPipeline(pipe)
+}
+
+const sets_none = [1]u32{0}
+
+// ---------------------------------------------------------------------------
+// Textures
+
+const T: usize = 16
+
+fn texel(x: usize, y: usize, c: usize) -> u32 { return @intCast(u32, (x * 15 + y * 5 * c + 40 * c) & 0xFF) }
+
+fn samplerOf(filter: vk.Filter, wrap: vk.SamplerAddressMode) -> vk.Sampler {
+    var info = vk.SamplerCreateInfo.init()
+    info.magFilter = filter
+    info.minFilter = filter
+    info.addressModeU = wrap
+    info.addressModeV = wrap
+    info.addressModeW = vk.SamplerAddressMode.repeat
+    info.maxLod = 0.25
+    info.borderColor = vk.BorderColor.floatTransparentBlack
+    var made: vk.Sampler = 0
+    _ = vk.createSampler(&scene.dc, scene.device, &info, null, &made)
+    return made
+}
+
+fn writeTexture(set: vk.DescriptorSet, sampler: vk.Sampler, view: vk.ImageView) -> void {
+    var i = vk.DescriptorImageInfo.init()
+    i.sampler = sampler
+    i.imageView = view
+    i.imageLayout = vk.ImageLayout.shaderReadOnlyOptimal
+    var w = vk.WriteDescriptorSet.init()
+    w.dstSet = set
+    w.dstBinding = 0
+    w.descriptorCount = 1
+    w.descriptorType = vk.DescriptorType.combinedImageSampler
+    w.pImageInfo = unsafe { @ptrCast([*]const vk.DescriptorImageInfo, &i) }
+    vk.updateDescriptorSets(&scene.dc, scene.device, 1, unsafe { @ptrCast([*]const vk.WriteDescriptorSet, &w) }, 0, null)
+}
+
+// The texel a coordinate past the edge means; 16: the border.
+fn wrapped(at: i64, wrap: usize) -> usize {
+    const n: i64 = 16
+    if wrap == 0 { return @intCast(usize, ((at % n) + n) % n) }
+    if wrap == 1 {
+        const m = ((at % (2 * n)) + 2 * n) % (2 * n)
+        return @intCast(usize, if m < n { m } else { 2 * n - 1 - m })
+    }
+    if at >= 0 && at < n { return @intCast(usize, at) }
+    if wrap == 2 { return if at < 0 { 0 } else { 15 } }
+    return 16
+}
+
+fn textures(format: vk.Format, number: u8) -> void {
+    scene.vertexCount = 0
+    const channels: usize = if format == vk.Format.r8Unorm { 1 } else { 4 }
+    const swapped = format == vk.Format.b8g8r8a8Unorm
+    const image = scene.image(format, 16, 16, vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+    const up = scene.buffer(1024, vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
+    var y: usize = 0
+    while y < T {
+        var x: usize = 0
+        while x < T {
+            var c: usize = 0
+            while c < channels {
+                scene.bytesOf(&up)[channels * (y * T + x) + (if swapped && c < 3 { 2 - c } else { c })] = @intCast(u8, texel(x, y, c))
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    const slot = [1]Slot{Slot.{ .binding = 0, .kind = vk.DescriptorType.combinedImageSampler, .count = 1 }}
+    const setLayout_ = setLayout(slot[0..])
+    const layout = scene.layoutOf(unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout_) }, 1)
+    const pool = poolOf(8, 0)
+    const wraps = [4]vk.SamplerAddressMode{ vk.SamplerAddressMode.repeat, vk.SamplerAddressMode.mirroredRepeat, vk.SamplerAddressMode.clampToEdge, vk.SamplerAddressMode.clampToBorder }
+    var samplers: [8]vk.Sampler = undefined
+    var sets: [8]vk.DescriptorSet = undefined
+    var k: usize = 0
+    while k < 8 {
+        samplers[k] = samplerOf(if k < 4 { vk.Filter.nearest } else { vk.Filter.linear }, wraps[k % 4])
+        sets[k] = setOf(pool, setLayout_)
+        check(number, samplers[k] != 0 && sets[k] != 0)
+        writeTexture(sets[k], samplers[k], image.view)
+        k += 1
+    }
+    var p = scene.pipe(pass)
+    p.layout = layout
+    p.fragment = shaders.Kind.textured
+    shaders.place(&p.places, 0, 0)
+    const pipe = scene.pipeline(&p)
+    check(number, pipe != 0 && image.view != 0)
+    // Eight squares of 16 by 32 pixels: the coordinates from -0.5 to 1.5
+    // over 16 pixels across (two texels a pixel), over 32 down (one).
+    k = 0
+    while k < 8 {
+        const x = @floatFromInt(f32, 16 * (k % 4))
+        const top = @floatFromInt(f32, 32 * (k / 4))
+        // (a quarter of a texel off, so that nearest has no tie)
+        scene.point(x, top, 0.5, -0.484375, -0.484375, 0.0, 0.0)
+        scene.point(x, top + 32.0, 0.5, -0.484375, 1.515625, 0.0, 0.0)
+        scene.point(x + 16.0, top + 32.0, 0.5, 1.515625, 1.515625, 0.0, 0.0)
+        scene.point(x + 16.0, top + 32.0, 0.5, 1.515625, 1.515625, 0.0, 0.0)
+        scene.point(x + 16.0, top, 0.5, 1.515625, -0.484375, 0.0, 0.0)
+        scene.point(x, top, 0.5, -0.484375, -0.484375, 0.0, 0.0)
+        k += 1
+    }
+    scene.begin()
+    scene.toFill(&image)
+    const region = scene.region(0, 0, 16, 16)
+    vk.cmdCopyBufferToImage(&scene.dc, scene.cb, up.handle, image.handle, vk.ImageLayout.transferDstOptimal, 1, unsafe { @ptrCast([*]const vk.BufferImageCopy, &region) })
+    scene.move(&image, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.shaderReadOnlyOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    scene.beginPass(scene.cb, pass, frame, S, S, BLACK, vk.SubpassContents.inline_)
+    scene.use(scene.cb, pipe, S, S)
+    k = 0
+    while k < 8 {
+        bind(layout, 0, sets[k..k + 1], sets_none[0..])
+        scene.draw(scene.cb, @intCast(u32, 6 * k), 6)
+        k += 1
+    }
+    scene.expect(64, 0, 0, 0, 255)
+    k = 0
+    while k < 8 {
+        y = 0
+        while y < 32 {
+            var x: usize = 0
+            while x < 16 {
+                // The texel's place in 256ths: u * 16 = (-0.484375 + (x +
+                // 0.5) / 8) * 16 = 2 x - 6.75; v * 16 = y - 7.25.
+                const u: i64 = 512 * @intCast(i64, x) - 1728
+                const v: i64 = 256 * @intCast(i64, y) - 1856
+                var c: usize = 0
+                while c < 4 {
+                    var value: i64 = 0
+                    if k < 4 {
+                        value = shown(channels, wrapped(u >> 8, k), wrapped(v >> 8, k), c) * 65536
+                    } else {
+                        const u0 = u - 128
+                        const v0 = v - 128
+                        const fu = u0 & 255
+                        const fv = v0 & 255
+                        const x0 = wrapped(u0 >> 8, k - 4)
+                        const x1 = wrapped((u0 >> 8) + 1, k - 4)
+                        const y0 = wrapped(v0 >> 8, k - 4)
+                        const y1 = wrapped((v0 >> 8) + 1, k - 4)
+                        value = (256 - fv) * ((256 - fu) * shown(channels, x0, y0, c) + fu * shown(channels, x1, y0, c)) + fv * ((256 - fu) * shown(channels, x0, y1, c) + fu * shown(channels, x1, y1, c))
+                    }
+                    scene.wanted[scene.wantedAt(x + 16 * (k % 4), y + 32 * (k / 4)) + c] = @intCast(u8, (value + 32768) >> 16)
+                    c += 1
+                }
+                x += 1
+            }
+            y += 1
+        }
+        k += 1
+    }
+    finish(number + 1, 2)
+    k = 0
+    while k < 8 {
+        vk.destroySampler(&scene.dc, scene.device, samplers[k], null)
+        k += 1
+    }
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    vk.destroyDescriptorSetLayout(&scene.dc, scene.device, setLayout_, null)
+    scene.dropPipeline(pipe)
+    scene.dropImage(&image)
+    scene.dropBuffer(&up)
+}
+
+// The channel as the shader has it: what the format lacks is 0, the alpha
+// 1; the transparent border 0 in all the format has.
+fn shown(channels: usize, x: usize, y: usize, c: usize) -> i64 {
+    if c >= channels { return if c == 3 { 255 } else { 0 } }
+    if x == 16 || y == 16 { return 0 }
+    return @intCast(i64, texel(x, y, c))
+}
+
+// An image drawn to and sampled in the next pass, twice.
+fn drawnTo() -> void {
+    scene.vertexCount = 0
+    const image = scene.image(vk.Format.r8g8b8a8Unorm, S, S, vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    const other = scene.framebuffer(pass, &image, null)
+    const slot = [1]Slot{Slot.{ .binding = 0, .kind = vk.DescriptorType.combinedImageSampler, .count = 1 }}
+    const setLayout_ = setLayout(slot[0..])
+    const layout = scene.layoutOf(unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout_) }, 1)
+    const pool = poolOf(1, 0)
+    const set = [1]vk.DescriptorSet{setOf(pool, setLayout_)}
+    const sampler = samplerOf(vk.Filter.linear, vk.SamplerAddressMode.clampToEdge)
+    writeTexture(set[0], sampler, image.view)
+    var p = scene.pipe(pass)
+    const plain = scene.pipeline(&p)
+    p.layout = layout
+    p.fragment = shaders.Kind.textured
+    shaders.place(&p.places, 0, 0)
+    const textured = scene.pipeline(&p)
+    check(60, image.view != 0 && other != 0 && plain != 0 && textured != 0)
+    const a = scene.rectangle(8.0, 8.0, 24.0, 24.0, 0.5, 0.2, 0.4, 0.6, 0.8, false)
+    const b = scene.rectangle(32.0, 32.0, 40.0, 48.0, 0.5, 1.0, 0.0, 0.0, 1.0, false)
+    // the image, upside down
+    const c = scene.vertexCount
+    scene.point(0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0)
+    scene.point(0.0, 64.0, 0.5, 0.0, 0.0, 0.0, 0.0)
+    scene.point(64.0, 64.0, 0.5, 1.0, 0.0, 0.0, 0.0)
+    scene.point(64.0, 64.0, 0.5, 1.0, 0.0, 0.0, 0.0)
+    scene.point(64.0, 0.0, 0.5, 1.0, 1.0, 0.0, 0.0)
+    scene.point(0.0, 0.0, 0.5, 0.0, 1.0, 0.0, 0.0)
+    scene.begin()
+    var turn: usize = 0
+    while turn < 2 {
+        scene.beginPass(scene.cb, pass, other, S, S, scene.Clear.{ .colour = [4]f32{ 0.0, 0.2, 0.0, 1.0 }, .depth = 0.0, .stencil = 0 }, vk.SubpassContents.inline_)
+        scene.use(scene.cb, plain, S, S)
+        scene.draw(scene.cb, if turn == 0 { a } else { b }, 6)
+        scene.endPass()
+        scene.move(&image, vk.ImageLayout.colorAttachmentOptimal, vk.ImageLayout.shaderReadOnlyOptimal, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+        scene.beginPass(scene.cb, pass, frame, S, S, BLACK, vk.SubpassContents.inline_)
+        scene.use(scene.cb, textured, S, S)
+        bind(layout, 0, set[0..], sets_none[0..])
+        scene.draw(scene.cb, c, 6)
+        if turn == 0 {
+            scene.endPass()
+            scene.move(&image, vk.ImageLayout.shaderReadOnlyOptimal, vk.ImageLayout.colorAttachmentOptimal, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.ACCESS_SHADER_READ_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+            scene.move(&colour, vk.ImageLayout.colorAttachmentOptimal, vk.ImageLayout.colorAttachmentOptimal, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT)
+        }
+        turn += 1
+    }
+    scene.expect(64, 0, 51, 0, 255)
+    scene.paint(32, 16, 40, 32, 255, 0, 0, 255)
+    finish(61, 0)
+    vk.destroySampler(&scene.dc, scene.device, sampler, null)
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    vk.destroyDescriptorSetLayout(&scene.dc, scene.device, setLayout_, null)
+    vk.destroyFramebuffer(&scene.dc, scene.device, other, null)
+    scene.dropPipeline(plain)
+    scene.dropPipeline(textured)
+    scene.dropImage(&image)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    check(1, scene.open(arguments))
+    if scene.failed != 0 { return scene.failed }
+    check(2, scene.makeVertices(1536))
+    colour = scene.image(vk.Format.r8g8b8a8Unorm, S, S, vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    back = scene.buffer(4 * 64 * 64, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    uniforms = scene.buffer(65536, vk.BUFFER_USAGE_UNIFORM_BUFFER_BIT)
+    pass = scene.pass(scene.clearing(colour.format, vk.Format.undefined_))
+    frame = scene.framebuffer(pass, &colour, null)
+    check(3, colour.view != 0 && back.bytes != 0 && uniforms.bytes != 0 && pass != 0 && frame != 0)
+    fourSets()
+    updates()
+    textures(vk.Format.r8g8b8a8Unorm, 50)
+    textures(vk.Format.b8g8r8a8Unorm, 53)
+    textures(vk.Format.r8Unorm, 56)
+    drawnTo()
+    vk.destroyFramebuffer(&scene.dc, scene.device, frame, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, pass, null)
+    scene.dropImage(&colour)
+    scene.dropBuffer(&back)
+    scene.dropBuffer(&uniforms)
+    scene.dropBuffer(&scene.vertices)
+    scene.close()
+    return scene.verdict()
+}

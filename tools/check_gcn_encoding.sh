@@ -3,9 +3,9 @@
 # (projects/brix/vulkan/encode.mlx, decode.mlx) against LLVM's assembler
 # and disassembler for the card (llvm-mc -triple=amdgcn -mcpu=tonga, the
 # same generation as Polaris), on every instruction the compiler emits for
-# std.gpu's nine kernels and every one its selection can emit in a few
-# operand patterns (tools/gcn-encoding/main.mlx lists them: our words and
-# our text):
+# std.gpu's nine kernels and for ANGLE's 212 modules (test 875's), and
+# every one its selection can emit in a few operand patterns
+# (tools/gcn-encoding/main.mlx lists them: our words and our text):
 #   1. our text, assembled by llvm-mc, gives our words;
 #   2. our words, disassembled by llvm-mc, give our text (LLVM's names
 #      for the few instructions ACO's table names otherwise, and its _e32

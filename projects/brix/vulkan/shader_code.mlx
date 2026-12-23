@@ -38,6 +38,13 @@
 //     v0, v1   the barycentrics I and J with perspective at the pixel's
 //              centre (SPI_PS_INPUT_ENA's PERSP_CENTER_ENA alone, the one
 //              RADV's radv_compute_spi_ps_input always enables)
+//     then what else SPI_PS_INPUT_ENA names, in the register's order: the
+//              linear barycentrics (LINEAR_CENTER_ENA), the pixel's place x,
+//              y, z, w, the face
+//   Sets 1, 2 and 3 have six more user data words after the stage's own
+//   (compute and fragment s6 to s11, vertex s10 to s15) when the shader
+//   reads one of them; the group's id and the primitive's mask come after
+//   those (README.md, "The contract of the driver and the compiler").
 // These registers are never handed out to values.
 //
 // A VERTEX SHADER fetches its inputs at its start: for each location the
@@ -57,7 +64,18 @@
 // (SPI_PS_INPUT_CNTL_n), and ends with its exports to the colour targets
 // of its outputs' locations, the last with done and the valid mask (or
 // one null export when it has none), each in SPI_SHADER_32_ABGR: four
-// floats.
+// floats; its depth goes to MRTZ, one float.
+// DESCRIPTORS are loaded at the start (without a layout: binding b's at
+// byte 16 * b of set 0), or where they are used when they do not all fit
+// the scalar registers; those of an array's element the shader computes
+// always there. A UNIFORM BUFFER is read with s_buffer_load_dword (x2, x4)
+// where the place is one for all lanes, else with buffer_load_dword; both
+// give 0 past its end. AN IMAGE is sampled with image_sample_lz (level 0),
+// read with image_load, asked for its size with image_get_resinfo, its
+// address words in registers one after the other (ACO's emit_mimg).
+// DIFFERENCES BETWEEN PIXELS (dFdx, dFdy) are DPP's quad permutations; such
+// a shader runs in whole quads (s_wqm_b64) and exports the pixels of the
+// triangle alone.
 //
 // CONTROL FLOW. An if on a uniform condition is a branch on scc; on a
 // varying one exec is narrowed (s_and_saveexec_b64), the then-part runs,
@@ -66,14 +84,18 @@
 // on a varying condition drops the lanes whose condition fails from exec
 // at its top and ends when none is left; a uniform one branches. A block
 // parameter is a register written at the end of each way in (the lanes
-// that took it write it).
+// that took it write it). A jump out of a construct (a break, a return, a
+// discard) goes to the end of a block around it; when some lanes jump and
+// others do not, see `Wait`.
 //
 // REGISTERS. Every value gets a register of its own kind for its whole
 // life (from its definition to its last use, and through a whole loop
 // when it lives across one); vector and scalar registers above the
 // stage's entry registers, to v255 and s101 (pairs at even numbers, quads
-// at multiples of four). A shader that needs more is refused: there is no
-// spilling at this stage.
+// at multiples of four). When the scalar ones do not suffice the shader is
+// written again with its descriptors, then its uniform buffers' words, held
+// more briefly or in vector registers (`generate`); one that still needs
+// more is refused (Failure.registers): there is no spilling to memory.
 //
 // THE RULES OF THE CARD kept here, each where it is needed: a vector
 // instruction reads at most one scalar value (aco_validate.cpp's constant
@@ -85,8 +107,9 @@
 // is read or written again (s_waitcnt, its counter at 0), everything is
 // waited for at a label and before a branch, and the program ends with
 // s_waitcnt 0 and s_endpgm (the study's 5.1: ours waits explicitly); a
-// scalar register written by a vector instruction is read by a buffer
-// instruction only five wait states later (`padHazards`). An inline
+// scalar register written by a vector instruction is read by a buffer or
+// image instruction only five wait states later, a vector register read
+// through DPP two (`padHazards`). An inline
 // constant is an integer of 0 to 64 or -1 to -16, or one of the eight
 // floats (aco_ir.h, Operand::c32), whatever the instruction.
 
@@ -101,10 +124,11 @@ const NONE = ir.NONE
 pub const MAX_LINES: usize = 65536
 pub const MAX_VIRTUAL: usize = 32768
 pub const MAX_LABELS: usize = 8192
-pub const MAX_LOOPS: usize = 512
+pub const MAX_LOOPS: usize = 1024
 
-// Virtual registers: a vector one is VIRTUAL_V + k, a scalar run (1, 2 or
-// 4 registers) VIRTUAL_S + k.
+// Virtual registers: a vector one is VIRTUAL_V + k, a scalar one VIRTUAL_S
+// + k; those of a run (the two of a pair, an image's address words) are
+// numbered one after the other and get registers one after the other.
 pub const VIRTUAL_V: u16 = 4096
 pub const VIRTUAL_S: u16 = 36864
 
@@ -128,7 +152,16 @@ pub const VERTEX_USER_SGPRS: u32 = 10
 pub const FRAGMENT_USER_SGPRS: u32 = 6
 pub const PRIM_MASK: u16 = 6
 
-var setPointer: u16 = SET_POINTER
+// Each set's address, and where the group's id and the primitive's mask
+// are: after the addresses of sets 1 to 3 when the shader reads one of
+// those (six more user data words).
+var setPointers: [4]u16 = undefined
+var groupId: u16 = GROUP_ID
+var primMask: u16 = PRIM_MASK
+// A fragment shader's vector registers beside the first two: the linear
+// barycentrics' first, and those of Kind.entry's words.
+var linearCentre: u16 = 0
+var entryRegister: [5]u16 = undefined
 var pushPointer: u16 = PUSH_POINTER
 var userSgprs: u32 = USER_SGPRS
 var firstFreeSgpr: u32 = FIRST_FREE_SGPR
@@ -154,13 +187,16 @@ var labelCount: u32 = 0
 
 // Where each value of the form is: a register (virtual until the end), or
 // NONE for a constant (made where it is used).
-var location: [ir.MAX_NODES]u16 = undefined
+var location: [*]u16 = undefined // (per run)
 
+// A run's size, at its first register's number, and how far each register
+// is from its run's first.
 var vSize: [*]u8 = undefined // (per run)
+var vInside: [*]u8 = undefined // (per run)
 var vCount: u32 = 0
 var sSize: [*]u8 = undefined // (per run)
+var sInside: [*]u8 = undefined // (per run)
 var sCount: u32 = 0
-var descriptor: [8]u16 = undefined
 
 pub var failed: ir.Failure = ir.Failure.none
 
@@ -168,24 +204,40 @@ fn fail(kind: ir.Failure) -> void {
     if failed == ir.Failure.none { failed = kind }
 }
 
-fn newV() -> u16 {
-    if vCount >= @intCast(u32, MAX_VIRTUAL) - 1 {
+fn newV() -> u16 { return newRun(1) }
+
+// `size` vector registers one after the other: the first.
+fn newRun(size: u32) -> u16 {
+    if vCount + size >= @intCast(u32, MAX_VIRTUAL) - 16 {
         fail(ir.Failure.tooLarge)
         return VIRTUAL_V
     }
-    vSize[vCount] = 1
-    vCount += 1
-    return VIRTUAL_V + @intCast(u16, vCount - 1)
+    const head = vCount
+    var k: u32 = 0
+    while k < size {
+        vSize[head + k] = @intCast(u8, size)
+        vInside[head + k] = @intCast(u8, k)
+        k += 1
+    }
+    vCount += size
+    return VIRTUAL_V + @intCast(u16, head)
 }
 
 fn newS(size: u8) -> u16 {
-    if sCount >= @intCast(u32, MAX_VIRTUAL) - 1 || sCount >= 28000 {
+    const words = @intCast(u32, size)
+    if sCount + words >= 28000 {
         fail(ir.Failure.tooLarge)
         return VIRTUAL_S
     }
-    sSize[sCount] = size
-    sCount += 1
-    return VIRTUAL_S + @intCast(u16, sCount - 1)
+    const head = sCount
+    var k: u32 = 0
+    while k < words {
+        sSize[head + k] = size
+        sInside[head + k] = @intCast(u8, k)
+        k += 1
+    }
+    sCount += words
+    return VIRTUAL_S + @intCast(u16, head)
 }
 
 // The large tables of this file (the lines, the registers' sizes and
@@ -198,9 +250,15 @@ fn place(base: usize) -> usize {
     var at = base
     lines = unsafe { @ptrFromInt([*]Line, at) }
     at += ir.room((MAX_LINES) * @sizeOf(Line))
+    location = unsafe { @ptrFromInt([*]u16, at) }
+    at += ir.room((ir.MAX_NODES) * @sizeOf(u16))
     vSize = unsafe { @ptrFromInt([*]u8, at) }
     at += ir.room((MAX_VIRTUAL) * @sizeOf(u8))
     sSize = unsafe { @ptrFromInt([*]u8, at) }
+    at += ir.room((MAX_VIRTUAL) * @sizeOf(u8))
+    vInside = unsafe { @ptrFromInt([*]u8, at) }
+    at += ir.room((MAX_VIRTUAL) * @sizeOf(u8))
+    sInside = unsafe { @ptrFromInt([*]u8, at) }
     at += ir.room((MAX_VIRTUAL) * @sizeOf(u8))
     first = unsafe { @ptrFromInt([*]u32, at) }
     at += ir.room((MAX_VIRTUAL * 2) * @sizeOf(u32))
@@ -276,7 +334,8 @@ fn operand(value: u32, literal: *u32) -> u16 {
 
 // The operand of a constant: an inline integer, one of the eight inline
 // floats (0.5, -0.5, 1.0, -1.0, 2.0, -2.0, 4.0, -4.0 at 240 to 247:
-// aco_ir.h, Operand::c32), else LITERAL.
+// aco_ir.h, Operand::c32), 1/(2 pi) at 248 (get_const there, GFX8 on; the
+// GCN3 document's table of sources gives the same word), else LITERAL.
 pub fn inlineOf(word: u32) -> u16 {
     const o = encode.constant(word)
     if o != encode.LITERAL { return o }
@@ -288,6 +347,7 @@ pub fn inlineOf(word: u32) -> u16 {
     if word == 0xC0000000 { return encode.FLOAT_HALF + 5 }
     if word == 0x40800000 { return encode.FLOAT_HALF + 6 }
     if word == 0xC0800000 { return encode.FLOAT_HALF + 7 }
+    if word == 0x3E22F983 { return encode.FLOAT_INV_2PI }
     return encode.LITERAL
 }
 
@@ -536,7 +596,7 @@ fn selectNode(n: u32) -> void {
         return
     }
     if k == ir.Kind.groupId {
-        location[n] = GROUP_ID + @intCast(u16, node.imm)
+        location[n] = groupId + @intCast(u16, node.imm)
         return
     }
     if k == ir.Kind.attribute {
@@ -544,11 +604,45 @@ fn selectNode(n: u32) -> void {
         return
     }
     if k == ir.Kind.interp {
-        location[n] = interpRegister[@intCast(usize, node.imm & 0x3F)]
+        location[n] = interpRegister[@intCast(usize, node.imm & 0x7F)]
         return
     }
     if k == ir.Kind.vertexIndex {
         location[n] = if node.imm == 0 { vertexIndexRegister } else { instanceIndexRegister }
+        return
+    }
+    if k == ir.Kind.entry {
+        location[n] = entryRegister[@intCast(usize, node.imm)]
+        return
+    }
+    if k == ir.Kind.part {
+        const of = ir.find(node.a)
+        location[n] = location[of] + @intCast(u16, if ir.nodes[of].kind == ir.Kind.sample { partOfSample(of, node.imm) } else { node.imm })
+        return
+    }
+    if k == ir.Kind.uload {
+        selectUniformLoad(n)
+        return
+    }
+    if k == ir.Kind.sample {
+        selectSample(n)
+        return
+    }
+    if k == ir.Kind.derivative {
+        selectDerivative(n)
+        return
+    }
+    if k == ir.Kind.op1 {
+        dst = newV()
+        location[n] = dst
+        vop1(isa.Op.{ .format = isa.Format.vop1, .number = @intCast(u16, node.imm) }, dst, node.a)
+        return
+    }
+    if k == ir.Kind.op3 {
+        dst = newV()
+        location[n] = dst
+        vop3(isa.Op.{ .format = isa.Format.vop3, .number = @intCast(u16, node.imm) }, dst, node.a, node.b, node.c, if node.b == NONE { 1 } else if node.c == NONE { 2 } else { 3 })
+        if lineCount > 0 { lines[lineCount - 1].inst.mods = node.aux }
         return
     }
     if k == ir.Kind.fcmp {
@@ -573,6 +667,9 @@ fn selectNode(n: u32) -> void {
         return
     }
     if k == ir.Kind.load || k == ir.Kind.store {
+        // (the neighbours a pixel only has for its differences must not
+        // write)
+        if k == ir.Kind.store && exactLanes != 0 { fail(ir.Failure.unsupported) }
         // the byte offset: index * 4, in a vector register (the form the
         // card checks against the range: the study's 5.2)
         const offset = newV()
@@ -590,7 +687,7 @@ fn selectNode(n: u32) -> void {
             i.dst = inVector(node.b)
         }
         i.src0 = offset
-        i.src1 = descriptor[@intCast(usize, node.imm)]
+        i.src1 = descriptorOf(node.imm, NONE, 1, 0)
         i.src2 = encode.constant(0)
         i.flags = encode.OFFEN
         put(i)
@@ -748,6 +845,314 @@ fn selectNode(n: u32) -> void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Descriptors, uniform buffers, images
+
+// How the descriptors are had: all loaded at the shader's start, each
+// where a list first needs it (and kept to the list's end), or at every
+// use. `generate` tries them in this order while the registers do not
+// suffice.
+const Descriptors = enum(u8) {
+    first,
+    lists,
+    uses,
+}
+
+var descriptors: Descriptors = Descriptors.first
+// Each resource's registers (0: not loaded here).
+var resourceRegister: [64]u16 = undefined
+// Those a list loaded, to be forgotten at its end.
+var loadedHere: [64]u32 = undefined
+var loadedCount: u32 = 0
+
+fn loadDescriptor(resource: u32) -> u16 {
+    const r = ir.resources[resource]
+    const d = newS(@intCast(u8, r.words))
+    var i = encode.blank(if r.words == 8 { isa.S_LOAD_DWORDX8 } else { isa.S_LOAD_DWORDX4 })
+    i.dst = d
+    i.src0 = setPointers[r.set]
+    i.flags = encode.IMM
+    i.imm = r.offset
+    put(i)
+    return d
+}
+
+// The registers of the descriptor `resource` (without a layout: binding
+// `resource` of set 0), or of the element `index` of `count` after it,
+// `apart` bytes each. An index that differs between lanes is the first
+// lane's: Vulkan asks for one value.
+fn descriptorOf(resource: u32, index: u32, count: u32, apart: u32) -> u16 {
+    if index == NONE {
+        if resourceRegister[resource] != 0 { return resourceRegister[resource] }
+        const d = loadDescriptor(resource)
+        if descriptors != Descriptors.uses && loadedCount < 64 {
+            resourceRegister[resource] = d
+            loadedHere[loadedCount] = resource
+            loadedCount += 1
+        }
+        return d
+    }
+    var literal: u32 = 0
+    var o = operand(index, &literal)
+    if isVector(o) {
+        const lane = newS(1)
+        var i = encode.blank(isa.V_READFIRSTLANE_B32)
+        i.dst = lane
+        i.src0 = o
+        put(i)
+        o = lane
+    }
+    // (never past the array: the card reads what stands there)
+    const place = newS(1)
+    var least = encode.blank(isa.S_MIN_U32)
+    least.dst = place
+    least.src0 = o
+    least.src1 = inlineOf(count - 1)
+    least.literal = if o == encode.LITERAL { literal } else { count - 1 }
+    if o == encode.LITERAL && least.src1 == encode.LITERAL {
+        least.src0 = encode.constant(0)
+        least.literal = count - 1
+    }
+    put(least)
+    var scale = encode.blank(isa.S_MUL_I32)
+    scale.dst = place
+    scale.src0 = place
+    scale.src1 = inlineOf(apart)
+    scale.literal = apart
+    put(scale)
+    const r = ir.resources[resource]
+    if r.offset != 0 {
+        var more = encode.blank(isa.S_ADD_U32)
+        more.dst = place
+        more.src0 = place
+        more.src1 = inlineOf(r.offset)
+        more.literal = r.offset
+        put(more)
+    }
+    const d = newS(@intCast(u8, r.words))
+    var i = encode.blank(if r.words == 8 { isa.S_LOAD_DWORDX8 } else { isa.S_LOAD_DWORDX4 })
+    i.dst = d
+    i.src0 = setPointers[r.set]
+    i.src1 = place
+    put(i)
+    return d
+}
+
+// 1, 2 or 4 words of a uniform buffer: s_buffer_load_dword (x2, x4) into
+// scalar registers when their place is one for all lanes, else
+// buffer_load_dword (x2, x4). Both give 0 past the buffer's end.
+fn selectUniformLoad(n: u32) -> void {
+    const node = ir.nodes[n]
+    const known = node.imm >> 8
+    const words = node.aux
+    const from = descriptorOf(node.imm & 0xFF, NONE, 1, 0)
+    if node.uniform {
+        const dst = newS(@intCast(u8, words))
+        location[n] = dst
+        var i = encode.blank(if words == 1 { isa.S_BUFFER_LOAD_DWORD } else if words == 2 { isa.S_BUFFER_LOAD_DWORDX2 } else { isa.S_BUFFER_LOAD_DWORDX4 })
+        i.dst = dst
+        i.src0 = from
+        if node.a == NONE {
+            i.flags = encode.IMM
+            i.imm = known * 4
+        } else {
+            const place = newS(1)
+            sop2(isa.S_LSHL_B32, place, node.a, ir.constant(ir.Sort.word, 2))
+            if known != 0 {
+                var more = encode.blank(isa.S_ADD_U32)
+                more.dst = place
+                more.src0 = place
+                more.src1 = inlineOf(known * 4)
+                more.literal = known * 4
+                put(more)
+            }
+            i.src1 = place
+        }
+        put(i)
+        return
+    }
+    const dst = newRun(words)
+    location[n] = dst
+    var i = encode.blank(if words == 1 { isa.BUFFER_LOAD_DWORD } else if words == 2 { isa.BUFFER_LOAD_DWORDX2 } else { isa.BUFFER_LOAD_DWORDX4 })
+    i.dst = dst
+    i.src1 = from
+    i.src2 = encode.constant(0)
+    // (the instruction holds an offset below 4096)
+    var inside = known * 4
+    var outside: u32 = 0
+    if inside >= 4096 {
+        outside = inside & ~@intCast(u32, 0xFFF)
+        inside &= 0xFFF
+    }
+    i.imm = inside
+    if node.a == NONE {
+        i.src0 = encode.VGPR
+        if outside != 0 {
+            i.flags = encode.OFFEN
+            i.src0 = inVector(ir.constant(ir.Sort.word, outside))
+        }
+    } else {
+        const offset = newV()
+        var shift = encode.blank(isa.V_LSHLREV_B32)
+        shift.dst = offset
+        shift.src0 = encode.constant(2)
+        shift.src1 = inVector(node.a)
+        put(shift)
+        i.flags = encode.OFFEN
+        i.src0 = offset
+        if outside != 0 {
+            i.src0 = newV()
+            var more = encode.blank(isa.V_ADD_CO_U32)
+            more.dst = i.src0
+            more.src0 = encode.LITERAL
+            more.literal = outside
+            more.src1 = offset
+            put(more)
+        }
+    }
+    put(i)
+}
+
+fn bitsIn(word: u32) -> u32 {
+    var n: u32 = 0
+    var left = word
+    while left != 0 {
+        n += left & 1
+        left >>= 1
+    }
+    return n
+}
+
+// Which word of what the image gives component `k` is: the card packs the
+// ones asked for.
+fn partOfSample(n: u32, k: u32) -> u32 {
+    const s = ir.samples[ir.nodes[n].imm]
+    if s.form == ir.SampleForm.gather { return k }
+    return bitsIn(ir.nodes[n].aux & ((@intCast(u32, 1) << @intCast(u5, k)) - 1))
+}
+
+// An image instruction (ACO's visit_tex): the address words in registers
+// one after the other, in the order offset, reference, coordinates.
+fn selectSample(n: u32) -> void {
+    const node = ir.nodes[n]
+    const s = ir.samples[node.imm]
+    const image = descriptorOf(s.image, s.index, s.count, s.step)
+    var sampler: u16 = 0
+    if s.sampler != NONE { sampler = descriptorOf(s.sampler, s.samplerIndex, s.samplerCount, s.samplerStep) }
+    var address: u16 = 0
+    if s.wordCount == 1 {
+        address = inVector(s.words[0])
+    } else {
+        address = newRun(s.wordCount)
+        var k: u32 = 0
+        while k < s.wordCount {
+            var literal: u32 = 0
+            var i = encode.blank(isa.V_MOV_B32)
+            i.dst = address + @intCast(u16, k)
+            i.src0 = operand(s.words[k], &literal)
+            i.literal = literal
+            put(i)
+            k += 1
+        }
+    }
+    var i = encode.blank(isa.IMAGE_SAMPLE_LZ)
+    if s.form == ir.SampleForm.fetch {
+        i.op = isa.IMAGE_LOAD
+        i.flags = encode.UNORM
+    } else if s.form == ir.SampleForm.size {
+        i.op = isa.IMAGE_GET_RESINFO
+    } else if s.form == ir.SampleForm.gather {
+        i.op = if s.compared { if s.offset { isa.IMAGE_GATHER4_C_LZ_O } else { isa.IMAGE_GATHER4_C_LZ } } else if s.offset { isa.IMAGE_GATHER4_LZ_O } else { isa.IMAGE_GATHER4_LZ }
+    } else if s.compared {
+        i.op = if s.offset { isa.IMAGE_SAMPLE_C_LZ_O } else { isa.IMAGE_SAMPLE_C_LZ }
+    } else if s.offset {
+        i.op = isa.IMAGE_SAMPLE_LZ_O
+    }
+    if s.layered { i.flags |= encode.DA }
+    i.extra = if s.form == ir.SampleForm.gather { @intCast(u32, 1) << @intCast(u5, s.component) } else { node.aux }
+    if i.extra == 0 {
+        // (nothing reads it)
+        i.extra = 1
+    }
+    const dst = newRun(if s.form == ir.SampleForm.gather { 4 } else { bitsIn(i.extra) })
+    location[n] = dst
+    i.dst = dst
+    i.src0 = address
+    i.src1 = image
+    i.src2 = sampler
+    i.imm = s.wordCount
+    put(i)
+}
+
+// The difference to a neighbour in the quad of four lanes (ACO's fddx and
+// fddy): the first pixel's value moved to all it is the reference for,
+// taken from the other's; v_sub_f32 reads its first source from there.
+//
+// Where a pixel of the quad may be off (inside a condition or a loop, or
+// after a pixel was killed) GLSL leaves the difference undefined. What the
+// card gives for a lane that is off is not in the sources, and what stands
+// in such a lane's register may be another program's: there the value goes
+// through a register that is 0 in the lanes that are off, and the quad is
+// whole for the two instructions.
+fn selectDerivative(n: u32) -> void {
+    const node = ir.nodes[n]
+    var x = inVector(node.a)
+    var here: u16 = 0
+    if waitCount > 0 || ir.shape.kills {
+        here = newS(2)
+        const filled = newV()
+        sop1(isa.S_MOV_B64, here, encode.EXEC)
+        sop1(isa.S_WQM_B64, encode.EXEC, here)
+        moved(filled, encode.constant(0))
+        sop1(isa.S_MOV_B64, encode.EXEC, here)
+        moved(filled, x)
+        sop1(isa.S_WQM_B64, encode.EXEC, here)
+        x = filled
+    }
+    var from: u32 = 0
+    var to: u32 = 0
+    if node.imm == 0 {
+        to = quad(1, 1, 1, 1)
+    } else if node.imm == 1 {
+        to = quad(2, 2, 2, 2)
+    } else if node.imm == 2 {
+        from = quad(0, 0, 2, 2)
+        to = quad(1, 1, 3, 3)
+    } else {
+        from = quad(0, 1, 0, 1)
+        to = quad(2, 3, 2, 3)
+    }
+    const reference = newV()
+    var i = encode.blank(isa.V_MOV_B32)
+    i.form = encode.Form.dpp
+    i.dst = reference
+    i.src0 = x
+    i.extra = from
+    i.mods = 0xFF
+    put(i)
+    const dst = newV()
+    location[n] = dst
+    var j = encode.blank(isa.V_SUB_F32)
+    j.form = encode.Form.dpp
+    j.dst = dst
+    j.src0 = x
+    j.src1 = reference
+    j.extra = to
+    j.mods = 0xFF
+    put(j)
+    if here != 0 { sop1(isa.S_MOV_B64, encode.EXEC, here) }
+}
+
+fn moved(dst: u16, from: u16) -> void {
+    var i = encode.blank(isa.V_MOV_B32)
+    i.dst = dst
+    i.src0 = from
+    put(i)
+}
+
+// DPP's quad permutation: which of the four each lane reads.
+fn quad(a: u32, b: u32, c: u32, d: u32) -> u32 { return a | b << 2 | c << 4 | d << 6 }
+
 fn sopc(op: isa.Op, a: u32, b: u32) -> void {
     var la: u32 = 0
     var lb: u32 = 0
@@ -798,11 +1203,91 @@ fn copyInto(param: u32, value: u32) -> void {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The control flow
+//
+// The constructs around the place being written in which lanes wait: the
+// arms of an if on a varying condition, a loop on one, a block some lanes
+// leave before the others. Each has the mask of the lanes that go on
+// after it, `saved`, and the label where exec becomes that mask again (or,
+// at an if's else, its other lanes). A jump takes its lanes out of the
+// masks of all the constructs it leaves and goes to the innermost's join:
+// there the others go on, or, when none does, straight to the next join
+// outside (`leaks`).
+
+const Wait = struct {
+    saved: u16
+    join: u32
+    // The block's item (NONE: an if or a loop).
+    block: u32
+}
+
+const MOST_WAITS: u32 = 256
+var waits: [256]Wait = undefined
+var waitCount: u32 = 0
+// The label after the shader's last list, before its exports.
+var lastLabel: u32 = 0
+var lastNeeded = false
+// The lanes that stand for a pixel of the triangle, when the shader runs
+// in whole quads (0: it does not); a discarded one is taken out.
+var exactLanes: u16 = 0
+// The end label of each block (its item's `third` holds the index), and
+// the label right after the list being written (0: other work).
+var follows: u32 = 0
+
+fn pushWait(saved: u16, join: u32, block: u32) -> void {
+    if waitCount >= MOST_WAITS {
+        fail(ir.Failure.tooLarge)
+        return
+    }
+    waits[waitCount] = Wait.{ .saved = saved, .join = join, .block = block }
+    waitCount += 1
+}
+
+fn popWait() -> void {
+    if waitCount > 0 { waitCount -= 1 }
+}
+
+// Where the lanes that wait go on, when none is left here.
+fn nextJoin() -> u32 {
+    if waitCount == 0 {
+        lastNeeded = true
+        return lastLabel
+    }
+    return waits[waitCount - 1].join
+}
+
+fn sop1(op: isa.Op, dst: u16, a: u16) -> void {
+    var i = encode.blank(op)
+    i.dst = dst
+    i.src0 = a
+    put(i)
+}
+
+fn masks(op: isa.Op, dst: u16, a: u16, b: u16) -> void {
+    var i = encode.blank(op)
+    i.dst = dst
+    i.src0 = a
+    i.src1 = b
+    put(i)
+}
+
+// Whether a parameter is still one, and somebody reads it.
+fn wanted(p: u32) -> bool { return ir.nodes[p].alias == NONE && ir.nodes[p].live }
+
 fn giveRegisters(first: u32, count: u32) -> void {
     var p = first
     while p < first + count {
         const v = ir.params[p].value
-        if ir.nodes[v].uniform { location[v] = newS(1) } else { location[v] = newV() }
+        if wanted(v) { location[v] = if ir.nodes[v].uniform { newS(1) } else { newV() } }
+        p += 1
+    }
+}
+
+fn copyParams(item: *const ir.Item, second: bool) -> void {
+    var p = item.*.params
+    while p < item.*.params + item.*.paramCount {
+        if wanted(ir.params[p].value) { copyInto(ir.params[p].value, if second { ir.params[p].from1 } else { ir.params[p].from0 }) }
         p += 1
     }
 }
@@ -810,19 +1295,35 @@ fn giveRegisters(first: u32, count: u32) -> void {
 fn selectList(head: u32) -> void {
     // What this list moves into registers of its own holds to its end.
     const kept = keptCount
+    const loaded = loadedCount
+    const after = follows
     var at = head
     while at != NONE && failed == ir.Failure.none {
         const item = ir.items[at]
+        follows = if item.next == NONE { after } else { 0 }
         if item.kind == ir.ItemKind.node {
             selectNode(item.node)
         } else if item.kind == ir.ItemKind.branch {
             selectIf(&item)
-        } else {
+        } else if item.kind == ir.ItemKind.loop {
             selectLoop(&item)
+        } else if item.kind == ir.ItemKind.block {
+            selectBlock(at)
+        } else if item.kind == ir.ItemKind.endless {
+            selectEndless(&item)
+        } else {
+            selectJump(&item)
         }
+        // (when no lane came out of it, on to where some wait)
+        if item.leaks && item.next != NONE { branch(isa.S_CBRANCH_EXECZ, nextJoin()) }
         at = item.next
     }
+    follows = after
     keptCount = kept
+    while loadedCount > loaded {
+        loadedCount -= 1
+        resourceRegister[loadedHere[loadedCount]] = 0
+    }
 }
 
 fn selectIf(item: *const ir.Item) -> void {
@@ -831,23 +1332,16 @@ fn selectIf(item: *const ir.Item) -> void {
     const elseLabel = newLabel()
     const end = newLabel()
     const c = mask(i.cond)
+    follows = 0
     if ir.nodes[ir.find(i.cond)].uniform {
         testMask(c)
         branch(isa.S_CBRANCH_SCC0, elseLabel)
         selectList(i.first)
-        var p = i.params
-        while p < i.params + i.paramCount {
-            copyInto(ir.params[p].value, ir.params[p].from0)
-            p += 1
-        }
+        copyParams(item, false)
         branch(isa.S_BRANCH, end)
         placeLabel(elseLabel)
         selectList(i.second)
-        p = i.params
-        while p < i.params + i.paramCount {
-            copyInto(ir.params[p].value, ir.params[p].from1)
-            p += 1
-        }
+        copyParams(item, true)
         placeLabel(end)
         return
     }
@@ -857,83 +1351,78 @@ fn selectIf(item: *const ir.Item) -> void {
     save.src0 = c
     put(save)
     branch(isa.S_CBRANCH_EXECZ, elseLabel)
+    pushWait(saved, elseLabel, NONE)
+    if i.paramCount == 0 { follows = elseLabel }
     selectList(i.first)
-    var p = i.params
-    while p < i.params + i.paramCount {
-        copyInto(ir.params[p].value, ir.params[p].from0)
-        p += 1
-    }
+    popWait()
+    copyParams(item, false)
     placeLabel(elseLabel)
-    var other = encode.blank(isa.S_ANDN2_B64)
-    other.dst = encode.EXEC
-    other.src0 = saved
-    other.src1 = c
-    put(other)
+    masks(isa.S_ANDN2_B64, encode.EXEC, saved, c)
     branch(isa.S_CBRANCH_EXECZ, end)
+    pushWait(saved, end, NONE)
+    follows = if i.paramCount == 0 { end } else { 0 }
     selectList(i.second)
-    p = i.params
-    while p < i.params + i.paramCount {
-        copyInto(ir.params[p].value, ir.params[p].from1)
-        p += 1
-    }
+    follows = 0
+    popWait()
+    copyParams(item, true)
     placeLabel(end)
-    var back = encode.blank(isa.S_MOV_B64)
-    back.dst = encode.EXEC
-    back.src0 = saved
-    put(back)
+    sop1(isa.S_MOV_B64, encode.EXEC, saved)
 }
 
 fn selectLoop(item: *const ir.Item) -> void {
     const i = item.*
     // the parameters that are still parameters (not aliased away)
     giveRegisters(i.params, i.paramCount)
-    var p = i.params
-    while p < i.params + i.paramCount {
-        if ir.nodes[ir.params[p].value].alias == NONE { copyInto(ir.params[p].value, ir.params[p].from0) }
-        p += 1
-    }
+    copyParams(item, false)
     const uniform = ir.nodes[ir.find(i.cond)].uniform
     var saved: u16 = 0
     if !uniform {
         saved = newS(2)
-        var save = encode.blank(isa.S_MOV_B64)
-        save.dst = saved
-        save.src0 = encode.EXEC
-        put(save)
+        sop1(isa.S_MOV_B64, saved, encode.EXEC)
     }
     const top = newLabel()
     const exit = newLabel()
     mark(LineKind.loopBegin)
     placeLabel(top)
+    if !uniform { pushWait(saved, exit, NONE) }
+    follows = 0
     selectList(i.first)
     const c = mask(i.cond)
     if uniform {
         testMask(c)
         branch(isa.S_CBRANCH_SCC0, exit)
     } else {
-        var narrow = encode.blank(isa.S_AND_B64)
-        narrow.dst = encode.EXEC
-        narrow.src0 = encode.EXEC
-        narrow.src1 = c
-        put(narrow)
+        masks(isa.S_AND_B64, encode.EXEC, encode.EXEC, c)
         branch(isa.S_CBRANCH_EXECZ, exit)
     }
+    follows = 0
     selectList(i.second)
+    follows = 0
     selectList(i.third)
-    // the back edge: the parameters get their new values together (a value
-    // that is itself a parameter of this loop is copied aside first)
+    goRound(item)
+    branch(if uniform && i.leaks { isa.S_CBRANCH_EXECNZ } else { isa.S_BRANCH }, top)
+    mark(LineKind.loopEnd)
+    placeLabel(exit)
+    if !uniform {
+        popWait()
+        sop1(isa.S_MOV_B64, encode.EXEC, saved)
+    }
+}
+
+// The back edge of a loop: the parameters get their new values together (a
+// value that is itself a parameter of this loop is copied aside first).
+fn goRound(item: *const ir.Item) -> void {
+    const i = item.*
+    if i.paramCount > @intCast(u32, ir.MAX_SLOTS) { fail(ir.Failure.tooLarge) }
     var temporaries: [ir.MAX_SLOTS]u16 = undefined
     var t: u32 = 0
-    p = i.params
+    var p = i.params
     while p < i.params + i.paramCount && t < @intCast(u32, ir.MAX_SLOTS) {
         temporaries[t] = 0
         const from = ir.find(ir.params[p].from1)
-        if ir.nodes[ir.params[p].value].alias == NONE && ir.nodes[from].kind == ir.Kind.param && isParamOf(from, i.params, i.paramCount) {
+        if wanted(ir.params[p].value) && ir.nodes[from].kind == ir.Kind.param && from != ir.params[p].value && isParamOf(from, i.params, i.paramCount) {
             const r = if ir.nodes[ir.params[p].value].uniform { newS(1) } else { newV() }
-            var copy = encode.blank(if isVirtualS(r) { isa.S_MOV_B32 } else { isa.V_MOV_B32 })
-            copy.dst = r
-            copy.src0 = location[from]
-            put(copy)
+            sop1(if isVirtualS(r) { isa.S_MOV_B32 } else { isa.V_MOV_B32 }, r, location[from])
             temporaries[t] = r
         }
         p += 1
@@ -942,12 +1431,10 @@ fn selectLoop(item: *const ir.Item) -> void {
     p = i.params
     t = 0
     while p < i.params + i.paramCount {
-        if ir.nodes[ir.params[p].value].alias == NONE {
+        if wanted(ir.params[p].value) {
             if t < @intCast(u32, ir.MAX_SLOTS) && temporaries[t] != 0 {
-                var copy = encode.blank(if isVirtualS(location[ir.params[p].value]) { isa.S_MOV_B32 } else { isa.V_MOV_B32 })
-                copy.dst = location[ir.params[p].value]
-                copy.src0 = temporaries[t]
-                put(copy)
+                const d = location[ir.params[p].value]
+                sop1(if isVirtualS(d) { isa.S_MOV_B32 } else { isa.V_MOV_B32 }, d, temporaries[t])
             } else {
                 copyInto(ir.params[p].value, ir.params[p].from1)
             }
@@ -955,15 +1442,157 @@ fn selectLoop(item: *const ir.Item) -> void {
         p += 1
         t += 1
     }
-    branch(isa.S_BRANCH, top)
-    mark(LineKind.loopEnd)
-    placeLabel(exit)
-    if !uniform {
-        var back = encode.blank(isa.S_MOV_B64)
-        back.dst = encode.EXEC
-        back.src0 = saved
-        put(back)
+}
+
+// A loop only jumps leave. When some lanes leave it and others do not it
+// ends when none is left; what follows it is the end of its block.
+fn selectEndless(item: *const ir.Item) -> void {
+    const i = item.*
+    giveRegisters(i.params, i.paramCount)
+    copyParams(item, false)
+    if !i.reached {
+        selectList(i.first)
+        return
     }
+    const top = newLabel()
+    mark(LineKind.loopBegin)
+    placeLabel(top)
+    follows = 0
+    selectList(i.first)
+    goRound(item)
+    branch(isa.S_CBRANCH_EXECNZ, top)
+    mark(LineKind.loopEnd)
+}
+
+// The copies of one way to a block's end.
+fn copyWay(head: u32) -> void {
+    var c = head
+    while c != NONE {
+        const p = ir.copies[c].param
+        if wanted(p) {
+            if ir.nodes[p].sort == ir.Sort.boolean {
+                copyMask(location[p], ir.nodes[p].uniform, ir.copies[c].value)
+            } else {
+                copyInto(p, ir.copies[c].value)
+            }
+        }
+        c = ir.copies[c].next
+    }
+}
+
+// The lanes here take their bits of `value`'s mask, the others keep
+// theirs.
+fn copyMask(into: u16, uniform: bool, value: u32) -> void {
+    const m = mask(value)
+    if uniform {
+        sop1(isa.S_MOV_B64, into, m)
+        return
+    }
+    const here = newS(2)
+    masks(isa.S_AND_B64, here, m, encode.EXEC)
+    masks(isa.S_ANDN2_B64, into, into, encode.EXEC)
+    masks(isa.S_OR_B64, into, into, here)
+}
+
+// A block's end label is found by its item while it is written: `waits`
+// has those that hold lanes, `openLabels` all.
+const MOST_OPEN: u32 = 512
+var openItem: [512]u32 = undefined
+var openLabel: [512]u32 = undefined
+var openWaits: [512]u32 = undefined
+var openCount: u32 = 0
+
+fn endOf(block: u32) -> u32 {
+    var k = openCount
+    while k > 0 {
+        k -= 1
+        if openItem[k] == block { return openLabel[k] }
+    }
+    fail(ir.Failure.structure)
+    return 0
+}
+
+// How many of the constructs in which lanes wait are around the block's
+// own list (its own wait is one of them).
+fn waitsAround(block: u32) -> u32 {
+    var k = openCount
+    while k > 0 {
+        k -= 1
+        if openItem[k] == block { return openWaits[k] }
+    }
+    fail(ir.Failure.structure)
+    return 0
+}
+
+fn selectBlock(at: u32) -> void {
+    const i = ir.items[at]
+    var p = i.params
+    while p != NONE {
+        if wanted(p) {
+            if ir.nodes[p].sort == ir.Sort.boolean {
+                location[p] = newS(2)
+                if !ir.nodes[p].uniform { sop1(isa.S_MOV_B64, location[p], encode.constant(0)) }
+            } else {
+                location[p] = if ir.nodes[p].uniform { newS(1) } else { newV() }
+            }
+        }
+        p = ir.nodes[p].c
+    }
+    const end = newLabel()
+    if openCount >= MOST_OPEN {
+        fail(ir.Failure.tooLarge)
+        return
+    }
+    openItem[openCount] = at
+    openLabel[openCount] = end
+    openWaits[openCount] = if i.divergent { waitCount + 1 } else { waitCount }
+    openCount += 1
+    var saved: u16 = 0
+    if i.divergent {
+        saved = newS(2)
+        sop1(isa.S_MOV_B64, saved, encode.EXEC)
+        pushWait(saved, end, at)
+    }
+    follows = if i.reached { 0 } else { end }
+    selectList(i.first)
+    follows = 0
+    if i.reached { copyWay(i.cond) }
+    openCount -= 1
+    placeLabel(end)
+    if i.divergent {
+        popWait()
+        sop1(isa.S_MOV_B64, encode.EXEC, saved)
+    }
+}
+
+// The lanes here go to the block's end, or end (OpKill). In every
+// construct around them inside the block they are taken out of the mask
+// that would bring them back before it.
+fn selectJump(item: *const ir.Item) -> void {
+    const i = item.*
+    var outside: u32 = 0
+    if i.node != NONE {
+        copyWay(i.params)
+        outside = waitsAround(i.node)
+    } else if exactLanes != 0 {
+        masks(isa.S_ANDN2_B64, exactLanes, exactLanes, encode.EXEC)
+    }
+    var k = waitCount
+    while k > outside {
+        k -= 1
+        masks(isa.S_ANDN2_B64, waits[k].saved, waits[k].saved, encode.EXEC)
+    }
+    var to: u32 = 0
+    if waitCount > outside {
+        to = nextJoin()
+    } else if i.node != NONE {
+        to = endOf(i.node)
+    } else {
+        // (all of them: nothing is left for the exports)
+        sop1(isa.S_MOV_B64, encode.EXEC, encode.constant(0))
+        to = nextJoin()
+    }
+    if to != follows { branch(isa.S_BRANCH, to) }
 }
 
 fn isParamOf(value: u32, first: u32, count: u32) -> bool {
@@ -1066,6 +1695,25 @@ pub fn usesOf(i: *const Inst, uses: *[8]Use) -> u32 {
         note(uses, &count, i.*.dst, loadSize(n), !startsWith(n, "buffer_store") && !startsWith(n, "tbuffer_store"))
         return count
     }
+    if f == isa.Format.mimg {
+        // the address words (their number in `imm`), the image's
+        // descriptor, a sample's sampler; the components of the mask, or
+        // the four pixels of a gather
+        const reading = i.*.op.number < isa.IMAGE_STORE.number || i.*.op.number >= isa.IMAGE_GET_RESINFO.number
+        const sampled = i.*.op.number >= isa.IMAGE_SAMPLE.number
+        note(uses, &count, i.*.src0, if i.*.imm == 0 { 1 } else { i.*.imm }, false)
+        note(uses, &count, i.*.src1, 8, false)
+        if sampled { note(uses, &count, i.*.src2, 4, false) }
+        var words: u32 = 0
+        var bits = i.*.extra
+        while bits != 0 {
+            words += bits & 1
+            bits >>= 1
+        }
+        if startsWith(decode.name(i.*.op), "image_gather4") { words = 4 }
+        note(uses, &count, i.*.dst, words, reading)
+        return count
+    }
     if f == isa.Format.vintrp {
         // p1 reads I, p2 J and the register it accumulates in, mov a
         // parameter; each reads m0 (the primitive's mask)
@@ -1112,10 +1760,15 @@ var loopEnd: [MAX_LOOPS]u32 = undefined
 pub var highestV: u32 = 0
 pub var highestS: u32 = 0
 
-// The index of a virtual register in the interval tables.
+// The index of a virtual register's run in the interval tables: that of
+// its first register.
 fn slot(r: u16) -> usize {
-    if isVirtualV(r) { return @intCast(usize, r - VIRTUAL_V) }
-    return @intCast(usize, MAX_VIRTUAL) + @intCast(usize, r - VIRTUAL_S)
+    if isVirtualV(r) {
+        const k = @intCast(usize, r - VIRTUAL_V)
+        return k - @intCast(usize, vInside[k])
+    }
+    const k = @intCast(usize, r - VIRTUAL_S)
+    return @intCast(usize, MAX_VIRTUAL) + k - @intCast(usize, sInside[k])
 }
 
 fn touch(r: u16, at: u32) -> void {
@@ -1147,9 +1800,11 @@ fn intervals() -> void {
                 k += 1
             }
         } else if line.kind == LineKind.loopBegin {
-            if depth < 64 {
+            if depth < 64 && loops + depth < @intCast(u32, MAX_LOOPS) {
                 stack[depth] = at
                 depth += 1
+            } else {
+                fail(ir.Failure.tooLarge)
             }
         } else if line.kind == LineKind.loopEnd {
             if depth > 0 && loops < @intCast(u32, MAX_LOOPS) {
@@ -1161,24 +1816,31 @@ fn intervals() -> void {
         }
         at += 1
     }
+    if depth != 0 { fail(ir.Failure.tooLarge) }
     // Through a loop: a register used in it and made before it lives to
     // its end; one made in it and used after it lives from its beginning.
-    var round: u32 = 0
-    while round < 3 {
-        var l: u32 = 0
-        while l < loops {
-            s = 0
-            while s < MAX_VIRTUAL * 2 {
-                if first[s] != NONE {
-                    const inside = last[s] >= loopBegin[l] && first[s] <= loopEnd[l]
-                    if inside && first[s] < loopBegin[l] && last[s] < loopEnd[l] { last[s] = loopEnd[l] }
-                    if inside && last[s] > loopEnd[l] && first[s] > loopBegin[l] { first[s] = loopBegin[l] }
+    s = 0
+    while s < MAX_VIRTUAL + @intCast(usize, sCount) {
+        if s == @intCast(usize, vCount) && s < MAX_VIRTUAL { s = MAX_VIRTUAL }
+        if s >= MAX_VIRTUAL + @intCast(usize, sCount) { break }
+        var moved = first[s] != NONE
+        while moved {
+            moved = false
+            var l: u32 = 0
+            while l < loops {
+                const inside = last[s] >= loopBegin[l] && first[s] <= loopEnd[l]
+                if inside && first[s] < loopBegin[l] && last[s] < loopEnd[l] {
+                    last[s] = loopEnd[l]
+                    moved = true
                 }
-                s += 1
+                if inside && last[s] > loopEnd[l] && first[s] > loopBegin[l] {
+                    first[s] = loopBegin[l]
+                    moved = true
+                }
+                l += 1
             }
-            l += 1
         }
-        round += 1
+        s += 1
     }
 }
 
@@ -1215,12 +1877,25 @@ fn allocate() -> bool {
         const v = @intCast(usize, order[n])
         const start = first[v]
         if v < MAX_VIRTUAL {
+            const size = @intCast(u32, vSize[v])
             var r: u32 = firstFreeVgpr
-            while r < 256 && vFree[r] > start { r += 1 }
-            if r >= 256 { return false }
-            vFree[r] = last[v] + 1
+            var j: u32 = 0
+            while j < size {
+                if r + size > 256 { return false }
+                if vFree[r + j] > start {
+                    r += j + 1
+                    j = 0
+                } else {
+                    j += 1
+                }
+            }
+            j = 0
+            while j < size {
+                vFree[r + j] = last[v] + 1
+                j += 1
+            }
             assigned[v] = encode.VGPR + @intCast(u16, r)
-            if r > highestV { highestV = r }
+            if r + size - 1 > highestV { highestV = r + size - 1 }
         } else {
             const size = @intCast(u32, sSize[v - MAX_VIRTUAL])
             var step = size
@@ -1268,7 +1943,8 @@ fn sortByStart(count: u32) -> void {
 }
 
 fn physical(r: u16) -> u16 {
-    if isVirtualV(r) || isVirtualS(r) { return assigned[slot(r)] }
+    if isVirtualV(r) { return assigned[slot(r)] + @intCast(u16, vInside[@intCast(usize, r - VIRTUAL_V)]) }
+    if isVirtualS(r) { return assigned[slot(r)] + @intCast(u16, sInside[@intCast(usize, r - VIRTUAL_S)]) }
     return r
 }
 
@@ -1397,7 +2073,7 @@ fn insertWaits() -> void {
                 }
                 outLgkm = true
             }
-            if f == isa.Format.mubuf || f == isa.Format.mtbuf {
+            if f == isa.Format.mubuf || f == isa.Format.mtbuf || f == isa.Format.mimg {
                 var uses: [8]Use = undefined
                 const count = usesOf(&line.inst, &uses)
                 var u: u32 = 0
@@ -1423,15 +2099,20 @@ fn insertWaits() -> void {
     out(Line.{ .kind = LineKind.inst, .inst = encode.blank(isa.S_ENDPGM), .label = 0 })
 }
 
+fn readsScalarsForMemory(f: isa.Format) -> bool { return f == isa.Format.mubuf || f == isa.Format.mtbuf || f == isa.Format.mimg }
+
 // The wait states the card needs between instructions, as s_nop: a scalar
-// register written by a vector instruction, read by a buffer instruction
-// (5; the study's first row, aco_insert_NOPs.cpp); and before a branch,
-// when a register some buffer instruction reads was written so by a
+// register written by a vector instruction, read by a buffer or image
+// instruction (5; the study's first row, aco_insert_NOPs.cpp); and before
+// a branch, when a register some such instruction reads was written so by a
 // vector instruction less than 5 states before, the rest of the 5, so
-// that every path into a label has its states. The other rows of the
-// study's table are for instructions this compiler does not emit (DPP,
-// s_setreg, m0, v_readlane, v_div_fmas, scalar stores, stores of more than
-// two registers). Works on any line list
+// that every path into a label has its states. A vector register written
+// by a vector instruction, read by one through DPP (2: the same file,
+// handle_valu_then_read_hazard); at a label it counts as written by the
+// instruction before the branch there. The other rows of the study's
+// table are for instructions this compiler does not emit (exec written by
+// a comparison, s_setreg, v_readlane, v_div_fmas, scalar stores, stores of
+// more than two registers). Works on any line list
 // of physical registers: `padHazards(input, count, output)`.
 pub fn padHazards(input: []const Line, output: []Line) -> usize {
     var written: [128]u64 = undefined
@@ -1450,16 +2131,28 @@ pub fn padHazards(input: []const Line, output: []Line) -> usize {
     var scan: usize = 0
     while scan < input.length {
         const line = input[scan]
-        if line.kind == LineKind.inst && (line.inst.op.format == isa.Format.mubuf || line.inst.op.format == isa.Format.mtbuf) {
-            var j: usize = 0
-            while j < 4 {
-                if @intCast(usize, line.inst.src1) + j < 128 { vmemReads[@intCast(usize, line.inst.src1) + j] = true }
-                j += 1
+        if line.kind == LineKind.inst && readsScalarsForMemory(line.inst.op.format) {
+            var uses: [8]Use = undefined
+            const n = usesOf(&line.inst, &uses)
+            var u: u32 = 0
+            while u < n {
+                var j: usize = 0
+                while j < @intCast(usize, uses[u].size) {
+                    if @intCast(usize, uses[u].reg) + j < 128 { vmemReads[@intCast(usize, uses[u].reg) + j] = true }
+                    j += 1
+                }
+                u += 1
             }
-            if line.inst.src2 < 128 { vmemReads[@intCast(usize, line.inst.src2)] = true }
         }
         scan += 1
     }
+    var vectorWritten: [256]u64 = undefined
+    k = 0
+    while k < 256 {
+        vectorWritten[k] = 0
+        k += 1
+    }
+    var labelled: u64 = 0
     var now: u64 = 100
     var lastValuScalar: u64 = 0
     var count: usize = 0
@@ -1469,23 +2162,28 @@ pub fn padHazards(input: []const Line, output: []Line) -> usize {
         var needed: u64 = 0
         if line.kind == LineKind.inst {
             const f = line.inst.op.format
-            if f == isa.Format.mubuf || f == isa.Format.mtbuf {
-                var j: u16 = 0
-                while j < 4 {
-                    const r = @intCast(usize, line.inst.src1 + j)
-                    if r < 128 && written[r] != 0 && now - written[r] < 5 {
-                        const gap = 5 - (now - written[r])
-                        if gap > needed { needed = gap }
+            if readsScalarsForMemory(f) {
+                var uses: [8]Use = undefined
+                const n = usesOf(&line.inst, &uses)
+                var u: u32 = 0
+                while u < n {
+                    var j: usize = 0
+                    while j < @intCast(usize, uses[u].size) {
+                        const r = @intCast(usize, uses[u].reg) + j
+                        if r < 128 && written[r] != 0 && now - written[r] < 5 {
+                            const gap = 5 - (now - written[r])
+                            if gap > needed { needed = gap }
+                        }
+                        j += 1
                     }
-                    j += 1
+                    u += 1
                 }
-                if line.inst.src2 < 128 {
-                    const r = @intCast(usize, line.inst.src2)
-                    if written[r] != 0 && now - written[r] < 5 {
-                        const gap = 5 - (now - written[r])
-                        if gap > needed { needed = gap }
-                    }
-                }
+            }
+            if line.inst.form == encode.Form.dpp && encode.isVgpr(line.inst.src0) {
+                const r = @intCast(usize, line.inst.src0 - encode.VGPR)
+                var when = vectorWritten[r]
+                if labelled > when { when = labelled }
+                if when != 0 && now - when < 2 { needed = 2 - (now - when) }
             }
         } else if line.kind == LineKind.branch {
             if lastValuScalar != 0 && now - lastValuScalar < 5 { needed = 5 - (now - lastValuScalar) }
@@ -1501,6 +2199,8 @@ pub fn padHazards(input: []const Line, output: []Line) -> usize {
             output[count] = line
             count += 1
         }
+        // (the branch there is one state)
+        if line.kind == LineKind.label { labelled = now - 1 }
         if line.kind == LineKind.inst || line.kind == LineKind.branch {
             const f = line.inst.op.format
             const isValu = f == isa.Format.vop1 || f == isa.Format.vop2 || f == isa.Format.vopc || f == isa.Format.vop3
@@ -1509,6 +2209,7 @@ pub fn padHazards(input: []const Line, output: []Line) -> usize {
                 const n = usesOf(&line.inst, &uses)
                 var u: u32 = 0
                 while u < n {
+                    if uses[u].write && encode.isVgpr(uses[u].reg) { vectorWritten[@intCast(usize, uses[u].reg - encode.VGPR)] = now + 1 }
                     if uses[u].write && uses[u].reg < 128 {
                         var j: u32 = 0
                         while j < uses[u].size {
@@ -1615,39 +2316,110 @@ pub const Facts = struct {
     interpLocation: [16]u32
     interpFlat: u32
     colourTargets: u32
+    // The descriptor sets it reads (bit s) and the bindings of each (bit
+    // b; `bindings` is set 0's).
+    sets: u32
+    setBindings: [4]u32
+    // A fragment shader: SPI_PS_INPUT_ENA's word, the vector registers it
+    // loads, whether the shader drops pixels, exports a depth, and which
+    // interpolated inputs are gl_PointCoord (bit n).
+    psInputEna: u32
+    entryVgprs: u32
+    kills: bool
+    writesDepth: bool
+    pointCoord: u32
+    // A vertex shader's position exports (2 with gl_PointSize).
+    positionExports: u32
+    pointSize: bool
 }
+
+// SPI_PS_INPUT_ENA's bits (Mesa's registers/gfx8.json).
+pub const PERSP_CENTER_ENA: u32 = 0x2
+pub const LINEAR_CENTER_ENA: u32 = 0x20
+pub const POS_X_FLOAT_ENA: u32 = 0x100
+pub const POS_Y_FLOAT_ENA: u32 = 0x200
+pub const POS_Z_FLOAT_ENA: u32 = 0x400
+pub const POS_W_FLOAT_ENA: u32 = 0x800
+pub const FRONT_FACE_ENA: u32 = 0x1000
 
 // The registers the entry values are in: each vertex input's component
 // (location * 4 + component), each fragment input's, the vertex's and
 // the instance's index.
 var attributeRegister: [64]u16 = undefined
-var interpRegister: [64]u16 = undefined
+var interpRegister: [68]u16 = undefined
 var vertexIndexRegister: u16 = 0
 var instanceIndexRegister: u16 = 0
 var vertexDescriptor: [32]u16 = undefined
 
-// The stage's entry registers.
+// The sets the shader reads (bit s).
+fn setsRead() -> u32 {
+    var sets: u32 = 0
+    var r: u32 = 0
+    while r < ir.resourceCount {
+        if ir.resources[r].used { sets |= @intCast(u32, 1) << @intCast(u5, ir.resources[r].set) }
+        r += 1
+    }
+    return sets
+}
+
+// The stage's entry registers. Sets 1 to 3 have six user data words after
+// the stage's others when the shader reads one of them.
 fn enter(stage: ir.Stage) -> void {
+    var own: u32 = 0
     if stage == ir.Stage.vertex {
-        setPointer = VERTEX_SET_POINTER
+        setPointers[0] = VERTEX_SET_POINTER
         pushPointer = VERTEX_PUSH_POINTER
         userSgprs = VERTEX_USER_SGPRS
-        firstFreeSgpr = VERTEX_USER_SGPRS
         firstFreeVgpr = 2
     } else if stage == ir.Stage.fragment {
-        setPointer = SET_POINTER
+        setPointers[0] = SET_POINTER
         pushPointer = PUSH_POINTER
         userSgprs = FRAGMENT_USER_SGPRS
-        firstFreeSgpr = FRAGMENT_USER_SGPRS + 1
-        firstFreeVgpr = 2
+        own = 1
     } else {
-        setPointer = SET_POINTER
+        setPointers[0] = SET_POINTER
         pushPointer = PUSH_POINTER
         userSgprs = USER_SGPRS
-        firstFreeSgpr = FIRST_FREE_SGPR
+        own = 3
         firstFreeVgpr = FIRST_FREE_VGPR
     }
+    var set: u32 = 1
+    while set < 4 {
+        setPointers[set] = @intCast(u16, userSgprs + 2 * (set - 1))
+        set += 1
+    }
+    if ir.hasLayout && setsRead() > 1 { userSgprs += 6 }
+    groupId = @intCast(u16, userSgprs)
+    primMask = @intCast(u16, userSgprs)
+    firstFreeSgpr = userSgprs + own
+    psInputEna = 0
+    if stage == ir.Stage.fragment {
+        // what the card loads, in the register's order: the barycentrics
+        // I, J with perspective, the linear ones, the pixel's place, the
+        // face
+        psInputEna = PERSP_CENTER_ENA
+        var at: u32 = 2
+        linearCentre = 0
+        if ir.shape.inputLinear & ir.shape.inputs != 0 {
+            psInputEna |= LINEAR_CENTER_ENA
+            linearCentre = encode.VGPR + @intCast(u16, at)
+            at += 2
+        }
+        var e: u32 = 0
+        while e < 5 {
+            entryRegister[e] = 0
+            if (ir.shape.entries >> @intCast(u5, e)) & 1 != 0 {
+                psInputEna |= if e == 4 { FRONT_FACE_ENA } else { POS_X_FLOAT_ENA << @intCast(u5, e) }
+                entryRegister[e] = encode.VGPR + @intCast(u16, at)
+                at += 1
+            }
+            e += 1
+        }
+        firstFreeVgpr = at
+    }
 }
+
+var psInputEna: u32 = 0
 
 // v_add_co_u32 d, s, v (the carry into vcc, not read).
 fn addIndex(base: u16, vector: u16) -> u16 {
@@ -1702,7 +2474,30 @@ fn vertexStart(facts: *Facts) -> bool {
         if (ir.shape.attributes >> @intCast(u5, location)) & 1 != 0 {
             const input = ir.vertexInputs[location]
             const wanted = ir.shape.attributeComponents[location]
-            var k: u32 = 0
+            const format = ir.vertexFormats[location]
+            var fetched: u32 = 0
+            if format != 0 {
+                // a packed format: its components with one instruction,
+                // which turns them into words (ACO's MTBUF with as many
+                // components as are read)
+                fetched = if wanted < input.components { wanted } else { input.components }
+                const run = newRun(fetched)
+                var i = encode.blank(if fetched == 1 { isa.TBUFFER_LOAD_FORMAT_X } else if fetched == 2 { isa.TBUFFER_LOAD_FORMAT_XY } else if fetched == 3 { isa.TBUFFER_LOAD_FORMAT_XYZ } else { isa.TBUFFER_LOAD_FORMAT_XYZW })
+                i.dst = run
+                i.src0 = if input.perInstance { instanceIndexRegister } else { vertexIndexRegister }
+                i.src1 = vertexDescriptor[input.binding]
+                i.src2 = encode.constant(0)
+                i.flags = encode.IDXEN
+                i.imm = input.offset
+                i.extra = format | input.number << 4
+                put(i)
+                var c: u32 = 0
+                while c < fetched {
+                    attributeRegister[location * 4 + c] = run + @intCast(u16, c)
+                    c += 1
+                }
+            }
+            var k = fetched
             while k < wanted {
                 const r = newV()
                 attributeRegister[location * 4 + k] = r
@@ -1721,7 +2516,7 @@ fn vertexStart(facts: *Facts) -> bool {
                 } else {
                     // what the format does not have: 0, 0, then 1
                     var word: u32 = 0
-                    if k == 3 { word = if input.number == ir.NUMBER_FLOAT { ir.FLOAT_ONE } else { 1 } }
+                    if k == 3 { word = if ir.shape.attributeSort[location] == ir.NUMBER_FLOAT { ir.FLOAT_ONE } else { 1 } }
                     var i = encode.blank(isa.V_MOV_B32)
                     i.dst = r
                     i.src0 = inlineOf(word)
@@ -1739,17 +2534,24 @@ fn vertexStart(facts: *Facts) -> bool {
 pub const BUF_DATA_FORMAT_32: u32 = 4
 
 // A fragment shader's start: m0, then each input component interpolated.
-fn fragmentStart(facts: *Facts) -> void {
+fn fragmentStart(facts: *Facts) -> bool {
     var m = encode.blank(isa.S_MOV_B32)
     m.dst = encode.M0
-    m.src0 = PRIM_MASK
+    m.src0 = primMask
     put(m)
     var attribute: u32 = 0
     var location: u32 = 0
-    while location < ir.MAX_LOCATIONS {
+    while location <= ir.POINT_COORD {
         if (ir.shape.inputs >> @intCast(u5, location)) & 1 != 0 {
+            if attribute >= 16 {
+                fail(ir.Failure.interface)
+                return false
+            }
             const flat = (ir.shape.inputFlat >> @intCast(u5, location)) & 1 != 0
-            facts.*.interpLocation[attribute] = location
+            const linear = (ir.shape.inputLinear >> @intCast(u5, location)) & 1 != 0
+            const weights = if linear { linearCentre } else { encode.VGPR }
+            facts.*.interpLocation[attribute] = if location == ir.POINT_COORD { NONE } else { location }
+            if location == ir.POINT_COORD { facts.*.pointCoord |= @intCast(u32, 1) << @intCast(u5, attribute) }
             if flat { facts.*.interpFlat |= @intCast(u32, 1) << @intCast(u5, attribute) }
             var c: u32 = 0
             while c < 4 {
@@ -1767,12 +2569,12 @@ fn fragmentStart(facts: *Facts) -> void {
                     } else {
                         var p1 = encode.blank(isa.V_INTERP_P1_F32)
                         p1.dst = r
-                        p1.src0 = encode.VGPR
+                        p1.src0 = weights
                         p1.extra = attribute | c << 8
                         put(p1)
                         var p2 = encode.blank(isa.V_INTERP_P2_F32)
                         p2.dst = r
-                        p2.src0 = encode.VGPR + 1
+                        p2.src0 = weights + 1
                         p2.extra = attribute | c << 8
                         put(p2)
                     }
@@ -1784,40 +2586,52 @@ fn fragmentStart(facts: *Facts) -> void {
         location += 1
     }
     facts.*.interpolated = attribute
+    return true
 }
 
 // The exports at the end (ir.exports), each source in a vector register;
-// done on the vertex shader's position export, done and the valid mask
-// on the fragment shader's last one (or a null export).
+// done on the vertex shader's last position export, done and the valid
+// mask on the fragment shader's last one (or a null export). The card
+// reads an export's registers after the instruction: all the sources are
+// made before the first, so that none is written while it is out.
 fn exportAll(facts: *Facts) -> void {
     const stage = ir.shape.stage
+    var sources: [24][4]u16 = undefined
+    var lastOne: u32 = NONE
     var k: u32 = 0
-    var lastColour: u32 = ir.NONE
     while k < ir.exportCount {
-        if stage == ir.Stage.fragment { lastColour = k }
+        const e = ir.exports[k]
+        if stage == ir.Stage.fragment || (e.target >= ir.EXP_POS0 && e.target < ir.EXP_PARAM0) { lastOne = k }
+        var c: usize = 0
+        while c < 4 {
+            sources[k][c] = 0
+            if (e.mask >> @intCast(u5, c)) & 1 != 0 { sources[k][c] = inVector(if e.values[c] == NONE { ir.constant(ir.Sort.word, 0) } else { e.values[c] }) }
+            c += 1
+        }
+        c = 0
+        while c < 4 {
+            // (a component the card does not take: any register)
+            if sources[k][c] == 0 { sources[k][c] = encode.VGPR }
+            c += 1
+        }
         k += 1
     }
     k = 0
     while k < ir.exportCount {
         const e = ir.exports[k]
-        var sources: [4]u16 = undefined
-        var c: usize = 0
-        while c < 4 {
-            sources[c] = inVector(if e.values[c] == NONE { ir.constant(ir.Sort.word, 0) } else { e.values[c] })
-            c += 1
-        }
         var x = encode.blank(EXPORT)
         x.imm = e.target
-        x.extra = 0xF
-        x.src0 = sources[0]
-        x.src1 = sources[1]
-        x.src2 = sources[2]
-        x.src3 = sources[3]
-        if stage == ir.Stage.vertex && e.target == ir.EXP_POS0 { x.flags = encode.DONE }
-        if stage == ir.Stage.vertex && e.target >= ir.EXP_PARAM0 { facts.*.parameters += 1 }
-        if stage == ir.Stage.fragment {
-            facts.*.colourTargets |= @intCast(u32, 1) << @intCast(u5, e.target - ir.EXP_MRT0)
-            if k == lastColour { x.flags = encode.DONE | encode.VALID_MASK }
+        x.extra = e.mask
+        x.src0 = sources[k][0]
+        x.src1 = sources[k][1]
+        x.src2 = sources[k][2]
+        x.src3 = sources[k][3]
+        if stage == ir.Stage.vertex {
+            if k == lastOne { x.flags = encode.DONE }
+            if e.target >= ir.EXP_PARAM0 { facts.*.parameters += 1 } else { facts.*.positionExports += 1 }
+        } else {
+            if e.target < ir.EXP_MRTZ { facts.*.colourTargets |= @intCast(u32, 1) << @intCast(u5, e.target - ir.EXP_MRT0) }
+            if k == lastOne { x.flags = encode.DONE | encode.VALID_MASK }
         }
         put(x)
         k += 1
@@ -1838,14 +2652,82 @@ fn exportAll(facts: *Facts) -> void {
 // The export instruction (aco_opcodes.py's "exp": format EXP, no number).
 pub const EXPORT = isa.Op.{ .format = isa.Format.exp, .number = 0 }
 
+// The descriptors all loaded at the start, by set and place.
+fn loadAll() -> void {
+    if descriptors != Descriptors.first { return }
+    while true {
+        var best: u32 = NONE
+        var r: u32 = 0
+        while r < ir.resourceCount {
+            const x = ir.resources[r]
+            if x.used && resourceRegister[r] == 0 && !onlyIndexed(r) {
+                if best == NONE || x.set < ir.resources[best].set || (x.set == ir.resources[best].set && x.offset < ir.resources[best].offset) { best = r }
+            }
+            r += 1
+        }
+        if best == NONE { return }
+        resourceRegister[best] = loadDescriptor(best)
+    }
+}
+
+// Whether only elements of an array the shader computes are read there
+// (their descriptors are loaded where they are used).
+fn onlyIndexed(resource: u32) -> bool {
+    var indexed = false
+    var k: u32 = 0
+    while k < ir.sampleCount {
+        const s = ir.samples[k]
+        if s.image == resource {
+            if s.index == NONE { return false }
+            indexed = true
+        }
+        if s.sampler == resource {
+            if s.samplerIndex == NONE { return false }
+            indexed = true
+        }
+        k += 1
+    }
+    return indexed
+}
+
 // The program of the form read by shader_ir.read: its words into `words`.
+// When the registers do not suffice it is written again with the
+// descriptors loaded where they are used, then with what the uniform
+// buffers give in vector registers.
 pub fn generate(words: []u32, facts: *Facts) -> bool {
+    descriptors = Descriptors.first
+    if write(words, facts) { return true }
+    if !ir.hasLayout { return false }
+    if failed == ir.Failure.registers {
+        descriptors = Descriptors.lists
+        if write(words, facts) { return true }
+    }
+    if failed == ir.Failure.registers {
+        descriptors = Descriptors.uses
+        if write(words, facts) { return true }
+    }
+    if failed == ir.Failure.registers && !ir.vectorLoads {
+        ir.vectorLoads = true
+        ir.markUniform()
+        if write(words, facts) { return true }
+    }
+    return false
+}
+
+fn write(words: []u32, facts: *Facts) -> bool {
     failed = ir.Failure.none
     lineCount = 0
     labelCount = 0
     vCount = 0
     sCount = 0
     keptCount = 0
+    loadedCount = 0
+    waitCount = 0
+    openCount = 0
+    follows = 0
+    exactLanes = 0
+    lastNeeded = false
+    lastLabel = newLabel()
     const stage = ir.shape.stage
     enter(stage)
     facts.*.stage = stage
@@ -1855,6 +2737,8 @@ pub fn generate(words: []u32, facts: *Facts) -> bool {
     facts.*.interpolated = 0
     facts.*.interpFlat = 0
     facts.*.colourTargets = 0
+    facts.*.pointCoord = 0
+    facts.*.positionExports = 0
     var at: usize = 0
     while at < 16 {
         facts.*.parameterOf[at] = ir.parameterOf[at]
@@ -1866,31 +2750,43 @@ pub fn generate(words: []u32, facts: *Facts) -> bool {
         location[n] = 0
         n += 1
     }
+    at = 0
+    while at < 64 {
+        resourceRegister[at] = 0
+        at += 1
+    }
     // the buffers' descriptors, once
-    var b: u32 = 0
-    while b < ir.MAX_BINDINGS {
-        descriptor[b] = 0
-        if (ir.shape.bindings & (@intCast(u32, 1) << b)) != 0 {
-            const d = newS(4)
-            descriptor[b] = d
-            var i = encode.blank(isa.S_LOAD_DWORDX4)
-            i.dst = d
-            i.src0 = setPointer
-            i.flags = encode.IMM
-            i.imm = 16 * b
-            put(i)
+    if ir.hasLayout {
+        loadAll()
+    } else {
+        var b: u32 = 0
+        while b < ir.MAX_BINDINGS {
+            if (ir.shape.bindings & (@intCast(u32, 1) << b)) != 0 {
+                ir.resources[b] = ir.Resource.{ .set = 0, .offset = 16 * b, .words = 4, .used = true }
+                resourceRegister[b] = loadDescriptor(b)
+            }
+            b += 1
         }
-        b += 1
+    }
+    if stage == ir.Stage.fragment && ir.shape.derivatives {
+        // whole quads: each lane's neighbours run too, and are not
+        // exported
+        exactLanes = newS(2)
+        sop1(isa.S_MOV_B64, exactLanes, encode.EXEC)
+        sop1(isa.S_WQM_B64, encode.EXEC, encode.EXEC)
     }
     if stage == ir.Stage.vertex {
         if !vertexStart(facts) { return false }
         facts.*.vgprComponents = 1
     }
-    if stage == ir.Stage.fragment { fragmentStart(facts) }
+    if stage == ir.Stage.fragment && !fragmentStart(facts) { return false }
     selectList(ir.root)
+    if lastNeeded { placeLabel(lastLabel) }
+    if exactLanes != 0 { sop1(isa.S_MOV_B64, encode.EXEC, exactLanes) }
     if stage != ir.Stage.compute { exportAll(facts) }
     if failed != ir.Failure.none { return false }
     intervals()
+    if failed != ir.Failure.none { return false }
     if !allocate() {
         fail(ir.Failure.registers)
         return false
@@ -1916,6 +2812,37 @@ pub fn generate(words: []u32, facts: *Facts) -> bool {
     facts.*.groupSizeY = ir.shape.localSizeY
     facts.*.groupSizeZ = ir.shape.localSizeZ
     facts.*.pushWords = ir.shape.pushWords
-    facts.*.bindings = ir.shape.bindings
+    bindingsRead(facts)
+    facts.*.psInputEna = psInputEna
+    facts.*.entryVgprs = if stage == ir.Stage.compute { 3 } else { firstFreeVgpr }
+    facts.*.kills = ir.shape.kills
+    facts.*.writesDepth = ir.shape.writesDepth
+    facts.*.pointSize = ir.shape.writesPointSize
     return true
+}
+
+// The sets and the bindings the shader reads.
+fn bindingsRead(facts: *Facts) -> void {
+    if !ir.hasLayout {
+        facts.*.bindings = ir.shape.bindings
+        facts.*.sets = if ir.shape.bindings != 0 { 1 } else { 0 }
+        facts.*.setBindings = [4]u32{ ir.shape.bindings, 0, 0, 0 }
+        return
+    }
+    facts.*.sets = setsRead()
+    facts.*.setBindings = [4]u32{ 0, 0, 0, 0 }
+    var r: u32 = 0
+    while r < ir.resourceCount {
+        const x = ir.resources[r]
+        var b: usize = 0
+        while x.used && b < ir.layout.length {
+            const l = ir.layout[b]
+            if l.set == x.set && x.offset >= l.offset && x.offset < l.offset + l.count * 4 * ir.descriptorWords(l.kind) && l.binding < 32 {
+                facts.*.setBindings[l.set] |= @intCast(u32, 1) << @intCast(u5, l.binding)
+            }
+            b += 1
+        }
+        r += 1
+    }
+    facts.*.bindings = facts.*.setBindings[0]
 }

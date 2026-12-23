@@ -48,7 +48,18 @@ struct Presenter {
     static constexpr uint64_t importKept = 60;
     Import imports[importCount];
     uint64_t copies { 0 };
+    // (The device lost, or a copy it never ended: nothing is asked of it
+    // any more.)
+    bool lost { false };
 };
+
+// How long a copy is waited for: a card that hangs is given up by its
+// driver long before; past this the driver itself is taken for hung, and
+// the window goes on without it.
+constexpr uint64_t copyWaitNanoseconds = 10ull * 1000 * 1000 * 1000;
+
+// The most rectangles one copy takes; more are copied as the whole.
+constexpr int mostRectangles = 32;
 
 void freeImport(Presenter& p, Presenter::Import& import)
 {
@@ -150,6 +161,22 @@ extern "C" void* mlxVulkanPresenterCreate(void* physicalDevice, void* device, vo
     return p;
 }
 
+// The presenter gone with its device lost. ANGLE, which lost it too, never
+// lets go of its views of the image: the image, the pool and the fence go
+// with the process. The window's memory is let go of here (every copy was
+// waited for), unless mlxVulkanPresenterCopy did, or could not.
+extern "C" void mlxVulkanPresenterAbandon(void* presenter)
+{
+    auto* p = static_cast<Presenter*>(presenter);
+    if (!p)
+        return;
+    if (!p->lost) {
+        for (auto& import : p->imports)
+            freeImport(*p, import);
+    }
+    delete p;
+}
+
 extern "C" void mlxVulkanPresenterDestroy(void* presenter)
 {
     auto* p = static_cast<Presenter*>(presenter);
@@ -211,14 +238,22 @@ extern "C" bool mlxVulkanPresenterMakeImage(void* presenter, int width, int heig
 // glAcquireTexturesANGLE, into LAYOUT_AFTER) into
 // PIXELS (STRIDE words a row: the window's buffer, its memory imported for
 // the copy); LOCK and UNLOCK around the queue's use (ANGLE's
-// eglLockVulkanQueueANGLE). Waits for the copy; false when the memory
-// cannot be imported or the copy fails.
-extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, void (*lock)(void*), void (*unlock)(void*), void* lockContext)
+// eglLockVulkanQueueANGLE). Of it only the RECTANGLE_COUNT rectangles at
+// RECTANGLES (x, y, width and height each, within the frame): PIXELS holds
+// the rest; the whole when there are none, or too many. Waits for the copy:
+// 1 when it is done, 0 when the memory cannot be imported or the copy
+// cannot be made (the caller reads the frame instead), -1 when the device
+// is lost, or does not end the copy: the caller gives the GPU up.
+extern "C" int mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, void (*lock)(void*), void (*unlock)(void*), void* lockContext)
 {
     auto& p = *static_cast<Presenter*>(presenter);
     *layoutAfter = glLayout;
+    if (p.lost)
+        return -1;
     if (!p.image || width <= 0 || height <= 0)
-        return false;
+        return 0;
+    VkBufferImageCopy regions[mostRectangles];
+    uint32_t regionCount = 0;
     // The rows' memory, from an address the device's alignment allows.
     uintptr_t first = reinterpret_cast<uintptr_t>(pixels);
     uintptr_t end = first + (static_cast<uintptr_t>(height - 1) * stride + width) * 4;
@@ -238,13 +273,24 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
             oldest = &import;
     }
     if (!found) {
+        // (A window of another size has other buffers. Those of the last
+        // size go now: one made later at the same address, of the same
+        // size again, would be taken for the one that was there, and on
+        // brixOS an import holds the pages it was made of, not whatever is
+        // at the address. Two buffers of one window can differ by the
+        // pages they begin and end in.)
+        for (auto& import : p.imports) {
+            VkDeviceSize difference = import.size > size ? import.size - size : size - import.size;
+            if (import.buffer && difference > 2 * p.hostAlignment)
+                freeImport(p, import);
+        }
         VkMemoryHostPointerPropertiesEXT hostProperties { };
         hostProperties.sType = VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT;
         static bool trace = getenv("MLX_TRACE_COMPOSITOR");
         if (p.hostPointerProperties(p.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, hostPointer, &hostProperties) != VK_SUCCESS || !hostProperties.memoryTypeBits) {
             if (trace)
                 fprintf(stderr, "presenter: the device takes no host pointer for the window's buffer\n");
-            return false;
+            return 0;
         }
         VkExternalMemoryBufferCreateInfo external { };
         external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
@@ -257,7 +303,7 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
         bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkBuffer buffer = VK_NULL_HANDLE;
         if (vkCreateBuffer(p.device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS)
-            return false;
+            return 0;
         VkMemoryRequirements requirements;
         vkGetBufferMemoryRequirements(p.device, buffer, &requirements);
         VkImportMemoryHostPointerInfoEXT import { };
@@ -277,7 +323,7 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
             vkDestroyBuffer(p.device, buffer, nullptr);
             if (memory)
                 vkFreeMemory(p.device, memory, nullptr);
-            return false;
+            return 0;
         }
         freeImport(p, *oldest);
         found = oldest;
@@ -289,7 +335,7 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
     }
     found->lastUsed = p.copies;
     VkBuffer buffer = found->buffer;
-    bool copied = false;
+    VkResult result = VK_SUCCESS;
     {
         VkImageLayout layout = vulkanLayout(glLayout);
         VkCommandBufferBeginInfo begin { };
@@ -310,13 +356,24 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
         toSource.image = p.image;
         toSource.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
         vkCmdPipelineBarrier(p.commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
-        VkBufferImageCopy region { };
-        region.bufferOffset = first - base;
-        region.bufferRowLength = static_cast<uint32_t>(stride);
-        region.bufferImageHeight = static_cast<uint32_t>(height);
-        region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-        region.imageExtent = { static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1 };
-        vkCmdCopyImageToBuffer(p.commands, p.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        auto addRegion = [&](int x, int y, int regionWidth, int regionHeight) {
+            VkBufferImageCopy& region = regions[regionCount++];
+            region = { };
+            region.bufferOffset = first - base + (static_cast<VkDeviceSize>(y) * stride + x) * 4;
+            region.bufferRowLength = static_cast<uint32_t>(stride);
+            region.bufferImageHeight = static_cast<uint32_t>(regionHeight);
+            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            region.imageOffset = { x, y, 0 };
+            region.imageExtent = { static_cast<uint32_t>(regionWidth), static_cast<uint32_t>(regionHeight), 1 };
+        };
+        if (rectangleCount > 0 && rectangleCount <= mostRectangles) {
+            for (int i = 0; i < rectangleCount; ++i) {
+                const int* rectangle = rectangles + i * 4;
+                addRegion(rectangle[0], rectangle[1], rectangle[2], rectangle[3]);
+            }
+        } else
+            addRegion(0, 0, width, height);
+        vkCmdCopyImageToBuffer(p.commands, p.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, regionCount, regions);
         VkBufferMemoryBarrier toHost { };
         toHost.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         toHost.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -334,7 +391,8 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
         if (layout == VK_IMAGE_LAYOUT_UNDEFINED)
             *layoutAfter = 0x9592;
         vkCmdPipelineBarrier(p.commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 1, &toHost, 1, &back);
-        if (vkEndCommandBuffer(p.commands) == VK_SUCCESS) {
+        result = vkEndCommandBuffer(p.commands);
+        if (result == VK_SUCCESS) {
             VkSubmitInfo submit { };
             submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             submit.commandBufferCount = 1;
@@ -343,12 +401,13 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
             struct timespec t0, t1, t2;
             clock_gettime(CLOCK_MONOTONIC, &t0);
             lock(lockContext);
-            VkResult result = vkQueueSubmit(p.queue, 1, &submit, p.fence);
+            result = vkQueueSubmit(p.queue, 1, &submit, p.fence);
             unlock(lockContext);
             clock_gettime(CLOCK_MONOTONIC, &t1);
             if (result == VK_SUCCESS) {
-                copied = vkWaitForFences(p.device, 1, &p.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
-                vkResetFences(p.device, 1, &p.fence);
+                result = vkWaitForFences(p.device, 1, &p.fence, VK_TRUE, copyWaitNanoseconds);
+                if (result != VK_TIMEOUT)
+                    vkResetFences(p.device, 1, &p.fence);
             }
             clock_gettime(CLOCK_MONOTONIC, &t2);
             if (trace) {
@@ -357,5 +416,14 @@ extern "C" bool mlxVulkanPresenterCopy(void* presenter, uint32_t glLayout, uint3
             }
         }
     }
-    return copied;
+    if (result != VK_ERROR_DEVICE_LOST && result != VK_TIMEOUT)
+        return result == VK_SUCCESS;
+    // (Lost, the device has stopped, and the window's memory is free of
+    // it. Not ended, the copy may still write there: it keeps its hold.)
+    p.lost = true;
+    if (result == VK_ERROR_DEVICE_LOST) {
+        for (auto& import : p.imports)
+            freeImport(p, import);
+    }
+    return -1;
 }

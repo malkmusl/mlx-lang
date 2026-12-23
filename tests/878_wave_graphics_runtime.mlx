@@ -1,0 +1,467 @@
+// What the interpreter of the RX 580's shader code (projects/brix/vulkan/
+// wave.mlx) does for the graphics stages, on programs assembled here an
+// instruction at a time, their results worked out by hand:
+// - an image's load, sample and size: the dmask's channels one after
+//   another, from a texture in the test's memory; refused: the result read
+//   before an s_waitcnt, the program ended without one, the descriptor
+//   written by a vector instruction less than five wait states before, a
+//   register for the result beyond the program's count, the array bit;
+// - a pixel wave of quads: s_wqm_b64 turns the neighbours on, a DPP
+//   instruction reads its quad's lanes (the derivatives), refused from a
+//   lane that is off, and less than five wait states after exec was
+//   written by a vector instruction or two after its source;
+// - the interpolation from the primitive's words, with m0 the mask;
+//   refused with another;
+// - exports kept as they were made; a register an export reads written
+//   before the export counter ran down is refused;
+// - a scalar load from a buffer's descriptor: inside the records, past
+//   them refused, or 0 as the GCN3 document says (`byDocument`);
+// - by the document: conversions that saturate, 1 / 0, min and max of a
+//   NaN, a sine beyond 256 turns, denormals flushed; refused without;
+// - the first words of an image, an export, an interpolation, a typed load
+//   and a permutation, held against what LLVM's assembler gives for tonga
+//   (tools/check_gcn_encoding.sh holds some 11700; here for a host
+//   without it).
+//
+// 13: all as said; else the number of the check that failed.
+const isa = @import("../projects/brix/vulkan/isa.mlx")
+const encode = @import("../projects/brix/vulkan/encode.mlx")
+const wave = @import("../projects/brix/vulkan/wave.mlx")
+
+var code: [1024]u32 = undefined
+var count: usize = 0
+var bad = false
+var memory: wave.Memory = undefined
+var result: wave.Result = undefined
+var launch: wave.Launch = undefined
+var data: [256]u32 = undefined
+var initial: [2 * 64]u32 = undefined
+var params: [12]u32 = undefined
+
+const DATA: u64 = 0x40000
+
+fn emit(i: encode.Inst) -> void {
+    var words: [3]u32 = undefined
+    const n = encode.encode(&i, words[0..])
+    if n == 0 {
+        bad = true
+        return
+    }
+    var k: usize = 0
+    while k < n {
+        code[count] = words[k]
+        count += 1
+        k += 1
+    }
+}
+
+fn v(n: u16) -> u16 { return encode.VGPR + n }
+fn bits(x: f32) -> u32 { return @bitCast(u32, x) }
+
+fn set(d: u16, value: u32) -> void {
+    var i = encode.blank(if d >= encode.VGPR { isa.V_MOV_B32 } else { isa.S_MOV_B32 })
+    i.dst = d
+    i.src0 = encode.constant(value)
+    i.literal = value
+    emit(i)
+}
+
+fn one(op: isa.Op, d: u16, a: u16) -> void {
+    var i = encode.blank(op)
+    i.dst = d
+    i.src0 = a
+    emit(i)
+}
+
+fn two(op: isa.Op, d: u16, a: u16, b: u16) -> void {
+    var i = encode.blank(op)
+    i.dst = d
+    i.src0 = a
+    i.src1 = b
+    emit(i)
+}
+
+fn wait() -> void { sopp(isa.S_WAITCNT, encode.waitWord(0, 0, 0)) }
+fn nop(states: u32) -> void { sopp(isa.S_NOP, states - 1) }
+
+fn sopp(op: isa.Op, imm: u32) -> void {
+    var i = encode.blank(op)
+    i.imm = imm
+    emit(i)
+}
+
+fn image(op: isa.Op, d: u16, address: u16, mask: u32, flags: u32) -> void {
+    var i = encode.blank(op)
+    i.dst = d
+    i.src0 = address
+    i.src1 = 8
+    if op.number == isa.IMAGE_SAMPLE_LZ.number { i.src2 = 16 }
+    i.extra = mask
+    i.flags = flags
+    emit(i)
+}
+
+fn quad(op: isa.Op, d: u16, a: u16, b: u16, lanes: u32) -> void {
+    var i = encode.blank(op)
+    i.form = encode.Form.dpp
+    i.dst = d
+    i.src0 = a
+    i.src1 = b
+    i.extra = lanes
+    i.mods = 0xFF
+    emit(i)
+}
+
+fn begin() -> void {
+    count = 0
+    bad = false
+}
+
+// Runs the program as a pixel wave: quad 0 whole, of quad 1 the lanes 4
+// and 6 inside the triangle; v0 the lane's x, v1 its y; two user words, m0's
+// mask after them.
+fn go() -> wave.Stop {
+    sopp(isa.S_ENDPGM, 0)
+    if bad { return wave.Stop.entry }
+    launch.vgprs = 16
+    launch.sgprs = 40
+    launch.userCount = 4
+    launch.user[2] = @intCast(u32, DATA)
+    launch.user[3] = 0
+    launch.rcpError = 0
+    launch.maxSteps = 1000
+    wave.emptyMemory(&memory)
+    _ = wave.addRegion(&memory, DATA, data[0..], false)
+    var l: usize = 0
+    while l < 64 {
+        initial[l] = bits(@floatFromInt(f32, @intCast(u32, 2 * (l / 4) + (l & 1))) + 0.5)
+        initial[64 + l] = bits(@floatFromInt(f32, @intCast(u32, (l >> 1) & 1)) + 0.5)
+        l += 1
+    }
+    const extra = [1]u32{ 0x1234 }
+    const primitive = wave.Primitive.{ .mask = 0x1234, .params = &params, .attributes = 1 }
+    if !wave.load(code[0..count], &result) { return result.stop }
+    if !wave.startQuads(&launch, extra[0..], initial[0..], 2, 0x5F, 0xFF, &primitive) { return wave.Stop.entry }
+    wave.run(&launch, &memory, &result)
+    return result.stop
+}
+
+fn lane(r: usize, l: usize) -> u32 { return wave.wave.v[r * wave.LANES + l] }
+fn near(word: u32, wanted: f32) -> bool {
+    const d = @bitCast(f32, word) - wanted
+    return d < 0.00001 && d > -0.00001
+}
+
+// A texture of 4 by 2 texels of four bytes and its nearest sampler into
+// s[8:15] and s[16:19] (test 877 has the words' bits).
+fn textured() -> void {
+    begin()
+    set(8, @intCast(u32, DATA >> 8))
+    set(9, 10 << 20)
+    set(10, 3 | 1 << 14)
+    set(11, 0xFAC | 8 << 20 | 0x90000000)
+    set(12, 63 << 13)
+    set(13, 0)
+    set(14, 0)
+    set(15, 0)
+    set(16, 2 | 2 << 3 | 0x08000000)
+    set(17, 0)
+    set(18, 0)
+    set(19, 0)
+}
+
+fn images() -> u8 {
+    var k: usize = 0
+    while k < 256 {
+        data[k] = 0
+        k += 1
+    }
+    data[0] = 0xFF336600
+    data[1] = 0xFF3366FF
+    data[64] = 0x00CC9933
+    // the pixel's middle over the size, sampled; the channels y and w
+    textured()
+    set(v(4), bits(0.25))
+    set(v(5), bits(0.5))
+    two(isa.V_MUL_F32, v(2), v(0), v(4))
+    two(isa.V_MUL_F32, v(3), v(1), v(5))
+    image(isa.IMAGE_SAMPLE_LZ, v(6), v(2), 10, 0)
+    image(isa.IMAGE_SAMPLE_LZ, v(8), v(2), 1, 0)
+    wait()
+    if go() != wave.Stop.done { return 20 }
+    if !near(lane(6, 0), 0.4) || !near(lane(7, 0), 1.0) || !near(lane(6, 2), 0.6) || !near(lane(7, 2), 0.0) { return 21 }
+    if !near(lane(8, 0), 0.0) || !near(lane(8, 1), 1.0) || !near(lane(8, 2), 0.2) { return 22 }
+    // whole texels, and the size
+    textured()
+    set(v(2), 1)
+    set(v(3), 0)
+    image(isa.IMAGE_LOAD, v(6), v(2), 15, encode.UNORM)
+    image(isa.IMAGE_GET_RESINFO, v(10), v(3), 3, encode.UNORM)
+    wait()
+    if go() != wave.Stop.done || !near(lane(6, 6), 1.0) || !near(lane(7, 6), 0.4) || lane(10, 0) != 4 || lane(11, 0) != 2 { return 23 }
+    // read, or ended, before it came
+    textured()
+    image(isa.IMAGE_SAMPLE_LZ, v(6), v(0), 1, 0)
+    one(isa.V_MOV_B32, v(7), v(6))
+    wait()
+    if go() != wave.Stop.wait || result.detail != 256 + 6 { return 24 }
+    textured()
+    image(isa.IMAGE_SAMPLE_LZ, v(6), v(0), 1, 0)
+    if go() != wave.Stop.wait { return 25 }
+    // its address is free once it was issued, its result is not
+    textured()
+    image(isa.IMAGE_SAMPLE_LZ, v(6), v(0), 1, 0)
+    set(v(0), 0)
+    wait()
+    if go() != wave.Stop.done { return 26 }
+    // rule 1: a descriptor's word from a vector register, four states
+    // short of five and five
+    var states: u32 = 4
+    while states < 6 {
+        textured()
+        set(v(4), 0)
+        one(isa.V_READFIRSTLANE_B32, 19, v(4))
+        nop(states)
+        image(isa.IMAGE_SAMPLE_LZ, v(6), v(0), 1, 0)
+        wait()
+        const stop = go()
+        if states == 4 && (stop != wave.Stop.hazard || result.detail != 1) { return 27 }
+        if states == 5 && stop != wave.Stop.done { return 28 }
+        states += 1
+    }
+    textured()
+    image(isa.IMAGE_SAMPLE_LZ, v(14), v(0), 7, 0)
+    wait()
+    if go() != wave.Stop.register { return 29 }
+    textured()
+    image(isa.IMAGE_SAMPLE_LZ, v(6), v(0), 1, encode.DA)
+    wait()
+    if go() != wave.Stop.notModelled { return 30 }
+    return 0
+}
+
+fn quads() -> u8 {
+    // quad 1's lanes 5 and 7 are off until s_wqm_b64 turns them on
+    begin()
+    one(isa.S_WQM_B64, encode.EXEC, encode.EXEC)
+    two(isa.V_MUL_F32, v(2), v(0), v(0))
+    nop(2)
+    quad(isa.V_MOV_B32, v(3), v(2), 0, 0x55)
+    quad(isa.V_SUB_F32, v(4), v(2), v(2), 0x00)
+    if go() != wave.Stop.done { return 40 }
+    // x * x: 0.25 and 2.25, 6.25 and 12.25
+    if !near(lane(3, 0), 2.25) || !near(lane(3, 3), 2.25) || !near(lane(3, 4), 12.25) || !near(lane(3, 7), 12.25) { return 41 }
+    if !near(lane(4, 1), -2.0) || !near(lane(4, 5), -6.0) || !near(lane(4, 6), 0.0) { return 42 }
+    // without it the neighbour is off
+    begin()
+    quad(isa.V_MOV_B32, v(3), v(0), 0, 0x55)
+    if go() != wave.Stop.unknown { return 43 }
+    // rule 5: the source written one state before
+    begin()
+    one(isa.S_WQM_B64, encode.EXEC, encode.EXEC)
+    one(isa.V_MOV_B32, v(2), v(0))
+    nop(1)
+    quad(isa.V_MOV_B32, v(3), v(2), 0, 0x55)
+    if go() != wave.Stop.hazard || result.detail != 5 { return 44 }
+    // rule 4: exec written by a comparison
+    var states: u32 = 4
+    while states < 6 {
+        begin()
+        one(isa.S_WQM_B64, encode.EXEC, encode.EXEC)
+        var i = encode.blank(isa.V_CMPX_TRU_U32)
+        i.dst = encode.VCC
+        i.src0 = v(0)
+        i.src1 = v(0)
+        emit(i)
+        nop(states)
+        quad(isa.V_MOV_B32, v(3), v(0), 0, 0x55)
+        const stop = go()
+        if states == 4 && (stop != wave.Stop.hazard || result.detail != 4) { return 45 }
+        if states == 5 && stop != wave.Stop.done { return 46 }
+        states += 1
+    }
+    return 0
+}
+
+fn interpolated(mask: u16) -> wave.Stop {
+    begin()
+    one(isa.S_MOV_B32, encode.M0, mask)
+    var i = encode.blank(isa.V_INTERP_P1_F32)
+    i.dst = v(4)
+    i.src0 = v(0)
+    i.extra = 0 | 1 << 8
+    emit(i)
+    i.op = isa.V_INTERP_P2_F32
+    i.src0 = v(1)
+    emit(i)
+    i.op = isa.V_INTERP_MOV_F32
+    i.dst = v(5)
+    i.src0 = 2
+    emit(i)
+    return go()
+}
+
+fn exports() -> u8 {
+    var k: usize = 0
+    while k < 12 {
+        params[k] = bits(100.0)
+        k += 1
+    }
+    // channel y: 1 + 2 x - 4 y
+    params[3] = bits(1.0)
+    params[4] = bits(2.0)
+    params[5] = bits(-4.0)
+    if interpolated(4) != wave.Stop.done { return 50 }
+    if !near(lane(4, 0), 0.0) || !near(lane(4, 1), 2.0) || !near(lane(4, 2), -4.0) || !near(lane(4, 4), 4.0) || !near(lane(5, 6), 1.0) { return 51 }
+    if interpolated(2) != wave.Stop.unknown { return 52 }
+    // v0, v1 to the first target, z and w off
+    begin()
+    var e = encode.blank(isa.Op.{ .format = isa.Format.exp, .number = 0 })
+    e.src0 = v(0)
+    e.src1 = v(1)
+    e.src2 = v(0)
+    e.src3 = v(0)
+    e.imm = 0
+    e.extra = 3
+    e.flags = encode.DONE | encode.VALID_MASK
+    emit(e)
+    if go() != wave.Stop.done || wave.exportedCount != 1 { return 53 }
+    const made = &wave.exported[0]
+    if made.*.target != 0 || made.*.mask != 3 || made.*.exec != 0x5F || made.*.flags != (encode.DONE | encode.VALID_MASK) { return 54 }
+    if !near(made.*.values[1], 1.5) || !near(made.*.values[64 + 2], 1.5) || made.*.values[5] != 0 { return 55 }
+    // its register written while it may still read it
+    begin()
+    emit(e)
+    set(v(1), 0)
+    if go() != wave.Stop.wait || result.detail != 256 + 1 { return 56 }
+    begin()
+    emit(e)
+    sopp(isa.S_WAITCNT, encode.waitWord(encode.WAIT_VM_MASK, 0, encode.WAIT_LGKM_MASK))
+    set(v(1), 0)
+    if go() != wave.Stop.done { return 57 }
+    return 0
+}
+
+fn described(offset: u32) -> wave.Stop {
+    begin()
+    set(8, @intCast(u32, DATA))
+    set(9, 0)
+    set(10, 24)
+    set(11, 0)
+    var i = encode.blank(isa.S_BUFFER_LOAD_DWORDX4)
+    i.dst = 20
+    i.src0 = 8
+    i.flags = encode.IMM
+    i.imm = offset
+    emit(i)
+    wait()
+    return go()
+}
+
+fn buffers() -> u8 {
+    var k: usize = 0
+    while k < 8 {
+        data[k] = 0x100 + @intCast(u32, k)
+        k += 1
+    }
+    if described(8) != wave.Stop.done || wave.wave.s[20] != 0x102 || wave.wave.s[23] != 0x105 { return 60 }
+    if described(12) != wave.Stop.range || result.detail != 24 { return 61 }
+    wave.byDocument = true
+    const stop = described(16)
+    wave.byDocument = false
+    if stop != wave.Stop.done || wave.wave.s[20] != 0x104 || wave.wave.s[21] != 0x105 || wave.wave.s[22] != 0 || wave.wave.s[23] != 0 { return 62 }
+    return 0
+}
+
+// `op` of two words, or of one.
+fn computed(op: isa.Op, a: u32, b: u32) -> u32 {
+    begin()
+    set(v(4), a)
+    set(v(5), b)
+    if op.format == isa.Format.vop1 { one(op, v(6), v(4)) } else { two(op, v(6), v(4), v(5)) }
+    return if go() == wave.Stop.done { lane(6, 0) } else { 0xDEAD0000 + @intCast(u32, @intFromEnum(result.stop)) }
+}
+
+const NAN: u32 = 0x7FC00000
+const INFINITY: u32 = 0x7F800000
+
+fn documented() -> u8 {
+    const unknown = 0xDEAD0000 + @intCast(u32, @intFromEnum(wave.Stop.unknown))
+    if computed(isa.V_RCP_F32, 0, 0) != unknown || computed(isa.V_MIN_F32, NAN, bits(1.0)) != unknown || computed(isa.V_CVT_U32_F32, bits(-1.0), 0) != unknown { return 70 }
+    wave.byDocument = true
+    if computed(isa.V_RCP_F32, 0, 0) != INFINITY || computed(isa.V_RCP_F32, 0x80000000, 0) != (INFINITY | 0x80000000) || computed(isa.V_RCP_F32, INFINITY, 0) != 0 { return 71 }
+    if computed(isa.V_MIN_F32, NAN, bits(1.0)) != bits(1.0) || computed(isa.V_MAX_F32, bits(-2.0), NAN) != bits(-2.0) { return 72 }
+    if computed(isa.V_CVT_U32_F32, bits(-1.0), 0) != 0 || computed(isa.V_CVT_U32_F32, bits(5000000000.0), 0) != 0xFFFFFFFF || computed(isa.V_CVT_U32_F32, NAN, 0) != 0 { return 73 }
+    if computed(isa.V_CVT_I32_F32, bits(-3000000000.0), 0) != 0x80000000 || computed(isa.V_CVT_I32_F32, INFINITY, 0) != 0x7FFFFFFF || computed(isa.V_CVT_I32_F32, bits(-2.75), 0) != 0xFFFFFFFE { return 74 }
+    if computed(isa.V_SIN_F32, bits(257.0), 0) != 0 || !near(computed(isa.V_SIN_F32, bits(0.25), 0), 1.0) || !near(computed(isa.V_COS_F32, bits(-0.5), 0), -1.0) { return 75 }
+    // the least normal number halved is a denormal: gone, its sign kept
+    if computed(isa.V_MUL_F32, 0x80800000, bits(0.5)) != 0x80000000 || computed(isa.V_ADD_F32, 0x00400000, 0) != 0 { return 76 }
+    if computed(isa.V_LOG_F32, 0, 0) != (INFINITY | 0x80000000) || computed(isa.V_SQRT_F32, bits(-1.0), 0) != NAN || computed(isa.V_RSQ_F32, bits(0.25), 0) != bits(2.0) { return 77 }
+    if computed(isa.V_RNDNE_F32, bits(2.5), 0) != bits(2.0) || computed(isa.V_RNDNE_F32, bits(3.5), 0) != bits(4.0) || computed(isa.V_CEIL_F32, bits(-0.5), 0) != 0x80000000 { return 78 }
+    wave.byDocument = false
+    return 0
+}
+
+fn wordsAre(first: u32, second: u32) -> bool { return !bad && code[0] == first && (count < 2 || code[1] == second) }
+
+fn encodings() -> u8 {
+    begin()
+    var i = encode.blank(isa.IMAGE_SAMPLE_LZ)
+    i.dst = v(6)
+    i.src0 = v(4)
+    i.src1 = 16
+    i.src2 = 24
+    i.extra = 15
+    emit(i)
+    if !wordsAre(0xF09C0F00, 0x00C40604) { return 80 }
+    begin()
+    i = encode.blank(isa.IMAGE_GATHER4_LZ)
+    i.dst = v(5)
+    i.src0 = v(200)
+    i.src1 = 88
+    i.src2 = 96
+    i.extra = 8
+    emit(i)
+    if !wordsAre(0xF11C0800, 0x031605C8) { return 81 }
+    begin()
+    i = encode.blank(isa.Op.{ .format = isa.Format.exp, .number = 0 })
+    i.src0 = v(2)
+    i.src1 = v(3)
+    i.src2 = v(4)
+    i.src3 = v(5)
+    i.extra = 15
+    i.flags = encode.DONE | encode.VALID_MASK
+    emit(i)
+    if !wordsAre(0xC400180F, 0x05040302) { return 82 }
+    begin()
+    i = encode.blank(isa.V_INTERP_P2_F32)
+    i.dst = v(7)
+    i.src0 = v(1)
+    i.extra = 1 | 1 << 8
+    emit(i)
+    if !wordsAre(0xD41D0501, 0) { return 83 }
+    begin()
+    i = encode.blank(isa.TBUFFER_LOAD_FORMAT_XYZW)
+    i.dst = v(15)
+    i.src0 = v(2)
+    i.src1 = 28
+    i.src2 = encode.constant(0)
+    i.flags = encode.IDXEN
+    i.extra = 10
+    emit(i)
+    if !wordsAre(0xE851A000, 0x80070F02) { return 84 }
+    begin()
+    quad(isa.V_SUB_F32, v(11), v(2), v(10), 0xAA)
+    if !wordsAre(0x041614FA, 0xFF00AA02) { return 85 }
+    return 0
+}
+
+export fn main() -> u8 {
+    var check = images()
+    if check == 0 { check = quads() }
+    if check == 0 { check = exports() }
+    if check == 0 { check = buffers() }
+    if check == 0 { check = documented() }
+    if check == 0 { check = encodings() }
+    return if check == 0 { 13 } else { check }
+}

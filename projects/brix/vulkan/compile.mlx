@@ -1,0 +1,126 @@
+// The driver's one way into the shader compiler (shader.mlx). The
+// compiler works in tables that are the program's for good, and takes a
+// pipeline's vertex input from a table of its own (ir.vertexInputs): one
+// shader at a time. A browser makes pipelines on several threads, so
+// everything from the vertex input to the words copied into the card's
+// memory happens under one lock (the driver's outermost but the clears',
+// render.mlx: the device's lock is taken inside it by ownBlock).
+const std = @import("std")
+const sync = @import("std.sync.word")
+const vk = @import("std.vulkan")
+const gpucard = @import("std.gpucard")
+const device = @import("./device.mlx")
+const refuse = @import("./refuse.mlx")
+const shader = @import("./shader.mlx")
+const ir = @import("./shader_ir.mlx")
+
+const DeviceObject = device.DeviceObject
+
+// A pipeline's vertex input as the compiler takes it.
+pub const MOST_INPUTS: usize = 16
+
+pub const Inputs = struct {
+    at: [16]ir.VertexInput
+    // Each one's packed data format (ir.vertexFormats; 0: words).
+    formats: [16]u32
+}
+
+pub fn noInputs(inputs: *Inputs) -> void {
+    var k: usize = 0
+    while k < MOST_INPUTS {
+        inputs.*.at[k].used = false
+        inputs.*.formats[k] = 0
+        k += 1
+    }
+}
+
+const MOST_CODE: usize = 16384
+
+var compiled: [MOST_CODE]u32 = undefined // (per run)
+var locked: @shared(u32) = 0
+
+const AlterFunction = fn([]u32, *shader.Facts) -> void
+
+// A decimal number after `length` bytes of `line`.
+fn number(line: []u8, length: usize, value: u32) -> usize {
+    var digits: [10]u8 = undefined
+    var n: usize = 0
+    var rest = value
+    while n == 0 || rest != 0 {
+        digits[n] = 0x30 + @intCast(u8, rest % 10)
+        rest /= 10
+        n += 1
+    }
+    var at = length
+    while n > 0 && at < line.length {
+        n -= 1
+        line[at] = digits[n]
+        at += 1
+    }
+    return at
+}
+
+fn sayFailure(failure: *const shader.Failure) -> void {
+    var line: [160]u8 = undefined
+    var length = std.text.append(&line, 0, line.length, shader.failureText(failure.*.kind))
+    if failure.*.opcode != 0 {
+        length = std.text.append(&line, length, line.length, " (SPIR-V instruction ")
+        length = number(line[0..], length, failure.*.opcode)
+        length = std.text.append(&line, length, line.length, " at word ")
+        length = number(line[0..], length, @intCast(u32, failure.*.offset))
+        length = std.text.append(&line, length, line.length, ")")
+    }
+    refuse.say("a shader", line[0..length])
+}
+
+// `spirv` compiled for the layout's `bindings` and with the vertex input
+// `inputs` (null: none) into a block of the card's memory: false when the
+// compiler refuses it (`failure`, said in the log), it is not the stage
+// `wanted`, or there is no memory. `alter`: pipeline.mlx's alterCode. What
+// it took of the thread's arena of values is given back: a program may make
+// many pipelines in one command, which has 1 MiB (compiler/libc/vulkan/
+// dispatch.mlx).
+pub fn stage(owner: *DeviceObject, spirv: []const u32, bindings: []const ir.Binding, inputs: ?*const Inputs, wanted: ir.Stage, alter: usize, facts: *shader.Facts, block: *device.Block, failure: *shader.Failure) -> bool {
+    sync.lockWord(&locked)
+    const values = ir.valuesTaken()
+    const made = compileNow(owner, spirv, bindings, inputs, wanted, alter, facts, block, failure)
+    ir.giveValuesBack(values)
+    sync.unlockWord(&locked)
+    return made
+}
+
+fn compileNow(owner: *DeviceObject, spirv: []const u32, bindings: []const ir.Binding, inputs: ?*const Inputs, wanted: ir.Stage, alter: usize, facts: *shader.Facts, block: *device.Block, failure: *shader.Failure) -> bool {
+    ir.clearVertexInputs()
+    if inputs != null {
+        var k: usize = 0
+        while k < MOST_INPUTS {
+            ir.vertexInputs[k] = inputs.?.*.at[k]
+            ir.vertexFormats[k] = inputs.?.*.formats[k]
+            k += 1
+        }
+    }
+    const layout = shader.Layout.{ .bindings = bindings }
+    if !shader.compileWith(spirv, &layout, std.page_allocator.init(), compiled[0..], facts, failure) {
+        sayFailure(failure)
+        return false
+    }
+    if facts.*.stage != wanted {
+        refuse.say("a shader", "it is of another stage than the pipeline names it for")
+        return false
+    }
+    if alter != 0 {
+        const function: AlterFunction = unsafe { @ptrFromInt(AlterFunction, alter) }
+        function(compiled[0..], facts)
+    }
+    if !device.ownBlock(owner, facts.*.words * 4, gpucard.Access.READ | gpucard.Access.EXECUTE, true, block) {
+        refuse.say("a shader", "no memory of the card's for its code")
+        return false
+    }
+    const target: [*]u32 = unsafe { @ptrFromInt([*]u32, block.*.bytes) }
+    var k: usize = 0
+    while k < facts.*.words {
+        target[k] = compiled[k]
+        k += 1
+    }
+    return true
+}
