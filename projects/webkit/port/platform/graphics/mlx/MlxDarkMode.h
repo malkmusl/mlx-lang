@@ -96,6 +96,8 @@ private:
         SkRect within;
         const MlxDarkGround* ground { nullptr };
         MlxDarkPlace place;
+        // Less than 1: a veil of one colour over what lies beneath it.
+        float alpha { 1 };
     };
     // A layer's one colour: the author's, what it is now, and when that was
     // looked for.

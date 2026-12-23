@@ -195,14 +195,20 @@ SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColo
     float whole = layer.size().width();
     for (auto* node = layer.parent(); node; node = node->parent())
         whole = std::max(whole, node->size().width());
-    auto shown = mlxDarkFill({ author, size, whole, opacityOf(layer), !!layer.maskLayer(), layer.children().isEmpty() }, place, m_palette);
+    // (What lies on a bar may be layers beside it, not in it.)
+    bool alone = layer.children().isEmpty() && size.width() <= 160;
+    auto shown = mlxDarkFill({ author, size, whole, opacityOf(layer), !!layer.maskLayer(), alone }, place, m_palette);
     m_solids.set(identifier, Solid { author.toSkColor(), size, shown, m_look });
     return shown;
 }
 
 void MlxDarkPage::collectOne(const GraphicsLayer& layer, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>& found)
 {
-    if (!layer.contentsAreVisible() || layer.opacity() < 0.5f)
+    if (!layer.contentsAreVisible())
+        return;
+    auto& coordinated = downcast<GraphicsLayerCoordinated>(layer);
+    auto color = solidOf(coordinated);
+    if (layer.opacity() < 0.5f && !color)
         return;
     auto add = [&](Beneath&& beneath, const SkRect& extent) {
         beneath.toIt = toIt;
@@ -210,29 +216,28 @@ void MlxDarkPage::collectOne(const GraphicsLayer& layer, const SkMatrix& toIt, c
         if (beneath.within.intersect(within))
             found.push_back(beneath);
     };
-    auto& coordinated = downcast<GraphicsLayerCoordinated>(layer);
-    if (layer.usesContentsLayer()) {
-        if (auto color = solidOf(coordinated)) {
-            if (color->fA >= 0.5f) {
-                auto shown = solid(coordinated, *color);
-                color->fA = shown.fA = 1;
-                add({ .place = { *color, shown, false } }, rectOf(layer.contentsRect()));
-            }
-        } else
-            add({ .place = { SkColors::kGray, SkColors::kGray, true } }, rectOf(layer.contentsRect()));
+    // A picture, a canvas or a video lies over what the layer draws, its
+    // one colour beneath it.
+    if (layer.usesContentsLayer())
+        add({ .place = { SkColors::kGray, SkColors::kGray, true } }, rectOf(layer.contentsRect()));
+    if (layer.drawsContent()) {
+        auto entry = m_layers.find(coordinated.coordinatedPlatformLayer().id());
+        if (entry != m_layers.end() && !entry->value->ground.isEmpty())
+            add({ .ground = &entry->value->ground }, SkRect::MakeWH(layer.size().width(), layer.size().height()));
     }
-    if (!layer.drawsContent())
-        return;
-    auto entry = m_layers.find(coordinated.coordinatedPlatformLayer().id());
-    if (entry != m_layers.end() && !entry->value->ground.isEmpty())
-        add({ .ground = &entry->value->ground }, SkRect::MakeWH(layer.size().width(), layer.size().height()));
+    // (A dialog's veil: what is beneath it shows.)
+    if (float alpha = color ? color->fA * layer.opacity() : 0; alpha >= 0.1f) {
+        auto shown = solid(coordinated, *color);
+        color->fA = shown.fA = 1;
+        add({ .place = { *color, shown, false }, .alpha = alpha > 0.95f ? 1 : alpha }, rectOf(layer.contentsRect()));
+    }
 }
 
 // LAYER (a child of the layer in whose children's coordinates TOPARENTS
 // ends) and what is in it, the last painted first.
 void MlxDarkPage::collectTree(const GraphicsLayer& layer, SkMatrix toParents, SkRect within, unsigned depth, std::vector<Beneath>& found)
 {
-    if (found.size() >= mostBeneath || depth > 100 || layer.opacity() < 0.5f)
+    if (found.size() >= mostBeneath || depth > 100 || (layer.opacity() < 0.5f && !layer.children().isEmpty()))
         return;
     SkMatrix back;
     if (!toParent(layer).invert(&back))
@@ -273,21 +278,43 @@ void MlxDarkPage::collect(const GraphicsLayer& layer, const SkRect& region, std:
 
 bool MlxDarkPage::look(const std::vector<Beneath>& layers, SkPoint point, MlxDarkPlace& place)
 {
+    // The veils on the way down, laid over what is found, the lowest first.
+    std::array<const Beneath*, 4> veils;
+    size_t count = 0;
+    auto over = [](SkColor4f color, float alpha, const SkColor4f& ground) {
+        color.fA = alpha;
+        return mlxDarkOver(color, ground);
+    };
+    auto veiled = [&] {
+        while (count) {
+            auto& veil = *veils[--count];
+            place.author = over(veil.place.author, veil.alpha, place.author);
+            place.shown = over(veil.place.shown, veil.alpha, place.shown);
+        }
+        return true;
+    };
     for (auto& layer : layers) {
         auto& within = layer.within;
         if (point.fX < within.fLeft || point.fX >= within.fRight || point.fY < within.fTop || point.fY >= within.fBottom)
             continue;
         if (!layer.ground) {
+            if (layer.alpha < 1 && count < veils.size()) {
+                veils[count++] = &layer;
+                continue;
+            }
             place = layer.place;
-            return true;
+            return veiled();
         }
         auto there = layer.toIt.mapPoint(point);
         if (auto* area = layer.ground->at(there.fX, there.fY)) {
             place = { SkColor4f::FromColor(area->author), SkColor4f::FromColor(area->shown), area->picture };
-            return true;
+            return veiled();
         }
     }
-    return false;
+    if (!count)
+        return false;
+    place = { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
+    return veiled();
 }
 
 // What the filters on LAYER and those around it make of black and white.
