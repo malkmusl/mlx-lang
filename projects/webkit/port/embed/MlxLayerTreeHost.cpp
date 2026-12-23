@@ -239,6 +239,14 @@ private:
         : DisplayRefreshMonitor(displayID)
         , m_observer([this](MonotonicTime) { return tick(); })
     {
+        // As WebDisplayRefreshMonitor: one tick more after the last asked
+        // for. A client that wants fewer frames than the display has (30 a
+        // second) lets the tick between its own pass, and without another
+        // it would wait for ever, scheduled, for its next update.
+        {
+            Locker locker { lock() };
+            setMaxUnscheduledFireCount(1);
+        }
         MlxDisplayLink::singleton().add(m_observer);
     }
 
