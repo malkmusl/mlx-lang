@@ -114,6 +114,21 @@
 #                                       weights out of range
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
+#   tests/930_webp_transform_ranges_runtime.mlx  std.webp's inverse
+#                                       transforms at coefficients of any size
+#   tests/931_inflate_copy_runtime.mlx  std.flate: an inflater copied at every
+#                                       byte of its stream
+#   tests/932_deflate_tune_chain_runtime.mlx  std.flate: the shortest chains,
+#                                       a bound of nearly 2^64 bytes
+#   tests/933_inflate_prime_runtime.mlx  std.flate: bits given to an inflater
+#                                       before its input
+#   tests/934_h264_interlaced_runtime.mlx  std.h264.decode: pictures none of
+#                                       whose slices it takes
+#   tests/935_aac_cut_sections_runtime.mlx  std.aac: blocks that end within
+#                                       their sections
+#   tests/936_video_header_limits_runtime.mlx  std.h264, std.h265: headers'
+#                                       values and coefficients past their
+#                                       ranges
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
@@ -629,6 +644,7 @@ run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, 
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
 run 372_sql_runtime "SQLite's reals and numbers, WebKit's SQL parsed, GROUP BY, collations, CHECK, a file of 3000 rows read back"
@@ -671,6 +687,9 @@ run 942_http_parameters_of_any_length_runtime "parameters longer than the room f
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
+run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
+run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
 run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
 run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
@@ -725,6 +744,7 @@ run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height o
 run 672_h264_poc_range_runtime "H.264 picture order counts from values near 2^31 (a bottom field delta, POC type 1's offsets, a memory management difference) refused as corrupt; small ones counted"
 run 673_h264_slice_header_range_runtime "std.h264.decode's slice header: QP deltas, deblocking offsets and list modification differences near 2^31 refused as corrupt; a QP of 51, offsets of -6 and 6 and a modified list decoded"
 run 674_h264_weight_range_runtime "std.h264.decode's explicit weights and offsets outside -128..127 refused as corrupt; those at the ends of the range decoded"
+run 934_h264_interlaced_runtime "an interlaced H.264 stream, no slice of which std.h264.decode takes: refused, each picture grey, with and without threads"
 run 452_gpu_display_readout_runtime "the kernel's read-out of a Radeon's display controller built for the host, on register tables: a picture the card scales (and what would be set for one of the monitor's size), one in borders, one sent as it is, controllers off, states that do not fit, the frames in a second, the raw dump, flags beside the fields that are read, every controller at its own numbers"
 run 459_edid_timing_runtime "the kernel's reading of a monitor's EDID built for the host, on blocks written from the standard's layout: the preferred timing, the least demanding of several of the monitor's size, the own mode only in a CTA-861 or DisplayID extension, the 1080p timing of the standards, wrong checksums, no EDID, interlaced, stereo and slow timings, a CTA block filled to its end"
 run 460_gpu_mode_set_runtime "the kernel's plan for a monitor's own mode on a Radeon's display controller and its carrying out, built for the host, against a card that is a table and writes down every write: the sequences for a picture the card scales and for a timing set on DisplayPort, word for word as worked out from Linux's code; where the waits stand among the writes; no write when the boot keeps the firmware's picture, a link without room, HDMI, a picture of the kernel's on another adapter; the firmware's state back after a write that does not hold or a state that does not come at every step, frames that stand or run at another rate, the memory interface running dry"
@@ -913,10 +933,12 @@ run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structur
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
 run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
 run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
+run 936_video_header_limits_runtime "H.264 and H.265 parameter sets, slice headers, coefficients and vectors past their ranges, 2^31 and 2^32 - 2 among them, refused; the last values that are allowed taken"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
 run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
 run 676_aac_mid_side_groups_runtime "AAC M/S flags of a short-window channel pair kept per group where the stereo decoding reads them"
+run 935_aac_cut_sections_runtime "AAC blocks cut at every length of their section data refused, none read for ever"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
 # The conformance suite is fetched and built outside this runner (its
