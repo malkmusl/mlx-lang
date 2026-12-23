@@ -158,6 +158,24 @@ EOF_S
     refused fardata "out of reach (over 2 GiB)" fardata.o
     echo "ok   a 32-bit displacement over 2 GiB is refused, not wrapped"
 
+    # An address in data has a 64-bit addend: added whole.
+    cat > "$work/faraddend.c" <<'EOF_C'
+#include <stdio.h>
+#include <string.h>
+int f(int x) { return x + 1; }
+int d = 7;
+unsigned long words[] = { (unsigned long)f + (24UL << 48), (unsigned long)&d + (24UL << 48), (unsigned long)puts + (3UL << 48), (unsigned long)&d - (1UL << 48) };
+int main(void) {
+    int (*g)(int) = (int (*)(int))(words[0] & 0xffffffffffffUL);
+    int *p = (int *)(words[1] & 0xffffffffffffUL);
+    printf("%d %lu %d %lu %lu %d\n", g(1), words[0] >> 48, *p, words[1] >> 48, words[2] >> 48, words[3] == (unsigned long)&d - (1UL << 48));
+    return 0;
+}
+EOF_C
+    (cd "$work" && gcc -O0 -fPIE -c faraddend.c -o faraddend.o) || fail "gcc does not compile faraddend.c"
+    linked faraddend "2 24 7 24 3 1 0" faraddend.o
+    echo "ok   an address in data with an addend over 32 bits"
+
     # STB_GNU_UNIQUE (g++'s static local of an inline function, a
     # template's static member): one copy in the program, not one per
     # object.

@@ -16,6 +16,7 @@ const typing = @import("./typing.mlx")
 const eval = @import("./eval.mlx")
 const program = @import("./program.mlx")
 const template = @import("./template.mlx")
+const standard = @import("./standard.mlx")
 
 // The environment: cells of (object, value, next), innermost first.
 var environment: usize = 0
@@ -212,7 +213,7 @@ pub fn constantObject(o: usize, init: usize) -> bool {
     // global's bytes the program can name, by a relocation.)
     const pointers = !pointerFree(ty)
     if !failed && pointers && !dataRelocations(o, ty, 0, @intCast(usize, p & ~TAGS), false) { failed = true }
-    const ok = !failed
+    var ok = !failed
     if !ok && trace {
         base.say("constexpr object failed: ")
         base.say(base.nameOf(ast.obj(o).*.name))
@@ -221,12 +222,24 @@ pub fn constantObject(o: usize, init: usize) -> bool {
     }
     if ok {
         const made = @intCast(usize, p & ~TAGS)
-        base.copy(ast.obj(o).*.initData, made, @intCast(usize, size))
+        const bytes = ast.obj(o).*.initData
+        const relocations = ast.obj(o).*.relocations
+        const isThreadLocal = ast.obj(o).*.isThreadLocal
+        const old = if isThreadLocal { base.alloc(@intCast(usize, size)) } else { 0 }
+        if isThreadLocal { base.copy(old, bytes, @intCast(usize, size)) }
+        base.copy(bytes, made, @intCast(usize, size))
         // Functions' addresses in it (member function pointers): the
         // program's bytes get relocations, the evaluator keeps an image
         // with the values it reads.
         const dataAddresses = pointers && dataRelocations(o, ty, 0, made, true)
-        if addressRelocations(o, ty, 0) || dataAddresses {
+        const addresses = addressRelocations(o, ty, 0) || dataAddresses
+        if addresses && isThreadLocal {
+            // (The image the threads' copies are made from takes no
+            // relocations: made by the program.)
+            base.copy(bytes, old, @intCast(usize, size))
+            ast.obj(o).*.relocations = relocations
+            ok = false
+        } else if addresses {
             const image = base.alloc(@intCast(usize, size))
             base.copy(image, made, @intCast(usize, size))
             const cell = base.alloc(24)
@@ -392,13 +405,14 @@ fn addressRelocations(o: usize, ty: usize, offset: i64) -> bool {
     if !types.isMemberPointer(ty) || types.size(ty) != 8 { return false }
     const at_ = ast.obj(o).*.initData + @intCast(usize, offset)
     const word = @bitCast(i64, base.getWord(at_))
-    if (word & OPAQUE) == 0 { return false }
-    const target = @intCast(usize, word & ~TAGS)
+    if !holdsFunction(ty, word) { return false }
+    const addend = bitsHeld(word)
+    const target = functionHeld(word)
     base.putWord(at_, 0)
     const r = base.alloc(@sizeOf(ast.Relocation))
     ast.relocation(r).*.offset = offset
     ast.relocation(r).*.target = target
-    ast.relocation(r).*.addend = 0
+    ast.relocation(r).*.addend = addend
     ast.relocation(r).*.next = ast.obj(o).*.relocations
     ast.obj(o).*.relocations = r
     ast.obj(target).*.isReferenced = true
@@ -559,6 +573,22 @@ pub const OPAQUE: i64 = 1 << 61
 // of class or array type, or of a call's result.
 pub const MEM: i64 = 1 << 60
 pub const TAGS: i64 = DATA | OPAQUE | MEM
+// A pointer to a member function's bits but the adjustment of `this` in
+// its high 16 (cpp.memberPointerConstant), which the tags leave 12 of.
+const MEMBER_TARGET: i64 = (1 << 48) - 1
+
+// Whether `ty` is a pointer to a member function.
+pub fn isFunctionMember(ty: usize) -> bool { return types.isMemberPointer(ty) && types.kind(types.baseOf(ty)) == types.FUNC }
+
+// Whether the value `v` of type `ty` is a pointer to a member function
+// with the function's address in it, which only a relocation can hold in
+// the program: the function's object (even, a virtual one's word is odd),
+// tagged. Then the function, and the bits added to its address.
+pub fn holdsFunction(ty: usize, v: i64) -> bool { return isFunctionMember(ty) && (v & OPAQUE) != 0 && (v & 1) == 0 }
+
+pub fn functionHeld(v: i64) -> usize { return @intCast(usize, v & MEMBER_TARGET) }
+
+pub fn bitsHeld(v: i64) -> i64 { return v & ~TAGS & ~MEMBER_TARGET }
 
 // Whether a value of type `ty` is here the address of its bytes (MEM or
 // DATA): an object of class or array type, and an integer over 64 bits
@@ -917,7 +947,19 @@ fn placeOf(n: usize) -> i64 {
         if truth(ast.node(n).*.cond) { return placeOf(ast.node(n).*.then) }
         return placeOf(ast.node(n).*.els)
     }
-    if (k == ast.FUNCALL || k == ast.CAST) && isAggregate(ast.typeOf(n)) {
+    if k == ast.ASSIGN && ast.node(n).*.order == ast.ASSIGNED_OBJECT && !isAggregate(ast.typeOf(n)) {
+        // The object assigned (C++).
+        const v = narrowed(value(ast.node(n).*.rhs), ast.typeOf(n))
+        if failed { return 0 }
+        const p = placeOf(ast.node(n).*.lhs)
+        if failed || p == 0 {
+            failed = true
+            return 0
+        }
+        writePlace(p, ast.typeOf(n), v)
+        return p
+    }
+    if (k == ast.FUNCALL || k == ast.CAST || k == ast.ASSIGN) && isAggregate(ast.typeOf(n)) {
         const p = value(n)
         if failed { return 0 }
         return p
@@ -1254,7 +1296,7 @@ fn value(n: usize) -> i64 {
                 failed = true
                 return 0
             }
-            return OPAQUE | @intCast(i64, o)
+            return OPAQUE | @intCast(i64, ast.functionTarget(o))
         }
         if ast.obj(o).*.hasConstValue { return ast.obj(o).*.constValue }
         const data = dataPointer(n)
@@ -1268,6 +1310,7 @@ fn value(n: usize) -> i64 {
         // a constexpr double): its initial bytes.
         if !ast.obj(o).*.isLocal && types.kind(ast.obj(o).*.ty) != types.ARRAY {
             if eval.constGlobal(o) { return eval.constGlobalValue(o) }
+            if eval.functionMemberOf(o) != 0 { return eval.evaluate(n) }
             const vk = types.kind(ast.obj(o).*.ty)
             if (vk == types.DOUBLE || vk == types.FLOAT) && eval.constFloating(o) && !program.hasLateInitializer(o) {
                 return readData(DATA | @intCast(i64, ast.obj(o).*.initData), if vk == types.DOUBLE { types.ulongOf() } else { types.uintOf() })
@@ -1387,6 +1430,18 @@ fn value(n: usize) -> i64 {
         if failed { return 0 }
         return writeBitField(node.*.lhs, v)
     }
+    if k == ast.ASSIGN && standard.cpp && !isAggregate(node.*.ty) {
+        // (C++17: the right operand first.)
+        const v = narrowed(value(node.*.rhs), node.*.ty)
+        if failed { return 0 }
+        const p = placeOf(node.*.lhs)
+        if failed || p == 0 {
+            failed = true
+            return 0
+        }
+        writePlace(p, node.*.ty, v)
+        return v
+    }
     if k == ast.ASSIGN {
         const p = placeOf(node.*.lhs)
         if failed || p == 0 {
@@ -1497,7 +1552,16 @@ fn value(n: usize) -> i64 {
         if failed { return 0 }
         if types.isWide(ast.typeOf(node.*.lhs)) { return if eval.wideHolds(k, limbsAt(l), limbsAt(r), ast.typeOf(node.*.lhs)) { 1 } else { 0 } }
         const unsigned = types.isUnsigned(node.*.ty) || types.isUnsigned(ast.typeOf(node.*.lhs))
-        if k == ast.ADD { return narrowed(l +% r, node.*.ty) }
+        if k == ast.ADD {
+            const sum = l +% r
+            // (A pointer to a member function of a base far into the
+            // class, or before it, does not fit beside the tags.)
+            if holdsFunction(node.*.ty, l) && (sum & TAGS) != (l & TAGS) {
+                failed = true
+                return 0
+            }
+            return narrowed(sum, node.*.ty)
+        }
         if k == ast.SUB { return narrowed(l -% r, node.*.ty) }
         if k == ast.MUL { return narrowed(l *% r, node.*.ty) }
         if k == ast.DIV || k == ast.MOD {
