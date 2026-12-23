@@ -1357,7 +1357,7 @@ fn breakTargetsLabel(source: []const u8, path: []const u8, tokens: Buffer, break
 }
 
 // A local of a loop's body met by the walk for the loop's value
-// (loopBreakValueType), bound in the walk's scope with its written type or
+// (loopBreakValue), bound in the walk's scope with its written type or
 // its initializer's: `break doubled` after `const doubled = i * 2` is of
 // doubled's type. (The walk only types; control_flow.mlx analyzes the
 // body.) One whose type does not resolve stays unbound, and a break that
@@ -1415,69 +1415,120 @@ fn bindBreakCaptures(source: []const u8, path: []const u8, tokens: Buffer, nodes
     }
 }
 
-// The type of the value a loop's `break` gives (the first one met that
-// ends the loop `label_token` names), typed where the break is: each block
-// walked is a scope of its own, with the locals declared before the break
-// (and a `for`'s captures) in it. They were not: a break value naming a
-// local of the body did not type, and the loop was void.
-fn loopBreakValueType(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, label_token: usize, return_type: TypeId) -> (TypeId, TypeId) {
-    if node_index == ast.NONE { return -> (0, 0) }
+// What the breaks of a loop give it: their type (0: none met has one),
+// whether one gives `null`, and the type of one that has none in common
+// with it so far (a 3 and a 0.25, until a break of an f32 takes both; 0
+// for none).
+const BreakValue = struct {
+    typeId: TypeId
+    valueId: TypeId
+    other: TypeId
+    absent: bool
+}
+
+// The type of the values a loop's breaks give (those that end the loop
+// `label_token` names): the one of theirs the others coerce to, as for the
+// arms of a match, each typed where its break is. Each block walked is a
+// scope of its own, with the locals declared before the break (and a
+// `for`'s captures) in it. They were not: a break value naming a local of
+// the body did not type, and the loop was void. Then the first break gave
+// the type alone: `break 0.25` before `break x` with an f32 x was a comptime
+// float, and a `break true` after a `break 7` passed.
+fn loopBreakValue(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, label_token: usize, return_type: TypeId, found: *BreakValue) -> void {
+    if node_index == ast.NONE { return }
     const node = ast_store.Store.get(nodes, node_index)
     if node.tag == ast.Tag.break_statement {
-        if node.rhs != ast.NONE && breakTargetsLabel(source, path, tokens, node.lhs, label_token) {
-            return expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+        if node.rhs == ast.NONE || !breakTargetsLabel(source, path, tokens, node.lhs, label_token) { return }
+        const given = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.rhs, return_type)
+        // (One that has no type is said where the loop's body is checked.)
+        if given.0 == 0 { return }
+        if given.0 == types_module.primitive(types, types_module.Kind.null_type) {
+            found.*.absent = true
+            return
         }
-        return -> (0, 0)
+        if found.*.typeId == 0 || (!types_module.isCoercible(types, given.0, found.*.typeId) && types_module.isCoercible(types, found.*.typeId, given.0)) {
+            found.*.typeId = given.0
+            found.*.valueId = given.1
+        } else if !types_module.isCoercible(types, given.0, found.*.typeId) {
+            found.*.other = given.0
+        }
+        if found.*.other != 0 && types_module.isCoercible(types, found.*.other, found.*.typeId) { found.*.other = 0 }
+        return
     }
     if node.tag == ast.Tag.block {
         var block_scope = symbols_module.initChildScopeFromParent(scope, 8)
-        var found: TypeId = 0
-        var found_value: TypeId = 0
         var child = node.lhs
         var count: usize = 0
-        while found == 0 && child != ast.NONE && count < node.rhs {
-            const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, &block_scope, child, label_token, return_type)
-            found = result.0
-            found_value = result.1
+        while child != ast.NONE && count < node.rhs {
+            loopBreakValue(source, path, tokens, nodes, types, symbols, &block_scope, child, label_token, return_type, found)
             const statement = ast_store.Store.get(nodes, child)
-            if found == 0 && (statement.tag == ast.Tag.constant_declaration || statement.tag == ast.Tag.variable_declaration) {
+            if statement.tag == ast.Tag.constant_declaration || statement.tag == ast.Tag.variable_declaration {
                 bindBreakLocal(source, path, tokens, nodes, types, symbols, &block_scope, child, return_type)
             }
             child = statement.next
             count += 1
         }
         symbols_module.deinitScope(&block_scope)
-        return -> (found, found_value)
+        return
     }
+    // (Of an `if` or a `match` known at compile time in an instance the
+    // part taken alone, as control_flow.mlx has read it.)
+    const taken = ownership_table.flagsOf(node_index)
     if node.tag == ast.Tag.if_statement {
-        const then_result = loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type)
-        if then_result.0 != 0 { return then_result }
-        return loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.extra, label_token, return_type)
+        if taken & ownership_table.TAKEN_ELSE == 0 { loopBreakValue(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type, found) }
+        if taken & ownership_table.TAKEN_THEN == 0 { loopBreakValue(source, path, tokens, nodes, types, symbols, scope, node.extra, label_token, return_type, found) }
+        return
     }
     if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement {
-        if label_token == ast.NONE { return -> (0, 0) }
-        return loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type)
+        if label_token == ast.NONE { return }
+        loopBreakValue(source, path, tokens, nodes, types, symbols, scope, node.rhs, label_token, return_type, found)
+        return
     }
     if node.tag == ast.Tag.for_statement || node.tag == ast.Tag.inline_for_statement {
-        if label_token == ast.NONE { return -> (0, 0) }
+        if label_token == ast.NONE { return }
         var loop_scope = symbols_module.initChildScopeFromParent(scope, 8)
         bindBreakCaptures(source, path, tokens, nodes, types, symbols, &loop_scope, node, return_type)
-        const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, &loop_scope, node.rhs, label_token, return_type)
+        loopBreakValue(source, path, tokens, nodes, types, symbols, &loop_scope, node.rhs, label_token, return_type, found)
         symbols_module.deinitScope(&loop_scope)
-        return result
+        return
     }
     if node.tag == ast.Tag.match_statement {
         var arm_index = node.rhs
         var arm_count: usize = 0
         while arm_index != ast.NONE && arm_count < node.extra {
             const arm = ast_store.Store.get(nodes, arm_index)
-            const result = loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, arm.rhs, label_token, return_type)
-            if result.0 != 0 { return result }
+            if taken & ownership_table.TAKEN_THEN == 0 || ownership_table.flagsOf(arm_index) & ownership_table.TAKEN_THEN != 0 { loopBreakValue(source, path, tokens, nodes, types, symbols, scope, arm.rhs, label_token, return_type, found) }
             arm_index = arm.next
             arm_count += 1
         }
     }
-    return -> (0, 0)
+}
+
+// The type the breaks of the loop `node` give it: (0, 0) for none, and
+// true with it when they have none in common.
+fn loopValueType(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node: Node, return_type: TypeId) -> (TypeId, TypeId, bool) {
+    var found = BreakValue.{ .typeId = 0, .valueId = 0, .other = 0, .absent = false }
+    loopBreakValue(source, path, tokens, nodes, types, symbols, scope, node.rhs, node.endToken, return_type, &found)
+    const null_type = types_module.primitive(types, types_module.Kind.null_type)
+    if found.absent && found.typeId == 0 { return -> (null_type, 0, false) }
+    return -> (found.typeId, found.valueId, found.other != 0 || (found.absent && !types_module.isCoercible(types, null_type, found.typeId)))
+}
+
+fn isTrueLiteral(source: []const u8, tokens: Buffer, nodes: *NodeStore, node_index: usize) -> bool {
+    if node_index == ast.NONE { return false }
+    const node = ast_store.Store.get(nodes, node_index)
+    return node.tag == ast.Tag.boolean_literal && source[lexer.tokenAt(tokens, node.mainToken).start] == 't'
+}
+
+// What is wrong with the value of the loop `node_index`, one whose breaks
+// give it one: empty when nothing is, or when it has no value.
+pub fn loopValueFault(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, node_index: usize, return_type: TypeId) -> []const u8 {
+    const node = ast_store.Store.get(nodes, node_index)
+    const found = loopValueType(source, path, tokens, nodes, types, symbols, scope, node, return_type)
+    if found.0 == 0 { return "" }
+    if found.2 { return "the values this loop's `break`s give have no type in common" }
+    if !isTrueLiteral(source, tokens, nodes, node.lhs) { return "a loop that gives a value is a `while true`: when its condition ends this one, no `break` has given a value" }
+    return ""
 }
 
 pub fn aggregateMethodCompatible(types: *TypeStore, symbols: *SymbolStore, owner_type: usize, pointer: [*]const u8, length: usize) -> (bool, usize) {
@@ -2930,8 +2981,10 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
     if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement {
         const condition = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, node.lhs, return_type)
         if condition.0 != types_module.primitive(types, types_module.Kind.bool_type) { return -> (0, 0) }
-        const break_type = loopBreakValueType(source, path, tokens, nodes, types, symbols, scope, node.rhs, node.endToken, return_type)
-        if break_type.0 != 0 { return break_type }
+        const found = loopValueType(source, path, tokens, nodes, types, symbols, scope, node, return_type)
+        // (loopValueFault says what is wrong with it.)
+        if found.2 || (found.0 != 0 && !isTrueLiteral(source, tokens, nodes, node.lhs)) { return -> (0, 0) }
+        if found.0 != 0 { return -> (found.0, found.1) }
         return -> (types_module.primitive(types, types_module.Kind.void_type), 0)
     }
     return -> (0, 0)
