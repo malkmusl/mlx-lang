@@ -361,7 +361,9 @@ keeps and restores them, and such a text calls nothing outside itself.
 `tests/run_inline_assembly.sh` holds every error (`tests/asm/*.mlx`, each
 message at its line and column) and this page's examples against the test
 that runs them; `--levels` runs the tests below at every optimization
-level.
+level, and `--random COUNT` as many programs of random functions with
+texts among them, each function against the same one in Mlx alone
+(`tools/assembler/random_functions.py`).
 
 | Test | holds |
 | --- | --- |
@@ -376,6 +378,9 @@ level.
 | `tests/908_asm_arena_runtime.mlx`, `tests/909_asm_arena_signal_runtime.mlx` | `r14` and `r15`: values, thread-local variables, threads, signals during the text |
 | `tests/910_asm_crash_line_runtime.mlx` | the line of the text in a crash report |
 | `tests/911_asm_align_runtime.mlx` | `.balign`, the constants' alignment |
+| `tests/912_asm_encodings_runtime.mlx`, `tests/913_asm_both_assemblers_runtime.mlx` | the bytes of every instruction, against GNU as and against `mlx-cc`'s assembler |
+| `tests/914_asm_refusals_runtime.mlx`, `tests/915_asm_effects_runtime.mlx` | the assembler's messages, and what it reads out of a text (`tests/support/asm_text.mlx` asks it) |
+| `tests/916_asm_threads_runtime.mlx`, `tests/920_asm_macros_runtime.mlx` | four threads at once; macros |
 | `tests/917_asm_upper_halves_runtime.mlx` | `vzeroupper` after a text that needs it |
 | `tests/918_asm_narrow_results_runtime.mlx` | narrow results and flags |
 | `tests/919_asm_frames_runtime.mlx` | the stack: threads, handlers, recursion, large frames |

@@ -20,13 +20,21 @@
 #     tests/run_std_modules.sh; `--levels` runs them all at every
 #     optimization level, and without the checks of --safety=off too.
 #
-#   tests/run_inline_assembly.sh [--levels] [compiler]
+#   - `--random COUNT` compiles programs 1 to COUNT of
+#     tools/assembler/random_functions.py at every optimization level and
+#     runs them: random functions with texts among them, each against the
+#     same function in Mlx alone. A program that fails is kept and named.
+#
+#   tests/run_inline_assembly.sh [--levels] [--random COUNT] [compiler]
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 levels=0
+random=0
 if [[ ${1:-} == --levels ]]; then levels=1; shift; fi
+if [[ ${1:-} == --random ]]; then random=$2; shift 2; fi
+every_level=("" -O0 -O1 -O2 -O3 "-O3 --safety=off" "-O0 --safety=off")
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
 if [[ ! -x $compiler ]]; then echo "run_inline_assembly.sh: no compiler at $compiler"; exit 2; fi
 work=$(mktemp -d)
@@ -134,7 +142,7 @@ if [[ $levels -eq 1 ]]; then
     for file in tests/9[012][0-9]_*_runtime.mlx; do
         name=$(basename "$file" .mlx)
         if [[ $name == 907_* ]]; then continue; fi
-        for options in "" -O0 -O1 -O2 -O3 "-O3 --safety=off" "-O0 --safety=off"; do
+        for options in "${every_level[@]}"; do
             status=0
             # shellcheck disable=SC2086
             if "$compiler" --quiet $options "$file" -o "$work/test"; then "$work/test" > /dev/null || status=$?; else status="nothing: no compile"; fi
@@ -142,6 +150,26 @@ if [[ $levels -eq 1 ]]; then
         done
     done
 fi
+
+for ((seed = 1; seed <= random; seed++)); do
+    file="$work/random_$seed.mlx"
+    python3 -I tools/assembler/random_functions.py "$seed" > "$file"
+    wrong=""
+    for options in "${every_level[@]}"; do
+        status=0
+        # shellcheck disable=SC2086
+        if "$compiler" --quiet $options "$file" -o "$work/test"; then "$work/test" > /dev/null || status=$?; else status="nothing: no compile"; fi
+        if [[ $status != 13 ]]; then wrong="$wrong [$options] exited $status;"; fi
+    done
+    if [[ -z $wrong ]]; then
+        pass "random functions $seed"
+    else
+        mkdir -p mlx-out/inline_assembly
+        cp "$file" mlx-out/inline_assembly/
+        fail "random functions $seed (mlx-out/inline_assembly/random_$seed.mlx):$wrong"
+    fi
+    rm -f "$file"
+done
 
 if [[ $failures -ne 0 ]]; then
     echo "$failures inline assembly checks failed"

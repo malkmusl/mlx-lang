@@ -922,9 +922,15 @@ run 908_asm_arena_runtime "an @asm that takes r14 and r15: the value arena and t
 run 909_asm_arena_signal_runtime "signals in the middle of an @asm that has taken r14 and r15: the handlers have the thread's arena and variables"
 run 910_asm_crash_line_runtime "a crash inside an @asm: std.crash names the function, the line of the text and the callers"
 run 911_asm_align_runtime "@asm's .balign to 16, 32 and 64, and the alignment of the constants symbol names"
+run 912_asm_encodings_runtime "@asm's assembler: two instructions of every form with the bytes GNU as makes of them, texts of several parts, their references and lines"
+run 913_asm_both_assemblers_runtime "@asm's assembler and mlx-cc's make the same bytes of what both know"
+run 914_asm_refusals_runtime "what @asm's assembler refuses, each with its message, its help and its place"
+run 915_asm_effects_runtime "what @asm's assembler reads out of a text: registers written, stack, addresses kept, and what is wrong with it"
+run 916_asm_threads_runtime "four threads assemble the same texts at once and get the same answers"
 run 917_asm_upper_halves_runtime "a vzeroupper after an @asm that leaves ymm's upper halves in use, none after any other"
 run 918_asm_narrow_results_runtime "@asm's results of 8, 16 and 32 bits with dirt above them, and every condition of a flag"
 run 919_asm_frames_runtime "@asm in frames of every kind: rsp a multiple of 16 in a thread, a handler, a recursion; twelve operands in a large frame"
+run 920_asm_macros_runtime "@asm's macros: .macro, .rept, .irp, .set and .if make what they stand for, written out"
 run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
