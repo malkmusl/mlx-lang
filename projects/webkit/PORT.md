@@ -725,7 +725,7 @@ port in the tarball that builds WebCore without GLib).
 | Compositing | `USE_COORDINATED_GRAPHICS` and `USE_TEXTURE_MAPPER` on (since M8), layers composited on the GPU by TextureMapper over ANGLE's GLES (since M8's third part), on the CPU by `SkiaCompositingLayer` without a Vulkan device or on a CPU's (lavapipe), unless `MLX_COMPOSITING=gpu`; asynchronous scrolling on a scrolling thread | WPE's and GTK's layers, tiles, TextureMapper and scrolling tree as they are ("Compositing") |
 | WebGL | `ENABLE_WEBGL` and `USE_ANGLE` (since M8): `GraphicsContextGLANGLE` with the port's GraphicsContextGLMlx, ANGLE on Vulkan (libmlxvulkan.so) | ANGLE is WebKit's WebGL everywhere; Vulkan is what std.gpu speaks, and lavapipe runs it without a GPU ("WebGL") |
 | Network | neither `USE_SOUP` nor `USE_CURL` | A load is the embedder's (`LoaderStrategy`), over std.http and std.tls |
-| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp |
+| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, when the picture is painted ("Images") |
 | Colour | `USE_LCMS` off, colour management in our decoders (std.colorprofile) | Little CMS is only the decoders' |
 | Fonts | Skia's typefaces and our font manager over std.fontconfig | below |
 | Text paths | `USE_FONT_VARIANT_VIA_FEATURES` off (GTK and WPE: on) | Kerned and shaped text goes to the complex (HarfBuzz) path through FontCascade::codePath, since GTK's and WPE's own branch for it is under `PLATFORM()`; GLib's layout tests expect it kerned |
@@ -1268,12 +1268,69 @@ signature among `BMPImageDecoder`, `GIFImageDecoder`, `ICOImageDecoder`,
 `JPEGImageDecoder`, `PNGImageDecoder`, `WEBPImageDecoder`, including
 each by its name. BMP, GIF and ICO are WebKit's own C++ readers:
 compiled as they are. PNG, JPEG and WebP are the port's own classes of
-the same names (port/image-decoders/PNGImageDecoder.h and .cpp, and the
-others), found first on the include path, subclasses of
-`ScalableImageDecoder` as WebKit's are, decoding incrementally with
-std.png, std.jpeg and std.webp and their ICC profiles with
-std.colorprofile; WebKit's png/, jpeg/ and webp/ directories are not
-compiled. ImageBackingStoreSkia.cpp is compiled as it is.
+the same names (port/platform/image-decoders/PNGImageDecoder.h and the
+others), found first on the include path: `MlxImageDecoder`, a subclass
+of `ScalableImageDecoder` as WebKit's are, over std.png, std.jpeg and
+std.webp; WebKit's png/, jpeg/ and webp/ directories are not compiled.
+ImageBackingStoreSkia.cpp is compiled as it is.
+
+**Nothing is decoded before it is painted, and nothing of it on the main
+thread.** What a page asks for while it loads, a picture's size, its
+orientation, whether it moves and whether anything in it is see-through,
+is in the first bytes of its file (std's `header` functions; for most
+files the first packet) and costs microseconds. Its pixels are made when
+something first draws it (`MlxPicture`), once, and kept as long as an
+image of it is. Who makes them:
+
+- WebCore's decoding threads (`BitmapImageSource`'s queues) for a picture
+  whose drawing it leaves for later: a large one (more than 500 KB of
+  pixels) in the page's own layer that is painted for the first time, one
+  out of the window, and what a script waits for with `decode()`. The
+  page is painted without it, and the picture is there when it is ready.
+  WebCore says how large it is drawn: a picture shown at half its size or
+  less is decoded at 1/2, 1/4 or 1/8 (`MlxPicture::shiftForDrawing`; not
+  one of less than 128 K pixels), which takes a quarter of the memory or
+  less and looks better, as Skia draws a picture made much smaller by its
+  nearest pixels. A JPEG and a lossy WebP take less time so (a baseline
+  JPEG a third at 1/8, a WebP half at 1/4, a progressive JPEG hardly less
+  at 1/2); a PNG and a lossless WebP do not, all their pixels are read and
+  averaged. When it is later drawn larger it is decoded again, whole. No more
+  pictures are decoded at a time than half the processors
+  (`MlxPicture::decodeInTurn`), however many a page has.
+- The painting threads for every other picture: in the layers of a
+  composited element, and those that were painted before, WebCore wants the
+  image at once, on the main thread, so that nothing flashes. It gets one
+  whose pixels are not there yet (an `SkImage` that is asked for them when
+  it is drawn); the main thread only records that it is drawn, and the
+  painting thread whose tile shows it first decodes it
+  (SkiaPaintingEngineMlx.cpp). The frame waits for it, the page does not.
+  WebCore does not say here how large it is drawn, but the painting
+  thread knows: `MlxPictureCanvas`, in front of the tile's canvas while
+  there are large pictures, decodes one drawn at half its size or less at
+  1/2, 1/4 or 1/8, too.
+- Whoever asks for pixels, there and then: a canvas, WebGL (whose
+  textures are not premultiplied), an `ImageBitmap`.
+
+A picture that is still coming is shown as far as it has come, a
+progressive JPEG as its scans refine it; a file that is cut off or
+damaged keeps the rows that are good.
+
+An animated WebP's frames are each made of those before, so the decoder
+keeps one canvas and goes on from frame to frame: the next one ahead of
+its time on the decoding thread (`ImageFrameAnimator` asks for it), never
+all of them. The frames of an animated PNG are not read yet (its first
+picture is shown), nor are the files' colour profiles
+(std.colorprofile).
+
+How much is kept: WebCore's memory cache is as large as WebKit2 makes it
+for a browser (128 MB from 2 GB of memory; `MlxProfile`), files and
+decoded pictures together, and what is not on the screen goes first.
+When the process has grown past a third of what it may have, half the
+machine's memory but 3 GB where there is as much
+(`MemoryPressureHandler`, every 30 s), or less than a tenth of the
+machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+every 5 s), WebCore gives back what it can make again, decoded pictures
+first.
 
 ### Fonts and text
 
