@@ -40,7 +40,7 @@ cp -a --parents projects/desktop/{login,ipc,splash}/examples projects/network/ex
     projects/voyager/*.desktop.in projects/voyager/*.png \
     projects/desktop/compositor/session/mlx-session \
     projects/desktop/compositor/session/kepler.desktop.in \
-    projects/desktop/apps/{Pulsar,Comet,Nebula}.app "$fixture/"
+    projects/desktop/apps/{Pulsar,Comet,Nebula,Lander}.app "$fixture/"
 
 cat > "$fixture/mlx" <<'COMPILER'
 #!/usr/bin/env bash
@@ -61,7 +61,7 @@ if [[ ${1:-} == build ]]; then
         fi
     done
     for program in kepler vector flux mlx-console orbit horizon launch control polaris \
-        pulsar comet nebula mlx-observatory mlx-profile mlx-capture synapse mlx-ipc \
+        pulsar comet nebula lander mlx-observatory mlx-profile mlx-capture synapse mlx-ipc \
         resonance mlx-audio scope beacon mlx-notify nexus mlx-net sentinel aurora \
         umbra ignition ignitionctl; do
         write_program "mlx-out/bin/$program" "$program"
@@ -110,12 +110,12 @@ printf '# keep this network configuration\n' > "$stage/etc/mlx/network.conf"
 run "$installer" --destdir "$stage" --prefix /opt/mlx --no-enable-login
 bindir="$stage/opt/mlx/bin/mlx"
 for program in kepler vector flux mlx-console mlx-session orbit horizon launch control \
-    polaris pulsar comet nebula mlx-observatory mlx-codemap mlx-profile mlx-capture \
+    polaris pulsar comet nebula lander mlx-observatory mlx-codemap mlx-profile mlx-capture \
     synapse mlx-ipc resonance mlx-audio scope beacon mlx-notify voyager nexus mlx-net \
     sentinel aurora umbra ignition ignitionctl install_mlx; do
     [[ -x "$bindir/$program" ]] || fail "missing executable: $program"
 done
-for app in pulsar comet nebula; do
+for app in pulsar comet nebula lander; do
     entry="$stage/opt/mlx/share/applications/org.mlx.$app.desktop"
     grep -q "^Exec=/opt/mlx/bin/mlx/$app" "$entry" || fail "wrong launcher for $app"
     [[ -f "$stage/opt/mlx/share/icons/hicolor/128x128/apps/org.mlx.$app.png" ]] || fail "missing icon: $app"
@@ -130,7 +130,7 @@ run "$bindir/install_mlx" --help
 
 export FIXTURE_VERSION=2
 run "$bindir/install_mlx" --destdir "$stage"
-for program in kepler pulsar comet nebula voyager nexus sentinel ignition; do
+for program in kepler pulsar comet nebula lander voyager nexus sentinel ignition; do
     grep -q 'fixture version 2;' "$bindir/$program" || fail "not updated: $program"
 done
 grep -qx '# keep this network configuration' "$stage/etc/mlx/network.conf" || fail "configuration overwritten"
@@ -143,7 +143,8 @@ export FIXTURE_VERSION=3
 cd "$work"
 run "$installer" --destdir "$stage" --prefix /opt/mlx --compiler "./compiler fixture"
 for pair in pulsar:projects/desktop/pulsar/main.mlx comet:projects/desktop/comet/main.mlx \
-    nebula:projects/nebula/main.mlx nexus:projects/network/main.mlx \
+    nebula:projects/nebula/main.mlx lander:projects/desktop/installer/main.mlx \
+    nexus:projects/network/main.mlx \
     sentinel:projects/desktop/login/main.mlx ignition:projects/desktop/splash/main.mlx; do
     grep -q "fixture version 3; source ${pair#*:}" "$bindir/${pair%%:*}" || fail "wrong supplied-compiler source: $pair"
 done
@@ -186,7 +187,7 @@ fi
 unset FIXTURE_FAIL_VOYAGER
 
 run "$fixture/tools/install_compositor_session.sh" --destdir "$stage" --prefix /opt/mlx --uninstall
-for app in pulsar comet nebula; do
+for app in pulsar comet nebula lander; do
     [[ ! -e "$bindir/$app" && ! -e "$stage/opt/mlx/share/applications/org.mlx.$app.desktop" \
         && ! -e "$stage/opt/mlx/share/icons/hicolor/128x128/apps/org.mlx.$app.png" ]] || fail "uninstall left $app"
 done
