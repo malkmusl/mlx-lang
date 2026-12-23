@@ -297,6 +297,8 @@ struct Draw {
     bool mask { false };
     bool resolved { false };
     bool picture { false };
+    // A picture that one looks through.
+    bool open { false };
     bool bold { false };
     // A path that is no box.
     bool shaped { false };
@@ -337,6 +339,14 @@ struct Shape {
     int draw;
     const SkPath* path { nullptr };
     SkMatrix inverse;
+    int cut { none };
+};
+
+// A shape that what follows is cut to, within another one.
+struct Cut {
+    const SkPath* path;
+    SkMatrix inverse;
+    int outer;
 };
 
 struct NoteRange {
@@ -442,8 +452,13 @@ public:
     {
         bool within = (op->opAA.op() == SkClipOp::kIntersect) != op->path.isInverseFillType();
         if (within) {
-            if (!op->path.isInverseFillType())
-                clip(op->path.getBounds());
+            if (op->path.isInverseFillType())
+                return;
+            if (SkMatrix inverse; !op->path.isRect(nullptr) && !op->path.isRRect(nullptr) && m_state.matrix.invert(&inverse)) {
+                m_cuts.push_back({ &op->path, inverse, m_state.cut });
+                m_state.cut = static_cast<int>(m_cuts.size()) - 1;
+            }
+            clip(op->path.getBounds());
         } else if (op->path.isRect(nullptr) || op->path.isRRect(nullptr) || op->path.isOval(nullptr))
             cut(op->path.getBounds());
     }
@@ -478,6 +493,8 @@ private:
         // What is cut out of the clip (the largest of it).
         SkRect hole { SkRect::MakeEmpty() };
         int group { none };
+        // In m_cuts.
+        int cut { none };
         bool cutToShape { false };
     };
 
@@ -616,6 +633,7 @@ private:
     int m_note { none };
     // The grounds by cells of the recording, the last painted first.
     std::vector<Shape> m_shapes;
+    std::vector<Cut> m_cuts;
     std::vector<Node> m_nodes;
     std::vector<int> m_heads;
     std::vector<MlxDarkGround::Foreign> m_foreign;
@@ -646,6 +664,13 @@ int Pass::groundAt(float x, float y) const
             if (!shape.path->contains(point.fX, point.fY))
                 continue;
         }
+        bool isCutOff = false;
+        for (int cut = shape.cut; cut != none && !isCutOff; cut = m_cuts[cut].outer) {
+            auto point = m_cuts[cut].inverse.mapPoint({ x, y });
+            isCutOff = !m_cuts[cut].path->contains(point.fX, point.fY);
+        }
+        if (isCutOff)
+            continue;
         return shape.draw;
     }
     return none;
@@ -653,7 +678,7 @@ int Pass::groundAt(float x, float y) const
 
 void Pass::setGround(const SkRect& device, int draw, const SkPath* path)
 {
-    Shape shape { draw, nullptr, { } };
+    Shape shape { draw, nullptr, { }, draw == none ? none : m_state.cut };
     if (path && m_state.matrix.invert(&shape.inverse))
         shape.path = path;
     int index = static_cast<int>(m_shapes.size());
@@ -666,7 +691,7 @@ void Pass::setGround(const SkRect& device, int draw, const SkPath* path)
         for (int column = left; column <= right; ++column) {
             int& head = m_heads[static_cast<size_t>(row) * m_columns + column];
             // (What a whole cell is covered with is all there is in it.)
-            bool covers = !shape.path && (draw == none || m_draws[draw].hole.isEmpty()) && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
+            bool covers = !shape.path && shape.cut == none && (draw == none || m_draws[draw].hole.isEmpty()) && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
             int next = covers ? none : head;
             head = static_cast<int>(m_nodes.size());
             m_nodes.push_back({ index, next });
@@ -1718,6 +1743,16 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
 {
     if (draw.veil != none && draw.fade == none)
         return placeOfVeil(draw);
+    if (draw.ground != none && (draw.kind == Kind::Picture || draw.kind == Kind::Drawing)) {
+        // A logo in several layers: each lies on what is beneath them all,
+        // not on the one before.
+        auto& below = m_draws[draw.ground];
+        if ((below.kind == Kind::Picture || below.kind == Kind::Drawing) && around(below.area, draw.area, 2 / m_css)) {
+            resolve(draw.ground);
+            if (below.open && !below.picture)
+                return placeOf(below);
+        }
+    }
     auto [x, y] = draw.middle;
     if (draw.ground != none)
         return placeAt(draw.ground, x, y);
@@ -2558,6 +2593,7 @@ void Pass::settle(Draw& draw, const MlxDarkImageVerdict& verdict, const MlxDarkP
     draw.author = mlxDarkOver(author, place.author);
     draw.shown = mlxDarkOver(shown, place.shown);
     draw.picture = place.picture;
+    draw.open = author.fA < 0.9f;
     if (verdict.kind == MlxDarkImageVerdict::Kind::Leave || verdict.kind == MlxDarkImageVerdict::Kind::Calm) {
         // Mostly there: a photo, and what lies on it stays.
         if (author.fA >= 0.5f) {

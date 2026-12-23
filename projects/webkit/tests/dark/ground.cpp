@@ -67,8 +67,10 @@ static float contrast(SkColor one, SkColor other) { return tone(one).contrast(to
 
 // A picture is a photo here, but for the ones as wide as this.
 static constexpr int flatSize = 7;
-static MlxDarkImageVerdict photo(const SkImage& image, const SkRect&, const MlxDarkImagePlace&)
+static MlxDarkImagePlace lastPlace;
+static MlxDarkImageVerdict photo(const SkImage& image, const SkRect&, const MlxDarkImagePlace& place)
 {
+    lastPlace = place;
     MlxDarkImageVerdict verdict;
     if (image.width() == flatSize)
         verdict.kind = MlxDarkImageVerdict::Kind::Flat;
@@ -493,6 +495,22 @@ static void films()
     auto covered = tone(page.at(350, 85)), tint = tone(page.at(280, 150)), both = tone(page.at(350, 40));
     expect(covered.distance(tone(bare)) < 0.004f && both.distance(tone(bare)) > 0.01f && both.chroma() > tone(bare).chroma(), "a wave under it is still one", both.l, tone(bare).l);
     expect(tone(page.at(230, 130)).distance(tint) > 0.03f && tone(page.at(230, 130)).l < 0.35f, "a light card with words on a wave is a card", tone(page.at(230, 130)).l, tint.l);
+
+    // The same wave as an SVG has it often: a box of its colour, cut to its
+    // shape. A white band below it, on nothing but the page, is the page.
+    Page cut(1280, 400);
+    cut.paint([](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1280, 400), white);
+        canvas.save();
+        canvas.clipPath(SkPathBuilder().moveTo(0, 0).lineTo(760, 0).quadTo(300, 60, 0, 220).close().detach(), true);
+        fill(canvas, piece, box(0, 0, 760, 220), 0x59C9B6DE);
+        canvas.restore();
+        fill(canvas, piece, box(0, 180, 1280, 44), white);
+        text(canvas, 600, 208, 15, black);
+        fill(canvas, piece, box(20, 20, 200, 60), white);
+    });
+    expect(cut.at(1000, 200) == bare && cut.at(700, 150) == bare, "a band beside a wave is not on it", tone(cut.at(1000, 200)).l, tone(bare).l);
+    expect(tone(cut.at(300, 20)).distance(tone(bare)) > 0.02f && cut.at(100, 50) != cut.at(300, 20), "a wave cut to its shape is still one", tone(cut.at(300, 20)).l, tone(bare).l);
 }
 
 // How many of a recording's draws read a picture's pixels or change colours
@@ -571,6 +589,36 @@ static void placeholders()
     expect(part.at(1100, 380) == bare && part.at(903, 323) != bare, "a picture painted once is not spread", tone(part.at(1100, 380)).l, tone(bare).l);
     auto see = tone(part.at(120, 120));
     expect(see.distance(tone(bare)) > 0.002f && see.distance(tone(bare)) < area.distance(tone(bare)), "a film stays a film", see.l, tone(bare).l);
+}
+
+// A logo in two pictures, one over the other: the second lies on the page,
+// not on the first; on a photo it lies on that.
+static void layeredLogos()
+{
+    auto part = [](SkColor color, bool whole) {
+        SkBitmap bitmap;
+        bitmap.allocPixels(SkImageInfo::MakeN32Premul(40, 30));
+        bitmap.eraseColor(whole ? color : SK_ColorTRANSPARENT);
+        SkCanvas canvas(bitmap);
+        SkPaint paint;
+        paint.setColor(color);
+        canvas.drawRect(box(15, 10, 10, 10), paint);
+        return bitmap.asImage();
+    };
+    for (bool whole : { false, true }) {
+        auto lower = part(0x50D0A060, whole), upper = part(SK_ColorWHITE, false);
+        if (whole)
+            lower = part(0xFFD0A060, true);
+        Page page(400, 300);
+        page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 400, 300), white);
+            SkPaint paint;
+            for (auto& image : { lower, upper })
+                canvas.drawImageRect(image, SkRect::MakeWH(40, 30), box(20, 20, 40, 30), SkSamplingOptions(), &paint, SkCanvas::kStrict_SrcRectConstraint);
+        });
+        bool onPage = lastPlace.authorGround.toSkColor() == white && lastPlace.ground.toSkColor() == page.at(300, 200);
+        expect(onPage == !whole, whole ? "a sign on a photo lies on that" : "a logo's second layer lies on the page", tone(lastPlace.authorGround.toSkColor()).l, 1);
+    }
 }
 
 // A stack of colours, each sheet a little shorter than the one it lies on,
@@ -1503,6 +1551,7 @@ int main(int count, char** arguments)
     veils();
     films();
     placeholders();
+    layeredLogos();
     content();
     fields();
     boxes();
