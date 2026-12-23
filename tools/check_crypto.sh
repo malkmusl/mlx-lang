@@ -12,7 +12,12 @@
 #     do: ECDSA, ECDH and signing on P-256, P-384 and P-521 with the
 #     corners of their formulas and what must be refused, X25519, Ed25519,
 #     RSA verification of 1024 to 5120 bits, powers modulo any odd number,
-#     hashes, HMAC, AES, AES-GCM and ChaCha20-Poly1305. The seed is said,
+#     hashes, HMAC, AES, AES-GCM and ChaCha20-Poly1305. Also what no
+#     random question comes to: products, sums and differences of numbers
+#     whose limbs lie on the edge of a carry; numbers right modulo the
+#     order or the prime and one too large; RSA blocks and Ed25519 keys
+#     wrong in one place that is otherwise signed as it should be; a GCM
+#     counter and a Poly1305 sum that go over their end. The seed is said,
 #     to ask the same again;
 #   - no branch and no address depends on a secret: key pairs, ECDH,
 #     signing, X25519, Ed25519, a private power, the ciphers and HMAC run

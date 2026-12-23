@@ -31,6 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 HASH, HMAC, ECDSA, ECDH, EC_PUBLIC, EC_SIGN, EC_MULTIPLY = 1, 2, 3, 4, 5, 6, 7
 X25519, X25519_BASE, ED_VERIFY, ED_PUBLIC, ED_SIGN = 8, 9, 10, 11, 12
 RSA_PKCS1, RSA_PSS, GCM_SEAL, GCM_OPEN, CHACHA_SEAL, CHACHA_OPEN, AES, POWER = 13, 14, 15, 16, 17, 18, 19, 20
+ARITHMETIC = 21
 
 HASHES = {1: hashes.SHA1(), 2: hashes.SHA256(), 3: hashes.SHA384(), 4: hashes.SHA512()}
 HASH_NAMES = {1: "sha1", 2: "sha256", 3: "sha384", 4: "sha512"}
@@ -39,9 +40,17 @@ HASH_CODES = {"SHA-1": 1, "SHA-256": 2, "SHA-384": 3, "SHA-512": 4}
 YES, NO = b"\1", b"\0"
 
 
+def generator(curve):
+    encoded = curve.point(1)
+    return int.from_bytes(encoded[1:1 + curve.size], "big"), int.from_bytes(encoded[1 + curve.size:], "big")
+
+
 class Curve:
     def __init__(self, code, curve, size, order, prime):
         self.code, self.curve, self.size, self.n, self.p = code, curve, size, order, prime
+        # The curve is y^2 = x^3 - 3x + b, and G is on it.
+        x, y = generator(self)
+        self.b = (y * y - x**3 + 3 * x) % prime
 
     def scalar(self, k):
         return k.to_bytes(self.size, "big")
@@ -131,6 +140,100 @@ def ecdsa_from(curve, d, u, v):
     return (e << spare).to_bytes(curve.size, "big"), curve.scalar(r), curve.scalar(s), k != 0
 
 
+# Points as pairs of numbers, None the one at infinity (slow, and only for
+# points nobody knows a scalar of).
+def lifted(curve, x):
+    """The point with this x, if there is one."""
+    p = curve.p
+    square = (x**3 - 3 * x + curve.b) % p
+    y = pow(square, (p + 1) // 4, p)
+    if y * y % p != square:
+        return None
+    return x, random.choice([y, p - y])
+
+
+def plus(curve, first, second):
+    p = curve.p
+    if first is None or second is None:
+        return first or second
+    if first[0] == second[0]:
+        if (first[1] + second[1]) % p == 0:
+            return None
+        slope = (3 * first[0]**2 - 3) * pow(2 * first[1], -1, p) % p
+    else:
+        slope = (second[1] - first[1]) * pow(second[0] - first[0], -1, p) % p
+    x = (slope**2 - first[0] - second[0]) % p
+    return x, (slope * (first[0] - x) - first[1]) % p
+
+
+def times(curve, scalar, point):
+    total = None
+    while scalar:
+        if scalar & 1:
+            total = plus(curve, total, point)
+        point = plus(curve, point, point)
+        scalar >>= 1
+    return total
+
+
+def one_too_large(q, curve, d, key):
+    n, c = curve.n, bytes([curve.code])
+    # Signatures (a digest, r, s) that hold but for a number that is one
+    # order or one prime too large: right modulo it, and refused.
+    def signed(r, nonce, s):
+        """A digest whose signature with NONCE has this R and S."""
+        e = (s * nonce - r * d) % n
+        return (e << (curve.size * 8 - n.bit_length())).to_bytes(curve.size, "big")
+    past = 2**(8 * curve.size)
+    for nonce in [1, 2, random.randrange(1, n)]:
+        x = int.from_bytes(curve.point(nonce)[1:1 + curve.size], "big")
+        low = random.randrange(1, min(n, past - n))
+        e = signed(x % n, nonce, low)
+        q.ask("ecdsa, a small s", ECDSA, [c, key, e, curve.scalar(x % n), curve.scalar(low)], YES)
+        q.ask("ecdsa s + n", ECDSA, [c, key, e, curve.scalar(x % n), curve.scalar(low + n)], NO)
+        # r + n is the point's x only while it is below the prime: here it
+        # is that x and the prime.
+        far = x + curve.p - n
+        if 0 < far < n and far != x % n:
+            q.ask("ecdsa r + n = x + p", ECDSA, [c, key, signed(far, nonce, low), curve.scalar(far), curve.scalar(low)], NO)
+    # A point whose x lies between the order and the prime: r is x - n and
+    # not x. (No key's owner finds a nonce for such a point; a key made for
+    # the signature does: Q = (s R - e G) / r.)
+    if n < curve.p:
+        found = 0
+        x = n
+        while found < 3:
+            x += random.randrange(1, 1000)
+            point = lifted(curve, x)
+            if point is None:
+                continue
+            found += 1
+            s = random.randrange(1, n)
+            e = random.randrange(1, n)
+            r = x - n
+            made = plus(curve, times(curve, s * pow(r, -1, n) % n, point), times(curve, -e * pow(r, -1, n) % n, generator(curve)))
+            digest_e = (e << (curve.size * 8 - n.bit_length())).to_bytes(curve.size, "big")
+            bent = b"\4" + curve.scalar(made[0]) + curve.scalar(made[1])
+            q.ask("ecdsa r = x - n", ECDSA, [c, bent, digest_e, curve.scalar(r), curve.scalar(s)], YES)
+            q.ask("ecdsa r = x above n", ECDSA, [c, bent, digest_e, curve.scalar(x), curve.scalar(s)], NO)
+    # Points of the curve with the prime added to a coordinate.
+    small = 0
+    x = 0
+    while small < 3:
+        x += random.randrange(1, 50)
+        point = lifted(curve, x)
+        if point is None:
+            continue
+        small += 1
+        for scalar in [1, 2, n - 1]:
+            wanted = times(curve, scalar, point)
+            q.ask("ecdh with a small x", ECDH, [c, curve.scalar(scalar), b"\4" + curve.scalar(x) + curve.scalar(point[1])], YES + curve.scalar(wanted[0]))
+        q.ask("ecdh x + p", ECDH, [c, curve.scalar(1), b"\4" + curve.scalar(x + curve.p) + curve.scalar(point[1])], NO)
+        q.ask("ecdh compressed x + p", ECDH, [c, curve.scalar(1), bytes([2 + (point[1] & 1)]) + curve.scalar(x + curve.p)], NO)
+        if point[1] + curve.p < past:
+            q.ask("ecdh y + p", ECDH, [c, curve.scalar(1), b"\4" + curve.scalar(x) + curve.scalar(point[1] + curve.p)], NO)
+
+
 def elliptic(q, curve, cases):
     n, c = curve.n, bytes([curve.code])
     # The ladder's corners: small and large scalars, keys that are small
@@ -203,6 +306,7 @@ def elliptic(q, curve, cases):
     q.ask("ecdsa -s", ECDSA, [c, key, digest, r, curve.scalar(n - int.from_bytes(s, "big"))], YES)
     if int.from_bytes(r, "big") + n < 2**(8 * curve.size):
         q.ask("ecdsa r + n", ECDSA, [c, key, digest, curve.scalar(int.from_bytes(r, "big") + n), s], NO)
+    one_too_large(q, curve, d, key)
     for bad in [0, n, n + 1, 2**(8 * curve.size) - 1]:
         q.ask("ecdh scalar %x" % bad, ECDH, [c, curve.scalar(bad), key], NO)
         q.ask("public key of %x" % bad, EC_PUBLIC, [c, curve.scalar(bad)], NO)
@@ -228,7 +332,38 @@ def elliptic(q, curve, cases):
         q.ask("compressed point", ECDH, [c, one, encoded], expected)
 
 
+def edwards_encodings(q):
+    """Keys of a point in another dress than its one: y with the prime added,
+    0 with a sign (RFC 8032 5.1.3 refuses both). Of a key whose point has
+    order 1, 2 or 4 signatures can be made without any secret: R = s B
+    holds where the hash is a multiple of 4. So each question is asked for
+    the right encoding too, which holds."""
+    prime, order = 2**255 - 19, 2**252 + 27742317777372353535851937790883648493
+    root = pow(2, (prime - 1) // 4, prime)
+    # (s B out of the library: the public key of a seed, whose scalar is
+    # known. That is clamped, so it is taken modulo the order.)
+    seed = random.randbytes(32)
+    clamped = bytearray(hashlib.sha512(seed).digest()[:32])
+    clamped[0] &= 248
+    clamped[31] = clamped[31] & 127 | 64
+    scalar = int.from_bytes(clamped, "little") % order
+    r = ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    signature = r + scalar.to_bytes(32, "little")
+
+    def encoded(y, sign):
+        return (y | sign << 255).to_bytes(32, "little")
+    odd = root & 1
+    for name, key, answer in [("order 1", encoded(1, 0), YES), ("order 1, y + p", encoded(1 + prime, 0), NO), ("order 1, -0", encoded(1, 1), NO), ("order 1, y + p, -0", encoded(1 + prime, 1), NO),
+                              ("order 2", encoded(prime - 1, 0), YES), ("order 2, -0", encoded(prime - 1, 1), NO),
+                              ("order 4", encoded(0, odd), YES), ("order 4, the other", encoded(0, 1 - odd), YES), ("order 4, y + p", encoded(prime, odd), NO), ("order 4, y + p, the other", encoded(prime, 1 - odd), NO)]:
+        message = b""
+        while int.from_bytes(hashlib.sha512(r + key + message).digest(), "little") % order % 4:
+            message = random.randbytes(8)
+        q.ask("ed25519, a key of " + name, ED_VERIFY, [key, message, signature], answer)
+
+
 def edwards(q, cases):
+    edwards_encodings(q)
     raw = (serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     for index in range(cases):
         scalar, other = random.randbytes(32), x25519.X25519PrivateKey.from_private_bytes(random.randbytes(32))
@@ -256,6 +391,92 @@ def edwards(q, cases):
         order = 2**252 + 27742317777372353535851937790883648493
         s = int.from_bytes(signature[32:], "little") + order
         q.ask("ed25519 s + L", ED_VERIFY, [public, message, signature[:32] + s.to_bytes(32, "little")], NO)
+
+
+# DigestInfo up to the digest (RFC 8017 9.2, note 1).
+DIGEST_INFO = {1: "3021300906052b0e03021a05000414", 2: "3031300d060960864801650304020105000420",
+               3: "3041300d060960864801650304020205000430", 4: "3051300d060960864801650304020305000440"}
+
+
+def mask_of(code, seed, length):
+    name = HASH_NAMES[code]
+    return b"".join(hashlib.new(name, seed + index.to_bytes(4, "big")).digest() for index in range(length // 20 + 1))[:length]
+
+
+def pss_block(bits, code, digest, salt, zero=0, one=1, end=0xbc, top=0):
+    """RFC 8017 9.1.1's block for a modulus of BITS bits, as an integer; the
+    rest says what is wrong with it: a byte of the zeroes, the 1 after
+    them, the last byte, the bits above the block's."""
+    name, size = HASH_NAMES[code], len(digest)
+    length = (bits - 1 + 7) // 8
+    hashed = hashlib.new(name, bytes(8) + digest + salt).digest()
+    db = bytearray(length - size - len(salt) - 2) + bytes([one]) + salt
+    if zero:
+        db[random.randrange(1, length - size - len(salt) - 2)] = zero
+    block = bytearray(a ^ b for a, b in zip(db, mask_of(code, hashed, len(db))))
+    spare = 8 * length - (bits - 1)
+    block[0] &= 0xff >> spare
+    if top:
+        block[0] |= 0x80
+    return int.from_bytes(bytes(block) + hashed + bytes([end]), "big")
+
+
+def rsa_forged(q, private, bits, n, e):
+    """Blocks with one thing wrong, signed with the key as right ones are:
+    what a verifier that looks at a part of the block only takes."""
+    secret, modulus = private.private_numbers(), private.public_key().public_numbers().n
+    size = len(n)
+
+    def signed(block):
+        """block^d, by way of the two primes."""
+        first, second = pow(block, secret.dmp1, secret.p), pow(block, secret.dmq1, secret.q)
+        return (second + (first - second) * secret.iqmp % secret.p * secret.q).to_bytes(size, "big")
+    code = random.choice([1, 2, 3])
+    digest = random.randbytes(HASHES[code].digest_size)
+    info = bytes.fromhex(DIGEST_INFO[code]) + digest
+    without = bytes([info[0], info[1] - 2, info[2], info[3] - 2]) + info[4:info[3] + 2] + info[info[3] + 4:]
+    fill = size - 3 - len(info)
+    ask = lambda name, block, answer: q.ask("rsa pkcs1, " + name, RSA_PKCS1, [n, e, bytes([code]), digest, signed(int.from_bytes(block, "big"))], answer)
+    right = b"\0\1" + b"\xff" * fill + b"\0" + info
+    ask("built here", right, YES)
+    ask("of type 2", b"\0\2" + right[2:], NO)
+    ask("of type 0", b"\0\0" + right[2:], NO)
+    ask("a byte of the padding", right[:10] + b"\xfe" + right[11:], NO)
+    ask("no zero after the padding", right[:2 + fill] + b"\1" + info, NO)
+    ask("short padding and bytes at the end", b"\0\1" + b"\xff" * 8 + b"\0" + info + random.randbytes(fill - 8), NO)
+    ask("short padding and bytes before", b"\0\1" + b"\xff" * 8 + b"\0" + random.randbytes(fill - 8) + info, NO)
+    ask("without the NULL", b"\0\1" + b"\xff" * (fill + 2) + b"\0" + without, NO)
+    ask("another hash's name", right.replace(bytes.fromhex(DIGEST_INFO[code]), bytes.fromhex(DIGEST_INFO[code])[:-6] + b"\x7f" + bytes.fromhex(DIGEST_INFO[code])[-5:]), NO)
+    good = signed(int.from_bytes(right, "big"))
+    for name, bent in [("a zero before it", b"\0" + good), ("a zero after it", good + b"\0"), ("a byte short", good[1:]), ("nothing", b""), ("its last byte cut", good[:-1]), ("many zeroes before it", bytes(600) + good)]:
+        q.ask("rsa pkcs1, " + name, RSA_PKCS1, [n, e, bytes([code]), digest, bent], NO)
+    # (A signature that begins with a zero, without it.)
+    if bits == 1024:
+        while True:
+            other = random.randbytes(HASHES[code].digest_size)
+            short = signed(int.from_bytes(right[:-len(digest)] + other, "big"))
+            if short[0] == 0:
+                break
+        q.ask("rsa pkcs1, begins with a zero", RSA_PKCS1, [n, e, bytes([code]), other, short], YES)
+        q.ask("rsa pkcs1, that zero cut off", RSA_PKCS1, [n, e, bytes([code]), other, short[1:]], NO)
+    salt = random.randbytes(random.choice([0, 20, HASHES[code].digest_size]))
+    for name, wrong in [("built here", {}), ("a zero is none", {"zero": 1}), ("a zero is none", {"zero": 0x80}), ("no 1", {"one": 0}), ("a 2 for the 1", {"one": 2}), ("0xbd at the end", {"end": 0xbd}), ("0 at the end", {"end": 0}), ("a bit above", {"top": 1})]:
+        if "top" in wrong and bits % 8 == 1:
+            continue
+        for _ in range(20):
+            block = pss_block(bits, code, digest, salt, **wrong)
+            if block < modulus:
+                break
+            salt = random.randbytes(len(salt)) if salt else salt
+        else:
+            continue
+        # (Where the block is a byte shorter than the modulus what it is
+        # signed as is the same number.)
+        q.ask("rsa pss, " + name, RSA_PSS, [n, e, bytes([code]), digest, signed(block), bytes([len(salt)])], NO if wrong else YES)
+        if not wrong:
+            for other in {0, 20, 32, 48, len(salt) + 1} - {len(salt)}:
+                if size >= HASHES[code].digest_size + other + 2:
+                    q.ask("rsa pss, another length of salt", RSA_PSS, [n, e, bytes([code]), digest, signed(block), bytes([other])], NO)
 
 
 def rsa_signatures(q, cases):
@@ -287,6 +508,7 @@ def rsa_signatures(q, cases):
                 bad = bytearray(digest)
                 bad[random.randrange(len(bad))] ^= 1 << random.randrange(8)
                 q.ask("rsa pss of another digest", RSA_PSS, fields[:3] + [bytes(bad)] + fields[4:], NO)
+            rsa_forged(q, private, bits, n, e)
 
 
 def powers(q, cases):
@@ -310,7 +532,107 @@ def powers(q, cases):
         q.ask("a modulus that is none", POWER, [even, b"\1", b"\3"], NO)
 
 
+# Limbs on the edge of a carry: by chance alone some carries are wanted
+# once in 2^32 numbers and less, and a signature with one of them wrong is
+# not found by asking for signatures.
+EDGES = [0, 1, 2, 0xffffffff, 2**32, 2**64 - 2**32, 2**64 - 2**32 + 1, 0xfffffffeffffffff, 2**64 - 2, 2**64 - 1, 2**63, 2**63 - 1]
+
+
+def edged(modulus, limbs):
+    """A number below the modulus, most of its limbs on an edge."""
+    way = random.randrange(12)
+    if way == 0:
+        return random.choice([0, 1, 2, modulus - 1, modulus - 2, 2**(64 * limbs) % modulus, modulus // 2, modulus // 2 + 1])
+    if way == 1:
+        return random.randrange(modulus)
+    if way == 2:
+        return (modulus - 1 - random.getrandbits(random.randrange(1, 64 * limbs))) % modulus
+    return sum(random.choice(EDGES + [random.getrandbits(64)] * 3) << (64 * i) for i in range(limbs)) % modulus
+
+
+def arithmetic(q, cases):
+    for index in range(100 * cases):
+        which = index % 3
+        if which < 2:
+            modulus = CURVES[which].p
+        else:
+            limbs = random.choice([1, 2, 3, 4, 4, 4, 5, 6, 6, 8, 9, 16, 33, 64])
+            modulus = sum(random.choice(EDGES + [random.getrandbits(64)] * 3) << (64 * i) for i in range(limbs)) | 1 | 2**(64 * limbs - random.randrange(1, 64))
+        limbs = (modulus.bit_length() + 63) // 64
+        size, r = 8 * limbs, 2**(64 * limbs)
+        a, b = edged(modulus, limbs), edged(modulus, limbs)
+        if index % 8 == 0 and a:
+            # A product (of numbers as they are kept, times R) of a wanted value.
+            if which < 2:
+                b = edged(modulus, limbs) * r * pow(a, -1, modulus) % modulus
+        inverse = pow(r, -1, modulus)
+        results = [a * b * inverse % modulus, a * a * inverse % modulus, (a + b) % modulus, (a - b) % modulus]
+        q.ask("arithmetic, %d limbs" % limbs, ARITHMETIC, [bytes([which])] + [x.to_bytes(size, "big") for x in (modulus, a, b)],
+              YES + b"".join(x.to_bytes(size, "big") for x in results))
+
+
+def ghash_times(x, y):
+    """The product of two of GHASH's numbers, the first bit the highest."""
+    product = 0
+    for bit in range(127, -1, -1):
+        if x >> bit & 1:
+            product ^= y
+        y = y >> 1 ^ (0xe1 << 120 if y & 1 else 0)
+    return product
+
+
+def wrapping_nonce(key, left):
+    """A nonce of 16 bytes with which GCM's 32-bit counter comes to its
+    end `left` blocks after the first."""
+    zero = Cipher(algorithms.AES(key), modes.ECB()).encryptor().update(bytes(16))
+    h = int.from_bytes(zero, "big")
+    inverse, power = 1 << 127, h
+    for _ in range(127):
+        power = ghash_times(power, power)
+        inverse = ghash_times(inverse, power)
+    first = random.getrandbits(96) << 32 | 2**32 - left
+    return ghash_times(ghash_times(first, inverse) ^ 128, inverse).to_bytes(16, "big")
+
+
+POLY = 2**130 - 5
+
+
+def text_of_sum(key, nonce, wanted):
+    """A text of 48 bytes whose Poly1305 sum, before the key's second half
+    is added, is `wanted` modulo 2^130 - 5: the last reduction's cases."""
+    stream = Cipher(algorithms.ChaCha20(key, bytes(4) + nonce), None).encryptor().update(bytes(128))
+    r = int.from_bytes(stream[:16], "little") & 0x0ffffffc0ffffffc0ffffffc0fffffff
+    back = pow(r, -1, POLY)
+    while True:
+        start = random.randbytes(32)
+        total = 0
+        for at in (0, 16):
+            total = (total + int.from_bytes(start[at:at + 16], "little") + 2**128) * r % POLY
+        last = ((wanted * back - 2**128 - (48 << 64)) * back - total - 2**128) % POLY
+        if last < 2**128:
+            sealed = start + last.to_bytes(16, "little")
+            return bytes(a ^ b for a, b in zip(sealed, stream[64:112]))
+
+
+def symmetric_corners(q, cases):
+    for index in range(max(4, cases // 4)):
+        key = random.randbytes(random.choice([16, 24, 32]))
+        iv = wrapping_nonce(key, random.choice([1, 2, 3, 7, 8, 9, 10, 16, 17, 30]))
+        text = random.randbytes(random.choice([16, 160, 500, 1000]))
+        sealed = AESGCM(key).encrypt(iv, text, b"")
+        q.ask("aes-gcm seal over the counter's end", GCM_SEAL, [key, iv, b"", text], YES + sealed)
+        q.ask("aes-gcm open over the counter's end", GCM_OPEN, [key, iv, b"", sealed[:-16], sealed[-16:]], YES + text)
+    for wanted in list(range(6)) + [POLY - 1, POLY - 2, 2**128, 2**128 - 1, 2**64, 2**129]:
+        for _ in range(max(1, cases // 20)):
+            key, nonce = random.randbytes(32), random.randbytes(12)
+            text = text_of_sum(key, nonce, wanted)
+            sealed = ChaCha20Poly1305(key).encrypt(nonce, text, b"")
+            q.ask("chacha20-poly1305 seal, sum %d" % wanted, CHACHA_SEAL, [key, nonce, b"", text], sealed)
+            q.ask("chacha20-poly1305 open, sum %d" % wanted, CHACHA_OPEN, [key, nonce, b"", sealed[:-16], sealed[-16:]], YES + text)
+
+
 def symmetric(q, cases):
+    symmetric_corners(q, cases)
     lengths = [0, 1, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 111, 112, 113, 119, 127, 128, 129, 143, 191, 192, 193, 255, 256, 257, 383, 384, 385, 1000, 1024, 16384]
     for index in range(cases):
         length = lengths[index] if index < len(lengths) else random.randrange(random.choice([40, 300, 3000]))
@@ -502,6 +824,7 @@ def main():
     parts = [("P-256", lambda q: elliptic(q, CURVES[0], cases)), ("P-384", lambda q: elliptic(q, CURVES[1], cases)),
              ("P-521", lambda q: elliptic(q, CURVES[2], max(4, cases // 8))), ("curve25519", lambda q: edwards(q, cases)),
              ("rsa", lambda q: rsa_signatures(q, cases)), ("powers", lambda q: powers(q, cases)),
+             ("arithmetic", lambda q: arithmetic(q, cases)),
              ("symmetric", lambda q: symmetric(q, cases))]
     for name, part in parts:
         if options.only and name not in options.only.split(","):
