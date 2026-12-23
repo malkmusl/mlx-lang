@@ -66,7 +66,7 @@ make `lowerMatch`'s fall-through a trap instead of the load, so a
 value forged with `@enumFromInt` (UNS-1) traps instead of reading the
 unwritten slot.
 
-## OPS-2: checked `+ - *` and unary `-` of 64-bit integers never trap
+## OPS-6: on AArch64, checked `+ - *` and unary `-` of 64-bit integers do not trap
 
 Rule (operators.xml, Arithmetic): checked `+ - *` and unary `-` overflow
 "at every width" and "A runtime overflow traps in safe modes";
@@ -79,79 +79,28 @@ memory-model.xml Overflow `safe="trap"`.
         return 13
     }
 
-mlx4: exits 7 (wrapped, no trap), in a build where the same overflow
-of an i32 traps. Likewise i64 `max + 1`, u64 `2^32 * 2^32`, u64 `1 - 2`
-and `-(i64 min)`; u128 `0 - 1` does not trap either. This was left on
-purpose (commit 380864f5a: "64-bit arithmetic is unchanged: it is not
-checked at all and wraps"; docs/reference/memory-and-concurrency.md).
+mlx4 for x86_64 (Linux, brixOS, the kernel): the trap ends it, as the
+rule asks (tests/684_wide_checked_traps_runtime.mlx,
+tests/791_wide_overflow_runtime.mlx, tests/793_wider_overflow_runtime.mlx,
+tests/run_wide_overflow.sh). mlx4 --target=aarch64-linux and
+aarch64-android: exits 7 (wrapped, no trap), in a build where the same
+overflow of an i32 traps; integers of 65 to 128 bits likewise.
 
-Spec: the spec now says so, as an exception to be removed
-(operators.xml Arithmetic, rule `WideRuntimeUnchecked`, and
-memory-model.xml Overflow `wideRuntime`). tests/684_wide_checked_wraps_runtime.mlx
-holds the wrapping until then.
+Where: the checks are marked in compiler/selfhost/ir/lower.mlx
+(`emitArithmeticPolicy`, `checkNegation`, `emitWideOverflow`) and made
+by the x86_64 backend alone (backend/x86_64/codegen: arithmetic.mlx,
+state.mlx `flushTrapSites`: the operation, then `jo` or `jc` to a block
+at the function's end). compiler/selfhost/driver/options.mlx
+`checksWideOverflow` says which targets have them; for the others the
+default of `--wide-overflow` is `wrap` and `trap` and `report` are
+refused.
 
-Status: the check exists behind an option, and the default is unchanged
-until its cost is accepted.
-
-    mlx4 --wide-overflow=wrap     (the default: as above)
-    mlx4 --wide-overflow=trap     64-bit + - *, their assignment forms and
-                                  unary - trap as the narrower ones do,
-                                  under the same safety rules; signed / of
-                                  the smallest value by -1 traps too
-                                  instead of the processor's divide fault
-                                  (its % still faults: OPS-4)
-    mlx4 --wide-overflow=report   an overflow calls the program's
-                                  mlxOverflowReport with its place and the
-                                  arithmetic goes on wrapped
-
-x86_64 only (the option is refused for other targets). Integers of 65 to
-128 bits are checked in the same two modes: the lowering works the
-overflow out of the operands and the result as a word of 1 or 0
-(compiler/selfhost/ir/lowering/wide.mlx `overflow`) and subtracts it from
-0 as a checked 64-bit subtraction, so the trap, the report and the place
-are the 64-bit ones' (lower.mlx `emitWideOverflow`). A u128's sum and
-difference are checked by the carry out of their top word instead: the
-two operations on the top word are the checked 64-bit ones (`carried`).
-The product of two words widened without a sign into 128 bits is not
-checked, it always fits; a `const` bound to such a word reads as one.
-Their signed / of the smallest value by -1 is checked in report mode too
-(their division is the compiler's own loop and does not fault).
-`+% -% *%` never check. Indexing a many-pointer
-(`p[i]`, `p + i`) is address arithmetic and is not checked in any mode.
-
-The code: the operation itself, then `jo` (signed) or `jc` (unsigned) to
-a block at the function's end (compiler/selfhost/backend/x86_64/codegen:
-arithmetic.mlx, state.mlx `flushTrapSites`); the block is `ud1` with the
-reason (encoder.mlx `emitTrapReason`), and its line is the operation's,
-so std.crash's report and the kernel's say "integer overflow" with the
-function, file and line (the narrower integers' traps carry the reason
-too). (An unsigned product with a constant written as a comparison of
-the other factor with the largest that fits, before a shift or lea, was
-tried and cost twice the instructions of the flags' way in the compiler
-compiling itself: the branch in the middle of the block costs more than
-the one-operand mul.) In report mode
-the block calls a thunk that keeps the flags, every register and the
-floating-point state (state.mlx `emitOverflowThunk`); std.crash has the
-programs' mlxOverflowReport, projects/brix/kernel/overflow.mlx the
-kernel's: each place once, no lock, no memory, one report at a time.
-
-Checks that cannot fire are taken out (compiler/selfhost/ir/
-proven_checks.mlx: known bits of the operands, a value under its own
-test, a counter in memory stepped under its test); without --quiet the
-compiler says how many it made and how many it proved.
-
-Tests: tests/791_wide_overflow_runtime.mlx,
-tests/793_wider_overflow_runtime.mlx (u128, i128, u100, i72) and
-tests/792_wide_overflow_proven_runtime.mlx with tests/run_wide_overflow.sh
-(every case traps in trap mode at -O0 to -O3 and goes on in the default;
-each proof next to a neighbour that still traps), tools/check_overflow_report.sh
-(the report's text; report mode says each place once and goes on).
-tests/684_wide_checked_wraps_runtime.mlx holds the default.
-
-To make trap the default: write `+%` and `*%` where code relies on
-wrapping (the tree's own tests name the places when built with
---wide-overflow=report), then remove the spec's exception and turn
-tests/684 into a test of the traps.
+Change: in the AArch64 backend, `adds`/`subs` and a branch on V
+(signed) or C (unsigned: carry clear after `subs` is a borrow), and for
+a product `smulh`/`umulh` compared with the sign of the low word or
+with 0, to a trap block with the reason as on x86_64; then
+`checksWideOverflow` is true for every target and the option's default
+is one.
 
 ## OPS-3: a run-time left shift that loses bits is not checked
 
@@ -355,8 +304,9 @@ SDIV/MSUB gives 0 and needs nothing.
 Change: for a signed 64-bit remainder (`%` and `%=`) whose divisor is
 not a constant other than -1, compare the divisor with -1 and use 1 in
 its place (x % 1 == 0 == x % -1), or give 0 without the `idiv`. Signed
-`/` of MIN by -1 at 64 bits faults the same way: a trap, but not the
-uniform one; it belongs with OPS-2's check.
+`/` of MIN by -1 at 64 bits is the uniform trap since the compiler
+checks 64-bit overflow (tests/791_wide_overflow_runtime.mlx, case 24);
+built with `--wide-overflow=wrap` it faults as the remainder does.
 
 ## ERR-1: an unhandled error union is MLX-E4001, not MLX-E4008 or MLX-E4009
 
@@ -500,29 +450,3 @@ on its own and never against the arms before it. mlx0 refuses a second
 Change: in the same sema pass as the CF-1 exhaustiveness check, refuse
 an arm after `else`, a second `else`, and an arm whose value, member or
 range the earlier arms already cover, with MLX-E4005.
-
-## OPS-5: the 64-bit signed multiply check must not divide MIN by -1
-
-Not a mismatch today, a trap for the OPS-1 and OPS-2 changes:
-compiler/selfhost/ir/lower.mlx `wrappedProduct` finds a lost product by
-dividing it by `lhs` (`const quotient = lir.addInst(builder.*.lir,
-lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, ...))`,
-with 1 in place of a zero `lhs`). It runs only for widths 33 to 63 now,
-where `-1 * min` fits the register. Extended to 64 bits as OPS-1 and
-OPS-2 propose, `lhs = -1` and `rhs = i64 min` give `raw = MIN`, and
-`MIN / -1` faults on x86_64 (OPS-4's `idiv`).
-
-    fn id(x: i64) -> i64 { return x }
-    fn main() -> u8 {
-        const r = id(-1) * id(-9223372036854775807 - 1)
-        if r < 0 { return 7 }
-        return 13
-    }
-
-mlx4 today: exits 7 (the product wraps to MIN; tests/684 holds the
-wrapping of checked 64-bit `*`, OPS-2). With the 64-bit check it must
-overflow (trap for `*`, saturate to the maximum for `*|`), not fault.
-
-Change, when extending to 64 bits: for signed, divide by 1 where `lhs`
-is -1 as well as where it is 0, and OR `(lhs == -1 && rhs == MIN)` into
-the overflow flag.
