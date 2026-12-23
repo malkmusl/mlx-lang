@@ -2568,7 +2568,7 @@ full handshake. `x509.forgetVerified()` forgets all of it, the issuers
 fetched too; `x509.signaturesChecked()` counts the signatures the process
 has checked. `verifyPath`, `verifyChain` and `verifyFetching` ask no
 chain from memory (a CA's signature they do). Test
-`820_x509_remembered_runtime.mlx`.
+`830_x509_remembered_runtime.mlx`.
 
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
