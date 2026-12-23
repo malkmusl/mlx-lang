@@ -50,7 +50,7 @@ cleanup() {
     rm -rf -- "$work"
 }
 trap cleanup EXIT
-fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && { grep -a "^voyager: title" "$2" | tail -2; grep -a -A 60 "crashed:" "$2" | cut -c1-240 | head -70; tail -n 3 "$2"; } >&2; exit 1; }
+fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && { grep -a "^voyager: title" "$2" | tail -2; grep -a -A 60 "crashed:" "$2" | cut -c1-240 | sed -n "1,70p"; tail -n 3 "$2"; } >&2; exit 1; }
 
 if [[ $build -eq 1 ]]; then
     ./mlx build libc webkit-mlx-voyager > /dev/null 2>&1 || fail "./mlx build webkit-mlx-voyager"
