@@ -1,0 +1,468 @@
+// Voyager's card canvas from end to end on this machine: its painter
+// (projects/webkit/port/mlx/card/painter.mlx) through std.gpu over our
+// Vulkan driver (projects/brix/vulkan) over the kernel's own code for the
+// card's calls (tests/support/calls_card.mlx) over the model of the card
+// that runs the shader's machine code (tests/support/engine_card.mlx), the
+// path of tests/540 for a page's frame instead of a program's window.
+//
+// - The painter opens on the driver offered, paints its test picture, holds
+//   it against the processor's and says which device it is.
+// - A page of tiles scrolled frame by frame, a sprite faded over it and one
+//   colour: each frame copied out, and painted by the card itself into the
+//   window's own pages, is the processor's word for word; the tiles are
+//   uploaded once (the bytes are counted), a tile of which some rows
+//   changed uploads those.
+// - A quad with a mask, a blur through two surfaces of the card's.
+// - More than one upload buffer holds, in one frame: more submits, the
+//   same pictures. More pictures than the card has memory for: the oldest
+//   go, the frames stay right.
+// - What reaches past a surface or a picture is refused, not painted.
+// - The window's pages given back, the painter closed: the kernel's counts
+//   are as before it opened.
+// - A card that is late: the frame answers false after the wait's five
+//   seconds and the painter says why; closed, nothing is left.
+//
+// With an argument the test shows the counts.
+const std = @import("std")
+const driver = @import("../projects/brix/vulkan/driver.mlx")
+const work = @import("../projects/brix/kernel/gpu_work.mlx")
+const painter_module = @import("../projects/webkit/port/mlx/card/painter.mlx")
+const reference = @import("../projects/webkit/port/mlx/card/reference.mlx")
+const layout = @import("../projects/webkit/port/mlx/card/layout.mlx")
+const calls = @import("./support/calls_card.mlx")
+const engine = @import("./support/engine_card.mlx")
+const crash = @import("std.crash")
+
+const Painter = painter_module.Painter
+const Box = painter_module.Box
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var text: [24]u8 = undefined
+    const bytes: [*]u8 = &text
+    say(bytes[0..std.text.appendUnsigned(bytes, 0, 24, value)])
+}
+
+var show = false // (per run)
+var failed: u8 = 0 // (per run)
+
+fn expect(holds: bool, what: []const u8) -> void {
+    if holds { return }
+    say("not as expected: ")
+    say(what)
+    say("\n")
+    if failed == 0 { failed = 1 }
+}
+
+// (An environment that names no manifest: the driver offered, nothing of
+// the host's.)
+var block: [3][*]const u8 = undefined // (per run)
+
+fn noManifests() -> [][*]const u8 {
+    block[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+    block[1] = "VK_DRIVER_FILES=/nonexistent/none.json".pointer
+    block[2] = unsafe { @ptrFromInt([*]const u8, 0) }
+    return block[0..0]
+}
+
+const Counts = struct {
+    handles: usize
+    living: usize
+    objects: usize
+    mapped: usize
+    fences: usize
+    frames: usize
+    cardFree: usize
+    system: usize
+}
+
+fn counts() -> Counts {
+    return Counts.{ .handles = calls.handles(), .living = work.living(&calls.w), .objects = work.objects(&calls.w), .mapped = work.mapped(&calls.w), .fences = work.fenceCount(&calls.w), .frames = calls.framesHeld(), .cardFree = work.cardFree(&calls.w), .system = work.holding(&calls.w, calls.PROCESS).system }
+}
+
+fn same(a: Counts, b: Counts) -> bool {
+    return a.handles == b.handles && a.living == b.living && a.objects == b.objects && a.mapped == b.mapped && a.fences == b.fences && a.frames == b.frames && a.cardFree == b.cardFree && a.system == b.system
+}
+
+var seed: u64 = 0x9E3779B97F4A7C15 // (per run)
+
+fn random() -> u32 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    return @intCast(u32, seed >> 32)
+}
+
+fn premultiplied() -> u32 {
+    const kind = random() & 3
+    const alpha = if kind == 0 { random() & 255 } else { @intCast(u32, 255) }
+    var word = alpha << 24
+    var shift: u32 = 0
+    while shift < 24 {
+        word |= (random() % (alpha + 1)) << shift
+        shift += 8
+    }
+    return word
+}
+
+const WIDTH = 96
+const HEIGHT = 72
+const TILE = 40
+const TILES = 9
+const FRAME: u64 = 0x7000000000000001
+
+var tiles: [TILES][TILE * TILE]u32 = undefined
+var mine: [WIDTH * HEIGHT]u32 = undefined
+var got: [WIDTH * HEIGHT]u32 = undefined
+
+fn openPainter() -> ?*Painter {
+    var reason: [painter_module.REASON_ROOM]u8 = undefined
+    var length: usize = 0
+    const opened = painter_module.open(noManifests(), std.heap.allocator(), false, &reason, &length)
+    if opened == null {
+        say("the painter: ")
+        say(reason[0..length])
+        say("\n")
+    }
+    return opened
+}
+
+fn address(pixels: [*]const u32) -> usize { return @intFromPtr(pixels) }
+
+fn differing(pixels: [*]const u32, stride: usize) -> usize {
+    var wrong: usize = 0
+    var y: usize = 0
+    while y < HEIGHT {
+        var x: usize = 0
+        while x < WIDTH {
+            if pixels[y * stride + x] != mine[y * WIDTH + x] {
+                if wrong == 0 && show {
+                    say("  first at ")
+                    sayNumber(x)
+                    say(", ")
+                    sayNumber(y)
+                    say("\n")
+                }
+                wrong += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return wrong
+}
+
+fn solid(painter: *Painter, box: Box, color: u32, flags: u32) -> bool {
+    var push: [16]u32 = [16]u32{ @intCast(u32, box.width), @intCast(u32, box.height), @intCast(u32, box.y) * WIDTH + @intCast(u32, box.x), WIDTH, layout.SPRITE_SOLID | flags, 0, 0, color, 256, 0, 0, 0, 0, 0, 0, 0 }
+    reference.sprite(&push, &mine, &mine)
+    return painter_module.sprite(painter, FRAME, box, 0, 0, 0, layout.SPRITE_SOLID | flags, color, 256)
+}
+
+fn whole() -> Box { return Box.{ .x = 0, .y = 0, .width = @intCast(i32, WIDTH), .height = @intCast(i32, HEIGHT) } }
+
+// (Tile K as the painter knows it: another key when its rows changed.)
+var keys: [TILES]u64 = undefined
+
+fn tile(painter: *Painter, k: usize, x: i32, y: i32, flags: u32, scale: u32) -> bool {
+    var box = Box.{ .x = x, .y = y, .width = TILE, .height = TILE }
+    var fromX: i32 = 0
+    var fromY: i32 = 0
+    if box.x < 0 {
+        fromX = 0 - box.x
+        box.width -= fromX
+        box.x = 0
+    }
+    if box.y < 0 {
+        fromY = 0 - box.y
+        box.height -= fromY
+        box.y = 0
+    }
+    if box.x + box.width > @intCast(i32, WIDTH) { box.width = @intCast(i32, WIDTH) - box.x }
+    if box.y + box.height > @intCast(i32, HEIGHT) { box.height = @intCast(i32, HEIGHT) - box.y }
+    if box.width <= 0 || box.height <= 0 { return true }
+    var push: [16]u32 = [16]u32{ @intCast(u32, box.width), @intCast(u32, box.height), @intCast(u32, box.y) * WIDTH + @intCast(u32, box.x), WIDTH, flags, @intCast(u32, fromY) * TILE + @intCast(u32, fromX), TILE, 0, scale, 0, 0, 0, 0, 0, 0, 0 }
+    reference.sprite(&push, &tiles[k], &mine)
+    return painter_module.image(painter, keys[k], TILE, TILE, address(&tiles[k]), TILE * 4) && painter_module.sprite(painter, FRAME, box, keys[k], fromX, fromY, flags, 0, scale)
+}
+
+fn page(painter: *Painter, scroll: i32) -> bool {
+    if painter_module.surface(painter, FRAME, WIDTH, HEIGHT) == 0 { return false }
+    if !solid(painter, whole(), 0xFFFFFFFF, layout.SPRITE_COPIES) { return false }
+    var k: usize = 0
+    while k < TILES {
+        if !tile(painter, k, @intCast(i32, (k % 3) * TILE), @intCast(i32, (k / 3) * TILE) - scroll, 0, 256) { return false }
+        k += 1
+    }
+    return tile(painter, 4, 30, 20, 0, 129) && solid(painter, Box.{ .x = 5, .y = 60, .width = 70, .height = 9 }, 0x80402010, 0)
+}
+
+fn frames(painter: *Painter) -> void {
+    var k: usize = 0
+    while k < TILES {
+        var p: usize = 0
+        while p < TILE * TILE {
+            tiles[k][p] = premultiplied()
+            p += 1
+        }
+        keys[k] = @intCast(u64, k + 1)
+        k += 1
+    }
+    var scroll: i32 = 0
+    while scroll < 40 {
+        expect(page(painter, scroll) && painter_module.read(painter, FRAME, whole(), address(&got), WIDTH), "a page's frame painted and copied out")
+        expect(differing(&got, WIDTH) == 0, "a page's frame is the processor's, word for word")
+        if failed != 0 { return }
+        scroll += 13
+    }
+    expect(painter.*.counts.uploaded == TILES * TILE * TILE * 4, "every tile was uploaded once")
+    expect(painter.*.counts.submits == 4, "a submit a frame")
+    // Rows 7 to 11 of the middle tile painted again: another picture of
+    // which the card has all but those.
+    var p: usize = 7 * TILE
+    while p < 12 * TILE {
+        tiles[4][p] = premultiplied()
+        p += 1
+    }
+    const uploaded = painter.*.counts.uploaded
+    expect(painter_module.follow(painter, keys[4], 0x100, TILE, TILE, 7, 12, address(&tiles[4]) + 7 * TILE * 4, TILE * 4), "a tile that follows the one before")
+    keys[4] = 0x100
+    expect(page(painter, 5) && painter_module.read(painter, FRAME, whole(), address(&got), WIDTH) && differing(&got, WIDTH) == 0, "a tile with other rows")
+    expect(painter.*.counts.uploaded - uploaded == 5 * TILE * 4, "only the rows that changed were uploaded")
+    expect(!painter_module.follow(painter, 0x9999, 0x101, TILE, TILE, 0, 4, address(&tiles[4]), TILE * 4) && !painter.*.failed, "a tile the card never had is not followed")
+}
+
+fn window(painter: *Painter) -> void {
+    // The window's own pages: rows further apart than the frame's, the
+    // frame's first pixel within a page.
+    const stride: usize = WIDTH + 8
+    const pages = ((HEIGHT * stride + 100) * 4 + 4095) / 4096
+    const own = calls.ownPages(pages)
+    expect(own != 0, "the window's own pages")
+    if failed != 0 { return }
+    const at = own + 100 * 4
+    const seen: [*]u32 = unsafe { @ptrFromInt([*]u32, own) }
+    var k: usize = 0
+    while k < pages * 1024 {
+        seen[k] = 0x5A5A5A5A
+        k += 1
+    }
+    expect(page(painter, 9) && painter_module.present(painter, FRAME, whole(), at, stride, WIDTH, HEIGHT) && painter_module.finish(painter), "a frame painted into the window's own pages")
+    expect(differing(unsafe { @ptrFromInt([*]const u32, at) }, stride) == 0, "the window's own pages hold the processor's frame")
+    // One box of the next.
+    const kept = seen[100 + 3 * stride + 2]
+    expect(page(painter, 10) && painter_module.present(painter, FRAME, Box.{ .x = 10, .y = 20, .width = 30, .height = 17 }, at, stride, WIDTH, HEIGHT) && painter_module.finish(painter), "a box of the next frame")
+    expect(seen[100 + 3 * stride + 2] == kept && seen[100 + 25 * stride + 12] == mine[25 * WIDTH + 12], "the box is the next frame's, the rest as it was")
+    var around: usize = 0
+    k = 0
+    while k < pages * 1024 {
+        const inside = k >= 100 && (k - 100) / stride < HEIGHT && (k - 100) % stride < WIDTH
+        if !inside && seen[k] != 0x5A5A5A5A { around += 1 }
+        k += 1
+    }
+    expect(around == 0, "nothing beside the frame is written")
+    // Memory that is no window's: refused, the painter goes on.
+    const none = std.heap.allocator().alloc(8 * 4096, 4096)
+    expect(page(painter, 9) && !painter_module.present(painter, FRAME, whole(), @intFromPtr(none.?), WIDTH, WIDTH, HEIGHT) && !painter.*.failed, "memory the system does not give the card is refused")
+    expect(painter_module.read(painter, FRAME, whole(), address(&got), WIDTH) && differing(&got, WIDTH) == 0, "and the frame is copied out instead")
+    std.heap.allocator().free(none.?, 8 * 4096, 4096)
+    painter_module.dropWindows(painter)
+    calls.ownPagesBack(own, pages)
+}
+
+fn quads(painter: *Painter) -> void {
+    expect(page(painter, 0), "a page to draw on")
+    var coverage: [31 * 20]u8 = undefined
+    var k: usize = 0
+    while k < 31 * 20 {
+        coverage[k] = @intCast(u8, random() & 255)
+        k += 1
+    }
+    var record: [64]u32 = undefined
+    k = 0
+    while k < 64 {
+        record[k] = 0
+        k += 1
+    }
+    record[layout.Q_FLAGS] = layout.QUAD_MASKED | layout.QUAD_BILINEAR
+    record[layout.Q_ALPHA] = 30000
+    record[layout.Q_U] = 90000
+    record[layout.Q_U_ACROSS] = 70000
+    record[layout.Q_V] = 50000
+    record[layout.Q_V_DOWN] = 60000
+    record[layout.Q_MOST_X] = TILE - 1
+    record[layout.Q_MOST_Y] = TILE - 1
+    record[layout.Q_MASK] = painter_module.mask(painter, @intFromPtr(&coverage), 31, 31, 20)
+    record[layout.Q_MASK_STRIDE] = @intCast(u32, painter_module.maskStride(31))
+    const at = painter_module.words(painter, &record, layout.QUAD_ROOM)
+    expect(painter_module.quad(painter, FRAME, Box.{ .x = 22, .y = 14, .width = 29, .height = 16 }, keys[2], at, 20, 11), "a quad with a mask")
+    var data: [512]u32 = undefined
+    const bytes: [*]u8 = unsafe { @ptrFromInt([*]u8, @intFromPtr(&data)) }
+    k = 0
+    while k < 31 * 20 {
+        bytes[256 + k / 31 * 32 + k % 31] = coverage[k]
+        k += 1
+    }
+    record[layout.Q_MASK] = 256
+    record[layout.Q_SOURCE_STRIDE] = TILE
+    k = 0
+    while k < 64 {
+        data[k] = record[k]
+        k += 1
+    }
+    var push: [16]u32 = [16]u32{ 29, 16, 14 * WIDTH + 22, WIDTH, 0, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    reference.quad(&push, &tiles[2], &mine, &data)
+    // The frame blurred across into one surface, that down into another.
+    var weights: [5]u32 = [5]u32{ 1, 4, 6, 4, 1 }
+    const held = painter_module.words(painter, &weights, 5)
+    expect(painter_module.surface(painter, 0x501, WIDTH, HEIGHT) == 2 && painter_module.surface(painter, 0x502, WIDTH, HEIGHT) == 2, "two surfaces for a blur")
+    expect(painter_module.blurred(painter, 0x501, FRAME, 0, 0, 0, held, 2) && painter_module.blurred(painter, 0x502, 0x501, 0, 0, layout.BLUR_DOWN | layout.BLUR_CLAMPS, held, 2), "a blur, across and down")
+    expect(painter_module.read(painter, FRAME, whole(), address(&got), WIDTH) && differing(&got, WIDTH) == 0, "the quad is the processor's")
+    var across: [WIDTH * HEIGHT]u32 = undefined
+    var down: [WIDTH * HEIGHT]u32 = undefined
+    push = [16]u32{ WIDTH, HEIGHT, 0, WIDTH, 0, WIDTH, WIDTH, HEIGHT, 0, 0, 0, 0, 2, 0, 0, 0 }
+    reference.blur(&push, &mine, &across, &weights)
+    push[layout.BLUR_FLAGS] = layout.BLUR_DOWN | layout.BLUR_CLAMPS
+    reference.blur(&push, &across, &down, &weights)
+    mine = down
+    expect(painter_module.read(painter, 0x502, whole(), address(&got), WIDTH) && differing(&got, WIDTH) == 0, "the blur is the processor's")
+}
+
+fn many(painter: *Painter) -> void {
+    // Pictures of 1024 x 1024 (4 MiB): three in one frame are more than
+    // one upload buffer; thirty are more than a block of the card's
+    // memory holds (the model has 256 MiB behind its card's 8 GiB).
+    painter.*.blockMost = 1
+    const side = 1024
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(side * side * 4, 4096).?
+    const big = unsafe { @ptrCast([*]u32, memory) }
+    var k: usize = 0
+    while k < side * side {
+        big[k] = 0xFF000000 | @intCast(u32, k & 0xFFFFFF)
+        k += 1
+    }
+    const submits = painter.*.counts.submits
+    var number: usize = 0
+    var right = true
+    while number < 30 && right {
+        big[0] = 0xFF000000 | @intCast(u32, number)
+        const key = 0x10000 + @intCast(u64, number)
+        right = painter_module.image(painter, key, side, side, address(big), side * 4)
+        if number % 3 == 2 {
+            // (The three of this frame, a corner of each.)
+            right = right && painter_module.surface(painter, FRAME, WIDTH, HEIGHT) != 0
+            var each: usize = 0
+            while each < 3 && right {
+                right = painter_module.sprite(painter, FRAME, Box.{ .x = @intCast(i32, each * 8), .y = 0, .width = 8, .height = 8 }, key - 2 + @intCast(u64, each), 0, 0, layout.SPRITE_COPIES, 0, 256)
+                each += 1
+            }
+            right = right && painter_module.read(painter, FRAME, Box.{ .x = 0, .y = 0, .width = 24, .height = 8 }, address(&got), 24)
+            each = 0
+            while each < 3 && right {
+                right = got[each * 8] == 0xFF000000 | @intCast(u32, number - 2 + each) && got[each * 8 + 25] == 0xFF000000 | @intCast(u32, side + 1)
+                each += 1
+            }
+        }
+        number += 1
+    }
+    expect(right, "thirty large pictures, three a frame")
+    expect(painter_module.finish(painter), "the last frame")
+    expect(painter.*.counts.submits - submits >= 10 * 2, "a frame larger than the upload buffer takes more submits")
+    expect(painter.*.counts.evicted > 0, "the oldest pictures went")
+    if show {
+        if painter.*.failed {
+            say(painter_module.reasonOf(painter))
+            say(" at picture ")
+            sayNumber(number)
+            say("\n")
+        }
+        say("pictures let go: ")
+        sayNumber(@intCast(usize, painter.*.counts.evicted))
+        say(", blocks of the card's memory: ")
+        sayNumber(painter.*.blockCount)
+        say("\n")
+    }
+    allocator.free(memory, side * side * 4, 4096)
+}
+
+fn refusals(before: Counts) -> void {
+    // Each of these is a mistake of the caller's: nothing is painted, the
+    // painter has failed and says it.
+    var which: usize = 0
+    while which < 4 && failed == 0 {
+        const opened = openPainter()
+        expect(opened != null, "a painter to be refused by")
+        if failed != 0 { return }
+        const painter = opened.?
+        _ = painter_module.surface(painter, FRAME, WIDTH, HEIGHT)
+        _ = painter_module.image(painter, 1, TILE, TILE, address(&tiles[0]), TILE * 4)
+        var done = true
+        if which == 0 { done = painter_module.sprite(painter, FRAME, Box.{ .x = 80, .y = 0, .width = 17, .height = 4 }, 1, 0, 0, 0, 0, 256) }
+        if which == 1 { done = painter_module.sprite(painter, FRAME, Box.{ .x = 0, .y = 0, .width = 17, .height = 4 }, 1, 24, 0, 0, 0, 256) }
+        if which == 2 { done = painter_module.sprite(painter, FRAME, Box.{ .x = -1, .y = 0, .width = 17, .height = 4 }, 1, 0, 0, 0, 0, 256) }
+        if which == 3 {
+            var record: [64]u32 = undefined
+            var k: usize = 0
+            while k < 64 {
+                record[k] = 0
+                k += 1
+            }
+            record[layout.Q_MOST_X] = TILE
+            const at = painter_module.words(painter, &record, 64)
+            done = painter_module.quad(painter, FRAME, Box.{ .x = 0, .y = 0, .width = 8, .height = 8 }, 1, at, 0, 0)
+        }
+        expect(!done && painter.*.failed && painter_module.reasonOf(painter).length > 0 && !painter_module.finish(painter), "what reaches past a surface or a picture is refused")
+        painter_module.close(painter)
+        which += 1
+    }
+    expect(same(counts(), before), "a refused painter closed leaves nothing")
+}
+
+fn late(before: Counts) -> void {
+    const opened = openPainter()
+    expect(opened != null, "a painter on a card that will be late")
+    if failed != 0 { return }
+    expect(page(opened.?, 0), "a frame recorded")
+    calls.late(7000000000)
+    const clock = engine.clock
+    expect(!painter_module.finish(opened.?) && engine.clock - clock >= 5000000000, "a late card's frame answers false after five seconds")
+    expect(std.text.same(painter_module.reasonOf(opened.?), "the card did not finish a frame"), "and the painter says why")
+    painter_module.close(opened.?)
+    expect(same(counts(), before), "closed, nothing is left")
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = std.process.count(arguments) == 2
+    _ = crash.install()
+    if !engine.makeRom(true) { return 5 }
+    const names = [_][]const u8{ "polaris10_pfp_2.bin", "polaris10_me_2.bin", "polaris10_ce_2.bin", "polaris10_mec_2.bin", "polaris10_rlc.bin", "polaris10_sdma.bin", "polaris10_sdma1.bin", "polaris10_k_smc.bin", "polaris10_smc_sk.bin" }
+    for name_of in names {
+        if !engine.load(name_of) {
+            say("the firmware files could not be read (run from the repository's top)\n")
+            return 6
+        }
+    }
+    expect(calls.boot(7, calls.FRAMES * 4096), "a boot of stage 7: the calls served")
+    const before = counts()
+    _ = driver.offer(calls.interface())
+    const opened = openPainter()
+    expect(opened != null, "the painter opens on the driver offered")
+    if failed != 0 { return failed }
+    const painter = opened.?
+    if show {
+        say(unsafe { std.text.cString(painter_module.name(painter)) })
+        say("\n")
+    }
+    expect(painter.*.own, "it is the driver the program brought itself")
+    frames(painter)
+    if failed == 0 { window(painter) }
+    if failed == 0 { quads(painter) }
+    if failed == 0 { many(painter) }
+    painter_module.close(painter)
+    expect(same(counts(), before), "closed: the kernel's counts are as before")
+    if failed == 0 { refusals(before) }
+    if failed == 0 { late(before) }
+    if failed != 0 { return failed }
+    return 13
+}
