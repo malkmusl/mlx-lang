@@ -1,0 +1,153 @@
+// std.http.engine's connections take up TLS sessions (secure.Visit): a
+// server that gives tickets and closes every connection after its answer,
+// asked again and again, each time on a new connection: resumed for the
+// same partition, not for another one, not after tls.forgetEverything.
+// Exits 13 when every check holds, else the number of the first that
+// failed.
+const std = @import("std")
+const tls = @import("std.tls")
+const tls_server = @import("std.tls.server")
+const x509 = @import("std.x509")
+const net = @import("std.net")
+const thread = @import("std.thread")
+const engine = @import("std.http.engine")
+const certs = @import("../tools/http-test-server/certs.mlx")
+
+var threads: [80]thread.RawThread = undefined
+var threadCount: u32 = 0
+
+fn loopThread(argument: usize) -> void { engine.run(unsafe { @ptrFromInt(*engine.Engine, argument) }) }
+fn workerThread(argument: usize) -> void { engine.serve(unsafe { @ptrFromInt(*engine.Engine, argument) }) }
+
+fn spawn(context: usize, kind: engine.Kind) -> bool {
+    const at = @intCast(usize, @atomicRmw(u32, &threadCount, add, 1, seq_cst))
+    if at >= 80 { return false }
+    return unsafe { thread.spawnRawInto(thread.Start.default(if kind == engine.Kind.loop { loopThread } else { workerThread }, context), &threads[at]) } == thread.Spawned.started
+}
+
+// The server: one connection after another, whole or resumed.
+const REQUESTS: usize = 6
+var listener: isize = -1
+var leafSeed: [32]u8 = undefined
+var leafDer: [certs.ROOM]u8 = undefined
+var leafLength: usize = 0
+var ticketKey: [32]u8 = undefined
+var seen: [REQUESTS]u32 = undefined
+var server: tls_server.Server = undefined
+
+fn serve(argument: usize) -> void {
+    var options = tls_server.Options.default()
+    options.alpn = "\x08http/1.1"
+    options.ticketKey = &ticketKey
+    var chain: [1]tls_server.Certificate = undefined
+    chain[0].der = &leafDer
+    chain[0].length = leafLength
+    const presented: [*]const tls_server.Certificate = &chain
+    var served: usize = 0
+    while served < REQUESTS {
+        var address = net.ipv4(127, 0, 0, 1, 0)
+        const fd = net.accept(listener, &address)
+        if fd < 0 { return }
+        var room: [2048]u8 = undefined
+        const into: [*]u8 = &room
+        if tls_server.acceptWith(&server, fd, presented, 1, &leafSeed, &options) {
+            @atomicStore(u32, &seen[served], if server.resumed { 2 } else { 1 }, seq_cst)
+            if tls_server.receive(&server, into, 2048) > 0 {
+                _ = tls_server.send(&server, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            }
+            tls_server.close(&server)
+        }
+        net.shutdownWrite(fd)
+        while net.receive(fd, into, 2048) > 0 { }
+        net.close(fd)
+        served += 1
+    }
+}
+
+var ended: u32 = 0
+var bytesSeen: u32 = 0
+var exchange: ?*engine.Exchange = null
+
+fn onHead(context: usize, status: u32, phrase: []const u8, lines: []const u8) -> bool { return status == 200 }
+fn onData(context: usize, bytes: []const u8) -> void { _ = @atomicRmw(u32, &bytesSeen, add, @intCast(u32, bytes.length), seq_cst) }
+fn onDone(context: usize, result: *const engine.Result) -> void { @atomicStore(u32, &ended, if result.*.why == engine.Error.none { 1 } else { 2 }, release) }
+
+fn get(e: *engine.Engine, url: []const u8, partition: []const u8) -> bool {
+    @atomicStore(u32, &ended, 0, seq_cst)
+    @atomicStore(u32, &bytesSeen, 0, seq_cst)
+    var r = engine.Request.get(url, engine.Handler.{ .context = 0, .head = onHead, .data = onData, .done = onDone })
+    r.partition = partition
+    if engine.start(e, &r, &exchange) != engine.Error.none { return false }
+    var left: usize = 20000
+    while @atomicLoad(u32, &ended, acquire) == 0 && left > 0 {
+        _ = std.time.sleepNanoseconds(1000000)
+        left -= 1
+    }
+    const ok = @atomicLoad(u32, &ended, acquire) == 1 && @atomicLoad(u32, &bytesSeen, acquire) == 2
+    engine.release(exchange.?)
+    return ok
+}
+
+pub fn main() -> u8 {
+    var rootSeed: [32]u8 = undefined
+    var index: usize = 0
+    while index < 32 {
+        rootSeed[index] = @intCast(u8, index * 3 + 1)
+        leafSeed[index] = @intCast(u8, index * 5 + 2)
+        ticketKey[index] = @intCast(u8, index * 7 + 3)
+        index += 1
+    }
+    var rootDer: [certs.ROOM]u8 = undefined
+    const rootLength = certs.make("root", &rootSeed, "root", &rootSeed, 1, true, &rootDer)
+    leafLength = certs.make("localhost", &leafSeed, "root", &rootSeed, 2, false, &leafDer)
+    var roots: x509.TrustStore = undefined
+    x509.storeInit(&roots, std.heap.allocator())
+    if !x509.storeAddDer(&roots, rootDer[0..rootLength]) { return 1 }
+    var address = net.ipv4(127, 0, 0, 1, 0)
+    listener = net.listen(&address, 16)
+    if listener < 0 || !net.localAddress(listener, &address) { return 1 }
+    index = 0
+    while index < REQUESTS {
+        seen[index] = 0
+        index += 1
+    }
+    var running: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(serve, 0), &running) } != thread.Spawned.started { return 1 }
+    var text: [64]u8 = undefined
+    const url: [*]u8 = &text
+    const scheme = "https://127.0.0.1:"
+    std.mem.copy(url, scheme.pointer, scheme.length)
+    var digits: usize = 10000
+    var length = scheme.length
+    while digits > 0 {
+        if @intCast(usize, address.port) >= digits {
+            url[length] = @intCast(u8, 48 + @intCast(usize, address.port) / digits % 10)
+            length += 1
+        }
+        digits /= 10
+    }
+    url[length] = 47
+    length += 1
+    var e: engine.Engine = undefined
+    if !engine.init(&e, std.heap.allocator(), engine.Threads.{ .context = @intFromPtr(&e), .spawn = spawn }) { return 2 }
+    e.store = &roots
+    const page = url[0..length]
+    if !get(&e, page, "a.test") || !get(&e, page, "a.test") || !get(&e, page, "b.test") || !get(&e, page, "b.test") || !get(&e, page, "a.test") { return 3 }
+    tls.forgetEverything()
+    if !get(&e, page, "a.test") { return 4 }
+    running.join()
+    const wanted = [REQUESTS]u32{ 1, 2, 1, 2, 2, 1 }
+    index = 0
+    while index < REQUESTS {
+        if @atomicLoad(u32, &seen[index], seq_cst) != wanted[index] { return @intCast(u8, 20 + index) }
+        index += 1
+    }
+    engine.stop(&e)
+    index = 0
+    while index < @intCast(usize, @atomicLoad(u32, &threadCount, seq_cst)) {
+        threads[index].join()
+        index += 1
+    }
+    engine.free(&e)
+    return 13
+}
