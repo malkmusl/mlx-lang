@@ -435,7 +435,14 @@ are not constants are computed by a function of its own listed in
 `__thread`) live in `.tdata`, reached from the thread pointer
 (`mov %fs:0` and `R_X86_64_TPOFF32`); the linker lays them out as the
 program's TLS image (`PT_TLS`), which the dynamic loader copies for
-each thread (`tests/threadlocal.c`). The linker (`compiler/selfhost/object/link.mlx`) resolves
+each thread (`tests/threadlocal.c`; an address in an initializer is a
+relocation there). A C++ one that needs code (a class's, a run-time
+initializer, a destructor) is made by each thread: those of a file
+together at the thread's first use of one of them, through a function
+of the object's own (`_ZTW...`, as g++ calls it), an inline one, a
+template's and a block's at its own first use; the C library's
+`__cxa_thread_atexit_impl` destroys them as the thread ends, the last
+made first (`tests/cpp/threadobjects.cpp`, `tests/cpp/threadunits`). The linker (`compiler/selfhost/object/link.mlx`) resolves
 the references between the objects, makes a stub and a GOT slot for
 every name no object defines (the libraries' functions and variables
 such as `stdout` alike), and makes `_start` and `__mlxcc_init`, which
@@ -1204,8 +1211,7 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
 - No variable-length arrays, `_Atomic` qualifier (the `__atomic_*` and
   `__sync_*` builtins are there), `_Complex`, GCC vector types. A
   thread-local variable is the program's own (local exec): one in a
-  shared library, or a C++ `thread_local` object constructed per
-  thread, is not supported (the main thread's is constructed at start). Inline
+  shared library is not supported. Inline
   `asm` has no floating-point register operands (`x`, `t`; the
   intrinsics headers get by with `__builtin_mlxcc_asm`), no `asm goto`,
   no data naming a symbol and no other sections; the x87 instructions,

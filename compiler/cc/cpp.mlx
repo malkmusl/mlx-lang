@@ -3978,6 +3978,12 @@ fn madeStatic(o: usize, owner: usize, token: usize) -> usize {
     ast.obj(kept).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     ast.obj(kept).*.isThreadLocal = ast.obj(owner).*.isThreadLocal
     ast.obj(kept).*.runtimeInit = true
+    if ast.obj(kept).*.isThreadLocal && hasDestructor(ty) {
+        const cell = base.alloc(16)
+        base.putWord(cell, kept)
+        base.putWord(cell + 8, keptPerThread)
+        keptPerThread = cell
+    }
     const place = newTemp(types.pointerTo(ty), token)
     ast.obj(o).*.storedAt = place
     return typed(ast.binary(ast.ASSIGN, variable(place, token), addressOf(variable(kept, token), token), token))
@@ -5816,8 +5822,18 @@ pub fn staticMember(classTy: usize, declared: usize, nameToken: usize, attr: usi
     obj.*.linkName = mangle.variableSymbol(at(c).*.prefix, name)
     obj.*.symbol = obj.*.linkName
     obj.*.alignment = types.alignOf(ty)
+    obj.*.isThreadLocal = decl.attrAt(attr).*.isThreadLocal
     state.addGlobal(o)
     const bound = scope.bindVariable(name, o)
+    const defined = cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE) || decl.attrAt(attr).*.isInline
+    const making = if defined && obj.*.isThreadLocal { startThreadObject(o) } else { 0 }
+    staticMemberInitialized(o, nameToken, attr)
+    if making != 0 { endThreadObject(o, making, nameToken) }
+}
+
+fn staticMemberInitialized(o: usize, nameToken: usize, attr: usize) -> void {
+    const obj = ast.obj(o)
+    const ty = obj.*.ty
     if (cursor.is(names.P_ASSIGN) || cursor.is(names.P_LBRACE)) && (isObjectType(ty) || (isClassType(ty) && cursor.is(names.P_ASSIGN) && !cursor.isToken(cursor.peekNext(), names.P_LBRACE)) || bracedCopyAhead(ty)) {
         // (`static constexpr std::optional<R> range { std::nullopt };`:
         // constructed when the program starts, as a global object is.)
@@ -8009,9 +8025,11 @@ var guardReleaseFunction: usize = 0
 
 // A static local's guard: two words, the first's low byte set once the
 // object is made, the second the thread making it (libcpp's abi.cpp).
-fn newGuard(token: usize) -> usize {
-    const flag = decl.newAnonymousGlobal(types.arrayOf(types.ulongOf(), 2), token)
+// (A thread's object: a byte of the thread's own.)
+fn newGuard(perThread: bool, token: usize) -> usize {
+    const flag = decl.newAnonymousGlobal(if perThread { types.ucharOf() } else { types.arrayOf(types.ulongOf(), 2) }, token)
     ast.obj(flag).*.initData = base.alloc(16)
+    ast.obj(flag).*.isThreadLocal = perThread
     if staticGuardName != 0 {
         ast.obj(flag).*.name = staticGuardName
         ast.obj(flag).*.symbol = staticGuardName
@@ -8033,7 +8051,7 @@ pub fn onceForProgram(o: usize, first: usize, last: usize) -> usize {
     const name = if mangled { symbol[2..symbol.length] } else { base.join(base.decimal(@intCast(u64, symbol.length)), symbol) }
     const savedName = staticGuardName
     staticGuardName = base.intern(base.join("_ZGV", name))
-    const flag = newGuard(token)
+    const flag = newGuard(false, token)
     staticGuardName = savedName
     const made = types.pointerTo(types.ucharOf())
     const guard = ast.make(ast.IF, token)
@@ -8053,7 +8071,17 @@ pub fn onceForProgram(o: usize, first: usize, last: usize) -> usize {
 
 // `init` run once whatever the threads: `if (!made) { if
 // (__mlxcc_guard_acquire(guard)) { init; __mlxcc_guard_release(guard); } }`.
+// (A thread's own: `if (!made) { init; made = 1; }`.)
 fn onceGuarded(flag: usize, init: usize, token: usize) -> usize {
+    if ast.obj(flag).*.isThreadLocal {
+        const block = ast.make(ast.BLOCK, token)
+        appendStatement(block, statementOf(init, token))
+        appendStatement(block, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(flag, token), number(1, types.ucharOf(), token), token)), token))
+        const first = ast.make(ast.IF, token)
+        ast.node(first).*.cond = typed(ast.unary(ast.NOT, variable(flag, token), token))
+        ast.node(first).*.then = block
+        return first
+    }
     const words = types.pointerTo(types.ulongOf())
     if guardAcquireFunction == 0 {
         guardAcquireFunction = runtimeFunction("__mlxcc_guard_acquire", "__mlxcc_guard_acquire", words, types.intOf())
@@ -8093,12 +8121,12 @@ pub fn boundStatically(o: usize, assigned: usize) -> usize {
 
 pub fn staticReference(o: usize, bound: usize, assigned: usize, token: usize) -> usize {
     const before = extendReference(o, bound, token)
-    return staticLocalOnce(if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
+    return staticLocalOnce(o, if before != 0 { sequence(before, assigned, token) } else { assigned }, token)
 }
 
-pub fn staticLocalOnce(assignments: usize, token: usize) -> usize {
-    const flag = newGuard(token)
-    return onceGuarded(flag, flushTemporaries(assignments, false, token), token)
+pub fn staticLocalOnce(o: usize, assignments: usize, token: usize) -> usize {
+    const flag = newGuard(ast.obj(o).*.isThreadLocal, token)
+    return onceGuarded(flag, withThreadEnd(o, flushTemporaries(assignments, false, token), token), token)
 }
 
 pub fn staticLocalObject(o: usize, token: usize) -> usize {
@@ -8116,7 +8144,7 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         const size = types.size(ty)
         ast.obj(o).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     }
-    const flag = newGuard(token)
+    const flag = newGuard(ast.obj(o).*.isThreadLocal, token)
     const address = addressOf(variable(o, token), token)
     var init: usize = 0
     const outer = state.aggregate()
@@ -8137,14 +8165,20 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
     }
     state.setAggregate(outer)
     init = staticMade(o, init, token)
-    if isNothing(init) { return 0 }
     // (Made at compile time when its constructor can be run on constants,
     // as a global is: [basic.start.static] asks for it, and
     // `is_constant_evaluated()` in the constructor tells.)
-    typing.addType(init)
-    if interp.constantObject(o, init) { return 0 }
-    // (Its bytes are not its value before the declaration runs.)
-    ast.obj(o).*.runtimeInit = true
+    if !isNothing(init) {
+        typing.addType(init)
+        if interp.constantObject(o, init) {
+            init = nothing(token)
+        } else {
+            // (Its bytes are not its value before the declaration runs.)
+            ast.obj(o).*.runtimeInit = true
+        }
+    }
+    init = withThreadEnd(o, init, token)
+    if isNothing(init) { return 0 }
     return onceGuarded(flag, init, token)
 }
 
@@ -8355,6 +8389,294 @@ pub fn globalObject(o: usize, token: usize) -> void {
             ast.obj(o).*.runtimeInit = true
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Objects of a thread (thread_local)
+//
+// Each thread makes its own and destroys it when it ends. A block's is
+// made the first time the thread's control passes its declaration, under
+// a flag of the thread's (onceGuarded). One at namespace scope is made
+// before the thread's first use of it: `x` is `(flag ? 0 : make(), x)`,
+// where make is a function of the unit that makes all its objects of a
+// thread, in order, and the flag is the unit's ([basic.start.dynamic]);
+// an inline variable's or a template's member's makes that object alone,
+// under a flag every unit shares. One defined in another unit is made
+// through a pointer to that unit's function, `_ZTH<name>`: each unit that
+// names the object defines a weak null one, which stays for an object made
+// by a constant.
+
+// The objects bound to a thread_local reference or member just made whose
+// destruction withThreadEnd registers: cells (object, next), last first.
+var keptPerThread: usize = 0
+var threadAtExitFunction: usize = 0
+// The functions that end an object of a type: cells (type, function,
+// next).
+var threadEnders: usize = 0
+// The unit's: its objects' functions, first to last, the function that
+// calls them, and its flag.
+var unitThreadObjects: usize = 0
+var unitThreadObjectsTail: usize = 0
+var unitThreadInit: usize = 0
+var unitThreadFlag: usize = 0
+
+var madeFunctions: u64 = 0
+
+// A function of the unit's own, named `text` and a number, whose body the
+// caller makes between state.startFunction and endMade.
+fn madeFunction(text: []const u8, token: usize) -> usize {
+    madeFunctions += 1
+    const o = ast.newObj(base.intern(base.join(text, base.decimal(madeFunctions))), types.functionReturning(types.voidOf()), token)
+    ast.obj(o).*.isFunction = true
+    ast.obj(o).*.isStatic = true
+    ast.obj(o).*.isDefinition = true
+    ast.obj(o).*.isReferenced = true
+    state.addGlobal(o)
+    return o
+}
+
+fn endMade(o: usize, body: usize, saved: usize) -> void {
+    ast.obj(o).*.body = body
+    ast.obj(o).*.locals = state.locals()
+    state.endFunction()
+    state.restore(saved)
+}
+
+// Whether two types (classes, or arrays of them) are one.
+fn sameObjects(first: usize, second: usize) -> bool {
+    var a = types.unqualified(first)
+    var b = types.unqualified(second)
+    while types.kind(a) == types.ARRAY && types.kind(b) == types.ARRAY {
+        if types.at(a).*.arrayLength != types.at(b).*.arrayLength { return false }
+        a = types.unqualified(types.baseOf(a))
+        b = types.unqualified(types.baseOf(b))
+    }
+    return sameClass(a, b)
+}
+
+// The function that destroys an object of the type `ty` at the address
+// it is given.
+fn threadEnder(ty: usize, token: usize) -> usize {
+    var c = threadEnders
+    while c != 0 {
+        if sameObjects(base.getWord(c), ty) { return base.getWord(c + 8) }
+        c = base.getWord(c + 16)
+    }
+    const o = madeFunction("__mlxcc_thread_end@", token)
+    c = base.alloc(24)
+    base.putWord(c, ty)
+    base.putWord(c + 8, o)
+    base.putWord(c + 16, threadEnders)
+    threadEnders = c
+    const address = types.pointerTo(types.voidOf())
+    types.at(ast.obj(o).*.ty).*.params = types.newParam(address, 0, token)
+    const saved = state.save()
+    const outer = expr.unevaluated
+    expr.unevaluated = 0
+    state.startFunction(o)
+    const object = decl.newLocal(0, address, token)
+    const cell = base.alloc(16)
+    base.putWord(cell, object)
+    ast.obj(o).*.params = cell
+    const block = ast.make(ast.BLOCK, token)
+    appendStatement(block, statementOf(destroy(typing.cast(variable(object, token), types.pointerTo(ty)), ty, true, token), token))
+    endMade(o, block, saved)
+    expr.unevaluated = outer
+    return o
+}
+
+// `__cxa_thread_atexit(end, &o, 0)`: `o` destroyed when the thread ends.
+fn threadEnd(o: usize, token: usize) -> usize {
+    const address = types.pointerTo(types.voidOf())
+    if threadAtExitFunction == 0 {
+        threadAtExitFunction = runtimeFunction("__cxa_thread_atexit", "__cxa_thread_atexit", address, types.intOf())
+        const second = types.newParam(address, 0, 0)
+        types.param(second).*.next = types.newParam(address, 0, 0)
+        types.param(types.at(ast.obj(threadAtExitFunction).*.ty).*.params).*.next = second
+    }
+    const ender = threadEnder(types.unqualified(ast.obj(o).*.ty), token)
+    ast.obj(ender).*.addressTaken = true
+    const args = base.alloc(3 * 8)
+    base.putWord(args, typing.cast(typed(ast.unary(ast.ADDR, ast.variableNode(ender, token), token)), address))
+    base.putWord(args + 8, typing.cast(addressOf(variable(o, token), token), address))
+    base.putWord(args + 16, typing.cast(number(0, types.longOf(), token), address))
+    return typing.cast(expr.buildCall(ast.variableNode(threadAtExitFunction, token), args, 3, token), types.voidOf())
+}
+
+// What makes the static object `o` (`init`, nothing for one made by a
+// constant), and for a thread's what has it destroyed, after what it
+// keeps alive.
+fn withThreadEnd(o: usize, init: usize, token: usize) -> usize {
+    const kept = keptPerThread
+    keptPerThread = 0
+    if !ast.obj(o).*.isThreadLocal { return init }
+    var n = withKeptEnds(init, kept, token)
+    if !types.isReference(ast.obj(o).*.ty) && hasDestructor(ast.obj(o).*.ty) { n = sequence(n, threadEnd(o, token), token) }
+    return n
+}
+
+fn withKeptEnds(init: usize, kept: usize, token: usize) -> usize {
+    if kept == 0 { return init }
+    return sequence(withKeptEnds(init, base.getWord(kept + 8), token), threadEnd(base.getWord(kept), token), token)
+}
+
+// Before the initializer of the thread's object `o` at namespace scope:
+// what it makes goes to a function of its own.
+pub fn startThreadObject(o: usize) -> usize {
+    const f = madeFunction("__mlxcc_thread_object@", ast.obj(o).*.token)
+    const saved = state.save()
+    state.startFunction(f)
+    if lambda.initializerCode != 0 { lambda.initializerFunction = f }
+    program.collectInits()
+    const making = base.alloc(16)
+    base.putWord(making, f)
+    base.putWord(making + 8, saved)
+    return making
+}
+
+// After it: the function's body, when making or destroying it takes any
+// code.
+pub fn endThreadObject(o: usize, making: usize, token: usize) -> void {
+    const f = base.getWord(making)
+    var cell = program.collectedInits()
+    const ends = withThreadEnd(o, nothing(token), token)
+    const declared = ast.obj(o).*.threadInit
+    if cell == 0 && isNothing(ends) {
+        ast.obj(f).*.isReferenced = false
+        ast.obj(f).*.isDefinition = false
+        endMade(f, 0, base.getWord(making + 8))
+        if declared == 0 { ast.obj(o).*.threadInit = o }
+        return
+    }
+    const shared = ast.obj(o).*.isWeak
+    const body = ast.make(ast.BLOCK, token)
+    var whole = body
+    if shared {
+        const savedName = staticGuardName
+        staticGuardName = base.intern(base.join("_ZGV", encodingOf(o)))
+        ast.obj(o).*.threadFlag = newGuard(true, token)
+        staticGuardName = savedName
+        whole = firstTime(ast.obj(o).*.threadFlag, body, token)
+    }
+    while cell != 0 {
+        appendStatement(body, statementOf(base.getWord(cell), token))
+        cell = base.getWord(cell + 8)
+    }
+    appendStatement(body, statementOf(ends, token))
+    endMade(f, whole, base.getWord(making + 8))
+    if shared {
+        ast.obj(o).*.threadInit = f
+        if declared != 0 { entranceTo(declared, f) }
+        return
+    }
+    const entry = base.alloc(16)
+    base.putWord(entry, f)
+    if unitThreadObjects == 0 { unitThreadObjects = entry } else { base.putWord(unitThreadObjectsTail + 8, entry) }
+    unitThreadObjectsTail = entry
+    if unitThreadInit == 0 {
+        unitThreadInit = madeFunction("__mlxcc_thread_objects@", token)
+        const savedName = staticGuardName
+        staticGuardName = 0
+        unitThreadFlag = newGuard(true, token)
+        staticGuardName = savedName
+    }
+    ast.obj(o).*.threadInit = unitThreadInit
+    ast.obj(o).*.threadFlag = unitThreadFlag
+    // (For the units that only declare it, and for the uses read before
+    // this definition.)
+    if ast.obj(o).*.isStatic && declared == 0 { return }
+    const entrance = if declared != 0 { declared } else { threadEntrance(o, token) }
+    ast.obj(entrance).*.isWeak = false
+    ast.obj(entrance).*.isStatic = ast.obj(o).*.isStatic
+    entranceTo(entrance, unitThreadInit)
+}
+
+fn entranceTo(entrance: usize, maker: usize) -> void {
+    const r = base.alloc(@sizeOf(ast.Relocation))
+    ast.relocation(r).*.target = maker
+    ast.obj(entrance).*.relocations = r
+}
+
+// `if (!flag) { flag = 1; body }`, of a thread's flag.
+fn firstTime(flag: usize, body: usize, token: usize) -> usize {
+    appendStatement(body, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(flag, token), number(1, types.ucharOf(), token), token)), token))
+    const first = ast.make(ast.IF, token)
+    ast.node(first).*.cond = typed(ast.unary(ast.NOT, variable(flag, token), token))
+    ast.node(first).*.then = body
+    return first
+}
+
+// What follows `_ZGV` and `_ZTH` in the names made of the variable `o`'s:
+// `x` of a symbol `_Zx`, `1x` of the plain name `x`.
+fn encodingOf(o: usize) -> []const u8 {
+    const symbol = base.nameOf(if ast.obj(o).*.linkName != 0 { ast.obj(o).*.linkName } else { ast.obj(o).*.name })
+    if symbol.length > 2 && symbol[0] == '_' && symbol[1] == 'Z' { return symbol[2..symbol.length] }
+    return base.join(base.decimal(@intCast(u64, symbol.length)), symbol)
+}
+
+// The pointer `_ZTH<name>` for the thread's object `o`: to the function
+// that makes it, null in the units that only declare it, whose weak one
+// the defining unit's takes the place of.
+fn threadEntrance(o: usize, token: usize) -> usize {
+    const name = base.intern(base.join("_ZTH", encodingOf(o)))
+    const entrance = decl.newAnonymousGlobal(types.pointerTo(types.functionReturning(types.voidOf())), token)
+    ast.obj(entrance).*.isStatic = false
+    ast.obj(entrance).*.isWeak = true
+    ast.obj(entrance).*.name = name
+    ast.obj(entrance).*.linkName = name
+    ast.obj(entrance).*.symbol = name
+    ast.obj(entrance).*.initData = base.alloc(8)
+    return entrance
+}
+
+// Whether a use of the thread's object `o` has to make it first.
+pub fn madePerThread(o: usize) -> bool {
+    if ast.obj(o).*.threadInit == o || ast.obj(o).*.isLocal { return false }
+    if ast.obj(o).*.threadInit != 0 { return true }
+    // (Defined, and nothing makes it but its bytes: a block's, made at its
+    // declaration.)
+    if ast.obj(o).*.isDefinition || ast.obj(o).*.initData != 0 { return false }
+    ast.obj(o).*.threadInit = threadEntrance(o, ast.obj(o).*.token)
+    return true
+}
+
+// `flag ? 0 : make()`, before a use of the thread's object `o`.
+pub fn threadObjectMade(o: usize, token: usize) -> usize {
+    const maker = ast.obj(o).*.threadInit
+    const guard = ast.make(ast.IF, token)
+    var call: usize = 0
+    if ast.obj(o).*.threadFlag == 0 {
+        // (Declared here, made by the unit that defines it.)
+        ast.node(guard).*.cond = toCondition(variable(maker, token))
+        call = expr.buildCall(variable(maker, token), 0, 0, token)
+    } else {
+        ast.node(guard).*.cond = typed(ast.unary(ast.NOT, variable(ast.obj(o).*.threadFlag, token), token))
+        call = expr.buildCall(ast.variableNode(maker, token), 0, 0, token)
+    }
+    ast.node(guard).*.then = ast.unary(ast.EXPR_STMT, call, token)
+    return statementExpression(guard, token)
+}
+
+// At the end of the unit: the body of the function that makes all its
+// objects of a thread.
+pub fn finishThreadObjects() -> void {
+    if unitThreadInit != 0 {
+        const token = ast.obj(unitThreadInit).*.token
+        const saved = state.save()
+        state.startFunction(unitThreadInit)
+        const body = ast.make(ast.BLOCK, token)
+        const whole = firstTime(unitThreadFlag, body, token)
+        var entry = unitThreadObjects
+        while entry != 0 {
+            appendStatement(body, ast.unary(ast.EXPR_STMT, expr.buildCall(ast.variableNode(base.getWord(entry), token), 0, 0, token), token))
+            entry = base.getWord(entry + 8)
+        }
+        endMade(unitThreadInit, whole, saved)
+    }
+    unitThreadObjects = 0
+    unitThreadInit = 0
+    unitThreadFlag = 0
+    threadEnders = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -13156,6 +13478,14 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&staticGuardName), @sizeOf(@typeOf(staticGuardName)))
     base.keepState(@intFromPtr(&guardAcquireFunction), @sizeOf(@typeOf(guardAcquireFunction)))
     base.keepState(@intFromPtr(&guardReleaseFunction), @sizeOf(@typeOf(guardReleaseFunction)))
+    base.keepState(@intFromPtr(&keptPerThread), @sizeOf(@typeOf(keptPerThread)))
+    base.keepState(@intFromPtr(&threadAtExitFunction), @sizeOf(@typeOf(threadAtExitFunction)))
+    base.keepState(@intFromPtr(&threadEnders), @sizeOf(@typeOf(threadEnders)))
+    base.keepState(@intFromPtr(&unitThreadObjects), @sizeOf(@typeOf(unitThreadObjects)))
+    base.keepState(@intFromPtr(&unitThreadObjectsTail), @sizeOf(@typeOf(unitThreadObjectsTail)))
+    base.keepState(@intFromPtr(&unitThreadInit), @sizeOf(@typeOf(unitThreadInit)))
+    base.keepState(@intFromPtr(&unitThreadFlag), @sizeOf(@typeOf(unitThreadFlag)))
+    base.keepState(@intFromPtr(&madeFunctions), @sizeOf(@typeOf(madeFunctions)))
     base.keepState(@intFromPtr(&deducedType), @sizeOf(@typeOf(deducedType)))
     base.keepState(@intFromPtr(&bindingCount), @sizeOf(@typeOf(bindingCount)))
     base.keepState(@intFromPtr(&defaultSite), @sizeOf(@typeOf(defaultSite)))
