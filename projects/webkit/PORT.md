@@ -1238,19 +1238,52 @@ other. Before the recording is played back one pass goes over it
 (MlxDarkGround.h): it follows matrix, clip and layers, knows for each
 draw what lies beneath it and what comes on top, and changes its paint
 where it stands. So a colour is chosen by its role, in OKLab
-(MlxDarkColors.h): white is the desktop's dark content surface and the
-greys under white cards lie below it, in their order; a pale tint is
-lifted above its ground as far as the author had it; dark sections,
-headers, photos and saturated buttons stay, and so does what lies on
-them; text keeps its hue and at least 4.5:1 (3:1 when large), never less
-than the author's own up to 7:1; lines stay fine. Pictures are told by
-their pixels (MlxDarkImages.h): photos stay, dark line art is lifted,
-drawings lose their white paper, light textures turn dark, codes for
-scanners stay black on white. The changed picture is made for painting
-only: an image drawn into a canvas, a canvas read back, computed styles
-and media queries are the author's (projects/webkit/tests/dark/spy.html
-looks for traces). Layers with a ground in another layer, and what the
-compositor fills itself, go by the same rules (`MlxDarkPage`).
+(MlxDarkColors.h):
+
+- *Grounds.* White is the desktop's dark content surface and the greys
+  under white cards lie below it, in their order. What floats (a paper
+  with a shadow round it, a menu, a dialog, a card on a photo) lies a step
+  above the page. A pale tint is lifted above its ground as far as the
+  author had it. Dark sections, headers, photos and saturated buttons
+  stay; a strong colour over much of the page is deepened. A box lies on
+  what most of it covers, a fade to the page's white ends in the page's
+  dark, and so does a dialog's white veil, whatever banner lies in its
+  middle; over a photo alone it stays. A thin film of the page's own
+  colour over tints is as unseen as it was, and what is seen of anything
+  translucent, or of a curved shape, is asked at the place in question: a
+  strip keeps its shade while a wave moves beneath it.
+- *Text* keeps its hue and has at least 4.5:1 (3:1 when large) against
+  what is beneath it now, never less than the author's own up to 7:1; it
+  is left alone where it lies on what stayed, over a picture on that
+  place's own colours.
+- *Lines* stay as fine as they were, pale line art pale, and a shadow is
+  never lighter than what it falls on.
+- *Controls.* A button with words that the author has light on dark stays
+  so; a field to write in turns dark also there.
+- *Colours that are the content* stay: swatches in a row, a palette, a
+  stack of coloured sheets, a colour picker's fields, a flag. They are
+  known also when a piece of them is painted again, and when some of them
+  are layers of their own while they move.
+- *Pictures* are told by their pixels, once each (MlxDarkImages.h):
+  photos stay (a very bright one is calmed a little), dark line art is
+  lifted, drawings and pictures of text lose their white paper, a product
+  photographed on white is cut out or stands on a soft plate, a light
+  texture turns dark with its pattern, a badge is raised like a card, a
+  broad strong shape stays as red as the band it joins, codes for
+  scanners stay black on white. White paper on a greyer page keeps the
+  shade that a white card has there. A picture of one colour all over is
+  a box of it, and painted as one. An SVG image is changed colour by
+  colour.
+
+The changed picture is made for painting only: an image drawn into a
+canvas, a canvas read back, computed styles and media queries are the
+author's (projects/webkit/tests/dark/spy.html looks for traces). Layers
+with a ground in another layer, and what the compositor fills itself, go
+by the same rules (`MlxDarkPage`): a layer of one
+colour is a ground, a dialog's veil lies over one. Such a layer is
+painted again when what lies beneath it became another kind of ground,
+not for another shade of it, and its own paper keeps its shade: a header
+does not change its colour while the page moves beneath it.
 
 A user style sheet, which is Dark Reader's way, was the other choice: it
 rewrites a page's rules in the page, so scripts see it, it is done again
@@ -1275,10 +1308,11 @@ leaves the site as it is, the moon then an outline; the next darkens it
 again. Both hold at once, without a reload, and are kept in
 voyager.conf.
 
-**Checks.** projects/webkit/tests/dark/colors.sh holds the colour rules
-without WebCore, extremes.sh what a page made to be dear may cost (many
-things on each other, no numbers, pictures without end, two threads).
-tools/check_webkit_mlx_dark.sh paints the small pages of
+**Checks.** projects/webkit/tests/dark/colors.sh and images.sh hold the
+rules of colours, grounds and pictures without WebCore, in seconds: a new
+case starts there. extremes.sh holds what a page made to be dear may cost
+(many things on each other, no numbers, pictures without end, two
+threads). tools/check_webkit_mlx_dark.sh paints the small pages of
 projects/webkit/tests/dark as they are and darkened and measures the
 pictures (tools/dark_measure.py) against what each page demands on its
 elements (`data-dark`): contrast, order of cards and ground, pictures
