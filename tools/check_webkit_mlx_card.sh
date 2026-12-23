@@ -25,8 +25,9 @@
 # inside libmlxwebport.so, over a card of the host's (./mlx build
 # webkit-host-card: projects/webkit/tests/card/host_driver.mlx), which holds
 # its streams to the kernel's rules and interprets the shaders it compiled:
-# the pages of tests/card and tests/paint then, and at the end a device that
-# is lost at each of the first submits (the line, and the processor's
+# the pages of tests/card and tests/paint then, and at the end a page with
+# no MLX_COMPOSITING (graphics refused, the canvas takes over) and a device
+# that is lost at each of the first submits (the line, and the processor's
 # picture). A model of the card, not the card.
 #
 #   tools/check_webkit_mlx_card.sh [--no-build] [-j N] [--card host] [--keep DIR] [--part N/M] [PAGE...]
@@ -98,7 +99,7 @@ paint() { # paint MODE PAGE OUT [FLAG...]
     [[ $mode == bare ]] && { mode=card; held=0; }
     shift 3
     env -i HOME="$work/home" TMPDIR="$work/tmp" TZ=US/Pacific FONTCONFIG_FILE="$work/fonts.conf" ${VK_DRIVER_FILES:+VK_DRIVER_FILES="$VK_DRIVER_FILES"} ${lose:+MLX_VULKAN_CARD_LOSE="$lose"} \
-        MLX_COMPOSITING="$mode" MLX_CARD_CHECK=$held MLX_TRACE_COMPOSITOR=1 timeout 120 "$program" --test --size 800x600 --timeout 30 --font "$ahem" --png "$out" "$@" "$repo_root/$page"
+        ${mode:+MLX_COMPOSITING="$mode"} MLX_CARD_CHECK=$held MLX_TRACE_COMPOSITOR=1 timeout 120 "$program" --test --size 800x600 --timeout 30 --font "$ahem" --png "$out" "$@" "$repo_root/$page"
 }
 
 lose=""
@@ -161,6 +162,17 @@ if [[ -n "$card" && ${#chosen[@]} -eq 0 && $part -eq $parts ]]; then
     # this page is one or two.)
     page=projects/webkit/tests/paint/composited.html
     paint cpu "$page" "$work/cpu.png" > /dev/null 2>&1
+    # (As a browser is started, with no word of the compositor: ANGLE is
+    # refused by a card without graphics, and the canvas takes over.)
+    status=0
+    paint "" "$page" "$work/card.png" > /dev/null 2> "$work/card.txt" || status=$?
+    if [[ $status -eq 0 ]] && cmp -s "$work/cpu.png" "$work/card.png" && grep -q "no Vulkan device" "$work/card.txt" && grep -q "^card frame composed" "$work/card.txt"; then
+        passed=$(( passed + 1 ))
+        echo "PASS no switch: graphics refused, $(grep "^compositing on the card" "$work/card.txt")"
+    else
+        failed=$(( failed + 1 ))
+        echo "FAIL no switch: exit $status, $(grep -i "compositing on\|compositor on" "$work/card.txt" | tail -1)"
+    fi
     for lose in 1 2 3 4 5 6; do
         status=0
         paint card "$page" "$work/card.png" > /dev/null 2> "$work/card.txt" || status=$?
