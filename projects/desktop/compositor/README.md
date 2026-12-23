@@ -1691,8 +1691,9 @@ not are not announced to it, and binding one by its number is the error
 an unknown name gets. Layer surfaces stay (panels and notifications of
 other desktops' programs work), restricted: the keyboard on a click
 instead of for itself alone, the top layer instead of the overlay, and
-below the windows when the surface would cover more than half the
-screen. Each refusal is said once per program in the compositor's log
+below the windows when what the program shows above them (its layer
+surfaces of the top layer together, with their subsurfaces and popups)
+would cover more than half the screen. Each refusal is said once per program in the compositor's log
 ("rights: NAME (process N) ..."); `--verbose` says every client's
 rights.
 
