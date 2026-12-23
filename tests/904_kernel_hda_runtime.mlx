@@ -1,0 +1,1176 @@
+// The kernel's HD Audio driver (projects/brix/kernel/hda.mlx and
+// hdacodec.mlx, built for the host) against a controller that is a table
+// of registers with a codec that answers verbs from a widget list
+// (tests/support/hda_card.mlx: QEMU's intel-hda and hda-output as that
+// QEMU answered, and a Radeon's HDMI codec in its shape). Everything
+// after the PCI lookup is the driver's own: the link's reset, the rings,
+// the codec's walk, the streams, the tick and the interrupt.
+//
+// The widget walk by itself (hdacodec.mlx):
+// - QEMU's list has one analog output, the Radeon's (in both its
+//   shapes) one digital output a pin, each converter in one of them; a
+//   pin that lists no connection is no output;
+// - connections that go round end, with the converter behind them found
+//   and without one;
+// - two pins before one converter are one output, two pins before a
+//   mixer of two converters are two;
+// - a connection list with a range, a long one, one that is not valid;
+// - the format words, and none for what the driver does not play;
+// - the verbs of a way through a selector and a mixer.
+//
+// The controller:
+// - brought up as probe does it: its line in the log, the codec's, the
+//   pins, the analog output started as "Line out": a stream descriptor
+//   with the format word of 48000/2/16, a list of four entries, the
+//   converter's stream and format verbs, the pin's enable; not running;
+// - frames written: the stream is started as Linux starts one (held
+//   back by SSYNC, told to run, let go once its FIFO is ready) on a
+//   buffer of silence, and after the first entry was played the buffer
+//   holds the frames; a completion interrupt fills exactly one entry
+//   again; the same on the tick when no interrupt came; two entries
+//   played between two looks are both filled; an entry nobody wrote for
+//   is silence and one underrun;
+// - the writer lets go: the stream runs until what was taken is played,
+//   then stops, and runs again for the next writer;
+// - stopOutput: the stream stopped and reset, no stream on the
+//   converter, the device gone from its slot (which is another device's
+//   at once: an interrupt of the old stream that comes late, and the
+//   ticks, take nothing of it), the pages back; the pin can
+//   be started again: at once the answer is BUSY (its old stream is still
+//   being reset), a step later a slot;
+// - the Radeon's codec (revision 3): nothing started by itself, the
+//   pins' plugs asked and told; a pin started as HDMI the general way
+//   (the converter's digital enable, the pin's enable, the stream and
+//   the format: none of the verbs Linux's patch_atihdmi has for such a
+//   codec, which are not this driver's yet); more outputs than stream
+//   descriptors: sound.NONE and nothing written anywhere; what is no
+//   output, twice the same pin, a format without a word or with a
+//   period too long: sound.NONE; 44100 Hz with periods of 448 frames
+//   (a multiple of 128 bytes);
+//   each stream runs for its own writer; a plug pulled is said by the
+//   codec and read;
+// - a controller that holds a stream back while its bit in SSYNC is
+//   set, and one whose FIFO never says it is ready: the stream is let
+//   go after the wait; one ended while it is held back;
+// - a controller without rings and without an interrupt (immediate
+//   commands after the wait, the tick alone), the Radeon's codec before
+//   revision 3;
+// - rings that run and answer nothing: immediate commands after the
+//   wait;
+// - an immediate command register that says it is busy: its status is
+//   read once a step; free again in time, the verbs go; busy for a verb's
+//   time, the driver says so and gives up the verbs in line, a codec's
+//   walk with them, and goes on when the register is free;
+// - a function group that takes its time to wake; no codec on the link;
+//   a link that never leaves its reset; a controller that cannot reach
+//   the memory there is, before it is driven and when an output is to
+//   start;
+// - a board's sound chip with a pin a jack: one analog output is started
+//   by itself, the first that is a line out, a speaker or headphones
+//   and wired to something, named by what it is; the log says how many
+//   were left;
+// - the card was never sent to a page the driver does not hold.
+//
+// Exits 13.
+const card = @import("./support/hda_card.mlx")
+const device_memory = @import("./support/device_memory.mlx")
+const hda = @import("../projects/brix/kernel/hda.mlx")
+const codecs = @import("../projects/brix/kernel/hdacodec.mlx")
+const sound = @import("../projects/brix/kernel/sound.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const Pci = @import("../projects/brix/kernel/pci.mlx").Pci
+
+const STEREO = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
+// The controllers' PCI addresses: 00:1b.0, and a graphics card's audio
+// function, 01:00.1.
+const BOARD: usize = 0x1B << 11
+const RADEON: usize = (1 << 16) | (1 << 8)
+// A period's bytes (480 frames of 4), and the first output stream
+// descriptor of a controller with four input ones.
+const PERIOD: usize = 1920
+const FIRST: usize = 4
+
+var pins: [16]hda.PinInfo = undefined // (per run)
+var bytes: [4 * PERIOD]u8 = undefined // (per run)
+var said: [sound.RECORD_BYTES]u8 = undefined // (per run)
+// The frames written so far (each frame's number + 1 is its four bytes,
+// so that none is silence).
+var writtenFrames: usize = 0 // (per run)
+
+// ---- The widget walk.
+
+// A converter, a selector or mixer, a pin for a list of the test's own
+// (type in bits 20 to 23, stereo; a pin: an output, a jack that is a
+// line out).
+const CONVERTER: u32 = 0x00000001
+const MIXER: u32 = 0x00200101
+const SELECTOR: u32 = 0x00300101
+const PIN: u32 = 0x00400101
+const PIN_OUT: u32 = 0x00000010
+const LINE_OUT: u32 = 0x01014010
+
+fn same(left: []const u8, right: []const u8) -> bool {
+    if left.length != right.length { return false }
+    var k: usize = 0
+    while k < left.length {
+        if left[k] != right[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn pureChecks() -> u8 {
+    var paths: [8]codecs.Path = undefined
+    // QEMU's hda-output.
+    card.qemuOutput()
+    var count = codecs.paths(card.widgets[0..card.widgetCount], paths[0..])
+    if count != 1 || !paths[0].found || paths[0].converter != 2 || paths[0].pin != 3 || paths[0].digital { return 1 }
+    // The Radeon's, before revision 3 and from it on.
+    var shape: usize = 0
+    while shape < 2 {
+        card.radeon(if shape == 0 { 0x00100200 } else { 0x00100300 })
+        count = codecs.paths(card.widgets[0..card.widgetCount], paths[0..])
+        if count != card.RADEON_PINS { return 2 }
+        var n: usize = 0
+        while n < count {
+            if !paths[n].found || !paths[n].digital || @intCast(usize, paths[n].pin) != 3 + 2 * n || @intCast(usize, paths[n].converter) != 2 + 2 * n { return 3 }
+            n += 1
+        }
+        shape += 1
+    }
+    // Nothing rests on the node numbers: the same codec with its nodes
+    // the other way round (the pins before their converters, the last
+    // output first) has the same six outputs.
+    var turned: [12]codecs.Widget = undefined
+    var t: usize = 0
+    while t < 12 {
+        turned[t] = card.widgets[11 - t]
+        t += 1
+    }
+    if codecs.paths(turned[0..], paths[0..]) != 6 || paths[0].pin != 13 || paths[0].converter != 12 || paths[5].pin != 3 || paths[5].converter != 2 { return 190 }
+    // A digital pin that lists no connection is no output.
+    turned[0] = card.widget(13, 0x00400281, 0x01000094, 0x18560015, "")
+    if codecs.paths(turned[0..], paths[0..]) != 5 || paths[0].pin != 11 { return 191 }
+    // Fewer places than outputs: as many as fit.
+    if codecs.paths(card.widgets[0..card.widgetCount], paths[0..2]) != 2 { return 4 }
+    // Connections that go round: pin 5 <- mixer 3 <- selector 4 <- mixer 3;
+    // no converter behind them, then one behind the selector.
+    var round: [4]codecs.Widget = undefined
+    round[0] = card.widget(2, CONVERTER, 0, 0, "")
+    round[1] = card.widget(3, MIXER, 0, 0, "\x04")
+    round[2] = card.widget(4, SELECTOR, 0, 0, "\x03")
+    round[3] = card.widget(5, PIN, PIN_OUT, LINE_OUT, "\x03")
+    if codecs.paths(round[0..], paths[0..]) != 0 { return 5 }
+    round[2] = card.widget(4, SELECTOR, 0, 0, "\x03\x02")
+    if codecs.paths(round[0..], paths[0..]) != 1 || paths[0].converter != 2 || paths[0].pin != 5 { return 6 }
+    // A widget that lists itself, a pin that lists itself and a node
+    // that is not in the list.
+    round[1] = card.widget(3, MIXER, 0, 0, "\x03")
+    round[2] = card.widget(4, SELECTOR, 0, 0, "\x09")
+    round[3] = card.widget(5, PIN, PIN_OUT, LINE_OUT, "\x05\x03\x04")
+    if codecs.paths(round[0..], paths[0..]) != 0 { return 7 }
+    // A chain longer than a way may be: twelve mixers between the pin
+    // and its converter.
+    var chain: [14]codecs.Widget = undefined
+    chain[0] = card.widget(2, CONVERTER, 0, 0, "")
+    var link: usize = 1
+    while link < 13 {
+        var from: [1]u8 = undefined
+        from[0] = @intCast(u8, link + 1)
+        chain[link] = card.widget(@intCast(u8, link + 2), MIXER, 0, 0, from[0..1])
+        link += 1
+    }
+    chain[13] = card.widget(15, PIN, PIN_OUT, LINE_OUT, "\x0E")
+    if codecs.paths(chain[0..], paths[0..]) != 0 { return 8 }
+    // Two pins before one converter: one output. Two pins before a mixer
+    // of two converters: each has its own.
+    var shared: [5]codecs.Widget = undefined
+    shared[0] = card.widget(2, CONVERTER, 0, 0, "")
+    shared[1] = card.widget(3, CONVERTER, 0, 0, "")
+    shared[2] = card.widget(4, MIXER, 0, 0, "\x02")
+    shared[3] = card.widget(5, PIN, PIN_OUT, LINE_OUT, "\x04")
+    shared[4] = card.widget(6, PIN, PIN_OUT, LINE_OUT, "\x04")
+    if codecs.paths(shared[0..], paths[0..]) != 1 || paths[0].pin != 5 { return 9 }
+    shared[2] = card.widget(4, MIXER, 0, 0, "\x02\x03")
+    if codecs.paths(shared[0..], paths[0..]) != 2 || paths[0].converter != 2 || paths[1].converter != 3 || paths[1].pin != 6 { return 10 }
+    // A pin that is no output: an input only, a jack with nothing wired,
+    // a microphone.
+    shared[4] = card.widget(6, PIN, 0x00000020, LINE_OUT, "\x04")
+    if codecs.paths(shared[0..], paths[0..]) != 1 { return 11 }
+    shared[4] = card.widget(6, PIN, PIN_OUT, 0x40000000, "\x04")
+    if codecs.paths(shared[0..], paths[0..]) != 1 { return 12 }
+    shared[4] = card.widget(6, PIN, PIN_OUT, 0x01A19030, "\x04")
+    if codecs.paths(shared[0..], paths[0..]) != 1 { return 14 }
+    // A connection list as it is read: five entries, the third a range
+    // from the second (2, 4 to 6, 9); a long list (16 bits an entry); a
+    // list with two empty entries is none.
+    var read = card.widget(7, MIXER, 0, 0, "")
+    var state = codecs.listing()
+    codecs.listed(&read, &state, 5, false, 0x09860402)
+    if state.seen != 4 { return 15 }
+    codecs.listed(&read, &state, 5, false, 0x0000000B)
+    if state.seen != 5 || read.count != 6 || read.connections[0] != 2 || read.connections[1] != 4 || read.connections[2] != 5 || read.connections[3] != 6 || read.connections[4] != 9 || read.connections[5] != 11 { return 16 }
+    read = card.widget(7, MIXER, 0, 0, "")
+    state = codecs.listing()
+    codecs.listed(&read, &state, 2, true, 0x00220014)
+    if state.seen != 2 || read.count != 2 || read.connections[0] != 0x14 || read.connections[1] != 0x22 { return 17 }
+    read = card.widget(7, MIXER, 0, 0, "")
+    state = codecs.listing()
+    codecs.listed(&read, &state, 4, false, 0x03000002)
+    if read.count != 0 || state.seen != 4 { return 18 }
+    // What an analog output is called, by its pin's device: a line out,
+    // a speaker, headphones; nothing for another (an S/PDIF output).
+    if !same(codecs.analogName(card.widget(6, PIN, PIN_OUT, LINE_OUT, "\x04")), "Line out") || !same(codecs.analogName(card.widget(6, PIN, PIN_OUT, 0x90170110, "\x04")), "Speaker") { return 88 }
+    if !same(codecs.analogName(card.widget(6, PIN, PIN_OUT, 0x0221401F, "\x04")), "Headphones") || codecs.analogName(card.widget(6, PIN, PIN_OUT, 0x014B1180, "\x04")).length != 0 { return 89 }
+    // The format words (snd_hdac_stream_format_bits' table,
+    // sound/hda/hdac_device.c:701-760: 48000 is base 48 kHz, 44100 sets
+    // bit 14, 16 bits is 1 in bits 4 to 6, the channels less one).
+    if codecs.formatWord(48000, 2, 16) != 0x0011 || codecs.formatWord(44100, 2, 16) != 0x4011 { return 19 }
+    if codecs.formatWord(96000, 2, 16) != 0x0811 || codecs.formatWord(32000, 2, 16) != 0x0A11 { return 20 }
+    if codecs.formatWord(48000, 2, 24) != 0 || codecs.formatWord(12345, 2, 16) != 0 || codecs.formatWord(48000, 0, 16) != 0 { return 21 }
+    // A way's verbs: pin 6 (with an external amplifier) <- selector 5
+    // (inputs 3 and 4, an input amplifier) <- mixer 4 (an output
+    // amplifier of its own: 0 dB at step 0x17 of 0x1f) <- converter 2
+    // (the group's amplifier: no steps).
+    var way: [5]codecs.Widget = undefined
+    way[0] = card.widget(2, CONVERTER | codecs.WCAP_OUT_AMP, 0, 0, "")
+    way[1] = card.widget(3, MIXER, 0, 0, "\x09")
+    way[2] = card.widget(4, MIXER | codecs.WCAP_OUT_AMP | codecs.WCAP_AMP_OVRD, 0, 0, "\x02")
+    way[3] = card.widget(5, SELECTOR | codecs.WCAP_IN_AMP, 0, 0, "\x03\x04")
+    way[4] = card.widget(6, PIN, PIN_OUT | codecs.PINCAP_EAPD, LINE_OUT, "\x05")
+    const ampOut = [_]u32{ 0, 0, 0x80051F17, 0, 0 }
+    const ampIn = [_]u32{ 0, 0, 0, 0x00270300, 0 }
+    if codecs.paths(way[0..], paths[0..]) != 1 || paths[0].converter != 2 || paths[0].pin != 6 { return 22 }
+    var verbs: [16]u32 = undefined
+    const expected = [_]u32{
+        // The selector: its second input, that input's amplifier open.
+        0x00570101, 0x00537100,
+        // The mixer: its first input (a mixer is told no choice), its
+        // output amplifier at 0 dB.
+        0x0043B017,
+        // The converter's amplifier, the pin's output and its external
+        // amplifier.
+        0x0023B000, 0x00670740, 0x00670C02
+    }
+    count = codecs.enableVerbs(way[0..], paths[0], ampOut[0..], ampIn[0..], verbs[0..])
+    if count != expected.length { return 23 }
+    var k: usize = 0
+    while k < count {
+        if verbs[k] != expected[k] { return 24 }
+        k += 1
+    }
+    // More verbs than places: the count says so, nothing is written
+    // beyond them.
+    verbs[2] = 0xAAAAAAAA
+    if codecs.enableVerbs(way[0..], paths[0], ampOut[0..], ampIn[0..], verbs[0..2]) != expected.length || verbs[2] != 0xAAAAAAAA { return 25 }
+    // The stream's verbs: the tag in the high four bits, then the
+    // format; and none.
+    if codecs.streamVerbs(paths[0], 5, 0x0011, verbs[0..]) != 2 || verbs[0] != 0x00270650 || verbs[1] != 0x00220011 { return 26 }
+    if codecs.stopVerbs(paths[0], verbs[0..]) != 2 || verbs[0] != 0x00270600 || verbs[1] != 0x00220000 { return 27 }
+    return 0
+}
+
+// ---- The controller.
+
+// The driver's steps as the machine takes them, `ticks` times: the
+// interrupt when the controller raises one, the tick, 10 milliseconds.
+fn run(ticks: usize) -> void {
+    var k: usize = 0
+    while k < ticks {
+        if card.pending() { hda.interrupted() }
+        hda.tick()
+        device_memory.pass(10)
+        k += 1
+    }
+}
+
+// The card as after power-on and the driver with no controller, then
+// the card found.
+fn found(pci: usize, signalled: usize) -> usize {
+    card.reset()
+    hda.begin()
+    return hda.attach(pci, card.BASE, card.wire(), signalled)
+}
+
+// Every output there is ended, and the steps taken until the streams
+// are reset.
+fn ended() -> void {
+    var slot: usize = 0
+    while slot < sound.MAX_OUTPUTS {
+        hda.stopOutput(slot)
+        slot += 1
+    }
+    run(4)
+}
+
+fn stream(index: usize, offset: usize, width: usize) -> usize { return card.stream(index, offset, width) }
+fn running(index: usize) -> bool { return stream(index, card.SD_CTL, 1) & 0x2 != 0 }
+
+// `frames` frames more of the writer's into the slot: sound.write's
+// answer.
+fn write(slot: usize, frames: usize) -> isize {
+    var k: usize = 0
+    while k < frames {
+        const number = writtenFrames + k + 1
+        bytes[k * 4] = @intCast(u8, number & 0xFF)
+        bytes[k * 4 + 1] = @intCast(u8, (number >> 8) & 0xFF)
+        bytes[k * 4 + 2] = @intCast(u8, (number >> 16) & 0xFF)
+        bytes[k * 4 + 3] = @intCast(u8, (number >> 24) & 0xFF)
+        k += 1
+    }
+    writtenFrames += frames
+    return sound.write(slot, &bytes, frames * 4)
+}
+
+// Whether entry `entry` of the stream's buffer holds the period that
+// begins with the writer's frame `first` (480 frames, or `frames`);
+// whether it is silence.
+fn holds(index: usize, entry: usize, first: usize) -> bool { return holdsFrames(index, entry, first, PERIOD / 4) }
+
+fn holdsFrames(index: usize, entry: usize, first: usize, frames: usize) -> bool {
+    const at = card.entryBytes(index, entry)
+    if at == null { return false }
+    const period = at.?
+    var k: usize = 0
+    while k < frames {
+        const number = first + k + 1
+        if @intCast(usize, period[k * 4]) != number & 0xFF || @intCast(usize, period[k * 4 + 1]) != (number >> 8) & 0xFF || @intCast(usize, period[k * 4 + 2]) != (number >> 16) & 0xFF || period[k * 4 + 3] != 0 { return false }
+        k += 1
+    }
+    return true
+}
+
+fn silent(index: usize, entry: usize) -> bool {
+    const at = card.entryBytes(index, entry)
+    if at == null { return false }
+    const period = at.?
+    var k: usize = 0
+    while k < PERIOD {
+        if period[k] != 0 { return false }
+        k += 1
+    }
+    return true
+}
+
+// The slot's record: its kind, and whether rate, channels, bits and
+// name are these.
+fn recorded(slot: usize, kind: sound.Kind, format: sound.Format, name: []const u8) -> bool {
+    if sound.record(slot, &said, sound.RECORD_BYTES) != sound.RECORD_BYTES { return false }
+    if word(4) != @intCast(usize, @intFromEnum(kind)) || word(8) != @intCast(usize, format.rate) || word(12) != @intCast(usize, format.channels) || word(16) != @intCast(usize, format.bits) || word(28) != name.length { return false }
+    var k: usize = 0
+    while k < name.length {
+        if said[64 + k] != name[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn word(at: usize) -> usize { return @intCast(usize, said[at]) | (@intCast(usize, said[at + 1]) << 8) | (@intCast(usize, said[at + 2]) << 16) | (@intCast(usize, said[at + 3]) << 24) }
+// The frames played and the underruns the slot's record says.
+fn played(slot: usize) -> usize {
+    _ = sound.record(slot, &said, sound.RECORD_BYTES)
+    return word(32)
+}
+fn underruns(slot: usize) -> usize {
+    _ = sound.record(slot, &said, sound.RECORD_BYTES)
+    return word(40)
+}
+
+// The place of a verb among those the codec was sent, from `from` on;
+// card.VERBS when it was not sent.
+fn verbAt(verb: u32, from: usize) -> usize {
+    var k = from
+    while k < card.verbCount && k < card.VERBS {
+        if card.verbs[k] == verb { return k }
+        k += 1
+    }
+    return card.VERBS
+}
+
+// The stream descriptor `index` as an output's is set up: the tag, the
+// format word, a buffer of four periods and a list of four entries, a
+// period each (480 frames; `setUpOf`: `period` bytes) with an interrupt
+// after it, in pages the driver holds.
+fn setUp(index: usize, format: usize) -> bool { return setUpOf(index, format, PERIOD) }
+
+fn setUpOf(index: usize, format: usize, period: usize) -> bool {
+    if (stream(index, card.SD_CTL, 4) >> 20) & 0xF != index + 1 { return false }
+    if stream(index, card.SD_FORMAT, 2) != format || stream(index, card.SD_CBL, 4) != 4 * period || stream(index, card.SD_LVI, 2) != 3 { return false }
+    // The list is a page of its own.
+    if stream(index, card.SD_BDLPL, 4) & 0xFFF != 0 { return false }
+    var entry: usize = 0
+    while entry < 4 {
+        const at = card.entryBytes(index, entry)
+        if at == null || card.entryLength(index, entry) != period || !card.entryInterrupts(index, entry) { return false }
+        // No entry across two pages, no two entries in the same bytes.
+        const here = @intFromPtr(at.?)
+        if here / 4096 != (here + period - 1) / 4096 { return false }
+        var other: usize = 0
+        while other < entry {
+            const there = @intFromPtr(card.entryBytes(index, other).?)
+            if here < there + period && there < here + period { return false }
+            other += 1
+        }
+        entry += 1
+    }
+    return true
+}
+
+// QEMU's card on a board, with an interrupt: 30 to 79.
+fn boardChecks() -> u8 {
+    card.qemuOutput()
+    const frames = memory.allFrames()
+    var from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 30 }
+    // What probe does after it found the controllers.
+    if !hda.settle(3000) { return 31 }
+    if !device_memory.logged(from, "hda: controller 00:1b.0 (4 output streams, interrupts by MSI), 1 codec\n") { return 32 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 (0x1af40012): 2 widgets, 1 output\n") { return 33 }
+    if hda.controllerAt(BOARD) != 0 || hda.controllerAt(RADEON) != sound.NONE || hda.controllerAt(BOARD + 0x100) != sound.NONE { return 34 }
+    if hda.pins(0, pins[0..]) != 1 || hda.pins(1, pins[0..]) != 0 || hda.pins(sound.NONE, pins[0..]) != 0 { return 35 }
+    if pins[0].codec != 0 || pins[0].pin != 3 || pins[0].converter != 2 || pins[0].digital || !pins[0].present || pins[0].eldValid { return 36 }
+    // The rings run with an interrupt a response, unsolicited responses
+    // are taken, the controller's interrupt is on.
+    if card.register(card.CORBCTL, 1) != 0x2 || card.register(card.RIRBCTL, 1) != 0x3 || card.register(card.RINTCNT, 2) != 1 { return 37 }
+    if card.register(card.GCTL, 4) != 0x101 || card.register(card.INTCTL, 4) != 0xC0000000 { return 38 }
+    // The analog output: a slot, a stream descriptor (the first output
+    // one), the way's verbs; nobody writes, so it does not run.
+    const slot: usize = 0
+    if !sound.present(slot) || !recorded(slot, sound.Kind.analog, STEREO, "Line out") || sound.present(1) { return 39 }
+    if !setUp(FIRST, 0x0011) || running(FIRST) || card.resets[FIRST] != 1 { return 40 }
+    // (The converter's amplifier at its 0 dB step 0x4a, the pin's output
+    // on, stream 5 from channel 0, the format.)
+    const amplifier = verbAt(0x0023B04A, 0)
+    const enable = verbAt(0x00370740, 0)
+    const tag = verbAt(0x00270650, 0)
+    const format = verbAt(0x00220011, 0)
+    if amplifier == card.VERBS || enable == card.VERBS || tag == card.VERBS || format == card.VERBS || tag > format { return 41 }
+    // The walk asked a widget only for what it has: the converter for no
+    // pin capabilities, the pin (which cannot tell) for no sense.
+    if card.sent(0x002F000C, 0) || card.sent(0x003F0900, 0) || !card.sent(0x003F000C, 0) || !card.sent(0x003F1C00, 0) || !card.sent(0x003F0200, 0) { return 42 }
+    var k: usize = 1
+    while k < 8 {
+        if k != FIRST && card.resets[k] != 0 { return 43 }
+        k += 1
+    }
+    // Ticks with nobody writing: nothing moves.
+    var writes = card.written
+    run(3)
+    if card.writesTo(card.SD + card.SD_EACH * FIRST, writes) != 0 || running(FIRST) { return 44 }
+
+    // A writer: a period written, the stream runs (its interrupts on,
+    // the controller's for it too) on a buffer of silence.
+    if !sound.hold(slot) { return 45 }
+    writtenFrames = 0
+    if write(slot, 480) != 1920 { return 46 }
+    writes = card.written
+    run(1)
+    if !running(FIRST) || stream(FIRST, card.SD_CTL, 1) & 0x1C != 0x1C || card.register(card.INTCTL, 4) != 0xC0000010 { return 47 }
+    // The start's order: the stream's bit in SSYNC, the run bit with the
+    // interrupt enables (a write of the low byte alone), SSYNC clear
+    // again.
+    const hold = card.writeOf(card.SSYNC, 0x10, writes)
+    const go = card.writeOf(card.SD + card.SD_EACH * FIRST, 0x1E, writes)
+    const free = card.writeOf(card.SSYNC, 0, writes)
+    if hold == card.WRITES || go == card.WRITES || free == card.WRITES || hold > go || go > free || card.writtenWide[go] != 1 { return 192 }
+    if !silent(FIRST, 0) || !silent(FIRST, 1) || !silent(FIRST, 2) || !silent(FIRST, 3) { return 48 }
+    // The first entry was played: the interrupt, and the buffer holds
+    // the frames written, in that entry; the status is taken.
+    if !card.complete(FIRST) || !card.pending() { return 49 }
+    hda.interrupted()
+    if !holds(FIRST, 0, 0) || !silent(FIRST, 1) || !silent(FIRST, 2) || !silent(FIRST, 3) { return 50 }
+    if card.pending() || stream(FIRST, card.SD_STS, 1) & 0x1C != 0 || !running(FIRST) { return 51 }
+    // The next completion: exactly one entry is filled again.
+    if write(slot, 480) != 1920 { return 52 }
+    if !card.complete(FIRST) { return 53 }
+    hda.interrupted()
+    if !holds(FIRST, 0, 0) || !holds(FIRST, 1, 480) || !silent(FIRST, 2) || !silent(FIRST, 3) { return 54 }
+    if played(slot) != 960 || underruns(slot) != 0 { return 55 }
+    // An interrupt with nothing played, and a tick: no entry is touched.
+    hda.interrupted()
+    hda.tick()
+    if played(slot) != 960 || !silent(FIRST, 2) { return 56 }
+    // An entry played and no interrupt came: the tick fills it.
+    if write(slot, 480) != 1920 || !card.complete(FIRST) { return 57 }
+    hda.tick()
+    if !holds(FIRST, 2, 960) || !silent(FIRST, 3) || stream(FIRST, card.SD_STS, 1) & 0x1C != 0 || played(slot) != 1440 { return 58 }
+    // Two entries played between two looks (the last one and, the
+    // position at the buffer's start again, the first): both filled.
+    if write(slot, 960) != 3840 || !card.complete(FIRST) || !card.complete(FIRST) { return 59 }
+    if stream(FIRST, card.SD_LPIB, 4) != PERIOD { return 60 }
+    hda.interrupted()
+    if !holds(FIRST, 3, 1440) || !holds(FIRST, 0, 1920) || !holds(FIRST, 1, 480) || !holds(FIRST, 2, 960) || played(slot) != 2400 { return 61 }
+    // The writer is late: silence in the entry, one underrun; half a
+    // period: its frames, then silence, one more.
+    if !card.complete(FIRST) { return 62 }
+    hda.interrupted()
+    if !silent(FIRST, 1) || underruns(slot) != 1 || !running(FIRST) { return 63 }
+    if write(slot, 240) != 960 || !card.complete(FIRST) { return 64 }
+    hda.interrupted()
+    const half = card.entryBytes(FIRST, 2).?
+    if half[0] != 0x61 || half[1] != 0x09 || half[959] != 0 || half[956] != 0x50 || half[957] != 0x0A || half[960] != 0 || half[1919] != 0 || underruns(slot) <= 1 || played(slot) != 2640 { return 65 }
+
+    // The writer lets go with a period in the buffer still to play: the
+    // stream goes on until four entries were filled with nothing of a
+    // writer's, then stops and is set up again.
+    if write(slot, 480) != 1920 || !card.complete(FIRST) { return 66 }
+    hda.interrupted()
+    if !holds(FIRST, 3, 2640) { return 67 }
+    sound.release(slot)
+    var quiet: usize = 0
+    while quiet < 3 {
+        if !card.complete(FIRST) { return 68 }
+        hda.interrupted()
+        if !running(FIRST) { return 69 }
+        quiet += 1
+    }
+    // (The entry with the writer's last period is the one played now.)
+    if !holds(FIRST, 3, 2640) || stream(FIRST, card.SD_LPIB, 4) != 3 * PERIOD { return 70 }
+    if !card.complete(FIRST) { return 71 }
+    hda.interrupted()
+    if running(FIRST) || card.resets[FIRST] != 2 { return 72 }
+    run(2)
+    if !setUp(FIRST, 0x0011) || running(FIRST) || card.register(card.INTCTL, 4) != 0xC0000000 || !sound.present(slot) { return 73 }
+    // The next writer: the stream runs again, from silence.
+    if !sound.hold(slot) { return 74 }
+    writtenFrames = 0
+    if write(slot, 480) != 1920 { return 75 }
+    run(1)
+    if !running(FIRST) || !silent(FIRST, 0) || !silent(FIRST, 3) || stream(FIRST, card.SD_LPIB, 4) != 0 { return 76 }
+    if !card.complete(FIRST) { return 77 }
+    hda.interrupted()
+    if !holds(FIRST, 0, 0) { return 78 }
+
+    // stopOutput while it runs: the device is gone at once, the stream
+    // stopped and reset, the converter without a stream, the pages back.
+    const held = frames.freeBytes()
+    from = card.verbCount
+    writes = card.written
+    const second = card.entryBytes(FIRST, 1).?
+    hda.stopOutput(slot)
+    if sound.present(slot) || running(FIRST) || card.resets[FIRST] != 3 { return 79 }
+    if write(slot, 480) >= 0 { return 80 }
+    // The slot is another device's at once, with a writer of its own.
+    // An interrupt of the old stream that was still on its way, and the
+    // ticks while the stream is reset, take none of that writer's
+    // frames, and nothing is written into the buffer the stream had.
+    sound.release(slot)
+    if sound.add(sound.Kind.usb, "Another", STEREO) != slot || !sound.hold(slot) || write(slot, 480) != 1920 { return 248 }
+    hda.interrupted()
+    hda.tick()
+    hda.interrupted()
+    hda.tick()
+    if played(slot) != 0 || underruns(slot) != 0 { return 249 }
+    var b: usize = 0
+    while b < PERIOD {
+        if second[b] != 0 { return 250 }
+        b += 1
+    }
+    sound.release(slot)
+    sound.remove(slot)
+    run(3)
+    if stream(FIRST, card.SD_CTL, 4) != 0 || stream(FIRST, card.SD_BDLPL, 4) != 0 || stream(FIRST, card.SD_BDLPU, 4) != 0 || card.register(card.INTCTL, 4) != 0xC0000000 { return 81 }
+    const untag = verbAt(0x00270600, from)
+    if untag == card.VERBS || verbAt(0x00220000, from) == card.VERBS { return 82 }
+    if frames.freeBytes() != held + 3 * 4096 { return 83 }
+    sound.release(slot)
+    // Ended twice, a slot that is no output of the driver's, no slot:
+    // nothing.
+    writes = card.written
+    hda.stopOutput(slot)
+    hda.stopOutput(5)
+    hda.stopOutput(sound.NONE)
+    run(2)
+    if card.written != writes || frames.freeBytes() != held + 3 * 4096 { return 84 }
+    // The pin started again, by hand: the same stream descriptor.
+    const again = hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO)
+    if again == sound.NONE || again == hda.BUSY || !sound.present(again) { return 85 }
+    run(2)
+    if !setUp(FIRST, 0x0011) || card.resets[FIRST] != 4 || frames.freeBytes() != held { return 86 }
+    // Ended and started at once (a mode change does that): the pin's old
+    // stream is still being reset, the answer is BUSY, which is no slot
+    // and not NONE, and nothing is written or taken for it. While the
+    // pin is started, without an end: NONE. A step later the reset is
+    // through (this controller drops the bit at once) and the same call
+    // gets its slot.
+    if hda.BUSY == sound.NONE || hda.BUSY < sound.MAX_OUTPUTS { return 241 }
+    if hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO) != sound.NONE { return 242 }
+    hda.stopOutput(again)
+    writes = card.written
+    from = card.verbCount
+    const taken = frames.freeBytes()
+    if hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO) != hda.BUSY { return 243 }
+    if card.written != writes || frames.freeBytes() != taken || sound.present(again) { return 244 }
+    // (A node that is no output is NONE meanwhile too, not BUSY.)
+    if hda.startOutput(0, 0, 2, sound.Kind.analog, "Line out", STEREO) != sound.NONE { return 245 }
+    run(1)
+    const third = hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO)
+    if third == sound.NONE || third == hda.BUSY || !sound.present(third) { return 246 }
+    run(2)
+    if !setUp(FIRST, 0x0011) || card.resets[FIRST] != 6 || frames.freeBytes() != held { return 247 }
+    ended()
+    if sound.present(third) || frames.freeBytes() != held + 3 * 4096 { return 87 }
+    return 0
+}
+
+// The Radeon's codec, revision 3, behind a controller with an interrupt:
+// 90 to 139.
+fn radeonChecks() -> u8 {
+    card.radeon(0x00100300)
+    card.sense = codecs.PINSENSE_PRESENCE | codecs.PINSENSE_ELDV
+    const frames = memory.allFrames()
+    const from = console.logLength()
+    if found(RADEON, Pci.BY_MSI) != 0 { return 90 }
+    run(12)
+    if !device_memory.logged(from, "hda: controller 01:00.1 (4 output streams, interrupts by MSI), 1 codec\n") { return 91 }
+    if !device_memory.logged(from, "hda: codec 0 of 01:00.1 (0x1002aa01): 12 widgets, 6 outputs\n") { return 92 }
+    // Nothing is started by itself: no slot, no stream touched.
+    var k: usize = 0
+    while k < sound.MAX_OUTPUTS {
+        if sound.present(k) || card.resets[k] != 0 { return 93 }
+        k += 1
+    }
+    if hda.controllerAt(RADEON) != 0 || hda.pins(0, pins[0..]) != 6 { return 94 }
+    k = 0
+    while k < 6 {
+        if pins[k].codec != 0 || @intCast(usize, pins[k].pin) != 3 + 2 * k || @intCast(usize, pins[k].converter) != 2 + 2 * k || !pins[k].digital || !pins[k].present || !pins[k].eldValid { return 95 }
+        // Each pin asked what is plugged in, and told to say when that
+        // changes, with its output's number + 1 as the tag.
+        const pin = @intCast(u32, 3 + 2 * k) << 20
+        if !card.sent(pin | 0xF0900, 0) || !card.sent(pin | 0x70880 | @intCast(u32, k + 1), 0) { return 96 }
+        k += 1
+    }
+    // Fewer places than outputs.
+    if hda.pins(0, pins[0..2]) != 2 { return 97 }
+
+    // The second pin as an HDMI output.
+    const held = frames.freeBytes()
+    var verbs = card.verbCount
+    const hdmi = hda.startOutput(0, 0, 5, sound.Kind.hdmi, "DELL U2720Q", STEREO)
+    if hdmi == sound.NONE || !recorded(hdmi, sound.Kind.hdmi, STEREO, "DELL U2720Q") || frames.freeBytes() != held - 3 * 4096 { return 98 }
+    run(3)
+    if !setUp(FIRST, 0x0011) || running(FIRST) || card.resets[FIRST] != 1 { return 99 }
+    // The verbs, in their order, and no other: the converter's
+    // transmission on, the pin's output on, the stream's tag and the
+    // format. (What Linux's patch_atihdmi sends such a codec besides,
+    // patch_hdmi.c:4088-4402, is not this driver's yet: none of the
+    // verbs 0x770 to 0x789 and 0xf7c goes out.)
+    const expected = [_]u32{ 0x00470D01, 0x00570740, 0x00470650, 0x00420011 }
+    if card.verbCount != verbs + expected.length { return 100 }
+    k = 0
+    while k < expected.length {
+        if card.verbs[verbs + k] != expected[k] { return 131 }
+        k += 1
+    }
+    k = 0
+    while k < card.verbCount {
+        const verb = (card.verbs[k] >> 8) & 0xFFF
+        if (verb >= 0x770 && verb <= 0x789) || verb == 0xF7C { return 101 }
+        k += 1
+    }
+
+    // Three more: every output stream descriptor is taken.
+    const first = hda.startOutput(0, 0, 3, sound.Kind.displayport, "A", STEREO)
+    const third = hda.startOutput(0, 0, 7, sound.Kind.displayport, "B", sound.Format.{ .rate = 44100, .channels = 2, .bits = 16 })
+    const fourth = hda.startOutput(0, 0, 9, sound.Kind.hdmi, "C", STEREO)
+    if first == sound.NONE || third == sound.NONE || fourth == sound.NONE || first == third || third == fourth || first == fourth || first == hdmi { return 102 }
+    run(3)
+    // (At 44100 Hz a period is 448 frames, 1792 bytes: the 441 of 10
+    // milliseconds, up to the next length that is a multiple of 128
+    // bytes.)
+    if !setUp(FIRST + 1, 0x0011) || !setUpOf(FIRST + 2, 0x4011, 1792) || !setUp(FIRST + 3, 0x0011) || !recorded(first, sound.Kind.displayport, STEREO, "A") { return 103 }
+    if !card.sent(0x00270660, verbs) || !card.sent(0x00670670, verbs) || !card.sent(0x00624011, verbs) || !card.sent(0x00870680, verbs) { return 104 }
+    // Its writer: 448 frames an entry.
+    if !sound.hold(third) { return 193 }
+    writtenFrames = 0
+    if write(third, 480) != 1920 { return 194 }
+    run(1)
+    if !running(FIRST + 2) || !card.complete(FIRST + 2) { return 195 }
+    hda.interrupted()
+    if !holdsFrames(FIRST + 2, 0, 0, 448) || stream(FIRST + 2, card.SD_LPIB, 4) != 1792 || played(third) != 448 || underruns(third) != 0 { return 196 }
+    const tail = card.entryBytes(FIRST + 2, 0).?
+    if tail[1792] != 0 || tail[1793] != 0 { return 197 }
+    sound.release(third)
+    // A fifth: sound.NONE, and nothing is written anywhere.
+    var writes = card.written
+    verbs = card.verbCount
+    const free = frames.freeBytes()
+    if hda.startOutput(0, 0, 11, sound.Kind.hdmi, "D", STEREO) != sound.NONE { return 105 }
+    run(2)
+    if card.written != writes || card.verbCount != verbs || frames.freeBytes() != free { return 106 }
+    k = 0
+    var slots: usize = 0
+    while k < sound.MAX_OUTPUTS {
+        if sound.present(k) { slots += 1 }
+        k += 1
+    }
+    if slots != 4 { return 107 }
+    // One ended: its stream descriptor is the next output's.
+    hda.stopOutput(third)
+    run(3)
+    if sound.present(third) || !card.sent(0x00670600, verbs) || frames.freeBytes() != free + 3 * 4096 { return 108 }
+    // What cannot be started: a pin that is started, a node that is no
+    // output, a format without a word or with other frames, one whose
+    // period is more than half a page, a controller that is not there.
+    // Nothing is written for any of them.
+    writes = card.written
+    verbs = card.verbCount
+    if hda.startOutput(0, 0, 5, sound.Kind.hdmi, "E", STEREO) != sound.NONE { return 109 }
+    if hda.startOutput(0, 0, 4, sound.Kind.hdmi, "E", STEREO) != sound.NONE || hda.startOutput(0, 0, 99, sound.Kind.hdmi, "E", STEREO) != sound.NONE { return 110 }
+    if hda.startOutput(0, 0, 11, sound.Kind.hdmi, "E", sound.Format.{ .rate = 48000, .channels = 2, .bits = 24 }) != sound.NONE { return 111 }
+    if hda.startOutput(0, 0, 11, sound.Kind.hdmi, "E", sound.Format.{ .rate = 48000, .channels = 1, .bits = 16 }) != sound.NONE { return 112 }
+    if hda.startOutput(0, 0, 11, sound.Kind.hdmi, "E", sound.Format.{ .rate = 12345, .channels = 2, .bits = 16 }) != sound.NONE { return 113 }
+    if hda.startOutput(0, 0, 11, sound.Kind.hdmi, "E", sound.Format.{ .rate = 96000, .channels = 2, .bits = 16 }) != sound.NONE { return 198 }
+    if hda.startOutput(1, 0, 11, sound.Kind.hdmi, "E", STEREO) != sound.NONE || hda.startOutput(sound.NONE, 0, 11, sound.Kind.hdmi, "E", STEREO) != sound.NONE { return 114 }
+    // A codec that is not on the link.
+    if hda.startOutput(0, 1, 11, sound.Kind.hdmi, "E", STEREO) != sound.NONE || hda.startOutput(0, 15, 11, sound.Kind.hdmi, "E", STEREO) != sound.NONE { return 132 }
+    run(1)
+    if card.written != writes || card.verbCount != verbs || frames.freeBytes() != free + 3 * 4096 { return 115 }
+    const sixth = hda.startOutput(0, 0, 13, sound.Kind.displayport, "F", STEREO)
+    if sixth == sound.NONE { return 116 }
+    run(3)
+    if !setUp(FIRST + 2, 0x0011) || !card.sent(0x00C70670, verbs) || card.resets[FIRST + 2] != 3 { return 117 }
+
+    // Each stream runs for its own writer.
+    if !sound.hold(fourth) { return 118 }
+    writtenFrames = 0
+    if write(fourth, 480) != 1920 { return 119 }
+    run(1)
+    if !running(FIRST + 3) || running(FIRST) || running(FIRST + 1) || running(FIRST + 2) || card.register(card.INTCTL, 4) != 0xC0000080 { return 120 }
+    if !card.complete(FIRST + 3) || !card.pending() { return 121 }
+    hda.interrupted()
+    if !holds(FIRST + 3, 0, 0) || card.pending() || played(fourth) != 480 || played(first) != 0 { return 122 }
+    // A stream of another's that says it completed is not this writer's
+    // (nothing runs there: the card refuses).
+    if card.complete(FIRST) { return 123 }
+
+    // The plug of the fourth output pulled: the codec says so, the pin is
+    // asked, pins says what it answered; the others are as they were.
+    card.sense = 0
+    verbs = card.verbCount
+    card.unsolicited(4)
+    if !card.pending() { return 124 }
+    hda.interrupted()
+    run(1)
+    if !card.sent(0x009F0900, verbs) || card.verbCount != verbs + 1 { return 125 }
+    if hda.pins(0, pins[0..]) != 6 || pins[3].present || pins[3].eldValid || !pins[2].present || !pins[4].eldValid { return 126 }
+    // A tag that is no output's, and one from a codec that is not there:
+    // nothing is asked.
+    card.unsolicited(9)
+    card.unsolicited(0)
+    hda.interrupted()
+    run(1)
+    if card.verbCount != verbs + 1 || card.pending() { return 127 }
+    // Plugged in again.
+    card.sense = codecs.PINSENSE_PRESENCE
+    card.unsolicited(4)
+    hda.interrupted()
+    run(1)
+    if hda.pins(0, pins[0..]) != 6 || !pins[3].present || pins[3].eldValid { return 128 }
+
+    ended()
+    k = 0
+    while k < sound.MAX_OUTPUTS {
+        if sound.present(k) || running(k) { return 129 }
+        k += 1
+    }
+    if frames.freeBytes() != held { return 130 }
+    sound.release(fourth)
+    return 0
+}
+
+// A controller without rings and without an interrupt, the Radeon's
+// codec before revision 3: 140 to 159.
+fn plainChecks() -> u8 {
+    card.radeon(0x00100200)
+    card.sense = codecs.PINSENSE_PRESENCE
+    card.rings = false
+    card.outputs = 1
+    card.inputs = 0
+    const from = console.logLength()
+    if found(RADEON, 0) != 0 { return 140 }
+    run(12)
+    // The first verb went into the ring; nothing came of it yet.
+    if !device_memory.logged(from, "hda: controller 01:00.1 (1 output stream, polled), 1 codec\n") || device_memory.logged(from, "hda: codec") { return 141 }
+    if card.writesTo(card.CORBWP, 0) != 2 || card.verbCount != 0 { return 142 }
+    // A second later: by the immediate registers from here on.
+    run(100)
+    if !device_memory.logged(from, "hda: controller 01:00.1 answers no verb through its rings: immediate commands\n") { return 143 }
+    if !device_memory.logged(from, "hda: codec 0 of 01:00.1 (0x1002aa01): 12 widgets, 6 outputs\n") { return 199 }
+    // No interrupt is enabled, nothing more went through a ring.
+    if card.register(card.INTCTL, 4) != 0 || card.writesTo(card.CORBWP, 0) != 2 || card.register(card.CORBCTL, 1) != 0 { return 144 }
+    if hda.pins(0, pins[0..]) != 6 || pins[5].pin != 13 || pins[5].converter != 12 || !pins[5].present || pins[5].eldValid { return 145 }
+    // The walk read each pin's list.
+    if !card.sent(0x003F000E, 0) || !card.sent(0x003F0200, 0) || !card.sent(0x00DF0200, 0) { return 146 }
+    // The last pin started: the one stream descriptor (number 0, tag 1),
+    // the general verbs.
+    const verbs = card.verbCount
+    const slot = hda.startOutput(0, 0, 13, sound.Kind.displayport, "Beamer", STEREO)
+    if slot == sound.NONE { return 147 }
+    run(3)
+    if !setUp(0, 0x0011) || running(0) { return 148 }
+    const expected = [_]u32{ 0x00C70D01, 0x00D70740, 0x00C70610, 0x00C20011 }
+    if card.verbCount != verbs + expected.length { return 149 }
+    var k: usize = 0
+    while k < expected.length {
+        if card.verbs[verbs + k] != expected[k] { return 158 }
+        k += 1
+    }
+    // One stream descriptor: no second output.
+    if hda.startOutput(0, 0, 3, sound.Kind.hdmi, "X", STEREO) != sound.NONE { return 150 }
+    // A writer, and the tick alone: the stream runs, the entry played is
+    // filled, the status taken.
+    if !sound.hold(slot) { return 151 }
+    writtenFrames = 0
+    if write(slot, 960) != 3840 { return 152 }
+    hda.tick()
+    if !running(0) || card.pending() { return 153 }
+    if !card.complete(0) || card.pending() { return 154 }
+    hda.interrupted()
+    if !silent(0, 0) { return 155 }
+    hda.tick()
+    if !holds(0, 0, 0) || !silent(0, 1) || stream(0, card.SD_STS, 1) & 0x1C != 0 { return 156 }
+    ended()
+    if sound.present(slot) || running(0) || stream(0, card.SD_CTL, 4) != 0 { return 157 }
+    sound.release(slot)
+    card.rings = true
+    card.outputs = 4
+    card.inputs = 4
+    return 0
+}
+
+// A controller that holds a stream back while its bit in SSYNC is set,
+// and whose FIFO takes its time: 200 to 219.
+fn heldChecks() -> u8 {
+    card.qemuOutput()
+    card.sync = true
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) { return 200 }
+    const slot: usize = 0
+    if !sound.present(slot) || !setUp(FIRST, 0x0011) || !sound.hold(slot) { return 201 }
+    writtenFrames = 0
+    if write(slot, 480) != 1920 { return 202 }
+    // The FIFO is ready at once: held back, told to run and let go
+    // within the step.
+    var writes = card.written
+    hda.tick()
+    if !running(FIRST) || card.register(card.SSYNC, 4) != 0 || card.writeOf(card.SSYNC, 0x10, writes) == card.WRITES { return 203 }
+    if !card.complete(FIRST) { return 204 }
+    hda.interrupted()
+    if !holds(FIRST, 0, 0) { return 205 }
+    // The writer lets go, the stream plays out and stops.
+    sound.release(slot)
+    var k: usize = 0
+    while k < 4 {
+        if !card.complete(FIRST) { return 206 }
+        hda.interrupted()
+        k += 1
+    }
+    run(2)
+    if running(FIRST) || !setUp(FIRST, 0x0011) { return 207 }
+
+    // A FIFO that never says it is ready: the stream stays held back for
+    // the wait (20 milliseconds), nothing of the writer's is taken, then
+    // it is let go all the same.
+    card.fifoNever = true
+    if !sound.hold(slot) { return 208 }
+    writtenFrames = 0
+    if write(slot, 480) != 1920 { return 209 }
+    hda.tick()
+    if !running(FIRST) || card.register(card.SSYNC, 4) != 0x10 || card.complete(FIRST) { return 210 }
+    device_memory.pass(10)
+    hda.tick()
+    hda.interrupted()
+    if card.register(card.SSYNC, 4) != 0x10 || played(slot) != 0 { return 211 }
+    device_memory.pass(15)
+    hda.tick()
+    if card.register(card.SSYNC, 4) != 0 || !running(FIRST) || played(slot) != 0 || underruns(slot) != 0 { return 212 }
+    if !card.complete(FIRST) { return 213 }
+    hda.interrupted()
+    if !holds(FIRST, 0, 0) || underruns(slot) != 0 { return 214 }
+    sound.release(slot)
+    k = 0
+    while k < 4 {
+        if !card.complete(FIRST) { return 215 }
+        hda.interrupted()
+        k += 1
+    }
+    run(2)
+    if running(FIRST) { return 216 }
+    // Ended while it is held back: let go, stopped, reset.
+    if !sound.hold(slot) { return 217 }
+    if write(slot, 480) != 1920 { return 218 }
+    hda.tick()
+    if card.register(card.SSYNC, 4) != 0x10 || !running(FIRST) { return 219 }
+    const resets = card.resets[FIRST]
+    hda.stopOutput(slot)
+    if card.register(card.SSYNC, 4) != 0 || running(FIRST) || card.resets[FIRST] != resets + 1 || sound.present(slot) { return 220 }
+    run(3)
+    if stream(FIRST, card.SD_CTL, 4) != 0 || card.register(card.INTCTL, 4) != 0xC0000000 { return 221 }
+    sound.release(slot)
+    card.sync = false
+    card.fifoNever = false
+    return 0
+}
+
+// What goes wrong: 160 to 189.
+fn troubleChecks() -> u8 {
+    // Rings that run and answer nothing: after a second the verb goes
+    // out by the immediate registers, and all is as with rings.
+    card.qemuOutput()
+    card.deaf = true
+    var from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 160 }
+    run(10)
+    if device_memory.logged(from, "hda: codec") || !device_memory.logged(from, ", 1 codec\n") { return 161 }
+    run(100)
+    if !device_memory.logged(from, "hda: controller 00:1b.0 answers no verb through its rings: immediate commands\n") { return 162 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 (0x1af40012): 2 widgets, 1 output\n") { return 163 }
+    if card.register(card.CORBCTL, 1) != 0 || card.register(card.RIRBCTL, 1) != 0 { return 164 }
+    if hda.pins(0, pins[0..]) != 1 || !sound.present(0) || !setUp(FIRST, 0x0011) { return 165 }
+    // (The first verb went out twice: once each way.)
+    if card.verbs[0] != 0x000F0000 || card.verbs[1] != 0x000F0000 || card.verbs[2] != 0x000F0002 { return 166 }
+    card.deaf = false
+    ended()
+
+    // A function group that still says D3 the first three times it is
+    // asked: asked again, every 10 milliseconds, then walked.
+    card.sleepy = 3
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 167 }
+    run(3)
+    if device_memory.logged(from, "hda: codec") { return 168 }
+    run(6)
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 (0x1af40012): 2 widgets, 1 output\n") { return 169 }
+    var asked: usize = 0
+    var k: usize = 0
+    while k < card.verbCount {
+        if card.verbs[k] == 0x001F0500 { asked += 1 }
+        k += 1
+    }
+    if asked != 4 || card.sleepy != 0 || !card.sent(0x00170500, 0) { return 170 }
+    ended()
+    // One that never wakes: walked all the same once the wait is over.
+    card.sleepy = 1000
+    from = console.logLength()
+    if found(BOARD, 0) != 0 { return 171 }
+    run(30)
+    if device_memory.logged(from, "hda: codec") { return 172 }
+    run(40)
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 (0x1af40012): 2 widgets, 1 output\n") { return 173 }
+    card.sleepy = 0
+    ended()
+
+    // No codec on the link.
+    card.codecThere = false
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 174 }
+    if !hda.settle(3000) { return 175 }
+    if !device_memory.logged(from, "hda: controller 00:1b.0 (4 output streams, interrupts by MSI), 0 codecs\n") || device_memory.logged(from, "hda: codec") { return 176 }
+    if hda.pins(0, pins[0..]) != 0 || card.verbCount != 0 || hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO) != sound.NONE || sound.present(0) { return 177 }
+    card.codecThere = true
+
+    // A codec that answers its vendor with all ones (nothing there after
+    // all), and one without widgets.
+    card.qemuOutput()
+    card.vendor = 0xFFFFFFFF
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) { return 178 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 is not there\n") || hda.pins(0, pins[0..]) != 0 { return 179 }
+    card.qemuOutput()
+    card.widgetCount = 0
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) { return 180 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 has no widgets\n") || hda.pins(0, pins[0..]) != 0 || sound.present(0) { return 181 }
+
+    // A link that never leaves its reset: said after the wait, and left
+    // alone from then on.
+    card.qemuOutput()
+    card.stuck = true
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 182 }
+    run(5)
+    if device_memory.logged(from, "hda: controller") { return 183 }
+    run(10)
+    if !device_memory.logged(from, "hda: controller 00:1b.0 does not leave its reset\n") { return 184 }
+    const writes = card.written
+    run(5)
+    hda.interrupted()
+    if card.written != writes || hda.pins(0, pins[0..]) != 0 || hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO) != sound.NONE { return 185 }
+    if hda.controllerAt(BOARD) != 0 || !hda.settle(100) { return 186 }
+    card.stuck = false
+
+    // A controller that takes addresses of 32 bits where every frame is
+    // above them (this program's all are: its memory is nowhere near
+    // where the kernel's view would have the first 4 GiB): not driven,
+    // which the log says, and no page kept.
+    card.wide = false
+    const frames = memory.allFrames()
+    const page = frames.allocate()
+    frames.free(page)
+    if page >> 32 == 0 { return 251 }
+    var free = frames.freeBytes()
+    from = console.logLength()
+    const narrow = found(BOARD, Pci.BY_MSI)
+    card.wide = true
+    if narrow != sound.NONE || !device_memory.logged(from, "hda: controller 00:1b.0 takes no frame above 4 GiB and none below was to be had: it is not driven\n") { return 187 }
+    if frames.freeBytes() != free || hda.controllerAt(BOARD) != sound.NONE { return 188 }
+    // The tick and the interrupt with no controller: nothing.
+    const before = card.written
+    run(2)
+    hda.interrupted()
+    if card.written != before { return 189 }
+
+    // A controller that is driven and then reaches no frame (its rings'
+    // page it has; the fixture has it say only now that it takes
+    // addresses of 32 bits): no output is started, which the log says,
+    // once; no page is kept, no slot taken, nothing written.
+    card.radeon(0x00100300)
+    from = console.logLength()
+    if found(RADEON, Pci.BY_MSI) != 0 { return 252 }
+    run(12)
+    if hda.pins(0, pins[0..]) != 6 { return 252 }
+    card.narrowed()
+    free = frames.freeBytes()
+    const wrote = card.written
+    const sent = card.verbCount
+    if hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO) != sound.NONE { return 253 }
+    if !device_memory.logged(from, "hda: controller 01:00.1 takes no frame above 4 GiB and none below was to be had: no output is started\n") { return 254 }
+    const length = console.logLength()
+    if hda.startOutput(0, 0, 5, sound.Kind.hdmi, "B", STEREO) != sound.NONE || console.logLength() != length { return 255 }
+    run(2)
+    if frames.freeBytes() != free || card.written != wrote || card.verbCount != sent || sound.present(0) { return 255 }
+    return 0
+}
+
+// A board's sound chip, with a pin a jack: 133 to 139.
+fn chipChecks() -> u8 {
+    card.board()
+    const from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) { return 133 }
+    // The pin that is wired to nothing is no output; the three others
+    // are.
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 (0x7ab1e001): 7 widgets, 3 outputs\n") { return 134 }
+    if hda.pins(0, pins[0..]) != 3 || pins[0].pin != 6 || pins[0].converter != 2 || pins[1].pin != 7 || pins[2].pin != 8 || pins[2].converter != 4 || pins[0].digital { return 135 }
+    // One of them is started by itself: the first in the nodes' order,
+    // the speaker, named so; the log says how many were left.
+    if !sound.present(0) || !recorded(0, sound.Kind.analog, STEREO, "Speaker") || sound.present(1) || sound.present(2) { return 136 }
+    if !setUp(FIRST, 0x0011) || card.resets[FIRST] != 1 || card.resets[FIRST + 1] != 0 || card.resets[FIRST + 2] != 0 { return 137 }
+    if !card.sent(0x00670740, 0) || card.sent(0x00570740, 0) || card.sent(0x00770740, 0) || card.sent(0x00870740, 0) { return 138 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0: 2 other analog outputs are not started\n") { return 139 }
+    // Whoever wants one of the others starts it.
+    const phones = hda.startOutput(0, 0, 7, sound.Kind.analog, "Headphones", STEREO)
+    if phones != 1 || !recorded(phones, sound.Kind.analog, STEREO, "Headphones") { return 159 }
+    ended()
+    return 0
+}
+
+// The immediate command register that says it is busy: 222 to 240.
+fn busyChecks() -> u8 {
+    // A controller without rings (immediate commands after the wait) and
+    // without an interrupt, the Radeon's codec walked.
+    card.radeon(0x00100300)
+    card.sense = codecs.PINSENSE_PRESENCE
+    card.rings = false
+    var from = console.logLength()
+    if found(RADEON, 0) != 0 { return 222 }
+    run(112)
+    if hda.pins(0, pins[0..]) != 6 { return 222 }
+    // Busy for a while with a start's verbs in line: its status is read
+    // once a step and no verb goes out; free again: they all go, and
+    // nothing was said.
+    card.busy = true
+    var verbs = card.verbCount
+    const slot = hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO)
+    if slot == sound.NONE { return 223 }
+    var reads = card.statusReads
+    hda.tick()
+    if card.statusReads != reads + 1 || card.verbCount != verbs { return 224 }
+    run(4)
+    if card.statusReads != reads + 5 || card.verbCount != verbs { return 225 }
+    card.busy = false
+    run(1)
+    if card.verbCount != verbs + 4 || card.verbs[verbs] != 0x00470D01 || card.verbs[verbs + 3] != 0x00420011 || device_memory.logged(from, "busy") { return 226 }
+    // It stays busy with an end's two verbs in line: nothing for the
+    // wait (a second), then the driver says so, once, and gives up a
+    // verb a step, still with one read of the status each.
+    card.busy = true
+    verbs = card.verbCount
+    from = console.logLength()
+    hda.stopOutput(slot)
+    run(100)
+    if device_memory.logged(from, "hda:") || card.verbCount != verbs { return 227 }
+    reads = card.statusReads
+    run(1)
+    if !device_memory.logged(from, "hda: controller 01:00.1: its immediate command register stays busy, the verbs in line are given up\n") || card.statusReads != reads + 1 { return 228 }
+    const length = console.logLength()
+    run(1)
+    if card.statusReads != reads + 2 { return 229 }
+    // Nothing is in line now: no further read, no further line.
+    run(3)
+    if card.statusReads != reads + 2 || console.logLength() != length || !hda.settle(100) { return 230 }
+    // Verbs that come while it is still busy are given up without a
+    // wait of their own, a step each, and that is said again.
+    from = console.logLength()
+    if hda.startOutput(0, 0, 9, sound.Kind.hdmi, "C", STEREO) == sound.NONE { return 238 }
+    run(1)
+    if !device_memory.logged(from, "hda: controller 01:00.1: its immediate command register stays busy, the verbs in line are given up\n") || card.statusReads != reads + 3 { return 239 }
+    run(5)
+    if card.statusReads != reads + 6 || card.verbCount != verbs || !hda.settle(100) { return 240 }
+    // Free again: what was given up does not go out late, and the driver
+    // goes on: the next output's verbs go, its stream is set up.
+    card.busy = false
+    run(2)
+    if card.verbCount != verbs { return 231 }
+    const next = hda.startOutput(0, 0, 7, sound.Kind.hdmi, "B", STEREO)
+    if next == sound.NONE { return 232 }
+    run(3)
+    if card.verbCount != verbs + 4 || card.verbs[verbs] != 0x00670D01 || !setUp(FIRST + 1, 0x0011) { return 233 }
+    ended()
+    sound.release(slot)
+
+    // Busy from the start, behind rings that answer nothing: the walk's
+    // first verb goes neither way. After the wait the codec's walk is
+    // given up and all is at rest.
+    card.qemuOutput()
+    card.rings = true
+    card.deaf = true
+    card.busy = true
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 234 }
+    run(110)
+    if !device_memory.logged(from, "hda: controller 00:1b.0 answers no verb through its rings: immediate commands\n") || device_memory.logged(from, "busy") { return 234 }
+    reads = card.statusReads
+    run(1)
+    hda.interrupted()
+    if card.statusReads != reads + 1 { return 235 }
+    run(100)
+    if !device_memory.logged(from, "hda: controller 00:1b.0: its immediate command register stays busy, the verbs in line are given up\n") { return 236 }
+    if !device_memory.logged(from, "hda: codec 0 of 00:1b.0 cannot be asked\n") || !hda.settle(100) || hda.pins(0, pins[0..]) != 0 || card.verbCount != 1 { return 237 }
+    card.deaf = false
+    card.busy = false
+    return 0
+}
+
+pub fn main() -> u8 {
+    const pure = pureChecks()
+    if pure != 0 { return pure }
+    if !device_memory.init() { return 28 }
+    const board = boardChecks()
+    if board != 0 { return board }
+    const radeon = radeonChecks()
+    if radeon != 0 { return radeon }
+    const plain = plainChecks()
+    if plain != 0 { return plain }
+    const held = heldChecks()
+    if held != 0 { return held }
+    const trouble = troubleChecks()
+    if trouble != 0 { return trouble }
+    const busy = busyChecks()
+    if busy != 0 { return busy }
+    const chip = chipChecks()
+    if chip != 0 { return chip }
+    // The card was read and written in the driver's pages only.
+    if card.strays != 0 { return 29 }
+    return 13
+}
