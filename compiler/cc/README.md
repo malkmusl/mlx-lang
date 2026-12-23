@@ -1166,7 +1166,9 @@ decltype(x)`; in a member template's signature it is seen), overloads
 of a name joined across bases by `using B::f...;`,
 exceptions (`try`, `throw` are refused),
 `constexpr` over classes, pointers or floating-point values,
-destruction of globals at exit, a diagnosis
+destruction of globals, static locals and the main thread's
+thread-local objects at exit, `new`, `delete` and virtual functions in a
+constant expression, a diagnosis
 of writing through const (`const int x; x = 2` and `mutable` pass:
 const chooses overloads and member functions only), a local class's member
 functions naming the function's locals or the class itself,
