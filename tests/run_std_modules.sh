@@ -65,6 +65,11 @@
 #                                       regular file up to a limit
 #   tests/662_png_text_inflate_limit_runtime.mlx  std.png.read: a zTXt
 #                                       text inflated up to the chunk limit
+#   tests/841_image_words_runtime.mlx   std.pixels, and header and
+#                                       decodeWords of std.png, std.jpeg
+#                                       and std.webp: sizes from the first
+#                                       bytes, words, reduced pictures,
+#                                       an animation's frames
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
@@ -565,6 +570,7 @@ run 365_png_decode_runtime "PNG images of each colour type, interlaced and trans
 run 691_png_icon_file_runtime "an icon read at a path another program names: only a regular file of icon size (not /dev/zero, a pipe or a huge file)"
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
+run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"

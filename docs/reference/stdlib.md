@@ -530,6 +530,37 @@ go through are checked against the system's libraries' pixels:
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
 
+A program that shows pictures from the net asks `std.png`, `std.jpeg` and
+`std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
+
+```mlx
+const jpeg = @import("std.jpeg")
+const raster = @import("std.pixels")
+
+// Of as many bytes as have come: known, more (are needed) or refused.
+var header: raster.Header = undefined
+if jpeg.header(&header, data, length, allocator) == raster.Look.known {
+    // header.width, header.height, header.orientation, header.animated
+}
+
+// The whole file, at half the size, as premultiplied words.
+var target: raster.Target = undefined
+target.width = header.width
+target.height = header.height
+target.shift = 1
+target.stride = raster.reduced(header.width, 1) * 4
+target.pixels = pixels
+const status = jpeg.decodeWords(&target, data, length, allocator)
+```
+
+`shift` is 0 (the picture as it is) to 3 (an eighth): JPEG's inverse DCT
+makes the smaller picture itself, WebP averages luma and chroma before
+they become colours, PNG and lossless WebP average the pixels. `rows`
+tells how many rows of the target are there: all of them, or fewer for a
+file that is damaged or cut short. `webp.Animation` gives an animation's
+frames as words one at a time, each decoded when `frameWords` asks for it.
+`tests/841_image_words_runtime.mlx` checks all of it.
+
 `std.png` (`std/src/png.mlx`) decodes PNG images into premultiplied ARGB
 words (`0xAARRGGBB`, the `wl_shm` and compositor convention), for icons
 and the like:

@@ -91,6 +91,14 @@ and the process around pictures: picture order counts, reference
 marking (sliding window and MMCO), the decoded picture buffer's slots
 and the output order (test 418 on WebKit's test.mp4). Frames only.
 
+`pixels.mlx` (`std.pixels`) works on rows of pixels several bytes at a
+time (red and blue swapped, premultiplied, looked up in a palette,
+averaged) and holds what `std.png`, `std.jpeg` and `std.webp` have in
+common for a program that shows pictures from the net: `header`, a
+file's size and orientation from as many bytes as there are, and
+`decodeWords`, its pixels as premultiplied words in the caller's memory,
+at 1/2, 1/4 or 1/8 of the size if asked (test 841).
+
 `flate/gzip.mlx` (`std.flate.gzip`) reads and writes gzip files in
 pieces for Mlx programs, what zlib's gz* functions do (test 385).
 
