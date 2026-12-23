@@ -468,7 +468,26 @@ const VideoDecoder = struct {
     matrix: u32
     fullRange: bool
     conversion: gvideo.Conversion
+    // The first pictures of a stream of the GPU's decoder, and of each
+    // new size, are decoded by the CPU's too (`cpu`, while `checking`)
+    // and compared as they are read: a device that decodes wrongly, or
+    // not at all without a Vulkan call saying so, shows a black or a
+    // broken video otherwise. The size checked last, and the pictures
+    // still to compare and to look at (a picture of one colour proves
+    // nothing).
+    checking: bool
+    checkedWidth: u32
+    checkedHeight: u32
+    toCompare: u32
+    toLookAt: u32
+    // What there is to say of the decoder (videoReport), zero-terminated.
+    report: [REPORT_CAPACITY]u8
+    reportLength: usize
 }
+
+const REPORT_CAPACITY: usize = 256
+const COMPARED_PICTURES: u32 = 6
+const LOOKED_AT_PICTURES: u32 = 90
 
 fn videoAt(address: usize) -> *VideoDecoder { return unsafe { @ptrFromInt(*VideoDecoder, address) } }
 
@@ -487,6 +506,11 @@ pub fn videoOpen() -> usize {
     v.*.height = 0
     v.*.matrix = 0
     v.*.fullRange = false
+    gvideo.conversionFor(&v.*.conversion, 0, false)
+    v.*.checking = false
+    v.*.checkedWidth = 0
+    v.*.checkedHeight = 0
+    v.*.reportLength = 0
     const choice = getenv("MLX_VIDEO_DECODER\x00".pointer)
     var wantGpu = true
     var wantCpu = true
@@ -497,6 +521,9 @@ pub fn videoOpen() -> usize {
     }
     if wantGpu && openGpu(v) {
         v.*.kind = KIND_GPU
+        // (The device's name: "AMD Radeon RX 580 Series (RADV POLARIS10)".)
+        say(v, "the GPU's, ")
+        sayCString(v, gpu.deviceName(&card.context))
         return address
     }
     if wantCpu {
@@ -504,11 +531,71 @@ pub fn videoOpen() -> usize {
         if cpu != null {
             v.*.cpu = cpu.?
             v.*.kind = KIND_CPU
+            say(v, if wantGpu { "the CPU's: no device decodes H.264" } else { "the CPU's: MLX_VIDEO_DECODER=cpu" })
             return address
         }
     }
     free(address)
     return 0
+}
+
+// ---- What the decoder has to say ----
+
+fn say(v: *VideoDecoder, text: []const u8) -> void {
+    var index: usize = 0
+    while index < text.length && v.*.reportLength + 1 < REPORT_CAPACITY {
+        v.*.report[v.*.reportLength] = text[index]
+        v.*.reportLength += 1
+        index += 1
+    }
+    v.*.report[v.*.reportLength] = 0
+}
+
+fn sayCString(v: *VideoDecoder, text: [*]const u8) -> void {
+    say(v, unsafe { std.text.cString(text) })
+}
+
+fn sayNumber(v: *VideoDecoder, value: i32) -> void {
+    var digits: [12]u8 = undefined
+    var at: usize = 12
+    var rest: i64 = @intCast(i64, value)
+    if rest < 0 { rest = -rest }
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    if value < 0 { say(v, "-") }
+    say(v, digits[at..12])
+}
+
+// What there is to say of the decoder since the last call (which one was
+// opened and why, what failed, what the check of the GPU's first
+// pictures found), as a C string of at most `capacity` bytes at `out`:
+// its length, 0 when there is nothing.
+pub fn videoReport(address: usize, out: usize, capacity: usize) -> usize {
+    if address == 0 || out == 0 || capacity == 0 { return 0 }
+    const v = videoAt(address)
+    const target: [*]u8 = unsafe { @ptrFromInt([*]u8, out) }
+    var index: usize = 0
+    while index < v.*.reportLength && index + 1 < capacity {
+        target[index] = v.*.report[index]
+        index += 1
+    }
+    target[index] = 0
+    v.*.reportLength = 0
+    return index
+}
+
+// The last step a decode on the card took (std.gpu's trace), for what a
+// failure says: under cardWord.
+var cardStep: [*]const u8 = undefined
+var cardStepKnown: bool = false
+
+fn noteCardStep(text: [*]const u8) -> void {
+    cardStep = text
+    cardStepKnown = true
 }
 
 // The GPU's device all the process's players decode on: the driver, its
@@ -648,6 +735,7 @@ pub fn videoClose(address: usize) -> void {
     if address == 0 { return }
     const v = videoAt(address)
     if v.*.kind == KIND_GPU {
+        if v.*.checking { hdecode.destroyPool(v.*.cpu) }
         closeGpu(v)
     } else if v.*.kind == KIND_CPU {
         hdecode.destroyPool(v.*.cpu)
@@ -707,6 +795,143 @@ pub fn videoKind(address: usize) -> u32 {
     return videoAt(address).*.kind
 }
 
+// ---- The CPU's decoder instead of the GPU's ----
+
+// Whether the check of the GPU's pictures begins with the picture `h`
+// read: the first one, and the first of another size.
+fn beginCheck(v: *VideoDecoder, h: *h264.Decoder) -> void {
+    const sps = h264.spsAt(h, @intCast(usize, h.*.picture.spsId))
+    if sps.*.width == v.*.checkedWidth && sps.*.height == v.*.checkedHeight { return }
+    // (Only where nothing before it is needed.)
+    if h.*.slice.nalType != h264.NAL_SLICE_IDR { return }
+    v.*.checkedWidth = sps.*.width
+    v.*.checkedHeight = sps.*.height
+    v.*.toCompare = COMPARED_PICTURES
+    v.*.toLookAt = LOOKED_AT_PICTURES
+    if v.*.checking { return }
+    const pool = hdecode.createPool(allocator(), cpuThreads())
+    if pool == null { return }
+    v.*.cpu = pool.?
+    v.*.checking = true
+}
+
+// Whether the check goes on after the picture in `slot` was read from
+// the GPU into `pixels`: true also when it ended well. False when it is
+// not the CPU's picture, which is in `pixels` then.
+fn comparePicture(v: *VideoDecoder, slot: usize, pixels: [*]u8, stride: usize) -> bool {
+    const width = @intCast(usize, v.*.width)
+    const height = @intCast(usize, v.*.height)
+    const memory = malloc(width * height * 4)
+    if memory == 0 { return true }
+    const wanted: [*]u8 = unsafe { @ptrFromInt([*]u8, memory) }
+    if !readCpuFrame(v, slot, wanted, width * 4) {
+        free(memory)
+        return true
+    }
+    // Every seventh pixel of every fifth row: how many differ, and
+    // whether the picture has more than one colour.
+    var looked: usize = 0
+    var differing: usize = 0
+    var flat = true
+    var row: usize = 0
+    while row < height {
+        var column: usize = 0
+        while column < width {
+            const at = row * width * 4 + column * 4
+            var channel: usize = 0
+            while channel < 3 {
+                const difference = @intCast(i32, wanted[at + channel]) - @intCast(i32, pixels[row * stride + column * 4 + channel])
+                if difference > 12 || difference < -12 {
+                    differing += 1
+                    channel = 3
+                }
+                channel += 1
+            }
+            const shade = @intCast(i32, wanted[at + 1]) - @intCast(i32, wanted[1])
+            if shade > 12 || shade < -12 { flat = false }
+            looked += 1
+            column += 7
+        }
+        row += 5
+    }
+    if differing * 100 > looked {
+        row = 0
+        while row < height {
+            var column: usize = 0
+            while column < width * 4 {
+                pixels[row * stride + column] = wanted[row * width * 4 + column]
+                column += 1
+            }
+            row += 1
+        }
+        free(memory)
+        say(v, "the GPU's picture is not the one in the stream (")
+        sayNumber(v, @intCast(i32, differing * 100 / looked))
+        say(v, " of 100 pixels differ from the CPU's)")
+        return false
+    }
+    free(memory)
+    if !flat { v.*.toCompare -= 1 }
+    v.*.toLookAt -= 1
+    if v.*.toCompare == 0 || v.*.toLookAt == 0 {
+        hdecode.destroyPool(v.*.cpu)
+        v.*.checking = false
+        say(v, "the GPU's first pictures are right (compared with the CPU's), ")
+        sayNumber(v, @intCast(i32, v.*.checkedWidth))
+        say(v, "x")
+        sayNumber(v, @intCast(i32, v.*.checkedHeight))
+    }
+    return true
+}
+
+// The CPU's decoder from here on, which decoded every picture since the
+// check began.
+fn leaveGpu(v: *VideoDecoder) -> void {
+    say(v, ": the CPU's decoder from here on")
+    closeGpu(v)
+    v.*.checking = false
+    v.*.kind = KIND_CPU
+}
+
+// What the GPU's decoder failed at.
+fn sayFailure(v: *VideoDecoder, status: gvideo.Status) -> void {
+    say(v, "the GPU's decoder failed: ")
+    const reason = gvideo.failureReason(v.*.decoder)
+    if reason.length > 0 {
+        say(v, reason)
+        return
+    }
+    if cardStepKnown {
+        sayCString(v, cardStep)
+        say(v, " and what follows it, ")
+    }
+    say(v, "VkResult ")
+    sayNumber(v, gvideo.failureResult(v.*.decoder))
+    if status == gvideo.Status.outOfMemory { say(v, " (memory)") }
+}
+
+// The CPU's decoder in place of the GPU's, which failed: whether there
+// is one (MLX_VIDEO_DECODER=gpu wants none). It begins at the next
+// picture it is given, which must need none before it: the caller gives
+// it the pictures since the last IDR once more.
+pub fn videoUseCpu(address: usize) -> u32 {
+    if address == 0 { return 0 }
+    const v = videoAt(address)
+    if v.*.kind != KIND_GPU { return 0 }
+    const choice = getenv("MLX_VIDEO_DECODER\x00".pointer)
+    if choice != 0 {
+        const text: [*]const u8 = unsafe { @ptrFromInt([*]const u8, choice) }
+        if text[0] == 103 { return 0 }
+    }
+    if !v.*.checking {
+        const pool = hdecode.createPool(allocator(), cpuThreads())
+        if pool == null { return 0 }
+        v.*.cpu = pool.?
+    }
+    leaveGpu(v)
+    return 1
+}
+
 fn videoStatus(status: gvideo.Status) -> u32 {
     if status == gvideo.Status.ok { return OK }
     if status == gvideo.Status.corrupt { return CORRUPT }
@@ -717,6 +942,8 @@ fn videoStatus(status: gvideo.Status) -> u32 {
 
 // Decodes the picture the H.264 decoder `h264Address` read from the
 // access unit at `bytes` (the same bytes accessUnit was given).
+// UNSUPPORTED from the GPU's decoder: it takes no picture (videoReport
+// says why), videoUseCpu is the way on.
 pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
     if address == 0 || h264Address == 0 || bytes == 0 { return CORRUPT }
     const data: [*]const u8 = unsafe { @ptrFromInt([*]const u8, bytes) }
@@ -726,10 +953,13 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
         if v.*.kind == KIND_GPU && v.*.gpuHevc == 0 { v.*.gpuHevc = if gvideo.supportedH265(v.*.decoder.*.context) { 1 } else { 2 } }
         if v.*.kind == KIND_GPU && v.*.gpuHevc == 1 {
             sync.lockWord(&cardWord)
+            v.*.decoder.*.context.*.trace = @intFromPtr(noteCardStep)
             const status = cardAnswered(gvideo.decodeH265(v.*.decoder, h265At(h264Address), data))
             if status != gvideo.Status.unsupported {
                 v.*.hevcOnCpu = false
-                return videoStatus(status)
+                if status == gvideo.Status.ok || status == gvideo.Status.corrupt { return videoStatus(status) }
+                sayFailure(v, status)
+                return UNSUPPORTED
             }
             // A stream the device's decoder does not take (its profile, bit
             // depth or size: refused at its first picture): the CPU's from
@@ -750,11 +980,25 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
         if status == h265.Status.corrupt { return OK }
         return h265Status(status)
     }
-    if v.*.kind == KIND_GPU {
-        sync.lockWord(&cardWord)
-        return videoStatus(cardAnswered(gvideo.decode(v.*.decoder, h264At(h264Address), data)))
-    }
     const h = h264At(h264Address)
+    if v.*.kind == KIND_GPU {
+        beginCheck(v, h)
+        if v.*.checking {
+            _ = hdecode.submit(v.*.cpu, h, data)
+            cpuPictureFormat(v, h)
+        }
+        sync.lockWord(&cardWord)
+        v.*.decoder.*.context.*.trace = @intFromPtr(noteCardStep)
+        const answered = cardAnswered(gvideo.decode(v.*.decoder, h, data))
+        if answered == gvideo.Status.ok { return OK }
+        // (No slices: the stream's fault, not the device's.)
+        if answered == gvideo.Status.corrupt { return CORRUPT }
+        sayFailure(v, answered)
+        if !v.*.checking { return UNSUPPORTED }
+        // (The CPU's has this picture and all before it.)
+        leaveGpu(v)
+        return OK
+    }
     const status = hdecode.submit(v.*.cpu, h, data)
     cpuPictureFormat(v, h)
     // A broken slice still leaves a picture (its macroblocks concealed).
@@ -865,22 +1109,33 @@ pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u
         gvideo.convertI420(&v.*.conversion, &y[@intCast(usize, v.*.cropY) * lumaStride + @intCast(usize, v.*.cropX)], lumaStride, &cb[chromaAt], &cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
         return 1
     }
-    if v.*.kind == KIND_CPU {
-        if @intCast(usize, slot) >= h264.SLOTS || v.*.width == 0 { return 0 }
-        hdecode.awaitSlot(v.*.cpu, @intCast(usize, slot))
-        const planes = hdecode.poolPlanes(v.*.cpu, @intCast(usize, slot))
-        if planes.width < v.*.cropX + v.*.width || planes.height < v.*.cropY + v.*.height { return 0 }
-        const lumaStride = @intCast(usize, planes.width)
-        const chromaStride = lumaStride / 2
-        const luma: [*]const u8 = &planes.y[@intCast(usize, v.*.cropY) * lumaStride + @intCast(usize, v.*.cropX)]
-        const chromaAt = @intCast(usize, v.*.cropY / 2) * chromaStride + @intCast(usize, v.*.cropX / 2)
-        gvideo.convertI420(&v.*.conversion, luma, lumaStride, &planes.cb[chromaAt], &planes.cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
-        return 1
-    }
+    if v.*.kind == KIND_CPU { return if readCpuFrame(v, @intCast(usize, slot), pixels, stride) { 1 } else { 0 } }
     sync.lockWord(&cardWord)
     const read = gvideo.readFrame(v.*.decoder, @intCast(usize, slot), pixels, stride)
     sync.unlockWord(&cardWord)
+    if v.*.checking {
+        if !read {
+            say(v, "the GPU's picture is not read back")
+            leaveGpu(v)
+            return if readCpuFrame(v, @intCast(usize, slot), pixels, stride) { 1 } else { 0 }
+        }
+        if !comparePicture(v, @intCast(usize, slot), pixels, stride) { leaveGpu(v) }
+    }
     return if read { 1 } else { 0 }
+}
+
+// The CPU decoder's H.264 frame in `slot`, waited for, as BGRA rows.
+fn readCpuFrame(v: *VideoDecoder, slot: usize, pixels: [*]u8, stride: usize) -> bool {
+    if slot >= h264.SLOTS || v.*.width == 0 { return false }
+    hdecode.awaitSlot(v.*.cpu, slot)
+    const planes = hdecode.poolPlanes(v.*.cpu, slot)
+    if planes.width < v.*.cropX + v.*.width || planes.height < v.*.cropY + v.*.height { return false }
+    const lumaStride = @intCast(usize, planes.width)
+    const chromaStride = lumaStride / 2
+    const luma: [*]const u8 = &planes.y[@intCast(usize, v.*.cropY) * lumaStride + @intCast(usize, v.*.cropX)]
+    const chromaAt = @intCast(usize, v.*.cropY / 2) * chromaStride + @intCast(usize, v.*.cropX / 2)
+    gvideo.convertI420(&v.*.conversion, luma, lumaStride, &planes.cb[chromaAt], &planes.cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
+    return true
 }
 
 // ---- Sound ----

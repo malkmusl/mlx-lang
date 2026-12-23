@@ -1,26 +1,37 @@
 // The Mlx port's media engine (PORT.md, "Media"): MP4 files and Media
 // Source Extensions segments read by std.mp4, AAC-LC decoded by std.aac
-// and played on MLX Audio through std.audio, H.264 pictures ordered by
-// std.h264 and decoded by the GPU's video decoder through std.gpu.video
-// (Vulkan video; without one the video stays black), all through
-// libmlxwebport.so (port/mlx/media.mlx).
+// and played on MLX Audio through std.audio, H.264 and H.265 pictures
+// ordered by std.h264 and std.h265 and decoded by the GPU's video
+// decoder through std.gpu.video (Vulkan video) or by the CPU's
+// (std.h264.decode, std.h265.decode), all through libmlxwebport.so
+// (port/mlx/media.mlx).
 //
 // A file is loaded whole through the player's resource loader, then its
 // tracks' samples come from the demuxer in order; a media source's
 // samples come from its SourceBufferPrivateMlx through enqueueSample().
-// Sound runs on a thread of its own that decodes the next audio sample
-// and hands it to MLX Audio, which paces it; the frames handed over are
-// the clock the video follows and currentTime() reports. Without an
-// audio track the clock is the monotonic time since play(). Video runs
-// on a thread of its own too: it decodes the samples as they come (one
-// picture ahead of the frames due), reads each frame back when the
-// picture order gives it and hands it to the layer at its time.
+// Either way a sample carries what it is decoded with, so that another
+// quality (a new initialization segment) begins with its own first
+// sample.
+//
+// Two threads do the work. The sound's decodes the next audio sample and
+// hands it to MLX Audio, which paces it; what was heard of it is the
+// clock that the pictures follow and currentTime() reports, and the
+// clock stands when no sound is left to play. Without sound (no audio
+// track, or it ended) the clock is the monotonic time. The picture's
+// thread decodes the samples ahead of the clock and hands each picture
+// to the layer at its time; it leaves out pictures that come too late,
+// but never stops showing some. A seek bumps the streams' generation:
+// each thread lets go of what it has and starts its decoder anew; the
+// first picture after it is shown at once, paused or not, and the sound
+// waits for it.
 #pragma once
 
 #if ENABLE(VIDEO)
 
 #include "MediaPlayerPrivate.h"
 #include "PlatformTimeRanges.h"
+#include "VideoFrameMetadata.h"
+#include "VideoPlaybackQualityMetrics.h"
 #include <wtf/Condition.h>
 #include <wtf/Deque.h>
 #include <wtf/HashMap.h>
@@ -34,12 +45,17 @@ namespace WebCore {
 
 class CoordinatedPlatformLayerBufferProxy;
 class MediaSampleMlx;
+class MediaTrackConfigurationMlx;
 class NativeImage;
 class MediaSourcePrivateMlx;
 class MlxMediaResourceClient;
 class PlatformMediaResource;
 class PlatformMediaResourceLoader;
 class SourceBufferPrivateMlx;
+
+// The configuration of a demuxer's track (port/mlx/media.mlx's), null
+// when it is none the player plays.
+RefPtr<MediaTrackConfigurationMlx> mediaTrackConfiguration(size_t demuxer, size_t index);
 
 // (MediaPlayerPrivateInterface is an AbstractRefCounted: the player
 // counts its references itself, destroyed on the main thread, as the
@@ -51,6 +67,8 @@ public:
     void deref() const final { ThreadSafeRefCounted::deref(); }
 
     static void registerMediaEngine(MediaEngineRegistrar);
+    // What navigator.mediaCapabilities answers for a video's decoding.
+    static void registerMediaCapabilities();
     static bool supportsContainer(const String& containerType);
     static bool supportsCodec(const String& codec);
 
@@ -72,9 +90,12 @@ public:
     void mediaSourceBufferedChanged();
     void notifyWhenReadyForMoreSamples(TrackID, SourceBufferPrivateMlx&);
     // A track of a source buffer's initialization segment: the player
-    // plays the first video and the first audio track it is given.
+    // plays the first video and the first audio track it is given, until
+    // their source buffer goes. What a track's samples are decoded with
+    // comes with each sample.
     TrackID allocateTrackID() { return ++m_lastTrackID; }
-    void addSourceTrack(TrackID, bool isVideo, uint32_t codec, uint32_t timescale, uint64_t editMediaTime, uint32_t nalLengthSize, std::span<const uint8_t> config, const Vector<Vector<uint8_t>>& parameterSets, const FloatSize&);
+    void addSourceTrack(TrackID, bool isVideo, Ref<MediaTrackConfigurationMlx>&&);
+    void removeSourceTrack(TrackID);
     const Logger& logger() const;
     uint64_t nextLogIdentifier() { return ++m_lastLogIdentifier; }
 #endif
@@ -100,15 +121,15 @@ private:
     void play() final;
     void pause() final;
     FloatSize naturalSize() const final { return m_naturalSize; }
-    bool hasVideo() const final { return m_videoTrack.has_value(); }
-    bool hasAudio() const final { return m_audioTrack.has_value(); }
-    void setPageIsVisible(bool) final { }
+    bool hasVideo() const final;
+    bool hasAudio() const final;
+    void setPageIsVisible(bool) final;
     MediaTime duration() const final;
     MediaTime currentTime() const final;
     Ref<MediaTimePromise> seekToTarget(const SeekTarget&) final;
-    bool paused() const final { return !m_playing; }
+    bool paused() const final;
     void setRate(float) final;
-    double rate() const final { return m_rate; }
+    double rate() const final;
     void setVolume(float) final;
     void setMuted(bool) final;
     MediaPlayer::NetworkState networkState() const final { return m_networkState; }
@@ -123,60 +144,92 @@ private:
     MediaPlayer::MovieLoadType movieLoadType() const final { return m_mediaSource ? MediaPlayer::MovieLoadType::StoredStream : MediaPlayer::MovieLoadType::Download; }
     String engineDescription() const final { return "Mlx"_s; }
     bool ended() const final { return m_ended; }
-    unsigned decodedFrameCount() const final { return m_decodedFrames.load(); }
+    unsigned decodedFrameCount() const final { return m_shownFrames.load(); }
     unsigned droppedFrameCount() const final { return m_droppedFrames.load(); }
+    std::optional<VideoPlaybackQualityMetrics> videoPlaybackQualityMetrics() final;
+    std::optional<VideoFrameMetadata> videoFrameMetadata() final;
     bool supportsProgressMonitoring() const final { return !m_mediaSource; }
 
-    // A track of the movie: the demuxer's index and what decodes it.
+    // A track of the movie: the demuxer's index (a file) or the ID its
+    // samples come with (a media source), and what decodes it.
     struct Track {
         size_t index { 0 };
         TrackID id { 0 };
         uint32_t timescale { 1 };
-        uint32_t codec { 0 };
         uint64_t editMediaTime { 0 };
-        // The bytes of length before each NAL unit of a video sample.
-        uint32_t nalLengthSize { 4 };
+        RefPtr<MediaTrackConfigurationMlx> configuration;
     };
+
+    // What the sound's thread or the picture's plays (m_lock's).
+    struct Stream {
+        std::optional<Track> track;
+        // Bumped by a seek and by every flush: what was taken before is
+        // not shown (heard) any more, and the decoder starts anew.
+        unsigned generation { 0 };
+        // The end of the sound handed to the server, or of the last
+        // picture taken: the clock never runs past it (clockLimit).
+        MediaTime end { MediaTime::invalidTime() };
+        // No sample is left and the last one was played.
+        bool ended { false };
+    };
+
+    struct AudioDecoding;
+    struct VideoDecoding;
+    struct Frame;
 
     void fileLoaded();
     void setNetworkState(MediaPlayer::NetworkState);
     void setReadyState(MediaPlayer::ReadyState);
-    void updateStates();
-    MediaTime clockTime() const;
-    void startClock(const MediaTime& at);
-    void stopClock();
-    void seekClockTo(const MediaTime&);
-    void startAudioThread();
-    void stopAudioThread();
-    void audioLoop();
-    bool nextAudioSample(Vector<uint8_t>& bytes, MediaTime& presentationTime);
-    bool nextVideoSample(Vector<uint8_t>& bytes, MediaTime& presentationTime);
-    void startVideoThread();
-    void stopVideoThread();
-    void wakeVideo();
-    void videoLoop();
-    void decodeVideoSample(const Vector<uint8_t>&, const MediaTime&);
-    void presentVideoTail();
-    void presentDueFrames(bool decoded, const MediaTime& presentationTime);
-    bool presentFrame(uint32_t slot, const MediaTime& due);
-    void presentBlack();
+
+    // The clock and the threads' state, m_lock held.
+    MediaTime clockTime() const WTF_REQUIRES_LOCK(m_lock);
+    MediaTime clockLimit() const WTF_REQUIRES_LOCK(m_lock);
+    bool audioLeads() const WTF_REQUIRES_LOCK(m_lock);
+    void startClock(const MediaTime&, MonotonicTime since) WTF_REQUIRES_LOCK(m_lock);
+    void stopClock() WTF_REQUIRES_LOCK(m_lock);
+    void extend(Stream&, const MediaTime&) WTF_REQUIRES_LOCK(m_lock);
+    void restart(Stream&, bool keepEnd) WTF_REQUIRES_LOCK(m_lock);
+    void firstFrameDone() WTF_REQUIRES_LOCK(m_lock);
+    bool waitForClock(const MediaTime&, const Stream&, unsigned generation) WTF_REQUIRES_LOCK(m_lock);
+    RefPtr<MediaSampleMlx> nextSample(Stream&, bool& ended) WTF_REQUIRES_LOCK(m_lock);
+
+    RefPtr<MediaSampleMlx> takeSample(Stream&, unsigned& generation, bool& ended);
+    void streamEnded(Stream&, unsigned generation);
+    void startThreads();
+    void stopThreads();
     void checkEnded();
-    void didReachEnd();
-    void resetDecoders();
-    void flushQueues();
-    void configureFromDemuxer();
-    void wakeAudio();
+
+    void audioLoop();
+    void playAudioSample(AudioDecoding&, MediaSampleMlx&);
+    void openAudioOutput(AudioDecoding&);
+    void writeAudio(AudioDecoding&, const MediaTime&, std::span<const float>);
+
+    void videoLoop();
+    void decodeVideoSample(VideoDecoding&, Ref<MediaSampleMlx>&&);
+    bool decodePicture(VideoDecoding&, MediaSampleMlx&, bool display);
+    bool skipLateSample(VideoDecoding&, MediaSampleMlx&);
+    void openVideoDecoder(VideoDecoding&);
+    void traceVideoDecoder(VideoDecoding&);
+    void useCPUVideoDecoder(VideoDecoding&);
+    void configureVideo(VideoDecoding&, MediaTrackConfigurationMlx&);
+    void discardFrames(VideoDecoding&);
+    void presentDueFrames(VideoDecoding&);
+    void presentFrame(VideoDecoding&, uint32_t slot, const Frame&);
+    void show(VideoDecoding&, Ref<NativeImage>&&, const Frame&);
+    void presentLastFrame(VideoDecoding&);
+    void presentBlack(VideoDecoding&);
+    void traceFrames(VideoDecoding&);
 
     MediaPlayer* m_player;
+    // Made on the main thread, copied by the others.
+    WeakPtr<MediaPlayerPrivateMlx> m_weakThis;
     const Ref<const Logger> m_logger;
     MediaPlayer::NetworkState m_networkState { MediaPlayer::NetworkState::Empty };
     MediaPlayer::ReadyState m_readyState { MediaPlayer::ReadyState::HaveNothing };
     PlatformTimeRanges m_buffered;
     FloatSize m_naturalSize;
     MediaTime m_duration { MediaTime::invalidTime() };
-    bool m_playing { false };
     bool m_ended { false };
-    double m_rate { 1 };
     float m_volume { 1 };
     bool m_muted { false };
     mutable bool m_loadingProgressed { false };
@@ -189,71 +242,63 @@ private:
     Vector<uint8_t> m_fileBytes;
     bool m_fileParsed { false };
 
-    // The demuxer (port/mlx/media.mlx's) of a file, and the tracks played.
-    size_t m_demuxer { 0 };
-    std::optional<Track> m_audioTrack;
-    std::optional<Track> m_videoTrack;
-    mutable Lock m_demuxerLock;
+    // One lock for what the main thread and the two threads share, one
+    // condition for every change of it. The decoders are their thread's
+    // alone (AudioDecoding, VideoDecoding on its stack).
+    mutable Lock m_lock;
+    Condition m_condition;
+    RefPtr<Thread> m_audioThread;
+    RefPtr<Thread> m_videoThread;
+    bool m_threadsShouldExit WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The demuxer (port/mlx/media.mlx's) of a file.
+    size_t m_demuxer WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    Stream m_audio WTF_GUARDED_BY_LOCK(m_lock);
+    Stream m_video WTF_GUARDED_BY_LOCK(m_lock);
+    bool m_playing WTF_GUARDED_BY_LOCK(m_lock) { false };
+    double m_rate WTF_GUARDED_BY_LOCK(m_lock) { 1 };
+    // The clock: the media time at m_clockSince; it stands while it does
+    // not run, and at clockLimit().
+    MediaTime m_clockBase WTF_GUARDED_BY_LOCK(m_lock) { MediaTime::zeroTime() };
+    MonotonicTime m_clockSince WTF_GUARDED_BY_LOCK(m_lock);
+    bool m_clockRunning WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // play() was called: the next sound starts the clock anew (the
+    // server played what it had when the player paused).
+    bool m_resumed WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The next picture is shown at once, paused or not (the first one of
+    // a video and the first one after a seek), and the sound waits for it.
+    bool m_showFrame WTF_GUARDED_BY_LOCK(m_lock) { true };
+    // Nothing that ends before it is shown or heard: the seek's target.
+    MediaTime m_displayFrom WTF_GUARDED_BY_LOCK(m_lock) { MediaTime::zeroTime() };
+    // A media source's seek waits for its target to be buffered.
+    bool m_waitingForTarget WTF_GUARDED_BY_LOCK(m_lock) { false };
+    unsigned m_seeks { 0 };
 
 #if ENABLE(MEDIA_SOURCE)
     RefPtr<MediaSourcePrivateMlx> m_mediaSource;
-    // The samples enqueued per track, taken by the audio thread and the
-    // video timer in presentation order.
+    // The samples enqueued per track, in decoding order, taken by the
+    // threads.
     struct Queue {
         Deque<Ref<MediaSampleMlx>> samples;
         bool ended { false };
         WeakPtr<SourceBufferPrivateMlx> waiting;
     };
-    HashMap<TrackID, Queue> m_queues WTF_GUARDED_BY_LOCK(m_queueLock);
-    Lock m_queueLock;
-#else
-    Lock m_queueLock;
+    HashMap<TrackID, Queue> m_queues WTF_GUARDED_BY_LOCK(m_lock);
 #endif
 
-    // Sound: the decoder and MLX Audio output of the audio thread.
-    size_t m_aacDecoder { 0 };
-    size_t m_audioOutput { 0 };
-    uint32_t m_audioRate { 0 };
-    uint32_t m_audioChannels { 0 };
-    RefPtr<Thread> m_audioThread;
-    Lock m_audioLock;
-    Condition m_audioCondition;
-    bool m_audioThreadShouldExit { false };
-    bool m_audioStarved { false };
-    // The clock: the time at the last start or seek, and the frames
-    // written since (audio) or the monotonic time it started (no audio).
-    MediaTime m_clockBase { MediaTime::zeroTime() };
-    std::atomic<uint64_t> m_framesAtClockBase { 0 };
-    std::atomic<uint64_t> m_framesWritten { 0 };
-    MonotonicTime m_clockStarted;
-    bool m_clockRunning { false };
+    // The volume of the sound's stream, in 1/65536.
+    std::atomic<uint32_t> m_streamVolume { 65536 };
+    std::atomic<bool> m_pageVisible { true };
 
-    // Video: the H.264 picture order (port/mlx/media.mlx's), the GPU's
-    // decoder (opened at the first picture; 0 when no device decodes)
-    // and the layer the frames go to. The decoders are the video
-    // thread's; the main thread touches them (parameter sets, a reset)
-    // under m_decoderLock.
-    size_t m_h264 { 0 };
-    bool m_h264Configured { false };
-    size_t m_videoDecoder { 0 };
-    bool m_videoDecoderTried { false };
-    Lock m_decoderLock;
-    // The presentation time of the picture in each DPB slot.
-    MediaTime m_slotTimes[17];
-    RefPtr<Thread> m_videoThread;
-    Lock m_videoLock;
-    Condition m_videoCondition;
-    bool m_videoThreadShouldExit { false };
-    // Bumped by a seek: a frame waiting for its time is dropped.
-    std::atomic<unsigned> m_videoGeneration { 0 };
     Lock m_frameLock;
     RefPtr<NativeImage> m_lastFrame WTF_GUARDED_BY_LOCK(m_frameLock);
+    MediaTime m_lastFrameTime WTF_GUARDED_BY_LOCK(m_frameLock);
     RefPtr<CoordinatedPlatformLayerBufferProxy> m_layerProxy;
-    std::atomic<unsigned> m_decodedFrames { 0 };
+    // Pictures shown, not shown because they came too late (decoded or
+    // not), and not decoded because their data was broken.
+    std::atomic<unsigned> m_shownFrames { 0 };
     std::atomic<unsigned> m_droppedFrames { 0 };
-    std::atomic<bool> m_videoEnded { false };
-    bool m_videoUnsupported { false };
-    bool m_audioEnded { false };
+    std::atomic<unsigned> m_corruptedFrames { 0 };
+    unsigned m_reportedFrames { 0 };
     TrackID m_lastTrackID { 0 };
     uint64_t m_lastLogIdentifier { 0 };
 };

@@ -5,6 +5,7 @@
 #include "CookieJar.h"
 #include "CryptoClient.h"
 #include "CryptoKey.h"
+#include "MediaPlayerPrivateMlx.h"
 #include "SerializedCryptoKeyWrap.h"
 #include "SerializedScriptValue.h"
 #include "WrappedCryptoKey.h"
@@ -54,6 +55,9 @@ void open(const String& dataDirectory, const String& cacheDirectory)
         FileSystem::makeAllDirectories(p.cache);
     p.storage = MlxStorageNamespaceProvider::create(under(p.data, "LocalStorage"_s));
     p.databases = MlxDatabaseProvider::create(under(p.data, "IndexedDB"_s));
+    // What navigator.mediaCapabilities answers, before the first media
+    // element registers the media engine.
+    MediaPlayerPrivateMlx::registerMediaCapabilities();
     // The downloads' list (MlxDownloads: a restart finds it).
     if (!p.data.isEmpty())
         MlxDownloads::openDatabase(under(p.data, "downloads.sqlite"_s));

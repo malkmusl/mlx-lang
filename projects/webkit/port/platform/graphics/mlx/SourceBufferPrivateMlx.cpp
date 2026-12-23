@@ -49,6 +49,26 @@ MediaPlayerPrivateMlx* SourceBufferPrivateMlx::player() const
     return static_cast<MediaSourcePrivateMlx&>(*mediaSource).playerMlx();
 }
 
+// Where the next `moov` box starts behind the first one of the boxes at
+// the start of `bytes`: the end when there is none, or none whose header
+// is there.
+static size_t nextInitialization(std::span<const uint8_t> bytes)
+{
+    size_t at = 0;
+    while (bytes.size() - at >= 8) {
+        auto header = bytes.subspan(at);
+        uint64_t size = static_cast<uint64_t>(header[0]) << 24 | header[1] << 16 | header[2] << 8 | header[3];
+        if (at && header[4] == 'm' && header[5] == 'o' && header[6] == 'o' && header[7] == 'v')
+            return at;
+        // (A 64-bit size, or up to the end: an `mdat`'s; the demuxer
+        // reads it.)
+        if (size < 8 || size > header.size())
+            break;
+        at += size;
+    }
+    return bytes.size();
+}
+
 Ref<MediaPromise> SourceBufferPrivateMlx::appendInternal(Ref<SharedBuffer>&& buffer)
 {
     if (!m_demuxer)
@@ -56,40 +76,58 @@ Ref<MediaPromise> SourceBufferPrivateMlx::appendInternal(Ref<SharedBuffer>&& buf
     if (!m_demuxer)
         return MediaPromise::createAndReject(PlatformMediaError::MemoryError);
     m_pending.append(buffer->span());
-    size_t used = 0;
-    auto status = mlxweb_media_demuxer_parse(m_demuxer, m_pending.span().data(), m_pending.size(), &used);
-    if (status == MLXWEB_MEDIA_CORRUPT || status == MLXWEB_MEDIA_UNSUPPORTED || status == MLXWEB_MEDIA_NO_MEMORY) {
+    size_t consumed = 0;
+    auto refuse = [&](const char* why, PlatformMediaError error) {
         if (mediaTrace())
-            fprintf(stderr, "media: append of %zu bytes refused (%s, %s)\n", buffer->size(), status == MLXWEB_MEDIA_CORRUPT ? "corrupt" : status == MLXWEB_MEDIA_UNSUPPORTED ? "unsupported" : "no memory", m_contentType.raw().utf8().data());
+            fprintf(stderr, "media: append of %zu bytes refused: %s (%s)\n", buffer->size(), why, m_contentType.raw().utf8().data());
         m_pending.clear();
         mlxweb_media_clear_samples(m_demuxer);
-        return MediaPromise::createAndReject(status == MLXWEB_MEDIA_NO_MEMORY ? PlatformMediaError::MemoryError : PlatformMediaError::ParsingError);
+        return MediaPromise::createAndReject(error);
+    };
+    // The demuxer reads the samples with the tracks of the last `moov` it
+    // was given: what comes before another one is taken before it.
+    while (consumed < m_pending.size()) {
+        auto rest = m_pending.subspan(consumed);
+        auto part = rest.first(nextInitialization(rest));
+        size_t used = 0;
+        auto status = mlxweb_media_demuxer_parse(m_demuxer, part.data(), part.size(), &used);
+        if (status != MLXWEB_MEDIA_OK && status != MLXWEB_MEDIA_NEED_MORE)
+            return refuse(status == MLXWEB_MEDIA_CORRUPT ? "damaged data" : status == MLXWEB_MEDIA_UNSUPPORTED ? "not supported" : "no memory", status == MLXWEB_MEDIA_NO_MEMORY ? PlatformMediaError::MemoryError : PlatformMediaError::ParsingError);
+        if (holdsInitialization(part.first(used)) && !processInitialization())
+            return refuse("an initialization segment without an H.264, H.265 or AAC track", PlatformMediaError::ParsingError);
+        // The samples' offsets count from the bytes parsed.
+        bool taken = processSamples(part);
+        mlxweb_media_clear_samples(m_demuxer);
+        if (!taken)
+            return refuse("samples without an initialization segment", PlatformMediaError::ParsingError);
+        consumed += used;
+        // A box cut short waits for the next append.
+        if (used < part.size())
+            break;
     }
-    if (!m_haveTracks && mlxweb_media_track_count(m_demuxer)) {
-        if (!processInitialization()) {
-            if (mediaTrace())
-                fprintf(stderr, "media: initialization segment without an H.264 or AAC track (%s)\n", m_contentType.raw().utf8().data());
-            m_pending.clear();
-            mlxweb_media_clear_samples(m_demuxer);
-            return MediaPromise::createAndReject(PlatformMediaError::ParsingError);
-        }
-    }
-    // The samples' offsets count from the bytes parsed: taken before the
-    // whole boxes are removed (a box cut short waits for the next append).
-    bool samplesOk = processSamples();
-    mlxweb_media_clear_samples(m_demuxer);
-    if (used)
-        m_pending.removeAt(0, used);
-    if (!samplesOk) {
-        if (mediaTrace())
-            fprintf(stderr, "media: samples of an append refused (%s)\n", m_contentType.raw().utf8().data());
-        return MediaPromise::createAndReject(PlatformMediaError::ParsingError);
-    }
+    if (consumed)
+        m_pending.removeAt(0, consumed);
     return MediaPromise::createAndResolve();
 }
 
-// The tracks of the initialization segment: to the player (their
-// decoders) and to WebCore.
+// Whether a `moov` box is among the whole boxes in `bytes`.
+bool SourceBufferPrivateMlx::holdsInitialization(std::span<const uint8_t> bytes)
+{
+    while (bytes.size() >= 8) {
+        if (bytes[4] == 'm' && bytes[5] == 'o' && bytes[6] == 'o' && bytes[7] == 'v')
+            return true;
+        uint64_t size = static_cast<uint64_t>(bytes[0]) << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3];
+        if (size < 8 || size > bytes.size())
+            return false;
+        bytes = bytes.subspan(size);
+    }
+    return false;
+}
+
+// The tracks of an initialization segment, to the player and to WebCore.
+// The first one's keep their IDs in every later one (another quality,
+// another size): only what their samples are decoded with changes, and
+// that goes with the samples.
 bool SourceBufferPrivateMlx::processInitialization()
 {
     RefPtr player = this->player();
@@ -98,10 +136,8 @@ bool SourceBufferPrivateMlx::processInitialization()
     size_t count = mlxweb_media_track_count(m_demuxer);
     InitializationSegment segment;
     MediaTime duration = MediaTime::zeroTime();
-    m_tracks.clear();
+    auto before = std::exchange(m_tracks, { });
     for (size_t index = 0; index < count; ++index) {
-        auto kind = mlxweb_media_track_kind(m_demuxer, index);
-        auto codec = mlxweb_media_track_codec(m_demuxer, index);
         Track track;
         track.index = index;
         track.timescale = mlxweb_media_track_timescale(m_demuxer, index);
@@ -111,53 +147,57 @@ bool SourceBufferPrivateMlx::processInitialization()
         MediaTime trackDuration(static_cast<int64_t>(mlxweb_media_track_duration(m_demuxer, index)), track.timescale);
         if (trackDuration > duration)
             duration = trackDuration;
-        size_t configLength = 0;
-        auto* config = mlxweb_media_track_config(m_demuxer, index, &configLength);
-        std::span<const uint8_t> configSpan { config, config ? configLength : 0 };
-        if (kind == MLXWEB_MEDIA_VIDEO && (codec == MLXWEB_MEDIA_H264 || codec == MLXWEB_MEDIA_H265)) {
-            track.isVideo = true;
-            track.size = FloatSize(mlxweb_media_track_width(m_demuxer, index), mlxweb_media_track_height(m_demuxer, index));
+        track.configuration = mediaTrackConfiguration(m_demuxer, index);
+        if (!track.configuration)
+            continue;
+        track.isVideo = track.configuration->codec != MLXWEB_MEDIA_AAC;
+        size_t ofKind = 0;
+        for (auto& other : m_tracks)
+            ofKind += other.isVideo == track.isVideo;
+        for (auto& old : before) {
+            if (old.isVideo != track.isVideo || ofKind--)
+                continue;
+            track.id = old.id;
+            // The same again (a player appends it before every seek's
+            // segments): the decoder goes on.
+            if (old.configuration->sameAs(*track.configuration))
+                track.configuration = old.configuration;
+            else if (mediaTrace())
+                fprintf(stderr, "media: track %llu gets a new initialization segment: %dx%d\n", static_cast<unsigned long long>(track.id), static_cast<int>(track.configuration->size.width()), static_cast<int>(track.configuration->size.height()));
+            break;
+        }
+        if (!track.id)
             track.id = player->allocateTrackID();
-            Vector<Vector<uint8_t>> parameterSets;
-            for (size_t set = 0;; ++set) {
-                size_t length = 0;
-                auto* bytes = mlxweb_media_track_parameter_set(m_demuxer, index, set, &length);
-                if (!bytes)
-                    break;
-                parameterSets.append(Vector<uint8_t>(std::span<const uint8_t> { bytes, length }));
-            }
-            player->addSourceTrack(track.id, true, codec, track.timescale, track.editMediaTime, mlxweb_media_track_nal_length_size(m_demuxer, index), configSpan, parameterSets, track.size);
+        if (track.isVideo) {
             InitializationSegment::VideoTrackInformation information;
-            information.description = MediaDescriptionMlx::create(codec == MLXWEB_MEDIA_H265 ? "hvc1"_s : "avc1"_s, true);
+            information.description = MediaDescriptionMlx::create(track.configuration->codec == MLXWEB_MEDIA_H265 ? "hvc1"_s : "avc1"_s, true);
             information.track = VideoTrackPrivateMlx::create(track.id, static_cast<int>(m_tracks.size()));
             segment.videoTracks.append(WTF::move(information));
-            m_tracks.append(track);
-        } else if (kind == MLXWEB_MEDIA_AUDIO && codec == MLXWEB_MEDIA_AAC) {
-            track.id = player->allocateTrackID();
-            player->addSourceTrack(track.id, false, codec, track.timescale, track.editMediaTime, 0, configSpan, { }, { });
+        } else {
             InitializationSegment::AudioTrackInformation information;
             information.description = MediaDescriptionMlx::create("mp4a.40.2"_s, false);
             information.track = AudioTrackPrivateMlx::create(track.id, static_cast<int>(m_tracks.size()));
             segment.audioTracks.append(WTF::move(information));
-            m_tracks.append(track);
         }
+        m_tracks.append(WTF::move(track));
     }
     if (m_tracks.isEmpty())
         return false;
+    for (auto& track : m_tracks) {
+        if (!before.containsIf([&](auto& old) { return old.id == track.id; }))
+            player->addSourceTrack(track.id, track.isVideo, Ref { *track.configuration });
+    }
     segment.duration = duration;
-    m_haveTracks = true;
     didReceiveInitializationSegment(WTF::move(segment));
     return true;
 }
 
 // The samples of the media segments parsed, each as a MediaSampleMlx
 // with its bytes copied out of the segment.
-bool SourceBufferPrivateMlx::processSamples()
+bool SourceBufferPrivateMlx::processSamples(std::span<const uint8_t> bytes)
 {
     size_t count = mlxweb_media_sample_count(m_demuxer);
-    if (!count)
-        return true;
-    if (!m_haveTracks)
+    if (count && m_tracks.isEmpty())
         return false;
     for (size_t index = 0; index < count; ++index) {
         mlxweb_media_sample sample;
@@ -171,13 +211,12 @@ bool SourceBufferPrivateMlx::processSamples()
         if (!track)
             continue;
         // Not offset + size: that uint64 sum wraps for an offset near 2^64.
-        if (sample.offset > m_pending.size() || sample.size > m_pending.size() - sample.offset)
+        if (sample.offset > bytes.size() || sample.size > bytes.size() - sample.offset)
             return false;
-        auto bytes = Vector<uint8_t>(m_pending.subspan(sample.offset, sample.size));
         MediaTime presentationTime(sample.pts - static_cast<int64_t>(track->editMediaTime), track->timescale);
         MediaTime decodeTime(static_cast<int64_t>(sample.dts) - static_cast<int64_t>(track->editMediaTime), track->timescale);
         MediaTime duration(static_cast<int64_t>(sample.duration), track->timescale);
-        didReceiveSample(MediaSampleMlx::create(WTF::move(bytes), presentationTime, decodeTime, duration, track->id, sample.sync, track->size));
+        didReceiveSample(MediaSampleMlx::create(Vector<uint8_t>(bytes.subspan(sample.offset, sample.size)), presentationTime, decodeTime, duration, track->id, sample.sync, Ref { *track->configuration }));
     }
     return true;
 }
@@ -193,7 +232,7 @@ void SourceBufferPrivateMlx::removedFromMediaSource()
 {
     if (RefPtr player = this->player()) {
         for (auto& track : m_tracks)
-            player->flushTrack(track.id);
+            player->removeSourceTrack(track.id);
     }
     SourceBufferPrivate::removedFromMediaSource();
 }
