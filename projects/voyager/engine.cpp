@@ -624,7 +624,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         // Vulkan device and whether it is a CPU's.)
         if (engine.trace && !engine.tracedCompositing) {
             engine.tracedCompositing = true;
-            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : "CPU", tab->host->compositingReason().utf8().data());
+            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : tab->host->mayComposeOnCard() ? "card without graphics, if it opens, else the CPU" : "CPU", tab->host->compositingReason().utf8().data());
         }
         tab->host->setSize(size);
         tab->host->setFrameReadyCallback([&engine] {
@@ -1513,7 +1513,7 @@ static const char* const startPage = "voyager://about";
 
 static int usage()
 {
-    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]\n"
+    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [--compositing=card|gpu|cpu] [FILE|URL]\n"
                     "(with no FILE or URL, %s)\n", startPage);
     return 2;
 }
@@ -1534,6 +1534,11 @@ int main(int argc, char** argv)
             compositing = false;
         else if (!strcmp(argv[i], "--no-gpu-compositing"))
             MlxLayerTreeHost::setGPUCompositingAllowed(false);
+        else if (!strcmp(argv[i], "--compositing=card") || !strcmp(argv[i], "--compositing=gpu") || !strcmp(argv[i], "--compositing=cpu")) {
+            // (The card's compute kernels, OpenGL ES through ANGLE, the
+            // processor; without it the best that there is: PORT.md.)
+            setenv("MLX_COMPOSITING", argv[i] + strlen("--compositing="), 1);
+        }
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
             int width = 0;
             int height = 0;

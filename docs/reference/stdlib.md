@@ -1337,12 +1337,16 @@ portable `std.fs` facade split by backend): `open`/`openAt`, `close`,
 `writeAllBytes`, `seek`, `status`/`statusAt`/`fileStatus`/`extendedStatus`
 (`stat`/`statx`), `getWorkingDirectory`/`changeDirectory`, `delete`/
 `deleteAt`, `rename`/`renameWithFlags`, `makeDir`/`removeDir`, `chmod`,
-`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`, and
-`sync*`. `readDirectory` (`getdents64`) is the raw primitive; `entries`
-and `nextEntry` iterate a directory through a buffer the caller gives
-(`Entries`, each `Entry` a borrowed name, its `ENTRY_*` kind and inode,
-`failed` set when a read or a record goes wrong), and `isDotName` tells
-`.` and `..` apart (`tests/277_fs_entries_runtime.mlx`):
+`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`,
+`mapFile`/`unmapFile`/`releaseMapped` (a file read where it lies; the pages
+of a part done with given back), `lock` (the file for one program alone
+until it closes it or ends, not waited for: `flock`; `LOCKED` when another
+one has it, an errno on brixOS, whose files take none) and `sync*`. `readDirectory` (`getdents64`)
+is the raw primitive; `entries` and `nextEntry` iterate a directory through
+a buffer the caller gives (`Entries`, each `Entry` a borrowed name, its
+`ENTRY_*` kind and inode, `failed` set when a read or a record goes wrong),
+and `isDotName` tells `.` and `..` apart
+(`tests/277_fs_entries_runtime.mlx`):
 
 ```mlx
 var reader = std.fs.entries(directory, buffer, 8192)

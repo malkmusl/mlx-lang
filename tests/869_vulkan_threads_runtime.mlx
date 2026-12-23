@@ -1,0 +1,201 @@
+// The driver called from several threads at once (the report's gap 10; the
+// locks of device.mlx, compile.mlx, queue.mlx and render.mlx): four threads
+// make graphics pipelines of the same shader modules, keep some and drop
+// some, and make and drop buffers, images and fences, while the first
+// thread records and submits frames and holds each picture; then one frame
+// drawn by every pipeline the threads kept, each with its own write mask,
+// so that a pipeline that got another one's code or state shows itself.
+// And the pipeline cache ANGLE makes: its data's header, the size asked
+// first, too little room, one filled with an older one's data, merged.
+//
+// On the host card; the same on lavapipe with VK_DRIVER_FILES
+// (tests/support/vulkan_scene.mlx), there one thread after another, since a
+// foreign driver wants the threads of the C library it was built for.
+const std = @import("std")
+const vk = @import("std.vulkan")
+const thread = @import("std.thread")
+const scene = @import("./support/vulkan_scene.mlx")
+const shaders = @import("./support/spirv/scene_shaders.mlx")
+
+const check = scene.check
+const W: u32 = 64
+const H: u32 = 64
+const THREADS: usize = 4
+const KEPT: usize = 4
+const ROUNDS: usize = 12
+
+var workers: [4]thread.RawThread = undefined // (per run)
+var kept: [16]vk.Pipeline = undefined // (per run)
+var trouble: [4]u8 = [_]u8{ 0, 0, 0, 0 } // (per run)
+var renderPass: vk.RenderPass = 0 // (per run)
+var vertexModule: vk.ShaderModule = 0 // (per run)
+var fragmentModule: vk.ShaderModule = 0 // (per run)
+var cache: vk.PipelineCache = 0 // (per run)
+
+fn note(t: usize, holds: bool, number: u8) -> void {
+    if !holds && trouble[t] == 0 { trouble[t] = number }
+}
+
+// One thread's work: twelve pipelines, every third kept, and what lives
+// beside them.
+fn work(t: usize) -> void {
+    var round: usize = 0
+    while round < ROUNDS {
+        var p = scene.pipe(renderPass)
+        p.cache = cache
+        p.mask = @intCast(u32, 4 * t + round / 3)
+        const made = scene.pipelineOf(&p, vertexModule, fragmentModule)
+        note(t, made != 0, 1)
+        const b = scene.buffer(@intCast(u64, 256 + 1000 * round), vk.BUFFER_USAGE_VERTEX_BUFFER_BIT)
+        note(t, b.bytes != 0, 2)
+        const words = scene.wordsOf(&b)
+        if b.bytes != 0 { words[0] = @intCast(u32, 0x1000 * t + round) }
+        const i = scene.image(vk.Format.r8g8b8a8Unorm, @intCast(u32, 16 + 16 * round), 16, vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT)
+        note(t, i.view != 0, 3)
+        var info = vk.FenceCreateInfo.init()
+        info.flags = vk.FENCE_CREATE_SIGNALED_BIT
+        var fence: vk.Fence = 0
+        note(t, vk.createFence(&scene.dc, scene.device, &info, null, &fence) == vk.Result.success, 4)
+        note(t, vk.getFenceStatus(&scene.dc, scene.device, fence) == vk.Result.success, 5)
+        vk.destroyFence(&scene.dc, scene.device, fence, null)
+        // (the memory is this thread's own still)
+        if b.bytes != 0 { note(t, words[0] == @intCast(u32, 0x1000 * t + round), 6) }
+        scene.dropImage(&i)
+        scene.dropBuffer(&b)
+        if round % 3 == 2 { kept[KEPT * t + round / 3] = made } else { scene.dropPipeline(made) }
+        round += 1
+    }
+}
+
+fn caches() -> void {
+    var info = vk.PipelineCacheCreateInfo.init()
+    var first: vk.PipelineCache = 0
+    check(10, vk.createPipelineCache(&scene.dc, scene.device, &info, null, &first) == vk.Result.success && first != 0)
+    var size: usize = 0
+    check(11, vk.getPipelineCacheData(&scene.dc, scene.device, first, &size, null) == vk.Result.success && size >= 32 && size <= 65536)
+    var words: [16384]u32 = undefined
+    var bytes = size
+    check(12, vk.getPipelineCacheData(&scene.dc, scene.device, first, &bytes, &words) == vk.Result.success && bytes == size)
+    // (the header the specification lays down: its 32 bytes, version 1, the
+    // vendor and the device, the cache's name)
+    var properties = vk.PhysicalDeviceProperties.init()
+    vk.getPhysicalDeviceProperties(&scene.ic, scene.physical, &properties)
+    check(13, words[0] == 32 && words[1] == 1 && words[2] == properties.vendorID && words[3] == properties.deviceID)
+    const name = unsafe { @ptrCast([*]const u8, &words[4]) }
+    var same = true
+    var k: usize = 0
+    while k < 16 {
+        if name[k] != properties.pipelineCacheUUID[k] { same = false }
+        k += 1
+    }
+    check(14, same)
+    if scene.ours {
+        bytes = 16
+        check(15, vk.getPipelineCacheData(&scene.dc, scene.device, first, &bytes, &words) == vk.Result.incomplete && bytes == 0)
+        bytes = size
+        _ = vk.getPipelineCacheData(&scene.dc, scene.device, first, &bytes, &words)
+    }
+    info.initialDataSize = size
+    info.pInitialData = &words
+    check(16, vk.createPipelineCache(&scene.dc, scene.device, &info, null, &cache) == vk.Result.success && cache != 0)
+    check(17, vk.mergePipelineCaches(&scene.dc, scene.device, cache, 1, unsafe { @ptrCast([*]const vk.PipelineCache, &first) }) == vk.Result.success)
+    vk.destroyPipelineCache(&scene.dc, scene.device, first, null)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    check(1, scene.open(arguments))
+    if scene.failed != 0 { return scene.failed }
+    check(2, scene.makeVertices(256))
+    caches()
+    const FULL = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+    const target = scene.image(vk.Format.r8g8b8a8Unorm, W, H, FULL)
+    const back = scene.buffer(4 * 64 * 64, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    renderPass = scene.pass(scene.clearing(vk.Format.r8g8b8a8Unorm, vk.Format.undefined_))
+    const f = scene.framebuffer(renderPass, &target, null)
+    const none = shaders.noPlaces()
+    vertexModule = scene.module(shaders.Kind.vertex, &none)
+    fragmentModule = scene.module(shaders.Kind.varying, &none)
+    check(3, renderPass != 0 && f != 0 && vertexModule != 0 && fragmentModule != 0)
+    if scene.failed != 0 { return scene.failed }
+    const p = scene.pipe(renderPass)
+    const own = scene.pipelineOf(&p, vertexModule, fragmentModule)
+    scene.vertexCount = 0
+    const all = scene.rectangle(8.0, 8.0, 40.0, 56.0, 0.5, 0.2, 0.4, 0.6, 1.0, false)
+    // one white square for each of the sixteen
+    const squares = scene.vertexCount
+    var k: usize = 0
+    while k < 16 {
+        const x = @floatFromInt(f32, @intCast(u32, 16 * (k % 4) + 2))
+        const y = @floatFromInt(f32, @intCast(u32, 16 * (k / 4) + 3))
+        _ = scene.rectangle(x, y, x + 12.0, y + 11.0, 0.5, 1.0, 1.0, 1.0, 1.0, false)
+        k += 1
+    }
+    const black = scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.0, 0.0 }, .depth = 0.0, .stencil = 0 }
+    var t: usize = 0
+    while t < THREADS {
+        if scene.ours {
+            check(20, thread.spawnRawInto(thread.Start.default(work, t), &workers[t]) == thread.Spawned.started)
+        } else {
+            work(t)
+        }
+        t += 1
+    }
+    // The first thread's frames meanwhile.
+    var frame: usize = 0
+    while frame < 6 {
+        scene.begin()
+        scene.beginPass(scene.cb, renderPass, f, W, H, black, vk.SubpassContents.inline_)
+        scene.use(scene.cb, own, W, H)
+        scene.draw(scene.cb, all, 6)
+        scene.endPass()
+        scene.readBack(&target, &back, false)
+        check(21, scene.submit() == vk.Result.success)
+        scene.expect(64, 0, 0, 0, 0)
+        scene.paint(8, 8, 40, 56, 51, 102, 153, 255)
+        check(22, scene.matches(&target, &back, 1))
+        frame += 1
+    }
+    t = 0
+    while t < THREADS {
+        if scene.ours { workers[t].join() }
+        check(@intCast(u8, 30 + 10 * t) + trouble[t], trouble[t] == 0)
+        t += 1
+    }
+    // Every pipeline the threads kept.
+    scene.begin()
+    scene.beginPass(scene.cb, renderPass, f, W, H, black, vk.SubpassContents.inline_)
+    k = 0
+    while k < 16 {
+        scene.use(scene.cb, kept[k], W, H)
+        scene.draw(scene.cb, squares + @intCast(u32, 6 * k), 6)
+        k += 1
+    }
+    scene.endPass()
+    scene.readBack(&target, &back, false)
+    check(80, scene.submit() == vk.Result.success)
+    scene.expect(64, 0, 0, 0, 0)
+    k = 0
+    while k < 16 {
+        const x = 16 * (k % 4) + 2
+        const y = 16 * (k / 4) + 3
+        scene.paint(x, y, x + 12, y + 11, if (k & 1) != 0 { 255 } else { 0 }, if (k & 2) != 0 { 255 } else { 0 }, if (k & 4) != 0 { 255 } else { 0 }, if (k & 8) != 0 { 255 } else { 0 })
+        k += 1
+    }
+    check(81, scene.matches(&target, &back, 1))
+    k = 0
+    while k < 16 {
+        scene.dropPipeline(kept[k])
+        k += 1
+    }
+    scene.dropPipeline(own)
+    vk.destroyPipelineCache(&scene.dc, scene.device, cache, null)
+    vk.destroyShaderModule(&scene.dc, scene.device, vertexModule, null)
+    vk.destroyShaderModule(&scene.dc, scene.device, fragmentModule, null)
+    vk.destroyFramebuffer(&scene.dc, scene.device, f, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, renderPass, null)
+    scene.dropBuffer(&back)
+    scene.dropImage(&target)
+    scene.dropBuffer(&scene.vertices)
+    scene.close()
+    return scene.verdict()
+}

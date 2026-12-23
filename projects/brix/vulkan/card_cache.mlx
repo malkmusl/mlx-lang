@@ -54,7 +54,10 @@
 // graphics ring flushes CB (gfx_v8_0_ring_emit_fence_gfx: CACHE_FLUSH_AND_
 // INV_TS_EVENT). What CB reads (a blend, a masked write) comes from its
 // line, else from memory, and is refused when L2 holds a newer word
-// there (unwritten) or a dispatch or a copy is still writing it.
+// there (unwritten) or a dispatch or a copy is still writing it. THE DEPTH
+// BLOCK's cache, DB, is the same to everybody else, with a flush of its
+// own (SURFACE_SYNC's DB_ACTION_ENA, the fence's event): a depth or
+// stencil word it holds dirty is refused to the others until then.
 //
 // The index fetch (DRAW_INDEX_2) reads through L2 (levelRead): a clean
 // line of L2 older than memory is stale there, as in the caches above.
@@ -100,13 +103,13 @@ pub const Failure = enum(u8) {
     dropped,
     // More copies in flight than the model keeps.
     tooMany,
-    // A word the colour block's cache holds that no flush wrote to
-    // memory, read by a shader or the copy engine.
+    // A word the colour or the depth block's cache holds that no flush
+    // wrote to memory, read by a shader or the copy engine.
     unflushed,
 }
 
 // The caches, for the failure's report.
-pub const Where = enum(u8) { memory, instruction, scalar, vector, l2, colour }
+pub const Where = enum(u8) { memory, instruction, scalar, vector, l2, colour, depth }
 
 pub var failure: Failure = Failure.none // (per run)
 pub var failureWhere: Where = Where.memory // (per run)
@@ -216,6 +219,7 @@ var scalar: Cache = undefined // (per run)
 var vector: Cache = undefined // (per run)
 var level2: Cache = undefined // (per run)
 var colour: Cache = undefined // (per run)
+var depth: Cache = undefined // (per run)
 var made = false // (per run)
 
 fn makeCache(cache: *Cache, capacity: usize) -> void {
@@ -297,6 +301,7 @@ pub fn reset() -> void {
         makeCache(&vector, FIRST_CAPACITY)
         makeCache(&level2, FIRST_CAPACITY)
         makeCache(&colour, FIRST_CAPACITY)
+        makeCache(&depth, FIRST_CAPACITY)
         made = true
     }
     clear(&instruction)
@@ -304,6 +309,7 @@ pub fn reset() -> void {
     clear(&vector)
     clear(&level2)
     clear(&colour)
+    clear(&depth)
     copies = 0
     failure = Failure.none
     dispatch = 0
@@ -347,7 +353,7 @@ fn shaderMay(address: u64, where: Where) -> bool {
         if (found.?.*.flight >> @intCast(u5, w)) & 1 != 0 && found.?.*.writer[w] != dispatch { return fail(Failure.shaderRace, where, address) }
     }
     if copies != 0 && copyTouches(address, 4) { return fail(Failure.copyRace, where, address) }
-    if colourDirty(address) { return fail(Failure.unflushed, where, address) }
+    if blockDirty(&colour, address) || blockDirty(&depth, address) { return fail(Failure.unflushed, where, address) }
     return true
 }
 
@@ -553,7 +559,8 @@ fn copyMay(address: u64, rights: usize, reading: bool) -> bool {
         if (found.?.*.flight >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.shaderRace, Where.memory, address) }
         if reading && (found.?.*.dirty >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.unwritten, Where.l2, address) }
     }
-    if colourDirty(word) { return fail(Failure.unflushed, Where.colour, address) }
+    if blockDirty(&colour, word) { return fail(Failure.unflushed, Where.colour, address) }
+    if blockDirty(&depth, word) { return fail(Failure.unflushed, Where.depth, address) }
     return true
 }
 
@@ -602,35 +609,37 @@ pub fn holds(address: u64, where: Where, value: *u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The colour block (CB) and the index fetch
+// The colour block (CB), the depth block (DB) and the index fetch
 
-// Whether CB holds the word at `address` newer than memory.
-fn colourDirty(address: u64) -> bool {
-    if colour.used == 0 { return false }
-    const found = find(&colour, keyOf(address))
+// Whether a block's cache holds the word at `address` newer than memory.
+fn blockDirty(block: *Cache, address: u64) -> bool {
+    if block.*.used == 0 { return false }
+    const found = find(block, keyOf(address))
     return found != null && (found.?.*.dirty >> @intCast(u5, wordOf(address))) & 1 != 0
 }
 
-// Whether CB may touch the word: mapped with `rights`, no dispatch's word
-// in flight, no copy's, no newer word of L2 (CB does not see L2's).
-fn colourMay(address: u64, rights: usize) -> bool {
-    if !mapped(address, rights) { return fail(Failure.unmapped, Where.colour, address) }
+// Whether a block may touch the word: mapped to be read and written, no
+// dispatch's word in flight, no copy's, no newer word of L2 (neither block
+// sees L2's), none of the other block's.
+fn blockMay(where: Where, address: u64) -> bool {
+    if !mapped(address, READ | WRITE) { return fail(Failure.unmapped, where, address) }
     const found = find(&level2, keyOf(address))
     if found != null {
         const w = wordOf(address)
-        if (found.?.*.flight >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.shaderRace, Where.colour, address) }
-        if (found.?.*.dirty >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.unwritten, Where.colour, address) }
+        if (found.?.*.flight >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.shaderRace, where, address) }
+        if (found.?.*.dirty >> @intCast(u5, w)) & 1 != 0 { return fail(Failure.unwritten, where, address) }
     }
-    if copies != 0 && copyTouches(address, 4) { return fail(Failure.copyRace, Where.colour, address) }
+    if copies != 0 && copyTouches(address, 4) { return fail(Failure.copyRace, where, address) }
+    if blockDirty(if where == Where.colour { &depth } else { &colour }, address) { return fail(Failure.unflushed, where, address) }
     return true
 }
 
-// CB's line of `address`, filled from memory when it had none.
-fn colourLine(address: u64) -> *Line {
+// A block's line of `address`, filled from memory when it had none.
+fn blockLine(block: *Cache, address: u64) -> *Line {
     const key = keyOf(address)
-    const found = find(&colour, key)
+    const found = find(block, key)
     if found != null { return found.? }
-    const line = insert(&colour, key)
+    const line = insert(block, key)
     const first = address & ~@intCast(u64, 63)
     var k: usize = 0
     while k < LINE_WORDS {
@@ -640,31 +649,26 @@ fn colourLine(address: u64) -> *Line {
     return line
 }
 
-// A word of a colour target as CB has it (a blend's or a masked write's
-// old pixel).
-pub fn colourRead(address: u64, value: *u32) -> bool {
-    if !colourMay(address, READ | WRITE) { return false }
-    const line = colourLine(address)
-    value.* = line.*.words[wordOf(address)]
+fn blockRead(block: *Cache, where: Where, address: u64, value: *u32) -> bool {
+    if !blockMay(where, address) { return false }
+    value.* = blockLine(block, address).*.words[wordOf(address)]
     return true
 }
 
-// A pixel's word into CB: newer than memory until a flush.
-pub fn colourWrite(address: u64, value: u32) -> bool {
-    if !colourMay(address, READ | WRITE) { return false }
-    const line = colourLine(address)
+fn blockWrite(block: *Cache, where: Where, address: u64, value: u32) -> bool {
+    if !blockMay(where, address) { return false }
+    const line = blockLine(block, address)
     const w = wordOf(address)
     line.*.words[w] = value
     line.*.dirty |= @intCast(u32, 1) << @intCast(u5, w)
     return true
 }
 
-// FLUSH_AND_INV_CB: CB's newer words written to memory (past L2), its
-// lines let go.
-pub fn colourFlush() -> void {
+// A block's newer words written to memory (past L2), its lines let go.
+fn blockFlush(block: *Cache) -> void {
     var k: usize = 0
-    while k < colour.capacity {
-        const line = &colour.lines[k]
+    while k < block.*.capacity {
+        const line = &block.*.lines[k]
         if line.*.key != 0 && line.*.dirty != 0 {
             const first = (line.*.key - 1) << LINE_SHIFT
             var w: usize = 0
@@ -675,18 +679,31 @@ pub fn colourFlush() -> void {
         }
         k += 1
     }
-    clear(&colour)
+    clear(block)
 }
 
-// Whether CB holds words no flush wrote (a test's look).
-pub fn colourHeld() -> bool {
+fn blockHeld(block: *Cache) -> bool {
     var k: usize = 0
-    while k < colour.capacity {
-        if colour.lines[k].key != 0 && colour.lines[k].dirty != 0 { return true }
+    while k < block.*.capacity {
+        if block.*.lines[k].key != 0 && block.*.lines[k].dirty != 0 { return true }
         k += 1
     }
     return false
 }
+
+// A word of a colour target as CB has it (a blend's or a masked write's
+// old pixel); a pixel's word into CB, newer than memory until a flush;
+// FLUSH_AND_INV_CB; whether CB holds words no flush wrote (a test's look).
+pub fn colourRead(address: u64, value: *u32) -> bool { return blockRead(&colour, Where.colour, address, value) }
+pub fn colourWrite(address: u64, value: u32) -> bool { return blockWrite(&colour, Where.colour, address, value) }
+pub fn colourFlush() -> void { blockFlush(&colour) }
+pub fn colourHeld() -> bool { return blockHeld(&colour) }
+
+// The same of a depth or a stencil plane and DB.
+pub fn depthRead(address: u64, value: *u32) -> bool { return blockRead(&depth, Where.depth, address, value) }
+pub fn depthWrite(address: u64, value: u32) -> bool { return blockWrite(&depth, Where.depth, address, value) }
+pub fn depthFlush() -> void { blockFlush(&depth) }
+pub fn depthHeld() -> bool { return blockHeld(&depth) }
 
 // The index fetch's word through L2: refused when a dispatch or a copy is
 // still writing it, when CB holds it newer, or when L2's clean line is

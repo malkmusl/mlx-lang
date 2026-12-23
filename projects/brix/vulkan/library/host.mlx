@@ -1,0 +1,349 @@
+// A TEST BUILD of libmlxvulkan.so.1 for Linux, never one that ships: the
+// library as it is (compiler/libc/vulkan) with our own driver for the RX 580
+// (projects/brix/vulkan) offered to its loader over the host's card
+// (projects/brix/vulkan/card_host.mlx, which interprets the streams and
+// the compiled shaders), so that a finished program that uses Vulkan
+// through this library (Voyager, webcore-dump: ANGLE) runs on our driver
+// on this machine (tools/check_voyager_driver.sh builds it and runs them).
+//
+//     MLX_VULKAN_CARD=host            the driver over a card with a graphics
+//                                     ring for programs
+//     MLX_VULKAN_CARD=compute         the same card without one (what the
+//                                     kernel of brixOS lists without the
+//                                     ring: the library's refusal, the
+//                                     program's fallback)
+//     MLX_VULKAN_CARD=borrowed        not our driver: a system's one
+//                                     (MLX_VULKAN_CARD_BORROW, the path of
+//                                     its library; lavapipe) offered as if
+//                                     it were (borrowed.mlx), so that whole
+//                                     pages lose a device
+//     unset, or anything else         nothing offered: the system's drivers
+//                                     by their manifests, as the library
+//                                     that ships
+//
+//     MLX_VULKAN_CARD_LOSE=N          the N-th submit from the first is lost,
+//                                     as a hang on the card loses it (the
+//                                     program's way on without the device)
+//     MLX_VULKAN_CARD_SAY=1           a line for every submit: its streams and
+//                                     their words, its draws, and the kernel's
+//                                     calls since the submit before
+//     MLX_VULKAN_CARD_ANYWAY=1        the driver although it lacks a command
+//                                     the programs call (needs.mlx)
+//     MLX_VULKAN_CARD_GO_ON=1         a command the driver does not have is
+//                                     said and answers VK_SUCCESS: what the
+//                                     program asks for after it (its picture
+//                                     is worth nothing)
+//
+// What the kernel holds a program to (projects/brix/kernel/gpu_work.mlx:
+// MEMORY_PER_PROCESS, MAPPINGS_PER_PROCESS, FENCES_PER_PROCESS) is held
+// here too: the call that would be one too many answers as the kernel's.
+const std = @import("std")
+const library = @import("../../../../compiler/libc/vulkan/vulkan.mlx")
+const dispatch = @import("../../../../compiler/libc/vulkan/dispatch.mlx")
+const gpucard = @import("std.gpucard")
+const driver = @import("../driver.mlx")
+const card = @import("../card.mlx")
+const host = @import("../card_host.mlx")
+const compute = @import("../../kernel/gpu_compute.mlx")
+const work = @import("../../kernel/gpu_work.mlx")
+const run = @import("../card_run.mlx")
+const cache = @import("../card_cache.mlx")
+const encode = @import("../encode.mlx")
+const decode = @import("../decode.mlx")
+const device = @import("../device.mlx")
+const reason = @import("./reason.mlx")
+const borrowed = @import("./borrowed.mlx")
+
+const Status = std.os.brix.Status
+const State = std.os.brix.State
+const WaitItem = std.os.brix.WaitItem
+// (Not among std.os.brix's: the spec's too_many, a table is full.)
+const TOO_MANY: isize = 21
+
+var inner: card.Card = undefined // (per run)
+var submits: usize = 0 // (per run)
+var loseAt: usize = 0 // (per run)
+var saying: bool = false // (per run)
+var graphics: bool = false // (per run)
+// The context a hang took (MLX_VULKAN_CARD_LOSE), 0 none.
+var lostContext: u32 = 0 // (per run)
+var mostMemory: usize = 0 // (per run)
+var mostMappings: usize = 0 // (per run)
+var mostFences: usize = 0 // (per run)
+// The calls for memory, mappings and waits so far, and at the last submit.
+var asked: usize = 0 // (per run)
+var askedBefore: usize = 0 // (per run)
+var mapped: usize = 0 // (per run)
+var mappedBefore: usize = 0 // (per run)
+var waits: usize = 0 // (per run)
+var waitsBefore: usize = 0 // (per run)
+
+// The submit run by the host's card on an arena of its own (submits come one
+// at a time, as the program must not submit to a queue twice at once): what
+// the card's interpreter allocates is no part of what the driver's command
+// takes of its room, which is counted for the real library's rooms.
+const MODEL_ARENA: usize = 192 * 1024 * 1024
+var modelArena: usize = 0 // (per run)
+
+fn onItsOwn(context: u32, streams: usize, count: usize, fence_handle: u32) -> isize {
+    if modelArena == 0 {
+        const bytes = std.heap.allocator().alloc(MODEL_ARENA, 4096)
+        if bytes == null { return inner.submit(context, streams, count, fence_handle) }
+        modelArena = @intFromPtr(bytes.?)
+    }
+    const before = @arena()
+    dispatch.setWord(modelArena, modelArena + 16)
+    unsafe { @arenaSwitch(modelArena, modelArena + MODEL_ARENA) }
+    const answer = inner.submit(context, streams, count, fence_handle)
+    unsafe { @arenaSwitch(before.0, before.1) }
+    return answer
+}
+
+fn equal(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn number(text: []const u8) -> usize {
+    var value: usize = 0
+    for byte in text {
+        if byte < 48 || byte > 57 { return value }
+        value = value * 10 + @intCast(usize, byte - 48)
+    }
+    return value
+}
+
+fn sayCount(what: []const u8, value: usize) -> void {
+    dispatch.say(what)
+    dispatch.sayNumber(@intCast(i64, value))
+}
+
+fn memory(context: u32, size: usize, flags: usize) -> isize {
+    const held = host.memoryObjects()
+    if held >= work.MEMORY_PER_PROCESS {
+        dispatch.say("host card: a memory object more than the kernel allows a program\n")
+        return -TOO_MANY
+    }
+    if held + 1 > mostMemory { mostMemory = held + 1 }
+    asked += 1
+    return inner.memory(context, size, flags)
+}
+
+unsafe fn memoryOf(context: u32, address: usize, size: usize) -> isize {
+    const held = host.memoryObjects()
+    if held >= work.MEMORY_PER_PROCESS {
+        dispatch.say("host card: a memory object more than the kernel allows a program\n")
+        return -TOO_MANY
+    }
+    if held + 1 > mostMemory { mostMemory = held + 1 }
+    asked += 1
+    return unsafe { inner.memoryOf(context, address, size) }
+}
+
+unsafe fn map(context: u32, memory_handle: u32, offset: usize, size: usize, address: usize, flags: usize) -> isize {
+    const held = host.mappings()
+    if held >= work.MAPPINGS_PER_PROCESS {
+        dispatch.say("host card: a mapping more than the kernel allows a program\n")
+        return -TOO_MANY
+    }
+    if held + 1 > mostMappings { mostMappings = held + 1 }
+    mapped += 1
+    return unsafe { inner.map(context, memory_handle, offset, size, address, flags) }
+}
+
+fn fence(context: u32) -> isize {
+    const held = host.fences()
+    if held >= work.FENCES_PER_PROCESS {
+        dispatch.say("host card: a fence more than the kernel allows a program\n")
+        return -TOO_MANY
+    }
+    if held + 1 > mostFences { mostFences = held + 1 }
+    return inner.fence(context)
+}
+
+fn submit(context: u32, streams: usize, count: usize, fence_handle: u32) -> isize {
+    if lostContext != 0 && context == lostContext { return -Status.peer_gone }
+    submits += 1
+    if loseAt != 0 && submits == loseAt {
+        dispatch.say("host card: this submit is lost, as a hang loses it\n")
+        lostContext = context
+        return @intCast(isize, submits)
+    }
+    const first: *const gpucard.Stream = unsafe { @ptrFromInt(*const gpucard.Stream, streams) }
+    const drawing = first.*.engine == gpucard.Engine.GRAPHICS
+    const started = std.time.monotonicNanoseconds()
+    const answer = onItsOwn(context, streams, count, fence_handle)
+    const report = host.report()
+    if saying {
+        sayCount("host card: submit ", submits)
+        dispatch.say(if drawing { " graphics" } else { " compute" })
+        sayCount(", streams ", count)
+        const list: [*]const gpucard.Stream = unsafe { @ptrFromInt([*]const gpucard.Stream, streams) }
+        var words: usize = 0
+        for stream in list[0..count] { words += @intCast(usize, stream.words) }
+        sayCount(" of ", words)
+        dispatch.say(" words")
+        sayCount(", draws ", report.*.draws)
+        sayCount(", dispatches ", report.*.dispatches)
+        sayCount(", microseconds ", (std.time.monotonicNanoseconds() - started) / 1000)
+        sayCount("; before it memory ", asked - askedBefore)
+        sayCount(", mappings ", mapped - mappedBefore)
+        sayCount(", waits ", waits - waitsBefore)
+        dispatch.say("\n")
+        askedBefore = asked
+        mappedBefore = mapped
+        waitsBefore = waits
+    }
+    if answer < 0 {
+        sayCount("host card: submit ", submits)
+        dispatch.say(" refused: status ")
+        dispatch.sayNumber(@intCast(i64, answer))
+        dispatch.say("\n")
+    } else if host.lost(context) {
+        sayCount("host card: THE CARD WOULD HANG in submit ", submits)
+        dispatch.say(": ")
+        dispatch.say(failureText(report.*.failure))
+        sayCount(" (failure ", @intCast(usize, @intFromEnum(report.*.failure)))
+        sayCount(", stream ", report.*.stream)
+        sayCount(", word ", report.*.word)
+        sayHexed(", detail ", report.*.detail)
+        sayHexed(", ", report.*.detail2)
+        sayCount("; shader stop ", @intCast(usize, @intFromEnum(report.*.stop)))
+        sayCount(" at word ", report.*.pc)
+        sayHexed(", ", report.*.stopDetail)
+        sayCount("; memory ", @intCast(usize, @intFromEnum(report.*.cacheFailure)))
+        dispatch.say("); numbers: card_run.mlx's Failure, wave.mlx's Stop, card_cache.mlx's Failure\n")
+        if report.*.failure == run.Failure.wave { sayCode(report.*.detail, report.*.pc) }
+    }
+    return answer
+}
+
+// The instructions of the shader at card address `address` before and at
+// word `stop`, where it stopped, as text.
+fn sayCode(address: u64, stop: usize) -> void {
+    const at = cache.bytesAt(address, 0)
+    if at == 0 { return }
+    const code: [*]const u32 = unsafe { @ptrFromInt([*]const u32, at) }
+    var word: usize = 0
+    while word <= stop && word < 4096 {
+        var inst: encode.Inst = undefined
+        const length = decode.decode(code[0..4096], word, &inst)
+        if length == 0 {
+            dispatch.say("host card:   (no instruction)\n")
+            return
+        }
+        if word + 24 > stop {
+            var text: decode.Text = undefined
+            decode.clear(&text)
+            decode.text(&inst, &text)
+            sayCount("host card:   ", word)
+            dispatch.say("  ")
+            dispatch.say(text.bytes[0..text.length])
+            dispatch.say(if word == stop { "    <- here\n" } else { "\n" })
+        }
+        word += length
+    }
+}
+
+fn sayHexed(what: []const u8, value: u64) -> void {
+    dispatch.say(what)
+    dispatch.sayHex(@intCast(usize, value))
+}
+
+fn failureText(failure: run.Failure) -> []const u8 {
+    return match failure {
+        .none => "nothing",
+        .padding => "a stream's length is no multiple of 8 words",
+        .header => "a word that is no packet's header",
+        .overrun => "a packet past its stream's end",
+        .packet => "a packet the host card does not know",
+        .form => "the compute bit or the predicate",
+        .range => "a register outside the ranges",
+        .unset => "a register nobody set",
+        .value => "a register's value the card does not take",
+        .shader => "the shader's address is not mapped executable",
+        .wave => "the shader stopped",
+        .memory => "memory",
+        .action => "an event or a cache action it does not model",
+        .draw => "a draw needs what the fixed part's model does not have",
+        .order => "a draw before the packet it needs",
+    }
+}
+
+fn wait(items: usize, count: usize, timeout: u64) -> isize {
+    waits += 1
+    if lostContext == 0 || count == 0 { return inner.wait(items, count, timeout) }
+    const list: [*]WaitItem = unsafe { @ptrFromInt([*]WaitItem, items) }
+    var k: usize = 0
+    while k < count {
+        list[k].seen = State.PEER_GONE
+        k += 1
+    }
+    return @intCast(isize, count)
+}
+
+export fn mlx_host_card_end() -> void {
+    sayCount("host card: submits ", submits)
+    sayCount(", at most ", mostMemory)
+    sayCount(" memory objects, ", mostMappings)
+    sayCount(" mappings, ", mostFences)
+    sayCount(" fences; at most ", dispatch.roomMost)
+    dispatch.say(" bytes of the arena in one command\n")
+}
+
+fn offer() -> void {
+    host.reset()
+    var facts = host.rx580(1)
+    // (As brixOS's kernel describes the card once it serves programs
+    // (gpu_offer.mlx): the system's memory is there for them, and none of
+    // the card's own that the processor reaches, so what a program writes
+    // comes to the card by copies, as on the real one.)
+    facts.flags |= gpucard.Flag.SYSTEM_MEMORY | gpucard.Flag.PROGRAMS
+    if graphics { facts.graphicsRings = 1 }
+    _ = host.add(&facts)
+    host.setTileModes(compute.TILE_MODES[0..])
+    inner = host.interface()
+    var over = inner
+    over.memory = memory
+    over.memoryOf = memoryOf
+    over.map = map
+    over.fence = fence
+    over.submit = submit
+    over.wait = wait
+    // (brixOS's kernel holds a program's own pages for the card.)
+    over.hostMemory = true
+    if reason.whole() || dispatch.setting("MLX_VULKAN_CARD_ANYWAY\x00").length != 0 || dispatch.noCommand == 0 { _ = driver.offer(over) } else { device.use(over) }
+    dispatch.atEnd(@intFromPtr(mlx_host_card_end))
+}
+
+// The borrowed driver offered; nothing when its library does not open.
+fn offerBorrowed() -> void {
+    borrowed.loseAt = loseAt
+    const path = dispatch.setting("MLX_VULKAN_CARD_BORROW\x00")
+    if path.length == 0 || !borrowed.offer(path.pointer) { dispatch.say("host card: MLX_VULKAN_CARD_BORROW names no driver's library that opens\n") }
+}
+
+fn noReason(address: usize, capacity: usize) -> usize { return 0 }
+
+export fn __mlx_init() -> void {
+    const wanted = dispatch.setting("MLX_VULKAN_CARD\x00")
+    if equal(wanted, "borrowed") {
+        loseAt = number(dispatch.setting("MLX_VULKAN_CARD_LOSE\x00"))
+        dispatch.roomBytes = 64 * 1024 * 1024
+        library.carry(@intFromPtr(offerBorrowed), @intFromPtr(noReason))
+        return
+    }
+    graphics = equal(wanted, "host")
+    if !graphics && !equal(wanted, "compute") { return }
+    loseAt = number(dispatch.setting("MLX_VULKAN_CARD_LOSE\x00"))
+    saying = dispatch.setting("MLX_VULKAN_CARD_SAY\x00").length != 0
+    if dispatch.setting("MLX_VULKAN_CARD_GO_ON\x00").length != 0 { dispatch.noCommand = 0 }
+    // (The rooms are the real library's, so that a command that wants more
+    // than one ends here and not on the user's card: `onItsOwn`.)
+    library.carry(@intFromPtr(offer), @intFromPtr(reason.why))
+}

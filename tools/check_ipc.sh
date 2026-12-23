@@ -87,7 +87,11 @@ Name=org.example.Started
 Exec=$ipc --dbus serve org.example.Started
 SERVICE
 
-"$work/synapse" --verbose --auth-timeout 2 --services "$work/services" > "$work/bus.log" 2>&1 &
+# Watching every message is no program's by its name (ipc.monitor): the
+# bus is told that this dbus-monitor may.
+monitor_grant=()
+if command -v dbus-monitor > /dev/null; then monitor_grant=(--grant "$(readlink -f "$(command -v dbus-monitor)")"); fi
+"$work/synapse" --verbose --auth-timeout 2 --services "$work/services" "${monitor_grant[@]}" > "$work/bus.log" 2>&1 &
 bus_pid=$!
 for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break; sleep 0.1; done
 [[ -S "$XDG_RUNTIME_DIR/bus" ]] || fail "the bus does not listen"
