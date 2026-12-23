@@ -47,6 +47,12 @@ WTF_MAKE_TZONE_ALLOCATED_IMPL(MediaPlayerPrivateMlx);
 
 // The latency asked of MLX Audio: what its server holds of the sound.
 static constexpr uint32_t audioLatencyMilliseconds = 100;
+// The first sound waits this long for the server to answer, then the
+// clock goes by the time until it does.
+static constexpr Seconds audioOpenWait { 1_s };
+// A server that takes nothing for this long stands still: the clock goes
+// by the time, and it is asked again later.
+static constexpr Seconds audioStandstill { 2_s };
 // The samples of a media source's track that wait in the player (more
 // come when a third of them are played).
 static constexpr size_t queueLimit = 90;
@@ -307,6 +313,66 @@ struct MediaPlayerPrivateMlx::Frame {
     MediaTime end() const { return time + duration; }
 };
 
+// A stream on MLX Audio being opened, by a thread of its own: the bus and
+// the server take what time they need to answer (one that stands still
+// never does; whether the app may play may be asked of the user), and
+// neither the player's end nor its pictures wait for them. A stream that
+// comes when nobody wants it any more is closed.
+class MediaPlayerPrivateMlx::AudioOpening final : public ThreadSafeRefCounted<AudioOpening> {
+public:
+    static Ref<AudioOpening> start(uint32_t rate, uint32_t channels)
+    {
+        Ref opening = adoptRef(*new AudioOpening(rate, channels));
+        Thread::create("MlxAudioOpen"_s, [opening] {
+            opening->finish(mlxweb_audio_open(opening->rate, opening->channels, audioLatencyMilliseconds));
+        })->detach();
+        return opening;
+    }
+    ~AudioOpening()
+    {
+        if (m_output)
+            mlxweb_audio_close(m_output);
+    }
+
+    // Whether the server answered, waited for up to `timeout`.
+    bool isDone(Seconds timeout)
+    {
+        Locker locker { m_lock };
+        if (!m_done && timeout > 0_s)
+            m_condition.waitFor(m_lock, timeout);
+        return m_done;
+    }
+    // The stream, the caller's from here on; 0 when there is none.
+    size_t take()
+    {
+        Locker locker { m_lock };
+        return std::exchange(m_output, 0);
+    }
+
+    const uint32_t rate;
+    const uint32_t channels;
+
+private:
+    AudioOpening(uint32_t rate, uint32_t channels)
+        : rate(rate)
+        , channels(channels)
+    {
+    }
+
+    void finish(size_t output)
+    {
+        Locker locker { m_lock };
+        m_output = output;
+        m_done = true;
+        m_condition.notifyAll();
+    }
+
+    Lock m_lock;
+    Condition m_condition;
+    size_t m_output { 0 };
+    bool m_done { false };
+};
+
 // The sound's thread's own: its decoder, its stream on MLX Audio.
 struct MediaPlayerPrivateMlx::AudioDecoding {
     RefPtr<MediaTrackConfigurationMlx> configuration;
@@ -321,6 +387,9 @@ struct MediaPlayerPrivateMlx::AudioDecoding {
     uint32_t outputRate { 0 };
     uint32_t outputChannels { 0 };
     uint32_t outputVolume { 65536 };
+    RefPtr<AudioOpening> opening;
+    // The next opening is waited for (audioOpenWait): nothing was played.
+    bool waitForOpening { true };
     MonotonicTime nextOpen;
     // When the server will have played all it was given.
     MonotonicTime playedOut;
@@ -1261,6 +1330,7 @@ void MediaPlayerPrivateMlx::audioLoop()
         mlxweb_media_aac_destroy(audio.decoder);
     if (audio.output)
         mlxweb_audio_close(audio.output);
+    // (A stream still being opened is closed when it comes.)
 }
 
 // An AAC block decoded and what is wanted of it handed over: nothing
@@ -1333,11 +1403,30 @@ void MediaPlayerPrivateMlx::openAudioOutput(AudioDecoding& audio)
         mlxweb_audio_close(audio.output);
         audio.output = 0;
         audio.nextOpen = { };
+        audio.waitForOpening = true;
     }
+    if (audio.opening && (audio.opening->rate != audio.rate || audio.opening->channels != audio.channels))
+        audio.opening = nullptr;
     if (!audio.output) {
-        if (MonotonicTime::now() < audio.nextOpen)
+        if (!audio.opening) {
+            if (MonotonicTime::now() < audio.nextOpen)
+                return;
+            audio.opening = AudioOpening::start(audio.rate, audio.channels);
+        }
+        if (std::exchange(audio.waitForOpening, false)) {
+            auto deadline = MonotonicTime::now() + audioOpenWait;
+            while (!audio.opening->isDone(20_ms) && MonotonicTime::now() < deadline) {
+                Locker locker { m_lock };
+                if (m_threadsShouldExit)
+                    return;
+            }
+            if (!audio.opening->isDone(0_s))
+                MEDIA_TRACE("the sound server has not answered yet, the clock goes by the time");
+        }
+        if (!audio.opening->isDone(0_s))
             return;
-        audio.output = mlxweb_audio_open(audio.rate, audio.channels, audioLatencyMilliseconds);
+        audio.output = audio.opening->take();
+        audio.opening = nullptr;
         MEDIA_TRACE("sound of %u Hz, %u channels: %s", audio.rate, audio.channels, audio.output ? "a stream on MLX Audio" : "no sound server, the clock goes by the time");
         if (!audio.output) {
             audio.nextOpen = MonotonicTime::now() + 5_s;
@@ -1350,6 +1439,33 @@ void MediaPlayerPrivateMlx::openAudioOutput(AudioDecoding& audio)
     if (auto volume = m_streamVolume.load(); volume != audio.outputVolume) {
         mlxweb_audio_set_volume(audio.output, volume);
         audio.outputVolume = volume;
+    }
+}
+
+// The samples to the server as it asks for them: never longer than the
+// player lives or the stream goes on.
+void MediaPlayerPrivateMlx::giveAudio(AudioDecoding& audio, std::span<const float> samples)
+{
+    auto taken = MonotonicTime::now();
+    while (!samples.empty()) {
+        auto frames = mlxweb_audio_write(audio.output, samples.data(), samples.size() / audio.channels, 50);
+        auto now = MonotonicTime::now();
+        bool stands = !frames && now - taken > audioStandstill;
+        if (frames < 0 || stands) {
+            MEDIA_TRACE("%s", stands ? "the sound server stands still, the clock goes by the time" : "the sound server went");
+            mlxweb_audio_close(audio.output);
+            audio.output = 0;
+            audio.nextOpen = now + (stands ? 5_s : 1_s);
+            return;
+        }
+        if (frames) {
+            samples = samples.subspan(static_cast<size_t>(frames) * audio.channels);
+            taken = now;
+            continue;
+        }
+        Locker locker { m_lock };
+        if (m_threadsShouldExit || m_audio.generation != audio.generation)
+            return;
     }
 }
 
@@ -1416,12 +1532,8 @@ void MediaPlayerPrivateMlx::writeAudio(AudioDecoding& audio, const MediaTime& st
     }
 
     auto before = MonotonicTime::now();
-    if (audio.output && !mlxweb_audio_write(audio.output, samples.data(), frames)) {
-        MEDIA_TRACE("the sound server went");
-        mlxweb_audio_close(audio.output);
-        audio.output = 0;
-        audio.nextOpen = MonotonicTime::now() + 1_s;
-    }
+    if (audio.output)
+        giveAudio(audio, samples.first(frames * audio.channels));
     auto now = MonotonicTime::now();
     audio.playedOut = std::max(audio.playedOut, before) + Seconds(static_cast<double>(frames) / audio.rate);
     if (audio.output) {

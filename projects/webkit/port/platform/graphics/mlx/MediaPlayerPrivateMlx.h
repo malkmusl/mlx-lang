@@ -173,6 +173,7 @@ private:
         bool ended { false };
     };
 
+    class AudioOpening;
     struct AudioDecoding;
     struct VideoDecoding;
     struct Frame;
@@ -202,6 +203,7 @@ private:
     void audioLoop();
     void playAudioSample(AudioDecoding&, MediaSampleMlx&);
     void openAudioOutput(AudioDecoding&);
+    void giveAudio(AudioDecoding&, std::span<const float>);
     void writeAudio(AudioDecoding&, const MediaTime&, std::span<const float>);
 
     void videoLoop();
