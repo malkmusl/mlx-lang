@@ -1,7 +1,7 @@
 # Work in progress on 2026-12-22, as patches
 
 Each file here is what one lane of work had changed but not yet committed
-when this snapshot was taken (10:17 UTC). The lanes' commits themselves are
+when this snapshot was taken (10:48 UTC). The lanes' commits themselves are
 merged into this branch; these patches are only the unfinished remainder,
 kept so that nothing is lost if the session that runs the lanes ends.
 A patch is half-written work: it may not build. Each applies with
@@ -10,20 +10,16 @@ history). This directory goes when the lanes have committed their work.
 
 | Patch | Branch of the lane | On commit | Files | What it is |
 |---|---|---|---|---|
-| `audit-toolchain.commits.patch` | `wt-vk-canvas` | `4cd149506` | 314 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `audit-toolchain.patch` | `wt-vk-canvas` | `f7df5b8ea` | 8 | audit fixes in mlxlibc, mlxlibcpp and mlx-ld, the one being built |
-| `cc-hunt.commits.patch` | `wt-cc-hunt` | `4cd149506` | 174 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `desk-rights.commits.patch` | `wt-vk-driver` | `4cd149506` | 335 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `desk-rights.patch` | `wt-vk-driver` | `886f51e78` | 2 |  |
-| `gates-g4a.commits.patch` | `wt-vk-offer` | `4cd149506` | 215 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `ld-memory.commits.patch` | `wt-vk-shader` | `4cd149506` | 249 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `overflow.commits.patch` | `wt-overflow` | `4cd149506` | 231 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `audit-kernel.commits.patch` | `wt-asm` | `e3384f0c5` | 494 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `audit-toolchain.commits.patch` | `wt-vk-canvas` | `e3384f0c5` | 14 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `cc-hunt.commits.patch` | `wt-cc-hunt` | `e3384f0c5` | 174 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `cc-hunt.patch` | `wt-cc-hunt` | `983ec01b7` | 22 | mlx-cc and mlx4 miscompiles found by comparing with g++: the fix being built |
+| `desk-rights.commits.patch` | `wt-vk-driver` | `e3384f0c5` | 34 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `overflow.commits.patch` | `wt-overflow` | `e3384f0c5` | 231 | commits of this lane not merged yet (their merge conflicts): `git am` |
 | `overflow.patch` | `wt-overflow` | `002654ec0` | 1 |  |
-| `raw-wrap.patch` | `wt-f32-literal` | `4cd149506` | 5 |  |
-| `threads-kernel.commits.patch` | `wt-vk-kernel` | `4cd149506` | 209 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `unpack.patch` | `HEAD` | `a61cb5ad1` | 1 | brixOS: packed boot-archive files unpacked piece by piece |
+| `raw-wrap.commits.patch` | `wt-f32-literal` | `e3384f0c5` | 6 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `threads-s2.commits.patch` | `wt-asm-encoder` | `e3384f0c5` | 494 | commits of this lane not merged yet (their merge conflicts): `git am` |
 | `voyager-card.patch` | `wt-voyager-fast` | `d65c51f25` | 10 |  |
-| `voyager-dark.commits.patch` | `wt-voyager-dark` | `4cd149506` | 203 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `voyager-dark.patch` | `wt-voyager-dark` | `9f6c56691` | 8 |  |
-| `voyager-load.commits.patch` | `wt-voyager-load` | `4cd149506` | 263 | commits of this lane not merged yet (their merge conflicts): `git am` |
-| `voyager-load.patch` | `wt-voyager-load` | `42534d4fb` | 641 |  |
+| `voyager-dark.commits.patch` | `wt-voyager-dark` | `e3384f0c5` | 209 | commits of this lane not merged yet (their merge conflicts): `git am` |
+| `voyager-dark.patch` | `wt-voyager-dark` | `089ffbcc3` | 2 |  |
+| `voyager-load.commits.patch` | `wt-voyager-load` | `e3384f0c5` | 263 | commits of this lane not merged yet (their merge conflicts): `git am` |
