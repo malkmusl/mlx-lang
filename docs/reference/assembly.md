@@ -363,7 +363,10 @@ message at its line and column) and this page's examples against the test
 that runs them; `--levels` runs the tests below at every optimization
 level, and `--random COUNT` as many programs of random functions with
 texts among them, each function against the same one in Mlx alone
-(`tools/assembler/random_functions.py`).
+(`tools/assembler/random_functions.py`). `tools/check_assembler.sh`
+compares the assembler with GNU as and llvm-mc in some 140 000
+instructions and has the processor run every form it can, to see that it
+reads and writes what the assembler says of it.
 
 | Test | holds |
 | --- | --- |
