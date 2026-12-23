@@ -1546,6 +1546,48 @@ fn callArgumentAt(nodes: *NodeStore, first_argument: usize, wanted: usize) -> us
     return argument
 }
 
+// Binds, in `call_scope`, each comptime parameter of the function at
+// `function_node` to what the call gives it (a type, or an integer or a
+// bool known at compile time); false when one of them is not known here.
+// `implicit`: 1 for a method called on a value, whose first parameter no
+// argument gives.
+fn bindCallArguments(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: Node, function_source: []const u8, function_tokens: Buffer, function_nodes: *NodeStore, function_node: Node, implicit: usize, call_scope: *Scope, return_type: TypeId) -> bool {
+    const type_type = types_module.primitive(types, types_module.Kind.type_type)
+    var parameter = function_node.lhs
+    var index: usize = 0
+    var bound = true
+    while parameter != ast.NONE && bound {
+        const parameter_node = ast_store.Store.get(function_nodes, parameter)
+        if parameter_node.extra & 1 != 0 {
+            const argument = if index < implicit { ast.NONE } else { callArgumentAt(nodes, call.rhs, index - implicit) }
+            if argument == ast.NONE {
+                bound = false
+            } else {
+                const name_token = lexer.tokenAt(function_tokens, parameter_node.mainToken)
+                const name_pointer = tokenPointer(function_source, function_tokens, parameter_node.mainToken)
+                const value = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, argument, return_type)
+                if value.0 == type_type && value.1 != 0 {
+                    var type_symbol = symbols_module.create(name_pointer, name_token.length, ast.NONE, type_type, value.1, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
+                    type_symbol.comptimeTag = @intCast(u8, @intFromEnum(comptime_module.Kind.type_value))
+                    const defined = symbols_module.define(call_scope, name_pointer, name_token.length, symbols_module.append(symbols, &type_symbol))
+                } else {
+                    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, argument, 1000000)
+                    if known.kind == comptime_module.Kind.integer || known.kind == comptime_module.Kind.boolean {
+                        var value_symbol = symbols_module.create(name_pointer, name_token.length, ast.NONE, if value.0 != 0 { value.0 } else { types_module.primitive(types, types_module.Kind.comptime_int_type) }, 0, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
+                        comptime_module.storeIn(&value_symbol, known)
+                        const defined = symbols_module.define(call_scope, name_pointer, name_token.length, symbols_module.append(symbols, &value_symbol))
+                    } else {
+                        bound = false
+                    }
+                }
+            }
+        }
+        parameter = parameter_node.next
+        index += 1
+    }
+    return bound
+}
+
 // The annotated return type of a generic function (`-> ?T`, `-> []const
 // T`, `-> Box(T)`) resolved for one call, in a scope where the comptime
 // parameters are what the call gives them; 0 when it cannot be.
@@ -1567,42 +1609,50 @@ fn derivedCallReturnType(source: []const u8, path: []const u8, tokens: Buffer, n
     if function_node.extra == ast.NONE { return 0 }
     if !isComptimeTypeParameterName(function_source, function_path, function_tokens, function_nodes, function_node, ast.NONE, function_node.extra) { return 0 }
     var call_scope = symbols_module.initChildScopeFromParent(module_scope, 8)
-    const type_type = types_module.primitive(types, types_module.Kind.type_type)
-    var parameter = function_node.lhs
-    var index: usize = 0
-    var bound = true
-    while parameter != ast.NONE && bound {
-        const parameter_node = ast_store.Store.get(function_nodes, parameter)
-        if parameter_node.extra & 1 != 0 {
-            const argument = callArgumentAt(nodes, call.rhs, index)
-            if argument == ast.NONE {
-                bound = false
-            } else {
-                const name_token = lexer.tokenAt(function_tokens, parameter_node.mainToken)
-                const name_pointer = tokenPointer(function_source, function_tokens, parameter_node.mainToken)
-                const value = expressionWithReturn(source, path, tokens, nodes, types, symbols, scope, argument, return_type)
-                if value.0 == type_type && value.1 != 0 {
-                    var type_symbol = symbols_module.create(name_pointer, name_token.length, ast.NONE, type_type, value.1, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
-                    type_symbol.comptimeTag = @intCast(u8, @intFromEnum(comptime_module.Kind.type_value))
-                    const defined = symbols_module.define(&call_scope, name_pointer, name_token.length, symbols_module.append(symbols, &type_symbol))
-                } else {
-                    const known = comptime_module.evaluate(source, tokens, nodes, types, symbols, scope, argument, 1000000)
-                    if known.kind == comptime_module.Kind.integer || known.kind == comptime_module.Kind.boolean {
-                        var value_symbol = symbols_module.create(name_pointer, name_token.length, ast.NONE, if value.0 != 0 { value.0 } else { types_module.primitive(types, types_module.Kind.comptime_int_type) }, 0, symbols_module.FLAG_CONSTANT, symbols_module.State.initialized)
-                        comptime_module.storeIn(&value_symbol, known)
-                        const defined = symbols_module.define(&call_scope, name_pointer, name_token.length, symbols_module.append(symbols, &value_symbol))
-                    } else {
-                        bound = false
-                    }
-                }
-            }
-        }
-        parameter = parameter_node.next
-        index += 1
-    }
+    const bound = bindCallArguments(source, path, tokens, nodes, types, symbols, scope, call, function_source, function_tokens, function_nodes, function_node, 0, &call_scope, return_type)
     var result: usize = 0
     if bound { result = resolveType(function_source, function_path, function_tokens, function_nodes, types, symbols, &call_scope, function_node.extra) }
     symbols_module.deinitScope(&call_scope)
+    return result
+}
+
+// The type the parameter that takes argument `wanted` of the call has in
+// the instance the call makes, where the function writes it over its
+// comptime parameters (`value: T`, `at: *T`, `items: []T`): the type an
+// argument has to fit, which the function's own type leaves `anytype`. 0
+// for every other parameter, and where the call does not say what the
+// comptime parameters are (in a generic body, before its instance).
+pub fn instanceParameterType(source: []const u8, path: []const u8, tokens: Buffer, nodes: *NodeStore, types: *TypeStore, symbols: *SymbolStore, scope: *Scope, call: Node, symbol: *symbols_module.Symbol, implicit: usize, wanted: usize, return_type: TypeId) -> TypeId {
+    if symbol.*.declaration == ast.NONE || symbol.*.flags & symbols_module.FLAG_FUNCTION == 0 { return 0 }
+    const context = symbols_module.moduleContext(symbols, symbol.*.moduleId)
+    if context.nodesAddress == 0 || context.tokensAddress == 0 || context.scopeAddress == 0 { return 0 }
+    var function_nodes: *NodeStore = undefined
+    var function_tokens: Buffer = undefined
+    var module_scope: *Scope = undefined
+    unsafe {
+        function_nodes = @ptrFromInt(*NodeStore, context.nodesAddress)
+        function_tokens = @ptrFromInt(*Buffer, context.tokensAddress).*
+        module_scope = @ptrFromInt(*Scope, context.scopeAddress)
+    }
+    const function_source = context.sourcePointer[0..context.sourceLength]
+    const function_path = context.pathPointer[0..context.pathLength]
+    const function_node = ast_store.Store.get(function_nodes, symbol.*.declaration)
+    if function_node.tag != ast.Tag.function_declaration { return 0 }
+    var parameter = function_node.lhs
+    var index: usize = 0
+    while parameter != ast.NONE && index < wanted + implicit {
+        parameter = ast_store.Store.get(function_nodes, parameter).next
+        index += 1
+    }
+    if parameter == ast.NONE { return 0 }
+    const parameter_node = ast_store.Store.get(function_nodes, parameter)
+    if parameter_node.extra & 1 != 0 || parameter_node.lhs == ast.NONE { return 0 }
+    if !isComptimeTypeParameterName(function_source, function_path, function_tokens, function_nodes, function_node, parameter, parameter_node.lhs) { return 0 }
+    var call_scope = symbols_module.initChildScopeFromParent(module_scope, 8)
+    var result: TypeId = 0
+    if bindCallArguments(source, path, tokens, nodes, types, symbols, scope, call, function_source, function_tokens, function_nodes, function_node, implicit, &call_scope, return_type) { result = resolveType(function_source, function_path, function_tokens, function_nodes, types, symbols, &call_scope, parameter_node.lhs) }
+    symbols_module.deinitScope(&call_scope)
+    if result != 0 && types_module.get(types, result).*.kind == types_module.Kind.anytype_type { return 0 }
     return result
 }
 
@@ -2806,7 +2856,15 @@ fn expressionTyped(source: []const u8, path: []const u8, tokens: Buffer, nodes: 
             const expected = types_module.extraAt(types, current_function_type.*.extraStart + index + implicit_count)
             classes.flows(source, path, tokens, nodes, types, symbols, argument, actual.0, expected)
             if actual.0 == 0 || !fits(source, path, tokens, nodes, types, symbols, scope, argument, actual.0, expected, return_type) || literal_fit.misfit(source, tokens, nodes, types, argument, expected) { return -> (0, 0) }
-            if types_module.get(types, expected).*.kind == types_module.Kind.anytype_type { inferred_result = actual.0 }
+            if types_module.get(types, expected).*.kind == types_module.Kind.anytype_type {
+                inferred_result = actual.0
+                // (`value: T` is `anytype` in the function's type: the
+                // argument fits what T is in this call's instance.)
+                if callee_symbol.0 {
+                    const instance_type = instanceParameterType(source, path, tokens, nodes, types, symbols, scope, node, symbols_module.symbolAt(symbols, callee_symbol.1), implicit_count, index, return_type)
+                    if instance_type != 0 && (!fits(source, path, tokens, nodes, types, symbols, scope, argument, actual.0, instance_type, return_type) || literal_fit.misfit(source, tokens, nodes, types, argument, instance_type)) { return -> (0, 0) }
+                }
+            }
             argument = ast_store.Store.get(nodes, argument).next
             index += 1
         }
