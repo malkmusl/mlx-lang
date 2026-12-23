@@ -2,9 +2,9 @@
 // SourceBuffer (MP4 initialization and media segments) read by the
 // demuxer of port/mlx/media.mlx (std.mp4); the tracks go to WebCore as
 // an initialization segment (MediaSampleMlx.h's tracks and descriptions)
-// and to the player, every sample as a MediaSampleMlx to WebCore's
-// track buffers, which hand them back (enqueueSample) to the player's
-// queues in presentation order.
+// and to the player, every sample as a MediaSampleMlx, with what it is
+// decoded with, to WebCore's track buffers, which hand them back
+// (enqueueSample) to the player's queues in decoding order.
 #pragma once
 
 #if ENABLE(VIDEO) && ENABLE(MEDIA_SOURCE)
@@ -19,6 +19,7 @@ namespace WebCore {
 
 class MediaPlayerPrivateMlx;
 class MediaSourcePrivateMlx;
+class MediaTrackConfigurationMlx;
 
 class SourceBufferPrivateMlx final : public SourceBufferPrivate, public CanMakeWeakPtr<SourceBufferPrivateMlx> {
 public:
@@ -45,8 +46,9 @@ private:
     uint64_t sourceBufferLogIdentifier() final { return m_logIdentifier; }
 
     MediaPlayerPrivateMlx* player() const;
+    static bool holdsInitialization(std::span<const uint8_t>);
     bool processInitialization();
-    bool processSamples();
+    bool processSamples(std::span<const uint8_t>);
 
     // A track of this buffer's stream: the demuxer's index and the ID
     // the player and WebCore know it by.
@@ -56,13 +58,12 @@ private:
         uint32_t timescale { 1 };
         uint64_t editMediaTime { 0 };
         bool isVideo { false };
-        FloatSize size;
+        RefPtr<MediaTrackConfigurationMlx> configuration;
     };
 
     ContentType m_contentType;
     size_t m_demuxer { 0 };
     Vector<uint8_t> m_pending;
-    bool m_haveTracks { false };
     Vector<Track> m_tracks;
     const Ref<const Logger> m_logger;
     uint64_t m_logIdentifier { 0 };

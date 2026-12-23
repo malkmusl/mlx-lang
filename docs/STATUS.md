@@ -18,6 +18,36 @@ Done, tested here (4-core cloud container, lavapipe: no video GPU):
   frame-threaded; 1080p about 7 pictures a second on one thread, 12 on
   three. The player uses it whenever the GPU's decoder does not take a
   stream. tests/424, check_voyager scenario "hevc".
+- YouTube's videos play in Voyager (2026-12-23): seen with the CPU's
+  decoder in YouTube's embedded player, from an hour into a video on for
+  three minutes (H.264 854x480, AAC). The watch page itself was not seen:
+  YouTube asked this machine to prove that it is no robot, and its stream
+  server sends this address some videos and others not (another browser
+  here gets the same). Seeks, another quality, the end, the next video and
+  a second tab are checked on our own media source pages. What was wrong:
+  a script's play() did nothing (the page had no identity, so no media
+  session: ebd0fd770); a picture that came late was thrown away, and
+  from then on every one (a black or frozen box beside running sound);
+  a second initialization segment was not read, a new size not decoded.
+  See PORT.md "Media"; check_voyager scenarios 26c (mse.html) and 26d
+  (msepages.html).
+- Many videos on a page, or one after another: only the three that stood
+  still last keep threads and a decoder; memory stays flat with one element
+  and many videos, and comes back when a page is left. A sound server that
+  does not answer no longer stops the browser. Tabs behind know that they
+  are (document.hidden), and of their videos a picture a second is read. A
+  fragmented MP4 given as a file plays (it ended at once). Scenario 26e
+  (mseplayers.html).
+- Known limits: a plain MP4 is loaded whole before its first picture;
+  video elements a page drops stay in memory (about twice what they were
+  given) until the page is left, and `tools/check_voyager_players.sh
+  collected` fails for it, until mlx-cc destroys the members after a
+  `return;` in a destructor (CODEGEN_EPOCH 189, a whole build of WebKit);
+  pages are told that no pointer can hover (`(hover: hover)` is false:
+  WebKit's EmptyChromeClient, whose answer an embedder cannot change
+  without a chrome client all its own).
+- VP9, AV1 and Opus are not decoded, and every question of a page about
+  them says so: YouTube then sends H.264, 1080p at most.
 - Voyager's Backspace crash on YouTube's search box (commit d76b100):
   the page settings' generic font families were empty, so
   `-webkit-body` was a null family. Scenario 27 covers it.
@@ -30,7 +60,12 @@ Not tested on real hardware (to do at home, RX 580 with RADV's UVD):
 - Main 10 on the GPU (10-bit session, G10X6_B10X6R10X6_2PLANE_420, rounded
   to 8 bits on read-back; UVD6 may refuse it, the player then falls back
   to the CPU).
-- YouTube in Voyager with the fixes (search box, Backspace, playback).
+- YouTube in Voyager with the GPU's decoder. Its first pictures of every
+  size are compared with the CPU's; if they differ, or a call fails, the
+  CPU's goes on and the trace says why:
+
+      MLX_TRACE_MEDIA=1 ./mlx-out/webkit/mlx/bin/voyager 'https://www.youtube.com/watch?v=bCYbR48EsSM&t=3607s' 2> voyager.log
+      grep -a "^media:" voyager.log | grep -v "codec\|capabilities"
 
 Commands:
 
