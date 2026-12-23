@@ -47,16 +47,23 @@ private:
     {
         if (!m_dark.load())
             return *m_original;
-        if (!m_asked) {
-            m_asked = true;
-            if (RefPtr image = NativeImage::create(MlxDarkCompositedImages::changed(m_image->platformImage())))
-                m_changed = makeUnique<CoordinatedPlatformLayerBufferNativeImage>(image.releaseNonNull(), OptionSet<TextureMapperFlags> { TextureMapperFlags::ShouldBlend }, nullptr);
+        // (Again whenever a layer's ground changed: mostly the same answer.)
+        if (auto grounds = MlxDarkCompositedImages::grounds(); m_asked != grounds) {
+            m_asked = grounds;
+            auto changed = MlxDarkCompositedImages::changed(m_image->platformImage());
+            if (auto identifier = changed ? changed->uniqueID() : 0; identifier != m_changedIdentifier) {
+                m_changedIdentifier = identifier;
+                m_changed = nullptr;
+                if (RefPtr image = NativeImage::create(WTF::move(changed)))
+                    m_changed = makeUnique<CoordinatedPlatformLayerBufferNativeImage>(image.releaseNonNull(), OptionSet<TextureMapperFlags> { TextureMapperFlags::ShouldBlend }, nullptr);
+            }
         }
         return m_changed ? *m_changed : *m_original;
     }
 
     const std::atomic<bool>& m_dark;
-    bool m_asked { false };
+    std::optional<unsigned> m_asked;
+    uint32_t m_changedIdentifier { 0 };
     const Ref<NativeImage> m_image;
     std::unique_ptr<CoordinatedPlatformLayerBuffer> m_original;
     std::unique_ptr<CoordinatedPlatformLayerBuffer> m_changed;

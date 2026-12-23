@@ -2,7 +2,7 @@
 """The pictures of the dark mode's test pages, drawn here from shapes and
 arithmetic: logos on nothing and on white, pictures of text, a photo of a
 landscape at dusk and one of snow, a loaf on white, tiles, icons in a
-sprite. Our own, small, the same bytes each time.
+sprite, a map's tiles. Our own, small, the same bytes each time.
 
     projects/webkit/tests/dark/make_pictures.py    # rewrites pictures/*.png
 """
@@ -194,6 +194,25 @@ def chart():
     picture.save("chart.png", alpha=False)
 
 
+def map_tiles():
+    """A map's tiles, 256x256: a plain with a border and a name, a coast,
+    the open sea; and names on nothing that lie on all of them."""
+    land, water, border, name = (.949, .937, .914), (.667, .827, .875), (.76, .64, .76), (.42, .29, .48)
+    plain = Picture(256, 256, (*land, 1))
+    plain.shape(lambda x, y: 0 <= y - 60 - .2 * x < 2, border, 1, (0, 60, 256, 114))
+    plain.disc(190, 190, 9, water)
+    plain.text(60, 140, 2, "PLAINS", name)
+    plain.save("map-plain.png", alpha=False)
+    coast = Picture(256, 256, (*land, 1))
+    coast.shape(lambda x, y: x > 120 + 30 * math.sin(y / 40) + 8 * math.sin(y / 9), water, 1, (70, 0, 256, 256))
+    coast.shape(lambda x, y: 0 <= y - 111 - .1 * x < 2 and x < 100, border, 1, (0, 111, 100, 124))
+    coast.save("map-coast.png", alpha=False)
+    Picture(256, 256, (*water, 1)).save("map-sea.png", alpha=False)
+    names = Picture(256, 256)
+    names.text(30, 60, 2, "NORTH SEA", (.2, .2, .25))
+    names.save("map-names.png")
+
+
 def main():
     os.makedirs(HERE, exist_ok=True)
     logo("logo-black.png", BLACK)
@@ -207,6 +226,7 @@ def main():
     tiles()
     sprite()
     chart()
+    map_tiles()
 
 
 if __name__ == "__main__":

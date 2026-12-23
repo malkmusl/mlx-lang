@@ -134,7 +134,13 @@ public:
     explicit MlxDarkCompositedImages(const std::atomic<bool>& dark);
     ~MlxDarkCompositedImages();
     static const std::atomic<bool>* current();
-    // The changed one, null: IMAGE itself.
+    // The image with this SkImage::uniqueID() lies on GROUND now, which was
+    // AUTHORGROUND (not said: on the page's own ground).
+    static void liesOn(uint32_t image, const SkColor4f& authorGround, const SkColor4f& ground);
+    // Another after each call of liesOn() that said something new: time to
+    // ask again.
+    static unsigned grounds();
+    // The changed one, its pixels made; null: IMAGE itself.
     static sk_sp<SkImage> changed(const sk_sp<SkImage>& image);
 
 private:

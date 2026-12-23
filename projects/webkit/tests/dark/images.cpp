@@ -733,6 +733,22 @@ static void photos()
     expect(contrast(multiplied.at(20, 10), darkGround) < 1.02f, "a multiplied photo's white is the page", contrast(multiplied.at(20, 10), darkGround), 1.02);
     expect(multiplied.at(160, 200) == copyOf(*half).getColor(160, 200), "a multiplied photo is as it was");
     judged("map-tile", made(256, 256, SK_ColorWHITE, [](SkCanvas& canvas) { map(canvas, 256, 256); }), { Kind::Leave });
+    // Decoded, it may not say that it is opaque; of the plains and the sea
+    // there are pale ones, with a border and a name in them, and plain ones.
+    judged("map-tile-decoded", made(256, 256, SK_ColorTRANSPARENT, [](SkCanvas& canvas) { map(canvas, 256, 256); }), { Kind::Leave });
+    auto tile = [](const char* name, SkColor land, bool written) {
+        judged(name, made(256, 256, SK_ColorTRANSPARENT, [=](SkCanvas& canvas) {
+            canvas.drawColor(land);
+            if (!written)
+                return;
+            canvas.drawLine(0, 60, 256, 100, ink(0xffc8a8c8, 2));
+            canvas.drawCircle(190, 180, 9, ink(0xffaad3df));
+            write(canvas, "PLAINS", 70, 130, 10, 0xff6a4a7a);
+        }), { Kind::Leave });
+    };
+    tile("map-tile-plain", 0xfff2efe9, true);
+    tile("map-tile-sea", 0xffaad3df, false);
+    tile("map-tile-coast", 0xffaad3df, true);
     // (One of many that make a map stays, or they would no longer fit each
     // other; a whole map is a drawing.)
     judged("map", made(640, 420, SK_ColorWHITE, [](SkCanvas& canvas) { map(canvas, 640, 420); }), { Kind::Turn, Kind::Leave, Kind::Calm });
@@ -1111,6 +1127,21 @@ static void browsersOwn()
     expect(!MlxDarkCompositedImages::current(), "and none after it");
     expect(!!MlxDarkCompositedImages::changed(made(260, 48, SK_ColorTRANSPARENT, wordmark(SK_ColorBLACK, SK_ColorBLACK))), "a layer's logo is changed");
     expect(!MlxDarkCompositedImages::changed(photo(320, 240)), "a layer's photo stays");
+    // On a yellow banner that stays yellow it stays, on the page it is lifted.
+    auto logo = made(260, 48, SK_ColorTRANSPARENT, wordmark(SK_ColorBLACK, SK_ColorBLACK));
+    auto yellow = SkColor4f::FromColor(0xffffcc00);
+    MlxDarkCompositedImages::liesOn(logo->uniqueID(), yellow, yellow);
+    unsigned said = MlxDarkCompositedImages::grounds();
+    expect(!MlxDarkCompositedImages::changed(logo), "a layer's logo on a banner that stays, stays");
+    MlxDarkCompositedImages::liesOn(logo->uniqueID(), yellow, yellow);
+    expect(MlxDarkCompositedImages::grounds() == said, "a layer's ground said again is nothing new");
+    MlxDarkCompositedImages::liesOn(logo->uniqueID(), SkColors::kWhite, SkColor4f::FromColor(darkGround));
+    expect(MlxDarkCompositedImages::grounds() != said, "another one is");
+    auto shown = MlxDarkCompositedImages::changed(logo);
+    expect(!!shown, "a layer's logo is changed when its ground is");
+    SkPixmap map;
+    expect(shown && shown->peekPixels(&map), "a layer's image is pixels, for the GPU's compositor");
+    expect(shown && MlxDarkCompositedImages::changed(logo) == shown, "and asked again the same");
 }
 
 // --- What it costs -----------------------------------------------------------

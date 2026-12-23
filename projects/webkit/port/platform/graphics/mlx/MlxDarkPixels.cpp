@@ -259,13 +259,29 @@ static bool isCode(const MlxDarkPixels& pixels)
 // One pale colour running into the next, nothing in it: a ground.
 static bool isGradient(const MlxDarkLook& look) { return look.edges < 0.002f && look.shaded < 0.05f && look.light > 0.99f && look.lightness > 0.9f && look.paperShare > 0.1f && look.colors > 1; }
 
+// As large as a map's tiles are, and nothing transparent in it (a decoded
+// PNG does not always say so).
+static bool isTileSized(const MlxDarkPixels& pixels)
+{
+    if (pixels.width != pixels.height || (pixels.width != 256 && pixels.width != 512))
+        return false;
+    uint32_t all = 0xff000000;
+    for (int y = 0; !pixels.opaque && y < pixels.height; ++y) {
+        auto* row = pixels.words + static_cast<size_t>(y) * pixels.stride;
+        for (int x = 0; x < pixels.width; ++x)
+            all &= row[x];
+        if (all != 0xff000000)
+            return false;
+    }
+    return true;
+}
+
 static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixels)
 {
     // A map's tile, one of many that make one picture: as they are, or they
     // would no longer fit each other. (Something in the middle of pure
     // white is none.)
-    if (pixels.opaque && pixels.width == pixels.height && (pixels.width == 256 || pixels.width == 512)
-        && (look.paperBorder < 0.995f || look.paperShare > 0.999f || std::min({ look.paper[0], look.paper[1], look.paper[2] }) < 250))
+    if ((look.paperBorder < 0.995f || look.paperShare > 0.999f || std::min({ look.paper[0], look.paper[1], look.paper[2] }) < 250) && isTileSized(pixels))
         return MlxDarkNature::Unknown;
     const bool opaque = look.onPaper || (look.clear < 0.002f && look.soft < 0.02f);
     // One colour, over all of it or none of it.
@@ -704,7 +720,7 @@ static bool isClearlyPhoto(const MlxDarkPixels& pixels, MlxDarkLook& look)
     constexpr int across = 8, down = 6, length = 32;
     const int width = pixels.width;
     const int height = pixels.height;
-    if (width < 96 || height < 72 || (pixels.opaque && width == height && (width == 256 || width == 512)))
+    if (width < 96 || height < 72)
         return false;
     uint32_t seen[128] = { };
     int same = 0, shaded = 0, bright = 0;

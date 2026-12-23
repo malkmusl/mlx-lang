@@ -699,14 +699,68 @@ MlxDarkCompositedImages::~MlxDarkCompositedImages() { compositedDark = m_before;
 
 const std::atomic<bool>* MlxDarkCompositedImages::current() { return compositedDark; }
 
+// The grounds of images that are layers, by the image's id (guarded by the
+// memory's lock).
+struct CompositedGround {
+    SkColor4f author;
+    SkColor4f now;
+};
+static std::unordered_map<uint32_t, CompositedGround>& compositedGrounds()
+{
+    static auto& grounds = *new std::unordered_map<uint32_t, CompositedGround>;
+    return grounds;
+}
+static std::atomic<unsigned> groundsSaid;
+
+void MlxDarkCompositedImages::liesOn(uint32_t image, const SkColor4f& authorGround, const SkColor4f& ground)
+{
+    constexpr size_t mostGrounds = 1024;
+    std::lock_guard lock(memory().lock);
+    auto& grounds = compositedGrounds();
+    auto found = grounds.find(image);
+    if (found != grounds.end() && found->second.author == authorGround && found->second.now == ground)
+        return;
+    // (Those still shown are said again soon.)
+    if (found == grounds.end() && grounds.size() >= mostGrounds)
+        grounds.clear();
+    grounds[image] = { authorGround, ground };
+    groundsSaid.fetch_add(1, std::memory_order_release);
+}
+
+unsigned MlxDarkCompositedImages::grounds() { return groundsSaid.load(std::memory_order_acquire); }
+
 sk_sp<SkImage> MlxDarkCompositedImages::changed(const sk_sp<SkImage>& image)
 {
     if (!image)
         return nullptr;
-    // (Its ground is not known here: the page's.)
-    MlxDarkImagePlace place;
-    place.ground = mlxDarkColor(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
-    return mlxDarkImage(*image, SkRect::Make(image->bounds()), place).image;
+    auto& memory = WebCore::memory();
+    sk_sp<Changed> pixels;
+    {
+        MlxDarkImagePlace place;
+        std::lock_guard lock(memory.lock);
+        auto& grounds = compositedGrounds();
+        if (auto found = grounds.find(image->uniqueID()); found != grounds.end()) {
+            place.authorGround = found->second.author;
+            place.ground = found->second.now;
+        } else
+            place.ground = mlxDarkColor(SkColors::kWhite, MlxDarkRole::Section, SkColors::kWhite, SkColors::kWhite);
+        auto shown = mlxDarkImage(*image, SkRect::Make(image->bounds()), place).image;
+        if (!shown || !shown->isLazyGenerated())
+            return shown;
+        auto* entry = memory.find(bitmapKey | image->uniqueID());
+        pixels = entry->made[entry->answer->made].changed;
+    }
+    // Made now, and outside of the lock: the GPU's compositor uploads
+    // pixels, it does not draw a lazy image.
+    pixels->pixels();
+    std::lock_guard lock(memory.lock);
+    if (auto* entry = memory.find(bitmapKey | image->uniqueID())) {
+        for (auto& made : entry->made) {
+            if (made.changed == pixels)
+                return paintedNow(made);
+        }
+    }
+    return imageOf(pixels);
 }
 
 bool mlxDarkIcon(uint32_t* pixels, int width, int height, int stride, SkColor ground)
