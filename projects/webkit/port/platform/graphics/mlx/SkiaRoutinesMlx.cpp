@@ -4,17 +4,22 @@
 // SkVx's vectors as arrays: each lane of each operation a call of
 // templates nested a few levels deep. A translucent box composited each
 // frame took 65 ms of an 800x600 frame that way (the compositor's profile:
-// `mlx-profile --thread MlxCompositor`, in SkOpts's blit_row_color32).
+// `mlx-profile --thread MlxCompositor`, in SkOpts's blit_row_color32),
+// and a pixel of a glyph 540 ns, 44 % of the painting of a page of text.
 // Skia chooses these routines at run time through the function pointers
 // of SkOpts (SkOpts.h: what its SSE, AVX and NEON versions replace); the
 // port sets them, once, to the same arithmetic on plain integers: two
 // channels a multiplication (SkColorPriv.h's SkAlphaMulQ), whole words
-// stored. The results are the portable routines', bit for bit.
+// stored. The results are the portable routines', bit for bit
+// (tests/skia/check.sh compares them).
 #include "config.h"
 #include "MlxSkiaRoutines.h"
 
+#include "MlxSkiaPipeline.h"
+
 #if USE(SKIA)
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+#include "src/core/SkBlitMask.h"
 #include "src/core/SkBlitRow.h"
 #include "src/core/SkColorPriv.h"
 #include "src/core/SkMemset.h"
@@ -53,6 +58,33 @@ static void blitRowS32AOpaque(SkPMColor* destination, const SkPMColor* source, i
             destination[i] = pixel;
         else if (pixel)
             destination[i] = pixel + scaled(destination[i], 256 - alpha);
+    }
+}
+
+// COLOR through a MASK of coverage (a glyph's, 0 to 255 a pixel) over
+// DESTINATION (SkBlitMask_opts.h's blit_mask_d32_a8): the colour scaled by
+// the coverage, over the pixel. Its three cases are one: for an opaque
+// colour, black among them, the scaled colour's alpha is the coverage
+// itself. (Of 0 it leaves the pixel as it is, of 255 an opaque colour
+// replaces it: most of a glyph's pixels.)
+static void blitMaskD32A8(SkPMColor* destination, size_t destinationRowBytes, const SkAlpha* mask, size_t maskRowBytes, SkColor color, int width, int height)
+{
+    const uint32_t premultiplied = SkPreMultiplyColor(color);
+    const uint32_t full = SkGetPackedA32(premultiplied) == 255 ? 255 : 256;
+    for (; height > 0; --height) {
+        for (int i = 0; i < width; ++i) {
+            uint32_t coverage = mask[i];
+            if (!coverage)
+                continue;
+            if (coverage == full) {
+                destination[i] = premultiplied;
+                continue;
+            }
+            uint32_t source = scaled(premultiplied, coverage + 1);
+            destination[i] = source + scaled(destination[i], 256 - (source >> 24));
+        }
+        destination = reinterpret_cast<SkPMColor*>(reinterpret_cast<char*>(destination) + destinationRowBytes);
+        mask += maskRowBytes;
     }
 }
 
@@ -106,8 +138,10 @@ void installMlxSkiaRoutines()
     static bool installed = [] {
         // (Skia's own choice first, so that a later SkGraphics::Init keeps
         // the port's.)
+        SkOpts::Init_BlitMask();
         SkOpts::Init_BlitRow();
         SkOpts::Init_Memset();
+        SkOpts::blit_mask_d32_a8 = blitMaskD32A8;
         SkOpts::blit_row_color32 = blitRowColor32;
         SkOpts::blit_row_s32a_opaque = blitRowS32AOpaque;
         SkOpts::memset16 = memset16;
@@ -116,6 +150,7 @@ void installMlxSkiaRoutines()
         SkOpts::rect_memset16 = rectMemset16;
         SkOpts::rect_memset32 = rectMemset32;
         SkOpts::rect_memset64 = rectMemset64;
+        installMlxSkiaPipeline();
         return true;
     }();
     (void)installed;

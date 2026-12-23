@@ -189,8 +189,9 @@ What C++ has and Mlx has not is written out of what Mlx has:
   its guard (`c.__mlxcc_guard_acquire`).
 - **A pointer to a member function** is a word, the function's address
   or, for a virtual one, its table offset and one (functions begin at
-  multiples of 16, so the low bit tells them apart); the call reads the
-  table when the bit is set.
+  multiples of 16, so the low bit tells them apart), with what is added
+  to the object's address for a base after the class's first in the high
+  16 bits; the call adds it and reads the table when the bit is set.
 - **What one side of `?:`, `&&` or `||` hoists** (a temporary
   constructed for one arm) runs on that side's condition: the condition
   is kept in a variable of the function (`chosen_N`), the hoisted

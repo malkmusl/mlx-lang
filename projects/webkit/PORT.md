@@ -850,7 +850,13 @@ port takes:
   (lists/webcore-mlx-skipped.txt) after a display of its own whose
   context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
   surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
-  nothing. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  nothing. A filter's result is kept (`MlxFilterResults`: 48 MiB and 64
+  results at most, let go when the page is hidden) and taken again while
+  the filter with its scale, the sizes and every pixel of its source are
+  the same, whatever else the frame's damage touches: a spinner in a
+  dialog that blurs the whole page (1060x760) filters for 2 ms a frame
+  instead of 280. What is under the backdrop is still painted, and the
+  result composited, each frame. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
   and filters.html (blend.html is known to fail on the GPU's compositor:
   TextureMapper, WebKitGTK's too, does not blend a layer with what is
   under it).
@@ -858,11 +864,13 @@ port takes:
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
   plays the recording back into each dirty tile's raster buffer on a
-  `WorkerPool` (half the cores, 1 to 8, `WEBKIT_SKIA_CPU_PAINTING_THREADS`
-  as WebKit reads it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
-  `SkSurface`s on the compositor's side, copying in a buffer's dirty
-  rectangle when its painting is complete, and draws them (with the
-  damage's culling) for `SkiaCompositingLayer`. On the GPU's compositor
+  `WorkerPool` (the processors but two, the main thread's and the
+  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
+  it); `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
+  side: a buffer that is a whole tile as it is, when its painting is
+  complete, a smaller one's dirty rectangle copied into a raster
+  `SkSurface` of the tile; and draws them (with the damage's culling) for
+  `SkiaCompositingLayer`. On the GPU's compositor
   the recordings are played back by Ganesh over ANGLE's GLES instead:
   the host gives its painting engine the proxy of the main thread's Skia
   context, and each recording (forced dark applied when it was recorded,
@@ -893,7 +901,15 @@ port takes:
   the main thread; the compositor (a `WorkQueue`, "MlxCompositor") paints
   the committed scene into the frame's pixels (`SkSurfaces::WrapPixels`)
   with `SkiaCompositingLayer::paint` and the frame's damage, and tells
-  the embedder a frame is ready. Two modes: **Threaded** (Voyager) and
+  the embedder a frame is ready. A frame is painted with no lock held,
+  into a buffer of the compositor's own, and handed over by exchanging
+  that and the last frame's under `m_frameLock` (the rule, and what each
+  thread may touch, stand beside it in the header); what the buffer it
+  gets back lacks, the damage it has just painted, is copied when the
+  next frame starts to draw, less what that paints itself. So taking a
+  frame waits for a copy at most, not for the frame that paints: with a
+  page of a large animated backdrop blur and a busy script, 0.3 ms
+  instead of 728 (medians). Two modes: **Threaded** (Voyager) and
   **Synchronous** (webcore-dump: `composite()` flushes and paints on the
   calling thread, for tests; on the GPU on the compositor's thread,
   waited for, since the GL context is that thread's).
@@ -1009,22 +1025,59 @@ port takes:
 
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
-pipeline: the port sets SkOpts's row blends and fills to plain integer
-versions (SkiaRoutinesMlx.cpp, the same results), and the compositor
+pipeline: the port sets SkOpts's glyph masks, row blends and fills to
+plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
+with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
+Gaussians, a line equal to the last one copied), both with the same
+results. The blur has no pointer to set: skia.mlx compiles
+Skia's SkBlurEngine.cpp with its engine under another name, and the port
+defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
+the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
+64 pixels a stage) where each stage of a pipeline is one of the 36 the
+port has: those that github.com, Wikipedia and the saved pages ask for
+(pictures at whole pixels, moved, scaled or turned; gradients; tints;
+coverage, clips and masks; source over, multiply, screen and the
+destination's two). Any other stage (repeated pictures, colour matrices,
+the rarer blends, floats loaded or stored) leaves the whole pipeline to
+Skia's floats, whose least and greatest of two are the port's inline
+ones (MlxSkiaFloats.h, included first by skia.mlx); so do numbers the
+stages cannot hold, a gradient's colours out of 0 to 1, coordinates beyond
+the floats' range and sums of pixels that are not premultiplied. The
+colours one pipeline stores are the floats' or 1 of 255 beside, in 5 of
+1000 at most of the pixels the test compares (those a pipeline leaves
+alone among them). Several, for a layer or an image filter, add up, and a
+blend such as the hue shows more of a small difference (124 of 255 once in
+random drawings).
+tests/skia/check.sh compares all of them with Skia's (`--times`: their
+CPU time a pixel). The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
-copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+copied or blended) rather than as an image shader, and which leaves out
+of the frame's first fill, the page's white, what the opaque tiles that
+follow it cover: the rest is filled before anything else is drawn.
+`MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
-the paint), `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+the paint, the wait for the update's tiles) and its damage's bounds,
+`MLX_TRACE_LAYER_PAINTS` each recording of a layer.
 
 Voyager presents frames as they come: the compositor wakes the window's
 loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),
 and the window copies the frame and commits it. `VOYAGER_TRACE=1` prints
-`voyager: compositor paints N frames M fps F`: N the layers' recordings
-on the main thread, M the frames composited, F the compositor's frames in
-the last second; tools/check_voyager.sh scrolls a long page (frames
-composited, no recording) and runs a CSS animation (no recording, the
-compositor at the display's rate, `requestAnimationFrame` at it too).
+`voyager: compositor paints N frames M slowest paint A wait B flush C
+tiles D ms damage WxH P pixels fps F`: N the layers' recordings on the
+main thread, M the frames composited (on the GPU ` textures T` follows);
+then, of the frames of the last second, the largest times (the painting;
+the wait for the frame's pixels; the layers' changes taken; the update's
+wait for its tiles) and the damage of the one that painted most, its
+bounds and pixels; F the frames a second. F is a rate only when each
+frame was wanted by the time the one before was done, or on the display's
+next ticks. Otherwise nothing changed in between, and the line ends `idle
+between, in the last second K` with their number: a blinking caret makes
+two frames of 0.2 ms, which says nothing of the speed
+(`MlxLayerTreeHost::lastSecond`). tools/check_voyager.sh scrolls a long
+page (frames composited, no recording) and runs a CSS animation (no
+recording, the compositor at the display's rate, `requestAnimationFrame`
+at it too).
 
 webcore-dump composites too, synchronously (`--no-compositing`: the view
 painted whole, as before M8): `--png` is the composited frame, `--layers`
@@ -2215,8 +2268,11 @@ What M2 found, and how the port meets it without a patch:
     the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
     compositor's sprites (MlxCompositingCanvas) make translated layers
     cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
-    but a scaled or rotated layer's tiles, filters and masks still go
-    through the raster pipeline a pixel at a time.
+    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
+    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
+    a pixel, was 270). Colour filters by a matrix, repeated background
+    pictures and the blends without a stage of the port's still go
+    through its floats a pixel at a time.
   - 103 of the 374 tests of compositing/ that dump a layer tree pass
     (tests/layout/compositing.txt). The others: functions of
     `internals` webcore-dump's shim does not have (its settings,

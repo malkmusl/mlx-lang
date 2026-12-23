@@ -71,7 +71,7 @@ input ("U" a service starting, "u" the progress in percent, "C", "M",
 "m", "Q" with its first argument byte set to keep the picture), each
 answered with ACK or NAK on its output; when the input ends, the splash
 quits. Told to quit keeping its picture, it writes its last frame to
-/temporary/screen-picture (`picture.mlx`: a header and the pixels, from
+/temporary/screen/picture (`picture.mlx`: a header and the pixels, from
 the frame's own memory; the init removes one an earlier boot left) for
 the program that takes the screen: the
 compositor fades in from it and removes it, the console removes it;
