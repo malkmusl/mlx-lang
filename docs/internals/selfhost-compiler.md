@@ -1240,7 +1240,13 @@ The linker holds neither its input nor its output in memory (Voyager's:
   killed or finds the disk full leaves the program before it, never part
   of a new one (where the disk has no room for both, the old one goes
   first). It writes rather than maps: a full disk is an error, not a
-  SIGBUS. `mlx-ar` and the objects of mlx-cc go the same way.
+  SIGBUS. `mlx-ar` and the objects of mlx-cc go the same way. Several
+  that write one `PATH` at the same time each have a file of their own,
+  which they hold locked (`fs.lock`; `PATH.mlx-new-1` is the second's):
+  all of them take the place, one after the other, whole. One that is not
+  locked is what a killed link left and goes with the next. A pipe takes
+  a map or an archive, no program; a folder that takes no new file has
+  `PATH` written over in place, unless it is one of the link's inputs.
 
 A file that changes while it is linked: one that is replaced, as all of
 our tools do it, is linked as it was; one written over in place is

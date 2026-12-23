@@ -412,10 +412,60 @@ EOF_S
     grep -qF "cannot write" "$work/limit.err" || fail "a file over the limit is not named: $(head -3 "$work/limit.err")"
     cmp -s "$work/placed" "$work/placed.copy" || fail "a link that failed changed the program before it"
     [[ ! -e "$work/placed.mlx-new" ]] || fail "a link that failed left placed.mlx-new"
-    (cd "$work" && ./link_check --twice both 2> both.err) || fail "two that write one file at once do not leave the later one's"
-    [[ "$(cat "$work/both")" == second && ! -e "$work/both.mlx-new" ]] || fail "two that write one file at once leave something else"
-    grep -qF "at the same time" "$work/both.err" || fail "the one of two that lost its file is not told why: $(head -3 "$work/both.err")"
+    # (What a link that was killed left goes; what no link left stays.)
+    mkdir "$work/placed.mlx-new"
+    ln -s hello.o "$work/placed.mlx-new-1"
+    head -c 100000 /dev/zero | tee "$work/placed.mlx-new-2" > "$work/placed.mlx-new-7"
+    (cd "$work" && ./mlx-ld -o placed hello.o libhelper.a) || fail "mlx-ld does not link beside what others left"
+    cmp -s "$work/placed" "$work/placed.copy" || fail "what a link that was killed left is in the program"
+    [[ -d "$work/placed.mlx-new" && -L "$work/placed.mlx-new-1" && ! -e "$work/placed.mlx-new-2" && ! -e "$work/placed.mlx-new-7" ]] || fail "mlx-ld leaves or takes away the wrong files: $(cd "$work" && ls -d placed.mlx-new*)"
+    rm -r -- "$work/placed.mlx-new" "$work/placed.mlx-new-1"
+    # (As long a name as there can be.)
+    long=$(printf 'n%.0s' {1..255})
+    (cd "$work" && ./mlx-ld -o "$long" hello.o libhelper.a && ln "$long" placed.long && ./mlx-ld -o "$long" common_a.o common_b.o) || fail "mlx-ld does not write a program with a long name"
+    cmp -s "$work/placed.long" "$work/placed" || fail "a program with a long name is written over in place"
+    rm -f -- "$work/$long" "$work/placed.long"
+    (cd "$work" && ln -s loop loop && ! ./mlx-ld -o loop hello.o libhelper.a 2> /dev/null) || fail "mlx-ld replaces a symbolic link to itself"
     echo "ok   the program takes its place whole or not at all"
+
+    # Several that write one file at the same time (two builds in one
+    # tree): each one's takes the place, whole; whoever looks meanwhile
+    # finds a whole one.
+    (cd "$work" && ./link_check --twice both 2> both.err) || fail "of three that write one file at once not each one's is there: $?"
+    [[ "$(cd "$work" && echo both*)" == "both both.err" ]] || fail "three that write one file at once leave something else"
+    (cd "$work" && printf 'char big[2 << 20] = { 1 };\nint main(void) { return big[0] - 1; }\n' > crowd.c && gcc -c -fPIE crowd.c && ./mlx-ld -o crowd crowd.o && cp crowd crowd.copy) || fail "mlx-ld does not link crowd.o"
+    linkers=()
+    for _ in 1 2 3 4; do
+        (cd "$work" && for _ in {1..25}; do ./mlx-ld -o crowd crowd.o 2>> crowd.err || exit 1; done) &
+        linkers+=($!)
+    done
+    partial=0
+    for _ in {1..100}; do cmp -s "$work/crowd" "$work/crowd.copy" || partial=1; done
+    failed=0
+    for linker in "${linkers[@]}"; do wait "$linker" || failed=1; done
+    (( failed == 0 )) || fail "a link fails because another one writes the same file: $(head -3 "$work/crowd.err")"
+    (( partial == 0 )) || fail "a program is seen while it is written"
+    [[ "$(cd "$work" && echo crowd.mlx-new*)" == "crowd.mlx-new*" ]] || fail "links at the same time leave $(cd "$work" && echo crowd.mlx-new*)"
+    echo "ok   links that write one file at the same time all do, and nobody finds part of a program"
+
+    # What is written in order goes to a pipe too; a program is not, and
+    # says so. What a descriptor names is written itself, but never over
+    # an input.
+    (cd "$work" && ./mlx-ld -Map placed.map -o placed hello.o libhelper.a && ./mlx-ld -Map /dev/stdout -o placed hello.o libhelper.a | cat > piped.map) || fail "mlx-ld writes no map to a pipe"
+    cmp -s "$work/placed.map" "$work/piped.map" || fail "the map in a pipe is another"
+    (cd "$work" && ./mlx-ar rcs /dev/stdout helper.o common_a.o | cat > piped.a && ./mlx-ar rcs plain.a helper.o common_a.o) || fail "mlx-ar writes no archive to a pipe"
+    cmp -s "$work/plain.a" "$work/piped.a" || fail "the archive in a pipe is another"
+    (cd "$work" && ! ./mlx-ld -o /dev/stdout hello.o libhelper.a 2> piped.err | cat > /dev/null) || fail "mlx-ld writes a program to a pipe"
+    grep -qF "as a pipe takes it" "$work/piped.err" || fail "a program for a pipe is not named: $(head -3 "$work/piped.err")"
+    (cd "$work" && ./mlx-ld -o /dev/stdout hello.o libhelper.a > redirected) || fail "mlx-ld does not write the program to its output"
+    cmp -s "$work/redirected" "$work/placed" || fail "the program in the output is another"
+    cp "$work/hello.o" "$work/own.o"
+    (cd "$work" && ! ./mlx-ld -o /dev/fd/9 own.o libhelper.a 9<> own.o 2> own.err) || fail "mlx-ld writes a program over its input"
+    grep -qF "over its own input" "$work/own.err" || fail "a program over its input is not named: $(head -3 "$work/own.err")"
+    cmp -s "$work/own.o" "$work/hello.o" || fail "mlx-ld damages the input it would write over"
+    (cd "$work" && ./mlx-ld -o own.o own.o libhelper.a) || fail "mlx-ld does not replace its input"
+    cmp -s "$work/own.o" "$work/placed" || fail "the program in its input's place is another"
+    echo "ok   a pipe, a descriptor and a program in its input's place"
 
     # An input that changes while it is read. mlx-ld waits for its last
     # input, a pipe, with the archive before it already mapped: an archive
@@ -441,8 +491,6 @@ EOF_S
     }
     changing replaced sh -c './mlx-ar rcs changing.a helper.o && ./mlx-ar rcs changing.a common_a.o' || fail "mlx-ld does not link an archive that was replaced: $(head -3 "$work/replaced.err")"
     cmp -s "$work/replaced" "$work/steady" || fail "an archive replaced while it was linked changes the program"
-    changing written sh -c 'sleep 0.01; cat libhelper.a > changing.a' && fail "mlx-ld links an archive written over meanwhile"
-    grep -qF "written over while it was linked" "$work/written.err" || fail "an archive written over is not named: $(head -3 "$work/written.err")"
     changing cut sh -c ': > changing.a' 2> /dev/null && fail "mlx-ld links an archive cut short meanwhile"
     [[ ! -e "$work/written" && ! -e "$work/cut" ]] || fail "an archive that changed left a program"
     echo "ok   an archive replaced while it is linked is harmless, one written over is refused"
