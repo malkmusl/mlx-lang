@@ -293,6 +293,10 @@ pub fn lowestBit(x: u64) -> u64 {
 }
 ```
 
+The largest example is std.crypto: `std/src/crypto/x86_64/*.mlx` holds its
+ciphers, hashes and fields as whole functions, each beside its Mlx form in
+`std/src/crypto`, and `tools/check_crypto.sh` asks both the same questions.
+
 ## What the compiler says
 
 The place is the line and the column in the assembly, not of the `@asm`.

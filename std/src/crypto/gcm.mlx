@@ -24,7 +24,7 @@
 
 const std = @import("std")
 const aes = @import("../aes.mlx")
-const code = @import("./x86_64/aes.mlx")
+const instructions = @import("./x86_64/aes.mlx")
 const machine = @import("./machine.mlx")
 
 // (Its size matters: see std.crypto.bignum on locals of a kilobyte. So
@@ -99,13 +99,13 @@ pub const Ghash = struct {
 // with zeroes.
 pub fn ghash(aead: *Gcm, state: *Ghash, data: [*]const u8, length: usize) -> void {
     if aead.*.cipher.native {
-        const area = enter(aead)
-        area[STATE] = state.*.y0
-        area[STATE + 1] = state.*.y1
-        hashNear(area, data, length)
-        state.*.y0 = area[STATE]
-        state.*.y1 = area[STATE + 1]
-        leave(area, length)
+        var near: Near = undefined
+        near.state[0] = state.*.y0
+        near.state[1] = state.*.y1
+        hashNear(aead, &near, data, length)
+        state.*.y0 = near.state[0]
+        state.*.y1 = near.state[1]
+        leave(&near)
         return
     }
     const h1 = aead.*.high
@@ -189,162 +189,138 @@ pub fn finish(aead: *Gcm) -> void {
 }
 
 // ---------------------------------------------------------------------------
-// With AES's instructions and the carry-less product (tools/crypto/aes.s):
-// a whole record in one of std.crypto.machine's areas, piece by piece.
+// With AES's instructions and the carry-less product
+// (std/src/crypto/x86_64/aes.mlx), on whole blocks where the caller has
+// them and on a copy of what is left. A number of GHASH has its low word
+// first.
 
-const Power = fn([*]u64, [*]const u64, [*]const u64) -> void
-const Blocks = fn([*]u64, [*]const u64, [*]const u64, usize) -> void
-const Counter = fn([*]const u64, [*]u64, usize, [*]const u64, usize, [*]u64) -> void
+const Near = struct {
+    // GHASH's state.
+    state: [2]u64
+    // The counter block, and the tag's mask.
+    counter: [2]u64
+    mask: [2]u64
+    // A block that is not where it could be worked on.
+    part: [2]u64
+}
 
-// The area: the round keys, H to H^8, GHASH's state, the counter block,
-// the tag's mask, then the text. A number of GHASH has its low word first.
-const POWERS: usize = aes.KEYS
-const STATE: usize = POWERS + 16
-const COUNTER: usize = STATE + 2
-const MASK: usize = COUNTER + 2
-const TEXT: usize = MASK + 2
+// So much is encrypted and then hashed at a time (whole blocks): the hash
+// finds it near.
+const PIECE: usize = 8192
 
-// H to H^8, each times x (aes.s says why), beside the cipher's keys.
+// H to H^8, each times x (x86_64/aes.mlx says why), beside the cipher's
+// keys.
 fn powersOf(aead: *Gcm) -> void {
     if comptime machine.X86_64 {
-        const area = machine.take()
         const over = 0 -% (aead.*.high >> 63)
-        area[0] = (aead.*.low << 1) ^ (over & 1)
-        area[1] = ((aead.*.high << 1) | (aead.*.low >> 63)) ^ (over & 13979173243358019584)
-        var power: usize = 1
+        var first: [2]u64 = [2]u64{ (aead.*.low << 1) ^ (over & 1), ((aead.*.high << 1) | (aead.*.low >> 63)) ^ (over & 13979173243358019584) }
+        var last: [2]u64 = [2]u64{ first[0], first[1] }
+        const powers: [*]u64 = &aead.*.cipher.keys
+        var power: usize = 0
         while power < 8 {
-            machine.at(Power, code.code(), code.ghash_power)(area + power * 2, area + power * 2 - 2, area)
+            if power > 0 { instructions.ghashPower(&last, &last, &first) }
+            powers[aes.SPARE + power * 2] = last[0]
+            powers[aes.SPARE + power * 2 + 1] = last[1]
             power += 1
         }
-        var index: usize = 0
-        while index < 16 {
-            aead.*.cipher.keys[aes.SPARE + index] = area[index]
-            index += 1
-        }
-        machine.give(area, 16)
+        machine.wipe(unsafe { @ptrCast([*]u8, &first) }, 16)
+        machine.wipe(unsafe { @ptrCast([*]u8, &last) }, 16)
     }
 }
 
-fn enter(aead: *Gcm) -> [*]u64 {
-    const area = machine.take()
-    const keys: [*]const u64 = &aead.*.cipher.keys
-    var index: usize = 0
-    while index < aes.KEYS {
-        area[index] = keys[index]
-        index += 1
-    }
-    index = 0
-    while index < 16 {
-        area[POWERS + index] = keys[aes.SPARE + index]
-        index += 1
-    }
-    area[STATE] = 0
-    area[STATE + 1] = 0
-    return area
-}
+// (A pointer to a part of it is made where it is used: one a function
+// returned would put the whole into the aggregate arena.)
 
-inline fn pieceOf(left: usize) -> usize { return if left > machine.PIECE { machine.PIECE } else { left } }
+// What it held goes.
+fn leave(near: *Near) -> void { machine.wipe(unsafe { @ptrCast([*]u8, near) }, @sizeOf(Near)) }
 
-// The area back, after texts of `length` bytes at most.
-fn leave(area: [*]u64, length: usize) -> void { machine.give(area, TEXT + pieceOf(length) / 8 + 2) }
-
-// GHASH over the first `length` bytes at TEXT, zeroes after them up to a
-// whole block.
-fn hashText(area: [*]u64, length: usize) -> void {
+fn hashBlocks(aead: *Gcm, near: *Near, data: [*]const u8, blocks: usize) -> void {
     if comptime machine.X86_64 {
-        const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
-        var end = length
-        while end % 16 != 0 {
-            text[end] = 0
-            end += 1
-        }
-        if end == 0 { return }
-        machine.at(Blocks, code.code(), code.ghash_blocks)(area + STATE, area + POWERS, area + TEXT, end / 16)
+        const keys: [*]const u64 = &aead.*.cipher.keys
+        instructions.ghashBlocks(&near.*.state, keys + aes.SPARE, data, blocks)
     }
 }
 
-fn hashNear(area: [*]u64, data: [*]const u8, length: usize) -> void {
-    var at: usize = 0
-    while at < length {
-        const taken = pieceOf(length - at)
-        machine.load(area + TEXT, data + at, taken)
-        hashText(area, taken)
-        at += taken
+// GHASH over `data`, zeroes after it up to a whole block.
+fn hashNear(aead: *Gcm, near: *Near, data: [*]const u8, length: usize) -> void {
+    const rest = length % 16
+    const whole = length - rest
+    if whole > 0 { hashBlocks(aead, near, data, whole / 16) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        near.*.part = [2]u64{ 0, 0 }
+        machine.load(&near.*.part, data + whole, rest)
+        hashBlocks(aead, near, part, 1)
     }
 }
 
-// The first `length` bytes at TEXT XORed with the counter's stream (and
-// what follows them up to a whole block changed).
-fn countText(area: [*]u64, rounds: usize, length: usize) -> void {
-    if comptime machine.X86_64 {
-        machine.at(Counter, code.code(), code.aes_counter)(area + TEXT, area + TEXT, (length + 15) / 16, area, rounds, area + COUNTER)
+fn countBlocks(aead: *Gcm, near: *Near, input: [*]const u8, blocks: usize, out: [*]u8) -> void {
+    if comptime machine.X86_64 { instructions.aesCounter(input, out, blocks, &aead.*.cipher.keys, aead.*.cipher.rounds, &near.*.counter) }
+}
+
+// `input` XORed with the counter's stream; a rest below a block ends it.
+fn countNear(aead: *Gcm, near: *Near, input: [*]const u8, length: usize, out: [*]u8) -> void {
+    const rest = length % 16
+    const whole = length - rest
+    if whole > 0 { countBlocks(aead, near, input, whole / 16, out) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        machine.load(&near.*.part, input + whole, rest)
+        countBlocks(aead, near, part, 1, part)
+        machine.store(out + whole, &near.*.part, rest)
     }
 }
 
-// The counter block J0, and its encryption, the tag's mask, to MASK: the
-// counter stands at the text's first block then.
-fn countFrom(area: [*]u64, rounds: usize, j0: [*]const u8) -> void {
-    if comptime machine.X86_64 {
-        machine.load(area + COUNTER, j0, 16)
-        area[MASK] = 0
-        area[MASK + 1] = 0
-        machine.at(Counter, code.code(), code.aes_counter)(area + MASK, area + MASK, 1, area, rounds, area + COUNTER)
-    }
+// GHASH's state at 0; the counter block J0 and its encryption, the tag's
+// mask: the counter stands at the text's first block then.
+fn enter(aead: *Gcm, near: *Near, j0: [*]const u8) -> void {
+    near.*.state = [2]u64{ 0, 0 }
+    near.*.part = [2]u64{ 0, 0 }
+    near.*.mask = [2]u64{ 0, 0 }
+    machine.load(&near.*.counter, j0, 16)
+    const mask = unsafe { @ptrCast([*]u8, &near.*.mask) }
+    countBlocks(aead, near, mask, 1, mask)
 }
 
 // The lengths into GHASH, and the tag.
-fn closeNear(area: [*]u64, aadLength: usize, length: usize, tag: [*]u8) -> void {
-    const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
-    writeBig(text, 0, @intCast(u64, aadLength) * 8)
-    writeBig(text, 8, @intCast(u64, length) * 8)
-    hashText(area, 16)
-    writeBig(text, 0, area[STATE + 1])
-    writeBig(text, 8, area[STATE])
-    area[TEXT] = area[TEXT] ^ area[MASK]
-    area[TEXT + 1] = area[TEXT + 1] ^ area[MASK + 1]
-    machine.store(tag, area + TEXT, 16)
+fn closeNear(aead: *Gcm, near: *Near, aadLength: usize, length: usize, tag: [*]u8) -> void {
+    const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+    writeBig(part, 0, @intCast(u64, aadLength) * 8)
+    writeBig(part, 8, @intCast(u64, length) * 8)
+    hashBlocks(aead, near, part, 1)
+    writeBig(part, 0, near.*.state[1])
+    writeBig(part, 8, near.*.state[0])
+    near.*.part[0] = near.*.part[0] ^ near.*.mask[0]
+    near.*.part[1] = near.*.part[1] ^ near.*.mask[1]
+    machine.store(tag, &near.*.part, 16)
 }
 
 fn sealNear(aead: *Gcm, j0: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
-    const rounds = aead.*.cipher.rounds
-    const area = enter(aead)
-    countFrom(area, rounds, j0)
-    hashNear(area, aad.pointer, aad.length)
+    var near: Near = undefined
+    enter(aead, &near, j0)
+    hashNear(aead, &near, aad.pointer, aad.length)
     var at: usize = 0
     while at < length {
-        const taken = pieceOf(length - at)
-        machine.load(area + TEXT, plain + at, taken)
-        countText(area, rounds, taken)
-        machine.store(out + at, area + TEXT, taken)
-        hashText(area, taken)
+        const taken = if length - at > PIECE { PIECE } else { length - at }
+        countNear(aead, &near, plain + at, taken, out + at)
+        hashNear(aead, &near, out + at, taken)
         at += taken
     }
-    closeNear(area, aad.length, length, tag)
-    leave(area, if aad.length > length { aad.length } else { length })
+    closeNear(aead, &near, aad.length, length, tag)
+    leave(&near)
 }
 
-// The tag is made and compared first; a text of one piece is still there
-// then.
+// The tag is made and compared first.
 fn openNear(aead: *Gcm, j0: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, tagLength: usize, out: [*]u8) -> bool {
-    const rounds = aead.*.cipher.rounds
-    const area = enter(aead)
-    countFrom(area, rounds, j0)
-    hashNear(area, aad.pointer, aad.length)
-    hashNear(area, sealed, length)
+    var near: Near = undefined
+    enter(aead, &near, j0)
+    hashNear(aead, &near, aad.pointer, aad.length)
+    hashNear(aead, &near, sealed, length)
     var computed: [16]u8 = undefined
-    closeNear(area, aad.length, length, &computed)
+    closeNear(aead, &near, aad.length, length, &computed)
     const good = same(&computed, tag, tagLength)
-    if good {
-        var at: usize = 0
-        while at < length {
-            const taken = pieceOf(length - at)
-            machine.load(area + TEXT, sealed + at, taken)
-            countText(area, rounds, taken)
-            machine.store(out + at, area + TEXT, taken)
-            at += taken
-        }
-    }
-    leave(area, if aad.length > length { aad.length } else { length })
+    if good { countNear(aead, &near, sealed, length, out) }
+    leave(&near)
     return good
 }
 

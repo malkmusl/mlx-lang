@@ -8,7 +8,8 @@
 #   tables     the forms are sorted and written as forms.mlx reads them
 #   messages   every message is in spec/00-language/asm.xml and is the answer
 #              of a case (tests/support/asm_*.txt), and the other way round
-#   crypto     tools/crypto/*.s whole: GNU as' bytes and references
+#   crypto     the texts of std/src/crypto/x86_64 whole: GNU as' bytes and
+#              references
 #   encodings  tests/support/asm_encodings.txt still has GNU as' bytes
 #   sweep      each form with every register, address and limit of a number,
 #              some 140 000 instructions: GNU as' bytes, llvm-mc a second
