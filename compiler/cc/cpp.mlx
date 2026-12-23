@@ -3408,6 +3408,9 @@ pub fn functionalCast(named: usize, args: usize, count: usize, token: usize) -> 
 // temporary) as moved on: not destroyed at the end of the expression.
 // False when it is no temporary.
 fn markMoved(value: usize) -> bool {
+    // (`T y = static_cast<T &&>(T(1));`: named through a reference, moved
+    // from and destroyed as any object.)
+    if ast.node(value).*.xvalue { return false }
     const k = ast.kindOf(value)
     if k == ast.FUNCALL && ast.node(value).*.returnBuffer != 0 {
         ast.obj(ast.node(value).*.returnBuffer).*.noDestroy = true
@@ -4297,65 +4300,80 @@ pub fn returnValue(value: usize, ty: usize) -> usize {
     // (An rvalue reference parameter or local too: `return params;` of a
     // `WriteParams&&` lambda parameter for an ExceptionOr<WriteParams>
     // result, WebCore's FileSystemWritableFileStreamSink.)
-    if ast.kindOf(value) == ast.DEREF && ast.kindOf(ast.node(value).*.lhs) == ast.VAR && isClassType(ast.typeOf(value)) && !sameClass(types.unqualified(ast.typeOf(value)), types.unqualified(ty)) {
+    // (And for a result of its own class, from C++20 on.)
+    if ast.kindOf(value) == ast.DEREF && ast.kindOf(ast.node(value).*.lhs) == ast.VAR && isClassType(ast.typeOf(value)) && (standard.cppYear >= 2020 || !sameClass(types.unqualified(ast.typeOf(value)), types.unqualified(ty))) {
         const local = ast.obj(ast.node(ast.node(value).*.lhs).*.variable)
         if local.*.isLocal && types.isRvalueReference(local.*.ty) && !types.isConst(types.referenced(local.*.ty)) { ast.node(value).*.xvalue = true }
     }
     const converted = convertValue(value, ty)
     movedOut = 0
+    madeInPlace = false
     if ast.kindOf(converted) == ast.VAR {
         const o = ast.node(converted).*.variable
         var index = state.cleanupCount()
         while index > 0 {
             index -= 1
-            if state.cleanupAt(index) == o {
-                // A local with a destructor: its bytes taken over (not
-                // destroyed) when they may move; else moved out by its
-                // move constructor (an object pointing into itself, a
-                // Vector's inline buffer) and destroyed as any local.
-                if isTriviallyCopyable(ast.obj(o).*.ty) || !ast.obj(o).*.isLocal || !types.inMemory(ty) {
-                    movedOut = o
-                    return converted
-                }
-                if !types.isReference(ast.obj(o).*.ty) && !types.isConst(ast.obj(o).*.ty) { ast.node(converted).*.xvalue = true }
-                break
+            if state.cleanupAt(index) == o && ast.obj(o).*.endedBy == 0 && (isTriviallyCopyable(ast.obj(o).*.ty) || !ast.obj(o).*.isLocal || !types.inMemory(ty)) {
+                // A local with a destructor whose bytes may move: taken
+                // over, not destroyed.
+                movedOut = o
+                return converted
             }
         }
+        // Any other local, a parameter too, is moved out by its move
+        // constructor (an object pointing into itself, a Vector's inline
+        // buffer), then destroyed as any local.
+        if ast.obj(o).*.isLocal && ast.obj(o).*.name != 0 && !types.isReference(ast.obj(o).*.ty) && !types.isConst(ast.obj(o).*.ty) { ast.node(converted).*.xvalue = true }
     }
     const result = consumed(converted)
-    elideIntoResult(result)
+    madeInPlace = elideIntoResult(result)
     return result
 }
 
 // `return T(args);` (or a call's result of T) in a function whose
 // result goes to the caller's buffer: the object made right there, as
-// C++17 has it (its `this` the caller's object, no copy of its bytes).
-fn elideIntoResult(value: usize) -> void {
+// C++17 has it (its `this` the caller's object, no copy of its bytes);
+// whether it is.
+fn elideIntoResult(value: usize) -> bool {
+    const rt = types.baseOf(ast.obj(state.currentFunction()).*.ty)
+    const hidden = resultBuffer(rt)
+    return hidden != 0 && isClassType(rt) && makeInResult(value, rt, hidden)
+}
+
+// The hidden parameter of the function being read holding the address of
+// the caller's buffer for its result, an `rt`; 0 when it goes back in
+// registers.
+fn resultBuffer(rt: usize) -> usize {
     const f = state.currentFunction()
-    if f == 0 || ast.obj(f).*.params == 0 { return }
-    const rt = types.baseOf(ast.obj(f).*.ty)
-    if !isClassType(rt) || !types.inMemory(rt) { return }
+    if f == 0 || ast.obj(f).*.params == 0 || !types.inMemory(rt) { return 0 }
     const hidden = base.getWord(ast.obj(f).*.params)
-    if ast.obj(hidden).*.name != 0 || types.kind(ast.obj(hidden).*.ty) != types.PTR || !sameClass(types.baseOf(ast.obj(hidden).*.ty), rt) { return }
-    makeInResult(value, rt, hidden)
+    return if ast.obj(hidden).*.isResultBuffer { hidden } else { 0 }
 }
 
 // The prvalue `value` of the class `rt` made where the hidden parameter
-// `hidden` points (`return (check(), f());`: f's result).
-fn makeInResult(value: usize, rt: usize, hidden: usize) -> void {
+// `hidden` points (`return (check(), f());`: f's result); whether it is.
+fn makeInResult(value: usize, rt: usize, hidden: usize) -> bool {
     const x = prvalueOf(value)
     const node = ast.node(x)
-    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return }
+    if node.*.xvalue || !sameClass(types.unqualified(ast.typeOf(x)), rt) { return false }
     if node.*.kind == ast.FUNCALL && node.*.returnBuffer != 0 {
         ast.obj(node.*.returnBuffer).*.storedAt = hidden
-    } else if node.*.kind == ast.VAR && x != value {
+        return true
+    }
+    if node.*.kind == ast.VAR && x != value {
         // (An unnamed temporary of the function's: the object made.)
         const tmp = node.*.variable
-        if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic { ast.obj(tmp).*.storedAt = hidden }
-    } else if node.*.kind == ast.COND {
-        makeInResult(node.*.then, rt, hidden)
-        makeInResult(node.*.els, rt, hidden)
+        if ast.obj(tmp).*.name == 0 && ast.obj(tmp).*.isLocal && !ast.obj(tmp).*.isStatic {
+            ast.obj(tmp).*.storedAt = hidden
+            return true
+        }
     }
+    if node.*.kind == ast.COND {
+        const first = makeInResult(node.*.then, rt, hidden)
+        const second = makeInResult(node.*.els, rt, hidden)
+        return first && second
+    }
+    return false
 }
 
 // Named return value optimization: `return local;` of a class that
@@ -4374,7 +4392,7 @@ pub fn nrvoCandidate(value: usize, rt: usize) -> usize {
     const f = state.currentFunction()
     if f == 0 || ast.kindOf(value) != ast.VAR || !isClassType(rt) || !types.inMemory(rt) || isTriviallyCopyable(rt) { return 0 }
     const o = ast.node(value).*.variable
-    if !ast.obj(o).*.isLocal || ast.obj(o).*.isStatic || ast.obj(o).*.storedAt != 0 || types.isReference(ast.obj(o).*.ty) { return 0 }
+    if !ast.obj(o).*.isLocal || ast.obj(o).*.isStatic || ast.obj(o).*.storedAt != 0 || ast.obj(o).*.endedBy != 0 || types.isReference(ast.obj(o).*.ty) { return 0 }
     if !sameClass(types.unqualified(ast.obj(o).*.ty), types.unqualified(rt)) || types.size(ast.obj(o).*.ty) != types.size(rt) { return 0 }
     if ast.obj(f).*.params == 0 { return 0 }
     const hidden = base.getWord(ast.obj(f).*.params)
@@ -4386,6 +4404,18 @@ pub fn nrvoCandidate(value: usize, rt: usize) -> usize {
         cell = base.getWord(cell + 8)
     }
     return o
+}
+
+// `return local;` with the local made in the caller's buffer
+// (nrvoChoice): the function's other objects are destroyed, and it
+// returns, the local where it is.
+pub fn returnInPlace(local: usize, token: usize) -> usize {
+    const block = ast.make(ast.BLOCK, token)
+    appendStatement(block, destroyAbove(0, local, token))
+    const n = ast.make(ast.RETURN, token)
+    ast.node(n).*.lhs = variable(local, token)
+    appendStatement(block, n)
+    return block
 }
 
 // Another kind of return in the function being read: no NRVO there.
@@ -4435,12 +4465,16 @@ pub fn resolveNrvo(f: usize) -> void {
 
 // A return (the RETURN `n`, its value read): the value is kept, the
 // temporaries and every object of the function are destroyed, then the
-// function returns.
+// function returns. A value made in the caller's buffer stays there: what
+// the destruction of the function's objects does to it (a scope exit's
+// `[&result]`) is done to the result.
 pub fn returnStatement(n: usize) -> usize {
     const token = ast.tokenOf(n)
     const value = ast.node(n).*.lhs
     const skip = movedOut
+    const inPlace = madeInPlace
     movedOut = 0
+    madeInPlace = false
     if state.cleanupCount() == 0 && !state.hasTemporaries() { return n }
     const block = ast.make(ast.BLOCK, token)
     if value != 0 {
@@ -4454,6 +4488,7 @@ pub fn returnStatement(n: usize) -> usize {
                 ast.node(value).*.ty = ty
             }
             const tmp = newTemp(ty, token)
+            if inPlace { ast.obj(tmp).*.storedAt = resultBuffer(ty) }
             appendStatement(block, ast.unary(ast.EXPR_STMT, typed(ast.binary(ast.ASSIGN, variable(tmp, token), value, token)), token))
             const kept = variable(tmp, token)
             if isRef { ast.node(kept).*.ty = ast.typeOf(value) }
