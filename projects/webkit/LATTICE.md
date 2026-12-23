@@ -179,7 +179,13 @@ What C++ has and Mlx has not is written out of what Mlx has:
   the statements between the labels are numbered states of a labelled
   `while true`, a jump sets the state and continues it, falling through
   is the next state (flex's and bison's tables in the shader translator
-  run so). A loop a jump leaves gets its label when the jump is written.
+  run so). A loop a jump leaves from a dispatcher or a loop in it gets
+  its label when the jump is written: a destructor's `return` out of two
+  loops, which goes on to the members' destructors, is `break :loop_0`.
+- **`thread_local`** is `threadlocal var`; an object with a constructor
+  is made at a thread's first use of its unit's, as mlx-cc makes it, and
+  its destruction at the thread's end (`__cxa_thread_atexit`) is marked
+  for the hand.
 - **Objects made before `main`** (a class object with a constructor, a
   variable whose initializer is no constant) are constructed in the
   unit's `pub fn lattice_start()`, which the program's `start()` calls

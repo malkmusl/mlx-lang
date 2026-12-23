@@ -30,17 +30,21 @@ var valueStatement: usize = 0
 var valueHeight: usize = 0
 var valueKept: usize = 0
 
-// GNU C++'s `({ ... })`, after its `{`: a prvalue, its last expression's
+// GNU C's `({ ... })`, after its `{`: a prvalue, its last expression's
 // value taken before the temporaries of that expression and the objects of
 // the block are destroyed. The temporaries of the expression around it are
-// none of its statements'.
+// none of its statements', but a jump out of it ends them too.
 pub fn statementExpression(token: usize) -> usize {
     const outer = state.takeTemporaries()
     const outerHeight = valueHeight
+    const height = state.cleanupCount()
+    const mark = if standard.cpp { cpp.expressionMark(token) } else { 0 }
     valueHeight = state.cleanupCount()
     valueKept = 0
     const n = ast.make(ast.STMT_EXPR, token)
     ast.node(n).*.body = ast.node(readBlock(true)).*.body
+    state.popCleanups(height)
+    if mark != 0 { cpp.markExpression(n, mark) }
     const kept = valueKept
     valueStatement = 0
     valueKept = 0
@@ -85,8 +89,9 @@ fn readBlock(valued: bool) -> usize {
             tail = item
         }
     }
-    if standard.cpp {
-        // The block's objects are destroyed as it ends.
+    if state.cleanupCount() > height {
+        // The block's objects are destroyed as it ends (C's too: those of
+        // `__attribute__((cleanup(f)))`).
         const item = cpp.leaveScope(height, cursor.peek())
         if item != 0 {
             typing.addType(item)
@@ -128,6 +133,13 @@ fn singleElementBraces(t: usize) -> bool {
     return false
 }
 
+// Whether the token `t` is an operator no declarator is followed by
+// (`Line(out) << 5;`, `P(x).dump();`).
+fn followsNoDeclarator(t: usize) -> bool {
+    if tokens.kind(t) != tokens.PUNCT { return false }
+    return !(tokens.is(t, names.P_SEMI) || tokens.is(t, names.P_COMMA) || tokens.is(t, names.P_ASSIGN) || tokens.is(t, names.P_LPAREN) || tokens.is(t, names.P_LBRACE) || tokens.is(t, names.P_LBRACKET) || tokens.is(t, names.P_COLON) || tokens.is(t, names.P_RPAREN))
+}
+
 fn bracedTemporaryAhead() -> bool {
     var t = cursor.peek()
     if tokens.is(t, names.P_SCOPE) { t = tokens.next(t) }
@@ -166,13 +178,13 @@ fn bracedTemporaryAhead() -> bool {
             t = tokens.next(t)
         }
         if tokens.isEof(t) { return false }
-        const empty = tokens.is(inside, names.P_RPAREN)
+        // (`Guard();`, `Deleter<f>()(p);`: no declarator starts with `()`.)
+        if tokens.is(inside, names.P_RPAREN) { return true }
         t = tokens.next(t)
-        // (`Deleter<f>()(p);`: an object made and called; `Check(vki,
-        // instance)(context, results, n);` of dEQP's vktApiFeatureInfo
-        // too.)
-        if (empty || arguments) && (tokens.is(t, names.P_LPAREN) || tokens.is(t, names.P_LBRACKET)) { return true }
-        return tokens.is(t, names.P_DOT) || tokens.is(t, names.P_ARROW)
+        // (`Check(vki, instance)(context, results, n);` of dEQP's
+        // vktApiFeatureInfo: an object made and called.)
+        if arguments && (tokens.is(t, names.P_LPAREN) || tokens.is(t, names.P_LBRACKET)) { return true }
+        return followsNoDeclarator(t)
     }
     return tokens.is(t, names.P_LBRACE)
 }
@@ -258,7 +270,7 @@ fn expressionStatement() -> usize {
         const height = valueHeight
         var e = expr.expression()
         cursor.expect(names.P_SEMI)
-        if cursor.is(names.P_RBRACE) {
+        if cursor.is(names.P_RBRACE) && (standard.cpp || state.cleanupCount() != height) {
             e = cpp.decayed(e)
             if cpp.isClassType(ast.typeOf(e)) || types.kind(ast.typeOf(e)) != types.VOID && (state.hasTemporaries() || state.cleanupCount() != height) {
                 const kept = cpp.prvalueTemporary(types.unqualified(ast.typeOf(e)), token)
@@ -266,7 +278,8 @@ fn expressionStatement() -> usize {
                 valueKept = kept
             }
         }
-        return ast.unary(ast.EXPR_STMT, cpp.flushTemporaries(e, false, token), token)
+        if standard.cpp { e = cpp.flushTemporaries(e, false, token) }
+        return ast.unary(ast.EXPR_STMT, e, token)
     }
     const n = ast.unary(ast.EXPR_STMT, fullExpression(false), token)
     cursor.expect(names.P_SEMI)
@@ -290,8 +303,7 @@ fn jump(label: u32, height: usize, token: usize, what: []const u8) -> usize {
     if label == 0 { tokens.errorAt(token, what) }
     const n = ast.make(ast.JUMP, token)
     ast.node(n).*.label = label
-    if standard.cpp { return cpp.jumpStatement(n, height) }
-    return n
+    return cpp.jumpStatement(n, height)
 }
 
 // The value of a case label converted to the switch's type.
@@ -359,8 +371,8 @@ pub fn statement() -> usize {
     if cursor.consume(names.K_RETURN) {
         const n = ast.make(ast.RETURN, token)
         if cursor.consume(names.P_SEMI) {
-            if standard.cpp { return cpp.returnStatement(n) }
-            return n
+            if standard.cpp && ast.obj(state.currentFunction()).*.isDestructor { return cpp.leaveDestructorBody(token) }
+            return cpp.returnStatement(n)
         }
         const fnType = ast.obj(state.currentFunction()).*.ty
         // C++'s `return {a, b};`: the result type made by the braces.
@@ -436,10 +448,7 @@ pub fn statement() -> usize {
                 // `return local;`: made in place or moved out (cpp.nrvoChoice).
                 const local = cpp.nrvoCandidate(value, rt)
                 if local != 0 {
-                    const inPlace = ast.make(ast.RETURN, token)
-                    ast.node(inPlace).*.lhs = ast.variableNode(local, token)
-                    cpp.movedOut = local
-                    const inPlaceStatement = cpp.returnStatement(inPlace)
+                    const inPlaceStatement = cpp.returnInPlace(local, token)
                     ast.node(n).*.lhs = cpp.returnValue(value, rt)
                     return cpp.nrvoChoice(local, inPlaceStatement, cpp.returnStatement(n), token)
                 }
@@ -448,8 +457,7 @@ pub fn statement() -> usize {
             }
             ast.node(n).*.lhs = value
         }
-        if standard.cpp { return cpp.returnStatement(n) }
-        return n
+        return cpp.returnStatement(n)
     }
     if cursor.consume(names.K_IF) {
         if standard.cpp && (decl.isConsteval(cursor.peek()) || (cursor.is(names.P_BANG) && decl.isConsteval(cursor.peekNext()))) {
@@ -472,6 +480,7 @@ pub fn statement() -> usize {
             if conditionDeclares() { return constexprWithDeclaration(token) }
             // (Of a class, its conversion to bool: `if constexpr
             // (analogousComponentIndex<...>())` of a std::optional.)
+            const pending = state.takeTemporaries()
             var condition = expr.conditional()
             typing.addType(condition)
             if cpp.isClassType(types.referenced(ast.typeOf(condition))) {
@@ -479,6 +488,7 @@ pub fn statement() -> usize {
                 typing.addType(condition)
             }
             const taken = eval.truth(condition)
+            state.setTemporaries(pending)
             cursor.expect(names.P_RPAREN)
             var result: usize = 0
             if taken { result = statement() } else { skipStatement() }
@@ -614,9 +624,11 @@ fn constexprWithDeclaration(token: usize) -> usize {
     if scope.at(binding).*.kind == scope.ENUM_CONSTANT {
         taken = scope.at(binding).*.value != 0
     } else {
+        const pending = state.takeTemporaries()
         const condition = cpp.toCondition(expr.variableValue(scope.at(binding).*.obj, nameToken))
         typing.addType(condition)
         taken = eval.truth(condition)
+        state.setTemporaries(pending)
     }
     var result: usize = 0
     if taken { result = statement() } else { skipStatement() }
@@ -884,7 +896,8 @@ fn statementRest(token: usize) -> usize {
         if standard.cpp && conditionDeclares() {
             // `for (auto iter = raw.iter(); auto rec = iter.next();)`: as
             // `for (...; ; ...) { T x = e; if (!x) break; body }`, x
-            // made anew (and destroyed) on each round.
+            // made anew on each round, and destroyed after the increment,
+            // which may name it ([stmt.for]).
             scope.enter()
             const innerHeight = state.cleanupCount()
             const attr = decl.newAttr()
@@ -900,6 +913,8 @@ fn statementRest(token: usize) -> usize {
             const check = ast.make(ast.IF, token)
             ast.node(check).*.cond = ast.unary(ast.NOT, cpp.toCondition(variable), token)
             ast.node(check).*.then = jump(state.breakTarget(), state.breakCleanups(), token, "stray break")
+            const ended = ast.node(n).*.inc != 0 && state.cleanupCount() > innerHeight
+            if ended { state.setContinueCleanups(state.cleanupCount()) }
             const body = statement()
             const block = ast.make(ast.BLOCK, token)
             ast.node(block).*.body = declared
@@ -907,6 +922,7 @@ fn statementRest(token: usize) -> usize {
             while ast.node(last).*.next != 0 { last = ast.node(last).*.next }
             ast.node(last).*.next = check
             ast.node(check).*.next = body
+            if ended { ast.node(n).*.inc = cpp.leaveScopeAfter(ast.node(n).*.inc, innerHeight, cursor.peek()) }
             const innerEnding = cpp.leaveScope(innerHeight, cursor.peek())
             if innerEnding != 0 { ast.node(body).*.next = innerEnding }
             scope.leave()
@@ -923,15 +939,13 @@ fn statementRest(token: usize) -> usize {
         state.setBreakCleanups(outerBreakCleanups)
         state.setContinueCleanups(outerContinueCleanups)
         var result = n
-        if standard.cpp {
-            // The objects declared in the for's head are destroyed after
-            // the loop.
-            const ending = cpp.leaveScope(height, cursor.peek())
-            if ending != 0 {
-                result = ast.make(ast.BLOCK, token)
-                ast.node(result).*.body = n
-                ast.node(n).*.next = ending
-            }
+        // The objects declared in the for's head are destroyed after the
+        // loop.
+        const ending = cpp.leaveScope(height, cursor.peek())
+        if ending != 0 {
+            result = ast.make(ast.BLOCK, token)
+            ast.node(result).*.body = n
+            ast.node(n).*.next = ending
         }
         scope.leave()
         return result
@@ -995,8 +1009,8 @@ fn statementRest(token: usize) -> usize {
         }
         ast.node(n).*.name = tokens.name(cursor.expectIdent())
         cursor.expect(names.P_SEMI)
-        // (C++: in a block, for the objects it leaves: resolveGotos.)
-        const block = if standard.cpp && state.cleanupCount() != 0 { ast.make(ast.BLOCK, token) } else { 0 }
+        // (In a block, for the objects it leaves: resolveGotos.)
+        const block = if state.cleanupCount() != 0 { ast.make(ast.BLOCK, token) } else { 0 }
         if block != 0 { ast.node(block).*.body = n }
         state.addGoto(n, block)
         return if block != 0 { block } else { n }
@@ -1020,7 +1034,10 @@ fn statementRest(token: usize) -> usize {
         // (Before its statement, which may be a declaration: `again: T t;`,
         // t not made yet at the label.)
         state.addLabel(n)
-        ast.node(n).*.lhs = caseBody()
+        // (In a statement expression's block the statement after it is the
+        // block's next one, as its value may be that one's.)
+        const inValued = valueStatement == token && !cursor.is(names.P_RBRACE) && !isDeclaration()
+        ast.node(n).*.lhs = if inValued { ast.make(ast.BLOCK, cursor.peek()) } else { caseBody() }
         return n
     }
     if cursor.consume(names.P_LBRACE) { return compoundStatement() }

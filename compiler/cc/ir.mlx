@@ -321,6 +321,13 @@ const INLINED_PLACE: usize = 32
 // An alias of a pointer parameter's value (`tmp = this`), not of a
 // local's storage: settled when the parameter is bound (inlineCall).
 const ALIAS_OF_POINTER: usize = 64
+// An alias given another value too (not only read as a value): what it
+// points to is not one local all along.
+const ALIAS_REBOUND: usize = 128
+// The aliases taken from another's target (`tmp = &*p`, p an alias of x:
+// tmp one of x too), cells of (tmp, p, next): they hold only while that
+// one points to nothing else (dropDerivedAliases).
+var derivedAliases: usize = 0 // (per run)
 var localCapacity: usize = 0 // (per run)
 var scratchMark: usize = 0 // (per run)
 // Inlining (MLX_CC_INLINE=0, -fno-inline: off): a call of a small function
@@ -1003,8 +1010,8 @@ fn isSetjmpCall(n: usize) -> bool {
     return base.same(name, "setjmp") || base.same(name, "_setjmp") || base.same(name, "sigsetjmp") || base.same(name, "__sigsetjmp") || base.same(name, "vfork") || base.same(name, "getcontext") || base.same(name, "savectx")
 }
 
-// The local `x` of `&x` (under casts between pointer types), else 0.
-fn addressedLocal(n: usize) -> usize {
+// The pointer `n` is or points through, without its casts and `&*`.
+fn pointerSource(n: usize) -> usize {
     var e = n
     while true {
         if ast.kindOf(e) == ast.CAST && (types.kind(ast.typeOf(e)) == types.PTR || types.kind(ast.typeOf(e)) == types.REF) {
@@ -1016,8 +1023,15 @@ fn addressedLocal(n: usize) -> usize {
             break
         }
     }
-    // (A pointer that is an alias of a local: that local.)
-    if ast.kindOf(e) == ast.VAR && hasLocalInfo(ast.node(e).*.variable) && localKind(ast.node(e).*.variable) == LOCAL_ALIAS && localFlag(localValue(ast.node(e).*.variable)) & PARAMETER == 0 { return localValue(ast.node(e).*.variable) }
+    return e
+}
+
+// The local `x` of `&x` (under casts between pointer types), else 0.
+fn addressedLocal(n: usize) -> usize {
+    const e = pointerSource(n)
+    // (A pointer that is an alias of a local, and was given nothing else
+    // so far (`T *p = &x; p = &y;`): that local.)
+    if ast.kindOf(e) == ast.VAR && hasLocalInfo(ast.node(e).*.variable) && localKind(ast.node(e).*.variable) == LOCAL_ALIAS && localFlag(ast.node(e).*.variable) & (ALIAS_REBOUND | ADDRESSED) == 0 && localFlag(localValue(ast.node(e).*.variable)) & PARAMETER == 0 { return localValue(ast.node(e).*.variable) }
     if ast.kindOf(e) != ast.ADDR || ast.kindOf(ast.node(e).*.lhs) != ast.VAR { return 0 }
     const x = ast.node(ast.node(e).*.lhs).*.variable
     if !hasLocalInfo(x) { return 0 }
@@ -1113,14 +1127,16 @@ fn check(n: usize) -> bool {
                     // pointer parameter, then `bytes++`) it is no more, and
                     // it becomes none later.)
                     if hasLocalInfo(x) {
-                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
+                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN | ALIAS_REBOUND, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
                     }
                     setLocalFlag(t, ALIAS_STORE)
                     base.put8(localKinds + localIndex(t), LOCAL_ALIAS)
                     base.putWord(localValues + localIndex(t) * 8, x)
+                    const source = pointerSource(rhs)
+                    if ast.kindOf(source) == ast.VAR { noteDerivedAlias(t, ast.node(source).*.variable) }
                     return true
                 }
-                breakAlias(t, ALIAS_BROKEN, "a second alias")
+                breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "a second alias")
                 breakAlias(x, ADDRESSED | ALIAS_BROKEN, "a second alias of it")
                 return true
             }
@@ -1140,7 +1156,7 @@ fn check(n: usize) -> bool {
                     return true
                 }
             }
-            breakAlias(t, ALIAS_BROKEN, "stored to")
+            breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "stored to")
             return check(rhs)
         }
         if ast.kindOf(lhs) == ast.DEREF && ast.kindOf(ast.node(lhs).*.lhs) == ast.VAR {
@@ -1221,6 +1237,7 @@ fn check(n: usize) -> bool {
 // their tables.
 fn indexLocals(fn_obj: usize) -> void {
     localCount = 0
+    derivedAliases = 0
     var local = ast.obj(fn_obj).*.locals
     while local != 0 {
         if ast.obj(local).*.isLocal { localCount += 1 }
@@ -1307,6 +1324,7 @@ fn isSlotLocal(o: usize) -> bool {
 
 // After the walk: the aliases that held, the slots, the rest in memory.
 fn classifyLocals(fn_obj: usize) -> void {
+    dropDerivedAliases()
     var index: usize = 0
     while index < localCount {
         const kind = base.get8(localKinds + index)
@@ -1704,6 +1722,12 @@ fn assign(n: usize) -> usize {
         const m = ast.node(lhs).*.member
         storeBitField(place, value, types.member(m).*.bitWidth, types.member(m).*.bitOffset, types.isVolatile(ast.typeOf(lhs)))
         return fieldValue(value, types.member(m).*.ty, types.member(m).*.bitWidth)
+    }
+    if isStructLike(ty) && ast.kindOf(lhs) == ast.VAR && ast.obj(ast.node(lhs).*.variable).*.storedAt != 0 {
+        // (An object kept in the caller's buffer given a value made in the
+        // buffer: there already, cpp.returnStatement.)
+        const slot = slotOf(ast.obj(ast.node(lhs).*.variable).*.storedAt)
+        if slot.0 && loadedFrom(value, slot.1) { return place }
     }
     storeValue(place, value, ty)
     if isStructLike(ty) { return place }
@@ -3186,6 +3210,7 @@ fn numberInlined(o: usize, flags: usize) -> void {
 // After the body's check: the aliases that did not hold, the slots (fresh
 // at every site) and the places of this frame for the rest.
 fn classifyInlined(d: usize) -> void {
+    dropDerivedAliases()
     var index: usize = 0
     while index < localCount {
         if base.get8(localKinds + index) == LOCAL_ALIAS && base.getWord(localFlags + index * 8) & ALIAS_BROKEN != 0 {
@@ -3246,7 +3271,8 @@ fn inlineCall(n: usize) -> (bool, usize) {
     // (A struct result is written into the call's buffer, whether or
     // not the value is read: `T x = f();`.)
     const savedUnused = inlineResultUnused
-    inlineResultUnused = n == discardedCall && !isStructLike(types.baseOf(f.*.ty))
+    const unused = n == discardedCall && !isStructLike(types.baseOf(f.*.ty))
+    inlineResultUnused = unused
     // (Not inlined into its own body. A site of it in its arguments
     // numbers its locals again: they are numbered and classified again
     // for this one after them.)
@@ -3257,10 +3283,15 @@ fn inlineCall(n: usize) -> (bool, usize) {
         if trace && f.*.isAlwaysInline { traceRefusal(f, reasonName(unsupportedReason)) }
         unsupportedReason = savedReason
         inlineResultUnused = savedUnused
+        derivedAliases = 0
         f.*.beingInlined = false
         return -> (false, 0)
     }
     classifyInlined(d)
+    // (The arguments and the result's place are the body's around, a
+    // `return` in a statement expression there too: whether its result is
+    // used, not this call's.)
+    inlineResultUnused = savedUnused
     // The arguments, from the last as a call's are, then into the parameters.
     var count: usize = 0
     var argument = node.*.args
@@ -3293,7 +3324,9 @@ fn inlineCall(n: usize) -> (bool, usize) {
         // (The body passed its check at the site in the arguments as it
         // did here: the same body, its locals numbered alike.)
         indexInlined(d)
+        inlineResultUnused = unused
         const checked = check(f.*.body)
+        inlineResultUnused = savedUnused
         classifyInlined(d)
     }
     var cell = f.*.params
@@ -3384,9 +3417,10 @@ fn inlineCall(n: usize) -> (bool, usize) {
     inlineResultType = rt
     if isStructLike(rt) {
         inlineReturnBuffer = if node.*.rhs != 0 { expression(node.*.rhs) } else { localAddress(node.*.returnBuffer) }
-    } else if types.kind(rt) != types.VOID && !inlineResultUnused {
+    } else if types.kind(rt) != types.VOID && !unused {
         inlineResultSlot = emit(lir.Opcode.alloca, tyOf(rt), lir.NONE, lir.NONE, lir.NONE)
     }
+    inlineResultUnused = unused
     inlineJoin = newBlock()
     inlineSites += 1
     labelSalt = inlineSites
@@ -3475,6 +3509,35 @@ fn pointerCopied(n: usize) -> usize {
 fn breakAlias(o: usize, flags: usize, why: []const u8) -> void {
     if trace && hasLocalInfo(o) { base.say(base.join("lir:   no alias for ", base.join(base.nameOf(ast.obj(o).*.name), base.join(": ", base.join(why, "\n"))))) }
     setLocalFlag(o, flags)
+}
+
+fn noteDerivedAlias(t: usize, from: usize) -> void {
+    const cell = base.scratch(24)
+    base.putWord(cell, t)
+    base.putWord(cell + 8, from)
+    base.putWord(cell + 16, derivedAliases)
+    derivedAliases = cell
+}
+
+// After a body's walk: the aliases taken from one that the walk found
+// given another value later (`T *p = &x; while (...) { *p += 1; p = q; }`)
+// do not hold either.
+fn dropDerivedAliases() -> void {
+    var changed = derivedAliases != 0
+    while changed {
+        changed = false
+        var cell = derivedAliases
+        while cell != 0 {
+            const t = base.getWord(cell)
+            const from = localFlag(base.getWord(cell + 8))
+            if from & (ALIAS_REBOUND | ADDRESSED) != 0 && localFlag(t) & ALIAS_REBOUND == 0 {
+                breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "from an alias given another value")
+                changed = true
+            }
+            cell = base.getWord(cell + 16)
+        }
+    }
+    derivedAliases = 0
 }
 
 // The LIR symbol of the name `id`.
@@ -3813,9 +3876,7 @@ fn returnStatement(n: usize) -> void {
         const destination = if slot.0 { loadWidth(slot.1, tU64, lir.NONE, false) } else { loadWidth(localAddress(hidden), tU64, 8, false) }
         // (A value made in the buffer itself, its address read from the
         // same slot, is there already: no copy onto itself.)
-        const made = lir.getInst(ir(), value)
-        const inPlace = slot.0 && made.opcode == lir.Opcode.load && made.arg0 == slot.1
-        if !inPlace { copyBytes(destination, value, @intCast(usize, size)) }
+        if !(slot.0 && loadedFrom(value, slot.1)) { copyBytes(destination, value, @intCast(usize, size)) }
         terminate(flaggedRet(tU64, destination))
         return
     }
@@ -3835,6 +3896,12 @@ fn returnStatement(n: usize) -> void {
     const added = lir.addExtra(ir(), b)
     const literal = emit(lir.Opcode.tuple_literal, tupleType, start, 2, lir.NONE)
     terminate(flaggedRet(tupleType, literal))
+}
+
+// Whether `value` is what the slot `slot` holds, loaded.
+fn loadedFrom(value: usize, slot: usize) -> bool {
+    const inst = lir.getInst(ir(), value)
+    return inst.opcode == lir.Opcode.load && inst.arg0 == slot
 }
 
 fn flaggedRet(typeId: usize, value: usize) -> lir.Inst {

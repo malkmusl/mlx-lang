@@ -994,7 +994,7 @@ fn logCallees(n: usize) -> void {
             if key != 0 { logHash(keyHash(key)) }
         }
     }
-    logCallees(node.*.lhs)
+    logCallees(operand(node))
     logCallees(node.*.rhs)
     logCallees(node.*.cond)
     logCallees(node.*.then)
@@ -2938,7 +2938,8 @@ fn emitGlobalText(o: usize) -> void {
     // (`const char *const &`), its address kept; and an address is no
     // constant mlx4 folds.)
     const constant = t.*.isConst && !holdsRecord(obj.*.ty) && !obj.*.isTable && t.*.kind != types.ARRAY && t.*.kind != types.PTR && !isStdArray(obj.*.ty) && !obj.*.runtimeInit
-    put(if constant { if obj.*.isStatic { "const " } else { "pub const " } } else { if obj.*.isStatic { "var " } else { "pub var " } })
+    if !obj.*.isStatic { put("pub ") }
+    put(if obj.*.isThreadLocal { "threadlocal var " } else if constant { "const " } else { "var " })
     putGlobalName(obj)
     put(": ")
     putType(obj.*.ty)
@@ -3154,12 +3155,15 @@ var loopDepth: usize = 0
 // (A for loop's increment: a `continue` in it runs the increment first,
 // as Mlx's continue goes to the condition.)
 var loopIncrements: [64]usize = undefined
+// (A do loop's condition: a `continue` in it tests that first, which
+// stands at the end of the Mlx's `while true`.)
+var loopConditions: [64]usize = undefined
 
 // What an entry is in the Mlx: a loop of the C++ (`while`), a `match` (a
 // switch; no loop, a continue goes through it), or a dispatcher (the
 // labelled `while true` around a block with labels or a switch that
-// falls through, below): a jump from inside a dispatcher to a loop
-// around it names the loop, `continue :loop_3`.
+// falls through, below): a jump out of a dispatcher or a loop to a loop
+// around it names that loop, `continue :loop_3`.
 const ENTRY_LOOP: u8 = 0
 const ENTRY_MATCH: u8 = 1
 const ENTRY_DISPATCH: u8 = 2
@@ -3182,6 +3186,7 @@ fn pushEntry(kind: u8, breakLabel: u32, continueLabel: u32, id: u32) -> void {
         breakLabels[loopDepth] = breakLabel
         continueLabels[loopDepth] = continueLabel
         loopIncrements[loopDepth] = 0
+        loopConditions[loopDepth] = 0
         loopKinds[loopDepth] = kind
         loopIds[loopDepth] = id
         loopMarks[loopDepth] = pendingLoopMark
@@ -3196,6 +3201,10 @@ fn pushLoop(breakLabel: u32, continueLabel: u32) -> void {
 
 fn setLoopIncrement(inc: usize) -> void {
     if loopDepth > 0 && loopDepth <= 64 { loopIncrements[loopDepth - 1] = inc }
+}
+
+fn setLoopCondition(cond: usize) -> void {
+    if loopDepth > 0 && loopDepth <= 64 { loopConditions[loopDepth - 1] = cond }
 }
 
 fn popLoop() -> void {
@@ -3382,12 +3391,26 @@ fn hoist(n: usize) -> void {
     putTo(&pre, textOf(&text))
 }
 
+// A node's first operand, for a walk over what is written. (The name of a
+// member function keeps the object it was found in, which the call has as
+// its first argument: read at both places, `out << a << b << c` doubled
+// a walk at every `<<`.)
+fn operand(node: *ast.Node) -> usize {
+    return if node.*.kind == ast.VAR { 0 } else { node.*.lhs }
+}
+
+// Whether a statement jumps to `label`, a statement expression in its
+// expressions counted.
 fn hasContinue(n: usize, label: u32) -> bool {
     if n == 0 { return false }
     const node = ast.node(n)
     if node.*.kind == ast.JUMP && node.*.label == label { return true }
-    if hasContinue(node.*.lhs, label) || hasContinue(node.*.cond, label) || hasContinue(node.*.then, label) || hasContinue(node.*.els, label) { return true }
-    var s = node.*.body
+    if hasContinue(operand(node), label) || hasContinue(node.*.rhs, label) || hasContinue(node.*.cond, label) || hasContinue(node.*.then, label) || hasContinue(node.*.els, label) || hasContinue(node.*.init, label) || hasContinue(node.*.inc, label) { return true }
+    return listHasContinue(node.*.body, label) || listHasContinue(node.*.args, label)
+}
+
+fn listHasContinue(first: usize, label: u32) -> bool {
+    var s = first
     while s != 0 {
         if hasContinue(s, label) { return true }
         s = ast.node(s).*.next
@@ -3665,7 +3688,9 @@ fn emitJump(n: usize, lvl: usize) -> void {
     const label = ast.node(n).*.label
     indent(lvl)
     var depth = loopDepth
-    // (A dispatcher's loop between the jump and its target.)
+    // (A loop of the Mlx between the jump and its target: a dispatcher's,
+    // or, for a destructor's `return`, which jumps to the end of its body,
+    // and a jump out of a statement expression, one of the C++.)
     var crossed = false
     while depth > 0 {
         depth -= 1
@@ -3676,6 +3701,10 @@ fn emitJump(n: usize, lvl: usize) -> void {
                 // The for loop's increment, then the condition.
                 newline()
                 emitStmt(loopIncrements[depth], lvl)
+                indent(lvl)
+            } else if loopConditions[depth] != 0 {
+                newline()
+                emitLoopTest(loopConditions[depth], lvl, depth, crossed)
                 indent(lvl)
             }
             if crossed {
@@ -3706,10 +3735,36 @@ fn emitJump(n: usize, lvl: usize) -> void {
             }
             return
         }
-        if kind == ENTRY_DISPATCH { crossed = true }
+        if kind != ENTRY_MATCH { crossed = true }
     }
     marker("a jump the translator cannot place")
     newline()
+}
+
+// A do loop's condition, tested: the loop left where it is false.
+fn emitLoopTest(cond: usize, lvl: usize, depth: usize, crossed: bool) -> void {
+    const savedOut = out
+    const savedPre = pre
+    const savedLevel = level
+    out = emptyBuffer()
+    pre = emptyBuffer()
+    level = lvl
+    emitCond(cond)
+    const condText = out
+    const condPre = pre
+    out = savedOut
+    pre = savedPre
+    level = savedLevel
+    put(textOf(&condPre))
+    indent(lvl)
+    put("if !")
+    put(textOf(&condText))
+    put(" { break")
+    if crossed {
+        put(" :")
+        nameLoop(depth)
+    }
+    put(" }\n")
 }
 
 // `goto name`: the dispatcher's state, and around again.
@@ -4000,7 +4055,7 @@ fn hasStrayGoto(n: usize) -> bool {
             s = ast.node(s).*.next
         }
     }
-    var stray = hasStrayGoto(node.*.lhs) || hasStrayGoto(node.*.rhs) || hasStrayGoto(node.*.cond) || hasStrayGoto(node.*.then) || hasStrayGoto(node.*.els) || hasStrayGoto(node.*.init) || hasStrayGoto(node.*.inc)
+    var stray = hasStrayGoto(operand(node)) || hasStrayGoto(node.*.rhs) || hasStrayGoto(node.*.cond) || hasStrayGoto(node.*.then) || hasStrayGoto(node.*.els) || hasStrayGoto(node.*.init) || hasStrayGoto(node.*.inc)
     var b = node.*.body
     while b != 0 && !stray {
         stray = hasStrayGoto(b)
@@ -4083,7 +4138,12 @@ fn emitStatement(n: usize, lvl: usize) -> void {
         if node.*.init != 0 { emitStmt(node.*.init, lvl) }
         // The condition, with what it hoists (`i-- > 0`, a call through a
         // temporary): hoisted, it is re-evaluated each time around, as
-        // the first statements of a `while true`.
+        // the first statements of a `while true`: in the loop, as a jump
+        // out of a statement expression there is.
+        indent(lvl)
+        markLoop()
+        pushLoop(node.*.breakLabel, node.*.continueLabel)
+        setLoopIncrement(node.*.inc)
         const savedOut = out
         const savedPre = pre
         const savedLevel = level
@@ -4096,8 +4156,6 @@ fn emitStatement(n: usize, lvl: usize) -> void {
         out = savedOut
         pre = savedPre
         level = savedLevel
-        indent(lvl)
-        markLoop()
         if condPre.length > 0 {
             put("while true {\n")
             put(textOf(&condPre))
@@ -4110,8 +4168,6 @@ fn emitStatement(n: usize, lvl: usize) -> void {
             put(textOf(&condText))
             put(" {\n")
         }
-        pushLoop(node.*.breakLabel, node.*.continueLabel)
-        setLoopIncrement(node.*.inc)
         emitBody(node.*.then, lvl + 1)
         if node.*.inc != 0 { emitStmt(node.*.inc, lvl + 1) }
         popLoop()
@@ -4125,26 +4181,9 @@ fn emitStatement(n: usize, lvl: usize) -> void {
         markLoop()
         put("while true {\n")
         pushLoop(node.*.breakLabel, node.*.continueLabel)
+        setLoopCondition(node.*.cond)
         emitBody(node.*.then, lvl + 1)
-        {
-            const savedOut = out
-            const savedPre = pre
-            const savedLevel = level
-            out = emptyBuffer()
-            pre = emptyBuffer()
-            level = lvl + 1
-            emitCond(node.*.cond)
-            const condText = out
-            const condPre = pre
-            out = savedOut
-            pre = savedPre
-            level = savedLevel
-            put(textOf(&condPre))
-            indent(lvl + 1)
-            put("if !")
-            put(textOf(&condText))
-            put(" { break }\n")
-        }
+        emitLoopTest(node.*.cond, lvl + 1, loopDepth - 1, false)
         popLoop()
         indent(lvl)
         put("}\n")
@@ -4262,7 +4301,7 @@ fn callsOperator(n: usize) -> bool {
             if (callee.*.isConstructor || callee.*.isDestructor) && !isInitializerList(callee.*.classType) && !translatedClass { return true }
         }
     }
-    if callsOperator(node.*.lhs) || callsOperator(node.*.rhs) || callsOperator(node.*.cond) || callsOperator(node.*.then) || callsOperator(node.*.els) { return true }
+    if callsOperator(operand(node)) || callsOperator(node.*.rhs) || callsOperator(node.*.cond) || callsOperator(node.*.then) || callsOperator(node.*.els) { return true }
     var a = node.*.args
     while a != 0 {
         if callsOperator(a) { return true }
@@ -4280,7 +4319,7 @@ fn putStrings(n: usize) -> void {
         putByte(32)
         putStringLiteral(ast.obj(node.*.variable))
     }
-    putStrings(node.*.lhs)
+    putStrings(operand(node))
     putStrings(node.*.rhs)
     putStrings(node.*.cond)
     putStrings(node.*.then)
@@ -4431,7 +4470,7 @@ fn putTree(n: usize, depth: usize) -> void {
         putByte(58)
         putTree(node.*.els, depth + 1)
     }
-    putTree(node.*.lhs, depth + 1)
+    putTree(operand(node), depth + 1)
     if node.*.rhs != 0 {
         putByte(44)
         putTree(node.*.rhs, depth + 1)
@@ -5022,7 +5061,7 @@ fn listArray(n: usize, array: *usize, length: *i64) -> void {
             length.* = t.*.arrayLength
         }
     }
-    listArray(node.*.lhs, array, length)
+    listArray(operand(node), array, length)
     listArray(node.*.rhs, array, length)
     listArray(node.*.cond, array, length)
     listArray(node.*.then, array, length)
@@ -5052,7 +5091,7 @@ fn hoistAssignments(n: usize) -> void {
         if isInitializerList(ast.typeOf(node.*.lhs)) { hoistAssignments(node.*.rhs) } else { hoist(n) }
         return
     }
-    hoistAssignments(node.*.lhs)
+    hoistAssignments(operand(node))
     hoistAssignments(node.*.rhs)
     hoistAssignments(node.*.cond)
     hoistAssignments(node.*.then)
@@ -5125,7 +5164,7 @@ fn noteTree(n: usize, depth: usize) -> void {
         putTo(&notes, base.nameOf(ast.obj(ast.node(node.*.lhs).*.variable).*.name))
     }
     putTo(&notes, "\n")
-    noteTree(node.*.lhs, depth + 1)
+    noteTree(operand(node), depth + 1)
     noteTree(node.*.rhs, depth + 1)
     noteTree(node.*.cond, depth + 1)
     noteTree(node.*.then, depth + 1)
@@ -7382,7 +7421,7 @@ fn touchesForeignValue(n: usize) -> bool {
         if node.*.ty != 0 && isForeignRecord(node.*.ty) { return true }
         if (kind == ast.ADD || kind == ast.SUB) && node.*.ty != 0 && types.at(node.*.ty).*.kind == types.PTR && isForeignRecord(types.at(node.*.ty).*.base) { return true }
     }
-    if touchesForeignValue(node.*.lhs) || touchesForeignValue(node.*.rhs) || touchesForeignValue(node.*.cond) || touchesForeignValue(node.*.then) || touchesForeignValue(node.*.els) || touchesForeignValue(node.*.init) || touchesForeignValue(node.*.inc) { return true }
+    if touchesForeignValue(operand(node)) || touchesForeignValue(node.*.rhs) || touchesForeignValue(node.*.cond) || touchesForeignValue(node.*.then) || touchesForeignValue(node.*.els) || touchesForeignValue(node.*.init) || touchesForeignValue(node.*.inc) { return true }
     var b = node.*.body
     while b != 0 {
         if touchesForeignValue(b) { return true }
@@ -7483,7 +7522,7 @@ fn hasUnknownNode(n: usize) -> bool {
     // a fence, a trap, a pause and a nop too; cpuid, the time stamp, the
     // stack pointer and assembler text have none.)
     if kind == ast.ASM && overflowOperation(n) == 0 && node.*.value > 7 { return true }
-    if hasUnknownNode(node.*.lhs) || hasUnknownNode(node.*.rhs) || hasUnknownNode(node.*.cond) || hasUnknownNode(node.*.then) || hasUnknownNode(node.*.els) || hasUnknownNode(node.*.init) || hasUnknownNode(node.*.inc) { return true }
+    if hasUnknownNode(operand(node)) || hasUnknownNode(node.*.rhs) || hasUnknownNode(node.*.cond) || hasUnknownNode(node.*.then) || hasUnknownNode(node.*.els) || hasUnknownNode(node.*.init) || hasUnknownNode(node.*.inc) { return true }
     var b = node.*.body
     while b != 0 {
         if hasUnknownNode(b) { return true }
@@ -7542,7 +7581,7 @@ fn callsForeign(n: usize) -> bool {
             return true
         }
     }
-    if callsForeign(node.*.lhs) || callsForeign(node.*.rhs) || callsForeign(node.*.cond) || callsForeign(node.*.then) || callsForeign(node.*.els) || callsForeign(node.*.init) || callsForeign(node.*.inc) { return true }
+    if callsForeign(operand(node)) || callsForeign(node.*.rhs) || callsForeign(node.*.cond) || callsForeign(node.*.then) || callsForeign(node.*.els) || callsForeign(node.*.init) || callsForeign(node.*.inc) { return true }
     var b = node.*.body
     while b != 0 {
         if callsForeign(b) { return true }
@@ -7710,7 +7749,7 @@ fn mutatesVariable(n: usize, o: usize) -> bool {
     if node.*.kind == ast.ASSIGN && rootVariable(node.*.lhs) == o { return true }
     if node.*.kind == ast.ADDR && rootVariable(node.*.lhs) == o { return true }
     if node.*.kind == ast.MEMZERO && rootVariable(node.*.lhs) == o { return true }
-    if mutatesVariable(node.*.lhs, o) || mutatesVariable(node.*.rhs, o) || mutatesVariable(node.*.cond, o) || mutatesVariable(node.*.then, o) || mutatesVariable(node.*.els, o) || mutatesVariable(node.*.init, o) || mutatesVariable(node.*.inc, o) { return true }
+    if mutatesVariable(operand(node), o) || mutatesVariable(node.*.rhs, o) || mutatesVariable(node.*.cond, o) || mutatesVariable(node.*.then, o) || mutatesVariable(node.*.els, o) || mutatesVariable(node.*.init, o) || mutatesVariable(node.*.inc, o) { return true }
     var b = node.*.body
     while b != 0 {
         if mutatesVariable(b, o) { return true }
