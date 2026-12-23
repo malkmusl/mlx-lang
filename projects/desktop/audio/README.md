@@ -41,7 +41,8 @@ DRAIN, LIST, STATUS, SET from the app; OPENED, REFUSED, REQUEST,
 RECORDED, DRAINED, STREAMS, ENDED, STATE from the server. STATUS and SET
 are the controls (they take `audio.control`): STATE is the server's state
 as `key = value` lines (output and input, why one is not playing,
-volumes, mute, the sound cards' devices, the streams, the apps that asked
+volumes, mute, how often the output ran dry while streams played, the
+sound outputs and the sound cards' devices, the streams, the apps that asked
 for sound and whether they may), SET changes one thing (the volume, mute,
 the input's volume or mute, a stream's volume, the output or the input,
 or "check every stream's permission again").
@@ -80,16 +81,23 @@ it after writing `ipc.conf`).
 - Streams of any rate (8000 to 192000 Hz), 1 to 8 channels, 16-bit,
   32-bit or float samples, converted to the mix: linear resampling, down-
   and upmixing, each stream at its own volume, then the output's volume.
-- The output: the sound card through the kernel's ALSA interface
-  (`/dev/snd/pcmC*D*p`, ioctls, 16 or 32 bits, the card pacing the mix),
-  a WAVE file (`--output file:mix.wav`) or nothing (`null`, paced by a
-  timer). The input: the card's capture, a tone (`sine:440`), a looped
-  WAVE file, or silence.
+- The output. On brixOS a sound output of the native interface
+  (`/devices/sound/N`, [`brixsound.mlx`](brixsound.mlx): `brix:N`; `auto`
+  takes the monitor's, HDMI or DisplayPort, else the first there is): its
+  record says the device's rate and format, which the mix takes; one
+  handle opened for writing holds it, the loop watches that handle and the
+  mixer writes periods while one fits, silence too; an output another
+  program holds, or whose device goes while it plays, is waited for,
+  playing to nobody. On Linux the sound card through the kernel's ALSA
+  interface (`/dev/snd/pcmC*D*p`, ioctls, 16 or 32 bits, the card pacing
+  the mix). In both a WAVE file (`--output file:mix.wav`) or nothing
+  (`null`, paced by a timer). The input: the card's capture, a tone
+  (`sine:440`), a looped WAVE file, or silence.
 - An app that leaves (or is killed) takes its streams along; the server
   keeps its memory constant however long it runs.
 
 ```
-resonance [--output auto|alsa[:pcmC1D0p]|file:PATH.wav|null]
+resonance [--output auto|brix:N|alsa[:pcmC1D0p]|file:PATH.wav|null]
            [--input auto|alsa[:NAME]|sine:HZ|file:PATH.wav|none]
            [--rate HZ] [--period MS] [--verbose]
 ```
@@ -113,6 +121,15 @@ structure layouts (`snd_pcm_hw_params`, `sw_params`, `xferi`) and answers
 as the kernel would; it takes only S32_LE for playback and only 44100 Hz
 for capture, so the server must negotiate and convert, and it counts
 underruns. `MLX_SND_DIR` and `MLX_ASOUND_DIR` point the server at it.
+
+brixOS's sound outputs are tested on Linux too, where there are none:
+[`tools/fake_brix_sound.py`](../../../tools/fake_brix_sound.py) plays a
+node behind a Unix socket (the record on connect, then hold, write and
+wake frames), a ring of 1920 frames taken a period at a time at the
+device's pace, into a WAVE file. `MLX_BRIX_SOUND` names the directory
+whose sockets `0` to `7` stand for `/devices/sound/0` to `7`; only
+[`system.mlx`](system.mlx)'s four `sound*` calls know of it, and
+`brixsound.mlx` is the same code in both systems.
 
 ## PulseAudio apps
 

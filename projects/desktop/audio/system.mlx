@@ -9,10 +9,17 @@
 //   holderOf   who has a sound card open, from /proc
 //   alsa       the sound cards (/dev/snd, PCM ioctls: alsa.mlx)
 //   pulse      the PulseAudio socket (pulse.mlx, pulse_info.mlx)
+//   sound*     brixOS's sound outputs (/devices/sound/N: brixsound.mlx).
+//              Linux has none. What is here exists for the check alone
+//              (tools/check_audio.sh): with MLX_BRIX_SOUND set, the
+//              sockets 0 to 7 in the directory it names stand for the
+//              nodes, each played by tools/fake_brix_sound.py; without it
+//              no output is there and nothing below is reached.
 //
-// The last two are modules that exist on Linux alone: they are imported
+// alsa and pulse are modules that exist on Linux alone: they are imported
 // here and nowhere else, so a program built for brixOS has neither.
 const std = @import("std")
+const state = @import("./state.mlx")
 
 // Linux's sound cards and the gateway for PulseAudio apps (reached as
 // system.alsa and system.pulse).
@@ -133,4 +140,190 @@ pub fn holderOf(path: []const u8, out: [*]u8, capacity: usize) -> usize {
     }
     _ = std.fs.close(proc)
     return found
+}
+
+// ---------------------------------------------------------------------------
+// brixOS's sound outputs, emulated (for the check alone: see the head)
+//
+// The socket N in MLX_BRIX_SOUND's directory is the node /devices/sound/N.
+// It sends the node's record (128 bytes) to whoever connects, which is the
+// read of the node. After that come frames, a header of two u32 (kind,
+// the payload's length) and the payload:
+//
+//   hold   1, no payload: the open for writing. The reply (kind 1) is an
+//          i64: 0, or state.BUSY while another connection holds the output.
+//   write  2, the frames' bytes. The reply (kind 2) is an i64: the bytes
+//          taken, SOUND_FULL or SOUND_GONE.
+//   wake   3, no payload, from the node whenever a period fits and when
+//          its device went: what the handle's state says on brixOS. The
+//          loop watches the socket for reading; a wake is taken on the
+//          way to the next reply.
+
+// soundWrite's answers that are no count: the ring is full (wait for the
+// loop to say there is room), or the output's device went.
+pub const SOUND_FULL: isize = -1
+pub const SOUND_GONE: isize = -2
+
+// What soundOpen answers when the output is there and free and still
+// could not be held (Linux's EIO).
+const SOUND_FAILED: isize = -5
+
+const SOUND_RECORD: usize = 128
+const FRAME_HOLD: u32 = 1
+const FRAME_WRITE: u32 = 2
+const FRAME_WAKE: u32 = 3
+
+// Whether the loop is told that an output has room by something to read
+// from its handle (the emulated node's wakes: here), rather than by the
+// handle being writable (brixOS). devices.arm watches accordingly.
+pub fn soundWakes() -> bool { return true }
+
+// MLX_BRIX_SOUND's value, read once from /proc/self/environ (no length:
+// not set, or longer than a socket's path may be).
+var soundDirectory: [96]u8 = undefined // (per run)
+var soundDirectoryLength: usize = 0 // (per run)
+var soundDirectoryRead: bool = false // (per run)
+
+fn soundDirectoryOf() -> []const u8 {
+    const directory: [*]const u8 = &soundDirectory
+    if soundDirectoryRead { return directory[0..soundDirectoryLength] }
+    soundDirectoryRead = true
+    const name = "MLX_BRIX_SOUND="
+    const file = std.fs.open("/proc/self/environ".pointer, std.fs.READ_ONLY | std.linux.O_CLOEXEC, 0)
+    if file.descriptor < 0 { return directory[0..0] }
+    var chunk: [4096]u8 = undefined
+    const bytes: [*]u8 = &chunk
+    // Entry by entry (each ends with a NUL): how much of the name the
+    // entry at hand matched, or that it is another one.
+    var matched: usize = 0
+    var other = false
+    var found = false
+    while !found {
+        const got = std.fs.read(file, bytes, 4096)
+        if got <= 0 { break }
+        var index: usize = 0
+        while index < @intCast(usize, got) && !found {
+            const byte = chunk[index]
+            if byte == 0 {
+                if !other && matched == name.length {
+                    found = true
+                } else {
+                    matched = 0
+                    other = false
+                    soundDirectoryLength = 0
+                }
+            } else if !other {
+                if matched < name.length {
+                    if byte == name[matched] { matched += 1 } else { other = true }
+                } else if soundDirectoryLength < 96 {
+                    soundDirectory[soundDirectoryLength] = byte
+                    soundDirectoryLength += 1
+                } else {
+                    other = true
+                }
+            }
+            index += 1
+        }
+    }
+    _ = std.fs.close(file)
+    if !found { soundDirectoryLength = 0 }
+    return directory[0..soundDirectoryLength]
+}
+
+fn soundSendAll(descriptor: isize, bytes: [*]const u8, length: usize) -> bool {
+    var done: usize = 0
+    while done < length {
+        const sent = std.linux.socket.send(descriptor, bytes + done, length - done, std.linux.socket.MSG_NOSIGNAL)
+        if sent <= 0 { return false }
+        done += @intCast(usize, sent)
+    }
+    return true
+}
+
+fn soundReceiveAll(descriptor: isize, bytes: [*]u8, length: usize) -> bool {
+    var done: usize = 0
+    while done < length {
+        const got = std.linux.socket.receive(descriptor, bytes + done, length - done, 0)
+        if got <= 0 { return false }
+        done += @intCast(usize, got)
+    }
+    return true
+}
+
+// A connection to the emulated node `index` with its record read into
+// `record`: the descriptor (blocking: a request waits for its reply), or
+// state.NO_DEVICE when no such node is there.
+fn soundConnect(index: u32, record: [*]u8) -> isize {
+    const directory = soundDirectoryOf()
+    if directory.length == 0 || index > 9 { return state.NO_DEVICE }
+    var path: [100]u8 = undefined
+    const bytes: [*]u8 = &path
+    var length = std.text.append(bytes, 0, 98, directory)
+    length = std.text.append(bytes, length, 98, "/")
+    path[length] = @intCast(u8, 48 + index)
+    const descriptor = std.linux.socket.connectUnix(bytes[0..length + 1], false, std.linux.socket.SOCK_CLOEXEC)
+    if descriptor < 0 { return state.NO_DEVICE }
+    if !soundReceiveAll(descriptor, record, SOUND_RECORD) {
+        _ = std.linux.close(descriptor)
+        return state.NO_DEVICE
+    }
+    return descriptor
+}
+
+// A request's frame to the node, and the i64 its reply carries (the
+// wakes before it taken); SOUND_GONE when the node answers no more.
+fn soundRequest(descriptor: isize, kind: u32, payload: [*]const u8, length: usize) -> isize {
+    var header: [8]u8 = undefined
+    const bytes: [*]u8 = &header
+    std.mem.writeU32Little(bytes, 0, kind)
+    std.mem.writeU32Little(bytes, 4, @intCast(u32, length))
+    if !soundSendAll(descriptor, bytes, 8) || !soundSendAll(descriptor, payload, length) { return SOUND_GONE }
+    while true {
+        if !soundReceiveAll(descriptor, bytes, 8) { return SOUND_GONE }
+        const came = std.mem.readU32Little(bytes, 0)
+        const size = std.mem.readU32Little(bytes, 4)
+        if came == FRAME_WAKE && size == 0 { continue }
+        if came != kind || size != 8 || !soundReceiveAll(descriptor, bytes, 8) { return SOUND_GONE }
+        return @bitCast(isize, @intCast(usize, std.mem.readU32Little(bytes, 0)) | (@intCast(usize, std.mem.readU32Little(bytes, 4)) << 32))
+    }
+    return SOUND_GONE
+}
+
+// Holds the sound output `index` (/devices/sound/N) for writing: the
+// handle the loop watches and soundWrite writes to, or state.BUSY (another
+// program holds it), state.NO_DEVICE (there is none) or another negative
+// number.
+pub fn soundOpen(index: u32) -> isize {
+    var record: [128]u8 = undefined
+    const descriptor = soundConnect(index, &record)
+    if descriptor < 0 { return descriptor }
+    const held = soundRequest(descriptor, FRAME_HOLD, &record, 0)
+    if held == 0 { return descriptor }
+    _ = std.linux.close(descriptor)
+    if held == state.BUSY { return state.BUSY }
+    return if held == SOUND_GONE { state.NO_DEVICE } else { SOUND_FAILED }
+}
+
+// The record of the sound output `index` as it is now (128 bytes: the
+// spec's SoundRecord), into `into`; false when no such output is there.
+// By the output's number, not by a handle: the handle that plays is for
+// writing alone, and the outputs nobody plays to are asked too.
+pub fn soundRecord(index: u32, into: [*]u8) -> bool {
+    const descriptor = soundConnect(index, into)
+    if descriptor < 0 { return false }
+    _ = std.linux.close(descriptor)
+    return true
+}
+
+// `length` bytes of whole frames into the output's ring, without waiting:
+// the bytes it took (fewer when not all fit), SOUND_FULL or SOUND_GONE.
+pub fn soundWrite(handle: isize, bytes: [*]const u8, length: usize) -> isize {
+    const took = soundRequest(handle, FRAME_WRITE, bytes, length)
+    if took > @intCast(isize, length) || took < SOUND_GONE { return SOUND_GONE }
+    return took
+}
+
+// Lets the output go.
+pub fn soundClose(handle: isize) -> void {
+    if handle >= 0 { _ = std.linux.close(handle) }
 }

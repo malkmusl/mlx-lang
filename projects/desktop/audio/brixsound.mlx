@@ -1,0 +1,222 @@
+// brixOS's sound outputs as the mix is played to one: the nodes
+// /devices/sound/N of the native interface (spec/04-stdlib/os/brix.xml,
+// Sound), each a ring of frames in the kernel which its device takes
+// frames from at its own pace (a USB sound card, a monitor on HDMI or
+// DisplayPort).
+//
+// - A read of a node gives its record: the name the settings show, what
+//   it is, the one format its device takes, a period's frames (what is
+//   written at a time) and the ring's. Anybody who may open the node may
+//   read it, whoever plays.
+// - One handle opened for writing holds the output; while it does, a
+//   second open answers busy. The server holds the output it plays to
+//   from open to close.
+// - The handle's state is WRITABLE while a period fits: the loop watches
+//   it, and each time the mixer writes periods until the ring is full
+//   (mixer.cardWritable), silence too. So the server keeps frames waiting
+//   in the ring as long as it holds the output, and the ring runs dry (an
+//   underrun: the record counts each such gap) only when the server was
+//   late. `underruns` is what the record counted while streams played
+//   (`sounding`).
+// - A device that goes (the card unplugged, the monitor off) answers the
+//   next write peer_gone: `gone` says so from then on.
+//
+// What is asked of the system is system.mlx's (soundOpen, soundRecord,
+// soundWrite, soundClose, soundWakes): brixOS's own calls there, and on
+// Linux, which has no such node, a check's emulated one
+// (tools/fake_brix_sound.py), so that this file is the same in both and
+// tools/check_audio.sh drives it.
+const std = @import("std")
+const audio = @import("std.audio")
+const state = @import("./state.mlx")
+const samples = @import("./samples.mlx")
+const system = @import("./system.mlx")
+
+// The outputs the kernel has room for (/devices/sound/0 to 7).
+pub const MAX_NODES: u32 = 8
+
+// The record a read of a node gives (little-endian; the kernel's
+// sound.mlx, `record`, and the spec's SoundRecord): where its fields are.
+const RECORD_BYTES: usize = 128
+const RECORD_KIND: usize = 4
+const RECORD_RATE: usize = 8
+const RECORD_CHANNELS: usize = 12
+const RECORD_BITS: usize = 16
+const RECORD_PERIOD: usize = 20
+const RECORD_RING: usize = 24
+const RECORD_NAME_LENGTH: usize = 28
+const RECORD_UNDERRUNS: usize = 40
+const RECORD_NAME: usize = 64
+const NAME_MOST: usize = 64
+
+// The record's kinds that are a monitor's sound (std.os.brix's SOUND_HDMI
+// and SOUND_DISPLAYPORT).
+const KIND_HDMI: u32 = 2
+const KIND_DISPLAYPORT: u32 = 3
+
+// The record of the output `index` as it is now; false when no such
+// output is there.
+fn recordOf(index: u32, record: *[128]u8) -> bool {
+    if index >= MAX_NODES { return false }
+    const bytes: [*]u8 = record
+    return system.soundRecord(index, bytes)
+}
+
+// The output a name stands for ("0" to "7"); MAX_NODES for any other.
+fn indexOf(name: []const u8) -> u32 {
+    if name.length != 1 || name[0] < 48 || name[0] >= 48 + @intCast(u8, MAX_NODES) { return MAX_NODES }
+    return @intCast(u32, name[0] - 48)
+}
+
+// Whether the output of that name is there.
+pub fn present(name: []const u8) -> bool {
+    var record: [128]u8 = undefined
+    return recordOf(indexOf(name), &record)
+}
+
+// The outputs that are there, a line "N <tab> NAME" each (the name its
+// record has), appended to `out` at `at`: the new end. One that does not
+// fit whole is left out.
+pub fn list(out: [*]u8, at: usize, capacity: usize) -> usize {
+    var record: [128]u8 = undefined
+    const bytes: [*]const u8 = &record
+    var length = at
+    var index: u32 = 0
+    while index < MAX_NODES {
+        if recordOf(index, &record) {
+            var name_length = @intCast(usize, std.mem.readU32Little(bytes, RECORD_NAME_LENGTH))
+            if name_length > NAME_MOST { name_length = NAME_MOST }
+            if length + name_length + 3 <= capacity {
+                out[length] = @intCast(u8, 48 + index)
+                out[length + 1] = 9
+                length = std.text.append(out, length + 2, capacity, bytes[RECORD_NAME..RECORD_NAME + name_length])
+                out[length] = 10
+                length += 1
+            }
+        }
+        index += 1
+    }
+    return length
+}
+
+// The output `auto` plays to: the first that is a monitor's (HDMI or
+// DisplayPort), else the first there is; -1 when there is none.
+pub fn preferred() -> isize {
+    var record: [128]u8 = undefined
+    const bytes: [*]const u8 = &record
+    var first: isize = -1
+    var index: u32 = 0
+    while index < MAX_NODES {
+        if recordOf(index, &record) {
+            const kind = std.mem.readU32Little(bytes, RECORD_KIND)
+            if kind == KIND_HDMI || kind == KIND_DISPLAYPORT { return @intCast(isize, index) }
+            if first < 0 { first = @intCast(isize, index) }
+        }
+        index += 1
+    }
+    return first
+}
+
+// Holds the output `name` ("0" to "7") for `device` and takes its format
+// from the record: the device's rate, its encoding (two channels of 16,
+// 24 or 32 bits), the period and the ring's frames. 0, or what is wrong:
+// state.BUSY (another program holds it), state.NO_DEVICE (there is none),
+// state.UNSUITED (its device takes no format the mix is written in), or
+// another negative number (it could not be opened).
+pub fn open(device: *state.Device, name: []const u8) -> isize {
+    const index = indexOf(name)
+    if index == MAX_NODES { return state.NO_DEVICE }
+    const handle = system.soundOpen(index)
+    if handle < 0 { return handle }
+    // (Read once it is held: the format is then this holder's device's.)
+    var record: [128]u8 = undefined
+    const bytes: [*]const u8 = &record
+    if !recordOf(index, &record) {
+        system.soundClose(handle)
+        return state.NO_DEVICE
+    }
+    const rate = std.mem.readU32Little(bytes, RECORD_RATE)
+    const bits = std.mem.readU32Little(bytes, RECORD_BITS)
+    const period = @intCast(usize, std.mem.readU32Little(bytes, RECORD_PERIOD))
+    const ring = @intCast(usize, std.mem.readU32Little(bytes, RECORD_RING))
+    if std.mem.readU32Little(bytes, RECORD_CHANNELS) != 2 || (bits != 16 && bits != 24 && bits != 32) || rate == 0 || period == 0 || period > ring {
+        system.soundClose(handle)
+        return state.UNSUITED
+    }
+    device.*.kind = state.BRIX
+    device.*.descriptor = handle
+    device.*.emulated = system.soundWakes()
+    device.*.encoding = if bits == 16 { audio.S16 } else if bits == 24 { state.S24 } else { audio.S32 }
+    device.*.channels = 2
+    device.*.rate = rate
+    device.*.period = period
+    device.*.buffer = ring
+    device.*.node = index
+    device.*.gone = false
+    device.*.sounding = false
+    device.*.quiet = 0
+    device.*.underrunsBefore = 0
+    device.*.xruns = 0
+    return 0
+}
+
+// `frames` frames at `bytes` into the output's ring: how many it took
+// (fewer when not all fit; 0 when it is full, or when the device went:
+// `gone`).
+pub fn write(device: *state.Device, bytes: [*]u8, frames: usize) -> usize {
+    if device.*.gone { return 0 }
+    const frame = samples.bytesOf(device.*.encoding) * 2
+    const took = system.soundWrite(device.*.descriptor, bytes, frames * frame)
+    if took == system.SOUND_GONE { device.*.gone = true }
+    if took <= 0 { return 0 }
+    return @intCast(usize, took) / frame
+}
+
+// Lets the output go: what waits in its ring is not played.
+pub fn close(device: *state.Device) -> void {
+    system.soundClose(device.*.descriptor)
+    device.*.descriptor = -1
+}
+
+// Whether a write found the device gone.
+pub fn gone(device: *state.Device) -> bool { return device.*.gone }
+
+// The record's count of underruns now (since the output was held);
+// `otherwise` when the record cannot be read (the device went).
+fn counted(device: *state.Device, otherwise: u64) -> u64 {
+    var record: [128]u8 = undefined
+    if !recordOf(device.*.node, &record) { return otherwise }
+    const bytes: [*]const u8 = &record
+    return std.mem.readU64Little(bytes, RECORD_UNDERRUNS)
+}
+
+// Whether a stream plays in the period the mixer mixes now: it says so
+// for each period, before it writes it. Underruns are counted from the
+// first such period until the last one has left the ring (as many quiet
+// periods later as the ring holds, and one): the record is read at both
+// ends, and what it counted between them was a hole in what was heard.
+// What it counts while the mix is silence (a server kept from running
+// while nothing plays) is no hole, and is left out.
+pub fn sounding(device: *state.Device, now: bool) -> void {
+    if now {
+        device.*.quiet = 0
+        if !device.*.sounding {
+            device.*.underrunsBefore = counted(device, 0)
+            device.*.sounding = true
+        }
+        return
+    }
+    if !device.*.sounding { return }
+    device.*.quiet += 1
+    if device.*.quiet * device.*.period <= device.*.buffer { return }
+    device.*.xruns += @intCast(usize, counted(device, device.*.underrunsBefore) -% device.*.underrunsBefore)
+    device.*.sounding = false
+}
+
+// How often the output ran dry while streams played, since it was
+// opened: from the record (`sounding`).
+pub fn underruns(device: *state.Device) -> u64 {
+    const before = @intCast(u64, device.*.xruns)
+    if !device.*.sounding { return before }
+    return before + (counted(device, device.*.underrunsBefore) -% device.*.underrunsBefore)
+}
