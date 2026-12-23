@@ -43,7 +43,10 @@
 #     intermediate trusted for nothing when its root is not;
 #   - wget (projects/wget, std.http.client) saying why the handshake
 #     failed: the authority not trusted, named; the server's alert; and
-#     fetching a missing intermediate with no change of its own.
+#     fetching a missing intermediate with no change of its own;
+#   - the other way round, openssl's s_client against std.tls.server
+#     (tools/tls-test/server.mlx): both suites, the protocol the server
+#     likes best, none in common (its alert), and its tickets taken back.
 #
 # Skips (exit 0) when openssl is not installed.
 #
@@ -70,6 +73,7 @@ failures=0
 compiler=$(tools/ensure_compiler.sh)
 "$compiler" --quiet tools/tls-test/client.mlx -o "$work/client" || { echo "FAIL tools/tls-test/client.mlx does not compile"; exit 1; }
 "$compiler" --quiet tools/tls-test/issuers.mlx -o "$work/issuers" || { echo "FAIL tools/tls-test/issuers.mlx does not compile"; exit 1; }
+"$compiler" --quiet tools/tls-test/server.mlx -o "$work/server" || { echo "FAIL tools/tls-test/server.mlx does not compile"; exit 1; }
 "$compiler" --quiet projects/wget/main.mlx -o "$work/wget" || { echo "FAIL projects/wget/main.mlx does not compile"; exit 1; }
 certs=$work/certs
 # The issuers' server first: the certificates name its port.
@@ -438,6 +442,57 @@ check_wget "wget: the missing intermediate fetched, its root not trusted" ": the
 asked "wget asked for the issuer" "GET /wa1.crt"
 # shellcheck disable=SC2046
 check_wget "wget: the issuer missing, said" ": the TLS handshake failed (certificate: unknown authority (WA1); the issuer could not be fetched from $from (status 404))" -- $(on_aia missing)
+
+# std.tls.server with openssl's s_client: check_server NAME "EXPECTED
+# LINES" "THE SERVER'S LINE" -- S_CLIENT ARGUMENTS.
+rm -f "$work/server.out"
+"$work/server" "$work/root.pem" 6 --alpn h2,http/1.1 --tickets 2 > "$work/server.out" 2>&1 &
+server_pid=$!
+tries=0
+until grep -q '^port ' "$work/server.out" 2> /dev/null; do
+    tries=$((tries + 1))
+    if [[ $tries -gt 100 ]]; then echo "FAIL tools/tls-test/server.mlx did not start"; cat "$work/server.out"; exit 1; fi
+    sleep 0.05
+done
+server_port=$(sed -n '1s/^port //p' "$work/server.out")
+served=1
+check_server() {
+    local name=$1 expected=$2 said=$3 missing=0 line tries=0
+    shift 4
+    # (The input stays open a while: s_client reads the tickets and the
+    # page until then.)
+    sleep 0.5 | timeout 20 openssl s_client -connect "127.0.0.1:$server_port" -servername localhost -CAfile "$work/root.pem" "$@" > "$work/out" 2>&1 || true
+    served=$((served + 1))
+    until [[ $(wc -l < "$work/server.out") -ge $served ]]; do
+        tries=$((tries + 1))
+        if [[ $tries -gt 100 ]]; then break; fi
+        sleep 0.05
+    done
+    while IFS= read -r line; do
+        if ! grep -qF -- "$line" "$work/out"; then echo "FAIL $name: no line \"$line\""; missing=1; fi
+    done <<< "$expected"
+    if [[ "$(sed -n "${served}p" "$work/server.out")" != "$said" ]]; then echo "FAIL $name: the server did not say \"$said\""; missing=1; fi
+    if [[ $missing -ne 0 ]]; then
+        echo "--- s_client:"; head -40 "$work/out"
+        echo "--- server:"; cat "$work/server.out"
+        failures=$((failures + 1))
+        return
+    fi
+    echo "ok   $name"
+}
+check_server "std.tls.server: a full handshake, the server's first protocol" "Verification: OK
+New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+ALPN protocol: h2
+std.tls.server's page" "new h2" -- -alpn http/1.1,h2 -sess_out "$work/session"
+check_server "std.tls.server: its ticket taken back" "Reused, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256
+ALPN protocol: http/1.1
+std.tls.server's page" "resumed http/1.1" -- -alpn http/1.1 -sess_in "$work/session"
+check_server "std.tls.server: no protocol in common" "SSL alert number 120" "failed" -- -alpn mlx
+check_server "std.tls.server: ChaCha20-Poly1305" "New, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256
+std.tls.server's page" "new -" -- -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -sess_out "$work/session"
+check_server "std.tls.server: its ticket taken back, ChaCha20-Poly1305" "Reused, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256" "resumed -" -- -ciphersuites TLS_CHACHA20_POLY1305_SHA256 -sess_in "$work/session"
+check_server "std.tls.server: a full handshake after them" "New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256" "new h2" -- -alpn h2
+finish_server
 
 # A megabyte in many records, with its digest compared.
 serve -cert p384.pem -key p384.key -cert_chain intermediate.pem -WWW
