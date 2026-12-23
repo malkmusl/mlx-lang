@@ -51,6 +51,11 @@
 #                                       and ECDH on P-256 and P-384, RSA
 #                                       PKCS #1 v1.5 and PSS (RFC 7748,
 #                                       8032; OpenSSL's signatures)
+#   tests/840_crypto_machine_runtime.mlx
+#                                       std.crypto in the processor's
+#                                       instructions and in Mlx: the same
+#                                       answers (FIPS 180, RFC 6979, the
+#                                       corners of the curves' formulas)
 #   tests/364_x509_runtime.mlx          std.asn1 and std.x509: fields,
 #                                       names, hostnames (RFC 6125),
 #                                       chains, the system's CA bundle
@@ -60,6 +65,11 @@
 #                                       regular file up to a limit
 #   tests/662_png_text_inflate_limit_runtime.mlx  std.png.read: a zTXt
 #                                       text inflated up to the chunk limit
+#   tests/841_image_words_runtime.mlx   std.pixels, and header and
+#                                       decodeWords of std.png, std.jpeg
+#                                       and std.webp: sizes from the first
+#                                       bytes, words, reduced pictures,
+#                                       an animation's frames
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
@@ -114,6 +124,28 @@
 #                                       MIME sniffing
 #   tests/681_http_client_limits_runtime.mlx  std.http.client against a
 #                                       server past its limits
+#   tests/820_http_hpack_runtime.mlx    std.http.hpack: RFC 7541's
+#                                       examples, blocks that are none
+#   tests/821_http_http2_runtime.mlx    std.http.http2 against a server's
+#                                       frames written by hand, right,
+#                                       wrong and hostile ones
+#   tests/822_net_names_race_runtime.mlx  std.net.poll, std.net.race,
+#                                       std.net.dns and std.net.names
+#                                       against a name server of its own
+#   tests/823_http_http1_runtime.mlx    std.http.http1: answers of
+#                                      HTTP/1.1 read from pieces of any
+#                                       size, and what is none refused
+#   tests/824_http_engine_runtime.mlx   std.http.engine against servers
+#                                       of HTTP/1.1 and HTTP/2, and one
+#                                       that lies about it
+#   tests/825_http_coding_runtime.mlx   std.http.coding: gzip and deflate
+#                                       undone in pieces of any size
+#   tests/842_webkit_port_requests_runtime.mlx
+#                                       the WebKit port's http.mlx, this
+#                                       program its C++ side
+#   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
+#                                       hundreds of connections of a
+#                                       server that means harm
 #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
 #                                       limit on an inflated message
 #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
@@ -576,12 +608,14 @@ run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descri
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
 run 680_dbus_bare_array_runtime "a header field of signature \"a\", a variant holding \"a\" and \"(a\" refused without a trap; \"ay\" still skipped"
 run 362_crypto_symmetric_runtime "HMAC, HKDF, AES-128/192/256, AES-GCM, ChaCha20, Poly1305 and their AEAD"
+run 840_crypto_machine_runtime "std.crypto's two implementations, the processor's instructions and Mlx, with every feature alone, without any and with all: the same digests, MACs, sealed texts, keys, secrets and signatures at lengths around every block's edge; FIPS 180's million letters, RFC 6979 on P-256 and P-384; signatures whose verification doubles a point or meets infinity, r and s of 0, n and n + 1; twelve threads on eight areas; nothing kept after a thousand connections' work"
 run 363_crypto_public_key_runtime "X25519, Ed25519, ECDSA and ECDH on P-256, P-384 and P-521, RSA PKCS #1 v1.5 and PSS"
 run 364_x509_runtime "DER, certificates' fields and names, hostnames, chains to an anchor, the CA bundle"
 run 365_png_decode_runtime "PNG images of each colour type, interlaced and transparent, decoded to RGBA; damaged ones refused"
 run 691_png_icon_file_runtime "an icon read at a path another program names: only a regular file of icon size (not /dev/zero, a pipe or a huge file)"
 run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
+run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
@@ -596,19 +630,31 @@ run 377_http_cookies_runtime "cookies read with libsoup's rules, written back an
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
 run 379_http_multipart_websocket_runtime "multipart bodies cut and written as libsoup does; WebSocket keys, accepts, protocols, extensions and permessage-deflate messages"
 run 682_websocket_deflate_limit_runtime "permessage-deflate: a frame inflating past maxMessage too large, one of maxMessage exactly and 8 MiB under the default inflated whole"
-run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused"
+run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused; a message in records of a byte each costs no more than its bytes"
 run 380_uri_message_runtime "URIs split, resolved (RFC 3986's examples), normalized and coded; HTTP heads read as libsoup reads them, written, framed, redirected"
 run 381_net_runtime "IPv4 and IPv6 addresses, socket addresses, a TCP connection on the loopback, DNS queries and answers, names answered without a server, a name with the dot of the root at its end, what is no name"
 run 461_logserve_runtime "logserve without the network: a request's head read (waited for, GET and HEAD, other methods, no HTTP/1, over the limit), the fixed pages a path names, the kernel log's gpu: lines, a saved log that is the log's beginning, a link's record in words, the text that grows; the limit's 2048, a query, a NUL and encoded dots in a path, a head a byte at a time"
 run 488_kernel_random_runtime "the kernel's random number generator built for the host: its block function against RFC 8439's vector and std.crypto.chacha's at chance; what counts as a processor's random words (not zeros, ones or all the same); fit for secrets only when keyed from them; the same seed the same numbers, another seed, moment or request others; answers of every length, nothing written past them; the key anew at every request and in no answer; a thousand words all different, every byte value among sixteen thousand"
 run 487_logpush_runtime "logpush built for the host against servers of the test's own, one without TLS and one with: the settings in every form (no file, empty, one line, CR LF, blanks and tabs, a line break after the token or none, GitHub's lengths of names, further lines) and what is wrong with them by a line's number alone; the names by the boot's date and the seconds since, the ROM by its bytes; the requests byte for byte (the path, each header line, the JSON with the base64 of a text and of every byte value, a branch), a whole kernel log of 256 KiB, the ROM and the log of the boot before asked for first and left alone when they are there; 201, 200, 401, 403, 404, 408, 409, 410 (an API version GitHub no longer serves), 422, 429, 500, a redirect not followed, a body that is no JSON, an answer cut off, a connection that says nothing, nobody listening; over TLS when the chain leads to the root given and the name is the certificate's, nothing sent when the root is not trusted, the name another's, the clock not set or no random numbers for a key; a test endpoint without TLS takes a test's token only; the token in no line it can say, also from a server that sends it back"
 run 382_http_client_runtime "an HTTP/1.1 session against a server in a child process: kept connections, cookies, redirects, POST, chunked, gzip, HEAD, Digest auth, errors"
-run 681_http_client_limits_runtime "a server in a child process breaking the client's limits: a 300 KiB head, a Content-Length of 2^64, two that differ, one past 64 bytes and a Transfer-Encoding past 256 bytes refused; a gzip body decoding past maxBody too large, whole or to a sink, one decoding to maxBody exactly read"
+run 681_http_client_limits_runtime "a server in a child process breaking the client's limits: a 300 KiB head, a Content-Length of 2^64, two that differ, one past 64 bytes and a Transfer-Encoding past 256 bytes refused; a gzip body decoding past maxBody too large, whole or to a sink, one decoding to maxBody exactly read; a GET on a kept connection the server closes instead of answering asked again on a new one, a POST and a PUT not"
+run 820_http_hpack_runtime "std.http.hpack: the header blocks of RFC 7541's Appendix C decoded, and encoded to the same bytes, on one table each, one of them of 256 bytes; every byte through the Huffman code and back; 1500 blocks between tables that shrink and grow; and what is no block refused: indexes past the tables, integers and strings that run over, paddings that are none, a small block that names one large entry ten thousand times"
+run 821_http_http2_runtime "std.http.http2 against frames written by hand: streams mixed and fed a byte at a time, padding, CONTINUATION, 1xx, trailers, HEAD; RST_STREAM with its codes, GOAWAY, a cancelled stream's late frames; a reader that stands still holds up its own stream only, a body goes as far as the server's windows; 29 mistakes that end the connection and 19 that end one stream, each with RFC 9113's code; ten floods (settings, pings, empty data, CONTINUATION, priorities, window updates, 1xx, resets, a block too long, a list that swells) end it, an event stream of 80 minutes does not"
+run 822_net_names_race_runtime "std.net's wait for many sockets ended from outside; the race of a host's addresses (one that never answers costs a quarter of a second, one that refuses nothing); a name's A and AAAA records asked together of a name server of the test's own, one that never answers one of them, answers what was not asked, loses a query, fails; and std.net.names (as root, with a resolv.conf of its own): a name asked for once in its time, by eight threads at once too, forgotten when asked to"
+run 823_http_http1_runtime "std.http.http1: answers of HTTP/1.1 given whole, a byte at a time, in twos and in sevens, read the same: lengths, chunks with extensions and trailers, to the connection's end, HEAD, 204, 304, 1xx before the answer, two on one connection, Connection and Keep-Alive; and refused what is cut short, has two lengths, a length that is no number or too large, a chunk without a size or longer than it said, a head without end, or is no HTTP"
+run 824_http_engine_runtime "std.http.engine against servers in processes of their own: requests share connections (HTTP/1.1 six to a host, HTTP/2 one), partitions do not; a connection the server closed replaced without an error, a POST not repeated, one dropped before the server's Keep-Alive time is up; REFUSED_STREAM and GOAWAY asked again, HTTP_1_1_REQUIRED and a server that agrees on HTTP/2 without speaking it over HTTP/1.1; three hundred answers beside one without end that nobody reads and that is given up at once; urgent requests first; 3 MB up, 9 MB down, an answer before the body was sent; nobody there, an unknown root, an answer cut short, one that is no HTTP; stop, with nothing left in memory"
+run 825_http_coding_runtime "std.http.coding: gzip and deflate undone in pieces of 1, 2, 7, 1000 bytes and whole: a zlib stream and raw deflate, two gzip members, junk after the last, a body said to be gzip that is none, 3 MB out of 3 KB; one cut short or damaged told; a sink that wants no more; no memory left"
 run 547_http_proxy_runtime "std.http.proxy: proxy URLs (credentials percent-decoded, the default port, other schemes refused), no_proxy's hosts (names and subdomains, ports, IPv4 and IPv6 addresses and CIDR ranges, *), the environment and brixOS's settings file; std.http.client's https:// through a CONNECT relay in a child process (request line and Host checked, the tunnel kept, Basic credentials, 407, 405 and an answer that is no HTTP as Error.proxy, the list going direct, a proxy not there) and proxy.open's tunnel"
 run 558_x509_paths_runtime "std.x509's paths on chains as servers send them: a root and an intermediate signed by two roots, one expired (the search goes back and takes the path with the fewest flags), a root's distrust-after date, a P-521 root, authorities that all sign one another (the search stops after SIGNATURES_MAX signatures), a root's own constraints, names with control characters, explain's words"
 run 559_x509_aia_runtime "an issuer the server left out, fetched: the authorityInfoAccess read, certificates from DER, PKCS #7 and PEM; verifyFetching with a fetcher of the test's (only when no path was found without, http:// only, no credentials, four fetches, 64 KiB, redirects, circles, a certificate that names itself, a fetched root trusted for nothing, the signatures counted across, the issuers kept); std.http.issuers against a server in a child process (lengths, chunks, 404, too large, slow, cut short); std.http.client to a TLS server that sends only its own certificate"
 run 730_issuer_reach_runtime "how near an address std.http.issuers asks may be: addresses out on the network, a network's own and this machine's told apart at the edges of each range (IPv4, IPv6, IPv6 that carries IPv4); a listener on 127.0.0.1 gets no connection for a server that is not on this machine; no port below 1024 but 80"
 run 731_x509_answer_hostile_runtime "certificates read from an issuer's answer with hostile bytes in it (DER, two after each other, PKCS #7, PEM of each; 60000 changes: bytes, lengths, cut short, parts twice and away) with nothing mapped past it or past the room given: no read or write outside, every range within what was read"
+run 830_x509_remembered_runtime "std.x509's memory of what verified (verifyServer), the signatures checked counted: a chain again for the same host costs none, another server under the same intermediate its own only; another host, store, order or a changed byte is verified anew, failures each time; the time an entry holds by both clocks, never outside its certificates' time, gone when the clock went back; the number kept bounded, the one used longest ago first; forgotten; four threads at once"
+run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions servers gave: TLS 1.3's taken once, TLS 1.2's kept until a newer one; their time by both clocks and seven days after the certificate was shown; the number kept bounded, of a key and in all; an owner's forgotten, and nothing put back by a connection begun before; freed; four threads at once"
+run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
+run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
+run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
+run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"

@@ -93,6 +93,64 @@ Commands:
 4. AV1 (task 92): CPU decoder, Vulkan AV1 decode, `av01` in MP4/WebM.
 5. Opus (YouTube's WebM audio): std.mp4 knows the codec, no decoder yet.
 
+## Voyager without a graphics card: loading and painting (2026-12-23)
+
+The starting point: a page of Adobe's in brixOS, 3840x1080, painted by
+the processor: 300 % processor time and 4 to 10 pictures a second. What
+was done, on the branch wt-voyager-load, with wt-voyager-fast merged:
+
+- The network off the main thread: requests side by side for the whole
+  browser, HTTP/2, TLS sessions taken up again, compressed answers undone
+  while they come (std.http.engine), and cryptography in the processor's
+  own instructions (std.crypto.machine). PORT.md "Network".
+- Pictures decoded when they are painted and by helpers, at the size they
+  are shown, those on the screen now first; PNG, JPEG and WebP decoders
+  three to twelve times as fast. PORT.md "Images".
+- Skia's painting on the CPU: a picture scaled four times as fast, empty
+  and covered areas passed over, large areas shared by several threads.
+- std.shaping passes over the lookups of a font that have nothing for a
+  word's glyphs: a word in 8 to 20 microseconds instead of 17 to 105.
+- A frosted bar's surface keeps its memory from frame to frame: a fifth less
+  for each frame while the page under the bar stands still.
+
+Measured in the cloud container (4 processors shared with a dozen other
+programs, so Voyager had about a third of one; processor time counts, not
+the clock), 3840x1080, `--no-gpu-compositing`, wt-voyager-fast's build of
+commit d65c51f25 before, this branch after:
+
+| Page | Before | After |
+|---|---|---|
+| 300 small files (241 pictures, an animated WebP), ours | loaded after 23.6 s, 9.4 s of processor time, 80 pauses over 50 ms | 1.0 s, 2.2 s, 5 pauses |
+| News page with 100 large pictures, ours | loaded after 38.7 s, main thread silent for 30.6 s | 0.5 s, no such pause |
+| Adobe's page, first 14 s | empty, main thread silent for 8.0 s | shown, 22 frames, at most 2.2 s |
+| The Guardian, first 9 s | empty to the end, silent for 21.3 s | shown, 122 frames, 4.1 s |
+| IKEA | the header alone, no picture | all pictures |
+| GitHub, a repository | empty after 9 s, 3.4 s of processor time | shown, 2.9 s |
+| Wikipedia, "Deutschland" | empty after 23 s | shown and loaded within 30 s |
+| YouTube's front page | 3.4 s of processor time, silent for 8.8 s | 3.1 s, 7.6 s |
+| One frame of a moving page with pictures | 83 ms of processor time | 21 ms |
+| One frame with transparent layers moving | 46 ms | 10 ms |
+
+Not done, by weight:
+
+1. Video on the CPU is now the largest cost: half of what Adobe's page
+   and the Guardian's take. The graphics card's decoder is the way out.
+2. Pages' own scripts and WebKit's layout (YouTube, a very long article)
+   still hold the main thread for seconds on a slow machine. A page that
+   listens to the wheel itself (IKEA's, the Guardian's) moves only when
+   that thread is free: two to five seconds after the wheel here, while
+   the page still loads.
+3. A frosted bar over the page is painted from what lies under it, for
+   every frame, and Adobe's frames always damage the whole window.
+4. An animation that shows nothing (off the screen, transparent) still
+   makes the compositor walk the page's layers for every frame: 3 ms each
+   on IKEA's page, for no changed pixel.
+5. A character no font of the page has costs a search through all fonts,
+   each time (std.fontconfig; 3 % of the long Wikipedia article).
+
+Not known: frames a second and processor load in brixOS. Only the machine
+itself says that; no QEMU was run for this.
+
 ## Other open tasks (from the task list)
 
 - ELF writer: versioned dynamic symbol references (verneed).

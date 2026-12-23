@@ -1,7 +1,7 @@
 // std.crypto.chacha: ChaCha20, Poly1305 and their AEAD (RFC 8439), the
 // cipher suite TLS offers beside AES-GCM. Both are constant time by
 // construction: additions, rotations and XORs, and products of
-// 44-bit limbs.
+// 44-bit limbs. On x86-64 both are in the processor's own instructions.
 //
 //     chacha.chacha20(key, counter, nonce, input, length, out)
 //     chacha.poly1305(key, message, tag)               // 32-byte one-time key
@@ -9,6 +9,9 @@
 //     if !chacha.open(key, nonce, aad, sealed, length, tag, out) { ... }
 //
 // Keys are 32 bytes, nonces 12, tags 16; `out` may be the input itself.
+
+const code = @import("./x86_64/chacha.mlx")
+const machine = @import("./machine.mlx")
 
 const MASK32: u64 = 4294967295
 const MASK44: u64 = 17592186044415
@@ -92,6 +95,12 @@ fn block(key: [*]const u8, counter: u64, nonce: [*]const u8, out: [*]u8) -> void
 // `length` bytes of `input` XORed with the keystream from block
 // `counter` on, into `out`.
 pub fn chacha20(key: [*]const u8, counter: u64, nonce: [*]const u8, input: [*]const u8, length: usize, out: [*]u8) -> void {
+    if machine.has(machine.SHUFFLE) {
+        const area = enter(key, counter, nonce)
+        streamNear(area, input, length, out)
+        leave(area, length)
+        return
+    }
     var stream: [64]u8 = undefined
     const keystream: [*]u8 = &stream
     var next = counter
@@ -304,6 +313,26 @@ fn polyWipe(mac: *Poly1305) -> void {
 }
 
 pub fn poly1305(key: [*]const u8, message: []const u8, tag: [*]u8) -> void {
+    if machine.has(machine.WORDS) {
+        const area = machine.take()
+        machine.load(area + TEXT, key, 32)
+        keyNear(area)
+        const whole = message.length / 16 * 16
+        hashNear(area, message.pointer, whole)
+        if whole < message.length {
+            // The last block: a 1 after the bytes, zeroes to 16, and no
+            // 2^128.
+            area[TEXT] = 0
+            area[TEXT + 1] = 0
+            machine.load(area + TEXT, message.pointer + whole, message.length - whole)
+            const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
+            text[message.length - whole] = 1
+            hashBlocks(area, area + TEXT, 1, 0)
+        }
+        tagNear(area, tag)
+        leave(area, 64 + message.length)
+        return
+    }
     var mac: Poly1305 = undefined
     polyInit(&mac, key)
     polyUpdate(&mac, message)
@@ -341,22 +370,189 @@ fn aeadTag(key: [*]const u8, nonce: [*]const u8, aad: []const u8, sealed: [*]con
 }
 
 pub fn seal(key: [*]const u8, nonce: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
+    if machine.has(machine.SHUFFLE) {
+        sealNear(key, nonce, aad, plain, length, out, tag)
+        return
+    }
     chacha20(key, 1, nonce, plain, length, out)
     aeadTag(key, nonce, aad, out, length, tag)
 }
 
 // Decrypts when the tag is right; false (and `out` untouched) when not.
 pub fn open(key: [*]const u8, nonce: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, out: [*]u8) -> bool {
+    if machine.has(machine.SHUFFLE) { return openNear(key, nonce, aad, sealed, length, tag, out) }
     var computed: [16]u8 = undefined
     const mine: [*]u8 = &computed
     aeadTag(key, nonce, aad, sealed, length, mine)
+    if !same(mine, tag) { return false }
+    chacha20(key, 1, nonce, sealed, length, out)
+    return true
+}
+
+fn same(a: [*]const u8, b: [*]const u8) -> bool {
     var difference: u64 = 0
     var index: usize = 0
     while index < 16 {
-        difference = difference | @intCast(u64, computed[index] ^ tag[index])
+        difference = difference | @intCast(u64, a[index] ^ b[index])
         index += 1
     }
-    if difference != 0 { return false }
-    chacha20(key, 1, nonce, sealed, length, out)
-    return true
+    return difference == 0
+}
+
+// ---------------------------------------------------------------------------
+// In the processor's own instructions (tools/crypto/chacha.s), in one of
+// std.crypto.machine's areas, piece by piece.
+
+const Stream = fn([*]u64, [*]const u64, usize, [*]u64) -> void
+const Blocks = fn([*]u64, [*]const u64, [*]const u64, usize, u64) -> void
+
+// The area: ChaCha20's sixteen words, two to a limb; Poly1305's h (three
+// limbs), r and s (two each); then the text.
+const WORDS: usize = 0
+const HASH: usize = 8
+const FACTOR: usize = 11
+const PAD: usize = 13
+const TEXT: usize = 16
+
+inline fn pieceOf(left: usize) -> usize { return if left > machine.PIECE { machine.PIECE } else { left } }
+
+// The area back, after texts of `length` bytes at most.
+fn leave(area: [*]u64, length: usize) -> void { machine.give(area, TEXT + (pieceOf(length) + 63) / 64 * 8) }
+
+fn enter(key: [*]const u8, counter: u64, nonce: [*]const u8) -> [*]u64 {
+    const area = machine.take()
+    // "expand 32-byte k"
+    area[WORDS] = 3684054920433006693
+    area[WORDS + 1] = 7719281312240119090
+    machine.load(area + WORDS + 2, key, 32)
+    area[WORDS + 6] = (counter & MASK32) | (readLittle32(nonce, 0) << 32)
+    area[WORDS + 7] = readLittle64(nonce, 4)
+    return area
+}
+
+// The first `length` bytes at TEXT XORed with the stream (and what follows
+// them up to 64 changed).
+fn streamText(area: [*]u64, length: usize) -> void {
+    if comptime machine.X86_64 {
+        machine.at(Stream, code.code(), code.chacha_blocks)(area + TEXT, area + TEXT, (length + 63) / 64, area + WORDS)
+    }
+}
+
+fn streamNear(area: [*]u64, input: [*]const u8, length: usize, out: [*]u8) -> void {
+    var at: usize = 0
+    while at < length {
+        const taken = pieceOf(length - at)
+        machine.load(area + TEXT, input + at, taken)
+        streamText(area, taken)
+        machine.store(out + at, area + TEXT, taken)
+        at += taken
+    }
+}
+
+fn hashBlocks(area: [*]u64, data: [*]const u64, blocks: usize, high: u64) -> void {
+    if comptime machine.X86_64 {
+        machine.at(Blocks, code.code(), code.poly_blocks)(area + HASH, area + FACTOR, data, blocks, high)
+    }
+}
+
+// The first `length` bytes at TEXT into Poly1305, zeroes after them up to
+// a whole block.
+fn hashText(area: [*]u64, length: usize) -> void {
+    const text: [*]u8 = unsafe { @ptrCast([*]u8, area + TEXT) }
+    var end = length
+    while end % 16 != 0 {
+        text[end] = 0
+        end += 1
+    }
+    if end > 0 { hashBlocks(area, area + TEXT, end / 16, 1) }
+}
+
+fn hashNear(area: [*]u64, data: [*]const u8, length: usize) -> void {
+    var at: usize = 0
+    while at < length {
+        const taken = pieceOf(length - at)
+        machine.load(area + TEXT, data + at, taken)
+        hashText(area, taken)
+        at += taken
+    }
+}
+
+// The one-time key, r clamped, from the 32 bytes at TEXT.
+fn keyNear(area: [*]u64) -> void {
+    area[HASH] = 0
+    area[HASH + 1] = 0
+    area[HASH + 2] = 0
+    area[FACTOR] = area[TEXT] & 1152921487695413247
+    area[FACTOR + 1] = area[TEXT + 1] & 1152921487695413244
+    area[PAD] = area[TEXT + 2]
+    area[PAD + 1] = area[TEXT + 3]
+}
+
+// The one-time key of the stream's block 0; the counter stands at 1 then.
+fn keyFromStream(area: [*]u64) -> void {
+    var index: usize = 0
+    while index < 8 {
+        area[TEXT + index] = 0
+        index += 1
+    }
+    streamText(area, 64)
+    keyNear(area)
+}
+
+// h mod 2^130 - 5, + s, mod 2^128.
+fn tagNear(area: [*]u64, tag: [*]u8) -> void {
+    const h0 = area[HASH]
+    const h1 = area[HASH + 1]
+    const h2 = area[HASH + 2]
+    // h - p = h + 5 - 2^130: taken when it does not go below zero. (h is
+    // below 2p: poly_blocks leaves no more than a few above 2^130.) A
+    // carry is where a top bit was lost.
+    const g0 = h0 +% 5
+    const g1 = h1 +% ((h0 & ~g0) >> 63)
+    const g2 = h2 + ((h1 & ~g1) >> 63)
+    const mask = 0 -% (((g2 >> 2) + 7) >> 3)
+    const t0 = (h0 & ~mask) | (g0 & mask)
+    const t1 = (h1 & ~mask) | (g1 & mask)
+    const s0 = area[PAD]
+    const low = t0 +% s0
+    area[TEXT] = low
+    area[TEXT + 1] = t1 +% area[PAD + 1] +% (((t0 & s0) | ((t0 | s0) & ~low)) >> 63)
+    machine.store(tag, area + TEXT, 16)
+}
+
+fn closeNear(area: [*]u64, aadLength: usize, length: usize, tag: [*]u8) -> void {
+    area[TEXT] = aadLength
+    area[TEXT + 1] = length
+    hashBlocks(area, area + TEXT, 1, 1)
+    tagNear(area, tag)
+}
+
+fn sealNear(key: [*]const u8, nonce: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
+    const area = enter(key, 0, nonce)
+    keyFromStream(area)
+    hashNear(area, aad.pointer, aad.length)
+    var at: usize = 0
+    while at < length {
+        const taken = pieceOf(length - at)
+        machine.load(area + TEXT, plain + at, taken)
+        streamText(area, taken)
+        machine.store(out + at, area + TEXT, taken)
+        hashText(area, taken)
+        at += taken
+    }
+    closeNear(area, aad.length, length, tag)
+    leave(area, 64 + (if aad.length > length { aad.length } else { length }))
+}
+
+fn openNear(key: [*]const u8, nonce: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, out: [*]u8) -> bool {
+    const area = enter(key, 0, nonce)
+    keyFromStream(area)
+    hashNear(area, aad.pointer, aad.length)
+    hashNear(area, sealed, length)
+    var computed: [16]u8 = undefined
+    closeNear(area, aad.length, length, &computed)
+    const good = same(&computed, tag)
+    if good { streamNear(area, sealed, length, out) }
+    leave(area, 64 + (if aad.length > length { aad.length } else { length }))
+    return good
 }

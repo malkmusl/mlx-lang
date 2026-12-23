@@ -1,0 +1,310 @@
+// std.x509's memory of what verified (verifyServer, std.x509.verified),
+// on Ed25519 authorities the test makes itself, the signatures checked
+// counted (signaturesChecked):
+//
+//   - a chain verified again for the same host costs no signature; for
+//     another case of the name none either; for another host, another
+//     store, another order or another set of certificates it is verified
+//     anew, and of a new server's certificate only its own signature is
+//     checked, not its issuer's;
+//   - what did not verify is never answered from memory: a wrong name,
+//     an unknown authority, a chain out of its time, and a good chain
+//     whose leaf had a byte changed, right after the good one;
+//   - time: an entry ends with CHAIN_SECONDS, before its certificates'
+//     start and after their end (a leaf's, an intermediate's, the
+//     anchor's, whichever is first), when the time is before the one it
+//     was verified at, and when the clock fell behind the monotonic one;
+//     once let go it is not good again when the clock comes back;
+//   - an anchor added to the store makes it another store, two stores
+//     with the same anchors are one, a store emptied forgets its anchors;
+//     a distrust-after date counts;
+//   - the number kept is bounded: the chain used longest ago goes;
+//   - forgetVerified forgets all;
+//   - threads asking and remembering at once.
+//
+// Exits 13 when every check holds, else the number of the first that
+// failed.
+const std = @import("std")
+const x509 = @import("std.x509")
+const verified = @import("std.x509.verified")
+const certs = @import("../tools/http-test-server/certs.mlx")
+const thread = @import("std.thread")
+
+const ROOM: usize = certs.ROOM
+// The certificates are valid from 2025-01-01 to 2035-01-01.
+const START: i64 = 1735689600
+const END: i64 = 2051222400
+const MOMENT: i64 = 1780272000
+
+const Made = struct {
+    der: [ROOM]u8
+    length: usize
+}
+
+var root: Made = undefined
+var otherRoot: Made = undefined
+var inter: Made = undefined
+var leafA: Made = undefined
+var leafB: Made = undefined
+var broken: Made = undefined
+
+fn bytes(made: *Made) -> []const u8 {
+    const from: [*]const u8 = &made.*.der
+    return from[0..made.*.length]
+}
+
+fn seed(number: u8, out: *[32]u8) -> void {
+    var index: usize = 0
+    while index < 32 {
+        out.*[index] = @intCast(u8, (@intCast(usize, number) * 37 + index * 11) & 255)
+        index += 1
+    }
+}
+
+fn makeAll() -> bool {
+    var rootSeed: [32]u8 = undefined
+    var otherSeed: [32]u8 = undefined
+    var interSeed: [32]u8 = undefined
+    var leafSeed: [32]u8 = undefined
+    seed(1, &rootSeed)
+    seed(2, &otherSeed)
+    seed(3, &interSeed)
+    seed(4, &leafSeed)
+    const loopback = [4]u8{ 127, 0, 0, 1 }
+    root.length = certs.make("root", &rootSeed, "root", &rootSeed, 1, true, &root.der)
+    otherRoot.length = certs.make("other root", &otherSeed, "other root", &otherSeed, 1, true, &otherRoot.der)
+    inter.length = certs.make("inter", &interSeed, "root", &rootSeed, 2, true, &inter.der)
+    leafA.length = certs.makeFor("a", &leafSeed, "inter", &interSeed, 3, false, "a.test", loopback[0..4], &leafA.der)
+    leafB.length = certs.makeFor("b", &leafSeed, "inter", &interSeed, 4, false, "*.b.test", loopback[0..4], &leafB.der)
+    broken = leafA
+    // (A byte of its signature.)
+    broken.der[broken.length - 5] = broken.der[broken.length - 5] ^ 1
+    return root.length != 0 && otherRoot.length != 0 && inter.length != 0 && leafA.length != 0 && leafB.length != 0
+}
+
+var spent: u64 = 0
+// The signatures checked since the last look.
+fn checked() -> u64 {
+    const now = x509.signaturesChecked()
+    const since = now - spent
+    spent = now
+    return since
+}
+
+fn verify(store: *x509.TrustStore, first: *Made, second: *Made, host: []const u8, moment: i64) -> u32 {
+    var chain: [4]x509.Certificate = undefined
+    if !x509.parse(&chain[0], bytes(first)) || !x509.parse(&chain[1], bytes(second)) { return 255 }
+    const list: [*]x509.Certificate = &chain
+    var count: usize = 2
+    return x509.verifyServer(store, list, &count, 4, host, moment, null)
+}
+
+fn still(store: *x509.TrustStore, first: *Made, second: *Made, host: []const u8, moment: i64) -> bool {
+    var chain: [4]x509.Certificate = undefined
+    if !x509.parse(&chain[0], bytes(first)) || !x509.parse(&chain[1], bytes(second)) { return false }
+    const list: [*]x509.Certificate = &chain
+    return x509.stillVerified(store, list, 2, host, moment, false)
+}
+
+fn chainsKept() -> u8 {
+    var store: x509.TrustStore = undefined
+    x509.storeInit(&store, std.heap.allocator())
+    if !x509.storeAddDer(&store, bytes(&root)) { return 2 }
+    _ = checked()
+    // The first time: the leaf's signature and the intermediate's.
+    if verify(&store, &leafA, &inter, "a.test", MOMENT) != 0 || checked() != 2 { return 3 }
+    if verify(&store, &leafA, &inter, "a.test", MOMENT + 1) != 0 || checked() != 0 { return 4 }
+    if verify(&store, &leafA, &inter, "A.Test", MOMENT + 2) != 0 || checked() != 0 { return 5 }
+    if !still(&store, &leafA, &inter, "a.test", MOMENT + 2) || checked() != 0 { return 6 }
+    // Another server under the same intermediate: its own signature only.
+    if verify(&store, &leafB, &inter, "x.b.test", MOMENT) != 0 || checked() != 1 { return 7 }
+    // The same certificate for another of its names, for a name that is
+    // not its own (never kept: verified each time).
+    if verify(&store, &leafB, &inter, "y.b.test", MOMENT) != 0 || checked() != 1 { return 8 }
+    if verify(&store, &leafA, &inter, "b.test", MOMENT) != x509.BAD_IDENTITY || checked() != 1 { return 9 }
+    if verify(&store, &leafA, &inter, "b.test", MOMENT) != x509.BAD_IDENTITY || checked() != 1 { return 10 }
+    if still(&store, &leafA, &inter, "b.test", MOMENT) { return 11 }
+    // A byte of the signature changed.
+    if verify(&store, &broken, &inter, "a.test", MOMENT + 2) != x509.UNKNOWN_CA { return 12 }
+    if verify(&store, &broken, &inter, "a.test", MOMENT + 2) != x509.UNKNOWN_CA { return 14 }
+    if still(&store, &broken, &inter, "a.test", MOMENT + 2) { return 15 }
+    _ = checked()
+    // Out of time.
+    if verify(&store, &leafA, &inter, "a.test", END + 1) != x509.EXPIRED { return 16 }
+    if verify(&store, &leafA, &inter, "a.test", START - 1) != x509.NOT_ACTIVATED { return 17 }
+    _ = checked()
+    // Another store with the same anchor is the same store; one with an
+    // anchor more is another, one with another anchor does not verify.
+    var twin: x509.TrustStore = undefined
+    x509.storeInit(&twin, std.heap.allocator())
+    if !x509.storeAddDer(&twin, bytes(&root)) { return 18 }
+    if verify(&store, &leafA, &inter, "a.test", MOMENT) != 0 { return 19 }
+    _ = checked()
+    if verify(&twin, &leafA, &inter, "a.test", MOMENT) != 0 || checked() != 0 { return 20 }
+    if !x509.storeAddDer(&twin, bytes(&otherRoot)) { return 21 }
+    if verify(&twin, &leafA, &inter, "a.test", MOMENT) != 0 || checked() != 1 { return 22 }
+    x509.storeFree(&twin)
+    if verify(&twin, &leafA, &inter, "a.test", MOMENT) != x509.UNKNOWN_CA { return 23 }
+    if !x509.storeAddDer(&twin, bytes(&otherRoot)) { return 24 }
+    if verify(&twin, &leafA, &inter, "a.test", MOMENT) != x509.UNKNOWN_CA { return 25 }
+    x509.storeFree(&twin)
+    // The same root with a date from which it is not trusted: the store
+    // is another one, and the certificate (issued 2025) is refused.
+    var text: [4096]u8 = undefined
+    var written: usize = 0
+    for c in "Distrust after 2024-01-01 00:00:00 UTC\n" {
+        text[written] = c
+        written += 1
+    }
+    const at: [*]u8 = &text
+    written += certs.pem(bytes(&root), at + written)
+    if x509.storeAddPem(&twin, at[0..written]) != 1 { return 26 }
+    if verify(&twin, &leafA, &inter, "a.test", MOMENT) != x509.UNKNOWN_CA { return 27 }
+    x509.storeFree(&twin)
+    // Forgotten.
+    x509.forgetVerified()
+    if verified.chainCount() != 0 || verified.signatureCount() != 0 { return 28 }
+    _ = checked()
+    if verify(&store, &leafA, &inter, "a.test", MOMENT) != 0 || checked() != 2 { return 29 }
+    x509.storeFree(&store)
+    return 0
+}
+
+fn keyFor(number: u64) -> verified.Key {
+    var key: verified.Key = undefined
+    key.words[0] = number
+    key.words[1] = 1
+    key.words[2] = 2
+    key.words[3] = 3
+    return key
+}
+
+// The rules of time, with clocks of the test's own.
+fn clocks() -> u8 {
+    x509.forgetVerified()
+    const key = keyFor(1)
+    const from = MOMENT - 100
+    const until = MOMENT + 1000
+    const ms: usize = 50000000
+    if verified.chainKnown(&key, MOMENT, ms) { return 40 }
+    verified.rememberChain(&key, MOMENT, ms, from, until)
+    if !verified.chainKnown(&key, MOMENT, ms) || !verified.chainKnown(&key, MOMENT + 999, ms + 999000) { return 41 }
+    // To the second of the certificates' end, not past it.
+    if !verified.chainKnown(&key, until, ms + 1000000) { return 42 }
+    if verified.chainKnown(&key, until + 1, ms + 1001000) { return 43 }
+    // (Let go: not good again at a time it was good at.)
+    if verified.chainKnown(&key, MOMENT + 5, ms + 5000) || verified.chainCount() != 0 { return 44 }
+    // Its time over, by either clock.
+    verified.rememberChain(&key, MOMENT, ms, from, END)
+    if !verified.chainKnown(&key, MOMENT + verified.CHAIN_SECONDS, ms + 1800000) { return 45 }
+    if verified.chainKnown(&key, MOMENT + verified.CHAIN_SECONDS + 1, ms + 1801000) { return 46 }
+    verified.rememberChain(&key, MOMENT, ms, from, END)
+    if verified.chainKnown(&key, MOMENT + 1800, ms + 1801000) { return 47 }
+    // Slept (the monotonic clock stood): the clock says how long.
+    verified.rememberChain(&key, MOMENT, ms, from, END)
+    if !verified.chainKnown(&key, MOMENT + 600, ms + 1000) { return 48 }
+    if verified.chainKnown(&key, MOMENT + 7200, ms + 2000) { return 49 }
+    // The clock set back: before the time it was verified at, or after it
+    // still but behind the monotonic clock.
+    verified.rememberChain(&key, MOMENT, ms, from, END)
+    if verified.chainKnown(&key, MOMENT - 1, ms + 1000) { return 50 }
+    if verified.chainKnown(&key, MOMENT, ms + 2000) { return 51 }
+    verified.rememberChain(&key, MOMENT, ms, from, END)
+    if verified.chainKnown(&key, MOMENT + 10, ms + 700000) { return 52 }
+    if verified.chainKnown(&key, MOMENT + 701, ms + 701000) { return 53 }
+    // Before the certificates' start (a clock not set).
+    verified.rememberChain(&key, MOMENT, ms, MOMENT, END)
+    if verified.chainKnown(&key, 1, ms) { return 54 }
+    return 0
+}
+
+// More than there is room for: the ones used longest ago go.
+fn bounded() -> u8 {
+    x509.forgetVerified()
+    var number: u64 = 0
+    while number < 256 {
+        const key = keyFor(number)
+        verified.rememberChain(&key, MOMENT, 1000, START, END)
+        number += 1
+    }
+    if verified.chainCount() != verified.CHAINS { return 60 }
+    // The first one used again, then sixteen more.
+    const first = keyFor(0)
+    if !verified.chainKnown(&first, MOMENT, 1000) { return 61 }
+    while number < 272 {
+        const key = keyFor(number)
+        verified.rememberChain(&key, MOMENT, 1000, START, END)
+        number += 1
+    }
+    if verified.chainCount() != verified.CHAINS || !verified.chainKnown(&first, MOMENT, 1000) { return 62 }
+    number = 1
+    while number < 17 {
+        const key = keyFor(number)
+        if verified.chainKnown(&key, MOMENT, 1000) { return 63 }
+        number += 1
+    }
+    const kept = keyFor(17)
+    if !verified.chainKnown(&kept, MOMENT, 1000) { return 64 }
+    // One remembered again has one place.
+    verified.rememberChain(&kept, MOMENT + 5, 6000, START, END)
+    if verified.chainCount() != verified.CHAINS || verified.chainKnown(&kept, MOMENT, 6000) { return 65 }
+    number = 0
+    while number < 500 {
+        const key = keyFor(number)
+        verified.rememberSignature(&key)
+        number += 1
+    }
+    const old = keyFor(371)
+    const last = keyFor(372)
+    if verified.signatureCount() != verified.SIGNATURES || verified.signatureKnown(&old) || !verified.signatureKnown(&last) { return 66 }
+    return 0
+}
+
+const THREADS: usize = 4
+var wrong: @shared(u32) = 0
+
+// Verifies the good chain, the broken one and keys of its own by turns.
+fn worker(argument: usize) -> void {
+    var store: x509.TrustStore = undefined
+    x509.storeInit(&store, std.heap.allocator())
+    if !x509.storeAddDer(&store, bytes(&root)) { return }
+    var round: u64 = 0
+    while round < 40 {
+        if verify(&store, &leafA, &inter, "a.test", MOMENT) != 0 { _ = @atomicRmw(u32, &wrong, add, 1, monotonic) }
+        if verify(&store, &broken, &inter, "a.test", MOMENT) == 0 { _ = @atomicRmw(u32, &wrong, add, 1, monotonic) }
+        const key = keyFor(1000000 * @intCast(u64, argument + 1) + round)
+        const other = keyFor(999 + round)
+        verified.rememberChain(&key, MOMENT, 1000, START, END)
+        if !verified.chainKnown(&key, MOMENT, 1000) || verified.chainKnown(&other, MOMENT, 1000) { _ = @atomicRmw(u32, &wrong, add, 1, monotonic) }
+        if argument == 0 && round % 16 == 15 { _ = verified.signatureCount() }
+        round += 1
+    }
+    x509.storeFree(&store)
+}
+
+fn threads() -> u8 {
+    x509.forgetVerified()
+    var running: [THREADS]thread.RawThread = undefined
+    var index: usize = 0
+    while index < THREADS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(worker, index), &running[index]) } != thread.Spawned.started { return 80 }
+        index += 1
+    }
+    index = 0
+    while index < THREADS {
+        running[index].join()
+        index += 1
+    }
+    if @atomicLoad(u32, &wrong, monotonic) != 0 { return 81 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    if !makeAll() { return 1 }
+    var failed = chainsKept()
+    if failed == 0 { failed = clocks() }
+    if failed == 0 { failed = bounded() }
+    if failed == 0 { failed = threads() }
+    if failed != 0 { return failed }
+    return 13
+}

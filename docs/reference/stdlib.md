@@ -530,6 +530,41 @@ go through are checked against the system's libraries' pixels:
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
 
+A program that shows pictures from the net asks `std.png`, `std.jpeg` and
+`std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
+
+```mlx
+const jpeg = @import("std.jpeg")
+const raster = @import("std.pixels")
+
+// Of as many bytes as have come: known, more (are needed) or refused.
+var header: raster.Header = undefined
+if jpeg.header(&header, data, length, allocator) == raster.Look.known {
+    // header.width, header.height, header.orientation, header.animated,
+    // header.opaque (the format has nothing see-through)
+}
+
+// The whole file, at half the size, as premultiplied words.
+var target: raster.Target = undefined
+target.width = header.width
+target.height = header.height
+target.shift = 1
+target.partial = false
+target.stride = raster.reduced(header.width, 1) * 4
+target.pixels = pixels
+const status = jpeg.decodeWords(&target, data, length, allocator)
+```
+
+`shift` is 0 (the picture as it is) to 3 (an eighth): JPEG's inverse DCT
+makes the smaller picture itself, WebP averages luma and chroma before
+they become colours, PNG and lossless WebP average the pixels. `rows`
+tells how many rows of the target are there: all of them, or fewer for a
+file that is damaged or cut short. With `partial` the file is still
+coming: the rows are those its bytes hold (of a progressive JPEG all of
+them as soon as the first scan is there). `webp.Animation` gives an animation's
+frames as words one at a time, each decoded when `frameWords` asks for it.
+`tests/841_image_words_runtime.mlx` checks all of it.
+
 `std.png` (`std/src/png.mlx`) decodes PNG images into premultiplied ARGB
 words (`0xAARRGGBB`, the `wl_shm` and compositor convention), for icons
 and the like:
@@ -2382,7 +2417,9 @@ examples among others.
 std.crypto against its standards' vectors in `362_crypto_symmetric_runtime.mlx`
 (HMAC, HKDF, PBKDF2, AES, GCM, key wrap, ChaCha20-Poly1305) and
 `363_crypto_public_key_runtime.mlx` (X25519, Ed25519, ECDSA and ECDH on P-256,
-P-384 and P-521); std.asn1 and std.x509 on a small PKI in
+P-384 and P-521); its two implementations, the processor's and Mlx's,
+against each other in `840_crypto_machine_runtime.mlx` ("What the processor
+does itself" below); std.asn1 and std.x509 on a small PKI in
 `364_x509_runtime.mlx`, and on chains as servers send them (a root's
 cross-signed copy, expired, after the root's intermediate; two
 intermediates of one name, the first leading nowhere; a root's
@@ -2425,7 +2462,43 @@ worked out and p q = n checked; 6 KB, kept where it was initialized):
 and `generateKey(key, allocator, bits, e)`. The private operation runs
 by the CRT on std.crypto.bignum and its result is checked with e before
 it is given out. Test 384 checks the arithmetic and signatures and
-ciphers against values Python computed, and a generated key.
+ciphers against values Python computed, and a generated key. A
+`PublicKey`'s numbers are on the heap: `publicKeyDeinit` (and
+`privateKeyDeinit`, for the public part too) gives them back.
+
+### What the processor does itself (`std.crypto.machine`)
+
+On x86-64 the products modulo P-256's and P-384's primes, 2^255 - 19 and
+any odd number, AES, GHASH, ChaCha20, Poly1305 and SHA-1/2 are there in
+the processor's own instructions as well as in Mlx. Which of them run is
+asked of the processor once (`machine.has`): `WORDS` every x86-64 has,
+`SHUFFLE` (SSSE3), `AES` (AES-NI and PCLMULQDQ) and `SHA` most; elsewhere,
+and on other processors, the Mlx code runs, with the same results.
+`machine.limit` turns features off, for tests.
+
+Mlx has no inline assembly. The functions are written in
+`tools/crypto/*.s`; `tools/crypto/generate.py` writes their bytes into
+`std/src/crypto/x86_64/*.mlx` as string literals, which a program keeps
+beside its code, in memory that may be read and run and not written, and
+they are called where they lie. GNU as is needed only to change them, not
+to build anything; `tools/check_crypto.sh` compares what is checked in
+with its sources. They work on memory of std.crypto.machine's own (eight
+areas of 12 KiB, `take` and `give`, wiped when they are given back), and a
+thread that finds none free yields until one is.
+
+What is done with a secret takes the same steps and reads the same memory
+whatever the secret is, in both (AES without the processor's instructions
+is bitsliced). The curves' functions look at a secret only to refuse it: a
+scalar or nonce of 0 or not below the order, a product at infinity, r or s
+of 0. What verifies public values may look at them.
+
+`tools/check_crypto.sh` asks tests/support/crypto_answers.mlx thousands of
+questions, with the processor's instructions and without, and compares
+with OpenSSL (Python's cryptography) and, with `--wycheproof DIRECTORY`,
+with Project Wycheproof's vectors. It also runs
+tests/support/crypto_secrets.mlx under valgrind, which takes the secrets
+for undefined memory and so reports every branch and every address made of
+one: only the refusals above may be found.
 
 ## HTTP (`std.http.*`)
 
@@ -2512,6 +2585,52 @@ HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
 runs a session against a server of its own in a child process on the
 loopback.
 
+### Many requests at once (`std.http.engine`)
+
+`std/src/http/engine.mlx` is the client of a program with many requests on
+their way (the browser's port of WebKit: `projects/webkit/PORT.md`,
+"Network"): one engine for the process, requests started from any thread,
+their answers told in callbacks (`Handler`: `head`, `data` as often as it
+takes, `done` once). HTTP/2 where the server agrees on it by ALPN, HTTP/1.1
+elsewhere. Redirects, cookies and caches are its caller's.
+
+- *Connections* belong to an origin: scheme, host, port, proxy and the
+  partition the caller names (a browser: the site of the page). HTTP/2 has
+  one of an origin, HTTP/1.1 six (`SIX`), all together `CONNECTIONS` at
+  most; idle ones are closed after a while. A connection the server closed
+  meanwhile is replaced, and the request on it sent again when repeating it
+  does no harm (RFC 9110 9.2.2: a GET, never a POST that may have
+  arrived). A certificate that names other hosts too does not make one
+  host's connection another's.
+- *Threads*: one (`run`) moves the bytes of every connection and calls the
+  handlers, which must not wait; up to 32 (`serve`), as many as are needed,
+  open connections (names, handshakes, a proxy's CONNECT) and do what the
+  program gives them (`work`). A request that waits for its answer holds
+  none. The program makes the threads when `Threads.spawn` asks.
+- *What is not read* does not come: `consumed(x, count)` says that bytes
+  were used, and a stream's window (HTTP/1.1: the socket) waits for that.
+- `cancel` frees the stream at once (HTTP/2) or closes the connection
+  (HTTP/1.1); `prioritize` changes the urgency (RFC 9218's, 0 to 7) of a
+  request on its way; `preconnect` opens a connection for one to come.
+
+Under it, each without a socket and usable alone: `std.http.http2` (RFC
+9113: streams, flow control with a window of 6 MiB for a stream and 16 MiB
+for a connection, priorities; limits on what a server may cost: header
+blocks and CONTINUATION frames, and a budget for frames that bring
+nothing, resets, settings and pings among them), `std.http.hpack` (RFC
+7541, the decoded list bounded), `std.http.http1` (answers read as their
+bytes come), `std.http.coding` (gzip and deflate undone in pieces),
+`std.http.buffer`, and `std.http.secure` (the TLS handshake, which
+std.http.client uses too). A body whose Content-Length has arrived is
+whole, also when the server resets the stream then instead of ending it.
+
+Tests: `820_http_hpack_runtime.mlx` (RFC 7541's examples),
+`821_http_http2_runtime.mlx` (frames made by hand, hostile ones among
+them), `823_http_http1_runtime.mlx`, `824_http_engine_runtime.mlx` and
+`833_http_engine_resumed_runtime.mlx` (against `tests/support/http_server.mlx`,
+a server of both protocols in processes of its own),
+`825_http_coding_runtime.mlx`.
+
 ### Proxies (`std.http.proxy`)
 
 `std/src/http/proxy.mlx` is the HTTP proxy that connections to TLS
@@ -2545,6 +2664,85 @@ environment and the settings file, then a session through a CONNECT
 relay of its own (credentials, 407, 405, an answer that is not HTTP,
 hosts that go direct, a TLS server that asks for P-384 by a
 HelloRetryRequest).
+
+### Certificates verified before (`std.x509`, `std.x509.verified`)
+
+`x509.verifyServer(store, chain, &count, room, host, moment, issuers)` is
+what std.tls verifies a server's chain with: `verifyPath`, or
+`verifyFetching` with `issuers`, and the same flags; but what verified a
+short while ago is answered from memory. Two things are remembered, for
+all of the process's threads:
+
+- that a chain verified with nothing wrong. The key is the SHA-256 of
+  everything that goes into the verification but the time: the
+  certificates the server sent, exactly and in their order, the host,
+  the store's anchors with their distrust-after dates
+  (`TrustStore.identity`), the rules' version, whether issuers may be
+  fetched. It holds for 30 minutes at most, never outside the time in
+  which every certificate of its path is valid (the anchor among them),
+  and not when the clock was set back; 256 chains, the one used longest
+  ago goes first;
+- that a CA certificate was signed by its issuer's key, 128 of them. A
+  chain never seen under an intermediate seen before costs one signature.
+
+What did not verify is verified anew every time, and the signature a
+server makes in the handshake is not among these: it is checked in every
+full handshake. `x509.forgetVerified()` forgets all of it, the issuers
+fetched too; `x509.signaturesChecked()` counts the signatures the process
+has checked. `verifyPath`, `verifyChain` and `verifyFetching` ask no
+chain from memory (a CA's signature they do). Test
+`830_x509_remembered_runtime.mlx`.
+
+### Sessions taken up again (`std.tls`, `std.tls.sessions`)
+
+`tls.setResumption(client, owner, partition, port)`, before `tls.start`,
+lets a connection offer a session the server gave an earlier one, and
+keeps those this one gets. A server that takes it up sends no
+certificate and no signature; in TLS 1.2 a round trip goes, too.
+`tls.wasResumed` says so, `tls.peerCertificate` gives the certificates of
+the handshake the session goes back to. It is off unless asked for, and
+without a trust store and a server name.
+
+- *Whose a session is.* It is found by the host, the port, the owner, the
+  partition, the trust store (`TrustStore.identity`) and whether issuers
+  are fetched. `owner` is a number of the caller's (a private window, a
+  profile; 0 for none), `partition` the site a request is made for: a
+  ticket is a name the server gave this client, and must not tie its
+  visits from two sites together.
+- *Which are kept.* Those of a connection whose chain verified with
+  nothing wrong; not of one the caller accepted against its flags; in TLS
+  1.2 only with the extended master secret.
+- *How long.* What the server says, at most seven days (TLS 1.2: a day),
+  and never more than seven days after the server last showed its
+  certificate, however often it was resumed since; by the clock and by
+  the monotonic clock, and not when the clock was set back. Before one is
+  offered its chain must be good still (`x509.stillVerified`: from
+  memory, or verified again). A server that comes with another
+  certificate, and a handshake that fails, drop the host's sessions.
+- *TLS 1.3* uses a ticket once, with a new key exchange each time
+  (psk_dhe_ke); nothing is sent before the server answers (no 0-RTT). TLS
+  1.2's tickets and session ids are used until a newer one comes.
+- 256 are kept, eight of a key, in memory only, wiped when they go.
+  `tls.forgetSessions(owner)` lets go of an owner's,
+  `tls.forgetEverything()` of all of them, the verified chains and the
+  fetched issuers. A connection open at that moment keeps none after it.
+
+It also remembers which group a server asked for with a
+HelloRetryRequest, so that the next hello has that key share and the round
+trip is saved.
+
+A whole handshake of TLS 1.2 takes two round trips; `tls.setFalseStart`
+saves the second (RFC 7918). The connection is `connected` once the
+server's certificate and signature were checked, and what is written goes
+with our Finished; `tls.isEarly` says that the server's is still to come.
+Nothing received is given out before it came and was right. Only with a
+server that chose a protocol by ALPN. std.http's connections ask for it.
+
+Tests `831_tls_sessions_runtime.mlx` (the table) and
+`832_tls_resumed_runtime.mlx` (against std.tls.server and answers made by
+hand); `833_http_engine_resumed_runtime.mlx` (std.http.engine's
+connections, for one partition and another); `tools/check_tls.sh` against
+OpenSSL.
 
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
@@ -2837,6 +3035,20 @@ that also says what became of it (`Lookup`: `found`, `no_server`,
 names up, `bad_name`: the text is no name, and no server was asked).
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
+
+Three modules stand on it, for programs with many connections
+(`tests/822_net_names_race_runtime.mlx`):
+
+- `std.net.names` keeps the addresses of names for the time their records
+  say (between 5 seconds and an hour), one table for the process, and asks
+  once for a name that several threads want at the same moment; `forget`
+  is for a caller that could reach none of them.
+- `std.net.race` connects to the first of a host's addresses that answers
+  (RFC 8305): the two families in turn, each a quarter of a second after
+  the one before it or at once when that one failed.
+- `std.net.poll` waits for many sockets at once, and another thread can end
+  the wait (`wakeUp`): poll(2) and an eventfd on Linux, the system's one
+  wait and a pipe on brixOS.
 
 `spec/04-stdlib/posix.xml` requires the raw syscalls a network stack would
 sit on (`socket bind listen accept connect send recv sendmsg recvmsg poll`),

@@ -1,0 +1,668 @@
+// std.http.http2 against frames written by hand, a case at a time, each
+// on a connection of its own: what a client has to do with answers that
+// are right (several streams mixed, bytes fed one at a time, padding,
+// CONTINUATION, 1xx, trailers, HEAD, 204), with streams and connections
+// that end early (RST_STREAM and its codes, GOAWAY, cancel), with
+// windows (a reader that stands still holds up its own stream only; the
+// body of a request as far as the server's windows go), and with a
+// server that is wrong or means no good (h2spec's cases as far as they
+// are a client's, floods of settings, pings, resets, empty data and
+// CONTINUATION, header blocks and lists past the limits).
+// Exits 13 when every check holds, else the number of the first check
+// that failed (printed with its name).
+const std = @import("std")
+const http2 = @import("std.http.http2")
+const hpack = @import("std.http.hpack")
+const buffer = @import("std.http.buffer")
+const Buffer = buffer.Buffer
+const Code = http2.Code
+
+const Case = struct {
+    c: http2.Connection
+    // What the client said since the case began, as text.
+    said: Buffer
+    // The server's frames that are to be fed.
+    wire: Buffer
+    encoder: hpack.Encoder
+    // Whether a head is wanted.
+    refuse: bool
+    now: u64
+}
+
+fn onHead(context: usize, user: usize, status: u32, lines: []const u8, last: bool) -> bool {
+    const k: *Case = unsafe { @ptrFromInt(*Case, context) }
+    k.*.said.put("head ")
+    k.*.said.putDecimal(@intCast(u64, user))
+    k.*.said.putByte(32)
+    k.*.said.putDecimal(@intCast(u64, status))
+    if last { k.*.said.put(" last") }
+    k.*.said.put("\n")
+    k.*.said.put(lines)
+    return !k.*.refuse
+}
+
+fn onData(context: usize, user: usize, bytes: []const u8) -> void {
+    const k: *Case = unsafe { @ptrFromInt(*Case, context) }
+    k.*.said.put("data ")
+    k.*.said.putDecimal(@intCast(u64, user))
+    k.*.said.putByte(32)
+    k.*.said.putDecimal(@intCast(u64, bytes.length))
+    k.*.said.put("\n")
+}
+
+fn onEnded(context: usize, user: usize, ending: http2.Ending, code: u32) -> void {
+    const k: *Case = unsafe { @ptrFromInt(*Case, context) }
+    k.*.said.put("end ")
+    k.*.said.putDecimal(@intCast(u64, user))
+    k.*.said.put(if ending == http2.Ending.done { " done " } else if ending == http2.Ending.refused { " refused " } else if ending == http2.Ending.http11 { " http11 " } else if ending == http2.Ending.reset { " reset " } else if ending == http2.Ending.malformed { " malformed " } else { " lost " })
+    k.*.said.putDecimal(@intCast(u64, code))
+    k.*.said.put("\n")
+}
+
+fn begin(k: *Case) -> void {
+    const allocator = std.heap.allocator()
+    http2.init(&k.*.c, allocator, http2.Events.{ .context = @intFromPtr(k), .head = onHead, .data = onData, .ended = onEnded })
+    k.*.said = buffer.init(allocator)
+    k.*.wire = buffer.init(allocator)
+    hpack.encoderInit(&k.*.encoder, allocator)
+    k.*.refuse = false
+    k.*.now = 1000
+    frame(k, 4, 0, 0, "")
+    feed(k)
+}
+
+fn finish(k: *Case) -> void {
+    http2.free(&k.*.c)
+    k.*.said.free()
+    k.*.wire.free()
+    hpack.encoderFree(&k.*.encoder)
+}
+
+fn put32(out: *Buffer, value: usize) -> void {
+    out.*.putByte(@intCast(u8, (value >> 24) & 255))
+    out.*.putByte(@intCast(u8, (value >> 16) & 255))
+    out.*.putByte(@intCast(u8, (value >> 8) & 255))
+    out.*.putByte(@intCast(u8, value & 255))
+}
+
+fn head(k: *Case, length: usize, kind: u8, flags: u8, id: usize) -> void {
+    k.*.wire.putByte(@intCast(u8, (length >> 16) & 255))
+    k.*.wire.putByte(@intCast(u8, (length >> 8) & 255))
+    k.*.wire.putByte(@intCast(u8, length & 255))
+    k.*.wire.putByte(kind)
+    k.*.wire.putByte(flags)
+    put32(&k.*.wire, id)
+}
+
+fn frame(k: *Case, kind: u8, flags: u8, id: usize, payload: []const u8) -> void {
+    head(k, payload.length, kind, flags, id)
+    k.*.wire.put(payload)
+}
+
+// COUNT bytes of data.
+fn dataFrame(k: *Case, id: usize, count: usize, last: bool) -> void {
+    head(k, count, 0, if last { 1 } else { 0 }, id)
+    var i: usize = 0
+    while i < count {
+        k.*.wire.putByte(120)
+        i += 1
+    }
+}
+
+// A frame of one 32-bit number (RST_STREAM 3, WINDOW_UPDATE 8).
+fn number(k: *Case, kind: u8, id: usize, value: usize) -> void {
+    head(k, 4, kind, 0, id)
+    put32(&k.*.wire, value)
+}
+
+fn setting(k: *Case, name: usize, value: usize) -> void {
+    head(k, 6, 4, 0, 0)
+    k.*.wire.putByte(0)
+    k.*.wire.putByte(@intCast(u8, name))
+    put32(&k.*.wire, value)
+}
+
+// The block of LIST's "name: value\n" lines.
+fn pack(k: *Case, list: []const u8) -> Buffer {
+    var out = buffer.init(std.heap.allocator())
+    hpack.begin(&k.*.encoder, &out)
+    var at: usize = 0
+    while at < list.length {
+        var colon = at + 1
+        while list[colon] != 58 { colon += 1 }
+        var end = colon
+        while list[end] != 10 { end += 1 }
+        hpack.encode(&k.*.encoder, &out, list[at..colon], list[colon + 2..end], hpack.Kind.indexed)
+        at = end + 1
+    }
+    return out
+}
+
+fn answer(k: *Case, id: usize, list: []const u8, last: bool) -> void {
+    var block = pack(k, list)
+    frame(k, 1, if last { 5 } else { 4 }, id, block.bytes())
+    block.free()
+}
+
+fn feed(k: *Case) -> void {
+    http2.received(&k.*.c, k.*.wire.bytes(), k.*.now)
+    k.*.wire.clear()
+}
+
+fn ask(k: *Case, user: usize, method: []const u8, path: []const u8, body: []const u8) -> ?*http2.Stream {
+    const r = http2.Request.{ .method = method, .scheme = "https", .authority = "example.org", .path = path, .lines = "Host: x\r\nAccept: */*\r\nConnection: close\r\nCookie: a=1; long=abcdefghijklmnopqrstuvwxyz\r\nUser-Agent: test\r\n", .body = body, .urgency = 1, .incremental = false }
+    return http2.open(&k.*.c, user, &r)
+}
+
+fn get(k: *Case, user: usize) -> *http2.Stream { return ask(k, user, "GET", "/", "").? }
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var i: usize = 0
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn said(k: *Case, text: []const u8) -> bool {
+    const right = same(k.*.said.bytes(), text)
+    if !right {
+        _ = std.io.eprintln("--- said:")
+        _ = std.io.eprintln(k.*.said.bytes())
+        _ = std.io.eprintln("--- not:")
+        _ = std.io.eprintln(text)
+    }
+    k.*.said.clear()
+    return right
+}
+
+// Whether the connection was broken off with CODE.
+fn died(k: *Case, code: u32) -> bool {
+    if !k.*.c.dead || k.*.c.code != code { return false }
+    // (A GOAWAY with the code is the last that is sent.)
+    const out = k.*.c.out.bytes()
+    if out.length < 17 { return false }
+    const last = out[out.length - 17..out.length]
+    return last[3] == 7 && last[16] == @intCast(u8, code)
+}
+
+// The frames that lie ready: "KIND/STREAM/LENGTH/FLAGS " each, taken.
+fn sent(k: *Case) -> Buffer {
+    var text = buffer.init(std.heap.allocator())
+    const out = k.*.c.out.bytes()
+    var at: usize = 0
+    if out.length > 24 && out[0] == 80 { at = 24 }
+    while at + 9 <= out.length {
+        const length = @intCast(usize, out[at]) << 16 | @intCast(usize, out[at + 1]) << 8 | @intCast(usize, out[at + 2])
+        text.putDecimal(@intCast(u64, out[at + 3]))
+        text.putByte(47)
+        text.putDecimal(@intCast(u64, out[at + 7]) << 8 | @intCast(u64, out[at + 8]))
+        text.putByte(47)
+        if out[at + 3] == 1 { text.putByte(110) } else { text.putDecimal(@intCast(u64, length)) }
+        text.putByte(47)
+        text.putDecimal(@intCast(u64, out[at + 4]))
+        text.putByte(32)
+        at += 9 + length
+    }
+    k.*.c.out.drop(k.*.c.out.length())
+    return text
+}
+
+fn sends(k: *Case, text: []const u8) -> bool {
+    var frames = sent(k)
+    const right = same(frames.bytes(), text)
+    if !right { _ = std.io.eprintln(frames.bytes()) }
+    frames.free()
+    return right
+}
+
+fn check(name: []const u8, ok: bool) -> bool {
+    if !ok {
+        _ = std.io.eprint("failed: ")
+        _ = std.io.eprintln(name)
+    }
+    return ok
+}
+
+fn answers() -> bool {
+    var k: Case = undefined
+    begin(&k)
+    if !check("the preface", sends(&k, "4/0/24/0 8/0/4/0 4/0/0/1 ")) { return false }
+    _ = get(&k, 1)
+    _ = get(&k, 2)
+    _ = ask(&k, 3, "HEAD", "/", "")
+    if !check("requests", sends(&k, "1/1/n/37 1/3/n/37 1/5/n/37 ")) { return false }
+    // Three answers mixed, one with its bytes one at a time.
+    answer(&k, 3, ":status: 200\ncontent-type: text/css\n", false)
+    dataFrame(&k, 3, 1000, false)
+    answer(&k, 1, ":status: 404\ncontent-length: 5\n", false)
+    answer(&k, 5, ":status: 200\ncontent-length: 500\n", true)
+    dataFrame(&k, 1, 5, true)
+    dataFrame(&k, 3, 16384, true)
+    var i: usize = 0
+    while i < k.wire.length() {
+        http2.received(&k.c, k.wire.bytes()[i..i + 1], k.now)
+        i += 1
+    }
+    k.wire.clear()
+    if !check("three answers", said(&k, "head 2 200\ncontent-type: text/css\r\ndata 2 1000\nhead 1 404\ncontent-length: 5\r\nhead 3 200 last\ncontent-length: 500\r\nend 3 done 0\ndata 1 5\nend 1 done 0\ndata 2 16384\nend 2 done 0\n")) { return false }
+    if k.c.streams != 0 { return check("all streams gone", false) }
+    // 1xx before the answer, trailers after it, padding, a priority, a
+    // block over three frames.
+    _ = get(&k, 4)
+    answer(&k, 7, ":status: 103\nlink: </a.css>\n", false)
+    var block = pack(&k, ":status: 200\nx-a: 1\nx-b: 2\nset-cookie: a=1\nset-cookie: b=2\n")
+    const b = block.bytes()
+    head(&k, 1 + 5 + 3 + 4, 1, 8 | 32, 7)
+    k.wire.putByte(4)
+    put32(&k.wire, 0)
+    k.wire.putByte(7)
+    k.wire.put(b[0..3])
+    put32(&k.wire, 0)
+    frame(&k, 9, 0, 7, b[3..10])
+    frame(&k, 9, 4, 7, b[10..b.length])
+    block.free()
+    head(&k, 1 + 10 + 200, 0, 8, 7)
+    k.wire.putByte(200)
+    i = 0
+    while i < 210 { k.wire.putByte(0) i += 1 }
+    answer(&k, 7, "x-checksum: 1\n", true)
+    feed(&k)
+    if !check("padding, continuation, trailers", said(&k, "head 4 200\nx-a: 1\r\nx-b: 2\r\nset-cookie: a=1\r\nset-cookie: b=2\r\ndata 4 10\nend 4 done 0\n")) { return false }
+    // What a server may not send but means nothing is left out.
+    _ = get(&k, 5)
+    answer(&k, 9, ":status: 204\nconnection: keep-alive\nupgrade: h2\ncontent-length: 0\n", true)
+    feed(&k)
+    if !check("a connection's fields", said(&k, "head 5 204 last\ncontent-length: 0\r\nend 5 done 0\n")) { return false }
+    // An unknown frame, an unknown setting, a ping.
+    k.c.out.drop(k.c.out.length())
+    frame(&k, 77, 255, 3, "what")
+    setting(&k, 200, 7)
+    frame(&k, 6, 0, 0, "12345678")
+    feed(&k)
+    if !check("a ping", sends(&k, "4/0/0/1 6/0/8/1 ") && !k.c.dead) { return false }
+    http2.ping(&k.c)
+    if !k.c.pinging { return check("pinging", false) }
+    frame(&k, 6, 1, 0, "mlx-ping")
+    feed(&k)
+    if !check("the ping's answer", !k.c.pinging) { return false }
+    finish(&k)
+    return true
+}
+
+fn endings() -> bool {
+    var k: Case = undefined
+    begin(&k)
+    var i: usize = 1
+    var streams: [8]*http2.Stream = undefined
+    while i < 8 {
+        streams[i] = get(&k, i)
+        i += 1
+    }
+    k.c.out.drop(k.c.out.length())
+    number(&k, 3, 1, 7)
+    number(&k, 3, 3, 13)
+    number(&k, 3, 5, 2)
+    feed(&k)
+    if !check("resets", said(&k, "end 1 refused 7\nend 2 http11 13\nend 3 reset 2\n")) { return false }
+    // Cancelled: its place is free at once, what still comes for it is
+    // passed over, the header table stays right.
+    http2.cancel(&k.c, streams[4])
+    if !check("cancel", k.c.streams == 3 && sends(&k, "3/7/4/0 ")) { return false }
+    answer(&k, 7, ":status: 200\nx-late: yes\n", false)
+    dataFrame(&k, 7, 16384, true)
+    answer(&k, 9, ":status: 200\nx-late: yes\n", false)
+    feed(&k)
+    if !check("late frames", said(&k, "head 5 200\nx-late: yes\r\n") && !k.c.dead) { return false }
+    // The server goes: what it did not touch may go elsewhere, the rest
+    // ends here.
+    head(&k, 8, 7, 0, 0)
+    put32(&k.wire, 9)
+    put32(&k.wire, 0)
+    feed(&k)
+    if !check("going away", said(&k, "end 6 refused 0\nend 7 refused 0\n") && !http2.takes(&k.c) && !http2.lives(&k.c) && !k.c.dead) { return false }
+    dataFrame(&k, 9, 10, true)
+    feed(&k)
+    if !check("the last answer", said(&k, "data 5 10\nend 5 done 0\n")) { return false }
+    finish(&k)
+    // Not wanted at its head; a lost connection.
+    begin(&k)
+    _ = get(&k, 1)
+    _ = get(&k, 2)
+    k.c.out.drop(k.c.out.length())
+    k.refuse = true
+    answer(&k, 1, ":status: 421\n", false)
+    feed(&k)
+    if !check("not wanted", said(&k, "head 1 421\n") && sends(&k, "3/1/4/0 ") && k.c.streams == 1) { return false }
+    http2.abandon(&k.c)
+    if !check("lost", said(&k, "end 2 lost 0\n") && k.c.streams == 0) { return false }
+    finish(&k)
+    // Answers whose bytes are all there by their length, reset or lost
+    // before the server said that they end: whole; others are not.
+    begin(&k)
+    i = 1
+    while i < 6 {
+        _ = get(&k, i)
+        i += 1
+    }
+    k.c.out.drop(k.c.out.length())
+    i = 1
+    while i < 6 {
+        answer(&k, i * 2 - 1, if i == 3 { ":status: 200\n" } else { ":status: 200\ncontent-length: 10\n" }, false)
+        dataFrame(&k, i * 2 - 1, if i == 2 || i == 5 { 9 } else { 10 }, false)
+        i += 1
+    }
+    feed(&k)
+    k.said.clear()
+    number(&k, 3, 1, 0)
+    number(&k, 3, 3, 0)
+    number(&k, 3, 5, 0)
+    feed(&k)
+    if !check("all there and reset", said(&k, "end 1 done 0\nend 2 reset 0\nend 3 reset 0\n")) { return false }
+    http2.abandon(&k.c)
+    if !check("all there and lost", said(&k, "end 4 done 0\nend 5 lost 0\n")) { return false }
+    finish(&k)
+    return true
+}
+
+fn windows() -> bool {
+    var k: Case = undefined
+    begin(&k)
+    // The connection's window comes back as bytes arrive, a stream's as
+    // they are read: 6 MiB for one that is not read, the others go on.
+    const slow = get(&k, 1)
+    _ = get(&k, 2)
+    answer(&k, 1, ":status: 200\n", false)
+    answer(&k, 3, ":status: 200\n", false)
+    feed(&k)
+    k.said.clear()
+    k.c.out.drop(k.c.out.length())
+    var i: usize = 0
+    while i < 384 {
+        dataFrame(&k, 1, 16384, false)
+        feed(&k)
+        i += 1
+    }
+    k.said.clear()
+    if !check("a reader that stands still", !k.c.dead && sends(&k, "") && slow.*.window == 0) { return false }
+    i = 0
+    while i < 2000 {
+        dataFrame(&k, 3, 16384, false)
+        feed(&k)
+        http2.consumed(&k.c, k.c.last, 16384)
+        i += 1
+    }
+    k.said.clear()
+    if !check("the others go on", !k.c.dead && k.c.held == 6291456) { return false }
+    k.c.out.drop(k.c.out.length())
+    http2.consumed(&k.c, slow, 3145728)
+    if !check("read again", sends(&k, "8/1/4/0 ") && slow.*.window == 3145728) { return false }
+    // More than the window: the stream's end, not the connection's.
+    i = 0
+    while i < 193 {
+        dataFrame(&k, 1, 16384, false)
+        feed(&k)
+        i += 1
+    }
+    if !check("past a stream's window", !k.c.dead && sends(&k, "8/0/4/0 3/1/4/0 ")) {
+        return false
+    }
+    finish(&k)
+
+    // A request's body in the server's windows: 65,535 bytes at first.
+    begin(&k)
+    var body = buffer.init(std.heap.allocator())
+    i = 0
+    while i < 100000 { body.putByte(98) i += 1 }
+    _ = ask(&k, 1, "POST", "/up", body.bytes())
+    _ = ask(&k, 2, "POST", "/up", "0123456789")
+    k.c.out.drop(k.c.out.length())
+    http2.pump(&k.c)
+    if !check("a body as far as the window goes", sends(&k, "0/1/16384/0 0/3/10/1 0/1/16384/0 0/1/16384/0 0/1/16373/0 ")) { return false }
+    number(&k, 8, 0, 100000)
+    feed(&k)
+    http2.pump(&k.c)
+    if !check("ten bytes of the stream's", sends(&k, "0/1/10/0 ")) { return false }
+    setting(&k, 4, 65535 + 20000)
+    feed(&k)
+    http2.pump(&k.c)
+    if !check("a larger first window", sends(&k, "4/0/0/1 0/1/16384/0 0/1/3616/0 ")) { return false }
+    setting(&k, 4, 0)
+    number(&k, 8, 1, 90000)
+    feed(&k)
+    http2.pump(&k.c)
+    if !check("a window below nothing", sends(&k, "4/0/0/1 0/1/4465/0 ")) { return false }
+    // Answered before the body was all sent: enough.
+    answer(&k, 1, ":status: 413\n", true)
+    answer(&k, 3, ":status: 200\n", true)
+    feed(&k)
+    if !check("answered early", said(&k, "head 1 413 last\nend 1 done 0\nhead 2 200 last\nend 2 done 0\n") && sends(&k, "3/1/4/0 ")) { return false }
+    body.free()
+    finish(&k)
+    return true
+}
+
+// A case of a server's mistake: what it sends (by NUMBER), and how it
+// must end: the connection with CODE, or (stream) the one request, and
+// the connection goes on.
+fn mistake(kind: usize, code: u32, stream: bool) -> bool {
+    var k: Case = undefined
+    begin(&k)
+    _ = get(&k, 1)
+    _ = get(&k, 2)
+    var i: usize = 0
+    if kind == 1 { frame(&k, 0, 0, 0, "x") }
+    if kind == 2 { frame(&k, 1, 4, 0, "\x88") }
+    if kind == 3 { frame(&k, 1, 4, 2, "\x88") }
+    if kind == 4 { frame(&k, 0, 0, 5, "x") }
+    if kind == 5 { head(&k, 16385, 0, 0, 1) }
+    if kind == 6 { frame(&k, 1, 0, 1, "\x88") frame(&k, 0, 0, 1, "x") }
+    if kind == 7 { frame(&k, 1, 0, 1, "\x88") frame(&k, 9, 4, 3, "\x88") }
+    if kind == 8 { frame(&k, 9, 4, 1, "\x88") }
+    if kind == 9 { frame(&k, 1, 4, 1, "\xff\xff") }
+    if kind == 10 { setting(&k, 2, 1) }
+    if kind == 11 { setting(&k, 4, 0x80000000) }
+    if kind == 12 { setting(&k, 5, 16383) }
+    if kind == 13 { frame(&k, 4, 0, 1, "") }
+    if kind == 14 { frame(&k, 4, 0, 0, "12345") }
+    if kind == 15 { frame(&k, 4, 1, 0, "123456") }
+    if kind == 16 { frame(&k, 6, 0, 0, "1234567") }
+    if kind == 17 { frame(&k, 6, 0, 1, "12345678") }
+    if kind == 18 { frame(&k, 7, 0, 0, "1234") }
+    if kind == 19 { frame(&k, 7, 0, 1, "12345678") }
+    if kind == 20 { number(&k, 8, 0, 0) }
+    if kind == 21 { number(&k, 8, 0, 0x7fffffff) }
+    if kind == 22 { number(&k, 8, 9, 1) }
+    if kind == 23 { frame(&k, 8, 0, 0, "123") }
+    if kind == 24 { number(&k, 3, 0, 1) }
+    if kind == 25 { number(&k, 3, 5, 1) }
+    if kind == 26 { frame(&k, 3, 0, 1, "123") }
+    if kind == 27 { frame(&k, 5, 4, 1, "\x00\x00\x00\x02\x82") }
+    if kind == 28 { frame(&k, 0, 8, 1, "\x05abcd") }
+    if kind == 29 { frame(&k, 1, 4 | 8, 1, "\x05\x88") }
+    // Of one stream.
+    if kind == 40 { dataFrame(&k, 1, 5, false) }
+    if kind == 41 { answer(&k, 1, "content-type: x\n", false) }
+    if kind == 42 { answer(&k, 1, ":status: 200\nX: y\n", false) k.wire.clear() frame(&k, 1, 4, 1, "\x88\x00\x01X\x01y") }
+    if kind == 43 { answer(&k, 1, "x: y\n:status: 200\n", false) }
+    if kind == 44 { answer(&k, 1, ":status: 200\n:path: /\n", false) }
+    if kind == 45 { answer(&k, 1, ":status: 2x0\n", false) }
+    if kind == 46 { frame(&k, 1, 4, 1, "\x88\x00\x01x\x03a\r\n") }
+    if kind == 47 { answer(&k, 1, ":status: 200\ncontent-length: 5\n", false) dataFrame(&k, 1, 4, true) }
+    if kind == 48 { answer(&k, 1, ":status: 200\ncontent-length: 5\n", false) dataFrame(&k, 1, 6, false) }
+    if kind == 49 { answer(&k, 1, ":status: 200\ncontent-length: 5\n", true) }
+    if kind == 50 { answer(&k, 1, ":status: 101\n", false) }
+    if kind == 51 { answer(&k, 1, ":status: 100\n", true) }
+    if kind == 52 { answer(&k, 1, ":status: 200\n", false) answer(&k, 1, "x-t: 1\n", false) }
+    if kind == 53 { answer(&k, 1, ":status: 200\n", false) answer(&k, 1, ":status: 200\n", true) }
+    if kind == 54 { answer(&k, 1, ":status: 200\ncontent-length: 5\ncontent-length: 6\n", false) }
+    if kind == 55 { number(&k, 8, 1, 0) }
+    if kind == 56 { number(&k, 8, 1, 0x7fffffff) }
+    if kind == 57 { answer(&k, 1, ":status: 204\n", false) dataFrame(&k, 1, 3, true) }
+    if kind == 58 { answer(&k, 1, ":status: 200\ncontent-length: -5\n", false) }
+    // Floods.
+    if kind == 60 { while i < 5000 { frame(&k, 4, 0, 0, "") i += 1 } }
+    if kind == 61 { while i < 5000 { frame(&k, 6, 0, 0, "12345678") i += 1 } }
+    if kind == 62 { while i < 5000 { frame(&k, 0, 0, 1, "") i += 1 } }
+    if kind == 63 { frame(&k, 1, 0, 1, "\x88") while i < 5000 { frame(&k, 9, 0, 1, "") i += 1 } }
+    if kind == 64 { while i < 5000 { frame(&k, 2, 0, 1, "12345") i += 1 } }
+    if kind == 65 { while i < 5000 { number(&k, 8, 1, 1) i += 1 } }
+    if kind == 66 { while i < 5000 { answer(&k, 1, ":status: 103\n", false) i += 1 } }
+    if kind == 67 {
+        // 32 blocks' worth of CONTINUATION, whole frames.
+        frame(&k, 1, 0, 1, "\x88")
+        while i < 40 {
+            head(&k, 16384, 9, 0, 1)
+            var j: usize = 0
+            while j < 16384 { k.wire.putByte(0x88) j += 1 }
+            i += 1
+        }
+    }
+    if kind == 68 {
+        // An entry of 4,000 bytes named ten thousand times.
+        var block = buffer.init(std.heap.allocator())
+        block.put("\x88\x40\x01a\x7f\xa1\x1e")
+        while i < 4000 { block.putByte(98) i += 1 }
+        i = 0
+        while i < 10000 { block.putByte(0xbe) i += 1 }
+        frame(&k, 1, 4, 1, block.bytes())
+        block.free()
+    }
+    if kind == 69 { while i < 3000 { number(&k, 3, 1, 8) i += 1 } }
+    if kind == 40 {
+        // (A head must have come before data.)
+        feed(&k)
+    }
+    feed(&k)
+    var right = false
+    if stream {
+        right = !k.c.dead && k.c.streams == 1
+        const text = k.said.bytes()
+        // "end 1 malformed CODE\n" last.
+        right = right && text.length >= 18 && same(text[text.length - 18..text.length - 2], "end 1 malformed ") && text[text.length - 2] == @intCast(u8, 48 + code)
+        // And the other goes on.
+        answer(&k, 3, ":status: 200\n", true)
+        k.said.clear()
+        feed(&k)
+        right = right && said(&k, "head 2 200 last\nend 2 done 0\n")
+    } else {
+        right = died(&k, code)
+    }
+    if !right {
+        _ = std.io.eprint("failed: mistake ")
+        _ = std.io.writeUnsigned(std.io.stderr(), kind)
+        _ = std.io.eprint(" code ")
+        _ = std.io.writeUnsigned(std.io.stderr(), @intCast(usize, k.c.code))
+        _ = std.io.eprintln("")
+        _ = std.io.eprintln(k.said.bytes())
+    }
+    finish(&k)
+    return right
+}
+
+fn mistakes() -> bool {
+    const P = Code.PROTOCOL_ERROR
+    const S = Code.FRAME_SIZE_ERROR
+    const F = Code.FLOW_CONTROL_ERROR
+    const C = Code.ENHANCE_YOUR_CALM
+    var ok = true
+    const kinds = [29]u32{ P, P, P, P, S, P, P, P, Code.COMPRESSION_ERROR, P, F, P, P, S, S, S, P, S, P, P, F, P, S, P, P, S, P, P, P }
+    var i: usize = 0
+    while i < 29 {
+        if !mistake(i + 1, kinds[i], false) { ok = false }
+        i += 1
+    }
+    i = 40
+    while i < 59 {
+        if !mistake(i, if i == 56 { F } else { P }, true) { ok = false }
+        i += 1
+    }
+    i = 60
+    while i < 70 {
+        if !mistake(i, C, false) { ok = false }
+        i += 1
+    }
+    return ok
+}
+
+// What is slow and small is no flood: a stream of events for a day, a
+// ping every ten seconds.
+fn patience() -> bool {
+    var k: Case = undefined
+    begin(&k)
+    _ = get(&k, 1)
+    answer(&k, 1, ":status: 200\n", false)
+    feed(&k)
+    var i: usize = 0
+    while i < 50000 {
+        dataFrame(&k, 1, 20, false)
+        if i % 100 == 0 { frame(&k, 6, 0, 0, "12345678") }
+        feed(&k)
+        http2.consumed(&k.c, k.c.first, 20)
+        k.now += 100
+        i += 1
+    }
+    const ok = !k.c.dead
+    finish(&k)
+    return ok
+}
+
+// A server that speaks something else: known by no settings.
+fn stranger() -> bool {
+    var k: Case = undefined
+    const allocator = std.heap.allocator()
+    http2.init(&k.c, allocator, http2.Events.{ .context = @intFromPtr(&k), .head = onHead, .data = onData, .ended = onEnded })
+    http2.received(&k.c, "HTTP/1.1 400 Bad Request\r\n\r\n", 1)
+    var ok = k.c.dead && !k.c.seenSettings
+    http2.free(&k.c)
+    http2.init(&k.c, allocator, http2.Events.{ .context = @intFromPtr(&k), .head = onHead, .data = onData, .ended = onEnded })
+    http2.received(&k.c, "\x00\x00\x08\x06\x00\x00\x00\x00\x0012345678", 1)
+    ok = ok && k.c.dead && k.c.code == Code.PROTOCOL_ERROR
+    http2.free(&k.c)
+    return ok
+}
+
+// The streams at once a server took on an earlier connection: until this
+// one says what it takes.
+fn expected() -> bool {
+    var k: Case = undefined
+    const allocator = std.heap.allocator()
+    var ok = true
+    var says: usize = 0
+    while says < 2 {
+        http2.init(&k.c, allocator, http2.Events.{ .context = @intFromPtr(&k), .head = onHead, .data = onData, .ended = onEnded })
+        k.said = buffer.init(allocator)
+        k.wire = buffer.init(allocator)
+        hpack.encoderInit(&k.encoder, allocator)
+        k.refuse = false
+        k.now = 1000
+        http2.expectStreams(&k.c, 2)
+        _ = get(&k, 1)
+        ok = ok && http2.takes(&k.c)
+        _ = get(&k, 2)
+        ok = ok && !http2.takes(&k.c) && http2.lives(&k.c)
+        if says == 0 { frame(&k, 4, 0, 0, "") } else { setting(&k, 3, 3) }
+        feed(&k)
+        ok = ok && http2.takes(&k.c)
+        http2.expectStreams(&k.c, 2)
+        ok = ok && http2.takes(&k.c)
+        _ = get(&k, 3)
+        ok = ok && http2.takes(&k.c) == (says == 0)
+        finish(&k)
+        says += 1
+    }
+    return ok
+}
+
+pub fn main() -> u8 {
+    if !answers() { return 1 }
+    if !endings() { return 2 }
+    if !windows() { return 3 }
+    if !mistakes() { return 4 }
+    if !patience() { return 5 }
+    if !stranger() { return 6 }
+    if !expected() { return 7 }
+    return 13
+}

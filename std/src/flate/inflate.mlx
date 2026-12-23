@@ -6,8 +6,8 @@
 // The decoding tables are zlib's (a root table indexed by the next bits
 // with sub-tables for longer codes, each entry an operation, a bit count
 // and a value), the sliding window is made only when it is needed, and
-// a loop for the common case decodes while at least 6 bytes of input
-// and 258 of output are at hand. The checks, the messages of damaged data
+// a loop for the common case decodes while some bytes of input and room
+// for a longest match are at hand. The checks, the messages of damaged data
 // and the return codes are zlib's.
 const c = @import("./stream.mlx")
 const checksum = @import("../crc.mlx")
@@ -467,215 +467,226 @@ fn swap32(value: u64) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
-// The fast loop: decodes literals, lengths and distances while at least
-// 6 bytes of input and 258 bytes of output remain (one code needs at most
-// 48 bits of input and writes at most 258 bytes). START is the output
-// space inflate() began with.
+// The fast loop: decodes literals, lengths and distances while FAST_INPUT
+// bytes of input and FAST_OUTPUT of output remain. A turn takes at most
+// two literals and a match, for which the bits are filled up twice (each
+// time at most 7 bytes taken, out of 8 read); it writes at most 260
+// bytes and reads and writes back what lies in the 8 after them.
+//
+// Where the loop stops is of no consequence: it gives whole bytes it has
+// not used back, as the state machine never takes a byte before it needs
+// it, so both leave the stream alike after the same symbols.
+
+const FAST_INPUT: usize = 16
+const FAST_OUTPUT: usize = 268
+const ALL: u64 = 0xffffffffffffffff
+
+inline fn word(address: usize) -> u64 { return unsafe { @ptrFromInt(*u64, address).* } }
+inline fn entry(table: usize, index: u64) -> u64 { return @intCast(u64, unsafe { @ptrFromInt(*u32, table + @intCast(usize, index) * 4).* }) }
+// The low COUNT bits, 0 to 63 of them.
+inline fn lowBits(count: u64) -> u64 { return (@intCast(u64, 1) << @intCast(u6, count)) - 1 }
+
+// LEN (1 to 258) bytes from the output DIST before OUT. Fewer than eight
+// bytes back, the bytes repeat: the pattern is written as often as it
+// goes.
+fn repeat(out: usize, dist: usize, len: usize) -> void {
+    var at: usize = 0
+    if dist >= 8 {
+        const from = out - dist
+        while at + 16 <= len {
+            unsafe {
+                @ptrFromInt(*u64, out + at).* = word(from + at)
+                @ptrFromInt(*u64, out + at + 8).* = word(from + at + 8)
+            }
+            at += 16
+        }
+        while at + 8 <= len {
+            unsafe { @ptrFromInt(*u64, out + at).* = word(from + at) }
+            at += 8
+        }
+        if at < len {
+            const kept = lowBits(@intCast(u64, len - at) * 8)
+            unsafe { @ptrFromInt(*u64, out + at).* = (word(from + at) & kept) | (word(out + at) & ~kept) }
+        }
+        return
+    }
+    const shift = @intCast(u64, dist) * 8
+    var pattern = word(out - dist) & lowBits(shift)
+    pattern |= pattern << @intCast(u6, shift)
+    if dist < 4 { pattern |= pattern << @intCast(u6, shift * 2) }
+    if dist == 1 { pattern |= pattern << 32 }
+    const step = if dist == 3 { 6 } else if dist < 5 { 8 } else { dist }
+    while at + 8 <= len {
+        unsafe { @ptrFromInt(*u64, out + at).* = pattern }
+        at += step
+    }
+    const kept = lowBits(@intCast(u64, len - at) * 8)
+    unsafe { @ptrFromInt(*u64, out + at).* = (pattern & kept) | (word(out + at) & ~kept) }
+}
+
+// COUNT bytes of the window at FROM to OUT.
+fn fromWindow(out: usize, from: usize, count: usize) -> void {
+    var at: usize = 0
+    while at + 8 <= count {
+        unsafe { @ptrFromInt(*u64, out + at).* = word(from + at) }
+        at += 8
+    }
+    while at < count {
+        unsafe { @ptrFromInt(*u8, out + at).* = @ptrFromInt(*u8, from + at).* }
+        at += 1
+    }
+}
+
+// A match that begins BACK bytes before the output, in the window (and
+// may go on in the output): LEN bytes to OUT, which lies DIST after
+// their source.
+fn windowMatch(state: *InflateState, out: usize, back: usize, dist: usize, len: usize) -> void {
+    var from: usize = 0
+    // How many bytes lie in one piece there.
+    var piece = back
+    if back > state.*.wnext {
+        from = state.*.window + (state.*.wsize + state.*.wnext - back)
+        piece = back - state.*.wnext
+    } else {
+        from = state.*.window + (state.*.wnext - back)
+    }
+    if piece >= len {
+        fromWindow(out, from, len)
+        return
+    }
+    fromWindow(out, from, piece)
+    var done = piece
+    if back > piece {
+        // The rest of the window, from its start.
+        piece = back - piece
+        if piece > len - done { piece = len - done }
+        fromWindow(out + done, state.*.window, piece)
+        done += piece
+    }
+    if done < len { repeat(out + done, dist, len - done) }
+}
 
 fn inflateFast(strm: *c.Stream, start: usize) -> void {
     const state = stateOf(strm)
     var input = strm.*.next_in
-    const last = input + (@intCast(usize, strm.*.avail_in) - 5)
+    const inputEnd = input + @intCast(usize, strm.*.avail_in)
+    const last = inputEnd - FAST_INPUT
     var out = strm.*.next_out
     const beg = out - (start - @intCast(usize, strm.*.avail_out))
-    const end = out + (@intCast(usize, strm.*.avail_out) - 257)
-    const wsize = state.*.wsize
-    const whave = state.*.whave
-    const wnext = state.*.wnext
-    const window = state.*.window
+    const outEnd = out + @intCast(usize, strm.*.avail_out)
+    const end = outEnd - FAST_OUTPUT
     var hold = state.*.hold
-    var bits = state.*.bits
-    const lcode = state.*.lencode
-    const dcode = state.*.distcode
-    const lmask = (@intCast(u64, 1) << @intCast(u6, state.*.lenbits)) - 1
-    const dmask = (@intCast(u64, 1) << @intCast(u6, state.*.distbits)) - 1
-    const inb = c.bytes(0)
-    while true {
-        if bits < 15 {
-            hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-            input += 1
-            bits += 8
-            hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-            input += 1
-            bits += 8
-        }
-        var index = @intCast(usize, hold & lmask)
-        var table = lcode
-        var stop = false
-        while true {
-            const here = @intCast(usize, table[index])
-            var op = bitsOf(here)
-            hold = hold >> @intCast(u6, op)
-            bits -= op
-            op = opOf(here)
-            if op == 0 {
-                inb[out] = @intCast(u8, valOf(here) & 255)
+    var bits = @intCast(u64, state.*.bits)
+    const lcode = @intFromPtr(state.*.lencode)
+    const dcode = @intFromPtr(state.*.distcode)
+    const lmask = lowBits(@intCast(u64, state.*.lenbits))
+    const dmask = lowBits(@intCast(u64, state.*.distbits))
+    while input <= last && out <= end {
+        // 56 bits or more (the bits past them in HOLD are the input's
+        // next ones, so that they may be put there again).
+        hold |= word(input) << @intCast(u6, bits)
+        input += @intCast(usize, (63 - bits) >> 3)
+        bits |= 56
+        var here = entry(lcode, hold & lmask)
+        if here & 255 == 0 {
+            const length = here >> 8 & 255
+            hold = hold >> @intCast(u6, length)
+            bits -= length
+            unsafe { @ptrFromInt(*u8, out).* = @intCast(u8, here >> 16 & 255) }
+            out += 1
+            here = entry(lcode, hold & lmask)
+            if here & 255 == 0 {
+                const second = here >> 8 & 255
+                hold = hold >> @intCast(u6, second)
+                bits -= second
+                unsafe { @ptrFromInt(*u8, out).* = @intCast(u8, here >> 16 & 255) }
                 out += 1
-                break
+                here = entry(lcode, hold & lmask)
             }
-            if (op & 16) != 0 {
-                var len = valOf(here)
-                op &= 15
-                if op != 0 {
-                    if bits < op {
-                        hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-                        input += 1
-                        bits += 8
-                    }
-                    len += @intCast(usize, hold & ((@intCast(u64, 1) << @intCast(u6, op)) - 1))
-                    hold = hold >> @intCast(u6, op)
-                    bits -= op
-                }
-                if bits < 15 {
-                    hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-                    input += 1
-                    bits += 8
-                    hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-                    input += 1
-                    bits += 8
-                }
-                var dindex = @intCast(usize, hold & dmask)
-                var dtable = dcode
-                while true {
-                    const dhere = @intCast(usize, dtable[dindex])
-                    op = bitsOf(dhere)
-                    hold = hold >> @intCast(u6, op)
-                    bits -= op
-                    op = opOf(dhere)
-                    if (op & 16) != 0 {
-                        var dist = valOf(dhere)
-                        op &= 15
-                        if bits < op {
-                            hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-                            input += 1
-                            bits += 8
-                            if bits < op {
-                                hold += @intCast(u64, inb[input]) << @intCast(u6, bits)
-                                input += 1
-                                bits += 8
-                            }
-                        }
-                        dist += @intCast(usize, hold & ((@intCast(u64, 1) << @intCast(u6, op)) - 1))
-                        hold = hold >> @intCast(u6, op)
-                        bits -= op
-                        op = out - beg
-                        if dist > op {
-                            // From the window, then perhaps the output.
-                            op = dist - op
-                            if op > whave {
-                                if state.*.sane != 0 {
-                                    strm.*.msg = c.literal("invalid distance too far back")
-                                    state.*.mode = BAD
-                                    stop = true
-                                    break
-                                }
-                            }
-                            var from = window
-                            if wnext == 0 {
-                                from += wsize - op
-                                if op < len {
-                                    len -= op
-                                    while op != 0 {
-                                        inb[out] = inb[from]
-                                        out += 1
-                                        from += 1
-                                        op -= 1
-                                    }
-                                    from = out - dist
-                                }
-                            } else if wnext < op {
-                                from += wsize + wnext - op
-                                op -= wnext
-                                if op < len {
-                                    len -= op
-                                    while op != 0 {
-                                        inb[out] = inb[from]
-                                        out += 1
-                                        from += 1
-                                        op -= 1
-                                    }
-                                    from = window
-                                    if wnext < len {
-                                        op = wnext
-                                        len -= op
-                                        while op != 0 {
-                                            inb[out] = inb[from]
-                                            out += 1
-                                            from += 1
-                                            op -= 1
-                                        }
-                                        from = out - dist
-                                    }
-                                }
-                            } else {
-                                from += wnext - op
-                                if op < len {
-                                    len -= op
-                                    while op != 0 {
-                                        inb[out] = inb[from]
-                                        out += 1
-                                        from += 1
-                                        op -= 1
-                                    }
-                                    from = out - dist
-                                }
-                            }
-                            while len != 0 {
-                                inb[out] = inb[from]
-                                out += 1
-                                from += 1
-                                len -= 1
-                            }
-                        } else {
-                            var from = out - dist
-                            while len != 0 {
-                                inb[out] = inb[from]
-                                out += 1
-                                from += 1
-                                len -= 1
-                            }
-                        }
-                        break
-                    }
-                    if (op & 64) == 0 {
-                        dindex = valOf(dhere) + @intCast(usize, hold & ((@intCast(u64, 1) << @intCast(u6, op)) - 1))
-                        continue
-                    }
-                    strm.*.msg = c.literal("invalid distance code")
-                    state.*.mode = BAD
-                    stop = true
-                    break
-                }
-                break
-            }
-            if (op & 64) == 0 {
-                index = valOf(here) + @intCast(usize, hold & ((@intCast(u64, 1) << @intCast(u6, op)) - 1))
-                continue
-            }
-            if (op & 32) != 0 {
+        }
+        var op = here & 255
+        var length = here >> 8 & 255
+        hold = hold >> @intCast(u6, length)
+        bits -= length
+        if op & 0xf0 == 0 && op != 0 {
+            // A longer code: its sub-table.
+            here = entry(lcode, (here >> 16) + (hold & lowBits(op)))
+            op = here & 255
+            length = here >> 8 & 255
+            hold = hold >> @intCast(u6, length)
+            bits -= length
+        }
+        if op == 0 {
+            unsafe { @ptrFromInt(*u8, out).* = @intCast(u8, here >> 16 & 255) }
+            out += 1
+            continue
+        }
+        if op & 16 == 0 {
+            if op & 32 != 0 {
                 state.*.mode = TYPE
-                stop = true
-                break
+            } else {
+                strm.*.msg = c.literal("invalid literal/length code")
+                state.*.mode = BAD
             }
-            strm.*.msg = c.literal("invalid literal/length code")
-            state.*.mode = BAD
-            stop = true
             break
         }
-        if stop { break }
-        if !(input < last && out < end) { break }
+        op &= 15
+        const len = @intCast(usize, (here >> 16) + (hold & lowBits(op)))
+        hold = hold >> @intCast(u6, op)
+        bits -= op
+        hold |= word(input) << @intCast(u6, bits)
+        input += @intCast(usize, (63 - bits) >> 3)
+        bits |= 56
+        here = entry(dcode, hold & dmask)
+        op = here & 255
+        length = here >> 8 & 255
+        hold = hold >> @intCast(u6, length)
+        bits -= length
+        if op & 0xf0 == 0 {
+            here = entry(dcode, (here >> 16) + (hold & lowBits(op)))
+            op = here & 255
+            length = here >> 8 & 255
+            hold = hold >> @intCast(u6, length)
+            bits -= length
+        }
+        if op & 16 == 0 {
+            strm.*.msg = c.literal("invalid distance code")
+            state.*.mode = BAD
+            break
+        }
+        op &= 15
+        const dist = @intCast(usize, (here >> 16) + (hold & lowBits(op)))
+        hold = hold >> @intCast(u6, op)
+        bits -= op
+        const there = out - beg
+        if dist > there {
+            if dist - there > state.*.whave {
+                if state.*.sane != 0 {
+                    strm.*.msg = c.literal("invalid distance too far back")
+                    state.*.mode = BAD
+                    break
+                }
+            }
+            windowMatch(state, out, dist - there, dist, len)
+        } else if len <= 8 && dist >= 8 {
+            const kept = ALL >> @intCast(u6, 64 - @intCast(u64, len) * 8)
+            unsafe { @ptrFromInt(*u64, out).* = (word(out - dist) & kept) | (word(out) & ~kept) }
+        } else {
+            repeat(out, dist, len)
+        }
+        out += len
     }
     // Whole bytes not used go back to the input.
     const unused = bits >> 3
-    input -= unused
+    input -= @intCast(usize, unused)
     bits -= unused << 3
-    hold &= (@intCast(u64, 1) << @intCast(u6, bits)) - 1
+    hold &= lowBits(bits)
     strm.*.next_in = input
     strm.*.next_out = out
-    strm.*.avail_in = @intCast(u32, if input < last { 5 + (last - input) } else { 5 - (input - last) })
-    strm.*.avail_out = @intCast(u32, if out < end { 257 + (end - out) } else { 257 - (out - end) })
+    strm.*.avail_in = @intCast(u32, inputEnd - input)
+    strm.*.avail_out = @intCast(u32, outEnd - out)
     state.*.hold = hold
-    state.*.bits = bits
+    state.*.bits = @intCast(usize, bits)
 }
 
 // ---------------------------------------------------------------------------
@@ -696,6 +707,10 @@ pub fn run(strm: *c.Stream, flush: i32) -> i32 {
     const in0 = have
     var out = left
     var ret = c.OK
+    // A symbol zlib's own fast loop decodes (it runs from 6 bytes of input
+    // and room for 258 on) leaves inflateMark's count as it was, KEPT.
+    var quick = false
+    var kept: i64 = 0
     machine: while true {
         const mode = state.*.mode
         if mode == HEAD {
@@ -1203,7 +1218,9 @@ pub fn run(strm: *c.Stream, flush: i32) -> i32 {
         }
         if state.*.mode == LEN_ { state.*.mode = LEN }
         if state.*.mode == LEN {
-            if have >= 6 && left >= 258 {
+            if quick { state.*.back = kept }
+            quick = false
+            if have >= FAST_INPUT && left >= FAST_OUTPUT {
                 strm.*.next_out = put
                 strm.*.avail_out = @intCast(u32, left)
                 strm.*.next_in = next
@@ -1220,6 +1237,8 @@ pub fn run(strm: *c.Stream, flush: i32) -> i32 {
                 if state.*.mode == TYPE { state.*.back = -1 }
                 continue
             }
+            quick = have >= 6 && left >= 258
+            kept = state.*.back
             state.*.back = 0
             var here: usize = 0
             while true {
@@ -1258,6 +1277,7 @@ pub fn run(strm: *c.Stream, flush: i32) -> i32 {
             }
             if (opOf(here) & 32) != 0 {
                 state.*.back = -1
+                quick = false
                 state.*.mode = TYPE
                 continue
             }
@@ -1444,6 +1464,7 @@ pub fn run(strm: *c.Stream, flush: i32) -> i32 {
         if state.*.mode == MEM { return c.MEM_ERROR }
         return c.STREAM_ERROR
     }
+    if quick { state.*.back = kept }
     // Back to the stream: the counts, the window, the check value.
     strm.*.next_out = put
     strm.*.avail_out = @intCast(u32, left)

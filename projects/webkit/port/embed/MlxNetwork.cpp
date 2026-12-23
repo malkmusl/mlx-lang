@@ -4,6 +4,7 @@
 
 #include "BlobRegistry.h"
 #include "BlobRegistryImpl.h"
+#include "CachedResource.h"
 #include "CookieJar.h"
 #include "DocumentLoader.h"
 #include "FormData.h"
@@ -13,6 +14,7 @@
 #include "MIMETypeRegistry.h"
 #include "NetworkLoadMetrics.h"
 #include "NetworkStorageSession.h"
+#include "RegistrableDomain.h"
 #include "ResourceError.h"
 #include "ResourceLoader.h"
 #include "ResourceRequest.h"
@@ -21,19 +23,24 @@
 #include "StorageSessionProvider.h"
 #include "SubresourceLoader.h"
 #include "port/MlxWebPort.h"
+#include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <pal/SessionID.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wtf/Deque.h>
 #include <wtf/FileSystem.h>
-#include <wtf/NeverDestroyed.h>
 #include <wtf/HashMap.h>
 #include <wtf/Lock.h>
+#include <wtf/MonotonicTime.h>
+#include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
+#include <wtf/SetForScope.h>
 #include <wtf/Threading.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/threads/BinarySemaphore.h>
-#include <atomic>
 #include <wtf/text/CString.h>
 #include <wtf/text/MakeString.h>
 #include <wtf/text/StringToIntegerConversion.h>
@@ -44,6 +51,20 @@ namespace WebCore {
 static constexpr ASCIILiteral errorDomain = "org.mlx.network"_s;
 // The most redirects a load follows (Fetch's limit).
 static constexpr unsigned maximumRedirects = 20;
+// What the main thread takes of a body at once.
+static constexpr size_t pieceSize = 256 * 1024;
+// How long the main thread goes on with what the network gave before the
+// rest of its work (input, timers, painting) has its turn.
+static constexpr Seconds mainThreadTurn = 5_ms;
+// How long an image's bytes are gathered before the page is given them.
+static constexpr Seconds imageGathering = 500_ms;
+// Up to here a body wanted whole is gathered; a longer one goes in pieces.
+static constexpr size_t mostGathered = 16 * 1024 * 1024;
+// A redirect's body is let come to its end, for its connection's sake,
+// when it is no longer than this.
+static constexpr size_t mostDiscarded = 64 * 1024;
+// The urgency of what the page shows now (an image on the screen).
+static constexpr uint32_t visibleUrgency = 2;
 
 WorkQueue& MlxNetwork::queue()
 {
@@ -51,56 +72,23 @@ WorkQueue& MlxNetwork::queue()
     return queue.get();
 }
 
-// The queues requests run on, several at once (WTF's generic
-// ConcurrentWorkQueue is one thread): as many as the Mlx side's sessions
-// (http.mlx's SESSIONS), each request on the one with the fewest waiting.
-// A request holds its queue's thread only till its head is in; a long
-// body is read on a thread of its own.
-static constexpr unsigned requestQueueCount = 6;
-
-namespace {
-struct RequestQueue {
-    RefPtr<WorkQueue> queue;
-    std::atomic<unsigned> pending { 0 };
-};
+// The threads of the Mlx side's network (http.mlx): one that moves the
+// bytes of every connection, and a few for names, handshakes and files,
+// made by the Mlx side as it needs them.
+static uint32_t makeNetworkThread(uint32_t kind)
+{
+    Thread::create(kind ? "org.mlx.network.work"_s : "org.mlx.network.wire"_s, [kind] {
+        mlxweb_network_thread(kind);
+    })->detach();
+    return 1;
 }
 
-static RequestQueue* requestQueues()
+static void prepareThreads()
 {
-    static RequestQueue* queues = [] {
-        static constexpr ASCIILiteral names[requestQueueCount] = { "org.mlx.network.1"_s, "org.mlx.network.2"_s, "org.mlx.network.3"_s, "org.mlx.network.4"_s, "org.mlx.network.5"_s, "org.mlx.network.6"_s };
-        auto* made = new RequestQueue[requestQueueCount];
-        for (unsigned i = 0; i < requestQueueCount; ++i)
-            made[i].queue = WorkQueue::create(names[i]);
-        return made;
-    }();
-    return queues;
-}
-
-static void dispatchRequest(Function<void()>&& function)
-{
-    auto* queues = requestQueues();
-    unsigned chosen = 0;
-    for (unsigned i = 1; i < requestQueueCount; ++i) {
-        if (queues[i].pending.load() < queues[chosen].pending.load())
-            chosen = i;
-    }
-    auto& entry = queues[chosen];
-    ++entry.pending;
-    entry.queue->dispatch([&entry, function = WTF::move(function)]() mutable {
-        function();
-        --entry.pending;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        mlxweb_network_threads(reinterpret_cast<const void*>(&makeNetworkThread));
     });
-}
-
-static void dispatchRequestSync(Function<void()>&& function)
-{
-    BinarySemaphore semaphore;
-    dispatchRequest([&semaphore, function = WTF::move(function)]() mutable {
-        function();
-        semaphore.signal();
-    });
-    semaphore.wait();
 }
 
 bool MlxNetwork::handles(const URL& url)
@@ -110,42 +98,58 @@ bool MlxNetwork::handles(const URL& url)
 
 namespace {
 
-// What a request is, made on the main thread for the network queue.
+// What a request is, made on the thread that asks. (The Mlx side copies
+// the texts, and reads the body till the end is told.)
 struct Outgoing {
     CString method;
     CString url;
     CString headers;
+    CString partition;
     Vector<uint8_t> body;
     bool hasBody { false };
+    bool withCookies { true };
     uint32_t cacheMode { MLXWEB_CACHE_DEFAULT };
-    // A request whose long body is read as it comes (the loads of
-    // frames, downloads), on a thread of its own.
-    bool streamed { false };
+    // RFC 9218's: 0 comes first, 7 last; incremental ones share.
+    uint32_t urgency { 3 };
+    bool incremental { false };
 };
 
-// What the Mlx side answered, for the main thread.
+// What the Mlx side answered.
 struct Answer {
-    uint32_t error { MLXWEB_HTTP_OTHER };
+    uint32_t error { 0 };
     unsigned status { 0 };
     Vector<uint8_t> head;
-    Vector<uint8_t> body;
+    // The body's length (-1: not known).
+    int64_t length { -1 };
     uint32_t source { MLXWEB_SOURCE_NETWORK };
-    // The Mlx side's answer when its body is still on its connection
-    // (streamed: read by a Transfer), and the length the head gave it
-    // (-1: none).
-    uintptr_t stream { 0 };
-    int64_t streamLength { -1 };
-    // Why there is no response, in the Mlx side's words (UTF-8;
-    // mlxweb_http_reason: "certificate: unknown authority (GTS Root R1)",
-    // "the host refused the connection"), empty when it says no more.
+    bool isHTTP2 { false };
+    // Why there is no response, in the Mlx side's words (UTF-8:
+    // "certificate: unknown authority (GTS Root R1)", "the host refused the
+    // connection"), empty when it says no more.
     Vector<uint8_t> reason;
+
+    void take(const mlxweb_http_head& from)
+    {
+        status = from.status;
+        head = Vector<uint8_t>(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(from.text), from.textLength));
+        length = from.length;
+        source = from.source;
+        isHTTP2 = from.http2;
+    }
+
+    void end(uint32_t why, const char* words)
+    {
+        error = why;
+        if (words)
+            reason = Vector<uint8_t>(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(words), strlen(words)));
+    }
 };
 
 }
 
 // The headers WebCore's request has that the client writes itself (the
 // connection's, the body's length, the cookies of the jar). WebCore's
-// User-Agent is sent: std.http's client then leaves out its own.
+// User-Agent is sent: the Mlx side then leaves out its own.
 static bool clientWritesHeader(const String& name)
 {
     return equalLettersIgnoringASCIICase(name, "host"_s)
@@ -215,6 +219,27 @@ static Outgoing outgoingFor(const ResourceRequest& request)
         headers.append(field.key, ": "_s, field.value, "\r\n"_s);
     }
     outgoing.headers = headers.toString().utf8();
+    // (Requests made for two sites share no connection, by which a server
+    // could tell that they come from one browser.)
+    outgoing.partition = RegistrableDomain { request.firstPartyForCookies() }.string().utf8();
+    outgoing.withCookies = request.allowCookies();
+    switch (request.priority()) {
+    case ResourceLoadPriority::VeryHigh:
+        outgoing.urgency = 0;
+        break;
+    case ResourceLoadPriority::High:
+        outgoing.urgency = 1;
+        break;
+    case ResourceLoadPriority::Medium:
+        outgoing.urgency = 3;
+        break;
+    case ResourceLoadPriority::Low:
+        outgoing.urgency = 4;
+        break;
+    case ResourceLoadPriority::VeryLow:
+        outgoing.urgency = 6;
+        break;
+    }
     if (RefPtr body = request.httpBody()) {
         outgoing.body = bodyBytes(*body);
         outgoing.hasBody = true;
@@ -223,31 +248,44 @@ static Outgoing outgoingFor(const ResourceRequest& request)
     return outgoing;
 }
 
-// Runs a request on the calling thread (the network queue). A streamed
-// one's long body stays with the Mlx side's answer (answer.stream).
-static Answer run(const Outgoing& outgoing)
+// Starts OUTGOING (its owner's, till the end is told) for a client, which
+// hears on the network's threads, one call at a time: tookHead (false: no
+// more is wanted), tookData, tookEnd. It is kept till tookEnd returned.
+// The Mlx side's load, or 0 when none was started (nothing is told then).
+template<typename Client> static size_t startExchange(Client& client, const Outgoing& outgoing)
 {
-    Answer answer;
-    auto request = outgoing.streamed ? mlxweb_http_request_streamed : mlxweb_http_request;
-    size_t handle = request(outgoing.method.data(), outgoing.url.data(), outgoing.headers.data(), outgoing.body.span().data(), outgoing.body.size(), outgoing.hasBody ? 1 : 0, outgoing.cacheMode);
-    if (!handle)
-        return answer;
-    answer.error = mlxweb_http_error(handle);
-    if (auto* reason = mlxweb_http_reason(handle))
-        answer.reason.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(reason), strlen(reason)));
-    answer.status = mlxweb_http_status(handle);
-    answer.source = mlxweb_http_source(handle);
-    if (auto* head = mlxweb_http_head(handle))
-        answer.head.append(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(head), mlxweb_http_head_length(handle)));
-    if (auto* body = mlxweb_http_body(handle))
-        answer.body.append(std::span<const uint8_t>(body, mlxweb_http_body_length(handle)));
-    if (!answer.error && mlxweb_http_has_stream(handle)) {
-        answer.stream = handle;
-        answer.streamLength = mlxweb_http_stream_length(handle);
-        return answer;
-    }
-    mlxweb_http_release(handle);
-    return answer;
+    prepareThreads();
+    auto onHead = +[](uintptr_t context, const mlxweb_http_head* head) -> uint32_t {
+        return reinterpret_cast<Client*>(context)->tookHead(*head) ? 1 : 0;
+    };
+    auto onData = +[](uintptr_t context, const uint8_t* bytes, size_t length) {
+        reinterpret_cast<Client*>(context)->tookData(std::span<const uint8_t>(bytes, length));
+    };
+    auto onEnd = +[](uintptr_t context, uint32_t error, const char* reason) {
+        Ref client = adoptRef(*reinterpret_cast<Client*>(context));
+        client->tookEnd(error, reason);
+    };
+    mlxweb_http_request request { };
+    request.method = outgoing.method.data();
+    request.url = outgoing.url.data();
+    request.headers = outgoing.headers.data();
+    request.partition = outgoing.partition.data();
+    request.body = outgoing.body.span().data();
+    request.bodyLength = outgoing.body.size();
+    request.hasBody = outgoing.hasBody;
+    request.cacheMode = outgoing.cacheMode;
+    request.withCookies = outgoing.withCookies;
+    request.urgency = outgoing.urgency;
+    request.incremental = outgoing.incremental;
+    request.context = reinterpret_cast<uintptr_t>(&client);
+    request.onHead = reinterpret_cast<const void*>(onHead);
+    request.onData = reinterpret_cast<const void*>(onData);
+    request.onEnd = reinterpret_cast<const void*>(onEnd);
+    client.ref();
+    size_t load = mlxweb_http_start(&request);
+    if (!load)
+        client.deref();
+    return load;
 }
 
 // The error of a load the Mlx side answered with ERROR: its words for it,
@@ -440,11 +478,10 @@ static ResourceResponse responseFor(const URL& url, const Answer& answer)
         mimeType = MIMETypeRegistry::mimeTypeForPath(url.path().toString());
     if (mimeType.isEmpty())
         mimeType = "text/plain"_s;
-    long long length = answer.stream ? static_cast<long long>(answer.streamLength) : static_cast<long long>(answer.body.size());
-    ResourceResponse response(URL { url }, WTF::move(mimeType), length, extractCharsetFromMediaType(contentType).toString());
+    ResourceResponse response(URL { url }, WTF::move(mimeType), static_cast<long long>(answer.length), extractCharsetFromMediaType(contentType).toString());
     response.setHTTPStatusCode(answer.status);
     response.setHTTPStatusText(AtomString { statusText });
-    response.setHTTPVersion("HTTP/1.1"_s);
+    response.setHTTPVersion(answer.isHTTP2 ? "HTTP/2"_s : "HTTP/1.1"_s);
     for (auto& field : fields)
         response.addHTTPHeaderField(field.first, field.second);
     if (networkTracing())
@@ -474,254 +511,17 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
         nextRequest.setHTTPBody(nullptr);
         nextRequest.clearHTTPContentType();
     }
+    // What was meant for one origin is not told another (the loaders set
+    // the Origin and the Referer that are due then, as they do after
+    // ResourceRequestBase::redirectedRequest, which drops the same).
+    if (!protocolHostAndPortAreEqual(request.url(), nextRequest.url())) {
+        nextRequest.clearHTTPAuthorization();
+        nextRequest.clearHTTPOrigin();
+    }
+    if (!nextRequest.url().protocolIs("https"_s) && WTF::protocolIs(nextRequest.httpReferrer(), "https"_s))
+        nextRequest.clearHTTPReferrer();
     return nextRequest;
 }
-
-// A response's body on its way: the bytes that came (a whole body, or
-// the pieces a streamed one's thread has read) go to the loader once its
-// response is taken (didReceiveResponse's completion), or to a receiver
-// once the load is diverted (a download: convertMainResourceLoadToDownload),
-// and the bytes that came before either wait. The thread reading a
-// streamed body (readBody) gives each piece to take(); the end comes to
-// the main thread (ended).
-class Transfer : public ThreadSafeRefCounted<Transfer> {
-public:
-    static Ref<Transfer> create(ResourceLoader* loader) { return adoptRef(*new Transfer(loader)); }
-
-    // The reading thread's (or a whole body's): false stops the read.
-    // (A receiver gets its pieces under the lock: those that came before
-    // it, which divert gives it, first.)
-    bool take(std::span<const uint8_t> bytes)
-    {
-        Locker locker { m_lock };
-        if (m_stopped)
-            return false;
-        if (m_receiver) {
-            if (!m_receiver->receive(bytes)) {
-                m_stopped = true;
-                return false;
-            }
-            return true;
-        }
-        if (!m_toLoader) {
-            m_pending.append(bytes);
-            if (m_wantsHead && m_pending.size() >= sniffLength) {
-                m_wantsHead = false;
-                RunLoop::mainSingleton().dispatch([transfer = Ref { *this }] {
-                    transfer->sniff();
-                });
-            }
-            return true;
-        }
-        RunLoop::mainSingleton().dispatch([transfer = Ref { *this }, piece = Vector<uint8_t>(bytes)]() mutable {
-            transfer->deliverToLoader(WTF::move(piece));
-        });
-        return true;
-    }
-
-    // Main thread, before the body is fed: SNIFFER hears the body's first
-    // bytes once there are enough of them to tell a type by, or once the
-    // body has ended, and takes the loader's response from there.
-    using Sniffer = Function<void(Transfer&, std::span<const uint8_t>)>;
-    void setSniffer(Sniffer&& sniffer)
-    {
-        m_sniffer = WTF::move(sniffer);
-        Locker locker { m_lock };
-        m_wantsHead = true;
-    }
-
-    // Main thread: the loader takes the bytes from now on.
-    void startLoader()
-    {
-        Vector<uint8_t> pending;
-        {
-            Locker locker { m_lock };
-            if (m_receiver || m_stopped)
-                return;
-            m_toLoader = true;
-            pending = std::exchange(m_pending, { });
-        }
-        if (!pending.isEmpty())
-            deliverToLoader(WTF::move(pending));
-        if (m_ended)
-            finishLoader();
-    }
-
-    // Main thread: the receiver takes the bytes from now on (those that
-    // came before first); false when the loader took some already.
-    bool divert(Ref<MlxNetwork::BodyReceiver>&& receiver)
-    {
-        {
-            Locker locker { m_lock };
-            if (m_toLoader || m_receiver || m_stopped)
-                return false;
-            m_receiver = receiver.copyRef();
-            if (!m_pending.isEmpty() && !receiver->receive(m_pending.span()))
-                m_stopped = true;
-            m_pending = { };
-        }
-        m_loader = nullptr;
-        if (m_ended)
-            finishReceiver();
-        return true;
-    }
-
-    // Main thread: the body's end (READ: what streamRead answered, 0 all
-    // came, 1 stopped, 2 failed).
-    void ended(uint32_t read)
-    {
-        m_ended = true;
-        m_read = read;
-        if (m_sniffer) {
-            // (Its response first; what takes the body then sees that all
-            // came.)
-            sniff();
-            return;
-        }
-        RefPtr<MlxNetwork::BodyReceiver> receiver;
-        bool toLoader;
-        {
-            Locker locker { m_lock };
-            receiver = m_receiver;
-            toLoader = m_toLoader;
-        }
-        if (receiver)
-            finishReceiver();
-        else if (toLoader)
-            finishLoader();
-        // (Neither yet: whichever comes finishes.)
-    }
-
-    // Main thread: the loader is gone (cancelled, finished): a body not
-    // diverted is read no further.
-    void loaderGone()
-    {
-        m_loader = nullptr;
-        m_sniffer = nullptr;
-        Locker locker { m_lock };
-        if (!m_receiver)
-            m_stopped = true;
-    }
-
-    bool isEnded() const { return m_ended; }
-    const URL& url() const { return m_url; }
-    void setURL(const URL& url) { m_url = url; }
-
-private:
-    explicit Transfer(ResourceLoader* loader)
-        : m_loader(loader)
-    {
-    }
-
-    void sniff()
-    {
-        auto sniffer = std::exchange(m_sniffer, nullptr);
-        if (!sniffer)
-            return;
-        Vector<uint8_t> head;
-        {
-            Locker locker { m_lock };
-            m_wantsHead = false;
-            head.append(m_pending.span().first(std::min(m_pending.size(), sniffLength)));
-        }
-        sniffer(*this, head.span());
-    }
-
-    void deliverToLoader(Vector<uint8_t>&& bytes)
-    {
-        RefPtr loader = m_loader;
-        if (!loader || loader->reachedTerminalState()) {
-            loaderGone();
-            return;
-        }
-        if (loader->request().httpMethod() == "HEAD"_s)
-            return;
-        Ref data = SharedBuffer::create(WTF::move(bytes));
-        loader->didReceiveBuffer(data, data->size(), DataPayloadBytes);
-    }
-
-    void finishLoader()
-    {
-        RefPtr loader = std::exchange(m_loader, nullptr);
-        if (!loader || loader->reachedTerminalState())
-            return;
-        if (m_read == 2)
-            loader->didFail(ResourceError(String(errorDomain), MLXWEB_HTTP_RECEIVE, m_url, "The connection ended before the response was whole"_s));
-        else if (m_read == 0)
-            loader->didFinishLoading(NetworkLoadMetrics { });
-    }
-
-    void finishReceiver()
-    {
-        RefPtr<MlxNetwork::BodyReceiver> receiver;
-        bool stopped;
-        {
-            Locker locker { m_lock };
-            receiver = std::exchange(m_receiver, nullptr);
-            stopped = m_stopped;
-            m_stopped = true;
-        }
-        if (!receiver)
-            return;
-        if (m_read == 2)
-            receiver->finished(ResourceError(String(errorDomain), MLXWEB_HTTP_RECEIVE, m_url, "The connection ended before the download was whole"_s), false);
-        else
-            receiver->finished({ }, stopped || m_read == 1);
-    }
-
-    // The main thread's.
-    RefPtr<ResourceLoader> m_loader;
-    URL m_url;
-    bool m_ended { false };
-    uint32_t m_read { 0 };
-    Sniffer m_sniffer;
-
-    Lock m_lock;
-    RefPtr<MlxNetwork::BodyReceiver> m_receiver WTF_GUARDED_BY_LOCK(m_lock);
-    Vector<uint8_t> m_pending WTF_GUARDED_BY_LOCK(m_lock);
-    bool m_toLoader WTF_GUARDED_BY_LOCK(m_lock) { false };
-    bool m_wantsHead WTF_GUARDED_BY_LOCK(m_lock) { false };
-    bool m_stopped WTF_GUARDED_BY_LOCK(m_lock) { false };
-};
-
-// The loads whose bodies are on their way, by loader (the main thread's).
-static HashMap<ResourceLoader*, Ref<Transfer>>& transfers()
-{
-    static NeverDestroyed<HashMap<ResourceLoader*, Ref<Transfer>>> transfers;
-    return transfers;
-}
-
-static uint32_t takePiece(uintptr_t context, const uint8_t* bytes, size_t length)
-{
-    return reinterpret_cast<Transfer*>(context)->take(std::span<const uint8_t>(bytes, length)) ? 1 : 0;
-}
-
-// The body of the answer into the transfer: a whole one at once (its end
-// noted now), a streamed one read on a thread of its own.
-static void feed(Transfer& transfer, Answer&& answer)
-{
-    if (!answer.stream) {
-        if (!answer.body.isEmpty())
-            transfer.take(answer.body.span());
-        transfer.ended(0);
-        return;
-    }
-    Thread::create("org.mlx.network.body"_s, [transfer = Ref { transfer }, stream = answer.stream]() mutable {
-        uint32_t read = mlxweb_http_stream_read(stream, reinterpret_cast<uintptr_t>(&takePiece), reinterpret_cast<uintptr_t>(transfer.ptr()));
-        mlxweb_http_release(stream);
-        RunLoop::mainSingleton().dispatch([transfer = WTF::move(transfer), read] {
-            transfer->ended(read);
-        });
-    })->detach();
-}
-
-static void releaseStream(Answer& answer)
-{
-    if (answer.stream)
-        mlxweb_http_release(std::exchange(answer.stream, 0));
-}
-
-static void start(Ref<ResourceLoader>&&, const ResourceRequest&, unsigned redirects);
 
 // Whether the loader's is a frame's page.
 static bool isMainResource(ResourceLoader& loader)
@@ -730,91 +530,720 @@ static bool isMainResource(ResourceLoader& loader)
     return documentLoader && documentLoader->mainResourceLoader() == &loader;
 }
 
-// The response to the loader, its body as the loader takes it.
-static void respond(Ref<ResourceLoader>&& loader, Ref<Transfer>&& transfer, ResourceResponse&& response)
+// How a body is given to the page (WebKit2's network process gathers by
+// the same kinds, its maximumBufferingTime): what the page can use only
+// when it is whole goes when it is whole, an image twice a second at most,
+// anything else as it comes.
+enum class Gathering : uint8_t { None, Image, Whole };
+
+static Gathering gatheringFor(ResourceLoader& loader)
 {
-    auto* raw = loader.ptr();
-    raw->didReceiveResponse(WTF::move(response), [loader = WTF::move(loader), transfer = WTF::move(transfer)]() mutable {
-        if (!loader->reachedTerminalState())
-            transfer->startLoader();
-    });
+    RefPtr subresourceLoader = dynamicDowncast<SubresourceLoader>(loader);
+    auto* resource = subresourceLoader ? subresourceLoader->cachedResource() : nullptr;
+    if (!resource)
+        return Gathering::None;
+    switch (resource->type()) {
+    case CachedResource::Type::CSSStyleSheet:
+    case CachedResource::Type::JSON:
+    case CachedResource::Type::Script:
+    case CachedResource::Type::FontResource:
+    case CachedResource::Type::SVGFontResource:
+#if ENABLE(APPLICATION_MANIFEST)
+    case CachedResource::Type::ApplicationManifest:
+#endif
+        return Gathering::Whole;
+    case CachedResource::Type::ImageResource:
+        return Gathering::Image;
+    default:
+        return Gathering::None;
+    }
 }
 
-static void deliver(Ref<ResourceLoader>&& loader, const ResourceRequest& request, Answer&& answer, unsigned redirects)
-{
-    if (networkTracing())
-        fprintf(stderr, "network: %s %s: %s %u (%zu bytes%s)%s%s\n", request.httpMethod().utf8().data(), request.url().string().utf8().data(), answer.error ? "error" : "status", answer.error ? answer.error : answer.status, answer.body.size(), answer.stream ? ", then streamed" : "", answer.source == MLXWEB_SOURCE_CACHE ? ", from the cache" : answer.source == MLXWEB_SOURCE_REVALIDATED ? ", from the cache after a 304" : "", loader->reachedTerminalState() ? ", the load ended already" : "");
-    if (loader->reachedTerminalState()) {
-        releaseStream(answer);
-        return;
+class Transfer;
+
+// The main thread's work with what the network gave: transfers that have
+// something for it, the most urgent first, each a step at a time (a
+// response, a piece of a body, an end), and after some milliseconds the
+// rest of the main thread's work has its turn. However much comes at once,
+// the page still answers and paints.
+class Pump {
+public:
+    static Pump& singleton()
+    {
+        static NeverDestroyed<Pump> pump;
+        return pump;
     }
-    if (answer.error) {
-        loader->didFail(errorFor(request.url(), answer.error, answer.reason.span()));
-        return;
+
+    // Any thread: the transfer has something for the main thread.
+    void ring(Transfer&);
+
+private:
+    static constexpr unsigned urgencies = 8;
+
+    void run();
+    void goOn();
+    RefPtr<Transfer> takeFirst();
+
+    Lock m_lock;
+    Deque<Ref<Transfer>> m_waiting[urgencies] WTF_GUARDED_BY_LOCK(m_lock);
+    bool m_isDispatched WTF_GUARDED_BY_LOCK(m_lock) { false };
+};
+
+// A request and its answer on their way. The answer comes on the network's
+// threads (tookHead, tookData, tookEnd) and is kept here; the main thread
+// (turn, called by the pump) gives it on: the response to the loader, or
+// to a fetch's handler, then the body to the loader once it has taken the
+// response (didReceiveResponse's completion), or to a receiver once the
+// load is diverted (a download: convertMainResourceLoadToDownload), which
+// has a queue of its own. What is not given on yet is not told the Mlx
+// side as used, and so the server stops sending when much of it waits.
+class Transfer final : public ThreadSafeRefCounted<Transfer, WTF::DestructionThread::Main> {
+public:
+    static void start(Ref<ResourceLoader>&&, const ResourceRequest&, unsigned redirects);
+    static void start(MlxNetwork::ResponseHandler&&, Ref<MlxNetwork::BodyReceiver>&&, const ResourceRequest&, unsigned redirects);
+
+    ~Transfer()
+    {
+        if (m_load)
+            mlxweb_http_release(m_load);
     }
-    auto response = responseFor(request.url(), answer);
-    auto next = redirected(request, response);
-    if (!next.isNull()) {
-        releaseStream(answer);
-        if (redirects >= maximumRedirects) {
-            loader->didFail(ResourceError(String(errorDomain), 6, request.url(), "Too many redirects"_s));
+
+    // The network's threads.
+
+    bool tookHead(const mlxweb_http_head& head)
+    {
+        {
+            Locker locker { m_lock };
+            if (m_isGivenUp)
+                return false;
+            m_answer.take(head);
+            m_hasHead = true;
+        }
+        Pump::singleton().ring(*this);
+        return true;
+    }
+
+    void tookData(std::span<const uint8_t> bytes)
+    {
+        bool isReady = false;
+        {
+            Locker locker { m_lock };
+            if (m_isGivenUp) {
+                mlxweb_http_consumed(m_load, bytes.size());
+                return;
+            }
+            if (m_discards) {
+                discard(bytes.size());
+                return;
+            }
+            if (m_pieces.isEmpty() || m_pieces.last().size() + bytes.size() > pieceSize)
+                m_pieces.append({ });
+            m_pieces.last().append(bytes);
+            m_waitingBytes += bytes.size();
+            if (m_gathering == Gathering::Whole) {
+                // (It is given at the end, and the end does not come when
+                // the server waits for this side.)
+                mlxweb_http_consumed(m_load, bytes.size());
+                m_consumedAhead += bytes.size();
+                if (m_waitingBytes > mostGathered)
+                    m_gathering = Gathering::None;
+            }
+            if (m_receiver)
+                drainSoon();
+            else if (m_gathering == Gathering::Image && !m_isGatheringTimed && m_flows) {
+                m_isGatheringTimed = true;
+                RunLoop::mainSingleton().dispatchAfter(imageGathering, [transfer = Ref { *this }] {
+                    transfer->gathered();
+                });
+            }
+            isReady = isReadyLocked();
+        }
+        if (isReady)
+            Pump::singleton().ring(*this);
+    }
+
+    void tookEnd(uint32_t error, const char* reason)
+    {
+        {
+            Locker locker { m_lock };
+            m_answer.end(error, reason);
+            m_hasEnded = true;
+            if (m_receiver)
+                drainSoon();
+        }
+        Pump::singleton().ring(*this);
+    }
+
+    // The main thread.
+
+    bool isReady()
+    {
+        Locker locker { m_lock };
+        return isReadyLocked();
+    }
+
+    // Gives the next step on; false from a run loop inside of a step (a
+    // script's alert()): the page is in the middle of taking it, and the
+    // step's end looks whether there is more.
+    bool turn()
+    {
+        if (m_isInTurn)
+            return false;
+        SetForScope isInTurn { m_isInTurn, true };
+        bool hasHead;
+        bool sniffs;
+        bool isEnd = false;
+        Vector<Vector<uint8_t>> pieces;
+        {
+            Locker locker { m_lock };
+            if (!isReadyLocked())
+                return true;
+            hasHead = m_isHeadGiven;
+            sniffs = m_sniffs;
+            if (hasHead && !sniffs) {
+                isEnd = m_pieces.isEmpty();
+                if (!isEnd)
+                    pieces = takePieces();
+                else
+                    m_isEndGiven = true;
+            } else
+                m_isHeadGiven = true;
+        }
+        if (!hasHead)
+            giveHead();
+        else if (sniffs)
+            sniff();
+        else if (isEnd)
+            giveEnd();
+        else
+            givePieces(WTF::move(pieces));
+        return true;
+    }
+
+    // The receiver takes the bytes from now on (those that came before
+    // first); false when the loader took some already.
+    bool divert(Ref<MlxNetwork::BodyReceiver>&& receiver)
+    {
+        Locker locker { m_lock };
+        if (m_flows || m_receiver || m_isGivenUp)
+            return false;
+        m_receiver = WTF::move(receiver);
+        m_receiverQueue = WorkQueue::create("org.mlx.network.body"_s);
+        m_gathering = Gathering::None;
+        m_sniffs = false;
+        m_loader = nullptr;
+        if (!m_pieces.isEmpty() || m_hasEnded)
+            drainSoon();
+        return true;
+    }
+
+    // The loader is gone (cancelled, finished): what is not diverted is
+    // asked for no longer.
+    void loaderGone()
+    {
+        m_loader = nullptr;
+        Locker locker { m_lock };
+        if (!m_receiver)
+            giveUp();
+    }
+
+    void prioritize(uint32_t urgency)
+    {
+        if (urgency >= m_urgency)
+            return;
+        m_urgency = urgency;
+        Locker locker { m_lock };
+        if (m_load)
+            mlxweb_http_prioritize(m_load, urgency, m_outgoing.incremental);
+    }
+
+    // (The pump's.)
+    uint32_t urgency() const { return m_urgency; }
+    bool m_isQueued { false };
+
+private:
+    Transfer(const ResourceRequest& request, unsigned redirects, Gathering gathering)
+        : m_request(request)
+        , m_redirects(redirects)
+        , m_outgoing(outgoingFor(request))
+        , m_urgency(m_outgoing.urgency)
+        , m_gathering(gathering)
+    {
+        // (Of what is given in pieces, several may as well come together.)
+        m_outgoing.incremental = gathering != Gathering::Whole;
+    }
+
+    void begin()
+    {
+        m_started = MonotonicTime::now();
+        // (The Mlx side's threads ask for the load's handle under the lock.)
+        Locker locker { m_lock };
+        m_load = startExchange(*this, m_outgoing);
+        if (m_load)
+            return;
+        m_answer.error = MLXWEB_HTTP_OTHER;
+        m_hasEnded = true;
+        Pump::singleton().ring(*this);
+    }
+
+    bool isReadyLocked() const WTF_REQUIRES_LOCK(m_lock)
+    {
+        if (m_isGivenUp || m_discards || m_receiver)
+            return false;
+        if (!m_isHeadGiven)
+            return m_hasHead || m_hasEnded;
+        if (m_sniffs)
+            return m_hasEnded || m_waitingBytes >= sniffLength;
+        if (!m_flows || m_isEndGiven)
+            return false;
+        if (m_hasEnded)
+            return true;
+        if (m_pieces.isEmpty() || m_gathering == Gathering::Whole)
+            return false;
+        return m_gathering == Gathering::None || m_isGathered || m_waitingBytes >= pieceSize;
+    }
+
+    // What of the body goes to the loader now: a piece, or, of one that is
+    // gathered, all there is.
+    Vector<Vector<uint8_t>> takePieces() WTF_REQUIRES_LOCK(m_lock)
+    {
+        Vector<Vector<uint8_t>> pieces;
+        size_t size = 0;
+        do {
+            size += m_pieces.first().size();
+            pieces.append(m_pieces.takeFirst());
+        } while (m_gathering != Gathering::None && !m_pieces.isEmpty());
+        m_waitingBytes -= size;
+        m_isGathered = false;
+        used(size);
+        return pieces;
+    }
+
+    // (What was told as used when it came is not told again.)
+    void used(size_t size) WTF_REQUIRES_LOCK(m_lock)
+    {
+        size_t ahead = std::min(m_consumedAhead, size);
+        m_consumedAhead -= ahead;
+        if (size > ahead && m_load)
+            mlxweb_http_consumed(m_load, size - ahead);
+    }
+
+    void giveUp() WTF_REQUIRES_LOCK(m_lock)
+    {
+        m_isGivenUp = true;
+        m_pieces.clear();
+        m_waitingBytes = 0;
+        if (m_load && !m_hasEnded)
+            mlxweb_http_cancel(m_load);
+    }
+
+    // SIZE bytes of a redirect's body.
+    void discard(size_t size) WTF_REQUIRES_LOCK(m_lock)
+    {
+        used(size);
+        m_discardedBytes += size;
+        if (m_discardedBytes > mostDiscarded)
+            giveUp();
+    }
+
+    void discardBody()
+    {
+        Locker locker { m_lock };
+        if (m_answer.length > static_cast<int64_t>(mostDiscarded)) {
+            giveUp();
             return;
         }
-        loader->willSendRequest(WTF::move(next), response, [loader, redirects](ResourceRequest&& request) mutable {
+        m_discards = true;
+        size_t waiting = std::exchange(m_waitingBytes, 0);
+        m_pieces.clear();
+        discard(waiting);
+    }
+
+    // An image's bytes were gathered for long enough.
+    void gathered()
+    {
+        {
+            Locker locker { m_lock };
+            m_isGatheringTimed = false;
+            m_isGathered = !m_pieces.isEmpty();
+            if (!m_isGathered)
+                return;
+        }
+        Pump::singleton().ring(*this);
+    }
+
+    void giveHead()
+    {
+        // (The lock is free again: nothing changes the head once it is there.)
+        Answer answer;
+        {
+            Locker locker { m_lock };
+            answer = m_answer;
+            // (An end that came after a head is its body's.)
+            if (m_hasHead)
+                answer.error = 0;
+            else if (!answer.error)
+                answer.error = MLXWEB_HTTP_OTHER;
+            m_isHTTP2 = answer.isHTTP2;
+        }
+        RefPtr loader = m_loader;
+        if (networkTracing())
+            fprintf(stderr, "network: %s %s: %s %u (%lld bytes, %s, after %.0f ms)%s%s\n", m_request.httpMethod().utf8().data(), m_request.url().string().utf8().data(), answer.error ? "error" : "status", answer.error ? answer.error : answer.status, static_cast<long long>(answer.length), answer.isHTTP2 ? "HTTP/2" : "HTTP/1.1", (MonotonicTime::now() - m_started).milliseconds(), answer.source == MLXWEB_SOURCE_CACHE ? ", from the cache" : answer.source == MLXWEB_SOURCE_REVALIDATED ? ", from the cache after a 304" : "", loader && loader->reachedTerminalState() ? ", the load ended already" : "");
+        if (!m_handler && (!loader || loader->reachedTerminalState())) {
+            loaderGone();
+            return;
+        }
+        if (answer.error) {
+            fail(errorFor(m_request.url(), answer.error, answer.reason.span()));
+            return;
+        }
+        auto response = responseFor(m_request.url(), answer);
+        if (auto next = redirected(m_request, response); !next.isNull()) {
+            discardBody();
+            redirect(WTF::move(next), WTF::move(response));
+            return;
+        }
+        if (m_handler) {
+            auto handler = std::exchange(m_handler, nullptr);
+            Ref receiver = m_handlerReceiver.releaseNonNull();
+            if (!handler({ }, response) || !divert(WTF::move(receiver))) {
+                Locker locker { m_lock };
+                giveUp();
+            }
+            return;
+        }
+        if (isMainResource(*loader)) {
+            // A type of the page's own waits for its first bytes, and so does a
+            // body of no known length that would be downloaded for its type: a
+            // page with nothing in it is an empty one, not a file of 0 bytes.
+            bool unknown = hasUnknownType(response);
+            bool shown = response.isAttachment() || MIMETypeRegistry::canShowMIMEType(response.mimeType());
+            auto length = response.expectedContentLength();
+            if (!length && !response.isAttachment())
+                response.setMimeType("text/plain"_s);
+            else if (unknown || (length < 0 && !shown)) {
+                m_response = WTF::move(response);
+                m_hasUnknownType = unknown;
+                Locker locker { m_lock };
+                m_sniffs = true;
+                return;
+            }
+        }
+        respond(WTF::move(response));
+    }
+
+    // The body's first bytes are there (or all of it): its type by them.
+    void sniff()
+    {
+        Vector<uint8_t> head;
+        {
+            Locker locker { m_lock };
+            m_sniffs = false;
+            for (auto& piece : m_pieces) {
+                head.append(piece.span().first(std::min(piece.size(), sniffLength - head.size())));
+                if (head.size() == sniffLength)
+                    break;
+            }
+        }
+        auto response = std::exchange(m_response, { });
+        if (!m_loader || m_loader->reachedTerminalState())
+            return;
+        bool scriptable = parseContentTypeOptionsHeader(response.httpHeaderField(HTTPHeaderName::XContentTypeOptions)) != ContentTypeOptionsDisposition::Nosniff;
+        if (m_hasUnknownType || head.isEmpty())
+            response.setMimeType(sniffedType(head.span(), scriptable));
+        if (networkTracing())
+            fprintf(stderr, "network: %s: %s by its first %zu bytes\n", response.url().string().utf8().data(), response.mimeType().utf8().data(), head.size());
+        respond(WTF::move(response));
+    }
+
+    // The response to the loader, its body as the loader takes it, or a
+    // download diverts it (MlxNetwork::divert) while the response's policy
+    // is decided.
+    void respond(ResourceResponse&& response)
+    {
+        Ref loader = *m_loader;
+        loader->didReceiveResponse(WTF::move(response), [transfer = Ref { *this }, loader]() mutable {
+            if (!loader->reachedTerminalState())
+                transfer->flow();
+        });
+    }
+
+    // The loader takes the bytes from now on.
+    void flow()
+    {
+        {
+            Locker locker { m_lock };
+            if (m_receiver || m_isGivenUp)
+                return;
+            m_flows = true;
+            // (What came while the response was looked at waited enough.)
+            m_isGathered = !m_pieces.isEmpty();
+        }
+        Pump::singleton().ring(*this);
+    }
+
+    void redirect(ResourceRequest&& next, ResourceResponse&& response)
+    {
+        if (m_redirects >= maximumRedirects) {
+            fail(ResourceError(String(errorDomain), 6, m_request.url(), "Too many redirects"_s));
+            return;
+        }
+        if (m_handler) {
+            start(std::exchange(m_handler, nullptr), m_handlerReceiver.releaseNonNull(), next, m_redirects + 1);
+            return;
+        }
+        Ref loader = *m_loader;
+        loader->willSendRequest(WTF::move(next), response, [loader, redirects = m_redirects](ResourceRequest&& request) mutable {
             if (request.isNull() || loader->reachedTerminalState())
                 return;
             start(WTF::move(loader), request, redirects + 1);
         });
-        return;
     }
-    // The body comes as the loader takes it, or a download diverts it
-    // (MlxNetwork::divert) while the response's policy is decided.
-    Ref transfer = Transfer::create(loader.ptr());
-    transfer->setURL(request.url());
-    transfers().set(loader.ptr(), transfer.copyRef());
-    if (isMainResource(loader)) {
-        // A type of the page's own waits for its first bytes, and so does a
-        // body of no known length that would be downloaded for its type: a
-        // page with nothing in it is an empty one, not a file of 0 bytes.
-        bool unknown = hasUnknownType(response);
-        bool shown = response.isAttachment() || MIMETypeRegistry::canShowMIMEType(response.mimeType());
-        auto length = response.expectedContentLength();
-        if (!length && !response.isAttachment())
-            response.setMimeType("text/plain"_s);
-        else if (unknown || (length < 0 && !shown)) {
-            transfer->setSniffer([loader = WTF::move(loader), response = WTF::move(response), unknown](Transfer& transfer, std::span<const uint8_t> head) mutable {
-                if (loader->reachedTerminalState())
-                    return;
-                bool scriptable = parseContentTypeOptionsHeader(response.httpHeaderField(HTTPHeaderName::XContentTypeOptions)) != ContentTypeOptionsDisposition::Nosniff;
-                if (unknown || head.empty())
-                    response.setMimeType(sniffedType(head, scriptable));
-                if (networkTracing())
-                    fprintf(stderr, "network: %s: %s by its first %zu bytes\n", response.url().string().utf8().data(), response.mimeType().utf8().data(), head.size());
-                respond(WTF::move(loader), Ref { transfer }, WTF::move(response));
-            });
-            feed(transfer, WTF::move(answer));
+
+    void givePieces(Vector<Vector<uint8_t>>&& pieces)
+    {
+        RefPtr loader = m_loader;
+        if (!loader || loader->reachedTerminalState()) {
+            loaderGone();
             return;
         }
+        if (m_request.httpMethod() == "HEAD"_s)
+            return;
+        if (pieces.size() == 1) {
+            Ref data = SharedBuffer::create(WTF::move(pieces.first()));
+            loader->didReceiveBuffer(data, data->size(), DataPayloadBytes);
+            return;
+        }
+        SharedBufferBuilder builder;
+        for (auto& piece : pieces)
+            builder.append(WTF::move(piece));
+        Ref data = builder.takeBuffer();
+        loader->didReceiveBuffer(data, data->size(), DataPayloadBytes);
     }
-    feed(transfer, WTF::move(answer));
-    respond(WTF::move(loader), WTF::move(transfer), WTF::move(response));
+
+    void giveEnd()
+    {
+        RefPtr loader = m_loader;
+        if (!loader || loader->reachedTerminalState())
+            return;
+        uint32_t error;
+        {
+            Locker locker { m_lock };
+            error = m_answer.error;
+        }
+        if (error) {
+            fail(ResourceError(String(errorDomain), MLXWEB_HTTP_RECEIVE, m_request.url(), "The connection ended before the response was whole"_s));
+            return;
+        }
+        NetworkLoadMetrics metrics;
+        metrics.protocol = m_isHTTP2 ? "h2"_s : "http/1.1"_s;
+        loader->didFinishLoading(metrics);
+    }
+
+    void fail(ResourceError&& error)
+    {
+        if (m_handler) {
+            m_handlerReceiver = nullptr;
+            std::exchange(m_handler, nullptr)(error, { });
+        } else if (RefPtr loader = m_loader)
+            loader->didFail(error);
+    }
+
+    // The receiver's queue takes what waits, one piece after the other.
+    void drainSoon() WTF_REQUIRES_LOCK(m_lock)
+    {
+        if (m_isDraining)
+            return;
+        m_isDraining = true;
+        m_receiverQueue->dispatch([transfer = Ref { *this }] {
+            transfer->drain();
+        });
+    }
+
+    void drain()
+    {
+        while (true) {
+            RefPtr<MlxNetwork::BodyReceiver> receiver;
+            Vector<uint8_t> piece;
+            {
+                Locker locker { m_lock };
+                if (m_isEndGiven || (m_pieces.isEmpty() && !m_hasEnded)) {
+                    m_isDraining = false;
+                    return;
+                }
+                if (m_pieces.isEmpty()) {
+                    m_isEndGiven = true;
+                    break;
+                }
+                receiver = m_receiver;
+                piece = m_pieces.takeFirst();
+                m_waitingBytes -= piece.size();
+            }
+            bool goesOn = receiver->receive(piece.span());
+            Locker locker { m_lock };
+            used(piece.size());
+            if (!goesOn) {
+                m_isStopped = true;
+                m_isEndGiven = true;
+                giveUp();
+                break;
+            }
+        }
+        RunLoop::mainSingleton().dispatch([transfer = Ref { *this }] {
+            transfer->finishReceiver();
+        });
+    }
+
+    void finishReceiver()
+    {
+        RefPtr<MlxNetwork::BodyReceiver> receiver;
+        bool failed;
+        bool stopped;
+        {
+            Locker locker { m_lock };
+            receiver = std::exchange(m_receiver, nullptr);
+            m_receiverQueue = nullptr;
+            stopped = m_isStopped;
+            failed = !stopped && m_answer.error;
+            m_isGivenUp = true;
+        }
+        if (failed)
+            receiver->finished(ResourceError(String(errorDomain), MLXWEB_HTTP_RECEIVE, m_request.url(), "The connection ended before the download was whole"_s), false);
+        else
+            receiver->finished({ }, stopped);
+    }
+
+    // The main thread's.
+    const ResourceRequest m_request;
+    const unsigned m_redirects;
+    RefPtr<ResourceLoader> m_loader;
+    // (Of a fetch, till its response is there.)
+    MlxNetwork::ResponseHandler m_handler;
+    RefPtr<MlxNetwork::BodyReceiver> m_handlerReceiver;
+    ResourceResponse m_response;
+    MonotonicTime m_started;
+    bool m_hasUnknownType { false };
+    bool m_isHTTP2 { false };
+    bool m_isInTurn { false };
+
+    Outgoing m_outgoing;
+    std::atomic<uint32_t> m_urgency;
+
+    Lock m_lock;
+    // The Mlx side's load, the transfer's to release.
+    size_t m_load WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    // What came, and what of it was given on.
+    Answer m_answer WTF_GUARDED_BY_LOCK(m_lock);
+    Deque<Vector<uint8_t>> m_pieces WTF_GUARDED_BY_LOCK(m_lock);
+    size_t m_waitingBytes WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    size_t m_consumedAhead WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    size_t m_discardedBytes WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    RefPtr<MlxNetwork::BodyReceiver> m_receiver WTF_GUARDED_BY_LOCK(m_lock);
+    RefPtr<WorkQueue> m_receiverQueue WTF_GUARDED_BY_LOCK(m_lock);
+    Gathering m_gathering WTF_GUARDED_BY_LOCK(m_lock) { Gathering::None };
+    bool m_isGatheringTimed WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_isGathered WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_hasHead WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_isHeadGiven WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The response waits for the body's first bytes.
+    bool m_sniffs WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The loader took the response: the body flows to it.
+    bool m_flows WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_hasEnded WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_isEndGiven WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_discards WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_isDraining WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // The receiver asked to stop.
+    bool m_isStopped WTF_GUARDED_BY_LOCK(m_lock) { false };
+    // Nobody wants more of it.
+    bool m_isGivenUp WTF_GUARDED_BY_LOCK(m_lock) { false };
+};
+
+void Pump::ring(Transfer& transfer)
+{
+    {
+        Locker locker { m_lock };
+        if (transfer.m_isQueued)
+            return;
+        transfer.m_isQueued = true;
+        m_waiting[std::min(transfer.urgency(), urgencies - 1)].append(transfer);
+    }
+    goOn();
 }
 
-static void start(Ref<ResourceLoader>&& loader, const ResourceRequest& request, unsigned redirects)
+// A run comes, if one is wanted and none is on its way.
+void Pump::goOn()
 {
-    auto outgoing = outgoingFor(request);
-    outgoing.streamed = true;
-    dispatchRequest([loader = WTF::move(loader), request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects]() mutable {
-        auto answer = run(outgoing);
-        RunLoop::mainSingleton().dispatch([loader = WTF::move(loader), request = WTF::move(request), answer = WTF::move(answer), redirects]() mutable {
-            deliver(WTF::move(loader), request, WTF::move(answer), redirects);
-        });
+    {
+        Locker locker { m_lock };
+        if (m_isDispatched || std::ranges::all_of(m_waiting, [](auto& waiting) { return waiting.isEmpty(); }))
+            return;
+        m_isDispatched = true;
+    }
+    RunLoop::mainSingleton().dispatch([] {
+        singleton().run();
     });
+}
+
+RefPtr<Transfer> Pump::takeFirst()
+{
+    Locker locker { m_lock };
+    for (auto& waiting : m_waiting) {
+        if (waiting.isEmpty())
+            continue;
+        Ref transfer = waiting.takeFirst();
+        transfer->m_isQueued = false;
+        return transfer;
+    }
+    return nullptr;
+}
+
+void Pump::run()
+{
+    auto until = MonotonicTime::now() + mainThreadTurn;
+    // (What rings from now on has a run of its own coming, one a run loop
+    // inside of a step gets to, too; the loop below may take it first.)
+    {
+        Locker locker { m_lock };
+        m_isDispatched = false;
+    }
+    do {
+        auto transfer = takeFirst();
+        if (!transfer)
+            return;
+        if (transfer->turn() && transfer->isReady())
+            ring(*transfer);
+    } while (MonotonicTime::now() < until);
+    // (Those that still wait may be the last there are: nothing else rings.)
+    goOn();
+}
+
+// The loads on their way, by loader (the main thread's).
+static HashMap<ResourceLoader*, Ref<Transfer>>& transfers()
+{
+    static NeverDestroyed<HashMap<ResourceLoader*, Ref<Transfer>>> transfers;
+    return transfers;
+}
+
+void Transfer::start(Ref<ResourceLoader>&& loader, const ResourceRequest& request, unsigned redirects)
+{
+    Ref transfer = adoptRef(*new Transfer(request, redirects, gatheringFor(loader)));
+    transfers().set(loader.ptr(), transfer.copyRef());
+    transfer->m_loader = WTF::move(loader);
+    transfer->begin();
+}
+
+void Transfer::start(MlxNetwork::ResponseHandler&& handler, Ref<MlxNetwork::BodyReceiver>&& receiver, const ResourceRequest& request, unsigned redirects)
+{
+    Ref transfer = adoptRef(*new Transfer(request, redirects, Gathering::None));
+    transfer->m_handler = WTF::move(handler);
+    transfer->m_handlerReceiver = WTF::move(receiver);
+    transfer->begin();
 }
 
 void MlxNetwork::load(ResourceLoader& loader)
 {
-    start(Ref { loader }, loader.request(), 0);
+    Transfer::start(Ref { loader }, loader.request(), 0);
 }
 
 bool MlxNetwork::divert(ResourceLoader& loader, Ref<BodyReceiver>&& receiver)
@@ -831,23 +1260,103 @@ void MlxNetwork::loaderGone(ResourceLoader& loader)
         transfer->loaderGone();
 }
 
+void MlxNetwork::prioritize(ResourceLoader& loader)
+{
+    if (auto transfer = transfers().get(&loader))
+        transfer->prioritize(visibleUrgency);
+}
+
+void MlxNetwork::preconnect(const ResourceRequest& request)
+{
+    prepareThreads();
+    mlxweb_http_preconnect(request.url().string().utf8().data(), RegistrableDomain { request.firstPartyForCookies() }.string().utf8().data());
+}
+
+void MlxNetwork::fetch(const ResourceRequest& request, ResponseHandler&& handler, Ref<BodyReceiver>&& receiver)
+{
+    Transfer::start(WTF::move(handler), WTF::move(receiver), request, 0);
+}
+
+namespace {
+
+// An answer a thread waits for (a synchronous load), whole.
+class Awaited final : public ThreadSafeRefCounted<Awaited> {
+public:
+    static Ref<Awaited> create() { return adoptRef(*new Awaited); }
+
+    ~Awaited()
+    {
+        if (m_load)
+            mlxweb_http_release(m_load);
+    }
+
+    // Waits for all of it.
+    void run(const Outgoing& outgoing)
+    {
+        {
+            Locker locker { m_lock };
+            m_load = startExchange(*this, outgoing);
+            if (!m_load) {
+                answer.error = MLXWEB_HTTP_OTHER;
+                return;
+            }
+        }
+        m_ended.wait();
+    }
+
+    bool tookHead(const mlxweb_http_head& head)
+    {
+        answer.take(head);
+        return true;
+    }
+
+    void tookData(std::span<const uint8_t> bytes)
+    {
+        body.append(bytes);
+        Locker locker { m_lock };
+        mlxweb_http_consumed(m_load, bytes.size());
+    }
+
+    void tookEnd(uint32_t error, const char* reason)
+    {
+        answer.end(error, reason);
+        m_ended.signal();
+    }
+
+    // (The waiting thread's once run returned.)
+    Answer answer;
+    Vector<uint8_t> body;
+
+private:
+    Awaited() = default;
+
+    Lock m_lock;
+    size_t m_load WTF_GUARDED_BY_LOCK(m_lock) { 0 };
+    BinarySemaphore m_ended;
+};
+
+}
+
 void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceError& error, ResourceResponse& response, Vector<uint8_t>& data)
 {
     ResourceRequest request = original;
     for (unsigned redirects = 0; ; ++redirects) {
         auto outgoing = outgoingFor(request);
-        Answer answer;
-        dispatchRequestSync([&] {
-            answer = run(outgoing);
-        });
+        // (The page's thread waits for it.)
+        outgoing.urgency = 0;
+        Ref awaited = Awaited::create();
+        awaited->run(outgoing);
+        auto& answer = awaited->answer;
         if (answer.error) {
             error = errorFor(request.url(), answer.error, answer.reason.span());
             return;
         }
+        if (answer.length < 0)
+            answer.length = awaited->body.size();
         response = responseFor(request.url(), answer);
         auto next = redirected(request, response);
         if (next.isNull()) {
-            data = WTF::move(answer.body);
+            data = WTF::move(awaited->body);
             return;
         }
         if (redirects >= maximumRedirects) {
@@ -856,45 +1365,6 @@ void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceErro
         }
         request = WTF::move(next);
     }
-}
-
-static void fetchFrom(ResourceRequest&& request, unsigned redirects, MlxNetwork::ResponseHandler&& handler, Ref<MlxNetwork::BodyReceiver>&& receiver)
-{
-    auto outgoing = outgoingFor(request);
-    outgoing.streamed = true;
-    dispatchRequest([request = request.isolatedCopy(), outgoing = WTF::move(outgoing), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
-        auto answer = run(outgoing);
-        RunLoop::mainSingleton().dispatch([request = WTF::move(request), answer = WTF::move(answer), redirects, handler = WTF::move(handler), receiver = WTF::move(receiver)]() mutable {
-            if (answer.error) {
-                handler(errorFor(request.url(), answer.error, answer.reason.span()), { });
-                return;
-            }
-            auto response = responseFor(request.url(), answer);
-            auto next = redirected(request, response);
-            if (next.isNull()) {
-                if (!handler({ }, response)) {
-                    releaseStream(answer);
-                    return;
-                }
-                Ref transfer = Transfer::create(nullptr);
-                transfer->setURL(request.url());
-                transfer->divert(WTF::move(receiver));
-                feed(transfer, WTF::move(answer));
-                return;
-            }
-            releaseStream(answer);
-            if (redirects >= maximumRedirects) {
-                handler(ResourceError(String(errorDomain), 6, request.url(), "Too many redirects"_s), { });
-                return;
-            }
-            fetchFrom(WTF::move(next), redirects + 1, WTF::move(handler), WTF::move(receiver));
-        });
-    });
-}
-
-void MlxNetwork::fetch(const ResourceRequest& request, ResponseHandler&& handler, Ref<BodyReceiver>&& receiver)
-{
-    fetchFrom(ResourceRequest { request }, 0, WTF::move(handler), WTF::move(receiver));
 }
 
 namespace {

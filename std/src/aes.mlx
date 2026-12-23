@@ -24,7 +24,11 @@
 //
 // AES-128, AES-192 and AES-256 encryption in constant time, bitsliced,
 // four blocks at once (the Aes type, aesInit and aesEncryptBlocks, at the
-// end): what std.crypto.gcm's counter mode runs on for TLS.
+// end): what std.crypto.gcm's counter mode runs on for TLS. On a
+// processor with AES's instructions it is those (tools/crypto/aes.s).
+
+const code = @import("./crypto/x86_64/aes.mlx")
+const machine = @import("./crypto/machine.mlx")
 
 pub const Aes128 = struct {
     keys: [176]u8
@@ -388,7 +392,71 @@ pub fn unwrapWith(kek: [*]const u8, kekLength: usize, wrapped: [*]const u8, leng
 pub const Aes = struct {
     rounds: usize
     // The round keys bitsliced, eight words a round (15 rounds at most).
+    // When `native`: as the standard has them, two words a round, from
+    // word 0; the inverse cipher's from KEYS; and from SPARE up nothing of
+    // this module's (std.crypto.gcm has its powers there).
     keys: [120]u64
+    native: bool
+}
+
+pub const KEYS: usize = 30
+pub const SPARE: usize = 60
+
+const Word = fn(u32) -> u32
+const Inverse = fn([*]u64, [*]const u64, usize) -> void
+const Cipher = fn([*]u64, usize, [*]const u64, usize) -> void
+
+// The key schedule's four bytes through the S-box.
+fn wordOf(native: bool, x: u64) -> u64 {
+    if comptime machine.X86_64 {
+        if native { return @intCast(u64, machine.at(Word, code.code(), code.aes_word)(@intCast(u32, x))) }
+    }
+    return subWord(x)
+}
+
+// The round keys as the processor's instructions have them, both ways.
+fn keepNative(cipher: *Aes, schedule: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        const words = (cipher.*.rounds + 1) * 2
+        const area = machine.take()
+        var index: usize = 0
+        while index < words {
+            area[index] = schedule[index * 2] | (schedule[index * 2 + 1] << 32)
+            index += 1
+        }
+        machine.at(Inverse, code.code(), code.aes_inverse)(area + KEYS, area, cipher.*.rounds)
+        index = 0
+        while index < words {
+            cipher.*.keys[index] = area[index]
+            cipher.*.keys[KEYS + index] = area[KEYS + index]
+            index += 1
+        }
+        machine.give(area, 2 * KEYS)
+    }
+}
+
+// Blocks in place through aes_encrypt with the keys from word 0, or
+// aes_decrypt with those from KEYS, piece by piece in an area.
+fn cipherNative(cipher: *Aes, from: usize, which: usize, blocks: [*]u8, count: usize) -> void {
+    if comptime machine.X86_64 {
+        const area = machine.take()
+        const text = area + KEYS
+        var index: usize = 0
+        while index < (cipher.*.rounds + 1) * 2 {
+            area[index] = cipher.*.keys[from + index]
+            index += 1
+        }
+        const length = count * 16
+        var at: usize = 0
+        while at < length {
+            const taken = if length - at > machine.PIECE { machine.PIECE } else { length - at }
+            machine.load(text, blocks + at, taken)
+            machine.at(Cipher, code.code(), which)(text, taken / 16, area, cipher.*.rounds)
+            machine.store(blocks + at, text, taken)
+            at += taken
+        }
+        machine.give(area, KEYS + (if length > machine.PIECE { machine.PIECE } else { length }) / 8)
+    }
 }
 
 const ALL64: u64 = 18446744073709551615
@@ -635,6 +703,8 @@ pub fn aesInit(cipher: *Aes, key: [*]const u8, length: usize) -> bool {
     if length == 32 { rounds = 14 }
     if rounds == 0 { return false }
     cipher.*.rounds = rounds
+    cipher.*.native = machine.has(machine.AES)
+    const native = cipher.*.native
     const rcon: [10]u64 = [10]u64{ 1, 2, 4, 8, 16, 32, 64, 128, 27, 54 }
     var schedule: [60]u64 = undefined
     const nk = length / 4
@@ -650,9 +720,9 @@ pub fn aesInit(cipher: *Aes, key: [*]const u8, length: usize) -> bool {
     while index < total {
         if j == 0 {
             word = ((word << 24) & 4294967295) | (word >> 8)
-            word = subWord(word) ^ rcon[k]
+            word = wordOf(native, word) ^ rcon[k]
         } else if nk > 6 && j == 4 {
-            word = subWord(word)
+            word = wordOf(native, word)
         }
         word = word ^ schedule[index - nk]
         schedule[index] = word
@@ -664,6 +734,18 @@ pub fn aesInit(cipher: *Aes, key: [*]const u8, length: usize) -> bool {
         index += 1
     }
     const words: [*]u64 = &schedule
+    if native { keepNative(cipher, words) } else { slice(cipher, words) }
+    index = 0
+    while index < 60 {
+        schedule[index] = 0
+        index += 1
+    }
+    return true
+}
+
+// The round keys bitsliced.
+fn slice(cipher: *Aes, words: [*]const u64) -> void {
+    const rounds = cipher.*.rounds
     var q: [8]u64 = undefined
     const planes: [*]u64 = &q
     var round: usize = 0
@@ -684,12 +766,11 @@ pub fn aesInit(cipher: *Aes, key: [*]const u8, length: usize) -> bool {
         expandKey(cipher, round * 8 + 4, high)
         round += 1
     }
-    index = 0
-    while index < 60 {
-        schedule[index] = 0
-        index += 1
+    round = 0
+    while round < 8 {
+        q[round] = 0
+        round += 1
     }
-    return true
 }
 
 fn expandKey(cipher: *Aes, at: usize, compressed: u64) -> void {
@@ -813,6 +894,10 @@ fn encryptFour(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
 
 // `count` blocks of 16 bytes encrypted in place, four at a time.
 pub fn aesEncryptBlocks(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
+    if cipher.*.native {
+        cipherNative(cipher, 0, code.aes_encrypt, blocks, count)
+        return
+    }
     var done: usize = 0
     while done < count {
         var now = count - done
@@ -822,9 +907,7 @@ pub fn aesEncryptBlocks(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
     }
 }
 
-pub fn aesEncrypt(cipher: *Aes, block: [*]u8) -> void {
-    encryptFour(cipher, block, 1)
-}
+pub fn aesEncrypt(cipher: *Aes, block: [*]u8) -> void { aesEncryptBlocks(cipher, block, 1) }
 
 // ---------------------------------------------------------------------------
 // Decryption, bitsliced as well (for CBC and the key unwrap of WebCrypto).
@@ -920,6 +1003,10 @@ fn decryptFour(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
 
 // `count` blocks of 16 bytes decrypted in place, four at a time.
 pub fn aesDecryptBlocks(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
+    if cipher.*.native {
+        cipherNative(cipher, KEYS, code.aes_decrypt, blocks, count)
+        return
+    }
     var done: usize = 0
     while done < count {
         var now = count - done
@@ -929,6 +1016,4 @@ pub fn aesDecryptBlocks(cipher: *Aes, blocks: [*]u8, count: usize) -> void {
     }
 }
 
-pub fn aesDecrypt(cipher: *Aes, block: [*]u8) -> void {
-    decryptFour(cipher, block, 1)
-}
+pub fn aesDecrypt(cipher: *Aes, block: [*]u8) -> void { aesDecryptBlocks(cipher, block, 1) }

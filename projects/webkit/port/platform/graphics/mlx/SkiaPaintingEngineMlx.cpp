@@ -33,6 +33,7 @@
 #include "CoordinatedPlatformLayer.h"
 #include "CoordinatedTileBuffer.h"
 #include "GraphicsContextSkia.h"
+#include "MlxPictureCanvas.h"
 #include "GLContext.h"
 #include "GraphicsLayerCoordinated.h"
 #include "PlatformDisplay.h"
@@ -184,7 +185,12 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
             canvas->clear(SkColors::kTransparent);
             canvas->clipRect(SkRect::MakeWH(dirtyRect.width(), dirtyRect.height()));
             canvas->translate(recording->recordRect().x() - dirtyRect.x(), recording->recordRect().y() - dirtyRect.y());
-            recording->picture()->playback(canvas);
+            // (Large pictures drawn small are decoded small.)
+            if (MlxPicture::someCanBeReduced()) {
+                MlxPictureCanvas pictures(*canvas);
+                recording->picture()->playback(&pictures);
+            } else
+                recording->picture()->playback(canvas);
             canvas->restore();
         }
         buffer->completePainting();

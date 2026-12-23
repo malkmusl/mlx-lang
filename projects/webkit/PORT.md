@@ -190,24 +190,25 @@ mlx-cc compiles both as released now:
   pasted, a link followed to another file: page, and the screenshot shows
   that page as painted. mlx-cc now refuses a call whose result is a class
   only declared (Voyager's first engine took EventHandler's results so).
-- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp,
-  a work queue of its own) runs each request with std.http's client on
-  the Mlx side (port/mlx/http.mlx: keep-alive, chunked, gzip and deflate;
+- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp)
+  runs each request on the Mlx side (port/mlx/http.mlx: at first with
+  std.http's client, one request a thread; now all of them on one
+  std.http.engine, "Network" below; gzip and deflate;
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
   http.mlx and websocket.mlx; an intermediate certificate a server
   leaves out fetched from the http:// address its certificate names, as
   browsers do, but from none nearer to this machine than the server
-  (its own network, itself), std.http.issuers: the loader's sessions by
-  std.http.client's `fetchIssuers`, websocket.mlx by
+  (its own network, itself), std.http.issuers: the loader's connections
+  by std.http.secure, websocket.mlx by
   tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and
   the end to WebCore's ResourceLoader on the main thread (a load with no
   response a ResourceError of org.mlx.network whose description ends
-  with the Mlx side's reason, mlxweb_http_reason: "The secure connection
+  with the Mlx side's reason: "The secure connection
   failed: certificate: unknown authority (GTS Root R1)"; the frame loader
   client keeps the last, lastError, for the embedder); redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
@@ -725,7 +726,7 @@ port in the tarball that builds WebCore without GLib).
 | Compositing | `USE_COORDINATED_GRAPHICS` and `USE_TEXTURE_MAPPER` on (since M8), layers composited on the GPU by TextureMapper over ANGLE's GLES (since M8's third part), on the CPU by `SkiaCompositingLayer` without a Vulkan device or on a CPU's (lavapipe), unless `MLX_COMPOSITING=gpu`; asynchronous scrolling on a scrolling thread | WPE's and GTK's layers, tiles, TextureMapper and scrolling tree as they are ("Compositing") |
 | WebGL | `ENABLE_WEBGL` and `USE_ANGLE` (since M8): `GraphicsContextGLANGLE` with the port's GraphicsContextGLMlx, ANGLE on Vulkan (libmlxvulkan.so) | ANGLE is WebKit's WebGL everywhere; Vulkan is what std.gpu speaks, and lavapipe runs it without a GPU ("WebGL") |
 | Network | neither `USE_SOUP` nor `USE_CURL` | A load is the embedder's (`LoaderStrategy`), over std.http and std.tls |
-| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp |
+| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, when the picture is painted ("Images") |
 | Colour | `USE_LCMS` off, colour management in our decoders (std.colorprofile) | Little CMS is only the decoders' |
 | Fonts | Skia's typefaces and our font manager over std.fontconfig | below |
 | Text paths | `USE_FONT_VARIANT_VIA_FEATURES` off (GTK and WPE: on) | Kerned and shaped text goes to the complex (HarfBuzz) path through FontCascade::codePath, since GTK's and WPE's own branch for it is under `PLATFORM()`; GLib's layout tests expect it kerned |
@@ -875,7 +876,11 @@ What WebKit has for compositing, and what the port takes:
   the same, whatever else the frame's damage touches: a spinner in a
   dialog that blurs the whole page (1060x760) filters for 2 ms a frame
   instead of 280. What is under the backdrop is still painted, and the
-  result composited, each frame. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  result composited, each frame. The surfaces' memory goes from one frame
+  to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
+  nobody took for two seconds back to the heap): fetched new and cleared
+  twice for every frame, it was a quarter to two fifths of what composing
+  a page with a frosted bar cost. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
   and filters.html (blend.html is known to fail on the GPU's compositor:
   TextureMapper, WebKitGTK's too, does not blend a layer with what is
   under it).
@@ -1068,7 +1073,14 @@ alone among them). Several, for a layer or an image filter, add up, and a
 blend such as the hue shows more of a small difference (124 of 255 once in
 random drawings).
 tests/skia/check.sh compares all of them with Skia's (`--times`: their
-CPU time a pixel). The compositor
+CPU time a pixel). A picture that is scaled upright (a video in the
+compositor, a large picture in a tile) has its two rows mixed column by
+column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
+for another, 2 where there is nothing in it, which is left out. An area
+of more than 64 K pixels is painted in parts, rows together, by the
+thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
+`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
+The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader, and which leaves out
@@ -1377,12 +1389,74 @@ signature among `BMPImageDecoder`, `GIFImageDecoder`, `ICOImageDecoder`,
 `JPEGImageDecoder`, `PNGImageDecoder`, `WEBPImageDecoder`, including
 each by its name. BMP, GIF and ICO are WebKit's own C++ readers:
 compiled as they are. PNG, JPEG and WebP are the port's own classes of
-the same names (port/image-decoders/PNGImageDecoder.h and .cpp, and the
-others), found first on the include path, subclasses of
-`ScalableImageDecoder` as WebKit's are, decoding incrementally with
-std.png, std.jpeg and std.webp and their ICC profiles with
-std.colorprofile; WebKit's png/, jpeg/ and webp/ directories are not
-compiled. ImageBackingStoreSkia.cpp is compiled as it is.
+the same names (port/platform/image-decoders/PNGImageDecoder.h and the
+others), found first on the include path: `MlxImageDecoder`, a subclass
+of `ScalableImageDecoder` as WebKit's are, over std.png, std.jpeg and
+std.webp; WebKit's png/, jpeg/ and webp/ directories are not compiled.
+ImageBackingStoreSkia.cpp is compiled as it is.
+
+**Nothing is decoded before it is painted, and nothing of it on the main
+thread.** What a page asks for while it loads, a picture's size, its
+orientation, whether it moves and whether anything in it is see-through,
+is in the first bytes of its file (std's `header` functions; for most
+files the first packet) and costs microseconds. Its pixels are made when
+something first draws it (`MlxPicture`), once, and kept as long as an
+image of it is. Who makes them:
+
+- WebCore's decoding threads (`BitmapImageSource`'s queues) for a picture
+  whose drawing it leaves for later: a large one (more than 500 KB of
+  pixels) in the page's own layer that is painted for the first time, one
+  out of the window, and what a script waits for with `decode()`. The
+  page is painted without it, and the picture is there when it is ready.
+  WebCore says how large it is drawn: a picture shown at half its size or
+  less is decoded at 1/2, 1/4 or 1/8 (`MlxPicture::shiftForDrawing`; not
+  one of less than 128 K pixels), which takes a quarter of the memory or
+  less and looks better, as Skia draws a picture made much smaller by its
+  nearest pixels. A JPEG and a lossy WebP take less time so (a baseline
+  JPEG a third at 1/8, a WebP half at 1/4, a progressive JPEG hardly less
+  at 1/2); a PNG and a lossless WebP do not, all their pixels are read and
+  averaged. When it is later drawn larger it is decoded again, whole. No more
+  pictures are decoded at a time than half the processors
+  (`MlxPicture::decodeInTurn`), however many a page has, and those asked
+  for last come first: of a page scrolled fast the pictures in view at the
+  end do not wait for all that came by.
+- The painting threads for every other picture: in the layers of a
+  composited element, and those that were painted before, WebCore wants the
+  image at once, on the main thread, so that nothing flashes. It gets one
+  whose pixels are not there yet (an `SkImage` that is asked for them when
+  it is drawn); the main thread only records that it is drawn, and the
+  painting thread whose tile shows it first decodes it
+  (SkiaPaintingEngineMlx.cpp). The frame waits for it, the page does not.
+  WebCore does not say here how large it is drawn, but the painting
+  thread knows: `MlxPictureCanvas`, in front of the tile's canvas while
+  there are large pictures, decodes one drawn at half its size or less at
+  1/2, 1/4 or 1/8, too.
+- Whoever asks for pixels, there and then: a canvas, WebGL (whose
+  textures are not premultiplied), an `ImageBitmap`.
+
+A picture that is still coming is shown as far as it has come, a
+progressive JPEG as its scans refine it; a file that is cut off or
+damaged keeps the rows that are good.
+
+An animated WebP's frames are each made of those before, so the decoder
+keeps one canvas and goes on from frame to frame: the next one ahead of
+its time on the decoding thread (`ImageFrameAnimator` asks for it), never
+all of them. The frames of an animated PNG are not read yet (its first
+picture is shown), nor are the files' colour profiles
+(std.colorprofile).
+
+How much is kept: WebCore's memory cache is as large as WebKit2 makes it
+for a browser (128 MB from 2 GB of memory; `MlxProfile`), files and
+decoded pictures together, and what is not on the screen goes first.
+When the process has grown past a third of what it may have, half the
+machine's memory but 3 GB where there is as much
+(`MemoryPressureHandler`, every 30 s), or less than a tenth of the
+machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+every 5 s), WebCore gives back what it can make again, decoded pictures
+first. The process never ends itself for its size, as WebKit2's processes
+of one tab do above 3 GB: it is the whole browser. An animation's canvas
+is at most 8K video's (2^25 pixels): some five of them are there while it
+plays, and a header may claim 2 GB for each.
 
 ### Fonts and text
 
@@ -1403,7 +1477,13 @@ HarfBuzz; Skia's typefaces (`SkFontHost_FreeType`) call FreeType.
   then an `SkTypeface` and `SkScalerContext` of the port's over
   std.truetype, and mlx-freetype goes.
 - **Shaping**: ComplexTextControllerSkia.cpp on mlx-harfbuzz
-  (std.shaping) at first; then the port's
+  (std.shaping) at first. WebKit shapes a page word by word, and a word
+  has nothing to do with most of a font's lookups: std.shaping.digest
+  notes once per font which glyphs each lookup and each of its subtables
+  can begin at (three words of 64 bits that say "surely not" or
+  "perhaps"), and std.shaping passes over what surely does nothing. The
+  same glyphs, a word in 8 to 20 microseconds instead of 17 to 105
+  (tools/check_harfbuzz.sh). Later the port's
   `ComplexTextController::collectComplexTextRunsForCharacters` over
   std.shaping (open point: `SkiaHarfBuzzFont.h` is included by
   FontPlatformData's Skia half, so `hb_font_t` stays in a header WebKit
@@ -1432,15 +1512,46 @@ neither, PlatformMlx defines the platform half itself:
   `pageLoadCompleted`, ...), as WebKit2's WebLoaderStrategy and
   WebKitLegacy's WebResourceLoadScheduler are theirs: it makes the
   `SubresourceLoader`, runs the request on the Mlx side with std.http and
-  std.tls (HTTP/1.1; HTTP/2 later), cookies
+  std.tls (HTTP/2 and HTTP/1.1), cookies
   with std.http's cookie jar and public suffix list, and gives the
   response and the data back through `ResourceLoader::didReceiveResponse`,
   `didReceiveData`, `didFinishLoading` on the main thread. `data:` URLs
   are WebCore's (DataURLDecoder), `file:` the port's (std.fs), first.
 - Not soup, not curl: platform/network/soup is not compiled, nor
   `platform/soup`, `platform/network/glib`.
-- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network
-  thread, behind WebCore's memory cache): a private cache as RFC 9111
+- **Requests and threads.** All requests of the process are on one
+  std.http.engine (port/mlx/http.mlx): HTTP/2 where the server speaks it,
+  side by side on one connection, else at most six connections of
+  HTTP/1.1 to a host. Connections belong to the site of the page they are
+  for (the registrable domain of `firstPartyForCookies`), as WebKit2's
+  network process keeps them apart. One thread moves all bytes; names,
+  handshakes, and the files of the cache and the cookies are done by
+  workers, made when they are needed (both kinds are C++'s threads,
+  MlxNetwork.cpp's). A request that waits for its answer holds none of
+  them, so a long answer is in nobody's way.
+- **What comes first.** WebCore's ResourceLoadPriority is the request's
+  urgency (RFC 9218; the page, style sheets and scripts before pictures),
+  and changes with it on the way: the loader strategy's
+  `prioritizeResourceLoads` says which pictures are on the screen.
+  `preconnectTo` (`<link rel=preconnect>`) opens a connection.
+- **The main thread** gets answers in turns of five milliseconds, the most
+  urgent first, a piece of a body at most 256 KiB, and then goes on with
+  the rest of its work: input, timers, painting. What the page can use
+  only when it is whole (scripts, style sheets, fonts) is gathered until
+  it is; a picture's bytes are given twice a second at most, as each makes
+  it decode anew. A body is decoded (gzip) on the network's threads, and
+  what the page has not taken yet holds the server back by HTTP/2's
+  window.
+- **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
+  closes its connection (HTTP/1.1).
+- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
+  tests/network/crowd.html loads three hundred scripts, then sixty short
+  answers beside an endless one that it reads slowly and drops, from
+  tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
+  the server counted: at most six connections, or one, and the stream
+  cancelled.
+- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network's
+  workers, behind WebCore's memory cache): a private cache as RFC 9111
   has one, in the profile's cache directory (http/). GET responses of a
   cacheable status with a lifetime (max-age, Expires) or a validator
   (ETag, Last-Modified) are stored, never with `no-store` (the request's
@@ -1494,14 +1605,11 @@ console, with the reason. projects/voyager/tests/downloads has a page for
 each case, tools/check_voyager_downloads.sh visits them.
 
 The network streams: a load's head reaches its loader as soon as it is
-in, and a body that is long (more than 64 KiB) or of no known length
-stays on its connection, which leaves the session (std.http.client's
-requestHead), and is read on a thread of its own (readBody, through
-`mlxweb_http_stream_read`) while the network queue goes on; each piece
-reaches the loader on the main thread (such a body is not stored in the
-HTTP cache). A frame's load turned into a download
+in, and the body in pieces as they come ("Network" above). A frame's
+load turned into a download
 (convertMainResourceLoadToDownload) is diverted (MlxNetwork::divert):
-the body of that one request goes on into the download's file, so a
+the body of that one request goes on into the download's file, on a work
+queue of the download's and no more by the main thread, so a
 POST answered with an attachment and a URL good once download right;
 the loader strategy's `remove` stops a body nobody takes. A link's
 download attribute (WebCore's startDownload) and a download resumed
@@ -1509,7 +1617,7 @@ make a request of their own (MlxNetwork::fetch: cookies, redirects);
 a blob: URL's bytes come from the process's blob registry
 (BlobResourceHandle), a data: URL is decoded, a file: one read.
 
-MlxDownloads writes the bytes as they come, on the reading thread, into
+MlxDownloads writes the bytes as they come, on that queue, into
 "NAME.EXT.download" (port/mlx/download.mlx, std.fs: Safari's partial
 file) in the embedder's folder, NAME.EXT the name the page or the
 response suggests (sanitized; the type's extension when it has none, so
@@ -1687,8 +1795,10 @@ two directories.
 - **Cookies**: http.mlx's jar (std.http.cookiejar) is kept in
   cookies.sqlite through std.sql's engine (port/mlx/cookies.mlx), as
   libsoup's SoupCookieJarDB keeps one: its `moz_cookies` table, read at
-  start (the expired rows dropped), each change of the jar written as it
-  happens (the jar's change callback); session cookies are not kept.
+  start (the expired rows dropped), the jar's changes noted as they
+  happen (its change callback) and written soon after by one of the
+  network's workers, all there are in one transaction; session cookies
+  are not kept.
 - **The HTTP cache** is in "Network".
 
 Checks: tools/check_webkit_mlx_storage.sh runs WebKit's layout tests of

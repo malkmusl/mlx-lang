@@ -16,6 +16,9 @@
 // Scaling (WebPDecoderOptions.use_scaling) is not supported: a decoder
 // asked for it answers VP8_STATUS_INVALID_PARAM.
 const zs = @import("../flate/stream.mlx")
+const convert = @import("./convert.mlx")
+const reduce = @import("./reduce.mlx")
+const raster = @import("../pixels.mlx")
 
 pub const Allocator = zs.Allocator
 
@@ -234,6 +237,7 @@ const EMIT_FANCY_RGB: u8 = 3
 const EMIT_ALPHA_YUV: u8 = 4
 const EMIT_ALPHA_RGB: u8 = 5
 const EMIT_ALPHA_RGBA4444: u8 = 6
+const EMIT_REDUCED: u8 = 7
 
 // WebPDecParams: the output, the rows the fancy upsampler keeps for the
 // next call (the last luma row and chroma row), how far the output is
@@ -248,8 +252,17 @@ pub const Params = struct {
     options: usize
     memory: usize
     memorySize: usize
+    // convert.mlx's tables, and room for two rows of its pixels when the
+    // colour space is none of its own.
+    tables: usize
+    pixels: usize
     emit: u8
     emitAlpha: u8
+    // Where the rows go instead of the output buffer, as premultiplied
+    // words: a std.pixels Sink that makes the picture smaller, for a
+    // lossless picture or an opaque lossy one (0: none).
+    sink: usize
+    reducer: reduce.Reducer
 }
 
 pub fn resetParams(p: *Params, allocator: Allocator) -> void {
@@ -514,112 +527,28 @@ pub inline fn yuvToR(y: i64, v: i64) -> u64 { return clip8(multHi(y, 19077) + mu
 pub inline fn yuvToG(y: i64, u: i64, v: i64) -> u64 { return clip8(multHi(y, 19077) - multHi(u, 6419) - multHi(v, 13320) + 8708) }
 pub inline fn yuvToB(y: i64, u: i64) -> u64 { return clip8(multHi(y, 19077) + multHi(u, 33050) - 17685) }
 
-// One pixel in colour space MODE at DST.
-fn yuvToPixel(mode: i32, y: u64, u: u64, v: u64, dst: usize) -> void {
-    const Y = @intCast(i64, y)
-    const U = @intCast(i64, u)
-    const V = @intCast(i64, v)
-    const r = yuvToR(Y, V)
-    const g = yuvToG(Y, U, V)
-    const b = yuvToB(Y, U)
-    if mode == MODE_RGB {
-        put8(dst, r)
-        put8(dst + 1, g)
-        put8(dst + 2, b)
-    } else if mode == MODE_RGBA || mode == MODE_rgbA {
-        put8(dst, r)
-        put8(dst + 1, g)
-        put8(dst + 2, b)
-        put8(dst + 3, 255)
-    } else if mode == MODE_BGR {
-        put8(dst, b)
-        put8(dst + 1, g)
-        put8(dst + 2, r)
-    } else if mode == MODE_BGRA || mode == MODE_bgrA {
-        put8(dst, b)
-        put8(dst + 1, g)
-        put8(dst + 2, r)
-        put8(dst + 3, 255)
-    } else if mode == MODE_ARGB || mode == MODE_Argb {
-        put8(dst, 255)
-        put8(dst + 1, r)
-        put8(dst + 2, g)
-        put8(dst + 3, b)
-    } else if mode == MODE_RGBA_4444 || mode == MODE_rgbA_4444 {
-        put8(dst, (r & 0xf0) | (g >> 4))
-        put8(dst + 1, (b & 0xf0) | 0x0f)
-    } else if mode == MODE_RGB_565 {
-        put8(dst, (r & 0xf8) | (g >> 5))
-        put8(dst + 1, ((g << 3) & 0xe0) | (b >> 3))
-    }
+// Whether convert.mlx's pixels, red or blue first and alpha last, are
+// colour space MODE's own; the others are made from them.
+fn isDirect(mode: i32) -> bool {
+    return mode == MODE_RGBA || mode == MODE_rgbA || mode == MODE_BGRA || mode == MODE_bgrA
 }
 
-// A row of LEN pixels from Y and the half-width U and V (YuvToRgbaRow
-// and its kin).
-fn sampleRow(mode: i32, y: usize, u: usize, v: usize, dst: usize, len: usize) -> void {
-    const step = modeBpp(mode)
-    var x: usize = 0
-    while x + 1 < len {
-        const U = get8(u + x / 2)
-        const V = get8(v + x / 2)
-        yuvToPixel(mode, get8(y + x), U, V, dst + x * step)
-        yuvToPixel(mode, get8(y + x + 1), U, V, dst + (x + 1) * step)
-        x += 2
+// Two rows of LEN pixels upsampled and converted (BOTTOM_Y may be 0: the
+// top row alone).
+fn upsampleLinePair(p: *Params, mode: i32, topY: usize, bottomY: usize, topU: usize, topV: usize, curU: usize, curV: usize, topDst: usize, bottomDst: usize, len: usize) -> void {
+    var secondY = bottomY
+    if bottomY == 0 { secondY = topY }
+    if isDirect(mode) {
+        var second = bottomDst
+        if bottomY == 0 { second = topDst }
+        convert.upsamplePair(p.*.tables, topY, secondY, topU, topV, curU, curV, topDst, second, len)
+        return
     }
-    if (len & 1) != 0 { yuvToPixel(mode, get8(y + x), get8(u + x / 2), get8(v + x / 2), dst + x * step) }
-}
-
-inline fn loadUV(u: u64, v: u64) -> u64 { return u | (v << 16) }
-
-// UPSAMPLE_FUNC: two rows of LEN pixels (TOP_Y and BOTTOM_Y, the bottom
-// one possibly absent: 0) between the chroma rows TOP and CUR, each
-// chroma sample weighed 9:3:3:1 over the four pixels around it.
-fn upsampleLinePair(mode: i32, topY: usize, bottomY: usize, topU: usize, topV: usize, curU: usize, curV: usize, topDst: usize, bottomDst: usize, len: usize) -> void {
-    const step = modeBpp(mode)
-    const lastPixelPair = (len - 1) >> 1
-    var tlUV = loadUV(get8(topU), get8(topV))
-    var lUV = loadUV(get8(curU), get8(curV))
-    {
-        const uv0 = (3 * tlUV + lUV + 0x00020002) >> 2
-        yuvToPixel(mode, get8(topY), uv0 & 0xff, uv0 >> 16, topDst)
-    }
-    if bottomY != 0 {
-        const uv0 = (3 * lUV + tlUV + 0x00020002) >> 2
-        yuvToPixel(mode, get8(bottomY), uv0 & 0xff, uv0 >> 16, bottomDst)
-    }
-    var x: usize = 1
-    while x <= lastPixelPair {
-        const tUV = loadUV(get8(topU + x), get8(topV + x))
-        const uv = loadUV(get8(curU + x), get8(curV + x))
-        const avg = tlUV + tUV + lUV + uv + 0x00080008
-        const diag12 = (avg + 2 * (tUV + lUV)) >> 3
-        const diag03 = (avg + 2 * (tlUV + uv)) >> 3
-        {
-            const uv0 = (diag12 + tlUV) >> 1
-            const uv1 = (diag03 + tUV) >> 1
-            yuvToPixel(mode, get8(topY + 2 * x - 1), uv0 & 0xff, uv0 >> 16, topDst + (2 * x - 1) * step)
-            yuvToPixel(mode, get8(topY + 2 * x), uv1 & 0xff, uv1 >> 16, topDst + 2 * x * step)
-        }
-        if bottomY != 0 {
-            const uv0 = (diag03 + lUV) >> 1
-            const uv1 = (diag12 + uv) >> 1
-            yuvToPixel(mode, get8(bottomY + 2 * x - 1), uv0 & 0xff, uv0 >> 16, bottomDst + (2 * x - 1) * step)
-            yuvToPixel(mode, get8(bottomY + 2 * x), uv1 & 0xff, uv1 >> 16, bottomDst + 2 * x * step)
-        }
-        tlUV = tUV
-        lUV = uv
-        x += 1
-    }
-    if (len & 1) == 0 {
-        {
-            const uv0 = (3 * tlUV + lUV + 0x00020002) >> 2
-            yuvToPixel(mode, get8(topY + len - 1), uv0 & 0xff, uv0 >> 16, topDst + (len - 1) * step)
-        }
-        if bottomY != 0 {
-            const uv0 = (3 * lUV + tlUV + 0x00020002) >> 2
-            yuvToPixel(mode, get8(bottomY + len - 1), uv0 & 0xff, uv0 >> 16, bottomDst + (len - 1) * step)
-        }
-    }
+    const first = p.*.pixels
+    const second = first + 4 * len
+    convert.upsamplePair(p.*.tables, topY, secondY, topU, topV, curU, curV, first, second, len)
+    convertFromBGRA(first, len, mode, topDst)
+    if bottomY != 0 { convertFromBGRA(second, len, mode, bottomDst) }
 }
 
 // ---------------------------------------------------------------------------
@@ -631,23 +560,7 @@ pub fn applyAlphaMultiply(rgba: usize, alphaFirst: bool, w: usize, h: usize, str
     var row = rgba
     var j: usize = 0
     while j < h {
-        var rgb = row
-        var alpha = row + 3
-        if alphaFirst {
-            rgb = row + 1
-            alpha = row
-        }
-        var i: usize = 0
-        while i < w {
-            const a = get8(alpha + 4 * i)
-            if a != 0xff {
-                const mult = a * 32897
-                put8(rgb + 4 * i, (get8(rgb + 4 * i) * mult) >> 23)
-                put8(rgb + 4 * i + 1, (get8(rgb + 4 * i + 1) * mult) >> 23)
-                put8(rgb + 4 * i + 2, (get8(rgb + 4 * i + 2) * mult) >> 23)
-            }
-            i += 1
-        }
+        raster.premultiplyRow(row, alphaFirst, w)
         row = offset(row, stride)
         j += 1
     }
@@ -679,28 +592,6 @@ pub fn applyAlphaMultiply4444(rgba: usize, w: usize, h: usize, stride: i64) -> v
     }
 }
 
-// WebPDispatchAlpha: the alpha samples into every fourth byte; whether
-// any is not opaque.
-fn dispatchAlpha(alpha: usize, alphaStride: usize, width: usize, height: usize, dst: usize, dstStride: i64) -> bool {
-    var mask: u64 = 0xff
-    var a = alpha
-    var d = dst
-    var j: usize = 0
-    while j < height {
-        var i: usize = 0
-        while i < width {
-            const value = get8(a + i)
-            put8(d + 4 * i, value)
-            mask = mask & value
-            i += 1
-        }
-        a += alphaStride
-        d = offset(d, dstStride)
-        j += 1
-    }
-    return mask != 0xff
-}
-
 // ---------------------------------------------------------------------------
 // Lossless output (VP8LConvertFromBGRA and the YUV conversion)
 
@@ -721,14 +612,7 @@ pub fn convertFromBGRA(source: usize, num: usize, mode: i32, target: usize) -> v
             i += 1
         }
     } else if mode == MODE_RGBA || mode == MODE_rgbA {
-        while i < num {
-            const argb = get32(source + 4 * i)
-            put8(target + 4 * i, argb >> 16)
-            put8(target + 4 * i + 1, argb >> 8)
-            put8(target + 4 * i + 2, argb)
-            put8(target + 4 * i + 3, argb >> 24)
-            i += 1
-        }
+        raster.swapRedBlue(source, target, num)
         if mode == MODE_rgbA { applyAlphaMultiply(target, false, num, 1, 0) }
     } else if mode == MODE_BGRA || mode == MODE_bgrA {
         copy(target, source, 4 * num)
@@ -849,6 +733,8 @@ fn emitYUV(io: *Io, p: *Params) -> i64 {
 
 fn emitSampledRGB(io: *Io, p: *Params) -> i64 {
     const b = bufferAt(p.*.output)
+    const mode = b.*.colorspace
+    const width = @intCast(usize, io.*.mbW)
     const stride = strideOf(b)
     var dst = offset(rgbaOf(b), io.*.mbY * stride)
     var y = io.*.y
@@ -856,7 +742,12 @@ fn emitSampledRGB(io: *Io, p: *Params) -> i64 {
     var v = io.*.v
     var j: i64 = 0
     while j < io.*.mbH {
-        sampleRow(b.*.colorspace, y, u, v, dst, @intCast(usize, io.*.mbW))
+        if isDirect(mode) {
+            convert.sampleRow(p.*.tables, y, u, v, dst, width)
+        } else {
+            convert.sampleRow(p.*.tables, y, u, v, p.*.pixels, width)
+            convertFromBGRA(p.*.pixels, width, mode, dst)
+        }
         y = offset(y, io.*.yStride)
         if (j & 1) != 0 {
             u = offset(u, io.*.uvStride)
@@ -886,9 +777,9 @@ fn emitFancyRGB(io: *Io, p: *Params) -> i64 {
     const mbW = @intCast(usize, io.*.mbW)
     const uvW = (mbW + 1) / 2
     if y == 0 {
-        upsampleLinePair(mode, curY, 0, curU, curV, curU, curV, dst, 0, mbW)
+        upsampleLinePair(p, mode, curY, 0, curU, curV, curU, curV, dst, 0, mbW)
     } else {
-        upsampleLinePair(mode, p.*.tmpY, curY, topU, topV, curU, curV, offset(dst, 0 - stride), dst, mbW)
+        upsampleLinePair(p, mode, p.*.tmpY, curY, topU, topV, curU, curV, offset(dst, 0 - stride), dst, mbW)
         numLinesOut += 1
     }
     while y + 2 < yEnd {
@@ -898,7 +789,7 @@ fn emitFancyRGB(io: *Io, p: *Params) -> i64 {
         curV = offset(curV, io.*.uvStride)
         dst = offset(dst, 2 * stride)
         curY = offset(curY, 2 * io.*.yStride)
-        upsampleLinePair(mode, offset(curY, 0 - io.*.yStride), curY, topU, topV, curU, curV, offset(dst, 0 - stride), dst, mbW)
+        upsampleLinePair(p, mode, offset(curY, 0 - io.*.yStride), curY, topU, topV, curU, curV, offset(dst, 0 - stride), dst, mbW)
         y += 2
     }
     curY = offset(curY, io.*.yStride)
@@ -908,7 +799,7 @@ fn emitFancyRGB(io: *Io, p: *Params) -> i64 {
         copy(p.*.tmpV, curV, uvW)
         numLinesOut -= 1
     } else if (yEnd & 1) == 0 {
-        upsampleLinePair(mode, curY, 0, curU, curV, curU, curV, offset(dst, stride), 0, mbW)
+        upsampleLinePair(p, mode, curY, 0, curU, curV, curU, curV, offset(dst, stride), 0, mbW)
     }
     return numLinesOut
 }
@@ -970,12 +861,13 @@ fn emitAlphaRGB(io: *Io, p: *Params) -> void {
     var alpha = io.*.a
     if startY != io.*.mbY { alpha -= @intCast(usize, io.*.width) }
     const stride = strideOf(b)
-    const base = offset(rgbaOf(b), startY * stride)
-    var dst = base + 3
-    if alphaFirst { dst = base }
-    const hasAlpha = dispatchAlpha(alpha, @intCast(usize, io.*.width), @intCast(usize, io.*.mbW), @intCast(usize, numRows), dst, stride)
-    if hasAlpha && isPremultipliedMode(mode) {
-        applyAlphaMultiply(base, alphaFirst, @intCast(usize, io.*.mbW), @intCast(usize, numRows), stride)
+    var row = offset(rgbaOf(b), startY * stride)
+    var j: i64 = 0
+    while j < numRows {
+        convert.alphaRow(alpha, row, alphaFirst, isPremultipliedMode(mode), @intCast(usize, io.*.mbW))
+        alpha += @intCast(usize, io.*.width)
+        row = offset(row, stride)
+        j += 1
     }
 }
 
@@ -1010,6 +902,24 @@ fn emitAlphaRGBA4444(io: *Io, p: *Params) -> void {
     }
 }
 
+// For a sink: the sums and the conversion's tables. The loop filter is
+// left out, as libwebp leaves it out of a picture made smaller: what it
+// smooths, the edges of blocks of four and more, is averaged away.
+fn setupReduced(io: *Io, p: *Params) -> bool {
+    if !ioInitFromOptions(p.*.options, io, MODE_YUV) { return false }
+    io.*.bypassFiltering = true
+    const width = @intCast(usize, io.*.mbW)
+    const size = convert.TABLES_SIZE + reduce.memoryFor(width)
+    p.*.memory = allocate(p.*.allocator, size)
+    if p.*.memory == 0 { return false }
+    p.*.memorySize = size
+    p.*.tables = p.*.memory
+    convert.makeTables(p.*.tables, true)
+    reduce.init(&p.*.reducer, p.*.memory + convert.TABLES_SIZE, width)
+    p.*.emit = EMIT_REDUCED
+    return true
+}
+
 // CustomSetup: how the rows will be emitted, and the upsampler's rows.
 // False when the options cannot be met.
 pub fn setup(io: *Io) -> bool {
@@ -1021,22 +931,30 @@ pub fn setup(io: *Io) -> bool {
     p.*.memory = 0
     p.*.emit = EMIT_NONE
     p.*.emitAlpha = EMIT_NONE
+    if p.*.sink != 0 { return setupReduced(io, p) }
     var source = MODE_YUVA
     if isAlpha { source = MODE_YUV }
     if !ioInitFromOptions(p.*.options, io, source) { return false }
     if isRgb {
+        // The rows the fancy upsampler keeps, the conversion's tables, and
+        // the pixels of another colour space.
+        const width = @intCast(usize, io.*.mbW)
+        const uvWidth = (width + 1) >> 1
+        const direct = isDirect(mode)
+        var size = convert.TABLES_SIZE + width + 2 * uvWidth
+        if !direct { size += 8 * width }
+        p.*.memory = allocate(p.*.allocator, size)
+        if p.*.memory == 0 { return false }
+        p.*.memorySize = size
+        p.*.tables = p.*.memory
+        p.*.pixels = p.*.tables + convert.TABLES_SIZE
+        p.*.tmpY = p.*.pixels
+        if !direct { p.*.tmpY += 8 * width }
+        p.*.tmpU = p.*.tmpY + width
+        p.*.tmpV = p.*.tmpU + uvWidth
+        convert.makeTables(p.*.tables, mode != MODE_RGBA && mode != MODE_rgbA)
         p.*.emit = EMIT_SAMPLED_RGB
-        if io.*.fancyUpsampling {
-            const uvWidth = @intCast(usize, (io.*.mbW + 1) >> 1)
-            const size = @intCast(usize, io.*.mbW) + 2 * uvWidth
-            p.*.memory = allocate(p.*.allocator, size)
-            if p.*.memory == 0 { return false }
-            p.*.memorySize = size
-            p.*.tmpY = p.*.memory
-            p.*.tmpU = p.*.tmpY + @intCast(usize, io.*.mbW)
-            p.*.tmpV = p.*.tmpU + uvWidth
-            p.*.emit = EMIT_FANCY_RGB
-        }
+        if io.*.fancyUpsampling { p.*.emit = EMIT_FANCY_RGB }
     } else {
         p.*.emit = EMIT_YUV
     }
@@ -1063,6 +981,9 @@ pub fn put(io: *Io) -> bool {
         numLinesOut = emitSampledRGB(io, p)
     } else if p.*.emit == EMIT_FANCY_RGB {
         numLinesOut = emitFancyRGB(io, p)
+    } else if p.*.emit == EMIT_REDUCED {
+        reduce.addRows(&p.*.reducer, raster.sinkAt(p.*.sink), p.*.tables, io.*.y, @intCast(usize, io.*.yStride), io.*.u, io.*.v, @intCast(usize, io.*.uvStride), @intCast(usize, io.*.mbW), @intCast(usize, io.*.mbH))
+        numLinesOut = io.*.mbH
     }
     if p.*.emitAlpha == EMIT_ALPHA_YUV {
         emitAlphaYUV(io, p)

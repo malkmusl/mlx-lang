@@ -1,0 +1,488 @@
+// std.http.http2 under a server that means harm: connections on which
+// requests are opened, read, reprioritized and cancelled, also from within
+// a head, while frames right and wrong come in pieces of any size: heads in
+// CONTINUATIONs and with padding, bodies, resets, GOAWAYs, settings,
+// windows, frames of any kind with bytes of any kind, for streams that
+// are, were or never were; a bit turned here and there; now and then the
+// memory runs out.
+//
+// Every body byte says which stream it is of, and so does every head: no
+// request gets another's (while no bit was turned). A request hears
+// nothing before its head, after its end or after it is cancelled, and one
+// end. All memory ends at a page that is not there and is gone when it is
+// freed, and so do the pieces that come: a byte read or written beyond, or
+// after, stops the program. Nothing is left when the connection is freed.
+//
+//     843 [SEED ROUNDS]     (without: seed 1, 400 rounds, a second)
+//
+// Exit status: 13 when all held; else what did not (the round is said).
+const std = @import("std")
+const http2 = @import("std.http.http2")
+const hpack = @import("std.http.hpack")
+const buffer = @import("std.http.buffer")
+
+const Kind = hpack.Kind
+
+// xorshift64: the same rounds on every machine.
+var state: u64 = 1
+fn next() -> u64 {
+    state ^= state << 13
+    state ^= state >> 7
+    state ^= state << 17
+    return state
+}
+fn random(below: usize) -> usize { return @intCast(usize, (next() >> 11) % @intCast(u64, below)) }
+fn byte(value: usize) -> u8 { return @intCast(u8, value & 255) }
+
+var failed: i32 = 0
+fn wrong(number: i32) -> void {
+    if failed == 0 { failed = number }
+}
+
+// -- Memory that ends at a page that is not there
+
+const PAGE: usize = 4096
+fn at(address: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, address) } }
+fn sixteens(length: usize) -> usize { return (length + 15) & ~@intCast(usize, 15) }
+fn pages(length: usize) -> usize { return (length + PAGE - 1) & ~(PAGE - 1) }
+
+// LENGTH bytes (16s of them) that end where the page after them is missing;
+// 0 when there are none.
+fn guarded(length: usize) -> usize {
+    const room = pages(sixteens(length))
+    const mapped = unsafe { std.linux.mmap(0, room + 2 * PAGE, 0, 34, -1, 0) }
+    if mapped < 0 { return 0 }
+    const start = @bitCast(usize, mapped) + PAGE
+    // (mprotect, to be read and written.)
+    if room > 0 && unsafe { std.linux.syscall3(10, start, room, 3) } != 0 { return 0 }
+    return start + room - sixteens(length)
+}
+fn unguard(address: usize, length: usize) -> void {
+    const room = pages(sixteens(length))
+    unsafe { std.linux.munmap(address + sixteens(length) - room - PAGE, room + 2 * PAGE) }
+}
+
+const FILL: u8 = 0xaa
+var live: usize = 0
+// The memory ends after this many more blocks (0: never).
+var blocksLeft: usize = 0
+
+fn take(context: *anyopaque, length: usize, alignment: usize) -> ?[*]u8 {
+    if blocksLeft == 1 { return null }
+    if blocksLeft > 1 { blocksLeft -= 1 }
+    const block = guarded(length)
+    if block == 0 || alignment > 16 { return null }
+    std.mem.set(at(block), FILL, sixteens(length))
+    live += 1
+    return at(block)
+}
+fn give(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize) -> void {
+    var i = length
+    while i < sixteens(length) {
+        // (Between the block's end and the page's.)
+        if memory[i] != FILL { wrong(1) }
+        i += 1
+    }
+    live -= 1
+    unguard(@intFromPtr(memory), length)
+}
+fn resize(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, wanted: usize) -> bool { return false }
+fn remap(context: *anyopaque, memory: [*]u8, length: usize, alignment: usize, wanted: usize) -> ?[*]u8 {
+    const to = take(context, wanted, alignment)
+    if to == null { return null }
+    std.mem.copy(to.?, memory, if length < wanted { length } else { wanted })
+    if length > 0 { give(context, memory, length, alignment) }
+    return to
+}
+var nothing: usize = 0
+fn allocator() -> std.allocator.Allocator {
+    return std.allocator.Allocator.{ .context = unsafe { @ptrCast(*anyopaque, &nothing) }, .allocFn = take, .resizeFn = resize, .remapFn = remap, .freeFn = give }
+}
+
+// -- The requests, and what is said of them
+
+const MOST: usize = 1000
+const Asked = struct {
+    stream: ?*http2.Stream
+    id: usize
+    // Opened, and neither cancelled nor ended.
+    open: bool
+    headed: bool
+    // The server has sent its head.
+    answered: bool
+    unread: usize
+}
+var asked: [1000]Asked = undefined
+var count: usize = 0
+var c: http2.Connection = undefined
+// No bit was turned on this connection: what comes is what was sent.
+var clean: bool = true
+var requests: usize = 0
+var heads: usize = 0
+var pieces: usize = 0
+var ends: usize = 0
+var cancelled: usize = 0
+
+// What every byte of a stream's body is.
+fn mark(id: usize) -> u8 { return byte(id / 2 * 7 + 3) }
+
+const NAME: []const u8 = "x-stream: "
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var i: usize = 0
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+// The lines are lines, and the one that names the stream names this one.
+fn checkLines(lines: []const u8, id: usize) -> void {
+    var own = buffer.init(std.heap.allocator())
+    own.put(NAME)
+    own.putDecimal(@intCast(u64, id))
+    var from: usize = 0
+    while from < lines.length {
+        var end = from
+        while end < lines.length && lines[end] != 13 && lines[end] != 10 { end += 1 }
+        if end == from || end + 1 >= lines.length || lines[end] != 13 || lines[end + 1] != 10 {
+            wrong(2)
+            break
+        }
+        const line = lines[from..end]
+        if clean && line.length > NAME.length && same(line[0..NAME.length], NAME) && !same(line, own.bytes()) { wrong(3) }
+        from = end + 2
+    }
+    own.free()
+}
+
+fn onHead(context: usize, user: usize, status: u32, lines: []const u8, last: bool) -> bool {
+    if context != 77 || user >= count || !asked[user].open || asked[user].headed {
+        wrong(4)
+        return false
+    }
+    asked[user].headed = true
+    heads += 1
+    checkLines(lines, asked[user].id)
+    if random(12) > 0 { return true }
+    // Cancelled from within: nothing more is said of it.
+    asked[user].open = false
+    cancelled += 1
+    return false
+}
+
+fn onData(context: usize, user: usize, bytes: []const u8) -> void {
+    if context != 77 || user >= count || !asked[user].open || !asked[user].headed {
+        wrong(5)
+        return
+    }
+    pieces += 1
+    for one in bytes {
+        if clean && one != mark(asked[user].id) { wrong(6) }
+    }
+    asked[user].unread += bytes.length
+    if random(3) == 0 { read(user) }
+}
+
+fn onEnded(context: usize, user: usize, ending: http2.Ending, code: u32) -> void {
+    if context != 77 || user >= count || !asked[user].open || (ending == http2.Ending.done && !asked[user].headed) {
+        wrong(7)
+        return
+    }
+    asked[user].open = false
+    ends += 1
+}
+
+fn read(user: usize) -> void {
+    http2.consumed(&c, if asked[user].open { asked[user].stream } else { null }, asked[user].unread)
+    asked[user].unread = 0
+}
+
+// -- The client's side
+
+var body: [70000]u8 = undefined
+
+fn ask() -> void {
+    if count >= MOST || !http2.takes(&c) { return }
+    const user = count
+    count += 1
+    requests += 1
+    asked[user] = Asked.{ .stream = null, .id = @intCast(usize, c.nextId), .open = true, .headed = false, .answered = false, .unread = 0 }
+    const request = http2.Request.{
+        .method = if random(5) == 0 { "HEAD" } else if random(3) == 0 { "POST" } else { "GET" },
+        .scheme = "https",
+        .authority = "a.test",
+        .path = "/x",
+        .lines = "Cookie: a=b; ccccccccccccccccccccccccccc=d\r\nX: y\r\n",
+        .body = if random(3) == 0 { body[0..random(body.length)] } else { "" },
+        .urgency = byte(random(8)),
+        .incremental = random(2) == 0
+    }
+    const stream = http2.open(&c, user, &request)
+    asked[user].stream = stream
+    if stream == null {
+        // No memory: the connection is given up, as std.http.engine does.
+        asked[user].open = false
+        http2.abandon(&c)
+    }
+}
+
+fn act() -> void {
+    const what = random(6)
+    if what < 2 {
+        ask()
+    } else if what == 5 {
+        http2.ping(&c)
+    } else if count > 0 {
+        const user = count - 1 - random(if count < 12 { count } else { 12 })
+        if what == 3 {
+            read(user)
+        } else if asked[user].open && what == 2 {
+            asked[user].open = false
+            cancelled += 1
+            http2.cancel(&c, asked[user].stream.?)
+        } else if asked[user].open {
+            http2.reprioritize(&c, asked[user].stream.?, byte(random(8)), random(2) == 0)
+        }
+    }
+    http2.pump(&c)
+    if random(3) > 0 { c.out.clear() }
+}
+
+// -- The server's side
+
+var encoder: hpack.Encoder = undefined
+var wire: buffer.Buffer = undefined
+
+fn put32(value: usize) -> void {
+    wire.putByte(byte(value >> 24))
+    wire.putByte(byte(value >> 16))
+    wire.putByte(byte(value >> 8))
+    wire.putByte(byte(value))
+}
+fn frameHead(length: usize, kind: usize, flags: usize, id: usize) -> void {
+    put32((length << 8) | kind)
+    wire.putByte(byte(flags))
+    put32(id)
+}
+fn noise(length: usize) -> void {
+    for _ in 0..length { wire.putByte(byte(random(256))) }
+}
+
+// Mostly one of the last streams; now and then one that never was.
+fn anyId() -> usize {
+    const what = random(600)
+    if what == 0 { return random(8) }
+    if what == 1 { return @intCast(usize, c.nextId) + random(5) }
+    if what == 2 { return 0x7fffffff - random(3) }
+    if count == 0 { return 1 }
+    return asked[if random(4) == 0 { random(count) } else { count - 1 - random(if count < 6 { count } else { 6 }) }].id
+}
+
+fn encode(block: *buffer.Buffer, name: []const u8, value: []const u8) -> void {
+    hpack.encode(&encoder, block, name, value, if random(3) == 0 { Kind.plain } else { Kind.indexed })
+}
+
+// Statuses and fields no answer may have, or that say another thing.
+const STATUSES: [8][]const u8 = [8][]const u8{ "100", "103", "204", "304", "101", "2000", "", "99" }
+const NAMES: [12][]const u8 = [12][]const u8{ "content-length", "content-length", "content-length", "x", "x\nset-cookie", ":path", ":status", "Upper", "connection", "", "x: y", "transfer-encoding" }
+const VALUES: [12][]const u8 = [12][]const u8{ "10", "99999999999999999999", "-1", "a\r\nset-cookie: q=1", "a", "/", "200", "a", "close", "a", "a", "chunked" }
+
+fn sendHead(id: usize) -> void {
+    var block = buffer.init(std.heap.allocator())
+    hpack.begin(&encoder, &block)
+    const status = random(300)
+    if status > 0 { encode(&block, ":status", if status <= STATUSES.length { STATUSES[status - 1] } else { "200" }) }
+    var digits = buffer.init(std.heap.allocator())
+    digits.putDecimal(@intCast(u64, id))
+    encode(&block, "x-stream", digits.bytes())
+    digits.free()
+    const field = random(300)
+    if field < NAMES.length { encode(&block, NAMES[field], VALUES[field]) }
+    const all = block.bytes()
+
+    const padding = if random(5) == 0 { 1 + random(20) } else { 0 }
+    const prioritized = random(5) == 0
+    var from = if random(3) == 0 { random(all.length + 1) } else { all.length }
+    var flags: usize = if random(15) == 0 { 1 } else { 0 }
+    if from == all.length { flags |= 4 }
+    if padding > 0 { flags |= 8 }
+    if prioritized { flags |= 32 }
+    frameHead(from + padding + (if prioritized { 5 } else { 0 }), 1, flags, id)
+    if padding > 0 { wire.putByte(byte(padding - 1)) }
+    if prioritized { noise(5) }
+    wire.put(all[0..from])
+    if padding > 1 { noise(padding - 1) }
+    while from < all.length {
+        const length = 1 + random(all.length - from)
+        frameHead(length, 9, if from + length == all.length { 4 } else { 0 }, if random(2000) == 0 { id + 2 } else { id })
+        wire.put(all[from..from + length])
+        from += length
+    }
+    block.free()
+}
+
+fn sendData(id: usize) -> void {
+    const length = if random(20) == 0 { random(16000) } else if random(8) == 0 { 0 } else { random(1500) }
+    const padding = if random(6) == 0 { 1 + random(256) } else { 0 }
+    frameHead(length + padding, 0, (if random(15) == 0 { 1 } else { 0 }) | (if padding > 0 { 8 } else { 0 }), id)
+    if padding > 0 { wire.putByte(byte(if random(2000) == 0 { 255 } else { padding - 1 })) }
+    for _ in 0..length { wire.putByte(mark(id)) }
+    if padding > 1 { noise(padding - 1) }
+}
+
+fn sendFrame() -> void {
+    const what = random(100)
+    if what < 76 {
+        const id = anyId()
+        const user = if (id & 1) == 1 { id / 2 } else { count }
+        const answered = user < count && asked[user].answered
+        // (Once in a while the wrong one of the two.)
+        if answered != (random(60) == 0) {
+            sendData(id)
+        } else {
+            sendHead(id)
+            if user < count { asked[user].answered = true }
+        }
+    } else if what < 78 {
+        frameHead(4, 3, 0, anyId())
+        put32(random(15))
+    } else if what < 82 {
+        frameHead(4, 8, 0, if random(2) == 0 { 0 } else { anyId() })
+        put32(if random(30) == 0 { 0 } else if random(40) == 0 { 0x7fffffff } else { random(100000) })
+    } else if what < 86 {
+        // A table, streams at once, a window, a frame's size.
+        frameHead(6, 4, 0, 0)
+        const setting = 1 + random(7)
+        wire.putByte(0)
+        wire.putByte(byte(setting))
+        put32(if setting == 5 { 16384 + random(1000) } else if setting == 4 { random(200000) } else if setting == 2 { 0 } else { random(8000) })
+    } else if what < 88 {
+        frameHead(8, 6, random(2), 0)
+        noise(8)
+    } else if what < 90 {
+        frameHead(5, 2, 0, anyId())
+        noise(5)
+    } else if what == 90 && random(6) == 0 {
+        frameHead(8, 7, 0, 0)
+        put32(anyId())
+        put32(random(3))
+    } else if what == 91 && random(6) == 0 {
+        frameHead(4, 5, 4, anyId())
+        put32(2)
+    } else if what == 92 {
+        const length = random(30)
+        frameHead(length, 10 + random(20), random(256), anyId())
+        noise(length)
+    } else if what == 93 && random(5) == 0 {
+        clean = false
+        const length = random(40)
+        frameHead(length, random(11), random(256), anyId())
+        noise(length)
+    }
+}
+
+// What is on the wire arrives, in pieces.
+fn arrive(now: u64) -> void {
+    const all = wire.bytes()
+    if all.length > 0 && random(60) == 0 {
+        clean = false
+        const place = wire.memory + wire.start + random(all.length)
+        place[0] ^= byte(@intCast(usize, 1) << @intCast(u64, random(8)))
+    }
+    var from: usize = 0
+    while from < all.length {
+        var length = 1 + random(if random(3) == 0 { 20 } else { 5000 })
+        if length > all.length - from { length = all.length - from }
+        const block = guarded(length)
+        if block == 0 {
+            wrong(8)
+            return
+        }
+        const piece = at(block) + (sixteens(length) - length)
+        std.mem.copy(piece, all.pointer + from, length)
+        http2.received(&c, piece[0..length], now)
+        unguard(block, length)
+        from += length
+        if random(6) == 0 { act() }
+    }
+    wire.clear()
+}
+
+// -- A connection
+
+fn connection(seed: u64) -> void {
+    state = seed *% 0x9e3779b97f4a7c15 | 1
+    _ = next()
+    blocksLeft = if random(12) == 0 { 2 + random(200) } else { 0 }
+    count = 0
+    clean = true
+    http2.init(&c, allocator(), http2.Events.{ .context = 77, .head = onHead, .data = onData, .ended = onEnded })
+    hpack.encoderInit(&encoder, std.heap.allocator())
+    if random(20) > 0 { frameHead(0, 4, 0, 0) }
+    var turns = 5 + random(150)
+    var now: u64 = 1000
+    ask()
+    while turns > 0 && !c.dead {
+        if random(2) == 0 { ask() }
+        for _ in 0..random(6) { sendFrame() }
+        now += @intCast(u64, random(300))
+        arrive(now)
+        act()
+        turns -= 1
+    }
+    // A connection given up ends what is open on it.
+    http2.abandon(&c)
+    for user in 0..count {
+        if asked[user].open { wrong(9) }
+    }
+    http2.free(&c)
+    hpack.encoderFree(&encoder)
+    wire.clear()
+    if live != 0 { wrong(10) }
+}
+
+fn numberOf(digits: [*]const u8) -> u64 {
+    var value: u64 = 0
+    var i: usize = 0
+    while digits[i] >= 48 && digits[i] <= 57 {
+        value = value *% 10 +% @intCast(u64, digits[i] - 48)
+        i += 1
+    }
+    return value
+}
+
+fn say(what: []const u8, number: u64) -> void {
+    _ = std.io.print(what)
+    _ = std.io.writeUnsigned(std.io.stdout(), number)
+    _ = std.io.print("\n")
+}
+
+pub fn main(arguments: [][*]const u8) -> i32 {
+    const seed = if arguments.length > 2 { numberOf(arguments[1]) } else { 1 }
+    const rounds = if arguments.length > 2 { numberOf(arguments[2]) } else { 400 }
+    std.mem.set(&body, 98, body.length)
+    wire = buffer.init(std.heap.allocator())
+    var round: u64 = 0
+    while round < rounds {
+        connection(seed *% 1000003 +% round)
+        if failed != 0 {
+            say("round ", round)
+            return failed
+        }
+        round += 1
+    }
+    wire.free()
+    if arguments.length > 2 {
+        say("requests  ", @intCast(u64, requests))
+        say("heads     ", @intCast(u64, heads))
+        say("pieces    ", @intCast(u64, pieces))
+        say("ends      ", @intCast(u64, ends))
+        say("cancelled ", @intCast(u64, cancelled))
+    }
+    // (The rounds are worth something: most requests come to a head.)
+    if heads * 2 < requests || pieces < heads / 3 || ends == 0 || cancelled == 0 { return 11 }
+    return 13
+}

@@ -4,6 +4,7 @@
 // has, as Skia's blitter puts them together, and pictures drawn through a
 // canvas. A channel may be 1 of 255 beside the floats', not more.
 #include "config.h"
+#include "MlxSkiaPipeline.h"
 #include "MlxSkiaRoutines.h"
 #include "test.h"
 
@@ -105,10 +106,16 @@ struct Memory {
     uint8_t mask[stride * height];
     float alphas[kMaxStride];
 
-    explicit Memory(bool anyBytes)
+    // An OPAQUE one has now and then a pixel that is not.
+    explicit Memory(bool anyBytes, bool opaque = false)
     {
         for (uint32_t& pixel : picture)
             pixel = anyBytes ? random32() : premultiplied();
+        if (opaque) {
+            const uint32_t seldom = 1 + random32() % 5000;
+            for (uint32_t& pixel : picture)
+                pixel = random32() % seldom ? 0xFF000000 | random32() : premultiplied();
+        }
         for (uint32_t& pixel : loaded)
             pixel = anyBytes ? random32() : premultiplied();
         for (uint32_t& pixel : before)
@@ -337,11 +344,11 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
     pipeline.append(Op::store_8888, context(pixels.target));
 }
 
-static void testStages(const char* what, Source source, int rounds, bool anyBytes, bool wide = false)
+static void testStages(const char* what, Source source, int rounds, bool anyBytes, bool wide = false, bool opaque = false)
 {
     Comparison comparison;
     for (int round = 0; round < rounds; ++round) {
-        Memory pixels(anyBytes);
+        Memory pixels(anyBytes, opaque);
         SkSTArenaAlloc<4096> memory;
         SkRasterPipeline pipeline(&memory);
         appendPipeline(pipeline, memory, pixels, source, wide);
@@ -545,6 +552,71 @@ static void testCanvas()
 
 // The floats' least and greatest of two against the C library's: every
 // pair of the numbers at the edges, and any bits.
+// Large areas, which are painted in parts: as in one piece, whatever the
+// parts' order, and as the floats paint them. The pictures have parts with
+// nothing in them. Some of the coordinates are out of the integers' range.
+static long parts;
+static void lastFirst(size_t count, void (*work)(void*, size_t), void* context)
+{
+    parts += count;
+    while (count--)
+        work(context, count);
+}
+
+static void testParts()
+{
+    static constexpr int wide = 700, high = 430;
+    Comparison comparison;
+    long different = 0;
+    std::vector<uint32_t> before(wide * high), target(wide * high), whole, floats;
+    MemoryCtx memoryOfTarget { target.data(), wide };
+    for (int round = 0; round < 60; ++round) {
+        Memory pixels(false, chance(30));
+        for (int row = 0, from = random32() % pictureHeight, empty = random32() % pictureWidth; row < pictureHeight; ++row)
+            memset(pixels.picture + row * pictureStride, 0, (row < from ? pictureWidth : empty) * sizeof(uint32_t));
+        for (uint32_t& pixel : before)
+            pixel = premultiplied();
+        GatherCtx picture { };
+        picture.pixels = pixels.picture;
+        picture.stride = pictureStride;
+        picture.width = pictureWidth;
+        picture.height = pictureHeight;
+        SkSTArenaAlloc<4096> memory;
+        SkRasterPipeline pipeline(&memory);
+        farAway = round % 4 == 3;
+        appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
+        pipeline.append(chance(20) ? Op::gather_8888 : Op::bilerp_clamp_8888, &picture);
+        pipeline.append(Op::clamp_01);
+        const bool over = chance(70);
+        if (over) {
+            pipeline.append(Op::load_8888_dst, &memoryOfTarget);
+            pipeline.append(Op::srcover);
+        }
+        pipeline.append(Op::store_8888, &memoryOfTarget);
+        const int left = random32() % 50, top = random32() % 50;
+        auto run = [&] {
+            target = before;
+            pipeline.run(left, top, wide - left, high - top);
+            return target;
+        };
+        gForceHighPrecisionRasterPipeline = true;
+        floats = run();
+        gForceHighPrecisionRasterPipeline = false;
+        whole = run();
+        WebCore::setMlxSkiaWorkSharer(lastFirst);
+        run();
+        WebCore::setMlxSkiaWorkSharer(nullptr);
+        comparison.add(floats.data(), whole.data(), whole.size());
+        for (size_t i = 0; i < whole.size(); ++i)
+            different += whole[i] != target[i];
+    }
+    farAway = false;
+    comparison.report("pipeline, large areas");
+    printf("pipeline, large areas in %ld parts: %ld pixels beside those of one\n", parts, different);
+    if (different || parts < 300)
+        fail();
+}
+
 static void testFloats()
 {
     static const uint32_t edges[] = { 0, 0x80000000, 1, 0x80000001, 0x007FFFFF, 0x00800000, 0x80800000, 0x3F800000, 0xBF800000, 0x3F7FFFFF, 0x3F800001, 0x7F7FFFFF, 0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001 };
@@ -583,12 +655,14 @@ void testPipelines()
     testEveryByte();
     testCanvas();
     testFloats();
+    testStages("pipeline, bilinear of opaque pixels", Bilinear, 8000, false, false, true);
     farAway = true;
     testStages("pipeline, nearest pixels far away", Gather, 2000, false);
     testStages("pipeline, bilinear far away", Bilinear, 2000, false);
     testStages("pipeline, any stops far away", AnyStops, 2000, false);
     farAway = false;
     testSums();
+    testParts();
     SkOpts::start_pipeline_lowp = lowp;
     SkOpts::start_pipeline_highp = highp;
 }
@@ -600,10 +674,18 @@ void timePipelines()
     for (uint32_t& pixel : picture)
         pixel = premultiplied();
     MemoryCtx memory { target.data(), size };
+    std::vector<uint32_t> opaque(size * size);
+    for (uint32_t& pixel : opaque)
+        pixel = 0xFF000000 | random32();
     GatherCtx gather { };
     gather.pixels = picture.data();
     gather.stride = size;
     gather.width = gather.height = size;
+    GatherCtx gatherOpaque = gather;
+    gatherOpaque.pixels = opaque.data();
+    const std::vector<uint32_t> nothing(size * size);
+    GatherCtx gatherNothing = gather;
+    gatherNothing.pixels = nothing.data();
     float whole[] = { 3, 2 }, part[] = { 3.3f, 2.6f }, scaled[] = { 0.7f, 0.8f, 3.3f, 2.6f }, turned[] = { 0.0011f, 0.0007f, 0.1f, 0.001f, 0.0011f, 0.1f }, half = 0.5f;
     EvenlySpaced2StopGradientCtx stops { { 0.5f, -0.3f, 0.2f, 0 }, { 0.1f, 0.9f, 0.3f, 1 } };
     using Stages = std::vector<std::pair<Op, void*>>;
@@ -613,6 +695,9 @@ void timePipelines()
         { "picture moved by pixels, copied", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::clamp_01, nullptr }, { Op::store_8888, &memory } } },
         { "picture moved by parts of one, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, part }, { Op::bilerp_clamp_8888, &gather }, { Op::swap_rb, nullptr }, { Op::clamp_01, nullptr }, { Op::swap_rb, nullptr }, { Op::srcover_rgba_8888, &memory } } },
         { "picture scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gather }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
+        { "opaque picture scaled, copied", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherOpaque }, { Op::clamp_01, nullptr }, { Op::store_8888, &memory } } },
+        { "opaque picture scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherOpaque }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
+        { "picture with nothing in it scaled, over", { { Op::seed_shader, nullptr }, { Op::matrix_scale_translate, scaled }, { Op::bilerp_clamp_8888, &gatherNothing }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::store_8888, &memory } } },
         { "picture as a tinted mask, over", { { Op::seed_shader, nullptr }, { Op::matrix_translate, whole }, { Op::gather_8888, &gather }, { Op::swap_rb, nullptr }, { Op::move_src_dst, nullptr }, tint, { Op::srcin, nullptr }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
         { "gradient, over", { { Op::seed_shader, nullptr }, { Op::matrix_2x3, turned }, { Op::clamp_x_1, nullptr }, { Op::evenly_spaced_2_stop_gradient, &stops }, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::swap_rb_dst, nullptr }, { Op::srcover, nullptr }, { Op::swap_rb, nullptr }, { Op::store_8888, &memory } } },
         { "colour at half coverage, over", { tint, { Op::clamp_01, nullptr }, { Op::load_8888_dst, &memory }, { Op::srcover, nullptr }, { Op::lerp_1_float, &half }, { Op::store_8888, &memory } } },

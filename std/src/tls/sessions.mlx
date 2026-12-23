@@ -1,0 +1,439 @@
+// std.tls.sessions: the sessions servers gave this process to come back
+// with, which std.tls's client keeps and offers (tls.setResumption). A
+// resumed handshake has no certificate and no signature in it: the server
+// is the one it was, since it still knows the session's secret.
+//
+// A table shared by the process's threads, under one lock. A session is
+// found by its key, a SHA-256 std.tls makes of who asks (an owner, a
+// partition), the host, the port, the trust store and how chains are
+// verified, so that none crosses from one of these to another. It holds
+// the secret (TLS 1.3's pre-shared key, TLS 1.2's master secret), the
+// ticket or the session id, and the certificates the server showed in the
+// full handshake it goes back to.
+//
+//   - A ticket of TLS 1.3 is used once: take takes it out of the table
+//     (RFC 8446, C.4: one seen twice would tie two connections together).
+//     TLS 1.2's stays, the newest one only, since a server need not give
+//     another.
+//   - A session is good for as long as the server says, and never longer
+//     than DAYS from the handshake in which the server last proved its
+//     certificate, however often it was resumed since. By the clock and
+//     by the monotonic clock: whichever says more time has passed; one
+//     from before the clock was set back is let go.
+//   - At most SESSIONS are kept, PER_KEY of a key; the oldest go.
+//   - forget lets go of an owner's (a private window's, a profile that
+//     was cleared) and forgetAll of everything. A connection that was
+//     begun before does not put a session back after it (generation).
+//
+// The secrets are wiped when a session goes. Nothing is written down.
+//
+// It remembers for a key, too, which group a server asked for with a
+// HelloRetryRequest, so that the next hello has a share of it at once.
+const std = @import("std")
+const hash = @import("../crypto/hash.mlx")
+const sync = @import("../sync/word.mlx")
+
+pub const SESSIONS: usize = 256
+pub const PER_KEY: usize = 8
+pub const GROUPS: usize = 64
+// The longest a session is good for, whatever the server says (RFC 8446,
+// 4.6.1: seven days), and TLS 1.2's (RFC 5246, F.1.4: a day).
+pub const DAYS: i64 = 604800
+pub const DAY: i64 = 86400
+// The longest ticket kept, and the most bytes of certificates.
+pub const TICKET_MAX: usize = 4096
+pub const CHAIN_MAX: usize = 65536
+pub const CERTIFICATES: usize = 10
+
+// A moment by both clocks: the clock's second, the monotonic millisecond.
+pub const Moment = struct {
+    at: i64
+    ms: usize
+}
+
+// How many milliseconds passed from `earlier` to `now`, by the clock that
+// says more (the monotonic one may stand while the machine sleeps); -1
+// when the clock was set back in between (five seconds of difference are
+// the clock's whole seconds, and its being turned slowly by NTP).
+pub fn passed(earlier: *const Moment, now: *const Moment) -> i64 {
+    if now.*.ms < earlier.*.ms || now.*.at < earlier.*.at { return -1 }
+    const ran = @intCast(i64, now.*.ms - earlier.*.ms)
+    // (Years at most: nothing here is near an i64's end.)
+    var by = now.*.at - earlier.*.at
+    if by > 1000000000 { by = 1000000000 }
+    by = by * 1000
+    if by + 5000 < ran { return -1 }
+    return if by > ran + 5000 { by } else { ran }
+}
+
+pub const Key = struct {
+    words: [4]u64
+}
+
+pub fn keyOf(digest: [*]const u8) -> Key {
+    var key: Key = undefined
+    var word: usize = 0
+    while word < 4 {
+        var value: u64 = 0
+        var byte: usize = 0
+        while byte < 8 {
+            value = (value << 8) | @intCast(u64, digest[word * 8 + byte])
+            byte += 1
+        }
+        key.words[word] = value
+        word += 1
+    }
+    return key
+}
+
+fn same(a: *const Key, b: *const Key) -> bool {
+    return a.*.words[0] == b.*.words[0] && a.*.words[1] == b.*.words[1] && a.*.words[2] == b.*.words[2] && a.*.words[3] == b.*.words[3]
+}
+
+// A server's certificates, one's DER after the other's behind this
+// header, for every session that goes back to the handshake they came in.
+pub const Chain = struct {
+    references: usize
+    size: usize
+    count: usize
+    lengths: [CERTIFICATES]usize
+}
+
+pub const Session = struct {
+    references: usize
+    size: usize
+    version: u64
+    suite: u64
+    secret: [64]u8
+    // TLS 1.3's ticket_age_add.
+    ageAdd: u64
+    // When the server gave it and for how many seconds, and when it last
+    // proved its certificate.
+    given: Moment
+    seconds: i64
+    proved: Moment
+    // TLS 1.2 without a ticket: the session's id.
+    id: [32]u8
+    idLength: usize
+    ticketLength: usize
+    chain: *Chain
+}
+
+const CHAIN_HEADER: usize = (@sizeOf(Chain) + 15) & ~@intCast(usize, 15)
+const SESSION_HEADER: usize = (@sizeOf(Session) + 15) & ~@intCast(usize, 15)
+
+pub fn ticketOf(session: *Session) -> [*]u8 { return unsafe { @ptrCast([*]u8, session) } + SESSION_HEADER }
+pub fn certificatesOf(chain: *Chain) -> [*]u8 { return unsafe { @ptrCast([*]u8, chain) } + CHAIN_HEADER }
+
+const Slot = struct {
+    key: Key
+    owner: u64
+    // The order they came in; 0: free.
+    order: u64
+    session: usize
+}
+
+const Group = struct {
+    key: Key
+    owner: u64
+    order: u64
+    group: u64
+}
+
+var lock: @shared(u32) = 0
+var slotTable: @shared([SESSIONS]Slot) = undefined
+var groupTable: @shared([GROUPS]Group) = undefined
+var orders: @shared(u64) = 0
+var generations: @shared(u64) = 0
+
+// (Used under the lock. One is free, `order` 0, as undefined data begins.)
+fn slots() -> [*]Slot { return unsafe { @ptrCast([*]Slot, &slotTable) } }
+fn groups() -> [*]Group { return unsafe { @ptrCast([*]Group, &groupTable) } }
+
+fn nextOrder() -> u64 {
+    unsafe {
+        orders += 1
+        return orders
+    }
+}
+
+fn sessionAt(slot: *const Slot) -> *Session { return unsafe { @ptrFromInt(*Session, slot.*.session) } }
+
+// ---------------------------------------------------------------------------
+// One session.
+
+// A chain of `count` certificates of these lengths, their bytes for the
+// caller to fill in; null when they are too many or memory ran out.
+pub fn makeChain(count: usize, lengths: [*]const usize) -> ?*Chain {
+    if count == 0 || count > CERTIFICATES { return null }
+    var total: usize = 0
+    var index: usize = 0
+    while index < count {
+        if lengths[index] > CHAIN_MAX { return null }
+        total += lengths[index]
+        index += 1
+    }
+    if total > CHAIN_MAX { return null }
+    const memory = std.heap.allocator().alloc(CHAIN_HEADER + total, 16)
+    if memory == null { return null }
+    const chain: *Chain = unsafe { @ptrCast(*Chain, memory.?) }
+    chain.*.references = 1
+    chain.*.size = CHAIN_HEADER + total
+    chain.*.count = count
+    index = 0
+    while index < count {
+        chain.*.lengths[index] = lengths[index]
+        index += 1
+    }
+    return chain
+}
+
+pub fn holdChain(chain: *Chain) -> void { _ = @atomicRmw(usize, &chain.*.references, add, 1, acq_rel) }
+
+pub fn releaseChain(chain: *Chain) -> void {
+    if @atomicRmw(usize, &chain.*.references, sub, 1, acq_rel) != 1 { return }
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, chain) }, chain.*.size, 16)
+}
+
+// A session with room for its ticket (0 bytes: one with an id), which it
+// copies; it holds `chain` from now on. The rest is the caller's to fill
+// in. Null when the ticket is too long or memory ran out.
+pub fn make(ticket: [*]const u8, ticketLength: usize, chain: *Chain) -> ?*Session {
+    if ticketLength > TICKET_MAX { return null }
+    const memory = std.heap.allocator().alloc(SESSION_HEADER + ticketLength, 16)
+    if memory == null { return null }
+    const session: *Session = unsafe { @ptrCast(*Session, memory.?) }
+    session.*.references = 1
+    session.*.size = SESSION_HEADER + ticketLength
+    session.*.ticketLength = ticketLength
+    session.*.idLength = 0
+    session.*.ageAdd = 0
+    session.*.chain = chain
+    holdChain(chain)
+    hash.wipe(&session.*.secret, 64)
+    std.mem.copy(ticketOf(session), ticket, ticketLength)
+    return session
+}
+
+pub fn release(session: *Session) -> void {
+    if @atomicRmw(usize, &session.*.references, sub, 1, acq_rel) != 1 { return }
+    releaseChain(session.*.chain)
+    const size = session.*.size
+    const bytes: [*]u8 = unsafe { @ptrCast([*]u8, session) }
+    hash.wipe(bytes, size)
+    std.heap.allocator().free(bytes, size, 16)
+}
+
+// Whether the session is still good at `now`, by its own time and by the
+// one since its server proved its certificate.
+pub fn good(session: *const Session, now: *const Moment) -> bool {
+    const age = passed(&session.*.given, now)
+    if age < 0 || age >= session.*.seconds * 1000 { return false }
+    const since = passed(&session.*.proved, now)
+    return since >= 0 && since < DAYS * 1000
+}
+
+// ---------------------------------------------------------------------------
+// The table.
+
+// How often anything was forgotten: what a connection takes down when it
+// begins, for keep.
+pub fn generation() -> u64 {
+    sync.lockWord(&lock)
+    const now = unsafe { generations }
+    sync.unlockWord(&lock)
+    return now
+}
+
+// Puts a session into the table (which holds it from now on, the caller's
+// hold taken over); not when something was forgotten since `begun`.
+pub fn keep(key: *const Key, owner: u64, begun: u64, session: *Session, now: *const Moment) -> void {
+    // Those that go, released outside the lock.
+    var gone: [SESSIONS]usize = undefined
+    var goneCount: usize = 0
+    sync.lockWord(&lock)
+    if unsafe { generations } != begun {
+        sync.unlockWord(&lock)
+        release(session)
+        return
+    }
+    var ofKey: usize = 0
+    var free: usize = SESSIONS
+    var oldest: usize = 0
+    var oldestOfKey: usize = SESSIONS
+    var index: usize = 0
+    while index < SESSIONS {
+        const slot: *Slot = &slots()[index]
+        if slot.*.order != 0 {
+            const old = sessionAt(slot)
+            const mine = same(&slot.*.key, key)
+            // A newer one of TLS 1.2 takes the place of the one before.
+            if !good(old, now) || (mine && old.*.version == session.*.version && old.*.version != 772) {
+                gone[goneCount] = slot.*.session
+                goneCount += 1
+                slot.*.order = 0
+            } else if mine {
+                ofKey += 1
+                if oldestOfKey == SESSIONS || slot.*.order < slots()[oldestOfKey].order { oldestOfKey = index }
+            }
+        }
+        if slot.*.order == 0 {
+            if free == SESSIONS { free = index }
+        } else if slots()[oldest].order == 0 || slot.*.order < slots()[oldest].order {
+            oldest = index
+        }
+        index += 1
+    }
+    var place = free
+    if ofKey >= PER_KEY { place = oldestOfKey } else if free == SESSIONS { place = oldest }
+    const slot: *Slot = &slots()[place]
+    if slot.*.order != 0 {
+        gone[goneCount] = slot.*.session
+        goneCount += 1
+    }
+    slot.*.key = key.*
+    slot.*.owner = owner
+    slot.*.order = nextOrder()
+    slot.*.session = @intFromPtr(session)
+    sync.unlockWord(&lock)
+    releaseAll(&gone, goneCount)
+}
+
+fn releaseAll(gone: *const [SESSIONS]usize, count: usize) -> void {
+    var index: usize = 0
+    while index < count {
+        release(unsafe { @ptrFromInt(*Session, gone.*[index]) })
+        index += 1
+    }
+}
+
+// The key's newest session of version `most` or before that is good at
+// `now`, for the caller to release; null when there is none. One of TLS
+// 1.3 is out of the table then.
+pub fn take(key: *const Key, most: u64, now: *const Moment) -> ?*Session {
+    var gone: [SESSIONS]usize = undefined
+    var goneCount: usize = 0
+    var newest: usize = SESSIONS
+    var found: ?*Session = null
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < SESSIONS {
+        const slot: *Slot = &slots()[index]
+        if slot.*.order != 0 && same(&slot.*.key, key) {
+            const session = sessionAt(slot)
+            if !good(session, now) {
+                gone[goneCount] = slot.*.session
+                goneCount += 1
+                slot.*.order = 0
+            } else if session.*.version <= most && (newest == SESSIONS || slot.*.order > slots()[newest].order) {
+                newest = index
+            }
+        }
+        index += 1
+    }
+    if newest != SESSIONS {
+        const slot: *Slot = &slots()[newest]
+        const session = sessionAt(slot)
+        if session.*.version == 772 {
+            slot.*.order = 0
+        } else {
+            _ = @atomicRmw(usize, &session.*.references, add, 1, acq_rel)
+        }
+        found = session
+    }
+    sync.unlockWord(&lock)
+    releaseAll(&gone, goneCount)
+    return found
+}
+
+const Which = enum(u8) {
+    key,
+    owner,
+    all,
+}
+
+fn dropThose(which: Which, key: ?*const Key, owner: u64) -> void {
+    var gone: [SESSIONS]usize = undefined
+    var goneCount: usize = 0
+    sync.lockWord(&lock)
+    if which != Which.key { unsafe { generations += 1 } }
+    var index: usize = 0
+    while index < SESSIONS {
+        const slot: *Slot = &slots()[index]
+        if slot.*.order != 0 && (which == Which.all || (which == Which.owner && slot.*.owner == owner) || (which == Which.key && same(&slot.*.key, key.?))) {
+            gone[goneCount] = slot.*.session
+            goneCount += 1
+            slot.*.order = 0
+        }
+        index += 1
+    }
+    if which != Which.key {
+        index = 0
+        while index < GROUPS {
+            const group: *Group = &groups()[index]
+            if which == Which.all || group.*.owner == owner { group.*.order = 0 }
+            index += 1
+        }
+    }
+    sync.unlockWord(&lock)
+    releaseAll(&gone, goneCount)
+}
+
+// All of a key's sessions, all of an owner's, all.
+pub fn drop(key: *const Key) -> void { dropThose(Which.key, key, 0) }
+pub fn forget(owner: u64) -> void { dropThose(Which.owner, null, owner) }
+pub fn forgetAll() -> void { dropThose(Which.all, null, 0) }
+
+// How many are kept, of `key` or (null) at all.
+pub fn count(key: ?*const Key) -> usize {
+    var found: usize = 0
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < SESSIONS {
+        const slot: *Slot = &slots()[index]
+        if slot.*.order != 0 && (key == null || same(&slot.*.key, key.?)) { found += 1 }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return found
+}
+
+// ---------------------------------------------------------------------------
+// The groups servers asked for.
+
+// The group to send a share of first; 0 when nothing is known.
+pub fn groupOf(key: *const Key) -> u64 {
+    var found: u64 = 0
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < GROUPS {
+        const group: *Group = &groups()[index]
+        if group.*.order != 0 && same(&group.*.key, key) { found = group.*.group }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return found
+}
+
+pub fn keepGroup(key: *const Key, owner: u64, begun: u64, asked: u64) -> void {
+    sync.lockWord(&lock)
+    if unsafe { generations } == begun {
+        var chosen: usize = 0
+        var index: usize = 0
+        while index < GROUPS {
+            const group: *Group = &groups()[index]
+            if group.*.order != 0 && same(&group.*.key, key) {
+                chosen = index
+                break
+            }
+            if group.*.order < groups()[chosen].order { chosen = index }
+            index += 1
+        }
+        const group: *Group = &groups()[chosen]
+        group.*.key = key.*
+        group.*.owner = owner
+        group.*.order = nextOrder()
+        group.*.group = asked
+    }
+    sync.unlockWord(&lock)
+}

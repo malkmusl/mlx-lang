@@ -1,0 +1,420 @@
+// std.net.poll, std.net.race, std.net.dns and std.net.names against
+// sockets and a name server of the test's own.
+//
+// poll: a wait ended by wakeUp, once for many wakes; a place that waits
+// for nothing is never ready. race: an address that never answers costs
+// a quarter of a second and no more, one that refuses costs nothing,
+// the winner is said by its place; all of them refusing says so at once,
+// none answering ends at the timeout.
+//
+// dns, asked of a server on the loopback: A and AAAA together, in one
+// round trip; a server that never answers the AAAA question holds the
+// name up for the patience given and not for the timeout; answers with
+// another number, another name or another kind are passed over; a first
+// query that is lost is asked again; no such name and a server failure
+// are told apart, the second server asked after a failure; the TTL is
+// the shortest of the chain's records.
+//
+// names (where this process may have a resolv.conf of its own: a mount
+// namespace, as root; else said and left out): the second lookup asks
+// nobody, a name without an address is remembered too, a failure is not,
+// forget asks again, and eight threads that want one name ask once.
+// Exits 13 when every check holds, else the number of the first check
+// that failed.
+const std = @import("std")
+const net = @import("std.net")
+const dns = @import("std.net.dns")
+const poll = @import("std.net.poll")
+const race = @import("std.net.race")
+const names = @import("std.net.names")
+const thread = @import("std.thread")
+const process = std.linux.process
+const socket = std.linux.socket
+const event = std.linux.event
+
+fn now() -> usize { return std.time.monotonicNanoseconds() / 1000000 }
+
+// ---------------------------------------------------------------------------
+// The name server: its answer to a name says how often it was asked for
+// the name's A record (10.0.0.N).
+
+fn startsWith(text: []const u8, prefix: []const u8) -> bool {
+    if text.length < prefix.length { return false }
+    var i: usize = 0
+    while i < prefix.length {
+        if text[i] != prefix[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+const Asked = struct {
+    first: u8
+    second: u8
+    count: u8
+}
+
+fn serve(fd: isize) -> void {
+    var asked: [64]Asked = undefined
+    var known: usize = 0
+    while true {
+        var query: [512]u8 = undefined
+        const bytes: [*]u8 = &query
+        var peer: [28]u8 = undefined
+        const peerBytes: [*]u8 = &peer
+        var peerLength: u32 = 28
+        const got = unsafe { socket.receiveFrom(fd, bytes, 512, 0, @intFromPtr(peerBytes), @intFromPtr(&peerLength)) }
+        if got < 17 { continue }
+        const length = @intCast(usize, got)
+        // The first label, and the kind.
+        const label = query[13..13 + @intCast(usize, query[12])]
+        const six = query[length - 3] == 28
+        if startsWith(label, "stop") { return }
+        // (Counted by the name's first two letters.)
+        var at: usize = 0
+        while at < known && !(asked[at].first == label[0] && asked[at].second == label[1]) { at += 1 }
+        if at == known {
+            asked[at] = Asked.{ .first = label[0], .second = label[1], .count = 0 }
+            known += 1
+        }
+        if !six { asked[at].count += 1 }
+        const n = asked[at].count
+        if startsWith(label, "slow") && six { continue }
+        if startsWith(label, "lost") && n < 2 { continue }
+        if startsWith(label, "wait") { _ = std.time.sleepNanoseconds(150000000) }
+        var out: [512]u8 = undefined
+        const answer: [*]u8 = &out
+        var i: usize = 0
+        while i < length {
+            out[i] = query[i]
+            i += 1
+        }
+        out[2] = 0x81
+        out[3] = 0x80
+        var end = length
+        if startsWith(label, "none") {
+            out[3] = 0x83
+        } else if startsWith(label, "fail") {
+            out[3] = 0x82
+        } else {
+            if startsWith(label, "alias") {
+                // A CNAME good for 7 seconds to "x." and the name's rest.
+                out[7] = 1
+                const record = "\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x07\x00\x03\x01x\x00"
+                i = 0
+                while i < record.length {
+                    out[end] = record[i]
+                    end += 1
+                    i += 1
+                }
+                out[end] = 1
+                out[end + 1] = 120
+                out[end + 2] = 0
+                end += 3
+            } else {
+                out[end] = 0xc0
+                out[end + 1] = 0x0c
+                end += 2
+            }
+            out[7] += 1
+            const head = if six { "\x00\x1c\x00\x01\x00\x00\x01\x2c\x00\x10" } else { "\x00\x01\x00\x01\x00\x00\x01\x2c\x00\x04" }
+            i = 0
+            while i < 10 {
+                out[end] = head[i]
+                end += 1
+                i += 1
+            }
+            const room: usize = if six { 16 } else { 4 }
+            i = 0
+            while i < room {
+                out[end + i] = 0
+                i += 1
+            }
+            out[end] = if six { 0x20 } else { 10 }
+            out[end + room - 1] = n
+            end += room
+        }
+        const to = @intFromPtr(peerBytes)
+        if startsWith(label, "liar") {
+            // Another number, another name, another kind first.
+            out[0] = out[0] ^ 1
+            _ = unsafe { socket.sendTo(fd, answer, end, 0, to, @intCast(usize, peerLength)) }
+            out[0] = out[0] ^ 1
+            out[14] = out[14] ^ 1
+            _ = unsafe { socket.sendTo(fd, answer, end, 0, to, @intCast(usize, peerLength)) }
+            out[14] = out[14] ^ 1
+            out[length - 3] = 16
+            _ = unsafe { socket.sendTo(fd, answer, end, 0, to, @intCast(usize, peerLength)) }
+            out[length - 3] = if six { 28 } else { 1 }
+        }
+        _ = unsafe { socket.sendTo(fd, answer, end, 0, to, @intCast(usize, peerLength)) }
+    }
+}
+
+// A datagram socket at 127.0.0.LAST (PORT 0: one the system picks).
+fn serverAt(last: u8, port: u16, address: *net.Address) -> isize {
+    const fd = socket.open(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 0)
+    address.* = net.ipv4(127, 0, 0, last, port)
+    var raw: [28]u8 = undefined
+    const bytes: [*]u8 = &raw
+    const length = net.sockaddr(address, bytes)
+    if unsafe { socket.bind(fd, @intFromPtr(bytes), length) } < 0 { return -1 }
+    _ = net.localAddress(fd, address)
+    return fd
+}
+
+fn stop(address: *const net.Address) -> void {
+    var query: [512]u8 = undefined
+    const length = dns.writeQuery("stop.test", 1, 1, &query)
+    const fd = socket.open(socket.AF_INET, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC, 0)
+    var raw: [28]u8 = undefined
+    const bytes: [*]u8 = &raw
+    const size = net.sockaddr(address, bytes)
+    const from: [*]const u8 = &query
+    _ = unsafe { socket.sendTo(fd, from, length, 0, @intFromPtr(bytes), size) }
+    _ = socket.close(fd)
+}
+
+// ---------------------------------------------------------------------------
+
+fn polls() -> u8 {
+    var set: poll.Set = undefined
+    if !poll.init(&set, std.heap.allocator()) { return 1 }
+    var wake: poll.Wake = undefined
+    if !poll.wakeInit(&wake) { return 2 }
+    var round: usize = 0
+    while round < 3 {
+        set.clear()
+        const quiet = set.add(wake.receiver, false, false)
+        const at = set.add(wake.receiver, true, false)
+        if set.wait(0) != 0 || set.ready(at) { return 3 }
+        poll.wakeUp(&wake)
+        poll.wakeUp(&wake)
+        if set.wait(5000) != 1 || !set.ready(at) || set.ready(quiet) { return 4 }
+        poll.woken(&wake)
+        round += 1
+    }
+    poll.wakeFree(&wake)
+    poll.free(&set)
+    return 0
+}
+
+fn listening(backlog: usize, address: *net.Address) -> isize {
+    address.* = net.ipv4(127, 0, 0, 1, 0)
+    const fd = net.listen(address, backlog)
+    _ = net.localAddress(fd, address)
+    return fd
+}
+
+fn races() -> u8 {
+    var good: net.Address = undefined
+    var silent: net.Address = undefined
+    var refusing: net.Address = undefined
+    const listener = listening(16, &good)
+    // Refuses: a port that was one and is closed.
+    net.close(listening(1, &refusing))
+    // Never answers: a listener whose queue is full.
+    _ = listening(0, &silent)
+    var i: usize = 0
+    while i < 4 {
+        _ = net.connectBegin(&silent)
+        i += 1
+    }
+    _ = std.time.sleepNanoseconds(20000000)
+    var which: usize = 9
+    var addresses: [4]net.Address = [4]net.Address{ silent, refusing, good, silent }
+    var start = now()
+    var fd = race.connect(&addresses, 4, 10000, &which)
+    var took = now() - start
+    if fd < 0 || which != 2 { return 10 }
+    if took < 200 || took > 3000 { return 11 }
+    net.close(fd)
+    // It is a connection that blocks and carries bytes.
+    addresses[0] = refusing
+    addresses[1] = good
+    start = now()
+    fd = race.connect(&addresses, 2, 10000, &which)
+    took = now() - start
+    if fd < 0 || which != 1 || took > 200 { return 12 }
+    var peer: net.Address = undefined
+    net.close(net.accept(listener, &peer))
+    const other = net.accept(listener, &peer)
+    if !net.send(other, "hello") { return 14 }
+    var into: [8]u8 = undefined
+    const room: [*]u8 = &into
+    if net.receive(fd, room, 8) != 5 || net.receiveNow(fd, room, 8) != net.EAGAIN { return 15 }
+    net.close(other)
+    if !net.readable(fd, 5000) || net.receiveNow(fd, room, 8) != 0 { return 16 }
+    net.close(fd)
+    // All refuse; none answers.
+    addresses[1] = refusing
+    start = now()
+    if race.connect(&addresses, 2, 10000, &which) != net.ECONNREFUSED || now() - start > 200 { return 17 }
+    addresses[0] = silent
+    addresses[1] = silent
+    start = now()
+    if race.connect(&addresses, 2, 400, &which) != net.ETIMEDOUT { return 18 }
+    took = now() - start
+    if took < 390 || took > 3000 { return 19 }
+    net.close(listener)
+    return 0
+}
+
+const Found = struct {
+    addresses: [8]net.Address
+    count: usize
+    why: net.Lookup
+    ttl: u32
+    took: usize
+}
+
+fn ask(servers: [*]const net.Address, count: usize, name: []const u8, timeoutMs: isize, patienceMs: isize) -> Found {
+    var f: Found = undefined
+    f.why = net.Lookup.found
+    f.ttl = 0
+    var canonical: dns.Canonical = undefined
+    canonical.length = 0
+    const start = now()
+    f.count = dns.askServers(servers, count, name, 80, &f.addresses, 8, timeoutMs, patienceMs, &f.why, &canonical, &f.ttl)
+    f.took = now() - start
+    return f
+}
+
+fn servers() -> u8 {
+    var addresses: [2]net.Address = undefined
+    const fd = serverAt(1, 0, &addresses[0])
+    if fd < 0 { return 30 }
+    const pid = process.fork()
+    if pid == 0 {
+        // (It ends with the test: PR_SET_PDEATHSIG, SIGKILL.)
+        _ = unsafe { process.prctl(1, 9) }
+        serve(fd)
+        std.linux.exitGroup(0)
+    }
+    addresses[1] = addresses[0]
+    const six = dns.speaksIpv6()
+    const both: usize = if six { 2 } else { 1 }
+    var f = ask(&addresses, 1, "both.test", 5000, -1)
+    if f.count != both || f.addresses[0].bytes[0] != 10 || f.ttl != 300 || f.why != net.Lookup.found { return 31 }
+    if six && f.addresses[1].family != net.Family.ipv6 { return 32 }
+    // One of the two never answered: the patience, not the timeout.
+    f = ask(&addresses, 1, "slow.test", 5000, 50)
+    if f.count != 1 || f.took > 1500 { return 33 }
+    f = ask(&addresses, 1, "liar.test", 5000, 50)
+    if f.count != both || f.addresses[0].bytes[3] != 1 { return 34 }
+    // (Asked again after two fifths of the timeout.)
+    f = ask(&addresses, 1, "lost.test", 1000, 50)
+    if f.count == 0 || f.took < 350 || f.took > 990 { return 35 }
+    f = ask(&addresses, 1, "none.test", 5000, 50)
+    if f.count != 0 || f.why != net.Lookup.no_name || f.ttl == 0 { return 36 }
+    // A failure: both places of the list asked (it is the same server).
+    f = ask(&addresses, 2, "fail.test", 5000, 50)
+    if f.count != 0 || f.why != net.Lookup.unable || f.ttl != 0 { return 37 }
+    f = ask(&addresses, 1, "alias.test", 5000, -1)
+    if f.count != 0 && f.ttl != 7 { return 38 }
+    stop(&addresses[0])
+    var status: usize = 0
+    _ = process.waitProcess(pid, &status, 0)
+    _ = socket.close(fd)
+    // Nobody there.
+    f = ask(&addresses, 1, "both.test", 300, 50)
+    if f.count != 0 || f.why != net.Lookup.no_answer || f.took > 2000 { return 39 }
+    return 0
+}
+
+// The name server of this process alone: true when it may have one.
+fn ownResolver() -> bool {
+    // unshare(CLONE_NEWNS), then "/" made private, then a file over
+    // /etc/resolv.conf.
+    if unsafe { event.syscall1(272, 0x20000) } != 0 { return false }
+    const none = "none\0"
+    const root = "/\0"
+    if unsafe { event.syscall6(165, @intFromPtr(none.pointer), @intFromPtr(root.pointer), 0, 0x4000 | 0x40000, 0, 0) } != 0 { return false }
+    const path = "/tmp/mlx-822-resolv.conf\0"
+    const text = "nameserver 127.0.0.53\n"
+    if !std.fs.writeFile(path.pointer, text.pointer, text.length, 420) { return false }
+    const target = "/etc/resolv.conf\0"
+    const done = unsafe { event.syscall6(165, @intFromPtr(path.pointer), @intFromPtr(target.pointer), 0, 0x1000, 0, 0) } == 0
+    _ = std.fs.delete(path.pointer)
+    return done
+}
+
+fn number(name: []const u8, why: *net.Lookup) -> usize {
+    var found: [8]net.Address = undefined
+    const count = names.lookup(name, 443, &found, 8, 3000, why)
+    if count == 0 { return 0 }
+    return if found[0].port == 443 { @intCast(usize, found[0].bytes[3]) } else { 1000 }
+}
+
+fn one(argument: usize) -> void {
+    var why = net.Lookup.found
+    const into: *usize = unsafe { @ptrFromInt(*usize, argument) }
+    into.* = number("wait.test", &why)
+}
+
+fn remembered() -> u8 {
+    var address: net.Address = undefined
+    const fd = if ownResolver() { serverAt(53, 53, &address) } else { -1 }
+    if fd < 0 {
+        _ = std.io.eprintln("822: no name server of its own here, std.net.names left out")
+        return 0
+    }
+    const pid = process.fork()
+    if pid == 0 {
+        // (It ends with the test: PR_SET_PDEATHSIG, SIGKILL.)
+        _ = unsafe { process.prctl(1, 9) }
+        serve(fd)
+        std.linux.exitGroup(0)
+    }
+    var why = net.Lookup.found
+    if number("both.test", &why) != 1 || number("BOTH.test", &why) != 1 || number("both.test.", &why) != 1 { return 50 }
+    names.forget("both.test")
+    if number("both.test", &why) != 2 || number("both.test", &why) != 2 { return 51 }
+    if number("none.test", &why) != 0 || why != net.Lookup.no_name { return 52 }
+    const start = now()
+    if number("none.test", &why) != 0 || why != net.Lookup.no_name || now() - start > 100 { return 53 }
+    if number("fail.test", &why) != 0 || why != net.Lookup.unable { return 54 }
+    if number("127.0.0.9", &why) != 9 || number("localhost", &why) != 1 { return 55 }
+    // Eight at once.
+    var got: [8]usize = undefined
+    var running: [8]thread.RawThread = undefined
+    var i: usize = 0
+    while i < 8 {
+        got[i] = 0
+        if unsafe { thread.spawnRawInto(thread.Start.default(one, @intFromPtr(&got[i])), &running[i]) } != thread.Spawned.started { return 56 }
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        running[i].join()
+        i += 1
+    }
+    i = 0
+    while i < 8 {
+        if got[i] != 1 { return 57 }
+        i += 1
+    }
+    // More names than the table has places.
+    i = 0
+    while i < 200 {
+        var text: [16]u8 = undefined
+        text[0] = 122
+        text[1] = 122
+        text[2] = @intCast(u8, 97 + i / 26)
+        text[3] = @intCast(u8, 97 + i % 26)
+        if number(text[0..4], &why) == 0 { return 58 }
+        i += 1
+    }
+    stop(&address)
+    var status: usize = 0
+    _ = process.waitProcess(pid, &status, 0)
+    return 0
+}
+
+pub fn main() -> u8 {
+    var failed = polls()
+    if failed == 0 { failed = races() }
+    if failed == 0 { failed = servers() }
+    if failed == 0 { failed = remembered() }
+    return if failed == 0 { 13 } else { failed }
+}

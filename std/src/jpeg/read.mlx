@@ -173,7 +173,16 @@ pub const Derived = struct {
     valoffset: [18]i64
     lookup: [256]i32
     values: [256]u8
+    // For each 10-bit look-ahead that holds a code and the bits of its
+    // coefficient (0: it does not, or the code says a run of 16 zeros):
+    // how many bits the two take, bits 0..3; the code alone, 4..7; the
+    // zeros before the coefficient, 8..11; QUICK_END for a code without a
+    // coefficient; its value, 16..31.
+    quick: [1024]u32
 }
+
+const QUICK_BITS: u64 = 10
+const QUICK_END: u64 = 1 << 12
 
 pub const Component = struct {
     id: i32
@@ -199,10 +208,12 @@ pub const Component = struct {
     lastRowHeight: usize
     // The coefficients: blocks of 64 16-bit values, `blocksPerRow` to a
     // row (the width in blocks rounded up to the sampling factor) and
-    // `blockRows` rows.
+    // `blockRows` rows from `firstRow` on: the whole image's, or the
+    // current iMCU row's when the scan is decoded as rows are output.
     coefficients: usize
     blocksPerRow: usize
     blockRows: usize
+    firstRow: usize
 }
 
 pub const Decoder = struct {
@@ -367,15 +378,14 @@ pub fn release(d: *Decoder, address: usize, size: usize) -> void {
 // The block at ROW, COLUMN of component CI's coefficients.
 pub fn blockAt(d: *Decoder, ci: usize, row: usize, column: usize) -> usize {
     const c = &d.*.components[ci]
-    return c.*.coefficients + (row * c.*.blocksPerRow + column) * 128
+    return c.*.coefficients + ((row - c.*.firstRow) * c.*.blocksPerRow + column) * 128
 }
 
 // libjpeg's natural order, with 16 extra entries for a run that goes
 // past the end of a corrupt block.
-pub fn natural(k: usize) -> usize {
-    var order: [80]u8 = [80]u8{ 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63 }
-    return @intCast(usize, order[k])
-}
+const NATURAL: [80]u8 = [80]u8{ 0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63 }
+
+pub fn natural(k: usize) -> usize { return get8(@intFromPtr(&NATURAL) + k) }
 
 // ---------------------------------------------------------------------------
 // Messages
@@ -1453,7 +1463,9 @@ pub fn startDecoding(d: *Decoder, fullBuffer: bool) -> bool {
     while ci < d.*.numComponents {
         const c = &d.*.components[ci]
         c.*.blocksPerRow = roundUp(c.*.widthInBlocks, c.*.hSamp)
-        c.*.blockRows = roundUp(c.*.heightInBlocks, c.*.vSamp)
+        c.*.blockRows = c.*.vSamp
+        if fullBuffer { c.*.blockRows = roundUp(c.*.heightInBlocks, c.*.vSamp) }
+        c.*.firstRow = 0
         const size = c.*.blocksPerRow * c.*.blockRows * 128
         c.*.coefficients = allocate(d, size)
         if c.*.coefficients == 0 { return fail1(d, JERR_OUT_OF_MEMORY, 4) }
@@ -1468,33 +1480,40 @@ pub fn startDecoding(d: *Decoder, fullBuffer: bool) -> bool {
 // Decodes the rest of the current iMCU row's MCUs (where a suspension
 // left off); false when the data ran out (or an error).
 pub fn decodeIMCURow(d: *Decoder) -> bool {
+    // An MCU's blocks, and how far each is from the next MCU's.
     var blocks: [10]usize = undefined
+    var steps: [10]usize = undefined
     const view: [*]usize = &blocks
     while d.*.mcuVertOffset < d.*.mcuRowsPerIMCURow {
         const yoffset = d.*.mcuVertOffset
-        while d.*.mcuCtr < d.*.mcusPerRow {
-            const column = d.*.mcuCtr
-            var n: usize = 0
-            var i: usize = 0
-            while i < d.*.compsInScan {
-                const ci = d.*.scanComponents[i]
-                const c = &d.*.components[ci]
-                const startColumn = column * c.*.mcuWidth
-                var y: usize = 0
-                while y < c.*.mcuHeight {
-                    const row = d.*.inputIMCURow * c.*.vSamp + yoffset + y
-                    var x: usize = 0
-                    while x < c.*.mcuWidth {
-                        view[n] = blockAt(d, ci, row, startColumn + x)
-                        n += 1
-                        x += 1
-                    }
-                    y += 1
+        var n: usize = 0
+        var i: usize = 0
+        while i < d.*.compsInScan {
+            const ci = d.*.scanComponents[i]
+            const c = &d.*.components[ci]
+            const startColumn = d.*.mcuCtr * c.*.mcuWidth
+            var y: usize = 0
+            while y < c.*.mcuHeight {
+                const row = d.*.inputIMCURow * c.*.vSamp + yoffset + y
+                var x: usize = 0
+                while x < c.*.mcuWidth {
+                    view[n] = blockAt(d, ci, row, startColumn + x)
+                    steps[n] = 128 * c.*.mcuWidth
+                    n += 1
+                    x += 1
                 }
-                i += 1
+                y += 1
             }
+            i += 1
+        }
+        while d.*.mcuCtr < d.*.mcusPerRow {
             if !d.*.insufficientData { d.*.lastGoodIMCURow = d.*.inputIMCURow }
             if !decodeMCU(d, view) { return false }
+            i = 0
+            while i < n {
+                blocks[i] += steps[i]
+                i += 1
+            }
             d.*.mcuCtr += 1
         }
         d.*.mcuCtr = 0
@@ -1519,11 +1538,23 @@ pub fn decodeRow(d: *Decoder) -> i32 {
 pub fn finishIMCURow(d: *Decoder) -> i32 {
     d.*.inputIMCURow += 1
     if d.*.inputIMCURow < d.*.totalIMCURows {
+        if !d.*.fullBuffer { reuseRow(d) }
         startIMCURow(d)
         return ROW_COMPLETED
     }
     finishInputPass(d)
     return SCAN_COMPLETED
+}
+
+// The memory of the iMCU row output, for the next one.
+fn reuseRow(d: *Decoder) -> void {
+    var ci: usize = 0
+    while ci < d.*.numComponents {
+        const c = &d.*.components[ci]
+        c.*.firstRow += c.*.vSamp
+        zs.zero(c.*.coefficients, c.*.blocksPerRow * c.*.blockRows * 128)
+        ci += 1
+    }
 }
 
 // consume_data: one iMCU row of a scan into the whole-image arrays.
@@ -1697,8 +1728,56 @@ fn makeDerived(d: *Decoder, isDC: bool, number: usize) -> bool {
             i += 1
         }
     }
+    makeQuick(t, isDC)
     return true
 }
+
+fn makeQuick(t: *Derived, isDC: bool) -> void {
+    var i: usize = 0
+    while i < 1024 {
+        const bits = @intCast(u64, i)
+        const found = codeAt(t, bits << 10, 20)
+        const length = found >> 8
+        const symbol = found & 255
+        var zeros = symbol >> 4
+        const size = symbol & 15
+        if isDC { zeros = 0 }
+        var entry: u64 = 0
+        if length + size <= QUICK_BITS {
+            if size != 0 {
+                const value = extend(@intCast(i32, (bits >> (QUICK_BITS - length - size)) & ((@intCast(u64, 1) << size) - 1)), @intCast(i32, size))
+                entry = (@intCast(u64, @bitCast(u32, value) & 0xffff) << 16) | (zeros << 8) | (length << 4) | (length + size)
+            } else if isDC || zeros != 15 {
+                entry = QUICK_END | (zeros << 8) | (length << 4) | length
+            }
+        }
+        t.*.quick[i] = @intCast(u32, entry)
+        i += 1
+    }
+}
+
+// The code of table T that the top of BUFFER's LEFT bits (17 at least)
+// begin with: its symbol, and its length from bit 8 on. A code longer
+// than 16 bits is symbol 0 of length 17.
+fn codeAt(t: *Derived, buffer: u64, left: u64) -> u64 {
+    const look = @intCast(u64, t.*.lookup[@intCast(usize, (buffer >> (left - 8)) & 255)])
+    var length = look >> 8
+    if length <= 8 { return look }
+    while true {
+        const code = @intCast(i64, (buffer >> (left - length)) & ((@intCast(u64, 1) << length) - 1))
+        if code <= t.*.maxcode[@intCast(usize, length)] {
+            if length > 16 { return 17 << 8 }
+            return (length << 8) | @intCast(u64, t.*.values[@intCast(usize, (code + t.*.valoffset[@intCast(usize, length)]) & 255)])
+        }
+        length += 1
+    }
+    return 0
+}
+
+inline fn quickEntry(t: *Derived, buffer: u64, left: u64) -> u64 { return @intCast(u64, t.*.quick[@intCast(usize, (buffer >> (left - QUICK_BITS)) & 1023)]) }
+
+// Stores VALUE's low 16 bits as the coefficient K-th in zigzag order.
+inline fn place(block: usize, k: usize) -> *u16 { return unsafe { @ptrFromInt(*u16, block + 2 * get8(@intFromPtr(&NATURAL) + k)) } }
 
 // ---------------------------------------------------------------------------
 // Reading bits (jdhuff.c's jpeg_fill_bit_buffer and jpeg_huff_decode)
@@ -1754,6 +1833,38 @@ fn noMoreBytes(d: *Decoder, nbits: i32) -> void {
         d.*.getBuffer = d.*.getBuffer << @intCast(u64, MIN_GET_BITS - d.*.bitsLeft)
         d.*.bitsLeft = MIN_GET_BITS
     }
+}
+
+inline fn get64(address: usize) -> u64 { unsafe { return @ptrFromInt(*u64, address).* } }
+inline fn pairsTurned(value: u64) -> u64 { return ((value & 0x00ff00ff00ff00ff) << 8) | ((value >> 8) & 0x00ff00ff00ff00ff) }
+
+// What says that the bytes at a place cannot be taken all at once: one is
+// 0xff, or the data ends near.
+const NOT_PLAIN: u64 = 0xffffffffffffffff
+
+// The next six bytes, the first one highest.
+fn sixBytes(at: usize, end: usize) -> u64 {
+    if at + 8 > end { return NOT_PLAIN }
+    const word = get64(at)
+    if (((~word & 0xffffffffffff) -% 0x010101010101) & word & 0x808080808080) != 0 { return NOT_PLAIN }
+    const pairs = pairsTurned(word)
+    return ((pairs & 0xffff) << 32) | (pairs & 0xffff0000) | ((pairs >> 32) & 0xffff)
+}
+
+// The next eight.
+fn eightBytes(at: usize, end: usize) -> u64 {
+    if at + 8 > end { return NOT_PLAIN }
+    const word = get64(at)
+    if ((~word -% 0x0101010101010101) & word & 0x8080808080808080) != 0 { return NOT_PLAIN }
+    const pairs = pairsTurned(word)
+    return (pairs << 48) | ((pairs & 0xffff0000) << 16) | ((pairs >> 16) & 0xffff0000) | (pairs >> 48)
+}
+
+// Where the bytes end that may be taken at once: nowhere past a marker
+// or while bytes are to be skipped.
+fn plainEnd(d: *Decoder) -> usize {
+    if d.*.unreadMarker != 0 || d.*.skip != 0 { return 0 }
+    return d.*.data + d.*.length
 }
 
 inline fn checkBits(d: *Decoder, nbits: i32) -> bool {
@@ -1955,99 +2066,187 @@ fn fastFill(d: *Decoder) -> void {
     }
 }
 
-// HUFF_DECODE_FAST: a symbol (0 for a code longer than 16 bits).
-fn fastDecode(d: *Decoder, t: *Derived) -> i32 {
-    fastFill(d)
-    const look = t.*.lookup[@intCast(usize, peekBits(d, 8))]
-    var nb = look >> 8
-    d.*.bitsLeft -= nb
-    if nb <= 8 { return look & 255 }
-    var code = @intCast(i64, (d.*.getBuffer >> @intCast(u64, d.*.bitsLeft)) & ((@intCast(u64, 1) << @intCast(u64, nb)) - 1))
-    while code > t.*.maxcode[@intCast(usize, nb)] {
-        code = (code << 1) | @intCast(i64, getBits(d, 1))
-        nb += 1
-    }
-    if nb > 16 { return 0 }
-    return @intCast(i32, t.*.values[@intCast(usize, (code + t.*.valoffset[@intCast(usize, nb)]) & 255)])
-}
-
 // decode_mcu_fast: one MCU of a sequential scan, never suspending.
 fn decodeSequentialFast(d: *Decoder, blocks: [*]usize) -> void {
     var n: usize = 0
     while n < d.*.blocksInMCU {
-        const block = blocks[n]
         const ci = d.*.membership[n]
         const c = &d.*.components[d.*.scanComponents[ci]]
-        var s = fastDecode(d, &d.*.dcDerived[c.*.dcTable])
-        if s != 0 {
-            fastFill(d)
-            const r = getBits(d, s)
-            s = extend(r, s)
-        }
-        s = s +% d.*.lastDc[ci]
-        d.*.lastDc[ci] = s
-        setCoefficient(block, s)
-        const acTable = &d.*.acDerived[c.*.acTable]
-        var k: usize = 1
-        while k < 64 {
-            const symbol = fastDecode(d, acTable)
-            var r = symbol >> 4
-            s = symbol & 15
-            if s != 0 {
-                k += @intCast(usize, r)
-                fastFill(d)
-                r = getBits(d, s)
-                s = extend(r, s)
-                setCoefficient(block + natural(k) * 2, s)
-            } else {
-                if r != 15 { break }
-                k += 15
-            }
-            k += 1
-        }
+        fastBlock(d, blocks[n], &d.*.dcDerived[c.*.dcTable], &d.*.acDerived[c.*.acTable], ci)
         n += 1
     }
+}
+
+// One block of it. The bit buffer is filled where libjpeg-turbo fills it
+// (before a code and before a coefficient's bits, with 16 bits or fewer
+// left), so that a marker is met in the same MCU.
+fn fastBlock(d: *Decoder, block: usize, dc: *Derived, ac: *Derived, ci: usize) -> void {
+    const end = d.*.data + d.*.length
+    var buffer = d.*.getBuffer
+    var left = @intCast(u64, d.*.bitsLeft)
+    var at = d.*.data + d.*.cursor
+    var k: usize = 0
+    var table = dc
+    while k < 64 {
+        if left <= 16 {
+            const six = sixBytes(at, end)
+            if six != NOT_PLAIN {
+                buffer = (buffer << 48) | six
+                left += 48
+                at += 6
+            } else {
+                d.*.getBuffer = buffer
+                d.*.bitsLeft = @intCast(i32, left)
+                d.*.cursor = at - d.*.data
+                fastFill(d)
+                buffer = d.*.getBuffer
+                left = @intCast(u64, d.*.bitsLeft)
+                at = d.*.data + d.*.cursor
+            }
+        }
+        const entry = quickEntry(table, buffer, left)
+        var value: u64 = 0
+        if entry != 0 && left > 16 + ((entry >> 4) & 15) {
+            left -= entry & 15
+            if (entry & QUICK_END) != 0 && k != 0 { break }
+            k += @intCast(usize, (entry >> 8) & 15)
+            value = entry >> 16
+        } else {
+            const found = codeAt(table, buffer, left)
+            left -= found >> 8
+            const symbol = found & 255
+            const size = symbol & 15
+            if size != 0 {
+                if k != 0 { k += @intCast(usize, symbol >> 4) }
+                if left <= 16 {
+                    d.*.getBuffer = buffer
+                    d.*.bitsLeft = @intCast(i32, left)
+                    d.*.cursor = at - d.*.data
+                    fastFill(d)
+                    buffer = d.*.getBuffer
+                    left = @intCast(u64, d.*.bitsLeft)
+                    at = d.*.data + d.*.cursor
+                }
+                left -= size
+                value = @intCast(u64, @bitCast(u32, extend(@intCast(i32, (buffer >> left) & ((@intCast(u64, 1) << size) - 1)), @intCast(i32, size))) & 0xffff)
+            } else if k != 0 {
+                if symbol != 0xf0 { break }
+                k += 16
+                continue
+            }
+        }
+        if k == 0 {
+            // (The DC difference added in int arithmetic.)
+            const sum = @intCast(i32, @bitCast(i16, @intCast(u16, value))) +% d.*.lastDc[ci]
+            d.*.lastDc[ci] = sum
+            value = @intCast(u64, @bitCast(u32, sum) & 0xffff)
+            table = ac
+        }
+        place(block, k).* = @intCast(u16, value)
+        k += 1
+    }
+    d.*.getBuffer = buffer
+    d.*.bitsLeft = @intCast(i32, left)
+    d.*.cursor = at - d.*.data
 }
 
 fn decodeSequential(d: *Decoder, blocks: [*]usize) -> bool {
     var n: usize = 0
     while n < d.*.blocksInMCU {
-        const block = blocks[n]
         const ci = d.*.membership[n]
         const c = &d.*.components[d.*.scanComponents[ci]]
-        const dcTable = &d.*.dcDerived[c.*.dcTable]
-        const acTable = &d.*.acDerived[c.*.acTable]
-        var s: i32 = 0
-        if !huffDecode(d, dcTable, &s) { return false }
-        if s != 0 {
-            if !checkBits(d, s) { return false }
-            const r = getBits(d, s)
-            s = extend(r, s)
-        }
-        // The DC difference added in int arithmetic, kept as a JCOEF.
-        s = s +% d.*.lastDc[ci]
-        d.*.lastDc[ci] = s
-        setCoefficient(block, s)
-        var k: usize = 1
-        while k < 64 {
-            var symbol: i32 = 0
-            if !huffDecode(d, acTable, &symbol) { return false }
-            var r = symbol >> 4
-            s = symbol & 15
-            if s != 0 {
-                k += @intCast(usize, r)
-                if !checkBits(d, s) { return false }
-                r = getBits(d, s)
-                s = extend(r, s)
-                setCoefficient(block + natural(k) * 2, s)
-            } else {
-                if r != 15 { break }
-                k += 15
-            }
-            k += 1
-        }
+        if !carefulDC(d, blocks[n], &d.*.dcDerived[c.*.dcTable], ci) { return false }
+        if !carefulBand(d, blocks[n], &d.*.acDerived[c.*.acTable], 1, 63, 0) { return false }
         n += 1
     }
+    return true
+}
+
+fn carefulDC(d: *Decoder, block: usize, t: *Derived, ci: usize) -> bool {
+    var s: i32 = 0
+    if !huffDecode(d, t, &s) { return false }
+    if s != 0 {
+        if !checkBits(d, s) { return false }
+        const r = getBits(d, s)
+        s = extend(r, s)
+    }
+    // The DC difference added in int arithmetic, kept as a JCOEF.
+    s = s +% d.*.lastDc[ci]
+    d.*.lastDc[ci] = s
+    setCoefficient(block, s)
+    return true
+}
+
+// The coefficients FIRST to LAST of a block, times 2^SHIFT, up to its end
+// of block: a sequential scan's, or a progressive one's first look at
+// them, whose ends of block come in runs. The bit buffer is filled where
+// libjpeg fills it: before a code with fewer than 8 bits left, and before
+// a coefficient's bits when they are not all there.
+fn carefulBand(d: *Decoder, block: usize, t: *Derived, first: usize, last: usize, shift: u64) -> bool {
+    var end = plainEnd(d)
+    var buffer = d.*.getBuffer
+    var left = @intCast(u64, d.*.bitsLeft)
+    var at = d.*.data + d.*.cursor
+    var k = first
+    while k <= last {
+        if left < 8 {
+            const eight = eightBytes(at, end)
+            if eight != NOT_PLAIN {
+                const count = (64 - left) >> 3
+                buffer = ((buffer << (4 * count)) << (4 * count)) | (eight >> (64 - 8 * count))
+                left += 8 * count
+                at += @intCast(usize, count)
+            }
+        }
+        if left >= QUICK_BITS {
+            const entry = quickEntry(t, buffer, left)
+            if entry != 0 {
+                if (entry & QUICK_END) == 0 {
+                    left -= entry & 15
+                    k += @intCast(usize, (entry >> 8) & 15)
+                    place(block, k).* = @intCast(u16, ((entry >> 16) << shift) & 0xffff)
+                    k += 1
+                    continue
+                }
+                if (entry & 0xf00) == 0 || !d.*.progressive {
+                    left -= entry & 15
+                    break
+                }
+            }
+        }
+        // Anything else, by the reader's own steps.
+        d.*.getBuffer = buffer
+        d.*.bitsLeft = @intCast(i32, left)
+        d.*.cursor = at - d.*.data
+        var symbol: i32 = 0
+        if !huffDecode(d, t, &symbol) { return false }
+        const r = symbol >> 4
+        const s = symbol & 15
+        var ended = false
+        if s != 0 {
+            if !checkBits(d, s) { return false }
+            k += @intCast(usize, r)
+            const value = extend(getBits(d, s), s)
+            place(block, k).* = @intCast(u16, (@intCast(u64, @bitCast(u32, value)) << shift) & 0xffff)
+            k += 1
+        } else if r == 15 {
+            k += 16
+        } else {
+            if d.*.progressive && r != 0 {
+                if !checkBits(d, r) { return false }
+                d.*.eobrun = (@intCast(u32, 1) << @intCast(u32, r)) + @intCast(u32, getBits(d, r)) - 1
+            }
+            ended = true
+        }
+        buffer = d.*.getBuffer
+        left = @intCast(u64, d.*.bitsLeft)
+        at = d.*.data + d.*.cursor
+        end = plainEnd(d)
+        if ended { break }
+    }
+    d.*.getBuffer = buffer
+    d.*.bitsLeft = @intCast(i32, left)
+    d.*.cursor = at - d.*.data
     return true
 }
 
@@ -2145,36 +2344,9 @@ fn decodeACFirst(d: *Decoder, blocks: [*]usize) -> bool {
         d.*.eobrun -= 1
         return true
     }
-    const block = blocks[0]
+    if d.*.ss > d.*.se { return true }
     const t = &d.*.acDerived[d.*.components[d.*.scanComponents[0]].acTable]
-    var k = d.*.ss
-    while k <= d.*.se {
-        var symbol: i32 = 0
-        if !huffDecode(d, t, &symbol) { return false }
-        var r = symbol >> 4
-        var s = symbol & 15
-        if s != 0 {
-            k += r
-            if !checkBits(d, s) { return false }
-            r = getBits(d, s)
-            s = extend(r, s)
-            setCoefficient(block + natural(@intCast(usize, k)) * 2, @intCast(i32, (@bitCast(u64, @intCast(i64, s)) << @intCast(u64, d.*.al)) & 0xffff))
-        } else {
-            if r == 15 {
-                k += 15
-            } else {
-                var run: u32 = @intCast(u32, 1) << @intCast(u32, r)
-                if r != 0 {
-                    if !checkBits(d, r) { return false }
-                    run += @intCast(u32, getBits(d, r))
-                }
-                d.*.eobrun = run - 1
-                break
-            }
-        }
-        k += 1
-    }
-    return true
+    return carefulBand(d, blocks[0], t, @intCast(usize, d.*.ss), @intCast(usize, d.*.se), @intCast(u64, d.*.al))
 }
 
 fn decodeDCRefine(d: *Decoder, blocks: [*]usize) -> bool {
@@ -2188,37 +2360,80 @@ fn decodeDCRefine(d: *Decoder, blocks: [*]usize) -> bool {
     return true
 }
 
-// A correction bit for the nonzero coefficient at ADDRESS.
-fn refine(d: *Decoder, address: usize, p1: i32, m1: i32) -> bool {
-    if !checkBits(d, 1) { return false }
-    if getBits(d, 1) != 0 {
-        const value = coefficient(address)
-        if (value & p1) == 0 {
-            if value >= 0 { setCoefficient(address, value +% p1) } else { setCoefficient(address, value +% m1) }
+// The corrections of a refinement: a bit for each nonzero coefficient
+// from K on, passing ZEROS coefficients that are zero; the index of the
+// one after them, or past LAST, or NO_BITS when the data ran out.
+const NO_BITS: usize = 1000
+
+fn refineFrom(d: *Decoder, block: usize, from: usize, last: usize, zeros: usize) -> usize {
+    var end = plainEnd(d)
+    const p1 = @intCast(u64, 1) << @intCast(u64, d.*.al)
+    var buffer = d.*.getBuffer
+    var left = @intCast(u64, d.*.bitsLeft)
+    var at = d.*.data + d.*.cursor
+    var k = from
+    var passed: usize = 0
+    while k <= last {
+        const position = place(block, k)
+        const value = @intCast(u64, position.*)
+        if value == 0 {
+            if passed == zeros { break }
+            passed += 1
+            k += 1
+            continue
         }
+        if left == 0 {
+            const eight = eightBytes(at, end)
+            if eight != NOT_PLAIN {
+                buffer = eight
+                left = 64
+                at += 8
+            } else {
+                d.*.getBuffer = buffer
+                d.*.bitsLeft = 0
+                d.*.cursor = at - d.*.data
+                if !fillBits(d, 1) { return NO_BITS }
+                buffer = d.*.getBuffer
+                left = @intCast(u64, d.*.bitsLeft)
+                at = d.*.data + d.*.cursor
+                end = plainEnd(d)
+            }
+        }
+        left -= 1
+        if ((buffer >> left) & 1) != 0 && (value & p1) == 0 {
+            if value < 0x8000 { position.* = @intCast(u16, (value + p1) & 0xffff) } else { position.* = @intCast(u16, (value -% p1) & 0xffff) }
+        }
+        k += 1
     }
-    return true
+    d.*.getBuffer = buffer
+    d.*.bitsLeft = @intCast(i32, left)
+    d.*.cursor = at - d.*.data
+    return k
 }
 
 fn decodeACRefine(d: *Decoder, blocks: [*]usize) -> bool {
     const p1 = @intCast(i32, 1) << @intCast(u32, d.*.al)
-    const m1 = 0 - p1
     const block = blocks[0]
     const t = &d.*.acDerived[d.*.components[d.*.scanComponents[0]].acTable]
     // Coefficients made nonzero by this MCU, zeroed again on suspension.
     var newPositions: [64]usize = undefined
     var count: usize = 0
     var run = d.*.eobrun
-    var k = d.*.ss
+    if d.*.ss > d.*.se {
+        if run > 0 { d.*.eobrun = run - 1 }
+        return true
+    }
+    var k = @intCast(usize, d.*.ss)
+    const last = @intCast(usize, d.*.se)
     var ok = true
     if run == 0 {
-        while k <= d.*.se {
+        while k <= last {
             var symbol: i32 = 0
             if !huffDecode(d, t, &symbol) {
                 ok = false
                 break
             }
-            var r = symbol >> 4
+            const r = symbol >> 4
             var s = symbol & 15
             if s != 0 {
                 if s != 1 { warn(d, JWRN_HUFF_BAD_CODE) }
@@ -2226,7 +2441,7 @@ fn decodeACRefine(d: *Decoder, blocks: [*]usize) -> bool {
                     ok = false
                     break
                 }
-                if getBits(d, 1) != 0 { s = p1 } else { s = m1 }
+                if getBits(d, 1) != 0 { s = p1 } else { s = 0 - p1 }
             } else if r != 15 {
                 run = @intCast(u32, 1) << @intCast(u32, r)
                 if r != 0 {
@@ -2240,22 +2455,13 @@ fn decodeACRefine(d: *Decoder, blocks: [*]usize) -> bool {
             }
             // Corrections for the nonzero coefficients passed, and R zero
             // ones skipped before the new one.
-            while k <= d.*.se {
-                const address = block + natural(@intCast(usize, k)) * 2
-                if coefficient(address) != 0 {
-                    if !refine(d, address, p1, m1) {
-                        ok = false
-                        break
-                    }
-                } else {
-                    r -= 1
-                    if r < 0 { break }
-                }
-                k += 1
+            k = refineFrom(d, block, k, last, @intCast(usize, r))
+            if k == NO_BITS {
+                ok = false
+                break
             }
-            if !ok { break }
             if s != 0 {
-                const position = natural(@intCast(usize, k))
+                const position = natural(k)
                 setCoefficient(block + position * 2, s)
                 newPositions[count] = position
                 count += 1
@@ -2265,16 +2471,7 @@ fn decodeACRefine(d: *Decoder, blocks: [*]usize) -> bool {
     }
     if ok && run > 0 {
         // The rest of the band: corrections only.
-        while k <= d.*.se {
-            const address = block + natural(@intCast(usize, k)) * 2
-            if coefficient(address) != 0 {
-                if !refine(d, address, p1, m1) {
-                    ok = false
-                    break
-                }
-            }
-            k += 1
-        }
+        if k <= last && refineFrom(d, block, k, last, 64) == NO_BITS { ok = false }
         if ok { run -= 1 }
     }
     if !ok {
