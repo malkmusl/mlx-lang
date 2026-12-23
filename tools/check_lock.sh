@@ -74,10 +74,13 @@ forger_pid=$!
 for _ in $(seq 1 50); do grep -q '^forger: watching$' "$work/forger.log" 2> /dev/null && break; sleep 0.1; done
 grep -q '^forger: watching$' "$work/forger.log" || { cat "$work/forger.log" >&2; exit 1; }
 
+# (The light picture is taken well after the change: drawn on a processor
+# that others use too, the colours' fade takes its seconds, and the picture
+# is held against the one after the refused password.)
 cat > "$work/lock.script" <<SCRIPT
 wait 2500
 shot $work/dark.ppm
-wait 2200
+wait 5200
 shot $work/light.ppm
 type wrong
 enter
