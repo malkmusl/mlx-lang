@@ -5,7 +5,8 @@
 //
 //     webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test]
 //                  [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]...
-//                  [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL
+//                  [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]] [--png-before OUT.png]]
+//                  [--evaluate SCRIPT OUT] [--paint-times N] FILE|URL
 //
 // A Page of the port's clients (MlxFrameLoaderClient, the port's platform
 // strategies and loader; WebCore's empty clients for the rest) with a main
@@ -81,6 +82,15 @@
 // differs by more than CHANNEL (2 by default); more than PIXELS such
 // pixels (0 by default) make the exit status 3. The count and the largest
 // difference go to standard error.
+//
+// What the automatic dark mode's check and bench ask (PORT.md, "Forced
+// dark mode"; tools/check_webkit_mlx_dark.sh): --png-before paints the
+// page as it is into a PNG first and then --png's, darkened, from the same
+// layout; --evaluate runs the file SCRIPT in the page after that and
+// writes the text it gives into OUT (where the page's texts, pictures and
+// boxes are); --paint-times N paints the whole view N times as it is and N
+// times darkened, in turn, and writes the medians to standard error
+// ("paint times: before A ms, dark B ms, N each; first dark C ms").
 //
 // Built by ./mlx build webkit-mlx-webcore-dump (mlx-out/webkit/mlx/bin);
 // tools/check_webkit_mlx_layout.sh runs it on WebKit's layout tests.
@@ -186,7 +196,7 @@ static void dumpInlineBoxes(const RenderElement& root)
 
 static int usage()
 {
-    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]]] FILE|URL\n");
+    fprintf(stderr, "usage: webcore-dump [--font FILE]... [--size WIDTHxHEIGHT] [--no-script] [--subpixel] [--boxes] [--text] [--wait-title TITLE] [--timeout SECONDS] [--dark [--force-dark]] [--no-compositing] [--layers] [--scheme NAME] [--profile DIR] [--test] [--downloads DIR [--download-pause-at BYTES] [--download-cancel-at BYTES]] [--upload PATH]... [--png OUT.png [--reference REF.png [--tolerance CHANNEL] [--allow PIXELS]] [--png-before OUT.png]] [--evaluate SCRIPT OUT] [--paint-times N] FILE|URL\n");
     return 2;
 }
 
@@ -225,6 +235,51 @@ static bool paintView(LocalFrame& frame, IntSize size, uint32_t* pixels, bool fo
     GraphicsContextSkia context(*surface->getCanvas(), RenderingMode::Unaccelerated, RenderingPurpose::Snapshot);
     view->paint(context, IntRect({ }, size));
     return true;
+}
+
+// --paint-times: the view painted whole N times as it is and N times
+// darkened, in turn (each change of setForcedDark paints every layer
+// again), the medians to standard error.
+static void timePaints(LocalFrame& frame, IntSize size, uint32_t* pixels, int count, MlxLayerTreeHost* host)
+{
+    Vector<double> times[2];
+    paintView(frame, size, pixels, false, host);
+    double first = 0;
+    for (int i = 0; i < count * 2; ++i) {
+        bool dark = !(i & 1);
+        auto start = MonotonicTime::now();
+        paintView(frame, size, pixels, dark, host);
+        double took = (MonotonicTime::now() - start).milliseconds();
+        if (!i)
+            first = took;
+        times[dark].append(took);
+    }
+    for (auto& series : times)
+        std::sort(series.begin(), series.end());
+    fprintf(stderr, "webcore-dump: paint times: before %.2f ms, dark %.2f ms, %d each; first dark %.2f ms\n", times[0][count / 2], times[1][count / 2], count, first);
+}
+
+// --evaluate: the script in the file SCRIPT run in the page, the text it
+// gives written into OUT.
+static bool evaluateInto(LocalFrame& frame, const char* script, const char* out)
+{
+    auto source = FileSystem::readEntireFile(String::fromUTF8(script));
+    auto* globalObject = frame.script().globalObject(mainThreadNormalWorldSingleton());
+    if (!source || !globalObject)
+        return false;
+    CString text;
+    {
+        JSC::JSLockHolder lock(globalObject->vm());
+        auto value = frame.script().executeScriptIgnoringException(String::fromUTF8(source->span()), JSC::SourceTaintedOrigin::Untainted);
+        if (!value || !value.isString())
+            return false;
+        text = value.toWTFString(globalObject).utf8();
+    }
+    FILE* file = fopen(out, "wb");
+    if (!file)
+        return false;
+    bool written = fwrite(text.data(), 1, text.length(), file) == text.length();
+    return !fclose(file) && written;
 }
 
 // The pixels that differ from the PNG at PATH by more than TOLERANCE in a
@@ -770,6 +825,10 @@ int main(int argc, char** argv)
     bool layers = false;
     const char* waitTitle = nullptr;
     const char* pngPath = nullptr;
+    const char* beforePath = nullptr;
+    const char* evaluatePath = nullptr;
+    const char* evaluatedPath = nullptr;
+    int paintTimes = 0;
     const char* referencePath = nullptr;
     int tolerance = 2;
     long allowed = 0;
@@ -808,6 +867,13 @@ int main(int argc, char** argv)
             layers = true;
         else if (!strcmp(argv[i], "--png") && i + 1 < argc)
             pngPath = argv[++i];
+        else if (!strcmp(argv[i], "--png-before") && i + 1 < argc)
+            beforePath = argv[++i];
+        else if (!strcmp(argv[i], "--evaluate") && i + 2 < argc) {
+            evaluatePath = argv[++i];
+            evaluatedPath = argv[++i];
+        } else if (!strcmp(argv[i], "--paint-times") && i + 1 < argc)
+            paintTimes = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--reference") && i + 1 < argc)
             referencePath = argv[++i];
         else if (!strcmp(argv[i], "--tolerance") && i + 1 < argc)
@@ -1038,6 +1104,10 @@ int main(int argc, char** argv)
         fflush(stdout);
         if (pngPath) {
             auto pixels = std::make_unique<uint32_t[]>(static_cast<size_t>(viewSize.width()) * viewSize.height());
+            if (beforePath && (!paintView(*run.frame, viewSize, pixels.get(), false, hostOf(*page)) || !mlxweb_image_write_png(beforePath, pixels.get(), viewSize.width(), viewSize.height(), viewSize.width(), 0))) {
+                fprintf(stderr, "webcore-dump: cannot paint the view into %s\n", beforePath);
+                status = 1;
+            }
             if (!paintView(*run.frame, viewSize, pixels.get(), dark && forceDark, hostOf(*page)) || !mlxweb_image_write_png(pngPath, pixels.get(), viewSize.width(), viewSize.height(), viewSize.width(), 0)) {
                 fprintf(stderr, "webcore-dump: cannot paint the view into %s\n", pngPath);
                 status = 1;
@@ -1052,6 +1122,12 @@ int main(int argc, char** argv)
                     if (differing > allowed)
                         status = 3;
                 }
+            }
+            if (paintTimes > 0)
+                timePaints(*run.frame, viewSize, pixels.get(), paintTimes, hostOf(*page));
+            if (evaluatePath && !evaluateInto(*run.frame, evaluatePath, evaluatedPath)) {
+                fprintf(stderr, "webcore-dump: %s gave no text for %s\n", evaluatePath, evaluatedPath);
+                status = 1;
             }
         }
         mainClient->setLoadFinishedCallback(nullptr);
