@@ -321,6 +321,13 @@ const INLINED_PLACE: usize = 32
 // An alias of a pointer parameter's value (`tmp = this`), not of a
 // local's storage: settled when the parameter is bound (inlineCall).
 const ALIAS_OF_POINTER: usize = 64
+// An alias given another value too (not only read as a value): what it
+// points to is not one local all along.
+const ALIAS_REBOUND: usize = 128
+// The aliases taken from another's target (`tmp = &*p`, p an alias of x:
+// tmp one of x too), cells of (tmp, p, next): they hold only while that
+// one points to nothing else (dropDerivedAliases).
+var derivedAliases: usize = 0 // (per run)
 var localCapacity: usize = 0 // (per run)
 var scratchMark: usize = 0 // (per run)
 // Inlining (MLX_CC_INLINE=0, -fno-inline: off): a call of a small function
@@ -1003,8 +1010,8 @@ fn isSetjmpCall(n: usize) -> bool {
     return base.same(name, "setjmp") || base.same(name, "_setjmp") || base.same(name, "sigsetjmp") || base.same(name, "__sigsetjmp") || base.same(name, "vfork") || base.same(name, "getcontext") || base.same(name, "savectx")
 }
 
-// The local `x` of `&x` (under casts between pointer types), else 0.
-fn addressedLocal(n: usize) -> usize {
+// The pointer `n` is or points through, without its casts and `&*`.
+fn pointerSource(n: usize) -> usize {
     var e = n
     while true {
         if ast.kindOf(e) == ast.CAST && (types.kind(ast.typeOf(e)) == types.PTR || types.kind(ast.typeOf(e)) == types.REF) {
@@ -1016,8 +1023,15 @@ fn addressedLocal(n: usize) -> usize {
             break
         }
     }
-    // (A pointer that is an alias of a local: that local.)
-    if ast.kindOf(e) == ast.VAR && hasLocalInfo(ast.node(e).*.variable) && localKind(ast.node(e).*.variable) == LOCAL_ALIAS && localFlag(localValue(ast.node(e).*.variable)) & PARAMETER == 0 { return localValue(ast.node(e).*.variable) }
+    return e
+}
+
+// The local `x` of `&x` (under casts between pointer types), else 0.
+fn addressedLocal(n: usize) -> usize {
+    const e = pointerSource(n)
+    // (A pointer that is an alias of a local, and was given nothing else
+    // so far (`T *p = &x; p = &y;`): that local.)
+    if ast.kindOf(e) == ast.VAR && hasLocalInfo(ast.node(e).*.variable) && localKind(ast.node(e).*.variable) == LOCAL_ALIAS && localFlag(ast.node(e).*.variable) & (ALIAS_REBOUND | ADDRESSED) == 0 && localFlag(localValue(ast.node(e).*.variable)) & PARAMETER == 0 { return localValue(ast.node(e).*.variable) }
     if ast.kindOf(e) != ast.ADDR || ast.kindOf(ast.node(e).*.lhs) != ast.VAR { return 0 }
     const x = ast.node(ast.node(e).*.lhs).*.variable
     if !hasLocalInfo(x) { return 0 }
@@ -1113,14 +1127,16 @@ fn check(n: usize) -> bool {
                     // pointer parameter, then `bytes++`) it is no more, and
                     // it becomes none later.)
                     if hasLocalInfo(x) {
-                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
+                        if localKind(x) == LOCAL_ALIAS { breakAlias(x, ALIAS_BROKEN | ALIAS_REBOUND, "stored to through an alias") } else { setLocalFlag(x, ALIAS_STORE) }
                     }
                     setLocalFlag(t, ALIAS_STORE)
                     base.put8(localKinds + localIndex(t), LOCAL_ALIAS)
                     base.putWord(localValues + localIndex(t) * 8, x)
+                    const source = pointerSource(rhs)
+                    if ast.kindOf(source) == ast.VAR { noteDerivedAlias(t, ast.node(source).*.variable) }
                     return true
                 }
-                breakAlias(t, ALIAS_BROKEN, "a second alias")
+                breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "a second alias")
                 breakAlias(x, ADDRESSED | ALIAS_BROKEN, "a second alias of it")
                 return true
             }
@@ -1140,7 +1156,7 @@ fn check(n: usize) -> bool {
                     return true
                 }
             }
-            breakAlias(t, ALIAS_BROKEN, "stored to")
+            breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "stored to")
             return check(rhs)
         }
         if ast.kindOf(lhs) == ast.DEREF && ast.kindOf(ast.node(lhs).*.lhs) == ast.VAR {
@@ -1221,6 +1237,7 @@ fn check(n: usize) -> bool {
 // their tables.
 fn indexLocals(fn_obj: usize) -> void {
     localCount = 0
+    derivedAliases = 0
     var local = ast.obj(fn_obj).*.locals
     while local != 0 {
         if ast.obj(local).*.isLocal { localCount += 1 }
@@ -1307,6 +1324,7 @@ fn isSlotLocal(o: usize) -> bool {
 
 // After the walk: the aliases that held, the slots, the rest in memory.
 fn classifyLocals(fn_obj: usize) -> void {
+    dropDerivedAliases()
     var index: usize = 0
     while index < localCount {
         const kind = base.get8(localKinds + index)
@@ -3186,6 +3204,7 @@ fn numberInlined(o: usize, flags: usize) -> void {
 // After the body's check: the aliases that did not hold, the slots (fresh
 // at every site) and the places of this frame for the rest.
 fn classifyInlined(d: usize) -> void {
+    dropDerivedAliases()
     var index: usize = 0
     while index < localCount {
         if base.get8(localKinds + index) == LOCAL_ALIAS && base.getWord(localFlags + index * 8) & ALIAS_BROKEN != 0 {
@@ -3257,6 +3276,7 @@ fn inlineCall(n: usize) -> (bool, usize) {
         if trace && f.*.isAlwaysInline { traceRefusal(f, reasonName(unsupportedReason)) }
         unsupportedReason = savedReason
         inlineResultUnused = savedUnused
+        derivedAliases = 0
         f.*.beingInlined = false
         return -> (false, 0)
     }
@@ -3475,6 +3495,35 @@ fn pointerCopied(n: usize) -> usize {
 fn breakAlias(o: usize, flags: usize, why: []const u8) -> void {
     if trace && hasLocalInfo(o) { base.say(base.join("lir:   no alias for ", base.join(base.nameOf(ast.obj(o).*.name), base.join(": ", base.join(why, "\n"))))) }
     setLocalFlag(o, flags)
+}
+
+fn noteDerivedAlias(t: usize, from: usize) -> void {
+    const cell = base.scratch(24)
+    base.putWord(cell, t)
+    base.putWord(cell + 8, from)
+    base.putWord(cell + 16, derivedAliases)
+    derivedAliases = cell
+}
+
+// After a body's walk: the aliases taken from one that the walk found
+// given another value later (`T *p = &x; while (...) { *p += 1; p = q; }`)
+// do not hold either.
+fn dropDerivedAliases() -> void {
+    var changed = derivedAliases != 0
+    while changed {
+        changed = false
+        var cell = derivedAliases
+        while cell != 0 {
+            const t = base.getWord(cell)
+            const from = localFlag(base.getWord(cell + 8))
+            if from & (ALIAS_REBOUND | ADDRESSED) != 0 && localFlag(t) & ALIAS_REBOUND == 0 {
+                breakAlias(t, ALIAS_BROKEN | ALIAS_REBOUND, "from an alias given another value")
+                changed = true
+            }
+            cell = base.getWord(cell + 16)
+        }
+    }
+    derivedAliases = 0
 }
 
 // The LIR symbol of the name `id`.
