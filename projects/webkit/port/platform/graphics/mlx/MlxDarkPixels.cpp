@@ -312,6 +312,9 @@ static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixe
         return MlxDarkNature::Drawing;
     if (alone && look.paperShare > 0.9f && look.plain > 0.98f && look.colors <= 12 && look.dark > 0.6f && look.edges > 0.2f && look.modelled < 0.15f)
         return MlxDarkNature::Drawing;
+    // Small writing in a soft grey ("search by ..."): all rims.
+    if (alone && pixels.height <= 64 && look.deep <= 0.1f && look.edges > 0.55f && look.paperShare > 0.6f && look.colors <= 24 && look.colored < 0.05f && look.dark > 0.2f)
+        return MlxDarkNature::Drawing;
     if (alone && look.modelled > 0.6f && look.flat < 0.15f) {
         // Heavy ink, half of it all (a comic's page): a negative of it is
         // worse than its white.
@@ -792,12 +795,27 @@ MlxDarkLook mlxLookAtPixels(const MlxDarkPixels& pixels)
 
 // --- The recipe ------------------------------------------------------------
 
+// How far a colour's channels are from each other.
+static inline int spanOf(uint32_t rgb)
+{
+    int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+    return std::max(r, std::max(g, b)) - std::min(r, std::min(g, b));
+}
+
 static inline int apart(uint32_t one, uint32_t other)
 {
     int r = std::abs(static_cast<int>((one >> 16) & 255) - static_cast<int>((other >> 16) & 255));
     int g = std::abs(static_cast<int>((one >> 8) & 255) - static_cast<int>((other >> 8) & 255));
     int b = std::abs(static_cast<int>(one & 255) - static_cast<int>(other & 255));
     return std::max(r, std::max(g, b));
+}
+
+// How the colours of two words (0xRRGGBB) stand out from each other (WCAG).
+static float contrast(uint32_t one, uint32_t other)
+{
+    auto luminance = [](uint32_t rgb) { return 0.2126f * lightness().linear((rgb >> 16) & 255) + 0.7152f * lightness().linear((rgb >> 8) & 255) + 0.0722f * lightness().linear(rgb & 255); };
+    float a = luminance(one) + 0.05f, b = luminance(other) + 0.05f;
+    return std::max(a, b) / std::min(a, b);
 }
 
 // Dark writing or lines beside what is there else.
@@ -859,6 +877,10 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
             // Pale on the pale page: as faint on the dark one.
             recipe.way = Way::Darken;
             recipe.color = setting.meanAsGround;
+        } else if (look.spread < 0.05f && look.lightness > 0.78f && look.dark < 0.005f && spanOf(recipe.mean) <= 64 && contrast(recipe.mean, setting.authorGround) < 1.8f) {
+            // Pale lines, hardly more than seen (circles behind a headline).
+            recipe.way = Way::Darken;
+            recipe.color = setting.meanAsLine;
         } else if (look.dark > (setting.part ? 0.005f : 0.06f) || (look.dark > 0.005f && isWritten(look)))
             recipe.way = Way::Lift;
         break;

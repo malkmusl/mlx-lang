@@ -685,6 +685,30 @@ static void icons()
         }
     }
     expect(!brighter, "a logo without soft edges: no white rim", brighter, 0);
+
+    // "Search by ..." in small soft grey letters on white: a line of writing,
+    // whose holes are not white things.
+    auto small = made(100, 26, SK_ColorWHITE, [](SkCanvas& canvas) { write(canvas, "ROOPLE", 6.4f, 7.3f, 9, 0xff6a6d72, 0.1f); write(canvas, "HEKA", 62.6f, 9.2f, 7, 0xff6a6d72, 0.1f); });
+    shown = judged("writing-small-grey", small, { Kind::Turn });
+    float hole = 0;
+    for (int y = 0; y < 26; ++y) {
+        for (int x = 0; x < 100; ++x) {
+            if (contrast(small->isOpaque() ? copyOf(*small).getColor(x, y) : 0, SK_ColorWHITE) < 1.05f)
+                hole = std::max(hole, contrast(shown.at(x, y), darkGround));
+        }
+    }
+    expect(hole < 1.2f, "small writing: its holes are the ground", hole, 1.2);
+
+    // Pale circles behind a headline: as pale on the dark page.
+    auto circles = made(240, 240, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        canvas.drawCircle(100, 120, 80, ink(0xffbec2da, 2));
+        canvas.drawCircle(140, 120, 70, ink(0xffb9d8f8, 2));
+    });
+    shown = judged("circles-pale", circles, { Kind::Darken });
+    float most = 0;
+    for (int x = 0; x < 240; ++x)
+        most = std::max(most, contrast(shown.at(x, 120), darkGround));
+    expect(most > 1.15f && most < 2.2f, "pale circles are seen, and pale", most, 2.2);
 }
 
 static void drawings()

@@ -292,7 +292,9 @@ static MlxDarkSetting settingOf(const MlxDarkLook& look, const MlxDarkImagePlace
     setting.turned = true;
     setting.authorGround = wordOf(place.authorGround);
     setting.ground = wordOf(place.ground);
-    setting.meanAsGround = wordOf(mlxDarkColor({ look.mean[0], look.mean[1], look.mean[2], 1 }, MlxDarkRole::Section, place.authorGround, place.ground));
+    const SkColor4f mean { look.mean[0], look.mean[1], look.mean[2], 1 };
+    setting.meanAsGround = wordOf(mlxDarkColor(mean, MlxDarkRole::Section, place.authorGround, place.ground));
+    setting.meanAsLine = wordOf(mlxDarkColor(mean, MlxDarkRole::Line, place.authorGround, place.ground));
     return setting;
 }
 

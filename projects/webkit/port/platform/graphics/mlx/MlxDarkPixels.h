@@ -102,6 +102,8 @@ struct MlxDarkSetting {
     uint32_t ground { 0x1a1c24 };
     // What the picture's mean colour becomes as a ground (0xRRGGBB).
     uint32_t meanAsGround { 0x1a1c24 };
+    // And what it becomes as a line on it.
+    uint32_t meanAsLine { 0x3a3d47 };
 };
 
 // What becomes of its pixels.
