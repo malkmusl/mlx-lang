@@ -487,6 +487,8 @@ static void films()
         paint.setAntiAlias(true);
         paint.setColor(0x40FFFFFF);
         canvas.drawPath(SkPathBuilder().moveTo(-20, -10).lineTo(620, -10).quadTo(620, 90, 500, 90).lineTo(100, 90).quadTo(-20, 90, -20, -10).close().detach(), paint);
+        // (A shop's menu lies on it, at some places of its way.)
+        text(canvas, 420, 30, 15, black);
         fill(canvas, piece, box(20, 120, 240, 60), 0x90FFFFFF);
         text(canvas, 40, 150, 15, black);
     });
@@ -495,6 +497,30 @@ static void films()
     auto covered = tone(page.at(350, 85)), tint = tone(page.at(280, 150)), both = tone(page.at(350, 40));
     expect(covered.distance(tone(bare)) < 0.004f && both.distance(tone(bare)) > 0.01f && both.chroma() > tone(bare).chroma(), "a wave under it is still one", both.l, tone(bare).l);
     expect(tone(page.at(230, 130)).distance(tint) > 0.03f && tone(page.at(230, 130)).l < 0.35f, "a light card with words on a wave is a card", tone(page.at(230, 130)).l, tint.l);
+
+    // What lies on the film, with its middle beside the wave, lies on the page:
+    // its shade does not change as the film moves beneath it.
+    SkColor strips[3];
+    for (int at = 0; at < 3; ++at) {
+        Page moving(1280, 400);
+        moving.paint([&](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 1280, 400), white);
+            fill(canvas, piece, box(0, 0, 400, 80), 0x59C9B6DE);
+            if (at) {
+                SkPaint paint;
+                paint.setAntiAlias(true);
+                if (at == 1)
+                    paint.setColor(0x40FFFFFF);
+                else
+                    paint.setShader(fade({ 0, 0 }, { 700, 0 }, { SkColor4f { 1, 1, 1, 1 }, SkColor4f { 1, 1, 1, 0 } }));
+                canvas.drawPath(SkPathBuilder().moveTo(-20, -10).lineTo(700, -10).quadTo(700, 90, 500, 90).lineTo(100, 90).quadTo(-20, 90, -20, -10).close().detach(), paint);
+            }
+            fill(canvas, piece, box(0, 0, 1280, 42), 0xFFF0F3F7);
+        });
+        strips[at] = moving.at(900, 20);
+    }
+    expect(strips[1] == strips[0], "a strip over a moving film keeps its shade", tone(strips[1]).l, tone(strips[0]).l);
+    expect(strips[2] == strips[0], "and over a fading one", tone(strips[2]).l, tone(strips[0]).l);
 
     // The same wave as an SVG has it often: a box of its colour, cut to its
     // shape. A white band below it, on nothing but the page, is the page.

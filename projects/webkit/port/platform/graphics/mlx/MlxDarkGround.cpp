@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <optional>
 #include <string.h>
 #include <unordered_map>
@@ -283,6 +284,8 @@ struct Draw {
     int rimOf { none };
     Kind kind { Kind::Area };
     bool translucent { false };
+    // Laid over by a mode of its own (mix-blend-mode).
+    bool blends { false };
     // Ends at the recording's edge, so it may go on in the layer (a fill is
     // cut to what is painted again); and: goes on, it is known how far.
     bool cutLeft { false }, cutTop { false }, cutRight { false }, cutBottom { false };
@@ -319,7 +322,12 @@ struct Draw {
     float starts { 0 };
     float ends { 0 };
     SkColor4f color { SkColors::kTransparent };
-    // As seen (opaque), before and now: what it is as a ground.
+    // An even translucent one: its colour, before and now, in its groups.
+    bool film { false };
+    SkColor4f filmAuthor { SkColors::kTransparent };
+    SkColor4f filmShown { SkColors::kTransparent };
+    // As seen (opaque), before and now: what it is as a ground (a film's, in
+    // its middle).
     SkColor4f author { SkColors::kTransparent };
     SkColor4f shown { SkColors::kTransparent };
     // What lies on it.
@@ -537,7 +545,8 @@ private:
     void addFade(Draw&, const SkGradientBaseShader&, const SkMatrix& local);
     void finish(Draw&, bool ground, const SkPath* = nullptr);
     void setGround(const SkRect& device, int draw, const SkPath*);
-    int groundAt(float x, float y) const;
+    // The last painted at a point, before the draw BEFORE.
+    int groundAt(float x, float y, int before = std::numeric_limits<int>::max()) const;
     void erase(const SkRect&);
     void findChoices();
     void findField(Draw&);
@@ -556,6 +565,7 @@ private:
     AreaFacts factsOf(const Draw&, const SkColor4f& color, const SkColor4f& author);
     bool joinsField(const Draw&, const MlxDarkPlace&);
     MlxDarkPlace placeAt(int draw, float x, float y);
+    MlxDarkPlace placeUnder(int draw, float x, float y);
     void resolve(int);
     void resolveArea(Draw&, const MlxDarkPlace&);
     bool floats(const Draw&);
@@ -647,7 +657,7 @@ private:
 
 // --- The first walk: what is there -------------------------------------------
 
-int Pass::groundAt(float x, float y) const
+int Pass::groundAt(float x, float y, int before) const
 {
     int column = static_cast<int>(x / cell);
     int row = static_cast<int>(y / cell);
@@ -657,6 +667,8 @@ int Pass::groundAt(float x, float y) const
         auto& shape = m_shapes[m_nodes[node].shape];
         if (shape.draw == none)
             return none;
+        if (shape.draw >= before)
+            continue;
         if (!holds(m_draws[shape.draw].area, x, y) || holds(m_draws[shape.draw].hole, x, y))
             continue;
         if (shape.path) {
@@ -690,8 +702,9 @@ void Pass::setGround(const SkRect& device, int draw, const SkPath* path)
     for (int row = top; row <= bottom; ++row) {
         for (int column = left; column <= right; ++column) {
             int& head = m_heads[static_cast<size_t>(row) * m_columns + column];
-            // (What a whole cell is covered with is all there is in it.)
-            bool covers = !shape.path && shape.cut == none && (draw == none || m_draws[draw].hole.isEmpty()) && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
+            // (What a whole cell is covered with is all there is in it, unless
+            // one sees through it.)
+            bool covers = !shape.path && shape.cut == none && (draw == none || (m_draws[draw].hole.isEmpty() && !m_draws[draw].translucent)) && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
             int next = covers ? none : head;
             head = static_cast<int>(m_nodes.size());
             m_nodes.push_back({ index, next });
@@ -827,7 +840,8 @@ Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendM
     draw.cutTop = m_edgeTop && cut(device.fTop, 0);
     draw.cutRight = m_edgeRight && cut(device.fRight, m_bounds.fRight);
     draw.cutBottom = m_edgeBottom && cut(device.fBottom, m_bounds.fBottom);
-    draw.translucent = color.fA * groupAlpha(m_state.group) < 0.998f || mode != SkBlendMode::kSrcOver;
+    draw.blends = mode != SkBlendMode::kSrcOver;
+    draw.translucent = color.fA * groupAlpha(m_state.group) < 0.998f || draw.blends;
     draw.goesOn = visible.fLeft < -1 || visible.fTop < -1 || visible.fRight > m_bounds.fRight + 1 || visible.fBottom > m_bounds.fBottom + 1;
     // Its ground: under its middle (of what shows).
     draw.middle = { std::clamp(device.centerX(), visible.fLeft, visible.fRight - 0.01f), std::clamp(device.centerY(), visible.fTop, visible.fBottom - 0.01f) };
@@ -1714,6 +1728,15 @@ static SkColor4f fadeColor(const Fade& fade, const std::vector<SkColor4f>& color
     return color;
 }
 
+// What lies at a point beneath the draw INDEX.
+MlxDarkPlace Pass::placeUnder(int index, float x, float y)
+{
+    int ground = groundAt(x, y, index);
+    while (ground != none && m_draws[ground].mask)
+        ground = m_draws[ground].ground;
+    return ground == none ? placeBeneath({ x, y }) : placeAt(ground, x, y);
+}
+
 MlxDarkPlace Pass::placeAt(int index, float x, float y)
 {
     auto& draw = m_draws[index];
@@ -1734,13 +1757,18 @@ MlxDarkPlace Pass::placeAt(int index, float x, float y)
             return place;
         }
     }
+    if (draw.film) {
+        auto place = placeUnder(index, x, y);
+        return { mlxDarkOver(draw.filmAuthor, place.author), mlxDarkOver(draw.filmShown, place.shown), place.picture && draw.filmAuthor.fA < 0.85f };
+    }
     if (draw.fade == none)
         return { draw.author, draw.shown, draw.picture };
     // A gradient: its colours at that point.
     auto& fade = m_fades[draw.fade];
+    auto beneath = draw.translucent && !draw.blends ? placeUnder(index, x, y) : fade.beneath;
     float t = along(fade, { x, y });
-    auto author = mlxDarkOver(fadeColor(fade, fade.author, t), fade.beneath.author);
-    auto shown = mlxDarkOver(fadeColor(fade, fade.shown.empty() ? fade.author : fade.shown, t), fade.beneath.shown);
+    auto author = mlxDarkOver(fadeColor(fade, fade.author, t), beneath.author);
+    auto shown = mlxDarkOver(fadeColor(fade, fade.shown.empty() ? fade.author : fade.shown, t), beneath.shown);
     return { author, shown, draw.picture };
 }
 
@@ -2226,12 +2254,13 @@ bool Pass::joinsField(const Draw& draw, const MlxDarkPlace& place)
     return false;
 }
 
-// A film of the paper's own colour over the tints that lie on it, bearing no
-// text (a wave in a header, white at a quarter, over pale ones): the author's
-// page does not show it beside them. The paper, or null.
+// A film of the paper's own colour over the tints that lie on it (a wave in a
+// header, white at a quarter, over pale ones): the author's page does not show
+// it beside them. The paper, or null.
 const Draw* Pass::paperOfFilm(const Draw& draw, const SkColor4f& color) const
 {
-    if (draw.fade != none || draw.texts || draw.note != none || color.fA >= 0.6f || draw.ground == none)
+    // (With words on it a denser one is a card.)
+    if (draw.fade != none || draw.note != none || color.fA >= (draw.texts ? 0.4f : 0.6f) || draw.ground == none)
         return nullptr;
     for (int index = draw.ground; index != none; index = m_draws[index].ground) {
         auto& below = m_draws[index];
@@ -2250,6 +2279,8 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
     color.fA *= outside;
     draw.author = mlxDarkOver(color, place.author);
     draw.shown = mlxDarkOver(color, place.shown);
+    draw.film = color.fA < 0.998f && draw.fade == none && !draw.blends;
+    draw.filmAuthor = draw.filmShown = color;
     draw.picture = place.picture && color.fA < 0.85f;
     if (isKept(draw))
         return;
@@ -2332,6 +2363,7 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
     }
     if (!sameColor(result, color) || std::abs(result.fA - color.fA) > 0.002f) {
         draw.shown = mlxDarkOver(result, place.shown);
+        draw.filmShown = result;
         result.fA = std::min(1.f, result.fA / std::max(outside, 0.01f));
         setColor(draw.record, result);
     }
@@ -2344,6 +2376,8 @@ void Pass::resolveInk(Draw& draw, const MlxDarkPlace& place)
     color.fA *= outside;
     draw.author = mlxDarkOver(color, place.author);
     draw.shown = mlxDarkOver(color, place.shown);
+    draw.film = color.fA < 0.998f && draw.fade == none && !draw.blends;
+    draw.filmAuthor = draw.filmShown = color;
     if (isKept(draw))
         return;
     bool large = draw.kind == Kind::Sign || draw.height >= 24 || (draw.bold && draw.height >= 18.66f);
@@ -2374,6 +2408,7 @@ void Pass::resolveInk(Draw& draw, const MlxDarkPlace& place)
     auto result = m_palette.color(color, role, place.author, place.shown);
     if (!sameColor(result, color) || std::abs(result.fA - color.fA) > 0.002f) {
         draw.shown = mlxDarkOver(result, place.shown);
+        draw.filmShown = result;
         result.fA = std::min(1.f, result.fA / std::max(outside, 0.01f));
         setColor(draw.record, result);
     }
