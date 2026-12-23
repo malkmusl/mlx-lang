@@ -1652,12 +1652,14 @@ pub fn convertValue(value: usize, ty: usize) -> usize {
         // A derived object for a base by value: the base's part copied
         // (the base's copy constructor, not the derived class's).
         if types.isReference(ty) { return value }
+        copying = true
         return temporaryObject(target, argumentList(value, 0), 1, ast.tokenOf(value))
     }
     // Through the value's own conversion operator (`operator const P &()`).
     const converted = classConversion(value, target)
     if converted != 0 { return converted }
     const args = argumentList(value, 0)
+    copying = true
     return temporaryObject(target, args, 1, ast.tokenOf(value))
 }
 
@@ -2019,7 +2021,7 @@ fn initializeMember(where: usize, m: usize, token: usize) -> usize {
         made = braceInitializer(where, mt, token)
         cursor.restore(saved)
     } else {
-        made = construct(where, mt, argumentList(memberInitializer(m), 0), 1, token)
+        made = constructCopying(where, mt, memberInitializer(m), token)
     }
     lambda.initializerCode = savedCode
     lambda.initializerKey = savedKey
@@ -2099,7 +2101,51 @@ fn noMatchingConstructor(ty: usize, args: usize, count: usize, token: usize) -> 
     tokens.errorAt(token, base.keepBuilt(mark))
 }
 
+// Set for the construct() that comes next: it makes the object by a
+// copy-initialization (`T x = v`, an argument, a returned value, an
+// element of braces), which takes an `explicit` constructor or conversion
+// function of another type's value only when nothing else takes it
+// ([over.match.copy]; the standard then has no answer at all).
+pub var copying = false
+
+// The object at `address` copy-initialized from `value`.
+fn constructCopying(address: usize, ty: usize, value: usize, token: usize) -> usize {
+    const args = argumentList(value, 0)
+    copying = true
+    return construct(address, ty, args, 1, token)
+}
+
+// Whether a constructor of the class `c` taking one argument is
+// `explicit` (or a template of one).
+fn hasExplicitConstructor(c: usize) -> bool {
+    var o = at(c).*.constructors
+    while o != 0 {
+        if ast.obj(o).*.isExplicit { return true }
+        o = ast.obj(o).*.nextOverload
+    }
+    var t = at(c).*.ctorTemplates
+    while t != 0 {
+        if template.declaredExplicit(t) { return true }
+        t = template.nextTemplate(t)
+    }
+    return false
+}
+
+// Whether a constructor of the class `c` that is not explicit takes the
+// value `args` holds (`full`: the object's address before it).
+fn convertedByConstructor(c: usize, args: usize, full: usize) -> bool {
+    expr.convertingOnly = true
+    const plain = if at(c).*.constructors != 0 { expr.bestOverload(at(c).*.constructors, full, 2) } else { 0 }
+    expr.convertingOnly = false
+    if plain != 0 { return true }
+    if at(c).*.ctorTemplates == 0 { return false }
+    template.convertingOnly = true
+    return template.candidateInstance(at(c).*.ctorTemplates, args, 1, 0) != 0
+}
+
 pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: usize) -> usize {
+    const converts = copying && count == 1
+    copying = false
     // (A base subobject of a class with virtual bases: its VTT.)
     const vtt = pendingVtt
     pendingVtt = 0
@@ -2201,10 +2247,20 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
     const c = info(ty)
     if c != 0 && (at(c).*.constructors != 0 || at(c).*.ctorTemplates != 0) {
         const full = argumentsWith(address, args, count)
+        // (Copied from another type's value: by a converting constructor,
+        // else by the value's conversion function.)
+        var convertingOnly = false
+        var byConversion = false
+        if converts && !sameClass(ast.typeOf(base.getWord(args)), ty) && hasExplicitConstructor(c) {
+            convertingOnly = convertedByConstructor(c, args, full)
+            byConversion = !convertingOnly && isClassType(ast.typeOf(base.getWord(args))) && implicitConversionFor(base.getWord(args), ty) != 0
+        }
         var plain: usize = 0
         var plainScore: i64 = -1
-        if at(c).*.constructors != 0 {
+        if at(c).*.constructors != 0 && !byConversion {
+            expr.convertingOnly = convertingOnly
             plain = expr.bestOverload(at(c).*.constructors, full, count + 1)
+            expr.convertingOnly = false
             if plain != 0 { plainScore = expr.overloadScore(plain, full, count + 1) - 4 }
             // An object of the class is copied by a copy (or move)
             // constructor, else member by member: not through a
@@ -2244,7 +2300,8 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         // `template<typename U> Bag(Bag<T, U>&&)` of WTF's noncopyable
         // Bag.)
         const deletedCopyOnly = count == 1 && at(c).*.deletedCopy && !at(c).*.declaredMove && expr.isRvalueArgument(base.getWord(args))
-        if at(c).*.ctorTemplates != 0 && (deletedCopyOnly || !(count == 1 && sameClass(ast.typeOf(base.getWord(args)), ty))) {
+        if at(c).*.ctorTemplates != 0 && !byConversion && (deletedCopyOnly || !(count == 1 && sameClass(ast.typeOf(base.getWord(args)), ty))) {
+            template.convertingOnly = convertingOnly
             instance = template.candidateInstance(at(c).*.ctorTemplates, args, count, 0)
             if instance != 0 { instanceScore = expr.argumentScore(instance, args, count) }
         }
@@ -2258,6 +2315,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
         if plain != 0 {
             const callee = methodNode(at(c).*.constructors, address, token)
             ast.node(callee).*.value = 1
+            expr.convertingCall = convertingOnly
             if at(c).*.hasVBases { return withVtt(address, ty, vtt, callee, args, count, token) }
             return expr.buildCall(callee, args, count, token)
         }
@@ -2296,7 +2354,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // An object of another class with a conversion operator to
             // this one (`string_view v = str;`): converted, then copied.
             if !memberwise {
-                const converted = classConversion(value, ty)
+                const converted = if converts { classConversion(value, ty) } else { directConversion(value, ty) }
                 if converted != 0 {
                     // (What the operator returns is the object, or an object
                     // it refers to, copied.)
@@ -2335,7 +2393,7 @@ pub fn construct(address: usize, ty: usize, args: usize, count: usize, token: us
             // T(uniqueRef)` of a UniqueRef<T> through its operator T &:
             // copied, not the first member made of it.)
             if isClassType(vt) && info(vt) != info(ty) {
-                const converted = classConversion(value, ty)
+                const converted = if converts { classConversion(value, ty) } else { directConversion(value, ty) }
                 if converted != 0 {
                     // (What the operator returns is the object, or an object
                     // it refers to, copied.)
@@ -2420,7 +2478,7 @@ fn aggregateConstruct(address: usize, ty: usize, args: usize, count: usize, toke
             while e < types.at(mt).*.arrayLength {
                 const at_ = elementAddress(where, element, number(e, types.longOf(), token), token)
                 if index < count {
-                    n = sequence(n, construct(at_, element, args + index * 8, 1, token), token)
+                    n = sequence(n, constructCopying(at_, element, base.getWord(args + index * 8), token), token)
                     index += 1
                 } else {
                     n = sequence(n, leftOut(at_, element, token), token)
@@ -2429,7 +2487,7 @@ fn aggregateConstruct(address: usize, ty: usize, args: usize, count: usize, toke
             }
         } else {
             if index < count {
-                n = sequence(n, construct(where, mt, args + index * 8, 1, token), token)
+                n = sequence(n, constructCopying(where, mt, base.getWord(args + index * 8), token), token)
             } else if types.member(m).*.init != 0 {
                 n = sequence(n, initializeMember(where, m, token), token)
             } else {
@@ -2923,6 +2981,7 @@ fn convertedObject(value: usize, ty: usize, token: usize) -> usize {
     decl.sfinae = true
     decl.sfinaeFailed = false
     const pending = state.takeTemporaries()
+    copying = true
     const made = temporaryObject(ty, argumentList(value, 0), 1, token)
     const failed = decl.sfinaeFailed
     const madeTemporaries = state.takeTemporaries()
@@ -3888,7 +3947,7 @@ fn destroyTemporaries(e: usize, token: usize) -> usize {
 pub fn makeResult(result: usize, value: usize, token: usize) -> usize {
     const outer = state.aggregate()
     state.setAggregate(result)
-    const made = construct(addressOf(variable(result, token), token), ast.obj(result).*.ty, argumentList(value, 0), 1, token)
+    const made = constructCopying(addressOf(variable(result, token), token), ast.obj(result).*.ty, value, token)
     state.setAggregate(outer)
     return typing.cast(made, types.voidOf())
 }
@@ -7514,7 +7573,7 @@ fn listTemporary(listType: usize, token: usize) -> (usize, usize) {
     state.setAggregate(array)
     while i < count {
         const where = elementAddress(addressOf(variable(array, token), token), element, number(@intCast(i64, i), types.longOf(), token), token)
-        n = sequence(n, construct(where, element, argumentList(base.getWord(values + i * 8), 0), 1, token), token)
+        n = sequence(n, constructCopying(where, element, base.getWord(values + i * 8), token), token)
         i += 1
     }
     state.setAggregate(outer)
@@ -7566,13 +7625,13 @@ fn elementInto(address: usize, ty: usize, token: usize) -> usize {
         const e = typed(assignWithin())
         const from = ast.typeOf(e)
         if cursor.is(names.P_ELLIPSIS) || expr.conversionRank(from, plain) > 0 || types.kind(types.referenced(from)) == types.VOID {
-            return construct(address, ty, argumentList(e, 0), 1, token)
+            return constructCopying(address, ty, e, token)
         }
         state.setTemporaries(outerTemporaries)
         cursor.restore(start)
         return elidedAggregate(address, plain, token)
     }
-    return construct(address, ty, argumentList(typed(assignWithin()), 0), 1, token)
+    return constructCopying(address, ty, typed(assignWithin()), token)
 }
 
 // The aggregate class `ty` at `address` made of the elements at the
@@ -7734,7 +7793,7 @@ fn packedElement(address: usize, ty: usize, index: i64, token: usize) -> (usize,
             scope.packIndex = e
             cursor.restore(start)
             const at_ = elementAddress(address, element, number(index + e, types.longOf(), token), token)
-            n = sequence(n, construct(at_, element, argumentList(typed(assignWithin()), 0), 1, token), token)
+            n = sequence(n, constructCopying(at_, element, typed(assignWithin()), token), token)
             scope.packIndex = -1
             e += 1
         }
@@ -8145,7 +8204,7 @@ fn initializeFrom(local: usize, address: usize, ty: usize, value: usize, token: 
             return value
         }
     }
-    return construct(address, ty, argumentList(value, 0), 1, token)
+    return constructCopying(address, ty, value, token)
 }
 
 // The guard symbol of the static local being declared (set by decl.mlx):
@@ -8292,7 +8351,7 @@ pub fn staticLocalObject(o: usize, token: usize) -> usize {
         init = braceInitializer(address, ty, token)
         staticListArrays = outerStatic
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(assignWithin(), 0), 1, token)
+        init = constructCopying(address, ty, assignWithin(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
@@ -8386,7 +8445,7 @@ pub fn constexprLocalImage(local: usize, token: usize) -> void {
         const ignored = cursor.consume(names.P_ASSIGN)
         init = braceInitializer(address, ty, token)
     } else if cursor.consume(names.P_ASSIGN) {
-        init = construct(address, ty, argumentList(expr.assign(), 0), 1, token)
+        init = constructCopying(address, ty, expr.assign(), token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
@@ -8428,7 +8487,7 @@ pub fn constantArgument(value: usize, ty: usize, token: usize) -> usize {
     ast.obj(o).*.isConstexpr = true
     ast.obj(o).*.initData = base.alloc(@intCast(usize, if size > 0 { size } else { 1 }))
     const outerTemporaries = state.takeTemporaries()
-    var init = construct(addressOf(variable(o, token), token), ty, argumentList(value, 0), 1, token)
+    var init = constructCopying(addressOf(variable(o, token), token), ty, value, token)
     init = flushTemporaries(init, false, token)
     if !isNothing(init) {
         typing.addType(init)
@@ -8507,7 +8566,7 @@ pub fn globalObject(o: usize, token: usize) -> void {
         }
     } else if cursor.consume(names.P_ASSIGN) {
         const value = assignWithin()
-        init = construct(address, ty, argumentList(value, 0), 1, token)
+        init = constructCopying(address, ty, value, token)
     } else {
         init = construct(address, ty, 0, 0, token)
     }
@@ -10745,13 +10804,20 @@ pub fn pointerConversion(value: usize) -> usize {
 
 // `value` of a class converted to another class `target` (not one of
 // its bases) through its conversion operator (`operator const P &()`);
-// 0 when it has none.
-pub fn classConversion(value: usize, target: usize) -> usize {
+// 0 when it has none. An explicit one only when it has no other.
+pub fn classConversion(value: usize, target: usize) -> usize { return conversionToClass(value, target, false) }
+
+// The same where the class itself is written, `T(value)`: an explicit one
+// as well as another ([over.match.copy]).
+fn directConversion(value: usize, target: usize) -> usize { return conversionToClass(value, target, true) }
+
+fn conversionToClass(value: usize, target: usize, direct: bool) -> usize {
     typing.addType(value)
     const ty = ast.typeOf(value)
     const wanted = types.referenced(target)
     if !isClassType(ty) || !isClassType(wanted) || sameClass(ty, wanted) || isBaseOf(wanted, ty) { return 0 }
-    const o = conversionFor(value, wanted)
+    var o = if direct { 0 } else { implicitConversionFor(value, wanted) }
+    if o == 0 { o = conversionFor(value, wanted) }
     if o == 0 { return 0 }
     const token = ast.tokenOf(value)
     return expr.buildCall(methodNode(o, addressOf(value, token), token), 0, 0, token)
@@ -11933,7 +11999,7 @@ fn arrayElements(block: usize, result: usize, n: usize, ty: usize, args: usize, 
     var index: usize = 0
     while index < count {
         const element = typed(expr.newAdd(variable(result, token), number(@intCast(i64, index), types.longOf(), token), token))
-        appendStatement(block, ast.unary(ast.EXPR_STMT, construct(element, ty, argumentList(base.getWord(args + index * 8), 0), 1, token), token))
+        appendStatement(block, ast.unary(ast.EXPR_STMT, constructCopying(element, ty, base.getWord(args + index * 8), token), token))
         index += 1
     }
     if needsConstruction(ty) {
@@ -13597,6 +13663,7 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&initOwnerClass), @sizeOf(@typeOf(initOwnerClass)))
     base.keepState(@intFromPtr(&initWhere), @sizeOf(@typeOf(initWhere)))
     base.keepState(@intFromPtr(&initOffset), @sizeOf(@typeOf(initOffset)))
+    base.keepState(@intFromPtr(&copying), @sizeOf(@typeOf(copying)))
     base.keepState(@intFromPtr(&bracedType), @sizeOf(@typeOf(bracedType)))
     base.keepState(@intFromPtr(&bracedManyType), @sizeOf(@typeOf(bracedManyType)))
     base.keepState(@intFromPtr(&argumentFlags), @sizeOf(@typeOf(argumentFlags)))
