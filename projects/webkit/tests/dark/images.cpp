@@ -454,8 +454,10 @@ static Shown judged(const char* name, const sk_sp<SkImage>& image, std::initiali
     // The page's own picture is never touched.
     auto after = copyOf(*image);
     expect(!memcmp(before.getPixels(), after.getPixels(), before.computeByteSize()), std::string(name) + ": the original is as it was");
-    if (!picturesDirectory.empty())
+    if (!picturesDirectory.empty()) {
+        printf("%-24s %s\n", name, nameOf(shown.verdict.kind));
         writePictures(picturesDirectory + "/" + name, before, place.authorGround.toSkColor(), shown.page);
+    }
     return shown;
 }
 
@@ -521,7 +523,7 @@ static void logos()
         write(canvas, "NORTHLANE", 14, 20, 20, SK_ColorWHITE);
     });
     shown = judged("badge", badge, { Kind::Lift, Kind::Leave });
-    expect(contrast(shown.at(6, 30), shown.at(14 + 3, 14 + 20)) > 0 && contrast(SK_ColorWHITE, shown.at(6, 30)) > 4.5f, "a badge's writing is read against it", contrast(SK_ColorWHITE, shown.at(6, 30)), 4.5);
+    expect(contrast(SK_ColorWHITE, shown.at(6, 30)) > 10, "a badge's writing is read against it", contrast(SK_ColorWHITE, shown.at(6, 30)), 10);
 
     auto draw = wordmark(0xffc92a2a, 0xff111111);
     auto white = dirty(made(260, 48, SK_ColorWHITE, draw));
@@ -587,6 +589,16 @@ static void flagsAndFigures()
     expect(contrast(stripe, darkGround) > 1.3f && contrast(stripe, darkGround) < 3, "a flag's black stripe is dark, and seen", contrast(stripe, darkGround), 3);
     expect(shown.at(63, 44) == flagRed && shown.at(63, 70) == flagGold, "a flag's red and gold stay");
     expect(contrast(shown.at(26, 50), darkGround) > 7, "the sign beside a flag is light", contrast(shown.at(26, 50), darkGround), 7);
+
+    // A round black sticker: a card on the page, its writing read against it.
+    auto sticker = made(120, 120, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        canvas.drawCircle(60, 60, 56, ink(0xff231f20));
+        canvas.drawCircle(60, 26, 8, ink(0xff7d4698));
+        write(canvas, "SEASIDE", 24, 50, 16, SK_ColorWHITE);
+        write(canvas, "WALKS", 34, 72, 16, SK_ColorWHITE);
+    });
+    shown = judged("badge-round", sticker, { Kind::Lift });
+    expect(contrast(shown.at(60, 100), darkGround) > 1.15f && contrast(SK_ColorWHITE, shown.at(60, 100)) > 10, "a black sticker is dark, and seen", contrast(shown.at(60, 100), darkGround), 1.15);
 
     // A blue round sign with white in it, and a flag.
     auto round = made(120, 120, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
@@ -699,6 +711,14 @@ static void icons()
     }
     expect(hole < 1.2f, "small writing: its holes are the ground", hole, 1.2);
 
+    // A header's broad red shape is as red as the band that it joins.
+    auto tab = made(300, 60, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        SkPathBuilder path;
+        path.moveTo(0, 0).lineTo(290, 0).cubicTo(260, 4, 270, 58, 240, 58).lineTo(0, 58).close();
+        canvas.drawPath(path.detach(), ink(0xffcb0002));
+    });
+    judged("shape-red", tab, { Kind::Leave });
+
     // Pale circles behind a headline: as pale on the dark page.
     auto circles = made(240, 240, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
         canvas.drawCircle(100, 120, 80, ink(0xffbec2da, 2));
@@ -738,6 +758,17 @@ static void drawings()
     auto paper = dirty(made(300, 110, SK_ColorWHITE, [](SkCanvas& canvas) { signature(canvas, 0xff10183a); }));
     shown = judged("signature-on-white", paper, { Kind::Turn });
     expect(inkContrast(paper, shown) > 3.8f, "a signature on white is seen", inkContrast(paper, shown), 3.8);
+
+    // A parcel in flat colours before a pale round, as a JPEG: no thing
+    // photographed on white.
+    auto parcel = dirty(made(400, 436, SK_ColorWHITE, [](SkCanvas& canvas) {
+        canvas.drawCircle(200, 218, 182, ink(0xffe2f0ff));
+        canvas.drawRect(SkRect::MakeXYWH(70, 160, 260, 130), ink(0xff000000));
+        canvas.drawRect(SkRect::MakeXYWH(78, 168, 244, 114), ink(0xffef6f8b));
+        canvas.drawRect(SkRect::MakeXYWH(176, 160, 48, 130), ink(0xff000000));
+        canvas.drawRect(SkRect::MakeXYWH(184, 168, 32, 114), ink(SK_ColorWHITE));
+    }), 9);
+    judged("parcel-jpeg", parcel, { Kind::Turn });
 }
 
 static void photos()
@@ -876,6 +907,10 @@ static void textures()
     place.tiled = true;
     auto paper = texture(64, 64, 0xfff4f1ea, 8);
     auto shown = judged("texture", paper, { Kind::Darken }, place);
+    // A header's red band over the page's white, as a pattern along it.
+    auto bands = made(100, 32, SK_ColorWHITE, [](SkCanvas& canvas) { canvas.drawRect(SkRect::MakeWH(100, 18), ink(0xffcb0002)); });
+    auto header = judged("texture-bands", bands, { Kind::CutOut }, place);
+    expect(header.at(50, 8) == 0xffcb0002 && header.at(50, 26) == darkGround, "a pattern of bands: its red stays, its white is the page");
     auto before = copyOf(*paper);
     int same = 0, all = 0;
     float lightest = 0;

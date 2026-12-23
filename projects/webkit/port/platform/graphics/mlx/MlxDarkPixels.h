@@ -10,6 +10,7 @@
 //         mlxCookDarkPixels(pixels, recipe, result, width);
 #pragma once
 
+#include <memory>
 #include <stdint.h>
 #include <vector>
 
@@ -41,6 +42,16 @@ enum class MlxDarkNature : uint8_t {
     Plain, // One colour.
     Code, // Black and white modules or bars for a scanner.
     Empty, // Nothing to see.
+};
+
+// The mean colours of a picture's parts, sixteen across and eight down, each
+// with its coverage: what is at a place of it.
+struct MlxDarkCells {
+    static constexpr int across = 16;
+    static constexpr int down = 8;
+    struct Cell {
+        uint8_t r, g, b, a;
+    } cells[down][across];
 };
 
 struct MlxDarkLook {
@@ -81,6 +92,8 @@ struct MlxDarkLook {
     float strokes { 0 }; // short dark runs with nothing round them, a row
     float written { 0 }; // of all runs with nothing round them, these
     bool outlined { false }; // art: dark lines filled with white
+    // Of a larger picture that is transparent in parts.
+    std::shared_ptr<const MlxDarkCells> cells;
 };
 
 // SMALL-print: a bounded number of pixels is read (whole rows, spread over
@@ -145,7 +158,9 @@ struct MlxDarkInks {
         Open, // On the page's ground.
         Mixed, // Round or under lighter colours.
         Inside, // On another colour of the picture.
+        Plate, // Most of the picture, with lighter things on it: a badge.
     };
+    static constexpr int places = 4;
     struct Ink {
         uint32_t color;
         Place place;

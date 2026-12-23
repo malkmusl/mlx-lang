@@ -11,6 +11,7 @@
 #include <initializer_list>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -347,6 +348,9 @@ static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixe
         return MlxDarkNature::Drawing;
     if (look.corner >= 4 && look.paperBorder > 0.7f && look.paperShare > 0.3f && look.flat > 0.6f && look.modelled < 0.1f && look.slabs < 0.1f && look.colored > 0.5f)
         return MlxDarkNature::Drawing;
+    // An illustration in a few flat colours, shaded by nothing but a JPEG.
+    if (alone && look.colored > 0.15f && look.plain > 0.95f && look.colors <= 10 && look.flat > 0.65f && look.modelled < 0.2f && look.slabs < 0.3f)
+        return MlxDarkNature::Drawing;
     if (alone && look.paperShare > 0.2f) {
         if (look.runs <= 0.11f && look.slabs < 0.3f && (look.modelled <= 0.45f || (look.runs <= 0.03f && look.deep <= 0.2f)))
             return MlxDarkNature::Drawing;
@@ -501,6 +505,13 @@ static MlxDarkLook lookAt(const MlxDarkPixels& pixels, bool onPaper)
     const int reach = std::clamp(width / 160, 1, 16);
     uint64_t deep = 0, modelled = 0;
     uint64_t red = 0, green = 0, blue = 0;
+    struct Sum {
+        uint64_t r, g, b, a;
+        uint32_t count;
+    };
+    std::vector<Sum> sums;
+    if (!pixels.opaque && !onPaper && width >= 48 && height >= 24)
+        sums.resize(MlxDarkCells::down * MlxDarkCells::across);
     for (int i = 0; i < rows; ++i) {
         int y = static_cast<int>((i + 0.5f) * height / rows);
         row.swap(above);
@@ -537,6 +548,14 @@ static MlxDarkLook lookAt(const MlxDarkPixels& pixels, bool onPaper)
         for (int x = 0; x < width; ++x) {
             const Pixel& p = row[x];
             ++total;
+            if (!sums.empty()) {
+                Sum& sum = sums[y * MlxDarkCells::down / height * MlxDarkCells::across + x * MlxDarkCells::across / width];
+                sum.r += p.r * p.a;
+                sum.g += p.g * p.a;
+                sum.b += p.b * p.a;
+                sum.a += p.a;
+                ++sum.count;
+            }
             if (p.a < 16) {
                 ++clear;
                 ++clearBefore;
@@ -650,6 +669,15 @@ static MlxDarkLook lookAt(const MlxDarkPixels& pixels, bool onPaper)
     look.mean[1] = green / 255.f / coverage;
     look.mean[2] = blue / 255.f / coverage;
     look.mean[3] = coverage / 255.f / total;
+    if (!sums.empty() && look.clear + look.soft > 0.02f) {
+        auto cells = std::make_shared<MlxDarkCells>();
+        for (size_t i = 0; i < sums.size(); ++i) {
+            auto& sum = sums[i];
+            auto channel = [&](uint64_t value) { return static_cast<uint8_t>(sum.a ? value / sum.a : 0); };
+            cells->cells[i / MlxDarkCells::across][i % MlxDarkCells::across] = { channel(sum.r), channel(sum.g), channel(sum.b), static_cast<uint8_t>(sum.count ? sum.a / sum.count : 0) };
+        }
+        look.cells = std::move(cells);
+    }
     uint64_t neighbours = sameNeighbours + shadedNeighbours + hardNeighbours;
     if (neighbours) {
         look.flat = static_cast<float>(sameNeighbours) / neighbours;
@@ -838,6 +866,13 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
         recipe.color = setting.meanAsGround;
         return recipe;
     }
+    // Bands across a header, a strong colour and the page's white, painted as
+    // a pattern: the white is the page.
+    if (setting.tiled && look.nature == MlxDarkNature::Photo && look.flat > 0.95f && look.runs > 0.9f && look.colors <= 4 && look.light < 0.05f && look.paperShare > 0.1f && look.paperShare < 0.9f && apart(0xffffff, setting.authorGround) <= 24) {
+        recipe.way = Way::CutOut;
+        recipe.paper = 0xffffff;
+        return recipe;
+    }
     switch (look.nature) {
     case MlxDarkNature::Unknown:
     case MlxDarkNature::Empty:
@@ -881,6 +916,9 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
             // Pale lines, hardly more than seen (circles behind a headline).
             recipe.way = Way::Darken;
             recipe.color = setting.meanAsLine;
+        } else if (look.colored > 0.9f && look.flat > 0.9f && look.deep > 0.8f && look.colors <= 2 && contrast(recipe.mean, setting.ground) >= 2.5f) {
+            // One broad strong colour (a header's red shape) is no line art:
+            // like the areas of that colour beside it, it stays.
         } else if (look.dark > (setting.part ? 0.005f : 0.06f) || (look.dark > 0.005f && isWritten(look)))
             recipe.way = Way::Lift;
         break;
@@ -984,14 +1022,30 @@ static uint32_t lifted(int r, int g, int b)
 // The dark in something that has light in it too: enough to be seen as an
 // area, its order kept. A strong colour (a flag's blue, a badge's red) is
 // told from the ground by its hue, and stays what it is.
+static float greyOf(const Lab& lab) { return std::clamp((0.15f - std::sqrt(lab.a * lab.a + lab.b * lab.b)) / 0.09f, 0.f, 1.f); }
+
 static uint32_t raised(int r, int g, int b)
 {
     Lab lab = labOf(r, g, b);
-    float grey = std::clamp((0.15f - std::sqrt(lab.a * lab.a + lab.b * lab.b)) / 0.09f, 0.f, 1.f);
+    float grey = greyOf(lab);
     if (lab.l >= readable || !grey)
         return r << 16 | g << 8 | b;
     constexpr float darkest = 0.42f;
     lab.l += grey * (darkest - lab.l * darkest / readable);
+    return wordOf(lab);
+}
+
+// A badge's dark: like a card on the page, just off the ground, or its light
+// writing would lose more than the badge wins.
+static uint32_t raisedPlate(int r, int g, int b)
+{
+    Lab lab = labOf(r, g, b);
+    float grey = greyOf(lab);
+    if (lab.l >= readable || !grey)
+        return r << 16 | g << 8 | b;
+    constexpr float darkest = 0.31f;
+    float t = lab.l / readable;
+    lab.l += grey * (darkest + (readable - darkest) * t * t - lab.l);
     return wordOf(lab);
 }
 
@@ -1106,6 +1160,7 @@ public:
     static constexpr Place Open = Place::Open;
     static constexpr Place Mixed = Place::Mixed;
     static constexpr Place Inside = Place::Inside;
+    static constexpr Place Plate = Place::Plate;
 
     DarkParts(int width, int height)
         : m_width(width)
@@ -1197,6 +1252,8 @@ public:
                 part.place = Inside;
             else if (colorful && open && part.size >= all * broad)
                 part.place = Mixed;
+            else if (part.place == Mixed && part.size * 2 >= m_labels.size() && part.size * 10 >= whole * 6)
+                part.place = Plate;
             part.letter = part.place == Open && part.size <= largest && part.box.height() <= tallest;
             m_letters += part.letter && part.size >= 3;
         }
@@ -1432,11 +1489,21 @@ static void cookArt(const MlxDarkPixels& source, uint32_t* result, int stride, b
     std::vector<Pixel> row(width);
     Remembered<lifted> lift;
     Remembered<raised> raise;
+    Remembered<raisedPlate> raisePlate;
     auto changed = [&](size_t i, uint32_t rgb) {
         if (letters)
             return !none && parts.isLetter(i) ? lift(rgb) : rgb;
-        auto place = parts.place(i);
-        return place == DarkParts::Open ? lift(rgb) : place == DarkParts::Mixed ? raise(rgb) : rgb;
+        switch (parts.place(i)) {
+        case DarkParts::Open:
+            return lift(rgb);
+        case DarkParts::Mixed:
+            return raise(rgb);
+        case DarkParts::Plate:
+            return raisePlate(rgb);
+        case DarkParts::Inside:
+            break;
+        }
+        return rgb;
     };
     for (int y = 0; y < height; ++y) {
         readRow(source, y, row.data());
@@ -1510,8 +1577,8 @@ MlxDarkInks mlxDarkInks(const MlxDarkPixels& source)
     ArtMap map(source);
     struct Vote {
         uint32_t color { 0 };
-        uint32_t count[3] { 0, 0, 0 };
-        uint32_t all() const { return count[0] + count[1] + count[2]; }
+        uint32_t count[MlxDarkInks::places] { };
+        uint32_t all() const { return std::accumulate(count, count + MlxDarkInks::places, 0u); }
     };
     std::vector<Vote> votes;
     // Which parts of some size have which of the colours, and how much.
@@ -1548,7 +1615,7 @@ MlxDarkInks mlxDarkInks(const MlxDarkPixels& source)
     }
     // (In doubt the line that would vanish decides.)
     auto placeOf = [](const Vote& vote) {
-        return vote.count[0] * 4 >= vote.all() ? MlxDarkInks::Place::Open : vote.count[1] >= vote.count[2] ? MlxDarkInks::Place::Mixed : MlxDarkInks::Place::Inside;
+        return vote.count[0] * 4 >= vote.all() ? MlxDarkInks::Place::Open : static_cast<MlxDarkInks::Place>(std::max_element(vote.count + 1, vote.count + MlxDarkInks::places) - vote.count);
     };
     // Where the picture says otherwise than the colour, the largest first.
     std::vector<std::pair<uint32_t, MlxDarkInks::Spot>> spots;
@@ -2293,7 +2360,7 @@ uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe& recipe, uint32_t 
                 }
             }
         }
-        rgb = place == MlxDarkInks::Place::Open ? lifted(r, g, b) : place == MlxDarkInks::Place::Mixed ? raised(r, g, b) : rgb;
+        rgb = place == MlxDarkInks::Place::Open ? lifted(r, g, b) : place == MlxDarkInks::Place::Mixed ? raised(r, g, b) : place == MlxDarkInks::Place::Plate ? raisedPlate(r, g, b) : rgb;
         break;
     }
     case MlxDarkRecipe::Way::Turn: {

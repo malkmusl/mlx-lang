@@ -330,6 +330,8 @@ static MlxDarkImageVerdict verdictOf(const MlxDarkLook& look, const MlxDarkRecip
     verdict.kind = kindOf(recipe.way);
     verdict.spread = look.spread;
     verdict.authorColor = verdict.color = { look.mean[0], look.mean[1], look.mean[2], look.mean[3] };
+    if (recipe.way == Way::Leave || recipe.way == Way::Calm || recipe.way == Way::Lift)
+        verdict.cells = look.cells;
     auto of = [&](uint32_t word) {
         verdict.color = colorOf(word);
         verdict.color.fA = look.mean[3];
@@ -617,6 +619,23 @@ const MlxDarkImageVerdict* mlxDarkVectorImage(uint64_t id, const MlxDarkImagePla
         verdict->shapes = std::make_shared<const MlxDarkImageVerdict::Shapes>(MlxDarkImageVerdict::Shapes { recipe, entry->inks, ground });
     entry->shown.push_back({ authorGround, ground, std::move(verdict) });
     return entry->shown.back().verdict.get();
+}
+
+bool MlxDarkImageVerdict::at(float x, float y, SkColor4f& author, SkColor4f& now) const
+{
+    if (!cells || !(x >= 0 && x < 1 && y >= 0 && y < 1))
+        return false;
+    auto& cell = cells->cells[static_cast<int>(y * MlxDarkCells::down)][static_cast<int>(x * MlxDarkCells::across)];
+    uint32_t word = static_cast<uint32_t>(cell.r) << 16 | cell.g << 8 | cell.b;
+    author = now = colorOf(word);
+    if (kind == Kind::Lift) {
+        MlxDarkRecipe lift;
+        lift.way = Way::Lift;
+        now = colorOf(mlxCookDarkColor(word, lift, 0));
+    }
+    author.fA = cell.a / 255.f;
+    now.fA = author.fA * alpha;
+    return true;
 }
 
 SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color, const SkRect& shape, const SkRect& picture) const

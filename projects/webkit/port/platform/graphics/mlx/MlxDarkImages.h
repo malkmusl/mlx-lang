@@ -38,6 +38,7 @@ class SkCanvas;
 
 namespace WebCore {
 
+struct MlxDarkCells;
 struct MlxDarkPixels;
 
 // Where a picture is drawn: what the pass over the recording knows.
@@ -85,6 +86,10 @@ struct MlxDarkImageVerdict {
     // How much its lightness varies (OKLab, the standard deviation): a
     // plain ground's is below 0.03.
     float spread { 0 };
+    // The colours at the place X, Y (0 to 1) of the picture, as they were
+    // and are now; false: the mean ones are all that is known.
+    bool at(float x, float y, SkColor4f& author, SkColor4f& now) const;
+    std::shared_ptr<const MlxDarkCells> cells;
 
     // For the parts of a picture made of shapes (mlxDarkVectorImage()): a
     // colour of it as it is painted now, and the same for its gradients and
