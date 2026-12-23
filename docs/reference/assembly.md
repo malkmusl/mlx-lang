@@ -10,7 +10,7 @@ holds the examples of this page and runs them.
 
 `@asm` puts the processor's own instructions into a function. The compiler
 assembles them itself, and it knows what every instruction reads and
-writes: forget a register, a result or a `popq`, and the compile fails at
+writes: forget a register, a result or a `pop`, and the compile fails at
 the line of the assembly where it happens.
 
 ```mlx
@@ -18,14 +18,14 @@ const Wide = struct { low: u64, high: u64 }
 
 // a * b, all 128 bits.
 pub fn mulWide(a: u64, b: u64) -> Wide {
-    return unsafe { @asm(Wide, "mulq %[b]",
+    return unsafe { @asm(Wide, "mul {b}",
         .low = inout(rax, a),
         .high = out(rdx),
         .b = in(reg, b)) }
 }
 ```
 
-Read it as: the value is a `Wide`; the text is one instruction; `mulq`
+Read it as: the value is a `Wide`; the text is one instruction; `mul`
 multiplies `rax` by its operand and leaves the product in `rdx:rax`. So
 `a` goes into `rax` and `low` comes out of it, `high` comes out of `rdx`,
 and `b` lies in whatever register the compiler has free. An `@asm` stands
@@ -37,10 +37,10 @@ inside `unsafe`, around the assembly alone.
 
 - **`T`** is the type of the value: `void`, one integer, pointer or float,
   a struct whose fields are the results, or `noreturn`.
-- **The text** is AT&T syntax, as GNU as reads it: the source first, the
-  destination last, `$5` a number, `%rax` a register, `8(%rdi, %rcx, 4)`
-  memory. A string literal runs over as many lines as it needs. `#`
-  starts a comment, and nothing is doubled.
+- **The text** is Intel syntax, as the processor's manual has it: the
+  destination first (`add rax, rcx` is `rax += rcx`), `[rdi + rcx*8 + 16]`
+  memory, one instruction on a line. A string literal runs over as many
+  lines as it needs. `//` starts a comment.
 - **The items** are the operands, `clobber(...)` and `features(...)`.
 
 | Operand | What it says |
@@ -58,9 +58,15 @@ inside `unsafe`, around the assembly alone.
 an xmm register), or one register by name: `rax`, `r12`, `xmm3`. Take
 `reg` and `vec` unless the instruction wants a certain register.
 
-In the text `%[x]` is the operand in its type's width: `%eax` for a `u32`,
-`%rax` for a `u64`. `%[x:8]`, `:16`, `:32` and `:64` are its other views,
-`%[x:128]` and `%[x:256]` a vector register's.
+In the text `{x}` is the operand in its type's width: `eax` for a `u32`,
+`rax` for a `u64`. `{x:8}`, `:16`, `:32` and `:64` are its other views,
+`{x:128}` and `{x:256}` a vector register's.
+
+How wide memory is, the register beside it says: `mov eax, [rdi]` reads
+four bytes. Where there is none, a word does: `byte`, `word`, `dword`,
+`qword`, `xmmword` or `ymmword` before the address (`mov qword [rdi], 5`,
+`movzx eax, byte [rsi]`; `qword ptr [rdi]` is the same). Leaving it out is
+an error, never a guess. Numbers are Mlx's: `64`, `0x40`, `1_000`.
 
 A result is matched by its **name** to the struct's field, so two results
 cannot be exchanged by their order.
@@ -82,20 +88,20 @@ pub fn cpuid(leaf: u32, subleaf: u32) -> Answer {
 `rbx` belongs to the caller by convention; the compiler saves it because
 the operand names it. A text never saves registers for others.
 
-A loop. Numbers are labels that may repeat: `1b` is the last `1:` before,
-`2f` the next `2:` after.
+A loop. A label is a name with a colon, and belongs to its text alone.
 
 ```mlx
 pub fn sum(values: [*]const u64, count: usize) -> u64 {
     return unsafe { @asm(u64, "
-            xorl %[total:32], %[total:32]
-            testq %[left], %[left]
-            jz 2f
-        1:  addq (%[at]), %[total]      # one word
-            addq $8, %[at]
-            decq %[left]
-            jnz 1b
-        2:
+            xor {total:32}, {total:32}
+            test {left}, {left}
+            jz done
+        next:
+            add {total}, [{at}]         // one word
+            add {at}, 8
+            dec {left}
+            jnz next
+        done:
         ",
         .total = out(reg),
         .at = spent(reg, values),
@@ -104,7 +110,7 @@ pub fn sum(values: [*]const u64, count: usize) -> u64 {
 ```
 
 `at` and `left` are `spent` because the loop changes them. As `in` the
-compile would fail at the `addq` that moves `at`.
+compile would fail at the `add` that moves `at`.
 
 A slice goes in as its pointer and its length:
 
@@ -123,7 +129,7 @@ pub fn copy(to: [*]u8, from: []const u8) -> void {
 const Sum = struct { value: u64, carry: bool }
 
 pub fn addCarry(a: u64, b: u64) -> Sum {
-    return unsafe { @asm(Sum, "addq %[b], %[value]",
+    return unsafe { @asm(Sum, "add {value}, {b}",
         .value = inout(reg, a),
         .b = in(reg, b),
         .carry = flag(c)) }
@@ -138,11 +144,13 @@ stored is there when the text starts, and is read again after it.
 
 A function in assembly is a function whose body is one `@asm`. The
 compiler makes its entry, saves what `clobber` names and returns; the text
-has no `ret` and no `pushq %rbx`. `noinline` keeps it one copy.
+has no `ret` and no `push rbx`. `noinline` keeps it one copy.
 
-Tables are constants of the module, named with `symbol` and reached from
-the instruction pointer. The compiler aligns them (16 bytes and more to 16
-at least), so `paddd` may take one from memory.
+Tables are constants of the module, named with `symbol`: `[{K}]` is what
+lies there, `[{K} + 16]` what lies 16 bytes on, `lea rax, [{K}]` its
+address. The compiler aligns them (16 bytes and more to 16 at least), so
+`paddd` may take one from memory. No register stands beside a symbol:
+take the address first, then `[rax + rcx*4]`.
 
 ```mlx
 const K = [4]u32{ 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5 }
@@ -150,17 +158,18 @@ const K = [4]u32{ 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5 }
 // `count` times four words of `data` plus K, to `out`.
 pub noinline fn addK(out: [*]u32, data: [*]const u32, count: usize) -> void {
     unsafe { @asm(void, "
-            testq %rdx, %rdx
-            jz 2f
+            test rdx, rdx
+            jz done
             .balign 16
-        1:  movdqu (%rsi), %xmm0
-            paddd %[K](%rip), %xmm0
-            movdqu %xmm0, (%rdi)
-            addq $16, %rsi
-            addq $16, %rdi
-            decq %rdx
-            jnz 1b
-        2:
+        next:
+            movdqu xmm0, [rsi]
+            paddd xmm0, [{K}]
+            movdqu [rdi], xmm0
+            add rsi, 16
+            add rdi, 16
+            dec rdx
+            jnz next
+        done:
         ",
         .out = spent(rdi, out), .data = spent(rsi, data), .count = spent(rdx, count),
         .K = symbol(K), clobber(xmm0)) }
@@ -170,15 +179,17 @@ pub noinline fn addK(out: [*]u32, data: [*]const u32, count: usize) -> void {
 ## Macros
 
 `.macro`, `.irp`, `.rept`, `.if` and `.set` are GNU as's. A macro's
-parameters are written as operands are, `%[name]`. Several texts are read
-as one, so macros that more than one function uses stand in a constant.
+parameters are written as operands are, `{name}`. A label in a macro is a
+number, which may repeat: `1b` is the last `1:` before, `2f` the next `2:`
+after. Several texts are read as one, so macros that more than one
+function uses stand in a constant.
 
 ```mlx
 const MIX = "
     .macro mix x, y, z, count
-        addl %[y], %[x]
-        xorl %[x], %[z]
-        roll $%[count], %[z]
+        add {x}, {y}
+        xor {z}, {x}
+        rol {z}, {count}
     .endm
 "
 
@@ -187,10 +198,10 @@ const Quarter = struct { a: u32, b: u32, c: u32, d: u32 }
 // ChaCha20's quarter round.
 pub fn quarterRound(q: Quarter) -> Quarter {
     return unsafe { @asm(Quarter, MIX, "
-            mix %[a], %[b], %[d], 16
-            mix %[c], %[d], %[b], 12
-            mix %[a], %[b], %[d], 8
-            mix %[c], %[d], %[b], 7
+            mix {a}, {b}, {d}, 16
+            mix {c}, {d}, {b}, 12
+            mix {a}, {b}, {d}, 8
+            mix {c}, {d}, {b}, 7
         ",
         .a = inout(reg, q.a), .b = inout(reg, q.b),
         .c = inout(reg, q.c), .d = inout(reg, q.d)) }
@@ -204,10 +215,10 @@ one function gives an instance for each value:
 // x * 2^N + 1.
 pub fn doubled(comptime N: usize, x: u64) -> u64 {
     return unsafe { @asm(u64, "
-            .rept %[N]
-            addq %[x], %[x]
+            .rept {N}
+            add {x}, {x}
             .endr
-            incq %[x]
+            inc {x}
         ",
         .x = inout(reg, x), .N = const(N)) }
 }
@@ -224,7 +235,7 @@ const Random = struct { value: u64, ok: bool }
 
 // The caller asked: cpuid(1, 0).ecx has bit 30.
 pub fn random() -> Random {
-    return unsafe { @asm(Random, "rdrand %[value]",
+    return unsafe { @asm(Random, "rdrand {value}",
         .value = out(reg), .ok = flag(c), features(rdrand)) }
 }
 ```
@@ -234,28 +245,28 @@ compiler does not ask the processor for you.
 
 ## Calling a function, and not coming back
 
-`call %[f]` calls an `export fn`; `clobber(sysv)` names everything such a
+`call {f}` calls an `export fn`; `clobber(sysv)` names everything such a
 call loses, and the arguments are `spent` in the convention's registers:
 
 ```mlx
 export fn add(a: u64, b: u64) -> u64 { return a + b }
 
 pub fn addThere(a: u64, b: u64) -> u64 {
-    return unsafe { @asm(u64, "call %[add]",
+    return unsafe { @asm(u64, "call {add}",
         .result = out(rax), .a = spent(rdi, a), .b = spent(rsi, b),
         .add = symbol(add), clobber(sysv)) }
 }
 ```
 
 A text that does not come back has the type `noreturn`, and it alone may
-set `%rsp` and `%rbp` and jump out:
+set `rsp` and `rbp` and jump out:
 
 ```mlx
 pub fn enter(entry: usize, stack: usize) -> noreturn {
     unsafe { @asm(noreturn, "
-            movq %[stack], %rsp
-            xorl %ebp, %ebp
-            jmpq *%[entry]
+            mov rsp, {stack}
+            xor ebp, ebp
+            jmp {entry}
         ",
         .entry = in(reg, entry), .stack = in(reg, stack)) }
 }
@@ -271,7 +282,7 @@ Mlx code beside it. A branch that is not taken is only parsed:
 // The number of the lowest bit set in x, which is not 0.
 pub fn lowestBit(x: u64) -> u64 {
     if comptime builtin.arch == builtin.Arch.x86_64 {
-        return unsafe { @asm(u64, "bsfq %[x], %[r]", .x = in(reg, x), .r = out(reg)) }
+        return unsafe { @asm(u64, "bsf {r}, {x}", .x = in(reg, x), .r = out(reg)) }
     } else {
         var rest = x
         var number: u64 = 0
@@ -289,9 +300,9 @@ pub fn lowestBit(x: u64) -> u64 {
 The place is the line and the column in the assembly, not of the `@asm`.
 
 ```text
-wide.mlx:5:36: error: MLX-E8012: `mulq` writes rdx, which this @asm does not name
+wide.mlx:5:36: error: MLX-E8012: `mul` writes rdx, which this @asm does not name
 wide.mlx:5:36: help: an operand with the place rdx for a result, `clobber(rdx)` when it is lost
-sum.mlx:7:13: error: MLX-E8012: `addq` writes `at`, an `in` operand
+sum.mlx:7:13: error: MLX-E8012: `add` writes `at`, an `in` operand
 sum.mlx:7:13: help: `spent` when its new value is not wanted, `inout` when it is
 mix.mlx:9:13: error: MLX-E8010: `mix` takes 4 arguments, 3 given
 save.mlx:4:9: error: MLX-E8013: the text ends 8 bytes deeper in the stack than it started
@@ -323,6 +334,19 @@ AVX-512. An `@asm` has no value at compile time.
 variables. A text may use them after `clobber(r14, r15)`; the compiler
 keeps and restores them, and such a text calls nothing outside itself.
 
+## For those who know another assembler
+
+| Elsewhere | here |
+| --- | --- |
+| `mov rax, [rip + K]`, `[rel K]` | `mov rax, [{K}]`, with `.K = symbol(K)` |
+| `mov rax, offset K` | `lea rax, [{K}]` |
+| `; comment`, `# comment` | `// comment` |
+| `0Fh`, `017` | `0x0F`, `0o17` |
+| `movsxd`, `cqo`, `movdqa`, ... | as the manual has them, in lower case |
+| `\name` in a macro | `{name}` |
+| `movq $5, 8(%rdi)` (AT&T) | `mov qword [rdi + 8], 5` |
+| `movzbl`, `movslq`, `cltq` (AT&T) | `movzx`, `movsxd`, `cdqe` |
+
 ## For those who know GCC's
 
 | GCC | here |
@@ -330,8 +354,8 @@ keeps and restores them, and such a text calls nothing outside itself.
 | `"=r"(x)`, `"r"(x)`, `"+r"(x)` | `.x = out(reg)`, `in(reg, x)`, `inout(reg, x)` |
 | `"=&r"(x)` | `out(reg)`: a result never shares a register with a value going in |
 | `"a"(x)`, `"=d"(x)` | `in(rax, x)`, `out(rdx)` |
-| `"i"(N)` | `.N = const(N)`, `$%[N]` in the text |
+| `"i"(N)` | `.N = const(N)`, `{N}` in the text |
 | `"memory"`, `"cc"`, `volatile` | always so, no word |
-| `%%rax`, `%k[x]`, `%b[x]` | `%rax`, `%[x:32]`, `%[x:8]` |
+| `%%rax`, `%k[x]`, `%b[x]` | `rax`, `{x:32}`, `{x:8}` |
 | `"=@ccc"(x)` | `.x = flag(c)` |
-| `"m"(x)` | the address: `in(reg, &x)`, and `(%[x])` in the text |
+| `"m"(x)` | the address: `in(reg, &x)`, and `[{x}]` in the text |
