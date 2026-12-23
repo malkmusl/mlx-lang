@@ -1563,13 +1563,13 @@ static void keptParts()
 }
 
 // The notes round a picture made of shapes.
-static const MlxDarkImageVerdict* logo(uint64_t id, const MlxDarkImagePlace& place)
+static std::shared_ptr<const MlxDarkImageVerdict> logo(uint64_t id, const MlxDarkImagePlace& place)
 {
-    static MlxDarkImageVerdict verdict;
     if (id != 7)
         return nullptr;
-    verdict.kind = mlxDarkTone(place.authorGround).distance(mlxDarkTone(place.ground)) < 0.2f ? MlxDarkImageVerdict::Kind::Leave : MlxDarkImageVerdict::Kind::Lift;
-    return &verdict;
+    auto verdict = std::make_shared<MlxDarkImageVerdict>();
+    verdict->kind = mlxDarkTone(place.authorGround).distance(mlxDarkTone(place.ground)) < 0.2f ? MlxDarkImageVerdict::Kind::Leave : MlxDarkImageVerdict::Kind::Lift;
+    return verdict;
 }
 
 static void drawings()

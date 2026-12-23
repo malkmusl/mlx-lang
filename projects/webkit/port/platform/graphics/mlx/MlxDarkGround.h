@@ -28,6 +28,7 @@
 #include "MlxDarkColors.h"
 
 #include <functional>
+#include <memory>
 #include <skia/core/SkColor.h>
 #include <skia/core/SkPoint.h>
 #include <skia/core/SkRect.h>
@@ -104,6 +105,7 @@ public:
     };
     const std::vector<Foreign>& foreign() const { return m_foreign; }
     void setForeign(const SkRect& region, std::vector<Foreign>&&);
+    void forgetForeign() { m_foreign.clear(); }
 
     // RECT was found to be a choice of colours, a stack of sheets: those of
     // this layer are shown true from now on, and RECT is to be painted again
@@ -123,7 +125,7 @@ private:
 struct MlxDarkPictures {
     MlxDarkImageVerdict (*image)(const SkImage&, const SkRect& source, const MlxDarkImagePlace&);
     MlxDarkImageVerdict (*shader)(const SkShader&, const MlxDarkImagePlace&, sk_sp<SkShader>& result);
-    const MlxDarkImageVerdict* (*vector)(uint64_t id, const MlxDarkImagePlace&);
+    std::shared_ptr<const MlxDarkImageVerdict> (*vector)(uint64_t id, const MlxDarkImagePlace&);
 };
 
 // The recording and where it belongs.

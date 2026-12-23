@@ -1158,7 +1158,7 @@ static void vectors()
     expect(!mlxDarkVectorImageKnown(1234), "an SVG image is new");
     uint64_t logo = remember(1234, 260, 48, wordmark(0xffe8590c, 0xff222222));
     expect(logo && mlxDarkVectorImageKnown(1234) == logo, "an SVG image is known");
-    auto* verdict = mlxDarkVectorImage(logo, placeOn());
+    auto verdict = mlxDarkVectorImage(logo, placeOn());
     expect(verdict && verdict->kind == Kind::Lift, "an SVG logo is lifted");
     if (verdict) {
         SkColor dark = verdict->changed(SkColor4f::FromColor(0xff222222)).toSkColor();
@@ -1290,7 +1290,7 @@ static void times()
     SkCanvas canvas(office);
     officeLogo(canvas);
     MlxDarkPixels pixels { office.getAddr32(0, 0), 236, 86, 236 };
-    if (auto* verdict = mlxDarkVectorImage(mlxDarkRememberVectorImage(1, pixels), placeOn())) {
+    if (auto verdict = mlxDarkVectorImage(mlxDarkRememberVectorImage(1, pixels), placeOn())) {
         double best = 1e9;
         float sum = 0;
         for (int i = 0; i < 100; ++i) {

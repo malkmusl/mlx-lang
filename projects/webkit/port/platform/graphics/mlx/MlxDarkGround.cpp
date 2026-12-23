@@ -191,7 +191,12 @@ void MlxDarkGround::replace(const SkRect& region, std::vector<Area>&& areas)
         auto middle = sizes.end() - most / 2;
         std::nth_element(sizes.begin(), middle, sizes.end());
         float least = *middle;
-        std::erase_if(kept, [least](auto& area) { return area.rect.width() * area.rect.height() < least; });
+        // (Of a thousand rows of one size the oldest.)
+        auto equal = std::count(sizes.begin(), middle, least);
+        std::erase_if(kept, [&](auto& area) {
+            float size = area.rect.width() * area.rect.height();
+            return size < least || (size == least && equal-- > 0);
+        });
     }
     m_areas = std::move(kept);
 }
@@ -282,6 +287,8 @@ struct Draw {
     // is the rim of, painted just after.
     int shadow { none };
     int rimOf { none };
+    // As a ground, in m_shapes.
+    int shape { none };
     Kind kind { Kind::Area };
     bool translucent { false };
     // Laid over by a mode of its own (mix-blend-mode).
@@ -302,6 +309,9 @@ struct Draw {
     bool picture { false };
     // A picture that one looks through.
     bool open { false };
+    // What it lies on, once that was told.
+    bool placed { false };
+    MlxDarkPlace on { };
     bool bold { false };
     // A path that is no box.
     bool shaped { false };
@@ -348,6 +358,9 @@ struct Shape {
     const SkPath* path { nullptr };
     SkMatrix inverse;
     int cut { none };
+    // Its nodes, row by row of its cells.
+    int node { none };
+    SkIRect cells { SkIRect::MakeEmpty() };
 };
 
 // A shape that what follows is cut to, within another one.
@@ -361,7 +374,7 @@ struct NoteRange {
     MlxDarkNote kind;
     uint64_t id;
     int draw { none };
-    const MlxDarkImageVerdict* verdict { nullptr };
+    std::shared_ptr<const MlxDarkImageVerdict> verdict { };
 };
 
 bool isNeutral(const MlxDarkTone& tone)
@@ -404,6 +417,7 @@ public:
         , m_columns(static_cast<int>(std::ceil(m_bounds.width() / cell)) + 1)
         , m_rows(static_cast<int>(std::ceil(m_bounds.height() / cell)) + 1)
         , m_heads(static_cast<size_t>(m_columns) * m_rows, none)
+        , m_floors(static_cast<size_t>(m_columns) * m_rows, none)
     {
         m_draws.reserve(record.count());
         auto& layer = where.layer;
@@ -545,8 +559,16 @@ private:
     void addFade(Draw&, const SkGradientBaseShader&, const SkMatrix& local);
     void finish(Draw&, bool ground, const SkPath* = nullptr);
     void setGround(const SkRect& device, int draw, const SkPath*);
-    // The last painted at a point, before the draw BEFORE.
-    int groundAt(float x, float y, int before = std::numeric_limits<int>::max()) const;
+    // The last painted at a point; the last before the draw INDEX.
+    int groundAt(float x, float y) const;
+    int groundUnder(int index, float x, float y) const;
+    int groundFrom(int node, float x, float y, int before) const;
+    int cellOf(float x, float y) const
+    {
+        // (No place is none of them, NaN neither.)
+        return x >= 0 && y >= 0 && x < m_columns * cell && y < m_rows * cell ? static_cast<int>(y / cell) * m_columns + static_cast<int>(x / cell) : none;
+    }
+    bool isWithin(const SkPath&, const SkMatrix& inverse, float x, float y) const;
     void erase(const SkRect&);
     void findChoices();
     void findField(Draw&);
@@ -646,6 +668,25 @@ private:
     std::vector<Cut> m_cuts;
     std::vector<Node> m_nodes;
     std::vector<int> m_heads;
+    // The last of a cell's nodes that covers all of it.
+    std::vector<int> m_floors;
+    // What looking for grounds took: past the most it looks less far, so
+    // that no page makes this longer than its painting.
+    static constexpr uint64_t mostSteps = 4'000'000;
+    static constexpr uint64_t mostPathPoints = 4'000'000;
+    mutable uint64_t m_steps { 0 };
+    mutable uint64_t m_pathPoints { 0 };
+    // How many films on each other are looked through at a point: the next is
+    // taken as it is at its middle.
+    static constexpr int mostFilms = 16;
+    int m_films { 0 };
+    // (After so many looks beneath one, no deeper than the next.)
+    static constexpr int mostLooks = 200'000;
+    int m_looks { 0 };
+    // How far down a stack of grounds something is looked for.
+    static constexpr int mostGrounds = 64;
+    // The first after the last shadow looked at that is none (resolveShadow).
+    int m_afterShadows { 0 };
     std::vector<MlxDarkGround::Foreign> m_foreign;
     // Of the layer's areas those shown true till now, and the stacks of
     // them that go on beyond this piece (CSS pixels).
@@ -657,56 +698,87 @@ private:
 
 // --- The first walk: what is there -------------------------------------------
 
-int Pass::groundAt(float x, float y, int before) const
+int Pass::groundAt(float x, float y) const
 {
-    int column = static_cast<int>(x / cell);
-    int row = static_cast<int>(y / cell);
-    if (x < 0 || y < 0 || column >= m_columns || row >= m_rows)
+    int cell = cellOf(x, y);
+    return cell == none ? none : groundFrom(m_heads[cell], x, y, std::numeric_limits<int>::max());
+}
+
+int Pass::groundUnder(int index, float x, float y) const
+{
+    int cell = cellOf(x, y);
+    if (cell == none)
         return none;
-    for (int node = m_heads[static_cast<size_t>(row) * m_columns + column]; node != none; node = m_nodes[node].next) {
+    // (From its own place in the cell on, not from the last one painted: of a
+    // thousand films on each other each is asked for what is beneath it.)
+    if (int own = m_draws[index].shape; own != none) {
+        auto& shape = m_shapes[own];
+        if (SkIPoint at { cell % m_columns, cell / m_columns }; shape.cells.contains(at.fX, at.fY)) {
+            int node = shape.node + (at.fY - shape.cells.fTop) * shape.cells.width() + at.fX - shape.cells.fLeft;
+            // (Nothing is known beneath what covers all of the cell.)
+            return node < m_floors[cell] ? none : groundFrom(m_nodes[node].next, x, y, index);
+        }
+    }
+    return groundFrom(m_heads[cell], x, y, index);
+}
+
+// Whether PATH has the point in it: in its box, once many points of paths
+// were gone through (a map's outline under a thousand names).
+bool Pass::isWithin(const SkPath& path, const SkMatrix& inverse, float x, float y) const
+{
+    auto point = inverse.mapPoint({ x, y });
+    if (!path.getBounds().contains(point.fX, point.fY))
+        return path.isInverseFillType();
+    if (m_pathPoints >= mostPathPoints)
+        return true;
+    m_pathPoints += path.countPoints() + 8;
+    return path.contains(point.fX, point.fY);
+}
+
+int Pass::groundFrom(int node, float x, float y, int before) const
+{
+    // (Thousands of small boxes in one cell: the last ones are looked at.)
+    for (int steps = m_steps < mostSteps ? mostSteps : 256; node != none && steps--; node = m_nodes[node].next) {
+        ++m_steps;
         auto& shape = m_shapes[m_nodes[node].shape];
-        if (shape.draw == none)
-            return none;
-        if (shape.draw >= before)
+        auto& draw = m_draws[shape.draw];
+        if (shape.draw >= before || !holds(draw.area, x, y) || holds(draw.hole, x, y))
             continue;
-        if (!holds(m_draws[shape.draw].area, x, y) || holds(m_draws[shape.draw].hole, x, y))
+        if (shape.path && !isWithin(*shape.path, shape.inverse, x, y))
             continue;
-        if (shape.path) {
-            auto point = shape.inverse.mapPoint({ x, y });
-            if (!shape.path->contains(point.fX, point.fY))
-                continue;
-        }
         bool isCutOff = false;
-        for (int cut = shape.cut; cut != none && !isCutOff; cut = m_cuts[cut].outer) {
-            auto point = m_cuts[cut].inverse.mapPoint({ x, y });
-            isCutOff = !m_cuts[cut].path->contains(point.fX, point.fY);
-        }
-        if (isCutOff)
-            continue;
-        return shape.draw;
+        int cuts = 32;
+        for (int cut = shape.cut; cut != none && !isCutOff && cuts--; cut = m_cuts[cut].outer)
+            isCutOff = !isWithin(*m_cuts[cut].path, m_cuts[cut].inverse, x, y);
+        if (!isCutOff)
+            return shape.draw;
     }
     return none;
 }
 
 void Pass::setGround(const SkRect& device, int draw, const SkPath* path)
 {
-    Shape shape { draw, nullptr, { }, draw == none ? none : m_state.cut };
+    Shape shape { draw, nullptr, { }, m_state.cut };
     if (path && m_state.matrix.invert(&shape.inverse))
         shape.path = path;
-    int index = static_cast<int>(m_shapes.size());
-    m_shapes.push_back(shape);
+    shape.node = static_cast<int>(m_nodes.size());
     int left = std::max(0, static_cast<int>(device.fLeft / cell));
     int top = std::max(0, static_cast<int>(device.fTop / cell));
     int right = std::min(m_columns - 1, static_cast<int>(device.fRight / cell));
     int bottom = std::min(m_rows - 1, static_cast<int>(device.fBottom / cell));
+    shape.cells = SkIRect::MakeLTRB(left, top, right + 1, bottom + 1);
+    int index = m_draws[draw].shape = static_cast<int>(m_shapes.size());
+    m_shapes.push_back(shape);
     for (int row = top; row <= bottom; ++row) {
         for (int column = left; column <= right; ++column) {
             int& head = m_heads[static_cast<size_t>(row) * m_columns + column];
             // (What a whole cell is covered with is all there is in it, unless
             // one sees through it.)
-            bool covers = !shape.path && shape.cut == none && (draw == none || (m_draws[draw].hole.isEmpty() && !m_draws[draw].translucent)) && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
+            bool covers = !shape.path && shape.cut == none && m_draws[draw].hole.isEmpty() && !m_draws[draw].translucent && device.fLeft <= column * cell && device.fTop <= row * cell && device.fRight >= std::min((column + 1) * cell, m_bounds.fRight) && device.fBottom >= std::min((row + 1) * cell, m_bounds.fBottom);
             int next = covers ? none : head;
             head = static_cast<int>(m_nodes.size());
+            if (covers)
+                m_floors[static_cast<size_t>(row) * m_columns + column] = head;
             m_nodes.push_back({ index, next });
         }
     }
@@ -717,7 +789,7 @@ void Pass::erase(const SkRect& device)
 {
     if (device.contains(m_bounds)) {
         std::fill(m_heads.begin(), m_heads.end(), none);
-        return;
+        std::fill(m_floors.begin(), m_floors.end(), static_cast<int>(m_nodes.size()));
     }
 }
 
@@ -1734,10 +1806,16 @@ static SkColor4f fadeColor(const Fade& fade, const std::vector<SkColor4f>& color
 // What lies at a point beneath the draw INDEX.
 MlxDarkPlace Pass::placeUnder(int index, float x, float y)
 {
-    int ground = groundAt(x, y, index);
-    while (ground != none && m_draws[ground].mask)
+    int ground = groundUnder(index, x, y);
+    for (int steps = mostGrounds; ground != none && m_draws[ground].mask && steps--;)
         ground = m_draws[ground].ground;
-    return ground == none ? placeBeneath({ x, y }) : placeAt(ground, x, y);
+    if (ground == none)
+        return placeBeneath({ x, y });
+    ++m_films;
+    ++m_looks;
+    auto place = placeAt(ground, x, y);
+    --m_films;
+    return place;
 }
 
 MlxDarkPlace Pass::placeAt(int index, float x, float y)
@@ -1760,6 +1838,8 @@ MlxDarkPlace Pass::placeAt(int index, float x, float y)
             return place;
         }
     }
+    if (m_films >= (m_looks < mostLooks ? mostFilms : 1))
+        return { draw.author, draw.shown, draw.picture };
     if (draw.film) {
         auto place = placeUnder(index, x, y);
         return { mlxDarkOver(draw.filmAuthor, place.author), mlxDarkOver(draw.filmShown, place.shown), place.picture && draw.filmAuthor.fA < 0.85f };
@@ -1787,7 +1867,7 @@ MlxDarkPlace Pass::placeOf(Draw& draw)
         if ((below.kind == Kind::Picture || below.kind == Kind::Drawing) && around(below.area, draw.area, 2 / m_css)) {
             resolve(draw.ground);
             if (below.open && !below.picture)
-                return placeOf(below);
+                return below.on;
         }
     }
     auto [x, y] = draw.middle;
@@ -1994,7 +2074,8 @@ void Pass::resolveFade(Draw& draw, const MlxDarkPlace& place, MlxDarkRole role)
         // (To the page's own colour, over a picture, a coloured shape: the
         // page's.)
         if (clear && !sameColor(opaque(stop), place.author)) {
-            for (int index = draw.ground; index != none; index = m_draws[index].ground) {
+            int steps = mostGrounds;
+            for (int index = draw.ground; index != none && steps--; index = m_draws[index].ground) {
                 auto& below = m_draws[index];
                 if (below.kind == Kind::Area && below.color.fA >= 0.998f && below.fade == none && sameColor(below.author, opaque(stop))) {
                     color = below.shown;
@@ -2265,7 +2346,8 @@ const Draw* Pass::paperOfFilm(const Draw& draw, const SkColor4f& color) const
     // (With words on it a denser one is a card.)
     if (draw.fade != none || draw.note != none || color.fA >= (draw.texts ? 0.4f : 0.6f) || draw.ground == none)
         return nullptr;
-    for (int index = draw.ground; index != none; index = m_draws[index].ground) {
+    int steps = mostGrounds;
+    for (int index = draw.ground; index != none && steps--; index = m_draws[index].ground) {
         auto& below = m_draws[index];
         if (below.kind != Kind::Area || below.note != none || below.picture)
             return nullptr;
@@ -2468,7 +2550,9 @@ void Pass::resolveShadow(Draw& draw, const MlxDarkPlace& place)
         return;
     if (sameColor(place.author, place.shown)) {
         // What it lies on stayed: it follows its box.
-        int box = static_cast<int>(&draw - m_draws.data()) + 1;
+        int& box = m_afterShadows;
+        if (int index = static_cast<int>(&draw - m_draws.data()); box <= index)
+            box = index + 1;
         while (box < static_cast<int>(m_draws.size()) && m_draws[box].kind == Kind::Shadow)
             ++box;
         if (draw.hole.isEmpty() || box >= static_cast<int>(m_draws.size()) || m_draws[box].shadow == none || !around(draw.hole, m_draws[box].area, 3 / m_css))
@@ -2717,7 +2801,8 @@ void Pass::resolve(int index)
             return;
         }
     }
-    auto place = placeOf(draw);
+    auto place = draw.on = placeOf(draw);
+    draw.placed = true;
     if (draw.rimOf != none) {
         // A line of the box within, not of what lies around both.
         auto [x, y] = m_draws[draw.rimOf].middle;
@@ -2792,12 +2877,10 @@ void Pass::remember()
         return;
     std::vector<MlxDarkGround::Area> areas;
     for (auto& shape : m_shapes) {
-        if (shape.draw == none)
-            continue;
         auto& draw = m_draws[shape.draw];
         if (!draw.resolved)
             continue;
-        auto place = placeOf(draw);
+        auto place = draw.placed ? draw.on : placeOf(draw);
         MlxDarkGround::Area area { inLayer(draw.area), mlxDarkWord(draw.author), mlxDarkWord(draw.shown), mlxDarkWord(place.author), mlxDarkWord(place.shown), draw.picture, draw.kept, draw.veil != none };
         if (draw.hole.isEmpty()) {
             areas.push_back(area);
