@@ -1,0 +1,161 @@
+// std.crypto.machine: what of std.crypto the processor does itself.
+//
+// Products modulo the curves' primes and any odd number, AES, GHASH,
+// ChaCha20, Poly1305 and the SHA functions are written in x86-64's own
+// instructions as well as in Mlx. The code is tools/crypto/*.s, whose
+// bytes tools/crypto/generate.py writes into ./x86_64 as string literals.
+// A program's string literals lie with its code, in memory that may be
+// read and run and not written, so the functions are called where they
+// lie: nothing is mapped, copied or made executable. Every one has its
+// like in Mlx beside its caller, which is what other processors run; the
+// tests run both and compare (limit).
+//
+//     if machine.has(machine.AES) {
+//         const area = machine.take()
+//         ... the operands copied into the area ...
+//         machine.at(Blocks, code.code(), code.aes_encrypt)(area, ...)
+//         ... the results copied out ...
+//         machine.give(area, 40)
+//     }
+//
+// What such a function is given lies in an area, or among the program's
+// literals, never in a caller's memory: a call through a pointer lets
+// what it is given escape for all the compiler knows, and a local that
+// escapes, the callers' too, comes from the aggregate arena, where it
+// stays until the program ends. A copy in and out costs a few
+// nanoseconds, and an area is wiped when it is given back.
+
+const builtin = @import("builtin")
+const word = @import("../sync/word.mlx")
+const cpu = @import("./x86_64/cpu.mlx")
+
+pub const X86_64 = builtin.arch == builtin.Arch.x86_64
+
+// SSSE3's byte shuffles: ChaCha20.
+pub const SHUFFLE: u32 = 1
+// AES's rounds and the carry-less product: AES and GHASH.
+pub const AES: u32 = 2
+// SHA-1's and SHA-256's rounds.
+pub const SHA: u32 = 4
+// What every x86-64 processor has: the numbers, Poly1305, SHA-512.
+pub const WORDS: u32 = 8
+
+// Set in `found` once the processor was asked.
+const ASKED: u32 = 256
+var found: u32 = 0
+
+const Ask = fn() -> u32
+
+fn ask() -> u32 {
+    if comptime X86_64 {
+        const features = at(Ask, cpu.code(), cpu.cpu_features)
+        return features() | WORDS | ASKED
+    }
+    return ASKED
+}
+
+// Whether the processor has `feature` (one of the above).
+pub fn has(feature: u32) -> bool {
+    if comptime X86_64 {
+        var answer = @atomicLoad(u32, &found, monotonic)
+        if answer == 0 {
+            // Whoever else asks at the same time writes the same.
+            answer = ask()
+            @atomicStore(u32, &found, answer, monotonic)
+        }
+        return (answer & feature) != 0
+    }
+    return false
+}
+
+// For tests: has() says yes to the features in `allowed` at most (0: the
+// Mlx code runs alone), of those the processor has.
+pub fn limit(allowed: u32) -> void { @atomicStore(u32, &found, (ask() & allowed) | ASKED, monotonic) }
+
+// The function `offset` bytes into `code` (tools/crypto/NAME.s says what
+// it asks of its arguments; it checks nothing).
+pub inline fn at(comptime Function: type, code: [*]const u8, offset: usize) -> Function {
+    return unsafe { @ptrFromInt(Function, @intFromPtr(code) + offset) }
+}
+
+// The limbs of an area: 12 KiB.
+pub const AREA: usize = 1536
+// A holder does not wait for anything, so there are as many as threads
+// may well compute at once; one more waits until an area is given back.
+const AREAS: usize = 8
+var areas: [12288]u64 = undefined
+var held: [8]u32 = [8]u32{ 0, 0, 0, 0, 0, 0, 0, 0 }
+
+// An area of AREA limbs for the caller alone, until it gives it back.
+// Its content is anything (zeroes, or what a holder did not say it
+// used).
+pub fn take() -> [*]u64 {
+    while true {
+        var index: usize = 0
+        while index < AREAS {
+            if @atomicLoad(u32, &held[index], monotonic) == 0 && @atomicRmw(u32, &held[index], xchg, 1, acquire) == 0 {
+                const all: [*]u64 = &areas
+                return all + index * AREA
+            }
+            index += 1
+        }
+        word.yield()
+    }
+}
+
+// `length` bytes into an area, and out of it.
+pub fn load(to: [*]u64, bytes: [*]const u8, length: usize) -> void { copy(unsafe { @ptrCast([*]u8, to) }, bytes, length) }
+
+pub fn store(bytes: [*]u8, from: [*]const u64, length: usize) -> void { copy(bytes, unsafe { @ptrCast([*]const u8, from) }, length) }
+
+// (std.mem's copy and zero go by way of integers, after which the
+// compiler no longer sees that they keep nothing: a caller's local would
+// escape in them after all. These say it with casts.)
+const Block = struct { bytes: [512]u8 }
+
+inline fn copy(to: [*]u8, from: [*]const u8, length: usize) -> void {
+    var at: usize = 0
+    while at + 512 <= length {
+        // The processor's own block move.
+        unsafe { @ptrCast(*Block, to + at).* = @ptrCast(*const Block, from + at).* }
+        at += 512
+    }
+    const target = unsafe { @ptrCast([*]u64, to) }
+    const source = unsafe { @ptrCast([*]const u64, from) }
+    var word = at / 8
+    while word * 8 + 8 <= length {
+        target[word] = source[word]
+        word += 1
+    }
+    at = word * 8
+    while at < length {
+        to[at] = from[at]
+        at += 1
+    }
+}
+
+// Zeroes over `length` bytes of anybody's.
+pub fn wipe(bytes: [*]u8, length: usize) -> void {
+    const words = unsafe { @ptrCast([*]u64, bytes) }
+    var word: usize = 0
+    while word < length / 8 {
+        words[word] = 0
+        word += 1
+    }
+    var at = word * 8
+    while at < length {
+        bytes[at] = 0
+        at += 1
+    }
+}
+
+// The most bytes of a text to have in an area at once, a multiple of
+// every hash's and cipher's block: what is left are 512 limbs.
+pub const PIECE: usize = 8192
+
+// The area back, its first `used` limbs wiped.
+pub fn give(area: [*]u64, used: usize) -> void {
+    wipe(unsafe { @ptrCast([*]u8, area) }, used * 8)
+    const all: [*]u64 = &areas
+    @atomicStore(u32, &held[(@intFromPtr(area) - @intFromPtr(all)) / (AREA * 8)], 0, release)
+}
