@@ -1050,7 +1050,14 @@ alone among them). Several, for a layer or an image filter, add up, and a
 blend such as the hue shows more of a small difference (124 of 255 once in
 random drawings).
 tests/skia/check.sh compares all of them with Skia's (`--times`: their
-CPU time a pixel). The compositor
+CPU time a pixel). A picture that is scaled upright (a video in the
+compositor, a large picture in a tile) has its two rows mixed column by
+column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
+for another, 2 where there is nothing in it, which is left out. An area
+of more than 64 K pixels is painted in parts, rows together, by the
+thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
+`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
+The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
 copied or blended) rather than as an image shader, and which leaves out
@@ -1296,7 +1303,9 @@ image of it is. Who makes them:
   at 1/2); a PNG and a lossless WebP do not, all their pixels are read and
   averaged. When it is later drawn larger it is decoded again, whole. No more
   pictures are decoded at a time than half the processors
-  (`MlxPicture::decodeInTurn`), however many a page has.
+  (`MlxPicture::decodeInTurn`), however many a page has, and those asked
+  for last come first: of a page scrolled fast the pictures in view at the
+  end do not wait for all that came by.
 - The painting threads for every other picture: in the layers of a
   composited element, and those that were painted before, WebCore wants the
   image at once, on the main thread, so that nothing flashes. It gets one

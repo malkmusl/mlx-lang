@@ -30,6 +30,7 @@
 #include "ProcessWarming.h"
 #include "SecurityOrigin.h"
 #include "port/MlxWebPort.h"
+#include "port/platform/graphics/mlx/MlxSkiaPipeline.h"
 #include "port/platform/graphics/mlx/MlxSkiaRoutines.h"
 #include <wtf/RunLoop.h>
 #include <wtf/text/CString.h>
@@ -331,6 +332,7 @@ void MlxPlatformStrategies::initialize()
     // port's, SkiaRoutinesMlx.cpp: set before any page, and so before any
     // thread that paints one.)
     installMlxSkiaRoutines();
+    startMlxSkiaPipelineWorkers();
 #if ENABLE(VIDEO)
     // The media engine (MP4, AAC, H.264 over the Mlx side; PORT.md,
     // "Media"), registered before any player asks for one.
