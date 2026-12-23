@@ -35,8 +35,8 @@
 #  12. tabs (projects/voyager/tests/tabs.html): a `target=_blank` link and
 #      window.open each open second.html in a new tab, shown; a middle
 #      click on the link opens it in a tab behind, which loads while
-#      another is shown; Ctrl+1, Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+9 show
-#      tabs, Ctrl+T opens one with the address field taking the keys,
+#      another is shown and shows its page once it is chosen; Ctrl+1,
+#      Ctrl+4, Ctrl+Tab and Ctrl+Shift+Tab show tabs, Ctrl+T opens one with the address field taking the keys,
 #      Ctrl+W closes them, the last one closing the window; Ctrl+Shift+B
 #      folds the sidebar to its narrow strip and opens it again (the page
 #      moves left by the difference and back);
@@ -118,6 +118,17 @@
 #      "textures T") come back to one tab's (BitmapTexturePool's unused
 #      textures released on the main thread's run loop, whichever page
 #      asked for them first).
+#  26. videos: a file played by itself to its end, H.264 (media.html) and
+#      H.265 (hevc.html), decoded on the CPU here; and a page that plays
+#      through a media source (mse.html): a script's play() far inside the
+#      video, seeks in and out of the buffer, another size, the end, a
+#      second video and a second element; and videos under a reader's
+#      clicks (msepages.html): the next one without a load, a second
+#      tab's, the first's again, another page while it plays; and six
+#      videos that start and stop on one page, seeks during seeks, a
+#      source buffer taken away as it is read, videos without sound and
+#      sound without a video, a source without an end, a fragmented file
+#      (mseplayers.html).
 #
 #   tools/check_voyager.sh [--no-build] [--voyager PROGRAM] [--keep DIR]
 #     (--keep: the screenshots and Voyager's log, kept in DIR)
@@ -438,6 +449,9 @@ ctrl() { printf 'down 29\n'; for key in "$@"; do printf 'down %s\n' "$key"; done
     echo "pointer $(( x0 + 120 )) $(( y0 + 40 ))"
     echo "press 274"; echo "release 274"; echo "wait 5000"
     echo "shot $work/tabs.ppm"
+    ctrl 5
+    echo "shot $work/behind.ppm"
+    ctrl 2
     ctrl 15
     ctrl 42 15
     ctrl 20
@@ -463,9 +477,14 @@ loaded=$(grep -n "^voyager: tab 4 title second$" "$log" | to_end head -1 | cut -
 shown=$(grep -n "^voyager: tab 4 shown$" "$log" | to_end head -1 | cut -d: -f1)
 [[ -n "$loaded" && -n "$shown" && "$loaded" -lt "$shown" ]] || { cat "$log" >&2; fail "a middle click on the link did not open it in a tab behind that loads while another is shown"; }
 echo "ok   a middle click opens the link in a tab behind, which loads (background tabs keep running)"
+# (The page changes nothing once it has loaded: what it painted while it
+# was behind, or did not, is all there is.)
+box=$(box_of "$work/behind.ppm" 3366cc)
+[[ -n "$box" ]] || fail "the tab that loaded behind shows nothing of its page (Ctrl+4)"
+echo "ok   that tab shows its page when it is chosen (its box: $box)"
 # (A new tab is shown before its page has a title: the empty ones left out.)
 titles=$(grep "^voyager: title ." "$log" | sed 's/^voyager: title //' | tr '\n' '|')
-[[ "$titles" == "tabs|second|tabs|second|tabs|second|tabs|second|"* ]] || { cat "$log" >&2; fail "Ctrl+1, Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+T did not show the tabs expected (titles: $titles)"; }
+[[ "$titles" == "tabs|second|tabs|second|tabs|second|tabs|second|tabs|second|"* ]] || { cat "$log" >&2; fail "Ctrl+1, Ctrl+4, Ctrl+Tab, Ctrl+Shift+Tab and Ctrl+T did not show the tabs expected (titles: $titles)"; }
 grep -q "^voyager: tab 5 url file://.*/projects/voyager/tests/second.html?typed$" "$log" && grep -q "^voyager: tab 5 closed$" "$log" || { cat "$log" >&2; fail "Ctrl+T and an address typed did not load in a new tab, or Ctrl+W did not close it"; }
 echo "ok   Ctrl+1, Ctrl+Tab, Ctrl+Shift+Tab show tabs; Ctrl+T opens one for an address, Ctrl+W closes it"
 grep -q "^voyager: sidebar width 48$" "$log" && grep -q "^voyager: sidebar width 220$" "$log" || { cat "$log" >&2; fail "Ctrl+Shift+B did not fold the sidebar and open it again"; }
@@ -874,15 +893,23 @@ fi
 # page reports playing and the end through its title and its
 # background, and the video's box shows its pictures (test.mp4 is
 # black with white text, a white disc and colour bars).
+# Voyager takes a second or ten to start: a picture of the screen every
+# two seconds, the first with the video playing (green) is looked at.
+playing_shot() {
+    local shot
+    for shot in "$work/$1"-playing?.ppm; do
+        [[ -n "$(box_of "$shot" 00c000)" ]] && cp "$shot" "$work/$1-playing.ppm" && return 0
+    done
+    return 1
+}
 write_runner "$work/voyager-media" media.html
-printf 'wait 5000\nshot %s\nwait 9000\nshot %s\nclose\n' "$work/media-playing.ppm" "$work/media-ended.ppm" > "$work/media.script"
+printf 'wait 5000\nshot %s\nwait 2000\nshot %s\nwait 2000\nshot %s\nwait 2000\nshot %s\nwait 8000\nshot %s\nclose\n' "$work"/media-{playing1,playing2,playing3,playing4,ended}.ppm > "$work/media.script"
 run_scenario media "$work/media.script" "$work/voyager-media"
 log=$work/voyager.log
 grep -q "^voyager: title media:playing" "$log" || { cat "$log" >&2; fail "the video did not start playing (no media:playing title)"; }
 ended=$(grep -o "^voyager: title media:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
 [[ -n "$ended" ]] && (( ended >= 5 && ended <= 7 )) || { cat "$log" >&2; fail "the video did not end at its 6 s (${ended:-no end})"; }
-playing=$(box_of "$work/media-playing.ppm" 00c000)
-[[ -n "$playing" ]] || fail "the page was not green while the video played"
+playing_shot media || fail "the page was not green while the video played"
 ended_box=$(box_of "$work/media-ended.ppm" 0000c0)
 [[ -n "$ended_box" ]] || fail "the page was not blue after the video ended"
 frame=$(box_of "$work/media-playing.ppm" 000000)
@@ -927,15 +954,14 @@ echo "ok   a video plays by itself and ends at $ended s: the page green then blu
 # and its background, and the video's box shows its colour bars (red and
 # blue pixels in the page, which is green while it plays).
 write_runner "$work/voyager-hevc" hevc.html
-printf 'wait 3000\nshot %s\nwait 6000\nshot %s\nclose\n' "$work/hevc-playing.ppm" "$work/hevc-ended.ppm" > "$work/hevc.script"
+printf 'wait 3000\nshot %s\nwait 1200\nshot %s\nwait 1200\nshot %s\nwait 1200\nshot %s\nwait 1200\nshot %s\nwait 1200\nshot %s\nwait 8000\nshot %s\nclose\n' "$work"/hevc-{playing1,playing2,playing3,playing4,playing5,playing6,ended}.ppm > "$work/hevc.script"
 run_scenario hevc "$work/hevc.script" "$work/voyager-hevc"
 log=$work/voyager.log
 grep -q "^voyager: title hevc:playing" "$log" || { cat "$log" >&2; fail "the H.265 video did not start playing (no hevc:playing title)"; }
 ended=$(grep -o "^voyager: title hevc:ended:[0-9]*" "$log" | tail -1 | cut -d: -f4)
 [[ -n "$ended" ]] && (( ended >= 2 && ended <= 4 )) || { cat "$log" >&2; fail "the H.265 video did not end at its 3 s (${ended:-no end})"; }
-page=$(box_of "$work/hevc-playing.ppm" 00c000)
-read -r px py pw ph <<< "$page"
-[[ -n "$page" ]] || fail "the page was not green while the H.265 video played"
+playing_shot hevc || fail "the page was not green while the H.265 video played"
+read -r px py pw ph <<< "$(box_of "$work/hevc-playing.ppm" 00c000)"
 [[ -n "$(box_of "$work/hevc-ended.ppm" 0000c0)" ]] || fail "the page was not blue after the H.265 video ended"
 decoded=$(python3 -I - "$work/hevc-playing.ppm" "$px" "$py" "$pw" "$ph" << 'EOF'
 import sys
@@ -970,6 +996,82 @@ EOF
 read -r red blue <<< "$decoded"
 (( red >= 500 && blue >= 500 )) || fail "the H.265 video's box does not show its pictures (${red:-?} red and ${blue:-?} blue pixels; the CPU's H.265 decoder did not run?)"
 echo "ok   an H.265 video plays by itself and ends at $ended s: the page green then blue, the video showing its colour bars (decoded on the CPU by std.h265.decode)"
+# 26c: a page that plays through a media source as the large video sites
+# do (mse.html, whose segments its own mse.js makes: H.264 pictures that
+# say their second and their number, and silent AAC): play() by the
+# page's script an hour into the video, the picture kept at the clock,
+# pause and play, a seek in what is buffered and one out of it, another
+# size without a seek, the buffer replaced while it plays, the end, a
+# second video on the same element and a second element beside it. The
+# page looks at its pictures itself (a canvas) and says each step in its
+# title, or the first thing wrong; the screenshot has both videos where
+# the page puts them, blue 640x480 and red 160x120.
+write_runner "$work/voyager-mse" mse.html "MLX_TRACE_MEDIA=1"
+printf 'wait 45000\nshot %s\nclose\n' "$work/mse.ppm" > "$work/mse.script"
+run_scenario mse "$work/mse.script" "$work/voyager-mse"
+log=$work/voyager.log
+wrong=$(grep "^voyager: title mse:failed" "$log" | to_end head -1)
+[[ -z "$wrong" ]] || { cat "$log" >&2; fail "a media source page: ${wrong#voyager: title }"; }
+for step in start sync hold inside outside size replaced end second done; do
+    grep -q "^voyager: title mse:$step\$" "$log" || { cat "$log" >&2; fail "a media source page did not come to its step \"$step\" in 45 s"; }
+done
+blue=$(box_of "$work/mse.ppm" 0000ff)
+red=$(box_of "$work/mse.ppm" fe0000)
+read -r bx by bw bh <<< "$blue"
+read -r rx ry rw rh <<< "$red"
+[[ -n "$blue" && -n "$red" ]] && (( bw >= 600 && bh >= 400 && rw >= 150 && rh >= 90 && rx == bx && ry > by + bh )) || fail "the two videos are not on the screen (blue: ${blue:-none}, red: ${red:-none})"
+echo "ok   a media source page plays: a start an hour in, seeks in and out of the buffer, another size, the end, a second video and a second element"
+# 26d: videos through media sources, and a reader who clicks
+# (msepages.html): the next video in the place of the one that plays, the
+# address changed and the page not loaded again; a second tab with a video
+# of its own, while the first's plays on behind it; back in the first;
+# another page while it plays. The page says in its title what plays, by
+# its clock and its pictures.
+write_runner "$work/voyager-pages" msepages.html "MLX_TRACE_MEDIA=1"
+{
+    echo "wait 14000"
+    echo "pointer $(( page_x0 + 120 )) $(( page_y0 + 40 ))"
+    echo "press 272"; echo "release 272"; echo "wait 9000"
+    echo "pointer $(( page_x0 + 340 )) $(( page_y0 + 40 ))"
+    echo "press 272"; echo "release 272"; echo "wait 20000"
+    echo "shot $work/pages-tab.ppm"
+    printf 'down 29\ndown 2\nup 2\nup 29\nwait 11000\n'
+    echo "shot $work/pages-again.ppm"
+    echo "pointer $(( page_x0 + 560 )) $(( page_y0 + 40 ))"
+    echo "press 272"; echo "release 272"; echo "wait 4000"
+    echo "close"
+} > "$work/pages.script"
+run_scenario pages "$work/pages.script" "$work/voyager-pages"
+log=$work/voyager.log
+wrong=$(grep "^voyager: tab [0-9]* title pages:failed" "$log" | to_end head -1)
+[[ -z "$wrong" ]] || { cat "$log" >&2; fail "videos and tabs: ${wrong#voyager: }"; }
+for step in "1 title pages:first" "1 title pages:next" "2 title pages:tab" "1 title pages:again" "1 title second"; do
+    grep -q "^voyager: tab $step\$" "$log" || { cat "$log" >&2; fail "videos and tabs: no \"tab $step\""; }
+done
+red=$(box_of "$work/pages-tab.ppm" fe0000)
+blue=$(box_of "$work/pages-again.ppm" 0000ff)
+[[ -n "$red" && -n "$blue" ]] || fail "videos and tabs: the tabs do not show their own video (red: ${red:-none}, blue: ${blue:-none})"
+echo "ok   videos and tabs: the next video by a click, a second tab's while the first plays on, back again, and away while it plays"
+# 26e: several players on one page and what goes wrong with them
+# (mseplayers.html; its head says the steps): six that start and stop,
+# then stand, when only the last three keep their threads and decoder
+# (the trace's "parked"), and go on from where they stood; seeks during
+# seeks; a source buffer taken away as its segment is read; a duration
+# that grows; no sound track, no video track, no end; the segments as one
+# file (its last step, whose title "done" replaces at once). The page
+# looks at its pictures and its clocks itself.
+write_runner "$work/voyager-players" mseplayers.html "MLX_TRACE_MEDIA=1"
+printf 'wait 75000\nclose\n' > "$work/players.script"
+run_scenario players "$work/players.script" "$work/voyager-players"
+log=$work/voyager.log
+wrong=$(grep "^voyager: title players:failed" "$log" | to_end head -1)
+[[ -z "$wrong" ]] || { cat "$log" >&2; fail "several players: ${wrong#voyager: title }"; }
+for step in six parked seeks removed grows silent sound endless done; do
+    grep -q "^voyager: title players:$step\$" "$log" || { cat "$log" >&2; fail "several players: the page did not come to its step \"$step\" in 75 s"; }
+done
+parked=$(grep -c "^media: parked at" "$log")
+(( parked >= 3 )) || { cat "$log" >&2; fail "several players: $parked of six videos that stand gave back their threads, not 3"; }
+echo "ok   several players: six start and stop, the ones that stand give back their decoders ($parked times), seeks during seeks, a buffer removed as it is read, without sound, without a video, without an end, a fragmented file"
 # 27: typing into text areas (edit.html) and a Backspace in each: the
 # delete command copies the computed font-family into the typing style,
 # which asks the CSS value pool for each family. The top area's font is

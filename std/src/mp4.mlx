@@ -96,6 +96,7 @@ const STCO: u32 = 0x7374636f
 const CO64: u32 = 0x636f3634
 const STSS: u32 = 0x73747373
 const MVEX: u32 = 0x6d766578
+const MEHD: u32 = 0x6d656864
 const TREX: u32 = 0x74726578
 const TRAF: u32 = 0x74726166
 const TFHD: u32 = 0x74666864
@@ -265,7 +266,11 @@ pub const Track = struct {
 pub const Movie = struct {
     allocator: Allocator
     timescale: u32
+    // 0 when not known.
     duration: u64
+    // How long the fragments that follow are together (mehd), in the
+    // movie's timescale; 0 when it does not say.
+    fragmentsDuration: u64
     tracks: [MAX_TRACKS]Track
     trackCount: usize
     // A copy of `moov` (the sample tables point into it).
@@ -280,6 +285,7 @@ pub fn init(movie: *Movie, allocator: Allocator) -> void {
     movie.*.allocator = allocator
     movie.*.timescale = 1000
     movie.*.duration = 0
+    movie.*.fragmentsDuration = 0
     movie.*.trackCount = 0
     movie.*.moovLength = 0
     movie.*.fragmented = false
@@ -322,6 +328,17 @@ fn u8At(bytes: [*]const u8, at: usize) -> u32 { return @intCast(u32, bytes[at]) 
 fn u16At(bytes: [*]const u8, at: usize) -> u32 { return @intCast(u32, mem.readU16Big(bytes, at)) }
 fn u32At(bytes: [*]const u8, at: usize) -> u32 { return mem.readU32Big(bytes, at) }
 fn u64At(bytes: [*]const u8, at: usize) -> u64 { return mem.readU64Big(bytes, at) }
+
+// A duration field, of 64 bits when `wide`: 0 when it says that it is not
+// known (all ones).
+fn durationAt(bytes: [*]const u8, at: usize, wide: bool) -> u64 {
+    if wide {
+        const value = u64At(bytes, at)
+        return if value == 0xffffffffffffffff { @intCast(u64, 0) } else { value }
+    }
+    const value = u32At(bytes, at)
+    return if value == 0xffffffff { @intCast(u64, 0) } else { @intCast(u64, value) }
+}
 
 // A box at `at` within [at, end): its type, where its contents start
 // and end. False when its header does not fit or its size is bad.
@@ -400,6 +417,7 @@ fn parseMoov(movie: *Movie, bytes: [*]const u8, start: usize, end: usize) -> Sta
         movie.*.moovLength = 0
     }
     movie.*.trackCount = 0
+    movie.*.fragmentsDuration = 0
     const length = end - start
     const memory = movie.*.allocator.alloc(length, 16)
     if memory == null { return Status.noMemory }
@@ -421,11 +439,11 @@ fn parseMoov(movie: *Movie, bytes: [*]const u8, start: usize, end: usize) -> Sta
             if version == 1 {
                 if box.contents + 32 > box.end { return Status.corrupt }
                 movie.*.timescale = u32At(moov, box.contents + 20)
-                movie.*.duration = u64At(moov, box.contents + 24)
+                movie.*.duration = durationAt(moov, box.contents + 24, true)
             } else {
                 if box.contents + 20 > box.end { return Status.corrupt }
                 movie.*.timescale = u32At(moov, box.contents + 12)
-                movie.*.duration = @intCast(u64, u32At(moov, box.contents + 16))
+                movie.*.duration = durationAt(moov, box.contents + 16, false)
             }
             if movie.*.timescale == 0 { return Status.corrupt }
         } else if box.kind == TRAK {
@@ -573,11 +591,11 @@ fn parseMdia(track_: *Track, moov: [*]const u8, start: usize, end: usize) -> Sta
             if version == 1 {
                 if box.contents + 32 > box.end { return Status.corrupt }
                 track_.*.timescale = u32At(moov, box.contents + 20)
-                track_.*.duration = u64At(moov, box.contents + 24)
+                track_.*.duration = durationAt(moov, box.contents + 24, true)
             } else {
                 if box.contents + 20 > box.end { return Status.corrupt }
                 track_.*.timescale = u32At(moov, box.contents + 12)
-                track_.*.duration = @intCast(u64, u32At(moov, box.contents + 16))
+                track_.*.duration = durationAt(moov, box.contents + 16, false)
             }
         } else if box.kind == HDLR {
             if box.contents + 12 > box.end { return Status.corrupt }
@@ -868,7 +886,12 @@ fn parseMvex(movie: *Movie, moov: [*]const u8, start: usize, end: usize) -> Stat
     while at < end {
         var box: Box = undefined
         if !readBox(moov, at, end, &box) { return Status.corrupt }
-        if box.kind == TREX {
+        if box.kind == MEHD {
+            if box.contents + 4 > box.end { return Status.corrupt }
+            const wide = u8At(moov, box.contents) == 1
+            if box.contents + (if wide { @intCast(usize, 12) } else { @intCast(usize, 8) }) > box.end { return Status.corrupt }
+            movie.*.fragmentsDuration = durationAt(moov, box.contents + 4, wide)
+        } else if box.kind == TREX {
             if box.contents + 24 > box.end { return Status.corrupt }
             const index = trackIndex(movie, u32At(moov, box.contents + 4))
             if index < MAX_TRACKS {
@@ -1025,6 +1048,44 @@ pub fn seek(movie: *Movie, index: usize, time: u64) -> void {
     while track_.*.sampleIndex < target {
         if !nextSample(movie, index, &sample) { break }
     }
+}
+
+// ---- A fragmented file's samples ----
+//
+// A file whose fragments were all parsed has its samples in the list
+// parse() made, in the file's order, and not in the tracks' tables.
+
+// Track `index`'s next sample in the list from `cursor` on, which goes
+// behind it; false when there is none.
+pub fn nextListed(samples: *Samples, index: usize, cursor: *usize, sample: *Sample) -> bool {
+    var at = cursor.*
+    while at < samples.*.count {
+        const listed = &samples.*.items[at]
+        at += 1
+        if listed.*.track == index {
+            sample.* = listed.*
+            cursor.* = at
+            return true
+        }
+    }
+    cursor.* = at
+    return false
+}
+
+// The cursor for `time` (track timescale): at track `index`'s last sync
+// sample whose decode time is at or before it, or at the list's start.
+pub fn seekListed(samples: *Samples, index: usize, time: u64) -> usize {
+    var found: usize = 0
+    var at: usize = 0
+    while at < samples.*.count {
+        const listed = &samples.*.items[at]
+        if listed.*.track == index {
+            if listed.*.dts > time { break }
+            if listed.*.sync { found = at }
+        }
+        at += 1
+    }
+    return found
 }
 
 // ---- Fragments ----

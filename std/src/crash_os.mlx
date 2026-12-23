@@ -26,6 +26,16 @@ const SignalAction = struct {
     mask: usize
 }
 
+// The action install() gave the signals, for take() to give again: a
+// module's, not a local of the handler's (residency, below, says why).
+var installedAction: SignalAction = SignalAction.{ .handler = 0, .flags = 0, .restorer = 0, .mask = 0 }
+const SIGNALS: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
+// The same signals as a mask (bit N - 1 is signal N), and SIGPIPE's.
+var faultSignals: [1]u64 = [1]u64{ 0xcf8 }
+var pipeSignal: [1]u64 = [1]u64{ 0x1000 }
+const SIG_BLOCK: usize = 0
+const SIG_UNBLOCK: usize = 1
+
 pub fn threadId() -> u32 { return @intCast(u32, linux.syscall0(linux.SYS_gettid)) }
 
 pub fn processId() -> usize { return @bitCast(usize, linux.getpid()) }
@@ -66,14 +76,23 @@ pub fn pageMapped(address: usize) -> bool {
 
 // The process's mappings as /proc/self/maps lists them; 0 bytes where the
 // kernel has no such file (std.crash reads the program's file instead).
-pub fn processMaps(into: [*]u8, capacity: usize) -> usize { return fs.readFile("/proc/self/maps".pointer, into, capacity) }
+// /proc/self is the main thread's: where that one has ended before the
+// others its files are empty, and the calling thread's say the same.
+pub fn processMaps(into: [*]u8, capacity: usize) -> usize {
+    const length = fs.readFile("/proc/self/maps".pointer, into, capacity)
+    return if length != 0 { length } else { fs.readFile("/proc/thread-self/maps".pointer, into, capacity) }
+}
 
 // The program's own file, opened (by the link itself: the path it names
 // may be another file by now); its path into `into`.
-pub fn openOwnImage() -> isize { return linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0) }
+pub fn openOwnImage() -> isize {
+    const file = linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0)
+    return if file >= 0 { file } else { linux.syscall3(linux.SYS_open, @intFromPtr("/proc/thread-self/exe".pointer), 0, 0) }
+}
 
 pub fn ownImagePath(into: [*]u8, capacity: usize) -> usize {
-    const linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
+    var linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
+    if linked <= 0 { linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/thread-self/exe".pointer), @intFromPtr(into), capacity) }
     return if linked > 0 { @bitCast(usize, linked) } else { 0 }
 }
 
@@ -118,13 +137,55 @@ pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
     var restorer: usize = 0
     unsafe { restorer = @intFromPtr(mlxCompositorSignalReturn) }
     // SA_NODEFER: a handler that faults runs again, and knows it.
-    var action = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
+    installedAction = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
+    return setActions()
+}
+
+fn setActions() -> bool {
     var ok = true
-    const signals: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
-    for signal in signals {
-        if linux.syscall4(linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8) != 0 { ok = false }
+    var index: usize = 0
+    while index < 7 {
+        if linux.syscall4(linux.SYS_rt_sigaction, SIGNALS[index], @intFromPtr(&installedAction), 0, 8) != 0 { ok = false }
+        index += 1
     }
     return ok
+}
+
+// The handler's first step: the signals its own again and open. Another
+// part's handler may stand before it and have blocked every signal while
+// it calls this one (JavaScriptCore's, WTF's Signals.cpp: WebAssembly's
+// traps): a fault while the report is made is then no second run of the
+// handler, which says what the first had, but the kernel's end of the
+// process without a word. SIGPIPE is blocked: a report whose reader has
+// gone is still kept (crashes.log).
+pub fn take() -> void {
+    if installedAction.handler != 0 { _ = setActions() }
+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_UNBLOCK, @intFromPtr(&faultSignals), 0, 8)
+    _ = linux.syscall4(linux.SYS_rt_sigprocmask, SIG_BLOCK, @intFromPtr(&pipeSignal), 0, 8)
+}
+
+// The report's bytes to standard error, all of them: a write a signal
+// interrupts goes on, and one the terminal has no room for (another
+// program made the descriptor all share non-blocking) is tried again for
+// two seconds after the last byte it took.
+pub fn say(bytes: [*]const u8, length: usize) -> void {
+    var at: usize = 0
+    var refused: usize = 0
+    while at < length && refused < 200 {
+        const wrote = linux.syscall3(linux.SYS_write, 2, @intFromPtr(bytes) + at, length - at)
+        if wrote > 0 {
+            at += @bitCast(usize, wrote)
+            refused = 0
+        } else if wrote == -11 {
+            // (10 ms: poll without a descriptor.)
+            _ = linux.syscall3(linux.SYS_poll, 0, 0, 10)
+            refused += 1
+        } else if wrote == -4 {
+            refused += 1
+        } else {
+            return
+        }
+    }
 }
 
 fn appendText(into: [*]u8, at: *usize, text: []const u8) -> void {

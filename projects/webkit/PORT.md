@@ -386,8 +386,9 @@ mlx-cc compiles both as released now:
   (Ganesh over ANGLE is not trivial here: WebKit's GPU painting engine is
   SkiaPaintingEngine.cpp's atlases and per-thread GL contexts); WebGL
   canvases are textures shared with the compositor (no read back). The
-  CPU's compositor stays for no Vulkan device, `MLX_COMPOSITING=cpu` and
-  Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
+  CPU's compositor stays for no Vulkan device (there the card's compute
+  kernels compose first: "Compositing on the card without a graphics
+  ring"), `MLX_COMPOSITING=cpu` and Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
   measured; ms of the compositor's frame from `MLX_TRACE_COMPOSITOR`,
   busy samples of mlx-profile from 8 s on, CPU's then GPU's): the
   animation of check_voyager.sh's scenario 23 at 60 frames a second both
@@ -806,7 +807,9 @@ Since M8 accelerated compositing is on (`MlxLayerTreeHost::configure`:
 accelerated compositing, forced compositing mode, fixed position layers,
 asynchronous frame and overflow scrolling, damage propagation), on the
 GPU since its third part ("On the GPU" below), on any Vulkan device
-(software ones too), on the CPU where there is none or when asked.
+(software ones too), where there is none by the card's compute kernels
+("Compositing on the card without a graphics ring"), and on the CPU where
+there is no card either, or when asked.
 
 **The GPU given up.** Our own driver for the RX 580 is new, so with it the
 compositor first draws a picture of everything it draws with and holds it
@@ -1117,6 +1120,97 @@ M4). Skia is to be built for the port without its codecs and encoders
 links webkit-skia's libSkia.a as it is, whose codecs the port's sources
 do not reach.
 
+### Compositing on the card without a graphics ring
+
+A card whose graphics ring is not given to programs, or whose graphics were
+given up, still has its compute rings: the desktop's programs draw their
+windows on them every day (std.gpu, projects/desktop/shared). A page's
+frames are composed there too, the second choice:
+
+1. ANGLE on a Vulkan device with graphics ("Compositing");
+2. the card canvas: `port/embed/MlxCardCanvas.cpp`, and in
+   libmlxwebport.so `port/mlx/card` (its C ABI: `port/MlxWebCard.h`);
+3. the CPU.
+
+`MLX_COMPOSITING=gpu|card|cpu`, Voyager's `--compositing=gpu|card|cpu`, asks
+for one of them. By itself the canvas takes only a card (not a driver of the
+processor's, lavapipe: the kernels on it are slower than Skia; asked for, it
+takes that too, which is how it is tested). On brixOS its device is our own
+driver, offered inside libmlxwebport.so (`card/offer.brixos.mlx`), and
+desktop.conf's `canvas = cpu` keeps it off with the programs' windows.
+
+**How a frame comes to be.** `SkiaCompositingLayer` paints the layers as for
+the CPU, onto a canvas that draws nothing (`MlxCardRecorder`): it writes
+down what the card can do and, beside it, a picture of all of it. The
+painter (`card/painter.mlx`) keeps every tile in the card's memory under its
+image's id; a tile painted again in part uploads those rows only. A frame is
+one submit of three kernels (`card/kernels.mlx`, whole numbers only):
+
+- the *sprite*: a rectangle of whole pixels, copied, laid over, faded, or
+  one colour, by the products and shifts of Skia's own blitters, so equal to
+  the CPU's to the bit;
+- the *quad*: an image scaled, turned or sheared, sampled between four
+  pixels, with a colour matrix, the coverage of its edges and a mask (a
+  rounded or turned clip, its coverage drawn by Skia);
+- the *blur*: three boxes in each direction (not used by the pages yet: see
+  below).
+
+What lies wholly under later opaque tiles is not painted. Only the damage
+is, and the card writes it into the host's frame itself, whose pages it
+imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
+asleep. The main thread never waits for the card: its take of a frame copies
+into the window's buffer what that one of the two buffers lacks of the page
+(`MlxLayerTreeHost::takeFrame`; the panel leaves the page's part alone,
+`std.ui.host.keepsPart`).
+
+**What it does not know** goes to the CPU, the whole frame, from the picture
+written down; the reasons are counted, the first, tenth, hundredth... said:
+`compositing on the processor for 10 frames so far: the card canvas does not
+know a perspective`, the only one that the pages below show. Filters, a
+backdrop's blur, masks and groups under an opacity are painted by Skia into
+surfaces as before; those go up as images and are composed on the card.
+
+**What keeps it honest.** The painter draws a test picture before anything
+else and compares it word by word. The first two frames of each size, and
+the first with each new kind of drawing, are painted by the CPU as well,
+shown as the CPU made them, and compared: sprites must be equal, sampled
+pixels within 3, edges within 12, and a hard edge at an angle may put single
+pixels on the other side (Skia cuts an edge's corners to 64ths of a pixel).
+A difference, an error of the device or a frame that does not end turns the
+canvas off for the process with one line, `compositing on the processor from
+here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
+is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
+wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
+sprites, quads, uploads, submits, dispatches, groups and times.
+
+**Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
+times of the processor on the painting thread for one frame (two runs each
+of the first, on a busy machine):
+
+| | the CPU's compositor | the card canvas |
+| --- | --- | --- |
+| a long page scrolled | 7.2 and 8.7 ms | 2.9 and 4.0 ms |
+| three layers of 600x400 moved, turned, faded | 15.3 ms | 1.6 ms |
+| the long page scrolled under a bar with a blurred backdrop | 17.8 ms | 14.8 ms |
+
+Such a scrolled frame is 78 tiles: 1 submit, 79 dispatches, 118,170 groups
+of 64 pixels (half of them the copy into the host's pages), and 0 to 7,240
+KB uploaded (3,620 for each row of tiles that is new; 18,185 for the first
+frame).
+The animated one uploads nothing. How long the RX 580 takes for it is not
+known here; lavapipe's time (100 to 300 ms) says nothing of it.
+
+**Checked** by tools/check_webkit_mlx_card.sh (every page of the paint check,
+of tests/card and of the compositing check, against the CPU's pictures; with
+`--card host` through our own driver on the model of the card, and devices
+lost), by hand in Voyager's window (its pictures while the long page and the
+one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
+the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
+
+Open: a blur of the card's (the kernel is there; Skia's intermediate
+surfaces would have to become surfaces of the card), perspective, and the
+window's own pages as the target.
+
 ### WebGL
 
 Since M8 WebGL 1 and 2 are on (`ENABLE_WEBGL`, `USE_ANGLE`; the
@@ -1379,6 +1473,26 @@ URL is still registered), a response is when it is an attachment
 frame shows its type (application/octet-stream) and it is no error (the
 load turned into a download is no failure of the frame's).
 
+What is no file is not saved. No content (204, 205) is neither a page nor
+a file: the page shown stays. A page's or a frame's answer without a type
+(or with one that says nothing: `unknown/unknown`, `application/unknown`,
+`*/*`) has the type its first 1445 bytes tell (MlxNetwork's `sniffedType`,
+the MIME Sniffing standard's "identifying a resource with an unknown MIME
+type"; nothing that could run a script with `X-Content-Type-Options:
+nosniff`): its response waits for them. One of 0 bytes is an empty page,
+whatever its type, unless it is an attachment; where the length is not
+known and the type is no page's, the first bytes are waited for too.
+
+What nobody asked for is not saved either (`mayDownload`): the page's own
+navigations may download, and what a click or a key led to, in any frame
+and through redirects; else a frame in the page may only when it can be
+seen (laid out, visible, larger than a pixel, not beside the page, and so
+the frames it is in) and the user has clicked or typed in the page since
+it loaded (WebCore's sticky activation). A frame sandboxed without
+`allow-downloads` never may. A download refused is said in the page's
+console, with the reason. projects/voyager/tests/downloads has a page for
+each case, tools/check_voyager_downloads.sh visits them.
+
 The network streams: a load's head reaches its loader as soon as it is
 in, and a body that is long (more than 64 KiB) or of no known length
 stays on its connection, which leaves the session (std.http.client's
@@ -1398,8 +1512,9 @@ a blob: URL's bytes come from the process's blob registry
 MlxDownloads writes the bytes as they come, on the reading thread, into
 "NAME.EXT.download" (port/mlx/download.mlx, std.fs: Safari's partial
 file) in the embedder's folder, NAME.EXT the name the page or the
-response suggests (sanitized; the type's extension when it has none),
-one free with its partial file ("NAME (1).EXT", made with O_EXCL);
+response suggests (sanitized; the type's extension when it has none, so
+an address ending in "log" is saved as "log.zip"; letters and digits
+after the last dot are one, "1.2" is none), one free with its partial file ("NAME (1).EXT", made with O_EXCL);
 once all came it is renamed (RENAME_NOREPLACE, another free name if
 NAME.EXT was taken meanwhile). Pause stops the reading and keeps the
 partial file; resume asks for the rest (`Range: bytes=N-`, If-Range
@@ -1695,11 +1810,13 @@ for an engine of the embedder's): `port/platform/graphics/mlx/MediaPlayerPrivate
 `SourceBufferPrivateMlx` (WebCore's generic SourceBufferPrivate does the
 track buffers, the coded frame processing and eviction; the port's
 subclass parses what a page appends and hands the samples back to the
-player), `MediaSampleMlx.h` (a sample's bytes and times, the tracks and
-descriptions of an initialization segment). It plays MP4: H.264
+player), `MediaSampleMlx.h` (a sample's bytes and times and what it is
+decoded with, the tracks and descriptions of an initialization segment).
+It plays MP4: H.264
 (`avc1`, `avc3`) and AAC-LC (`mp4a.40.2`; HE-AAC as its core) in
 `video/mp4`, `audio/mp4` and `audio/aac`, which is what YouTube serves
-through MSE besides VP9/AV1 in WebM, and what a GPU of the RX 580's
+through MSE to a browser without VP9, AV1 and Opus, up to 1080p at 60
+pictures a second (above that it has only the other two), and what a GPU of the RX 580's
 generation decodes; H.265 (`hvc1`, `hev1`, Main and Main 10) on a
 device's video decoder when it takes it, else on the CPU
 (std.h265.decode, below).
@@ -1712,7 +1829,8 @@ std.h264 (parameter sets, slice headers, picture order counts, the
 reference marking and the decoded picture buffer: what a decoder that
 takes whole pictures, the GPU's through std.vulkan's video extensions,
 needs per access unit) and std.audio (a playback stream on MLX Audio
-over its MLXIPC channel: `write` blocks as the server takes the frames).
+over its MLXIPC channel: `writeSome` hands over what the server asks for
+and waits no longer than it is told).
 
 The desktop's media controls see Voyager as an MPRIS player on MLXIPC:
 port/mlx/mediasession.mlx owns `org.mpris.MediaPlayer2.voyager` and
@@ -1746,23 +1864,75 @@ directory `MLX_WEBKIT_MEDIA_ICONS` names, else the source tree's
 `tools/check_mpris.sh` runs the player on synapse against dbus-send,
 gdbus and dbus-monitor (the properties, the commands, the signals).
 
+A page asks what plays in three ways, and all three have the same
+answer: `MediaSource.isTypeSupported` and `canPlayType`
+(`supportsCodec`), and `navigator.mediaCapabilities.decodingInfo`, which
+YouTube decides by: it needs the setting, which the embedder has to turn
+on (`setMediaCapabilitiesEnabled`: off in WebCore), and a factory of the
+engine's
+(`MediaPlayerPrivateMlx::registerMediaCapabilities`, from
+`MlxProfile::open`), without which everything is "not supported" and no
+video is ever loaded. YouTube asks for av01 up to 2160p60 (no), then for avc1
+from 144p to 1080p60 (yes, smooth), and sends that. The managed media
+source (`ManagedMediaSource`, on by WebCore's default) plays too, with its
+`startstreaming` and `endstreaming`. Encrypted media is off:
+`navigator.requestMediaKeySystemAccess` is not there.
+
 A plain file is loaded whole through the player's resource loader
 (WebCore's MediaResourceLoader over the port's loader strategy) and
-demuxed; a media source's samples come from its source buffers. Sound
-runs on a thread of the player's: it decodes the next audio sample and
-hands it to MLX Audio, which paces it; the frames handed over, less the
-stream's latency, are the clock the video follows and `currentTime()`
-reports (without an audio track, the monotonic time since play). Video
+demuxed, before its first picture: a large one starts late, and one whose
+answer ends early is a network error, not the part that came. Its samples
+come from the sample tables, or, when it is fragmented, from the list of
+its fragments (`mlxweb_media_next_sample` for both). A media source's
+samples come from its source buffers; its duration is the page's, else the
+initialization segment's (the track's, or `mehd`), else there is none
+(Infinity), and it grows with what is appended behind it. Every
+initialization segment of a source buffer is read, also in the middle of
+an append (`nextInitialization`), and its codec data
+(`MediaTrackConfigurationMlx`) goes with its own samples: the first
+picture of another quality brings its parameter sets and its size with
+it, without a seek, and the element's `resize` comes as it is shown.
+
+Sound runs on a thread of the player's: it decodes the next audio sample
+and hands it to MLX Audio, which paces it; the frames handed over, less
+the stream's latency, are the clock the video follows and `currentTime()`
+reports (without an audio track, or once it has ended, the time since
+play; where nothing more is buffered the clock stands). Nothing waits for
+the sound server: a stream is opened by a thread of its own
+(`AudioOpening`), the first one waited for a second at most, then the clock
+goes by the time and the sound joins in when the stream is there; a server
+that takes nothing for two seconds is let go of, and asked again five
+seconds later. The thread that shows the page joins the sound's when a
+player ends, so a server that stands still stood the browser still before.
+After a seek the
+first picture and the first sound begin together. The clock never waits
+for the picture. Decoding that is behind works ahead of the clock by what
+its pictures come out late (`VideoDecoding::lead`, half a second at
+most), leaves out the pictures no other needs, goes on at a later key
+picture when it is more than half a second behind and one is there, and
+shows a late picture when none after it is due yet: a machine that is too
+slow shows fewer pictures, never a frozen one. Of a page that is hidden a
+picture a second is read (`setPageIsVisible`; all of them once the page has
+drawn the video on a canvas, as WebCore wants it), and Voyager's tabs behind
+are hidden pages (`engineSelect`: `document.hidden`, `visibilitychange`,
+animation frames that rest). `getVideoPlaybackQuality` and
+`requestVideoFrameCallback` tell what was shown and dropped. Video
 runs on a thread of its own too: the samples go through std.h264's
 picture order as they come (one picture ahead) and are decoded by the
 GPU's video decoder (`mlxweb_video_*`: std.gpu.video over
 std.vulkan's VK_KHR_video_decode_h264, on the first driver whose device
 has a video decode queue; RADV's UVD on the RX 580, which RADV
 offers only with `RADV_EXPERIMENTAL=video_decode` in the environment,
-`RADV_PERFTEST=video_decode` in Mesa before 26, as UVD's decoding stays
-experimental there: the player sets both before it opens the driver,
-unless the environment has them; VCN's is on by itself since Mesa 24.2): each
-picture's slices go to a
+as UVD's decoding stays experimental there: `openCard` sets it before it
+opens the driver, unless the environment has it. Mesa before 26 knows the
+setting as `RADV_PERFTEST=video_decode`, which newer ones warn about: it
+is tried only when the first left a RADV device without a decoder, and
+taken back. VCN's is on by itself since Mesa 24.2. The driver, its device
+and the context are opened once, at the first player that needs them, and
+shared by all players of the process (`Card`, a lock round each decode
+and each read back; each player has its own video session); they are kept
+until the process ends, and opened anew only after the device was lost
+and its last player has gone): each picture's slices go to a
 Vulkan video session, the decoded picture buffer is one layered image,
 every picture is read back after its decode (NV12 into a buffer of the
 device's) and every frame due is converted to BGRA by std.gpu's nv12
@@ -1770,6 +1940,27 @@ kernel, read back and, at its presentation time (the sample's, by the
 slot it was decoded into; a seek drops the frame waiting), handed to
 the layer as a NativeImage (`CoordinatedPlatformLayerBufferNativeImage`),
 also kept for `paint`.
+The GPU's decoder is checked before it is trusted: the first six
+pictures of each new size that are not of one colour are decoded by the
+CPU too and compared (`beginCheck`, `comparePicture`: every seventh pixel
+of every fifth row, one in a hundred may differ), as a driver may decode
+wrongly, or nothing, without a call that fails. When they differ, when a
+Vulkan call fails, or a picture is not read back, the CPU's decoder goes
+on from the last key picture (`videoUseCpu`, the player's `sinceSync`)
+and the trace says what happened: the step, its VkResult or the reason.
+A player that does not play keeps its two threads, its decoder (on the
+card: video memory, and one of the few decoder handles the kernel has), its
+pictures and its stream on MLX Audio, to go on at once, but only the three
+that stood still last do (`idleLimit`). The others are parked: their
+threads end with all that is theirs, the last picture stays on show, and
+play() or a seek begins again from the key picture before the time
+(`park`, `unpark`, `goTo`). A page with many videos, or one that drops
+video elements which JavaScript or WebCore still holds, costs three
+decoders, not one each. What such an element was given of a media source
+stays in memory with it, about twice its bytes, until the page is left.
+That WebCore holds dropped elements at all is a fault of mlx-cc before
+CODEGEN_EPOCH 189 (a `return;` in a destructor's body leaves the members
+undestroyed: `tools/check_voyager_players.sh collected`).
 Without a decoding device the pictures are decoded on the CPU by
 std.h264.decode (below), into the same slots, converted to BGRA with the
 same matrix (std.gpu.video's `streamColour` and `convertI420`) and shown
@@ -1805,7 +1996,11 @@ pictures given out wait in the pool, their slots held by std.h264
 (`holdOutputs`), until decoded (`mlxweb_video_next_output`). On one
 thread 320x240 decodes at about 180 pictures a second and 1080p High at
 about 7; four processors decode 1080p about three times as fast, and the
-pool grows with the processors.
+pool grows with the processors. Of noisy video, the dearest there is, a
+picture of 640x360 costs 20 ms of one processor's time, of 854x480 38 ms,
+of 1280x720 91 ms, its conversion to BGRA 1.6, 3.3 and 7.7 ms of it; of
+video that mostly stands still 640x360 costs 9 ms (whole-sample vectors
+are copied).
 
 std.h265.decode (std/src/h265/decode.mlx, with the standard's tables in
 std/src/h265/tables.mlx) decodes the pictures std.h265 starts the same
@@ -1840,14 +2035,33 @@ compensation reads and for the collocated picture's motion rows. One
 thread decodes x265's 1080p at about 7 pictures a second, three about
 12.
 `MLX_TRACE_MEDIA=1` traces the players on standard error ("media: ..."):
-the codecs a page asks about, loads, tracks, ready and network states,
-play, pause, seeks, the decoder opened (the GPU's or the CPU's) or not, every 120th frame's
-counts and the end.
+the codecs and capabilities a page asks about, loads, tracks, new
+initialization segments, ready and network states, play, pause, seeks,
+the decoder opened and on which device ("video decoder opened (the GPU's,
+AMD Radeon RX 580 ...)"), what it has to say ("video decoder: the GPU's
+first pictures are right ...", or what failed and "the CPU's decoder from
+here on"), every 120 pictures how many were shown, dropped and broken,
+where the clock is and what a picture costs, players parked, a sound
+server that does not answer, and the end.
 tools/check_voyager.sh's scenario 26 plays WebKit's test.mp4 (6 s of
 H.264 with a silent AAC track) by itself in Voyager
 (projects/voyager/tests/media.html: the page turns green on `playing`,
 blue on `ended`, and tells the end's time in its title; its H.265
 twin, hevc.html, plays a small hvc1 file decoded by std.h265.decode).
+Two pages play through media sources, with segments their own script
+makes (tests/mse.js: H.264 and AAC in fragmented MP4 whose every picture
+says its second and its number, so that the page checks the picture on
+the screen against the clock): mse.html starts an hour into a video of
+two, pauses, seeks within the buffer and out of it, changes the size with
+the next segment and by replacing the buffer, comes to the end, plays a
+second video on the same element and another element beside it;
+msepages.html puts another video in the place of the one playing at a
+click, plays one in a second tab while the first goes on, comes back, and
+is left while it plays. A third, mseplayers.html, has several players at
+once: six that start and stop, then stand and are parked, seeks during
+seeks, a source buffer taken away as it is read, a duration that grows,
+videos without sound, sound without a video, a source without an end, and
+the segments as one fragmented file.
 Scenario 27 types into two text areas and presses Backspace in each
 (edit.html): the typing style copies the computed font-family, which
 must hold no null family (the CSS value pool's key). The top area's is a
@@ -1881,9 +2095,51 @@ top bar shows the player (title, artist and cover from YouTube's
 MediaSession), its buttons play, pause, skip and seek, Raise shows the
 tab. Without the extension the CPU decodes the pictures
 (std.h264.decode, above).
+
+When YouTube shows its page and no picture, the trace tells whose turn it
+was: after "media: load a media source" come "source track 1: H.264 video"
+and "source track 2: AAC audio" as soon as the stream server sends a video.
+Where nothing comes after it, the server sent none: it answers with 200 and
+a hundred bytes, again and again (`MLX_NETWORK_TRACE=1` shows the POSTs to
+googlevideo.com), when it takes the address for a robot's, and other
+browsers at that address get the same.
 Seeking resets the decoders, the demuxer's cursors (to the sync sample
 before the time) and the clock; a media source's seek waits for its
 buffers (`waitForTarget`) and re-enqueues from the time.
+
+### Crashes
+
+A fault on any of Voyager's threads is reported by std.crash
+(projects/voyager/library.mlx installs it): on standard error, and in
+`~/.local/state/mlx/crashes.log`. What stands between a fault and its
+report in this program:
+
+- **JavaScriptCore's handler** (WTF's Signals.cpp, for WebAssembly's
+  traps) is installed after std.crash's and called first for every
+  SIGSEGV. It hands on what is not its own, with every signal blocked,
+  and asks for no signal stack: mlxlibc's `sigaction` leaves the stack to
+  a handler that replaces one with it, and std.crash takes the signals
+  back at its first step, so that a fault inside the report is reported
+  too instead of ending the process.
+- **Every thread has a stack for its faults**, so that a recursion
+  without end is one: the main thread std.crash's, WebKit's, the GPU
+  driver's and every library's threads mlxlibc's (its pthreads, 8 MiB
+  and a guard page each unless they ask for another size), the decoders'
+  workers std.thread's.
+- **The order.** The reason, the registers and what the program was
+  doing are written first, then the frames: naming them takes seconds
+  with Voyager's symbols, and what ends the process meanwhile takes only
+  the names.
+- **A graphics driver keeps no frame pointers.** A fault in it is named
+  by its first frame, the library and the offset in it
+  (`libvulkan_radeon.so+0x...`); what called it may be missing.
+
+Voyager ends by `_exit` (engine.cpp's main) once the profile is written:
+exit()'s handlers and the static destructors would take apart pages, the
+graphics library and the driver under the threads that still use them.
+
+    tools/check_crash_silent.sh              # each way a fault went without a report
+    tools/check_voyager_players.sh [KIND...] # players made, sought and dropped while they decode
 
 ### One process first
 

@@ -115,7 +115,7 @@ for test in "${tests[@]}"; do
     [[ -n "$expected" ]] || fail "$test has no -expected.txt"
     out=$work/out.txt
     status=0
-    env -i HOME="$work/home" TMPDIR="$work/tmp" TZ=US/Pacific "${fontEnvironment[@]}" timeout $(( seconds + 60 )) "$program" --test --size 800x600 --timeout "$seconds" "${fontOptions[@]}" "$repo_root/$layout/LayoutTests/$test" > "$out" 2> "$work/err.txt" || status=$?
+    env -i HOME="$work/home" ${MLX_COMPOSITING:+MLX_COMPOSITING="$MLX_COMPOSITING"} TMPDIR="$work/tmp" TZ=US/Pacific "${fontEnvironment[@]}" timeout $(( seconds + 60 )) "$program" --test --size 800x600 --timeout "$seconds" "${fontOptions[@]}" "$repo_root/$layout/LayoutTests/$test" > "$out" 2> "$work/err.txt" || status=$?
     if [[ -n "$keep" ]]; then
         mkdir -p "$keep/$(dirname "$test")"
         cp "$out" "$keep/${test%.*}-actual.txt"

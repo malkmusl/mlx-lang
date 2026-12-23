@@ -171,14 +171,19 @@ private:
     RefPtr<HistoryItem> createHistoryItemTree(bool, BackForwardItemIdentifier) const override;
 
     void loadFinished(bool succeeded);
+    bool mayDownload(const URL&);
 
     IntSize m_viewSize;
     // The download attribute of the response decided to be downloaded
     // (dispatchDecidePolicyForResponse), for convertMainResourceLoadToDownload.
     String m_downloadName;
-    // A provisional load just turned into a download (its failure is not
-    // the frame's).
-    bool m_downloadStarted { false };
+    // The provisional load ends by the policy decided on its response: it
+    // is a download, or nothing (204, a download refused). Its failure is
+    // not the frame's, the page shown stays.
+    bool m_loadLeft { false };
+    // Whether a click (or a key) of the user's led to the navigation under
+    // way (mayDownload).
+    bool m_byGesture { false };
     Function<void(bool)> m_loadFinished;
     ResourceError m_lastError;
 };

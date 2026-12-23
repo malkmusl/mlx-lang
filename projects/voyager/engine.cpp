@@ -233,9 +233,10 @@ Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 // dispatchCreatePage) is a new tab, shown.
 class VoyagerChromeClient final : public EmptyChromeClient {
 public:
-    VoyagerChromeClient(Engine& engine, bool& dirty, std::unique_ptr<MlxLayerTreeHost>& host)
+    VoyagerChromeClient(Engine& engine, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
         : m_engine(engine)
         , m_dirty(dirty)
+        , m_page(page)
         , m_host(host)
     {
     }
@@ -259,9 +260,13 @@ private:
             m_host->attachViewOverlayGraphicsLayer(layer);
     }
     void setNeedsOneShotDrawingSynchronization() final { }
+    // A page behind has none (as WebKit's suspended LayerTreeHost): WebCore
+    // calls this for a hidden page at once, in the middle of the layout or
+    // the update that wants another, not on the frame clock. engineSelect
+    // asks for one when it is shown.
     void triggerRenderingUpdate() final
     {
-        if (m_host)
+        if (m_host && m_page && m_page->isVisible())
             m_host->triggerRenderingUpdate();
     }
     void ensureScrollbarsController(Page& page, ScrollableArea& area, bool update) const final
@@ -275,6 +280,7 @@ private:
 
     Engine& m_engine;
     bool& m_dirty;
+    RefPtr<Page>& m_page;
     std::unique_ptr<MlxLayerTreeHost>& m_host;
 };
 
@@ -591,7 +597,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     Tab* tab = owned.get();
     tab->id = engine.nextId++;
     auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
-    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, tab->dirty, tab->host);
+    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, tab->dirty, tab->page, tab->host);
     configuration.editorClient = makeUniqueRef<VoyagerEditorClient>();
     // The profile's: the cookie jar, web sockets, web storage, IndexedDB.
     MlxProfile::configure(configuration);
@@ -618,7 +624,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
         // Vulkan device and whether it is a CPU's.)
         if (engine.trace && !engine.tracedCompositing) {
             engine.tracedCompositing = true;
-            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : "CPU", tab->host->compositingReason().utf8().data());
+            fprintf(stderr, "voyager: compositing on the %s (%s)\n", tab->host->composesOnGPU() ? "GPU" : tab->host->mayComposeOnCard() ? "card without graphics, if it opens, else the CPU" : "CPU", tab->host->compositingReason().utf8().data());
         }
         tab->host->setSize(size);
         tab->host->setFrameReadyCallback([&engine] {
@@ -633,6 +639,9 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     settings.setLocalStorageEnabled(true);
     settings.setSessionStorageEnabled(true);
     settings.setDownloadAttributeEnabled(true);
+    // navigator.mediaCapabilities, which video sites ask what plays
+    // (MediaPlayerPrivateMlx answers): off in WebCore, on in WebKit.
+    settings.setMediaCapabilitiesEnabled(true);
     // With VOYAGER_TRACE, the page's console on standard error as WebKit
     // writes it to the system's console, a line a message: "URL:LINE:COLUMN:
     // CONSOLE [SOURCE] LEVEL TEXT" (any frame's: its scripts' console.log,
@@ -697,6 +706,10 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
             }
         });
     }
+    // Behind the others until it is shown (engineSelect).
+    tab->page->setIsVisible(false);
+    if (tab->host)
+        tab->host->setVisible(false);
     engine.tabs.add(tab->id, WTF::move(owned));
     if (engine.trace)
         fprintf(stderr, "voyager: engine made tab %d\n", tab->id);
@@ -781,12 +794,19 @@ void engineSelect(Engine* engine, int id)
     if (!tab)
         return;
     for (auto& other : engine->tabs.values()) {
+        // The page is told (document.hidden, visibilitychange): behind,
+        // its scripts, loads and sound go on, its animation frames and
+        // animated images rest, nothing is painted, and of a video a
+        // picture a second is read.
+        other->page->setIsVisible(other.get() == tab);
         other->page->focusController().setActive(other.get() == tab);
         other->page->focusController().setFocused(other.get() == tab);
         // (Only the tab shown is composed.)
         if (other->host)
             other->host->setVisible(other.get() == tab);
     }
+    // (What changed while it was behind was not painted.)
+    tab->page->scheduleRenderingUpdate({ });
     engine->shown = tab;
     tab->dirty = true;
 }
@@ -1493,7 +1513,7 @@ static const char* const startPage = "voyager://about";
 
 static int usage()
 {
-    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [FILE|URL]\n"
+    fprintf(stderr, "usage: voyager [--font FILE]... [--size WIDTHxHEIGHT] [--profile DIR] [--no-compositing] [--no-gpu-compositing] [--compositing=card|gpu|cpu] [FILE|URL]\n"
                     "(with no FILE or URL, %s)\n", startPage);
     return 2;
 }
@@ -1514,6 +1534,11 @@ int main(int argc, char** argv)
             compositing = false;
         else if (!strcmp(argv[i], "--no-gpu-compositing"))
             MlxLayerTreeHost::setGPUCompositingAllowed(false);
+        else if (!strcmp(argv[i], "--compositing=card") || !strcmp(argv[i], "--compositing=gpu") || !strcmp(argv[i], "--compositing=cpu")) {
+            // (The card's compute kernels, OpenGL ES through ANGLE, the
+            // processor; without it the best that there is: PORT.md.)
+            setenv("MLX_COMPOSITING", argv[i] + strlen("--compositing="), 1);
+        }
         else if (!strcmp(argv[i], "--size") && i + 1 < argc) {
             int width = 0;
             int height = 0;
@@ -1638,9 +1663,15 @@ int main(int argc, char** argv)
     long failed = voyager_run(&table, argc, arguments.mutableSpan().data());
     // (What the profile has pending written: local storage's changes.)
     MlxProfile::close();
-    if (failed) {
+    if (failed)
         fprintf(stderr, "voyager: no window, or its connection ended (is a Wayland compositor running? WAYLAND_DISPLAY)\n");
-        return 1;
-    }
-    return 0;
+    // The process ends here, not in exit(): its handlers and the static
+    // objects' destructors (the engine's pages, the graphics library's and
+    // the driver's own) would take apart what other threads still use,
+    // which run on until the process ends (a player's two, the decoders',
+    // the painting's, the driver's and its shader compiler's). Nothing is
+    // left to be written: the profile is, and std.ui's window said its last
+    // (the leak check's report, the diagnostics' files) as it closed.
+    fflush(nullptr);
+    _exit(failed ? 1 : 0);
 }

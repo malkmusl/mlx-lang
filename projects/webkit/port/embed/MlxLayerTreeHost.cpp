@@ -49,6 +49,7 @@
 #include "TextureMapperLayer.h"
 #include "ThreadedScrollingCoordinator.h"
 #include "ThreadedScrollingTree.h"
+#include "port/embed/MlxCardCanvas.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "port/platform/graphics/mlx/MlxGPUTrial.h"
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
@@ -246,6 +247,14 @@ private:
         : DisplayRefreshMonitor(displayID)
         , m_observer([this](MonotonicTime) { return tick(); })
     {
+        // As WebDisplayRefreshMonitor: one tick more after the last asked
+        // for. A client that wants fewer frames than the display has (30 a
+        // second) lets the tick between its own pass, and without another
+        // it would wait for ever, scheduled, for its next update.
+        {
+            Locker locker { lock() };
+            setMaxUnscheduledFireCount(1);
+        }
         MlxDisplayLink::singleton().add(m_observer);
     }
 
@@ -397,7 +406,8 @@ void MlxLayerTreeHost::setGPUCompositingAllowed(bool allowed)
 
 // Whether a host is to compose on the GPU, and why (compositingReason):
 // MLX_COMPOSITING=cpu, or the embedder's setGPUCompositingAllowed(false),
-// the CPU; a GPU given up before (its trial wrong, its device lost), the
+// the CPU; MLX_COMPOSITING=card, the card's compute kernels (MlxCardCanvas.h,
+// which are tried wherever this says no but for the two before); a GPU given up before (its trial wrong, its device lost), the
 // CPU; without a Vulkan device (no ANGLE display), the CPU; otherwise
 // the GPU, on any Vulkan device, software ones (lavapipe, llvmpipe,
 // SwiftShader) included: the reason names the device and its type.
@@ -410,6 +420,10 @@ static bool gpuCompositingWanted(String& reason)
     }
     if (!s_gpuCompositingAllowed.load()) {
         reason = "the embedder's choice"_s;
+        return false;
+    }
+    if (mode && !strcmp(mode, "card")) {
+        reason = "MLX_COMPOSITING=card"_s;
         return false;
     }
     if (const char* givenUp = mlxGPUGivenUp()) {
@@ -895,6 +909,12 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
         if (!m_onGPU && m_mode == Mode::Synchronous)
             m_compositorQueue = nullptr;
     }
+    // Else the card without its graphics, when there is one: the first
+    // frame opens it.
+    if (!m_onGPU && s_gpuCompositingAllowed.load()) {
+        m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
+        m_mayComposeOnCard = !!m_card;
+    }
     // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
     // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
     // thread's Skia context's proxy.)
@@ -907,7 +927,7 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
             fprintf(stderr, "compositor's tiles painted on the %s\n", onGPU ? "GPU" : "CPU");
     }
     if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : "CPU", m_compositingReason.utf8().data());
+        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : m_mayComposeOnCard ? "CPU, or the card without graphics if that opens" : "CPU", m_compositingReason.utf8().data());
     if (m_onGPU) {
         m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
         m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);
@@ -962,6 +982,7 @@ void MlxLayerTreeHost::invalidate()
             layer->invalidateTarget();
         mlxForgetFilterResults();
         m_gpu = nullptr;
+        m_card = nullptr;
     };
     if (m_compositorQueue)
         m_compositorQueue->dispatchSync(WTF::move(letGo));
@@ -1743,6 +1764,23 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
 {
     mlxBeginFilterFrame();
     MlxCompositingCanvas canvas(frameCanvas, willPaint);
+    return paintLayers(canvas, frameDamage, targetValid);
+}
+
+bool MlxLayerTreeHost::paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, bool pages, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+{
+    mlxBeginFilterFrame();
+    auto size = frameCanvas.getBaseLayerSize();
+    bool running = paintLayers(m_card->begin(IntSize(size.width(), size.height())), frameDamage, last);
+    m_card->finish(pixels, pages, last, willPaint, [&](const SkPicture& picture) {
+        MlxCompositingCanvas canvas(frameCanvas, willPaint);
+        picture.playback(&canvas);
+    });
+    return running;
+}
+
+bool MlxLayerTreeHost::paintLayers(SkCanvas& canvas, std::optional<Damage>& frameDamage, bool targetValid)
+{
     auto& root = m_rootLayer->ensureSkiaTarget();
     root.setTransform({ });
     mlxPrepareRasterMasks(root);
@@ -1766,7 +1804,7 @@ bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& 
 
 MlxLayerTreeHost::Frame MlxLayerTreeHost::Frame::ofSize(const IntSize& size)
 {
-    return { Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u), size };
+    return { MlxFramePixels(static_cast<size_t>(size.width()) * size.height()), size };
 }
 
 // The frame to be painted: its SIZE, and whether it may paint only what
@@ -1811,10 +1849,14 @@ bool MlxLayerTreeHost::paintTarget(const IntSize& size, bool valid, std::optiona
         return false;
     }
     bool painted = false;
-    running = paintFrame(*surface->getCanvas(), damage, valid, [&](const SkRegion* region) {
+    Function<void(const SkRegion*)> willPaint = [&](const SkRegion* region) {
         painted = true;
         completeTarget(region);
-    });
+    };
+    if (m_card && m_card->ready())
+        running = paintFrameOnCard(*surface->getCanvas(), m_target.pixels.mutableSpan().data(), true, valid ? m_frame.pixels.span().data() : nullptr, damage, willPaint);
+    else
+        running = paintFrame(*surface->getCanvas(), damage, valid, willPaint);
     return painted;
 }
 
@@ -1987,7 +2029,7 @@ void MlxLayerTreeHost::renderFrame()
         if (m_onGPU)
             fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f), tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), (painted - composed).milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
         else
-            fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
+            fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
     countFrame(WTF::move(record));
     if (!m_asynchronousReads && handedOver && m_frameReady)
@@ -2173,7 +2215,12 @@ void MlxLayerTreeHost::goOnOnCPU()
         m_presentsDirectly = false;
         m_asynchronousReads = false;
         m_animationsRunning = false;
+        // (The card's compute kernels, as at the start: they are tried
+        // before the first frame, and that one is held against the CPU's.)
+        if (s_gpuCompositingAllowed.load())
+            m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
     });
+    m_mayComposeOnCard = !!m_card;
     if (m_mode == Mode::Synchronous)
         m_compositorQueue = nullptr;
     gpuCompositingWanted(m_compositingReason);
@@ -2230,7 +2277,7 @@ void MlxLayerTreeHost::goOnOnCPU()
     });
     updateRendering();
     if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the CPU from here on: %s\n", m_compositingReason.utf8().data());
+        fprintf(stderr, "compositor on the %s from here on: %s\n", m_mayComposeOnCard ? "CPU, or the card without graphics if that opens," : "CPU", m_compositingReason.utf8().data());
 }
 
 void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
@@ -2248,22 +2295,50 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
     m_newFrame = false;
     if (!m_frameReadable || m_frame.size.isEmpty())
         return false;
-    if (intact && !m_frameDamageFull && m_frame.size == IntSize(width, height)) {
-        // The pixels hold the frame taken before: what changed since, the
-        // damage of the frames composed since, is copied.
-        IntRect whole({ }, m_frame.size);
-        for (auto rect : m_frameDamage) {
-            rect.intersect(whole);
-            for (int y = rect.y(); y < rect.maxY(); ++y)
-                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
+    if (!intact || m_frame.size != IntSize(width, height))
+        m_taken.shrink(0);
+    else {
+        // What changed since the last take, every buffer lacks.
+        auto whole = SkIRect::MakeWH(width, height);
+        SkRegion changed;
+        if (m_frameDamageFull)
+            changed.setRect(whole);
+        else {
+            for (const auto& rect : m_frameDamage)
+                changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+            changed.op(whole, SkRegion::kIntersect_Op);
         }
-        damage = WTF::move(m_frameDamage);
+        for (auto& each : m_taken)
+            each.lacks.op(changed, SkRegion::kUnion_Op);
+        size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+        Taken taken { pixels, stride, SkRegion(whole) };
+        if (index != notFound) {
+            taken = m_taken[index];
+            m_taken.removeAt(index);
+        }
+        // This one lacks them no longer.
+        size_t copied = 0;
+        for (SkRegion::Iterator each(taken.lacks); !each.done(); each.next()) {
+            const auto& rect = each.rect();
+            for (int y = rect.fTop; y < rect.fBottom; ++y)
+                memcpy(pixels + static_cast<size_t>(y) * stride + rect.fLeft, m_frame.pixels.span().data() + static_cast<size_t>(y) * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
+            copied += static_cast<size_t>(rect.width()) * rect.height();
+        }
+        taken.lacks.setEmpty();
+        m_taken.insert(0, WTF::move(taken));
+        if (m_taken.size() > 3)
+            m_taken.shrink(3);
+        if (m_frameDamageFull)
+            damage = { IntRect(0, 0, width, height) };
+        else
+            damage = WTF::move(m_frameDamage);
         m_frameDamage = { };
+        m_frameDamageFull = false;
         if (trace) {
             IntRect bounds;
             for (auto& rect : damage)
                 bounds.unite(rect);
-            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+            fprintf(stderr, "compositor take %.1f ms (%zu pixels copied, %zu rectangles changed, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), copied, damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
         }
         return true;
     }
@@ -2392,7 +2467,11 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
     }
     if (!m_onGPU) {
         flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
-        m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
+        SkPixmap pixels;
+        if (m_card && m_card->ready() && canvas.peekPixels(&pixels) && pixels.colorType() == kN32_SkColorType && pixels.rowBytes() == static_cast<size_t>(size.width()) * 4)
+            m_animationsRunning = paintFrameOnCard(canvas, pixels.writable_addr32(0, 0), false, nullptr, frameDamage, [](const SkRegion*) { });
+        else
+            m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
     }
     record.painted(size, std::nullopt);
     record.paint = MonotonicTime::now() - record.asked;

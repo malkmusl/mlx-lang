@@ -5,9 +5,11 @@
 #include "BlobRegistry.h"
 #include "BlobRegistryImpl.h"
 #include "CookieJar.h"
+#include "DocumentLoader.h"
 #include "FormData.h"
 #include "HTTPHeaderMap.h"
 #include "HTTPParsers.h"
+#include "MIMESniffer.h"
 #include "MIMETypeRegistry.h"
 #include "NetworkLoadMetrics.h"
 #include "NetworkStorageSession.h"
@@ -17,6 +19,7 @@
 #include "ResourceResponse.h"
 #include "SharedBuffer.h"
 #include "StorageSessionProvider.h"
+#include "SubresourceLoader.h"
 #include "port/MlxWebPort.h"
 #include <pal/SessionID.h>
 #include <stdio.h>
@@ -291,6 +294,101 @@ static String latin1(std::span<const uint8_t> bytes)
     return String(std::span<const char>(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
 }
 
+// A page's type from its first bytes, where the server names none or one
+// that says nothing: the MIME Sniffing standard's rules for identifying
+// an unknown MIME type (mimesniff.spec.whatwg.org, 7.1). SCRIPTABLE false
+// (X-Content-Type-Options: nosniff): what could run a script is not
+// guessed.
+static constexpr size_t sniffLength = 1445;
+
+static bool isWhitespaceByte(uint8_t byte) { return byte == '\t' || byte == '\n' || byte == '\f' || byte == '\r' || byte == ' '; }
+
+static bool startsWithTag(std::span<const uint8_t> bytes, ASCIILiteral tag)
+{
+    if (bytes.size() <= tag.length())
+        return false;
+    for (size_t i = 0; i < tag.length(); ++i) {
+        if (toASCIIUpper(bytes[i]) != static_cast<uint8_t>(tag.span()[i]))
+            return false;
+    }
+    auto after = bytes[tag.length()];
+    return after == ' ' || after == '>';
+}
+
+static bool startsWithBytes(std::span<const uint8_t> bytes, std::span<const char> pattern)
+{
+    if (bytes.size() < pattern.size())
+        return false;
+    for (size_t i = 0; i < pattern.size(); ++i) {
+        if (bytes[i] != static_cast<uint8_t>(pattern[i]))
+            return false;
+    }
+    return true;
+}
+
+static String sniffedType(std::span<const uint8_t> bytes, bool scriptable)
+{
+    if (bytes.size() > sniffLength)
+        bytes = bytes.first(sniffLength);
+    if (scriptable) {
+        auto text = bytes;
+        while (!text.empty() && isWhitespaceByte(text[0]))
+            text = text.subspan(1);
+        for (auto tag : { "<!DOCTYPE HTML"_s, "<HTML"_s, "<HEAD"_s, "<SCRIPT"_s, "<IFRAME"_s, "<H1"_s, "<DIV"_s, "<FONT"_s, "<TABLE"_s, "<A"_s, "<STYLE"_s, "<TITLE"_s, "<B"_s, "<BODY"_s, "<BR"_s, "<P"_s, "<!--"_s }) {
+            if (startsWithTag(text, tag))
+                return "text/html"_s;
+        }
+        if (startsWithBytes(text, std::span("<?xml", 5)))
+            return "text/xml"_s;
+        if (startsWithBytes(bytes, std::span("%PDF-", 5)))
+            return "application/pdf"_s;
+    }
+    struct Pattern {
+        std::span<const char> bytes;
+        ASCIILiteral type;
+    };
+    static const Pattern patterns[] = {
+        { std::span("%!PS-Adobe-", 11), "application/postscript"_s },
+        { std::span("\xFE\xFF", 2), "text/plain"_s },
+        { std::span("\xFF\xFE", 2), "text/plain"_s },
+        { std::span("\xEF\xBB\xBF", 3), "text/plain"_s },
+        { std::span("\0\0\1\0", 4), "image/x-icon"_s },
+        { std::span("\0\0\2\0", 4), "image/x-icon"_s },
+        { std::span("BM", 2), "image/bmp"_s },
+        { std::span("GIF87a", 6), "image/gif"_s },
+        { std::span("GIF89a", 6), "image/gif"_s },
+        { std::span("\x89PNG\r\n\x1A\n", 8), "image/png"_s },
+        { std::span("\xFF\xD8\xFF", 3), "image/jpeg"_s },
+    };
+    for (auto& pattern : patterns) {
+        if (startsWithBytes(bytes, pattern.bytes))
+            return pattern.type;
+    }
+    if (startsWithBytes(bytes, std::span("RIFF", 4)) && bytes.size() >= 14 && startsWithBytes(bytes.subspan(8), std::span("WEBPVP", 6)))
+        return "image/webp"_s;
+    if (auto media = MIMESniffer::getMIMETypeFromContent(bytes); !media.isEmpty())
+        return media;
+    if (startsWithBytes(bytes, std::span("\x1F\x8B\x08", 3)))
+        return "application/gzip"_s;
+    if (startsWithBytes(bytes, std::span("PK\3\4", 4)))
+        return "application/zip"_s;
+    if (startsWithBytes(bytes, std::span("Rar!\x1A\7\0", 7)))
+        return "application/x-rar-compressed"_s;
+    for (auto byte : bytes) {
+        if (byte <= 0x08 || byte == 0x0B || (byte >= 0x0E && byte <= 0x1A) || (byte >= 0x1C && byte <= 0x1F))
+            return "application/octet-stream"_s;
+    }
+    return "text/plain"_s;
+}
+
+// Whether the response's type is to be read from its bytes: the server
+// gave none, or one of the three that say as much.
+static bool hasUnknownType(const ResourceResponse& response)
+{
+    String type = extractMIMETypeFromMediaType(response.httpHeaderField(HTTPHeaderName::ContentType));
+    return type.isEmpty() || equalLettersIgnoringASCIICase(type, "unknown/unknown"_s) || equalLettersIgnoringASCIICase(type, "application/unknown"_s) || type == "*/*"_s;
+}
+
 // The response of the answer's head, from URL.
 static ResourceResponse responseFor(const URL& url, const Answer& answer)
 {
@@ -407,12 +505,29 @@ public:
         }
         if (!m_toLoader) {
             m_pending.append(bytes);
+            if (m_wantsHead && m_pending.size() >= sniffLength) {
+                m_wantsHead = false;
+                RunLoop::mainSingleton().dispatch([transfer = Ref { *this }] {
+                    transfer->sniff();
+                });
+            }
             return true;
         }
         RunLoop::mainSingleton().dispatch([transfer = Ref { *this }, piece = Vector<uint8_t>(bytes)]() mutable {
             transfer->deliverToLoader(WTF::move(piece));
         });
         return true;
+    }
+
+    // Main thread, before the body is fed: SNIFFER hears the body's first
+    // bytes once there are enough of them to tell a type by, or once the
+    // body has ended, and takes the loader's response from there.
+    using Sniffer = Function<void(Transfer&, std::span<const uint8_t>)>;
+    void setSniffer(Sniffer&& sniffer)
+    {
+        m_sniffer = WTF::move(sniffer);
+        Locker locker { m_lock };
+        m_wantsHead = true;
     }
 
     // Main thread: the loader takes the bytes from now on.
@@ -457,6 +572,12 @@ public:
     {
         m_ended = true;
         m_read = read;
+        if (m_sniffer) {
+            // (Its response first; what takes the body then sees that all
+            // came.)
+            sniff();
+            return;
+        }
         RefPtr<MlxNetwork::BodyReceiver> receiver;
         bool toLoader;
         {
@@ -476,6 +597,7 @@ public:
     void loaderGone()
     {
         m_loader = nullptr;
+        m_sniffer = nullptr;
         Locker locker { m_lock };
         if (!m_receiver)
             m_stopped = true;
@@ -489,6 +611,20 @@ private:
     explicit Transfer(ResourceLoader* loader)
         : m_loader(loader)
     {
+    }
+
+    void sniff()
+    {
+        auto sniffer = std::exchange(m_sniffer, nullptr);
+        if (!sniffer)
+            return;
+        Vector<uint8_t> head;
+        {
+            Locker locker { m_lock };
+            m_wantsHead = false;
+            head.append(m_pending.span().first(std::min(m_pending.size(), sniffLength)));
+        }
+        sniffer(*this, head.span());
     }
 
     void deliverToLoader(Vector<uint8_t>&& bytes)
@@ -538,11 +674,13 @@ private:
     URL m_url;
     bool m_ended { false };
     uint32_t m_read { 0 };
+    Sniffer m_sniffer;
 
     Lock m_lock;
     RefPtr<MlxNetwork::BodyReceiver> m_receiver WTF_GUARDED_BY_LOCK(m_lock);
     Vector<uint8_t> m_pending WTF_GUARDED_BY_LOCK(m_lock);
     bool m_toLoader WTF_GUARDED_BY_LOCK(m_lock) { false };
+    bool m_wantsHead WTF_GUARDED_BY_LOCK(m_lock) { false };
     bool m_stopped WTF_GUARDED_BY_LOCK(m_lock) { false };
 };
 
@@ -585,6 +723,23 @@ static void releaseStream(Answer& answer)
 
 static void start(Ref<ResourceLoader>&&, const ResourceRequest&, unsigned redirects);
 
+// Whether the loader's is a frame's page.
+static bool isMainResource(ResourceLoader& loader)
+{
+    RefPtr documentLoader = loader.documentLoader();
+    return documentLoader && documentLoader->mainResourceLoader() == &loader;
+}
+
+// The response to the loader, its body as the loader takes it.
+static void respond(Ref<ResourceLoader>&& loader, Ref<Transfer>&& transfer, ResourceResponse&& response)
+{
+    auto* raw = loader.ptr();
+    raw->didReceiveResponse(WTF::move(response), [loader = WTF::move(loader), transfer = WTF::move(transfer)]() mutable {
+        if (!loader->reachedTerminalState())
+            transfer->startLoader();
+    });
+}
+
 static void deliver(Ref<ResourceLoader>&& loader, const ResourceRequest& request, Answer&& answer, unsigned redirects)
 {
     if (networkTracing())
@@ -617,11 +772,32 @@ static void deliver(Ref<ResourceLoader>&& loader, const ResourceRequest& request
     Ref transfer = Transfer::create(loader.ptr());
     transfer->setURL(request.url());
     transfers().set(loader.ptr(), transfer.copyRef());
+    if (isMainResource(loader)) {
+        // A type of the page's own waits for its first bytes, and so does a
+        // body of no known length that would be downloaded for its type: a
+        // page with nothing in it is an empty one, not a file of 0 bytes.
+        bool unknown = hasUnknownType(response);
+        bool shown = response.isAttachment() || MIMETypeRegistry::canShowMIMEType(response.mimeType());
+        auto length = response.expectedContentLength();
+        if (!length && !response.isAttachment())
+            response.setMimeType("text/plain"_s);
+        else if (unknown || (length < 0 && !shown)) {
+            transfer->setSniffer([loader = WTF::move(loader), response = WTF::move(response), unknown](Transfer& transfer, std::span<const uint8_t> head) mutable {
+                if (loader->reachedTerminalState())
+                    return;
+                bool scriptable = parseContentTypeOptionsHeader(response.httpHeaderField(HTTPHeaderName::XContentTypeOptions)) != ContentTypeOptionsDisposition::Nosniff;
+                if (unknown || head.empty())
+                    response.setMimeType(sniffedType(head, scriptable));
+                if (networkTracing())
+                    fprintf(stderr, "network: %s: %s by its first %zu bytes\n", response.url().string().utf8().data(), response.mimeType().utf8().data(), head.size());
+                respond(WTF::move(loader), Ref { transfer }, WTF::move(response));
+            });
+            feed(transfer, WTF::move(answer));
+            return;
+        }
+    }
     feed(transfer, WTF::move(answer));
-    loader->didReceiveResponse(WTF::move(response), [loader, transfer]() mutable {
-        if (!loader->reachedTerminalState())
-            transfer->startLoader();
-    });
+    respond(WTF::move(loader), WTF::move(transfer), WTF::move(response));
 }
 
 static void start(Ref<ResourceLoader>&& loader, const ResourceRequest& request, unsigned redirects)

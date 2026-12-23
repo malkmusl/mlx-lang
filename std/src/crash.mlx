@@ -44,6 +44,15 @@
 // functions sorted by address once into memory the handler maps, so a
 // program of a few hundred thousand functions is named by binary search.
 //
+// The reason, the registers and what the program was doing are written
+// before the frames are named (which takes seconds in a program of
+// hundreds of megabytes of symbols), so that they are said whatever ends
+// the process meanwhile. Where another part of the program put a handler
+// of its own before this one and calls it (JavaScriptCore's, for
+// WebAssembly's traps), the handler takes the signals back at its first
+// step (os.take): that one may block them all, and a fault in the report
+// would then end the process without a word.
+//
 // It also keeps the crash: a line in $XDG_STATE_HOME/mlx/crashes.log
 // (~/.local/state/mlx/crashes.log) through std.diagnostics, which MLX
 // Observatory reads to flag the functions that crashed (std.gpu keeps the
@@ -52,23 +61,24 @@
 //
 //     crash <TAB> seconds since 1970 <TAB> program <TAB> reason <TAB> frame <TAB> frame ...
 //
-// The handler runs on a stack of its own (the thread's that installed
-// it: a thread started by hand runs it on its own stack until std.thread
-// gives each thread one), so a stack overflow is reported too, and
-// allocates nothing (it maps what it needs), so an exhausted
-// arena is reported as well. Naming a frame takes nothing of the
-// compiler's value arena (the demangler's tables and text are in the
-// data here), and what describing it takes is given back after each frame
-// where the arena is found: in mlxlibc, whose exports run on a 64 KiB
-// arena of their own frame (--stack-arena), the handler has those 64 KiB
-// for its whole run, and a deep stack of long C++ names took them all. Should naming a frame fail (a
-// fault in the handler itself), the handler runs again, says what it had
-// so far, the original crash's reason and the rest of the frames as the
-// file and the offset, and ends the program as the original crash would
-// have (failedWhileNaming, which says what is left of a report that
-// failed earlier or twice too: the signal, the address and the place it
-// stopped at are kept at the handler's first step). Freestanding, the message is the last line of
-// the session log.
+// The handler runs on a stack of its own (the thread's: install() gives
+// the calling thread one, std.thread each it starts, mlxlibc each of
+// its pthreads; HANDLER_STACK_SIZE says how much it needs), so a stack
+// overflow is reported too, and allocates nothing (it maps what it
+// needs), so an exhausted arena is reported as well. Naming a frame
+// takes nothing of the compiler's value arena (the demangler's tables
+// and text are in the data here), and what describing it takes is given
+// back after each frame where the arena is found: in mlxlibc, whose
+// exports run on a 64 KiB arena of their own frame (--stack-arena), the
+// handler has those 64 KiB for its whole run, and a deep stack of long
+// C++ names took them all. Should naming a frame fail (a fault in the
+// handler itself), the handler runs again, says what it had so far, the
+// original crash's reason and the rest of the frames as the file and
+// the offset, and ends the program as the original crash would have
+// (failedWhileNaming, which says what is left of a report that failed
+// earlier or twice too: the signal, the address and the place it
+// stopped at are kept at the handler's first step). Freestanding, the
+// message is the last line of the session log.
 //
 // After the frames every report says the build id of its program, when
 // it has one (the GNU build-id note mlx-ld writes; the Mlx compiler's own
@@ -224,6 +234,7 @@ fn releaseGate() -> void {
 }
 var reportMessage: usize = 0
 var reportMessageLength: usize = 0
+var reportWritten: usize = 0
 var reportRecord: usize = 0
 var reportRecordLength: usize = 0
 var reportFrames: [64]usize = undefined
@@ -395,6 +406,10 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     // Another thread that holds the gate is saying its crash (it ends the
     // process), or naming an address (it lets go, and wakes this one).
     _ = takeGate(os.threadId())
+    // The signals this handler's own and open again (another part's
+    // handler that blocked them may have called this one): should
+    // anything below fault, it runs again and says so.
+    os.take()
     entered += 1
     // A fault while the backup files are written, after the report: the
     // end the crash has, nothing said again.
@@ -619,6 +634,12 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         put(message, &message_length, "  registers")
         var index: usize = 0
         while index < 16 {
+            // (rip before rsp, the last: where it stopped, before any
+            // name is found.)
+            if index == 15 {
+                put(message, &message_length, " rip=")
+                putHex(message, &message_length, rip)
+            }
             put(message, &message_length, " ")
             put(message, &message_length, REGISTER_NAMES[index])
             put(message, &message_length, "=")
@@ -647,6 +668,13 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
         }
         put(message, &message_length, "\n")
     }
+    // What is known goes out before the frames are named: that reads the
+    // files' symbol tables, seconds in a program of Voyager's size, and
+    // whatever ends the process meanwhile (its other threads run on) takes
+    // no more than the names.
+    reportMessageLength = message_length
+    reportRecordLength = record_length
+    sayMessage(message, message_length)
     // A failure: from where fail() was called (fail itself is no news).
     const first_frame: usize = if failed_text != 0 && frame_count > 1 { 1 } else { 0 }
     if failed_text != 0 { reportStatus = 1 }
@@ -697,7 +725,7 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
     reportMessageLength = message_length
     reportRecordLength = record_length
     sayBuildIds(maps, maps_length, scratch, message, &message_length)
-    _ = io.writeAllBytes(io.stderr(), message, message_length)
+    sayMessage(message, message_length)
     reportSaid = true
     if testFault == FAULT_KEEPING { storeAt(8) }
     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
@@ -858,14 +886,13 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
         put(message, &message_length, "  (the report failed twice, the second time of signal ")
         putNumber(message, &message_length, @intCast(usize, signal))
         put(message, &message_length, " in the crash handler; the frames from there are their addresses)\n")
-        _ = io.writeAllBytes(io.stderr(), message, message_length)
+        sayMessage(message, message_length)
         reportSaid = true
         // Which build it was, after it (no file's frames are in this
         // report for mlx-name-frames to name).
-        const twice_said = message_length
         unnamedCount = 0
         sayBuildIds(maps, reportMapsLength, scratch, message, &message_length)
-        if message_length > twice_said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, twice_said), message_length - twice_said) }
+        sayMessage(message, message_length)
         os.exit(reportStatus)
     }
     // The frames as files and offsets (the maps the failed run read).
@@ -898,15 +925,14 @@ fn failedWhileNaming(signal: i32, info: usize, context: usize) -> void {
     }
     if reportWalked && frames_left { put(message, &message_length, "; the frames from there are unnamed") }
     put(message, &message_length, ")\n")
-    _ = io.writeAllBytes(io.stderr(), message, message_length)
+    sayMessage(message, message_length)
     reportSaid = true
     // The build ids, on their own: the report is out whatever becomes of
     // them, and they are what names its frames afterwards. (Not again
     // when saying them is what the run before failed at, after its
     // frames: the record is still to keep.)
-    const said = message_length
     if !reportWalked || frames_left { sayBuildIds(maps, reportMapsLength, scratch, message, &message_length) }
-    if message_length > said { _ = io.writeAllBytes(io.stderr(), offsetPointer(message, said), message_length - said) }
+    sayMessage(message, message_length)
     diagnostics.keepCrash(diagnostics.Source.processor, record, record_length)
     os.exit(reportStatus)
 }
@@ -957,7 +983,16 @@ fn sayBare(note: []const u8) -> void {
     put(bytes, &bareLength, " (")
     put(bytes, &bareLength, note)
     put(bytes, &bareLength, ")\n")
-    _ = io.writeAllBytes(io.stderr(), bytes, bareLength)
+    os.say(bytes, bareLength)
+}
+
+// The report's bytes that are not on stderr yet (reportWritten: how many
+// are), `length` in all.
+fn sayMessage(message: [*]u8, length: usize) -> void {
+    if length <= reportWritten { return }
+    const from = reportWritten
+    reportWritten = length
+    os.say(offsetPointer(message, from), length - from)
 }
 
 // What the program is doing, for the report: a crash (or a failure,
