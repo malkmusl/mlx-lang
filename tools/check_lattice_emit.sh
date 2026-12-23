@@ -26,7 +26,8 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL $1"; exit 1; }
 
 "$compiler" --quiet compiler/cc/main.mlx -o "$work/mlx-cc" > "$work/cc.log" 2>&1 || fail "mlx-cc does not build: $(tail -5 "$work/cc.log")"
-export MLX_CC_INCLUDE="$PWD/compiler/cc/include"
+# (Relative: the kept files name the headers by it, in whichever checkout.)
+export MLX_CC_INCLUDE=compiler/cc/include
 export MLX_CC_LIB="$PWD/mlx-out/lib"
 [[ -x mlx-out/bin/mlx-ld ]] || { echo "check_lattice_emit.sh: mlx-out/bin/mlx-ld is missing (./mlx build mlx-ld)"; exit 1; }
 export MLX_LD="$PWD/mlx-out/bin/mlx-ld"
