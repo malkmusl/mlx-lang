@@ -2630,13 +2630,22 @@ served, and says so or why not in one line: "gpu: programs' work on the
 graphics ring: the kernel's first work in an address space there ran in
 14 us; each submit begins from the clear state, and compute unit 8 of
 every shader array is kept from its draws", or "...: not at this boot,
-/system/settings/graphics-ring says off" (that file with the word `off`
-keeps programs off the ring; without the file, or with any other word,
-they may have it), "..., the ring's own start did not pass or it takes no
+/system/settings/graphics-ring says off" (the switch, below), "..., the ring's own start did not pass or it takes no
 work" (step G5), "..., the kernel's first work in an address space there
 did not end; its processor is halted (...)" (or did not write its word).
 The card's record then says one graphics ring or none, and our driver has
 a graphics queue or none: a program without one draws on the processor.
+
+THE SWITCH is /system/settings/graphics-ring: with the word `off` in it
+programs do not get the ring; without the file, or with any other word,
+they may have it. It counts at once, for the programs that open the card
+after it ("gpu: /system/settings/graphics-ring says off: programs that
+open the card from here on have no graphics ring, those that draw go on
+until they end"), and at the next boot where the file is still there: on a
+system installed on a disk. One started from a stick has the image's
+settings again at each start. As root (`priv` for a shell of root's):
+
+    echo off > /system/settings/graphics-ring
 
 What a program's stream may hold is gpu_stream.mlx: every packet, every
 register and every bit of each that our driver writes, held against
