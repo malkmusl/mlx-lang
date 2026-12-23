@@ -1684,6 +1684,27 @@ refuses_raw_places() {
     return $ok
 }
 
+# An argument for a parameter written over a generic function's comptime
+# parameters fits the type the call's instance gives it (an integer is no
+# `*u8`, an `unsafe fn` no `fn`): earlier compilers took it as it was. And
+# table T2 has std.os.brix's threadCreate, threadCreateOnArena and launch,
+# whose records hold addresses as integers.
+fits_generic_arguments() {
+    local probe output ok=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/e4001_generic_argument.mlx -o "$probe/refused" 2>&1); then
+        ok=1
+    else
+        grep -q 'error: MLX-E4001: expected `\*u8`, found `usize`' <<< "$output" || ok=1
+        grep -q 'error: MLX-E7004: an `unsafe fn` is not a `fn`' <<< "$output" || ok=1
+    fi
+    "$1" --quiet tests/threads/generic_argument_runtime.mlx -o "$probe/fits" > /dev/null 2>&1 || ok=1
+    output=$("$1" --quiet tests/threads/e7004_table_os.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E7004: `std.os.brix.threadCreate` takes addresses as a record' <<< "$output" || ok=1
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1784,6 +1805,7 @@ probes=(
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
+    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
