@@ -199,6 +199,15 @@
 #   tests/948_damaged_web_fonts_runtime.mlx  std.truetype, std.shaping:
 #                                       fonts whose numbers leave an
 #                                       integer
+#   tests/790_wide_saturating_runtime.mlx  the saturating operators of
+#                                       64-bit integers at their bounds
+#   tests/794_http_cache_wide_numbers_runtime.mlx  the port's HTTP cache:
+#                                       an Age and an entry's file with
+#                                       numbers of 64 bits at their ends
+#   tests/794_outside_numbers_runtime.mlx  std.http.hsts: a max-age of
+#                                       more digits than a word holds
+#   tests/795_linker_damaged_object_runtime.mlx  mlx-ld's reader: objects
+#                                       that say sizes no program has
 #   tests/392_demangle_runtime.mlx     std.demangle: C++ names as c++filt
 #                                       writes them, and mlx-cc's own
 #   tests/413_git_runtime.mlx          std.git: names, deltas, commits, the
@@ -329,6 +338,9 @@
 #                                       compiled by our Vulkan driver, run
 #                                       on the card's model and held
 #                                       against an interpreter of them
+#   tests/945_vulkan_numbers_of_any_size_runtime.mlx  sizes, offsets and
+#                                       counts of any number given to the
+#                                       driver: refused, no crash
 #   tests/876_shader_refusals_runtime.mlx  the same with words changed, and
 #                                       what the compiler does not take:
 #                                       refused with a reason, no crash
@@ -395,6 +407,15 @@
 #   tests/635_kernel_linux_clock_nanosleep_runtime.mlx
 #                                       brixOS's Linux clock_nanosleep: its
 #                                       clock and TIMER_ABSTIME
+#   tests/943_kernel_clock_told_runtime.mlx
+#                                       the clock brixOS tells a program
+#                                       never goes back (clock.mlx, told)
+#   tests/794_kernel_outside_words_overflow_runtime.mlx
+#                                       words from outside the kernel at
+#                                       2^63 and 2^64 - 1
+#   tests/946_kernel_card_numbers_runtime.mlx
+#                                       the same of the card's calls and
+#                                       its streams' words
 #   tests/636_kernel_pipe_atomic_write_runtime.mlx
 #                                       brixOS's pipes: a write of at most
 #                                       PIPE_BUF bytes atomic
@@ -665,6 +686,10 @@ run 374_xml_sax_runtime "XML parsed as libxml2's push parser parses it: SAX2 eve
 run 375_fontconfig_runtime "Fontconfig's case folding, names and substitutions; fonts read, cached, matched, sorted and listed as Fontconfig 2.15 does"
 run 660_truetype_composite_limits_runtime "std.truetype: composites nested past 64 levels refused, not run off the stack; a chain of 60 still drawn; components fanning out past 1024 records refused, 110 loaded; a face height of -32768 opened without a trap; components past 32767 points refused, not cut short"
 run 948_damaged_web_fonts_runtime "fonts with offsets below 0, an element that ends past the file, a variation store of 100 GB, and 16 units an em at the largest sizes: refused or drawn, and the program goes on"
+run 790_wide_saturating_runtime "+| -| *| <<| of u64, i64, usize and isize stop at the type's bounds at run time as at compile time"
+run 794_http_cache_wide_numbers_runtime "the port's HTTP cache with an Age of 26 digits, and entries whose lengths and times wrap round 2^64: no entry, the fresh one stays"
+run 794_outside_numbers_runtime "a Strict-Transport-Security max-age of more digits than a word holds, and one past the last moment there is"
+run 795_linker_damaged_object_runtime "objects whose sections, symbols and relocations say sizes, alignments and places of 2^63 and 2^64 - 1: refused by the linker, a sound one read"
 run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tokens, Digest responses (RFC 2617's example) and Authorization values"
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
@@ -812,6 +837,7 @@ run 870_vulkan_vertex_formats_runtime "every vertex format our Vulkan driver rep
 run 871_vulkan_refusals_runtime "what our Vulkan driver does not do, it says: 54 ways a pipeline, an image, a view, a sampler, a layout, a pass and a command ask for what is not built, each an error with its reason and no handle, nothing left behind, the next picture right"
 run 872_vulkan_command_rooms_runtime "what one command of our Vulkan driver takes of its thread's arena of values, which ends the program at 1 MiB (compiler/libc/vulkan/dispatch.mlx): a thousand copies, barriers, cleared rectangles, descriptors, images of 4096 rows, sixteen pipelines in one call, a hundred secondary command buffers, command buffers in one submit and fences waited for, each under a quarter of it, the pictures right with what the compiler gives back overwritten"
 run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGLE gives a driver: 212 SPIR-V modules (ANGLE's own, those of WebKit's test pages of canvas, compositing and WebGL, and of two pages of GLSL ES written for it), each compiled with a layout, run on the model of the card with made-up vertices, quads, blocks and textures, its 150000 numbers held against an interpreter of the SPIR-V; a compiler that subtracted for adding is caught"
+run 945_vulkan_numbers_of_any_size_runtime "our Vulkan driver given sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits: refused with an error, the program goes on and the next picture is right"
 run 876_shader_refusals_runtime "what our Vulkan driver's shader compiler does not take: the 212 modules with words changed a hundred times each, refused with a reason or compiled, never a crash; at most 128 KiB of the arena of values for a compile; conditions 3000 deep, structures 1000 deep and one that holds itself; OpDemoteToHelperInvocation, an atomic and 200000 ids refused by name"
 run 877_card_texture_runtime "the model of the RX 580's texture unit: formats, rows and the depth block's micro tiles, selects, wraps, borders, the nearest texel and the weights of four, comparisons, a gather's order, offsets, loads outside, sizes, held against values worked out by hand; what it does not know is refused"
 run 878_wave_graphics_runtime "the interpreter of the RX 580's shader code for the graphics stages: image results and their waits, quads made whole and their neighbours' values, interpolation under the primitive's mask, exports whose registers must stay, scalar loads from a descriptor, what the GCN3 document says of infinities, NaNs and denormals, wait states one short refused; seven words as LLVM's assembler writes them"
@@ -839,6 +865,9 @@ run 632_kernel_linux_recvfrom_address_runtime "brixOS's Linux sendto and recvfro
 run 633_kernel_linux_signal_restart_runtime "brixOS's Linux signals (linux/system.mlx Number.neverRestarted, linux/signals.mlx Signals.endCall), built for the host: poll, ppoll, nanosleep, clock_nanosleep and rt_sigtimedwait ended with EINTR under SA_RESTART as pause and rt_sigsuspend are; read made anew under SA_RESTART and ended without it; a thread in no call left as it is"
 run 634_kernel_linux_timespec_runtime "brixOS's Linux timespec (linux/system.mlx, System.timespecValue), built for the host: ordinary values their nanoseconds, the largest that fits itself, one more and LONG_MAX seconds (sleep infinity) forever (-1) instead of a wrapped -1 that returned at once; a negative tv_sec, a tv_nsec of 10^9 or more EINVAL"
 run 635_kernel_linux_clock_nanosleep_runtime "brixOS's Linux clock_nanosleep (linux/system.mlx, System.sleepLength), built for the host: relative times as given on either clock; TIMER_ABSTIME until that time of MONOTONIC, BOOTTIME or REALTIME, 0 when it has passed; forever kept; another clock or flag EINVAL"
+run 943_kernel_clock_told_runtime "the clock brixOS tells a program (clock.mlx, told), built for the host: a processor whose counter is behind is told what another was told already, and four threads that ask at once see it never go back"
+run 794_kernel_outside_words_overflow_runtime "words from outside the kernel (a program's, a disk's, a counter's) at 2^63 and 2^64 - 1 in the sums and products the kernel makes with them"
+run 946_kernel_card_numbers_runtime "the kernel's side of the card and numbers it does not choose, against the RX 580 as a table: sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits, every word of a stream, clocks that are apart"
 run 636_kernel_pipe_atomic_write_runtime "brixOS's pipes (pipe.mlx Pipe.writableFor, files.mlx Descriptors.write), built for the host over the kernel's pipe and descriptor tables: 3900 bytes in, a non-blocking write of 200 would_block with nothing taken and one of 196 taken whole; a full pipe writable for nothing; a write longer than PIPE_BUF takes what fits"
 run 637_kernel_linux_sigpipe_runtime "brixOS's Linux writes (linux/system.mlx, Number.raisesBrokenPipe), built for the host: write, writev and pwrite64 answering EPIPE raise SIGPIPE, sendto too unless MSG_NOSIGNAL; other results and calls none"
 run 638_kernel_linux_dup3_cloexec_runtime "brixOS's Linux dup3 (files.mlx, Descriptors.duplicateToWith), built for the host over the kernel's descriptor table: a copy made with O_CLOEXEC closed on exec and the original not, dup2 onto it again not, the copy the same pipe end"
