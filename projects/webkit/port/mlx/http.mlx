@@ -149,7 +149,8 @@ const Load = struct {
     keeps: bool
     kept: buffer.Buffer
     damaged: bool
-    // Another load on its way to the cache's files.
+    // Another load on its way to the cache's files, or one that waits for
+    // such a load.
     nextStoring: ?*Load
 }
 
@@ -159,10 +160,11 @@ var threadMaker: usize = 0
 var jar: cookiejar.Jar = undefined
 var isJarReady = false
 // The loads whose ends were told and whose answers are not in the cache's
-// files yet: a request for the same URL, and the profile's end, wait for
-// them (with storingWord; storedCount is waited on).
+// files yet, and the requests for the same URLs, which wait for them (with
+// storingWord). A request that waits is on no worker: storing takes one,
+// and there are only so many.
 var firstStoring: ?*Load = null
-var storedCount: u32 = 0
+var firstWaiting: ?*Load = null
 // Whether a worker is on its way to write the cookies' changes.
 var saving = false
 // The locks (std.sync words): of what is made once, of the jar (held for
@@ -412,11 +414,7 @@ fn begin(address: usize) -> void {
     const lines = linesOf(load)
     load.*.cached = httpcache.enabled() && mode != CACHE_BYPASS && std.text.same(method, "GET") && !httpcache.forbidsStoring(lines)
     var validators = std.ArrayList(u8).init(std.heap.allocator())
-    while load.*.cached {
-        const seen = @atomicLoad(u32, &storedCount, acquire)
-        if !isStoring(urlOf(load)) { break }
-        unsafe { sync.wait(@ptrCast(@shared(*u32), &storedCount), seen) }
-    }
+    if load.*.cached && waitsForStoring(load) { return }
     load.*.requestTime = httpcache.now()
     if load.*.cached && !httpcache.isConditional(lines) {
         var stored = httpcache.Stored.init()
@@ -622,18 +620,57 @@ fn noteStored(load: *Load) -> void {
     var at = &firstStoring
     while at.* != null && @intFromPtr(at.*.?) != @intFromPtr(load) { at = &at.*.?.*.nextStoring }
     if at.* != null { at.* = load.*.nextStoring }
+    // Those that waited for its URL, unless another answer for it is on its
+    // way there: they begin again.
+    var ready: ?*Load = null
+    if !isStoringNow(urlOf(load)) {
+        at = &firstWaiting
+        while at.* != null {
+            const one = at.*.?
+            if std.text.same(urlOf(one), urlOf(load)) {
+                at.* = one.*.nextStoring
+                one.*.nextStoring = ready
+                ready = one
+            } else {
+                at = &one.*.nextStoring
+            }
+        }
+    }
     sync.unlockWord(&storingWord)
-    _ = @atomicRmw(u32, &storedCount, add, 1, release)
-    sync.wake(unsafe { @ptrCast(@shared(*u32), &storedCount) }, sync.ALL)
+    while ready != null {
+        const one = ready.?
+        ready = one.*.nextStoring
+        one.*.nextStoring = null
+        if !engine.work(&network, begin, @intFromPtr(one)) { begin(@intFromPtr(one)) }
+    }
 }
 
-// Whether an answer for URL ("": any) is on its way to the files.
-fn isStoring(url: []const u8) -> bool {
-    sync.lockWord(&storingWord)
+// With storingWord held: whether an answer for URL is on its way to the
+// files.
+fn isStoringNow(url: []const u8) -> bool {
     var at = firstStoring
-    while at != null && url.length > 0 && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
-    sync.unlockWord(&storingWord)
+    while at != null && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
     return at != null
+}
+
+// Whether an answer for LOAD's URL is on its way to the files: LOAD begins
+// again once it is there.
+fn waitsForStoring(load: *Load) -> bool {
+    sync.lockWord(&storingWord)
+    const waits = isStoringNow(urlOf(load))
+    if waits {
+        load.*.nextStoring = firstWaiting
+        firstWaiting = load
+    }
+    sync.unlockWord(&storingWord)
+    return waits
+}
+
+fn isAnyStoring() -> bool {
+    sync.lockWord(&storingWord)
+    const any = firstStoring != null
+    sync.unlockWord(&storingWord)
+    return any
 }
 
 // ---------------------------------------------------------------------------
@@ -702,7 +739,7 @@ pub fn openProfile(cookiePath: usize, cacheDirectory: usize) -> void {
 pub fn closeProfile() -> void {
     // The answers that came are stored first; no longer than two seconds.
     var waited: u32 = 0
-    while isStoring("") && waited < 1000 {
+    while isAnyStoring() && waited < 1000 {
         _ = std.time.sleepNanoseconds(2000000)
         waited += 1
     }

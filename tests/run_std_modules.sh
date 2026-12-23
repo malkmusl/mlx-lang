@@ -140,6 +140,9 @@
 #                                       that lies about it
 #   tests/825_http_coding_runtime.mlx   std.http.coding: gzip and deflate
 #                                       undone in pieces of any size
+#   tests/842_webkit_port_requests_runtime.mlx
+#                                       the WebKit port's http.mlx, this
+#                                       program its C++ side
 #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
 #                                       limit on an inflated message
 #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
@@ -608,6 +611,7 @@ run 830_x509_remembered_runtime "std.x509's memory of what verified (verifyServe
 run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions servers gave: TLS 1.3's taken once, TLS 1.2's kept until a newer one; their time by both clocks and seven days after the certificate was shown; the number kept bounded, of a key and in all; an owner's forgotten, and nothing put back by a connection begun before; freed; four threads at once"
 run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
 run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
+run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"

@@ -1,0 +1,138 @@
+// The WebKit port's requests (projects/webkit/port/mlx/http.mlx), without
+// WebKit: this program is the C++ side, a server of tests/support the
+// other. What is held here:
+//
+//   - a thousand requests at once for one URL, while the first answers
+//     go to the HTTP cache's files: every one is answered. (Requests that
+//     wait for an answer to be stored hold no worker: storing it takes
+//     one.)
+//
+// Exits 13 when every check holds, else the number of the first check
+// that failed.
+const std = @import("std")
+const net = @import("std.net")
+const buffer = @import("std.http.buffer")
+const thread = @import("std.thread")
+const crash = @import("std.crash")
+const word = @import("std.sync.word")
+const tls_server = @import("std.tls.server")
+const http = @import("../projects/webkit/port/mlx/http.mlx")
+const server = @import("./support/http_server.mlx")
+const process = std.linux.process
+
+fn same(a: []const u8, b: []const u8) -> bool { return std.text.same(a, b) }
+
+// ---------------------------------------------------------------------------
+// The C++ side
+
+fn port(argument: usize) -> void { http.runThread(@intCast(u32, argument)) }
+
+fn makeThread(kind: u32) -> u32 {
+    var made: thread.RawThread = undefined
+    return if unsafe { thread.spawnRawInto(thread.Start.default(port, @intCast(usize, kind)), &made) } == thread.Spawned.started { 1 } else { 0 }
+}
+
+const Asked = struct {
+    load: usize
+    status: u32
+    source: u32
+    body: buffer.Buffer
+    failure: u32
+    ended: u32
+}
+
+fn askedAt(context: usize) -> *Asked { return unsafe { @ptrFromInt(*Asked, context) } }
+
+fn onHead(context: usize, head: *const http.Head) -> u32 {
+    askedAt(context).*.status = head.*.status
+    askedAt(context).*.source = head.*.source
+    return 1
+}
+
+fn onData(context: usize, bytes: usize, length: usize) -> void {
+    const from: [*]const u8 = unsafe { @ptrFromInt([*]const u8, bytes) }
+    askedAt(context).*.body.put(from[0..length])
+}
+
+fn onEnd(context: usize, failure: u32, reason: usize) -> void {
+    askedAt(context).*.failure = failure
+    @atomicStore(u32, &askedAt(context).*.ended, 1, release)
+}
+
+fn ask(url: []const u8, a: *Asked) -> bool {
+    a.* = Asked.{ .load = 0, .status = 0, .source = 0, .body = buffer.init(std.heap.allocator()), .failure = 0, .ended = 0 }
+    const none = @intFromPtr("\x00".pointer)
+    const request = http.Request.{ .method = @intFromPtr("GET\x00".pointer), .url = @intFromPtr(url.pointer), .headers = none, .partition = none, .body = 0, .bodyLength = 0, .hasBody = 0, .cacheMode = http.CACHE_DEFAULT, .withCookies = 0, .urgency = 3, .incremental = 0, .reserved = 0, .context = @intFromPtr(a), .onHead = @intFromPtr(onHead), .onData = @intFromPtr(onData), .onEnd = @intFromPtr(onEnd) }
+    a.*.load = http.start(&request)
+    return a.*.load != 0
+}
+
+// Whether it ended with BODY, within SECONDS from the first call on.
+var since: u64 = 0
+
+fn gives(a: *Asked, status: u32, body: []const u8, seconds: u64) -> bool {
+    if since == 0 { since = std.time.monotonicNanoseconds() }
+    while @atomicLoad(u32, &a.*.ended, acquire) == 0 {
+        if std.time.monotonicNanoseconds() - since > seconds * 1000000000 { return false }
+        _ = std.time.sleepNanoseconds(1000000)
+    }
+    http.consumed(a.*.load, a.*.body.length())
+    http.release(a.*.load)
+    const right = a.*.failure == 0 && a.*.status == status && same(a.*.body.bytes(), body)
+    a.*.body.free()
+    return right
+}
+
+// ---------------------------------------------------------------------------
+
+const MANY: usize = 1000
+
+fn checks(base: []const u8, directory: []const u8) -> u8 {
+    http.setThreads(@intFromPtr(makeThread))
+    http.openProfile(@intFromPtr("\x00".pointer), @intFromPtr(directory.pointer))
+    var url = buffer.init(std.heap.allocator())
+    url.put(base)
+    url.put("/slow/0\x00")
+    const memory = std.heap.allocator().alloc(MANY * @sizeOf(Asked), 16)
+    if memory == null { return 3 }
+    const all: [*]Asked = unsafe { @ptrCast([*]Asked, memory.?) }
+    var i: usize = 0
+    while i < MANY {
+        if !ask(url.bytes(), &all[i]) { return 4 }
+        i += 1
+    }
+    i = 0
+    while i < MANY {
+        if !gives(&all[i], 200, "slow", 30) { return 5 }
+        i += 1
+    }
+    http.closeProfile()
+    return 0
+}
+
+pub fn main() -> u8 {
+    _ = crash.install()
+    const any = net.ipv4(127, 0, 0, 1, 0)
+    const listener = net.listen(&any, 128)
+    var bound: net.Address = undefined
+    if listener < 0 || !net.localAddress(listener, &bound) { return 1 }
+    var seed: [32]u8 = undefined
+    var chain: [1]tls_server.Certificate = undefined
+    const settings = server.Settings.{ .kind = server.Kind.plain, .chain = &chain, .seed = &seed, .shared = server.counters(), .keeps = 0, .streams = 0, .page = "" }
+    const pid = server.begin(listener, &settings)
+    net.close(listener)
+    if pid <= 0 { return 2 }
+    var base = buffer.init(std.heap.allocator())
+    base.put("http://127.0.0.1:")
+    base.putDecimal(@intCast(u64, bound.port))
+    var directory = buffer.init(std.heap.allocator())
+    directory.put("/tmp/mlx-test-842-")
+    directory.putDecimal(@intCast(u64, pid))
+    directory.put("\x00")
+    const failed = checks(base.bytes(), directory.bytes())
+    _ = process.kill(pid, 9)
+    _ = std.fs.removeTree(directory.bytes().pointer)
+    // (Without waiting for the network's threads.)
+    std.linux.exitGroup(if failed == 0 { 13 } else { @intCast(usize, failed) })
+    return 13
+}
