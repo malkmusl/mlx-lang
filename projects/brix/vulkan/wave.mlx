@@ -82,8 +82,9 @@
 // not known: an infinity or a NaN in or out, a denormal in or out (the
 // mode flushes 32-bit denormals; to which zero is not said), min or max
 // of +0 and -0, a fract that rounds up to 1.0.
+//
 // THE GRAPHICS STAGES: a typed buffer load (tbuffer_load_format_x .. xyzw
-// of the 32-bit data formats, the words as they are, at the index's
+// of the 8, 16 and 32-bit data formats and 2_10_10_10, at the index's
 // element: index * stride + offset, out of range past NUM_RECORDS bytes:
 // RADV's "GFX8 always uses bytes"); the interpolation of a pixel wave's
 // primitive (`startGraphics` gives it): v_interp_p1_f32 is P0 + I * P10,
@@ -92,8 +93,33 @@
 // v_interp_mov_f32 the word its source names (0 P10, 1 P20, 2 P0: ACO's
 // emit_interp_mov_instr), m0 holding the primitive's mask; and the
 // exports, kept for the host card (`exported`), a compressed one refused.
+// A register an export reads must stay until an s_waitcnt has let the
+// export counter run down: writing it before is Stop.wait.
+//
+// THE IMAGES: image_load, image_sample at level 0, image_gather4 and
+// image_get_resinfo, by card_texture.mlx from the words in the registers;
+// their results come back in order with the buffers' (the same counter).
+// THE NEIGHBOURS: a pixel wave's lanes are quads of 2 by 2 pixels;
+// `startQuads` takes the lanes whose registers are loaded beside those
+// that are on, and s_wqm_b64 turns the others of each quad on. A DPP
+// instruction is modelled for its quad permutation, which reads another
+// lane of the quad (one that is off: Stop.unknown).
+//
+// WHAT THE PUBLIC GCN3 DOCUMENT SAYS (`byDocument`). The refusals above
+// were written from Mesa's sources alone. AMD's "Graphics Core Next
+// Architecture, Generation 3" answers a part of them: conversions out of
+// range saturate and a NaN gives 0, 1 / 0 is an infinity, min and max give
+// the other operand of a NaN, a sine beyond 256 turns is 0, a buffer read
+// past the range gives 0 and a write there is dropped (RADV reports
+// robustBufferAccess2 on this generation by it). With `byDocument` true
+// the interpreter does that, flushing 32-bit denormals to a zero of their
+// sign on the way in and out; a compiled page shader, which may divide by
+// zero and mean it, runs so. False (the start) keeps the refusals, for
+// code that must not get there.
 
+const math = @import("std.math")
 const isa = @import("./isa.mlx")
+const texture = @import("./card_texture.mlx")
 const encode = @import("./encode.mlx")
 const decode = @import("./decode.mlx")
 
@@ -105,6 +131,9 @@ pub const VGPRS: usize = 256
 pub const SGPRS: usize = 128
 pub const MAX_WORDS: usize = 16384
 pub const MAX_REGIONS: usize = 8
+
+// Whether what the GCN3 document says counts as known (the header).
+pub var byDocument = false
 
 pub const Stop = enum(u8) {
     done,
@@ -270,6 +299,8 @@ pub const Wave = struct {
     sPendingSeq: [SGPRS]u64
     vPendingKind: [VGPRS]u32
     vPendingSeq: [VGPRS]u64
+    // Registers an export still reads.
+    vExporting: [VGPRS]bool
     vmIssued: u64
     vmDone: u64
     lgkmIssued: u64
@@ -442,13 +473,17 @@ fn writableVector(first: u16, size: u32, launch: *const Launch, result: *Result)
             return false
         }
         if wave.vPendingKind[r] != PENDING_NONE && !vectorArrived(r, result) { return false }
+        if wave.vExporting[r] {
+            stopAt(result, Stop.wait, wave.pc, program[wave.pc].op, 256 + @intCast(u64, r))
+            return false
+        }
         k += 1
     }
     return true
 }
 
-// The bits of an inline constant (aco_ir.h, Operand::c32), or false for an
-// operand that is none (1/(2 pi) is named for 16 bits only there).
+// The bits of an inline constant (aco_ir.h, Operand::c32 and get_const), or
+// false for an operand that is none.
 fn inlineValue(operand: u16, value: *u32) -> bool {
     const o = @intCast(u32, operand)
     if o >= 128 && o <= 192 {
@@ -459,7 +494,7 @@ fn inlineValue(operand: u16, value: *u32) -> bool {
         value.* = 0 -% (o - 192)
         return true
     }
-    if o == 240 { value.* = 0x3F000000 } else if o == 241 { value.* = 0xBF000000 } else if o == 242 { value.* = 0x3F800000 } else if o == 243 { value.* = 0xBF800000 } else if o == 244 { value.* = 0x40000000 } else if o == 245 { value.* = 0xC0000000 } else if o == 246 { value.* = 0x40800000 } else if o == 247 { value.* = 0xC0800000 } else { return false }
+    if o == 240 { value.* = 0x3F000000 } else if o == 241 { value.* = 0xBF000000 } else if o == 242 { value.* = 0x3F800000 } else if o == 243 { value.* = 0xBF800000 } else if o == 244 { value.* = 0x40000000 } else if o == 245 { value.* = 0xC0000000 } else if o == 246 { value.* = 0x40800000 } else if o == 247 { value.* = 0xC0800000 } else if o == 248 { value.* = 0x3E22F983 } else { return false }
     return true
 }
 
@@ -727,6 +762,8 @@ fn step(inst: *const Inst, launch: *const Launch, memory: *Memory, result: *Resu
         ok = stepBuffer(inst, launch, memory, result)
     } else if f == isa.Format.mtbuf {
         ok = stepTypedBuffer(inst, launch, memory, result)
+    } else if f == isa.Format.mimg {
+        ok = stepImage(inst, launch, memory, result)
     } else if f == isa.Format.vintrp {
         ok = stepInterp(inst, launch, result)
     } else if f == isa.Format.exp {
@@ -767,6 +804,7 @@ fn stepSopp(inst: *const Inst, result: *Result, next: *usize) -> bool {
             wave.lgkmDone = wave.lgkmIssued - lgkm
         }
         if wave.lgkmDone == wave.lgkmIssued { wave.lgkmUnordered = 0 }
+        if ((i.imm >> encode.WAIT_EXP_SHIFT) & encode.WAIT_EXP_MASK) == 0 { noExports() }
         return true
     }
     if n == isa.S_BRANCH.number {
@@ -799,6 +837,26 @@ fn stepSopp(inst: *const Inst, result: *Result, next: *usize) -> bool {
         next.* = @intCast(usize, target)
     }
     return true
+}
+
+fn noExports() -> void {
+    var r: usize = 0
+    while r < VGPRS {
+        wave.vExporting[r] = false
+        r += 1
+    }
+}
+
+// Every quad of `mask` with a lane on, whole.
+fn wholeQuads(mask: u64) -> u64 {
+    var out: u64 = 0
+    var q: u7 = 0
+    while q < 64 {
+        const shift = @intCast(u6, q)
+        if ((mask >> shift) & 0xF) != 0 { out |= @intCast(u64, 0xF) << shift }
+        q += 4
+    }
+    return out
 }
 
 // ---------------------------------------------------------------------------
@@ -911,12 +969,18 @@ fn stepScalar(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
             }
             return true
         }
-        if n == isa.S_MOV_B64.number || n == isa.S_NOT_B64.number || n == isa.S_AND_SAVEEXEC_B64.number || n == isa.S_OR_SAVEEXEC_B64.number || n == isa.S_ANDN2_SAVEEXEC_B64.number {
+        if n == isa.S_MOV_B64.number || n == isa.S_NOT_B64.number || n == isa.S_WQM_B64.number || n == isa.S_AND_SAVEEXEC_B64.number || n == isa.S_OR_SAVEEXEC_B64.number || n == isa.S_ANDN2_SAVEEXEC_B64.number {
             var a: u64 = 0
             if !scalarPair(inst, i.src0, launch, result, &a) { return false }
             if !writableScalar(i.dst, 2, launch, result) { return false }
             if n == isa.S_MOV_B64.number {
                 setPair(i.dst, a)
+                return true
+            }
+            if n == isa.S_WQM_B64.number {
+                const whole = wholeQuads(a)
+                setPair(i.dst, whole)
+                setScc(whole != 0)
                 return true
             }
             if n == isa.S_NOT_B64.number {
@@ -1010,6 +1074,10 @@ fn stepScalar(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
     } else if n == isa.S_ANDN2_B32.number {
         value = a & ~b
         setScc(value != 0)
+    } else if n == isa.S_MIN_U32.number {
+        // (scc: whether the first is the smaller, the GCN3 document)
+        value = if a < b { a } else { b }
+        setScc(a < b)
     } else if n == isa.S_CSELECT_B32.number {
         if !wave.sccWritten {
             stopAt(result, Stop.register, wave.pc, i.op, @intCast(u64, encode.SCC))
@@ -1026,13 +1094,16 @@ fn stepScalar(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
 
 // ---------------------------------------------------------------------------
 // Scalar loads: s_load_dword .. x16 from the address in a pair of
-// registers plus the byte offset.
+// registers plus the byte offset; s_buffer_load_dword .. x16 from a buffer
+// descriptor's base (its stride, records and base alone count), a word
+// past the records 0.
 
 fn stepScalarLoad(inst: *const Inst, launch: *const Launch, memory: *Memory, result: *Result) -> bool {
     const i = inst.*
     const n = decode.name(i.op)
     var count: u32 = 0
-    if startsWith(n, "s_load_dword") {
+    const described = startsWith(n, "s_buffer_load_dword")
+    if described || startsWith(n, "s_load_dword") {
         count = 1
         if endsWith(n, "x2") { count = 2 }
         if endsWith(n, "x4") { count = 4 }
@@ -1042,7 +1113,11 @@ fn stepScalarLoad(inst: *const Inst, launch: *const Launch, memory: *Memory, res
         stopAt(result, Stop.notModelled, wave.pc, i.op, 0)
         return false
     }
-    if !readableScalar(i.src0, 2, launch, result) { return false }
+    if !readableScalar(i.src0, if described { 4 } else { 2 }, launch, result) { return false }
+    if described && (i.src0 & 3) != 0 {
+        stopAt(result, Stop.register, wave.pc, i.op, @intCast(u64, i.src0))
+        return false
+    }
     // The data's registers: aligned to the load's size, at most 4.
     var alignment = count
     if alignment > 4 { alignment = 4 }
@@ -1060,11 +1135,23 @@ fn stepScalarLoad(inst: *const Inst, launch: *const Launch, memory: *Memory, res
     }
     // The base: 48 bits of the pair (the high register's low 16 bits).
     const base = @intCast(u64, wave.s[@intCast(usize, i.src0)]) | (@intCast(u64, wave.s[@intCast(usize, i.src0) + 1]) & 0xFFFF) << 32
+    var records: u64 = 0
+    if described {
+        offset &= ~@intCast(u64, 3)
+        records = @intCast(u64, wave.s[@intCast(usize, i.src0) + 2])
+        const stride = @intCast(u64, (wave.s[@intCast(usize, i.src0) + 1] >> 16) & 0x3FFF)
+        if stride != 0 { records *= stride }
+    }
     var k: u32 = 0
     while k < count {
         const address = base + offset + 4 * @intCast(u64, k)
         var loaded: u32 = 0
-        if memory.*.ported {
+        if described && offset + 4 * @intCast(u64, k) + 4 > records {
+            if !byDocument {
+                stopAt(result, Stop.range, wave.pc, i.op, offset + 4 * @intCast(u64, k))
+                return false
+            }
+        } else if memory.*.ported {
             const read = memory.*.port.scalarRead
             if (address & 3) != 0 || !read(address, &loaded) {
                 stopAt(result, Stop.unmapped, wave.pc, i.op, address)
@@ -1145,7 +1232,7 @@ fn stepBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, result:
         if laneOn(exec, lane) {
             var offset = @intCast(u64, soffset) + @intCast(u64, i.imm)
             if (i.flags & encode.OFFEN) != 0 { offset += @intCast(u64, wave.v[@intCast(usize, i.src0 - encode.VGPR) * LANES + lane]) }
-            if offset + 4 * @intCast(u64, count) > records {
+            if offset + 4 * @intCast(u64, count) > records && !byDocument {
                 stopAt(result, Stop.range, wave.pc, i.op, offset)
                 return false
             }
@@ -1155,6 +1242,12 @@ fn stepBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, result:
                 var word: usize = 0
                 const address = base + offset + 4 * @intCast(u64, k)
                 const v = (@intCast(usize, i.dst - encode.VGPR) + @intCast(usize, k)) * LANES + lane
+                if offset + 4 * @intCast(u64, k) + 4 > records {
+                    // (each word on its own: 0 read, nothing written)
+                    if !store { wave.v[v] = 0 }
+                    k += 1
+                    continue
+                }
                 if memory.*.ported {
                     var through = (address & 3) == 0
                     if through && store {
@@ -1265,6 +1358,14 @@ fn usesVcc(inst: *const Inst) -> bool {
     return n == isa.V_CNDMASK_B32.number || n == isa.V_ADDC_CO_U32.number || n == isa.V_SUBB_CO_U32.number || n == isa.V_SUBBREV_CO_U32.number
 }
 
+// The lane a DPP instruction's first source comes from: its quad
+// permutation's, else its own.
+fn neighbour(inst: *const Inst, l: usize) -> usize {
+    if inst.*.form != Form.dpp { return l }
+    const own = l & 3
+    return (l - own) + @intCast(usize, (inst.*.extra >> @intCast(u5, 2 * own)) & 3)
+}
+
 fn lane(sources: *const Sources, which: u32, l: usize) -> u32 {
     if sources.*.scalar[which] { return sources.*.value[which] }
     return wave.v[@intCast(usize, sources.*.operand[which] - encode.VGPR) * LANES + l]
@@ -1292,34 +1393,51 @@ fn isSpecial(bits32: u32) -> bool { return (bits32 & 0x7F800000) == 0x7F800000 }
 // The vector instructions whose effect this file writes.
 fn modelled(op: isa.Op) -> bool {
     const n = op.number
+    if isFloat(op) { return true }
     if op.format == isa.Format.vop1 {
-        return n == isa.V_MOV_B32.number || n == isa.V_NOT_B32.number || n == isa.V_NOP.number || n == isa.V_READFIRSTLANE_B32.number || n == isa.V_CVT_F32_U32.number || n == isa.V_CVT_F32_I32.number || n == isa.V_CVT_U32_F32.number || n == isa.V_CVT_I32_F32.number || n == isa.V_RCP_F32.number || n == isa.V_FLOOR_F32.number || n == isa.V_FRACT_F32.number
+        return n == isa.V_MOV_B32.number || n == isa.V_NOT_B32.number || n == isa.V_NOP.number || n == isa.V_READFIRSTLANE_B32.number || n == isa.V_BFREV_B32.number || n == isa.V_FFBH_U32.number || n == isa.V_FFBH_I32.number || n == isa.V_FFBL_B32.number
     }
     if op.format == isa.Format.vop2 {
-        return n == isa.V_CNDMASK_B32.number || n == isa.V_ADD_CO_U32.number || n == isa.V_SUB_CO_U32.number || n == isa.V_SUBREV_CO_U32.number || n == isa.V_ADDC_CO_U32.number || n == isa.V_AND_B32.number || n == isa.V_OR_B32.number || n == isa.V_XOR_B32.number || n == isa.V_LSHLREV_B32.number || n == isa.V_LSHRREV_B32.number || n == isa.V_ASHRREV_I32.number || n == isa.V_MIN_U32.number || n == isa.V_MAX_U32.number || n == isa.V_MIN_I32.number || n == isa.V_MAX_I32.number || n == isa.V_MUL_U32_U24.number || n == isa.V_MUL_F32.number || n == isa.V_ADD_F32.number || n == isa.V_SUB_F32.number || n == isa.V_SUBREV_F32.number || n == isa.V_MIN_F32.number || n == isa.V_MAX_F32.number
+        return n == isa.V_CNDMASK_B32.number || n == isa.V_ADD_CO_U32.number || n == isa.V_SUB_CO_U32.number || n == isa.V_SUBREV_CO_U32.number || n == isa.V_ADDC_CO_U32.number || n == isa.V_AND_B32.number || n == isa.V_OR_B32.number || n == isa.V_XOR_B32.number || n == isa.V_LSHLREV_B32.number || n == isa.V_LSHRREV_B32.number || n == isa.V_ASHRREV_I32.number || n == isa.V_MIN_U32.number || n == isa.V_MAX_U32.number || n == isa.V_MIN_I32.number || n == isa.V_MAX_I32.number || n == isa.V_MUL_U32_U24.number
     }
     if op.format == isa.Format.vopc {
-        return (n >= isa.V_CMP_F_I32.number && n <= isa.V_CMP_TRU_I32.number) || (n >= isa.V_CMP_F_U32.number && n <= isa.V_CMP_TRU_U32.number) || (n >= isa.V_CMPX_F_I32.number && n <= isa.V_CMPX_TRU_I32.number) || (n >= isa.V_CMPX_F_U32.number && n <= isa.V_CMPX_TRU_U32.number) || (n >= isa.V_CMP_F_F32.number && n <= isa.V_CMP_TRU_F32.number)
+        return (n >= isa.V_CMP_F_I32.number && n <= isa.V_CMP_TRU_I32.number) || (n >= isa.V_CMP_F_U32.number && n <= isa.V_CMP_TRU_U32.number) || (n >= isa.V_CMPX_F_I32.number && n <= isa.V_CMPX_TRU_I32.number) || (n >= isa.V_CMPX_F_U32.number && n <= isa.V_CMPX_TRU_U32.number)
     }
     if op.format == isa.Format.vop3 {
-        return n == isa.V_MUL_LO_U32.number || n == isa.V_MUL_HI_U32.number || n == isa.V_MUL_HI_I32.number || n == isa.V_BFE_U32.number || n == isa.V_MAD_U32_U24.number
+        return n == isa.V_MUL_LO_U32.number || n == isa.V_MUL_HI_U32.number || n == isa.V_MUL_HI_I32.number || n == isa.V_BFE_U32.number || n == isa.V_BFE_I32.number || n == isa.V_BCNT_U32_B32.number || n == isa.V_MAD_U32_U24.number
     }
     return false
 }
 
-fn isFloat(op: isa.Op) -> bool {
+// The float operations of the first list are in `compute`, with their
+// refusals; the others (and all of them by the document) in
+// `computeFloat`.
+fn isFirstFloat(op: isa.Op) -> bool {
     const n = op.number
     if op.format == isa.Format.vop1 { return n == isa.V_CVT_F32_U32.number || n == isa.V_CVT_F32_I32.number || n == isa.V_CVT_U32_F32.number || n == isa.V_CVT_I32_F32.number || n == isa.V_RCP_F32.number || n == isa.V_FLOOR_F32.number || n == isa.V_FRACT_F32.number }
-    if op.format == isa.Format.vopc { return n >= isa.V_CMP_F_F32.number && n <= isa.V_CMP_TRU_F32.number }
     return op.format == isa.Format.vop2 && (n == isa.V_MUL_F32.number || n == isa.V_ADD_F32.number || n == isa.V_SUB_F32.number || n == isa.V_SUBREV_F32.number || n == isa.V_MIN_F32.number || n == isa.V_MAX_F32.number)
+}
+
+fn isCube(op: isa.Op) -> bool {
+    const n = op.number
+    return op.format == isa.Format.vop3 && (n == isa.V_CUBEID_F32.number || n == isa.V_CUBESC_F32.number || n == isa.V_CUBETC_F32.number || n == isa.V_CUBEMA_F32.number)
+}
+
+fn isFloat(op: isa.Op) -> bool {
+    const n = op.number
+    if isFirstFloat(op) || isCube(op) { return true }
+    if op.format == isa.Format.vop1 { return n == isa.V_CEIL_F32.number || n == isa.V_TRUNC_F32.number || n == isa.V_RNDNE_F32.number || n == isa.V_SQRT_F32.number || n == isa.V_RSQ_F32.number || n == isa.V_EXP_F32.number || n == isa.V_LOG_F32.number || n == isa.V_SIN_F32.number || n == isa.V_COS_F32.number || n == isa.V_FREXP_EXP_I32_F32.number || n == isa.V_FREXP_MANT_F32.number || n == isa.V_CVT_F16_F32.number || n == isa.V_CVT_F32_F16.number }
+    if op.format == isa.Format.vopc { return n >= isa.V_CMP_F_F32.number && n <= isa.V_CMP_TRU_F32.number }
+    return op.format == isa.Format.vop3 && n == isa.V_LDEXP_F32.number
 }
 
 // Whether the instruction takes floats from its sources (its abs and neg
 // modifiers then mean something).
 fn takesFloats(op: isa.Op) -> bool {
     const n = op.number
-    if op.format == isa.Format.vop1 { return n == isa.V_CVT_U32_F32.number || n == isa.V_CVT_I32_F32.number || n == isa.V_RCP_F32.number || n == isa.V_FLOOR_F32.number || n == isa.V_FRACT_F32.number }
-    return isFloat(op) && !(op.format == isa.Format.vop1)
+    if op.format == isa.Format.vop1 && (n == isa.V_CVT_F32_U32.number || n == isa.V_CVT_F32_I32.number || n == isa.V_CVT_F32_F16.number) { return false }
+    if op.format == isa.Format.vop3 && n == isa.V_LDEXP_F32.number { return false }
+    return isFloat(op)
 }
 
 // A source's value with the VOP3 form's abs (bits 0-2) and neg (3-5)
@@ -1335,16 +1453,19 @@ fn stepVector(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
     const i = inst.*
     const f = i.op.format
     const n = i.op.number
-    if i.form == Form.sdwa || i.form == Form.dpp || f == isa.Format.vintrp || !modelled(i.op) || (wave.modeTouched && isFloat(i.op)) || ((wave.hw[1] >> 28) & 1) != 0 {
+    // (a DPP instruction: a quad permutation over all rows and banks,
+    // without modifiers)
+    const permuted = i.form == Form.dpp && i.extra <= 0xFF && i.mods == 0xFF && i.flags == 0 && f != isa.Format.vopc
+    if i.form == Form.sdwa || (i.form == Form.dpp && !permuted) || f == isa.Format.vintrp || !modelled(i.op) || (wave.modeTouched && isFloat(i.op)) || ((wave.hw[1] >> 28) & 1) != 0 {
         stopAt(result, Stop.notModelled, wave.pc, i.op, 0)
         return false
     }
     // Modifiers are for floats; omod and clamp are not modelled.
-    if (i.mods & 0xC0) != 0 || (i.flags & encode.CLAMP) != 0 {
+    if (!permuted && (i.mods & 0xC0) != 0) || (i.flags & encode.CLAMP) != 0 {
         stopAt(result, Stop.notModelled, wave.pc, i.op, 0)
         return false
     }
-    if (i.mods & 0x3F) != 0 && !(i.form == Form.vop3 && takesFloats(i.op)) {
+    if !permuted && (i.mods & 0x3F) != 0 && !(i.form == Form.vop3 && takesFloats(i.op)) {
         stopAt(result, Stop.notModelled, wave.pc, i.op, 0)
         return false
     }
@@ -1355,11 +1476,12 @@ fn stepVector(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
         if !gatherSources(inst, 2, launch, result, &sources) { return false }
         var mask: u64 = 0
         var l: usize = 0
+        const floats = isFloat(i.op)
         while l < LANES {
             if laneOn(exec, l) {
                 const a = modified(lane(&sources, 0, l), mods, 0)
                 const b = modified(lane(&sources, 1, l), mods, 1)
-                const holds = if isFloat(i.op) { compareFloat(n, a, b, result, inst) } else { compare(n, a, b, result, inst) }
+                const holds = if floats { compareFloat(n, a, b, result, inst) } else { compare(n, a, b, result, inst) }
                 if holds { mask |= @intCast(u64, 1) << l }
                 if result.*.stop != Stop.done { return false }
             } else {
@@ -1397,7 +1519,7 @@ fn stepVector(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
     if f == isa.Format.vop1 { count = 1 }
     if f == isa.Format.vop3 {
         count = 2
-        if n == isa.V_BFE_U32.number || n == isa.V_MAD_U32_U24.number { count = 3 }
+        if n == isa.V_BFE_U32.number || n == isa.V_BFE_I32.number || n == isa.V_MAD_U32_U24.number || isCube(i.op) { count = 3 }
     }
     if usesVcc(inst) && i.form == Form.vop3 { count = 2 }
     if !gatherSources(inst, count, launch, result, &sources) { return false }
@@ -1413,20 +1535,45 @@ fn stepVector(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
     const carries = encode.hasSecondDestination(i.op)
     var carryOut: u64 = 0
     const d = @intCast(usize, i.dst - encode.VGPR)
+    // (kept aside: a permutation may read what it writes)
+    var values: [64]u32 = undefined
+    const floats = isFloat(i.op) && (byDocument || !isFirstFloat(i.op))
     var l: usize = 0
     while l < LANES {
         if laneOn(exec, l) {
-            const a = modified(lane(&sources, 0, l), mods, 0)
+            var from = l
+            if permuted {
+                from = neighbour(inst, l)
+                if !laneOn(exec, from) {
+                    stopAt(result, Stop.unknown, wave.pc, i.op, @intCast(u64, from))
+                    return false
+                }
+            }
+            var a = lane(&sources, 0, from)
             var b: u32 = 0
-            if count > 1 { b = modified(lane(&sources, 1, l), mods, 1) }
+            if count > 1 { b = lane(&sources, 1, l) }
             var c: u32 = 0
-            if count > 2 { c = modified(lane(&sources, 2, l), mods, 2) }
+            if count > 2 { c = lane(&sources, 2, l) }
+            if mods != 0 {
+                a = modified(a, mods, 0)
+                b = modified(b, mods, 1)
+                c = modified(c, mods, 2)
+            }
             var value: u32 = 0
             var carry = false
-            if !compute(inst, a, b, c, bit(maskIn, l), &value, &carry, launch, result) { return false }
-            wave.v[d * LANES + l] = value
+            if floats {
+                if !computeFloat(inst, a, b, c, &value, launch, result) { return false }
+            } else if !compute(inst, a, b, c, bit(maskIn, l), &value, &carry, launch, result) {
+                return false
+            }
+            values[l] = value
             if carry { carryOut |= @intCast(u64, 1) << l }
         }
+        l += 1
+    }
+    l = 0
+    while l < LANES {
+        if laneOn(exec, l) { wave.v[d * LANES + l] = values[l] }
         l += 1
     }
     wave.vWritten[d] |= exec
@@ -1482,19 +1629,16 @@ fn floatOf(value: u32) -> f32 { return @bitCast(f32, value) }
 
 // One lane of a comparison of two f32 (VOPC 0x40 + condition: f lt eq le
 // gt lg ge o u nge nlg ngt nle neq nlt tru); infinities, NaNs and
-// denormals not known.
-fn compareFloat(n: u16, a: u32, b: u32, result: *Result, inst: *const Inst) -> bool {
-    if isSpecial(a) || isSpecial(b) || isDenormal(a) || isDenormal(b) {
-        stopAt(result, Stop.unknown, wave.pc, inst.*.op, @intCast(u64, a))
-        return false
-    }
+// denormals not known but by the document.
+fn compareFloat(n: u16, first: u32, second: u32, result: *Result, inst: *const Inst) -> bool {
+    if !floatOperands(first, second, result, inst) { return false }
+    const a = flushed(first)
+    const b = flushed(second)
     const condition = n - isa.V_CMP_F_F32.number
-    const x = floatOf(a)
-    const y = floatOf(b)
-    const less = x < y
-    const equal = x == y
-    const greater = x > y
-    // (no NaN gets here: every pair is ordered)
+    const unordered = isNan(a) || isNan(b)
+    const less = !unordered && floatOf(a) < floatOf(b)
+    const equal = !unordered && floatOf(a) == floatOf(b)
+    const greater = !unordered && floatOf(a) > floatOf(b)
     if condition == 0 { return false }
     if condition == 1 { return less }
     if condition == 2 { return equal }
@@ -1502,8 +1646,8 @@ fn compareFloat(n: u16, a: u32, b: u32, result: *Result, inst: *const Inst) -> b
     if condition == 4 { return greater }
     if condition == 5 { return less || greater }
     if condition == 6 { return greater || equal }
-    if condition == 7 { return true }
-    if condition == 8 { return false }
+    if condition == 7 { return !unordered }
+    if condition == 8 { return unordered }
     if condition == 9 { return !(greater || equal) }
     if condition == 10 { return !(less || greater) }
     if condition == 11 { return !greater }
@@ -1513,10 +1657,20 @@ fn compareFloat(n: u16, a: u32, b: u32, result: *Result, inst: *const Inst) -> b
     return true
 }
 
+fn isNan(bits32: u32) -> bool { return (bits32 & 0x7FFFFFFF) > 0x7F800000 }
+
+// By the document a denormal is a zero of its sign (the mode flushes
+// them, in and out).
+fn flushed(value: u32) -> u32 { return if byDocument && isDenormal(value) { value & 0x80000000 } else { value } }
+
 // The result of a float operation, refused when it is not a normal float
 // or zero.
 fn floatResult(r: f32, value: *u32, result: *Result, inst: *const Inst) -> bool {
     const bits = floatBits(r)
+    if byDocument {
+        value.* = flushed(bits)
+        return true
+    }
     if isSpecial(bits) || isDenormal(bits) {
         stopAt(result, Stop.unknown, wave.pc, inst.*.op, @intCast(u64, bits))
         return false
@@ -1526,6 +1680,7 @@ fn floatResult(r: f32, value: *u32, result: *Result, inst: *const Inst) -> bool 
 }
 
 fn floatOperands(a: u32, b: u32, result: *Result, inst: *const Inst) -> bool {
+    if byDocument { return true }
     if isSpecial(a) || isSpecial(b) || isDenormal(a) || isDenormal(b) {
         stopAt(result, Stop.unknown, wave.pc, inst.*.op, @intCast(u64, a))
         return false
@@ -1533,7 +1688,223 @@ fn floatOperands(a: u32, b: u32, result: *Result, inst: *const Inst) -> bool {
     return true
 }
 
-// One lane of an arithmetic instruction.
+const QUIET_NAN: u32 = 0x7FC00000
+const INFINITY: u32 = 0x7F800000
+const NEGATIVE: u32 = 0x80000000
+
+// x to the nearest whole number, ties to the even one.
+fn nearestEven(x: f64) -> f64 {
+    const down = @floor(x)
+    const rest = x - down
+    if rest < 0.5 { return down }
+    if rest > 0.5 { return down + 1.0 }
+    return if @floor(down / 2.0) * 2.0 == down { down } else { down + 1.0 }
+}
+
+// 2 to the whole power `e` times x, rounded once.
+fn scaled(x: f64, e: i32) -> f64 {
+    var y = x
+    var rest = if e > 400 { @intCast(i32, 400) } else if e < -400 { @intCast(i32, -400) } else { e }
+    while rest > 0 {
+        y *= 2.0
+        rest -= 1
+    }
+    while rest < 0 {
+        y /= 2.0
+        rest += 1
+    }
+    return y
+}
+
+// A single as a half, to the nearest (even), with half denormals.
+fn halfOf(word: u32) -> u32 {
+    const sign = (word >> 16) & 0x8000
+    if isNan(word) { return sign | 0x7E00 }
+    const x = @floatCast(f64, floatOf(word & 0x7FFFFFFF))
+    if x >= 65520.0 { return sign | 0x7C00 }
+    // whole steps of the least half denormal, 2^-24, or of its exponent's
+    var e: i32 = 0
+    var top: f64 = 0.00006103515625
+    while x >= top * 2.0 {
+        top *= 2.0
+        e += 1
+    }
+    // (e counts the binades above the least normal one, 2^-14)
+    const steps = @intFromFloat(u32, nearestEven(scaled(x, 24 - e)))
+    if x < 0.00006103515625 { return sign | steps }
+    return sign | (@intCast(u32, e) * 1024 + steps)
+}
+
+fn ofHalf(half: u32) -> u32 {
+    const sign = (half & 0x8000) << 16
+    const e = (half >> 10) & 0x1F
+    const m = half & 0x3FF
+    if e == 31 { return sign | INFINITY | m << 13 }
+    if e == 0 { return sign | floatBits(@floatCast(f32, scaled(@floatFromInt(f64, m), -24))) }
+    return sign | (e + 112) << 23 | m << 13
+}
+
+// One lane of a float operation as the GCN3 document gives it (its
+// chapters 12 and 13: the entry of each instruction). Without `byDocument`
+// the values the header names are refused, in and out.
+fn computeFloat(inst: *const Inst, first: u32, second: u32, third: u32, value: *u32, launch: *const Launch, result: *Result) -> bool {
+    const op = inst.*.op
+    const n = op.number
+    const one = op.format == isa.Format.vop1
+    if one && n == isa.V_CVT_F32_U32.number { return floatResult(@floatFromInt(f32, first), value, result, inst) }
+    if one && n == isa.V_CVT_F32_I32.number { return floatResult(@floatFromInt(f32, @bitCast(i32, first)), value, result, inst) }
+    if one && n == isa.V_CVT_F32_F16.number { return floatResult(floatOf(ofHalf(first & 0xFFFF)), value, result, inst) }
+    const scaling = op.format == isa.Format.vop3 && n == isa.V_LDEXP_F32.number
+    if !floatOperands(first, if one || scaling { 0 } else { second }, result, inst) || !floatOperands(if isCube(op) { third } else { 0 }, 0, result, inst) { return false }
+    const a = flushed(first)
+    const x = floatOf(a)
+    const wide = @floatCast(f64, x)
+    const infinite = (a & 0x7FFFFFFF) == INFINITY
+    const zero = (a & 0x7FFFFFFF) == 0
+    const negative = (a & NEGATIVE) != 0
+    if scaling {
+        if isNan(a) || infinite || zero { return floatResult(x, value, result, inst) }
+        return floatResult(@floatCast(f32, scaled(wide, @bitCast(i32, second))), value, result, inst)
+    }
+    if isCube(op) {
+        const b = flushed(second)
+        const c = flushed(third)
+        const y = floatOf(b)
+        const z = floatOf(c)
+        const ax = floatOf(a & 0x7FFFFFFF)
+        const ay = floatOf(b & 0x7FFFFFFF)
+        const az = floatOf(c & 0x7FFFFFFF)
+        const major: u32 = if az >= ax && az >= ay { 2 } else if ay >= ax { 1 } else { 0 }
+        const below = if major == 2 { z < 0.0 } else if major == 1 { y < 0.0 } else { x < 0.0 }
+        var r: f32 = 0.0
+        if n == isa.V_CUBEID_F32.number {
+            r = @floatFromInt(f32, 2 * major + (if below { @intCast(u32, 1) } else { 0 }))
+        } else if n == isa.V_CUBEMA_F32.number {
+            r = 2.0 * (if major == 2 { z } else if major == 1 { y } else { x })
+        } else if n == isa.V_CUBESC_F32.number {
+            if major == 2 {
+                r = if below { floatOf(a ^ NEGATIVE) } else { x }
+            } else if major == 1 {
+                r = x
+            } else {
+                r = if below { z } else { floatOf(c ^ NEGATIVE) }
+            }
+        } else if major == 1 {
+            r = if below { floatOf(c ^ NEGATIVE) } else { z }
+        } else {
+            r = floatOf(b ^ NEGATIVE)
+        }
+        return floatResult(r, value, result, inst)
+    }
+    if op.format == isa.Format.vop2 {
+        const b = flushed(second)
+        const y = floatOf(b)
+        if n == isa.V_ADD_F32.number { return floatResult(x + y, value, result, inst) }
+        if n == isa.V_SUB_F32.number { return floatResult(x - y, value, result, inst) }
+        if n == isa.V_SUBREV_F32.number { return floatResult(y - x, value, result, inst) }
+        if n == isa.V_MUL_F32.number { return floatResult(x * y, value, result, inst) }
+        // min and max: the other of a NaN, the second of equal ones for
+        // min, the first for max
+        if isNan(a) {
+            value.* = b
+        } else if isNan(b) {
+            value.* = a
+        } else if n == isa.V_MIN_F32.number {
+            value.* = if x < y { a } else { b }
+        } else {
+            value.* = if x >= y { a } else { b }
+        }
+        return true
+    }
+    if n == isa.V_CVT_U32_F32.number {
+        if isNan(a) || negative || zero {
+            value.* = 0
+        } else if infinite || wide >= 4294967296.0 {
+            value.* = 0xFFFFFFFF
+        } else {
+            value.* = @intFromFloat(u32, @trunc(wide))
+        }
+        return true
+    }
+    if n == isa.V_CVT_I32_F32.number {
+        if isNan(a) || zero {
+            value.* = 0
+        } else if infinite || wide >= 2147483648.0 || wide < -2147483648.0 {
+            value.* = if negative { 0x80000000 } else { 0x7FFFFFFF }
+        } else {
+            value.* = @bitCast(u32, @intFromFloat(i32, @trunc(wide)))
+        }
+        return true
+    }
+    if n == isa.V_CVT_F16_F32.number {
+        value.* = halfOf(a)
+        return true
+    }
+    if n == isa.V_FREXP_EXP_I32_F32.number {
+        value.* = if isNan(a) || infinite || zero { 0 } else { ((a >> 23) & 0xFF) -% 126 }
+        return true
+    }
+    // a NaN stays one, whatever is done to it
+    if isNan(a) { return floatResult(floatOf(QUIET_NAN), value, result, inst) }
+    if n == isa.V_FREXP_MANT_F32.number {
+        return floatResult(if infinite || zero { x } else { floatOf((a & 0x807FFFFF) | 0x3F000000) }, value, result, inst)
+    }
+    if n == isa.V_FLOOR_F32.number || n == isa.V_CEIL_F32.number || n == isa.V_TRUNC_F32.number || n == isa.V_RNDNE_F32.number {
+        if infinite || zero { return floatResult(x, value, result, inst) }
+        var r = wide
+        if n == isa.V_FLOOR_F32.number { r = @floor(wide) }
+        if n == isa.V_CEIL_F32.number { r = @ceil(wide) }
+        if n == isa.V_TRUNC_F32.number { r = @trunc(wide) }
+        if n == isa.V_RNDNE_F32.number { r = nearestEven(wide) }
+        // (a zero keeps the sign it came from)
+        const bits = floatBits(@floatCast(f32, r))
+        return floatResult(floatOf(if (bits & 0x7FFFFFFF) == 0 { a & NEGATIVE } else { bits }), value, result, inst)
+    }
+    if n == isa.V_FRACT_F32.number {
+        if infinite { return floatResult(floatOf(QUIET_NAN), value, result, inst) }
+        // (as the document writes it: 1.0 for the least negative ones)
+        return floatResult(x - @floatCast(f32, @floor(wide)), value, result, inst)
+    }
+    if n == isa.V_RCP_F32.number {
+        if zero { return floatResult(floatOf((a & NEGATIVE) | INFINITY), value, result, inst) }
+        if infinite { return floatResult(floatOf(a & NEGATIVE), value, result, inst) }
+        var r = floatBits(@floatCast(f32, 1.0 / wide))
+        if launch.*.rcpError > 0 { r +%= @intCast(u32, launch.*.rcpError) }
+        if launch.*.rcpError < 0 { r -%= @intCast(u32, 0 - launch.*.rcpError) }
+        return floatResult(floatOf(r), value, result, inst)
+    }
+    if n == isa.V_SQRT_F32.number || n == isa.V_RSQ_F32.number {
+        const root = n == isa.V_SQRT_F32.number
+        if zero { return floatResult(if root { x } else { floatOf((a & NEGATIVE) | INFINITY) }, value, result, inst) }
+        if negative { return floatResult(floatOf(QUIET_NAN), value, result, inst) }
+        if infinite { return floatResult(if root { x } else { 0.0 }, value, result, inst) }
+        const r = @sqrt(wide)
+        return floatResult(@floatCast(f32, if root { r } else { 1.0 / r }), value, result, inst)
+    }
+    if n == isa.V_EXP_F32.number {
+        if wide >= 128.0 { return floatResult(floatOf(INFINITY), value, result, inst) }
+        if wide < -150.0 { return floatResult(0.0, value, result, inst) }
+        return floatResult(@floatCast(f32, math.pow(2.0, wide)), value, result, inst)
+    }
+    if n == isa.V_LOG_F32.number {
+        if zero { return floatResult(floatOf(INFINITY | NEGATIVE), value, result, inst) }
+        if negative { return floatResult(floatOf(QUIET_NAN), value, result, inst) }
+        if infinite { return floatResult(x, value, result, inst) }
+        return floatResult(@floatCast(f32, math.log2(wide)), value, result, inst)
+    }
+    if n == isa.V_SIN_F32.number || n == isa.V_COS_F32.number {
+        // the angle in turns, valid to 256 of them
+        if infinite { return floatResult(floatOf(QUIET_NAN), value, result, inst) }
+        if wide > 256.0 || wide < -256.0 { return floatResult(0.0, value, result, inst) }
+        const angle = wide * 6.283185307179586
+        return floatResult(@floatCast(f32, if n == isa.V_SIN_F32.number { math.sin(angle) } else { math.cos(angle) }), value, result, inst)
+    }
+    stopAt(result, Stop.notModelled, wave.pc, op, 0)
+    return false
+}
+
+// One lane of an arithmetic instruction (floats: `computeFloat`, but for
+// those of the first list with their refusals).
 fn compute(inst: *const Inst, a: u32, b: u32, c: u32, maskBit: bool, value: *u32, carry: *bool, launch: *const Launch, result: *Result) -> bool {
     const i = inst.*
     const f = i.op.format
@@ -1547,6 +1918,28 @@ fn compute(inst: *const Inst, a: u32, b: u32, c: u32, maskBit: bool, value: *u32
         }
         if n == isa.V_NOT_B32.number {
             value.* = ~a
+            return true
+        }
+        if n == isa.V_BFREV_B32.number {
+            var k: u6 = 0
+            while k < 32 {
+                if ((a >> @intCast(u5, k)) & 1) != 0 { value.* |= @intCast(u32, 1) << @intCast(u5, 31 - k) }
+                k += 1
+            }
+            return true
+        }
+        if n == isa.V_FFBL_B32.number || n == isa.V_FFBH_U32.number || n == isa.V_FFBH_I32.number {
+            // The first one from the bottom, from the top, the first bit
+            // from the top that is not the sign's: -1 for none.
+            var looked = a
+            if n == isa.V_FFBH_I32.number && @bitCast(i32, a) < 0 { looked = ~a }
+            value.* = 0xFFFFFFFF
+            var k: u32 = 0
+            while k < 32 && value.* == 0xFFFFFFFF {
+                const place = if n == isa.V_FFBL_B32.number { k } else { 31 - k }
+                if ((looked >> @intCast(u5, place)) & 1) != 0 { value.* = k }
+                k += 1
+            }
             return true
         }
         if n == isa.V_CVT_F32_U32.number {
@@ -1733,10 +2126,23 @@ fn compute(inst: *const Inst, a: u32, b: u32, c: u32, maskBit: bool, value: *u32
         value.* = @intCast(u32, (@bitCast(u64, product) >> 32) & 0xFFFFFFFF)
         return true
     }
-    if n == isa.V_BFE_U32.number {
-        // ubfe: (a >> (b & 31)) & ((1 << (c & 31)) - 1), all of a from the
-        // offset on when the width is 0 is not modelled.
+    if n == isa.V_BCNT_U32_B32.number {
+        value.* = @intCast(u32, @popCount(a)) +% b
+        return true
+    }
+    if n == isa.V_BFE_I32.number && ((c & 31) != 0 || byDocument) {
+        // the field, its top bit spread
         const width = c & 31
+        if width == 0 { return true }
+        value.* = (a >> (b & 31)) & ((@intCast(u32, 1) << width) - 1)
+        if ((value.* >> (width - 1)) & 1) != 0 { value.* |= ~((@intCast(u32, 1) << width) - 1) }
+        return true
+    }
+    if n == isa.V_BFE_U32.number {
+        // ubfe: (a >> (b & 31)) & ((1 << (c & 31)) - 1), 0 of no width
+        // (the document's formula).
+        const width = c & 31
+        if width == 0 && byDocument { return true }
         if width == 0 {
             stopAt(result, Stop.notModelled, wave.pc, i.op, 0)
             return false
@@ -1778,6 +2184,7 @@ pub fn start(launch: *const Launch, groupX: u32, groupY: u32, groupZ: u32, first
         wave.vPendingSeq[r] = 0
         wave.vValuWrite[r] = 0
         wave.storeData[r] = 0
+        wave.vExporting[r] = false
         r += 1
     }
     wave.scc = false
@@ -1887,10 +2294,64 @@ pub fn dispatch(code: []const u32, launch: *const Launch, groupsX: u32, groupsY:
 // ---------------------------------------------------------------------------
 // The graphics stages: typed vertex fetch, interpolation, exports
 
-// A typed buffer load (MTBUF, tbuffer_load_format_x .. xyzw) of a 32-bit
-// data format: the words at the index's element (IDXEN: v[src0] * the
+// The bits of each channel of a buffer's data format (BUF_DATA_FORMAT:
+// the names give them from the top, the channels stand from the bottom),
+// and how many channels: 0 for a format not modelled.
+fn channelBits(format: u32, bits: *[4]u32) -> u32 {
+    bits.* = [4]u32{ 0, 0, 0, 0 }
+    var channels: u32 = 0
+    var each: u32 = 0
+    if format == 1 || format == 3 || format == 10 {
+        each = 8
+        channels = if format == 1 { 1 } else if format == 3 { 2 } else { 4 }
+    }
+    if format == 2 || format == 5 || format == 12 {
+        each = 16
+        channels = if format == 2 { 1 } else if format == 5 { 2 } else { 4 }
+    }
+    if format == 4 || format == 11 || format == 13 || format == 14 {
+        each = 32
+        channels = if format == 4 { 1 } else if format == 11 { 2 } else if format == 13 { 3 } else { 4 }
+    }
+    var k: usize = 0
+    while k < @intCast(usize, channels) {
+        bits.*[k] = each
+        k += 1
+    }
+    if format == 9 {
+        // 2_10_10_10
+        bits.* = [4]u32{ 10, 10, 10, 2 }
+        channels = 4
+    }
+    return channels
+}
+
+// A channel's `bits` as the shader's word: a float but for the integer
+// formats.
+fn converted(raw: u32, bits: u32, number: u32) -> u32 {
+    if bits == 32 { return raw }
+    if number == 4 { return raw }
+    if number == 7 { return ofHalf(raw) }
+    const top = @floatFromInt(f64, (@intCast(u32, 1) << (bits - 1)) - 1)
+    const all = @floatFromInt(f64, (@intCast(u32, 1) << bits) - 1)
+    if number == 0 { return floatBits(@floatCast(f32, @floatFromInt(f64, raw) / all)) }
+    if number == 2 { return floatBits(@floatFromInt(f32, raw)) }
+    var signed = @intCast(i32, raw)
+    if ((raw >> (bits - 1)) & 1) != 0 { signed -= @intCast(i32, 1) << bits }
+    if number == 5 { return @bitCast(u32, signed) }
+    if number == 3 { return floatBits(@floatFromInt(f32, signed)) }
+    const r = @floatFromInt(f64, signed) / top
+    return floatBits(@floatCast(f32, if r < -1.0 { -1.0 } else { r }))
+}
+
+// A typed buffer load (MTBUF, tbuffer_load_format_x .. xyzw): the element
+// of the instruction's format at the index (IDXEN: v[src0] * the
 // descriptor's stride) or at the offset register's (OFFEN), plus the
-// instruction's offset and the scalar offset.
+// instruction's offset and the scalar offset; its channels made the
+// shader's words, those the format has not 0, 0, 0 and 1. An element that
+// ends past the records is out of range as a whole. (A signed 2_10_10_10
+// has a fault in this generation that the shader mends in ACO: not
+// modelled.)
 fn stepTypedBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, result: *Result) -> bool {
     const i = inst.*
     const n = i.op.number
@@ -1899,19 +2360,18 @@ fn stepTypedBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, re
     if n == isa.TBUFFER_LOAD_FORMAT_XY.number { count = 2 }
     if n == isa.TBUFFER_LOAD_FORMAT_XYZ.number { count = 3 }
     if n == isa.TBUFFER_LOAD_FORMAT_XYZW.number { count = 4 }
-    // The 32-bit data formats (gfx8.json's BUF_DATA_FORMAT_32, _32_32,
-    // _32_32_32, _32_32_32_32) with an integer or float number format:
-    // the words as they are.
     const dataFormat = i.extra & 0xF
     const numberFormat = (i.extra >> 4) & 0x7
-    var formatWords: u32 = 0
-    if dataFormat == 4 { formatWords = 1 }
-    if dataFormat == 11 { formatWords = 2 }
-    if dataFormat == 13 { formatWords = 3 }
-    if dataFormat == 14 { formatWords = 4 }
+    var bits: [4]u32 = undefined
+    const channels = channelBits(dataFormat, &bits)
+    const wide = bits[0] == 32
+    var known = channels != 0 && numberFormat != 6
+    if wide && !(numberFormat == 4 || numberFormat == 5 || numberFormat == 7) { known = false }
+    if bits[0] == 8 && numberFormat == 7 { known = false }
+    if dataFormat == 9 && !(numberFormat == 0 || numberFormat == 2 || numberFormat == 4) { known = false }
     const idxen = (i.flags & encode.IDXEN) != 0
     const offen = (i.flags & encode.OFFEN) != 0
-    if count == 0 || formatWords < count || !(numberFormat == 4 || numberFormat == 5 || numberFormat == 7) || (i.flags & (encode.LDS | encode.TFE)) != 0 || (idxen && offen) {
+    if count == 0 || !known || (i.flags & (encode.LDS | encode.TFE)) != 0 || (idxen && offen) {
         stopAt(result, Stop.notModelled, wave.pc, i.op, @intCast(u64, i.extra))
         return false
     }
@@ -1925,14 +2385,22 @@ fn stepTypedBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, re
         stopAt(result, Stop.notModelled, wave.pc, i.op, @intCast(u64, word1))
         return false
     }
+    // (the descriptor's selects apply: each channel its own)
+    if (word3 & 0xFFF) != (4 | 5 << 3 | 6 << 6 | 7 << 9) {
+        stopAt(result, Stop.notModelled, wave.pc, i.op, @intCast(u64, word3))
+        return false
+    }
     const base = @intCast(u64, wave.s[r]) | (@intCast(u64, word1) & 0xFFFF) << 32
     const stride = @intCast(u64, (word1 >> 16) & 0x3FFF)
     const records = @intCast(u64, wave.s[r + 2])
+    const size = @intCast(u64, bits[0] + bits[1] + bits[2] + bits[3]) / 8
+    const integer = numberFormat == 4 || numberFormat == 5
     const exec = execMask()
     if idxen || offen {
         if !readableVector(i.src0, 1, exec, launch, result) { return false }
     }
     if !writableVector(i.dst, count, launch, result) { return false }
+    textureMemory = memory
     var l: usize = 0
     while l < LANES {
         if laneOn(exec, l) {
@@ -1942,44 +2410,170 @@ fn stepTypedBuffer(inst: *const Inst, launch: *const Launch, memory: *Memory, re
                 if idxen { offset += vaddr * stride }
                 if offen { offset += vaddr }
             }
-            if offset + 4 * @intCast(u64, count) > records {
+            const inside = offset + size <= records
+            if !inside && !byDocument {
                 stopAt(result, Stop.range, wave.pc, i.op, offset)
                 return false
             }
-            var k: u32 = 0
-            while k < count {
-                const address = base + offset + 4 * @intCast(u64, k)
-                const v = (@intCast(usize, i.dst - encode.VGPR) + @intCast(usize, k)) * LANES + l
-                if memory.*.ported {
-                    const read = memory.*.port.vectorRead
-                    if (address & 3) != 0 || !read(address, &wave.v[v]) {
+            var at: u64 = 0
+            var k: usize = 0
+            while k < @intCast(usize, count) {
+                var value: u32 = if k == 3 && channels < 4 { if integer { 1 } else { 0x3F800000 } } else { 0 }
+                if inside && k < @intCast(usize, channels) {
+                    // (the channel's bits, in the word they start in: no
+                    // channel crosses one where the element is aligned)
+                    const address = base + offset + at / 8
+                    const shift = (address & 3) * 8 + at % 8
+                    var word: u32 = 0
+                    if !readTexel(address & ~@intCast(u64, 3), &word) {
                         stopAt(result, Stop.unmapped, wave.pc, i.op, address)
                         return false
                     }
-                } else {
-                    var region: usize = 0
-                    var word: usize = 0
-                    if !locate(memory, address, &region, &word) {
-                        stopAt(result, Stop.unmapped, wave.pc, i.op, address)
-                        return false
+                    if shift + @intCast(u64, bits[k]) > 32 {
+                        var above: u32 = 0
+                        if !readTexel((address & ~@intCast(u64, 3)) + 4, &above) {
+                            stopAt(result, Stop.unmapped, wave.pc, i.op, address)
+                            return false
+                        }
+                        word = @intCast(u32, ((@intCast(u64, word) | @intCast(u64, above) << 32) >> @intCast(u6, shift)) & 0xFFFFFFFF)
+                    } else {
+                        word = word >> @intCast(u5, shift)
                     }
-                    wave.v[v] = memory.*.regions[region].words[word]
+                    if bits[k] < 32 { word &= (@intCast(u32, 1) << bits[k]) - 1 }
+                    value = converted(word, bits[k], numberFormat)
                 }
+                at += @intCast(u64, bits[k])
+                wave.v[(@intCast(usize, i.dst - encode.VGPR) + k) * LANES + l] = value
                 k += 1
             }
         }
         l += 1
     }
+    arriving(i.dst, count, exec)
+    return true
+}
+
+// `count` registers from `first` on come back with the vector memory
+// operation issued now.
+fn arriving(first: u16, count: u32, exec: u64) -> void {
     var k: u32 = 0
     while k < count {
-        const v = @intCast(usize, i.dst - encode.VGPR) + @intCast(usize, k)
+        const v = @intCast(usize, first - encode.VGPR) + @intCast(usize, k)
         wave.vWritten[v] |= exec
         wave.vPendingKind[v] = PENDING_VM
         wave.vPendingSeq[v] = wave.vmIssued
         k += 1
     }
     wave.vmIssued += 1
+}
+
+// ---------------------------------------------------------------------------
+// The images
+
+// The memory the texture unit reads for the instruction that runs.
+var textureMemory: *Memory = undefined
+
+fn readTexel(address: u64, value: *u32) -> bool {
+    if textureMemory.*.ported {
+        const read = textureMemory.*.port.vectorRead
+        return read(address, value)
+    }
+    var region: usize = 0
+    var word: usize = 0
+    if !locate(textureMemory, address, &region, &word) { return false }
+    value.* = textureMemory.*.regions[region].words[word]
     return true
+}
+
+// What an image instruction asks the texture unit: false for one not
+// modelled.
+fn askOf(i: *const Inst, ask: *texture.Ask) -> bool {
+    const n = i.*.op.number
+    ask.* = texture.Ask.{ .kind = texture.Kind.sample, .compared = false, .offset = false, .whole = (i.*.flags & encode.UNORM) != 0, .mask = i.*.extra }
+    if n == isa.IMAGE_LOAD.number {
+        ask.*.kind = texture.Kind.load
+        return true
+    }
+    if n == isa.IMAGE_GET_RESINFO.number {
+        ask.*.kind = texture.Kind.size
+        return true
+    }
+    if n == isa.IMAGE_SAMPLE_LZ.number { return true }
+    ask.*.compared = n == isa.IMAGE_SAMPLE_C_LZ.number || n == isa.IMAGE_SAMPLE_C_LZ_O.number || n == isa.IMAGE_GATHER4_C_LZ.number || n == isa.IMAGE_GATHER4_C_LZ_O.number
+    ask.*.offset = n == isa.IMAGE_SAMPLE_LZ_O.number || n == isa.IMAGE_SAMPLE_C_LZ_O.number || n == isa.IMAGE_GATHER4_LZ_O.number || n == isa.IMAGE_GATHER4_C_LZ_O.number
+    if n == isa.IMAGE_GATHER4_LZ.number || n == isa.IMAGE_GATHER4_LZ_O.number || n == isa.IMAGE_GATHER4_C_LZ.number || n == isa.IMAGE_GATHER4_C_LZ_O.number { ask.*.kind = texture.Kind.gather }
+    return ask.*.compared || ask.*.offset || ask.*.kind == texture.Kind.gather
+}
+
+fn stepImage(inst: *const Inst, launch: *const Launch, memory: *Memory, result: *Result) -> bool {
+    const i = inst.*
+    var ask: texture.Ask = undefined
+    // (the array bit asks for a layer the 2D images here have not)
+    if !askOf(inst, &ask) || (i.flags & (encode.TFE | encode.LWE | encode.R128 | encode.GLC | encode.SLC | encode.DA)) != 0 || i.extra == 0 {
+        stopAt(result, Stop.notModelled, wave.pc, i.op, @intCast(u64, i.flags))
+        return false
+    }
+    if !readableScalar(i.src1, 8, launch, result) { return false }
+    var words: [8]u32 = undefined
+    var k: usize = 0
+    while k < 8 {
+        words[k] = wave.s[@intCast(usize, i.src1) + k]
+        k += 1
+    }
+    var t = texture.Trouble.{ .fault = texture.Fault.none, .detail = 0 }
+    var tex: texture.Texture = undefined
+    if !texture.textureOf(&words, &tex, &t) { return refuseImage(inst, &t, result) }
+    var sampler: texture.Sampler = undefined
+    const samples = texture.sampled(&ask)
+    if samples {
+        if !readableScalar(i.src2, 4, launch, result) { return false }
+        var four: [4]u32 = undefined
+        k = 0
+        while k < 4 {
+            four[k] = wave.s[@intCast(usize, i.src2) + k]
+            k += 1
+        }
+        if !texture.samplerOf(&four, &sampler, &t) { return refuseImage(inst, &t, result) }
+    }
+    const exec = execMask()
+    const reads = texture.addressWords(&ask)
+    if !readableVector(i.src0, reads, exec, launch, result) { return false }
+    const count = if ask.kind == texture.Kind.gather { @intCast(u32, 4) } else { @intCast(u32, @popCount(i.extra)) }
+    if !writableVector(i.dst, count, launch, result) { return false }
+    textureMemory = memory
+    var l: usize = 0
+    while l < LANES {
+        if laneOn(exec, l) {
+            var address = [4]u32{ 0, 0, 0, 0 }
+            k = 0
+            while k < @intCast(usize, reads) {
+                address[k] = wave.v[(@intCast(usize, i.src0 - encode.VGPR) + k) * LANES + l]
+                k += 1
+            }
+            var texel: [4]u32 = undefined
+            if !texture.lookUp(&ask, &tex, &sampler, &address, readTexel, &texel, &t) { return refuseImage(inst, &t, result) }
+            // The dmask's channels, one after another (a gather's four
+            // texels whatever it names).
+            var to = @intCast(usize, i.dst - encode.VGPR)
+            k = 0
+            while k < 4 {
+                if ask.kind == texture.Kind.gather || ((i.extra >> @intCast(u5, k)) & 1) != 0 {
+                    wave.v[to * LANES + l] = texel[k]
+                    to += 1
+                }
+                k += 1
+            }
+        }
+        l += 1
+    }
+    arriving(i.dst, count, exec)
+    return true
+}
+
+fn refuseImage(inst: *const Inst, t: *const texture.Trouble, result: *Result) -> bool {
+    const stop = if t.*.fault == texture.Fault.unmapped { Stop.unmapped } else if t.*.fault == texture.Fault.unknown { Stop.unknown } else { Stop.notModelled }
+    stopAt(result, stop, wave.pc, inst.*.op, t.*.detail)
+    return false
 }
 
 // v_interp_p1_f32, v_interp_p2_f32, v_interp_mov_f32 of the wave's
@@ -2036,8 +2630,8 @@ fn stepInterp(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
                 const step = if n == isa.V_INTERP_P1_F32.number { p10 } else { p20 }
                 if !floatOperands(coordinate, step, result, inst) || !floatOperands(start, 0, result, inst) { return false }
                 var product: u32 = 0
-                if !floatResult(floatOf(step) * floatOf(coordinate), &product, result, inst) { return false }
-                if !floatResult(floatOf(start) + floatOf(product), &value, result, inst) { return false }
+                if !floatResult(floatOf(flushed(step)) * floatOf(flushed(coordinate)), &product, result, inst) { return false }
+                if !floatResult(floatOf(flushed(start)) + floatOf(product), &value, result, inst) { return false }
             }
             wave.v[d * LANES + l] = value
         }
@@ -2069,6 +2663,7 @@ fn stepExport(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
                 return false
             }
             if !readableVector(sources[c], 1, exec, launch, result) { return false }
+            wave.vExporting[@intCast(usize, sources[c] - encode.VGPR)] = true
             var l: usize = 0
             while l < LANES {
                 e.*.values[c * LANES + l] = if laneOn(exec, l) { wave.v[@intCast(usize, sources[c] - encode.VGPR) * LANES + l] } else { 0 }
@@ -2088,6 +2683,13 @@ fn stepExport(inst: *const Inst, launch: *const Launch, result: *Result) -> bool
 // (register * LANES + lane), exec `exec`; a pixel wave's primitive (null:
 // none).
 pub fn startGraphics(launch: *const Launch, extra: []const u32, initial: []const u32, vectors: u32, exec: u64, given: ?*const Primitive) -> bool {
+    return startQuads(launch, extra, initial, vectors, exec, exec, given)
+}
+
+// The same for a pixel wave whose lanes are whole quads: `loaded` names
+// the lanes whose registers hold a pixel's values, those of `exec` and
+// their neighbours outside the triangle, which start off.
+pub fn startQuads(launch: *const Launch, extra: []const u32, initial: []const u32, vectors: u32, exec: u64, loaded: u64, given: ?*const Primitive) -> bool {
     var none = launch.*
     none.groupIdX = false
     none.groupIdY = false
@@ -2097,6 +2699,7 @@ pub fn startGraphics(launch: *const Launch, extra: []const u32, initial: []const
     none.groupSizeZ = 1
     none.localIdComponents = 0
     if !start(&none, 0, 0, 0, 64) { return false }
+    if (exec & ~loaded) != 0 { return false }
     if launch.*.userCount + @intCast(u32, extra.length) + 2 > launch.*.sgprs || vectors > launch.*.vgprs || @intCast(usize, vectors) * LANES > initial.length { return false }
     var k: usize = 0
     while k < extra.length {
@@ -2107,10 +2710,10 @@ pub fn startGraphics(launch: *const Launch, extra: []const u32, initial: []const
     while r < @intCast(usize, vectors) {
         var l: usize = 0
         while l < LANES {
-            if laneOn(exec, l) { wave.v[r * LANES + l] = initial[r * LANES + l] }
+            if laneOn(loaded, l) { wave.v[r * LANES + l] = initial[r * LANES + l] }
             l += 1
         }
-        wave.vWritten[r] = exec
+        wave.vWritten[r] = loaded
         r += 1
     }
     setPair(encode.EXEC, exec)

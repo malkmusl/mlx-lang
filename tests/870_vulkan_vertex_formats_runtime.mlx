@@ -1,0 +1,252 @@
+// Every vertex format the driver reports that a shader reads as floats
+// (graphics.mlx vertexFormat: 8 and 16 bits a component, UNORM, SNORM,
+// USCALED, SSCALED and SFLOAT, the four of 32 bits and A2B10G10R10), each
+// from a buffer of its own offset and stride, and once with a stride of 0,
+// as ANGLE gives an attribute that is one value for all vertices; the
+// missing components 0, 0 and 1; held against the specification's
+// conversion worked out here ("Fixed-Point Data Conversions"). And that the
+// driver reports no vertex format it would refuse, the other way round
+// neither: every number of a format of Vulkan 1.0 is asked for and tried.
+//
+// On the host card; the same on lavapipe with VK_DRIVER_FILES
+// (tests/support/vulkan_scene.mlx).
+const std = @import("std")
+const vk = @import("std.vulkan")
+const scene = @import("./support/vulkan_scene.mlx")
+const shaders = @import("./support/spirv/scene_shaders.mlx")
+const refuse = @import("../projects/brix/vulkan/refuse.mlx")
+
+const check = scene.check
+const W: u32 = 64
+const H: u32 = 64
+
+const Sort = enum(u8) { unorm, snorm, uscaled, sscaled, sfloat }
+
+const Case = struct { format: vk.Format, count: usize, bits: usize, sort: Sort }
+
+const CASES: usize = 32
+var cases: [32]Case = undefined // (per run)
+var caseCount: usize = 0 // (per run)
+
+fn add(first: vk.Format, count: usize, bits: usize, sorts: usize) -> void {
+    // (UNORM, SNORM, USCALED, SSCALED follow each other, UINT and SINT,
+    // then SFLOAT of 16 bits)
+    var k: usize = 0
+    while k < sorts {
+        const n = @intFromEnum(first) + @intCast(i32, if k == 4 { 6 } else { k })
+        cases[caseCount] = Case.{ .format = @enumFromInt(vk.Format, n), .count = count, .bits = bits, .sort = @enumFromInt(Sort, @intCast(u8, k)) }
+        caseCount += 1
+        k += 1
+    }
+}
+
+// What the buffers hold, sixteen bytes of each sort.
+const WHOLE = [4]u32{ 0x7FC01180, 0x9A3300FF, 0x00010080, 0x7E5501C4 }
+const HALVES = [4]u32{ 0x34003800, 0x3C003A00, 0xBC003000, 0x36002C00 }
+const FLOATS = [4]f32{ 0.25, 0.75, -0.5, 0.625 }
+
+fn wordOf(c: *const Case, k: usize) -> u32 {
+    if c.*.sort != Sort.sfloat { return WHOLE[k] }
+    if c.*.bits == 16 { return HALVES[k] }
+    return @bitCast(u32, FLOATS[k])
+}
+
+fn floatOfHalf(h: u32) -> f64 {
+    const e = (h >> 10) & 0x1F
+    const m = @floatFromInt(f64, (h & 0x3FF) | 0x400) / 1024.0
+    var scale: f64 = 1.0
+    var k: u32 = e
+    while k < 15 {
+        scale = scale / 2.0
+        k += 1
+    }
+    return if (h & 0x8000) != 0 { -(m * scale) } else { m * scale }
+}
+
+// Component n of the value at `offset` bytes, as the shader reads it.
+fn component(c: *const Case, n: usize) -> f64 {
+    if n >= c.*.count { return if n == 3 { 1.0 } else { 0.0 } }
+    if c.*.bits == 10 {
+        // A2B10G10R10: R in the lowest ten bits, A in the highest two
+        const w = WHOLE[0]
+        if n == 3 { return @floatFromInt(f64, w >> 30) / 3.0 }
+        return @floatFromInt(f64, (w >> @intCast(u5, 10 * n)) & 0x3FF) / 1023.0
+    }
+    const at = c.*.bits * n
+    const w = wordOf(c, at / 32)
+    if c.*.bits == 32 { return @floatCast(f64, @bitCast(f32, w)) }
+    const mask = (@intCast(u32, 1) << @intCast(u5, c.*.bits)) - 1
+    const raw = (w >> @intCast(u5, at % 32)) & mask
+    if c.*.sort == Sort.sfloat { return floatOfHalf(raw) }
+    if c.*.sort == Sort.unorm { return @floatFromInt(f64, raw) / @floatFromInt(f64, mask) }
+    if c.*.sort == Sort.uscaled { return @floatFromInt(f64, raw) }
+    const half = @intCast(i64, mask / 2 + 1)
+    const signed = if @intCast(i64, raw) >= half { @intCast(i64, raw) - 2 * half } else { @intCast(i64, raw) }
+    if c.*.sort == Sort.sscaled { return @floatFromInt(f64, signed) }
+    const v = @floatFromInt(f64, signed) / @floatFromInt(f64, half - 1)
+    return if v < -1.0 { -1.0 } else { v }
+}
+
+fn byteOf(v: f64) -> u8 {
+    if v <= 0.0 { return 0 }
+    if v >= 1.0 { return 255 }
+    return @intCast(u8, @intFromFloat(u32, v * 255.0 + 0.5))
+}
+
+// UINT and SINT by the format's number: the 8 bit formats in groups of
+// seven, the two of 2_10_10_10 of six, the 16 bit ones of seven, the 32 bit
+// ones of three.
+fn integer(n: i32) -> bool {
+    if n >= 9 && n < 58 { return (n - 9) % 7 == 4 || (n - 9) % 7 == 5 }
+    if n >= 58 && n < 70 { return (n - 58) % 6 >= 4 }
+    if n >= 70 && n < 98 { return (n - 70) % 7 == 4 || (n - 70) % 7 == 5 }
+    return n >= 98 && n < 110 && (n - 98) % 3 < 2
+}
+
+fn reported(format: vk.Format) -> bool {
+    var properties = vk.FormatProperties.init()
+    vk.getPhysicalDeviceFormatProperties(&scene.ic, scene.physical, format, &properties)
+    return (properties.bufferFeatures & vk.FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    check(1, scene.open(arguments))
+    if scene.failed != 0 { return scene.failed }
+    check(2, scene.makeVertices(512))
+    add(vk.Format.r8Unorm, 1, 8, 4)
+    add(vk.Format.r8g8Unorm, 2, 8, 4)
+    add(vk.Format.r8g8b8a8Unorm, 4, 8, 4)
+    add(vk.Format.r16Unorm, 1, 16, 5)
+    add(vk.Format.r16g16Unorm, 2, 16, 5)
+    add(vk.Format.r16g16b16a16Unorm, 4, 16, 5)
+    cases[27] = Case.{ .format = vk.Format.r32Sfloat, .count = 1, .bits = 32, .sort = Sort.sfloat }
+    cases[28] = Case.{ .format = vk.Format.r32g32Sfloat, .count = 2, .bits = 32, .sort = Sort.sfloat }
+    cases[29] = Case.{ .format = vk.Format.r32g32b32Sfloat, .count = 3, .bits = 32, .sort = Sort.sfloat }
+    cases[30] = Case.{ .format = vk.Format.r32g32b32a32Sfloat, .count = 4, .bits = 32, .sort = Sort.sfloat }
+    cases[31] = Case.{ .format = vk.Format.a2b10g10r10UnormPack32, .count = 4, .bits = 10, .sort = Sort.unorm }
+    check(3, caseCount == 27 && @intFromEnum(cases[16].format) == @intFromEnum(vk.Format.r16Sfloat) && @intFromEnum(cases[26].format) == @intFromEnum(vk.Format.r16g16b16a16Sfloat))
+    const target = scene.image(vk.Format.r8g8b8a8Unorm, W, H, vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    const back = scene.buffer(4 * 64 * 64, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    const pass = scene.pass(scene.clearing(vk.Format.r8g8b8a8Unorm, vk.Format.undefined_))
+    const f = scene.framebuffer(pass, &target, null)
+    const none = shaders.noPlaces()
+    const vertexModule = scene.module(shaders.Kind.vertex, &none)
+    const fragmentModule = scene.module(shaders.Kind.varying, &none)
+    check(4, target.view != 0 && f != 0 && vertexModule != 0 && fragmentModule != 0)
+    // The positions, 16 bytes each, and the values: 24 bytes a vertex, the
+    // value 4 or 8 bytes into them; behind them one value for a stride of 0.
+    const positions = scene.buffer(16 * 6 * 64, vk.BUFFER_USAGE_VERTEX_BUFFER_BIT)
+    const values = scene.buffer(1024 * 32, vk.BUFFER_USAGE_VERTEX_BUFFER_BIT)
+    check(5, positions.bytes != 0 && values.bytes != 0)
+    if scene.failed != 0 { return scene.failed }
+    var pipes: [64]vk.Pipeline = undefined
+    var k: usize = 0
+    while k < CASES {
+        const c = &cases[k]
+        check(6, reported(c.*.format))
+        var turn: usize = 0
+        while turn < 2 {
+            var p = scene.pipe(pass)
+            p.split = true
+            p.value = c.*.format
+            p.stride = if turn == 0 { 24 } else { 0 }
+            p.offset = @intCast(u32, 4 + 4 * (k % 2))
+            pipes[2 * k + turn] = scene.pipelineOf(&p, vertexModule, fragmentModule)
+            check(@intCast(u8, 20 + k), pipes[2 * k + turn] != 0)
+            turn += 1
+        }
+        // six vertices from the byte 1024 k, one from 1024 k + 512
+        var v: usize = 0
+        while v < 7 {
+            const at = 256 * k + (if v < 6 { 6 * v } else { 128 }) + 1 + k % 2
+            var w: usize = 0
+            while w < 4 {
+                scene.wordsOf(&values)[at + w] = wordOf(c, w)
+                w += 1
+            }
+            v += 1
+        }
+        k += 1
+    }
+    scene.vertexCount = 0
+    k = 0
+    while k < 64 {
+        const x = @floatFromInt(f32, @intCast(u32, 8 * (k % 8) + 1))
+        const y = @floatFromInt(f32, @intCast(u32, 8 * (k / 8) + 1))
+        _ = scene.rectangle(x, y, x + 6.0, y + 6.0, 0.5, 0.0, 0.0, 0.0, 0.0, false)
+        k += 1
+    }
+    k = 0
+    while k < 384 {
+        var c: usize = 0
+        while c < 4 {
+            scene.floatsOf(&positions)[4 * k + c] = scene.floatsOf(&scene.vertices)[8 * k + c]
+            c += 1
+        }
+        k += 1
+    }
+    scene.begin()
+    scene.beginPass(scene.cb, pass, f, W, H, scene.Clear.{ .colour = [4]f32{ 0.2, 0.2, 0.2, 0.2 }, .depth = 0.0, .stencil = 0 }, vk.SubpassContents.inline_)
+    scene.expect(64, 51, 51, 51, 51)
+    k = 0
+    while k < 64 {
+        scene.use(scene.cb, pipes[k], W, H)
+        // (the values' vertices are counted from the cell's first)
+        const handles = [2]vk.Buffer{ positions.handle, values.handle }
+        const offsets = [2]u64{ @intCast(u64, 96 * k), @intCast(u64, 1024 * (k / 2) + 512 * (k % 2)) }
+        vk.cmdBindVertexBuffers(&scene.dc, scene.cb, 0, 2, &handles, &offsets)
+        scene.draw(scene.cb, 0, 6)
+        const c = &cases[k / 2]
+        const x = 8 * (k % 8) + 1
+        const y = 8 * (k / 8) + 1
+        scene.paint(x, y, x + 6, y + 6, byteOf(component(c, 0)), byteOf(component(c, 1)), byteOf(component(c, 2)), byteOf(component(c, 3)))
+        k += 1
+    }
+    scene.endPass()
+    scene.readBack(&target, &back, false)
+    check(60, scene.submit() == vk.Result.success)
+    check(61, scene.matches(&target, &back, 1))
+    k = 0
+    while k < 64 {
+        scene.dropPipeline(pipes[k])
+        k += 1
+    }
+    // What is reported is what is taken, for every format of Vulkan 1.0
+    // that is no block and no depth.
+    if scene.ours {
+        refuse.quiet = true
+        var n: i32 = 1
+        while n <= @intFromEnum(vk.Format.e5b9g9r9UfloatPack32) {
+            const format = @enumFromInt(vk.Format, n)
+            var p = scene.pipe(pass)
+            p.split = true
+            p.value = format
+            p.stride = 32
+            const made = scene.pipelineOf(&p, vertexModule, fragmentModule)
+            // (an integer format under a shader that reads floats is the
+            // program's mistake: either answer)
+            if (made != 0) != reported(format) && !(integer(n) && reported(format)) {
+                if scene.show {
+                    scene.say("format ")
+                    scene.sayNumber(@intCast(u64, n))
+                    scene.say("\n")
+                }
+                check(70, false)
+            }
+            if made != 0 { scene.dropPipeline(made) }
+            n += 1
+        }
+        refuse.quiet = false
+    }
+    vk.destroyShaderModule(&scene.dc, scene.device, vertexModule, null)
+    vk.destroyShaderModule(&scene.dc, scene.device, fragmentModule, null)
+    vk.destroyFramebuffer(&scene.dc, scene.device, f, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, pass, null)
+    scene.dropBuffer(&positions)
+    scene.dropBuffer(&values)
+    scene.dropBuffer(&back)
+    scene.dropImage(&target)
+    scene.dropBuffer(&scene.vertices)
+    scene.close()
+    return scene.verdict()
+}

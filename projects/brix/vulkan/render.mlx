@@ -10,7 +10,13 @@
 //   VK_SUBPASS_EXTERNAL first, as a barrier with its colour attachments'
 //   images): the colour targets' registers (radv_emit_fb_color_state on
 //   GFX8: CB_COLORn_BASE and the ten after it, CB_COLORn_DCC_BASE; a
-//   target without a view CB_COLORn_INFO COLOR_INVALID) and the window
+//   target without a view CB_COLORn_INFO COLOR_INVALID), the depth and
+//   stencil attachment's (radv_emit_fb_ds_state over radv_initialise_ds_
+//   surface for GFX8 without HTILE: DB_RENDER_CONTROL with both
+//   COMPRESS_DISABLE bits, so that the planes are always as a texture
+//   reads them; DB_DEPTH_VIEW, DB_RENDER_OVERRIDE2, DB_HTILE_SURFACE,
+//   DB_HTILE_DATA_BASE, DB_DEPTH_INFO and the eight after it; without
+//   one radv_emit_null_ds_state's four) and the window
 //   scissor of the render area (radv_cmd_buffer_begin_rendering:
 //   PA_SC_WINDOW_SCISSOR_TL and _BR); then each attachment whose load
 //   operation is CLEAR is cleared (below).
@@ -24,13 +30,17 @@
 //     the state the draw reads when it changed: VGT_PRIMITIVE_TYPE (SET_
 //     UCONFIG_REG with the index 1), PA_SU_SC_MODE_CNTL, PA_CL_CLIP_CNTL
 //     (DX_CLIP_SPACE_DEF, DX_LINEAR_ATTR_CLIP_ENA: radv_emit_clipping
-//     with depth clip on), VGT_MULTI_PRIM_IB_RESET_EN 0, DB_DEPTH_CONTROL
-//     0, CB_COLOR_CONTROL, CB_TARGET_MASK, CB_BLEND0 .. 7_CONTROL,
+//     with depth clip on), VGT_MULTI_PRIM_IB_RESET_EN 0, DB_DEPTH_CONTROL,
+//     DB_STENCIL_CONTROL and DB_STENCILREFMASK and _BF when the stencil
+//     test is on (radv_emit_stencil), the depth bias when the pipeline
+//     has it (radv_emit_depth_bias), CB_COLOR_CONTROL, CB_TARGET_MASK,
+//     CB_BLEND0 .. 7_CONTROL,
 //     SPI_BARYC_CNTL (FRONT_FACE_ALL_BITS), PA_SC_AA_CONFIG 0 and
 //     PA_SC_MODE_CNTL_0 (VPORT_SCISSOR_ENABLE: radv_emit_rasterization_
 //     samples with one sample), DB_SHADER_CONTROL (Z_ORDER EARLY_Z_THEN_
 //     LATE_Z: radv_shader_info.c for a fragment shader that writes no
-//     memory, depth or mask), the blend constants (CB_BLEND_RED ..), the
+//     memory; KILL_ENABLE and Z_EXPORT_ENABLE as the shader needs them),
+//     the blend constants (CB_BLEND_RED ..), the
 //     viewport (PA_CL_VPORT_*: radv_get_viewport_xform; PA_SC_VPORT_ZMIN_0
 //     0 and _ZMAX_0 1, radv's RADV_DEPTH_CLAMP_MODE_ZERO_TO_ONE), the
 //     guard band (radv_write_guardband: (32767 - |translate|) / max(|scale|,
@@ -44,23 +54,36 @@
 //     32; the base vertex, the first instance; set 0; the push constants'
 //     block, uploaded) and the fragment shader's 2 .. 5 (set 0, the push
 //     block);
+//     IA_MULTI_VGT_PARAM (SET_CONTEXT_REG with the index 1) when the stream
+//     has another value: how the engine groups primitives over the four
+//     shader engines (graphics_packets.mlx, IA_MULTI_USUAL);
 //     NUM_INSTANCES; for indices INDEX_TYPE when the stream does not have
 //     the type yet, and DRAW_INDEX_2 (the buffer's indices from the bound
 //     offset and firstIndex, the count of those there: radv_cs_emit_draw_
 //     indexed_packet, DI_SRC_SEL_DMA), else DRAW_INDEX_AUTO (DI_SRC_SEL_
 //     AUTO_INDEX), after which INDEX_TYPE is sent again before the next
-//     indexed draw.
+//     indexed draw. A triangle fan without indices is drawn as a list of
+//     its triangles, (i + 1, i + 2, 0) each, by indices the driver writes
+//     beside the stream; one with indices is the hardware's DI_PT_TRIFAN.
 // - vkCmdClearAttachments and a CLEAR load operation: a rectangle drawn
 //   for each attachment and rectangle by clear.mlx's shaders, its colour
 //   in their push block, its viewport and scissor the rectangle (so the
 //   pixels whose centres it holds), the target mask that attachment's;
-//   the application's state is written again before its next draw.
-// - vkCmdCopyImageToBuffer: the image's rows, each a copy engine packet
-//   (DMA_DATA, memory to memory: the image is linear), with the owed flush
+//   the application's state is written again before its next draw. Depth
+//   and stencil are cleared the same way, both planes by one rectangle:
+//   the viewport's depth range is the value alone, the depth test ALWAYS
+//   with writes, the stencil test ALWAYS with REPLACE (what RADV's
+//   depth_stencil_clear pipeline does).
+// - vkCmdCopyImageToBuffer, vkCmdCopyBufferToImage, vkCmdCopyImage: the
+//   rows, each a copy engine packet (DMA_DATA, memory to memory: the
+//   images are linear), all rows in one where they stand without a gap,
+//   with the owed flush
 //   and RAW_WAIT before the first as commands.mlx's copies; the copy
 //   engine waited for at the next barrier with a transfer source or at the
-//   end.
+//   end. vkCmdClearColorImage, vkCmdClearDepthStencilImage: the image's
+//   memory (the plane's) filled by the copy engine.
 const std = @import("std")
+const sync = @import("std.sync.word")
 const vk = @import("std.vulkan")
 const device = @import("./device.mlx")
 const memory = @import("./memory.mlx")
@@ -70,6 +93,7 @@ const packets = @import("./packets.mlx")
 const gp = @import("./graphics_packets.mlx")
 const graphics = @import("./graphics.mlx")
 const image = @import("./image.mlx")
+const tiling = @import("./tiling.mlx")
 const clear = @import("./clear.mlx")
 
 const CommandBufferObject = commands.CommandBufferObject
@@ -83,6 +107,8 @@ pub const Dirty = struct {
     pub const BLEND_CONSTANTS: u32 = 0x8
     pub const FIXED: u32 = 0x10
     pub const INDEX: u32 = 0x20
+    pub const DEPTH_BIAS: u32 = 0x40
+    pub const STENCIL: u32 = 0x80
 }
 
 fn put(cb: *CommandBufferObject, word: u32) -> void { commands.put(cb, word) }
@@ -104,30 +130,91 @@ fn ownerOf(cb: *CommandBufferObject) -> *DeviceObject { return device.deviceOf(c
 // ---------------------------------------------------------------------------
 // Rendering
 
-const MOST_COLOUR_WORDS: usize = 8 * (13 + 3) + 6
+const MOST_TARGET_WORDS: usize = 8 * (13 + 3) + 6 + 5 * 3 + 11
 
-// The colour targets' registers and the window scissor.
-fn emitTargets(cb: *CommandBufferObject) -> void {
-    const d = &cb.*.draw
-    if !commands.reserve(cb, MOST_COLOUR_WORDS) { return }
+// What an attachment is begun with.
+const Attachment = struct {
+    view: usize
+    clear: bool
+    value: vk.ClearValue
+}
+
+const Attachments = struct {
+    colour: [8]Attachment
+    // The depth and stencil attachment: `clear` its depth, `clearStencil`
+    // its stencil.
+    depth: Attachment
+    clearStencil: bool
+}
+
+fn nothing(a: *Attachments) -> void {
+    var k: usize = 0
+    while k < 8 {
+        a.*.colour[k].view = 0
+        a.*.colour[k].clear = false
+        k += 1
+    }
+    a.*.depth.view = 0
+    a.*.depth.clear = false
+    a.*.clearStencil = false
+}
+
+// A coordinate as the scissors take it: 0 to 16384.
+fn within(value: i64) -> u32 { return if value < 0 { 0 } else if value > 16384 { 16384 } else { @intCast(u32, value) } }
+
+fn emitDepthTarget(cb: *CommandBufferObject, handle: usize) -> void {
+    if handle == 0 {
+        // radv_emit_null_ds_state
+        context(cb, gp.DB_Z_INFO, 2)
+        put(cb, packets.put(gp.DB_Z_INFO__FORMAT, gp.Z_INVALID))
+        put(cb, packets.put(gp.DB_STENCIL_INFO__FORMAT, gp.STENCIL_INVALID))
+        contextOne(cb, gp.DB_RENDER_CONTROL, 0)
+        contextOne(cb, gp.DB_RENDER_OVERRIDE2, 0)
+        return
+    }
+    const img = image.imageOf(image.viewOf(handle).*.image)
+    const depth = @intCast(u32, img.*.address >> 8)
+    const stencil = @intCast(u32, (img.*.address + img.*.stencilAt) >> 8)
+    contextOne(cb, gp.DB_RENDER_CONTROL, gp.DB_RENDER_CONTROL__DEPTH_COMPRESS_DISABLE | gp.DB_RENDER_CONTROL__STENCIL_COMPRESS_DISABLE)
+    contextOne(cb, gp.DB_DEPTH_VIEW, (if img.*.shape.depth { 0 } else { gp.DB_DEPTH_VIEW__Z_READ_ONLY }) | (if img.*.shape.stencil { 0 } else { gp.DB_DEPTH_VIEW__STENCIL_READ_ONLY }))
+    contextOne(cb, gp.DB_RENDER_OVERRIDE2, 0)
+    contextOne(cb, gp.DB_HTILE_SURFACE, 0)
+    contextOne(cb, gp.DB_HTILE_DATA_BASE, 0)
+    context(cb, gp.DB_DEPTH_INFO, 9)
+    put(cb, packets.put(gp.DB_DEPTH_INFO__ADDR5_SWIZZLE_MASK, 1) | packets.put(gp.DB_DEPTH_INFO__ARRAY_MODE, tiling.DEPTH_ARRAY_MODE) | packets.put(gp.DB_DEPTH_INFO__PIPE_CONFIG, tiling.DEPTH_PIPE_CONFIG) | packets.put(gp.DB_DEPTH_INFO__BANK_WIDTH, tiling.DEPTH_BANK_WIDTH) | packets.put(gp.DB_DEPTH_INFO__BANK_HEIGHT, tiling.DEPTH_BANK_HEIGHT) | packets.put(gp.DB_DEPTH_INFO__MACRO_TILE_ASPECT, tiling.DEPTH_MACRO_TILE_ASPECT) | packets.put(gp.DB_DEPTH_INFO__NUM_BANKS, tiling.DEPTH_NUM_BANKS))
+    put(cb, packets.put(gp.DB_Z_INFO__FORMAT, if img.*.shape.depth { gp.Z_32_FLOAT } else { gp.Z_INVALID }) | gp.DB_Z_INFO__ZRANGE_PRECISION | packets.put(gp.DB_Z_INFO__TILE_SPLIT, tiling.DEPTH_TILE_SPLIT))
+    put(cb, packets.put(gp.DB_STENCIL_INFO__FORMAT, if img.*.shape.stencil { gp.STENCIL_8 } else { gp.STENCIL_INVALID }) | packets.put(gp.DB_STENCIL_INFO__TILE_SPLIT, tiling.DEPTH_TILE_SPLIT))
+    put(cb, depth)
+    put(cb, stencil)
+    put(cb, depth)
+    put(cb, stencil)
+    put(cb, packets.put(gp.DB_DEPTH_SIZE__PITCH_TILE_MAX, img.*.pitch / 8 - 1) | packets.put(gp.DB_DEPTH_SIZE__HEIGHT_TILE_MAX, img.*.rows / 8 - 1))
+    put(cb, packets.put(gp.DB_DEPTH_SLICE__SLICE_TILE_MAX, img.*.pitch * img.*.rows / 64 - 1))
+}
+
+// The colour targets' registers, the depth and stencil attachment's, and
+// the window scissor.
+fn emitTargets(cb: *CommandBufferObject, a: *const Attachments) -> void {
+    if !commands.reserve(cb, MOST_TARGET_WORDS) { return }
     var t: usize = 0
     while t < 8 {
         const at = gp.CB_COLOR0_BASE + gp.CB_COLOR_STRIDE * t
-        if t < @intCast(usize, d.*.targetCount) && d.*.views[t] != 0 {
-            const view = image.viewOf(d.*.views[t])
+        if a.*.colour[t].view != 0 {
+            const view = image.viewOf(a.*.colour[t].view)
             const img = image.imageOf(view.*.image)
             const base = @intCast(u32, img.*.address >> 8)
             const tiles = img.*.pitch / 8 - 1
             const slice = img.*.pitch * img.*.rows / 64 - 1
-            const swap = if img.*.format == vk.Format.b8g8r8a8Unorm { gp.SWAP_ALT } else { gp.SWAP_STD }
-            const info = packets.put(gp.CB_COLOR0_INFO__FORMAT, gp.COLOR_8_8_8_8) | packets.put(gp.CB_COLOR0_INFO__NUMBER_TYPE, gp.NUMBER_UNORM) | packets.put(gp.CB_COLOR0_INFO__COMP_SWAP, swap) | gp.CB_COLOR0_INFO__BLEND_CLAMP | gp.CB_COLOR0_INFO__SIMPLE_FLOAT
+            const info = packets.put(gp.CB_COLOR0_INFO__FORMAT, img.*.shape.colour) | packets.put(gp.CB_COLOR0_INFO__NUMBER_TYPE, gp.NUMBER_UNORM) | packets.put(gp.CB_COLOR0_INFO__COMP_SWAP, img.*.shape.swap) | gp.CB_COLOR0_INFO__BLEND_CLAMP | gp.CB_COLOR0_INFO__SIMPLE_FLOAT
             context(cb, at, 11)
             put(cb, base)
             put(cb, packets.put(gp.CB_COLOR0_PITCH__TILE_MAX, tiles) | packets.put(gp.CB_COLOR0_PITCH__FMASK_TILE_MAX, tiles))
             put(cb, packets.put(gp.CB_COLOR0_SLICE__TILE_MAX, slice))
             put(cb, 0)
             put(cb, info)
-            put(cb, packets.put(gp.CB_COLOR0_ATTRIB__TILE_MODE_INDEX, image.LINEAR_TILE_MODE) | packets.put(gp.CB_COLOR0_ATTRIB__FMASK_TILE_MODE_INDEX, image.LINEAR_TILE_MODE))
+            // (a format without an alpha has 1 there for the blending)
+            const opaque_ = if img.*.shape.bytes < 4 { gp.CB_COLOR0_ATTRIB__FORCE_DST_ALPHA_1 } else { 0 }
+            put(cb, packets.put(gp.CB_COLOR0_ATTRIB__TILE_MODE_INDEX, image.LINEAR_TILE_MODE) | packets.put(gp.CB_COLOR0_ATTRIB__FMASK_TILE_MODE_INDEX, image.LINEAR_TILE_MODE) | opaque_)
             put(cb, 0)
             put(cb, base)
             put(cb, 0)
@@ -139,53 +226,70 @@ fn emitTargets(cb: *CommandBufferObject) -> void {
         }
         t += 1
     }
-    const a = d.*.area
-    contextOne(cb, gp.PA_SC_WINDOW_SCISSOR_TL, packets.put(gp.SCISSOR__X, @intCast(u32, a.offset.x)) | packets.put(gp.SCISSOR__Y, @intCast(u32, a.offset.y)))
-    contextOne(cb, gp.PA_SC_WINDOW_SCISSOR_BR, packets.put(gp.SCISSOR__X, @intCast(u32, a.offset.x) + a.extent.width) | packets.put(gp.SCISSOR__Y, @intCast(u32, a.offset.y) + a.extent.height))
+    emitDepthTarget(cb, a.*.depth.view)
+    const area = cb.*.draw.area
+    const x = @intCast(i64, area.offset.x)
+    const y = @intCast(i64, area.offset.y)
+    contextOne(cb, gp.PA_SC_WINDOW_SCISSOR_TL, packets.put(gp.SCISSOR__X, within(x)) | packets.put(gp.SCISSOR__Y, within(y)))
+    contextOne(cb, gp.PA_SC_WINDOW_SCISSOR_BR, packets.put(gp.SCISSOR__X, within(x + @intCast(i64, area.extent.width))) | packets.put(gp.SCISSOR__Y, within(y + @intCast(i64, area.extent.height))))
 }
 
-// Rendering begun on `count` targets' views in `area`, each cleared whose
-// load operation says so.
-fn begin(cb: *CommandBufferObject, area: vk.Rect2D, count: u32, views: [*]const usize, loads: [*]const vk.AttachmentLoadOp, clears: ?[*]const vk.ClearValue, pass: usize) -> void {
+// Rendering begun on the attachments in `area`, each cleared whose load
+// operation says so.
+fn begin(cb: *CommandBufferObject, area: vk.Rect2D, a: *const Attachments, pass: usize) -> void {
     const d = &cb.*.draw
     d.*.rendering = true
     d.*.area = area
-    d.*.targetCount = if count > 8 { 8 } else { count }
     d.*.pass = pass
+    d.*.targets = 0
+    d.*.aspects = if a.*.depth.view != 0 { image.aspectsOfView(a.*.depth.view) } else { 0 }
     var k: usize = 0
     while k < 8 {
-        d.*.views[k] = if k < @intCast(usize, d.*.targetCount) { views[k] } else { 0 }
+        if a.*.colour[k].view != 0 { d.*.targets |= @intCast(u32, 1) << @intCast(u5, k) }
         k += 1
     }
-    emitTargets(cb)
+    emitTargets(cb, a)
+    var rect = vk.ClearRect.init()
+    rect.rect = area
+    rect.baseArrayLayer = 0
+    rect.layerCount = 1
     k = 0
-    while k < @intCast(usize, d.*.targetCount) {
-        if views[k] != 0 && loads[k] == vk.AttachmentLoadOp.clear && clears != null {
-            var rect = vk.ClearRect.init()
-            rect.rect = area
-            rect.baseArrayLayer = 0
-            rect.layerCount = 1
-            clearTarget(cb, @intCast(u32, k), &clears.?[k].color, &rect)
-        }
+    while k < 8 {
+        if a.*.colour[k].view != 0 && a.*.colour[k].clear { clearTarget(cb, @intCast(u32, k), &a.*.colour[k].value.color, &rect) }
         k += 1
     }
+    const aspects = (if a.*.depth.clear { vk.IMAGE_ASPECT_DEPTH_BIT } else { 0 }) | (if a.*.clearStencil { vk.IMAGE_ASPECT_STENCIL_BIT } else { 0 })
+    if (aspects & d.*.aspects) != 0 { clearDepth(cb, aspects & d.*.aspects, &a.*.depth.value.depthStencil, &rect) }
 }
 
 pub fn cmdBeginRendering(buffer: vk.CommandBuffer, info: *const vk.RenderingInfo) -> void {
     const cb = commands.bufferOf(buffer)
-    if !cb.*.graphics || info.*.layerCount != 1 || info.*.viewMask != 0 || info.*.colorAttachmentCount > 8 || info.*.pDepthAttachment != null || info.*.pStencilAttachment != null { return }
-    var views: [8]usize = undefined
-    var loads: [8]vk.AttachmentLoadOp = undefined
-    var clears: [8]vk.ClearValue = undefined
+    if !cb.*.graphics || info.*.layerCount != 1 || info.*.viewMask != 0 || info.*.colorAttachmentCount > 8 {
+        commands.refuseCommand(cb, "vkCmdBeginRendering", "one layer, no views, at most eight colour attachments, on the graphics queue is what is built")
+        return
+    }
+    var a: Attachments = undefined
+    nothing(&a)
     var k: usize = 0
     while k < @intCast(usize, info.*.colorAttachmentCount) {
-        const a = &info.*.pColorAttachments.?[k]
-        views[k] = a.*.imageView
-        loads[k] = a.*.loadOp
-        clears[k] = a.*.clearValue
+        const given = &info.*.pColorAttachments.?[k]
+        a.colour[k] = Attachment.{ .view = given.*.imageView, .clear = given.*.loadOp == vk.AttachmentLoadOp.clear, .value = given.*.clearValue }
         k += 1
     }
-    begin(cb, info.*.renderArea, info.*.colorAttachmentCount, &views, &loads, &clears, 0)
+    if info.*.pDepthAttachment != null && info.*.pDepthAttachment.?.*.imageView != 0 {
+        const given = info.*.pDepthAttachment.?
+        a.depth = Attachment.{ .view = given.*.imageView, .clear = given.*.loadOp == vk.AttachmentLoadOp.clear, .value = given.*.clearValue }
+    }
+    if info.*.pStencilAttachment != null && info.*.pStencilAttachment.?.*.imageView != 0 {
+        const given = info.*.pStencilAttachment.?
+        if a.depth.view == 0 {
+            a.depth = Attachment.{ .view = given.*.imageView, .clear = false, .value = given.*.clearValue }
+        } else {
+            a.depth.value.depthStencil.stencil = given.*.clearValue.depthStencil.stencil
+        }
+        a.clearStencil = given.*.loadOp == vk.AttachmentLoadOp.clear
+    }
+    begin(cb, info.*.renderArea, &a, 0)
 }
 
 pub fn cmdEndRendering(buffer: vk.CommandBuffer) -> void {
@@ -206,20 +310,25 @@ pub fn cmdBeginRenderPass(buffer: vk.CommandBuffer, info: *const vk.RenderPassBe
     const p = image.passOf(info.*.renderPass)
     const f = image.framebufferOf(info.*.framebuffer)
     dependency(cb, p.*.beginSource, p.*.beginTarget, p.*.beginSourceAccess, p.*.beginTargetAccess)
-    var views: [8]usize = undefined
-    var loads: [8]vk.AttachmentLoadOp = undefined
-    var clears: [8]vk.ClearValue = undefined
+    var a: Attachments = undefined
+    nothing(&a)
     var k: usize = 0
-    while k < @intCast(usize, p.*.colourCount) {
-        const a = p.*.colours[k]
-        views[k] = if a == vk.ATTACHMENT_UNUSED || a >= f.*.count { 0 } else { f.*.views[@intCast(usize, a)] }
-        loads[k] = if a == vk.ATTACHMENT_UNUSED { vk.AttachmentLoadOp.load } else { p.*.loadOps[@intCast(usize, a)] }
-        if a != vk.ATTACHMENT_UNUSED && info.*.pClearValues != null && a < info.*.clearValueCount { clears[k] = info.*.pClearValues.?[@intCast(usize, a)] }
+    while k <= @intCast(usize, p.*.colourCount) {
+        // (the colour attachments, then the depth and stencil one)
+        const last = k == @intCast(usize, p.*.colourCount)
+        const index = if last { p.*.depth } else { p.*.colours[k] }
+        if index != vk.ATTACHMENT_UNUSED && index < f.*.count {
+            const n = @intCast(usize, index)
+            const cleared = info.*.pClearValues != null && index < info.*.clearValueCount
+            const into = if last { &a.depth } else { &a.colour[k] }
+            into.*.view = f.*.views[n]
+            into.*.clear = cleared && p.*.loadOps[n] == vk.AttachmentLoadOp.clear
+            if cleared { into.*.value = info.*.pClearValues.?[n] }
+            if last { a.clearStencil = cleared && p.*.stencilLoadOps[n] == vk.AttachmentLoadOp.clear }
+        }
         k += 1
     }
-    var given: ?[*]const vk.ClearValue = null
-    if info.*.pClearValues != null { given = &clears }
-    begin(cb, info.*.renderArea, p.*.colourCount, &views, &loads, given, info.*.renderPass)
+    begin(cb, info.*.renderArea, &a, info.*.renderPass)
 }
 
 pub fn cmdEndRenderPass(buffer: vk.CommandBuffer) -> void {
@@ -248,10 +357,15 @@ pub fn cmdBindVertexBuffers(buffer: vk.CommandBuffer, first: u32, count: u32, bu
     while k < @intCast(usize, count) {
         const b = @intCast(usize, first) + k
         if b < commands.MOST_VERTEX_BUFFERS {
-            const bound = memory.bufferOf(buffers.?[k])
-            const offset = offsets.?[k]
-            cb.*.draw.vertexAddress[b] = bound.*.address + offset
-            cb.*.draw.vertexBytes[b] = if offset < bound.*.size { bound.*.size - offset } else { 0 }
+            // (No buffer: a descriptor without bytes, its loads give 0.)
+            cb.*.draw.vertexAddress[b] = 0
+            cb.*.draw.vertexBytes[b] = 0
+            if buffers.?[k] != 0 {
+                const bound = memory.bufferOf(buffers.?[k])
+                const offset = offsets.?[k]
+                cb.*.draw.vertexAddress[b] = bound.*.address + offset
+                cb.*.draw.vertexBytes[b] = if offset < bound.*.size { bound.*.size - offset } else { 0 }
+            }
         }
         k += 1
     }
@@ -259,6 +373,14 @@ pub fn cmdBindVertexBuffers(buffer: vk.CommandBuffer, first: u32, count: u32, bu
 
 pub fn cmdBindIndexBuffer(buffer: vk.CommandBuffer, given: vk.Buffer, offset: vk.DeviceSize, kind: vk.IndexType) -> void {
     const cb = commands.bufferOf(buffer)
+    if given == 0 {
+        cb.*.draw.indexBytes = 0
+        return
+    }
+    if kind != vk.IndexType.uint16 && kind != vk.IndexType.uint32 {
+        commands.refuseCommand(cb, "vkCmdBindIndexBuffer", "indices of 16 and 32 bits are what is built")
+        return
+    }
     const bound = memory.bufferOf(given)
     cb.*.draw.indexAddress = bound.*.address + offset
     cb.*.draw.indexBytes = if offset < bound.*.size { bound.*.size - offset } else { 0 }
@@ -289,6 +411,40 @@ pub fn cmdSetBlendConstants(buffer: vk.CommandBuffer, constants: *const [4]f32) 
     cb.*.draw.dirty |= Dirty.BLEND_CONSTANTS
 }
 
+// (Kept, and nothing written: PA_SU_LINE_CNTL's width is a line's, and no
+// pipeline of the driver draws lines.)
+pub fn cmdSetLineWidth(buffer: vk.CommandBuffer, width: f32) -> void { commands.bufferOf(buffer).*.draw.lineWidth = width }
+
+pub fn cmdSetDepthBias(buffer: vk.CommandBuffer, constant: f32, clamp: f32, slope: f32) -> void {
+    const cb = commands.bufferOf(buffer)
+    cb.*.draw.depthBias = [3]f32{ constant, clamp, slope }
+    cb.*.draw.dirty |= Dirty.DEPTH_BIAS
+}
+
+// (No pipeline of the driver has the depth bounds test: nothing to keep.)
+pub fn cmdSetDepthBounds(buffer: vk.CommandBuffer, least: f32, most: f32) -> void {}
+
+fn setStencil(cb: *CommandBufferObject, of: *[2]u32, faces: u32, value: u32) -> void {
+    if (faces & vk.STENCIL_FACE_FRONT_BIT) != 0 { of.*[0] = value & 0xFF }
+    if (faces & vk.STENCIL_FACE_BACK_BIT) != 0 { of.*[1] = value & 0xFF }
+    cb.*.draw.dirty |= Dirty.STENCIL
+}
+
+pub fn cmdSetStencilCompareMask(buffer: vk.CommandBuffer, faces: vk.StencilFaceFlags, mask: u32) -> void {
+    const cb = commands.bufferOf(buffer)
+    setStencil(cb, &cb.*.draw.stencilCompare, faces, mask)
+}
+
+pub fn cmdSetStencilWriteMask(buffer: vk.CommandBuffer, faces: vk.StencilFaceFlags, mask: u32) -> void {
+    const cb = commands.bufferOf(buffer)
+    setStencil(cb, &cb.*.draw.stencilWrite, faces, mask)
+}
+
+pub fn cmdSetStencilReference(buffer: vk.CommandBuffer, faces: vk.StencilFaceFlags, reference: u32) -> void {
+    const cb = commands.bufferOf(buffer)
+    setStencil(cb, &cb.*.draw.stencilReference, faces, reference)
+}
+
 // ---------------------------------------------------------------------------
 // The draw's state
 
@@ -301,12 +457,16 @@ fn viewportRect(v: *const vk.Viewport) -> vk.Rect2D {
     const sx = if halfWidth < 0.0 { -halfWidth } else { halfWidth }
     const sy = if halfHeight < 0.0 { -halfHeight } else { halfHeight }
     var r = vk.Rect2D.init()
-    r.offset.x = @intFromFloat(i32, tx - sx)
-    r.offset.y = @intFromFloat(i32, ty - sy)
-    r.extent.width = @intCast(u32, @intFromFloat(i32, @ceil(tx + sx)) - r.offset.x)
-    r.extent.height = @intCast(u32, @intFromFloat(i32, @ceil(ty + sy)) - r.offset.y)
+    r.offset.x = whole(tx - sx)
+    r.offset.y = whole(ty - sy)
+    r.extent.width = @intCast(u32, whole(@ceil(tx + sx)) - r.offset.x)
+    r.extent.height = @intCast(u32, whole(@ceil(ty + sy)) - r.offset.y)
     return r
 }
+
+// A coordinate as a whole number, towards zero, no further out than any
+// target's (a viewport may be larger than what is drawn into).
+fn whole(value: f32) -> i32 { return if value < -65536.0 { -65536 } else if value > 65536.0 { 65536 } else { @intFromFloat(i32, value) } }
 
 fn emitViewport(cb: *CommandBufferObject, v: *const vk.Viewport) -> void {
     const halfWidth = 0.5 * v.*.width
@@ -339,26 +499,54 @@ fn emitViewport(cb: *CommandBufferObject, v: *const vk.Viewport) -> void {
 
 fn emitScissor(cb: *CommandBufferObject, s: *const vk.Rect2D, v: *const vk.Viewport) -> void {
     const r = viewportRect(v)
-    var x0 = s.*.offset.x
-    var y0 = s.*.offset.y
-    var x1 = s.*.offset.x + @intCast(i32, s.*.extent.width)
-    var y1 = s.*.offset.y + @intCast(i32, s.*.extent.height)
-    if r.offset.x > x0 { x0 = r.offset.x }
-    if r.offset.y > y0 { y0 = r.offset.y }
-    if r.offset.x + @intCast(i32, r.extent.width) < x1 { x1 = r.offset.x + @intCast(i32, r.extent.width) }
-    if r.offset.y + @intCast(i32, r.extent.height) < y1 { y1 = r.offset.y + @intCast(i32, r.extent.height) }
+    // (64 bits: an extent may be all of 32.)
+    var x0 = @intCast(i64, s.*.offset.x)
+    var y0 = @intCast(i64, s.*.offset.y)
+    var x1 = x0 + @intCast(i64, s.*.extent.width)
+    var y1 = y0 + @intCast(i64, s.*.extent.height)
+    const right = @intCast(i64, r.offset.x) + @intCast(i64, r.extent.width)
+    const bottom = @intCast(i64, r.offset.y) + @intCast(i64, r.extent.height)
+    if @intCast(i64, r.offset.x) > x0 { x0 = @intCast(i64, r.offset.x) }
+    if @intCast(i64, r.offset.y) > y0 { y0 = @intCast(i64, r.offset.y) }
+    if right < x1 { x1 = right }
+    if bottom < y1 { y1 = bottom }
     if x1 < x0 { x1 = x0 }
     if y1 < y0 { y1 = y0 }
     context(cb, gp.PA_SC_VPORT_SCISSOR_0_TL, 2)
-    put(cb, packets.put(gp.SCISSOR__X, @intCast(u32, x0)) | packets.put(gp.SCISSOR__Y, @intCast(u32, y0)) | gp.SCISSOR__WINDOW_OFFSET_DISABLE)
-    put(cb, packets.put(gp.SCISSOR__X, @intCast(u32, x1)) | packets.put(gp.SCISSOR__Y, @intCast(u32, y1)))
+    put(cb, packets.put(gp.SCISSOR__X, within(x0)) | packets.put(gp.SCISSOR__Y, within(y0)) | gp.SCISSOR__WINDOW_OFFSET_DISABLE)
+    put(cb, packets.put(gp.SCISSOR__X, within(x1)) | packets.put(gp.SCISSOR__Y, within(y1)))
+}
+
+// radv_emit_stencil: the front's and the back's reference and masks (the
+// operation's own value 1: what INCR and DECR add).
+fn emitStencil(cb: *CommandBufferObject, reference: *const [2]u32, compare: *const [2]u32, write: *const [2]u32) -> void {
+    context(cb, gp.DB_STENCILREFMASK, 2)
+    var k: usize = 0
+    while k < 2 {
+        put(cb, packets.put(gp.DB_STENCILREFMASK__STENCILTESTVAL, reference.*[k]) | packets.put(gp.DB_STENCILREFMASK__STENCILMASK, compare.*[k]) | packets.put(gp.DB_STENCILREFMASK__STENCILWRITEMASK, write.*[k]) | packets.put(gp.DB_STENCILREFMASK__STENCILOPVAL, 1))
+        k += 1
+    }
+}
+
+// radv_emit_depth_bias: the slope in sixteenths of a pixel, the unit of a
+// 32-bit float depth.
+fn emitDepthBias(cb: *CommandBufferObject, depth: bool) -> void {
+    const bias = &cb.*.draw.depthBias
+    const slope = floatWord(bias.*[2] * 16.0)
+    context(cb, gp.PA_SU_POLY_OFFSET_CLAMP, 5)
+    put(cb, floatWord(bias.*[1]))
+    put(cb, slope)
+    put(cb, floatWord(bias.*[0]))
+    put(cb, slope)
+    put(cb, floatWord(bias.*[0]))
+    contextOne(cb, gp.PA_SU_POLY_OFFSET_DB_FMT_CNTL, if depth { gp.POLY_OFFSET_D32 } else { 0 })
 }
 
 // The state words before a draw of `bound`, as far as they changed;
 // `viewport`, `scissor` the draw's.
 fn emitState(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineObject, viewport: *const vk.Viewport, scissor: *const vk.Rect2D, blendConstants: *const [4]u32, targetMask: u32) -> void {
     const d = &cb.*.draw
-    if !commands.reserve(cb, graphics.MOST_WORDS + 120) { return }
+    if !commands.reserve(cb, graphics.MOST_WORDS + 140) { return }
     if d.*.emitted != @intFromPtr(bound) {
         var k: usize = 0
         while k < bound.*.wordCount {
@@ -370,17 +558,16 @@ fn emitState(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineOb
     if (d.*.dirty & Dirty.FIXED) != 0 {
         contextOne(cb, gp.PA_CL_CLIP_CNTL, gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF | gp.PA_CL_CLIP_CNTL__DX_LINEAR_ATTR_CLIP_ENA)
         contextOne(cb, gp.VGT_MULTI_PRIM_IB_RESET_EN, 0)
-        contextOne(cb, gp.DB_DEPTH_CONTROL, 0)
         contextOne(cb, gp.SPI_BARYC_CNTL, gp.SPI_BARYC_CNTL__FRONT_FACE_ALL_BITS)
         contextOne(cb, gp.PA_SC_AA_CONFIG, 0)
         contextOne(cb, gp.PA_SC_MODE_CNTL_0, gp.PA_SC_MODE_CNTL_0__VPORT_SCISSOR_ENABLE)
-        contextOne(cb, gp.DB_SHADER_CONTROL, packets.put(gp.DB_SHADER_CONTROL__Z_ORDER, gp.EARLY_Z_THEN_LATE_Z))
     }
     if (d.*.dirty & Dirty.PIPELINE) != 0 {
-        put(cb, packets.header(packets.PKT3_SET_UCONFIG_REG, 1, false))
-        put(cb, @intCast(u32, (gp.VGT_PRIMITIVE_TYPE - packets.UCONFIG_START) / 4) | gp.PRIMITIVE_TYPE_INDEX << gp.SH_REG_INDEX_SHIFT)
-        put(cb, bound.*.topology)
+        emitTopology(cb, bound.*.topology)
         contextOne(cb, gp.PA_SU_SC_MODE_CNTL, bound.*.suScModeCntl)
+        contextOne(cb, gp.DB_DEPTH_CONTROL, bound.*.depthControl)
+        contextOne(cb, gp.DB_STENCIL_CONTROL, bound.*.stencilControl)
+        contextOne(cb, gp.DB_SHADER_CONTROL, bound.*.shaderControl)
         contextOne(cb, gp.CB_COLOR_CONTROL, if targetMask != 0 { bound.*.colourControl } else { packets.put(gp.CB_COLOR_CONTROL__ROP3, gp.ROP3_COPY) })
         contextOne(cb, gp.CB_TARGET_MASK, targetMask)
         context(cb, gp.CB_BLEND0_CONTROL, 8)
@@ -398,16 +585,18 @@ fn emitState(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineOb
             k += 1
         }
     }
+    if (d.*.dirty & (Dirty.PIPELINE | Dirty.STENCIL)) != 0 && (bound.*.depthControl & gp.DB_DEPTH_CONTROL__STENCIL_ENABLE) != 0 { emitStencil(cb, &d.*.stencilReference, &d.*.stencilCompare, &d.*.stencilWrite) }
+    if (d.*.dirty & (Dirty.PIPELINE | Dirty.DEPTH_BIAS)) != 0 && (bound.*.suScModeCntl & gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_FRONT_ENABLE) != 0 { emitDepthBias(cb, (d.*.aspects & vk.IMAGE_ASPECT_DEPTH_BIT) != 0) }
     if (d.*.dirty & (Dirty.PIPELINE | Dirty.VIEWPORT)) != 0 { emitViewport(cb, viewport) }
     if (d.*.dirty & (Dirty.PIPELINE | Dirty.VIEWPORT | Dirty.SCISSOR)) != 0 { emitScissor(cb, scissor, viewport) }
     d.*.dirty = 0
 }
 
 // The shaders' user data words: the vertex buffers' table, the base
-// vertex and instance, set 0, the push block.
-fn emitUserData(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineObject, sets: u64, push: [*]const u32, pushBytes: usize, baseVertex: u32, firstInstance: u32) -> bool {
+// vertex and instance, the sets, the push block.
+fn emitUserData(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineObject, sets: *const [4]u64, push: [*]const u32, pushBytes: usize, baseVertex: u32, firstInstance: u32) -> bool {
     const d = &cb.*.draw
-    if !commands.reserve(cb, 2 + 8 + 2 + 4) { return false }
+    if !commands.reserve(cb, 2 + 8 + 6 + 2 + 4 + 6) { return false }
     // The vertex buffers' descriptors.
     var tableAddress: u64 = 0
     const bindings = bound.*.vsFacts.vertexBindings
@@ -435,72 +624,153 @@ fn emitUserData(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelin
     const block = commands.upload(cb, if pushBytes == 0 { 16 } else { pushBytes }, &pushAddress)
     if block == 0 { return false }
     if pushBytes > 0 { device.copyBytes(block, @intFromPtr(push), pushBytes) }
-    commands.setRegisters(cb, gp.SPI_SHADER_USER_DATA_VS_0 + 8, 8)
+    const vertexSets = bound.*.vsFacts.userSgprs >= 16
+    const fragmentSets = bound.*.psFacts.userSgprs >= 12
+    commands.setRegisters(cb, gp.SPI_SHADER_USER_DATA_VS_0 + 8, if vertexSets { 14 } else { 8 })
     put(cb, @intCast(u32, tableAddress & 0xFFFFFFFF))
     put(cb, @intCast(u32, tableAddress >> 32))
     put(cb, baseVertex)
     put(cb, firstInstance)
-    put(cb, @intCast(u32, sets & 0xFFFFFFFF))
-    put(cb, @intCast(u32, sets >> 32))
+    put(cb, @intCast(u32, sets.*[0] & 0xFFFFFFFF))
+    put(cb, @intCast(u32, sets.*[0] >> 32))
     put(cb, @intCast(u32, pushAddress & 0xFFFFFFFF))
     put(cb, @intCast(u32, pushAddress >> 32))
-    commands.setRegisters(cb, gp.SPI_SHADER_USER_DATA_PS_0 + 8, 4)
-    put(cb, @intCast(u32, sets & 0xFFFFFFFF))
-    put(cb, @intCast(u32, sets >> 32))
+    if vertexSets { commands.putSets(cb, sets) }
+    commands.setRegisters(cb, gp.SPI_SHADER_USER_DATA_PS_0 + 8, if fragmentSets { 10 } else { 4 })
+    put(cb, @intCast(u32, sets.*[0] & 0xFFFFFFFF))
+    put(cb, @intCast(u32, sets.*[0] >> 32))
     put(cb, @intCast(u32, pushAddress & 0xFFFFFFFF))
     put(cb, @intCast(u32, pushAddress >> 32))
+    if fragmentSets { commands.putSets(cb, sets) }
     return true
 }
 
-// The draw packets: `indexed` with `count` indices from `firstIndex`,
-// else `count` vertices.
-fn emitDraw(cb: *CommandBufferObject, indexed: bool, count: u32, firstIndex: u32, instances: u32) -> void {
+// IA_MULTI_VGT_PARAM before a draw (radv_emit_ia_multi_vgt_param), when
+// the stream has another value: `prims` primitives an instance.
+fn emitGrouping(cb: *CommandBufferObject, topology: u32, prims: u32, instances: u32) -> void {
+    const d = &cb.*.draw
+    const wanted = if topology == gp.DI_PT_TRIFAN || (instances > 1 && prims < gp.IA_MULTI_PRIMGROUP) { gp.IA_MULTI_WD_SWITCH } else { gp.IA_MULTI_USUAL }
+    if d.*.grouping == wanted || !commands.reserve(cb, 3) { return }
+    put(cb, packets.header(packets.PKT3_SET_CONTEXT_REG, 1, false))
+    put(cb, @intCast(u32, (gp.IA_MULTI_VGT_PARAM - packets.CONTEXT_START) / 4) | gp.IA_MULTI_INDEX << gp.SH_REG_INDEX_SHIFT)
+    put(cb, wanted)
+    d.*.grouping = wanted
+}
+
+// The primitives `count` vertices make (radv_prims_for_vertices).
+fn primitives(topology: u32, count: u32) -> u32 {
+    if topology == gp.DI_PT_TRILIST { return count / 3 }
+    return if count < 3 { 0 } else { count - 2 }
+}
+
+// The draw's indices: where, the bytes there, their type.
+const Indices = struct {
+    address: u64
+    bytes: u64
+    type_: u32
+}
+
+// The draw packets: `count` indices of `indices` from `firstIndex`.
+fn emitIndexed(cb: *CommandBufferObject, indices: *const Indices, count: u32, firstIndex: u32, instances: u32) -> void {
     const d = &cb.*.draw
     if !commands.reserve(cb, 2 + 2 + 6) { return }
     put(cb, packets.header(gp.PKT3_NUM_INSTANCES, 0, false))
     put(cb, instances)
-    if indexed {
-        if d.*.streamIndexType != d.*.indexType {
-            put(cb, packets.header(gp.PKT3_INDEX_TYPE, 0, false))
-            put(cb, d.*.indexType)
-            d.*.streamIndexType = d.*.indexType
-        }
-        const size: u64 = if d.*.indexType == gp.VGT_INDEX_32 { 4 } else { 2 }
-        const skipped = size * @intCast(u64, firstIndex)
-        const address = d.*.indexAddress + skipped
-        const most = if skipped < d.*.indexBytes { (d.*.indexBytes - skipped) / size } else { 0 }
-        put(cb, packets.header(gp.PKT3_DRAW_INDEX_2, 4, false))
-        put(cb, @intCast(u32, if most > 0xFFFFFFFF { 0xFFFFFFFF } else { most }))
-        put(cb, @intCast(u32, address & 0xFFFFFFFF))
-        put(cb, @intCast(u32, address >> 32))
-        put(cb, count)
-        put(cb, gp.DI_SRC_SEL_DMA)
-    } else {
-        put(cb, packets.header(gp.PKT3_DRAW_INDEX_AUTO, 1, false))
-        put(cb, count)
-        put(cb, gp.DI_SRC_SEL_AUTO_INDEX)
-        d.*.streamIndexType = 0xFFFFFFFF
+    if d.*.streamIndexType != indices.*.type_ {
+        put(cb, packets.header(gp.PKT3_INDEX_TYPE, 0, false))
+        put(cb, indices.*.type_)
+        d.*.streamIndexType = indices.*.type_
     }
+    const size: u64 = if indices.*.type_ == gp.VGT_INDEX_32 { 4 } else { 2 }
+    const skipped = size * @intCast(u64, firstIndex)
+    const address = indices.*.address + skipped
+    const most = if skipped < indices.*.bytes { (indices.*.bytes - skipped) / size } else { 0 }
+    put(cb, packets.header(gp.PKT3_DRAW_INDEX_2, 4, false))
+    put(cb, @intCast(u32, if most > 0xFFFFFFFF { 0xFFFFFFFF } else { most }))
+    put(cb, @intCast(u32, address & 0xFFFFFFFF))
+    put(cb, @intCast(u32, address >> 32))
+    put(cb, count)
+    put(cb, gp.DI_SRC_SEL_DMA)
+}
+
+// `count` vertices without indices.
+fn emitAuto(cb: *CommandBufferObject, count: u32, instances: u32) -> void {
+    if !commands.reserve(cb, 2 + 3) { return }
+    put(cb, packets.header(gp.PKT3_NUM_INSTANCES, 0, false))
+    put(cb, instances)
+    put(cb, packets.header(gp.PKT3_DRAW_INDEX_AUTO, 1, false))
+    put(cb, count)
+    put(cb, gp.DI_SRC_SEL_AUTO_INDEX)
+    cb.*.draw.streamIndexType = 0xFFFFFFFF
+}
+
+// The most vertices of a fan the driver writes indices for (an upload
+// piece holds the 16-bit ones of 10922 triangles; a longer fan is the
+// hardware's own).
+const MOST_FAN: u32 = 10900
+
+// The indices of a fan of `count` vertices as a triangle list.
+fn fanIndices(cb: *CommandBufferObject, count: u32, into: *Indices) -> bool {
+    const triangles = @intCast(usize, count) - 2
+    var address: u64 = 0
+    const block = commands.upload(cb, 6 * triangles, &address)
+    if block == 0 { return false }
+    const words: [*]u16 = unsafe { @ptrFromInt([*]u16, block) }
+    var k: usize = 0
+    while k < triangles {
+        words[3 * k] = @intCast(u16, k + 1)
+        words[3 * k + 1] = @intCast(u16, k + 2)
+        words[3 * k + 2] = 0
+        k += 1
+    }
+    into.* = Indices.{ .address = address, .bytes = @intCast(u64, 6 * triangles), .type_ = gp.VGT_INDEX_16 }
+    return true
+}
+
+fn emitTopology(cb: *CommandBufferObject, topology: u32) -> void {
+    put(cb, packets.header(packets.PKT3_SET_UCONFIG_REG, 1, false))
+    put(cb, @intCast(u32, (gp.VGT_PRIMITIVE_TYPE - packets.UCONFIG_START) / 4) | gp.PRIMITIVE_TYPE_INDEX << gp.SH_REG_INDEX_SHIFT)
+    put(cb, topology)
 }
 
 fn drawOf(cb: *CommandBufferObject, indexed: bool, count: u32, instances: u32, first: u32, base: u32, firstInstance: u32) -> void {
     const d = &cb.*.draw
     if !cb.*.graphics || d.*.pipeline == 0 || !d.*.rendering || count == 0 || instances == 0 { return }
     const bound = graphics.graphicsOf(d.*.pipeline)
-    if bound.*.dynamicViewport == false && (d.*.dirty & Dirty.PIPELINE) != 0 { d.*.viewport = bound.*.viewport }
-    if bound.*.dynamicScissor == false && (d.*.dirty & Dirty.PIPELINE) != 0 { d.*.scissor = bound.*.scissor }
-    if bound.*.dynamicBlend == false && (d.*.dirty & Dirty.PIPELINE) != 0 {
-        var k: usize = 0
-        while k < 4 {
-            d.*.blendConstants[k] = bound.*.blendConstants[k]
-            k += 1
-        }
-    }
+    if (d.*.dirty & Dirty.PIPELINE) != 0 { ownState(d, bound) }
     emitState(cb, bound, &d.*.viewport, &d.*.scissor, &d.*.blendConstants, bound.*.targetMask)
     commands.emitFlush(cb)
-    const layout = pipeline.pipelineLayoutOf(bound.*.layout)
-    if !emitUserData(cb, bound, d.*.sets[0], &cb.*.push, @intCast(usize, layout.*.pushBytes), base, firstInstance) { return }
-    emitDraw(cb, indexed, count, first, instances)
+    if !emitUserData(cb, bound, &d.*.sets, &cb.*.push, @intCast(usize, bound.*.pushBytes), base, firstInstance) { return }
+    // A fan without indices as the list of its triangles.
+    if bound.*.topology == gp.DI_PT_TRIFAN && !indexed && count >= 3 && count <= MOST_FAN {
+        var fan: Indices = undefined
+        if !fanIndices(cb, count, &fan) || !commands.reserve(cb, 6) { return }
+        emitTopology(cb, gp.DI_PT_TRILIST)
+        emitGrouping(cb, gp.DI_PT_TRILIST, count - 2, instances)
+        emitIndexed(cb, &fan, 3 * (count - 2), 0, instances)
+        // (reserved again: the draw may have gone to the next chunk)
+        if commands.reserve(cb, 3) { emitTopology(cb, bound.*.topology) }
+        return
+    }
+    emitGrouping(cb, bound.*.topology, primitives(bound.*.topology, count), instances)
+    if indexed {
+        const given = Indices.{ .address = d.*.indexAddress, .bytes = d.*.indexBytes, .type_ = d.*.indexType }
+        emitIndexed(cb, &given, count, first, instances)
+    } else {
+        emitAuto(cb, count, instances)
+    }
+}
+
+// What a pipeline has set itself, not left dynamic, as the draw's state.
+fn ownState(d: *commands.DrawState, bound: *const graphics.GraphicsPipelineObject) -> void {
+    const dynamic = bound.*.dynamic
+    if (dynamic & graphics.Dynamic.VIEWPORT) == 0 { d.*.viewport = bound.*.viewport }
+    if (dynamic & graphics.Dynamic.SCISSOR) == 0 { d.*.scissor = bound.*.scissor }
+    if (dynamic & graphics.Dynamic.BLEND_CONSTANTS) == 0 { d.*.blendConstants = bound.*.blendConstants }
+    if (dynamic & graphics.Dynamic.DEPTH_BIAS) == 0 { d.*.depthBias = bound.*.depthBias }
+    if (dynamic & graphics.Dynamic.STENCIL_COMPARE_MASK) == 0 { d.*.stencilCompare = bound.*.stencil.compare }
+    if (dynamic & graphics.Dynamic.STENCIL_WRITE_MASK) == 0 { d.*.stencilWrite = bound.*.stencil.write }
+    if (dynamic & graphics.Dynamic.STENCIL_REFERENCE) == 0 { d.*.stencilReference = bound.*.stencil.reference }
 }
 
 pub fn cmdDraw(buffer: vk.CommandBuffer, vertexCount: u32, instanceCount: u32, firstVertex: u32, firstInstance: u32) -> void {
@@ -516,6 +786,14 @@ pub fn cmdDrawIndexed(buffer: vk.CommandBuffer, indexCount: u32, instanceCount: 
 
 var clearWords: [clear.MOST_WORDS]u32 = undefined // (per run)
 
+// Over the clears' pipelines' making (`clearWords`, a device's list of
+// them): taken before compile.mlx's lock and the device's.
+var clearLock: @shared(u32) = 0
+
+// The clears' pipelines: one for each colour target, and the depth and
+// stencil's (which writes no colour).
+pub const CLEAR_DEPTH: u32 = 8
+
 fn moduleOf(owner: *DeviceObject, words: []const u32, into: *vk.ShaderModule) -> bool {
     var info = vk.ShaderModuleCreateInfo.init()
     info.codeSize = words.length * 4
@@ -526,6 +804,13 @@ fn moduleOf(owner: *DeviceObject, words: []const u32, into: *vk.ShaderModule) ->
 // The clear pipeline of target `target`, made when first asked: 0 when it
 // cannot be made.
 fn clearPipeline(owner: *DeviceObject, target: u32) -> usize {
+    sync.lockWord(&clearLock)
+    const made = clearPipelineNow(owner, target)
+    sync.unlockWord(&clearLock)
+    return made
+}
+
+fn clearPipelineNow(owner: *DeviceObject, target: u32) -> usize {
     if owner.*.clearPipelines[@intCast(usize, target)] != 0 { return owner.*.clearPipelines[@intCast(usize, target)] }
     const handle = @intFromPtr(owner)
     if owner.*.clearLayout == 0 {
@@ -542,7 +827,8 @@ fn clearPipeline(owner: *DeviceObject, target: u32) -> usize {
     var fragmentModule: vk.ShaderModule = 0
     const vertexCount = clear.vertex(clearWords[0..])
     if vertexCount == 0 || !moduleOf(owner, clearWords[0..vertexCount], &vertexModule) { return 0 }
-    const fragmentCount = clear.fragment(target, clearWords[0..])
+    const colours = if target == CLEAR_DEPTH { 0 } else { target + 1 }
+    const fragmentCount = if target == CLEAR_DEPTH { clear.nothing(clearWords[0..]) } else { clear.fragment(target, clearWords[0..]) }
     if fragmentCount == 0 || !moduleOf(owner, clearWords[0..fragmentCount], &fragmentModule) {
         pipeline.destroyShaderModule(handle, vertexModule, null)
         return 0
@@ -592,14 +878,14 @@ fn clearPipeline(owner: *DeviceObject, target: u32) -> usize {
         k += 1
     }
     var blend = vk.PipelineColorBlendStateCreateInfo.init()
-    blend.attachmentCount = target + 1
+    blend.attachmentCount = colours
     blend.pAttachments = &blends
     const dynamics = [2]vk.DynamicState{ vk.DynamicState.viewport, vk.DynamicState.scissor }
     var dynamic = vk.PipelineDynamicStateCreateInfo.init()
     dynamic.dynamicStateCount = 2
     dynamic.pDynamicStates = &dynamics
     var rendering = vk.PipelineRenderingCreateInfo.init()
-    rendering.colorAttachmentCount = target + 1
+    rendering.colorAttachmentCount = colours
     rendering.pColorAttachmentFormats = &formats
     var info = vk.GraphicsPipelineCreateInfo.init()
     info.pNext = unsafe { @ptrCast(*const anyopaque, &rendering) }
@@ -625,28 +911,34 @@ fn clearPipeline(owner: *DeviceObject, target: u32) -> usize {
 // The corners of the clear's strip.
 const CORNERS = [8]u32{ 0xBF800000, 0xBF800000, 0x3F800000, 0xBF800000, 0xBF800000, 0x3F800000, 0x3F800000, 0x3F800000 }
 
-// Target `target` cleared to `colour` in `rect` (a drawn rectangle).
-fn clearTarget(cb: *CommandBufferObject, target: u32, colour: *const vk.ClearColorValue, rect: *const vk.ClearRect) -> void {
+// A rectangle drawn by the pipeline `bound`, `mask` its colour targets'
+// writes, `depth` the depth it gives every pixel; `push` 16 bytes of push
+// constants. The state between emitState and the draw is the caller's to
+// change (`depthControl` not 0: the depth and stencil registers, with the
+// stencil value).
+fn clearRectangle(cb: *CommandBufferObject, bound: *const graphics.GraphicsPipelineObject, mask: u32, depth: f32, depthControl: u32, stencil: u32, push: [*]const u32, rect: *const vk.ClearRect) -> void {
     const d = &cb.*.draw
-    if target >= d.*.targetCount || d.*.views[@intCast(usize, target)] == 0 || rect.*.rect.extent.width == 0 || rect.*.rect.extent.height == 0 { return }
-    const made = clearPipeline(ownerOf(cb), target)
-    if made == 0 {
-        cb.*.failed = true
-        return
-    }
-    const bound = graphics.graphicsOf(made)
     var viewport = vk.Viewport.init()
     viewport.x = @floatFromInt(f32, rect.*.rect.offset.x)
     viewport.y = @floatFromInt(f32, rect.*.rect.offset.y)
     viewport.width = @floatFromInt(f32, rect.*.rect.extent.width)
     viewport.height = @floatFromInt(f32, rect.*.rect.extent.height)
-    viewport.minDepth = 0.0
+    viewport.minDepth = depth
     viewport.maxDepth = 1.0
+    if depthControl != 0 { viewport.maxDepth = depth }
     const none = [4]u32{ 0, 0, 0, 0 }
     d.*.dirty = 0xFFFFFFFF
-    emitState(cb, bound, &viewport, &rect.*.rect, &none, @intCast(u32, 0xF) << @intCast(u5, 4 * target))
+    emitState(cb, bound, &viewport, &rect.*.rect, &none, mask)
+    if depthControl != 0 {
+        if !commands.reserve(cb, 3 + 3 + 4) { return }
+        contextOne(cb, gp.DB_DEPTH_CONTROL, depthControl)
+        contextOne(cb, gp.DB_STENCIL_CONTROL, packets.put(gp.DB_STENCIL_CONTROL__STENCILZPASS, gp.STENCIL_REPLACE_TEST) | packets.put(gp.DB_STENCIL_CONTROL__STENCILZPASS_BF, gp.STENCIL_REPLACE_TEST))
+        const reference = [2]u32{ stencil, stencil }
+        const all = [2]u32{ 0xFF, 0xFF }
+        emitStencil(cb, &reference, &all, &all)
+    }
     commands.emitFlush(cb)
-    // the corners' buffer, the colour's block
+    // the corners' buffer
     var cornersAddress: u64 = 0
     const corners = commands.upload(cb, 32, &cornersAddress)
     if corners == 0 { return }
@@ -655,14 +947,47 @@ fn clearTarget(cb: *CommandBufferObject, target: u32, colour: *const vk.ClearCol
     const savedBytes = d.*.vertexBytes[0]
     d.*.vertexAddress[0] = cornersAddress
     d.*.vertexBytes[0] = 32
-    const colourWords: [*]const u32 = unsafe { @ptrCast([*]const u32, colour) }
-    const ok = emitUserData(cb, bound, 0, colourWords, 16, 0, 0)
+    const sets = [4]u64{ 0, 0, 0, 0 }
+    const ok = emitUserData(cb, bound, &sets, push, 16, 0, 0)
     d.*.vertexAddress[0] = savedAddress
     d.*.vertexBytes[0] = savedBytes
     if !ok { return }
-    emitDraw(cb, false, 4, 0, 1)
+    emitGrouping(cb, bound.*.topology, 2, 1)
+    emitAuto(cb, 4, 1)
     // the application's state again before its next draw
     d.*.dirty = 0xFFFFFFFF
+}
+
+// Target `target` cleared to `colour` in `rect` (a drawn rectangle).
+fn clearTarget(cb: *CommandBufferObject, target: u32, colour: *const vk.ClearColorValue, rect: *const vk.ClearRect) -> void {
+    if target >= 8 || (cb.*.draw.targets >> @intCast(u5, target)) & 1 == 0 || rect.*.rect.extent.width == 0 || rect.*.rect.extent.height == 0 { return }
+    const made = clearPipeline(ownerOf(cb), target)
+    if made == 0 {
+        commands.refuseCommand(cb, "a clear", "its pipeline could not be made")
+        return
+    }
+    const words: [*]const u32 = unsafe { @ptrCast([*]const u32, colour) }
+    clearRectangle(cb, graphics.graphicsOf(made), @intCast(u32, 0xF) << @intCast(u5, 4 * target), 0.0, 0, 0, words, rect)
+}
+
+// The depth and stencil attachment's `aspects` cleared to `value` in
+// `rect`.
+fn clearDepth(cb: *CommandBufferObject, aspects: u32, value: *const vk.ClearDepthStencilValue, rect: *const vk.ClearRect) -> void {
+    if aspects == 0 || rect.*.rect.extent.width == 0 || rect.*.rect.extent.height == 0 { return }
+    const made = clearPipeline(ownerOf(cb), CLEAR_DEPTH)
+    if made == 0 {
+        commands.refuseCommand(cb, "a clear", "its pipeline could not be made")
+        return
+    }
+    const always = 7
+    var control: u32 = 0
+    if (aspects & vk.IMAGE_ASPECT_DEPTH_BIT) != 0 { control |= gp.DB_DEPTH_CONTROL__Z_ENABLE | gp.DB_DEPTH_CONTROL__Z_WRITE_ENABLE | packets.put(gp.DB_DEPTH_CONTROL__ZFUNC, always) }
+    if (aspects & vk.IMAGE_ASPECT_STENCIL_BIT) != 0 { control |= gp.DB_DEPTH_CONTROL__STENCIL_ENABLE | gp.DB_DEPTH_CONTROL__BACKFACE_ENABLE | packets.put(gp.DB_DEPTH_CONTROL__STENCILFUNC, always) | packets.put(gp.DB_DEPTH_CONTROL__STENCILFUNC_BF, always) }
+    const nothingPushed = [4]u32{ 0, 0, 0, 0 }
+    var depth: f32 = 0.0
+    if value.*.depth > 0.0 { depth = value.*.depth }
+    if value.*.depth > 1.0 { depth = 1.0 }
+    clearRectangle(cb, graphics.graphicsOf(made), 0, depth, control, value.*.stencil & 0xFF, &nothingPushed, rect)
 }
 
 pub fn cmdClearAttachments(buffer: vk.CommandBuffer, count: u32, attachments: ?[*]const vk.ClearAttachment, rectCount: u32, rects: ?[*]const vk.ClearRect) -> void {
@@ -677,38 +1002,130 @@ pub fn cmdClearAttachments(buffer: vk.CommandBuffer, count: u32, attachments: ?[
                 clearTarget(cb, a.*.colorAttachment, &a.*.clearValue.color, &rects.?[r])
                 r += 1
             }
+        } else {
+            var r: usize = 0
+            while r < @intCast(usize, rectCount) {
+                clearDepth(cb, a.*.aspectMask & cb.*.draw.aspects, &a.*.clearValue.depthStencil, &rects.?[r])
+                r += 1
+            }
         }
         k += 1
     }
 }
 
 // ---------------------------------------------------------------------------
-// The copy of an image into a buffer
+// Copies and clears of whole images
 
-pub fn cmdCopyImageToBuffer(buffer: vk.CommandBuffer, sourceImage: vk.Image, layout: vk.ImageLayout, targetBuffer: vk.Buffer, count: u32, regions: ?[*]const vk.BufferImageCopy) -> void {
-    const cb = commands.bufferOf(buffer)
-    const img = image.imageOf(sourceImage)
-    const to = memory.bufferOf(targetBuffer)
+// `rows` rows of `bytes` bytes, `sourcePitch` and `targetPitch` bytes from
+// one to the next.
+fn copyRows(cb: *CommandBufferObject, sourceAddress: u64, sourcePitch: u64, targetAddress: u64, targetPitch: u64, bytes: u64, rows: u32) -> void {
+    if bytes == 0 || rows == 0 { return }
+    if (bytes == sourcePitch && bytes == targetPitch) || rows == 1 {
+        commands.copy(cb, sourceAddress, targetAddress, bytes * @intCast(u64, rows))
+        return
+    }
+    var row: u32 = 0
+    while row < rows && !cb.*.failed {
+        commands.copy(cb, sourceAddress + sourcePitch * @intCast(u64, row), targetAddress + targetPitch * @intCast(u64, row), bytes)
+        row += 1
+    }
+}
+
+const TILED: []const u8 = "copies of depth and stencil images are not built"
+
+// Whether an image is one the copies take, else the line and the mark.
+fn copyable(cb: *CommandBufferObject, img: *const image.ImageObject, what: []const u8) -> bool {
+    if !img.*.shape.depth && !img.*.shape.stencil { return true }
+    commands.refuseCommand(cb, what, TILED)
+    return false
+}
+
+// A row's bytes of an image, the address of its pixel (x, y).
+fn rowBytes(img: *const image.ImageObject) -> u64 { return @intCast(u64, img.*.pitch) * @intCast(u64, img.*.shape.bytes) }
+
+fn pixelAt(img: *const image.ImageObject, offset: *const vk.Offset3D) -> u64 { return img.*.address + @intCast(u64, offset.*.y) * rowBytes(img) + @intCast(u64, offset.*.x) * @intCast(u64, img.*.shape.bytes) }
+
+fn copyBetween(cb: *CommandBufferObject, given: vk.Image, bufferHandle: vk.Buffer, count: u32, regions: [*]const vk.BufferImageCopy, intoImage: bool) -> void {
+    const img = image.imageOf(given)
+    if !copyable(cb, img, if intoImage { "vkCmdCopyBufferToImage" } else { "vkCmdCopyImageToBuffer" }) { return }
+    const other = memory.bufferOf(bufferHandle)
     var k: usize = 0
     while k < @intCast(usize, count) {
-        const r = &regions.?[k]
-        const rowLength = if r.*.bufferRowLength == 0 { r.*.imageExtent.width } else { r.*.bufferRowLength }
-        const rowsHeight = if r.*.bufferImageHeight == 0 { r.*.imageExtent.height } else { r.*.bufferImageHeight }
-        _ = rowsHeight
-        var row: u32 = 0
-        while row < r.*.imageExtent.height {
-            const y = @intCast(u64, r.*.imageOffset.y) + @intCast(u64, row)
-            const source = img.*.address + (y * @intCast(u64, img.*.pitch) + @intCast(u64, r.*.imageOffset.x)) * 4
-            const target = to.*.address + r.*.bufferOffset + @intCast(u64, row) * @intCast(u64, rowLength) * 4
-            const bytes = @intCast(u64, r.*.imageExtent.width) * 4
-            if !commands.reserve(cb, 2 + 7 + 7 + 7) { return }
-            const raw = commands.beforeCopy(cb)
-            commands.dmaPacket(cb, 0, source, target, @intCast(u32, bytes) | raw)
-            cb.*.copying = true
-            row += 1
+        const r = &regions[k]
+        const bytes = @intCast(u64, img.*.shape.bytes)
+        const length = if r.*.bufferRowLength == 0 { r.*.imageExtent.width } else { r.*.bufferRowLength }
+        const inBuffer = other.*.address + r.*.bufferOffset
+        const inImage = pixelAt(img, &r.*.imageOffset)
+        const row = @intCast(u64, r.*.imageExtent.width) * bytes
+        if intoImage {
+            copyRows(cb, inBuffer, @intCast(u64, length) * bytes, inImage, rowBytes(img), row, r.*.imageExtent.height)
+        } else {
+            copyRows(cb, inImage, rowBytes(img), inBuffer, @intCast(u64, length) * bytes, row, r.*.imageExtent.height)
         }
         k += 1
     }
+}
+
+pub fn cmdCopyImageToBuffer(buffer: vk.CommandBuffer, sourceImage: vk.Image, layout: vk.ImageLayout, targetBuffer: vk.Buffer, count: u32, regions: ?[*]const vk.BufferImageCopy) -> void {
+    if count != 0 { copyBetween(commands.bufferOf(buffer), sourceImage, targetBuffer, count, regions.?, false) }
+}
+
+pub fn cmdCopyBufferToImage(buffer: vk.CommandBuffer, sourceBuffer: vk.Buffer, targetImage: vk.Image, layout: vk.ImageLayout, count: u32, regions: ?[*]const vk.BufferImageCopy) -> void {
+    if count != 0 { copyBetween(commands.bufferOf(buffer), targetImage, sourceBuffer, count, regions.?, true) }
+}
+
+pub fn cmdCopyImage(buffer: vk.CommandBuffer, sourceImage: vk.Image, sourceLayout: vk.ImageLayout, targetImage: vk.Image, targetLayout: vk.ImageLayout, count: u32, regions: ?[*]const vk.ImageCopy) -> void {
+    const cb = commands.bufferOf(buffer)
+    const from = image.imageOf(sourceImage)
+    const to = image.imageOf(targetImage)
+    if !copyable(cb, from, "vkCmdCopyImage") || !copyable(cb, to, "vkCmdCopyImage") { return }
+    if from.*.shape.bytes != to.*.shape.bytes {
+        commands.refuseCommand(cb, "vkCmdCopyImage", "its images are of pixels of another size")
+        return
+    }
+    var k: usize = 0
+    while k < @intCast(usize, count) {
+        const r = &regions.?[k]
+        copyRows(cb, pixelAt(from, &r.*.srcOffset), rowBytes(from), pixelAt(to, &r.*.dstOffset), rowBytes(to), @intCast(u64, r.*.extent.width) * @intCast(u64, from.*.shape.bytes), r.*.extent.height)
+        k += 1
+    }
+}
+
+// A colour's channel as 8 bits UNORM (the specification's conversion: the
+// nearest of 255ths).
+fn unorm8(value: f32) -> u32 {
+    if !(value > 0.0) { return 0 }
+    if value >= 1.0 { return 255 }
+    return @intFromFloat(u32, value * 255.0 + 0.5)
+}
+
+pub fn cmdClearColorImage(buffer: vk.CommandBuffer, given: vk.Image, layout: vk.ImageLayout, colour: *const vk.ClearColorValue, count: u32, ranges: ?[*]const vk.ImageSubresourceRange) -> void {
+    const cb = commands.bufferOf(buffer)
+    const img = image.imageOf(given)
+    if count == 0 || !copyable(cb, img, "vkCmdClearColorImage") { return }
+    const r = unorm8(colour.*.float32[0])
+    const g = unorm8(colour.*.float32[1])
+    const b = unorm8(colour.*.float32[2])
+    const a = unorm8(colour.*.float32[3])
+    var word = r * 0x01010101
+    if img.*.shape.bytes == 2 { word = (r | g << 8) * 0x00010001 }
+    if img.*.shape.bytes == 4 { word = if img.*.shape.swap == gp.SWAP_ALT { b | g << 8 | r << 16 | a << 24 } else { r | g << 8 | b << 16 | a << 24 } }
+    // (The image's bytes are a multiple of 256: image.mlx.)
+    commands.fill(cb, img.*.address, img.*.size, word)
+}
+
+pub fn cmdClearDepthStencilImage(buffer: vk.CommandBuffer, given: vk.Image, layout: vk.ImageLayout, value: *const vk.ClearDepthStencilValue, count: u32, ranges: ?[*]const vk.ImageSubresourceRange) -> void {
+    const cb = commands.bufferOf(buffer)
+    const img = image.imageOf(given)
+    var aspects: u32 = 0
+    var k: usize = 0
+    while k < @intCast(usize, count) {
+        aspects |= ranges.?[k].aspectMask
+        k += 1
+    }
+    const depthBytes = if img.*.shape.stencil { img.*.stencilAt } else { img.*.size }
+    if img.*.shape.depth && (aspects & vk.IMAGE_ASPECT_DEPTH_BIT) != 0 { commands.fill(cb, img.*.address, depthBytes, floatWord(value.*.depth)) }
+    if img.*.shape.stencil && (aspects & vk.IMAGE_ASPECT_STENCIL_BIT) != 0 { commands.fill(cb, img.*.address + img.*.stencilAt, img.*.size - img.*.stencilAt, (value.*.stencil & 0xFF) * 0x01010101) }
 }
 
 // ---------------------------------------------------------------------------

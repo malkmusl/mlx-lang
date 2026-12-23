@@ -386,8 +386,9 @@ mlx-cc compiles both as released now:
   (Ganesh over ANGLE is not trivial here: WebKit's GPU painting engine is
   SkiaPaintingEngine.cpp's atlases and per-thread GL contexts); WebGL
   canvases are textures shared with the compositor (no read back). The
-  CPU's compositor stays for no Vulkan device, `MLX_COMPOSITING=cpu` and
-  Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
+  CPU's compositor stays for no Vulkan device (there the card's compute
+  kernels compose first: "Compositing on the card without a graphics
+  ring"), `MLX_COMPOSITING=cpu` and Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
   measured; ms of the compositor's frame from `MLX_TRACE_COMPOSITOR`,
   busy samples of mlx-profile from 8 s on, CPU's then GPU's): the
   animation of check_voyager.sh's scenario 23 at 60 frames a second both
@@ -806,8 +807,26 @@ Since M8 accelerated compositing is on (`MlxLayerTreeHost::configure`:
 accelerated compositing, forced compositing mode, fixed position layers,
 asynchronous frame and overflow scrolling, damage propagation), on the
 GPU since its third part ("On the GPU" below), on any Vulkan device
-(software ones too), on the CPU where there is none or when asked. What WebKit has for it, and what the
-port takes:
+(software ones too), where there is none by the card's compute kernels
+("Compositing on the card without a graphics ring"), and on the CPU where
+there is no card either, or when asked.
+
+**The GPU given up.** Our own driver for the RX 580 is new, so with it the
+compositor first draws a picture of everything it draws with and holds it
+against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
+for every driver, `=0` for none). A wrong picture, a GL error in a frame,
+or a device that is lost gives the GPU up for the process, with one line
+(`webkit: the GPU is given up, pages are composed on the CPU from here on:
+...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
+its state over once, so the layers of every frame of the page are made anew
+(`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
+until the CPU's first. ANGLE's display is made without its clean-up thread
+(`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
+the first to see the loss. A frame presented directly copies only what
+changed into the window's buffer when that holds the frame before.
+tools/check_voyager_driver.sh runs all of it on Linux.
+
+What WebKit has for compositing, and what the port takes:
 
 - **The layers: WebKit's coordinated graphics, as they are.**
   `GraphicsLayerCoordinated`, `CoordinatedPlatformLayer` (a layer's state
@@ -1100,6 +1119,97 @@ M4). Skia is to be built for the port without its codecs and encoders
 (lists/skia-mlx.txt, M4), so that Skia needs no image library at all; M2
 links webkit-skia's libSkia.a as it is, whose codecs the port's sources
 do not reach.
+
+### Compositing on the card without a graphics ring
+
+A card whose graphics ring is not given to programs, or whose graphics were
+given up, still has its compute rings: the desktop's programs draw their
+windows on them every day (std.gpu, projects/desktop/shared). A page's
+frames are composed there too, the second choice:
+
+1. ANGLE on a Vulkan device with graphics ("Compositing");
+2. the card canvas: `port/embed/MlxCardCanvas.cpp`, and in
+   libmlxwebport.so `port/mlx/card` (its C ABI: `port/MlxWebCard.h`);
+3. the CPU.
+
+`MLX_COMPOSITING=gpu|card|cpu`, Voyager's `--compositing=gpu|card|cpu`, asks
+for one of them. By itself the canvas takes only a card (not a driver of the
+processor's, lavapipe: the kernels on it are slower than Skia; asked for, it
+takes that too, which is how it is tested). On brixOS its device is our own
+driver, offered inside libmlxwebport.so (`card/offer.brixos.mlx`), and
+desktop.conf's `canvas = cpu` keeps it off with the programs' windows.
+
+**How a frame comes to be.** `SkiaCompositingLayer` paints the layers as for
+the CPU, onto a canvas that draws nothing (`MlxCardRecorder`): it writes
+down what the card can do and, beside it, a picture of all of it. The
+painter (`card/painter.mlx`) keeps every tile in the card's memory under its
+image's id; a tile painted again in part uploads those rows only. A frame is
+one submit of three kernels (`card/kernels.mlx`, whole numbers only):
+
+- the *sprite*: a rectangle of whole pixels, copied, laid over, faded, or
+  one colour, by the products and shifts of Skia's own blitters, so equal to
+  the CPU's to the bit;
+- the *quad*: an image scaled, turned or sheared, sampled between four
+  pixels, with a colour matrix, the coverage of its edges and a mask (a
+  rounded or turned clip, its coverage drawn by Skia);
+- the *blur*: three boxes in each direction (not used by the pages yet: see
+  below).
+
+What lies wholly under later opaque tiles is not painted. Only the damage
+is, and the card writes it into the host's frame itself, whose pages it
+imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
+asleep. The main thread never waits for the card: its take of a frame copies
+into the window's buffer what that one of the two buffers lacks of the page
+(`MlxLayerTreeHost::takeFrame`; the panel leaves the page's part alone,
+`std.ui.host.keepsPart`).
+
+**What it does not know** goes to the CPU, the whole frame, from the picture
+written down; the reasons are counted, the first, tenth, hundredth... said:
+`compositing on the processor for 10 frames so far: the card canvas does not
+know a perspective`, the only one that the pages below show. Filters, a
+backdrop's blur, masks and groups under an opacity are painted by Skia into
+surfaces as before; those go up as images and are composed on the card.
+
+**What keeps it honest.** The painter draws a test picture before anything
+else and compares it word by word. The first two frames of each size, and
+the first with each new kind of drawing, are painted by the CPU as well,
+shown as the CPU made them, and compared: sprites must be equal, sampled
+pixels within 3, edges within 12, and a hard edge at an angle may put single
+pixels on the other side (Skia cuts an edge's corners to 64ths of a pixel).
+A difference, an error of the device or a frame that does not end turns the
+canvas off for the process with one line, `compositing on the processor from
+here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
+is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
+wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
+sprites, quads, uploads, submits, dispatches, groups and times.
+
+**Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
+times of the processor on the painting thread for one frame (two runs each
+of the first, on a busy machine):
+
+| | the CPU's compositor | the card canvas |
+| --- | --- | --- |
+| a long page scrolled | 7.2 and 8.7 ms | 2.9 and 4.0 ms |
+| three layers of 600x400 moved, turned, faded | 15.3 ms | 1.6 ms |
+| the long page scrolled under a bar with a blurred backdrop | 17.8 ms | 14.8 ms |
+
+Such a scrolled frame is 78 tiles: 1 submit, 79 dispatches, 118,170 groups
+of 64 pixels (half of them the copy into the host's pages), and 0 to 7,240
+KB uploaded (3,620 for each row of tiles that is new; 18,185 for the first
+frame).
+The animated one uploads nothing. How long the RX 580 takes for it is not
+known here; lavapipe's time (100 to 300 ms) says nothing of it.
+
+**Checked** by tools/check_webkit_mlx_card.sh (every page of the paint check,
+of tests/card and of the compositing check, against the CPU's pictures; with
+`--card host` through our own driver on the model of the card, and devices
+lost), by hand in Voyager's window (its pictures while the long page and the
+one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
+the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
+
+Open: a blur of the card's (the kernel is there; Skia's intermediate
+surfaces would have to become surfaces of the card), perspective, and the
+window's own pages as the target.
 
 ### WebGL
 
