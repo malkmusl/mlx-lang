@@ -6,9 +6,10 @@
 # elements (data-dark) what is demanded there, a text's contrast, a card
 # lighter than its ground, a photo's pixels kept, a logo still seen. A
 # page with a demand not met fails, printed with what was found; spy.html
-# looks for traces of the dark mode in what a script can read. Before the
-# pages the rules they rest on, without WebCore: colors.sh and images.sh
-# there.
+# looks for traces of the dark mode in what a script can read. Each page is
+# painted twice, composed on the GPU as Voyager does and on the processor
+# (MLX_COMPOSITING set: that one alone). Before the pages the rules they
+# rest on, without WebCore: colors.sh and images.sh there.
 #
 #   tools/check_webkit_mlx_dark.sh [--no-build] [-j N] [--program PROGRAM]
 #                                  [--toolchain DIR] [--keep DIR] [PAGE...]
@@ -66,11 +67,16 @@ if [[ ${#chosen[@]} -eq 0 ]]; then
     done
 fi
 mkdir -p "$work/home"
-for file in "$pages"/*.html; do
-    name=$(basename "$file" .html)
-    if [[ ${#chosen[@]} -gt 0 ]] && [[ ! " ${chosen[*]} " == *" $name "* ]]; then continue; fi
+compositors=(gpu cpu)
+[[ -n "${MLX_COMPOSITING:-}" ]] && compositors=("$MLX_COMPOSITING")
+for file in "$pages"/*.html; do for compositor in "${compositors[@]}"; do
+    page=$(basename "$file" .html)
+    if [[ ${#chosen[@]} -gt 0 ]] && [[ ! " ${chosen[*]} " == *" $page "* ]]; then continue; fi
+    name=$page-$compositor
     status=0
-    env -i HOME="$work/home" PATH="$PATH" ${MLX_COMPOSITING:+MLX_COMPOSITING="$MLX_COMPOSITING"} timeout 300 "$program" --size 800x600 --dark --force-dark \
+    variable=()
+    [[ $compositor == gpu ]] || variable=(MLX_COMPOSITING="$compositor")
+    env -i HOME="$work/home" PATH="$PATH" "${variable[@]}" timeout 300 "$program" --size 800x600 --dark --force-dark \
         --png-before "$work/$name-before.png" --png "$work/$name.png" --evaluate "$pages/collect.js" "$work/$name.runs" \
         "$repo_root/$file" > /dev/null 2> "$work/$name.log" || status=$?
     if [[ $status -ne 0 ]]; then
@@ -90,9 +96,9 @@ for file in "$pages"/*.html; do
         echo "FAIL $name:"
         grep -v "^ok" "$work/$name.check" | sed 's/^/     /'
     fi
-done
+done; done
 
 [[ $passed -gt 0 || $failed -gt 0 ]] || fail "no such page in $pages"
-echo "check_webkit_mlx_dark.sh: $passed pages pass, $met demands met, $failed failed"
+echo "check_webkit_mlx_dark.sh: $passed of the pages' pictures pass, $met demands met, $failed failed"
 [[ $failed -eq 0 ]] || fail "something is not darkened as it is to be"
 echo "check_webkit_mlx_dark.sh: all checks passed"
