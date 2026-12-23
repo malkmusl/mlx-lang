@@ -462,6 +462,8 @@ static bool gpuPassesTrial(char* why, size_t size)
     passed = MlxGPUTrial::run(found, sizeof(found));
     if (!passed)
         snprintf(why, size, "its trial picture failed: %s", found);
+    else if (mlxGPUDriverIsOurs())
+        mlxSayOfGPU("compositor: the GPU's trial picture is right, pages are composed on the GPU by our own driver");
     else if (getenv("MLX_TRACE_COMPOSITOR"))
         fprintf(stderr, "compositor: the GPU's trial picture is right\n");
     return passed;

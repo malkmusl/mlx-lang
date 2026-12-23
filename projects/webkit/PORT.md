@@ -822,7 +822,10 @@ its state over once, so the layers of every frame of the page are made anew
 (`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
 until the CPU's first. ANGLE's display is made without its clean-up thread
 (`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
-the first to see the loss. A frame presented directly copies only what
+the first to see the loss. Both verdicts, the trial's and this one, are on
+standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
+`mlxweb_card_note`): that log is what is read of a boot. A frame presented
+directly copies only what
 changed into the window's buffer when that holds the frame before.
 tools/check_voyager_driver.sh runs all of it on Linux.
 
