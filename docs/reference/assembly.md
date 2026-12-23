@@ -4,10 +4,6 @@
 (every rule, every message). **Source test:** `921_asm_page_runtime.mlx`
 holds the examples of this page and runs them.
 
-> **State:** this is the language as it is decided. The compiler does not
-> take `@asm` yet; this note and the spec's `implemented="no"` go when it
-> does, and the tests named here come with it.
-
 `@asm` puts the processor's own instructions into a function. The compiler
 assembles them itself, and it knows what every instruction reads and
 writes: forget a register, a result or a `pop`, and the compile fails at
@@ -375,7 +371,7 @@ level.
 | `tests/903_asm_barrier_runtime.mlx` | stores before, loads after, two equal texts, a result nobody reads |
 | `tests/904_asm_escape_runtime.mlx` | what becomes of an address a text is given |
 | `tests/905_asm_copies_runtime.mlx` | labels in inline functions, generic instances, `defer`, loops |
-| `tests/906_asm_symbols_runtime.mlx` | `symbol`: constants, variables, functions, addends |
+| `tests/906_asm_symbols_runtime.mlx` | `symbol`: constants, variables, functions, addends, another module's (`tests/support/asm_other.mlx`) |
 | `tests/907_asm_shared_object_runtime.mlx` | a shared object and plugins (with `tests/support/asm_shared_object.mlx`) |
 | `tests/908_asm_arena_runtime.mlx`, `tests/909_asm_arena_signal_runtime.mlx` | `r14` and `r15`: values, thread-local variables, threads, signals during the text |
 | `tests/910_asm_crash_line_runtime.mlx` | the line of the text in a crash report |

@@ -28,6 +28,7 @@ cd "$repo_root"
 levels=0
 if [[ ${1:-} == --levels ]]; then levels=1; shift; fi
 compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
+if [[ ! -x $compiler ]]; then echo "run_inline_assembly.sh: no compiler at $compiler"; exit 2; fi
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 failures=0
