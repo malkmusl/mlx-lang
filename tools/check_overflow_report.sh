@@ -66,8 +66,22 @@ said 17:spill 21
 said 26:often 30
 said 37:main 44
 said 37:main 46
-[[ $(wc -l < "$work/goes_on.err") -eq 5 ]] || fail "more is said than the five places" "$work/goes_on.err"
-echo "ok   --wide-overflow=report: the program goes on, wrapped, and each of its five places is said once"
+said 37:main 50
+[[ $(wc -l < "$work/goes_on.err") -eq 6 ]] || fail "more is said than the six places" "$work/goes_on.err"
+echo "ok   --wide-overflow=report: the program goes on, wrapped, and each of its six places is said once (the smallest value / -1 among them)"
+
+# The kernel's own report (projects/brix/kernel/overflow.mlx), on the
+# host: through the compiler's calls, and called by hand.
+"$compiler" --quiet --wide-overflow=report tests/796_kernel_overflow_report_runtime.mlx -o "$work/kernel_report"
+for argument in overflow ""; do
+    set +e
+    "$work/kernel_report" $argument > "$work/kernel_report.out" 2>&1
+    status=$?
+    set -e
+    [[ $status -eq 13 ]] || fail "the kernel's report (tests/796_kernel_overflow_report_runtime.mlx $argument) exited $status, not 13" "$work/kernel_report.out"
+    [[ ! -s "$work/kernel_report.out" ]] || fail "the kernel's report wrote outside its log" "$work/kernel_report.out"
+done
+echo "ok   the kernel's report: each place a line in its log, once; the 65th and later in one line; logOnly's switch untouched"
 
 cat > "$work/silent.mlx" <<'PROGRAM'
 var big: u64 = 0xffffffffffffffff // (per run)
