@@ -271,7 +271,7 @@ struct Frame {
 };
 
 struct Draw {
-    int record;
+    int record { none };
     int ground { none };
     int group { none };
     int note { none };
@@ -281,7 +281,7 @@ struct Draw {
     // is the rim of, painted just after.
     int shadow { none };
     int rimOf { none };
-    Kind kind;
+    Kind kind { Kind::Area };
     bool translucent { false };
     // Ends at the recording's edge, so it may go on in the layer (a fill is
     // cut to what is painted again); and: goes on, it is known how far.
@@ -310,18 +310,18 @@ struct Draw {
     // Where it shows (the recording's pixels) and where in it not, where its
     // ground was looked for, and its whole size in CSS pixels (a text's: of
     // the font).
-    SkRect area;
+    SkRect area { SkRect::MakeEmpty() };
     SkRect hole { SkRect::MakeEmpty() };
-    SkPoint middle;
+    SkPoint middle { 0, 0 };
     float width { 0 };
     float height { 0 };
     // A text's first word and last.
     float starts { 0 };
     float ends { 0 };
-    SkColor4f color;
+    SkColor4f color { SkColors::kTransparent };
     // As seen (opaque), before and now: what it is as a ground.
-    SkColor4f author;
-    SkColor4f shown;
+    SkColor4f author { SkColors::kTransparent };
+    SkColor4f shown { SkColors::kTransparent };
     // What lies on it.
     unsigned texts { 0 };
     unsigned lines { 0 };
@@ -976,8 +976,9 @@ bool Pass::special(const SkPaint& paint, const SkRect& local)
             shadow.group = m_state.group;
             shadow.note = m_note;
             shadow.hole = box;
-            if (!shadow.area.isEmpty()) {
-                shadow.ground = groundAt(shadow.area.centerX(), shadow.area.centerY());
+            if (shadow.area.intersect(m_bounds)) {
+                shadow.middle = { shadow.area.centerX(), shadow.area.centerY() };
+                shadow.ground = groundAt(shadow.middle.fX, shadow.middle.fY);
                 m_draws.push_back(shadow);
             }
         }
