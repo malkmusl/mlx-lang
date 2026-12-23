@@ -1,0 +1,534 @@
+// std.crypto's two implementations against each other: what the processor
+// does itself (std.crypto.machine) and the Mlx code beside it, which
+// other processors run.
+//
+//   - published numbers with both: a million letters a through every hash
+//     (FIPS 180), RFC 6979's signatures on P-256 and P-384 (A.2.5, A.2.6),
+//     made and verified;
+//   - signatures made so that verifying meets what the formulas of a
+//     curve must treat apart: the two products equal (a doubling), opposite
+//     (infinity, refused), and with r and s of 0, n and n + 1;
+//   - hashes, HMAC, AES, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519 and
+//     the three curves on made-up keys and texts of lengths around every
+//     block's edge: the same bytes from both, with each of the
+//     processor's features alone too; a tag with a bit changed refused;
+//   - twelve threads at once, more than there are areas;
+//   - nothing kept: the memory after thousands of operations (Linux).
+//
+// tools/check_crypto.sh asks far more, against another implementation and
+// Project Wycheproof's vectors. Exits 13 when every check holds, else the
+// number of the first that failed.
+const std = @import("std")
+const builtin = @import("builtin")
+const aes = @import("std.aes")
+const base64 = @import("std.base64")
+const chacha = @import("std.crypto.chacha")
+const curve25519 = @import("std.crypto.curve25519")
+const ecc = @import("std.crypto.ecc")
+const gcm = @import("std.crypto.gcm")
+const hash = @import("std.crypto.hash")
+const machine = @import("std.crypto.machine")
+const thread = @import("std.thread")
+
+const EVERYTHING: u32 = 15
+
+const D256 = "c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721"
+const Q256 = "0460fed4ba255a9d31c961eb74c6356d68c049b8923b61fa6ce669622e60f29fb67903fe1008b8bc99a41ae9e95628bc64f2f1b20c2d7e9f5177a3c294d4462299"
+const K256 = "a6e3c57dd01abe90086538398355dd4c3b17aa873382b0f24d6129493d8aad60"
+const S256 = "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+const N256 = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551"
+const D384 = "6b9d3dad2e1b8c1c05b19875b6659f4de23c3b667bf297ba9aa47740787137d896d5724e4c70a825f872c9ea60d2edf5"
+const Q384 = "04ec3a4e415b4e19a4568618029f427fa5da9a8bc4ae92e02e06aae5286b300c64def8f0ea9055866064a254515480bc138015d9b72d7d57244ea8ef9ac0c621896708a59367f9dfb9f54ca84b3f1c9db1288b231c3ae0d4fe7344fd2533264720"
+const K384 = "94ed910d1a099dad3254e9242ae85abde4ba15168eaf0ca87a555fd56d10fbca2907e3e83ba95368623b8c4686915cf9"
+const S384 = "94edbb92a5ecb8aad4736e56c691916b3f88140666ce9fa73d64c4ea95ad133c81a648152e44acf96e36dd1e80fabe4699ef4aeb15f178cea1fe40db2603138f130e740a19624526203b6351d0a3a94fa329c145786e679e7b82c71a38628ac8"
+const N384 = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+
+const Bytes = struct { bytes: [512]u8 }
+
+inline fn at(of: *Bytes) -> [*]u8 { return &of.*.bytes }
+
+fn unhex(text: []const u8, out: [*]u8) -> void { _ = base64.hexDecode(text, out) }
+
+fn isHex(bytes: [*]const u8, hex: []const u8) -> bool {
+    var expected: Bytes = undefined
+    unhex(hex, at(&expected))
+    return hash.equal(bytes, at(&expected), hex.length / 2)
+}
+
+// Made-up bytes, the same in every run.
+fn madeUp(seed: u64, out: [*]u8, length: usize) -> void {
+    var state = seed *% 0x9e3779b97f4a7c15 +% 0x632be59bd9b4e019
+    var index: usize = 0
+    while index < length {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        out[index] = @intCast(u8, (state >> 24) & 255)
+        index += 1
+    }
+}
+
+fn algorithmOf(index: usize) -> hash.Algorithm {
+    if index == 0 { return hash.Algorithm.sha1 }
+    if index == 1 { return hash.Algorithm.sha256 }
+    if index == 2 { return hash.Algorithm.sha384 }
+    return hash.Algorithm.sha512
+}
+
+// The four digests behind each other.
+const MILLION = "34aa973cd4c4daa4f61eeb2bdbad27316534016fcdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd09d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"
+
+// A million letters a, handed over in pieces of every length up to 999.
+fn million() -> bool {
+    var text: [999]u8 = undefined
+    const letters: [*]u8 = &text
+    var index: usize = 0
+    while index < 999 {
+        letters[index] = 97
+        index += 1
+    }
+    var from: usize = 0
+    index = 0
+    while index < 4 {
+        const algorithm = algorithmOf(index)
+        var hashing: hash.Hash = undefined
+        var digest: Bytes = undefined
+        hash.init(&hashing, algorithm)
+        var left: usize = 1000000
+        var piece: usize = 1
+        while left > 0 {
+            const now = if piece < left { piece } else { left }
+            hash.absorb(&hashing, letters, now)
+            left -= now
+            piece = piece % 999 + 1
+        }
+        hash.finish(&hashing, at(&digest))
+        const size = hash.digestLength(algorithm)
+        if !isHex(at(&digest), MILLION[from..from + 2 * size]) { return false }
+        from += 2 * size
+        index += 1
+    }
+    return true
+}
+
+const Known = struct {
+    curve: ecc.CurveName
+    algorithm: hash.Algorithm
+    size: usize
+    d: []const u8
+    q: []const u8
+    k: []const u8
+    rs: []const u8
+    n: []const u8
+}
+
+// RFC 6979's signature of "sample", and what must not hold beside it.
+fn known(of: *const Known) -> bool {
+    const size = of.*.size
+    var curve: ecc.Curve = undefined
+    ecc.curveInit(&curve, of.*.curve)
+    var d: Bytes = undefined
+    var key: Bytes = undefined
+    var k: Bytes = undefined
+    var rs: Bytes = undefined
+    var n: Bytes = undefined
+    var digest: Bytes = undefined
+    var made: Bytes = undefined
+    unhex(of.*.d, at(&d))
+    unhex(of.*.k, at(&k))
+    unhex(of.*.rs, at(&rs))
+    unhex(of.*.n, at(&n))
+    hash.digest(of.*.algorithm, "sample", at(&digest))
+    if !ecc.publicKey(&curve, at(&d), at(&key)) || !isHex(at(&key), of.*.q) { return false }
+    if !ecc.ecdsaSignWith(&curve, at(&d), at(&digest), size, at(&k), at(&made), at(&made) + size) { return false }
+    if !isHex(at(&made), of.*.rs) { return false }
+    if !verifies(&curve, &key, &digest, &rs) { return false }
+    // Every byte of the signature, the key and the digest counts.
+    var index: usize = 0
+    while index < 4 * size + 1 {
+        const which = if index < 2 * size { &rs } else { &key }
+        const place = if index < 2 * size { index } else { index - 2 * size + 1 }
+        if place <= 2 * size {
+            at(which)[place] ^= @intCast(u8, 1 << (index % 8))
+            if verifies(&curve, &key, &digest, &rs) { return false }
+            at(which)[place] ^= @intCast(u8, 1 << (index % 8))
+        }
+        index += 7
+    }
+    // r or s of 0, n and n + 1.
+    var side: usize = 0
+    while side < 2 {
+        var kept: Bytes = undefined
+        copy(at(&kept), at(&rs) + side * size, size)
+        const place = at(&rs) + side * size
+        index = 0
+        while index < size {
+            place[index] = 0
+            index += 1
+        }
+        if verifies(&curve, &key, &digest, &rs) { return false }
+        copy(place, at(&n), size)
+        if verifies(&curve, &key, &digest, &rs) { return false }
+        // (Both orders end in an odd byte below 255.)
+        place[size - 1] += 1
+        if verifies(&curve, &key, &digest, &rs) { return false }
+        copy(place, at(&kept), size)
+        side += 1
+    }
+    if !verifies(&curve, &key, &digest, &rs) { return false }
+    return corners(&curve, &n)
+}
+
+fn copy(to: [*]u8, from: [*]const u8, length: usize) -> void {
+    var index: usize = 0
+    while index < length {
+        to[index] = from[index]
+        index += 1
+    }
+}
+
+fn verifies(curve: *ecc.Curve, key: *Bytes, digest: *Bytes, rs: *Bytes) -> bool {
+    const size = curve.*.size
+    return ecc.ecdsaVerify(curve, at(key), 1 + 2 * size, at(digest), size, at(rs), size, at(rs) + size, size)
+}
+
+// out = n - a, big-endian.
+fn negative(out: [*]u8, n: *Bytes, a: [*]const u8, size: usize) -> void {
+    var borrow: i32 = 0
+    var index = size
+    while index > 0 {
+        index -= 1
+        const left = @intCast(i32, at(n)[index]) - @intCast(i32, a[index]) - borrow
+        borrow = if left < 0 { 1 } else { 0 }
+        out[index] = @intCast(u8, left + borrow * 256)
+    }
+}
+
+// With the key G and r = s = e, both products are G and their sum, 2 G,
+// is a doubling: it verifies when r is 2 G's x. With e = -r the products
+// are opposite whatever r is, and so they are with the key -G and e = r.
+fn corners(curve: *ecc.Curve, n: *Bytes) -> bool {
+    const size = curve.*.size
+    var one: Bytes = undefined
+    var key: Bytes = undefined
+    var twice: Bytes = undefined
+    var rs: Bytes = undefined
+    var digest: Bytes = undefined
+    var index: usize = 0
+    while index < size {
+        at(&one)[index] = 0
+        index += 1
+    }
+    at(&one)[size - 1] = 1
+    if !ecc.publicKey(curve, at(&one), at(&key)) { return false }
+    at(&one)[size - 1] = 2
+    if !ecc.publicKey(curve, at(&one), at(&twice)) { return false }
+    // (2 G's x is below n on all of them.)
+    copy(at(&rs), at(&twice) + 1, size)
+    copy(at(&rs) + size, at(&twice) + 1, size)
+    copy(at(&digest), at(&twice) + 1, size)
+    if !verifies(curve, &key, &digest, &rs) { return false }
+    negative(at(&digest), n, at(&rs), size)
+    if verifies(curve, &key, &digest, &rs) { return false }
+    // n - 1 times G is -G.
+    at(&one)[size - 1] = 1
+    var opposite: Bytes = undefined
+    negative(at(&opposite), n, at(&one), size)
+    var minus: Bytes = undefined
+    if !ecc.publicKey(curve, at(&opposite), at(&minus)) { return false }
+    if !hash.equal(at(&minus), at(&key), 1 + size) || hash.equal(at(&minus), at(&key), 1 + 2 * size) { return false }
+    copy(at(&digest), at(&rs), size)
+    if verifies(curve, &minus, &digest, &rs) { return false }
+    // The secret -1 times G is G's x, as 1's.
+    var shared: Bytes = undefined
+    if !ecc.ecdh(curve, at(&opposite), at(&key), 1 + 2 * size, at(&shared)) || !hash.equal(at(&shared), at(&key) + 1, size) { return false }
+    // 0 and n are no secrets, and G with another y is no point.
+    if ecc.ecdh(curve, at(n), at(&key), 1 + 2 * size, at(&shared)) { return false }
+    at(&key)[2 * size] ^= 1
+    return !ecc.ecdh(curve, at(&one), at(&key), 1 + 2 * size, at(&shared))
+}
+
+fn published() -> bool {
+    if !million() { return false }
+    const first = Known.{ .curve = ecc.CurveName.p256, .algorithm = hash.Algorithm.sha256, .size = 32, .d = D256, .q = Q256, .k = K256, .rs = S256, .n = N256 }
+    const second = Known.{ .curve = ecc.CurveName.p384, .algorithm = hash.Algorithm.sha384, .size = 48, .d = D384, .q = Q384, .k = K384, .rs = S384, .n = N384 }
+    return known(&first) && known(&second)
+}
+
+// ---------------------------------------------------------------------------
+// The same questions to both.
+
+const ANSWER: usize = 4400
+const TEXT: usize = 2048
+
+const Room = struct {
+    text: [2048]u8
+    answer: [4400]u8
+    other: [4400]u8
+}
+
+// The symmetric parts on a text of `length` bytes that begins at `skew`:
+// digests, a MAC, sealed texts and their tags behind each other in `out`;
+// false when what was sealed does not open, or opens with a bit changed.
+fn symmetric(text: [*]const u8, length: usize, out: [*]u8) -> bool {
+    var place: usize = 0
+    var index: usize = 0
+    while index < 4 {
+        hash.digest(algorithmOf(index), text[0..length], out + place)
+        place += 64
+        hash.hmac(algorithmOf(index), text[0..length % 200], text[0..length], out + place)
+        place += 64
+        index += 1
+    }
+    var opened: [1536]u8 = undefined
+    const plain: [*]u8 = &opened
+    // Keys of 16, 24 and 32 bytes, nonces of 12 and of other lengths.
+    const size = length % 1200
+    var cipher: gcm.Gcm = undefined
+    if !gcm.init(&cipher, text, 16 + 8 * (length % 3)) { return false }
+    const nonce = if length % 2 == 0 { 12 } else { 1 + length % 40 }
+    const aad = length % 77
+    if !gcm.sealIv(&cipher, text[0..nonce], text[0..aad], text, size, out + place, out + place + size, 16) { return false }
+    if !gcm.openIv(&cipher, text[0..nonce], text[0..aad], out + place, size, out + place + size, 16, plain) || !hash.equal(plain, text, size) { return false }
+    const turned = @intCast(u8, 1 << (length % 8))
+    out[place + length % (size + 16)] ^= turned
+    if gcm.openIv(&cipher, text[0..nonce], text[0..aad], out + place, size, out + place + size, 16, plain) { return false }
+    out[place + length % (size + 16)] ^= turned
+    gcm.finish(&cipher)
+    place += size + 16
+    chacha.seal(text, text + 32, text[0..aad], text, size, out + place, out + place + size)
+    if !chacha.open(text, text + 32, text[0..aad], out + place, size, out + place + size, plain) || !hash.equal(plain, text, size) { return false }
+    out[place + length % (size + 16)] ^= turned
+    if chacha.open(text, text + 32, text[0..aad], out + place, size, out + place + size, plain) { return false }
+    out[place + length % (size + 16)] ^= turned
+    place += size + 16
+    // Blocks one after the other, and back.
+    var blocks: aes.Aes = undefined
+    if !aes.aesInit(&blocks, text, 16 + 8 * (length % 3)) { return false }
+    const count = length % 21
+    copy(out + place, text, count * 16)
+    aes.aesEncryptBlocks(&blocks, out + place, count)
+    copy(plain, out + place, count * 16)
+    aes.aesDecryptBlocks(&blocks, plain, count)
+    aes.aesFinish(&blocks)
+    if !hash.equal(plain, text, count * 16) { return false }
+    place += count * 16
+    while place < ANSWER {
+        out[place] = 0
+        place += 1
+    }
+    return true
+}
+
+// Keys, secrets and signatures with the numbers at `text`.
+fn asymmetric(text: [*]const u8, which: usize, out: [*]u8) -> bool {
+    var place: usize = 0
+    curve25519.x25519Base(text, out)
+    if !curve25519.x25519Shared(text, text + 32, out + 32) { return false }
+    curve25519.ed25519Public(text, out + 64)
+    curve25519.ed25519Sign(text, text[0..which * 40], out + 96)
+    if !curve25519.ed25519Verify(out + 64, text[0..which * 40], out + 96) { return false }
+    out[96 + which % 64] ^= 1
+    if curve25519.ed25519Verify(out + 64, text[0..which * 40], out + 96) { return false }
+    out[96 + which % 64] ^= 1
+    place = 160
+    var curve: ecc.Curve = undefined
+    var name = ecc.CurveName.p256
+    if which % 2 == 1 { name = ecc.CurveName.p384 }
+    if which % 8 == 7 { name = ecc.CurveName.p521 }
+    ecc.curveInit(&curve, name)
+    const size = curve.size
+    // (A first byte of 0 keeps them below the order.)
+    var secret: Bytes = undefined
+    var other: Bytes = undefined
+    copy(at(&secret), text, size)
+    copy(at(&other), text + 100, size)
+    at(&secret)[0] = 0
+    at(&other)[0] = 0
+    if !ecc.publicKey(&curve, at(&secret), out + place) { return false }
+    if !ecc.ecdh(&curve, at(&other), out + place, 1 + 2 * size, out + place + 200) { return false }
+    if !ecc.ecdsaSignWith(&curve, at(&secret), text + 200, 32, at(&other), out + place + 300, out + place + 300 + size) { return false }
+    if !ecc.ecdsaVerify(&curve, out + place, 1 + 2 * size, text + 200, 32, out + place + 300, size, out + place + 300 + size, size) { return false }
+    place += 300 + 2 * size
+    return true
+}
+
+fn wipe(bytes: [*]u8) -> void {
+    var index: usize = 0
+    while index < ANSWER {
+        bytes[index] = 0
+        index += 1
+    }
+}
+
+fn bothWays() -> u8 {
+    const room: *Room = unsafe { @ptrCast(*Room, std.heap.allocator().alloc(@sizeOf(Room), 16).?) }
+    const text: [*]u8 = &room.*.text
+    const answer: [*]u8 = &room.*.answer
+    const other: [*]u8 = &room.*.other
+    // With each feature alone, with none and with all.
+    const sets: [7]u32 = [7]u32{ machine.WORDS, machine.SHUFFLE, machine.AES, machine.SHA, machine.AES | machine.SHA, 0, EVERYTHING }
+    var length: usize = 0
+    var round: usize = 0
+    while length < 1500 {
+        madeUp(@intCast(u64, length), text, TEXT)
+        // (The text at every distance from a word's edge.)
+        const from = text + length % 16
+        wipe(answer)
+        machine.limit(EVERYTHING)
+        if !symmetric(from, length, answer) { return 20 }
+        machine.limit(sets[round % 6])
+        wipe(other)
+        if !symmetric(from, length, other) { return 21 }
+        if !hash.equal(answer, other, ANSWER) { return 22 }
+        length += if length < 300 { 1 } else { 37 }
+        round += 1
+    }
+    round = 0
+    while round < 16 {
+        madeUp(@intCast(u64, 5000 + round), text, TEXT)
+        wipe(answer)
+        machine.limit(EVERYTHING)
+        if !asymmetric(text, round, answer) { return 25 }
+        machine.limit(0)
+        wipe(other)
+        if !asymmetric(text, round, other) { return 26 }
+        if !hash.equal(answer, other, ANSWER) { return 27 }
+        round += 1
+    }
+    machine.limit(EVERYTHING)
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, room) }, @sizeOf(Room), 16)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+
+const THREADS: usize = 12
+var wrong: u32 = 0
+
+fn worker(index: usize) -> void {
+    const room: *Room = unsafe { @ptrCast(*Room, std.heap.allocator().alloc(@sizeOf(Room), 16).?) }
+    const text: [*]u8 = &room.*.text
+    const answer: [*]u8 = &room.*.answer
+    const other: [*]u8 = &room.*.other
+    madeUp(@intCast(u64, 9000 + index), text, TEXT)
+    wipe(answer)
+    var ok = symmetric(text, 900 + index, answer)
+    var round: usize = 0
+    while round < 60 {
+        ok = symmetric(text, 900 + index, other) && hash.equal(answer, other, ANSWER) && ok
+        round += 1
+    }
+    wipe(answer)
+    wipe(other)
+    ok = asymmetric(text, index, answer) && ok
+    round = 0
+    while round < 6 {
+        ok = asymmetric(text, index, other) && hash.equal(answer, other, ANSWER) && ok
+        round += 1
+    }
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, room) }, @sizeOf(Room), 16)
+    if !ok { @atomicStore(u32, &wrong, 1, monotonic) }
+}
+
+fn threads() -> u8 {
+    var running: [THREADS]thread.RawThread = undefined
+    var index: usize = 0
+    while index < THREADS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(worker, index), &running[index]) } != thread.Spawned.started { return 30 }
+        index += 1
+    }
+    index = 0
+    while index < THREADS {
+        running[index].join()
+        index += 1
+    }
+    return if @atomicLoad(u32, &wrong, monotonic) != 0 { 31 } else { 0 }
+}
+
+// ---------------------------------------------------------------------------
+
+// The program's resident pages (/proc/self/statm's second number); 0
+// where nothing says so.
+fn resident() -> usize {
+    if comptime builtin.os != builtin.Os.linux { return 0 }
+    var text: [128]u8 = undefined
+    const descriptor = std.linux.syscall3(2, @intFromPtr("/proc/self/statm".pointer), 0, 0)
+    if descriptor < 0 { return 0 }
+    const got = std.linux.syscall3(0, @bitCast(usize, descriptor), @intFromPtr(&text), 127)
+    _ = std.linux.syscall1(3, @bitCast(usize, descriptor))
+    if got <= 0 { return 0 }
+    const length = @bitCast(usize, got)
+    var index: usize = 0
+    while index < length && text[index] != 32 { index += 1 }
+    index += 1
+    var pages: usize = 0
+    while index < length && text[index] >= 48 && text[index] <= 57 {
+        pages = pages * 10 + @intCast(usize, text[index] - 48)
+        index += 1
+    }
+    return pages
+}
+
+// One of everything a connection does, on locals of its own. (Which stay
+// in its frame only as long as what they are given to keeps no pointer
+// to them for all the compiler can see.)
+fn connection(text: [*]const u8) -> bool {
+    var curve: ecc.Curve = undefined
+    ecc.curveInit(&curve, ecc.CurveName.p256)
+    var first: [133]u8 = undefined
+    var second: [133]u8 = undefined
+    var third: [16]u8 = undefined
+    const key: [*]u8 = &first
+    const other: [*]u8 = &second
+    const mark: [*]u8 = &third
+    if !ecc.publicKey(&curve, text, key) || !ecc.ecdh(&curve, text, key, 65, other) { return false }
+    if !ecc.ecdsaSignWith(&curve, text, text, 32, text, other, other + 32) { return false }
+    if !ecc.ecdsaVerify(&curve, key, 65, text, 32, other, 32, other + 32, 32) { return false }
+    curve25519.x25519Base(text, key)
+    if !curve25519.x25519Shared(text, key, other) { return false }
+    curve25519.ed25519Public(text, key)
+    curve25519.ed25519Sign(text, "abc", other)
+    if !curve25519.ed25519Verify(key, "abc", other) { return false }
+    var cipher: gcm.Gcm = undefined
+    if !gcm.init(&cipher, text, 32) { return false }
+    gcm.seal(&cipher, text, "abc", other, 64, other, mark)
+    if !gcm.open(&cipher, text, "abc", other, 64, mark, other) { return false }
+    gcm.finish(&cipher)
+    chacha.seal(text, text, "abc", other, 64, other, mark)
+    if !chacha.open(text, text, "abc", other, 64, mark, other) { return false }
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha384)
+    hash.absorb(&hashing, other, 64)
+    hash.finish(&hashing, other)
+    return true
+}
+
+fn memory() -> u8 {
+    var text: Bytes = undefined
+    madeUp(77, at(&text), 512)
+    at(&text)[0] = 0
+    if !connection(at(&text)) { return 40 }
+    const before = resident()
+    var round: usize = 0
+    while round < 1000 {
+        if !connection(at(&text)) { return 41 }
+        round += 1
+    }
+    // (Were one local of 64 bytes kept each time, it would be 16 pages.)
+    return if resident() > before + 8 { 42 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    machine.limit(0)
+    if machine.has(machine.WORDS) || machine.has(machine.AES) { return 1 }
+    if !published() { return 2 }
+    machine.limit(EVERYTHING)
+    if machine.has(machine.WORDS) != machine.X86_64 { return 3 }
+    if !published() { return 4 }
+    var failed = bothWays()
+    if failed == 0 { failed = threads() }
+    if failed == 0 { failed = memory() }
+    if failed != 0 { return failed }
+    return 13
+}
