@@ -2608,6 +2608,13 @@ It also remembers which group a server asked for with a
 HelloRetryRequest, so that the next hello has that key share and the round
 trip is saved.
 
+A whole handshake of TLS 1.2 takes two round trips; `tls.setFalseStart`
+saves the second (RFC 7918). The connection is `connected` once the
+server's certificate and signature were checked, and what is written goes
+with our Finished; `tls.isEarly` says that the server's is still to come.
+Nothing received is given out before it came and was right. Only with a
+server that chose a protocol by ALPN. std.http's connections ask for it.
+
 Tests `831_tls_sessions_runtime.mlx` (the table) and
 `832_tls_resumed_runtime.mlx` (against std.tls.server and answers made by
 hand); `tools/check_tls.sh` against OpenSSL.

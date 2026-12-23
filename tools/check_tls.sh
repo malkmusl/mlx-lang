@@ -50,6 +50,9 @@
 #     up; servers that do not know the ticket, changed their certificate
 #     or version since (tools/tls-test/changing.py), and a
 #     HelloRetryRequest with a cookie (cookie.py), when python3 is there;
+#   - TLS 1.2's false start (early.py): the request before the server's
+#     Finished, only when wished and with a protocol chosen, and nothing
+#     given out when that Finished is not right;
 #   - wget (projects/wget, std.http.client) saying why the handshake
 #     failed: the authority not trusted, named; the server's alert; and
 #     fetching a missing intermediate with no change of its own;
@@ -535,6 +538,19 @@ flags: 0" "new" -- "${cookie[@]}" 1 -- "${ca[@]}" --no-middlebox
     check_python "a HelloRetryRequest with a cookie and a group" "group: secp256r1
 hellos: 2
 flags: 0" "new" -- "${cookie[@]}" 1 P-256 -- "${ca[@]}" --no-middlebox
+    early=(tools/tls-test/early.py "$certs/p256-chain.pem" "$certs/p256.key")
+    check_python "TLS 1.2: a false start, the request with our Finished" "early
+alpn: http/1.1
+the page" "early" -- "${early[@]}" -- "${ca[@]}" --alpn http/1.1 --false-start
+    check_python "TLS 1.2: none unless wished" "alpn: http/1.1
+the page" "late" -- "${early[@]}" -- "${ca[@]}" --alpn http/1.1
+    check_python "TLS 1.2: none without a protocol chosen" "the page" "late" -- "${early[@]}" -- "${ca[@]}" --false-start
+    check_python "TLS 1.2: a false start, and the server's Finished is not right" "early
+receive failed: bad record" "early" -- "${early[@]}" --spoiled -- "${ca[@]}" --alpn http/1.1 --false-start
+    if grep -q "the page" "$work/out"; then
+        echo "FAIL what came after a Finished that is not right was given out"
+        failures=$((failures + 1))
+    fi
     for version in 1.3 1.2; do
         check_python "TLS $version: a server that does not know the ticket (started anew), then one that does" "round 2: resumed, 0 signatures
 round 3: new, 1 signatures
