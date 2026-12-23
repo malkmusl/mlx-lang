@@ -848,7 +848,10 @@ picture.
   does not ask a driver for mipmaps, cube maps, points and lines, it takes
   them for given: a page would find black textures. `MLX_WEBGL=1` gives
   WebGL 1 as far as it goes, and tools/check_voyager_driver.sh draws the
-  paint check's three WebGL 1 pages with it.
+  paint check's three WebGL 1 pages with it. Of the 62 pages of
+  tests/layout/webgl.txt 53 are then lavapipe's picture; the others want
+  points (2), mipmaps (2), WebGL 2 (3), or are the same drawing with the
+  edges of one sample instead of four (2).
 
 What WebKit has for compositing, and what the port takes:
 
