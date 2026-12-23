@@ -502,7 +502,10 @@ programs run on Mesa's lavapipe with the same answers:
 
 `tools/check_voyager_driver.sh` runs WebKit's own pages through the real
 ANGLE on this driver over the host card and holds the pictures against
-lavapipe's.
+lavapipe's. `tools/check_vulkan_words.py MESA DUMP` reads the words of such
+a run (MLX_VULKAN_CARD_DUMP): every packet, every register by name, no bit
+that no field has, and the registers that have one right value on this card
+against it, each with the place in the reference it was read at.
 
 **Held against radv.** The host card's model was written by the same hands
 as the driver, so a register both have wrong would pass. Mesa's radv
