@@ -207,8 +207,8 @@ phase_null() {
     start -device edu
     wait_for '^sound: /devices/sound/0 (none), 48000 Hz, 2 channels, 16 bits$'
     echo "ok   null: with QEMU's edu device the kernel has /devices/sound/0 (none), 48000 Hz, 2 channels, 16 bits"
-    # Two seconds of 440 Hz: 96000 frames, each taken by the device, which
-    # never found too few.
+    # Two seconds of 440 Hz: 96000 frames, each taken by the device, and
+    # the output never ran dry while the tone was written.
     type_line 'sound-tone 0 440 2000'
     wait_for '^sound-tone: 96000 frames, 0 underruns$'
     echo "ok   null: sound-tone writes 2 s of 440 Hz a period at a time: 96000 frames played, 0 underruns"
@@ -227,11 +227,13 @@ phase_null() {
     # It let go when it ended: the next one holds the output. Another
     # frequency, and a time that is no whole number of periods (257 ms:
     # 25 periods and 336 frames): the device comes for a period, finds
-    # the 336 and plays them, which is the one underrun the record says.
+    # the 336 and plays them. That the output runs dry after the tone's
+    # last frame is no underrun of the tone: sound-tone says the count as
+    # it was when the last frame was written.
     type_line 'sound-tone 0 1000 257; echo "third $?"'
-    wait_for '^sound-tone: 12336 frames, 1 underruns$'
+    wait_for '^sound-tone: 12336 frames, 0 underruns$'
     wait_for '^third 0$'
-    echo "ok   null: the output is free again once its holder ended; a tone that ends inside a period is played to its last frame (12336 frames, the one underrun of its end)"
+    echo "ok   null: the output is free again once its holder ended; a tone that ends inside a period is played to its last frame (12336 frames, 0 underruns)"
     # An output that is not there.
     type_line 'sound-tone 3; echo "fourth $?"'
     wait_for '^sound-tone: /devices/sound/3: not_found$'
