@@ -21,7 +21,8 @@ The user wants sound in brixOS on two ways:
   which is what the automatic checks play through.
 
 Why: the desktop, Voyager's videos and every program on `std.audio` are
-silent in brixOS today. brixOS is its own system (CLAUDE.md, "Native
+silent in brixOS today. Voyager is named by the user as the program that
+must be heard there (2026-12-23: "Voyager Kompatibilität prüfen"). brixOS is its own system (CLAUDE.md, "Native
 first"), so sound there is a native interface that `resonance` speaks
 first, with ALSA remaining its Linux way.
 
@@ -40,6 +41,10 @@ first, with ALSA remaining its Linux way.
    session's other services are.
 5. Checks that run without a person: `mlx-audio play` in brixOS under
    QEMU, the sound QEMU wrote compared with what was played.
+6. Voyager is heard: a video's sound, which its media engine plays
+   through `std.audio`, comes out of the sound output in brixOS, picture
+   and sound together, and nothing of Voyager's own checks on Linux gets
+   worse.
 
 Done is:
 
@@ -57,8 +62,20 @@ Done is:
   output and on a DisplayPort output, write for write, and that a mode
   change, a move of the cable and a monitor without sound leave them
   right.
+- Voyager, on Linux: `tools/check_voyager.sh` passes whole, and a new
+  part of it plays a page with a four-second video whose sound is a
+  440 Hz tone through an isolated resonance that writes a file: the tone
+  is in the file, the video ends at its four seconds.
+- Voyager, in brixOS under QEMU (KVM, the image with Voyager.app, a USB
+  sound card): the same page; the WAV file QEMU wrote holds the tone,
+  the video ends at its four seconds, and its trace says the sound is a
+  stream on MLX Audio.
+- No program of ours that this work puts on brixOS (`resonance`,
+  `mlx-audio`, the checks' tone program) makes a call of the kernel's
+  Linux layer there (the kernel's log names each such call).
 - The existing checks still pass: `tools/check_audio.sh` (Linux),
-  `tools/check_brix_usb.sh`, the display's kernel tests.
+  `tools/check_brix_usb.sh`, `tools/check_brix_live.sh`, the display's
+  kernel tests.
 - A short list for the user's own test on the real machine (boot
   brixOS, `mlx-audio play`, on HDMI and on DisplayPort, what the log
   must say). This step cannot be run by the builder: it is reported as
@@ -139,15 +156,20 @@ The user chose **C**. So the work is one short first step and then
 three lanes side by side:
 
 0. **The interface, first and alone**: the spec's text, the kernel's
-   sound layer with a driver that plays to nobody (paced by the timer),
-   `std.os.brix`'s calls, a kernel test. Nothing else starts before
-   this is merged into `brix-audio`.
+   sound layer with a driver that plays to nobody (paced by the timer;
+   the kernel has no boot options, so it is there only on a machine
+   with QEMU's test device `edu`, which the checks ask for), `std.os.brix`'s
+   calls, a kernel test. Nothing else starts before this is merged into
+   `brix-audio`.
 1. **Lane USB**: isochronous endpoints in `usb.mlx`, the Audio class.
 2. **Lane card**: the HD Audio controller and codec, the Radeon's audio
    in the display driver.
-3. **Lane server**: `resonance`'s brixOS output, the image, the
-   services, `check_brix_audio.sh` (first against the driver that plays
-   to nobody, then against the USB card once lane 1 has it).
+3. **Lane server**: `resonance` and `std.audio` off `std.linux`,
+   `resonance`'s brixOS output (tested on Linux against an emulated
+   node, as its ALSA path is against an emulated card).
+
+After the lanes have merged, in this order: the image and the services
+with `check_brix_audio.sh`'s whole way; Voyager; everything together.
 
 ## Decided
 
@@ -184,7 +206,7 @@ of the shared buffer first proposed. The writer's calls otherwise:
 - A read at position 0 gives the output's record, fixed layout,
   little-endian: its name as text (what the settings show: "HDMI:
   <monitor's name>", "USB: <product>"), the kind (USB, HDMI,
-  DisplayPort, none), the format the device takes (rate in Hz, channels,
+  DisplayPort, analog, none), the format the device takes (rate in Hz, channels,
   bits: the driver picks one, 48000 Hz stereo 16-bit where the device
   has it), a period in frames, the buffer's size in frames, frames
   played since it was opened, underruns since it was opened.
@@ -254,7 +276,8 @@ of the shared buffer first proposed. The writer's calls otherwise:
   `builtin.os` branch. On brixOS all of it goes on the native
   interface, the way synapse does it
   (`projects/desktop/ipc/main.mlx`: `dbus.loop`, no signal descriptor
-  there). Lane 3 is that port.
+  there; a file `X.brixos.mlx` beside `X.mlx` where the systems
+  differ). Lane 3 is that port.
 - **No PulseAudio socket on brixOS in this work** (the writer's call):
   `pulse.mlx` is the gateway for foreign software and stays Linux's;
   on brixOS it is not built in. Our programs, Voyager among them,
@@ -267,8 +290,15 @@ of the shared buffer first proposed. The writer's calls otherwise:
   one.
 - `mlx-audio status` and the Sound settings list the nodes by their
   records' names.
-- The client side needs no work: `std.audio` already connects through
-  MLXIPC's native wire.
+- **The client library needs work too** (found on 2026-12-23, after the
+  builder check, which had taken the opposite on trust): `std.audio`
+  connects through MLXIPC's native wire, but then waits for and closes
+  its channel with `std.linux` calls (four places) and has no brixOS
+  path. It goes on the transport `std.dbus` and `std.ipc` already use
+  (`std/src/wayland/transport/backend.mlx`, brixOS's `backend.brixos.mlx`).
+  `mlx-audio` and Voyager's media engine
+  (`projects/webkit/port/mlx/media.mlx`) are its users; their calls keep
+  their meanings.
 
 ## Left to the builder
 
