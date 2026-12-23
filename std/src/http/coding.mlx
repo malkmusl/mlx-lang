@@ -1,0 +1,180 @@
+// std.http.coding: an answer's content coding undone while the answer
+// comes (RFC 9110 8.4): gzip and deflate, the two ACCEPTED names. For
+// those who read bodies piece by piece (std.http.engine's data);
+// std.http.client undoes them on the whole body itself.
+//
+//     var d: coding.Decoder = undefined
+//     coding.init(&d, allocator, encoding)        (the Content-Encoding)
+//     ... coding.run(&d, bytes, coding.Sink.{ ... })  (as they come)
+//     const whole = coding.ended(&d, sink)        (after the last)
+//     coding.free(&d)
+//
+// What servers send is taken as browsers take it: "deflate" as a zlib
+// stream or as raw deflate; a body that is said to be gzip and does not
+// begin as one is as it is; gzip members one after another are one body,
+// anything else after the last one is not.
+const flate = @import("../flate.mlx")
+const headers = @import("./headers.mlx")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+
+const Allocator = allocator_module.Allocator
+
+// The value of Accept-Encoding that says what is undone here.
+pub const ACCEPTED: []const u8 = "gzip, deflate"
+
+pub const Sink = struct {
+    context: usize
+    // Bytes, there for the call; false: enough, no more of them.
+    write: fn(context: usize, bytes: []const u8) -> bool
+}
+
+const State = enum(u8) {
+    // The bytes are as they are.
+    plain,
+    // The first two decide.
+    beginning,
+    inside,
+    // A gzip member is over; another one may follow.
+    between,
+    // What follows is nothing.
+    over,
+    damaged
+}
+
+pub const Decoder = struct {
+    allocator: Allocator
+    state: State
+    gzip: bool
+    // Whether the inflater has memory, and where it writes: ROOM bytes.
+    has: bool
+    room: ?[*]u8
+    // Bytes not decided on yet: the first, or the first after a member.
+    kept: u8
+    count: u32
+    inflater: flate.Inflater
+}
+
+const ROOM: usize = 32768
+
+// Whether ENCODING is one that is undone here.
+pub fn isCoded(encoding: []const u8) -> bool { return isGzip(encoding) || headers.equalsIgnoringCase(encoding, "deflate") }
+
+fn isGzip(encoding: []const u8) -> bool { return headers.equalsIgnoringCase(encoding, "gzip") || headers.equalsIgnoringCase(encoding, "x-gzip") }
+
+// Sets up D for a body of ENCODING; one that is not known (or none) leaves
+// the bytes as they are.
+pub fn init(d: *Decoder, allocator: Allocator, encoding: []const u8) -> void {
+    d.*.allocator = allocator
+    d.*.state = if isCoded(encoding) { State.beginning } else { State.plain }
+    d.*.gzip = isGzip(encoding)
+    d.*.has = false
+    d.*.room = null
+    d.*.kept = 0
+    d.*.count = 0
+}
+
+pub fn free(d: *Decoder) -> void {
+    if d.*.has { flate.inflaterEnd(&d.*.inflater) }
+    d.*.has = false
+    if d.*.room != null { d.*.allocator.free(d.*.room.?, ROOM, 16) }
+    d.*.room = null
+}
+
+fn enter(d: *Decoder, format: flate.Format) -> bool {
+    d.*.state = State.inside
+    if d.*.has { return flate.inflaterReset(&d.*.inflater) == flate.Status.ok }
+    if flate.inflaterInit(&d.*.inflater, d.*.allocator, format) != flate.Status.ok { return false }
+    d.*.has = true
+    d.*.room = d.*.allocator.alloc(ROOM, 16)
+    return d.*.room != null
+}
+
+// Whether the bytes A and B begin a zlib stream (RFC 1950 2.2): deflate
+// with a window of 32 KiB at most, and their check.
+fn beginsZlib(a: u8, b: u8) -> bool { return a & 15 == 8 && a >> 4 <= 7 && (@intCast(u32, a) * 256 + @intCast(u32, b)) % 31 == 0 }
+
+// Undoes the coding of BYTES, the body's next, into SINK; false when they
+// are damaged, there is no memory, or the sink wants no more.
+pub fn run(d: *Decoder, bytes: []const u8, sink: Sink) -> bool {
+    if bytes.length == 0 { return d.*.state != State.damaged }
+    if d.*.state == State.plain { return sink.write(sink.context, bytes) }
+    if d.*.state == State.over { return true }
+    if d.*.state == State.damaged { return false }
+    var at: usize = 0
+    while at < bytes.length {
+        if d.*.state == State.beginning || d.*.state == State.between {
+            if d.*.count == 0 {
+                d.*.kept = bytes[at]
+                d.*.count = 1
+                at += 1
+                continue
+            }
+            const first = d.*.kept
+            const second = bytes[at]
+            d.*.count = 0
+            const isMember = first == 31 && second == 139
+            if d.*.state == State.between && !isMember {
+                d.*.state = State.over
+                return true
+            }
+            if d.*.gzip && !isMember {
+                d.*.state = State.plain
+                return sink.write(sink.context, one(&d.*.kept)) && sink.write(sink.context, bytes[at..bytes.length])
+            }
+            if !enter(d, if d.*.gzip { flate.Format.gzip } else if beginsZlib(first, second) { flate.Format.zlib } else { flate.Format.raw }) { return damage(d) }
+            if !inflate(d, one(&d.*.kept), sink) { return false }
+            continue
+        }
+        if d.*.state == State.over { return true }
+        const taken = inflateSome(d, bytes[at..bytes.length], sink)
+        if taken < 0 { return false }
+        at += @intCast(usize, taken)
+    }
+    return true
+}
+
+fn one(byte: *const u8) -> []const u8 {
+    const view: [*]const u8 = unsafe { @ptrCast([*]const u8, byte) }
+    return view[0..1]
+}
+
+fn damage(d: *Decoder) -> bool {
+    d.*.state = State.damaged
+    return false
+}
+
+fn inflate(d: *Decoder, bytes: []const u8, sink: Sink) -> bool { return inflateSome(d, bytes, sink) >= 0 }
+
+// Undoes BYTES till they are used or the stream is over; how many were
+// used, or -1.
+fn inflateSome(d: *Decoder, bytes: []const u8, sink: Sink) -> isize {
+    const out = d.*.room.?
+    var at: usize = 0
+    while true {
+        var progress = flate.Progress.{ .consumed = 0, .produced = 0 }
+        const status = flate.inflaterRun(&d.*.inflater, bytes.pointer + at, bytes.length - at, out, ROOM, &progress)
+        at += progress.consumed
+        if status != flate.Status.ok && status != flate.Status.done && status != flate.Status.stuck {
+            _ = damage(d)
+            return -1
+        }
+        if progress.produced > 0 && !sink.write(sink.context, out[0..progress.produced]) { return -1 }
+        if status == flate.Status.done {
+            d.*.state = if d.*.gzip { State.between } else { State.over }
+            return @intCast(isize, at)
+        }
+        // (A full room may have more behind it.)
+        if progress.produced < ROOM && (at == bytes.length || status == flate.Status.stuck) { return @intCast(isize, at) }
+    }
+    return -1
+}
+
+// The body is over: whether it was whole. (A single byte of a body said
+// to be coded is as it is, and given to SINK now.)
+pub fn ended(d: *Decoder, sink: Sink) -> bool {
+    if d.*.state == State.beginning && d.*.count == 1 {
+        d.*.state = State.plain
+        return sink.write(sink.context, one(&d.*.kept))
+    }
+    return d.*.state != State.inside && d.*.state != State.damaged
+}
