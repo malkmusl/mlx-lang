@@ -16,8 +16,10 @@
 // - An output that is started has one of the controller's output stream
 //   descriptors, a sound slot (sound.mlx) and three pages: a buffer of
 //   ENTRIES periods (10 milliseconds each: a hundredth of the rate in
-//   frames) that the controller plays round and round, and the list
-//   that describes it. The stream runs while the slot is wanted; it
+//   frames, or the few frames more that make its bytes a multiple of
+//   128, as Linux keeps the periods of every controller it does not
+//   know better of) that the controller plays round and round, and the
+//   list that describes it. The stream runs while the slot is wanted; it
 //   starts on a buffer of silence, and whenever the controller has
 //   played an entry (its interrupt, or the tick where none came) that
 //   entry is filled again from the slot's ring: nothing is taken before
@@ -25,16 +27,17 @@
 //   writer wrote is so heard three to four periods after it was taken,
 //   and the stream goes on until that is played after the writer let
 //   go: a short sound is heard whole.
-// - An analog output (a line out, a speaker, headphones) is started as
-//   soon as its codec is known; a digital one (HDMI, DisplayPort) by
-//   whoever puts the picture on that output (startOutput), the general
-//   way: the verbs a Radeon's codec has of its own are not sent here.
+// - One analog output a codec (a line out, a speaker or headphones, the
+//   first of its pins that is one) is started as soon as the codec is
+//   known; a digital one (HDMI, DisplayPort) by whoever puts the
+//   picture on that output (startOutput), the general way: the verbs a
+//   Radeon's codec has of its own are not sent here.
 //
 // The HD Audio specification was not at hand. Where it has a rule that
 // no file of Linux holds (how a buffer's list is to be aligned, how few
 // entries it may have), the choice here satisfies any reading: the list
 // is a whole page of its own, it has four entries, and no entry lies
-// across two pages.
+// across two pages. An entry's length is Linux's rule (PERIOD_STEP).
 //
 // The steps are taken on the timer tick and when a controller's
 // interrupt comes (a message, MSI, to layout.Vector.HDA); every wait is
@@ -175,6 +178,13 @@ const BDL_ENTRY: usize = 16
 const BDL_IOC: usize = 0x1
 // A stream's tag is its descriptor's number + 1, 1 to 15 (H:1297-1306).
 const MOST_TAG: usize = 15
+// An entry's bytes are a multiple of this: Linux holds the periods and
+// the buffer of every controller to it (H:612-630) that is not marked
+// as one that takes any length (AZX_DCAPS_NO_ALIGN_BUFSIZE,
+// I:1945-1951), and the presets of ATI's HDMI controllers are not
+// (I:298-304); its comment says the free lengths were tried on Intel's
+// controllers only.
+const PERIOD_STEP: usize = 128
 
 // How long each wait may take (Linux's limits): the link into its reset
 // and out of it (C:396, C:415), the time it is held there and the codecs'
@@ -307,11 +317,8 @@ const Controller = struct {
     signalled: usize
     state: State
     until: usize
-    // Addresses of 64 bits taken (and, without: a page above them was
-    // given back, which was said); the input and output stream
-    // descriptors.
-    wide: bool
-    high: bool
+    // It was said that a frame above 4 GiB was given back (devicePage);
+    // the input and output stream descriptors.
     saidHigh: bool
     inputs: usize
     outputs: usize
@@ -394,7 +401,8 @@ const Output = struct {
     index: usize
     slot: usize
     word: u32
-    // An entry's frames: 10 milliseconds of the rate.
+    // An entry's frames: 10 milliseconds of the rate, up to a multiple
+    // of PERIOD_STEP bytes.
     period: usize
     // The list's page and the buffer's two (two entries in each).
     list: usize
@@ -449,17 +457,36 @@ fn sayController(c: *const Controller, text: []const u8) -> void {
     console.out.write(text)
 }
 
-// A whole page for a device that takes addresses of 32 bits unless it
-// says otherwise (GCAP): one above them is given back. 0 when there is
-// none it could reach.
-fn devicePage(c: *Controller) -> usize {
+// A whole frame of the kernel's for a controller, which takes addresses
+// of 32 bits unless it says otherwise (GCAP); 0 when memory is out, or
+// when the frame lies above 4 GiB and the controller takes none there:
+// that one is given back, and the log says so, once a controller, with
+// what comes of it (`then`).
+//
+// A frame below 4 GiB cannot be asked for: none of the frame
+// allocator's functions takes a bound (memory.mlx's Frames: allocate,
+// allocateUnzeroed, allocateContiguous, reclaim). It hands out what was
+// freed last and, when nothing was freed, memory from the lowest span
+// on: a controller found at boot gets low frames where the machine has
+// any, an output started later whatever was freed last. So the one
+// frame it gives is the one there is.
+//
+// What the controller says of itself is read each time, not kept: only
+// so can a test built for the host, where every frame lies above 4 GiB
+// and a controller of 32 bits is refused before it is driven, have a
+// controller that is driven and reaches no frame (hda_card.mlx's
+// `narrowed`).
+fn devicePage(c: *Controller, then: []const u8) -> usize {
     const frame = memory.allFrames().allocate()
-    if frame != 0 && !c.*.wide && frame >> 32 != 0 {
-        memory.allFrames().free(frame)
-        c.*.high = true
-        return 0
+    if frame >> 32 == 0 || c.read16(GCAP) & GCAP_64OK != 0 { return frame }
+    memory.allFrames().free(frame)
+    if !c.*.saidHigh {
+        c.*.saidHigh = true
+        sayController(c, " takes no frame above 4 GiB and none below was to be had: ")
+        console.out.write(then)
+        console.out.write("\n")
     }
-    return frame
+    return 0
 }
 
 // ---- The controller's way up.
@@ -477,7 +504,8 @@ pub fn begin() -> void {
 // A controller found (the PCI function at `pci`, its registers at
 // `registers` through `wire`, its interrupt as `signalled` says: 0 for
 // none): its link is told to reset, the rest is the steps'. Its number;
-// sound.NONE when there are too many, or no memory for its rings.
+// sound.NONE when there are too many, or no memory for its rings (said
+// in the log where it is the controller's 32 bits).
 pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usize {
     if controllerCount >= MAX_CONTROLLERS { return sound.NONE }
     const c = &controllers[controllerCount]
@@ -486,16 +514,11 @@ pub fn attach(pci: usize, registers: usize, wire: Wire, signalled: usize) -> usi
     c.*.wire = wire
     c.*.signalled = signalled
     const capabilities = c.read16(GCAP)
-    c.*.wide = capabilities & GCAP_64OK != 0
-    c.*.high = false
     c.*.saidHigh = false
     c.*.inputs = (capabilities >> @intCast(u6, GCAP_ISS_SHIFT)) & 0xF
     c.*.outputs = (capabilities >> @intCast(u6, GCAP_OSS_SHIFT)) & 0xF
-    c.*.ring = devicePage(c)
-    if c.*.ring == 0 {
-        sayController(c, ": no memory it can reach for its rings\n")
-        return sound.NONE
-    }
+    c.*.ring = devicePage(c, "it is not driven")
+    if c.*.ring == 0 { return sound.NONE }
     c.*.corbAt = 0
     c.*.rirbAt = 0
     c.*.immediate = false
@@ -635,7 +658,7 @@ fn giveUp(c: *Controller, why: []const u8) -> void {
 // C:145-179), or through the immediate registers when they are not busy
 // (azx_single_send_cmd, H:861-886); whether it was. A busy register is
 // looked at once a step. Linux gives a verb up when the register stays
-// busy for its wait (H:879-884): so here, after a verb's time, and
+// busy for its wait (H:865-885): so here, after a verb's time, and
 // until the register is seen free again each further step gives up the
 // verb that is then the oldest, without a wait of its own (said once
 // for the verbs in line).
@@ -924,7 +947,14 @@ fn walkSense(c: *Controller) -> void {
     walkDone(c)
 }
 
-// The codec is known: said, and its analog outputs started.
+// The codec is known: said, and one of its analog outputs started: the
+// first, in the nodes' order, whose pin is a line out, a speaker or
+// headphones (and wired to something: no other pin is an output,
+// hdacodec.mlx's outputPin), named by what it is. One and no more: the
+// sound layer has few slots, and a board's chip, with a pin a jack,
+// would take those a USB sound card and a graphics card's monitors
+// need. The others are left for whoever asks (startOutput), and how
+// many they are is said.
 fn walkDone(c: *Controller) -> void {
     const walk = &c.*.walk
     const codec = &c.*.codecs[walk.*.codec]
@@ -940,18 +970,34 @@ fn walkDone(c: *Controller) -> void {
     console.out.write(if codec.*.pathCount == 1 { " output\n" } else { " outputs\n" })
     var index: usize = 0
     while index < controllerCount && &controllers[index] != c { index += 1 }
+    const widgets = codec.*.widgets[0..codec.*.widgetCount]
+    var others: usize = 0
+    var started = false
     var k: usize = 0
     while k < codec.*.pathCount {
-        if !codec.*.paths[k].digital {
-            const slot = startOutput(index, @intCast(u8, codec.*.address & 0xF), codec.*.paths[k].pin, sound.Kind.analog, "Line out", sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 })
-            if slot == sound.NONE {
-                sayCodec(c, codec)
-                console.out.write(": no output for pin ")
-                console.out.decimal(@intCast(usize, codec.*.paths[k].pin))
-                console.out.write(" (no stream, no sound slot or no memory)\n")
-            }
-        }
+        const path = codec.*.paths[k]
         k += 1
+        if path.digital { continue }
+        const name = codecs.analogName(widgets[codecs.indexOf(widgets, path.pin)])
+        if started || name.length == 0 {
+            others += 1
+            continue
+        }
+        started = true
+        const slot = startOutput(index, @intCast(u8, codec.*.address & 0xF), path.pin, sound.Kind.analog, name, sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 })
+        if slot == sound.NONE {
+            sayCodec(c, codec)
+            console.out.write(": no output for pin ")
+            console.out.decimal(@intCast(usize, path.pin))
+            console.out.write(" (no stream, no sound slot or no memory)\n")
+        }
+    }
+    if others != 0 {
+        sayCodec(c, codec)
+        console.out.write(": ")
+        console.out.decimal(others)
+        console.out.write(if started { " other analog output" } else { " analog output" })
+        console.out.write(if others == 1 { " is not started\n" } else { "s are not started\n" })
     }
 }
 
@@ -1390,9 +1436,11 @@ pub fn startOutput(controller: usize, codec: u8, pin: u8, kind: sound.Kind, name
     if c.*.state != State.running { return sound.NONE }
     const word = codecs.formatWord(format.rate, format.channels, format.bits)
     if word == 0 || format.channels != 2 { return sound.NONE }
-    // (Two entries share a page: a period of more than half a page, a
-    // rate above 51200 Hz, is not played.)
-    const period = @intCast(usize, format.rate) / 100
+    // A period: 10 milliseconds, up to the next length that is a
+    // multiple of PERIOD_STEP bytes (480 frames at 48000 Hz, 448 at
+    // 44100). (Two entries share a page: a period of more than half a
+    // page, a rate above 51200 Hz, is not played.)
+    const period = (@intCast(usize, format.rate) / 100 * FRAME + PERIOD_STEP - 1) / PERIOD_STEP * PERIOD_STEP / FRAME
     if period == 0 || 2 * period * FRAME > Page.SIZE { return sound.NONE }
     // The codec at that address, and its output on that pin.
     var codecIndex: usize = 0
@@ -1442,18 +1490,14 @@ pub fn startOutput(controller: usize, codec: u8, pin: u8, kind: sound.Kind, name
     // The pages (whole frames of the kernel's: the list's, the
     // buffer's two), then the slot.
     const frames = memory.allFrames()
-    const list = devicePage(c)
-    const first = if list == 0 { 0 } else { devicePage(c) }
-    const second = if first == 0 { 0 } else { devicePage(c) }
+    const list = devicePage(c, "no output is started")
+    const first = if list == 0 { 0 } else { devicePage(c, "no output is started") }
+    const second = if first == 0 { 0 } else { devicePage(c, "no output is started") }
     const slot = if second == 0 { sound.NONE } else { sound.add(kind, name, format) }
     if slot == sound.NONE {
         if list != 0 { frames.free(list) }
         if first != 0 { frames.free(first) }
         if second != 0 { frames.free(second) }
-        if c.*.high && !c.*.saidHigh {
-            c.*.saidHigh = true
-            sayController(c, " takes addresses of 32 bits and the memory that is free lies above them: no output is started\n")
-        }
         return sound.NONE
     }
     const o = &outputs[record]
@@ -1505,6 +1549,13 @@ pub fn stopOutput(slot: usize) -> void {
         if o.*.phase != Phase.free && !o.*.ending && o.*.slot == slot {
             const c = &controllers[o.*.controller]
             const codec = &c.*.codecs[o.*.codec]
+            // The driver's own state first: an output that is ending
+            // and whose stream is being reset takes no frame and asks
+            // nothing of its slot any more (serveOutput). Only then is
+            // the slot given back: it may be another device's at once,
+            // and sound.take knows an output by its slot alone.
+            o.*.ending = true
+            if o.*.phase == Phase.ready || o.*.phase == Phase.starting || o.*.phase == Phase.running { streamReset(c, o, now()) }
             sound.remove(slot)
             var verbs: [2]u32 = undefined
             const count = codecs.stopVerbs(codec.*.paths[o.*.path], verbs[0..])
@@ -1513,8 +1564,6 @@ pub fn stopOutput(slot: usize) -> void {
                 _ = ask(c, codec.*.address, verbs[v], NOBODY, 0)
                 v += 1
             }
-            o.*.ending = true
-            if o.*.phase == Phase.ready || o.*.phase == Phase.starting || o.*.phase == Phase.running { streamReset(c, o, now()) }
             return
         }
         k += 1
