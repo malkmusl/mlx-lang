@@ -806,8 +806,24 @@ Since M8 accelerated compositing is on (`MlxLayerTreeHost::configure`:
 accelerated compositing, forced compositing mode, fixed position layers,
 asynchronous frame and overflow scrolling, damage propagation), on the
 GPU since its third part ("On the GPU" below), on any Vulkan device
-(software ones too), on the CPU where there is none or when asked. What WebKit has for it, and what the
-port takes:
+(software ones too), on the CPU where there is none or when asked.
+
+**The GPU given up.** Our own driver for the RX 580 is new, so with it the
+compositor first draws a picture of everything it draws with and holds it
+against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
+for every driver, `=0` for none). A wrong picture, a GL error in a frame,
+or a device that is lost gives the GPU up for the process, with one line
+(`webkit: the GPU is given up, pages are composed on the CPU from here on:
+...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
+its state over once, so the layers of every frame of the page are made anew
+(`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
+until the CPU's first. ANGLE's display is made without its clean-up thread
+(`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
+the first to see the loss. A frame presented directly copies only what
+changed into the window's buffer when that holds the frame before.
+tools/check_voyager_driver.sh runs all of it on Linux.
+
+What WebKit has for compositing, and what the port takes:
 
 - **The layers: WebKit's coordinated graphics, as they are.**
   `GraphicsLayerCoordinated`, `CoordinatedPlatformLayer` (a layer's state

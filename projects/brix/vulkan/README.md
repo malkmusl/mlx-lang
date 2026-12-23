@@ -410,6 +410,27 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the proof.
 
+## The driver in the Vulkan library (library/)
+
+Voyager's ANGLE calls Vulkan through libmlxvulkan.so.1
+(compiler/libc/vulkan). Three root modules make that library with this
+driver in it:
+
+- `library/brix.mlx`: brixOS's, over the kernel's card (card_brix.mlx). The
+  driver is offered only when the card has both rings for programs and the
+  driver has every command of `needs.mlx`; else `reason.mlx` gives the one
+  line for the log.
+- `library/host.mlx`: a test build (`./mlx build vulkan-host-card`), over the
+  host's card, described as the kernel describes one that serves programs
+  and held to its bounds for a process. `MLX_VULKAN_CARD` chooses it; it is
+  in nothing that ships.
+- `library/borrowed.mlx`: in the test build, a system's driver offered as if
+  it were ours, to lose its device at a submit of one's choice.
+
+`tools/check_voyager_driver.sh` draws WebKit's pages through it, against
+lavapipe; how to run one page is at its top. A command ANGLE comes to need
+goes into `needs.mlx`.
+
 ## Where the numbers come from
 
 Every number of the card in these files is from Mesa at the tag
