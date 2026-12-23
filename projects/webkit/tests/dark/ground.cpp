@@ -5,6 +5,7 @@
 // the pass costs. colors.sh builds and runs it.
 #include "config.h"
 #include "MlxDarkGround.h"
+#include "MlxDarkPixels.h"
 #include "MlxDarkImages.h"
 
 #include "include/core/SkBitmap.h"
@@ -37,6 +38,14 @@ using namespace WebCore;
 namespace WebCore {
 SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color, const SkRect&, const SkRect&) const { return kind == Kind::Leave ? color : SkColor4f { 1 - color.fR, 1 - color.fG, 1 - color.fB, color.fA }; }
 sk_sp<SkColorFilter> MlxDarkImageVerdict::filter() const { return nullptr; }
+// (Its right half is a pale yellow, the left one is transparent.)
+bool MlxDarkImageVerdict::at(float x, float, SkColor4f& author, SkColor4f& now) const
+{
+    if (!cells)
+        return false;
+    author = now = { 1, 0.9f, 0.5f, x < 0.5f ? 0.f : 1.f };
+    return true;
+}
 }
 
 static int failures;
@@ -430,6 +439,10 @@ static void fields()
         rounded(canvas, box(330, 20, 200, 36), white);
         rounded(canvas, box(560, 20, 130, 36), white);
         text(canvas, 590, 43, 14, 0xFF1D70B8, 5);
+        // (One nearly filled by its words.)
+        fill(canvas, piece, box(20, 84, 146, 40), paper == white ? SkColor(0xFF1D70B8) : paper);
+        fill(canvas, piece, box(20, 86, 146, 36), white);
+        text(canvas, 30, 109, 16, 0xFF115E92, 7);
     };
     Page page(800, 300);
     page.paint([&](SkCanvas& canvas, const SkRect& piece) { draw(canvas, piece, white); });
@@ -441,6 +454,7 @@ static void fields()
     dark.paint([&](SkCanvas& canvas, const SkRect& piece) { draw(canvas, piece, 0xFF16181D); });
     expect(tone(dark.at(300, 25)).l < 0.35f && tone(dark.at(340, 30)).l < 0.35f && contrast(ink(dark, 28, 43, 14), dark.at(300, 25)) >= 7, "a dark page's white fields turn too", tone(dark.at(300, 25)).l, 0.35);
     expect(dark.at(570, 30) == white && dark.at(5, 5) == 0xFF1D70B8, "its white button stays");
+    expect(tone(dark.at(23, 90)).l < 0.35f, "a field nearly filled by its words", tone(dark.at(23, 90)).l, 0.35);
 }
 
 static void boxes()
@@ -712,6 +726,39 @@ static void floating()
     expect(page.at(420, 140) == ground, "a white box without a shadow is the page");
     page.paint(painter, box(100, 150, 300, 200));
     expect(page.at(160, 190) == menu && page.at(300, 190) == ground, "a menu painted again in part");
+
+    // One that begins on a photo.
+    auto photograph = picture(0xFF6A4E4D);
+    Page other(600, 400);
+    other.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 600, 400), white);
+        canvas.drawImageRect(photograph, box(0, 0, 600, 160), SkSamplingOptions());
+        SkPaint paint;
+        paint.setAntiAlias(true);
+        paint.setImageFilter(SkImageFilters::DropShadowOnly(0, 2, 5, 5, 0x40000000, nullptr));
+        canvas.drawRect(box(40, 20, 200, 240), paint);
+        fill(canvas, piece, box(40, 20, 200, 240), white);
+    });
+    expect(tone(other.at(100, 220)).l > tone(other.at(300, 300)).l + 0.03f, "a menu over a photo and the page is above both", tone(other.at(100, 220)).l, tone(other.at(300, 300)).l + 0.03);
+
+    // One with a grey shadow, from a dark band (which stays) to the page: no
+    // glow on either. And a box right over a sign lies on the page.
+    Page third(600, 400);
+    third.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 600, 400), white);
+        fill(canvas, piece, box(0, 0, 600, 180), 0xFF1D0C36);
+        SkPaint paint;
+        paint.setAntiAlias(true);
+        paint.setImageFilter(SkImageFilters::DropShadowOnly(0, 0, 9, 9, 0xFF888888, nullptr));
+        canvas.drawRect(box(300, 60, 200, 240), paint);
+        fill(canvas, piece, box(300, 60, 200, 240), white);
+        rounded(canvas, box(60, 260, 16, 16), 0xFF333333, 2);
+        fill(canvas, piece, box(53, 253, 30, 30), white);
+        rounded(canvas, box(60, 260, 16, 16), 0xFF333333, 2);
+    });
+    expect(tone(third.at(296, 120)).l <= tone(third.at(5, 5)).l + 0.01f, "a grey shadow does not glow on a dark band", tone(third.at(296, 120)).l, tone(third.at(5, 5)).l);
+    expect(tone(third.at(296, 250)).l <= tone(third.at(5, 390)).l + 0.01f, "nor on the page", tone(third.at(296, 250)).l, tone(third.at(5, 390)).l);
+    expect(tone(third.at(56, 256)).l < 0.4f && contrast(third.at(68, 268), third.at(56, 256)) >= 3, "a box over a sign", tone(third.at(56, 256)).l, 0.4);
 }
 
 // The rim of a white card on a photo; a white button on a band that became
@@ -734,6 +781,10 @@ static void rims()
         fill(canvas, piece, box(0, 400, 800, 200), 0xFFFF7A1A);
         rounded(canvas, box(30, 440, 150, 40), white, 20);
         text(canvas, 63, 465, 14, black, 6);
+        // (A disc nobody saw; the strip that a search field lies in.)
+        rounded(canvas, box(300, 440, 44, 44), 0xFFFF7A1A, 22);
+        fill(canvas, piece, box(0, 540, 800, 42), white);
+        rounded(canvas, box(8, 544, 784, 34), white, 17);
     });
     expect(tone(page.at(700, 100)).l < 0.35f, "a card on a photo is dark", tone(page.at(700, 100)).l, 0.35);
     float rim = contrast(page.at(460, 100), page.at(700, 100));
@@ -742,6 +793,98 @@ static void rims()
     expect(line > 1.05f && line < 2, "a line that is a gradient stays a line", line, 2);
     expect(tone(page.at(400, 500)).l < 0.55f, "a glaring band is deeper", tone(page.at(400, 500)).l, 0.55);
     expect(page.at(50, 450) == white && ink(page, 63, 465, 14) == black, "a white button on it stays");
+    expect(page.at(322, 462) == page.at(400, 500), "what is of its colour is still not seen");
+    expect(tone(page.at(2, 541)).l < 0.4f && tone(page.at(400, 560)).l < 0.4f, "a white strip across it is dark", tone(page.at(2, 541)).l, 0.4);
+}
+
+// A slider's dots: the filled one has a border of its own colour, and is
+// seen no less than the empty one beside it.
+static void dots()
+{
+    Page page(200, 100);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 200, 100), white);
+        for (int i : { 0, 1 }) {
+            float left = 40 + 40 * i;
+            rounded(canvas, box(left, 40, 16, 16), i ? 0xFFF0F3F7 : 0xFF192F50, 8);
+            SkPaint paint;
+            paint.setAntiAlias(true);
+            paint.setStyle(SkPaint::kStroke_Style);
+            paint.setStrokeWidth(2);
+            paint.setColor(0xFF192F50);
+            canvas.drawCircle(left + 8, 48, 8, paint);
+        }
+    });
+    float full = contrast(page.at(48, 48), page.at(5, 5)), border = contrast(page.at(48, 41), page.at(5, 5));
+    expect(full >= 3 && border >= 3, "a dot with a border of its own colour is seen", std::min(full, border), 3);
+}
+
+// A coloured shape behind a header, faded out to the page's white at its
+// side; a white strip that begins on it and goes on across the page.
+static void shape()
+{
+    const SkColor tint = 0xFFC6D2F6;
+    Page page(1200, 400);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 1200, 400), white);
+        rounded(canvas, box(-40, -40, 740, 260), tint, 40);
+        SkPaint paint;
+        paint.setShader(fade({ 0, 0 }, { 300, 0 }, { SkColor4f::FromColor(white), SkColor4f { 1, 1, 1, 0 } }));
+        canvas.drawRect(box(0, 0, 400, 180), paint);
+        fill(canvas, piece, box(0, 190, 1200, 60), white);
+        text(canvas, 100, 225, 14, black);
+    });
+    SkColor ground = page.at(1100, 380);
+    expect(tone(page.at(600, 100)).l < 0.45f && page.at(600, 100) != ground, "a tint behind a header", tone(page.at(600, 100)).l, 0.45);
+    float apart = tone(page.at(1, 100)).distance(tone(ground));
+    expect(apart < 0.01f, "it is faded out to the page", apart, 0.01);
+    expect(page.at(20, 240) == ground, "a white strip across its end is the page's");
+}
+
+// A control painted light on a page that is dark by itself, its words made
+// for the dark: dark too. A white button with dark words stays.
+static void controls()
+{
+    Page page(600, 200);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 600, 200), 0xFF202224);
+        rounded(canvas, box(50, 40, 206, 28), 0xFFE2E4EA);
+        text(canvas, 56, 60, 14, 0xFFF0F1F2, 8);
+        rounded(canvas, box(300, 40, 206, 28), 0xFFF4F4F4);
+        text(canvas, 370, 60, 14, 0xFF202224, 6);
+    });
+    float words = contrast(ink(page, 56, 60, 14), page.at(240, 54));
+    expect(tone(page.at(240, 54)).l < 0.4f && words >= 7, "a light control's pale words on a dark page", words, 7);
+    expect(page.at(310, 54) == 0xFFF4F4F4, "a white button on a dark page stays");
+}
+
+// A header's picture with nothing on its left: what is written there lies on
+// the page, what is written on the right on the picture.
+static void partly()
+{
+    static const MlxDarkPictures halves { [](const SkImage&, const SkRect&, const MlxDarkImagePlace&) {
+        MlxDarkImageVerdict verdict;
+        verdict.authorColor = verdict.color = { 1, 0.9f, 0.5f, 0.45f };
+        verdict.spread = 0.2f;
+        verdict.cells = std::make_shared<const MlxDarkCells>();
+        return verdict;
+    }, pattern, nullptr };
+    SkBitmap pixels;
+    pixels.allocPixels(SkImageInfo::MakeN32Premul(100, 20));
+    pixels.eraseColor(SK_ColorTRANSPARENT);
+    pixels.erase(0xFFFFE680, SkIRect::MakeXYWH(50, 0, 50, 20));
+    pixels.setImmutable();
+    auto header = pixels.asImage();
+    Page page(600, 200);
+    page.where.pictures = &halves;
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 600, 200), white);
+        canvas.drawImageRect(header, box(0, 0, 600, 120), SkSamplingOptions());
+        text(canvas, 40, 60, 16, black, 8);
+        text(canvas, 420, 60, 16, black, 8);
+    });
+    expect(contrast(ink(page, 40, 60, 16), page.at(20, 20)) >= 7, "written beside a header's picture", contrast(ink(page, 40, 60, 16), page.at(20, 20)), 7);
+    expect(ink(page, 420, 60, 16) == black, "written on it");
 }
 
 // A page of all kinds, for the pieces and the times.
@@ -848,6 +991,25 @@ static void layersApart()
     expect(contrast(ink(page, 20, 40, 16), 0xFF1E2028) >= 10, "text over a layer that turned", contrast(ink(page, 20, 40, 16), 0xFF1E2028), 10);
     expect(ink(page, 420, 40, 16) == white, "text over a layer that stayed");
     expect(page.ground.foreign().size() == 2, "the places are remembered", page.ground.foreign().size(), 2);
+
+    // A header that stays while the page moves beneath it: one shade,
+    // whichever section it is painted again over.
+    Page header(800, 60);
+    SkColor beneath = white, turned = 0xFF1E2028;
+    header.where.beneath = [&](SkPoint, MlxDarkPlace& place) {
+        place = { SkColor4f::FromColor(beneath), SkColor4f::FromColor(turned) };
+        return true;
+    };
+    auto band = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 60), white);
+        text(canvas, 20, 40, 16, black);
+    };
+    header.paint(band);
+    SkColor shade = header.at(400, 5);
+    beneath = 0xFFC5D0D3;
+    turned = 0xFF05171E;
+    header.paint(band);
+    expect(shade != white && header.at(400, 5) == shade, "a header keeps its shade while the page moves");
 }
 
 // What a whole layer is laid by, and seen through: a filter or a blend mode
@@ -983,6 +1145,19 @@ static void drawings()
         shape(canvas, 8);
     });
     expect(contrast(ink(page, 100, 60, 16), page.at(250, 50)) >= 7, "the words after a drawing are the page's again");
+
+    // A drawing's gradient: each of its colours by the verdict.
+    Page other(300, 100);
+    other.where.pictures = &some;
+    other.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 300, 100), white);
+        mlxDarkNoteBegin(canvas, box(20, 20, 200, 60), MlxDarkNote::VectorImage, 7);
+        SkPaint paint;
+        paint.setShader(fade({ 20, 0 }, { 220, 0 }, { SkColor4f::FromColor(0xFFC00A0F), SkColor4f::FromColor(0xFF203040) }));
+        canvas.drawRect(box(20, 20, 200, 60), paint);
+        mlxDarkNoteEnd(canvas);
+    });
+    expect(contrast(other.at(21, 50), 0xFF3FF5F0) < 1.05f && contrast(other.at(218, 50), 0xFFDFCFBF) < 1.05f, "a drawing's gradient follows its verdict, colour by colour", contrast(other.at(21, 50), 0xFF3FF5F0), 1);
 }
 
 static void times()
@@ -1047,6 +1222,10 @@ int main(int count, char** arguments)
     shadows();
     floating();
     rims();
+    partly();
+    controls();
+    dots();
+    shape();
     pieces();
     layersApart();
     wholeLayers();
