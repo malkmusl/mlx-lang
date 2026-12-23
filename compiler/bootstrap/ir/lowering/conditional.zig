@@ -55,9 +55,13 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
 
 /// A branch's value; where the result is an optional whose null is no
 /// niche (`?u32`, `?Point`: optionals.zig), as one
-/// (null, or a value with its presence: LirBuilder.lowerTyped).
+/// (null, or a value with its presence: LirBuilder.lowerTyped), and where
+/// it is an f32 or f64, with the bits of that type (the literal of `if c
+/// { 1.0 } else { x }` with an f32 x was stored as the low half of an
+/// f64: 0.0).
 pub fn branchValue(builder: anytype, branch: Node.Index, result_type: u32) !?Inst.Index {
     if (builder.sema.type_pool.taggedOptionalChild(result_type) != null or
-        builder.sema.type_pool.optionalAggregateChild(result_type) != null) return builder.lowerTyped(branch, result_type);
+        builder.sema.type_pool.optionalAggregateChild(result_type) != null or
+        builder.sema.type_pool.get(result_type).isFloat()) return builder.lowerTyped(branch, result_type);
     return builder.lowerNode(branch);
 }
