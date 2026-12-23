@@ -371,6 +371,30 @@
 #                                       brixOS's handle_duplicate and
 #                                       channel_send: the duplicate and
 #                                       transfer rights asked for
+#   tests/735_kernel_shared_file_position_runtime.mlx
+#                                       brixOS's copied handles (dup, fork,
+#                                       spawn) share their place in a file
+#   tests/736_kernel_sticky_directory_runtime.mlx
+#                                       brixOS's sticky directories (/temporary):
+#                                       names taken by their owners alone
+#   tests/737_kernel_snapshot_permission_runtime.mlx
+#                                       brixOS's snapshots: made and taken out by
+#                                       the tree's owner and user 0 alone
+#   tests/738_kernel_file_size_bound_runtime.mlx
+#                                       brixOS's largest file: no truncate, write or
+#                                       copy past it
+#   tests/739_kernel_rename_replace_runtime.mlx
+#                                       brixOS's rename onto a name that is there:
+#                                       replaced at once, or refused untouched
+#   tests/740_kernel_listener_node_end_runtime.mlx
+#                                       brixOS's listener nodes: their end of the
+#                                       channel goes with the node, once
+#   tests/741_kernel_pipe_channel_tables_runtime.mlx
+#                                       brixOS's pipes and channels: one process
+#                                       leaves the others theirs
+#   tests/742_kernel_disk_file_too_large_runtime.mlx
+#                                       a disk's file larger than brixOS's kernel
+#                                       can hold is not opened
 #   tests/725_kernel_ps2_mouse_flick_runtime.mlx
 #                                       brixOS's PS/2 mouse moved faster
 #                                       than a packet counts, a byte lost
@@ -413,6 +437,51 @@
 #   tests/762_kernel_process_places_runtime.mlx  brixOS's process table:
 #                                       its places by memory, where a
 #                                       walk ends
+#   tests/770_priv_rules_runtime.mlx    who may run what with brixOS's
+#                                       priv: rules, damaged lines
+#   tests/780_kernel_linux_group_permission_runtime.mlx  brixOS's Linux
+#                                       setpgid and TIOCSPGRP: whose
+#                                       process, into and in front whose
+#                                       group
+#   tests/781_kernel_tree_owner_runtime.mlx  brixOS's trees: taken out
+#                                       whole, copied, given a second
+#                                       name by whom; a listener's end
+#   tests/782_priv_log_line_runtime.mlx  priv's line of the kernel's log:
+#                                       long paths, the caller's words
+#   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
+#   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
+#   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
+#   tests/770_array_list_capacity_runtime.mlx  std.ArrayList: counts no
+#                                       memory holds refused
+#   tests/771_hash_map_capacity_runtime.mlx  std.HashMap: counts no memory
+#                                       holds refused
+#   tests/772_hash_float_keys_runtime.mlx  std.hash: floats as keys, hashed
+#                                       and compared by their bits
+#   tests/773_unicode_reserve_memory_runtime.mlx  std.unicode: a buffer
+#                                       that gets no memory to grow freed
+#                                       once
+#   tests/774_glob_stars_runtime.mlx    std.glob: many stars answered in time,
+#                                       against a matcher that tries all
+#   tests/776_glob_quoted_sets_runtime.mlx  std.glob: quoted "!", "^" and "-"
+#                                       of a set are its members
+#   tests/775_page_allocator_alignment_runtime.mlx  std.page_allocator:
+#                                       alignments above a page
+#   tests/777_zero_sized_elements_runtime.mlx  std.ArrayList, std.HashMap and
+#                                       std.AutoHashSet of struct {}
+#   tests/778_math_cbrt_range_runtime.mlx  std.math.cbrt from the smallest
+#                                       double to the largest
+#   tests/779_array_list_owned_slice_runtime.mlx  std.ArrayList.toOwnedSlice
+#                                       without memory to cut the block
+#   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
+#                                       2^64 refused
+#   tests/722_kernel_archive_store_runtime.mlx
+#                                       brixOS's store of packed files
+#                                       (Store) over the kernel's frames,
+#                                       four threads as its processors
+#                                       (kernel_memory below)
+#   tests/723_kernel_vfs_packed_files_runtime.mlx
+#                                       brixOS's file tree over damaged
+#                                       packed files (kernel_memory)
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -449,6 +518,7 @@ run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
+run 778_math_cbrt_range_runtime "cbrt within an ulp of the correctly rounded root from the smallest double to the largest, whole numbers from their cubes exactly, over every exponent"
 run 351_random_runtime "getrandom, xoshiro256**, splitmix64 and xorshift64*"
 run 352_terminal_tty_runtime "a pty's size, raw mode and process groups"
 run 353_fs_whole_files_runtime "files read and written whole, mkdir -p and the program's path"
@@ -457,8 +527,11 @@ run 411_xdg_open_runtime "a file opened with the desktop's application for it: i
 run 355_passwd_runtime "accounts and groups by name and number, malformed lines passed over"
 run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
+run 774_glob_stars_runtime "patterns of 200 stars, of sets between stars and of 4000 brackets that nearly match, answered in a moment; every pattern of up to five signs against every short text as a matcher that tries every place for every star says"
+run 776_glob_quoted_sets_runtime "a quoted ! or ^ of a set does not negate it, a quoted - makes no range, as bash has it; every pattern of up to four signs with every choice of quoted bytes as the same pattern with backslashes"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
 run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
+run 773_unicode_reserve_memory_runtime "std.unicode.reserve, produce, transform and toUpper with the first, second, ... allocation failing: every block freed once, with its length, the buffer as it was"
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
@@ -501,7 +574,17 @@ run 383_mime_xml_text_runtime "media types by a file's extension and first bytes
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
+run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
+run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
+run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, a block taken out and given back; 100000 appends and pops with every block given back"
+run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"
+run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
+run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
+run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size: counted, taken out and given back, no block asked for them; a map from it to values"
+run 779_array_list_owned_slice_runtime "a block taken out of a list is of the size of its slice: without memory to cut it null, the list as it was; every free with the length the block was given with"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
+run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
+run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"
@@ -609,7 +692,7 @@ run 637_kernel_linux_sigpipe_runtime "brixOS's Linux writes (linux/system.mlx, N
 run 638_kernel_linux_dup3_cloexec_runtime "brixOS's Linux dup3 (files.mlx, Descriptors.duplicateToWith), built for the host over the kernel's descriptor table: a copy made with O_CLOEXEC closed on exec and the original not, dup2 onto it again not, the copy the same pipe end"
 run 639_kernel_terminal_nonblocking_read_runtime "brixOS's terminal reads (files.mlx Descriptors.read), built for the host over a chunk of nodes in the test's memory and the kernel's terminal table: O_NONBLOCK with nothing typed would_block and no wait, blocking a wait on the terminal, O_NONBLOCK with a byte typed the byte"
 run 640_kernel_poll_terminal_wake_runtime "brixOS's poll wake for a session's terminal (files.mlx Descriptors.write), built for the host over a chunk of nodes and the kernel's terminal and pipe tables: a write to session_control moves the change count poll waits on and makes the terminal readable; a write to the terminal moves it too"
-run 641_kernel_linux_rlimit_runtime "brixOS's Linux getrlimit and prlimit64 (linux/system.mlx, System.limitOf), built for the host: RLIMIT_NOFILE the descriptor table's size (255; a descriptor at it refused by the table), RLIMIT_STACK and RLIMIT_AS unlimited as before"
+run 641_kernel_linux_rlimit_runtime "brixOS's Linux getrlimit and prlimit64 (linux/system.mlx, System.limitOf), built for the host: RLIMIT_NOFILE the descriptor table's size (4,095; a descriptor at it refused by the table), RLIMIT_STACK and RLIMIT_AS unlimited as before"
 run 642_kernel_linux_madvise_range_runtime "brixOS's Linux mprotect and madvise (linux/system.mlx, System.memoryRangeError), built for the host: a start off a page EINVAL, ranges in the user's half to its end 0, ranges past the user's end, above it or wrapping ENOMEM"
 run 643_kernel_linux_utimensat_runtime "brixOS's Linux utimensat (linux/filecalls.mlx, FileCalls.timesKind), built for the host: NULL and UTIME_NOW (with UTIME_OMIT) now, any time of the caller's choosing given (the owner's alone), both UTIME_OMIT nothing, a tv_nsec of 10^9 or more EINVAL"
 run 650_kernel_branch_pinned_page_runtime "brixOS's process_branch (memory.mlx, Space.copiedAtBranch, the rule of shareTable), built for the host: a writable page held by more than the process (pinned for the card by gpu_memory_of) copied for the child and kept writable in the parent; one held by the process alone, read-only or copy-on-write pages shared as before"
@@ -625,7 +708,15 @@ run 659_kernel_elf_segment_bounds_runtime "brixOS's ELF loading (elf.mlx, Segmen
 run 660_kernel_archive_bounds_runtime "brixOS's boot archive (archive.mlx, Archive.at, count, file, find), built for the host over archives made here: BRIXFS02 and BRIXFS01 archives as written; another magic or version (00, 04) no files; a count of 2^40 or one record more than fit no files, the most that fit taken; records at 1 GiB, one byte past the end, packed bytes past it and an offset that wraps a file of no bytes, and find none"
 run 700_kernel_node_open_no_access_runtime "brixOS's node_open (native/nodes.mlx, openFlags, and files.mlx), built for the host: flags 0 (neither read nor write, whose read permission is not looked at) gives no read and no write right, the descriptor table keeps that and its read refuses the handle, a copy of it reads no more; read, write, both, write and append as before"
 run 701_kernel_channel_receive_directory_runtime "brixOS's channel_receive (files.mlx, Descriptors.insert after takeOut), built for the host over nodes in the test's memory and two descriptor tables: a file sent into a slot that held another path-opened file names the directory it was opened in, held once; closing it lets that directory go and leaves the old directory's other holder its count"
-run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, handle_duplicate_at and channel_send (native/objects.mlx, mayDuplicate and mayMove), built for the host: a full handle copied with its rights, a subset or 0, not with a right it lacks, and moved; a copy narrowed to read and wait neither copied nor moved; one narrowed to read, duplicate and transfer copied with read or 0, not with write, and moved"
+run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, handle_duplicate_at, channel_send, process_spawn and node_map (native/objects.mlx, mayDuplicate, mayMove and mayMap), built for the host: a full handle copied with its rights, a subset or 0, not with a right it lacks, and moved; a copy narrowed to read and wait neither copied nor moved; one narrowed to read, duplicate and transfer copied with read or 0, not with write, and moved; a display's pixels mapped with the read and the write right, a file with the read right"
+run 735_kernel_shared_file_position_runtime "brixOS's descriptors copied from one open (files.mlx, Position), built for the host over the kernel's own tree: a fork's child and its parent write one log after one another, two descriptors of one process (2>&1), a launched program's and one sent in a message go on from one place; a seek seen by the others, a positioned read not; two opens a place each; a directory's listing goes on; the shared places given back"
+run 736_kernel_sticky_directory_runtime "brixOS's sticky bit (vfs.mlx, Vfs.mayTake, and names.mlx, removable and rename), built for the host over the kernel's own tree: in a 01777 directory another user's node neither renamed away nor renamed over nor removed, one's own as before; the directory's owner and the system's user take any; a directory without the bit by its write permission alone, a read-only one read_only"
+run 737_kernel_snapshot_permission_runtime "brixOS's snapshots (names.mlx, snapshot and removeSnapshot, and vfs.mlx, Vfs.cloneTree), built for the host over the kernel's own tree: a user's REMOVE_SNAPSHOT of /system or of another's tree denied with everything in it left; a snapshot of another's tree denied; one's own made with its files' owners kept (a device's node the system's user's), read, and taken out again; one's own tree in a directory one may not write denied, in a read-only one read_only"
+run 738_kernel_file_size_bound_runtime "brixOS's largest file (vfs.mlx, Vfs.MAX_SIZE), built for the host over the kernel's own tree: truncate, write and copyRange past it, at 2^62, 2^63 and where the end wraps too_large with the file as it was, a hole's copy as well; to its last byte done; Linux's truncate and ftruncate (linux/filecalls.mlx, truncateNode) EFBIG there and EINVAL for a negative length"
+run 739_kernel_rename_replace_runtime "brixOS's rename onto a name that is there (names.mlx, rename, and vfs.mlx, Vfs.replace), built for the host over the kernel's own tree: across volumes cross_volume with both files and names as they were; within one the name has the new file and the old is freed, or stays for its open handle or its other name, with no frame of memory left too; in a directory of 200 names; a directory onto an empty one, onto a full one not_empty"
+run 740_kernel_listener_node_end_runtime "brixOS's listener nodes (vfs.mlx, collect and cloneTree, with channel.mlx), built for the host over the kernel's own tree: the node's end of its channel let go when the node goes, by an unlink, a rename over it or a tree taken out, not when one of two names goes; a snapshot leaves it out, a node that never got a channel holds none"
+run 741_kernel_pipe_channel_tables_runtime "brixOS's pipes and channels (pipe.mlx, channel.mlx and files.mlx), built for the host over frames of its own: 2,000 pipes of one process and another's still made, past the users' share too_many for them and not for the system's user, every buffer back when they are closed; bytes round a buffer's end, a FIFO's one pipe while it is open; channels alike, 48 full messages through a queue of 16, no memory for a message said with nothing sent, a chain of 1,500 channels in each other's messages let go with its first end"
+run 742_kernel_disk_file_too_large_runtime "a disk's file larger than the kernel's tree can hold (vfs.mlx, blocksToLoad, files.mlx, openNode), built for the host over frames of its own: a disk's reader goes through the blocks the file has and never more than MAX_SIZE's, for blocks of 1, 2 and 4 KiB and any size an inode may say; too_large to open it to read or write, a handle that only names it given, a file of MAX_SIZE opened"
 run 725_kernel_ps2_mouse_flick_runtime "a PS/2 mouse with a wheel moved faster than a packet counts (ps2mouse.mlx, built for the host): packets with either or both overflow bits and movement bytes of every value click nothing and stay in step (ids 3 and 4), say as far as a packet goes on the count that overflowed, the wheel, and the buttons of the packet before; each byte of a slow movement's packet lost once: in step again within a packet, no button, no jump; a mouse without a wheel as before"
 run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui program (panel_input.mlx, wheelSteps): 15 pixels a notch, 1 to 20 notches in one event both ways, a shorter notch one step; fingers one step in their direction"
 run 727_compositor_still_pointer_runtime "the compositor's wheel and buttons with a pointer that rests (windows.mlx, built for the host): a turn goes to the window that opened above the one the pointer was moved over, back to the one below once the upper is gone from there, to none where there is none; a press is the upper window's, which keeps the pointer while the button is held; no motion where nothing changed"
@@ -639,11 +730,53 @@ run 757_kernel_restart_survivors_runtime "brixOS's first process started again (
 run 758_kernel_igb_ring_runtime "brixOS's Intel network driver (igb.mlx, Igb.transmit), built for the host with its registers and ring in memory: 15 frames taken, the 16th refused, from every place the head can be at (the tail at the head is an empty ring to the device); a frame sent makes room for one"
 run 759_kernel_msi_control_runtime "the control word that switches a device's MSI on (brixOS's pci.mlx, Pci.messageOn, built for the host): enabled with one message whatever number it was left with (1 to 128), the read-only bits as they were read"
 run 762_kernel_process_places_runtime "the places of brixOS's process table (scheduler.mlx), built for the host: how many memory adds, 240 at most; what is left of the thread table for further threads as without them; the walks' end is the highest place in use through 20,000 processes made and gone in any order, the table full, no place more, and empty again" 13 "the process table grows with memory, and a walk over it ends at the highest place in use"
+run 770_priv_rules_runtime "who may run what as whom with brixOS's priv (projects/brix/priv/rules.mlx, built for the host): a rule for a user and for a group by its members, the account's own group and the kernel's, narrowed by as and command, with and without a password; every other user, account and program refused, one spelt alike too; 17 kinds of damaged line permit nothing and are named by their number while the lines beside them hold; of the caller's variables the terminal's name and the language alone kept, and only as plain words"
+run 780_kernel_linux_group_permission_runtime "brixOS's Linux setpgid and TIOCSPGRP (linux/system.mlx, System.setGroup and putInFront), built for the host over a table of six processes: a process moves itself and its children and nobody else, user 0 too; into a group of its own or one that a process of its user's is in, an ended one's too; another user's group is EPERM there and in front of a terminal, one nobody is in EPERM and ESRCH, and the terminal keeps the front group it had"
+run 781_kernel_tree_owner_runtime "brixOS's trees and whose they are (names.mlx, vfs.mlx, channel.mlx), built for the host over nodes and frames in the test's memory: REMOVE_SNAPSHOT takes out a tree only from a directory the caller may write and only one that is all theirs; a snapshot's nodes are their originals' owners', a link's too; another user's node gets a second name only from who may read and write it; a listener's channel end goes once, with the last name, and no copy of a tree has a listener"
+run 782_priv_log_line_runtime "the line of the kernel's log that says who ran what with brixOS's priv (projects/brix/priv/line.mlx), built for the host: short ones whole; a path of 1,000 bytes shown by its start and its end with the program's name, the account and the whole outcome behind it within the kernel's 320 bytes; spaces and what cannot be printed are ? in the caller's words, which read as no outcome of their own"
+# The kernel's code over memory of the test's own: a copy of projects/brix's
+# modules in which two things are changed, each in one place. The kernel's
+# view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
+# map something, and the privileged operations (cpu.mlx's op1 and op2, a
+# SYSCALL into the boot blob: Linux would take it for one of its own) do
+# nothing: this is processor 0, a port reads as with no device there.
+kernel_memory() {
+    local test=$1 words=$2 dir=$work/kernel_memory status=0
+    if [[ ! -d $dir ]]; then
+        mkdir -p "$dir/tests" "$dir/projects/brix"
+        cp -r projects/brix/kernel projects/brix/registers "$dir/projects/brix/"
+        cp projects/brix/*.mlx "$dir/projects/brix/"
+        # (The records the kernel shares with std, by their path.)
+        mkdir -p "$dir/std/bootstrap/os"
+        cp std/bootstrap/os/*.mlx "$dir/std/bootstrap/os/"
+        sed -i 's/^    pub const KERNEL_VIRTUAL: usize = 0xFFFF800000000000$/    pub const KERNEL_VIRTUAL: usize = 0x100000000000/' "$dir/projects/brix/layout.mlx"
+        sed -i -e 's/^extern("syscall") fn op1(number: usize, a1: usize) -> isize {}$/fn op1(number: usize, a1: usize) -> isize { return if number == layout.Op.CPU_ID { 0 } else { 0xFF } }/' \
+            -e 's/^extern("syscall") fn op2(number: usize, a1: usize, a2: usize) -> isize {}$/fn op2(number: usize, a1: usize, a2: usize) -> isize { return 0 }/' "$dir/projects/brix/kernel/cpu.mlx"
+    fi
+    if ! grep -q 'KERNEL_VIRTUAL: usize = 0x100000000000$' "$dir/projects/brix/layout.mlx" || grep -q '^extern("syscall")' "$dir/projects/brix/kernel/cpu.mlx"; then
+        echo "FAIL $test: layout.mlx or cpu.mlx is written another way than kernel_memory (tests/run_std_modules.sh) expects"
+        failures=$((failures + 1))
+        return
+    fi
+    cp "tests/$test.mlx" "$dir/tests/"
+    if ! "$compiler" --quiet "$dir/tests/$test.mlx" -o "$work/$test"; then
+        echo "FAIL $test did not compile"
+        failures=$((failures + 1))
+        return
+    fi
+    "$work/$test" || status=$?
+    if [[ $status -eq 13 ]]; then
+        echo "ok   $test: $words"
+    else
+        echo "FAIL $test: check $status failed"
+        failures=$((failures + 1))
+    fi
+}
+kernel_memory 722_kernel_archive_store_runtime "the kernel's store of packed files (projects/brix/kernel/archive.mlx, Store) over its own frames (memory.mlx), real threads as four processors: every chunk's bytes, a chunk with a flipped byte, tables and sizes that lie, two records of the same bytes, memory out, claims left lying and taken back, chunks made by a claim and a fetch at once while other programs write over what came back; every frame accounted for, none free twice"
+kernel_memory 723_kernel_vfs_packed_files_runtime "the kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive with damaged packed files: reads, copies, writes and cuts at a damaged chunk are io_error and change nothing, what lies before it is had, memory out is no_space, a write makes pages of the file's own"
 run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
 run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
 run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
-run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it"
-run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path"
 run 491_desktop_mode_change_runtime "the desktop laid out anew when the display's mode changes while the compositor runs, on the host: where a window goes in a work area that changed (the room beside it shared out as before, one off the new screen brought inside, one larger than it made its size, there and back where it was); the top bar and the dock, a maximized, a fullscreen, a snapped, two tiled, a floating, a too large and a minimized window from 1024x768 to 800x600, to 3840x1080 and back; the question whether to keep the mode: its card and buttons on small and large screens, its seconds, its words in English and German, Enter, Escape, other keys held, a click on each button and elsewhere, drawn dimming the screen with Keep in the accent"
 run 535_compositor_key_repeat_runtime "the compositor's keyboard as brixOS's backend feeds it: a held key's press again (a PS/2 keyboard's typematic repeat) goes to no one; with the de-ru keymap and without one, Shift, Control, Alt and AltGr held past the repeat's delay let go at their one release, Caps Lock held so locks once and unlocks at its next press, a letter's repeats and its press after the release; without a keymap Right Alt holds Alt (Mod1) and of two keys holding the same modifier one let go leaves it held"
 run 536_ui_keyboard_keys_runtime "std.ui's keyboard: what each key holds by the keymap the compositor sent, in the group in use: Right Alt the third level on a German keymap and Alt where the keymap makes it Alt_R in Mod1 (US), both in a keymap of two layouts (us,de) by the group, Caps Lock Lock and Control under ctrl:nocaps, Menu Super under altwin:menu_win, without a keymap (and after one std.xkb cannot read) what the keys' names say; the keymap's state fresh after reading them"

@@ -705,11 +705,7 @@ pub const Scheduler = struct {
         }
         if k == top { return }
         if @intCast(usize, p.*.mainThread) == slot { p.*.mainThread = @intCast(u32, k) }
-        if @intCast(usize, p.*.eventThread) == slot {
-            p.*.eventThread = @intCast(u32, k)
-            // (What is queued is brought to it as an event sent is.)
-            self.tell(p)
-        }
+        if @intCast(usize, p.*.eventThread) == slot { self.setEventThread(p, k) }
     }
 
     // Every thread of `p` but the running `t` ends (process_replace:
@@ -743,7 +739,7 @@ pub const Scheduler = struct {
         wait.changed()
         if @intCast(usize, p.*.events.upcallThread) != mine { p.*.events.upcallThread = thread.Threads.NONE }
         p.*.mainThread = @intCast(u32, mine)
-        p.*.eventThread = @intCast(u32, mine)
+        self.setEventThread(p, mine)
         // (The caller is the process's first thread from now on: what it
         // counted as another thread is given back.)
         const own = &self.*.threads.briefs[mine]
@@ -890,26 +886,29 @@ pub const Scheduler = struct {
 
     // thread_alert for the thread in `slot`, the word at `address`
     // holding `ticket` as the call looked: a wait on a word that asked
-    // for alerts (memory_wait's flag alertable) and is undecided is
-    // decided interrupted; a call that waits for something outside the
-    // program (`polled`: the caller looked at the call its registers
-    // say, native/calls.mlx) ends interrupted, in the registers it
-    // waits with, and the thread goes on behind its SYSCALL; a thread in
+    // for alerts (memory_wait's flag alertable) and is undecided, and a
+    // call that waits for something outside the program (`polled`: the
+    // caller looked at the call its registers say, native/calls.mlx),
+    // end interrupted, in the registers the thread waits with, and it
+    // goes on behind its SYSCALL: it waits in no call any more, so that
+    // an upcall that runs first does not say it ended one, which its
+    // handler could have made again with the alert spent. A thread in
     // neither keeps the alert, one a thread (a later one takes an
     // earlier one's place), for the next such wait it begins
     // (native/threads.mlx's alerted).
     pub fn alert(self: *Self, slot: usize, address: usize, ticket: u32, polled: bool, interrupted: usize) -> void {
         const t = &self.*.threads.records[slot]
         const b = &self.*.threads.briefs[slot]
-        if b.*.state == ThreadState.blocked {
-            if b.*.waiting == WaitKind.memory {
-                if t.*.waitFlags & thread.WaitFlags.ALERTABLE != 0 && self.decide(slot, thread.Outcome.INTERRUPTED) { return }
-            } else if polled && t.*.inCall {
+        if b.*.state == ThreadState.blocked && t.*.inCall {
+            const onWord = b.*.waiting == WaitKind.memory
+            const over = if onWord { t.*.waitFlags & thread.WaitFlags.ALERTABLE != 0 && self.decide(slot, thread.Outcome.INTERRUPTED) } else { polled }
+            if over {
                 t.*.context.rax = interrupted
                 t.*.context.rip += 2
                 t.*.inCall = false
                 t.*.timedOut = false
-                self.readied(slot, t)
+                t.*.outcome = thread.Outcome.NONE
+                if !onWord { self.readied(slot, t) }
                 return
             }
         }
@@ -1038,7 +1037,8 @@ pub const Scheduler = struct {
     // `p`'s events go to its thread in `slot` from now on. The signals
     // of the Linux layer's view that waited for the thread before go
     // with them (but a fault's own, which is that thread's), and what is
-    // queued is brought to the new one as an event sent is.
+    // queued is brought to the new one as an event sent is. A kill among
+    // it goes on with a thread that is suspended too (`send`).
     pub fn setEventThread(self: *Self, p: *Process, slot: usize) -> void {
         if p.*.eventThread == @intCast(u32, slot) { return }
         if p.*.eventThread != thread.Threads.NONE {
@@ -1048,6 +1048,7 @@ pub const Scheduler = struct {
             from.*.pending &= own
         }
         p.*.eventThread = @intCast(u32, slot)
+        if p.*.events.killed() || self.*.views[slot].pending & linux_signals.Signal.bit(linux_signals.numberOf(Event.KILL, 0)) != 0 { self.*.threads.unmark(slot, Brief.SUSPENDED) }
         self.tell(p)
     }
 
@@ -1453,6 +1454,34 @@ pub const Scheduler = struct {
         return false
     }
 
+    // Whether a process is in the group `group`, one that ended and that
+    // its parent has not heard of yet too: a pipeline's next process joins
+    // the first one's group even when the first is through already.
+    pub fn groupKnown(self: *Self, group: usize) -> bool {
+        var k: usize = 0
+        while k < self.*.top {
+            const q = &self.*.processes[k]
+            if q.*.state != ProcessState.free && q.*.group == group { return true }
+            k += 1
+        }
+        return false
+    }
+
+    // Whether `p` may put a process into the group `group`, or that group
+    // in front of a terminal, naming it by its number (Linux's setpgid and
+    // TIOCSPGRP): a process of its own user is in it, or `p` is the
+    // system's and anyone is. (Whoever chooses a terminal's front group
+    // chooses whom its keys and its hangup end, whatever their user.)
+    pub fn groupOpenTo(self: *Self, p: *const Process, group: usize) -> bool {
+        var k: usize = 0
+        while k < self.*.top {
+            const q = &self.*.processes[k]
+            if q.*.state != ProcessState.free && q.*.group == group && (p.*.user == 0 || q.*.user == p.*.user) { return true }
+            k += 1
+        }
+        return false
+    }
+
     // The event `kind` from the kernel to the process group `group`.
     pub fn sendGroup(self: *Self, group: usize, kind: u32, detail: u32) -> void {
         var k: usize = 0
@@ -1463,8 +1492,35 @@ pub const Scheduler = struct {
         }
     }
 
+    // The event `kind` of `sender`'s to a group: to those of its
+    // processes that are the sender's user's, to all of them when that is
+    // the system's (0). (A group may hold another user's: priv's command
+    // is in the job of the shell it was typed at. The terminal's own
+    // events, sendGroup's, reach everyone.) not_found when no process is
+    // in the group, no_right when none in it is the sender's user's.
+    pub fn sendGroupFrom(self: *Self, sender: *const Process, group: usize, kind: u32, detail: u32) -> isize {
+        var found = false
+        var sent = false
+        var k: usize = 0
+        while k < self.*.top {
+            const q = &self.*.processes[k]
+            if alive(q) && q.*.group == group {
+                found = true
+                if sender.*.user == 0 || q.*.user == sender.*.user {
+                    sent = true
+                    self.send(q, kind, detail, sender.*.pid)
+                }
+            }
+            k += 1
+        }
+        if sent { return 0 }
+        return if found { Status.no_right } else { Status.not_found }
+    }
+
     // The events the terminal's characters asked for (Ctrl-C, Ctrl-\,
-    // Ctrl-Z: interrupt, quit, suspend) to its foreground group.
+    // Ctrl-Z: interrupt, quit, suspend) to its foreground group; and what
+    // became of the terminal itself: another size (a notice), its control
+    // side gone (a hangup).
     pub fn terminalSignals(self: *Self) -> void {
         var k: usize = 0
         while k < terminal.count() {

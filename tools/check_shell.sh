@@ -56,6 +56,8 @@ snippets=(
     'echo $(echo sub) `echo bq` "$(echo a; echo b)" "$(printf "x\n\n\n")"'
     'echo *.txt; echo "*.txt"; echo *.none; echo [ab]*.txt; echo ?lpha.txt'
     'set -f; echo *.txt'
+    'mkdir -p quoted; cd quoted; touch "!mark" ./-dash apple berry; echo ["!"a]*; echo ["!"]mark; echo ./[a"-"z]*; echo [!"a"]e*'
+    'for w in a b ! - m z; do case $w in ["!"a]) echo "$w one";; esac; case $w in [a"-"z]) echo "$w two";; esac; case $w in [!"!"a]) echo "$w three";; esac; done'
     'echo a b c | wc -w; printf "%s\n" one two | tail -1'
     'echo "a  b" > out.txt; cat < out.txt; echo more >> out.txt; wc -l < out.txt'
     'echo to-stderr >&2 2> /dev/null; echo visible 2>&1; echo hidden > /dev/null; echo end'

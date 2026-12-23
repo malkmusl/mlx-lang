@@ -132,7 +132,7 @@ that a copy-on-write tile is written by one job only.
    A change that removes or narrows a mapping reaches every processor
    that runs the process before the frame or the address is used again,
    with no timeout (RT 1.7).
-4. **Threads wait on words of memory** (native calls 88, 89): locks and
+4. **Threads wait on words of memory** (native calls 90, 91): locks and
    joins cost no kernel entry when nobody waits; a wait's outcome is
    decided once; kill and Ctrl-C reach a thread that waits.
 5. **Safety by restriction, not by analysis.** No general closures:
@@ -855,7 +855,7 @@ Sizes: **small** (a few hundred lines, few files), **medium**, **large**
 | 16 (built, 2026-12-22) | L3 | the four classes, `@local`, `@sealed`; `std.shared` | L0, L1 | large | yes, with K9 and K11 (3.6 #12) |
 | 17 (built, 2026-12-22; one fixture waits for step 20's block literal) | L4 | borrows; `std.owned.Box`, `List` | L3 | large | yes, with K4 |
 | 18 | K3 | hand-over, priority inheritance, `memory_move` (`memory_requeue` as built), `thread_alert` (calls 90, 91, 95 and 101 as built) | K2 | medium | yes; built 2026-12-22 |
-| 19 | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
+| 19 (built, 2026-12-22, not yet run on brixOS; the wrapping of its callers waits for G1) | S2 | typed `std.sync`, `Region`, the shared heap, `@shared` declarations | S1b, K3, L4 | large | yes (decision 5.12) |
 | **C** | | **Structured concurrency** | | | |
 | 20 | L5 | sequential blocks, the block syntax; errors returned and matched in `!T` | L4 | medium | yes, with K10 |
 | 21 | L6a | task, each and scope blocks; the capture table; the regime gate; `std.task` serial | L5 | large | **blocked until G2**: K1, K5, K11 and the two new primitives are unreviewed |
@@ -885,7 +885,7 @@ numbered step:
 | L13 | the main thread's arena sized by the build: `mlx4 --arena-size=BYTES` (std.build: `Build.option`), rounded and bounded as `Options.arenaSize` (3.6 #25); `_start` maps it (on aarch64 the global arena), and std.turns and std.crash take the main arena's end from a word `_start` writes, not from `std.turns`' `ARENA_SIZE`. A program built without it is the same bytes | S1b | small | step 8 |
 | O2 | the switch ring (call 98) and the per-processor lanes | K4b, O1 | medium | step 31 |
 | K5c | per-processor ready queues with stealing by distance in the kernel; MWAIT idle | K4b, K5b | medium | step 31 |
-| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below, with what is measured of (P)) | K2 | medium | step 7 |
+| K6 | the descriptor table in frames: 4,095 handles a process. **Built** (2026-12-22; "K6, as built" below; reviewed, but its check in its last form and (P) on the newest tree are still to run) | K2 | medium | step 7 |
 | S5 | contained traps | S3; decision 5.4 | medium | step 26 |
 
 **K6, as built** (branch `wt-threads-k6`, on 988ffb08b; 2026-12-22).
@@ -927,12 +927,33 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   255, do the same work as before (handles up to slot 255), so
   `tools/check_brix_passes.sh`'s workload is what it was recorded with;
   what a full table answers is `tools/check_brix_handles.sh`'s now.
-  Measured: `tools/check_brix_costs.sh` passes, every figure at or
-  below its bound (the least with one region: umask 1,984, a branch
-  315,638, a spawn 98,693, a spawn that runs 393,887, a file's read
-  3,264 instructions). `tools/check_brix_passes.sh`: not run yet when
-  this was written (the machine's lock); the step is not closed before
-  it.
+  Measured on the merged tree (ebc6634bf with the review's fixes):
+  `tools/check_brix_costs.sh` passes, every figure at or below its
+  bound (the least with one region: umask 1,999, a branch 319,343, a
+  spawn 100,648, a spawn that runs 395,946, a file's read 3,320
+  instructions). At K6's own tip, before the merge, they were 1,984,
+  315,638, 98,693, 393,887 and 3,264; step 18 measured K6's base
+  (988ffb08b) at 1,984, 316,077, 99,013, 394,535 and 3,437: by these
+  K6 made none of them dearer.
+  **`tools/check_brix_passes.sh` fails** on the merged tree, on five
+  figures: `-smp 1` a call 4,625 (bound 3,631), a fault 8,972 (8,811),
+  an interrupt 11,536 (10,277); `-smp 4` a call 8,056 (7,387), a fault
+  9,554 (9,386). Every count of passes, entries and nested holds is
+  within its bound. The calls are not K6's doing: step 18's run at
+  988ffb08b, before K6, has 5,361 for the `-smp 1` call. That is 1,441
+  million cycles over the record in the workload's 816,191 calls, about
+  what unpacking the programs takes: since 03224db5a (after the
+  record's 80af14b30) the image's programs are packed, and a program was
+  unpacked inside the call that started it. The workload starts the 73
+  packed coreutils programs, 25,145,376 bytes; unpacking one of them
+  (`true`, 293,592 bytes, `chunks.unpack` on the host, its instructions
+  counted one by one) takes 17,180,539 instructions, 58.5 a byte, so
+  1,471 million for all. What the fault and the interrupt have more is
+  not taken apart (6 million cycles in all; K6 changes nothing on
+  either's way). c43788899 (merged since) unpacks a start's chunks
+  without the kernel held, which should take the calls down again; the
+  check has not run on a tree with it. No bound was raised and nothing
+  was recorded: a record of (P) is the owner's.
 - **Outside the kernel** a handle is taken apart in one place,
   `std.os.brix.slotOf` (`brix.SLOTS` = 4,095): std's host layer
   (`host.brixos.mlx`), the shell's (`projects/shell/host.brixos.mlx`),
@@ -981,6 +1002,30 @@ process had 255 slots, all in its record, a handle `(generation << 8) |
   RLIMIT_NOFILE and `_SC_OPEN_MAX`, close_range, poll of 100 and select
   of 99 descriptors, closed descriptors, a program given descriptor
   3000 by execve).
+- **Reviewed on the merged tree** (2026-12-22). Found and fixed, a
+  test with each: an open with the create or truncate flag made or
+  emptied the file, and an accept took the connection, before they found
+  the table full (the program could not see either afterwards);
+  `thread_create` said `too_many` where memory was out; F_DUPFD from
+  4,095 on said EMFILE; mlxlibc's poll and select looked at the first 64
+  descriptors only; and the kernel took no archive of the packed form
+  `brix-image` writes. **Ran on QEMU and passed:** `check_brix.sh`, on
+  the tree merged with wt-integ at 5edd3f736; `check_brix_threads.sh`
+  and `check_brix_costs.sh`, on ebc6634bf with the fixes; there too the
+  handles tool, its older cases at 1 processor, the new ones at 1 and 4
+  (at 2 all of these but `messages` and `replace`), but for the last
+  part of `memory`; and the extended `libc_descriptors_brixos.c` at 1, 2
+  and 4.
+  **Did not run, and must before the step is closed** (QEMU was switched
+  off on the machine, on the owner's word): `check_brix_handles.sh` as a
+  whole in its present form (its one full run, at 1 processor, failed in
+  `memory` alone, for the tool's own pages and the order of its cases;
+  the branches that are refused and the one that is made after them were
+  written again since and have only been compiled);
+  `check_brix_libc.sh` with the review's library (it stopped at the
+  non-blocking pipe that a3397ff0b has put right, before the
+  descriptors' test); `check_brix_costs.sh` and `check_brix_passes.sh`
+  on the tree with c43788899 and step 18.
 - **Not changed, and open** (6.1): one `wait` takes 64 items
   (`wait.HandleWait.MAX`, in the thread record); the tables behind the
   handles are what they were (32 streams, 32 channels, 32 timers,
@@ -5212,10 +5257,13 @@ default level and -O0). Wrong, and put right with a fixture each:
   counted again.
 - **Steps 15 and 16, `@field(x, "f")` was not `x.f`.** Only a sealed
   type's home was asked of it, so `@field(raw, "address")` read a union's
-  address outside `unsafe`, and `@field(self.*, "p")` handed out an
-  `@owned` field of a `*const Self` as an address that may write (rule
-  R6). Both spellings are one function now (`declarations.memberOf`;
-  `e7004_union_member`, `e7009_owned_through_const`).
+  address outside `unsafe`, `@field(self.*, "p")` handed out an `@owned`
+  field of a `*const Self` as an address that may write (rule R6), and
+  `const q = @field(h, "p")` made a second owner of one (the copy rule of
+  step 14). The two spellings are one now (`declarations.memberOf`,
+  `ownership.isField`; `e7004_union_member`,
+  `e7009_owned_through_const`, `e6002_field_builtin`,
+  `e6002_field_builtin_class`).
 - **Step 16, rule R6 was kept for fields only.** An `@owned` address
   that is an element of an array or slice, a part of a tuple, an
   optional's payload in one, or what a `*const @owned(P)` points at kept
@@ -5289,6 +5337,22 @@ default level and -O0). Wrong, and put right with a fixture each:
   way a list of `Box`es is walked, and `&o.?` handed the callee what the
   register held (`optional_payload_address_runtime`).
 
+(Ic) of the compiler before the review against the one after it: 804
+items, 804 the same. Open after the review:
+
+- `tools/check_raw_wrappers.sh` failed on the joined tree: its baseline
+  was from before steps 19 and K6 were merged. Closed with step 19 ("The
+  raw boundary" there): std.sync's entries are gone, the other 99 are in
+  the baseline with what each is.
+- An array, an optional and an error union of a non-copyable type are
+  copyable to the type store (step 14's limit, ownership.xml), of an
+  `@owned` address too: `const q = h.*.list` with `list: [2]@owned(*T)`
+  makes second owners in safe code. R3 does not hold for them until the
+  propagation covers them; G2's G5 names the same limit for R4 and is
+  the owner's.
+- `[2]S{ undefined, undefined }` of a struct S compiles and the program
+  crashes; the compiler of step 14 does it too.
+
 **18. K3: the rest of the word calls** (RT 1.3). `memory_move` (95;
 `memory_requeue` as built),
 wake by priority, hand-over, flag `owner` (priority inheritance,
@@ -5300,7 +5364,9 @@ event before the waiter runs: it returns 0 and holds the lock; a
 hand-over with no waiter leaves 0; an alert whose word moved on does
 nothing). *Single-threaded*: nothing (P). Medium.
 
-- **As built** (on 988ffb08b, 2026-12-22; branch `wt-threads-kernel`).
+- **As built** (on 988ffb08b, 2026-12-22, then merged with steps 14 to
+  17, K6 and the audited kernel files of `wt-integ` and checked there;
+  branch `wt-threads-kernel`).
   **The numbers**: the flags are new on `memory_wait` (90) and
   `memory_wake` (91); this plan's `memory_move` is call 95,
   **`memory_requeue` as step 10 built it** (the result woken + moved,
@@ -5324,9 +5390,13 @@ nothing). *Single-threaded*: nothing (P). Medium.
   **`owner_gone` when the thread has ended**: at once when the id
   names no thread or an ended one, and for every thread that lends to
   it at its end (`Scheduler.endThread` decides them there, 3.6 #14).
-  A thread threads lend to says so in its record (flag 16 of
-  `thread_get`'s and `thread_list`'s record; `sysinfo threads` writes
-  it). *Wide* (4): the word is a u64 at an address of 8 bytes'
+  A holder's lenders are kept in the order of what they are served by,
+  so what is lent to it is its first lender's: a wake of every waiter, a
+  hand-over and a holder's end take a step or two a waiter under the
+  kernel's lock while one rank serves them, not a look at every other
+  lender for each. A thread threads lend to says so in its record (flag
+  16 of `thread_get`'s and `thread_list`'s record; `sysinfo threads`
+  writes it). *Wide* (4): the word is a u64 at an address of 8 bytes'
   alignment, compared whole; not with owner. *Alertable* (16): below.
   8 (idle) and every other bit answer `invalid`, 1 (shared)
   `unsupported`, as before.
@@ -5359,12 +5429,16 @@ nothing). *Single-threaded*: nothing (P). Medium.
   undecided, ends `interrupted`: `memory_wait` with the flag alertable,
   and **the native calls that wait for something outside the program,
   `wait`, `read` and `write`** (every wait of theirs: they take no
-  flag). A thread in no such wait keeps the alert, one a thread (a new
+  flag; a read or a write at `STREAM_NOW`, below, does not wait). A thread in no such wait keeps the alert, one a thread (a new
   one takes the old one's place), and the word is compared again where
   the thread next begins such a wait; an alert whose word moved on by
   then is dropped. An alert is no event: no upcall runs, and a wait on
   a word without the flag is not ended and leaves a kept alert kept.
-  `process_replace` drops it.
+  `process_replace` drops it. The alert ends the call in the thread's
+  registers: an upcall that runs before the thread goes on does not
+  name it as the call it interrupted (mlxlibc's `restartCall` would
+  make it again, the alert spent; the review found that for
+  `memory_wait`).
 - **mlxlibc**: a mutex with `PTHREAD_PRIO_INHERIT` is one on these
   calls on brixOS (`compiler/libc/pthread.mlx`, `inheritLock` and
   `inheritUnlock`): its word is 0 or the holder's native id, with bit
@@ -5378,44 +5452,125 @@ nothing). *Single-threaded*: nothing (P). Medium.
   95 since step 10; the Linux layer's `FUTEX_*_PI` stay `ENOSYS` (X1).
 - **Tests.** `tests/threads/thread_table.mlx` on the host (exit 13):
   the order by rank, lending along a chain and back, a hand-over's new
-  lenders, a moved waiter's place, an owner's end, and two random
-  runs of 120,000 steps against a model (the table's audit,
-  `Threads.check`, holds the order in every bucket and both ends of
-  every lender list now; `system_info` gives its answer, at most a
-  second old, and `threadtest` and `sysinfo` read it). `threadtest`
+  lenders, a moved waiter's place, an owner's end; the two random runs
+  of 120,000 steps against a model, and a third of 60,000 steps for the
+  waits on words alone (most of them lend, many to a thread with other
+  lenders or to one that lends itself; the words are woken, one waiter,
+  several and all, handed over, their waiters moved, and holders end;
+  each thread a wake takes is the one the model names from the ranks
+  alone). The first two make 250 waits that lend and never two for one
+  holder: mutants of the lender lists passed them, and the third finds
+  them. The third keeps its rows of lenders shorter than `CHAIN` and has
+  no ring, since its model lends without an end; the step's review added
+  the two that go past that: `rows` (rows of 1 to 15 lenders, from both
+  ends) and `ringRun` (200,000 steps with rows of any length and rings;
+  no model, but the audit after every step, whom each thread lends to,
+  and nothing lent once every wait has ended). They found that **a
+  holder more than `CHAIN` threads down a row kept a rank with the last
+  of its lenders gone**, for good, and the audit (`LENT`) named it:
+  `Threads.unlend` looked again at what the holder is lent only when the
+  lender that left had been served by as much. It looks always now. No
+  program could meet it while every rank is 8. What stays, by the bound
+  itself: more than `CHAIN` threads down, what is lent can be too high
+  or too low while the lenders still wait. The table's audit, `Threads.check`, holds the order in every
+  bucket and in every lender list now; `system_info` gives its answer,
+  at most a second old, and `threadtest` and `sysinfo` read it. `threadtest`
   part 2, 19 lines (hand-over 6, owner 3, alert 8, requeue 1, wide 1),
   among them the three this step names (a hand-over, then an alert and
   an event before the waiter runs: 0, and it holds the word; a
   hand-over with no waiter: 0 in the word; an alert whose word moved
   on: nothing); `tools/check_brix_threads.sh 1 2 4`: 85 lines at each
-  count, and the qemu64 run. Mutants: 11 of `thread.mlx` on the host
-  test and 14 of the kernel on part 2 at 2 processors (KMUT_LINE).
+  count, and the qemu64 run. Mutants: 14 of the order, the lending and
+  the lender lists on the host test, all found; 16 of the kernel on
+  part 2 at 2 processors, all found too (one, a wide word compared by
+  its low half, by a wait that does not end).
   `tests/threads/libc_pthreads_brixos.c` (`inheriting`: the kinds, a
   try and a timed lock on a held mutex, the word before, while a
   thread waits and after the hand-over, four threads that count under
-  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, at 1
-  and at 4 processors (LIBC_LINE).
-- **(P), single-threaded.** `tools/check_brix_costs.sh` (guest
-  instructions a call at `-smp 1`), this tree against 988ffb08b with
-  one compiler: **a call that makes no thread costs the same to the
-  instruction** (umask 1,984, region 2,272, map 2,038, fault 6,273,
-  unmap 2,852, the four reads 3,437, 3,405, 7,416 and 17,446, the two
-  other faults 75,962 and 10,279); a branch and a spawn take 20 more
-  (316,077 to 316,097 and 99,013 to 99,033: a thread's record has ten
-  more fields to set), a spawn with its run 55 more (394,535 to
-  394,590). `tools/check_brix_passes.sh`, the two trees the same way:
-  the `-smp 1` call 5,361 to 5,366 cycles (0.09%: a call that blocks
-  looks for a kept alert, 8 instructions, and the records above), a
-  fault 8,687 and an idle take 4,531 the same, the user cycles of one
-  `floats` the same (430,312,448), `-smp 4`'s call 9,065 to 9,069.
-  **The check itself fails at 988ffb08b, before this step, on the same
-  figures** (the `-smp 1` call 5,361 against the bound 3,631, the
-  interrupt and the idle take, `-smp 4`'s call): its record is
-  80af14b30's, older than the kernel's XSAVE state and `thread_event`.
+  it, a mutex a thread ended with) in `tools/check_brix_libc.sh`, which
+  passes at 1 processor. **At 4 (`BRIX_LIBC_SMP=4`) it does not**: the
+  pthread test does not end in the check's 30 seconds. Traced on this
+  step's tree before the merge, on a loaded host, five of six runs were
+  seen to end and the sixth was running when the machine was stopped;
+  `inheriting` was through in all six, and the test's four workers, each
+  with 200 `madvise` calls that wait for every processor, had taken 8
+  to 17 s of processor time each when they were looked at. The failing
+  run on the merged tree was not traced: whether it is that and no more
+  is open.
+- **The review's host run of the kernel** (`tools/check_brix_waits.sh`,
+  no QEMU: `tools/brix_host_kernel.py` puts the machine out in a copy
+  of the kernel's sources, and `tests/threads/kernel_waits.mlx` makes
+  the entries of 1 to 8 processors one by one, in random orders and in
+  chosen ones). An entry runs under the kernel's one lock, so an order
+  of entries is all a race between processors can be. Held: what calls
+  90, 91, 95 and 101 answer by the spec, a hand-over and an alert
+  against all that can come before their thread runs, and mutexes,
+  tickets, conditions, holders that end, events, stops, suspended
+  threads, a second process and a kill at random. It found, each fixed
+  with a case that fails without the fix:
+  - *A hand-over given to a wait of the upcall.* A thread whose wait was
+    decided goes to user mode at its SYSCALL, to make the call again. An
+    interrupt right there that brought an event (a `thread_event` from
+    another processor), or a stop and a claimed resume, entered the
+    upcall as if the thread were in no call, and the upcall's own
+    `memory_wait` was answered with the hand-over's 0. The first wait
+    then found its own id in the word: a normal mutex waited for itself.
+    The thread is in its call now until the SYSCALL runs
+    (`Thread.inCall`, `stopCall`).
+  - *An alert spent on a call that was made again*: above.
+  - *A kill lost* (older than this step): behind a stop queued before
+    it, in a full queue of events, or with the thread it was for when
+    that ended first; and one that waited for a suspended thread
+    (`Events.add`, `Scheduler.setEventThread`).
+
+  By reading, in mlxlibc: a timed lock of a mutex that inherits, with
+  a deadline past the clock's last nanosecond, overflowed and timed out
+  at once (`deadlineIn`). Its case is in `libc_pthreads_brixos.c`, which
+  needs a booted system: it was compiled, not run.
+- **(P), single-threaded.** `tools/check_brix_passes.sh` on the tree
+  this step was merged with (`ebc6634bf`, with the kernel's reading of
+  the image's archive put right, without which it does not boot) and on
+  this step's (`a3397ff0b`), one compiler, five phases at each
+  processor count, the medians:
+
+  | figure | before | with this step |
+  |---|---|---|
+  | `-smp 1` call | 4,625 | 4,634 |
+  | `-smp 1` fault | 8,972 | 8,973 |
+  | `-smp 1` interrupt | 11,539 | 11,548 |
+  | `-smp 1` idle take | 4,417 | 4,417 |
+  | `-smp 1` user cycles | 430,313,397 | 430,313,559 |
+  | `-smp 1` briefs a scan | 7.11 | 7.12 |
+  | `-smp 4` call | 8,058 | 8,066 |
+  | `-smp 4` fault | 9,549 | 9,563 |
+  | `-smp 4` briefs a `runnableBeyond` | 18.82 | 18.82 |
+
+  The call is 0.2% more at `-smp 1` and 0.1% at `-smp 4`: a call that
+  blocks looks for a kept alert, a new thread's record has ten more
+  fields, and a read or a write looks for `STREAM_NOW`. The rest is
+  within the phases' own spread, and the passes over the threads read
+  the same. **The check itself fails, before this step and with it, on
+  the same five figures** (the `-smp 1` call, fault and interrupt,
+  against 3,631, 8,811 and 10,277; the `-smp 4` call and fault, against
+  7,387 and 9,386): its record is 80af14b30's, older than the kernel's
+  XSAVE state, `thread_event`, K6's table and the audit's kernel files.
   Nothing was recorded here: a record of (P) is the owner's (it would
-  raise bounds). `tools/check_brix_fetch.sh` failed at 988ffb08b too
-  (six places of those two commits unjudged, a line twice); the audit
-  has them now, in a commit of its own, and this step's four places.
+  raise bounds). `tools/check_brix_costs.sh` passes, every
+  call at or below its bound; before the merge, on 988ffb08b with one
+  compiler, a call that makes no thread cost the same to the
+  instruction with this step, a branch and a spawn 20 more (a thread's
+  ten new fields), a spawn with its run 55 more.
+- **Found with it.** A pipe's write of at most 4,096 bytes waits for
+  room for all of it since the audit's kernel files, and mlxlibc's
+  non-blocking write, which asked the handle's state first (writable:
+  room for one byte), then waited for ever:
+  `tools/check_brix_libc.sh` hung in its non-blocking case on the merged
+  tree. The native `read` and `write` take the position **`STREAM_NOW`**
+  (all ones less one: as `STREAM`, but `would_block` where they would
+  wait), and mlxlibc's non-blocking reads and writes are one call with
+  it, decided by the kernel, where they were two with a race between
+  them. The Linux layer's `recvfrom` read the program's length word
+  twice (`tools/check_brix_fetch.sh` found it); once now.
 - **Limits.** No thread has a priority before step 31, so nothing
   observable is inherited yet but the order of the host test. A waiter
   that a requeue moves onto a word does not become one that lends
@@ -5437,63 +5592,175 @@ levels). *Tests*, host and brixOS: `sync_condition`, `channel_mpmc`,
 `channel_cancel`, `region_send`, `frozen_share`, the lock-order trap.
 *Single-threaded*: (S), (Is). Large.
 
-*Step 19 as built before its join* (`spec/04-stdlib/sync.xml` is the
-text; `tools/check_std_sync.sh` runs the eight fixtures on the host):
+*Step 19 as built* (2026-12-22; `spec/04-stdlib/sync.xml` is the text;
+`tools/check_std_sync.sh` runs the twelve fixtures on the host.
+**Nothing of it has run on brixOS yet**: `tools/check_brix_sync.sh`, which
+boots eleven of them, was waiting for its turn when runs in QEMU were stopped
+(2026-12-22); what it boots builds):
 
 - The typed layer is the files of `std/src/sync/`, named through
   `std.sync`: `mutex`, `rwlock`, `atomic`, `lazy`, `signal` (Condition,
   Latch, Event, Semaphore), `channel`, `frozen` (Shared, Frozen,
   FrozenSlice), `region` (Region, FrozenRegion, Ref), `held` (the
   run-time checks), `park` (S1b's parking lot), `word` (S1b's word
-  layer). The region is `std.sync.Region`, not `std.Region`.
+  layer), `move` (`std.sync.move`, on `memory_requeue`), `pi` (PiMutex,
+  PiCondition). Its types are sealed and non-copyable over `@shared`
+  places, the guards `@local`, what Frozen, FrozenRegion and Lazy give
+  `@immutable`. The region is `std.sync.Region`, not `std.Region`.
+  Decision 5.12 is taken as recommended, (a).
+- **Box has a header.** `std.owned.Box` is one word whose block begins
+  with a count and its allocator, as a Frozen's and a Shared's does: so
+  `Frozen.fromBox` takes the box's block with no copy and nothing that
+  can fail, and `AtomicOwner` keeps a box in one word (`Box.intoRaw`,
+  `Box.fromRaw`, both `unsafe fn`).
+- **`PiMutex` and `PiCondition`** are `unsafe fn`s throughout, with no
+  level: the word names its holder, on brixOS by `memory_wait`'s `owner`
+  and `memory_wake`'s hand over, on Linux by `FUTEX_LOCK_PI` (the same
+  word). PiCondition's broadcast wakes every waiter and does not requeue
+  them: a waiter the kernel moves onto a word does not lend there (step
+  18).
+- **A region between processes**: `Region.initShared` (each chunk after
+  the head a memory object, the head and the directory private memory),
+  `sendTo(channel, note)` (unmaps this process's views, then moves the
+  handles, four a message: the kernel's limit) and `Region.receiveFrom`,
+  an `unsafe fn`: every size it is told is checked against the object,
+  but no check says the peer kept no view. On Linux memfds over a
+  SOCK_SEQPACKET socket. Chunks are not held to 1 MiB (RT 3.3): an object
+  has up to 64 MiB now.
 - **(Is) by a split.** mlx4 keeps the module-level data of every module
   a program imports, so a std.sync that holds the typed layer's record
-  and texts would change every program that imports it. The seven
-  modules that took only the word layer from std.sync
-  (`sql/os.mlx`, `sql/os.brixos.mlx`, `unicode/collation.mlx`,
-  `http/client.mlx`, `fontconfig/mem.mlx`, `shaping/memory.mlx`, the
-  WebKit port's `http.mlx`) import `std/src/sync/word.mlx`, which has no
-  data: their programs' loaded bytes are the same as before.
-- **The held record** (decision 5.12 as recommended, (a)): 40 bytes in
-  the thread block at `HELD_AT` = 136 for a thread of std.thread. The
-  main thread has no block as built (RT 3.2 has "the main thread's is a
-  static"): its record is a static of `std/src/sync/held.mlx`, and the
-  main thread is told from its stack (`std/src/sync/main_stack.mlx`:
-  the start stack's region on brixOS; on Linux the window around the
-  frame of the first typed lock the thread whose id is the process's
-  takes). A thread std did not start is not checked. A trap is
-  std.crash's `fail`: the report, status 1.
-- **What the language has not got yet** and how the layer is written
-  until it has: no class markers and no sealing (step 16: the types are
-  `@noncopy(struct)`, their shared places written through a cast from
-  `*const Self`); no `blocking(K)` (step 15); no blocks (step 20:
+  and texts would change every program that imports it. The modules that
+  take only the word layer import `std/src/sync/word.mlx`, which has no
+  data (sql, fontconfig, shaping, http, x509, unicode, the WebKit port's
+  `http.mlx`).
+- **The held record**: 48 bytes in the thread block at `HELD_AT` = 136
+  for a thread of std.thread. The main thread has no block as built (RT
+  3.2 has "the main thread's is a static"): its record is a static of
+  `std/src/sync/held.mlx`, and the main thread is told from its stack
+  (`std/src/sync/main_stack.mlx`: the start stack's region on brixOS; on
+  Linux the window around the frame of the first typed lock the thread
+  whose id is the process's takes). A thread std did not start is not
+  checked. A trap is std.crash's `fail`: the report, status 1.
+- **What the language has not got yet**: no blocks (step 20:
   `Once.callFn`, `Lazy.getFn`, `std.sync.lazyTryGetFn`); a method takes
   no `comptime` parameter (`Ref(T).alloc(&region)`, `ref.get(&region)`
-  for the interface's `region.alloc(T)`, `region.get(ref)`); a consuming
-  method is called by the type's name (`Region.freeze(@move(region))`);
-  an `errdefer` does not run, a name for another module's generic
-  function loses its type parameter (both written out).
-- **The seam** is `std/src/sync/seam.mlx`: `SharedAllocator`,
-  `AllocError`, `heap` (step 16's std.shared, same signatures) and `Box`
-  (step 17's std.owned). At the join its importers import those. Two
-  things the join decides: std.owned's Box as built has no header before
-  its value, so `Frozen.fromBox` with no copy needs one there (or moves
-  the value and can fail); and `AtomicOwner` needs `intoRaw`/`fromRaw`
-  of Box as `unsafe fn`s.
-- **Not built before the join**: `PiMutex` (K3's owner words, step 18),
-  a region between processes (`initShared`, `sendTo`), the scope's
-  waiter list for sibling waits (S2b), the `@shared(T)` redeclarations
-  and the `blocking(K)` marks themselves (the next point).
-- **The counts for gate G1** (`tools/count_std_sync.py`, the code graph
-  of this tree; the tree has grown since RT 5.1 counted 657): 846
-  module-level `var`s of std in 127 files: C 322, I 94, L 18, A 53,
-  O 23, K 47, M 289. Outside the compiler's closure (166 modules) the
-  step redeclares 93 of them in 39 files (L 17, A 18, O 22, K 36), and
-  35 more written ones stand beside a lock word in 14 files and are
-  read by hand. Functions that declare a kind: `raw` 5, `bounded` 10,
-  `sibling` 11 (std.sync's and std.thread's own), `kernel` 60 in 25
-  files (47 outside the closure, 13 in it) that call one of the
-  kernel's 30 waiting calls directly. Nothing of this is migrated.
+  for the interface's `region.alloc(T)`, `region.get(ref)`).
+- **Three rules of the compiler came with it.** A cast that only changes
+  an address's class makes no instruction, so a redeclaration changes no
+  program. A value a function made by *reading* its argument (`*const`),
+  such as a guard, stands for itself: two guards of one struct's mutexes
+  may be changed beside each other (ownership.xml, "Made by reading").
+  And a borrow does not leave the scope whose end drops what it was made
+  through (E6007): a view of the guarded value returned past its guard
+  was accepted by step 17's compiler.
+- **The declarations** (`tools/count_std_sync.py`, the code graph): of
+  std's 862 module-level `var`s in 128 files (RT 5.1 counted 657), 150 in
+  39 files are `@shared(T)`: the locks, once flags and counters outside
+  the closure and what they guard. 25 in 18 files are left plain on
+  purpose (`--list` names them): once flags and caches nothing
+  synchronizes, which strict R5 (step 23) refuses to a task until each
+  gets a `Once` or a lock; two of the flags publish an `Allocator`, which
+  no `@shared` place can hold (E7011). Fields stay plain: a `@shared` field
+  makes its whole record class-qualified. Eight locks of std.unicode that
+  still span are `lockWord`s now, and its Han table is published when it
+  is filled (8 threads on its first use got wrong primaries).
+- **The kinds**: 47 functions outside the closure that call one of the
+  kernel's 30 waiting calls are `blocking(kernel)`, `RawThread.join` and
+  `joinUntil` `blocking(sibling)`; std.sync's own are `raw` (3),
+  `bounded` (10) and `sibling` (11 with std.thread's). The 18 in the
+  closure wait until the bootstrap compiler reads the modifier.
+- **The raw boundary** (`tools/check_raw_wrappers.sh`, step L1). None of
+  the step's own functions is listed: the parking lot's `link`,
+  `grantFirst` and `unpark`, the block header's accessor and the region's
+  `headOf`, `destroy` and `locate` are `unsafe fn`s, and the region's
+  `Head` is sealed (the audit takes a `@sealed` type's fields as it takes
+  a row of T3's). The baseline has 99 new entries of other steps. 92 are
+  one thing, 88 functions and the types `File`, `Inode`, `Pager` and
+  `ProfileFile`: `host.brixos.mlx` keeps the handles of descriptors from
+  64 on in a table (K6), whose `handleEntry` adds `descriptor * 4` to the
+  table's address, and the audit cannot tell which of the two is the
+  address, so everything that is given a descriptor is listed. The
+  descriptor is an index held to the table before (`beyondOf`,
+  `forgetBeyond`): no hole. Naming the table's address with a cast
+  (`@intFromPtr(@ptrFromInt([*]u8, table)) + ...`) ends those chains (tried
+  on one program), but it changes the code of two functions every brixOS
+  program has, and nothing could be run on brixOS: left as it is. The
+  other seven:
+  `pageMapped` (two) asks the kernel whether an address may be read and
+  reads nothing; `issuers.fetch` and `textWrite` are function values with
+  a `context` word; `Decoder.markerTail` (two) stands where `markerList`
+  stood; `openFace`'s `Face.height` goes through `low16`, which addresses
+  use too. They are the debt the baseline counts, type by type (LANG
+  4.7).
+- **What waits**: the wrapping of the calls of `unsafe fn`s in the
+  sources for gate G1 (W7006, E7004; the word layer's `lockWord` and
+  `unlockWord` stay plain functions so that their callers need none);
+  the compile-time forms of the two traps for step 25 (E7016, E7017); the
+  scope's waiter list for sibling waits for S2b (step 24).
+- **Checked**. (Ic), the compiler before the join against the one after
+  it (before the last merge of step 17's review, which has its own), over
+  the tree before the join: 810 items, 810 the same, 50 of them refused by
+  both. (Is), one compiler, 810 items: the join and the redeclarations
+  against the merged state before them, 792 the same, 18 not: programs that read certificates
+  (std.x509 took the word layer alone: 322 bytes of literals less, the
+  tests at `-O0` some 76 KB of code), two tests of std.thread
+  (literals), libmlxglib (no typed layer any more) and Observatory (its
+  parser reads `blocking(K)`). The two races and the eight locks of
+  std.unicode and std.fontconfig on top: 804 the same, the six that hold
+  those modules not. The `unsafe fn`s of the raw boundary on top of that:
+  810 the same. (S) on the host: every operation of single_speed
+  takes the instructions it took before the step, to the instruction,
+  but `turn` and `large-65536`, which no longer count alike from run to
+  run, before the step or after it: std.live's check points (fcd2e1d6f,
+  after the record) read the clock there and make their segment once a
+  program is a second old, which a stepped one soon is. So
+  `check_single_thread_speed.sh --host` fails at `large-65536` on both.
+  Not run: (S)'s brixOS half and `tools/check_brix_sync.sh` (no QEMU).
+  The brixOS files (`pi_os`, `region_os`, `move`, `main_stack`) were read
+  against the kernel's `waitWord`, `wakeWord`, `requeueWord`, `send`,
+  `receive` and `memoryRegion`; that is reading, not a run. The kernel's
+  half of the first three does run on the host, in step 18's
+  `tools/check_brix_waits.sh` (400 random orders pass on this tree); std's
+  half, the channels and the regions do not.
+
+*Step 19, review* (2026-12-23). What was wrong, each held by a test that
+failed before:
+
+- **`@bitCast` from bytes in memory gave their address** for every type
+  of words that is no integer (a float, a bool, an enum, a function, an
+  address, a slice, an optional, a wide integer), and the cast to bytes
+  took such a value for an address. The fault is older than the step, but
+  `moveOut` (`std/src/owned/block.mlx`) moves everything out of memory
+  with this cast: `Channel(f64)`, `Channel(fn() -> u8)` and
+  `Mutex(bool, 1).into()` answered garbage. `lower.mlx` loads and stores
+  the words, and refuses such a cast across sizes (E4001): it read past
+  the value in code that needs no `unsafe`
+  (`tests/threads/bitcast_words_runtime.mlx`, `e4001_bitcast_size.mlx`,
+  a probe in `tools/ensure_compiler.sh`).
+- **A `Ref(T)` made addresses in safe code.** Its test for a plain T let
+  `@immutable` and `@shared` addresses, functions and sealed types
+  through, and a Ref is a number anybody writes: `Ref(usize)` to write,
+  `Ref(@immutable(*const u64))` with the same offset to read, and rule R8
+  was gone. T is held to numbers, bools, enums and what is made of them.
+- **`Channel(T).init`** multiplied without a look at the end of a usize:
+  a `Channel(u64)` of 2^61 + 1 places was a block of 8 bytes that took
+  every item. It is OutOfMemory now. A channel of items with no bytes
+  was OutOfMemory and is a channel now, and a channel of `@immutable`
+  addresses compiles (the borrow rules took the item for a view into the
+  ring's memory).
+- **`Condition.broadcast` had no end of its own**: a waiter whose
+  condition is still not met waits again at once, and the same broadcast
+  woke it again (1,637 wakes for 16 threads in one run). A wait list
+  counts its records, and a broadcast grants as many as there were.
+- **The seventeenth held level** stayed the highest one after its lock
+  was let go, so taking it again ended a correct program. The record
+  names the 16 highest levels now, not the first 16, in 48 bytes
+  (`tests/threads/sync_held.mlx`).
+- **A `@shared` place of a function type took no function**, so
+  `Mutex(fn() -> u8, level)` did not compile (`sync_mutex.mlx`).
+- **A cycle of two PiMutexes on Linux** was a loop of system calls: the
+  kernel answers EDEADLK at once, and `lock` asked again. It is a report
+  now; brixOS's kernel looks for no cycle, and both threads sleep.
 
 ### 4.4 Phase C: structured concurrency (steps 20 to 29)
 
@@ -5667,7 +5934,7 @@ pool of one worker**. Missed: the step stays open, and the owner
 decides whether to lower the number with the measurements in hand
 (decision 5.14). On brixOS the same run at `-smp 1/4/16` is checked
 for results, not time. **The lock's figures, for G4**: `counters` gets
-the `Hold` kind `WORD`, a hold taken by calls 88, 89, 91, 93 and 99
+the `Hold` kind `WORD`, a hold taken by calls 90, 91, 93, 95 and 101
 (`brix_trap` picks the kind by the call's number at the take), and the
 QEMU set records the pool's fixtures above with `counters.holds` by kind
 at `-smp 16` and `64` and `heldCycles` by kind at `-smp 16`, as counts.

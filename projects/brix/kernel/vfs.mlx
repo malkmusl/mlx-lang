@@ -35,6 +35,8 @@ const chunks = @import("../chunks.mlx")
 const cpu = @import("./cpu.mlx")
 const volume = @import("./volume.mlx")
 const ext2 = @import("./ext2.mlx")
+const terminal = @import("./terminal.mlx")
+const channel = @import("./channel.mlx")
 const Page = memory.Page
 
 // What the boot archive's packed files have to say is written to the log
@@ -92,7 +94,8 @@ pub const Node = struct {
     blocks: [DIRECT]usize
     indirect: usize
     doubleIndirect: usize
-    // The archive's file (kind archive).
+    // The archive's file (kind archive); a device's number; a listener's
+    // end of its channel (Vfs.NO_CHANNEL: none).
     archiveIndex: usize
     // A FIFO's pipe while it is open (its index + 1; 0: none).
     pipe: usize
@@ -145,8 +148,15 @@ pub const Vfs = struct {
     pub const ENTRY_SIZE: usize = 64
     pub const ROOT: usize = 1
     pub const NONE: usize = 0
+    // The archiveIndex of a listener that leads to no channel (one being
+    // made, a snapshot's copy of one).
+    pub const NO_CHANNEL: usize = 0xFFFFFFFFFFFFFFFF
     const ENTRIES_PER_PAGE: usize = 4096 / 64
     const ADDRESSES_PER_PAGE: usize = 512
+    // The largest file: what the direct, the indirect and the double
+    // indirect block addresses reach. No node of the tree is larger
+    // (write, truncate and copyRange refuse; a disk's reader too).
+    pub const MAX_SIZE: usize = (Node.DIRECT + ADDRESSES_PER_PAGE + ADDRESSES_PER_PAGE * ADDRESSES_PER_PAGE) * Page.SIZE
     // A data page's slot holds its address and, in its low bit, whether
     // it changed since its node was last committed to a disk (only a
     // disk's nodes are marked).
@@ -230,7 +240,7 @@ pub const Vfs = struct {
                 }
                 n.*.indirect = 0
                 n.*.doubleIndirect = 0
-                n.*.archiveIndex = 0
+                n.*.archiveIndex = if kind == NodeKind.listener { NO_CHANNEL } else { 0 }
                 n.*.user = 0
                 n.*.group = 0
                 n.*.index = 0
@@ -269,7 +279,14 @@ pub const Vfs = struct {
         // A disk's node is gone from the disk at the next commit.
         if n.*.volume != 0 && !ext2.isExt2(n.*.volume) { volume.storeOf(n.*.volume).forget(index) }
         self.freeData(index)
+        // (A session pair's side nobody holds any more.)
+        const kind = n.*.kind
         n.*.kind = NodeKind.free
+        if kind == NodeKind.session_control { terminal.at(n.*.archiveIndex).controlGone() }
+        if kind == NodeKind.terminal { terminal.at(n.*.archiveIndex).sessionGone() }
+        // (A listener's channel end is its node's: once, with the last
+        // of its names, whichever way that went.)
+        if kind == NodeKind.listener && n.*.archiveIndex != NO_CHANNEL { channel.table().release(n.*.archiveIndex) }
     }
 
     // ---- a disk's nodes ----
@@ -295,6 +312,16 @@ pub const Vfs = struct {
         n.*.dirty = true
         if data { n.*.dataDirty = true }
         volume.storeOf(n.*.volume).changed()
+    }
+
+    // How many blocks of `blockSize` bytes a disk's reader goes through
+    // for a file whose inode says `size`: all it has, and no more than
+    // the tree can hold (a larger one is not opened: files.mlx,
+    // openNode). The size is the disk's word, and a hole costs no read:
+    // without the bound a sparse file is years of block numbers.
+    pub fn blocksToLoad(size: usize, blockSize: usize) -> usize {
+        if size > MAX_SIZE { return MAX_SIZE / blockSize }
+        return (size + blockSize - 1) / blockSize
     }
 
     // The page of block `which` for data read from a disk (made).
@@ -821,7 +848,7 @@ pub const Vfs = struct {
         self.touch(index, true)
         const n = self.node(index)
         if n.*.kind == NodeKind.archive && !self.copyUp(index) { return self.cannotChange(index) }
-        if offset + length > (Node.DIRECT + ADDRESSES_PER_PAGE + ADDRESSES_PER_PAGE * ADDRESSES_PER_PAGE) * Page.SIZE { return Status.too_large }
+        if offset > MAX_SIZE || length > MAX_SIZE - offset { return Status.too_large }
         var done: usize = 0
         while done < length {
             const at = offset + done
@@ -842,8 +869,10 @@ pub const Vfs = struct {
     }
 
     // The node's size set to `size` (pages past it freed, a longer one
-    // reads zeros); 0 or -errno.
+    // reads zeros); 0 or -errno: too_large above MAX_SIZE, which every
+    // walk over a file's pages (a disk's commit) counts on.
     pub fn truncate(self: *Self, index: usize, size: usize) -> isize {
+        if size > MAX_SIZE { return Status.too_large }
         self.ready(index)
         self.touch(index, true)
         const n = self.node(index)
@@ -875,8 +904,10 @@ pub const Vfs = struct {
     // `length` bytes of `from`'s data from `fromOffset` into `to`'s at
     // `toOffset` (copy_file_range, a clone): whole pages are shared (copy
     // on write: the first write to either copies the page), the rest is
-    // copied. How many, or -errno.
-    pub fn copyRange(self: *Self, from: usize, fromOffset: usize, to: usize, toOffset: usize, length: usize) -> isize {
+    // copied. How many (as far as MAX_SIZE), or -errno.
+    pub fn copyRange(self: *Self, from: usize, fromOffset: usize, to: usize, toOffset: usize, asked: usize) -> isize {
+        if asked > 0 && toOffset >= MAX_SIZE { return Status.too_large }
+        const length = if asked == 0 || asked < MAX_SIZE - toOffset { asked } else { MAX_SIZE - toOffset }
         self.ready(from)
         self.ready(to)
         self.touch(to, true)
@@ -1159,6 +1190,42 @@ pub const Vfs = struct {
         return Status.not_found
     }
 
+    // The entry `name` of `directory`, which is there, names `target`
+    // from now on (a link more; the node it named one less, freed when
+    // nothing holds it): 0, or cross_volume with nothing changed for a
+    // node of another volume than the directory's. It takes no memory:
+    // the entry is written where it is.
+    pub fn replace(self: *Self, directory: usize, name: [*]const u8, length: usize, target: usize) -> isize {
+        if self.node(target).*.volume != self.node(directory).*.volume { return Status.cross_volume }
+        var slot: usize = 0
+        while slot < self.slotCount(directory) {
+            var entryName: [*]const u8 = undefined
+            var entryLength: usize = 0
+            const old = self.entry(directory, slot, &entryName, &entryLength)
+            if old != NONE && sameName(entryName, entryLength, name, length) {
+                if old == target { return 0 }
+                const time = now()
+                const t = self.node(target)
+                t.*.links += 1
+                t.*.changed = time
+                if t.*.isDirectory() { t.*.parent = directory }
+                self.touch(target, false)
+                const page = self.block(directory, slot / ENTRIES_PER_PAGE, false)
+                Bytes.write32(Bytes.pointer(layout.Memory.virtual(page) + (slot % ENTRIES_PER_PAGE) * ENTRY_SIZE), 0, target)
+                self.node(directory).*.modified = time
+                self.touch(directory, true)
+                const o = self.node(old)
+                o.*.links -= 1
+                o.*.changed = time
+                if o.*.links > 0 { self.touch(old, false) }
+                self.collect(old)
+                return 0
+            }
+            slot += 1
+        }
+        return Status.not_found
+    }
+
     pub fn isEmpty(self: *Self, directory: usize) -> bool {
         var slot: usize = 0
         while slot < self.slotCount(directory) {
@@ -1200,7 +1267,12 @@ pub const Vfs = struct {
     // A copy of the tree at `source` that names no node of it: new
     // directories, files that share their pages with the originals (copy
     // on write: a write to either copies the page), the same devices and
-    // archive programs; read-only throughout when `readOnly`. It is built
+    // archive programs, each its original's owner's (a device the system's
+    // user's: a card or a display is lent to who sits at it and taken
+    // back; a copy of its node would stay with them); read-only throughout
+    // when `readOnly`. A listener is left out: it is where its maker hears
+    // who opened it, and a copy names a channel that is not its own. It is
+    // built
     // before anything names it (so a snapshot may go inside its source).
     // Its node; NONE when nodes or memory ran out (nothing is left over).
     pub fn cloneTree(self: *Self, source: usize, readOnly: bool) -> usize {
@@ -1208,8 +1280,10 @@ pub const Vfs = struct {
         const made = self.create(original.*.kind, original.*.mode)
         if made == NONE { return NONE }
         const copy = self.node(made)
-        copy.*.archiveIndex = original.*.archiveIndex
+        // (A listener of itself is not copied: names.snapshot.)
+        if original.*.kind != NodeKind.listener { copy.*.archiveIndex = original.*.archiveIndex }
         if original.*.kind == NodeKind.archive || original.*.kind == NodeKind.disk { copy.*.size = original.*.size }
+        if original.hasPages() || original.*.kind == NodeKind.archive || original.*.kind == NodeKind.fifo { self.own(made, original.*.user, original.*.group) }
         if original.*.kind == NodeKind.file || original.*.kind == NodeKind.symlink {
             const copied = self.copyRange(source, 0, made, 0, original.*.size)
             if copied < 0 || @bitCast(usize, copied) != original.*.size {
@@ -1225,7 +1299,7 @@ pub const Vfs = struct {
                 var name: [*]const u8 = undefined
                 var length: usize = 0
                 const child = self.entry(source, slot, &name, &length)
-                if child != NONE {
+                if child != NONE && self.node(child).*.kind != NodeKind.listener {
                     const cloned = self.cloneTree(child, readOnly)
                     if cloned == NONE || self.link(made, name, length, cloned) < 0 {
                         if cloned != NONE { self.removeTree(cloned) }
@@ -1651,6 +1725,34 @@ pub const Vfs = struct {
         self.node(index).*.group = group
     }
 
+    // Whether the actor may give the node one more name (a hard link):
+    // its owner and the system's user may, others only for a file they
+    // may read and write. (Another's file under a name of one's choice,
+    // in /temporary or a disk's volume, is what a program of the
+    // system's that writes there by name would write into.)
+    pub fn mayLink(self: *Self, index: usize) -> bool {
+        const n = self.node(index)
+        if self.*.actorUser == 0 || self.*.actorUser == n.*.user { return true }
+        return n.isRegular() && self.permits(index, READ | WRITE)
+    }
+
+    // Whether `user` could take out by name all the node names below it:
+    // every directory of it is theirs. (What is in one's own directory one
+    // may take out whoever's it is, but not what another's holds.)
+    pub fn mayEmpty(self: *Self, index: usize, user: usize) -> bool {
+        if !self.node(index).isDirectory() { return true }
+        if self.node(index).*.user != user { return false }
+        var slot: usize = 0
+        while slot < self.slotCount(index) {
+            var name: [*]const u8 = undefined
+            var length: usize = 0
+            const child = self.entry(index, slot, &name, &length)
+            if child != NONE && !self.mayEmpty(child, user) { return false }
+            slot += 1
+        }
+        return true
+    }
+
     pub fn init(self: *Self) -> void {
         self.*.count = 0
         self.*.actorUser = 0
@@ -1734,10 +1836,15 @@ pub const Vfs = struct {
             }
             shown += 1
         }
-        _ = self.device(dev, "keyboard", NodeKind.keyboard)
-        _ = self.device(dev, "mouse", NodeKind.mouse)
+        // What is typed on the machine is a password now and then, and
+        // for whoever sits at it: root's until the login gives both to
+        // the person at the seat, as the displays.
+        const keys = self.device(dev, "keyboard", NodeKind.keyboard)
+        if keys != NONE { self.node(keys).*.mode = 0x180 }
+        const mouse = self.device(dev, "mouse", NodeKind.mouse)
+        if mouse != NONE { self.node(mouse).*.mode = 0x180 }
         _ = self.device(dev, "klog", NodeKind.klog)
-        _ = self.addDirectory(ROOT, "temporary", 0x3FF)
+        _ = self.addDirectory(ROOT, "temporary", 0x1FF | STICKY)
         const volumes = self.addDirectory(ROOT, "volumes", 0x1ED)
         if volumes != NONE { self.node(volumes).*.readOnly = true }
         const users = self.addDirectory(ROOT, "users", 0x1ED)

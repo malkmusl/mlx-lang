@@ -289,8 +289,10 @@ are named for what they hold:
     /users/root        the user's home (the shell starts there)
     /temporary         scratch space (init/control, the init's FIFO;
                        logs/NAME.log, the services' output;
-                       screen-picture, the last frame of the program
-                       that left the screen, for the one that takes it)
+                       screen/picture, the last frame of the program
+                       that left the screen, for the one that takes it:
+                       in a directory everyone may take names out of,
+                       which /temporary itself, 01777, is not)
     /volumes           each disk's volume (diskN: brixfs, or ext2
                        read-only) and the brixfs volumes' snapshots
 
@@ -476,7 +478,11 @@ holds"). mlxlibc's PTHREAD_PRIO_INHERIT mutexes are such words (its
 plain ones are as before), and its futex requeue is memory_requeue.
 threadtest's cases handover, owner, alert, requeue and wide run with 1,
 2 and 4 processors (tools/check_brix_threads.sh), and the table's order
-and lending on the host (tests/threads/thread_table.mlx).
+and lending on the host (tests/threads/thread_table.mlx). What the
+calls answer, and a hand-over, an alert, events, stops and kills in
+random orders of the kernel's entries on up to 8 processors, are held on
+the host as well, with the kernel's own sources
+(tools/check_brix_waits.sh).
 
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
@@ -758,22 +764,43 @@ longest wait meanwhile), before the chunks and with them:
 | free memory that start cost | 287 MiB | 14 MiB |
 | the program started again | 4,750 ms | 34 ms |
 
-(Every byte of the file took a seventh longer on two processors: the
-chunks' checksums, and a call made twice a chunk. On one processor the
+(These are of the first version of the chunks; the calls that were
+brought to unpack without the kernel after it were not measured at this
+size again. Every byte of the file took a seventh longer on two
+processors: the chunks' checksums, and a call made twice a chunk.
+Unpacking alone, on the host in the thread's own processor time, takes
+18 to 22 percent longer in chunks than from one stream: 139 ms against
+117 for 48 MiB, 48 against 40 for 16 MiB. On one processor the
 read shares it with the second program from the first chunk on, where
 before that program stood still for the whole unpacking. QEMU's times
 are the host's: with the host busy enough to make QEMU seven times
 slower, the two images one after the other, two processors, gave
 129,202 ms against 79 ms to the first byte, 129,268 ms against 130 ms
 for the second program's longest wait and 151,401 ms against 1,762 ms
-for the program's start, at the same memory.)
+for the program's start, at the same memory. A snapshot of a file of 25
+MiB onto a disk held the kernel for 18,387 ms in one piece before
+`Vfs.wantsTree`, for 90 ms at most with it, four processors; the disk's
+commit after it, which writes the file, holds the kernel as it did.)
 tools/check_brix_unpack.sh holds this in QEMU with a file of 48 MiB
-and a program of 16 MiB (the bytes as on the host, the first byte and
-the second program's wait under a second, the memory, a damaged chunk
-in a file and in a program), and that brix-image makes the same image
-of the same files twice, on the host and run in brixOS, whose files
-unpack on the host to what they were (`chunkprobe extract`);
-tests/559_brix_chunks_runtime.mlx holds the format on the host.
+and a program of 16 MiB: the bytes as on the host, the first byte and
+the second program's wait under a second, the memory; threads and
+branches at the same chunks on four processors, readers and programs
+killed while they unpack; a cut, a clone, a snapshot onto a disk;
+memory out in the middle of a read and of a program; a damaged chunk in
+a file and in a program, and an archive whose records and tables lie.
+And that brix-image makes the same image of the same files twice, on
+the host and run in brixOS, whose files unpack on the host to what they
+were (`chunkprobe extract`), and that `--add` refuses such an archive.
+On the host, in tests/run_std_modules.sh: the format
+(tests/559_brix_chunks_runtime.mlx), the records and what may be given
+back (tests/720_brix_archive_chunks_runtime.mlx), which of a program's
+bytes stay in the file (tests/721_kernel_elf_whole_pages_runtime.mlx);
+and with the kernel's sources over memory a test maps (its view of
+physical memory moved, `kernel_memory` there) `Store` and `Frames`
+themselves, four threads as the processors, damaged and lying files,
+memory out, every frame accounted for
+(tests/722_kernel_archive_store_runtime.mlx), and the file tree's calls
+at a damaged chunk (tests/723_kernel_vfs_packed_files_runtime.mlx).
 
 ## Snapshots
 
@@ -786,7 +813,11 @@ copy is built before anything names it, so a snapshot may go inside its
 source: `snapshot -r / /users/root/before`. Restoring is a snapshot back.
 The tool calls brixOS's own system calls 1000 (SNAPSHOT) and 1001
 (REMOVE_SNAPSHOT), past Linux's numbers. (Hard links inside a tree become
-separate files in its snapshot.)
+separate files in its snapshot.) Each copy is its original's owner's with
+its mode, and a listener node is left out. REMOVE_SNAPSHOT takes out
+whatever tree it is given, so for anyone but root the directory must be
+one they may write and the whole tree theirs; a disk's snapshots are
+root's to make and to take out, and so is mounting a disk.
 
 ## The disks
 
@@ -2823,7 +2854,10 @@ node to the session's person (node_own). The login does that: sentinel
 gives every display's node to the person whose session (or to the
 greeter's account, whose greeter) it starts, before that program takes
 its identity (projects/desktop/login/native.mlx, `giveDisplays`), so the
-person before keeps nothing of it. Nobody else.
+person before keeps nothing of it. Nobody else. The keyboard and the
+mouse go the same way (`giveInput`), and those two nobody but their
+node's user and root can open at all (mode 0600): what is typed there is
+a password now and then.
 
 From a shell, as root, that is the image's tool `display`:
 
@@ -3882,7 +3916,10 @@ each with a serial number never used again, which its mappings
 record), files mapped (node_map: the
 file's own pages, copy on write, so every view and the file share them
 until one writes), groups (group_join; a group
-handle in front of the session, an event to all of it). Native programs
+handle in front of the session, an event to all of it; process_group,
+call 110, gives a handle to the group a process is in, to hand on: a
+service starts a command in the job of whoever asked it, which is how
+priv works). Native programs
 see brixOS's own layout (/temporary; /tmp is the Linux layer's).
 std.os.brix for programs; projects/brix/tools/native, events, objects
 and kinds show them (tools/check_brix.sh compares their lines). A handle names a slot of the process's table and
@@ -4491,6 +4528,90 @@ in sentinel's place (still locked, the card says so) and the right one
 (the desktop is back), has another user ask with the right password
 (refused), has a locker die without unlocking (still locked; Super+L
 starts umbra again) and finds neither password in a log.
+
+## priv: one command as root
+
+The desktop runs as the user `brix`. `priv` (projects/brix/priv) runs one
+command as root for whoever the system's settings allow it to; no program
+is set-uid, and it exists on brixOS alone:
+
+    priv COMMAND [ARGUMENT ...]      as root
+    priv -u USER COMMAND ...         as another account
+    priv                             a shell as root (priv -s says the same;
+                                     -u USER: as that account)
+    priv -n COMMAND ...              never asks for a password: fails instead
+    priv -k                          forgets the passwords given
+
+The command has the caller's input, output, errors, terminal and working
+directory and is part of the job the shell made of priv: Ctrl-C, Ctrl-Z,
+`fg`, `bg` and a window's size reach it as any command, full screen
+programs work, the window's end is its end too. priv ends as it ended,
+with its exit status or by the event that ended it (1: not allowed, 126
+and 127: not run, as a shell says them). Its environment is new: PATH of
+the system, HOME, USER and SHELL of the account, and of the caller's only
+TERM and the language (LANG, LANGUAGE, LC_...), when they are plain words.
+
+Who may is in **/system/settings/privileges** (projects/brix/settings/
+privileges in the image), a rule a line:
+
+    user NAME | group NAME  [as ACCOUNT] [command /FULL/PATH] [no-password]
+
+A rule permits; what none permits is refused. `as` narrows it to one
+account, `command` to one program (whatever its arguments: a program that
+starts others, a shell or an editor, is no limit). A damaged line permits
+nothing and is noted in the kernel's log; nor does the file permit
+anything when anybody but root may write it. The image permits the
+members of the group `admin` (/system/settings/groups: brix), with their
+password. A change holds from the next request on.
+
+How it works: the service **privd** (service.mlx, priv.service; root)
+listens on /system/services/priv, a directory that is root's alone, so
+nobody else can listen there. priv is a program without any right of its
+own. It sends what is to run with handles to its input, output, errors,
+terminal, directory and group (wire.mlx). privd takes who asks from the
+kernel (channel_peer: the user and group of the process at the other
+end), never from the message, and has priv ask for the caller's own
+password; priv sends it only after channel_peer has said that the far end
+is user 0. It is checked against /system/settings/shadow by sentinel's own
+code (projects/desktop/login/authentication.mlx) and wiped on both sides.
+privd's child joins the caller's group, takes the account's identity and
+gives way to the command (command.mlx). A wrong password costs its user
+two seconds and nobody else any time, the third one ends the request;
+eight requests a user and sixteen in all can be open at once.
+
+A right password holds for five minutes for the same user at the same
+terminal. The terminal is the kernel's number of the session handle that
+came with the request (node_info; no two terminals of a boot have the
+same), and it holds only for a session pair, a window of the terminal or
+of mlx-console: the serial line is the machine's, whoever logs in on it,
+so there the password is asked each time.
+
+Every use and every refusal is a line in the kernel's log (system_note;
+`cat /devices/klog`) and in /temporary/logs/priv.log: who, which program,
+as whom, allowed or not; never the arguments, which may hold secrets. Of
+one user's refusals eight a minute have a line each.
+
+Not kept from the caller: the umask (022) and variables a window program
+needs (WAYLAND_DISPLAY, XDG_RUNTIME_DIR), so priv starts no window
+programs. The kernel knows one group for a process, so the command is in
+its account's own group alone. What another process sends to priv (`kill`)
+goes on to the command itself, not to what that has started.
+
+tools/check_brix_priv.sh boots a small image and types at its serial
+shell, as brix, as a user in no group and as one with a single command:
+the right and the wrong password, the exit status, pipes, Ctrl-C, Ctrl-Z
+and fg, the environment, a false service (told nothing), the log, and
+that the password is nowhere on the line; projects/brix/tools/privtest
+does there what needs terminals of its own (the five minutes, a changed
+size, a window's end), and, as a user in no rule, what would end the
+service or take its place, take out the rules or the logs' directory, or
+read what is typed (each refused).
+
+What it does not hold against: a program of the caller's own user, which
+can draw the same question, read that user's keyboard and use the five
+minutes on a terminal it has a handle to, as with sudo; and the system's
+tables, which have no share for each user (32 channels, 7 session pairs):
+who takes them all keeps priv, and everything else, from working.
 
 ## Next
 

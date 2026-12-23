@@ -213,7 +213,7 @@ wait_for '^root@brix:[^#]*# '
 wait_for '^ignition: told to quit, the picture stays$'
 wait_for '^settings: border #5aa0ff'
 echo "ok   impulse starts the desktop as the screen service after the splash; kepler is up on the framebuffer"
-# The splash handed its last frame on in a file (/temporary/screen-picture,
+# The splash handed its last frame on in a file (/temporary/screen/picture,
 # projects/desktop/splash/picture.mlx): the compositor's first frames fade
 # in from that, and the framebuffer is never read back. (Not anchored:
 # the serial shell's prompt may stand before it.)

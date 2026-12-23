@@ -5,6 +5,9 @@
 // side; an end lives while descriptors name it, and the channel while an
 // end does.
 const files = @import("./files.mlx")
+const memory = @import("./memory.mlx")
+const layout = @import("../layout.mlx")
+const Status = @import("./status.mlx").Status
 
 pub const Message = struct {
     pub const BYTES: usize = 1024
@@ -32,6 +35,10 @@ pub const Peer = struct {
 pub const Channel = struct {
     // Messages waiting at each end.
     pub const QUEUE: usize = 16
+    // They are in frames, IN_FRAME in each: one is made when a message
+    // first comes to it, and goes with the channel.
+    const IN_FRAME: usize = memory.Page.SIZE / @sizeOf(Message)
+    const FRAMES: usize = (QUEUE + IN_FRAME - 1) / IN_FRAME
 
     used: bool
     // A listener's channel (listener_make): its messages come from the
@@ -40,10 +47,23 @@ pub const Channel = struct {
     // Descriptors naming each end.
     opens: [2]usize
     peers: [2]Peer
-    // Messages for each end (sent from the other): a ring.
-    queues: [2][QUEUE]Message
+    // Messages for each end (sent from the other): a ring, in the frames.
+    frames: [2][FRAMES]usize
     heads: [2]usize
     counts: [2]usize
+    // The next one's index + 1 (0: the last) among the free channels, or
+    // among those whose messages are still to be let go.
+    next: usize
+
+    // Message `k` of the ring for `side`; null when it has no frame and
+    // memory is out.
+    fn message(self: *Self, side: usize, k: usize) -> ?*Message {
+        const place = &self.*.frames[side][k / IN_FRAME]
+        if place.* == 0 { place.* = memory.allFrames().allocateUnzeroed() }
+        if place.* == 0 { return null }
+        const messages = unsafe { @ptrFromInt([*]Message, layout.Memory.virtual(place.*)) }
+        return &messages[k % IN_FRAME]
+    }
 
     pub fn hasMessage(self: *const Self, side: usize) -> bool { return self.*.counts[side] > 0 }
 
@@ -52,17 +72,17 @@ pub const Channel = struct {
     // Room for a message from `side` to the other end.
     pub fn hasRoom(self: *const Self, side: usize) -> bool { return self.*.counts[1 - side] < QUEUE }
 
-    // The slot of the next message for the other end of `side`.
-    pub fn slotFor(self: *Self, side: usize) -> *Message {
+    // The slot of the next message for the other end of `side` (which has
+    // room); null when memory for it is out.
+    pub fn slotFor(self: *Self, side: usize) -> ?*Message {
         const to = 1 - side
-        const k = (self.*.heads[to] + self.*.counts[to]) % QUEUE
-        return &self.*.queues[to][k]
+        return self.message(to, (self.*.heads[to] + self.*.counts[to]) % QUEUE)
     }
 
     pub fn sent(self: *Self, side: usize) -> void { self.*.counts[1 - side] += 1 }
 
-    // The oldest message for `side`.
-    pub fn first(self: *Self, side: usize) -> *Message { return &self.*.queues[side][self.*.heads[side]] }
+    // The oldest message for `side` (which has one: its frame is there).
+    pub fn first(self: *Self, side: usize) -> *Message { return self.message(side, self.*.heads[side]).? }
 
     pub fn received(self: *Self, side: usize) -> void {
         self.*.heads[side] = (self.*.heads[side] + 1) % QUEUE
@@ -70,43 +90,88 @@ pub const Channel = struct {
     }
 }
 
+// The system's channels: records in frames that are made as they are
+// needed and kept, the free ones a list. (It was one table of 32: a
+// process that made them all left every other without a channel, and so
+// without the services it asks through one.)
 pub const Channels = struct {
-    pub const MAX: usize = 32
+    const IN_FRAME: usize = memory.Page.SIZE / @sizeOf(Channel)
+    const FRAMES: usize = 256
+    pub const MAX: usize = FRAMES * IN_FRAME
+    // The last of them are for the system's user alone: what the other
+    // users' programs hold does not keep the system's from working.
+    pub const RESERVED: usize = MAX / 4
 
-    channels: [MAX]Channel
+    frames: [FRAMES]usize
+    // How many records there are, how many of them are in use, and the
+    // first free one (its index + 1; 0: none).
+    made: usize
+    used: usize
+    free: usize
+    // The first of those whose ends are all closed and whose messages are
+    // still to be let go (its index + 1; 0: none), and whether a release
+    // is at it.
+    closed: usize
+    draining: bool
 
+    // No channels (once, at boot).
     pub fn init(self: *Self) -> void {
-        var k: usize = 0
-        while k < MAX {
-            self.*.channels[k].used = false
-            k += 1
-        }
+        self.*.made = 0
+        self.*.used = 0
+        self.*.free = 0
+        self.*.closed = 0
+        self.*.draining = false
     }
 
-    // A new channel, each end opened once; MAX when none is free.
-    pub fn create(self: *Self) -> usize {
-        var k: usize = 0
-        while k < MAX {
-            const c = &self.*.channels[k]
-            if !c.*.used {
-                c.*.used = true
-                c.*.listener = false
-                var side: usize = 0
-                while side < 2 {
-                    c.*.opens[side] = 1
-                    c.*.heads[side] = 0
-                    c.*.counts[side] = 0
-                    c.*.peers[side] = Peer.{ .pid = 0, .user = 0, .group = 0, .name = undefined, .nameLength = 0 }
-                    side += 1
-                }
-                return k
+    // A new channel, each end opened once: its index, too_many (for the
+    // system's user, `system`, only when every one is in use) or
+    // no_memory.
+    pub fn create(self: *Self, system: bool) -> isize {
+        if self.*.used >= (if system { MAX } else { MAX - RESERVED }) { return Status.too_many }
+        if self.*.free == 0 {
+            const frame = memory.allFrames().allocateUnzeroed()
+            if frame == 0 { return Status.no_memory }
+            self.*.frames[self.*.made / IN_FRAME] = frame
+            var k: usize = 0
+            while k < IN_FRAME {
+                const index = self.*.made + IN_FRAME - 1 - k
+                self.record(index).*.used = false
+                self.record(index).*.next = self.*.free
+                self.*.free = index + 1
+                k += 1
             }
-            k += 1
+            self.*.made += IN_FRAME
         }
-        return MAX
+        const index = self.*.free - 1
+        const c = self.record(index)
+        self.*.free = c.*.next
+        self.*.used += 1
+        c.*.used = true
+        c.*.listener = false
+        c.*.next = 0
+        var side: usize = 0
+        while side < 2 {
+            c.*.opens[side] = 1
+            c.*.heads[side] = 0
+            c.*.counts[side] = 0
+            c.*.peers[side] = Peer.{ .pid = 0, .user = 0, .group = 0, .name = undefined, .nameLength = 0 }
+            var k: usize = 0
+            while k < Channel.FRAMES {
+                c.*.frames[side][k] = 0
+                k += 1
+            }
+            side += 1
+        }
+        return @intCast(isize, index)
     }
 
-    pub fn at(self: *Self, end: usize) -> *Channel { return &self.*.channels[end / 2] }
+    fn record(self: *Self, index: usize) -> *Channel {
+        const records = unsafe { @ptrFromInt([*]Channel, layout.Memory.virtual(self.*.frames[index / IN_FRAME])) }
+        return &records[index % IN_FRAME]
+    }
+
+    // The channel of the end `end`.
+    pub fn at(self: *Self, end: usize) -> *Channel { return self.record(end / 2) }
 
     // `end` is held by the process (pid, user, group, its program's leaf
     // name).
@@ -126,25 +191,46 @@ pub const Channels = struct {
     pub fn retain(self: *Self, end: usize) -> void { self.at(end).*.opens[end % 2] += 1 }
 
     // One descriptor of `end` less; the channel goes with its last end,
-    // and the handles in its messages with it.
+    // and the handles in its messages with it. (Those may be the last
+    // ends of other channels, with messages of their own, and so on as
+    // long as a program made the chain: they are put on a list that the
+    // outermost release goes through, not called into.)
     pub fn release(self: *Self, end: usize) -> void {
-        const c = self.at(end)
-        c.*.opens[end % 2] -= 1
-        if c.*.opens[0] > 0 || c.*.opens[1] > 0 { return }
-        var side: usize = 0
-        while side < 2 {
-            while c.*.counts[side] > 0 {
-                const m = c.first(side)
-                var h: usize = 0
-                while h < m.*.count {
-                    files.Descriptors.dropMoved(&m.*.handles[h])
-                    h += 1
+        const last = self.at(end)
+        last.*.opens[end % 2] -= 1
+        if last.*.opens[0] > 0 || last.*.opens[1] > 0 { return }
+        last.*.next = self.*.closed
+        self.*.closed = end / 2 + 1
+        if self.*.draining { return }
+        self.*.draining = true
+        while self.*.closed != 0 {
+            const index = self.*.closed - 1
+            const c = self.record(index)
+            self.*.closed = c.*.next
+            var side: usize = 0
+            while side < 2 {
+                while c.*.counts[side] > 0 {
+                    const m = c.first(side)
+                    var h: usize = 0
+                    while h < m.*.count {
+                        files.Descriptors.dropMoved(&m.*.handles[h])
+                        h += 1
+                    }
+                    c.received(side)
                 }
-                c.received(side)
+                var k: usize = 0
+                while k < Channel.FRAMES {
+                    if c.*.frames[side][k] != 0 { memory.allFrames().free(c.*.frames[side][k]) }
+                    k += 1
+                }
+                side += 1
             }
-            side += 1
+            c.*.used = false
+            c.*.next = self.*.free
+            self.*.free = index + 1
+            self.*.used -= 1
         }
-        c.*.used = false
+        self.*.draining = false
     }
 }
 

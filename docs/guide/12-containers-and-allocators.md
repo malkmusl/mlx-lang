@@ -3,8 +3,7 @@
 **Source tests:** `390_heap_runtime.mlx`, `386_hash_runtime.mlx`,
 `387_hash_map_runtime.mlx`, `388_array_list_runtime.mlx`,
 `389_hash_set_runtime.mlx` (the std module tests,
-`tests/run_std_modules.sh`; 387 to 389 run once the compiler takes a
-struct type in a function body)
+`tests/run_std_modules.sh`)
 
 A program has one heap and passes it to what needs memory; what needs
 memory is a container of the standard library, which gives the memory
