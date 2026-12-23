@@ -412,6 +412,9 @@ EOF_S
     grep -qF "cannot write" "$work/limit.err" || fail "a file over the limit is not named: $(head -3 "$work/limit.err")"
     cmp -s "$work/placed" "$work/placed.copy" || fail "a link that failed changed the program before it"
     [[ ! -e "$work/placed.mlx-new" ]] || fail "a link that failed left placed.mlx-new"
+    (cd "$work" && ./link_check --twice both 2> both.err) || fail "two that write one file at once do not leave the later one's"
+    [[ "$(cat "$work/both")" == second && ! -e "$work/both.mlx-new" ]] || fail "two that write one file at once leave something else"
+    grep -qF "at the same time" "$work/both.err" || fail "the one of two that lost its file is not told why: $(head -3 "$work/both.err")"
     echo "ok   the program takes its place whole or not at all"
 
     # An input that changes while it is read. mlx-ld waits for its last
