@@ -3,13 +3,15 @@
 // (tests/dark/images.cpp runs them on pictures of its own).
 //
 //     MlxDarkPixels pixels { words, width, height, stride };
-//     MlxDarkLook look = mlxLookAtPixels(pixels);     // 0.05 to 0.3 ms
+//     MlxDarkLook look = mlxLookAtPixels(pixels);     // an icon 0.05 ms, a logo 0.2,
+//         // a photo that is clearly one 0.1, the largest text or photo 1 to 2
 //     MlxDarkRecipe recipe = mlxDarkRecipe(look, setting);
 //     if (recipe.changesPixels())
 //         mlxCookDarkPixels(pixels, recipe, result, width);
 #pragma once
 
 #include <stdint.h>
+#include <vector>
 
 namespace WebCore {
 
@@ -78,6 +80,7 @@ struct MlxDarkLook {
     float corner { 0 }; // paper at the four corners (0 to 4)
     float strokes { 0 }; // short dark runs with nothing round them, a row
     float written { 0 }; // of all runs with nothing round them, these
+    bool outlined { false }; // art: dark lines filled with white
 };
 
 // SMALL-print: a bounded number of pixels is read (whole rows, spread over
@@ -90,6 +93,8 @@ struct MlxDarkSetting {
     // Only a part of it is shown (icons on one sheet): said of any dark
     // sign on it.
     bool part { false };
+    // The author multiplies it with the page: its white is no part of it.
+    bool multiplied { false };
     // The author's ground beneath it is light and was made dark.
     bool turned { true };
     // The author's ground beneath it, and the one painted now (0xRRGGBB).
@@ -130,6 +135,9 @@ void mlxCookDarkPixels(const MlxDarkPixels& source, const MlxDarkRecipe&, uint32
 
 // The dark colours of line art on transparency and where they lie, for a
 // picture that is painted shape by shape (from a small rendering of it).
+struct MlxDarkBox {
+    float left, top, right, bottom; // 0 to 1, of the whole picture.
+};
 struct MlxDarkInks {
     enum class Place : uint8_t {
         Open, // On the page's ground.
@@ -143,12 +151,20 @@ struct MlxDarkInks {
     static constexpr int most = 16;
     Ink inks[most];
     int count { 0 };
+    // Parts that lie otherwise than most of their colour: a flag's black
+    // stripe beside black letters.
+    struct Spot {
+        MlxDarkBox box;
+        uint32_t color;
+        Place place;
+    };
+    std::vector<Spot> spots;
 };
 MlxDarkInks mlxDarkInks(const MlxDarkPixels&);
 
 // One colour (0xAARRGGBB, not premultiplied) by the recipe, on GROUND
-// (0xRRGGBB) as it is now: a shape's of such a picture.
-uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe&, uint32_t ground, const MlxDarkInks* = nullptr);
+// (0xRRGGBB) as it is now: a shape's of such a picture, which lies in SHAPE.
+uint32_t mlxCookDarkColor(uint32_t color, const MlxDarkRecipe&, uint32_t ground, const MlxDarkInks* = nullptr, const MlxDarkBox* shape = nullptr);
 
 const char* mlxDarkNatureName(MlxDarkNature);
 const char* mlxDarkWayName(MlxDarkRecipe::Way);

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -149,6 +150,9 @@ struct MlxDarkImageVerdict::Shapes {
     MlxDarkRecipe recipe;
     MlxDarkInks inks;
     uint32_t ground;
+    // The colours asked for already, each with what it became (a picture
+    // has few, and many shapes), guarded by the memory's lock.
+    mutable std::vector<std::pair<uint32_t, uint32_t>> known { };
 };
 
 // A canvas (or an animated picture) is looked at again, ever more seldom
@@ -176,6 +180,17 @@ struct Entry {
         sk_sp<SkImage> image;
     };
     std::vector<Made> made;
+    // The last answer: a page is painted again mostly as it was.
+    struct Answer {
+        SkColor4f authorGround;
+        SkColor4f ground;
+        bool tiled;
+        bool multiplied;
+        bool part;
+        int made; // in MADE, or -1
+        MlxDarkImageVerdict verdict;
+    };
+    std::optional<Answer> answer;
     // A vector image's verdicts, by the ground it lies on.
     struct Shown {
         uint32_t authorGround;
@@ -273,6 +288,7 @@ static MlxDarkSetting settingOf(const MlxDarkLook& look, const MlxDarkImagePlace
     MlxDarkSetting setting;
     setting.tiled = place.tiled;
     setting.part = part;
+    setting.multiplied = place.multiplied;
     setting.turned = true;
     setting.authorGround = wordOf(place.authorGround);
     setting.ground = wordOf(place.ground);
@@ -399,23 +415,46 @@ static void lookAgain(Entry& entry, const MlxDarkPixels& pixels, bool isNew)
     watch.nextLook = watch.paints + watch.lookStep;
 }
 
+// Its image, no longer a lazy one as soon as it is made.
+static sk_sp<SkImage> paintedNow(Entry::Made& made)
+{
+    if (made.changed->isMade() && made.image && made.image->isLazyGenerated())
+        made.image = imageOf(made.changed);
+    return made.image;
+}
+
 MlxDarkImageVerdict mlxDarkImage(const SkImage& image, const SkRect& source, const MlxDarkImagePlace& place)
 {
     MlxDarkImageVerdict unchanged;
     // (No look at the pixels where nothing would come of it.)
     unchanged.authorColor = unchanged.color = { 0.5f, 0.5f, 0.5f, image.isOpaque() ? 1.f : 0.25f };
     unchanged.spread = 0.2f;
-    if (place.kind == MlxDarkNote::Video || !isTurned(place))
-        return unchanged;
-    MlxDarkPixels pixels;
-    if (!pixelsOf(image, pixels))
+    if (place.kind == MlxDarkNote::Video || place.authorGround == place.ground)
         return unchanged;
 
     auto& memory = WebCore::memory();
     std::lock_guard lock(memory.lock);
     const bool watched = place.kind == MlxDarkNote::Canvas && place.id;
+    const bool part = source.width() * source.height() * 2 < static_cast<float>(image.width()) * image.height();
     const uint64_t key = watched ? canvasKey | place.id : bitmapKey | image.uniqueID();
     auto* entry = memory.find(key);
+    auto answered = [&](int made, const MlxDarkImageVerdict& verdict) {
+        auto result = verdict;
+        if (made >= 0)
+            result.image = paintedNow(entry->made[made]);
+        return result;
+    };
+    if (entry && entry->answer) {
+        auto& last = *entry->answer;
+        if (last.authorGround == place.authorGround && last.ground == place.ground && last.tiled == place.tiled && last.multiplied == place.multiplied && last.part == part)
+            return answered(last.made, last.verdict);
+    }
+
+    if (!isTurned(place))
+        return unchanged;
+    MlxDarkPixels pixels;
+    if (!pixelsOf(image, pixels))
+        return unchanged;
     if (watched) {
         bool isNew = !entry;
         if (isNew)
@@ -428,7 +467,6 @@ MlxDarkImageVerdict mlxDarkImage(const SkImage& image, const SkRect& source, con
     }
 
     auto& look = entry->look;
-    bool part = source.width() * source.height() * 2 < static_cast<float>(pixels.width) * pixels.height;
     auto recipe = mlxDarkRecipe(look, settingOf(look, place, part));
     if (watched) {
         // A canvas is a page's own drawing, or none of ours: a game's or a
@@ -439,26 +477,23 @@ MlxDarkImageVerdict mlxDarkImage(const SkImage& image, const SkRect& source, con
     }
     keepWithinReason(recipe, static_cast<int64_t>(pixels.width) * pixels.height);
     auto verdict = verdictOf(look, recipe, place);
-    if (!recipe.changesPixels())
-        return verdict;
     if (watched) {
-        verdict.image = imageOf(sk_make_sp<Changed>(sk_ref_sp(&image), recipe));
+        if (recipe.changesPixels())
+            verdict.image = imageOf(sk_make_sp<Changed>(sk_ref_sp(&image), recipe));
         return verdict;
     }
-    for (auto& made : entry->made) {
-        if (made.recipe == recipe) {
-            if (made.changed->isMade() && made.image->isLazyGenerated())
-                made.image = imageOf(made.changed);
-            verdict.image = made.image;
-            return verdict;
+    int made = -1;
+    if (recipe.changesPixels()) {
+        for (made = 0; made < static_cast<int>(entry->made.size()) && !(entry->made[made].recipe == recipe);)
+            ++made;
+        if (made == static_cast<int>(entry->made.size())) {
+            auto changed = sk_make_sp<Changed>(sk_ref_sp(&image), recipe);
+            entry->made.push_back({ recipe, changed, imageOf(changed) });
+            memory.grew(changed->bytes());
         }
     }
-    auto changed = sk_make_sp<Changed>(sk_ref_sp(&image), recipe);
-    auto made = imageOf(changed);
-    verdict.image = made;
-    entry->made.push_back({ recipe, changed, std::move(made) });
-    memory.grew(changed->bytes());
-    return verdict;
+    entry->answer = { place.authorGround, place.ground, place.tiled, place.multiplied, part, made, verdict };
+    return answered(made, verdict);
 }
 
 // --- Patterns ------------------------------------------------------------
@@ -582,11 +617,33 @@ const MlxDarkImageVerdict* mlxDarkVectorImage(uint64_t id, const MlxDarkImagePla
     return entry->shown.back().verdict.get();
 }
 
-SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color) const
+SkColor4f MlxDarkImageVerdict::changed(const SkColor4f& color, const SkRect& shape, const SkRect& picture) const
 {
     if (!shapes)
         return color;
-    auto result = colorOf(mlxCookDarkColor(0xff000000 | wordOf(color), shapes->recipe, shapes->ground, &shapes->inks));
+    const uint32_t word = 0xff000000 | wordOf(color);
+    uint32_t now;
+    // (Does the place matter for this colour?)
+    auto isNear = [&](const MlxDarkInks::Spot& spot) {
+        constexpr int near = 8;
+        return std::abs(static_cast<int>(spot.color >> 16 & 255) - static_cast<int>(word >> 16 & 255)) <= near
+            && std::abs(static_cast<int>(spot.color >> 8 & 255) - static_cast<int>(word >> 8 & 255)) <= near
+            && std::abs(static_cast<int>(spot.color & 255) - static_cast<int>(word & 255)) <= near;
+    };
+    if (picture.width() > 0 && picture.height() > 0 && std::any_of(shapes->inks.spots.begin(), shapes->inks.spots.end(), isNear)) {
+        MlxDarkBox box { (shape.fLeft - picture.fLeft) / picture.width(), (shape.fTop - picture.fTop) / picture.height(),
+            (shape.fRight - picture.fLeft) / picture.width(), (shape.fBottom - picture.fTop) / picture.height() };
+        now = mlxCookDarkColor(word, shapes->recipe, shapes->ground, &shapes->inks, &box);
+    } else {
+        constexpr size_t mostKnown = 64;
+        std::lock_guard lock(memory().lock);
+        auto& known = shapes->known;
+        auto found = std::find_if(known.begin(), known.end(), [&](auto& pair) { return pair.first == word; });
+        now = found != known.end() ? found->second : mlxCookDarkColor(word, shapes->recipe, shapes->ground, &shapes->inks);
+        if (found == known.end() && known.size() < mostKnown)
+            known.push_back({ word, now });
+    }
+    auto result = colorOf(now);
     result.fA = color.fA;
     return result;
 }

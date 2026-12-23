@@ -88,8 +88,10 @@ struct MlxDarkImageVerdict {
 
     // For the parts of a picture made of shapes (mlxDarkVectorImage()): a
     // colour of it as it is painted now, and the same for its gradients and
-    // its bitmaps (null: as they are).
-    SkColor4f changed(const SkColor4f&) const;
+    // its bitmaps (null: as they are). SHAPE and PICTURE: where the shape
+    // and the whole picture lie, in the same units (a flag's black stripe
+    // is not the black letters beside it).
+    SkColor4f changed(const SkColor4f&, const SkRect& shape = SkRect::MakeEmpty(), const SkRect& picture = SkRect::MakeEmpty()) const;
     sk_sp<SkColorFilter> filter() const;
     struct Shapes;
     std::shared_ptr<const Shapes> shapes;

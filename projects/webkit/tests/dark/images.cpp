@@ -232,6 +232,27 @@ static sk_sp<SkImage> photo(int width, int height, float bright = 0)
     return bitmap.asImage();
 }
 
+// A photo of many colours that run into each other.
+static sk_sp<SkImage> flowers(int width, int height)
+{
+    SkBitmap bitmap;
+    bitmap.allocPixels(SkImageInfo::MakeN32(width, height, kOpaque_SkAlphaType));
+    Chance chance { 11 };
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            float u = static_cast<float>(x) / width * 7, v = static_cast<float>(y) / height * 5;
+            float grain = (chance.part() - 0.5f) * 0.05f;
+            auto channel = [&](float phase) {
+                float c = 0.42f + 0.22f * std::sin(u * 2.1f + v + phase) + 0.18f * std::sin(v * 2.7f - u * 1.3f + phase * 2);
+                return static_cast<int>(std::clamp(c + grain, 0.f, 1.f) * 255);
+            };
+            *bitmap.getAddr32(x, y) = SkPreMultiplyColor(SkColorSetRGB(channel(0), channel(1.9f), channel(4)));
+        }
+    }
+    bitmap.setImmutable();
+    return bitmap.asImage();
+}
+
 // A shaded ball with a soft shadow on white.
 static constexpr float ballX = 150, ballY = 130, ballRadius = 80;
 static sk_sp<SkImage> product(SkColor4f body)
@@ -521,6 +542,99 @@ static void logos()
     expect(most < 1.12f, "a logo on white: no dirt round it", most, 1.12);
 }
 
+// An office's logo: an upright flag, black over red over gold, between a
+// sign and two lines of black letters.
+static constexpr SkColor flagBlack = 0xff111111, flagRed = 0xffdd0000, flagGold = 0xffffcc00;
+static const SkRect flagStripe = SkRect::MakeXYWH(60, 6, 7, 26);
+static const SkRect flagLetters = SkRect::MakeXYWH(78, 12, 150, 58);
+static void officeLogo(SkCanvas& canvas)
+{
+    SkPathBuilder sign;
+    sign.moveTo(8, 20).lineTo(26, 30).lineTo(44, 20).lineTo(36, 52).lineTo(26, 74).lineTo(16, 52).close();
+    canvas.drawPath(sign.detach(), ink(flagBlack));
+    canvas.drawRect(flagStripe, ink(flagBlack));
+    canvas.drawRect(flagStripe.makeOffset(0, 26), ink(flagRed));
+    canvas.drawRect(flagStripe.makeOffset(0, 52), ink(flagGold));
+    write(canvas, "MINISTER", 78, 12, 18, flagBlack);
+    write(canvas, "THE TESTS", 78, 48, 18, flagBlack);
+}
+
+// Someone in a red jacket and blue trousers: hair, a bag, a telephone and
+// shoes are black.
+static void someone(SkCanvas& canvas)
+{
+    canvas.drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(45, 9, 50, 46), 18, 18), ink(0xff17130f));
+    canvas.drawCircle(70, 38, 19, ink(0xffffc9a3));
+    canvas.drawRect(SkRect::MakeXYWH(62, 52, 16, 10), ink(0xfff2b48c));
+    canvas.drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(44, 60, 52, 76), 10, 10), ink(0xffd7263d));
+    canvas.drawRect(SkRect::MakeXYWH(62, 60, 16, 76), ink(0xfff4f4f0));
+    canvas.drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(32, 66, 14, 56), 5, 5), ink(0xffa31d2f));
+    canvas.drawRRect(SkRRect::MakeRectXY(SkRect::MakeXYWH(94, 66, 14, 44), 5, 5), ink(0xffa31d2f));
+    canvas.drawCircle(102, 114, 7, ink(0xffffc9a3));
+    canvas.drawRect(SkRect::MakeXYWH(94, 116, 18, 30), ink(0xff2f9e44));
+    canvas.drawRect(SkRect::MakeXYWH(48, 136, 20, 84), ink(0xff2d7dd2));
+    canvas.drawRect(SkRect::MakeXYWH(72, 136, 20, 84), ink(0xff97cc04));
+    canvas.drawRect(SkRect::MakeXYWH(40, 220, 28, 12), ink(0xff17130f));
+    canvas.drawRect(SkRect::MakeXYWH(72, 220, 28, 12), ink(0xff17130f));
+}
+
+// What is no ink: a flag's stripe, strong colours, black in a picture of
+// many colours; and white that is the page's.
+static void flagsAndFigures()
+{
+    auto shown = judged("flag", made(236, 86, SK_ColorTRANSPARENT, officeLogo), { Kind::Lift });
+    SkColor stripe = shown.at(63, 18);
+    expect(contrast(stripe, darkGround) > 1.3f && contrast(stripe, darkGround) < 3, "a flag's black stripe is dark, and seen", contrast(stripe, darkGround), 3);
+    expect(shown.at(63, 44) == flagRed && shown.at(63, 70) == flagGold, "a flag's red and gold stay");
+    expect(contrast(shown.at(26, 50), darkGround) > 7, "the sign beside a flag is light", contrast(shown.at(26, 50), darkGround), 7);
+
+    // A blue round sign with white in it, and a flag.
+    auto round = made(120, 120, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        canvas.drawCircle(60, 60, 56, ink(0xff003399));
+        write(canvas, "SEA", 34, 50, 20, SK_ColorWHITE);
+    });
+    shown = judged("sign-blue", round, { Kind::Lift, Kind::Leave });
+    expect(shown.at(60, 20) == 0xff003399, "a blue sign is the blue it was");
+
+    auto figure = made(140, 240, SK_ColorTRANSPARENT, someone);
+    shown = judged("someone", figure, { Kind::Lift, Kind::Leave });
+    expect(shown.at(70, 13) == 0xff17130f, "black hair round a face stays");
+    float shoe = contrast(shown.at(54, 226), darkGround);
+    expect(shoe > 1.3f && shoe < 3, "a black shoe with nothing round it is seen, and dark", shoe, 3);
+    expect(shown.at(58, 180) == 0xff2d7dd2 && shown.at(50, 100) == 0xffd7263d, "and the colours do");
+
+    auto heart = made(64, 64, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {
+        auto path = SkPathBuilder().moveTo(32, 56).cubicTo(-6, 30, 10, 6, 32, 20).cubicTo(54, 6, 70, 30, 32, 56).close().detach();
+        canvas.drawPath(path, ink(SK_ColorWHITE));
+        canvas.drawPath(path, ink(0xff111111, 3));
+    });
+    shown = judged("heart", heart, { Kind::Turn });
+    expect(contrast(shown.at(32, 36), darkGround) < 1.05f, "a heart's white inside is the ground", contrast(shown.at(32, 36), darkGround), 1.05);
+    expect(contrast(shown.at(32, 20), darkGround) > 7, "a heart's line is light", contrast(shown.at(32, 20), darkGround), 7);
+    shown = judged("heart-on-blue", heart, { Kind::Lift }, placeOn(0xffa5c8ff, 0xff1d2b44));
+    expect(shown.at(32, 36) == SK_ColorWHITE, "on a blue page it is white, and stays");
+
+    // White letters in a card that lies on white.
+    auto card = made(96, 66, SK_ColorWHITE, [](SkCanvas& canvas) {
+        canvas.clipRect(SkRect::MakeXYWH(4, 4, 88, 58));
+        for (int x = 0; x < 88; ++x)
+            canvas.drawRect(SkRect::MakeXYWH(4 + x, 4, 1, 58), ink(SkColorSetRGB(20 + x * 2, 60, 200 - x * 2)));
+        canvas.drawCircle(34, 33, 17, ink(SK_ColorWHITE));
+        canvas.drawRect(SkRect::MakeXYWH(54, 16, 30, 34), ink(SK_ColorWHITE));
+    });
+    shown = judged("card", card, { Kind::CutOut, Kind::Leave });
+    expect(shown.at(34, 33) == SK_ColorWHITE && shown.at(70, 30) == SK_ColorWHITE, "a card's white letters are no holes");
+
+    // A plain face, all of it lines.
+    auto face = made(64, 64, SK_ColorWHITE, [](SkCanvas& canvas) {
+        canvas.drawCircle(18, 18, 3, ink(SK_ColorBLACK));
+        canvas.drawCircle(46, 18, 3, ink(SK_ColorBLACK));
+        canvas.drawArc(SkRect::MakeXYWH(12, 10, 40, 24), 20, 140, false, ink(SK_ColorBLACK, 4));
+    });
+    shown = judged("face", face, { Kind::Turn });
+    expect(contrast(shown.at(18, 18), darkGround) > 7, "a face of black lines is read", contrast(shown.at(18, 18), darkGround), 7);
+}
+
 // Icons as lines, by themselves and as parts of one sheet.
 static void icons()
 {
@@ -606,8 +720,18 @@ static void photos()
 {
     expect(!judged("photo", photo(320, 240), { Kind::Leave }).verdict.image, "a photo stays");
     expect(!judged("photo-large", photo(1600, 1000), { Kind::Leave }).verdict.image, "a large photo stays");
+    expect(!judged("photo-colors", flowers(320, 240), { Kind::Leave }).verdict.image, "a photo of many colours stays");
     auto bright = judged("photo-bright", photo(320, 240, 0.9f), { Kind::Leave, Kind::Calm });
     expect(!bright.verdict.image && bright.verdict.alpha >= 0.8f, "a very bright photo is calmed a little at most", bright.verdict.alpha, 0.8);
+    // A photo with white over it: left, but where the author multiplies it
+    // with the page, the white is the page's.
+    auto half = made(320, 240, SK_ColorWHITE, [](SkCanvas& canvas) { canvas.drawImage(photo(320, 130), 0, 110); });
+    judged("photo-half", half, { Kind::Leave, Kind::Calm });
+    auto onto = placeOn();
+    onto.multiplied = true;
+    auto multiplied = judged("photo-half-multiplied", half, { Kind::CutOut }, onto);
+    expect(contrast(multiplied.at(20, 10), darkGround) < 1.02f, "a multiplied photo's white is the page", contrast(multiplied.at(20, 10), darkGround), 1.02);
+    expect(multiplied.at(160, 200) == copyOf(*half).getColor(160, 200), "a multiplied photo is as it was");
     judged("map-tile", made(256, 256, SK_ColorWHITE, [](SkCanvas& canvas) { map(canvas, 256, 256); }), { Kind::Leave });
     // (One of many that make a map stays, or they would no longer fit each
     // other; a whole map is a drawing.)
@@ -752,6 +876,19 @@ static void textures()
         expect(SkColorGetA(page.getColor(10, 10)) == 255 && tone(page.getColor(10, 10)).l < 0.4f, "a pattern with gaps is dark", tone(page.getColor(10, 10)).l, 0.4);
     }
     judged("tiled-photo", photo(128, 128), { Kind::Leave }, place);
+
+    // A section's pale ground, one colour running into the next.
+    auto gradient = made(900, 300, SK_ColorWHITE, [](SkCanvas& canvas) {
+        for (int x = 0; x < 900; ++x) {
+            for (int y = 0; y < 300; y += 4) {
+                float part = std::clamp((x + y - 300) / 900.f, 0.f, 1.f);
+                canvas.drawRect(SkRect::MakeXYWH(x, y, 1, 4), ink(SkColorSetRGB(255 - part * 4, 255 - part * 34, 255 - part * 12)));
+            }
+        }
+    });
+    shown = judged("gradient", gradient, { Kind::Darken, Kind::Turn });
+    float brightest = std::max(tone(shown.at(10, 10)).l, tone(shown.at(890, 290)).l);
+    expect(brightest < 0.4f, "a pale gradient is dark", brightest, 0.4);
 
     // Shadows stay shadows; the page's white fading out is the ground.
     auto fade = [](SkColor color) {
@@ -911,6 +1048,31 @@ static void vectors()
     expect(verdict && verdict->kind == Kind::Leave, "an SVG logo on a ground that stays");
     expect(!mlxDarkVectorImage(99, placeOn()), "an SVG image nothing is known of");
 
+    // The black of a flag's stripe is the letters' too.
+    uint64_t office = remember(79, 236, 86, officeLogo);
+    verdict = mlxDarkVectorImage(office, placeOn());
+    expect(verdict && verdict->kind == Kind::Lift, "an SVG logo with a flag is lifted");
+    if (verdict) {
+        // (Where it is painted: twice as large, somewhere.)
+        SkRect picture = SkRect::MakeXYWH(300, 40, 472, 172);
+        auto black = [&](const SkRect& shape) {
+            SkRect there = SkRect::MakeLTRB(300 + shape.fLeft * 2, 40 + shape.fTop * 2, 300 + shape.fRight * 2, 40 + shape.fBottom * 2);
+            return verdict->changed(SkColor4f::FromColor(flagBlack), there, picture).toSkColor();
+        };
+        float stripe = contrast(black(flagStripe), darkGround), letters = contrast(black(flagLetters), darkGround);
+        expect(stripe > 1.3f && stripe < 3, "an SVG flag's black stripe is dark", stripe, 3);
+        expect(letters > 7, "an SVG logo's letters beside a flag are light", letters, 7);
+        expect(verdict->changed(SkColor4f::FromColor(flagRed)).toSkColor() == flagRed, "an SVG flag's red stays");
+    }
+    uint64_t figure = remember(80, 140, 240, someone);
+    verdict = mlxDarkVectorImage(figure, placeOn());
+    if (verdict) {
+        auto black = [&](const SkRect& shape) { return verdict->changed(SkColor4f::FromColor(0xff17130f), shape, SkRect::MakeWH(140, 240)).toSkColor(); };
+        expect(black(SkRect::MakeXYWH(45, 9, 50, 46)) == 0xff17130f, "an SVG figure's black hair stays");
+        float shoe = contrast(black(SkRect::MakeXYWH(40, 220, 28, 12)), darkGround);
+        expect(shoe > 1.3f && shoe < 3, "an SVG figure's black shoe is seen, and dark", shoe, 3);
+    }
+
     uint64_t diagram = remember(77, 400, 230, chart(true));
     verdict = mlxDarkVectorImage(diagram, placeOn());
     expect(verdict && verdict->kind == Kind::Turn, "an SVG chart is turned");
@@ -962,6 +1124,7 @@ static void times()
         { "product 300x300", product({ 0.85f, 0.35f, 0.2f, 1 }) },
         { "photo 320x240", photo(320, 240) },
         { "photo 1600x1000", photo(1600, 1000) },
+        { "flowers 1600x1000", flowers(1600, 1000) },
         { "text 1600x1000", made(1600, 1000, SK_ColorWHITE, [](SkCanvas& canvas) { paragraph(canvas, SkRect::MakeLTRB(24, 24, 1576, 980), 11, 0xff202020); }) },
     };
     printf("%-18s %10s %10s %10s\n", "", "look us", "change ms", "again us");
@@ -982,6 +1145,24 @@ static void times()
         }
         printf("%-18s %10.0f %10.2f %10.2f\n", picture.name, look, change, again);
     }
+    // A colour of a vector picture's shape.
+    SkBitmap office;
+    office.allocPixels(SkImageInfo::MakeN32Premul(236, 86));
+    office.eraseColor(SK_ColorTRANSPARENT);
+    SkCanvas canvas(office);
+    officeLogo(canvas);
+    MlxDarkPixels pixels { office.getAddr32(0, 0), 236, 86, 236 };
+    if (auto* verdict = mlxDarkVectorImage(mlxDarkRememberVectorImage(1, pixels), placeOn())) {
+        double best = 1e9;
+        float sum = 0;
+        for (int i = 0; i < 100; ++i) {
+            auto start = std::chrono::steady_clock::now();
+            for (int j = 0; j < 100; ++j)
+                sum += verdict->changed({ (j & 7) / 7.f, 0, 0, 1 }, flagStripe, SkRect::MakeWH(236, 86)).fR;
+            best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 100);
+        }
+        printf("%-18s %10s %10s %10.2f (%.0f)\n", "a shape's colour", "", "", best, sum);
+    }
 }
 
 int main(int count, char** arguments)
@@ -993,6 +1174,7 @@ int main(int count, char** arguments)
     if (count > 2 && !strcmp(arguments[1], "--pictures"))
         picturesDirectory = arguments[2];
     logos();
+    flagsAndFigures();
     icons();
     drawings();
     photos();
