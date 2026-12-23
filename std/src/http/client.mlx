@@ -59,6 +59,7 @@ const date = @import("./date.mlx")
 const random = @import("../random.mlx")
 const proxy_module = @import("./proxy.mlx")
 const issuers_module = @import("./issuers.mlx")
+const secure = @import("./secure.mlx")
 const platform = @import("std.platform")
 const allocator_module = @import("../../bootstrap/allocator.mlx")
 
@@ -156,6 +157,8 @@ const Connection = struct {
     end: usize
     // Whether the server closed, or asked to.
     closing: bool
+    // Whether it answered a request before.
+    kept: bool
 }
 
 const Scheme = enum(u8) {
@@ -239,13 +242,8 @@ pub const Session = struct {
     // program that says more than "the TLS handshake failed".
     tlsFailure: tls.Failure
     certificateFlags: u32
-    // The same in words, for a person (tlsReason): what std.x509 says of
-    // the refused chain (x509.explain: "unknown authority (GTS Root
-    // R1)", and what became of an issuer that was fetched for it), the
-    // alert the server sent.
-    certificateReason: [256]u8
-    certificateReasonLength: usize
-    tlsAlert: u64
+    // The same whole, which tlsReason puts into words for a person.
+    trouble: secure.Trouble
     // The proxy https:// connections go through (setProxy), when its
     // list does not send the host direct.
     proxy: *const proxy_module.Proxy
@@ -290,8 +288,7 @@ pub fn init(session: *Session, allocator: Allocator) -> void {
     session.*.connectError = 0
     session.*.tlsFailure = tls.Failure.none
     session.*.certificateFlags = 0
-    session.*.certificateReasonLength = 0
-    session.*.tlsAlert = 0
+    secure.noTrouble(&session.*.trouble)
     session.*.hasProxy = false
     session.*.proxyStatus = 0
 }
@@ -438,8 +435,7 @@ fn closeConnectionWith(allocator: Allocator, connection: *Connection) -> void {
         tls.close(connection.*.tlsClient)
         const pending = tls.pendingOutput(connection.*.tlsClient)
         _ = net.send(connection.*.fd, pending)
-        tls.clientFree(connection.*.tlsClient)
-        allocator.free(unsafe { @ptrCast([*]u8, connection.*.tlsClient) }, @sizeOf(tls.Client), 16)
+        secure.free(allocator, connection.*.tlsClient)
         connection.*.hasTls = false
     }
     net.close(connection.*.fd)
@@ -466,154 +462,46 @@ fn storeOf(session: *Session) -> *x509.TrustStore {
 
 // Runs the handshake on a connected socket.
 fn handshake(session: *Session, connection: *Connection, host: []const u8) -> Error {
-    const memory = session.*.allocator.alloc(@sizeOf(tls.Client), 16)
-    if memory == null { return Error.noMemory }
-    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, memory.?) }
-    if !tls.clientInit(client, session.*.allocator) {
-        session.*.allocator.free(memory.?, @sizeOf(tls.Client), 16)
-        return Error.noMemory
+    _ = loadStore(session)
+    var issuers: ?*issuers_module.Fetcher = null
+    if session.*.fetchIssuers { issuers = &session.*.issuers }
+    const terms = secure.Terms.{ .store = storeOf(session), .insecure = session.*.insecure, .issuers = issuers, .protocols = "\x08http/1.1", .timeoutMs = session.*.timeoutMs }
+    const client = secure.open(session.*.allocator, connection.*.fd, host, &terms, &session.*.trouble)
+    session.*.certificateFlags = session.*.trouble.flags
+    if client == null {
+        session.*.tlsFailure = session.*.trouble.failure
+        return Error.tls
     }
-    connection.*.tlsClient = client
+    connection.*.tlsClient = client.?
     connection.*.hasTls = true
-    tls.setServerName(client, host)
-    tls.setAlpn(client, "\x08http/1.1")
-    if loadStore(session) {
-        tls.setTrustStore(client, storeOf(session))
-        // (A chain that is taken whatever it is needs no issuer.)
-        if session.*.fetchIssuers && !session.*.insecure { tls.setIssuerFetcher(client, issuers_module.fetcherOf(&session.*.issuers)) }
-    }
-    _ = tls.start(client)
-    session.*.certificateFlags = 0
-    session.*.certificateReasonLength = 0
-    session.*.tlsAlert = 0
-    while true {
-        if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-        const state = tls.process(client)
-        if state == tls.State.connected { return Error.none }
-        if state == tls.State.checkCertificate {
-            const flags = client.*.peerFlags
-            if !session.*.insecure {
-                // (While the client still has the chain.)
-                const reason: [*]u8 = &session.*.certificateReason
-                session.*.certificateReasonLength = tls.explainCertificate(client, reason, 256)
-            }
-            _ = tls.acceptCertificate(client, session.*.insecure)
-            if !session.*.insecure {
-                _ = flushTls(connection)
-                session.*.certificateFlags = flags
-                return handshakeFailed(session, client, tls.Failure.badCertificate)
-            }
-            continue
-        }
-        if state != tls.State.handshaking { return handshakeFailed(session, client, if state == tls.State.closed { tls.Failure.eof } else { tls.Failure.protocol }) }
-        // What the step left to send goes before the wait: after a
-        // HelloRetryRequest (a server that wants P-256 or P-384, as a TLS
-        // proxy's may) the server waits for the second ClientHello.
-        if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-        if !fillTls(session.*.timeoutMs, connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-    }
-    return Error.tls
-}
-
-// The handshake failed: why is kept for the caller (what the TLS client
-// says of it, else `otherwise`: the transport's end, or a state that is
-// none of a handshake's).
-fn handshakeFailed(session: *Session, client: *tls.Client, otherwise: tls.Failure) -> Error {
-    session.*.tlsFailure = if client.*.failure != tls.Failure.none { client.*.failure } else { otherwise }
-    session.*.tlsAlert = client.*.peerAlert
-    return Error.tls
+    return Error.none
 }
 
 // Why the last TLS handshake that failed did, in words for a person
 // (written to out, at most room bytes; its length, 0 when none failed):
-// "certificate: unknown authority (GTS Root R1)", "certificate: unknown
-// authority (WR2); the issuer could not be fetched from pki.example
-// (status 404)", "certificate: not for
-// example.org but for *.example.com, example.com", "the server sent
-// alert 70 protocol_version", "nothing in common with the server (TLS
-// version, cipher suite, group or signature)", "the connection ended
-// during the handshake", ...
-pub fn tlsReason(session: *const Session, out: [*]u8, room: usize) -> usize {
-    var length: usize = 0
-    const failure = session.*.tlsFailure
-    if failure == tls.Failure.none { return 0 }
-    if failure == tls.Failure.badCertificate {
-        length = put(out, room, length, "certificate: ")
-        if session.*.certificateReasonLength > 0 {
-            return put(out, room, length, session.*.certificateReason[0..session.*.certificateReasonLength])
-        }
-        return put(out, room, length, "refused")
-    }
-    if failure == tls.Failure.alertReceived {
-        length = put(out, room, length, "the server sent alert ")
-        var digits: [20]u8 = undefined
-        var count: usize = 0
-        var n = session.*.tlsAlert
-        while true {
-            digits[19 - count] = @intCast(u8, 48 + n % 10)
-            count += 1
-            n /= 10
-            if n == 0 { break }
-        }
-        length = put(out, room, length, digits[20 - count..20])
-        const name = tls.alertName(session.*.tlsAlert)
-        if name.length > 0 {
-            length = put(out, room, length, " ")
-            length = put(out, room, length, name)
-        }
-        return length
-    }
-    if failure == tls.Failure.handshake { return put(out, room, length, "nothing in common with the server (TLS version, cipher suite, group or signature)") }
-    if failure == tls.Failure.badSignature { return put(out, room, length, "the server's signature does not verify") }
-    if failure == tls.Failure.protocol || failure == tls.Failure.badRecord { return put(out, room, length, "the server's messages are not TLS as expected") }
-    if failure == tls.Failure.eof { return put(out, room, length, "the connection ended during the handshake") }
-    if failure == tls.Failure.internal { return put(out, room, length, "no memory or no random numbers") }
-    return 0
-}
+// secure.words.
+pub fn tlsReason(session: *const Session, out: [*]u8, room: usize) -> usize { return secure.words(&session.*.trouble, out, room) }
 
-fn put(out: [*]u8, room: usize, at: usize, text: []const u8) -> usize {
-    var length = at
-    var index: usize = 0
-    while index < text.length && length < room {
-        out[length] = text[index]
-        length += 1
-        index += 1
-    }
-    return length
-}
+fn flushTls(connection: *Connection) -> bool { return secure.flush(connection.*.tlsClient, connection.*.fd) }
 
-fn flushTls(connection: *Connection) -> bool {
-    const pending = tls.pendingOutput(connection.*.tlsClient)
-    if pending.length == 0 { return true }
-    if !net.send(connection.*.fd, pending) { return false }
-    tls.outputSent(connection.*.tlsClient, pending.length)
-    return true
-}
-
-fn fillTls(timeoutMs: isize, connection: *Connection) -> bool {
-    const client = connection.*.tlsClient
-    const room = tls.inputRoom(client)
-    if room == 0 { return false }
-    if !net.readable(connection.*.fd, timeoutMs) { return false }
-    const got = net.receive(connection.*.fd, tls.inputSpace(client), room)
-    if got <= 0 {
-        _ = tls.endOfInput(client)
-        return false
-    }
-    tls.inputAdded(client, @intCast(usize, got))
-    return true
-}
+fn fillTls(timeoutMs: isize, connection: *Connection) -> bool { return secure.fill(connection.*.tlsClient, connection.*.fd, timeoutMs) }
 
 // A connection to `host`:`port`, one kept from before when there is one
 // (connections are kept by the origin, whether they are tunnels or not):
-// https:// through the session's proxy when it applies to the host.
+// https:// through the session's proxy when it applies to the host. A
+// kept one the server has closed meanwhile (or sent something nobody
+// asked for on) is given up.
 fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: **Connection) -> Error {
     var i: usize = 0
     while i < MAX_CONNECTIONS {
         const c = &session.*.connections[i]
         if c.*.open && c.*.https == https && c.*.port == port && sameHost(c, host) && !c.*.closing {
-            out.* = c
-            return Error.none
+            if !net.readable(c.*.fd, 0) {
+                c.*.kept = true
+                out.* = c
+                return Error.none
+            }
+            closeConnection(session, c)
         }
         i += 1
     }
@@ -656,6 +544,7 @@ fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: *
     c.*.start = 0
     c.*.end = 0
     c.*.closing = false
+    c.*.kept = false
     var k: usize = 0
     while k < host.length {
         c.*.host[k] = host[k]
@@ -1334,6 +1223,8 @@ pub fn freeBody(body: *Body) -> void {
     body.*.connection = null
 }
 
+fn isIdempotent(method: []const u8) -> bool { return message.isSafeMethod(method) || message.sameBytes(method, "PUT") || message.sameBytes(method, "DELETE") }
+
 fn requestWith(session: *Session, req: *const Request, response: *Response, handOver: ?*Body) -> Error {
     response.*.head = emptyBytes()
     response.*.body = emptyBytes()
@@ -1388,10 +1279,19 @@ fn requestWith(session: *Session, req: *const Request, response: *Response, hand
         var ex: Exchange = undefined
         result = exchange(session, connection, &u, method[0..methodLength], targetText.bytes[0..targetText.length], req.*.headers, body, hasBody, &ex)
         freeBytes(session, &targetText)
+        // The server closed a kept connection as the request was on its
+        // way: once more on another, if asking twice does no harm (RFC
+        // 9110 9.2.2). (Each such connection is gone then, and a new one
+        // has kept false: this ends.)
+        if (result == Error.send || result == Error.receive) && connection.*.kept && ex.head.length == 0 && connection.*.end == connection.*.start && isIdempotent(method[0..methodLength]) {
+            closeConnection(session, connection)
+            freeBytes(session, &ex.head)
+            continue
+        }
         // The body: read here, unless it is the final response's and the
         // caller takes it (requestHead).
-        const challenged = ex.status == 401 && ex.hasChallenge && !authTried && session.*.hasCredentials
-        const redirected = message.redirectOf(ex.status, method[0..methodLength]) != message.Redirect.none && ex.hasLocation && ex.locationLength > 0 && session.*.followRedirects
+        const challenged = result == Error.none && ex.status == 401 && ex.hasChallenge && !authTried && session.*.hasCredentials
+        const redirected = result == Error.none && message.redirectOf(ex.status, method[0..methodLength]) != message.Redirect.none && ex.hasLocation && ex.locationLength > 0 && session.*.followRedirects
         if result == Error.none && (handOver == null || challenged || redirected) { result = exchangeBody(session, connection, &ex) }
         if result != Error.none {
             // (A connection that failed halfway is not reused.)
