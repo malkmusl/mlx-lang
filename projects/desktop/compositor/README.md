@@ -810,7 +810,7 @@ screen (the splash, the greeter's compositor, a session's). That picture
 is never read back from the framebuffer (video memory, mapped
 write-combining: fast to write, seconds to read): the program that
 leaves the screen hands its last frame on in a file,
-/temporary/screen-picture ([`../splash/picture.mlx`](../splash/picture.mlx):
+/temporary/screen/picture ([`../splash/picture.mlx`](../splash/picture.mlx):
 the width, the height and the pixels' order, then the pixels; in memory
 when the system runs from its boot archive, on the disk's /temporary when
 it runs from a disk), which the next one reads and removes; without one, or with one of another size,

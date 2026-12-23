@@ -232,13 +232,13 @@ wait_for '^root@brix:[^#]*# '
 # until it is there whole.)
 left=
 for (( i = 0; i < 20 && ${#left} == 0; i++ )); do
-    printf 'head -c 32 /temporary/screen-picture | base64\r' >&3
+    printf 'head -c 32 /temporary/screen/picture | base64\r' >&3
     for (( k = 0; k < 50 && ${#left} == 0; k++ )); do
         sleep 0.1
         left=$(output | grep -a '^[A-Za-z0-9+/]\{43\}=$' | tail -1 || true)
     done
 done
-[[ -n $left ]] || fail "no picture left for the next program (/temporary/screen-picture)"
+[[ -n $left ]] || fail "no picture left for the next program (/temporary/screen/picture)"
 left_words=$(python3 -c 'import base64, struct, sys; d = base64.b64decode(sys.argv[1]); print(d[:8].decode("ascii", "replace"), *struct.unpack("<3Q", d[8:]))' "$left")
 [[ $left_words == "brixpic1 1920 1080 "* ]] || fail "the picture left for the next program is \"$left_words\", not one of 1920x1080"
 echo "ok   told to quit, ignition leaves the picture the display holds for the next program ($left_words)"
