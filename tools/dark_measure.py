@@ -31,6 +31,8 @@ Numbers:
               lost: under 1.6:1; contrast/contrast-before: medians
   order       boxes lighter or darker than what surrounds them, both light
               and grey before: kept, flat (no longer told apart), turned
+              (without what is as small as a button, 48 by 400 pixels,
+              which dark designs lift from their ground)
   tints       boxes of a pale colour of their own: how many are as distinct
               from what surrounds them as before (3/4 of it at least)
   pictures    pictures whose pixels are the same, changed, and glaring
@@ -413,7 +415,8 @@ def numbers(before, after, items):
     texts = poor = worse = lost = 0
     all_before, all_after = [], []
     for run in items:
-        if run["kind"] != "text":
+        # (A smiley has colours of its own.)
+        if run["kind"] != "text" or not any(c.isalnum() for c in run["text"]):
             continue
         found = measure_text(before, after, run)
         if not found:
@@ -443,6 +446,8 @@ def numbers(before, after, items):
         inside, around = lab(old[0]), lab(old[1])
         coloured = max(chroma(old[0]), chroma(old[1])) > 0.012
         if inside[0] > 0.8 and around[0] > 0.8 and not coloured:
+            if item["h"] <= 48 and item["w"] <= 400:
+                continue
             now = lab(new[0])[0] - lab(new[1])[0]
             order["flat" if abs(now) < 0.006 else "kept" if (now > 0) == (inside[0] > around[0]) else "turned"] += 1
         elif inside[0] > 0.8 and coloured and gap < 0.2:

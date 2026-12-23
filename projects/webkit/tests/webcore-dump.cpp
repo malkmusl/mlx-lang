@@ -90,7 +90,8 @@
 // writes the text it gives into OUT (where the page's texts, pictures and
 // boxes are); --paint-times N paints the whole view N times as it is and N
 // times darkened, in turn, and writes the medians to standard error
-// ("paint times: before A ms, dark B ms, N each; first dark C ms").
+// ("paint times: before A ms, dark B ms, N each; first dark C ms;
+// processor before D ms, dark E ms", all threads').
 //
 // Built by ./mlx build webkit-mlx-webcore-dump (mlx-out/webkit/mlx/bin);
 // tools/check_webkit_mlx_layout.sh runs it on WebKit's layout tests.
@@ -160,6 +161,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <wtf/FileSystem.h>
 #include <wtf/MainThread.h>
@@ -237,26 +239,42 @@ static bool paintView(LocalFrame& frame, IntSize size, uint32_t* pixels, bool fo
     return true;
 }
 
+// The processor time of all this program's threads so far.
+static double processorMilliseconds()
+{
+    timespec now;
+    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &now);
+    return now.tv_sec * 1000.0 + now.tv_nsec / 1000000.0;
+}
+
 // --paint-times: the view painted whole N times as it is and N times
-// darkened, in turn (each change of setForcedDark paints every layer
-// again), the medians to standard error.
+// darkened, in turn, the medians to standard error: the time that passed,
+// and the processor's, which a busy machine disturbs less. Each is a
+// second painting (every layer again) after the switch from the one to the
+// other, whose own first painting is "first dark".
 static void timePaints(LocalFrame& frame, IntSize size, uint32_t* pixels, int count, MlxLayerTreeHost* host)
 {
     Vector<double> times[2];
+    Vector<double> processor[2];
     paintView(frame, size, pixels, false, host);
     double first = 0;
     for (int i = 0; i < count * 2; ++i) {
         bool dark = !(i & 1);
         auto start = MonotonicTime::now();
         paintView(frame, size, pixels, dark, host);
-        double took = (MonotonicTime::now() - start).milliseconds();
         if (!i)
-            first = took;
-        times[dark].append(took);
+            first = (MonotonicTime::now() - start).milliseconds();
+        if (RefPtr page = frame.page())
+            page->forceRepaintAllFrames();
+        start = MonotonicTime::now();
+        double used = processorMilliseconds();
+        paintView(frame, size, pixels, dark, host);
+        times[dark].append((MonotonicTime::now() - start).milliseconds());
+        processor[dark].append(processorMilliseconds() - used);
     }
-    for (auto& series : times)
-        std::sort(series.begin(), series.end());
-    fprintf(stderr, "webcore-dump: paint times: before %.2f ms, dark %.2f ms, %d each; first dark %.2f ms\n", times[0][count / 2], times[1][count / 2], count, first);
+    for (auto* series : { &times[0], &times[1], &processor[0], &processor[1] })
+        std::sort(series->begin(), series->end());
+    fprintf(stderr, "webcore-dump: paint times: before %.2f ms, dark %.2f ms, %d each; first dark %.2f ms; processor before %.2f ms, dark %.2f ms\n", times[0][count / 2], times[1][count / 2], count, first, processor[0][count / 2], processor[1][count / 2]);
 }
 
 // --evaluate: the script in the file SCRIPT run in the page, the text it
