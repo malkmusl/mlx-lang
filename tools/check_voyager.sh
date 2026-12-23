@@ -179,11 +179,27 @@ mkdir -p "$XDG_CONFIG_HOME/mlx" "$work/home"
 # DBUS_SESSION_BUS_ADDRESS would lead Voyager (its sound through std.audio,
 # its media session) to that desktop's bus and sound server. Without it
 # the bus is looked for in XDG_RUNTIME_DIR, where there is none. The part
-# that wants a bus (26f) starts its own and names it to its Voyager; the
-# trap ends that bus when the check ends early.
+# that wants a bus (26f) starts its own and names it to its Voyager.
 unset DBUS_SESSION_BUS_ADDRESS
+# One cleanup for the whole check, wherever it ends (one EXIT trap: a
+# second one set later would replace it). It ends what the parts leave
+# running in the background, each named by its variable from the moment
+# its part starts it: part 26f's session bus, after the sound server that
+# bus started (which would go on writing its mix into the removed
+# directory), and the network pages' server of parts 18 to 21 (its
+# process group).
 sound_bus=
-trap '[[ -n "$sound_bus" ]] && kill "$sound_bus" 2> /dev/null; [[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null; rm -rf -- "$work"' EXIT
+server_pid=
+cleanup() {
+    if [[ -n "$sound_bus" ]]; then
+        pkill -P "$sound_bus" 2> /dev/null
+        kill "$sound_bus" 2> /dev/null
+    fi
+    [[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null
+    [[ -n "$server_pid" ]] && kill -- -"$server_pid" 2> /dev/null
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler" || fail "the compositor does not compile"
 "$compiler" --quiet tools/wayland-test-host/main.mlx -o "$work/test-host" || fail "the test host does not compile"
@@ -697,7 +713,6 @@ echo "ok   the file chooser (std.ui.chooser) gives the file chosen to the page, 
 "$compiler" --quiet tools/http-test-server/main.mlx -o "$work/http-test-server" || fail "tools/http-test-server does not compile"
 setsid "$work/http-test-server" "$repo_root/projects/webkit/tests/network/site" > "$work/server.port" 2> "$work/server.log" &
 server_pid=$!
-trap '[[ -n "$keep" ]] && mkdir -p "$keep" && cp "$work"/*.ppm "$work"/voyager.log "$keep"/ 2> /dev/null; kill -- -"$server_pid" 2> /dev/null; rm -rf -- "$work"' EXIT
 for _ in $(seq 1 50); do [[ -s "$work/server.port" ]] && break; sleep 0.1; done
 port=$(head -1 "$work/server.port")
 [[ -n "$port" ]] || fail "the test server did not start: $(cat "$work/server.log")"
