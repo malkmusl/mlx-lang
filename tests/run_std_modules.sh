@@ -630,6 +630,7 @@ run 457_block_map_runtime "brixfs's map of the blocks in use (a bit a block by w
 run 458_commit_frees_replaced_runtime "how brixfs's store finds its free blocks, on a model with the store's map: commits that let go what they replaced and mark the rewritten files again, snapshots kept, the disk run full: after each step the map is what a walk over every root marks"
 run 441_types_across_import_ring_runtime "records of three modules that import one another naming one another: pointers, records inside, a function type, sizes"
 run 413_git_runtime "git object names, deltas applied, commits parsed, this checkout's HEAD read and its commits counted, a directory without a repository"
+run 797_outside_digits_runtime "numbers of more digits than a word holds in a time zone's rule, an XKB rules file, a commit's time: read, not the program's end"
 run 418_h264_stream_runtime "H.264 parameter sets into the Vulkan video structures, every access unit of WebKit's test.mp4 as a picture with its references and slices, the DPB's output order against the file's presentation times, Annex B framing, a cut SPS refused"
 run 422_h264_cpu_decode_runtime "WebKit's test.mp4 (Main profile, B frames) decoded on the CPU through std.mp4 and std.h264: every picture, in presentation order, the planes' CRC-32 the reference decoding's"
 run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height overflow 32 bits refused as corrupt; small cropped and field SPSs sized right"
