@@ -405,14 +405,14 @@ def check_graphics(mesa, linux):
             if want is None and register in ("VGT_DRAW_INITIATOR", "EOP"):
                 continue
             hold(name + " (gfx8.json %s.%s)" % key, value, want)
-        elif name.startswith(("PA_", "CB_", "DB_", "SPI_", "VGT_", "IA_")) and name not in ("CB_COLOR_STRIDE", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "CB_NORMAL", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "VGT_INDEX_16", "VGT_INDEX_32") and value >= 0x8000:
+        elif name.startswith(("PA_", "CB_", "DB_", "SPI_", "VGT_", "IA_")) and name not in ("CB_COLOR_STRIDE", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "CB_NORMAL", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "VGT_INDEX_16", "VGT_INDEX_32", "IA_MULTI_USUAL", "IA_MULTI_WD_SWITCH") and value >= 0x8000:
             hold(name + " (gfx8.json)", value, at.get(name))
             if "mm" + name in regs:
                 hold(name + " (gfx_8_0_d.h)", value, number(regs["mm" + name]) * 4)
     hold("CB_COLOR_STRIDE", ours["CB_COLOR_STRIDE"], at["CB_COLOR1_BASE"] - at["CB_COLOR0_BASE"])
     hold("CP_COHER_CNTL__CB_DEST_BASE_ALL", ours["CP_COHER_CNTL__CB_DEST_BASE_ALL"], sum(mask("CP_COHER_CNTL", "CB%d_DEST_BASE_ENA" % k) for k in range(8)))
     # The enumerations' values by their names in gfx8.json.
-    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z"):
+    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z", "Z_INVALID", "Z_32_FLOAT", "STENCIL_INVALID", "STENCIL_8", "STENCIL_KEEP", "STENCIL_ZERO", "STENCIL_REPLACE_TEST", "STENCIL_ADD_CLAMP", "STENCIL_SUB_CLAMP", "STENCIL_INVERT", "STENCIL_ADD_WRAP", "STENCIL_SUB_WRAP", "ARRAY_1D_TILED_THIN1", "COLOR_8", "COLOR_8_8", "SPI_SHADER_32_R", "DI_PT_TRIFAN", "IMG_DATA_FORMAT_8", "IMG_DATA_FORMAT_8_8", "IMG_DATA_FORMAT_32", "IMG_DATA_FORMAT_8_8_8_8", "IMG_NUM_FORMAT_UNORM", "IMG_NUM_FORMAT_UINT", "IMG_NUM_FORMAT_FLOAT", "SQ_RSRC_IMG_2D", "SQ_SEL_0", "SQ_SEL_1", "SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_XY_FILTER_POINT", "SQ_TEX_XY_FILTER_BILINEAR", "SQ_TEX_Z_FILTER_NONE", "SQ_TEX_Z_FILTER_POINT", "SQ_TEX_Z_FILTER_LINEAR", "SQ_TEX_BORDER_COLOR_TRANS_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_WHITE"):
             found = enums.get(name, set())
             hold(name + " (gfx8.json)", ours[name] if len(found) <= 1 or ours[name] in found else None, next(iter(found)) if len(found) == 1 else (ours[name] if ours[name] in found else None))
     # RADV's own numbers (radv_emit_graphics and the pipeline's).
@@ -437,6 +437,25 @@ def check_graphics(mesa, linux):
     for name in ("CC0_UPDATE_LOAD_ENABLES", "CC1_UPDATE_SHADOW_ENABLES"):
         hold(name, ours[name], 1 << 31 if re.search(r"#define\s+%s\(x\)\s+\(\(\(unsigned\)\(x\)&0x1\) << 31\)" % name, sid_text) else None)
     hold("PA_CL_VTE_CNTL__ALL_SCALES_OFFSETS (the six ENA fields)", ours["PA_CL_VTE_CNTL__ALL_SCALES_OFFSETS"], sum(mask("PA_CL_VTE_CNTL", f) for f in ("VPORT_X_SCALE_ENA", "VPORT_X_OFFSET_ENA", "VPORT_Y_SCALE_ENA", "VPORT_Y_OFFSET_ENA", "VPORT_Z_SCALE_ENA", "VPORT_Z_OFFSET_ENA")))
+    # The primitive groups (radv_get_ia_multi_vgt_param) on four shader
+    # engines without tessellation or geometry shader: the rules that make
+    # the two values, each looked for in the source.
+    grouping = cmd[cmd.index("radv_get_ia_multi_vgt_param(struct radv_cmd_buffer"):]
+    grouping = grouping[:grouping.index("\n}\n")]
+    rules = ("primgroup_size = 128; /* recommended without a GS */" in grouping
+             and "const unsigned max_primgroup_in_wave = 2;" in grouping
+             and "if (info->max_se > 2 && !wd_switch_on_eop)\n         ia_switch_on_eoi = true;" in grouping
+             and "if (info->gfx_level <= GFX8 && ia_switch_on_eoi)\n      partial_es_wave = true;" in grouping
+             and "topology == V_008958_DI_PT_TRIFAN" in grouping
+             and "if (info->gfx_level <= GFX8 && info->max_se == 4 && multi_instances_smaller_than_primgroup)\n         wd_switch_on_eop = true;" in grouping
+             and "if (num_prims < primgroup_size)\n         multi_instances_smaller_than_primgroup = true;" in grouping)
+    ia = lambda field, value: (value << ((mask("IA_MULTI_VGT_PARAM", field) & -mask("IA_MULTI_VGT_PARAM", field)).bit_length() - 1)) & mask("IA_MULTI_VGT_PARAM", field)
+    group = ia("PRIMGROUP_SIZE", 127) | ia("MAX_PRIMGRP_IN_WAVE", 2)
+    hold("IA_MULTI_PRIMGROUP", ours["IA_MULTI_PRIMGROUP"], 128 if rules else None)
+    hold("IA_MULTI_USUAL", ours["IA_MULTI_USUAL"], group | ia("SWITCH_ON_EOI", 1) | ia("PARTIAL_ES_WAVE_ON", 1) if rules else None)
+    hold("IA_MULTI_WD_SWITCH", ours["IA_MULTI_WD_SWITCH"], group | ia("WD_SWITCH_ON_EOP", 1) if rules else None)
+    emit = open(os.path.join(mesa, "src/amd/vulkan/radv_cmd_buffer.c")).read()
+    hold("IA_MULTI_INDEX", ours["IA_MULTI_INDEX"], 1 if "radeon_set_context_reg_idx(cs, R_028AA8_IA_MULTI_VGT_PARAM, 1, ia_multi_vgt_param)" in emit else None)
     # The queue's preamble values (queue.mlx) by their fields.
     queue = {}
     for m in re.finditer(r"pub const ([A-Z0-9_]+): u32 = (0x[0-9A-Fa-f]+|[0-9 |<]+)", open(os.path.join(vulkan, "queue.mlx")).read()):
