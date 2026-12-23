@@ -407,7 +407,7 @@ head names the files).
 | `shader_ir.mlx`, `shader_code.mlx`, `shader_math.mlx` | The compiler's vertex and fragment stages beside compute (the contract above) |
 | `wave.mlx`, `card_texture.mlx` | The interpreter's float instructions, the typed fetch, the interpolation, the exports, and the card's texture unit |
 | `graphics_packets.mlx` | The graphics ring's packets, registers and descriptor words (Mesa's sid.h and gfx8.json, Linux's vid.h and gfx_8_0_*.h) |
-| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (vertices, triangle lists, strips and fans, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear targets of one, two and four bytes, blending, depth and stencil in micro tiles, depth bias, kill and exported depth); the colour block's cache, past L2 |
+| `card_run.mlx`, `card_draw.mlx`, `card_cache.mlx` | The host card's graphics ring: CONTEXT_CONTROL, CLEAR_STATE (the kernel's table), SURFACE_SYNC, the EOP colour flush, the draws; a model of the fixed part (vertices, triangle lists, strips and fans, the clipper's six planes, viewport, the 1/256 grid, culling, the top-left tie rule, barycentrics, the pixel waves, linear targets of one, two and four bytes, 5-6-5 and 1-5-5-5 among them, blending, depth and stencil in micro tiles, depth bias, kill and exported depth); the colour block's cache, past L2 |
 | `formats.mlx`, `tiling.mlx` | The images' formats and where a pixel is |
 | `image.mlx` | Images, views (with the usage structure ANGLE chains), samplers, render passes of one subpass and framebuffers |
 | `graphics.mlx`, `compile.mlx` | Graphics pipelines: a VS and a FS compiled, one shader at a time, the pipeline's register words as radv_pipeline_emit_pm4 orders them, vertex formats, blending, depth and stencil, the dynamic states |
@@ -418,16 +418,19 @@ head names the files).
 **Images.** `VK_IMAGE_TILING_OPTIMAL` is reported and every colour image is
 laid out linearly inside, which Vulkan allows and which leaves the card's
 tiling out: the row a multiple of 256 bytes, as Mesa lays its own linear
-images out. R8G8B8A8, B8G8R8A8, R8 and R8G8 UNORM, one level, one layer, one
-sample; sampled, drawn to, copied. A format without an alpha says to the
-colour block that its alpha is 1.
+images out. R8G8B8A8, B8G8R8A8, R8, R8G8, R5G6B5 and A1R5G5B5 UNORM, one
+level, one layer, one sample; sampled, drawn to, copied. A format without an
+alpha says to the colour block that its alpha is 1. (The two packed ones are
+no luxury: a page's RGB565 texture has no other format in ANGLE's table, and
+ANGLE without it ended the browser.)
 
 **Depth and stencil.** The depth block of GFX8 takes no linear surface. It
 needs a tiled one, but no more than the simplest: one-dimensional thin micro
 tiles, 8 by 8 pixels in the order x0 y0 x1 y1 x2 y2, no bank or pipe
 swizzled. HTILE is off. The depth plane (32-bit float) comes first, the
 stencil plane (8 bits) behind it with the same pitch. So D32_SFLOAT,
-S8_UINT and D32_SFLOAT_S8_UINT are built in full: every comparison, every
+S8_UINT, D32_SFLOAT_S8_UINT and D16_UNORM (16 bits a pixel, its bias in
+65536ths) are built in full: every comparison, every
 stencil operation, both faces, the masks and references by command, the
 bias, clears in a pass and outside of one. What is refused, loudly: a copy
 of such an image, the depth bounds test, depth clamp.
@@ -473,10 +476,11 @@ written apart by the stage's reviewer, `tests/support/raster_rules.mlx`,
 over 600 triangles with perspective, viewports, scissors and every cull
 mode) are the first triangle's proof.
 
-Tests 865 to 872 are the proof of the rest: small Vulkan programs that draw
+Tests 865 to 874 are the proof of the rest: small Vulkan programs that draw
 and hold every pixel against an answer worked out on the processor (images
 and blending, depth and stencil, draws, descriptor sets and textures,
-threads, vertex formats, refusals, the room a command may take). The same
+threads, vertex formats, refusals, the room a command may take, the packed
+formats; 873 is the model's clipper on the host card alone). The same
 programs run on Mesa's lavapipe with the same answers:
 
     VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
