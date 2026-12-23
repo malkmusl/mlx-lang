@@ -1302,12 +1302,14 @@ portable `std.fs` facade split by backend): `open`/`openAt`, `close`,
 `writeAllBytes`, `seek`, `status`/`statusAt`/`fileStatus`/`extendedStatus`
 (`stat`/`statx`), `getWorkingDirectory`/`changeDirectory`, `delete`/
 `deleteAt`, `rename`/`renameWithFlags`, `makeDir`/`removeDir`, `chmod`,
-`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`, and
-`sync*`. `readDirectory` (`getdents64`) is the raw primitive; `entries`
-and `nextEntry` iterate a directory through a buffer the caller gives
-(`Entries`, each `Entry` a borrowed name, its `ENTRY_*` kind and inode,
-`failed` set when a read or a record goes wrong), and `isDotName` tells
-`.` and `..` apart (`tests/277_fs_entries_runtime.mlx`):
+`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`,
+`mapFile`/`unmapFile`/`releaseMapped` (a file read where it lies; the pages
+of a part done with given back) and `sync*`. `readDirectory` (`getdents64`)
+is the raw primitive; `entries` and `nextEntry` iterate a directory through
+a buffer the caller gives (`Entries`, each `Entry` a borrowed name, its
+`ENTRY_*` kind and inode, `failed` set when a read or a record goes wrong),
+and `isDotName` tells `.` and `..` apart
+(`tests/277_fs_entries_runtime.mlx`):
 
 ```mlx
 var reader = std.fs.entries(directory, buffer, 8192)
