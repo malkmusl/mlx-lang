@@ -1,0 +1,721 @@
+// std.http.hpack: HTTP/2's header compression (RFC 7541), both ways: the
+// static table, the dynamic table each side of a connection keeps for
+// the other's headers, integers and strings, the Huffman code. A block
+// is decoded into a callback, field by field, and encoded into a
+// std.http.buffer.
+//
+// What another machine sends is held to limits: the dynamic table to the
+// size this side allowed, a block's decoded list (each field's name and
+// value and 32 bytes, as RFC 9113's SETTINGS_MAX_HEADER_LIST_SIZE counts)
+// to the caller's limit, so that a small block that repeats a large entry
+// of the table (an "HPACK bomb") ends the decoding instead of filling
+// memory; integers past 2^28 and paddings that are none are refused.
+//
+//     var decoder: hpack.Decoder = undefined
+//     hpack.decoderInit(&decoder, allocator, 65536)
+//     const status = hpack.decode(&decoder, block, 262144, context, field)
+//
+//     var encoder: hpack.Encoder = undefined
+//     hpack.encoderInit(&encoder, allocator)
+//     hpack.begin(&encoder, &out)
+//     hpack.encode(&encoder, &out, ":method", "GET", hpack.Kind.indexed)
+const mem = @import("../../bootstrap/mem.mlx")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const buffer = @import("./buffer.mlx")
+
+pub const Allocator = allocator_module.Allocator
+const Buffer = buffer.Buffer
+
+// The size of the dynamic table before a setting says another
+// (SETTINGS_HEADER_TABLE_SIZE's first value).
+pub const FIRST_SIZE: usize = 4096
+// What an entry counts beyond its name and value.
+pub const OVERHEAD: usize = 32
+// The most the encoder keeps, whatever the other side allows.
+const ENCODER_MOST: usize = 16384
+const STATIC: usize = 61
+
+pub const Status = enum(u8) {
+    ok,
+    // Not a header block: an index past the tables, an integer or a
+    // string that runs over, a Huffman code that is none.
+    malformed,
+    // The decoded list is longer than the limit.
+    tooLarge,
+    noMemory
+}
+
+// How a field is written.
+pub const Kind = enum(u8) {
+    // By its index when a table has it, else kept in the table for the
+    // next time.
+    indexed,
+    // Written out, not kept: a value that will not come again (a path, a
+    // range).
+    plain,
+    // Written out and never kept, by a proxy on the way neither: a
+    // password, a short cookie (RFC 7541 7.1.3).
+    secret
+}
+
+// A field of a decoded block; the texts are the decoder's, for the call.
+pub const FieldFn = fn(context: usize, name: []const u8, value: []const u8) -> void
+
+const STATIC_NAMES: [61][]const u8 = [61][]const u8{
+    ":authority", ":method", ":method", ":path", ":path",
+    ":scheme", ":scheme", ":status", ":status", ":status",
+    ":status", ":status", ":status", ":status", "accept-charset",
+    "accept-encoding", "accept-language", "accept-ranges", "accept", "access-control-allow-origin",
+    "age", "allow", "authorization", "cache-control", "content-disposition",
+    "content-encoding", "content-language", "content-length", "content-location", "content-range",
+    "content-type", "cookie", "date", "etag", "expect",
+    "expires", "from", "host", "if-match", "if-modified-since",
+    "if-none-match", "if-range", "if-unmodified-since", "last-modified", "link",
+    "location", "max-forwards", "proxy-authenticate", "proxy-authorization", "range",
+    "referer", "refresh", "retry-after", "server", "set-cookie",
+    "strict-transport-security", "transfer-encoding", "user-agent", "vary", "via",
+    "www-authenticate"
+}
+
+const STATIC_VALUES: [61][]const u8 = [61][]const u8{
+    "", "GET", "POST", "/", "/index.html", "http", "https", "200", "204", "206",
+    "304", "400", "404", "500", "", "gzip, deflate", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "", "", "",
+    ""
+}
+
+// The code of each byte and of the end of a string (256), and its length
+// in bits (RFC 7541, Appendix B).
+
+const CODES: [257]u32 = [257]u32{
+    0x1ff8, 0x7fffd8, 0xfffffe2, 0xfffffe3, 0xfffffe4, 0xfffffe5, 0xfffffe6, 0xfffffe7,
+    0xfffffe8, 0xffffea, 0x3ffffffc, 0xfffffe9, 0xfffffea, 0x3ffffffd, 0xfffffeb, 0xfffffec,
+    0xfffffed, 0xfffffee, 0xfffffef, 0xffffff0, 0xffffff1, 0xffffff2, 0x3ffffffe, 0xffffff3,
+    0xffffff4, 0xffffff5, 0xffffff6, 0xffffff7, 0xffffff8, 0xffffff9, 0xffffffa, 0xffffffb,
+    0x14, 0x3f8, 0x3f9, 0xffa, 0x1ff9, 0x15, 0xf8, 0x7fa,
+    0x3fa, 0x3fb, 0xf9, 0x7fb, 0xfa, 0x16, 0x17, 0x18,
+    0x0, 0x1, 0x2, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+    0x1e, 0x1f, 0x5c, 0xfb, 0x7ffc, 0x20, 0xffb, 0x3fc,
+    0x1ffa, 0x21, 0x5d, 0x5e, 0x5f, 0x60, 0x61, 0x62,
+    0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a,
+    0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72,
+    0xfc, 0x73, 0xfd, 0x1ffb, 0x7fff0, 0x1ffc, 0x3ffc, 0x22,
+    0x7ffd, 0x3, 0x23, 0x4, 0x24, 0x5, 0x25, 0x26,
+    0x27, 0x6, 0x74, 0x75, 0x28, 0x29, 0x2a, 0x7,
+    0x2b, 0x76, 0x2c, 0x8, 0x9, 0x2d, 0x77, 0x78,
+    0x79, 0x7a, 0x7b, 0x7ffe, 0x7fc, 0x3ffd, 0x1ffd, 0xffffffc,
+    0xfffe6, 0x3fffd2, 0xfffe7, 0xfffe8, 0x3fffd3, 0x3fffd4, 0x3fffd5, 0x7fffd9,
+    0x3fffd6, 0x7fffda, 0x7fffdb, 0x7fffdc, 0x7fffdd, 0x7fffde, 0xffffeb, 0x7fffdf,
+    0xffffec, 0xffffed, 0x3fffd7, 0x7fffe0, 0xffffee, 0x7fffe1, 0x7fffe2, 0x7fffe3,
+    0x7fffe4, 0x1fffdc, 0x3fffd8, 0x7fffe5, 0x3fffd9, 0x7fffe6, 0x7fffe7, 0xffffef,
+    0x3fffda, 0x1fffdd, 0xfffe9, 0x3fffdb, 0x3fffdc, 0x7fffe8, 0x7fffe9, 0x1fffde,
+    0x7fffea, 0x3fffdd, 0x3fffde, 0xfffff0, 0x1fffdf, 0x3fffdf, 0x7fffeb, 0x7fffec,
+    0x1fffe0, 0x1fffe1, 0x3fffe0, 0x1fffe2, 0x7fffed, 0x3fffe1, 0x7fffee, 0x7fffef,
+    0xfffea, 0x3fffe2, 0x3fffe3, 0x3fffe4, 0x7ffff0, 0x3fffe5, 0x3fffe6, 0x7ffff1,
+    0x3ffffe0, 0x3ffffe1, 0xfffeb, 0x7fff1, 0x3fffe7, 0x7ffff2, 0x3fffe8, 0x1ffffec,
+    0x3ffffe2, 0x3ffffe3, 0x3ffffe4, 0x7ffffde, 0x7ffffdf, 0x3ffffe5, 0xfffff1, 0x1ffffed,
+    0x7fff2, 0x1fffe3, 0x3ffffe6, 0x7ffffe0, 0x7ffffe1, 0x3ffffe7, 0x7ffffe2, 0xfffff2,
+    0x1fffe4, 0x1fffe5, 0x3ffffe8, 0x3ffffe9, 0xffffffd, 0x7ffffe3, 0x7ffffe4, 0x7ffffe5,
+    0xfffec, 0xfffff3, 0xfffed, 0x1fffe6, 0x3fffe9, 0x1fffe7, 0x1fffe8, 0x7ffff3,
+    0x3fffea, 0x3fffeb, 0x1ffffee, 0x1ffffef, 0xfffff4, 0xfffff5, 0x3ffffea, 0x7ffff4,
+    0x3ffffeb, 0x7ffffe6, 0x3ffffec, 0x3ffffed, 0x7ffffe7, 0x7ffffe8, 0x7ffffe9, 0x7ffffea,
+    0x7ffffeb, 0xffffffe, 0x7ffffec, 0x7ffffed, 0x7ffffee, 0x7ffffef, 0x7fffff0, 0x3ffffee,
+    0x3fffffff
+}
+
+const LENGTHS: [257]u8 = [257]u8{
+    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 30, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+    5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10, 13, 6, 7, 7, 7, 7, 7, 7,
+    7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+    15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5, 6, 7, 6, 5, 5, 6, 7, 7,
+    7, 7, 7, 15, 11, 14, 13, 28, 20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24, 22, 21, 20, 22, 22, 23, 23, 21,
+    23, 22, 22, 24, 21, 22, 23, 23, 21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25, 19, 21, 26, 27, 27, 26, 27, 24,
+    21, 21, 26, 26, 28, 27, 27, 27, 20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26, 30
+}
+
+// The bytes in the order of their codes: the codes of one length follow
+// one another, so that a length, its first code and its first place here
+// name the byte (decodeHuffman).
+
+const ORDER: [257]u16 = [257]u16{
+    48, 49, 50, 97, 99, 101, 105, 111, 115, 116, 32, 37, 45, 46, 47, 51,
+    52, 53, 54, 55, 56, 57, 61, 65, 95, 98, 100, 102, 103, 104, 108, 109,
+    110, 112, 114, 117, 58, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76,
+    77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 89, 106, 107, 113, 118,
+    119, 120, 121, 122, 38, 42, 44, 59, 88, 90, 33, 34, 40, 41, 63, 39,
+    43, 124, 35, 62, 0, 36, 64, 91, 93, 126, 94, 125, 60, 96, 123, 92,
+    195, 208, 128, 130, 131, 162, 184, 194, 224, 226, 153, 161, 167, 172, 176, 177,
+    179, 209, 216, 217, 227, 229, 230, 129, 132, 133, 134, 136, 146, 154, 156, 160,
+    163, 164, 169, 170, 173, 178, 181, 185, 186, 187, 189, 190, 196, 198, 228, 232,
+    233, 1, 135, 137, 138, 139, 140, 141, 143, 147, 149, 150, 151, 152, 155, 157,
+    158, 165, 166, 168, 174, 175, 180, 182, 183, 188, 191, 197, 231, 239, 9, 142,
+    144, 145, 148, 159, 171, 206, 215, 225, 236, 237, 199, 207, 234, 235, 192, 193,
+    200, 201, 202, 205, 210, 213, 218, 219, 238, 240, 242, 243, 255, 203, 204, 211,
+    212, 214, 221, 222, 223, 241, 244, 245, 246, 247, 248, 250, 251, 252, 253, 254,
+    2, 3, 4, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 18, 19, 20,
+    21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 127, 220, 249, 10, 13, 22,
+    256
+}
+
+// For each length: the first code past those of it (at the top of 32
+// bits), its first code, and that one's place in ORDER.
+
+const LIMITS: [31]u64 = [31]u64{
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x50000000, 0xb8000000, 0xf8000000,
+    0xfe000000, 0xfe000000, 0xff400000, 0xffa00000, 0xffc00000, 0xfff00000, 0xfff80000, 0xfffe0000,
+    0xfffe0000, 0xfffe0000, 0xfffe0000, 0xfffe6000, 0xfffee000, 0xffff4800, 0xffffb000, 0xffffea00,
+    0xfffff600, 0xfffff800, 0xfffffbc0, 0xfffffe20, 0xfffffff0, 0xfffffff0, 0x100000000
+}
+
+const FIRST_CODES: [31]u32 = [31]u32{
+    0x0, 0x0, 0x0, 0x0, 0x0, 0x0, 0x14, 0x5c,
+    0xf8, 0x1fc, 0x3f8, 0x7fa, 0xffa, 0x1ff8, 0x3ffc, 0x7ffc,
+    0xfffe, 0x1fffc, 0x3fff8, 0x7fff0, 0xfffe6, 0x1fffdc, 0x3fffd2, 0x7fffd8,
+    0xffffea, 0x1ffffec, 0x3ffffe0, 0x7ffffde, 0xfffffe2, 0x1ffffffe, 0x3ffffffc
+}
+
+const FIRST_PLACES: [31]u32 = [31]u32{
+    0, 0, 0, 0, 0, 0, 10, 36, 68, 74, 74, 79, 82, 84, 90, 92,
+    95, 95, 95, 95, 98, 106, 119, 145, 174, 186, 190, 205, 224, 253, 253
+}
+
+// ---------------------------------------------------------------------------
+// The dynamic table
+
+const Entry = struct {
+    // Where its name begins in the table's bytes; its value follows.
+    at: usize
+    nameLength: u32
+    valueLength: u32
+    hash: u32
+}
+
+const Table = struct {
+    allocator: Allocator
+    // The entries, oldest first, in a ring of a power of two.
+    entries: [*]Entry
+    entryRoom: usize
+    first: usize
+    count: usize
+    // Their bytes, one after another: [from the oldest's `at`, end).
+    bytes: [*]u8
+    room: usize
+    end: usize
+    // What the entries count, and the most they may.
+    size: usize
+    most: usize
+}
+
+fn tableInit(t: *Table, allocator: Allocator, most: usize) -> void {
+    t.*.allocator = allocator
+    t.*.entryRoom = 0
+    t.*.first = 0
+    t.*.count = 0
+    t.*.room = 0
+    t.*.end = 0
+    t.*.size = 0
+    t.*.most = most
+}
+
+fn tableFree(t: *Table) -> void {
+    if t.*.entryRoom > 0 { t.*.allocator.free(unsafe { @ptrCast([*]u8, t.*.entries) }, t.*.entryRoom * @sizeOf(Entry), 16) }
+    if t.*.room > 0 { t.*.allocator.free(t.*.bytes, t.*.room, 16) }
+    t.*.entryRoom = 0
+    t.*.room = 0
+    t.*.count = 0
+    t.*.size = 0
+    t.*.end = 0
+}
+
+// The entry `index` places from the newest (0).
+fn entryAt(t: *const Table, index: usize) -> *Entry { return &t.*.entries[(t.*.first + t.*.count - 1 - index) & (t.*.entryRoom - 1)] }
+
+fn nameOf(t: *const Table, e: *const Entry) -> []const u8 { return t.*.bytes[e.*.at..e.*.at + @intCast(usize, e.*.nameLength)] }
+
+fn valueOf(t: *const Table, e: *const Entry) -> []const u8 {
+    const at = e.*.at + @intCast(usize, e.*.nameLength)
+    return t.*.bytes[at..at + @intCast(usize, e.*.valueLength)]
+}
+
+// The oldest entries go until the rest counts no more than `most`.
+fn evict(t: *Table, most: usize) -> void {
+    while t.*.size > most {
+        const e = &t.*.entries[t.*.first]
+        t.*.size -= OVERHEAD + @intCast(usize, e.*.nameLength) + @intCast(usize, e.*.valueLength)
+        t.*.first = (t.*.first + 1) & (t.*.entryRoom - 1)
+        t.*.count -= 1
+    }
+    if t.*.count == 0 { t.*.end = 0 }
+}
+
+fn setMost(t: *Table, most: usize) -> void {
+    t.*.most = most
+    evict(t, most)
+}
+
+// A new entry (its texts none of the table's own); one larger than the
+// table empties it and is not kept (RFC 7541 4.4). False without memory.
+fn insert(t: *Table, name: []const u8, value: []const u8, hash: u32) -> bool {
+    const text = name.length + value.length
+    if text + OVERHEAD > t.*.most {
+        evict(t, 0)
+        return true
+    }
+    evict(t, t.*.most - text - OVERHEAD)
+    if t.*.count == t.*.entryRoom {
+        const room = if t.*.entryRoom == 0 { 32 } else { t.*.entryRoom * 2 }
+        const memory = t.*.allocator.alloc(room * @sizeOf(Entry), 16)
+        if memory == null { return false }
+        const moved: [*]Entry = unsafe { @ptrCast([*]Entry, memory.?) }
+        var i: usize = 0
+        while i < t.*.count {
+            moved[i] = t.*.entries[(t.*.first + i) & (t.*.entryRoom - 1)]
+            i += 1
+        }
+        if t.*.entryRoom > 0 { t.*.allocator.free(unsafe { @ptrCast([*]u8, t.*.entries) }, t.*.entryRoom * @sizeOf(Entry), 16) }
+        t.*.entries = moved
+        t.*.entryRoom = room
+        t.*.first = 0
+    }
+    if t.*.end + text > t.*.room && !makeRoom(t, text) { return false }
+    const e = &t.*.entries[(t.*.first + t.*.count) & (t.*.entryRoom - 1)]
+    e.*.at = t.*.end
+    e.*.nameLength = @intCast(u32, name.length)
+    e.*.valueLength = @intCast(u32, value.length)
+    e.*.hash = hash
+    mem.copy(t.*.bytes + t.*.end, name.pointer, name.length)
+    mem.copy(t.*.bytes + t.*.end + name.length, value.pointer, value.length)
+    t.*.end += text
+    t.*.count += 1
+    t.*.size += text + OVERHEAD
+    return true
+}
+
+// Room for `text` more bytes at the end: the entries' to the front when
+// they leave as much free as they are, else into twice the room.
+fn makeRoom(t: *Table, text: usize) -> bool {
+    const from = if t.*.count == 0 { t.*.end } else { t.*.entries[t.*.first].at }
+    const held = t.*.end - from
+    var into = t.*.bytes
+    var room = t.*.room
+    if held + text > room || from < held {
+        if room == 0 { room = 1024 }
+        while room < 2 * (held + text) { room *= 2 }
+        const memory = t.*.allocator.alloc(room, 16)
+        if memory == null { return false }
+        into = memory.?
+    }
+    if held > 0 { mem.copy(into, t.*.bytes + from, held) }
+    if @intFromPtr(into) != @intFromPtr(t.*.bytes) || t.*.room == 0 {
+        if t.*.room > 0 { t.*.allocator.free(t.*.bytes, t.*.room, 16) }
+        t.*.bytes = into
+        t.*.room = room
+    }
+    var i: usize = 0
+    while i < t.*.count {
+        t.*.entries[(t.*.first + i) & (t.*.entryRoom - 1)].at -= from
+        i += 1
+    }
+    t.*.end = held
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Decoding
+
+pub const Decoder = struct {
+    table: Table
+    // The most the other side may make the table (what this side's
+    // SETTINGS_HEADER_TABLE_SIZE allowed).
+    limit: usize
+    // Strings taken out of their code, and names whose entry may go.
+    scratch: Buffer
+}
+
+// LIMIT: the size this side allows the other's table (it is FIRST_SIZE
+// until the other side says more).
+pub fn decoderInit(d: *Decoder, allocator: Allocator, limit: usize) -> void {
+    tableInit(&d.*.table, allocator, if limit < FIRST_SIZE { limit } else { FIRST_SIZE })
+    d.*.limit = limit
+    d.*.scratch = buffer.init(allocator)
+}
+
+pub fn decoderFree(d: *Decoder) -> void {
+    tableFree(&d.*.table)
+    d.*.scratch.free()
+}
+
+const Reader = struct {
+    block: []const u8
+    at: usize
+    bad: bool
+}
+
+// An integer in the low `bits` bits of the byte at the reader's place
+// and on (RFC 7541 5.1).
+fn readInteger(r: *Reader, bits: u32) -> usize {
+    const mask = (@intCast(usize, 1) << bits) - 1
+    if r.*.at >= r.*.block.length {
+        r.*.bad = true
+        return 0
+    }
+    var value = @intCast(usize, r.*.block[r.*.at]) & mask
+    r.*.at += 1
+    if value < mask { return value }
+    var shift: u32 = 0
+    while true {
+        if r.*.at >= r.*.block.length || shift > 28 {
+            r.*.bad = true
+            return 0
+        }
+        const byte = @intCast(usize, r.*.block[r.*.at])
+        r.*.at += 1
+        value += (byte & 127) << shift
+        if value > 268435456 {
+            r.*.bad = true
+            return 0
+        }
+        if byte < 128 { return value }
+        shift += 7
+    }
+    return 0
+}
+
+// `text` out of its Huffman code behind the scratch's bytes; false when
+// it is no code (or no memory: scratch.failed).
+fn decodeHuffman(scratch: *Buffer, text: []const u8) -> bool {
+    // (Five bits are the shortest code.)
+    if !scratch.*.reserve(text.length * 8 / 5 + 1) { return false }
+    const out = scratch.*.space()
+    var length: usize = 0
+    var bits: u64 = 0
+    var have: u32 = 0
+    var at: usize = 0
+    while true {
+        while have <= 56 && at < text.length {
+            bits = (bits << 8) | @intCast(u64, text[at])
+            have += 8
+            at += 1
+        }
+        // The next 32 bits, ones after the last (as a string is padded).
+        const window = if have >= 32 { (bits >> (have - 32)) & 0xffffffff } else { ((bits << (32 - have)) | ((@intCast(u64, 1) << (32 - have)) - 1)) & 0xffffffff }
+        var size: usize = 5
+        while window >= LIMITS[size] { size += 1 }
+        if @intCast(u32, size) > have { break }
+        const code = @intCast(u32, window >> @intCast(u32, 32 - size))
+        const symbol = ORDER[@intCast(usize, FIRST_PLACES[size] + (code - FIRST_CODES[size]))]
+        if symbol == 256 { return false }
+        out[length] = @intCast(u8, symbol)
+        length += 1
+        have -= @intCast(u32, size)
+        bits &= (@intCast(u64, 1) << have) - 1
+    }
+    // What is left is padding: fewer than eight bits, ones.
+    if have > 7 || bits != (@intCast(u64, 1) << have) - 1 { return false }
+    scratch.*.added(length)
+    return true
+}
+
+// A string's bytes as they lie in the block, and whether they are coded.
+fn readString(r: *Reader, coded: *bool) -> []const u8 {
+    if r.*.at >= r.*.block.length {
+        r.*.bad = true
+        return ""
+    }
+    coded.* = r.*.block[r.*.at] >= 128
+    const length = readInteger(r, 7)
+    if r.*.bad || length > r.*.block.length - r.*.at {
+        r.*.bad = true
+        return ""
+    }
+    const text = r.*.block[r.*.at..r.*.at + length]
+    r.*.at += length
+    return text
+}
+
+// Decodes a whole header block: FIELD is called with each of its fields.
+// The list may count LIMIT at most. After anything but ok the tables of
+// the two sides are no longer the same: the connection cannot go on.
+pub fn decode(d: *Decoder, block: []const u8, limit: usize, context: usize, field: FieldFn) -> Status {
+    const t = &d.*.table
+    const scratch = &d.*.scratch
+    var r = Reader.{ .block = block, .at = 0, .bad = false }
+    var listed: usize = 0
+    var fields: usize = 0
+    while r.at < block.length {
+        const first = block[r.at]
+        // (001xxxxx: the table's size from now on, before any field.)
+        if (first & 0xe0) == 0x20 {
+            const most = readInteger(&r, 5)
+            if r.bad || most > d.*.limit || fields > 0 { return Status.malformed }
+            setMost(t, most)
+            continue
+        }
+        fields += 1
+        if first >= 128 {
+            const index = readInteger(&r, 7)
+            if r.bad || index == 0 || index > STATIC + t.*.count { return Status.malformed }
+            if index <= STATIC {
+                const name = STATIC_NAMES[index - 1]
+                const value = STATIC_VALUES[index - 1]
+                listed += name.length + value.length + OVERHEAD
+                if listed > limit { return Status.tooLarge }
+                field(context, name, value)
+            } else {
+                const e = entryAt(t, index - STATIC - 1)
+                listed += @intCast(usize, e.*.nameLength) + @intCast(usize, e.*.valueLength) + OVERHEAD
+                if listed > limit { return Status.tooLarge }
+                field(context, nameOf(t, e), valueOf(t, e))
+            }
+            continue
+        }
+        // Written out: 01 kept, 0000 not, 0001 never.
+        const kept = first >= 64
+        const index = readInteger(&r, if kept { 6 } else { 4 })
+        if r.bad || index > STATIC + t.*.count { return Status.malformed }
+        scratch.*.clear()
+        var name: []const u8 = ""
+        // (A name in the scratch may move when the value joins it.)
+        var nameInScratch = false
+        if index == 0 {
+            var coded = false
+            name = readString(&r, &coded)
+            if r.bad { return Status.malformed }
+            if coded {
+                if !decodeHuffman(scratch, name) { return if scratch.*.failed { Status.noMemory } else { Status.malformed } }
+                nameInScratch = true
+            }
+        } else if index <= STATIC {
+            name = STATIC_NAMES[index - 1]
+        } else {
+            name = nameOf(t, entryAt(t, index - STATIC - 1))
+            if kept {
+                // (Its entry may be the one that goes for the new one.)
+                scratch.*.put(name)
+                nameInScratch = true
+            }
+        }
+        const nameLength = if nameInScratch { scratch.*.length() } else { name.length }
+        var coded = false
+        var value = readString(&r, &coded)
+        if r.bad { return Status.malformed }
+        if coded {
+            if !decodeHuffman(scratch, value) { return if scratch.*.failed { Status.noMemory } else { Status.malformed } }
+            value = scratch.*.bytes()[(if nameInScratch { nameLength } else { 0 })..scratch.*.length()]
+        }
+        if scratch.*.failed { return Status.noMemory }
+        if nameInScratch { name = scratch.*.bytes()[0..nameLength] }
+        listed += name.length + value.length + OVERHEAD
+        if listed > limit { return Status.tooLarge }
+        field(context, name, value)
+        if kept && !insert(t, name, value, 0) { return Status.noMemory }
+    }
+    return if r.bad { Status.malformed } else { Status.ok }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+
+pub const Encoder = struct {
+    table: Table
+    // The table's size changed since the last block: the least it was
+    // meanwhile, and what it is, are written before the next one's fields.
+    changed: bool
+    least: usize
+}
+
+pub fn encoderInit(e: *Encoder, allocator: Allocator) -> void {
+    tableInit(&e.*.table, allocator, FIRST_SIZE)
+    e.*.changed = false
+    e.*.least = FIRST_SIZE
+}
+
+pub fn encoderFree(e: *Encoder) -> void { tableFree(&e.*.table) }
+
+// The other side allows a table of `size` from now on
+// (SETTINGS_HEADER_TABLE_SIZE).
+pub fn resize(e: *Encoder, size: usize) -> void {
+    const most = if size > ENCODER_MOST { ENCODER_MOST } else { size }
+    if most == e.*.table.most { return }
+    if !e.*.changed || most < e.*.least { e.*.least = most }
+    e.*.changed = true
+    setMost(&e.*.table, most)
+}
+
+fn writeInteger(out: *Buffer, high: u8, bits: u32, value: usize) -> void {
+    const mask = (@intCast(usize, 1) << bits) - 1
+    if value < mask {
+        out.*.putByte(high | @intCast(u8, value))
+        return
+    }
+    out.*.putByte(high | @intCast(u8, mask))
+    var rest = value - mask
+    while rest >= 128 {
+        out.*.putByte(@intCast(u8, 128 | (rest & 127)))
+        rest = rest >> 7
+    }
+    out.*.putByte(@intCast(u8, rest))
+}
+
+// `text`, coded when that is shorter; lower: a name's upper case letters
+// made small ones (HTTP/2's names have none).
+fn writeString(out: *Buffer, text: []const u8, lower: bool) -> void {
+    var bits: usize = 0
+    var i: usize = 0
+    while i < text.length {
+        bits += @intCast(usize, LENGTHS[@intCast(usize, if lower { small(text[i]) } else { text[i] })])
+        i += 1
+    }
+    const coded = (bits + 7) / 8
+    if coded >= text.length {
+        writeInteger(out, 0, 7, text.length)
+        if !lower {
+            out.*.put(text)
+            return
+        }
+        i = 0
+        while i < text.length {
+            out.*.putByte(small(text[i]))
+            i += 1
+        }
+        return
+    }
+    writeInteger(out, 128, 7, coded)
+    if !out.*.reserve(coded) { return }
+    const into = out.*.space()
+    var at: usize = 0
+    var held: u64 = 0
+    var have: u32 = 0
+    i = 0
+    while i < text.length {
+        const c = @intCast(usize, if lower { small(text[i]) } else { text[i] })
+        const size = @intCast(u32, LENGTHS[c])
+        held = (held << size) | @intCast(u64, CODES[c])
+        have += size
+        while have >= 8 {
+            have -= 8
+            into[at] = @intCast(u8, (held >> have) & 255)
+            at += 1
+        }
+        held &= (@intCast(u64, 1) << have) - 1
+        i += 1
+    }
+    if have > 0 {
+        into[at] = @intCast(u8, ((held << (8 - have)) | ((@intCast(u64, 1) << (8 - have)) - 1)) & 255)
+        at += 1
+    }
+    out.*.added(at)
+}
+
+inline fn small(c: u8) -> u8 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn hashOf(name: []const u8, value: []const u8) -> u32 {
+    var h: u32 = 2166136261
+    var i: usize = 0
+    while i < name.length {
+        h = (h ^ @intCast(u32, small(name[i]))) *% 16777619
+        i += 1
+    }
+    h = (h ^ 256) *% 16777619
+    i = 0
+    while i < value.length {
+        h = (h ^ @intCast(u32, value[i])) *% 16777619
+        i += 1
+    }
+    return h
+}
+
+fn sameName(kept: []const u8, name: []const u8) -> bool {
+    if kept.length != name.length { return false }
+    var i: usize = 0
+    while i < name.length {
+        if kept[i] != small(name[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Before a block's first field: a change of the table's size.
+pub fn begin(e: *Encoder, out: *Buffer) -> void {
+    if !e.*.changed { return }
+    if e.*.least < e.*.table.most { writeInteger(out, 0x20, 5, e.*.least) }
+    writeInteger(out, 0x20, 5, e.*.table.most)
+    e.*.changed = false
+}
+
+// One field into the block; the name's upper case letters are written
+// small.
+pub fn encode(e: *Encoder, out: *Buffer, name: []const u8, value: []const u8, kind: Kind) -> void {
+    const t = &e.*.table
+    var index: usize = 0
+    var i: usize = 0
+    while i < STATIC {
+        if sameName(STATIC_NAMES[i], name) {
+            if kind != Kind.secret && STATIC_VALUES[i].length == value.length && value.length > 0 && mem.eql(STATIC_VALUES[i].pointer, value.pointer, value.length) {
+                writeInteger(out, 128, 7, i + 1)
+                return
+            }
+            if index == 0 { index = i + 1 }
+        }
+        i += 1
+    }
+    var hash: u32 = 0
+    if kind == Kind.indexed {
+        hash = hashOf(name, value)
+        i = 0
+        while i < t.*.count {
+            const entry = entryAt(t, i)
+            if entry.*.hash == hash && @intCast(usize, entry.*.valueLength) == value.length && sameName(nameOf(t, entry), name) && mem.eql(valueOf(t, entry).pointer, value.pointer, value.length) {
+                writeInteger(out, 128, 7, STATIC + 1 + i)
+                return
+            }
+            i += 1
+        }
+    }
+    if index == 0 {
+        i = 0
+        while i < t.*.count {
+            if sameName(nameOf(t, entryAt(t, i)), name) {
+                index = STATIC + 1 + i
+                break
+            }
+            i += 1
+        }
+    }
+    // (A value that would fill most of the table is not worth its place.)
+    const keeping = kind == Kind.indexed && name.length + value.length + OVERHEAD <= t.*.most * 3 / 4
+    if keeping {
+        writeInteger(out, 64, 6, index)
+    } else {
+        writeInteger(out, if kind == Kind.secret { 16 } else { 0 }, 4, index)
+    }
+    if index == 0 { writeString(out, name, true) }
+    writeString(out, value, false)
+    if !keeping { return }
+    // (The names it is given have no capitals but in a caller's list of
+    // header lines: kept as they were written.)
+    if !insertLower(t, name, value, hash) { out.*.failed = true }
+}
+
+fn insertLower(t: *Table, name: []const u8, value: []const u8, hash: u32) -> bool {
+    if !insert(t, name, value, hash) { return false }
+    if t.*.count == 0 { return true }
+    const e = entryAt(t, 0)
+    var i: usize = 0
+    while i < name.length {
+        t.*.bytes[e.*.at + i] = small(t.*.bytes[e.*.at + i])
+        i += 1
+    }
+    return true
+}
+
+// How many bytes the tables count (tests).
+pub fn decoderSize(d: *const Decoder) -> usize { return d.*.table.size }
+pub fn encoderSize(e: *const Encoder) -> usize { return e.*.table.size }
