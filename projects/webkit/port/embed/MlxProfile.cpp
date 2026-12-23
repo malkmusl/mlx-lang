@@ -109,6 +109,12 @@ void configure(PageConfiguration& configuration)
     auto& p = profile();
     if (!p.storage)
         open(String(), String());
+    // The page's identity, which WebCore finds a page's media session
+    // manager by (Page::mediaSessionManager): without one a script's
+    // play(), and the controls' play button, do nothing at all, with no
+    // promise settled (only the autoplay attribute plays).
+    if (!configuration.identifier)
+        configuration.identifier = PageIdentifier::generate();
     configuration.cookieJar = MlxNetwork::cookieJar();
     configuration.socketProvider = MlxWebSocket::socketProvider();
     configuration.storageNamespaceProvider = p.storage;
