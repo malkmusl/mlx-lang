@@ -26,10 +26,12 @@ namespace WebCore {
 
 class CoordinatedPlatformLayer;
 class Document;
+class GraphicsContext;
 class GraphicsLayer;
 class GraphicsLayerCoordinated;
 class IntRect;
 class Page;
+class RenderLayerModelObject;
 
 // Whether DOCUMENT is to be left as it is: its root's or its meta
 // color-scheme is "only light", or it is no page (a picture, a drawing, a
@@ -78,6 +80,9 @@ public:
     // The share of what the layers show that was light and is dark now
     // (the largest layer's): whether the page is darkened at all.
     float darkened() const;
+    // What lies in LAYER beneath a thing that covers OWN of it, at POINT
+    // (LAYER's coordinates); false when nothing is known.
+    bool beneath(const GraphicsLayer& layer, SkPoint point, const SkRect& own, MlxDarkPlace&);
 
 private:
     struct Layer {
@@ -139,10 +144,13 @@ private:
 //     MlxDarkModeCanvas dark(*target);
 //     GraphicsContextSkia context(dark, ...);
 //     view->paint(context, rect);
+// BENEATH: what lies at a point of it (CSS pixels) beneath all that is drawn
+// into it (none: the page's white).
 class MlxDarkModeCanvas {
     WTF_MAKE_NONCOPYABLE(MlxDarkModeCanvas);
 public:
-    explicit MlxDarkModeCanvas(SkCanvas& target);
+    using Beneath = std::function<bool(SkPoint, MlxDarkPlace&)>;
+    explicit MlxDarkModeCanvas(SkCanvas& target, Beneath&& = { });
     ~MlxDarkModeCanvas();
     operator SkCanvas&() { return *m_canvas; }
 
@@ -151,6 +159,24 @@ private:
     SkPictureRecorder m_recorder;
     SkCanvas* m_canvas;
     MlxDarkPage::Recording m_listens { m_canvas };
+    Beneath m_beneath;
+};
+
+// A picture that a view transition takes of RENDERER's layer (RECT of it)
+// into the context TARGET, painted as the page is: into this context, which
+// is TARGET unless the page is painted dark (dom/ViewTransitionMlx.cpp). No
+// script can read it.
+class MlxDarkSnapshot {
+    WTF_MAKE_NONCOPYABLE(MlxDarkSnapshot);
+public:
+    MlxDarkSnapshot(GraphicsContext& target, const RenderLayerModelObject& renderer, const IntRect& rect);
+    ~MlxDarkSnapshot();
+    operator GraphicsContext&() const { return m_context ? *m_context : m_target; }
+
+private:
+    GraphicsContext& m_target;
+    std::unique_ptr<MlxDarkModeCanvas> m_dark;
+    std::unique_ptr<GraphicsContext> m_context;
 };
 
 } // namespace WebCore

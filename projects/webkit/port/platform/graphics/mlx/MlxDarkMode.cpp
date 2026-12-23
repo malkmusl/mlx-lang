@@ -3,11 +3,14 @@
 #include "MlxDarkMode.h"
 
 #include "AffineTransform.h"
+#include "Chrome.h"
+#include "ChromeClient.h"
 #include "CoordinatedPlatformLayer.h"
 #include "Document.h"
 #include "ElementInlines.h"
 #include "FilterOperation.h"
 #include "FilterOperations.h"
+#include "GraphicsContextSkia.h"
 #include "GraphicsLayerCoordinated.h"
 #include "HTMLHeadElement.h"
 #include "HTMLMetaElement.h"
@@ -29,6 +32,7 @@
 #include "StyleColorScheme.h"
 #include "TransformationMatrix.h"
 #include "TypedElementDescendantIteratorInlines.h"
+#include "port/embed/MlxLayerTreeHost.h"
 #include <skia/core/SkPaint.h>
 #include <skia/core/SkPicture.h>
 #include <wtf/RunLoop.h>
@@ -350,6 +354,22 @@ bool MlxDarkPage::lookForSheet(const std::vector<Beneath>& layers, SkPoint point
     return false;
 }
 
+bool MlxDarkPage::beneath(const GraphicsLayer& layer, SkPoint point, const SkRect& own, MlxDarkPlace& place)
+{
+    auto entry = m_layers.find(downcast<GraphicsLayerCoordinated>(layer).coordinatedPlatformLayer().id());
+    if (auto* area = entry == m_layers.end() ? nullptr : entry->value->ground.at(point.fX, point.fY)) {
+        // (The thing's own ground is there too, if it is painted there.)
+        if (own.makeOutset(1, 1).contains(area->rect))
+            place = { SkColor4f::FromColor(area->beneathAuthor), SkColor4f::FromColor(area->beneathShown), false };
+        else
+            place = { SkColor4f::FromColor(area->author), SkColor4f::FromColor(area->shown), area->picture };
+        return true;
+    }
+    std::vector<Beneath> layers;
+    collect(layer, SkRect::MakeXYWH(point.fX - 1, point.fY - 1, 2, 2), layers);
+    return look(layers, point, place);
+}
+
 // What the filters on LAYER and those around it make of black and white.
 static MlxDarkRecording::Seen seenThrough(const GraphicsLayer& layer)
 {
@@ -417,6 +437,8 @@ static MlxDarkRecording::Laid laidBy(BlendMode mode)
     case BlendMode::HardLight:
     case BlendMode::SoftLight:
     case BlendMode::Luminosity:
+    // (Two that fade into each other, a view transition's: both are dark.)
+    case BlendMode::PlusLighter:
         return MlxDarkRecording::Laid::Over;
     case BlendMode::Multiply:
     case BlendMode::Darken:
@@ -777,9 +799,10 @@ void MlxDarkPage::willRecord(Page& page)
 
 // --- Without layers ------------------------------------------------------------
 
-MlxDarkModeCanvas::MlxDarkModeCanvas(SkCanvas& target)
+MlxDarkModeCanvas::MlxDarkModeCanvas(SkCanvas& target, Beneath&& beneath)
     : m_target(target)
     , m_canvas(m_recorder.beginRecording(target.imageInfo().width(), target.imageInfo().height()))
+    , m_beneath(WTF::move(beneath))
 {
     m_canvas->setMatrix(target.getLocalToDevice());
 }
@@ -790,6 +813,7 @@ MlxDarkModeCanvas::~MlxDarkModeCanvas()
     where.rect = where.layer = SkRect::MakeWH(m_target.imageInfo().width(), m_target.imageInfo().height());
     where.scale = std::max(0.01f, m_target.getTotalMatrix().getScaleX());
     where.pictures = &mlxDarkPictures;
+    where.beneath = m_beneath;
     MlxDarkPalette palette;
     mlxDarkenRecording(m_recorder, where, palette);
     auto picture = m_recorder.finishRecordingAsPicture();
@@ -798,5 +822,34 @@ MlxDarkModeCanvas::~MlxDarkModeCanvas()
     m_target.drawPicture(picture);
     m_target.restore();
 }
+
+MlxDarkSnapshot::MlxDarkSnapshot(GraphicsContext& target, const RenderLayerModelObject& renderer, const IntRect& rect)
+    : m_target(target)
+{
+    RefPtr page = renderer.document().page();
+    auto* host = page ? static_cast<MlxLayerTreeHost*>(page->chrome().client().graphicsLayerFactory()) : nullptr;
+    if (!host || !host->paintsForcedDark() || !target.hasPlatformContext())
+        return;
+    MlxDarkModeCanvas::Beneath beneath;
+    // (The whole page lies on its own ground; what is taken out of it, on
+    // what is painted around it: white words of a dark header stay white.)
+    if (CheckedPtr container = renderer.containerForRepaint().renderer; container && !is<RenderView>(renderer) && container->layer() && container->layer()->backing()) {
+        auto& backing = *container->layer()->backing();
+        auto* layer = backing.scrolledContentsLayer() ? backing.scrolledContentsLayer() : backing.graphicsLayer();
+        if (layer) {
+            FloatRect place { renderer.computeRectForRepaint(LayoutRect(rect), container.get()) };
+            place.move(-layer->offsetFromRenderer());
+            if (auto* area = layer == backing.scrolledContentsLayer() ? container->layer()->scrollableArea() : nullptr)
+                place.move(toFloatSize(FloatPoint(area->scrollOffset())));
+            beneath = [&dark = host->darkPage(), layer, own = rectOf(place)](SkPoint point, MlxDarkPlace& found) {
+                return dark.beneath(*layer, { point.fX + own.fLeft, point.fY + own.fTop }, own, found);
+            };
+        }
+    }
+    m_dark = std::make_unique<MlxDarkModeCanvas>(*target.platformContext(), WTF::move(beneath));
+    m_context = std::make_unique<GraphicsContextSkia>(*m_dark, RenderingMode::Unaccelerated, RenderingPurpose::Snapshot);
+}
+
+MlxDarkSnapshot::~MlxDarkSnapshot() = default;
 
 } // namespace WebCore

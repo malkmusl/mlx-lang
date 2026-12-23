@@ -25,12 +25,15 @@
 #      (projects/voyager/tests/night.html) keeps its colours, its one
 #      light card is darkened, for which there is a moon;
 #   7. a page's script finds nothing out (projects/webkit/tests/dark/
-#      spy.html).
+#      spy.html);
+#   8. a view transition (projects/voyager/tests/transition.html): the
+#      pictures it takes of the page are dark as the page is, no frame of
+#      it is bright.
 #
 #   tools/check_voyager_dark.sh [--no-build] [--voyager PROGRAM]
 #                               [--keep DIR] [PART...]
 #     (--voyager: that program, not built; --keep: the pictures, records
-#     and logs, kept in DIR; PART: 1 to 7, all by default)
+#     and logs, kept in DIR; PART: 1 to 8, all by default)
 set -uo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -45,7 +48,7 @@ while [[ $# -gt 0 ]]; do
         --no-build) build=0 ;;
         --voyager) voyager=$(realpath "$2"); build=0; shift ;;
         --keep) keep=$2; shift ;;
-        [1-7]) parts+=("$1") ;;
+        [1-8]) parts+=("$1") ;;
         *) fail "unknown argument $1" ;;
     esac
     shift
@@ -274,5 +277,18 @@ if wanted 7; then
     said spy "title nothing found" "the page found the dark mode out"
     dark "$(ground spy)" || fail "spy.html is not dark (#$(ground spy))"
     echo "ok   the page's script finds nothing: styles, media queries, a canvas read back, a picture drawn into it"
+fi
+
+# 8
+if wanted 8; then
+    desktop dark
+    {
+        printf 'record %s\nwait 9000\nshot %s\nclose\n' "$work/transition.rec" "$work/transition.ppm"
+    } > "$work/transition.script"
+    show transition "$repo_root/projects/voyager/tests/transition.html"
+    said transition "title after" "transition.html's view transition did not end"
+    python3 tools/dark_measure.py --frames 2 "$work/transition.rec" > "$work/transition.txt" || { cat "$work/transition.txt" >&2; fail "a view transition flashes white"; }
+    dark "$(ground transition)" || fail "transition.html is not dark (#$(ground transition))"
+    echo "ok   a view transition stays dark: $(sed "s|^.*rec: ||" "$work/transition.txt")"
 fi
 echo "check_voyager_dark.sh: all checks passed"

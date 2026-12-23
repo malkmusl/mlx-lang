@@ -741,6 +741,8 @@ void Pass::operator()(SkRecords::SaveLayer* op)
         case SkBlendMode::kHardLight:
         case SkBlendMode::kSoftLight:
         case SkBlendMode::kLuminosity:
+        // (plus-lighter: two that fade into each other, both of them dark.)
+        case SkBlendMode::kPlus:
             break;
         case SkBlendMode::kMultiply:
         case SkBlendMode::kDarken:
@@ -775,9 +777,8 @@ void Pass::operator()(SkRecords::SaveLayer* op)
         default:
             // difference and exclusion with the author's colours show what
             // the ground is not, light on a dark one; hue, saturation and
-            // color take their lightness from the ground; screen, lighten,
-            // color-dodge and plus-lighter add light, which a dark ground
-            // shows.
+            // color take their lightness from the ground; screen, lighten and
+            // color-dodge add light, which a dark ground shows.
             group.laid = Laid::Kept;
             break;
         }
@@ -818,6 +819,8 @@ void Pass::operator()(SkRecords::DrawAnnotation* op)
 // A draw of LOCAL's extent that shows at all, with its ground.
 Draw* Pass::add(Kind kind, const SkRect& local, const SkColor4f& color, SkBlendMode mode)
 {
+    if (m_note != none && m_notes[m_note].kind == MlxDarkNote::Taken)
+        return nullptr;
     SkRect device = m_state.matrix.mapRect(local);
     Draw draw;
     draw.record = m_index;

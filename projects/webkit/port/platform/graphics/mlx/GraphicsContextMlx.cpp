@@ -144,7 +144,12 @@ private:
         } else if (image.isAnimated())
             begin(destination, MlxDarkNote::Canvas, reinterpret_cast<uintptr_t>(&image) >> 3);
     }
-    void note(ImageBuffer& image, const FloatRect& destination) { begin(destination, MlxDarkNote::Canvas, image.renderingResourceIdentifier().toUInt64() | 1ull << 61); }
+    void note(ImageBuffer& image, const FloatRect& destination)
+    {
+        // (One of a view transition's pictures: MlxDarkSnapshot made it dark.)
+        bool taken = image.renderingPurpose() == RenderingPurpose::Snapshot;
+        begin(destination, taken ? MlxDarkNote::Taken : MlxDarkNote::Canvas, image.renderingResourceIdentifier().toUInt64() | 1ull << 61);
+    }
     void note(RefPtr<NativeImage>&, const FloatRect& destination) { begin(destination, MlxDarkNote::Video, 0); }
     void note(RefPtr<ImageBuffer>&, const FloatRect&) { }
 

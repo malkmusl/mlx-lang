@@ -50,8 +50,9 @@ struct MlxDarkImageVerdict;
 
 // Notes that whoever paints leaves in a recording (as annotations: nothing
 // is drawn), for the pass, which takes them out: what the draws between
-// begin and end are.
-enum class MlxDarkNote : uint8_t { None, VectorImage, Bitmap, Canvas, Video };
+// begin and end are. (Taken: a picture taken of the page as it is painted
+// now, a view transition's: it is dark already, and nobody's ground.)
+enum class MlxDarkNote : uint8_t { None, VectorImage, Bitmap, Canvas, Video, Taken };
 void mlxDarkNoteBegin(SkCanvas&, const SkRect& bounds, MlxDarkNote, uint64_t id);
 void mlxDarkNoteEnd(SkCanvas&);
 

@@ -964,6 +964,42 @@ static void fades()
     expect(cut >= 3, "a gradient cut to text is read", cut, 3);
 }
 
+// A view transition: a picture of the page as it was, taken dark, and over
+// it the page as it is now, each added to the other (plus-lighter).
+static void transitions()
+{
+    constexpr SkColor old = 0xFF1E2028, oldInk = 0xFFE0E4EC;
+    auto taken = [](SkCanvas& canvas) {
+        mlxDarkNoteBegin(canvas, box(0, 0, 300, 100), MlxDarkNote::Taken, 1);
+        canvas.drawImage(picture(old, 300, 100), 0, 0);
+        canvas.drawImage(picture(oldInk, 20, 20), 200, 40);
+        mlxDarkNoteEnd(canvas);
+    };
+    auto now = [](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 300, 100), white);
+        text(canvas, 20, 60, 16, 0xFF1F2937, 6);
+        rounded(canvas, box(150, 20, 100, 60), 0xFFF3F4F6);
+    };
+    Page before(300, 100), plain(300, 100), page(300, 100), added(300, 100);
+    before.paint([&](SkCanvas& canvas, const SkRect&) { taken(canvas); });
+    expect(before.at(5, 5) == old && before.at(210, 50) == oldInk, "a picture taken of the dark page stays as it is");
+    expect(before.ground.isEmpty(), "and is nobody's ground");
+    plain.paint(now);
+    page.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        taken(canvas);
+        now(canvas, piece);
+    });
+    expect(same(plain.pixels, page.pixels), "the page over it is as without it");
+    added.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        SkPaint paint;
+        paint.setBlendMode(SkBlendMode::kPlus);
+        canvas.saveLayer(nullptr, &paint);
+        now(canvas, piece);
+        canvas.restore();
+    });
+    expect(same(plain.pixels, added.pixels), "and when it is added to it");
+}
+
 static void groups()
 {
     Page page(800, 600);
@@ -1647,6 +1683,7 @@ int main(int count, char** arguments)
     boxes();
     fades();
     groups();
+    transitions();
     shadows();
     floating();
     rims();
