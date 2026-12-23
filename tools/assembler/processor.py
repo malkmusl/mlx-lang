@@ -150,10 +150,10 @@ def main():
         print(rows[owner].line)
         for answer in answers[:6 if verbose else 2]:
             print("    " + answer)
-    print(f"{len(ran)} of {len(rows)} forms run in {len(lines) - sum(map(len, missed.values()))} instructions, {len(said)} forms do otherwise than the tables say")
     for why, some in left.items():
         names = {row.name if all(r in some for r in rows if r.name == row.name) else f"{row.name} {row.operands}" for row in some}
         print(f"not run, {why}: {', '.join(sorted(names))}")
+    print(f"{len(ran)} of {len(rows)} forms run in {len(lines) - sum(map(len, missed.values()))} instructions, {len(said)} forms do otherwise than the tables say")
     return 1 if failures else 0
 
 
