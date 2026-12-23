@@ -2542,6 +2542,34 @@ relay of its own (credentials, 407, 405, an answer that is not HTTP,
 hosts that go direct, a TLS server that asks for P-384 by a
 HelloRetryRequest).
 
+### Certificates verified before (`std.x509`, `std.x509.verified`)
+
+`x509.verifyServer(store, chain, &count, room, host, moment, issuers)` is
+what std.tls verifies a server's chain with: `verifyPath`, or
+`verifyFetching` with `issuers`, and the same flags; but what verified a
+short while ago is answered from memory. Two things are remembered, for
+all of the process's threads:
+
+- that a chain verified with nothing wrong. The key is the SHA-256 of
+  everything that goes into the verification but the time: the
+  certificates the server sent, exactly and in their order, the host,
+  the store's anchors with their distrust-after dates
+  (`TrustStore.identity`), the rules' version, whether issuers may be
+  fetched. It holds for 30 minutes at most, never outside the time in
+  which every certificate of its path is valid (the anchor among them),
+  and not when the clock was set back; 256 chains, the one used longest
+  ago goes first;
+- that a CA certificate was signed by its issuer's key, 128 of them. A
+  chain never seen under an intermediate seen before costs one signature.
+
+What did not verify is verified anew every time, and the signature a
+server makes in the handshake is not among these: it is checked in every
+full handshake. `x509.forgetVerified()` forgets all of it, the issuers
+fetched too; `x509.signaturesChecked()` counts the signatures the process
+has checked. `verifyPath`, `verifyChain` and `verifyFetching` ask no
+chain from memory (a CA's signature they do). Test
+`820_x509_remembered_runtime.mlx`.
+
 ### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
 
 A server is to send every certificate between its own and a root; some

@@ -109,7 +109,9 @@ Ed25519). `asn1.mlx` (`std.asn1`) reads DER; `x509.mlx` (`std.x509`)
 parses certificates, verifies chains against a trust store (the system's
 CA bundle) and hostnames (RFC 6125), and asks a fetcher its caller
 gives for an issuer the server left out (`verifyFetching`; tests 558
-and 559). `tls.mlx` (`std.tls`, with
+and 559); `x509/verified.mlx` (`std.x509.verified`) remembers what
+verified, so that the next connection to a host does not verify its
+chain again (`verifyServer`; test 820). `tls.mlx` (`std.tls`, with
 `tls/record.mlx`, `tls/schedule.mlx`, `tls/wire.mlx`) is a TLS 1.3 and
 1.2 client that does no I/O of its own; `tools/check_tls.sh` runs it
 against `openssl s_server`, and tests 362 to 364 check the rest against

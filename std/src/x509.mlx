@@ -31,6 +31,12 @@
 // is wrong ("unknown authority (GTS Root R1)"), a control character of a
 // certificate's names (the server's text) written "?".
 //
+// Verifying costs a signature or three a chain. verifyServer is what a
+// TLS client calls at each connection: verifyPath (or verifyFetching)
+// for a chain it sees the first time, and for one that verified with
+// nothing wrong a short while ago the answer from memory
+// (std.x509.verified says for how long and when it is let go).
+//
 // A server that leaves out an intermediate: verifyFetching asks a fetcher
 // the caller gives (IssuerFetcher; std.http.issuers is one, over HTTP)
 // for the missing issuer at the address the certificate names for it
@@ -47,6 +53,7 @@ const rsa = @import("./crypto/rsa.mlx")
 const ecc = @import("./crypto/ecc.mlx")
 const curve25519 = @import("./crypto/curve25519.mlx")
 const sync = @import("./sync/word.mlx")
+const verified = @import("./x509/verified.mlx")
 const allocator_module = @import("../bootstrap/allocator.mlx")
 const fs = @import("../bootstrap/fs.mlx")
 const time = @import("../bootstrap/time.mlx")
@@ -490,10 +497,18 @@ pub fn rsaKey(keyBytes: []const u8, key: *rsa.PublicKey) -> bool {
     return rsa.publicKeyInit(key, keyBytes.pointer + mStart, mLength, keyBytes.pointer + eStart, eLength)
 }
 
+var checked: @shared(u64) = 0
+
+// How many signatures this process has checked (verifyWithKey), a
+// server's in its handshake among them: what a chain or a session
+// remembered saves, for tests and measurements.
+pub fn signaturesChecked() -> u64 { return @atomicLoad(u64, &checked, monotonic) }
+
 // Whether `signature` is the signature of `message` by the key of
 // `cert`, with the algorithm given (for ECDSA a DER Ecdsa-Sig-Value, the
 // hash the one of the algorithm; for PSS the salt length given).
 pub fn verifyWithKey(cert: *Certificate, signatureType: SignatureType, algorithm: hash.Algorithm, pssSalt: usize, message: []const u8, signature: []const u8) -> bool {
+    _ = @atomicRmw(u64, &checked, add, 1, monotonic)
     const key = bytesOf(cert, cert.*.key)
     if signatureType == SignatureType.ed25519 {
         if cert.*.keyType != KeyType.ed25519 || signature.length != 64 { return false }
@@ -1160,17 +1175,25 @@ pub const TrustStore = struct {
     certificates: [*]Certificate
     count: usize
     capacity: usize
+    // Which anchors these are: a SHA-256 over every one added, its DER
+    // and its distrust-after date, in their order. Two stores of the same
+    // anchors are the same store to what is remembered of a verification
+    // (verifyServer), and one that an anchor was added to is another.
+    identity: [32]u8
 }
 
 pub fn storeInit(store: *TrustStore, allocator: Allocator) -> void {
     store.*.allocator = allocator
     store.*.count = 0
     store.*.capacity = 0
+    hash.wipe(&store.*.identity, 32)
 }
 
 // Adds a certificate's DER (copied); false when it is not one, or memory
 // ran out.
-pub fn storeAddDer(store: *TrustStore, der: []const u8) -> bool {
+pub fn storeAddDer(store: *TrustStore, der: []const u8) -> bool { return addAnchor(store, der, 0) }
+
+fn addAnchor(store: *TrustStore, der: []const u8, distrustAfter: i64) -> bool {
     if store.*.count == store.*.capacity {
         const capacity = if store.*.capacity == 0 { 64 } else { store.*.capacity * 2 }
         const memory = store.*.allocator.alloc(capacity * @sizeOf(Certificate), 8)
@@ -1196,8 +1219,28 @@ pub fn storeAddDer(store: *TrustStore, der: []const u8) -> bool {
         store.*.allocator.free(bytes, der.length, 8)
         return false
     }
+    store.*.certificates[store.*.count].distrustAfter = distrustAfter
     store.*.count += 1
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha256)
+    hash.absorb(&hashing, &store.*.identity, 32)
+    absorbNumber(&hashing, @bitCast(u64, distrustAfter))
+    absorbNumber(&hashing, @intCast(u64, der.length))
+    hash.absorb(&hashing, bytes, der.length)
+    hash.finish(&hashing, &store.*.identity)
     return true
+}
+
+// A number, eight bytes, into a digest.
+fn absorbNumber(hashing: *hash.Hash, value: u64) -> void {
+    var bytes: [8]u8 = undefined
+    var index: usize = 0
+    while index < 8 {
+        bytes[index] = @intCast(u8, (value >> @intCast(u6, 8 * index)) & 255)
+        index += 1
+    }
+    const from: [*]const u8 = &bytes
+    hash.absorb(hashing, from, 8)
 }
 
 // Adds every certificate of PEM text; how many were added. A
@@ -1215,10 +1258,7 @@ pub fn storeAddPem(store: *TrustStore, pem: []const u8) -> usize {
         const before = at
         var began: usize = 0
         const length = nextPemBlock(pem, &at, out, 16384, &began)
-        if length > 0 && storeAddDer(store, out[0..length]) {
-            store.*.certificates[store.*.count - 1].distrustAfter = distrustAfterIn(pem[before..began])
-            added += 1
-        }
+        if length > 0 && addAnchor(store, out[0..length], distrustAfterIn(pem[before..began])) { added += 1 }
     }
     store.*.allocator.free(out, 16384, 8)
     return added
@@ -1248,6 +1288,7 @@ pub fn storeFree(store: *TrustStore) -> void {
     }
     store.*.count = 0
     store.*.capacity = 0
+    hash.wipe(&store.*.identity, 32)
 }
 
 // ---------------------------------------------------------------------------
@@ -1363,6 +1404,14 @@ fn signedBy(search: *Search, cert: *Certificate, issuer: *Certificate) -> bool {
         return false
     }
     search.*.signatures += 1
+    // (A CA's certificate: signed by the same key as when it stood on a
+    // path that verified. Out of the budget all the same, so that which
+    // path is found does not depend on what is remembered.)
+    if cert.*.isCa {
+        var key: verified.Key = undefined
+        signatureKey(cert, issuer, &key)
+        if verified.signatureKnown(&key) { return true }
+    }
     return verifySignedBy(cert, issuer)
 }
 
@@ -2176,6 +2225,142 @@ pub fn verifyFetching(store: *TrustStore, chain: [*]Certificate, count: *usize, 
     }
     issuers.*.flags = conclude(&search, flags, &issuers.*.path)
     return issuers.*.flags
+}
+
+// ---------------------------------------------------------------------------
+// Chains that verified, remembered (std.x509.verified).
+
+// The rules above, as a number: changed with them, should what is
+// remembered ever outlive the program that verified it.
+const RULES: u64 = 1
+// A longer host is verified each time (no name in DNS is).
+const REMEMBERED_HOST: usize = 256
+
+// The key a chain is remembered by: everything that goes into its
+// verification but the time. False for one that is not remembered.
+fn chainKey(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, fetching: bool, key: *verified.Key) -> bool {
+    if count == 0 || host.length > REMEMBERED_HOST { return false }
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha256)
+    absorbNumber(&hashing, RULES)
+    absorbNumber(&hashing, if fetching { 1 } else { 0 })
+    hash.absorb(&hashing, &store.*.identity, 32)
+    var name: [REMEMBERED_HOST]u8 = undefined
+    var index: usize = 0
+    while index < host.length {
+        name[index] = lower(host[index])
+        index += 1
+    }
+    const text: [*]const u8 = &name
+    absorbNumber(&hashing, @intCast(u64, host.length))
+    hash.absorb(&hashing, text, host.length)
+    absorbNumber(&hashing, @intCast(u64, count))
+    index = 0
+    while index < count {
+        absorbNumber(&hashing, @intCast(u64, chain[index].derLength))
+        hash.absorb(&hashing, chain[index].der, chain[index].derLength)
+        index += 1
+    }
+    var digest: [32]u8 = undefined
+    const out: [*]u8 = &digest
+    hash.finish(&hashing, out)
+    key.* = verified.keyOf(out)
+    return true
+}
+
+// The key of "`issuer`'s key signed `cert`": the key, the algorithm, the
+// signature and what it signs.
+fn signatureKey(cert: *Certificate, issuer: *Certificate, key: *verified.Key) -> void {
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha256)
+    absorbNumber(&hashing, @intCast(u64, @intFromEnum(issuer.*.keyType)))
+    absorbNumber(&hashing, @intCast(u64, @intFromEnum(cert.*.signatureType)))
+    absorbNumber(&hashing, @intCast(u64, @intFromEnum(cert.*.signatureHash)))
+    absorbNumber(&hashing, @intCast(u64, cert.*.pssSalt))
+    absorbNumber(&hashing, @intCast(u64, issuer.*.key.length))
+    hash.absorb(&hashing, issuer.*.der + issuer.*.key.start, issuer.*.key.length)
+    absorbNumber(&hashing, @intCast(u64, cert.*.signature.length))
+    hash.absorb(&hashing, cert.*.der + cert.*.signature.start, cert.*.signature.length)
+    absorbNumber(&hashing, @intCast(u64, cert.*.tbs.length))
+    hash.absorb(&hashing, cert.*.der + cert.*.tbs.start, cert.*.tbs.length)
+    var digest: [32]u8 = undefined
+    const out: [*]u8 = &digest
+    hash.finish(&hashing, out)
+    key.* = verified.keyOf(out)
+}
+
+// A chain that verified with nothing wrong, on `path`: the chain for as
+// long as all of the path's certificates are valid, and the signatures of
+// its CAs.
+fn rememberPath(store: *TrustStore, chain: [*]Certificate, path: *Path, key: *verified.Key, moment: i64, ms: usize) -> void {
+    if path.*.length == 0 || path.*.anchor < 0 { return }
+    const anchor: *Certificate = &store.*.certificates[@intCast(usize, path.*.anchor)]
+    var from = anchor.*.notBefore
+    var until = anchor.*.notAfter
+    var step: usize = 0
+    while step < path.*.length {
+        const cert: *Certificate = &chain[path.*.indices[step]]
+        if cert.*.notBefore > from { from = cert.*.notBefore }
+        if cert.*.notAfter < until { until = cert.*.notAfter }
+        const issuer: *Certificate = if step + 1 < path.*.length { &chain[path.*.indices[step + 1]] } else { anchor }
+        // (A path may end with the anchor itself, which nobody signed for.)
+        if cert.*.isCa && !(step + 1 == path.*.length && sameCertificate(anchor, cert)) {
+            var signed: verified.Key = undefined
+            signatureKey(cert, issuer, &signed)
+            verified.rememberSignature(&signed)
+        }
+        step += 1
+    }
+    verified.rememberChain(key, moment, ms, from, until)
+}
+
+// Verifies a server's chain as a TLS client does at every connection:
+// verifyPath, or with `issuers` verifyFetching, and the flags as they give
+// them; but the same certificates for the same host, verified against the
+// same anchors with nothing wrong a short while ago, are answered 0 from
+// memory, no signature checked and nothing fetched (`count` is as it was
+// then: no issuer joins). A chain that did not verify is verified anew
+// each time.
+pub fn verifyServer(store: *TrustStore, chain: [*]Certificate, count: *usize, room: usize, host: []const u8, moment: i64, issuers: ?*Issuers) -> u32 {
+    var key: verified.Key = undefined
+    const ms = time.milliseconds()
+    const keyed = chainKey(store, chain, count.*, host, issuers != null, &key)
+    if keyed && verified.chainKnown(&key, moment, ms) {
+        if issuers != null { issuersFree(issuers.?) }
+        return 0
+    }
+    var path: Path = undefined
+    var flags: u32 = 0
+    if issuers != null {
+        flags = verifyFetching(store, chain, count, room, host, moment, issuers.?)
+        path = issuers.?.*.path
+    } else {
+        flags = verifyPath(store, chain, count.*, host, moment, &path)
+    }
+    if flags == 0 && keyed { rememberPath(store, chain, &path, &key, moment, ms) }
+    return flags
+}
+
+// Whether a chain that verifyServer found nothing wrong with is good at
+// `moment` still, asking nobody for an issuer: what a TLS session is
+// resumed on, whose server sends no certificate again. `fetching` says
+// whether it was verified with `issuers`.
+pub fn stillVerified(store: *TrustStore, chain: [*]Certificate, count: usize, host: []const u8, moment: i64, fetching: bool) -> bool {
+    var key: verified.Key = undefined
+    const ms = time.milliseconds()
+    if !chainKey(store, chain, count, host, fetching, &key) { return false }
+    if verified.chainKnown(&key, moment, ms) { return true }
+    var path: Path = undefined
+    if verifyPath(store, chain, count, host, moment, &path) != 0 { return false }
+    rememberPath(store, chain, &path, &key, moment, ms)
+    return true
+}
+
+// Forgets every chain, signature and fetched issuer this process
+// remembers.
+pub fn forgetVerified() -> void {
+    verified.forget()
+    forgetIssuers()
 }
 
 // ---------------------------------------------------------------------------
