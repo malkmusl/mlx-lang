@@ -1,0 +1,295 @@
+#!/usr/bin/env bash
+# HOW TO RUN VOYAGER'S ENGINE THROUGH OUR OWN VULKAN DRIVER ON THIS MACHINE.
+#
+# A finished webcore-dump (WebKit with ANGLE, the same port and compositor as
+# Voyager) runs with a test build of libmlxvulkan.so.1 in the library's
+# place, whose driver is ours for the RX 580 (projects/brix/vulkan) over a
+# card of the host (card_host.mlx: it holds every stream to the kernel's
+# rules and to the registers the card takes, and interprets the compiled
+# shaders). No WebKit build is needed for a change of the driver: seconds.
+#
+#   ./mlx build vulkan-host-card                   the test library:
+#                                                  mlx-out/lib/host-card/libmlxvulkan.so.1
+#   tools/check_voyager_driver.sh --run host PAGE.html [ENV=VALUE]... [-- webcore-dump's arguments]
+#                                                  one page, its log, its picture's path
+#        host        our driver over the host's card
+#        compute     a card without a graphics ring (what is said, the CPU)
+#        lavapipe    the system's driver, as the library that ships has it
+#        borrowed    lavapipe offered as if it were our own driver
+#     ENV=VALUE of use:
+#        MLX_VULKAN_CARD_SAY=1      a line for every submit
+#        MLX_VULKAN_TRACE=1         every Vulkan command, every error
+#        MLX_VULKAN_CARD_LOSE=N     the N-th submit is lost, as a hang loses it
+#        MLX_VULKAN_CARD_ANYWAY=1   the driver although it lacks commands
+#        MLX_VULKAN_CARD_GO_ON=1    a command it lacks answers VK_SUCCESS
+#        MLX_COMPOSITOR_TRIAL=0|1   the port's trial of the GPU left out, or
+#                                   done for every driver
+#   tools/check_voyager_driver.sh --trial host [ENV=VALUE]... [-- ROUNDS es2|es3 nostencil]
+#                                                  only the port's trial of a GPU
+#                                                  (MlxGPUTrial.h: a picture of every
+#                                                  thing the compositor draws with),
+#                                                  under a second once built: what
+#                                                  ANGLE stops at next, with ANGLE's
+#                                                  own file and line
+#   tools/check_voyager_driver.sh [--webkit TREE] [--size WxH] [--lose "N..."] [--keep DIR] [PAGE...]
+#                                                  the check (below)
+#     --webkit TREE: a checkout with a finished WebKit build
+#     (mlx-out/webkit), this one by default; only read. WEBCORE_DUMP=PROGRAM:
+#     another program of that tree, which loads TREE's libraries.
+#
+# THE CHECK
+#   1. the library from C: compiler/libc/vulkan/tests/own.c (the functions
+#      given out, commands the driver lacks, four threads at once);
+#   2. ANGLE's memory out of blocks (projects/webkit/tests/vulkan/
+#      allocations.cpp: the port's vk_mem_alloc over a driver that counts);
+#   3. every page (projects/webkit/tests/paint by default) composed by our
+#      driver, against the same page through lavapipe: no channel further
+#      apart than 2 (the tolerance pages.txt gives rounding). A page of
+#      which our driver was given up is said with the reason and counts as
+#      failed, although the CPU painted it;
+#   4. a page composed on the CPU because the card has no graphics ring:
+#      the reason in the log, lavapipe's picture;
+#   5. the device lost at each of --lose's submits (over lavapipe, offered
+#      as our own): the line, the program's good end, the same picture.
+# What it does not show: the real card. The host's card is a model of it.
+#
+# The program names its libraries by absolute paths; the test library takes
+# the place of libmlxvulkan.so.1 in a mount namespace of the one run
+# (unshare: as root, or where users may make namespaces).
+set -uo pipefail
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$repo_root"
+fail() { echo "FAIL $1" >&2; exit 1; }
+
+webkit=$repo_root
+size=320x240
+lose="0 1 2 3 4 5 6 7 8 10 12"
+keep=""
+run=""
+trial=""
+pages=()
+settings=()
+arguments=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --webkit) webkit=$(cd "$2" && pwd) || exit 1; shift ;;
+        --size) size=$2; shift ;;
+        --lose) lose=$2; shift ;;
+        --keep) keep=$2; shift ;;
+        --run) run=$2; shift ;;
+        --trial) trial=$2; shift ;;
+        --) shift; arguments=("$@"); break ;;
+        -*) fail "unknown argument $1" ;;
+        [A-Z]*=*) settings+=("$1") ;;
+        *) pages+=("$(readlink -f "$1")") ;;
+    esac
+    shift
+done
+program=${WEBCORE_DUMP:-$webkit/mlx-out/webkit/mlx/bin/webcore-dump}
+library=$repo_root/mlx-out/lib/host-card/libmlxvulkan.so.1
+# (The library the program names: its RUNPATH-less absolute path.)
+place=$(LC_ALL=C grep -aoE '/[^[:cntrl:][:space:]]*/libmlxvulkan\.so(\.1)?' "$program" 2> /dev/null | sort -u | head -n 1)
+[[ -n "$trial" || -x "$program" ]] || fail "$program is missing: a finished WebKit build (--webkit TREE, or ./mlx build webkit-mlx-webcore-dump)"
+[[ -n "$place" ]] || place=$webkit/mlx-out/lib/libmlxvulkan.so.1
+place=$(readlink -f "$place")
+manifest=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2> /dev/null | sed -n 1p)
+lavapipe=$(ls /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so /usr/lib/*/libvulkan_lvp.so /usr/lib64/libvulkan_lvp.so 2> /dev/null | sed -n 1p)
+serif=$(find /usr/share/fonts /usr/local/share/fonts -name LiberationSerif-Regular.ttf 2> /dev/null | sed -n 1p)
+
+if [[ -n "$keep" ]]; then
+    mkdir -p "$keep"
+    work=$(cd "$keep" && pwd)
+else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/mlx-voyager-driver.XXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+fi
+mkdir -p "$work/home"
+cat > "$work/fonts.conf" << EOF2
+<?xml version="1.0"?>
+<fontconfig>
+    <dir>$(dirname "${serif:-/usr/share/fonts/x}")</dir>
+    <include>$repo_root/projects/webkit/tests/layout/fonts.conf</include>
+</fontconfig>
+EOF2
+
+spaces=(unshare -m)
+[[ $(id -u) -eq 0 ]] || spaces=(unshare -rm)
+# in_place COMMAND...: COMMAND with the test library in the program's
+# library's place.
+in_place() {
+    env "LIBRARY=$library" "PLACE=$place" "${spaces[@]}" /bin/bash -c 'mount --bind "$LIBRARY" "$PLACE" || exit 99; unset LIBRARY PLACE; exec "$@"' in_place "$@"
+}
+# page OUT CARD PAGE [ENV=VALUE]...: the page's picture to OUT.png, its log
+# to OUT.log; the program's exit.
+page() {
+    local out=$1 card=$2 file=$3
+    shift 3
+    rm -f -- "$out.png"
+    in_place env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" MLX_VULKAN_CARD="$card" MLX_VULKAN_CARD_BORROW="$lavapipe" VK_DRIVER_FILES="$manifest" MLX_PAINTING=cpu MLX_TRACE_COMPOSITOR=1 "$@" \
+        timeout 300 nice -n 5 "$program" --size "$size" --font "$repo_root/projects/webkit/tests/layout/LayoutTests/resources/Ahem.ttf" "${arguments[@]}" --png "$out.png" "$file" > "$out.out" 2> "$out.log"
+}
+# compare A.png B.png: "same", or how far apart (the farthest channel, the
+# pixels more than 2 apart); 1 when more than 2 apart, or no picture.
+compare() {
+    python3 - "$1" "$2" << 'PY'
+import sys, zlib, struct
+def read(path):
+    data = open(path, 'rb').read()
+    at, kept, head = 8, b'', None
+    while at < len(data):
+        n, kind = struct.unpack('>I4s', data[at:at + 8])
+        if kind == b'IHDR': head = struct.unpack('>IIBBBBB', data[at + 8:at + 21])
+        if kind == b'IDAT': kept += data[at + 8:at + 8 + n]
+        at += 12 + n
+    w, h, depth, colour = head[:4]
+    assert depth == 8 and colour in (2, 6), 'a picture of 8 bits, RGB or RGBA'
+    c = 3 if colour == 2 else 4
+    raw, rows, prev, at = zlib.decompress(kept), [], bytes(w * c), 0
+    for _ in range(h):
+        f, row, at = raw[at], bytearray(raw[at + 1:at + 1 + w * c]), at + 1 + w * c
+        for i in range(w * c):
+            a = row[i - c] if i >= c else 0
+            b = prev[i]
+            d = prev[i - c] if i >= c else 0
+            if f == 1: row[i] = (row[i] + a) & 255
+            elif f == 2: row[i] = (row[i] + b) & 255
+            elif f == 3: row[i] = (row[i] + (a + b) // 2) & 255
+            elif f == 4:
+                p = a + b - d
+                pa, pb, pd = abs(p - a), abs(p - b), abs(p - d)
+                row[i] = (row[i] + (a if pa <= pb and pa <= pd else b if pb <= pd else d)) & 255
+        prev = bytes(row)
+        rows.append(prev)
+    return w, h, c, b''.join(rows)
+try:
+    a, b = read(sys.argv[1]), read(sys.argv[2])
+except OSError as missing:
+    print('no picture (%s)' % missing.filename)
+    sys.exit(1)
+if a[:3] != b[:3]:
+    print('sizes differ')
+    sys.exit(1)
+if a[3] == b[3]:
+    print('the same picture')
+    sys.exit(0)
+c, most, far, any_ = a[2], 0, 0, 0
+for k in range(0, len(a[3]), c):
+    d = max(abs(x - y) for x, y in zip(a[3][k:k + c], b[3][k:k + c]))
+    if d:
+        any_ += 1
+        most = max(most, d)
+        far += d > 2
+print('%d pixels differ, %d by more than 2, the farthest by %d' % (any_, far, most))
+sys.exit(1 if far else 0)
+PY
+}
+
+if [[ ! -f "$library" || -z "$run$trial" ]]; then
+    ./mlx build -j 2 vulkan-host-card > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build vulkan-host-card"; }
+fi
+
+angle=projects/webkit/upstream/Source/ThirdParty/ANGLE
+cc=$webkit/mlx-out/bin/mlx-cc
+libc=$webkit/mlx-out/libc/libmlxc.so.1
+# (ANGLE's own flags: build.mlx's angle step.)
+angle_flags=(-DANGLE_ENABLE_ESSL -DANGLE_ENABLE_GLSL -DANGLE_ENABLE_VULKAN -DANGLE_PLATFORM_LINUX -DANGLE_ENABLE_SHARE_CONTEXT_LOCK=1 -DANGLE_ENABLE_CONTEXT_MUTEX=1 -DEGL_EGL_PROTOTYPES=0 -DEGL_NO_PLATFORM_SPECIFIC_TYPES -DGL_GLES_PROTOTYPES=0 -DNDEBUG -DLIBANGLE_IMPLEMENTATION -I"$angle/WebKit" -I"$angle/include" -I"$angle/include/KHR" -I"$angle/src" -I"$angle/src/common/base" -I"$angle/src/common/third_party/xxhash" -I"$angle/third_party/zlib/google" -I"$webkit/mlx-out/include/mlx-zlib" -I"$webkit/mlx-out/include/mlx-vulkan" -I"$webkit/mlx-out/include/mlx-spirv" -std=c++23 -include "$angle/ANGLEPrefix.h")
+if [[ -n "$trial" ]]; then
+    "$cc" -DNDEBUG -DEGL_NO_PLATFORM_SPECIFIC_TYPES -DEGL_EGLEXT_PROTOTYPES=1 -DGL_GLEXT_PROTOTYPES=1 -I"$angle/include" -Iprojects/webkit/port/platform/graphics/mlx -std=c++23 -c projects/webkit/tests/vulkan/trial.cpp -o "$work/trial.o" &&
+        (cd "$webkit" && "$cc" -s -o "$work/trial" "$work/trial.o" mlx-out/webkit/lib/libGLESv2.a mlx-out/webkit/lib/libANGLE.a --dynamic-linker="$libc" -l:"$webkit/mlx-out/lib/libmlxz.so" -l:"$webkit/mlx-out/lib/libmlxvulkan.so" -Lmlx-out/lib -lmlxcpp -lm) || fail "projects/webkit/tests/vulkan/trial.cpp does not build"
+    place=$(readlink -f "$webkit/mlx-out/lib/libmlxvulkan.so.1")
+    in_place env -i MLX_VULKAN_CARD="$trial" MLX_VULKAN_CARD_BORROW="$lavapipe" VK_DRIVER_FILES="$manifest" "${settings[@]}" timeout 120 "$work/trial" "${arguments[@]}"
+    status=$?
+    echo "exit $status"
+    exit "$status"
+fi
+
+if [[ -n "$run" ]]; then
+    [[ ${#pages[@]} -eq 1 ]] || fail "--run CARD takes one page"
+    [[ -n "$keep" ]] || { trap - EXIT; }
+    page "$work/page" "$run" "${pages[0]}" "${settings[@]}"
+    status=$?
+    cat "$work/page.log"
+    echo "exit $status, the picture: $work/page.png"
+    exit "$status"
+fi
+
+[[ -n "$manifest" && -n "$lavapipe" ]] || fail "lavapipe is not installed (mesa-vulkan-drivers): nothing to hold our driver's pictures against"
+passed=0
+failed=0
+good() { passed=$(( passed + 1 )); echo "ok   $1"; }
+bad() { failed=$(( failed + 1 )); echo "FAIL $1"; }
+
+if "$cc" -I"$webkit/mlx-out/include/mlx-vulkan" -o "$work/own" compiler/libc/vulkan/tests/own.c --dynamic-linker="$libc" -l:"$library" 2> "$work/own.build" &&
+    said=$(MLX_VULKAN_CARD=host timeout 120 "$work/own" 2> "$work/own.log") && [[ "$said" == ok ]]; then
+    good "the library from C: its own functions, commands our driver lacks, four threads (own.c)"
+else
+    bad "the library from C (own.c): ${said:-$(tail -n 1 "$work/own.build")}"
+fi
+
+if "$cc" "${angle_flags[@]}" -c projects/webkit/port/angle/vk_mem_alloc_wrapper.cpp -o "$work/memory.o" 2> "$work/allocations.build" &&
+    "$cc" "${angle_flags[@]}" -c projects/webkit/tests/vulkan/allocations.cpp -o "$work/allocations.o" 2>> "$work/allocations.build" &&
+    (cd "$webkit" && "$cc" "$work/allocations.o" "$work/memory.o" mlx-out/lib/libmlxcpp.a -o "$work/allocations") 2>> "$work/allocations.build" &&
+    timeout 120 "$work/allocations" > "$work/allocations.txt" 2>&1 && cmp -s "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; then
+    good "ANGLE's memory out of blocks (allocations.cpp)"
+else
+    bad "ANGLE's memory (allocations.cpp): $( { tail -n 1 "$work/allocations.build"; diff "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; } 2> /dev/null | head -n 3 | tr '\n' ' ')"
+fi
+
+# The pages: those named, else the paint tests' (without the WebGL ones,
+# which our own driver is not asked for).
+if [[ ${#pages[@]} -eq 0 ]]; then
+    while read -r name _; do
+        case $name in "#"*|""|webgl*|*@*) continue ;; esac
+        pages+=("$repo_root/projects/webkit/tests/paint/$name")
+    done < projects/webkit/tests/paint/pages.txt
+fi
+composed=0
+for file in "${pages[@]}"; do
+    name=$(basename "$file" .html)
+    page "$work/$name-lavapipe" lavapipe "$file" "${settings[@]}" || { bad "$name: exit $? through lavapipe"; continue; }
+    status=0
+    page "$work/$name-ours" host "$file" "${settings[@]}" || status=$?
+    said=$(compare "$work/$name-ours.png" "$work/$name-lavapipe.png")
+    same=$?
+    why=$(grep -aE "host card: THE CARD WOULD HANG|the GPU is given up|compositor on the CPU" "$work/$name-ours.log" | sed -n 1p | cut -c 1-300)
+    if [[ $status -ne 0 ]]; then
+        bad "$name: exit $status with our driver: $(grep -av '^  ' "$work/$name-ours.log" | tail -n 1 | cut -c 1-200)"
+    elif [[ $same -ne 0 ]]; then
+        bad "$name: $said${why:+ ($why)}"
+    elif [[ -n "$why" ]]; then
+        bad "$name: our driver did not compose it, the CPU did ($said): $why"
+    elif ! grep -aq "compositor on the GPU" "$work/$name-ours.log"; then
+        good "$name: $said (nothing to compose)"
+    else
+        composed=$(( composed + 1 ))
+        good "$name: composed by our driver, $said"
+    fi
+done
+echo "     $composed of ${#pages[@]} pages composed by our driver on the host's card"
+
+# The ways out.
+first=${pages[0]}
+name=$(basename "$first" .html)
+status=0
+page "$work/$name-compute" compute "$first" || status=$?
+said=$(compare "$work/$name-compute.png" "$work/$name-lavapipe.png")
+if [[ $? -eq 0 && $status -eq 0 ]] && grep -aq "no graphics ring" "$work/$name-compute.log"; then
+    good "a card without a graphics ring: the reason said, $name painted on the CPU"
+else
+    bad "a card without a graphics ring: exit $status, $said"
+fi
+for n in $lose; do
+    status=0
+    page "$work/$name-lost" borrowed "$first" MLX_COMPOSITOR_TRIAL=1 MLX_VULKAN_CARD_LOSE="$n" || status=$?
+    said=$(compare "$work/$name-lost.png" "$work/$name-lavapipe.png")
+    same=$?
+    lines=$(grep -ac "the GPU is given up" "$work/$name-lost.log")
+    lost=$(grep -ac "this submit is lost" "$work/$name-lost.log")
+    if [[ $status -eq 0 && $same -eq 0 && $lines -eq $lost ]]; then
+        good "submit $n lost: $([[ $lost -eq 0 ]] && echo "not reached" || echo "the CPU goes on"), $said"
+    else
+        bad "submit $n lost: exit $status, given up $lines times, $said"
+    fi
+done
+echo "check_voyager_driver.sh: $passed passed, $failed failed"
+[[ $failed -eq 0 ]]
