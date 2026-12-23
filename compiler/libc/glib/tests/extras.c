@@ -114,7 +114,7 @@ static void looked_up (GObject *source, GAsyncResult *result, gpointer data)
 static void proxies (void)
 {
     GProxyResolver *resolver = g_proxy_resolver_get_default ();
-    const gchar *ignore[] = { "localhost", ".example.com", "10.0.0.0/8", "::1", "*.local", "host.test:8080", NULL };
+    const gchar *ignore[] = { "localhost", ".example.com", "10.0.0.0/8", "::1", "*.local", "host.test:8080", "10.0.0.0/99999999999999999999999", "host.test:99999999999999999999999", NULL };
     GMainLoop *loop;
     printf ("default is a resolver %d, same %d\n", G_IS_PROXY_RESOLVER (resolver), resolver == g_proxy_resolver_get_default ());
     resolver = g_simple_proxy_resolver_new ("http://proxy.test:3128", (gchar **) ignore);
