@@ -1363,6 +1363,26 @@ URL is still registered), a response is when it is an attachment
 frame shows its type (application/octet-stream) and it is no error (the
 load turned into a download is no failure of the frame's).
 
+What is no file is not saved. No content (204, 205) is neither a page nor
+a file: the page shown stays. A page's or a frame's answer without a type
+(or with one that says nothing: `unknown/unknown`, `application/unknown`,
+`*/*`) has the type its first 1445 bytes tell (MlxNetwork's `sniffedType`,
+the MIME Sniffing standard's "identifying a resource with an unknown MIME
+type"; nothing that could run a script with `X-Content-Type-Options:
+nosniff`): its response waits for them. One of 0 bytes is an empty page,
+whatever its type, unless it is an attachment; where the length is not
+known and the type is no page's, the first bytes are waited for too.
+
+What nobody asked for is not saved either (`mayDownload`): the page's own
+navigations may download, and what a click or a key led to, in any frame
+and through redirects; else a frame in the page may only when it can be
+seen (laid out, visible, larger than a pixel, not beside the page, and so
+the frames it is in) and the user has clicked or typed in the page since
+it loaded (WebCore's sticky activation). A frame sandboxed without
+`allow-downloads` never may. A download refused is said in the page's
+console, with the reason. projects/voyager/tests/downloads has a page for
+each case, tools/check_voyager_downloads.sh visits them.
+
 The network streams: a load's head reaches its loader as soon as it is
 in, and a body that is long (more than 64 KiB) or of no known length
 stays on its connection, which leaves the session (std.http.client's
@@ -1382,8 +1402,9 @@ a blob: URL's bytes come from the process's blob registry
 MlxDownloads writes the bytes as they come, on the reading thread, into
 "NAME.EXT.download" (port/mlx/download.mlx, std.fs: Safari's partial
 file) in the embedder's folder, NAME.EXT the name the page or the
-response suggests (sanitized; the type's extension when it has none),
-one free with its partial file ("NAME (1).EXT", made with O_EXCL);
+response suggests (sanitized; the type's extension when it has none, so
+an address ending in "log" is saved as "log.zip"; letters and digits
+after the last dot are one, "1.2" is none), one free with its partial file ("NAME (1).EXT", made with O_EXCL);
 once all came it is renamed (RENAME_NOREPLACE, another free name if
 NAME.EXT was taken meanwhile). Pause stops the reading and keeps the
 partial file; resume asks for the rest (`Range: bytes=N-`, If-Range

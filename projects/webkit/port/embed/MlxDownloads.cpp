@@ -18,6 +18,7 @@
 #include "port/embed/MlxNetwork.h"
 #include "port/embed/MlxPlatformStrategies.h"
 #include <atomic>
+#include <pal/text/TextEncoding.h>
 #include <wtf/FileSystem.h>
 #include <wtf/Lock.h>
 #include <wtf/MonotonicTime.h>
@@ -456,6 +457,26 @@ static void saveWhole(unsigned id, std::span<const uint8_t> bytes)
     active->finished(written ? ResourceError { } : ResourceError(ResourceError::Type::General), !written);
 }
 
+// Whether the name ends in what says a type: letters and digits after its
+// last dot, few of them and not digits alone ("log" and "report 1.2" do
+// not).
+static bool hasExtension(const String& name)
+{
+    auto dot = name.reverseFind('.');
+    if (dot == notFound || !dot)
+        return false;
+    auto extension = StringView(name).substring(dot + 1);
+    if (extension.isEmpty() || extension.length() > 8)
+        return false;
+    bool letters = false;
+    for (unsigned i = 0; i < extension.length(); ++i) {
+        if (!isASCIIAlphanumeric(extension[i]))
+            return false;
+        letters |= isASCIIAlpha(extension[i]);
+    }
+    return letters || MIMETypeRegistry::mimeTypeForExtension(extension).length();
+}
+
 // The name a download is saved under: the page's, else the response's
 // (Content-Disposition's filename, else the URL's last part), else
 // "download", with an extension of the type when it has none.
@@ -464,11 +485,14 @@ static String nameFor(const URL& url, const ResourceResponse* response, const St
     String name = ResourceResponse::sanitizeSuggestedFilename(suggestedName);
     if (name.isEmpty() && response)
         name = ResourceResponse::sanitizeSuggestedFilename(response->suggestedFilename());
-    if (name.isEmpty() && !url.protocolIsData() && !url.protocolIsBlob())
-        name = ResourceResponse::sanitizeSuggestedFilename(url.lastPathComponent().toString());
+    if (name.isEmpty() && !url.protocolIsData() && !url.protocolIsBlob()) {
+        // ("release%201.2.zip" is "release 1.2.zip";
+        // mlxweb_download_create takes slashes and the like out.)
+        name = ResourceResponse::sanitizeSuggestedFilename(PAL::decodeURLEscapeSequences(url.lastPathComponent()));
+    }
     if (name.isEmpty())
         name = "download"_s;
-    if (!name.contains('.') && response) {
+    if (!hasExtension(name) && response) {
         String extension = MIMETypeRegistry::preferredExtensionForMIMEType(response->mimeType());
         if (!extension.isEmpty())
             name = makeString(name, '.', extension);
@@ -513,6 +537,11 @@ static void fetchFor(unsigned id, ResourceRequest&& request, bool resuming, uint
         if (status >= 400) {
             entry->active = nullptr;
             fail(id, makeString("The server answered "_s, status));
+            return false;
+        }
+        if (status == 204 || status == 205) {
+            entry->active = nullptr;
+            fail(id, makeString("The server has no content there ("_s, status, ')'));
             return false;
         }
         if (d.mimeType.isEmpty())
@@ -571,7 +600,7 @@ void MlxDownloads::start(const ResourceRequest& request, const ResourceResponse*
             return;
         }
         if (!response) {
-            if (!entry.download.name.contains('.')) {
+            if (!hasExtension(entry.download.name)) {
                 String extension = MIMETypeRegistry::preferredExtensionForMIMEType(decoded->mimeType);
                 if (!extension.isEmpty())
                     entry.download.name = makeString(entry.download.name, '.', extension);

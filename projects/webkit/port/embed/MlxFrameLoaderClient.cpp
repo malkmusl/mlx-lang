@@ -13,11 +13,15 @@
 #include "HTMLFrameOwnerElement.h"
 #include "HTMLPlugInElement.h"
 #include "HistoryItem.h"
+#include "LocalDOMWindow.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
 #include "MIMETypeRegistry.h"
 #include "NavigationAction.h"
 #include "Page.h"
+#include "RenderBoxModelObject.h"
+#include "RenderElement.h"
+#include "RenderElementStyleInlines.h"
 #include "WindowFeatures.h"
 #include "ResourceError.h"
 #include "ResourceRequest.h"
@@ -32,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <wtf/text/CString.h>
+#include <wtf/text/MakeString.h>
 
 namespace WebCore {
 
@@ -97,7 +102,7 @@ void MlxFrameLoaderClient::detachedFromParent3() { }
 // file, MlxDownloads::convert.)
 void MlxFrameLoaderClient::convertMainResourceLoadToDownload(DocumentLoader* documentLoader, const ResourceRequest& request, const ResourceResponse& response)
 {
-    m_downloadStarted = true;
+    m_loadLeft = true;
     MlxDownloads::convert(documentLoader ? documentLoader->mainResourceLoader() : nullptr, request, response, std::exchange(m_downloadName, String()));
 }
 
@@ -126,6 +131,7 @@ void MlxFrameLoaderClient::dispatchWillClose() { MLX_TRACE("dispatchWillClose");
 void MlxFrameLoaderClient::dispatchDidStartProvisionalLoad()
 {
     MLX_TRACE("provisional load started");
+    m_loadLeft = false;
 }
 void MlxFrameLoaderClient::dispatchDidReceiveTitle(const StringWithDirection&) { }
 void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureContent>, std::optional<UsedLegacyTLS>, std::optional<WasPrivateRelayed>)
@@ -136,9 +142,9 @@ void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureConten
 void MlxFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceError& error, WillContinueLoading willContinueLoading, WillInternallyHandleFailure)
 {
     MLX_TRACE("provisional load failed: %s", error.localizedDescription().utf8().data());
-    // (A load turned into a download, its policy changed, is no failure of
-    // the frame's: the page shown stays.)
-    if (std::exchange(m_downloadStarted, false))
+    // (A load turned into a download, or into nothing, its policy changed,
+    // is no failure of the frame's: the page shown stays.)
+    if (std::exchange(m_loadLeft, false))
         return;
     if (willContinueLoading == WillContinueLoading::No) {
         m_lastError = error;
@@ -183,12 +189,24 @@ void MlxFrameLoaderClient::dispatchShow() { }
 // (dispatchCreatePage). Downloaded (MlxDownloads): a link with a download
 // attribute, a response that is an attachment (Content-Disposition) or
 // of a type no frame shows; one in error that cannot be shown is
-// ignored.
+// ignored. No content (204, 205) is no page and no file: the page shown
+// stays.
 void MlxFrameLoaderClient::dispatchDecidePolicyForResponse(const ResourceResponse& response, const ResourceRequest&, const String& downloadAttribute, FramePolicyFunction&& function)
 {
+    if (response.httpStatusCode() == 204 || response.httpStatusCode() == 205) {
+        MLX_TRACE("response %s: no content (%d), ignored", response.url().string().utf8().data(), response.httpStatusCode());
+        m_loadLeft = true;
+        function(PolicyAction::Ignore);
+        return;
+    }
     bool shown = canShowMIMEType(response.mimeType());
     bool download = !downloadAttribute.isNull() || response.isAttachment() || (!shown && response.httpStatusCode() < 400);
     MLX_TRACE("response %s (%s): %s", response.url().string().utf8().data(), response.mimeType().utf8().data(), download ? "downloaded" : shown ? "shown" : "ignored");
+    if (download && !mayDownload(response.url())) {
+        m_loadLeft = true;
+        function(PolicyAction::Ignore);
+        return;
+    }
     if (download)
         m_downloadName = downloadAttribute;
     function(download ? PolicyAction::Download : shown ? PolicyAction::Use : PolicyAction::Ignore);
@@ -202,10 +220,64 @@ void MlxFrameLoaderClient::dispatchDecidePolicyForNewWindowAction(const Navigati
 
 // (A link with a download attribute is downloaded at once, before any
 // load: WebCore's startDownload, its blob still registered.)
-void MlxFrameLoaderClient::dispatchDecidePolicyForNavigationAction(const NavigationAction& action, const ResourceRequest& request, const ResourceResponse&, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&& function)
+void MlxFrameLoaderClient::dispatchDecidePolicyForNavigationAction(const NavigationAction& action, const ResourceRequest& request, const ResourceResponse& redirectResponse, FormState*, const String&, std::optional<NavigationIdentifier>, std::optional<HitTestResult>&&, bool, NavigationUpgradeToHTTPSBehavior, SandboxFlags, PolicyDecisionMode, FramePolicyFunction&& function)
 {
     MLX_TRACE("navigation to %s%s", request.url().string().utf8().data(), action.downloadAttribute().isNull() ? "" : " (a download)");
-    function(action.downloadAttribute().isNull() ? PolicyAction::Use : PolicyAction::Download);
+    // (A redirect goes on with what led to the navigation.)
+    m_byGesture = action.processingUserGesture() || (m_byGesture && !redirectResponse.isNull());
+    if (action.downloadAttribute().isNull())
+        function(PolicyAction::Use);
+    else
+        function(mayDownload(request.url()) ? PolicyAction::Download : PolicyAction::Ignore);
+}
+
+// Whether the element's box is one a user can see: laid out, visible,
+// larger than a counting pixel and not beside the page.
+static bool isSeen(HTMLFrameOwnerElement& owner)
+{
+    CheckedPtr renderer = owner.renderer();
+    if (!renderer || renderer->style().usedVisibility() != Visibility::Visible)
+        return false;
+    auto box = renderer->absoluteBoundingBoxRect();
+    return box.width() > 1 && box.height() > 1 && box.maxX() > 0 && box.maxY() > 0;
+}
+
+// Whether the frame may download URL. The page's own navigations may (the
+// address typed, a link, a script's), and what a click or a key led to.
+// Else a frame in the page may only when it is seen and the user has
+// clicked or typed in the page since it loaded: an advertisement's
+// counting frame saves nothing. A frame sandboxed without allow-downloads
+// never may, also by a click (HTML, "allowed to download"). What is
+// refused is said in the page's console.
+bool MlxFrameLoaderClient::mayDownload(const URL& url)
+{
+    Ref frame = m_loader->frame();
+    RefPtr page = frame->page();
+    ASCIILiteral reason;
+    if (frame->effectiveSandboxFlags().contains(SandboxFlag::Downloads))
+        reason = "the frame is sandboxed without allow-downloads"_s;
+    else if (frame->isMainFrame() || m_byGesture)
+        return true;
+    else {
+        if (RefPtr top = page ? page->localTopDocument() : nullptr)
+            top->updateLayoutIgnorePendingStylesheets();
+        for (RefPtr<Frame> each = frame.ptr(); each && !each->isMainFrame(); each = each->tree().parent()) {
+            RefPtr owner = each->ownerElement();
+            if (!owner || !isSeen(*owner))
+                reason = "the frame is hidden and no click led to it"_s;
+        }
+        RefPtr mainFrame = page ? page->localMainFrame() : nullptr;
+        RefPtr window = mainFrame ? mainFrame->window() : nullptr;
+        if (reason.isNull() && (!window || !window->hasStickyActivation()))
+            reason = "nobody has clicked or typed in the page since it loaded"_s;
+    }
+    if (reason.isNull())
+        return true;
+    auto message = makeString("Download of "_s, url.string().left(300), " refused: "_s, reason);
+    MLX_TRACE("%s", message.utf8().data());
+    if (RefPtr document = page ? page->localTopDocument() : nullptr)
+        document->addConsoleMessage(MessageSource::Security, MessageLevel::Warning, message);
+    return false;
 }
 
 void MlxFrameLoaderClient::updateSandboxFlags(SandboxFlags) { }
