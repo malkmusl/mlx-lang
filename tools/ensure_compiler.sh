@@ -214,6 +214,23 @@ traps_narrow_overflow() {
     return $ok
 }
 
+# Whether $1 makes checked + - * and unary - of 64-bit integers trap on
+# overflow with no option (tests/684_wide_checked_traps_runtime.mlx exits
+# 13: each of its overflowing cases ends a child by the trap); older
+# compilers wrapped there, or checked only with --wide-overflow=trap.
+traps_wide_overflow() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/684_wide_checked_traps_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 gives a plugin a soname and its exports a symbol version
 # (--soname, --symbol-version; compiler/libc/pulse needs them).
 writes_symbol_versions() {
@@ -1705,6 +1722,17 @@ fits_generic_arguments() {
     return $ok
 }
 
+# Whether $1 has inline assembly (spec/00-language/asm.xml): operands of
+# every class and kind, a text that takes the arena's registers under
+# signals, narrow results and flags, and a register a text writes and
+# does not name refused at its line (MLX-E8012).
+assembles_texts() {
+    local output
+    passes_tests "$1" 900_asm_operands_runtime 909_asm_arena_signal_runtime 918_asm_narrow_results_runtime || return 1
+    output=$("$1" --quiet tests/asm/effects.mlx -o /dev/null 2>&1) && return 1
+    grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
+}
+
 # The probes with what each one stands for.
 probes=(
     "writes_shared_objects|--shared objects"
@@ -1781,6 +1809,7 @@ probes=(
     "shifts_powers_of_two|divisions and products by a constant power of two as shifts and masks"
     "reads_constant_tables_with_addresses|const tables of strings, functions and slices of other tables read from one read-only image"
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
+    "traps_wide_overflow|checked arithmetic on 64-bit integers trapping on overflow with no option (--wide-overflow=trap the default)"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
     "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
@@ -1806,6 +1835,7 @@ probes=(
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
     "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
     "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
+    "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).

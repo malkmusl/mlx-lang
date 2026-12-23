@@ -39,6 +39,11 @@ export VK_DRIVER_FILES=$manifest
 work=$(mktemp -d)
 export XDG_RUNTIME_DIR="$work/runtime"
 mkdir -m 700 "$XDG_RUNTIME_DIR"
+# The colours are asked for exactly: the frame and the title bar opaque (by
+# default they are tinted glass) and in one colour of their own.
+export XDG_CONFIG_HOME="$work/config"
+mkdir -p "$XDG_CONFIG_HOME/mlx"
+printf '%s\n' "title-opacity = 100" "border-color = #5aa0ff" > "$XDG_CONFIG_HOME/mlx/compositor.conf"
 trap 'rm -rf -- "$work"' EXIT
 
 "$compiler" --quiet projects/desktop/compositor/main.mlx -o "$work/kepler"
@@ -108,11 +113,12 @@ assert label > 40, "no label in the client window (%d white pixels)" % label
 bar_top = top - 2 - 20
 assert rgb(left + w - 30, bar_top + 3) == focus, "no title bar"
 # Rounded corners (radius 12): the title bar's and the window's outermost
-# corner pixels show the background (the same as beside the window in that
-# row), not the bar or the client's pattern.
-assert rgb(left - 2, bar_top) == rgb(left - 8, bar_top), "the title bar's corner is not rounded"
+# corner pixels show the background (as beside the window in that row; it is
+# a gradient, so nearly the same), not the bar or the client's pattern.
+def near(a, b): return max(abs(p - q) for p, q in zip(a, b)) <= 8
+assert near(rgb(left - 2, bar_top), rgb(left - 8, bar_top)), "the title bar's corner is not rounded"
 bottom = top + h - 1
-assert rgb(left, bottom) == rgb(left - 8, bottom) and rgb(left + w - 1, bottom) == rgb(left + w + 8, bottom), "the window's bottom corners are not rounded"
+assert near(rgb(left, bottom), rgb(left - 8, bottom)) and near(rgb(left + w - 1, bottom), rgb(left + w + 8, bottom)), "the window's bottom corners are not rounded"
 # (anti-aliased white over the bar: red well above the bar's 0x5a)
 title = sum(1 for y in range(bar_top, top - 2) for x in range(left, left + 200) if rgb(x, y)[0] > 180)
 assert title > 40, "no title text in the title bar (%d light pixels)" % title

@@ -17,45 +17,6 @@ Build and run a program the way the tests are built:
 
 The programs below exit 13 when the compiler follows the rule.
 
-## OPS-1: saturating `+| -| *| <<|` on 64-bit integers wrap at run time
-
-Rule (operators.xml, Arithmetic and ComptimeAndSafety): "saturating gives
-the type's bound on the side of the exact result", and "All operator
-semantics are identical at comptime and runtime".
-
-    fn id(x: u64) -> u64 { return x }
-    fn main() -> u8 {
-        const a = id(0xffffffffffffffff) +| id(1)
-        if a == 0 { return 1 }
-        if a == 0xffffffffffffffff { return 13 }
-        return 2
-    }
-
-mlx4: exits 1, the wrapped value. The same holds for u64 `1 -| 2`
-(0xffffffffffffffff), u64 `2^32 *| 2^32` (0), usize `2^63 <<| 1` (0) and
-i64 `max +| 1` (negative). With operands known at compile time
-(`const a: u64 = 0xffffffffffffffff; a +| 1`) the result saturates, so
-compile time and run time differ.
-
-Where: compiler/selfhost/ir/lower.mlx, `emitArithmeticPolicy`. It returns
-before it looks at the policy for every type of 64 bits or more:
-
-    if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }
-
-`lowerShiftOperator` sends `<<|` and `<<%|` through the same function
-(`shifted = emitArithmeticPolicy(builder, lexer.Kind.plus_pipe,
-lir.Opcode.shl, lhs, count, type_id)`), so they wrap too.
-
-Change: let 64-bit integers go on to an overflow flag (keep the early
-return for non-integers and for the wide types above 64 bits, lowered
-elsewhere). Unsigned: add when `raw < lhs`, sub when `lhs < rhs` (the
-existing compare), mul with `wrappedProduct(..., false)`, shl with the
-existing `shiftedOut`. Signed: add when `((lhs ^ raw) & (rhs ^ raw)) < 0`,
-sub when `((lhs ^ rhs) & (lhs ^ raw)) < 0`, shl with `shiftedOut` using an
-arithmetic shift back, mul as in OPS-5 below. The bound: unsigned the
-maximum (0 for sub); signed `max ^ (side >> 63)`, as `checkSignedResult`
-already computes it. `selectInteger` is unchanged.
-
 ## CF-1: `match` is never checked for exhaustiveness
 
 Rule (control-flow.xml, Match: `exhaustiveEnums="true"
@@ -105,7 +66,7 @@ make `lowerMatch`'s fall-through a trap instead of the load, so a
 value forged with `@enumFromInt` (UNS-1) traps instead of reading the
 unwritten slot.
 
-## OPS-2: checked `+ - *` and unary `-` of 64-bit integers never trap
+## OPS-6: on AArch64, checked `+ - *` and unary `-` of 64-bit integers do not trap
 
 Rule (operators.xml, Arithmetic): checked `+ - *` and unary `-` overflow
 "at every width" and "A runtime overflow traps in safe modes";
@@ -118,28 +79,28 @@ memory-model.xml Overflow `safe="trap"`.
         return 13
     }
 
-mlx4: exits 7 (wrapped, no trap), in a build where the same overflow
-of an i32 traps. Likewise i64 `max + 1`, u64 `2^32 * 2^32`, u64 `1 - 2`
-and `-(i64 min)`; u128 `0 - 1` does not trap either. This was left on
-purpose (commit 380864f5a: "64-bit arithmetic is unchanged: it is not
-checked at all and wraps"; docs/reference/memory-and-concurrency.md).
+mlx4 for x86_64 (Linux, brixOS, the kernel): the trap ends it, as the
+rule asks (tests/684_wide_checked_traps_runtime.mlx,
+tests/791_wide_overflow_runtime.mlx, tests/793_wider_overflow_runtime.mlx,
+tests/run_wide_overflow.sh). mlx4 --target=aarch64-linux and
+aarch64-android: exits 7 (wrapped, no trap), in a build where the same
+overflow of an i32 traps; integers of 65 to 128 bits likewise.
 
-Spec: the spec now says so, as an exception to be removed
-(operators.xml Arithmetic, rule `WideRuntimeUnchecked`, and
-memory-model.xml Overflow `wideRuntime`). tests/684_wide_checked_wraps_runtime.mlx
-holds the wrapping until then.
+Where: the checks are marked in compiler/selfhost/ir/lower.mlx
+(`emitArithmeticPolicy`, `checkNegation`, `emitWideOverflow`) and made
+by the x86_64 backend alone (backend/x86_64/codegen: arithmetic.mlx,
+state.mlx `flushTrapSites`: the operation, then `jo` or `jc` to a block
+at the function's end). compiler/selfhost/driver/options.mlx
+`checksWideOverflow` says which targets have them; for the others the
+default of `--wide-overflow` is `wrap` and `trap` and `report` are
+refused.
 
-Where: compiler/selfhost/ir/lower.mlx, `emitArithmeticPolicy`
-(`if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }`) and
-`checkNegation` (`if !isIntegerKind(builder, type_id) || bits >= 64 ||
-!builder.*.runtimeSafety { return negated }`).
-
-Change: with the OPS-1 overflow flags, `emitTrapIf` under
-`runtimeSafety`; in `checkNegation` at 64 bits, trap when a signed
-operand is the minimum and when an unsigned one is not 0. Before it
-lands, run the whole tree's tests: hash and checksum code written for
-mlx4 may rely on u64 `+` and `*` wrapping and needs `+%` and `*%`. Then
-remove the spec's exception and turn tests/684 into a test of the traps.
+Change: in the AArch64 backend, `adds`/`subs` and a branch on V
+(signed) or C (unsigned: carry clear after `subs` is a borrow), and for
+a product `smulh`/`umulh` compared with the sign of the low word or
+with 0, to a trap block with the reason as on x86_64; then
+`checksWideOverflow` is true for every target and the option's default
+is one.
 
 ## OPS-3: a run-time left shift that loses bits is not checked
 
@@ -318,34 +279,6 @@ in a character literal; in `scanNumberInto` refuse `_` without a digit
 on both sides. `appendUtf8`'s U+FFFD can then go, so that it and
 `stringLength` cannot drift apart again.
 
-## OPS-4: i64 minimum `%` -1 faults at run time; at compile time it is 0
-
-Rule (operators.xml): `%` is checked, and its overflow rule names only
-`+ - *`, unary `-` and `/`; the exact result of `MIN % -1` is 0, in
-range. ComptimeAndSafety: identical at comptime and run time.
-
-    fn id(x: i64) -> i64 { return x }
-    fn main() -> u8 {
-        const r = id(-9223372036854775807 - 1) % id(-1)
-        if r == 0 { return 13 }
-        return 1
-    }
-
-mlx4 on x86_64: dies with SIGFPE (status 136). The same expression with
-constants is 0 (exits 13); i32 is correct, its value being in a 64-bit
-register.
-
-Where: compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
-`emitDivision`: `cqo` and a signed `idiv`, which faults on
-INT64_MIN / -1 even when only the remainder is wanted. AArch64's
-SDIV/MSUB gives 0 and needs nothing.
-
-Change: for a signed 64-bit remainder (`%` and `%=`) whose divisor is
-not a constant other than -1, compare the divisor with -1 and use 1 in
-its place (x % 1 == 0 == x % -1), or give 0 without the `idiv`. Signed
-`/` of MIN by -1 at 64 bits faults the same way: a trap, but not the
-uniform one; it belongs with OPS-2's check.
-
 ## ERR-1: an unhandled error union is MLX-E4001, not MLX-E4008 or MLX-E4009
 
 Rule (errors.xml): "A complete expression statement whose value has
@@ -488,29 +421,3 @@ on its own and never against the arms before it. mlx0 refuses a second
 Change: in the same sema pass as the CF-1 exhaustiveness check, refuse
 an arm after `else`, a second `else`, and an arm whose value, member or
 range the earlier arms already cover, with MLX-E4005.
-
-## OPS-5: the 64-bit signed multiply check must not divide MIN by -1
-
-Not a mismatch today, a trap for the OPS-1 and OPS-2 changes:
-compiler/selfhost/ir/lower.mlx `wrappedProduct` finds a lost product by
-dividing it by `lhs` (`const quotient = lir.addInst(builder.*.lir,
-lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, ...))`,
-with 1 in place of a zero `lhs`). It runs only for widths 33 to 63 now,
-where `-1 * min` fits the register. Extended to 64 bits as OPS-1 and
-OPS-2 propose, `lhs = -1` and `rhs = i64 min` give `raw = MIN`, and
-`MIN / -1` faults on x86_64 (OPS-4's `idiv`).
-
-    fn id(x: i64) -> i64 { return x }
-    fn main() -> u8 {
-        const r = id(-1) * id(-9223372036854775807 - 1)
-        if r < 0 { return 7 }
-        return 13
-    }
-
-mlx4 today: exits 7 (the product wraps to MIN; tests/684 holds the
-wrapping of checked 64-bit `*`, OPS-2). With the 64-bit check it must
-overflow (trap for `*`, saturate to the maximum for `*|`), not fault.
-
-Change, when extending to 64 bits: for signed, divide by 1 where `lhs`
-is -1 as well as where it is 0, and OR `(lhs == -1 && rhs == MIN)` into
-the overflow flag.

@@ -57,7 +57,10 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         if (generic_instance != null and argumentIsComptime(builder, target, i)) continue;
         const argument_node = builder.sema.ast_tree.extra_data[extra_start + 1 + i];
         const errors_before = builder.sema.diags.error_count;
-        const parameter_type = parameterType(builder, target, i);
+        const parameter_type = if (generic_instance) |generic_call|
+            genericFloatParameter(builder, target, generic_call.instance_id, i)
+        else
+            parameterType(builder, target, i);
         const lowered_argument = if (parameter_type) |parameter|
             try builder.lowerTyped(argument_node, parameter)
         else
@@ -225,4 +228,20 @@ fn parameterType(builder: anytype, target: Node.Index, index: u32) ?u32 {
         .f32_type, .f64_type => parameter,
         else => null,
     };
+}
+
+/// The type of argument `index` of a generic function's instance, when it
+/// is a float: a literal given to a `T` of f32 is an f32, as to parameterType's.
+fn genericFloatParameter(builder: anytype, target: Node.Index, instance_id: u32, index: u32) ?u32 {
+    const SemaType = @TypeOf(builder.sema.*);
+    const owner: *const SemaType = if (builder.sema.external_decls.get(target)) |external| blk: {
+        if (external.analysis_address == 0) return null;
+        break :blk @ptrFromInt(external.analysis_address);
+    } else builder.sema;
+    if (instance_id >= owner.generic_instances.items.len) return null;
+    const function = builder.sema.type_pool.get(owner.generic_instances.items[instance_id].function_type).data.function;
+    const offset: u32 = @intFromBool(implicitMethodReceiver(builder, target) != null);
+    if (index + offset >= function.params_len) return null;
+    const parameter = builder.sema.type_pool.extra_type_ids.items[function.params_start + index + offset];
+    return if (builder.sema.type_pool.get(parameter).isFloat()) parameter else null;
 }

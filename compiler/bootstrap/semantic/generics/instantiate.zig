@@ -169,7 +169,7 @@ pub fn analyzePreparedCall(
         try sema.local_states.put(parameter_index, .initialized);
         const argument = arguments.items[parameter_offset];
         if (argument.type_value) |type_value| try sema.type_values.put(parameter_index, type_value);
-        if (argument.const_value) |const_value| try sema.const_values.put(parameter_index, const_value);
+        if (!sema.type_pool.get(concrete_type).isFloat()) if (argument.const_value) |const_value| try sema.const_values.put(parameter_index, const_value);
     }
 
     const return_node = sema.ast_tree.extra_data[prototype.data.lhs];

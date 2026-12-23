@@ -14,12 +14,13 @@ Specific normative rules override general rules. An unresolved contradiction mus
 10. `spec/00-language/comptime.xml` — CTFE/generics/reflection
 11. `spec/00-language/vectors.xml` — SIMD vectors
 12. `spec/00-language/atomics-tls.xml` — atomics/TLS
-13. `spec/00-language/modules.xml` — modules/visibility/init
-14. `spec/00-language/memory-model.xml` — lifetime/UB/overflow
-15. `spec/01-abi/*` — internal and foreign ABIs
-16. `spec/02-compiler/*` — compiler pipeline/LIR/backend, `LIR_SEMANTICS.md`, and normative diagnostics
-17. `spec/03-formats/*` — executable/debug formats
-18. `spec/04-stdlib/*` — standard library, including std.json/std.xml/std.wayland
-19. `spec/05-build/*` — build/package system
-20. `spec/06-wayland/*` — stdlib-bootstrap Wayland protocol materialization/client/server/transport
-21. `spec/07-tests/*` — conformance expectations
+13. `spec/00-language/asm.xml` — inline assembly (`@asm`)
+14. `spec/00-language/modules.xml` — modules/visibility/init
+15. `spec/00-language/memory-model.xml` — lifetime/UB/overflow
+16. `spec/01-abi/*` — internal and foreign ABIs
+17. `spec/02-compiler/*` — compiler pipeline/LIR/backend, `LIR_SEMANTICS.md`, and normative diagnostics
+18. `spec/03-formats/*` — executable/debug formats
+19. `spec/04-stdlib/*` — standard library, including std.json/std.xml/std.wayland
+20. `spec/05-build/*` — build/package system
+21. `spec/06-wayland/*` — stdlib-bootstrap Wayland protocol materialization/client/server/transport
+22. `spec/07-tests/*` — conformance expectations

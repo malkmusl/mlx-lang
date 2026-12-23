@@ -4,9 +4,8 @@
 # the processor's own instructions (std.crypto.machine) and of the Mlx code
 # beside it, which other processors run.
 #
-#   - what is written by tools/crypto/generate.py (the machine code of
-#     tools/crypto/*.s as string literals, the tables of points) is what
-#     its sources give; skipped without GNU as;
+#   - the tables of points (std/src/crypto/points.mlx) are what
+#     tools/crypto/generate.py computes;
 #   - tests/support/crypto_answers.mlx answers tools/crypto/compare.py's
 #     questions as Python's cryptography (OpenSSL) and Python's integers
 #     do: ECDSA, ECDH and signing on P-256, P-384 and P-521 with the
@@ -26,8 +25,7 @@
 #   - with --wycheproof DIRECTORY, the vectors of Project Wycheproof lying
 #     there (its testvectors_v1/*.json; they are not in this repository).
 #
-# python3 with `cryptography`, GNU as and valgrind are only tools to test
-# with.
+# python3 with `cryptography` and valgrind are only tools to test with.
 #
 #   tools/check_crypto.sh [--cases N] [--seed N] [--wycheproof DIRECTORY] [--compiler COMPILER]
 #
@@ -57,15 +55,11 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 failures=0
 
-if command -v as > /dev/null && command -v objcopy > /dev/null; then
-    if python3 tools/crypto/generate.py --check; then
-        echo "ok   the machine code and the tables are what tools/crypto gives"
-    else
-        echo "FAIL std/src/crypto has other machine code or tables than tools/crypto gives (tools/crypto/generate.py writes them)"
-        failures=$((failures + 1))
-    fi
+if python3 tools/crypto/generate.py --check; then
+    echo "ok   the tables of points are what tools/crypto/generate.py computes"
 else
-    echo "skip the machine code against its sources: no GNU as here"
+    echo "FAIL std/src/crypto/points.mlx has other tables than tools/crypto/generate.py computes (it writes them)"
+    failures=$((failures + 1))
 fi
 
 "$compiler" --quiet tests/support/crypto_answers.mlx -o "$work/crypto_answers"

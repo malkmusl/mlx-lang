@@ -22,15 +22,16 @@
 #
 #   tools/voyager_screenshots.sh [output directory]
 #     (default projects/voyager/screenshots; VOYAGER_SHOTS_ONLY=NAME runs
-#     only that scenario: tour, light, dark, chooser, downloads, web;
-#     KEEP_WORK=1 keeps the work directory)
+#     only that scenario: tour, light, dark, pairs, chooser, downloads,
+#     web; VOYAGER=PROGRAM shows that one; KEEP_WORK=1 keeps the work
+#     directory)
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 out=${1:-projects/voyager/screenshots}
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
-voyager=$repo_root/mlx-out/webkit/mlx/bin/voyager
+voyager=${VOYAGER:-$repo_root/mlx-out/webkit/mlx/bin/voyager}
 say() { echo "== $*" >&2; }
 fail() { echo "voyager_screenshots.sh: $*" >&2; exit 1; }
 python3 -c "import PIL" 2> /dev/null || fail "needs Python with Pillow (pip install pillow)"
@@ -40,9 +41,11 @@ command -v xkbcli > /dev/null || fail "xkbcli is not installed"
 # (Short: the Wayland sockets' paths are at most 107 bytes.)
 work=$(mktemp -d -t voyager.XXXXXX)
 server_pid=""
+other_server_pid=""
 converter_pid=""
 cleanup() {
     [[ -n "$server_pid" ]] && kill -- -"$server_pid" 2> /dev/null
+    [[ -n "$other_server_pid" ]] && kill -- -"$other_server_pid" 2> /dev/null
     [[ -n "$converter_pid" ]] && kill "$converter_pid" 2> /dev/null
     [[ -n "${KEEP_WORK:-}" ]] || rm -rf -- "$work"
 }
@@ -167,6 +170,32 @@ if only dark; then
     } > "$work/dark.script"
     run_scenario dark "$work/dark.script" "$work/run-dark"
     expect about-dark form-dark tabs-dark forced-dark
+fi
+
+# Automatic dark: six pages without a dark design (projects/webkit/tests/
+# dark), as they are on a light desktop and as they are painted on a dark
+# one, the sidebar folded.
+if only pairs; then
+    say "pairs"
+    setsid "$work/http-test-server" "$repo_root/projects/webkit/tests/dark" > "$work/other-server.port" 2> "$work/other-server.log" &
+    other_server_pid=$!
+    for _ in $(seq 1 50); do [[ -s "$work/other-server.port" ]] && break; sleep 0.1; done
+    pages=127.0.0.1:$(head -1 "$work/other-server.port")
+    for scheme in light dark; do
+        echo "color-scheme = $scheme" > "$appearance"
+        home=$(new_home "pairs-$scheme")
+        write_runner "$work/run-pairs-$scheme" "$home" "http://$pages/shop.html" "MLX_COLOR_SCHEME=$scheme"
+        {
+            printf 'wait 10000\n'
+            ctrl 42 48; printf 'wait 1200\n'
+            for page in shop above sections pictures poster colours; do
+                address "$pages/$page.html"; printf 'wait 3000\n'; picture "pair-$page-$scheme"
+            done
+            printf 'close\n'
+        } > "$work/pairs-$scheme.script"
+        run_scenario "pairs-$scheme" "$work/pairs-$scheme.script" "$work/run-pairs-$scheme"
+    done
+    for page in shop above sections pictures poster colours; do expect "pair-$page-light" "pair-$page-dark"; done
 fi
 
 # The file chooser over postcard.html, from a home of folders and files.

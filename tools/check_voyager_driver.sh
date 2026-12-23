@@ -22,6 +22,7 @@
 #        MLX_VULKAN_CARD_LOSE=N     the N-th submit is lost, as a hang loses it
 #        MLX_VULKAN_CARD_ANYWAY=1   the driver although it lacks commands
 #        MLX_VULKAN_CARD_GO_ON=1    a command it lacks answers VK_SUCCESS
+#        MLX_WEBGL=1                WebGL on our own driver (what it has of it)
 #        MLX_COMPOSITOR_TRIAL=0|1   the port's trial of the GPU left out, or
 #                                   done for every driver
 #   tools/check_voyager_driver.sh --trial host [ENV=VALUE]... [-- ROUNDS es2|es3 nostencil]
@@ -243,11 +244,13 @@ else
     bad "ANGLE's memory (allocations.cpp): $( { tail -n 1 "$work/allocations.build"; diff "$work/allocations.txt" projects/webkit/tests/vulkan/allocations.expected; } 2> /dev/null | to_end head -n 3 | tr '\n' ' ')"
 fi
 
-# The pages: those named, else the paint tests' (without the WebGL ones,
-# which our own driver is not asked for).
+# The pages: those named, else the paint tests' (without WebGL 2, which our
+# own driver has not). WebGL 1 is asked for by MLX_WEBGL=1: the driver draws
+# it but for mipmaps, cube maps, points and lines, and the browser offers no
+# context on it by itself.
 if [[ ${#pages[@]} -eq 0 ]]; then
     while read -r name _; do
-        case $name in "#"*|""|webgl*|*@*) continue ;; esac
+        case $name in "#"*|""|webgl2*|*@*) continue ;; esac
         pages+=("$repo_root/projects/webkit/tests/paint/$name")
     done < projects/webkit/tests/paint/pages.txt
 fi
@@ -256,7 +259,7 @@ for file in "${pages[@]}"; do
     name=$(basename "$file" .html)
     page "$work/$name-lavapipe" lavapipe "$file" "${settings[@]}" || { bad "$name: exit $? through lavapipe"; continue; }
     status=0
-    page "$work/$name-ours" host "$file" "${settings[@]}" || status=$?
+    page "$work/$name-ours" host "$file" MLX_WEBGL=1 "${settings[@]}" || status=$?
     read -r tolerance allow < <(awk -v page="$name.html" '$1 == page { print $2, $3; found = 1; exit } END { if (!found) print 2, 0 }' projects/webkit/tests/paint/pages.txt)
     said=$(compare "$work/$name-ours.png" "$work/$name-lavapipe.png" "$tolerance" "$allow")
     same=$?

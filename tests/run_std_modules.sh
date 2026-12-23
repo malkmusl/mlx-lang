@@ -56,6 +56,12 @@
 #                                       instructions and in Mlx: the same
 #                                       answers (FIPS 180, RFC 6979, the
 #                                       corners of the curves' formulas)
+#   tests/929_crypto_residue_runtime.mlx
+#                                       what std.crypto leaves of a secret
+#                                       on the stack: nothing
+#   tests/941_crypto_counters_runtime.mlx  std.crypto.chacha from any
+#                                       counter, at its end too; PSS salts
+#                                       of any length
 #   tests/364_x509_runtime.mlx          std.asn1 and std.x509: fields,
 #                                       names, hostnames (RFC 6125),
 #                                       chains, the system's CA bundle
@@ -111,6 +117,21 @@
 #                                       weights out of range
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
+#   tests/930_webp_transform_ranges_runtime.mlx  std.webp's inverse
+#                                       transforms at coefficients of any size
+#   tests/931_inflate_copy_runtime.mlx  std.flate: an inflater copied at every
+#                                       byte of its stream
+#   tests/932_deflate_tune_chain_runtime.mlx  std.flate: the shortest chains,
+#                                       a bound of nearly 2^64 bytes
+#   tests/933_inflate_prime_runtime.mlx  std.flate: bits given to an inflater
+#                                       before its input
+#   tests/934_h264_interlaced_runtime.mlx  std.h264.decode: pictures none of
+#                                       whose slices it takes
+#   tests/935_aac_cut_sections_runtime.mlx  std.aac: blocks that end within
+#                                       their sections
+#   tests/936_video_header_limits_runtime.mlx  std.h264, std.h265: headers'
+#                                       values and coefficients past their
+#                                       ranges
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
@@ -146,6 +167,13 @@
 #   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
 #                                       hundreds of connections of a
 #                                       server that means harm
+#   tests/940_net_numbers_of_any_length_runtime.mlx  numbers longer than a
+#                                       word in hosts, scopes, no_proxy,
+#                                       max-age and the files of cookies
+#                                       and policies
+#   tests/942_http_parameters_of_any_length_runtime.mlx  a header's
+#                                       parameters longer than the room
+#                                       for them, a policies' file cut off
 #   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
 #                                       limit on an inflated message
 #   tests/683_tls_key_change_runtime.mlx  std.tls's client against
@@ -153,6 +181,9 @@
 #   tests/372_sql_runtime.mlx           std.sql: SQLite's number texts,
 #                                       WebKit's SQL parsed, statements
 #                                       run, a file written and read back
+#   tests/947_sql_damaged_database_runtime.mlx  std.sql and the cookie
+#                                       jar: database files whose numbers
+#                                       are wrong
 #   tests/373_colorprofile_runtime.mlx  std.colorprofile: transforms whose
 #                                       pixels are Little CMS's (matrix-
 #                                       shaper, grey, 16-bit grid,
@@ -168,6 +199,9 @@
 #                                       cached, matched, sorted, listed
 #   tests/660_truetype_composite_limits_runtime.mlx  std.truetype: fonts
 #                                       made to cost it without end refused
+#   tests/948_damaged_web_fonts_runtime.mlx  std.truetype, std.shaping:
+#                                       fonts whose numbers leave an
+#                                       integer
 #   tests/392_demangle_runtime.mlx     std.demangle: C++ names as c++filt
 #                                       writes them, and mlx-cc's own
 #   tests/413_git_runtime.mlx          std.git: names, deltas, commits, the
@@ -230,6 +264,9 @@
 #                                       the headers of the same for brixOS,
 #                                       of a versioned plugin and of a
 #                                       freestanding program (no .bss)
+#   tests/900_asm_operands_runtime.mlx  to 921: inline assembly, @asm
+#                                       (docs/reference/assembly.md, whose
+#                                       last table says what each holds)
 #   tests/521_cts_framework_runtime.mlx  the Vulkan conformance suite's
 #                                       framework (projects/cts) built by
 #                                       mlx-cc and mlx-ld on mlxlibc and
@@ -309,6 +346,9 @@
 #                                       shader code for the graphics stages:
 #                                       images, quads, interpolation,
 #                                       exports, waits and hazards
+#   tests/879_vulkan_export_formats_runtime.mlx  what fragment shaders
+#                                       export against the formats and
+#                                       masks our driver gives the card
 #   tests/540_gpucard_work_runtime.mlx  std.gpucard's reading of the card's
 #                                       work now (the record's second part:
 #                                       decodeWork, look, loadPerMille)
@@ -611,6 +651,8 @@ run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept a
 run 680_dbus_bare_array_runtime "a header field of signature \"a\", a variant holding \"a\" and \"(a\" refused without a trap; \"ay\" still skipped"
 run 362_crypto_symmetric_runtime "HMAC, HKDF, AES-128/192/256, AES-GCM, ChaCha20, Poly1305 and their AEAD"
 run 840_crypto_machine_runtime "std.crypto's two implementations, the processor's instructions and Mlx, with every feature alone, without any and with all: the same digests, MACs, sealed texts, keys, secrets and signatures at lengths around every block's edge; FIPS 180's million letters, RFC 6979 on P-256 and P-384; signatures whose verification doubles a point or meets infinity, r and s of 0, n and n + 1; twelve threads on eight areas; nothing kept after a thousand connections' work"
+run 929_crypto_residue_runtime "what std.crypto leaves of a secret on the stack: no end of a text by Poly1305, ChaCha20-Poly1305, AES-GCM, SHA-256 or HMAC, no key by HMAC, no result modulo q by an RSA private operation; a private key is wiped by privateKeyDeinit"
+run 941_crypto_counters_runtime "ChaCha20's keystream from counters at the end of 32 and of 64 bits goes on at 0, the same in the processor's instructions and in Mlx; a PSS salt of nearly 2^64 bytes is refused"
 run 363_crypto_public_key_runtime "X25519, Ed25519, ECDSA and ECDH on P-256, P-384 and P-521, RSA PKCS #1 v1.5 and PSS"
 run 364_x509_runtime "DER, certificates' fields and names, hostnames, chains to an anchor, the CA bundle"
 run 365_png_decode_runtime "PNG images of each colour type, interlaced and transparent, decoded to RGBA; damaged ones refused"
@@ -620,13 +662,16 @@ run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, 
 run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
 run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
 run 372_sql_runtime "SQLite's reals and numbers, WebKit's SQL parsed, GROUP BY, collations, CHECK, a file of 3000 rows read back"
+run 947_sql_damaged_database_runtime "database files with cell pointers, counts, free blocks, payloads of 2^63 bytes and freelists that are wrong: SQLite's answer or no cookies, and the program goes on"
 run 373_colorprofile_runtime "ICC transforms as Little CMS makes them: BGRA to sRGB, grey, 16-bit, perceptual; the sRGB curve"
 run 374_xml_sax_runtime "XML parsed as libxml2's push parser parses it: SAX2 events, entities, errors, chunks, encodings"
 run 375_fontconfig_runtime "Fontconfig's case folding, names and substitutions; fonts read, cached, matched, sorted and listed as Fontconfig 2.15 does"
 run 660_truetype_composite_limits_runtime "std.truetype: composites nested past 64 levels refused, not run off the stack; a chain of 60 still drawn; components fanning out past 1024 records refused, 110 loaded; a face height of -32768 opened without a trap; components past 32767 points refused, not cut short"
+run 948_damaged_web_fonts_runtime "fonts with offsets below 0, an element that ends past the file, a variation store of 100 GB, and 16 units an em at the largest sizes: refused or drawn, and the program goes on"
 run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tokens, Digest responses (RFC 2617's example) and Authorization values"
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
@@ -657,9 +702,14 @@ run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std
 run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
 run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
 run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
+run 940_net_numbers_of_any_length_runtime "numbers with more digits than a word holds are refused, not wrapped, and end no program: a host all digits as an address, in a certificate's check and a ClientHello, an IPv6 scope, a no_proxy port and range, max-age with a clock that failed, the files of cookies and of HSTS policies read again"
+run 942_http_parameters_of_any_length_runtime "parameters longer than the room for them, or cut off, are refused and end no program: a challenge's realm and nonce, coded values, a boundary, quoted numbers of HSTS and permessage-deflate, a line of the policies' file, and the client against a Basic realm of 300 bytes"
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
+run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
+run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
 run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
 run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
@@ -708,12 +758,14 @@ run 457_block_map_runtime "brixfs's map of the blocks in use (a bit a block by w
 run 458_commit_frees_replaced_runtime "how brixfs's store finds its free blocks, on a model with the store's map: commits that let go what they replaced and mark the rewritten files again, snapshots kept, the disk run full: after each step the map is what a walk over every root marks"
 run 441_types_across_import_ring_runtime "records of three modules that import one another naming one another: pointers, records inside, a function type, sizes"
 run 413_git_runtime "git object names, deltas applied, commits parsed, this checkout's HEAD read and its commits counted, a directory without a repository"
+run 797_outside_digits_runtime "numbers of more digits than a word holds in a time zone's rule, an XKB rules file, a commit's time: read, not the program's end"
 run 418_h264_stream_runtime "H.264 parameter sets into the Vulkan video structures, every access unit of WebKit's test.mp4 as a picture with its references and slices, the DPB's output order against the file's presentation times, Annex B framing, a cut SPS refused"
 run 422_h264_cpu_decode_runtime "WebKit's test.mp4 (Main profile, B frames) decoded on the CPU through std.mp4 and std.h264: every picture, in presentation order, the planes' CRC-32 the reference decoding's"
 run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height overflow 32 bits refused as corrupt; small cropped and field SPSs sized right"
 run 672_h264_poc_range_runtime "H.264 picture order counts from values near 2^31 (a bottom field delta, POC type 1's offsets, a memory management difference) refused as corrupt; small ones counted"
 run 673_h264_slice_header_range_runtime "std.h264.decode's slice header: QP deltas, deblocking offsets and list modification differences near 2^31 refused as corrupt; a QP of 51, offsets of -6 and 6 and a modified list decoded"
 run 674_h264_weight_range_runtime "std.h264.decode's explicit weights and offsets outside -128..127 refused as corrupt; those at the ends of the range decoded"
+run 934_h264_interlaced_runtime "an interlaced H.264 stream, no slice of which std.h264.decode takes: refused, each picture grey, with and without threads"
 run 452_gpu_display_readout_runtime "the kernel's read-out of a Radeon's display controller built for the host, on register tables: a picture the card scales (and what would be set for one of the monitor's size), one in borders, one sent as it is, controllers off, states that do not fit, the frames in a second, the raw dump, flags beside the fields that are read, every controller at its own numbers"
 run 459_edid_timing_runtime "the kernel's reading of a monitor's EDID built for the host, on blocks written from the standard's layout: the preferred timing, the least demanding of several of the monitor's size, the own mode only in a CTA-861 or DisplayID extension, the 1080p timing of the standards, wrong checksums, no EDID, interlaced, stereo and slow timings, a CTA block filled to its end"
 run 460_gpu_mode_set_runtime "the kernel's plan for a monitor's own mode on a Radeon's display controller and its carrying out, built for the host, against a card that is a table and writes down every write: the sequences for a picture the card scales and for a timing set on DisplayPort, word for word as worked out from Linux's code; where the waits stand among the writes; no write when the boot keeps the firmware's picture, a link without room, HDMI, a picture of the kernel's on another adapter; the firmware's state back after a write that does not hold or a state that does not come at every step, frames that stand or run at another rate, the memory interface running dry"
@@ -770,6 +822,7 @@ run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGL
 run 876_shader_refusals_runtime "what our Vulkan driver's shader compiler does not take: the 212 modules with words changed a hundred times each, refused with a reason or compiled, never a crash; at most 128 KiB of the arena of values for a compile; conditions 3000 deep, structures 1000 deep and one that holds itself; OpDemoteToHelperInvocation, an atomic and 200000 ids refused by name"
 run 877_card_texture_runtime "the model of the RX 580's texture unit: formats, rows and the depth block's micro tiles, selects, wraps, borders, the nearest texel and the weights of four, comparisons, a gather's order, offsets, loads outside, sizes, held against values worked out by hand; what it does not know is refused"
 run 878_wave_graphics_runtime "the interpreter of the RX 580's shader code for the graphics stages: image results and their waits, quads made whole and their neighbours' values, interpolation under the primitive's mask, exports whose registers must stay, scalar loads from a descriptor, what the GCN3 document says of infinities, NaNs and denormals, wait states one short refused; seven words as LLVM's assembler writes them"
+run 879_vulkan_export_formats_runtime "what a fragment shader exports against SPI_SHADER_COL_FORMAT and CB_SHADER_MASK as our driver writes them: more outputs than the pass has targets, a target nobody writes before one that is written, an unused one, a depth alone, no target written at all; a vertex shader's point size (the host card refuses what would stop the real one)"
 run 885_vulkan_library_reason_runtime "what libmlxvulkan.so.1 says at a program's first Vulkan command on brixOS (projects/brix/vulkan/library/reason.mlx) and whether it offers our own driver then, over the host's card: no card, one our driver does not serve, one not started, hung, without a graphics ring, switched off, whole; each line whole and none about manifests; every command the programs call is there (needs.mlx)"
 run 517_gpu_calls_runtime "the native calls 80 to 85 served for real by the kernel's code, built for the host, on the user's RX 580 as a table after stages 0 to 7: served after V1 alone (one line, the record's ring and flag); the system's memory (frames, zeroed, held) and the card's beyond the aperture (first fit, 2 MiB for a large one, cleared by the card's DMA_DATA fills word for word), a process's pages held and let go, every refusal and limit, freed only once the ring passed what could touch it; mappings page for page with their rights bit for bit and every refusal; a submit copied and checked into the context's copy area and run from there in its space through submitIn, the frame word for word, a change after the call changing nothing, every packet a stream may have and every one it may not; fences before and after the interrupt, given again, peer_gone; a fault in a space and a privileged fault (the context lost, others go on); a ring that does not move for 10 s left down with its line, the record why 4, its memory kept; a process that ends with work in flight; contexts per process and in all; the copy area and the ring full and free again; what a hostile program tries: its stream changed while the kernel copies it (what was judged is what runs), RELEASE_MEM asking for an interrupt, a SET_SH_REG offset word with a bit above the offset, the copy area exactly full with its oldest copy held (never written over), a buffer of the card's memory larger than one ring of fills, a lost context's fence no submit was given, an ended context's fences, 64 fences and 256 mappings a process, a context's number kept while its work is in flight; the card's work now in the record (the ring's time by the model's clock to the nanosecond and only while work is in flight, each process's submits, time and memory with two processes and three contexts, the memory figures following gpu_memory and its release, a lost context, a ring left down, 16 processes at most in 1000 bytes, the bytes at the spec's offsets and at every position of a read, the watch's temperature while it is fresh, nothing of the card touched to make it, the sums kept when everything is closed); the log's line of each 10 s of the card's work (its figures the differences of the record's times, none for an idle period, rarer after 180 lines, for the log alone); the ring's order while the display's process works on the card, the order one (the others' submits one at a time) and the order budget (known short ones up to three in flight within 4 ms together, the turn by who was given the ring longest ago and never passed over, a context whose submits grow going alone, the order changed while the system runs, and with several in flight a lost context, a full ring, every number of the card's at work, the picture taken away and the watchdog), with a desktop's run in both orders (three programs of 1 ms beside a display of 16 ms: 66 frames each for the display's 200 with one, 197 with the budget; six of 3 ms: the same in both); what gpu_memory_of refuses (the per-process limits, a range past the addresses) answered before its pages are made present; a fault not yet taken when its context ends told to that context, not to the next one with its number and space; one context's page tables no more than its share of the pool (map and unmap over and over), the others' maps and contexts going on; the way down"
 run 518_gpu_calls_driver_runtime "our Vulkan driver on the kernel's calls served for real, on the host: the calls' numbers, a stream record's bytes, the flags and every status between std.gpucard, the driver and the kernel; on the card as a table after stages 0 to 7 one physical device with the card's memory beyond the aperture and the system's for programs (no device-local type the processor maps), vkCreateDevice's self-test (the doubler and the division) run on the card through the kernel's checks, a copy through the card's memory cleared by the kernel, everything given back; the self-test refusing a card whose reciprocal is a unit high and one that hangs (compute ring 0 then left down by the watchdog, the next device refused with the record's reason); a device lost to a hang and to a fault, another going on; the compositor's first-frame check and its line for every outcome"
@@ -845,6 +898,7 @@ run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
 run 891_card_canvas_painter_runtime "Voyager's card canvas's painter over our Vulkan driver, the kernel's own calls and the model of the card: a page's tiles, scrolled, faded and changed in part, word for word the processor's, copied out and painted into the window's own pages; uploads counted, the oldest pictures let go, what reaches past a picture refused, a late card left, nothing kept once closed"
+run 892_card_canvas_memory_runtime "Voyager's card canvas and the card's memory, on the same path: a video of a new picture each frame keeps to two blocks of it, a block taken beyond them is given back, a picture larger than a block or one more than there is room for is refused for that frame alone, what is forgotten is free"
 # The kernel's code over memory of the test's own: a copy of projects/brix's
 # modules in which two things are changed, each in one place. The kernel's
 # view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
@@ -902,12 +956,40 @@ run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structur
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
 run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
 run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
+run 936_video_header_limits_runtime "H.264 and H.265 parameter sets, slice headers, coefficients and vectors past their ranges, 2^31 and 2^32 - 2 among them, refused; the last values that are allowed taken"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
 run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
 run 676_aac_mid_side_groups_runtime "AAC M/S flags of a short-window channel pair kept per group where the stereo decoding reads them"
+run 935_aac_cut_sections_runtime "AAC blocks cut at every length of their section data refused, none read for ever"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
+# Inline assembly (its errors, and 907 with its shared object and plugins:
+# tests/run_inline_assembly.sh).
+run 900_asm_operands_runtime "@asm's operands: every class, width and place, operands that change places, one result and a struct of them, constants"
+run 901_asm_saved_registers_runtime "values alive around an @asm that uses each register in turn, by every class and by clobber, in functions with more values than registers"
+run 902_asm_encoder_state_runtime "what the back end holds of rax, an xmm register, the flags and a stack slot is not believed after an @asm"
+run 903_asm_barrier_runtime "an @asm sees what was stored before it, what is loaded after it is loaded anew; two equal ones run twice, one whose result nobody reads runs"
+run 904_asm_escape_runtime "a local whose address an @asm keeps outlives its function, one it only reads or writes through stays in the frame"
+run 905_asm_copies_runtime "an @asm with labels in inline functions, generic instances, a defer on two ways out and a loop"
+run 906_asm_symbols_runtime "@asm's symbol: constants, variables, addends, an instruction with bytes behind the address, functions called"
+run 908_asm_arena_runtime "an @asm that takes r14 and r15: the value arena and the thread-local variables afterwards, on four threads"
+run 909_asm_arena_signal_runtime "signals in the middle of an @asm that has taken r14 and r15: the handlers have the thread's arena and variables"
+run 910_asm_crash_line_runtime "a crash inside an @asm: std.crash names the function, the line of the text and the callers"
+run 911_asm_align_runtime "@asm's .balign to 16, 32 and 64, and the alignment of the constants symbol names"
+run 912_asm_encodings_runtime "@asm's assembler: two instructions of every form with the bytes GNU as makes of them, texts of several parts, their references and lines"
+run 913_asm_both_assemblers_runtime "@asm's assembler and mlx-cc's make the same bytes of what both know"
+run 914_asm_refusals_runtime "what @asm's assembler refuses, each with its message, its help and its place"
+run 915_asm_effects_runtime "what @asm's assembler reads out of a text: registers written, stack, addresses kept, and what is wrong with it"
+run 916_asm_threads_runtime "four threads assemble the same texts at once and get the same answers"
+run 917_asm_upper_halves_runtime "a vzeroupper after an @asm that leaves ymm's upper halves in use, none after any other"
+run 918_asm_narrow_results_runtime "@asm's results of 8, 16 and 32 bits with dirt above them, and every condition of a flag"
+run 919_asm_frames_runtime "@asm in frames of every kind: rsp a multiple of 16 in a thread, a handler, a recursion; twelve operands in a large frame"
+run 920_asm_macros_runtime "@asm's macros: .macro, .rept, .irp, .set and .if make what they stand for, written out"
+run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
+run 922_asm_vector_results_runtime "results of an @asm in several vector registers at once"
+run 923_asm_numbers_runtime "the numbers of an @asm's text, from -2^63 to 2^64 - 1: constants of u64, comparisons, quotients"
+run 924_asm_instances_runtime "the instances of a generic function with an @asm, and what a text may lean on around it"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
 # skipped, as tests/run_vulkan.sh skips what needs lavapipe.

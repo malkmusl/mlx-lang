@@ -87,6 +87,7 @@ place, in every compile (`spec/00-language/unsafe.xml`, `<RawBoundary>`):
 | `union-store`, `union-address` | a store into, or the address of, a member of a tagged union that holds an address |
 | `atomic-address` | `@atomicRmw` other than `xchg` on a pointer |
 | `spawn-thread`, `arena-switch` | `@spawnThread`, `@arenaSwitch` |
+| `inline-assembly` | `@asm`: instructions of the processor in a function ([Inline assembly](../reference/assembly.md)) |
 
 The message names the place, says why, and its `help:` line says what to
 write:

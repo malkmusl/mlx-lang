@@ -18,6 +18,8 @@ const borrows = @import("../sema/borrows.mlx")
 const ownership_table = @import("../sema/ownership_table.mlx")
 const raw_wrappers = @import("./raw_wrappers.mlx")
 const lir = @import("../ir/lir.mlx")
+const asm_check = @import("../ir/asm_check.mlx")
+const proven_checks = @import("../ir/proven_checks.mlx")
 const lower = @import("../ir/lower.mlx")
 const optimize = @import("../ir/optimize.mlx")
 const escape = @import("../ir/escape.mlx")
@@ -53,6 +55,16 @@ pub const Pipeline = struct {
             }
             if options.invalidOptionLength != 0 && Self.isReportOption(options) {
                 reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --report; expected --report=frames, --report=ownership, --report=raw-boundary or --report=raw-wrappers")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.invalidOptionLength != 0 && Self.invalidOptionIs(options, "--wide-overflow=") {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --wide-overflow; expected --wide-overflow=wrap, --wide-overflow=trap or --wide-overflow=report")
+                reporter_module.Reporter.finish(&reporter)
+                return 2
+            }
+            if options.wideOverflow != 0 && !options_module.checksWideOverflow(options.target) {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--wide-overflow=trap and =report are made for x86_64 only: this target's code has no check of a 64-bit overflow")
                 reporter_module.Reporter.finish(&reporter)
                 return 2
             }
@@ -269,7 +281,7 @@ pub const Pipeline = struct {
             }
             reporter_module.Reporter.failureAt(diagnostic.Code.unexpected_byte, diagnostic.Phase.lexer, at, token_length, message, failing_path, failing_source)
         } else {
-            const message: []const u8 = if Self.followsThreadlocal(failing_source, modules.firstSyntaxByte(loader)) { "threadlocal is followed by var: `threadlocal var NAME: T = VALUE` is the one form (a constant needs no thread-local storage)" } else { "unexpected token while parsing module" }
+            const message: []const u8 = if Self.followsThreadlocal(failing_source, modules.firstSyntaxByte(loader)) { "threadlocal is followed by var: `threadlocal var NAME: T = VALUE` is the one form (a constant needs no thread-local storage)" } else if modules.firstSyntaxIsOperand(loader) { "expected an operand (`.name = in(...)`), `clobber(...)` or `features(...)`" } else { "unexpected token while parsing module" }
             reporter_module.Reporter.failureAt(diagnostic.Code.unexpected_token, diagnostic.Phase.parser, modules.firstSyntaxByte(loader), modules.firstSyntaxLength(loader), message, failing_path, failing_source)
         }
     }
@@ -346,7 +358,10 @@ pub const Pipeline = struct {
         }
         const unsafe_errors = modules.unsafeBoundaries(loader)
         if unsafe_errors != 0 {
-            reporter_module.Reporter.failureIn(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, "unsafe operation outside unsafe block", Self.pathForFirstError(loader))
+            // (An @asm with no value at compile time is said at its place.)
+            if unsafe_errors != unsafe_boundary.misplacedAssembly() {
+                reporter_module.Reporter.failureIn(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, "unsafe operation outside unsafe block", Self.pathForFirstError(loader))
+            }
             reporter_module.Reporter.failActiveStep(reporter, unsafe_errors)
             return 5
         }
@@ -403,9 +418,11 @@ pub const Pipeline = struct {
         var ir = lir.initCapacity(allocator, node_count + node_count / 2 + 64, node_count / 2 + 64)
         var builder = lower.init(&ir, type_store, symbol_store, loader, allocator, options.optimizationLevel, options.runtimeSafety)
         lower.setStaticAddresses(&builder, Self.loadedAsLinked(options))
+        lower.setWideOverflow(&builder, options.wideOverflow)
         // (x86_64 keeps the aggregate arena in r14 and r15; aarch64 in one
         // global its helper bumps.)
         lower.setArenaRegisters(&builder, Self.hasArenaRegisters(options))
+        lower.setSharedObject(&builder, options.shared || options.plugin)
         // (The places of the raw boundary in a generic function's body are
         // found when its instances are made.)
         if options.reportRawBoundary || options.enforceRawBoundary { lower.readEveryBody(&builder) }
@@ -687,6 +704,11 @@ pub const Pipeline = struct {
                 return 0
             }
         }
+        if Self.brokenAssembly(&ir, reporter, loader) {
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
         reporter_module.Reporter.progress(reporter, 6, "optimize LIR")
         region_loads.typeStoreAddress = @intFromPtr(type_store)
         escape.readTypes(type_store)
@@ -715,6 +737,10 @@ pub const Pipeline = struct {
         reporter_module.Reporter.metric(reporter, "dead instructions eliminated", optimization.eliminated)
         reporter_module.Reporter.metric(reporter, "aggregates moved into the frame", optimization.aggregatesInFrame)
         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
+        if options.wideOverflow != 0 {
+            reporter_module.Reporter.metric(reporter, "64-bit overflow checks", proven_checks.seen)
+            reporter_module.Reporter.metric(reporter, "64-bit overflow checks proven unneeded", proven_checks.proven)
+        }
         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
         // A borrow given to a parameter that keeps it (ir/thread_check.mlx,
@@ -723,6 +749,26 @@ pub const Pipeline = struct {
         if lir.borrowMarkCount(&ir) != 0 && thread_check.refusals(&ir) != 0 {
             const kept = Self.reportKeptBorrows(&ir, loader, symbol_store)
             reporter_module.Reporter.failActiveStep(reporter, kept)
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
+        if Self.brokenAssembly(&ir, reporter, loader) {
+            lower.deinit(&builder)
+            lir.deinit(&ir)
+            return 10
+        }
+        // An @asm left once the optimizer removed unreachable code, on a
+        // target without an assembler (lower.lowerAssembly): MLX-E9001 at
+        // the first one. The program writes the other way beside it.
+        if !Self.hasArenaRegisters(options) && Self.firstAssembly(&ir) < lir.instCount(&ir) {
+            const place = lir.getInst(&ir, Self.firstAssembly(&ir)).arg0
+            const path = modules.modulePath(loader, place >> 32)
+            const written = modules.moduleSource(loader, place >> 32)
+            const start = place & 4294967295
+            reporter_module.Reporter.failureAt(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.lowering, start, 4, "@asm has no assembler for aarch64 yet", path, written)
+            const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.lowering, start, start + 4, "write it inside `if comptime builtin.arch == builtin.Arch.x86_64 { ... }`, and Mlx code beside it"), path, written)
+            reporter_module.Reporter.failActiveStep(reporter, 1)
             lower.deinit(&builder)
             lir.deinit(&ir)
             return 10
@@ -786,6 +832,17 @@ pub const Pipeline = struct {
         if options.target != options_module.Target.x86_64_freestanding { encoder_module.placeZeroDataApart(&encoder) }
         var codegen = codegen_module.Codegen.init(allocator, &encoder, &ir, type_store)
         if options.reportFrames { codegen_module.Codegen.recordFrames(&codegen, allocator) }
+        if options.wideOverflow == 2 {
+            var report_name: [*]const u8 = undefined
+            unsafe { report_name = @ptrCast([*]const u8, "mlxOverflowReport") }
+            if !lir.findSymbol(&ir, report_name, 17).0 {
+                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--wide-overflow=report: the program has no mlxOverflowReport to say an overflow with; import std.crash (a program) or export fn mlxOverflowReport(place: usize) -> void")
+                lower.deinit(&builder)
+                lir.deinit(&ir)
+                return 2
+            }
+            codegen_module.Codegen.reportOverflows(&codegen)
+        }
         if options.target == options_module.Target.x86_64_freestanding {
             codegen_module.Codegen.generateFreestanding(&codegen)
         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
@@ -796,6 +853,12 @@ pub const Pipeline = struct {
             codegen_module.Codegen.generateShared(&codegen)
         } else {
             codegen_module.Codegen.generateBinary(&codegen)
+        }
+        if codegen_module.Codegen.unhandled(&codegen) != lir.NONE {
+            Self.internalFailure(&ir, loader, codegen_module.Codegen.unhandled(&codegen), "internal: an instruction the x86_64 back end has no code for")
+            reporter_module.Reporter.failActiveStep(reporter, 1)
+            Self.deinitBackend(&codegen, &encoder, &builder, &ir)
+            return 10
         }
         reporter_module.Reporter.traceValue(reporter, "machine-code bytes: ", encoder_module.pos(&encoder))
         reporter_module.Reporter.metric(reporter, "machine-code bytes", encoder_module.pos(&encoder))
@@ -902,6 +965,30 @@ pub const Pipeline = struct {
         return options.target == options_module.Target.x86_64_linux || options.target == options_module.Target.x86_64_brixos || options.target == options_module.Target.x86_64_freestanding
     }
 
+    // Whether an @asm of the LIR does not fit its block (asm_check.mlx):
+    // the compiler's own mistake, said with where the @asm stands.
+    fn brokenAssembly(ir: *lir.Lir, reporter: *reporter_module.Reporter, loader: *modules.Loader) -> bool {
+        const broken = asm_check.firstBroken(ir)
+        if broken == lir.NONE { return false }
+        Self.internalFailure(ir, loader, broken, "internal: an @asm lost or doubled one of its values on its way through the compiler")
+        reporter_module.Reporter.failActiveStep(reporter, 1)
+        return true
+    }
+
+    fn internalFailure(ir: *lir.Lir, loader: *modules.Loader, instruction: usize, message: []const u8) -> void {
+        const source = lir.sourceOf(ir, instruction)
+        const module = if source == lir.NONE { 0 } else { source >> 32 }
+        reporter_module.Reporter.failureAt(diagnostic.Code.unsupported_instruction_lowering, diagnostic.Phase.codegen, if source == lir.NONE { 0 } else { source & 4294967295 }, 1, message, modules.modulePath(loader, module), modules.moduleSource(loader, module))
+    }
+
+    // The first @asm of the program's instructions; instCount when there
+    // is none.
+    fn firstAssembly(ir: *lir.Lir) -> usize {
+        var index: usize = 0
+        while index < lir.instCount(ir) && lir.getInst(ir, index).opcode != lir.Opcode.external { index += 1 }
+        return index
+    }
+
     // The name written at `offset` of `source`.
     fn nameAt(source: []const u8, offset: usize) -> []const u8 {
         var end = offset
@@ -941,6 +1028,7 @@ pub const Pipeline = struct {
                     }
                     var path: []const u8 = ""
                     var line: usize = 0
+                    if where.kind == thread_check.PLACE_ASSEMBLY { variable = Self.nameAt(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295) }
                     if where.source != lir.NONE {
                         path = modules.modulePath(loader, where.source >> 32)
                         line = diagnostic.locate(modules.moduleSource(loader, where.source >> 32), where.source & 4294967295).0
@@ -1045,7 +1133,11 @@ pub const Pipeline = struct {
     }
 
     fn isReportOption(options: options_module.Options) -> bool {
-        const prefix: []const u8 = "--report="
+        return Self.invalidOptionIs(options, "--report=")
+    }
+
+    // Whether the option whose value was refused starts with `prefix`.
+    fn invalidOptionIs(options: options_module.Options, prefix: []const u8) -> bool {
         if options.invalidOptionLength < prefix.length { return false }
         var at: usize = 0
         while at < prefix.length {

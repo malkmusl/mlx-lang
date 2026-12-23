@@ -1,0 +1,399 @@
+// The driver's 16-bit formats (projects/brix/vulkan/formats.mlx):
+// R5G6B5_UNORM_PACK16 and A1R5G5B5_UNORM_PACK16, which a page's WebGL has
+// its RGB565 and RGBA5551 textures and renderbuffers in, and D16_UNORM. A
+// texel is a word of the processor's here, its channels where the
+// specification puts them (red in the highest bits, below the alpha):
+//
+// - 10, 20: vkCmdClearColorImage, an upload of 960 texels that have every
+//   value of every channel, copied from image to image and back;
+// - 14, 24: a pass that loads it, a draw, a clear inside the pass, one
+//   blended over it, one as strong as the target's alpha (1 where there is
+//   none), one that writes green alone;
+// - 18, 28: the uploaded picture sampled: each channel as the shader has it;
+// - 30: a D16_UNORM attachment drawn to and sampled in the next pass, and
+//   one cleared outside of a pass.
+//
+// On the host card; the same on lavapipe with VK_DRIVER_FILES
+// (tests/support/vulkan_scene.mlx).
+const std = @import("std")
+const vk = @import("std.vulkan")
+const scene = @import("./support/vulkan_scene.mlx")
+const shaders = @import("./support/spirv/scene_shaders.mlx")
+
+const check = scene.check
+const W: u32 = 40
+const H: u32 = 24
+const PIXELS: usize = 960
+const FULL: u32 = vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+
+fn whole(aspects: u32) -> vk.ImageSubresourceRange {
+    var r = vk.ImageSubresourceRange.init()
+    r.aspectMask = aspects
+    r.levelCount = 1
+    r.layerCount = 1
+    return r
+}
+
+fn step(value: f32, most: u32) -> u32 { return @intFromFloat(u32, value * @floatFromInt(f32, most) + 0.5) }
+
+// The channel c (red, green, blue, alpha) of a texel, and its largest.
+fn channelOf(packed565: bool, texel: u32, c: usize, most: *u32) -> u32 {
+    most.* = 31
+    if packed565 {
+        if c == 1 { most.* = 63 }
+        if c == 3 { most.* = 1 }
+        if c == 0 { return texel >> 11 }
+        if c == 1 { return (texel >> 5) & 63 }
+        return if c == 2 { texel & 31 } else { 1 }
+    }
+    if c == 3 { most.* = 1 }
+    if c == 0 { return (texel >> 10) & 31 }
+    if c == 1 { return (texel >> 5) & 31 }
+    return if c == 2 { texel & 31 } else { texel >> 15 }
+}
+
+fn texelOf(packed565: bool, r: f32, g: f32, b: f32, a: f32) -> u32 {
+    if packed565 { return step(r, 31) << 11 | step(g, 63) << 5 | step(b, 31) }
+    return step(a, 1) << 15 | step(r, 31) << 10 | step(g, 31) << 5 | step(b, 31)
+}
+
+// The texel k of the picture: every value of every channel is in it.
+fn patternOf(k: usize) -> u32 { return @intCast(u32, k * 1093 + 77) & 0xFFFF }
+
+var wanted: [960]u32 = undefined
+
+fn paint(x0: usize, y0: usize, x1: usize, y1: usize, texel: u32) -> void {
+    var y = y0
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            wanted[40 * y + x] = texel
+            x += 1
+        }
+        y += 1
+    }
+}
+
+fn halfOf(b: *const scene.Buffer, k: usize) -> u32 { return (scene.wordsOf(b)[k / 2] >> @intCast(u5, 16 * (k & 1))) & 0xFFFF }
+
+// Whether the picture is the one wanted, up to `tolerance` steps a channel.
+fn matches(packed565: bool, back: *const scene.Buffer, tolerance: u32) -> bool {
+    var k: usize = 0
+    while k < PIXELS {
+        const got = halfOf(back, k)
+        var c: usize = 0
+        while c < 4 {
+            var most: u32 = 0
+            const a = channelOf(packed565, got, c, &most)
+            const b = channelOf(packed565, wanted[k], c, &most)
+            if (if a > b { a - b } else { b - a }) > tolerance {
+                if scene.show {
+                    scene.say("  texel ")
+                    scene.sayNumber(@intCast(u64, k % 40))
+                    scene.say(",")
+                    scene.sayNumber(@intCast(u64, k / 40))
+                    scene.say(" is ")
+                    scene.sayNumber(@intCast(u64, got))
+                    scene.say(", not ")
+                    scene.sayNumber(@intCast(u64, wanted[k]))
+                    scene.say("\n")
+                }
+                return false
+            }
+            c += 1
+        }
+        k += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// A texture in a square of the picture that is looked at
+
+var shown: scene.Image = undefined
+var shownBack: scene.Buffer = undefined
+var shownPass: vk.RenderPass = 0
+var shownFrame: vk.Framebuffer = 0
+var setLayout: vk.DescriptorSetLayout = 0
+var layout: vk.PipelineLayout = 0
+var pool: vk.DescriptorPool = 0
+var sampler: vk.Sampler = 0
+var textured: vk.Pipeline = 0
+
+fn openShown() -> void {
+    shown = scene.image(vk.Format.r8g8b8a8Unorm, W, H, vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    shownBack = scene.buffer(4 * 960, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    shownPass = scene.pass(scene.clearing(shown.format, vk.Format.undefined_))
+    shownFrame = scene.framebuffer(shownPass, &shown, null)
+    var binding = vk.DescriptorSetLayoutBinding.init()
+    binding.descriptorType = vk.DescriptorType.combinedImageSampler
+    binding.descriptorCount = 1
+    binding.stageFlags = vk.SHADER_STAGE_FRAGMENT_BIT
+    var info = vk.DescriptorSetLayoutCreateInfo.init()
+    info.bindingCount = 1
+    info.pBindings = unsafe { @ptrCast([*]const vk.DescriptorSetLayoutBinding, &binding) }
+    _ = vk.createDescriptorSetLayout(&scene.dc, scene.device, &info, null, &setLayout)
+    layout = scene.layoutOf(unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout) }, 1)
+    var size = vk.DescriptorPoolSize.init()
+    size.type_ = vk.DescriptorType.combinedImageSampler
+    size.descriptorCount = 8
+    var poolInfo = vk.DescriptorPoolCreateInfo.init()
+    poolInfo.maxSets = 8
+    poolInfo.poolSizeCount = 1
+    poolInfo.pPoolSizes = unsafe { @ptrCast([*]const vk.DescriptorPoolSize, &size) }
+    _ = vk.createDescriptorPool(&scene.dc, scene.device, &poolInfo, null, &pool)
+    var samplerInfo = vk.SamplerCreateInfo.init()
+    samplerInfo.addressModeU = vk.SamplerAddressMode.clampToEdge
+    samplerInfo.addressModeV = vk.SamplerAddressMode.clampToEdge
+    samplerInfo.addressModeW = vk.SamplerAddressMode.clampToEdge
+    samplerInfo.maxLod = 0.25
+    _ = vk.createSampler(&scene.dc, scene.device, &samplerInfo, null, &sampler)
+    var p = scene.pipe(shownPass)
+    p.layout = layout
+    p.fragment = shaders.Kind.textured
+    shaders.place(&p.places, 0, 0)
+    textured = scene.pipeline(&p)
+    check(3, shown.view != 0 && shownBack.bytes != 0 && shownFrame != 0 && layout != 0 && pool != 0 && sampler != 0 && textured != 0)
+}
+
+fn closeShown() -> void {
+    scene.dropPipeline(textured)
+    vk.destroySampler(&scene.dc, scene.device, sampler, null)
+    vk.destroyDescriptorPool(&scene.dc, scene.device, pool, null)
+    vk.destroyPipelineLayout(&scene.dc, scene.device, layout, null)
+    vk.destroyDescriptorSetLayout(&scene.dc, scene.device, setLayout, null)
+    vk.destroyFramebuffer(&scene.dc, scene.device, shownFrame, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, shownPass, null)
+    scene.dropBuffer(&shownBack)
+    scene.dropImage(&shown)
+}
+
+// The commands of a pass that shows the texture, a texel a pixel.
+fn show(image: *const scene.Image, first: u32) -> void {
+    var allocation = vk.DescriptorSetAllocateInfo.init()
+    allocation.descriptorPool = pool
+    allocation.descriptorSetCount = 1
+    allocation.pSetLayouts = unsafe { @ptrCast([*]const vk.DescriptorSetLayout, &setLayout) }
+    var set: vk.DescriptorSet = 0
+    _ = vk.allocateDescriptorSets(&scene.dc, scene.device, &allocation, unsafe { @ptrCast([*]vk.DescriptorSet, &set) })
+    var i = vk.DescriptorImageInfo.init()
+    i.sampler = sampler
+    i.imageView = image.*.view
+    i.imageLayout = vk.ImageLayout.shaderReadOnlyOptimal
+    var w = vk.WriteDescriptorSet.init()
+    w.dstSet = set
+    w.descriptorCount = 1
+    w.descriptorType = vk.DescriptorType.combinedImageSampler
+    w.pImageInfo = unsafe { @ptrCast([*]const vk.DescriptorImageInfo, &i) }
+    vk.updateDescriptorSets(&scene.dc, scene.device, 1, unsafe { @ptrCast([*]const vk.WriteDescriptorSet, &w) }, 0, null)
+    scene.beginPass(scene.cb, shownPass, shownFrame, W, H, scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.0, 0.0 }, .depth = 0.0, .stencil = 0 }, vk.SubpassContents.inline_)
+    scene.use(scene.cb, textured, W, H)
+    vk.cmdBindDescriptorSets(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, layout, 0, 1, unsafe { @ptrCast([*]const vk.DescriptorSet, &set) }, 0, null)
+    scene.draw(scene.cb, first, 6)
+    scene.endPass()
+    scene.readBack(&shown, &shownBack, false)
+}
+
+// The square of the whole picture with the texture's coordinates.
+fn square() -> u32 {
+    const first = scene.vertexCount
+    scene.point(0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0)
+    scene.point(0.0, 24.0, 0.5, 0.0, 1.0, 0.0, 0.0)
+    scene.point(40.0, 24.0, 0.5, 1.0, 1.0, 0.0, 0.0)
+    scene.point(40.0, 24.0, 0.5, 1.0, 1.0, 0.0, 0.0)
+    scene.point(40.0, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0)
+    scene.point(0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0)
+    return first
+}
+
+// ---------------------------------------------------------------------------
+
+fn colours(format: vk.Format, number: u8) -> void {
+    const packed565 = format == vk.Format.r5g6b5UnormPack16
+    const a = scene.image(format, W, H, FULL)
+    const b = scene.image(format, W, H, FULL)
+    const up = scene.buffer(2 * 960, vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
+    const back = scene.buffer(2 * 960, vk.BUFFER_USAGE_TRANSFER_DST_BIT)
+    check(number, a.view != 0 && b.view != 0 && up.bytes != 0 && back.bytes != 0)
+    var k: usize = 0
+    while k < PIXELS {
+        const half: *u16 = unsafe { @ptrFromInt(*u16, up.bytes + 2 * k) }
+        half.* = @intCast(u16, patternOf(k))
+        k += 1
+    }
+    scene.vertexCount = 0
+    const all = square()
+    // Uploaded, a part of it copied over the other's clear, both shown.
+    scene.begin()
+    scene.toFill(&a)
+    scene.toFill(&b)
+    var range = whole(vk.IMAGE_ASPECT_COLOR_BIT)
+    var colour = vk.ClearColorValue.init()
+    colour.float32 = [4]f32{ 0.2, 0.4, 0.9, 1.0 }
+    vk.cmdClearColorImage(&scene.dc, scene.cb, b.handle, vk.ImageLayout.transferDstOptimal, &colour, 1, unsafe { @ptrCast([*]const vk.ImageSubresourceRange, &range) })
+    const region = scene.region(0, 0, W, H)
+    vk.cmdCopyBufferToImage(&scene.dc, scene.cb, up.handle, a.handle, vk.ImageLayout.transferDstOptimal, 1, unsafe { @ptrCast([*]const vk.BufferImageCopy, &region) })
+    scene.move(&a, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.transferSrcOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    scene.move(&b, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.transferDstOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_WRITE_BIT)
+    var copy = vk.ImageCopy.init()
+    copy.srcSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    copy.srcSubresource.layerCount = 1
+    copy.dstSubresource = copy.srcSubresource
+    copy.srcOffset.x = 3
+    copy.dstOffset.x = 5
+    copy.dstOffset.y = 7
+    copy.extent.width = 31
+    copy.extent.height = 17
+    copy.extent.depth = 1
+    vk.cmdCopyImage(&scene.dc, scene.cb, a.handle, vk.ImageLayout.transferSrcOptimal, b.handle, vk.ImageLayout.transferDstOptimal, 1, unsafe { @ptrCast([*]const vk.ImageCopy, &copy) })
+    scene.move(&a, vk.ImageLayout.transferSrcOptimal, vk.ImageLayout.shaderReadOnlyOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, vk.ACCESS_SHADER_READ_BIT)
+    scene.readBack(&b, &back, true)
+    show(&a, all)
+    check(number + 1, scene.submit() == vk.Result.success)
+    paint(0, 0, 40, 24, texelOf(packed565, 0.2, 0.4, 0.9, 1.0))
+    var y: usize = 0
+    while y < 17 {
+        var x: usize = 0
+        while x < 31 {
+            wanted[40 * (y + 7) + x + 5] = patternOf(40 * y + x + 3)
+            x += 1
+        }
+        y += 1
+    }
+    check(number + 2, matches(packed565, &back, 0))
+    scene.expect(40, 0, 0, 0, 0)
+    k = 0
+    while k < PIXELS {
+        var c: usize = 0
+        while c < 4 {
+            var most: u32 = 0
+            const value = channelOf(packed565, patternOf(k), c, &most)
+            scene.wanted[4 * k + c] = @intCast(u8, (value * 510 + most) / (2 * most))
+            c += 1
+        }
+        k += 1
+    }
+    check(number + 8, scene.matches(&shown, &shownBack, 1))
+    // Drawn to.
+    const first = scene.pass(scene.clearing(format, vk.Format.undefined_))
+    const f = scene.framebuffer(first, &b, null)
+    var p = scene.pipe(first)
+    const plain = scene.pipeline(&p)
+    p.over = true
+    const over = scene.pipeline(&p)
+    p.over = false
+    p.inside = true
+    const inside = scene.pipeline(&p)
+    p.inside = false
+    p.mask = 0x2
+    const masked = scene.pipeline(&p)
+    check(number + 4, first != 0 && f != 0 && plain != 0 && over != 0 && inside != 0 && masked != 0)
+    const one = scene.rectangle(2.0, 2.0, 22.0, 20.0, 0.5, 1.0, 0.6, 0.2, 1.0, false)
+    const two = scene.rectangle(10.0, 1.0, 30.0, 12.0, 0.5, 0.0, 0.3, 0.5, 0.5, false)
+    const three = scene.rectangle(30.0, 14.0, 39.0, 23.0, 0.5, 0.4, 0.8, 0.6, 0.3, false)
+    const four = scene.rectangle(0.0, 20.0, 40.0, 24.0, 0.5, 0.5, 0.5, 0.5, 0.5, false)
+    scene.begin()
+    scene.beginPass(scene.cb, first, f, W, H, scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.8, 1.0 }, .depth = 0.0, .stencil = 0 }, vk.SubpassContents.inline_)
+    scene.use(scene.cb, plain, W, H)
+    scene.draw(scene.cb, one, 6)
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, over)
+    scene.draw(scene.cb, two, 6)
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, inside)
+    scene.draw(scene.cb, three, 6)
+    vk.cmdBindPipeline(&scene.dc, scene.cb, vk.PipelineBindPoint.graphics, masked)
+    scene.draw(scene.cb, four, 6)
+    scene.endPass()
+    scene.readBack(&b, &back, false)
+    check(number + 5, scene.submit() == vk.Result.success)
+    paint(0, 0, 40, 24, texelOf(packed565, 0.0, 0.0, 0.8, 1.0))
+    paint(2, 2, 22, 20, texelOf(packed565, 1.0, 0.6, 0.2, 1.0))
+    // two over blue and over one: half of what is there and its colour
+    paint(10, 1, 30, 12, texelOf(packed565, 0.0, 0.3, 0.9, 1.0))
+    paint(10, 2, 22, 12, texelOf(packed565, 0.5, 0.6, 0.6, 1.0))
+    // three as much as the alpha there says, its own alpha too (0 of a
+    // bit)
+    paint(30, 14, 39, 23, texelOf(packed565, 0.4, 0.8, 0.6, 0.3))
+    // four's green alone
+    var x: usize = 0
+    while x < 160 {
+        wanted[800 + x] = (wanted[800 + x] & (if packed565 { @intCast(u32, 0xF81F) } else { 0xFC1F })) | (if packed565 { step(0.5, 63) } else { step(0.5, 31) }) << 5
+        x += 1
+    }
+    check(number + 6, matches(packed565, &back, 1))
+    scene.dropPipeline(plain)
+    scene.dropPipeline(over)
+    scene.dropPipeline(inside)
+    scene.dropPipeline(masked)
+    vk.destroyFramebuffer(&scene.dc, scene.device, f, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, first, null)
+    scene.dropBuffer(&up)
+    scene.dropBuffer(&back)
+    scene.dropImage(&a)
+    scene.dropImage(&b)
+}
+
+// A depth of 16 bits drawn to, then sampled; and cleared by a transfer.
+fn depths() -> void {
+    const usage = vk.IMAGE_USAGE_TRANSFER_DST_BIT | vk.IMAGE_USAGE_SAMPLED_BIT | vk.IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+    const colour = scene.image(vk.Format.r8g8b8a8Unorm, W, H, vk.IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+    const depth = scene.image(vk.Format.d16Unorm, W, H, usage)
+    const other = scene.image(vk.Format.d16Unorm, W, H, usage)
+    const both = scene.pass(scene.clearing(colour.format, depth.format))
+    const f = scene.framebuffer(both, &colour, &depth)
+    var p = scene.pipe(both)
+    p.depthTest = true
+    p.depthWrite = true
+    p.depthCompare = vk.CompareOp.less
+    const pipe = scene.pipeline(&p)
+    check(30, colour.view != 0 && depth.view != 0 && other.view != 0 && both != 0 && f != 0 && pipe != 0)
+    scene.vertexCount = 0
+    const all = square()
+    const near = scene.rectangle(3.0, 2.0, 21.0, 19.0, 0.2, 1.0, 0.0, 0.0, 1.0, false)
+    const far = scene.rectangle(13.0, 9.0, 37.0, 23.0, 0.6, 1.0, 0.0, 0.0, 1.0, false)
+    scene.begin()
+    scene.beginPass(scene.cb, both, f, W, H, scene.Clear.{ .colour = [4]f32{ 0.0, 0.0, 0.0, 1.0 }, .depth = 0.8, .stencil = 0 }, vk.SubpassContents.inline_)
+    scene.use(scene.cb, pipe, W, H)
+    scene.draw(scene.cb, near, 6)
+    scene.draw(scene.cb, far, 6)
+    scene.endPass()
+    scene.move(&depth, vk.ImageLayout.depthStencilAttachmentOptimal, vk.ImageLayout.shaderReadOnlyOptimal, vk.PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    show(&depth, all)
+    check(31, scene.submit() == vk.Result.success)
+    scene.expect(40, 204, 0, 0, 255)
+    scene.paint(13, 9, 37, 23, 153, 0, 0, 255)
+    scene.paint(3, 2, 21, 19, 51, 0, 0, 255)
+    check(32, scene.matches(&shown, &shownBack, 1))
+    scene.begin()
+    scene.toFill(&other)
+    var range = whole(vk.IMAGE_ASPECT_DEPTH_BIT)
+    var value = vk.ClearDepthStencilValue.init()
+    value.depth = 0.4
+    vk.cmdClearDepthStencilImage(&scene.dc, scene.cb, other.handle, vk.ImageLayout.transferDstOptimal, &value, 1, unsafe { @ptrCast([*]const vk.ImageSubresourceRange, &range) })
+    scene.move(&other, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.shaderReadOnlyOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_FRAGMENT_SHADER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_SHADER_READ_BIT)
+    show(&other, all)
+    check(33, scene.submit() == vk.Result.success)
+    scene.expect(40, 102, 0, 0, 255)
+    check(34, scene.matches(&shown, &shownBack, 1))
+    scene.dropPipeline(pipe)
+    vk.destroyFramebuffer(&scene.dc, scene.device, f, null)
+    vk.destroyRenderPass(&scene.dc, scene.device, both, null)
+    scene.dropImage(&colour)
+    scene.dropImage(&depth)
+    scene.dropImage(&other)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    check(1, scene.open(arguments))
+    if scene.failed != 0 { return scene.failed }
+    check(2, scene.makeVertices(64))
+    scene.across = 40.0
+    scene.down = 24.0
+    openShown()
+    colours(vk.Format.r5g6b5UnormPack16, 10)
+    colours(vk.Format.a1r5g5b5UnormPack16, 20)
+    depths()
+    closeShown()
+    scene.dropBuffer(&scene.vertices)
+    scene.close()
+    return scene.verdict()
+}

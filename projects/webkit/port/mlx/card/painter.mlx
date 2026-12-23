@@ -10,7 +10,10 @@
 // gives it. A key's pixels do not change: a tile painted again comes under
 // another key, and where the caller says which one it was (`follow`), only
 // the rows that changed are uploaded. A surface no frame named for a while
-// goes, the one longest unnamed first when a block has no room.
+// goes, the one longest unnamed first when there is no room. The card's
+// memory is every program's: past the first two blocks, what the last few
+// frames did not name goes before another block is asked for (each frame of
+// a video is a new picture), and a block left empty is given back.
 //
 // A FRAME is recorded as its commands come: uploads into a buffer of the
 // system's memory that the card copies from, a dispatch a rectangle, and
@@ -20,7 +23,11 @@
 //
 // Every function answers whether it was done. One that was not leaves the
 // painter FAILED with its reason; the caller goes to the processor and
-// closes it. Nothing here is called by two threads at once.
+// closes it. But a picture there is no room for (`image`, `surface`: larger
+// than a block, or one more than a frame's others leave room for) and data
+// that is full (`mask`, `words`) are that frame's alone: the caller ends it
+// (`finish`) and goes on with the next. Nothing here is called by two
+// threads at once.
 const std = @import("std")
 const gpu = @import("std.gpu")
 const vk = @import("std.vulkan")
@@ -35,11 +42,20 @@ const BLOCK_WORDS: usize = 16 * 1024 * 1024
 const PAGE_WORDS: usize = 16 * 1024
 const BLOCK_PAGES: usize = BLOCK_WORDS / PAGE_WORDS
 const MOST_BLOCKS: usize = 8
+// (As many are taken before a picture is let go for another.)
+const EASY_BLOCKS: usize = 2
 const MOST_SURFACES: usize = 4096
 const PLACES: usize = 8192
 const NONE: usize = 0xFFFFFFFF
 // (Frames a surface may go unnamed.)
 const KEPT_FRAMES: u32 = 240
+// (Frames after which one goes rather than that a further block is taken:
+// a small one; a large one, from LARGE_PAGES on; and how long a block stays
+// empty, and none is asked for when there was none.)
+const SPARE_FRAMES: u32 = 8
+const SPARE_LARGE: u32 = 2
+const LARGE_PAGES: u32 = 64
+const EMPTY_FRAMES: u32 = 60
 const STAGING_BYTES: usize = 8 * 1024 * 1024
 const DATA_BYTES: usize = 2 * 1024 * 1024
 const MOST_DATA_BYTES: usize = 32 * 1024 * 1024
@@ -49,6 +65,8 @@ pub const REASON_ROOM: usize = 160
 const Block = struct {
     buffer: gpu.Buffer
     pagesFree: usize
+    // (The frame since which it is empty, when it is.)
+    empty: u32
     // (Whether each page is taken.)
     taken: [BLOCK_PAGES]u8
 }
@@ -63,6 +81,9 @@ const Surface = struct {
     // (The frame that named it last.)
     named: u32
     used: bool
+    // (Let go while a frame is recorded that may read it: gone with the
+    // next.)
+    leaves: bool
 }
 
 const Window = struct {
@@ -99,8 +120,12 @@ pub const Painter = struct {
     readback: gpu.Buffer
     blocks: [MOST_BLOCKS]*Block
     blockCount: usize
-    // (No more of them than this: the card's memory is every program's.)
+    // (No more of them than this: the card's memory is every program's; so
+    // many are taken easily; none before the frame blockAgain, when one was
+    // not to be had.)
     blockMost: usize
+    blockEasy: usize
+    blockAgain: u32
     surfaces: [MOST_SURFACES]Surface
     surfaceCount: usize
     // (Open addressing: a surface's number plus one, 0 for none.)
@@ -157,6 +182,8 @@ pub fn open(arguments: [][*]const u8, allocator: Allocator, anything: bool, reas
     painter.*.dataWanted = DATA_BYTES
     painter.*.blockCount = 0
     painter.*.blockMost = MOST_BLOCKS
+    painter.*.blockEasy = EASY_BLOCKS
+    painter.*.blockAgain = 0
     painter.*.surfaceCount = 0
     painter.*.windowCount = 0
     painter.*.frame = 1
@@ -305,6 +332,7 @@ fn dropSurface(painter: *Painter, number: usize) -> void {
         page += 1
     }
     block.*.pagesFree += @intCast(usize, surface.*.pages)
+    block.*.empty = painter.*.frame
     surface.*.used = false
 }
 
@@ -322,7 +350,7 @@ fn runIn(painter: *Painter, index: usize, pages: usize) -> usize {
 }
 
 fn addBlock(painter: *Painter) -> bool {
-    if painter.*.blockCount >= painter.*.blockMost { return false }
+    if painter.*.blockCount >= painter.*.blockMost || painter.*.frame < painter.*.blockAgain { return false }
     const memory = painter.*.allocator.alloc(@sizeOf(Block), 16)
     if memory == null { return false }
     const block = unsafe { @ptrCast(*Block, memory.?) }
@@ -330,10 +358,12 @@ fn addBlock(painter: *Painter) -> bool {
     if !gpu.createDeviceBuffer(contextOf(painter), &buffer, BLOCK_WORDS * 4) {
         if buffer.buffer != 0 { gpu.destroyBuffer(contextOf(painter), &buffer) }
         painter.*.allocator.free(memory.?, @sizeOf(Block), 16)
+        painter.*.blockAgain = painter.*.frame + EMPTY_FRAMES
         return false
     }
     block.*.buffer = buffer
     block.*.pagesFree = BLOCK_PAGES
+    block.*.empty = painter.*.frame
     var page: usize = 0
     while page < BLOCK_PAGES {
         block.*.taken[page] = 0
@@ -344,14 +374,47 @@ fn addBlock(painter: *Painter) -> bool {
     return true
 }
 
+// A block that was empty for a while given back, the last one in its place.
+// (Between two frames: nothing the card runs or is to run has it.)
+fn giveBlock(painter: *Painter) -> void {
+    var index: usize = 0
+    while index < painter.*.blockCount && (painter.*.blocks[index].*.pagesFree < BLOCK_PAGES || painter.*.blocks[index].*.empty + EMPTY_FRAMES >= painter.*.frame) { index += 1 }
+    if painter.*.blockCount < 2 || index == painter.*.blockCount { return }
+    const block = painter.*.blocks[index]
+    const last = painter.*.blockCount - 1
+    gpu.destroyBuffer(contextOf(painter), &block.*.buffer)
+    unsafe { painter.*.allocator.free(@ptrCast([*]u8, block), @sizeOf(Block), 16) }
+    painter.*.blocks[index] = painter.*.blocks[last]
+    painter.*.blockCount = last
+    var number: usize = 0
+    while number < painter.*.surfaceCount {
+        if painter.*.surfaces[number].used && painter.*.surfaces[number].block == @intCast(u32, last) { painter.*.surfaces[number].block = @intCast(u32, index) }
+        number += 1
+    }
+}
+
+// The card's memory in blocks, and that of it which surfaces have.
+pub fn takenBytes(painter: *const Painter) -> usize { return painter.*.blockCount * BLOCK_WORDS * 4 }
+
+pub fn heldBytes(painter: *const Painter) -> usize {
+    var pages: usize = 0
+    var index: usize = 0
+    while index < painter.*.blockCount {
+        pages += BLOCK_PAGES - painter.*.blocks[index].*.pagesFree
+        index += 1
+    }
+    return pages * PAGE_WORDS * 4
+}
+
 // The surface no frame has named for the longest, let go; false when this
-// frame names all of them.
-fn evict(painter: *Painter) -> bool {
+// frame names all of them. SPARE: only one that the last few did not name.
+fn evict(painter: *Painter, spare: bool) -> bool {
     var oldest = NONE
     var index: usize = 0
     while index < painter.*.surfaceCount {
         const surface = &painter.*.surfaces[index]
-        if surface.*.used && surface.*.named != painter.*.frame && (oldest == NONE || surface.*.named < painter.*.surfaces[oldest].named) { oldest = index }
+        const kept: u32 = if !spare { 0 } else if surface.*.pages >= LARGE_PAGES { SPARE_LARGE } else { SPARE_FRAMES }
+        if surface.*.used && surface.*.named + kept < painter.*.frame && (oldest == NONE || surface.*.named < painter.*.surfaces[oldest].named) { oldest = index }
         index += 1
     }
     if oldest == NONE { return false }
@@ -380,7 +443,7 @@ fn makeSurface(painter: *Painter, key: u64, width: u32, height: u32) -> usize {
     const pages = (words + PAGE_WORDS - 1) / PAGE_WORDS
     var number = freeNumber(painter)
     if number == NONE {
-        if !evict(painter) { return NONE }
+        if !evict(painter, false) { return NONE }
         number = freeNumber(painter)
     }
     var block: usize = 0
@@ -391,7 +454,8 @@ fn makeSurface(painter: *Painter, key: u64, width: u32, height: u32) -> usize {
             page = runIn(painter, block, pages)
             if page == NONE { block += 1 }
         }
-        if page == NONE && !addBlock(painter) && !evict(painter) { return NONE }
+        if page != NONE || (painter.*.blockCount < painter.*.blockEasy && addBlock(painter)) || evict(painter, true) || addBlock(painter) || evict(painter, false) { continue }
+        return NONE
     }
     const taken = painter.*.blocks[block]
     var k: usize = 0
@@ -400,7 +464,7 @@ fn makeSurface(painter: *Painter, key: u64, width: u32, height: u32) -> usize {
         k += 1
     }
     taken.*.pagesFree -= pages
-    painter.*.surfaces[number] = Surface.{ .key = key, .block = @intCast(u32, block), .page = @intCast(u32, page), .pages = @intCast(u32, pages), .width = width, .height = height, .named = painter.*.frame, .used = true }
+    painter.*.surfaces[number] = Surface.{ .key = key, .block = @intCast(u32, block), .page = @intCast(u32, page), .pages = @intCast(u32, pages), .width = width, .height = height, .named = painter.*.frame, .used = true, .leaves = false }
     putPlace(painter, number)
     return number
 }
@@ -434,9 +498,10 @@ pub fn begin(painter: *Painter) -> bool {
     var index: usize = 0
     while index < painter.*.surfaceCount {
         const surface = &painter.*.surfaces[index]
-        if surface.*.used && surface.*.named + KEPT_FRAMES < painter.*.frame { dropSurface(painter, index) }
+        if surface.*.used && (surface.*.leaves || surface.*.named + KEPT_FRAMES < painter.*.frame) { dropSurface(painter, index) }
         index += 1
     }
+    giveBlock(painter)
     return start(painter)
 }
 
@@ -507,15 +572,15 @@ fn upload(painter: *Painter, number: usize, top: u32, bottom: u32, pixels: usize
 // frame then).
 pub fn has(painter: *Painter, key: u64, width: u32, height: u32) -> bool { return named(painter, key, width, height) != NONE }
 
-// The picture KEY, uploaded unless it is there.
+// The picture KEY, uploaded unless it is there. (False with the painter as
+// good as before: no room for it.)
 pub fn image(painter: *Painter, key: u64, width: u32, height: u32, pixels: usize, stride: usize) -> bool {
     if !begin(painter) { return false }
     if named(painter, key, width, height) != NONE { return true }
     const old = find(painter, key)
     if old != NONE { dropSurface(painter, old) }
     const number = makeSurface(painter, key, width, height)
-    if number == NONE { return fail(painter, "the card has no memory for the page's pictures") }
-    return upload(painter, number, 0, height, pixels, stride)
+    return number != NONE && upload(painter, number, 0, height, pixels, stride)
 }
 
 // The picture KEY, which is the picture BEFORE with other rows from TOP to
@@ -533,24 +598,20 @@ pub fn follow(painter: *Painter, before: u64, key: u64, width: u32, height: u32,
 }
 
 // A surface the card paints, KEY, of WIDTH x HEIGHT pixels: 1 when it was
-// there (with what was painted into it), 2 when it is new, 0 when it could
-// not be made.
+// there (with what was painted into it), 2 when it is new, 0 when there is
+// no room for it (the painter is as good as before) or it failed.
 pub fn surface(painter: *Painter, key: u64, width: u32, height: u32) -> u32 {
     if !begin(painter) { return 0 }
     if named(painter, key, width, height) != NONE { return 1 }
     const old = find(painter, key)
     if old != NONE { dropSurface(painter, old) }
-    if makeSurface(painter, key, width, height) == NONE {
-        _ = fail(painter, "the card has no memory for the page's pictures")
-        return 0
-    }
-    return 2
+    return if makeSurface(painter, key, width, height) == NONE { 0 } else { 2 }
 }
 
 pub fn forget(painter: *Painter, key: u64) -> void {
     const number = find(painter, key)
-    // (A frame being recorded may read it: gone when no frame names it.)
-    if number != NONE && !painter.*.recording { dropSurface(painter, number) }
+    if number == NONE { return }
+    if painter.*.recording { painter.*.surfaces[number].leaves = true } else { dropSurface(painter, number) }
 }
 
 fn seen(painter: *Painter) -> void {
@@ -583,8 +644,9 @@ pub const Box = struct {
     height: i32
 }
 
+// (Without the sum of a corner and a size: a corner is any i32.)
 fn within(box: Box, width: u32, height: u32) -> bool {
-    return box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 && box.width <= 16384 && box.height <= 16384 && box.x + box.width <= @intCast(i32, width) && box.y + box.height <= @intCast(i32, height)
+    return box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 && box.width <= 16384 && box.height <= 16384 && box.x <= @intCast(i32, width) - box.width && box.y <= @intCast(i32, height) - box.height
 }
 
 // The pixels of BOX in the surface TARGET from the picture SOURCE at

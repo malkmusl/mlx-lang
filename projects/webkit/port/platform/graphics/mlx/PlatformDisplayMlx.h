@@ -45,6 +45,10 @@ bool mlxGPUPaintingWanted();
 // every page's compositor goes on on the CPU. Any thread.
 void mlxGiveUpGPU(const char* reason);
 
+// A line about the GPU on standard error, and in the system's log where it
+// has one for its programs (brixOS's kernel log): what is said once.
+void mlxSayOfGPU(const char* line);
+
 // Why it was given up; null while it was not.
 const char* mlxGPUGivenUp();
 

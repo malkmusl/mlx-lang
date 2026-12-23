@@ -2476,15 +2476,14 @@ asked of the processor once (`machine.has`): `WORDS` every x86-64 has,
 and on other processors, the Mlx code runs, with the same results.
 `machine.limit` turns features off, for tests.
 
-Mlx has no inline assembly. The functions are written in
-`tools/crypto/*.s`; `tools/crypto/generate.py` writes their bytes into
-`std/src/crypto/x86_64/*.mlx` as string literals, which a program keeps
-beside its code, in memory that may be read and run and not written, and
-they are called where they lie. GNU as is needed only to change them, not
-to build anything; `tools/check_crypto.sh` compares what is checked in
-with its sources. They work on memory of std.crypto.machine's own (eight
-areas of 12 KiB, `take` and `give`, wiped when they are given back), and a
-thread that finds none free yields until one is.
+The functions are in `std/src/crypto/x86_64/*.mlx`: Mlx functions whose
+text is [`@asm`](assembly.md), one instruction after another as they were
+worked out, with their macros and tables. They work on their caller's
+numbers where these lie. The curves' computations, whose points and tables
+are more than a function's frame holds, have them in memory of
+std.crypto.machine's own (eight areas of 12 KiB, `take` and `give`, wiped
+when they are given back), and a thread that finds none free yields until
+one is.
 
 What is done with a secret takes the same steps and reads the same memory
 whatever the secret is, in both (AES without the processor's instructions

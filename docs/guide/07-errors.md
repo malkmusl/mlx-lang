@@ -107,6 +107,11 @@ pub fn main() !void {
 
 (`tests/46_error_union_abi_runtime.mlx`)
 
+A plain `T` where a `!T` is wanted is its success, in a `return` and also
+in a declaration, an argument or a branch: `const e: Failure!u32 = 3`,
+`return if cached { 6 } else { read() }`
+(`tests/897_wide_branch_values_runtime.mlx`).
+
 ## Named error sets
 
 An `error { ... }` declaration defines a named set of error values. A

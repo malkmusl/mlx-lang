@@ -92,10 +92,21 @@ fn analyzeBinding(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Al
     try sema.node_types.put(node_idx, declared_type);
     if (node.tag == .const_decl) {
         if (sema.type_values.get(init_node)) |type_value| try sema.type_values.put(node_idx, type_value);
-        if (sema.const_values.get(init_node)) |const_value| try sema.const_values.put(node_idx, const_value);
+        // (A constant value is an integer's bits: a float's, `const x: f32 =
+        // 3`, has its storage and is lowered as the float.)
+        if (!holdsFloat(sema, declared_type)) {
+            if (sema.const_values.get(init_node)) |const_value| try sema.const_values.put(node_idx, const_value);
+        }
         if (sema.module_values.get(init_node)) |module_value| try sema.module_values.put(node_idx, module_value);
     }
     return declared_type;
+}
+
+/// `f32`, `f64`, an optional of one.
+fn holdsFloat(sema: anytype, type_id: Type.Id) bool {
+    const value = sema.type_pool.get(type_id);
+    if (value.data == .optional) return holdsFloat(sema, value.data.optional.child_type);
+    return value.isFloat();
 }
 
 fn analyzeFunctionPrototype(sema: anytype, node_idx: Node.Index, scope: *Scope) std.mem.Allocator.Error!Type.Id {

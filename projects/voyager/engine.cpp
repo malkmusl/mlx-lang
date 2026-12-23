@@ -22,9 +22,10 @@
 // selection's text and pasting, each tab's title, URL and loading,
 // reloading and stopping, the desktop's colour scheme (dark: the Pages'
 // dark appearance, so `prefers-color-scheme: dark` matches and a page that
-// allows it is drawn dark, the theme's controls too, and a page without a
-// dark design of its own is painted dark: the port's forced dark mode,
-// MlxDarkMode.h). Its internal pages are the voyager: scheme (the port's
+// allows it is drawn dark, the theme's controls too, and what a page has
+// light all the same is painted dark: the port's forced dark mode,
+// MlxDarkMode.h, but on the sites voyager.conf leaves as they are,
+// voyager_site_dark). Its internal pages are the voyager: scheme (the port's
 // MlxSchemeHandler: no web page can reach them): voyager://, voyager://about
 // and voyager://version, made by pages.mlx (voyager_page) from the facts
 // gathered here; voyager://about/icon.png is the icon the build put in
@@ -67,6 +68,7 @@
 #include "LocalFrameView.h"
 #include "NavigationAction.h"
 #include "WindowFeatures.h"
+#include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
 #include "Page.h"
 #include "PageConfiguration.h"
@@ -177,6 +179,11 @@ struct VoyagerEngine {
     void (*reload)(Engine*, int tab);
     void (*stop)(Engine*, int tab);
     int (*loading)(Engine*, int tab);
+    // The desktop's scheme (bit 0: dark) and whether sites are painted
+    // dark (bit 1), which voyager_site_dark says of each: again when what
+    // it says changed. A tab's darkness: 0 nothing to darken, 1 darkened,
+    // 2 left as it is for its site's sake, 3 painted in forced dark with
+    // nothing in it changed.
     void (*setDark)(Engine*, int dark);
     int (*forcedDark)(Engine*, int tab);
     // A page's file chooser waiting (<input type=file>): what it accepts
@@ -225,6 +232,7 @@ constexpr int pointerRelease = 2;
 
 struct Tab;
 Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
+void keepDark(Engine&, Tab&);
 
 // The chrome client of a tab: its layers are its compositor's (the tab's
 // MlxLayerTreeHost: the layer factory, the root layer, the rendering
@@ -233,8 +241,9 @@ Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 // dispatchCreatePage) is a new tab, shown.
 class VoyagerChromeClient final : public EmptyChromeClient {
 public:
-    VoyagerChromeClient(Engine& engine, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
+    VoyagerChromeClient(Engine& engine, Tab& tab, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
         : m_engine(engine)
+        , m_tab(tab)
         , m_dirty(dirty)
         , m_page(page)
         , m_host(host)
@@ -266,8 +275,12 @@ private:
     // asks for one when it is shown.
     void triggerRenderingUpdate() final
     {
-        if (m_host && m_page && m_page->isVisible())
-            m_host->triggerRenderingUpdate();
+        if (!m_host || !m_page || !m_page->isVisible())
+            return;
+        // (Each update paints as its page is to be painted: one committed
+        // since the last is known before its first pixel.)
+        keepDark(m_engine, m_tab);
+        m_host->triggerRenderingUpdate();
     }
     void ensureScrollbarsController(Page& page, ScrollableArea& area, bool update) const final
     {
@@ -279,6 +292,7 @@ private:
     RefPtr<ScrollingCoordinator> createScrollingCoordinator(Page& page) const final { return MlxLayerTreeHost::createScrollingCoordinator(page); }
 
     Engine& m_engine;
+    Tab& m_tab;
     bool& m_dirty;
     RefPtr<Page>& m_page;
     std::unique_ptr<MlxLayerTreeHost>& m_host;
@@ -468,10 +482,13 @@ struct Tab {
     IntPoint lastPressPosition;
     MouseButton pressedButton { MouseButton::None };
     MonotonicTime lastUpdate;
-    // isForcedDark's last answer, for which document and when (the page's
-    // style sheets are walked again at most every 250 ms).
-    const void* darkDesignDocument { nullptr };
-    MonotonicTime darkDesignCheckedAt;
+    // mayDarken's last answers, for which document, by which of
+    // voyager.conf's rules (Engine::darkRules) and when (the page's own
+    // word is looked for again at most every 250 ms).
+    std::optional<ScriptExecutionContextIdentifier> darkDocument;
+    unsigned darkRules { 0 };
+    MonotonicTime darkCheckedAt;
+    bool darkSite { false };
     bool darkDesign { false };
     // A link pressed with the middle button or Ctrl: opened in a tab
     // behind on the release (the page sees neither).
@@ -491,9 +508,10 @@ struct Engine {
     Vector<int> raised;
     IntSize size;
     bool dark { false };
-    // Forced dark allowed (voyager.conf's force-dark): a page without a
-    // dark design of its own painted dark on a dark desktop.
+    // Forced dark allowed: a page painted dark on a dark desktop, where
+    // voyager.conf has its site so; how often its rules came.
     bool forceDark { false };
+    unsigned darkRules { 0 };
     // VOYAGER_TRACE in the environment: each event on standard error.
     bool trace { false };
     // Composited (each tab's MlxLayerTreeHost); --no-compositing: each
@@ -597,7 +615,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     Tab* tab = owned.get();
     tab->id = engine.nextId++;
     auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
-    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, tab->dirty, tab->page, tab->host);
+    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, *tab, tab->dirty, tab->page, tab->host);
     configuration.editorClient = makeUniqueRef<VoyagerEditorClient>();
     // The profile's: the cookie jar, web sockets, web storage, IndexedDB.
     MlxProfile::configure(configuration);
@@ -785,6 +803,9 @@ void engineClose(Engine* engine, int id)
     tab->page = nullptr;
     tab->host = nullptr;
     engine->tabs.remove(id);
+    // (Its pictures' dark copies too: another tab's are made again when it
+    // paints anew.)
+    mlxDarkImagesForget();
 }
 
 // The tab shown: the one painted, given the events, active and focused.
@@ -854,8 +875,6 @@ void engineResize(Engine* engine, int width, int height)
     }
 }
 
-bool isForcedDark(Engine*, Tab*);
-
 // One turn of WebCore's loop (timers, loads, tasks: every tab's); 1 when
 // the compositor of the tab shown has a frame to show. (Each page's
 // rendering update runs on the frame clock: its compositor's
@@ -895,7 +914,7 @@ int engineCycle(Engine* engine)
     Tab* shown = engine->shown;
     if (!shown)
         return 0;
-    shown->host->setForcedDark(isForcedDark(engine, shown));
+    keepDark(*engine, *shown);
     auto now = MonotonicTime::now();
     if (engine->trace && now - engine->lastTrace >= 500_ms) {
         unsigned paints = shown->host->paints();
@@ -948,23 +967,54 @@ int engineDamage(Engine* engine, int* rects, int capacity)
     return count;
 }
 
-// Whether the tab is painted in forced dark: forced dark allowed
-// (voyager.conf's force-dark), the desktop dark, its page without a dark
-// design of its own.
-bool isForcedDark(Engine* engine, Tab* tab)
+// A tab's darkness, as the window is told (VoyagerEngine's forcedDark).
+enum class Darkness : int { None, Darkened, Left, Unchanged };
+
+extern "C" uint32_t voyager_site_dark(const char* url);
+
+// Whether the tab's page is painted in forced dark, and if not, whether
+// that is its site's (Left): the desktop is dark, the page is not one of
+// Voyager's own (which have their dark design) and does not say that it is
+// only light (mlxPageHasDarkDesign), and voyager.conf does not leave its
+// site as it is.
+Darkness mayDarken(const Engine& engine, Tab& tab)
 {
-    if (!engine->dark || !engine->forceDark || !tab)
-        return false;
-    RefPtr document = tab->frame->document();
-    if (!document)
-        return false;
+    RefPtr document = tab.frame ? tab.frame->document() : nullptr;
+    if (!engine.dark || !engine.forceDark || !document || document->url().protocolIs("voyager"_s))
+        return Darkness::None;
     auto now = MonotonicTime::now();
-    if (tab->darkDesignDocument != document.get() || now - tab->darkDesignCheckedAt >= 250_ms) {
-        tab->darkDesignDocument = document.get();
-        tab->darkDesignCheckedAt = now;
-        tab->darkDesign = mlxPageHasDarkDesign(*document);
+    bool another = tab.darkDocument != document->identifier();
+    if (another || tab.darkRules != engine.darkRules) {
+        tab.darkRules = engine.darkRules;
+        tab.darkSite = voyager_site_dark(document->url().string().utf8().data());
     }
-    return !tab->darkDesign;
+    if (another || now - tab.darkCheckedAt >= 250_ms) {
+        tab.darkDocument = document->identifier();
+        tab.darkCheckedAt = now;
+        tab.darkDesign = mlxPageHasDarkDesign(*document);
+    }
+    if (tab.darkDesign)
+        return Darkness::None;
+    return tab.darkSite ? Darkness::Darkened : Darkness::Left;
+}
+
+bool isForcedDark(const Engine& engine, Tab& tab) { return mayDarken(engine, tab) == Darkness::Darkened; }
+
+// What is seen where no page is yet: a new tab, one that waits for its
+// page, the window's part a resize brought before the page is laid out
+// for it. Dark on a dark desktop, whatever the page will be.
+uint32_t groundOf(const Engine& engine)
+{
+    return engine.dark ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : 0xFFFFFFFF;
+}
+
+// The tab's compositor told how its page is painted now.
+void keepDark(Engine& engine, Tab& tab)
+{
+    if (!tab.host)
+        return;
+    tab.host->setGround(groundOf(engine));
+    tab.host->setForcedDark(isForcedDark(engine, tab));
 }
 
 // --no-compositing: the view painted whole into the window's pixels on
@@ -980,7 +1030,7 @@ void paintWhole(Engine* engine, Tab* tab, uint32_t* pixels, int width, int heigh
     auto surface = SkSurfaces::WrapPixels(info, pixels, static_cast<size_t>(stride) * sizeof(uint32_t));
     if (!surface)
         return;
-    if (isForcedDark(engine, tab)) {
+    if (isForcedDark(*engine, *tab)) {
         surface->getCanvas()->clear(mlxForcedDarkColor(SkColors::kWhite));
         MlxDarkModeCanvas dark(*surface->getCanvas());
         GraphicsContextSkia context(dark, RenderingMode::Unaccelerated, RenderingPurpose::DOM);
@@ -1021,7 +1071,7 @@ void enginePaint(Engine* engine, uint32_t* pixels, int width, int height, int st
         engine->paintedSize = IntSize(width, height);
         return;
     }
-    uint32_t background = isForcedDark(engine, tab) ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : 0xFFFFFFFF;
+    uint32_t background = groundOf(*engine);
     for (int y = 0; y < height; ++y) {
         for (int x = 0; x < width; ++x)
             pixels[static_cast<size_t>(y) * stride + x] = background;
@@ -1225,9 +1275,10 @@ int engineLoading(Engine* engine, int id)
 }
 
 // The desktop's scheme (bit 0: dark) and whether forced dark is allowed
-// (bit 1): every page's appearance follows the scheme at once (its media
-// queries evaluated again, its styles and the view's background resolved
-// again), no reload.
+// (bit 1), by rules that may be others now: every page's appearance
+// follows the scheme at once (its media queries evaluated again, its
+// styles and the view's background resolved again), and what it is painted
+// like, no reload.
 void engineSetDark(Engine* engine, int scheme)
 {
     bool dark = scheme & 1;
@@ -1241,17 +1292,28 @@ void engineSetDark(Engine* engine, int scheme)
     bool schemeChanged = dark != engine->dark;
     engine->dark = dark;
     engine->forceDark = forceDark;
+    ++engine->darkRules;
+    if (!dark)
+        mlxDarkImagesForget();
     for (auto& tab : engine->tabs.values()) {
         if (schemeChanged)
             tab->page->setUseColorAppearance(dark, false);
+        keepDark(*engine, *tab);
         tab->dirty = true;
     }
 }
 
-// 1 when the tab is painted in forced dark now.
 int engineForcedDark(Engine* engine, int id)
 {
-    return isForcedDark(engine, tabOf(engine, id)) ? 1 : 0;
+    Tab* tab = tabOf(engine, id);
+    if (!tab)
+        return 0;
+    auto darkness = mayDarken(*engine, *tab);
+    // (The share is of the whole page, long as it is: a card on a dark page
+    // is reason enough for a moon, a white hairline is none.)
+    if (darkness == Darkness::Darkened && tab->host && tab->host->darkPage().darkened() < 0.002f)
+        darkness = Darkness::Unchanged;
+    return static_cast<int>(darkness);
 }
 
 char* engineChooser(Engine* engine, int* multiple)

@@ -46,6 +46,10 @@ pub const Fixup = struct {
     targetPointer: [*]const u8
     targetLength: usize
     targetHash: usize
+    // Added to the target's address. (0 but for a reference of an @asm's
+    // text, addAssemblyFixup: `%[K]+16(%rip)`, and the bytes the
+    // instruction has after the field.)
+    addend: i64
 }
 
 pub const SymbolEntry = struct {
@@ -460,11 +464,77 @@ pub fn addFixup(enc: *Encoder, kind: FixupKind, target_ptr: [*]const u8, target_
         .targetPointer = target_ptr,
         .targetLength = target_len,
         .targetHash = hashName(target_ptr, target_len),
+        .addend = 0,
     }
     unsafe {
         const appended = vector.Vector.appendAt(enc.*.fixups, @ptrCast([*]const u8, &fixup))
     }
     emitImm32(enc, 0)
+}
+
+// The fixup of the four bytes at `offset`, already emitted (an @asm's
+// text, appendBytes): the address of the code symbol `target` plus
+// `addend`, from the end of the four bytes.
+pub fn addAssemblyFixup(enc: *Encoder, kind: FixupKind, offset: usize, target_ptr: [*]const u8, target_len: usize, addend: i64) -> void {
+    const fixup = Fixup.{
+        .kind = kind,
+        .patchOffset = offset,
+        .targetPointer = target_ptr,
+        .targetLength = target_len,
+        .targetHash = hashName(target_ptr, target_len),
+        .addend = addend,
+    }
+    unsafe { const appended = vector.Vector.appendAt(enc.*.fixups, @ptrCast([*]const u8, &fixup)) }
+}
+
+// The same for the place `data_offset` of the data area.
+pub fn addAssemblyDataFixup(enc: *Encoder, offset: usize, data_offset: usize, addend: i64) -> void {
+    var name: [*]const u8 = undefined
+    unsafe { name = @ptrCast([*]const u8, "(data area)") }
+    const fixup = Fixup.{ .kind = FixupKind.data_rel32, .patchOffset = offset, .targetPointer = name, .targetLength = 11, .targetHash = data_offset, .addend = addend }
+    unsafe { const appended = vector.Vector.appendAt(enc.*.fixups, @ptrCast([*]const u8, &fixup)) }
+}
+
+// Nothing the encoder holds of the registers, the flags or the frame's
+// words is true any more here: an @asm's text ran.
+pub fn forgetEverything(enc: *Encoder) -> void {
+    enc.*.raxStackSlot = 0
+    forgetXmm(enc)
+    forgetFlags(enc)
+    enc.*.forwardBarrier = enc.*.buf.*.length
+}
+
+// setcc byte [rbp - rbp_offset] for the condition's number, no register
+// changed.
+pub fn emitSetccMem(enc: *Encoder, condition: usize, rbp_offset: i32) -> void {
+    emit3(enc, 0x0F, @intCast(u8, 0x90 + condition), target.encodeModRm(2, 0, target.lo3(target.Register.rbp)))
+    emitImm32(enc, 0 - rbp_offset)
+}
+
+// `count` bytes of no-operations, the longest first (Intel SDM, NOP: the
+// recommended forms of 1 to 9 bytes).
+pub fn emitNoOperations(enc: *Encoder, count: usize) -> void {
+    const forms = [45]u8{
+        0x90,
+        0x66, 0x90,
+        0x0F, 0x1F, 0x00,
+        0x0F, 0x1F, 0x40, 0x00,
+        0x0F, 0x1F, 0x44, 0x00, 0x00,
+        0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00,
+        0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x66, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+    }
+    var left = count
+    while left > 0 {
+        const length = if left > 9 { 9 } else { left }
+        var at: usize = 0
+        while at < length {
+            emit1(enc, forms[length * (length - 1) / 2 + at])
+            at += 1
+        }
+        left -= length
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -514,7 +584,7 @@ pub fn applyFixups(enc: *Encoder) -> bool {
                 }
                 const target_pos = found.1
                 const after_fixup = fixup_ptr.*.patchOffset + 4
-                const distance = @intCast(i64, target_pos) - @intCast(i64, after_fixup)
+                const distance = @intCast(i64, target_pos) + fixup_ptr.*.addend - @intCast(i64, after_fixup)
                 // (A distance beyond rel32's reach is refused, not wrapped.)
                 if !fitsRel32(distance) {
                     enc.*.unresolvedFixup = i
@@ -858,7 +928,9 @@ pub fn emitMovXmmMem(enc: *Encoder, xmm: usize, rbp_offset: i32, bits: usize) ->
     if xmm < 8 { holdXmm(enc, rbp_offset, xmm, bits) }
 }
 
-fn emitMovXmmMemUncached(enc: *Encoder, xmm: usize, rbp_offset: i32, bits: usize) -> void {
+// (Public for an @asm's operands: no copy is held in another register,
+// which may be an operand's too. The caller forgets what was held.)
+pub fn emitMovXmmMemUncached(enc: *Encoder, xmm: usize, rbp_offset: i32, bits: usize) -> void {
     emit1(enc, if bits == 32 { 0xF3 } else { 0xF2 })
     if xmm >= 8 { emit1(enc, target.encodeRex(false, true, false, false)) }
     const disp = 0 - rbp_offset
@@ -870,6 +942,13 @@ fn emitMovXmmMemUncached(enc: *Encoder, xmm: usize, rbp_offset: i32, bits: usize
 }
 
 pub fn emitMovMemXmm(enc: *Encoder, rbp_offset: i32, xmm: usize, bits: usize) -> void {
+    emitMovMemXmmUncached(enc, rbp_offset, xmm, bits)
+    if xmm < 8 { holdXmm(enc, rbp_offset, xmm, bits) }
+}
+
+// (Public for an @asm's results: a copy held in another register would
+// take the place of a result that is not stored yet.)
+pub fn emitMovMemXmmUncached(enc: *Encoder, rbp_offset: i32, xmm: usize, bits: usize) -> void {
     if enc.*.raxStackSlot == rbp_offset { enc.*.raxStackSlot = 0 }
     forgetXmmSlot(enc, rbp_offset)
     emit1(enc, if bits == 32 { 0xF3 } else { 0xF2 })
@@ -880,7 +959,6 @@ pub fn emitMovMemXmm(enc: *Encoder, rbp_offset: i32, xmm: usize, bits: usize) ->
     emit2(enc, 0x0F, 0x11)
     emit1(enc, target.encodeModRm(mod, @intCast(u8, xmm & 7), target.lo3(target.Register.rbp)))
     if is_short { emit1(enc, @bitCast(u8, @intCast(i8, disp))) } else { emitImm32(enc, disp) }
-    if xmm < 8 { holdXmm(enc, rbp_offset, xmm, bits) }
 }
 
 // xorps xmm, xmm: the float 0 of either width.
@@ -1624,6 +1702,13 @@ pub fn emitCqo(enc: *Encoder) -> void {
     emit2(enc, 0x48, 0x99)
 }
 
+// mul r64: rdx:rax = rax * factor, unsigned; the carry and the overflow
+// flag set when rdx is not 0 (F7 /4).
+pub fn emitMultiplyWide(enc: *Encoder, factor: target.Register) -> void {
+    enc.*.raxStackSlot = 0
+    emit3(enc, target.encodeRex(true, false, false, target.needsRex(factor)), 0xF7, target.encodeModRm(3, 4, target.lo3(factor)))
+}
+
 pub fn emitDivide(enc: *Encoder, divisor: target.Register, signed: bool) -> void {
     enc.*.raxStackSlot = 0
     emit3(enc, target.encodeRex(true, false, false, target.needsRex(divisor)), 0xF7, target.encodeModRm(3, if signed { 7 } else { 6 }, target.lo3(divisor)))
@@ -1843,6 +1928,14 @@ pub fn emitSyscall(enc: *Encoder) -> void {
 
 pub fn emitTrap(enc: *Encoder) -> void {
     emit2(enc, 0x0F, 0x0B)
+}
+
+// A trap that says why (lir.TRAP_OVERFLOW, 1 to 7): ud1 with the reason
+// as its operand byte's register (0F B9 C0+reason), an invalid opcode as
+// ud2 is; std.crash and the kernel's report read the reason back from
+// the three bytes at the place the processor stopped.
+pub fn emitTrapReason(enc: *Encoder, reason: usize) -> void {
+    emit3(enc, 0x0F, 0xB9, @intCast(u8, 0xC0 | (reason & 7)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2231,7 +2324,7 @@ fn addDataFixup(enc: *Encoder, data_offset: usize) -> void {
     var name: [*]const u8 = undefined
     unsafe { name = @ptrCast([*]const u8, "__mlx_data") }
     // targetHash carries the byte offset inside the data area.
-    const fixup = Fixup.{ .kind = FixupKind.data_rel32, .patchOffset = offset, .targetPointer = name, .targetLength = 10, .targetHash = data_offset }
+    const fixup = Fixup.{ .kind = FixupKind.data_rel32, .patchOffset = offset, .targetPointer = name, .targetLength = 10, .targetHash = data_offset, .addend = 0 }
     unsafe { const appended = vector.Vector.appendAt(enc.*.fixups, @ptrCast([*]const u8, &fixup)) }
     emitImm32(enc, 0)
 }
@@ -2321,7 +2414,7 @@ fn linkDistance(enc: *Encoder, fixup: *Fixup, got_offset: usize, data_offset: us
     } else {
         return -> (false, 0)
     }
-    return -> (true, @intCast(i64, destination) - @intCast(i64, fixup.*.patchOffset + 4))
+    return -> (true, @intCast(i64, destination) + fixup.*.addend - @intCast(i64, fixup.*.patchOffset + 4))
 }
 
 // Whether every fixup applyLinkFixups would resolve with these places is
