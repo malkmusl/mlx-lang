@@ -37,9 +37,8 @@
 #   voyager  Voyager started from the launcher inside that session; its
 #            start page is loaded
 #   page     tone.html, typed into the address bar: the title says
-#            tone:playing and then tone:ended:N with N from 3 to 6; the
-#            screen's picture taken at tone:playing shows the page green,
-#            as it is while the video plays
+#            tone:playing and then tone:ended:N with N from 3 to 6; a
+#            picture of the screen taken between the two shows the video
 #   bus      Voyager, which asks the session's bus for the sound server,
 #            reaches a bus of the session's own (a line of that bus's log
 #            on the serial line names voyager) and not the system's
@@ -92,6 +91,9 @@ person=brix
 password=brix
 runtime=/temporary/users/1000
 system_bus_log=/temporary/logs/ipcd.log
+# The greeter's compositor logs in the greeter's own directory (the serial
+# line names the file: "kepler: logging to ...").
+greeter_log=/temporary/users/greeter/.config/mlx/compositor.log
 # What Voyager is started with, in its entry's Exec line.
 variables="VOYAGER_TRACE=1 MLX_TRACE_MEDIA=1 JSC_usePollingTraps=true MLX_COMPOSITING=cpu"
 
@@ -257,9 +259,13 @@ part_session() {
         sleep 0.1
     done
     await '^login: greeter started$' 60 || { seen="no greeter: $(last '^login: \|^impulse: ')"; return 1; }
-    # The greeter takes keys once it is on the bus (the system's, whose
-    # log is a file), and its field has them a moment later: nothing says
-    # when.
+    # The password is typed once the greeter can take it: it is on the bus
+    # (the system's, whose log is a file), and its compositor has given its
+    # window the keyboard, which that compositor's log (a file as well) says
+    # with "focus: " and the window's title, "Login" or "Anmeldung". The
+    # password's field has the focus before the greeter takes its first
+    # event (projects/desktop/greeter/main.mlx), so the keys from then on
+    # are the password's.
     local tries=0
     while true; do
         run bus.txt "cat $system_bus_log" || { seen="the serial shell does not answer: $(last '.')"; return 1; }
@@ -267,7 +273,13 @@ part_session() {
         (( ++tries < 100 )) || { seen="the greeter is not on the system's bus: $(joined < "$work/bus.txt")"; return 1; }
         sleep 0.2
     done
-    sleep 1
+    deadline=$(( SECONDS + 20 ))
+    while true; do
+        run greeter.txt "cat $greeter_log" || { seen="the serial shell does not answer: $(last '.')"; return 1; }
+        grep -q '^focus: \(Login\|Anmeldung\)$' "$work/greeter.txt" && break
+        (( SECONDS < deadline )) || { seen="the greeter's window did not get the keyboard; its compositor's log ($greeter_log) ends: $(tail -n 3 "$work/greeter.txt" | joined)"; return 1; }
+        sleep 0.2
+    done
     keys "$password"
     monitor "sendkey ret 30"
     await '^login: session started$' 30 || { seen="no session after the password: $(last '^login: ')"; return 1; }
@@ -286,9 +298,11 @@ part_voyager() {
     monitor "sendkey ret 30"
     await '^voyager: tab [0-9]* loaded: voyager://about' 60 || { seen="no loaded start page: $(last '^voyager: \|^map: \|^focus: \|^rights: ')"; return 1; }
 }
-# The screen as QEMU dumped it at tone:playing (a PPM: its pixels are
-# read as they are) written as $work/playing.png; prints how many of its
-# pixels are the page's green, nothing when there is no whole picture.
+# The screen as QEMU dumped it while the title said tone:playing (a PPM:
+# its pixels are read as they are) written as $work/playing.png; prints
+# how many of its pixels are the magenta of the video's test picture
+# (ffmpeg's testsrc, with a bar of it: some 9000 pixels, and nothing else
+# on the screen has the color), nothing when there is no whole picture.
 picture() {
     python3 -I - "$work/playing.ppm" "$work/playing.png" <<'PY' 2> /dev/null || true
 import struct, sys, zlib
@@ -299,7 +313,7 @@ assert len(pixels) >= width * height * 3
 rows = b"".join(b"\x00" + pixels[y * width * 3:(y + 1) * width * 3] for y in range(height))
 def chunk(kind, body): return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xffffffff)
 open(sys.argv[2], "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows, 6)) + chunk(b"IEND", b""))
-print(sum(1 for i in range(0, width * height * 3, 3) if pixels[i] < 48 and 160 < pixels[i + 1] < 224 and pixels[i + 2] < 48))
+print(sum(1 for i in range(0, width * height * 3, 3) if pixels[i] > 180 and pixels[i + 1] < 80 and pixels[i + 2] > 180))
 PY
 }
 part_page() {
@@ -311,28 +325,38 @@ part_page() {
         seen="no tone:playing after $url was typed: $(last '^voyager: title \|^voyager: url \|^voyager: tab [0-9]* \(loaded\|failed\): \|^media: '); the server: $(tail -n 2 "$work/server.txt" | joined)"
         return 1
     fi
-    # The picture, at once: the video is four seconds long.
-    monitor "screendump $work/playing.ppm"
-    if ! await '^voyager: title tone:\(ended\|error\):[0-9]*$' 15; then
+    # The picture, at once: the video is four seconds long. It is taken
+    # again until it shows the video or the video is over, so that a FAIL
+    # speaks of the four seconds and not of one moment. (The page's
+    # background, green while the video plays, is not asked for: in some
+    # runs, seen with the host busy, Voyager leaves it white until the
+    # end.)
+    local shown shots=0 over='^voyager: title tone:\(ended\|error\):[0-9]*$' deadline=$(( SECONDS + 15 ))
+    while true; do
+        rm -f "$work/playing.ppm"
+        monitor "screendump $work/playing.ppm"
+        shown=$(picture)
+        shots=$(( shots + 1 ))
+        [[ -z $shown ]] || (( shown < 5000 )) || break
+        if output | to_end grep -a -q "$over" || (( SECONDS >= deadline )) || ! alive; then break; fi
+    done
+    if ! await "$over" $(( deadline > SECONDS ? deadline - SECONDS : 0 )); then
         seen="the video did not end: $(last '^voyager: title \|^media: ')"
         return 1
     fi
     local title seconds
-    title=$(output | grep -a '^voyager: title tone:\(ended\|error\):[0-9]*$' | to_end head -n 1)
+    title=$(output | grep -a "$over" | to_end head -n 1)
     seconds=${title##*:}
     if [[ $title != "voyager: title tone:ended:"* ]] || (( seconds < 3 || seconds > 6 )); then
         seen="$title (the video is 4 s long): $(last '^media: ')"
         return 1
     fi
-    # While the video plays the page is green (#00c000), blue after.
-    local green
-    green=$(picture)
-    if [[ -z $green ]]; then
-        seen="no picture of the screen at tone:playing (the monitor's screendump wrote none that can be read)"
+    if [[ -z $shown ]]; then
+        seen="no picture of the screen while the title said tone:playing (the monitor's screendump wrote none that can be read)"
         return 1
     fi
-    if (( green < 50000 )); then
-        seen="the picture taken at tone:playing does not show the page playing: $green green pixels"
+    if (( shown < 5000 )); then
+        seen="none of the $shots pictures taken while the title said tone:playing shows the video: the last has $shown pixels of its test picture's magenta"
         return 1
     fi
 }
