@@ -461,6 +461,33 @@ static void veils()
     expect(opened.at(300, 200) == panel.at(300, 200), "and one that opens on it", tone(opened.at(300, 200)).l, tone(panel.at(300, 200)).l);
 }
 
+// Pale waves behind a header, and one of white at a quarter over them and
+// over the bare page, where nobody sees it.
+static void films()
+{
+    Page page(1280, 400);
+    page.paint([](SkCanvas& canvas, const SkRect& piece) {
+        SkPaint base;
+        base.setColor(white);
+        base.setBlendMode(SkBlendMode::kSrc);
+        canvas.drawRect(piece, base);
+        fill(canvas, piece, box(0, 0, 400, 80), 0x59C9B6DE);
+        fill(canvas, piece, box(0, 0, 300, 200), 0x59C9B6DE);
+        // (A shape, as a drawing has it.)
+        SkPaint paint;
+        paint.setAntiAlias(true);
+        paint.setColor(0x40FFFFFF);
+        canvas.drawPath(SkPathBuilder().moveTo(-20, -10).lineTo(620, -10).quadTo(620, 90, 500, 90).lineTo(100, 90).quadTo(-20, 90, -20, -10).close().detach(), paint);
+        fill(canvas, piece, box(20, 120, 240, 60), 0x90FFFFFF);
+        text(canvas, 40, 150, 15, black);
+    });
+    auto bare = page.at(900, 300);
+    expect(page.at(500, 50) == bare, "a film of the page's colour is not seen on the page", tone(page.at(500, 50)).l, tone(bare).l);
+    auto covered = tone(page.at(350, 85)), tint = tone(page.at(280, 150)), both = tone(page.at(350, 40));
+    expect(covered.distance(tone(bare)) < 0.004f && both.distance(tone(bare)) > 0.01f && both.chroma() > tone(bare).chroma(), "a wave under it is still one", both.l, tone(bare).l);
+    expect(tone(page.at(230, 130)).distance(tint) > 0.03f && tone(page.at(230, 130)).l < 0.35f, "a light card with words on a wave is a card", tone(page.at(230, 130)).l, tint.l);
+}
+
 // A stack of colours, each sheet a little shorter than the one it lies on,
 // two of them layers of their own while they move.
 static void stacks()
@@ -1340,6 +1367,7 @@ int main(int count, char** arguments)
     choices();
     stacks();
     veils();
+    films();
     content();
     fields();
     boxes();

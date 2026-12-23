@@ -550,6 +550,7 @@ private:
     void settle(Draw&, const MlxDarkImageVerdict&, const MlxDarkPlace&);
     void resolveInDrawing(Draw&);
     void resolveFade(Draw&, const MlxDarkPlace&, MlxDarkRole);
+    const Draw* paperOfFilm(const Draw&, const SkColor4f&) const;
     void setStops(Draw&);
     const MlxDarkGround::Area* remembered(const Draw&, SkColor author) const;
     bool isKept(const Draw&) const;
@@ -2101,6 +2102,23 @@ bool Pass::joinsField(const Draw& draw, const MlxDarkPlace& place)
     return false;
 }
 
+// A film of the paper's own colour over the tints that lie on it, bearing no
+// text (a wave in a header, white at a quarter, over pale ones): the author's
+// page does not show it beside them. The paper, or null.
+const Draw* Pass::paperOfFilm(const Draw& draw, const SkColor4f& color) const
+{
+    if (draw.fade != none || draw.texts || draw.note != none || color.fA >= 0.6f || draw.ground == none)
+        return nullptr;
+    for (int index = draw.ground; index != none; index = m_draws[index].ground) {
+        auto& below = m_draws[index];
+        if (below.kind != Kind::Area || below.note != none || below.picture)
+            return nullptr;
+        if (below.color.fA >= 0.998f && below.fade == none)
+            return index != draw.ground && below.resolved && sameColor(below.author, opaque(color)) && !sameColor(below.author, below.shown) ? &below : nullptr;
+    }
+    return nullptr;
+}
+
 void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
 {
     float outside = groupAlpha(draw.group);
@@ -2162,7 +2180,10 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
     SkColor4f result;
     if (before)
         result = SkColor4f::FromColor(before->shown);
-    else {
+    else if (auto* paper = paperOfFilm(draw, color)) {
+        result = paper->shown;
+        result.fA = color.fA;
+    } else {
         result = m_palette.color(color, role, place.author, place.shown);
         // Paper on the same paper: seen by its shadow alone, which a dark
         // page does not show. What floats is lighter there; what does not is
