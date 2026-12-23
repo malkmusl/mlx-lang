@@ -1160,7 +1160,11 @@ two blocks are taken without a thought; beyond that a new one only when
 nothing that eight frames have not named could give its place (a picture of
 4 MB or more: two frames). A block with nothing in it goes back to the
 kernel after 60 frames. A window that closes, or takes another size, takes
-its frames along.
+its frames along; the tiles go after 240 frames that did not name them. (Of
+frames, not of time: when tabs were closed and the page shown stands still,
+theirs stay until it moves again. A page that paints small layers again with
+each scrolled frame levels off after as many, one of 960x640 at 67 MB.
+check_voyager.sh's 25 sees the memory come back.)
 
 What lies wholly under later opaque tiles is not painted. Only the damage
 is, and the card writes it into the host's frame itself, whose pages it

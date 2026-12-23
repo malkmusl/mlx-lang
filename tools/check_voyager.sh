@@ -867,23 +867,34 @@ else
     # page: three more tabs of the animation page opened, then the first
     # (whose compositor asked for textures first) and two others closed;
     # the textures in the share group ("textures T" in the engine's
-    # counts) come back to the one tab's.
+    # counts) come back to the one tab's. On the card canvas (which has no
+    # textures): the card's memory that is held, which its frames say; a
+    # picture that no frame names goes after 240 of them.
     if [[ ${MLX_COMPOSITING:-} != cpu ]]; then
-        write_runner "$work/voyager-pool" animation.html
+        write_runner "$work/voyager-pool" animation.html $([[ ${MLX_COMPOSITING:-} == card ]] && echo MLX_TRACE_COMPOSITOR=1)
         {
             echo "wait 8000"
             for _ in 1 2 3; do ctrl 20; echo "type file://$repo_root/projects/voyager/tests/animation.html"; echo "enter"; echo "wait 5000"; done
             ctrl 2
             for _ in 1 2 3; do ctrl 17; echo "wait 1000"; done
-            echo "wait 8000"; echo "close"
+            echo "wait $([[ ${MLX_COMPOSITING:-} == card ]] && echo 14000 || echo 8000)"; echo "close"
         } > "$work/pool.script"
         run_scenario pool "$work/pool.script" "$work/voyager-pool"
         log=$work/voyager.log
-        idle=$(awk '/^voyager: tab 2 opened/ { exit } /^voyager: compositor paints .* textures / { for (i = 1; i < NF; i++) if ($i == "textures") t = $(i + 1) } END { print t }' "$log")
-        most=$(grep -o " textures [0-9]*" "$log" | awk '$2 > m { m = $2 } END { print m + 0 }')
-        last=$(grep -o " textures [0-9]*" "$log" | tail -1 | awk '{ print $2 }')
-        [[ -n "$idle" && -n "$last" ]] && (( most > idle && last <= idle )) || { cat "$log" >&2; fail "the textures did not come back to one tab's after its others closed (${idle:-none} with one tab, $most with four, ${last:-none} after)"; }
-        echo "ok   tabs of layers opened and closed (the first among them): the share group's textures $idle, $most, then $last again"
+        if [[ ${MLX_COMPOSITING:-} == card ]]; then
+            grep -q "card canvas is off" "$log" && { cat "$log" >&2; fail "the card canvas went off with the tabs"; }
+            idle=$(awk '/^voyager: tab 2 opened/ { exit } /^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB") t = $(i - 3) } END { print t }' "$log")
+            most=$(awk '/^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB" && $(i - 3) + 0 > m) m = $(i - 3) + 0 } END { print m + 0 }' "$log")
+            last=$(awk '/^card frame composed: .* of the card.s held/ { for (i = 3; i < NF; i++) if ($i == "MB") t = $(i - 3) } END { print t }' "$log")
+            [[ -n "$idle" && -n "$last" ]] && (( most > idle && last <= idle )) || { cat "$log" >&2; fail "the card's memory did not come back to one tab's after its others closed (${idle:-none} MB with one tab, $most with four, ${last:-none} after)"; }
+            echo "ok   tabs of layers opened and closed (the first among them): the card's memory $idle MB, $most, then $last again"
+        else
+            idle=$(awk '/^voyager: tab 2 opened/ { exit } /^voyager: compositor paints .* textures / { for (i = 1; i < NF; i++) if ($i == "textures") t = $(i + 1) } END { print t }' "$log")
+            most=$(grep -o " textures [0-9]*" "$log" | awk '$2 > m { m = $2 } END { print m + 0 }')
+            last=$(grep -o " textures [0-9]*" "$log" | tail -1 | awk '{ print $2 }')
+            [[ -n "$idle" && -n "$last" ]] && (( most > idle && last <= idle )) || { cat "$log" >&2; fail "the textures did not come back to one tab's after its others closed (${idle:-none} with one tab, $most with four, ${last:-none} after)"; }
+            echo "ok   tabs of layers opened and closed (the first among them): the share group's textures $idle, $most, then $last again"
+        fi
     fi
 fi
 # 26: a video playing by itself (media.html: WebKit's test.mp4 of 6 s,
