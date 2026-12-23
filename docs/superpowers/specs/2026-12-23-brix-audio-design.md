@@ -159,8 +159,10 @@ three lanes side by side:
    sound layer with a driver that plays to nobody (paced by the timer;
    the kernel has no boot options, so it is there only on a machine
    with QEMU's test device `edu`, which the checks ask for), `std.os.brix`'s
-   calls, a kernel test. Nothing else starts before this is merged into
-   `brix-audio`.
+   calls, a kernel test. Of this only the layer's interface (the plan's task 1) is on
+   `brix-audio` before anything else starts; the nodes, the spec's text
+   and the checks' tools are built beside the lanes (the user asked on
+   2026-12-23 for more agents side by side).
 1. **Lane USB**: isochronous endpoints in `usb.mlx`, the Audio class.
 2. **Lane card**: the HD Audio controller and codec, the Radeon's audio
    in the display driver.
