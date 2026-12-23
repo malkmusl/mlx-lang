@@ -1676,6 +1676,10 @@ refuses_raw_places() {
         grep -q 'help: write `unsafe { rawWrite(...) }`' <<< "$output" || ok=1
     fi
     "$1" --quiet --raw-boundary=count tests/threads/e7004_raw_system_call.mlx -o "$probe/counted" > /dev/null 2>&1 || ok=1
+    # (A generic body is read for the boundary after its lowering, which
+    # says what else is wrong in it.)
+    output=$("$1" --quiet tests/support/array_lengths_invalid/generic_field_unknown.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E4001: `P` has no field `nope`' <<< "$output" || ok=1
     rm -rf -- "$probe"
     return $ok
 }
@@ -1779,7 +1783,7 @@ probes=(
     "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
     "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
     "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
-    "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before"
+    "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
