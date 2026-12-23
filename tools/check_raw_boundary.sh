@@ -23,7 +23,9 @@
 # The programs are tools/check_threads_identity.sh's list (`list` prints
 # each with its compiler arguments, which are build.mlx's): the toolchain,
 # the desktop, the compositor, Nebula, Observatory, the libraries, and
-# brixOS with its tools; with --tests the numbered tests too. A std
+# brixOS with its tools, and with them every other Mlx step of build.mlx
+# (group `build`: WebKit's generators, the coreutils of the host, the
+# examples); with --tests the numbered tests too. A std
 # module's place is in every program that imports it: the totals count
 # each place once.
 #
@@ -33,7 +35,7 @@
 #   --count: only count (a tree written before the rules, or one being
 #   wrapped): a place does not fail the check. --top N: the N files with
 #   the most places (25). --sites FILE: every place once, written to FILE.
-#   GROUP: a group of the list (toolchain, desktop, brix, ...); by default
+#   GROUP: a group of the list (toolchain, desktop, brix, build, ...); by default
 #   every group but tests.
 #
 # It exits 0 when every program was analyzed and none has a place, 1 when
@@ -71,6 +73,30 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 
 tools/check_threads_identity.sh list > "$work/list.all" || { echo "check_raw_boundary.sh: tools/check_threads_identity.sh list failed" >&2; exit 2; }
+# build.mlx's own Mlx steps beside it (a program, a plugin, a shared
+# object, of every group: WebKit's generators and the other programs the
+# identity list leaves out), each with its compiler line from a dry run,
+# as tools/check_copies.sh takes them: build <tab> build/STEP <tab>
+# ARGUMENTS. (A quoted word is a label with a space, nothing the
+# analysis reads.)
+./mlx build --list > "$work/steps.all" 2>&1 || { echo "check_raw_boundary.sh: ./mlx build --list failed" >&2; awk 'NR <= 3' "$work/steps.all" >&2; exit 2; }
+awk '/^steps:/ { on = 1; next } on && ($2 == "program" || $2 == "plugin" || ($2 == "shared" && $3 == "object")) { print $1 }' "$work/steps.all" > "$work/steps"
+mapfile -t steps < "$work/steps"
+[[ ${#steps[@]} -gt 0 ]] || { echo "check_raw_boundary.sh: ./mlx build --list names no Mlx step" >&2; exit 2; }
+: > "$work/dry"
+at=0
+while [[ $at -lt ${#steps[@]} ]]; do
+    ./mlx build --dry-run --verbose --force "${steps[@]:$at:64}" >> "$work/dry" 2>&1 || { echo "check_raw_boundary.sh: ./mlx build --dry-run failed" >&2; exit 2; }
+    at=$((at + 64))
+done
+awk '
+    /^\[[0-9]+\/[0-9]+\] / { name = $2; next }
+    /^    / && / --quiet / && name != "" { line = $0; sub(/^    ("[^"]*"|[^ ]*) --quiet /, "", line); gsub(/"[^"]*" /, "", line); print "build\tbuild/" name "\t" line; name = "" }
+' "$work/dry" | sort -u > "$work/list.build"
+found=$(awk 'END { print NR }' "$work/list.build")
+[[ $found -eq ${#steps[@]} ]] || { echo "check_raw_boundary.sh: the dry run printed $found of build.mlx's ${#steps[@]} Mlx steps" >&2; exit 2; }
+cat "$work/list.build" >> "$work/list.all"
+
 # GROUP <tab> ITEM <tab> COMPILER ARGUMENTS; an item two groups build
 # with the same arguments is analyzed once. An item that is not one
 # compile of mlx4 (libmlxcpp.a: mlx-cc and mlx-ar) has no source in Mlx
