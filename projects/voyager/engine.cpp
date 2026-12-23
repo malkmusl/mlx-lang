@@ -233,9 +233,10 @@ Tab* openTab(Engine&, bool foreground, LocalFrame* opener = nullptr);
 // dispatchCreatePage) is a new tab, shown.
 class VoyagerChromeClient final : public EmptyChromeClient {
 public:
-    VoyagerChromeClient(Engine& engine, bool& dirty, std::unique_ptr<MlxLayerTreeHost>& host)
+    VoyagerChromeClient(Engine& engine, bool& dirty, RefPtr<Page>& page, std::unique_ptr<MlxLayerTreeHost>& host)
         : m_engine(engine)
         , m_dirty(dirty)
+        , m_page(page)
         , m_host(host)
     {
     }
@@ -259,9 +260,13 @@ private:
             m_host->attachViewOverlayGraphicsLayer(layer);
     }
     void setNeedsOneShotDrawingSynchronization() final { }
+    // A page behind has none (as WebKit's suspended LayerTreeHost): WebCore
+    // calls this for a hidden page at once, in the middle of the layout or
+    // the update that wants another, not on the frame clock. engineSelect
+    // asks for one when it is shown.
     void triggerRenderingUpdate() final
     {
-        if (m_host)
+        if (m_host && m_page && m_page->isVisible())
             m_host->triggerRenderingUpdate();
     }
     void ensureScrollbarsController(Page& page, ScrollableArea& area, bool update) const final
@@ -275,6 +280,7 @@ private:
 
     Engine& m_engine;
     bool& m_dirty;
+    RefPtr<Page>& m_page;
     std::unique_ptr<MlxLayerTreeHost>& m_host;
 };
 
@@ -591,7 +597,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     Tab* tab = owned.get();
     tab->id = engine.nextId++;
     auto configuration = pageConfigurationWithEmptyClients(std::nullopt, PAL::SessionID::defaultSessionID());
-    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, tab->dirty, tab->host);
+    configuration.chromeClient = makeUniqueRef<VoyagerChromeClient>(engine, tab->dirty, tab->page, tab->host);
     configuration.editorClient = makeUniqueRef<VoyagerEditorClient>();
     // The profile's: the cookie jar, web sockets, web storage, IndexedDB.
     MlxProfile::configure(configuration);
@@ -700,6 +706,10 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
             }
         });
     }
+    // Behind the others until it is shown (engineSelect).
+    tab->page->setIsVisible(false);
+    if (tab->host)
+        tab->host->setVisible(false);
     engine.tabs.add(tab->id, WTF::move(owned));
     if (engine.trace)
         fprintf(stderr, "voyager: engine made tab %d\n", tab->id);
@@ -784,12 +794,19 @@ void engineSelect(Engine* engine, int id)
     if (!tab)
         return;
     for (auto& other : engine->tabs.values()) {
+        // The page is told (document.hidden, visibilitychange): behind,
+        // its scripts, loads and sound go on, its animation frames and
+        // animated images rest, nothing is painted, and of a video a
+        // picture a second is read.
+        other->page->setIsVisible(other.get() == tab);
         other->page->focusController().setActive(other.get() == tab);
         other->page->focusController().setFocused(other.get() == tab);
         // (Only the tab shown is composed.)
         if (other->host)
             other->host->setVisible(other.get() == tab);
     }
+    // (What changed while it was behind was not painted.)
+    tab->page->scheduleRenderingUpdate({ });
     engine->shown = tab;
     tab->dirty = true;
 }
