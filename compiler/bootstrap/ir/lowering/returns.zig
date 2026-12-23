@@ -8,7 +8,7 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
     var expression = if (node.data.rhs == std.math.maxInt(u32))
         null
     else
-        try builder.lowerTyped(node.data.rhs, builder.current_return_type.?);
+        try builder.lowerTyped(node.data.rhs, valueType(builder, node.data.rhs));
     const return_type = builder.current_return_type.?;
     const expression_type = if (expression != null) builder.sema.type_pool.get(builder.sema.node_types.get(node.data.rhs).?) else null;
     const is_error_union = expression_type != null and expression_type.?.data == .error_union;
@@ -51,6 +51,19 @@ pub fn lower(builder: anytype, node_idx: Node.Index) std.mem.Allocator.Error!?In
         _ = try builder.emitInst(.{ .opcode = .ret, .type_id = return_type, .data = .{ .ret = expression } });
     }
     return null;
+}
+
+/// The type a returned value has: the function's, and of an `E!f32` or
+/// `E!f64` the payload's for a number without a type (its literal is that
+/// float).
+fn valueType(builder: anytype, node_index: Node.Index) Type.Id {
+    const return_type = builder.current_return_type.?;
+    const result = builder.sema.type_pool.get(return_type);
+    if (result.data != .error_union) return return_type;
+    const payload = result.data.error_union.payload;
+    const given = builder.sema.type_pool.get(builder.sema.node_types.get(node_index) orelse return return_type).data;
+    if (given != .primitive or (given.primitive != .comptime_int_type and given.primitive != .comptime_float_type)) return return_type;
+    return if (builder.sema.type_pool.get(payload).isFloat()) payload else return_type;
 }
 
 /// A returned slice's length; one the lowering does not know is an error

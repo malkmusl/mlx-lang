@@ -153,6 +153,24 @@ fn main() u8 {
 
 (`tests/114_unsigned_comparison_runtime.mlx`)
 
+## Integer literals beside typed values
+
+An integer literal, and an integer worked out of literals, has no type of
+its own: beside a typed value, as an argument, in a branch or as a pattern
+of a `match` it is a value of the type found there. One that type does not
+hold is MLX-E4001 at its place: `k + (-5)` and `k == -5` with a `u32` k
+(`k - 5` is what is meant), `level == 300` with a `u8`, `if on { 300 }
+else { 1 }` given to a `u8`. A negative mask is the case to know: `~7` is
+-8, so `address & ~7` with a `usize` does not compile, and `address &
+~@intCast(usize, 7)` is the mask
+(`tests/896_integer_literal_typed_runtime.mlx`,
+`tests/support/literal_values_invalid`).
+
+In a `@bitCast` a literal is an integer of the result's width, so
+`@bitCast(u32, -1)` is `0xffffffff` and `@bitCast(i8, 255)` is -1. A float
+literal is an `f64` there: `@bitCast(u32, 0.1)` does not compile, and
+`@bitCast(u32, @floatCast(f32, 0.1))` says whose bits are meant.
+
 ## Float negation
 
 `-x` on an `f32` or `f64` flips the sign bit, as IEEE 754 negation does:
@@ -194,6 +212,17 @@ of a `match` whose other branch is an `f32` (`if on { 1.0 } else { level
 }`), and an element of a tuple given where a tuple with an `f32` there is
 wanted (`tests/788_float_literal_branch_runtime.mlx`, on x86_64 and
 AArch64).
+
+An integer literal may stand where a float is wanted, in all of those
+places, and is that float: `const x: f32 = 3` is 3.0, `r + 1` with an `f32`
+r adds 1.0, `d == 0` compares with 0.0. So is an integer worked out of
+literals (`2 * N + 1` with `const N = 3`). It has to be exact: 16777217 is
+no `f32` (one has 24 bits of precision), 9007199254740993 no `f64`, and
+giving either to one is MLX-E4001; `16777217.0` and `@floatFromInt(f32,
+n)` round. An integer that is no literal, `var i = 3` or a `u32`, never
+becomes a float by itself
+(`tests/895_integer_literal_float_runtime.mlx`,
+`tests/support/literal_values_invalid`).
 
 A float literal is the `f64` nearest to its decimal value, a tie going to
 the even one, as `strtod` reads it: `1.7976931348623157e308` is the
