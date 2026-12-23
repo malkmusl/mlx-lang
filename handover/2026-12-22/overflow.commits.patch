@@ -1,0 +1,1812 @@
+From 22dc2d80a47f2e659d028102a6173fcfa241da83 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 00:27:42 +0000
+Subject: [PATCH 1/2] mlx4: saturating +| -| *| <<| of 64-bit integers stop at
+ the bounds at run time
+
+They wrapped: emitArithmeticPolicy returned the raw result for every
+type of 64 bits before it looked at the policy, so u64 max +| 1 was 0
+at run time and the maximum at compile time. The overflow is now found
+from the operands (saturateWord) and the bound selected as for the
+narrow types. wrappedProduct no longer divides by -1 for a signed
+product: -1 *| i64 min is the largest value and does not fault.
+tests/790 holds every bound of u64, i64, usize and isize.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/selfhost/ir/lower.mlx             |  89 ++++++++-
+ docs/internals/compiler-spec-mismatches.md |  39 ----
+ tests/790_wide_saturating_runtime.mlx      | 214 +++++++++++++++++++++
+ 3 files changed, 296 insertions(+), 46 deletions(-)
+ create mode 100644 tests/790_wide_saturating_runtime.mlx
+
+diff --git a/compiler/selfhost/ir/lower.mlx b/compiler/selfhost/ir/lower.mlx
+index edac24d2e..82708b211 100644
+--- a/compiler/selfhost/ir/lower.mlx
++++ b/compiler/selfhost/ir/lower.mlx
+@@ -7619,7 +7619,11 @@ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opco
+ 
+     const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
+     const bits = integerBitWidth(builder, type_id)
+-    if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }
++    if !isIntegerKind(builder, type_id) { return raw }
++    if bits >= 64 {
++        if saturating { return saturateWord(builder, opcode, lhs, rhs, raw, type_id) }
++        return raw
++    }
+     if isSignedIntegerType(builder, type_id) { return checkSignedResult(builder, opcode, lhs, rhs, raw, type_id, saturating) }
+ 
+     const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
+@@ -7679,6 +7683,58 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs:
+     return selectInteger(builder, overflow, raw, bound)
+ }
+ 
++// A saturating + - * or left shift of a 64-bit integer: the register
++// holds the result's low 64 bits and nothing above them to compare, so
++// the overflow is found from the operands. Unsigned: a sum below one of
++// its terms, a difference of a smaller from a larger, a product or a
++// shifted value that does not give its operand back (wrappedProduct,
++// shiftedOut); the bound is the largest value, 0 for the difference.
++// Signed: a sum whose sign differs from both terms', a difference of
++// terms of different signs whose sign is not the left one's, a product
++// and a shift as before (the shift back is arithmetic, so a changed sign
++// is found too); the bound is on the side of the exact result, the
++// largest value or past it the smallest.
++// (tests/790_wide_saturating_runtime.mlx.)
++fn saturateWord(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: usize, raw: usize, type_id: usize) -> usize {
++    const signed = isSignedIntegerType(builder, type_id)
++    const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
++    var overflow = lir.NONE
++    var side = lhs
++    if opcode == lir.Opcode.add {
++        if signed {
++            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
++            const from_right = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, rhs, raw))
++            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, from_left, from_right)), zero)
++        } else {
++            overflow = emitComparison(builder, lir.CmpPredicate.ult, raw, lhs)
++        }
++    } else if opcode == lir.Opcode.sub {
++        if signed {
++            const apart = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs))
++            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
++            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, apart, from_left)), zero)
++        } else {
++            overflow = emitComparison(builder, lir.CmpPredicate.ult, lhs, rhs)
++        }
++    } else if opcode == lir.Opcode.mul {
++        overflow = wrappedProduct(builder, lhs, rhs, raw, signed)
++        if signed { side = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs)) }
++    } else if opcode == lir.Opcode.shl {
++        overflow = shiftedOut(builder, lhs, rhs, raw, type_id)
++    }
++    if overflow == lir.NONE { return raw }
++    var bound = zero
++    if signed {
++        const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id) >> 1))
++        const sign_shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 63))
++        const sign = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shr, type_id, side, sign_shift))
++        bound = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, max, sign))
++    } else if opcode != lir.Opcode.sub {
++        bound = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
++    }
++    return selectInteger(builder, overflow, raw, bound)
++}
++
+ // `value`'s low bits extended as `type_id` (an integer narrower than 64
+ // bits) extends them, in one instruction (movsx or movzx; SBFM or UBFM),
+ // for a range check to compare `value` with. (Only a comparison reads it.
+@@ -7694,17 +7750,36 @@ fn extendedAs(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
+ }
+ 
+ // Whether the 64-bit product `raw` of `lhs` and `rhs` lost bits above the
+-// word (only factors wider than 32 bits can): it divided by a nonzero
+-// `lhs` is not `rhs`. 1 or 0.
++// word (only factors wider than 32 bits can): it divided by `lhs` is not
++// `rhs`. 1 or 0. No division is by 0, and a signed one is not by -1
++// either (the smallest value divided by -1 faults on x86_64, and `raw`
++// is the smallest value for -1 times it): those two are divided by 1,
++// a product by 0 never overflows, and one by -1 only of the smallest
++// value, which is its own negation.
+ fn wrappedProduct(builder: *LirBuilder, lhs: usize, rhs: usize, raw: usize, signed: bool) -> usize {
+     const zero = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
+     const one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 1))
+     const nonzero = emitComparison(builder, lir.CmpPredicate.ne, lhs, zero)
+-    // (Divided by 1 where lhs is 0, which no division may be by.)
+-    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
+-    const quotient = lir.addInst(builder.*.lir, lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, lir.NONE, raw, divisor))
++    if !signed {
++        // (Divided by 1 where lhs is 0.)
++        const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
++        const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.udiv, lir.NONE, raw, divisor))
++        const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
++        return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
++    }
++    const minus_one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 18446744073709551615))
++    const negates = emitComparison(builder, lir.CmpPredicate.eq, lhs, minus_one)
++    // 1 where the division tells (lhs neither 0 nor -1), and all ones there.
++    const divides = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, negates, one))))
++    const keep = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.sub, lir.NONE, zero, divides))
++    const kept = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, lhs, keep))
++    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, kept, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, divides, one))))
++    const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.div, lir.NONE, raw, divisor))
+     const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
+-    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
++    const lost = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, divides, differs))
++    const smallest = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 9223372036854775808))
++    const of_smallest = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, negates, emitComparison(builder, lir.CmpPredicate.eq, rhs, smallest)))
++    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lost, of_smallest))
+ }
+ 
+ // Whether the left shift `raw` of `lhs` by `count` (below the type's
+diff --git a/docs/internals/compiler-spec-mismatches.md b/docs/internals/compiler-spec-mismatches.md
+index 315d32686..d32456848 100644
+--- a/docs/internals/compiler-spec-mismatches.md
++++ b/docs/internals/compiler-spec-mismatches.md
+@@ -17,45 +17,6 @@ Build and run a program the way the tests are built:
+ 
+ The programs below exit 13 when the compiler follows the rule.
+ 
+-## OPS-1: saturating `+| -| *| <<|` on 64-bit integers wrap at run time
+-
+-Rule (operators.xml, Arithmetic and ComptimeAndSafety): "saturating gives
+-the type's bound on the side of the exact result", and "All operator
+-semantics are identical at comptime and runtime".
+-
+-    fn id(x: u64) -> u64 { return x }
+-    fn main() -> u8 {
+-        const a = id(0xffffffffffffffff) +| id(1)
+-        if a == 0 { return 1 }
+-        if a == 0xffffffffffffffff { return 13 }
+-        return 2
+-    }
+-
+-mlx4: exits 1, the wrapped value. The same holds for u64 `1 -| 2`
+-(0xffffffffffffffff), u64 `2^32 *| 2^32` (0), usize `2^63 <<| 1` (0) and
+-i64 `max +| 1` (negative). With operands known at compile time
+-(`const a: u64 = 0xffffffffffffffff; a +| 1`) the result saturates, so
+-compile time and run time differ.
+-
+-Where: compiler/selfhost/ir/lower.mlx, `emitArithmeticPolicy`. It returns
+-before it looks at the policy for every type of 64 bits or more:
+-
+-    if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }
+-
+-`lowerShiftOperator` sends `<<|` and `<<%|` through the same function
+-(`shifted = emitArithmeticPolicy(builder, lexer.Kind.plus_pipe,
+-lir.Opcode.shl, lhs, count, type_id)`), so they wrap too.
+-
+-Change: let 64-bit integers go on to an overflow flag (keep the early
+-return for non-integers and for the wide types above 64 bits, lowered
+-elsewhere). Unsigned: add when `raw < lhs`, sub when `lhs < rhs` (the
+-existing compare), mul with `wrappedProduct(..., false)`, shl with the
+-existing `shiftedOut`. Signed: add when `((lhs ^ raw) & (rhs ^ raw)) < 0`,
+-sub when `((lhs ^ rhs) & (lhs ^ raw)) < 0`, shl with `shiftedOut` using an
+-arithmetic shift back, mul as in OPS-5 below. The bound: unsigned the
+-maximum (0 for sub); signed `max ^ (side >> 63)`, as `checkSignedResult`
+-already computes it. `selectInteger` is unchanged.
+-
+ ## CF-1: `match` is never checked for exhaustiveness
+ 
+ Rule (control-flow.xml, Match: `exhaustiveEnums="true"
+diff --git a/tests/790_wide_saturating_runtime.mlx b/tests/790_wide_saturating_runtime.mlx
+new file mode 100644
+index 000000000..de86e449e
+--- /dev/null
++++ b/tests/790_wide_saturating_runtime.mlx
+@@ -0,0 +1,214 @@
++// The saturating operators +| -| *| <<| of 64-bit integers stop at the
++// type's bounds at run time as they do at compile time (spec
++// operators.xml, Arithmetic and ComptimeAndSafety): they used to wrap,
++// u64 max +| 1 was 0 (compiler/selfhost/ir/lower.mlx, saturateWord).
++// Every bound of u64, i64, usize and isize on both sides, the values
++// next to the bounds that fit, the compound assignments, and the
++// product of -1 and the smallest i64 in both orders, which is the
++// largest value and must not fault (the check divides: idiv of the
++// smallest value by -1 would). The operands are module-level variables,
++// so nothing is known at compile time; the same expressions of constants
++// are compared with them at the end. Exits 13 when every check holds,
++// else the number of the first check that failed.
++var u_max: u64 = 0xffffffffffffffff // (per run)
++var u_zero: u64 = 0 // (per run)
++var u_one: u64 = 1 // (per run)
++var u_two: u64 = 2 // (per run)
++var u_bit32: u64 = 0x100000000 // (per run)
++var u_bit63: u64 = 0x8000000000000000 // (per run)
++var u_low32: u64 = 0xffffffff // (per run)
++var i_max: i64 = 9223372036854775807 // (per run)
++var i_min: i64 = -9223372036854775807 - 1 // (per run)
++var i_zero: i64 = 0 // (per run)
++var i_one: i64 = 1 // (per run)
++var i_two: i64 = 2 // (per run)
++var i_minus_one: i64 = -1 // (per run)
++var i_minus_two: i64 = -2 // (per run)
++var i_bit32: i64 = 0x100000000 // (per run)
++var i_bit62: i64 = 0x4000000000000000 // (per run)
++var z_max: usize = 0xffffffffffffffff // (per run)
++var z_one: usize = 1 // (per run)
++var z_bit63: usize = 0x8000000000000000 // (per run)
++var s_max: isize = 9223372036854775807 // (per run)
++var s_min: isize = -9223372036854775807 - 1 // (per run)
++var s_one: isize = 1 // (per run)
++var s_minus_one: isize = -1 // (per run)
++var count_one: u6 = 1 // (per run)
++var count_two: u6 = 2 // (per run)
++var count_63: u6 = 63 // (per run)
++
++const UMAX: u64 = 0xffffffffffffffff
++const IMAX: i64 = 9223372036854775807
++const IMIN: i64 = -9223372036854775807 - 1
++
++fn unsignedSums() -> u8 {
++    if u_max +| u_one != UMAX { return 1 }
++    if u_one +| u_max != UMAX { return 2 }
++    if u_max +| u_max != UMAX { return 3 }
++    if u_max +| u_zero != UMAX { return 4 }
++    if (u_max - u_one) +| u_one != UMAX { return 5 }
++    if u_bit63 +| u_bit63 != UMAX { return 6 }
++    if u_bit63 +| (u_bit63 - u_one) != UMAX { return 7 }
++    if u_one +| u_two != 3 { return 8 }
++    if u_one -| u_two != 0 { return 9 }
++    if u_zero -| u_max != 0 { return 10 }
++    if u_zero -| u_one != 0 { return 11 }
++    if u_max -| u_max != 0 { return 12 }
++    if u_max -| u_one != UMAX - 1 { return 13 }
++    if u_two -| u_one != 1 { return 14 }
++    if u_bit63 -| u_max != 0 { return 15 }
++    return 0
++}
++
++fn unsignedProducts() -> u8 {
++    if u_bit32 *| u_bit32 != UMAX { return 20 }
++    if u_max *| u_two != UMAX { return 21 }
++    if u_two *| u_max != UMAX { return 22 }
++    if u_max *| u_max != UMAX { return 23 }
++    if u_max *| u_one != UMAX { return 24 }
++    if u_max *| u_zero != 0 { return 25 }
++    if u_zero *| u_max != 0 { return 26 }
++    if u_low32 *| u_low32 != 0xfffffffe00000001 { return 27 }
++    if u_bit32 *| u_low32 != 0xffffffff00000000 { return 28 }
++    if u_bit63 *| u_two != UMAX { return 29 }
++    if (u_bit63 - u_one) *| u_two != UMAX - 1 { return 30 }
++    if u_bit63 <<| count_one != UMAX { return 31 }
++    if u_max <<| count_63 != UMAX { return 32 }
++    if u_one <<| count_63 != 0x8000000000000000 { return 33 }
++    if u_two <<| count_63 != UMAX { return 34 }
++    if (u_bit63 - u_one) <<| count_one != UMAX - 1 { return 35 }
++    if u_zero <<| count_63 != 0 { return 36 }
++    if z_bit63 <<| count_one != 0xffffffffffffffff { return 37 }
++    if z_max +| z_one != 0xffffffffffffffff { return 38 }
++    if z_one -| z_max != 0 { return 39 }
++    if z_max *| z_max != 0xffffffffffffffff { return 40 }
++    return 0
++}
++
++fn signedSums() -> u8 {
++    if i_max +| i_one != IMAX { return 50 }
++    if i_one +| i_max != IMAX { return 51 }
++    if i_max +| i_max != IMAX { return 52 }
++    if i_min +| i_minus_one != IMIN { return 53 }
++    if i_minus_one +| i_min != IMIN { return 54 }
++    if i_min +| i_min != IMIN { return 55 }
++    if i_max +| i_min != -1 { return 56 }
++    if i_min +| i_max != -1 { return 57 }
++    if i_max +| i_zero != IMAX { return 58 }
++    if i_min +| i_zero != IMIN { return 59 }
++    if (i_max - i_one) +| i_one != IMAX { return 60 }
++    if (i_min + i_one) +| i_minus_one != IMIN { return 61 }
++    if i_min -| i_one != IMIN { return 62 }
++    if i_max -| i_minus_one != IMAX { return 63 }
++    if i_zero -| i_min != IMAX { return 64 }
++    if i_minus_one -| i_min != IMAX { return 65 }
++    if i_minus_two -| i_max != IMIN { return 66 }
++    if i_minus_one -| i_max != IMIN { return 67 }
++    if i_max -| i_min != IMAX { return 68 }
++    if i_min -| i_max != IMIN { return 69 }
++    if i_max -| i_max != 0 { return 70 }
++    if i_min -| i_min != 0 { return 71 }
++    if i_one -| i_two != -1 { return 72 }
++    if s_max +| s_one != 9223372036854775807 { return 73 }
++    if s_min -| s_one != -9223372036854775807 - 1 { return 74 }
++    if s_min +| s_minus_one != -9223372036854775807 - 1 { return 75 }
++    return 0
++}
++
++fn signedProducts() -> u8 {
++    // (The smallest value times -1: the largest, in both orders, and no
++    // fault from the check's own division.)
++    if i_minus_one *| i_min != IMAX { return 80 }
++    if i_min *| i_minus_one != IMAX { return 81 }
++    if i_minus_one *| i_max != IMIN + 1 { return 82 }
++    if i_max *| i_minus_one != IMIN + 1 { return 83 }
++    if i_minus_one *| i_minus_one != 1 { return 84 }
++    if i_max *| i_two != IMAX { return 85 }
++    if i_two *| i_max != IMAX { return 86 }
++    if i_min *| i_two != IMIN { return 87 }
++    if i_two *| i_min != IMIN { return 88 }
++    if i_min *| i_min != IMAX { return 89 }
++    if i_max *| i_max != IMAX { return 90 }
++    if i_max *| i_min != IMIN { return 91 }
++    if i_min *| i_max != IMIN { return 92 }
++    if i_min *| i_one != IMIN { return 93 }
++    if i_one *| i_min != IMIN { return 94 }
++    if i_min *| i_zero != 0 { return 95 }
++    if i_zero *| i_min != 0 { return 96 }
++    if i_bit32 *| i_bit32 != IMAX { return 97 }
++    if i_bit32 *| (0 - i_bit32) != IMIN { return 98 }
++    if i_bit62 *| i_two != IMAX { return 99 }
++    if i_bit62 *| i_minus_two != IMIN { return 100 }
++    if (i_bit62 - i_one) *| i_two != IMAX - 1 { return 101 }
++    if i_minus_two *| i_minus_two != 4 { return 102 }
++    if s_min *| s_minus_one != 9223372036854775807 { return 103 }
++    if i_bit62 <<| count_one != IMAX { return 104 }
++    if i_one <<| count_63 != IMAX { return 105 }
++    if i_minus_one <<| count_63 != IMIN { return 106 }
++    if i_minus_two <<| count_63 != IMIN { return 107 }
++    if i_min <<| count_one != IMIN { return 108 }
++    if i_max <<| count_one != IMAX { return 109 }
++    if i_one <<| count_two != 4 { return 110 }
++    if i_minus_one <<| count_two != -4 { return 111 }
++    if (i_bit62 - i_one) <<| count_one != IMAX - 1 { return 112 }
++    return 0
++}
++
++fn assignments() -> u8 {
++    var a: u64 = u_max
++    a +|= 2
++    if a != UMAX { return 120 }
++    a = u_one
++    a -|= 5
++    if a != 0 { return 121 }
++    a = u_bit32
++    a *|= u_bit32
++    if a != UMAX { return 122 }
++    var b: i64 = i_max
++    b +|= 1
++    if b != IMAX { return 123 }
++    b = i_min
++    b -|= 1
++    if b != IMIN { return 124 }
++    b = i_min
++    b *|= -1
++    if b != IMAX { return 125 }
++    b = i_minus_one
++    b *|= i_min
++    if b != IMAX { return 126 }
++    return 0
++}
++
++// The same operators of constants: what the compiler works out is what
++// the program computes.
++fn agreement() -> u8 {
++    const a: u64 = 0xffffffffffffffff
++    const b: i64 = 9223372036854775807
++    const c: i64 = -9223372036854775807 - 1
++    const m: i64 = -1
++    if a +| 1 != u_max +| u_one { return 130 }
++    if 1 -| a != u_one -| u_max { return 131 }
++    if a *| 2 != u_max *| u_two { return 132 }
++    if b +| 1 != i_max +| i_one { return 133 }
++    if c -| 1 != i_min -| i_one { return 134 }
++    if c *| m != i_min *| i_minus_one { return 135 }
++    if m *| c != i_minus_one *| i_min { return 136 }
++    if b *| c != i_max *| i_min { return 137 }
++    return 0
++}
++
++fn main() -> u8 {
++    var status = unsignedSums()
++    if status != 0 { return status }
++    status = unsignedProducts()
++    if status != 0 { return status }
++    status = signedSums()
++    if status != 0 { return status }
++    status = signedProducts()
++    if status != 0 { return status }
++    status = assignments()
++    if status != 0 { return status }
++    status = agreement()
++    if status != 0 { return status }
++    return 13
++}
+-- 
+2.43.0
+
+
+From b2b37c3c3830686a41fc53244e6cdb3edfc64961 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 00:40:50 +0000
+Subject: [PATCH 2/2] mlx4: --wide-overflow=trap checks + - * unary - and the
+ signed / of 64-bit integers by the processor's flags
+
+A checked add, sub or mul of a 64-bit integer is the plain LIR instruction
+marked checked (FLAG_CHECKED_SIGNED, FLAG_CHECKED_UNSIGNED); the x86_64
+backend emits the operation and jo or jc right after it to a trap at the
+function's cold end, one for each source place, which the line table
+names (lir.ColdMark). An unsigned product is mul (the carry is the high
+half). The optimizer folds a checked operation of constants only where it
+does not overflow, keeps one nothing reads, and does not narrow its
+operands. The signed smallest value / -1 traps before the division. The
+default stays wrap; --safety=off checks nothing; the option is refused
+for AArch64.
+
+A failed arithmetic check's trap, narrow or wide, says its reason (ud1
+with the reason as its operand); std.crash reports "integer overflow"
+with the function and the line, the kernel's exception report too.
+
+typeWordCount read the type before the store's array for a value without
+a type (Store.get of lir.NONE wrapped): found by the compiler built with
+the traps compiling itself.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ .../backend/x86_64/codegen/arithmetic.mlx     |  35 ++-
+ .../backend/x86_64/codegen/control.mlx        |   2 +-
+ .../backend/x86_64/codegen/emitter.mlx        |   4 +
+ .../backend/x86_64/codegen/memory.mlx         |   3 +
+ .../selfhost/backend/x86_64/codegen/state.mlx |  88 +++++++
+ compiler/selfhost/backend/x86_64/encoder.mlx  |  15 ++
+ compiler/selfhost/driver/options.mlx          |  22 ++
+ compiler/selfhost/driver/pipeline.mlx         |  17 +-
+ compiler/selfhost/ir/lir.mlx                  |  53 ++++
+ compiler/selfhost/ir/lower.mlx                | 105 +++++++-
+ compiler/selfhost/ir/optimize.mlx             |  38 ++-
+ compiler/selfhost/object/symbol_table.mlx     |  24 +-
+ projects/brix/kernel/frame.mlx                |  12 +
+ std/src/crash.mlx                             |  23 +-
+ tests/791_wide_overflow_runtime.mlx           | 240 ++++++++++++++++++
+ tests/run_wide_overflow.sh                    |  97 +++++++
+ tests/support/overflow_report.mlx             |  36 +++
+ tools/check_overflow_report.sh                |  50 ++++
+ 18 files changed, 839 insertions(+), 25 deletions(-)
+ create mode 100644 tests/791_wide_overflow_runtime.mlx
+ create mode 100755 tests/run_wide_overflow.sh
+ create mode 100644 tests/support/overflow_report.mlx
+ create mode 100755 tools/check_overflow_report.sh
+
+diff --git a/compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx b/compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
+index 327098dd5..7d94ba28c 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/arithmetic.mlx
+@@ -84,9 +84,19 @@ pub const Arithmetic = struct {
+     fn emitSimple(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
+         if state.*.arithmeticDone == index { return }
+         if Self.deferTest(state, index, instruction) { return }
++        // A checked operation (lir.isChecked) is the instruction that sets
++        // the flags its jump reads, the jump right after it
++        // (State.emitOverflowCheck): add, sub or imul on the whole
++        // register, in every form below but the ones that set no such
++        // flags (a shift for a power of two, lea, the 32-bit form).
++        const checked = lir_module.isChecked(instruction)
++        if checked && instruction.opcode == lir_module.Opcode.mul && instruction.flags & lir_module.FLAG_CHECKED_SIGNED == 0 {
++            Self.emitUnsignedProduct(state, index, instruction)
++            return
++        }
+         if Self.emitInPlace(state, index, instruction) { return }
+-        if instruction.opcode == lir_module.Opcode.mul && Self.emitPowerOfTwoMultiplication(state, index, instruction) { return }
+-        if Self.emitZeroExtended(state, index, instruction) { return }
++        if !checked && instruction.opcode == lir_module.Opcode.mul && Self.emitPowerOfTwoMultiplication(state, index, instruction) { return }
++        if !checked && Self.emitZeroExtended(state, index, instruction) { return }
+         const immediate = state_module.State.takeImmediate32(state, instruction.arg1)
+         var left = instruction.arg0
+         var right = instruction.arg1
+@@ -110,6 +120,7 @@ pub const Arithmetic = struct {
+                 const held = state_module.State.lazyRegister(state, left)
+                 if instruction.opcode == lir_module.Opcode.mul && held.0 && !in_rax {
+                     encoder.emitIMulImm(state.*.enc, destination, held.1, immediate.1)
++                    state_module.State.emitOverflowCheck(state, index, instruction)
+                     state_module.State.storeResult(state, index, destination)
+                     return
+                 }
+@@ -117,7 +128,7 @@ pub const Arithmetic = struct {
+                 // register, which lives on: one lea, no copy first. No code
+                 // reads an add's flags.)
+                 const additive = instruction.opcode == lir_module.Opcode.add || (instruction.opcode == lir_module.Opcode.sub && immediate.1 != -2147483648)
+-                if additive && held.0 && !in_rax && held.1 != destination {
++                if additive && !checked && held.0 && !in_rax && held.1 != destination {
+                     encoder.emitLeaDisplaced(state.*.enc, destination, held.1, if instruction.opcode == lir_module.Opcode.sub { -immediate.1 } else { immediate.1 })
+                     state_module.State.storeResult(state, index, destination)
+                     return
+@@ -125,6 +136,7 @@ pub const Arithmetic = struct {
+                 state_module.State.loadOp(state, destination, left)
+             }
+             Self.emitImmediate(state, instruction.opcode, immediate.1, destination)
++            state_module.State.emitOverflowCheck(state, index, instruction)
+             state_module.State.storeResult(state, index, destination)
+             return
+         }
+@@ -161,9 +173,22 @@ pub const Arithmetic = struct {
+             lir_module.Opcode.bit_xor => { if right_retained { encoder.emitXor(state.*.enc, destination, source) } else { encoder.emitXorMem(state.*.enc, destination, right_slot) } },
+             else => {},
+         }
++        state_module.State.emitOverflowCheck(state, index, instruction)
+         state_module.State.storeResult(state, index, destination)
+     }
+ 
++    // A checked product of unsigned 64-bit factors: imul's flags tell a
++    // signed product's overflow only, so this one is mul, rax times the
++    // other factor into rdx:rax, which sets the carry when rdx, the half
++    // above the word, is not 0. The operands as a division takes them.
++    fn emitUnsignedProduct(state: *state_module.State, index: usize, instruction: lir_module.Inst) -> void {
++        state_module.State.loadOp(state, target.Register.rcx, instruction.arg1)
++        state_module.State.loadOp(state, target.Register.rax, instruction.arg0)
++        encoder.emitMultiplyWide(state.*.enc, target.Register.rcx)
++        state_module.State.emitOverflowCheck(state, index, instruction)
++        state_module.State.storeRaxResult(state, index)
++    }
++
+     fn commutes(opcode: lir_module.Opcode) -> bool {
+         return opcode == lir_module.Opcode.add || opcode == lir_module.Opcode.mul || opcode == lir_module.Opcode.bit_and || opcode == lir_module.Opcode.bit_or || opcode == lir_module.Opcode.bit_xor
+     }
+@@ -231,7 +256,8 @@ pub const Arithmetic = struct {
+         state_module.State.spillLazy(state, index, home)
+         if !state_module.State.isLazy(state, instruction.arg0) { return false }
+         const register = left.1
+-        const bits = if instruction.opcode == lir_module.Opcode.mul { state_module.State.constantPowerOfTwo(state, instruction.arg1) } else { 64 }
++        // (A checked product is imul's, for its flags.)
++        const bits = if instruction.opcode == lir_module.Opcode.mul && !lir_module.isChecked(instruction) { state_module.State.constantPowerOfTwo(state, instruction.arg1) } else { 64 }
+         const immediate = state_module.State.takeImmediate32(state, instruction.arg1)
+         if bits != 64 {
+             // x = x * 2^n: shifted where it is (emitPowerOfTwoMultiplication).
+@@ -258,6 +284,7 @@ pub const Arithmetic = struct {
+                 else => {},
+             }
+         }
++        state_module.State.emitOverflowCheck(state, index, instruction)
+         if extended {
+             const extend = lir_module.getInst(state.*.lir, index + 1)
+             const code = lir_module.registerWidth(state.*.lir, next.arg0)
+diff --git a/compiler/selfhost/backend/x86_64/codegen/control.mlx b/compiler/selfhost/backend/x86_64/codegen/control.mlx
+index 3866ba1f7..501a29be2 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/control.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/control.mlx
+@@ -14,7 +14,7 @@ pub const Control = struct {
+             lir_module.Opcode.br => { Self.emitBranch(state, index, instruction.arg0) },
+             lir_module.Opcode.condbr => { Self.emitConditionalBranch(state, index, instruction) },
+             lir_module.Opcode.icmp_br => { Self.emitIntegerComparisonBranch(state, index, instruction) },
+-            lir_module.Opcode.unreachable_inst => { encoder.emitTrap(state.*.enc) },
++            lir_module.Opcode.unreachable_inst => { if instruction.arg0 != lir_module.NONE && instruction.arg0 != 0 { encoder.emitTrapReason(state.*.enc, instruction.arg0) } else { encoder.emitTrap(state.*.enc) } },
+             else => { return false },
+         }
+         return true
+diff --git a/compiler/selfhost/backend/x86_64/codegen/emitter.mlx b/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
+index b1d272765..38e4763d4 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
+@@ -19,6 +19,9 @@ pub const Emitter = struct {
+             const instruction = lir_module.getInst(state.*.lir, index)
+             state_module.State.settleLazy(state, index, instruction)
+             if instruction.opcode == lir_module.Opcode.label { encoder.forgetFlags(state.*.enc) }
++            // (The function before ends here: its traps, before this one's
++            // offset is taken.)
++            if instruction.opcode == lir_module.Opcode.label && instruction.arg0 != lir_module.NONE { state_module.State.flushTrapSites(state) }
+             lir_module.setCodeOffset(state.*.lir, index, encoder.pos(state.*.enc))
+             Self.emitInstruction(state, index, instruction)
+             // (A label that took back the jump to it before it: the
+@@ -32,6 +35,7 @@ pub const Emitter = struct {
+             state_module.State.settleHome(state, index)
+             index += 1
+         }
++        state_module.State.flushTrapSites(state)
+         Self.emitReadOnlyGlobals(state)
+         Self.emitStringLiterals(state)
+     }
+diff --git a/compiler/selfhost/backend/x86_64/codegen/memory.mlx b/compiler/selfhost/backend/x86_64/codegen/memory.mlx
+index d8cbc23a7..ff1680ed9 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/memory.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/memory.mlx
+@@ -544,6 +544,8 @@ pub const Memory = struct {
+         if extension == 8 || operation.arg0 != index || operation.arg1 == index { return false }
+         if state.*.valueReads[operation_index] != 1 || state_module.State.valueHome(state, operation_index) != 0 { return false }
+         if state_module.State.isFloatType(state, operation.typeId) { return false }
++        // (A checked operation's flags are the whole word's.)
++        if lir_module.isChecked(operation) && width != 8 { return false }
+         const constant = state_module.State.lazyImmediate32(state, operation.arg1)
+         if !constant.0 { return false }
+         const store_index = Self.nextOperation(state, operation_index)
+@@ -561,6 +563,7 @@ pub const Memory = struct {
+         const base = Self.fusedBase(state, target.Register.rcx)
+         const immediate = state_module.State.takeImmediate32(state, operation.arg1)
+         encoder.emitAluMemImm(state.*.enc, base, state.*.fusedOffset, immediate.1, extension, width)
++        state_module.State.emitOverflowCheck(state, operation_index, operation)
+         state.*.fusedGep = lir_module.NONE
+         state.*.arithmeticDone = operation_index
+         state.*.storeDone = store_index
+diff --git a/compiler/selfhost/backend/x86_64/codegen/state.mlx b/compiler/selfhost/backend/x86_64/codegen/state.mlx
+index be251432b..990bf001b 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/state.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/state.mlx
+@@ -77,6 +77,15 @@ pub const ComponentMap = struct {
+     value: i32
+ }
+ 
++// A checked operation's jump that waits for its function's cold end:
++// where its 32-bit distance is in the code, the source of the operation,
++// and the trap it was given.
++const TrapSite = struct {
++    fixup: usize
++    source: usize
++    stub: usize
++}
++
+ pub const State = struct {
+     enc: *encoder.Encoder
+     lir: *lir_module.Lir
+@@ -123,6 +132,15 @@ pub const State = struct {
+     // An operation already done on memory with its load and store
+     // (Memory.emitReadModifyWrite).
+     arithmeticDone: usize
++    // The checked operations of the function being emitted whose jumps
++    // wait for its cold end (TrapSite; emitOverflowCheck, flushTrapSites).
++    trapSites: *vector.Vector
++    // --wide-overflow=report: a checked operation that overflows calls
++    // the program's mlxOverflowReport through the overflow thunk and goes
++    // on, where it would trap.
++    overflowReports: bool
++    // Whether a report's call was made (the thunk is emitted then).
++    overflowThunkUsed: bool
+     // A load already done with the global address before it (mlx-cc's
+     // irgen.loadGlobal).
+     loadDone: usize
+@@ -318,6 +336,9 @@ pub const State = struct {
+             state.*.elementDone0 = lir_module.NONE
+             state.*.elementDone1 = lir_module.NONE
+             state.*.arithmeticDone = lir_module.NONE
++            state.*.trapSites = Self.createVector(alloc, @sizeOf(TrapSite), @alignOf(TrapSite), 64)
++            state.*.overflowReports = false
++            state.*.overflowThunkUsed = false
+             state.*.loadDone = lir_module.NONE
+             state.*.deferredTest = lir_module.NONE
+             state.*.deferredTestValue = 0
+@@ -701,9 +722,76 @@ pub const State = struct {
+             if !state.*.keepBlockLabels { state.*.allocator.free(state.*.blockLabelStorage, state.*.blockLabelCapacity * BLOCK_LABEL_STRIDE, 1) }
+         }
+         Self.destroyVector(state, state.*.addrSlots)
++        Self.destroyVector(state, state.*.trapSites)
+         unsafe { state.*.allocator.free(@ptrCast([*]u8, state), @sizeOf(Self), @alignOf(Self)) }
+     }
+ 
++    // The jump of a checked add, sub or mul (lir.isChecked) right after
++    // the operation that set the flags, nothing between them: jo for a
++    // signed one, jc for an unsigned one (a carry, a borrow, or the high
++    // half of mul's product), to a trap at the function's cold end that
++    // flushTrapSites emits and fills the jump's distance in for. Not
++    // taken in a program that does not overflow, and predicted so.
++    pub fn emitOverflowCheck(state: *Self, index: usize, instruction: lir_module.Inst) -> void {
++        if !lir_module.isChecked(instruction) { return }
++        encoder.emit2(state.*.enc, 0x0F, if instruction.flags & lir_module.FLAG_CHECKED_SIGNED != 0 { 0x80 } else { 0x82 })
++        const site = TrapSite.{ .fixup = encoder.pos(state.*.enc), .source = lir_module.sourceOf(state.*.lir, index), .stub = lir_module.NONE }
++        encoder.emit4(state.*.enc, 0, 0, 0, 0)
++        unsafe { const added = vector.Vector.appendAt(state.*.trapSites, @ptrCast([*]const u8, &site)) }
++        // (The jump is no label: what the flags and rax hold still holds
++        // where it is not taken.)
++    }
++
++    // The traps the function's checked operations jump to, after its
++    // code (the function ended in a return or a jump: nothing falls in
++    // here): one for each place of the source (the sites of one
++    // expression share theirs), so the line table says which line
++    // overflowed (lir.ColdMark), each an invalid opcode that names the
++    // reason (encoder.emitTrapReason). With overflowReports each site has
++    // its own: a call of the overflow thunk, which keeps every register,
++    // and a jump back to the instruction after the site's jump; the
++    // result is the wrapped one.
++    pub fn flushTrapSites(state: *Self) -> void {
++        const count = state.*.trapSites.*.length
++        var at: usize = 0
++        while at < count {
++            var site: *TrapSite = undefined
++            unsafe { site = @ptrCast(*TrapSite, vector.Vector.at(state.*.trapSites.*, at)) }
++            var stub = lir_module.NONE
++            if !state.*.overflowReports {
++                var before = at
++                var steps: usize = 0
++                while before > 0 && steps < 32 {
++                    before -= 1
++                    steps += 1
++                    var earlier: *TrapSite = undefined
++                    unsafe { earlier = @ptrCast(*TrapSite, vector.Vector.at(state.*.trapSites.*, before)) }
++                    if earlier.*.source == site.*.source {
++                        stub = earlier.*.stub
++                        break
++                    }
++                }
++            }
++            if stub == lir_module.NONE {
++                stub = encoder.pos(state.*.enc)
++                lir_module.addColdMark(state.*.lir, stub, site.*.source)
++                if state.*.overflowReports {
++                    Self.emitReportStub(state, site.*.fixup + 4)
++                } else {
++                    encoder.emitTrapReason(state.*.enc, lir_module.TRAP_OVERFLOW)
++                }
++            }
++            site.*.stub = stub
++            encoder.patch32(state.*.enc, site.*.fixup, @intCast(i32, @intCast(i64, stub) - @intCast(i64, site.*.fixup + 4)))
++            at += 1
++        }
++        state.*.trapSites.*.length = 0
++    }
++
++    fn emitReportStub(state: *Self, back: usize) -> void {
++        encoder.emitTrapReason(state.*.enc, lir_module.TRAP_OVERFLOW)
++    }
++
+     fn destroyVector(state: *Self, value: *vector.Vector) -> void {
+         vector.Vector.deinit(value.*)
+         unsafe { state.*.allocator.free(@ptrCast([*]u8, value), @sizeOf(vector.Vector), @alignOf(vector.Vector)) }
+diff --git a/compiler/selfhost/backend/x86_64/encoder.mlx b/compiler/selfhost/backend/x86_64/encoder.mlx
+index b4f3eb7ea..58df5995d 100644
+--- a/compiler/selfhost/backend/x86_64/encoder.mlx
++++ b/compiler/selfhost/backend/x86_64/encoder.mlx
+@@ -1661,6 +1661,13 @@ pub fn emitCqo(enc: *Encoder) -> void {
+     emit2(enc, 0x48, 0x99)
+ }
+ 
++// mul r64: rdx:rax = rax * factor, unsigned; the carry and the overflow
++// flag set when rdx is not 0 (F7 /4).
++pub fn emitMultiplyWide(enc: *Encoder, factor: target.Register) -> void {
++    enc.*.raxStackSlot = 0
++    emit3(enc, target.encodeRex(true, false, false, target.needsRex(factor)), 0xF7, target.encodeModRm(3, 4, target.lo3(factor)))
++}
++
+ pub fn emitDivide(enc: *Encoder, divisor: target.Register, signed: bool) -> void {
+     enc.*.raxStackSlot = 0
+     emit3(enc, target.encodeRex(true, false, false, target.needsRex(divisor)), 0xF7, target.encodeModRm(3, if signed { 7 } else { 6 }, target.lo3(divisor)))
+@@ -1849,6 +1856,14 @@ pub fn emitTrap(enc: *Encoder) -> void {
+     emit2(enc, 0x0F, 0x0B)
+ }
+ 
++// A trap that says why (lir.TRAP_OVERFLOW, 1 to 7): ud1 with the reason
++// as its operand byte's register (0F B9 C0+reason), an invalid opcode as
++// ud2 is; std.crash and the kernel's report read the reason back from
++// the three bytes at the place the processor stopped.
++pub fn emitTrapReason(enc: *Encoder, reason: usize) -> void {
++    emit3(enc, 0x0F, 0xB9, @intCast(u8, 0xC0 | (reason & 7)))
++}
++
+ // ---------------------------------------------------------------------------
+ // Dynamic linking: imported functions (called through GOT slots), exported
+ // functions, and the writable data area.
+diff --git a/compiler/selfhost/driver/options.mlx b/compiler/selfhost/driver/options.mlx
+index 769f0b0ac..4be60c3f3 100644
+--- a/compiler/selfhost/driver/options.mlx
++++ b/compiler/selfhost/driver/options.mlx
+@@ -29,6 +29,18 @@ pub const Options = struct {
+     traceEnabled: bool
+     optimizationLevel: u8
+     runtimeSafety: bool
++    // --wide-overflow=wrap|trap|report: what a checked + - * or unary -
++    // of an integer of 64 bits or wider does when it overflows at run
++    // time, where the checks are on (runtimeSafety). wrap (the default
++    // in this phase): nothing, the result is the wrapped one, as the
++    // compiler always did. trap: the program stops, as the narrower
++    // integers' overflow stops it and as the spec asks. report: the
++    // place is said once through the program's own mlxOverflowReport
++    // and the arithmetic goes on wrapped (the kernel and the programs
++    // the desktop cannot do without, until they have been run on a real
++    // machine). The codes are lower.mlx's WIDE_WRAP, WIDE_TRAP and
++    // WIDE_REPORT.
++    wideOverflow: u8
+     // The command line, for repeated options such as --library.
+     argumentPointer: [*]const [*]const u8
+     argumentCount: usize
+@@ -178,6 +190,15 @@ pub const Options = struct {
+                 result.runtimeSafety = true
+             } else if Self.equals(argument, "--safety=off") {
+                 result.runtimeSafety = false
++            } else if Self.equals(argument, "--wide-overflow=wrap") {
++                result.wideOverflow = 0
++            } else if Self.equals(argument, "--wide-overflow=trap") {
++                result.wideOverflow = 1
++            } else if Self.equals(argument, "--wide-overflow=report") {
++                result.wideOverflow = 2
++            } else if Self.startsWith(argument, "--wide-overflow=") {
++                result.invalidOptionPointer = argument.pointer
++                result.invalidOptionLength = argument.length
+             } else if Self.equals(argument, "--target=x86_64-linux") {
+                 result.target = Target.x86_64_linux
+             } else if Self.equals(argument, "--target=x86_64-brixos") {
+@@ -320,6 +341,7 @@ pub const Options = struct {
+                 .traceEnabled = false,
+                 .optimizationLevel = 2,
+                 .runtimeSafety = true,
++                .wideOverflow = 0,
+                 .argumentPointer = @ptrFromInt([*]const [*]const u8, 0),
+                 .argumentCount = 0,
+                 .target = defaultTarget(),
+diff --git a/compiler/selfhost/driver/pipeline.mlx b/compiler/selfhost/driver/pipeline.mlx
+index 30db2a14f..068450622 100644
+--- a/compiler/selfhost/driver/pipeline.mlx
++++ b/compiler/selfhost/driver/pipeline.mlx
+@@ -56,6 +56,16 @@ pub const Pipeline = struct {
+                 reporter_module.Reporter.finish(&reporter)
+                 return 2
+             }
++            if options.invalidOptionLength != 0 && Self.invalidOptionIs(options, "--wide-overflow=") {
++                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "unknown --wide-overflow; expected --wide-overflow=wrap, --wide-overflow=trap or --wide-overflow=report")
++                reporter_module.Reporter.finish(&reporter)
++                return 2
++            }
++            if options.wideOverflow != 0 && options.target != options_module.Target.x86_64_linux && options.target != options_module.Target.x86_64_brixos && options.target != options_module.Target.x86_64_freestanding {
++                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--wide-overflow=trap and =report are made for x86_64 only: this target's code has no check of a 64-bit overflow")
++                reporter_module.Reporter.finish(&reporter)
++                return 2
++            }
+             if options.reportFrames && !Self.namesSource(options) {
+                 reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--report=frames: the names come right after the option, before the .mlx file it reports on")
+                 reporter_module.Reporter.finish(&reporter)
+@@ -401,6 +411,7 @@ pub const Pipeline = struct {
+         var ir = lir.initCapacity(allocator, node_count + node_count / 2 + 64, node_count / 2 + 64)
+         var builder = lower.init(&ir, type_store, symbol_store, loader, allocator, options.optimizationLevel, options.runtimeSafety)
+         lower.setStaticAddresses(&builder, Self.loadedAsLinked(options))
++        lower.setWideOverflow(&builder, options.wideOverflow)
+         // (x86_64 keeps the aggregate arena in r14 and r15; aarch64 in one
+         // global its helper bumps.)
+         lower.setArenaRegisters(&builder, Self.hasArenaRegisters(options))
+@@ -1043,7 +1054,11 @@ pub const Pipeline = struct {
+     }
+ 
+     fn isReportOption(options: options_module.Options) -> bool {
+-        const prefix: []const u8 = "--report="
++        return Self.invalidOptionIs(options, "--report=")
++    }
++
++    // Whether the option whose value was refused starts with `prefix`.
++    fn invalidOptionIs(options: options_module.Options, prefix: []const u8) -> bool {
+         if options.invalidOptionLength < prefix.length { return false }
+         var at: usize = 0
+         while at < prefix.length {
+diff --git a/compiler/selfhost/ir/lir.mlx b/compiler/selfhost/ir/lir.mlx
+index af57c8e34..f509e6a87 100644
+--- a/compiler/selfhost/ir/lir.mlx
++++ b/compiler/selfhost/ir/lir.mlx
+@@ -223,6 +223,40 @@ pub const FLAG_NUMBER: u8 = 64
+ // (escape.mlx, hold). No code depends on it.
+ pub const FLAG_HANDS_BACK: u8 = 128
+ 
++// On an add, sub or mul of 64-bit integers: the operation is checked
++// (spec operators.xml, Arithmetic). An unsigned one overflows when it
++// carries or borrows out of the word, a signed one when the result's sign
++// is not the exact result's; the backend reads the processor's flags
++// right after the operation (x86_64: jc or jo to a trap of the function's
++// cold end, AArch64: b.cs, b.cc or b.vs) and the result is the wrapped
++// one where it goes on (--wide-overflow=report). No pass may drop such an
++// instruction as unread, fold it when its constants overflow, or make it
++// a common value of an unchecked one (the flags are part of its
++// identity, optimize.sameValue); none moves an instruction. The lowering
++// sets one of the two (lower.mlx, emitArithmeticPolicy, checkNegation).
++pub const FLAG_CHECKED_UNSIGNED: u8 = 16
++pub const FLAG_CHECKED_SIGNED: u8 = 32
++
++pub fn isChecked(inst: Inst) -> bool {
++    return inst.flags & (FLAG_CHECKED_UNSIGNED | FLAG_CHECKED_SIGNED) != 0 && (inst.opcode == Opcode.add || inst.opcode == Opcode.sub || inst.opcode == Opcode.mul)
++}
++
++// What an unreachable_inst that a failed check jumps to says in its
++// arg0 (NONE: nothing, a place that is not reached): the trap's
++// instruction carries it (x86_64: ud1 with the reason in its operand
++// byte, where a plain trap is ud2; AArch64: udf with the reason as its
++// immediate), and std.crash and the kernel's report read it back.
++pub const TRAP_OVERFLOW: usize = 1
++
++// A place of the code outside the instructions' order (a function's
++// cold end: the traps of its checked operations) and the source it
++// belongs to, for the line table (object/symbol_table.mlx merges them
++// in by offset).
++pub const ColdMark = struct {
++    offset: usize
++    source: usize
++}
++
+ pub fn resultOnly(inst: Inst) -> bool {
+     return inst.opcode == Opcode.external_value && inst.flags & FLAG_RESULT_ONLY != 0
+ }
+@@ -465,6 +499,9 @@ pub const Lir = struct {
+     tlsImage: usize
+     // The call arguments that are borrows (BorrowMark).
+     borrowMarks: *BorrowMarks
++    // The cold places of the code (ColdMark), in the order of their
++    // offsets.
++    coldMarks: *vector.Vector
+ }
+ 
+ // The largest frame the x86_64 backend enters without its probe.
+@@ -495,6 +532,8 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
+         const borrow_marks = @ptrCast(*BorrowMarks, allocator.alloc(@sizeOf(BorrowMarks), @alignOf(BorrowMarks)).?)
+         borrow_marks.*.length = 0
+         borrow_marks.*.capacity = 0
++        const cold_marks = @ptrCast(*vector.Vector, allocator.alloc(@sizeOf(vector.Vector), @alignOf(vector.Vector)).?)
++        vector.Vector.initAt(cold_marks, allocator, @sizeOf(ColdMark), @alignOf(ColdMark), 16)
+         return Lir.{
+             .instructions = instructions,
+             .extraData = extra_data,
+@@ -511,6 +550,7 @@ pub fn initCapacity(allocator: Allocator, instruction_capacity: usize, extra_cap
+             .tlsSize = 0,
+             .tlsImage = NONE,
+             .borrowMarks = borrow_marks,
++            .coldMarks = cold_marks,
+         }
+     }
+ }
+@@ -598,6 +638,17 @@ pub fn addBorrowMark(lir: *Lir, call: usize, argument: usize, flags: usize, sour
+     marks.*.length += 1
+ }
+ 
++pub fn addColdMark(lir: *Lir, offset: usize, source: usize) -> void {
++    const mark = ColdMark.{ .offset = offset, .source = source }
++    unsafe { const added = vector.Vector.appendAt(lir.*.coldMarks, @ptrCast([*]const u8, &mark)) }
++}
++
++pub fn coldMarkCount(lir: *Lir) -> usize { return lir.*.coldMarks.*.length }
++
++pub fn coldMarkAt(lir: *Lir, index: usize) -> ColdMark {
++    unsafe { return @ptrCast(*ColdMark, vector.Vector.at(lir.*.coldMarks.*, index)).* }
++}
++
+ pub fn sourceOf(lir: *Lir, index: usize) -> usize {
+     if index >= lir.*.sources.*.length { return NONE }
+     unsafe { return @ptrCast(*usize, vector.Vector.at(lir.*.sources.*, index)).* }
+@@ -1036,6 +1087,7 @@ pub fn deinit(lir: *Lir) -> void {
+     vector.Vector.deinit(lir.*.globalAddresses.*)
+     vector.Vector.deinit(lir.*.sources.*)
+     vector.Vector.deinit(lir.*.codeOffsets.*)
++    vector.Vector.deinit(lir.*.coldMarks.*)
+     unsafe {
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.instructions), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.extraData), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+@@ -1044,6 +1096,7 @@ pub fn deinit(lir: *Lir) -> void {
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.stringLiterals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globals), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.globalAddresses), @sizeOf(vector.Vector), @alignOf(vector.Vector))
++        lir.*.allocator.free(@ptrCast([*]u8, lir.*.coldMarks), @sizeOf(vector.Vector), @alignOf(vector.Vector))
+         if lir.*.borrowMarks.*.capacity != 0 { lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks.*.items), lir.*.borrowMarks.*.capacity * @sizeOf(BorrowMark), @alignOf(BorrowMark)) }
+         lir.*.allocator.free(@ptrCast([*]u8, lir.*.borrowMarks), @sizeOf(BorrowMarks), @alignOf(BorrowMarks))
+     }
+diff --git a/compiler/selfhost/ir/lower.mlx b/compiler/selfhost/ir/lower.mlx
+index 82708b211..eb2771583 100644
+--- a/compiler/selfhost/ir/lower.mlx
++++ b/compiler/selfhost/ir/lower.mlx
+@@ -449,6 +449,10 @@ pub const LirBuilder = struct {
+     inlineMissCount: usize
+     optimizationLevel: u8
+     runtimeSafety: bool
++    // What a checked + - * or unary - of an integer of 64 bits or wider
++    // does on overflow where runtimeSafety is on (WIDE_WRAP, WIDE_TRAP,
++    // WIDE_REPORT; the driver's --wide-overflow).
++    wideOverflow: u8
+     currentGenericInstance: usize
+     // Errors semantic analysis said of bodies read for the lowering
+     // (readInstanceBody), and the aggregate whose methods were last seen
+@@ -594,6 +598,7 @@ pub fn init(
+             .inlineMissCount = 0,
+             .optimizationLevel = optimization_level,
+             .runtimeSafety = runtime_safety,
++            .wideOverflow = WIDE_WRAP,
+             .currentGenericInstance = lir.NONE,
+             .instanceErrors = 0,
+             .readOwner = lir.NONE,
+@@ -624,6 +629,17 @@ pub fn setStaticAddresses(builder: *LirBuilder, enabled: bool) -> void {
+     builder.*.staticAddresses = enabled
+ }
+ 
++// --wide-overflow: nothing (the result wraps, as it always did), the
++// trap the narrower integers' overflow is, or a report and the wrapped
++// result.
++pub const WIDE_WRAP: u8 = 0
++pub const WIDE_TRAP: u8 = 1
++pub const WIDE_REPORT: u8 = 2
++
++pub fn setWideOverflow(builder: *LirBuilder, mode: u8) -> void {
++    builder.*.wideOverflow = mode
++}
++
+ pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
+     builder.*.arenaRegisters = enabled
+ }
+@@ -3667,7 +3683,9 @@ fn isMainName(pointer: [*]const u8, length: usize) -> bool {
+ }
+ 
+ fn typeWordCount(builder: *LirBuilder, type_id: usize) -> usize {
+-    if type_id == 0 { return 1 }
++    // (No type, or a value that has none: one word. Store.get of lir.NONE
++    // is an address before the store's types.)
++    if type_id == 0 || type_id == lir.NONE { return 1 }
+     const value = types_store.Store.get(builder.*.typeStore, type_id)
+     if value.*.kind == types_store.Kind.slice { return 2 }
+     // An integer wider than a word: its words, the low one first.
+@@ -7547,13 +7565,25 @@ fn emitComparison(builder: *LirBuilder, predicate: lir.CmpPredicate, lhs: usize,
+ }
+ 
+ fn emitTrapIf(builder: *LirBuilder, condition: usize) -> void {
++    emitTrapFor(builder, condition, lir.NONE)
++}
++
++// A failed arithmetic check's trap: it says that it is one
++// (lir.TRAP_OVERFLOW), and the crash report says "integer overflow".
++fn emitOverflowTrapIf(builder: *LirBuilder, condition: usize) -> void {
++    emitTrapFor(builder, condition, lir.TRAP_OVERFLOW)
++}
++
++fn emitTrapFor(builder: *LirBuilder, condition: usize, reason: usize) -> void {
+     const trap_block = builder.*.blockCounter
+     builder.*.blockCounter += 1
+     const continue_block = builder.*.blockCounter
+     builder.*.blockCounter += 1
+     lir.addInst(builder.*.lir, lir.condBranch(condition, trap_block, continue_block))
+     lir.addInst(builder.*.lir, lir.blockLabelInst(trap_block))
+-    lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE))
++    var trap = lir.initInst(lir.Opcode.unreachable_inst, lir.NONE)
++    trap.arg0 = reason
++    lir.addInst(builder.*.lir, trap)
+     lir.addInst(builder.*.lir, lir.blockLabelInst(continue_block))
+ }
+ 
+@@ -7612,12 +7642,31 @@ fn wrapInteger(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
+ // product of types wider than 32 bits may not fit the register at all:
+ // it is also checked by dividing it by one factor (wrappedProduct).
+ // (tests/524_narrow_overflow_runtime.mlx, tests/run_narrow_overflow.sh.)
++//
++// An integer of 64 bits fills the register: nothing above it tells an
++// overflow, the processor's flags do. A checked + - * of one is the
++// plain instruction marked checked (lir.FLAG_CHECKED_SIGNED or
++// _UNSIGNED), and the backend jumps on the flags right after it to a
++// trap at the function's cold end (or, --wide-overflow=report, to a
++// report after which the wrapped result is used). Only where the
++// run-time checks are on and --wide-overflow is not wrap; then a signed
++// / of the smallest value by -1, which the processor faults on, traps
++// before it as an overflow does. (tests/791_wide_overflow_runtime.mlx,
++// tests/run_wide_overflow.sh.)
+ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opcode, lhs: usize, rhs: usize, type_id: usize) -> usize {
+-    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, rhs))
+     const wrapping = kind == lexer.Kind.plus_percent || kind == lexer.Kind.minus_percent || kind == lexer.Kind.asterisk_percent
++    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
++    if !wrapping && !saturating && checksWide(builder, type_id) {
++        if opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul {
++            var checked = lir.binary(opcode, type_id, lhs, rhs)
++            checked.flags = if isSignedIntegerType(builder, type_id) { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED }
++            return lir.addInst(builder.*.lir, checked)
++        }
++        if opcode == lir.Opcode.div && builder.*.wideOverflow == WIDE_TRAP { checkSmallestQuotient(builder, lhs, rhs, type_id) }
++    }
++    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, rhs))
+     if wrapping { return wrapInteger(builder, raw, type_id) }
+ 
+-    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
+     const bits = integerBitWidth(builder, type_id)
+     if !isIntegerKind(builder, type_id) { return raw }
+     if bits >= 64 {
+@@ -7641,13 +7690,38 @@ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opco
+     }
+     if overflow == lir.NONE { return raw }
+     if !saturating {
+-        if builder.*.runtimeSafety { emitTrapIf(builder, overflow) }
++        if builder.*.runtimeSafety { emitOverflowTrapIf(builder, overflow) }
+         return raw
+     }
+     const bound = if opcode == lir.Opcode.sub { lir.addInst(builder.*.lir, lir.constI(type_id, 0)) } else { max }
+     return selectInteger(builder, overflow, raw, bound)
+ }
+ 
++// Whether a checked operation of `type_id` is one of a 64-bit integer
++// that is checked at run time: the checks on, --wide-overflow not wrap.
++fn checksWide(builder: *LirBuilder, type_id: usize) -> bool {
++    if !builder.*.runtimeSafety || builder.*.wideOverflow == WIDE_WRAP { return false }
++    return isIntegerKind(builder, type_id) && integerBitWidth(builder, type_id) == 64
++}
++
++// Before a signed 64-bit division: the smallest value divided by -1 is
++// one more than the largest (and faults in the processor's idiv): the
++// overflow's trap.
++fn checkSmallestQuotient(builder: *LirBuilder, lhs: usize, rhs: usize, type_id: usize) -> void {
++    if !isSignedIntegerType(builder, type_id) { return }
++    // (A constant divisor other than -1, a constant dividend other than
++    // the smallest value: nothing to check.)
++    const divisor = lir.getInst(builder.*.lir, rhs)
++    if divisor.opcode == lir.Opcode.const_i && divisor.arg0 != 18446744073709551615 { return }
++    const dividend = lir.getInst(builder.*.lir, lhs)
++    if dividend.opcode == lir.Opcode.const_i && dividend.arg0 != 9223372036854775808 { return }
++    const smallest = lir.addInst(builder.*.lir, lir.constI(type_id, 9223372036854775808))
++    const minus_one = lir.addInst(builder.*.lir, lir.constI(type_id, 18446744073709551615))
++    const is_smallest = emitComparison(builder, lir.CmpPredicate.eq, lhs, smallest)
++    const by_minus_one = emitComparison(builder, lir.CmpPredicate.eq, rhs, minus_one)
++    emitOverflowTrapIf(builder, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, is_smallest, by_minus_one)))
++}
++
+ // The result of a checked or saturating operation on a signed type
+ // narrower than 64 bits (emitArithmeticPolicy): `raw` when it is in the
+ // type's range, else a trap (checked) or the bound on the side of the
+@@ -7671,7 +7745,7 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs:
+         side = lhs
+     }
+     if !saturating {
+-        emitTrapIf(builder, overflow)
++        emitOverflowTrapIf(builder, overflow)
+         return raw
+     }
+     // The largest value, or past it the smallest: the largest with every
+@@ -7793,9 +7867,13 @@ fn shiftedOut(builder: *LirBuilder, lhs: usize, count: usize, raw: usize, type_i
+ // checked as that subtraction is (emitArithmeticPolicy): it overflows for
+ // the smallest value of a signed type and for every value but 0 of an
+ // unsigned one; `0 -% x` wraps.
++// Of a 64-bit integer (checksWide) it is that subtraction marked checked:
++// 0 - x borrows for every unsigned x but 0, and overflows as a signed
++// subtraction for the smallest value alone.
+ fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id: usize) -> usize {
+     const bits = integerBitWidth(builder, type_id)
+-    if !isIntegerKind(builder, type_id) || bits >= 64 || !builder.*.runtimeSafety { return negated }
++    if !isIntegerKind(builder, type_id) || bits > 64 || !builder.*.runtimeSafety { return negated }
++    if bits == 64 && !checksWide(builder, type_id) { return negated }
+     const signed = isSignedIntegerType(builder, type_id)
+     // A constant whose negation fits (a negative literal, 0 - 5): nothing
+     // to check.
+@@ -7804,13 +7882,20 @@ fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id:
+         if !signed && operand_inst.arg0 == 0 { return negated }
+         const largest = @bitCast(isize, integerMask(builder, type_id) >> 1)
+         const value = @bitCast(isize, operand_inst.arg0)
+-        if signed && value >= 0 - largest && value <= largest { return negated }
++        if signed && value >= 0 -% largest && value <= largest { return negated }
++    }
++    if bits == 64 {
++        const subtraction = lir.instAt(builder.*.lir, negated)
++        if subtraction.*.opcode == lir.Opcode.sub && subtraction.*.arg1 == operand {
++            subtraction.*.flags = subtraction.*.flags | (if signed { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED })
++        }
++        return negated
+     }
+     if signed {
+-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
++        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
+     } else {
+         const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
+-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
++        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
+     }
+     return negated
+ }
+diff --git a/compiler/selfhost/ir/optimize.mlx b/compiler/selfhost/ir/optimize.mlx
+index 12318dc2b..26054ef80 100644
+--- a/compiler/selfhost/ir/optimize.mlx
++++ b/compiler/selfhost/ir/optimize.mlx
+@@ -934,7 +934,9 @@ fn dropExtends(ir: *lir.Lir, sensitive: [*]usize, count: usize) -> usize {
+     while index < count {
+         const inst = lir.getInst(ir, index)
+         const op = inst.opcode
+-        if op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul || op == lir.Opcode.bit_and || op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor || op == lir.Opcode.shl {
++        // (A checked operation reads its operands whole: its flags are the
++        // whole word's.)
++        if (op == lir.Opcode.add || op == lir.Opcode.sub || op == lir.Opcode.mul || op == lir.Opcode.bit_and || op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor || op == lir.Opcode.shl) && !lir.isChecked(inst) {
+         } else if op == lir.Opcode.shr {
+             markSensitive(sensitive, count, inst.arg0)
+         } else if op == lir.Opcode.extend && inst.arg1 <= 32 {
+@@ -1153,7 +1155,7 @@ fn foldConstants(ir: *lir.Lir, count: usize, simplified: *usize) -> usize {
+         } else if inst.opcode == lir.Opcode.shl && bothConstant(ir, inst, count) && constantValue(ir, inst.arg1) < 64 {
+             lir.setInst(ir, index, lir.constI(inst.typeId, constantValue(ir, inst.arg0) << @intCast(u6, constantValue(ir, inst.arg1))))
+             folded += 1
+-        } else if isWrappingArithmetic(inst.opcode) && bothConstant(ir, inst, count) && region_loads.integerClass(inst.typeId).0 {
++        } else if isWrappingArithmetic(inst.opcode) && bothConstant(ir, inst, count) && region_loads.integerClass(inst.typeId).0 && !overflowsChecked(inst, constantValue(ir, inst.arg0), constantValue(ir, inst.arg1)) {
+             // (Integers alone, as the back end does them: 64 bits,
+             // wrapping; the extend after, if any, narrows.)
+             lir.setInst(ir, index, lir.constI(inst.typeId, foldWrapping(inst.opcode, constantValue(ir, inst.arg0), constantValue(ir, inst.arg1))))
+@@ -1598,6 +1600,35 @@ fn bothConstant(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
+     return isConstant(ir, inst.arg0, count) && isConstant(ir, inst.arg1, count)
+ }
+ 
++// Whether the checked add, sub or mul `inst` (lir.isChecked) of the
++// constants `left` and `right` overflows: it is left as it is then, and
++// traps where the program comes to it (constants met only after
++// inlining: the compile-time evaluation refuses what it sees itself).
++// An operation that is not checked never does.
++fn overflowsChecked(inst: lir.Inst, left: usize, right: usize) -> bool {
++    if !lir.isChecked(inst) { return false }
++    if inst.flags & lir.FLAG_CHECKED_SIGNED == 0 {
++        if inst.opcode == lir.Opcode.add { return left +% right < left }
++        if inst.opcode == lir.Opcode.sub { return left < right }
++        return left != 0 && (left *% right) / left != right
++    }
++    const sign: usize = 9223372036854775808
++    if inst.opcode == lir.Opcode.add {
++        const sum = left +% right
++        return (left ^ sum) & (right ^ sum) & sign != 0
++    }
++    if inst.opcode == lir.Opcode.sub {
++        const difference = left -% right
++        return (left ^ right) & (left ^ difference) & sign != 0
++    }
++    const all: usize = 18446744073709551615
++    if left == 0 || right == 0 { return false }
++    if left == all { return right == sign }
++    if right == all { return left == sign }
++    const product = @bitCast(i64, left *% right)
++    return product / @bitCast(i64, left) != @bitCast(i64, right)
++}
++
+ fn isWrappingArithmetic(opcode: lir.Opcode) -> bool {
+     return opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul
+ }
+@@ -1736,7 +1767,8 @@ fn eliminateUnused(ir: *lir.Lir, uses: [*]usize, count: usize) -> usize {
+     while index > 0 {
+         index -= 1
+         const inst = lir.getInst(ir, index)
+-        if uses[index] == 0 && isPure(inst.opcode) {
++        // (A checked operation nothing reads still traps where it overflows.)
++        if uses[index] == 0 && isPure(inst.opcode) && !lir.isChecked(inst) {
+             removeOperandUses(ir, inst, uses, count)
+             lir.setInst(ir, index, lir.initInst(lir.Opcode.dead, lir.NONE))
+             eliminated += 1
+diff --git a/compiler/selfhost/object/symbol_table.mlx b/compiler/selfhost/object/symbol_table.mlx
+index fbc514aca..5ac746012 100644
+--- a/compiler/selfhost/object/symbol_table.mlx
++++ b/compiler/selfhost/object/symbol_table.mlx
+@@ -114,12 +114,29 @@ fn buildLines(allocator: Allocator, lines: *Lines, loader: *modules.Loader, star
+     var last_line: usize = 0
+     var last_offset: usize = lir.NONE
+     var index: usize = 0
+-    while index < lir.instCount(ir) {
+-        const source = lir.sourceOf(ir, index)
++    // The instructions in their order, and between them the cold places
++    // (lir.ColdMark: the traps at a function's end), each where its
++    // offset puts it: after the instructions that end at it, before the
++    // next function's.
++    var cold: usize = 0
++    const instruction_count = lir.instCount(ir)
++    const cold_count = lir.coldMarkCount(ir)
++    while index < instruction_count || cold < cold_count {
++        var source = lir.NONE
++        var offset: usize = 0
++        if cold < cold_count && (index >= instruction_count || lir.coldMarkAt(ir, cold).offset < lir.codeOffsetOf(ir, index)) {
++            const mark = lir.coldMarkAt(ir, cold)
++            source = mark.source
++            offset = mark.offset
++            cold += 1
++        } else {
++            source = lir.sourceOf(ir, index)
++            offset = lir.codeOffsetOf(ir, index)
++            index += 1
++        }
+         if source != lir.NONE {
+             const module = source >> 32
+             const byte = source & 4294967295
+-            const offset = lir.codeOffsetOf(ir, index)
+             if module < module_count {
+                 // Mostly the line of the instruction before, or the next.
+                 var line: usize = 0
+@@ -147,7 +164,6 @@ fn buildLines(allocator: Allocator, lines: *Lines, loader: *modules.Loader, star
+                 }
+             }
+         }
+-        index += 1
+     }
+     elf.writeU32(lines.*.bytes, 8, @intCast(u32, count))
+     elf.writeU32(lines.*.bytes, 12, @intCast(u32, module_count))
+diff --git a/projects/brix/kernel/frame.mlx b/projects/brix/kernel/frame.mlx
+index b2c58116a..625a216c9 100644
+--- a/projects/brix/kernel/frame.mlx
++++ b/projects/brix/kernel/frame.mlx
+@@ -101,6 +101,9 @@ pub const Frame = struct {
+         const out = console.out
+         out.write("\nbrixOS: ")
+         out.write(Exception.name(self.*.vector))
++        // (The kernel's own failed check that says its reason: the
++        // compiler's ud1, 0F B9 C0+reason, 1 an integer overflow.)
++        if self.*.vector == Exception.INVALID_OPCODE && !self.fromUser() && Exception.isOverflowTrap(self.*.rip) { out.write(": integer overflow") }
+         out.write(" (")
+         out.decimal(self.*.vector)
+         out.write(") at ")
+@@ -362,6 +365,15 @@ pub const Exception = struct {
+     pub const WRITE: usize = 2
+     pub const COUNT: usize = 32
+ 
++    // Whether the kernel's code at `rip` is the trap of a checked
++    // arithmetic operation that overflowed (compiler/selfhost/backend/
++    // x86_64/encoder.mlx, emitTrapReason; lir.TRAP_OVERFLOW).
++    pub fn isOverflowTrap(rip: usize) -> bool {
++        var code: [*]const u8 = undefined
++        unsafe { code = @ptrFromInt([*]const u8, rip) }
++        return code[0] == 0x0F && code[1] == 0xB9 && code[2] == 0xC1
++    }
++
+     pub fn name(vector: usize) -> []const u8 {
+         if vector == 0 { return "divide error" }
+         if vector == 1 { return "debug" }
+diff --git a/std/src/crash.mlx b/std/src/crash.mlx
+index bc93c383b..2f3e64179 100644
+--- a/std/src/crash.mlx
++++ b/std/src/crash.mlx
+@@ -19,7 +19,9 @@
+ //       at compiler/cc/decl.mlx:...
+ //
+ // A failed runtime check (an index out of range, a subtraction below zero
+-// or an overflow) is compiled to an illegal instruction. The compiler
++// or an overflow) is compiled to an illegal instruction; an overflow's
++// says that it is one (trapReason), and the report says "integer
++// overflow" for it. The compiler
+ // writes a symbol table that names every function path:line:name; the
+ // handler reads it from the file each address is in (the program, a
+ // compositor module, a C library: /proc/self/maps says which), and walks
+@@ -508,8 +510,10 @@ export fn mlxCompositorCrashed(signal: i32, info: usize, context: usize) -> void
+         putArenaSize(message, &message_length, arena_end - arena - 8)
+         put(message, &message_length, " of values never given back, a loop that does not release its turns with ")
+         put(message, &message_length, if arena == arenaBase { "std.turns)" } else { "std.thread.Turns)" })
++    } else if signal == 4 && trapReason(rip) == TRAP_OVERFLOW {
++        put(message, &message_length, "integer overflow (a checked + - *, a negation or a signed division left its type's range)")
+     } else if signal == 4 {
+-        put(message, &message_length, "illegal instruction (a failed runtime check: an index out of range, an unsigned subtraction below zero, an overflow)")
++        put(message, &message_length, "illegal instruction (a failed runtime check: an index or a slice's bounds out of range, a shift by its type's width or more, an absent optional unwrapped)")
+     } else if signal == 11 && info != 0 && wordsAt(info)[1] & 4294967295 == SI_KERNEL && registers[TRAP_OFFSET / 8] != TRAP_PAGE_FAULT {
+         // A general protection fault: an address no page can have (bits
+         // above the 47th not all equal; the kernel says 0). The registers
+@@ -2177,6 +2181,21 @@ fn lineInImage(image: usize, size: usize, address: usize, start: usize, extent:
+ // above the frame that crashed).
+ fn pageMapped(address: usize) -> bool { return os.pageMapped(address) }
+ 
++// Why the program stopped at the invalid opcode at `rip`: the compiler
++// makes a failed check that says its reason ud1 with the reason in its
++// operand byte (0F B9 C0+reason; compiler/selfhost/backend/x86_64/
++// encoder.mlx, emitTrapReason), where a plain one is ud2. 0: it says
++// none, or the place cannot be read.
++const TRAP_OVERFLOW: usize = 1
++
++fn trapReason(rip: usize) -> usize {
++    if rip == 0 || !pageMapped(rip) || !pageMapped(rip + 2) { return 0 }
++    var code: [*]const u8 = undefined
++    unsafe { code = @ptrFromInt([*]const u8, rip) }
++    if code[0] != 0x0F || code[1] != 0xB9 || code[2] & 0xF8 != 0xC0 { return 0 }
++    return @intCast(usize, code[2] & 7)
++}
++
+ // Whether install() put the handler in place (fail() calls it itself).
+ var installed: bool = false
+ // Whether install() gave std.live its toggles (once, however
+diff --git a/tests/791_wide_overflow_runtime.mlx b/tests/791_wide_overflow_runtime.mlx
+new file mode 100644
+index 000000000..47146cf79
+--- /dev/null
++++ b/tests/791_wide_overflow_runtime.mlx
+@@ -0,0 +1,240 @@
++// Checked + - *, their assignment forms, unary - and the signed / of
++// integers of 64 bits (u64, i64, usize, isize) under
++// --wide-overflow=trap: an overflow is the trap the narrower types'
++// is (spec operators.xml, Arithmetic; compiler/selfhost/ir/lower.mlx,
++// emitArithmeticPolicy; the machine code is the operation and a jump on
++// the processor's flags, backend/x86_64/codegen/state.mlx,
++// emitOverflowCheck). The values at the bounds that fit do not trap; the
++// wrapping and the saturating operators never do; a many-pointer's index
++// is no checked arithmetic.
++//
++// With the argument `values`: the values in range, 13 when every check
++// holds, else the number of the first that failed. With a case's number:
++// that case, which overflows: the trap ends it (SIGILL), it exits 0 where
++// nothing checks (the default, --wide-overflow=wrap, and --safety=off),
++// and 2 past the last case. tests/run_wide_overflow.sh runs every case in
++// the three modes.
++
++// The operands as the program finds them when it runs (module-level
++// variables: the compiler sees no constants).
++var u_max: u64 = 0xffffffffffffffff // (per run)
++var u_zero: u64 = 0 // (per run)
++var u_one: u64 = 1 // (per run)
++var u_two: u64 = 2 // (per run)
++var u_bit32: u64 = 0x100000000 // (per run)
++var u_bit63: u64 = 0x8000000000000000 // (per run)
++var i_max: i64 = 9223372036854775807 // (per run)
++var i_min: i64 = -9223372036854775807 - 1 // (per run)
++var i_zero: i64 = 0 // (per run)
++var i_one: i64 = 1 // (per run)
++var i_two: i64 = 2 // (per run)
++var i_minus_one: i64 = -1 // (per run)
++var i_bit31: i64 = 0x80000000 // (per run)
++var i_bit32: i64 = 0x100000000 // (per run)
++var z_max: usize = 0xffffffffffffffff // (per run)
++var z_zero: usize = 0 // (per run)
++var z_one: usize = 1 // (per run)
++var s_max: isize = 9223372036854775807 // (per run)
++var s_min: isize = -9223372036854775807 - 1 // (per run)
++var s_one: isize = 1 // (per run)
++var s_minus_one: isize = -1 // (per run)
++var counter: u64 = 0xffffffffffffffff // (per run)
++var sink: u64 = 0 // (per run)
++
++const Pair = struct {
++    first: u64
++    second: i64
++}
++
++// Small enough to be inlined: the optimizer then sees the constants its
++// caller gives, and must leave the overflowing operation in place.
++fn sum(x: u64, y: u64) -> u64 { return x + y }
++fn product(x: i64, y: i64) -> i64 { return x * y }
++fn difference(x: usize, y: usize) -> usize { return x - y }
++
++const CASES: usize = 44
++
++fn overflow(k: usize) -> u64 {
++    const i_half = i_max / 2 + 1
++    var u = u_max
++    var i = i_max
++    var pair = Pair.{ .first = u_max, .second = i_min }
++    var words: [2]u64 = [2]u64{ u_max, u_zero }
++    match k {
++        // u64.
++        1 => { return u_max + u_one },
++        2 => { return u_zero - u_one },
++        3 => { return u_bit32 * u_bit32 },
++        4 => { return u_max * u_two },
++        5 => { return u_bit63 * u_two },
++        6 => { return u_bit63 + u_bit63 },
++        7 => { return -u_one },
++        8 => { u += 1
++            return u },
++        9 => { u = u_zero
++            u -= 1
++            return u },
++        10 => { u *= 3
++            return u },
++        11 => { return u_max + 1 },
++        12 => { return u_one - 2 },
++        13 => { return u_max * 16 },
++        // i64.
++        14 => { return @bitCast(u64, i_max + i_one) },
++        15 => { return @bitCast(u64, i_min - i_one) },
++        16 => { return @bitCast(u64, i_min + i_minus_one) },
++        17 => { return @bitCast(u64, i_max - i_minus_one) },
++        18 => { return @bitCast(u64, i_max * i_two) },
++        19 => { return @bitCast(u64, i_min * i_minus_one) },
++        20 => { return @bitCast(u64, i_minus_one * i_min) },
++        21 => { return @bitCast(u64, i_min * i_two) },
++        22 => { return @bitCast(u64, i_bit32 * i_bit31) },
++        23 => { return @bitCast(u64, -i_min) },
++        24 => { return @bitCast(u64, i_min / i_minus_one) },
++        25 => { i += 1
++            return @bitCast(u64, i) },
++        26 => { i = i_min
++            i -= 1
++            return @bitCast(u64, i) },
++        27 => { i *= 2
++            return @bitCast(u64, i) },
++        28 => { return @bitCast(u64, i_half + i_half) },
++        29 => { return @bitCast(u64, i_min * -1) },
++        30 => { return @bitCast(u64, i_zero - i_min) },
++        // usize and isize.
++        31 => { return z_max + z_one },
++        32 => { return z_zero - z_one },
++        33 => { return z_max * 2 },
++        34 => { return @bitCast(u64, s_max + s_one) },
++        35 => { return @bitCast(u64, s_min - s_one) },
++        36 => { return @bitCast(u64, -s_min) },
++        37 => { return @bitCast(u64, s_min / s_minus_one) },
++        // A result nothing reads.
++        38 => { const unused = u_max + u_one
++            return 0 },
++        // The operation done in memory, on a variable and on a field.
++        39 => { counter += 1
++            return counter },
++        40 => { pair.first += 1
++            return pair.first },
++        41 => { words[0] += words[0]
++            return words[0] },
++        // Constants met only after inlining.
++        42 => { return sum(0xffffffffffffffff, 1) },
++        43 => { return @bitCast(u64, product(0x100000000, 0x100000000)) },
++        44 => { return difference(0, 1) },
++        else => { return 0 },
++    }
++}
++
++fn values() -> u8 {
++    const i_half = i_max / 2
++    // The bounds reached, not passed.
++    if u_max - u_one + u_one != u_max { return 1 }
++    if u_max + u_zero != u_max { return 2 }
++    if u_zero - u_zero != 0 { return 3 }
++    if u_one - u_one != 0 { return 4 }
++    if u_max * u_one != u_max { return 5 }
++    if u_bit63 * u_one + (u_bit63 - 1) != u_max { return 6 }
++    if (u_bit32 - 1) * (u_bit32 + 1) != u_max { return 7 }
++    if u_bit32 * (u_bit32 - 1) != 0xffffffff00000000 { return 8 }
++    if -u_zero != 0 { return 9 }
++    if i_max - i_one + i_one != i_max { return 10 }
++    if i_min + i_one - i_one != i_min { return 11 }
++    if i_max + i_min != -1 { return 12 }
++    if i_min - i_min != 0 { return 13 }
++    if i_min + i_max + i_one != 0 { return 14 }
++    if i_half * i_two + i_one != i_max { return 15 }
++    if i_min * i_one != i_min { return 16 }
++    if i_one * i_min != i_min { return 17 }
++    if i_max * i_minus_one != i_min + 1 { return 18 }
++    if i_minus_one * i_max != i_min + 1 { return 19 }
++    if (i_min / 2) * i_two != i_min { return 20 }
++    if i_bit31 * i_bit31 != 0x4000000000000000 { return 21 }
++    if -i_bit32 * i_bit31 != i_min { return 22 }
++    if -i_max != i_min + 1 { return 23 }
++    if -(i_min + 1) != i_max { return 24 }
++    if -i_zero != 0 { return 25 }
++    if i_min / i_one != i_min { return 26 }
++    if i_max / i_minus_one != i_min + 1 { return 27 }
++    if (i_min + 1) / i_minus_one != i_max { return 28 }
++    if i_zero - i_max != i_min + 1 { return 29 }
++    if z_max - z_one + z_one != z_max { return 30 }
++    if s_min + s_one + s_max != 0 { return 31 }
++    if -(s_min + 1) != s_max { return 32 }
++    // The assignment forms.
++    var u = u_max - 3
++    u += 3
++    if u != u_max { return 33 }
++    u -= u_max
++    if u != 0 { return 34 }
++    u = u_bit63 - 1
++    u *= 2
++    if u != u_max - 1 { return 35 }
++    var i = i_min + 5
++    i -= 5
++    if i != i_min { return 36 }
++    i += i_max
++    if i != -1 { return 37 }
++    i *= i_max
++    if i != i_min + 1 { return 38 }
++    counter -= 1
++    counter += 1
++    if counter != u_max { return 39 }
++    var pair = Pair.{ .first = u_max - 1, .second = i_min + 1 }
++    pair.first += 1
++    pair.second -= 1
++    if pair.first != u_max || pair.second != i_min { return 40 }
++    // The wrapping operators wrap, the saturating ones stop.
++    if u_max +% u_one != 0 { return 41 }
++    if u_zero -% u_one != u_max { return 42 }
++    if u_bit32 *% u_bit32 != 0 { return 43 }
++    if i_max +% i_one != i_min { return 44 }
++    if i_min -% i_one != i_max { return 45 }
++    if i_max *% i_two != -2 { return 46 }
++    if u_max +| u_one != u_max { return 47 }
++    if u_zero -| u_one != 0 { return 48 }
++    if i_min *| i_minus_one != i_max { return 49 }
++    u = u_max
++    u +%= 2
++    if u != 1 { return 50 }
++    // A many-pointer's step is an address, not a checked sum: the element
++    // before the one pointed at.
++    var words: [4]u64 = [4]u64{ 10, 20, 30, 40 }
++    unsafe {
++        const second: [*]u64 = @ptrCast([*]u64, &words[1])
++        const back = second + z_max
++        if back[0] != 10 { return 51 }
++    }
++    // A loop's counter and its sum.
++    var total: u64 = 0
++    var at: usize = 0
++    while at < 4 {
++        total += words[at] * 3
++        at += 1
++    }
++    if total != 300 { return 52 }
++    if sum(0xfffffffffffffffe, 1) != u_max { return 53 }
++    if product(0x80000000, 0x80000000) != 0x4000000000000000 { return 54 }
++    if difference(1, 1) != 0 { return 55 }
++    return 13
++}
++
++fn decimal(text: [*]const u8) -> usize {
++    var value: usize = 0
++    var at: usize = 0
++    while text[at] >= 48 && text[at] <= 57 {
++        value = value * 10 + @intCast(usize, text[at] - 48)
++        at += 1
++    }
++    return value
++}
++
++pub fn main(arguments: [][*]const u8) -> u8 {
++    if arguments.length < 2 { return values() }
++    if arguments[1][0] == 118 { return values() }
++    const k = decimal(arguments[1])
++    if k == 0 || k > CASES { return 2 }
++    sink = overflow(k)
++    return 0
++}
+diff --git a/tests/run_wide_overflow.sh b/tests/run_wide_overflow.sh
+new file mode 100755
+index 000000000..5272179ec
+--- /dev/null
++++ b/tests/run_wide_overflow.sh
+@@ -0,0 +1,97 @@
++#!/usr/bin/env bash
++# Checked arithmetic on integers of 64 bits under --wide-overflow (spec
++# operators.xml, Arithmetic; compiler/selfhost/ir/lower.mlx,
++# emitArithmeticPolicy): tests/791_wide_overflow_runtime.mlx's values in
++# range in every mode and at every optimization level, and each of its
++# overflowing cases run as a program of its own:
++#   --wide-overflow=trap   the trap ends it (status 132: SIGILL),
++#   --wide-overflow=wrap   (the default) it wraps and exits 0, but for the
++#                          signed smallest value / -1, which the processor
++#                          faults on (136: SIGFPE),
++#   --safety=off           as wrap, whatever --wide-overflow says.
++# x86_64 only: the AArch64 backend has no wide checks (the compiler
++# refuses the option there, which is checked too).
++#
++#   tests/run_wide_overflow.sh [compiler]
++set -euo pipefail
++
++repo_root=$(cd "$(dirname "$0")/.." && pwd)
++cd "$repo_root"
++compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++failures=0
++test=791_wide_overflow_runtime
++
++fail() {
++    echo "FAIL $test $1"
++    failures=$((failures + 1))
++}
++
++# run LABEL EXPECTED OPTIONS...: the values (13), then case 1, 2, ...
++# until the program says there is none (2), each ending with EXPECTED
++# (132, or 0: then 136 too, for the division).
++run() {
++    local label=$1 expected=$2
++    shift 2
++    if ! "$compiler" --quiet "$@" "tests/$test.mlx" -o "$work/program"; then
++        fail "did not compile with $label"
++        return
++    fi
++    local status=0 k=1 as_expected=0 before=$failures
++    "$work/program" values || status=$?
++    [[ $status -eq 13 ]] || fail "with $label: the values in range, check $status"
++    while true; do
++        status=0
++        { "$work/program" "$k" > /dev/null 2>&1 || status=$?; } 2> /dev/null
++        if [[ $status -eq 2 ]]; then break; fi
++        if [[ $status -eq $expected || ( $expected -eq 0 && $status -eq 136 ) ]]; then
++            as_expected=$((as_expected + 1))
++        else
++            fail "with $label: case $k exited $status, not $expected"
++        fi
++        k=$((k + 1))
++    done
++    [[ $k -gt 40 ]] || fail "with $label: only $((k - 1)) cases ran"
++    if [[ $failures -eq $before ]]; then
++        if [[ $expected -eq 132 ]]; then
++            echo "ok   $test with $label: the values in range; all $as_expected overflowing cases trapped"
++        else
++            echo "ok   $test with $label: the values in range; all $as_expected overflowing cases went on, wrapped"
++        fi
++    fi
++}
++
++run "the default" 0
++run "--wide-overflow=wrap" 0 --wide-overflow=wrap
++for level in -O0 -O1 -O2 -O3; do
++    run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
++done
++run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
++
++status=0
++"$compiler" --quiet --wide-overflow=sometimes "tests/$test.mlx" -o "$work/program" > "$work/refused" 2>&1 || status=$?
++if [[ $status -ne 0 ]] && grep -q 'unknown --wide-overflow' "$work/refused"; then
++    echo "ok   an unknown --wide-overflow is refused"
++else
++    fail "an unknown --wide-overflow was not refused"
++fi
++
++status=0
++"$compiler" --quiet --target=aarch64-linux --wide-overflow=trap "tests/$test.mlx" -o "$work/program" > "$work/refused" 2>&1 || status=$?
++if [[ $status -ne 0 ]] && grep -q 'x86_64 only' "$work/refused"; then
++    echo "ok   --wide-overflow=trap is refused for AArch64, which has no such check"
++else
++    fail "--wide-overflow=trap was taken for AArch64"
++fi
++if "$compiler" --quiet --target=aarch64-linux "tests/$test.mlx" -o "$work/program"; then
++    echo "ok   the test compiles for AArch64 (not run here)"
++else
++    fail "did not compile for AArch64"
++fi
++
++if [[ $failures -ne 0 ]]; then
++    echo "run_wide_overflow.sh: $failures failure(s)"
++    exit 1
++fi
++echo "run_wide_overflow.sh: all checks passed"
+diff --git a/tests/support/overflow_report.mlx b/tests/support/overflow_report.mlx
+new file mode 100644
+index 000000000..730251ff0
+--- /dev/null
++++ b/tests/support/overflow_report.mlx
+@@ -0,0 +1,36 @@
++// A program that overflows three ways and fails one other check, for
++// tools/check_overflow_report.sh: argv[1] picks which (wide: a u64 sum
++// past its type, built with --wide-overflow=trap; narrow: an i32 sum
++// past its type; index: an index out of range, which is no overflow).
++// std.crash's report says "integer overflow" for the first two, with the
++// function and the line, and not for the third.
++
++const std = @import("std")
++const crash = @import("std.crash")
++
++var big: u64 = 0xffffffffffffffff // (per run)
++var small: i32 = 2147483647 // (per run)
++var one: usize = 1 // (per run)
++
++fn wide() -> u64 {
++    const a = big
++    return a + one
++}
++
++fn narrow() -> i32 {
++    return small + 1
++}
++
++fn index(at: usize) -> u8 {
++    var list: [4]u8 = [4]u8{ 1, 2, 3, 4 }
++    return list[at]
++}
++
++fn main(arguments: [][*]const u8) -> u8 {
++    _ = crash.install()
++    if arguments.length != 2 { return 2 }
++    const how = arguments[1][0]
++    if how == 'w' { return @intCast(u8, wide() & 1) }
++    if how == 'n' { return @intCast(u8, narrow() & 1) }
++    return index(one + 3)
++}
+diff --git a/tools/check_overflow_report.sh b/tools/check_overflow_report.sh
+new file mode 100755
+index 000000000..a0d2b523e
+--- /dev/null
++++ b/tools/check_overflow_report.sh
+@@ -0,0 +1,50 @@
++#!/usr/bin/env bash
++# A checked operation that overflows says so: std.crash's report of
++# tests/support/overflow_report.mlx is "integer overflow", with the
++# function and the line of the operation, for a 64-bit sum (built with
++# --wide-overflow=trap, whose trap is at the function's cold end and
++# still named by the operation's line) and for a narrower one; a failed
++# check that is no overflow (an index out of range) is not called one.
++# The reason is in the trap itself (ud1 with the reason as its operand,
++# compiler/selfhost/backend/x86_64/encoder.mlx, emitTrapReason), which
++# std.crash reads at the place the program stopped.
++#
++#   tools/check_overflow_report.sh [compiler]
++set -euo pipefail
++
++repo_root=$(cd "$(dirname "$0")/.." && pwd)
++cd "$repo_root"
++compiler=${1:-${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}}
++
++work=$(mktemp -d)
++trap 'rm -rf -- "$work"' EXIT
++fail() { echo "FAIL $1" >&2; [[ -f "${2:-}" ]] && cat "$2" >&2; exit 1; }
++
++"$compiler" --quiet --wide-overflow=trap tests/support/overflow_report.mlx -o "$work/overflowing"
++
++run() {
++    set +e
++    XDG_STATE_HOME="$work/state" "$work/overflowing" "$1" > "$work/$1.out" 2>&1
++    status=$?
++    set -e
++    [[ $status -eq 132 ]] || fail "overflowing $1 exited $status, not 132" "$work/$1.out"
++}
++
++run wide
++grep -q '^overflowing: crashed: integer overflow' "$work/wide.out" || fail "a 64-bit overflow is not called one" "$work/wide.out"
++grep -q '^  at tests/support/overflow_report.mlx:15:wide+0x[0-9a-f]* at tests/support/overflow_report.mlx:17$' "$work/wide.out" || fail "the 64-bit overflow is not placed in wide, line 17" "$work/wide.out"
++grep -q '^  from tests/support/overflow_report.mlx:29:main+0x[0-9a-f]* at tests/support/overflow_report.mlx:33$' "$work/wide.out" || fail "main (line 33) is not among the callers" "$work/wide.out"
++echo "ok   a 64-bit overflow's report says integer overflow, the function and the line"
++
++run narrow
++grep -q '^overflowing: crashed: integer overflow' "$work/narrow.out" || fail "a 32-bit overflow is not called one" "$work/narrow.out"
++grep -q ' at tests/support/overflow_report.mlx:21$' "$work/narrow.out" || fail "the 32-bit overflow is not placed at line 21" "$work/narrow.out"
++echo "ok   a narrower integer's overflow says the same"
++
++run index
++grep -q '^overflowing: crashed: illegal instruction (a failed runtime check' "$work/index.out" || fail "an index out of range is not a failed runtime check" "$work/index.out"
++grep -q 'integer overflow' "$work/index.out" && fail "an index out of range is called an overflow" "$work/index.out"
++grep -q ' at tests/support/overflow_report.mlx:26$' "$work/index.out" || fail "the index is not placed at line 26" "$work/index.out"
++echo "ok   an index out of range is not called an overflow"
++
++echo "check_overflow_report.sh: all checks passed"
+-- 
+2.43.0
+
