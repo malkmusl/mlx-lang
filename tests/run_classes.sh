@@ -36,9 +36,10 @@
 #     e6002_class_qualified_rules and e6002_field_builtin_class (step 14's
 #     rules as errors for class-qualified types), e6008_module_value (a module-level value of
 #     one stays where it is), e7004_class_cast and e7004_class_cast_generic
-#     (`@bitCast` and `@alignCast` from or to one outside `unsafe`), and
+#     (`@bitCast` and `@alignCast` from or to one outside `unsafe`),
 #     global_init_refused (what a module-level initializer through `init`
-#     does not take);
+#     does not take), and e4001_bitcast_size (bytes in memory cast to a
+#     value of another size);
 #   - warns: w7005_atomic_through_const compiles, says each expected
 #     warning, and exits 13;
 #   - runs, at -O0 and -O2, exit 13: shared_atomic_runtime,
@@ -46,7 +47,9 @@
 #     shared_heap_runtime, unsafe_undefined_runtime,
 #     immutable_static_runtime (what is lifted into `@immutable` is static
 #     memory), class_cast_runtime (a cast that gives or takes a class
-#     leaves the address as it was, whatever its shape);
+#     leaves the address as it was, whatever its shape),
+#     bitcast_words_runtime (`@bitCast` between bytes in memory and a
+#     value of words: what std moves out of memory with);
 #   - linked, programs written here: the depth check of types that name
 #     themselves holds however many there are and however deep the LOCAL
 #     address lies.
@@ -191,11 +194,12 @@ for name in e7009_write_immutable e7009_owned_through_const e7009_generic_member
     e7011_guard_in_field e7011_literal_element e7011_union_member e7011_owned_many_pointer e7011_container_element \
     e7013_sealed_literal e7013_sealed_undefined e7013_sealed_method e7013_many_pointer_index \
     e7013_shared_allocator_literal e7013_sealed_generic e7007_shared_generic e7010_generic e6002_class_qualified \
-    e6002_class_qualified_rules e6002_field_builtin_class e6008_module_value e7004_class_cast e7004_class_cast_generic global_init_refused; do
+    e6002_class_qualified_rules e6002_field_builtin_class e6008_module_value e7004_class_cast e7004_class_cast_generic global_init_refused \
+    e4001_bitcast_size; do
     refused "$name"
 done
 warns w7005_atomic_through_const
-for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime class_cast_runtime; do
+for name in shared_atomic_runtime global_init_runtime thread_class_runtime sealed_home_runtime shared_heap_runtime unsafe_undefined_runtime immutable_static_runtime class_cast_runtime bitcast_words_runtime; do
     runs "$name"
 done
 
