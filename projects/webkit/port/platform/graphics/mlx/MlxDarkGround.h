@@ -70,6 +70,8 @@ struct MlxDarkPlace {
 // of those are; the most of all otherwise.
 size_t mlxDarkBeneathVeil(const MlxDarkPlace* places, size_t count);
 
+enum MlxDarkSide : uint8_t { MlxDarkLeft, MlxDarkTop, MlxDarkRight, MlxDarkBottom };
+
 // The areas a layer's recordings painted, in the layer's own coordinates
 // (CSS pixels), the later on top: what lies where, and what became of it.
 class MlxDarkGround {
@@ -86,6 +88,8 @@ public:
         bool choice;
         // A light one that others shine through.
         bool veil { false };
+        // Sides (of 1 << MlxDarkSide) where only the piece ended.
+        uint8_t cut { 0 };
     };
 
     const Area* at(float x, float y) const;

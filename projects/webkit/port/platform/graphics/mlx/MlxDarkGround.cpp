@@ -171,6 +171,7 @@ void MlxDarkGround::replace(const SkRect& region, std::vector<Area>&& areas)
                 return;
             kept.push_back(area);
             kept.back().rect = SkRect::MakeLTRB(left, top, right, bottom);
+            kept.back().cut |= (left != area.rect.fLeft) << MlxDarkLeft | (top != area.rect.fTop) << MlxDarkTop | (right != area.rect.fRight) << MlxDarkRight | (bottom != area.rect.fBottom) << MlxDarkBottom;
         };
         auto& rect = area.rect;
         float top = std::max(rect.fTop, region.fTop);
@@ -296,6 +297,8 @@ struct Draw {
     // Ends at the recording's edge, so it may go on in the layer (a fill is
     // cut to what is painted again); and: goes on, it is known how far.
     bool cutLeft { false }, cutTop { false }, cutRight { false }, cutBottom { false };
+    // Of those, the sides that end there all the same (findEnds()).
+    uint8_t ended { 0 };
     bool goesOn { false };
     // Its middle is outside of the recording: what lay there before.
     bool elsewhere { false };
@@ -577,6 +580,7 @@ private:
     void findSheafBeneath(Draw&);
     void findRows();
     SkRect wholeOf(const Draw&) const;
+    void findEnds(Draw&, const MlxDarkPlace&);
     bool wasChosen(const Draw&) const;
 
     // --- The second: the colours.
@@ -2138,6 +2142,45 @@ void Pass::setStops(Draw& draw)
     });
 }
 
+// A box painted again alone, as one under the pointer is (a row, a button, a
+// card), ends where the piece does: known by what lay there, on the same
+// ground, with the same end; and beside it lies another colour (else it goes
+// on there, or is one with that).
+void Pass::findEnds(Draw& draw, const MlxDarkPlace& place)
+{
+    bool* cuts[4] = { &draw.cutLeft, &draw.cutTop, &draw.cutRight, &draw.cutBottom };
+    if (!m_where.ground || m_whole || std::none_of(cuts, cuts + 4, [](bool* cut) { return *cut; }))
+        return;
+    auto rect = inLayer(draw.area);
+    const float ends[4] = { rect.fLeft, rect.fTop, rect.fRight, rect.fBottom };
+    auto author = mlxDarkWord(draw.author);
+    auto beneathAuthor = mlxDarkWord(place.author);
+    auto beneathShown = mlxDarkWord(place.shown);
+    for (int side = 0; side < 4; ++side) {
+        if (!*cuts[side])
+            continue;
+        bool across = side == MlxDarkLeft || side == MlxDarkRight;
+        float in = side == MlxDarkLeft || side == MlxDarkTop ? 1 : -1;
+        bool endsHere = false, goesOn = false;
+        for (float part : { 0.5f, 0.1f, 0.9f }) {
+            auto at = [&](float off) {
+                return across ? m_where.ground->at(ends[side] + off, rect.fTop + rect.height() * part) : m_where.ground->at(rect.fLeft + rect.width() * part, ends[side] + off);
+            };
+            if (auto* beside = at(-1.5f * in); beside && beside->author == author && draw.fade == none)
+                goesOn = true;
+            auto* known = at(in);
+            if (!known || known->cut >> side & 1 || known->beneathAuthor != beneathAuthor || known->beneathShown != beneathShown)
+                continue;
+            const float others[4] = { known->rect.fLeft, known->rect.fTop, known->rect.fRight, known->rect.fBottom };
+            endsHere |= std::abs(others[side] - ends[side]) <= 1;
+        }
+        if (endsHere)
+            draw.ended |= 1 << side;
+        if (endsHere && !goesOn)
+            *cuts[side] = false;
+    }
+}
+
 // An area by what is known of it: its colour (translucent as it is), its
 // size in CSS pixels, and the width that it lies in.
 struct AreaFacts {
@@ -2379,6 +2422,7 @@ void Pass::resolveArea(Draw& draw, const MlxDarkPlace& place)
         }
         return;
     }
+    findEnds(draw, place);
     auto facts = factsOf(draw, color, draw.author);
     facts.joined = sameColor(place.author, place.shown) && joinsField(draw, place);
     auto wanted = roleOf(facts, place, m_palette);
@@ -2882,12 +2926,14 @@ void Pass::remember()
             continue;
         auto place = draw.placed ? draw.on : placeOf(draw);
         MlxDarkGround::Area area { inLayer(draw.area), mlxDarkWord(draw.author), mlxDarkWord(draw.shown), mlxDarkWord(place.author), mlxDarkWord(place.shown), draw.picture, draw.kept, draw.veil != none };
+        area.cut = (draw.cutLeft << MlxDarkLeft | draw.cutTop << MlxDarkTop | draw.cutRight << MlxDarkRight | draw.cutBottom << MlxDarkBottom) & ~draw.ended;
         if (draw.hole.isEmpty()) {
             areas.push_back(area);
             continue;
         }
         auto whole = area.rect;
         auto hole = inLayer(draw.hole);
+        area.cut = 15;
         for (auto& side : { SkRect::MakeLTRB(whole.fLeft, whole.fTop, whole.fRight, hole.fTop), SkRect::MakeLTRB(whole.fLeft, hole.fBottom, whole.fRight, whole.fBottom), SkRect::MakeLTRB(whole.fLeft, hole.fTop, hole.fLeft, hole.fBottom), SkRect::MakeLTRB(hole.fRight, hole.fTop, whole.fRight, hole.fBottom) }) {
             if (side.width() < 1 || side.height() < 1)
                 continue;
