@@ -1040,8 +1040,14 @@ coverage, clips and masks; source over, multiply, screen and the
 destination's two). Any other stage (repeated pictures, colour matrices,
 the rarer blends, floats loaded or stored) leaves the whole pipeline to
 Skia's floats, whose least and greatest of two are the port's inline
-ones (MlxSkiaFloats.h, included first by skia.mlx). Its colours are the
-floats' or 1 of 255 beside, in 5 of 1000 of the test's pixels at most.
+ones (MlxSkiaFloats.h, included first by skia.mlx); so do numbers the
+stages cannot hold, a gradient's colours out of 0 to 1, coordinates beyond
+the floats' range and sums of pixels that are not premultiplied. The
+colours one pipeline stores are the floats' or 1 of 255 beside, in 5 of
+1000 at most of the pixels the test compares (those a pipeline leaves
+alone among them). Several, for a layer or an image filter, add up, and a
+blend such as the hue shows more of a small difference (124 of 255 once in
+random drawings).
 tests/skia/check.sh compares all of them with Skia's (`--times`: their
 CPU time a pixel). The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
