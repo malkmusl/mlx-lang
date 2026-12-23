@@ -1656,8 +1656,11 @@ programs apart, not hostile ones of the same user.
   not built yet (mode_question.mlx is on brixOS's processor path only).
 - *A connection handed to or taken from another process.* The kernel's
   record is of the process that opened the end; an end sent on in a
-  message or inherited keeps it. A system program has to hand its
-  connection on itself, and ours do not.
+  message or inherited keeps it, but the mark is gone from an end the
+  moment a program that is not the system's holds it too (started with
+  it, kept through a branch and a replace, or sent it in a message). A
+  thief's connection handed to a system program stays a thief's, and a
+  system program's handed to a thief is no system program's any more.
 - *A branch of a trusted process* runs the same program and has the
   same mark.
 - *A program replaced on the disk or started from elsewhere.* The mark
