@@ -202,6 +202,8 @@ enum : unsigned {
     KindMasked = 8,
     KindMatrix = 16,
     KindOpacity = 32,
+    // (A picture not in N32: Skia blends it with its other pipeline.)
+    KindConverted = 64,
 };
 
 // Skia calls this what the frame paints with; nothing is drawn but the
@@ -512,6 +514,8 @@ private:
 
     void note(const MlxCardOp& op)
     {
+        if (op.image && op.image->colorType() != kN32_SkColorType)
+            kinds |= KindConverted;
         if (!op.quad) {
             if (op.scale != 256 || (op.flags & (MLXWEB_CARD_SPRITE_SOLID | MLXWEB_CARD_SPRITE_COPIES)) == MLXWEB_CARD_SPRITE_SOLID)
                 kinds |= KindOpacity;
@@ -1208,7 +1212,7 @@ void MlxCardCompositor::finish(uint32_t* target, const uint32_t* last, NOESCAPE 
             auto difference = compare(made.span().data(), target, m_size.width(), region);
             // (Sprites are Skia's to the bit. What is sampled is within
             // three of it, and an edge's coverage within twelve.)
-            int allowed = recorder.kinds & (KindEdges | KindMasked | KindTurned) ? 12 : recorder.kinds & (KindScaled | KindMatrix) ? 3 : recorder.kinds ? 1 : 0;
+            int allowed = recorder.kinds & (KindEdges | KindMasked | KindTurned) ? 12 : recorder.kinds & (KindScaled | KindMatrix | KindConverted) ? 3 : recorder.kinds ? 1 : 0;
             if (trace)
                 fprintf(stderr, "card frame held against the processor's: %zu pixels differ, by %d at most (%d,%d), kinds %u\n", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, recorder.kinds);
             if (difference.most > allowed) {

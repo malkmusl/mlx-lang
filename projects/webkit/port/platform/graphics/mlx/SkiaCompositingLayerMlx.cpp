@@ -229,11 +229,14 @@ void mlxForgetFilterResults()
 
 } // namespace WebCore
 
-// A render target of the CPU's context: a raster surface.
+// A render target of the CPU's context: a raster surface, in Skia's own
+// order of the channels (not the RGBA that the GPU is asked for): only
+// that is drawn by its blitters, any other is converted at every use, and
+// for the card's canvas (MlxCardCanvas.cpp) before it goes up.
 namespace SkSurfaces {
 static sk_sp<SkSurface> RenderTarget(WebCore::MlxRasterCompositingContext*, skgpu::Budgeted, const SkImageInfo& imageInfo, int, GrSurfaceOrigin, const SkSurfaceProps* surfaceProps)
 {
-    return Raster(imageInfo, surfaceProps);
+    return Raster(imageInfo.makeColorType(kN32_SkColorType), surfaceProps);
 }
 }
 
