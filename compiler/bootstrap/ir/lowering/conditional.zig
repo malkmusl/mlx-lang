@@ -8,8 +8,9 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const condition_node = builder.sema.ast_tree.extra_data[start];
     const has_else = node.data.rhs > start + 2;
     if (builder.sema.const_values.get(condition_node)) |condition| {
-        if (condition != 0) return builder.lowerNode(builder.sema.ast_tree.extra_data[start + 1]);
-        if (has_else) return builder.lowerNode(builder.sema.ast_tree.extra_data[start + 2]);
+        const type_id = builder.sema.node_types.get(node_index) orelse 0;
+        if (condition != 0) return branchValue(builder, builder.sema.ast_tree.extra_data[start + 1], type_id);
+        if (has_else) return branchValue(builder, builder.sema.ast_tree.extra_data[start + 2], type_id);
         return null;
     }
 
