@@ -57,8 +57,11 @@ passed=0
 failed=0
 met=0
 if [[ ${#chosen[@]} -eq 0 ]]; then
+    # (Skia as this tree has it, whatever the toolchain.)
+    skia=()
+    [[ -f mlx-out/webkit/lib/libSkia.a ]] && skia=(--skia "$repo_root/mlx-out/webkit/lib/libSkia.a")
     for rules in colors images; do
-        "$pages/$rules.sh" --toolchain "$toolchain" > "$work/$rules.log" 2>&1 || { cat "$work/$rules.log" >&2; failed=$(( failed + 1 )); }
+        "$pages/$rules.sh" --toolchain "$toolchain" "${skia[@]}" > "$work/$rules.log" 2>&1 || { cat "$work/$rules.log" >&2; failed=$(( failed + 1 )); }
         grep "^ok\|^FAIL" "$work/$rules.log"
     done
 fi
