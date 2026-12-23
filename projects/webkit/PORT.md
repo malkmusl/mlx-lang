@@ -833,10 +833,9 @@ tools/check_voyager_driver.sh runs all of it on Linux.
 is what is built"), seen on the host's model of the card, not on the card:
 ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
 the compositor draws the pages of the paint check as through lavapipe (16
-pages, no channel further apart than 1). Of the compositing check's 103
-pages, 101 have layers to compose and all are the same within 2 steps, but
-that TextureMapper's tiles on steep planes arrive in another order from run
-to run, on lavapipe too. Voyager scrolls a long page with the CPU
+pages, no channel further apart than 1). The compositing check's 103
+pages are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has
+two pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager scrolls a long page with the CPU
 compositor's pixels; at 3840x1080 a scrolled frame is about 200 draws and
 two submits (the draw, the copy into the window's pages), with nothing
 allocated or mapped. The device lost at any submit ends in the CPU's
