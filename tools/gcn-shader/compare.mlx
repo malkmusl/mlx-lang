@@ -1,0 +1,882 @@
+// A module compiled and run on the model of the card (wave.mlx), its
+// exports and what it writes held against the interpreter of the SPIR-V
+// (reference.mlx) with the same made-up inputs: vertex buffers, varyings,
+// blocks, push constants and textures out of a seed. The descriptors are
+// the words the driver writes (pipeline.mlx, image.mlx), the entry
+// registers those its registers ask the card for; the memory answers for
+// what the module was given and for nothing else.
+const std = @import("std")
+const wave = @import("../../projects/brix/vulkan/wave.mlx")
+const packets = @import("../../projects/brix/vulkan/packets.mlx")
+const gp = @import("../../projects/brix/vulkan/graphics_packets.mlx")
+const tiling = @import("../../projects/brix/vulkan/tiling.mlx")
+const shader = @import("../../projects/brix/vulkan/shader.mlx")
+const code = @import("../../projects/brix/vulkan/shader_code.mlx")
+const ir = @import("../../projects/brix/vulkan/shader_ir.mlx")
+const layouts = @import("./layout.mlx")
+const reference = @import("./reference.mlx")
+
+pub const Verdict = enum(u8) {
+    same,
+    // the compiler refused it (`failure`)
+    refused,
+    // the interpreter does not take it (reference.stop, .stopOp)
+    unread,
+    // the model stopped (`result`)
+    stopped,
+    // another number (`where`, `lane`, `got`, `wanted`)
+    differs,
+}
+
+pub var facts: shader.Facts = undefined
+pub var failure: shader.Failure = undefined
+pub var result: wave.Result = undefined
+pub var program: [65536]u32 = undefined
+
+// The first number that differs: an export's target * 4 + component, or
+// STORAGE + the word; and how many of `compared` did.
+pub const STORAGE: u32 = 0x10000
+pub const KILLED: u32 = 0x20000
+pub var where: u32 = 0
+pub var lane: usize = 0
+pub var got: u32 = 0
+pub var wanted: u32 = 0
+pub var differing: u32 = 0
+pub var compared: u32 = 0
+
+// ---------------------------------------------------------------------------
+// Numbers out of a seed
+
+var state: u32 = 1
+
+fn next() -> u32 {
+    state ^= state << 13
+    state ^= state >> 17
+    state ^= state << 5
+    return state
+}
+
+fn below(limit: u32) -> u32 { return (next() >> 4) % limit }
+
+fn bits(value: f32) -> u32 { return @bitCast(u32, value) }
+fn float(word: u32) -> f32 { return @bitCast(f32, word) }
+
+// Mostly between -2 and 2, a sixty-fourth apart half of the time.
+fn someFloat() -> f32 {
+    const kind = below(8)
+    if kind == 0 { return @floatFromInt(f32, below(3)) }
+    if kind < 4 { return @floatFromInt(f32, below(257)) / 64.0 - 2.0 }
+    if kind == 7 { return @floatFromInt(f32, below(20000)) / 100.0 - 100.0 }
+    return @floatFromInt(f32, below(4000001)) / 1000000.0 - 2.0
+}
+
+fn some(sort: reference.Sort) -> u32 {
+    if sort == reference.Sort.float { return bits(someFloat()) }
+    if below(16) == 0 { return next() }
+    const small = below(8)
+    return if sort == reference.Sort.signed && below(4) == 0 { 0 -% small } else { small }
+}
+
+// ---------------------------------------------------------------------------
+// The memory
+
+const BASE: u64 = 0x4512300000
+const WORDS: usize = 262144
+
+// The card's, the interpreter's, and what each word is good for.
+var card: [262144]u32 = undefined
+var own: [262144]u32 = undefined
+var right: [262144]u8 = undefined
+var used: usize = 0
+
+const SCALAR: u8 = 1
+const VECTOR: u8 = 2
+const WRITE: u8 = 4
+
+fn take(words: usize, of: u8) -> usize {
+    const at = used
+    var k: usize = 0
+    while k < words {
+        card[at + k] = 0
+        right[at + k] = of
+        k += 1
+    }
+    // the next at 256 bytes, a gap between them
+    used = (at + words + 64 + 63) / 64 * 64
+    return at
+}
+
+fn addressOf(word: usize) -> u64 { return BASE + 4 * @intCast(u64, word) }
+
+fn place(address: u64, of: u8, word: *usize) -> bool {
+    if address < BASE || (address & 3) != 0 || (address - BASE) / 4 >= 262144 { return false }
+    word.* = @intCast(usize, (address - BASE) / 4)
+    return (right[word.*] & of) != 0
+}
+
+fn scalarRead(address: u64, into: *u32) -> bool {
+    var w: usize = 0
+    if !place(address, SCALAR, &w) { return false }
+    into.* = card[w]
+    return true
+}
+
+fn vectorRead(address: u64, into: *u32) -> bool {
+    var w: usize = 0
+    if !place(address, VECTOR, &w) { return false }
+    into.* = card[w]
+    return true
+}
+
+fn vectorWrite(address: u64, value: u32) -> bool {
+    var w: usize = 0
+    if !place(address, WRITE, &w) { return false }
+    card[w] = value
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// What the descriptors name
+
+// (a literal beside a value in one if expression of f32s comes out as 0
+// today: a constant of the type instead)
+const ONE: f32 = 1.0
+
+const MOST_BLOCKS: usize = 128
+const Block = struct {
+    key: u32
+    element: u32
+    word: usize
+    words: usize
+}
+
+var blocks: [128]Block = undefined
+var blockCount: usize = 0
+const MOST_TEXTURES: usize = 128
+const Bound = struct {
+    key: u32
+    element: u32
+    texture: reference.Texture
+}
+var textures: [128]Bound = undefined
+var textureCount: usize = 0
+var lastTexture: usize = 0
+var texels: [262144]f32 = undefined
+var texelsUsed: usize = 0
+
+var filling: usize = 0
+var fillWords: usize = 0
+
+fn fill(offset: u32, sort: reference.Sort) -> void {
+    const w = @intCast(usize, offset / 4)
+    if w < fillWords { card[filling + w] = some(sort) }
+}
+
+fn measure(offset: u32, sort: reference.Sort) -> void {}
+
+// A block's memory with numbers in it: false when the module has none of
+// that key.
+fn makeBlock(key: u32, element: u32, of: u8) -> bool {
+    const bytes = reference.eachScalar(key, 16, measure)
+    if bytes == reference.NONE { return false }
+    fillWords = @intCast(usize, (bytes + 15) / 16 * 4)
+    filling = take(fillWords, of)
+    _ = reference.eachScalar(key, 16, fill)
+    blocks[blockCount] = Block.{ .key = key, .element = element, .word = filling, .words = fillWords }
+    blockCount += 1
+    return true
+}
+
+fn blockWord(key: u32, element: u32, offset: u32) -> usize {
+    var k: usize = 0
+    while k < blockCount {
+        const b = blocks[k]
+        if b.key == key && b.element == element {
+            const w = @intCast(usize, offset / 4)
+            return if w < b.words { b.word + w } else { 262144 }
+        }
+        k += 1
+    }
+    return 262144
+}
+
+fn referenceRead(key: u32, element: u32, offset: u32) -> u32 {
+    const w = blockWord(key, element, offset)
+    return if w < WORDS { own[w] } else { 0 }
+}
+
+fn referenceWrite(key: u32, element: u32, offset: u32, value: u32) -> void {
+    const w = blockWord(key, element, offset)
+    if w < WORDS { own[w] = value }
+}
+
+fn referenceTexture(key: u32, element: u32) -> *const reference.Texture {
+    var k: usize = 0
+    while k + 1 < textureCount && (textures[k].key != key || textures[k].element != element) { k += 1 }
+    return &textures[k].texture
+}
+
+fn put(mask: u32, value: u32) -> u32 { return packets.put(mask, value) }
+
+// gfx8.json's, which no image of the driver's has.
+const IMG_NUM_FORMAT_SINT: u32 = 5
+
+// A texture of a random size and kind: its descriptor's words at `at`, its
+// sampler's after them.
+fn makeTexture(key: u32, element: u32, at: usize, sort: reference.Sort, depth: bool, nearest: bool, sampler: bool) -> void {
+    const width = 1 + below(12)
+    const height = 1 + below(12)
+    var data = gp.IMG_DATA_FORMAT_8_8_8_8
+    var number = gp.IMG_NUM_FORMAT_UNORM
+    var bytes: u32 = 4
+    var channels: u32 = 4
+    var select = [4]u32{ packets.SQ_SEL_X, packets.SQ_SEL_Y, packets.SQ_SEL_Z, packets.SQ_SEL_W }
+    const kind = below(5)
+    if depth || (kind == 4 && sort == reference.Sort.float) {
+        data = gp.IMG_DATA_FORMAT_32
+        number = gp.IMG_NUM_FORMAT_FLOAT
+        channels = 1
+        select = [4]u32{ packets.SQ_SEL_X, gp.SQ_SEL_0, gp.SQ_SEL_0, gp.SQ_SEL_1 }
+    } else if sort != reference.Sort.float {
+        number = if sort == reference.Sort.signed { IMG_NUM_FORMAT_SINT } else { gp.IMG_NUM_FORMAT_UINT }
+    } else if kind == 1 {
+        select = [4]u32{ packets.SQ_SEL_Z, packets.SQ_SEL_Y, packets.SQ_SEL_X, packets.SQ_SEL_W }
+    } else if kind == 2 {
+        data = gp.IMG_DATA_FORMAT_8
+        bytes = 1
+        channels = 1
+        select = [4]u32{ packets.SQ_SEL_X, gp.SQ_SEL_0, gp.SQ_SEL_0, gp.SQ_SEL_1 }
+    } else if kind == 3 {
+        data = gp.IMG_DATA_FORMAT_8_8
+        bytes = 2
+        channels = 2
+        select = [4]u32{ packets.SQ_SEL_X, packets.SQ_SEL_Y, gp.SQ_SEL_0, gp.SQ_SEL_1 }
+    }
+    const step = if 64 / bytes > 8 { 64 / bytes } else { 8 }
+    const pitch = (width + step - 1) / step * step
+    const tiled = data == gp.IMG_DATA_FORMAT_32
+    const rows = if tiled { (height + 7) / 8 * 8 } else { height }
+    const word = take(@intCast(usize, pitch * rows * bytes / 4), VECTOR)
+    const first = texelsUsed
+    var y: u32 = 0
+    while y < height {
+        var x: u32 = 0
+        while x < width {
+            var raw = next()
+            if number == gp.IMG_NUM_FORMAT_FLOAT { raw = bits(@floatFromInt(f32, below(65)) / 64.0) }
+            const texel = if tiled { @intCast(usize, tiling.microTiled(@intCast(u64, x), @intCast(u64, y), @intCast(u64, pitch))) } else { @intCast(usize, y * pitch + x) }
+            const byte = texel * @intCast(usize, bytes)
+            const shift = @intCast(u5, 8 * @intCast(u32, byte & 3))
+            const all: u32 = if bytes == 4 { 0xFFFFFFFF } else { (@intCast(u32, 1) << @intCast(u5, 8 * bytes)) - 1 }
+            card[word + byte / 4] = (card[word + byte / 4] & ~(all << shift)) | (raw & all) << shift
+            var channel: [4]f32 = undefined
+            var c: u32 = 0
+            while c < 4 {
+                channel[c] = 0.0
+                if c < channels {
+                    const part = (raw >> @intCast(u5, 8 * c)) & 0xFF
+                    if number == gp.IMG_NUM_FORMAT_FLOAT {
+                        channel[c] = float(raw)
+                    } else if number == gp.IMG_NUM_FORMAT_UNORM {
+                        channel[c] = @floatFromInt(f32, part) / 255.0
+                    } else {
+                        const whole = @intCast(i32, part)
+                        channel[c] = @floatFromInt(f32, if sort == reference.Sort.signed && part > 127 { whole - 256 } else { whole })
+                    }
+                }
+                c += 1
+            }
+            c = 0
+            while c < 4 {
+                const from = select[c]
+                texels[texelsUsed + @intCast(usize, c)] = if from == gp.SQ_SEL_0 { 0.0 } else if from == gp.SQ_SEL_1 { ONE } else { channel[@intCast(usize, from - packets.SQ_SEL_X)] }
+                c += 1
+            }
+            texelsUsed += 4
+            x += 1
+        }
+        y += 1
+    }
+    const base = addressOf(word)
+    card[at] = @intCast(u32, (base >> 8) & 0xFFFFFFFF)
+    card[at + 1] = put(gp.SQ_IMG_RSRC_WORD1__BASE_ADDRESS_HI, @intCast(u32, (base >> 40) & 0xFF)) | put(gp.SQ_IMG_RSRC_WORD1__DATA_FORMAT, data) | put(gp.SQ_IMG_RSRC_WORD1__NUM_FORMAT, number)
+    card[at + 2] = put(gp.SQ_IMG_RSRC_WORD2__WIDTH, width - 1) | put(gp.SQ_IMG_RSRC_WORD2__HEIGHT, height - 1) | put(gp.SQ_IMG_RSRC_WORD2__PERF_MOD, 4)
+    card[at + 3] = put(gp.SQ_IMG_RSRC_WORD3__DST_SEL_X, select[0]) | put(gp.SQ_IMG_RSRC_WORD3__DST_SEL_Y, select[1]) | put(gp.SQ_IMG_RSRC_WORD3__DST_SEL_Z, select[2]) | put(gp.SQ_IMG_RSRC_WORD3__DST_SEL_W, select[3]) | put(gp.SQ_IMG_RSRC_WORD3__TILING_INDEX, if tiled { tiling.DEPTH_TILE_MODE } else { tiling.LINEAR_TILE_MODE }) | put(gp.SQ_IMG_RSRC_WORD3__TYPE, gp.SQ_RSRC_IMG_2D)
+    card[at + 4] = put(gp.SQ_IMG_RSRC_WORD4__PITCH, pitch - 1)
+    const wraps = [4]u32{ gp.SQ_TEX_WRAP, gp.SQ_TEX_MIRROR, gp.SQ_TEX_CLAMP_LAST_TEXEL, gp.SQ_TEX_CLAMP_BORDER }
+    const u = below(4)
+    const v = below(4)
+    const linear = sort == reference.Sort.float && !nearest
+    const compare = below(8)
+    const white = below(2) == 1
+    // (the selects apply outside too)
+    var border: [4]f32 = undefined
+    var outside: [4]f32 = undefined
+    var c: usize = 0
+    while c < 4 {
+        outside[c] = if select[c] == gp.SQ_SEL_1 { 1.0 } else { 0.0 }
+        border[c] = if select[c] == gp.SQ_SEL_0 { 0.0 } else if white { ONE } else { outside[c] }
+        c += 1
+    }
+    textures[textureCount] = Bound.{ .key = key, .element = element, .texture = reference.Texture.{ .width = width, .height = height, .texels = unsafe { @ptrCast([*]const f32, &texels[first]) }, .wrapU = u, .wrapV = v, .linear = linear, .border = border, .outside = outside, .compare = compare, .integer = sort != reference.Sort.float } }
+    textureCount += 1
+    lastTexture = at
+    const s = at + 8
+    if !sampler { return }
+    card[s] = put(gp.SQ_IMG_SAMP_WORD0__CLAMP_X, wraps[u]) | put(gp.SQ_IMG_SAMP_WORD0__CLAMP_Y, wraps[v]) | (if linear { 0 } else { gp.SQ_IMG_SAMP_WORD0__TRUNC_COORD }) | gp.SQ_IMG_SAMP_WORD0__COMPAT_MODE | (if depth { put(gp.SQ_IMG_SAMP_WORD0__DEPTH_COMPARE_FUNC, compare) } else { 0 })
+    const filter = if linear { gp.SQ_TEX_XY_FILTER_BILINEAR } else { gp.SQ_TEX_XY_FILTER_POINT }
+    card[s + 1] = put(gp.SQ_IMG_SAMP_WORD1__MAX_LOD, 15 * 256)
+    card[s + 2] = put(gp.SQ_IMG_SAMP_WORD2__XY_MAG_FILTER, filter) | put(gp.SQ_IMG_SAMP_WORD2__XY_MIN_FILTER, filter) | put(gp.SQ_IMG_SAMP_WORD2__MIP_FILTER, gp.SQ_TEX_Z_FILTER_POINT) | gp.SQ_IMG_SAMP_WORD2__DISABLE_LSB_CEIL | gp.SQ_IMG_SAMP_WORD2__FILTER_PREC_FIX
+    card[s + 3] = if u == 3 || v == 3 { put(gp.SQ_IMG_SAMP_WORD3__BORDER_COLOR_TYPE, if white { gp.SQ_TEX_BORDER_COLOR_OPAQUE_WHITE } else { gp.SQ_TEX_BORDER_COLOR_TRANS_BLACK }) } else { 0 }
+}
+
+fn bufferWords(at: usize, word: usize, words: usize, stride: u32) -> void {
+    const base = addressOf(word)
+    card[at] = @intCast(u32, base & 0xFFFFFFFF)
+    card[at + 1] = put(packets.SQ_BUF_RSRC_WORD1__BASE_ADDRESS_HI, @intCast(u32, (base >> 32) & 0xFFFF)) | stride << 16
+    // (bytes with a stride too: this generation's)
+    card[at + 2] = @intCast(u32, words) * 4
+    card[at + 3] = if stride == 0 { packets.bufferWord3() } else { packets.vertexWord3() }
+}
+
+var bindings: [64]ir.Binding = undefined
+var bindingCount: usize = 0
+var setWord: [4]usize = undefined
+var setsAre: u32 = 0
+
+fn makeSets(nearest: bool) -> void {
+    var size = [4]u32{ 0, 0, 0, 0 }
+    var k: usize = 0
+    while k < bindingCount {
+        const b = bindings[k]
+        const end = b.offset + b.count * 4 * ir.descriptorWords(b.kind)
+        if end > size[b.set] { size[b.set] = end }
+        k += 1
+    }
+    k = 0
+    while k < 4 {
+        setWord[k] = if size[k] != 0 { take(@intCast(usize, size[k] / 4), SCALAR) } else { 0 }
+        k += 1
+    }
+    k = 0
+    while k < bindingCount {
+        const b = bindings[k]
+        const key = b.set << 16 | b.binding
+        var e: u32 = 0
+        const again = k > 0 && bindings[k - 1].binding == b.binding && bindings[k - 1].set == b.set
+        while e < b.count && !again {
+            const at = setWord[b.set] + @intCast(usize, b.offset / 4 + e * ir.descriptorWords(b.kind))
+            if b.kind == ir.BindingKind.uniformBuffer || b.kind == ir.BindingKind.storageBuffer {
+                const storage = b.kind == ir.BindingKind.storageBuffer
+                if makeBlock(key, e, if storage { SCALAR | VECTOR | WRITE } else { SCALAR | VECTOR }) { bufferWords(at, filling, fillWords, 0) }
+            } else if b.kind == ir.BindingKind.combinedImageSampler || b.kind == ir.BindingKind.sampledImage {
+                var depth = false
+                const sort = reference.textureSort(key, &depth)
+                makeTexture(key, e, at, sort, depth, nearest, b.kind == ir.BindingKind.combinedImageSampler)
+            }
+            e += 1
+        }
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The launches
+
+var launch: wave.Launch = undefined
+var memory: wave.Memory = undefined
+var initial: [2048]u32 = undefined
+
+fn userAddress(first: usize, word: usize) -> void {
+    const base = addressOf(word)
+    launch.user[first] = @intCast(u32, base & 0xFFFFFFFF)
+    launch.user[first + 1] = @intCast(u32, base >> 32)
+}
+
+fn makeLaunch(set0: usize, push: usize) -> void {
+    const least = facts.userSgprs + 3
+    launch = wave.Launch.{ .vgprs = facts.vgprs, .sgprs = if facts.sgprs > least { facts.sgprs } else { least }, .userCount = facts.userSgprs, .user = undefined, .groupIdX = facts.groupIdX, .groupIdY = facts.groupIdY, .groupIdZ = facts.groupIdZ, .localIdComponents = facts.localIdComponents, .groupSizeX = facts.groupSizeX, .groupSizeY = facts.groupSizeY, .groupSizeZ = facts.groupSizeZ, .rcpError = 0, .maxSteps = 4000000 }
+    if launch.vgprs < facts.entryVgprs { launch.vgprs = facts.entryVgprs }
+    var k: usize = 0
+    while k < 16 {
+        launch.user[k] = 0
+        k += 1
+    }
+    if setWord[0] != 0 { userAddress(set0, setWord[0]) }
+    if pushWord != 0 { userAddress(push, pushWord) }
+    if facts.sets > 1 {
+        k = 1
+        while k < 4 {
+            userAddress(@intCast(usize, facts.userSgprs) - 6 + 2 * (k - 1), setWord[k])
+            k += 1
+        }
+    }
+}
+
+var pushWord: usize = 0
+
+fn copyMemory() -> void {
+    var k: usize = 0
+    while k < used {
+        own[k] = card[k]
+        k += 1
+    }
+}
+
+const MOST: f32 = 340282346638528859811704183484516925440.0
+
+fn magnitude(x: f32) -> f32 { return if x < 0.0 { 0.0 - x } else { x } }
+
+// How near two floats must be: `close` relative and absolute.
+pub var close: f32 = 0.0002
+
+fn near(a: u32, b: u32, sort: reference.Sort) -> bool {
+    if a == b { return true }
+    if sort != reference.Sort.float { return false }
+    const x = float(a)
+    const y = float(b)
+    // (what has no number: the specification leaves it open)
+    if !(magnitude(y) <= 1000000000000000000000000000000.0) { return true }
+    if !(magnitude(x) <= MOST) { return false }
+    const largest = if magnitude(x) > magnitude(y) { magnitude(x) } else { magnitude(y) }
+    return magnitude(x - y) <= close + close * largest
+}
+
+fn differ(at: u32, l: usize, a: u32, b: u32) -> void {
+    if differing == 0 {
+        where = at
+        lane = l
+        got = a
+        wanted = b
+    }
+    differing += 1
+}
+
+// The word an export has for a lane, NONE for a component not exported.
+fn exportWord(target: u32, component: u32, l: usize, into: *u32) -> bool {
+    var e: usize = 0
+    while e < wave.exportedCount {
+        const x = &wave.exported[e]
+        if x.*.target == target && ((x.*.mask >> @intCast(u5, component)) & 1) != 0 {
+            into.* = x.*.values[@intCast(usize, component) * wave.LANES + l]
+            return true
+        }
+        e += 1
+    }
+    return false
+}
+
+fn holdExport(target: u32, component: u32, l: usize, word: u32, sort: reference.Sort) -> void {
+    if word == reference.NONE { return }
+    var a: u32 = 0
+    compared += 1
+    if !exportWord(target, component, l, &a) {
+        differ(target * 4 + component, l, 0xBAD0BAD0, reference.word(word))
+        return
+    }
+    if !near(a, reference.word(word), sort) { differ(target * 4 + component, l, a, reference.word(word)) }
+}
+
+fn set(word: u32, value: u32) -> void {
+    if word != reference.NONE { reference.setWord(word, value) }
+}
+
+const FIXED: [4]u32 = [4]u32{ 0, 0, 0, 0x3F800000 }
+
+// The vertex stage: 64 vertices, some instances.
+const VERTICES: u32 = 72
+
+var vertexKind: [16]u32 = undefined
+
+fn chooseInputs() -> void {
+    ir.clearVertexInputs()
+    var location: u32 = 0
+    while location < 16 {
+        const sort = reference.interfaceSort(reference.CLASS_INPUT, location)
+        if sort != reference.Sort.none {
+            const number = if sort == reference.Sort.float { ir.NUMBER_FLOAT } else if sort == reference.Sort.signed { ir.NUMBER_SINT } else { ir.NUMBER_UINT }
+            const components = 1 + below(4)
+            ir.vertexInputs[location] = ir.VertexInput.{ .used = true, .binding = location & 7, .offset = 16 * (location >> 3) + 4 * below(2), .components = components, .number = number, .perInstance = below(4) == 0 }
+            if ir.vertexInputs[location].offset + 4 * components > 16 * (location >> 3) + 16 { ir.vertexInputs[location].offset = 16 * (location >> 3) }
+            // some of four bytes
+            if below(4) == 0 {
+                ir.vertexFormats[location] = 10
+                ir.vertexInputs[location].components = 4
+                if sort == reference.Sort.float { ir.vertexInputs[location].number = 0 }
+            }
+        }
+        location += 1
+    }
+}
+
+fn runVertices() -> Verdict {
+    const table = take(8 * 4, SCALAR)
+    var buffers: [8]usize = undefined
+    var b: usize = 0
+    while b < 8 {
+        buffers[b] = take(8 * @intCast(usize, VERTICES), VECTOR)
+        var k: usize = 0
+        while k < 8 * @intCast(usize, VERTICES) {
+            var sort = reference.Sort.float
+            const input = ir.vertexInputs[b + 8 * ((k & 7) / 4)]
+            if input.used && input.number == ir.NUMBER_UINT { sort = reference.Sort.unsigned }
+            if input.used && input.number == ir.NUMBER_SINT { sort = reference.Sort.signed }
+            card[buffers[b] + k] = some(sort)
+            k += 1
+        }
+        bufferWords(table + 4 * b, buffers[b], 8 * @intCast(usize, VERTICES), 32)
+        b += 1
+    }
+    copyMemory()
+    const baseVertex = below(5)
+    const baseInstance = below(3)
+    makeLaunch(6, 8)
+    userAddress(2, table)
+    launch.user[4] = baseVertex
+    launch.user[5] = baseInstance
+    var l: usize = 0
+    while l < wave.LANES {
+        initial[l] = @intCast(u32, l)
+        initial[wave.LANES + l] = @intCast(u32, l) / 16
+        l += 1
+    }
+    const none = [1]u32{ 0 }
+    if !wave.startGraphics(&launch, none[0..0], initial[0..], 2, 0xFFFFFFFFFFFFFFFF, null) { return Verdict.stopped }
+    wave.run(&launch, &memory, &result)
+    if result.stop != wave.Stop.done { return Verdict.stopped }
+    l = 0
+    while l < wave.LANES {
+        const vertex = @intCast(u32, l) + baseVertex
+        const instance = @intCast(u32, l) / 16 + baseInstance
+        reference.begin()
+        var location: u32 = 0
+        while location < 16 {
+            const input = ir.vertexInputs[location]
+            var c: u32 = 0
+            while c < 4 && input.used {
+                const index = if input.perInstance { instance } else { vertex }
+                const at = buffers[@intCast(usize, input.binding)] + 8 * @intCast(usize, index) + @intCast(usize, input.offset / 4)
+                var word: u32 = if c < 3 { 0 } else if reference.interfaceSort(reference.CLASS_INPUT, location) == reference.Sort.float { 0x3F800000 } else { 1 }
+                if c < input.components {
+                    if ir.vertexFormats[location] != 0 {
+                        const part = (own[at] >> @intCast(u5, 8 * c)) & 0xFF
+                        word = part
+                        if input.number == 0 { word = bits(@floatFromInt(f32, part) / 255.0) }
+                        if input.number == ir.NUMBER_SINT && part > 127 { word = part | 0xFFFFFF00 }
+                    } else {
+                        word = own[at + @intCast(usize, c)]
+                    }
+                }
+                set(reference.interfaceWord(reference.CLASS_INPUT, location, c), word)
+                c += 1
+            }
+            location += 1
+        }
+        set(reference.builtinWord(reference.CLASS_INPUT, 42, 0), vertex)
+        set(reference.builtinWord(reference.CLASS_INPUT, 43, 0), instance)
+        if !reference.run() { return Verdict.unread }
+        var c: u32 = if reference.open { 4 } else { 0 }
+        while c < 4 {
+            holdExport(ir.EXP_POS0, c, l, reference.builtinWord(reference.CLASS_OUTPUT, 0, c), reference.Sort.float)
+            location = 0
+            while location < 16 {
+                const target = facts.parameterOf[location]
+                const word = reference.interfaceWord(reference.CLASS_OUTPUT, location, c)
+                if word != reference.NONE && target != ir.NONE { holdExport(ir.EXP_PARAM0 + target, c, l, word, reference.interfaceSort(reference.CLASS_OUTPUT, location)) }
+                location += 1
+            }
+            c += 1
+        }
+        if facts.pointSize && !reference.open { holdExport(ir.EXP_POS0 + 1, 0, l, reference.builtinWord(reference.CLASS_OUTPUT, 1, 0), reference.Sort.float) }
+        l += 1
+    }
+    return if differing == 0 { Verdict.same } else { Verdict.differs }
+}
+
+var params: [204]u32 = undefined
+
+// The fragment stage: sixteen quads, a part of their pixels outside.
+fn runFragments() -> Verdict {
+    copyMemory()
+    makeLaunch(2, 4)
+    var a: usize = 0
+    while a < 204 {
+        params[a] = bits(someFloat())
+        a += 1
+    }
+    a = 0
+    while a < @intCast(usize, facts.interpolated) {
+        const location = facts.interpLocation[a]
+        const sort = if location == ir.NONE { reference.Sort.float } else { reference.interfaceSort(reference.CLASS_INPUT, location) }
+        if sort != reference.Sort.float {
+            var k: usize = 0
+            while k < 12 {
+                params[a * 12 + k] = some(sort)
+                k += 1
+            }
+        }
+        a += 1
+    }
+    // the registers in their order: I and J with perspective, linear,
+    // the place, the face
+    var l: usize = 0
+    var exec: u64 = 0
+    const back = below(2)
+    while l < wave.LANES {
+        const x = @intCast(u32, l & 1)
+        const y = @intCast(u32, (l >> 1) & 1)
+        if x == 0 && y == 0 {
+            var k: usize = 0
+            while k < 4 {
+                quad[k * 3] = @floatFromInt(f32, below(1024)) / 1024.0
+                quad[k * 3 + 1] = @floatFromInt(f32, below(256)) / 4096.0 - 0.03125
+                quad[k * 3 + 2] = @floatFromInt(f32, below(256)) / 4096.0 - 0.03125
+                k += 1
+            }
+        }
+        var register: usize = 0
+        var pair: usize = 0
+        while pair < 4 {
+            const value = quad[pair * 3] + @floatFromInt(f32, x) * quad[pair * 3 + 1] + @floatFromInt(f32, y) * quad[pair * 3 + 2]
+            weights[pair * wave.LANES + l] = value
+            if pair < 2 || (facts.psInputEna & code.LINEAR_CENTER_ENA) != 0 {
+                initial[register * wave.LANES + l] = bits(value)
+                register += 1
+            }
+            pair += 1
+        }
+        placeOf[l] = @floatFromInt(f32, 10 + 2 * (@intCast(u32, l >> 2) & 3) + x) + 0.5
+        placeOf[wave.LANES + l] = @floatFromInt(f32, 20 + 2 * @intCast(u32, l >> 4) + y) + 0.5
+        placeOf[2 * wave.LANES + l] = @floatFromInt(f32, l) / 100.0
+        placeOf[3 * wave.LANES + l] = 1.0 + @floatFromInt(f32, l) / 32.0
+        var c: usize = 0
+        while c < 4 {
+            if (facts.psInputEna & (code.POS_X_FLOAT_ENA << @intCast(u5, c))) != 0 {
+                initial[register * wave.LANES + l] = bits(placeOf[c * wave.LANES + l])
+                register += 1
+            }
+            c += 1
+        }
+        if (facts.psInputEna & code.FRONT_FACE_ENA) != 0 {
+            initial[register * wave.LANES + l] = if back == 0 { 0xFFFFFFFF } else { 0 }
+            register += 1
+        }
+        if register != @intCast(usize, facts.entryVgprs) { return Verdict.stopped }
+        if below(5) != 0 { exec |= @intCast(u64, 1) << @intCast(u6, l) }
+        l += 1
+    }
+    exec |= 1
+    const mask: u32 = 0x10001
+    const extra = [1]u32{ mask }
+    const primitive = wave.Primitive.{ .mask = mask, .params = &params, .attributes = facts.interpolated }
+    if !wave.startQuads(&launch, extra[0..1], initial[0..], facts.entryVgprs, exec, 0xFFFFFFFFFFFFFFFF, &primitive) { return Verdict.stopped }
+    wave.run(&launch, &memory, &result)
+    // (a loop without an end is one in both)
+    const endless = result.stop == wave.Stop.steps
+    if !endless && (result.stop != wave.Stop.done || wave.exportedCount == 0) { return Verdict.stopped }
+    const kept: u64 = if endless { 0 } else { wave.exported[wave.exportedCount - 1].exec }
+    l = 0
+    while l < wave.LANES {
+        reference.beginQuad()
+        var openQuad = false
+        var pass: usize = 0
+        const passes: usize = if usesDerivatives { 4 } else { 1 }
+        while pass < passes {
+            var q: usize = 0
+            while q < 4 {
+                if !runPixel(l + q, q, back) { return if endless && reference.stop == reference.Stop.steps { Verdict.same } else { Verdict.unread } }
+                if reference.open { openQuad = true }
+                if !openQuad && !endless && pass + 1 == passes { holdPixel(l + q, exec, kept) }
+                q += 1
+            }
+            pass += 1
+        }
+        l += 4
+    }
+    if endless { return Verdict.stopped }
+    return if differing == 0 { Verdict.same } else { Verdict.differs }
+}
+
+var quad: [12]f32 = undefined
+var weights: [256]f32 = undefined
+var placeOf: [256]f32 = undefined
+var usesDerivatives = false
+
+fn interpolatedWord(attribute: usize, channel: u32, flat: bool, linear: bool, l: usize) -> u32 {
+    const at = attribute * 12 + @intCast(usize, channel) * 3
+    if flat { return params[at] }
+    const first: usize = if linear { 2 } else { 0 }
+    const across = float(params[at + 1]) * weights[first * wave.LANES + l]
+    const start = float(params[at]) + across
+    const down = float(params[at + 2]) * weights[(first + 1) * wave.LANES + l]
+    return bits(start + down)
+}
+
+fn runPixel(l: usize, q: usize, back: u32) -> bool {
+    reference.begin()
+    reference.quadLane = q
+    var a: usize = 0
+    while a < @intCast(usize, facts.interpolated) {
+        const location = facts.interpLocation[a]
+        var c: u32 = 0
+        while c < 4 {
+            if location == ir.NONE {
+                set(reference.builtinWord(reference.CLASS_INPUT, 16, c), interpolatedWord(a, c, false, false, l))
+            } else {
+                set(reference.interfaceWord(reference.CLASS_INPUT, location, c), interpolatedWord(a, c, reference.inputHas(location, reference.DECORATE_FLAT), reference.inputHas(location, reference.DECORATE_LINEAR), l))
+            }
+            c += 1
+        }
+        a += 1
+    }
+    var c: u32 = 0
+    while c < 4 {
+        const value = placeOf[@intCast(usize, c) * wave.LANES + l]
+        set(reference.builtinWord(reference.CLASS_INPUT, 15, c), bits(if c == 3 { 1.0 / value } else { value }))
+        c += 1
+    }
+    set(reference.builtinWord(reference.CLASS_INPUT, 17, 0), if back == 0 { 1 } else { 0 })
+    return reference.run()
+}
+
+fn holdPixel(l: usize, exec: u64, kept: u64) -> void {
+    if ((exec >> @intCast(u6, l)) & 1) == 0 { return }
+    const lives = ((kept >> @intCast(u6, l)) & 1) != 0
+    const dead = reference.stop == reference.Stop.killed
+    compared += 1
+    if lives == dead {
+        differ(KILLED, l, if lives { 1 } else { 0 }, if dead { 0 } else { 1 })
+        return
+    }
+    if dead { return }
+    var c: u32 = 0
+    while c < 4 {
+        var target: u32 = 0
+        while target < 8 {
+            const word = reference.interfaceWord(reference.CLASS_OUTPUT, target, c)
+            if word != reference.NONE { holdExport(ir.EXP_MRT0 + target, c, l, word, reference.interfaceSort(reference.CLASS_OUTPUT, target)) }
+            target += 1
+        }
+        c += 1
+    }
+    if facts.writesDepth { holdExport(ir.EXP_MRTZ, 0, l, reference.builtinWord(reference.CLASS_OUTPUT, 22, 0), reference.Sort.float) }
+}
+
+// A dispatch of 2 by 1 by 1 groups, what it writes held word by word.
+fn runGroups() -> Verdict {
+    copyMemory()
+    makeLaunch(2, 4)
+    wave.dispatch(program[0..facts.words], &launch, 2, 1, 1, &memory, &result)
+    if result.stop != wave.Stop.done { return Verdict.stopped }
+    const size = [3]u32{ facts.groupSizeX, facts.groupSizeY, facts.groupSizeZ }
+    var group: u32 = 0
+    while group < 2 {
+        var index: u32 = 0
+        while index < size[0] * size[1] * size[2] {
+            const id = [3]u32{ index % size[0], index / size[0] % size[1], index / size[0] / size[1] }
+            reference.begin()
+            var c: u32 = 0
+            while c < 3 {
+                const g = if c == 0 { group } else { 0 }
+                set(reference.builtinWord(reference.CLASS_INPUT, 24, c), if c == 0 { 2 } else { 1 })
+                set(reference.builtinWord(reference.CLASS_INPUT, 26, c), g)
+                set(reference.builtinWord(reference.CLASS_INPUT, 27, c), id[c])
+                set(reference.builtinWord(reference.CLASS_INPUT, 28, c), g * size[c] + id[c])
+                c += 1
+            }
+            set(reference.builtinWord(reference.CLASS_INPUT, 29, 0), index)
+            if !reference.run() { return Verdict.unread }
+            if reference.open { return Verdict.same }
+            index += 1
+        }
+        group += 1
+    }
+    var k: usize = 0
+    while k < used {
+        if (right[k] & WRITE) != 0 {
+            compared += 1
+            if !near(card[k], own[k], reference.Sort.float) { differ(STORAGE + @intCast(u32, k), 0, card[k], own[k]) }
+        }
+        k += 1
+    }
+    return if differing == 0 { Verdict.same } else { Verdict.differs }
+}
+
+fn hasDerivatives(spirv: []const u32) -> bool {
+    var at: usize = 5
+    while at < spirv.length {
+        const k = spirv[at] & 0xFFFF
+        if k >= 207 && k <= 215 { return true }
+        if (spirv[at] >> 16) == 0 { return false }
+        at += @intCast(usize, spirv[at] >> 16)
+    }
+    return false
+}
+
+// The module with the inputs of `seed`.
+pub fn compare(spirv: []const u32, seed: u32) -> Verdict {
+    state = seed *% 2654435761 | 1
+    var warm: u32 = 0
+    while warm < 8 {
+        _ = next()
+        warm += 1
+    }
+    differing = 0
+    compared = 0
+    used = 64
+    blockCount = 0
+    textureCount = 0
+    texelsUsed = 0
+    var k: usize = 0
+    while k < WORDS {
+        right[k] = 0
+        k += 1
+    }
+    reference.readBuffer = referenceRead
+    reference.writeBuffer = referenceWrite
+    reference.textureOf = referenceTexture
+    if !reference.load(spirv) { return Verdict.unread }
+    usesDerivatives = hasDerivatives(spirv)
+    bindingCount = layouts.layoutOf(spirv, &bindings)
+    chooseInputs()
+    const layout = ir.Layout.{ .bindings = bindings[0..bindingCount] }
+    if !shader.compileWith(spirv, &layout, std.page_allocator.init(), program[0..], &facts, &failure) { return Verdict.refused }
+    makeSets((seed & 1) == 0)
+    pushWord = 0
+    if makeBlock(reference.PUSH, 0, SCALAR | VECTOR) { pushWord = filling }
+    wave.byDocument = true
+    wave.portMemory(&memory, wave.Port.{ .scalarRead = scalarRead, .vectorRead = vectorRead, .vectorWrite = vectorWrite })
+    result.stop = wave.Stop.done
+    result.steps = 0
+    result.waits = 0
+    if !wave.load(program[0..facts.words], &result) { return Verdict.stopped }
+    if facts.stage == ir.Stage.vertex { return runVertices() }
+    if facts.stage == ir.Stage.fragment { return runFragments() }
+    return runGroups()
+}
+
+// The textures of the last run, for a look at a difference.
+pub fn describe(say: fn([]const u8) -> void, number: fn(u64) -> void) -> void {
+    var k: usize = 0
+    while k < textureCount {
+        const t = &textures[k].texture
+        say("; texture ")
+        number(@intCast(u64, textures[k].key))
+        say(" of ")
+        number(@intCast(u64, t.*.width))
+        say(" by ")
+        number(@intCast(u64, t.*.height))
+        say(", wraps ")
+        number(@intCast(u64, t.*.wrapU))
+        number(@intCast(u64, t.*.wrapV))
+        say(if t.*.linear { " linear" } else { " nearest" })
+        say(if t.*.border[0] != 0.0 { " white" } else { " clear" })
+        var w: usize = 0
+        while w < 12 {
+            say(" ")
+            number(@intCast(u64, card[lastTexture + w]))
+            w += 1
+        }
+        k += 1
+    }
+}
