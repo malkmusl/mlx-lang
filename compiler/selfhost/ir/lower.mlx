@@ -7619,7 +7619,11 @@ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opco
 
     const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
     const bits = integerBitWidth(builder, type_id)
-    if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }
+    if !isIntegerKind(builder, type_id) { return raw }
+    if bits >= 64 {
+        if saturating { return saturateWord(builder, opcode, lhs, rhs, raw, type_id) }
+        return raw
+    }
     if isSignedIntegerType(builder, type_id) { return checkSignedResult(builder, opcode, lhs, rhs, raw, type_id, saturating) }
 
     const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
@@ -7679,6 +7683,58 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: 
     return selectInteger(builder, overflow, raw, bound)
 }
 
+// A saturating + - * or left shift of a 64-bit integer: the register
+// holds the result's low 64 bits and nothing above them to compare, so
+// the overflow is found from the operands. Unsigned: a sum below one of
+// its terms, a difference of a smaller from a larger, a product or a
+// shifted value that does not give its operand back (wrappedProduct,
+// shiftedOut); the bound is the largest value, 0 for the difference.
+// Signed: a sum whose sign differs from both terms', a difference of
+// terms of different signs whose sign is not the left one's, a product
+// and a shift as before (the shift back is arithmetic, so a changed sign
+// is found too); the bound is on the side of the exact result, the
+// largest value or past it the smallest.
+// (tests/790_wide_saturating_runtime.mlx.)
+fn saturateWord(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: usize, raw: usize, type_id: usize) -> usize {
+    const signed = isSignedIntegerType(builder, type_id)
+    const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
+    var overflow = lir.NONE
+    var side = lhs
+    if opcode == lir.Opcode.add {
+        if signed {
+            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
+            const from_right = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, rhs, raw))
+            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, from_left, from_right)), zero)
+        } else {
+            overflow = emitComparison(builder, lir.CmpPredicate.ult, raw, lhs)
+        }
+    } else if opcode == lir.Opcode.sub {
+        if signed {
+            const apart = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs))
+            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
+            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, apart, from_left)), zero)
+        } else {
+            overflow = emitComparison(builder, lir.CmpPredicate.ult, lhs, rhs)
+        }
+    } else if opcode == lir.Opcode.mul {
+        overflow = wrappedProduct(builder, lhs, rhs, raw, signed)
+        if signed { side = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs)) }
+    } else if opcode == lir.Opcode.shl {
+        overflow = shiftedOut(builder, lhs, rhs, raw, type_id)
+    }
+    if overflow == lir.NONE { return raw }
+    var bound = zero
+    if signed {
+        const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id) >> 1))
+        const sign_shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 63))
+        const sign = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shr, type_id, side, sign_shift))
+        bound = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, max, sign))
+    } else if opcode != lir.Opcode.sub {
+        bound = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
+    }
+    return selectInteger(builder, overflow, raw, bound)
+}
+
 // `value`'s low bits extended as `type_id` (an integer narrower than 64
 // bits) extends them, in one instruction (movsx or movzx; SBFM or UBFM),
 // for a range check to compare `value` with. (Only a comparison reads it.
@@ -7694,17 +7750,36 @@ fn extendedAs(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
 }
 
 // Whether the 64-bit product `raw` of `lhs` and `rhs` lost bits above the
-// word (only factors wider than 32 bits can): it divided by a nonzero
-// `lhs` is not `rhs`. 1 or 0.
+// word (only factors wider than 32 bits can): it divided by `lhs` is not
+// `rhs`. 1 or 0. No division is by 0, and a signed one is not by -1
+// either (the smallest value divided by -1 faults on x86_64, and `raw`
+// is the smallest value for -1 times it): those two are divided by 1,
+// a product by 0 never overflows, and one by -1 only of the smallest
+// value, which is its own negation.
 fn wrappedProduct(builder: *LirBuilder, lhs: usize, rhs: usize, raw: usize, signed: bool) -> usize {
     const zero = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
     const one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 1))
     const nonzero = emitComparison(builder, lir.CmpPredicate.ne, lhs, zero)
-    // (Divided by 1 where lhs is 0, which no division may be by.)
-    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
-    const quotient = lir.addInst(builder.*.lir, lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, lir.NONE, raw, divisor))
+    if !signed {
+        // (Divided by 1 where lhs is 0.)
+        const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
+        const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.udiv, lir.NONE, raw, divisor))
+        const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
+        return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
+    }
+    const minus_one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 18446744073709551615))
+    const negates = emitComparison(builder, lir.CmpPredicate.eq, lhs, minus_one)
+    // 1 where the division tells (lhs neither 0 nor -1), and all ones there.
+    const divides = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, negates, one))))
+    const keep = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.sub, lir.NONE, zero, divides))
+    const kept = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, lhs, keep))
+    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, kept, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, divides, one))))
+    const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.div, lir.NONE, raw, divisor))
     const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
-    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
+    const lost = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, divides, differs))
+    const smallest = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 9223372036854775808))
+    const of_smallest = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, negates, emitComparison(builder, lir.CmpPredicate.eq, rhs, smallest)))
+    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lost, of_smallest))
 }
 
 // Whether the left shift `raw` of `lhs` by `count` (below the type's
