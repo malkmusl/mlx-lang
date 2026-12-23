@@ -16,6 +16,11 @@
 // is) as 8-bit RGBA, not premultiplied. A file cut short does not decode
 // (the incremental decoder, decode.newDecoder, gives what there is).
 //
+// For a browser (std.pixels): header tells the size from a file's first
+// bytes, decodeWords decodes a still picture into the caller's memory,
+// smaller if asked, and an Animation gives an animation's frames one at a
+// time, each when it is asked for.
+//
 // Encoding is lossless (std/src/webp/encode.mlx, not libwebp's encoder:
 // larger files, the exact pixels), with the muxer (mux.mlx) for metadata
 // chunks and animations:
@@ -25,6 +30,7 @@
 //     if webp.encodeRgba(&out, pixels, width, height) { ... out.data, out.size ... }
 //     webp.encode.freeBytes(&out)
 const allocator_module = @import("../bootstrap/allocator.mlx")
+const raster = @import("./pixels.mlx")
 pub const io = @import("./webp/io.mlx")
 pub const decode = @import("./webp/decode.mlx")
 pub const demux = @import("./webp/demux.mlx")
@@ -116,6 +122,183 @@ pub fn decodeRgba(picture: *Picture, data: [*]const u8, length: usize, allocator
     picture.*.size = output.privateSize
     picture.*.hasAlpha = features.hasAlpha != 0
     return Status.ok
+}
+
+// What the header of the WebP file of which LENGTH bytes are at DATA says.
+pub fn header(out: *raster.Header, data: [*]const u8, length: usize) -> raster.Look {
+    const address = @intFromPtr(data)
+    if length < 12 { return raster.Look.more }
+    if !decode.isTag(address, "RIFF") || !decode.isTag(address + 8, "WEBP") { return raster.Look.refused }
+    var features: io.Features = undefined
+    const status = decode.getFeatures(address, length, &features)
+    if status == io.NOT_ENOUGH_DATA { return raster.Look.more }
+    if status != io.OK || features.width <= 0 || features.height <= 0 { return raster.Look.refused }
+    out.*.width = @intCast(usize, features.width)
+    out.*.height = @intCast(usize, features.height)
+    out.*.orientation = 1
+    out.*.animated = features.hasAnimation != 0
+    return raster.Look.known
+}
+
+// The memory of TARGET, not made smaller, as libwebp's output buffer.
+fn bufferOf(output: *io.Buffer, pixels: usize, stride: usize, height: usize) -> void {
+    io.zero(@intFromPtr(output), @sizeOf(io.Buffer))
+    output.*.colorspace = io.MODE_bgrA
+    output.*.isExternalMemory = 1
+    io.setRgba(output, pixels)
+    io.setStride(output, @intCast(i64, stride))
+    io.setRgbaSize(output, stride * height)
+}
+
+// Decodes a still WebP picture held in memory into words at TARGET, whose
+// size is the header's. A smaller one costs less for an opaque lossy
+// picture (webp/reduce.mlx). Of a file cut short the rows that are there
+// are decoded (TARGET's rows tells how many).
+pub fn decodeWords(target: *raster.Target, data: [*]const u8, length: usize, allocator: Allocator) -> Status {
+    target.*.rows = 0
+    const address = @intFromPtr(data)
+    var features: io.Features = undefined
+    if decode.getFeatures(address, length, &features) != io.OK { return Status.corrupt }
+    if features.hasAnimation != 0 { return Status.unsupported }
+    if features.width != @intCast(i32, target.*.width) || features.height != @intCast(i32, target.*.height) { return Status.corrupt }
+    if target.*.shift == 0 { return decodeWhole(target, address, length, allocator) }
+    var sink: raster.Sink = undefined
+    if !raster.beginSink(&sink, target, allocator) { return Status.noMemory }
+    if features.format == 2 || features.hasAlpha == 0 {
+        var output: io.Buffer = undefined
+        io.zero(@intFromPtr(&output), @sizeOf(io.Buffer))
+        output.colorspace = io.MODE_bgrA
+        var p: io.Params = undefined
+        io.resetParams(&p, allocator)
+        p.output = @intFromPtr(&output)
+        p.sink = @intFromPtr(&sink)
+        const result = decode.decodeInto(address, length, &p)
+        raster.endSink(&sink, target)
+        if result == io.OK || result == io.OUT_OF_MEMORY { return statusOf(result) }
+        if !raster.beginSink(&sink, target, allocator) { return Status.noMemory }
+    }
+    // A lossy picture with alpha, whose colours count by it, and what is
+    // left of a damaged file: decoded whole first.
+    var whole: raster.Target = target.*
+    whole.shift = 0
+    whole.stride = target.*.width * 4
+    const size = whole.stride * target.*.height
+    whole.pixels = io.allocate(allocator, size)
+    if whole.pixels == 0 {
+        raster.endSink(&sink, target)
+        return Status.noMemory
+    }
+    const status = decodeWhole(&whole, address, length, allocator)
+    var row: usize = 0
+    while row < whole.rows {
+        raster.takeRow(&sink, whole.pixels + row * whole.stride)
+        row += 1
+    }
+    io.release(allocator, whole.pixels, size)
+    raster.endSink(&sink, target)
+    return status
+}
+
+fn decodeWhole(target: *raster.Target, address: usize, length: usize, allocator: Allocator) -> Status {
+    var output: io.Buffer = undefined
+    bufferOf(&output, target.*.pixels, target.*.stride, target.*.height)
+    var p: io.Params = undefined
+    io.resetParams(&p, allocator)
+    p.output = @intFromPtr(&output)
+    const result = decode.decodeInto(address, length, &p)
+    if result == io.OK {
+        target.*.rows = target.*.height
+        return Status.ok
+    }
+    if result == io.OUT_OF_MEMORY { return Status.noMemory }
+    // Not a whole file: what the incremental decoder makes of it.
+    bufferOf(&output, target.*.pixels, target.*.stride, target.*.height)
+    const decoder = decode.newDecoder(@intFromPtr(&output), 0, allocator)
+    if decoder == 0 { return Status.noMemory }
+    const idec = decode.idecAt(decoder)
+    _ = decode.update(idec, address, length)
+    if idec.*.params.lastY > 0 { target.*.rows = @intCast(usize, idec.*.params.lastY) }
+    decode.deleteDecoder(decoder)
+    return Status.corrupt
+}
+
+// An animation of a file held in memory, which stays there as long. Its
+// decoder, and with it two pictures of the canvas's size, is there from
+// the first frame asked for until restAnimation.
+pub const Animation = struct {
+    allocator: Allocator
+    data: usize
+    length: usize
+    demuxer: usize
+    decoder: usize
+    width: usize
+    height: usize
+    frames: usize
+    // How often it plays; 0: for ever.
+    loops: usize
+    // The frame the decoder gives next.
+    next: usize
+}
+
+pub fn beginAnimation(animation: *Animation, data: [*]const u8, length: usize, allocator: Allocator) -> bool {
+    animation.*.allocator = allocator
+    animation.*.data = @intFromPtr(data)
+    animation.*.length = length
+    animation.*.decoder = 0
+    animation.*.next = 0
+    var state: i32 = 0
+    animation.*.demuxer = demux.create(@intFromPtr(data), length, false, &state, allocator)
+    if animation.*.demuxer == 0 { return false }
+    const d = demux.demuxerAt(animation.*.demuxer)
+    animation.*.width = @intCast(usize, demux.getI(d, demux.CANVAS_WIDTH))
+    animation.*.height = @intCast(usize, demux.getI(d, demux.CANVAS_HEIGHT))
+    animation.*.frames = @intCast(usize, demux.getI(d, demux.FRAME_COUNT))
+    animation.*.loops = @intCast(usize, demux.getI(d, demux.LOOP_COUNT))
+    return true
+}
+
+// Gives back the decoder; the next frame asked for makes one again.
+pub fn restAnimation(animation: *Animation) -> void {
+    if animation.*.decoder != 0 { anim.delete(animation.*.decoder) }
+    animation.*.decoder = 0
+    animation.*.next = 0
+}
+
+pub fn endAnimation(animation: *Animation) -> void {
+    restAnimation(animation)
+    demux.delete(animation.*.demuxer)
+    animation.*.demuxer = 0
+}
+
+// How long frame INDEX (from 0) stays, in milliseconds.
+pub fn frameDuration(animation: *Animation, index: usize) -> usize {
+    var frame: demux.Iterator = undefined
+    if !demux.getFrame(animation.*.demuxer, @intCast(i64, index) + 1, &frame) { return 0 }
+    return if frame.duration < 0 { 0 } else { @intCast(usize, frame.duration) }
+}
+
+// Frame INDEX as the whole canvas, premultiplied words in rows of WIDTH *
+// 4 bytes, there until the next call; 0 when it cannot be decoded. Frames
+// asked for one after the other are decoded once each; for one before the
+// last the animation is played from its start again.
+pub fn frameWords(animation: *Animation, index: usize) -> usize {
+    if index >= animation.*.frames { return 0 }
+    if animation.*.decoder == 0 {
+        animation.*.decoder = anim.create(animation.*.data, animation.*.length, io.MODE_bgrA, animation.*.allocator)
+        if animation.*.decoder == 0 { return 0 }
+    }
+    const decoder = anim.decoderAt(animation.*.decoder)
+    if index < animation.*.next {
+        anim.reset(decoder)
+        animation.*.next = 0
+    }
+    var pixels: usize = 0
+    var timestamp: i64 = 0
+    while animation.*.next <= index {
+        if !anim.getNext(decoder, &pixels, &timestamp) { return 0 }
+        animation.*.next += 1
+    }
+    return pixels
 }
 
 // RGBA pixels (WIDTH x HEIGHT, 4 bytes each, rows one after the other)

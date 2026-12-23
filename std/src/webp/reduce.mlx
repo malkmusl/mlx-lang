@@ -1,0 +1,148 @@
+// std.webp.reduce: an opaque lossy picture made smaller by 2, 4 or 8 as
+// it is decoded. The luma and the chroma samples of a pixel of the smaller
+// picture are averaged first and made a colour once, so that the
+// upsampling and all but one of the conversions are saved. (What libwebp's
+// rescaler does too, with any factor.)
+//
+// The samples of a row are added eight at a time, in lanes of a word:
+// where a row of sums stands for 2^level samples across, its sums are
+// 2^level bytes apart (two at the least), each in the low 16 bits of its
+// place.
+const raster = @import("../pixels.mlx")
+const convert = @import("./convert.mlx")
+
+inline fn get8(address: usize) -> u64 { unsafe { return @intCast(u64, @ptrFromInt(*u8, address).*) } }
+inline fn get16(address: usize) -> u64 { unsafe { return @intCast(u64, @ptrFromInt(*u16, address).*) } }
+inline fn get32(address: usize) -> u64 { unsafe { return @intCast(u64, @ptrFromInt(*u32, address).*) } }
+inline fn get64(address: usize) -> u64 { unsafe { return @ptrFromInt(*u64, address).* } }
+inline fn put16(address: usize, value: u64) -> void { unsafe { @ptrFromInt(*u16, address).* = @intCast(u16, value & 0xffff) } }
+
+// The sums of the rows added so far, of Y, U and V, at ADDRESS.
+pub const Reducer = struct {
+    y: usize
+    u: usize
+    v: usize
+    planeSize: usize
+    lumaRows: usize
+    chromaRows: usize
+}
+
+inline fn planeBytes(width: usize) -> usize { return ((width + 7) & ~@intCast(usize, 7)) * 2 }
+
+// How much memory a Reducer's sums take for a picture WIDTH across.
+pub fn memoryFor(width: usize) -> usize { return 3 * planeBytes(width) }
+
+pub fn init(reducer: *Reducer, address: usize, width: usize) -> void {
+    const size = planeBytes(width)
+    reducer.*.planeSize = size
+    reducer.*.y = address
+    reducer.*.u = address + size
+    reducer.*.v = address + 2 * size
+    clear(reducer)
+}
+
+fn clear(reducer: *Reducer) -> void {
+    reducer.*.lumaRows = 0
+    reducer.*.chromaRows = 0
+    var at = reducer.*.y
+    const end = at + 3 * reducer.*.planeSize
+    while at < end {
+        unsafe { @ptrFromInt(*u64, at).* = 0 }
+        at += 8
+    }
+}
+
+// Adds the WIDTH samples at ROW to SUMS, 2^LEVEL of them to each.
+fn addSamples(sums: usize, row: usize, width: usize, level: usize) -> void {
+    var x: usize = 0
+    if level == 0 {
+        while x + 4 <= width {
+            const four = get32(row + x)
+            const spread = (four | (four << 16)) & 0x0000ffff0000ffff
+            unsafe { @ptrFromInt(*u64, sums + 2 * x).* += (spread | (spread << 8)) & 0x00ff00ff00ff00ff }
+            x += 4
+        }
+    } else {
+        while x + 8 <= width {
+            const eight = get64(row + x)
+            var added = (eight & 0x00ff00ff00ff00ff) + ((eight >> 8) & 0x00ff00ff00ff00ff)
+            if level > 1 { added = (added & 0x0000ffff0000ffff) + ((added >> 16) & 0x0000ffff0000ffff) }
+            if level > 2 { added = (added & 0xffffffff) + (added >> 32) }
+            unsafe { @ptrFromInt(*u64, sums + x).* += added }
+            x += 8
+        }
+    }
+    const step = @intCast(u6, if level == 0 { 1 } else { level })
+    while x < width {
+        const at = sums + ((x >> @intCast(u6, level)) << step)
+        put16(at, get16(at) + get8(row + x))
+        x += 1
+    }
+}
+
+// Adds ROWS rows of a picture WIDTH across to SINK, the first of them ROW
+// (an even one). TABLES are convert.mlx's.
+pub fn addRows(reducer: *Reducer, sink: *raster.Sink, tables: usize, y: usize, yStride: usize, u: usize, v: usize, uvStride: usize, width: usize, rows: usize) -> void {
+    const shift = sink.*.shift
+    const side = @intCast(usize, 1) << @intCast(u6, shift)
+    const uvWidth = (width + 1) >> 1
+    var row: usize = 0
+    while row < rows {
+        addSamples(reducer.*.y, y + row * yStride, width, shift)
+        reducer.*.lumaRows += 1
+        if row & 1 == 0 {
+            const at = (row >> 1) * uvStride
+            addSamples(reducer.*.u, u + at, uvWidth, shift - 1)
+            addSamples(reducer.*.v, v + at, uvWidth, shift - 1)
+            reducer.*.chromaRows += 1
+        }
+        row += 1
+        sink.*.row += 1
+        if reducer.*.lumaRows == side || sink.*.row == sink.*.height {
+            putRow(reducer, sink, tables, width)
+            clear(reducer)
+        }
+    }
+}
+
+// The sums as a row of the smaller picture.
+fn putRow(reducer: *Reducer, sink: *raster.Sink, tables: usize, width: usize) -> void {
+    const shift = sink.*.shift
+    const lumas = unsafe { @ptrFromInt([*]const u64, tables) }
+    const us = unsafe { @ptrFromInt([*]const u64, tables + 2048) }
+    const vs = unsafe { @ptrFromInt([*]const u64, tables + 4096) }
+    const target = unsafe { @ptrFromInt([*]u32, sink.*.pixels + ((sink.*.row - 1) >> @intCast(u6, shift)) * sink.*.stride) }
+    const side = @intCast(usize, 1) << @intCast(u6, shift)
+    const uvWidth = (width + 1) >> 1
+    const count = raster.reduced(width, shift)
+    var whole = width >> @intCast(u6, shift)
+    if reducer.*.lumaRows != side { whole = 0 }
+    const lumaStep = @intCast(u6, shift)
+    const chromaStep = @intCast(u6, if shift == 1 { 1 } else { shift - 1 })
+    const lumaDown = @intCast(u6, 2 * shift)
+    const chromaDown = @intCast(u6, 2 * shift - 2)
+    const lumaHalf = (@intCast(u64, 1) << lumaDown) >> 1
+    const chromaHalf = (@intCast(u64, 1) << chromaDown) >> 1
+    var x: usize = 0
+    while x < whole {
+        const luma = (get16(reducer.*.y + (x << lumaStep)) + lumaHalf) >> lumaDown
+        const blue = (get16(reducer.*.u + (x << chromaStep)) + chromaHalf) >> chromaDown
+        const red = (get16(reducer.*.v + (x << chromaStep)) + chromaHalf) >> chromaDown
+        target[x] = @intCast(u32, convert.clampedPixel(lumas[luma] + us[blue] + vs[red]))
+        x += 1
+    }
+    // What stands for fewer samples than the others.
+    while x < count {
+        var across = width - (x << lumaStep)
+        if across > side { across = side }
+        var chromaAcross = uvWidth - (x << @intCast(u6, shift - 1))
+        if chromaAcross > side >> 1 { chromaAcross = side >> 1 }
+        const lumas4 = @intCast(u64, across * reducer.*.lumaRows)
+        const chromas4 = @intCast(u64, chromaAcross * reducer.*.chromaRows)
+        const luma = (get16(reducer.*.y + (x << lumaStep)) + lumas4 / 2) / lumas4
+        const blue = (get16(reducer.*.u + (x << chromaStep)) + chromas4 / 2) / chromas4
+        const red = (get16(reducer.*.v + (x << chromaStep)) + chromas4 / 2) / chromas4
+        target[x] = @intCast(u32, convert.clampedPixel(lumas[luma] + us[blue] + vs[red]))
+        x += 1
+    }
+}
