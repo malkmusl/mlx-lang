@@ -72,6 +72,11 @@ pub const Binding = struct {
     // The aggregate's storage is a region of the frame (a `const` local's
     // copy), gone once the function returns.
     frameStorage: bool
+    // A `const` of a two-word integer whose initializer's high word is
+    // the constant 0 (a word widened without a sign): a read gives that
+    // constant, not a load, so a checked product of two such is known to
+    // fit (wide.highIsZero). Only set where those checks are made.
+    highZero: bool
 }
 
 const GenericArgument = struct {
@@ -449,6 +454,10 @@ pub const LirBuilder = struct {
     inlineMissCount: usize
     optimizationLevel: u8
     runtimeSafety: bool
+    // What a checked + - * or unary - of an integer of 64 bits or wider
+    // does on overflow where runtimeSafety is on (WIDE_WRAP, WIDE_TRAP,
+    // WIDE_REPORT; the driver's --wide-overflow).
+    wideOverflow: u8
     currentGenericInstance: usize
     // Errors semantic analysis said of bodies read for the lowering
     // (readInstanceBody), and the aggregate whose methods were last seen
@@ -594,6 +603,7 @@ pub fn init(
             .inlineMissCount = 0,
             .optimizationLevel = optimization_level,
             .runtimeSafety = runtime_safety,
+            .wideOverflow = WIDE_WRAP,
             .currentGenericInstance = lir.NONE,
             .instanceErrors = 0,
             .readOwner = lir.NONE,
@@ -622,6 +632,17 @@ pub fn init(
 // half): there such a table is built where it is used.
 pub fn setStaticAddresses(builder: *LirBuilder, enabled: bool) -> void {
     builder.*.staticAddresses = enabled
+}
+
+// --wide-overflow: nothing (the result wraps, as it always did), the
+// trap the narrower integers' overflow is, or a report and the wrapped
+// result.
+pub const WIDE_WRAP: u8 = 0
+pub const WIDE_TRAP: u8 = 1
+pub const WIDE_REPORT: u8 = 2
+
+pub fn setWideOverflow(builder: *LirBuilder, mode: u8) -> void {
+    builder.*.wideOverflow = mode
 }
 
 pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
@@ -709,7 +730,7 @@ fn ensureTypeCache(builder: *LirBuilder, required: usize) -> void {
 }
 
 inline fn typeCacheEntry(builder: *LirBuilder, index: usize) -> *NodeTypeCache {
-    unsafe { return @ptrFromInt(*NodeTypeCache, @intFromPtr(builder.*.typeCache) + index * @sizeOf(NodeTypeCache)) }
+    unsafe { return &@ptrCast([*]NodeTypeCache, builder.*.typeCache)[index] }
 }
 
 inline fn getNodes(builder: *LirBuilder) -> *ast_store.Store {
@@ -2811,6 +2832,7 @@ fn pushBinding(builder: *LirBuilder, name_ptr: [*]const u8, name_len: usize, add
         .directValue = false,
         .dropFlagAddress = lir.NONE,
         .frameStorage = false,
+        .highZero = false,
     }
     unsafe {
         const appended = vector.Vector.appendAt(bindingsPointer(builder), @ptrCast([*]const u8, &b))
@@ -2843,6 +2865,7 @@ fn pushBindingComponents(builder: *LirBuilder, name_ptr: [*]const u8, name_len: 
         .directValue = false,
         .dropFlagAddress = lir.NONE,
         .frameStorage = false,
+        .highZero = false,
     }
     unsafe { const appended = vector.Vector.appendAt(bindingsPointer(builder), @ptrCast([*]const u8, &binding)) }
 }
@@ -3679,7 +3702,9 @@ fn isMainName(pointer: [*]const u8, length: usize) -> bool {
 }
 
 fn typeWordCount(builder: *LirBuilder, type_id: usize) -> usize {
-    if type_id == 0 { return 1 }
+    // (No type, or a value that has none: one word. Store.get of lir.NONE
+    // is an address before the store's types.)
+    if type_id == 0 || type_id == lir.NONE { return 1 }
     const value = types_store.Store.get(builder.*.typeStore, type_id)
     if value.*.kind == types_store.Kind.slice { return 2 }
     // An integer wider than a word: its words, the low one first.
@@ -5378,6 +5403,15 @@ fn isWideType(builder: *LirBuilder, type_id: usize) -> bool {
 // match on a wide value): reported at the operator.
 fn recordUnsupportedWide(builder: *LirBuilder) -> void {
     recordUnsupportedBuiltin(builder, builder.*.operatorToken)
+}
+
+// The type a comparison's side is widened by: the expression's, or the
+// constant's own where the expression has none of an integer (a literal).
+fn comparandType(builder: *LirBuilder, value: usize, expression_type: usize) -> usize {
+    if value == lir.NONE || isIntegerKind(builder, expression_type) { return expression_type }
+    const inst = lir.getInst(builder.*.lir, value)
+    if inst.opcode == lir.Opcode.const_i && inst.typeId != lir.NONE && inst.typeId != 0 && isIntegerKind(builder, inst.typeId) { return inst.typeId }
+    return expression_type
 }
 
 // `value` as the wide integer `type_id`, widened from one word by the
@@ -7385,6 +7419,11 @@ fn lowerIdentifier(builder: *LirBuilder, main_token: usize) -> usize {
         var primary = lir.NONE
         while component < component_count {
             const component_address = if @intFromPtr(binding) != 0 { bindingComponentAt(builder, binding.*.componentsStart + component) } else { addr }
+            if component == 1 && component_count == 2 && binding.*.highZero {
+                lir.addExtra(builder.*.lir, lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0)))
+                component += 1
+                continue
+            }
             var load = lir.initInst(lir.Opcode.load, if component == 0 { type_id } else { lir.NONE })
             load.arg0 = component_address
             load.arg1 = componentWidth(builder, type_id, component, component_count)
@@ -7623,13 +7662,25 @@ fn emitComparison(builder: *LirBuilder, predicate: lir.CmpPredicate, lhs: usize,
 }
 
 fn emitTrapIf(builder: *LirBuilder, condition: usize) -> void {
+    emitTrapFor(builder, condition, lir.NONE)
+}
+
+// A failed arithmetic check's trap: it says that it is one
+// (lir.TRAP_OVERFLOW), and the crash report says "integer overflow".
+fn emitOverflowTrapIf(builder: *LirBuilder, condition: usize) -> void {
+    emitTrapFor(builder, condition, lir.TRAP_OVERFLOW)
+}
+
+fn emitTrapFor(builder: *LirBuilder, condition: usize, reason: usize) -> void {
     const trap_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     const continue_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     lir.addInst(builder.*.lir, lir.condBranch(condition, trap_block, continue_block))
     lir.addInst(builder.*.lir, lir.blockLabelInst(trap_block))
-    lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE))
+    var trap = lir.initInst(lir.Opcode.unreachable_inst, lir.NONE)
+    trap.arg0 = reason
+    lir.addInst(builder.*.lir, trap)
     lir.addInst(builder.*.lir, lir.blockLabelInst(continue_block))
 }
 
@@ -7688,14 +7739,61 @@ fn wrapInteger(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
 // product of types wider than 32 bits may not fit the register at all:
 // it is also checked by dividing it by one factor (wrappedProduct).
 // (tests/524_narrow_overflow_runtime.mlx, tests/run_narrow_overflow.sh.)
+//
+// An integer of 64 bits fills the register: nothing above it tells an
+// overflow, the processor's flags do. A checked + - * of one is the
+// plain instruction marked checked (lir.FLAG_CHECKED_SIGNED or
+// _UNSIGNED), and the backend jumps on the flags right after it to a
+// trap at the function's cold end (or, --wide-overflow=report, to a
+// report after which the wrapped result is used). Only where the
+// run-time checks are on and --wide-overflow is not wrap; then a signed
+// / of the smallest value by -1, which the processor faults on, traps
+// before it as an overflow does (or is said, report, and gives the
+// wrapped quotient). A signed % by -1 is 0 in every mode, no fault.
+// (tests/791_wide_overflow_runtime.mlx, tests/run_wide_overflow.sh,
+// tools/check_overflow_report.sh.)
 fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opcode, lhs: usize, rhs: usize, type_id: usize) -> usize {
-    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, rhs))
     const wrapping = kind == lexer.Kind.plus_percent || kind == lexer.Kind.minus_percent || kind == lexer.Kind.asterisk_percent
+    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
+    if !wrapping && !saturating && checksWide(builder, type_id) {
+        if opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul {
+            var checked = lir.binary(opcode, type_id, lhs, rhs)
+            checked.flags = if isSignedIntegerType(builder, type_id) { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED }
+            return lir.addInst(builder.*.lir, checked)
+        }
+        if opcode == lir.Opcode.div {
+            const smallest_by_minus_one = smallestQuotient(builder, lhs, rhs, type_id)
+            if smallest_by_minus_one != lir.NONE {
+                if builder.*.wideOverflow == WIDE_TRAP {
+                    emitOverflowTrapIf(builder, smallest_by_minus_one)
+                } else {
+                    // (--wide-overflow=report: said as any overflow is,
+                    // and the wrapped quotient, the smallest value itself,
+                    // is what it divided by 1 gives; the processor's idiv
+                    // by -1 would fault.)
+                    emitWideOverflow(builder, smallest_by_minus_one)
+                    const twice = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.add, lir.NONE, smallest_by_minus_one, smallest_by_minus_one))
+                    return lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.add, type_id, rhs, twice))))
+                }
+            }
+        }
+    }
+    var divisor = rhs
+    // A signed 64-bit remainder by -1 is 0 for every value, and is the
+    // remainder by 1: the processor's idiv faults on the smallest value
+    // by -1, whose remainder is in range like any other (only the
+    // quotient overflows; spec operators.xml, Arithmetic). In every mode:
+    // it is the operation's value, no check.
+    if opcode == lir.Opcode.rem && isIntegerKind(builder, type_id) && integerBitWidth(builder, type_id) == 64 && isSignedIntegerType(builder, type_id) { divisor = notMinusOne(builder, rhs, type_id) }
+    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, divisor))
     if wrapping { return wrapInteger(builder, raw, type_id) }
 
-    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
     const bits = integerBitWidth(builder, type_id)
-    if !isIntegerKind(builder, type_id) || bits >= 64 { return raw }
+    if !isIntegerKind(builder, type_id) { return raw }
+    if bits >= 64 {
+        if saturating { return saturateWord(builder, opcode, lhs, rhs, raw, type_id) }
+        return raw
+    }
     if isSignedIntegerType(builder, type_id) { return checkSignedResult(builder, opcode, lhs, rhs, raw, type_id, saturating) }
 
     const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
@@ -7713,11 +7811,51 @@ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opco
     }
     if overflow == lir.NONE { return raw }
     if !saturating {
-        if builder.*.runtimeSafety { emitTrapIf(builder, overflow) }
+        if builder.*.runtimeSafety { emitOverflowTrapIf(builder, overflow) }
         return raw
     }
     const bound = if opcode == lir.Opcode.sub { lir.addInst(builder.*.lir, lir.constI(type_id, 0)) } else { max }
     return selectInteger(builder, overflow, raw, bound)
+}
+
+// Whether a checked operation of `type_id` is one of a 64-bit integer
+// that is checked at run time: the checks on, --wide-overflow not wrap.
+fn checksWide(builder: *LirBuilder, type_id: usize) -> bool {
+    if !builder.*.runtimeSafety || builder.*.wideOverflow == WIDE_WRAP { return false }
+    return isIntegerKind(builder, type_id) && integerBitWidth(builder, type_id) == 64
+}
+
+// A signed 64-bit division: whether it is the smallest value divided by
+// -1, whose quotient is one more than the largest (and which faults in
+// the processor's idiv): 1 or 0, lir.NONE where a constant says it is
+// not (a divisor other than -1, a dividend other than the smallest
+// value) and for an unsigned type.
+fn smallestQuotient(builder: *LirBuilder, lhs: usize, rhs: usize, type_id: usize) -> usize {
+    if !isSignedIntegerType(builder, type_id) { return lir.NONE }
+    const divisor = lir.getInst(builder.*.lir, rhs)
+    if divisor.opcode == lir.Opcode.const_i && divisor.arg0 != 18446744073709551615 { return lir.NONE }
+    const dividend = lir.getInst(builder.*.lir, lhs)
+    if dividend.opcode == lir.Opcode.const_i && dividend.arg0 != 9223372036854775808 { return lir.NONE }
+    const smallest = lir.addInst(builder.*.lir, lir.constI(type_id, 9223372036854775808))
+    const minus_one = lir.addInst(builder.*.lir, lir.constI(type_id, 18446744073709551615))
+    const is_smallest = emitComparison(builder, lir.CmpPredicate.eq, lhs, smallest)
+    const by_minus_one = emitComparison(builder, lir.CmpPredicate.eq, rhs, minus_one)
+    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, is_smallest, by_minus_one))
+}
+
+// The divisor of a signed 64-bit remainder with 1 in the place of -1
+// (the remainders are the same, 0): `divisor` itself where a constant
+// says it is not -1.
+fn notMinusOne(builder: *LirBuilder, divisor: usize, type_id: usize) -> usize {
+    const given = lir.getInst(builder.*.lir, divisor)
+    if given.opcode == lir.Opcode.const_i {
+        if given.arg0 != 18446744073709551615 { return divisor }
+        return lir.addInst(builder.*.lir, lir.constI(type_id, 1))
+    }
+    const minus_one = lir.addInst(builder.*.lir, lir.constI(type_id, 18446744073709551615))
+    const is_minus_one = emitComparison(builder, lir.CmpPredicate.eq, divisor, minus_one)
+    const twice = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.add, lir.NONE, is_minus_one, is_minus_one))
+    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.add, type_id, divisor, twice))
 }
 
 // The result of a checked or saturating operation on a signed type
@@ -7743,7 +7881,7 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: 
         side = lhs
     }
     if !saturating {
-        emitTrapIf(builder, overflow)
+        emitOverflowTrapIf(builder, overflow)
         return raw
     }
     // The largest value, or past it the smallest: the largest with every
@@ -7752,6 +7890,58 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: 
     const sign_shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 63))
     const sign = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shr, type_id, side, sign_shift))
     const bound = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, max, sign))
+    return selectInteger(builder, overflow, raw, bound)
+}
+
+// A saturating + - * or left shift of a 64-bit integer: the register
+// holds the result's low 64 bits and nothing above them to compare, so
+// the overflow is found from the operands. Unsigned: a sum below one of
+// its terms, a difference of a smaller from a larger, a product or a
+// shifted value that does not give its operand back (wrappedProduct,
+// shiftedOut); the bound is the largest value, 0 for the difference.
+// Signed: a sum whose sign differs from both terms', a difference of
+// terms of different signs whose sign is not the left one's, a product
+// and a shift as before (the shift back is arithmetic, so a changed sign
+// is found too); the bound is on the side of the exact result, the
+// largest value or past it the smallest.
+// (tests/790_wide_saturating_runtime.mlx.)
+fn saturateWord(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: usize, raw: usize, type_id: usize) -> usize {
+    const signed = isSignedIntegerType(builder, type_id)
+    const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
+    var overflow = lir.NONE
+    var side = lhs
+    if opcode == lir.Opcode.add {
+        if signed {
+            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
+            const from_right = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, rhs, raw))
+            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, from_left, from_right)), zero)
+        } else {
+            overflow = emitComparison(builder, lir.CmpPredicate.ult, raw, lhs)
+        }
+    } else if opcode == lir.Opcode.sub {
+        if signed {
+            const apart = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs))
+            const from_left = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, raw))
+            overflow = emitComparison(builder, lir.CmpPredicate.lt, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, type_id, apart, from_left)), zero)
+        } else {
+            overflow = emitComparison(builder, lir.CmpPredicate.ult, lhs, rhs)
+        }
+    } else if opcode == lir.Opcode.mul {
+        overflow = wrappedProduct(builder, lhs, rhs, raw, signed)
+        if signed { side = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, lhs, rhs)) }
+    } else if opcode == lir.Opcode.shl {
+        overflow = shiftedOut(builder, lhs, rhs, raw, type_id)
+    }
+    if overflow == lir.NONE { return raw }
+    var bound = zero
+    if signed {
+        const max = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id) >> 1))
+        const sign_shift = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 63))
+        const sign = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.shr, type_id, side, sign_shift))
+        bound = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, type_id, max, sign))
+    } else if opcode != lir.Opcode.sub {
+        bound = lir.addInst(builder.*.lir, lir.constI(type_id, integerMask(builder, type_id)))
+    }
     return selectInteger(builder, overflow, raw, bound)
 }
 
@@ -7770,17 +7960,36 @@ fn extendedAs(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
 }
 
 // Whether the 64-bit product `raw` of `lhs` and `rhs` lost bits above the
-// word (only factors wider than 32 bits can): it divided by a nonzero
-// `lhs` is not `rhs`. 1 or 0.
+// word (only factors wider than 32 bits can): it divided by `lhs` is not
+// `rhs`. 1 or 0. No division is by 0, and a signed one is not by -1
+// either (the smallest value divided by -1 faults on x86_64, and `raw`
+// is the smallest value for -1 times it): those two are divided by 1,
+// a product by 0 never overflows, and one by -1 only of the smallest
+// value, which is its own negation.
 fn wrappedProduct(builder: *LirBuilder, lhs: usize, rhs: usize, raw: usize, signed: bool) -> usize {
     const zero = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 0))
     const one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 1))
     const nonzero = emitComparison(builder, lir.CmpPredicate.ne, lhs, zero)
-    // (Divided by 1 where lhs is 0, which no division may be by.)
-    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
-    const quotient = lir.addInst(builder.*.lir, lir.binary(if signed { lir.Opcode.div } else { lir.Opcode.udiv }, lir.NONE, raw, divisor))
+    if !signed {
+        // (Divided by 1 where lhs is 0.)
+        const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lhs, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, nonzero, one))))
+        const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.udiv, lir.NONE, raw, divisor))
+        const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
+        return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
+    }
+    const minus_one = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 18446744073709551615))
+    const negates = emitComparison(builder, lir.CmpPredicate.eq, lhs, minus_one)
+    // 1 where the division tells (lhs neither 0 nor -1), and all ones there.
+    const divides = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, negates, one))))
+    const keep = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.sub, lir.NONE, zero, divides))
+    const kept = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, lhs, keep))
+    const divisor = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, kept, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_xor, lir.NONE, divides, one))))
+    const quotient = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.div, lir.NONE, raw, divisor))
     const differs = emitComparison(builder, lir.CmpPredicate.ne, quotient, rhs)
-    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, nonzero, differs))
+    const lost = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, divides, differs))
+    const smallest = lir.addInst(builder.*.lir, lir.constI(lir.NONE, 9223372036854775808))
+    const of_smallest = lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, negates, emitComparison(builder, lir.CmpPredicate.eq, rhs, smallest)))
+    return lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_or, lir.NONE, lost, of_smallest))
 }
 
 // Whether the left shift `raw` of `lhs` by `count` (below the type's
@@ -7794,9 +8003,13 @@ fn shiftedOut(builder: *LirBuilder, lhs: usize, count: usize, raw: usize, type_i
 // checked as that subtraction is (emitArithmeticPolicy): it overflows for
 // the smallest value of a signed type and for every value but 0 of an
 // unsigned one; `0 -% x` wraps.
+// Of a 64-bit integer (checksWide) it is that subtraction marked checked:
+// 0 - x borrows for every unsigned x but 0, and overflows as a signed
+// subtraction for the smallest value alone.
 fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id: usize) -> usize {
     const bits = integerBitWidth(builder, type_id)
-    if !isIntegerKind(builder, type_id) || bits >= 64 || !builder.*.runtimeSafety { return negated }
+    if !isIntegerKind(builder, type_id) || bits > 64 || !builder.*.runtimeSafety { return negated }
+    if bits == 64 && !checksWide(builder, type_id) { return negated }
     const signed = isSignedIntegerType(builder, type_id)
     // A constant whose negation fits (a negative literal, 0 - 5): nothing
     // to check.
@@ -7805,13 +8018,20 @@ fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id: 
         if !signed && operand_inst.arg0 == 0 { return negated }
         const largest = @bitCast(isize, integerMask(builder, type_id) >> 1)
         const value = @bitCast(isize, operand_inst.arg0)
-        if signed && value >= 0 - largest && value <= largest { return negated }
+        if signed && value >= 0 -% largest && value <= largest { return negated }
+    }
+    if bits == 64 {
+        const subtraction = lir.instAt(builder.*.lir, negated)
+        if subtraction.*.opcode == lir.Opcode.sub && subtraction.*.arg1 == operand {
+            subtraction.*.flags = subtraction.*.flags | (if signed { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED })
+        }
+        return negated
     }
     if signed {
-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
+        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
     } else {
         const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
+        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
     }
     return negated
 }
@@ -7904,7 +8124,9 @@ fn lowerShiftOperator(builder: *LirBuilder, kind: lexer.Kind, lhs: usize, rhs: u
 }
 
 // An operator on wide integers (lowering/wide.mlx): the plain and the
-// wrapping forms; the saturating ones are not expanded.
+// wrapping forms; the saturating ones are not expanded. A checked + - *
+// and a signed / are checked as the 64-bit ones are, under
+// --wide-overflow (emitWideOverflow).
 fn lowerWideOperator(builder: *LirBuilder, kind: lexer.Kind, lhs: usize, rhs: usize, type_id: usize) -> usize {
     const a = wideOperand(builder, lhs, valueType(builder, lhs), type_id)
     const b = wideOperand(builder, rhs, valueType(builder, rhs), type_id)
@@ -7944,7 +8166,31 @@ fn lowerWideOperator(builder: *LirBuilder, kind: lexer.Kind, lhs: usize, rhs: us
         return a
     }
     var context = wideContext(builder)
-    return wide.arithmetic(&context, opcode, type_id, a, b)
+    const checked = kind == lexer.Kind.plus || kind == lexer.Kind.minus || kind == lexer.Kind.asterisk || kind == lexer.Kind.slash
+    if checked && checksWider(builder) && (opcode == lir.Opcode.add || opcode == lir.Opcode.sub) && wide.carries(&context, type_id) { return wide.carried(&context, opcode, type_id, a, b) }
+    const result = wide.arithmetic(&context, opcode, type_id, a, b)
+    if checked && checksWider(builder) { emitWideOverflow(builder, wide.overflow(&context, opcode, type_id, a, b, result)) }
+    return result
+}
+
+// Whether a checked operation of an integer of 65 to 128 bits is checked
+// at run time: as one of 64 bits is (checksWide).
+fn checksWider(builder: *LirBuilder) -> bool {
+    return builder.*.runtimeSafety && builder.*.wideOverflow != WIDE_WRAP
+}
+
+// The overflow of an operation on integers wider than a word, which the
+// lowering worked out as `overflowed` (1 or 0; wide.overflow): 0 less it
+// as a checked unsigned subtraction, which borrows exactly when it is 1.
+// So it is the 64-bit operations' check in the machine code (a jump on
+// the carry to the function's cold end), with their trap, their report
+// under --wide-overflow=report and their place.
+fn emitWideOverflow(builder: *LirBuilder, overflowed: usize) -> void {
+    if overflowed == lir.NONE { return }
+    const word = types_store.Store.integer(builder.*.typeStore, false, 64)
+    var check = lir.binary(lir.Opcode.sub, word, lir.addInst(builder.*.lir, lir.constI(word, 0)), overflowed)
+    check.flags = lir.FLAG_CHECKED_UNSIGNED
+    const made = lir.addInst(builder.*.lir, check)
 }
 
 fn lowerValueOperator(builder: *LirBuilder, kind: lexer.Kind, lhs: usize, rhs: usize, type_id: usize) -> usize {
@@ -8383,8 +8629,13 @@ fn lowerBinaryOp(builder: *LirBuilder, node_index: usize) -> usize {
         if isWideType(builder, left_type) || isWideType(builder, right_type) {
             // Wide integers: both sides as the wide type, compared word by word.
             const wide_type = if isWideType(builder, left_type) { left_type } else { right_type }
-            const a = wideOperand(builder, lhs_val, left_type, wide_type)
-            const b = wideOperand(builder, rhs_val, right_type, wide_type)
+            // (A side that is a constant is widened by the constant's own
+            // type where it has one: a literal of 2^63 or more is typed
+            // unsigned, lowerIntLiteral, and is no negative number beside
+            // a signed wide integer. `x != 0x8000000000000002` of an i128
+            // holding that value was true.)
+            const a = wideOperand(builder, lhs_val, comparandType(builder, lhs_val, left_type), wide_type)
+            const b = wideOperand(builder, rhs_val, comparandType(builder, rhs_val, right_type), wide_type)
             if !wide.isSupported(builder.*.typeStore, wide_type) { return a }
             var context = wideContext(builder)
             return wide.compare(&context, @enumFromInt(lir.CmpPredicate, @intCast(u8, pred)), a, b)
@@ -9901,6 +10152,10 @@ fn lowerLocalBinding(builder: *LirBuilder, node_index: usize) -> usize {
     }
     pushBindingComponents(builder, name_ptr, name_len, components_start, component_count, local_type)
     findBindingRecord(builder, name_ptr, name_len).*.declarationKind = if n.tag == ast.Tag.variable_declaration { BINDING_VAR } else if constant_wide { BINDING_WIDE } else { BINDING_CONSTANT }
+    if n.tag == ast.Tag.constant_declaration && component_count == 2 && checksWider(builder) && isWideType(builder, local_type) {
+        var context = wideContext(builder)
+        if wide.highIsZero(&context, init_val) { findBindingRecord(builder, name_ptr, name_len).*.highZero = true }
+    }
     if frame_storage {
         findBindingRecord(builder, name_ptr, name_len).*.frameStorage = true
         builder.*.frameStorageCount += 1
@@ -10046,7 +10301,10 @@ fn lowerUnaryValue(builder: *LirBuilder, kind: lexer.Kind, operand: usize) -> us
             recordUnsupportedWide(builder)
             return operand
         }
-        if kind == lexer.Kind.minus { return wide.negate(&context, operand_type, operand) }
+        if kind == lexer.Kind.minus {
+            if checksWider(builder) { emitWideOverflow(builder, wide.negationOverflow(&context, operand_type, operand)) }
+            return wide.negate(&context, operand_type, operand)
+        }
         if kind == lexer.Kind.tilde { return wide.complement(&context, operand_type, operand) }
         if kind == lexer.Kind.bang { return wide.isZero(&context, operand) }
         return operand

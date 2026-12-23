@@ -249,8 +249,18 @@ fn emit(file: usize, source: usize, count: usize) -> bool {
 
 // --- memory streams (open_memstream) --------------------------------------------
 
+// The furthest a memory stream's position is written at (2^62).
+const MEM_MOST: usize = 4611686018427387904
+
 fn memoryWrite(file: usize, source: usize, count: usize) -> bool {
     const position = sys.getPointer(file + F_MEM_POSITION)
+    // (After a seek far out: a position no block reaches is no memory
+    // before the sum and the doubling below leave the word, where the
+    // capacity doubled to 0 and the loop had no end.)
+    if position > MEM_MOST || count > MEM_MOST - position {
+        errno.set(sys.ENOMEM)
+        return false
+    }
     const needed = position + count + 1
     var capacity = sys.getPointer(file + F_MEM_CAPACITY)
     var buffer = sys.getPointer(file + F_MEM_BUFFER)
@@ -655,9 +665,20 @@ pub export fn setlinebuf(handle: usize) -> void { _ = setvbuf(handle, 0, 1, 0) }
 
 // --- writing ------------------------------------------------------------------
 
+// Whether `size` times `count` is no number of bytes there is: the stream
+// has an error then (EOVERFLOW) and nothing is written or read. (Halves
+// of a word on both sides cannot reach its top: no division for them.)
+fn beyondBytes(file: usize, size: usize, count: usize) -> bool {
+    if (size | count) < 4294967296 || count <= 18446744073709551615 / size { return false }
+    addFlags(file, ERROR_SEEN)
+    errno.set(sys.EOVERFLOW)
+    return true
+}
+
 pub export fn fwrite(source: usize, size: usize, count: usize, handle: usize) -> usize {
     if size == 0 || count == 0 { return 0 }
     const file = fileOf(handle)
+    if beyondBytes(file, size, count) { return 0 }
     lockFile(file)
     const written = putBytes(file, source, size * count)
     unlockFile(file)
@@ -759,6 +780,7 @@ pub export fn ungetc(value: i32, handle: usize) -> i32 {
 pub export fn fread(target: usize, size: usize, count: usize, handle: usize) -> usize {
     if size == 0 || count == 0 { return 0 }
     const file = fileOf(handle)
+    if beyondBytes(file, size, count) { return 0 }
     const wanted = size * count
     lockFile(file)
     var done: usize = 0
@@ -866,9 +888,16 @@ pub export fn fseeko(handle: usize, offset: i64, whence: i32) -> i32 {
     lockFile(file)
     _ = flushWrites(file)
     var target = offset
+    // (What was read ahead of the program: the descriptor is that far
+    // past where the program is.)
+    var ahead: i64 = 0
+    if flags(file) & READING != 0 && flags(file) & MEMORY == 0 { ahead = @intCast(i64, unreadBytes(file)) }
     if whence == 1 && flags(file) & READING != 0 {
         // Relative to what the program has consumed, not what was read ahead.
-        target -= @intCast(i64, unreadBytes(file))
+        const unread = @intCast(i64, unreadBytes(file))
+        // (The furthest back there is stays the furthest back: the
+        // seek then fails as one before the start.)
+        target = if target < -9223372036854775807 - 1 + unread { -9223372036854775807 - 1 } else { target - unread }
     }
     setReadPointers(file, 0, 0, 0)
     setWritePointers(file, 0, 0, 0)
@@ -878,6 +907,12 @@ pub export fn fseeko(handle: usize, offset: i64, whence: i32) -> i32 {
         if whence == 1 { from = @intCast(i64, sys.getPointer(file + F_MEM_POSITION)) }
         if whence == 2 { from = @intCast(i64, sys.getPointer(file + F_MEM_LENGTH)) }
         unlockFile(file)
+        // (Two numbers of the program's: a sum past the largest offset
+        // is EOVERFLOW, as lseek says it, not a wrapped one.)
+        if target > 0 && from > 9223372036854775807 - target {
+            errno.set(sys.EOVERFLOW)
+            return -1
+        }
         if from + target < 0 {
             errno.set(sys.EINVAL)
             return -1
@@ -886,6 +921,14 @@ pub export fn fseeko(handle: usize, offset: i64, whence: i32) -> i32 {
         return 0
     }
     const sought = unistd.lseek(descriptor(file), target, whence)
+    if sought < 0 && ahead > 0 {
+        // A seek the system refused (an offset before the start or past
+        // the largest) leaves the stream where the program was, not
+        // where the reading ahead had got to.
+        const refused = errno.get()
+        _ = unistd.lseek(descriptor(file), -ahead, 1)
+        errno.set(refused)
+    }
     unlockFile(file)
     return if sought < 0 { -1 } else { 0 }
 }
@@ -893,11 +936,21 @@ pub export fn fseeko(handle: usize, offset: i64, whence: i32) -> i32 {
 pub export fn fseek(handle: usize, offset: i64, whence: i32) -> i32 { return fseeko(handle, offset, whence) }
 pub export fn fseeko64(handle: usize, offset: i64, whence: i32) -> i32 { return fseeko(handle, offset, whence) }
 
+// The place `pending` bytes past `at`: -1 with EOVERFLOW past the largest
+// there is (a stream at that place with bytes still to be written).
+fn placeAfter(at: i64, pending: usize) -> i64 {
+    if pending > @intCast(usize, 9223372036854775807 - at) {
+        errno.set(sys.EOVERFLOW)
+        return -1
+    }
+    return at + @intCast(i64, pending)
+}
+
 pub export fn ftello(handle: usize) -> i64 {
     const file = fileOf(handle)
     lockFile(file)
     if flags(file) & MEMORY != 0 {
-        const at = @intCast(i64, sys.getPointer(file + F_MEM_POSITION) + pendingWrites(file))
+        const at = placeAfter(@intCast(i64, sys.getPointer(file + F_MEM_POSITION)), pendingWrites(file))
         unlockFile(file)
         return at
     }
@@ -906,7 +959,7 @@ pub export fn ftello(handle: usize) -> i64 {
         if flags(file) & READING != 0 {
             position -= @intCast(i64, unreadBytes(file))
         } else if flags(file) & WRITING != 0 {
-            position += @intCast(i64, pendingWrites(file))
+            position = placeAfter(position, pendingWrites(file))
         }
     }
     unlockFile(file)
@@ -980,7 +1033,7 @@ fn toStream(handle: usize, pattern: usize, source: *format.Source) -> i32 {
     const failed = flags(file) & ERROR_SEEN != 0
     unlockFile(file)
     if failed { return -1 }
-    return @intCast(i32, sink.written)
+    return format.answer(&sink)
 }
 
 fn writeToDescriptor(context: usize, bytes: usize, count: usize) -> void { _ = writeAll(@intCast(i32, @bitCast(isize, context)), bytes, count) }
@@ -990,14 +1043,14 @@ fn toDescriptor(fd: i32, pattern: usize, source: *format.Source) -> i32 {
     var sink = format.streamSink(@intFromPtr(writeToDescriptor), sys.int(fd), @intFromPtr(&chunk), 512)
     format.format(&sink, pattern, source)
     format.flush(&sink)
-    return @intCast(i32, sink.written)
+    return format.answer(&sink)
 }
 
 fn toBuffer(buffer: usize, size: usize, pattern: usize, source: *format.Source) -> i32 {
     var sink = format.bufferSink(buffer, if size == 0 { 0 } else { size - 1 })
     format.format(&sink, pattern, source)
     if size > 0 { sys.put8(buffer + sink.length, 0) }
-    return @intCast(i32, sink.written)
+    return format.answer(&sink)
 }
 
 fn toAllocated(target: usize, pattern: usize, source: *format.Source) -> i32 {
@@ -1015,7 +1068,7 @@ fn toAllocated(target: usize, pattern: usize, source: *format.Source) -> i32 {
     format.format(&sink, pattern, source)
     sys.put8(block + sink.length, 0)
     sys.putPointer(target, block)
-    return @intCast(i32, sink.written)
+    return format.answer(&sink)
 }
 
 // The variadic forms read their arguments as a va_list over the call: the
@@ -1355,7 +1408,8 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
         }
         var width: usize = 0
         while text[at] >= 48 && text[at] <= 57 {
-            width = width * 10 + @intCast(usize, text[at] - 48)
+            // (A width of more digits than a count has: no limit.)
+            width = if width > 1844674407370955160 { 18446744073709551615 } else { width * 10 + @intCast(usize, text[at] - 48) }
             at += 1
         }
         if width == 0 { width = 18446744073709551615 }
@@ -1457,6 +1511,7 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
             var negative = false
             var taken_any: usize = 0
             var value: u64 = 0
+            var beyond = false
             var digits: usize = 0
             if (peek(reader) == 45 || peek(reader) == 43) && width > 0 {
                 negative = take(reader) == 45
@@ -1480,7 +1535,14 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 const digit = digitValue(peek(reader))
                 if @intCast(u64, digit) >= base { break }
                 _ = take(reader)
-                value = value *% base +% @intCast(u64, digit)
+                // (More digits than the word holds: the number is out of
+                // range, as strtol and strtoul say it, not its digits
+                // modulo 2^64.)
+                if value > (18446744073709551615 - @intCast(u64, digit)) / base {
+                    beyond = true
+                } else {
+                    value = value * base + @intCast(u64, digit)
+                }
                 digits += 1
                 taken_any += 1
             }
@@ -1489,7 +1551,22 @@ fn scan(reader: *Reader, pattern: usize, source: *format.Source) -> i32 {
                 return stored
             }
             any_input = true
-            if negative { value = 0 -% value }
+            if conversion == 100 || conversion == 105 {
+                // The ends of a long, as strtol gives them with ERANGE.
+                const most: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+                if beyond || value > most {
+                    value = most
+                    errno.set(sys.ERANGE)
+                } else if negative {
+                    value = 0 -% value
+                }
+            } else if beyond {
+                value = 18446744073709551615
+                errno.set(sys.ERANGE)
+            } else if negative {
+                // (strtoul's: the number negated in the unsigned type.)
+                value = 0 -% value
+            }
             if conversion == 112 { size = 8 }
             storeInteger(target, size, value)
             if !suppress { stored += 1 }

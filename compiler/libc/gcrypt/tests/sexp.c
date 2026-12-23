@@ -89,6 +89,8 @@ static void scans(void)
         "  ( spaced\n\t list )  ",
         "(a \"\")",
         "(a ##)",
+        "(a 18446744073709551615:abc)",
+        "(a 9223372036854775807:abc)",
     };
     for (size_t i = 0; i < sizeof texts / sizeof texts[0]; i++) {
         gcry_sexp_t sexp = (gcry_sexp_t)1;
@@ -118,6 +120,8 @@ static void scans(void)
     gcry_sexp_release(sexp);
     status("new bad autodetect", gcry_sexp_new(&sexp, "(foo)", 5, 2));
     status("new not canonical", gcry_sexp_new(&sexp, "foo", 0, 0));
+    status("new canonical past the end", gcry_sexp_new(&sexp, "(3:foo99999999999999999999999:bar)", 34, 0));
+    status("new canonical without an end", gcry_sexp_new(&sexp, "(3:foo99999999999999999999999:bar)", 0, 0));
 }
 
 static void builds(void)

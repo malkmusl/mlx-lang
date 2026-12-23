@@ -214,6 +214,23 @@ traps_narrow_overflow() {
     return $ok
 }
 
+# Whether $1 makes checked + - * and unary - of 64-bit integers trap on
+# overflow with no option (tests/684_wide_checked_traps_runtime.mlx exits
+# 13: each of its overflowing cases ends a child by the trap); older
+# compilers wrapped there, or checked only with --wide-overflow=trap.
+traps_wide_overflow() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/684_wide_checked_traps_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 gives a plugin a soname and its exports a symbol version
 # (--soname, --symbol-version; compiler/libc/pulse needs them).
 writes_symbol_versions() {
@@ -1781,6 +1798,7 @@ probes=(
     "shifts_powers_of_two|divisions and products by a constant power of two as shifts and masks"
     "reads_constant_tables_with_addresses|const tables of strings, functions and slices of other tables read from one read-only image"
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
+    "traps_wide_overflow|checked arithmetic on 64-bit integers trapping on overflow with no option (--wide-overflow=trap the default)"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
     "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"

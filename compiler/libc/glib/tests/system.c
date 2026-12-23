@@ -59,6 +59,18 @@ static void parse(const char *document, int pieces, GMarkupParseFlags flags)
     g_markup_parse_context_free(context);
 }
 
+/* (The error's kind alone, without its words.) */
+static void refused(const char *document)
+{
+    static const GMarkupParser silent = { NULL, NULL, NULL, NULL, NULL };
+    GMarkupParseContext *context = g_markup_parse_context_new(&silent, 0, NULL, NULL);
+    GError *error = NULL;
+    gboolean ok = g_markup_parse_context_parse(context, document, -1, &error);
+    printf("%s: %d code %d\n", document, ok, error ? error->code : -1);
+    g_clear_error(&error);
+    g_markup_parse_context_free(context);
+}
+
 static void markup(void)
 {
     parse("<root a=\"1\" b='two &amp; three'>hello &lt;world&gt; &#65;&#x42;<child/><!-- note --><?pi x?>tail</root>", 1, 0);
@@ -70,6 +82,8 @@ static void markup(void)
     parse("   ", 1, 0);
     parse("<root><forbidden/></root>", 1, 0);
     parse("<root>&bogus;</root>", 1, 0);
+    refused("<root>&#99999999999999999999999999;</root>");
+    refused("<root a='&#xFFFFFFFFFFFFFFFFFFFFFF41;'/>");
     char *escaped = g_markup_escape_text("a < b & 'c' \"d\" > e\x01", -1);
     printf("escaped %s\n", escaped);
     g_free(escaped);

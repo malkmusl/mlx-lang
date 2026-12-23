@@ -7,6 +7,7 @@
 `92_saturating_shift_runtime.mlx`, `93_checked_overflow_runtime.mlx`,
 `94_wrapping_shift_count_runtime.mlx`, `113_signed_integer_runtime.mlx`,
 `359_signed_wrapping_runtime.mlx`, `524_narrow_overflow_runtime.mlx`,
+`684_wide_checked_traps_runtime.mlx`, `791_wide_overflow_runtime.mlx`,
 `114_unsigned_comparison_runtime.mlx`, `183_float_exponent_runtime.mlx`,
 `184_signed_right_shift_runtime.mlx`, `203_immediate_alu_gep_runtime.mlx`,
 `207_popcount_runtime.mlx`, `322_float_literal_arithmetic_runtime.mlx`,
@@ -360,7 +361,8 @@ fn main() u8 {
 
 The bounds are the type's own at every width and sign: an `i8`, `i16`,
 `i32`, `u8`, `u16` or `u32` traps where its range ends, not where the
-64-bit register holding it would. The same holds for the compound forms
+64-bit register holding it would, and an `i64`, `u64`, `isize`, `usize`
+or a wider integer where its own range ends. The same holds for the compound forms
 (`+=`, `-=`, `*=`), for unary `-` (the smallest value of a signed type,
 and anything but 0 of an unsigned one: `0 -% x` is the wrapping
 negation) and for `/` of a signed type (its smallest value divided by
@@ -383,6 +385,32 @@ fn main() u8 {
 backends with `tests/run_narrow_overflow.sh`: the overflowing cases end
 the process with SIGILL, the values in range and the wrapping and
 saturating forms of each type exit 13.)
+
+A 64-bit sum, difference or product traps the same way:
+
+```mlx
+fn next(seed: u64) u64 {
+    return seed * 6364136223846793005 + 1442695040888963407   // traps for most seeds
+}
+
+fn nextWrapping(seed: u64) u64 {
+    return seed *% 6364136223846793005 +% 1442695040888963407 // a generator: modulo 2^64 by design
+}
+```
+
+(`tests/684_wide_checked_traps_runtime.mlx`,
+`tests/791_wide_overflow_runtime.mlx` with `tests/run_wide_overflow.sh`.)
+Write `+%`, `-%` and `*%` where the arithmetic is modulo 2^64 by what it
+is: a hash, a random generator, several small numbers side by side in
+one word, a difference of two counters that may have wrapped. In a loop
+that does little but arithmetic the checks cost time (a pixel loop that
+works out `row * stride + column` for every pixel ran about a fifth
+slower): work out what does not change once outside the loop, or index a
+many-pointer, whose step is address arithmetic and not checked. The
+compiler's `--wide-overflow=report` says each overflowing place once and
+goes on, and `--wide-overflow=wrap` builds without these checks, as
+every build was before the compiler had them; on AArch64, which has no
+such check yet, that is still the default.
 
 For explicit wraparound or clamping semantics, use the `%`- and `|`-prefixed
 compound operators: `+%=`/`-%=`/`*%=` wrap, and `+|=`/`-|=`/`*|=` saturate at
