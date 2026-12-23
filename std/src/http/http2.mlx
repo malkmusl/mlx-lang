@@ -1,0 +1,1064 @@
+// std.http.http2: the client's side of an HTTP/2 connection (RFC 9113),
+// without a socket: the bytes the server sent go in (received), the
+// bytes for it come out (out), and what happened to each request is told
+// in callbacks. Many requests run side by side on one connection, each a
+// stream of its own with a window of its own; the priorities of RFC 9218
+// go with them (and RFC 7540's weights, which older servers still read).
+//
+//     var c: http2.Connection = undefined
+//     http2.init(&c, allocator, events)
+//     const stream = http2.open(&c, user, &request)
+//     ... http2.pump(&c), send c.out.bytes(), c.out.drop(sent) ...
+//     ... http2.received(&c, bytes, now) ...
+//     http2.consumed(&c, stream, count)
+//
+// The windows. A stream may have WINDOW bytes on their way or not yet
+// read (consumed) by the one who asked: a slow reader holds up its own
+// stream and nobody else's. The connection's window is given back as
+// bytes arrive, not as they are read, until HELD bytes of it lie unread:
+// so a few readers that stand still do not stop all the others, which
+// they do where one window is shared by all and given back on reading.
+//
+// A server that means no good. A header block is held to MAX_BLOCK bytes
+// and MAX_CONTINUATIONS frames, its list to MAX_LIST; frames that cost
+// work and bring nothing (settings, pings, resets of streams that are
+// gone, empty data, priorities, window updates by the thousand) are paid
+// for from a budget that time and useful frames refill, and with none
+// left the connection ends (ENHANCE_YOUR_CALM); what the windows, the
+// frames' sizes and the streams' states forbid ends the stream or the
+// connection as RFC 9113 says.
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const mem = @import("../../bootstrap/mem.mlx")
+const buffer = @import("./buffer.mlx")
+const headers = @import("./headers.mlx")
+const hpack = @import("./hpack.mlx")
+
+pub const Allocator = allocator_module.Allocator
+const Buffer = buffer.Buffer
+
+// What a stream may have on its way or unread: at 100 ms there and back,
+// 500 Mbit/s for one video.
+pub const WINDOW: usize = 6291456
+// What the connection may have on its way.
+pub const CONNECTION_WINDOW: usize = 16777216
+// What may lie unread before the connection's window is held back.
+pub const HELD: usize = 67108864
+// The largest frame taken (the least a client may allow, which is what
+// every browser does).
+const MAX_FRAME: usize = 16384
+const MAX_BLOCK: usize = 262144
+const MAX_CONTINUATIONS: usize = 64
+const MAX_LIST: usize = 262144
+const TABLE: usize = 65536
+// The budget for frames that bring nothing, and what a second gives back.
+const BUDGET: i64 = 1000
+const BUDGET_A_SECOND: i64 = 50
+// What pump keeps ready to be sent.
+const OUT: usize = 131072
+// Streams at once before the server said how many, and at most.
+const FIRST_STREAMS: usize = 100
+const MAX_STREAMS: usize = 256
+const BUCKETS: usize = 64
+
+// Error codes (RFC 9113 7).
+pub const Code = struct {
+    pub const NO_ERROR: u32 = 0
+    pub const PROTOCOL_ERROR: u32 = 1
+    pub const INTERNAL_ERROR: u32 = 2
+    pub const FLOW_CONTROL_ERROR: u32 = 3
+    pub const SETTINGS_TIMEOUT: u32 = 4
+    pub const STREAM_CLOSED: u32 = 5
+    pub const FRAME_SIZE_ERROR: u32 = 6
+    pub const REFUSED_STREAM: u32 = 7
+    pub const CANCEL: u32 = 8
+    pub const COMPRESSION_ERROR: u32 = 9
+    pub const CONNECT_ERROR: u32 = 10
+    pub const ENHANCE_YOUR_CALM: u32 = 11
+    pub const INADEQUATE_SECURITY: u32 = 12
+    pub const HTTP_1_1_REQUIRED: u32 = 13
+}
+
+const Frame = struct {
+    const DATA: u8 = 0
+    const HEADERS: u8 = 1
+    const PRIORITY: u8 = 2
+    const RST_STREAM: u8 = 3
+    const SETTINGS: u8 = 4
+    const PUSH_PROMISE: u8 = 5
+    const PING: u8 = 6
+    const GOAWAY: u8 = 7
+    const WINDOW_UPDATE: u8 = 8
+    const CONTINUATION: u8 = 9
+    const PRIORITY_UPDATE: u8 = 16
+}
+
+const Flag = struct {
+    const END_STREAM: u8 = 1
+    const ACK: u8 = 1
+    const END_HEADERS: u8 = 4
+    const PADDED: u8 = 8
+    const PRIORITY: u8 = 32
+}
+
+const Setting = struct {
+    const HEADER_TABLE_SIZE: usize = 1
+    const ENABLE_PUSH: usize = 2
+    const MAX_CONCURRENT_STREAMS: usize = 3
+    const INITIAL_WINDOW_SIZE: usize = 4
+    const MAX_FRAME_SIZE: usize = 5
+    const MAX_HEADER_LIST_SIZE: usize = 6
+}
+
+// How a request ended.
+pub const Ending = enum(u8) {
+    // The whole answer came.
+    done,
+    // The server did not touch it (REFUSED_STREAM, or past a GOAWAY's
+    // last stream): it may be asked again, whatever its method.
+    refused,
+    // The server wants it over HTTP/1.1.
+    http11,
+    // The server ended it (the code is the server's).
+    reset,
+    // Its answer is none as RFC 9113 has them.
+    malformed,
+    // The connection is gone.
+    lost
+}
+
+// What happens to the requests, told to the one who made them (`user` is
+// what was given to open). The callbacks do not open, cancel or end
+// streams; they may call consumed.
+pub const Events = struct {
+    context: usize
+    // The answer's head: its status, its fields as lines ("name: value"
+    // and CR LF each), and whether that was all. False: the answer is
+    // not wanted, the stream is cancelled and nothing more is said of it.
+    head: fn(context: usize, user: usize, status: u32, lines: []const u8, last: bool) -> bool
+    // A piece of the body, its bytes there for the call; consumed says
+    // later that it was read.
+    data: fn(context: usize, user: usize, bytes: []const u8) -> void
+    // Once for each request, and the last that is said of it.
+    ended: fn(context: usize, user: usize, ending: Ending, code: u32) -> void
+}
+
+pub const Request = struct {
+    method: []const u8
+    scheme: []const u8
+    // The host, with its port when that is not the scheme's.
+    authority: []const u8
+    path: []const u8
+    // More fields, as lines; those that only make sense on an HTTP/1.1
+    // connection (Host, Connection, Transfer-Encoding ...) are left out.
+    lines: []const u8
+    // The body, there until the stream has ended.
+    body: []const u8
+    // 0 (most urgent) to 7, and whether the answer is of use in pieces
+    // (RFC 9218 4).
+    urgency: u8
+    incremental: bool
+}
+
+pub const Stream = struct {
+    id: u32
+    user: usize
+    previous: ?*Stream
+    next: ?*Stream
+    chain: ?*Stream
+    // What is still to be sent of the body, and how much the server takes.
+    body: []const u8
+    sendWindow: i64
+    // What the server may still send, and what is to be given back to it.
+    window: i64
+    credit: usize
+    headed: bool
+    // No body follows whatever its length says (HEAD, 204, 304).
+    bodiless: bool
+    // Content-Length (-1: none), and the bytes that came.
+    length: i64
+    received: i64
+}
+
+pub const Connection = struct {
+    allocator: Allocator
+    events: Events
+    // What is to be sent.
+    out: Buffer
+    // A frame that has not come whole.
+    part: Buffer
+    // A header block over several frames, and whose it is (0: none).
+    block: Buffer
+    blockStream: u32
+    blockEnds: bool
+    continuations: usize
+    // For one call: the fields of a head read, a block written.
+    work: Buffer
+    encoder: hpack.Encoder
+    decoder: hpack.Decoder
+    // The streams, oldest first, and by their numbers.
+    first: ?*Stream
+    last: ?*Stream
+    buckets: [64]?*Stream
+    streams: usize
+    nextId: u32
+    // The server's settings.
+    seenSettings: bool
+    maxStreams: usize
+    maxFrame: usize
+    initialWindow: i64
+    // The connection's windows.
+    sendWindow: i64
+    window: i64
+    credit: usize
+    held: usize
+    // The server takes no new stream (GOAWAY).
+    closing: bool
+    // Broken off, and why.
+    dead: bool
+    code: u32
+    // A ping is out.
+    pinging: bool
+    budget: i64
+    time: u64
+}
+
+pub fn init(c: *Connection, allocator: Allocator, events: Events) -> void {
+    c.*.allocator = allocator
+    c.*.events = events
+    c.*.out = buffer.init(allocator)
+    c.*.part = buffer.init(allocator)
+    c.*.block = buffer.init(allocator)
+    c.*.blockStream = 0
+    c.*.blockEnds = false
+    c.*.continuations = 0
+    c.*.work = buffer.init(allocator)
+    hpack.encoderInit(&c.*.encoder, allocator)
+    hpack.decoderInit(&c.*.decoder, allocator, TABLE)
+    c.*.first = null
+    c.*.last = null
+    var i: usize = 0
+    while i < BUCKETS {
+        c.*.buckets[i] = null
+        i += 1
+    }
+    c.*.streams = 0
+    c.*.nextId = 1
+    c.*.seenSettings = false
+    c.*.maxStreams = FIRST_STREAMS
+    c.*.maxFrame = 16384
+    c.*.initialWindow = 65535
+    c.*.sendWindow = 65535
+    c.*.window = @intCast(i64, CONNECTION_WINDOW)
+    c.*.credit = 0
+    c.*.held = 0
+    c.*.closing = false
+    c.*.dead = false
+    c.*.code = 0
+    c.*.pinging = false
+    c.*.budget = BUDGET
+    c.*.time = 0
+    // The preface, this side's settings, and the connection's window from
+    // its first 65,535 bytes to what it is to be.
+    const out = &c.*.out
+    out.*.put("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    frameHead(out, 24, Frame.SETTINGS, 0, 0)
+    setting(out, Setting.HEADER_TABLE_SIZE, TABLE)
+    setting(out, Setting.ENABLE_PUSH, 0)
+    setting(out, Setting.INITIAL_WINDOW_SIZE, WINDOW)
+    setting(out, Setting.MAX_HEADER_LIST_SIZE, MAX_LIST)
+    windowUpdate(out, 0, CONNECTION_WINDOW - 65535)
+}
+
+// The memory of the connection; streams that are still there go without
+// a word (abandon says it).
+pub fn free(c: *Connection) -> void {
+    while c.*.first != null { remove(c, c.*.first.?) }
+    c.*.out.free()
+    c.*.part.free()
+    c.*.block.free()
+    c.*.work.free()
+    hpack.encoderFree(&c.*.encoder)
+    hpack.decoderFree(&c.*.decoder)
+}
+
+// ---------------------------------------------------------------------------
+// Writing frames
+
+fn put16(out: *Buffer, value: usize) -> void {
+    out.*.putByte(@intCast(u8, (value >> 8) & 255))
+    out.*.putByte(@intCast(u8, value & 255))
+}
+
+fn put32(out: *Buffer, value: usize) -> void {
+    put16(out, value >> 16)
+    put16(out, value)
+}
+
+fn frameHead(out: *Buffer, length: usize, kind: u8, flags: u8, id: u32) -> void {
+    out.*.putByte(@intCast(u8, (length >> 16) & 255))
+    put16(out, length)
+    out.*.putByte(kind)
+    out.*.putByte(flags)
+    put32(out, @intCast(usize, id))
+}
+
+fn setting(out: *Buffer, name: usize, value: usize) -> void {
+    put16(out, name)
+    put32(out, value)
+}
+
+fn windowUpdate(out: *Buffer, id: u32, bytes: usize) -> void {
+    frameHead(out, 4, Frame.WINDOW_UPDATE, 0, id)
+    put32(out, bytes)
+}
+
+fn resetFrame(c: *Connection, id: u32, code: u32) -> void {
+    frameHead(&c.*.out, 4, Frame.RST_STREAM, 0, id)
+    put32(&c.*.out, @intCast(usize, code))
+}
+
+// The connection ends: said to the server, no frame read after it. The
+// streams stay until abandon.
+fn fatal(c: *Connection, code: u32) -> void {
+    if c.*.dead { return }
+    c.*.dead = true
+    c.*.code = code
+    frameHead(&c.*.out, 8, Frame.GOAWAY, 0, 0)
+    put32(&c.*.out, 0)
+    put32(&c.*.out, @intCast(usize, code))
+}
+
+// The end of a connection that did no wrong, before it is closed.
+pub fn goAway(c: *Connection) -> void { fatal(c, Code.NO_ERROR) }
+
+// ---------------------------------------------------------------------------
+// The streams
+
+fn find(c: *Connection, id: u32) -> ?*Stream {
+    var s = c.*.buckets[@intCast(usize, id >> 1) & (BUCKETS - 1)]
+    while s != null {
+        if s.?.*.id == id { return s }
+        s = s.?.*.chain
+    }
+    return null
+}
+
+fn remove(c: *Connection, s: *Stream) -> void {
+    const bucket = @intCast(usize, s.*.id >> 1) & (BUCKETS - 1)
+    var at = c.*.buckets[bucket]
+    if at != null && at.?.*.id == s.*.id {
+        c.*.buckets[bucket] = s.*.chain
+    } else {
+        while at != null {
+            const after = at.?.*.chain
+            if after != null && after.?.*.id == s.*.id {
+                at.?.*.chain = s.*.chain
+                break
+            }
+            at = after
+        }
+    }
+    if s.*.previous == null { c.*.first = s.*.next } else { s.*.previous.?.*.next = s.*.next }
+    if s.*.next == null { c.*.last = s.*.previous } else { s.*.next.?.*.previous = s.*.previous }
+    c.*.streams -= 1
+    c.*.allocator.free(unsafe { @ptrCast([*]u8, s) }, @sizeOf(Stream), 16)
+}
+
+fn finish(c: *Connection, s: *Stream, ending: Ending, code: u32) -> void {
+    const user = s.*.user
+    remove(c, s)
+    c.*.events.ended(c.*.events.context, user, ending, code)
+}
+
+// The stream's own fault or its server's: reset, the others go on.
+fn streamError(c: *Connection, s: *Stream, code: u32) -> void {
+    resetFrame(c, s.*.id, code)
+    finish(c, s, Ending.malformed, code)
+}
+
+// Whether another request may begin on the connection now.
+pub fn takes(c: *const Connection) -> bool { return !c.*.dead && !c.*.closing && c.*.streams < c.*.maxStreams && c.*.nextId < 0x7fffffff }
+
+// Whether the connection takes requests at all, now or once others ended.
+pub fn lives(c: *const Connection) -> bool { return !c.*.dead && !c.*.closing && c.*.nextId < 0x7fffffff }
+
+// The next of the header lines in TEXT from AT on.
+fn nextLine(text: []const u8, at: *usize, name: *[]const u8, value: *[]const u8) -> bool {
+    while at.* < text.length {
+        const start = at.*
+        var end = headers.indexOf(text, 10, start)
+        at.* = end + 1
+        if end > start && end <= text.length && text[end - 1] == 13 { end -= 1 }
+        const colon = headers.indexOf(text[0..end], 58, start)
+        if colon >= end || colon == start { continue }
+        var from = colon + 1
+        while from < end && (text[from] == 32 || text[from] == 9) { from += 1 }
+        while end > from && (text[end - 1] == 32 || text[end - 1] == 9) { end -= 1 }
+        name.* = text[start..colon]
+        value.* = text[from..end]
+        return true
+    }
+    return false
+}
+
+// A field that belongs to a connection of HTTP/1.1 (RFC 9113 8.2.2).
+fn isConnections(name: []const u8, value: []const u8) -> bool {
+    if headers.equalsIgnoringCase(name, "te") { return !headers.equalsIgnoringCase(value, "trailers") }
+    return headers.equalsIgnoringCase(name, "connection") || headers.equalsIgnoringCase(name, "keep-alive") || headers.equalsIgnoringCase(name, "proxy-connection") || headers.equalsIgnoringCase(name, "transfer-encoding") || headers.equalsIgnoringCase(name, "upgrade") || headers.equalsIgnoringCase(name, "http2-settings")
+}
+
+// How a field is written: what changes with every request does not push
+// out of the table what comes again; secrets go into no table.
+fn kindOf(name: []const u8) -> hpack.Kind {
+    if headers.equalsIgnoringCase(name, "authorization") || headers.equalsIgnoringCase(name, "proxy-authorization") { return hpack.Kind.secret }
+    if headers.equalsIgnoringCase(name, "content-length") || headers.equalsIgnoringCase(name, "range") || headers.equalsIgnoringCase(name, "if-range") || headers.equalsIgnoringCase(name, "if-none-match") || headers.equalsIgnoringCase(name, "if-modified-since") { return hpack.Kind.plain }
+    return hpack.Kind.indexed
+}
+
+const PRIORITIES: [16][]const u8 = [16][]const u8{ "u=0", "u=0, i", "u=1", "u=1, i", "u=2", "u=2, i", "", "i", "u=4", "u=4, i", "u=5", "u=5, i", "u=6", "u=6, i", "u=7", "u=7, i" }
+// RFC 7540's weights (less one) of the eight urgencies.
+const WEIGHTS: [8]u8 = [8]u8{ 255, 219, 182, 146, 109, 73, 36, 0 }
+
+fn priorityOf(urgency: u8, incremental: bool) -> []const u8 { return PRIORITIES[@intCast(usize, urgency & 7) * 2 + (if incremental { 1 } else { 0 })] }
+
+// Begins a request (takes said that one may); null without memory (the
+// connection is then dead: its header table may not be the server's any
+// more).
+pub fn open(c: *Connection, user: usize, r: *const Request) -> ?*Stream {
+    const memory = c.*.allocator.alloc(@sizeOf(Stream), 16)
+    if memory == null { return null }
+    const s: *Stream = unsafe { @ptrCast(*Stream, memory.?) }
+    s.*.id = c.*.nextId
+    s.*.user = user
+    s.*.body = r.*.body
+    s.*.sendWindow = c.*.initialWindow
+    s.*.window = @intCast(i64, WINDOW)
+    s.*.credit = 0
+    s.*.headed = false
+    s.*.bodiless = headers.equalsIgnoringCase(r.*.method, "HEAD")
+    s.*.length = -1
+    s.*.received = 0
+    c.*.nextId += 2
+    // The header block.
+    const block = &c.*.work
+    block.*.clear()
+    const e = &c.*.encoder
+    hpack.begin(e, block)
+    hpack.encode(e, block, ":method", r.*.method, hpack.Kind.indexed)
+    hpack.encode(e, block, ":authority", r.*.authority, hpack.Kind.indexed)
+    hpack.encode(e, block, ":scheme", r.*.scheme, hpack.Kind.indexed)
+    hpack.encode(e, block, ":path", if r.*.path.length == 0 { "/" } else { r.*.path }, hpack.Kind.plain)
+    var at: usize = 0
+    var name: []const u8 = ""
+    var value: []const u8 = ""
+    var prioritized = false
+    while nextLine(r.*.lines, &at, &name, &value) {
+        if isConnections(name, value) || headers.equalsIgnoringCase(name, "host") || name[0] == 58 { continue }
+        if headers.equalsIgnoringCase(name, "priority") { prioritized = true }
+        if headers.equalsIgnoringCase(name, "cookie") {
+            // Each cookie a field of its own (RFC 9113 8.2.3): one that
+            // changed leaves the others in the table. The short ones
+            // could be guessed from what the table does (RFC 7541 7.1.3).
+            var from: usize = 0
+            while from < value.length {
+                var end = headers.indexOf(value, 59, from)
+                if end > value.length { end = value.length }
+                if end > from { hpack.encode(e, block, "cookie", value[from..end], if end - from < 20 { hpack.Kind.secret } else { hpack.Kind.indexed }) }
+                from = end + 1
+                while from < value.length && value[from] == 32 { from += 1 }
+            }
+            continue
+        }
+        hpack.encode(e, block, name, value, kindOf(name))
+    }
+    const priority = priorityOf(r.*.urgency, r.*.incremental)
+    if !prioritized && priority.length > 0 { hpack.encode(e, block, "priority", priority, hpack.Kind.indexed) }
+    // HEADERS, and CONTINUATION for what is past the server's frames.
+    const out = &c.*.out
+    const written = block.*.bytes()
+    const ends: u8 = if r.*.body.length == 0 { Flag.END_STREAM } else { 0 }
+    var piece = if written.length > c.*.maxFrame - 5 { c.*.maxFrame - 5 } else { written.length }
+    frameHead(out, piece + 5, Frame.HEADERS, ends | Flag.PRIORITY | (if piece == written.length { Flag.END_HEADERS } else { 0 }), s.*.id)
+    put32(out, 0)
+    out.*.putByte(WEIGHTS[@intCast(usize, r.*.urgency & 7)])
+    out.*.put(written[0..piece])
+    var sent = piece
+    while sent < written.length {
+        piece = if written.length - sent > c.*.maxFrame { c.*.maxFrame } else { written.length - sent }
+        frameHead(out, piece, Frame.CONTINUATION, if sent + piece == written.length { Flag.END_HEADERS } else { 0 }, s.*.id)
+        out.*.put(written[sent..sent + piece])
+        sent += piece
+    }
+    const failed = block.*.failed || out.*.failed
+    block.*.clear()
+    if failed {
+        c.*.dead = true
+        c.*.code = Code.INTERNAL_ERROR
+        c.*.allocator.free(memory.?, @sizeOf(Stream), 16)
+        return null
+    }
+    const bucket = @intCast(usize, s.*.id >> 1) & (BUCKETS - 1)
+    s.*.chain = c.*.buckets[bucket]
+    c.*.buckets[bucket] = s
+    s.*.previous = c.*.last
+    s.*.next = null
+    if c.*.last == null { c.*.first = s } else { c.*.last.?.*.next = s }
+    c.*.last = s
+    c.*.streams += 1
+    return s
+}
+
+// The one who asked does not want the answer any more: the server is
+// told, the stream is gone at once and its place free. Nothing more is
+// said of it (no `ended`).
+pub fn cancel(c: *Connection, s: *Stream) -> void {
+    if !c.*.dead { resetFrame(c, s.*.id, Code.CANCEL) }
+    remove(c, s)
+}
+
+// Another urgency for a request on its way (RFC 9218 7.1).
+pub fn reprioritize(c: *Connection, s: *Stream, urgency: u8, incremental: bool) -> void {
+    if c.*.dead { return }
+    var text = priorityOf(urgency, incremental)
+    if text.length == 0 { text = "u=3" }
+    frameHead(&c.*.out, 4 + text.length, Frame.PRIORITY_UPDATE, 0, 0)
+    put32(&c.*.out, @intCast(usize, s.*.id))
+    c.*.out.put(text)
+}
+
+// COUNT bytes of an answer were read by the one who asked; S: its
+// stream, null when that has ended.
+pub fn consumed(c: *Connection, s: ?*Stream, count: usize) -> void {
+    c.*.held = if count > c.*.held { 0 } else { c.*.held - count }
+    if s != null {
+        s.?.*.credit += count
+        giveBack(c, s.?)
+    }
+    giveConnection(c)
+}
+
+fn giveBack(c: *Connection, s: *Stream) -> void {
+    if s.*.credit < WINDOW / 2 || c.*.dead { return }
+    windowUpdate(&c.*.out, s.*.id, s.*.credit)
+    s.*.window += @intCast(i64, s.*.credit)
+    s.*.credit = 0
+}
+
+fn giveConnection(c: *Connection) -> void {
+    if c.*.credit < CONNECTION_WINDOW / 2 || c.*.held > HELD || c.*.dead { return }
+    windowUpdate(&c.*.out, 0, c.*.credit)
+    c.*.window += @intCast(i64, c.*.credit)
+    c.*.credit = 0
+}
+
+// The bodies that are to be sent, as far as the windows go and until
+// enough lies ready: a frame of each in turn. Called before sending.
+pub fn pump(c: *Connection) -> void {
+    if c.*.dead { return }
+    var more = true
+    while more {
+        more = false
+        var at = c.*.first
+        while at != null {
+            const s = at.?
+            at = s.*.next
+            if s.*.body.length == 0 || s.*.sendWindow <= 0 { continue }
+            if c.*.sendWindow <= 0 || c.*.out.length() >= OUT || c.*.out.failed { return }
+            var count = s.*.body.length
+            if count > c.*.maxFrame { count = c.*.maxFrame }
+            if count > 16384 { count = 16384 }
+            if @intCast(i64, count) > s.*.sendWindow { count = @intCast(usize, s.*.sendWindow) }
+            if @intCast(i64, count) > c.*.sendWindow { count = @intCast(usize, c.*.sendWindow) }
+            frameHead(&c.*.out, count, Frame.DATA, if count == s.*.body.length { Flag.END_STREAM } else { 0 }, s.*.id)
+            c.*.out.put(s.*.body[0..count])
+            s.*.body = s.*.body[count..s.*.body.length]
+            s.*.sendWindow -= @intCast(i64, count)
+            c.*.sendWindow -= @intCast(i64, count)
+            // (Two window updates may come of it.)
+            earn(c, 2)
+            more = true
+        }
+    }
+}
+
+// A ping, to see whether the server is still there; `pinging` until it
+// answered.
+pub fn ping(c: *Connection) -> void {
+    if c.*.dead || c.*.pinging { return }
+    frameHead(&c.*.out, 8, Frame.PING, 0, 0)
+    c.*.out.put("mlx-ping")
+    c.*.pinging = true
+}
+
+// The connection is gone (closed, broken, dead): every request that is
+// still on it is told.
+pub fn abandon(c: *Connection) -> void {
+    c.*.dead = true
+    while c.*.first != null { finish(c, c.*.first.?, Ending.lost, c.*.code) }
+}
+
+// ---------------------------------------------------------------------------
+// Reading frames
+
+// Frames that bring nothing cost; with nothing left the connection ends.
+fn pay(c: *Connection, cost: i64) -> void {
+    c.*.budget -= cost
+    if c.*.budget < 0 { fatal(c, Code.ENHANCE_YOUR_CALM) }
+}
+
+fn earn(c: *Connection, gain: i64) -> void {
+    c.*.budget += gain
+    if c.*.budget > BUDGET { c.*.budget = BUDGET }
+}
+
+fn get16(bytes: []const u8, at: usize) -> usize { return @intCast(usize, bytes[at]) << 8 | @intCast(usize, bytes[at + 1]) }
+
+fn get32(bytes: []const u8, at: usize) -> usize { return get16(bytes, at) << 16 | get16(bytes, at + 2) }
+
+fn frameLength(bytes: []const u8, at: usize) -> usize { return @intCast(usize, bytes[at]) << 16 | get16(bytes, at + 1) }
+
+// Bytes the server sent, in pieces of any size; NOW: a clock's
+// milliseconds. After it `dead` says whether the connection goes on.
+pub fn received(c: *Connection, bytes: []const u8, now: u64) -> void {
+    if now > c.*.time {
+        // (The first call sets the clock.)
+        const past = if c.*.time == 0 { 0 } else { now - c.*.time }
+        const gain = if past > 60000 { BUDGET } else { @intCast(i64, past) * BUDGET_A_SECOND / 1000 }
+        if gain > 0 || c.*.time == 0 { c.*.time = now }
+        earn(c, gain)
+    }
+    var at: usize = 0
+    while at < bytes.length && !c.*.dead {
+        const rest = bytes.length - at
+        const have = c.*.part.length()
+        if have == 0 && rest >= 9 {
+            const length = frameLength(bytes, at)
+            if length > MAX_FRAME {
+                fatal(c, Code.FRAME_SIZE_ERROR)
+                return
+            }
+            if rest >= 9 + length {
+                frame(c, bytes[at..at + 9 + length])
+                at += 9 + length
+                continue
+            }
+        }
+        // Not whole: gathered.
+        const wanted = if have < 9 { 9 } else { 9 + frameLength(c.*.part.bytes(), 0) }
+        const take = if wanted - have > rest { rest } else { wanted - have }
+        c.*.part.put(bytes[at..at + take])
+        if c.*.part.failed {
+            fatal(c, Code.INTERNAL_ERROR)
+            return
+        }
+        at += take
+        if have + take < wanted { return }
+        if wanted == 9 {
+            const length = frameLength(c.*.part.bytes(), 0)
+            if length > MAX_FRAME {
+                fatal(c, Code.FRAME_SIZE_ERROR)
+                return
+            }
+            if length > 0 { continue }
+        }
+        frame(c, c.*.part.bytes())
+        c.*.part.clear()
+    }
+}
+
+// A whole frame.
+fn frame(c: *Connection, bytes: []const u8) -> void {
+    const kind = bytes[3]
+    const flags = bytes[4]
+    const id = @intCast(u32, get32(bytes, 5) & 0x7fffffff)
+    const payload = bytes[9..bytes.length]
+    if !c.*.seenSettings && (kind != Frame.SETTINGS || (flags & Flag.ACK) != 0) {
+        fatal(c, Code.PROTOCOL_ERROR)
+        return
+    }
+    if c.*.blockStream != 0 && (kind != Frame.CONTINUATION || id != c.*.blockStream) {
+        fatal(c, Code.PROTOCOL_ERROR)
+        return
+    }
+    if kind == Frame.DATA {
+        data(c, flags, id, payload)
+    } else if kind == Frame.HEADERS {
+        headersFrame(c, flags, id, payload)
+    } else if kind == Frame.CONTINUATION {
+        if c.*.blockStream == 0 {
+            fatal(c, Code.PROTOCOL_ERROR)
+            return
+        }
+        c.*.continuations += 1
+        if payload.length < 1024 && (flags & Flag.END_HEADERS) == 0 { pay(c, 10) }
+        gather(c, flags, id, payload)
+    } else if kind == Frame.SETTINGS {
+        settings(c, flags, id, payload)
+    } else if kind == Frame.PING {
+        if id != 0 || payload.length != 8 {
+            fatal(c, if id != 0 { Code.PROTOCOL_ERROR } else { Code.FRAME_SIZE_ERROR })
+            return
+        }
+        if (flags & Flag.ACK) != 0 {
+            c.*.pinging = false
+            return
+        }
+        pay(c, 5)
+        if c.*.dead { return }
+        frameHead(&c.*.out, 8, Frame.PING, Flag.ACK, 0)
+        c.*.out.put(payload)
+    } else if kind == Frame.RST_STREAM {
+        if payload.length != 4 || id == 0 || isIdle(c, id) {
+            fatal(c, if payload.length != 4 { Code.FRAME_SIZE_ERROR } else { Code.PROTOCOL_ERROR })
+            return
+        }
+        const s = find(c, id)
+        if s == null {
+            pay(c, 10)
+            return
+        }
+        const code = @intCast(u32, get32(payload, 0))
+        finish(c, s.?, if code == Code.REFUSED_STREAM { Ending.refused } else if code == Code.HTTP_1_1_REQUIRED { Ending.http11 } else { Ending.reset }, code)
+    } else if kind == Frame.GOAWAY {
+        goingAway(c, id, payload)
+    } else if kind == Frame.WINDOW_UPDATE {
+        windowGrows(c, id, payload)
+    } else if kind == Frame.PUSH_PROMISE {
+        // (Pushes were refused in the settings.)
+        fatal(c, Code.PROTOCOL_ERROR)
+    } else {
+        // PRIORITY says nothing to a client, and frames of kinds not
+        // known are passed over (RFC 9113 4.1).
+        if kind == Frame.PRIORITY && (id == 0 || payload.length != 5) {
+            fatal(c, if id == 0 { Code.PROTOCOL_ERROR } else { Code.FRAME_SIZE_ERROR })
+            return
+        }
+        pay(c, 2)
+    }
+}
+
+// A stream no request has opened yet (or that a server would have to).
+fn isIdle(c: *const Connection, id: u32) -> bool { return (id & 1) == 0 || id >= c.*.nextId }
+
+// The payload without its padding; false when that is longer than it.
+fn unpad(flags: u8, payload: *[]const u8) -> bool {
+    if (flags & Flag.PADDED) == 0 { return true }
+    const p = payload.*
+    if p.length == 0 { return false }
+    const padding = @intCast(usize, p[0])
+    if padding + 1 > p.length { return false }
+    payload.* = p[1..p.length - padding]
+    return true
+}
+
+fn data(c: *Connection, flags: u8, id: u32, whole: []const u8) -> void {
+    var payload = whole
+    if id == 0 || isIdle(c, id) || !unpad(flags, &payload) {
+        fatal(c, Code.PROTOCOL_ERROR)
+        return
+    }
+    c.*.window -= @intCast(i64, whole.length)
+    if c.*.window < 0 {
+        fatal(c, Code.FLOW_CONTROL_ERROR)
+        return
+    }
+    c.*.credit += whole.length
+    giveConnection(c)
+    const last = (flags & Flag.END_STREAM) != 0
+    if payload.length >= 1024 {
+        earn(c, @intCast(i64, payload.length / 1024))
+    } else if payload.length == 0 && !last {
+        pay(c, 10)
+    }
+    if c.*.dead { return }
+    const found = find(c, id)
+    // (Null: of a stream cancelled meanwhile.)
+    if found == null { return }
+    const s = found.?
+    s.*.window -= @intCast(i64, whole.length)
+    if s.*.window < 0 {
+        streamError(c, s, Code.FLOW_CONTROL_ERROR)
+        return
+    }
+    s.*.credit += whole.length - payload.length
+    s.*.received += @intCast(i64, payload.length)
+    if !s.*.headed || (payload.length > 0 && s.*.bodiless) || (s.*.length >= 0 && s.*.received > s.*.length && !s.*.bodiless) {
+        streamError(c, s, Code.PROTOCOL_ERROR)
+        return
+    }
+    if payload.length > 0 {
+        c.*.held += payload.length
+        c.*.events.data(c.*.events.context, s.*.user, payload)
+    }
+    if last { remoteEnd(c, s) } else { giveBack(c, s) }
+}
+
+// The server has sent all of an answer.
+fn remoteEnd(c: *Connection, s: *Stream) -> void {
+    if s.*.length >= 0 && s.*.received != s.*.length && !s.*.bodiless {
+        streamError(c, s, Code.PROTOCOL_ERROR)
+        return
+    }
+    // (It answered without the whole body: the rest is not sent.)
+    if s.*.body.length > 0 { resetFrame(c, s.*.id, Code.NO_ERROR) }
+    finish(c, s, Ending.done, Code.NO_ERROR)
+}
+
+fn headersFrame(c: *Connection, flags: u8, id: u32, whole: []const u8) -> void {
+    var payload = whole
+    if id == 0 || isIdle(c, id) || !unpad(flags, &payload) {
+        fatal(c, Code.PROTOCOL_ERROR)
+        return
+    }
+    if (flags & Flag.PRIORITY) != 0 {
+        if payload.length < 5 {
+            fatal(c, Code.FRAME_SIZE_ERROR)
+            return
+        }
+        payload = payload[5..payload.length]
+    }
+    c.*.blockEnds = (flags & Flag.END_STREAM) != 0
+    if (flags & Flag.END_HEADERS) != 0 {
+        headerBlock(c, id, payload)
+        return
+    }
+    c.*.block.clear()
+    c.*.blockStream = id
+    c.*.continuations = 0
+    gather(c, flags, id, payload)
+}
+
+fn gather(c: *Connection, flags: u8, id: u32, payload: []const u8) -> void {
+    if c.*.dead { return }
+    if c.*.block.length() + payload.length > MAX_BLOCK || c.*.continuations > MAX_CONTINUATIONS {
+        fatal(c, Code.ENHANCE_YOUR_CALM)
+        return
+    }
+    c.*.block.put(payload)
+    if c.*.block.failed {
+        fatal(c, Code.INTERNAL_ERROR)
+        return
+    }
+    if (flags & Flag.END_HEADERS) == 0 { return }
+    c.*.blockStream = 0
+    headerBlock(c, id, c.*.block.bytes())
+    c.*.block.clear()
+}
+
+// What a header block says as it is decoded.
+const Head = struct {
+    lines: *Buffer
+    status: u32
+    // A field that is no pseudo field came (none may come after it).
+    regular: bool
+    // No answer as RFC 9113 8 has them.
+    bad: bool
+    pseudo: bool
+    length: i64
+}
+
+fn field(context: usize, name: []const u8, value: []const u8) -> void {
+    const h: *Head = unsafe { @ptrFromInt(*Head, context) }
+    if h.*.bad { return }
+    if name.length == 0 {
+        h.*.bad = true
+        return
+    }
+    if name[0] == 58 {
+        // (:status is the one an answer has, once and first.)
+        if h.*.regular || h.*.pseudo || name.length != 7 || !mem.eql(name.pointer, ":status".pointer, 7) || value.length != 3 {
+            h.*.bad = true
+            return
+        }
+        h.*.pseudo = true
+        var i: usize = 0
+        while i < 3 {
+            if value[i] < 48 || value[i] > 57 {
+                h.*.bad = true
+                return
+            }
+            h.*.status = h.*.status * 10 + @intCast(u32, value[i] - 48)
+            i += 1
+        }
+        return
+    }
+    h.*.regular = true
+    var i: usize = 0
+    while i < name.length {
+        if !headers.isToken(name[i]) || (name[i] >= 65 && name[i] <= 90) || name[i] >= 128 {
+            h.*.bad = true
+            return
+        }
+        i += 1
+    }
+    i = 0
+    while i < value.length {
+        if value[i] == 0 || value[i] == 10 || value[i] == 13 {
+            h.*.bad = true
+            return
+        }
+        i += 1
+    }
+    // (RFC 9113 8.2.2 has an answer with such a field for none at all; it
+    // means nothing here and is passed over, for the servers that send
+    // "connection: keep-alive" or "upgrade: h2" whatever they speak.)
+    if isConnections(name, value) { return }
+    var from: usize = 0
+    var end = value.length
+    while from < end && (value[from] == 32 || value[from] == 9) { from += 1 }
+    while end > from && (value[end - 1] == 32 || value[end - 1] == 9) { end -= 1 }
+    const text = value[from..end]
+    if headers.equalsIgnoringCase(name, "content-length") {
+        var length: i64 = 0
+        i = 0
+        while i < text.length {
+            if text[i] < 48 || text[i] > 57 || length > 100000000000000000 {
+                h.*.bad = true
+                return
+            }
+            length = length * 10 + @intCast(i64, text[i] - 48)
+            i += 1
+        }
+        if text.length == 0 || (h.*.length >= 0 && h.*.length != length) {
+            h.*.bad = true
+            return
+        }
+        // (Said twice alike, written once.)
+        if h.*.length >= 0 { return }
+        h.*.length = length
+    }
+    h.*.lines.*.put(name)
+    h.*.lines.*.put(": ")
+    h.*.lines.*.put(text)
+    h.*.lines.*.put("\r\n")
+}
+
+fn headerBlock(c: *Connection, id: u32, block: []const u8) -> void {
+    c.*.work.clear()
+    var h = Head.{ .lines = &c.*.work, .status = 0, .regular = false, .bad = false, .pseudo = false, .length = -1 }
+    const status = hpack.decode(&c.*.decoder, block, MAX_LIST, @intFromPtr(&h), field)
+    if status != hpack.Status.ok || c.*.work.failed {
+        fatal(c, if status == hpack.Status.malformed { Code.COMPRESSION_ERROR } else if status == hpack.Status.tooLarge { Code.ENHANCE_YOUR_CALM } else { Code.INTERNAL_ERROR })
+        return
+    }
+    const found = find(c, id)
+    if found == null {
+        // Of a stream cancelled meanwhile; the table is right again.
+        pay(c, 2)
+        return
+    }
+    const s = found.?
+    if s.*.headed {
+        // Fields after the body: nobody asks for them.
+        if h.bad || h.pseudo || !c.*.blockEnds { streamError(c, s, Code.PROTOCOL_ERROR) } else { remoteEnd(c, s) }
+        return
+    }
+    if h.bad || h.status < 100 || h.status == 101 || (h.status < 200 && c.*.blockEnds) {
+        streamError(c, s, Code.PROTOCOL_ERROR)
+        return
+    }
+    if h.status < 200 {
+        // On its way (100, 103): the answer comes yet.
+        pay(c, 10)
+        return
+    }
+    s.*.headed = true
+    s.*.length = h.length
+    if h.status == 204 || h.status == 304 { s.*.bodiless = true }
+    if !c.*.events.head(c.*.events.context, s.*.user, h.status, c.*.work.bytes(), c.*.blockEnds) {
+        cancel(c, s)
+        return
+    }
+    if c.*.blockEnds { remoteEnd(c, s) }
+}
+
+fn settings(c: *Connection, flags: u8, id: u32, payload: []const u8) -> void {
+    const ack = (flags & Flag.ACK) != 0
+    if id != 0 || payload.length % 6 != 0 || (ack && payload.length > 0) {
+        fatal(c, if id != 0 { Code.PROTOCOL_ERROR } else { Code.FRAME_SIZE_ERROR })
+        return
+    }
+    if ack { return }
+    if c.*.seenSettings { pay(c, 10 + @intCast(i64, payload.length / 6)) }
+    if c.*.dead { return }
+    c.*.seenSettings = true
+    var at: usize = 0
+    while at < payload.length {
+        const name = get16(payload, at)
+        const value = get32(payload, at + 2)
+        at += 6
+        if name == Setting.HEADER_TABLE_SIZE {
+            hpack.resize(&c.*.encoder, value)
+        } else if name == Setting.ENABLE_PUSH && value != 0 {
+            // (A server may only say 0.)
+            fatal(c, Code.PROTOCOL_ERROR)
+            return
+        } else if name == Setting.MAX_CONCURRENT_STREAMS {
+            c.*.maxStreams = if value > MAX_STREAMS { MAX_STREAMS } else { value }
+        } else if name == Setting.INITIAL_WINDOW_SIZE {
+            if value > 0x7fffffff {
+                fatal(c, Code.FLOW_CONTROL_ERROR)
+                return
+            }
+            const change = @intCast(i64, value) - c.*.initialWindow
+            c.*.initialWindow = @intCast(i64, value)
+            var s = c.*.first
+            while s != null {
+                s.?.*.sendWindow += change
+                if s.?.*.sendWindow > 0x7fffffff {
+                    fatal(c, Code.FLOW_CONTROL_ERROR)
+                    return
+                }
+                s = s.?.*.next
+            }
+        } else if name == Setting.MAX_FRAME_SIZE {
+            if value < 16384 || value > 16777215 {
+                fatal(c, Code.PROTOCOL_ERROR)
+                return
+            }
+            c.*.maxFrame = value
+        }
+    }
+    frameHead(&c.*.out, 0, Frame.SETTINGS, Flag.ACK, 0)
+}
+
+fn goingAway(c: *Connection, id: u32, payload: []const u8) -> void {
+    if id != 0 || payload.length < 8 {
+        fatal(c, if id != 0 { Code.PROTOCOL_ERROR } else { Code.FRAME_SIZE_ERROR })
+        return
+    }
+    pay(c, 10)
+    if c.*.dead { return }
+    const last = @intCast(u32, get32(payload, 0) & 0x7fffffff)
+    c.*.closing = true
+    c.*.code = @intCast(u32, get32(payload, 4))
+    var at = c.*.first
+    while at != null {
+        const s = at.?
+        at = s.*.next
+        if s.*.id > last { finish(c, s, Ending.refused, c.*.code) }
+    }
+}
+
+fn windowGrows(c: *Connection, id: u32, payload: []const u8) -> void {
+    if payload.length != 4 {
+        fatal(c, Code.FRAME_SIZE_ERROR)
+        return
+    }
+    if id != 0 && isIdle(c, id) {
+        fatal(c, Code.PROTOCOL_ERROR)
+        return
+    }
+    pay(c, 1)
+    if c.*.dead { return }
+    const bytes = @intCast(i64, get32(payload, 0) & 0x7fffffff)
+    if id == 0 {
+        c.*.sendWindow += bytes
+        if bytes == 0 || c.*.sendWindow > 0x7fffffff { fatal(c, if bytes == 0 { Code.PROTOCOL_ERROR } else { Code.FLOW_CONTROL_ERROR }) }
+        return
+    }
+    const s = find(c, id)
+    if s == null { return }
+    s.?.*.sendWindow += bytes
+    if bytes == 0 || s.?.*.sendWindow > 0x7fffffff { streamError(c, s.?, if bytes == 0 { Code.PROTOCOL_ERROR } else { Code.FLOW_CONTROL_ERROR }) }
+}
