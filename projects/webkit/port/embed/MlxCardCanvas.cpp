@@ -204,6 +204,8 @@ enum : unsigned {
     KindOpacity = 32,
     // (A picture not in N32: Skia blends it with its other pipeline.)
     KindConverted = 64,
+    // (An edge that is not antialiased, and on no whole pixel.)
+    KindHard = 128,
 };
 
 // Skia calls this what the frame paints with; nothing is drawn but the
@@ -231,6 +233,7 @@ public:
         began = false;
         unknown = nullptr;
         kinds = 0;
+        hardEdges = 0;
         ++m_frames;
         // (Covers of clips that no frame has any more.)
         covers.removeAllMatching([&](auto& each) { return each.used + 2 < m_frames; });
@@ -258,6 +261,8 @@ public:
     // The first call the card does not know.
     const char* unknown { nullptr };
     unsigned kinds { 0 };
+    // (How long the hard edges are together, in pixels.)
+    int hardEdges { 0 };
 
 private:
     void giveUp(const char* what)
@@ -525,8 +530,12 @@ private:
             kinds |= KindScaled;
         if (op.u.down || op.e.down)
             kinds |= KindTurned;
-        if (op.flags & (MLXWEB_CARD_QUAD_EDGES | MLXWEB_CARD_QUAD_HARD))
+        if (op.flags & MLXWEB_CARD_QUAD_EDGES)
             kinds |= KindEdges;
+        if (op.flags & MLXWEB_CARD_QUAD_HARD) {
+            kinds |= KindHard;
+            hardEdges += 2 * (op.box.width() + op.box.height());
+        }
         if (op.flags & MLXWEB_CARD_QUAD_MASKED)
             kinds |= KindMasked;
         if (op.flags & MLXWEB_CARD_QUAD_MATRIX)
@@ -571,6 +580,17 @@ private:
         op.f = planeOf(inverse + 3, -rect.fTop, 1 / down);
         op.wide = rect.width() / across;
         op.high = rect.height() / down;
+        if (!antialias) {
+            // Skia cuts the corners to 64ths of a pixel, towards nought:
+            // half of one on the average. And a hair more on each side:
+            // what is drawn like this are tiles that meet, and a pixel's
+            // centre on their seam is in one of them at least.
+            constexpr double hair = 1.0 / 2048;
+            op.e.at += (op.e.across + op.e.down) / 128 + hair;
+            op.f.at += (op.f.across + op.f.down) / 128 + hair;
+            op.wide += 2 * hair;
+            op.high += 2 * hair;
+        }
         op.box = matrix.mapRect(rect).roundOut();
         return op.wide > 0 && op.high > 0 && !op.box.isEmpty() && op.box.intersect(m_frame);
     }
@@ -1140,11 +1160,13 @@ bool MlxCardCompositor::readInto(uint32_t* pixels, const SkRegion& region)
 struct MlxCardDifference {
     size_t pixels { 0 };
     int most { 0 };
+    // (Those that differ by more than is allowed.)
+    size_t beyond { 0 };
     SkIPoint first { 0, 0 };
     SkIPoint worst { 0, 0 };
 };
 
-static MlxCardDifference compare(const uint32_t* made, const uint32_t* right, size_t width, const SkRegion& region)
+static MlxCardDifference compare(const uint32_t* made, const uint32_t* right, size_t width, const SkRegion& region, int allowed)
 {
     MlxCardDifference difference;
     for (SkRegion::Iterator each(region); !each.done(); each.next()) {
@@ -1159,13 +1181,16 @@ static MlxCardDifference compare(const uint32_t* made, const uint32_t* right, si
                     continue;
                 if (!difference.pixels++)
                     difference.first = { x, y };
+                int here = 0;
                 for (unsigned shift = 0; shift < 32; shift += 8) {
                     int channel = std::abs(static_cast<int>(a[x] >> shift & 255) - static_cast<int>(b[x] >> shift & 255));
-                    if (channel > difference.most) {
-                        difference.most = channel;
-                        difference.worst = { x, y };
-                    }
+                    here = std::max(here, channel);
                 }
+                if (here > difference.most) {
+                    difference.most = here;
+                    difference.worst = { x, y };
+                }
+                difference.beyond += here > allowed;
             }
         }
     }
@@ -1199,7 +1224,13 @@ void MlxCardCompositor::finish(uint32_t* target, const uint32_t* last, NOESCAPE 
     auto recorded = MonotonicTime::now();
     // The first frames of a size, and with drawing of a new kind, are the
     // processor's: held against it.
-    bool check = composed && (m_checked < 2 || (recorder.kinds & ~m_kindsChecked));
+    // (Those show the processor's picture. MLX_CARD_CHECK=0 is for a check
+    // that wants to see the card's: tools/check_webkit_mlx_card.sh.)
+    static bool checks = [] {
+        const char* wanted = getenv("MLX_CARD_CHECK");
+        return !wanted || strcmp(wanted, "0");
+    }();
+    bool check = checks && composed && (m_checked < 2 || (recorder.kinds & ~m_kindsChecked));
     if (composed && !check) {
         willPaint(recorder.painted ? &region : nullptr);
         composed = readInto(target, region);
@@ -1209,13 +1240,16 @@ void MlxCardCompositor::finish(uint32_t* target, const uint32_t* last, NOESCAPE 
         composed = readInto(made.mutableSpan().data(), region);
         play(*picture);
         if (composed) {
-            auto difference = compare(made.span().data(), target, m_size.width(), region);
             // (Sprites are Skia's to the bit. What is sampled is within
-            // three of it, and an edge's coverage within twelve.)
+            // three of it, and an edge's coverage within twelve. A hard
+            // edge has a pixel on the other side now and then, where the
+            // pixel's centre lies on it but for a 64th.)
             int allowed = recorder.kinds & (KindEdges | KindMasked | KindTurned) ? 12 : recorder.kinds & (KindScaled | KindMatrix | KindConverted) ? 3 : recorder.kinds ? 1 : 0;
+            auto difference = compare(made.span().data(), target, m_size.width(), region, allowed);
+            size_t strays = recorder.kinds & KindHard ? recorder.hardEdges / 16 + 4 : 0;
             if (trace)
-                fprintf(stderr, "card frame held against the processor's: %zu pixels differ, by %d at most (%d,%d), kinds %u\n", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, recorder.kinds);
-            if (difference.most > allowed) {
+                fprintf(stderr, "card frame held against the processor's: %zu pixels differ, by %d at most (%d,%d: %08x for %08x), %zu beyond, kinds %u\n", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, made[difference.worst.fY * m_size.width() + difference.worst.fX], target[difference.worst.fY * m_size.width() + difference.worst.fX], difference.beyond, recorder.kinds);
+            if (difference.beyond > strays) {
                 char reason[200];
                 snprintf(reason, sizeof(reason), "its picture is not the processor's: %zu pixels differ, by %d at %d,%d of %dx%d (drawing kinds %u)", difference.pixels, difference.most, difference.worst.fX, difference.worst.fY, m_size.width(), m_size.height(), recorder.kinds);
                 auto& process = MlxCard::singleton();
