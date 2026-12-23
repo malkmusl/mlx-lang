@@ -136,11 +136,16 @@ Not done, by weight:
 1. Video on the CPU is now the largest cost: half of what Adobe's page
    and the Guardian's take. The graphics card's decoder is the way out.
 2. Pages' own scripts and WebKit's layout (YouTube, a very long article)
-   still hold the main thread for seconds on a slow machine, and the
-   wheel does not move such a page while it is held.
+   still hold the main thread for seconds on a slow machine. A page that
+   listens to the wheel itself (IKEA's, the Guardian's) moves only when
+   that thread is free: two to five seconds after the wheel here, while
+   the page still loads.
 3. A frosted bar over the page is painted from what lies under it, for
    every frame, and Adobe's frames always damage the whole window.
-4. A character no font of the page has costs a search through all fonts,
+4. An animation that shows nothing (off the screen, transparent) still
+   makes the compositor walk the page's layers for every frame: 3 ms each
+   on IKEA's page, for no changed pixel.
+5. A character no font of the page has costs a search through all fonts,
    each time (std.fontconfig; 3 % of the long Wikipedia article).
 
 Not known: frames a second and processor load in brixOS. Only the machine
