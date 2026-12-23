@@ -1,0 +1,787 @@
+// Small Vulkan programs for the driver's tests (865 to 874): an instance, a
+// device, images, buffers, render passes, pipelines, one command buffer and
+// what it drew, with the answer worked out here on the processor beside it.
+//
+// The program runs on OUR driver over the host card (projects/brix/vulkan/
+// card_host.mlx: the streams interpreted, the compiled shaders run) and,
+// when VK_DRIVER_FILES names a manifest, on that driver: with Mesa's
+// lavapipe the same calls draw the same picture on another implementation,
+//
+//   VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json TEST show
+//
+// so that a wrong expectation of the test shows itself. Only the checks of
+// `ours` (what the driver refuses, what the host card says) are left out
+// there. Nothing of it is linked or shipped.
+const std = @import("std")
+const vk = @import("std.vulkan")
+const loader = @import("std.vulkan.loader")
+const builder = @import("std.spirv.builder")
+const spv = @import("std.spirv.core")
+const process = @import("std").process
+const host = @import("../../projects/brix/vulkan/card_host.mlx")
+const run = @import("../../projects/brix/vulkan/card_run.mlx")
+const driver = @import("../../projects/brix/vulkan/driver.mlx")
+const compute = @import("../../projects/brix/kernel/gpu_compute.mlx")
+const shaders = @import("./spirv/scene_shaders.mlx")
+
+pub fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+pub fn sayNumber(value: u64) -> void { _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, value)) }
+
+pub var failed: u8 = 0
+pub var show = false
+// Whether the driver is ours (false: the one VK_DRIVER_FILES names).
+pub var ours = true
+
+pub fn check(number: u8, holds: bool) -> void {
+    if holds { return }
+    if failed == 0 { failed = number }
+    if !show { return }
+    say("check ")
+    sayNumber(@intCast(u64, number))
+    say(" fails")
+    if ours {
+        const r = host.report()
+        if r.*.failure != run.Failure.none {
+            say(" (host card: ")
+            say(run.failureText(r.*.failure))
+            say(", stream ")
+            sayNumber(@intCast(u64, r.*.stream))
+            say(" word ")
+            sayNumber(@intCast(u64, r.*.word))
+            say(" detail ")
+            sayNumber(r.*.detail)
+            say(" / ")
+            sayNumber(r.*.detail2)
+            say(")")
+        }
+    }
+    say("\n")
+}
+
+// ---------------------------------------------------------------------------
+// The device
+
+pub var ic: vk.InstanceCommands = undefined
+pub var dc: vk.DeviceCommands = undefined
+var opened: loader.Driver = undefined
+pub var instance: vk.Instance = 0
+pub var physical: vk.PhysicalDevice = 0
+pub var device: vk.Device = 0
+pub var queue: vk.Queue = 0
+pub var family: u32 = 0
+pub var memoryProperties: vk.PhysicalDeviceMemoryProperties = undefined
+pub var pool: vk.CommandPool = 0
+pub var cb: vk.CommandBuffer = 0
+pub var fence: vk.Fence = 0
+// The layout of a pipeline without sets: 64 bytes of push constants for
+// both stages.
+pub var plain: vk.PipelineLayout = 0
+
+var none: [1][*]const u8 = undefined
+
+// The device made: ours over a fresh host card with a graphics ring, or
+// the one VK_DRIVER_FILES names.
+pub fn open(arguments: [][*]const u8) -> bool {
+    show = arguments.length > 1
+    ours = process.environment(arguments, "VK_DRIVER_FILES") == null
+    var manifests: loader.Manifests = undefined
+    if ours {
+        host.reset()
+        var facts = host.rx580(1)
+        facts.graphicsRings = 1
+        _ = host.add(&facts)
+        host.setTileModes(compute.TILE_MODES[0..])
+        _ = driver.offer(host.interface())
+        none[0] = unsafe { @ptrFromInt([*]const u8, 0) }
+        _ = loader.findDrivers(&manifests, none[0..0], std.heap.allocator())
+    } else if loader.findDrivers(&manifests, arguments, std.heap.allocator()) == 0 {
+        say("no driver\n")
+        return false
+    }
+    const status = loader.openDriver(&opened, loader.manifestAt(&manifests, 0), std.heap.allocator())
+    if status != loader.Status.ok {
+        say(loader.statusMessage(status))
+        say("\n")
+        return false
+    }
+    var application = vk.ApplicationInfo.init()
+    application.apiVersion = vk.API_VERSION_1_1
+    var info = vk.InstanceCreateInfo.init()
+    info.pApplicationInfo = &application
+    if vk.createInstance(opened.global, &info, null, &instance) != vk.Result.success { return false }
+    vk.loadInstanceCommands(&ic, instance, opened.getInstanceProcAddr)
+    var count: u32 = 1
+    _ = vk.enumeratePhysicalDevices(&ic, instance, &count, unsafe { @ptrCast([*]vk.PhysicalDevice, &physical) })
+    if count == 0 { return false }
+    vk.getPhysicalDeviceMemoryProperties(&ic, physical, &memoryProperties)
+    var families: [8]vk.QueueFamilyProperties = undefined
+    var most: u32 = 8
+    vk.getPhysicalDeviceQueueFamilyProperties(&ic, physical, &most, &families)
+    family = 0
+    while family < most && (families[@intCast(usize, family)].queueFlags & vk.QUEUE_GRAPHICS_BIT) == 0 { family += 1 }
+    if family == most { return false }
+    var queueInfo = vk.DeviceQueueCreateInfo.init()
+    queueInfo.queueFamilyIndex = family
+    queueInfo.queueCount = 1
+    var priority: f32 = 1.0
+    queueInfo.pQueuePriorities = unsafe { @ptrCast([*]const f32, &priority) }
+    var deviceInfo = vk.DeviceCreateInfo.init()
+    deviceInfo.queueCreateInfoCount = 1
+    deviceInfo.pQueueCreateInfos = unsafe { @ptrCast([*]const vk.DeviceQueueCreateInfo, &queueInfo) }
+    if vk.createDevice(&ic, physical, &deviceInfo, null, &device) != vk.Result.success { return false }
+    vk.loadDeviceCommands(&dc, device, ic.vkGetDeviceProcAddr)
+    vk.getDeviceQueue(&dc, device, family, 0, &queue)
+    var poolInfo = vk.CommandPoolCreateInfo.init()
+    poolInfo.flags = vk.COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+    poolInfo.queueFamilyIndex = family
+    if vk.createCommandPool(&dc, device, &poolInfo, null, &pool) != vk.Result.success { return false }
+    cb = commandBuffer(vk.CommandBufferLevel.primary)
+    var fenceInfo = vk.FenceCreateInfo.init()
+    _ = vk.createFence(&dc, device, &fenceInfo, null, &fence)
+    plain = layoutOf(null, 0)
+    return cb != 0 && fence != 0 && plain != 0
+}
+
+pub fn close() -> void {
+    vk.destroyPipelineLayout(&dc, device, plain, null)
+    vk.destroyFence(&dc, device, fence, null)
+    vk.destroyCommandPool(&dc, device, pool, null)
+    vk.destroyDevice(&dc, device, null)
+    vk.destroyInstance(&ic, instance, null)
+}
+
+pub fn commandBuffer(level: vk.CommandBufferLevel) -> vk.CommandBuffer {
+    var info = vk.CommandBufferAllocateInfo.init()
+    info.commandPool = pool
+    info.level = level
+    info.commandBufferCount = 1
+    var made: vk.CommandBuffer = 0
+    if vk.allocateCommandBuffers(&dc, device, &info, unsafe { @ptrCast([*]vk.CommandBuffer, &made) }) != vk.Result.success { return 0 }
+    return made
+}
+
+// A pipeline layout of `count` sets with 64 bytes of push constants.
+pub fn layoutOf(sets: ?[*]const vk.DescriptorSetLayout, count: u32) -> vk.PipelineLayout {
+    var range = vk.PushConstantRange.init()
+    range.stageFlags = vk.SHADER_STAGE_VERTEX_BIT | vk.SHADER_STAGE_FRAGMENT_BIT
+    range.size = 64
+    var info = vk.PipelineLayoutCreateInfo.init()
+    info.setLayoutCount = count
+    info.pSetLayouts = sets
+    info.pushConstantRangeCount = 1
+    info.pPushConstantRanges = unsafe { @ptrCast([*]const vk.PushConstantRange, &range) }
+    var made: vk.PipelineLayout = 0
+    _ = vk.createPipelineLayout(&dc, device, &info, null, &made)
+    return made
+}
+
+fn typeWith(bits: u32, flags: u32) -> u32 {
+    var k: u32 = 0
+    while k < memoryProperties.memoryTypeCount {
+        if (bits >> @intCast(u5, k)) & 1 != 0 && (memoryProperties.memoryTypes[k].propertyFlags & flags) == flags { return k }
+        k += 1
+    }
+    return 0xFFFFFFFF
+}
+
+// ---------------------------------------------------------------------------
+// Buffers and images
+
+pub const Buffer = struct {
+    handle: vk.Buffer
+    memory: vk.DeviceMemory
+    bytes: usize
+    size: u64
+}
+
+// A buffer the processor sees.
+pub fn buffer(size: u64, usage: u32) -> Buffer {
+    var made = Buffer.{ .handle = 0, .memory = 0, .bytes = 0, .size = size }
+    var info = vk.BufferCreateInfo.init()
+    info.size = size
+    info.usage = usage
+    if vk.createBuffer(&dc, device, &info, null, &made.handle) != vk.Result.success { return made }
+    var needs: vk.MemoryRequirements = undefined
+    vk.getBufferMemoryRequirements(&dc, device, made.handle, &needs)
+    var allocation = vk.MemoryAllocateInfo.init()
+    allocation.allocationSize = needs.size
+    allocation.memoryTypeIndex = typeWith(needs.memoryTypeBits, vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT)
+    if vk.allocateMemory(&dc, device, &allocation, null, &made.memory) != vk.Result.success { return made }
+    _ = vk.bindBufferMemory(&dc, device, made.handle, made.memory, 0)
+    var address: ?*anyopaque = null
+    if vk.mapMemory(&dc, device, made.memory, 0, vk.WHOLE_SIZE, 0, &address) != vk.Result.success { return made }
+    made.bytes = @intFromPtr(address.?)
+    return made
+}
+
+pub fn dropBuffer(b: *const Buffer) -> void {
+    vk.destroyBuffer(&dc, device, b.*.handle, null)
+    vk.freeMemory(&dc, device, b.*.memory, null)
+}
+
+pub fn bytesOf(b: *const Buffer) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, b.*.bytes) } }
+pub fn wordsOf(b: *const Buffer) -> [*]u32 { return unsafe { @ptrFromInt([*]u32, b.*.bytes) } }
+pub fn floatsOf(b: *const Buffer) -> [*]f32 { return unsafe { @ptrFromInt([*]f32, b.*.bytes) } }
+
+pub const Image = struct {
+    handle: vk.Image
+    memory: vk.DeviceMemory
+    view: vk.ImageView
+    format: vk.Format
+    width: u32
+    height: u32
+    pixel: u32
+    aspects: u32
+}
+
+fn pixelBytes(format: vk.Format) -> u32 {
+    if format == vk.Format.r8Unorm || format == vk.Format.s8Uint { return 1 }
+    if format == vk.Format.r8g8Unorm { return 2 }
+    return 4
+}
+
+fn aspectsOf(format: vk.Format) -> u32 {
+    if format == vk.Format.d32Sfloat { return vk.IMAGE_ASPECT_DEPTH_BIT }
+    if format == vk.Format.s8Uint { return vk.IMAGE_ASPECT_STENCIL_BIT }
+    if format == vk.Format.d32SfloatS8Uint { return vk.IMAGE_ASPECT_DEPTH_BIT | vk.IMAGE_ASPECT_STENCIL_BIT }
+    return vk.IMAGE_ASPECT_COLOR_BIT
+}
+
+pub fn image(format: vk.Format, width: u32, height: u32, usage: u32) -> Image {
+    var made = Image.{ .handle = 0, .memory = 0, .view = 0, .format = format, .width = width, .height = height, .pixel = pixelBytes(format), .aspects = aspectsOf(format) }
+    var info = vk.ImageCreateInfo.init()
+    info.imageType = vk.ImageType.type2d
+    info.format = format
+    info.extent.width = width
+    info.extent.height = height
+    info.extent.depth = 1
+    info.mipLevels = 1
+    info.arrayLayers = 1
+    info.samples = vk.SAMPLE_COUNT_1_BIT
+    info.tiling = vk.ImageTiling.optimal
+    info.usage = usage
+    if vk.createImage(&dc, device, &info, null, &made.handle) != vk.Result.success { return made }
+    var needs: vk.MemoryRequirements = undefined
+    vk.getImageMemoryRequirements(&dc, device, made.handle, &needs)
+    var allocation = vk.MemoryAllocateInfo.init()
+    allocation.allocationSize = needs.size
+    allocation.memoryTypeIndex = typeWith(needs.memoryTypeBits, vk.MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+    if vk.allocateMemory(&dc, device, &allocation, null, &made.memory) != vk.Result.success { return made }
+    _ = vk.bindImageMemory(&dc, device, made.handle, made.memory, 0)
+    var viewInfo = vk.ImageViewCreateInfo.init()
+    viewInfo.image = made.handle
+    viewInfo.viewType = vk.ImageViewType.type2d
+    viewInfo.format = format
+    viewInfo.subresourceRange.aspectMask = made.aspects
+    viewInfo.subresourceRange.levelCount = 1
+    viewInfo.subresourceRange.layerCount = 1
+    if (usage & ~(vk.IMAGE_USAGE_TRANSFER_SRC_BIT | vk.IMAGE_USAGE_TRANSFER_DST_BIT)) != 0 { _ = vk.createImageView(&dc, device, &viewInfo, null, &made.view) }
+    return made
+}
+
+pub fn dropImage(i: *const Image) -> void {
+    if i.*.view != 0 { vk.destroyImageView(&dc, device, i.*.view, null) }
+    vk.destroyImage(&dc, device, i.*.handle, null)
+    vk.freeMemory(&dc, device, i.*.memory, null)
+}
+
+// ---------------------------------------------------------------------------
+// Render passes
+
+pub const Pass = struct {
+    colour: vk.Format
+    depth: vk.Format
+    colourLoad: vk.AttachmentLoadOp
+    depthLoad: vk.AttachmentLoadOp
+    stencilLoad: vk.AttachmentLoadOp
+}
+
+pub fn clearing(colour: vk.Format, depth: vk.Format) -> Pass { return Pass.{ .colour = colour, .depth = depth, .colourLoad = vk.AttachmentLoadOp.clear, .depthLoad = vk.AttachmentLoadOp.clear, .stencilLoad = vk.AttachmentLoadOp.clear } }
+
+// One subpass with a colour attachment and, when `depth` is a format, a
+// depth and stencil one. What was in them before is of the layouts the
+// attachments have; a program's own barriers make it visible.
+pub fn pass(p: Pass) -> vk.RenderPass {
+    var attachments: [2]vk.AttachmentDescription = undefined
+    attachments[0] = vk.AttachmentDescription.init()
+    attachments[0].format = p.colour
+    attachments[0].samples = vk.SAMPLE_COUNT_1_BIT
+    attachments[0].loadOp = p.colourLoad
+    attachments[0].storeOp = vk.AttachmentStoreOp.store
+    attachments[0].stencilLoadOp = vk.AttachmentLoadOp.dontCare
+    attachments[0].stencilStoreOp = vk.AttachmentStoreOp.dontCare
+    attachments[0].initialLayout = if p.colourLoad == vk.AttachmentLoadOp.load { vk.ImageLayout.colorAttachmentOptimal } else { vk.ImageLayout.undefined_ }
+    attachments[0].finalLayout = vk.ImageLayout.colorAttachmentOptimal
+    attachments[1] = vk.AttachmentDescription.init()
+    attachments[1].format = p.depth
+    attachments[1].samples = vk.SAMPLE_COUNT_1_BIT
+    attachments[1].loadOp = p.depthLoad
+    attachments[1].storeOp = vk.AttachmentStoreOp.store
+    attachments[1].stencilLoadOp = p.stencilLoad
+    attachments[1].stencilStoreOp = vk.AttachmentStoreOp.store
+    attachments[1].initialLayout = if p.depthLoad == vk.AttachmentLoadOp.load || p.stencilLoad == vk.AttachmentLoadOp.load { vk.ImageLayout.depthStencilAttachmentOptimal } else { vk.ImageLayout.undefined_ }
+    attachments[1].finalLayout = vk.ImageLayout.depthStencilAttachmentOptimal
+    var reference = vk.AttachmentReference.init()
+    reference.attachment = 0
+    reference.layout = vk.ImageLayout.colorAttachmentOptimal
+    var depthReference = vk.AttachmentReference.init()
+    depthReference.attachment = 1
+    depthReference.layout = vk.ImageLayout.depthStencilAttachmentOptimal
+    var subpass = vk.SubpassDescription.init()
+    subpass.pipelineBindPoint = vk.PipelineBindPoint.graphics
+    subpass.colorAttachmentCount = 1
+    subpass.pColorAttachments = unsafe { @ptrCast([*]const vk.AttachmentReference, &reference) }
+    if p.depth != vk.Format.undefined_ { subpass.pDepthStencilAttachment = &depthReference }
+    var info = vk.RenderPassCreateInfo.init()
+    info.attachmentCount = if p.depth != vk.Format.undefined_ { 2 } else { 1 }
+    info.pAttachments = &attachments
+    info.subpassCount = 1
+    info.pSubpasses = unsafe { @ptrCast([*]const vk.SubpassDescription, &subpass) }
+    var made: vk.RenderPass = 0
+    _ = vk.createRenderPass(&dc, device, &info, null, &made)
+    return made
+}
+
+pub fn framebuffer(p: vk.RenderPass, colour: *const Image, depth: ?*const Image) -> vk.Framebuffer {
+    var views: [2]vk.ImageView = undefined
+    views[0] = colour.*.view
+    views[1] = if depth != null { depth.?.*.view } else { 0 }
+    var info = vk.FramebufferCreateInfo.init()
+    info.renderPass = p
+    info.attachmentCount = if depth != null { 2 } else { 1 }
+    info.pAttachments = &views
+    info.width = colour.*.width
+    info.height = colour.*.height
+    info.layers = 1
+    var made: vk.Framebuffer = 0
+    _ = vk.createFramebuffer(&dc, device, &info, null, &made)
+    return made
+}
+
+// ---------------------------------------------------------------------------
+// Pipelines
+
+var spirv: [4096]u32 = undefined
+
+pub fn module(kind: shaders.Kind, places: *const shaders.Places) -> vk.ShaderModule {
+    var b: builder.Builder = undefined
+    builder.init(&b, std.heap.allocator(), spv.version(1, 3))
+    shaders.build(&b, kind, places)
+    const count = builder.wordCount(&b)
+    unsafe { builder.writeWords(&b, @ptrCast([*]u32, &spirv)) }
+    builder.deinit(&b)
+    var info = vk.ShaderModuleCreateInfo.init()
+    info.codeSize = count * 4
+    info.pCode = &spirv
+    var made: vk.ShaderModule = 0
+    _ = vk.createShaderModule(&dc, device, &info, null, &made)
+    return made
+}
+
+pub const Pipe = struct {
+    vertex: shaders.Kind
+    fragment: shaders.Kind
+    places: shaders.Places
+    layout: vk.PipelineLayout
+    pass: vk.RenderPass
+    topology: vk.PrimitiveTopology
+    cull: u32
+    front: vk.FrontFace
+    // Blending as ANGLE's premultiplied one (ONE, ONE_MINUS_SRC_ALPHA).
+    over: bool
+    mask: u32
+    // The tests.
+    depthTest: bool
+    depthWrite: bool
+    depthCompare: vk.CompareOp
+    stencil: bool
+    stencilFront: vk.StencilOpState
+    stencilBack: vk.StencilOpState
+    bias: bool
+    biasConstant: f32
+    biasClamp: f32
+    biasSlope: f32
+    // The nine dynamic states ANGLE's pipelines have, else the viewport
+    // and the scissor.
+    dynamic: bool
+    // Two vertex buffers, the value from the second as four bytes.
+    split: bool
+    cache: vk.PipelineCache
+}
+
+fn passing() -> vk.StencilOpState {
+    var s = vk.StencilOpState.init()
+    s.compareOp = vk.CompareOp.always
+    s.compareMask = 0xFF
+    s.writeMask = 0xFF
+    return s
+}
+
+pub fn pipe(p: vk.RenderPass) -> Pipe {
+    return Pipe.{ .vertex = shaders.Kind.vertex, .fragment = shaders.Kind.varying, .places = shaders.noPlaces(), .layout = plain, .pass = p, .topology = vk.PrimitiveTopology.triangleList, .cull = vk.CULL_MODE_NONE, .front = vk.FrontFace.counterClockwise, .over = false, .mask = 0xF, .depthTest = false, .depthWrite = false, .depthCompare = vk.CompareOp.always, .stencil = false, .stencilFront = passing(), .stencilBack = passing(), .bias = false, .biasConstant = 0.0, .biasClamp = 0.0, .biasSlope = 0.0, .dynamic = false, .split = false, .cache = 0 }
+}
+
+pub var lastResult: vk.Result = vk.Result.success
+
+pub fn pipeline(p: *const Pipe) -> vk.Pipeline {
+    var stages: [2]vk.PipelineShaderStageCreateInfo = undefined
+    stages[0] = vk.PipelineShaderStageCreateInfo.init()
+    stages[0].stage = vk.SHADER_STAGE_VERTEX_BIT
+    stages[0].module = module(p.*.vertex, &p.*.places)
+    stages[0].pName = "main".pointer
+    stages[1] = vk.PipelineShaderStageCreateInfo.init()
+    stages[1].stage = vk.SHADER_STAGE_FRAGMENT_BIT
+    stages[1].module = module(p.*.fragment, &p.*.places)
+    stages[1].pName = "main".pointer
+    const made = pipelineOf(p, stages[0].module, stages[1].module)
+    vk.destroyShaderModule(&dc, device, stages[0].module, null)
+    vk.destroyShaderModule(&dc, device, stages[1].module, null)
+    return made
+}
+
+// The same with modules made before (a thread makes pipelines of modules
+// all threads share). Uses no global but the device.
+pub fn pipelineOf(p: *const Pipe, vertexModule: vk.ShaderModule, fragmentModule: vk.ShaderModule) -> vk.Pipeline {
+    var stages: [2]vk.PipelineShaderStageCreateInfo = undefined
+    stages[0] = vk.PipelineShaderStageCreateInfo.init()
+    stages[0].stage = vk.SHADER_STAGE_VERTEX_BIT
+    stages[0].module = vertexModule
+    stages[0].pName = "main".pointer
+    stages[1] = vk.PipelineShaderStageCreateInfo.init()
+    stages[1].stage = vk.SHADER_STAGE_FRAGMENT_BIT
+    stages[1].module = fragmentModule
+    stages[1].pName = "main".pointer
+    var bindings: [2]vk.VertexInputBindingDescription = undefined
+    bindings[0] = vk.VertexInputBindingDescription.init()
+    bindings[0].binding = 0
+    bindings[0].stride = if p.*.split { 16 } else { 32 }
+    bindings[1] = vk.VertexInputBindingDescription.init()
+    bindings[1].binding = 1
+    bindings[1].stride = 4
+    var attributes: [2]vk.VertexInputAttributeDescription = undefined
+    attributes[0] = vk.VertexInputAttributeDescription.init()
+    attributes[0].location = 0
+    attributes[0].format = vk.Format.r32g32b32a32Sfloat
+    attributes[1] = vk.VertexInputAttributeDescription.init()
+    attributes[1].location = 1
+    attributes[1].binding = if p.*.split { 1 } else { 0 }
+    attributes[1].format = if p.*.split { vk.Format.r8g8b8a8Unorm } else { vk.Format.r32g32b32a32Sfloat }
+    attributes[1].offset = if p.*.split { 0 } else { 16 }
+    var input = vk.PipelineVertexInputStateCreateInfo.init()
+    input.vertexBindingDescriptionCount = if p.*.split { 2 } else { 1 }
+    input.pVertexBindingDescriptions = &bindings
+    input.vertexAttributeDescriptionCount = 2
+    input.pVertexAttributeDescriptions = &attributes
+    var assembly = vk.PipelineInputAssemblyStateCreateInfo.init()
+    assembly.topology = p.*.topology
+    var viewportState = vk.PipelineViewportStateCreateInfo.init()
+    viewportState.viewportCount = 1
+    viewportState.scissorCount = 1
+    var raster = vk.PipelineRasterizationStateCreateInfo.init()
+    raster.polygonMode = vk.PolygonMode.fill
+    raster.cullMode = p.*.cull
+    raster.frontFace = p.*.front
+    raster.lineWidth = 1.0
+    if p.*.bias {
+        raster.depthBiasEnable = vk.TRUE
+        raster.depthBiasConstantFactor = p.*.biasConstant
+        raster.depthBiasClamp = p.*.biasClamp
+        raster.depthBiasSlopeFactor = p.*.biasSlope
+    }
+    var samples = vk.PipelineMultisampleStateCreateInfo.init()
+    samples.rasterizationSamples = vk.SAMPLE_COUNT_1_BIT
+    var tests = vk.PipelineDepthStencilStateCreateInfo.init()
+    tests.depthTestEnable = if p.*.depthTest { vk.TRUE } else { vk.FALSE }
+    tests.depthWriteEnable = if p.*.depthWrite { vk.TRUE } else { vk.FALSE }
+    tests.depthCompareOp = p.*.depthCompare
+    tests.stencilTestEnable = if p.*.stencil { vk.TRUE } else { vk.FALSE }
+    tests.front = p.*.stencilFront
+    tests.back = p.*.stencilBack
+    var attachment = vk.PipelineColorBlendAttachmentState.init()
+    attachment.colorWriteMask = p.*.mask
+    if p.*.over {
+        attachment.blendEnable = vk.TRUE
+        attachment.srcColorBlendFactor = vk.BlendFactor.one
+        attachment.dstColorBlendFactor = vk.BlendFactor.oneMinusSrcAlpha
+        attachment.colorBlendOp = vk.BlendOp.add
+        attachment.srcAlphaBlendFactor = vk.BlendFactor.one
+        attachment.dstAlphaBlendFactor = vk.BlendFactor.oneMinusSrcAlpha
+        attachment.alphaBlendOp = vk.BlendOp.add
+    }
+    var blend = vk.PipelineColorBlendStateCreateInfo.init()
+    blend.attachmentCount = 1
+    blend.pAttachments = unsafe { @ptrCast([*]const vk.PipelineColorBlendAttachmentState, &attachment) }
+    const dynamics = [9]vk.DynamicState{ vk.DynamicState.viewport, vk.DynamicState.scissor, vk.DynamicState.lineWidth, vk.DynamicState.depthBias, vk.DynamicState.depthBounds, vk.DynamicState.stencilCompareMask, vk.DynamicState.stencilWriteMask, vk.DynamicState.stencilReference, vk.DynamicState.blendConstants }
+    var dynamic = vk.PipelineDynamicStateCreateInfo.init()
+    dynamic.dynamicStateCount = if p.*.dynamic { 9 } else { 2 }
+    dynamic.pDynamicStates = &dynamics
+    var info = vk.GraphicsPipelineCreateInfo.init()
+    info.renderPass = p.*.pass
+    info.stageCount = 2
+    info.pStages = &stages
+    info.pVertexInputState = &input
+    info.pInputAssemblyState = &assembly
+    info.pViewportState = &viewportState
+    info.pRasterizationState = &raster
+    info.pMultisampleState = &samples
+    info.pDepthStencilState = &tests
+    info.pColorBlendState = &blend
+    info.pDynamicState = &dynamic
+    info.layout = p.*.layout
+    var made: vk.Pipeline = 0
+    const result = vk.createGraphicsPipelines(&dc, device, p.*.cache, 1, unsafe { @ptrCast([*]const vk.GraphicsPipelineCreateInfo, &info) }, null, unsafe { @ptrCast([*]vk.Pipeline, &made) })
+    if result != vk.Result.success { return 0 }
+    return made
+}
+
+pub fn dropPipeline(p: vk.Pipeline) -> void { vk.destroyPipeline(&dc, device, p, null) }
+
+// ---------------------------------------------------------------------------
+// Vertices: a position in pixels of a target and a value
+
+// The vertices of the next draws, their count, the size of the target the
+// positions are in.
+pub var vertices: Buffer = undefined
+pub var vertexCount: u32 = 0
+pub var across: f32 = 64.0
+pub var down: f32 = 64.0
+
+pub fn makeVertices(most: u64) -> bool {
+    vertices = buffer(32 * most, vk.BUFFER_USAGE_VERTEX_BUFFER_BIT | vk.BUFFER_USAGE_INDEX_BUFFER_BIT | vk.BUFFER_USAGE_TRANSFER_SRC_BIT)
+    vertexCount = 0
+    return vertices.bytes != 0
+}
+
+pub fn point(x: f32, y: f32, z: f32, r: f32, g: f32, b: f32, a: f32) -> void {
+    const at = 8 * @intCast(usize, vertexCount)
+    const f = floatsOf(&vertices)
+    f[at] = 2.0 * x / across - 1.0
+    f[at + 1] = 2.0 * y / down - 1.0
+    f[at + 2] = z
+    f[at + 3] = 1.0
+    f[at + 4] = r
+    f[at + 5] = g
+    f[at + 6] = b
+    f[at + 7] = a
+    vertexCount += 1
+}
+
+// A rectangle of two triangles in one colour at the depth z, counter-
+// clockwise as Vulkan has it with y down when `turned` is false; its first
+// vertex.
+pub fn rectangle(x0: f32, y0: f32, x1: f32, y1: f32, z: f32, r: f32, g: f32, b: f32, a: f32, turned: bool) -> u32 {
+    const first = vertexCount
+    const xs = [6]f32{ x0, x0, x1, x1, x1, x0 }
+    const ys = [6]f32{ y0, y1, y1, y1, y0, y0 }
+    var k: usize = 0
+    while k < 6 {
+        const n: usize = if turned { 5 - k } else { k }
+        point(xs[n], ys[n], z, r, g, b, a)
+        k += 1
+    }
+    return first
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+
+pub fn begin() -> void {
+    var info = vk.CommandBufferBeginInfo.init()
+    _ = vk.beginCommandBuffer(&dc, cb, &info)
+}
+
+pub fn submit() -> vk.Result {
+    const ended = vk.endCommandBuffer(&dc, cb)
+    if ended != vk.Result.success { return ended }
+    var info = vk.SubmitInfo.init()
+    info.commandBufferCount = 1
+    info.pCommandBuffers = unsafe { @ptrCast([*]const vk.CommandBuffer, &cb) }
+    _ = vk.resetFences(&dc, device, 1, unsafe { @ptrCast([*]const vk.Fence, &fence) })
+    const result = vk.queueSubmit(&dc, queue, 1, unsafe { @ptrCast([*]const vk.SubmitInfo, &info) }, fence)
+    if result != vk.Result.success { return result }
+    return vk.waitForFences(&dc, device, 1, unsafe { @ptrCast([*]const vk.Fence, &fence) }, vk.TRUE, 1000000000)
+}
+
+pub const Clear = struct { colour: [4]f32, depth: f32, stencil: u32 }
+
+pub fn beginPass(to: vk.CommandBuffer, p: vk.RenderPass, f: vk.Framebuffer, width: u32, height: u32, clear: Clear, contents: vk.SubpassContents) -> void {
+    var values: [2]vk.ClearValue = undefined
+    values[0] = vk.ClearValue.init()
+    values[0].color.float32 = clear.colour
+    values[1] = vk.ClearValue.init()
+    values[1].depthStencil.depth = clear.depth
+    values[1].depthStencil.stencil = clear.stencil
+    var info = vk.RenderPassBeginInfo.init()
+    info.renderPass = p
+    info.framebuffer = f
+    info.renderArea.extent.width = width
+    info.renderArea.extent.height = height
+    info.clearValueCount = 2
+    info.pClearValues = &values
+    vk.cmdBeginRenderPass(&dc, to, &info, contents)
+}
+
+pub fn endPass() -> void { vk.cmdEndRenderPass(&dc, cb) }
+
+// The viewport (a negative height turns it over, the depth from 0 to 1)
+// and the scissor.
+pub fn window(to: vk.CommandBuffer, x: f32, y: f32, width: f32, height: f32) -> void {
+    var v = vk.Viewport.init()
+    v.x = x
+    v.y = y
+    v.width = width
+    v.height = height
+    v.maxDepth = 1.0
+    vk.cmdSetViewport(&dc, to, 0, 1, unsafe { @ptrCast([*]const vk.Viewport, &v) })
+}
+
+pub fn scissor(to: vk.CommandBuffer, x: i32, y: i32, width: u32, height: u32) -> void {
+    var r = vk.Rect2D.init()
+    r.offset.x = x
+    r.offset.y = y
+    r.extent.width = width
+    r.extent.height = height
+    vk.cmdSetScissor(&dc, to, 0, 1, unsafe { @ptrCast([*]const vk.Rect2D, &r) })
+}
+
+// The pipeline, the vertices, a viewport and a scissor of the whole target.
+pub fn use(to: vk.CommandBuffer, p: vk.Pipeline, width: u32, height: u32) -> void {
+    vk.cmdBindPipeline(&dc, to, vk.PipelineBindPoint.graphics, p)
+    const offset: vk.DeviceSize = 0
+    vk.cmdBindVertexBuffers(&dc, to, 0, 1, unsafe { @ptrCast([*]const vk.Buffer, &vertices.handle) }, unsafe { @ptrCast([*]const vk.DeviceSize, &offset) })
+    window(to, 0.0, 0.0, @floatFromInt(f32, width), @floatFromInt(f32, height))
+    scissor(to, 0, 0, width, height)
+}
+
+pub fn draw(to: vk.CommandBuffer, first: u32, count: u32) -> void { vk.cmdDraw(&dc, to, count, 1, first, 0) }
+
+pub fn move(i: *const Image, from: vk.ImageLayout, to: vk.ImageLayout, sourceStages: u32, targetStages: u32, sourceAccess: u32, targetAccess: u32) -> void {
+    var b = vk.ImageMemoryBarrier.init()
+    b.srcAccessMask = sourceAccess
+    b.dstAccessMask = targetAccess
+    b.oldLayout = from
+    b.newLayout = to
+    b.srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED
+    b.image = i.*.handle
+    b.subresourceRange.aspectMask = i.*.aspects
+    b.subresourceRange.levelCount = 1
+    b.subresourceRange.layerCount = 1
+    vk.cmdPipelineBarrier(&dc, cb, sourceStages, targetStages, 0, 0, null, 0, null, 1, unsafe { @ptrCast([*]const vk.ImageMemoryBarrier, &b) })
+}
+
+// An image nobody wrote, to be a transfer's target.
+pub fn toFill(i: *const Image) -> void { move(i, vk.ImageLayout.undefined_, vk.ImageLayout.transferDstOptimal, vk.PIPELINE_STAGE_TOP_OF_PIPE_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, 0, vk.ACCESS_TRANSFER_WRITE_BIT) }
+
+pub fn region(x: i32, y: i32, width: u32, height: u32) -> vk.BufferImageCopy {
+    var r = vk.BufferImageCopy.init()
+    r.imageSubresource.aspectMask = vk.IMAGE_ASPECT_COLOR_BIT
+    r.imageSubresource.layerCount = 1
+    r.imageOffset.x = x
+    r.imageOffset.y = y
+    r.imageExtent.width = width
+    r.imageExtent.height = height
+    r.imageExtent.depth = 1
+    return r
+}
+
+// The image (a colour target drawn to, or `written` by a transfer) into
+// `into`, and that to the processor.
+pub fn readBack(i: *const Image, into: *const Buffer, written: bool) -> void {
+    if written {
+        move(i, vk.ImageLayout.transferDstOptimal, vk.ImageLayout.transferSrcOptimal, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_TRANSFER_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    } else {
+        move(i, vk.ImageLayout.colorAttachmentOptimal, vk.ImageLayout.transferSrcOptimal, vk.PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.ACCESS_COLOR_ATTACHMENT_WRITE_BIT, vk.ACCESS_TRANSFER_READ_BIT)
+    }
+    const all = region(0, 0, i.*.width, i.*.height)
+    vk.cmdCopyImageToBuffer(&dc, cb, i.*.handle, vk.ImageLayout.transferSrcOptimal, into.*.handle, 1, unsafe { @ptrCast([*]const vk.BufferImageCopy, &all) })
+    var toHost = vk.MemoryBarrier.init()
+    toHost.srcAccessMask = vk.ACCESS_TRANSFER_WRITE_BIT
+    toHost.dstAccessMask = vk.ACCESS_HOST_READ_BIT
+    vk.cmdPipelineBarrier(&dc, cb, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_HOST_BIT, 0, 1, unsafe { @ptrCast([*]const vk.MemoryBarrier, &toHost) }, 0, null, 0, null)
+}
+
+// ---------------------------------------------------------------------------
+// The answer: a picture of four bytes a pixel, R G B A
+
+pub const MOST: usize = 128
+pub var wanted: [4 * MOST * MOST]u8 = undefined
+var wantedWidth: usize = 0
+
+pub fn expect(width: usize, r: u8, g: u8, b: u8, a: u8) -> void {
+    wantedWidth = width
+    var k: usize = 0
+    while k < 4 * MOST * MOST {
+        wanted[k] = r
+        wanted[k + 1] = g
+        wanted[k + 2] = b
+        wanted[k + 3] = a
+        k += 4
+    }
+}
+
+pub fn wantedAt(x: usize, y: usize) -> usize { return 4 * (y * wantedWidth + x) }
+
+pub fn put(x: usize, y: usize, r: u8, g: u8, b: u8, a: u8) -> void {
+    const at = wantedAt(x, y)
+    wanted[at] = r
+    wanted[at + 1] = g
+    wanted[at + 2] = b
+    wanted[at + 3] = a
+}
+
+// The pixels x0 .. x1 - 1 of the rows y0 .. y1 - 1.
+pub fn paint(x0: usize, y0: usize, x1: usize, y1: usize, r: u8, g: u8, b: u8, a: u8) -> void {
+    var y = y0
+    while y < y1 {
+        var x = x0
+        while x < x1 {
+            put(x, y, r, g, b, a)
+            x += 1
+        }
+        y += 1
+    }
+}
+
+// Whether what `readBack` left of the image (tight rows) is the answer, up
+// to `tolerance` a channel; the first pixel that is not is said.
+pub fn matches(i: *const Image, got: *const Buffer, tolerance: u32) -> bool {
+    const bytes = bytesOf(got)
+    const pixel = @intCast(usize, i.*.pixel)
+    const swapped = i.*.format == vk.Format.b8g8r8a8Unorm
+    var y: usize = 0
+    while y < @intCast(usize, i.*.height) {
+        var x: usize = 0
+        while x < @intCast(usize, i.*.width) {
+            var c: usize = 0
+            while c < pixel {
+                const from = if swapped && c < 3 { 2 - c } else { c }
+                const g = @intCast(u32, bytes[pixel * (y * @intCast(usize, i.*.width) + x) + from])
+                const w = @intCast(u32, wanted[wantedAt(x, y) + c])
+                if (if g > w { g - w } else { w - g }) > tolerance {
+                    if show {
+                        say("  pixel ")
+                        sayNumber(@intCast(u64, x))
+                        say(",")
+                        sayNumber(@intCast(u64, y))
+                        say(" channel ")
+                        sayNumber(@intCast(u64, c))
+                        say(" is ")
+                        sayNumber(@intCast(u64, g))
+                        say(", not ")
+                        sayNumber(@intCast(u64, w))
+                        say("\n")
+                    }
+                    return false
+                }
+                c += 1
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return true
+}
+
+// 13: every check held; else the first that did not.
+pub fn verdict() -> u8 { return if failed != 0 { failed } else { 13 } }
