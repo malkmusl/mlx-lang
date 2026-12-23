@@ -177,8 +177,9 @@ static std::optional<SkColor4f> solidOf(const GraphicsLayerCoordinated& layer)
 }
 
 // What LAYER's one colour AUTHOR is now: by the rules for an area of a
-// recording, on what lies beneath it.
-SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColor4f& author)
+// recording, on what lies beneath it (LOOKS: looked for again; what was
+// found the last time otherwise, for a colour that is animated).
+SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColor4f& author, bool looks)
 {
     auto rect = layer.contentsRect();
     auto size = SkSize::Make(rect.width(), rect.height());
@@ -186,25 +187,37 @@ SkColor4f MlxDarkPage::solid(const GraphicsLayerCoordinated& layer, const SkColo
     auto known = m_solids.find(identifier);
     if (known != m_solids.end() && known->value.looked == m_look && known->value.author == author.toSkColor() && known->value.size == size)
         return known->value.shown;
+    // (A thousand on each other: each asks for the next, which it finds as
+    // the last look had it before the stack runs out.)
+    constexpr unsigned mostDeep = 16;
+    if (m_solidDepth >= mostDeep)
+        return known != m_solids.end() && known->value.author == author.toSkColor() ? known->value.shown : mlxForcedDarkColor(author);
+    auto before = !looks && known != m_solids.end() ? known->value.place : std::nullopt;
     // (Known before the layers beneath are asked, of which one may ask back.)
     m_solids.set(identifier, Solid { author.toSkColor(), size, mlxForcedDarkColor(author), m_look });
     if (seenThrough(layer) != MlxDarkRecording::Seen::AsItIs) {
         m_solids.set(identifier, Solid { author.toSkColor(), size, author, m_look });
         return author;
     }
-    std::vector<Beneath> beneath;
-    collect(layer, rectOf(rect), beneath);
     MlxDarkPlace place { SkColors::kWhite, mlxForcedDarkColor(SkColors::kWhite), false };
-    look(beneath, { rect.center().x(), rect.center().y() }, place);
-    if (author.fA * opacityOf(layer) < 0.95f && size.width() >= 240 && size.height() >= 120)
-        place = beneathVeil(beneath, rectOf(rect), place);
+    if (before)
+        place = *before;
+    else {
+        ++m_solidDepth;
+        std::vector<Beneath> beneath;
+        collect(layer, rectOf(rect), beneath);
+        --m_solidDepth;
+        look(beneath, { rect.center().x(), rect.center().y() }, place);
+        if (author.fA * opacityOf(layer) < 0.95f && size.width() >= 240 && size.height() >= 120)
+            place = beneathVeil(beneath, rectOf(rect), place);
+    }
     float whole = layer.size().width();
     for (auto* node = layer.parent(); node; node = node->parent())
         whole = std::max(whole, node->size().width());
     // (What lies on a bar may be layers beside it, not in it.)
     bool alone = layer.children().isEmpty() && size.width() <= 160;
     auto shown = mlxDarkFill({ author, size, whole, opacityOf(layer), !!layer.maskLayer(), alone }, place, m_palette);
-    m_solids.set(identifier, Solid { author.toSkColor(), size, shown, m_look });
+    m_solids.set(identifier, Solid { author.toSkColor(), size, shown, m_look, place });
     return shown;
 }
 
@@ -232,7 +245,7 @@ void MlxDarkPage::collectOne(const GraphicsLayer& layer, const SkMatrix& toIt, c
             add({ .ground = &entry->value->ground }, SkRect::MakeWH(layer.size().width(), layer.size().height()));
     }
     // (A dialog's veil: what is beneath it shows.)
-    if (float alpha = color ? color->fA * layer.opacity() : 0; alpha >= 0.1f) {
+    if (float alpha = color ? color->fA * layer.opacity() : 0; alpha >= 0.1f && SkRect::Intersects(mappedBack(toIt, rectOf(layer.contentsRect())), within)) {
         auto shown = solid(coordinated, *color);
         color->fA = shown.fA = 1;
         add({ .place = { *color, shown, false }, .alpha = alpha > 0.95f ? 1 : alpha }, rectOf(layer.contentsRect()));
@@ -474,7 +487,7 @@ void MlxDarkPage::darken(SkPictureRecorder& recorder, const GraphicsLayerCoordin
     }
     entry.filtered |= where.seen != MlxDarkRecording::Seen::AsItIs;
     for (auto& kept : m_kept) {
-        if (kept.layer == &layer)
+        if (kept.layer == layer.coordinatedPlatformLayer().id())
             where.kept.push_back(kept.rect);
     }
     // (Collected when the first draw without a ground asks.)
@@ -513,13 +526,28 @@ void MlxDarkPage::darken(SkPictureRecorder& recorder, const GraphicsLayerCoordin
     entry.outcome = outcome;
 }
 
+// Whether LAYER may be painted again for its ground at NOW: at once, but
+// ever more seldom when that does not end (a ground that is light and dark
+// in turn, one that is found otherwise than it was when it was painted).
+bool MlxDarkPage::repaints(Layer& layer, MonotonicTime now)
+{
+    if (now < layer.repaintNext)
+        return false;
+    layer.repaints = now - layer.repaintNext < 5_s ? std::min(layer.repaints + 1, 6u) : 0;
+    layer.repaintNext = now + 250_ms * ((1 << layer.repaints) - 1);
+    return true;
+}
+
 bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLayer>>& layers)
 {
     // What lies on another layer looks again at it: at once when something
-    // was painted, else (things only moved) four times a second.
+    // was painted, else (things only moved) four times a second. (Where
+    // that takes long, thousands of layers each looking through the
+    // others, a tenth of the time at most.)
     auto now = MonotonicTime::now();
-    bool looks = std::exchange(m_painted, false) || now - m_checked >= 250_ms;
+    bool looks = now - m_checked >= (m_painted ? m_pause : std::max(m_pause, Seconds { 250_ms }));
     if (looks) {
+        m_painted = false;
         m_checked = now;
         ++m_look;
     }
@@ -534,7 +562,7 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
         auto known = m_solids.find(platformLayer->id());
         if (!looks && known != m_solids.end() && known->value.author == author->toSkColor())
             known->value.looked = m_look;
-        auto shown = solid(*layer, *author);
+        auto shown = solid(*layer, *author, looks);
         Locker locker { platformLayer->lock() };
         platformLayer->setContentsColor(Color(SRGBA<float> { shown.fR, shown.fG, shown.fB, shown.fA }));
     }
@@ -555,8 +583,15 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
             MlxDarkCompositedImages::liesOn(image->platformImage()->uniqueID(), place.author, place.shown);
         }
     }
-    if (m_layers.isEmpty())
+    auto took = [&] {
+        auto time = MonotonicTime::now() - now;
+        m_pause = time > 5_ms ? std::min(time * 10, Seconds { 10_s }) : 0_s;
+    };
+    if (m_layers.isEmpty()) {
+        if (looks)
+            took();
         return false;
+    }
     // Layers laid on by a mode that darkens, over a ground that turned; and
     // those whose filter makes one dark shape of them.
     for (auto& entry : m_layers.values()) {
@@ -585,15 +620,18 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
                 entry->filtered = false;
         }
     }
+    // (One update more after the last change, for the last look.)
+    auto looksLater = [&](Seconds after) {
+        if (std::exchange(*m_waits, true))
+            return;
+        RunLoop::mainSingleton().dispatchAfter(after, [page = WeakPtr { page }, waits = m_waits] {
+            *waits = false;
+            if (RefPtr protectedPage = page.get())
+                protectedPage->scheduleRenderingUpdate({ });
+        });
+    };
     if (!looks) {
-        // (One update more after the last change, for the last look.)
-        if (!std::exchange(*m_waits, true)) {
-            RunLoop::mainSingleton().dispatchAfter(260_ms, [page = WeakPtr { page }, waits = m_waits] {
-                *waits = false;
-                if (RefPtr protectedPage = page.get())
-                    protectedPage->scheduleRenderingUpdate({ });
-            });
-        }
+        looksLater(m_painted ? m_pause : std::max(m_pause, Seconds { 260_ms }));
         return false;
     }
     bool again = false;
@@ -623,23 +661,27 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
                 return m_palette.tone(SkColor4f::FromColor(before)).distance(m_palette.tone(after));
             };
             if (apart(place.author, found.author) > 0.25f || apart(place.shown, found.shown) > 0.18f) {
-                const_cast<GraphicsLayerCoordinated*>(entry->layer)->setNeedsDisplay();
-                again = true;
+                // (All its places are found anew then: one in a part that is
+                // not painted now, scrolled away, would ask for it for ever.)
+                if (repaints(*entry, now)) {
+                    entry->ground.forgetForeign();
+                    const_cast<GraphicsLayerCoordinated*>(entry->layer)->setNeedsDisplay();
+                    again = true;
+                } else
+                    looksLater(entry->repaintNext - now);
                 break;
             }
         }
     }
+    took();
     return again;
 }
 
 void MlxDarkPage::forget(PlatformLayerIdentifier identifier)
 {
     m_solids.remove(identifier);
-    auto entry = m_layers.find(identifier);
-    if (entry == m_layers.end())
-        return;
-    m_kept.removeAllMatching([&](auto& kept) { return kept.layer == entry->value->layer; });
-    m_layers.remove(entry);
+    m_kept.removeAllMatching([&](auto& kept) { return kept.layer == identifier; });
+    m_layers.remove(identifier);
 }
 
 void MlxDarkPage::clear(const HashSet<Ref<CoordinatedPlatformLayer>>& layers)
@@ -758,7 +800,7 @@ void MlxDarkPage::willRecord(Page& page)
             FloatRect place { rect };
             place.move(-layer->offsetFromRenderer());
             place.move(moved);
-            m_kept.append({ layer, rectOf(place) });
+            m_kept.append({ downcast<GraphicsLayerCoordinated>(*layer).coordinatedPlatformLayer().id(), rectOf(place) });
         };
         add(backing.graphicsLayer());
         add(backing.foregroundLayer());
