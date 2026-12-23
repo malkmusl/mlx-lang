@@ -1,0 +1,199 @@
+// sound-tone: a sine through a sound output of brixOS, the way a program
+// plays (spec/04-stdlib/os/brix.xml, Sound): it opens /devices/sound/N
+// (the one handle that holds the output), reads the record for the
+// device's format, writes the tone a period at a time whenever the
+// handle's state says a period fits, and waits until the device took the
+// last frame. Then it says how many frames that were and how often the
+// device found too few:
+//
+//     sound-tone [N] [HZ] [MS]          (output 0, 440 Hz, 2000 ms)
+//     sound-tone: 96000 frames, 0 underruns
+//
+// The tone is at half of the format's range, the same in every channel,
+// and ends with the frame the time ends with: nothing is added to fill a
+// period. Exit 0; 1 with a line that says what went wrong
+// ("sound-tone: /devices/sound/0: busy" while another program holds the
+// output, "... peer_gone" when the device went while it played); 2 for
+// arguments that are no numbers.
+//
+// For tools/check_brix_audio.sh, which runs it in the serial console's
+// shell and hears the tone in what QEMU's sound device wrote down
+// (tools/check_tone.py), and for a person who wants to know whether an
+// output makes a sound. Only native calls (std.os.brix): the kernel's
+// Linux layer sees nothing of it.
+const std = @import("std")
+const math = @import("std.math")
+const brix = std.os.brix
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while at == 20 || rest != 0 {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+    }
+    say(digits[at..20])
+}
+
+// A decimal number of at most nine digits; null for anything else.
+fn number(text: []const u8) -> ?usize {
+    if text.length == 0 || text.length > 9 { return null }
+    var value: usize = 0
+    var k: usize = 0
+    while k < text.length {
+        if text[k] < 48 || text[k] > 57 { return null }
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+// The node's path, for the lines: "/devices/sound/N".
+var path: [32]u8 = undefined // (per run)
+var pathLength: usize = 0 // (per run)
+
+// "sound-tone: /devices/sound/N: WHAT", and the exit status 1.
+fn failed(what: []const u8) -> u8 {
+    say("sound-tone: ")
+    say(path[0..pathLength])
+    say(": ")
+    say(what)
+    say("\n")
+    return 1
+}
+
+// The same for a call's answer, a status negated.
+fn refused(answer: isize) -> u8 {
+    const status = -answer
+    if status == brix.Status.busy { return failed("busy") }
+    if status == brix.Status.peer_gone { return failed("peer_gone") }
+    if status == brix.Status.not_found { return failed("not_found") }
+    if status == brix.Status.denied { return failed("denied") }
+    if status == brix.Status.no_right { return failed("no_right") }
+    if status == brix.Status.timed_out { return failed("timed_out") }
+    say("sound-tone: ")
+    say(path[0..pathLength])
+    say(": status ")
+    sayNumber(@bitCast(usize, status))
+    say("\n")
+    return 1
+}
+
+// The longest a device may take no frame before the tone gives up
+// (nanoseconds): an output whose device stands still.
+const PATIENCE: usize = 5000000000
+const MILLISECOND: usize = 1000000
+
+// What is written at a time, a period of the widest frame (8 bytes) and
+// room to spare.
+var frames: [4096]u8 = undefined // (per run)
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    var which: usize = 0
+    var hertz: usize = 440
+    var milliseconds: usize = 2000
+    const count = std.process.count(arguments)
+    var k: usize = 1
+    while k < count && k < 4 {
+        const value = number(std.string.asSlice(std.process.argument(arguments, k)))
+        if value == null { break }
+        if k == 1 { which = value.? }
+        if k == 2 { hertz = value.? }
+        if k == 3 { milliseconds = value.? }
+        k += 1
+    }
+    if k < count || which > 99 {
+        say("usage: sound-tone [N] [HZ] [MS]\n")
+        return 2
+    }
+    const prefix = "/devices/sound/"
+    while pathLength < prefix.length {
+        path[pathLength] = prefix[pathLength]
+        pathLength += 1
+    }
+    if which >= 10 {
+        path[pathLength] = @intCast(u8, 48 + which / 10)
+        pathLength += 1
+    }
+    path[pathLength] = @intCast(u8, 48 + which % 10)
+    pathLength += 1
+
+    const opened = brix.open(0, path[0..pathLength], brix.Open.READ | brix.Open.WRITE, 0)
+    if opened < 0 { return refused(opened) }
+    const output = @intCast(brix.Handle, opened)
+    var record: brix.SoundRecord = undefined
+    const read = brix.soundRecord(output, &record)
+    if read < 0 { return refused(read) }
+    const rate = @intCast(usize, record.rate)
+    const channels = @intCast(usize, record.channels)
+    const width = @intCast(usize, record.bits) / 8
+    const frame = channels * width
+    if rate == 0 || frame == 0 || frame > 8 || width > 4 || record.bits % 8 != 0 || record.period == 0 { return failed("a format this program does not write") }
+    var period = @intCast(usize, record.period)
+    if period > frames.length / frame { period = frames.length / frame }
+    // Half of the range of a sample of `width` bytes.
+    const half: f64 = @floatFromInt(f64, (@intCast(usize, 1) << @intCast(u6, width * 8 - 1)) / 2)
+    const total = rate * milliseconds / 1000
+
+    var written: usize = 0
+    while written < total {
+        const now = if total - written < period { total - written } else { period }
+        // The tone's frames `written` to `written + now`: the phase is the
+        // frame's number times the frequency, taken within one second, so
+        // that it is exact however long the tone is.
+        var f: usize = 0
+        while f < now {
+            const turn = ((written + f) % rate) * hertz % rate
+            const scaled: f64 = math.sin(2.0 * math.pi * @floatFromInt(f64, turn) / @floatFromInt(f64, rate)) * half
+            const sample: i32 = @intFromFloat(i32, scaled)
+            const bits = @bitCast(u32, sample)
+            var c: usize = 0
+            while c < channels {
+                var b: usize = 0
+                while b < width {
+                    frames[(f * channels + c) * width + b] = @intCast(u8, (bits >> @intCast(u5, b * 8)) & 0xFF)
+                    b += 1
+                }
+                c += 1
+            }
+            f += 1
+        }
+        // Written when a period fits (the state says so), all of it.
+        var put: usize = 0
+        while put < now * frame {
+            var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = output, .want = brix.State.WRITABLE | brix.State.PEER_GONE, .seen = 0, .reserved = 0 } }
+            const waited = brix.wait(items[0..1], brix.clock(brix.Clock.MONOTONIC) + PATIENCE)
+            if waited < 0 { return refused(waited) }
+            const took = brix.write(output, frames[put..now * frame], brix.STREAM_NOW)
+            if took == -brix.Status.would_block { continue }
+            if took < 0 { return refused(took) }
+            put += @bitCast(usize, took)
+        }
+        written += now
+    }
+
+    // Until the device took the last frame: the record is looked at every
+    // millisecond, so that the underruns it says are those of the tone,
+    // not those of the silence after it.
+    const deadline = brix.clock(brix.Clock.MONOTONIC) + PATIENCE
+    while true {
+        const again = brix.soundRecord(output, &record)
+        if again < 0 { return refused(again) }
+        if record.played >= @intCast(u64, written) { break }
+        const time = brix.clock(brix.Clock.MONOTONIC)
+        if time > deadline { return refused(-brix.Status.timed_out) }
+        var none: [1]brix.WaitItem = undefined
+        _ = brix.wait(none[0..0], time + MILLISECOND)
+    }
+    _ = brix.close(output)
+    say("sound-tone: ")
+    sayNumber(written)
+    say(" frames, ")
+    sayNumber(@intCast(usize, record.underruns))
+    say(" underruns\n")
+    return 0
+}

@@ -1,0 +1,511 @@
+// The kernel's sound layer (projects/brix/kernel/sound.mlx, built for the
+// host; no hardware in it): a ring of frames for each sound output,
+// between the handle a program plays through and the driver that takes
+// the frames for its device. The driver's side and the handle's side
+// called as they will be, the frames numbered so that each is known
+// again:
+//
+// - an output added: its slot, and its record byte for byte (the version,
+//   the kind, the format, the period and the ring in frames, the name,
+//   nothing in the bytes kept free);
+// - one holder at a time;
+// - a full ring takes nothing more (would_block), and a period fits again
+//   once the driver took one;
+// - a write that is no whole number of frames: the whole frames are
+//   taken, the odd bytes are not, and the answer says so;
+// - a writer that stops writing without closing: silence, an underrun for
+//   every take that finds too few, the device still wanted, and no frame
+//   heard twice;
+// - a new holder starts from nothing: an empty ring, both counts 0, and no
+//   underrun before its first write;
+// - the device goes while it is held: the holder's writes answer
+//   peer_gone until it lets go, also once another device has the slot,
+//   and nothing it wrote is played by that one;
+// - eight outputs, no ninth; a freed slot is the next one's; each has a
+//   ring of its own;
+// - more than 2^32 frames played (the count set close to it, and close to
+//   2^64): the frames keep their order and the count goes on;
+// - frames of one to eight bytes, the ring's 1920 of each beside its
+//   neighbours'; a format whose frame is larger, or that has no channel,
+//   no rate or samples of no whole bytes, gets no slot;
+// - a name longer than the record's 64 bytes is cut between two
+//   characters;
+// - takes of the sizes a driver's packets have (48 frames, 44 and 45, one,
+//   a period, more than the ring holds) against a writer that is ahead
+//   and one that falls behind, every answer, every frame and both counts
+//   held against a count kept here;
+// - a slot without a device and a number that is no slot: every call
+//   answers, none writes where it has nothing to say.
+//
+// Exits 13.
+const sound = @import("../projects/brix/kernel/sound.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+
+const Kind = sound.Kind
+
+const STEREO = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
+
+// The bytes beyond what a call may write, which must stay as they were.
+const GUARD: usize = 16
+// The most the test writes or takes at once: 2400 frames of eight bytes.
+const MOST: usize = 2400 * 8
+
+var sent: [MOST]u8 = undefined // (per run)
+var got: [MOST + GUARD]u8 = undefined // (per run)
+var said: [sound.RECORD_BYTES + GUARD]u8 = undefined // (per run)
+var text: [96]u8 = undefined // (per run)
+
+fn format(rate: u32, channels: u32, bits: u32) -> sound.Format { return sound.Format.{ .rate = rate, .channels = channels, .bits = bits } }
+
+// Byte `k` of frame number `n` in frames of `size` bytes: the number's own
+// bytes, the lowest first, and the top bit of the last one set, so that no
+// frame is silence.
+fn sample(n: usize, k: usize, size: usize) -> u8 {
+    const byte = (n >> (8 * k)) & 0xFF
+    return @intCast(u8, if k + 1 == size { byte | 0x80 } else { byte })
+}
+
+// The frames `first` to `first + count - 1`, of `size` bytes each, into
+// `sent`.
+fn frames(first: usize, count: usize, size: usize) -> void {
+    var n: usize = 0
+    while n < count {
+        var k: usize = 0
+        while k < size {
+            sent[n * size + k] = sample(first + n, k, size)
+            k += 1
+        }
+        n += 1
+    }
+}
+
+// Those frames written to `slot`: what the write answers.
+fn writes(slot: usize, first: usize, count: usize, size: usize) -> isize {
+    frames(first, count, size)
+    return sound.write(slot, &sent, count * size)
+}
+
+// A take of `count` frames of `size` bytes from `slot`: whether it says
+// `own` of them are the writer's, those are the frames from number `first`
+// on in their order, every byte after them up to the last frame's end is
+// silence, and no byte beyond that was written.
+fn takes(slot: usize, count: usize, size: usize, own: usize, first: usize) -> bool {
+    const bytes = count * size
+    var k: usize = 0
+    while k < bytes + GUARD {
+        got[k] = 0x5A
+        k += 1
+    }
+    if sound.take(slot, &got, count) != own { return false }
+    var n: usize = 0
+    while n < own {
+        k = 0
+        while k < size {
+            if got[n * size + k] != sample(first + n, k, size) { return false }
+            k += 1
+        }
+        n += 1
+    }
+    k = own * size
+    while k < bytes {
+        if got[k] != 0 { return false }
+        k += 1
+    }
+    while k < bytes + GUARD {
+        if got[k] != 0x5A { return false }
+        k += 1
+    }
+    return true
+}
+
+// The record of `slot` into `said`: whether it gave one (its 128 bytes,
+// and no byte beyond them written).
+fn reads(slot: usize) -> bool {
+    var k: usize = 0
+    while k < sound.RECORD_BYTES + GUARD {
+        said[k] = 0xEE
+        k += 1
+    }
+    if sound.record(slot, &said, sound.RECORD_BYTES) != sound.RECORD_BYTES { return false }
+    k = sound.RECORD_BYTES
+    while k < sound.RECORD_BYTES + GUARD {
+        if said[k] != 0xEE { return false }
+        k += 1
+    }
+    return true
+}
+
+// A number of the record in `said`, its lowest byte first.
+fn u32At(at: usize) -> usize { return @intCast(usize, said[at]) | (@intCast(usize, said[at + 1]) << 8) | (@intCast(usize, said[at + 2]) << 16) | (@intCast(usize, said[at + 3]) << 24) }
+
+fn u64At(at: usize) -> usize { return u32At(at) | (u32At(at + 4) << 32) }
+
+// Whether the record of `slot` says this device: version 1, the kind, the
+// format, a period of 480 frames and a ring of 1920, the name's length,
+// zeros in bytes 48 to 63, the name from byte 64 and zeros after it.
+fn describes(slot: usize, kind: usize, rate: usize, channels: usize, bits: usize, name: []const u8) -> bool {
+    if !reads(slot) { return false }
+    if u32At(0) != 1 || u32At(4) != kind || u32At(8) != rate || u32At(12) != channels || u32At(16) != bits { return false }
+    if u32At(20) != 480 || u32At(24) != 1920 || u32At(28) != name.length { return false }
+    var k: usize = 48
+    while k < 64 {
+        if said[k] != 0 { return false }
+        k += 1
+    }
+    k = 0
+    while k < 64 {
+        const expected: u8 = if k < name.length { name[k] } else { 0 }
+        if said[64 + k] != expected { return false }
+        k += 1
+    }
+    return true
+}
+
+// Whether the record of `slot` says this many frames played and this many
+// underruns since it was held.
+fn counts(slot: usize, played: usize, underruns: usize) -> bool { return reads(slot) && u64At(32) == played && u64At(40) == underruns }
+
+// One of the five kinds, by its number.
+fn kindOf(number: usize) -> Kind {
+    if number == 1 { return Kind.usb }
+    if number == 2 { return Kind.hdmi }
+    if number == 3 { return Kind.displayport }
+    return if number == 4 { Kind.analog } else { Kind.none }
+}
+
+// "output N" for the slot N, in `text`.
+fn label(slot: usize) -> []const u8 {
+    const word = "output "
+    var k: usize = 0
+    while k < word.length {
+        text[k] = word[k]
+        k += 1
+    }
+    text[word.length] = @intCast(u8, 48 + slot)
+    return text[0..word.length + 1]
+}
+
+// A name of `length` bytes in `text`: letters, with the bytes of
+// `character` from byte `at` on.
+fn nameWith(length: usize, at: usize, character: []const u8) -> []const u8 {
+    var k: usize = 0
+    while k < length {
+        text[k] = @intCast(u8, 97 + k % 26)
+        k += 1
+    }
+    k = 0
+    while k < character.length {
+        text[at + k] = character[k]
+        k += 1
+    }
+    return text[0..length]
+}
+
+// Every slot without a device and without a holder.
+fn clear() -> void {
+    var slot: usize = 0
+    while slot < sound.MAX_OUTPUTS {
+        sound.release(slot)
+        sound.remove(slot)
+        slot += 1
+    }
+}
+
+// A writer and a driver on `slot` (held, its ring empty, its counts 0,
+// frames of four bytes) for `turns` turns. A turn: the writer offers from
+// 1 to `most` frames (every seventh turn it has none), then the driver
+// takes as many as one of its packets or periods has (every fifth turn it
+// does not come). Every answer, every frame, the state after each write
+// and both counts at the end are held against what a plain count of the
+// frames written and taken says. Whether all of it agreed.
+const PACKETS = [_]usize{ 48, 48, 44, 45, 1, 480, 7, 192, 441, 96, 2400, 5 }
+
+fn plays(slot: usize, turns: usize, most: usize, from: usize) -> bool {
+    var written: usize = from
+    var taken: usize = from
+    var under: usize = 0
+    var turn: usize = 0
+    while turn < turns {
+        if turn % 7 != 6 {
+            const offered = 1 + (turn * 37) % most
+            const room = 1920 - (written - taken)
+            const fits = if offered < room { offered } else { room }
+            const answer = writes(slot, written, offered, 4)
+            if room == 0 {
+                if answer != Status.would_block { return false }
+            } else if answer != @intCast(isize, fits * 4) {
+                return false
+            }
+            written += fits
+            if sound.writable(slot) != (1920 - (written - taken) >= 480) { return false }
+        }
+        if turn % 5 != 4 {
+            const asked = PACKETS[turn % PACKETS.length]
+            const waiting = written - taken
+            const own = if asked < waiting { asked } else { waiting }
+            if !takes(slot, asked, 4, own, taken) { return false }
+            taken += own
+            if own < asked { under += 1 }
+        }
+        turn += 1
+    }
+    return counts(slot, taken - from, under)
+}
+
+pub fn main() -> u8 {
+    // 1. The numbers every user of the layer counts on (a program reads
+    // the kinds by their numbers), and the first output: it gets slot 0,
+    // and its record says it.
+    if sound.MAX_OUTPUTS != 8 || sound.NONE != 0xFFFFFFFFFFFFFFFF || sound.PERIOD != 480 || sound.RING != 1920 || sound.RECORD_BYTES != 128 { return 1 }
+    if @intFromEnum(Kind.none) != 0 || @intFromEnum(Kind.usb) != 1 || @intFromEnum(Kind.hdmi) != 2 || @intFromEnum(Kind.displayport) != 3 || @intFromEnum(Kind.analog) != 4 { return 1 }
+    // (Before the first add no slot has a device: nothing to hold, no
+    // record, and a take, which has no frame to give silence in, writes
+    // nothing.)
+    got[0] = 0x5A
+    if sound.present(0) || sound.hold(0) || sound.wanted(0) || sound.record(0, &said, sound.RECORD_BYTES) != 0 { return 1 }
+    if sound.take(0, &got, 48) != 0 || got[0] != 0x5A || sound.write(0, &sent, 4) != Status.peer_gone { return 1 }
+    const never = sound.generation(0)
+    if sound.add(Kind.usb, "USB: test", STEREO) != 0 || !sound.present(0) || sound.generation(0) == never { return 1 }
+    if !describes(0, 1, 48000, 2, 16, "USB: test") || u64At(32) != 0 || u64At(40) != 0 { return 1 }
+
+    // 2. One holder at a time. (Held with nothing written, the device
+    // need not run.)
+    if sound.wanted(0) { return 2 }
+    if !sound.hold(0) || sound.hold(0) { return 2 }
+    if sound.wanted(0) { return 2 }
+
+    // 3. The ring takes its 1920 frames, and the device is wanted; then
+    // nothing more, not a byte and not a frame: would_block, and no period
+    // fits.
+    if !sound.writable(0) { return 3 }
+    if writes(0, 0, 1920, 4) != 7680 || !sound.wanted(0) { return 3 }
+    if sound.write(0, &sent, 1) != Status.would_block || sound.write(0, &sent, 4) != Status.would_block || sound.writable(0) { return 3 }
+
+    // 4. The driver takes a period: the first 480 frames written. A
+    // period fits again, and 480 frames are played.
+    if !takes(0, 480, 4, 480, 0) || !sound.writable(0) || !counts(0, 480, 0) { return 4 }
+
+    // 5. A write that is no whole number of frames, with room in the
+    // ring: of 7 bytes the one whole frame is taken (4), of 3 bytes none
+    // (0). (479 frames of room are no period.)
+    frames(1920, 2, 4)
+    if sound.write(0, &sent, 7) != 4 || sound.write(0, &sent, 3) != 0 { return 5 }
+    if sound.writable(0) { return 5 }
+
+    // 6. The writer stops writing and does not close. The ring is taken
+    // to its end (the 1441 frames that wait: frame 1920 whole, nothing of
+    // the odd bytes after it) without an underrun; then every take is
+    // silence and one underrun, the frames played stay, and nothing that
+    // was in the ring is heard again.
+    if !takes(0, 1441, 4, 1441, 480) || !counts(0, 1921, 0) { return 6 }
+    if !takes(0, 480, 4, 0, 0) || !counts(0, 1921, 1) { return 6 }
+    if !takes(0, 480, 4, 0, 0) || !counts(0, 1921, 2) { return 6 }
+    // (The device does not stop.)
+    if !sound.wanted(0) || !sound.writable(0) { return 6 }
+    // A take that finds part of what it asks for: those frames, silence
+    // after them, one underrun. One that finds all of it: none.
+    if writes(0, 2000, 100, 4) != 400 || !takes(0, 480, 4, 100, 2000) || !counts(0, 2021, 3) { return 6 }
+    if writes(0, 2100, 48, 4) != 192 || !takes(0, 48, 4, 48, 2100) || !counts(0, 2069, 3) { return 6 }
+
+    // 7. The holder lets go with frames still in the ring: the next one
+    // starts from nothing. Nobody holding it, a take is silence and counts
+    // nothing; held again, a take before the first write is silence and
+    // no underrun, and the frames of the holder before are not heard.
+    if writes(0, 3000, 100, 4) != 400 { return 7 }
+    sound.release(0)
+    if sound.wanted(0) || !counts(0, 0, 0) { return 7 }
+    if !takes(0, 480, 4, 0, 0) || !counts(0, 0, 0) { return 7 }
+    if !sound.hold(0) || sound.wanted(0) { return 7 }
+    if !takes(0, 480, 4, 0, 0) || !counts(0, 0, 0) || sound.wanted(0) { return 7 }
+    // (Bytes that make no frame are no first write.)
+    if sound.write(0, &sent, 3) != 0 || sound.wanted(0) || !takes(0, 480, 4, 0, 0) || !counts(0, 0, 0) { return 7 }
+    // The whole ring is free, and what is written is played from its
+    // first frame: 1920 frames taken, one take of them an underrun.
+    if writes(0, 4000, 1920, 4) != 7680 || !takes(0, 480, 4, 480, 4000) || !takes(0, 1920, 4, 1440, 4480) || !counts(0, 1920, 1) { return 7 }
+
+    // 8. The device goes while it is held (its ring full): the holder's
+    // write answers peer_gone, the handle's state is writable (so that a
+    // waiting writer is woken to hear it), and the slot has no device, no
+    // record, and nothing to hold.
+    if writes(0, 5000, 1920, 4) != 7680 || sound.writable(0) { return 8 }
+    const before = sound.generation(0)
+    sound.remove(0)
+    if sound.write(0, &sent, 4) != Status.peer_gone || !sound.writable(0) || sound.present(0) { return 8 }
+    if sound.wanted(0) || sound.hold(0) || sound.record(0, &said, sound.RECORD_BYTES) != 0 { return 8 }
+    // (Nothing of the full ring is given out any more.)
+    if !takes(0, 480, 4, 0, 0) { return 8 }
+    // Another device gets the same slot, with another generation. The
+    // holder of the one that went still holds the slot and still hears
+    // peer_gone; what it wrote is not played by the new device, whose
+    // record starts at nothing (the 1920 frames and the underrun were the
+    // other one's).
+    if sound.add(Kind.hdmi, "HDMI: test", STEREO) != 0 || sound.generation(0) == before || !sound.present(0) { return 8 }
+    if sound.write(0, &sent, 4) != Status.peer_gone || !sound.writable(0) || sound.hold(0) || sound.wanted(0) { return 8 }
+    if !takes(0, 480, 4, 0, 0) || !describes(0, 2, 48000, 2, 16, "HDMI: test") || u64At(32) != 0 || u64At(40) != 0 { return 8 }
+    // Once it let go, the slot is held anew and plays.
+    sound.release(0)
+    if !sound.hold(0) || writes(0, 6000, 1920, 4) != 7680 || !takes(0, 480, 4, 480, 6000) || !counts(0, 480, 0) { return 8 }
+
+    // 9. Eight outputs, each in the lowest free slot with its own record;
+    // a ninth gets none.
+    clear()
+    var slot: usize = 0
+    while slot < 8 {
+        if sound.add(kindOf(slot % 5), label(slot), STEREO) != slot { return 9 }
+        slot += 1
+    }
+    if sound.add(Kind.usb, "one too many", STEREO) != sound.NONE { return 9 }
+    slot = 0
+    while slot < 8 {
+        if !describes(slot, slot % 5, 48000, 2, 16, label(slot)) { return 9 }
+        slot += 1
+    }
+    // A slot whose device went is the next device's, the lowest first,
+    // with another generation; the other slots keep theirs.
+    const third = sound.generation(3)
+    const fourth = sound.generation(4)
+    sound.remove(3)
+    if sound.add(Kind.usb, "USB: again", STEREO) != 3 || sound.generation(3) == third || sound.generation(4) != fourth { return 9 }
+    sound.remove(5)
+    sound.remove(2)
+    if sound.add(Kind.analog, "Line out", STEREO) != 2 || sound.add(Kind.displayport, "DisplayPort: test", STEREO) != 5 { return 9 }
+    if sound.add(Kind.usb, "one too many", STEREO) != sound.NONE { return 9 }
+    if !describes(2, 4, 48000, 2, 16, "Line out") || !describes(5, 3, 48000, 2, 16, "DisplayPort: test") || !describes(4, 4, 48000, 2, 16, label(4)) { return 9 }
+    // Each has a ring and counts of its own.
+    if !sound.hold(1) || !sound.hold(6) { return 9 }
+    if writes(1, 100, 700, 4) != 2800 || writes(6, 9000, 1920, 4) != 7680 { return 9 }
+    if !takes(1, 480, 4, 480, 100) || !takes(6, 480, 4, 480, 9000) || !takes(1, 480, 4, 220, 580) || !takes(2, 480, 4, 0, 0) { return 9 }
+    if !counts(1, 700, 1) || !counts(6, 480, 0) || !counts(2, 0, 0) || !sound.wanted(1) || !sound.wanted(6) || sound.wanted(2) { return 9 }
+    sound.release(1)
+    sound.release(6)
+
+    // 10. More than 2^32 frames played: the count set 1000 frames before
+    // it, then 4800 frames written and taken across it. They keep their
+    // order, the count goes on beyond 32 bits, and the ring is full and
+    // empty by what waits in it, as before.
+    if !sound.hold(0) { return 10 }
+    sound.seedForTest(0, 0xFFFFFC18)
+    if !counts(0, 0xFFFFFC18, 0) { return 10 }
+    if writes(0, 20000, 1920, 4) != 7680 || !takes(0, 480, 4, 480, 20000) || !takes(0, 480, 4, 480, 20480) || !counts(0, 0xFFFFFFD8, 0) { return 10 }
+    if writes(0, 21920, 960, 4) != 3840 || !takes(0, 480, 4, 480, 20960) || !counts(0, 0x1000001B8, 0) { return 10 }
+    if !takes(0, 1440, 4, 1440, 21440) || !counts(0, 0x100000758, 0) { return 10 }
+    if writes(0, 23000, 1920, 4) != 7680 || sound.write(0, &sent, 1) != Status.would_block || sound.writable(0) { return 10 }
+    if !takes(0, 1920, 4, 1920, 23000) || !sound.writable(0) || !takes(0, 480, 4, 0, 0) || !counts(0, 0x100000ED8, 1) { return 10 }
+    // The count's own end, 2^64, 100 frames ahead: it starts again from
+    // 0 there, and the frames keep their order.
+    sound.seedForTest(0, 0xFFFFFFFFFFFFFF9C)
+    if writes(0, 30000, 480, 4) != 1920 || !takes(0, 480, 4, 480, 30000) || !counts(0, 380, 1) { return 10 }
+    sound.release(0)
+
+    // 11. A frame is channels times bits / 8 bytes, and a ring has room
+    // for 1920 frames of eight bytes at most. No slot for a format whose
+    // frame is larger, that has no channel, no bits or no rate, whose
+    // samples are no whole bytes, or whose numbers are beyond any device
+    // (in 32 bits the first two's frames would come out as 2 and 4
+    // bytes); and a refusal takes no slot.
+    clear()
+    if sound.add(Kind.usb, "wide", format(48000, 2, 64)) != sound.NONE || sound.add(Kind.usb, "wide", format(48000, 9, 8)) != sound.NONE { return 11 }
+    if sound.add(Kind.usb, "wide", format(48000, 3, 24)) != sound.NONE || sound.add(Kind.usb, "wide", format(48000, 8, 16)) != sound.NONE { return 11 }
+    if sound.add(Kind.usb, "none", format(48000, 0, 16)) != sound.NONE || sound.add(Kind.usb, "none", format(48000, 2, 0)) != sound.NONE || sound.add(Kind.usb, "none", format(0, 2, 16)) != sound.NONE { return 11 }
+    if sound.add(Kind.usb, "odd", format(48000, 2, 12)) != sound.NONE || sound.add(Kind.usb, "odd", format(48000, 2, 20)) != sound.NONE || sound.add(Kind.usb, "odd", format(48000, 1, 1)) != sound.NONE || sound.add(Kind.usb, "odd", format(48000, 2, 7)) != sound.NONE { return 11 }
+    if sound.add(Kind.usb, "far", format(48000, 0x80000001, 16)) != sound.NONE || sound.add(Kind.usb, "far", format(48000, 0x40000001, 32)) != sound.NONE || sound.add(Kind.usb, "far", format(48000, 2, 0xFFFFFFF8)) != sound.NONE || sound.add(Kind.usb, "far", format(48000, 0xFFFFFFFF, 0xFFFFFFF8)) != sound.NONE { return 11 }
+    if sound.present(0) { return 11 }
+    // The frames there are, from one byte to eight, each format in its
+    // record.
+    if sound.add(Kind.usb, "one byte", format(8000, 1, 8)) != 0 || sound.add(Kind.usb, "six bytes", format(44100, 2, 24)) != 1 { return 11 }
+    if sound.add(Kind.hdmi, "eight bytes", format(48000, 2, 32)) != 2 || sound.add(Kind.hdmi, "eight bytes too", format(96000, 8, 8)) != 3 { return 11 }
+    if !describes(0, 1, 8000, 1, 8, "one byte") || !describes(1, 1, 44100, 2, 24, "six bytes") || !describes(2, 2, 48000, 2, 32, "eight bytes") || !describes(3, 2, 96000, 8, 8, "eight bytes too") { return 11 }
+    if !sound.hold(0) || !sound.hold(1) || !sound.hold(2) || !sound.hold(3) { return 11 }
+    // Four full rings side by side, the two largest there are among them
+    // (15360 bytes each): each takes its 1920 frames and no more, and
+    // gives its own back.
+    if writes(1, 500, 1920, 6) != 11520 || writes(2, 40000, 1920, 8) != 15360 || writes(3, 70000, 1920, 8) != 15360 || writes(0, 7, 1920, 1) != 1920 { return 11 }
+    if sound.write(2, &sent, 8) != Status.would_block || sound.write(0, &sent, 1) != Status.would_block || sound.writable(1) { return 11 }
+    if !takes(2, 1920, 8, 1920, 40000) || !takes(1, 1920, 6, 1920, 500) || !takes(3, 1920, 8, 1920, 70000) || !takes(0, 1920, 1, 1920, 7) { return 11 }
+    // Whole frames of the slot's own size: of 13 bytes two frames of six
+    // (12), of 5 bytes none; a take of three frames gives the two and six
+    // bytes of silence. Of 15 bytes one frame of eight, of 7 bytes none.
+    frames(900, 3, 6)
+    if sound.write(1, &sent, 13) != 12 || sound.write(1, &sent, 5) != 0 || !takes(1, 3, 6, 2, 900) || !counts(1, 1922, 1) { return 11 }
+    frames(60000, 2, 8)
+    if sound.write(2, &sent, 15) != 8 || sound.write(2, &sent, 7) != 0 || !takes(2, 1, 8, 1, 60000) || !counts(2, 1921, 0) { return 11 }
+    // A take of more than a ring holds: the ring's 1920 frames, silence
+    // for the rest, one underrun.
+    if writes(3, 80000, 1920, 8) != 15360 || !takes(3, 2400, 8, 1920, 80000) || !counts(3, 3840, 1) { return 11 }
+
+    // 12. The name in the record: UTF-8, 64 bytes at most. A longer one
+    // is cut there, one of 64 bytes is whole, an empty one is none.
+    clear()
+    if sound.add(Kind.usb, nameWith(80, 0, ""), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(64, 0, "")) { return 12 }
+    sound.remove(0)
+    if sound.add(Kind.usb, nameWith(64, 0, ""), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(64, 0, "")) { return 12 }
+    sound.remove(0)
+    if sound.add(Kind.usb, "", STEREO) != 0 || !describes(0, 1, 48000, 2, 16, "") { return 12 }
+    sound.remove(0)
+    // No character is cut in the middle: one of two bytes across the
+    // 64th byte is left out whole (63 bytes stay), one of three bytes that
+    // begins two before it (62), one of four that begins three before it
+    // (61); one that ends with the 64th byte stays.
+    if sound.add(Kind.usb, nameWith(80, 63, "\xC3\xBC"), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(63, 0, "")) { return 12 }
+    sound.remove(0)
+    if sound.add(Kind.usb, nameWith(80, 62, "\xE2\x82\xAC"), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(62, 0, "")) { return 12 }
+    sound.remove(0)
+    if sound.add(Kind.usb, nameWith(80, 61, "\xF0\x9F\x94\x8A"), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(61, 0, "")) { return 12 }
+    sound.remove(0)
+    if sound.add(Kind.usb, nameWith(80, 62, "\xC3\xBC"), STEREO) != 0 || !describes(0, 1, 48000, 2, 16, nameWith(64, 62, "\xC3\xBC")) { return 12 }
+    sound.remove(0)
+
+    // 14. A driver takes what its packets need, not periods: a USB card's
+    // 48 frames a millisecond, 44 and 45 at 44100 Hz, a frame, a period,
+    // 441, more than the ring holds. First against a writer that is ahead
+    // (the ring fills up: it takes part of what is offered, or nothing),
+    // then against one that falls behind (most takes find too few, some
+    // nothing), 1400 turns in all.
+    if sound.add(Kind.usb, "USB: packets", STEREO) != 0 || !sound.hold(0) { return 14 }
+    if !plays(0, 700, 1200, 100000) { return 14 }
+    sound.release(0)
+    if !sound.hold(0) || !plays(0, 700, 60, 600000) { return 14 }
+    sound.release(0)
+
+    // 15. A slot without a device (slot 1, whose device went while nobody
+    // held it) and numbers that are no slot: nothing is there, nothing is
+    // to be held or wanted, and a writer would not wait on it. A write to
+    // the slot says that no device is there (peer_gone, as to a holder
+    // whose device went); a write to what is no slot is invalid.
+    if sound.add(Kind.usb, "USB: last", STEREO) != 1 { return 15 }
+    sound.remove(1)
+    const NUMBERS = [_]usize{ 1, 8, 9, 0x100000000, sound.NONE }
+    var index: usize = 0
+    while index < NUMBERS.length {
+        const number = NUMBERS[index]
+        if sound.present(number) || sound.hold(number) || sound.wanted(number) || !sound.writable(number) { return 15 }
+        const answer = if number < sound.MAX_OUTPUTS { Status.peer_gone } else { Status.invalid }
+        if sound.write(number, &sent, 4) != answer { return 15 }
+        // (No record, and nothing written for one.)
+        said[0] = 0xEE
+        if sound.record(number, &said, sound.RECORD_BYTES) != 0 || said[0] != 0xEE { return 15 }
+        // (None of these does anything to the output that is there.)
+        sound.release(number)
+        sound.remove(number)
+        sound.seedForTest(number, 99)
+        index += 1
+    }
+    // A take always fills what it was asked for: silence from a slot whose
+    // device went, in that device's frames. From a number that is no slot,
+    // which has no frame, it writes nothing.
+    if !takes(1, 48, 4, 0, 0) { return 15 }
+    got[0] = 0x5A
+    if sound.take(8, &got, 48) != 0 || sound.take(sound.NONE, &got, 48) != 0 || got[0] != 0x5A { return 15 }
+    if sound.generation(8) != 0 || sound.generation(sound.NONE) != 0 { return 15 }
+    // The output that is there but that nobody holds: only a holder
+    // writes (invalid), and nothing came of all the above.
+    if !sound.present(0) || sound.write(0, &sent, 4) != Status.invalid || sound.wanted(0) || !counts(0, 0, 0) { return 15 }
+    // The record is given whole or not at all: no room for it, no record
+    // and nothing written; more room than it needs, its 128 bytes and no
+    // byte beyond them.
+    said[0] = 0xEE
+    if sound.record(0, &said, sound.RECORD_BYTES - 1) != 0 || sound.record(0, &said, 0) != 0 || said[0] != 0xEE { return 15 }
+    said[sound.RECORD_BYTES] = 0xEE
+    if sound.record(0, &said, sound.RECORD_BYTES + GUARD) != sound.RECORD_BYTES || said[sound.RECORD_BYTES] != 0xEE || u32At(0) != 1 { return 15 }
+    return 13
+}
