@@ -26,6 +26,7 @@
 // cannot be made unsignalled again.
 const std = @import("std")
 const vk = @import("std.vulkan")
+const sync = @import("std.sync.word")
 const gpucard = @import("std.gpucard")
 const device = @import("./device.mlx")
 const commands = @import("./commands.mlx")
@@ -123,8 +124,10 @@ pub fn buildPreamble(owner: *DeviceObject) -> bool {
 // PRIM_FILTER_CNTL (not in gfx8.json): both are the clear state's then,
 // and neither matters without tessellation or primitives that small
 // (the study's 12.3).
+// (Written through two globals: one device's at a time.)
 var words: [*]u32 = undefined // (per run)
 var at: usize = 0 // (per run)
+var building: @shared(u32) = 0
 
 fn word(value: u32) -> void {
     words[at] = value
@@ -168,6 +171,7 @@ pub const PRIM_FILTER: u32 = 0xC0000000
 
 pub fn buildGraphicsPreamble(owner: *DeviceObject) -> bool {
     if !device.ownBlock(owner, device.PAGE, gpucard.Access.READ | gpucard.Access.EXECUTE, false, &owner.*.graphicsPreamble) { return false }
+    sync.lockWord(&building)
     words = unsafe { @ptrFromInt([*]u32, owner.*.graphicsPreamble.bytes) }
     at = 0
     word(packets.header(gp.PKT3_CONTEXT_CONTROL, 1, false))
@@ -235,6 +239,7 @@ pub fn buildGraphicsPreamble(owner: *DeviceObject) -> bool {
     eventOne(gp.PIPELINESTAT_START, gp.EVENT_INDEX_OTHER)
     while at % packets.PAD_WORDS != 0 { word(packets.NOP_PAD) }
     owner.*.graphicsPreambleWords = at
+    sync.unlockWord(&building)
     return true
 }
 
@@ -405,7 +410,14 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
         var b: usize = 0
         while b < @intCast(usize, submit.*.commandBufferCount) {
             const cb = commands.bufferOf(submit.*.pCommandBuffers.?[b])
-            if n + cb.*.current + 1 > MOST_STREAMS { return vk.Result.errorOutOfHostMemory }
+            // More than one of the kernel's submits takes: what stands
+            // there so far is given first, by itself (a command buffer
+            // takes no state from the one before it).
+            if n > 1 && n + cb.*.current + 1 > MOST_STREAMS {
+                const early = give(owner, &streams, n, owner.*.ownFence)
+                if early != vk.Result.success { return early }
+                n = 1
+            }
             // (a command buffer of the other family: not on this ring)
             if cb.*.graphics != graphics { return vk.Result.errorUnknown }
             n += commands.streamsOf(submit.*.pCommandBuffers.?[b], &streams, n)
@@ -422,20 +434,26 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
     }
     // (A submit without command buffers still signals its fence: the
     // preamble alone is run.)
+    const result = give(owner, &streams, n, fenceHandle)
+    if result != vk.Result.success && given != 0 { fenceOf(given).*.submitted = false }
+    return result
+}
+
+// `n` streams given to the card, `fenceHandle` signalled when they are run.
+fn give(owner: *DeviceObject, streams: *const [64]gpucard.Stream, n: usize, fenceHandle: u32) -> vk.Result {
     // busy is the card not having run enough of the earlier work to take
     // more (the context's own, or with other programs' the whole
     // ring's): the kernel waited a little while for room before it said
     // so, and the submit is asked again, BUSY_TRIES times at the most (a
     // few seconds, as long as a frame is waited for), before it fails.
-    var sequence = device.cardSubmit(owner.*.context, @intFromPtr(&streams), n, fenceHandle)
+    var sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
     var tries: usize = 1
     while sequence == -device.BUSY && tries < BUSY_TRIES {
-        sequence = device.cardSubmit(owner.*.context, @intFromPtr(&streams), n, fenceHandle)
+        sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
         tries += 1
     }
     if sequence < 0 {
         if sequence == -device.PEER_GONE { owner.*.lost = true }
-        if given != 0 { fenceOf(given).*.submitted = false }
         // denied: the display's picture the device imported was taken
         // away (std.gpu.picture); nothing was run, the device is not
         // lost, and its submits run again once that memory is freed.
