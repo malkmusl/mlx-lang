@@ -404,7 +404,8 @@ def check_packets(mesa, linux):
 # radv_cs.h, src/amd/common/ac_shader_util.c (ac_compute_late_alloc's
 # formula), ac_gpu_info.c (the raster configuration of Polaris 10), src/
 # amd/addrlib/src/r800/siaddrlib.cpp and egbaddrlib.cpp (the linear
-# alignments), and of Linux: gfx_v8_0.c (its tiling table, Polaris 10's
+# alignments), ac_surface.c (the row Mesa takes), src/amd/addrlib/src/core/
+# addrlib1.cpp (a depth micro tile's order), and of Linux: gfx_v8_0.c (its tiling table, Polaris 10's
 # GB_ADDR_CONFIG), clearstate_vi.h, include/asic_reg/gca/gfx_8_0_enum.h.
 def check_graphics(mesa, linux):
     import json
@@ -563,6 +564,40 @@ def check_graphics(mesa, linux):
     polaris_table = gfx[gfx.index("case CHIP_POLARIS10:", gfx.index("gfx_v8_0_tiling_mode_table_init")):]
     entry = re.search(r"modearray\[%d\] = \(ARRAY_MODE\((\w+)\)" % index, polaris_table)
     hold("Linux's Polaris 10 modearray[%d]" % index, entry.group(1) if entry else None, "ARRAY_LINEAR_ALIGNED")
+    # The depth block's tiling (tiling.mlx): the kernel's table's entry 5
+    # and its macro tile table's entry 0 are Linux's for Polaris 10, and the
+    # DEPTH_ fields are theirs, field for field.
+    tiling_mlx = open(os.path.join(vulkan, "tiling.mlx")).read()
+    tiled = {m.group(1): int(m.group(2)) for m in re.finditer(r"pub const ([A-Z_]+): u32 = (\d+)", tiling_mlx)}
+    macros = [int(x, 16) for x in re.search(r"pub const MACROTILE_MODES = \[_\]usize\{([^}]*)\}", kernel).group(1).replace(" ", "").split(",")]
+    sh_masks = constants(open(os.path.join(linux, "drivers/gpu/drm/amd/include/asic_reg/gca/gfx_8_0_sh_mask.h")).read())
+    def entry_of(text, register):
+        fields = {}
+        for name, value in re.findall(r"(\w+)\((\w+)\)", text):
+            found = enums.get(value, set())
+            fields[name] = next(iter(found)) if len(found) == 1 else None
+        shifts = {name: int(sh_masks["%s__%s__SHIFT" % (register, name)], 0) for name in fields}
+        return fields, sum(value << shifts[name] for name, value in fields.items() if value is not None)
+    depth_entry = re.search(r"modearray\[%d\] = ([^;]*);" % tiled["DEPTH_TILE_MODE"], polaris_table)
+    fields, word = entry_of(depth_entry.group(1), "GB_TILE_MODE0")
+    hold("the kernel's TILE_MODES[%d] as Linux's" % tiled["DEPTH_TILE_MODE"], table[tiled["DEPTH_TILE_MODE"]], word)
+    hold("its micro tiles are the depth block's", fields.get("MICRO_TILE_MODE_NEW"), 2)
+    for name, field in (("DEPTH_ARRAY_MODE", "ARRAY_MODE"), ("DEPTH_PIPE_CONFIG", "PIPE_CONFIG"), ("DEPTH_TILE_SPLIT", "TILE_SPLIT")):
+        hold(name, tiled[name], fields.get(field))
+    fields, word = entry_of(re.search(r"mod2array\[0\] = ([^;]*);", polaris_table).group(1), "GB_MACROTILE_MODE0")
+    hold("the kernel's MACROTILE_MODES[0] as Linux's", macros[0], word)
+    for name, field in (("DEPTH_BANK_WIDTH", "BANK_WIDTH"), ("DEPTH_BANK_HEIGHT", "BANK_HEIGHT"), ("DEPTH_MACRO_TILE_ASPECT", "MACRO_TILE_ASPECT"), ("DEPTH_NUM_BANKS", "NUM_BANKS")):
+        hold(name, tiled[name], fields.get(field))
+    # (a pixel's number inside of a micro tile of the depth types)
+    micro = open(os.path.join(mesa, "src/amd/addrlib/src/core/addrlib1.cpp")).read()
+    micro = micro[micro.index("Lib::ComputePixelIndexWithinMicroTile("):]
+    micro = micro[micro.index("microTileType == ADDR_NON_DISPLAYABLE || microTileType == ADDR_DEPTH_SAMPLE_ORDER"):]
+    order = re.findall(r"pixelBit(\d) = (\w\d);", micro[:micro.index("}")])
+    ours_order = [("%d" % (2 * bit + k), "%s%d" % (axis, bit)) for bit in range(3) for k, axis in enumerate("xy")]
+    hold("a depth micro tile's order", ours_order if "inside |= ((x >> bit) & 1) << (2 * bit)\n" in tiling_mlx and "inside |= ((y >> bit) & 1) << (2 * bit + 1)\n" in tiling_mlx else None, order)
+    # The depth bias's unit of a 32-bit float depth.
+    bias = emit[emit.index("S_028B78_POLY_OFFSET_NEG_NUM_DB_BITS(-23)"):][:120]
+    hold("POLY_OFFSET_D32", ours["POLY_OFFSET_D32"], (-23 & 0xFF) | mask("PA_SU_POLY_OFFSET_DB_FMT_CNTL", "POLY_OFFSET_DB_IS_FLOAT_FMT") if "S_028B78_POLY_OFFSET_DB_IS_FLOAT_FMT(1)" in bias else None)
     # The linear layout (image.mlx) against addrlib (src/amd/addrlib/src/
     # r800/siaddrlib.cpp, egbaddrlib.cpp) and Polaris 10's pipe interleave
     # (Linux's gfx_v8_0.c, the golden GB_ADDR_CONFIG its case takes).
