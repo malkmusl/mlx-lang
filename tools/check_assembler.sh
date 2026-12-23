@@ -16,6 +16,7 @@
 #   processor  each form that a program may run is run, with registers,
 #              flags and memory filled in different ways: nothing depends on
 #              what the table does not name, nothing else changes
+#   damaged    20 000 damaged texts: each is read or refused with a message
 #
 #   tools/check_assembler.sh [--compiler COMPILER] [PART ...]
 #
@@ -29,10 +30,10 @@ cd "$repo_root"
 compiler=${MLX_COMPILER:-mlx-out/bin/compiler/mlx4}
 if [[ ${1:-} == --compiler ]]; then compiler=$2; shift 2; fi
 parts=("$@")
-if (( ${#parts[@]} == 0 )); then parts=(tables messages crypto encodings sweep processor); fi
+if (( ${#parts[@]} == 0 )); then parts=(tables messages crypto encodings sweep processor damaged); fi
 for part in "${parts[@]}"; do
     case $part in
-        tables|messages|crypto|encodings|sweep|processor) ;;
+        tables|messages|crypto|encodings|sweep|processor|damaged) ;;
         *) echo "check_assembler.sh: no part \`$part\`"; exit 2 ;;
     esac
 done
@@ -81,6 +82,7 @@ if [[ " ${parts[*]} " == *" sweep "* ]] && command -v as > /dev/null && ! comman
     missing=$((missing + 1))
 fi
 part processor "" python3 tools/assembler/processor.py "$work/driver"
+part damaged "" python3 tools/assembler/damaged.py "$work/driver"
 
 if (( failures != 0 )); then echo "assembler: $failures parts failed"; exit 1; fi
 if (( missing != 0 )); then echo "assembler: what ran passed, $missing parts could not run here"; exit 3; fi
