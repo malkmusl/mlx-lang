@@ -1,0 +1,137 @@
+// std.net.race: a connection to a host that has several addresses, made
+// to the first of them that answers (RFC 8305, "Happy Eyeballs"): the
+// addresses of the two families in turn, each begun a quarter of a
+// second after the one before it, or at once when that one failed, and
+// all of them waited for together. A host whose IPv6 address leads
+// nowhere (or whose first server is down) costs that quarter of a
+// second, not the minute a connection to it takes to fail; and the
+// family that did not win is tried second for the next hosts.
+//
+//     var which: usize = 0
+//     const fd = race.connect(&found, count, 30000, &which)   // or -errno
+const std = @import("std")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const net = @import("../net.mlx")
+const poll = @import("./poll.mlx")
+
+// Between two addresses' beginnings (RFC 8305 5: 250 ms).
+const STAGGER_MS: usize = 250
+const MOST: usize = 8
+
+// The family the last race was won by (4 or 6): it goes first. (RFC 8305
+// 4 has IPv6 first where nothing is known.)
+var won: @shared(u32) = 6
+
+// The addresses' order: the families in turn, the one that won last
+// first, each family's in the order given.
+fn order(addresses: [*]const net.Address, count: usize, into: *[8]usize) -> usize {
+    const first = if @atomicLoad(u32, &won, monotonic) == 4 { net.Family.ipv4 } else { net.Family.ipv6 }
+    var wanted = first
+    var length: usize = 0
+    var a: usize = 0
+    var b: usize = 0
+    while length < MOST {
+        const isFirst = wanted == first
+        var at = if isFirst { a } else { b }
+        while at < count && addresses[at].family != wanted { at += 1 }
+        if at < count {
+            into.*[length] = at
+            length += 1
+            at += 1
+        }
+        if isFirst { a = at } else { b = at }
+        if a >= count && b >= count { break }
+        wanted = if wanted == net.Family.ipv4 { net.Family.ipv6 } else { net.Family.ipv4 }
+    }
+    return length
+}
+
+fn now() -> usize { return std.time.monotonicNanoseconds() / 1000000 }
+
+// A stream socket connected to one of the COUNT addresses (eight at
+// most are tried) within TIMEOUTMS, and which it is into WHICH; else
+// -errno: of the first in the order given that said why, ETIMEDOUT when
+// none did.
+pub blocking(kernel) fn connect(addresses: [*]const net.Address, count: usize, timeoutMs: isize, which: *usize) -> isize {
+    which.* = 0
+    if count == 0 { return net.EINVAL }
+    if count == 1 { return net.connect(&addresses[0], timeoutMs) }
+    var turn: [8]usize = undefined
+    const length = order(addresses, count, &turn)
+    var set: poll.Set = undefined
+    if !poll.init(&set, std.heap.allocator()) { return net.connect(&addresses[0], timeoutMs) }
+    var fds: [8]isize = [8]isize{ -1, -1, -1, -1, -1, -1, -1, -1 }
+    var begun: usize = 0
+    var going: usize = 0
+    const start = now()
+    var next = start
+    var failure: isize = 0
+    var failed: usize = 0
+    var winner: isize = -1
+    while winner < 0 {
+        var at = now()
+        const passed = at - start
+        if timeoutMs >= 0 && passed >= @bitCast(usize, timeoutMs) { break }
+        // The next address, when its time has come or nobody is left.
+        while begun < length && (at >= next || going == 0) {
+            const i = begun
+            begun += 1
+            const fd = net.connectBegin(&addresses[turn[i]])
+            if fd < 0 {
+                if failure == 0 || turn[i] < failed {
+                    failure = fd
+                    failed = turn[i]
+                }
+                continue
+            }
+            fds[i] = fd
+            going += 1
+            at = now()
+            next = at + STAGGER_MS
+        }
+        if going == 0 { break }
+        var left: isize = if timeoutMs < 0 { -1 } else { timeoutMs - @intCast(isize, passed) }
+        if begun < length {
+            const until = @intCast(isize, if next > at { next - at } else { 0 })
+            if left < 0 || until < left { left = until }
+        }
+        set.clear()
+        var i: usize = 0
+        while i < begun {
+            _ = set.add(fds[i], false, fds[i] >= 0)
+            i += 1
+        }
+        if set.wait(left) == 0 { continue }
+        i = 0
+        while i < begun {
+            if fds[i] >= 0 && winner < 0 && set.ready(i) {
+                const result = net.connectResult(fds[i])
+                if result == 0 {
+                    winner = fds[i]
+                    which.* = turn[i]
+                    fds[i] = -1
+                } else {
+                    net.close(fds[i])
+                    fds[i] = -1
+                    going -= 1
+                    // (The next may begin at once.)
+                    next = 0
+                    if failure == 0 || turn[i] < failed {
+                        failure = result
+                        failed = turn[i]
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+    var i: usize = 0
+    while i < begun {
+        if fds[i] >= 0 { net.close(fds[i]) }
+        i += 1
+    }
+    poll.free(&set)
+    if winner < 0 { return if failure == 0 { net.ETIMEDOUT } else { failure } }
+    @atomicStore(u32, &won, if addresses[which.*].family == net.Family.ipv4 { 4 } else { 6 }, monotonic)
+    return winner
+}

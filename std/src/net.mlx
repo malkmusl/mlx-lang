@@ -421,34 +421,23 @@ const SO_ERROR: usize = 4
 const IPPROTO_TCP: usize = 6
 const TCP_NODELAY: usize = 1
 
-// A stream socket connected to `address`, waiting at most `timeoutMs`
-// (negative: as long as it takes): its descriptor (blocking, close on
-// exec), or -errno (ETIMEDOUT when the time ran out, ECONNREFUSED when
-// the host refused, ENETUNREACH at once when nothing can leave this
-// machine for the address).
-pub blocking(kernel) fn connect(address: *const Address, timeoutMs: isize) -> isize {
+// A stream socket whose connection to `address` begins: its descriptor
+// (it does not block, close on exec), or -errno when it failed at once
+// (ENETUNREACH when nothing can leave this machine for the address).
+// Made or failed is what a wait for writing says (std.net.poll, for many
+// at once), and connectResult which.
+pub fn connectBegin(address: *const Address) -> isize {
     if comptime builtin.os == builtin.Os.brixos {
         if address.*.family != Family.ipv4 { return EAFNOSUPPORT }
         const opened = brix.socketOpen(brix.SocketKind.STREAM)
         if opened < 0 { return EIO }
-        const handle = handleOf(opened)
         const to = socketAddress(address)
-        // The connection begins: made when the socket is writable; one
-        // that failed is writable too, and the socket's record says why.
-        const begun = brix.socketConnect(handle, &to)
+        // (One that failed is writable too, and the socket's record says
+        // why.)
+        const begun = brix.socketConnect(handleOf(opened), &to)
         if begun < 0 {
-            _ = brix.close(handle)
+            _ = brix.close(handleOf(opened))
             return if begun == -brix.Status.unreachable { ENETUNREACH } else { EIO }
-        }
-        if !waitFor(handle, brix.State.WRITABLE | brix.State.PEER_GONE, deadlineAfter(timeoutMs)) {
-            _ = brix.close(handle)
-            return ETIMEDOUT
-        }
-        var info: brix.SocketInfo = undefined
-        if brix.socketInfo(handle, &info) < 0 || info.pendingError != 0 || info.connected == 0 {
-            const why: isize = if info.pendingError != 0 { 0 - @intCast(isize, info.pendingError) } else { EIO }
-            _ = brix.close(handle)
-            return why
         }
         return opened
     }
@@ -463,29 +452,50 @@ pub blocking(kernel) fn connect(address: *const Address, timeoutMs: isize) -> is
         _ = socket.close(fd)
         return result
     }
-    if result == EINPROGRESS {
-        const ready = event.waitReady(fd, true, timeoutMs)
-        if ready == 0 {
-            _ = socket.close(fd)
-            return ETIMEDOUT
-        }
-        if ready < 0 {
-            _ = socket.close(fd)
-            return ready
-        }
-        var pending: u32 = 0
-        var size: u32 = 4
-        _ = socket.getOption(fd, socket.SOL_SOCKET, SO_ERROR, @intFromPtr(&pending), @intFromPtr(&size))
-        if pending != 0 {
-            _ = socket.close(fd)
-            return 0 - @intCast(isize, pending)
-        }
+    return fd
+}
+
+// What became of a connection begun, once its socket is writable: 0 when
+// it is made (it blocks from here on, and sends small pieces at once),
+// else -errno. The descriptor stays the caller's to close.
+pub fn connectResult(fd: isize) -> isize {
+    if comptime builtin.os == builtin.Os.brixos {
+        var info: brix.SocketInfo = undefined
+        if brix.socketInfo(handleOf(fd), &info) < 0 { return EIO }
+        if info.pendingError != 0 { return 0 - @intCast(isize, info.pendingError) }
+        return if info.connected == 0 { EIO } else { 0 }
     }
-    // Blocking from here on.
+    var pending: u32 = 0
+    var size: u32 = 4
+    _ = socket.getOption(fd, socket.SOL_SOCKET, SO_ERROR, @intFromPtr(&pending), @intFromPtr(&size))
+    if pending != 0 { return 0 - @intCast(isize, pending) }
     const flags = socket.getFlags(fd)
     if flags >= 0 { _ = socket.setFlags(fd, @bitCast(usize, flags) & ~socket.O_NONBLOCK) }
     var one: u32 = 1
     _ = socket.setOption(fd, IPPROTO_TCP, TCP_NODELAY, @intFromPtr(&one), 4)
+    return 0
+}
+
+// A stream socket connected to `address`, waiting at most `timeoutMs`
+// (negative: as long as it takes): its descriptor (blocking, close on
+// exec), or -errno (ETIMEDOUT when the time ran out, ECONNREFUSED when
+// the host refused, ENETUNREACH at once when nothing can leave this
+// machine for the address).
+pub blocking(kernel) fn connect(address: *const Address, timeoutMs: isize) -> isize {
+    const fd = connectBegin(address)
+    if fd < 0 { return fd }
+    var result: isize = 0
+    if comptime builtin.os == builtin.Os.brixos {
+        if !waitFor(handleOf(fd), brix.State.WRITABLE | brix.State.PEER_GONE, deadlineAfter(timeoutMs)) { result = ETIMEDOUT }
+    } else {
+        const ready = event.waitReady(fd, true, timeoutMs)
+        if ready <= 0 { result = if ready == 0 { ETIMEDOUT } else { ready } }
+    }
+    if result == 0 { result = connectResult(fd) }
+    if result < 0 {
+        close(fd)
+        return result
+    }
     return fd
 }
 
@@ -605,6 +615,32 @@ pub blocking(kernel) fn receive(fd: isize, into: [*]u8, room: usize) -> isize {
     }
     var got = socket.receive(fd, into, room, 0)
     while got == EINTR { got = socket.receive(fd, into, room, 0) }
+    return got
+}
+
+// As many of `data`'s bytes as the socket takes without waiting: how
+// many, EAGAIN when none, else -errno.
+pub fn sendNow(fd: isize, data: []const u8) -> isize {
+    if comptime builtin.os == builtin.Os.brixos {
+        const taken = brix.socketSend(handleOf(fd), data, null)
+        if taken == -brix.Status.would_block || taken == -brix.Status.interrupted { return EAGAIN }
+        return if taken < 0 { EIO } else { taken }
+    }
+    var now = socket.send(fd, data.pointer, data.length, socket.MSG_NOSIGNAL | socket.MSG_DONTWAIT)
+    while now == EINTR { now = socket.send(fd, data.pointer, data.length, socket.MSG_NOSIGNAL | socket.MSG_DONTWAIT) }
+    return now
+}
+
+// The bytes that are there, without waiting: how many, 0 when the peer
+// closed, EAGAIN when there are none, else -errno.
+pub fn receiveNow(fd: isize, into: [*]u8, room: usize) -> isize {
+    if comptime builtin.os == builtin.Os.brixos {
+        const taken = brix.socketReceive(handleOf(fd), into[0..room], null)
+        if taken == -brix.Status.would_block || taken == -brix.Status.interrupted { return EAGAIN }
+        return if taken < 0 { EIO } else { taken }
+    }
+    var got = socket.receive(fd, into, room, socket.MSG_DONTWAIT)
+    while got == EINTR { got = socket.receive(fd, into, room, socket.MSG_DONTWAIT) }
     return got
 }
 
