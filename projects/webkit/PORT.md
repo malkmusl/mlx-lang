@@ -1896,6 +1896,40 @@ Seeking resets the decoders, the demuxer's cursors (to the sync sample
 before the time) and the clock; a media source's seek waits for its
 buffers (`waitForTarget`) and re-enqueues from the time.
 
+### Crashes
+
+A fault on any of Voyager's threads is reported by std.crash
+(projects/voyager/library.mlx installs it): on standard error, and in
+`~/.local/state/mlx/crashes.log`. What stands between a fault and its
+report in this program:
+
+- **JavaScriptCore's handler** (WTF's Signals.cpp, for WebAssembly's
+  traps) is installed after std.crash's and called first for every
+  SIGSEGV. It hands on what is not its own, with every signal blocked,
+  and asks for no signal stack: mlxlibc's `sigaction` leaves the stack to
+  a handler that replaces one with it, and std.crash takes the signals
+  back at its first step, so that a fault inside the report is reported
+  too instead of ending the process.
+- **Every thread has a stack for its faults**, so that a recursion
+  without end is one: the main thread std.crash's, WebKit's, the GPU
+  driver's and every library's threads mlxlibc's (its pthreads, 8 MiB
+  and a guard page each unless they ask for another size), the decoders'
+  workers std.thread's.
+- **The order.** The reason, the registers and what the program was
+  doing are written first, then the frames: naming them takes seconds
+  with Voyager's symbols, and what ends the process meanwhile takes only
+  the names.
+- **A graphics driver keeps no frame pointers.** A fault in it is named
+  by its first frame, the library and the offset in it
+  (`libvulkan_radeon.so+0x...`); what called it may be missing.
+
+Voyager ends by `_exit` (engine.cpp's main) once the profile is written:
+exit()'s handlers and the static destructors would take apart pages, the
+graphics library and the driver under the threads that still use them.
+
+    tools/check_crash_silent.sh              # each way a fault went without a report
+    tools/check_voyager_players.sh [KIND...] # players made, sought and dropped while they decode
+
 ### One process first
 
 **Recommendation: the first runnable milestones embed WebCore in

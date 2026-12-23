@@ -1638,9 +1638,15 @@ int main(int argc, char** argv)
     long failed = voyager_run(&table, argc, arguments.mutableSpan().data());
     // (What the profile has pending written: local storage's changes.)
     MlxProfile::close();
-    if (failed) {
+    if (failed)
         fprintf(stderr, "voyager: no window, or its connection ended (is a Wayland compositor running? WAYLAND_DISPLAY)\n");
-        return 1;
-    }
-    return 0;
+    // The process ends here, not in exit(): its handlers and the static
+    // objects' destructors (the engine's pages, the graphics library's and
+    // the driver's own) would take apart what other threads still use,
+    // which run on until the process ends (a player's two, the decoders',
+    // the painting's, the driver's and its shader compiler's). Nothing is
+    // left to be written: the profile is, and std.ui's window said its last
+    // (the leak check's report, the diagnostics' files) as it closed.
+    fflush(nullptr);
+    _exit(failed ? 1 : 0);
 }
