@@ -77,6 +77,15 @@ pub const ComponentMap = struct {
     value: i32
 }
 
+// A checked operation's jump that waits for its function's cold end:
+// where its 32-bit distance is in the code, the source of the operation,
+// and the trap it was given.
+const TrapSite = struct {
+    fixup: usize
+    source: usize
+    stub: usize
+}
+
 pub const State = struct {
     enc: *encoder.Encoder
     lir: *lir_module.Lir
@@ -123,6 +132,15 @@ pub const State = struct {
     // An operation already done on memory with its load and store
     // (Memory.emitReadModifyWrite).
     arithmeticDone: usize
+    // The checked operations of the function being emitted whose jumps
+    // wait for its cold end (TrapSite; emitOverflowCheck, flushTrapSites).
+    trapSites: *vector.Vector
+    // --wide-overflow=report: a checked operation that overflows calls
+    // the program's mlxOverflowReport through the overflow thunk and goes
+    // on, where it would trap.
+    overflowReports: bool
+    // Whether a report's call was made (the thunk is emitted then).
+    overflowThunkUsed: bool
     // A load already done with the global address before it (mlx-cc's
     // irgen.loadGlobal).
     loadDone: usize
@@ -318,6 +336,9 @@ pub const State = struct {
             state.*.elementDone0 = lir_module.NONE
             state.*.elementDone1 = lir_module.NONE
             state.*.arithmeticDone = lir_module.NONE
+            state.*.trapSites = Self.createVector(alloc, @sizeOf(TrapSite), @alignOf(TrapSite), 64)
+            state.*.overflowReports = false
+            state.*.overflowThunkUsed = false
             state.*.loadDone = lir_module.NONE
             state.*.deferredTest = lir_module.NONE
             state.*.deferredTestValue = 0
@@ -701,7 +722,74 @@ pub const State = struct {
             if !state.*.keepBlockLabels { state.*.allocator.free(state.*.blockLabelStorage, state.*.blockLabelCapacity * BLOCK_LABEL_STRIDE, 1) }
         }
         Self.destroyVector(state, state.*.addrSlots)
+        Self.destroyVector(state, state.*.trapSites)
         unsafe { state.*.allocator.free(@ptrCast([*]u8, state), @sizeOf(Self), @alignOf(Self)) }
+    }
+
+    // The jump of a checked add, sub or mul (lir.isChecked) right after
+    // the operation that set the flags, nothing between them: jo for a
+    // signed one, jc for an unsigned one (a carry, a borrow, or the high
+    // half of mul's product), to a trap at the function's cold end that
+    // flushTrapSites emits and fills the jump's distance in for. Not
+    // taken in a program that does not overflow, and predicted so.
+    pub fn emitOverflowCheck(state: *Self, index: usize, instruction: lir_module.Inst) -> void {
+        if !lir_module.isChecked(instruction) { return }
+        encoder.emit2(state.*.enc, 0x0F, if instruction.flags & lir_module.FLAG_CHECKED_SIGNED != 0 { 0x80 } else { 0x82 })
+        const site = TrapSite.{ .fixup = encoder.pos(state.*.enc), .source = lir_module.sourceOf(state.*.lir, index), .stub = lir_module.NONE }
+        encoder.emit4(state.*.enc, 0, 0, 0, 0)
+        unsafe { const added = vector.Vector.appendAt(state.*.trapSites, @ptrCast([*]const u8, &site)) }
+        // (The jump is no label: what the flags and rax hold still holds
+        // where it is not taken.)
+    }
+
+    // The traps the function's checked operations jump to, after its
+    // code (the function ended in a return or a jump: nothing falls in
+    // here): one for each place of the source (the sites of one
+    // expression share theirs), so the line table says which line
+    // overflowed (lir.ColdMark), each an invalid opcode that names the
+    // reason (encoder.emitTrapReason). With overflowReports each site has
+    // its own: a call of the overflow thunk, which keeps every register,
+    // and a jump back to the instruction after the site's jump; the
+    // result is the wrapped one.
+    pub fn flushTrapSites(state: *Self) -> void {
+        const count = state.*.trapSites.*.length
+        var at: usize = 0
+        while at < count {
+            var site: *TrapSite = undefined
+            unsafe { site = @ptrCast(*TrapSite, vector.Vector.at(state.*.trapSites.*, at)) }
+            var stub = lir_module.NONE
+            if !state.*.overflowReports {
+                var before = at
+                var steps: usize = 0
+                while before > 0 && steps < 32 {
+                    before -= 1
+                    steps += 1
+                    var earlier: *TrapSite = undefined
+                    unsafe { earlier = @ptrCast(*TrapSite, vector.Vector.at(state.*.trapSites.*, before)) }
+                    if earlier.*.source == site.*.source {
+                        stub = earlier.*.stub
+                        break
+                    }
+                }
+            }
+            if stub == lir_module.NONE {
+                stub = encoder.pos(state.*.enc)
+                lir_module.addColdMark(state.*.lir, stub, site.*.source)
+                if state.*.overflowReports {
+                    Self.emitReportStub(state, site.*.fixup + 4)
+                } else {
+                    encoder.emitTrapReason(state.*.enc, lir_module.TRAP_OVERFLOW)
+                }
+            }
+            site.*.stub = stub
+            encoder.patch32(state.*.enc, site.*.fixup, @intCast(i32, @intCast(i64, stub) - @intCast(i64, site.*.fixup + 4)))
+            at += 1
+        }
+        state.*.trapSites.*.length = 0
+    }
+
+    fn emitReportStub(state: *Self, back: usize) -> void {
+        encoder.emitTrapReason(state.*.enc, lir_module.TRAP_OVERFLOW)
     }
 
     fn destroyVector(state: *Self, value: *vector.Vector) -> void {

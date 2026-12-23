@@ -449,6 +449,10 @@ pub const LirBuilder = struct {
     inlineMissCount: usize
     optimizationLevel: u8
     runtimeSafety: bool
+    // What a checked + - * or unary - of an integer of 64 bits or wider
+    // does on overflow where runtimeSafety is on (WIDE_WRAP, WIDE_TRAP,
+    // WIDE_REPORT; the driver's --wide-overflow).
+    wideOverflow: u8
     currentGenericInstance: usize
     // Errors semantic analysis said of bodies read for the lowering
     // (readInstanceBody), and the aggregate whose methods were last seen
@@ -594,6 +598,7 @@ pub fn init(
             .inlineMissCount = 0,
             .optimizationLevel = optimization_level,
             .runtimeSafety = runtime_safety,
+            .wideOverflow = WIDE_WRAP,
             .currentGenericInstance = lir.NONE,
             .instanceErrors = 0,
             .readOwner = lir.NONE,
@@ -622,6 +627,17 @@ pub fn init(
 // half): there such a table is built where it is used.
 pub fn setStaticAddresses(builder: *LirBuilder, enabled: bool) -> void {
     builder.*.staticAddresses = enabled
+}
+
+// --wide-overflow: nothing (the result wraps, as it always did), the
+// trap the narrower integers' overflow is, or a report and the wrapped
+// result.
+pub const WIDE_WRAP: u8 = 0
+pub const WIDE_TRAP: u8 = 1
+pub const WIDE_REPORT: u8 = 2
+
+pub fn setWideOverflow(builder: *LirBuilder, mode: u8) -> void {
+    builder.*.wideOverflow = mode
 }
 
 pub fn setArenaRegisters(builder: *LirBuilder, enabled: bool) -> void {
@@ -3667,7 +3683,9 @@ fn isMainName(pointer: [*]const u8, length: usize) -> bool {
 }
 
 fn typeWordCount(builder: *LirBuilder, type_id: usize) -> usize {
-    if type_id == 0 { return 1 }
+    // (No type, or a value that has none: one word. Store.get of lir.NONE
+    // is an address before the store's types.)
+    if type_id == 0 || type_id == lir.NONE { return 1 }
     const value = types_store.Store.get(builder.*.typeStore, type_id)
     if value.*.kind == types_store.Kind.slice { return 2 }
     // An integer wider than a word: its words, the low one first.
@@ -7547,13 +7565,25 @@ fn emitComparison(builder: *LirBuilder, predicate: lir.CmpPredicate, lhs: usize,
 }
 
 fn emitTrapIf(builder: *LirBuilder, condition: usize) -> void {
+    emitTrapFor(builder, condition, lir.NONE)
+}
+
+// A failed arithmetic check's trap: it says that it is one
+// (lir.TRAP_OVERFLOW), and the crash report says "integer overflow".
+fn emitOverflowTrapIf(builder: *LirBuilder, condition: usize) -> void {
+    emitTrapFor(builder, condition, lir.TRAP_OVERFLOW)
+}
+
+fn emitTrapFor(builder: *LirBuilder, condition: usize, reason: usize) -> void {
     const trap_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     const continue_block = builder.*.blockCounter
     builder.*.blockCounter += 1
     lir.addInst(builder.*.lir, lir.condBranch(condition, trap_block, continue_block))
     lir.addInst(builder.*.lir, lir.blockLabelInst(trap_block))
-    lir.addInst(builder.*.lir, lir.initInst(lir.Opcode.unreachable_inst, lir.NONE))
+    var trap = lir.initInst(lir.Opcode.unreachable_inst, lir.NONE)
+    trap.arg0 = reason
+    lir.addInst(builder.*.lir, trap)
     lir.addInst(builder.*.lir, lir.blockLabelInst(continue_block))
 }
 
@@ -7612,12 +7642,31 @@ fn wrapInteger(builder: *LirBuilder, value: usize, type_id: usize) -> usize {
 // product of types wider than 32 bits may not fit the register at all:
 // it is also checked by dividing it by one factor (wrappedProduct).
 // (tests/524_narrow_overflow_runtime.mlx, tests/run_narrow_overflow.sh.)
+//
+// An integer of 64 bits fills the register: nothing above it tells an
+// overflow, the processor's flags do. A checked + - * of one is the
+// plain instruction marked checked (lir.FLAG_CHECKED_SIGNED or
+// _UNSIGNED), and the backend jumps on the flags right after it to a
+// trap at the function's cold end (or, --wide-overflow=report, to a
+// report after which the wrapped result is used). Only where the
+// run-time checks are on and --wide-overflow is not wrap; then a signed
+// / of the smallest value by -1, which the processor faults on, traps
+// before it as an overflow does. (tests/791_wide_overflow_runtime.mlx,
+// tests/run_wide_overflow.sh.)
 fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opcode, lhs: usize, rhs: usize, type_id: usize) -> usize {
-    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, rhs))
     const wrapping = kind == lexer.Kind.plus_percent || kind == lexer.Kind.minus_percent || kind == lexer.Kind.asterisk_percent
+    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
+    if !wrapping && !saturating && checksWide(builder, type_id) {
+        if opcode == lir.Opcode.add || opcode == lir.Opcode.sub || opcode == lir.Opcode.mul {
+            var checked = lir.binary(opcode, type_id, lhs, rhs)
+            checked.flags = if isSignedIntegerType(builder, type_id) { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED }
+            return lir.addInst(builder.*.lir, checked)
+        }
+        if opcode == lir.Opcode.div && builder.*.wideOverflow == WIDE_TRAP { checkSmallestQuotient(builder, lhs, rhs, type_id) }
+    }
+    const raw = lir.addInst(builder.*.lir, lir.binary(opcode, type_id, lhs, rhs))
     if wrapping { return wrapInteger(builder, raw, type_id) }
 
-    const saturating = kind == lexer.Kind.plus_pipe || kind == lexer.Kind.minus_pipe || kind == lexer.Kind.asterisk_pipe
     const bits = integerBitWidth(builder, type_id)
     if !isIntegerKind(builder, type_id) { return raw }
     if bits >= 64 {
@@ -7641,11 +7690,36 @@ fn emitArithmeticPolicy(builder: *LirBuilder, kind: lexer.Kind, opcode: lir.Opco
     }
     if overflow == lir.NONE { return raw }
     if !saturating {
-        if builder.*.runtimeSafety { emitTrapIf(builder, overflow) }
+        if builder.*.runtimeSafety { emitOverflowTrapIf(builder, overflow) }
         return raw
     }
     const bound = if opcode == lir.Opcode.sub { lir.addInst(builder.*.lir, lir.constI(type_id, 0)) } else { max }
     return selectInteger(builder, overflow, raw, bound)
+}
+
+// Whether a checked operation of `type_id` is one of a 64-bit integer
+// that is checked at run time: the checks on, --wide-overflow not wrap.
+fn checksWide(builder: *LirBuilder, type_id: usize) -> bool {
+    if !builder.*.runtimeSafety || builder.*.wideOverflow == WIDE_WRAP { return false }
+    return isIntegerKind(builder, type_id) && integerBitWidth(builder, type_id) == 64
+}
+
+// Before a signed 64-bit division: the smallest value divided by -1 is
+// one more than the largest (and faults in the processor's idiv): the
+// overflow's trap.
+fn checkSmallestQuotient(builder: *LirBuilder, lhs: usize, rhs: usize, type_id: usize) -> void {
+    if !isSignedIntegerType(builder, type_id) { return }
+    // (A constant divisor other than -1, a constant dividend other than
+    // the smallest value: nothing to check.)
+    const divisor = lir.getInst(builder.*.lir, rhs)
+    if divisor.opcode == lir.Opcode.const_i && divisor.arg0 != 18446744073709551615 { return }
+    const dividend = lir.getInst(builder.*.lir, lhs)
+    if dividend.opcode == lir.Opcode.const_i && dividend.arg0 != 9223372036854775808 { return }
+    const smallest = lir.addInst(builder.*.lir, lir.constI(type_id, 9223372036854775808))
+    const minus_one = lir.addInst(builder.*.lir, lir.constI(type_id, 18446744073709551615))
+    const is_smallest = emitComparison(builder, lir.CmpPredicate.eq, lhs, smallest)
+    const by_minus_one = emitComparison(builder, lir.CmpPredicate.eq, rhs, minus_one)
+    emitOverflowTrapIf(builder, lir.addInst(builder.*.lir, lir.binary(lir.Opcode.bit_and, lir.NONE, is_smallest, by_minus_one)))
 }
 
 // The result of a checked or saturating operation on a signed type
@@ -7671,7 +7745,7 @@ fn checkSignedResult(builder: *LirBuilder, opcode: lir.Opcode, lhs: usize, rhs: 
         side = lhs
     }
     if !saturating {
-        emitTrapIf(builder, overflow)
+        emitOverflowTrapIf(builder, overflow)
         return raw
     }
     // The largest value, or past it the smallest: the largest with every
@@ -7793,9 +7867,13 @@ fn shiftedOut(builder: *LirBuilder, lhs: usize, count: usize, raw: usize, type_i
 // checked as that subtraction is (emitArithmeticPolicy): it overflows for
 // the smallest value of a signed type and for every value but 0 of an
 // unsigned one; `0 -% x` wraps.
+// Of a 64-bit integer (checksWide) it is that subtraction marked checked:
+// 0 - x borrows for every unsigned x but 0, and overflows as a signed
+// subtraction for the smallest value alone.
 fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id: usize) -> usize {
     const bits = integerBitWidth(builder, type_id)
-    if !isIntegerKind(builder, type_id) || bits >= 64 || !builder.*.runtimeSafety { return negated }
+    if !isIntegerKind(builder, type_id) || bits > 64 || !builder.*.runtimeSafety { return negated }
+    if bits == 64 && !checksWide(builder, type_id) { return negated }
     const signed = isSignedIntegerType(builder, type_id)
     // A constant whose negation fits (a negative literal, 0 - 5): nothing
     // to check.
@@ -7804,13 +7882,20 @@ fn checkNegation(builder: *LirBuilder, operand: usize, negated: usize, type_id: 
         if !signed && operand_inst.arg0 == 0 { return negated }
         const largest = @bitCast(isize, integerMask(builder, type_id) >> 1)
         const value = @bitCast(isize, operand_inst.arg0)
-        if signed && value >= 0 - largest && value <= largest { return negated }
+        if signed && value >= 0 -% largest && value <= largest { return negated }
+    }
+    if bits == 64 {
+        const subtraction = lir.instAt(builder.*.lir, negated)
+        if subtraction.*.opcode == lir.Opcode.sub && subtraction.*.arg1 == operand {
+            subtraction.*.flags = subtraction.*.flags | (if signed { lir.FLAG_CHECKED_SIGNED } else { lir.FLAG_CHECKED_UNSIGNED })
+        }
+        return negated
     }
     if signed {
-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
+        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, negated, extendedAs(builder, negated, type_id)))
     } else {
         const zero = lir.addInst(builder.*.lir, lir.constI(type_id, 0))
-        emitTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
+        emitOverflowTrapIf(builder, emitComparison(builder, lir.CmpPredicate.ne, operand, zero))
     }
     return negated
 }
