@@ -17,10 +17,12 @@
 //   2 the triangles of the topology (VGT_PRIMITIVE_TYPE: a list, or a
 //     strip whose triangle i is the vertices i, i + 1 + i % 2, i + 2 - i % 2,
 //     or a fan whose triangle i is i + 1, i + 2, 0, the first one
-//     provoking); a triangle that would need clipping (a
-//     vertex with w <= 0, z outside 0 to w (DX_CLIP_SPACE_DEF), or x, y
-//     outside the guard band PA_CL_GB_*_CLIP_ADJ) is refused: the clipper
-//     is not modelled at this stage;
+//     provoking); a triangle with a vertex outside the clipper's volume (z
+//     from 0 to w, DX_CLIP_SPACE_DEF, and x, y within the guard band
+//     PA_CL_GB_*_CLIP_ADJ) is cut at the volume's planes, before the
+//     division, and what is left drawn as a fan of its corners, each with
+//     the shares of the three vertices it lies at, which the pixels' I and
+//     J are interpolated from (clipTriangle);
 //   3 the viewport transform (PA_CL_VPORT_*: x * scale + offset after the
 //     division by w, PA_CL_VTE_CNTL as RADV writes it), the position
 //     snapped to 1/256 of a pixel rounding to even (PA_SU_VTX_CNTL), the
@@ -112,7 +114,9 @@ pub const Host = struct {
 
 // What of a draw the model does not take (Host.unknown's first number).
 pub const Unknown = struct {
-    // A vertex needs the clipper (detail: the vertex's number).
+    // A vertex the clipper has no place for: no number, on w = 0 after it,
+    // past what the rasteriser holds, or cut with an input interpolated
+    // without perspective (detail: the vertex's number).
     pub const CLIP: u64 = 1
     // The vertex shader's exports are not what SPI_VS_OUT_CONFIG and
     // SPI_SHADER_POS_FORMAT say (detail: the target).
@@ -584,10 +588,10 @@ fn fixedState() -> bool {
     if !within(gp.PA_SC_MODE_CNTL_0, gp.PA_SC_MODE_CNTL_0__VPORT_SCISSOR_ENABLE, &mode0) { return false }
     if !depthState() { return false }
     // The clipper: Vulkan's clip space (z from 0 to w), no user planes or
-    // distances, the clipper on (the model refuses what it would clip).
+    // distances, the clipper on.
     var clip: u32 = 0
     if !read(gp.PA_CL_CLIP_CNTL, &clip) { return false }
-    const clipKnown = gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF | gp.PA_CL_CLIP_CNTL__DX_LINEAR_ATTR_CLIP_ENA | gp.PA_CL_CLIP_CNTL__ZCLIP_NEAR_DISABLE | gp.PA_CL_CLIP_CNTL__ZCLIP_FAR_DISABLE
+    const clipKnown = gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF | gp.PA_CL_CLIP_CNTL__DX_LINEAR_ATTR_CLIP_ENA
     if (clip & ~clipKnown) != 0 || (clip & gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF) == 0 { return refuse(gp.PA_CL_CLIP_CNTL, clip) }
     const pointSize = gp.PA_CL_VS_OUT_CNTL__USE_VTX_POINT_SIZE | gp.PA_CL_VS_OUT_CNTL__VS_OUT_MISC_VEC_ENA
     if !expect(gp.PA_CL_VS_OUT_CNTL, if vsPointSize { pointSize } else { 0 }) { return false }
@@ -782,24 +786,103 @@ fn roundEven(x: f64) -> i64 {
     return n
 }
 
-// A vertex's window position in 1/256 of a pixel, its depth and 1/w; false when it
-// would need the clipper.
-fn windowOf(vertex: usize, x: *i64, y: *i64, z: *f64, inverseW: *f64) -> bool {
-    const cx = floatOf(positions[vertex * 4])
-    const cy = floatOf(positions[vertex * 4 + 1])
-    const cz = floatOf(positions[vertex * 4 + 2])
-    const cw = floatOf(positions[vertex * 4 + 3])
-    if !(cw > 0.0) || !(cz >= 0.0) || !(cz <= cw) { return unknown(Unknown.CLIP, @intCast(u64, vertex)) }
-    const xd = cx / cw
-    const yd = cy / cw
-    if !(xd >= -horizontalBand) || !(xd <= horizontalBand) || !(yd >= -verticalBand) || !(yd <= verticalBand) { return unknown(Unknown.CLIP, @intCast(u64, vertex)) }
-    const xw = xd * xScale + xOffset
-    const yw = yd * yScale + yOffset
+// A corner of what is drawn: a place in clip space and the shares of the
+// triangle's three vertices there (one of the vertices: 1 of itself).
+const Corner = struct {
+    x: f64
+    y: f64
+    z: f64
+    w: f64
+    share: [3]f64
+}
+
+fn cornerOf(vertex: usize, which: usize) -> Corner {
+    var share = [3]f64{ 0.0, 0.0, 0.0 }
+    share[which] = 1.0
+    return Corner.{ .x = floatOf(positions[vertex * 4]), .y = floatOf(positions[vertex * 4 + 1]), .z = floatOf(positions[vertex * 4 + 2]), .w = floatOf(positions[vertex * 4 + 3]), .share = share }
+}
+
+// The clipper's planes: near and far (z from 0 to w), and the guard band's
+// four sides.
+const PLANES: usize = 6
+// The most corners a triangle cut at each of them once has.
+const MOST_CORNERS: usize = 3 + PLANES
+
+// How far a corner is inside a plane; outside when it is below 0.
+fn insideOf(plane: usize, c: *const Corner) -> f64 {
+    if plane == 0 { return c.*.z }
+    if plane == 1 { return c.*.w - c.*.z }
+    if plane == 2 { return horizontalBand * c.*.w + c.*.x }
+    if plane == 3 { return horizontalBand * c.*.w - c.*.x }
+    if plane == 4 { return verticalBand * c.*.w + c.*.y }
+    return verticalBand * c.*.w - c.*.y
+}
+
+// The corner where the edge from a to b meets the plane they are at `da`
+// and `db` of (of different signs).
+fn between(a: *const Corner, b: *const Corner, da: f64, db: f64) -> Corner {
+    const t = da / (da - db)
+    var made: Corner = undefined
+    made.x = a.*.x + (b.*.x - a.*.x) * t
+    made.y = a.*.y + (b.*.y - a.*.y) * t
+    made.z = a.*.z + (b.*.z - a.*.z) * t
+    made.w = a.*.w + (b.*.w - a.*.w) * t
+    var k: usize = 0
+    while k < 3 {
+        made.share[k] = a.*.share[k] + (b.*.share[k] - a.*.share[k]) * t
+        k += 1
+    }
+    return made
+}
+
+// Cuts the three corners of a triangle at every plane: how many are left
+// (0: nothing of it is in the volume), in the order they were.
+fn clipTriangle(corners: *[MOST_CORNERS]Corner) -> usize {
+    var count: usize = 3
+    var plane: usize = 0
+    while plane < PLANES && count > 0 {
+        var kept: [MOST_CORNERS]Corner = undefined
+        var left: usize = 0
+        var k: usize = 0
+        while k < count {
+            const from = &corners.*[k]
+            const to = &corners.*[(k + 1) % count]
+            const da = insideOf(plane, from)
+            const db = insideOf(plane, to)
+            if da >= 0.0 {
+                kept[left] = from.*
+                left += 1
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                // (always from the corner inside, so that two triangles
+                // that share the edge get the same corner of it)
+                kept[left] = if da >= 0.0 { between(from, to, da, db) } else { between(to, from, db, da) }
+                left += 1
+            }
+            k += 1
+        }
+        k = 0
+        while k < left {
+            corners.*[k] = kept[k]
+            k += 1
+        }
+        count = left
+        plane += 1
+    }
+    return count
+}
+
+// A corner's window position in 1/256 of a pixel, its depth and 1/w; false
+// when it has none (`vertex`: the triangle's first, for the report).
+fn windowOf(vertex: usize, c: *const Corner, x: *i64, y: *i64, z: *f64, inverseW: *f64) -> bool {
+    if !(c.*.w > 0.0) { return unknown(Unknown.CLIP, @intCast(u64, vertex)) }
+    const xw = c.*.x / c.*.w * xScale + xOffset
+    const yw = c.*.y / c.*.w * yScale + yOffset
     if !(xw > -32768.0) || !(xw < 32768.0) || !(yw > -32768.0) || !(yw < 32768.0) { return unknown(Unknown.CLIP, @intCast(u64, vertex)) }
     x.* = roundEven(xw * 256.0)
     y.* = roundEven(yw * 256.0)
-    z.* = cz / cw * ds.scale + ds.offset
-    inverseW.* = 1.0 / cw
+    z.* = c.*.z / c.*.w * ds.scale + ds.offset
+    inverseW.* = 1.0 / c.*.w
     return true
 }
 
@@ -1074,18 +1157,48 @@ fn biasOf(x: *const [3]i64, y: *const [3]i64, z: *const [3]f64, twice: i64) -> f
     return bias
 }
 
-// One triangle of the vertices a, b, c (a provoking).
+// One triangle of the vertices a, b, c (a provoking), cut where it leaves
+// the clipper's volume.
 fn triangle(a: usize, b: usize, c: usize) -> bool {
+    var corners: [MOST_CORNERS]Corner = undefined
+    corners[0] = cornerOf(a, 0)
+    corners[1] = cornerOf(b, 1)
+    corners[2] = cornerOf(c, 2)
+    var outside = false
+    var k: usize = 0
+    while k < 3 {
+        var plane: usize = 0
+        while plane < PLANES {
+            const at = insideOf(plane, &corners[k])
+            if at != at { return unknown(Unknown.CLIP, @intCast(u64, a)) }
+            if at < 0.0 { outside = true }
+            plane += 1
+        }
+        k += 1
+    }
+    primitiveWords(a, b, c)
+    if !outside { return corneredTriangle(a, &corners[0], &corners[1], &corners[2]) }
+    const count = clipTriangle(&corners)
+    // (what is interpolated straight over the window has no value at a
+    // vertex behind the eye)
+    if count != 0 && (inputs & gp.SPI_PS_INPUT_ENA__LINEAR_CENTER_ENA) != 0 { return unknown(Unknown.CLIP, @intCast(u64, a)) }
+    k = 2
+    while k < count {
+        if !corneredTriangle(a, &corners[0], &corners[k - 1], &corners[k]) { return false }
+        k += 1
+    }
+    return true
+}
+
+// The triangle of three corners, of the vertices primitiveWords was told
+// (`vertex`: the first of them, for the report).
+fn corneredTriangle(vertex: usize, first: *const Corner, second: *const Corner, third: *const Corner) -> bool {
     var x: [3]i64 = undefined
     var y: [3]i64 = undefined
     var z: [3]f64 = undefined
     var q: [3]f64 = undefined
-    const vertices = [3]usize{ a, b, c }
+    if !windowOf(vertex, first, &x[0], &y[0], &z[0], &q[0]) || !windowOf(vertex, second, &x[1], &y[1], &z[1], &q[1]) || !windowOf(vertex, third, &x[2], &y[2], &z[2], &q[2]) { return false }
     var k: usize = 0
-    while k < 3 {
-        if !windowOf(vertices[k], &x[k], &y[k], &z[k], &q[k]) { return false }
-        k += 1
-    }
     // twice the signed area by the shoelace sum: Vulkan's area a is minus
     // half of it (y grows downwards); a positive a is counter-clockwise
     const twice = edge(x[0], y[0], x[1], y[1], x[2], y[2])
@@ -1104,7 +1217,6 @@ fn triangle(a: usize, b: usize, c: usize) -> bool {
         ox[2] = x[1]
         oy[2] = y[1]
     }
-    primitiveWords(a, b, c)
     // the pixels whose centres the bounding box holds, within the scissors
     var x0 = (min3(x[0], x[1], x[2]) - 128) >> 8
     var x1 = (max3(x[0], x[1], x[2]) + 128 + 255) >> 8
@@ -1156,8 +1268,8 @@ fn triangle(a: usize, b: usize, c: usize) -> bool {
                     const p1 = l1 / area * q[1]
                     const p2 = l2 / area * q[2]
                     const sum = p0 + p1 + p2
-                    waveIJ[gathered] = floatBits(p1 / sum)
-                    waveIJ[wave.LANES + gathered] = floatBits(p2 / sum)
+                    waveIJ[gathered] = floatBits((p0 * first.*.share[1] + p1 * second.*.share[1] + p2 * third.*.share[1]) / sum)
+                    waveIJ[wave.LANES + gathered] = floatBits((p0 * first.*.share[2] + p1 * second.*.share[2] + p2 * third.*.share[2]) / sum)
                     waveLinear[gathered] = floatBits(l1 / area)
                     waveLinear[wave.LANES + gathered] = floatBits(l2 / area)
                     pixelW[gathered] = 1.0 / sum
