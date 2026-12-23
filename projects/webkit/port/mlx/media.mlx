@@ -19,10 +19,13 @@ const hevcdecode = @import("std.h265.decode")
 const vkvideo = @import("std.vulkan.video")
 const loader = @import("std.vulkan.loader")
 const environment_module = @import("./environment.mlx")
+const sync = @import("std.sync.word")
+const vk = @import("std.vulkan")
 extern("c") fn malloc(size: usize) -> usize
 extern("c") fn free(address: usize) -> void
 extern("c") fn getenv(name: [*]const u8) -> usize
 extern("c") fn setenv(name: [*]const u8, value: [*]const u8, overwrite: i32) -> i32
+extern("c") fn unsetenv(name: [*]const u8) -> i32
 
 const CODEC_H264: u32 = 1
 const CODEC_H265: u32 = 2
@@ -443,12 +446,9 @@ const KIND_CPU: u32 = 2
 
 const VideoDecoder = struct {
     kind: u32
-    driver: loader.Driver
-    context: gpu.Context
+    // The GPU's decoder, a session of its own on the players' one device
+    // (`card`, under its lock).
     decoder: *gvideo.Decoder
-    // The process's environment, for the loader (VK_DRIVER_FILES, the
-    // XDG directories).
-    environment: environment_module.Vector
     // The CPU's decoder (std.h264.decode's pool of threads) and what its
     // frames are read with: the visible part of the picture and the
     // colour conversion.
@@ -511,46 +511,144 @@ pub fn videoOpen() -> usize {
     return 0
 }
 
-// The GPU's H.264 decoder (the first Vulkan driver whose device has
-// one). RADV offers UVD's decoder (the RX 580's generation) only when
-// asked, as experimental: it is asked here (RADV_EXPERIMENTAL=
-// video_decode, RADV_PERFTEST=video_decode before Mesa 26) unless the
-// environment sets those variables itself; VCN's decoder and other
-// drivers' ignore them.
+// The GPU's device all the process's players decode on: the driver, its
+// instance and the device opened by the first of them and kept for the
+// next (opening them reads the driver's shader caches and starts its
+// threads, at every player before). A device takes one thread at a time
+// (its queues and std.gpu's one command buffer): each decode and each
+// frame read back holds `cardWord`, which costs nothing, the card has
+// one decoder. A Vulkan call that failed may be the device lost:
+// `broken`, no player joins it any more, and once those on it have ended
+// it is closed and the next opens another.
+const CARD_UNTRIED: u32 = 0
+const CARD_OPEN: u32 = 1
+// No device decodes video: it is not asked for again.
+const CARD_NONE: u32 = 2
+
+const Card = struct {
+    state: u32
+    // The players' decoders on it.
+    players: u32
+    broken: bool
+    // The driver's device is one of RADV's (tryCard, also when it has no
+    // decoder).
+    radv: bool
+    driver: loader.Driver
+    context: gpu.Context
+    // The process's environment, for the loader (VK_DRIVER_FILES, the
+    // XDG directories).
+    environment: environment_module.Vector
+}
+
+var cardWord: @shared(u32) = 0
+var card: Card = undefined // (under cardWord; its state says what of it there is)
+var cardKnown: bool = false // (under cardWord)
+
+// The GPU's decoder for a player: its H.264 or H.265 session on the
+// players' device, opened by the first.
 fn openGpu(v: *VideoDecoder) -> bool {
+    sync.lockWord(&cardWord)
+    if !cardKnown {
+        card.state = CARD_UNTRIED
+        card.players = 0
+        card.broken = false
+        cardKnown = true
+    }
+    if card.state == CARD_UNTRIED { card.state = if openCard() { CARD_OPEN } else { CARD_NONE } }
+    var opened = false
+    if card.state == CARD_OPEN && !card.broken {
+        const decoder = gvideo.create(&card.context, allocator())
+        if decoder != null {
+            v.*.decoder = decoder.?
+            card.players += 1
+            opened = true
+        }
+    }
+    sync.unlockWord(&cardWord)
+    return opened
+}
+
+// The first Vulkan driver whose device decodes video. RADV offers UVD's
+// decoder (the RX 580's generation) only when asked, as experimental:
+// by RADV_EXPERIMENTAL=video_decode, which the other drivers ignore and
+// VCN's decoder does not need, and before Mesa 26, which warns of it at
+// every start, by RADV_PERFTEST=video_decode: that one only where the
+// new name brought no decoder, and for this one start of the driver. The
+// variables the environment sets itself stay as they are.
+fn openCard() -> bool {
     _ = setenv("RADV_EXPERIMENTAL\x00".pointer, "video_decode\x00".pointer, 0)
+    if tryCard() { return true }
+    if !card.radv || getenv("RADV_PERFTEST\x00".pointer) != 0 { return false }
     _ = setenv("RADV_PERFTEST\x00".pointer, "video_decode\x00".pointer, 0)
-    if !environment_module.read(&v.*.environment) { return false }
-    if loader.openFirstDriver(&v.*.driver, environment_module.arguments(&v.*.environment), allocator()) != loader.Status.ok {
-        environment_module.release(&v.*.environment)
+    const opened = tryCard()
+    _ = unsetenv("RADV_PERFTEST\x00".pointer)
+    return opened
+}
+
+fn tryCard() -> bool {
+    card.radv = false
+    if !environment_module.read(&card.environment) { return false }
+    if loader.openFirstDriver(&card.driver, environment_module.arguments(&card.environment), allocator()) != loader.Status.ok {
+        environment_module.release(&card.environment)
         return false
     }
     var options = gpu.defaultOptions("Voyager\x00".pointer)
     options.wantVideo = true
-    if gpu.open(&v.*.context, v.*.driver, &options, allocator()) != gpu.Status.ok {
-        loader.closeDriver(&v.*.driver)
-        environment_module.release(&v.*.environment)
+    if gpu.open(&card.context, card.driver, &options, allocator()) != gpu.Status.ok {
+        loader.closeDriver(&card.driver)
+        environment_module.release(&card.environment)
         return false
     }
-    const decoder = gvideo.create(&v.*.context, allocator())
-    if decoder == null {
-        gpu.close(&v.*.context)
-        loader.closeDriver(&v.*.driver)
-        environment_module.release(&v.*.environment)
-        return false
+    // ("AMD Radeon RX 580 Series (RADV POLARIS10)".)
+    card.radv = std.text.contains(unsafe { std.text.cString(gpu.deviceName(&card.context)) }, "RADV")
+    if gvideo.supported(&card.context) || gvideo.supportedH265(&card.context) { return true }
+    closeCard()
+    return false
+}
+
+fn closeCard() -> void {
+    gpu.close(&card.context)
+    loader.closeDriver(&card.driver)
+    environment_module.release(&card.environment)
+}
+
+// A player's decoder ends: its session and its nv12 kernel (which
+// gvideo.destroy leaves to the device's end), then the device when it
+// was found broken and this was its last player.
+fn closeGpu(v: *VideoDecoder) -> void {
+    sync.lockWord(&cardWord)
+    const context = &card.context
+    _ = vk.deviceWaitIdle(context.*.commands, context.*.device)
+    if v.*.decoder.*.kernelReady {
+        const kernel = &v.*.decoder.*.kernel
+        vk.destroyPipeline(context.*.commands, context.*.device, kernel.*.pipeline, null)
+        vk.destroyPipelineLayout(context.*.commands, context.*.device, kernel.*.pipelineLayout, null)
+        vk.destroyDescriptorSetLayout(context.*.commands, context.*.device, kernel.*.setLayout, null)
+        vk.destroyShaderModule(context.*.commands, context.*.device, kernel.*.module, null)
+        v.*.decoder.*.kernelReady = false
     }
-    v.*.decoder = decoder.?
-    return true
+    gvideo.destroy(v.*.decoder)
+    card.players -= 1
+    if card.players == 0 && card.broken {
+        closeCard()
+        card.broken = false
+        card.state = CARD_UNTRIED
+    }
+    sync.unlockWord(&cardWord)
+}
+
+// What a decode on the card answered, the card let go again.
+fn cardAnswered(status: gvideo.Status) -> gvideo.Status {
+    if status == gvideo.Status.failed { card.broken = true }
+    sync.unlockWord(&cardWord)
+    return status
 }
 
 pub fn videoClose(address: usize) -> void {
     if address == 0 { return }
     const v = videoAt(address)
     if v.*.kind == KIND_GPU {
-        gvideo.destroy(v.*.decoder)
-        gpu.close(&v.*.context)
-        loader.closeDriver(&v.*.driver)
-        environment_module.release(&v.*.environment)
+        closeGpu(v)
     } else if v.*.kind == KIND_CPU {
         hdecode.destroyPool(v.*.cpu)
     }
@@ -625,9 +723,10 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
     const v = videoAt(address)
     if isHevc(h264Address) {
         // The GPU's decoder when it takes H.265, else the CPU's.
-        if v.*.kind == KIND_GPU && v.*.gpuHevc == 0 { v.*.gpuHevc = if gvideo.supportedH265(&v.*.context) { 1 } else { 2 } }
+        if v.*.kind == KIND_GPU && v.*.gpuHevc == 0 { v.*.gpuHevc = if gvideo.supportedH265(v.*.decoder.*.context) { 1 } else { 2 } }
         if v.*.kind == KIND_GPU && v.*.gpuHevc == 1 {
-            const status = gvideo.decodeH265(v.*.decoder, h265At(h264Address), data)
+            sync.lockWord(&cardWord)
+            const status = cardAnswered(gvideo.decodeH265(v.*.decoder, h265At(h264Address), data))
             if status != gvideo.Status.unsupported {
                 v.*.hevcOnCpu = false
                 return videoStatus(status)
@@ -651,7 +750,10 @@ pub fn videoDecode(address: usize, h264Address: usize, bytes: usize) -> u32 {
         if status == h265.Status.corrupt { return OK }
         return h265Status(status)
     }
-    if v.*.kind == KIND_GPU { return videoStatus(gvideo.decode(v.*.decoder, h264At(h264Address), data)) }
+    if v.*.kind == KIND_GPU {
+        sync.lockWord(&cardWord)
+        return videoStatus(cardAnswered(gvideo.decode(v.*.decoder, h264At(h264Address), data)))
+    }
     const h = h264At(h264Address)
     const status = hdecode.submit(v.*.cpu, h, data)
     cpuPictureFormat(v, h)
@@ -775,8 +877,10 @@ pub fn videoReadFrame(address: usize, slot: u32, out: usize, stride: usize) -> u
         gvideo.convertI420(&v.*.conversion, luma, lumaStride, &planes.cb[chromaAt], &planes.cr[chromaAt], chromaStride, @intCast(usize, v.*.width), @intCast(usize, v.*.height), pixels, stride)
         return 1
     }
-    if !gvideo.readFrame(v.*.decoder, @intCast(usize, slot), pixels, stride) { return 0 }
-    return 1
+    sync.lockWord(&cardWord)
+    const read = gvideo.readFrame(v.*.decoder, @intCast(usize, slot), pixels, stride)
+    sync.unlockWord(&cardWord)
+    return if read { 1 } else { 0 }
 }
 
 // ---- Sound ----

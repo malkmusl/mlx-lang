@@ -1764,10 +1764,16 @@ GPU's video decoder (`mlxweb_video_*`: std.gpu.video over
 std.vulkan's VK_KHR_video_decode_h264, on the first driver whose device
 has a video decode queue; RADV's UVD on the RX 580, which RADV
 offers only with `RADV_EXPERIMENTAL=video_decode` in the environment,
-`RADV_PERFTEST=video_decode` in Mesa before 26, as UVD's decoding stays
-experimental there: the player sets both before it opens the driver,
-unless the environment has them; VCN's is on by itself since Mesa 24.2): each
-picture's slices go to a
+as UVD's decoding stays experimental there: `openCard` sets it before it
+opens the driver, unless the environment has it. Mesa before 26 knows the
+setting as `RADV_PERFTEST=video_decode`, which newer ones warn about: it
+is tried only when the first left a RADV device without a decoder, and
+taken back. VCN's is on by itself since Mesa 24.2. The driver, its device
+and the context are opened once, at the first player that needs them, and
+shared by all players of the process (`Card`, a lock round each decode
+and each read back; each player has its own video session); they are kept
+until the process ends, and opened anew only after the device was lost
+and its last player has gone): each picture's slices go to a
 Vulkan video session, the decoded picture buffer is one layered image,
 every picture is read back after its decode (NV12 into a buffer of the
 device's) and every frame due is converted to BGRA by std.gpu's nv12
