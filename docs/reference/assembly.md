@@ -4,10 +4,6 @@
 (every rule, every message). **Source test:** `921_asm_page_runtime.mlx`
 holds the examples of this page and runs them.
 
-> **State:** this is the language as it is decided. The compiler does not
-> take `@asm` yet; this note and the spec's `implemented="no"` go when it
-> does, and the tests named here come with it.
-
 `@asm` puts the processor's own instructions into a function. The compiler
 assembles them itself, and it knows what every instruction reads and
 writes: forget a register, a result or a `pop`, and the compile fails at

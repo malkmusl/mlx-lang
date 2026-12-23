@@ -113,11 +113,11 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | --- | --- | --- |
 | `MLX-E8001` | `UnsupportedAbiType` | — |
 | `MLX-E8002` | `InvalidExternSignature` | — |
-| `MLX-E8003` | `MissingCpuFeature` | — |
-| `MLX-E8010` | `InvalidAssemblyText` | — ([Inline assembly](../reference/assembly.md): decided, not in the compiler yet; so are the three below) |
-| `MLX-E8011` | `InvalidAssemblyOperand` | — |
-| `MLX-E8012` | `UndeclaredAssemblyEffect` | — |
-| `MLX-E8013` | `InvalidAssemblyFlow` | — |
+| `MLX-E8003` | `MissingCpuFeature` | `tests/asm/effects.mlx` ([Inline assembly](../reference/assembly.md)) |
+| `MLX-E8010` | `InvalidAssemblyText` | `tests/asm/places.mlx` |
+| `MLX-E8011` | `InvalidAssemblyOperand` | `tests/asm/operands.mlx`, `shared.mlx`, `tuple.mlx`, `syntax_*.mlx` |
+| `MLX-E8012` | `UndeclaredAssemblyEffect` | `tests/asm/effects.mlx` |
+| `MLX-E8013` | `InvalidAssemblyFlow` | `tests/asm/effects.mlx` |
 
 ## Lowering, codegen, object writer, linker (`MLX-E9xxx`)
 
