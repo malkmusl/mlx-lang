@@ -1712,6 +1712,20 @@ rights.
 | `ext_data_control_manager_v1`, `zwlr_data_control_manager_v1` | clipboard | reads and sets the clipboard without the user doing anything |
 | `xwayland_shell_v1` | Xwayland's own connection | ties surfaces to X windows |
 
+**Past Wayland.** The display's mode is asked for on a listener of the
+compositor's own (brixOS: mode_change.mlx, `org.mlx.Display.Ask`). It
+is the whole session's, so only the system's settings program
+(`control`) is heard there, by the same question (the kernel's mark on
+the channel's other end, the name with it); another program's channel
+is closed and the log says "rights: a program that is not the system's
+settings program (control) asked for another mode of the display". The
+dock, the launcher and the top bar talk to the compositor on channels
+it made for them itself (a pair each, handed over when it starts them):
+locking, logging out, restarting and shutting down come from the top
+bar's channel alone. What the desktop's services give on the bus is in
+[`../ipc/README.md`](../ipc/README.md), "The system's own", with a
+table of every service.
+
 (X programs under Xwayland share one connection and X's own rules among
 themselves: an X program can read another X program's window and the X
 selections. That is Xwayland's, not gated here.)

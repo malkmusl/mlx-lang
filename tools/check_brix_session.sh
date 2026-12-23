@@ -330,17 +330,18 @@ greeter_up 1
 log_in 1
 echo "ok   the greeter logs brix in; the desktop is up"
 
-# Who may: the serial shell is root, but root does not hold the seat. The
-# bus lets the program ask (login.power), sentinel refuses its user, and
-# nothing happens.
+# Who may: the serial shell is root, but root does not hold the seat, and
+# powerask is not one of the two programs that have login.power (the
+# compositor and the greeter: MLXIPC's "The system's own"). The bus
+# refuses the program, sentinel answers so, and nothing happens.
 wait_for '^root@brix:[^#]*# '
 printf 'DBUS_SYSTEM_BUS_ADDRESS=unix:path=/temporary/bus powerask poweroff\r' >&3
-wait_for '^ipc: powerask may use login.power$'
-wait_for '^login: power off refused: :1\.[0-9]* is user 0, the seat is user 1000.s$'
+wait_for '^ipc: powerask may not use login.power$'
+wait_for '^login: power off refused: the bus does not let :1\.[0-9]* use login.power$'
 wait_for '^powerask: refused$'
 output > "$work/now"
 grep -a -q '^impulse: poweroff$' "$work/now" && fail "a power off asked by a user who does not hold the seat reached the init"
-echo "ok   a program of another user (root on the serial console) asks for a power off: sentinel refuses it, the init never hears of it"
+echo "ok   a program that is neither the compositor nor the greeter (powerask, as root on the serial console) asks for a power off: the bus does not let it use login.power, sentinel refuses it, the init never hears of it"
 
 # The session menu: five rows, the last two Restart and Shut Down.
 open_menu

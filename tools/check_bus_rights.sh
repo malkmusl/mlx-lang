@@ -17,6 +17,9 @@
 #   - the session's own ipc.conf (any program of the user may write it)
 #     cannot give one of these, and can take it away; a policy the
 #     command line names can give it;
+#   - watching every message (BecomeMonitor) is no program's by its name:
+#     dbus-monitor reads no call between two other programs unless the
+#     bus's command line grants it;
 #   - --grant FILE gives the program that runs FILE all of them;
 #   - --rights off: all as it was before there was a gate;
 #   - what is everybody's stays everybody's: another name, audio.play.
@@ -139,6 +142,17 @@ grep -q "allow standin use audio.record" "$XDG_CONFIG_HOME/mlx/ipc.conf" 2> /dev
 "$work/bin/control" --dbus permit standin audio.play deny > "$work/permit.log" 2>&1 || fail "Settings could not change an app's permission" "$work/permit.log"
 grep -q "^deny standin use audio.play$" "$XDG_CONFIG_HOME/mlx/ipc.conf" || fail "Settings' SetPermission wrote no rule"
 echo "ok   ipc.manage: Settings changes the apps' permissions, an ordinary program gets AccessDenied"
+if command -v dbus-monitor > /dev/null; then
+    timeout 3 dbus-monitor --session --monitor > "$work/monitor.out" 2>&1 &
+    monitor_pid=$!
+    sleep 1
+    "$work/bin/horizon" --dbus call org.example.Settings "ein Geheimnis" > /dev/null 2>&1 || fail "a call between two programs failed" "$work/bus.log"
+    wait "$monitor_pid" 2> /dev/null || true
+    grep -q "ein Geheimnis" "$work/monitor.out" && fail "a monitor nobody granted read a call between two other programs" "$work/monitor.out"
+    echo "ok   an ordinary program does not become a monitor of every message"
+else
+    echo "skip dbus-monitor is not installed"
+fi
 expect "audio.play for an ordinary program" "$(check org.example.Bar audio.play)" true
 echo "ok   an ordinary permission is an unsandboxed program's as before"
 
@@ -172,6 +186,19 @@ start_bus grant.log --grant "$work/elsewhere/standin"
 serves "$work/elsewhere/standin" org.freedesktop.Notifications || fail "--grant did not give the stand-in the notification service's name" "$work/grant.log"
 expect "notifications.manage with --grant" "$(check org.freedesktop.Notifications notifications.manage)" true
 serves "$work/elsewhere/horizon" org.kde.StatusNotifierWatcher && fail "--grant for one file gave another its rights" "$work/grant.log"
+stop_serving
+stop_bus
+if command -v dbus-monitor > /dev/null; then
+    start_bus monitor.log --grant "$(readlink -f "$(command -v dbus-monitor)")"
+    serves "$work/bin/control" org.example.Settings || fail "control could not serve" "$work/monitor.log"
+    timeout 3 dbus-monitor --session --monitor > "$work/monitor.out" 2>&1 &
+    monitor_pid=$!
+    sleep 1
+    "$work/bin/horizon" --dbus call org.example.Settings "ein Geheimnis" > /dev/null 2>&1 || fail "a call between two programs failed" "$work/monitor.log"
+    wait "$monitor_pid" 2> /dev/null || true
+    grep -q "ein Geheimnis" "$work/monitor.out" || fail "a granted dbus-monitor did not see a call" "$work/monitor.out"
+    echo "ok   a dbus-monitor the bus's command line grants sees the calls"
+fi
 echo "ok   --grant FILE gives the program that runs FILE what a system program has, and nobody else"
 stop_serving
 stop_bus
