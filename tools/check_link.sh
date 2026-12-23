@@ -399,6 +399,9 @@ EOF_S
     cmp -s "$work/placed.before" "$work/placed.copy" || fail "mlx-ld writes into the program another name links to"
     cmp -s "$work/placed" "$work/placed.copy" && fail "mlx-ld did not write the program"
     cp "$work/placed" "$work/placed.copy"
+    echo mine > "$work/placed.new"
+    (cd "$work" && ./mlx-ld -o placed hello.o libhelper.a) || fail "mlx-ld does not link the program again"
+    [[ "$(cat "$work/placed.new")" == mine ]] || fail "mlx-ld takes a file of the user's own away"
     (cd "$work" && ! ./mlx-ld -o placed hello.o hello.o libhelper.a 2> placed.err) || fail "mlx-ld links main twice"
     (cd "$work" && ! ./mlx-ld -o /dev/full hello.o libhelper.a 2> full.err) || fail "mlx-ld writes to a full disk"
     grep -qF "no space left on the disk" "$work/full.err" || fail "a full disk is not named: $(head -3 "$work/full.err")"
@@ -408,7 +411,7 @@ EOF_S
     (cd "$work" && ! (trap '' XFSZ; ulimit -f 512; exec ./mlx-ld -o placed hello.o libhelper.a large.o 2> limit.err)) || fail "mlx-ld writes over the limit"
     grep -qF "cannot write" "$work/limit.err" || fail "a file over the limit is not named: $(head -3 "$work/limit.err")"
     cmp -s "$work/placed" "$work/placed.copy" || fail "a link that failed changed the program before it"
-    [[ ! -e "$work/placed.new" ]] || fail "a link that failed left placed.new"
+    [[ ! -e "$work/placed.mlx-new" ]] || fail "a link that failed left placed.mlx-new"
     echo "ok   the program takes its place whole or not at all"
 
     # An input that changes while it is read. mlx-ld waits for its last

@@ -1236,7 +1236,7 @@ The linker holds neither its input nor its output in memory (Voyager's:
 - `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
   objects' own records, in a pass more.
 - `link_output.mlx` writes the file, in order through one buffer, to
-  `PATH.new`, renamed over `PATH` when it is whole: a link that fails, is
+  `PATH.mlx-new`, renamed over `PATH` when it is whole: a link that fails, is
   killed or finds the disk full leaves the program before it, never part
   of a new one (where the disk has no room for both, the old one goes
   first). It writes rather than maps: a full disk is an error, not a
