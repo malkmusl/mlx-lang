@@ -94,7 +94,7 @@ private:
     struct Beneath {
         SkMatrix toIt;
         SkRect within;
-        const MlxDarkGround* ground { nullptr };
+        MlxDarkGround* ground { nullptr };
         MlxDarkPlace place;
         // Less than 1: a veil of one colour over what lies beneath it.
         float alpha { 1 };
@@ -112,6 +112,7 @@ private:
     void collectTree(const GraphicsLayer&, SkMatrix toIt, SkRect within, unsigned depth, std::vector<Beneath>&);
     void collectOne(const GraphicsLayer&, const SkMatrix& toIt, const SkRect& within, std::vector<Beneath>&);
     static bool look(const std::vector<Beneath>&, SkPoint, MlxDarkPlace&);
+    static bool lookForSheet(const std::vector<Beneath>&, SkPoint, MlxDarkGround::Area&);
 
     HashMap<PlatformLayerIdentifier, std::unique_ptr<Layer>> m_layers;
     HashMap<PlatformLayerIdentifier, Solid> m_solids;

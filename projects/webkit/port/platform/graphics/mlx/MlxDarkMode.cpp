@@ -317,6 +317,26 @@ bool MlxDarkPage::look(const std::vector<Beneath>& layers, SkPoint point, MlxDar
     return veiled();
 }
 
+// The area seen at POINT, its rectangle as the layer above has it; none
+// where a veil or something else than an area is.
+bool MlxDarkPage::lookForSheet(const std::vector<Beneath>& layers, SkPoint point, MlxDarkGround::Area& sheet)
+{
+    for (auto& layer : layers) {
+        auto& within = layer.within;
+        if (point.fX < within.fLeft || point.fX >= within.fRight || point.fY < within.fTop || point.fY >= within.fBottom)
+            continue;
+        if (!layer.ground)
+            return false;
+        auto there = layer.toIt.mapPoint(point);
+        if (auto* area = layer.ground->at(there.fX, there.fY)) {
+            sheet = *area;
+            sheet.rect = mappedBack(layer.toIt, area->rect);
+            return true;
+        }
+    }
+    return false;
+}
+
 // What the filters on LAYER and those around it make of black and white.
 static MlxDarkRecording::Seen seenThrough(const GraphicsLayer& layer)
 {
@@ -431,6 +451,19 @@ void MlxDarkPage::darken(SkPictureRecorder& recorder, const GraphicsLayerCoordin
             collect(layer, region, beneath);
         return look(beneath, point, place);
     };
+    // (Beside the layer as well, as far as a sheet may reach.)
+    std::vector<Beneath> around;
+    where.sheet = [&](SkPoint point, MlxDarkGround::Area& sheet) {
+        if (around.empty())
+            collect(layer, region.makeOutset(400, 400), around);
+        return lookForSheet(around, point, sheet);
+    };
+    where.choose = [&](const SkRect& rect) {
+        for (auto& lower : around) {
+            if (lower.ground)
+                lower.ground->choose(lower.toIt.mapRect(rect));
+        }
+    };
     auto outcome = mlxDarkenRecording(recorder, where, m_palette);
     // (A piece counts as much as it covers.)
     float whole = std::max(1.f, where.layer.width() * where.layer.height());
@@ -531,6 +564,10 @@ bool MlxDarkPage::didFlush(Page& page, const HashSet<Ref<CoordinatedPlatformLaye
     bool again = false;
     std::vector<Beneath> beneath;
     for (auto& entry : m_layers.values()) {
+        if (auto rect = entry->ground.takeAgain(); !rect.isEmpty()) {
+            const_cast<GraphicsLayerCoordinated*>(entry->layer)->setNeedsDisplayInRect(FloatRect(rect.fLeft, rect.fTop, rect.width(), rect.height()));
+            again = true;
+        }
         auto& places = entry->ground.foreign();
         if (places.empty())
             continue;

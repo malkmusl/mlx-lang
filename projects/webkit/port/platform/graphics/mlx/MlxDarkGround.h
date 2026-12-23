@@ -34,6 +34,7 @@
 #include <skia/core/SkRefCnt.h>
 #include <skia/core/SkSize.h>
 #include <stdint.h>
+#include <utility>
 #include <vector>
 
 class SkCanvas;
@@ -93,9 +94,18 @@ public:
     const std::vector<Foreign>& foreign() const { return m_foreign; }
     void setForeign(const SkRect& region, std::vector<Foreign>&&);
 
+    // RECT was found to be a choice of colours, a stack of sheets: those of
+    // this layer are shown true from now on, and RECT is to be painted again
+    // for it if one is not.
+    void choose(const SkRect& rect);
+    std::vector<Area> chosen() const;
+    // What is to be painted again (empty: nothing); told once.
+    SkRect takeAgain() { return std::exchange(m_again, SkRect::MakeEmpty()); }
+
 private:
     std::vector<Area> m_areas;
     std::vector<Foreign> m_foreign;
+    SkRect m_again { SkRect::MakeEmpty() };
 };
 
 // MlxDarkImages.h's functions, or none (pictures then stay).
@@ -117,6 +127,11 @@ struct MlxDarkRecording {
     // What lies at a point (of the layer, CSS pixels) in the layers beneath;
     // false when nothing is known: then it is the page's white.
     std::function<bool(SkPoint, MlxDarkPlace&)> beneath;
+    // The area seen there, also beside the layer, its rectangle in the
+    // layer's coordinates; and to tell those layers of a choice of colours
+    // that they and this one make (MlxDarkGround::choose).
+    std::function<bool(SkPoint, MlxDarkGround::Area&)> sheet;
+    std::function<void(const SkRect&)> choose;
     // Parts of the layer (CSS pixels) that the author wants as they are
     // (color-scheme: only light).
     std::vector<SkRect> kept;

@@ -80,6 +80,30 @@ void MlxDarkGround::clear()
 {
     m_areas.clear();
     m_foreign.clear();
+    m_again = SkRect::MakeEmpty();
+}
+
+void MlxDarkGround::choose(const SkRect& rect)
+{
+    auto near = [](float one, float other) { return std::abs(one - other) <= 1.5f; };
+    for (auto& area : m_areas) {
+        auto& [left, top, right, bottom] = area.rect;
+        // (From side to side of it: a sheet, or what is left of one.)
+        bool across = near(left, rect.fLeft) && near(right, rect.fRight) && top > rect.fTop - 1.5f && bottom < rect.fBottom + 1.5f;
+        bool along = near(top, rect.fTop) && near(bottom, rect.fBottom) && left > rect.fLeft - 1.5f && right < rect.fRight + 1.5f;
+        if (area.picture || area.choice || (!across && !along))
+            continue;
+        area.choice = true;
+        if (area.author != area.shown)
+            m_again.join(rect);
+    }
+}
+
+std::vector<MlxDarkGround::Area> MlxDarkGround::chosen() const
+{
+    std::vector<Area> areas;
+    std::copy_if(m_areas.begin(), m_areas.end(), std::back_inserter(areas), [](auto& area) { return area.choice; });
+    return areas;
 }
 
 void MlxDarkGround::replace(const SkRect& region, std::vector<Area>&& areas)
@@ -459,7 +483,10 @@ private:
     void findField(Draw&);
     void findEmblems();
     void findSheaves();
+    void findSheafBeneath(Draw&);
     void findRows();
+    SkRect wholeOf(const Draw&) const;
+    bool wasChosen(const Draw&) const;
 
     // --- The second: the colours.
     SkRect inLayer(const SkRect& rect) const { return SkRect::MakeLTRB((rect.fLeft + m_where.rect.fLeft) * m_css, (rect.fTop + m_where.rect.fTop) * m_css, (rect.fRight + m_where.rect.fLeft) * m_css, (rect.fBottom + m_where.rect.fTop) * m_css); }
@@ -544,6 +571,10 @@ private:
     std::vector<Node> m_nodes;
     std::vector<int> m_heads;
     std::vector<MlxDarkGround::Foreign> m_foreign;
+    // Of the layer's areas those shown true till now, and the stacks of
+    // them that go on beyond this piece (CSS pixels).
+    std::vector<MlxDarkGround::Area> m_chosen;
+    std::vector<SkRect> m_sheaves;
     unsigned m_changed { 0 };
     MlxDarkOutcome m_outcome;
 };
@@ -1230,11 +1261,13 @@ void Pass::picture(const SkPaint* paint, const SkImage* image, const SkRect& des
 //   to black (and to white) in one more gradient of just its size; and any
 //   gradient through many hues.
 // - The same with each box lying on the one before, a little shorter: only a
-//   strip of each is seen.
+//   strip of each is seen. (One that moves is a layer of its own meanwhile.)
 // - An emblem's: stripes painted one after the other, side by side, each a
 //   colour of its own, a black one among them (a flag).
 void Pass::findChoices()
 {
+    if (m_where.ground)
+        m_chosen = m_where.ground->chosen();
     findEmblems();
     findSheaves();
     findRows();
@@ -1249,10 +1282,7 @@ void Pass::findChoices()
             continue;
         boxes.push_back(static_cast<int>(i));
         // (Of a row that is painted again in part.)
-        if (m_where.ground && !m_whole) {
-            auto* area = m_where.ground->at((draw.area.centerX() + m_where.rect.fLeft) * m_css, (draw.area.centerY() + m_where.rect.fTop) * m_css);
-            draw.kept = area && area->choice && area->author == mlxDarkWord(draw.color) && std::abs(area->rect.width() - draw.width) <= 1.5f && std::abs(area->rect.height() - draw.height) <= 1.5f;
-        }
+        draw.kept |= !m_whole && wasChosen(draw);
     }
     if (boxes.size() < 3)
         return;
@@ -1358,27 +1388,119 @@ void Pass::findEmblems()
     }
 }
 
+// Where DRAW is in the layer (CSS pixels): of one that is cut to the piece
+// painted again as far as the layer remembers it.
+SkRect Pass::wholeOf(const Draw& draw) const
+{
+    auto rect = inLayer(draw.area);
+    if (!m_where.ground || m_whole)
+        return rect;
+    auto color = mlxDarkWord(draw.color);
+    auto near = [](float one, float other) { return std::abs(one - other) <= 1.5f; };
+    // From the middle of a side outwards, over what lies on it and is as
+    // wide.
+    auto follow = [&](float SkRect::*side, float step) {
+        bool across = side == &SkRect::fLeft || side == &SkRect::fRight;
+        float at = rect.*side + step;
+        for (int sheets = 0; sheets < 4; ++sheets) {
+            auto* area = across ? m_where.ground->at(at, rect.centerY()) : m_where.ground->at(rect.centerX(), at);
+            if (!area || !(across ? near(area->rect.fTop, rect.fTop) && near(area->rect.fBottom, rect.fBottom) : near(area->rect.fLeft, rect.fLeft) && near(area->rect.fRight, rect.fRight)))
+                return;
+            if (area->author == color) {
+                rect.*side = area->rect.*side;
+                return;
+            }
+            at = area->rect.*side + step;
+        }
+    };
+    if (draw.cutLeft)
+        follow(&SkRect::fLeft, -1);
+    if (draw.cutTop)
+        follow(&SkRect::fTop, -1);
+    if (draw.cutRight)
+        follow(&SkRect::fRight, 1);
+    if (draw.cutBottom)
+        follow(&SkRect::fBottom, 1);
+    return rect;
+}
+
+bool Pass::wasChosen(const Draw& draw) const
+{
+    if (m_chosen.empty())
+        return false;
+    auto rect = wholeOf(draw);
+    auto color = mlxDarkWord(draw.color);
+    return std::any_of(m_chosen.begin(), m_chosen.end(), [&](auto& area) { return area.author == color && around(area.rect, rect, 1.5f); });
+}
+
+// Whether SHEET lies on BELOW and is shorter at one end, and there only.
+static bool isShorter(const SkRect& sheet, const SkRect& below)
+{
+    const float ends[4] = { sheet.fLeft - below.fLeft, sheet.fTop - below.fTop, below.fRight - sheet.fRight, below.fBottom - sheet.fBottom };
+    return std::count_if(ends, ends + 4, [](float end) { return std::abs(end) <= 1; }) == 3 && std::count_if(ends, ends + 4, [](float end) { return end > 3; }) == 1;
+}
+
 void Pass::findSheaves()
 {
     auto isSheet = [](const Draw& draw) {
         return draw.kind == Kind::Area && draw.fade == none && draw.note == none && !draw.translucent && !draw.texts && !draw.lines && draw.others <= 1 && draw.width >= 10 && draw.height >= 10 && draw.width <= 400 && draw.height <= 400;
     };
-    // Shorter at one end, and there only.
-    auto isShorter = [](const SkRect& sheet, const SkRect& below) {
-        const float ends[4] = { sheet.fLeft - below.fLeft, sheet.fTop - below.fTop, below.fRight - sheet.fRight, below.fBottom - sheet.fBottom };
-        return std::count_if(ends, ends + 4, [](float end) { return std::abs(end) <= 1; }) == 3 && std::count_if(ends, ends + 4, [](float end) { return end > 3; }) == 1;
-    };
-    for (size_t start = 0; start + 2 < m_draws.size();) {
+    for (size_t start = 0; start < m_draws.size();) {
         size_t end = start + 1;
         if (isSheet(m_draws[start])) {
-            while (end < m_draws.size() && isSheet(m_draws[end]) && m_draws[end].ground == static_cast<int>(end) - 1 && isShorter(m_draws[end].area, m_draws[end - 1].area)
-                && m_palette.tone(m_draws[end].color).distance(m_palette.tone(m_draws[end - 1].color)) >= 0.03f)
-                ++end;
+            m_draws[start].kept |= wasChosen(m_draws[start]);
+            auto lowest = wholeOf(m_draws[start]);
+            auto below = lowest;
+            for (; end < m_draws.size() && isSheet(m_draws[end]) && m_draws[end].ground == static_cast<int>(end) - 1; ++end) {
+                auto sheet = wholeOf(m_draws[end]);
+                if (!isShorter(sheet, below) || m_palette.tone(m_draws[end].color).distance(m_palette.tone(m_draws[end - 1].color)) < 0.03f)
+                    break;
+                m_draws[end].kept |= wasChosen(m_draws[end]);
+                below = sheet;
+            }
+            if (end - start >= 3) {
+                for (size_t i = start; i < end; ++i)
+                    m_draws[i].kept = true;
+                if (!m_whole)
+                    m_sheaves.push_back(lowest);
+            }
         }
-        for (size_t i = start; end - start >= 3 && i < end; ++i)
-            m_draws[i].kept = true;
         start = end;
     }
+    if (m_draws.size() == 1 && m_whole && m_where.sheet && isSheet(m_draws[0]) && !m_draws[0].kept)
+        findSheafBeneath(m_draws[0]);
+}
+
+// A sheet that is a layer of its own (as long as it moves), on others in
+// the layers beneath.
+void Pass::findSheafBeneath(Draw& draw)
+{
+    auto lowest = inLayer(draw.area);
+    auto tone = m_palette.tone(draw.color);
+    SkPoint point { lowest.centerX(), lowest.centerY() };
+    for (int sheets = 1; sheets < 4; ++sheets) {
+        MlxDarkGround::Area below;
+        if (!m_where.sheet(point, below) || below.picture || below.rect.width() > 400 || below.rect.height() > 400 || !isShorter(lowest, below.rect))
+            break;
+        auto other = m_palette.tone(SkColor4f::FromColor(below.author));
+        if (tone.distance(other) < 0.03f)
+            break;
+        draw.kept |= sheets == 2 || below.choice;
+        // (The next one is seen beyond the end of this one.)
+        auto& rect = below.rect;
+        if (rect.fBottom > lowest.fBottom + 3)
+            point.fY = rect.fBottom + 1;
+        else if (rect.fTop < lowest.fTop - 3)
+            point.fY = rect.fTop - 1;
+        else if (rect.fRight > lowest.fRight + 3)
+            point.fX = rect.fRight + 1;
+        else
+            point.fX = rect.fLeft - 1;
+        lowest = rect;
+        tone = other;
+    }
+    if (draw.kept && m_where.choose)
+        m_where.choose(lowest);
 }
 
 // The cells of a table's row, a bar's keys: one empty among those that bear
@@ -2398,6 +2520,9 @@ void Pass::remember()
     }
     m_where.ground->replace(region(), std::move(areas));
     m_where.ground->setForeign(region(), std::move(m_foreign));
+    // (What is beyond this piece may have been painted as no choice.)
+    for (auto& sheaf : m_sheaves)
+        m_where.ground->choose(sheaf);
 }
 
 MlxDarkOutcome Pass::run()

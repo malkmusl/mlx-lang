@@ -916,7 +916,7 @@ MlxDarkRecipe mlxDarkRecipe(const MlxDarkLook& look, const MlxDarkSetting& setti
             // Pale lines, hardly more than seen (circles behind a headline).
             recipe.way = Way::Darken;
             recipe.color = setting.meanAsLine;
-        } else if (look.colored > 0.9f && look.flat > 0.9f && look.deep > 0.8f && look.colors <= 2 && contrast(recipe.mean, setting.ground) >= 2.5f) {
+        } else if (look.colored > 0.9f && look.flat > 0.9f && look.deep > 0.8f && look.colors <= 2 && contrast(recipe.mean, setting.ground) >= 2.2f) {
             // One broad strong colour (a header's red shape) is no line art:
             // like the areas of that colour beside it, it stays.
         } else if (look.dark > (setting.part ? 0.005f : 0.06f) || (look.dark > 0.005f && isWritten(look)))

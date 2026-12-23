@@ -718,6 +718,8 @@ static void icons()
         canvas.drawPath(path.detach(), ink(0xffcb0002));
     });
     judged("shape-red", tab, { Kind::Leave });
+    // (Also where the header lies above the page.)
+    judged("shape-red-raised", tab, { Kind::Leave }, placeOn(SK_ColorWHITE, 0xff282a32));
 
     // Pale circles behind a headline: as pale on the dark page.
     auto circles = made(240, 240, SK_ColorTRANSPARENT, [](SkCanvas& canvas) {

@@ -424,6 +424,93 @@ static void content()
     expect(tone(page.at(100, 455)).distance(tone(page.at(5, 5))) >= 0.04f, "a small dark button is seen on the dark page", tone(page.at(100, 455)).distance(tone(page.at(5, 5))), 0.04);
 }
 
+// A stack of colours, each sheet a little shorter than the one it lies on,
+// two of them layers of their own while they move.
+static void stacks()
+{
+    const SkColor colors[] = { 0xFFCA6180, 0xFFFCB7C7, 0xFFF7FFE0, 0xFF9ED3DC };
+    const float heights[] = { 215, 183, 144, 88 };
+    auto painter = [&](int count) {
+        return [&, count](SkCanvas& canvas, const SkRect& piece) {
+            fill(canvas, piece, box(0, 0, 800, 600), white);
+            for (int i = 0; i < count; ++i)
+                fill(canvas, piece, box(100, 50, 215, heights[i]), colors[i]);
+        };
+    };
+    auto isTrue = [&](Page& page, int count, const char* what) {
+        for (int i = 0; i < count; ++i)
+            expect(page.at(200, 50 + heights[i] - 5) == colors[i], what, i, i);
+    };
+    Page page(800, 600);
+    page.paint(painter(4));
+    isTrue(page, 4, "a stack of colours is shown true");
+    page.paint(painter(4), box(100, 50, 215, 88));
+    page.paint(painter(4), box(0, 0, 200, 120));
+    isTrue(page, 4, "and painted again in pieces");
+
+    // The upper two came back from layers of their own.
+    Page two(800, 600);
+    two.paint(painter(2));
+    expect(two.at(200, 220) != colors[1], "two are none");
+    two.paint(painter(4), box(100, 50, 215, 144));
+    expect(two.at(200, 60) == colors[3] && two.at(200, 180) == colors[2], "a stack is known by what is left of it beyond the piece");
+    auto again = two.ground.takeAgain();
+    expect(again == box(100, 50, 215, 215), "all of it is to be painted again", again.height(), 215);
+    two.paint(painter(4), again);
+    isTrue(two, 4, "then it is shown true");
+    expect(two.ground.takeAgain().isEmpty(), "and that was all");
+
+    // As layers.
+    Page base(800, 600), upper(215, 144), top(215, 88);
+    base.paint(painter(2));
+    auto sheet = [&](Page& page, SkPoint offset) {
+        page.where.sheet = [&, offset](SkPoint point, MlxDarkGround::Area& area) {
+            point += offset;
+            const MlxDarkGround::Area* found = &page == &top && point.fY < 144 ? upper.ground.at(point.fX, point.fY) : nullptr;
+            if (found) {
+                area = *found;
+                area.rect.offset(-offset.fX, -offset.fY);
+                return true;
+            }
+            found = base.ground.at(point.fX + 100, point.fY + 50);
+            if (!found)
+                return false;
+            area = *found;
+            area.rect.offset(-100 - offset.fX, -50 - offset.fY);
+            return true;
+        };
+        page.where.choose = [&](const SkRect& rect) { base.ground.choose(rect.makeOffset(100, 50)); };
+    };
+    sheet(upper, { 0, 0 });
+    sheet(top, { 0, 0 });
+    upper.paint([&](SkCanvas& canvas, const SkRect& piece) { fill(canvas, piece, box(0, 0, 215, 144), colors[2]); });
+    top.paint([&](SkCanvas& canvas, const SkRect& piece) { fill(canvas, piece, box(0, 0, 215, 88), colors[3]); });
+    expect(upper.at(100, 100) == colors[2] && top.at(100, 50) == colors[3], "sheets that are layers are shown true over the others");
+    again = base.ground.takeAgain();
+    expect(again == box(100, 50, 215, 215), "which are to be painted again", again.height(), 215);
+    base.paint(painter(2), again);
+    isTrue(base, 2, "and are shown true then");
+    base.paint(painter(2));
+    isTrue(base, 2, "and stay so");
+
+    // A card with a head of its own colour is no choice.
+    Page card(800, 600), head(300, 40);
+    card.paint([&](SkCanvas& canvas, const SkRect& piece) {
+        fill(canvas, piece, box(0, 0, 800, 600), 0xFFF0F0F0);
+        fill(canvas, piece, box(100, 50, 300, 200), white);
+    });
+    head.where.sheet = [&](SkPoint point, MlxDarkGround::Area& area) {
+        auto* found = card.ground.at(point.fX + 100, point.fY + 50);
+        if (!found)
+            return false;
+        area = *found;
+        area.rect.offset(-100, -50);
+        return true;
+    };
+    head.paint([&](SkCanvas& canvas, const SkRect& piece) { fill(canvas, piece, box(0, 0, 300, 40), 0xFFDCEBFF); });
+    expect(tone(head.at(100, 20)).l < 0.5f, "a card's head is no choice of colours", tone(head.at(100, 20)).l, 0.5);
+}
+
 // Boxes as WebKit draws them: a rounded border is a fill of the whole box
 // with the box within it cut out, each side for itself; an arrow is two
 // turned strokes; a hairline is a path. Buttons, a veil, colours in a stack.
@@ -1214,6 +1301,7 @@ int main(int count, char** arguments)
     darkPage();
     photos();
     choices();
+    stacks();
     content();
     fields();
     boxes();
