@@ -1,0 +1,433 @@
+// The file a link writes, piece by piece in one buffer (link.mlx; an
+// archive too, archive.mlx): a program is half a gigabyte or three times
+// that, and none of it needs to be in memory twice, nor at once.
+//
+// The bytes are written, not stored into a mapping of the file: a disk
+// that fills up then ends the link with an error, where a store into a
+// mapping would end it with SIGBUS. They go to "PATH.new", made anew,
+// which is renamed over PATH once it is whole: whoever looks at PATH finds
+// what was there before or the new program, never part of one, whether the
+// link failed, was killed or the disk was full. A link that fails takes
+// its PATH.new away; one that was killed leaves it to the next one, which
+// starts it anew. (A symbolic link at PATH stays, the file it names is
+// replaced. A PATH that is no plain file, /dev/null, is written itself; so
+// is a file in a folder that takes no new ones, emptied when the link
+// fails.)
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const mem = @import("../../../std/bootstrap/mem.mlx")
+const fs = @import("../../../std/bootstrap/fs.mlx")
+const page_allocator = @import("../../../std/bootstrap/page_allocator.mlx")
+const build_id = @import("./build_id.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// The buffer (at first: it grows to the largest section): a multiple of
+// a page and of the build id's pieces.
+const BUFFER_SIZE: usize = 2097152
+const PATH_ROOM: usize = 4096
+const MOST_LINKS: usize = 16
+const OPEN_EXCLUSIVE: usize = 128
+const MODE_KIND: u32 = 61440
+const MODE_FILE: u32 = 32768
+const MODE_LINK: u32 = 40960
+// (0111.)
+const ANY_RUNS: usize = 73
+const NO_SPACE: isize = -28
+const NO_QUOTA: isize = -122
+const TOO_LARGE: isize = -27
+// What a file system keeps free beside the new file.
+const SPARE: usize = 67108864
+
+pub const Output = struct {
+    allocator: Allocator
+    file: fs.File
+    // The file to be, its links followed, and the one written meanwhile
+    // (the same when it is written in place).
+    path: [4096]u8
+    pathLength: usize
+    temporary: [4096]u8
+    inPlace: bool
+    mode: usize
+    buffer: [*]u8
+    capacity: usize
+    filled: usize
+    // Where the buffer's first byte goes.
+    offset: usize
+    // Whether what is written goes into `id` too (build_id.mlx).
+    hashing: bool
+    id: build_id.BuildId
+    // The first failure: an errno below 0, or 1 for what has none.
+    failure: isize
+}
+
+fn textOf(path: *const [4096]u8) -> [*]const u8 {
+    unsafe { return @ptrCast([*]const u8, path) }
+}
+
+fn bytesAt(address: usize) -> [*]u8 {
+    unsafe { return @ptrFromInt([*]u8, address) }
+}
+
+// `text` into `path`, a NUL after it; its length, 0 when it has no room.
+fn setPath(path: *[4096]u8, text: [*]const u8) -> usize {
+    var length: usize = 0
+    while text[length] != 0 {
+        if length + 5 >= PATH_ROOM { return 0 }
+        path.*[length] = text[length]
+        length += 1
+    }
+    path.*[length] = 0
+    return length
+}
+
+// The path with the symbolic links it ends in followed, so that the file
+// is replaced and not the link.
+fn followLinks(output: *Output) -> void {
+    var links: usize = 0
+    while links < MOST_LINKS {
+        var status: fs.Stat = undefined
+        if fs.statusAt(textOf(&output.*.path), &status, true) != 0 || status.mode & MODE_KIND != MODE_LINK { return }
+        var target: [4096]u8 = undefined
+        var room: [*]u8 = undefined
+        unsafe { room = @ptrCast([*]u8, &target) }
+        const read = fs.readLink(textOf(&output.*.path), room, PATH_ROOM - 8)
+        if read <= 0 { return }
+        const length = @bitCast(usize, read)
+        // A target that does not start at the root is beside the link.
+        var folder: usize = 0
+        if target[0] != 47 {
+            folder = output.*.pathLength
+            while folder > 0 && output.*.path[folder - 1] != 47 { folder -= 1 }
+        }
+        if folder + length + 5 >= PATH_ROOM { return }
+        var index: usize = 0
+        while index < length {
+            output.*.path[folder + index] = target[index]
+            index += 1
+        }
+        output.*.pathLength = folder + length
+        output.*.path[output.*.pathLength] = 0
+        links += 1
+    }
+}
+
+// Starts the file at `path` (mode `mode`), about `size` bytes of it; false
+// with the reason in `failure` when it cannot be made.
+pub fn open(output: *Output, allocator: Allocator, path: [*]const u8, mode: usize, size: usize) -> bool {
+    output.*.allocator = allocator
+    output.*.filled = 0
+    output.*.offset = 0
+    output.*.hashing = false
+    output.*.id = build_id.start()
+    output.*.failure = 0
+    output.*.inPlace = false
+    output.*.mode = mode
+    output.*.capacity = 0
+    output.*.pathLength = setPath(&output.*.path, path)
+    if output.*.pathLength == 0 {
+        output.*.failure = 1
+        return false
+    }
+    followLinks(output)
+    var status: fs.Stat = undefined
+    const there = fs.status(textOf(&output.*.path), &status) == 0
+    if there && status.mode & MODE_KIND != MODE_FILE {
+        output.*.inPlace = true
+    } else {
+        const length = setPath(&output.*.temporary, textOf(&output.*.path))
+        const suffix = ".new"
+        var index: usize = 0
+        while index < suffix.length {
+            output.*.temporary[length + index] = suffix[index]
+            index += 1
+        }
+        output.*.temporary[length + suffix.length] = 0
+        _ = fs.delete(textOf(&output.*.temporary))
+        if there { makeRoom(output, &status, size) }
+        output.*.file = fs.open(textOf(&output.*.temporary), fs.WRITE_ONLY | fs.CREATE | OPEN_EXCLUSIVE, mode)
+        output.*.inPlace = !fs.isValid(output.*.file)
+    }
+    if output.*.inPlace { output.*.file = fs.open(textOf(&output.*.path), fs.WRITE_ONLY | fs.CREATE | fs.TRUNCATE, mode) }
+    if !fs.isValid(output.*.file) {
+        output.*.failure = output.*.file.descriptor
+        return false
+    }
+    return true
+}
+
+// The old file goes first where the disk has no room for both.
+fn makeRoom(output: *Output, old: *const fs.Stat, size: usize) -> void {
+    var folder: [4096]u8 = undefined
+    var end = output.*.pathLength
+    while end > 0 && output.*.path[end - 1] != 47 { end -= 1 }
+    var index: usize = 0
+    while index < end {
+        folder[index] = output.*.path[index]
+        index += 1
+    }
+    // ("." for a name alone, and for a folder its slash and a dot.)
+    folder[end] = 46
+    folder[end + 1] = 0
+    var system: fs.FileSystemStat = undefined
+    if fs.fileSystemStatus(textOf(&folder), &system) != 0 || system.blockSize <= 0 { return }
+    const free = system.blocksAvailable *% @bitCast(usize, system.blockSize)
+    var wanted = size
+    if old.*.size > 0 && @bitCast(usize, old.*.size) > wanted { wanted = @bitCast(usize, old.*.size) }
+    if free < wanted + SPARE && old.*.size > 0 { _ = fs.delete(textOf(&output.*.path)) }
+}
+
+// `length` bytes at `address` to `offset` of the file; false (the reason
+// kept) when not all of them went.
+pub fn writeAt(output: *Output, address: usize, length: usize, offset: usize) -> bool {
+    var written: usize = 0
+    while written < length {
+        const result = fs.pwrite(output.*.file, bytesAt(address + written), length - written, offset + written)
+        if result <= 0 {
+            // (Interrupted: again.)
+            if result == -4 { continue }
+            if output.*.failure == 0 { output.*.failure = if result < 0 { result } else { 1 } }
+            return false
+        }
+        written += @bitCast(usize, result)
+    }
+    return true
+}
+
+// The buffer's bytes to the file; while they are hashed, but for the last
+// few that do not fill one of the build id's pieces (`all`: those too).
+fn flush(output: *Output, all: bool) -> bool {
+    var length = output.*.filled
+    if output.*.hashing && !all { length -= length % build_id.PIECE }
+    if output.*.failure == 0 && length > 0 {
+        if output.*.hashing { build_id.add(&output.*.id, output.*.buffer, length) }
+        _ = writeAt(output, @intFromPtr(output.*.buffer), length, output.*.offset)
+    }
+    const kept = output.*.filled - length
+    if kept > 0 { mem.copy(output.*.buffer, bytesAt(@intFromPtr(output.*.buffer) + length), kept) }
+    output.*.offset += length
+    output.*.filled = kept
+    return output.*.failure == 0
+}
+
+// The next `length` bytes of the file, in the buffer, for the caller to
+// fill in before it asks for more (what is there is not zero); 0 without
+// memory.
+pub fn room(output: *Output, length: usize) -> usize {
+    if output.*.filled + length > output.*.capacity { _ = flush(output, false) }
+    if output.*.filled + length > output.*.capacity {
+        // (None at first: `replace` needs none.)
+        var capacity = if output.*.capacity == 0 { BUFFER_SIZE } else { output.*.capacity * 2 }
+        while capacity < output.*.filled + length { capacity *= 2 }
+        const memory = output.*.allocator.alloc(capacity, 4096)
+        if memory == null {
+            if output.*.failure == 0 { output.*.failure = 1 }
+            return 0
+        }
+        if output.*.filled > 0 { mem.copy(memory.?, output.*.buffer, output.*.filled) }
+        freeBuffer(output)
+        output.*.buffer = memory.?
+        output.*.capacity = capacity
+    }
+    const address = @intFromPtr(output.*.buffer) + output.*.filled
+    output.*.filled += length
+    return address
+}
+
+// Where the next byte goes.
+pub fn position(output: *Output) -> usize { return output.*.offset + output.*.filled }
+
+pub fn write(output: *Output, address: usize, length: usize) -> bool {
+    var done: usize = 0
+    while done < length {
+        var part = length - done
+        if part > BUFFER_SIZE / 2 { part = BUFFER_SIZE / 2 }
+        const place = room(output, part)
+        if place == 0 { return false }
+        mem.copy(bytesAt(place), bytesAt(address + done), part)
+        done += part
+    }
+    return output.*.failure == 0
+}
+
+pub fn writeText(output: *Output, text: []const u8) -> bool { return write(output, @intFromPtr(text.pointer), text.length) }
+
+// `byte` up to `offset` of the file.
+pub fn padTo(output: *Output, offset: usize, byte: u8) -> bool {
+    while position(output) < offset {
+        var part = offset - position(output)
+        if part > BUFFER_SIZE / 2 { part = BUFFER_SIZE / 2 }
+        const place = room(output, part)
+        if place == 0 { return false }
+        if part >= 64 {
+            mem.set(bytesAt(place), byte, part)
+        } else {
+            const bytes = bytesAt(place)
+            var index: usize = 0
+            while index < part {
+                bytes[index] = byte
+                index += 1
+            }
+        }
+    }
+    return output.*.failure == 0
+}
+
+// Leaves the file from here to `offset` to others (writeAt, a Run).
+pub fn skipTo(output: *Output, offset: usize) -> bool {
+    if !flush(output, true) { return false }
+    output.*.offset = offset
+    return true
+}
+
+// The build id of the bytes from here on.
+pub fn startHash(output: *Output) -> void {
+    output.*.hashing = true
+    output.*.id = build_id.start()
+}
+
+// The build id of the bytes written since startHash into `into`.
+pub fn endHash(output: *Output, into: [*]u8) -> bool {
+    if !flush(output, true) { return false }
+    output.*.hashing = false
+    build_id.end(&output.*.id, into)
+    return true
+}
+
+// A run of records to a place of the file of its own (writeAt), from its
+// start on or, `down`, from its end backwards.
+pub const Run = struct {
+    buffer: usize
+    capacity: usize
+    filled: usize
+    // Where the next record goes (`down`: where the last one put starts).
+    offset: usize
+    down: bool
+}
+
+// (Of 24-byte records: a symbol table's.)
+const RUN_SIZE: usize = 393216
+
+pub fn runAt(output: *Output, run: *Run, offset: usize, down: bool) -> bool {
+    const memory = output.*.allocator.alloc(RUN_SIZE, 8)
+    if memory == null { return false }
+    run.*.buffer = @intFromPtr(memory.?)
+    run.*.capacity = RUN_SIZE
+    run.*.filled = 0
+    run.*.offset = offset
+    run.*.down = down
+    return true
+}
+
+pub fn flushRun(output: *Output, run: *Run) -> bool {
+    if run.*.filled == 0 { return output.*.failure == 0 }
+    var wrote = false
+    if run.*.down {
+        run.*.offset -= run.*.filled
+        wrote = writeAt(output, run.*.buffer + run.*.capacity - run.*.filled, run.*.filled, run.*.offset)
+    } else {
+        wrote = writeAt(output, run.*.buffer, run.*.filled, run.*.offset)
+        run.*.offset += run.*.filled
+    }
+    run.*.filled = 0
+    return wrote
+}
+
+// The place of the next record of `length` bytes (the same for each).
+pub fn runRoom(output: *Output, run: *Run, length: usize) -> usize {
+    if run.*.filled + length > run.*.capacity { _ = flushRun(output, run) }
+    run.*.filled += length
+    if run.*.down { return run.*.buffer + run.*.capacity - run.*.filled }
+    return run.*.buffer + run.*.filled - length
+}
+
+pub fn endRun(output: *Output, run: *Run) -> bool {
+    const wrote = flushRun(output, run)
+    output.*.allocator.free(bytesAt(run.*.buffer), run.*.capacity, 8)
+    return wrote
+}
+
+fn freeBuffer(output: *Output) -> void {
+    if output.*.capacity > 0 { output.*.allocator.free(output.*.buffer, output.*.capacity, 4096) }
+    output.*.capacity = 0
+}
+
+// A program can be run by all, whatever the umask; another file has the
+// mode it was made with.
+fn setMode(output: *Output, path: [*]const u8) -> bool {
+    return output.*.mode & ANY_RUNS == 0 || fs.chmod(path, output.*.mode)
+}
+
+// The whole file is written: it takes its place. False, nothing at the
+// path changed, when anything failed.
+pub fn finish(output: *Output) -> bool {
+    if !flush(output, true) {
+        abandon(output)
+        return false
+    }
+    var own: fs.Stat = undefined
+    var named: fs.Stat = undefined
+    const known = fs.fileStatus(output.*.file, &own) == 0
+    if output.*.inPlace {
+        freeBuffer(output)
+        const closed = fs.close(output.*.file)
+        if known && own.mode & MODE_KIND == MODE_FILE { return setMode(output, textOf(&output.*.path)) && closed }
+        return closed
+    }
+    // (Another link to the same place takes PATH.new for its own: then the
+    // file of that name is not this one's to rename.)
+    const mine = known && fs.status(textOf(&output.*.temporary), &named) == 0 && named.inode == own.inode && named.device == own.device
+    if !mine || !setMode(output, textOf(&output.*.temporary)) {
+        output.*.failure = 1
+        abandon(output)
+        return false
+    }
+    freeBuffer(output)
+    if !fs.close(output.*.file) || !fs.rename(textOf(&output.*.temporary), textOf(&output.*.path)) {
+        output.*.failure = 1
+        _ = fs.delete(textOf(&output.*.temporary))
+        return false
+    }
+    return true
+}
+
+// The file is not to be: what was written goes.
+pub fn abandon(output: *Output) -> void {
+    freeBuffer(output)
+    if output.*.inPlace {
+        // (Not a program cut short that looks like one.)
+        var status: fs.Stat = undefined
+        if fs.fileStatus(output.*.file, &status) == 0 && status.mode & MODE_KIND == MODE_FILE {
+            _ = fs.truncate(output.*.file, 0)
+            _ = fs.delete(textOf(&output.*.path))
+        }
+        _ = fs.close(output.*.file)
+        return
+    }
+    var own: fs.Stat = undefined
+    var named: fs.Stat = undefined
+    const mine = fs.fileStatus(output.*.file, &own) == 0 && fs.status(textOf(&output.*.temporary), &named) == 0 && named.inode == own.inode && named.device == own.device
+    _ = fs.close(output.*.file)
+    if mine { _ = fs.delete(textOf(&output.*.temporary)) }
+}
+
+// Writes `length` bytes at `bytes` as the file at `path`, whole or not at
+// all.
+pub fn replace(path: [*]const u8, bytes: [*]const u8, length: usize, mode: usize) -> bool {
+    var output: Output = undefined
+    if !open(&output, page_allocator.init(), path, mode, length) { return false }
+    if writeInOrder(&output, @intFromPtr(bytes), length) { return finish(&output) }
+    abandon(&output)
+    return false
+}
+
+// (By write, which a pipe takes too.)
+fn writeInOrder(output: *Output, address: usize, length: usize) -> bool { return fs.writeAllBytes(output.*.file, bytesAt(address), length) }
+
+// Why the file was not written, for the end of "cannot write (...)";
+// nothing when it is not known.
+pub fn reason(output: *Output) -> []const u8 {
+    if output.*.failure == NO_SPACE { return "cannot write (no space left on the disk)" }
+    if output.*.failure == NO_QUOTA { return "cannot write (over the disk quota)" }
+    if output.*.failure == TOO_LARGE { return "cannot write (the file system or a limit allows no file so large)" }
+    return "cannot write"
+}
