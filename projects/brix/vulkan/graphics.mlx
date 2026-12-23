@@ -15,7 +15,9 @@
 //   radv_emit_hw_vs                 SPI_SHADER_PGM_LO_VS .. RSRC2_VS,
 //                                   SPI_VS_OUT_CONFIG (the parameters, at
 //                                   least one), SPI_SHADER_POS_FORMAT
-//                                   (4COMP), PA_CL_VS_OUT_CNTL 0,
+//                                   (4COMP, and a second one with a point's
+//                                   size), PA_CL_VS_OUT_CNTL (0, or the
+//                                   point size's bits),
 //                                   VGT_REUSE_OFF 0, SPI_SHADER_PGM_RSRC3_VS
 //                                   with the index 3 (CU_EN and the late
 //                                   allocation as ac_compute_late_alloc
@@ -24,9 +26,10 @@
 //                                   RX 580's 9, 24 for 8; WAVE_LIMIT 0x3F),
 //                                   SPI_SHADER_LATE_ALLOC_VS
 //   radv_emit_fragment_shader       SPI_SHADER_PGM_LO_PS .. RSRC2_PS,
-//                                   SPI_PS_INPUT_ENA and _ADDR (PERSP_
-//                                   CENTER), SPI_PS_IN_CONTROL (NUM_INTERP),
-//                                   SPI_SHADER_Z_FORMAT (ZERO)
+//                                   SPI_PS_INPUT_ENA and _ADDR (what the
+//                                   compiler says it reads), SPI_PS_IN_
+//                                   CONTROL (NUM_INTERP), SPI_SHADER_Z_
+//                                   FORMAT (ZERO, 32_R for a depth)
 //   radv_emit_ps_inputs             SPI_PS_INPUT_CNTL_n: the vertex shader's
 //                                   parameter of input n's location,
 //                                   FLAT_SHADE for a flat one, OFFSET 0x20
@@ -43,29 +46,32 @@
 //
 // THE STATE THE DRAW WRITES (render.mlx) is kept here as the pipeline
 // gives it: the topology (VGT_PRIMITIVE_TYPE: si_translate_prim's
-// DI_PT_TRILIST, DI_PT_TRISTRIP), PA_SU_SC_MODE_CNTL (CULL_FRONT,
-// CULL_BACK, FACE: radv_get_pa_su_sc_mode_cntl), CB_COLOR_CONTROL (ROP3
+// DI_PT_TRILIST, DI_PT_TRISTRIP, DI_PT_TRIFAN), PA_SU_SC_MODE_CNTL
+// (CULL_FRONT, CULL_BACK, FACE, the depth bias's three bits:
+// radv_get_pa_su_sc_mode_cntl), DB_DEPTH_CONTROL and DB_STENCIL_CONTROL
+// (radv_emit_depth_control, radv_emit_stencil_control: a test is on when
+// the render pass has the aspect), DB_SHADER_CONTROL (radv_compute_db_
+// shader_control), CB_COLOR_CONTROL (ROP3
 // copy, CB_NORMAL when a target is written, else CB_DISABLE:
 // radv_emit_logic_op), CB_TARGET_MASK (the write masks), CB_BLENDn_CONTROL
 // (radv_emit_color_blend: the factors normalised for MIN and MAX, RB+'s
 // removal of the destination applied as RADV applies it, SEPARATE_ALPHA
-// when alpha differs), the blend constants, viewport and scissor unless
-// they are dynamic.
+// when alpha differs), and unless they are dynamic the blend constants,
+// viewport, scissor, depth bias, stencil masks and references.
 //
 // WHAT IT TAKES: two stages, VS and FS, entry "main", no specialization;
-// triangle lists and strips without primitive restart; fill, any cull
-// mode, either front face, no depth bias, no depth clamp, no rasterizer
-// discard, line width 1; one sample, no sample shading, no alpha to
-// coverage; no depth or stencil test; no logic op; blend factors other
+// triangle lists, strips and fans without primitive restart; fill, any
+// cull mode, either front face, depth bias, no depth clamp, no rasterizer
+// discard; one sample, no sample shading, no alpha to coverage; depth and
+// stencil tests, no depth bounds; no logic op; blend factors other
 // than the dual-source ones and SRC_ALPHA_SATURATE; one viewport and
-// scissor; the dynamic states viewport, scissor and blend constants;
-// vertex attributes of R32, R32G32, R32G32B32 and R32G32B32A32 in SFLOAT,
+// scissor; the dynamic states of Vulkan 1.0; vertex attributes of R32,
+// R32G32, R32G32B32 and R32G32B32A32 in SFLOAT,
 // UINT or SINT at offsets the format's components fit before the
-// stride; at most 8 colour targets of the stage's formats. Anything else
-// is refused with VK_ERROR_UNKNOWN.
+// stride; at most 8 colour targets of the driver's formats. Anything else
+// is refused with VK_ERROR_UNKNOWN and a line that says why (refuse.mlx).
 const std = @import("std")
 const vk = @import("std.vulkan")
-const gpucard = @import("std.gpucard")
 const device = @import("./device.mlx")
 const packets = @import("./packets.mlx")
 const gp = @import("./graphics_packets.mlx")
@@ -73,6 +79,9 @@ const shader = @import("./shader.mlx")
 const ir = @import("./shader_ir.mlx")
 const pipeline = @import("./pipeline.mlx")
 const image = @import("./image.mlx")
+const formats = @import("./formats.mlx")
+const compile = @import("./compile.mlx")
+const refuse = @import("./refuse.mlx")
 
 const DeviceObject = device.DeviceObject
 
@@ -89,7 +98,7 @@ pub const GraphicsPipelineObject = struct {
     ps: device.Block
     vsFacts: shader.Facts
     psFacts: shader.Facts
-    layout: usize
+    pushBytes: u32
     words: [160]u32
     wordCount: usize
     // The draw's state.
@@ -100,12 +109,39 @@ pub const GraphicsPipelineObject = struct {
     targetMask: u32
     blend: [8]u32
     blendConstants: [4]u32
-    dynamicViewport: bool
-    dynamicScissor: bool
-    dynamicBlend: bool
+    // The dynamic states (bit n: VkDynamicState n, 0 to 8).
+    dynamic: u32
     viewport: vk.Viewport
     scissor: vk.Rect2D
     targets: u32
+    // Depth and stencil: the registers, and what the draw writes unless it
+    // is dynamic (the bias: constant, clamp, slope; for the front and the
+    // back the compare mask, the write mask, the reference).
+    depthFormat: vk.Format
+    depthControl: u32
+    stencilControl: u32
+    shaderControl: u32
+    depthBias: [3]f32
+    stencil: Stencil
+}
+
+pub const Stencil = struct {
+    compare: [2]u32
+    write: [2]u32
+    reference: [2]u32
+}
+
+// The dynamic states' bits (VkDynamicState's numbers).
+pub const Dynamic = struct {
+    pub const VIEWPORT: u32 = 0x1
+    pub const SCISSOR: u32 = 0x2
+    pub const LINE_WIDTH: u32 = 0x4
+    pub const DEPTH_BIAS: u32 = 0x8
+    pub const BLEND_CONSTANTS: u32 = 0x10
+    pub const DEPTH_BOUNDS: u32 = 0x20
+    pub const STENCIL_COMPARE_MASK: u32 = 0x40
+    pub const STENCIL_WRITE_MASK: u32 = 0x80
+    pub const STENCIL_REFERENCE: u32 = 0x100
 }
 
 pub fn graphicsOf(handle: vk.Pipeline) -> *GraphicsPipelineObject { return unsafe { @ptrFromInt(*GraphicsPipelineObject, handle) } }
@@ -149,27 +185,29 @@ pub const INPUT_DEFAULT: u32 = 0x20
 // ---------------------------------------------------------------------------
 // The words
 
-var words: [*]u32 = undefined // (per run)
-var at: usize = 0 // (per run)
-
-fn word(value: u32) -> void {
-    words[at] = value
-    at += 1
+const Writer = struct {
+    words: *[160]u32
+    at: usize
 }
 
-fn context(offset: usize, count: u32) -> void {
-    word(packets.header(packets.PKT3_SET_CONTEXT_REG, count, false))
-    word(@intCast(u32, (offset - packets.CONTEXT_START) / 4))
+fn word(w: *Writer, value: u32) -> void {
+    w.*.words.*[w.*.at] = value
+    w.*.at += 1
 }
 
-fn contextOne(offset: usize, value: u32) -> void {
-    context(offset, 1)
-    word(value)
+fn context(w: *Writer, offset: usize, count: u32) -> void {
+    word(w, packets.header(packets.PKT3_SET_CONTEXT_REG, count, false))
+    word(w, @intCast(u32, (offset - packets.CONTEXT_START) / 4))
 }
 
-fn shaderRegisters(offset: usize, count: u32) -> void {
-    word(packets.header(packets.PKT3_SET_SH_REG, count, false))
-    word(@intCast(u32, (offset - packets.SH_START) / 4))
+fn contextOne(w: *Writer, offset: usize, value: u32) -> void {
+    context(w, offset, 1)
+    word(w, value)
+}
+
+fn shaderRegisters(w: *Writer, offset: usize, count: u32) -> void {
+    word(w, packets.header(packets.PKT3_SET_SH_REG, count, false))
+    word(w, @intCast(u32, (offset - packets.SH_START) / 4))
 }
 
 // SPI_SHADER_PGM_RSRC1 of a stage (compute's formula: pipeline.mlx).
@@ -184,8 +222,8 @@ fn roundUp(value: u32, to: u32) -> u32 { return (value + to - 1) / to * to }
 fn largest(a: u32, b: u32) -> u32 { return if a > b { a } else { b } }
 
 fn buildWords(made: *GraphicsPipelineObject, perArray: u32) -> void {
-    words = &made.*.words
-    at = 0
+    var writer = Writer.{ .words = &made.*.words, .at = 0 }
+    const w = &writer
     const vsf = &made.*.vsFacts
     const psf = &made.*.psFacts
     // radv_pipeline_emit_blend_state
@@ -200,60 +238,62 @@ fn buildWords(made: *GraphicsPipelineObject, perArray: u32) -> void {
         t += 1
     }
     // (radv_needs_null_export_workaround: graphics_packets.mlx)
-    contextOne(gp.SPI_SHADER_COL_FORMAT, if colourFormat == 0 { gp.SPI_SHADER_32_R } else { colourFormat })
-    contextOne(gp.CB_SHADER_MASK, shaderMask)
+    contextOne(w, gp.SPI_SHADER_COL_FORMAT, if colourFormat == 0 { gp.SPI_SHADER_32_R } else { colourFormat })
+    contextOne(w, gp.CB_SHADER_MASK, shaderMask)
     // radv_emit_vgt_gs_mode
-    contextOne(gp.VGT_PRIMITIVEID_EN, 0)
-    contextOne(gp.VGT_GS_MODE, 0)
+    contextOne(w, gp.VGT_PRIMITIVEID_EN, 0)
+    contextOne(w, gp.VGT_GS_MODE, 0)
     // radv_emit_hw_vs
-    shaderRegisters(gp.SPI_SHADER_PGM_LO_VS, 4)
-    word(@intCast(u32, made.*.vs.address >> 8))
-    word(@intCast(u32, made.*.vs.address >> 40))
-    word(rsrc1Of(vsf, vsf.*.userSgprs, vsf.*.vgprComponents + 1) | packets.put(gp.SPI_SHADER_PGM_RSRC1_VS__VGPR_COMP_CNT, vsf.*.vgprComponents))
-    word(packets.put(gp.SPI_SHADER_PGM_RSRC2__USER_SGPR, vsf.*.userSgprs))
+    shaderRegisters(w, gp.SPI_SHADER_PGM_LO_VS, 4)
+    word(w, @intCast(u32, made.*.vs.address >> 8))
+    word(w, @intCast(u32, made.*.vs.address >> 40))
+    word(w, rsrc1Of(vsf, vsf.*.userSgprs, vsf.*.vgprComponents + 1) | packets.put(gp.SPI_SHADER_PGM_RSRC1_VS__VGPR_COMP_CNT, vsf.*.vgprComponents))
+    word(w, packets.put(gp.SPI_SHADER_PGM_RSRC2__USER_SGPR, vsf.*.userSgprs))
     const parameters = largest(vsf.*.parameters, 1)
-    contextOne(gp.SPI_VS_OUT_CONFIG, packets.put(gp.SPI_VS_OUT_CONFIG__VS_EXPORT_COUNT, parameters - 1))
-    contextOne(gp.SPI_SHADER_POS_FORMAT, packets.put(gp.SPI_SHADER_POS_FORMAT__POS0_EXPORT_FORMAT, gp.SPI_SHADER_4COMP))
-    contextOne(gp.PA_CL_VS_OUT_CNTL, 0)
-    contextOne(gp.VGT_REUSE_OFF, 0)
-    word(packets.header(packets.PKT3_SET_SH_REG, 1, false))
-    word(@intCast(u32, (gp.SPI_SHADER_PGM_RSRC3_VS - packets.SH_START) / 4) | gp.RSRC3_INDEX << gp.SH_REG_INDEX_SHIFT)
+    contextOne(w, gp.SPI_VS_OUT_CONFIG, packets.put(gp.SPI_VS_OUT_CONFIG__VS_EXPORT_COUNT, parameters - 1))
+    const second = if vsf.*.positionExports > 1 { packets.put(gp.SPI_SHADER_POS_FORMAT__POS1_EXPORT_FORMAT, gp.SPI_SHADER_4COMP) } else { 0 }
+    contextOne(w, gp.SPI_SHADER_POS_FORMAT, packets.put(gp.SPI_SHADER_POS_FORMAT__POS0_EXPORT_FORMAT, gp.SPI_SHADER_4COMP) | second)
+    contextOne(w, gp.PA_CL_VS_OUT_CNTL, if vsf.*.pointSize { gp.PA_CL_VS_OUT_CNTL__USE_VTX_POINT_SIZE | gp.PA_CL_VS_OUT_CNTL__VS_OUT_MISC_VEC_ENA } else { 0 })
+    contextOne(w, gp.VGT_REUSE_OFF, 0)
+    word(w, packets.header(packets.PKT3_SET_SH_REG, 1, false))
+    word(w, @intCast(u32, (gp.SPI_SHADER_PGM_RSRC3_VS - packets.SH_START) / 4) | gp.RSRC3_INDEX << gp.SH_REG_INDEX_SHIFT)
     var lateLimit: u32 = 0
     var cuEnable: u32 = 0
     lateAlloc(perArray, &lateLimit, &cuEnable)
-    word(cuEnable | RSRC3_VS_WAVE_LIMIT)
-    shaderRegisters(gp.SPI_SHADER_LATE_ALLOC_VS, 1)
-    word(lateLimit)
+    word(w, cuEnable | RSRC3_VS_WAVE_LIMIT)
+    shaderRegisters(w, gp.SPI_SHADER_LATE_ALLOC_VS, 1)
+    word(w, lateLimit)
     // radv_emit_fragment_shader
-    shaderRegisters(gp.SPI_SHADER_PGM_LO_PS, 4)
-    word(@intCast(u32, made.*.ps.address >> 8))
-    word(@intCast(u32, made.*.ps.address >> 40))
-    word(rsrc1Of(psf, psf.*.userSgprs + 1, 2))
-    word(packets.put(gp.SPI_SHADER_PGM_RSRC2__USER_SGPR, psf.*.userSgprs))
-    context(gp.SPI_PS_INPUT_ENA, 2)
-    word(gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA)
-    word(gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA)
-    contextOne(gp.SPI_PS_IN_CONTROL, packets.put(gp.SPI_PS_IN_CONTROL__NUM_INTERP, psf.*.interpolated))
-    contextOne(gp.SPI_SHADER_Z_FORMAT, gp.SPI_SHADER_ZERO)
+    shaderRegisters(w, gp.SPI_SHADER_PGM_LO_PS, 4)
+    word(w, @intCast(u32, made.*.ps.address >> 8))
+    word(w, @intCast(u32, made.*.ps.address >> 40))
+    word(w, rsrc1Of(psf, psf.*.userSgprs + 1, psf.*.entryVgprs))
+    word(w, packets.put(gp.SPI_SHADER_PGM_RSRC2__USER_SGPR, psf.*.userSgprs))
+    context(w, gp.SPI_PS_INPUT_ENA, 2)
+    word(w, psf.*.psInputEna)
+    word(w, psf.*.psInputEna)
+    contextOne(w, gp.SPI_PS_IN_CONTROL, packets.put(gp.SPI_PS_IN_CONTROL__NUM_INTERP, psf.*.interpolated))
+    contextOne(w, gp.SPI_SHADER_Z_FORMAT, if psf.*.writesDepth { gp.SPI_SHADER_32_R } else { gp.SPI_SHADER_ZERO })
     // radv_emit_ps_inputs
     if psf.*.interpolated > 0 {
-        context(gp.SPI_PS_INPUT_CNTL_0, psf.*.interpolated)
+        context(w, gp.SPI_PS_INPUT_CNTL_0, psf.*.interpolated)
         var n: u32 = 0
         while n < psf.*.interpolated {
             const location = psf.*.interpLocation[@intCast(usize, n)]
             const parameter = if location < 16 { vsf.*.parameterOf[@intCast(usize, location)] } else { ir.NONE }
             var cntl = if parameter == ir.NONE { INPUT_DEFAULT } else { packets.put(gp.SPI_PS_INPUT_CNTL__OFFSET, parameter) }
             if parameter != ir.NONE && (psf.*.interpFlat >> @intCast(u5, n)) & 1 != 0 { cntl |= gp.SPI_PS_INPUT_CNTL__FLAT_SHADE }
-            word(cntl)
+            if (psf.*.pointCoord >> @intCast(u5, n)) & 1 != 0 { cntl |= gp.SPI_PS_INPUT_CNTL__PT_SPRITE_TEX }
+            word(w, cntl)
             n += 1
         }
     }
     // radv_emit_vgt_vertex_reuse, radv_emit_vgt_shader_config,
     // radv_emit_vgt_gs_out
-    contextOne(gp.VGT_VERTEX_REUSE_BLOCK_CNTL, VERTEX_REUSE_DEPTH)
-    contextOne(gp.VGT_SHADER_STAGES_EN, 0)
-    contextOne(gp.VGT_GS_OUT_PRIM_TYPE, OUTPRIM_TRISTRIP)
-    made.*.wordCount = at
+    contextOne(w, gp.VGT_VERTEX_REUSE_BLOCK_CNTL, VERTEX_REUSE_DEPTH)
+    contextOne(w, gp.VGT_SHADER_STAGES_EN, 0)
+    contextOne(w, gp.VGT_GS_OUT_PRIM_TYPE, OUTPRIM_TRISTRIP)
+    made.*.wordCount = w.*.at
 }
 
 // ---------------------------------------------------------------------------
@@ -361,10 +401,12 @@ const Chained = struct {
 
 // The colour targets of a pipeline made for dynamic rendering (VkPipeline
 // RenderingCreateInfo in the chain), or of its render pass's subpass;
-// false when one is not of the stage.
-fn targetsOf(info: *const vk.GraphicsPipelineCreateInfo, targets: *u32, count: *u32) -> bool {
+// and its depth and stencil format; false when one is not
+// of the driver's.
+fn targetsOf(info: *const vk.GraphicsPipelineCreateInfo, targets: *u32, count: *u32, depth: *vk.Format) -> bool {
     targets.* = 0
     count.* = 0
+    depth.* = vk.Format.undefined_
     if info.*.renderPass != 0 {
         const p = image.passOf(info.*.renderPass)
         if info.*.subpass != 0 { return false }
@@ -374,6 +416,7 @@ fn targetsOf(info: *const vk.GraphicsPipelineCreateInfo, targets: *u32, count: *
             k += 1
         }
         count.* = p.*.colourCount
+        if p.*.depth != vk.ATTACHMENT_UNUSED { depth.* = p.*.formats[@intCast(usize, p.*.depth)] }
         return true
     }
     var next = info.*.pNext
@@ -381,7 +424,9 @@ fn targetsOf(info: *const vk.GraphicsPipelineCreateInfo, targets: *u32, count: *
         const chained: *const Chained = unsafe { @ptrCast(*const Chained, next.?) }
         if chained.*.sType == vk.StructureType.pipelineRenderingCreateInfo {
             const rendering: *const vk.PipelineRenderingCreateInfo = unsafe { @ptrCast(*const vk.PipelineRenderingCreateInfo, next.?) }
-            if rendering.*.viewMask != 0 || rendering.*.colorAttachmentCount > 8 || rendering.*.depthAttachmentFormat != vk.Format.undefined_ || rendering.*.stencilAttachmentFormat != vk.Format.undefined_ { return false }
+            if rendering.*.viewMask != 0 || rendering.*.colorAttachmentCount > 8 { return false }
+            depth.* = if rendering.*.depthAttachmentFormat != vk.Format.undefined_ { rendering.*.depthAttachmentFormat } else { rendering.*.stencilAttachmentFormat }
+            if depth.* != vk.Format.undefined_ && !formats.isDepthStencil(depth.*) { return false }
             var k: usize = 0
             while k < @intCast(usize, rendering.*.colorAttachmentCount) {
                 const format = rendering.*.pColorAttachmentFormats.?[k]
@@ -404,10 +449,6 @@ fn targetsOf(info: *const vk.GraphicsPipelineCreateInfo, targets: *u32, count: *
 
 pub var lastFailure: shader.Failure = undefined // (per run)
 
-const MOST_CODE: usize = 16384
-
-var compiled: [MOST_CODE]u32 = undefined // (per run)
-
 fn sameName(name: ?[*]const u8, text: []const u8) -> bool {
     if name == null { return false }
     var k: usize = 0
@@ -418,83 +459,111 @@ fn sameName(name: ?[*]const u8, text: []const u8) -> bool {
     return name.?[text.length] == 0
 }
 
-// A stage compiled into its block: false when the compiler refused it or
-// it is not that stage.
-fn compileStage(owner: *DeviceObject, stage: *const vk.PipelineShaderStageCreateInfo, wanted: ir.Stage, facts: *shader.Facts, block: *device.Block) -> bool {
-    const module = pipeline.moduleWords(stage.*.module)
-    if !shader.compile(module, std.page_allocator.init(), compiled[0..], facts, &lastFailure) { return false }
-    if facts.*.stage != wanted { return false }
-    if !device.ownBlock(owner, facts.*.words * 4, gpucard.Access.READ | gpucard.Access.EXECUTE, true, block) { return false }
-    const target: [*]u32 = unsafe { @ptrFromInt([*]u32, block.*.bytes) }
-    var k: usize = 0
-    while k < facts.*.words {
-        target[k] = compiled[k]
-        k += 1
-    }
-    return true
+// Why a pipeline of `info` is not made, from its fixed state ("": it may
+// be).
+fn whyNot(info: *const vk.GraphicsPipelineCreateInfo) -> []const u8 {
+    if info.*.flags != 0 { return "pipeline flags are not built" }
+    if info.*.stageCount != 2 || info.*.pTessellationState != null { return "a vertex and a fragment shader is what is built" }
+    if info.*.layout == 0 { return "no pipeline layout" }
+    const ia = info.*.pInputAssemblyState
+    if ia == null || ia.?.*.primitiveRestartEnable != vk.FALSE { return "primitive restart is not built" }
+    if ia.?.*.topology != vk.PrimitiveTopology.triangleList && ia.?.*.topology != vk.PrimitiveTopology.triangleStrip && ia.?.*.topology != vk.PrimitiveTopology.triangleFan { return "points and lines are not built" }
+    const rs = info.*.pRasterizationState
+    if rs == null || rs.?.*.depthClampEnable != vk.FALSE || rs.?.*.rasterizerDiscardEnable != vk.FALSE || rs.?.*.polygonMode != vk.PolygonMode.fill { return "depth clamp, rasterizer discard and polygon modes other than fill are not built" }
+    const ms = info.*.pMultisampleState
+    if ms == null || ms.?.*.rasterizationSamples != vk.SAMPLE_COUNT_1_BIT || ms.?.*.sampleShadingEnable != vk.FALSE || ms.?.*.alphaToCoverageEnable != vk.FALSE || ms.?.*.alphaToOneEnable != vk.FALSE { return "more than one sample is not built" }
+    if ms.?.*.pSampleMask != null && (ms.?.*.pSampleMask.?[0] & 1) == 0 { return "a sample mask that masks the one sample is not built" }
+    const ds = info.*.pDepthStencilState
+    if ds != null && (ds.?.*.flags != 0 || ds.?.*.depthBoundsTestEnable != vk.FALSE) { return "the depth bounds test is not built" }
+    const vp = info.*.pViewportState
+    if vp == null || vp.?.*.viewportCount != 1 || vp.?.*.scissorCount != 1 { return "one viewport and scissor is what is built" }
+    const cb = info.*.pColorBlendState
+    if cb != null && cb.?.*.logicOpEnable != vk.FALSE { return "logic operations are not built" }
+    return ""
 }
 
-fn takes(info: *const vk.GraphicsPipelineCreateInfo) -> bool {
-    if info.*.flags != 0 || info.*.stageCount != 2 || info.*.pTessellationState != null || info.*.layout == 0 { return false }
-    const ia = info.*.pInputAssemblyState
-    if ia == null || ia.?.*.primitiveRestartEnable != vk.FALSE || (ia.?.*.topology != vk.PrimitiveTopology.triangleList && ia.?.*.topology != vk.PrimitiveTopology.triangleStrip) { return false }
-    const rs = info.*.pRasterizationState
-    if rs == null || rs.?.*.depthClampEnable != vk.FALSE || rs.?.*.rasterizerDiscardEnable != vk.FALSE || rs.?.*.polygonMode != vk.PolygonMode.fill || rs.?.*.depthBiasEnable != vk.FALSE || rs.?.*.lineWidth != 1.0 { return false }
-    const ms = info.*.pMultisampleState
-    if ms == null || ms.?.*.rasterizationSamples != vk.SAMPLE_COUNT_1_BIT || ms.?.*.sampleShadingEnable != vk.FALSE || ms.?.*.alphaToCoverageEnable != vk.FALSE || ms.?.*.alphaToOneEnable != vk.FALSE { return false }
-    if ms.?.*.pSampleMask != null && (ms.?.*.pSampleMask.?[0] & 1) == 0 { return false }
-    const ds = info.*.pDepthStencilState
-    if ds != null && (ds.?.*.depthTestEnable != vk.FALSE || ds.?.*.depthWriteEnable != vk.FALSE || ds.?.*.depthBoundsTestEnable != vk.FALSE || ds.?.*.stencilTestEnable != vk.FALSE) { return false }
-    const vp = info.*.pViewportState
-    if vp == null || vp.?.*.viewportCount != 1 || vp.?.*.scissorCount != 1 { return false }
-    const cb = info.*.pColorBlendState
-    if cb != null && cb.?.*.logicOpEnable != vk.FALSE { return false }
-    return true
+// radv_translate_stencil_op.
+fn stencilOp(op: vk.StencilOp) -> u32 {
+    if op == vk.StencilOp.zero { return gp.STENCIL_ZERO }
+    if op == vk.StencilOp.replace { return gp.STENCIL_REPLACE_TEST }
+    if op == vk.StencilOp.incrementAndClamp { return gp.STENCIL_ADD_CLAMP }
+    if op == vk.StencilOp.decrementAndClamp { return gp.STENCIL_SUB_CLAMP }
+    if op == vk.StencilOp.invert { return gp.STENCIL_INVERT }
+    if op == vk.StencilOp.incrementAndWrap { return gp.STENCIL_ADD_WRAP }
+    if op == vk.StencilOp.decrementAndWrap { return gp.STENCIL_SUB_WRAP }
+    return gp.STENCIL_KEEP
 }
+
+// VkCompareOp and the hardware's compare functions have the same numbers
+// (radv_emit_depth_control writes the one as the other).
+fn compareOf(op: vk.CompareOp) -> u32 { return @bitCast(u32, @intFromEnum(op)) & 7 }
+
+// The depth and stencil registers of a pipeline in a pass of the format
+// `made.depthFormat`: a test of an aspect the pass does not have is off.
+fn depthState(made: *GraphicsPipelineObject, given: ?*const vk.PipelineDepthStencilStateCreateInfo) -> void {
+    made.*.depthControl = 0
+    made.*.stencilControl = 0
+    const none = [2]u32{ 0, 0 }
+    made.*.stencil = Stencil.{ .compare = none, .write = none, .reference = none }
+    const f = &made.*.psFacts
+    made.*.shaderControl = packets.put(gp.DB_SHADER_CONTROL__Z_ORDER, gp.EARLY_Z_THEN_LATE_Z) | (if f.*.kills { gp.DB_SHADER_CONTROL__KILL_ENABLE } else { 0 }) | (if f.*.writesDepth { gp.DB_SHADER_CONTROL__Z_EXPORT_ENABLE } else { 0 })
+    var shape: formats.Shape = undefined
+    if given == null || !formats.shape(made.*.depthFormat, &shape) { return }
+    const ds = given.?
+    if shape.depth && ds.*.depthTestEnable != vk.FALSE {
+        made.*.depthControl |= gp.DB_DEPTH_CONTROL__Z_ENABLE | packets.put(gp.DB_DEPTH_CONTROL__ZFUNC, compareOf(ds.*.depthCompareOp))
+        if ds.*.depthWriteEnable != vk.FALSE { made.*.depthControl |= gp.DB_DEPTH_CONTROL__Z_WRITE_ENABLE }
+    }
+    if shape.stencil && ds.*.stencilTestEnable != vk.FALSE {
+        const a = &ds.*.front
+        const b = &ds.*.back
+        made.*.depthControl |= gp.DB_DEPTH_CONTROL__STENCIL_ENABLE | gp.DB_DEPTH_CONTROL__BACKFACE_ENABLE | packets.put(gp.DB_DEPTH_CONTROL__STENCILFUNC, compareOf(a.*.compareOp)) | packets.put(gp.DB_DEPTH_CONTROL__STENCILFUNC_BF, compareOf(b.*.compareOp))
+        made.*.stencilControl = packets.put(gp.DB_STENCIL_CONTROL__STENCILFAIL, stencilOp(a.*.failOp)) | packets.put(gp.DB_STENCIL_CONTROL__STENCILZPASS, stencilOp(a.*.passOp)) | packets.put(gp.DB_STENCIL_CONTROL__STENCILZFAIL, stencilOp(a.*.depthFailOp)) | packets.put(gp.DB_STENCIL_CONTROL__STENCILFAIL_BF, stencilOp(b.*.failOp)) | packets.put(gp.DB_STENCIL_CONTROL__STENCILZPASS_BF, stencilOp(b.*.passOp)) | packets.put(gp.DB_STENCIL_CONTROL__STENCILZFAIL_BF, stencilOp(b.*.depthFailOp))
+        made.*.stencil.compare = [2]u32{ a.*.compareMask & 0xFF, b.*.compareMask & 0xFF }
+        made.*.stencil.write = [2]u32{ a.*.writeMask & 0xFF, b.*.writeMask & 0xFF }
+        made.*.stencil.reference = [2]u32{ a.*.reference & 0xFF, b.*.reference & 0xFF }
+    }
+}
+
+const WHAT: []const u8 = "a graphics pipeline"
 
 fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.Pipeline) -> vk.Result {
     into.* = 0
     lastFailure.kind = ir.Failure.none
-    if !takes(info) { return vk.Result.errorUnknown }
+    const why = whyNot(info)
+    if why.length != 0 { return refuse.unknown(WHAT, why) }
     var vertexStage: usize = 2
     var fragmentStage: usize = 2
     var k: usize = 0
     while k < 2 {
         const s = &info.*.pStages.?[k]
-        if s.*.module == 0 || !sameName(s.*.pName, "main") || s.*.pSpecializationInfo != null || s.*.flags != 0 { return vk.Result.errorUnknown }
+        if s.*.module == 0 || !sameName(s.*.pName, "main") || pipeline.specialized(s.*.pSpecializationInfo) || s.*.flags != 0 { return refuse.unknown(WHAT, "a stage's entry is main, without flags or specialization") }
         if s.*.stage == vk.SHADER_STAGE_VERTEX_BIT { vertexStage = k }
         if s.*.stage == vk.SHADER_STAGE_FRAGMENT_BIT { fragmentStage = k }
         k += 1
     }
-    if vertexStage == 2 || fragmentStage == 2 { return vk.Result.errorUnknown }
+    if vertexStage == 2 || fragmentStage == 2 { return refuse.unknown(WHAT, "a vertex and a fragment shader is what is built") }
     var targets: u32 = 0
     var targetCount: u32 = 0
-    if !targetsOf(info, &targets, &targetCount) { return vk.Result.errorUnknown }
+    var depthFormat = vk.Format.undefined_
+    if !targetsOf(info, &targets, &targetCount, &depthFormat) { return refuse.unknown(WHAT, "its attachments are not of the driver's formats") }
     // The dynamic states.
-    var dynamicViewport = false
-    var dynamicScissor = false
-    var dynamicBlend = false
+    var dynamic: u32 = 0
     if info.*.pDynamicState != null {
         const d = info.*.pDynamicState.?
         k = 0
         while k < @intCast(usize, d.*.dynamicStateCount) {
-            const state = d.*.pDynamicStates.?[k]
-            if state == vk.DynamicState.viewport {
-                dynamicViewport = true
-            } else if state == vk.DynamicState.scissor {
-                dynamicScissor = true
-            } else if state == vk.DynamicState.blendConstants {
-                dynamicBlend = true
-            } else {
-                return vk.Result.errorUnknown
-            }
+            const state = @intFromEnum(d.*.pDynamicStates.?[k])
+            if state < 0 || state > 8 { return refuse.unknown(WHAT, "a dynamic state that is not one of Vulkan 1.0") }
+            dynamic |= @intCast(u32, 1) << @intCast(u5, state)
             k += 1
         }
     }
     const vp = info.*.pViewportState.?
-    if (!dynamicViewport && vp.*.pViewports == null) || (!dynamicScissor && vp.*.pScissors == null) { return vk.Result.errorUnknown }
+    if ((dynamic & Dynamic.VIEWPORT) == 0 && vp.*.pViewports == null) || ((dynamic & Dynamic.SCISSOR) == 0 && vp.*.pScissors == null) { return refuse.unknown(WHAT, "no viewport or scissor") }
     // The vertex input, for the compiler.
-    ir.clearVertexInputs()
+    var inputs: compile.Inputs = undefined
+    compile.noInputs(&inputs)
     var strides: [16]u32 = undefined
     var perInstance: u32 = 0
     k = 0
@@ -507,7 +576,7 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
         k = 0
         while k < @intCast(usize, input.?.*.vertexBindingDescriptionCount) {
             const b = &input.?.*.pVertexBindingDescriptions.?[k]
-            if b.*.binding >= @intCast(u32, MOST_BINDINGS) || b.*.stride > 2048 { return vk.Result.errorUnknown }
+            if b.*.binding >= @intCast(u32, MOST_BINDINGS) || b.*.stride > 2048 { return refuse.unknown(WHAT, "a vertex binding above 15 or a stride above 2048") }
             strides[@intCast(usize, b.*.binding)] = b.*.stride
             if b.*.inputRate == vk.VertexInputRate.instance { perInstance |= @intCast(u32, 1) << @intCast(u5, b.*.binding) }
             k += 1
@@ -517,8 +586,9 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
             const a = &input.?.*.pVertexAttributeDescriptions.?[k]
             var components: u32 = 0
             var number: u32 = 0
-            if a.*.location >= 16 || a.*.binding >= @intCast(u32, MOST_BINDINGS) || !vertexFormat(a.*.format, &components, &number) || a.*.offset > 2047 { return vk.Result.errorUnknown }
-            ir.vertexInputs[@intCast(usize, a.*.location)] = ir.VertexInput.{ .used = true, .binding = a.*.binding, .offset = a.*.offset, .components = components, .number = number, .perInstance = (perInstance >> @intCast(u5, a.*.binding)) & 1 != 0 }
+            if !vertexFormat(a.*.format, &components, &number) { return refuse.unknown(WHAT, "a vertex attribute of a format the driver does not report") }
+            if a.*.location >= 16 || a.*.binding >= @intCast(u32, MOST_BINDINGS) || a.*.offset > 2047 { return refuse.unknown(WHAT, "a vertex attribute's location above 15 or offset above 2047") }
+            inputs.at[@intCast(usize, a.*.location)] = ir.VertexInput.{ .used = true, .binding = a.*.binding, .offset = a.*.offset, .components = components, .number = number, .perInstance = (perInstance >> @intCast(u5, a.*.binding)) & 1 != 0 }
             k += 1
         }
     }
@@ -528,25 +598,22 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
     made.*.kind = pipeline.KIND_GRAPHICS
     made.*.vs.memory = 0
     made.*.ps.memory = 0
-    if !compileStage(owner, &info.*.pStages.?[vertexStage], ir.Stage.vertex, &made.*.vsFacts, &made.*.vs) {
-        dropMade(owner, callbacks, made)
-        return vk.Result.errorUnknown
-    }
-    if !compileStage(owner, &info.*.pStages.?[fragmentStage], ir.Stage.fragment, &made.*.psFacts, &made.*.ps) {
-        dropMade(owner, callbacks, made)
-        return vk.Result.errorUnknown
-    }
-    // What the shaders read must be in the layout: set 0's bindings, the
-    // push words.
     const layout = pipeline.pipelineLayoutOf(info.*.layout)
-    const bindings = made.*.vsFacts.bindings | made.*.psFacts.bindings
-    const pushWords = largest(made.*.vsFacts.pushWords, made.*.psFacts.pushWords)
-    if pushWords * 4 > layout.*.pushBytes || (bindings != 0 && (layout.*.setCount == 0 || (bindings & ~pipeline.setLayoutOf(layout.*.sets[0]).*.present) != 0)) {
+    var table: [128]ir.Binding = undefined
+    const bindings = pipeline.tableOf(layout, &table)
+    const vertexWords = pipeline.moduleWords(info.*.pStages.?[vertexStage].module)
+    const fragmentWords = pipeline.moduleWords(info.*.pStages.?[fragmentStage].module)
+    if !compile.stage(owner, vertexWords, table[0..bindings], &inputs, ir.Stage.vertex, 0, &made.*.vsFacts, &made.*.vs, &lastFailure) || !compile.stage(owner, fragmentWords, table[0..bindings], null, ir.Stage.fragment, 0, &made.*.psFacts, &made.*.ps, &lastFailure) {
         dropMade(owner, callbacks, made)
         return vk.Result.errorUnknown
     }
-    made.*.layout = info.*.layout
+    if !pipeline.withinLayout(&made.*.vsFacts, layout) || !pipeline.withinLayout(&made.*.psFacts, layout) {
+        dropMade(owner, callbacks, made)
+        return refuse.unknown(WHAT, "a shader reads what its layout does not have")
+    }
+    made.*.pushBytes = layout.*.pushBytes
     made.*.targets = targets
+    made.*.dynamic = dynamic
     k = 0
     while k < MOST_BINDINGS {
         made.*.strides[k] = strides[k]
@@ -554,9 +621,13 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
     }
     // The draw's state.
     const ia = info.*.pInputAssemblyState.?
-    made.*.topology = if ia.*.topology == vk.PrimitiveTopology.triangleStrip { gp.DI_PT_TRISTRIP } else { gp.DI_PT_TRILIST }
+    made.*.topology = if ia.*.topology == vk.PrimitiveTopology.triangleStrip { gp.DI_PT_TRISTRIP } else if ia.*.topology == vk.PrimitiveTopology.triangleFan { gp.DI_PT_TRIFAN } else { gp.DI_PT_TRILIST }
     const rs = info.*.pRasterizationState.?
     made.*.suScModeCntl = (if (rs.*.cullMode & vk.CULL_MODE_FRONT_BIT) != 0 { gp.PA_SU_SC_MODE_CNTL__CULL_FRONT } else { 0 }) | (if (rs.*.cullMode & vk.CULL_MODE_BACK_BIT) != 0 { gp.PA_SU_SC_MODE_CNTL__CULL_BACK } else { 0 }) | (if rs.*.frontFace == vk.FrontFace.clockwise { gp.PA_SU_SC_MODE_CNTL__FACE } else { 0 })
+    if rs.*.depthBiasEnable != vk.FALSE { made.*.suScModeCntl |= gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_FRONT_ENABLE | gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_BACK_ENABLE | gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_PARA_ENABLE }
+    made.*.depthBias = [3]f32{ rs.*.depthBiasConstantFactor, rs.*.depthBiasClamp, rs.*.depthBiasSlopeFactor }
+    made.*.depthFormat = depthFormat
+    depthState(made, info.*.pDepthStencilState)
     made.*.targetMask = 0
     k = 0
     while k < 8 {
@@ -572,14 +643,14 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
     if cb != null {
         if cb.?.*.attachmentCount != targetCount {
             dropMade(owner, callbacks, made)
-            return vk.Result.errorUnknown
+            return refuse.unknown(WHAT, "its blend state is of another number of attachments than its render pass")
         }
         k = 0
         while k < @intCast(usize, cb.?.*.attachmentCount) {
             const control = blendControl(&cb.?.*.pAttachments.?[k])
             if control == 0xFFFFFFFF {
                 dropMade(owner, callbacks, made)
-                return vk.Result.errorUnknown
+                return refuse.unknown(WHAT, "a blend factor or operation that is not built")
             }
             made.*.blend[k] = control
             if (targets >> @intCast(u5, k)) & 1 != 0 { made.*.targetMask |= (cb.?.*.pAttachments.?[k].colorWriteMask & 0xF) << @intCast(u5, 4 * k) }
@@ -592,11 +663,8 @@ fn createOne(owner: *DeviceObject, info: *const vk.GraphicsPipelineCreateInfo, c
         }
     }
     made.*.colourControl = packets.put(gp.CB_COLOR_CONTROL__ROP3, gp.ROP3_COPY) | packets.put(gp.CB_COLOR_CONTROL__MODE, if made.*.targetMask != 0 { gp.CB_NORMAL } else { 0 })
-    made.*.dynamicViewport = dynamicViewport
-    made.*.dynamicScissor = dynamicScissor
-    made.*.dynamicBlend = dynamicBlend
-    if !dynamicViewport { made.*.viewport = vp.*.pViewports.?[0] }
-    if !dynamicScissor { made.*.scissor = vp.*.pScissors.?[0] }
+    if (dynamic & Dynamic.VIEWPORT) == 0 { made.*.viewport = vp.*.pViewports.?[0] }
+    if (dynamic & Dynamic.SCISSOR) == 0 { made.*.scissor = vp.*.pScissors.?[0] }
     buildWords(made, owner.*.computeUnitsPerArray)
     into.* = address
     return vk.Result.success
