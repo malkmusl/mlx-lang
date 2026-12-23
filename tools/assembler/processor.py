@@ -63,7 +63,9 @@ def texts(row, rng, few):
                 elif slot.endswith("@"):
                     memory = ["[rbx + rcx*4 + 7]", "[rsi + rdi]", "[r9]", "[eax + 5]", "[edx + r8d*2]", "[rbp + 1]"]
                 else:
-                    memory = [word + a for a in ("[rbx]", "[rbx + 64]", "[rbx + rbp*8]", "[ebx]", "[rsp]", "[rsp]")]
+                    # (A text writes no memory whose address names rbp.)
+                    third = "[rbx + 32]" if "=" in slot or "+" in slot else "[rbx + rbp*8]"
+                    memory = [word + a for a in ("[rbx]", "[rbx + 64]", third, "[ebx]", "[rsp]", "[rsp]")]
                 every = choices(slot, width, length, memory)
                 if row.name in ("div", "idiv", "ldmxcsr", "vldmxcsr"):
                     every = [c for c in every if "64]" not in c and "rbp*" not in c]
