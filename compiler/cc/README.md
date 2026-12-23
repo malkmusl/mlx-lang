@@ -506,6 +506,8 @@ and floating type, pointers and arrays, structs, unions, bit-fields,
 anonymous members, flexible array members, enums, typedefs, every
 statement and operator, GNU case ranges and statement expressions,
 `typeof`, `__attribute__((packed, aligned, transparent_union))`,
+`__attribute__((cleanup(f)))` (f called with the variable's address
+whatever leaves its scope; `tests/cleanupattribute.c`),
 designated initializers
 (GNU ranges too), compound literals, string literals of every kind (`L`,
 `u`, `U`, `u8`, universal character names), `_Generic`,
@@ -543,7 +545,8 @@ overloads of their own, constructors (initializer lists, member default
 initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
-`break`, `continue` and `goto`), for temporaries at the end of their
+`break`, `continue` and `goto`, out of a statement expression too: what
+the expression around it has made ends there), for temporaries at the end of their
 expression (one a reference is bound to, or whose member or element it
 is bound to, a reference member set by braces too, lives as long as the
 reference: `extendBound`, in a static object of its own for a static
