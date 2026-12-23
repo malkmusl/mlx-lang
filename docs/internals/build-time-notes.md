@@ -1191,3 +1191,52 @@ system would take, for the record (not done):
 For a 1.5 s build that is a large change for at most ~1 s; not worth it
 now. -O1 or -O0 for a quick try would be the cheaper lever (mlx-cc's
 objects do not depend on how mlx-cc was optimized, so its epoch stays).
+
+## Results: the memory of the links, the archives and cldr-data (2026-12-23)
+
+std.build records each step's peak memory (`took MS PEAK_KB` in
+`mlx-out/build/cache/*.manifest`). These steps took more than 1 GB:
+
+| Step | Before | After |
+|---|---|---|
+| mlx-voyager, webcore-dump, webcore-test (mlx-ld) | 7.2-7.3 GB | 0.26 GB |
+| brix-symbols-voyager, brix-voyager (mlx-ld) | 7.3, 6.0 GB | 0.21-0.26 GB |
+| cldr-data | 5.5 GB | 0.18 GB |
+| mlx-libWebCore.a (mlx-ar) | 4.3 GB | 0.004 GB |
+| WebCore's and JavaScriptCore's unified sources (mlx-cc) | 2.0-4.5 GB | as before |
+| brix_nebula, libmlxwebport.so (mlx4) | 1.5, 1.0 GB | as before |
+| mlx-webcore_prefix-snapshot (mlx-cc) | 1.0 GB | as before |
+| WTF's FastMalloc (mlx-cc) | 1.4 GB | as before |
+
+"After" is the memory of the process alone. The files it has mapped
+(about 0.9 GB of the 2.4 GB at a time in a link of Voyager) are the
+system's cache, which it takes back when it needs it; they are in the
+peak std.build records (`ru_maxrss`), so a link shows about 1 GB there.
+
+Where the 7.3 GB of a link of Voyager went (2391 objects, 7.6 million
+symbols, 4.2 million relocations, a program of 1.6 GB): the inputs read
+whole into buffers that doubled, 2.8 GB; the symbols' and relocations'
+records, 0.9 GB; the code in an encoder and again in the image, 1.1 GB;
+the names' tables, 0.5 GB; `.strtab` and `.symtab`, 1.3 GB; the line
+tables, 0.2 GB; fixups, addresses written at start and the rest, 0.3 GB.
+None of it is kept now (docs/internals/selfhost-compiler.md, "Relocatable
+objects, archives and the linker"). What is left: the names' table, the
+global symbols' numbers, the addresses written at start, the data area's
+entries and the buffers.
+
+The same link, one after the other on the same files beside a dozen
+other jobs (load 24, four cores), the programs the same byte for byte:
+
+| Link | | Wall | User / sys | Own memory |
+|---|---|---|---|---|
+| voyager | before | 51.1 s | 14.2 s / 7.2 s | 7290 MB |
+| | after | 29.5 s | 9.6 s / 1.1 s | 257 MB |
+| webcore-dump | before | 63.4 s | 14.1 s / 6.7 s | 7290 MB |
+| | after | 28.5 s | 9.4 s / 1.1 s | 257 MB |
+| voyager for brixOS, stripped | before | 42.3 s | 8.4 s / 5.3 s | 5980 MB |
+| | after | 10.7 s | 2.8 s / 0.6 s | 210 MB |
+
+mlx-ar took 15 to 16 s for WebCore's 579 objects and takes 5.5 s (0.4 s
+of processor time); cldr-data took 95 to 184 s and takes 30 s (8 s).
+`tools/check_link.sh` holds a link and an archive of 96 MiB to 64 MiB of
+memory.
