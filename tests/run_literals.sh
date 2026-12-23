@@ -12,7 +12,9 @@
 # tests/896_integer_literal_typed_runtime.mlx (one beside an integer is a
 # value of its type, the smallest and the largest too) and
 # tests/897_wide_branch_values_runtime.mlx (one given to an i128 or u128,
-# and values of several words out of an if and a match), and the programs in
+# and values of several words out of an if and a match) and
+# tests/899_instance_match_type_runtime.mlx (the type of a match an instance
+# decides), and the programs in
 # tests/support/literal_values_invalid, a number its place does not hold,
 # are rejected.
 #
@@ -51,6 +53,7 @@ run 303_slice_address_runtime "a slice stored through its address keeps its leng
 run 895_integer_literal_float_runtime "an integer literal is the f32 or f64 its place wants, exactly"
 run 896_integer_literal_typed_runtime "an integer literal beside an integer, in a match and in a range is a value of that type, up to its bounds"
 run 897_wide_branch_values_runtime "a literal given to an i128 is that number, and an if and a match give every word of their value"
+run 899_instance_match_type_runtime "a match decided in an instance has the type of the arm it takes"
 
 fixtures=escapes_invalid
 expect() {
@@ -92,6 +95,7 @@ expect large_branch 'large_branch.mlx:2:43: error: MLX-E4001: the value of this 
 expect bitcast_float 'bitcast_float.mlx:4:29: error: MLX-E4001: a float of no type has the bits of an `f64`, and `u32` is not of its size'
 expect bitcast_float_generic 'bitcast_float_generic.mlx:3:53: error: MLX-E4001: a float of no type has the bits of an `f64`, and `u16` is not of its size'
 expect bitcast_large 'bitcast_large.mlx:3:28: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect wide_run_time 'wide_run_time.mlx:5:21: error: MLX-E4001: an integer worked out where the program runs does not become a `i128` by itself'
 expect large_range 'large_range.mlx:5:12: error: MLX-E4001: the value of this expression does not fit in `u8`'
 
 if [[ $failures -ne 0 ]]; then
