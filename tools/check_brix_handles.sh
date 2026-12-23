@@ -171,6 +171,7 @@ ok   branch: what the child wrote through its handle is in the stream
 ok   branch: eight children of a table of 4,094 handles, each with all of them
 ok   branch: the machine's free memory is what it was before them
 ok   branch: every handle closed
+ok   spawn: with a handle that lacks the transfer right (no right)
 ok   spawn: a program started with sixteen handles from all over the table
 ok   spawn: it ended
 ok   spawn: it has exactly those, in its slots 0 to 15
