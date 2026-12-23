@@ -1,0 +1,660 @@
+diff --git a/compiler/selfhost/object/elf64_dynamic.mlx b/compiler/selfhost/object/elf64_dynamic.mlx
+index a1f752c0f..4b43da3a2 100644
+--- a/compiler/selfhost/object/elf64_dynamic.mlx
++++ b/compiler/selfhost/object/elf64_dynamic.mlx
+@@ -79,6 +79,9 @@ const DATA_SECTION: u16 = 9
+ // placeZeroDataApart): .bss after .data, in memory only, before .shstrtab.
+ const ZERO_SECTION: u16 = 10
+ 
++// The needed libraries' names, first in .dynstr after its NUL.
++const NEEDED_NAMES: usize = 1
++
+ const DT_NULL: u64 = 0
+ const DT_NEEDED: u64 = 1
+ const DT_HASH: u64 = 4
+@@ -194,7 +197,12 @@ fn sameName(first: [*]const u8, second: [*]const u8, length: usize) -> bool {
+     return true
+ }
+ 
+-pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout {
++pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout { return layoutFor(enc, encoder_module.pos(enc), needed, needed_count, naming) }
++
++// The layout of an image whose code is `code_length` bytes: the encoder's
++// own (layout), or a linker's that goes to the file piece by piece and is
++// never all in the encoder (link.mlx).
++pub fn layoutFor(enc: *encoder_module.Encoder, code_length: usize, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout {
+     const imports = encoder_module.importCount(enc)
+     const exports = encoder_module.exportCount(enc)
+     const data_exports = encoder_module.dataExportCount(enc)
+@@ -244,7 +252,6 @@ pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed
+     const headers_end = rela_offset + 24 * got_slots
+     var text_offset = elf64.alignUp(headers_end, elf64.PAGE_SIZE)
+     if text_offset < elf64.TEXT_FILE_OFFSET { text_offset = elf64.TEXT_FILE_OFFSET }
+-    const code_length = encoder_module.pos(enc)
+     // (Data aligned beyond a page, `alignas(16384)`, has its start so:
+     // the segment's and the data area's after the GOT.)
+     var data_alignment: usize = elf64.PAGE_SIZE
+@@ -392,13 +399,13 @@ fn dynamicEntry(buffer: [*]u8, at: usize, tag: u64, value: u64) -> usize {
+     return at + 16
+ }
+ 
++// The image whole in memory: its head (writeHead), the code, .dynamic,
++// the GOT, the data and the thread-local image, .shstrtab and the section
++// headers (writeTail), the build id last. A linker's image, which may be
++// half a gigabyte, goes to its file piece by piece from the same parts
++// (link.mlx).
+ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming) -> elf64.BuildResult {
+     const shape = layout(enc, needed, needed_count, naming)
+-    const versioned = naming.versionLength > 0
+-    const sections = shape.sectionCount
+-    const has_zero = shape.zeroSize > 0
+-    // .shstrtab's index: after .bss when there is one.
+-    const names_section = SECTION_COUNT - 1 + (if has_zero { 1 } else { 0 })
+     const base = if shared { 0 } else { elf64.LOAD_VADDR }
+     const buffer_opt = allocator.alloc(shape.totalSize, 8)
+     if buffer_opt == null {
+@@ -406,8 +413,46 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+     }
+     const buffer = buffer_opt.?
+     mem.zero(buffer, shape.totalSize)
++    writeHead(buffer, enc, needed, needed_count, shared, naming, &shape)
++    if encoder_module.tlsSize() > 0 {
++        unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.tlsOffset), encoder_module.tlsBytes(), encoder_module.tlsSize()) }
++    }
++    unsafe { encoder_module.fillData(enc, @ptrFromInt([*]u8, @intFromPtr(buffer) + shape.mlxDataOffset)) }
++    // The addresses a constant table's image (in the code) holds: an
++    // executable is loaded at its base. A shared object, loaded anywhere,
++    // has none (the lowering builds such a table where it is used): no
++    // relocation of this image would put them there.
++    if encoder_module.codeAddressCount(enc) > 0 {
++        const placed = !shared && encoder_module.fillCodeAddresses(enc, vaddr(base, shape.textOffset), vaddr(base, shape.mlxDataOffset))
++        if !placed {
++            allocator.free(buffer, shape.totalSize, 8)
++            unsafe { return elf64.BuildResult.{ .valid = false, .buffer = @ptrFromInt([*]u8, 0), .size = 0 } }
++        }
++    }
++    // .text, with GOT and data references resolved.
++    encoder_module.applyLinkFixups(enc, shape.gotOffset - shape.textOffset, shape.mlxDataOffset - shape.textOffset, shape.zeroOffset - shape.textOffset)
++    unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.textOffset), @ptrCast([*]const u8, enc.*.buf.*.items), shape.codeLength) }
++    writeDynamic(buffer, shape.dynamicOffset, enc, needed, needed_count, shared, naming, &shape)
++    writeTail(buffer, 0, enc, shared, naming, &shape)
++    if naming.buildId {
++        var id = buildIdStart()
++        buildIdAdd(&id, buffer, shape.sectionOffset)
++        buildIdEnd(&id, buffer + shape.noteOffset + 16)
++    }
++    return elf64.BuildResult.{ .valid = true, .buffer = buffer, .size = shape.totalSize }
++}
++
++// Everything before the code (headersEnd bytes; `buffer` is zeroed): the
++// ELF and program headers, .interp, the build id's note without its id,
++// .hash, .dynsym, .dynstr, the version sections and .rela.dyn.
++pub fn writeHead(buffer: [*]u8, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming, place: *const Layout) -> void {
++    const shape = place.*
++    const versioned = naming.versionLength > 0
++    const sections = shape.sectionCount
++    const has_zero = shape.zeroSize > 0
++    const names_section = namesSection(place)
++    const base = if shared { 0 } else { elf64.LOAD_VADDR }
+     const imports = encoder_module.importCount(enc)
+-    const got_slots = imports + encoder_module.dataGotCount(enc)
+     const exports = encoder_module.exportCount(enc)
+     const data_exports = encoder_module.dataExportCount(enc)
+ 
+@@ -454,7 +499,6 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+     programHeader(buffer, base, 6, 1685382481, 6, 0, 0, 16) // PT_GNU_STACK (not executable)
+     if encoder_module.tlsSize() > 0 {
+         programHeader(buffer, base, 7, 7, 4, shape.tlsOffset, encoder_module.tlsSize(), encoder_module.tlsAlignment()) // PT_TLS
+-        unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.tlsOffset), encoder_module.tlsBytes(), encoder_module.tlsSize()) }
+     }
+     // The build id's note (its id last, below).
+     if naming.buildId {
+@@ -475,8 +519,7 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+     }
+ 
+     // .dynstr: library names, then imported and exported function names.
+-    var string_at: usize = 1
+-    const needed_names = string_at
++    var string_at: usize = NEEDED_NAMES
+     var index: usize = 0
+     while index < needed_count {
+         const length = cLength(needed[index])
+@@ -536,18 +579,6 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+         elf.writeU64(buffer, rela + 16, 0)
+         index += 1
+     }
+-    unsafe { encoder_module.fillData(enc, @ptrFromInt([*]u8, @intFromPtr(buffer) + shape.mlxDataOffset)) }
+-    // The addresses a constant table's image (in the code) holds: an
+-    // executable is loaded at its base. A shared object, loaded anywhere,
+-    // has none (the lowering builds such a table where it is used): no
+-    // relocation of this image would put them there.
+-    if encoder_module.codeAddressCount(enc) > 0 {
+-        const placed = !shared && encoder_module.fillCodeAddresses(enc, vaddr(base, shape.textOffset), vaddr(base, shape.mlxDataOffset))
+-        if !placed {
+-            allocator.free(buffer, shape.totalSize, 8)
+-            unsafe { return elf64.BuildResult.{ .valid = false, .buffer = @ptrFromInt([*]u8, 0), .size = 0 } }
+-        }
+-    }
+ 
+     // The soname and the version's name; .gnu.version (imports global,
+     // exports the version, 2) and .gnu.version_d (the base version, named
+@@ -576,15 +607,17 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+         elf.writeU32(buffer, shape.hashOffset + 12 + index * 4, @intCast(u32, index - 1))
+         index += 1
+     }
++}
+ 
+-    // .text, with GOT and data references resolved.
+-    encoder_module.applyLinkFixups(enc, shape.gotOffset - shape.textOffset, shape.mlxDataOffset - shape.textOffset, shape.zeroOffset - shape.textOffset)
+-    unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.textOffset), @ptrCast([*]const u8, enc.*.buf.*.items), shape.codeLength) }
+-
+-    // .dynamic
+-    var dynamic_at = shape.dynamicOffset
+-    var name_at = needed_names
+-    index = 0
++// .dynamic (dynamicSize bytes) at `at` of `buffer`, zeroed there.
++pub fn writeDynamic(buffer: [*]u8, at: usize, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming, place: *const Layout) -> void {
++    const shape = place.*
++    const versioned = naming.versionLength > 0
++    const base = if shared { 0 } else { elf64.LOAD_VADDR }
++    const got_slots = encoder_module.importCount(enc) + encoder_module.dataGotCount(enc)
++    var dynamic_at = at
++    var name_at: usize = NEEDED_NAMES
++    var index: usize = 0
+     while index < needed_count {
+         dynamic_at = dynamicEntry(buffer, dynamic_at, DT_NEEDED, @intCast(u64, name_at))
+         name_at += cLength(needed[index]) + 1
+@@ -613,27 +646,42 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+     }
+     dynamic_at = dynamicEntry(buffer, dynamic_at, DT_DEBUG, 0)
+     dynamic_at = dynamicEntry(buffer, dynamic_at, DT_NULL, 0)
++}
+ 
+-    // .shstrtab and section headers
++// .shstrtab's index: after .bss when there is one.
++fn namesSection(place: *const Layout) -> usize { return SECTION_COUNT - 1 + (if place.*.zeroSize > 0 { 1 } else { 0 }) }
++
++// Everything after the data (.shstrtab and the section headers, totalSize
++// - shstrtabOffset bytes): `buffer`, zeroed, holds the image from `origin`
++// (0 for the whole image).
++pub fn writeTail(buffer: [*]u8, origin: usize, enc: *encoder_module.Encoder, shared: bool, naming: Naming, place: *const Layout) -> void {
++    const shape = place.*
++    const versioned = naming.versionLength > 0
++    const sections = shape.sectionCount
++    const has_zero = shape.zeroSize > 0
++    const names_section = namesSection(place)
++    const base = if shared { 0 } else { elf64.LOAD_VADDR }
++    const got_slots = encoder_module.importCount(enc) + encoder_module.dataGotCount(enc)
++    const names_from = shape.shstrtabOffset - origin
+     var name_index: usize = 0
+     for byte in "|.interp|.hash|.dynsym|.dynstr|.rela.dyn|.text|.dynamic|.got|.data|.shstrtab|.gnu.version|.gnu.version_d|" {
+-        buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
++        buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
+         name_index += 1
+     }
+     if has_zero {
+         for byte in ".bss|" {
+-            buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
++            buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
+             name_index += 1
+         }
+     }
+     const note_name = name_index
+     if naming.buildId {
+         for byte in ".note.gnu.build-id|" {
+-            buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
++            buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
+             name_index += 1
+         }
+     }
+-    const sh = shape.sectionOffset
++    const sh = shape.sectionOffset - origin
+     sectionHeader(buffer, base, sh + 64, 1, 1, 2, shape.interpOffset, shape.interpLength + 1, 0, 0, 1, 0)
+     sectionHeader(buffer, base, sh + 128, 9, 5, 2, shape.hashOffset, shape.hashSize, 3, 0, 8, 4)
+     sectionHeader(buffer, base, sh + 192, 15, 11, 2, shape.dynsymOffset, 24 * shape.symbolCount, 4, 1, 8, 24)
+@@ -652,65 +700,77 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
+         sectionHeader(buffer, base, names_at + 64, 77, SHT_GNU_VERSYM, 2, shape.versymOffset, 2 * shape.symbolCount, 3, 0, 2, 2)
+         sectionHeader(buffer, base, names_at + 128, 90, SHT_GNU_VERDEF, 2, shape.verdefOffset, shape.verdefSize, 4, 2, 8, 0)
+     }
+-    // .note.gnu.build-id (SHT_NOTE) after them all, then the id: the
+-    // hash of everything up to the section headers.
+-    if naming.buildId {
+-        sectionHeader(buffer, base, sh + (sections - 1) * 64, @intCast(u32, note_name), 7, 2, shape.noteOffset, NOTE_SIZE, 0, 0, 4, 0)
+-        buildIdOf(buffer, shape.sectionOffset, buffer + shape.noteOffset + 16)
+-    }
+-
+-    return elf64.BuildResult.{ .valid = true, .buffer = buffer, .size = shape.totalSize }
++    // .note.gnu.build-id (SHT_NOTE) after them all.
++    if naming.buildId { sectionHeader(buffer, base, sh + (sections - 1) * 64, @intCast(u32, note_name), 7, 2, shape.noteOffset, NOTE_SIZE, 0, 0, 4, 0) }
+ }
+ 
+-// The build id of `size` bytes (a multiple of 8: the section headers'
+-// offset) into `into` (BUILD_ID_SIZE bytes): not a cryptographic hash, an
++// The build id: a hash of the image's bytes up to the section headers (a
++// multiple of 8), its own place zero. Not a cryptographic hash, an
+ // identity. Four lanes of 64-bit words, each mixed by multiplication and
+ // rotation (one word of every four to a lane: a gigabyte's program takes
+-// a fraction of a second), then folded together with the size.
+-fn buildIdOf(bytes: [*]const u8, size: usize, into: [*]u8) -> void {
+-    const prime_one: u64 = 11400714785074694791
+-    const prime_two: u64 = 14029467366897019727
+-    var lanes: [4]u64 = [4]u64{ 2870177450012600261, 6983438078262162902, 1609587929392839161, 9650029242287828579 }
++// a fraction of a second), then folded together with the size. The bytes
++// come in one go or in pieces, every piece but the last a multiple of
++// BUILD_ID_PIECE.
++pub const BUILD_ID_PIECE: usize = 32
++const PRIME_ONE: u64 = 11400714785074694791
++const PRIME_TWO: u64 = 14029467366897019727
++
++pub const BuildId = struct {
++    lanes: [4]u64
++    size: usize
++}
++
++pub fn buildIdStart() -> BuildId {
++    return BuildId.{ .lanes = [4]u64{ 2870177450012600261, 6983438078262162902, 1609587929392839161, 9650029242287828579 }, .size = 0 }
++}
++
++pub fn buildIdAdd(id: *BuildId, bytes: [*]const u8, size: usize) -> void {
++    var first = id.*.lanes[0]
++    var second = id.*.lanes[1]
++    var third = id.*.lanes[2]
++    var fourth = id.*.lanes[3]
+     var at: usize = 0
+-    while at + 32 <= size {
+-        var lane: usize = 0
+-        while lane < 4 {
+-            const word = word64(bytes, at + lane * 8)
+-            lanes[lane] = rotate31(lanes[lane] +% word *% prime_two) *% prime_one
+-            lane += 1
+-        }
+-        at += 32
+-    }
++    while at + BUILD_ID_PIECE <= size {
++        first = rotate31(first +% word64(bytes, at) *% PRIME_TWO) *% PRIME_ONE
++        second = rotate31(second +% word64(bytes, at + 8) *% PRIME_TWO) *% PRIME_ONE
++        third = rotate31(third +% word64(bytes, at + 16) *% PRIME_TWO) *% PRIME_ONE
++        fourth = rotate31(fourth +% word64(bytes, at + 24) *% PRIME_TWO) *% PRIME_ONE
++        at += BUILD_ID_PIECE
++    }
++    id.*.lanes[0] = first
++    id.*.lanes[1] = second
++    id.*.lanes[2] = third
++    id.*.lanes[3] = fourth
+     var tail: usize = 0
+     while at < size {
+-        lanes[tail & 3] = rotate31(lanes[tail & 3] +% @intCast(u64, bytes[at]) *% prime_two) *% prime_one
++        id.*.lanes[tail & 3] = rotate31(id.*.lanes[tail & 3] +% @intCast(u64, bytes[at]) *% PRIME_TWO) *% PRIME_ONE
+         tail += 1
+         at += 1
+     }
++    id.*.size += size
++}
++
++// The id (BUILD_ID_SIZE bytes) into `into`.
++pub fn buildIdEnd(id: *const BuildId, into: [*]u8) -> void {
+     var out: usize = 0
+     while out < BUILD_ID_SIZE / 8 {
+-        var mixed: u64 = @intCast(u64, size) *% prime_two +% @intCast(u64, out)
++        var mixed: u64 = @intCast(u64, id.*.size) *% PRIME_TWO +% @intCast(u64, out)
+         var lane: usize = 0
+         while lane < 4 {
+-            mixed = rotate27(mixed ^ (lanes[(lane + out) & 3] *% prime_one)) *% prime_two +% prime_one
++            mixed = rotate27(mixed ^ (id.*.lanes[(lane + out) & 3] *% PRIME_ONE)) *% PRIME_TWO +% PRIME_ONE
+             lane += 1
+         }
+         mixed = mixed ^ (mixed >> 33)
+-        mixed = mixed *% prime_two
++        mixed = mixed *% PRIME_TWO
+         mixed = mixed ^ (mixed >> 29)
+         elf.writeU64(into, out * 8, mixed)
+         out += 1
+     }
+ }
+ 
++// (Both targets load unaligned words, little-endian.)
+ fn word64(bytes: [*]const u8, at: usize) -> u64 {
+-    var value: u64 = 0
+-    var index: usize = 8
+-    while index > 0 {
+-        index -= 1
+-        value = (value << 8) | @intCast(u64, bytes[at + index])
+-    }
+-    return value
++    unsafe { return @ptrFromInt(*const u64, @intFromPtr(bytes) + at).* }
+ }
+ 
+ // (The bits a left shift would lose masked off first: a shift that
+diff --git a/std/bootstrap/fs.mlx b/std/bootstrap/fs.mlx
+index 358a305aa..72c501081 100644
+--- a/std/bootstrap/fs.mlx
++++ b/std/bootstrap/fs.mlx
+@@ -154,6 +154,12 @@ pub fn closeResult(descriptor: isize) -> isize { return host.close(descriptor) }
+ pub fn mapFile(file: File, length: usize) -> usize { return host.mapFile(file.descriptor, length) }
+ pub fn unmapFile(address: usize, length: usize) -> void { host.unmapFile(address, length) }
+ 
++// `length` bytes at `address` of such a mapping are not needed for now:
++// their pages leave the process, and come from the file again when they
++// are touched. A program that goes through large files holds what it is
++// at, not all it has seen.
++pub fn releaseMapped(address: usize, length: usize) -> void { host.releaseMapped(address, length) }
++
+ // Whether the file has something to read (or is at its end), waiting up
+ // to `wait_ns` nanoseconds.
+ pub fn readable(file: File, wait_ns: usize) -> bool { return host.readable(file.descriptor, wait_ns) }
+diff --git a/std/bootstrap/os/host.brixos.mlx b/std/bootstrap/os/host.brixos.mlx
+index 3d7b09031..151b27aee 100644
+--- a/std/bootstrap/os/host.brixos.mlx
++++ b/std/bootstrap/os/host.brixos.mlx
+@@ -1032,6 +1032,10 @@ pub fn mapFile(descriptor: isize, length: usize) -> usize {
+ 
+ pub fn unmapFile(address: usize, length: usize) -> void { _ = brix.unmap(address, length) }
+ 
++// (Linux: madvise. A node's pages mapped here are the file's own, shared
++// until written: none of them is this program's to give back.)
++pub fn releaseMapped(address: usize, length: usize) -> void {}
++
+ // A wait for the handle to be readable (or its writer gone).
+ pub fn readable(descriptor: isize, wait_ns: usize) -> bool {
+     var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handleFor(descriptor, false), .want = brix.State.READABLE | brix.State.PEER_GONE, .seen = 0, .reserved = 0 } }
+diff --git a/std/bootstrap/os/host.mlx b/std/bootstrap/os/host.mlx
+index 02e508269..0ac7f988a 100644
+--- a/std/bootstrap/os/host.mlx
++++ b/std/bootstrap/os/host.mlx
+@@ -244,6 +244,15 @@ pub fn mapFile(descriptor: isize, length: usize) -> usize {
+ 
+ pub fn unmapFile(address: usize, length: usize) -> void { _ = linux.syscall2(linux.SYS_munmap, address, length) }
+ 
++// The whole pages in `length` bytes at `address` of a file's mapping given
++// back (madvise, MADV_DONTNEED): the mapping stays, and a page touched
++// again comes from the file.
++pub fn releaseMapped(address: usize, length: usize) -> void {
++    const first = (address + 4095) / 4096 * 4096
++    const end = (address + length) / 4096 * 4096
++    if end > first { _ = linux.syscall3(linux.SYS_madvise, first, end - first, 4) }
++}
++
+ // Whether there is something to read from `descriptor` (or it is at its
+ // end), waiting up to `wait_ns` nanoseconds (poll; a signal does not end
+ // the wait early).
+diff --git a/compiler/selfhost/object/names.mlx b/compiler/selfhost/object/names.mlx
+new file mode 100644
+index 000000000..842f5125e
+--- /dev/null
++++ b/compiler/selfhost/object/names.mlx
+@@ -0,0 +1,275 @@
++// The names a link knows (link.mlx): each name once, with what the linker
++// knows of it, found by its text. A name's text stays where it is, in the
++// object's own string table (the file, mapped); what is kept here is 40
++// bytes a name and a table of 8-byte slots, so a link of four million
++// symbols with a gigabyte and a half of names keeps some hundred
++// megabytes.
++//
++// The names are numbered in the order they came. They lie in blocks that
++// never move (no copy when there are more of them), and the table of
++// slots alone is made anew when it fills.
++const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
++const mem = @import("../../../std/bootstrap/mem.mlx")
++
++pub const Allocator = allocator_module.Allocator
++
++// No name; and in a name's fields: nothing.
++pub const NONE: u32 = 4294967295
++
++pub const Name = struct {
++    // Its text (an address; not NUL-ended for every name).
++    text: usize
++    // What it stands for once the objects are placed (link.mlx).
++    value: usize
++    length: u32
++    // The object that defines it, and the symbol there (NONE: none).
++    object: u32
++    symbol: u32
++    // While the members of archives are chosen the first one that offers
++    // it, then its index among the imports (NONE: none).
++    index: u32
++    // Its offset in the program's .strtab (0: not in it).
++    string: u32
++    // link.mlx's flags and the kind of `value`.
++    flags: u32
++}
++
++const BLOCK_BITS: usize = 14
++const BLOCK_NAMES: usize = 1 << 14
++const FIRST_SLOTS: usize = 4096
++// As many names as symbols have numbers for (link.mlx keeps three bits of
++// 32 for itself).
++pub const MOST: usize = 536870911
++
++pub const Names = struct {
++    allocator: Allocator
++    // The blocks' addresses.
++    blocks: [*]usize
++    blockCount: usize
++    blockRoom: usize
++    count: usize
++    // Open addressing: the high half of a slot is the tag (the high half
++    // of the text's hash), the low half the name's number + 1 (0: free).
++    // The tag alone says where a slot goes, so the table grows without a
++    // look at the texts.
++    slots: [*]u64
++    slotCount: usize
++}
++
++fn wordsOf(address: usize) -> [*]usize {
++    unsafe { return @ptrFromInt([*]usize, address) }
++}
++
++fn allocateWords(allocator: Allocator, count: usize) -> usize {
++    const memory = allocator.alloc(count * 8, 8)
++    if memory == null { return 0 }
++    return @intFromPtr(memory.?)
++}
++
++fn freeWords(allocator: Allocator, address: usize, count: usize) -> void {
++    unsafe { allocator.free(@ptrFromInt([*]u8, address), count * 8, 8) }
++}
++
++fn emptySlots(allocator: Allocator, count: usize) -> usize {
++    const slots = allocateWords(allocator, count)
++    if slots != 0 { unsafe { mem.zero(@ptrFromInt([*]u8, slots), count * 8) } }
++    return slots
++}
++
++fn slotsAt(address: usize) -> [*]u64 {
++    unsafe { return @ptrFromInt([*]u64, address) }
++}
++
++// Makes `names` an empty table; false without memory.
++pub fn initAt(names: *Names, allocator: Allocator) -> bool {
++    names.*.allocator = allocator
++    names.*.count = 0
++    names.*.blockCount = 0
++    names.*.blockRoom = 64
++    const blocks = allocateWords(allocator, 64)
++    const slots = emptySlots(allocator, FIRST_SLOTS)
++    names.*.blocks = wordsOf(blocks)
++    names.*.slots = slotsAt(slots)
++    names.*.slotCount = FIRST_SLOTS
++    return blocks != 0 && slots != 0
++}
++
++pub fn at(names: *Names, index: u32) -> *Name {
++    const number = @intCast(usize, index)
++    const block = names.*.blocks[number >> BLOCK_BITS]
++    unsafe { return @ptrFromInt(*Name, block + (number & (BLOCK_NAMES - 1)) * @sizeOf(Name)) }
++}
++
++pub fn textOf(name: *Name) -> [*]const u8 {
++    unsafe { return @ptrFromInt([*]const u8, name.*.text) }
++}
++
++// ---------------------------------------------------------------------------
++// A text's hash, a word of it at a time: its bytes in words of eight, the
++// last one filled up with zeros, each mixed in, then its length.
++
++const SEED: u64 = 14695981039346656037
++const FACTOR: u64 = 11400714785074694791
++const LOW_BITS: u64 = 72340172838076673
++const HIGH_BITS: u64 = 9259542123273814144
++
++fn mixed(hash: u64, word: u64) -> u64 {
++    const product = (hash ^ word) *% FACTOR
++    return product ^ (product >> 32)
++}
++
++fn wordAt(address: usize) -> u64 {
++    // (Both targets load unaligned words, little-endian.)
++    unsafe { return @ptrFromInt(*const u64, address).* }
++}
++
++fn byteAt(address: usize) -> u8 {
++    unsafe { return @ptrFromInt(*const u8, address).* }
++}
++
++// The `count` bytes (under 8) at `address` as a word.
++fn lastWord(address: usize, count: usize) -> u64 {
++    var word: u64 = 0
++    var index = count
++    while index > 0 {
++        index -= 1
++        word = (word << 8) | @intCast(u64, byteAt(address + index))
++    }
++    return word
++}
++
++pub fn hashOf(text: [*]const u8, length: usize) -> u64 {
++    const address = @intFromPtr(text)
++    var hash: u64 = SEED
++    var index: usize = 0
++    while index + 8 <= length {
++        hash = mixed(hash, wordAt(address + index))
++        index += 8
++    }
++    if index < length { hash = mixed(hash, lastWord(address + index, length - index)) }
++    return mixed(hash, @intCast(u64, length))
++}
++
++// The text at `address` up to its NUL or `limit` bytes: its length, and
++// hashOf that.
++pub fn measure(address: usize, limit: usize, hash_out: *u64) -> usize {
++    var hash: u64 = SEED
++    var index: usize = 0
++    while index + 8 <= limit {
++        const word = wordAt(address + index)
++        // The high bit of the lowest zero byte (and maybe of others after
++        // it).
++        const zeros = (word -% LOW_BITS) & ~word & HIGH_BITS
++        if zeros != 0 {
++            var length = index
++            var rest = zeros
++            while rest & 128 == 0 {
++                rest = rest >> 8
++                length += 1
++            }
++            if length > index { hash = mixed(hash, word & (((zeros & (0 -% zeros)) >> 7) -% 1)) }
++            hash_out.* = mixed(hash, @intCast(u64, length))
++            return length
++        }
++        hash = mixed(hash, word)
++        index += 8
++    }
++    var length = index
++    while length < limit && byteAt(address + length) != 0 { length += 1 }
++    if length > index { hash = mixed(hash, lastWord(address + index, length - index)) }
++    hash_out.* = mixed(hash, @intCast(u64, length))
++    return length
++}
++
++// ---------------------------------------------------------------------------
++
++// The number of the name `text`, whose hash is hashOf it; NONE for none.
++pub fn find(names: *Names, text: [*]const u8, length: usize, hash: u64) -> u32 {
++    const tag = hash >> 32
++    const mask = names.*.slotCount - 1
++    var slot = @intCast(usize, tag) & mask
++    while names.*.slots[slot] != 0 {
++        const held = names.*.slots[slot]
++        if held >> 32 == tag {
++            const number = @intCast(u32, (held & 4294967295) - 1)
++            const known = at(names, number)
++            if @intCast(usize, known.*.length) == length && mem.eql(textOf(known), text, length) { return number }
++        }
++        slot = (slot + 1) & mask
++    }
++    return NONE
++}
++
++// The number of the name `text`, whose hash is hashOf it, a new one's when
++// it is not known yet: its text is kept where it is. NONE without memory
++// (or with more names, or a longer one, than there are numbers for).
++pub fn intern(names: *Names, text: [*]const u8, length: usize, hash: u64) -> u32 {
++    const tag = hash >> 32
++    var mask = names.*.slotCount - 1
++    var slot = @intCast(usize, tag) & mask
++    while names.*.slots[slot] != 0 {
++        const held = names.*.slots[slot]
++        if held >> 32 == tag {
++            const number = @intCast(u32, (held & 4294967295) - 1)
++            const known = at(names, number)
++            if @intCast(usize, known.*.length) == length && mem.eql(textOf(known), text, length) { return number }
++        }
++        slot = (slot + 1) & mask
++    }
++    const count = names.*.count
++    if count >= MOST || length >= 4294967295 { return NONE }
++    if count >> BLOCK_BITS == names.*.blockCount && !addBlock(names) { return NONE }
++    // Three quarters full at most.
++    if (count + 1) * 4 > names.*.slotCount * 3 {
++        if !growSlots(names) { return NONE }
++        mask = names.*.slotCount - 1
++        slot = @intCast(usize, tag) & mask
++        while names.*.slots[slot] != 0 { slot = (slot + 1) & mask }
++    }
++    names.*.slots[slot] = (tag << 32) | @intCast(u64, count + 1)
++    names.*.count = count + 1
++    const number = @intCast(u32, count)
++    at(names, number).* = Name.{ .text = @intFromPtr(text), .value = 0, .length = @intCast(u32, length), .object = NONE, .symbol = NONE, .index = NONE, .string = 0, .flags = 0 }
++    return number
++}
++
++fn addBlock(names: *Names) -> bool {
++    const allocator = names.*.allocator
++    if names.*.blockCount == names.*.blockRoom {
++        const room = names.*.blockRoom * 2
++        const blocks = allocateWords(allocator, room)
++        if blocks == 0 { return false }
++        const old = @intFromPtr(names.*.blocks)
++        unsafe { mem.copy(@ptrFromInt([*]u8, blocks), @ptrFromInt([*]const u8, old), names.*.blockCount * 8) }
++        freeWords(allocator, old, names.*.blockRoom)
++        names.*.blocks = wordsOf(blocks)
++        names.*.blockRoom = room
++    }
++    const block = allocateWords(allocator, BLOCK_NAMES * @sizeOf(Name) / 8)
++    if block == 0 { return false }
++    names.*.blocks[names.*.blockCount] = block
++    names.*.blockCount += 1
++    return true
++}
++
++fn growSlots(names: *Names) -> bool {
++    const room = names.*.slotCount * 2
++    const memory = emptySlots(names.*.allocator, room)
++    if memory == 0 { return false }
++    const slots = slotsAt(memory)
++    const mask = room - 1
++    var index: usize = 0
++    while index < names.*.slotCount {
++        const held = names.*.slots[index]
++        if held != 0 {
++            var slot = @intCast(usize, held >> 32) & mask
++            while slots[slot] != 0 { slot = (slot + 1) & mask }
++            slots[slot] = held
++        }
++        index += 1
++    }
++    freeWords(names.*.allocator, @intFromPtr(names.*.slots), names.*.slotCount)
++    names.*.slots = slots
++    names.*.slotCount = room
++    return true
++}

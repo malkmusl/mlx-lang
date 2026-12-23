@@ -1,7 +1,7 @@
 From 22dc2d80a47f2e659d028102a6173fcfa241da83 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 00:27:42 +0000
-Subject: [PATCH 1/2] mlx4: saturating +| -| *| <<| of 64-bit integers stop at
+Subject: [PATCH 1/3] mlx4: saturating +| -| *| <<| of 64-bit integers stop at
  the bounds at run time
 
 They wrapped: emitArithmeticPolicy returned the raw result for every
@@ -417,7 +417,7 @@ index 000000000..de86e449e
 From b2b37c3c3830686a41fc53244e6cdb3edfc64961 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Wed, 23 Dec 2026 00:40:50 +0000
-Subject: [PATCH 2/2] mlx4: --wide-overflow=trap checks + - * unary - and the
+Subject: [PATCH 2/3] mlx4: --wide-overflow=trap checks + - * unary - and the
  signed / of 64-bit integers by the processor's flags
 
 A checked add, sub or mul of a 64-bit integer is the plain LIR instruction
@@ -1807,6 +1807,1299 @@ index 000000000..a0d2b523e
 +echo "ok   an index out of range is not called an overflow"
 +
 +echo "check_overflow_report.sh: all checks passed"
+-- 
+2.43.0
+
+
+From 50c6005e81d64da269d0ee4cfffce069491f1b75 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 01:04:49 +0000
+Subject: [PATCH 3/3] mlx4: --wide-overflow=report says an overflow's place
+ once and goes on; checks that cannot fire are taken out
+
+--wide-overflow=report: a checked 64-bit operation that overflows calls
+the program's mlxOverflowReport with its place through a thunk that keeps
+the flags, every register and the floating-point state, then goes on with
+the wrapped result. std.crash has the report: the program, the function,
+the file and the line, once for each place, on the error output; one
+report at a time, so it cannot call itself without end. A program without
+mlxOverflowReport is refused.
+
+ir/proven_checks.mlx takes the mark off a checked 64-bit add, sub or mul
+that cannot overflow: by its operands' known bits (widened from a
+narrower integer, masked, shifted, constants), under a test that holds
+wherever it runs (a value below another plus 1, above another less 1, an
+unsigned difference of values in order), and a counter in memory stepped
+under its own test. tests/792 has each rule and next to it a neighbour
+that still traps; the compiler says how many checks it made and proved
+(of its own 9796, 1190).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016fNtSFhMPggCiSppUBxxiL
+---
+ compiler/selfhost/backend/x86_64/codegen.mlx  |   7 +
+ .../backend/x86_64/codegen/emitter.mlx        |   1 +
+ .../selfhost/backend/x86_64/codegen/state.mlx |  62 +-
+ compiler/selfhost/driver/pipeline.mlx         |  16 +
+ compiler/selfhost/ir/optimize.mlx             |   4 +
+ compiler/selfhost/ir/proven_checks.mlx        | 590 ++++++++++++++++++
+ std/src/crash.mlx                             |  44 ++
+ tests/792_wide_overflow_proven_runtime.mlx    | 288 +++++++++
+ tests/run_wide_overflow.sh                    |  20 +-
+ tests/support/overflow_goes_on.mlx            |  48 ++
+ tools/check_overflow_report.sh                |  34 +
+ 11 files changed, 1112 insertions(+), 2 deletions(-)
+ create mode 100644 compiler/selfhost/ir/proven_checks.mlx
+ create mode 100644 tests/792_wide_overflow_proven_runtime.mlx
+ create mode 100644 tests/support/overflow_goes_on.mlx
+
+diff --git a/compiler/selfhost/backend/x86_64/codegen.mlx b/compiler/selfhost/backend/x86_64/codegen.mlx
+index d1fb6a1b8..77bc936db 100644
+--- a/compiler/selfhost/backend/x86_64/codegen.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen.mlx
+@@ -66,6 +66,13 @@ pub const Codegen = struct {
+ 
+     // Keeps each function's frame size as it is emitted (frameSize), for
+     // `mlx4 --report=frames`; called before the code is generated.
++    // --wide-overflow=report: a checked 64-bit operation that overflows
++    // calls the program's mlxOverflowReport and goes on with the wrapped
++    // result (State.flushTrapSites, emitOverflowThunk).
++    pub fn reportOverflows(codegen: *Self) -> void {
++        codegen.*.state.*.overflowReports = true
++    }
++
+     pub fn recordFrames(codegen: *Self, allocator: allocator_module.Allocator) -> void {
+         const count = lir_module.symbolCount(codegen.*.state.*.lir)
+         const words = if count == 0 { 1 } else { count }
+diff --git a/compiler/selfhost/backend/x86_64/codegen/emitter.mlx b/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
+index 38e4763d4..ee38c6bed 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/emitter.mlx
+@@ -36,6 +36,7 @@ pub const Emitter = struct {
+             index += 1
+         }
+         state_module.State.flushTrapSites(state)
++        state_module.State.emitOverflowThunk(state)
+         Self.emitReadOnlyGlobals(state)
+         Self.emitStringLiterals(state)
+     }
+diff --git a/compiler/selfhost/backend/x86_64/codegen/state.mlx b/compiler/selfhost/backend/x86_64/codegen/state.mlx
+index 990bf001b..40badd705 100644
+--- a/compiler/selfhost/backend/x86_64/codegen/state.mlx
++++ b/compiler/selfhost/backend/x86_64/codegen/state.mlx
+@@ -788,8 +788,68 @@ pub const State = struct {
+         state.*.trapSites.*.length = 0
+     }
+ 
++    // A site's report (overflowReports): the call of the overflow thunk,
++    // whose return address is the place the report names (the line table
++    // gives it the operation's line: the site's cold mark), and the jump
++    // back to the instruction after the site's jump, at `back`.
+     fn emitReportStub(state: *Self, back: usize) -> void {
+-        encoder.emitTrapReason(state.*.enc, lir_module.TRAP_OVERFLOW)
++        var thunk: [*]const u8 = undefined
++        unsafe { thunk = @ptrCast([*]const u8, "__mlx_overflow_thunk") }
++        encoder.emitCallRel(state.*.enc, thunk, 20)
++        encoder.emit1(state.*.enc, 0xE9)
++        const from = encoder.pos(state.*.enc) + 4
++        encoder.emit4(state.*.enc, 0, 0, 0, 0)
++        encoder.patch32(state.*.enc, from - 4, @intCast(i32, @intCast(i64, back) - @intCast(i64, from)))
++        state.*.overflowThunkUsed = true
++    }
++
++    // The overflow thunk, once in a program that reports
++    // (overflowReports), after its last function: called from a site's
++    // report in the middle of a function's code, it changes nothing the
++    // code around the site holds. It keeps the flags, every register a
++    // call may change (the callee keeps the others, as an `export fn`
++    // does: mlxOverflowReport is entered as from foreign code) and the
++    // floating-point and vector state (fxsave), aligns the stack, which a
++    // site need not have aligned, and calls the program's
++    // mlxOverflowReport with the site's place, the thunk's own return
++    // address. Nothing below the stack pointer is the function's (its
++    // frame is above it: no red zone), so the pushes overwrite nothing.
++    pub fn emitOverflowThunk(state: *Self) -> void {
++        if !state.*.overflowThunkUsed { return }
++        const enc = state.*.enc
++        var thunk: [*]const u8 = undefined
++        var report: [*]const u8 = undefined
++        unsafe {
++            thunk = @ptrCast([*]const u8, "__mlx_overflow_thunk")
++            report = @ptrCast([*]const u8, "mlxOverflowReport")
++        }
++        encoder.defineSymbol(enc, thunk, 20)
++        // pushfq; push rax, rcx, rdx, rsi, rdi, r8, r9, r10, r11.
++        encoder.emit4(enc, 0x9C, 0x50, 0x51, 0x52)
++        encoder.emit2(enc, 0x56, 0x57)
++        encoder.emit4(enc, 0x41, 0x50, 0x41, 0x51)
++        encoder.emit4(enc, 0x41, 0x52, 0x41, 0x53)
++        // mov rdi, [rsp + 80]: the return address, above the ten words.
++        encoder.emit4(enc, 0x48, 0x8B, 0x7C, 0x24)
++        encoder.emit1(enc, 0x50)
++        // push rbp; mov rbp, rsp; and rsp, -16; sub rsp, 512.
++        encoder.emit4(enc, 0x55, 0x48, 0x89, 0xE5)
++        encoder.emit4(enc, 0x48, 0x83, 0xE4, 0xF0)
++        encoder.emit3(enc, 0x48, 0x81, 0xEC)
++        encoder.emit4(enc, 0x00, 0x02, 0x00, 0x00)
++        // fxsave64 [rsp]; cld.
++        encoder.emit4(enc, 0x48, 0x0F, 0xAE, 0x04)
++        encoder.emit2(enc, 0x24, 0xFC)
++        encoder.emitCallRel(enc, report, 17)
++        // fxrstor64 [rsp]; mov rsp, rbp; pop rbp.
++        encoder.emit4(enc, 0x48, 0x0F, 0xAE, 0x0C)
++        encoder.emit1(enc, 0x24)
++        encoder.emit4(enc, 0x48, 0x89, 0xEC, 0x5D)
++        // pop r11, r10, r9, r8, rdi, rsi, rdx, rcx, rax; popfq; ret.
++        encoder.emit4(enc, 0x41, 0x5B, 0x41, 0x5A)
++        encoder.emit4(enc, 0x41, 0x59, 0x41, 0x58)
++        encoder.emit4(enc, 0x5F, 0x5E, 0x5A, 0x59)
++        encoder.emit3(enc, 0x58, 0x9D, 0xC3)
+     }
+ 
+     fn destroyVector(state: *Self, value: *vector.Vector) -> void {
+diff --git a/compiler/selfhost/driver/pipeline.mlx b/compiler/selfhost/driver/pipeline.mlx
+index 068450622..1e0253adc 100644
+--- a/compiler/selfhost/driver/pipeline.mlx
++++ b/compiler/selfhost/driver/pipeline.mlx
+@@ -18,6 +18,7 @@ const borrows = @import("../sema/borrows.mlx")
+ const ownership_table = @import("../sema/ownership_table.mlx")
+ const raw_wrappers = @import("./raw_wrappers.mlx")
+ const lir = @import("../ir/lir.mlx")
++const proven_checks = @import("../ir/proven_checks.mlx")
+ const lower = @import("../ir/lower.mlx")
+ const optimize = @import("../ir/optimize.mlx")
+ const escape = @import("../ir/escape.mlx")
+@@ -724,6 +725,10 @@ pub const Pipeline = struct {
+         reporter_module.Reporter.metric(reporter, "dead instructions eliminated", optimization.eliminated)
+         reporter_module.Reporter.metric(reporter, "aggregates moved into the frame", optimization.aggregatesInFrame)
+         reporter_module.Reporter.metric(reporter, "locals kept in registers", optimization.localsInRegisters)
++        if options.wideOverflow != 0 {
++            reporter_module.Reporter.metric(reporter, "64-bit overflow checks", proven_checks.seen)
++            reporter_module.Reporter.metric(reporter, "64-bit overflow checks proven unneeded", proven_checks.proven)
++        }
+         reporter_module.Reporter.metric(reporter, "loads of locals stored once", optimization.singleStoreLoads)
+         reporter_module.Reporter.metric(reporter, "aggregate bytes moved into the frame", optimization.aggregateBytesInFrame)
+         // A borrow given to a parameter that keeps it (ir/thread_check.mlx,
+@@ -795,6 +800,17 @@ pub const Pipeline = struct {
+         if options.target != options_module.Target.x86_64_freestanding { encoder_module.placeZeroDataApart(&encoder) }
+         var codegen = codegen_module.Codegen.init(allocator, &encoder, &ir, type_store)
+         if options.reportFrames { codegen_module.Codegen.recordFrames(&codegen, allocator) }
++        if options.wideOverflow == 2 {
++            var report_name: [*]const u8 = undefined
++            unsafe { report_name = @ptrCast([*]const u8, "mlxOverflowReport") }
++            if !lir.findSymbol(&ir, report_name, 17).0 {
++                reporter_module.Reporter.failure(diagnostic.Code.import_not_found, diagnostic.Phase.resolve, "--wide-overflow=report: the program has no mlxOverflowReport to say an overflow with; import std.overflow (a program) or export fn mlxOverflowReport(place: usize) -> void")
++                lower.deinit(&builder)
++                lir.deinit(&ir)
++                return 2
++            }
++            codegen_module.Codegen.reportOverflows(&codegen)
++        }
+         if options.target == options_module.Target.x86_64_freestanding {
+             codegen_module.Codegen.generateFreestanding(&codegen)
+         } else if options.target == options_module.Target.x86_64_brixos && !options.plugin && !options.shared {
+diff --git a/compiler/selfhost/ir/optimize.mlx b/compiler/selfhost/ir/optimize.mlx
+index 26054ef80..8e30ce00c 100644
+--- a/compiler/selfhost/ir/optimize.mlx
++++ b/compiler/selfhost/ir/optimize.mlx
+@@ -6,6 +6,7 @@ const registers = @import("./registers.mlx")
+ const function_dce = @import("./function_dce.mlx")
+ const lir = @import("./lir.mlx")
+ const operands = @import("./operands.mlx")
++const proven_checks = @import("./proven_checks.mlx")
+ const single_store = @import("./single_store.mlx")
+ const region_loads = @import("./region_loads.mlx")
+ const dominance = @import("./dominance.mlx")
+@@ -139,6 +140,9 @@ fn runPasses(ir: *lir.Lir, allocator: allocator_module.Allocator, whole: bool) -
+         recordUses(ir, uses, count)
+         const overwritten = eliminateDeadStores(ir, uses, first, second, count) + eliminateOverwrittenPlaces(ir, uses, count)
+         folded += foldAddressChains(ir, uses, count)
++        // (Before the comparisons join their branches: a counter's test is
++        // read as a comparison and a branch.)
++        const checks_proven = proven_checks.run(ir, allocator)
+         const fused = fuseComparisonBranches(ir, uses, count)
+         const promoted = promoteLocals(ir, uses, first, second, count)
+         var eliminated = eliminateUnused(ir, uses, count) + early_eliminated + overwritten + early_overwritten
+diff --git a/compiler/selfhost/ir/proven_checks.mlx b/compiler/selfhost/ir/proven_checks.mlx
+new file mode 100644
+index 000000000..5b26a6c83
+--- /dev/null
++++ b/compiler/selfhost/ir/proven_checks.mlx
+@@ -0,0 +1,590 @@
++// Checks of 64-bit arithmetic that cannot fire, taken out.
++//
++// A checked add, sub or mul of a 64-bit integer (lir.isChecked: the
++// operation, then a jump on the processor's flags) whose operands are
++// known to leave the result in range loses its mark and is the plain
++// operation again. Only what follows from the instructions themselves:
++//
++//   - known bits. An operand widened from a narrower integer (an extend,
++//     a narrower load), masked, shifted right by a constant, a comparison
++//     or a constant has known zero bits above it, or known copies of its
++//     sign. Unsigned: a sum of two values below 2^63 is below 2^64; a
++//     product whose factors' widths together are 64 bits or fewer fits; a
++//     constant less a value that is at most the constant does not borrow.
++//     Signed: a sum or difference of two values with two or more sign bits
++//     each (within -2^62 .. 2^62 - 1) fits; a product whose factors have
++//     66 sign bits or more together is below 2^62 in size.
++//
++//   - a value under its own test. Where a block S is entered only from a
++//     block H, by the side of H's branch that says so, a comparison made
++//     in H holds in S and in every block S dominates. There, a value
++//     that was `<` something of its type plus 1 fits (`while i < n {
++//     use(i + 1) }`, `if at >= length { return } ... at + 1`), one that
++//     was `>` something, or an unsigned one that was not 0, less 1 fits
++//     (`while left > 0 { left -= 1 }`), and an unsigned a - b fits where
++//     a >= b was tested (`if used > size { return } ... size - used`).
++//     The value is the same instruction's in the comparison and in the
++//     operation (through copies, each of which runs before its reader on
++//     every path), and it is made in H before the comparison or in a
++//     block that dominates H, so it is not made anew between the test
++//     and the operation: to make it anew the program would pass H's
++//     branch again, or leave the blocks S dominates, and would come back
++//     only through that branch.
++//
++//   - a counter stepped under its own test, the counter in memory.
++//     `while i < n { ... i += 1 }` where the step reads `i` again:
++//     the 8-byte local `i` (nothing but loads and two stores touch it,
++//     its address goes nowhere) is loaded in a block H, compared `<`
++//     with anything (unsigned for an unsigned counter, signed for a
++//     signed one) and H's branch goes to block T only when it holds; T
++//     has no other way in. A load of `i` in a block D that T dominates,
++//     with no store to `i` able to run between the branch and the load,
++//     reads the value the test saw, which is below a value of its type,
++//     so that value + 1 fits. No store runs between: the two stores are
++//     the step's own (of this sum, in the step's block B) and one other,
++//     which is in a block T does not dominate (the counter's start; every
++//     block on a path from T's entry to D without passing T's entry again
++//     is dominated by T); and D cannot be reached from the end of B
++//     without passing H again (searched block by block, H not entered; a
++//     search that grows long gives up and the check stays). So an inner
++//     loop that steps an outer loop's counter keeps its check, as does a
++//     step by more than one, a `<=` test, and a counter that is also
++//     assigned elsewhere.
++//
++// The compiler's own address arithmetic (an element's or a field's
++// address, a many-pointer's step) is never marked: it is not checked
++// arithmetic. tests/792_wide_overflow_proven_runtime.mlx has a case of
++// each rule and, next to each, one that differs in the one thing the
++// rule needs and still traps.
++const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
++const lir = @import("./lir.mlx")
++const operands = @import("./operands.mlx")
++const dominance = @import("./dominance.mlx")
++const region_loads = @import("./region_loads.mlx")
++
++// The checks taken out, of all functions lowered so far, and the checked
++// operations seen (the driver's metrics).
++pub var proven: usize = 0 // (per run)
++pub var seen: usize = 0 // (per run)
++
++const SEARCH_LIMIT: usize = 512
++
++pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> usize {
++    const count = lir.instCount(ir)
++    var checked: usize = 0
++    var dropped: usize = 0
++    var index: usize = 0
++    while index < count {
++        const inst = lir.getInst(ir, index)
++        if lir.isChecked(inst) {
++            checked += 1
++            if fitsByBits(ir, inst, count) {
++                clear(ir, index)
++                dropped += 1
++            }
++        }
++        index += 1
++    }
++    seen += checked
++    if dropped < checked { dropped += steppedCounters(ir, allocator, count) }
++    proven += dropped
++    return dropped
++}
++
++fn clear(ir: *lir.Lir, index: usize) -> void {
++    var inst = lir.getInst(ir, index)
++    inst.flags = inst.flags & ~(lir.FLAG_CHECKED_SIGNED | lir.FLAG_CHECKED_UNSIGNED)
++    lir.setInst(ir, index, inst)
++}
++
++fn fitsByBits(ir: *lir.Lir, inst: lir.Inst, count: usize) -> bool {
++    if inst.flags & lir.FLAG_CHECKED_SIGNED != 0 {
++        const left = signBits(ir, inst.arg0, count, 0)
++        const right = signBits(ir, inst.arg1, count, 0)
++        if inst.opcode == lir.Opcode.mul { return left + right >= 66 }
++        return left >= 2 && right >= 2
++    }
++    const left = zeroBits(ir, inst.arg0, count, 0)
++    const right = zeroBits(ir, inst.arg1, count, 0)
++    if inst.opcode == lir.Opcode.add { return left >= 1 && right >= 1 }
++    if inst.opcode == lir.Opcode.mul { return left + right >= 64 }
++    // sub: a constant less a value that is at most it.
++    const minuend = resolve(ir, inst.arg0, count)
++    if minuend == lir.NONE || lir.getInst(ir, minuend).opcode != lir.Opcode.const_i || right == 0 { return false }
++    var largest: usize = 0
++    if right < 64 { largest = 18446744073709551615 >> right }
++    return lir.getInst(ir, minuend).arg0 >= largest
++}
++
++// `value` through its copies (NONE: no instruction).
++fn resolve(ir: *lir.Lir, value: usize, count: usize) -> usize {
++    var at = value
++    var steps: usize = 0
++    while at != lir.NONE && at < count && steps < 8 {
++        const inst = lir.getInst(ir, at)
++        if inst.opcode != lir.Opcode.copy { return at }
++        at = inst.arg0
++        steps += 1
++    }
++    return lir.NONE
++}
++
++// How many of `value`'s top bits are known to be 0 (0: none known).
++fn zeroBits(ir: *lir.Lir, value: usize, count: usize, depth: usize) -> usize {
++    if value == lir.NONE || value >= count || depth > 6 { return 0 }
++    const inst = lir.getInst(ir, value)
++    const op = inst.opcode
++    if op == lir.Opcode.const_i { return leadingZeros(inst.arg0) }
++    if op == lir.Opcode.copy { return zeroBits(ir, inst.arg0, count, depth + 1) }
++    // (A cast between types that are not floats is the same 64 bits.)
++    if op == lir.Opcode.cast && region_loads.typeStoreAddress != 0 && region_loads.floatBits(inst.arg1) == 0 && region_loads.floatBits(inst.typeId) == 0 { return zeroBits(ir, inst.arg0, count, depth + 1) }
++    if op == lir.Opcode.icmp { return 63 }
++    if op == lir.Opcode.load {
++        // (A load of fewer than 8 bytes that does not sign-extend.)
++        if inst.arg1 == lir.NONE || inst.arg1 >= 8 || inst.arg1 == 0 || inst.arg2 == 1 { return 0 }
++        if !region_loads.integerClass(inst.typeId).0 { return 0 }
++        return 64 - inst.arg1 * 8
++    }
++    if op == lir.Opcode.extend {
++        if inst.arg1 == 0 || inst.arg1 >= 64 { return 0 }
++        const inner = zeroBits(ir, inst.arg0, count, depth + 1)
++        if inst.arg2 == 1 {
++            // (Sign-extended: zeros above only when its top bit is 0.)
++            if inner > 64 - inst.arg1 { return inner }
++            return 0
++        }
++        const top = 64 - inst.arg1
++        return if inner > top { inner } else { top }
++    }
++    if op == lir.Opcode.bit_and {
++        const left = zeroBits(ir, inst.arg0, count, depth + 1)
++        const right = zeroBits(ir, inst.arg1, count, depth + 1)
++        return if left > right { left } else { right }
++    }
++    if op == lir.Opcode.bit_or || op == lir.Opcode.bit_xor {
++        const left = zeroBits(ir, inst.arg0, count, depth + 1)
++        if left == 0 { return 0 }
++        const right = zeroBits(ir, inst.arg1, count, depth + 1)
++        return if left < right { left } else { right }
++    }
++    if op == lir.Opcode.shr {
++        const by = resolve(ir, inst.arg1, count)
++        if by == lir.NONE || lir.getInst(ir, by).opcode != lir.Opcode.const_i { return 0 }
++        const class = region_loads.integerClass(inst.typeId)
++        if !class.0 { return 0 }
++        const shift = lir.getInst(ir, by).arg0
++        if shift >= 64 { return 0 }
++        const inner = zeroBits(ir, inst.arg0, count, depth + 1)
++        // (An arithmetic shift of a value whose top bit is 0 is a logical
++        // one; of another, nothing is known.)
++        if class.1 && inner == 0 { return 0 }
++        const total = inner + shift
++        return if total > 64 { 64 } else { total }
++    }
++    return 0
++}
++
++// How many of `value`'s top bits are known to be copies of its sign,
++// the sign bit counted (1: nothing known).
++fn signBits(ir: *lir.Lir, value: usize, count: usize, depth: usize) -> usize {
++    if value == lir.NONE || value >= count || depth > 6 { return 1 }
++    const inst = lir.getInst(ir, value)
++    const op = inst.opcode
++    if op == lir.Opcode.copy { return signBits(ir, inst.arg0, count, depth + 1) }
++    if op == lir.Opcode.cast && region_loads.typeStoreAddress != 0 && region_loads.floatBits(inst.arg1) == 0 && region_loads.floatBits(inst.typeId) == 0 { return signBits(ir, inst.arg0, count, depth + 1) }
++    if op == lir.Opcode.const_i {
++        const zeros = leadingZeros(inst.arg0)
++        if zeros > 0 { return zeros }
++        return leadingZeros(~inst.arg0)
++    }
++    if op == lir.Opcode.extend && inst.arg2 == 1 && inst.arg1 != 0 && inst.arg1 < 64 { return 65 - inst.arg1 }
++    if op == lir.Opcode.load && inst.arg2 == 1 && inst.arg1 != lir.NONE && inst.arg1 != 0 && inst.arg1 < 8 && region_loads.integerClass(inst.typeId).0 { return 65 - inst.arg1 * 8 }
++    // (A value with zeros above is not negative: they are its sign's.)
++    const zeros = zeroBits(ir, value, count, depth)
++    return if zeros > 1 { zeros } else { 1 }
++}
++
++fn leadingZeros(value: usize) -> usize {
++    if value == 0 { return 64 }
++    var zeros: usize = 0
++    var bit: usize = 9223372036854775808
++    while value & bit == 0 {
++        zeros += 1
++        bit = bit >> 1
++    }
++    return zeros
++}
++
++fn isSlot(ir: *lir.Lir, value: usize, count: usize) -> bool {
++    if value == lir.NONE || value >= count { return false }
++    const inst = lir.getInst(ir, value)
++    return inst.opcode == lir.Opcode.alloca && inst.arg0 == lir.NONE
++}
++
++// A load of all 8 bytes of a slot: the slot, else NONE.
++fn loadedSlot(ir: *lir.Lir, value: usize, count: usize) -> usize {
++    if value == lir.NONE || value >= count { return lir.NONE }
++    const inst = lir.getInst(ir, value)
++    if inst.opcode != lir.Opcode.load || !isSlot(ir, inst.arg0, count) { return lir.NONE }
++    if inst.arg1 != lir.NONE && inst.arg1 != 8 { return lir.NONE }
++    return inst.arg0
++}
++
++fn steppedCounters(ir: *lir.Lir, allocator: allocator_module.Allocator, count: usize) -> usize {
++    const memory = allocator.alloc(count * 40, 8)
++    if memory == null { return 0 }
++    var uses: [*]usize = undefined
++    var stores: [*]usize = undefined
++    var loads: [*]usize = undefined
++    var first_store: [*]usize = undefined
++    var last_store: [*]usize = undefined
++    unsafe {
++        uses = @ptrCast([*]usize, memory.?)
++        stores = @ptrFromInt([*]usize, @intFromPtr(memory.?) + count * 8)
++        loads = @ptrFromInt([*]usize, @intFromPtr(memory.?) + count * 16)
++        first_store = @ptrFromInt([*]usize, @intFromPtr(memory.?) + count * 24)
++        last_store = @ptrFromInt([*]usize, @intFromPtr(memory.?) + count * 32)
++    }
++    var index: usize = 0
++    while index < count {
++        uses[index] = 0
++        stores[index] = 0
++        loads[index] = 0
++        first_store[index] = lir.NONE
++        last_store[index] = lir.NONE
++        index += 1
++    }
++    index = 0
++    while index < count {
++        const inst = lir.getInst(ir, index)
++        operands.visit(ir, index, inst, uses, count, operands.COUNT)
++        if inst.opcode == lir.Opcode.store && isSlot(ir, inst.arg0, count) {
++            stores[inst.arg0] += 1
++            if first_store[inst.arg0] == lir.NONE { first_store[inst.arg0] = index }
++            last_store[inst.arg0] = index
++        }
++        if inst.opcode == lir.Opcode.load && isSlot(ir, inst.arg0, count) { loads[inst.arg0] += 1 }
++        index += 1
++    }
++    var d = dominance.compute(ir, allocator)
++    // The search's marks, a block's the number of the search that came
++    // to it, and its stack.
++    const block_memory = allocator.alloc(d.blockCount * 16 + 16, 8)
++    var dropped: usize = 0
++    if block_memory != null {
++        var marks: [*]usize = undefined
++        var stack: [*]usize = undefined
++        unsafe {
++            marks = @ptrCast([*]usize, block_memory.?)
++            stack = @ptrFromInt([*]usize, @intFromPtr(block_memory.?) + d.blockCount * 8 + 8)
++        }
++        var block: usize = 0
++        while block < d.blockCount {
++            marks[block] = 0
++            block += 1
++        }
++        var search: usize = 0
++        index = 0
++        while index < count {
++            const inst = lir.getInst(ir, index)
++            if lir.isChecked(inst) && inst.opcode != lir.Opcode.mul && underItsTest(ir, &d, index, inst, count) {
++                clear(ir, index)
++                dropped += 1
++            } else if lir.isChecked(inst) && inst.opcode == lir.Opcode.add {
++                search += 1
++                if stepsUnderItsTest(ir, &d, index, inst, count, uses, stores, loads, first_store, last_store, marks, stack, search) {
++                    clear(ir, index)
++                    dropped += 1
++                }
++            }
++            index += 1
++        }
++        allocator.free(block_memory.?, d.blockCount * 16 + 16, 8)
++    }
++    dominance.deinit(&d)
++    allocator.free(memory.?, count * 40, 8)
++    return dropped
++}
++
++// Whether the instruction at `first` has run before the one at `then`
++// on every path to it, and not again since on any: it is earlier in the
++// same block, or in a block that dominates the other's.
++fn runsBefore(d: *dominance.Dominance, first: usize, then: usize) -> bool {
++    const from = d.*.blockOf[first]
++    const to = d.*.blockOf[then]
++    if d.*.trusted[to] == 0 { return false }
++    if from == to { return first < then }
++    return dominance.dominates(d, from, to)
++}
++
++// `value`, read by the instruction at `reader`, through its copies, each
++// run before its reader (NONE: not so, or no instruction).
++fn valueRead(ir: *lir.Lir, d: *dominance.Dominance, value: usize, reader: usize, count: usize) -> usize {
++    var at = value
++    var by = reader
++    var steps: usize = 0
++    while at != lir.NONE && at < count && steps < 8 {
++        if !runsBefore(d, at, by) { return lir.NONE }
++        const inst = lir.getInst(ir, at)
++        if inst.opcode == lir.Opcode.dead { return lir.NONE }
++        if inst.opcode != lir.Opcode.copy { return at }
++        by = at
++        at = inst.arg0
++        steps += 1
++    }
++    return lir.NONE
++}
++
++fn isZero(ir: *lir.Lir, value: usize) -> bool {
++    const inst = lir.getInst(ir, value)
++    return inst.opcode == lir.Opcode.const_i && inst.arg0 == 0
++}
++
++fn isOne(ir: *lir.Lir, value: usize, count: usize) -> bool {
++    const at = resolve(ir, value, count)
++    if at == lir.NONE { return false }
++    const inst = lir.getInst(ir, at)
++    return inst.opcode == lir.Opcode.const_i && inst.arg0 == 1
++}
++
++const EQ: usize = 0
++const NE: usize = 1
++const LT: usize = 2
++const LE: usize = 3
++const GT: usize = 4
++const GE: usize = 5
++const ULT: usize = 6
++const ULE: usize = 7
++const UGT: usize = 8
++const UGE: usize = 9
++
++fn opposite(predicate: usize) -> usize {
++    if predicate == EQ { return NE }
++    if predicate == NE { return EQ }
++    if predicate == LT { return GE }
++    if predicate == GE { return LT }
++    if predicate == LE { return GT }
++    if predicate == GT { return LE }
++    if predicate == ULT { return UGE }
++    if predicate == UGE { return ULT }
++    if predicate == ULE { return UGT }
++    return ULE
++}
++
++// The last instruction of `block` that is not a dropped one. (Dominance's
++// own `last` is its work array by now.)
++fn lastOf(ir: *lir.Lir, d: *dominance.Dominance, block: usize, count: usize) -> usize {
++    var end = if block + 1 < d.*.blockCount { d.*.first[block + 1] } else { count }
++    while end > d.*.first[block] + 1 && lir.getInst(ir, end - 1).opcode == lir.Opcode.dead { end -= 1 }
++    return end - 1
++}
++
++// The checked add or sub at `index`: whether a test that holds wherever
++// it runs says that it fits (the header's second rule).
++fn underItsTest(ir: *lir.Lir, d: *dominance.Dominance, index: usize, inst: lir.Inst, count: usize) -> bool {
++    if d.*.trusted[d.*.blockOf[index]] == 0 { return false }
++    const signed = inst.flags & lir.FLAG_CHECKED_SIGNED != 0
++    const adds = inst.opcode == lir.Opcode.add
++    const left = valueRead(ir, d, inst.arg0, index, count)
++    if left == lir.NONE { return false }
++    const by_one = isOne(ir, inst.arg1, count)
++    var right = lir.NONE
++    if !by_one {
++        // (Only an unsigned difference is known by its operands' order.)
++        if adds || signed { return false }
++        right = valueRead(ir, d, inst.arg1, index, count)
++        if right == lir.NONE { return false }
++    }
++    var entered = d.*.blockOf[index]
++    var climbed: usize = 0
++    while climbed < 64 {
++        const start = d.*.predecessorStart[entered]
++        if d.*.predecessorStart[entered + 1] == start + 1 {
++            const from = d.*.predecessors[start]
++            if from != entered && d.*.trusted[from] != 0 {
++                const holds = d.*.successors[from * 2] == entered && d.*.successors[from * 2 + 1] != entered
++                const fails = d.*.successors[from * 2 + 1] == entered && d.*.successors[from * 2] != entered
++                if (holds || fails) && testSays(ir, d, from, holds, left, right, by_one, adds, signed, count) { return true }
++            }
++        }
++        const up = d.*.idom[entered]
++        if up == lir.NONE || up == entered { return false }
++        entered = up
++        climbed += 1
++    }
++    return false
++}
++
++// Whether block `from` ends in a branch on an integer comparison made in
++// it that, on the side taken (`holds`: where it is true), says the
++// operation fits.
++fn testSays(ir: *lir.Lir, d: *dominance.Dominance, from: usize, holds: bool, left: usize, right: usize, by_one: bool, adds: bool, signed: bool, count: usize) -> bool {
++    const branch_at = lastOf(ir, d, from, count)
++    const branch = lir.getInst(ir, branch_at)
++    var at = lir.NONE
++    if branch.opcode == lir.Opcode.condbr {
++        at = branch.arg0
++        if at == lir.NONE || at >= count || lir.getInst(ir, at).opcode != lir.Opcode.icmp { return false }
++    } else if branch.opcode == lir.Opcode.icmp_br {
++        // (Joined with its branch: the instruction the branch names keeps
++        // the predicate and the operands.)
++        at = branch.arg0
++        if at == lir.NONE || at >= count { return false }
++        const kept = lir.getInst(ir, at).opcode
++        if kept != lir.Opcode.dead && kept != lir.Opcode.icmp { return false }
++    } else {
++        return false
++    }
++    if d.*.blockOf[at] != from || at > branch_at { return false }
++    const comparison = lir.getInst(ir, at)
++    const first = valueRead(ir, d, comparison.arg1, at, count)
++    const second = valueRead(ir, d, comparison.arg2, at, count)
++    if first == lir.NONE || second == lir.NONE { return false }
++    // (An integer's comparison: a float's joined with its branch looks
++    // the same. The operation's operand is an integer; it is one of the
++    // two compared.)
++    const predicate = if holds { comparison.arg0 } else { opposite(comparison.arg0) }
++    if predicate > UGE { return false }
++    if !by_one {
++        // left - right, unsigned: left >= right.
++        if first == left && second == right { return predicate == UGE || predicate == UGT }
++        if first == right && second == left { return predicate == ULE || predicate == ULT }
++        return false
++    }
++    const below: usize = if signed { LT } else { ULT }
++    const above: usize = if signed { GT } else { UGT }
++    if adds {
++        // left + 1: left < something.
++        return (first == left && predicate == below) || (second == left && predicate == above)
++    }
++    // left - 1: left > something, or unsigned and not 0.
++    if (first == left && predicate == above) || (second == left && predicate == below) { return true }
++    if signed || predicate != NE { return false }
++    return (first == left && isZero(ir, second)) || (second == left && isZero(ir, first))
++}
++
++fn stepsUnderItsTest(ir: *lir.Lir, d: *dominance.Dominance, index: usize, inst: lir.Inst, count: usize, uses: [*]usize, stores: [*]usize, loads: [*]usize, first_store: [*]usize, last_store: [*]usize, marks: [*]usize, stack: [*]usize, search: usize) -> bool {
++    // The sum: a load of the counter and the constant 1.
++    const one = resolve(ir, inst.arg1, count)
++    if one == lir.NONE { return false }
++    const step = lir.getInst(ir, one)
++    if step.opcode != lir.Opcode.const_i || step.arg0 != 1 { return false }
++    const read = resolve(ir, inst.arg0, count)
++    const slot = loadedSlot(ir, read, count)
++    if slot == lir.NONE { return false }
++    // Nothing but its loads and two stores touch the counter, and one of
++    // the stores is of this sum, after it in its block.
++    if stores[slot] != 2 || uses[slot] != stores[slot] + loads[slot] { return false }
++    var own = last_store[slot]
++    var other = first_store[slot]
++    if resolve(ir, lir.getInst(ir, own).arg1, count) != index {
++        own = first_store[slot]
++        other = last_store[slot]
++        if resolve(ir, lir.getInst(ir, own).arg1, count) != index { return false }
++    }
++    if !storesWhole(ir, own) || !storesWhole(ir, other) { return false }
++    const step_block = d.*.blockOf[index]
++    if d.*.blockOf[own] != step_block || own < index { return false }
++    const read_block = d.*.blockOf[read]
++    if d.*.trusted[read_block] == 0 || d.*.trusted[step_block] == 0 { return false }
++    // (The load in the step's own block comes before the store: it feeds
++    // the sum.)
++    if read_block == step_block && read > own { return false }
++    // The test: up the dominators of the load's block.
++    const signed = inst.flags & lir.FLAG_CHECKED_SIGNED != 0
++    const wanted: usize = if signed { @intCast(usize, @intFromEnum(lir.CmpPredicate.lt)) } else { @intCast(usize, @intFromEnum(lir.CmpPredicate.ult)) }
++    var guarded = read_block
++    var climbed: usize = 0
++    while climbed < 64 {
++        if guards(ir, d, guarded, slot, wanted, own, other, count) {
++            const tested_in = d.*.predecessors[d.*.predecessorStart[guarded]]
++            // The other store: where the guarded block does not reach.
++            const other_block = d.*.blockOf[other]
++            if other_block != guarded && !dominance.dominates(d, guarded, other_block) && !reaches(d, step_block, read_block, tested_in, marks, stack, search) { return true }
++            return false
++        }
++        const up = d.*.idom[guarded]
++        if up == lir.NONE || up == guarded { return false }
++        guarded = up
++        climbed += 1
++    }
++    return false
++}
++
++fn storesWhole(ir: *lir.Lir, store: usize) -> bool {
++    const inst = lir.getInst(ir, store)
++    return inst.arg2 == lir.NONE || inst.arg2 == 8
++}
++
++// Whether `block` is entered only from one block, by that block's branch
++// taken when a load of all of `slot` there is `<` something, no store to
++// the slot after that load in it.
++fn guards(ir: *lir.Lir, d: *dominance.Dominance, block: usize, slot: usize, wanted: usize, own: usize, other: usize, count: usize) -> bool {
++    const start = d.*.predecessorStart[block]
++    if d.*.predecessorStart[block + 1] != start + 1 { return false }
++    const from = d.*.predecessors[start]
++    if from == block || d.*.trusted[from] == 0 { return false }
++    const branch = lir.getInst(ir, lastOf(ir, d, from, count))
++    if d.*.successors[from * 2] != block || d.*.successors[from * 2 + 1] == block { return false }
++    // The comparison: the branch's condition, or, joined with its branch
++    // already (icmp_br), the instruction the branch names, which keeps
++    // its predicate and operands.
++    var comparison = lir.initInst(lir.Opcode.dead, lir.NONE)
++    if branch.opcode == lir.Opcode.condbr {
++        const condition = resolve(ir, branch.arg0, count)
++        if condition == lir.NONE { return false }
++        comparison = lir.getInst(ir, condition)
++        if comparison.opcode != lir.Opcode.icmp { return false }
++    } else if branch.opcode == lir.Opcode.icmp_br {
++        if branch.arg0 == lir.NONE || branch.arg0 >= count { return false }
++        comparison = lir.getInst(ir, branch.arg0)
++        if comparison.opcode != lir.Opcode.dead && comparison.opcode != lir.Opcode.icmp { return false }
++    } else {
++        return false
++    }
++    if comparison.arg0 != wanted { return false }
++    const tested = resolve(ir, comparison.arg1, count)
++    if loadedSlot(ir, tested, count) != slot || d.*.blockOf[tested] != from { return false }
++    // (An integer's comparison: a float's joined with its branch looks
++    // the same, and reads no integer.)
++    if !region_loads.integerClass(lir.getInst(ir, tested).typeId).0 { return false }
++    if d.*.blockOf[own] == from && own > tested { return false }
++    if d.*.blockOf[other] == from && other > tested { return false }
++    return true
++}
++
++// Whether block `to` can be reached from the end of block `from` without
++// entering block `barrier` (true too when the search grows long).
++fn reaches(d: *dominance.Dominance, from: usize, to: usize, barrier: usize, marks: [*]usize, stack: [*]usize, search: usize) -> bool {
++    var depth: usize = 0
++    var visited: usize = 0
++    var edge: usize = 0
++    while edge < 2 {
++        const next = d.*.successors[from * 2 + edge]
++        if next != lir.NONE && next != barrier && marks[next] != search {
++            if next == to { return true }
++            marks[next] = search
++            stack[depth] = next
++            depth += 1
++        }
++        edge += 1
++    }
++    while depth > 0 {
++        depth -= 1
++        const block = stack[depth]
++        visited += 1
++        if visited > SEARCH_LIMIT { return true }
++        edge = 0
++        while edge < 2 {
++            const next = d.*.successors[block * 2 + edge]
++            if next != lir.NONE && next != barrier && marks[next] != search {
++                if next == to { return true }
++                marks[next] = search
++                stack[depth] = next
++                depth += 1
++            }
++            edge += 1
++        }
++    }
++    return false
++}
+diff --git a/std/src/crash.mlx b/std/src/crash.mlx
+index 2f3e64179..c7665fa05 100644
+--- a/std/src/crash.mlx
++++ b/std/src/crash.mlx
+@@ -2196,6 +2196,50 @@ fn trapReason(rip: usize) -> usize {
+     return @intCast(usize, code[2] & 7)
+ }
+ 
++// A program built with --wide-overflow=report: where a checked + - * or
++// unary - of a 64-bit integer overflows, the compiler's code calls this
++// with the place (an address in the function, which the line table gives
++// the operation's line) and then goes on with the wrapped result. Each
++// place is said once, on the program's error output: the program, the
++// function, the file and the line. One report at a time: an overflow met
++// while one is being said (in the report's own code, or in another
++// thread) is not said then, and is said the next time its place
++// overflows; so the report cannot call itself without end. When the
++// places' table is full, a last line says so and no more are said. It
++// takes no lock of the program's (describeReturn's gate is the crash
++// report's own) and no memory of its heap.
++const OVERFLOW_PLACES: usize = 128
++var overflowPlaces: [128]usize = undefined
++var overflowPlaceCount: usize = 0
++var overflowReporting: u32 = 0
++var overflowLine: [2048]u8 = undefined
++
++export fn mlxOverflowReport(place: usize) -> void {
++    if !@cmpxchgStrong(u32, &overflowReporting, 0, 1, acquire, monotonic).0 { return }
++    var at: usize = 0
++    while at < overflowPlaceCount && overflowPlaces[at] != place { at +%= 1 }
++    if at == overflowPlaceCount && at <= OVERFLOW_PLACES {
++        const line: [*]u8 = &overflowLine
++        var length: usize = 0
++        if reportNameLength == 0 {
++            const known_as: [*]u8 = &reportName
++            reportNameLength = diagnostics.processName(known_as, 64)
++        }
++        putName(line, &length)
++        if at == OVERFLOW_PLACES {
++            put(line, &length, ": integer overflow in more places than are said one by one; no more are said\n")
++        } else {
++            overflowPlaces[at] = place
++            put(line, &length, ": integer overflow (the result wrapped, the program goes on) in ")
++            describeReturn(place, line, &length)
++            put(line, &length, "\n")
++        }
++        overflowPlaceCount = at +% 1
++        _ = io.writeAllBytes(io.stderr(), line, length)
++    }
++    @atomicStore(u32, &overflowReporting, 0, release)
++}
++
+ // Whether install() put the handler in place (fail() calls it itself).
+ var installed: bool = false
+ // Whether install() gave std.live its toggles (once, however
+diff --git a/tests/792_wide_overflow_proven_runtime.mlx b/tests/792_wide_overflow_proven_runtime.mlx
+new file mode 100644
+index 000000000..c777d5501
+--- /dev/null
++++ b/tests/792_wide_overflow_proven_runtime.mlx
+@@ -0,0 +1,288 @@
++// The checks of 64-bit arithmetic that the compiler takes out because
++// they cannot fire (compiler/selfhost/ir/proven_checks.mlx), under
++// --wide-overflow=trap: each rule in a function of its own (`fits...`),
++// run at the bounds of what it is given, and next to each a neighbour
++// (`still...`) that differs in the one thing the rule needs and must
++// still trap.
++//
++// With the argument `values`: the functions whose checks are taken out,
++// 13 when every result is right. With a case's number: that neighbour,
++// which overflows: the trap ends it; 2 past the last case.
++// tests/run_wide_overflow.sh runs them, and holds the number of checks
++// the compiler says it proved against the `fits` functions' operations
++// (PROVEN below: one line each).
++//
++// PROVEN-CHECKS: 14
++
++var u_max: u64 = 0xffffffffffffffff // (per run)
++var i_max: i64 = 9223372036854775807 // (per run)
++var w_a: u32 = 0xffffffff // (per run)
++var w_b: u32 = 0xffffffff // (per run)
++var h_a: i32 = -2147483648 // (per run)
++var h_b: i32 = -2147483648 // (per run)
++const h_max: i32 = 2147483647
++const h_min: i32 = -2147483648
++var one: u64 = 1 // (per run)
++var yes: bool = true // (per run)
++var z: usize = 0 // (per run)
++
++// PROVEN 1: a counter stepped under its own test.
++fn fitsCounter(from: usize, limit: usize) -> usize {
++    var i = from
++    var turns: usize = 0
++    while i < limit {
++        turns = turns ^ i
++        i += 1
++    }
++    return i
++}
++
++// PROVEN 2: a signed counter under a signed test.
++fn fitsSignedCounter(from: isize, limit: isize) -> isize {
++    var i = from
++    while i < limit {
++        i += 1
++    }
++    return i
++}
++
++// PROVEN 3, 4: a sum and a product of values widened from 32 bits (read
++// from memory as 32 bits: what a parameter's register holds above its
++// type is not known to the rule).
++fn fitsWidenedSum() -> u64 { return @intCast(u64, w_a) + @intCast(u64, w_b) }
++fn fitsWidenedProduct() -> u64 { return @intCast(u64, w_a) * @intCast(u64, w_b) }
++
++// PROVEN 5, 6: a constant added to a masked value; two halves added.
++fn fitsMasked(x: u64) -> u64 { return (x & 0xffff) + 1000 }
++fn fitsHalves(x: u64, y: u64) -> u64 { return (x >> 1) + (y >> 1) }
++
++// PROVEN 7: a constant less a value that is at most the constant.
++fn fitsRemaining(x: u64) -> u64 { return 63 - (x & 63) }
++
++// PROVEN 8, 9, 10: a signed sum, difference and product of values
++// widened from 32 bits.
++fn fitsSignedSum() -> i64 { return @intCast(i64, h_a) + @intCast(i64, h_b) }
++fn fitsSignedDifference() -> i64 { return @intCast(i64, h_a) - @intCast(i64, h_b) }
++fn fitsSignedProduct() -> i64 { return @intCast(i64, h_a) * @intCast(i64, h_b) }
++
++// PROVEN 11: the inner loop's own counter in stillInner.
++
++// PROVEN 12: a value tested to be below another, plus 1.
++fn fitsNext(at: usize, length: usize) -> usize {
++    if at >= length { return 0 }
++    return at + 1
++}
++
++// PROVEN 13: a value tested to be above 0, less 1.
++fn fitsCountdown(from: usize) -> usize {
++    var left = from
++    var turns: usize = 0
++    while left > 0 {
++        left -= 1
++        turns = turns ^ left
++    }
++    return left
++}
++
++// PROVEN 14: an unsigned difference of values tested to be in order.
++fn fitsRoom(size: usize, used: usize) -> usize {
++    if used > size { return 0 }
++    return size - used
++}
++
++const CASES: usize = 15
++
++// 1: the test is `<=`, which the largest value passes.
++fn stillInclusive(from: usize, limit: usize) -> usize {
++    var i = from
++    while i <= limit {
++        i += 1
++    }
++    return i
++}
++
++// 2: the step is 2.
++fn stillByTwo(from: usize, limit: usize) -> usize {
++    var i = from
++    while i < limit {
++        i += 2
++    }
++    return i
++}
++
++// 3: an inner loop steps the outer loop's counter, under the inner
++// loop's test alone.
++fn stillInner(from: usize, limit: usize) -> usize {
++    var i = from
++    while i < limit {
++        var k: usize = 0
++        while k < 3 {
++            i += 1
++            k += 1
++        }
++    }
++    return i
++}
++
++// 4: the counter is assigned between its test and its step.
++fn stillAssigned(from: usize, limit: usize, other: usize) -> usize {
++    var i = from
++    while i < limit {
++        if yes { i = other }
++        i += 1
++    }
++    return i
++}
++
++// 5: the test is `!=`.
++fn stillUnequal(from: usize, limit: usize) -> usize {
++    var i = from
++    while i != limit {
++        i += 1
++    }
++    return i
++}
++
++// 6: the counter is written through its address.
++fn stillAddressed(from: usize, limit: usize, other: usize) -> usize {
++    var i = from
++    const place: *usize = &i
++    while i < limit {
++        place.* = other
++        i += 1
++    }
++    return i
++}
++
++// 7: one operand is a whole word.
++fn stillWhole(x: u64, y: u64) -> u64 { return x + (y & 0xffff) }
++
++// 8: one factor is a whole word.
++fn stillWholeFactor(y: u64) -> u64 { return @intCast(u64, w_a) * y }
++
++// 9: the constant is less than the masked value may be.
++fn stillBorrows(x: u64) -> u64 { return 62 - (x & 63) }
++
++// 10: a signed sum with a whole word.
++fn stillSignedWhole(y: i64) -> i64 { return @intCast(i64, h_a) + y }
++
++// 11: an unsigned difference of widened values borrows.
++fn stillWidenedDifference() -> u64 { return @intCast(u64, w_a) - @intCast(u64, w_b) }
++
++// 12: the test is `<=`.
++fn stillNext(at: usize, length: usize) -> usize {
++    if at > length { return 0 }
++    return at + 1
++}
++
++// 13: the test says nothing of 0.
++fn stillBefore(left: usize, limit: usize) -> usize {
++    if left < limit { return 0 }
++    return left - 1
++}
++
++// 14: the difference is of the values the other way round.
++fn stillRoom(size: usize, used: usize) -> usize {
++    if used > size { return size - used }
++    return 0
++}
++
++// 15: the difference is of another value than the one tested.
++fn stillOther(size: usize, used: usize, taken: usize) -> usize {
++    if used > size { return 0 }
++    return size - taken
++}
++
++fn overflow(k: usize) -> u64 {
++    const top: usize = u_max
++    match k {
++        1 => { return stillInclusive(top - 2, top) },
++        2 => { return stillByTwo(top - 3, top) },
++        3 => { return stillInner(top - 2, top) },
++        4 => { return stillAssigned(0, 10, top) },
++        5 => { return stillUnequal(top - 1, 0) },
++        6 => { return stillAddressed(0, 10, top) },
++        7 => { return stillWhole(u_max, 1) },
++        8 => { return stillWholeFactor(u_max) },
++        9 => { return stillBorrows(63) },
++        10 => { h_a = 1
++            return @bitCast(u64, stillSignedWhole(i_max)) },
++        11 => { w_a = 1
++            w_b = 2
++            return stillWidenedDifference() },
++        12 => { return stillNext(top, top) },
++        13 => { return stillBefore(z, z) },
++        14 => { return stillRoom(1, 2) },
++        15 => { return stillOther(5, 1, 6) },
++        else => { return 0 },
++    }
++}
++
++fn values() -> u8 {
++    const top: usize = u_max
++    if fitsNext(top - 1, top) != top { return 28 }
++    if fitsNext(top, top) != 0 { return 29 }
++    if fitsCountdown(3) != 0 { return 30 }
++    if fitsCountdown(z) != 0 { return 31 }
++    if fitsRoom(top, top) != 0 { return 32 }
++    if fitsRoom(top, 0) != top { return 33 }
++    if fitsRoom(1, 2) != 0 { return 34 }
++    if stillNext(1, 2) != 2 { return 35 }
++    if stillBefore(3, 2) != 2 { return 36 }
++    if stillRoom(5, 1) != 0 { return 37 }
++    if stillOther(5, 1, 5) != 0 { return 38 }
++    if fitsCounter(top - 3, top) != top { return 1 }
++    if fitsCounter(5, 5) != 5 { return 2 }
++    if fitsSignedCounter(i_max - 3, i_max) != i_max { return 3 }
++    if fitsSignedCounter(-3, 2) != 2 { return 4 }
++    if fitsWidenedSum() != 0x1fffffffe { return 5 }
++    if fitsWidenedProduct() != 0xfffffffe00000001 { return 6 }
++    if fitsMasked(u_max) != 66535 { return 7 }
++    if fitsHalves(u_max, u_max) != 0xfffffffffffffffe { return 8 }
++    if fitsRemaining(u_max) != 0 { return 9 }
++    if fitsRemaining(0) != 63 { return 10 }
++    if fitsSignedSum() != -4294967296 { return 11 }
++    if fitsSignedProduct() != 0x4000000000000000 { return 15 }
++    h_b = h_max
++    if fitsSignedDifference() != -4294967295 { return 13 }
++    if fitsSignedProduct() != -4611686016279904256 { return 16 }
++    h_a = h_max
++    if fitsSignedSum() != 4294967294 { return 12 }
++    h_b = h_min
++    if fitsSignedDifference() != 4294967295 { return 14 }
++    // The neighbours, in range.
++    if stillInclusive(0, 3) != 4 { return 17 }
++    if stillByTwo(0, 4) != 4 { return 18 }
++    if stillInner(0, 4) != 6 { return 19 }
++    if stillAssigned(0, 10, 20) != 21 { return 20 }
++    if stillUnequal(0, 3) != 3 { return 21 }
++    if stillAddressed(0, 10, 20) != 21 { return 22 }
++    if stillWhole(u_max - 0xffff, 0xffff) != u_max { return 23 }
++    if stillWholeFactor(0x100000001) != u_max { return 24 }
++    if stillBorrows(62) != 0 { return 25 }
++    h_a = -1
++    if stillSignedWhole(i_max) != i_max - 1 { return 26 }
++    if stillWidenedDifference() != 0 { return 27 }
++    return 13
++}
++
++fn decimal(text: [*]const u8) -> usize {
++    var value: usize = 0
++    var at: usize = 0
++    while text[at] >= 48 && text[at] <= 57 {
++        value = value * 10 + @intCast(usize, text[at] - 48)
++        at += 1
++    }
++    return value
++}
++
++var sink: u64 = 0 // (per run)
++
++pub fn main(arguments: [][*]const u8) -> u8 {
++    if arguments.length < 2 { return values() }
++    if arguments[1][0] == 118 { return values() }
++    const k = decimal(arguments[1])
++    if k == 0 || k > CASES { return 2 }
++    sink = overflow(k)
++    return 0
++}
+diff --git a/tests/run_wide_overflow.sh b/tests/run_wide_overflow.sh
+index 5272179ec..5c9fed79a 100755
+--- a/tests/run_wide_overflow.sh
++++ b/tests/run_wide_overflow.sh
+@@ -52,7 +52,7 @@ run() {
+         fi
+         k=$((k + 1))
+     done
+-    [[ $k -gt 40 ]] || fail "with $label: only $((k - 1)) cases ran"
++    [[ $k -gt 10 ]] || fail "with $label: only $((k - 1)) cases ran"
+     if [[ $failures -eq $before ]]; then
+         if [[ $expected -eq 132 ]]; then
+             echo "ok   $test with $label: the values in range; all $as_expected overflowing cases trapped"
+@@ -69,6 +69,24 @@ for level in -O0 -O1 -O2 -O3; do
+ done
+ run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
+ 
++# The checks the compiler takes out because they cannot fire
++# (compiler/selfhost/ir/proven_checks.mlx): as many as the test's `fits`
++# operations, the values right, and every neighbour still trapping.
++test=792_wide_overflow_proven_runtime
++expected=$(sed -n 's|^// PROVEN-CHECKS: ||p' "tests/$test.mlx")
++for level in -O0 -O2; do
++    proven=$("$compiler" --wide-overflow=trap "$level" "tests/$test.mlx" -o "$work/program" 2>&1 | sed -n 's|.*64-bit overflow checks proven unneeded: ||p')
++    if [[ "$proven" == "$expected" ]]; then
++        echo "ok   $test $level: the compiler took out the $proven checks that cannot fire"
++    else
++        fail "$level: the compiler took out ${proven:-no} checks, not $expected"
++    fi
++done
++# (Not run unchecked: a neighbour that wraps is a loop without end.)
++run "--wide-overflow=trap" 132 --wide-overflow=trap
++run "--wide-overflow=trap -O0" 132 --wide-overflow=trap -O0
++test=791_wide_overflow_runtime
++
+ status=0
+ "$compiler" --quiet --wide-overflow=sometimes "tests/$test.mlx" -o "$work/program" > "$work/refused" 2>&1 || status=$?
+ if [[ $status -ne 0 ]] && grep -q 'unknown --wide-overflow' "$work/refused"; then
+diff --git a/tests/support/overflow_goes_on.mlx b/tests/support/overflow_goes_on.mlx
+new file mode 100644
+index 000000000..9fa6d86b1
+--- /dev/null
++++ b/tests/support/overflow_goes_on.mlx
+@@ -0,0 +1,48 @@
++// A program whose 64-bit arithmetic overflows and goes on, for
++// tools/check_overflow_report.sh, built with --wide-overflow=report: the
++// results are the wrapped ones, every register and floating-point value
++// around an overflowing operation is what it was, and std.crash's
++// mlxOverflowReport says each place once on the error output, however
++// often it overflows (the loop's, a thousand times). Exits 13 when every
++// value holds, else the number of the first that does not.
++
++const std = @import("std")
++const crash = @import("std.crash")
++
++var big: u64 = 0xffffffffffffffff // (per run)
++var most: i64 = 9223372036854775807 // (per run)
++var three: u64 = 3 // (per run)
++var half: f64 = 0.5 // (per run)
++
++fn spill(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64 {
++    // Six values in registers and a float held across the overflow.
++    const scale = half * 4.0
++    const wrapped = big + a
++    const product = big * three
++    if scale != 2.0 { return 1 }
++    return wrapped ^ product ^ a ^ b ^ c ^ d ^ e ^ f
++}
++
++fn often() -> u64 {
++    var sum: u64 = big - 5
++    var turn: usize = 0
++    while turn < 1000 {
++        sum += 100
++        if sum > 200 { sum = big - 5 }
++        turn += 1
++    }
++    return sum
++}
++
++fn main() -> u8 {
++    _ = crash.install()
++    // big + 1 = 0; big * 3 = big - 2.
++    if spill(1, 2, 4, 8, 16, 32) != (0 ^ 0xfffffffffffffffd ^ 1 ^ 2 ^ 4 ^ 8 ^ 16 ^ 32) { return 1 }
++    if spill(1, 2, 4, 8, 16, 32) != (0 ^ 0xfffffffffffffffd ^ 1 ^ 2 ^ 4 ^ 8 ^ 16 ^ 32) { return 2 }
++    if often() != 94 { return 3 }
++    var signed = most
++    signed += 1
++    if signed != -9223372036854775807 - 1 { return 4 }
++    if -signed != signed { return 5 }
++    return 13
++}
+diff --git a/tools/check_overflow_report.sh b/tools/check_overflow_report.sh
+index a0d2b523e..3f1ed39fb 100755
+--- a/tools/check_overflow_report.sh
++++ b/tools/check_overflow_report.sh
+@@ -47,4 +47,38 @@ grep -q 'integer overflow' "$work/index.out" && fail "an index out of range is c
+ grep -q ' at tests/support/overflow_report.mlx:26$' "$work/index.out" || fail "the index is not placed at line 26" "$work/index.out"
+ echo "ok   an index out of range is not called an overflow"
+ 
++# --wide-overflow=report: the program goes on with the wrapped results
++# and each place is said once.
++"$compiler" --quiet --wide-overflow=report tests/support/overflow_goes_on.mlx -o "$work/goes_on"
++set +e
++"$work/goes_on" > "$work/goes_on.out" 2> "$work/goes_on.err"
++status=$?
++set -e
++[[ $status -eq 13 ]] || fail "the reporting program exited $status, not 13: a wrapped result or a value around it is wrong" "$work/goes_on.err"
++[[ ! -s "$work/goes_on.out" ]] || fail "a report went to the standard output" "$work/goes_on.out"
++said() {
++    local count
++    count=$(grep -c "^goes_on: integer overflow (the result wrapped, the program goes on) in tests/support/overflow_goes_on.mlx:$1+0x[0-9a-f]* at tests/support/overflow_goes_on.mlx:$2\$" "$work/goes_on.err" || true)
++    [[ $count -eq 1 ]] || fail "the overflow in $1, line $2, is said $count times, not once" "$work/goes_on.err"
++}
++said 17:spill 20
++said 17:spill 21
++said 26:often 30
++said 37:main 44
++said 37:main 46
++[[ $(wc -l < "$work/goes_on.err") -eq 5 ]] || fail "more is said than the five places" "$work/goes_on.err"
++echo "ok   --wide-overflow=report: the program goes on, wrapped, and each of its five places is said once"
++
++cat > "$work/silent.mlx" <<'PROGRAM'
++var big: u64 = 0xffffffffffffffff // (per run)
++fn main() -> u8 { return @intCast(u8, (big + 1) & 1) }
++PROGRAM
++status=0
++"$compiler" --quiet --wide-overflow=report "$work/silent.mlx" -o "$work/silent" > "$work/silent.out" 2>&1 || status=$?
++if [[ $status -ne 0 ]] && grep -q 'has no mlxOverflowReport' "$work/silent.out"; then
++    echo "ok   a program with nothing to report with is refused"
++else
++    fail "a program without mlxOverflowReport was built to report" "$work/silent.out"
++fi
++
+ echo "check_overflow_report.sh: all checks passed"
 -- 
 2.43.0
 
