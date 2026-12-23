@@ -8,7 +8,9 @@
 # address keeps its length; the address of a local of several words).
 # Numbers without a type (types.xml, Conversions; comptime.xml, Integers):
 # tests/895_integer_literal_float_runtime.mlx runs (an integer literal
-# where a float is wanted is that float), and the programs in
+# where a float is wanted is that float) and
+# tests/896_integer_literal_typed_runtime.mlx (one beside an integer is a
+# value of its type, the smallest and the largest too), and the programs in
 # tests/support/literal_values_invalid, a number its place does not hold,
 # are rejected.
 #
@@ -45,6 +47,7 @@ run() {
 run 302_string_escapes_runtime "\\xHH, \\u{H..H}, the old escapes and character literals"
 run 303_slice_address_runtime "a slice stored through its address keeps its length"
 run 895_integer_literal_float_runtime "an integer literal is the f32 or f64 its place wants, exactly"
+run 896_integer_literal_typed_runtime "an integer literal beside an integer, in a match and in a range is a value of that type, up to its bounds"
 
 fixtures=escapes_invalid
 expect() {
@@ -74,6 +77,16 @@ expect float_inexact 'float_inexact.mlx:3:24: error: MLX-E4001: this integer is 
 expect float_inexact_operand 'float_inexact_operand.mlx:4:47: error: MLX-E4001: this integer is no `f64` exactly'
 expect float_inexact_variable 'float_inexact_variable.mlx:2:25: error: MLX-E4001: this integer is no `f32` exactly'
 expect float_run_time 'float_run_time.mlx:6:24: error: MLX-E4001: an integer worked out where the program runs does not become a `f32` by itself'
+expect float_match 'float_match.mlx:3:18: error: MLX-E4001: a `match` looks at an integer, an enum, a tagged union or a bool, not at a `f32`'
+expect negative_operand 'negative_operand.mlx:2:39: error: MLX-E4001: the value of this expression does not fit in `u32`'
+expect negative_operand_wide 'negative_operand_wide.mlx:2:41: error: MLX-E4001: the value of this expression does not fit in `u128`, which holds no negative number'
+expect negative_operand_generic 'negative_operand_generic.mlx:3:61: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect negative_mask 'negative_mask.mlx:3:56: error: MLX-E4001: the value of this expression does not fit in `usize`'
+expect negative_pattern 'negative_pattern.mlx:5:9: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect negative_index 'negative_index.mlx:3:36: error: MLX-E4001: the value of this expression does not fit in `usize`'
+expect large_comparison 'large_comparison.mlx:3:46: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect large_branch 'large_branch.mlx:2:43: error: MLX-E4001: the value of this expression does not fit in `u8`'
+expect large_range 'large_range.mlx:5:12: error: MLX-E4001: the value of this expression does not fit in `u8`'
 
 if [[ $failures -ne 0 ]]; then
     echo "$failures literal checks failed"

@@ -152,6 +152,19 @@ fn main() u8 {
 
 (`tests/114_unsigned_comparison_runtime.mlx`)
 
+## Integer literals beside typed values
+
+An integer literal, and an integer worked out of literals, has no type of
+its own: beside a typed value, as an argument, in a branch or as a pattern
+of a `match` it is a value of the type found there. One that type does not
+hold is MLX-E4001 at its place: `k + (-5)` and `k == -5` with a `u32` k
+(`k - 5` is what is meant), `level == 300` with a `u8`, `if on { 300 }
+else { 1 }` given to a `u8`. A negative mask is the case to know: `~7` is
+-8, so `address & ~7` with a `usize` does not compile, and `address &
+~@intCast(usize, 7)` is the mask
+(`tests/896_integer_literal_typed_runtime.mlx`,
+`tests/support/literal_values_invalid`).
+
 ## Float negation
 
 `-x` on an `f32` or `f64` flips the sign bit, as IEEE 754 negation does:
