@@ -527,6 +527,16 @@ def check_graphics(mesa, linux):
     hold("SPI_INTERP_CONTROL_0", queue["INTERP_CONTROL"], put("SPI_INTERP_CONTROL_0", "FLAT_SHADE_ENA", 1) | put("SPI_INTERP_CONTROL_0", "PNT_SPRITE_ENA", 1) | put("SPI_INTERP_CONTROL_0", "PNT_SPRITE_OVRD_X", ours["SPI_PNT_SPRITE_SEL_S"]) | put("SPI_INTERP_CONTROL_0", "PNT_SPRITE_OVRD_Y", ours["SPI_PNT_SPRITE_SEL_T"]) | put("SPI_INTERP_CONTROL_0", "PNT_SPRITE_OVRD_Z", ours["SPI_PNT_SPRITE_SEL_0"]) | put("SPI_INTERP_CONTROL_0", "PNT_SPRITE_OVRD_W", ours["SPI_PNT_SPRITE_SEL_1"]))
     hold("PA_SU_VTX_CNTL", queue["VTX_CNTL"], put("PA_SU_VTX_CNTL", "PIX_CENTER", 1) | put("PA_SU_VTX_CNTL", "ROUND_MODE", ours["X_ROUND_TO_EVEN"]) | put("PA_SU_VTX_CNTL", "QUANT_MODE", ours["X_16_8_FIXED_POINT_1_256TH"]))
     hold("PA_CL_VTE_CNTL", queue["VTE_CNTL"], sum(put("PA_CL_VTE_CNTL", f, 1) for f in ("VTX_W0_FMT", "VPORT_X_SCALE_ENA", "VPORT_X_OFFSET_ENA", "VPORT_Y_SCALE_ENA", "VPORT_Y_OFFSET_ENA", "VPORT_Z_SCALE_ENA", "VPORT_Z_OFFSET_ENA")))
+    # (radv_emit_msaa_state; Polaris 10 has 8 tile pipes, so the fence's
+    # size is 3; out of order rasterizing is off, so its water mark is 0)
+    walk = emit[emit.index("pa_sc_mode_cntl_1 ="):]
+    walk = walk[:walk.index(";")]
+    fields = re.findall(r"S_028A4C_(\w+)\((1|0x7|pdevice->rad_info.num_tile_pipes == 2 \? 2 : 3|cmd_buffer->state.uses_out_of_order_rast|pdevice->rad_info.gfx_level < GFX11 [^)]*)\)", walk)
+    zero = ("OUT_OF_ORDER_PRIMITIVE_ENABLE", "OUT_OF_ORDER_WATER_MARK")
+    hold("PA_SC_MODE_CNTL_1 as radv_emit_msaa_state's", ours["MODE_1"], sum(put("PA_SC_MODE_CNTL_1", name, 3 if name == "WALK_FENCE_SIZE" else 1) for name, _ in fields if name not in zero) if len(fields) == 10 else None)
+    samples = emit[emit.index("db_eqaa = S_028804_"):]
+    samples = samples[:samples.index(";")]
+    hold("DB_EQAA as radv_emit_msaa_state's", ours["EQAA"], sum(put("DB_EQAA", name, 1) for name in re.findall(r"S_028804_(\w+)\(1\)", samples)))
     hold("PA_SU_PRIM_FILTER_CNTL", queue["PRIM_FILTER"], put("PA_SU_PRIM_FILTER_CNTL", "XMAX_RIGHT_EXCLUSION", 1) | put("PA_SU_PRIM_FILTER_CNTL", "YMAX_BOTTOM_EXCLUSION", 1))
     # The vertex shader's RSRC3 and late allocation (ac_compute_late_alloc
     # for 36 compute units in 4 engines of 1 array: 9 an array).
@@ -572,12 +582,15 @@ def check_graphics(mesa, linux):
     hold("linear base alignment: the pipe interleave (%s)" % golden, image_constant("BASE_ALIGNMENT"), interleave if "*pBaseAlign     = m_pipeInterleaveBytes;" in eg else None)
     # (an element of 1, 2 and 4 bytes: a pitch of 64, 32 and 16 of them, a
     # slice of 256, 128 and 64)
-    pitch_rule = "pitchAlign = Max(8u, 64 / BITS_TO_BYTES(bpp));" in si
+    # (addrlib asks max(8, 64 / bytes) pixels; Mesa widens every linear
+    # row of GFX6 to GFX8 to 256 bytes, ac_surface.c)
+    widened = open(os.path.join(mesa, "src/amd/common/ac_surface.c")).read()
+    pitch_rule = "pitchAlign = Max(8u, 64 / BITS_TO_BYTES(bpp));" in si and "#define LINEAR_PITCH_ALIGNMENT 256" in widened and "unsigned alignment = LINEAR_PITCH_ALIGNMENT / surf->bpe;\n\n      AddrSurfInfoIn->width = align(AddrSurfInfoIn->width, alignment);" in widened
     slice_rule = "UINT_32 sliceAlignInPixel = pixelsPerPipeInterleave < 64 ? 64 : pixelsPerPipeInterleave;" in si and "pitch += pitchAlign;" in si
     for size in (1, 2, 4):
         ours_pitch = max(image_constant("PITCH_BYTES") // size, image_constant("PITCH_LEAST"))
         ours_slice = max(image_constant("SLICE_BYTES") // size, image_constant("SLICE_LEAST"))
-        hold("linear pitch alignment max(8, 64 / %d)" % size, ours_pitch, max(8, 64 // size) if pitch_rule else None)
+        hold("linear pitch alignment 256 / %d" % size, ours_pitch, 256 // size if pitch_rule else None)
         hold("linear slice alignment in pixels of %d bytes, the pitch grown" % size, ours_slice, max(64, interleave // size) if slice_rule else None)
     # The edge rule: the clear state's PA_SC_EDGERULE.
     clear = open(os.path.join(root, "projects", "brix", "kernel", "gpu_clear_state.mlx")).read()
