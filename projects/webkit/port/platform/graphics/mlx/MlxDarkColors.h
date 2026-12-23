@@ -88,7 +88,8 @@ class MlxDarkPalette {
 public:
     SkColor4f color(const SkColor4f& color, MlxDarkRole, const SkColor4f& authorGround, const SkColor4f& ground);
     // mlxDarkTone() of the colour in whole bytes, as opaque.
-    const MlxDarkTone& tone(const SkColor4f&);
+    // (No reference: the next colour asked for may take its place.)
+    MlxDarkTone tone(const SkColor4f&);
 
 private:
     struct Key {

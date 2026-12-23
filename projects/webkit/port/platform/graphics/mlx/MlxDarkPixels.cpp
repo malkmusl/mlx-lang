@@ -64,8 +64,9 @@ static constexpr int mostPixels = 20000;
 static constexpr int mostRows = 96;
 
 struct Bin {
+    // (Colour times alpha: 66,000 white pixels are all that 32 bits hold.)
+    uint64_t r, g, b;
     uint32_t weight;
-    uint32_t r, g, b;
     uint32_t core;
 };
 
@@ -158,22 +159,24 @@ public:
         return module >= 1 && near(runs[0], 1) && near(runs[1], 1) && near(runs[2], 3) && near(runs[3], 1) && near(runs[4], 1) ? module : 0;
     }
 
-    // The same down the column at X through the dark Y.
-    float finderDown(int x, int y, float& center) const
+    // The same down the column at X through the dark Y, of modules about as
+    // large as MODULE (a long bar is not gone along to its end).
+    float finderDown(int x, int y, float module, float& center) const
     {
+        const int most = static_cast<int>(5 * module) + 4;
         int runs[5] = { 0, 0, 0, 0, 0 };
         int top = y;
         for (int part = 2; part >= 0; --part) {
-            for (; top >= 0 && dark(x, top) == !(part & 1); --top)
+            for (; top >= 0 && runs[part] < most && dark(x, top) == !(part & 1); --top)
                 ++runs[part];
         }
         int end = y + 1;
         for (int part = 2; part < 5; ++part) {
-            for (; end < height && dark(x, end) == !(part & 1); ++end)
+            for (; end < height && runs[part] < most && dark(x, end) == !(part & 1); ++end)
                 ++runs[part];
         }
         center = (top + 1 + end) / 2.f;
-        return finder(runs);
+        return *std::max_element(runs, runs + 5) < most ? finder(runs) : 0;
     }
 
     const int width;
@@ -196,15 +199,17 @@ static bool isCode(const MlxDarkPixels& pixels)
     struct Finder {
         float x, y, module;
     };
+    // (Each three of them are looked at.)
+    constexpr size_t mostFinders = 64;
     std::vector<Finder> finders;
     const int step = std::max(1, height / 128);
     std::vector<uint8_t> row, first;
-    for (int y = 0; y < height && finders.size() < 64; y += step) {
+    for (int y = 0; y < height && finders.size() < mostFinders; y += step) {
         modules.row(y, row);
         int runs[5] = { 0, 0, 0, 0, 0 };
         int count = 0;
         int start = 0;
-        for (int x = 1; x <= width; ++x) {
+        for (int x = 1; x <= width && finders.size() < mostFinders; ++x) {
             if (x < width && row[x] == row[x - 1])
                 continue;
             for (int i = 0; i < 4; ++i)
@@ -218,7 +223,7 @@ static bool isCode(const MlxDarkPixels& pixels)
                 continue;
             float at = x - (runs[0] + runs[1] + runs[2] + runs[3] + runs[4]) / 2.f;
             float center = 0;
-            float down = modules.finderDown(static_cast<int>(at), y, center);
+            float down = modules.finderDown(static_cast<int>(at), y, module, center);
             if (!down || std::abs(down - module) > std::max(0.35f * module, 0.7f))
                 continue;
             bool known = false;
