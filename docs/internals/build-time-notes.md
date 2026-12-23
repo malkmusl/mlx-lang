@@ -1204,7 +1204,8 @@ std.build records each step's peak memory (`took MS PEAK_KB` in
 | cldr-data | 5.5 GB | 0.18 GB |
 | mlx-libWebCore.a (mlx-ar) | 4.3 GB | 0.004 GB |
 | WebCore's and JavaScriptCore's unified sources (mlx-cc) | 2.0-4.5 GB | as before |
-| brix_nebula (mlx4) | 1.5 GB | as before |
+| brix_nebula, libmlxwebport.so (mlx4) | 1.5, 1.0 GB | as before |
+| mlx-webcore_prefix-snapshot (mlx-cc) | 1.0 GB | as before |
 | WTF's FastMalloc (mlx-cc) | 1.4 GB | as before |
 
 "After" is the memory of the process alone. The files it has mapped
