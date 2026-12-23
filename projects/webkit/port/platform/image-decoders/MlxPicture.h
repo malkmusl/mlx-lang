@@ -44,8 +44,9 @@ public:
     SkBitmap bitmap();
 
     // Makes the pixels, for WebCore's decoding threads, one for each
-    // picture: only so many decode at a time, in the order they came, so
-    // that a page full of pictures leaves processors for the page.
+    // picture: only so many decode at a time, so that a page full of
+    // pictures leaves processors for the page, and those asked for last
+    // first.
     void decodeInTurn();
 
     // Whether IMAGE was made of a file still coming.

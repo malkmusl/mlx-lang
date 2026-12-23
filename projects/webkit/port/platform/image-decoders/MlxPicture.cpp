@@ -6,9 +6,11 @@
 #include <wtf/Condition.h>
 #include <wtf/FastMalloc.h>
 #include <wtf/HashMap.h>
+#include <wtf/MonotonicTime.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/NumberOfCores.h>
 #include <wtf/StdLibExtras.h>
+#include <wtf/Vector.h>
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/core/SkColorSpace.h>
 #include <skia/core/SkImageGenerator.h>
@@ -202,24 +204,66 @@ SkBitmap MlxPicture::bitmap()
     return m_bitmap;
 }
 
+namespace {
+
+// A thread that waits to decode a picture: asked for as the ORDER-th, in
+// the BURST-th tenth of a second in which any were.
+struct DecodingTurn {
+    uint64_t burst;
+    uint64_t order;
+    bool has { false };
+    Condition given { };
+
+    bool isBefore(const DecodingTurn& other) const { return burst != other.burst ? burst > other.burst : order < other.order; }
+};
+
+} // namespace
+
+// The pictures asked for last go first: those of a page scrolled fast are
+// asked for as they come by, and the ones in view at the end would wait for
+// all that nobody looks at any more. Of those asked for together, which are
+// one screen's, the first goes first.
 void MlxPicture::decodeInTurn()
 {
+    static constexpr auto lengthOfBurst = 100_ms;
     static Lock lock;
-    static Condition done;
+    static NeverDestroyed<Vector<DecodingTurn*>> waiting;
     static unsigned decoding;
+    static uint64_t bursts;
+    static uint64_t asked;
+    static MonotonicTime burstBegan;
     static const unsigned most = std::max(1, WTF::numberOfProcessorCores() / 2);
     {
         Locker locker { lock };
-        while (decoding >= most)
-            done.wait(lock);
-        ++decoding;
+        if (auto now = MonotonicTime::now(); now - burstBegan > lengthOfBurst) {
+            burstBegan = now;
+            ++bursts;
+        }
+        DecodingTurn turn { bursts, ++asked };
+        if (decoding < most)
+            ++decoding;
+        else {
+            waiting->append(&turn);
+            while (!turn.has)
+                turn.given.wait(lock);
+        }
     }
     bitmap();
-    {
-        Locker locker { lock };
+    Locker locker { lock };
+    if (waiting->isEmpty()) {
         --decoding;
+        return;
     }
-    done.notifyOne();
+    // (This one's place is the next one's.)
+    size_t next = 0;
+    for (size_t i = 1; i < waiting->size(); ++i) {
+        if (waiting->at(i)->isBefore(*waiting->at(next)))
+            next = i;
+    }
+    auto* turn = waiting->at(next);
+    waiting->removeAt(next);
+    turn->has = true;
+    turn->given.notifyOne();
 }
 
 // ---------------------------------------------------------------------------
