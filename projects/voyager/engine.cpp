@@ -633,6 +633,9 @@ Tab* makeTab(Engine& engine, LocalFrame* opener)
     settings.setLocalStorageEnabled(true);
     settings.setSessionStorageEnabled(true);
     settings.setDownloadAttributeEnabled(true);
+    // navigator.mediaCapabilities, which video sites ask what plays
+    // (MediaPlayerPrivateMlx answers): off in WebCore, on in WebKit.
+    settings.setMediaCapabilitiesEnabled(true);
     // With VOYAGER_TRACE, the page's console on standard error as WebKit
     // writes it to the system's console, a line a message: "URL:LINE:COLUMN:
     // CONSOLE [SOURCE] LEVEL TEXT" (any frame's: its scripts' console.log,
