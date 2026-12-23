@@ -1677,6 +1677,11 @@ tools/check_brix_waits.sh.)
   primaries for the threads that came second), std.fontconfig's destroy
   cleared the current configuration with no lock. Eight locks of
   std.unicode wait instead of spinning.
+- Reviewed 2026-12-23 (SMART-THREADS.md, "Step 19, review"): two holes of
+  safe code closed (a `Ref` that made an address out of a number, a
+  channel whose size wrapped), `@bitCast` out of memory put right, a
+  broadcast that had no end, a false report past 16 held locks, a loop
+  without end over a cycle of PiMutexes on Linux.
 
 **What is not there.** The wrapping of the calls of `unsafe fn`s waits
 for gate G1. The two traps' compile-time forms are step 25's, blocks for

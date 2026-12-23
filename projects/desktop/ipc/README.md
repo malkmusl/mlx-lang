@@ -34,7 +34,8 @@ GetNameOwner, ListQueuedOwners, AddMatch, RemoveMatch,
 GetConnectionUnixUser, GetConnectionUnixProcessID,
 GetConnectionCredentials, GetId, StartServiceByName,
 UpdateActivationEnvironment, ReloadConfig), the Monitoring interface
-(BecomeMonitor: dbus-monitor, busctl monitor), Peer and Introspectable.
+(BecomeMonitor: dbus-monitor, busctl monitor; for a program the bus's
+command line grants, see "The system's own"), Peer and Introspectable.
 A connection that leaves while it owes replies has them answered with
 NoReply.
 
@@ -124,6 +125,141 @@ Names: a name, `prefix.*` (prefix and the names under it), `*` or `self`.
 A refused call gets `org.freedesktop.DBus.Error.AccessDenied`. `ask`
 (for `use` only) has the user decide.
 
+## The system's own
+
+Some of what the bus decides is not an app's to have at all: a
+permission that reads other programs' data or acts for the user on the
+whole session, and the names of the desktop's own services (whoever owns
+one before its service starts is taken for the service). These are had
+by the system's own programs alone, each by the program the table in
+`policy.mlx` names, and the user's rules cannot give them away.
+
+**Who is a system program** is one question, asked in one place
+(`std.appid.systemProgram`), the same the compositor asks of its
+Wayland clients ([`../compositor/README.md`](../compositor/README.md),
+"Rights"). On brixOS the kernel says it: `channel_peer_info` gives, for
+the connection's other end, the mark `PEER_SYSTEM` (a file of user 0 in
+`/system/programs` nobody else may write, started from there) and the
+program's name. On Linux, where the kernel names no system programs: a
+program of the bus's user (of any user on a bus that root runs) whose
+file (`/proc/PID/exe`) is beside the bus's own. That is as strong as
+Linux lets it be: a program of the same user can connect and then
+become one of ours, or trace one. The bus asks once, when the
+connection is made, and never the program itself.
+
+| what | who has it | what it is |
+| --- | --- | --- |
+| `login.power` | `kepler`, `aurora` | restart and shut down (sentinel's PowerOff, Restart, login1's PowerOff and Reboot; the top bar's session menu asks through the compositor) |
+| `notifications.manage` | `horizon` | every program's kept notifications: list, dismiss, clear, Do Not Disturb (beacon's `org.mlx.Notifications`) |
+| `ipc.manage` | `control` | the apps' permissions (`SetPermission`) |
+| `ipc.monitor` | nobody by name | every message on the bus, other programs' notifications among them (`BecomeMonitor`: dbus-monitor, busctl monitor); for a program the command line grants |
+| own `org.freedesktop.Notifications`, `org.mlx.Notifications` | `beacon` | every program's notifications arrive there |
+| own `org.mlx.PermissionAgent` | `scope` | the bus asks it whether an app may use the microphone |
+| own `org.freedesktop.portal.Desktop` | `mlx-capture` | apps ask it for the screen and the look |
+| own `org.kde.StatusNotifierWatcher` | `horizon` | the tray's items register there |
+| own `org.mlx.Audio` | `resonance` | every app's sound goes there |
+
+A rule of the session's own `ipc.conf` can deny one of these and cannot
+allow it: that file is the user's, and any program of the session may
+write it. A policy named on the bus's command line (`--policy FILE`) and
+the system bus's (`/etc/mlx/ipc.conf`, root's) can allow them, as
+before. A sandboxed app never has one.
+
+`login.session` (aurora, umbra) and `login.device` (kepler) stay as they
+were, by the program's name: a kernel that marked the bus and not the
+greeter, the locker or the compositor would leave the machine without a
+login, an unlock or a screen, and that is worse than a program that
+calls itself `umbra` being let try a password.
+
+**The way out.** `synapse --rights off` turns the gate off (the log says
+"rights: off"); `--grant FILE` gives the program that runs FILE what a
+system program has (up to four; the checks' stand-ins, another desktop's
+notification daemon or mixer). On brixOS a kernel that does not mark the
+bus itself turns the gate off too, and the bus says so on its standard
+error whether it is verbose or not: "rights: the kernel does not mark
+this bus as a system program ...: nothing is kept for the system's own".
+A program of ours that is refused what its name has is said the same
+way, with why: "rights: beacon (process N) is refused
+org.freedesktop.Notifications: ...". The bus's command line is the
+session script's (`mlx-session`) on Linux and
+`/system/settings/init/services/ipcd.service` on brixOS.
+
+`tests/785_bus_rights_runtime.mlx` holds the rule, `tools/check_bus_rights.sh`
+runs it with real connections, `tools/check_notification_rights.sh` the
+notification service's side of it.
+
+### Every service, and who may call it
+
+What the desktop and the system offer on the bus and on listeners of
+their own, who could call it before this gate, and who may now. "Anybody"
+is any program of the session that is not sandboxed (a sandboxed app has
+the list under "Permissions per app" and no more).
+
+| service (program) | method | before | now |
+| --- | --- | --- | --- |
+| the bus (`synapse`) | `RequestName` of a desktop service's name | anybody | that service's program |
+| | `RequestName` of any other name | anybody | anybody |
+| | `org.mlx.IPC.SetPermission` | anybody | `control` |
+| | `org.mlx.IPC.Check`, `CheckProcess`, `ListPermissions`, `ListApps`, `GetAppId` | anybody | anybody (they tell what the rules are, not an app's data) |
+| | `org.mlx.IPC.Connect` | whoever may talk to the name | the same |
+| | `org.mlx.Live.Watch`, `Wake`, `List` | the same user, unsandboxed (`live.watch` for others) | the same: left, see below |
+| | `BecomeMonitor` (every message on the bus) | anybody | `ipc.monitor`: nobody by name; a program the bus's command line grants (`--grant "$(command -v dbus-monitor)"`) |
+| notifications (`beacon`) | `Notify`, `GetCapabilities`, `GetServerInformation` | anybody | anybody |
+| | `Notify` with `replaces_id` | any id | an id the caller made (else a new notification) |
+| | `CloseNotification` | any id | the id's maker, and `horizon` |
+| | `org.mlx.Notifications.List`, `SetDoNotDisturb`, `Dismiss`, `ClearHistory`, `MarkRead` | anybody | `horizon` |
+| the permission agent (`scope`) | `Ask` | the bus alone | the bus alone; and only `scope` owns the name the bus calls |
+| the portal (`mlx-capture --portal`) | ScreenCast: `CreateSession`, `SelectSources`, `Start`, `OpenPipeWireRemote` | anybody (the user picks the source) | anybody asks; the compositor gives the portal no capture until a question drawn by the compositor exists (compositor README, "Rights") |
+| | `Settings.Read`, `ReadOne`, `ReadAll` | anybody | anybody |
+| | `org.mlx.Appearance.SetColorScheme` | anybody | anybody: left, see below |
+| the tray (`horizon`) | `RegisterStatusNotifierItem`, `RegisterStatusNotifierHost` | anybody | anybody (an app's own item) |
+| MLX Audio (`resonance`) | play | `audio.play` (everybody) | the same |
+| | record, monitor | `audio.record`, `audio.monitor`: the user is asked | the same |
+| | volumes, devices, other apps' streams | `audio.control`: anybody unsandboxed | the same: left, see below |
+| login (`sentinel`, system bus) | `Login`, `Unlock` | `login.session`: a program called `aurora` or `umbra` | the same (above) |
+| | `PowerOff`, `Restart`, `MayEndSystem`, login1 `PowerOff`, `Reboot` | `login.power`: anybody, of the user who holds the seat | `kepler` and `aurora`, of the user who holds the seat |
+| | login1 `TakeControl`, `TakeDevice`, `SwitchTo` | `login.device`: a program called `kepler` | the same (above) |
+| | names on the system bus | root | root |
+| network (`nexus`, system bus) | `Devices`, `Networks`, `Scan`, NetworkManager's `state` | anybody | anybody |
+| | `Up`, `Down`, `Connect`, `Disconnect`, `Forget`, `Reload` | `network.control`: anybody unsandboxed | the same: left, see below |
+| the compositor (`kepler`) | the display's mode (`org.mlx.Display.Ask` on its listener, brixOS) | any program of the user | `control` |
+| | lock, log out, restart, shut down | the top bar on its own channel (a pair the compositor made) | the same |
+| | starting an app, the dock's and the launcher's messages | the dock and the launcher on their own channels | the same |
+| | Wayland: other programs' windows, capture, lock, clipboard | (the first half: compositor README, "Rights") | the system's programs |
+| the splash (`ignition`) | Plymouth's requests | root | root |
+| the init (`impulse`) | its control socket | root (the socket is root's) | root |
+| `priv` (brixOS) | running a command as another user | its own rules and the password (projects/brix/priv) | the same |
+| apps (`polaris`, `comet`, `vector`, Voyager, MPRIS players) | their own names and methods (open a file, a window; play, pause) | anybody | anybody (each app's own, as on any desktop) |
+
+**Left as it is, and why.**
+
+- `audio.control` (volumes, devices, other apps' streams) is a
+  permission of the present design that any unsandboxed program has. A
+  mixer of another desktop reaches MLX Audio through the PulseAudio
+  socket, where the bus knows the app by its process number alone
+  (`CheckProcess`); closing it needs that path to judge a process the
+  same way and a way for the user to let a mixer in that a program
+  cannot use for itself.
+- `network.control` (switching links, joining and forgetting networks):
+  the same shape, on the system bus.
+- `org.mlx.Live` (a program's live segment: frames, samples,
+  allocations, and a control word the watcher writes): any unsandboxed
+  program of the same user may watch another. It is what Observatory
+  and Pulsar are for; which programs are tools enough to watch is not
+  decided here.
+- `SetColorScheme` turns the whole session dark or light; the look is
+  also a file of the user's (`appearance.conf`).
+- The files in `~/.config/mlx` (`ipc.conf`, `compositor.conf`,
+  `appearance.conf`) are the user's, so any program of the session can
+  write them: `ipc.conf` can still allow an app the microphone without
+  the question, `compositor.conf` names the display's mode for the next
+  start and the lock command. What is the system's alone cannot be had
+  that way; the rest needs the settings to live where only the settings
+  program writes.
+- `ActionInvoked` and `NotificationClosed` go to every listener, with
+  the id and the action's key, as the notification specification has
+  it.
+
 ## Asking the user
 
 When the decision is to ask, the Check waits and the bus asks the
@@ -153,7 +289,8 @@ which shows every app with Allow, Ask, Deny or Default per permission:
   defaults say).
 - `org.mlx.IPC.SetPermission(s app, s permission, s decision)`: `allow`,
   `deny`, `ask`, or `default` (the app's rule for it goes). It needs the
-  permission `ipc.manage` (unsandboxed apps have it, sandboxed ones not).
+  permission `ipc.manage`, which the settings program alone has (below,
+  "The system's own").
 
 ## Direct channels
 

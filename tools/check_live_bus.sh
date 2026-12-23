@@ -128,11 +128,16 @@ fail() {
 ok() { echo "ok   live bus: $1"; }
 skip() { echo "skip live bus: $1"; }
 
+# Watching every message is no program's by its name (ipc.monitor): the
+# buses are told that this dbus-monitor may.
+monitor_grant=()
+if command -v dbus-monitor > /dev/null; then monitor_grant=(--grant "$(readlink -f "$(command -v dbus-monitor)")"); fi
+
 # start_bus LOG SOCKET ARGUMENTS...: synapse listening at SOCKET.
 start_bus() {
     local log=$1 socket=$2
     shift 2
-    "$work/synapse" --verbose --address "$socket" "$@" > "$work/$log.log" 2>&1 &
+    "$work/synapse" --verbose --address "$socket" "${monitor_grant[@]}" "$@" > "$work/$log.log" 2>&1 &
     started+=($!)
     local tries=0
     while [[ ! -S "$socket" ]]; do

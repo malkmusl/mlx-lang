@@ -1594,6 +1594,162 @@ a mapped surface inhibits idling, one made with
 offers none of these.
 Composition is done in software, or with Vulkan (`--renderer vulkan`).
 
+### Rights
+
+A program of the user's has its own windows, the clipboard while it has
+the keyboard, and nothing of another program's. What goes beyond that
+is a right (rights.mlx), had by the system's own programs alone and
+decided once per connection from what the kernel says about its other
+end, never from what the client says (a name, an app id, a layer
+surface's namespace):
+
+| right | what it gives | who has it |
+|---|---|---|
+| layers | a layer surface with the keyboard for itself, in the overlay layer, or covering the screen above the windows; focus handed on from a layer surface (xdg-activation); being the dock or the launcher | `orbit`, `horizon`, `launch`, `beacon` |
+| windows | the other programs' windows: titles and app ids, activate, minimise, maximise, close | `orbit`, `horizon` |
+| lock | locking the session | `umbra` |
+| capture | the pixels of outputs and of other programs' windows | nobody by name (below) |
+| clipboard | the clipboard and the primary selection without the keyboard | nobody |
+
+**Who is a system program (brixOS, the native way).** The kernel says
+it: `channel_peer_info` (call 111, spec/04-stdlib/os/brix.xml) gives,
+for the other end of the Wayland connection, the process that opened
+it, its user, its program's name and the mark `PEER_SYSTEM`. The mark
+is on a process whose program is a file of user 0 in `/system/programs`
+that nobody else may write, started from there, loaded by the kernel
+itself (never through an interpreter). A client has the rights the
+table gives its name when the mark is set. The compositor asks the same
+of itself first: a compositor the kernel does not mark (one run from
+somewhere else) cannot ask it of others, says so in its log and refuses
+nothing. One fallback, said in the log when it is used: a client with a
+helper's name that the kernel names so without the mark has the
+helper's rights when the kernel's list of processes has it as the
+compositor's own child of the compositor's user.
+
+**Linux (the host build, the fallback).** Linux names no system
+programs. A client has a helper's rights when the socket's credentials
+(`SO_PEERCRED`) name the process the compositor started as its dock,
+top bar, launcher or default locker (a process not yet reaped: its
+number is not given out again), and the greeter has them on the private
+connection the compositor made for it. Otherwise: the client is of the
+compositor's user and the file its process runs (`/proc/PID/exe`) is
+the table's program in the directory of the compositor's own file. This
+is as strong as Linux lets it be and no more: a program of the same
+user can connect, keep the connection in a branch of itself and then
+become one of ours, and it can trace one of ours. It keeps honest
+programs apart, not hostile ones of the same user.
+
+**The ways round, and what was decided.**
+
+- *A trusted program started by somebody else with their arguments (a
+  confused deputy).* The rights of the table only put something on the
+  screen (a dock, a bar, a launcher, a lock): whoever starts `orbit`
+  gets a dock on the screen and nothing back, so these hold however the
+  program was started (the session, the dock, a hotkey, again after a
+  crash, a terminal). Capture is different: the picture goes to the
+  file or the pipe the arguments name. So no program has capture by
+  its name. `mlx-capture` from a terminal, the portal the session bus
+  starts and OBS's plugin are refused (the globals are not there for
+  them; `mlx-capture` says why, the log has "rights: mlx-capture ... gets
+  no screen capture"). A question on the screen that the compositor
+  itself draws and the user answers is the way to open it again; it is
+  not built yet (mode_question.mlx is on brixOS's processor path only).
+- *A connection handed to or taken from another process.* The kernel's
+  record is of the process that opened the end; an end sent on in a
+  message or inherited keeps it, but the mark is gone from an end the
+  moment a program that is not the system's holds it too (started with
+  it, kept through a branch and a replace, or sent it in a message). A
+  thief's connection handed to a system program stays a thief's, and a
+  system program's handed to a thief is no system program's any more.
+- *A branch of a trusted process* runs the same program and has the
+  same mark.
+- *A program replaced on the disk or started from elsewhere.* The mark
+  needs the file to be in `/system/programs`, of user 0 and not
+  writable by others, looked at when the process starts: a copy in
+  `/temporary` or a home is not marked. A process that replaces its
+  program (process_replace, execve) is judged again, and the ends it
+  already holds lose the mark when the new program has none.
+- *A process number used again.* Nothing is kept by number across a
+  process's end: the record is taken when the connection is made, and
+  the Linux fallback compares only with children it has not reaped.
+- *Events sent to a trusted process, or writing into it.* A process of
+  the same user may be ended or stopped by another; its memory cannot
+  be written and the kernel has no call to trace a process. A helper
+  ended that way is started again by the compositor.
+- *Environment variables and settings files a user's program may
+  write.* None gives a right. `lock-command` in compositor.conf names a
+  program that then has to have the lock right by itself; the rights
+  switch and `--grant` are on the compositor's command line only (the
+  session's service file, which is root's).
+- *The layer surface's namespace.* The dock and the launcher used to be
+  known by the names "orbit" and "launch" of their layer surfaces; a
+  surface with that name of a program without the layers right is not
+  taken for them.
+
+**What a program without a right gets.** The globals of a right it has
+not are not announced to it, and binding one by its number is the error
+an unknown name gets. Layer surfaces stay (panels and notifications of
+other desktops' programs work), restricted: the keyboard on a click
+instead of for itself alone, the top layer instead of the overlay, and
+below the windows when what the program shows above them (its layer
+surfaces of the top layer together, with their subsurfaces and popups)
+would cover more than half the screen. Each refusal is said once per program in the compositor's log
+("rights: NAME (process N) ..."); `--verbose` says every client's
+rights.
+
+**Every global, and who may bind it.**
+
+| global | who | why |
+|---|---|---|
+| `wl_compositor`, `wl_subcompositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `wl_output`, `zxdg_output_manager_v1`, `xdg_wm_base`, `xdg_wm_dialog_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_presentation`, `wp_tearing_control_manager_v1`, `wp_content_type_manager_v1`, `zxdg_decoration_manager_v1`, `org_kde_kwin_server_decoration_manager`, `ext_background_effect_manager_v1`, `wp_cursor_shape_manager_v1` | everybody | a program's own surfaces and how they are shown |
+| `wl_seat` | everybody | input goes to the surface that has the focus or the pointer |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | everybody | copy and paste: offers go to the client with the keyboard, and only it sets the selection (a program with the layers or the clipboard right sets the clipboard without the keyboard: a panel's button) |
+| `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1` | everybody | they act while the client's own surface has the focus |
+| `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1` | everybody | a program may keep the screen on while it shows, and hear that the user is idle (no more than that) |
+| `xdg_activation_v1` | everybody | a token is good only from the client with the keyboard, or from a layer surface of a program with the layers right |
+| `zxdg_exporter_v2`, `zxdg_importer_v2` | everybody | a program's own window named to another by a handle it gives out itself |
+| `zwlr_layer_shell_v1` | everybody, restricted without the layers right | above |
+| `zwlr_foreign_toplevel_manager_v1` | windows | names and controls every program's windows |
+| `ext_foreign_toplevel_list_v1` | windows or capture | names every program's windows |
+| `ext_output_image_capture_source_manager_v1`, `ext_foreign_toplevel_image_capture_source_manager_v1`, `ext_image_copy_capture_manager_v1` | capture | the pixels of the screen and of other windows |
+| `ext_session_lock_manager_v1` | lock | whoever locks has the screen and every key, the password among them |
+| `ext_data_control_manager_v1`, `zwlr_data_control_manager_v1` | clipboard | reads and sets the clipboard without the user doing anything |
+| `xwayland_shell_v1` | Xwayland's own connection | ties surfaces to X windows |
+
+**Past Wayland.** The display's mode is asked for on a listener of the
+compositor's own (brixOS: mode_change.mlx, `org.mlx.Display.Ask`). It
+is the whole session's, so only the system's settings program
+(`control`) is heard there, by the same question (the kernel's mark on
+the channel's other end, the name with it); another program's channel
+is closed and the log says "rights: a program that is not the system's
+settings program (control) asked for another mode of the display". The
+dock, the launcher and the top bar talk to the compositor on channels
+it made for them itself (a pair each, handed over when it starts them):
+locking, logging out, restarting and shutting down come from the top
+bar's channel alone. What the desktop's services give on the bus is in
+[`../ipc/README.md`](../ipc/README.md), "The system's own", with a
+table of every service.
+
+(X programs under Xwayland share one connection and X's own rules among
+themselves: an X program can read another X program's window and the X
+selections. That is Xwayland's, not gated here.)
+
+**The way out.** `--rights off` on the compositor's command line turns
+all of it off (the log says so): for a desktop whose top bar, dock,
+launcher or locker is refused what it needs. Nothing a refused helper
+does not do locks anybody out: Alt+Enter opens a terminal whatever the
+rights are (the compositor starts it itself), and a locker that may not
+lock leaves the session unlocked. On brixOS the command line is the
+`Exec=` line of `/system/share/wayland-sessions/brix.desktop` (the
+session the login starts; `Exec=/system/programs/kepler --rights off`)
+or the `exec` line of `desktop.service`, changed with `priv` from that
+terminal or from the serial shell, then log out and in. The log's
+"rights:" lines say who was refused what and why. `--grant FILE` (Linux)
+gives the program that runs FILE every right: the checks start their
+own compositor with it for their stand-in locker and for `mlx-capture`.
+tests/784_compositor_rights_runtime.mlx holds the rule and the gate,
+tests/783_kernel_system_program_runtime.mlx the kernel's mark.
+
 ### Locking and logging out
 
 The session lock is ext-session-lock-v1 ([`lock.mlx`](lock.mlx)), the
@@ -1608,6 +1764,20 @@ killed) leaves the session locked and the screen blank until a new
 locker locks and unlocks it: the lock hotkey, the one hotkey that works
 then, starts `lock-command` again. A second locker while one lives is
 refused (`finished`).
+
+The lock hotkey is the compositor's alone: a window that took the
+hotkeys (keyboard-shortcuts-inhibit: a remote desktop, a machine in a
+window) gets Super and every other hotkey, not this one
+(tests/786_compositor_lock_hotkey_runtime.mlx). Any program can show a
+window over the whole screen that looks like the lock screen; none can
+be the lock screen or keep the real one from coming. Whoever is not
+sure what is asking for the password presses the lock hotkey: what is
+on the screen then is the locker. (As far as the settings file goes:
+which key locks and which program is started for it are read from
+compositor.conf, the user's own file, which a program of the user's can
+write. A changed `lock-command` cannot lock, only the system's locker
+has that right, but it is what the hotkey then starts. Keeping these
+two out of a file the user's programs can write is not done yet.)
 
 The lock hotkey (`key-lock`, Super+L) and the top bar's session menu run
 the program `lock-command` names in the settings file (`umbra` by
@@ -1829,6 +1999,12 @@ dma-bufs yet). The first frame is copied once a frame was presented
 after the session began, with full damage; each
 later one waits until the source changed and carries only what changed
 as damage, so a recorder gets a frame per change, not per request.
+
+Only a program with the capture right is told of these protocols (see
+Rights): today that is none by its name, so `mlx-capture` from a
+terminal, the screen-sharing portal and OBS's plugin get no picture
+until the compositor asks the user on the screen itself; a check's own
+compositor allows its `mlx-capture` with `--grant`.
 
 - The output's frames are the frames the compositor presents, pointer and
   all (the `paint_cursors` option changes nothing).

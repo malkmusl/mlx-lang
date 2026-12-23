@@ -48,6 +48,7 @@ const elf = @import("../../../std/bootstrap/elf.mlx")
 const allocator_mod = @import("../../../std/bootstrap/allocator.mlx")
 const encoder_module = @import("../backend/x86_64/encoder.mlx")
 const elf64 = @import("./elf64.mlx")
+const build_id = @import("./build_id.mlx")
 
 pub const Allocator = allocator_mod.Allocator
 
@@ -65,7 +66,7 @@ const PROGRAM_HEADERS: usize = 7
 // last.
 fn programHeaderCount(naming: Naming) -> usize { return PROGRAM_HEADERS + (if encoder_module.tlsSize() > 0 { 1 } else { 0 }) + (if naming.buildId { 1 } else { 0 }) }
 // The build id's note: its header (namesz, descsz, type), "GNU", the id.
-pub const BUILD_ID_SIZE: usize = 16
+pub const BUILD_ID_SIZE: usize = build_id.SIZE
 const NOTE_SIZE: usize = 16 + BUILD_ID_SIZE
 const NT_GNU_BUILD_ID: u32 = 3
 // ".note.gnu.build-id" and its NUL, after the other names.
@@ -78,6 +79,9 @@ const DATA_SECTION: u16 = 9
 // With zero data (a program's globals that start zero, the encoder's
 // placeZeroDataApart): .bss after .data, in memory only, before .shstrtab.
 const ZERO_SECTION: u16 = 10
+
+// The needed libraries' names, first in .dynstr after its NUL.
+const NEEDED_NAMES: usize = 1
 
 const DT_NULL: u64 = 0
 const DT_NEEDED: u64 = 1
@@ -194,7 +198,12 @@ fn sameName(first: [*]const u8, second: [*]const u8, length: usize) -> bool {
     return true
 }
 
-pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout {
+pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout { return layoutFor(enc, encoder_module.pos(enc), needed, needed_count, naming) }
+
+// The layout of an image whose code is `code_length` bytes: the encoder's
+// own (layout), or a linker's that goes to the file piece by piece and is
+// never all in the encoder (link.mlx).
+pub fn layoutFor(enc: *encoder_module.Encoder, code_length: usize, needed: [*]const [*]const u8, needed_count: usize, naming: Naming) -> Layout {
     const imports = encoder_module.importCount(enc)
     const exports = encoder_module.exportCount(enc)
     const data_exports = encoder_module.dataExportCount(enc)
@@ -244,7 +253,6 @@ pub fn layout(enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed
     const headers_end = rela_offset + 24 * got_slots
     var text_offset = elf64.alignUp(headers_end, elf64.PAGE_SIZE)
     if text_offset < elf64.TEXT_FILE_OFFSET { text_offset = elf64.TEXT_FILE_OFFSET }
-    const code_length = encoder_module.pos(enc)
     // (Data aligned beyond a page, `alignas(16384)`, has its start so:
     // the segment's and the data area's after the GOT.)
     var data_alignment: usize = elf64.PAGE_SIZE
@@ -392,13 +400,13 @@ fn dynamicEntry(buffer: [*]u8, at: usize, tag: u64, value: u64) -> usize {
     return at + 16
 }
 
+// The image whole in memory: its head (writeHead), the code, .dynamic,
+// the GOT, the data and the thread-local image, .shstrtab and the section
+// headers (writeTail), the build id last. A linker's image, which may be
+// half a gigabyte, goes to its file piece by piece from the same parts
+// (link.mlx).
 pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming) -> elf64.BuildResult {
     const shape = layout(enc, needed, needed_count, naming)
-    const versioned = naming.versionLength > 0
-    const sections = shape.sectionCount
-    const has_zero = shape.zeroSize > 0
-    // .shstrtab's index: after .bss when there is one.
-    const names_section = SECTION_COUNT - 1 + (if has_zero { 1 } else { 0 })
     const base = if shared { 0 } else { elf64.LOAD_VADDR }
     const buffer_opt = allocator.alloc(shape.totalSize, 8)
     if buffer_opt == null {
@@ -406,8 +414,46 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
     }
     const buffer = buffer_opt.?
     mem.zero(buffer, shape.totalSize)
+    writeHead(buffer, enc, needed, needed_count, shared, naming, &shape)
+    if encoder_module.tlsSize() > 0 {
+        unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.tlsOffset), encoder_module.tlsBytes(), encoder_module.tlsSize()) }
+    }
+    unsafe { encoder_module.fillData(enc, @ptrFromInt([*]u8, @intFromPtr(buffer) + shape.mlxDataOffset)) }
+    // The addresses a constant table's image (in the code) holds: an
+    // executable is loaded at its base. A shared object, loaded anywhere,
+    // has none (the lowering builds such a table where it is used): no
+    // relocation of this image would put them there.
+    if encoder_module.codeAddressCount(enc) > 0 {
+        const placed = !shared && encoder_module.fillCodeAddresses(enc, vaddr(base, shape.textOffset), vaddr(base, shape.mlxDataOffset))
+        if !placed {
+            allocator.free(buffer, shape.totalSize, 8)
+            unsafe { return elf64.BuildResult.{ .valid = false, .buffer = @ptrFromInt([*]u8, 0), .size = 0 } }
+        }
+    }
+    // .text, with GOT and data references resolved.
+    encoder_module.applyLinkFixups(enc, shape.gotOffset - shape.textOffset, shape.mlxDataOffset - shape.textOffset, shape.zeroOffset - shape.textOffset)
+    unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.textOffset), @ptrCast([*]const u8, enc.*.buf.*.items), shape.codeLength) }
+    writeDynamic(buffer, shape.dynamicOffset, enc, needed, needed_count, shared, naming, &shape)
+    writeTail(buffer, 0, enc, shared, naming, &shape)
+    if naming.buildId {
+        var id = build_id.start()
+        build_id.add(&id, buffer, shape.sectionOffset)
+        build_id.end(&id, buffer + shape.noteOffset + 16)
+    }
+    return elf64.BuildResult.{ .valid = true, .buffer = buffer, .size = shape.totalSize }
+}
+
+// Everything before the code (headersEnd bytes; `buffer` is zeroed): the
+// ELF and program headers, .interp, the build id's note without its id,
+// .hash, .dynsym, .dynstr, the version sections and .rela.dyn.
+pub fn writeHead(buffer: [*]u8, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming, place: *const Layout) -> void {
+    const shape = place.*
+    const versioned = naming.versionLength > 0
+    const sections = shape.sectionCount
+    const has_zero = shape.zeroSize > 0
+    const names_section = namesSection(place)
+    const base = if shared { 0 } else { elf64.LOAD_VADDR }
     const imports = encoder_module.importCount(enc)
-    const got_slots = imports + encoder_module.dataGotCount(enc)
     const exports = encoder_module.exportCount(enc)
     const data_exports = encoder_module.dataExportCount(enc)
 
@@ -454,7 +500,6 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
     programHeader(buffer, base, 6, 1685382481, 6, 0, 0, 16) // PT_GNU_STACK (not executable)
     if encoder_module.tlsSize() > 0 {
         programHeader(buffer, base, 7, 7, 4, shape.tlsOffset, encoder_module.tlsSize(), encoder_module.tlsAlignment()) // PT_TLS
-        unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.tlsOffset), encoder_module.tlsBytes(), encoder_module.tlsSize()) }
     }
     // The build id's note (its id last, below).
     if naming.buildId {
@@ -475,8 +520,7 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
     }
 
     // .dynstr: library names, then imported and exported function names.
-    var string_at: usize = 1
-    const needed_names = string_at
+    var string_at: usize = NEEDED_NAMES
     var index: usize = 0
     while index < needed_count {
         const length = cLength(needed[index])
@@ -536,18 +580,6 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
         elf.writeU64(buffer, rela + 16, 0)
         index += 1
     }
-    unsafe { encoder_module.fillData(enc, @ptrFromInt([*]u8, @intFromPtr(buffer) + shape.mlxDataOffset)) }
-    // The addresses a constant table's image (in the code) holds: an
-    // executable is loaded at its base. A shared object, loaded anywhere,
-    // has none (the lowering builds such a table where it is used): no
-    // relocation of this image would put them there.
-    if encoder_module.codeAddressCount(enc) > 0 {
-        const placed = !shared && encoder_module.fillCodeAddresses(enc, vaddr(base, shape.textOffset), vaddr(base, shape.mlxDataOffset))
-        if !placed {
-            allocator.free(buffer, shape.totalSize, 8)
-            unsafe { return elf64.BuildResult.{ .valid = false, .buffer = @ptrFromInt([*]u8, 0), .size = 0 } }
-        }
-    }
 
     // The soname and the version's name; .gnu.version (imports global,
     // exports the version, 2) and .gnu.version_d (the base version, named
@@ -576,15 +608,17 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
         elf.writeU32(buffer, shape.hashOffset + 12 + index * 4, @intCast(u32, index - 1))
         index += 1
     }
+}
 
-    // .text, with GOT and data references resolved.
-    encoder_module.applyLinkFixups(enc, shape.gotOffset - shape.textOffset, shape.mlxDataOffset - shape.textOffset, shape.zeroOffset - shape.textOffset)
-    unsafe { mem.copy(@ptrFromInt([*]u8, @intFromPtr(buffer) + shape.textOffset), @ptrCast([*]const u8, enc.*.buf.*.items), shape.codeLength) }
-
-    // .dynamic
-    var dynamic_at = shape.dynamicOffset
-    var name_at = needed_names
-    index = 0
+// .dynamic (dynamicSize bytes) at `at` of `buffer`, zeroed there.
+pub fn writeDynamic(buffer: [*]u8, at: usize, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, shared: bool, naming: Naming, place: *const Layout) -> void {
+    const shape = place.*
+    const versioned = naming.versionLength > 0
+    const base = if shared { 0 } else { elf64.LOAD_VADDR }
+    const got_slots = encoder_module.importCount(enc) + encoder_module.dataGotCount(enc)
+    var dynamic_at = at
+    var name_at: usize = NEEDED_NAMES
+    var index: usize = 0
     while index < needed_count {
         dynamic_at = dynamicEntry(buffer, dynamic_at, DT_NEEDED, @intCast(u64, name_at))
         name_at += cLength(needed[index]) + 1
@@ -613,27 +647,42 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
     }
     dynamic_at = dynamicEntry(buffer, dynamic_at, DT_DEBUG, 0)
     dynamic_at = dynamicEntry(buffer, dynamic_at, DT_NULL, 0)
+}
 
-    // .shstrtab and section headers
+// .shstrtab's index: after .bss when there is one.
+pub fn namesSection(place: *const Layout) -> usize { return SECTION_COUNT - 1 + (if place.*.zeroSize > 0 { 1 } else { 0 }) }
+
+// Everything after the data (.shstrtab and the section headers, totalSize
+// - shstrtabOffset bytes): `buffer`, zeroed, holds the image from `origin`
+// (0 for the whole image).
+pub fn writeTail(buffer: [*]u8, origin: usize, enc: *encoder_module.Encoder, shared: bool, naming: Naming, place: *const Layout) -> void {
+    const shape = place.*
+    const versioned = naming.versionLength > 0
+    const sections = shape.sectionCount
+    const has_zero = shape.zeroSize > 0
+    const names_section = namesSection(place)
+    const base = if shared { 0 } else { elf64.LOAD_VADDR }
+    const got_slots = encoder_module.importCount(enc) + encoder_module.dataGotCount(enc)
+    const names_from = shape.shstrtabOffset - origin
     var name_index: usize = 0
     for byte in "|.interp|.hash|.dynsym|.dynstr|.rela.dyn|.text|.dynamic|.got|.data|.shstrtab|.gnu.version|.gnu.version_d|" {
-        buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
+        buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
         name_index += 1
     }
     if has_zero {
         for byte in ".bss|" {
-            buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
+            buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
             name_index += 1
         }
     }
     const note_name = name_index
     if naming.buildId {
         for byte in ".note.gnu.build-id|" {
-            buffer[shape.shstrtabOffset + name_index] = if byte == 124 { 0 } else { byte }
+            buffer[names_from + name_index] = if byte == 124 { 0 } else { byte }
             name_index += 1
         }
     }
-    const sh = shape.sectionOffset
+    const sh = shape.sectionOffset - origin
     sectionHeader(buffer, base, sh + 64, 1, 1, 2, shape.interpOffset, shape.interpLength + 1, 0, 0, 1, 0)
     sectionHeader(buffer, base, sh + 128, 9, 5, 2, shape.hashOffset, shape.hashSize, 3, 0, 8, 4)
     sectionHeader(buffer, base, sh + 192, 15, 11, 2, shape.dynsymOffset, 24 * shape.symbolCount, 4, 1, 8, 24)
@@ -652,80 +701,12 @@ pub fn build(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]cons
         sectionHeader(buffer, base, names_at + 64, 77, SHT_GNU_VERSYM, 2, shape.versymOffset, 2 * shape.symbolCount, 3, 0, 2, 2)
         sectionHeader(buffer, base, names_at + 128, 90, SHT_GNU_VERDEF, 2, shape.verdefOffset, shape.verdefSize, 4, 2, 8, 0)
     }
-    // .note.gnu.build-id (SHT_NOTE) after them all, then the id: the
-    // hash of everything up to the section headers.
-    if naming.buildId {
-        sectionHeader(buffer, base, sh + (sections - 1) * 64, @intCast(u32, note_name), 7, 2, shape.noteOffset, NOTE_SIZE, 0, 0, 4, 0)
-        buildIdOf(buffer, shape.sectionOffset, buffer + shape.noteOffset + 16)
-    }
-
-    return elf64.BuildResult.{ .valid = true, .buffer = buffer, .size = shape.totalSize }
+    // .note.gnu.build-id (SHT_NOTE) after them all.
+    if naming.buildId { sectionHeader(buffer, base, sh + (sections - 1) * 64, @intCast(u32, note_name), 7, 2, shape.noteOffset, NOTE_SIZE, 0, 0, 4, 0) }
 }
-
-// The build id of `size` bytes (a multiple of 8: the section headers'
-// offset) into `into` (BUILD_ID_SIZE bytes): not a cryptographic hash, an
-// identity. Four lanes of 64-bit words, each mixed by multiplication and
-// rotation (one word of every four to a lane: a gigabyte's program takes
-// a fraction of a second), then folded together with the size.
-fn buildIdOf(bytes: [*]const u8, size: usize, into: [*]u8) -> void {
-    const prime_one: u64 = 11400714785074694791
-    const prime_two: u64 = 14029467366897019727
-    var lanes: [4]u64 = [4]u64{ 2870177450012600261, 6983438078262162902, 1609587929392839161, 9650029242287828579 }
-    var at: usize = 0
-    while at + 32 <= size {
-        var lane: usize = 0
-        while lane < 4 {
-            const word = word64(bytes, at + lane * 8)
-            lanes[lane] = rotate31(lanes[lane] +% word *% prime_two) *% prime_one
-            lane += 1
-        }
-        at += 32
-    }
-    var tail: usize = 0
-    while at < size {
-        lanes[tail & 3] = rotate31(lanes[tail & 3] +% @intCast(u64, bytes[at]) *% prime_two) *% prime_one
-        tail += 1
-        at += 1
-    }
-    var out: usize = 0
-    while out < BUILD_ID_SIZE / 8 {
-        var mixed: u64 = @intCast(u64, size) *% prime_two +% @intCast(u64, out)
-        var lane: usize = 0
-        while lane < 4 {
-            mixed = rotate27(mixed ^ (lanes[(lane + out) & 3] *% prime_one)) *% prime_two +% prime_one
-            lane += 1
-        }
-        mixed = mixed ^ (mixed >> 33)
-        mixed = mixed *% prime_two
-        mixed = mixed ^ (mixed >> 29)
-        elf.writeU64(into, out * 8, mixed)
-        out += 1
-    }
-}
-
-fn word64(bytes: [*]const u8, at: usize) -> u64 {
-    var value: u64 = 0
-    var index: usize = 8
-    while index > 0 {
-        index -= 1
-        value = (value << 8) | @intCast(u64, bytes[at + index])
-    }
-    return value
-}
-
-// (The bits a left shift would lose masked off first: a shift that
-// loses bits is a failed check.)
-fn rotate31(value: u64) -> u64 { return ((value & 8589934591) << 31) | (value >> 33) }
-fn rotate27(value: u64) -> u64 { return ((value & 137438953471) << 27) | (value >> 37) }
 
 pub fn writeExecutable(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, output_path: [*]const u8) -> bool {
     return write(allocator, enc, needed, needed_count, false, noNaming(), output_path)
-}
-
-// An executable naming its own program interpreter (and nothing else of
-// `naming`), as a C compiler's --dynamic-linker asks.
-pub fn writeExecutableNamed(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming, output_path: [*]const u8) -> bool {
-    return write(allocator, enc, needed, needed_count, false, naming, output_path)
 }
 
 pub fn writeSharedObject(allocator: Allocator, enc: *encoder_module.Encoder, needed: [*]const [*]const u8, needed_count: usize, naming: Naming, output_path: [*]const u8) -> bool {
