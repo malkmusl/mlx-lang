@@ -1,33 +1,38 @@
-// http: and https: for the port's loader (MlxNetwork.cpp): requests run by
-// std.http's client (HTTP/1.1, connections kept per host, chunked bodies,
-// gzip and deflate undone, std.tls with the server's chain checked by
-// std.x509 against the anchors of trust.mlx: the system's CA bundle,
-// std.platform's, and MLXWEB_CA_FILE's; https: through proxy.mlx's proxy
-// by CONNECT when the system has one), with the cookie jar of
-// std.http.cookiejar, which the client sends from and takes Set-Cookie
-// into, and which document.cookie reads and writes (cookiesFor,
-// setCookie). The C++ side calls these from the threads of its network
-// queues, several requests at once: each takes a session of its own from
-// a pool (SESSIONS, each with its own connections, as a browser keeps a
-// few per host), the jar is shared under a lock (client.setCookieJarLock)
-// and so is the HTTP cache.
+// http: and https: for the port's loader (MlxNetwork.cpp): requests side
+// by side on the connections of one std.http.engine (HTTP/2 where the
+// server speaks it, HTTP/1.1 elsewhere; std.tls with the server's chain
+// checked by std.x509 against the anchors of trust.mlx: the system's CA
+// bundle, std.platform's, and MLXWEB_CA_FILE's; https: through proxy.mlx's
+// proxy by CONNECT when the system has one), with the cookie jar of
+// std.http.cookiejar, which requests take their Cookie line from and
+// answers put their cookies into, and which document.cookie reads and
+// writes (cookiesFor, setCookie).
+//
+// Threads. The engine's are C++'s (MlxNetwork.cpp makes them when
+// spawnThread asks, and each calls runThread): one that moves the bytes of
+// all connections, and a few for what waits: names, handshakes, and here
+// the files of the HTTP cache and of the cookies. A request holds none of
+// them while it waits for its answer, so there may be as many as WebCore
+// wants, and one that takes long is in no other's way. start returns at
+// once, on any thread; what comes back is told on the engine's threads, by
+// the three functions the request names: its head, its body in pieces, its
+// end. A piece counts against the stream's window till the C++ side says
+// it is used (consumed): a page that does not get to its data does not
+// have the network fill its memory.
 //
 // Redirects are not followed here: a 3xx response comes back as it is,
 // for WebCore to decide on (ResourceLoader::willSendRequest).
 //
-// A streamed request (STREAMED: the loads of pages, downloads) comes back
-// after the head when its body is long or of a length not known: the body
-// stays on its connection, out of the session (std.http.client's
-// requestHead), and the C++ side reads it on a thread of its own with
-// streamRead, piece by piece, while the network queue goes on with other
-// requests. Such a body is not stored in the HTTP cache.
-//
 // The profile (MlxProfile.cpp, openProfile): the jar is kept in an SQLite
 // database (cookies.mlx) and GET responses in the HTTP cache on disk
 // (httpcache.mlx), which a request consults by its cache mode before it
-// goes to the server.
+// goes to the server. A body is stored after its last piece went to the
+// C++ side, which does not wait for it.
 const std = @import("std")
-const client = @import("std.http.client")
+const engine = @import("std.http.engine")
+const secure = @import("std.http.secure")
+const coding = @import("std.http.coding")
+const buffer = @import("std.http.buffer")
 const cookiejar = @import("std.http.cookiejar")
 const headers = @import("std.http.headers")
 const uri = @import("std.uri")
@@ -42,26 +47,131 @@ const net = @import("std.net")
 extern("c") fn malloc(size: usize) -> usize
 extern("c") fn free(address: usize) -> void
 
-// Why a request has no response (the client's errors, as MlxWebPort.h
-// numbers them; 0 for a response).
+// Why a request has no response (MlxWebPort.h's MLXWEB_HTTP_*; 0 for a
+// response).
 pub const ERROR_BAD_URL: u32 = 1
 pub const ERROR_CONNECT: u32 = 2
 pub const ERROR_TLS: u32 = 3
 pub const ERROR_RECEIVE: u32 = 4
 pub const ERROR_OTHER: u32 = 5
+pub const ERROR_NOT_CACHED: u32 = 6
 
+// The cache modes of a request (MlxWebPort.h's MLXWEB_CACHE_*, from
+// WebCore's ResourceRequestCachePolicy).
+pub const CACHE_DEFAULT: u32 = 0
+pub const CACHE_RELOAD: u32 = 1
+pub const CACHE_PREFER: u32 = 2
+pub const CACHE_ONLY: u32 = 3
+pub const CACHE_BYPASS: u32 = 4
+pub const CACHE_REVALIDATE: u32 = 5
 
-// The sessions requests run on at once (MlxNetwork.cpp's queues are as
-// many), each taken whole by one request (busy) till it is answered.
-const SESSIONS: usize = 6
-var sessions: [SESSIONS]client.Session = undefined
-var busy: [SESSIONS]bool = undefined
+// Where an answer came from: the network, the cache with no request sent,
+// the cache after the server's 304.
+pub const SOURCE_NETWORK: u32 = 0
+pub const SOURCE_CACHE: u32 = 1
+pub const SOURCE_REVALIDATED: u32 = 2
+
+// What of a body the C++ side has not used yet may at most be there. (The
+// window bounds what comes; its content coding may make much of little.)
+const MOST_HELD: usize = 268435456
+
+// A request as MlxWebPort.h lays it out (mlxweb_http_request; the texts C
+// strings).
+pub const Request = struct {
+    method: usize
+    url: usize
+    // "Name: value\r\n" lines.
+    headers: usize
+    // The site the request is made for.
+    partition: usize
+    // There until the end is told.
+    body: usize
+    bodyLength: usize
+    hasBody: u32
+    cacheMode: u32
+    // Whether the jar's cookies go with it and the answer's into the jar.
+    withCookies: u32
+    urgency: u32
+    incremental: u32
+    reserved: u32
+    context: usize
+    onHead: usize
+    onData: usize
+    onEnd: usize
+}
+
+// A response's head as MlxWebPort.h lays it out (mlxweb_http_head).
+pub const Head = struct {
+    // The status line and the header lines, CR LF after each.
+    text: usize
+    textLength: usize
+    // The body's length, -1 when it is not known.
+    length: i64
+    status: u32
+    source: u32
+    // 1 for HTTP/2.
+    http2: u32
+    reserved: u32
+}
+
+const HeadFn = fn(context: usize, head: *const Head) -> u32
+const DataFn = fn(context: usize, bytes: usize, length: usize) -> void
+const EndFn = fn(context: usize, failure: u32, reason: usize) -> void
+const ThreadFn = fn(kind: u32) -> u32
+
+// A request on its way: the C++ side's, till it releases it, and the
+// network's, till the last thing about it is done.
+const Load = struct {
+    references: u32
+    // A lock (std.sync's) over what both sides touch: the four below.
+    word: u32
+    exchange: ?*engine.Exchange
+    cancelled: bool
+    // Bytes the engine waits to hear of, and what they were decoded to.
+    wireHeld: usize
+    givenHeld: usize
+    // The request: its method, URL, header lines and partition, one after
+    // the other, and where each ends.
+    text: buffer.Buffer
+    ends: [4]usize
+    request: Request
+    // Whether the HTTP cache has to do with it, and whether what it has is
+    // being asked about.
+    cached: bool
+    validating: bool
+    requestTime: i64
+    // The answer.
+    status: u32
+    head: buffer.Buffer
+    notModified: bool
+    decoder: coding.Decoder
+    // The body for the cache, while it may go there.
+    keeps: bool
+    kept: buffer.Buffer
+    damaged: bool
+    // Another load on its way to the cache's files.
+    nextStoring: ?*Load
+}
+
+var network: engine.Engine = undefined
+var isNetworkReady = false
+var threadMaker: usize = 0
 var jar: cookiejar.Jar = undefined
-var ready = false
-// The locks (std.sync words): of the pool and prepare, of the jar (and
-// the cookie database it writes), of the HTTP cache.
-var poolWord: @shared(u32) = 0
+var isJarReady = false
+// The loads whose ends were told and whose answers are not in the cache's
+// files yet: a request for the same URL, and the profile's end, wait for
+// them (with storingWord; storedCount is waited on).
+var firstStoring: ?*Load = null
+var storedCount: u32 = 0
+// Whether a worker is on its way to write the cookies' changes.
+var saving = false
+// The locks (std.sync words): of what is made once, of the jar (held for
+// moments: no file is touched under it), of the cookies' database, of the
+// HTTP cache.
+var onceWord: @shared(u32) = 0
+var storingWord: @shared(u32) = 0
 var jarWord: @shared(u32) = 0
+var fileWord: @shared(u32) = 0
 var cacheWord: @shared(u32) = 0
 
 fn bytesAt(address: usize, length: usize) -> []const u8 {
@@ -85,173 +195,202 @@ fn copied(bytes: []const u8) -> usize {
     const address = malloc(bytes.length + 1)
     if address == 0 { return 0 }
     const to: [*]u8 = unsafe { @ptrFromInt([*]u8, address) }
-    var i: usize = 0
-    while i < bytes.length {
-        to[i] = bytes[i]
-        i += 1
-    }
+    if bytes.length > 0 { std.mem.copy(to, bytes.pointer, bytes.length) }
     to[bytes.length] = 0
     return address
 }
 
-fn prepare() -> void {
-    sync.lockWord(&poolWord)
-    if !ready {
-        const allocator = std.heap.allocator()
-        cookiejar.init(&jar, allocator)
-        const anchors = trust.store()
-        const through = proxy_settings.get()
-        var i: usize = 0
-        while i < SESSIONS {
-            client.init(&sessions[i], allocator)
-            client.setCookieJar(&sessions[i], &jar)
-            client.setCookieJarLock(&sessions[i], &jarWord)
-            sessions[i].followRedirects = false
-            client.setTrustStore(&sessions[i], anchors)
-            if through != null { client.setProxy(&sessions[i], through.?) }
-            busy[i] = false
-            i += 1
-        }
-        ready = true
+// ---------------------------------------------------------------------------
+// The threads
+
+// MAKE (a ThreadFn of the C++ side's) makes a thread that calls
+// runThread(KIND); before the first request.
+pub fn setThreads(make: usize) -> void { threadMaker = make }
+
+fn spawnThread(context: usize, kind: engine.Kind) -> bool {
+    if threadMaker == 0 { return false }
+    const make: ThreadFn = unsafe { @ptrFromInt(ThreadFn, threadMaker) }
+    return make(if kind == engine.Kind.loop { 0 } else { 1 }) != 0
+}
+
+pub fn runThread(kind: u32) -> void { if kind == 0 { engine.run(&network) } else { engine.serve(&network) } }
+
+fn prepareJar() -> void {
+    sync.lockWord(&onceWord)
+    if !isJarReady { cookiejar.init(&jar, std.heap.allocator()) }
+    isJarReady = true
+    sync.unlockWord(&onceWord)
+}
+
+fn prepareNetwork() -> bool {
+    prepareJar()
+    sync.lockWord(&onceWord)
+    if !isNetworkReady {
+        isNetworkReady = engine.init(&network, std.heap.allocator(), engine.Threads.{ .context = 0, .spawn = spawnThread })
+        if isNetworkReady { network.store = trust.store() }
     }
-    sync.unlockWord(&poolWord)
+    const ok = isNetworkReady
+    sync.unlockWord(&onceWord)
+    return ok
 }
 
-// A session no other request has, waited for while all are taken.
-fn takeSession() -> usize {
-    while true {
-        sync.lockWord(&poolWord)
-        var i: usize = 0
-        while i < SESSIONS {
-            if !busy[i] {
-                busy[i] = true
-                sync.unlockWord(&poolWord)
-                return i
-            }
-            i += 1
-        }
-        sync.unlockWord(&poolWord)
-        sync.yield()
-    }
-    return 0
-}
+// ---------------------------------------------------------------------------
+// A load
 
-fn giveSession(index: usize) -> void {
-    sync.lockWord(&poolWord)
-    busy[index] = false
-    sync.unlockWord(&poolWord)
-}
+fn loadAt(address: usize) -> *Load { return unsafe { @ptrFromInt(*Load, address) } }
 
-fn failureOf(result: client.Error) -> u32 {
-    if result == client.Error.badUrl { return ERROR_BAD_URL }
-    // (A proxy that did not open the tunnel is a connection not made.)
-    if result == client.Error.resolve || result == client.Error.connect || result == client.Error.proxy { return ERROR_CONNECT }
-    if result == client.Error.tls { return ERROR_TLS }
-    if result == client.Error.receive || result == client.Error.malformed { return ERROR_RECEIVE }
-    return ERROR_OTHER
-}
+fn lock(load: *Load) -> void { sync.lockWord(unsafe { @ptrCast(@shared(*u32), &load.*.word) }) }
+fn unlock(load: *Load) -> void { sync.unlockWord(unsafe { @ptrCast(@shared(*u32), &load.*.word) }) }
 
-// The cache modes of a request (MlxWebPort.h's MLXWEB_CACHE_*, from
-// WebCore's ResourceRequestCachePolicy).
-pub const CACHE_DEFAULT: u32 = 0
-pub const CACHE_RELOAD: u32 = 1
-pub const CACHE_PREFER: u32 = 2
-pub const CACHE_ONLY: u32 = 3
-pub const CACHE_BYPASS: u32 = 4
-pub const CACHE_REVALIDATE: u32 = 5
-pub const ERROR_NOT_CACHED: u32 = 6
-
-// Where an answer came from: the network, the cache with no request sent,
-// the cache after the server's 304.
-pub const SOURCE_NETWORK: u32 = 0
-pub const SOURCE_CACHE: u32 = 1
-pub const SOURCE_REVALIDATED: u32 = 2
-
-// A response on the C heap: the status, the head as it came (status line
-// and header lines), the body with its content coding undone.
-const Answer = struct {
-    failure: u32
-    status: u32
-    head: usize
-    headLength: usize
-    body: usize
-    bodyLength: usize
-    source: u32
-    // The body still on its connection (a client.Body on the heap; 0:
-    // none, the body is whole above) and the length its head gave (-1:
-    // none).
-    stream: usize
-    streamLength: i64
-    // Why there is no response, in words (a C string on the C heap; 0:
-    // none): reasonOf's.
-    reason: usize
-}
-
-// A body this long or shorter is read whole even when streamed (and may
-// be cached).
-const WHOLE_BODY: i64 = 65536
-
-fn answerAt(address: usize) -> *Answer { return unsafe { @ptrFromInt(*Answer, address) } }
-
-fn newAnswer() -> usize {
-    const address = malloc(@sizeOf(Answer))
-    if address == 0 { return 0 }
-    const answer = answerAt(address)
-    answer.*.failure = 0
-    answer.*.status = 0
-    answer.*.head = 0
-    answer.*.headLength = 0
-    answer.*.body = 0
-    answer.*.bodyLength = 0
-    answer.*.source = SOURCE_NETWORK
-    answer.*.stream = 0
-    answer.*.streamLength = -1
-    answer.*.reason = 0
-    return address
-}
-
-// Why a request failed, in words, after MlxNetwork.cpp's "The secure
-// connection failed" or "Could not connect to the server": of a TLS
-// handshake std.http.client's tlsReason ("certificate: unknown authority
-// (GTS Root R1)"), of a connection what the host or the network did; ""
-// when there is no more to say.
-fn reasonOf(session: *client.Session, result: client.Error) -> usize {
-    if result == client.Error.tls {
-        var words: [256]u8 = undefined
-        const out: [*]u8 = &words
-        const length = client.tlsReason(session, out, 256)
-        return if length == 0 { 0 } else { copied(out[0..length]) }
-    }
-    if result == client.Error.resolve { return copied("the host has no address") }
-    if result == client.Error.connect {
-        const why = session.*.connectError
-        if why == net.ECONNREFUSED { return copied("the host refused the connection") }
-        if why == net.ETIMEDOUT { return copied("the host did not answer") }
-        if why == net.ENETUNREACH { return copied("the host cannot be reached from this machine") }
-        return 0
-    }
-    if result == client.Error.proxy { return copied("the proxy did not open the tunnel") }
-    return 0
-}
-
-fn failed(address: usize, session: *client.Session, result: client.Error) -> void {
-    answerAt(address).*.failure = failureOf(result)
-    answerAt(address).*.reason = reasonOf(session, result)
-}
-
-fn fill(address: usize, status: u32, head: []const u8, body: []const u8, source: u32) -> void {
-    const answer = answerAt(address)
-    answer.*.status = status
-    answer.*.head = copied(head)
-    answer.*.headLength = head.length
-    answer.*.body = copied(body)
-    answer.*.bodyLength = body.length
-    answer.*.source = source
-}
+fn methodOf(load: *Load) -> []const u8 { return load.*.text.bytes()[0..load.*.ends[0]] }
+fn urlOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[0]..load.*.ends[1]] }
+fn linesOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[1]..load.*.ends[2]] }
+fn partitionOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[2]..load.*.ends[3]] }
 
 fn isSafe(method: []const u8) -> bool {
     return std.text.same(method, "GET") || std.text.same(method, "HEAD") || std.text.same(method, "OPTIONS") || std.text.same(method, "TRACE")
 }
+
+// Starts a request; 0 without memory (or threads: nothing is told then).
+pub fn start(request: *const Request) -> usize {
+    if !prepareNetwork() { return 0 }
+    const memory = std.heap.allocator().alloc(@sizeOf(Load), 16)
+    if memory == null { return 0 }
+    const load: *Load = unsafe { @ptrCast(*Load, memory.?) }
+    load.*.references = 2
+    load.*.word = 0
+    load.*.exchange = null
+    load.*.cancelled = false
+    load.*.wireHeld = 0
+    load.*.givenHeld = 0
+    load.*.request = request.*
+    load.*.text = buffer.init(std.heap.allocator())
+    load.*.text.put(cText(request.*.method))
+    load.*.ends[0] = load.*.text.length()
+    load.*.text.put(cText(request.*.url))
+    load.*.ends[1] = load.*.text.length()
+    load.*.text.put(cText(request.*.headers))
+    load.*.ends[2] = load.*.text.length()
+    load.*.text.put(cText(request.*.partition))
+    load.*.ends[3] = load.*.text.length()
+    load.*.cached = false
+    load.*.validating = false
+    load.*.requestTime = 0
+    load.*.nextStoring = null
+    load.*.head = buffer.init(std.heap.allocator())
+    load.*.kept = buffer.init(std.heap.allocator())
+    coding.init(&load.*.decoder, std.heap.allocator(), "")
+    fresh(load)
+    if load.*.text.failed || !engine.work(&network, begin, @intFromPtr(load)) {
+        letGo(load)
+        letGo(load)
+        return 0
+    }
+    return @intFromPtr(load)
+}
+
+// Nothing answered yet.
+fn fresh(load: *Load) -> void {
+    load.*.status = 0
+    load.*.head.clear()
+    load.*.notModified = false
+    load.*.keeps = false
+    load.*.kept.clear()
+    load.*.damaged = false
+    coding.free(&load.*.decoder)
+}
+
+fn letGo(load: *Load) -> void {
+    if @atomicRmw(u32, &load.*.references, sub, 1, acq_rel) != 1 { return }
+    if load.*.exchange != null { engine.release(load.*.exchange.?) }
+    coding.free(&load.*.decoder)
+    load.*.text.free()
+    load.*.head.free()
+    load.*.kept.free()
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, load) }, @sizeOf(Load), 16)
+}
+
+// The C++ side is done with the load.
+pub fn release(address: usize) -> void { if address != 0 { letGo(loadAt(address)) } }
+
+// The answer is not wanted any more: its stream is freed at once; the end
+// is told all the same.
+pub fn cancel(address: usize) -> void {
+    if address == 0 { return }
+    const load = loadAt(address)
+    lock(load)
+    load.*.cancelled = true
+    if load.*.exchange != null { engine.cancel(load.*.exchange.?) }
+    unlock(load)
+}
+
+// COUNT bytes given were used.
+pub fn consumed(address: usize, count: usize) -> void {
+    if address == 0 || count == 0 { return }
+    const load = loadAt(address)
+    lock(load)
+    if count >= load.*.givenHeld {
+        load.*.givenHeld = 0
+        used(load, load.*.wireHeld)
+    } else {
+        // (What they were on the wire, by their share.)
+        const share = @intCast(usize, @intCast(u128, load.*.wireHeld) * @intCast(u128, count) / @intCast(u128, load.*.givenHeld))
+        load.*.givenHeld -= count
+        used(load, share)
+    }
+    unlock(load)
+}
+
+// With the load's lock held: COUNT bytes of the wire's to the engine.
+fn used(load: *Load, count: usize) -> void {
+    if count == 0 { return }
+    load.*.wireHeld -= count
+    if load.*.exchange != null { engine.consumed(load.*.exchange.?, count) }
+}
+
+// How much the answer is wanted now.
+pub fn prioritize(address: usize, urgency: u32, incremental: bool) -> void {
+    if address == 0 { return }
+    const load = loadAt(address)
+    lock(load)
+    load.*.request.urgency = urgency
+    load.*.request.incremental = if incremental { 1 } else { 0 }
+    if load.*.exchange != null { engine.prioritize(load.*.exchange.?, @intCast(u8, urgency & 7), incremental) }
+    unlock(load)
+}
+
+// A connection to URL's host for the requests of PARTITION to come.
+pub fn preconnect(url: usize, partition: usize) -> void {
+    if !prepareNetwork() { return }
+    engine.preconnect(&network, cText(url), cText(partition), proxy_settings.get())
+}
+
+// ---------------------------------------------------------------------------
+// The C++ side's functions
+
+fn tellHead(load: *Load, text: []const u8, status: u32, length: i64, from: u32, http2: bool) -> bool {
+    const head = Head.{ .text = @intFromPtr(text.pointer), .textLength = text.length, .length = length, .status = status, .source = from, .http2 = if http2 { 1 } else { 0 }, .reserved = 0 }
+    const target: HeadFn = unsafe { @ptrFromInt(HeadFn, load.*.request.onHead) }
+    return target(load.*.request.context, &head) != 0
+}
+
+fn tellData(load: *Load, bytes: []const u8) -> void {
+    const target: DataFn = unsafe { @ptrFromInt(DataFn, load.*.request.onData) }
+    target(load.*.request.context, @intFromPtr(bytes.pointer), bytes.length)
+}
+
+// The end, the last the C++ side hears: FAILURE (0: all came) and WHY, in
+// words that go on after MlxNetwork.cpp's "The secure connection failed" or
+// "Could not connect to the server" ("" when there is no more to say).
+fn tellEnd(load: *Load, failure: u32, why: []const u8) -> void {
+    const reason = if why.length == 0 { 0 } else { copied(why) }
+    const target: EndFn = unsafe { @ptrFromInt(EndFn, load.*.request.onEnd) }
+    target(load.*.request.context, failure, reason)
+    if reason != 0 { free(reason) }
+}
+
+// ---------------------------------------------------------------------------
+// Before the network (on a worker: the cache is on disk)
 
 // The status of a stored head's status line ("HTTP/1.1 200 OK").
 fn statusOf(head: []const u8) -> u32 {
@@ -266,291 +405,418 @@ fn statusOf(head: []const u8) -> u32 {
     return status
 }
 
-// Runs a request: METHOD, URL and HEADERS ("Name: value\r\n" lines) are C
-// strings, BODY has BODY_LENGTH bytes (HAS_BODY 0: none), MODE the cache's
-// (CACHE_*: the profile's HTTP cache, httpcache.mlx, answers a GET from
-// disk when it may, revalidates, stores). The answer, or 0 without memory.
-pub fn request(method: usize, url: usize, headerLines: usize, body: usize, bodyLength: usize, hasBody: bool, mode: u32, streamed: bool) -> usize {
-    prepare()
-    const index = takeSession()
-    const address = requestOn(&sessions[index], method, url, headerLines, body, bodyLength, hasBody, mode, streamed)
-    giveSession(index)
-    return address
-}
-
-fn requestOn(session: *client.Session, method: usize, url: usize, headerLines: usize, body: usize, bodyLength: usize, hasBody: bool, mode: u32, streamed: bool) -> usize {
-    const address = newAnswer()
-    if address == 0 { return 0 }
-    const methodText = cText(method)
-    const urlText = cText(url)
-    const lines = cText(headerLines)
-    const cached = httpcache.enabled() && mode != CACHE_BYPASS && std.text.same(methodText, "GET") && !httpcache.forbidsStoring(lines)
-    if !cached || httpcache.isConditional(lines) {
-        const requestTime = httpcache.now()
-        var response: client.Response = undefined
-        const result = send(session, methodText, urlText, lines, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
-        if result != client.Error.none {
-            failed(address, session, result)
-            return address
-        }
-        const head = response.head.bytes[0..response.head.length]
-        const got = response.body.bytes[0..response.body.length]
-        sync.lockWord(&cacheWord)
-        if cached && response.status != 304 && answerAt(address).*.stream == 0 { httpcache.store(methodText, urlText, lines, response.status, head, got, requestTime, httpcache.now()) }
-        if !isSafe(methodText) && response.status < 400 { httpcache.invalidate(urlText, lines) }
-        sync.unlockWord(&cacheWord)
-        fill(address, response.status, head, got, SOURCE_NETWORK)
-        client.freeResponse(session, &response)
-        return address
+fn begin(address: usize) -> void {
+    const load = loadAt(address)
+    const mode = load.*.request.cacheMode
+    const method = methodOf(load)
+    const lines = linesOf(load)
+    load.*.cached = httpcache.enabled() && mode != CACHE_BYPASS && std.text.same(method, "GET") && !httpcache.forbidsStoring(lines)
+    var validators = std.ArrayList(u8).init(std.heap.allocator())
+    while load.*.cached {
+        const seen = @atomicLoad(u32, &storedCount, acquire)
+        if !isStoring(urlOf(load)) { break }
+        unsafe { sync.wait(@ptrCast(@shared(*u32), &storedCount), seen) }
     }
-    var stored = httpcache.Stored.init()
-    sync.lockWord(&cacheWord)
-    const found = mode != CACHE_RELOAD && httpcache.find(methodText, urlText, lines, &stored)
-    if found {
-        const now = httpcache.now()
-        if mode == CACHE_PREFER || mode == CACHE_ONLY || (mode != CACHE_REVALIDATE && httpcache.isFresh(&stored, lines, now)) {
+    load.*.requestTime = httpcache.now()
+    if load.*.cached && !httpcache.isConditional(lines) {
+        var stored = httpcache.Stored.init()
+        sync.lockWord(&cacheWord)
+        const found = mode != CACHE_RELOAD && httpcache.find(method, urlOf(load), lines, &stored)
+        if found && (mode == CACHE_PREFER || mode == CACHE_ONLY || (mode != CACHE_REVALIDATE && httpcache.isFresh(&stored, lines, load.*.requestTime))) {
             httpcache.touch(&stored)
-            fill(address, statusOf(stored.head()), stored.head(), stored.body(), SOURCE_CACHE)
             sync.unlockWord(&cacheWord)
-            return address
+            giveStored(load, stored.head(), stored.body(), SOURCE_CACHE)
+            return
         }
-    } else if mode == CACHE_ONLY {
-        sync.unlockWord(&cacheWord)
-        answerAt(address).*.failure = ERROR_NOT_CACHED
-        return address
-    }
-    // To the server, with the stored response's validators.
-    var conditional = std.ArrayList(u8).init(std.heap.allocator())
-    _ = conditional.appendSlice(lines)
-    const validating = found && httpcache.validators(&stored, &conditional)
-    sync.unlockWord(&cacheWord)
-    const requestTime = httpcache.now()
-    var response: client.Response = undefined
-    var sent: []const u8 = lines
-    if validating { sent = conditional.items() }
-    const result = send(session, methodText, urlText, sent, bytesAt(body, bodyLength), hasBody, &response, if streamed { address } else { 0 })
-    if result != client.Error.none {
-        failed(address, session, result)
-        return address
-    }
-    const head = response.head.bytes[0..response.head.length]
-    const got = response.body.bytes[0..response.body.length]
-    if validating && response.status == 304 {
-        var merged = std.ArrayList(u8).init(std.heap.allocator())
-        sync.lockWord(&cacheWord)
-        httpcache.merge(&stored, head, &merged)
-        httpcache.refresh(&stored, merged.items(), requestTime, httpcache.now())
-        sync.unlockWord(&cacheWord)
-        fill(address, statusOf(stored.head()), merged.items(), stored.body(), SOURCE_REVALIDATED)
-        client.freeResponse(session, &response)
-        return address
-    }
-    if answerAt(address).*.stream == 0 {
-        sync.lockWord(&cacheWord)
-        httpcache.store(methodText, urlText, lines, response.status, head, got, requestTime, httpcache.now())
+        // To the server, with the stored response's validators.
+        load.*.validating = found && httpcache.validators(&stored, &validators)
         sync.unlockWord(&cacheWord)
     }
-    fill(address, response.status, head, got, SOURCE_NETWORK)
-    client.freeResponse(session, &response)
-    return address
+    if mode == CACHE_ONLY {
+        tellEnd(load, ERROR_NOT_CACHED, "")
+        letGo(load)
+        return
+    }
+    send(load, validators.items())
 }
 
-// Sends a request; for a streamed one (ANSWER not 0) a body that is long
-// or of no known length stays on its connection, in the answer's stream,
-// and one that is short is read now into the response.
-fn send(session: *client.Session, method: []const u8, url: []const u8, lines: []const u8, body: []const u8, hasBody: bool, response: *client.Response, answer: usize) -> client.Error {
-    const req = client.Request.{ .method = method, .url = url, .headers = lines, .body = body, .hasBody = hasBody }
-    if answer == 0 { return client.request(session, &req, response) }
-    const memory = std.heap.allocator().alloc(@sizeOf(client.Body), 16)
-    if memory == null { return client.Error.noMemory }
-    const left: *client.Body = unsafe { @ptrCast(*client.Body, memory.?) }
-    const result = client.requestHead(session, &req, response, left)
-    if result != client.Error.none {
-        std.heap.allocator().free(memory.?, @sizeOf(client.Body), 16)
-        return result
-    }
-    const length = client.bodyLength(left)
-    if length >= 0 && length <= WHOLE_BODY {
-        // (Short: read now, as request reads it.)
-        var whole = Whole.{ .response = response, .failed = false }
-        const read = client.readBody(left, client.BodySink.{ .context = @intFromPtr(&whole), .write = wholeWrite })
-        std.heap.allocator().free(memory.?, @sizeOf(client.Body), 16)
-        if read != client.Error.none || whole.failed {
-            client.freeResponse(session, response)
-            return if read != client.Error.none { read } else { client.Error.noMemory }
-        }
-        return client.Error.none
-    }
-    answerAt(answer).*.stream = @intFromPtr(left)
-    answerAt(answer).*.streamLength = length
-    return client.Error.none
+// The answer from the cache: all there is at once.
+fn giveStored(load: *Load, head: []const u8, body: []const u8, from: u32) -> void {
+    lock(load)
+    const wanted = !load.*.cancelled
+    unlock(load)
+    const isHead = std.text.same(methodOf(load), "HEAD")
+    if wanted && tellHead(load, head, statusOf(head), @intCast(i64, body.length), from, false) && body.length > 0 && !isHead { tellData(load, body) }
+    tellEnd(load, if wanted { 0 } else { ERROR_OTHER }, "")
+    letGo(load)
 }
 
-const Whole = struct {
-    response: *client.Response
-    failed: bool
+// To the network, with the header lines MORE beside the request's.
+fn send(load: *Load, more: []const u8) -> void {
+    const method = methodOf(load)
+    var lines = buffer.init(std.heap.allocator())
+    lines.put(linesOf(load))
+    lines.put(more)
+    var value: []const u8 = ""
+    if !httpcache.headerValue(linesOf(load), "User-Agent", &value) { lines.put("User-Agent: Mlx/0.1\r\n") }
+    // (A range of a coded answer is none of what the one who asks counts
+    // its bytes in.)
+    lines.put(if httpcache.headerValue(linesOf(load), "Range", &value) { "Accept-Encoding: identity\r\n" } else { "Accept-Encoding: gzip, deflate\r\n" })
+    if load.*.request.withCookies != 0 { putCookies(urlOf(load), true, isSafe(method), "Cookie: ", "\r\n", lines.sink()) }
+    const request = engine.Request.{ .method = method, .url = urlOf(load), .lines = lines.bytes(), .body = bytesAt(load.*.request.body, load.*.request.bodyLength), .hasBody = load.*.request.hasBody != 0, .partition = partitionOf(load), .proxy = proxy_settings.get(), .urgency = @intCast(u8, load.*.request.urgency & 7), .incremental = load.*.request.incremental != 0, .handler = engine.Handler.{ .context = @intFromPtr(load), .head = onHead, .data = onData, .done = onDone } }
+    var why = engine.Error.noMemory
+    lock(load)
+    if load.*.cancelled { why = engine.Error.stopped } else if !lines.failed { why = engine.start(&network, &request, &load.*.exchange) }
+    unlock(load)
+    lines.free()
+    if why == engine.Error.none { return }
+    tellEnd(load, if why == engine.Error.badUrl { ERROR_BAD_URL } else { ERROR_OTHER }, "")
+    letGo(load)
 }
 
-fn wholeWrite(context: usize, data: []const u8) -> bool {
-    const whole: *Whole = unsafe { @ptrFromInt(*Whole, context) }
-    const into = &whole.*.response.*.body
-    const needed = into.*.length + data.length
-    if needed > into.*.capacity {
-        var capacity = if into.*.capacity == 0 { 4096 } else { into.*.capacity * 2 }
-        while capacity < needed { capacity *= 2 }
-        const memory = std.heap.allocator().alloc(capacity, 16)
-        if memory == null {
-            whole.*.failed = true
-            return false
-        }
-        var i: usize = 0
-        while i < into.*.length {
-            memory.?[i] = into.*.bytes[i]
-            i += 1
-        }
-        if into.*.capacity != 0 { std.heap.allocator().free(into.*.bytes, into.*.capacity, 16) }
-        into.*.bytes = memory.?
-        into.*.capacity = capacity
+// ---------------------------------------------------------------------------
+// The answer (on the network's thread: nothing here waits)
+
+fn decimal(text: []const u8) -> i64 {
+    if text.length == 0 || text.length > 18 { return -1 }
+    var n: i64 = 0
+    for c in text {
+        if c < 48 || c > 57 { return -1 }
+        n = n * 10 + @intCast(i64, c - 48)
     }
-    var i: usize = 0
-    while i < data.length {
-        into.*.bytes[into.*.length + i] = data[i]
-        i += 1
+    return n
+}
+
+fn onHead(context: usize, status: u32, phrase: []const u8, lines: []const u8) -> bool {
+    const load = loadAt(context)
+    load.*.status = status
+    if load.*.request.withCookies != 0 { takeCookies(load, lines) }
+    // (The status line as HTTP/1.1 has it, for HTTP/2, too: the cache's
+    // entries begin with it.)
+    load.*.head.put("HTTP/1.1 ")
+    load.*.head.putDecimal(@intCast(u64, status))
+    load.*.head.put(" ")
+    load.*.head.put(phrase)
+    load.*.head.put("\r\n")
+    load.*.head.put(lines)
+    load.*.head.put("\r\n")
+    if load.*.validating && status == 304 {
+        load.*.notModified = true
+        return true
     }
-    into.*.length = needed
+    const isEmpty = status == 204 || status == 304 || std.text.same(methodOf(load), "HEAD")
+    var value: []const u8 = ""
+    // (A part of a coded body cannot be decoded; none was asked for.)
+    const coded = status != 206 && httpcache.headerValue(lines, "Content-Encoding", &value) && coding.isCoded(value)
+    coding.init(&load.*.decoder, std.heap.allocator(), if coded { value } else { "" })
+    var length: i64 = -1
+    if isEmpty { length = 0 } else if !coded && httpcache.headerValue(lines, "Content-Length", &value) { length = decimal(value) }
+    if load.*.cached && status != 304 { load.*.keeps = httpcache.storable(linesOf(load), status, load.*.head.bytes(), if length > 0 { @intCast(usize, length) } else { 0 }) }
+    return tellHead(load, load.*.head.bytes(), status, length, SOURCE_NETWORK, engine.isHttp2(load.*.exchange.?))
+}
+
+fn onData(context: usize, bytes: []const u8) -> void {
+    const load = loadAt(context)
+    lock(load)
+    load.*.wireHeld += bytes.length
+    unlock(load)
+    const ok = load.*.notModified || load.*.damaged || coding.run(&load.*.decoder, bytes, coding.Sink.{ .context = context, .write = give })
+    lock(load)
+    // (Nothing to be used of it: the window is open again.)
+    if load.*.givenHeld == 0 { used(load, load.*.wireHeld) }
+    if !ok {
+        load.*.damaged = true
+        engine.cancel(load.*.exchange.?)
+    }
+    unlock(load)
+}
+
+fn give(context: usize, bytes: []const u8) -> bool {
+    const load = loadAt(context)
+    lock(load)
+    load.*.givenHeld += bytes.length
+    const tooMuch = load.*.givenHeld > MOST_HELD
+    unlock(load)
+    if tooMuch { return false }
+    if load.*.keeps {
+        if load.*.kept.length() + bytes.length <= httpcache.mostStored() {
+            load.*.kept.put(bytes)
+        } else {
+            load.*.keeps = false
+            load.*.kept.free()
+        }
+    }
+    tellData(load, bytes)
     return true
 }
 
-// The length the head gave a streamed body (-1: none; 0 when there is
-// no stream).
-pub fn streamLength(answer: usize) -> i64 { return if answer == 0 || answerAt(answer).*.stream == 0 { 0 } else { answerAt(answer).*.streamLength } }
-pub fn hasStream(answer: usize) -> bool { return answer != 0 && answerAt(answer).*.stream != 0 }
-
-// The C++ side's sink of a streamed body: called with each piece, 0 to
-// stop.
-const PieceFn = fn(usize, usize, usize) -> u32
-
-const Piece = struct {
-    callback: usize
-    context: usize
+fn failureOf(why: engine.Error) -> u32 {
+    if why == engine.Error.none { return 0 }
+    if why == engine.Error.badUrl { return ERROR_BAD_URL }
+    // (A proxy that did not open the tunnel is a connection not made.)
+    if why == engine.Error.resolve || why == engine.Error.connect || why == engine.Error.proxy { return ERROR_CONNECT }
+    if why == engine.Error.tls { return ERROR_TLS }
+    if why == engine.Error.receive || why == engine.Error.malformed { return ERROR_RECEIVE }
+    return ERROR_OTHER
 }
 
-fn pieceWrite(context: usize, data: []const u8) -> bool {
-    const piece: *Piece = unsafe { @ptrFromInt(*Piece, context) }
-    const target: PieceFn = unsafe { @ptrFromInt(PieceFn, piece.*.callback) }
-    return target(piece.*.context, @intFromPtr(data.pointer), data.length) != 0
+// Why, in words: of a TLS handshake std.http.secure's ("certificate:
+// unknown authority (GTS Root R1)"), of a connection what the host or the
+// network did.
+fn reasonOf(result: *const engine.Result, room: [*]u8, size: usize) -> []const u8 {
+    if result.*.why == engine.Error.tls { return if result.*.trouble == null { "" } else { room[0..secure.words(result.*.trouble.?, room, size)] } }
+    if result.*.why == engine.Error.resolve { return "the host has no address" }
+    if result.*.why == engine.Error.connect {
+        if result.*.connectError == net.ECONNREFUSED { return "the host refused the connection" }
+        if result.*.connectError == net.ETIMEDOUT { return "the host did not answer" }
+        if result.*.connectError == net.ENETUNREACH { return "the host cannot be reached from this machine" }
+        return ""
+    }
+    if result.*.why == engine.Error.proxy { return "the proxy did not open the tunnel" }
+    if result.*.why == engine.Error.silent { return "the server did not answer" }
+    return ""
 }
 
-// Reads the answer's streamed body to its end into CALLBACK(CONTEXT,
-// bytes, length) on the calling thread (any one: the body is no longer
-// the session's); 0 when it was all read, 1 when the callback stopped
-// it, 2 when the connection failed. The stream is gone after.
-pub fn streamRead(answer: usize, callback: usize, context: usize) -> u32 {
-    if answer == 0 || answerAt(answer).*.stream == 0 { return 0 }
-    const left: *client.Body = unsafe { @ptrFromInt(*client.Body, answerAt(answer).*.stream) }
-    var piece = Piece.{ .callback = callback, .context = context }
-    const result = client.readBody(left, client.BodySink.{ .context = @intFromPtr(&piece), .write = pieceWrite })
-    std.heap.allocator().free(unsafe { @ptrFromInt([*]u8, answerAt(answer).*.stream) }, @sizeOf(client.Body), 16)
-    answerAt(answer).*.stream = 0
-    if result == client.Error.none { return 0 }
-    if result == client.Error.stopped { return 1 }
-    return 2
+fn onDone(context: usize, result: *const engine.Result) -> void {
+    const load = loadAt(context)
+    var failure = failureOf(result.*.why)
+    if failure == 0 && load.*.notModified {
+        // (To the cache's files, with what the server said of them.)
+        if engine.work(&network, giveValidated, context) { return }
+        failure = ERROR_OTHER
+    }
+    var why: []const u8 = ""
+    var room: [256]u8 = undefined
+    if load.*.damaged {
+        failure = ERROR_RECEIVE
+        why = "its compression is damaged"
+    } else if failure != 0 {
+        why = reasonOf(result, &room, 256)
+    } else if !coding.ended(&load.*.decoder, coding.Sink.{ .context = context, .write = give }) {
+        // (Cut short in its coding, and whole as HTTP has it: shown as far
+        // as it goes, and not kept.)
+        load.*.keeps = false
+    }
+    // (A 304, a part or an error of the server's says nothing against what
+    // the cache has.)
+    const files = failure == 0 && ((load.*.cached && load.*.status != 304 && load.*.status != 206 && load.*.status < 500) || (!isSafe(methodOf(load)) && load.*.status < 400 && httpcache.enabled()))
+    // (Before the end is told: who hears it may ask for the URL again.)
+    if files { noteStoring(load) }
+    tellEnd(load, failure, why)
+    if files {
+        if engine.work(&network, toFiles, context) { return }
+        noteStored(load)
+    }
+    letGo(load)
 }
 
-pub fn source(answer: usize) -> u32 { return if answer == 0 { SOURCE_NETWORK } else { answerAt(answer).*.source } }
+fn noteStoring(load: *Load) -> void {
+    sync.lockWord(&storingWord)
+    load.*.nextStoring = firstStoring
+    firstStoring = load
+    sync.unlockWord(&storingWord)
+}
+
+fn noteStored(load: *Load) -> void {
+    sync.lockWord(&storingWord)
+    var at = &firstStoring
+    while at.* != null && @intFromPtr(at.*.?) != @intFromPtr(load) { at = &at.*.?.*.nextStoring }
+    if at.* != null { at.* = load.*.nextStoring }
+    sync.unlockWord(&storingWord)
+    _ = @atomicRmw(u32, &storedCount, add, 1, release)
+    sync.wake(unsafe { @ptrCast(@shared(*u32), &storedCount) }, sync.ALL)
+}
+
+// Whether an answer for URL ("": any) is on its way to the files.
+fn isStoring(url: []const u8) -> bool {
+    sync.lockWord(&storingWord)
+    var at = firstStoring
+    while at != null && url.length > 0 && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
+    sync.unlockWord(&storingWord)
+    return at != null
+}
+
+// ---------------------------------------------------------------------------
+// After the network (on a worker)
+
+// The answer into the cache, or what it makes invalid out of it.
+fn toFiles(address: usize) -> void {
+    const load = loadAt(address)
+    sync.lockWord(&cacheWord)
+    if !load.*.cached {
+        httpcache.invalidate(urlOf(load), linesOf(load))
+    } else if load.*.keeps && !load.*.kept.failed {
+        httpcache.store(methodOf(load), urlOf(load), linesOf(load), load.*.status, load.*.head.bytes(), load.*.kept.bytes(), load.*.requestTime, httpcache.now())
+    } else {
+        httpcache.drop(methodOf(load), urlOf(load), linesOf(load), load.*.head.bytes())
+    }
+    sync.unlockWord(&cacheWord)
+    noteStored(load)
+    letGo(load)
+}
+
+// The server said 304: the stored response, with what it said of it.
+fn giveValidated(address: usize) -> void {
+    const load = loadAt(address)
+    var stored = httpcache.Stored.init()
+    var merged = std.ArrayList(u8).init(std.heap.allocator())
+    sync.lockWord(&cacheWord)
+    const found = httpcache.find(methodOf(load), urlOf(load), linesOf(load), &stored)
+    if found {
+        httpcache.merge(&stored, load.*.head.bytes(), &merged)
+        httpcache.refresh(&stored, merged.items(), load.*.requestTime, httpcache.now())
+    }
+    sync.unlockWord(&cacheWord)
+    if found {
+        giveStored(load, merged.items(), stored.body(), SOURCE_REVALIDATED)
+        return
+    }
+    // (Gone from the cache since the server was asked: asked again, for
+    // the whole.)
+    lock(load)
+    if load.*.exchange != null { engine.release(load.*.exchange.?) }
+    load.*.exchange = null
+    load.*.wireHeld = 0
+    load.*.givenHeld = 0
+    unlock(load)
+    load.*.validating = false
+    fresh(load)
+    load.*.requestTime = httpcache.now()
+    send(load, "")
+}
 
 // The profile's files (MlxProfile.cpp): the cookie database and the HTTP
 // cache's directory, C strings (empty: none).
 pub fn openProfile(cookiePath: usize, cacheDirectory: usize) -> void {
-    prepare()
+    prepareJar()
+    sync.lockWord(&fileWord)
     sync.lockWord(&jarWord)
     cookies.open(cText(cookiePath), &jar, x509.now())
     sync.unlockWord(&jarWord)
+    sync.unlockWord(&fileWord)
     sync.lockWord(&cacheWord)
     httpcache.open(cText(cacheDirectory))
     sync.unlockWord(&cacheWord)
 }
 
 pub fn closeProfile() -> void {
+    // The answers that came are stored first; no longer than two seconds.
+    var waited: u32 = 0
+    while isStoring("") && waited < 1000 {
+        _ = std.time.sleepNanoseconds(2000000)
+        waited += 1
+    }
+    saveCookies()
+    sync.lockWord(&fileWord)
     sync.lockWord(&jarWord)
     cookies.close()
     sync.unlockWord(&jarWord)
+    sync.unlockWord(&fileWord)
     sync.lockWord(&cacheWord)
     httpcache.close()
     sync.unlockWord(&cacheWord)
     trust.forget()
 }
 
-pub fn failure(answer: usize) -> u32 { return if answer == 0 { ERROR_OTHER } else { answerAt(answer).*.failure } }
-pub fn reason(answer: usize) -> usize { return if answer == 0 { 0 } else { answerAt(answer).*.reason } }
-pub fn status(answer: usize) -> u32 { return if answer == 0 { 0 } else { answerAt(answer).*.status } }
-pub fn head(answer: usize) -> usize { return if answer == 0 { 0 } else { answerAt(answer).*.head } }
-pub fn headLength(answer: usize) -> usize { return if answer == 0 { 0 } else { answerAt(answer).*.headLength } }
-pub fn body(answer: usize) -> usize { return if answer == 0 { 0 } else { answerAt(answer).*.body } }
-pub fn bodyLength(answer: usize) -> usize { return if answer == 0 { 0 } else { answerAt(answer).*.bodyLength } }
-
-pub fn release(answer: usize) -> void {
-    if answer == 0 { return }
-    if answerAt(answer).*.stream != 0 {
-        // (A body never read: its connection closed.)
-        const left: *client.Body = unsafe { @ptrFromInt(*client.Body, answerAt(answer).*.stream) }
-        client.freeBody(left)
-        std.heap.allocator().free(unsafe { @ptrFromInt([*]u8, answerAt(answer).*.stream) }, @sizeOf(client.Body), 16)
-    }
-    if answerAt(answer).*.head != 0 { free(answerAt(answer).*.head) }
-    if answerAt(answer).*.body != 0 { free(answerAt(answer).*.body) }
-    if answerAt(answer).*.reason != 0 { free(answerAt(answer).*.reason) }
-    free(answer)
-}
-
 // ---------------------------------------------------------------------------
-// Cookies for scripts
+// Cookies
 
-const Text = struct {
-    bytes: [4096]u8
-    length: usize
+fn requestFor(u: *const uri.Uri, forHttp: bool, safeMethod: bool) -> cookiejar.Request {
+    const path = if u.*.path.length == 0 { "/" } else { u.*.path }
+    return cookiejar.Request.{ .host = uri.hostName(u), .path = path, .https = uri.isHttps(u), .forHttp = forHttp, .safeMethod = safeMethod, .topLevelNavigation = false, .hasTopLevel = false, .topLevelHost = "", .hasSiteForCookies = false, .siteForCookiesHost = "" }
 }
 
-fn textWrite(context: usize, data: []const u8) -> void {
-    const text: *Text = unsafe { @ptrFromInt(*Text, context) }
-    for byte in data {
-        if text.*.length < 4096 {
-            text.*.bytes[text.*.length] = byte
-            text.*.length += 1
-        }
+// The cookies of the jar that go with URL, as a Cookie header lists them,
+// BEFORE and AFTER around them, into SINK; nothing when there are none.
+fn putCookies(url: []const u8, forHttp: bool, safeMethod: bool, before: []const u8, after: []const u8, sink: headers.Sink) -> void {
+    var u: uri.Uri = undefined
+    if !uri.parse(url, &u) || !u.hasAuthority { return }
+    const request = requestFor(&u, forHttp, safeMethod)
+    var found: cookiejar.Found = undefined
+    sync.lockWord(&jarWord)
+    cookiejar.cookiesFor(&jar, &request, x509.now(), &found)
+    if found.count > 0 {
+        headers.put(sink, before)
+        cookiejar.writeCookieHeader(sink, &found)
+        headers.put(sink, after)
     }
+    cookiejar.freeFound(&jar, &found)
+    sync.unlockWord(&jarWord)
+    saveSoon()
+}
+
+// A cookie of URL's, LINE as a Set-Cookie header's value.
+fn putCookie(u: *const uri.Uri, line: []const u8) -> void {
+    const path = if u.*.path.length == 0 { "/" } else { u.*.path }
+    const origin = cookiejar.Origin.{ .host = uri.hostName(u), .path = path, .https = uri.isHttps(u) }
+    sync.lockWord(&jarWord)
+    cookiejar.setCookie(&jar, line, &origin, false, "", x509.now())
+    sync.unlockWord(&jarWord)
+}
+
+// The cookies among an answer's header lines into the jar.
+fn takeCookies(load: *Load, lines: []const u8) -> void {
+    var u: uri.Uri = undefined
+    var parsed = false
+    var at: usize = 0
+    while at < lines.length {
+        var end = at
+        while end < lines.length && lines[end] != 13 && lines[end] != 10 { end += 1 }
+        const line = lines[at..end]
+        at = end + 1
+        if !headers.startsWithIgnoringCase(line, "set-cookie:") { continue }
+        if !parsed && (!uri.parse(urlOf(load), &u) || !u.hasAuthority) { return }
+        parsed = true
+        var from: usize = 11
+        while from < line.length && (line[from] == 32 || line[from] == 9) { from += 1 }
+        putCookie(&u, line[from..line.length])
+    }
+    if parsed { saveSoon() }
+}
+
+// Has the changes of the jar written by a worker, soon; now when there is
+// no network whose workers could.
+fn saveSoon() -> void {
+    sync.lockWord(&jarWord)
+    const make = cookies.areWaiting() && !saving
+    if make { saving = true }
+    sync.unlockWord(&jarWord)
+    if !make { return }
+    if isNetworkReady && engine.work(&network, saveJob, 0) { return }
+    saveCookies()
+}
+
+fn saveJob(argument: usize) -> void { saveCookies() }
+
+fn saveCookies() -> void {
+    sync.lockWord(&fileWord)
+    sync.lockWord(&jarWord)
+    saving = false
+    const changes = cookies.take()
+    sync.unlockWord(&jarWord)
+    cookies.save(changes)
+    sync.unlockWord(&fileWord)
 }
 
 // The cookies of the jar that go with URL (a C string), as a Cookie header
 // lists them (FOR_HTTP false: those a script may see, no HttpOnly ones);
 // a C string on the C heap, or 0.
 pub fn cookiesFor(url: usize, forHttp: bool) -> usize {
-    prepare()
-    var u: uri.Uri = undefined
-    if !uri.parse(cText(url), &u) || !u.hasAuthority { return 0 }
-    const path = if u.path.length == 0 { "/" } else { u.path }
-    const req = cookiejar.Request.{ .host = uri.hostName(&u), .path = path, .https = uri.isHttps(&u), .forHttp = forHttp, .safeMethod = true, .topLevelNavigation = false, .hasTopLevel = false, .topLevelHost = "", .hasSiteForCookies = false, .siteForCookiesHost = "" }
-    var found: cookiejar.Found = undefined
-    var text: Text = undefined
-    text.length = 0
-    sync.lockWord(&jarWord)
-    cookiejar.cookiesFor(&jar, &req, x509.now(), &found)
-    cookiejar.writeCookieHeader(headers.Sink.{ .context = @intFromPtr(&text), .write = textWrite }, &found)
-    cookiejar.freeFound(&jar, &found)
-    sync.unlockWord(&jarWord)
-    return copied(text.bytes[0..text.length])
+    prepareJar()
+    var text = buffer.init(std.heap.allocator())
+    putCookies(cText(url), forHttp, true, "", "", text.sink())
+    const all = copied(if text.length() == 0 { "" } else { text.bytes() })
+    text.free()
+    return all
 }
 
 // A cookie set by a script of URL: LINE as a Set-Cookie header's value.
 pub fn setCookie(url: usize, line: usize) -> void {
-    prepare()
+    prepareJar()
     var u: uri.Uri = undefined
     if !uri.parse(cText(url), &u) || !u.hasAuthority { return }
-    const path = if u.path.length == 0 { "/" } else { u.path }
-    const origin = cookiejar.Origin.{ .host = uri.hostName(&u), .path = path, .https = uri.isHttps(&u) }
-    sync.lockWord(&jarWord)
-    cookiejar.setCookie(&jar, cText(line), &origin, false, "", x509.now())
-    sync.unlockWord(&jarWord)
+    putCookie(&u, cText(line))
+    saveSoon()
 }
 
 pub fn releaseText(text: usize) -> void { if text != 0 { free(text) } }

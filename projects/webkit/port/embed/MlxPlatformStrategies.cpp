@@ -140,9 +140,9 @@ static void loadBlob(ResourceLoader& loader)
 // itself (ResourceLoader::start, DataURLDecoder), file: URLs by the port
 // (loadFile, std.fs), blob: URLs from the process's blob registry
 // (loadBlob), http: and https: by the port's network (MlxNetwork:
-// std.http and std.tls on a thread of their own), the embedder's schemes
-// by its callbacks (MlxSchemeHandler: Voyager's voyager:); other schemes
-// fail as URLs that cannot be shown. No scheduling by priority yet.
+// std.http and std.tls on threads of their own, by WebCore's priorities),
+// the embedder's schemes by its callbacks (MlxSchemeHandler: Voyager's
+// voyager:); other schemes fail as URLs that cannot be shown.
 class MlxLoaderStrategy final : public LoaderStrategy {
 public:
     void loadResource(LocalFrame& frame, CachedResource& resource, ResourceRequest&& request, const ResourceLoaderOptions& options, CompletionHandler<void(RefPtr<SubresourceLoader>&&)>&& completionHandler) override
@@ -237,10 +237,24 @@ public:
             completionHandler(errorFor(request.url(), cannotShowURLCode, "Ping loads are not supported yet"_s), { });
     }
 
-    void preconnectTo(FrameLoader&, ResourceRequest&& request, StoredCredentialsPolicy, ShouldPreconnectAsFirstParty, PreconnectCompletionHandler&& completionHandler) override
+    // (The network does not tell what became of the connection, so the page
+    // hears of none.)
+    void preconnectTo(FrameLoader& frameLoader, ResourceRequest&& request, StoredCredentialsPolicy, ShouldPreconnectAsFirstParty asFirstParty, PreconnectCompletionHandler&& completionHandler) override
     {
-        if (completionHandler)
-            completionHandler(errorFor(request.url(), cannotShowURLCode, "Preconnecting is not supported"_s));
+        if (!MlxNetwork::handles(request.url())) {
+            if (completionHandler)
+                completionHandler(errorFor(request.url(), cannotShowURLCode, "Only http: and https: URLs are preconnected"_s));
+            return;
+        }
+        RefPtr document = frameLoader.frame().document();
+        request.setFirstPartyForCookies(asFirstParty == ShouldPreconnectAsFirstParty::Yes || !document ? request.url() : document->firstPartyForCookies());
+        MlxNetwork::preconnect(request);
+    }
+
+    void prioritizeResourceLoads(const Vector<Ref<SubresourceLoader>>& loaders) override
+    {
+        for (auto& loader : loaders)
+            MlxNetwork::prioritize(loader);
     }
 
     void setCaptureExtraNetworkLoadMetricsEnabled(bool) override { }

@@ -190,24 +190,25 @@ mlx-cc compiles both as released now:
   pasted, a link followed to another file: page, and the screenshot shows
   that page as painted. mlx-cc now refuses a call whose result is a class
   only declared (Voyager's first engine took EventHandler's results so).
-- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp,
-  a work queue of its own) runs each request with std.http's client on
-  the Mlx side (port/mlx/http.mlx: keep-alive, chunked, gzip and deflate;
+- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp)
+  runs each request on the Mlx side (port/mlx/http.mlx: at first with
+  std.http's client, one request a thread; now all of them on one
+  std.http.engine, "Network" below; gzip and deflate;
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
   http.mlx and websocket.mlx; an intermediate certificate a server
   leaves out fetched from the http:// address its certificate names, as
   browsers do, but from none nearer to this machine than the server
-  (its own network, itself), std.http.issuers: the loader's sessions by
-  std.http.client's `fetchIssuers`, websocket.mlx by
+  (its own network, itself), std.http.issuers: the loader's connections
+  by std.http.secure, websocket.mlx by
   tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and
   the end to WebCore's ResourceLoader on the main thread (a load with no
   response a ResourceError of org.mlx.network whose description ends
-  with the Mlx side's reason, mlxweb_http_reason: "The secure connection
+  with the Mlx side's reason: "The secure connection
   failed: certificate: unknown authority (GTS Root R1)"; the frame loader
   client keeps the last, lastError, for the embedder); redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
@@ -1322,15 +1323,40 @@ neither, PlatformMlx defines the platform half itself:
   `pageLoadCompleted`, ...), as WebKit2's WebLoaderStrategy and
   WebKitLegacy's WebResourceLoadScheduler are theirs: it makes the
   `SubresourceLoader`, runs the request on the Mlx side with std.http and
-  std.tls (HTTP/1.1; HTTP/2 later), cookies
+  std.tls (HTTP/2 and HTTP/1.1), cookies
   with std.http's cookie jar and public suffix list, and gives the
   response and the data back through `ResourceLoader::didReceiveResponse`,
   `didReceiveData`, `didFinishLoading` on the main thread. `data:` URLs
   are WebCore's (DataURLDecoder), `file:` the port's (std.fs), first.
 - Not soup, not curl: platform/network/soup is not compiled, nor
   `platform/soup`, `platform/network/glib`.
-- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network
-  thread, behind WebCore's memory cache): a private cache as RFC 9111
+- **Requests and threads.** All requests of the process are on one
+  std.http.engine (port/mlx/http.mlx): HTTP/2 where the server speaks it,
+  side by side on one connection, else at most six connections of
+  HTTP/1.1 to a host. Connections belong to the site of the page they are
+  for (the registrable domain of `firstPartyForCookies`), as WebKit2's
+  network process keeps them apart. One thread moves all bytes; names,
+  handshakes, and the files of the cache and the cookies are done by
+  workers, made when they are needed (both kinds are C++'s threads,
+  MlxNetwork.cpp's). A request that waits for its answer holds none of
+  them, so a long answer is in nobody's way.
+- **What comes first.** WebCore's ResourceLoadPriority is the request's
+  urgency (RFC 9218; the page, style sheets and scripts before pictures),
+  and changes with it on the way: the loader strategy's
+  `prioritizeResourceLoads` says which pictures are on the screen.
+  `preconnectTo` (`<link rel=preconnect>`) opens a connection.
+- **The main thread** gets answers in turns of five milliseconds, the most
+  urgent first, a piece of a body at most 256 KiB, and then goes on with
+  the rest of its work: input, timers, painting. What the page can use
+  only when it is whole (scripts, style sheets, fonts) is gathered until
+  it is; a picture's bytes are given twice a second at most, as each makes
+  it decode anew. A body is decoded (gzip) on the network's threads, and
+  what the page has not taken yet holds the server back by HTTP/2's
+  window.
+- **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
+  closes its connection (HTTP/1.1).
+- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network's
+  workers, behind WebCore's memory cache): a private cache as RFC 9111
   has one, in the profile's cache directory (http/). GET responses of a
   cacheable status with a lifetime (max-age, Expires) or a validator
   (ETag, Last-Modified) are stored, never with `no-store` (the request's
@@ -1364,14 +1390,11 @@ frame shows its type (application/octet-stream) and it is no error (the
 load turned into a download is no failure of the frame's).
 
 The network streams: a load's head reaches its loader as soon as it is
-in, and a body that is long (more than 64 KiB) or of no known length
-stays on its connection, which leaves the session (std.http.client's
-requestHead), and is read on a thread of its own (readBody, through
-`mlxweb_http_stream_read`) while the network queue goes on; each piece
-reaches the loader on the main thread (such a body is not stored in the
-HTTP cache). A frame's load turned into a download
+in, and the body in pieces as they come ("Network" above). A frame's
+load turned into a download
 (convertMainResourceLoadToDownload) is diverted (MlxNetwork::divert):
-the body of that one request goes on into the download's file, so a
+the body of that one request goes on into the download's file, on a work
+queue of the download's and no more by the main thread, so a
 POST answered with an attachment and a URL good once download right;
 the loader strategy's `remove` stops a body nobody takes. A link's
 download attribute (WebCore's startDownload) and a download resumed
@@ -1379,7 +1402,7 @@ make a request of their own (MlxNetwork::fetch: cookies, redirects);
 a blob: URL's bytes come from the process's blob registry
 (BlobResourceHandle), a data: URL is decoded, a file: one read.
 
-MlxDownloads writes the bytes as they come, on the reading thread, into
+MlxDownloads writes the bytes as they come, on that queue, into
 "NAME.EXT.download" (port/mlx/download.mlx, std.fs: Safari's partial
 file) in the embedder's folder, NAME.EXT the name the page or the
 response suggests (sanitized; the type's extension when it has none),
@@ -1556,8 +1579,10 @@ two directories.
 - **Cookies**: http.mlx's jar (std.http.cookiejar) is kept in
   cookies.sqlite through std.sql's engine (port/mlx/cookies.mlx), as
   libsoup's SoupCookieJarDB keeps one: its `moz_cookies` table, read at
-  start (the expired rows dropped), each change of the jar written as it
-  happens (the jar's change callback); session cookies are not kept.
+  start (the expired rows dropped), the jar's changes noted as they
+  happen (its change callback) and written soon after by one of the
+  network's workers, all there are in one transaction; session cookies
+  are not kept.
 - **The HTTP cache** is in "Network".
 
 Checks: tools/check_webkit_mlx_storage.sh runs WebKit's layout tests of
