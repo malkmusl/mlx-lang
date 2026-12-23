@@ -120,6 +120,42 @@ example.org = off
 A line holds for the hosts under its name too (`wiki.example.org`), the
 longest name deciding; `file` stands for pages from files.
 
+The same pages on a light and on a dark desktop, six of the engine's own
+test pages (`projects/webkit/tests/dark`), none of which has a dark design:
+
+<table>
+<tr>
+<td width="50%"><img src="screenshots/pair-shop-light.png" alt="A shop, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-shop-dark.png" alt="A shop, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>A shop.</b> The paper turns dark, the cards stay a step above it, the pale banner keeps its warmth and the button its orange; the black logo is lifted, the photo is untouched, and the loaves lose their white paper.</td></tr>
+<tr>
+<td width="50%"><img src="screenshots/pair-above-light.png" alt="What lies above, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-above-dark.png" alt="What lies above, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>What lies above.</b> A search field and a card on a photo turn dark and the photo does not; a menu and a dialog stand a little lighter than the page they float over; white buttons on a strong colour stay white.</td></tr>
+<tr>
+<td width="50%"><img src="screenshots/pair-sections-light.png" alt="Sections, buttons, badges, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-sections-dark.png" alt="Sections, buttons, badges, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>Sections, buttons, badges.</b> Dark sections and strong buttons stay with their words, white cards stay above their grey ground, a shadow stays a shadow.</td></tr>
+<tr>
+<td width="50%"><img src="screenshots/pair-pictures-light.png" alt="Pictures that are drawings, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-pictures-dark.png" alt="Pictures that are drawings, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>Pictures that are drawings.</b> Tiles keep their pattern, signs and logos their hue, words in a picture lose its white, and the colours a bag comes in are shown as they are.</td></tr>
+<tr>
+<td width="50%"><img src="screenshots/pair-poster-light.png" alt="A poster, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-poster-dark.png" alt="A poster, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>A poster.</b> A large strong colour is deepened instead of glaring, black words on it turn light, and both buttons keep their look.</td></tr>
+<tr>
+<td width="50%"><img src="screenshots/pair-colours-light.png" alt="Colours that are the content, on a light desktop"></td>
+<td width="50%"><img src="screenshots/pair-colours-dark.png" alt="Colours that are the content, on a dark desktop"></td>
+</tr>
+<tr><td colspan="2"><b>Colours that are the content.</b> Swatches, a palette and a colour picker are left alone; only the page round them is dark.</td></tr>
+</table>
+
 ## Form controls in the port's theme
 
 <table>
@@ -286,7 +322,8 @@ composited scrolling and animations.
 (into `screenshots/` unless told otherwise). It needs Voyager built and
 Python with Pillow; it builds only the compositor, the test host and
 `tools/http-test-server`, which serves [`demo/`](demo/) (and its own
-`/download/slow`, 2 MB over eight seconds, for the downloads). Each
+`/download/slow`, 2 MB over eight seconds, for the downloads) and, for
+the pairs, [`projects/webkit/tests/dark`](../webkit/tests/dark). Each
 scenario runs Voyager on the nested compositor under
 `tools/wayland-test-host`, as `tools/check_voyager.sh` does: a script of
 waits, keys, pointer moves and clicks, and `shot`s of the frames shown,
@@ -300,5 +337,6 @@ frames. It takes about four minutes.
 `VOYAGER_SCREENSHOTS_WEB=1` adds the pictures of real sites
 (`wikipedia.png`, `hn-forced-dark.png`; Voyager's environment is the
 script's, so `MLXWEB_CA_FILE` reaches it). `VOYAGER_SHOTS_ONLY=tour`
-(or `light`, `dark`, `chooser`, `downloads`, `web`) runs one scenario;
+(or `light`, `dark`, `pairs`, `chooser`, `downloads`, `web`) runs one
+scenario; `VOYAGER=PROGRAM` takes another Voyager than the built one;
 `KEEP_WORK=1` keeps the frames and the logs.
