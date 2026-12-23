@@ -23,7 +23,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CRYPTO = os.path.join(HERE, "..", "..", "std", "src", "crypto")
-SOURCES = ["cpu", "field", "curve25519"]
+SOURCES = ["cpu", "field"]
 
 
 def literal(data):
