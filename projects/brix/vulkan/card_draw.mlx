@@ -16,7 +16,8 @@
 //     4 components, done) and SPI_VS_OUT_CONFIG's parameters;
 //   2 the triangles of the topology (VGT_PRIMITIVE_TYPE: a list, or a
 //     strip whose triangle i is the vertices i, i + 1 + i % 2, i + 2 - i % 2,
-//     the first one provoking); a triangle that would need clipping (a
+//     or a fan whose triangle i is i + 1, i + 2, 0, the first one
+//     provoking); a triangle that would need clipping (a
 //     vertex with w <= 0, z outside 0 to w (DX_CLIP_SPACE_DEF), or x, y
 //     outside the guard band PA_CL_GB_*_CLIP_ADJ) is refused: the clipper
 //     is not modelled at this stage;
@@ -42,12 +43,28 @@
 //     each input (SPI_PS_INPUT_CNTL_n's OFFSET: the vertex parameter it
 //     reads): P0 the first vertex's, P10 and P20 the second's and third's
 //     less it, a FLAT_SHADE input's the three vertices' own (P0 the
-//     provoking one's);
+//     provoking one's); after the barycentrics what else SPI_PS_INPUT_ENA
+//     names, in its order: the pixel's position (POS_X, _Y its centre,
+//     _Z its depth, _W the interpolated w, whose reciprocal is
+//     gl_FragCoord.w) and the facing (FRONT_FACE, all bits of a front one);
+//   6a the depth and the stencil test, in the planes of one-dimensional
+//     thin micro tiles DB_DEPTH_INFO, _Z_INFO, _STENCIL_INFO, _SIZE and
+//     _SLICE name (tiling.mlx; Z_32_FLOAT, STENCIL_8, no HTILE, the
+//     planes uncompressed: DB_RENDER_CONTROL's two bits): the depth from
+//     the three vertices' (z / w * ZSCALE + ZOFFSET, straight over the
+//     triangle), the depth bias (PA_SU_POLY_OFFSET_*: the steeper of the
+//     two slopes and the last place of the largest depth), clamped to
+//     PA_SC_VPORT_ZMIN and ZMAX, or the one the shader exports to MRTZ;
+//     the comparisons and stencil operations of DB_DEPTH_CONTROL, _STENCIL_
+//     CONTROL and DB_STENCILREFMASK (_BF for a back face with BACKFACE_
+//     ENABLE). It runs after the shader here, for the pixels it did not
+//     kill: the same as EARLY_Z_THEN_LATE_Z's to who reads the planes and
+//     the colours;
 //   6 the colour targets: the pixel wave's exports (mrt n, SPI_SHADER_
 //     COL_FORMAT's SPI_SHADER_32_ABGR) into the linear target n
 //     (CB_COLORn_*: BASE, PITCH and SLICE's tiles of 8 and 64 pixels, the
 //     row whole 64 bytes,
-//     COLOR_8_8_8_8 UNORM, COMP_SWAP STD or ALT (RADV's
+//     COLOR_8, _8_8 and _8_8_8_8 UNORM, COMP_SWAP STD or ALT of four (RADV's
 //     radv_translate_colorswap: XYZW, ZYXW), TILE_MODE_INDEX an entry of
 //     the card's tile mode table that is ARRAY_LINEAR_ALIGNED), clamped to
 //     0 to 1 (BLEND_CLAMP) and rounded to the nearest of 255 steps, ties to
@@ -60,13 +77,14 @@
 //
 // IT REFUSES, with the register and its value, every register it reads
 // that no stream set (CLEAR_STATE sets the context registers its table
-// has) and every value it does not model: depth, stencil, MSAA, more
-// stages than VS and PS, primitive restart, points and lines, another
+// has) and every value it does not model: HTILE, MSAA, more stages than VS
+// and PS, primitive restart, points and lines, another
 // interpolation, a compressed or tiled target, a blend it does not have.
 const std = @import("std")
 const packets = @import("./packets.mlx")
 const gp = @import("./graphics_packets.mlx")
 const cache = @import("./card_cache.mlx")
+const tiling = @import("./tiling.mlx")
 const wave = @import("./wave.mlx")
 const decode = @import("./decode.mlx")
 const encode = @import("./encode.mlx")
@@ -109,6 +127,8 @@ pub const Unknown = struct {
     pub const TILING: u64 = 7
     // A shader not mapped to execute.
     pub const SHADER: u64 = 8
+    // A depth surface outside its planes (detail: the pixel's number).
+    pub const DEPTH: u64 = 9
 }
 
 // What the card's record and table give the model.
@@ -297,6 +317,7 @@ var vsComponents: u32 = 0 // (per run)
 var vsAddress: u64 = 0 // (per run)
 var psAddress: u64 = 0 // (per run)
 var parameterCount: u32 = 0 // (per run)
+var vsPointSize = false // (per run)
 var initial: [2 * wave.LANES]u32 = undefined // (per run)
 var exportedParameters: u32 = 0 // (per run)
 
@@ -341,6 +362,9 @@ fn shadeVertices(indices: []const u32, instance: u32, first: usize) -> bool {
                     }
                     l += 1
                 }
+            } else if x.*.target == 13 && vsPointSize {
+                // the point's size: no triangle has one
+                if (x.*.flags & encode.DONE) != 0 { return unknown(Unknown.VERTEX_EXPORTS, 13) }
             } else if x.*.target >= 32 && x.*.target < 32 + @intCast(u32, MOST_PARAMETERS) {
                 const p = @intCast(usize, x.*.target - 32)
                 if (seen >> @intCast(u5, p)) & 1 != 0 || @intCast(u32, p) >= parameterCount { return unknown(Unknown.VERTEX_EXPORTS, @intCast(u64, x.*.target)) }
@@ -399,6 +423,8 @@ const Target = struct {
     base: u64
     pitch: u64
     slice: u64
+    // The bytes and the channels of a pixel (8 bits each).
+    channels: usize
     swap: u32
     mask: u32
     blend: u32
@@ -406,6 +432,38 @@ const Target = struct {
 
 var targets: [8]Target = undefined // (per run)
 var blendConstant: [4]f64 = undefined // (per run)
+
+// The depth and the stencil plane, their tests (the front's, the back's)
+// and the depth bias.
+const Depth = struct {
+    // The registers of the tests as they are.
+    control: u32
+    stencilControl: u32
+    refmask: [2]u32
+    depth: bool
+    stencil: bool
+    depthBase: u64
+    stencilBase: u64
+    pitch: u64
+    slice: u64
+    scale: f64
+    offset: f64
+    least: f64
+    most: f64
+    // The bias: the clamp, each face's slope and constant, whether it is
+    // on for the face.
+    clamp: f64
+    slope: [2]f64
+    constant: [2]f64
+    biased: [2]bool
+}
+
+var ds: Depth = undefined // (per run)
+// The pixel shader drops pixels, exports a depth (DB_SHADER_CONTROL).
+var kills = false // (per run)
+var exportsDepth = false // (per run)
+// What SPI_PS_INPUT_ENA loads.
+var inputs: u32 = 0 // (per run)
 
 fn intersect(r: *Rect, tl: u32, br: u32, xMask: u32, yMask: u32) -> void {
     const x0 = @intCast(i64, field(tl, xMask))
@@ -416,6 +474,81 @@ fn intersect(r: *Rect, tl: u32, br: u32, xMask: u32, yMask: u32) -> void {
     if y0 > r.*.y0 { r.*.y0 = y0 }
     if x1 < r.*.x1 { r.*.x1 = x1 }
     if y1 < r.*.y1 { r.*.y1 = y1 }
+}
+
+// The depth block: its tests' state, and when one is on or the planes are
+// there, the planes as RADV's radv_initialise_ds_surface gives them on
+// this generation.
+fn depthState() -> bool {
+    if !read(gp.DB_DEPTH_CONTROL, &ds.control) || !read(gp.DB_STENCIL_CONTROL, &ds.stencilControl) { return false }
+    const known = gp.DB_DEPTH_CONTROL__STENCIL_ENABLE | gp.DB_DEPTH_CONTROL__Z_ENABLE | gp.DB_DEPTH_CONTROL__Z_WRITE_ENABLE | gp.DB_DEPTH_CONTROL__ZFUNC | gp.DB_DEPTH_CONTROL__BACKFACE_ENABLE | gp.DB_DEPTH_CONTROL__STENCILFUNC | gp.DB_DEPTH_CONTROL__STENCILFUNC_BF
+    if (ds.control & ~known) != 0 { return refuse(gp.DB_DEPTH_CONTROL, ds.control) }
+    var zInfo: u32 = 0
+    var sInfo: u32 = 0
+    var shaderControl: u32 = 0
+    var renderControl: u32 = 0
+    if !read(gp.DB_Z_INFO, &zInfo) || !read(gp.DB_STENCIL_INFO, &sInfo) || !read(gp.DB_RENDER_CONTROL, &renderControl) { return false }
+    if !within(gp.DB_SHADER_CONTROL, gp.DB_SHADER_CONTROL__Z_EXPORT_ENABLE | gp.DB_SHADER_CONTROL__KILL_ENABLE | gp.DB_SHADER_CONTROL__Z_ORDER, &shaderControl) || !expect(gp.DB_RENDER_OVERRIDE2, 0) { return false }
+    kills = (shaderControl & gp.DB_SHADER_CONTROL__KILL_ENABLE) != 0
+    exportsDepth = (shaderControl & gp.DB_SHADER_CONTROL__Z_EXPORT_ENABLE) != 0
+    // (radv_get_shader_z_order: early and late for a shader that writes no
+    // memory)
+    if field(shaderControl, gp.DB_SHADER_CONTROL__Z_ORDER) != gp.EARLY_Z_THEN_LATE_Z { return refuse(gp.DB_SHADER_CONTROL, shaderControl) }
+    if !expect(gp.SPI_SHADER_Z_FORMAT, if exportsDepth { gp.SPI_SHADER_32_R } else { gp.SPI_SHADER_ZERO }) { return false }
+    ds.depth = field(zInfo, gp.DB_Z_INFO__FORMAT) != gp.Z_INVALID
+    ds.stencil = field(sInfo, gp.DB_STENCIL_INFO__FORMAT) != gp.STENCIL_INVALID
+    // (without a plane its test passes and writes nothing)
+    if !ds.depth && !ds.stencil {
+        if renderControl != 0 { return refuse(gp.DB_RENDER_CONTROL, renderControl) }
+        return true
+    }
+    if renderControl != (gp.DB_RENDER_CONTROL__DEPTH_COMPRESS_DISABLE | gp.DB_RENDER_CONTROL__STENCIL_COMPRESS_DISABLE) { return refuse(gp.DB_RENDER_CONTROL, renderControl) }
+    // The planes' tiling: the entry of the card's table a texture of them
+    // names, field by field.
+    const mode = card.tileModes[@intCast(usize, tiling.DEPTH_TILE_MODE)]
+    if field(mode, gp.GB_TILE_MODE__ARRAY_MODE) != tiling.DEPTH_ARRAY_MODE { return unknown(Unknown.TILING, @intCast(u64, tiling.DEPTH_TILE_MODE)) }
+    var info: u32 = 0
+    if !read(gp.DB_DEPTH_INFO, &info) { return false }
+    if field(info, gp.DB_DEPTH_INFO__ARRAY_MODE) != tiling.DEPTH_ARRAY_MODE || field(info, gp.DB_DEPTH_INFO__PIPE_CONFIG) != ((mode >> 6) & 0x1F) || field(info, gp.DB_DEPTH_INFO__ADDR5_SWIZZLE_MASK) != 1 { return refuse(gp.DB_DEPTH_INFO, info) }
+    const split = (mode >> 11) & 7
+    if (ds.depth && field(zInfo, gp.DB_Z_INFO__FORMAT) != gp.Z_32_FLOAT) || (zInfo & ~(gp.DB_Z_INFO__FORMAT | gp.DB_Z_INFO__TILE_SPLIT | gp.DB_Z_INFO__ZRANGE_PRECISION)) != 0 || field(zInfo, gp.DB_Z_INFO__TILE_SPLIT) != split { return refuse(gp.DB_Z_INFO, zInfo) }
+    if (sInfo & ~(gp.DB_STENCIL_INFO__FORMAT | gp.DB_STENCIL_INFO__TILE_SPLIT)) != 0 || field(sInfo, gp.DB_STENCIL_INFO__TILE_SPLIT) != split { return refuse(gp.DB_STENCIL_INFO, sInfo) }
+    var view: u32 = 0
+    if !within(gp.DB_DEPTH_VIEW, gp.DB_DEPTH_VIEW__Z_READ_ONLY | gp.DB_DEPTH_VIEW__STENCIL_READ_ONLY, &view) || !expect(gp.DB_HTILE_SURFACE, 0) || !expect(gp.DB_HTILE_DATA_BASE, 0) { return false }
+    if ((view & gp.DB_DEPTH_VIEW__Z_READ_ONLY) != 0) == ds.depth || ((view & gp.DB_DEPTH_VIEW__STENCIL_READ_ONLY) != 0) == ds.stencil { return refuse(gp.DB_DEPTH_VIEW, view) }
+    var z: u32 = 0
+    var s: u32 = 0
+    if !read(gp.DB_Z_READ_BASE, &z) || !read(gp.DB_STENCIL_READ_BASE, &s) || !expect(gp.DB_Z_WRITE_BASE, z) || !expect(gp.DB_STENCIL_WRITE_BASE, s) { return false }
+    ds.depthBase = @intCast(u64, z) << 8
+    ds.stencilBase = @intCast(u64, s) << 8
+    var size: u32 = 0
+    var slice: u32 = 0
+    if !read(gp.DB_DEPTH_SIZE, &size) || !read(gp.DB_DEPTH_SLICE, &slice) { return false }
+    ds.pitch = (@intCast(u64, field(size, gp.DB_DEPTH_SIZE__PITCH_TILE_MAX)) + 1) * 8
+    ds.slice = (@intCast(u64, field(slice, gp.DB_DEPTH_SLICE__SLICE_TILE_MAX)) + 1) * 64
+    // (the size's two numbers and the slice's are one surface, whose
+    // planes end at the pipe interleave: addrlib's micro tiled sizes)
+    if ds.pitch * (@intCast(u64, field(size, gp.DB_DEPTH_SIZE__HEIGHT_TILE_MAX)) + 1) * 8 != ds.slice || (ds.stencil && ds.slice % 256 != 0) || (ds.slice * 4) % 256 != 0 { return refuse(gp.DB_DEPTH_SLICE, slice) }
+    return read(gp.DB_STENCILREFMASK, &ds.refmask[0]) && read(gp.DB_STENCILREFMASK_BF, &ds.refmask[1])
+}
+
+// The depth bias (radv_emit_depth_bias): both faces or none.
+fn biasState(su: u32) -> bool {
+    ds.biased[0] = (su & gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_FRONT_ENABLE) != 0
+    ds.biased[1] = (su & gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_BACK_ENABLE) != 0
+    if ds.biased[0] != ds.biased[1] || ds.biased[0] != ((su & gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_PARA_ENABLE) != 0) { return refuse(gp.PA_SU_SC_MODE_CNTL, su) }
+    if !ds.biased[0] { return true }
+    if ds.depth && !expect(gp.PA_SU_POLY_OFFSET_DB_FMT_CNTL, gp.POLY_OFFSET_D32) { return false }
+    var words: [5]u32 = undefined
+    var k: usize = 0
+    while k < 5 {
+        if !read(gp.PA_SU_POLY_OFFSET_CLAMP + 4 * k, &words[k]) { return false }
+        k += 1
+    }
+    ds.clamp = floatOf(words[0])
+    ds.slope = [2]f64{ floatOf(words[1]) / 16.0, floatOf(words[3]) / 16.0 }
+    ds.constant = [2]f64{ floatOf(words[2]), floatOf(words[4]) }
+    return true
 }
 
 // The registers of the fixed part, each read and held to what the model
@@ -431,35 +564,26 @@ fn fixedState() -> bool {
     if field(aa, gp.PA_SC_AA_CONFIG__MSAA_NUM_SAMPLES) != 0 { return refuse(gp.PA_SC_AA_CONFIG, aa) }
     var mode0: u32 = 0
     if !within(gp.PA_SC_MODE_CNTL_0, gp.PA_SC_MODE_CNTL_0__VPORT_SCISSOR_ENABLE, &mode0) { return false }
-    // No depth and no stencil: neither tested nor written, no target.
-    var depth: u32 = 0
-    if !read(gp.DB_DEPTH_CONTROL, &depth) { return false }
-    if (depth & (gp.DB_DEPTH_CONTROL__STENCIL_ENABLE | gp.DB_DEPTH_CONTROL__Z_ENABLE | gp.DB_DEPTH_CONTROL__Z_WRITE_ENABLE | gp.DB_DEPTH_CONTROL__DEPTH_BOUNDS_ENABLE)) != 0 { return refuse(gp.DB_DEPTH_CONTROL, depth) }
-    var zInfo: u32 = 0
-    var sInfo: u32 = 0
-    var shaderControl: u32 = 0
-    if !read(gp.DB_Z_INFO, &zInfo) || !read(gp.DB_STENCIL_INFO, &sInfo) || !read(gp.DB_SHADER_CONTROL, &shaderControl) { return false }
-    if field(zInfo, gp.DB_Z_INFO__FORMAT) != 0 { return refuse(gp.DB_Z_INFO, zInfo) }
-    if field(sInfo, gp.DB_STENCIL_INFO__FORMAT) != 0 { return refuse(gp.DB_STENCIL_INFO, sInfo) }
-    if (shaderControl & (gp.DB_SHADER_CONTROL__Z_EXPORT_ENABLE | gp.DB_SHADER_CONTROL__KILL_ENABLE)) != 0 { return refuse(gp.DB_SHADER_CONTROL, shaderControl) }
+    if !depthState() { return false }
     // The clipper: Vulkan's clip space (z from 0 to w), no user planes or
     // distances, the clipper on (the model refuses what it would clip).
     var clip: u32 = 0
     if !read(gp.PA_CL_CLIP_CNTL, &clip) { return false }
     const clipKnown = gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF | gp.PA_CL_CLIP_CNTL__DX_LINEAR_ATTR_CLIP_ENA | gp.PA_CL_CLIP_CNTL__ZCLIP_NEAR_DISABLE | gp.PA_CL_CLIP_CNTL__ZCLIP_FAR_DISABLE
     if (clip & ~clipKnown) != 0 || (clip & gp.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF) == 0 { return refuse(gp.PA_CL_CLIP_CNTL, clip) }
-    if !expect(gp.PA_CL_VS_OUT_CNTL, 0) { return false }
+    const pointSize = gp.PA_CL_VS_OUT_CNTL__USE_VTX_POINT_SIZE | gp.PA_CL_VS_OUT_CNTL__VS_OUT_MISC_VEC_ENA
+    if !expect(gp.PA_CL_VS_OUT_CNTL, if vsPointSize { pointSize } else { 0 }) { return false }
     if !expect(gp.PA_CL_VTE_CNTL, gp.PA_CL_VTE_CNTL__VTX_W0_FMT | gp.PA_CL_VTE_CNTL__ALL_SCALES_OFFSETS) { return false }
     if !expect(gp.PA_SU_VTX_CNTL, gp.PA_SU_VTX_CNTL__PIX_CENTER | packets.put(gp.PA_SU_VTX_CNTL__ROUND_MODE, gp.X_ROUND_TO_EVEN) | packets.put(gp.PA_SU_VTX_CNTL__QUANT_MODE, gp.X_16_8_FIXED_POINT_1_256TH)) { return false }
     if !expect(gp.PA_SC_EDGERULE, gp.EDGE_RULE) || !expect(gp.PA_SC_CLIPRECT_RULE, 0xFFFF) || !expect(gp.PA_SC_WINDOW_OFFSET, 0) { return false }
     if !expect(gp.PA_SC_RASTER_CONFIG, gp.RASTER_CONFIG_POLARIS10) || !expect(gp.PA_SC_RASTER_CONFIG_1, gp.RASTER_CONFIG_1_POLARIS10) { return false }
-    // Culling and facing: no polygon mode, no offset, the first vertex
-    // provoking.
+    // Culling and facing: no polygon mode, the first vertex provoking.
     var su: u32 = 0
-    if !within(gp.PA_SU_SC_MODE_CNTL, gp.PA_SU_SC_MODE_CNTL__CULL_FRONT | gp.PA_SU_SC_MODE_CNTL__CULL_BACK | gp.PA_SU_SC_MODE_CNTL__FACE, &su) { return false }
+    if !within(gp.PA_SU_SC_MODE_CNTL, gp.PA_SU_SC_MODE_CNTL__CULL_FRONT | gp.PA_SU_SC_MODE_CNTL__CULL_BACK | gp.PA_SU_SC_MODE_CNTL__FACE | gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_FRONT_ENABLE | gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_BACK_ENABLE | gp.PA_SU_SC_MODE_CNTL__POLY_OFFSET_PARA_ENABLE, &su) { return false }
     cullFront = (su & gp.PA_SU_SC_MODE_CNTL__CULL_FRONT) != 0
     cullBack = (su & gp.PA_SU_SC_MODE_CNTL__CULL_BACK) != 0
     frontClockwise = (su & gp.PA_SU_SC_MODE_CNTL__FACE) != 0
+    if !biasState(su) { return false }
     // The viewport.
     var words: [6]u32 = undefined
     var k: usize = 0
@@ -471,9 +595,13 @@ fn fixedState() -> bool {
     xOffset = floatOf(words[1])
     yScale = floatOf(words[2])
     yOffset = floatOf(words[3])
+    ds.scale = floatOf(words[4])
+    ds.offset = floatOf(words[5])
     var zmin: u32 = 0
     var zmax: u32 = 0
     if !read(gp.PA_SC_VPORT_ZMIN_0, &zmin) || !read(gp.PA_SC_VPORT_ZMAX_0, &zmax) { return false }
+    ds.least = floatOf(zmin)
+    ds.most = floatOf(zmax)
     // The guard band: a vertex beyond it would be clipped.
     var band: [4]u32 = undefined
     k = 0
@@ -507,10 +635,12 @@ fn fixedState() -> bool {
 // The interpolation's registers: PERSP_CENTER alone, at the centre, the
 // inputs' parameters.
 fn interpolationState() -> bool {
-    if !expect(gp.SPI_PS_INPUT_ENA, gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA) || !expect(gp.SPI_PS_INPUT_ADDR, gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA) { return false }
-    var baryc: u32 = 0
-    if !read(gp.SPI_BARYC_CNTL, &baryc) { return false }
-    if (baryc & 0x1) != 0 { return refuse(gp.SPI_BARYC_CNTL, baryc) }
+    const position = gp.SPI_PS_INPUT_ENA__POS_X_FLOAT_ENA | gp.SPI_PS_INPUT_ENA__POS_Y_FLOAT_ENA | gp.SPI_PS_INPUT_ENA__POS_Z_FLOAT_ENA | gp.SPI_PS_INPUT_ENA__POS_W_FLOAT_ENA
+    if !within(gp.SPI_PS_INPUT_ENA, gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA | gp.SPI_PS_INPUT_ENA__LINEAR_CENTER_ENA | position | gp.SPI_PS_INPUT_ENA__FRONT_FACE_ENA, &inputs) || !expect(gp.SPI_PS_INPUT_ADDR, inputs) { return false }
+    if (inputs & gp.SPI_PS_INPUT_ENA__PERSP_CENTER_ENA) == 0 { return refuse(gp.SPI_PS_INPUT_ENA, inputs) }
+    // (the barycentrics and the position at the centre: every location 0;
+    // the facing in all bits)
+    if !expect(gp.SPI_BARYC_CNTL, gp.SPI_BARYC_CNTL__FRONT_FACE_ALL_BITS) { return false }
     var interp: u32 = 0
     if !read(gp.SPI_INTERP_CONTROL_0, &interp) { return false }
     var control: u32 = 0
@@ -538,16 +668,15 @@ fn blendFactorKnown(factor: u32) -> bool {
 }
 
 // The colour block's registers: CB_COLOR_CONTROL normal with the copy
-// raster operation, the export formats, each target.
+// raster operation (disabled, mode 0, when no target is written), the
+// export formats, each target.
 fn colourState(colourFormats: *u32) -> bool {
-    if !expect(gp.CB_COLOR_CONTROL, packets.put(gp.CB_COLOR_CONTROL__MODE, gp.CB_NORMAL) | packets.put(gp.CB_COLOR_CONTROL__ROP3, gp.ROP3_COPY)) { return false }
     var targetMask: u32 = 0
     var shaderMask: u32 = 0
-    if !read(gp.CB_TARGET_MASK, &targetMask) || !read(gp.CB_SHADER_MASK, &shaderMask) || !read(gp.SPI_SHADER_COL_FORMAT, colourFormats) { return false }
+    if !read(gp.CB_TARGET_MASK, &targetMask) || !expect(gp.CB_COLOR_CONTROL, packets.put(gp.CB_COLOR_CONTROL__MODE, if targetMask != 0 { gp.CB_NORMAL } else { 0 }) | packets.put(gp.CB_COLOR_CONTROL__ROP3, gp.ROP3_COPY)) || !read(gp.CB_SHADER_MASK, &shaderMask) || !read(gp.SPI_SHADER_COL_FORMAT, colourFormats) { return false }
     // A pixel shader's null export needs a format, or the wave's end is
     // never seen (radv_needs_null_export_workaround).
     if colourFormats.* == 0 { return refuse(gp.SPI_SHADER_COL_FORMAT, 0) }
-    if !expect(gp.SPI_SHADER_Z_FORMAT, gp.SPI_SHADER_ZERO) { return false }
     var k: usize = 0
     while k < 4 {
         var word: u32 = 0
@@ -570,11 +699,13 @@ fn colourState(colourFormats: *u32) -> bool {
             continue
         }
         if format != gp.SPI_SHADER_32_ABGR || ((shaderMask >> @intCast(u5, 4 * t)) & 0xF) == 0 { return refuse(gp.SPI_SHADER_COL_FORMAT, colourFormats.*) }
-        // A linear COLOR_8_8_8_8 UNORM target as RADV's radv_initialise_
+        // A linear target of 1, 2 or 4 UNORM bytes as RADV's radv_initialise_
         // color_surface makes one: no compression, no fast clear, no DCC,
         // one sample, one layer.
+        const colourFormat = field(info, gp.CB_COLOR0_INFO__FORMAT)
+        const channels: usize = if colourFormat == gp.COLOR_8 { 1 } else if colourFormat == gp.COLOR_8_8 { 2 } else if colourFormat == gp.COLOR_8_8_8_8 { 4 } else { 0 }
         const infoKnown = gp.CB_COLOR0_INFO__FORMAT | gp.CB_COLOR0_INFO__NUMBER_TYPE | gp.CB_COLOR0_INFO__COMP_SWAP | gp.CB_COLOR0_INFO__BLEND_CLAMP | gp.CB_COLOR0_INFO__SIMPLE_FLOAT
-        if (info & ~infoKnown) != 0 || field(info, gp.CB_COLOR0_INFO__FORMAT) != gp.COLOR_8_8_8_8 || field(info, gp.CB_COLOR0_INFO__NUMBER_TYPE) != gp.NUMBER_UNORM || field(info, gp.CB_COLOR0_INFO__COMP_SWAP) > gp.SWAP_ALT || (info & gp.CB_COLOR0_INFO__BLEND_CLAMP) == 0 || (info & gp.CB_COLOR0_INFO__SIMPLE_FLOAT) == 0 { return refuse(at + (gp.CB_COLOR0_INFO - gp.CB_COLOR0_BASE), info) }
+        if (info & ~infoKnown) != 0 || channels == 0 || field(info, gp.CB_COLOR0_INFO__NUMBER_TYPE) != gp.NUMBER_UNORM || field(info, gp.CB_COLOR0_INFO__COMP_SWAP) > (if channels == 4 { gp.SWAP_ALT } else { gp.SWAP_STD }) || (info & gp.CB_COLOR0_INFO__BLEND_CLAMP) == 0 || (info & gp.CB_COLOR0_INFO__SIMPLE_FLOAT) == 0 { return refuse(at + (gp.CB_COLOR0_INFO - gp.CB_COLOR0_BASE), info) }
         var base: u32 = 0
         var pitch: u32 = 0
         var slice: u32 = 0
@@ -591,8 +722,9 @@ fn colourState(colourFormats: *u32) -> bool {
         targets[t].pitch = (@intCast(u64, field(pitch, gp.CB_COLOR0_PITCH__TILE_MAX)) + 1) * 8
         // a linear aligned row of whole 64 bytes (addrlib's linear pitch
         // alignment, max(8, 64 / bytes a pixel) pixels: image.mlx)
-        if (targets[t].pitch * 4) % 64 != 0 { return refuse(at + (gp.CB_COLOR0_PITCH - gp.CB_COLOR0_BASE), pitch) }
+        if (targets[t].pitch * @intCast(u64, channels)) % 64 != 0 { return refuse(at + (gp.CB_COLOR0_PITCH - gp.CB_COLOR0_BASE), pitch) }
         targets[t].slice = (@intCast(u64, field(slice, gp.CB_COLOR0_SLICE__TILE_MAX)) + 1) * 64
+        targets[t].channels = channels
         targets[t].swap = field(info, gp.CB_COLOR0_INFO__COMP_SWAP)
         targets[t].mask = targetBits
         var blend: u32 = 0
@@ -627,9 +759,9 @@ fn roundEven(x: f64) -> i64 {
     return n
 }
 
-// A vertex's window position in 1/256 of a pixel, its 1/w; false when it
+// A vertex's window position in 1/256 of a pixel, its depth and 1/w; false when it
 // would need the clipper.
-fn windowOf(vertex: usize, x: *i64, y: *i64, inverseW: *f64) -> bool {
+fn windowOf(vertex: usize, x: *i64, y: *i64, z: *f64, inverseW: *f64) -> bool {
     const cx = floatOf(positions[vertex * 4])
     const cy = floatOf(positions[vertex * 4 + 1])
     const cz = floatOf(positions[vertex * 4 + 2])
@@ -643,6 +775,7 @@ fn windowOf(vertex: usize, x: *i64, y: *i64, inverseW: *f64) -> bool {
     if !(xw > -32768.0) || !(xw < 32768.0) || !(yw > -32768.0) || !(yw < 32768.0) { return unknown(Unknown.CLIP, @intCast(u64, vertex)) }
     x.* = roundEven(xw * 256.0)
     y.* = roundEven(yw * 256.0)
+    z.* = cz / cw * ds.scale + ds.offset
     inverseW.* = 1.0 / cw
     return true
 }
@@ -663,6 +796,14 @@ var params: [32 * 4 * 3]u32 = undefined // (per run)
 var pixelX: [wave.LANES]i64 = undefined // (per run)
 var pixelY: [wave.LANES]i64 = undefined // (per run)
 var waveIJ: [2 * wave.LANES]u32 = undefined // (per run)
+// Each pixel's depth and w, the triangle's facing (0 front, 1 back), and
+// the wave's first registers: the barycentrics, then what else
+// SPI_PS_INPUT_ENA names.
+var pixelZ: [wave.LANES]f64 = undefined // (per run)
+var pixelW: [wave.LANES]f64 = undefined // (per run)
+var facing: usize = 0 // (per run)
+var waveLinear: [2 * wave.LANES]u32 = undefined // (per run)
+var waveInputs: [9 * wave.LANES]u32 = undefined // (per run)
 var primitives: u32 = 0 // (per run)
 
 fn floatBits(x: f64) -> u32 { return @bitCast(u32, @floatCast(f32, x)) }
@@ -695,7 +836,104 @@ fn primitiveWords(a: usize, b: usize, c: usize) -> void {
     }
 }
 
-// Shades the pixels gathered (`count` of them) and writes their colours.
+// The wave's first vector registers into waveInputs; how many.
+fn firstRegisters(count: usize) -> u32 {
+    var l: usize = 0
+    while l < 2 * wave.LANES {
+        waveInputs[l] = waveIJ[l]
+        l += 1
+    }
+    var registers: usize = 2
+    if (inputs & gp.SPI_PS_INPUT_ENA__LINEAR_CENTER_ENA) != 0 {
+        l = 0
+        while l < 2 * wave.LANES {
+            waveInputs[2 * wave.LANES + l] = waveLinear[l]
+            l += 1
+        }
+        registers = 4
+    }
+    var bit: u32 = gp.SPI_PS_INPUT_ENA__POS_X_FLOAT_ENA
+    while bit <= gp.SPI_PS_INPUT_ENA__FRONT_FACE_ENA {
+        if (inputs & bit) != 0 {
+            l = 0
+            while l < count {
+                var word: u32 = if facing == 0 { 0xFFFFFFFF } else { 0 }
+                if bit == gp.SPI_PS_INPUT_ENA__POS_X_FLOAT_ENA { word = floatBits(@floatFromInt(f64, pixelX[l]) + 0.5) }
+                if bit == gp.SPI_PS_INPUT_ENA__POS_Y_FLOAT_ENA { word = floatBits(@floatFromInt(f64, pixelY[l]) + 0.5) }
+                if bit == gp.SPI_PS_INPUT_ENA__POS_Z_FLOAT_ENA { word = floatBits(pixelZ[l]) }
+                if bit == gp.SPI_PS_INPUT_ENA__POS_W_FLOAT_ENA { word = floatBits(pixelW[l]) }
+                waveInputs[registers * wave.LANES + l] = word
+                l += 1
+            }
+            registers += 1
+        }
+        bit <<= 1
+    }
+    return @intCast(u32, registers)
+}
+
+// A comparison of DB_DEPTH_CONTROL's (CompareFrag: 0 never .. 7 always).
+fn compares(function: u32, a: f64, b: f64) -> bool {
+    if a < b { return (function & 1) != 0 }
+    if a == b { return (function & 2) != 0 }
+    return (function & 4) != 0
+}
+
+// A stencil operation (StencilOp) on `old`.
+fn stencilled(operation: u32, old: u32, refmask: u32) -> u32 {
+    const by = field(refmask, gp.DB_STENCILREFMASK__STENCILOPVAL)
+    if operation == gp.STENCIL_ZERO { return 0 }
+    if operation == gp.STENCIL_REPLACE_TEST { return field(refmask, gp.DB_STENCILREFMASK__STENCILTESTVAL) }
+    if operation == gp.STENCIL_ADD_CLAMP { return if old + by > 255 { 255 } else { old + by } }
+    if operation == gp.STENCIL_SUB_CLAMP { return if old < by { 0 } else { old - by } }
+    if operation == gp.STENCIL_INVERT { return ~old & 0xFF }
+    if operation == gp.STENCIL_ADD_WRAP { return (old + by) & 0xFF }
+    if operation == gp.STENCIL_SUB_WRAP { return (old + 256 - by) & 0xFF }
+    return old
+}
+
+// The stencil and the depth test of the pixel (px, py) with the depth `z`,
+// the planes written: whether it passed (`passed`), false on a failure.
+fn testPixel(px: i64, py: i64, z: f64, passed: *bool) -> bool {
+    passed.* = true
+    const depthOn = ds.depth && (ds.control & gp.DB_DEPTH_CONTROL__Z_ENABLE) != 0
+    const stencilOn = ds.stencil && (ds.control & gp.DB_DEPTH_CONTROL__STENCIL_ENABLE) != 0
+    if !depthOn && !stencilOn { return true }
+    const at = tiling.microTiled(@intCast(u64, px), @intCast(u64, py), ds.pitch)
+    if @intCast(u64, px) >= ds.pitch || at >= ds.slice { return unknown(Unknown.DEPTH, at) }
+    var depthWord: u32 = 0
+    var stencilWord: u32 = 0
+    const depthAt = ds.depthBase + 4 * at
+    const stencilAt = (ds.stencilBase + at) & ~@intCast(u64, 3)
+    const shift = @intCast(u5, 8 * @intCast(u32, at & 3))
+    if ds.depth && depthOn && !cache.depthRead(depthAt, &depthWord) { return memoryFailed() }
+    if stencilOn && !cache.depthRead(stencilAt, &stencilWord) { return memoryFailed() }
+    const back = facing == 1 && (ds.control & gp.DB_DEPTH_CONTROL__BACKFACE_ENABLE) != 0
+    const refmask = ds.refmask[if back { 1 } else { 0 }]
+    const old = (stencilWord >> shift) & 0xFF
+    var stencilPasses = true
+    if stencilOn {
+        const mask = field(refmask, gp.DB_STENCILREFMASK__STENCILMASK)
+        const function = field(ds.control, if back { gp.DB_DEPTH_CONTROL__STENCILFUNC_BF } else { gp.DB_DEPTH_CONTROL__STENCILFUNC })
+        stencilPasses = compares(function, @floatFromInt(f64, field(refmask, gp.DB_STENCILREFMASK__STENCILTESTVAL) & mask), @floatFromInt(f64, old & mask))
+    }
+    // (the depth compared as the 32-bit float it would be written as)
+    const own = floatBits(z)
+    const depthPasses = !depthOn || compares(field(ds.control, gp.DB_DEPTH_CONTROL__ZFUNC), floatOf(own), floatOf(depthWord))
+    if stencilOn {
+        const control = if back { ds.stencilControl >> 12 } else { ds.stencilControl }
+        const operation = if !stencilPasses { field(control, gp.DB_STENCIL_CONTROL__STENCILFAIL) } else if depthPasses { field(control, gp.DB_STENCIL_CONTROL__STENCILZPASS) } else { field(control, gp.DB_STENCIL_CONTROL__STENCILZFAIL) }
+        const writes = field(refmask, gp.DB_STENCILREFMASK__STENCILWRITEMASK)
+        const value = (old & ~writes) | (stencilled(operation, old, refmask) & writes)
+        if value != old && !cache.depthWrite(stencilAt, (stencilWord & ~(@intCast(u32, 0xFF) << shift)) | value << shift) { return memoryFailed() }
+    }
+    passed.* = stencilPasses && depthPasses
+    if passed.* && depthOn && (ds.control & gp.DB_DEPTH_CONTROL__Z_WRITE_ENABLE) != 0 && !cache.depthWrite(depthAt, own) { return memoryFailed() }
+    return true
+}
+
+// Shades the pixels gathered (`count` of them), tests them and writes
+// their colours.
 fn shadePixels(count: usize) -> bool {
     if count == 0 { return true }
     var exec: u64 = 0
@@ -708,7 +946,8 @@ fn shadePixels(count: usize) -> bool {
     const mask = 0x10000 | (primitives & 0xFFFF)
     const extra = [1]u32{ mask }
     const primitive = wave.Primitive.{ .mask = mask, .params = &params, .attributes = interpolated }
-    if !wave.startGraphics(&psLaunch, extra[0..1], waveIJ[0..], 2, exec, &primitive) { return unknown(Unknown.TOO_MANY, 1) }
+    const registers = firstRegisters(count)
+    if !wave.startGraphics(&psLaunch, extra[0..1], waveInputs[0..], registers, exec, &primitive) { return unknown(Unknown.TOO_MANY, 1) }
     result.steps = 0
     result.stop = wave.Stop.done
     wave.run(&psLaunch, &memory, &result)
@@ -716,51 +955,108 @@ fn shadePixels(count: usize) -> bool {
         if cache.failure != cache.Failure.none { return memoryFailed() }
         return stopped(psAddress, result.stop, result.pc, result.detail)
     }
-    // The exports: one for each target written, the last with done and
-    // the valid mask.
+    // The exports: one for each target written and one for the depth, the
+    // last with done and the valid mask; the pixels they name all the same
+    // ones, of a shader that kills fewer than it began with.
+    if wave.exportedCount == 0 { return unknown(Unknown.PIXEL_EXPORTS, 0) }
+    const valid = wave.exported[wave.exportedCount - 1].exec
+    if (valid & ~exec) != 0 || (valid != exec && !kills) { return unknown(Unknown.PIXEL_EXPORTS, valid) }
     var e: usize = 0
     var written: u32 = 0
+    var depthSeen = false
     while e < wave.exportedCount {
         const x = &wave.exported[e]
         const last = e + 1 == wave.exportedCount
         const wanted = if last { encode.DONE | encode.VALID_MASK } else { 0 }
-        if x.*.flags != wanted || x.*.exec != exec { return unknown(Unknown.PIXEL_EXPORTS, @intCast(u64, x.*.target)) }
+        if x.*.flags != wanted || x.*.exec != valid { return unknown(Unknown.PIXEL_EXPORTS, @intCast(u64, x.*.target)) }
         if x.*.target == 9 {
             // the null export: nothing written
             if !last || x.*.mask != 0 { return unknown(Unknown.PIXEL_EXPORTS, 9) }
+        } else if x.*.target == 8 {
+            // MRTZ: the depth alone (SPI_SHADER_32_R)
+            if !exportsDepth || depthSeen || x.*.mask != 1 { return unknown(Unknown.PIXEL_EXPORTS, 8) }
+            depthSeen = true
+            l = 0
+            while l < count {
+                pixelZ[l] = floatOf(x.*.values[l])
+                l += 1
+            }
         } else {
             if x.*.target >= 8 || x.*.mask != 0xF || (written >> @intCast(u5, x.*.target)) & 1 != 0 { return unknown(Unknown.PIXEL_EXPORTS, @intCast(u64, x.*.target)) }
             written |= @intCast(u32, 1) << @intCast(u5, x.*.target)
-            const t = @intCast(usize, x.*.target)
-            if targets[t].enabled {
-                l = 0
-                while l < count {
-                    const colour = [4]u32{ x.*.values[l], x.*.values[wave.LANES + l], x.*.values[2 * wave.LANES + l], x.*.values[3 * wave.LANES + l] }
-                    if !writePixel(t, pixelX[l], pixelY[l], colour) { return false }
-                    l += 1
-                }
-            }
         }
         e += 1
     }
-    if wave.exportedCount == 0 { return unknown(Unknown.PIXEL_EXPORTS, 0) }
+    if exportsDepth && !depthSeen { return unknown(Unknown.PIXEL_EXPORTS, 8) }
     var t: usize = 0
     while t < 8 {
         if targets[t].enabled && (written >> @intCast(u5, t)) & 1 == 0 { return unknown(Unknown.PIXEL_EXPORTS, @intCast(u64, t)) }
         t += 1
     }
+    // The tests, then the colours of what passed them.
+    l = 0
+    while l < count {
+        var passed = false
+        if (valid >> l) & 1 != 0 {
+            var z = pixelZ[l]
+            if z < ds.least { z = ds.least }
+            if z > ds.most { z = ds.most }
+            if !testPixel(pixelX[l], pixelY[l], z, &passed) { return false }
+        }
+        if passed {
+            e = 0
+            while e < wave.exportedCount {
+                const x = &wave.exported[e]
+                if x.*.target < 8 && targets[@intCast(usize, x.*.target)].enabled {
+                    const colour = [4]u32{ x.*.values[l], x.*.values[wave.LANES + l], x.*.values[2 * wave.LANES + l], x.*.values[3 * wave.LANES + l] }
+                    if !writePixel(@intCast(usize, x.*.target), pixelX[l], pixelY[l], colour) { return false }
+                }
+                e += 1
+            }
+        }
+        l += 1
+    }
     return true
+}
+
+fn size(x: f64) -> f64 { return if x < 0.0 { -x } else { x } }
+
+// What the depth bias adds to a triangle of the depths z over an area
+// `twice` (in 1/256 of a pixel): the steeper slope times the factor, and
+// the constant times the last place of the largest depth's (a 32-bit
+// float's 23 bits), clamped.
+fn biasOf(x: *const [3]i64, y: *const [3]i64, z: *const [3]f64, twice: i64) -> f64 {
+    const x1 = @floatFromInt(f64, x.*[1] - x.*[0])
+    const y1 = @floatFromInt(f64, y.*[1] - y.*[0])
+    const x2 = @floatFromInt(f64, x.*[2] - x.*[0])
+    const y2 = @floatFromInt(f64, y.*[2] - y.*[0])
+    const z1 = z.*[1] - z.*[0]
+    const z2 = z.*[2] - z.*[0]
+    const area = @floatFromInt(f64, twice)
+    const dx = size((z1 * y2 - z2 * y1) / area * 256.0)
+    const dy = size((z2 * x1 - z1 * x2) / area * 256.0)
+    var largest = z.*[0]
+    if z.*[1] > largest { largest = z.*[1] }
+    if z.*[2] > largest { largest = z.*[2] }
+    var place: f64 = 0.0
+    const exponent = (floatBits(largest) >> 23) & 0xFF
+    if exponent > 23 { place = floatOf((exponent - 23) << 23) }
+    var bias = (if dx > dy { dx } else { dy }) * ds.slope[facing] + place * ds.constant[facing]
+    if ds.clamp > 0.0 && bias > ds.clamp { bias = ds.clamp }
+    if ds.clamp < 0.0 && bias < ds.clamp { bias = ds.clamp }
+    return bias
 }
 
 // One triangle of the vertices a, b, c (a provoking).
 fn triangle(a: usize, b: usize, c: usize) -> bool {
     var x: [3]i64 = undefined
     var y: [3]i64 = undefined
+    var z: [3]f64 = undefined
     var q: [3]f64 = undefined
     const vertices = [3]usize{ a, b, c }
     var k: usize = 0
     while k < 3 {
-        if !windowOf(vertices[k], &x[k], &y[k], &q[k]) { return false }
+        if !windowOf(vertices[k], &x[k], &y[k], &z[k], &q[k]) { return false }
         k += 1
     }
     // twice the signed area by the shoelace sum: Vulkan's area a is minus
@@ -770,6 +1066,8 @@ fn triangle(a: usize, b: usize, c: usize) -> bool {
     const counterClockwise = twice < 0
     const front = if frontClockwise { !counterClockwise } else { counterClockwise }
     if (front && cullFront) || (!front && cullBack) { return true }
+    facing = if front { 0 } else { 1 }
+    const bias = if ds.biased[facing] { biasOf(&x, &y, &z, twice) } else { 0.0 }
     // the edges oriented so that the inside is positive
     var ox: [3]i64 = x
     var oy: [3]i64 = y
@@ -816,6 +1114,10 @@ fn triangle(a: usize, b: usize, c: usize) -> bool {
                 const sum = p0 + p1 + p2
                 waveIJ[gathered] = floatBits(p1 / sum)
                 waveIJ[wave.LANES + gathered] = floatBits(p2 / sum)
+                waveLinear[gathered] = floatBits(l1 / area)
+                waveLinear[wave.LANES + gathered] = floatBits(l2 / area)
+                pixelW[gathered] = 1.0 / sum
+                pixelZ[gathered] = l0 / area * z[0] + l1 / area * z[1] + l2 / area * z[2] + bias
                 pixelX[gathered] = px
                 pixelY[gathered] = py
                 gathered += 1
@@ -894,16 +1196,21 @@ fn writePixel(t: usize, px: i64, py: i64, colour: [4]u32) -> bool {
     const target = &targets[t]
     const offset = @intCast(u64, py) * target.*.pitch + @intCast(u64, px)
     if px < 0 || py < 0 || @intCast(u64, px) >= target.*.pitch || offset >= target.*.slice { return unknown(Unknown.OUTSIDE, offset) }
-    const address = target.*.base + 4 * offset
-    var old: u32 = 0
-    if !cache.colourRead(address, &old) { return memoryFailed() }
+    const bytes = @intCast(u64, target.*.channels)
+    const address = (target.*.base + bytes * offset) & ~@intCast(u64, 3)
+    // (a pixel of fewer than four bytes: its place in the word)
+    const shift = @intCast(u5, 8 * @intCast(u32, (bytes * offset) & 3))
+    var held: u32 = 0
+    if !cache.colourRead(address, &held) { return memoryFailed() }
+    const old = held >> shift
     var source: [4]f64 = undefined
-    var before: [4]f64 = undefined
+    // (a channel the target has not: 0, the alpha 1)
+    var before = [4]f64{ 0.0, 0.0, 0.0, 1.0 }
     var channel: usize = 0
     while channel < 4 {
         const c = componentOfChannel(target.*.swap, channel)
         source[c] = clamp01(@floatCast(f64, f32Of(colour[c])))
-        before[c] = @floatFromInt(f64, (old >> @intCast(u5, 8 * channel)) & 0xFF) / 255.0
+        if channel < target.*.channels { before[c] = @floatFromInt(f64, (old >> @intCast(u5, 8 * channel)) & 0xFF) / 255.0 }
         channel += 1
     }
     var out: [4]f64 = source
@@ -926,12 +1233,12 @@ fn writePixel(t: usize, px: i64, py: i64, colour: [4]u32) -> bool {
             c += 1
         }
     }
-    var word: u32 = 0
+    var word = held
     channel = 0
-    while channel < 4 {
+    while channel < target.*.channels {
         const c = componentOfChannel(target.*.swap, channel)
-        const bits = if ((target.*.mask >> @intCast(u5, c)) & 1) != 0 { unorm8(out[c]) } else { (old >> @intCast(u5, 8 * channel)) & 0xFF }
-        word |= bits << @intCast(u5, 8 * channel)
+        const place = shift + @intCast(u5, 8 * channel)
+        if ((target.*.mask >> @intCast(u5, c)) & 1) != 0 { word = (word & ~(@intCast(u32, 0xFF) << place)) | unorm8(out[c]) << place }
         channel += 1
     }
     if !cache.colourWrite(address, word) { return memoryFailed() }
@@ -956,17 +1263,21 @@ pub fn draw(given: Host, facts: Card, indexed: bool, count: u32, indexAddress: u
     cache.dispatch = 0x10000 + @intCast(u32, draws)
     var primitiveType: u32 = 0
     if !read(gp.VGT_PRIMITIVE_TYPE, &primitiveType) { return false }
-    if primitiveType != gp.DI_PT_TRILIST && primitiveType != gp.DI_PT_TRISTRIP { return refuse(gp.VGT_PRIMITIVE_TYPE, primitiveType) }
+    if primitiveType != gp.DI_PT_TRILIST && primitiveType != gp.DI_PT_TRISTRIP && primitiveType != gp.DI_PT_TRIFAN { return refuse(gp.VGT_PRIMITIVE_TYPE, primitiveType) }
     // How the engine groups primitives: the value RADV gives this draw (the
-    // clear state's is neither, and a wrong one can stop the engine).
+    // clear state's is neither, and a wrong one can stop the engine); a fan
+    // always with WD_SWITCH_ON_EOP (si_get_ia_multi_vgt_param).
     var prims = if count < 3 { @intCast(u32, 0) } else { count - 2 }
     if primitiveType == gp.DI_PT_TRILIST { prims = count / 3 }
-    if !expect(gp.IA_MULTI_VGT_PARAM, if instances > 1 && prims < gp.IA_MULTI_PRIMGROUP { gp.IA_MULTI_WD_SWITCH } else { gp.IA_MULTI_USUAL }) { return false }
+    if !expect(gp.IA_MULTI_VGT_PARAM, if primitiveType == gp.DI_PT_TRIFAN || (instances > 1 && prims < gp.IA_MULTI_PRIMGROUP) { gp.IA_MULTI_WD_SWITCH } else { gp.IA_MULTI_USUAL }) { return false }
     var outConfig: u32 = 0
     if !within(gp.SPI_VS_OUT_CONFIG, gp.SPI_VS_OUT_CONFIG__VS_EXPORT_COUNT, &outConfig) { return false }
     parameterCount = field(outConfig, gp.SPI_VS_OUT_CONFIG__VS_EXPORT_COUNT) + 1
     if parameterCount > @intCast(u32, MOST_PARAMETERS) { return refuse(gp.SPI_VS_OUT_CONFIG, outConfig) }
-    if !expect(gp.SPI_SHADER_POS_FORMAT, gp.SPI_SHADER_4COMP) { return false }
+    var positionFormat: u32 = 0
+    if !read(gp.SPI_SHADER_POS_FORMAT, &positionFormat) { return false }
+    vsPointSize = positionFormat == (gp.SPI_SHADER_4COMP | packets.put(gp.SPI_SHADER_POS_FORMAT__POS1_EXPORT_FORMAT, gp.SPI_SHADER_4COMP))
+    if positionFormat != gp.SPI_SHADER_4COMP && !vsPointSize { return refuse(gp.SPI_SHADER_POS_FORMAT, positionFormat) }
     if !fixedState() || !interpolationState() { return false }
     var colourFormats: u32 = 0
     if !colourState(&colourFormats) { return false }
@@ -1023,6 +1334,11 @@ pub fn draw(given: Host, facts: Card, indexed: bool, count: u32, indexAddress: u
             while t + 3 <= vertices {
                 if !triangle(t, t + 1, t + 2) { return false }
                 t += 3
+            }
+        } else if primitiveType == gp.DI_PT_TRIFAN {
+            while t + 3 <= vertices {
+                if !triangle(t + 1, t + 2, 0) { return false }
+                t += 1
             }
         } else {
             while t + 3 <= vertices {

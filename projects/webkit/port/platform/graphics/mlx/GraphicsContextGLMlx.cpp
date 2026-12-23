@@ -99,6 +99,15 @@ private:
     bool m_sharesWithCompositor { false };
 };
 
+// (libmlxvulkan.so.1's, compiler/libc/vulkan/vulkan.mlx.)
+extern "C" int mlxVulkanOwnDriver();
+
+bool mlxGPUDriverIsOurs()
+{
+    static bool ours = mlxVulkanOwnDriver();
+    return ours;
+}
+
 // ANGLE's display on Vulkan, initialized once for the process (each
 // context its own of it; the GPU compositor's contexts too:
 // PlatformDisplayMlx.h). ANGLE's device asked for
@@ -111,15 +120,24 @@ private:
 void* mlxANGLEDisplay()
 {
     static EGLDisplay display = [] {
+        // (With our own driver no pipelines made when a program is linked,
+        // before it draws, for states it may never draw in: each costs a
+        // compile of its shaders on the processor, and one the driver
+        // refuses makes a program that does not link of a draw that is
+        // missing.)
         const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
+        const char* warmUp[] = { "warmUpPipelineCacheAtLink", nullptr };
         for (bool withHostMemory : { true, false }) {
-            const EGLAttrib attributes[] = {
+            Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
-                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
-                withHostMemory ? EGL_FEATURE_OVERRIDES_ENABLED_ANGLE : EGL_NONE, reinterpret_cast<EGLAttrib>(hostMemory),
-                EGL_NONE
+                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA
             };
-            EGLDisplay made = EGL_GetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes);
+            if (withHostMemory)
+                attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, reinterpret_cast<EGLAttrib>(hostMemory) });
+            if (mlxGPUDriverIsOurs())
+                attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, reinterpret_cast<EGLAttrib>(warmUp) });
+            attributes.append(EGL_NONE);
+            EGLDisplay made = EGL_GetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes.span().data());
             if (made == EGL_NO_DISPLAY)
                 continue;
             EGLint major = 0;
@@ -199,6 +217,10 @@ bool GraphicsContextGLANGLE::makeContextCurrent()
 
 void GraphicsContextGLANGLE::checkGPUStatus()
 {
+    // (The device lost: the page hears of it as webglcontextlost, and no
+    // context follows, createWebProcessGraphicsContextGL.)
+    if (mlxGPUGivenUp() && !m_contextLost)
+        forceContextLost();
 }
 
 void GraphicsContextGLANGLE::platformReleaseThreadResources()
@@ -207,6 +229,10 @@ void GraphicsContextGLANGLE::platformReleaseThreadResources()
 
 RefPtr<GraphicsContextGL> createWebProcessGraphicsContextGL(const GraphicsContextGLAttributes& attributes)
 {
+    // (A page is told that there is no WebGL, rather than given one on a
+    // GPU that draws wrong or is gone.)
+    if (mlxGPUGivenUp())
+        return nullptr;
     return GraphicsContextGLMlx::create(GraphicsContextGLAttributes { attributes });
 }
 

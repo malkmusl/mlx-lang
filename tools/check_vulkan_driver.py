@@ -18,11 +18,15 @@
 # and for stage (b) the files the section "Stage (b)" below names.
 #
 # Checked:
-#   1. every limit driver.mlx's `limits` writes is the value RADV's limits
-#      give it on this generation (GFX8, a Polaris 10: max_shared_size of
-#      GFX7 and later, the descriptor counts' formula worked out from the
-#      constants), and every limit RADV gives that driver.mlx leaves at 0 is
-#      one the stage says it leaves (the timestamps: none at this stage);
+#   1. no limit driver.mlx's `limits` writes says more than RADV's does on
+#      this generation (GFX8, a Polaris 10: max_shared_size of GFX7 and
+#      later, the descriptor counts' formula worked out from the
+#      constants): a largest is not larger, a least not smaller, a set of
+#      sample counts a part of RADV's, a range within RADV's, anything else
+#      the same; the least the Vulkan specification asks for (its table of
+#      required limits, REQUIRED below) is reached but where SMALLER says
+#      why not; and every limit RADV gives that driver.mlx leaves at 0 is
+#      one of a feature the driver has not (WITHOUT);
 #   2. `serves` takes exactly the device numbers amdgpu_drv.c lists as
 #      CHIP_POLARIS10 (not a range: the list has gaps);
 #   3. every opcode, register range, register, field, enumeration and
@@ -117,13 +121,26 @@ def radv_limits(mesa):
 def driver_limits():
     text = open(driver).read()
     body = re.search(r"fn limits\(into: \*vk.PhysicalDeviceLimits\) -> void \{(.*?)\n\}", text, re.S).group(1)
-    local = {"all": 0xFFFFFFFF, "samples": 0xF, "vk.FALSE": 0, "vk.TRUE": 1}
-    for m in re.finditer(r"const (\w+): u32 = (\w+)", body):
-        local[m.group(1)] = int(m.group(2), 0)
+    vulkan = os.path.dirname(driver)
+
+    def named(text):
+        """`module.NAME` of a file of the driver, a literal, or None."""
+        text = re.sub(r"^@intCast\(u32, (.*)\)$", r"\1", text.strip())
+        if text in ("vk.FALSE", "vk.TRUE", "vk.SAMPLE_COUNT_1_BIT"):
+            return 0 if text == "vk.FALSE" else 1
+        m = re.match(r"^([a-z]\w*)\.([A-Z0-9_]+)$", text)
+        if m:
+            source = open(os.path.join(vulkan, m.group(1) + ".mlx")).read()
+            return int(re.search(r"pub const %s: \w+ = (0x[0-9A-Fa-f]+|\d+)" % m.group(2), source).group(1), 0)
+        return float(text) if "." in text else int(text, 0)
+
+    local = {}
+    for m in re.finditer(r"const (\w+): u32 = (\S+)", body):
+        local[m.group(1)] = named(m.group(2))
     found = {}
-    for m in re.finditer(r"into\.\*\.(\w+)(?:\[(\d)\])? = (\S+)", body):
-        value = m.group(3)
-        number = local[value] if value in local else float(value) if "." in value else int(value, 0)
+    for m in re.finditer(r"into\.\*\.(\w+)(?:\[(\d)\])? = (.+)", body):
+        value = m.group(3).strip()
+        number = local[value] if value in local else named(value)
         if m.group(2) is None:
             found[m.group(1)] = number
         else:
@@ -134,27 +151,47 @@ def driver_limits():
     return found
 
 
-# The limits the stage gives otherwise, and why.
-OURS = {
-    # No timestamps at this stage: the queue family's valid bits are 0.
-    "timestampComputeAndGraphics": 0,
-    "timestampPeriod": 1.0,
-    # Stage (c)'s own: 16 vertex locations and bindings, offsets the typed
-    # fetch's field takes (the registry's least each), one viewport (no
-    # multiViewport), one sample.
-    "maxVertexInputAttributes": 16,
-    "maxVertexInputBindings": 16,
-    "maxVertexInputAttributeOffset": 2047,
-    "maxViewports": 1,
-    "framebufferColorSampleCounts": 1,
+# The least (or most) the specification's table "Required Limits" asks of
+# every implementation, of the limits a feature does not decide.
+REQUIRED = {
+    "maxImageDimension1D": 4096, "maxImageDimension2D": 4096, "maxImageDimension3D": 256, "maxImageDimensionCube": 4096, "maxImageArrayLayers": 256,
+    "maxTexelBufferElements": 65536, "maxUniformBufferRange": 16384, "maxStorageBufferRange": 2 ** 27, "maxPushConstantsSize": 128,
+    "maxMemoryAllocationCount": 4096, "maxSamplerAllocationCount": 4000, "bufferImageGranularity": 131072, "maxBoundDescriptorSets": 4,
+    "maxPerStageDescriptorSamplers": 16, "maxPerStageDescriptorUniformBuffers": 12, "maxPerStageDescriptorStorageBuffers": 4,
+    "maxPerStageDescriptorSampledImages": 16, "maxPerStageDescriptorStorageImages": 4, "maxPerStageDescriptorInputAttachments": 4,
+    "maxPerStageResources": 128, "maxDescriptorSetSamplers": 96, "maxDescriptorSetUniformBuffers": 72, "maxDescriptorSetUniformBuffersDynamic": 8,
+    "maxDescriptorSetStorageBuffers": 24, "maxDescriptorSetStorageBuffersDynamic": 4, "maxDescriptorSetSampledImages": 96,
+    "maxDescriptorSetStorageImages": 24, "maxDescriptorSetInputAttachments": 4, "maxVertexInputAttributes": 16, "maxVertexInputBindings": 16,
+    "maxVertexInputAttributeOffset": 2047, "maxVertexInputBindingStride": 2048, "maxVertexOutputComponents": 64, "maxFragmentInputComponents": 64,
+    "maxFragmentOutputAttachments": 4, "maxFragmentCombinedOutputResources": 4, "maxComputeSharedMemorySize": 16384,
+    "maxComputeWorkGroupInvocations": 128, "subPixelPrecisionBits": 4, "subTexelPrecisionBits": 4, "mipmapPrecisionBits": 4,
+    "maxDrawIndexedIndexValue": 2 ** 24 - 1, "maxDrawIndirectCount": 1, "maxSamplerLodBias": 2, "maxSamplerAnisotropy": 1, "maxViewports": 1,
+    "minMemoryMapAlignment": 64, "minTexelBufferOffsetAlignment": 256, "minUniformBufferOffsetAlignment": 256, "minStorageBufferOffsetAlignment": 256,
+    "minTexelOffset": -8, "maxTexelOffset": 7, "maxFramebufferWidth": 4096, "maxFramebufferHeight": 4096, "maxFramebufferLayers": 256,
+    "maxColorAttachments": 4, "maxSampleMaskWords": 1, "discreteQueuePriorities": 2, "nonCoherentAtomSize": 256,
 }
+# Those the driver says less of, and why.
+SMALLER = {
+    "maxDescriptorSetSamplers": "32 binding numbers a set (pipeline.mlx)",
+    "maxDescriptorSetUniformBuffers": "32 binding numbers a set",
+    "maxDescriptorSetSampledImages": "32 binding numbers a set",
+    "maxDescriptorSetStorageImages": "no storage images",
+}
+# Those that are less when smaller (RADV's is the least here).
+LEAST = {"minMemoryMapAlignment", "minTexelBufferOffsetAlignment", "minUniformBufferOffsetAlignment", "minStorageBufferOffsetAlignment", "bufferImageGranularity", "minTexelOffset", "nonCoherentAtomSize", "optimalBufferCopyOffsetAlignment", "optimalBufferCopyRowPitchAlignment"}
+SAMPLES = {"framebufferColorSampleCounts", "framebufferDepthSampleCounts", "framebufferStencilSampleCounts", "framebufferNoAttachmentsSampleCounts", "sampledImageColorSampleCounts", "sampledImageIntegerSampleCounts", "sampledImageDepthSampleCounts", "sampledImageStencilSampleCounts", "storageImageSampleCounts"}
+RANGES = {"pointSizeRange", "lineWidthRange", "viewportBoundsRange"}
+# No timestamps at this stage: the queue family's valid bits are 0.
+OURS = {"timestampComputeAndGraphics": 0, "timestampPeriod": 1.0}
+# RADV's of features the driver has not: 0, which the specification gives
+# then (tessellation, geometry, the clip distances, dual source blending,
+# gather and interpolation offsets, large points, wide lines).
+WITHOUT = {"maxTessellationGenerationLevel", "maxTessellationPatchSize", "maxTessellationControlPerVertexInputComponents", "maxTessellationControlPerVertexOutputComponents", "maxTessellationControlPerPatchOutputComponents", "maxTessellationControlTotalOutputComponents", "maxTessellationEvaluationInputComponents", "maxTessellationEvaluationOutputComponents", "maxGeometryShaderInvocations", "maxGeometryInputComponents", "maxGeometryOutputComponents", "maxGeometryOutputVertices", "maxGeometryTotalOutputComponents", "maxClipDistances", "maxCullDistances", "maxCombinedClipAndCullDistances", "minTexelGatherOffset", "maxTexelGatherOffset", "minInterpolationOffset", "maxInterpolationOffset", "subPixelInterpolationOffsetBits", "pointSizeGranularity", "lineWidthGranularity"}
 
 
 def check_limits(mesa):
-    radv, descriptors = radv_limits(mesa)
+    radv, _ = radv_limits(mesa)
     ours = driver_limits()
-    if descriptors != 8388606:
-        fail("radv_max_descriptor_set_size works out at %r, the driver writes 8388606" % descriptors)
     checked = 0
     for name, value in ours.items():
         if name in OURS:
@@ -168,20 +205,40 @@ def check_limits(mesa):
         if want is None or (isinstance(want, tuple) and None in want):
             fail("%s: RADV's value could not be worked out" % name)
             continue
-        if isinstance(want, tuple) or isinstance(value, tuple):
-            if tuple(float(x) for x in (want if isinstance(want, tuple) else (want,))) != tuple(float(x) for x in (value if isinstance(value, tuple) else (value,))):
-                fail("%s is %r, RADV's %r" % (name, value, want))
+        checked += 1
+        if name in SAMPLES:
+            if value & ~want or not value:
+                fail("%s is %r, not a part of RADV's %r" % (name, value, want))
+        elif name in RANGES:
+            if value[0] < want[0] or value[1] > want[1]:
+                fail("%s is %r, outside of RADV's %r" % (name, value, want))
+        elif isinstance(want, tuple) or isinstance(value, tuple):
+            if any(a > b for a, b in zip(value, want)):
+                fail("%s is %r, more than RADV's %r" % (name, value, want))
+        elif name in LEAST:
+            if value < want:
+                fail("%s is %r, less than RADV's %r" % (name, value, want))
+        elif name.startswith("max") or name.endswith("Bits") or name == "sparseAddressSpaceSize":
+            if value > want:
+                fail("%s is %r, more than RADV's %r" % (name, value, want))
         elif float(value) != float(want):
             fail("%s is %r, RADV's %r" % (name, value, want))
-        checked += 1
-    # Every limit RADV has: written by the driver (the sparse residency
-    # fields are VkPhysicalDeviceSparseProperties', not limits, and stay
-    # false: sparse binding is not offered).
+        if name in REQUIRED and name not in SMALLER:
+            least = REQUIRED[name]
+            if (value > least) if name in LEAST and name != "minMemoryMapAlignment" else (value < least):
+                fail("%s is %r, the specification asks for %r" % (name, value, least))
+    # Every limit RADV has: written by the driver, or one of a feature it
+    # has not (the sparse residency fields are VkPhysicalDeviceSparse
+    # Properties', not limits, and stay false: sparse binding is not
+    # offered).
     properties = {"apiVersion", "driverVersion", "vendorID", "deviceID", "deviceType", "sparseResidencyNonResidentStrict", "sparseResidencyStandard2DBlockShape", "sparseResidencyStandard3DBlockShape"}
-    missing = sorted(set(radv) - set(ours) - properties)
+    missing = sorted(set(radv) - set(ours) - properties - WITHOUT)
     if missing:
         fail("limits RADV gives that the driver does not write: %s" % ", ".join(missing))
-    ok("%d limits as RADV gives them on GFX8, the timestamps' two the stage's own" % checked)
+    unasked = sorted(set(REQUIRED) - set(ours))
+    if unasked:
+        fail("limits the specification asks for that the driver does not write: %s" % ", ".join(unasked))
+    ok("%d limits, none above what RADV gives on GFX8, the specification's least reached but by %d (32 binding numbers a set, no storage images)" % (checked, len(SMALLER)))
 
 
 def check_serves(linux):
@@ -412,7 +469,7 @@ def check_graphics(mesa, linux):
     hold("CB_COLOR_STRIDE", ours["CB_COLOR_STRIDE"], at["CB_COLOR1_BASE"] - at["CB_COLOR0_BASE"])
     hold("CP_COHER_CNTL__CB_DEST_BASE_ALL", ours["CP_COHER_CNTL__CB_DEST_BASE_ALL"], sum(mask("CP_COHER_CNTL", "CB%d_DEST_BASE_ENA" % k) for k in range(8)))
     # The enumerations' values by their names in gfx8.json.
-    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z", "Z_INVALID", "Z_32_FLOAT", "STENCIL_INVALID", "STENCIL_8", "STENCIL_KEEP", "STENCIL_ZERO", "STENCIL_REPLACE_TEST", "STENCIL_ADD_CLAMP", "STENCIL_SUB_CLAMP", "STENCIL_INVERT", "STENCIL_ADD_WRAP", "STENCIL_SUB_WRAP", "ARRAY_1D_TILED_THIN1", "COLOR_8", "COLOR_8_8", "SPI_SHADER_32_R", "DI_PT_TRIFAN", "IMG_DATA_FORMAT_8", "IMG_DATA_FORMAT_8_8", "IMG_DATA_FORMAT_32", "IMG_DATA_FORMAT_8_8_8_8", "IMG_NUM_FORMAT_UNORM", "IMG_NUM_FORMAT_UINT", "IMG_NUM_FORMAT_FLOAT", "SQ_RSRC_IMG_2D", "SQ_SEL_0", "SQ_SEL_1", "SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_XY_FILTER_POINT", "SQ_TEX_XY_FILTER_BILINEAR", "SQ_TEX_Z_FILTER_NONE", "SQ_TEX_Z_FILTER_POINT", "SQ_TEX_Z_FILTER_LINEAR", "SQ_TEX_BORDER_COLOR_TRANS_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_WHITE"):
+    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z", "Z_INVALID", "Z_32_FLOAT", "STENCIL_INVALID", "STENCIL_8", "STENCIL_KEEP", "STENCIL_ZERO", "STENCIL_REPLACE_TEST", "STENCIL_ADD_CLAMP", "STENCIL_SUB_CLAMP", "STENCIL_INVERT", "STENCIL_ADD_WRAP", "STENCIL_SUB_WRAP", "ARRAY_1D_TILED_THIN1", "COLOR_8", "COLOR_8_8", "SPI_SHADER_32_R", "DI_PT_TRIFAN", "BUF_DATA_FORMAT_8", "BUF_DATA_FORMAT_16", "BUF_DATA_FORMAT_8_8", "BUF_DATA_FORMAT_16_16", "BUF_DATA_FORMAT_2_10_10_10", "BUF_DATA_FORMAT_8_8_8_8", "BUF_DATA_FORMAT_16_16_16_16", "BUF_NUM_FORMAT_UNORM", "IMG_DATA_FORMAT_8", "IMG_DATA_FORMAT_8_8", "IMG_DATA_FORMAT_32", "IMG_DATA_FORMAT_8_8_8_8", "IMG_NUM_FORMAT_UNORM", "IMG_NUM_FORMAT_UINT", "IMG_NUM_FORMAT_FLOAT", "SQ_RSRC_IMG_2D", "SQ_SEL_0", "SQ_SEL_1", "SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_XY_FILTER_POINT", "SQ_TEX_XY_FILTER_BILINEAR", "SQ_TEX_Z_FILTER_NONE", "SQ_TEX_Z_FILTER_POINT", "SQ_TEX_Z_FILTER_LINEAR", "SQ_TEX_BORDER_COLOR_TRANS_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_WHITE"):
             found = enums.get(name, set())
             hold(name + " (gfx8.json)", ours[name] if len(found) <= 1 or ours[name] in found else None, next(iter(found)) if len(found) == 1 else (ours[name] if ours[name] in found else None))
     # RADV's own numbers (radv_emit_graphics and the pipeline's).
@@ -490,7 +547,7 @@ def check_graphics(mesa, linux):
     # ALIGNED, as Linux's Polaris 10 table's modearray[8].
     kernel = open(os.path.join(root, "projects", "brix", "kernel", "gpu_compute.mlx")).read()
     table = [int(x, 16) for x in re.search(r"pub const TILE_MODES = \[_\]usize\{([^}]*)\}", kernel).group(1).replace(" ", "").split(",")]
-    index = int(re.search(r"pub const LINEAR_TILE_MODE: u32 = (\d+)", open(os.path.join(vulkan, "image.mlx")).read()).group(1))
+    index = int(re.search(r"pub const LINEAR_TILE_MODE: u32 = (\d+)", open(os.path.join(vulkan, "tiling.mlx")).read()).group(1))
     hold("the kernel's TILE_MODES[%d] ARRAY_MODE" % index, (table[index] & ours["GB_TILE_MODE__ARRAY_MODE"]) >> 2, ours["ARRAY_LINEAR_ALIGNED"])
     gfx = open(os.path.join(linux, "drivers/gpu/drm/amd/amdgpu/gfx_v8_0.c")).read()
     polaris_table = gfx[gfx.index("case CHIP_POLARIS10:", gfx.index("gfx_v8_0_tiling_mode_table_init")):]
@@ -513,10 +570,15 @@ def check_graphics(mesa, linux):
     interleave_shift = int(masks["GB_ADDR_CONFIG__PIPE_INTERLEAVE_SIZE__SHIFT"], 0)
     interleave = 256 << ((config & interleave_mask) >> interleave_shift)
     hold("linear base alignment: the pipe interleave (%s)" % golden, image_constant("BASE_ALIGNMENT"), interleave if "*pBaseAlign     = m_pipeInterleaveBytes;" in eg else None)
-    pitch_align = max(8, 64 // 4) if "pitchAlign = Max(8u, 64 / BITS_TO_BYTES(bpp));" in si else None
-    hold("linear pitch alignment max(8, 64 / 4)", image_constant("PITCH_PIXELS"), pitch_align)
-    slice_align = max(64, interleave // 4) if "UINT_32 sliceAlignInPixel = pixelsPerPipeInterleave < 64 ? 64 : pixelsPerPipeInterleave;" in si and "pitch += pitchAlign;" in si else None
-    hold("linear slice alignment in pixels, the pitch grown", image_constant("SLICE_PIXELS"), slice_align)
+    # (an element of 1, 2 and 4 bytes: a pitch of 64, 32 and 16 of them, a
+    # slice of 256, 128 and 64)
+    pitch_rule = "pitchAlign = Max(8u, 64 / BITS_TO_BYTES(bpp));" in si
+    slice_rule = "UINT_32 sliceAlignInPixel = pixelsPerPipeInterleave < 64 ? 64 : pixelsPerPipeInterleave;" in si and "pitch += pitchAlign;" in si
+    for size in (1, 2, 4):
+        ours_pitch = max(image_constant("PITCH_BYTES") // size, image_constant("PITCH_LEAST"))
+        ours_slice = max(image_constant("SLICE_BYTES") // size, image_constant("SLICE_LEAST"))
+        hold("linear pitch alignment max(8, 64 / %d)" % size, ours_pitch, max(8, 64 // size) if pitch_rule else None)
+        hold("linear slice alignment in pixels of %d bytes, the pitch grown" % size, ours_slice, max(64, interleave // size) if slice_rule else None)
     # The edge rule: the clear state's PA_SC_EDGERULE.
     clear = open(os.path.join(root, "projects", "brix", "kernel", "gpu_clear_state.mlx")).read()
     firsts = [int(x, 16) for x in re.search(r"RUN_FIRST = \[_\]usize\{([^}]*)\}", clear).group(1).replace(" ", "").split(",")]
