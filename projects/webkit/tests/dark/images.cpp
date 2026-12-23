@@ -642,6 +642,68 @@ static void photos()
             expect(apart > 1.15f, "a black thing stands out", apart, 1.15);
         }
     }
+
+    // A cushion as white as the ground, a dark button in it and a shaded
+    // side: where it ends is hardly to be seen on the other. It is not cut
+    // out (no hole in it), and no glaring box either.
+    SkBitmap cushion;
+    cushion.allocPixels(SkImageInfo::MakeN32(240, 200, kOpaque_SkAlphaType));
+    for (int y = 0; y < 200; ++y) {
+        for (int x = 0; x < 240; ++x) {
+            float dx = (x - 119.5f) / 80, dy = (y - 99.5f) / 60;
+            float far = std::pow(dx * dx * dx * dx + dy * dy * dy * dy, 0.25f);
+            float value = far < 1 ? 255 - 60 * std::clamp((dx + dy) * far, 0.f, 1.f) - 18 * far * far * far * far : 255;
+            if (dx * dx + dy * dy < 0.012f)
+                value = 40;
+            int grey = static_cast<int>(value + 0.5f);
+            *cushion.getAddr32(x, y) = SkPreMultiplyColor(SkColorSetRGB(grey, grey, grey));
+        }
+    }
+    cushion.setImmutable();
+    auto white = judged("white-on-white", cushion.asImage(), { Kind::CutOut });
+    float corner = 1, inside = 100;
+    for (int x = 0; x < 240; ++x)
+        corner = std::max({ corner, contrast(white.at(x, 0), darkGround), contrast(white.at(x, 199), darkGround) });
+    for (int y = 0; y < 200; ++y)
+        corner = std::max({ corner, contrast(white.at(0, y), darkGround), contrast(white.at(239, y), darkGround) });
+    for (int x = 60; x < 180; ++x) {
+        if (std::abs(x - 120) > 12)
+            inside = std::min(inside, contrast(white.at(x, 99), darkGround));
+    }
+    expect(corner < 1.1f, "white on white: no box", corner, 1.1);
+    expect(inside > 5, "white on white: no hole in it", inside, 5);
+    expect(contrast(white.at(119, 99), white.at(119, 80)) > 5, "white on white: what is dark in it is seen", contrast(white.at(119, 99), white.at(119, 80)), 5);
+
+    // A loaf with a broad, faint shadow, all of it with a photo's grain.
+    SkBitmap loaf;
+    loaf.allocPixels(SkImageInfo::MakeN32(120, 90, kOpaque_SkAlphaType));
+    Chance chance { 5 };
+    for (int y = 0; y < 90; ++y) {
+        for (int x = 0; x < 120; ++x) {
+            float dx = (x - 60) / 40.f, dy = (y - 44) / 22.f;
+            float shadow = std::clamp(1 - std::sqrt((x - 60) * (x - 60) / 3000.f + (y - 70) * (y - 70) / 100.f), 0.f, 1.f);
+            int ground = static_cast<int>(255 - 60 * shadow + 0.5f);
+            SkColor color = SkColorSetRGB(ground, ground, ground);
+            if (dx * dx + dy * dy < 1) {
+                float shine = 1 - 0.5f * (dx * dx + dy * dy);
+                int grain = chance.below(17) - 8;
+                auto channel = [&](float value) { return std::clamp(static_cast<int>(value * shine) + grain, 0, 255); };
+                color = SkColorSetRGB(channel(214), channel(140), channel(70));
+            }
+            *loaf.getAddr32(x, y) = SkPreMultiplyColor(color);
+        }
+    }
+    loaf.setImmutable();
+    auto bread = judged("product-shadow", loaf.asImage(), { Kind::CutOut });
+    float lit = 1;
+    for (int y = 0; y < 90; ++y) {
+        for (int x = 0; x < 120; ++x) {
+            if (std::hypot((x - 60) / 44.f, (y - 44) / 26.f) > 1)
+                lit = std::max(lit, contrast(bread.at(x, y), darkGround));
+        }
+    }
+    expect(lit < 1.15f, "a faint shadow takes no light with it", lit, 1.15);
+    expect(bread.at(60, 44) == loaf.getColor(60, 44), "what throws it is as it was");
 }
 
 static void textures()

@@ -290,6 +290,9 @@ static MlxDarkNature natureOf(const MlxDarkLook& look, const MlxDarkPixels& pixe
         if (look.colors > 100 && look.colored > 0.1f && look.dark > 0.3f)
             return MlxDarkNature::Thing;
     }
+    // A white thing in soft greys, nothing dark in it but a button.
+    if (look.paperBorder > 0.85f && look.corner >= 3 && look.light > 0.6f && look.dark < 0.06f && look.colored < 0.1f && look.deep > 0.85f && look.shaded > 0.1f)
+        return MlxDarkNature::Thing;
     // Dark letters and thin lines, their shades only a JPEG's dirt.
     if (look.paperBorder > 0.85f && look.corner >= 3 && look.runs < 0.05f && look.edges > 0.25f
         && ((look.plain > 0.85f && std::max(look.dark, look.colored) > 0.45f) || (look.paperShare > 0.9f && look.colors < 40 && look.dark > 0.45f)))
@@ -1388,56 +1391,67 @@ static bool findHoles(const std::vector<Pixel>& pixels, int width, int height, u
     return !taken.empty();
 }
 
+// Of a thing's picture: the thing, the white round it, the shadow on that.
+enum : uint8_t { Thing = 0, White = 1, Shadow = 2 };
+
+static inline int least(const Pixel& p) { return std::min(p.r, std::min(p.g, p.b)); }
+static inline int most(const Pixel& p) { return std::max(p.r, std::max(p.g, p.b)); }
+
+// From the picture's edge inwards, and from what is White already: what is
+// within TOLERANCE of the paper, whose least channel is LOW.
+static void floodPaper(const std::vector<Pixel>& pixels, int width, int height, int low, int tolerance, std::vector<uint8_t>& ground)
+{
+    const size_t count = pixels.size();
+    std::vector<uint32_t> stack;
+    for (size_t i = 0; i < count; ++i) {
+        if (ground[i])
+            stack.push_back(static_cast<uint32_t>(i));
+    }
+    auto enter = [&](size_t i) {
+        if (ground[i] == Thing && least(pixels[i]) >= low - tolerance && most(pixels[i]) - least(pixels[i]) <= tolerance + 3) {
+            ground[i] = White;
+            stack.push_back(static_cast<uint32_t>(i));
+        }
+    };
+    for (int x = 0; x < width; ++x) {
+        enter(x);
+        enter(count - width + x);
+    }
+    for (int y = 0; y < height; ++y) {
+        enter(static_cast<size_t>(y) * width);
+        enter(static_cast<size_t>(y) * width + width - 1);
+    }
+    while (!stack.empty()) {
+        size_t i = stack.back();
+        stack.pop_back();
+        int x = static_cast<int>(i % width);
+        if (x > 0)
+            enter(i - 1);
+        if (x + 1 < width)
+            enter(i + 1);
+        if (i >= static_cast<size_t>(width))
+            enter(i - width);
+        if (i + width < count)
+            enter(i + width);
+    }
+}
+
 // The white around the thing found from the picture's edge inwards, with
 // the soft shadow that lies on it; true when the thing's outline is clear.
 static bool findGround(const std::vector<Pixel>& pixels, int width, int height, uint32_t paper, std::vector<uint8_t>& ground, bool& holes)
 {
     const size_t count = pixels.size();
     const int low = leastOf(paper);
-    enum : uint8_t { Thing = 0, White = 1, Shadow = 2 };
     ground.assign(count, Thing);
-    auto least = [&](size_t i) { return std::min(pixels[i].r, std::min(pixels[i].g, pixels[i].b)); };
-    auto most = [&](size_t i) { return std::max(pixels[i].r, std::max(pixels[i].g, pixels[i].b)); };
-    std::vector<uint32_t> stack;
+    auto least = [&](size_t i) { return WebCore::least(pixels[i]); };
+    auto most = [&](size_t i) { return WebCore::most(pixels[i]); };
     // First what is the paper's very white, then what is nearly: a JPEG's
     // dirt beside the thing.
-    auto flood = [&](int tolerance) {
-        auto enter = [&](size_t i) {
-            if (ground[i] == Thing && least(i) >= low - tolerance && most(i) - least(i) <= tolerance + 3) {
-                ground[i] = White;
-                stack.push_back(static_cast<uint32_t>(i));
-            }
-        };
-        for (int x = 0; x < width; ++x) {
-            enter(x);
-            enter(count - width + x);
-        }
-        for (int y = 0; y < height; ++y) {
-            enter(static_cast<size_t>(y) * width);
-            enter(static_cast<size_t>(y) * width + width - 1);
-        }
-        while (!stack.empty()) {
-            size_t i = stack.back();
-            stack.pop_back();
-            int x = static_cast<int>(i % width);
-            if (x > 0)
-                enter(i - 1);
-            if (x + 1 < width)
-                enter(i + 1);
-            if (i >= static_cast<size_t>(width))
-                enter(i - width);
-            if (i + width < count)
-                enter(i + width);
-        }
-    };
+    auto flood = [&](int tolerance) { floodPaper(pixels, width, height, low, tolerance, ground); };
     flood(3);
     if (holes)
         holes = findHoles(pixels, width, height, paper, ground, White);
     std::vector<uint8_t> certain(ground);
-    for (size_t i = 0; i < count; ++i) {
-        if (ground[i])
-            stack.push_back(static_cast<uint32_t>(i));
-    }
     flood(9);
     // (Where the second went further by more than such dirt does, it is in
     // something white: a mattress, a basin. That is not cut out.)
@@ -1459,7 +1473,8 @@ static bool findGround(const std::vector<Pixel>& pixels, int width, int height, 
                 clean += least(i) >= low - 1 && most(i) - least(i) <= 1;
             }
         }
-        if (clean * 40 < paperPixels * 39)
+        // (Of a small one some lies in what is certain.)
+        if (clean * 200 < paperPixels * (broad * 400 > count ? 195 : 191))
             return false;
         ground = certain;
     }
@@ -1564,6 +1579,130 @@ static bool findGround(const std::vector<Pixel>& pixels, int width, int height, 
 
 enum : uint8_t { Writing = 1, Rim = 2 };
 
+// A thing without a clear outline (white on white, glass, a mattress) is
+// not cut out: the whole picture stands in a pool of light that fades into
+// the page. It covers all between the thing's parts, along the rows and
+// down the columns, so a white that runs into the thing does it no harm.
+class Pool {
+public:
+    Pool(const std::vector<Pixel>& pixels, int width, int height, uint32_t paper)
+        : m_step(std::max(1, (std::max(width, height) + 159) / 160))
+        , m_across((width + m_step - 1) / m_step)
+        , m_down((height + m_step - 1) / m_step)
+    {
+        const int low = leastOf(paper);
+        std::vector<uint8_t> ground(pixels.size());
+        floodPaper(pixels, width, height, low, 14, ground);
+        std::vector<uint16_t> things(static_cast<size_t>(m_across) * m_down);
+        for (int y = 0; y < height; ++y) {
+            for (int x = 0; x < width; ++x) {
+                // (Dark, or with others round it: no speck of a JPEG's dirt.)
+                size_t i = static_cast<size_t>(y) * width + x;
+                if (ground[i])
+                    continue;
+                int beside = 5;
+                if (least(pixels[i]) >= low - 40) {
+                    beside = 0;
+                    for (int line = std::max(0, y - 1); line <= std::min(height - 1, y + 1); ++line) {
+                        for (int column = std::max(0, x - 1); column <= std::min(width - 1, x + 1); ++column)
+                            beside += !ground[static_cast<size_t>(line) * width + column];
+                    }
+                }
+                if (beside >= 5)
+                    ++things[static_cast<size_t>(y / m_step) * m_across + x / m_step];
+            }
+        }
+        std::vector<int> top(m_across, m_down), bottom(m_across, -1), left(m_down, m_across), right(m_down, -1);
+        for (int y = 0; y < m_down; ++y) {
+            for (int x = 0; x < m_across; ++x) {
+                if (things[static_cast<size_t>(y) * m_across + x] * 8 < m_step * m_step)
+                    continue;
+                top[x] = std::min(top[x], y);
+                bottom[x] = y;
+                left[y] = std::min(left[y], x);
+                right[y] = x;
+            }
+        }
+        std::vector<float> whole(things.size());
+        for (int y = 0; y < m_down; ++y) {
+            for (int x = 0; x < m_across; ++x)
+                whole[static_cast<size_t>(y) * m_across + x] = x >= left[y] && x <= right[y] && y >= top[x] && y <= bottom[x];
+        }
+        const int reach = std::max(1, std::min(m_across, m_down) / 8);
+        auto near = whole;
+        smooth(near, 1);
+        widen(whole, reach);
+        smooth(whole, reach);
+        smooth(whole, reach);
+        // The light ends before the picture does, but where the thing goes
+        // on to its edge.
+        m_light.resize(whole.size());
+        auto risen = [&](int at, int length) {
+            float t = std::min(1.f, (std::min(at, length - 1 - at) + 0.25f) / reach);
+            return t * t * (3 - 2 * t);
+        };
+        for (int y = 0; y < m_down; ++y) {
+            for (int x = 0; x < m_across; ++x) {
+                size_t i = static_cast<size_t>(y) * m_across + x;
+                m_light[i] = static_cast<uint8_t>(brightest * whole[i] * std::max(near[i], risen(x, m_across) * risen(y, m_down)) + 0.5f);
+            }
+        }
+    }
+
+    // The alpha to draw the pixel at X, Y with.
+    int at(int x, int y) const
+    {
+        int column = std::clamp((x * 2 + 1 - m_step) * 128 / m_step, 0, (m_across - 1) * 256);
+        int line = std::clamp((y * 2 + 1 - m_step) * 128 / m_step, 0, (m_down - 1) * 256);
+        const uint8_t* one = m_light.data() + static_cast<size_t>(line >> 8) * m_across + (column >> 8);
+        const uint8_t* other = (line >> 8) + 1 < m_down ? one + m_across : one;
+        int next = (column >> 8) + 1 < m_across;
+        column &= 255;
+        line &= 255;
+        return ((one[0] * (256 - column) + one[next] * column) * (256 - line) + (other[0] * (256 - column) + other[next] * column) * line) >> 16;
+    }
+
+private:
+    static constexpr float brightest = 196;
+
+    // The mean (or the most) of the cells within REACH, along both ways.
+    template<typename Each> static void along(std::vector<float>& cells, int across, int down, const Each& each)
+    {
+        std::vector<float> line(std::max(across, down));
+        for (int y = 0; y < down; ++y) {
+            std::copy_n(cells.data() + static_cast<size_t>(y) * across, across, line.data());
+            for (int x = 0; x < across; ++x)
+                cells[static_cast<size_t>(y) * across + x] = each(line.data(), x, across);
+        }
+        for (int x = 0; x < across; ++x) {
+            for (int y = 0; y < down; ++y)
+                line[y] = cells[static_cast<size_t>(y) * across + x];
+            for (int y = 0; y < down; ++y)
+                cells[static_cast<size_t>(y) * across + x] = each(line.data(), y, down);
+        }
+    }
+    void smooth(std::vector<float>& cells, int reach) const
+    {
+        along(cells, m_across, m_down, [reach](const float* line, int at, int length) {
+            float sum = 0;
+            for (int i = at - reach; i <= at + reach; ++i)
+                sum += line[std::clamp(i, 0, length - 1)];
+            return sum / (2 * reach + 1);
+        });
+    }
+    void widen(std::vector<float>& cells, int reach) const
+    {
+        along(cells, m_across, m_down, [reach](const float* line, int at, int length) {
+            return *std::max_element(line + std::max(0, at - reach), line + std::min(length, at + reach + 1));
+        });
+    }
+
+    int m_step;
+    int m_across;
+    int m_down;
+    std::vector<uint8_t> m_light;
+};
+
 // The writing beside a thing (a chart's numbers, a caption): many small
 // dark parts without a colour. It turns as a drawing's.
 static void findWriting(const std::vector<Pixel>& pixels, int width, int height, const std::vector<uint8_t>& ground, std::vector<uint8_t>& kinds)
@@ -1664,11 +1803,23 @@ static void cookThing(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, 
             ground.swap(whole);
         found = foundWhole;
     }
-    std::vector<uint8_t> kinds;
-    if (found) {
-        findWriting(pixels, width, height, ground, kinds);
-        findRim(width, height, ground, kinds);
+    if (!found) {
+        const Pool pool(pixels, width, height, recipe.paper);
+        for (int y = 0; y < height; ++y) {
+            uint32_t* to = result + static_cast<size_t>(y) * stride;
+            for (int x = 0; x < width; ++x) {
+                const Pixel& p = pixels[static_cast<size_t>(y) * width + x];
+                int alpha = pool.at(x, y);
+                if (!source.opaque)
+                    alpha = alpha * channelsOf(source.words[static_cast<size_t>(y) * source.stride + x], source.swapped).a / 255;
+                to[x] = swappedIf(premultiplied(static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b, alpha), source.swapped);
+            }
+        }
+        return;
     }
+    std::vector<uint8_t> kinds;
+    findWriting(pixels, width, height, ground, kinds);
+    findRim(width, height, ground, kinds);
     const int low = leastOf(recipe.paper) - 4;
     for (int y = 0; y < height; ++y) {
         uint32_t* to = result + static_cast<size_t>(y) * stride;
@@ -1676,14 +1827,6 @@ static void cookThing(const MlxDarkPixels& source, const MlxDarkRecipe& recipe, 
             size_t i = static_cast<size_t>(y) * width + x;
             const Pixel& p = pixels[i];
             uint32_t rgb = static_cast<uint32_t>(p.r) << 16 | p.g << 8 | p.b;
-            if (!found) {
-                // No clear outline: the whole a good deal darker.
-                int alpha = 184;
-                if (!source.opaque)
-                    alpha = alpha * channelsOf(source.words[static_cast<size_t>(y) * source.stride + x], source.swapped).a / 255;
-                to[x] = swappedIf(premultiplied(rgb, alpha), source.swapped);
-                continue;
-            }
             if (kinds[i] & Writing) {
                 to[x] = swappedIf(turned(p.r, p.g, p.b), source.swapped);
                 continue;
