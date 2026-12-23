@@ -116,10 +116,9 @@ decryption by the CRT, key generation; test 384), `crypto/ecc.mlx`
 (X25519, Ed25519). All of it is in Mlx; what takes the time (products
 modulo a number, AES, GHASH, ChaCha20, Poly1305, SHA-1/2) is on x86-64
 in the processor's own instructions as well, chosen when the program runs
-by what the processor has: `crypto/machine.mlx`, which calls the machine
-code `tools/crypto/generate.py` wrote into `crypto/x86_64/` from
-`tools/crypto/*.s` where it lies among the program's literals. Test 840
-compares the two; `tools/check_crypto.sh` compares both with OpenSSL and,
+by what the processor has (`crypto/machine.mlx`): the functions of
+`crypto/x86_64/`, whose text is `@asm` (docs/reference/assembly.md). Test
+840 compares the two; `tools/check_crypto.sh` compares both with OpenSSL and,
 given them, Project Wycheproof's vectors. `asn1.mlx` (`std.asn1`) reads DER; `x509.mlx` (`std.x509`)
 parses certificates, verifies chains against a trust store (the system's
 CA bundle) and hostnames (RFC 6125), and asks a fetcher its caller

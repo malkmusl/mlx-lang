@@ -1,79 +1,23 @@
 #!/usr/bin/env python3
-"""Writes std.crypto's machine code and its tables of points.
+"""Writes std.crypto's tables of points.
 
-    python3 tools/crypto/generate.py            writes the files
-    python3 tools/crypto/generate.py --check    says which are not what
-                                                the sources give (exit 1)
-
-std/src/crypto/x86_64/NAME.mlx has the bytes of tools/crypto/NAME.s as a
-string literal and each function's offset in it. Mlx keeps its string
-literals with a program's code, in memory that may be read and run but
-not written, in every kind of file it writes, so the functions
-are called where they lie (std.crypto.machine): nothing is mapped, copied
-or made executable while a program runs. The sources are assembled with GNU as
-when they change, not when anything is built.
+    python3 tools/crypto/generate.py            writes the file
+    python3 tools/crypto/generate.py --check    says whether it is not what
+                                                is computed here (exit 1)
 
 std/src/crypto/points.mlx has multiples of the generators of P-256, P-384
-and Ed25519, computed here from the curves' parameters.
+and Ed25519, computed from the curves' parameters.
 """
 import os
-import subprocess
 import sys
-import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CRYPTO = os.path.join(HERE, "..", "..", "std", "src", "crypto")
-SOURCES = ["cpu"]
+TARGET = os.path.normpath(os.path.join(HERE, "..", "..", "std", "src", "crypto", "points.mlx"))
 
 
 def literal(data):
     return '"' + "".join("\\x%02x" % byte for byte in data) + '"'
 
-
-def assembled(name):
-    """The text section of NAME.s and its functions' offsets."""
-    source = os.path.join(HERE, name + ".s")
-    with tempfile.TemporaryDirectory() as work:
-        obj = os.path.join(work, "code.o")
-        binary = os.path.join(work, "code.bin")
-        subprocess.run(["as", "--64", "-o", obj, source], check=True)
-        relocations = subprocess.run(["objdump", "-r", obj], check=True, capture_output=True, text=True).stdout
-        if "R_X86_64" in relocations:
-            sys.exit(name + ".s refers to something outside it")
-        subprocess.run(["objcopy", "-O", "binary", "--only-section=.text", obj, binary], check=True)
-        with open(binary, "rb") as file:
-            code = file.read()
-        listing = subprocess.run(["nm", "--defined-only", obj], check=True, capture_output=True, text=True).stdout
-    functions = []
-    for line in listing.splitlines():
-        address, kind, symbol = line.split()
-        if kind == "T":
-            functions.append((int(address, 16), symbol))
-        elif kind not in "ta":
-            sys.exit(name + ".s has a section besides its text")
-    return code, sorted(functions)
-
-
-def code_module(name):
-    code, functions = assembled(name)
-    lines = [
-        "// The machine code of tools/crypto/%s.s (which says what each function" % name,
-        "// does) by tools/crypto/generate.py; do not edit by hand. A constant is",
-        "// its function's offset in code() (std.crypto.machine).",
-        "",
-        "const CODE = " + literal(code),
-        "",
-        "// (A literal is in the program once for every place that names it: this",
-        "// is the only one.)",
-        "pub noinline fn code() -> [*]const u8 { return CODE.pointer }",
-        "",
-    ]
-    for offset, symbol in functions:
-        lines.append("pub const %s: usize = %d" % (symbol, offset))
-    return "\n".join(lines) + "\n"
-
-
-# --- The tables of points -------------------------------------------------
 
 P256 = 2**256 - 2**224 + 2**192 + 2**96 - 1
 P384 = 2**384 - 2**128 - 2**96 + 2**32 - 1
@@ -167,25 +111,16 @@ def main():
     check = sys.argv[1:] == ["--check"]
     if sys.argv[1:] and not check:
         sys.exit(__doc__)
-    modules = {os.path.join("x86_64", name + ".mlx"): code_module(name) for name in SOURCES}
-    modules["points.mlx"] = points_module()
-    stale = 0
-    for path, text in modules.items():
-        target = os.path.normpath(os.path.join(CRYPTO, path))
-        if check:
-            try:
-                with open(target) as file:
-                    same = file.read() == text
-            except FileNotFoundError:
-                same = False
-            if not same:
-                print("not what tools/crypto gives: " + os.path.relpath(target))
-                stale += 1
-        else:
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "w") as file:
-                file.write(text)
-    return 1 if stale else 0
+    text = points_module()
+    if not check:
+        with open(TARGET, "w") as file:
+            file.write(text)
+        return 0
+    with open(TARGET) as file:
+        if file.read() == text:
+            return 0
+    print("not what tools/crypto/generate.py computes: " + os.path.relpath(TARGET))
+    return 1
 
 
 if __name__ == "__main__":
