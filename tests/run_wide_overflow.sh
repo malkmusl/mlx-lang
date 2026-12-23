@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Checked arithmetic on integers of 64 bits and wider under --wide-overflow (spec
-# operators.xml, Arithmetic; compiler/selfhost/ir/lower.mlx,
+# Checked arithmetic on integers of 64 bits and wider, and --wide-overflow
+# (spec operators.xml, Arithmetic; compiler/selfhost/ir/lower.mlx,
 # emitArithmeticPolicy): tests/791_wide_overflow_runtime.mlx's values in
 # range in every mode and at every optimization level, and each of its
 # overflowing cases run as a program of its own:
-#   --wide-overflow=trap   the trap ends it (status 132: SIGILL),
-#   --wide-overflow=wrap   (the default) it wraps and exits 0, but for the
-#                          signed smallest value / -1, which the processor
+#   no option              the trap ends it (status 132: SIGILL), the
+#                          compiler's default on x86_64,
+#   --wide-overflow=trap   the same, said,
+#   --wide-overflow=wrap   it wraps and exits 0, but for the signed
+#                          smallest value / -1, which the processor
 #                          faults on (136: SIGFPE),
 #   --safety=off           as wrap, whatever --wide-overflow says.
-# x86_64 only: the AArch64 backend has no wide checks (the compiler
-# refuses the option there, which is checked too).
+# x86_64 only: the AArch64 backend has no wide checks (there the default
+# is wrap and the compiler refuses trap and report, which is checked too).
 #
 #   tests/run_wide_overflow.sh [compiler]
 set -euo pipefail
@@ -62,17 +64,20 @@ run() {
     fi
 }
 
-run "the default" 0
+run "the default" 132
+run "the default -O0" 132 -O0
 run "--wide-overflow=wrap" 0 --wide-overflow=wrap
 for level in -O0 -O1 -O2 -O3; do
     run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
 done
 run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
+run "--safety=off" 0 --safety=off
 
 # Integers wider than a word (u128, i128, u100, i72): the same check,
 # worked out in the lowering (compiler/selfhost/ir/lowering/wide.mlx).
 test=793_wider_overflow_runtime
-run "the default" 0
+run "the default" 132
+run "--wide-overflow=wrap" 0 --wide-overflow=wrap
 for level in -O0 -O2; do
     run "--wide-overflow=trap $level" 132 --wide-overflow=trap "$level"
 done
@@ -84,7 +89,7 @@ run "--wide-overflow=trap --safety=off" 0 --wide-overflow=trap --safety=off
 test=792_wide_overflow_proven_runtime
 expected=$(sed -n 's|^// PROVEN-CHECKS: ||p' "tests/$test.mlx")
 for level in -O0 -O2; do
-    proven=$("$compiler" --wide-overflow=trap "$level" "tests/$test.mlx" -o "$work/program" 2>&1 | sed -n 's|.*64-bit overflow checks proven unneeded: ||p')
+    proven=$("$compiler" "$level" "tests/$test.mlx" -o "$work/program" 2>&1 | sed -n 's|.*64-bit overflow checks proven unneeded: ||p')
     if [[ "$proven" == "$expected" ]]; then
         echo "ok   $test $level: the compiler took out the $proven checks that cannot fire"
     else
@@ -92,8 +97,8 @@ for level in -O0 -O2; do
     fi
 done
 # (Not run unchecked: a neighbour that wraps is a loop without end.)
-run "--wide-overflow=trap" 132 --wide-overflow=trap
-run "--wide-overflow=trap -O0" 132 --wide-overflow=trap -O0
+run "the default" 132
+run "the default -O0" 132 -O0
 test=791_wide_overflow_runtime
 
 status=0
@@ -112,9 +117,20 @@ else
     fail "--wide-overflow=trap was taken for AArch64"
 fi
 if "$compiler" --quiet --target=aarch64-linux "tests/$test.mlx" -o "$work/program"; then
-    echo "ok   the test compiles for AArch64 (not run here)"
+    echo "ok   the test compiles for AArch64, whose default is wrap (not run here)"
 else
     fail "did not compile for AArch64"
+fi
+
+# The nine operations that wrapped before the compiler had the check, each
+# in a child the trap ends (tests/684_wide_checked_traps_runtime.mlx).
+test=684_wide_checked_traps_runtime
+status=0
+"$compiler" --quiet "tests/$test.mlx" -o "$work/program" && { "$work/program" > /dev/null 2>&1 || status=$?; }
+if [[ $status -eq 13 ]]; then
+    echo "ok   $test: every case traps with no option"
+else
+    fail "check $status"
 fi
 
 if [[ $failures -ne 0 ]]; then
