@@ -453,18 +453,19 @@ phase_usb() {
     # Two outputs in one machine: main.mlx looks for USB's devices before
     # it starts the output that plays to nobody, so the card has the
     # lower number. A second of 1000 Hz into the card while two seconds of
-    # 440 Hz go to nobody, both started by one line so that they do play at
-    # the same time. Only the first is in what the card was sent: the file
-    # holds one second, and the other tone is twice as long.
+    # 440 Hz go to nobody. The long one is started first, in the background,
+    # and the short one ends first: they played at the same time. Only the
+    # short one is in what the card was sent.
     usb_card usb-two -device edu
     wait_for "^sound: $node\$"
     wait_for '^sound: /devices/sound/1 (none), 48000 Hz, 2 channels, 16 bits$'
     echo "ok   usb: with the card and QEMU's edu device the kernel has two outputs: /devices/sound/0 the card (USB is looked at first), /devices/sound/1 (none)"
-    type_line 'sound-tone 0 1000 1000 & sound-tone 1 440 2000; echo "nobody $?"; wait $!; echo "card $?"'
+    type_line 'sound-tone 1 440 2000 & sound-tone 0 1000 1000; echo "card $?"; wait $!; echo "nobody $?"'
     wait_for '^sound-tone: 48000 frames, 0 underruns$'
     wait_for '^sound-tone: 96000 frames, 0 underruns$'
     wait_for '^nobody 0$'
     wait_for '^card 0$'
+    [[ $(output | grep -o '^sound-tone: [0-9]* frames' | tr -dc '0-9\n' | tr '\n' ' ') == '48000 96000 ' ]] || fail "the tone of 1 s did not end before the one of 2 s started ahead of it: they did not play at the same time"
     echo "ok   usb: 1 s of 1000 Hz through the card while 2 s of 440 Hz play to nobody: 48000 and 96000 frames played, 0 underruns each"
     usb_boot_ends "two outputs"
     heard usb-two 1000 1000
@@ -487,7 +488,9 @@ phase_usb() {
 
     # A controller that raises no interrupt (no MSI, no MSI-X): the
     # driver looks at it on the timer tick, a hundred times a second, and
-    # keeps 24 packets queued ahead of the card instead of 8.
+    # keeps 24 packets queued ahead of the card instead of 8. (A stream
+    # that begins before it has the frames for them has a hole at its start
+    # in two tones of a hundred only: test 903 is what holds that.)
     usb_card usb-polled -global qemu-xhci.msi=off -global qemu-xhci.msix=off
     wait_for '^usb: xHCI [0-9]* ports, context size [0-9]*, polled$'
     wait_for "$driver"
