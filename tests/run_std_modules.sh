@@ -133,7 +133,7 @@
 #                                       values and coefficients past their
 #                                       ranges
 #   tests/937_h264_samples_runtime.mlx  std.h264.samples: the SSE2 texts of
-#                                       prediction and deblocking against
+#                                       prediction, transform and deblocking against
 #                                       the loops in Mlx
 #   tests/937_video_shared_workers_runtime.mlx  std.codec_workers: three
 #                                       videos of both codecs on two workers,
@@ -1001,7 +1001,7 @@ run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames
 run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
 run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
 run 936_video_header_limits_runtime "H.264 and H.265 parameter sets, slice headers, coefficients and vectors past their ranges, 2^31 and 2^32 - 2 among them, refused; the last values that are allowed taken"
-run 937_h264_samples_runtime "std.h264.samples by its SSE2 texts and by its loops in Mlx, sample for sample: copies, means, luma at the sixteen quarter positions and chroma at the sixty-four eighths of every block width, weighted prediction, the deblocking of edges along rows and down columns with every alpha, beta and tC0"
+run 937_h264_samples_runtime "std.h264.samples by its SSE2 texts and by its loops in Mlx, sample for sample: copies, means, luma at the sixteen quarter positions and chroma at the sixty-four eighths of every block width, weighted prediction, the 4x4 transform, the deblocking of edges along rows and down columns with every alpha, beta and tC0"
 run 937_video_shared_workers_runtime "two H.264 videos (Main and High profile) and an H.265 one on one crew of two workers, a picture of each in turn: each bit-exact, no more pictures waiting and frames held than playing needs, half the motion data of before, all given back, nothing taken from the value arena; streams without their first and other pictures come to their end; pictures that are no reference left without their loop filter change no other; a picture converted to BGRA whole and divided by 2 to 8 alike by SSE2 and by the loops in Mlx, whole as gvideo.convertI420; an MP4 track moved on to a later key picture, never back"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
