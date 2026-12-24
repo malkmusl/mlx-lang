@@ -135,7 +135,7 @@ LC_ALL=C grep -qaF 'share/apps/Voyager.app/voyager' "$image" || { echo "FAIL $im
 # there that is newer than it. (Whole projects, not the parts a program is
 # known to import: one file too many costs the question to the build, one
 # too few a PASS on an old image.)
-image_sources=(projects/brix projects/init projects/desktop projects/shell projects/voyager projects/webkit compiler/libc std build.mlx)
+image_sources=(projects/brix projects/init projects/desktop projects/shell projects/voyager projects/webkit compiler/libc compiler/libcpp compiler/cc std build.mlx)
 newer_source() {
     find "${image_sources[@]}" \( -path projects/webkit/upstream -o -path projects/brix/screenshots -o -name tests \) -prune -o -type f ! -name '*.md' -newer "$image" -print -quit
 }
@@ -146,7 +146,7 @@ if [[ -n $newer ]]; then
     # what the build would do says it, in about a minute. The compiler
     # itself, not ./mlx, which would make a compiler first.)
     asked=$(mlx-out/bin/compiler/mlx4 build brix.img --dry-run 2>&1 | tail -n 1 || true)
-    [[ $asked == "mlx build: all "*" steps current "* ]] || { echo "FAIL $image, of $image_date, is not this tree's: $newer is newer, and the build has work to do for it: ./mlx build brix" >&2; exit 1; }
+    [[ $asked == "mlx build: all "*" steps current "* ]] || { echo "FAIL $image, of $image_date, is not this tree's: $newer is newer, and the build does not call it current (${asked:-it said nothing}): ./mlx build brix" >&2; exit 1; }
 fi
 [[ -f $tests/tone.html && -f $tests/tone.mp4 ]] || { echo "FAIL no $tests/tone.html with its tone.mp4" >&2; exit 1; }
 
