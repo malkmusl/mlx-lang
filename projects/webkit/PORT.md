@@ -2557,6 +2557,13 @@ The first launcher start opened two windows: the launcher's key repeat
 key while its own start of Voyager waited for the kernel, and repeated
 it; the delay now counts from the end of the press's work.
 
+Sound: the media engine plays through std.audio as on Linux, a stream on
+the MLX Audio (resonance) that the session's own bus starts, which plays
+its mix to the kernel's sound output (/devices/sound/N), all without the
+Linux layer. tools/check_brix_voyager_sound.sh shows it in QEMU, in a
+person's session: a video of four seconds plays (tests/tone.html), and
+its 440 Hz are in what a USB sound card got.
+
 AVX: JavaScriptCore uses AVX where CPUID's AVX bit says so, without
 looking at OSXSAVE (MacroAssemblerX86_64::collectCPUFeatures), and
 YARR's SIMD searches are AVX. While brixOS's kernel kept a thread's SSE
