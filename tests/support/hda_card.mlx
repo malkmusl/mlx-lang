@@ -123,8 +123,25 @@ pub var fifoNever = false
 // The immediate command's status says busy and the register takes no
 // verb (a command before it that no codec answered).
 pub var busy = false
-// The codec is at address 0 (without: nothing wakes after the reset).
+// The codec is at address 0 (without: nothing wakes after the reset);
+// the addresses where the same codec wakes besides, a bit each.
 pub var codecThere = true
+pub var others: usize = 0
+// A verb (without the codec's address) that no codec ever answers; none
+// of them is answered.
+pub var unanswered: u32 = 0xFFFFFFFF
+pub var mute = false
+// How many frames the card plays behind the position it says: it has
+// read them, and what it has read and not played is lost when the
+// stream is told to stop or reset (QEMU's intel-hda does that, 21 to 40
+// milliseconds of it; a controller has a FIFO there).
+pub var depth: usize = 0
+pub const MOST_DEPTH: usize = 4096
+// Where the card finds the frames of memory: 0 for the addresses the
+// kernel has for them (all above 2^40 in a test built for the host),
+// else the address of the first of them, the others after it
+// (hda.Wire's `bus`).
+pub var window: usize = 0
 // How often the function group still says D3 when asked for its power
 // state.
 pub var sleepy: usize = 0
@@ -146,11 +163,19 @@ pub var verbCount: usize = 0
 // immediate command's status (never forgotten); and how often the card
 // was sent to a page the driver does not hold (never forgotten).
 pub var resets: [STREAMS]usize = undefined
+// What each stream really played (`play`): how many frames that were
+// not silence, the last one's word, how many of them did not follow the
+// one before (its word is one more: the test's writer counts its
+// frames), and the silent frames since the last.
+pub var heard: [STREAMS]usize = undefined
+pub var heardLast: [STREAMS]usize = undefined
+pub var heardWrong: [STREAMS]usize = undefined
+pub var heardSilence: [STREAMS]usize = undefined
 pub var statusReads: usize = 0
 pub var strays: usize = 0
 
 // The codec.
-pub const MOST_WIDGETS: usize = 16
+pub const MOST_WIDGETS: usize = 80
 pub var vendor: u32 = 0
 pub var revision: u32 = 0
 pub var widgets: [MOST_WIDGETS]codecs.Widget = undefined
@@ -163,6 +188,15 @@ var registers: [ROOM]u8 = undefined
 // being played.
 var responses: usize = 0
 var playing: [STREAMS]usize = undefined
+// How far into that entry a stream is (`play`), and the frames it has
+// read and not played yet: a ring, the oldest at `queued`.
+var within: [STREAMS]usize = undefined
+var queue: [STREAMS][MOST_DEPTH]u32 = undefined
+var queued: [STREAMS]usize = undefined
+var queueCount: [STREAMS]usize = undefined
+// From now on every frame lies where a controller of 32 bits does not
+// reach (`narrowed`).
+var beyond = false
 
 fn get(offset: usize, width: usize) -> usize {
     var value: usize = 0
@@ -186,14 +220,22 @@ fn set(offset: usize, width: usize, value: usize) -> void {
 pub fn register(offset: usize, width: usize) -> usize { return look(BASE + offset, width) }
 pub fn stream(index: usize, offset: usize, width: usize) -> usize { return register(SD + SD_EACH * index + offset, width) }
 
-// The bytes at a physical address the driver named; a stray, and null,
-// when the driver does not hold that page.
+// Where the card finds the frame at `frame` (hda.Wire's `bus`).
+fn bus(frame: usize) -> usize {
+    const there = if window == 0 { frame } else { frame - memory.allFrames().*.spans[0].start + window }
+    return if beyond { there | (1 << 45) } else { there }
+}
+
+// The bytes at an address the driver named; a stray, and null, when the
+// driver does not hold that page.
 fn reach(address: usize) -> ?[*]u8 {
-    if address < 4096 || memory.allFrames().holderCount(address) == 0 {
+    const pool = memory.allFrames().*.spans[0]
+    const frame = if window == 0 { address } else { address -% window +% pool.start }
+    if address < 4096 || frame < pool.start || frame >= pool.end || memory.allFrames().holderCount(frame) == 0 {
         strays += 1
         return null
     }
-    return device_memory.bytesAt(address)
+    return device_memory.bytesAt(frame)
 }
 
 fn word(address: usize) -> usize {
@@ -291,6 +333,29 @@ pub fn radeon(itsRevision: u32) -> void {
     }
 }
 
+// A codec with more than the driver keeps: `pins` digital outputs as the
+// Radeon's (a converter and a pin each), then `more` widgets that are
+// neither (mixers with nothing before them).
+pub fn crowd(itsPins: usize, more: usize) -> void {
+    vendor = 0x7AB1E002
+    revision = 0x00100001
+    widgetCount = 0
+    var n: usize = 0
+    while n < itsPins {
+        const converter = @intCast(u8, 2 + 2 * n)
+        var from: [1]u8 = undefined
+        from[0] = converter
+        add(widget(converter, RADEON_CONVERTER, 0, 0, ""), 0, 0)
+        add(widget(converter + 1, RADEON_PIN, RADEON_PIN_CAPS, RADEON_CONFIG, from[0..1]), 0, 0)
+        n += 1
+    }
+    n = 0
+    while n < more {
+        add(widget(@intCast(u8, 2 + widgetCount), 0x00200001, 0, 0, ""), 0, 0)
+        n += 1
+    }
+}
+
 // What the codec answers to a verb (the word without the codec's
 // address).
 fn answer(verb: usize) -> usize {
@@ -344,12 +409,15 @@ fn answer(verb: usize) -> usize {
     return 0
 }
 
-// A verb reaches the link: kept, and answered when it is for the codec
+// The addresses where a codec is.
+fn wakes() -> usize { return if codecThere { others | 0x1 } else { 0 } }
+
+// A verb reaches the link: kept, and answered when it is for a codec
 // that is there; whether it was.
 fn command(verb: usize, into: *usize) -> bool {
     if verbCount < VERBS { verbs[verbCount] = @intCast(u32, verb & 0xFFFFFFFF) }
     verbCount += 1
-    if !codecThere || verb >> 28 != 0 { return false }
+    if wakes() & (@intCast(usize, 1) << @intCast(u6, verb >> 28)) == 0 || mute || verb & 0x0FFFFFFF == @intCast(usize, unanswered) { return false }
     into.* = answer(verb & 0x0FFFFFFF)
     return true
 }
@@ -377,7 +445,8 @@ fn run() -> void {
         const base = get(CORBLBASE, 4) | (get(CORBLBASE + 4, 4) << 32)
         set(CORBRP, 2, at)
         var response: usize = 0
-        if command(word(base + at * 4), &response) && !deaf { respond(response, 0) }
+        const verb = word(base + at * 4)
+        if command(verb, &response) && !deaf { respond(response, verb >> 28) }
     }
 }
 
@@ -438,7 +507,7 @@ fn write(address: usize, width: usize, value: usize) -> void {
         const was = get(GCTL, 4)
         set(GCTL, width, if stuck { value & ~@intCast(usize, 0x1) } else { value })
         // Out of the reset: the codec says it is there.
-        if was & 0x1 == 0 && get(GCTL, 4) & 0x1 != 0 && codecThere { set(STATESTS, 2, get(STATESTS, 2) | 0x1) }
+        if was & 0x1 == 0 && get(GCTL, 4) & 0x1 != 0 { set(STATESTS, 2, get(STATESTS, 2) | wakes()) }
         return
     }
     if offset == STATESTS {
@@ -512,6 +581,9 @@ fn write(address: usize, width: usize, value: usize) -> void {
             } else if get(at + SD_CTL, 1) & 0x2 == 0 {
                 registers[at + SD_STS] = registers[at + SD_STS] & 0xDF
             }
+            // Told to stop or to reset: what it read and did not play is
+            // lost.
+            if get(at + SD_CTL, 1) & 0x2 == 0 || get(at + SD_CTL, 1) & 0x1 != 0 { queueCount[index] = 0 }
             if was & 0x1 == 0 && get(at + SD_CTL, 1) & 0x1 != 0 {
                 // Into its reset: every register of the stream as after
                 // the controller's own.
@@ -522,6 +594,7 @@ fn write(address: usize, width: usize, value: usize) -> void {
                 }
                 registers[at] = 0x1
                 playing[index] = 0
+                within[index] = 0
                 resets[index] += 1
             }
             return
@@ -536,14 +609,12 @@ fn write(address: usize, width: usize, value: usize) -> void {
 }
 
 // The card as the driver reaches it.
-pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write } }
+pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write, .bus = bus } }
 
-// From now on the controller says that it takes addresses of 32 bits.
-// (No controller changes what it says of itself. A test built for the
-// host has no frame below 4 GiB to give: a controller of 32 bits is
-// refused there before it is driven, and only one that says so later
-// is a controller that came up and then reaches no frame.)
-pub fn narrowed() -> void { set(GCAP, 2, get(GCAP, 2) & ~@intCast(usize, 0x1)) }
+// From now on the card finds every further frame above 4 GiB (and above
+// 2^40): memory below is out. What it was given before stays where it
+// is.
+pub fn narrowed() -> void { beyond = true }
 
 // The controller as after power-on (in its reset, nothing pending), the
 // writes and verbs it saw forgotten. The codec's widgets and what the
@@ -561,8 +632,16 @@ pub fn reset() -> void {
     while k < STREAMS {
         resets[k] = 0
         playing[k] = 0
+        within[k] = 0
+        queueCount[k] = 0
+        queued[k] = 0
+        heard[k] = 0
+        heardLast[k] = 0
+        heardWrong[k] = 0
+        heardSilence[k] = 0
         k += 1
     }
+    beyond = false
     responses = 0
     written = 0
     verbCount = 0
@@ -608,6 +687,63 @@ pub fn complete(index: usize) -> bool {
     }
     set(at + SD_LPIB, 4, position)
     if entryInterrupts(index, entry) { set(at + SD_STS, 1, get(at + SD_STS, 1) | 0x4) }
+    return true
+}
+
+// A frame played.
+fn hear(index: usize, frame: u32) -> void {
+    const number = @intCast(usize, frame)
+    if number == 0 {
+        heardSilence[index] += 1
+        return
+    }
+    if number != heardLast[index] + 1 { heardWrong[index] += 1 }
+    heardLast[index] = number
+    heardSilence[index] = 0
+    heard[index] += 1
+}
+
+// The stream `index` goes on by `frames` frames of four bytes, as its
+// clock does: it reads them, the position moves with them, an entry read
+// to its end is said as `complete` says it, and what is heard are the
+// frames `depth` behind. False when the stream does not run, or is held
+// back.
+pub fn play(index: usize, frames: usize) -> bool {
+    const at = SD + SD_EACH * index
+    if get(at + SD_CTL, 1) & 0x2 == 0 { return false }
+    if get(SSYNC, 4) & (@intCast(usize, 1) << @intCast(u6, index)) != 0 { return false }
+    const list = get(at + SD_BDLPL, 4) | (get(at + SD_BDLPU, 4) << 32)
+    var left = frames
+    while left != 0 {
+        const entry = playing[index]
+        const length = entryLength(index, entry)
+        const from = word(list + entry * 16) | (word(list + entry * 16 + 4) << 32)
+        if length == 0 || reach(from) == null { return false }
+        while left != 0 && within[index] < length {
+            const frame = @intCast(u32, word(from + within[index]))
+            queue[index][(queued[index] + queueCount[index]) % MOST_DEPTH] = frame
+            queueCount[index] += 1
+            if queueCount[index] > depth {
+                hear(index, queue[index][queued[index]])
+                queued[index] = (queued[index] + 1) % MOST_DEPTH
+                queueCount[index] -= 1
+            }
+            within[index] += 4
+            left -= 1
+        }
+        var position = get(at + SD_LPIB, 4)
+        position = position / length * length + within[index]
+        if within[index] == length {
+            within[index] = 0
+            playing[index] = entry + 1
+            if playing[index] > get(at + SD_LVI, 2) || position >= get(at + SD_CBL, 4) {
+                playing[index] = 0
+                position = 0
+            }
+            if entryInterrupts(index, entry) { set(at + SD_STS, 1, get(at + SD_STS, 1) | 0x4) }
+        }
+        set(at + SD_LPIB, 4, position)
+    }
     return true
 }
 

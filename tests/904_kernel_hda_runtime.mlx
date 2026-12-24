@@ -72,6 +72,7 @@
 // - the card was never sent to a page the driver does not hold.
 //
 // Exits 13.
+const std = @import("std")
 const card = @import("./support/hda_card.mlx")
 const device_memory = @import("./support/device_memory.mlx")
 const hda = @import("../projects/brix/kernel/hda.mlx")
@@ -80,6 +81,7 @@ const sound = @import("../projects/brix/kernel/sound.mlx")
 const memory = @import("../projects/brix/kernel/memory.mlx")
 const console = @import("../projects/brix/kernel/console.mlx")
 const Pci = @import("../projects/brix/kernel/pci.mlx").Pci
+const Status = @import("../projects/brix/kernel/status.mlx").Status
 
 const STEREO = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
 // The controllers' PCI addresses: 00:1b.0, and a graphics card's audio
@@ -307,6 +309,22 @@ fn ended() -> void {
 fn stream(index: usize, offset: usize, width: usize) -> usize { return card.stream(index, offset, width) }
 fn running(index: usize) -> bool { return stream(index, card.SD_CTL, 1) & 0x2 != 0 }
 
+// Whether the stream, whose position has just passed a writer's last
+// frame, goes on in silence for a second and stops then.
+fn lingers(index: usize) -> bool {
+    var k: usize = 0
+    while k < 99 {
+        if !running(index) || !card.complete(index) { return false }
+        device_memory.pass(10)
+        hda.interrupted()
+        k += 1
+    }
+    if !running(index) { return false }
+    device_memory.pass(11)
+    hda.tick()
+    return !running(index)
+}
+
 // `frames` frames more of the writer's into the slot: sound.write's
 // answer.
 fn write(slot: usize, frames: usize) -> isize {
@@ -513,7 +531,8 @@ fn boardChecks() -> u8 {
 
     // The writer lets go with a period in the buffer still to play: the
     // stream goes on until four entries were filled with nothing of a
-    // writer's, then stops and is set up again.
+    // writer's, and a second in silence from there, then stops and is
+    // set up again.
     if write(slot, 480) != 1920 || !card.complete(FIRST) { return 66 }
     hda.interrupted()
     if !holds(FIRST, 3, 2640) { return 67 }
@@ -529,7 +548,7 @@ fn boardChecks() -> u8 {
     if !holds(FIRST, 3, 2640) || stream(FIRST, card.SD_LPIB, 4) != 3 * PERIOD { return 70 }
     if !card.complete(FIRST) { return 71 }
     hda.interrupted()
-    if running(FIRST) || card.resets[FIRST] != 2 { return 72 }
+    if !lingers(FIRST) || card.resets[FIRST] != 2 { return 72 }
     run(2)
     if !setUp(FIRST, 0x0011) || running(FIRST) || card.register(card.INTCTL, 4) != 0xC0000000 || !sound.present(slot) { return 73 }
     // The next writer: the stream runs again, from silence.
@@ -866,6 +885,7 @@ fn heldChecks() -> u8 {
         hda.interrupted()
         k += 1
     }
+    if !lingers(FIRST) { return 207 }
     run(2)
     if running(FIRST) || !setUp(FIRST, 0x0011) { return 207 }
 
@@ -895,6 +915,7 @@ fn heldChecks() -> u8 {
         hda.interrupted()
         k += 1
     }
+    if !lingers(FIRST) { return 216 }
     run(2)
     if running(FIRST) { return 216 }
     // Ended while it is held back: let go, stopped, reset.
@@ -1021,11 +1042,13 @@ fn troubleChecks() -> u8 {
     hda.interrupted()
     if card.written != before { return 189 }
 
-    // A controller that is driven and then reaches no frame (its rings'
-    // page it has; the fixture has it say only now that it takes
-    // addresses of 32 bits): no output is started, which the log says,
-    // once; no page is kept, no slot taken, nothing written.
+    // A controller of 32 bits that is driven (it finds its rings' page
+    // below 4 GiB) and then reaches no frame (from then on it finds
+    // every one above): no output is started, which the log says, once;
+    // no page is kept, no slot taken, nothing written.
     card.radeon(0x00100300)
+    card.wide = false
+    card.window = 0x10000000
     from = console.logLength()
     if found(RADEON, Pci.BY_MSI) != 0 { return 252 }
     run(12)
@@ -1040,6 +1063,8 @@ fn troubleChecks() -> u8 {
     if hda.startOutput(0, 0, 5, sound.Kind.hdmi, "B", STEREO) != sound.NONE || console.logLength() != length { return 255 }
     run(2)
     if frames.freeBytes() != free || card.written != wrote || card.verbCount != sent || sound.present(0) { return 255 }
+    card.wide = true
+    card.window = 0
     return 0
 }
 
@@ -1103,6 +1128,8 @@ fn busyChecks() -> u8 {
     reads = card.statusReads
     run(1)
     if !device_memory.logged(from, "hda: controller 01:00.1: its immediate command register stays busy, the verbs in line are given up\n") || card.statusReads != reads + 1 { return 228 }
+    // (What was not told is said too, once for the two.)
+    if times(from, "hda: codec 0 of 01:00.1: pin 5 was not told that its output ended\n") != 1 { return 228 }
     const length = console.logLength()
     run(1)
     if card.statusReads != reads + 2 { return 229 }
@@ -1110,13 +1137,18 @@ fn busyChecks() -> u8 {
     run(3)
     if card.statusReads != reads + 2 || console.logLength() != length || !hda.settle(100) { return 230 }
     // Verbs that come while it is still busy are given up without a
-    // wait of their own, a step each, and that is said again.
+    // wait of their own, and that is said again: the first of a start's
+    // takes the start with it. The output is there no more, and its
+    // writer hears it.
     from = console.logLength()
-    if hda.startOutput(0, 0, 9, sound.Kind.hdmi, "C", STEREO) == sound.NONE { return 238 }
+    const lost = hda.startOutput(0, 0, 9, sound.Kind.hdmi, "C", STEREO)
+    if lost == sound.NONE || lost == hda.BUSY || !sound.hold(lost) { return 238 }
     run(1)
     if !device_memory.logged(from, "hda: controller 01:00.1: its immediate command register stays busy, the verbs in line are given up\n") || card.statusReads != reads + 3 { return 239 }
+    if times(from, "hda: codec 0 of 01:00.1: pin 9 is not started: verb 0x870d01 could not be sent\n") != 1 || sound.present(lost) || write(lost, 480) != Status.peer_gone { return 239 }
+    sound.release(lost)
     run(5)
-    if card.statusReads != reads + 6 || card.verbCount != verbs || !hda.settle(100) { return 240 }
+    if card.statusReads != reads + 3 || card.verbCount != verbs || !hda.settle(100) || times(from, "is not started") != 1 { return 240 }
     // Free again: what was given up does not go out late, and the driver
     // goes on: the next output's verbs go, its stream is set up.
     card.busy = false
@@ -1125,7 +1157,7 @@ fn busyChecks() -> u8 {
     const next = hda.startOutput(0, 0, 7, sound.Kind.hdmi, "B", STEREO)
     if next == sound.NONE { return 232 }
     run(3)
-    if card.verbCount != verbs + 4 || card.verbs[verbs] != 0x00670D01 || !setUp(FIRST + 1, 0x0011) { return 233 }
+    if card.verbCount != verbs + 4 || card.verbs[verbs] != 0x00670D01 || !setUp(FIRST, 0x0011) { return 233 }
     ended()
     sound.release(slot)
 
@@ -1152,6 +1184,370 @@ fn busyChecks() -> u8 {
     return 0
 }
 
+// ---- What a real card would meet. (The numbers of the checks above are
+// all there are in an exit status: from here on a check that fails says
+// its group and its number on the standard error, and the status is the
+// number.)
+
+fn failed(group: []const u8, number: u8) -> u8 {
+    var digits: [3]u8 = undefined
+    digits[0] = '0' + number / 100
+    digits[1] = '0' + number / 10 % 10
+    digits[2] = '0' + number % 10
+    _ = std.io.writeAll(std.io.stderr(), "904: ")
+    _ = std.io.writeAll(std.io.stderr(), group)
+    _ = std.io.writeAll(std.io.stderr(), " ")
+    _ = std.io.writeAll(std.io.stderr(), digits[0..])
+    _ = std.io.writeAll(std.io.stderr(), "\n")
+    return number
+}
+
+// 10 milliseconds as the machine has them, `ticks` times: the writer of
+// `slot` writes what fits (up to its frame number `last`), the stream
+// `index` goes on by 480 frames, its interrupt comes, the tick.
+fn live(index: usize, slot: usize, last: usize, ticks: usize) -> void {
+    var k: usize = 0
+    while k < ticks {
+        feed(slot, last)
+        _ = card.play(index, PERIOD / 4)
+        device_memory.pass(10)
+        if card.pending() { hda.interrupted() }
+        hda.tick()
+        k += 1
+    }
+}
+
+// The writer's frames up to number `last`, as many as fit now.
+fn feed(slot: usize, last: usize) -> void {
+    while writtenFrames < last {
+        const left = last - writtenFrames
+        const count = if left < PERIOD / 4 { left } else { PERIOD / 4 }
+        const before = writtenFrames
+        const took = write(slot, count)
+        writtenFrames = before + (if took < 0 { 0 } else { @intCast(usize, took) / 4 })
+        if writtenFrames != before + count { return }
+    }
+}
+
+// From here on `heard` counts anew, the writer's next frame being number
+// `last` + 1.
+fn listen(index: usize, last: usize) -> void {
+    card.heard[index] = 0
+    card.heardLast[index] = last
+    card.heardWrong[index] = 0
+}
+
+// How often the log says `text`, from `from` on.
+fn times(from: usize, text: []const u8) -> usize {
+    var count: usize = 0
+    var at = from
+    var window: [256]u8 = undefined
+    while true {
+        const got = console.logRead(at, &window, 256)
+        if got < text.length { return count }
+        var j: usize = 0
+        while j < text.length && window[j] == text[j] { j += 1 }
+        if j == text.length { count += 1 }
+        at += 1
+    }
+}
+
+// The tick and the interrupt held off: no period of the writer's is
+// heard twice.
+fn stallChecks() -> u8 {
+    card.qemuOutput()
+    const slot: usize = 0
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) || !sound.hold(slot) { return 1 }
+    writtenFrames = 0
+    const from = console.logLength()
+    live(FIRST, slot, 100000, 12)
+    if card.heard[FIRST] < 480 || card.heardWrong[FIRST] != 0 { return 2 }
+    // Three periods between two looks: nothing lost, nothing twice.
+    if !card.play(FIRST, 1440) { return 3 }
+    device_memory.pass(30)
+    hda.tick()
+    live(FIRST, slot, 100000, 12)
+    if card.heardWrong[FIRST] != 0 || device_memory.logged(from, "not served") || underruns(slot) != 0 { return 4 }
+    // Exactly the buffer: the position is where it was, and every entry
+    // was played. Each of them holds something new before the card is
+    // there again; the one it is in now is silent.
+    var before = card.heard[FIRST]
+    if !card.play(FIRST, 1920) || card.heard[FIRST] != before + 1920 || card.heardWrong[FIRST] != 0 { return 5 }
+    device_memory.pass(40)
+    hda.tick()
+    if !device_memory.logged(from, "hda: /devices/sound/0: not served for 40 ms, its buffer was played out (1 so far)\n") { return 6 }
+    if !silent(FIRST, stream(FIRST, card.SD_LPIB, 4) / PERIOD) { return 7 }
+    live(FIRST, slot, 100000, 12)
+    if card.heardWrong[FIRST] != 0 || card.heard[FIRST] < before + 1920 + 11 * 480 { return 8 }
+    // More than the buffer, the card in the middle of an entry: what it
+    // plays from the look on is silence, then what follows the last
+    // frame taken. Within a second of the line before nothing is said.
+    if !card.play(FIRST, 2640) { return 9 }
+    device_memory.pass(55)
+    var length = console.logLength()
+    listen(FIRST, played(slot))
+    hda.tick()
+    if console.logLength() != length { return 10 }
+    if !card.play(FIRST, 240) || card.heard[FIRST] != 0 { return 11 }
+    live(FIRST, slot, 100000, 12)
+    if card.heardWrong[FIRST] != 0 || card.heard[FIRST] != 12 * 480 { return 12 }
+    // Not the whole buffer's time, but the card is back in the entry it
+    // was in at the last look, before the place it was at then: it has
+    // been round.
+    if !card.play(FIRST, 240) { return 13 }
+    device_memory.pass(5)
+    hda.tick()
+    if !card.play(FIRST, 1872) { return 14 }
+    device_memory.pass(39)
+    listen(FIRST, played(slot))
+    hda.tick()
+    live(FIRST, slot, 100000, 12)
+    if card.heardWrong[FIRST] != 0 { return 15 }
+    // A card that hardly moved in that time (its clock stood) was not
+    // round: nothing is filled, nothing said.
+    var writes = card.written
+    before = played(slot)
+    length = console.logLength()
+    if !card.play(FIRST, 24) { return 18 }
+    device_memory.pass(35)
+    hda.tick()
+    if played(slot) != before || console.logLength() != length || card.written != writes { return 19 }
+    // A second after the first line the next one says how often it was
+    // so far.
+    live(FIRST, slot, 200000, 90)
+    if !card.play(FIRST, 2400) { return 16 }
+    device_memory.pass(50)
+    length = console.logLength()
+    hda.tick()
+    if !device_memory.logged(length, "hda: /devices/sound/0: not served for 50 ms, its buffer was played out (4 so far)\n") { return 17 }
+    ended()
+    sound.release(slot)
+    return 0
+}
+
+// A card that plays 30 milliseconds behind the position it says, and
+// loses them when its stream is stopped.
+fn lingerChecks() -> u8 {
+    card.qemuOutput()
+    card.depth = 1440
+    const slot: usize = 0
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) || !sound.hold(slot) { return 1 }
+    // A tone written, taken and let go: it is heard to its last frame,
+    // and the stream goes on.
+    writtenFrames = 0
+    var k: usize = 0
+    while played(slot) != 4800 && k < 40 {
+        live(FIRST, slot, 4800, 1)
+        k += 1
+    }
+    if played(slot) != 4800 { return 2 }
+    sound.release(slot)
+    live(FIRST, slot, 0, 10)
+    if card.heard[FIRST] != 4800 || card.heardWrong[FIRST] != 0 { return 3 }
+    if !running(FIRST) || card.resets[FIRST] != 1 { return 4 }
+    // Another within the second: in the same stream, after the silence.
+    live(FIRST, slot, 0, 60)
+    const writes = card.written
+    if !sound.hold(slot) { return 5 }
+    k = 0
+    while played(slot) != 4800 && k < 40 {
+        live(FIRST, slot, 9600, 1)
+        k += 1
+    }
+    sound.release(slot)
+    live(FIRST, slot, 0, 10)
+    if card.heard[FIRST] != 9600 || card.heardWrong[FIRST] != 0 { return 6 }
+    if card.resets[FIRST] != 1 || card.writeOf(card.SD + card.SD_EACH * FIRST, 0x1E, writes) != card.WRITES || card.writesTo(card.SSYNC, writes) != 0 { return 7 }
+    // Nobody more: a second after the last frame was passed the stream
+    // is reset and set up again.
+    live(FIRST, slot, 0, 85)
+    if !running(FIRST) || card.resets[FIRST] != 1 { return 8 }
+    live(FIRST, slot, 0, 20)
+    if running(FIRST) || card.resets[FIRST] != 2 || !setUp(FIRST, 0x0011) { return 9 }
+    // Ended while it goes on in silence: at once.
+    if !sound.hold(slot) { return 10 }
+    live(FIRST, slot, 10080, 10)
+    sound.release(slot)
+    live(FIRST, slot, 0, 10)
+    if !running(FIRST) { return 11 }
+    hda.stopOutput(slot)
+    if running(FIRST) || card.resets[FIRST] != 3 || sound.present(slot) { return 12 }
+    ended()
+    card.depth = 0
+    return 0
+}
+
+// The generic digital codec the next checks start outputs on: the
+// Radeon's widgets under a maker's number that has no verbs of its own.
+fn plainRadeon() -> void {
+    card.radeon(0x00100300)
+    card.vendor = 0x7AB1E003
+}
+
+// A start is whole or not at all, and an end is told.
+fn startChecks() -> u8 {
+    const frames = memory.allFrames()
+    // The analog output the driver starts by itself: its pin's enable
+    // gets no answer, by the rings and then by the immediate registers.
+    card.qemuOutput()
+    card.unanswered = 0x00370740
+    var from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 { return 1 }
+    run(5)
+    const free = frames.freeBytes()
+    if !sound.present(0) || !sound.hold(0) { return 2 }
+    writtenFrames = 0
+    if write(0, 480) != 1920 { return 3 }
+    run(210)
+    if sound.present(0) || write(0, 480) != Status.peer_gone { return 4 }
+    if times(from, "hda: codec 0 of 00:1b.0: pin 3 is not started: verb 0x370740 had no answer\n") != 1 { return 5 }
+    if running(FIRST) || stream(FIRST, card.SD_CTL, 4) != 0 || frames.freeBytes() != free + 3 * 4096 { return 6 }
+    // Nothing of the start went out after it, no end was due (the
+    // converter was told no stream), and it stays so.
+    if card.sent(0x00270650, 0) || card.sent(0x00270600, 0) { return 7 }
+    var verbs = card.verbCount
+    var writes = card.written
+    run(200)
+    if card.verbCount != verbs || card.written != writes || times(from, "is not started") != 1 { return 8 }
+    sound.release(0)
+    // The codec answers again: the same pin starts.
+    card.unanswered = 0xFFFFFFFF
+    const again = hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO)
+    if again != 0 { return 9 }
+    run(3)
+    if !setUp(FIRST, 0x0011) || !sound.present(again) { return 10 }
+    hda.stopOutput(again)
+    run(3)
+    // The last verb of a start, the format, after the converter was told
+    // the stream: that is taken back.
+    card.unanswered = 0x00220011
+    from = console.logLength()
+    if hda.startOutput(0, 0, 3, sound.Kind.analog, "Line out", STEREO) != 0 { return 11 }
+    verbs = card.verbCount
+    run(110)
+    if sound.present(0) || times(from, "hda: codec 0 of 00:1b.0: pin 3 is not started: verb 0x220011 had no answer\n") != 1 { return 12 }
+    if verbAt(0x00270600, verbs) == card.VERBS || verbAt(0x00220000, verbs) == card.VERBS { return 13 }
+    card.unanswered = 0xFFFFFFFF
+    ended()
+
+    // An output ended before its verbs went out, its first one without
+    // an answer: the next output (with the same record) is not taken for
+    // the one that verb belonged to.
+    plainRadeon()
+    if found(RADEON, Pci.BY_MSI) != 0 { return 29 }
+    run(12)
+    card.unanswered = 0x00470D01
+    from = console.logLength()
+    if hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO) != 0 { return 30 }
+    hda.stopOutput(0)
+    run(3)
+    if hda.startOutput(0, 0, 7, sound.Kind.hdmi, "B", STEREO) != 0 { return 31 }
+    run(210)
+    if !sound.present(0) || device_memory.logged(from, "is not started") || !card.sent(0x00620011, 0) || !setUp(FIRST, 0x0011) { return 32 }
+    card.unanswered = 0xFFFFFFFF
+    ended()
+
+    // An end while the line is full (nothing is answered; 26 starts and
+    // ends of 6 verbs each and the 4 of one more start: 160): its verbs
+    // go out later, and until they do the pin and the stream are not
+    // another's.
+    var round: usize = 0
+    while round < 2 {
+        plainRadeon()
+        if found(RADEON, Pci.BY_MSI) != 0 { return 14 }
+        run(12)
+        if hda.pins(0, pins[0..]) != 6 { return 15 }
+        card.mute = true
+        var k: usize = 0
+        while k < 26 {
+            const made = hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO)
+            if made != 0 { return 16 }
+            hda.stopOutput(made)
+            run(1)
+            k += 1
+        }
+        from = console.logLength()
+        if hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO) != 0 { return 17 }
+        // One more start does not fit: no slot, nothing written, and the
+        // log says which.
+        writes = card.written
+        const held = frames.freeBytes()
+        if hda.startOutput(0, 0, 7, sound.Kind.hdmi, "B", STEREO) != sound.NONE || sound.present(1) || card.written != writes || frames.freeBytes() != held { return 18 }
+        if times(from, "hda: codec 0 of 01:00.1: pin 7 is not started: too many verbs wait\n") != 1 { return 19 }
+        hda.stopOutput(0)
+        run(3)
+        if sound.present(0) || hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO) != hda.BUSY || frames.freeBytes() != held { return 20 }
+        if round == 0 {
+            // It is answered again within the second an end may take.
+            card.mute = false
+            verbs = card.verbCount
+            run(100)
+            if verbAt(0x00470600, verbs) == card.VERBS || verbAt(0x00420000, verbs) == card.VERBS { return 21 }
+            // (The last two that went out.)
+            if card.verbs[card.verbCount - 2] != 0x00470600 || card.verbs[card.verbCount - 1] != 0x00420000 || device_memory.logged(from, "not told") { return 22 }
+        } else {
+            // It is not: said once, and the pin is free again.
+            run(90)
+            if device_memory.logged(from, "not told") { return 23 }
+            run(20)
+            if times(from, "hda: codec 0 of 01:00.1: pin 5 was not told that its output ended\n") != 1 { return 24 }
+            card.mute = false
+            run(120)
+            if times(from, "not told") != 1 { return 25 }
+        }
+        if frames.freeBytes() != held + 3 * 4096 { return 26 }
+        const next = hda.startOutput(0, 0, 5, sound.Kind.hdmi, "A", STEREO)
+        if next != 0 { return 27 }
+        run(3)
+        if !setUp(FIRST, 0x0011) { return 28 }
+        ended()
+        round += 1
+    }
+    return 0
+}
+
+// What is left out is said.
+var taken: [2048]usize = undefined // (per run)
+
+fn saidChecks() -> u8 {
+    // 70 widgets, 10 outputs among them; six codecs.
+    card.crowd(10, 50)
+    card.others = 0x3E
+    var from = console.logLength()
+    if found(BOARD, Pci.BY_MSIX) != 0 || !hda.settle(3000) { return 1 }
+    if !device_memory.logged(from, "hda: controller 00:1b.0 (4 output streams, interrupts by MSI-X), 6 codecs\n") { return 2 }
+    if times(from, "hda: codec 0 of 00:1b.0 (0x7ab1e002): 64 widgets, 8 outputs\n") != 1 { return 3 }
+    if times(from, "hda: codec 0 of 00:1b.0: 6 widgets beyond 64 are left out\n") != 1 || times(from, "hda: codec 3 of 00:1b.0: 6 widgets beyond 64 are left out\n") != 1 { return 4 }
+    if times(from, "hda: codec 0 of 00:1b.0: 2 outputs beyond 8 are left out\n") != 1 { return 5 }
+    if times(from, "hda: controller 00:1b.0: 2 codecs beyond 4 are left out\n") != 1 { return 6 }
+    if hda.pins(0, pins[0..]) != 16 || pins[7].codec != 0 || pins[8].codec != 1 || pins[7].pin != 17 { return 7 }
+    // As many as are held: nothing is said.
+    card.crowd(8, 48)
+    card.others = 0x0E
+    from = console.logLength()
+    if found(BOARD, Pci.BY_MSI) != 0 || !hda.settle(3000) { return 8 }
+    if times(from, "hda: codec 3 of 00:1b.0 (0x7ab1e002): 64 widgets, 8 outputs\n") != 1 || device_memory.logged(from, "left out") { return 9 }
+    card.others = 0
+
+    // No frame at all for the rings.
+    card.qemuOutput()
+    const frames = memory.allFrames()
+    var count: usize = 0
+    while count < taken.length {
+        taken[count] = frames.allocate()
+        if taken[count] == 0 { break }
+        count += 1
+    }
+    from = console.logLength()
+    const none = found(BOARD, Pci.BY_MSI)
+    while count != 0 {
+        count -= 1
+        frames.free(taken[count])
+    }
+    if none != sound.NONE || times(from, "hda: controller 00:1b.0: no memory was to be had for its rings: it is not driven\n") != 1 || device_memory.logged(from, "4 GiB") { return 10 }
+    return 0
+}
+
 pub fn main() -> u8 {
     const pure = pureChecks()
     if pure != 0 { return pure }
@@ -1170,6 +1566,14 @@ pub fn main() -> u8 {
     if busy != 0 { return busy }
     const chip = chipChecks()
     if chip != 0 { return chip }
+    const stall = stallChecks()
+    if stall != 0 { return failed("stall", stall) }
+    const linger = lingerChecks()
+    if linger != 0 { return failed("linger", linger) }
+    const start = startChecks()
+    if start != 0 { return failed("start", start) }
+    const left = saidChecks()
+    if left != 0 { return failed("said", left) }
     // The card was read and written in the driver's pages only.
     if card.strays != 0 { return 29 }
     return 13
