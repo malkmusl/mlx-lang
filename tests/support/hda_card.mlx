@@ -1,5 +1,5 @@
 // An HD Audio controller with one codec on its link as a table, for the
-// test of the kernel's driver (tests/904_kernel_hda_runtime.mlx,
+// test of the kernel's driver (tests/904_kernel_hda_runtime.mlx and 907_kernel_hda_radeon_runtime.mlx,
 // projects/brix/kernel/hda.mlx and hdacodec.mlx): the registers by
 // offset, the command and response rings and a stream's buffer
 // descriptor list read and written in the driver's own pages (as the
@@ -63,6 +63,8 @@ const device_memory = @import("./device_memory.mlx")
 const memory = @import("../../projects/brix/kernel/memory.mlx")
 const hda = @import("../../projects/brix/kernel/hda.mlx")
 const codecs = @import("../../projects/brix/kernel/hdacodec.mlx")
+const Bytes = @import("../../projects/brix/kernel/bytes.mlx").Bytes
+const Pci = @import("../../projects/brix/kernel/pci.mlx").Pci
 
 // Where the driver is told the registers are (no memory is there: every
 // access comes through `wire`).
@@ -142,6 +144,23 @@ pub const MOST_DEPTH: usize = 4096
 // else the address of the first of them, the others after it
 // (hda.Wire's `bus`).
 pub var window: usize = 0
+// Where the controller is in the PCI configuration, and what it says
+// there of its maker (in the low half) and itself; the revision of ATI's
+// SMBus bridge on the same machine (1002:4385), where there is one. How
+// often the driver looked at the register 0x44 (TCSEL).
+pub var place: usize = 0
+pub var identity: usize = 0x26688086
+pub const NO_BRIDGE: usize = 0x100
+pub var bridge: usize = NO_BRIDGE
+pub var tcsel: usize = 0
+// The controller reads and writes memory without asking the processors'
+// caches: what it finds there is what was last flushed (hda.Wire's
+// `flush`), and what it writes is seen only after the line was dropped.
+pub var noSnoop = false
+// How often the driver flushed.
+pub var flushes: usize = 0
+// GCAP says nothing of the streams there are.
+pub var uncounted = false
 // How often the function group still says D3 when asked for its power
 // state.
 pub var sleepy: usize = 0
@@ -196,6 +215,12 @@ var within: [STREAMS]usize = undefined
 var queue: [STREAMS][MOST_DEPTH]u32 = undefined
 var queued: [STREAMS]usize = undefined
 var queueCount: [STREAMS]usize = undefined
+// The memory a controller that does not snoop reads and writes, a byte
+// for each of the pool's, and the pool as it was when each line was last
+// brought together with it: a line that differs from that was written by
+// the processor since.
+var shadow: usize = 0
+var together: usize = 0
 // From now on every frame lies where a controller of 32 bits does not
 // reach (`narrowed`).
 var beyond = false
@@ -237,7 +262,61 @@ fn reach(address: usize) -> ?[*]u8 {
         strays += 1
         return null
     }
+    if noSnoop { return device_memory.pageBytes(shadow + (frame - pool.start)) }
     return device_memory.bytesAt(frame)
+}
+
+// The driver's flush: each line that the processor wrote goes to memory,
+// each other one is as memory has it.
+fn flush(address: usize, bytes: usize) -> void {
+    flushes += 1
+    const pool = memory.allFrames().*.spans[0]
+    const first = device_memory.physical(address) - pool.start
+    if address % 64 != 0 || bytes % 64 != 0 { strays += 1 }
+    if !noSnoop { return }
+    const cached = device_memory.pageBytes(address)
+    const there = device_memory.pageBytes(shadow + first)
+    const same = device_memory.pageBytes(together + first)
+    var line: usize = 0
+    while line < bytes {
+        var dirty = false
+        var k: usize = 0
+        while k < 64 {
+            if cached[line + k] != same[line + k] { dirty = true }
+            k += 1
+        }
+        k = 0
+        while k < 64 {
+            if dirty { there[line + k] = cached[line + k] } else { cached[line + k] = there[line + k] }
+            same[line + k] = cached[line + k]
+            k += 1
+        }
+        line += 64
+    }
+}
+
+// Memory as a controller that does not snoop finds it at its start:
+// nothing the kernel wrote has reached it.
+fn forget() -> void {
+    const pool = memory.allFrames().*.spans[0]
+    const size = pool.end - pool.start
+    if shadow == 0 {
+        shadow = device_memory.pages(size / 4096)
+        together = device_memory.pages(size / 4096)
+    }
+    Bytes.fill(device_memory.pageBytes(shadow), size, 0xEE)
+    Bytes.fill(device_memory.pageBytes(together), size, 0xEE)
+}
+
+// The PCI configuration.
+fn configuration(address: usize, register: usize) -> usize {
+    if register & 0xFC == 0x44 { tcsel += 1 }
+    if address == place && register == 0 { return identity }
+    if address == Pci.at(0x14, 0) && bridge != NO_BRIDGE {
+        if register == 0 { return 0x43851002 }
+        if register == 8 { return 0x0C050000 | bridge }
+    }
+    return 0xFFFFFFFF
 }
 
 fn word(address: usize) -> usize {
@@ -613,7 +692,7 @@ fn write(address: usize, width: usize, value: usize) -> void {
 }
 
 // The card as the driver reaches it.
-pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write, .bus = bus } }
+pub fn wire() -> hda.Wire { return hda.Wire.{ .read = read, .write = write, .bus = bus, .configuration = configuration, .flush = flush } }
 
 // From now on the card finds every further frame above 4 GiB (and above
 // 2^40): memory below is out. What it was given before stays where it
@@ -629,7 +708,7 @@ pub fn reset() -> void {
         registers[k] = 0
         k += 1
     }
-    set(GCAP, 2, (if wide { 0x0001 } else { 0x0000 }) | (inputs << 8) | (outputs << 12))
+    set(GCAP, 2, (if wide { 0x0001 } else { 0x0000 }) | (if uncounted { 0 } else { (inputs << 8) | (outputs << 12) }))
     set(CORBSIZE, 1, 0x42)
     set(RIRBSIZE, 1, 0x42)
     k = 0
@@ -646,6 +725,9 @@ pub fn reset() -> void {
         k += 1
     }
     beyond = false
+    if noSnoop { forget() }
+    flushes = 0
+    tcsel = 0
     responses = 0
     written = 0
     verbCount = 0
