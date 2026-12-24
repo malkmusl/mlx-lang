@@ -43,7 +43,8 @@ software that needs it and for comparing with it, as the checks do.
            [-MD|-MMD] [-MF DEP] [-MT TARGET]
            [-s] [-Wl,-Map=FILE] [-Wl,-rpath,DIR] FILE.c... [FILE.o...] [LIB.a...]
     mlx-ar rcs LIB.a FILE.o...  |  mlx-ar t LIB.a  |  mlx-ar x LIB.a
-    mlx-ld [-o OUT] [--dynamic-linker PATH] [-rpath DIR] [-s] [-Map FILE] [-L DIR]
+    mlx-ld [-o OUT] [--dynamic-linker PATH] [-rpath DIR] [-s] [-Map FILE]
+           [--no-gc-sections] [--print-gc-sections] [--why-live=NAME] [-L DIR]
            [-lNAME] [-l:FILE] FILE.o... LIB.a... LIB.so...
 
 The `.c` files given together are compiled as one, each a translation
@@ -446,8 +447,9 @@ made first (`tests/cpp/threadobjects.cpp`, `tests/cpp/threadunits`). The linker 
 the references between the objects, makes a stub and a GOT slot for
 every name no object defines (the libraries' functions and variables
 such as `stdout` alike), and makes `_start` and `__mlxcc_init`, which
-writes the addresses held by data and runs the init functions before
-`main(argc, argv, envp)`. Static functions nothing refers to are left
+writes the addresses of the libraries' functions and variables that data
+holds (the program's own are in its file) and runs the init functions
+before `main(argc, argv, envp)`. Static functions nothing refers to are left
 out.
 
 A program carries its symbol table (`.symtab`, `.strtab`): every
