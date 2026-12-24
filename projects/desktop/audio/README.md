@@ -135,6 +135,23 @@ whose sockets `0` to `7` stand for `/devices/sound/0` to `7`; only
 [`system.mlx`](system.mlx)'s four `sound*` calls know of it, and
 `brixsound.mlx` is the same code in both systems.
 
+## In brixOS
+
+The image has `resonance`, `mlx-audio` and the service file
+(`/system/share/dbus-1/services/org.mlx.Audio.service`). The bus of a
+person's session starts the server with the session, as that person, who
+alone may open the sound outputs (`/devices/sound/N`,
+spec/04-stdlib/os/brix.xml, Sound). `mlx-audio status` lists them as
+`brix:N` with their names ("HDMI: DELL U2720Q", "USB: ...", "Line out").
+The same programs, the same protocol; neither makes a call of the
+kernel's Linux layer.
+
+Not there: recording (`input = auto` says `input-problem = missing`), and
+PulseAudio's socket (next section), so foreign programs that speak only
+that are silent. The kernel's drivers, and what to try and to send back
+on a real machine: [projects/brix/README.md](../../brix/README.md),
+"Sound". `tools/check_brix_audio.sh` checks all of it in QEMU.
+
 ## PulseAudio apps
 
 Programs that speak only PulseAudio (Firefox, Chromium and Electron apps,
@@ -238,7 +255,8 @@ mlx-audio record FILE.wav SECONDS    --rate HZ, --channels N
 mlx-audio streams                    app, direction, rate, channels, volume, name
 mlx-audio volume PERCENT             the output's volume
 mlx-audio mute on|off                the output muted
-mlx-audio output DEVICE              auto, alsa:pcmC1D0p, null (remembered)
+mlx-audio output DEVICE              auto, alsa:pcmC1D0p, null (remembered);
+                                     brixOS: auto, brix:N, null
 mlx-audio input DEVICE               auto, alsa:NAME, none
 mlx-audio status                     the server's state (STATE)
 mlx-audio recheck                    every stream's permission asked again
