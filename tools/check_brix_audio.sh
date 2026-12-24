@@ -22,9 +22,9 @@
 #   hda          HD Audio (QEMU's `-device intel-hda` with its codec,
 #                `-device hda-output`, whose line out QEMU writes down as
 #                a WAV file): the controller and the node, a tone written
-#                by sound-tone and heard whole in that file, by the
-#                controller's interrupt and by the tick alone; beside the
-#                output that plays to nobody each plays its own; one
+#                by sound-tone and heard in that file without a hole, by
+#                the controller's interrupt and by the tick alone; beside
+#                the output that plays to nobody each plays its own; one
 #                holder at a time; no call of the kernel's Linux layer
 #   server-null  the sound server on the output that plays to nobody
 #                                                                (not written yet)
@@ -267,13 +267,13 @@ phase_usb() { not_written usb; }
 # (hda-output), whose line out QEMU writes down as a WAV file. A boot for
 # each tone that is listened to: the file is one boot's.
 #
-# The file holds 20 to 40 ms less than the tone, its end: the driver
-# stops the stream when the controller has taken the tone's last frame,
-# and QEMU drops what it took and had not yet written down (QEMU's own
-# count, `-device intel-hda,debug=3`: 97950 frames taken, the 1920 of
-# silence the stream starts on and all 96000 of the tone, where the file
-# held 96336 of them). check_tone.py's 100 ms take that; a hole it would
-# not.
+# The tone's last 20 to 40 ms are not in the file, a shortfall of the
+# driver: it stops the stream as soon as the controller has taken the last
+# frame, and QEMU drops what it took and had not yet played. (QEMU's own
+# count, `-device intel-hda,debug=3`: 97937 frames taken, the 1920 of
+# silence a stream starts on and all 96000 of the tone among them; the
+# file held 96348.) check_tone.py's 100 ms let that pass: "2 s" below is
+# within them, and its own line says the length it found.
 phase_hda() {
     build_image
     local line_out='^sound: /devices/sound/0 (Line out), 48000 Hz, 2 channels, 16 bits$'
@@ -316,9 +316,10 @@ phase_hda() {
     heard hda-two 1000 1000
     echo "ok   hda: the card played the line out's tone, not the other output's: 1 s, strongest at 1000 Hz"
     # One holder: a second sound-tone while the first plays is told busy
-    # and ends with 1; the first plays on to its end, and the card played
-    # all of it. (The first one's line comes behind the prompt that was
-    # there by then; a return gives the shell a prompt of its own again.)
+    # and ends with 1; the first plays on, and the card played it as if
+    # the second had not been. (The first one's line comes behind the
+    # prompt that was there by then; a return gives the shell a prompt of
+    # its own again.)
     start -audiodev "wav,id=snd,path=$(wav hda-busy)" -device intel-hda -device hda-output,audiodev=snd
     wait_for "$line_out"
     type_line 'sound-tone 0 440 2000 &'
@@ -328,12 +329,12 @@ phase_hda() {
     wait_for '^second 1$'
     wait_for 'sound-tone: 96000 frames, 0 underruns$'
     printf '\r' >&3
-    echo "ok   hda: a second sound-tone while one plays: \"/devices/sound/0: busy\", exit 1; the first plays to its end (96000 frames, 0 underruns)"
+    echo "ok   hda: a second sound-tone while one plays: \"/devices/sound/0: busy\", exit 1; the first plays on (96000 frames, 0 underruns)"
     no_linux_calls sound-tone
     echo "ok   hda (one holder): sound-tone made no call of the kernel's Linux layer"
     stop
     heard hda-busy 440 2000 --no-holes
-    echo "ok   hda: the card played the first tone to its end: 2 s of 440 Hz without a hole"
+    echo "ok   hda: the card played the first tone, the second did not touch it: 2 s of 440 Hz without a hole"
 }
 phase_server_null() { not_written server-null; }
 phase_server_usb() { not_written server-usb; }
