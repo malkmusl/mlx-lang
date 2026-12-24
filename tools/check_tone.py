@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Whether a WAVE file holds one tone, as long as it was played.
 
-    tools/check_tone.py [--no-holes] WAV HZ MS
+    tools/check_tone.py [--no-holes] [--within MS] WAV HZ MS
     tools/check_tone.py --self-test
 
 The checks of brixOS's sound (tools/check_brix_audio.sh) and of the sound
@@ -13,11 +13,40 @@ Exit 0 when all of this holds, 1 when one does not:
 
 - the strongest frequency of the sound is within 1 % of HZ;
 - the sound (from the first frame that is not silence to the last) is
-  within 100 ms of MS long;
-- with --no-holes: no silence of more than 5 ms lies inside it.
+  within 100 ms of MS long, or within as many as --within says (a whole
+  number, 0 or more);
+- with --no-holes: no silence of more than 5 ms lies inside it, and the
+  tone goes on: nowhere inside the sound is the sine not the continuation
+  of what came before it.
 
-What was found is printed either way, and what failed after it. Exit 2 for
-a file that cannot be read as sound or for wrong arguments.
+What was found is printed either way, and what failed after it, a line
+that begins with `check_tone: FAIL` for each thing. Exit 2 for a file that
+cannot be read as sound or for wrong arguments. The options stand before
+the file, in either order.
+
+Where the tone does not go on: a stretch of it is missing and the rest
+follows at once (QEMU's `-audiodev wav` writes nothing for time in which
+its card had nothing to play), a stretch is there twice (a driver played
+an old period again), or something else is in its place, silence of any
+length too. The tone followed is the one that was found, not HZ. Such a
+place fails whatever its size: the samples do not tell how much time is
+missing. It is told in ms of the file, to a few ms; places less than four
+to six periods of the tone apart count as one.
+
+What that cannot hear:
+
+- a missing or doubled stretch of whole periods of the tone (at 48000 Hz a
+  period of 480 Hz is 100 frames, and 1000 missing ones cannot be seen):
+  it leaves the sine exactly as it was. Only the length shows it, so a
+  check that wants the whole tone asks --no-holes --within 5;
+- a jump of less than about a fifteenth of a period (at 48000 Hz seven
+  frames of 440 Hz are heard wherever they are missing, fewer may not be);
+- anything in a sound shorter than four periods, and in the first and last
+  moments of a sound in which the tone is not yet or no longer at half its
+  height (four periods at the most: a codec lets a tone fade).
+
+And a tone of no more than three steps of its samples is so rough that
+--no-holes takes it for one that does not go on.
 
 The file: PCM of 8, 16, 24 or 32 bits or floats of 32 or 64 bits, any
 number of channels at any rate (the channels are added up). A header whose
@@ -29,14 +58,22 @@ No module beyond Python's own.
 """
 import cmath
 import math
+import random
 import struct
 import sys
+from operator import mul
 
 # A sample this close to zero is silence: one step of 16 bits.
 SILENCE = 1.0 / 32768
 TOLERANCE_HZ = 0.01
 TOLERANCE_MS = 100
 HOLE_MS = 5
+# The tone is laid against a sine over this many periods at a time, and what
+# is left when the sine is taken off may be this part of the tone's level.
+# Measured: clean tones leave up to 0.008 of it, a lossy codec's 0.04, the
+# faults of the self-test 0.43 and more wherever they lie.
+FIT_PERIODS = 4
+FIT_REST = 0.16
 
 
 class NotSound(Exception):
@@ -186,10 +223,53 @@ def strongest(frames, rate):
     return best
 
 
-def look(path):
-    """What the file holds: a dict, or NotSound."""
+def breaks(frames, rate, hz):
+    """The places at which the tone of `hz` in `frames` does not go on: frame numbers.
+
+    A sine of `hz` is fitted to each window of FIT_PERIODS periods, the
+    windows overlapping by half. A tone that goes on is that sine and leaves
+    nothing. A window with a jump in it holds two sines, one with something
+    else in it is no sine: neither fits, wherever in the window it is."""
+    size = round(FIT_PERIODS * rate / hz) if hz > 0 else 0
+    if size == 0 or len(frames) < size:
+        return []
+    level = math.sqrt(sum(map(mul, frames, frames)) / len(frames))
+    # (The tone from half its height on to half its height: see the head.)
+    half = level * math.sqrt(2) / 2
+    first = next((k for k in range(size) if abs(frames[k]) > half), 0)
+    end = len(frames) - next((k for k in range(size) if abs(frames[-1 - k]) > half), 0)
+    if end - first < size:
+        return []
+    turn = 2 * math.pi * hz / rate
+    cosine = [math.cos(turn * n) for n in range(size)]
+    sine = [math.sin(turn * n) for n in range(size)]
+    cc = sum(map(mul, cosine, cosine))
+    ss = sum(map(mul, sine, sine))
+    cs = sum(map(mul, cosine, sine))
+    places = []
+    fits = True
+    heard = first
+    for start in [*range(first, end - size, max(size // 2, 1)), end - size]:
+        window = frames[start:start + size]
+        c = sum(map(mul, window, cosine))
+        s = sum(map(mul, window, sine))
+        # (Least squares: the sine a * cosine + b * sine nearest to the window.)
+        a = (c * ss - s * cs) / (cc * ss - cs * cs)
+        b = (s * cc - c * cs) / (cc * ss - cs * cs)
+        rest = sum(map(mul, window, window)) - a * c - b * s
+        fitted = fits
+        fits = rest <= (FIT_REST * level) ** 2 * size
+        if fitted and not fits:
+            # (Between what still fitted and this window's end.)
+            places.append((heard + start + size) // 2)
+        heard = start + size
+    return places
+
+
+def look(path, no_holes):
+    """What the file holds: a dict, or NotSound. Where the tone does not go on only for `no_holes`."""
     rate, channels, bits, frames, loud = read_wave(path)
-    found = {'rate': rate, 'channels': channels, 'bits': bits, 'frames': len(frames), 'sound_ms': 0.0, 'start_ms': 0.0, 'hz': 0.0, 'hole_ms': 0.0, 'hole_at_ms': 0.0}
+    found = {'rate': rate, 'channels': channels, 'bits': bits, 'frames': len(frames), 'sound_ms': 0.0, 'start_ms': 0.0, 'hz': 0.0, 'hole_ms': 0.0, 'hole_at_ms': 0.0, 'breaks_ms': []}
     if True not in loud:
         return found
     first = loud.index(True)
@@ -210,48 +290,84 @@ def look(path):
                 longest_at = index - run + 1
     found['hole_ms'] = longest * 1000 / rate
     found['hole_at_ms'] = longest_at * 1000 / rate
+    if no_holes:
+        found['breaks_ms'] = [(first + place) * 1000 / rate for place in breaks(frames[first:last + 1], rate, found['hz'])]
     return found
 
 
-def judge(found, hz, ms, no_holes):
-    """What is wrong with what was found: a list of sentences, empty when nothing is."""
+def judge(found, hz, ms, no_holes, within):
+    """What is wrong with what was found: a list of sentences, empty when nothing is. `within`: None is TOLERANCE_MS."""
     wrong = []
     if found['sound_ms'] == 0:
         return ['the file is silent']
     if abs(found['hz'] - hz) > hz * TOLERANCE_HZ:
         wrong.append('the strongest frequency is %.1f Hz, not within 1 %% of %g Hz' % (found['hz'], hz))
-    if abs(found['sound_ms'] - ms) > TOLERANCE_MS:
+    if within is not None:
+        if abs(found['sound_ms'] - ms) > within:
+            wrong.append('the sound is %.1f ms long, not within %d ms of %g ms' % (found['sound_ms'], within, ms))
+    elif abs(found['sound_ms'] - ms) > TOLERANCE_MS:
         wrong.append('the sound is %.0f ms long, not within %d ms of %g ms' % (found['sound_ms'], TOLERANCE_MS, ms))
     if no_holes and found['hole_ms'] > HOLE_MS:
         wrong.append('%.1f ms of silence inside the sound, at %.0f ms of the file (more than %d ms)' % (found['hole_ms'], found['hole_at_ms'], HOLE_MS))
+    if found['breaks_ms']:
+        more = len(found['breaks_ms']) - 1
+        wrong.append('the tone does not go on at %.0f ms of the file%s' % (found['breaks_ms'][0], ', nor at %d more' % more if more else ''))
     return wrong
 
 
-def check(path, hz, ms, no_holes):
+def check(path, hz, ms, no_holes, within=None):
     try:
-        found = look(path)
+        found = look(path, no_holes)
     except (OSError, NotSound, struct.error) as error:
         print('check_tone: %s: %s' % (path, error))
         return 2
-    print('check_tone: %s: %d Hz, %d channels, %d bits, %d frames; sound from %.0f ms on for %.0f ms, strongest at %.1f Hz, longest silence inside %.1f ms'
-          % (path, found['rate'], found['channels'], found['bits'], found['frames'], found['start_ms'], found['sound_ms'], found['hz'], found['hole_ms']))
-    wrong = judge(found, hz, ms, no_holes)
+    goes_on = ''
+    if no_holes:
+        goes_on = ', places where the tone does not go on: %d' % len(found['breaks_ms'])
+        if found['breaks_ms']:
+            goes_on += ', the first at %.0f ms' % found['breaks_ms'][0]
+    print('check_tone: %s: %d Hz, %d channels, %d bits, %d frames; sound from %.0f ms on for %.0f ms, strongest at %.1f Hz, longest silence inside %.1f ms%s'
+          % (path, found['rate'], found['channels'], found['bits'], found['frames'], found['start_ms'], found['sound_ms'], found['hz'], found['hole_ms'], goes_on))
+    wrong = judge(found, hz, ms, no_holes, within)
     for sentence in wrong:
         print('check_tone: FAIL %s' % sentence)
     return 1 if wrong else 0
 
 
-def tone_file(path, hz, ms, rate=48000, channels=2, lead_ms=0, hole=None, finished=True, bits=16):
-    """A WAVE file of a tone at half scale after `lead_ms` of silence; `hole`: (at ms, for ms) of zeros in it."""
+def tone_file(path, hz, ms, rate=48000, channels=2, lead_ms=0, hole=None, finished=True, bits=16, cut=None, again=None, noise=None, played_at=None):
+    """A WAVE file of a tone at half scale after `lead_ms` of silence.
+
+    `hole`: (at ms, for ms) of zeros in it. The other faults are (at ms, for
+    frames): `cut` is missing, the frames after it follow at once; `again`
+    is there twice, the second time right after the first; `noise` has noise
+    of the tone's level in its place. `played_at`: the rate the tone was
+    made at, turned into `rate` between neighbouring samples (as QEMU does)."""
+    made = rate if played_at is None else played_at
+    tone = [0.5 * math.sin(2 * math.pi * hz * n / made) for n in range(made * ms // 1000)]
+    if hole is not None:
+        for n in range(hole[0] * made // 1000, (hole[0] + hole[1]) * made // 1000):
+            tone[n] = 0.0
+    if cut is not None:
+        at = cut[0] * made // 1000
+        del tone[at:at + cut[1]]
+    if again is not None:
+        at = again[0] * made // 1000
+        tone[at:at] = tone[at:at + again[1]]
+    if noise is not None:
+        at = noise[0] * made // 1000
+        dice = random.Random(1)
+        for n in range(at, at + noise[1]):
+            tone[n] = dice.uniform(-0.5, 0.5)
+    if made != rate:
+        tone.append(0.0)
+        between = []
+        for n in range((len(tone) - 1) * rate // made):
+            before, part = divmod(n * made, rate)
+            between.append(tone[before] + (tone[before + 1] - tone[before]) * part / rate)
+        tone = between
+    silent = [0.0] * (rate * lead_ms // 1000)
     frames = bytearray()
-    silent = rate * lead_ms // 1000
-    count = rate * ms // 1000
-    for n in range(silent + count + silent):
-        value = 0.0
-        if silent <= n < silent + count:
-            value = 0.5 * math.sin(2 * math.pi * hz * (n - silent) / rate)
-            if hole is not None and hole[0] * rate // 1000 <= n - silent < (hole[0] + hole[1]) * rate // 1000:
-                value = 0.0
+    for value in silent + tone + silent:
         if bits == 8:
             frames += bytes([128 + int(round(value * 127))]) * channels
         else:
@@ -264,7 +380,10 @@ def tone_file(path, hz, ms, rate=48000, channels=2, lead_ms=0, hole=None, finish
 
 
 def self_test():
+    import contextlib
+    import io
     import os
+    import re
     import tempfile
     failures = 0
 
@@ -274,6 +393,27 @@ def self_test():
             print('ok   %s' % what)
         else:
             print('FAIL %s: exit %d, expected %d' % (what, status, wanted))
+            failures += 1
+
+    def said(arguments):
+        """(exit status, what was printed) of the tool called with `arguments`."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            status = main(arguments)
+        print(out.getvalue(), end='')
+        return status, out.getvalue()
+
+    def goes_on(what, path, hz, ms):
+        expect(what, said(['--no-holes', path, hz, ms])[0], 0)
+
+    def breaks_off(what, path, hz, ms, at):
+        """The file fails with --no-holes for one place, near `at` ms, and for nothing else."""
+        nonlocal failures
+        status, text = said(['--no-holes', path, hz, ms])
+        places = re.findall(r'FAIL the tone does not go on at (\d+) ms of the file$', text, re.M)
+        expect(what, status, 1)
+        if status == 1 and not (text.count('FAIL') == 1 and len(places) == 1 and abs(int(places[0]) - at) <= 5):
+            print('FAIL %s: not told as the one place at %d ms' % (what, at))
             failures += 1
 
     with tempfile.TemporaryDirectory() as directory:
@@ -304,7 +444,54 @@ def self_test():
         tone_file(silent, 440, 0, lead_ms=500)
         expect('a silent file fails', check(silent, 440, 2000, False), 1)
         expect('a file that is not there', check(os.path.join(directory, 'none.wav'), 440, 2000, False), 2)
-    print('PASS check_tone.py tells a tone from another, a hole and silence' if failures == 0 else 'FAIL check_tone.py: %d of its own cases' % failures)
+
+        # A tone that does not go on.
+        made = os.path.join(directory, 'made.wav')
+        tone_file(made, 440, 1000, cut=(700, 480))
+        breaks_off('10 ms of the tone are missing', made, '440', '1000', 700)
+        expect('and pass without --no-holes', check(made, 440, 1000, False), 0)
+        tone_file(made, 440, 1000, cut=(700, 48))
+        breaks_off('1 ms of the tone is missing (a packet of a USB card)', made, '440', '1000', 700)
+        tone_file(made, 440, 1000, rate=44100, cut=(700, 448))
+        breaks_off('448 frames at 44100 Hz are missing (an entry of the HD Audio driver\'s buffer)', made, '440', '1000', 700)
+        tone_file(made, 440, 1000, again=(700, 480))
+        breaks_off('10 ms of the tone are there twice', made, '440', '1000', 710)
+        tone_file(made, 440, 1000, noise=(700, 96))
+        breaks_off('2 ms of noise in the tone\'s place', made, '440', '1000', 700)
+        tone_file(made, 440, 1000, lead_ms=100, cut=(3, 48))
+        breaks_off('1 ms missing right after the tone\'s beginning', made, '440', '1000', 103)
+        tone_file(made, 440, 1000, lead_ms=100, cut=(996, 48))
+        breaks_off('1 ms missing right before its end', made, '440', '1000', 1096)
+
+        # What is not such a place.
+        tone_file(made, 440, 990, lead_ms=100)
+        goes_on('the tone\'s own beginning and end, silence before and after them', made, '440', '990')
+        tone_file(made, 440, 987)
+        goes_on('and with none, the end in the middle of a period', made, '440', '987')
+        goes_on('8 bits, one channel, 1000 Hz at 44100 Hz', mono, '1000', '500')
+        tone_file(made, 440, 1000, rate=44100, played_at=48000)
+        goes_on('a tone of 48000 Hz turned into 44100 Hz between neighbouring samples', made, '440', '1000')
+        tone_file(made, 442, 1000)
+        goes_on('442 Hz asked as 440', made, '440', '1000')
+
+        # The limit: whole periods leave the sine as it was, only the length shows them.
+        tone_file(made, 480, 1000, cut=(700, 1000))
+        goes_on('ten whole periods missing cannot be seen in the samples', made, '480', '1000')
+        expect('and fail with --within 5', said(['--no-holes', '--within', '5', made, '480', '1000'])[0], 1)
+        tone_file(made, 480, 1000, again=(700, 1000))
+        goes_on('nor ten whole periods that are there twice', made, '480', '1000')
+        expect('and they fail with --within 5', said(['--no-holes', '--within', '5', made, '480', '1000'])[0], 1)
+
+        # The length to the millisecond.
+        expect('2000 ms pass with --within 5', said(['--within', '5', whole, '440', '2000'])[0], 0)
+        expect('and with both options, in the other order', said(['--within', '5', '--no-holes', whole, '440', '2000'])[0], 0)
+        tone_file(made, 440, 1960)
+        expect('1960 ms asked as 2000 pass without --within', said([made, '440', '2000'])[0], 0)
+        status, text = said(['--within', '5', made, '440', '2000'])
+        expect('and fail with --within 5, which the line names', status if 'within 5 ms of 2000 ms' in text else -1, 1)
+        for wrong in (['--within', 'x', whole, '440', '2000'], ['--within', '-1', whole, '440', '2000'], ['--within', '2.5', whole, '440', '2000'], ['--within']):
+            expect('wrong arguments: %s' % ' '.join(wrong[:2]), said(wrong)[0], 2)
+    print('PASS check_tone.py tells a tone from another, a hole, a tone that does not go on, one cut short and silence' if failures == 0 else 'FAIL check_tone.py: %d of its own cases' % failures)
     return 0 if failures == 0 else 1
 
 
@@ -313,15 +500,23 @@ def main(arguments):
         return self_test()
     no_holes = '--no-holes' in arguments
     rest = [word for word in arguments if word != '--no-holes']
+    within = None
     try:
+        if '--within' in rest:
+            at = rest.index('--within')
+            bound = rest[at + 1] if at + 1 < len(rest) else ''
+            if not (bound.isascii() and bound.isdigit()):
+                raise ValueError
+            within = int(bound)
+            del rest[at:at + 2]
         if len(rest) != 3:
             raise ValueError
         hz = float(rest[1])
         ms = float(rest[2])
     except ValueError:
-        print('usage: check_tone.py [--no-holes] WAV HZ MS | --self-test', file=sys.stderr)
+        print('usage: check_tone.py [--no-holes] [--within MS] WAV HZ MS | --self-test', file=sys.stderr)
         return 2
-    return check(rest[0], hz, ms, no_holes)
+    return check(rest[0], hz, ms, no_holes, within)
 
 
 if __name__ == '__main__':
