@@ -699,8 +699,11 @@ page fault in a program's image), by the thread that needs it:
   the kernel meanwhile; the processor that unpacks is away, its
   interrupts off, for one chunk (about 11 ms under QEMU's TCG, where
   the whole of a 400 MiB file took 17 to 20 s), then its timer shares
-  it as before. A second thread that needs the same chunk finds it
-  claimed and comes again; whoever publishes first is kept. A claim
+  it as before; what another processor's change of a space asks of it
+  (a TLB flush) it answers every 16 KiB meanwhile. A second thread that
+  needs the same chunk, or that finds the four buffers taken, sleeps
+  until the chunk is published, damaged or not, or a buffer is free
+  (`sleepForChunk`), and then comes again. A claim
   whose processor found nothing to run on its way out (the thread
   that asked ended) and halts is taken back by the next processor
   that claims: no chunk waits for a processor that sleeps. A call that

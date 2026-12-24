@@ -289,6 +289,14 @@ kernel unpacks only the chunks that are read or run.
   a shared page, memory running out, a second processor that answers its
   flushes late) the counts are what a walk over every table finds, and at
   the end no frame is lost.
+- `tests/926_kernel_chunk_waits_runtime.mlx`: a fault on a chunk that
+  another processor unpacks, through the kernel's own trap path and
+  scheduler with the processor's operations played by the test. The
+  thread sleeps at its instruction until the chunk is published, damaged
+  or not, or a job is free; three processors that read one file together
+  come to the kernel a few times a chunk; no wake is lost where a halted
+  processor hears interrupts alone; and a processor that unpacks answers
+  the flushes asked of it again and again within the chunk.
 
 A program's ELF headers are the file's word too.
 `tests/659_kernel_elf_segment_bounds_runtime.mlx` holds that a segment or

@@ -152,7 +152,8 @@ pub const Chunk = struct {
     // call or the access is made again then.
     pub const CLAIMED: usize = 4
     // claim's: another processor unpacks it (or as many chunks as are
-    // unpacked at a time are under way); made again as well.
+    // unpacked at a time are under way); made again as well, once that is
+    // over: the thread sleeps until then (Store.busy).
     pub const BUSY: usize = 5
 }
 
@@ -225,6 +226,11 @@ const Job = struct {
 // chunk on this way out; one that finds nothing to run and halts has its
 // claim taken back by the next that claims (claim).
 //
+// Who finds the chunk with another processor, or no job free, waits
+// asleep (busy, waits): the job is one that has begun, so it is
+// published, whether its bytes unpacked or not, and that is the end of
+// the wait (trap.mlx).
+//
 // With a chunk unpacked, the pages its packed bytes lay in are free
 // (reclaim): those that hold nothing of a chunk still packed, nor the
 // file's table.
@@ -241,6 +247,10 @@ pub const Store = struct {
     jobs: [JOBS]Job
     // How many jobs are somebody's.
     claims: usize
+    // The chunk that the entry of the kernel under way found busy (its
+    // word, wordOf, plus 1; 0: none): its thread is put to sleep until
+    // the chunk's wait is over, as the entry ends.
+    busy: usize
     // fetch's CHUNK bytes in one piece (0: there was no memory for the
     // buffers: nothing is unpacked).
     buffer: usize
@@ -257,6 +267,7 @@ pub const Store = struct {
     pub fn init(self: *Self) -> void {
         self.*.archive = Archive.boot()
         self.*.claims = 0
+        self.*.busy = 0
         self.*.buffer = 0
         self.*.unpackedChunks = 0
         self.*.freedPages = 0
@@ -396,12 +407,15 @@ pub const Store = struct {
     // (the rest of the file's last page zero): nothing but the job's own
     // memory and the archive's bytes is touched, so this runs with the
     // kernel let go. `good` says whether the packed bytes unpacked.
-    fn unpackInto(job: *Job) -> void {
-        job.*.good = chunks.unpack(job.*.source.data, job.*.source.size, job.*.chunk, Bytes.pointer(job.*.buffer))
+    // `between` is called again and again meanwhile, some tens of
+    // microseconds apart.
+    fn unpackInto(job: *Job, between: ?fn() -> void) -> void {
+        job.*.good = chunks.unpackBetween(job.*.source.data, job.*.source.size, job.*.chunk, Bytes.pointer(job.*.buffer), between)
         if !job.*.good { return }
         const length = chunks.chunkSize(job.*.source.size, job.*.chunk)
         var k: usize = 0
         while k < job.*.count {
+            if k % 8 == 0 && between != null { between.?() }
             const from = k * Page.SIZE
             const part = if length - from > Page.SIZE { Page.SIZE } else { length - from }
             const target = layout.Memory.virtual(job.*.frames[k])
@@ -489,7 +503,7 @@ pub const Store = struct {
             self.note(Say.MEMORY, file, chunk)
             return Chunk.NO_MEMORY
         }
-        unpackInto(&job)
+        unpackInto(&job, null)
         return self.publish(&job)
     }
 
@@ -517,6 +531,7 @@ pub const Store = struct {
     // is whoever's needs it next, not that of a processor that may
     // sleep for long.
     pub fn claim(self: *Self, file: usize, chunk: usize, id: usize) -> usize {
+        self.*.busy = 0
         const now = self.state(file, chunk)
         if now != Chunk.MISSING { return now }
         if !self.usable(file) { return Chunk.DAMAGED }
@@ -534,7 +549,10 @@ pub const Store = struct {
             }
             j += 1
         }
-        if others || free == JOBS { return Chunk.BUSY }
+        if others || free == JOBS {
+            self.*.busy = wordOf(file, chunk) + 1
+            return Chunk.BUSY
+        }
         if self.*.jobs[free].buffer == 0 || !self.prepare(&self.*.jobs[free], file, chunk) {
             self.note(Say.MEMORY, file, chunk)
             return Chunk.NO_MEMORY
@@ -543,6 +561,32 @@ pub const Store = struct {
         self.*.jobs[free].started = false
         self.*.claims += 1
         return Chunk.CLAIMED
+    }
+
+    // A chunk of a file as one word: what a thread that waits for it
+    // waits for.
+    fn wordOf(file: usize, chunk: usize) -> usize { return (file << 32) | chunk }
+
+    // Whether a thread that found the chunk of `word` busy has to wait
+    // still: the chunk is neither there nor damaged, and another
+    // processor is at it, or at every job there is. (A claim not begun is
+    // no reason: claim takes it back.)
+    pub fn waits(self: *const Self, word: usize) -> bool {
+        const file = word >> 32
+        const chunk = word & 0xFFFFFFFF
+        if self.state(file, chunk) != Chunk.MISSING { return false }
+        var free = false
+        var j: usize = 0
+        while j < JOBS {
+            const job = &self.*.jobs[j]
+            if job.*.owner == 0 || !job.*.started {
+                free = true
+            } else if job.*.file == file && job.*.chunk == chunk {
+                return true
+            }
+            j += 1
+        }
+        return !free
     }
 
     fn jobOf(self: *Self, id: usize) -> ?*Job {
@@ -564,10 +608,12 @@ pub const Store = struct {
         return true
     }
 
-    // The chunk processor `id` claimed unpacked, the kernel let go.
-    pub fn unpackFor(self: *Self, id: usize) -> void {
+    // The chunk processor `id` claimed unpacked, the kernel let go, with
+    // `between` called again and again meanwhile (its interrupts are off:
+    // what the other processors ask of it is answered there).
+    pub fn unpackFor(self: *Self, id: usize, between: ?fn() -> void) -> void {
         const job = self.jobOf(id)
-        if job != null { unpackInto(job.?) }
+        if job != null { unpackInto(job.?, between) }
     }
 
     // And its pages made the chunk's, the kernel taken again.

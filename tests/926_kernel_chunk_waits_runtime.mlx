@@ -1,0 +1,720 @@
+// A program's fault on a chunk of a packed file that another processor is
+// unpacking (projects/brix/kernel/archive.mlx's Store, trap.mlx's
+// sleepForChunk) puts its thread to sleep until the chunk is there; it
+// does not come back to the kernel round and round. Held here with the
+// kernel's own trap path, scheduler and store over memory of the test's
+// own (tests/run_std_modules.sh's kernel_memory), the processor's
+// operations played by the test:
+//
+// - one step after the other: a thread that faults on a chunk another
+//   processor has begun sleeps at the faulting instruction, its registers
+//   as they were, and another runs; it is ready as soon as the chunk is
+//   published, whether it unpacked or is damaged, or as soon as a job is
+//   free when all were taken, with no other entry of the kernel needed;
+//   a call that needs the chunk asks for the same sleep; a kill ends a
+//   process whose thread sleeps so;
+// - three processors at once (threads here), eleven threads of two
+//   processes that read a file of 16 chunks through its mapping: every
+//   page has the file's bytes, every thread comes to its end, a processor
+//   with nothing to run is woken by an interrupt (none looks by itself),
+//   and the kernel is entered a few times a chunk, not thousands;
+// - a processor that unpacks answers the flushes asked of it meanwhile,
+//   again and again within the chunk.
+// Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const crash = @import("std.crash")
+const layout = @import("../projects/brix/layout.mlx")
+const chunks = @import("../projects/brix/chunks.mlx")
+const archive = @import("../projects/brix/kernel/archive.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const regions = @import("../projects/brix/kernel/regions.mlx")
+const process = @import("../projects/brix/kernel/process.mlx")
+const processors = @import("../projects/brix/kernel/processors.mlx")
+const scheduler = @import("../projects/brix/kernel/scheduler.mlx")
+const thread = @import("../projects/brix/kernel/thread.mlx")
+const trap = @import("../projects/brix/kernel/trap.mlx")
+const wait = @import("../projects/brix/kernel/wait.mlx")
+const events = @import("../projects/brix/kernel/events.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const cpu = @import("../projects/brix/kernel/cpu.mlx")
+const smp = @import("../projects/brix/kernel/smp.mlx")
+const vfs = @import("../projects/brix/kernel/vfs.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const frame_module = @import("../projects/brix/kernel/frame.mlx")
+const Frame = frame_module.Frame
+const Process = process.Process
+const ThreadState = thread.ThreadState
+const Chunk = archive.Chunk
+const Page = memory.Page
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest /= 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+const VIEW: usize = 0x100000000000
+const END: usize = 192 * 1024 * 1024
+const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
+const CHUNKS: usize = 16
+const SIZE: usize = CHUNKS * chunks.CHUNK
+const PAGES: usize = SIZE / Page.SIZE
+const ROOM: usize = SIZE
+const CPUS: usize = 3
+const AT: usize = 0x1000000
+const CODE: usize = 0x400000
+const FILE: usize = 0
+const YIELD: usize = 0x4000 + 93
+const SECOND: usize = 1000000000
+
+var plain: [SIZE]u8 = undefined
+var image: [ROOM]u8 = undefined
+
+// ---- the processors ----
+
+// Which processor the host's thread is that asks: by its stack; or the
+// one the test acts as, one step after the other.
+var stacks: [CPUS]usize = undefined
+var acting: usize = CPUS
+
+fn me() -> usize {
+    if acting < CPUS { return acting }
+    var here: usize = 0
+    const at = @intFromPtr(&here)
+    var k: usize = 1
+    while k < CPUS {
+        const base = @atomicLoad(usize, &stacks[k], monotonic)
+        if at < base + 4096 && base - at < 0x100000 { return k }
+        k += 1
+    }
+    return 0
+}
+
+// What waits at each processor's local APIC: a flush asked, a wake.
+const FLUSH: usize = 1
+const WAKE: usize = 2
+var pending: [CPUS]usize = undefined
+var faults: [CPUS]usize = undefined
+var halts: usize = 0
+var block: [64]usize = undefined
+var arenas: [CPUS]usize = undefined
+var overslept: usize = 0
+
+fn one(op: usize, a1: usize) -> isize {
+    if op == layout.Op.CPU_ID { return @bitCast(isize, me()) }
+    if op == layout.Op.READ_CR2 {
+        if asking { asks(0) }
+        return @bitCast(isize, faults[me()])
+    }
+    if op == layout.Op.WRITE_CR3 { answered() }
+    // (The local APIC's id, x2APIC's register 0x802, and the processor's
+    // own block, which says nothing.)
+    if op == layout.Op.RDMSR { return if a1 == 0x802 { @bitCast(isize, me()) } else if a1 == cpu.Msr.GS_BASE { @bitCast(isize, @intFromPtr(&block)) } else { 0 } }
+    if op == layout.Op.PAUSE {
+        _ = unsafe { linux.syscall0(24) }
+        return 0
+    }
+    if op == layout.Op.WAIT {
+        // The halt: until an interrupt comes. Only another processor
+        // sends one here, no timer's tick helps a wake that was lost.
+        const id = me()
+        _ = @atomicRmw(usize, &halts, add, 1, monotonic)
+        const until = std.time.monotonicNanoseconds() + 10 * SECOND
+        while @atomicLoad(usize, &pending[id], acquire) == 0 && !@atomicLoad(bool, &over, acquire) {
+            if std.time.monotonicNanoseconds() > until {
+                _ = @atomicRmw(usize, &overslept, add, 1, monotonic)
+                break
+            }
+            _ = unsafe { linux.syscall0(24) }
+        }
+        interrupts(id)
+        return 0
+    }
+    return if op == layout.Op.INB { 0xFF } else { 0 }
+}
+
+fn two(op: usize, a1: usize, a2: usize) -> isize {
+    // (An interrupt sent: x2APIC's command register, 0x830.)
+    if op == layout.Op.WRMSR && a1 == 0x830 {
+        const vector = a2 & 0xFF
+        const what = if vector == layout.Vector.FLUSH { FLUSH } else { WAKE }
+        if a2 >> 32 < CPUS { _ = @atomicRmw(usize, &pending[a2 >> 32], or, what, release) }
+        letGo()
+    }
+    return 0
+}
+
+// The interrupts that wait for processor `id` are taken: a flush answers;
+// a wake only brought it out of its halt.
+fn interrupts(id: usize) -> void {
+    if @atomicRmw(usize, &pending[id], xchg, 0, acquire) & FLUSH != 0 { smp.flushHere(id) }
+}
+
+// ---- the program ----
+
+// A thread's registers: r15 its number, r14 what they must still be, r12
+// the page it reads next, r13 how many it has read.
+const THREADS: usize = 11
+var done: [THREADS]bool = undefined
+var wrong: usize = 0
+var entries: usize = 0
+var over = false
+var area: [CPUS * 4096 + 4096]u8 = undefined
+
+fn bad(what: usize) -> void { _ = @atomicRmw(usize, &wrong, or, what, seq_cst) }
+
+fn frameOf(id: usize) -> *Frame { return Frame.at(((@intFromPtr(&area) + 4095) & ~@intCast(usize, 4095)) + id * 4096 + 3072) }
+
+fn begun(slot: usize, n: usize, first: usize) -> void {
+    const t = scheduler.processes().recordOf(slot)
+    t.*.context.setStart(CODE + 16 * n, 0x7000000 + 4096 * n)
+    t.*.context.r15 = n
+    t.*.context.r14 = n * 77 + 5
+    t.*.context.r12 = first
+    t.*.context.r13 = 0
+    t.*.fsBase = 0
+    done[n] = false
+}
+
+fn whole(f: *const Frame) -> bool { return f.*.r15 < THREADS && f.*.r14 == f.*.r15 * 77 + 5 && f.*.rip == CODE + 16 * f.*.r15 && f.*.rsp == 0x7000000 + 4096 * f.*.r15 }
+
+fn enter(id: usize, vector: usize, code: usize) -> void {
+    const f = frameOf(id)
+    f.*.vector = vector
+    f.*.code = code
+    trap.brix_trap(@intFromPtr(f))
+}
+
+// The thread on processor `id` reads a byte of page `k` of the file: the
+// page's frame, or 0 after the fault.
+fn read(id: usize, p: *Process, k: usize) -> usize {
+    const entry = p.*.space.pageEntry(AT + k * Page.SIZE)
+    if entry & Page.PRESENT != 0 { return entry & Page.ADDRESS }
+    faults[id] = AT + k * Page.SIZE + 8
+    enter(id, 14, 4)
+    return 0
+}
+
+fn same(bytes: [*]const u8, k: usize) -> bool {
+    var j: usize = 0
+    while j < Page.SIZE {
+        if bytes[j] != plain[k * Page.SIZE + j] { return false }
+        j += 1
+    }
+    return true
+}
+
+fn right(frame: usize, k: usize) -> bool { return same(Bytes.pointer(layout.Memory.virtual(frame)), k) }
+
+// The processor's own time: its threads' reads, one after the other.
+fn runs(id: usize) -> void {
+    const table = scheduler.processes()
+    const f = frameOf(id)
+    var turn: usize = 0
+    while !@atomicLoad(bool, &over, acquire) {
+        turn += 1
+        if @atomicLoad(usize, &pending[id], acquire) != 0 {
+            enter(id, if @atomicRmw(usize, &pending[id], xchg, 0, acquire) & FLUSH != 0 { layout.Vector.FLUSH } else { layout.Vector.WAKE }, 0)
+            continue
+        }
+        if !whole(f) {
+            bad(1)
+            return
+        }
+        const n = f.*.r15
+        if f.*.r13 == PAGES {
+            @atomicStore(bool, &done[n], true, release)
+            var all = true
+            var k: usize = 0
+            while k < THREADS {
+                if !@atomicLoad(bool, &done[k], acquire) { all = false }
+                k += 1
+            }
+            if all { finish(id) } else { sleeps(id) }
+            continue
+        }
+        const p = table.ownerOfThread(table.threadAt(id).slot())
+        const frame = read(id, p, f.*.r12)
+        if frame == 0 {
+            _ = @atomicRmw(usize, &entries, add, 1, monotonic)
+            continue
+        }
+        if !right(frame, f.*.r12) { bad(2) }
+        f.*.r12 = (f.*.r12 + 1) % PAGES
+        f.*.r13 += 1
+        if turn % 97 == 0 { enter(id, layout.Vector.LAPIC_TIMER, 0) }
+    }
+}
+
+// The thread is at its end: it sleeps without one (its processor is
+// another's, or halts).
+fn sleeps(id: usize) -> void {
+    const f = frameOf(id)
+    f.*.rax = 0x4000 + 3
+    f.*.rdi = 0
+    f.*.rsi = 0
+    f.*.rdx = 0xFFFFFFFFFFFFFFFF
+    f.*.rip += 2
+    enter(id, layout.Vector.SYSCALL, 0)
+}
+
+// All are at their ends: every processor comes out of the kernel, a
+// thread for each.
+fn finish(id: usize) -> void {
+    const table = scheduler.processes()
+    @atomicStore(bool, &over, true, release)
+    smp.lock(id)
+    var slot: usize = 0
+    while slot < table.*.threads.top {
+        if table.*.threads.briefs[slot].state == ThreadState.blocked { table.*.threads.become(slot, ThreadState.ready) }
+        slot += 1
+    }
+    smp.unlockToUser()
+    slot = 0
+    while slot < CPUS {
+        _ = @atomicRmw(usize, &pending[slot], or, WAKE, release)
+        slot += 1
+    }
+}
+
+// Processor `id`'s first thread.
+fn starts(id: usize) -> void {
+    smp.lock(id)
+    if !scheduler.processes().switchTo(frameOf(id)) { bad(4) }
+    smp.unlockToUser()
+}
+
+fn processor(id: usize) -> void {
+    var here: usize = 0
+    @atomicStore(usize, &stacks[id], @intFromPtr(&here), release)
+    starts(id)
+    runs(id)
+}
+
+// ---- the machine ----
+
+var filled: usize = 0
+
+fn at(bytes: [*]u8, offset: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + offset) } }
+
+fn put(index: usize, offset: usize, size: usize, stored: usize) -> void {
+    const place = 16 + index * RECORD
+    image[place] = @intCast(u8, 112 + index)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, size)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, stored)
+}
+
+// The archive: the file the processors read together (FILE), the same
+// bytes once more (AGAIN), and a small one whose chunk BROKEN does not
+// unpack (SMALL).
+const AGAIN: usize = 1
+const SMALL: usize = 2
+const SMALL_CHUNKS: usize = 9
+const BROKEN: usize = 3
+
+fn boot() -> u8 {
+    var state: usize = 88172645463325252
+    var k: usize = 0
+    while k < SIZE {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        plain[k] = @intCast(u8, (state >> 20) & (if (k >> 12) & 1 == 0 { 0x0F } else { 0x07 }))
+        k += 1
+    }
+    const magic = "BRIXFS03"
+    k = 0
+    while k < 8 {
+        image[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(&image, 8, 3)
+    const first = Page.up(16 + 3 * RECORD)
+    const large = chunks.pack(&plain, SIZE, at(&image, first), ROOM - first, 6, std.heap.allocator())
+    if large == 0 { return 3 }
+    put(FILE, first, SIZE, large)
+    put(AGAIN, first, SIZE, large)
+    const second = Page.up(first + large)
+    const small = chunks.pack(&plain, SMALL_CHUNKS * chunks.CHUNK, at(&image, second), ROOM - second, 6, std.heap.allocator())
+    if small == 0 { return 4 }
+    put(SMALL, second, SMALL_CHUNKS * chunks.CHUNK, small)
+    const damaged = second + chunks.start(at(&image, second), SMALL_CHUNKS * chunks.CHUNK, BROKEN) + 3000
+    image[damaged] = image[damaged] ^ 1
+    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(second + small))
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, second + small)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    frame_module.Sse.setUp()
+    acting = 0
+    smp.processors().*.running = 1
+    smp.processors().*.usable = true
+    smp.processors().*.x2 = true
+    smp.armFlush()
+    k = 0
+    while k < CPUS {
+        acting = k
+        smp.joined(k)
+        smp.arenas.at(k).* = @intFromPtr(&arenas[k])
+        pending[k] = 0
+        stacks[k] = 0
+        k += 1
+    }
+    acting = 0
+    _ = console.logOnly(true)
+    vfs.fileSystem().init()
+    scheduler.processes().init()
+    return 0
+}
+
+fn process_of(file: usize, many: usize, count: usize, from: usize) -> ?*Process {
+    const table = scheduler.processes()
+    const made = table.create(1)
+    if made == null { return null }
+    const p = made.?
+    p.*.space = memory.Space.create()
+    p.*.events.native = true
+    _ = p.*.regions.insertDisjoint(regions.Region.{ .start = AT, .end = AT + many * chunks.CHUNK, .kind = regions.Kind.IMAGE, .object = regions.Image.word(file, 0, false) })
+    var k: usize = 0
+    while k < count {
+        const slot = if k == 0 { p.*.mainThread } else { table.createThread(p) }
+        if slot == thread.Threads.NONE { return null }
+        begun(@intCast(usize, slot), from + k, (from + k) % 4 * (chunks.CHUNK / Page.SIZE / 2))
+        k += 1
+    }
+    return p
+}
+
+// ---- one step after the other ----
+
+fn act(id: usize) -> *Frame {
+    acting = id
+    return frameOf(id)
+}
+
+// Chunk `chunk` of file `file` claimed and begun by processor `id`.
+fn takes(id: usize, file: usize, chunk: usize) -> bool {
+    smp.lock(acting)
+    const store = archive.files()
+    const good = store.claim(file, chunk, id) == Chunk.CLAIMED && store.begin(id)
+    smp.unlockToUser()
+    return good
+}
+
+fn isAsleep(slot: usize) -> bool {
+    const b = &scheduler.processes().*.threads.briefs[slot]
+    const t = scheduler.processes().recordOf(slot)
+    return b.*.state == ThreadState.blocked && b.*.waiting == wait.WaitKind.chunk && b.wakesAlone() && whole(&t.*.context) && !t.*.inCall
+}
+
+// The same after every wait was asked whether it is over.
+fn staysAsleep(slot: usize) -> bool {
+    smp.lock(acting)
+    wait.changed()
+    _ = scheduler.processes().runnableBeyond(100)
+    smp.unlockToUser()
+    return isAsleep(slot)
+}
+
+fn isReady(slot: usize) -> bool { return scheduler.processes().*.threads.briefs[slot].state == ThreadState.ready }
+
+// Processor 1 comes to run thread `n` within some slices.
+fn becomes(n: usize) -> bool {
+    var turns: usize = 0
+    while frameOf(1).*.r15 != n && turns < 4 {
+        enter(1, layout.Vector.LAPIC_TIMER, 0)
+        turns += 1
+    }
+    return frameOf(1).*.r15 == n && whole(frameOf(1))
+}
+
+const EACH: usize = chunks.CHUNK / Page.SIZE
+
+fn inOrder() -> u8 {
+    const table = scheduler.processes()
+    const store = archive.files()
+    // Three threads of one process, and one of another.
+    const made = process_of(SMALL, SMALL_CHUNKS, 3, 0)
+    if made == null { return 20 }
+    const p = made.?
+    const other = process_of(SMALL, SMALL_CHUNKS, 1, 3)
+    if other == null { return 20 }
+    starts(0)
+    _ = act(1)
+    starts(1)
+    const zero = frameOf(0)
+    const f = frameOf(1)
+    if zero.*.r15 != 0 || f.*.r15 != 1 { return 21 }
+    const first = @intCast(usize, p.*.mainThread)
+    const second = table.threadAt(1).slot()
+
+    // The first processor is at chunk 0: two threads of the second one
+    // sleep for it, one after the other, each at its instruction.
+    if !takes(0, SMALL, 0) { return 22 }
+    if read(1, p, 5) != 0 || f.*.r15 != 2 || !isAsleep(second) { return 23 }
+    const third = table.threadAt(1).slot()
+    if read(1, p, 9) != 0 || f.*.r15 != 3 || !staysAsleep(third) || !staysAsleep(second) { return 24 }
+    // (A slice's end finds none of them.)
+    enter(1, layout.Vector.LAPIC_TIMER, 0)
+    if f.*.r15 != 3 || !isAsleep(second) || !isAsleep(third) { return 25 }
+    // The chunk is published: before anything else enters the kernel one
+    // of them is ready and the other processor told that something waits
+    // to run; the next slices' ends have both.
+    smp.noteNothing(0)
+    _ = act(0)
+    if read(0, p, 1) != 0 || store.state(SMALL, 0) != Chunk.READY || zero.*.r15 != 0 { return 26 }
+    if (!isReady(second) && !isReady(third)) || !smp.mayRunHint() { return 27 }
+    if read(0, p, 1) != 0 || !right(read(0, p, 1), 1) { return 28 }
+    _ = act(1)
+    var turns: usize = 0
+    while turns < 3 && !right(read(1, if f.*.r15 == 3 { other.? } else { p }, 5), 5) {
+        if !whole(f) { return 29 }
+        turns += 1
+    }
+    if turns == 3 { return 29 }
+    if !becomes(2) { return 30 }
+    // (That one sleeps from now on.)
+    sleeps(1)
+    if !becomes(1) || !right(read(1, p, 5), 5) { return 30 }
+
+    // A chunk that does not unpack ends the wait as well, and the fault
+    // is the program's.
+    _ = act(0)
+    if !takes(0, SMALL, BROKEN) { return 31 }
+    _ = act(1)
+    const damaged = AT + (BROKEN * EACH + 2) * Page.SIZE
+    if read(1, p, BROKEN * EACH + 2) != 0 || !isAsleep(second) { return 32 }
+    smp.noteNothing(0)
+    _ = act(0)
+    if read(0, p, 1) == 0 { return 33 }
+    faults[0] = AT + EACH * Page.SIZE
+    enter(0, 14, 4)
+    if store.state(SMALL, BROKEN) != Chunk.DAMAGED || !isReady(second) { return 34 }
+    if p.fault(damaged, false, true) { return 35 }
+
+    // Every job taken: who needs another chunk sleeps until one is free.
+    if !takes(0, AGAIN, 0) || !takes(10, AGAIN, 1) || !takes(11, AGAIN, 2) || !takes(12, AGAIN, 3) { return 36 }
+    _ = act(1)
+    if !becomes(1) { return 37 }
+    if read(1, p, 2 * EACH) != 0 || !staysAsleep(second) { return 38 }
+    smp.noteNothing(0)
+    _ = act(0)
+    faults[0] = AT + 2 * EACH * Page.SIZE
+    enter(0, 14, 4)
+    if store.state(AGAIN, 0) != Chunk.READY || store.state(SMALL, 2) != Chunk.MISSING || !isReady(second) { return 39 }
+    var id: usize = 10
+    while id < 13 {
+        store.unpackFor(id, null)
+        smp.lock(0)
+        store.publishFor(id)
+        smp.unlockToUser()
+        id += 1
+    }
+    if store.*.claims != 0 { return 40 }
+
+    // A call that needs a chunk another is at says so the same way.
+    if !takes(10, SMALL, 4) { return 41 }
+    const tree = vfs.fileSystem()
+    const node = tree.lookup(tree.lookup(tree.lookup(vfs.Vfs.ROOT, "system".pointer, 6), "programs".pointer, 8), "r".pointer, 1)
+    smp.lock(0)
+    if tree.wants(node, 4 * chunks.CHUNK + 5, 100) != vfs.Vfs.AGAIN || store.*.busy == 0 || !store.waits(store.*.busy - 1) { return 42 }
+    const word = store.*.busy - 1
+    // (Nothing is left of it for the next one that asks.)
+    if tree.wants(node, 0, 100) != vfs.Vfs.READY { return 43 }
+    if store.claim(SMALL, 5, 0) != Chunk.CLAIMED || store.*.busy != 0 { return 43 }
+    smp.unlockToUser()
+    store.unpackFor(10, null)
+    smp.lock(0)
+    if !store.waits(word) { return 44 }
+    store.publishFor(10)
+    if store.waits(word) { return 45 }
+    smp.unlockToUser()
+
+    // A kill ends a process whose thread sleeps so.
+    if !takes(10, SMALL, 6) { return 46 }
+    _ = act(1)
+    if !becomes(3) { return 47 }
+    const o = other.?
+    const lone = table.threadAt(1).slot()
+    if read(1, o, 6 * EACH + 1) != 0 || !isAsleep(lone) { return 48 }
+    smp.lock(1)
+    table.send(o, events.Event.KILL, 0, 0)
+    smp.unlockToUser()
+    turns = 0
+    while turns < 8 && o.*.state != process.ProcessState.zombie && o.*.state != process.ProcessState.free {
+        enter(1, layout.Vector.LAPIC_TIMER, 0)
+        turns += 1
+    }
+    if turns == 8 { return 49 }
+    store.unpackFor(10, null)
+    smp.lock(1)
+    store.publishFor(10)
+    smp.unlockToUser()
+    if @intCast(usize, table.threadAt(0).slot()) != first { return 50 }
+    return if wrong == 0 { 0 } else { 51 }
+}
+
+// ---- all at once ----
+
+fn clears() -> void {
+    // (A table of its own for each part: the ones before are gone.)
+    acting = 0
+    scheduler.processes().init()
+    var k: usize = 0
+    while k < CPUS {
+        pending[k] = 0
+        k += 1
+    }
+    over = false
+    entries = 0
+    halts = 0
+}
+
+fn together() -> u8 {
+    clears()
+    smp.processors().*.running = CPUS
+    if process_of(FILE, CHUNKS, 6, 0) == null || process_of(FILE, CHUNKS, 5, 6) == null { return 60 }
+    acting = CPUS
+    var made: [CPUS]threads.RawThread = undefined
+    var k: usize = 1
+    while k < CPUS {
+        if unsafe { threads.spawnRawInto(threads.Start.default(processor, k), &made[k]) } != threads.Spawned.started { return 61 }
+        k += 1
+    }
+    starts(0)
+    runs(0)
+    k = 1
+    while k < CPUS {
+        made[k].join()
+        k += 1
+    }
+    if wrong != 0 { return @intCast(u8, 80 + wrong) }
+    if overslept != 0 { return 62 }
+    if archive.files().*.claims != 0 { return 63 }
+    say("     16 chunks, 11 threads, 3 processors: ")
+    number(entries)
+    say(" faults, ")
+    number(halts)
+    say(" halts\n")
+    // (Each thread's fault on a chunk: once to claim it or to sleep,
+    // once more when it was made or taken by another, once to map it.)
+    return if entries < 100 * CHUNKS { 0 } else { 64 }
+}
+
+// ---- the answers ----
+
+// While the second processor unpacks a chunk, the first asks it for a
+// flush, and for the next as soon as it answers one: from the hooks above,
+// which the second one's own operations call (the interrupt it sends as it
+// lets the kernel go, its page tables loaded again as it answers).
+var asking = false
+var answers: usize = 0
+var lastAnswer: usize = 0
+var longest: usize = 0
+
+fn asks(to: usize) -> void {
+    const was = acting
+    var loaded: processors.Mask = undefined
+    var asked: processors.Mask = undefined
+    loaded.clear()
+    loaded.set(to)
+    // (By the other processor; or, where the one asked is the first, by
+    // the one that holds the kernel now.)
+    if to == 1 {
+        acting = 0
+        smp.lock(0)
+    }
+    _ = smp.noteFlush(&loaded, &asked)
+    if to == 1 { smp.unlock() }
+    acting = was
+}
+
+// The second processor sent an interrupt as it let the kernel go: the
+// first takes it, and asks in turn.
+fn letGo() -> void {
+    if !asking || acting != 1 || smp.depth() != 0 { return }
+    acting = 0
+    smp.answer(0)
+    acting = 1
+    lastAnswer = std.time.monotonicNanoseconds()
+    asks(1)
+}
+
+// The second processor loads its page tables again without the kernel: it
+// answers.
+fn answered() -> void {
+    if !asking || acting != 1 || smp.depth() != 0 { return }
+    const now = std.time.monotonicNanoseconds()
+    if now - lastAnswer > longest { longest = now - lastAnswer }
+    lastAnswer = now
+    answers += 1
+    asks(1)
+}
+
+fn answering() -> u8 {
+    clears()
+    smp.processors().*.running = 2
+    const made = process_of(AGAIN, CHUNKS, 1, 0)
+    if made == null { return 65 }
+    acting = 1
+    starts(1)
+    var least: usize = 10 * SECOND
+    // (inOrder had the first four.)
+    var k: usize = 4
+    while k < CHUNKS {
+        // (Something is told as the kernel is let go, so that `letGo`
+        // runs.)
+        asking = true
+        answers = 0
+        longest = 0
+        const before = archive.files().*.unpackedChunks
+        if read(1, made.?, k * EACH) != 0 || archive.files().*.unpackedChunks != before + 1 { return 66 }
+        asking = false
+        // (Every 16 KiB, and as the pages are copied.)
+        if answers < chunks.CHUNK / 16384 { return 67 }
+        if longest < least { least = longest }
+        acting = 0
+        smp.answer(0)
+        acting = 1
+        smp.answer(1)
+        k += 1
+    }
+    say("     a processor that unpacks answers ")
+    number(answers)
+    say(" times a chunk, ")
+    number(least / 1000)
+    say(" us apart at most (in the chunk the host left alone)\n")
+    return if wrong == 0 { 0 } else { @intCast(u8, 80 + wrong) }
+}
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    _ = crash.install()
+    cpu.host1 = one
+    cpu.host2 = two
+    var result = boot()
+    if result == 0 { result = inOrder() }
+    if result == 0 { result = together() }
+    if result == 0 { result = answering() }
+    if result != 0 { return result }
+    say("a thread sleeps for a chunk another processor unpacks and is ready when it is published; one that unpacks answers its flushes\n")
+    return 13
+}
