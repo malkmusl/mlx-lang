@@ -50,6 +50,7 @@ snippets=(
     'x=5; echo "$x" | cat; echo ${x}y "${x}z" $x$x'
     'x=1 y=2; echo "$x-$y"; z=3 env | grep ^z=; echo "[$z]"'
     'echo $((1+2*3)) $((0x10 + 010 + 7 % 3)) $((1<<4)) $((5 > 3)) $(( (2+3)*4 )) $(( 7 / 2 )) $(( -7 / 2 ))'
+    'echo $((9223372036854775807 + 1)) $((-9223372036854775807 - 2)) $((9223372036854775807 * 3)); x=9223372036854775807; echo $((x += 5)) $((x -= 9))'
     'x=3; echo $((x*x)) $((x += 2)) $x $((x ? 10 : 20)) $((!x)) $((x == 5 && 1))'
     'echo ${u:-def} ${HOME:+set} ${u-unset} "${u:-}" ${u:=now} $u'
     'x=abcdef; echo ${x#ab} ${x##*d} ${x%ef} ${x%%c*} ${#x} ${#}'
@@ -189,6 +190,12 @@ expect() {
 }
 expect 'x=abcdef; echo ${x:2:2} ${x:3} ${x:0:1}' 'cd def a'
 expect 'f() { local v=in; echo $v; }; v=out; f; echo $v' $'in\nout'
+# Numbers past 64 bits: arithmetic goes round, a parameter's, a job's or a
+# signal's is none, and a process id the kernel would read as -1 (every
+# process) is refused.
+expect 'echo $((-9223372036854775808 / -1)) $((-9223372036854775808 % -1)) $((0xffffffffffffffff))' '-9223372036854775808 0 -1'
+expect 'echo a${99999999999999999999}b; wait %99999999999999999999; echo $?; printf "%99999999999999999999s" a | wc -c' $'ab\n127\n65536'
+expect 'kill -0 4294967295 2>/dev/null; echo $?; kill -0 99999999999999999999 2>/dev/null; echo $?' $'1\n1'
 expect 'local x 2>&1' 'flux: local: not in a function' 1
 expect 'echo $((1+2' '' 2
 expect 'echo ${x!y}; echo not-reached' '' 2

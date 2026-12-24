@@ -17,6 +17,19 @@ static char *allocate(size_t bytes) {
     return memory;
 }
 
+// Room for `n` chars and a NUL, or for `a` and `b` chars together: a size
+// that no memory has ends the program as a size that this one has not,
+// rather than going round to a small one.
+static size_t with_nul(size_t n) {
+    if (n == (size_t)-1) allocate(n);
+    return n + 1;
+}
+
+static size_t together(size_t a, size_t b) {
+    if (b > (size_t)-1 - a) allocate((size_t)-1);
+    return a + b;
+}
+
 string::string() : chars(allocate(16)), count(0), room(16) { chars[0] = 0; }
 
 string::string(const char *text) : chars(0), count(0), room(0) {
@@ -27,12 +40,12 @@ string::string(const char *text) : chars(0), count(0), room(0) {
     count = n;
 }
 
-string::string(const char *text, size_t n) : chars(allocate(n + 1)), count(n), room(n + 1) {
+string::string(const char *text, size_t n) : chars(allocate(with_nul(n))), count(n), room(n + 1) {
     memcpy(chars, text, n);
     chars[n] = 0;
 }
 
-string::string(size_t n, char fill) : chars(allocate(n + 1)), count(n), room(n + 1) {
+string::string(size_t n, char fill) : chars(allocate(with_nul(n))), count(n), room(n + 1) {
     memset(chars, fill, n);
     chars[n] = 0;
 }
@@ -44,9 +57,9 @@ string::string(const string &other) : chars(allocate(other.count + 1)), count(ot
 string::~string() { free(chars); }
 
 void string::grow(size_t needed) {
-    if (needed + 1 <= room) return;
+    if (needed < room) return;
     size_t wanted = room * 2;
-    if (wanted < needed + 1) wanted = needed + 1;
+    if (wanted <= needed) wanted = with_nul(needed);
     char *grown = allocate(wanted);
     memcpy(grown, chars, count + 1);
     free(chars);
@@ -111,10 +124,10 @@ string &string::append(const char *text, size_t n) {
     // their offset.
     if (text >= chars && text <= chars + count) {
         size_t offset = (size_t)(text - chars);
-        grow(count + n);
+        grow(together(count, n));
         text = chars + offset;
     } else {
-        grow(count + n);
+        grow(together(count, n));
     }
     memcpy(chars + count, text, n);
     count += n;
@@ -127,7 +140,7 @@ string &string::append(const char *text) { return append(text, strlen(text)); }
 string &string::append(const string &other) { return append(other.chars, other.count); }
 
 string &string::append(size_t n, char c) {
-    grow(count + n);
+    grow(together(count, n));
     memset(chars + count, c, n);
     count += n;
     chars[count] = 0;
@@ -144,7 +157,7 @@ string &string::insert(size_t position, const char *text) {
 string &string::insert(size_t position, const string &other) {
     size_t n = other.count;
     if (position > count) position = count;
-    grow(count + n);
+    grow(together(count, n));
     memmove(chars + position + n, chars + position, count - position + 1);
     if (&other == this) {
         // s.insert(i, s): its head still at 0, its tail moved to i + n.
@@ -159,7 +172,7 @@ string &string::insert(size_t position, const string &other) {
 
 string &string::erase(size_t position, size_t n) {
     if (position > count) position = count;
-    if (n == npos || position + n > count) n = count - position;
+    if (n > count - position) n = count - position;
     memmove(chars + position, chars + position + n, count - position - n + 1);
     count -= n;
     return *this;
@@ -179,7 +192,7 @@ string &string::replace(size_t position, size_t n, const string &other) {
 
 string string::substr(size_t position, size_t n) const {
     if (position > count) position = count;
-    if (n == npos || position + n > count) n = count - position;
+    if (n > count - position) n = count - position;
     string part(chars + position, n);
     return part;
 }

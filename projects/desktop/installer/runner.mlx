@@ -1,0 +1,536 @@
+// Runs an installer command (install_mlx on Linux, or brixfs/install on
+// brixOS) attached to a pseudo-terminal (std.terminal.pty) so streaming
+// output, carriage-return progress lines and interactive sudo password
+// prompts work naturally without blocking the UI thread.
+const std = @import("std")
+const pty = @import("std.terminal.pty")
+
+pub const PHASE_IDLE: u8 = 0
+pub const PHASE_RUNNING: u8 = 1
+pub const PHASE_DONE: u8 = 2
+pub const PHASE_FAILED: u8 = 3
+pub const PHASE_CANCELLED: u8 = 4
+
+// Stage codes reported to the UI (translated in window.mlx).
+pub const STAGE_IDLE: u8 = 0
+pub const STAGE_STARTING: u8 = 1
+pub const STAGE_SUDO: u8 = 2
+pub const STAGE_BUILDING: u8 = 3
+pub const STAGE_INSTALL_DESKTOP: u8 = 4
+pub const STAGE_INSTALL_SERVICES: u8 = 5
+pub const STAGE_FORMATTING: u8 = 6
+pub const STAGE_CLEANING: u8 = 7
+pub const STAGE_COPYING: u8 = 8
+pub const STAGE_DONE: u8 = 9
+pub const STAGE_FAILED: u8 = 10
+pub const STAGE_CANCELLED: u8 = 11
+
+pub const LOG_CAPACITY: usize = 65536
+pub const MAX_LINES: usize = 1024
+
+// ANSI escape parser states.
+const ESC_NONE: u8 = 0
+const ESC_START: u8 = 1
+const ESC_CSI: u8 = 2
+const ESC_OSC: u8 = 3
+
+pub const Runner = struct {
+    child: pty.Child
+    hasChild: bool
+    phase: u8
+    stage: u8
+    exitCode: usize
+    permille: u32
+    waitingForPassword: bool
+    // Ring-free bounded log buffer storing committed lines and the live line.
+    logBytes: [65536]u8
+    logLength: usize
+    lineStarts: [1024]usize
+    lineEnds: [1024]usize
+    lineCount: usize
+    currentStart: usize
+    currentLength: usize
+    pendingCarriageReturn: bool
+    escapeState: u8
+    // Incremental build counters parsed from "[done/total]" lines.
+    buildDone: usize
+    buildTotal: usize
+    // Error detail when spawning fails before a child runs.
+    errorText: [160]u8
+    errorLength: usize
+    // Monotonic version bumped whenever log or state changes.
+    revision: usize
+}
+
+pub fn init(r: *Runner) -> void {
+    r.*.hasChild = false
+    r.*.child.master = -1
+    r.*.child.pid = -1
+    r.*.child.ended = false
+    r.*.child.status = 0
+    r.*.phase = PHASE_IDLE
+    r.*.stage = STAGE_IDLE
+    r.*.exitCode = 0
+    r.*.permille = 0
+    r.*.waitingForPassword = false
+    r.*.logLength = 0
+    r.*.lineCount = 0
+    r.*.currentStart = 0
+    r.*.currentLength = 0
+    r.*.pendingCarriageReturn = false
+    r.*.escapeState = ESC_NONE
+    r.*.buildDone = 0
+    r.*.buildTotal = 0
+    r.*.errorLength = 0
+    r.*.revision = 0
+}
+
+pub fn resetOutput(r: *Runner) -> void {
+    r.*.exitCode = 0
+    r.*.permille = 0
+    r.*.waitingForPassword = false
+    r.*.logLength = 0
+    r.*.lineCount = 0
+    r.*.currentStart = 0
+    r.*.currentLength = 0
+    r.*.pendingCarriageReturn = false
+    r.*.escapeState = ESC_NONE
+    r.*.buildDone = 0
+    r.*.buildTotal = 0
+    r.*.errorLength = 0
+    r.*.revision += 1
+}
+
+pub fn isRunning(r: *const Runner) -> bool { return r.*.phase == PHASE_RUNNING && r.*.hasChild }
+
+pub fn lineCountShown(r: *const Runner) -> usize {
+    return r.*.lineCount + (if r.*.currentLength > 0 { 1 } else { 0 })
+}
+
+pub fn lineAt(r: *const Runner, index: usize) -> []const u8 {
+    const bytes: [*]const u8 = &r.*.logBytes
+    if index < r.*.lineCount {
+        const start = r.*.lineStarts[index]
+        const end = r.*.lineEnds[index]
+        if end >= start && end <= LOG_CAPACITY { return bytes[start..end] }
+        return ""
+    }
+    if index == r.*.lineCount && r.*.currentLength > 0 {
+        const start = r.*.currentStart
+        const end = start + r.*.currentLength
+        if end <= LOG_CAPACITY { return bytes[start..end] }
+    }
+    return ""
+}
+
+pub fn copyAllLog(r: *const Runner, into: [*]u8, capacity: usize) -> usize {
+    var at: usize = 0
+    const total = lineCountShown(r)
+    var index: usize = 0
+    while index < total {
+        const text = lineAt(r, index)
+        at = std.text.append(into, at, capacity, text)
+        if index + 1 < total { at = std.text.appendByte(into, at, capacity, 10) }
+        index += 1
+    }
+    return at
+}
+
+fn setError(r: *Runner, message: []const u8) -> void {
+    const bytes: [*]u8 = &r.*.errorText
+    r.*.errorLength = std.text.append(bytes, 0, 160, message)
+}
+
+pub fn errorOf(r: *const Runner) -> []const u8 {
+    const bytes: [*]const u8 = &r.*.errorText
+    return bytes[0..r.*.errorLength]
+}
+
+// Starts `program` with NULL-terminated `argv` and `envp` on a pty.
+pub fn start(r: *Runner, program: [*]const u8, argv: [*][*]const u8, envp: [*][*]const u8) -> bool {
+    if r.*.hasChild {
+        pty.hangUp(&r.*.child)
+        r.*.hasChild = false
+    }
+    resetOutput(r)
+    if !pty.spawn(&r.*.child, program, argv, envp, 100, 32) {
+        r.*.phase = PHASE_FAILED
+        r.*.stage = STAGE_FAILED
+        setError(r, "Could not start installer process")
+        r.*.revision += 1
+        return false
+    }
+    r.*.hasChild = true
+    r.*.phase = PHASE_RUNNING
+    r.*.stage = STAGE_STARTING
+    r.*.permille = 20
+    r.*.revision += 1
+    return true
+}
+
+// Sends a password line (caller wipes its own Field immediately after).
+pub fn sendPassword(r: *Runner, password: []const u8) -> void {
+    if !isRunning(r) { return }
+    if password.length > 0 {
+        pty.write(&r.*.child, password.pointer, password.length)
+    }
+    const nl = [1]u8{ 10 }
+    pty.write(&r.*.child, &nl, 1)
+    r.*.waitingForPassword = false
+    r.*.revision += 1
+}
+
+pub fn cancel(r: *Runner) -> void {
+    if r.*.hasChild {
+        pty.hangUp(&r.*.child)
+        r.*.hasChild = false
+    }
+    if r.*.phase == PHASE_RUNNING {
+        r.*.phase = PHASE_CANCELLED
+        r.*.stage = STAGE_CANCELLED
+        r.*.waitingForPassword = false
+        appendSyntheticLine(r, "-- cancelled --")
+        r.*.revision += 1
+    }
+}
+
+pub fn cleanup(r: *Runner) -> void {
+    if r.*.hasChild {
+        pty.hangUp(&r.*.child)
+        r.*.hasChild = false
+    }
+}
+
+fn lowerByte(b: u8) -> u8 {
+    return if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+fn containsFold(haystack: []const u8, needle: []const u8) -> bool {
+    if needle.length == 0 { return true }
+    if haystack.length < needle.length { return false }
+    var at: usize = 0
+    const limit = haystack.length - needle.length
+    while at <= limit {
+        var matched = true
+        var k: usize = 0
+        while k < needle.length {
+            if lowerByte(haystack[at + k]) != lowerByte(needle[k]) {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched { return true }
+        at += 1
+    }
+    return false
+}
+
+fn startsWithFold(haystack: []const u8, prefix: []const u8) -> bool {
+    if haystack.length < prefix.length { return false }
+    var k: usize = 0
+    while k < prefix.length {
+        if lowerByte(haystack[k]) != lowerByte(prefix[k]) { return false }
+        k += 1
+    }
+    return true
+}
+
+fn checkPasswordPrompt(r: *Runner) -> void {
+    if r.*.currentLength == 0 {
+        r.*.waitingForPassword = false
+        return
+    }
+    const bytes: [*]const u8 = &r.*.logBytes
+    const line = bytes[r.*.currentStart..r.*.currentStart + r.*.currentLength]
+    var end = line.length
+    while end > 0 && line[end - 1] == 32 { end -= 1 }
+    if end == 0 || line[end - 1] != 58 {
+        r.*.waitingForPassword = false
+        return
+    }
+    const trimmed = line[0..end]
+    if containsFold(trimmed, "password") || containsFold(trimmed, "passwort") || containsFold(trimmed, "[sudo]") {
+        r.*.waitingForPassword = true
+        r.*.stage = STAGE_SUDO
+        if r.*.permille < 50 { r.*.permille = 50 }
+    } else {
+        r.*.waitingForPassword = false
+    }
+}
+
+// Parses "[done/total]" build progress prefixes emitted by ./mlx build.
+fn parseBuildProgress(line: []const u8, done: *usize, total: *usize) -> bool {
+    if line.length < 5 || line[0] != 91 { return false }
+    var at: usize = 1
+    var a: usize = 0
+    var aDigits: usize = 0
+    while at < line.length && line[at] >= 48 && line[at] <= 57 {
+        a = a * 10 + @intCast(usize, line[at] - 48)
+        aDigits += 1
+        at += 1
+    }
+    if aDigits == 0 || at >= line.length || line[at] != 47 { return false }
+    at += 1
+    var b: usize = 0
+    var bDigits: usize = 0
+    while at < line.length && line[at] >= 48 && line[at] <= 57 {
+        b = b * 10 + @intCast(usize, line[at] - 48)
+        bDigits += 1
+        at += 1
+    }
+    if bDigits == 0 || at >= line.length || line[at] != 93 || b == 0 { return false }
+    done.* = a
+    total.* = b
+    return true
+}
+
+fn updateStageFromLine(r: *Runner, line: []const u8) -> void {
+    var done: usize = 0
+    var total: usize = 0
+    if parseBuildProgress(line, &done, &total) {
+        r.*.buildDone = done
+        r.*.buildTotal = total
+        r.*.stage = STAGE_BUILDING
+        const clamped = if done > total { total } else { done }
+        const mapped = 100 + @intCast(u32, clamped * 550 / total)
+        if mapped > r.*.permille { r.*.permille = mapped }
+        return
+    }
+    if startsWithFold(line, "== system installation needs sudo") {
+        r.*.stage = STAGE_SUDO
+        if r.*.permille < 50 { r.*.permille = 50 }
+    } else if startsWithFold(line, "== building the mlx linux suite") {
+        r.*.stage = STAGE_BUILDING
+        if r.*.permille < 100 { r.*.permille = 100 }
+    } else if startsWithFold(line, "== installing desktop applications") {
+        r.*.stage = STAGE_INSTALL_DESKTOP
+        if r.*.permille < 700 { r.*.permille = 700 }
+    } else if startsWithFold(line, "== installing network, login and splash") {
+        r.*.stage = STAGE_INSTALL_SERVICES
+        if r.*.permille < 880 { r.*.permille = 880 }
+    } else if startsWithFold(line, "mlx installed/updated in") {
+        r.*.stage = STAGE_DONE
+        r.*.permille = 1000
+    } else if startsWithFold(line, "== formatting") {
+        r.*.stage = STAGE_FORMATTING
+        if r.*.permille < 150 { r.*.permille = 150 }
+    } else if startsWithFold(line, "== removing") {
+        r.*.stage = STAGE_CLEANING
+        if r.*.permille < 250 { r.*.permille = 250 }
+    } else if startsWithFold(line, "== installing") {
+        r.*.stage = STAGE_COPYING
+        if r.*.permille < 450 { r.*.permille = 450 }
+    } else if startsWithFold(line, "installed on ") {
+        r.*.stage = STAGE_DONE
+        r.*.permille = 1000
+    }
+}
+
+// Discards the oldest lines when the bounded buffer fills up.
+fn dropOldestHalf(r: *Runner) -> void {
+    const bytes: [*]u8 = &r.*.logBytes
+    if r.*.lineCount < 2 {
+        // Only one huge line or live line: keep current tail if possible.
+        r.*.lineCount = 0
+        r.*.currentStart = 0
+        r.*.currentLength = 0
+        r.*.logLength = 0
+        return
+    }
+    const drop = r.*.lineCount / 2
+    const keepFrom = r.*.lineStarts[drop]
+    const totalEnd = r.*.currentStart + r.*.currentLength
+    var copied: usize = 0
+    if keepFrom < totalEnd {
+        const span = totalEnd - keepFrom
+        var i: usize = 0
+        while i < span {
+            bytes[i] = bytes[keepFrom + i]
+            i += 1
+        }
+        copied = span
+    }
+    const newCount = r.*.lineCount - drop
+    var i: usize = 0
+    while i < newCount {
+        r.*.lineStarts[i] = r.*.lineStarts[i + drop] - keepFrom
+        r.*.lineEnds[i] = r.*.lineEnds[i + drop] - keepFrom
+        i += 1
+    }
+    r.*.lineCount = newCount
+    r.*.currentStart = if r.*.currentStart >= keepFrom { r.*.currentStart - keepFrom } else { 0 }
+    r.*.logLength = copied
+}
+
+fn commitLine(r: *Runner) -> void {
+    const bytes: [*]const u8 = &r.*.logBytes
+    const start = r.*.currentStart
+    const end = start + r.*.currentLength
+    if r.*.lineCount >= MAX_LINES { dropOldestHalf(r) }
+    const adjustedStart = r.*.currentStart
+    const adjustedEnd = adjustedStart + r.*.currentLength
+    r.*.lineStarts[r.*.lineCount] = adjustedStart
+    r.*.lineEnds[r.*.lineCount] = adjustedEnd
+    r.*.lineCount += 1
+    r.*.currentStart = adjustedEnd
+    r.*.currentLength = 0
+    r.*.logLength = adjustedEnd
+    r.*.waitingForPassword = false
+    if adjustedEnd > adjustedStart && adjustedEnd <= LOG_CAPACITY {
+        updateStageFromLine(r, bytes[adjustedStart..adjustedEnd])
+    }
+}
+
+fn appendByte(r: *Runner, b: u8) -> void {
+    // Keep single lines bounded to 1024 bytes so output stays readable.
+    if r.*.currentLength >= 1024 { return }
+    if r.*.currentStart + r.*.currentLength + 1 >= LOG_CAPACITY {
+        dropOldestHalf(r)
+        if r.*.currentStart + r.*.currentLength + 1 >= LOG_CAPACITY { return }
+    }
+    r.*.logBytes[r.*.currentStart + r.*.currentLength] = b
+    r.*.currentLength += 1
+    r.*.logLength = r.*.currentStart + r.*.currentLength
+}
+
+fn appendSyntheticLine(r: *Runner, text: []const u8) -> void {
+    for b in text { appendByte(r, b) }
+    commitLine(r)
+}
+
+fn feedByte(r: *Runner, b: u8) -> void {
+    if r.*.escapeState == ESC_START {
+        if b == 91 {
+            r.*.escapeState = ESC_CSI
+        } else if b == 93 {
+            r.*.escapeState = ESC_OSC
+        } else {
+            r.*.escapeState = ESC_NONE
+        }
+        return
+    }
+    if r.*.escapeState == ESC_CSI {
+        if b >= 64 && b <= 126 { r.*.escapeState = ESC_NONE }
+        return
+    }
+    if r.*.escapeState == ESC_OSC {
+        if b == 7 { r.*.escapeState = ESC_NONE }
+        return
+    }
+    if b == 27 {
+        r.*.escapeState = ESC_START
+        return
+    }
+    if b == 13 {
+        // Defer rewind until another printable byte arrives: PTYs send \r\n
+        // at end of line, while progress bars send \r followed by new text.
+        r.*.pendingCarriageReturn = true
+        return
+    }
+    if b == 10 {
+        r.*.pendingCarriageReturn = false
+        commitLine(r)
+        return
+    }
+    if b == 9 || (b >= 32 && b != 127) {
+        if r.*.pendingCarriageReturn {
+            r.*.pendingCarriageReturn = false
+            r.*.currentLength = 0
+            r.*.logLength = r.*.currentStart
+            r.*.waitingForPassword = false
+        }
+        appendByte(r, b)
+    }
+}
+
+fn finishChild(r: *Runner) -> void {
+    if !r.*.hasChild { return }
+    const waited = pty.wait(&r.*.child)
+    if waited == null {
+        // Wait briefly via hangUp only once peer closed; still collect status.
+        var tries: usize = 0
+        var got: ?usize = null
+        while tries < 20 && got == null {
+            _ = std.time.sleepNanoseconds(10000000)
+            got = pty.wait(&r.*.child)
+            tries += 1
+        }
+        r.*.exitCode = if got == null { 1 } else { got.? }
+    } else {
+        r.*.exitCode = waited.?
+    }
+    pty.hangUp(&r.*.child)
+    r.*.hasChild = false
+    r.*.waitingForPassword = false
+    if r.*.currentLength > 0 { commitLine(r) }
+    if r.*.phase == PHASE_RUNNING {
+        if r.*.exitCode == 0 {
+            r.*.phase = PHASE_DONE
+            r.*.stage = STAGE_DONE
+            r.*.permille = 1000
+        } else {
+            r.*.phase = PHASE_FAILED
+            r.*.stage = STAGE_FAILED
+        }
+    }
+    r.*.revision += 1
+}
+
+// Reads all available PTY bytes without blocking; returns true if anything changed.
+pub fn poll(r: *Runner) -> bool {
+    if !r.*.hasChild || r.*.phase != PHASE_RUNNING { return false }
+    var buffer: [2048]u8 = undefined
+    const ptr: [*]u8 = &buffer
+    var changed = false
+    var closed = false
+    var rounds: usize = 0
+    while rounds < 16 {
+        const got = pty.read(&r.*.child, ptr, 2048)
+        if got > 0 {
+            const count = @bitCast(usize, got)
+            var i: usize = 0
+            while i < count {
+                feedByte(r, buffer[i])
+                i += 1
+            }
+            changed = true
+            rounds += 1
+        } else if got == pty.EAGAIN {
+            break
+        } else {
+            closed = true
+            changed = true
+            break
+        }
+    }
+    if closed {
+        finishChild(r)
+        return true
+    }
+    if changed {
+        checkPasswordPrompt(r)
+        r.*.revision += 1
+        return true
+    }
+    // Check if the child exited even without EOF (e.g. lingering fd).
+    const waited = pty.wait(&r.*.child)
+    if waited != null {
+        r.*.exitCode = waited.?
+        pty.hangUp(&r.*.child)
+        r.*.hasChild = false
+        r.*.waitingForPassword = false
+        if r.*.currentLength > 0 { commitLine(r) }
+        if r.*.exitCode == 0 {
+            r.*.phase = PHASE_DONE
+            r.*.stage = STAGE_DONE
+            r.*.permille = 1000
+        } else {
+            r.*.phase = PHASE_FAILED
+            r.*.stage = STAGE_FAILED
+        }
+        r.*.revision += 1
+        return true
+    }
+    return false
+}

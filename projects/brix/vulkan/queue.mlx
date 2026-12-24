@@ -404,9 +404,19 @@ pub fn getFenceHandle(handle: vk.Device, given: vk.Fence, into: *u32) -> vk.Resu
 // Submits
 
 const MOST_STREAMS: usize = 64
-// How often a submit the kernel answers busy is asked (the kernel waits
-// 50 ms for room each time: five seconds in all).
-pub const BUSY_TRIES: usize = 100
+// How many words its streams may have together: the kernel runs its copy
+// of them, which has COPY_BYTES of room with the kernel's own words in
+// front, and ends on eight words (kernel/gpu_work.mlx; test 518 holds
+// this against it).
+pub const MOST_SUBMIT_WORDS: usize = 0x40000 - 144 - 7
+// How often a submit the kernel answers busy is asked, and how long the
+// thread sleeps between two of them: half a millisecond, then twice as
+// long each time up to 16 ms, five seconds in all. (The kernel itself
+// waits for room a millisecond at the most, with every processor's calls
+// held up behind it: the waiting is the program's to do.)
+pub const BUSY_TRIES: usize = 320
+const FIRST_NAP_NS: u64 = 500000
+const MOST_NAP_NS: u64 = 16000000
 
 pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo, given: vk.Fence) -> vk.Result {
     const queueObject: *device.QueueObject = unsafe { @ptrFromInt(*device.QueueObject, queue) }
@@ -422,6 +432,7 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
         streams[0] = gpucard.Stream.{ .engine = gpucard.Engine.COMPUTE, .flags = 0, .address = owner.*.preamble.address, .words = @intCast(u64, owner.*.preambleWords) }
     }
     var n: usize = 1
+    var words = @intCast(usize, streams[0].words)
     var k: usize = 0
     while k < @intCast(usize, count) {
         const submit = &submits.?[k]
@@ -431,14 +442,17 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
             // More than one of the kernel's submits takes: what stands
             // there so far is given first, by itself (a command buffer
             // takes no state from the one before it).
-            if n > 1 && n + cb.*.current + 1 > MOST_STREAMS {
+            const its = commands.wordsOf(cb)
+            if n > 1 && (n + cb.*.current + 1 > MOST_STREAMS || words + its > MOST_SUBMIT_WORDS) {
                 const early = give(owner, &streams, n, owner.*.ownFence)
                 if early != vk.Result.success { return early }
                 n = 1
+                words = @intCast(usize, streams[0].words)
             }
             // (a command buffer of the other family: not on this ring)
             if cb.*.graphics != graphics { return vk.Result.errorUnknown }
             n += commands.streamsOf(submit.*.pCommandBuffers.?[b], &streams, n)
+            words += its
             b += 1
         }
         k += 1
@@ -461,12 +475,17 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
 fn give(owner: *DeviceObject, streams: *const [64]gpucard.Stream, n: usize, fenceHandle: u32) -> vk.Result {
     // busy is the card not having run enough of the earlier work to take
     // more (the context's own, or with other programs' the whole
-    // ring's): the kernel waited a little while for room before it said
-    // so, and the submit is asked again, BUSY_TRIES times at the most (a
-    // few seconds, as long as a frame is waited for), before it fails.
+    // ring's): the thread sleeps, and the submit is asked again,
+    // BUSY_TRIES times at the most (a few seconds, as long as a frame is
+    // waited for), before it fails.
     var sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
     var tries: usize = 1
+    var nap = FIRST_NAP_NS
+    var none = WaitItem.{ .handle = 0, .want = 0, .seen = 0, .reserved = 0 }
     while sequence == -device.BUSY && tries < BUSY_TRIES {
+        // (A wait on nothing is a sleep.)
+        _ = device.cardWait(@intFromPtr(&none), 0, nap)
+        if nap < MOST_NAP_NS { nap *= 2 }
         sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
         tries += 1
     }

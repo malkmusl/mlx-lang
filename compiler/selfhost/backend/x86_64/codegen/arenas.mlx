@@ -1,0 +1,317 @@
+// The thread's arena where an @asm has taken r14 and r15
+// (spec/02-compiler/x86_64.xml, Arenas). A text that changes them runs
+// while the thread's own lie in the function's frame, and a signal or an
+// event may come in the middle of it: the kernel calls the handler with
+// the registers as the text has them, and the handler's first value would
+// go wherever r14 points by then. So a program with such a text has
+//
+//   a table, __mlx_asm_arenas: the places of these texts, and where in the
+//   frame the two registers lie while each runs;
+//   an entry, __mlx_asm_entry, which a handler calls before its first
+//   value: it looks the interrupted address up in the table and takes the
+//   registers from that frame.
+//
+// A program without such a text has neither, and its functions are as
+// before; nor has one without an operating system, whose own trap code
+// knows its arenas.
+//
+// Who calls what. On Linux the kernel calls a handler with rdx at the
+// ucontext, which lies right above the return address, and returns through
+// the restorer std gives it: `mov rax, 15; syscall` (std.os.linux.process,
+// restorer; the bytes every unwinder knows a signal's frame by), or
+// std.crash's mlxCompositorSignalReturn. Every function that may be a
+// handler looks whether it was called so: the exports, and the functions of
+// at most three parameters whose address the program takes (std.live's
+// handlers are such). On brixOS the kernel calls mlxUpcall alone, with rdi
+// at the context (std/bootstrap/os/upcalls.mlx).
+//
+// A handler may itself be interrupted before it has its registers right:
+// two signals that wait together are delivered at once, the second as if
+// it had interrupted the first handler's first instruction. So the first
+// instructions of a function that calls the entry are in the table too,
+// and the entry's own: an address there leads on to what that handler had
+// interrupted. Once the entry is through the handler has the right
+// registers to its end (an export keeps them in its frame after that, and
+// its epilogue brings the same ones back; what the text had comes back
+// from the ucontext).
+//
+// std.crash reads the faulting thread's r14 and r15 from the ucontext to
+// know its arena. Its handler does not return, so the entry puts the right
+// ones there. (Not on brixOS: a context goes back to what it interrupted.
+// A crash in such a text on a second thread there is reported without the
+// thread's own words.)
+const encoder = @import("../encoder.mlx")
+const lir_module = @import("../../../ir/lir.mlx")
+const state_module = @import("./state.mlx")
+const mem = @import("../../../../../std/bootstrap/mem.mlx")
+const vector = @import("../../../../../std/bootstrap/vector.mlx")
+
+const State = state_module.State
+
+const TABLE: []const u8 = "__mlx_asm_arenas"
+const ENTRY: []const u8 = "__mlx_asm_entry"
+const UPCALL: []const u8 = "mlxUpcall"
+const SIGNAL_RETURN: []const u8 = "mlxCompositorSignalReturn"
+
+// r14 and r15 in a set of registers.
+pub const ARENA_REGISTERS: usize = 49152
+
+// A stretch of the code, from `start` up to `end`. In a text the thread's
+// r14 lies at rbp - `base` and its r15 at rbp - `limit`; both are 0 for the
+// first instructions of a function that may be a handler. In the table each is a 32-bit word, the
+// first two counted from the table's address, the others as they are added
+// to rbp; an entry of zeros ends it.
+pub const Range = struct { start: usize, end: usize, base: i32, limit: i32 }
+
+// The code below reads the table's words by rcx (start, then r15's place)
+// and rbx (end, then r14's), the interrupted address less the table's by
+// rax, the ucontext by r11 (r8 at 40, ... r14 88, r15 96, rbp 120, rdx 136,
+// rsp 160, rip 168). It writes r14 and r15 only when it has found them,
+// and rdx never: a signal that comes in the middle finds both as they were.
+const SIGNAL_ENTRY = [178]u8{
+    0x51, // push rcx
+    0x53, // push rbx
+    0x49, 0x89, 0xD3, // mov r11, rdx
+    //  again:
+    0x49, 0x8B, 0x43, 0xF8, // mov rax, [r11 - 8]
+    0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, // lea r10, [mlxCompositorSignalReturn]
+    0x4C, 0x39, 0xD0, // cmp rax, r10
+    0x74, 0x0F, // je signal
+    0x49, 0xBA, 0x48, 0xC7, 0xC0, 0x0F, 0x00, 0x00, 0x00, 0x0F, // mov r10, 0x0F0000000FC0C748
+    0x4C, 0x39, 0x10, // cmp [rax], r10
+    0x75, 0x57, // jne done
+    //  signal:
+    0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, // lea r10, [__mlx_asm_arenas]
+    0x49, 0x8B, 0x83, 0xA8, 0x00, 0x00, 0x00, // mov rax, [r11 + 168]
+    0x4C, 0x29, 0xD0, // sub rax, r10
+    //  next:
+    0x49, 0x63, 0x0A, // movsxd rcx, dword [r10]
+    0x49, 0x63, 0x5A, 0x04, // movsxd rbx, dword [r10 + 4]
+    0x49, 0x83, 0xC2, 0x10, // add r10, 16
+    0x85, 0xDB, // test ebx, ebx
+    0x74, 0x37, // je done
+    0x48, 0x39, 0xC8, // cmp rax, rcx
+    0x7C, 0xEC, // jl next
+    0x48, 0x39, 0xD8, // cmp rax, rbx
+    0x7D, 0xE7, // jge next
+    0x49, 0x63, 0x5A, 0xF8, // movsxd rbx, dword [r10 - 8]
+    0x85, 0xDB, // test ebx, ebx
+    0x74, 0x28, // je export
+    0x49, 0x63, 0x4A, 0xFC, // movsxd rcx, dword [r10 - 4]
+    0x49, 0x8B, 0x43, 0x78, // mov rax, [r11 + 120]
+    0x4C, 0x8B, 0x34, 0x18, // mov r14, [rax + rbx]
+    0x4C, 0x8B, 0x3C, 0x08, // mov r15, [rax + rcx]
+    0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, // lea r10, [mlxCompositorSignalReturn]
+    0x4C, 0x39, 0x52, 0xF8, // cmp [rdx - 8], r10
+    0x75, 0x08, // jne done
+    0x4C, 0x89, 0x72, 0x58, // mov [rdx + 88], r14
+    0x4C, 0x89, 0x7A, 0x60, // mov [rdx + 96], r15
+    //  done:
+    0x5B, // pop rbx
+    0x59, // pop rcx
+    0xC3, // ret
+    //  export:
+    0x48, 0x29, 0xC8, // sub rax, rcx
+    0x49, 0x8B, 0x9B, 0xA0, 0x00, 0x00, 0x00, // mov rbx, [r11 + 160]
+    0x48, 0x83, 0xC3, 0x08, // add rbx, 8
+    0x48, 0x83, 0xF8, 0x01, // cmp rax, 1
+    0x72, 0x0E, // jb entered
+    0x48, 0x8D, 0x5B, 0x08, // lea rbx, [rbx + 8]
+    0x74, 0x08, // je entered
+    0x49, 0x8B, 0x5B, 0x78, // mov rbx, [r11 + 120]
+    0x48, 0x83, 0xC3, 0x10, // add rbx, 16
+    //  entered:
+    0x4D, 0x8B, 0x9B, 0x88, 0x00, 0x00, 0x00, // mov r11, [r11 + 136]
+    0x49, 0x39, 0xDB, // cmp r11, rbx
+    0x0F, 0x84, 0x55, 0xFF, 0xFF, 0xFF, // je again
+    0xEB, 0xC9, // jmp done
+}
+// The offsets of the 32-bit fields for the return function of std.crash's
+// handler (the table itself in a program without one: no return address)
+// and for the table.
+const SIGNAL_RETURN_FIELDS = [2]usize{ 12, 105 }
+const SIGNAL_TABLE_FIELD: usize = 39
+
+// The same for the upcall: the context's words are in the order of
+// upcalls.mlx (rbp 64, rdi 72, rip 136).
+const UPCALL_ENTRY = [80]u8{
+    0x51, // push rcx
+    0x53, // push rbx
+    0x49, 0x89, 0xFB, // mov r11, rdi
+    //  again:
+    0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00, // lea r10, [__mlx_asm_arenas]
+    0x49, 0x8B, 0x83, 0x88, 0x00, 0x00, 0x00, // mov rax, [r11 + 136]
+    0x4C, 0x29, 0xD0, // sub rax, r10
+    //  next:
+    0x49, 0x63, 0x0A, // movsxd rcx, dword [r10]
+    0x49, 0x63, 0x5A, 0x04, // movsxd rbx, dword [r10 + 4]
+    0x49, 0x83, 0xC2, 0x10, // add r10, 16
+    0x85, 0xDB, // test ebx, ebx
+    0x74, 0x22, // je done
+    0x48, 0x39, 0xC8, // cmp rax, rcx
+    0x7C, 0xEC, // jl next
+    0x48, 0x39, 0xD8, // cmp rax, rbx
+    0x7D, 0xE7, // jge next
+    0x49, 0x63, 0x5A, 0xF8, // movsxd rbx, dword [r10 - 8]
+    0x85, 0xDB, // test ebx, ebx
+    0x74, 0x13, // je upcall
+    0x49, 0x63, 0x4A, 0xFC, // movsxd rcx, dword [r10 - 4]
+    0x49, 0x8B, 0x43, 0x40, // mov rax, [r11 + 64]
+    0x4C, 0x8B, 0x34, 0x18, // mov r14, [rax + rbx]
+    0x4C, 0x8B, 0x3C, 0x08, // mov r15, [rax + rcx]
+    //  done:
+    0x5B, // pop rbx
+    0x59, // pop rcx
+    0xC3, // ret
+    //  upcall:
+    0x4D, 0x8B, 0x5B, 0x48, // mov r11, [r11 + 72]
+    0xEB, 0xB5, // jmp again
+}
+const UPCALL_TABLE_FIELD: usize = 8
+
+// Whether the program needs the table: it has a text that changes r14 or
+// r15 and comes back.
+fn wanted(state: *State) -> bool {
+    const lir = state.*.lir
+    if lir_module.assemblyCount(lir) == 0 || state.*.freestanding { return false }
+    var index: usize = 0
+    while index < lir_module.instCount(lir) {
+        const instruction = lir_module.getInst(lir, index)
+        if lir_module.isAssembly(lir, instruction) {
+            const block = lir_module.assemblyAt(lir, instruction.arg0)
+            if block.*.returns && block.*.writes & ARENA_REGISTERS != 0 { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+// Before the first function.
+pub fn begin(state: *State) -> void {
+    if !wanted(state) { return }
+    state.*.arenaRanges = State.createVector(state.*.allocator, @sizeOf(Range), @alignOf(Range), 16)
+    state.*.arenaTable = true
+    const count = lir_module.symbolCount(state.*.lir)
+    state.*.arenaHandlers = state.*.allocator.alloc(count + 1, 1).?
+    var index: usize = 0
+    while index < count {
+        state.*.arenaHandlers[index] = 0
+        index += 1
+    }
+    if state.*.brixos { return }
+    index = 0
+    while index < lir_module.instCount(state.*.lir) {
+        const instruction = lir_module.getInst(state.*.lir, index)
+        if instruction.opcode == lir_module.Opcode.func_sym { state.*.arenaHandlers[instruction.arg0] = 1 }
+        index += 1
+    }
+    index = 0
+    while index < lir_module.globalAddressCount(state.*.lir) {
+        const address = lir_module.getGlobalAddress(state.*.lir, index)
+        if address.kind == lir_module.ADDRESS_FUNCTION { state.*.arenaHandlers[address.target] = 1 }
+        index += 1
+    }
+}
+
+// Whether the function whose label is at `index`, no export, may be a
+// signal's handler: its address is taken, and it has at most the three
+// parameters the kernel gives one.
+fn mayHandle(state: *State, index: usize, symbol: usize) -> bool {
+    if state.*.arenaHandlers[symbol] == 0 { return false }
+    var parameters: usize = 0
+    var at = index + 1
+    while at < lir_module.instCount(state.*.lir) {
+        const instruction = lir_module.getInst(state.*.lir, at)
+        if instruction.opcode == lir_module.Opcode.label { break }
+        if instruction.opcode == lir_module.Opcode.param { parameters += 1 }
+        at += 1
+    }
+    return parameters <= 3
+}
+
+pub fn note(state: *State, start: usize, end: usize, base: i32, limit: i32) -> void {
+    if !state.*.arenaTable { return }
+    var range = Range.{ .start = start, .end = end, .base = base, .limit = limit }
+    unsafe { const added = vector.Vector.appendAt(state.*.arenaRanges, @ptrCast([*]const u8, &range)) }
+}
+
+// Before a function keeps or uses r14 and r15 (its label is at `index`,
+// its frame is made, rdx is as it was given): the entry, when a handler
+// may be what it is. `start` is its first instruction.
+pub fn enter(state: *State, index: usize, exported: bool, start: usize) -> void {
+    if !state.*.arenaTable { return }
+    const symbol_id = lir_module.getInst(state.*.lir, index).arg0
+    const symbol = lir_module.getSymbol(state.*.lir, symbol_id)
+    const enc = state.*.enc
+    if state.*.brixos {
+        if !exported || !isNamed(symbol, UPCALL) { return }
+        encoder.emitCallRel(enc, ENTRY.pointer, ENTRY.length)
+    } else {
+        if !exported && !mayHandle(state, index, symbol_id) { return }
+        if exported && isNamed(symbol, SIGNAL_RETURN) { state.*.arenaSignalReturn = true }
+        // lea rax, [rbp + 16]; cmp rdx, rax; jne past the call: a
+        // signal's ucontext lies there and nowhere else.
+        encoder.emit4(enc, 0x48, 0x8D, 0x45, 0x10)
+        encoder.emit3(enc, 0x48, 0x39, 0xC2)
+        encoder.emit2(enc, 0x75, 0x05)
+        encoder.emitCallRel(enc, ENTRY.pointer, ENTRY.length)
+    }
+    encoder.forgetEverything(enc)
+    note(state, start, encoder.pos(enc), 0, 0)
+}
+
+fn isNamed(symbol: lir_module.Symbol, name: []const u8) -> bool {
+    return symbol.length == name.length && mem.eql(symbol.pointer, name.pointer, name.length)
+}
+
+// After the last function: the entry, then the table.
+pub fn finish(state: *State) -> void {
+    if !state.*.arenaTable { return }
+    const enc = state.*.enc
+    // (Its stretch begins two bytes early: rbp is the handler's already in
+    // its first instructions, as it is from a handler's third byte on.)
+    while encoder.pos(enc) % 16 != 14 { encoder.emit1(enc, 144) }
+    encoder.emit2(enc, 144, 144)
+    const start = encoder.pos(enc)
+    encoder.defineSymbol(enc, ENTRY.pointer, ENTRY.length)
+    if state.*.brixos {
+        encoder.appendBytes(enc, &UPCALL_ENTRY, UPCALL_ENTRY.length)
+        encoder.addAssemblyFixup(enc, encoder.FixupKind.lea_rip_rel32, start + UPCALL_TABLE_FIELD, TABLE.pointer, TABLE.length, 0)
+    } else {
+        encoder.appendBytes(enc, &SIGNAL_ENTRY, SIGNAL_ENTRY.length)
+        encoder.addAssemblyFixup(enc, encoder.FixupKind.lea_rip_rel32, start + SIGNAL_TABLE_FIELD, TABLE.pointer, TABLE.length, 0)
+        var at: usize = 0
+        while at < 2 {
+            if state.*.arenaSignalReturn {
+                encoder.addAssemblyFixup(enc, encoder.FixupKind.lea_rip_rel32, start + SIGNAL_RETURN_FIELDS[at], SIGNAL_RETURN.pointer, SIGNAL_RETURN.length, 0)
+            } else {
+                encoder.addAssemblyFixup(enc, encoder.FixupKind.lea_rip_rel32, start + SIGNAL_RETURN_FIELDS[at], TABLE.pointer, TABLE.length, 0)
+            }
+            at += 1
+        }
+    }
+    note(state, start - 2, encoder.pos(enc), 0, 0)
+    while encoder.pos(enc) % 16 != 0 { encoder.emit1(enc, 144) }
+    const table = encoder.pos(enc)
+    encoder.defineSymbol(enc, TABLE.pointer, TABLE.length)
+    var index: usize = 0
+    while index < state.*.arenaRanges.*.length {
+        var range: Range = undefined
+        unsafe { range = @ptrCast(*Range, vector.Vector.at(state.*.arenaRanges.*, index)).* }
+        encoder.emitImm32(enc, distance(range.start, table))
+        encoder.emitImm32(enc, distance(range.end, table))
+        encoder.emitImm32(enc, 0 - range.base)
+        encoder.emitImm32(enc, 0 - range.limit)
+        index += 1
+    }
+    index = 0
+    while index < 4 {
+        encoder.emitImm32(enc, 0)
+        index += 1
+    }
+    State.destroyVector(state, state.*.arenaRanges)
+    state.*.allocator.free(state.*.arenaHandlers, lir_module.symbolCount(state.*.lir) + 1, 1)
+    state.*.arenaTable = false
+}
+
+fn distance(place: usize, table: usize) -> i32 { return @intCast(i32, @intCast(i64, place) - @intCast(i64, table)) }

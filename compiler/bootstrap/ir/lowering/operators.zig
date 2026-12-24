@@ -33,8 +33,8 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
         if (taggedOperand(builder, node.data.lhs) or taggedOperand(builder, node.data.rhs)) return lowerPresenceComparison(builder, node_index, tag);
     }
 
-    const lhs = try builder.lowerNode(node.data.lhs) orelse return null;
-    const rhs = try builder.lowerNode(node.data.rhs) orelse return null;
+    const lhs = try lowerOperand(builder, node.data.lhs, node.data.rhs) orelse return null;
+    const rhs = try lowerOperand(builder, node.data.rhs, node.data.lhs) orelse return null;
     const type_id = builder.sema.node_types.get(node_index) orelse return null;
     if (semantic_operators.isComparison(tag)) {
         const result = try emitComparison(builder, tag, lhs, rhs, type_id);
@@ -52,6 +52,17 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const core = coreForToken(tag) orelse return null;
     const result = try emitPolicy(builder, core, policyForToken(tag), lhs, rhs, type_id);
     return result;
+}
+
+/// An operand: an integer literal beside an f32 or f64 (`x + 1`, `x == 3`)
+/// is that float (LirBuilder.lowerTyped).
+fn lowerOperand(builder: anytype, operand: Node.Index, other: Node.Index) !?Inst.Index {
+    const type_id = builder.sema.node_types.get(operand) orelse return builder.lowerNode(operand);
+    const other_type = builder.sema.node_types.get(other) orelse return builder.lowerNode(operand);
+    const wanted = builder.sema.type_pool.get(other_type).data;
+    if (isComptimeInteger(builder.sema.type_pool.get(type_id)) and wanted == .primitive and
+        (wanted.primitive == .f32_type or wanted.primitive == .f64_type)) return builder.lowerTyped(operand, other_type);
+    return builder.lowerNode(operand);
 }
 
 /// An optional whose null is no niche of its payload (optionals.zig).

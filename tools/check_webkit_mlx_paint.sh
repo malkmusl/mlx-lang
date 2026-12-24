@@ -10,18 +10,20 @@
 # painted light and, as PAGE@dark, with --dark: its canvas, a
 # prefers-color-scheme rule, system colours and the form controls and
 # selection of the port's theme in the dark variant; as PAGE@forcedark,
-# with --dark --force-dark: forced dark mode, a light page's colours
-# inverted and its image's pixels kept, pages with dark designs of their
-# own left as they are; WebGL's canvases, M8: a triangle, a texture from
+# with --dark --force-dark: forced dark mode, a light page's ground, text
+# and pale colours turned and its saturated ones kept, pages with dark
+# designs of their own left as they are (more of it:
+# tools/check_webkit_mlx_dark.sh); WebGL's canvases, M8: a triangle, a texture from
 # an image, uniforms, WebGL 2's instanced drawing, skipped without a
 # Vulkan driver). A page passes when no more pixels than pages.txt
 # allows differ from the reference by more than its tolerance in a channel;
 # the check fails when a page fails that pages.txt does not list as known
 # to (with its cause).
 #
-#   tools/check_webkit_mlx_paint.sh [--no-build] [-j N] [--keep DIR] [PAGE...]
+#   tools/check_webkit_mlx_paint.sh [--no-build] [-j N] [--program PROGRAM] [--keep DIR] [PAGE...]
 #     (--no-build: the program as it is; -j: the build's jobs, 2 by
-#     default; --keep: the paintings, kept in DIR)
+#     default; --program: another webcore-dump, not built; --keep: the
+#     paintings, kept in DIR)
 set -uo pipefail
 # to_end READER...: a pipe's reader that stops early (grep -q, head), and after
 # it the pipe read to its end: the writer is not killed by SIGPIPE, which
@@ -38,11 +40,13 @@ fail() { echo "FAIL $1" >&2; exit 1; }
 build=1
 jobs=2
 keep=""
+program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 chosen=()
 while [[ $# -gt 0 ]]; do
     case $1 in
         --no-build) build=0 ;;
         -j) jobs=$2; shift ;;
+        --program) program=$(realpath "$2"); build=0; shift ;;
         --keep) keep=$2; shift ;;
         -*) fail "unknown argument $1" ;;
         *) chosen+=("$1") ;;
@@ -55,7 +59,6 @@ if [[ $build -eq 1 ]]; then
     ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { tail -20 "$work/build.log"; fail "./mlx build $targets"; }
     echo "ok   ./mlx build $targets"
 fi
-program=$repo_root/mlx-out/webkit/mlx/bin/webcore-dump
 [[ -x "$program" ]] || fail "$program is missing"
 
 # The fonts: Ahem as a test font; Liberation for the families a page

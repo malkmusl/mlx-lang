@@ -6,7 +6,8 @@
 // textures for granted; the port's images are raster: the CPU compositor
 // draws the SkImage itself (SkiaCompositingLayer asks for skiaImage()),
 // the GPU compositor uploads its pixels into a texture once
-// (TextureMapper's path, as WebKit's file does for a raster image).
+// (TextureMapper's path, as WebKit's file does for a raster image). An
+// <img>'s follows the page's dark mode (MlxDarkImages.h).
 #include "config.h"
 #include "CoordinatedPlatformLayerBufferNativeImage.h"
 
@@ -15,17 +16,72 @@
 #include "BitmapTexturePool.h"
 #include "CoordinatedPlatformLayerBufferRGB.h"
 #include "GLFence.h"
+#include "MlxDarkImages.h"
 #include "NativeImage.h"
 #include "TextureMapperFlags.h"
 #include <skia/core/SkPixmap.h>
 
 namespace WebCore {
 
+// An <img>'s on a page that may be painted dark, inside the buffer the
+// layer has: the image as it is, or what the page would show of it.
+class MlxDarkFollowingBuffer final : public CoordinatedPlatformLayerBuffer {
+    WTF_MAKE_TZONE_ALLOCATED_INLINE(MlxDarkFollowingBuffer);
+public:
+    MlxDarkFollowingBuffer(Ref<NativeImage>&& image, OptionSet<TextureMapperFlags> flags, const std::atomic<bool>& dark)
+        : CoordinatedPlatformLayerBuffer(Type::NativeImage, image->size(), flags, nullptr)
+        , m_dark(dark)
+        , m_image(image.copyRef())
+        , m_original(makeUnique<CoordinatedPlatformLayerBufferNativeImage>(WTF::move(image), flags, nullptr))
+    {
+    }
+
+    void paintToTextureMapper(TextureMapper& textureMapper, const FloatRect& targetRect, const TransformationMatrix& modelViewMatrix, float opacity) final
+    {
+        shown().paintToTextureMapper(textureMapper, targetRect, modelViewMatrix, opacity);
+    }
+    sk_sp<SkImage> skiaImage() final { return shown().skiaImage(); }
+
+private:
+    CoordinatedPlatformLayerBuffer& shown()
+    {
+        if (!m_dark.load())
+            return *m_original;
+        // (Again whenever a layer's ground changed: mostly the same answer.)
+        if (auto grounds = MlxDarkCompositedImages::grounds(); m_asked != grounds) {
+            m_asked = grounds;
+            auto changed = MlxDarkCompositedImages::changed(m_image->platformImage());
+            if (auto identifier = changed ? changed->uniqueID() : 0; identifier != m_changedIdentifier) {
+                m_changedIdentifier = identifier;
+                m_changed = nullptr;
+                if (RefPtr image = NativeImage::create(WTF::move(changed)))
+                    m_changed = makeUnique<CoordinatedPlatformLayerBufferNativeImage>(image.releaseNonNull(), OptionSet<TextureMapperFlags> { TextureMapperFlags::ShouldBlend }, nullptr);
+            }
+        }
+        return m_changed ? *m_changed : *m_original;
+    }
+
+    const std::atomic<bool>& m_dark;
+    std::optional<unsigned> m_asked;
+    uint32_t m_changedIdentifier { 0 };
+    const Ref<NativeImage> m_image;
+    std::unique_ptr<CoordinatedPlatformLayerBuffer> m_original;
+    std::unique_ptr<CoordinatedPlatformLayerBuffer> m_changed;
+};
+
 std::unique_ptr<CoordinatedPlatformLayerBufferNativeImage> CoordinatedPlatformLayerBufferNativeImage::create(Ref<NativeImage>&& image, std::unique_ptr<GLFence>&& fence)
 {
     OptionSet<TextureMapperFlags> flags;
     if (image->hasAlpha())
         flags.add(TextureMapperFlags::ShouldBlend);
+    if (auto* dark = MlxDarkCompositedImages::current()) {
+        // (What is cut out of an opaque one is transparent.)
+        flags.add(TextureMapperFlags::ShouldBlend);
+        auto following = makeUnique<MlxDarkFollowingBuffer>(image.copyRef(), flags, *dark);
+        auto result = makeUnique<CoordinatedPlatformLayerBufferNativeImage>(WTF::move(image), flags, WTF::move(fence));
+        result->m_buffer = WTF::move(following);
+        return result;
+    }
     return makeUnique<CoordinatedPlatformLayerBufferNativeImage>(WTF::move(image), flags, WTF::move(fence));
 }
 
@@ -68,6 +124,8 @@ void CoordinatedPlatformLayerBufferNativeImage::paintToTextureMapper(TextureMapp
 
 sk_sp<SkImage> CoordinatedPlatformLayerBufferNativeImage::skiaImage()
 {
+    if (m_buffer && m_buffer->type() == Type::NativeImage)
+        return m_buffer->skiaImage();
     return m_image ? m_image->platformImage() : nullptr;
 }
 

@@ -152,6 +152,26 @@ echo "ok   large symbol tables and histories fit in the value arena"
 "$work/mlx-observatory" -C "$tree" callers greet > "$work/callers.txt"
 grep -q "app/main.mlx:5:.*main" "$work/callers.txt" && grep -q "lib/extra.mlx:3:.*twice" "$work/callers.txt" || fail "the command line did not find greet's callers" "$work/callers.txt"
 echo "ok   the command line: mlx-codemap -C TREE callers greet"
+
+# A function that only the text of an @asm calls has a caller; one whose
+# address is an operand's value is read.
+mkdir -p "$work/assembly/app"
+cat > "$work/assembly/app/main.mlx" <<'MLX'
+export fn added(a: u64) -> u64 { return a + 1 }
+
+noinline fn calling(a: u64) -> u64 {
+    return unsafe { @asm(u64, "call {f}", .f = symbol(added), .a = spent(rdi, a), .r = out(rax), clobber(sysv)) }
+}
+
+noinline fn passing(f: fn(u64) -> u64) -> u64 {
+    return unsafe { @asm(u64, "mov {r}, {f}", .f = in(reg, added), .r = out(reg)) }
+}
+
+pub fn main() -> u8 { return if calling(1) + passing(added) > 2 { 0 } else { 1 } }
+MLX
+"$work/mlx-observatory" -C "$work/assembly" callers added > "$work/callers.txt"
+grep -q "app/main.mlx:4:.*: calling$" "$work/callers.txt" && [[ $(grep -c "app/main.mlx:[0-9]*:[0-9]*: " "$work/callers.txt") -eq 2 ]] || fail "the call from an @asm's text is not found" "$work/callers.txt"
+echo "ok   the command line: mlx-codemap -C TREE callers added, called by an @asm's text"
 "$work/mlx-observatory" -C "$tree" workarounds > "$work/workarounds.txt"
 grep -A1 "^== 1x Arrays cast to many-pointers" "$work/workarounds.txt" | to_end grep -q "lib/extra.mlx:5:8: function first" \
     && grep -A1 "^== 1x Declared undefined, set in unsafe" "$work/workarounds.txt" | to_end grep -q "lib/extra.mlx:5:8: function first" \

@@ -491,6 +491,7 @@ pub const LirBuilder = struct {
             try self.slice_lengths.put(payload, try self.emitInst(.{ .opcode = .const_i, .type_id = byte, .data = .{ .const_i = 1 } }));
             return payload;
         }
+        if (self.untypedIntegerForFloat(node_idx, expected_type)) return self.lowerIntegerAsFloat(node_idx, expected_type);
         const value = try self.lowerNode(node_idx) orelse return null;
         // null where an optional slice is wanted is the pair (0, 0): the
         // length word is written too (TypePool.isTwoWordValue).
@@ -526,6 +527,44 @@ pub const LirBuilder = struct {
             });
         }
         return value;
+    }
+
+    fn untypedIntegerForFloat(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) bool {
+        const expected = self.sema.type_pool.get(expected_type);
+        if (expected.data != .primitive or (expected.data.primitive != .f32_type and expected.data.primitive != .f64_type)) return false;
+        const given = self.sema.type_pool.get(self.sema.node_types.get(node_idx) orelse return false);
+        return given.data == .primitive and given.data.primitive == .comptime_int_type;
+    }
+
+    /// An integer literal, or a value worked out of literals, where an f32
+    /// or f64 is wanted: that float, exactly (spec types.xml, Conversions);
+    /// an integer the type cannot hold, and one worked out at run time, are
+    /// refused, not cut or rounded. An `if` or a `match` of literals has the
+    /// float's type, and each branch is converted.
+    fn lowerIntegerAsFloat(self: *LirBuilder, node_idx: Node.Index, expected_type: Type.Id) std.mem.Allocator.Error!?Inst.Index {
+        const node = self.sema.ast_tree.nodes.get(node_idx);
+        const tag = node.tag;
+        const value = self.sema.const_values.get(node_idx) orelse {
+            // (A branch's block of the literal alone.)
+            if (tag == .block and node.data.rhs == node.data.lhs + 1) return self.lowerTyped(self.sema.ast_tree.extra_data[node.data.lhs], expected_type);
+            if (tag == .if_stmt or tag == .match_stmt) {
+                try self.sema.node_types.put(node_idx, expected_type);
+                return self.lowerNode(node_idx);
+            }
+            try self.refuse(node_idx, "Stage 0 cannot lower an integer without a type as a float: its value is not known here");
+            return null;
+        };
+        // (A literal is never negative; another value's bits are signed.)
+        const signed: i64 = @bitCast(value);
+        const integer: i128 = if (tag == .integer_literal) value else signed;
+        const digits: i128 = @as(i128, 1) << @as(u7, if (self.sema.type_pool.get(expected_type).data.primitive == .f32_type) 24 else 53);
+        var odd = integer;
+        while (odd != 0 and @rem(odd, 2) == 0) odd = @divExact(odd, 2);
+        if (odd > digits or odd < -digits) {
+            try self.refuse(node_idx, "Integer literal is no value of the float type exactly");
+            return null;
+        }
+        return try self.emitInst(.{ .opcode = .const_f, .type_id = expected_type, .data = .{ .const_f = @floatFromInt(integer) } });
     }
 
     /// An undefined value of `type_id`. An aggregate value is the address of

@@ -326,7 +326,9 @@ right side of `&&` and `||` that a known left side decides, and a loop
 whose condition is known to be false or whose range is known to be empty
 (no body). A cast known out of range, a field the type lacks or a
 `@compileError` in what such a condition removes is not reached
-(`tests/532_comptime_pruning_runtime.mlx` → 13).
+(`tests/532_comptime_pruning_runtime.mlx` → 13). Such a `match` in a
+generic function's instance has the type of the arm it selects, not one
+the arms have in common (`tests/899_instance_match_type_runtime.mlx`).
 
 ## Reflection builtins
 

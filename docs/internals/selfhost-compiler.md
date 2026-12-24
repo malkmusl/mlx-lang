@@ -178,6 +178,45 @@ lowering reports `unsupported_instruction_lowering`/`Phase.codegen`
 [Formats](../reference/formats.md#shared-objects)). Anything unrecognized is
 treated as the input path.
 
+`--wide-overflow=trap|report|wrap` says what a checked `+ - *`, its
+assignment form, a unary `-` or a signed `/` of an integer of 64 to 128
+bits does when it overflows at run time, where runtime safety is on.
+`trap` is the default on x86_64 (`options.mlx`, `checksWideOverflow`):
+`ir/lower.mlx` marks the operation (`emitArithmeticPolicy`,
+`checkNegation`), and the backend emits the operation itself, then `jo`
+(signed) or `jc` (unsigned) to a block at the function's end
+(`backend/x86_64/codegen`: `arithmetic.mlx`, `state.mlx`
+`flushTrapSites`); the block is `ud1` with the reason
+(`encoder.mlx` `emitTrapReason`) and its line is the operation's, so
+`std.crash`'s report and the kernel's say "integer overflow" with the
+function, file and line, as for the narrower integers. Integers of 65
+to 128 bits: the lowering works the overflow out of the operands and the
+result as a word of 1 or 0 and subtracts it from 0 as a checked 64-bit
+subtraction (`ir/lowering/wide.mlx` `overflow`, `lower.mlx`
+`emitWideOverflow`); a `u128`'s sum and difference are checked by the
+carry out of their top word instead, and the product of two words
+widened without a sign is not checked, it always fits. `+% -% *%` never
+check, and a many-pointer's index (`p[i]`, `p + i`) is address
+arithmetic, not checked in any mode. `ir/proven_checks.mlx` takes out
+the checks that cannot fire (known bits of the operands, a value under
+its own test, a counter in memory stepped under its test); without
+`--quiet` the compiler says how many it made and how many it proved
+(`tests/792_wide_overflow_proven_runtime.mlx` has each rule next to a
+neighbour that still traps). `report`: the block calls a thunk that
+keeps the flags, every register and the floating-point state
+(`state.mlx` `emitOverflowThunk`) and calls the program's
+`mlxOverflowReport` with the place, then the arithmetic goes on wrapped;
+`std.crash` has the programs' (each place once, on stderr),
+`projects/brix/kernel/overflow.mlx` the kernel's,
+`projects/brix/priv/service.mlx` privd's (the place alone), and a
+program without one is refused. `wrap`: no check, the only mode where
+the target's code has none (AArch64: the default there, and the other
+two are refused; `docs/internals/compiler-spec-mismatches.md`, OPS-6).
+An unsigned product with a constant written as a comparison of the other
+factor with the largest that fits, before a shift or `lea`, was tried
+and cost twice the instructions of the flags' way in the compiler
+compiling itself.
+
 `driver/reporter.mlx`'s `Reporter` times every step with
 `time.monotonicNanoseconds()`, prints `[name N/total] message` progress
 lines to stderr (suppressible with `--quiet`), and separately exposes

@@ -39,6 +39,9 @@
 #include "PlatformDisplay.h"
 #include "PlatformDisplayMlx.h"
 #include "TextureMapperFlags.h"
+#include <mutex>
+#include <stdlib.h>
+#include <string.h>
 #include <wtf/StdLibExtras.h>
 
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -238,6 +241,22 @@ RefPtr<GraphicsContextGL> createWebProcessGraphicsContextGL(const GraphicsContex
     // GPU that draws wrong or is gone.)
     if (mlxGPUGivenUp())
         return nullptr;
+    // (Our own driver has what WebKit's compositor draws with, but not all
+    // WebGL is: no mip levels, cube maps, points, lines and more than one
+    // sample, and no OpenGL ES 3. ANGLE takes those of any Vulkan driver
+    // for given, so a page would find black textures and missing particles
+    // where it asked for a context and got one. MLX_WEBGL=1 gives it as it
+    // is, for the tests.)
+    if (mlxGPUDriverIsOurs()) {
+        static const char* asked = getenv("MLX_WEBGL");
+        if (!asked || strcmp(asked, "1")) {
+            static std::once_flag said;
+            std::call_once(said, [] {
+                WTFLogAlways("WebGL: not on our own driver yet (it has no mipmaps, cube maps, points and lines): the page is told there is none; MLX_WEBGL=1 tries it");
+            });
+            return nullptr;
+        }
+    }
     return GraphicsContextGLMlx::create(GraphicsContextGLAttributes { attributes });
 }
 

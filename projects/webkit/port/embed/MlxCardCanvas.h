@@ -94,8 +94,12 @@ public:
     // Whether the last frame was the card's.
     bool composed() const { return m_composed; }
 
+    // The bytes of the card's memory that pictures are in, every host's.
+    static size_t held();
+
 private:
     explicit MlxCardCompositor(bool says);
+    void forget();
     enum class Outcome : uint8_t { Composed, Refused, Unknown };
     Outcome compose(const uint32_t* last);
     bool readInto(uint32_t* pixels, const SkRegion&);
@@ -104,9 +108,11 @@ private:
     bool m_says;
     bool m_composed { false };
     IntSize m_size;
-    // The card's picture of the frame, and where it is not the last one's.
+    // The card's picture of the frame, and where it is not the last one's;
+    // and that of the last frame's pixels which this one gave it.
     uint64_t m_key { 0 };
     SkRegion m_lacks;
+    uint64_t m_last { 0 };
     std::unique_ptr<MlxCardRecorder> m_recorder;
     // Frames held against the processor's: of this size, and the kinds of
     // drawing that were among them.

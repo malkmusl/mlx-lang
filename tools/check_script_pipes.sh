@@ -1640,9 +1640,11 @@ CASES
     # to_end itself, on a writer with more to write than a pipe holds (so
     # that the reader's early end is certain to meet a write). First the
     # ground this check stands on: without to_end the pipeline gives 141.
+    # (With SIGPIPE as a terminal has it: where it is ignored from the
+    # start, as in GitHub's runner, the writer fails with 1 instead.)
     big() { echo "the first line"; head -c 1048576 /dev/zero | tr '\0' 'x' | fold -w 64; echo "the last line"; }
     status=0
-    bash -c "set -o pipefail; $(declare -f big); big | grep -q 'the first line'" || status=$?
+    env --default-signal=PIPE bash -c "set -o pipefail; $(declare -f big); big | grep -q 'the first line'" || status=$?
     [[ $status -eq 141 ]] || { echo "FAIL a writer of 1 MiB cut off by grep -q gives $status here, not 141: what this check guards against is not what happens" >&2; return 1; }
     status=0; big | to_end grep -q 'the first line' || status=$?
     [[ $status -eq 0 ]] || { echo "FAIL to_end grep -q: a line that is there gives $status" >&2; return 1; }

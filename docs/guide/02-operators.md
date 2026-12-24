@@ -7,6 +7,7 @@
 `92_saturating_shift_runtime.mlx`, `93_checked_overflow_runtime.mlx`,
 `94_wrapping_shift_count_runtime.mlx`, `113_signed_integer_runtime.mlx`,
 `359_signed_wrapping_runtime.mlx`, `524_narrow_overflow_runtime.mlx`,
+`684_wide_checked_traps_runtime.mlx`, `791_wide_overflow_runtime.mlx`,
 `114_unsigned_comparison_runtime.mlx`, `183_float_exponent_runtime.mlx`,
 `184_signed_right_shift_runtime.mlx`, `203_immediate_alu_gep_runtime.mlx`,
 `207_popcount_runtime.mlx`, `322_float_literal_arithmetic_runtime.mlx`,
@@ -152,6 +153,24 @@ fn main() u8 {
 
 (`tests/114_unsigned_comparison_runtime.mlx`)
 
+## Integer literals beside typed values
+
+An integer literal, and an integer worked out of literals, has no type of
+its own: beside a typed value, as an argument, in a branch or as a pattern
+of a `match` it is a value of the type found there. One that type does not
+hold is MLX-E4001 at its place: `k + (-5)` and `k == -5` with a `u32` k
+(`k - 5` is what is meant), `level == 300` with a `u8`, `if on { 300 }
+else { 1 }` given to a `u8`. A negative mask is the case to know: `~7` is
+-8, so `address & ~7` with a `usize` does not compile, and `address &
+~@intCast(usize, 7)` is the mask
+(`tests/896_integer_literal_typed_runtime.mlx`,
+`tests/support/literal_values_invalid`).
+
+In a `@bitCast` a literal is an integer of the result's width, so
+`@bitCast(u32, -1)` is `0xffffffff` and `@bitCast(i8, 255)` is -1. A float
+literal is an `f64` there: `@bitCast(u32, 0.1)` does not compile, and
+`@bitCast(u32, @floatCast(f32, 0.1))` says whose bits are meant.
+
 ## Float negation
 
 `-x` on an `f32` or `f64` flips the sign bit, as IEEE 754 negation does:
@@ -193,6 +212,17 @@ of a `match` whose other branch is an `f32` (`if on { 1.0 } else { level
 }`), and an element of a tuple given where a tuple with an `f32` there is
 wanted (`tests/788_float_literal_branch_runtime.mlx`, on x86_64 and
 AArch64).
+
+An integer literal may stand where a float is wanted, in all of those
+places, and is that float: `const x: f32 = 3` is 3.0, `r + 1` with an `f32`
+r adds 1.0, `d == 0` compares with 0.0. So is an integer worked out of
+literals (`2 * N + 1` with `const N = 3`). It has to be exact: 16777217 is
+no `f32` (one has 24 bits of precision), 9007199254740993 no `f64`, and
+giving either to one is MLX-E4001; `16777217.0` and `@floatFromInt(f32,
+n)` round. An integer that is no literal, `var i = 3` or a `u32`, never
+becomes a float by itself
+(`tests/895_integer_literal_float_runtime.mlx`,
+`tests/support/literal_values_invalid`).
 
 A float literal is the `f64` nearest to its decimal value, a tie going to
 the even one, as `strtod` reads it: `1.7976931348623157e308` is the
@@ -360,7 +390,8 @@ fn main() u8 {
 
 The bounds are the type's own at every width and sign: an `i8`, `i16`,
 `i32`, `u8`, `u16` or `u32` traps where its range ends, not where the
-64-bit register holding it would. The same holds for the compound forms
+64-bit register holding it would, and an `i64`, `u64`, `isize`, `usize`
+or a wider integer where its own range ends. The same holds for the compound forms
 (`+=`, `-=`, `*=`), for unary `-` (the smallest value of a signed type,
 and anything but 0 of an unsigned one: `0 -% x` is the wrapping
 negation) and for `/` of a signed type (its smallest value divided by
@@ -383,6 +414,32 @@ fn main() u8 {
 backends with `tests/run_narrow_overflow.sh`: the overflowing cases end
 the process with SIGILL, the values in range and the wrapping and
 saturating forms of each type exit 13.)
+
+A 64-bit sum, difference or product traps the same way:
+
+```mlx
+fn next(seed: u64) u64 {
+    return seed * 6364136223846793005 + 1442695040888963407   // traps for most seeds
+}
+
+fn nextWrapping(seed: u64) u64 {
+    return seed *% 6364136223846793005 +% 1442695040888963407 // a generator: modulo 2^64 by design
+}
+```
+
+(`tests/684_wide_checked_traps_runtime.mlx`,
+`tests/791_wide_overflow_runtime.mlx` with `tests/run_wide_overflow.sh`.)
+Write `+%`, `-%` and `*%` where the arithmetic is modulo 2^64 by what it
+is: a hash, a random generator, several small numbers side by side in
+one word, a difference of two counters that may have wrapped. In a loop
+that does little but arithmetic the checks cost time (a pixel loop that
+works out `row * stride + column` for every pixel ran about a fifth
+slower): work out what does not change once outside the loop, or index a
+many-pointer, whose step is address arithmetic and not checked. The
+compiler's `--wide-overflow=report` says each overflowing place once and
+goes on, and `--wide-overflow=wrap` builds without these checks, as
+every build was before the compiler had them; on AArch64, which has no
+such check yet, that is still the default.
 
 For explicit wraparound or clamping semantics, use the `%`- and `|`-prefixed
 compound operators: `+%=`/`-%=`/`*%=` wrap, and `+|=`/`-|=`/`*|=` saturate at

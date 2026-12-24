@@ -165,6 +165,7 @@ desktop	host/control	projects/desktop/settings/main.mlx
 desktop	host/polaris	projects/desktop/files/main.mlx
 desktop	host/pulsar	projects/desktop/pulsar/main.mlx
 desktop	host/comet	projects/desktop/comet/main.mlx
+desktop	host/lander	projects/desktop/installer/main.mlx
 desktop	host/mlx-profile	tools/profile/main.mlx
 desktop	host/mlx-capture	projects/desktop/capture/main.mlx
 desktop	host/mlx-capture.so	--plugin projects/desktop/capture/obs.mlx
@@ -202,6 +203,7 @@ brixos	brixos/polaris	--target=x86_64-brixos projects/desktop/files/main.mlx
 brixos	brixos/control	--target=x86_64-brixos projects/desktop/settings/main.mlx
 brixos	brixos/pulsar	--target=x86_64-brixos projects/desktop/pulsar/main.mlx
 brixos	brixos/comet	--target=x86_64-brixos projects/desktop/comet/main.mlx
+brixos	brixos/lander	--target=x86_64-brixos projects/desktop/installer/main.mlx
 brixos	brixos/synapse	--target=x86_64-brixos projects/desktop/ipc/main.mlx
 brixos	brixos/sentinel	--target=x86_64-brixos projects/desktop/login/main.mlx
 brixos	brixos/aurora	--target=x86_64-brixos projects/desktop/greeter/main.mlx

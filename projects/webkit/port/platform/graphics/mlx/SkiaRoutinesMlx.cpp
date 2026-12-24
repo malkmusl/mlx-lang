@@ -24,6 +24,8 @@ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include "src/core/SkColorPriv.h"
 #include "src/core/SkMemset.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_END
+#include <algorithm>
+#include <climits>
 #include <cstring>
 
 namespace WebCore {
@@ -101,6 +103,20 @@ static void fill(T* buffer, T value, int count)
         memset(buffer, static_cast<uint8_t>(value), static_cast<size_t>(count) * sizeof(T));
         return;
     }
+    // (Of a long run only the start is written word by word, the rest
+    // copied from it: memcpy stores 32 bytes where a word is 8. A dark
+    // ground is to cost what a white one does.)
+    constexpr int start = 1024 / sizeof(T);
+    if (count >= 2 * start) {
+        fill(buffer, value, start);
+        int block = start;
+        for (int filled = start; filled < count; filled += block) {
+            if (filled == 2 * block && block < 4 * start)
+                block = filled;
+            memcpy(buffer + filled, buffer, static_cast<size_t>(std::min(block, count - filled)) * sizeof(T));
+        }
+        return;
+    }
     int i = 0;
     if constexpr (sizeof(T) < 8) {
         uint64_t wide = value;
@@ -123,9 +139,20 @@ static void memset64(uint64_t buffer[], uint64_t value, int count) { fill(buffer
 template<typename T>
 static void rectFill(T buffer[], T value, int count, size_t rowBytes, int height)
 {
-    for (; height > 0; --height) {
-        fill(buffer, value, count);
-        buffer = reinterpret_cast<T*>(reinterpret_cast<char*>(buffer) + rowBytes);
+    if (count <= 0 || height <= 0)
+        return;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(T);
+    if (rowBytes == bytes && bytes * height <= INT_MAX) {
+        fill(buffer, value, count * height);
+        return;
+    }
+    fill(buffer, value, count);
+    for (auto* row = reinterpret_cast<char*>(buffer); --height > 0;) {
+        row += rowBytes;
+        if (bytes >= 64)
+            memcpy(row, buffer, bytes);
+        else
+            fill(reinterpret_cast<T*>(row), value, count);
     }
 }
 

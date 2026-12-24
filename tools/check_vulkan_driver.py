@@ -405,8 +405,10 @@ def check_packets(mesa, linux):
 # formula), ac_gpu_info.c (the raster configuration of Polaris 10), src/
 # amd/addrlib/src/r800/siaddrlib.cpp and egbaddrlib.cpp (the linear
 # alignments), ac_surface.c (the row Mesa takes), src/amd/addrlib/src/core/
-# addrlib1.cpp (a depth micro tile's order), and of Linux: gfx_v8_0.c (its tiling table, Polaris 10's
-# GB_ADDR_CONFIG), clearstate_vi.h, include/asic_reg/gca/gfx_8_0_enum.h.
+# addrlib1.cpp (a depth micro tile's order), src/amd/vulkan/radv_formats.c,
+# src/vulkan/util/vk_format.c and src/util/format/u_format.csv (the formats'
+# channels, targets and textures), radv_device.c (a target without an
+# alpha), and of Linux: gfx_v8_0.c (its tiling table, Polaris 10's GB_ADDR_CONFIG), clearstate_vi.h, include/asic_reg/gca/gfx_8_0_enum.h.
 def check_graphics(mesa, linux):
     import json
     import struct
@@ -470,7 +472,7 @@ def check_graphics(mesa, linux):
     hold("CB_COLOR_STRIDE", ours["CB_COLOR_STRIDE"], at["CB_COLOR1_BASE"] - at["CB_COLOR0_BASE"])
     hold("CP_COHER_CNTL__CB_DEST_BASE_ALL", ours["CP_COHER_CNTL__CB_DEST_BASE_ALL"], sum(mask("CP_COHER_CNTL", "CB%d_DEST_BASE_ENA" % k) for k in range(8)))
     # The enumerations' values by their names in gfx8.json.
-    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z", "Z_INVALID", "Z_32_FLOAT", "STENCIL_INVALID", "STENCIL_8", "STENCIL_KEEP", "STENCIL_ZERO", "STENCIL_REPLACE_TEST", "STENCIL_ADD_CLAMP", "STENCIL_SUB_CLAMP", "STENCIL_INVERT", "STENCIL_ADD_WRAP", "STENCIL_SUB_WRAP", "ARRAY_1D_TILED_THIN1", "COLOR_8", "COLOR_8_8", "SPI_SHADER_32_R", "DI_PT_TRIFAN", "BUF_DATA_FORMAT_8", "BUF_DATA_FORMAT_16", "BUF_DATA_FORMAT_8_8", "BUF_DATA_FORMAT_16_16", "BUF_DATA_FORMAT_2_10_10_10", "BUF_DATA_FORMAT_8_8_8_8", "BUF_DATA_FORMAT_16_16_16_16", "BUF_NUM_FORMAT_UNORM", "IMG_DATA_FORMAT_8", "IMG_DATA_FORMAT_8_8", "IMG_DATA_FORMAT_32", "IMG_DATA_FORMAT_8_8_8_8", "IMG_NUM_FORMAT_UNORM", "IMG_NUM_FORMAT_UINT", "IMG_NUM_FORMAT_FLOAT", "SQ_RSRC_IMG_2D", "SQ_SEL_0", "SQ_SEL_1", "SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_XY_FILTER_POINT", "SQ_TEX_XY_FILTER_BILINEAR", "SQ_TEX_Z_FILTER_NONE", "SQ_TEX_Z_FILTER_POINT", "SQ_TEX_Z_FILTER_LINEAR", "SQ_TEX_BORDER_COLOR_TRANS_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_WHITE"):
+    for name in ("COLOR_INVALID", "COLOR_8_8_8_8", "SWAP_STD", "SWAP_ALT", "CB_NORMAL", "BLEND_ZERO", "BLEND_ONE", "BLEND_SRC_COLOR", "BLEND_ONE_MINUS_SRC_COLOR", "BLEND_SRC_ALPHA", "BLEND_ONE_MINUS_SRC_ALPHA", "BLEND_DST_ALPHA", "BLEND_ONE_MINUS_DST_ALPHA", "BLEND_DST_COLOR", "BLEND_ONE_MINUS_DST_COLOR", "BLEND_CONSTANT_COLOR", "BLEND_ONE_MINUS_CONSTANT_COLOR", "BLEND_CONSTANT_ALPHA", "BLEND_ONE_MINUS_CONSTANT_ALPHA", "COMB_DST_PLUS_SRC", "COMB_SRC_MINUS_DST", "COMB_MIN_DST_SRC", "COMB_MAX_DST_SRC", "COMB_DST_MINUS_SRC", "SPI_SHADER_ZERO", "SPI_SHADER_32_ABGR", "SPI_SHADER_4COMP", "SPI_PNT_SPRITE_SEL_0", "SPI_PNT_SPRITE_SEL_1", "SPI_PNT_SPRITE_SEL_S", "SPI_PNT_SPRITE_SEL_T", "X_ROUND_TO_EVEN", "X_16_8_FIXED_POINT_1_256TH", "DI_PT_TRILIST", "DI_PT_TRISTRIP", "DI_SRC_SEL_DMA", "DI_SRC_SEL_AUTO_INDEX", "VGT_INDEX_16", "VGT_INDEX_32", "VS_PARTIAL_FLUSH", "PS_PARTIAL_FLUSH", "PIPELINESTAT_START", "FLUSH_AND_INV_CB_DATA_TS", "FLUSH_AND_INV_CB_META", "FLUSH_AND_INV_DB_META", "FORCE_DISABLE", "ARRAY_LINEAR_ALIGNED", "NUMBER_UNORM", "EARLY_Z_THEN_LATE_Z", "Z_INVALID", "Z_32_FLOAT", "STENCIL_INVALID", "STENCIL_8", "STENCIL_KEEP", "STENCIL_ZERO", "STENCIL_REPLACE_TEST", "STENCIL_ADD_CLAMP", "STENCIL_SUB_CLAMP", "STENCIL_INVERT", "STENCIL_ADD_WRAP", "STENCIL_SUB_WRAP", "ARRAY_1D_TILED_THIN1", "COLOR_8", "COLOR_8_8", "COLOR_5_6_5", "COLOR_1_5_5_5", "SWAP_STD_REV", "Z_16", "IMG_DATA_FORMAT_16", "IMG_DATA_FORMAT_5_6_5", "IMG_DATA_FORMAT_1_5_5_5", "SPI_SHADER_32_R", "DI_PT_TRIFAN", "BUF_DATA_FORMAT_8", "BUF_DATA_FORMAT_16", "BUF_DATA_FORMAT_8_8", "BUF_DATA_FORMAT_16_16", "BUF_DATA_FORMAT_2_10_10_10", "BUF_DATA_FORMAT_8_8_8_8", "BUF_DATA_FORMAT_16_16_16_16", "BUF_NUM_FORMAT_UNORM", "IMG_DATA_FORMAT_8", "IMG_DATA_FORMAT_8_8", "IMG_DATA_FORMAT_32", "IMG_DATA_FORMAT_8_8_8_8", "IMG_NUM_FORMAT_UNORM", "IMG_NUM_FORMAT_UINT", "IMG_NUM_FORMAT_FLOAT", "SQ_RSRC_IMG_2D", "SQ_SEL_0", "SQ_SEL_1", "SQ_TEX_WRAP", "SQ_TEX_MIRROR", "SQ_TEX_CLAMP_LAST_TEXEL", "SQ_TEX_MIRROR_ONCE_LAST_TEXEL", "SQ_TEX_CLAMP_BORDER", "SQ_TEX_XY_FILTER_POINT", "SQ_TEX_XY_FILTER_BILINEAR", "SQ_TEX_Z_FILTER_NONE", "SQ_TEX_Z_FILTER_POINT", "SQ_TEX_Z_FILTER_LINEAR", "SQ_TEX_BORDER_COLOR_TRANS_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_BLACK", "SQ_TEX_BORDER_COLOR_OPAQUE_WHITE"):
             found = enums.get(name, set())
             hold(name + " (gfx8.json)", ours[name] if len(found) <= 1 or ours[name] in found else None, next(iter(found)) if len(found) == 1 else (ours[name] if ours[name] in found else None))
     # RADV's own numbers (radv_emit_graphics and the pipeline's).
@@ -598,6 +600,39 @@ def check_graphics(mesa, linux):
     # The depth bias's unit of a 32-bit float depth.
     bias = emit[emit.index("S_028B78_POLY_OFFSET_NEG_NUM_DB_BITS(-23)"):][:120]
     hold("POLY_OFFSET_D32", ours["POLY_OFFSET_D32"], (-23 & 0xFF) | mask("PA_SU_POLY_OFFSET_DB_FMT_CNTL", "POLY_OFFSET_DB_IS_FLOAT_FMT") if "S_028B78_POLY_OFFSET_DB_IS_FLOAT_FMT(1)" in bias else None)
+    # (and of a 16-bit one)
+    hold("POLY_OFFSET_D16", ours["POLY_OFFSET_D16"], -16 & 0xFF if "if (format == VK_FORMAT_D16_UNORM) {\n         pa_su_poly_offset_db_fmt_cntl = S_028B78_POLY_OFFSET_NEG_NUM_DB_BITS(-16);" in emit else None)
+    # Each colour format's channels, target and texture (formats.mlx)
+    # against Mesa's table of formats and RADV's rules for them.
+    names = re.sub(r"\s+", "", open(os.path.join(mesa, "src/vulkan/util/vk_format.c")).read())
+    table = open(os.path.join(mesa, "src/util/format/u_format.csv")).read()
+    rules = open(os.path.join(mesa, "src/amd/vulkan/radv_formats.c")).read()
+    rules_hold = all(x in rules for x in (
+        "return V_028C70_SWAP_STD_REV; /* ZYX */", "return V_028C70_SWAP_ALT; /* ZYXW */", "return V_028C70_SWAP_STD; /* XYZW */",
+        "return V_008F14_IMG_DATA_FORMAT_5_6_5;", "return V_008F14_IMG_DATA_FORMAT_1_5_5_5;",
+        "case VK_FORMAT_D16_UNORM:\n         return V_008F14_IMG_DATA_FORMAT_16;", "case VK_FORMAT_D16_UNORM_S8_UINT:\n      return V_028040_Z_16;"))
+    alpha_rule = "S_028C74_FORCE_DST_ALPHA_1_GFX6(desc->swizzle[3] == PIPE_SWIZZLE_1)" in open(os.path.join(mesa, "src/amd/vulkan/radv_device.c")).read()
+    formats_mlx = open(os.path.join(vulkan, "formats.mlx")).read()
+    lists = {m.group(1): [x.strip() for x in m.group(2).split(",")] for m in re.finditer(r"const (\w+) = \[4\]u32\{([^}]*)\}", formats_mlx)}
+    sources = {"packets.SQ_SEL_X": "x", "packets.SQ_SEL_Y": "y", "packets.SQ_SEL_Z": "z", "packets.SQ_SEL_W": "w", "gp.SQ_SEL_0": "0", "gp.SQ_SEL_1": "1"}
+    seen = 0
+    for m in re.finditer(r"format == vk\.Format\.(\w+) \{\n(?:\s*//[^\n]*\n)*\s*into\.\* = colourShape\((\d), gp\.(\w+), gp\.(\w+), gp\.IMG_DATA_FORMAT_(\w+), &(\w+), &(\w+)\)", formats_mlx):
+        vulkan_name, size, target, swap, data, select, widths = m.groups()
+        upper = re.sub(r"(Unorm)(Pack16)?$", lambda x: "_UNORM" + ("_PACK16" if x.group(2) else ""), vulkan_name).replace("r", "R").replace("g", "G").replace("b", "B").replace("a", "A")
+        pipe = re.search(r"\[VK_FORMAT_%s\]=PIPE_FORMAT_(\w+)," % upper, names).group(1)
+        row = [x.strip() for x in re.search(r"^PIPE_FORMAT_%s\s*,(.*)$" % pipe, table, re.M).group(1).split(",")]
+        channels = [int(re.sub(r"\D", "", c)) for c in row[4:8] if c]
+        swizzle = row[8].replace("_", "0")
+        seen += 1
+        hold(vulkan_name + "'s bits, the lowest first (u_format.csv)", [int(x) for x in lists[widths] if int(x)], channels)
+        hold(vulkan_name + "'s bytes", int(size), sum(channels) // 8)
+        hold(vulkan_name + "'s selects", "".join(sources[x] for x in lists[select]), swizzle)
+        order = {1: "SWAP_STD", 2: "SWAP_STD", 3: "SWAP_STD" if swizzle[0] == "x" else "SWAP_STD_REV", 4: "SWAP_STD" if swizzle[1:3] == "yz" else "SWAP_ALT"}[len(channels)]
+        hold(vulkan_name + "'s swap", swap, order if rules_hold else None)
+        # (the formats' names say the channels from the highest bits down)
+        hold(vulkan_name + "'s target and texture", (target, data), ("COLOR_" + "_".join(str(c) for c in reversed(channels)), "_".join(str(c) for c in reversed(channels))))
+    hold("the colour formats held", seen, formats_mlx.count("into.* = colourShape("))
+    hold("a target without an alpha blends with 1", "if formats.hasAlpha(&img.*.shape) { 0 } else { gp.CB_COLOR0_ATTRIB__FORCE_DST_ALPHA_1 }" in open(os.path.join(vulkan, "render.mlx")).read(), alpha_rule)
     # The linear layout (image.mlx) against addrlib (src/amd/addrlib/src/
     # r800/siaddrlib.cpp, egbaddrlib.cpp) and Polaris 10's pipe interleave
     # (Linux's gfx_v8_0.c, the golden GB_ADDR_CONFIG its case takes).

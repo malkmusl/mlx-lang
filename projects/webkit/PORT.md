@@ -815,17 +815,45 @@ there is no card either, or when asked.
 **The GPU given up.** Our own driver for the RX 580 is new, so with it the
 compositor first draws a picture of everything it draws with and holds it
 against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
-for every driver, `=0` for none). A wrong picture, a GL error in a frame,
-or a device that is lost gives the GPU up for the process, with one line
+for every driver, `=0` for none). A wrong picture, a GL error in a frame, or
+a device that is lost gives the GPU up for the process, with one line
 (`webkit: the GPU is given up, pages are composed on the CPU from here on:
 ...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
 its state over once, so the layers of every frame of the page are made anew
 (`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
 until the CPU's first. ANGLE's display is made without its clean-up thread
 (`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
-the first to see the loss. A frame presented directly copies only what
-changed into the window's buffer when that holds the frame before.
-tools/check_voyager_driver.sh runs all of it on Linux.
+the first to see the loss. Both verdicts, the trial's and this one, are on
+standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
+`mlxweb_card_note`): that log is what is read of a boot. A frame presented
+directly copies only what changed into the window's buffer when that holds
+the frame before. tools/check_voyager_driver.sh runs all of it on Linux.
+
+**What stands on our own driver** (projects/brix/vulkan, "What is reported
+is what is built"), seen on the host's model of the card, not on the card:
+ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
+the compositor draws the pages of the paint check as through lavapipe (16
+pages, no channel further apart than 1). The compositing check's 103 pages
+are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has two
+pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager
+scrolls a long page with the CPU compositor's pixels; at 3840x1080 a
+scrolled frame is about 200 draws and two submits (the draw, the copy into
+the window's pages), with nothing allocated or mapped. The device lost at
+any submit ends in the CPU's picture.
+
+- Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
+  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
+  images and queries of the driver.
+- WebGL is not offered there: a page that asks is told there is none (one
+  line in the log), as on the CPU's path before. The driver has one level,
+  one layer and one sample an image and draws triangles alone, and ANGLE
+  does not ask a driver for mipmaps, cube maps, points and lines, it takes
+  them for given: a page would find black textures. `MLX_WEBGL=1` gives
+  WebGL 1 as far as it goes, and tools/check_voyager_driver.sh draws the
+  paint check's three WebGL 1 pages with it. Of the 62 pages of
+  tests/layout/webgl.txt 53 are then lavapipe's picture; the others want
+  points (2), mipmaps (2), WebGL 2 (3), or are the same drawing with the
+  edges of one sample instead of four (2).
 
 What WebKit has for compositing, and what the port takes:
 
@@ -987,7 +1015,7 @@ What WebKit has for compositing, and what the port takes:
   (check_voyager.sh passes so on lavapipe), `=read` reads back on any;
   `MLX_TRACE_COMPOSITOR` says which, why, and each take's time. Forced dark: tiles and
   images were darkened when recorded; a layer's solid colour is given to
-  its TextureMapperLayer darkened after each flush (`darkenSolidColors`:
+  its TextureMapperLayer darkened after each flush (`MlxDarkPage::solid`:
   CoordinatedPlatformLayer keeps the colour private, read through a
   pointer to the member taken in an explicit instantiation), the
   background cleared darkened. WebGL canvases are textures in the same
@@ -1167,6 +1195,17 @@ one submit of three kernels (`card/kernels.mlx`, whole numbers only):
 - the *blur*: three boxes in each direction (not used by the pages yet: see
   below).
 
+**Its memory** is taken in blocks of 64 MB and held to what the pages need:
+two blocks are taken without a thought; beyond that a new one only when
+nothing that eight frames have not named could give its place (a picture of
+4 MB or more: two frames). A block with nothing in it goes back to the
+kernel after 60 frames. A window that closes, or takes another size, takes
+its frames along; the tiles go after 240 frames that did not name them. (Of
+frames, not of time: when tabs were closed and the page shown stands still,
+theirs stay until it moves again. A page that paints small layers again with
+each scrolled frame levels off after as many, one of 960x640 at 67 MB.
+check_voyager.sh's 25 sees the memory come back.)
+
 What lies wholly under later opaque tiles is not painted. Only the damage
 is, and the card writes it into the host's frame itself, whose pages it
 imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
@@ -1178,22 +1217,33 @@ into the window's buffer what that one of the two buffers lacks of the page
 **What it does not know** goes to the CPU, the whole frame, from the picture
 written down; the reasons are counted, the first, tenth, hundredth... said:
 `compositing on the processor for 10 frames so far: the card canvas does not
-know a perspective`, the only one that the pages below show. Filters, a
+know a perspective`, the only one that the pages below show. So does a frame
+that the card has no room for: a picture larger than 64 MB or 16384 pixels a
+side, more pictures at once than its blocks hold, more clips than the frame's
+data. That is no fault of the card: the next frame is its again. A pattern
+that repeats and lies between pixels is the CPU's too (drawn as pictures
+side by side it showed its seams). Filters, a
 backdrop's blur, masks and groups under an opacity are painted by Skia into
 surfaces as before; those go up as images and are composed on the card.
 
 **What keeps it honest.** The painter draws a test picture before anything
 else and compares it word by word. The first two frames of each size, and
 the first with each new kind of drawing, are painted by the CPU as well,
-shown as the CPU made them, and compared: sprites must be equal, sampled
-pixels within 3, edges within 12, and a hard edge at an angle may put single
-pixels on the other side (Skia cuts an edge's corners to 64ths of a pixel).
+shown as the CPU made them, and compared: sprites must be equal, faded ones
+within 1, sampled pixels within 3, edges within 12, turned edges within 28
+(the kernel takes a pixel's distance from the edge for its coverage, Skia
+the area inside), and what lies over one another within the sum of its own,
+40 at most. Of a turned edge a sixteenth of the pixels may be further off:
+its corners, and those of a hard edge that are on its other side (Skia cuts
+an edge's corners to 64ths of a pixel).
 A difference, an error of the device or a frame that does not end turns the
 canvas off for the process with one line, `compositing on the processor from
 here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
 is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
-wants to see the card's pixels); `MLX_TRACE_COMPOSITOR=1` says each frame's
-sprites, quads, uploads, submits, dispatches, groups and times.
+wants to see the card's pixels), `MLX_CARD_CHECK=all` makes it with every
+frame; `MLX_TRACE_COMPOSITOR=1` says each frame's sprites, quads, uploads,
+submits, dispatches, groups and times, and the card's memory: what pictures
+hold of what is taken.
 
 **Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
 times of the processor on the painting thread for one frame (two runs each
@@ -1217,7 +1267,14 @@ of tests/card and of the compositing check, against the CPU's pictures; with
 `--card host` through our own driver on the model of the card, and devices
 lost), by hand in Voyager's window (its pictures while the long page and the
 one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
-the long page's through our driver on the model), and tests/890 and 891 (the kernels and the painter alone).
+the long page's through our driver on the model), and tests/890, 891 and 892
+(the kernels, the painter and its memory alone).
+tools/check_webkit_mlx_canvas.sh asks what a page does not (webcore-canvas,
+projects/webkit/tests/card/canvas.cpp: the canvas between the browser's calls
+and Skia, without a page): frames refused in the middle, pictures too large,
+two windows, tabs opened and closed, sizes changed, turned tiles that must
+meet, thousands of frames drawn at chance, and with `--card host` the card
+lost at each of the first twelve submits.
 
 Open: a blur of the card's (the kernel is there; Skia's intermediate
 surfaces would have to become surfaces of the card), perspective, and the
@@ -1293,6 +1350,9 @@ system's EGL:
   frames a second in Voyager on lavapipe ("What M8's second part
   leaves").
 
+On our own driver (brixOS, the RX 580) a page is offered no WebGL yet
+("What stands on our own driver" above).
+
 tools/check_webkit_mlx_webgl.sh runs WebKit's tests of fast/canvas/webgl
 and webgl (tests/layout/webgl.txt; webcore-dump's `internals.settings`
 has `setWebGLErrorsToConsoleEnabled` for them, and synchronous XHR reads
@@ -1334,52 +1394,138 @@ ScrollbarThemeAdwaita's (overlay scrollbars in the scheme's grey).
 
 ### Forced dark mode
 
-With forced dark on, a page with no dark design of its own is painted
-dark on a dark desktop (on a light desktop pages are painted as they
-are; with it off, the default, a page keeps its own look and only gets
-`prefers-color-scheme: dark`). Voyager's setting is `force-dark = on` in
-`$XDG_CONFIG_HOME/mlx/voyager.conf`, switched (and written) by
-Ctrl+Shift+D, `VOYAGER_FORCE_DARK=1` or `0` overriding it; the engine
-gets it with the desktop's scheme (`setDark`'s bit 1). It works as
-Chrome's "Auto Dark Mode for Web Contents" does, by the port's
-painting layer (`MlxDarkMode.h`), not by WebKit: the embedder paints the
-view through `MlxDarkModeCanvas`, a Skia canvas (an `SkNWayCanvas` in
-front of the target) whose draws change their paint: a solid colour
-(boxes, borders, text, SVG's paths) gets its OKLab lightness inverted
-between the desktop's dark background's (0.215) and its text's (0.945),
-its hue and chroma kept (less chroma where it leaves sRGB), so white
-pages turn #1b1b1b, black text light and brand colours stay what they
-are; a gradient or other shader goes through a colour matrix of the same
-inversion in sRGB's luma (chroma kept); raster images (images, image
-backgrounds, canvases, video frames: drawn as images, or as image
-shaders) are drawn as they are. A user style sheet was the other way:
-it cannot reach colours in images of SVG, gradients, `!important` author
-rules and inline styles without rewriting a page's CSS, and it would
-take a page's media queries and computed styles for its own; at paint
-time every colour that reaches the canvas is covered, by one function,
-and nothing of the page changes (scripts read their own colours).
-Whether a page designs for dark (`mlxPageHasDarkDesign`): its root's or
-its meta `color-scheme` allowing dark (`Document::resolvedColorScheme`),
-or a media query on `prefers-color-scheme` with `dark` in a style sheet
-of it, in one it imports or in a rule nested in another (WebCore keeps
-which rules a dynamic media query affects, but not by feature: the
-sheets' rules are read). `webcore-dump --dark --force-dark` paints so (flags for the tests);
-tools/check_webkit_mlx_paint.sh paints `forcedark.html@forcedark` (a
-light page: its canvas, Ahem text and boxes inverted, its image's pixels
-kept), and pages with designs of their own (`scheme.html@forcedark`,
-color-scheme; `mediadark.html@forcedark`, a media query alone) left as
-they are. Content WebCore paints into an image buffer of its own first
-(CSS filters, masks) is composited as an image: not darkened. With
-compositing (M8) the filter is where the layers are painted: a layer's
-contents are recorded through `MlxDarkModeCanvas` (SkiaPaintingEngineMlx.cpp,
-when the host is told the page is forced dark: `setForcedDark` repaints
-every layer), so its tiles hold darkened colours and its images as they
-are, and the compositor paints through one too, for what it draws itself
-(a layer's solid colour, the view's background); the tiles and image
-layers it draws are images, untouched. tools/check_webkit_mlx_paint.sh
-paints composited now (webcore-dump's default): `forcedark.html@forcedark`
-keeps its image's pixels through the layers, `composited.html@forcedark`
-darkens layers with transforms and opacity.
+On a dark desktop a page that is light all the same is painted dark. That
+is the default; a page that is dark stays as it is, one with a dark
+design is drawn in it (`prefers-color-scheme: dark`), one that says `only
+light` is left alone, and on a light desktop every page is as it is.
+
+**Who decides.** What is seen, not what the page says of itself: the
+painting layer (below) changes light areas and leaves dark ones, so a
+page that allows dark and is white all the same (`color-scheme: light
+dark`, a media query for its scrollbar) is darkened, a dark site is not,
+and there is no verdict that could turn over while a page loads.
+`mlxPageHasDarkDesign` only keeps out what must not be touched: `only
+light` at the root or in the meta tag, and what is no HTML page. Voyager
+asks its own file for the rest: `$XDG_CONFIG_HOME/mlx/voyager.conf`
+(projects/voyager/darkness.mlx) has `force-dark = on` for all sites and a
+group `[force-dark]` with a line for each that is to be otherwise; the
+moon in the toolbar and Ctrl+Shift+D write it, line by line, whatever
+else stands in it stays. `VOYAGER_FORCE_DARK=1` or `0` overrides it. The
+engine gets it with the desktop's scheme (`setDark`'s bit 1) and asks
+`voyager_site_dark` once a document and after each change; Voyager's own
+pages (`voyager:`) have a dark design and are not asked for.
+
+**How.** WebCore paints the page into a recording as it paints any
+other. Before the recording is played back one pass goes over it
+(MlxDarkGround.h): it follows matrix, clip and layers, knows for each
+draw what lies beneath it and what comes on top, and changes its paint
+where it stands. So a colour is chosen by its role, in OKLab
+(MlxDarkColors.h):
+
+- *Grounds.* White is the desktop's dark content surface and the greys
+  under white cards lie below it, in their order. What floats (a paper
+  with a shadow round it, a menu, a dialog, a card on a photo) lies a step
+  above the page. A pale tint is lifted above its ground as far as the
+  author had it. Dark sections, headers, photos and saturated buttons
+  stay; a strong colour over much of the page is deepened. A box lies on
+  what most of it covers, a fade to the page's white ends in the page's
+  dark, and so does a dialog's white veil, whatever banner lies in its
+  middle; over a photo alone it stays. A thin film of the page's own
+  colour over tints is as unseen as it was, and what is seen of anything
+  translucent, or of a curved shape, is asked at the place in question: a
+  strip keeps its shade while a wave moves beneath it.
+- *Text* keeps its hue and has at least 4.5:1 (3:1 when large) against
+  what is beneath it now, never less than the author's own up to 7:1; it
+  is left alone where it lies on what stayed, over a picture on that
+  place's own colours.
+- *Lines* stay as fine as they were, pale line art pale, and a shadow is
+  never lighter than what it falls on.
+- *Controls.* A button with words that the author has light on dark stays
+  so; a field to write in turns dark also there.
+- *Colours that are the content* stay: swatches in a row, a palette, a
+  stack of coloured sheets, a colour picker's fields, a flag. They are
+  known also when a piece of them is painted again, and when some of them
+  are layers of their own while they move.
+- *Pictures* are told by their pixels, once each (MlxDarkImages.h):
+  photos stay (a very bright one is calmed a little), dark line art is
+  lifted, drawings and pictures of text lose their white paper, a product
+  photographed on white is cut out or stands on a soft plate, a light
+  texture turns dark with its pattern, a badge is raised like a card, a
+  broad strong shape stays as red as the band it joins, codes for
+  scanners stay black on white. White paper on a greyer page keeps the
+  shade that a white card has there. A picture of one colour all over is
+  a box of it, and painted as one. An SVG image is changed colour by
+  colour.
+
+The changed picture is made for painting only: an image drawn into a
+canvas, a canvas read back, computed styles and media queries are the
+author's (projects/webkit/tests/dark/spy.html looks for traces). Layers
+with a ground in another layer, and what the compositor fills itself, go
+by the same rules (`MlxDarkPage`): a layer of one
+colour is a ground, a dialog's veil lies over one. Such a layer is
+painted again when what lies beneath it became another kind of ground,
+not for another shade of it, and its own paper keeps its shade: a header
+does not change its colour while the page moves beneath it.
+
+A user style sheet, which is Dark Reader's way, was the other choice: it
+rewrites a page's rules in the page, so scripts see it, it is done again
+after each change of the page's styles, and it does not know what lies
+beneath a text. A filter in front of the canvas, Chrome's way and this
+port's before, sees one draw at a time: white cards sink below a grey
+page.
+
+**No white flash.** `MlxLayerTreeHost` has a ground (`setGround`), seen
+wherever nothing of the page is yet: a new tab, a page whose answer has
+not come, a window grown before the page is laid out for it. Voyager
+sets it to the dark surface as long as the desktop is dark, whatever the
+page will be, gives the scheme before the first turn of the engine's
+loop, and says how a page is painted before each rendering update
+(`keepDark` in `triggerRenderingUpdate`), so that a new document's first
+frame is painted right.
+
+**The moon.** A page of which something is changed that one sees
+(`MlxDarkPage::darkened`, 0.2 percent of it: one light card on a long
+dark page) has a moon in the toolbar, right of the address. A click
+leaves the site as it is, the moon then an outline; the next darkens it
+again. Both hold at once, without a reload, and are kept in
+voyager.conf.
+
+**Checks.** projects/webkit/tests/dark/colors.sh and images.sh hold the
+rules of colours, grounds and pictures without WebCore, in seconds: a new
+case starts there. extremes.sh holds what a page made to be dear may cost
+(many things on each other, no numbers, pictures without end, two
+threads). tools/check_webkit_mlx_dark.sh paints the small pages of
+projects/webkit/tests/dark as they are and darkened and measures the
+pictures (tools/dark_measure.py) against what each page demands on its
+elements (`data-dark`): contrast, order of cards and ground, pictures
+kept, logos still seen, no glare. tools/check_voyager_dark.sh records
+every frame Voyager commits, from the start through a new tab, a slow
+answer, a reload and two sizes of the window, none of them bright, and
+tries the moon, the shortcut, the file and the desktop's switch.
+tools/check_webkit_mlx_paint.sh has the pages `@forcedark`.
+`webcore-dump --dark --force-dark` paints so; `--png-before`,
+`--evaluate` and `--paint-times` are for measuring.
+
+**Measured** (December 2026) on 56 saved pages of many kinds at 1280x800,
+each against its own light picture, with tools/dark_measure.py: ours,
+Chromium's automatic dark mode, and Dark Reader in Chromium.
+
+| | ours | Chromium | Dark Reader |
+|---|---|---|---|
+| texts measured | 3066 | 3043 | 3043 |
+| below 4.5:1 (large 3:1) and not before | 30 | 114 | 85 |
+| less contrast than the author's (or 7:1) | 62 | 146 | 518 |
+| cards and ground: order kept, flat, turned | 41, 6, 18 | 6, 2, 52 | 6, 3, 51 |
+| pale tints as distinct as before | 30 of 36 | 29 of 34 | 27 of 34 |
+| pictures that glare | 33 | 39 | 46 |
+| bright part of the page | 7.9 % | 7.9 % | 5.5 % |
+
+Dark Reader's pages have less that is bright: it darkens palettes and
+strong colours too, which stay here, and a page that says `only light`.
+Painting a page again takes 1.5 % more processor time than painting it
+light (all pages together; the median page 1.7 %, 0.9 ms, a few 4 %),
+composed on the processor; Dark Reader's scripts run 0.37 s on the median
+page, 5.6 s on the slowest.
 
 ### Images
 
