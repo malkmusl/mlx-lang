@@ -40,7 +40,8 @@ The protocol (in `std/src/audio.mlx`): messages of an 8-byte header
 DRAIN, LIST, STATUS, SET from the app; OPENED, REFUSED, REQUEST,
 RECORDED, DRAINED, STREAMS, ENDED, STATE from the server. STATUS and SET
 are the controls (they take `audio.control`): STATE is the server's state
-as `key = value` lines (output and input, why one is not playing,
+as `key = value` lines (output and input, why one is not playing, which
+device plays (`playing = brix:1`, also under `auto`),
 volumes, mute, how often the output ran dry while streams played, the
 sound outputs and the sound cards' devices, the streams, the apps that asked
 for sound and whether they may), SET changes one thing (the volume, mute,

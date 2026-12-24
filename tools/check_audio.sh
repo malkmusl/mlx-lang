@@ -52,7 +52,8 @@
 #     --output brix:N is the number; what is no output's number is refused;
 #   - an output is chosen in the bar's sound popup and on control's Sound
 #     page (tests/support/sound_chooser.mlx clicks it there): a sound
-#     card's device and an output of brixOS.
+#     card's device and an output of brixOS; both name the output that
+#     plays beside "automatic", which status says too ("playing").
 #
 #   tools/check_audio.sh [compiler]
 set -euo pipefail
@@ -431,7 +432,9 @@ expect_sound "recorded from the card (44100 Hz, resampled)" "$work/card-rec.wav"
 first=$!
 sleep 0.5
 "$play" output null && expect "the output switched" "output = null" "$play" status
+[[ "$("$play" status)"$'\n' == *$'\nplaying = \n'* ]] || fail "playing to nobody: status names a device that plays: $("$play" status)"
 "$play" output alsa:pcmC0D0p && expect "and back" "output = alsa:pcmC0D0p" "$play" status
+expect "status names the card that plays" "playing = alsa:pcmC0D0p" "$play" status
 wait "$first" || fail "the tone across the switch"
 grep -q "^output = alsa:pcmC0D0p" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 echo "ok   switching outputs while playing; audio.conf keeps the choice"
@@ -538,6 +541,16 @@ playing_again() {
 }
 tab=$'\t'
 line=$'\n'
+# names NAME WORDS: what the bar's popup and control's Sound page write
+# beside "automatic" is WORDS, each its own ("topbar's|control's").
+names() {
+    local place words
+    for place in topbar settings; do
+        words=$(timeout 10 "$work/sound-chooser" "$place" 2>&1 || true)
+        [[ "$words" == "$([[ $place == topbar ]] && echo "${2%%|*}" || echo "${2##*|}")" ]] || fail "$1: $place says \"$words\""
+    done
+    echo "ok   $1"
+}
 
 # whole NAME RATE FILE MS WORDS: FILE played by a fresh server to an output
 # of RATE Hz is heard whole and without a hole (MS of 440 Hz), and status,
@@ -601,7 +614,7 @@ start=$(date +%s%N)
 timeout 10 "$play" play "$work/tone.wav" || fail "brix output: a file whose output went while it played"
 elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
 [[ $elapsed -lt 4000 ]] || fail "brix output: a 2 s file whose output went took $elapsed ms"
-status_has "brix output: the device went while it played: the file plays to its end ($elapsed ms), status says the output is missing" "output = brix:0$line" "output-problem = missing$line"
+status_has "brix output: the device went while it played: the file plays to its end ($elapsed ms), status says the output is missing" "output = brix:0$line" "output-problem = missing$line" "playing = $line"
 [[ "$("$play" status)" != *"device = p${tab}brix:0"* ]] || fail "brix output: an output that went is still listed"
 wait "$node_pid" 2> /dev/null || true
 heard "brix output: it played until it went (500 ms)" "$work/brixgone.wav" 440 500
@@ -634,12 +647,14 @@ usb_pid=$node_pid
 node 1 brixhdmi --kind hdmi --name "HDMI: Fake monitor"
 hdmi_pid=$node_pid
 server
-status_has "brix output: auto lists both outputs by their names" "output = auto$line" "output-problem = $line" "device = p${tab}brix:0${tab}USB: Fake card$line" "device = p${tab}brix:1${tab}HDMI: Fake monitor$line"
+names "brix output: the bar and control name the output auto plays to, not the first of the list" "Automatic (HDMI: Fake monitor)"
+status_has "brix output: auto lists both outputs by their names, and says which one plays" "output = auto$line" "output-problem = $line" "playing = brix:1$line" "device = p${tab}brix:0${tab}USB: Fake card$line" "device = p${tab}brix:1${tab}HDMI: Fake monitor$line"
 timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to auto's output"
 choose topbar brix:0 brix:0
 choose settings brix:1 brix:1
 "$play" output brix:0 || fail "brix output: choosing an output"
-status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line"
+status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line" "playing = brix:0$line"
+names "brix output: with an output chosen, automatic names none" "Automatic|Automatic (the first sound card)"
 kept "brix output: audio.conf keeps the device chosen, not its number" "brix:usb:USB: Fake card"
 timeout 10 "$play" play "$work/float44.wav" || fail "brix output: playing to the chosen output"
 server_end
@@ -670,7 +685,8 @@ usb_pid=$node_pid
 node 1 brixheld --kind hdmi --name "HDMI: Fake monitor" --busy
 hdmi_pid=$node_pid
 server
-status_has "brix output: auto's output held by another program: playing to nobody, and why" "output = auto$line" "output-problem = busy$line" "holder = another program$line"
+status_has "brix output: auto's output held by another program: playing to nobody, and why" "output = auto$line" "output-problem = busy$line" "holder = another program$line" "playing = $line"
+names "brix output: and automatic names no output then" "Automatic|Automatic (the first sound card)"
 kill -USR1 "$hdmi_pid"
 for _ in $(seq 1 30); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
 timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing once auto's output is free"
@@ -706,11 +722,14 @@ first=$!
 wait "$hdmi_pid" 2> /dev/null || true
 sleep 3
 taken returnusb 1 || fail "brix output: the HDMI output away for 3 s: the USB one was not taken: $(cat "$work/audiod.log")"
+status_has "brix output: auto's HDMI output is away: the USB one plays, and status says so" "output = auto$line" "output-problem = $line" "playing = brix:0$line"
+names "brix output: and the bar and control name it" "Automatic (USB: Fake card)"
 node 1 returnedhdmi --kind hdmi --name "HDMI: Fake monitor"
 hdmi_pid=$node_pid
 taken returnedhdmi || fail "brix output: the HDMI output back after 3 s: auto stays on the USB one: $("$play" status)"
 wait "$first" || fail "brix output: a tone while auto's output went and came back"
-status_has "brix output: auto's HDMI output gone for 3 s and back: auto plays to it again" "output = auto$line" "output-problem = $line"
+status_has "brix output: auto's HDMI output gone for 3 s and back: auto plays to it again" "output = auto$line" "output-problem = $line" "playing = brix:1$line"
+names "brix output: and the bar and control name that one again" "Automatic (HDMI: Fake monitor)"
 [[ $(timers) -eq 0 ]] || fail "brix output: auto is back on the monitor's output, and the server has $(timers) timers"
 echo "ok   brix output: with the preferred output playing nothing is looked for"
 server_end
