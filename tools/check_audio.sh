@@ -37,9 +37,13 @@
 #     Voyager opens; status names the output and its underruns (0 for a
 #     file that was never late, the record's count for one that was); a device
 #     that goes while it plays ends no stream and is taken again when it
-#     is back; one another program holds is waited for; auto takes the
-#     HDMI output before the USB one, and what audio.conf kept before
-#     both.
+#     is back; one another program holds is waited for, auto's too while
+#     another is free; auto takes the HDMI output before the USB one, and
+#     what audio.conf kept before both (which stays there when its output
+#     is not, until another is chosen);
+#   - an output is chosen in the bar's sound popup and on control's Sound
+#     page (tests/support/sound_chooser.mlx clicks it there): a sound
+#     card's device and an output of brixOS.
 #
 #   tools/check_audio.sh [compiler]
 set -euo pipefail
@@ -68,7 +72,20 @@ mkdir -p "$XDG_CONFIG_HOME/mlx" "$work/services"
 "$compiler" --quiet projects/desktop/ipc/main.mlx -o "$work/synapse"
 "$compiler" --quiet projects/desktop/audio/main.mlx -o "$work/resonance"
 "$compiler" --quiet projects/desktop/audio/tool.mlx -o "$work/mlx-audio"
+"$compiler" --quiet tests/support/sound_chooser.mlx -o "$work/sound-chooser"
 play="$work/mlx-audio"
+
+# choose PLACE NAME SPEC: the output NAME (as STATE lists it) clicked in the
+# bar's sound popup (PLACE topbar) or on control's Sound page (settings):
+# the server plays to SPEC, and the place marks NAME as its output.
+choose() {
+    local status=0 state
+    timeout 10 "$work/sound-chooser" "$1" "$2" || status=$?
+    state=$("$play" status 2>&1 || true)
+    [[ "$state"$'\n' == *"output = $3"$'\n'"output-problem = "$'\n'* ]] || fail "$2 chosen in $1: not \"output = $3\": $state"
+    [[ $status -eq 0 ]] || fail "$2 chosen in $1: it is not shown as the output (tests/support/sound_chooser.mlx: $status)"
+    echo "ok   $2 chosen in $1: the server plays to $3, and $1 shows it"
+}
 
 fail() {
     echo "FAIL $1" >&2
@@ -409,6 +426,10 @@ sleep 0.5
 wait "$first" || fail "the tone across the switch"
 grep -q "^output = alsa:pcmC0D0p" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 echo "ok   switching outputs while playing; audio.conf keeps the choice"
+for place in topbar settings; do
+    "$play" output null || fail "the output switched"
+    choose "$place" pcmC0D0p alsa:pcmC0D0p
+done
 if [[ -n $has_sandbox ]]; then
     expect "sandboxed: no controls (audio.control)" "control = 0" "${sandboxed[@]}" "$play" status
     # Permission taken back while it records.
@@ -597,6 +618,8 @@ hdmi_pid=$node_pid
 server
 status_has "brix output: auto lists both outputs by their names" "output = auto$line" "output-problem = $line" "device = p${tab}brix:0${tab}USB: Fake card$line" "device = p${tab}brix:1${tab}HDMI: Fake monitor$line"
 timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to auto's output"
+choose topbar brix:0 brix:0
+choose settings brix:1 brix:1
 "$play" output brix:0 || fail "brix output: choosing an output"
 status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line"
 grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
@@ -609,9 +632,37 @@ node_end "$usb_pid"
 server
 status_has "brix output: what audio.conf kept is not there: auto's choice" "output = auto$line" "output-problem = $line"
 grep -q "^audio: playing to /devices/sound/1 " "$work/audiod.log" || fail "brix output: not the HDMI output: $(cat "$work/audiod.log")"
+"$play" volume 90 || fail "brix output: the volume"
+grep -qx "volume = 90" "$XDG_CONFIG_HOME/mlx/audio.conf" && grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the output kept went from audio.conf with another setting: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+echo "ok   brix output: another setting saved meanwhile leaves the output chosen in audio.conf"
+"$play" output auto || fail "brix output: choosing auto"
+grep -qx "output = auto" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: auto chosen is not kept: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+echo "ok   brix output: an output chosen takes its place there"
 server_end
 node_end "$hdmi_pid"
 heard "brix output: auto took the HDMI output before the USB one" "$work/brixhdmi.wav" 440 2000
 heard "brix output: the chosen output played what came after" "$work/brixusb.wav" 440 1500
+
+# auto's output held by another program: it is waited for as a named one
+# is, though another output is free; and what audio.conf kept (an output
+# that is not there) stays through the retry that takes auto's.
+printf 'output = brix:2\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+node 0 brixother --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+node 1 brixheld --kind hdmi --name "HDMI: Fake monitor" --busy
+hdmi_pid=$node_pid
+server
+status_has "brix output: auto's output held by another program: playing to nobody, and why" "output = auto$line" "output-problem = busy$line" "holder = another program$line"
+kill -USR1 "$hdmi_pid"
+for _ in $(seq 1 30); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing once auto's output is free"
+status_has "brix output: auto's output taken once it is free" "output = auto$line" "output-problem = $line"
+"$play" volume 80 || fail "brix output: the volume"
+grep -qx "output = brix:2" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the output kept went from audio.conf when auto's was taken: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+server_end
+node_end "$hdmi_pid"
+node_end "$usb_pid"
+! grep -q "held" "$work/brixother.log" || fail "brix output: auto took the USB output while the HDMI one was held: $(cat "$work/brixother.log")"
+heard "brix output: and played to, the free USB output never" "$work/brixheld.wav" 440 2000
 rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
 echo "all MLX Audio checks passed"
