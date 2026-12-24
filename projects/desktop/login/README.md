@@ -226,3 +226,14 @@ aurora apart, the kernel names each channel's holder program
 the whole chain. The same call gives the bus each client's user, which
 is what Unlock's caller check rests on there; tools/check_brix_lock.sh
 covers the lock (umbra) and that check.
+
+A person's session has a bus of its own there: sentinel starts the
+session's program under it (`synapse --run PROGRAM`, as the person), as
+`mlx-session` does on Linux. It listens at `$XDG_RUNTIME_DIR/bus`,
+everything the session starts has `DBUS_SESSION_BUS_ADDRESS`, and it ends
+with the program. MLX Audio starts with it (`--start org.mlx.Audio`) where
+the system has its service file (`/system/share/dbus-1/services`). With
+sentinel's `--verbose` the bus says what it does in the login's log. The
+session entry still names one executable without arguments: these words are
+session.mlx's own. The greeter's session has no such bus.
+tools/check_brix_session.sh covers it.

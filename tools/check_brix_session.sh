@@ -18,7 +18,10 @@
 # synapse --run kepler, as the person, at $XDG_RUNTIME_DIR/bus), the
 # desktop's programs are on it, what the launcher starts has its address,
 # and it ends with the session: after a log out nothing of it is left, and
-# the next session has another.
+# the next session has another. MLX Audio starts with the session where the
+# system has its service file, and is not spoken of where it has none: this
+# image has no sound server, and a stand-in's file is put there between the
+# two sessions.
 #
 # Two machines: QEMU's q35 (its tables name a reset register), started
 # with -no-reboot, restarted from the greeter (QEMU ends at the reset);
@@ -89,7 +92,7 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
-for program in cat ls printenv; do
+for program in cat ls mkdir printenv sleep; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
 # Who runs, as whom and whose child (brixOS has no ps of its own).
@@ -398,6 +401,17 @@ session_bus_gone() {
     return 0
 }
 
+# The services that start with the session (session.mlx, SESSION_SERVICES:
+# MLX Audio) and where the system has their files (a data directory of the
+# session's). The stand-in for the sound server is a program that ends by
+# itself: the bus's line that it starts it is what is looked for.
+sound_service=org.mlx.Audio
+service_files=/system/share/dbus-1/services
+install_sound_service() {
+    run "mkdir -p $service_files; printf '[D-BUS Service]\\nName=$sound_service\\nExec=/system/programs/sleep 8\\n' > $service_files/$sound_service.service; cat $service_files/$sound_service.service"
+    grep -q "^Name=$sound_service\$" "$work/out" && grep -q '^Exec=/system/programs/sleep 8$' "$work/out" || fail "the stand-in's service file was not written: $(paste -s -d '|' "$work/out")"
+}
+
 # ---------------------------------------------------------------------------
 # q35: the kernel's line about ACPI, and a restart from the greeter.
 
@@ -492,9 +506,14 @@ greeter_up 2
 echo "ok   Log Out (after its question) ends the session; sentinel starts the greeter again"
 first_bus=$session_bus_pid
 session_bus_gone 1
+output > "$work/now"
+grep -a "$sound_service" "$work/now" > "$work/sound" && fail "a system without $sound_service's service file: the first session spoke of it: $(paste -s -d '|' "$work/sound")"
+install_sound_service
 log_in 2
 echo "ok   a second login works"
 session_bus 2
+wait_for "ipc: starting $sound_service: /system/programs/sleep 8\$"
+echo "ok   $sound_service starts with the session once the system has its service file ($service_files); the first session, without one, said nothing of it"
 # No call of the kernel's Linux layer on the way (the kernel's log names
 # each: "linux call: PROGRAM ...").
 run "cat /devices/klog"
