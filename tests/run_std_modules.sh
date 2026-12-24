@@ -586,6 +586,12 @@
 #                                       hotkeys
 #   tests/785_bus_rights_runtime.mlx    what only the system's own programs
 #                                       have on MLXIPC: names, permissions
+#   tests/910_resonance_system_runtime.mlx
+#                                       what resonance asks of the system
+#                                       (projects/desktop/audio/system.mlx)
+#                                       through dbus.loop: period timers
+#                                       against the clock, the stop handle,
+#                                       who holds a sound card
 #   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
 #   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
 #   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
@@ -938,6 +944,7 @@ run 783_kernel_system_program_runtime "which programs are brixOS's own (system_p
 run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
 run 944_notification_fate_runtime "a notification's bubble at a tick of beacon's (fate.mlx): dismissed a millisecond after the tick read the clock, it fades out from then on, and beacon goes on"
 run 949_init_durations_runtime "a service file's durations: the units, and a number of any length is the longest there is"
+run 910_resonance_system_runtime "what resonance asks of the system it runs on (projects/desktop/audio/system.mlx) through the loop it runs on (dbus.loop), built for the host: a period timer readable by its token and not before its period; however the reads fall, what it says it fired adds up to the periods that passed by the clock (none early, none lost, a pause of several periods caught up in one read); what fired before timerTaken dropped; two timers apart; closed, nothing wakes the loop; no period no timer, a period past the clock's end one that never comes; INT and TERM on the stop handle, each said once; who holds something the process that has it open, by its name from /proc, cut to the room given, nobody what nobody has; ALSA's cards and PulseAudio apps Linux's"
 run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
 run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
 run 891_card_canvas_painter_runtime "Voyager's card canvas's painter over our Vulkan driver, the kernel's own calls and the model of the card: a page's tiles, scrolled, faded and changed in part, word for word the processor's, copied out and painted into the window's own pages; uploads counted, the oldest pictures let go, what reaches past a picture refused, a late card left, nothing kept once closed"

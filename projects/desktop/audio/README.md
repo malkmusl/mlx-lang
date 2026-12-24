@@ -237,6 +237,7 @@ mlx-audio move STREAM SINK           one stream (its id in status)
 | File | What it does |
 | --- | --- |
 | `main.mlx` | resonance: options, the event loop (bus, channels, timer or sound card, signals) |
+| `system.mlx` | what it asks of the system it runs on: what tells it to end, the period timers, who holds a sound card, whether there are ALSA's cards and a PulseAudio socket (`system.brixos.mlx`: brixOS's answers on its native interface, without `alsa.mlx`, `pulse.mlx` and `pulse_info.mlx`) |
 | `state.mlx` | the records: server, peers, streams, devices |
 | `protocol.mlx` | the bus (org.mlx.Audio, channels, Check), the protocol on the channels |
 | `mixer.mlx` | rings, mixing, requests, recording |
