@@ -164,6 +164,10 @@
 #   tests/842_webkit_port_requests_runtime.mlx
 #                                       the WebKit port's http.mlx, this
 #                                       program its C++ side
+#   tests/938_webport_pixels_runtime.mlx
+#                                       the WebKit port's loops over pixels
+#                                       (port/mlx/pixels.mlx): plain, with
+#                                       SSE2 and with AVX2 the same bits
 #   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
 #                                       hundreds of connections of a
 #                                       server that means harm
@@ -732,6 +736,7 @@ run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions server
 run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
 run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
 run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
+run 938_webport_pixels_runtime "the WebKit port's loops over pixels in vector registers, each against the one in plain Mlx over random rows of 1 to 40 pixels from any place on: SSE2's and, where the processor has it, AVX2's give the same bits and touch no pixel beside the row's; the blur's strips, blurred in place too; every byte as a channel and back"
 run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
 run 940_net_numbers_of_any_length_runtime "numbers with more digits than a word holds are refused, not wrapped, and end no program: a host all digits as an address, in a certificate's check and a ClientHello, an IPv6 scope, a no_proxy port and range, max-age with a clock that failed, the files of cookies and of HSTS policies read again"
 run 942_http_parameters_of_any_length_runtime "parameters longer than the room for them, or cut off, are refused and end no program: a challenge's realm and nonce, coded values, a boundary, quoted numbers of HSTS and permessage-deflate, a line of the policies' file, and the client against a Basic realm of 300 bytes"

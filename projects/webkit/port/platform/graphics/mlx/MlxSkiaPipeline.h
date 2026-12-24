@@ -3,12 +3,16 @@
 
 #if USE(SKIA)
 #include <cstddef>
+#include <cstdint>
 
 namespace WebCore {
 
 // Sets them in SkOpts; Skia's pipelines of those stages alone run in them
 // from then on. (Part of installMlxSkiaRoutines().)
 void installMlxSkiaPipeline();
+
+// How many pixels this thread has painted in Skia's floats since then.
+uint64_t mlxSkiaPixelsInFloats();
 
 // Something that calls WORK with CONTEXT and each part below COUNT once, on
 // this thread and others, and returns when all of it is done. Large areas

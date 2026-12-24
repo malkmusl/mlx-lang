@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The port's versions of Skia's raster routines, of its blur and of its
 # raster pipeline's stages (projects/webkit/port/platform/graphics/mlx:
-# SkiaRoutinesMlx.cpp, SkiaBlurMlx.cpp, SkiaPipelineMlx.cpp) against
+# SkiaRoutinesMlx.cpp, SkiaBlurMlx.cpp, SkiaPipelineMlx.cpp, with
+# libmlxpixels.so) against
 # Skia's portable ones: builds the sources here
 # with them and libSkia.a, by mlx-cc with the flags Skia is built with
 # (projects/webkit/skia.mlx), runs the program and compares what it prints
@@ -43,7 +44,12 @@ routines=projects/webkit/port/platform/graphics/mlx
 # The flags of skia.mlx: its two strings of defines and its include paths.
 constant() { sed -n "s/^\\(pub \\)\\{0,1\\}const $1: \\[\\]const u8 = \"\\(.*\\)\"\$/\\2/p" projects/webkit/skia.mlx; }
 read -ra flags <<< "$(constant DEFINES) $(constant PORTABLE)"
-flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 "-I$source" "-I$out/include/mlx-freetype" "-I$out/include/mlx-zlib" "-I$here" "-I$routines")
+flags+=("-DSK_USER_CONFIG_HEADER=<WebKitSkiaConfig.h>" -std=c++23 "-I$source" "-I$out/include/mlx-freetype" "-I$out/include/mlx-zlib" "-I$here" "-I$routines" "-I$work/include")
+
+# The loops over pixels (projects/webkit/port/mlx/pixels.mlx) and their
+# header, as the build makes them.
+"$out/bin/mlx-cheaders" "$work/include" projects/webkit/port/mlx/api/MlxWebPixels.mlx
+"$out/bin/compiler/mlx4" --quiet --plugin --stack-arena --soname=libmlxpixels.so projects/webkit/port/mlx/pixels.mlx -o "$work/libmlxpixels.so"
 
 objects=()
 compile() { # SOURCE [FLAG...]
@@ -66,7 +72,7 @@ compile "$source/src/core/SkOpts.cpp" -DSK_ENABLE_OPTIMIZE_SIZE -include "$routi
 
 libraries=()
 for name in freetype harfbuzz z png16 jpeg webp vulkan; do libraries+=("$out/lib/libmlx$name.so"); done
-"$out/bin/mlx-cc" -o "$work/routines" "${objects[@]}" "$skia" "${libraries[@]}" -Wl,-rpath,"$out/lib" "$out/lib/libmlxcpp.a" -lm
+"$out/bin/mlx-cc" -o "$work/routines" "${objects[@]}" "$skia" "${libraries[@]}" "$work/libmlxpixels.so" -Wl,-rpath,"$out/lib:$(cd "$work" && pwd)" "$out/lib/libmlxcpp.a" -lm
 
 if [ "$times" -eq 1 ]; then
     exec "$work/routines" --times

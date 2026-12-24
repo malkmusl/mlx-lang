@@ -1077,35 +1077,49 @@ What WebKit has for compositing, and what the port takes:
 
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
-pipeline: the port sets SkOpts's glyph masks, row blends and fills to
-plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
-with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
-Gaussians, a line equal to the last one copied), both with the same
-results. The blur has no pointer to set: skia.mlx compiles
+pipeline. mlx-cc has no vector registers; Mlx has them in @asm. So the
+loops over pixels are the port's own in Mlx, a library beside
+libmlxwebport.so (`libmlxpixels.so`, port/mlx/pixels.mlx, its header
+`port/MlxWebPixels.h`): whole rows a call, each loop with AVX2 where the
+processor has it (asked once, as std.crypto asks), with SSE2, and in
+plain Mlx; all three give the same bits
+(tests/938_webport_pixels_runtime.mlx). On them stand SkOpts's glyph
+masks and row blends (SkiaRoutinesMlx.cpp, with fills of whole words),
+the blur of Skia's image filters (SkiaBlurMlx.cpp: its three boxes and
+small Gaussians, 16 columns at a time, a row or strip equal to the last
+one copied), both with Skia's results bit for bit, and the raster
+pipeline. The blur has no pointer to set: skia.mlx compiles
 Skia's SkBlurEngine.cpp with its engine under another name, and the port
 defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
-the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
-64 pixels a stage) where each stage of a pipeline is one of the 36 the
-port has: those that github.com, Wikipedia and the saved pages ask for
-(pictures at whole pixels, moved, scaled or turned; gradients; tints;
-coverage, clips and masks; source over, multiply, screen and the
-destination's two). Any other stage (repeated pictures, colour matrices,
-the rarer blends, floats loaded or stored) leaves the whole pipeline to
+the port's stages (SkiaPipelineMlx.cpp, in both of `SkOpts`'s tables: up
+to 256 pixels a stage, colours of 16 bits a channel) where the port has
+each stage of a pipeline: pictures at whole pixels, moved, scaled or
+turned, clamped, repeated or mirrored; gradients along a line, around a
+middle and by the angle; tints; coverage, clips and masks; and the blends
+of Porter and Duff with multiply, screen, darken, lighten, difference,
+exclusion and plus. What a batch has as one colour, one factor or a
+straight line of coordinates stays that until a stage needs it for each
+pixel, and rows that a gradient makes alike are painted once and copied.
+Any other stage (cubic and mipmapped sampling, pictures transparent
+beside themselves, colour matrices, the blends that divide or need the
+hue, floats loaded or stored) leaves the whole pipeline to
 Skia's floats, whose least and greatest of two are the port's inline
 ones (MlxSkiaFloats.h, included first by skia.mlx); so do numbers the
-stages cannot hold, a gradient's colours out of 0 to 1, coordinates beyond
-the floats' range and sums of pixels that are not premultiplied. The
-colours one pipeline stores are the floats' or 1 of 255 beside, in 5 of
+stages cannot hold: a gradient's colours out of 0 to 1, coordinates beyond
+the floats' range, repeated pictures turned or at less than half their
+size, and sums of pixels that are not premultiplied. The
+colours one pipeline stores are the floats' or 1 of 255 beside, in 8 of
 1000 at most of the pixels the test compares (those a pipeline leaves
 alone among them). Several, for a layer or an image filter, add up, and a
 blend such as the hue shows more of a small difference (124 of 255 once in
 random drawings).
 tests/skia/check.sh compares all of them with Skia's (`--times`: their
-CPU time a pixel). A picture that is scaled upright (a video in the
-compositor, a large picture in a tile) has its two rows mixed column by
-column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
-for another, 2 where there is nothing in it, which is left out. An area
-of more than 64 K pixels is painted in parts, rows together, by the
+CPU time a pixel). `MLX_TRACE_PIPELINES=SECONDS` prints what a page's
+pipelines cost, by their stages, and how many of their pixels were
+Skia's. With AVX2 a gradient's pixel laid over another costs 2 ns, one of
+a scaled picture 2 to 2.5, of one moved by whole pixels 0.6, of a glyph 1,
+and a blur 9 to 15 for both ways. An area
+of more than 192 K pixels is painted in parts, rows together, by the
 thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
 `setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
 The compositor
@@ -2443,7 +2457,10 @@ function pointers with a context pointer, called on the main thread
 it is thread-safe. The plugin's exports have mapped arenas, not
 `--stack-arena`'s 64 KB of the caller's stack: the first font match reads
 std.fontconfig's fonts and cache in one call, with more aggregates than
-that holds. Its C header, `port/MlxWebPort.h`, is made by mlx-cheaders of
+that holds. (The loops over pixels are a library of
+their own for the same reason the other way round, `libmlxpixels.so`:
+called for a few hundred pixels, they would spend their time on mapping
+arenas.) Its C header, `port/MlxWebPort.h`, is made by mlx-cheaders of
 port/mlx/api/MlxWebPort.mlx into the port's generated directory
 (`webkit-mlx-port-headers`), as every C header of the repository is.
 
@@ -2456,7 +2473,7 @@ run on brixOS from the host's objects and archives, linked again
 wtf-runloop, jsc and Voyager name the image's loader
 (`/system/programs/libmlxc.so.1`) as their interpreter and the libraries
 in Mlx built for brixOS (`./mlx build brix-libraries`, mlx-out/lib/brix:
-libmlxwebport.so and libvoyager.so among them) by their sonames, found
+libmlxwebport.so, libmlxpixels.so and libvoyager.so among them) by their sonames, found
 through the run path `$ORIGIN/lib` or in the loader's own directory.
 They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 690 MB instead of 1.6 GB), and the same links with it to
@@ -2793,13 +2810,9 @@ What M2 found, and how the port meets it without a patch:
     scrolls; their layers' contents are drawn on the CPU
     (ScrollerCoordinatedMlx.cpp) once they show.
   - Skia under mlx-cc takes its portable paths (no vector registers):
-    the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
-    compositor's sprites (MlxCompositingCanvas) make translated layers
-    cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
-    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
-    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
-    a pixel, was 270). Colour filters by a matrix, repeated background
-    pictures and the blends without a stage of the port's still go
+    the port's loops in @asm (libmlxpixels.so, above) take the common
+    cases. Colour filters by a matrix, cubic and mipmapped sampling and
+    the blends without a stage of the port's still go
     through its floats a pixel at a time.
   - 103 of the 374 tests of compositing/ that dump a layer tree pass
     (tests/layout/compositing.txt). The others: functions of

@@ -39,20 +39,27 @@ static float (*const libraryGreatest)(float, float) = fmaxf;
 using namespace SkRasterPipelineContexts;
 using Op = SkRasterPipelineOp;
 
-// How the pipelines ran: in the port's stages, and in floats while they
-// were to run in the port's.
-static long inIntegers, inFloats;
-static decltype(SkOpts::start_pipeline_lowp) lowp;
-static decltype(SkOpts::start_pipeline_highp) highp;
-static void countLowp(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
+// How the pipelines ran: the port has both of Skia's ways to start one, and
+// goes on to Skia's floats from there, which is counted while they are not
+// asked for.
+static long runs, inFloats;
+static decltype(SkOpts::start_pipeline_lowp) ports;
+static decltype(SkOpts::start_pipeline_highp) floats;
+static void countRuns(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
 {
-    ++inIntegers;
-    lowp(x, y, right, bottom, program, patches, tail);
+    runs += !gForceHighPrecisionRasterPipeline;
+    ports(x, y, right, bottom, program, patches, tail);
 }
-static void countHighp(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
+static void countFloats(size_t x, size_t y, size_t right, size_t bottom, SkRasterPipelineStage* program, SkSpan<MemoryCtxPatch> patches, uint8_t* tail)
 {
     inFloats += !gForceHighPrecisionRasterPipeline;
-    highp(x, y, right, bottom, program, patches, tail);
+    floats(x, y, right, bottom, program, patches, tail);
+}
+
+void watchFloats()
+{
+    floats = SkOpts::start_pipeline_highp;
+    SkOpts::start_pipeline_highp = countFloats;
 }
 
 struct Comparison {
@@ -73,10 +80,10 @@ struct Comparison {
     }
     void report(const char* what)
     {
-        printf("%s: %ld of %ld pixels beside the floats', by %d at most; %ld runs in integers, %ld in floats\n", what, different, pixels, most, inIntegers, inFloats);
+        printf("%s: %ld of %ld pixels beside the floats', by %d at most; %ld runs, %ld on in floats\n", what, different, pixels, most, runs, inFloats);
         if (most > 1)
             fail();
-        inIntegers = inFloats = 0;
+        runs = inFloats = 0;
     }
 };
 
@@ -135,12 +142,13 @@ static void addStop(GradientCtx& context, size_t stop, float t, const float fact
     }
 }
 
-enum Source { Load, Gather, Bilinear, TwoStops, EvenStops, AnyStops, Uniform, SourceCount };
+enum Source { Load, Gather, Bilinear, TwoStops, EvenStops, AnyStops, Uniform, TiledNearest, TiledBilinear, SourceCount };
 
 // Some of the coordinates are to be beyond the floats' range.
 static bool farAway;
 
-static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, float spreadX, float spreadY)
+// (With ASIDE none of them moved are at a whole number.)
+static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, float spreadX, float spreadY, bool aside = false)
 {
     pipeline.append(Op::seed_shader);
     float* matrix = memory.makeArrayDefault<float>(6);
@@ -157,6 +165,8 @@ static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, 
             x = std::floor(x) + 0.5f, y = std::floor(y) + (chance(50) ? 0.5f : 0.25f);
         else if (kind == 3)
             x = std::floor(x) + (chance(50) ? 0.5f : 0) + (unit() - 0.5f) * 1e-5f, y = std::floor(y) + (unit() - 0.5f) * 1e-5f;
+        if (aside)
+            x = std::floor(x) + 0.02f + unit() * 0.45f, y = std::floor(y) + 0.02f + unit() * 0.45f;
         matrix[0] = x, matrix[1] = y;
         pipeline.append(Op::matrix_translate, matrix);
     } else if (kind < 7) {
@@ -165,6 +175,13 @@ static void appendCoordinates(SkRasterPipeline& pipeline, SkArenaAlloc& memory, 
         if (chance(25))
             matrix[0] = spreadX / 64, matrix[2] = std::floor(x);
         pipeline.append(Op::matrix_scale_translate, matrix);
+    } else if (chance(20)) {
+        // Turned away: a plane in space.
+        float* plane = memory.makeArrayDefault<float>(9);
+        plane[0] = unit() * spreadX / width, plane[1] = unit() * 0.1f, plane[2] = x;
+        plane[3] = unit() * 0.1f, plane[4] = unit() * spreadY / height, plane[5] = y;
+        plane[6] = (unit() - 0.5f) / width, plane[7] = unit() / width, plane[8] = 1;
+        pipeline.append(Op::matrix_perspective, plane);
     } else {
         float angle = unit() * 6.3f, scale = unit() * 2;
         matrix[0] = std::cos(angle) * scale * spreadX / width, matrix[1] = -std::sin(angle) * scale * spreadX / width, matrix[2] = x;
@@ -254,14 +271,48 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
     picture->stride = pictureStride;
     picture->width = pictureWidth;
     picture->height = pictureHeight;
-    picture->roundDownAtInteger = chance(30);
+    // (As Skia sets it: for nearest pixels alone.)
+    auto* nearest = memory.make<GatherCtx>(*picture);
+    nearest->roundDownAtInteger = chance(30);
+    auto appendPixels = [&](bool bilinear) {
+        pipeline.append(bilinear ? Op::bilerp_clamp_8888 : Op::gather_8888, bilinear ? picture : nearest);
+    };
     // A clip of a picture's alpha.
     const bool clip = chance(15);
     if (clip) {
         appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
-        pipeline.append(chance(50) ? Op::gather_8888 : Op::bilerp_clamp_8888, picture);
+        appendPixels(chance(50));
         pipeline.append(Op::store_src_a, pixels.alphas);
     }
+    // One that goes on beside its pixels: as SkImageShader has it.
+    auto appendTiling = [&](bool isNearest) {
+        auto* sizes = memory.makeArrayDefault<TileCtx>(2);
+        sizes[0] = { pictureWidth, 1.0f / pictureWidth, isNearest ? 1 : -1 };
+        sizes[1] = { pictureHeight, 1.0f / pictureHeight, isNearest ? 1 : -1 };
+        const uint32_t across = 1 + random32() % 2, down = random32() % 3;
+        const bool exchanged = chance(50);
+        auto appendTiled = [=, &pipeline] {
+            pipeline.append(across == 1 ? Op::repeat_x : Op::mirror_x, &sizes[0]);
+            if (down)
+                pipeline.append(down == 1 ? Op::repeat_y : Op::mirror_y, &sizes[1]);
+            pipeline.append(Op::gather_8888, isNearest ? nearest : picture);
+            if (exchanged)
+                pipeline.append(Op::swap_rb);
+        };
+        if (isNearest) {
+            nearest->roundDownAtInteger = true;
+            return appendTiled();
+        }
+        auto* sampler = memory.make<SamplerCtx>();
+        pipeline.append(Op::bilinear_setup, sampler);
+        for (int corner = 0; corner < 4; ++corner) {
+            pipeline.append(corner & 1 ? Op::bilinear_px : Op::bilinear_nx, sampler);
+            pipeline.append(corner & 2 ? Op::bilinear_py : Op::bilinear_ny, sampler);
+            appendTiled();
+            pipeline.append(Op::accumulate, sampler);
+        }
+        pipeline.append(Op::move_dst_src);
+    };
     auto append = [&](Source source) {
         switch (source) {
         case Load:
@@ -270,22 +321,35 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
         case Gather:
         case Bilinear:
             appendCoordinates(pipeline, memory, pictureWidth, pictureHeight);
-            pipeline.append(source == Gather ? Op::gather_8888 : Op::bilerp_clamp_8888, picture);
+            appendPixels(source == Bilinear);
+            break;
+        case TiledNearest:
+        case TiledBilinear:
+            // (Where a picture begins again Skia's floats may read its last
+            // column for its first one: v * (1 / size) is a little less than
+            // a whole number. It takes the nearest pixels, half a pixel
+            // aside, for a picture that is moved by whole ones.)
+            appendCoordinates(pipeline, memory, pictureWidth * 3, pictureHeight * 3, true);
+            appendTiling(source == TiledNearest);
             break;
         case Uniform:
             constant();
             break;
         default:
             appendCoordinates(pipeline, memory, 1, 1);
-            if (chance(30))
-                pipeline.append(Op::xy_to_radius);
+            if (chance(40))
+                pipeline.append(chance(50) ? Op::xy_to_radius : Op::xy_to_unit_angle);
+            if (source != AnyStops && chance(40))
+                pipeline.append(chance(50) ? Op::repeat_x_1 : Op::mirror_x_1);
             appendGradient(pipeline, memory, source, chance(50), wide);
         }
         if (chance(40))
             pipeline.append(Op::swap_rb);
     };
     append(source);
-    static const Op blends[] = { Op::srcover, Op::srcover, Op::srcover, Op::srcin, Op::dstin, Op::dstout, Op::multiply, Op::screen };
+    static const Op often[] = { Op::srcover, Op::srcover, Op::srcover, Op::srcin, Op::dstin, Op::dstout, Op::multiply, Op::screen };
+    static const Op seldom[] = { Op::clear, Op::srcatop, Op::dstatop, Op::srcout, Op::dstover, Op::modulate, Op::plus_, Op::xor_, Op::darken, Op::lighten, Op::difference, Op::exclusion };
+    auto anyBlend = [&] { return chance(60) ? often[random32() % std::size(often)] : seldom[random32() % std::size(seldom)]; };
     if (chance(25)) {
         // Tinted by its alpha.
         pipeline.append(Op::move_src_dst);
@@ -303,7 +367,7 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
         // Under a second source.
         pipeline.append(Op::move_src_dst);
         append(static_cast<Source>(random32() % SourceCount));
-        pipeline.append(blends[random32() % 8]);
+        pipeline.append(anyBlend());
     }
     const float scales[] = { 0, 1, 128 / 255.0f, 3 / 255.0f, unit(), unit() };
     auto* coverage = memory.make<float>(scales[random32() % 6]);
@@ -329,7 +393,7 @@ static void appendPipeline(SkRasterPipeline& pipeline, SkArenaAlloc& memory, Mem
         pipeline.append(Op::load_8888_dst, context(pixels.target));
         if (swapped)
             pipeline.append(Op::swap_rb_dst);
-        pipeline.append(blends[blend - 2]);
+        pipeline.append(anyBlend());
         if (!before) {
             if (chance(30))
                 pipeline.append(Op::lerp_1_float, coverage);
@@ -493,7 +557,8 @@ static void testCanvas()
         paint.setAntiAlias(chance(70));
         paint.setAlpha(chance(50) ? 255 : random32());
         static const SkBlendMode modes[] = { SkBlendMode::kSrcOver, SkBlendMode::kSrcOver, SkBlendMode::kSrcOver, SkBlendMode::kDstIn, SkBlendMode::kDstOut, SkBlendMode::kMultiply, SkBlendMode::kScreen, SkBlendMode::kSrc };
-        paint.setBlendMode(modes[random32() % 8]);
+        static const SkBlendMode seldom[] = { SkBlendMode::kSrcATop, SkBlendMode::kDstOver, SkBlendMode::kXor, SkBlendMode::kPlus, SkBlendMode::kDarken, SkBlendMode::kLighten, SkBlendMode::kDifference, SkBlendMode::kExclusion };
+        paint.setBlendMode((chance(80) ? modes : seldom)[random32() % 8]);
         if (chance(20))
             paint.setColorFilter(SkColorFilters::Blend(random32(), SkBlendMode::kSrcIn));
         return paint;
@@ -511,6 +576,19 @@ static void testCanvas()
         else
             canvas.drawImageRect(image, SkRect::MakeXYWH(at.x(), at.y(), unit() * 200, unit() * 150), sampling, &how);
     });
+    draw("repeated pictures on a canvas", 1500, [&](SkCanvas& canvas) {
+        static const SkTileMode tilings[] = { SkTileMode::kRepeat, SkTileMode::kRepeat, SkTileMode::kMirror, SkTileMode::kClamp };
+        SkPoint at = place();
+        SkMatrix matrix = SkMatrix::Translate(chance(50) ? std::floor(at.x()) : at.x(), chance(50) ? std::floor(at.y()) : at.y());
+        if (chance(40))
+            matrix.preScale(0.3f + unit() * 2, 0.3f + unit() * 2);
+        if (chance(20))
+            matrix.preRotate(unit() * 90);
+        SkPaint how = paint();
+        how.setShader(image->makeShader(tilings[random32() % 4], tilings[random32() % 4], SkSamplingOptions(chance(50) ? SkFilterMode::kLinear : SkFilterMode::kNearest), matrix));
+        at = place();
+        canvas.drawRect(SkRect::MakeXYWH(at.x(), at.y(), unit() * 170, unit() * 120), how);
+    });
     draw("gradients on a canvas", 1500, [&](SkCanvas& canvas) {
         SkColor4f colors[5];
         float stops[5] = { 0, unit(), 1, 1, 1 };
@@ -523,8 +601,8 @@ static void testCanvas()
         if (chance(30))
             ends[1].fX = ends[0].fX;
         const bool even = chance(50);
-        SkGradient gradient({ { colors, static_cast<size_t>(count) }, even ? SkSpan<const float> { } : SkSpan<const float> { stops, static_cast<size_t>(count) }, SkTileMode::kClamp }, { });
-        auto shader = chance(60) ? SkShaders::LinearGradient(ends, gradient) : SkShaders::RadialGradient(ends[0], 1 + unit() * 90, gradient);
+        SkGradient gradient({ { colors, static_cast<size_t>(count) }, even ? SkSpan<const float> { } : SkSpan<const float> { stops, static_cast<size_t>(count) }, chance(70) ? SkTileMode::kClamp : chance(50) ? SkTileMode::kRepeat : SkTileMode::kMirror }, { });
+        auto shader = chance(60) ? SkShaders::LinearGradient(ends, gradient) : chance(60) ? SkShaders::RadialGradient(ends[0], 1 + unit() * 90, gradient) : SkShaders::SweepGradient(ends[0], 0, 360, gradient);
         SkPaint how = paint();
         how.setShader(shader);
         SkPoint at = place();
@@ -613,7 +691,7 @@ static void testParts()
     farAway = false;
     comparison.report("pipeline, large areas");
     printf("pipeline, large areas in %ld parts: %ld pixels beside those of one\n", parts, different);
-    if (different || parts < 300)
+    if (different || parts < 100)
         fail();
 }
 
@@ -642,11 +720,11 @@ static void testFloats()
 
 void testPipelines()
 {
-    lowp = SkOpts::start_pipeline_lowp;
-    highp = SkOpts::start_pipeline_highp;
-    SkOpts::start_pipeline_lowp = countLowp;
-    SkOpts::start_pipeline_highp = countHighp;
-    static const char* const names[] = { "pipeline, loaded pixels", "pipeline, nearest pixels", "pipeline, bilinear", "pipeline, two stops", "pipeline, even stops", "pipeline, any stops", "pipeline, one colour" };
+    ports = SkOpts::start_pipeline_lowp;
+    SkOpts::start_pipeline_lowp = SkOpts::start_pipeline_highp = countRuns;
+    // (Those of the tests before.)
+    inFloats = 0;
+    static const char* const names[] = { "pipeline, loaded pixels", "pipeline, nearest pixels", "pipeline, bilinear", "pipeline, two stops", "pipeline, even stops", "pipeline, any stops", "pipeline, one colour", "pipeline, repeated nearest pixels", "pipeline, repeated bilinear" };
     for (int source = 0; source < SourceCount; ++source)
         testStages(names[source], static_cast<Source>(source), 8000, false);
     testStages("pipeline, nearest pixels of any bytes", Gather, 3000, true);
@@ -663,8 +741,7 @@ void testPipelines()
     farAway = false;
     testSums();
     testParts();
-    SkOpts::start_pipeline_lowp = lowp;
-    SkOpts::start_pipeline_highp = highp;
+    SkOpts::start_pipeline_lowp = SkOpts::start_pipeline_highp = ports;
 }
 
 void timePipelines()

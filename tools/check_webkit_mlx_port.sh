@@ -4,8 +4,8 @@
 #
 #   - `./mlx build webkit-mlx-webcore-test` builds the port's libPAL.a and
 #     libWebCore.a (mlx-out/webkit/mlx/lib), JSCOnly's JavaScriptCore,
-#     WTF, bmalloc and Skia, the port's Mlx side (libmlxwebport.so) and
-#     the program of projects/webkit/tests/webcore-mlx.cpp
+#     WTF, bmalloc and Skia, the port's Mlx side (libmlxwebport.so,
+#     libmlxpixels.so) and the program of projects/webkit/tests/webcore-mlx.cpp
 #     (mlx-out/webkit/mlx/bin/webcore-test), which links them;
 #   - the program names mlxlibc's loader as its interpreter, needs nothing
 #     of glibc but the names libc.so.6 and libm.so.6 (mlxlibc's), and each
@@ -47,7 +47,7 @@ if [[ $build -eq 1 ]]; then
     ./mlx build $targets -j "$jobs" > "$work/build.log" 2>&1 || { grep -E "^(FAILED|mlx build)" "$work/build.log" | to_end head -20; tail -20 "$work/build.log"; fail "./mlx build $targets"; }
     echo "ok   ./mlx build $targets"
 fi
-for library in mlx-out/webkit/mlx/lib/libPAL.a mlx-out/webkit/mlx/lib/libWebCore.a mlx-out/lib/libmlxwebport.so; do
+for library in mlx-out/webkit/mlx/lib/libPAL.a mlx-out/webkit/mlx/lib/libWebCore.a mlx-out/lib/libmlxwebport.so mlx-out/lib/libmlxpixels.so; do
     [[ -s $library ]] || fail "$library is missing"
 done
 program=$repo_root/mlx-out/webkit/mlx/bin/webcore-test
