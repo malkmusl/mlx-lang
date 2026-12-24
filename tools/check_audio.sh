@@ -756,9 +756,10 @@ for spec in brix:12 brix: brix:8 brix:x "brix:usb:USB: Fake card"; do
     "$play" output brix:1 || fail "brix output: choosing an output"
     "$play" output "$spec" || fail "brix output: asking for $spec"
     "$play" volume 60 || fail "brix output: the volume"
-    [[ "$("$play" status)$line" != *"output = $spec$line"* ]] || fail "brix output: $spec was taken: $("$play" status)"
-    ! grep -qxF "output = $spec" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: $spec was kept: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+    [[ "$("$play" status)$line" == *"output = brix:1$line"* ]] || fail "brix output: $spec changed the output: $("$play" status)"
+    grep -qxF "output = brix:usb:USB: Fake card" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: after $spec the chosen device is not kept: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 done
+echo "ok   brix output: a spec that is none leaves the output, and the device that is kept, as they were"
 [[ $(grep -c "^resonance: an output is auto, brix:N" "$work/audiod.log") -eq 5 ]] || fail "brix output: what a client asked for was not refused: $(cat "$work/audiod.log")"
 server_end
 for spec in brix:12 brix: brix:8 brix:x; do
