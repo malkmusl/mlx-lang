@@ -26,7 +26,20 @@
 #   - virtual sinks: a stream played to one is in its monitor, in the
 #     desktop's sound (the default sink's monitor) when the sink goes to
 #     the output and not when it goes nowhere; an app's volume and route
-#     apply to its streams and are kept in audio.conf.
+#     apply to its streams and are kept in audio.conf;
+#   - a sound card of Linux (emulated, tools/fake_alsa.py): busy, then
+#     taken, negotiated, switched while it plays;
+#   - brix output: a sound output of brixOS (/devices/sound/N, emulated
+#     by tools/fake_brix_sound.py: the code that plays to it is the same
+#     in both systems, projects/desktop/audio/brixsound.mlx): a file
+#     played to it is heard whole and without a hole at the device's
+#     rate, 48000 or 44100 Hz, also as the float stream at 44100 Hz
+#     Voyager opens; status names the output and its underruns (0 for a
+#     file that was never late, the record's count for one that was); a device
+#     that goes while it plays ends no stream and is taken again when it
+#     is back; one another program holds is waited for; auto takes the
+#     HDMI output before the USB one, and what audio.conf kept before
+#     both.
 #
 #   tools/check_audio.sh [compiler]
 set -euo pipefail
@@ -155,11 +168,15 @@ elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
 grep -q "starting org.mlx.Audio" "$work/bus.log" || fail "MLX Audio was not started by the bus"
 [[ $elapsed -ge 900 && $elapsed -lt 3000 ]] || fail "a 1 s tone took $elapsed ms"
 echo "ok   started on the first use; a 1 s tone takes $elapsed ms"
-pgrep -n -x resonance > "$work/audiod.pid"
+# (The one the bus started from this check's own file: another check's, or
+# the desktop's own, is not this one's to measure or to end.)
+pgrep -n -f "^$work/resonance " > "$work/audiod.pid" || fail "MLX Audio is not running"
 
 "$play" tone 440 2 --volume 50 &
 first=$!
-"$play" play "$work/mono44.wav" &
+# (By its name alone: a stream's name is cut at 64 bytes, and the temporary
+# directory's path may be that long by itself.)
+( cd "$work" && exec "$play" play mono44.wav ) &
 second=$!
 sleep 0.5
 listing=$("$play" streams)
@@ -178,9 +195,14 @@ allow_recording
 echo "ok   unsandboxed: records once ipc.conf allows it"
 
 # Permissions.
-if command -v bwrap > /dev/null && bwrap --bind / / true 2> /dev/null; then
-    printf '[Application]\nname=org.example.Player\n' > "$work/flatpak-info"
-    sandboxed=(bwrap --bind / / --ro-bind "$work/flatpak-info" /.flatpak-info)
+# A sandboxed app is one bwrap runs with a /.flatpak-info: bwrap has to be
+# able to put that file there (it cannot where / is not this user's to
+# write and holds no such file).
+printf '[Application]\nname=org.example.Player\n' > "$work/flatpak-info"
+sandboxed=(bwrap --bind / / --ro-bind "$work/flatpak-info" /.flatpak-info)
+has_sandbox=
+if command -v bwrap > /dev/null && "${sandboxed[@]}" true 2> /dev/null; then has_sandbox=1; fi
+if [[ -n $has_sandbox ]]; then
     "${sandboxed[@]}" "$play" tone 440 1 > /dev/null 2>&1 || fail "a sandboxed app may play"
     echo "ok   sandboxed: plays (audio.play by default)"
     if "${sandboxed[@]}" "$play" record "$work/x.wav" 1 > "$work/out.txt" 2>&1; then fail "a sandboxed app recorded"; fi
@@ -256,7 +278,7 @@ if command -v bwrap > /dev/null && bwrap --bind / / true 2> /dev/null; then
     : > "$XDG_CONFIG_HOME/mlx/ipc.conf"
     sleep 0.3
 else
-    echo "skip the sandboxed app (no working bwrap)"
+    echo "skip the sandboxed app (no bwrap that can run one with a /.flatpak-info)"
 fi
 echo "deny mlx-audio use audio.play" > "$XDG_CONFIG_HOME/mlx/ipc.conf"
 sleep 0.3
@@ -387,7 +409,7 @@ sleep 0.5
 wait "$first" || fail "the tone across the switch"
 grep -q "^output = alsa:pcmC0D0p" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 echo "ok   switching outputs while playing; audio.conf keeps the choice"
-if command -v bwrap > /dev/null && bwrap --bind / / true 2> /dev/null; then
+if [[ -n $has_sandbox ]]; then
     expect "sandboxed: no controls (audio.control)" "control = 0" "${sandboxed[@]}" "$play" status
     # Permission taken back while it records.
     echo "allow org.example.Player use audio.record" > "$XDG_CONFIG_HOME/mlx/ipc.conf"
@@ -410,4 +432,185 @@ sleep 0.5
 grep -q FAIL "$work/card/result" && fail "the card saw: $(cat "$work/card/result")"
 expect_sound "played to the card" "$work/card/played.wav" 48000 2 - 440 16000
 echo "ok   the card saw well-formed ioctls ($(head -1 "$work/card/result"))"
+
+# brix output: brixOS's sound outputs (/devices/sound/N), each emulated by
+# tools/fake_brix_sound.py behind the socket N in $work/sound (where
+# MLX_BRIX_SOUND points resonance), playing into a WAV of its own.
+rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
+mkdir "$work/sound"
+python3 - "$work" <<'PY'
+import sys, struct, math
+def tone(path, kind, rate, seconds, sample):
+    frames = b''.join(sample(math.sin(2 * math.pi * 440 * i / rate)) * 2 for i in range(int(rate * seconds)))
+    bits = len(sample(0.0)) * 8
+    with open(path, 'wb') as file:
+        file.write(b'RIFF' + struct.pack('<I', 36 + len(frames)) + b'WAVEfmt ' + struct.pack('<IHHIIHH', 16, kind, 2, rate, rate * bits // 4, bits // 4, bits) + b'data' + struct.pack('<I', len(frames)) + frames)
+# 2 s of 440 Hz, 16 bits at 48000 Hz; and 1.5 s as floats at 44100 Hz.
+tone(sys.argv[1] + '/tone.wav', 1, 48000, 2, lambda v: struct.pack('<h', int(12000 * v)))
+tone(sys.argv[1] + '/float44.wav', 3, 44100, 1.5, lambda v: struct.pack('<f', 0.4 * v))
+PY
+# node N NAME [OPTION...]: the output N, playing into $work/NAME.wav (its
+# lines in $work/NAME.log); its process is $node_pid.
+node() {
+    local number=$1 name=$2
+    shift 2
+    python3 tools/fake_brix_sound.py "$work/sound/$number" "$work/$name.wav" "$@" > "$work/$name.log" 2>&1 &
+    node_pid=$!
+    for _ in $(seq 1 50); do [[ -S "$work/sound/$number" ]] && break; sleep 0.1; done
+    [[ -S "$work/sound/$number" ]] || fail "the emulated output $number did not start: $(cat "$work/$name.log")"
+}
+# (Ended, an output finishes its WAV's header and takes its socket away.)
+node_end() { kill "$1" 2> /dev/null || true; wait "$1" 2> /dev/null || true; }
+# A fresh resonance that sees the emulated outputs, and no sound card
+# (auto never reaches this machine's own). It has the bus's name when it
+# says its rate: asked before that, the bus would start the service
+# file's server and that one would answer.
+mkdir "$work/nocard"
+server() {
+    MLX_BRIX_SOUND="$work/sound" MLX_SND_DIR="$work/nocard" MLX_ASOUND_DIR="$work/nocard" "$work/resonance" --verbose --input none "$@" > "$work/audiod.log" 2>&1 &
+    echo $! > "$work/audiod.pid"
+    for _ in $(seq 1 50); do grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" && break; sleep 0.1; done
+    grep -q "^audio: org.mlx.Audio at " "$work/audiod.log" || fail "brix output: resonance $* did not start"
+}
+server_end() { kill "$(cat "$work/audiod.pid")"; sleep 0.3; }
+# heard NAME FILE HZ MS [--no-holes]: tools/check_tone.py on what an output played.
+heard() {
+    local name=$1
+    shift
+    python3 tools/check_tone.py "$@" > "$work/tone.txt" 2>&1 || fail "$name: $(cat "$work/tone.txt")"
+    echo "ok   $name"
+}
+# status_has NAME TEXT...: mlx-audio status has each TEXT.
+status_has() {
+    local name=$1 state text
+    shift
+    state=$(timeout 10 "$play" status 2>&1 || true)
+    for text in "$@"; do
+        [[ "$state"$'\n' == *"$text"* ]] || fail "$name: status lacks \"$text\": $state"
+    done
+    echo "ok   $name"
+}
+tab=$'\t'
+line=$'\n'
+
+# whole NAME RATE FILE MS WORDS: FILE played by a fresh server to an output
+# of RATE Hz is heard whole and without a hole (MS of 440 Hz), and status,
+# which names the output, its rate and its device, says underruns = 0 once
+# it has ended. That is what a server does that was never late. One this
+# machine kept from running is no answer about the code (the output itself
+# counted how often it ran dry, silence included: its last line), so such
+# a run is made again, five times at the most.
+whole() {
+    local name=$1 rate=$2 file=$3 ms=$4 words=$5 before after text lacked=
+    for _ in 1 2 3 4 5; do
+        node 0 "$name" --rate "$rate"
+        server --output brix:0
+        before=$(timeout 10 "$play" status 2>&1 || true)
+        "$play" play "$file" || fail "brix output: $words: playing"
+        after=$(timeout 10 "$play" status 2>&1 || true)
+        server_end
+        node_end "$node_pid"
+        lacked=$(sed -n 's/^fake_brix_sound: underruns: //p' "$work/$name.log")
+        [[ "$lacked" == 0 ]] && break
+        echo "     ($words: the server was kept from running, the output ran dry $lacked times: again)"
+    done
+    [[ "$lacked" == 0 ]] || fail "brix output: $words: the output ran dry in each of 5 runs ($lacked times in the last)"
+    for text in "output = brix:0$line" "output-problem = $line" "rate = $rate$line" "device = p${tab}brix:0${tab}Fake: speakers$line"; do
+        [[ "$before"$'\n' == *"$text"* ]] || fail "brix output: $words: status lacks \"$text\": $before"
+    done
+    [[ "$after"$'\n' == *"underruns = 0$line"* ]] || fail "brix output: $words: the output never ran dry, and status says: $after"
+    python3 tools/check_tone.py --no-holes "$work/$name.wav" 440 "$ms" > "$work/tone.txt" 2>&1 || fail "brix output: $words: $(cat "$work/tone.txt")"
+    echo "ok   brix output: $words: heard whole and without a hole; status names the output, its rate, its device and underruns = 0"
+}
+whole brix48 48000 "$work/tone.wav" 2000 "2 s of 440 Hz"
+whole brix44 44100 "$work/tone.wav" 2000 "an output of 44100 Hz (the mix takes its rate): still 440 Hz and 2 s"
+whole brixfloat 48000 "$work/float44.wav" 1500 "a float stream at 44100 Hz stereo (what Voyager opens): 440 Hz and its 1.5 s"
+
+# The count is the record's: a server kept from running for 300 ms while
+# a stream plays lets the output run dry, which status says from then on;
+# kept from running while nothing plays, it adds nothing. (How many the
+# record counts for one such gap is the kernel's rule, not pinned here.)
+node 0 brixlate
+server --output brix:0
+"$play" tone 440 1 &
+first=$!
+sleep 0.4
+kill -STOP "$(cat "$work/audiod.pid")"
+sleep 0.3
+kill -CONT "$(cat "$work/audiod.pid")"
+wait "$first" || fail "brix output: a tone while the server was kept from running"
+# (The count stands once the tone's last frames have left the ring.)
+sleep 0.3
+late=$("$play" status | sed -n 's/^underruns = //p')
+[[ -n "$late" && $late -ge 1 ]] || fail "brix output: 300 ms without the server while it played: underruns = $late"
+kill -STOP "$(cat "$work/audiod.pid")"
+sleep 0.3
+kill -CONT "$(cat "$work/audiod.pid")"
+sleep 0.2
+status_has "brix output: an output that ran dry while a stream played is counted (underruns = $late after 300 ms without the server), one that did in silence is not" "underruns = $late$line"
+server_end
+node_end "$node_pid"
+counted=$(sed -n 's/^fake_brix_sound: underruns: //p' "$work/brixlate.log")
+[[ -n "$counted" && $counted -gt $late ]] || fail "brix output: the output itself counted $counted underruns in both, the server said $late for the first"
+
+# The device goes while it plays: no stream hangs, the server plays to
+# nobody and says so, and takes the output again when it is back.
+node 0 brixgone --vanish-after 500
+server --output brix:0
+start=$(date +%s%N)
+"$play" play "$work/tone.wav" || fail "brix output: a file whose output went while it played"
+elapsed=$(( ($(date +%s%N) - start) / 1000000 ))
+[[ $elapsed -lt 4000 ]] || fail "brix output: a 2 s file whose output went took $elapsed ms"
+status_has "brix output: the device went while it played: the file plays to its end ($elapsed ms), status says the output is missing" "output = brix:0$line" "output-problem = missing$line"
+[[ "$("$play" status)" != *"device = p${tab}brix:0"* ]] || fail "brix output: an output that went is still listed"
+wait "$node_pid" 2> /dev/null || true
+heard "brix output: it played until it went (500 ms)" "$work/brixgone.wav" 440 500
+node 0 brixback
+"$play" tone 440 4 || fail "brix output: playing after the output came back"
+after=$(sed -n 's/^fake_brix_sound: first sound after \([0-9]*\) ms$/\1/p' "$work/brixback.log")
+[[ -n "$after" && $after -le 3000 ]] || fail "brix output: the output that came back was not played to within 3 s: $(cat "$work/brixback.log")"
+status_has "brix output: back again, the output is heard after $after ms" "output-problem = $line" "device = p${tab}brix:0${tab}Fake: speakers$line"
+server_end
+node_end "$node_pid"
+expect_sound "brix output: what it played after it came back" "$work/brixback.wav" 48000 2 - 440 16000
+
+# Another program holds the output.
+node 0 brixbusy --busy
+server --output brix:0
+status_has "brix output: held by another program: playing to nobody, and why" "output-problem = busy$line" "holder = another program$line" "device = p${tab}brix:0${tab}Fake: speakers$line"
+node_end "$node_pid"
+node 0 brixfree
+for _ in $(seq 1 30); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
+"$play" play "$work/tone.wav" || fail "brix output: playing once the output is free"
+status_has "brix output: taken once it is free" "output-problem = $line" "device = p${tab}brix:0${tab}Fake: speakers$line"
+server_end
+node_end "$node_pid"
+heard "brix output: and played to" "$work/brixfree.wav" 440 2000
+
+# auto: the HDMI or DisplayPort output before another one; what
+# audio.conf kept before both, while its output is there.
+node 0 brixusb --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+node 1 brixhdmi --kind hdmi --name "HDMI: Fake monitor"
+hdmi_pid=$node_pid
+server
+status_has "brix output: auto lists both outputs by their names" "output = auto$line" "output-problem = $line" "device = p${tab}brix:0${tab}USB: Fake card$line" "device = p${tab}brix:1${tab}HDMI: Fake monitor$line"
+"$play" play "$work/tone.wav" || fail "brix output: playing to auto's output"
+"$play" output brix:0 || fail "brix output: choosing an output"
+status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line"
+grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+"$play" play "$work/float44.wav" || fail "brix output: playing to the chosen output"
+server_end
+server
+status_has "brix output: the next server takes what audio.conf kept" "output = brix:0$line" "output-problem = $line"
+server_end
+node_end "$usb_pid"
+server
+status_has "brix output: what audio.conf kept is not there: auto's choice" "output = auto$line" "output-problem = $line"
+grep -q "^audio: playing to /devices/sound/1 " "$work/audiod.log" || fail "brix output: not the HDMI output: $(cat "$work/audiod.log")"
+server_end
+node_end "$hdmi_pid"
+heard "brix output: auto took the HDMI output before the USB one" "$work/brixhdmi.wav" 440 2000
+heard "brix output: the chosen output played what came after" "$work/brixusb.wav" 440 1500
+rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
 echo "all MLX Audio checks passed"
