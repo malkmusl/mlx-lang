@@ -1,0 +1,673 @@
+// A USB sound card on the USB driver (projects/brix/kernel/usb.mlx, built
+// for the host) against an xHCI controller played by a thread
+// (tests/support/xhci_card.mlx), the card QEMU's usb-audio by its
+// configuration (two channels, 16 bits, 48000 Hz, an isochronous endpoint
+// out of 192 bytes every millisecond):
+// - plugged in, it becomes a sound output (sound.mlx): the controller is
+//   given the endpoint first (isochronous, out, its packet's size, no
+//   retries, the interval of a millisecond as Linux counts it), then the
+//   device its setting, then the feature unit's mute off and each
+//   channel's volume to its loudest (the controls the unit has not are
+//   stalled, and passed over); the output's name is the product's;
+// - nothing written: no packet queued. Frames written: eight packets of
+//   192 bytes ahead on a controller that signals (an event asked for with
+//   every fourth), each to start as soon as possible; a packet done, one
+//   more queued; what the device gets is what was written, in its order,
+//   over a second and around the ring's end;
+// - a writer that stops writing: the packets go on, with silence;
+// - an empty ring said by the controller is no error; a packet that ends
+//   with an error and a missed service are counted and said once a second
+//   at most, and the stream goes on;
+// - a controller that is only polled: 24 packets ahead;
+// - the card pulled out while it plays: the output gone, its writer told
+//   so, every page back;
+// - a card that takes no packet for a second: said once, and its frames
+//   taken at the clock's pace all the same, until packets are done again;
+// - the name of a product with letters outside ASCII, of one without a
+//   name, of one that does not give it; an endpoint with the sampling
+//   frequency control is told the rate, and one that refuses it is no
+//   output; neither is a card whose packets do not hold a millisecond's
+//   frames, nor one whose configuration is longer than is read; an
+//   interval of four milliseconds as Linux counts it; a high-speed card's
+//   packets every 125 microseconds, 64 ahead; a third card beside two; a
+//   mouse beside a card;
+// - a controller that gives no word about the card's endpoint in time:
+//   no output, and nothing of the card's given to anybody else.
+// Exits 13.
+const std = @import("std")
+const usb = @import("../projects/brix/kernel/usb.mlx")
+const sound = @import("../projects/brix/kernel/sound.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+const device_memory = @import("./support/device_memory.mlx")
+const card = @import("./support/xhci_card.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+// "Sound Card" as the device gives it, and a name with a letter outside
+// ASCII and a character of two UTF-16 units: "Kl" a-umlaut "ng", a space,
+// U+1F3B5, a space, "1".
+const PLAIN = [_]u16{ 83, 111, 117, 110, 100, 32, 67, 97, 114, 100 }
+const FOREIGN = [_]u16{ 75, 108, 0xE4, 110, 103, 32, 0xD83C, 0xDFB5, 32, 49 }
+
+// A frame's bytes, a packet's frames and bytes at 48000 Hz, a period's
+// bytes.
+const FRAME: usize = 4
+const PACKET: usize = 192
+const PERIOD: usize = 1920
+
+var controller: usb.Xhci = undefined // (per run)
+// The bytes of memory that were free when the controller was up and no
+// device on it.
+var baseline: usize = 0 // (per run)
+
+// The controller brought up anew, nothing plugged in, the sound cards
+// QEMU's with a plain name; `signalled`: as one whose interrupt comes
+// (the test then serves it as the interrupt would).
+fn boot(signalled: bool) -> bool {
+    var k: usize = 0
+    while k < card.plugged.length {
+        @atomicStore(u32, &card.plugged[k], 0, release)
+        k += 1
+    }
+    @atomicStore(u32, &card.moves, 0, release)
+    @atomicStore(u32, &card.stand, 0, release)
+    @atomicStore(u32, &card.mute, 0, release)
+    @atomicStore(u32, &card.addressCode, 1, release)
+    @atomicStore(u32, &card.refuse, 0, release)
+    @atomicStore(u32, &card.play, 0, release)
+    @atomicStore(u32, &card.eachEvent, 0, release)
+    @atomicStore(u32, &card.fault, 0, release)
+    @atomicStore(u32, &card.miss, 0, release)
+    card.soundCard(card.QEMU_AUDIO[0..])
+    card.productName(PLAIN[0..])
+    card.forget()
+    // (No output is left of the scenario before.)
+    k = 0
+    while k < sound.MAX_OUTPUTS {
+        if sound.present(k) { return false }
+        k += 1
+    }
+    controller.present = false
+    controller.index = 0
+    controller.regs = card.registers
+    if !controller.start() { return false }
+    controller.present = true
+    controller.signalled = if signalled { 1 } else { 0 }
+    card.settle()
+    written = 0
+    baseline = free()
+    return true
+}
+
+fn plug(port: usize, what: u32) -> void {
+    @atomicStore(u32, &card.plugged[port], what, release)
+    card.settle()
+}
+
+// A tick of the timer (10 ms), and the controller's interrupt.
+fn tick() -> void {
+    device_memory.pass(10)
+    usb.serve(&controller, true)
+    card.settle()
+}
+
+fn ticks(count: usize) -> void {
+    var round: usize = 0
+    while round < count {
+        tick()
+        round += 1
+    }
+}
+
+fn interrupt() -> void {
+    usb.serve(&controller, false)
+    card.settle()
+}
+
+// Ticks until output `slot` is there, or is not; whether it came to that
+// within a few seconds.
+fn until(slot: usize, there: bool) -> bool {
+    var round: usize = 0
+    while round < 300 {
+        if sound.present(slot) == there { return true }
+        tick()
+        round += 1
+    }
+    return false
+}
+
+fn free() -> usize { return memory.allFrames().freeBytes() }
+
+fn seen(value: *u32) -> usize { return @intCast(usize, @atomicLoad(u32, value, acquire)) }
+
+// How often the kernel's log says `text`, from `from` on.
+fn lines(from: usize, text: []const u8) -> usize {
+    var at = from
+    var count: usize = 0
+    var window: [512]u8 = undefined
+    while true {
+        const got = console.logRead(at, &window, 512)
+        if got < text.length { return count }
+        var k: usize = 0
+        while k + text.length <= got {
+            var j: usize = 0
+            while j < text.length && window[k + j] == text[j] { j += 1 }
+            if j == text.length { count += 1 }
+            k += 1
+        }
+        at += k
+    }
+}
+
+// An output's record (sound.record): a field of 32 bits, one of 64, and
+// whether its name is `text`.
+var record: [sound.RECORD_BYTES]u8 = undefined // (per run)
+
+fn word(slot: usize, at: usize) -> usize {
+    if sound.record(slot, &record, sound.RECORD_BYTES) != sound.RECORD_BYTES { return 0xFFFFFFFF }
+    return @intCast(usize, record[at]) | (@intCast(usize, record[at + 1]) << 8) | (@intCast(usize, record[at + 2]) << 16) | (@intCast(usize, record[at + 3]) << 24)
+}
+
+fn long(slot: usize, at: usize) -> usize { return word(slot, at) | (word(slot, at + 4) << 32) }
+
+fn played(slot: usize) -> usize { return long(slot, 32) }
+fn underruns(slot: usize) -> usize { return long(slot, 40) }
+
+fn named(slot: usize, text: []const u8) -> bool {
+    if word(slot, 28) != text.length { return false }
+    var k: usize = 0
+    while k < text.length {
+        if record[64 + k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// The frames a writer writes: byte number n of all it wrote is never 0
+// (silence is), and no stretch of them comes again soon.
+fn pattern(n: usize) -> u8 { return @intCast(u8, n % 251 + 1) }
+
+var written: usize = 0 // (per run)
+var block: [4 * PERIOD]u8 = undefined // (per run)
+
+// `bytes` more bytes of the pattern written to output `slot`; what the
+// write answered.
+fn write(slot: usize, bytes: usize) -> isize {
+    var k: usize = 0
+    while k < bytes {
+        block[k] = pattern(written + k)
+        k += 1
+    }
+    const taken = sound.write(slot, &block, bytes)
+    if taken > 0 { written += @bitCast(usize, taken) }
+    return taken
+}
+
+// Whether what the card got so far is what was written, in its order, and
+// silence behind it.
+fn heardRight() -> bool {
+    const length = seen(&card.heardLength)
+    var k: usize = 0
+    while k < length {
+        const wanted: u8 = if k < written { pattern(k) } else { 0 }
+        if card.heard[k] != wanted { return false }
+        k += 1
+    }
+    return true
+}
+
+// `count` packets taken by the card, then the controller's interrupt.
+fn take(count: u32) -> void {
+    @atomicStore(u32, &card.play, count, release)
+    card.settle()
+    interrupt()
+}
+
+// What waits in the card's ring: `count` packets of `bytes` bytes each,
+// every one to start as soon as possible, `asked` of them asking for an
+// event, each its packet's one Isoch TRB.
+fn queued(count: usize, bytes: usize, asked: usize) -> bool {
+    if seen(&card.waiting) != count || seen(&card.waitingBytes) != count * bytes { return false }
+    return seen(&card.waitingSoon) == count && seen(&card.waitingAsked) == asked && seen(&card.waitingOdd) == 0
+}
+
+fn ordered(text: []const u8) -> bool {
+    if seen(&card.orderLength) != text.length { return false }
+    var k: usize = 0
+    while k < text.length {
+        if card.order[k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// The card on port 1 pulled out, its output `slot` let go by its holder:
+// whether the output went and as much memory is free as before the card
+// came.
+fn pulled(slot: usize) -> bool {
+    plug(1, 0)
+    ticks(3)
+    if !until(slot, false) { return false }
+    sound.release(slot)
+    return free() == baseline && seen(&card.strays) == 0
+}
+
+// A card as it is brought up, played through for a second, and pulled out
+// while it plays, on a controller that signals.
+fn plays() -> u8 {
+    if !boot(true) { return 1 }
+    const log = console.logLength()
+    plug(1, card.SOUND)
+    if !until(0, true) { return 2 }
+    if lines(log, "usb: /devices/sound/0 (xHCI slot 1 if 1 dci 2), 48000 Hz\n") != 1 { return 3 }
+    // The output's record: a USB one, the card's format, the product's name.
+    if word(0, 4) != 1 || word(0, 8) != 48000 || word(0, 12) != 2 || word(0, 16) != 16 { return 4 }
+    if !named(0, "USB: Sound Card") { return 5 }
+    // The endpoint the controller was given: entry 2 (endpoint 1 out) with
+    // the slot's flag, two context entries; isochronous out (type 1), no
+    // retry, packets of 192 bytes; 2^3 microframes between two; a ring of
+    // the driver's, its cycle bit 1; 192 bytes a service interval and a TRB.
+    if seen(&card.isochEntry) != 2 || seen(&card.isochFlags) != 0x5 || seen(&card.isochEntries) != 2 { return 6 }
+    const info = seen(&card.isoch[1])
+    if (info >> 3) & 7 != 1 || (info >> 1) & 3 != 0 || info >> 16 != PACKET || (info >> 8) & 0xFF != 0 { return 7 }
+    if seen(&card.isoch[0]) != 3 << 16 { return 8 }
+    const ring = seen(&card.isoch[2]) | (seen(&card.isoch[3]) << 32)
+    if ring & 1 != 1 || ring & 0xFFE != 0 || memory.allFrames().holderCount(ring & ~@intCast(usize, 0xFFF)) == 0 { return 9 }
+    if seen(&card.isoch[4]) != (PACKET << 16) | PACKET { return 10 }
+    // The order: the configuration set, the controller given the endpoint,
+    // the device its setting (interface 1, setting 1), no rate (the
+    // endpoint has no such control), then the feature unit: the mute of
+    // all channels off, their volume not there; each channel's mute not
+    // there, its volume asked for and set to that.
+    if !ordered("SCIMgmGVmGV") { return 11 }
+    if seen(&card.interfaceSet) != 0x0101 || seen(&card.rateSet) != 0xFFFFFFFF { return 12 }
+    if seen(&card.muteSet[0]) != 0 || seen(&card.volumeSet[1]) != 0x0C00 || seen(&card.volumeSet[2]) != 0x0C00 { return 14 }
+
+    // Nothing written, held or not: nothing queued.
+    ticks(5)
+    if !queued(0, 0, 0) { return 15 }
+    if !sound.hold(0) { return 16 }
+    ticks(5)
+    if !queued(0, 0, 0) || seen(&card.packets) != 0 { return 17 }
+
+    // Two periods written: eight packets ahead, the fourth and the eighth
+    // asking for an event.
+    if write(0, 2 * PERIOD) != @intCast(isize, 2 * PERIOD) { return 18 }
+    tick()
+    if !queued(8, PACKET, 2) { return 19 }
+    if played(0) != 8 * 48 { return 20 }
+    // Nothing more while none is done.
+    ticks(3)
+    if !queued(8, PACKET, 2) { return 21 }
+    // One done (and said, though it did not ask): one more queued.
+    @atomicStore(u32, &card.eachEvent, 1, release)
+    take(1)
+    if seen(&card.packets) != 1 || !queued(8, PACKET, 2) || played(0) != 9 * 48 { return 22 }
+    @atomicStore(u32, &card.eachEvent, 0, release)
+    // Two more done, neither asking: nothing is known of it, nothing
+    // queued. The next one asks: its event says that all four are done.
+    take(2)
+    if seen(&card.packets) != 3 || !queued(6, PACKET, 2) { return 23 }
+    take(1)
+    if seen(&card.packets) != 4 || !queued(8, PACKET, 2) { return 24 }
+    if !heardRight() { return 25 }
+
+    // A second of it: four packets every four milliseconds, their frames
+    // written before; nothing is lost, nothing comes twice, the ring is
+    // never empty.
+    var round: usize = 0
+    while round < 250 {
+        if write(0, 4 * PACKET) != @intCast(isize, 4 * PACKET) { return 26 }
+        take(4)
+        if round % 5 == 4 { tick() }
+        if !queued(8, PACKET, 2) { return 27 }
+        round += 1
+    }
+    if seen(&card.packets) != 1004 || seen(&card.underruns) != 0 || underruns(0) != 0 { return 28 }
+    if seen(&card.heardLength) != 1004 * PACKET || !heardRight() { return 29 }
+    if lines(log, "usb: /devices/sound/0: ") != 0 { return 30 }
+
+    // The writer stops writing and holds on (what it wrote is two periods
+    // ahead of what the card got): the packets go on, silence in them
+    // once its frames are through, and the output counts that.
+    round = 0
+    while round < 25 {
+        take(4)
+        if !queued(8, PACKET, 2) { return 31 }
+        round += 1
+    }
+    if seen(&card.packets) != 1104 || !heardRight() || played(0) * FRAME != written { return 32 }
+    if seen(&card.heardLength) <= written || underruns(0) == 0 { return 33 }
+    if !sound.wanted(0) { return 34 }
+    // It writes again: heard behind the silence (what the card gets is no
+    // longer the pattern's place for place: not compared from here on).
+    if write(0, PERIOD) != @intCast(isize, PERIOD) { return 35 }
+
+    // The ring run empty (the card takes more than is ahead): the
+    // controller says so, and that is no error; the next packets are
+    // queued.
+    take(12)
+    if seen(&card.underruns) != 1 || !queued(8, PACKET, 2) { return 36 }
+    round = 0
+    while round < 28 {
+        take(4)
+        ticks(4)
+        round += 1
+    }
+    if lines(log, "usb: /devices/sound/0: ") != 0 || !queued(8, PACKET, 2) { return 37 }
+
+    // A packet ends with an error on the wire (completion code 4), a
+    // service is missed (four packets the controller did not get to, and
+    // says nothing more of), another error a little later: counted, said
+    // in one line when the tick comes, the stream goes on.
+    @atomicStore(u32, &card.fault, 4, release)
+    take(4)
+    if !queued(8, PACKET, 2) { return 38 }
+    @atomicStore(u32, &card.miss, 4, release)
+    take(4)
+    @atomicStore(u32, &card.fault, 4, release)
+    take(4)
+    if !queued(8, PACKET, 2) { return 39 }
+    tick()
+    if lines(log, "usb: /devices/sound/0: 2 packets ended with an error (the last: completion code 4), 1 time a service was missed\n") != 1 { return 40 }
+    if lines(log, "usb: /devices/sound/0: ") != 1 { return 41 }
+    // More of them within the same second: not said before the second is
+    // over, then in one line.
+    round = 0
+    while round < 20 {
+        @atomicStore(u32, &card.fault, 3, release)
+        take(4)
+        tick()
+        round += 1
+    }
+    if lines(log, "usb: /devices/sound/0: ") != 1 { return 42 }
+    round = 0
+    while round < 25 {
+        take(4)
+        ticks(4)
+        round += 1
+    }
+    if lines(log, "usb: /devices/sound/0: 20 packets ended with an error (the last: completion code 3)\n") != 1 { return 43 }
+    if lines(log, "usb: /devices/sound/0: ") != 2 { return 44 }
+    take(4)
+    if !queued(8, PACKET, 2) { return 45 }
+
+    // Pulled out while it plays (Review Focus 1): the output is gone, the
+    // writer hears it, every page is back, and nothing of the card's is
+    // reached afterwards.
+    if write(0, PERIOD) <= 0 { return 46 }
+    plug(1, 0)
+    if !until(0, false) { return 47 }
+    if lines(log, "usb: /devices/sound/0 gone\n") != 1 { return 48 }
+    if write(0, PERIOD) != Status.peer_gone || !sound.writable(0) { return 49 }
+    sound.release(0)
+    ticks(5)
+    if free() != baseline || seen(&card.strays) != 0 { return 50 }
+    return 0
+}
+
+// A controller that is only polled: 24 packets ahead (the tick comes
+// every 10 ms), and a tick's worth done at a time.
+fn polled() -> u8 {
+    if !boot(false) { return 1 }
+    plug(1, card.SOUND)
+    if !until(0, true) || !sound.hold(0) { return 2 }
+    if write(0, 3 * PERIOD) != @intCast(isize, 3 * PERIOD) { return 3 }
+    tick()
+    if !queued(24, PACKET, 6) { return 4 }
+    var round: usize = 0
+    while round < 100 {
+        if write(0, 10 * PACKET) != @intCast(isize, 10 * PACKET) { return 5 }
+        @atomicStore(u32, &card.play, 10, release)
+        card.settle()
+        // (The card's ten packets moved the clock by their 10 ms.)
+        usb.serve(&controller, true)
+        card.settle()
+        // (Of the last ten, those behind the last that asked for an event
+        // are not known to be done: one or two.)
+        const ahead = seen(&card.waiting)
+        if ahead < 22 || ahead > 24 || seen(&card.waitingOdd) != 0 { return 6 }
+        round += 1
+    }
+    if seen(&card.packets) != 1000 || seen(&card.underruns) != 0 || underruns(0) != 0 || !heardRight() { return 7 }
+    if !pulled(0) { return 8 }
+    return 0
+}
+
+// A card that takes no packets: said once after a second, its frames
+// taken at the clock's pace from then on (a writer is not held), until
+// packets are done again.
+fn stuck() -> u8 {
+    if !boot(true) { return 1 }
+    const log = console.logLength()
+    plug(1, card.SOUND)
+    if !until(0, true) || !sound.hold(0) { return 2 }
+    if write(0, PERIOD) != @intCast(isize, PERIOD) { return 3 }
+    tick()
+    if !queued(8, PACKET, 2) { return 4 }
+    // Not yet after 0.8 seconds; the writer's ring is full meanwhile.
+    ticks(80)
+    if lines(log, "takes no packets") != 0 { return 5 }
+    while write(0, PERIOD) > 0 {}
+    if write(0, PERIOD) != Status.would_block || sound.writable(0) { return 6 }
+    ticks(25)
+    if lines(log, "usb: /devices/sound/0: the device takes no packets\n") != 1 { return 7 }
+    // From here on a period every 10 ms is taken: a writer that writes
+    // one at each tick is never refused, and as many frames are counted
+    // as the clock says (the test's clock also goes a little by itself).
+    ticks(5)
+    const from = played(0)
+    var round: usize = 0
+    while round < 100 {
+        if !sound.writable(0) || write(0, PERIOD) != @intCast(isize, PERIOD) { return 8 }
+        tick()
+        round += 1
+    }
+    const went = played(0) - from
+    if went < 99 * 480 || went > 104 * 480 { return 9 }
+    if !queued(8, PACKET, 2) || seen(&card.packets) != 0 { return 10 }
+    if lines(log, "takes no packets") != 1 { return 11 }
+    // Packets are done again: the frames go to the card again.
+    take(4)
+    if !queued(8, PACKET, 2) { return 12 }
+    round = 0
+    while round < 50 {
+        _ = write(0, 4 * PACKET)
+        take(4)
+        if !queued(8, PACKET, 2) { return 14 }
+        round += 1
+    }
+    if seen(&card.packets) != 204 || lines(log, "takes no packets") != 1 { return 15 }
+    // And none again: said again.
+    ticks(120)
+    if lines(log, "takes no packets") != 2 { return 16 }
+    if !pulled(0) { return 17 }
+    return 0
+}
+
+// A card brought up from nothing with what the test set before: whether
+// output 0 came.
+fn comes() -> bool {
+    plug(1, card.SOUND)
+    ticks(40)
+    return sound.present(0)
+}
+
+// What a card says of itself, and what becomes of it.
+fn kinds() -> u8 {
+    // A name with letters outside ASCII.
+    if !boot(true) { return 1 }
+    card.productName(FOREIGN[0..])
+    if !comes() || !named(0, "USB: Kl?ng ? 1") { return 2 }
+    if !pulled(0) { return 3 }
+    // No name, and a name it does not give.
+    if !boot(true) { return 4 }
+    card.productName(PLAIN[0..0])
+    if !comes() || !named(0, "USB: sound card") { return 5 }
+    if !pulled(0) { return 6 }
+    if !boot(true) { return 7 }
+    @atomicStore(u32, &card.refuse, card.REFUSE_STRING, release)
+    if !comes() || !named(0, "USB: sound card") || !ordered("SCIMgmGVmGV") { return 8 }
+    if !pulled(0) { return 9 }
+
+    // An endpoint with the sampling frequency control: told the rate,
+    // after the setting and before the feature unit.
+    if !boot(true) { return 10 }
+    card.soundByte(card.QEMU_AUDIO_CONTROLS, 0x01)
+    if !comes() || !ordered("SCIRMgmGVmGV") || seen(&card.rateSet) != 48000 { return 11 }
+    if !pulled(0) { return 12 }
+    // It refuses the rate: no output, said why; its pages go back with it.
+    if !boot(true) { return 14 }
+    var log = console.logLength()
+    card.soundByte(card.QEMU_AUDIO_CONTROLS, 0x01)
+    @atomicStore(u32, &card.refuse, card.REFUSE_RATE, release)
+    // (The setting without an endpoint again, the controller told that
+    // the endpoint is no more.)
+    if comes() || !ordered("SCIrID") || seen(&card.interfaceSet) != 0x0100 { return 15 }
+    if lines(log, "usb: port 1: no sound output: the device does not take the sampling frequency\n") != 1 { return 16 }
+    if !pulled(0) { return 17 }
+    // It refuses its setting: the same.
+    if !boot(true) { return 18 }
+    log = console.logLength()
+    @atomicStore(u32, &card.refuse, card.REFUSE_INTERFACE, release)
+    if comes() || !ordered("SCiD") { return 19 }
+    if lines(log, "usb: port 1: no sound output: the device does not take the interface's setting\n") != 1 { return 20 }
+    if !pulled(0) { return 21 }
+
+    // Packets of 100 bytes do not hold a millisecond's 48 frames: no
+    // output, and the controller is not given the endpoint.
+    if !boot(true) { return 22 }
+    log = console.logLength()
+    card.soundByte(card.QEMU_AUDIO_PACKET, 100)
+    if comes() || !ordered("S") { return 23 }
+    if lines(log, "usb: port 1: no sound output: a packet of 192 bytes does not fit the endpoint's 100\n") != 1 { return 24 }
+    if !pulled(0) { return 25 }
+    // A configuration that says it is longer than is read: no output,
+    // said once.
+    if !boot(true) { return 26 }
+    log = console.logLength()
+    card.soundByte(2, 0xB8)
+    card.soundByte(3, 0x0B)
+    if comes() { return 27 }
+    if lines(log, "usb: port 1: no sound output: its configuration of 3000 bytes is longer than the 2048 that are read\n") != 1 { return 28 }
+    if !pulled(0) { return 29 }
+
+    // A packet every four milliseconds (bInterval 3 at full speed, an
+    // endpoint of 768 bytes): the controller's interval is 2^5
+    // microframes as Linux counts it, two packets of 768 bytes are 8 ms
+    // ahead, each asking for an event.
+    if !boot(true) { return 30 }
+    card.soundByte(card.QEMU_AUDIO_PACKET, 0x00)
+    card.soundByte(card.QEMU_AUDIO_PACKET + 1, 0x03)
+    card.soundByte(card.QEMU_AUDIO_INTERVAL, 3)
+    if !comes() || seen(&card.isoch[0]) != 5 << 16 || seen(&card.isoch[1]) >> 16 != 768 { return 31 }
+    if !sound.hold(0) || write(0, PERIOD) != @intCast(isize, PERIOD) { return 32 }
+    tick()
+    if !queued(2, 768, 2) { return 33 }
+    if !pulled(0) { return 34 }
+
+    // A high-speed card with a packet every 125 microseconds (bInterval
+    // 1): the interval 2^0, six frames a packet, 8 ms are 64 packets, an
+    // event every 4 ms (every 32nd).
+    if !boot(true) { return 35 }
+    plug(1, card.SOUND_HIGH)
+    ticks(40)
+    if !sound.present(0) || seen(&card.isoch[0]) != 0 { return 36 }
+    if !sound.hold(0) || write(0, PERIOD) != @intCast(isize, PERIOD) { return 37 }
+    tick()
+    if !queued(64, 24, 2) { return 38 }
+    var round: usize = 0
+    while round < 50 {
+        _ = write(0, 4 * PACKET)
+        take(32)
+        if !queued(64, 24, 2) { return 39 }
+        round += 1
+    }
+    if seen(&card.packets) != 1600 || seen(&card.underruns) != 0 || underruns(0) != 0 || !heardRight() { return 40 }
+    if !pulled(0) { return 41 }
+
+    // Three cards: two outputs (what a controller keeps), the third said;
+    // a mouse beside them is read. All pulled out: every page back.
+    if !boot(true) { return 42 }
+    log = console.logLength()
+    plug(1, card.SOUND)
+    plug(2, card.SOUND)
+    plug(3, card.SOUND)
+    plug(4, card.MOUSE)
+    ticks(60)
+    if !sound.present(0) || !sound.present(1) || sound.present(2) { return 43 }
+    if lines(log, ": no sound output: more sound cards than the kernel keeps\n") != 1 { return 44 }
+    if !controller.hids[0].present { return 45 }
+    plug(1, 0)
+    plug(2, 0)
+    plug(3, 0)
+    plug(4, 0)
+    ticks(20)
+    if sound.present(0) || sound.present(1) || controller.hids[0].present { return 46 }
+    if free() != baseline || seen(&card.strays) != 0 { return 47 }
+    return 0
+}
+
+// The controller gives no word about the card's endpoint while the driver
+// waits (a second, on the clock), and takes it after all: no output, the
+// card's memory stays the controller's (the ring and the packets' pages
+// it was told of are not given to anybody else), and what it does late
+// reaches no page that is another's.
+fn late() -> u8 {
+    if !boot(true) { return 1 }
+    const strays = seen(&card.strays)
+    // (Configure Endpoint: TRB type 12.)
+    @atomicStore(u32, &card.stand, 12, release)
+    plug(1, card.SOUND)
+    ticks(40)
+    if controller.present || seen(&card.standing) == 0 || sound.present(0) { return 2 }
+    if free() >= baseline { return 3 }
+    // (What the kernel has to give goes to others meanwhile.)
+    var taken: [32]usize = undefined
+    var k: usize = 0
+    while k < 32 {
+        taken[k] = memory.allFrames().allocate()
+        k += 1
+    }
+    const done = seen(&card.commands)
+    @atomicStore(u32, &card.stand, 0, release)
+    card.settle()
+    if seen(&card.commands) - done < 2 || seen(&card.isochEntry) != 2 { return 4 }
+    var result: u8 = 0
+    k = 0
+    while k < 32 {
+        // (Whoever has a page now finds it as it was given: zeros.)
+        if device_memory.bytesAt(taken[k])[0] != 0 { result = 5 }
+        memory.allFrames().free(taken[k])
+        k += 1
+    }
+    if seen(&card.strays) != strays { return 6 }
+    return result
+}
+
+pub fn main() -> u8 {
+    if !device_memory.init() || !card.start() { return 240 }
+    var result = plays()
+    if result == 0 {
+        result = polled()
+        if result != 0 { result += 60 }
+    }
+    if result == 0 {
+        result = stuck()
+        if result != 0 { result += 80 }
+    }
+    if result == 0 {
+        result = kinds()
+        if result != 0 { result += 100 }
+    }
+    if result == 0 {
+        result = late()
+        if result != 0 { result += 150 }
+    }
+    card.stop()
+    if result != 0 { return result }
+    say("usb sound: a card is an output, its packets a millisecond each and never waited for; pulled out, nothing of it is left\n")
+    return 13
+}
