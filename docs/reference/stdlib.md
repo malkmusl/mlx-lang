@@ -877,7 +877,8 @@ through one heap. mlxlibc's `malloc`/`free`/`realloc` sit on it.
 ### The program's heap: `std.heap`
 
 **Implementation:** `std/src/heap.mlx`
-**Source tests:** `390_heap_runtime.mlx` (`tests/run_std_modules.sh`)
+**Source tests:** `390_heap_runtime.mlx`, `929_heap_trim_runtime.mlx`
+(`tests/run_std_modules.sh`)
 
 A program takes its memory from one heap, `std.heap.allocator()`: a
 `general_purpose_allocator` over the page allocator, made on first use,
@@ -907,7 +908,17 @@ it took (`general_purpose_allocator.footprint`), and the heap's slabs,
 taken through `std.page_allocator.backing()`, are not blocks of the
 program's. `liveBytes`, `slabCount`, `largeCount`, `owns(address)` and
 `footprint(address, length, alignment)` report its state; `deinit()`
-gives the slabs back where a program ends on purpose. The page allocator
+gives the slabs back where a program ends on purpose.
+
+The heap keeps what it once took: a slab stays when its last block is
+freed, and in a program with threads the last large mappings do. A
+program that let go of much at once and will not soon take it again (a
+browser's page that closed) calls `std.heap.trim()`: the slabs with no
+block out, the kept mappings and the pages of free blocks of 8 KiB and
+more go back to the system, and it says how many bytes. It walks the free
+blocks, some 20 ns each, a size class at a time under the lock; other
+threads allocate between two. `929_heap_trim_runtime.mlx` holds that what
+is out stays as it is, with three threads at work meanwhile. The page allocator
 maps a block of `RESERVE_FROM` (256 MiB) and more with `MAP_NORESERVE`,
 so an arena's reservation of gigabytes costs the pages it touches (that
 is how mlx-cc's 8 GiB arena is a `std.arena_allocator` over it).

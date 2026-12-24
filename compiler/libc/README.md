@@ -76,7 +76,9 @@ and where it goes.
   and `__errno_location` on it.
 - **`heap.mlx`**: `malloc`, `free`, `calloc`, `realloc`, `posix_memalign`,
   `aligned_alloc`, `malloc_usable_size` on `std.general_purpose_allocator`
-  with a 16-byte header per block.
+  with a 16-byte header per block. `malloc_trim` gives back the slabs with
+  no block out and the freed large blocks it keeps; `malloc_stats` (in
+  `stdio.mlx`) prints what the heap has and what of it is out.
 - **`string.mlx`**, **`ctype.mlx`**: the `mem*`/`str*` set (`memcpy`,
   `memmove` and `memset` of 64 bytes or more as `rep movsb`/`rep stosb`,
   machine code `sys.installFastMemory` puts on a page at the start:
