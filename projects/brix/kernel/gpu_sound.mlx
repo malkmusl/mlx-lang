@@ -9,9 +9,10 @@
 //
 // THE ORDER (the controller's rulings for this part):
 // - On: the picture's own writes as they are without sound, and only
-//   after its plan ended well; then the card's audio clock; then gpu_
-//   audio.mlx's `planEnable` in its own order; then the HD Audio driver is
-//   asked for the output (`startPin`).
+//   after its plan ended well; then, once a boot, the card asked which
+//   audio endpoints it has, and dce_aud_hw_init's writes (`counted`); then
+//   the card's audio clock; then gpu_audio.mlx's `planEnable` in its own
+//   order; then the HD Audio driver is asked for the output (`startPin`).
 // - Off: the node first (hda.mlx's `stopOutput`: a writer hears "peer
 //   gone" at its next write), then `planDisable`, planned against the
 //   card while the sound is still on, then whatever the display writes.
@@ -35,6 +36,14 @@
 //   output as it is (another one came or went beside it: its sound plays
 //   on undisturbed).
 //
+// WHICH ENDPOINT. The one of the output's front end's number where the
+// card has that and no other output has it, else the first that is free,
+// as Linux takes them (gpu_audio.mlx's `endpointFor`): a card strapped
+// with fewer endpoints than it has front ends gives a connector on front
+// end 4 another one than 4. It is chosen when the sound is turned on and
+// is the output's until its sound is over: the front end listens to it,
+// its registers are told the monitor, and its pin of the codec plays.
+//
 // AUDIO NEVER COSTS THE PICTURE. Nothing here is part of the picture's
 // plan or decides anything of it. What the card reads back after a write
 // of sound's decides nothing either (gpu_set.mlx's `sound` says a
@@ -42,9 +51,10 @@
 // do leaves an output without sound, said once with its reason ("gpu: no
 // sound on connector 2: ..."): no HD Audio function beside the card; an
 // output that sends a DVI signal; gpu_audio.mlx's refusals (the monitor
-// takes no sound, the card's straps, no such endpoint, a clock that is
+// takes no sound, the card's straps, no endpoint free, a clock that is
 // not known, a blanking without room); the HD Audio driver giving no
-// output, or not in time, or ending it by itself; an EDID that was not
+// output, or not in time, or ending it by itself; a codec without the
+// endpoint's pin; an EDID that was not
 // read; a picture this driver did not set; a connector that is not known.
 //
 // WHAT IS KNOWN WHEN. The display's driver says these things, each where
@@ -120,10 +130,11 @@ pub const State = enum(u8) {
     silent
 }
 
-// An endpoint: the front end of its number, and the output whose picture
-// goes out by that.
+// A front end, and the output whose picture goes out by it.
 const Record = struct {
     state: State
+    // The audio endpoint its sound goes through, while it has sound.
+    endpoint: usize
     controller: usize
     at: mode.Output
     wire: audio.Wire
@@ -158,8 +169,15 @@ var begun = false // (per run)
 var lentCard: scanout.Card = undefined // (per run)
 var lentHands: modeset.Hands = undefined // (per run)
 var audioFunction: usize = NONE // (per run)
-var records: [audio.ENDPOINTS]Record = undefined // (per run)
-// The endpoint the card's audio clock was last planned for (NONE: no
+// The front ends that can have sound (scanout.DIG's: six on this card, as
+// many as a Polaris 10 has endpoints).
+const FRONTS: usize = 6
+var records: [FRONTS]Record = undefined // (per run)
+// How many audio endpoints a card of this kind has at most, and how many
+// this one has (NONE: not asked yet).
+var endpointsMost: usize = 0 // (per run)
+var endpoints: usize = NONE // (per run)
+// The front end the card's audio clock was last planned for (NONE: no
 // output has sound), and the controller and pixel clock it had.
 var clockOwner: usize = NONE // (per run)
 var clockController: usize = 0 // (per run)
@@ -170,13 +188,16 @@ var foreignSaid = false // (per run)
 var steps: mode.Plan = undefined // (per run)
 
 // The card as the display's driver reaches it (reads, the clock, the
-// log), the hands sound's registers are written with, and the PCI address
-// of the card's HD Audio function (NONE: the card has none that is
-// known). Nothing has sound from here on.
-pub fn begin(card: scanout.Card, hands: modeset.Hands, function: usize) -> void {
+// log), the hands sound's registers are written with, the PCI address of
+// the card's HD Audio function (NONE: the card has none that is known),
+// and how many audio endpoints a card of its kind has at most (Linux's
+// num_audio). Nothing has sound from here on.
+pub fn begin(card: scanout.Card, hands: modeset.Hands, function: usize, most: usize) -> void {
     lentCard = card
     lentHands = hands
     audioFunction = function
+    endpointsMost = if most < audio.ENDPOINTS { most } else { audio.ENDPOINTS }
+    endpoints = NONE
     var e: usize = 0
     while e < records.length {
         records[e].state = State.off
@@ -194,10 +215,10 @@ pub fn begin(card: scanout.Card, hands: modeset.Hands, function: usize) -> void 
 // nobody's, or another device's.
 fn stands(o: *const Record) -> bool { return o.*.slot != sound.NONE && sound.present(o.*.slot) && sound.generation(o.*.slot) == o.*.generation }
 
-// An endpoint's state and its node's slot (sound.NONE: it has none).
-pub fn state(endpoint: usize) -> State { return if begun && endpoint < records.length { records[endpoint].state } else { State.off } }
+// A front end's state and its node's slot (sound.NONE: it has none).
+pub fn state(frontEnd: usize) -> State { return if begun && frontEnd < records.length { records[frontEnd].state } else { State.off } }
 
-pub fn slot(endpoint: usize) -> usize { return if begun && endpoint < records.length && records[endpoint].state == State.on && stands(&records[endpoint]) { records[endpoint].slot } else { sound.NONE } }
+pub fn slot(frontEnd: usize) -> usize { return if begun && frontEnd < records.length && records[frontEnd].state == State.on && stands(&records[frontEnd]) { records[frontEnd].slot } else { sound.NONE } }
 
 fn fresh() -> mode.Builder {
     steps.count = 0
@@ -209,9 +230,47 @@ fn fresh() -> mode.Builder {
     return mode.Builder.{ .card = &lentCard, .plan = &steps, .phase = mode.Phase.wake, .live = false, .backwards = false, .gate = 0, .gateMask = 0, .gateValue = 0 }
 }
 
-fn endpointOf(o: *const Record) -> u8 { return audio.endpointOf(&o.*.at) }
-
 fn hasSound(o: *const Record) -> bool { return o.*.state == State.asking || o.*.state == State.on }
+
+// How many audio endpoints the card has: asked of it once, before the
+// first output's sound; and with it, on a card that has one, what Linux
+// writes once before any is used (dce_aud_hw_init).
+fn counted() -> usize {
+    if endpoints != NONE { return endpoints }
+    endpoints = 0
+    while endpoints < endpointsMost {
+        var b = fresh()
+        audio.planLook(&b, endpoints)
+        _ = modeset.sound(&lentCard, &lentHands, &steps)
+        if !audio.connected(&lentCard, endpoints) { break }
+        endpoints += 1
+    }
+    lentCard.field("gpu: the card has ", endpoints)
+    lentCard.say(if endpoints == 1 { " audio endpoint\n" } else { " audio endpoints\n" })
+    if endpoints != 0 {
+        var b = fresh()
+        audio.planInit(&b)
+        _ = modeset.sound(&lentCard, &lentHands, &steps)
+    }
+    return endpoints
+}
+
+// The endpoint for an output that is to have sound (audio.ENDPOINTS: none
+// is free).
+fn endpointFor(o: *const Record) -> usize {
+    var taken: [audio.ENDPOINTS]bool = undefined
+    var k: usize = 0
+    while k < taken.length {
+        taken[k] = false
+        k += 1
+    }
+    k = 0
+    while k < records.length {
+        if hasSound(&records[k]) && records[k].endpoint < taken.length { taken[records[k].endpoint] = true }
+        k += 1
+    }
+    return audio.endpointFor(o.*.at.frontEnd, counted(), &taken)
+}
 
 // The card's audio clock for the outputs that have sound now (the file's
 // head): the first HDMI one in the controllers' order, else the first
@@ -282,7 +341,7 @@ fn quiet(o: *Record) -> void {
     }
     o.*.slot = sound.NONE
     var b = fresh()
-    audio.planDisable(&b, &o.*.at, o.*.wire, endpointOf(o))
+    audio.planDisable(&b, &o.*.at, o.*.wire, @intCast(u8, o.*.endpoint))
     _ = modeset.sound(&lentCard, &lentHands, &steps)
     o.*.state = State.shown
     clocked()
@@ -335,27 +394,20 @@ fn startPin(controller: usize, codec: u8, pin: u8, kind: sound.Kind, name: []con
     return Answer.{ .said = Said.slot, .slot = got }
 }
 
-// The codec's pin of an endpoint, among the outputs the HD Audio driver
-// knows of the function (into `found`; NONE: none yet): the digital pin
-// whose node is 3 + 2n for endpoint n where the codec has one (Linux's
-// sound/pci/hda/patch_hdmi.c:4404-4415: "for AMD: assume widget NID
-// starting from 3, with step 2", atihdmi_port2pin's port * 2 + 3), else
-// the n-th digital pin in the driver's order.
-fn pinOf(o: *const Record, found: []hda.PinInfo) -> usize {
-    const count = hda.pins(o.*.function, found)
-    const n = @intCast(usize, endpointOf(o))
-    var nth: usize = NONE
-    var digital: usize = 0
+// The codec's pin of the output's endpoint among the outputs the HD Audio
+// driver knows of the function (`found`; NONE: it is not there):
+// the digital pin whose node is 3 + 2n for endpoint n, as Linux has it for
+// this codec (1002:aa01; sound/pci/hda/patch_hdmi.c:4404-4415: "for AMD:
+// assume widget NID starting from 3, with step 2", atihdmi_port2pin's
+// port * 2 + 3). No other pin stands in for it: that would be another
+// endpoint's.
+fn pinOf(o: *const Record, found: []const hda.PinInfo) -> usize {
     var k: usize = 0
-    while k < count {
-        if found[k].digital {
-            if @intCast(usize, found[k].pin) == 3 + 2 * n { return k }
-            if digital == n { nth = k }
-            digital += 1
-        }
+    while k < found.length {
+        if found[k].digital && @intCast(usize, found[k].pin) == 3 + 2 * o.*.endpoint { return k }
         k += 1
     }
-    return nth
+    return NONE
 }
 
 // The HD Audio driver asked for the output's node (at the enabling, and
@@ -364,7 +416,8 @@ fn pinOf(o: *const Record, found: []hda.PinInfo) -> usize {
 // once, the display's side taken off again, and nothing asked after it.
 fn ask(o: *Record) -> void {
     var found: [PINS]hda.PinInfo = undefined
-    const at = pinOf(o, found[0..])
+    const count = hda.pins(o.*.function, found[0..])
+    const at = pinOf(o, found[0..count])
     var answer = Answer.{ .said = Said.not_yet, .slot = sound.NONE }
     if at != NONE {
         o.*.pin = found[at].pin
@@ -387,7 +440,11 @@ fn ask(o: *Record) -> void {
         lentCard.say("\n")
     } else if answer.said != Said.not_yet {
         quiet(o)
-        refuse(o, if answer.said == Said.busy { "the sound function did not come free" } else { "the sound function gave no output" })
+        if at == NONE && count != 0 {
+            refuse(o, "the sound function has no pin for its audio endpoint")
+        } else {
+            refuse(o, if answer.said == Said.busy { "the sound function did not come free" } else { "the sound function gave no output" })
+        }
     }
 }
 
@@ -427,13 +484,21 @@ fn start(o: *Record, bytes: []const u8) -> void {
         return
     }
     o.*.info = edid.audio(bytes.pointer, bytes.length)
-    const endpoint = endpointOf(o)
+    // (Planned to hear whether it can be, with an endpoint every card has:
+    // a refusal comes before the card is asked for its endpoints, which
+    // writes their index words.)
     var b = fresh()
-    const why = audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, endpoint, &o.*.timing)
+    const why = audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, 0, &o.*.timing)
     if why != audio.Refusal.none {
         refuse(o, audio.refusalText(why))
         return
     }
+    const chosen = endpointFor(o)
+    if chosen >= audio.ENDPOINTS {
+        refuse(o, if endpoints == 0 { "the card has no audio endpoint" } else { "no audio endpoint of the card is free" })
+        return
+    }
+    o.*.endpoint = chosen
     // (It is one of the outputs with sound from here on: the card's
     // audio clock first, as Linux has it before anything of an output.)
     o.*.function = function
@@ -442,9 +507,9 @@ fn start(o: *Record, bytes: []const u8) -> void {
     o.*.askedAt = lentCard.time()
     o.*.state = State.asking
     clocked()
-    // (Planned once more: the clock's steps took the plan's room.)
+    // (Planned once more, for the endpoint it has.)
     b = fresh()
-    if audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, endpoint, &o.*.timing) == audio.Refusal.none { _ = modeset.sound(&lentCard, &lentHands, &steps) }
+    if audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, @intCast(u8, chosen), &o.*.timing) == audio.Refusal.none { _ = modeset.sound(&lentCard, &lentHands, &steps) }
     named(o)
     ask(o)
 }
@@ -487,6 +552,7 @@ pub fn shows(controller: usize, frontEnd: usize, wire: audio.Wire, dvi: bool, ti
     if controller >= scanout.CONTROLLERS || frontEnd >= records.length { return }
     const o = &records[frontEnd]
     o.*.state = State.shown
+    o.*.endpoint = 0
     o.*.controller = controller
     o.*.at = mode.Output.{ .index = controller, .at = scanout.OFFSETS[controller], .front = scanout.DIG[frontEnd], .back = scanout.DIG[frontEnd], .frontEnd = frontEnd, .backEnd = frontEnd, .oldFront = scanout.DIG[frontEnd], .oldBack = scanout.DIG[frontEnd], .oldFrontEnd = frontEnd, .oldBackEnd = frontEnd, .oldLine = 0, .oldKind = 0, .moving = false, .init = false, .oldDp = false, .newDp = false }
     o.*.wire = wire
