@@ -1510,6 +1510,15 @@ and a crash report that names it. None leaves a program. An archive that
 was cut short before is refused too: what its lost members defined would
 be taken for imports. So is a section aligned to more than 1 GiB.
 
+Whether an object divided into parts is what `relocatable.mlx` says one is,
+`parts_check.mlx` tells (`parts_check OBJECT.o...`): every byte, label and
+reference in a part, no two parts at one place, no reference by a section or
+past the part it names. `tools/check_cc.sh` and `tools/check_cpp.sh` hold the
+object of every test program of mlx-cc to it;
+`tests/928_object_parts_runtime.mlx` writes a sound object, reads it back with
+the sizes, alignments and literals it had, and gives the check one with each
+mistake.
+
 `relocatable.read`, the object model's own reader, refuses an object whose
 numbers no program has: a size, a place or a distance of more than 2^40 bytes,
 an alignment that is no power of two or more than 2^30.
