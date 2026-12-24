@@ -18,7 +18,12 @@
 # synapse --run kepler, as the person, at $XDG_RUNTIME_DIR/bus), the
 # desktop's programs are on it, what the launcher starts has its address,
 # and it ends with the session: after a log out nothing of it is left, and
-# the next session has another.
+# the next session has another. MLX Audio starts with the session where the
+# system has its service file, and is not spoken of where it has none: this
+# image has no sound server, and a stand-in's file is put there between the
+# first two sessions. When the bus ends before the desktop under it (it is
+# killed in the second session), sentinel ends that desktop before it starts
+# the greeter.
 #
 # Two machines: QEMU's q35 (its tables name a reset register), started
 # with -no-reboot, restarted from the greeter (QEMU ends at the reset);
@@ -89,7 +94,7 @@ if [[ -f /usr/share/X11/xkb/rules/evdev ]]; then
     "$work/brix-keymap" us "$work/us.xkb"
     keymap=("settings/keyboard/us.xkb=$work/us.xkb")
 fi
-for program in cat ls printenv; do
+for program in cat ls mkdir printenv sleep; do
     "$compiler" --quiet $brix "projects/coreutils/$program/main.mlx" -o "$work/bin/$program"
 done
 # Who runs, as whom and whose child (brixOS has no ps of its own).
@@ -398,6 +403,17 @@ session_bus_gone() {
     return 0
 }
 
+# The services that start with the session (session.mlx, SESSION_SERVICES:
+# MLX Audio) and where the system has their files (a data directory of the
+# session's). The stand-in for the sound server is a program that ends by
+# itself: the bus's line that it starts it is what is looked for.
+sound_service=org.mlx.Audio
+service_files=/system/share/dbus-1/services
+install_sound_service() {
+    run "mkdir -p $service_files; printf '[D-BUS Service]\\nName=$sound_service\\nExec=/system/programs/sleep 8\\n' > $service_files/$sound_service.service; cat $service_files/$sound_service.service"
+    grep -q "^Name=$sound_service\$" "$work/out" && grep -q '^Exec=/system/programs/sleep 8$' "$work/out" || fail "the stand-in's service file was not written: $(paste -s -d '|' "$work/out")"
+}
+
 # ---------------------------------------------------------------------------
 # q35: the kernel's line about ACPI, and a restart from the greeter.
 
@@ -492,9 +508,14 @@ greeter_up 2
 echo "ok   Log Out (after its question) ends the session; sentinel starts the greeter again"
 first_bus=$session_bus_pid
 session_bus_gone 1
+output > "$work/now"
+grep -a "$sound_service" "$work/now" > "$work/sound" && fail "a system without $sound_service's service file: the first session spoke of it: $(paste -s -d '|' "$work/sound")"
+install_sound_service
 log_in 2
 echo "ok   a second login works"
 session_bus 2
+wait_for "ipc: starting $sound_service: /system/programs/sleep 8\$"
+echo "ok   $sound_service starts with the session once the system has its service file ($service_files); the first session, without one, said nothing of it"
 # No call of the kernel's Linux layer on the way (the kernel's log names
 # each: "linux call: PROGRAM ...").
 run "cat /devices/klog"
@@ -503,6 +524,23 @@ if grep -E '^linux call: (sentinel|synapse|kepler) ' "$work/out" > "$work/linux_
     fail "the login, a session's bus or its compositor used the Linux layer: $(sort -u "$work/linux_calls" | to_end head -n 5 | paste -s -d '|')"
 fi
 echo "ok   the first session's bus ended with it (its node and its process $first_bus are gone, no compositor of brix's was left); the second session has its own (process $session_bus_pid); neither sentinel, a session's bus nor its compositor made a call of the Linux layer"
+
+# The session's bus killed under its program: the bus is the process
+# sentinel started and watches, the desktop runs on without it. sentinel
+# ends what is left of the session before the greeter comes: a compositor
+# of brix's that stayed would draw over the greeter and read the password
+# typed there (its handle on the keyboard stays good whoever the node is
+# given to).
+lost_bus=$session_bus_pid
+run "kill -KILL $lost_bus"
+wait_for 'login: session ended; the seat is free$' 2
+greeter_up 3
+run ps
+grep -q ', user 1000: \(synapse\|kepler\|orbit\|horizon\|launch\)$' "$work/out" && fail "the session's bus (process $lost_bus) was killed, the greeter is there, and the desktop of the session still runs: $(grep ', user 1000: ' "$work/out" | paste -s -d '|')"
+grep -q ', user 0: sentinel$' "$work/out" || fail "the processes were not read: $(paste -s -d '|' "$work/out")"
+log_in 3
+session_bus 3
+echo "ok   the session's bus killed (process $lost_bus): sentinel ends the desktop that ran under it before the greeter is there, and brix logs in again, with a bus (process $session_bus_pid)"
 
 # Restart: the compositor closes the windows and asks sentinel, which
 # finds brix holding the seat; the kernel resets the machine, which boots
@@ -522,8 +560,8 @@ echo "ok   Restart in the session menu: sentinel lets brix, who holds the seat; 
 
 # The second boot. Shut Down: the same way, and the kernel powers the
 # machine off by ACPI: QEMU ends by itself.
-greeter_up 3
-log_in 3
+greeter_up 4
+log_in 4
 open_menu
 ask "Shut Down" "${row_shut_down[@]}"
 click "${menu_confirm[@]}"
