@@ -506,6 +506,13 @@ first thread from another. `sysinfo threads [PID]` prints the list:
     process 221 thread 26419203 "raw-worker-0": blocked on a word at 0x410990, last on processor 0, 0.000 s, 219142 cycles in user mode
     process 221 thread 978948 "raw-worker-1": blocked on a word at 0x410990, last on processor 0, 0.000 s, 12304 cycles in user mode, held to processor 3, suspended
 
+`sysinfo processes` looks at the processes twice, a second apart, and
+says of each what Pulsar shows: the memory of its own, what it maps of
+files, shares and maps of devices, its threads, and where its processor
+time goes now.
+
+    process 35 voyager: 412.7 MiB its own, 96.2 MiB of files, 32.0 MiB shared; 45 threads; 142.3 % now: 118.0 % its own work, 21.4 % kernel, 2.9 % waiting for it; 73.112 s in all
+
 `system_info` (spec call 52, std.os.brix.systemInfo) says what the
 machine has and what the kernel did: the memory and what is free of it,
 the processors running the kernel, the uptime, and the kernel's counts
@@ -4435,7 +4442,12 @@ the task manager, with two tabs chosen at the right of its header or with
 Ctrl+Tab and Ctrl+Shift+Tab. Processes: four cards on the window's glass
 (the processors' load and its last minute as a curve, the memory, the
 processes, the time since the start) above a table of the processes,
-sorted by any column, each with its load as a bar of the prism; End
+sorted by any column, each with its load as a bar of the prism (what the
+kernel took of it pale, and a column of its own where the window is wide
+enough) and the memory of its own, which is what its end gives back; the
+process chosen is told in the footer: what it maps of files, shares and
+maps of devices, its threads, and of its load its own work, the kernel's
+for it and the wait for the kernel while another processor had it. End
 process sends TERMINATE, Force quit KILL. GPU: the graphics card as
 /devices/gpu0 says it (std.gpucard.look, once a second with the
 processes' sample, the figures the differences of two looks): its name
@@ -4475,13 +4487,15 @@ no system: main.mlx gives it the host's events and a source of figures
 made-up machine whose card's record the kernel's own encoder writes, and
 reads the figures' words, the curve's columns and the bars' widths off
 the canvas. The processes' figures are the kernel's own, natively:
-process_list (call 57: a 64-byte record a process, its pid, parent, user,
-state, processor time and resident memory, its program's name) and
+process_list (call 57: a record a process, its pid, parent, user, state,
+its program's name, its own memory apart from files', shared and a
+device's, its processor time apart in user mode, in the kernel and
+waiting for it, its threads) and
 process_open (call 58: a handle to a process of the caller's user, or any
 for user 0), to which event_send ends it. The scheduler counts each
 process's processor time (its thread's) as it switches
-(Scheduler.charge); the memory is its space's present pages that are not
-a device's. On Linux the same app reads /proc (processes.mlx;
+(Scheduler.charge); the memory is counted where the space's entries are
+written (Space.holds). On Linux the same app reads /proc (processes.mlx;
 processes.brixos.mlx is the native path), and for the GPU tab amdgpu's
 files under /sys/class/drm into the same model (gpu.mlx beside the native
 gpu.brixos.mlx: the load from gpu_busy_percent, both memories, hwmon's
