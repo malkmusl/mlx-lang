@@ -41,6 +41,11 @@
 #     another is free; auto takes the HDMI output before the USB one, and
 #     what audio.conf kept before both (which stays there when its output
 #     is not, until another is chosen);
+#   - auto goes back to the output it prefers when that one returns (gone
+#     for 3 s; held by another program at its return, what plays goes on
+#     without a hole until it is free), and to the output audio.conf kept
+#     when that one comes only later, unless another was chosen meanwhile;
+#     with nothing better to come the server has no timer;
 #   - the output chosen is the device, not its number: audio.conf keeps
 #     its kind and name, and it is played to under another number after a
 #     restart and when the outputs went and came back in another order;
@@ -677,6 +682,130 @@ node_end "$hdmi_pid"
 node_end "$usb_pid"
 ! grep -q "held" "$work/brixother.log" || fail "brix output: auto took the USB output while the HDMI one was held: $(cat "$work/brixother.log")"
 heard "brix output: and played to, the free USB output never" "$work/brixheld.wav" 440 2000
+rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
+
+# auto goes back to the output it prefers. The HDMI output goes while it
+# plays, for 3 s: the sound goes on over USB meanwhile, and is on HDMI again
+# within a look (every 2 s) of its return. Then nothing better can come, and
+# nothing is looked for: no timer is left.
+# timers: how many timers the server has (what paces it here is the output).
+timers() { ls -l "/proc/$(cat "$work/audiod.pid")/fd" | grep -c 'anon_inode:\[timerfd\]' || true; }
+# taken NAME [TENTHS]: the output NAME is held (within 3 s).
+taken() {
+    for _ in $(seq 1 "${2:-30}"); do grep -q "held" "$work/$1.log" && return 0; sleep 0.1; done
+    return 1
+}
+node 0 returnusb --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+node 1 returnhdmi --kind hdmi --name "HDMI: Fake monitor" --vanish-after 800
+hdmi_pid=$node_pid
+server
+[[ $(timers) -eq 0 ]] || fail "brix output: auto plays to the monitor, and the server has $(timers) timers"
+timeout 20 "$play" tone 440 9 &
+first=$!
+wait "$hdmi_pid" 2> /dev/null || true
+sleep 3
+taken returnusb 1 || fail "brix output: the HDMI output away for 3 s: the USB one was not taken: $(cat "$work/audiod.log")"
+node 1 returnedhdmi --kind hdmi --name "HDMI: Fake monitor"
+hdmi_pid=$node_pid
+taken returnedhdmi || fail "brix output: the HDMI output back after 3 s: auto stays on the USB one: $("$play" status)"
+wait "$first" || fail "brix output: a tone while auto's output went and came back"
+status_has "brix output: auto's HDMI output gone for 3 s and back: auto plays to it again" "output = auto$line" "output-problem = $line"
+[[ $(timers) -eq 0 ]] || fail "brix output: auto is back on the monitor's output, and the server has $(timers) timers"
+echo "ok   brix output: with the preferred output playing nothing is looked for"
+server_end
+node_end "$hdmi_pid"
+node_end "$usb_pid"
+expect_sound "brix output: the USB output played while the HDMI one was away" "$work/returnusb.wav" 48000 2 - 440 16000
+expect_sound "brix output: the HDMI output played what came after its return" "$work/returnedhdmi.wav" 48000 2 - 440 16000
+
+# The preferred output is there again and held by another program: what
+# plays goes on without a hole, and auto moves once it is free.
+node 0 steadyusb --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+server
+node 1 heldhdmi --kind hdmi --name "HDMI: Fake monitor" --busy
+hdmi_pid=$node_pid
+timeout 20 "$play" tone 440 5 || fail "brix output: a tone while the preferred output is held"
+status_has "brix output: the preferred output is there and held: auto plays on where it does, no problem said" "output = auto$line" "output-problem = $line" "holder = $line"
+kill -USR1 "$hdmi_pid"
+taken heldhdmi || fail "brix output: the preferred output is free: auto stays on the USB one: $(cat "$work/audiod.log")"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing after auto moved"
+server_end
+node_end "$usb_pid"
+node_end "$hdmi_pid"
+[[ $(grep -c "held" "$work/steadyusb.log") -eq 1 ]] || fail "brix output: the USB output was let go while the HDMI one was held: $(cat "$work/steadyusb.log")"
+heard "brix output: the tone over USB has no hole from the tries" --no-holes "$work/steadyusb.wav" 440 5000
+heard "brix output: what came after is on HDMI" "$work/heldhdmi.wav" 440 2000
+
+# Two monitors: the first one goes, the second plays, the first comes back.
+node 0 firstmonitor --kind hdmi --name "HDMI: Fake monitor" --vanish-after 300
+hdmi_pid=$node_pid
+node 1 secondmonitor --kind displayport --name "DisplayPort: Fake monitor"
+other_pid=$node_pid
+server
+timeout 10 "$play" tone 440 1 || fail "brix output: a tone while the first monitor went"
+wait "$hdmi_pid" 2> /dev/null || true
+taken secondmonitor || fail "brix output: the first monitor went: the second was not taken: $(cat "$work/audiod.log")"
+node 0 firstagain --kind hdmi --name "HDMI: Fake monitor"
+hdmi_pid=$node_pid
+taken firstagain || fail "brix output: the first monitor is back: auto stays on the second: $(cat "$work/audiod.log")"
+[[ $(timers) -eq 0 ]] || fail "brix output: auto is back on the first monitor, and the server has $(timers) timers"
+echo "ok   brix output: of two monitors auto goes back to the first"
+server_end
+node_end "$hdmi_pid"
+node_end "$other_pid"
+
+# The output audio.conf kept is not there at the start and comes later: it
+# is taken then, from auto's, by the number it has.
+printf 'output = brix:usb:USB: Fake card\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+node 0 savedhdmi --kind hdmi --name "HDMI: Fake monitor"
+hdmi_pid=$node_pid
+server
+status_has "brix output: the output chosen last time is not there: auto's choice" "output = auto$line" "output-problem = $line"
+node 1 savedusb --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+taken savedusb || fail "brix output: the output chosen last time came: auto stays: $(cat "$work/audiod.log")"
+status_has "brix output: it came later: taken" "output = brix:1$line" "output-problem = $line"
+kept "brix output: and audio.conf keeps it" "brix:usb:USB: Fake card"
+[[ $(timers) -eq 0 ]] || fail "brix output: the output chosen last time plays, and the server has $(timers) timers"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to the output chosen last time"
+server_end
+node_end "$usb_pid"
+heard "brix output: and played to" "$work/savedusb.wav" 440 2000
+
+# The same with a choice of the person's before it comes: that one stays.
+for choice in brix:0 auto; do
+    printf 'output = brix:usb:USB: Fake card\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+    server
+    "$play" output "$choice" || fail "brix output: choosing $choice while the output chosen last time is away"
+    [[ $(timers) -eq 0 ]] || fail "brix output: $choice was chosen, and the server has $(timers) timers"
+    node 1 "stays${choice/:/}" --kind usb --name "USB: Fake card"
+    usb_pid=$node_pid
+    sleep 2.5
+    status_has "brix output: $choice chosen before the output of last time came: it stays" "output = $choice$line" "output-problem = $line"
+    ! grep -q "held" "$work/stays${choice/:/}.log" || fail "brix output: the output of last time was taken from the person's $choice"
+    kept "brix output: and is what audio.conf keeps" "$([[ $choice == auto ]] && echo auto || echo "brix:hdmi:HDMI: Fake monitor")"
+    server_end
+    node_end "$usb_pid"
+done
+
+# One of no name yet (the file from before had a number): what comes at
+# that number is it, and is kept as the device; busy, it is waited for and
+# auto's output plays on.
+printf 'output = brix:1\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+server
+node 1 numberusb --kind usb --name "USB: Fake card" --busy
+usb_pid=$node_pid
+sleep 2.5
+status_has "brix output: the output of last time came and is held: auto's plays on" "output = auto$line" "output-problem = $line"
+kill -USR1 "$usb_pid"
+taken numberusb || fail "brix output: the output of last time is free: auto stays: $(cat "$work/audiod.log")"
+status_has "brix output: and taken once it is free" "output = brix:1$line" "output-problem = $line"
+kept "brix output: known by its number until then, it is kept as the device" "brix:usb:USB: Fake card"
+server_end
+node_end "$usb_pid"
+node_end "$hdmi_pid"
 rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
 
 # The output chosen is the device: two monitors whose numbers are swapped

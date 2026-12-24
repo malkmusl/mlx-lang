@@ -88,10 +88,15 @@ it after writing `ipc.conf`).
   handle opened for writing holds it, the loop watches that handle and the
   mixer writes periods while one fits, silence too; an output another
   program holds, or whose device goes while it plays, is waited for,
-  playing to nobody. An output that is chosen is the device, not its
+  playing to nobody. `auto` takes the next output when its own goes, and
+  goes back when that one, or another it would rather have, is there and
+  free: it looks every 2 seconds while such a one may come, and what plays
+  goes on untouched until then. An output that is chosen is the device, not its
   number, which may be another one after a restart: `audio.conf` keeps
   what it is (`output = brix:hdmi:HDMI: DELL U2720Q`), and it is played
-  to under the number it has now (`--output brix:N` is the number). On
+  to under the number it has now (`--output brix:N` is the number). One
+  that is not there when the server starts gives way to `auto` until it
+  comes, unless another is chosen meanwhile. On
   Linux the sound card through the kernel's ALSA
   interface (`/dev/snd/pcmC*D*p`, ioctls, 16 or 32 bits, the card pacing
   the mix). In both a WAVE file (`--output file:mix.wav`) or nothing
@@ -132,7 +137,7 @@ node behind a Unix socket (the record on connect, then hold, write and
 wake frames), a ring of 1920 frames taken a period at a time at the
 device's pace, into a WAVE file. `MLX_BRIX_SOUND` names the directory
 whose sockets `0` to `7` stand for `/devices/sound/0` to `7`; only
-[`system.mlx`](system.mlx)'s four `sound*` calls know of it, and
+[`system.mlx`](system.mlx)'s calls for sound outputs know of it, and
 `brixsound.mlx` is the same code in both systems.
 
 ## In brixOS
