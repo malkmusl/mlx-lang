@@ -691,6 +691,8 @@ kill -USR1 "$hdmi_pid"
 for _ in $(seq 1 30); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
 timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing once auto's output is free"
 status_has "brix output: auto's output taken once it is free" "output = auto$line" "output-problem = $line"
+grep -qx "audio: playing to nobody: the sound output is busy (another program has it); trying again every 2 s" "$work/audiod.log" && grep -qx "audio: the sound output is free now" "$work/audiod.log" || fail "brix output: auto's output held, then free: the log does not call it a sound output: $(cat "$work/audiod.log")"
+echo "ok   brix output: and the log called it a sound output, held and free"
 "$play" volume 80 || fail "brix output: the volume"
 grep -qx "output = brix:2" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the output kept went from audio.conf when auto's was taken: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 server_end
@@ -724,6 +726,8 @@ sleep 3
 taken returnusb 1 || fail "brix output: the HDMI output away for 3 s: the USB one was not taken: $(cat "$work/audiod.log")"
 status_has "brix output: auto's HDMI output is away: the USB one plays, and status says so" "output = auto$line" "output-problem = $line" "playing = brix:0$line"
 names "brix output: and the bar and control name it" "Automatic (USB: Fake card)"
+grep -qx "audio: the output went; playing to nobody: no sound output; trying again every 2 s" "$work/audiod.log" || fail "brix output: auto's output went: the log does not call it a sound output: $(cat "$work/audiod.log")"
+echo "ok   brix output: and the log called the one that went a sound output"
 node 1 returnedhdmi --kind hdmi --name "HDMI: Fake monitor"
 hdmi_pid=$node_pid
 taken returnedhdmi || fail "brix output: the HDMI output back after 3 s: auto stays on the USB one: $("$play" status)"
