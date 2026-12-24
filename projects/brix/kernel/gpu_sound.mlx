@@ -1,0 +1,506 @@
+// The sound of a Radeon's outputs follows their picture: where the
+// display's side (gpu_audio.mlx's plans: the card's audio clock, an
+// endpoint told its monitor, the packets) and the HD Audio side (hda.mlx:
+// the card's PCI function 1, whose codec has a pin an endpoint) meet. An
+// HDMI or DisplayPort output that shows a picture this driver set, and
+// whose monitor takes sound, gets a sound node (/devices/sound/N, named
+// by the wire and the monitor: "HDMI: DELL U2720Q"); before the picture
+// changes, moves or its monitor goes, the node goes first.
+//
+// THE ORDER (the controller's rulings for this part):
+// - On: the picture's own writes as they are without sound, and only
+//   after its plan ended well; then the card's audio clock; then gpu_
+//   audio.mlx's `planEnable` in its own order; then the HD Audio driver is
+//   asked for the output (`startPin`).
+// - Off: the node first (hda.mlx's `stopOutput`: a writer hears "peer
+//   gone" at its next write), then `planDisable`, planned against the
+//   card while the sound is still on, then whatever the display writes.
+// - The way back of sound is `planDisable` and nothing else, also for an
+//   enabling that was given up half-way (the HD Audio driver gave no
+//   output): gpu_set.mlx's way back of the picture knows nothing of these
+//   writes.
+// - The audio clock is the card's, not an output's: planned as Linux
+//   does (dce110_setup_audio_dto, dce110_hw_sequencer.c:2143-2228)
+//   whenever the outputs with sound become others (one comes, one goes; a
+//   mode change is both), once, for the first HDMI output with sound in
+//   the controllers' order, else for the first DisplayPort one; nothing is
+//   written for it when the last one goes.
+//
+// AUDIO NEVER COSTS THE PICTURE. Nothing here is part of the picture's
+// plan or decides anything of it. What the card reads back after a write
+// of sound's decides nothing either (gpu_set.mlx's `sound` says a
+// difference in the log and goes on). Only what the kernel itself cannot
+// do leaves an output without sound, said once with its reason ("gpu: no
+// sound on connector 2: ..."): no HD Audio function beside the card; an
+// output that sends a DVI signal; gpu_audio.mlx's refusals (the monitor
+// takes no sound, the card's straps, no such endpoint, a clock that is
+// not known, a blanking without room); the HD Audio driver giving no
+// output.
+//
+// WHAT IS KNOWN WHEN. The display's driver says three things, each where
+// it knows it:
+// - `before` and `after` (gpu_change.mlx's `heldWith`, the one way the
+//   display is written while the system runs; gpu.mlx after the boot's
+//   own mode set): a plan is about to write a controller's output, and
+//   what came of it. A plan that ended well leaves the output it names,
+//   its wire and the timing it is sent: sound is wanted there. One whose
+//   way back brought the state of before leaves what was. One that left
+//   the output in a state nobody planned leaves no sound.
+// - `monitor` (gpu_together.mlx, at the tick and after every change):
+//   the monitor on the output that shows a controller's picture, by its
+//   hot plug line and the EDID read from it. Sound is turned on when the
+//   EDID is there, off when the line goes low, and thought over when a
+//   monitor comes again.
+// - `tick`: the HD Audio driver asked again for an output it did not
+//   give yet (the stream of the output that just ended is still being
+//   reset: a few ticks), for a second at most.
+//
+// Sound is only ever turned on for a picture this driver set: the pixel
+// clock the audio clock packets are worked out from is known exactly
+// only then. A boot that keeps the firmware's picture has no sound on it
+// until a mode is set.
+//
+// One state for the one card (the kernel's lock is held by everything
+// that comes here, as hda.mlx's and sound.mlx's heads say); built for the
+// host too (tests/906_gpu_audio_follow_runtime.mlx).
+const scanout = @import("./gpu_display.mlx")
+const mode = @import("./gpu_mode.mlx")
+const modeset = @import("./gpu_set.mlx")
+const audio = @import("./gpu_audio.mlx")
+const edid = @import("./edid.mlx")
+const sound = @import("./sound.mlx")
+const hda = @import("./hda.mlx")
+
+pub const NONE: usize = 0xFFFFFFFF
+
+// How long the HD Audio driver is asked for an output before "none" is
+// its answer: a second.
+pub const ASKED_MOST: usize = 1000000000
+
+// What the kernel plays.
+const PLAYED = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
+
+// The pins looked through for an endpoint's, and a node's name ("HDMI: "
+// or "DisplayPort: " and the monitor's 13 characters).
+const PINS: usize = 16
+const NAME: usize = 32
+
+pub const State = enum(u8) {
+    // No picture of this driver's goes out by the endpoint's front end.
+    off,
+    // The display is being written (between `before` and `after`).
+    held,
+    // The picture runs; the monitor is not known yet, or gone.
+    shown,
+    // The display's side is on; the HD Audio driver is asked for the
+    // output.
+    asking,
+    // The output has its node.
+    on,
+    // The picture runs and there is no sound, the reason said: until the
+    // picture or the monitor is another.
+    silent
+}
+
+// An endpoint: the front end of its number, and the output whose picture
+// goes out by that.
+const Record = struct {
+    state: State
+    controller: usize
+    at: mode.Output
+    wire: audio.Wire
+    // A TMDS output that signals DVI.
+    dvi: bool
+    // The timing it is sent, the pixel clock and the clock generator's
+    // output in kHz (0: the ROM does not say).
+    timing: edid.Timing
+    clock: u32
+    generator: u32
+    // The connector's number for the log (NONE: not said yet).
+    connector: usize
+    info: edid.AudioInfo
+    // The HD Audio controller, the codec's pin once it was found, the
+    // node's slot (sound.NONE: none), and since when the driver is asked.
+    function: usize
+    pin: u8
+    slot: usize
+    askedAt: usize
+    name: [NAME]u8
+    nameLength: usize
+}
+
+var begun = false // (per run)
+var lentCard: scanout.Card = undefined // (per run)
+var lentHands: modeset.Hands = undefined // (per run)
+var audioFunction: usize = NONE // (per run)
+var records: [audio.ENDPOINTS]Record = undefined // (per run)
+// The plan of sound's own every step here is planned into.
+var steps: mode.Plan = undefined // (per run)
+
+// The card as the display's driver reaches it (reads, the clock, the
+// log), the hands sound's registers are written with, and the PCI address
+// of the card's HD Audio function (NONE: the card has none that is
+// known). Nothing has sound from here on.
+pub fn begin(card: scanout.Card, hands: modeset.Hands, function: usize) -> void {
+    lentCard = card
+    lentHands = hands
+    audioFunction = function
+    var e: usize = 0
+    while e < records.length {
+        records[e].state = State.off
+        records[e].slot = sound.NONE
+        records[e].connector = NONE
+        e += 1
+    }
+    begun = true
+}
+
+// An endpoint's state and its node's slot (sound.NONE: it has none).
+pub fn state(endpoint: usize) -> State { return if begun && endpoint < records.length { records[endpoint].state } else { State.off } }
+
+pub fn slot(endpoint: usize) -> usize { return if begun && endpoint < records.length && records[endpoint].state == State.on { records[endpoint].slot } else { sound.NONE } }
+
+fn fresh() -> mode.Builder {
+    steps.count = 0
+    steps.writes = 0
+    steps.runs = 0
+    steps.blockCount = 0
+    steps.backCount = 0
+    steps.backRuns = 0
+    return mode.Builder.{ .card = &lentCard, .plan = &steps, .phase = mode.Phase.wake, .live = false, .backwards = false, .gate = 0, .gateMask = 0, .gateValue = 0 }
+}
+
+fn endpointOf(o: *const Record) -> u8 { return audio.endpointOf(&o.*.at) }
+
+fn hasSound(o: *const Record) -> bool { return o.*.state == State.asking || o.*.state == State.on }
+
+// The card's audio clock for the outputs that have sound now (the file's
+// head): the first HDMI one in the controllers' order, else the first
+// DisplayPort one; none: nothing is written.
+fn clocked() -> void {
+    var owner: usize = NONE
+    var e: usize = 0
+    while e < records.length {
+        const o = &records[e]
+        if hasSound(o) {
+            if owner == NONE {
+                owner = e
+            } else {
+                const best = &records[owner]
+                const better = if o.*.wire == best.*.wire { o.*.controller < best.*.controller } else { o.*.wire == audio.Wire.hdmi }
+                if better { owner = e }
+            }
+        }
+        e += 1
+    }
+    if owner == NONE { return }
+    const o = &records[owner]
+    var b = fresh()
+    if audio.planDto(&b, &o.*.at, o.*.wire, o.*.clock, o.*.generator) { _ = modeset.sound(&lentCard, &lentHands, &steps) }
+}
+
+// "connector 2"; "front end 4" while no connector was said.
+fn sayWhere(o: *const Record) -> void {
+    if o.*.connector != NONE {
+        lentCard.field("connector ", o.*.connector)
+    } else {
+        lentCard.field("front end ", o.*.at.frontEnd)
+    }
+}
+
+// No sound on the output, and why, said once: nothing more is tried
+// until its picture or its monitor is another.
+fn refuse(o: *Record, why: []const u8) -> void {
+    lentCard.say("gpu: no sound on ")
+    sayWhere(o)
+    lentCard.say(": ")
+    lentCard.say(why)
+    lentCard.say("\n")
+    o.*.state = State.silent
+}
+
+// The sound taken off an output that has it, or is on the way to it: the
+// node first, then the display's side (planned against the card as it is
+// now, with the sound on), then the audio clock for the outputs that are
+// left. The picture still runs: `shown`.
+fn quiet(o: *Record) -> void {
+    if o.*.slot != sound.NONE {
+        hda.stopOutput(o.*.slot)
+        o.*.slot = sound.NONE
+    }
+    var b = fresh()
+    audio.planDisable(&b, &o.*.at, o.*.wire, endpointOf(o))
+    _ = modeset.sound(&lentCard, &lentHands, &steps)
+    o.*.state = State.shown
+    clocked()
+}
+
+// What the HD Audio driver said to being asked for an output.
+const Said = enum(u8) { slot, not_yet, refused }
+
+const Answer = struct {
+    said: Said
+    slot: usize
+}
+
+// Since when the driver is asked for `pin` of `controller` (now: nobody
+// asks).
+fn askedSince(controller: usize, pin: u8) -> usize {
+    var e: usize = 0
+    while e < records.length {
+        const o = &records[e]
+        if o.*.state == State.asking && o.*.function == controller && o.*.pin == pin { return o.*.askedAt }
+        e += 1
+    }
+    return lentCard.time()
+}
+
+fn overdue(since: usize) -> bool { return lentCard.time() >= since + ASKED_MOST }
+
+// The HD Audio driver asked for the output of a codec's pin: the one
+// place it is asked. Its sound.NONE says both "this cannot be" and "the
+// pin's output that just ended is still being reset": it is taken as
+// "not yet" (asked again at the next tick) until a second after the
+// first asking, and as "refused" from then on.
+// When hda.mlx's startOutput takes the codec and answers BUSY for "not yet": `codec` is passed
+// on, BUSY alone is "not yet", and NONE is "refused" at once, with no second to wait.
+fn startPin(controller: usize, codec: u8, pin: u8, kind: sound.Kind, name: []const u8, format: sound.Format) -> Answer {
+    const got = hda.startOutput(controller, pin, kind, name, format)
+    if got != sound.NONE { return Answer.{ .said = Said.slot, .slot = got } }
+    if overdue(askedSince(controller, pin)) { return Answer.{ .said = Said.refused, .slot = sound.NONE } }
+    return Answer.{ .said = Said.not_yet, .slot = sound.NONE }
+}
+
+// The codec's pin of an endpoint, among the outputs the HD Audio driver
+// knows of the function (into `found`; NONE: none yet): the digital pin
+// whose node is 3 + 2n for endpoint n where the codec has one (Linux's
+// sound/pci/hda/patch_hdmi.c:4404-4415: "for AMD: assume widget NID
+// starting from 3, with step 2", atihdmi_port2pin's port * 2 + 3), else
+// the n-th digital pin in the driver's order.
+fn pinOf(o: *const Record, found: []hda.PinInfo) -> usize {
+    const count = hda.pins(o.*.function, found)
+    const n = @intCast(usize, endpointOf(o))
+    var nth: usize = NONE
+    var digital: usize = 0
+    var k: usize = 0
+    while k < count {
+        if found[k].digital {
+            if @intCast(usize, found[k].pin) == 3 + 2 * n { return k }
+            if digital == n { nth = k }
+            digital += 1
+        }
+        k += 1
+    }
+    return nth
+}
+
+// The HD Audio driver asked for the output's node (at the enabling, and
+// at every tick after it until it answers): the node is there and said;
+// not yet; or, a second after the first asking, there is none: said
+// once, the display's side taken off again, and nothing asked after it.
+fn ask(o: *Record) -> void {
+    var found: [PINS]hda.PinInfo = undefined
+    const at = pinOf(o, found[0..])
+    var answer = Answer.{ .said = Said.not_yet, .slot = sound.NONE }
+    if at != NONE {
+        o.*.pin = found[at].pin
+        const kind = if o.*.wire == audio.Wire.hdmi { sound.Kind.hdmi } else { sound.Kind.displayport }
+        answer = startPin(o.*.function, found[at].codec, found[at].pin, kind, o.*.name[0..o.*.nameLength], PLAYED)
+    } else if overdue(o.*.askedAt) {
+        // (The codec has no such pin, or is not read yet after a second.)
+        answer.said = Said.refused
+    }
+    if answer.said == Said.slot {
+        o.*.slot = answer.slot
+        o.*.state = State.on
+        lentCard.say("gpu: sound on ")
+        sayWhere(o)
+        lentCard.say(if o.*.wire == audio.Wire.hdmi { " (HDMI)" } else { " (DisplayPort)" })
+        lentCard.field(": /devices/sound/", answer.slot)
+        lentCard.say(", ")
+        lentCard.say(if o.*.info.nameLength != 0 { o.*.info.name[0..@intCast(usize, o.*.info.nameLength)] } else { "a monitor without a name" })
+        lentCard.say("\n")
+    } else if answer.said == Said.refused {
+        quiet(o)
+        refuse(o, "the sound function gave no output")
+    }
+}
+
+// The node's name: the wire, and the monitor's name when it has one.
+fn named(o: *Record) -> void {
+    const wire: []const u8 = if o.*.wire == audio.Wire.hdmi { "HDMI" } else { "DisplayPort" }
+    var length: usize = 0
+    while length < wire.length {
+        o.*.name[length] = wire[length]
+        length += 1
+    }
+    const monitor = @intCast(usize, o.*.info.nameLength)
+    if monitor != 0 && length + 2 + monitor <= NAME {
+        o.*.name[length] = ':'
+        o.*.name[length + 1] = ' '
+        length += 2
+        var k: usize = 0
+        while k < monitor {
+            o.*.name[length] = o.*.info.name[k]
+            length += 1
+            k += 1
+        }
+    }
+    o.*.nameLength = length
+}
+
+// Sound on for an output whose picture runs and whose monitor's EDID is
+// `bytes` (the file's head: the order, and what leaves it silent).
+fn start(o: *Record, bytes: []const u8) -> void {
+    const function = if audioFunction == NONE { sound.NONE } else { hda.controllerAt(audioFunction) }
+    if function == sound.NONE {
+        refuse(o, "no HD Audio function")
+        return
+    }
+    if o.*.dvi {
+        refuse(o, "the output sends a DVI signal")
+        return
+    }
+    o.*.info = edid.audio(bytes.pointer, bytes.length)
+    const endpoint = endpointOf(o)
+    var b = fresh()
+    const why = audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, endpoint, &o.*.timing)
+    if why != audio.Refusal.none {
+        refuse(o, audio.refusalText(why))
+        return
+    }
+    // (It is one of the outputs with sound from here on: the card's
+    // audio clock first, as Linux has it before anything of an output.)
+    o.*.function = function
+    o.*.pin = 0
+    o.*.slot = sound.NONE
+    o.*.askedAt = lentCard.time()
+    o.*.state = State.asking
+    clocked()
+    // (Planned once more: the clock's steps took the plan's room.)
+    b = fresh()
+    if audio.planEnable(&b, &o.*.at, o.*.wire, &o.*.info, o.*.clock, endpoint, &o.*.timing) == audio.Refusal.none { _ = modeset.sound(&lentCard, &lentHands, &steps) }
+    named(o)
+    ask(o)
+}
+
+// A plan is about to write `plan`'s controller's output (a mode change, a
+// move, a link trained again): the sound of what that controller shows
+// goes first, node and display side, before the first of the plan's
+// writes.
+pub fn before(plan: *const mode.Plan) -> void {
+    if !begun { return }
+    var e: usize = 0
+    while e < records.length {
+        const o = &records[e]
+        if o.*.state != State.off && o.*.controller == plan.*.controller {
+            if hasSound(o) { quiet(o) }
+            o.*.state = State.held
+        }
+        e += 1
+    }
+}
+
+// A controller's picture goes out by the front end `frontEnd` from now
+// on, set by this driver: over `wire` (`dvi`: a TMDS output that signals
+// DVI), with `timing`; `generatorKhz` the clock generator's output as the
+// ROM says it (0: it does not). Whatever the controller had of sound
+// before is over; sound comes once the monitor is known (`monitor`).
+pub fn shows(controller: usize, frontEnd: usize, wire: audio.Wire, dvi: bool, timing: *const edid.Timing, generatorKhz: usize) -> void {
+    if !begun { return }
+    var e: usize = 0
+    while e < records.length {
+        const was = &records[e]
+        if was.*.state != State.off && (was.*.controller == controller || e == frontEnd) {
+            if hasSound(was) { quiet(was) }
+            was.*.state = State.off
+        }
+        e += 1
+    }
+    if controller >= scanout.CONTROLLERS || frontEnd >= records.length { return }
+    const o = &records[frontEnd]
+    o.*.state = State.shown
+    o.*.controller = controller
+    o.*.at = mode.Output.{ .index = controller, .at = scanout.OFFSETS[controller], .front = scanout.DIG[frontEnd], .back = scanout.DIG[frontEnd], .frontEnd = frontEnd, .backEnd = frontEnd, .oldFront = scanout.DIG[frontEnd], .oldBack = scanout.DIG[frontEnd], .oldFrontEnd = frontEnd, .oldBackEnd = frontEnd, .oldLine = 0, .oldKind = 0, .moving = false, .init = false, .oldDp = false, .newDp = false }
+    o.*.wire = wire
+    o.*.dvi = dvi
+    o.*.timing = timing.*
+    o.*.clock = @intCast(u32, timing.*.clock & 0xFFFFFFFF)
+    o.*.generator = @intCast(u32, generatorKhz & 0xFFFFFFFF)
+    o.*.connector = NONE
+    o.*.slot = sound.NONE
+    o.*.askedAt = 0
+    o.*.nameLength = 0
+}
+
+// What came of the plan `before` was told of (or, at boot, of the first
+// plan this driver carried out): done, and the output it names shows the
+// picture (`shows`); the state of before is back, or nothing was written,
+// and what had sound gets it again; anything else, and the output is in
+// a state nobody planned: no sound there, said.
+pub fn after(plan: *const mode.Plan, result: *const modeset.Result) -> void {
+    if !begun { return }
+    const outcome = result.*.outcome
+    if outcome == modeset.Outcome.done {
+        const moved = plan.*.move.on
+        const tmds = plan.*.situation == mode.Situation.tmds
+        const port = plan.*.situation == mode.Situation.displayport
+        // (A plan that sets no output's signal, the firmware's picture
+        // scaled, names no wire: whatever the controller had stays off.)
+        if !moved && !tmds && !port {
+            shows(plan.*.controller, NONE, audio.Wire.hdmi, true, &plan.*.timing, 0)
+            return
+        }
+        const overPort = if moved { plan.*.move.toDp } else { port }
+        shows(plan.*.controller, plan.*.tmds.frontEnd, if overPort { audio.Wire.displayport } else { audio.Wire.hdmi }, !overPort && !plan.*.tmds.hdmi, &plan.*.timing, plan.*.tmds.generator)
+        return
+    }
+    const back = outcome == modeset.Outcome.back || outcome == modeset.Outcome.unsure || outcome == modeset.Outcome.untouched
+    var e: usize = 0
+    while e < records.length {
+        const o = &records[e]
+        if o.*.state == State.held && o.*.controller == plan.*.controller {
+            if back {
+                o.*.state = State.shown
+            } else {
+                refuse(o, "the output's state is not known after a change that failed")
+                o.*.state = State.off
+            }
+        }
+        e += 1
+    }
+}
+
+// The monitor on the output that shows `controller`'s picture, as the
+// display's driver knows it now: on connector `connector`; `gone`: its
+// hot plug line is low; `bytes`: its EDID as read (none: not read yet).
+// A monitor that went takes its node with it; one whose EDID is there
+// gets sound, or the reason why not, once.
+pub fn monitor(controller: usize, connector: usize, gone: bool, bytes: []const u8) -> void {
+    if !begun { return }
+    var e: usize = 0
+    while e < records.length {
+        const o = &records[e]
+        if o.*.state != State.off && o.*.state != State.held && o.*.controller == controller {
+            o.*.connector = connector
+            if gone {
+                if hasSound(o) { quiet(o) }
+                o.*.state = State.shown
+            } else if o.*.state == State.shown && bytes.length != 0 {
+                start(o, bytes)
+            }
+        }
+        e += 1
+    }
+}
+
+// The timer's tick: the HD Audio driver asked again where it did not
+// answer yet.
+pub fn tick() -> void {
+    if !begun { return }
+    var e: usize = 0
+    while e < records.length {
+        if records[e].state == State.asking { ask(&records[e]) }
+        e += 1
+    }
+}
