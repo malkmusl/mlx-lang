@@ -3168,6 +3168,11 @@ Not there: recording (no microphone, no line in), PulseAudio's socket for
 foreign programs, USB Audio 2.0 cards, more than two channels, and
 compressed sound over HDMI or DisplayPort.
 
+While the kernel writes much to a serial port (`cat /devices/klog` on a
+serial console) it does nothing else, and sound that plays then may
+crackle: the kernel's log says "not served for N ms". That is the serial
+port's doing and not the sound driver's.
+
 tools/check_brix_audio.sh plays through every driver QEMU has a device
 for and through resonance in a session, and reads back what QEMU's sound
 card wrote down. The Radeon's sound has no device in QEMU:

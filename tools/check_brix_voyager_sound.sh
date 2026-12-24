@@ -441,6 +441,7 @@ part_native() {
     # nothing. (The kernel keeps the first 256 KiB of a boot and drops what
     # comes after them: LOG_CAPACITY, projects/brix/kernel/console.mlx.)
     grep -q '^brixOS: kernel at ' "$work/klog.txt" || { seen="/devices/klog is not the kernel's log from its beginning: $(head -n 2 "$work/klog.txt" | joined)"; return 1; }
+    (( $(stat -c %s "$work/klog.txt") < 250000 )) || { seen="the kernel's log is full (256 KiB): what came after says nothing"; return 1; }
     if grep -E '^linux call: (voyager|resonance|mlx-audio) ' "$work/klog.txt" > "$work/calls.txt"; then
         seen="$(wc -l < "$work/calls.txt") calls of the Linux layer, the first: $(head -n 2 "$work/calls.txt" | cut -c1-160 | joined)"
         return 1

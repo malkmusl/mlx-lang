@@ -7,9 +7,7 @@
 #
 #   tools/check_brix_audio.sh [PHASE ...] [compiler]
 #
-# Without a phase, every phase that is written runs, and one that is not
-# is named: "skip PHASE: not written yet". A phase named that is not
-# written says "PHASE: not written yet" and the script exits 2. Exit 0
+# Without a phase, every phase runs. Exit 0
 # when all that ran passed, 1 with a line "FAIL ..." and the serial line's
 # last 40 lines at the first thing that did not. What this machine or this
 # tree lacks for a phase is said, "skip PHASE: ...", and the phase passes
@@ -74,7 +72,7 @@
 # on the console) and so shows what that image holds.
 #
 # How a phase is added: write its function, `phase_NAME` (a `-` in the
-# name is a `_` in the function's), in place of its stub below. In it:
+# name is a `_` in the function's), and name it in `phases`. In it:
 #
 # - `build_image` first: the kernel, the shell (flux), sound-tone and a few
 #   coreutils as $work/brix.img, built once for all phases. A program a
@@ -347,16 +345,7 @@ wait_for_log() {
     done
 }
 
-# A phase's stub: it did not run.
 written=1
-not_written() {
-    if (( named )); then
-        echo "$1: not written yet"
-        exit 2
-    fi
-    echo "skip $1: not written yet"
-    written=0
-}
 # A phase that cannot run here ($2: what it lacks): it did not run.
 skipped() {
     echo "skip $1: $2"
@@ -924,9 +913,13 @@ phase_voyager() {
         skipped voyager "no boot image with Voyager.app ($built: ./mlx build brix)"
         return 0
     fi
-    # (The serial line `fail` prints would be the phase's before.)
+    # (The serial line `fail` prints is that check's, not the phase's
+    # before.)
     rm -f "$work/serial.txt"
-    tools/check_brix_voyager_sound.sh | tee "$work/voyager" || fail "voyager: tools/check_brix_voyager_sound.sh did not pass: its lines above say where"
+    if ! tools/check_brix_voyager_sound.sh --keep "$work/voyager-kept" | tee "$work/voyager"; then
+        if [[ -f $work/voyager-kept/serial.txt ]]; then cp "$work/voyager-kept/serial.txt" "$work/serial.txt"; fi
+        fail "voyager: tools/check_brix_voyager_sound.sh did not pass: its lines above say where"
+    fi
     reason=$(sed -n 's/^skip: //p' "$work/voyager")
     [[ -z $reason ]] || skipped voyager "$reason"
 }
