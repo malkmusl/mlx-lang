@@ -3151,15 +3151,31 @@ and the driver):
 Programs do not open the nodes themselves: MLX Audio does
 (projects/desktop/audio, `resonance`), which the bus of a person's
 session starts with the session. It takes the monitor's output, else the
-first there is, mixes what the programs play, and takes the next output
-when one goes. In a terminal of the desktop:
+first there is, and mixes what the programs play. In a terminal of the
+desktop:
 
     mlx-audio status             which outputs there are ("device = p",
-                                 the output, its name), which is chosen,
-                                 underruns
+                                 the output, its name), which is chosen
+                                 ("output"), which plays ("playing",
+                                 also when auto chose it), underruns
     mlx-audio tone 440 2         two seconds of a tone, no file needed
     mlx-audio play FILE.wav
     mlx-audio output brix:1      that output from now on; auto: by itself
+
+When an output goes (the monitor off, the card pulled out) and comes
+back:
+
+- by itself (`auto`), the sound goes on on the next output there is, and
+  returns to the monitor within about two seconds of its coming back.
+  The same for the output that was chosen last time and was not there
+  when the session started. One that is there but held by another program
+  is left alone: what plays goes on until it is free.
+- chosen by hand, the output is waited for: the programs play on, to
+  nobody (`output-problem = missing` in the status), until it is there
+  again, under whatever number. No other output is taken for it; choosing
+  another, or `auto`, ends the waiting.
+
+The top bar and Settings name the output that plays beside "Automatic".
 
 `sound-tone N HZ MS` plays a tone into /devices/sound/N without any of
 that, while nobody holds the output (a session's resonance does).
