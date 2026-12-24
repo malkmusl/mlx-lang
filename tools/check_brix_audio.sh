@@ -713,6 +713,18 @@ log_in() {
     monitor "sendkey b" "sendkey r" "sendkey i" "sendkey x" "sendkey ret"
     wait_for 'login: session started$'
     wait_for 'kepler: logging to /users/brix/'
+    # (The desktop's programs come to the session's bus, whose lines are
+    # on the console: a command typed meanwhile has them in the middle of
+    # what it prints. They are given 20 s; a session whose bus logs
+    # elsewhere says nothing here, which is no failure.)
+    local program
+    tries=0
+    for program in launch orbit horizon; do
+        until output | grep -q "ipc: live: $program ([0-9]*) registered"; do
+            (( tries++ < 100 )) || return 0
+            sleep 0.2
+        done
+    done
 }
 
 # The session's bus, for the part $1: the person's own, at
