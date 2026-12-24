@@ -346,10 +346,23 @@ session_bus_pid=
 session_bus() {
     # (Not anchored: the serial shell's prompt may stand before a line.)
     wait_for "ipc: listening at unix:path=$runtime/bus\$" "$1"
+    # The desktop's programs are on it: what the bus said since then. All
+    # four are waited for before anything is typed: what the serial shell
+    # writes meanwhile may fall into a line of the bus's, which then never
+    # comes whole.
+    local tries=0 program
+    for program in kepler orbit horizon launch; do
+        until output | awk -v bus="ipc: listening at unix:path=$runtime/bus" 'index($0, bus) { said = "" } { said = said $0 "\n" } END { printf "%s", said }' > "$work/said" &&
+            grep -a -q "ipc: live: $program ([0-9]*) registered\$" "$work/said"; do
+            (( ++tries < 300 )) || fail "$program did not come to the session's bus: $(grep -a 'ipc: live: ' "$work/said" | paste -s -d '|')"
+            sleep 0.1
+        done
+    done
     # The bus is the person's, started by sentinel; the session's program
     # is the bus's child (synapse --run kepler), and the dock, the top bar
     # and the launcher are that one's.
-    local sentinel bus="" compositor="" program pid tries=0 registered=()
+    local sentinel bus="" compositor="" pid registered=()
+    tries=0
     while true; do
         run ps
         sentinel=$(sed -n 's/^process \([0-9]*\) of [0-9]*, user 0: sentinel$/\1/p' "$work/out")
@@ -371,8 +384,10 @@ session_bus() {
     # Its node, in the person's runtime directory and theirs.
     run "ls -l $runtime/bus"
     grep -q "^s.* brix brix .* $runtime/bus\$" "$work/out" || fail "$runtime/bus is not there as brix's: $(paste -s -d '|' "$work/out")"
-    # The desktop's programs are on it.
-    for program in "${registered[@]}"; do wait_for "ipc: live: $program registered\$"; done
+    # And it is they whom the bus registered: the same processes.
+    for program in "${registered[@]}"; do
+        grep -a -q "ipc: live: $program registered\$" "$work/said" || fail "the bus registered another process than $program: $(grep -a 'ipc: live: ' "$work/said" | paste -s -d '|')"
+    done
 }
 # What the launcher starts in the session has the bus's address: Super
 # opens the launcher, "environment" and Enter start the app that prints
@@ -519,7 +534,7 @@ echo "ok   $sound_service starts with the session once the system has its servic
 # No call of the kernel's Linux layer on the way (the kernel's log names
 # each: "linux call: PROGRAM ...").
 run "cat /devices/klog"
-grep -q '^brixOS: kernel at ' "$work/out" || fail "the kernel's log was not read: $(to_end head -n 2 < "$work/out" | paste -s -d '|')"
+grep -q '^brixOS: kernel at ' "$work/out" || fail "the kernel's log was not read: $(head -n 2 "$work/out" | paste -s -d '|')"
 if grep -E '^linux call: (sentinel|synapse|kepler) ' "$work/out" > "$work/linux_calls"; then
     fail "the login, a session's bus or its compositor used the Linux layer: $(sort -u "$work/linux_calls" | to_end head -n 5 | paste -s -d '|')"
 fi
