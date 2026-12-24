@@ -41,6 +41,10 @@
 #     another is free; auto takes the HDMI output before the USB one, and
 #     what audio.conf kept before both (which stays there when its output
 #     is not, until another is chosen);
+#   - the output chosen is the device, not its number: audio.conf keeps
+#     its kind and name, and it is played to under another number after a
+#     restart and when the outputs went and came back in another order;
+#     --output brix:N is the number; what is no output's number is refused;
 #   - an output is chosen in the bar's sound popup and on control's Sound
 #     page (tests/support/sound_chooser.mlx clicks it there): a sound
 #     card's device and an output of brixOS.
@@ -518,6 +522,15 @@ status_has() {
     done
     echo "ok   $name"
 }
+# kept NAME SPEC: audio.conf's output is SPEC, in one line, the only one.
+kept() {
+    [[ "$(grep "^output" "$XDG_CONFIG_HOME/mlx/audio.conf")" == "output = $2" ]] || fail "$1: audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+    echo "ok   $1"
+}
+# (What is waited for is tried every 2 s.)
+playing_again() {
+    for _ in $(seq 1 40); do [[ "$("$play" status)" == *"output-problem = $line"* ]] && break; sleep 0.1; done
+}
 tab=$'\t'
 line=$'\n'
 
@@ -622,7 +635,7 @@ choose topbar brix:0 brix:0
 choose settings brix:1 brix:1
 "$play" output brix:0 || fail "brix output: choosing an output"
 status_has "brix output: the output chosen" "output = brix:0$line" "output-problem = $line"
-grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+kept "brix output: audio.conf keeps the device chosen, not its number" "brix:usb:USB: Fake card"
 timeout 10 "$play" play "$work/float44.wav" || fail "brix output: playing to the chosen output"
 server_end
 server
@@ -633,7 +646,7 @@ server
 status_has "brix output: what audio.conf kept is not there: auto's choice" "output = auto$line" "output-problem = $line"
 grep -q "^audio: playing to /devices/sound/1 " "$work/audiod.log" || fail "brix output: not the HDMI output: $(cat "$work/audiod.log")"
 "$play" volume 90 || fail "brix output: the volume"
-grep -qx "volume = 90" "$XDG_CONFIG_HOME/mlx/audio.conf" && grep -qx "output = brix:0" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the output kept went from audio.conf with another setting: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+grep -qx "volume = 90" "$XDG_CONFIG_HOME/mlx/audio.conf" && grep -qx "output = brix:usb:USB: Fake card" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the output kept went from audio.conf with another setting: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
 echo "ok   brix output: another setting saved meanwhile leaves the output chosen in audio.conf"
 "$play" output auto || fail "brix output: choosing auto"
 grep -qx "output = auto" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: auto chosen is not kept: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
@@ -665,4 +678,168 @@ node_end "$usb_pid"
 ! grep -q "held" "$work/brixother.log" || fail "brix output: auto took the USB output while the HDMI one was held: $(cat "$work/brixother.log")"
 heard "brix output: and played to, the free USB output never" "$work/brixheld.wav" 440 2000
 rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
+
+# The output chosen is the device: two monitors whose numbers are swapped
+# between two starts of the server, then while it runs. (auto would take
+# the lower number each time; the one not chosen is never held.)
+one=(--kind hdmi --name "HDMI: DELL U2720Q")
+other=(--kind displayport --name "DisplayPort: DELL U2720Q")
+node 0 swap1one "${one[@]}"
+one_pid=$node_pid
+node 1 swap1other "${other[@]}"
+other_pid=$node_pid
+server --output null
+"$play" output brix:1 || fail "brix output: choosing the second monitor"
+status_has "brix output: the second monitor chosen by its number" "output = brix:1$line" "output-problem = $line"
+kept "brix output: and kept as the device" "brix:displayport:DisplayPort: DELL U2720Q"
+server_end
+node_end "$one_pid"
+node_end "$other_pid"
+node 0 swap2other "${other[@]}"
+other_pid=$node_pid
+node 1 swap2one "${one[@]}"
+one_pid=$node_pid
+server
+status_has "brix output: the numbers swapped between two starts: the monitor chosen, by its new number" "output = brix:0$line" "output-problem = $line"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to the monitor chosen after a restart"
+# Both go, and the other one comes first, at the number the chosen one
+# had: it is not taken. Then the chosen one comes.
+node_end "$one_pid"
+node_end "$other_pid"
+node 0 swap3one "${one[@]}"
+one_pid=$node_pid
+sleep 2.5
+status_has "brix output: both monitors went and the other one came at the number of the chosen one: still waited for" "output-problem = missing$line" "device = p${tab}brix:0${tab}HDMI: DELL U2720Q$line"
+node 1 swap3other "${other[@]}"
+other_pid=$node_pid
+playing_again
+status_has "brix output: the monitor chosen came back at the other number: taken" "output = brix:1$line" "output-problem = $line"
+timeout 10 "$play" play "$work/tone.wav" || fail "brix output: playing to the monitor chosen after both came back"
+kept "brix output: audio.conf keeps it all the while" "brix:displayport:DisplayPort: DELL U2720Q"
+server_end
+# --output brix:N is the number, whatever audio.conf keeps and whichever
+# device is there.
+server --output brix:0
+status_has "brix output: --output brix:0 is the output 0" "output = brix:0$line" "output-problem = $line"
+timeout 10 "$play" play "$work/float44.wav" || fail "brix output: playing to --output brix:0"
+node_end "$one_pid"
+node 0 numbered --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+playing_again
+status_has "brix output: and stays the number when another device comes there" "output = brix:0$line" "output-problem = $line" "device = p${tab}brix:0${tab}USB: Fake card$line"
+grep -q "held" "$work/numbered.log" || fail "brix output: --output brix:0 does not play to the device there now: $(cat "$work/audiod.log")"
+server_end
+node_end "$usb_pid"
+node_end "$other_pid"
+! grep -q "held" "$work/swap2one.log" || fail "brix output: the monitor not chosen was held after a restart: $(cat "$work/swap2one.log")"
+[[ $(grep -c "held" "$work/swap3one.log") -eq 1 ]] || fail "brix output: the monitor not chosen was held while the server ran: $(cat "$work/swap3one.log")"
+heard "brix output: the monitor chosen played what came after the restart" "$work/swap2other.wav" 440 2000
+heard "brix output: the monitor chosen played what came after both came back" "$work/swap3other.wav" 440 2000
+heard "brix output: --output brix:0 played to the output 0" "$work/swap3one.wav" 440 1500
+
+# audio.conf as it was written before (the number): that output at this
+# start, and the file says the device from then on. Not there: the number
+# stays, as a device that is not there does.
+printf 'output = brix:1\nvolume = 70\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+node 0 old0 "${one[@]}"
+one_pid=$node_pid
+node 1 old1 --kind usb --name "USB: Fake card"
+usb_pid=$node_pid
+server
+status_has "brix output: an audio.conf with a number: that output" "output = brix:1$line" "output-problem = $line"
+kept "brix output: and the file says the device from then on" "brix:usb:USB: Fake card"
+grep -qx "volume = 70" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: the volume went when audio.conf got the device: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+
+# What is no output's number is no spec: refused, never kept, from a
+# client, from the command line and in the file.
+for spec in brix:12 brix: brix:8 brix:x "brix:usb:USB: Fake card"; do
+    "$play" output brix:1 || fail "brix output: choosing an output"
+    "$play" output "$spec" || fail "brix output: asking for $spec"
+    "$play" volume 60 || fail "brix output: the volume"
+    [[ "$("$play" status)$line" != *"output = $spec$line"* ]] || fail "brix output: $spec was taken: $("$play" status)"
+    ! grep -qxF "output = $spec" "$XDG_CONFIG_HOME/mlx/audio.conf" || fail "brix output: $spec was kept: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+done
+[[ $(grep -c "^resonance: an output is auto, brix:N" "$work/audiod.log") -eq 5 ]] || fail "brix output: what a client asked for was not refused: $(cat "$work/audiod.log")"
+server_end
+for spec in brix:12 brix: brix:8 brix:x; do
+    status=0
+    MLX_BRIX_SOUND="$work/sound" timeout 5 "$work/resonance" --input none --output "$spec" > "$work/refused.txt" 2>&1 || status=$?
+    [[ $status -ne 0 && $status -ne 124 ]] && grep -q "^resonance: an output is auto, brix:N" "$work/refused.txt" || fail "brix output: --output $spec was not refused ($status): $(cat "$work/refused.txt")"
+done
+printf 'output = brix:12\n' > "$XDG_CONFIG_HOME/mlx/audio.conf"
+server
+status_has "brix output: what is no output's number is refused, by a client and on the command line; in audio.conf it is passed over" "output = auto$line" "output-problem = $line"
+"$play" volume 60 || fail "brix output: the volume"
+kept "brix output: and it does not stay there" "auto"
+
+# Chosen while no output has that number: the device that comes there is
+# the one chosen.
+"$play" output brix:3 || fail "brix output: choosing an output that is not there"
+kept "brix output: a number nothing has is all there is to keep" "brix:3"
+node 3 late "${other[@]}"
+other_pid=$node_pid
+playing_again
+status_has "brix output: taken when a device comes there" "output = brix:3$line" "output-problem = $line"
+kept "brix output: which is the device kept then" "brix:displayport:DisplayPort: DELL U2720Q"
+server_end
+node_end "$one_pid"
+node_end "$usb_pid"
+node_end "$other_pid"
+
+# Two alike: the one chosen while the server runs, the lowest number at
+# the next start. The name is a device's own words: whatever its bytes
+# are, it is one line of the file, and found again.
+odd=$'USB: 100% \xc3\xa4 = #1\n\toutput = null '
+node 1 alike1 --kind usb --name "$odd"
+first=$node_pid
+node 2 alike2 --kind usb --name "$odd"
+second=$node_pid
+node 4 alike4 --kind analog --name "$odd"
+third=$node_pid
+server
+"$play" output brix:2 || fail "brix output: choosing the second of two alike"
+status_has "brix output: the second of two alike chosen: that one" "output = brix:2$line" "output-problem = $line"
+kept "brix output: a name of any bytes is one line of audio.conf" $'brix:usb:USB: 100%25 \xc3\xa4 = #1%0A%09output = null%20'
+server_end
+server
+status_has "brix output: at the next start the lowest number of the two" "output = brix:1$line" "output-problem = $line"
+"$play" output brix:4 || fail "brix output: choosing the one of another kind"
+server_end
+server
+status_has "brix output: one of the same name and another kind is another device" "output = brix:4$line" "output-problem = $line"
+# (Held by another program it is not gone: it is waited for, though the
+# one like it is free.)
+node_end "$second"
+node 2 alikebusy --kind usb --name "$odd" --busy
+second=$node_pid
+"$play" output brix:2 || fail "brix output: choosing one of two alike that is held"
+sleep 2.5
+status_has "brix output: one of two alike held by another program: waited for, the other one not taken" "output = brix:2$line" "output-problem = busy$line"
+kill -USR1 "$second"
+playing_again
+status_has "brix output: and taken once it is free" "output = brix:2$line" "output-problem = $line"
+server_end
+node_end "$first"
+node_end "$second"
+node_end "$third"
+rm -f "$XDG_CONFIG_HOME/mlx/audio.conf"
+
+# An output that is there and cannot be played to is not said to be missing.
+node 0 unsuited --bits 8
+server --output brix:0
+status_has "brix output: an output of 8 bits: playing to nobody" "output = brix:0$line" "output-problem = failed$line"
+grep -q "^audio: playing to nobody: the sound output is there but cannot be used; trying again every 2 s$" "$work/audiod.log" || fail "brix output: an output that cannot be played to: $(cat "$work/audiod.log")"
+echo "ok   brix output: and the log says that it is there"
+server_end
+node_end "$node_pid"
+server --output brix:0
+grep -q "^audio: playing to nobody: no sound output; trying again every 2 s$" "$work/audiod.log" || fail "brix output: no output: $(cat "$work/audiod.log")"
+echo "ok   brix output: one that is not there is said not to be"
+node 0 given --kind usb --name "USB: Fake card"
+playing_again
+status_has "brix output: --output's is taken when a device comes there" "output = brix:0$line" "output-problem = $line"
+[[ ! -e "$XDG_CONFIG_HOME/mlx/audio.conf" ]] || fail "brix output: --output alone was written to audio.conf: $(cat "$XDG_CONFIG_HOME/mlx/audio.conf")"
+echo "ok   brix output: and audio.conf is not written for it"
+server_end
+node_end "$node_pid"
 echo "all MLX Audio checks passed"
