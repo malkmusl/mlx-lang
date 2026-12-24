@@ -1,0 +1,817 @@
+// The Radeon's audio on an HDMI or a DisplayPort output (DCE 11.2: the RX
+// 580), as steps added to a plan of writes (gpu_mode.mlx's Builder): what
+// the card's display side has to be told so that the sound its HD Audio
+// function plays (the card's PCI function 1, the kernel's HD Audio
+// driver's) leaves with the picture. Nothing here touches the card: a
+// plan is made, and gpu_set.mlx or its caller carries it out.
+//
+// The writes are Linux 6.6's display core's, each group named by its
+// function (drivers/gpu/drm/amd/display/dc/; "dce_audio.c" is dce/dce_
+// audio.c, "dce_stream_encoder.c" dce/dce_stream_encoder.c), and so is
+// their order (dce110/dce110_hw_sequencer.c: dce110_setup_audio_dto,
+// apply_single_controller_ctx_to_hw, dce110_enable_audio_stream; link/
+// hwss/link_hwss_dio.c: setup_dio_audio_output, enable_dio_audio_packet):
+//
+//   the card's audio clock (`planDto`):
+//        dce_aud_wall_dto_setup        the audio clock (a DTO) from the
+//                                      pixel clock, or from the
+//                                      DisplayPort reference clock
+//   on (`planEnable`):
+//        HDMI: dce110_se_hdmi_audio_setup  the info frames' block's audio
+//                                      clock, the audio packets a line
+//                                      holds, N and CTS of the audio clock
+//                                      packets, the channel status, the
+//                                      endpoint the front end listens to,
+//                                      the channels
+//        DisplayPort: dce110_se_dp_audio_setup  the last two of those
+//        dce_aud_az_configure          the endpoint told the monitor: its
+//                                      speakers, its audio descriptors,
+//                                      its name (what the HD Audio side
+//                                      reads as the pin's ELD)
+//        HDMI: the audio info frame sent (the three writes of dce110_
+//              stream_encoder_hdmi_set_stream_attribute that "belong to
+//              audio" and that gpu_mode.mlx's mode set leaves out)
+//        dce_aud_az_enable             the endpoint enabled
+//        DisplayPort: dce110_se_dp_audio_enable  the audio clock, the
+//                                      time stamps, the secondary packets
+//        dce110_se_audio_mute_control(false)  the samples sent: last
+//   off (`planDisable`):
+//        dce110_se_audio_mute_control(true)
+//        DisplayPort: dce110_se_disable_dp_audio
+//        dce_aud_az_disable
+//        HDMI: gpu_mode.mlx's `packetsOff` (the audio info frame)
+//
+// The endpoints' registers (AZALIA_F0_CODEC_PIN_CONTROL_...) are reached
+// through two words an endpoint, AZALIA_F0_CODEC_ENDPOINT_INDEX and
+// _DATA (dce_audio.c:55-84): every write of the data word here has the
+// index's write before it, as Linux's AZ_REG_WRITE has.
+//
+// Where this is not Linux, and why:
+// - Linux spreads these over a mode set (the DTO before the controllers,
+//   the endpoint's descriptors before the timing, the enabling after the
+//   stream is unblanked). Here they are one run of steps for an output
+//   whose picture already runs, in the same order.
+// - The audio clock is the card's, not an output's, and `planDto` is
+//   Linux's way with it (dce110_setup_audio_dto, dce110_hw_sequencer.c:
+//   2143-2228): whoever turns sound on and off plans it once whenever the
+//   outputs with sound change, for the first HDMI output with sound, else
+//   for the first DisplayPort one, and writes nothing for it when the
+//   last one goes. Linux does that inside every mode set; here it is
+//   done when an output's sound comes or goes, which is when the answer
+//   can change.
+// - A field Linux writes with REG_UPDATE (read, set, write) is a `live`
+//   step, which gpu_set.mlx carries out the same way at that moment; so
+//   is a field of an endpoint's register (Linux reads the data word after
+//   writing the index once more: one index write here, not two).
+// - Linux turns the info frames' block's audio clock off when HDMI audio
+//   ends (dce110_se_hdmi_audio_disable). It stays on here: the AVI info
+//   frame is made with the same clock (gpu_mode.mlx's `hdmiFrame`), and
+//   audio never costs the picture.
+// - dce110_se_disable_dp_audio clears the secondary packets' stream
+//   enable and sets it again when another packet is still on. Here it is
+//   cleared only when no other is on (a gated step): the same end, the
+//   stream never off in between.
+// - The DisplayPort reference clock is dce_get_dp_ref_freq_khz's (the
+//   generator's clock over DENTIST_DPREFCLK_WDIVIDER's divider) without
+//   dce_adjust_dp_ref_freq_for_ss: the spread's percentage is in the
+//   ROM's tables, which no plan reads yet.
+// - Linux gives no endpoint to a monitor without audio descriptors; this
+//   also refuses an endpoint the card has not, and a blanking with no
+//   room for a packet (where Linux's unsigned arithmetic wraps), and
+//   holds the packets a line to the five bits their field has. What the
+//   kernel plays (48000 Hz, two channels, 16 bits) is no reason to
+//   refuse: a monitor that takes sound takes that, whatever its
+//   descriptors list, and Linux gives every such monitor its endpoint.
+// - The endpoints are six (`ENDPOINTS`), the RX 580's, where Linux reads
+//   their number from the card's kind and its straps (dce112_resource.c's
+//   num_audio, dc_resource.c's update_num_audio): a Polaris 11 or 12
+//   has five, and this would plan for a sixth it has not.
+// - The picture's and the sound's delay (the endpoint's lip sync words)
+//   are written 0. Linux writes the monitor's latency there when its
+//   EDID gives one (dce_audio.c:698-712: video_latency and audio_latency
+//   of the HDMI block); edid.mlx does not read it.
+// - The audio info frame's bytes (AFMT_AUDIO_INFO0 and 1) are not written:
+//   Linux 6.6 writes neither, and no number of theirs has a line of Linux
+//   behind it.
+//
+// The way back: every step of an endpoint's index and data is `transient`
+// (the data word is many registers by one number, so "what the firmware
+// had" by register number would be wrong); audio's way back is
+// `planDisable`.
+//
+// Carrying a plan out: a step's `mask` names the bits written (a `live`
+// step's) and the bits that what is read back is held against, as in
+// every step of gpu_mode.mlx's, and gpu_set.mlx ends a change on a
+// difference. For these steps a difference must not decide: Linux writes
+// these words and holds nothing it reads against what it wrote; it only
+// ever writes AFMT_60958_CS_UPDATE and AFMT_AUDIO_INFO_UPDATE as 1 (such
+// a bit may clear itself, as gpu_mode.mlx says of DIG_START), and an
+// endpoint's data word answers for whatever its index holds. Whoever
+// carries the plan out writes every step and says a difference in the
+// log; the masks are kept whole for that.
+const mode = @import("./gpu_mode.mlx")
+const edid = @import("./edid.mlx")
+
+pub const Wire = enum(u8) { hdmi, displayport }
+
+// Why `planEnable` plans no sound for an output.
+pub const Refusal = enum(u8) {
+    // It did plan it.
+    none,
+    // The monitor's EDID names no audio descriptor, or no speaker.
+    no_sound,
+    // HDMI: the card's straps do not allow HDMI audio.
+    straps,
+    // The card has no endpoint of that number.
+    no_endpoint,
+    // The pixel clock is not known (0).
+    no_clock,
+    // HDMI: the timing's blanking has no room for an audio packet.
+    no_room,
+    // The steps do not fit into the plan's room.
+    too_long
+}
+
+// A refusal's words for the log (after "gpu: no sound on OUTPUT: ").
+pub fn refusalText(why: Refusal) -> []const u8 {
+    return match why {
+        Refusal.none => "",
+        Refusal.no_sound => "the monitor takes no sound",
+        Refusal.straps => "the card's straps do not allow HDMI sound",
+        Refusal.no_endpoint => "the card has no such audio endpoint",
+        Refusal.no_clock => "the pixel clock is not known",
+        Refusal.no_room => "the blanking has no room for an audio packet",
+        Refusal.too_long => "its writes are more than a plan holds",
+    }
+}
+
+// N and CTS of an HDMI audio clock packet.
+pub const Acr = struct { n: u32, cts: u32 }
+
+// ---- Registers and fields: asic_reg/dce/dce_11_2_d.h and dce_11_2_sh_
+// mask.h, by their names there (tools/check_gpu_registers.py holds each).
+
+// The audio DTOs (not in a block).
+const DCCG_AUDIO_DTO_SOURCE: usize = 0x16B
+const DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO0_SOURCE_SEL: usize = 0x7
+const DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO_SEL: usize = 0x30
+const DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO2_USE_512FBR_DTO: usize = 0x100000
+const DCCG_AUDIO_DTO0_PHASE: usize = 0x16C
+const DCCG_AUDIO_DTO0_PHASE__DCCG_AUDIO_DTO0_PHASE: usize = 0xFFFFFFFF
+const DCCG_AUDIO_DTO0_MODULE: usize = 0x16D
+const DCCG_AUDIO_DTO0_MODULE__DCCG_AUDIO_DTO0_MODULE: usize = 0xFFFFFFFF
+const DCCG_AUDIO_DTO1_PHASE: usize = 0x16E
+const DCCG_AUDIO_DTO1_PHASE__DCCG_AUDIO_DTO1_PHASE: usize = 0xFFFFFFFF
+const DCCG_AUDIO_DTO1_MODULE: usize = 0x16F
+const DCCG_AUDIO_DTO1_MODULE__DCCG_AUDIO_DTO1_MODULE: usize = 0xFFFFFFFF
+
+// An endpoint's index and data words: endpoint 0's; one pair an endpoint
+// (AZF0ENDPOINT0_ to 7_ in the header), `ENDPOINT_STEP` apart. The card
+// has six endpoints (dce112/dce112_resource.c: polaris_10_resource_cap's
+// num_audio; a Polaris 11 or 12 has five).
+const AZALIA_F0_CODEC_ENDPOINT_INDEX: usize = 0x17A8
+const AZALIA_F0_CODEC_ENDPOINT_INDEX__AZALIA_ENDPOINT_REG_INDEX: usize = 0x3FFF
+const AZALIA_F0_CODEC_ENDPOINT_DATA: usize = 0x17A9
+const AZALIA_F0_CODEC_ENDPOINT_DATA__AZALIA_ENDPOINT_REG_DATA: usize = 0xFFFFFFFF
+const ENDPOINT_STEP: usize = 4
+pub const ENDPOINTS: usize = 6
+// The codec's stream formats (one word for all endpoints).
+const AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS: usize = 0x182E
+const AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS__AZALIA_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS: usize = 0xFFFFFFFF
+
+// An endpoint's registers, by index (the header's ix names; dce_audio.c
+// is built with asic_reg/dce/dce_11_0_d.h and its masks for every DCE,
+// and ACP_DATA is in that header alone).
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER: usize = 0x25
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__SPEAKER_ALLOCATION: usize = 0x7F
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__HDMI_CONNECTION: usize = 0x10000
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__DP_CONNECTION: usize = 0x20000
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__EXTRA_CONNECTION_INFO: usize = 0xFC0000
+const AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__LFE_PLAYBACK_LEVEL: usize = 0x3000000
+const AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA: usize = 0x27
+const AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA__SUPPORTS_AI: usize = 0x40
+const AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0: usize = 0x28
+const AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__MAX_CHANNELS: usize = 0x7
+const AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES: usize = 0xFF00
+const AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__DESCRIPTOR_BYTE_2: usize = 0xFF0000
+const AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES_STEREO: usize = 0xFF000000
+const AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC: usize = 0x37
+const AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC__VIDEO_LIPSYNC: usize = 0xFF
+const AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC__AUDIO_LIPSYNC: usize = 0xFF00
+const AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_HBR: usize = 0x38
+const AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_HBR__HBR_CAPABLE: usize = 0x1
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0: usize = 0x3A
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__MANUFACTURER_ID: usize = 0xFFFF
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__PRODUCT_ID: usize = 0xFFFF0000
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO1: usize = 0x3B
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO1__SINK_DESCRIPTION_LEN: usize = 0xFF
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO2: usize = 0x3C
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO2__PORT_ID0: usize = 0xFFFFFFFF
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO3: usize = 0x3D
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO3__PORT_ID1: usize = 0xFFFFFFFF
+// SINK_INFO4 to 8: the name, a character in each eight bits from the
+// lowest (DESCRIPTION0 to 17; the last word has two).
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4: usize = 0x3E
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8: usize = 0x42
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8__DESCRIPTION16: usize = 0xFF
+const AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8__DESCRIPTION17: usize = 0xFF00
+const AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL: usize = 0x54
+const AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__CLOCK_GATING_DISABLE: usize = 0x1
+const AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__AUDIO_ENABLED: usize = 0x80000000
+
+// In an encoder's block: a front end's audio words (gpu_mode.mlx has
+// HDMI_ACR_PACKET_CONTROL, HDMI_INFOFRAME_CONTROL0 and 1, AFMT_AUDIO_
+// PACKET_CONTROL and AFMT_CNTL).
+const HDMI_AUDIO_PACKET_CONTROL: usize = 0x0B
+const HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_DELAY_EN: usize = 0x30
+const HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_PACKETS_PER_LINE: usize = 0x1F0000
+const HDMI_ACR_PACKET_CONTROL__HDMI_ACR_SOURCE: usize = 0x100
+const HDMI_ACR_PACKET_CONTROL__HDMI_ACR_AUTO_SEND: usize = 0x1000
+const HDMI_ACR_PACKET_CONTROL__HDMI_ACR_AUDIO_PRIORITY: usize = 0x80000000
+const HDMI_INFOFRAME_CONTROL1__HDMI_AUDIO_INFO_LINE: usize = 0x3F00
+const AFMT_AUDIO_PACKET_CONTROL2: usize = 0x14
+const AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_LAYOUT_OVRD: usize = 0x1
+const AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_CHANNEL_ENABLE: usize = 0xFF00
+const AFMT_AUDIO_PACKET_CONTROL2__AFMT_60958_OSF_OVRD: usize = 0x10000000
+const HDMI_ACR_32_0: usize = 0x2E
+const HDMI_ACR_32_0__HDMI_ACR_CTS_32: usize = 0xFFFFF000
+const HDMI_ACR_32_1: usize = 0x2F
+const HDMI_ACR_32_1__HDMI_ACR_N_32: usize = 0xFFFFF
+const HDMI_ACR_44_0: usize = 0x30
+const HDMI_ACR_44_0__HDMI_ACR_CTS_44: usize = 0xFFFFF000
+const HDMI_ACR_44_1: usize = 0x31
+const HDMI_ACR_44_1__HDMI_ACR_N_44: usize = 0xFFFFF
+const HDMI_ACR_48_0: usize = 0x32
+const HDMI_ACR_48_0__HDMI_ACR_CTS_48: usize = 0xFFFFF000
+const HDMI_ACR_48_1: usize = 0x33
+const HDMI_ACR_48_1__HDMI_ACR_N_48: usize = 0xFFFFF
+const AFMT_60958_0: usize = 0x38
+const AFMT_60958_0__AFMT_60958_CS_CHANNEL_NUMBER_L: usize = 0xF00000
+const AFMT_60958_0__AFMT_60958_CS_CLOCK_ACCURACY: usize = 0x30000000
+const AFMT_60958_1: usize = 0x39
+const AFMT_60958_1__AFMT_60958_CS_CHANNEL_NUMBER_R: usize = 0xF00000
+const AFMT_60958_2: usize = 0x3F
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_2: usize = 0xF
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_3: usize = 0xF0
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_4: usize = 0xF00
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_5: usize = 0xF000
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_6: usize = 0xF0000
+const AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_7: usize = 0xF00000
+const AFMT_AUDIO_PACKET_CONTROL__AFMT_60958_CS_UPDATE: usize = 0x4000000
+const AFMT_INFOFRAME_CONTROL0: usize = 0x44
+const AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE: usize = 0x80
+const AFMT_AUDIO_SRC_CONTROL: usize = 0x45
+const AFMT_AUDIO_SRC_CONTROL__AFMT_AUDIO_SRC_SELECT: usize = 0x7
+const DP_SEC_CNTL: usize = 0xC3
+const DP_SEC_CNTL__DP_SEC_STREAM_ENABLE: usize = 0x1
+const DP_SEC_CNTL__DP_SEC_ASP_ENABLE: usize = 0x10
+const DP_SEC_CNTL__DP_SEC_ATP_ENABLE: usize = 0x100
+const DP_SEC_CNTL__DP_SEC_AIP_ENABLE: usize = 0x1000
+const DP_SEC_CNTL__DP_SEC_ACM_ENABLE: usize = 0x10000
+const DP_SEC_AUD_N: usize = 0xC9
+const DP_SEC_AUD_N__DP_SEC_AUD_N: usize = 0xFFFFFF
+const DP_SEC_TIMESTAMP: usize = 0xCD
+const DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE: usize = 0x1
+
+// ---- Linux's values, each from the line named.
+
+// The audio DTO's phase: 24 MHz in 100 Hz (dce_audio.c:754-755 and 778,
+// "24 * 10000").
+const AUDIO_DTO_PHASE: usize = 240000
+// dce_stream_encoder.c:1042-1043.
+const DP_SEC_AUD_N_DEFAULT: usize = 0x8000
+const DP_SEC_TIMESTAMP_MODE_AUTO_CALC: usize = 1
+// The line of the blanking the audio info frame is sent in (dce_stream_
+// encoder.c:642-643: VBI_LINE_0 + 2).
+const AUDIO_INFO_LINE: usize = 2
+// What of a line's blanking is not the audio packets' (calc_max_audio_
+// packets_per_line, dce_stream_encoder.c:1150-1169, and check_audio_
+// bandwidth_hdmi, dce_audio.c:160-175): 58 pixels "for other HDMI
+// features", 16 for the control period; a packet is 32 pixels.
+const BLANKING_OTHER: usize = 58
+const BLANKING_CONTROL: usize = 16
+const PACKET_PIXELS: usize = 32
+// The channel numbers of the channel status (dce_stream_encoder.c:1323-
+// 1338): left 1, right 2, then 3 to 8.
+const CHANNEL_NUMBER_L: usize = 1
+const CHANNEL_NUMBER_R: usize = 2
+// The codec's stream formats for a monitor that takes AC-3 (dce_audio.c:
+// 576-579).
+const STREAM_FORMATS_AC3: usize = 0x05
+// The formats' codes (dc/dc_types.h: enum audio_format_code): the
+// descriptors are written for the codes 1 to 14 but two.
+const AUDIO_FORMAT_CODE_LINEARPCM: usize = 1
+const AUDIO_FORMAT_CODE_AC3: usize = 2
+const AUDIO_FORMAT_CODE_1BITAUDIO: usize = 9
+const AUDIO_FORMAT_CODE_DST: usize = 13
+const AUDIO_FORMAT_CODE_COUNT: usize = 14
+// The name's characters the endpoint holds at most (display/include/
+// audio_types.h: MAX_HW_AUDIO_INFO_DISPLAY_NAME_SIZE_IN_CHARS).
+const NAME_MOST: usize = 18
+// Samples a second (for eight channels) below which a rate has no room
+// in an HDMI timing's blanking (dce_audio.c:205-212).
+const ROOM_88_2: usize = 88200
+const ROOM_96: usize = 96000
+const ROOM_176_4: usize = 176400
+const ROOM_192: usize = 192000
+// For more than two channels, a timing of 576 lines at most holds only
+// the lower rates: up to a clock of 27 MHz, and of 54 MHz (in 100 Hz;
+// dce_audio.c:139-158, "HDMI spec 1.3 Table 7.5").
+const TABLE_CLOCK_LOW: usize = 270000
+const TABLE_CLOCK_HIGH: usize = 540000
+const TABLE_LINES: usize = 576
+// The rates' bits in a descriptor's second byte (dc/dc_types.h: union
+// audio_sample_rates): 32, 44.1, 48, 88.2, 96, 176.4, 192 kHz from bit 0.
+const RATES = [_]usize{ 32000, 44100, 48000, 88200, 96000, 176400, 192000 }
+
+// N and CTS by the pixel clock (dce_stream_encoder.c:1061-1078, audio_
+// clock_info_table, eight bits a colour): the clock in 10 kHz, then N and
+// CTS for 32 kHz, for 44.1 kHz and for 48 kHz.
+const ACR_ROW: usize = 7
+const ACR_TABLE = [_]usize{
+    2517, 4576, 28125, 7007, 31250, 6864, 28125,
+    2518, 4576, 28125, 7007, 31250, 6864, 28125,
+    2520, 4096, 25200, 6272, 28000, 6144, 25200,
+    2700, 4096, 27000, 6272, 30000, 6144, 27000,
+    2702, 4096, 27027, 6272, 30030, 6144, 27027,
+    2703, 4096, 27027, 6272, 30030, 6144, 27027,
+    5400, 4096, 54000, 6272, 60000, 6144, 54000,
+    5405, 4096, 54054, 6272, 60060, 6144, 54054,
+    7417, 11648, 210937, 17836, 234375, 11648, 140625,
+    7425, 4096, 74250, 6272, 82500, 6144, 74250,
+    14835, 11648, 421875, 8918, 234375, 5824, 140625,
+    14850, 4096, 148500, 6272, 165000, 6144, 148500,
+    29670, 5824, 421875, 4459, 234375, 5824, 281250,
+    29700, 3072, 222750, 4704, 247500, 5120, 247500,
+    59340, 5824, 843750, 8918, 937500, 5824, 562500,
+    59400, 3072, 445500, 9408, 990000, 6144, 594000
+}
+// For a clock that is not in the table (get_audio_clock_info, dce_stream_
+// encoder.c:1219-1229): these N, and the clock in kHz as CTS.
+const ACR_N_32: usize = 4096
+const ACR_N_44: usize = 6272
+const ACR_N_48: usize = 6144
+
+// ---- Arithmetic.
+
+// A register's 32 bits.
+const WORD: usize = 0xFFFFFFFF
+
+// A field's lowest bit, and a value put into a field.
+fn low(mask: usize) -> usize { return mask & ~(mask << 1) }
+fn into(mask: usize, value: usize) -> usize { return (value * low(mask)) & mask }
+
+// N and CTS for 32, 44.1 and 48 kHz at a pixel clock (get_audio_clock_
+// info, dce_stream_encoder.c:1171-1230: the clock in 10 kHz looked up,
+// the search over at the first larger one).
+const AcrAll = struct { n: [3]usize, cts: [3]usize }
+
+fn acrAll(clock: usize) -> AcrAll {
+    const tens = clock / 10
+    var at: usize = 0
+    while at + ACR_ROW <= ACR_TABLE.length {
+        if ACR_TABLE[at] > tens { break }
+        if ACR_TABLE[at] == tens { return AcrAll.{ .n = [_]usize{ ACR_TABLE[at + 1], ACR_TABLE[at + 3], ACR_TABLE[at + 5] }, .cts = [_]usize{ ACR_TABLE[at + 2], ACR_TABLE[at + 4], ACR_TABLE[at + 6] } } }
+        at += ACR_ROW
+    }
+    return AcrAll.{ .n = [_]usize{ ACR_N_32, ACR_N_44, ACR_N_48 }, .cts = [_]usize{ clock, clock, clock } }
+}
+
+// N and CTS of the audio clock packets for sound of `rate` samples a
+// second at a pixel clock in kHz; neither (0, 0) for a rate the packets
+// have no words for (they have them for 32, 44.1 and 48 kHz).
+pub fn acr(pixelClockKhz: u32, rate: u32) -> Acr {
+    const both = acrAll(@intCast(usize, pixelClockKhz))
+    var which: usize = 3
+    if rate == 32000 { which = 0 }
+    if rate == 44100 { which = 1 }
+    if rate == 48000 { which = 2 }
+    if which == 3 { return Acr.{ .n = 0, .cts = 0 } }
+    return Acr.{ .n = @intCast(u32, both.n[which] & 0xFFFFFFFF), .cts = @intCast(u32, both.cts[which] & 0xFFFFFFFF) }
+}
+
+// The azalia endpoint (and with it the HD Audio codec's pin) an output's
+// sound goes through: the one of its front end's number, which is the
+// one Linux takes when it is free (dc/core/dc_resource.c: find_first_
+// free_audio, called with the stream encoder's id).
+pub fn endpointOf(o: *const mode.Output) -> u8 { return @intCast(u8, o.*.frontEnd & 0xFF) }
+
+// The bits of the rates above `rate` samples a second.
+fn above(rate: usize) -> usize {
+    var bits: usize = 0
+    var k: usize = 0
+    while k < RATES.length {
+        if RATES[k] > rate { bits = bits | (@intCast(usize, 1) << @intCast(u6, k)) }
+        k += 1
+    }
+    return bits
+}
+
+// The rates of `rates` (a descriptor's second byte) that `channels`
+// channels have room for in the blanking of an HDMI timing (check_audio_
+// bandwidth_hdmi, dce_audio.c:124-241; eight bits a colour, no pixel
+// repeated). A DisplayPort link holds every rate (check_audio_bandwidth_
+// dpsst does nothing).
+fn ratesWithRoom(t: *const edid.Timing, clock: usize, channels: usize, rates: usize) -> usize {
+    var to48 = false
+    var to96 = false
+    var to176 = false
+    if channels > 2 {
+        // (HDMI 1.3's table 7.5, as Linux has it; its middle case needs
+        // a repeated pixel, which no timing here has.)
+        if clock * 10 <= TABLE_CLOCK_LOW && t.*.height <= TABLE_LINES && !t.*.interlaced {
+            to48 = true
+        } else if clock * 10 <= TABLE_CLOCK_HIGH && t.*.height <= TABLE_LINES && !t.*.interlaced {
+            to176 = true
+        }
+    }
+    const blank = t.*.hTotal - t.*.width - BLANKING_OTHER - BLANKING_CONTROL
+    const refresh = clock * 1000 / (t.*.hTotal * t.*.vTotal)
+    const samples = blank * 10 / PACKET_PIXELS * t.*.height * refresh / 10
+    var to88 = false
+    if samples < ROOM_88_2 {
+        to48 = true
+    } else if samples < ROOM_96 {
+        to88 = true
+    } else if samples < ROOM_176_4 {
+        to96 = true
+    } else if samples < ROOM_192 {
+        to176 = true
+    }
+    var left = rates
+    if to176 { left = left & ~above(176400) }
+    if to96 { left = left & ~above(96000) }
+    if to88 { left = left & ~above(88200) }
+    if to48 { left = left & ~above(48000) }
+    return left
+}
+
+// Whether an HDMI timing's blanking has room for audio at all: more than
+// what is not the packets', and a clock and totals that are some.
+fn hasRoom(t: *const edid.Timing) -> bool {
+    return t.*.hTotal != 0 && t.*.vTotal != 0 && t.*.height != 0 && t.*.hTotal >= t.*.width + BLANKING_OTHER + BLANKING_CONTROL
+}
+
+// A descriptor's parts (drm_edid.c: _drm_edid_to_sad).
+fn formatOf(info: *const edid.AudioInfo, at: usize) -> usize { return (@intCast(usize, info.*.sads[at][0]) & 0x78) >> 3 }
+fn channelsOf(info: *const edid.AudioInfo, at: usize) -> usize { return (@intCast(usize, info.*.sads[at][0]) & 0x7) + 1 }
+fn ratesOf(info: *const edid.AudioInfo, at: usize) -> usize { return @intCast(usize, info.*.sads[at][1]) & 0x7F }
+fn thirdOf(info: *const edid.AudioInfo, at: usize) -> usize { return @intCast(usize, info.*.sads[at][2]) }
+
+fn sadsOf(info: *const edid.AudioInfo) -> usize {
+    const count = @intCast(usize, info.*.sadCount)
+    return if count > edid.SADS { edid.SADS } else { count }
+}
+
+// The descriptor of a format's code: the one with the most channels, the
+// first of those (is_audio_format_supported, dce_audio.c:86-121); as
+// many as there are descriptors when the monitor has none of it.
+fn descriptorOf(info: *const edid.AudioInfo, code: usize) -> usize {
+    const count = sadsOf(info)
+    var found = count
+    var k: usize = 0
+    while k < count {
+        if formatOf(info, k) == code && (found == count || channelsOf(info, k) > channelsOf(info, found)) { found = k }
+        k += 1
+    }
+    return found
+}
+
+// The channels the front end sends, from the monitor's speakers (speakers_
+// to_channels, dce_stream_encoder.c:1116-1148; the speakers' bits are
+// dc/dc_types.h's audio_speaker_flags: FL_FR, LFE, FC, RL_RR, RC, FLC_FRC,
+// RLC_RRC from bit 0; the channels' dc/inc/hw/hw_shared.h's audio_cea_
+// channels: FL, FR, LFE, FC, RL_RC, RR, RC_RLC_FLC, RRC_FRC from bit 0).
+fn channelsFor(speakers: usize) -> usize {
+    const frontPair = speakers & 1
+    const lowFrequency = (speakers >> 1) & 1
+    const frontCentre = (speakers >> 2) & 1
+    const rearPair = (speakers >> 3) & 1
+    const rearCentre = (speakers >> 4) & 1
+    const frontCentres = (speakers >> 5) & 1
+    const rearCentres = (speakers >> 6) & 1
+    var rearLeft = rearCentre
+    var rearRight: usize = 0
+    if rearPair != 0 {
+        rearLeft = 1
+        rearRight = 1
+    }
+    // (The rear centre's place beside a rear pair is overwritten by what
+    // follows in Linux's function, here as there.)
+    const sixth = if frontCentres != 0 { 1 } else { rearCentres }
+    return frontPair | (frontPair << 1) | (lowFrequency << 2) | (frontCentre << 3) | (rearLeft << 4) | (rearRight << 5) | (sixth << 6) | (sixth << 7)
+}
+
+// ---- Steps.
+
+fn indexOf(endpoint: usize) -> usize { return AZALIA_F0_CODEC_ENDPOINT_INDEX + ENDPOINT_STEP * endpoint }
+fn dataOf(endpoint: usize) -> usize { return AZALIA_F0_CODEC_ENDPOINT_DATA + ENDPOINT_STEP * endpoint }
+
+// The endpoint's register `number` chosen.
+fn choose(b: *mode.Builder, endpoint: usize, number: usize) -> void {
+    const one = b.put(indexOf(endpoint), number, AZALIA_F0_CODEC_ENDPOINT_INDEX__AZALIA_ENDPOINT_REG_INDEX, "an endpoint's register chosen")
+    one.*.transient = true
+}
+
+// The bits `mask` of an endpoint's register set to `bits` (the Builder is
+// `live`: the word as it stands then).
+fn inside(b: *mode.Builder, endpoint: usize, number: usize, mask: usize, bits: usize, name: []const u8) -> void {
+    choose(b, endpoint, number)
+    const one = b.update(dataOf(endpoint), mask, bits, name)
+    one.*.transient = true
+}
+
+// An endpoint's register written whole; `mask`: its fields, read back.
+fn all(b: *mode.Builder, endpoint: usize, number: usize, mask: usize, value: usize, name: []const u8) -> void {
+    choose(b, endpoint, number)
+    const one = b.put(dataOf(endpoint), value, mask, name)
+    one.*.transient = true
+}
+
+// The steps that give the card's audio clock to the output `o`: dce_aud_
+// wall_dto_setup (dce_audio.c:784-873). "Source select and DTO select must
+// be programmed before module and phase" (its comment). HDMI: DTO0 from
+// the controller's pixel clock, the module the clock in 100 Hz.
+// DisplayPort: DTO1 from the DisplayPort reference clock, which is worked
+// out from the clock generator's output as the card's ROM says it
+// (`generatorKhz`, gpu_mode.mlx's `Tmds.generator`; 0: the ROM does not
+// say, and Linux's 3600 MHz is taken) and the reference clock's divider,
+// read from the card as the plan is made; the pixel clock has no part in
+// it. The clock is one for the whole card: see the file's head for when
+// this is planned and for which output. False, and nothing added: HDMI
+// with a pixel clock that is not known (0).
+pub fn planDto(b: *mode.Builder, o: *const mode.Output, wire: Wire, pixelClockKhz: u32, generatorKhz: u32) -> bool {
+    const clock = @intCast(usize, pixelClockKhz)
+    const generator = if generatorKhz != 0 { @intCast(usize, generatorKhz) } else { mode.GENERATOR_DEFAULT }
+    if wire == Wire.hdmi && clock == 0 { return false }
+    const live = b.*.live
+    b.*.live = true
+    wallDto(b, o, wire, clock, generator)
+    b.*.live = live
+    return true
+}
+
+fn wallDto(b: *mode.Builder, o: *const mode.Output, wire: Wire, clock: usize, generator: usize) -> void {
+    if wire == Wire.hdmi {
+        _ = b.update(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO0_SOURCE_SEL | DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO_SEL, into(DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO0_SOURCE_SEL, o.*.index), "the audio clock from this controller's pixel clock (DTO 0)")
+        _ = b.update(DCCG_AUDIO_DTO0_MODULE, DCCG_AUDIO_DTO0_MODULE__DCCG_AUDIO_DTO0_MODULE, (clock * 10) & DCCG_AUDIO_DTO0_MODULE__DCCG_AUDIO_DTO0_MODULE, "the audio DTO's module: the pixel clock")
+        _ = b.update(DCCG_AUDIO_DTO0_PHASE, DCCG_AUDIO_DTO0_PHASE__DCCG_AUDIO_DTO0_PHASE, AUDIO_DTO_PHASE, "the audio DTO's phase: 24 MHz")
+        return
+    }
+    // dce_get_dp_ref_freq_khz (dc/clk_mgr/dce100/dce_clk_mgr.c:129-153):
+    // the generator's clock over the reference clock's divider.
+    const divider = mode.DENTIST_DISPCLK_CNTL__DENTIST_DPREFCLK_WDIVIDER
+    const reference = mode.engineOf((b.*.card.reg(mode.DENTIST_DISPCLK_CNTL) & divider) / low(divider), generator)
+    _ = b.update(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO_SEL, into(DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO_SEL, 1), "the audio clock from the DisplayPort reference clock (DTO 1)")
+    _ = b.update(DCCG_AUDIO_DTO1_MODULE, DCCG_AUDIO_DTO1_MODULE__DCCG_AUDIO_DTO1_MODULE, (reference * 10) & DCCG_AUDIO_DTO1_MODULE__DCCG_AUDIO_DTO1_MODULE, "the audio DTO's module: the reference clock")
+    _ = b.update(DCCG_AUDIO_DTO1_PHASE, DCCG_AUDIO_DTO1_PHASE__DCCG_AUDIO_DTO1_PHASE, AUDIO_DTO_PHASE, "the audio DTO's phase: 24 MHz")
+    _ = b.update(DCCG_AUDIO_DTO_SOURCE, DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO2_USE_512FBR_DTO, DCCG_AUDIO_DTO_SOURCE__DCCG_AUDIO_DTO2_USE_512FBR_DTO, "512 times the sample rate from that DTO")
+}
+
+// dce110_se_enable_audio_clock(true) (dce_stream_encoder.c:1375-1395).
+fn audioClock(b: *mode.Builder, front: usize) -> void {
+    _ = b.update(front + mode.AFMT_CNTL, mode.AFMT_CNTL__AFMT_AUDIO_CLOCK_EN, mode.AFMT_CNTL__AFMT_AUDIO_CLOCK_EN, "the front end's audio clock")
+}
+
+// dce110_se_setup_hdmi_audio (dce_stream_encoder.c:1255-1339). N and CTS
+// are written for all three rates whatever plays; the channel status'
+// sample rate and HDMI_ACR_N_MULTIPLE are not written by Linux either
+// (its comment at 1316-1319).
+fn hdmiAudio(b: *mode.Builder, front: usize, t: *const edid.Timing, clock: usize) -> void {
+    var packets = (t.*.hTotal - t.*.width - BLANKING_OTHER - BLANKING_CONTROL) / PACKET_PIXELS
+    const most = HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_PACKETS_PER_LINE / low(HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_PACKETS_PER_LINE)
+    if packets > most { packets = most }
+    _ = b.update(front + HDMI_AUDIO_PACKET_CONTROL, HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_PACKETS_PER_LINE | HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_DELAY_EN, into(HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_PACKETS_PER_LINE, packets) | into(HDMI_AUDIO_PACKET_CONTROL__HDMI_AUDIO_DELAY_EN, 1), "the audio packets a line holds")
+    _ = b.update(front + mode.AFMT_AUDIO_PACKET_CONTROL, AFMT_AUDIO_PACKET_CONTROL__AFMT_60958_CS_UPDATE, AFMT_AUDIO_PACKET_CONTROL__AFMT_60958_CS_UPDATE, "the channel status taken anew")
+    _ = b.update(front + AFMT_AUDIO_PACKET_CONTROL2, AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_LAYOUT_OVRD | AFMT_AUDIO_PACKET_CONTROL2__AFMT_60958_OSF_OVRD, 0, "the packets' layout and the sample rate as the stream has them")
+    _ = b.update(front + mode.HDMI_ACR_PACKET_CONTROL, HDMI_ACR_PACKET_CONTROL__HDMI_ACR_AUTO_SEND | HDMI_ACR_PACKET_CONTROL__HDMI_ACR_SOURCE | HDMI_ACR_PACKET_CONTROL__HDMI_ACR_AUDIO_PRIORITY, HDMI_ACR_PACKET_CONTROL__HDMI_ACR_AUTO_SEND, "the audio clock packets sent by the card, CTS measured by it")
+    const both = acrAll(clock)
+    _ = b.update(front + HDMI_ACR_32_0, HDMI_ACR_32_0__HDMI_ACR_CTS_32, into(HDMI_ACR_32_0__HDMI_ACR_CTS_32, both.cts[0]), "CTS for 32 kHz")
+    _ = b.update(front + HDMI_ACR_32_1, HDMI_ACR_32_1__HDMI_ACR_N_32, into(HDMI_ACR_32_1__HDMI_ACR_N_32, both.n[0]), "N for 32 kHz")
+    _ = b.update(front + HDMI_ACR_44_0, HDMI_ACR_44_0__HDMI_ACR_CTS_44, into(HDMI_ACR_44_0__HDMI_ACR_CTS_44, both.cts[1]), "CTS for 44.1 kHz")
+    _ = b.update(front + HDMI_ACR_44_1, HDMI_ACR_44_1__HDMI_ACR_N_44, into(HDMI_ACR_44_1__HDMI_ACR_N_44, both.n[1]), "N for 44.1 kHz")
+    _ = b.update(front + HDMI_ACR_48_0, HDMI_ACR_48_0__HDMI_ACR_CTS_48, into(HDMI_ACR_48_0__HDMI_ACR_CTS_48, both.cts[2]), "CTS for 48 kHz")
+    _ = b.update(front + HDMI_ACR_48_1, HDMI_ACR_48_1__HDMI_ACR_N_48, into(HDMI_ACR_48_1__HDMI_ACR_N_48, both.n[2]), "N for 48 kHz")
+    _ = b.update(front + AFMT_60958_0, AFMT_60958_0__AFMT_60958_CS_CHANNEL_NUMBER_L | AFMT_60958_0__AFMT_60958_CS_CLOCK_ACCURACY, into(AFMT_60958_0__AFMT_60958_CS_CHANNEL_NUMBER_L, CHANNEL_NUMBER_L), "the channel status: the left channel's number, the clock's accuracy")
+    _ = b.update(front + AFMT_60958_1, AFMT_60958_1__AFMT_60958_CS_CHANNEL_NUMBER_R, into(AFMT_60958_1__AFMT_60958_CS_CHANNEL_NUMBER_R, CHANNEL_NUMBER_R), "the right channel's number")
+    const others = AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_2 | AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_3 | AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_4 | AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_5 | AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_6 | AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_7
+    const numbers = into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_2, 3) | into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_3, 4) | into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_4, 5) | into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_5, 6) | into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_6, 7) | into(AFMT_60958_2__AFMT_60958_CS_CHANNEL_NUMBER_7, 8)
+    _ = b.update(front + AFMT_60958_2, others, numbers, "the other channels' numbers")
+}
+
+// dce110_se_audio_setup (dce_stream_encoder.c:1232-1253): the endpoint
+// the front end takes its samples from (the word written whole), and the
+// channels it sends.
+fn audioSetup(b: *mode.Builder, front: usize, endpoint: usize, speakers: usize) -> void {
+    _ = b.put(front + AFMT_AUDIO_SRC_CONTROL, into(AFMT_AUDIO_SRC_CONTROL__AFMT_AUDIO_SRC_SELECT, endpoint), AFMT_AUDIO_SRC_CONTROL__AFMT_AUDIO_SRC_SELECT, "the endpoint the front end listens to")
+    _ = b.update(front + AFMT_AUDIO_PACKET_CONTROL2, AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_CHANNEL_ENABLE, into(AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_CHANNEL_ENABLE, channelsFor(speakers)), "the channels sent")
+}
+
+// dce_aud_az_configure (dce_audio.c:393-741): the endpoint told what the
+// monitor is.
+fn configure(b: *mode.Builder, endpoint: usize, wire: Wire, info: *const edid.AudioInfo, t: *const edid.Timing, clock: usize) -> void {
+    const gating = AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__CLOCK_GATING_DISABLE
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating, gating, "the endpoint's clock kept on while it is told")
+    // The speakers; the level of the low frequency channel 0 (unknown);
+    // which kind of output; bit 0 of the extra connection information 0.
+    const speakers = @intCast(usize, info.*.speakers)
+    const extra = low(AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__EXTRA_CONNECTION_INFO)
+    const connection = if wire == Wire.hdmi { AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__HDMI_CONNECTION } else { AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__DP_CONNECTION }
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER, AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__SPEAKER_ALLOCATION | AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__LFE_PLAYBACK_LEVEL | AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__HDMI_CONNECTION | AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__DP_CONNECTION | extra, (speakers & AZALIA_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER__SPEAKER_ALLOCATION) | connection, "the monitor's speakers and the kind of output")
+    // (The speakers' bit 7: SUPPORT_AI.)
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA, AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA__SUPPORTS_AI, into(AZALIA_F0_CODEC_PIN_CONTROL_ACP_DATA__SUPPORTS_AI, (speakers >> 7) & 1), "whether the monitor takes audio content protection packets")
+    // A descriptor word for every format but two, 0 for one the monitor
+    // lacks. Linear PCM's rates are those the timing has room for, and
+    // stand in the word twice.
+    const fields = AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__MAX_CHANNELS | AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES | AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__DESCRIPTOR_BYTE_2 | AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES_STEREO
+    const count = sadsOf(info)
+    var ac3 = false
+    var index: usize = 0
+    while index < AUDIO_FORMAT_CODE_COUNT {
+        const code = index + 1
+        if code != AUDIO_FORMAT_CODE_1BITAUDIO && code != AUDIO_FORMAT_CODE_DST {
+            var value: usize = 0
+            const at = descriptorOf(info, code)
+            if at < count {
+                var rates = ratesOf(info, at)
+                if code == AUDIO_FORMAT_CODE_LINEARPCM {
+                    if wire == Wire.hdmi { rates = ratesWithRoom(t, clock, channelsOf(info, at), rates) }
+                    value = into(AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES_STEREO, rates)
+                }
+                if code == AUDIO_FORMAT_CODE_AC3 { ac3 = true }
+                value = value | into(AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__MAX_CHANNELS, channelsOf(info, at) - 1) | into(AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__SUPPORTED_FREQUENCIES, rates) | into(AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0__DESCRIPTOR_BYTE_2, thirdOf(info, at))
+            }
+            all(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_AUDIO_DESCRIPTOR0 + index, fields, value, "one of the monitor's audio descriptors")
+        }
+        index += 1
+    }
+    if ac3 { _ = b.put(AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS, STREAM_FORMATS_AC3, AZALIA_F0_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS__AZALIA_CODEC_FUNCTION_PARAMETER_STREAM_FORMATS, "the codec's stream formats: PCM and AC-3") }
+    // High bit rates: whether 192 kHz with eight channels has room.
+    const high: usize = if wire == Wire.displayport || ratesWithRoom(t, clock, 8, 0x40) != 0 { 1 } else { 0 }
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_HBR, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_HBR__HBR_CAPABLE, high, "whether high bit rates fit")
+    // The picture's and the sound's delay: none is known of the monitor.
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC__VIDEO_LIPSYNC, 0, "the picture's delay: none known")
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC, AZALIA_F0_CODEC_PIN_CONTROL_RESPONSE_LIPSYNC__AUDIO_LIPSYNC, 0, "the sound's delay: none known")
+    all(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__MANUFACTURER_ID | AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__PRODUCT_ID, into(AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__MANUFACTURER_ID, @intCast(usize, info.*.manufacturer)) | into(AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO0__PRODUCT_ID, @intCast(usize, info.*.product)), "the monitor's maker and product")
+    // The name's length as Linux counts it: the characters and one, 18
+    // at most.
+    var length = @intCast(usize, info.*.nameLength)
+    if length > info.*.name.length { length = info.*.name.length }
+    const counted = if length + 1 > NAME_MOST { NAME_MOST } else { length + 1 }
+    all(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO1, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO1__SINK_DESCRIPTION_LEN, counted, "the length of the monitor's name")
+    // The port's ids: Linux's audio_info.port_id, which nothing of its
+    // sets: 0.
+    all(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO2, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO2__PORT_ID0, 0, "the port's first id")
+    all(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO3, AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO3__PORT_ID1, 0, "the port's second id")
+    var register = AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4
+    while register <= AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8 {
+        const first = (register - AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO4) * 4
+        var value: usize = 0
+        var k: usize = 0
+        while k < 4 {
+            if first + k < length { value = value | (@intCast(usize, info.*.name[first + k]) << @intCast(u6, k * 8)) }
+            k += 1
+        }
+        const whole = if register == AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8 { AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8__DESCRIPTION16 | AZALIA_F0_CODEC_PIN_CONTROL_SINK_INFO8__DESCRIPTION17 } else { AZALIA_F0_CODEC_ENDPOINT_DATA__AZALIA_ENDPOINT_REG_DATA }
+        all(b, endpoint, register, whole, value & whole, "the monitor's name")
+        register += 1
+    }
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating, 0, "the endpoint's clock as it was")
+}
+
+// The audio info frame sent (dce110_stream_encoder_hdmi_set_stream_
+// attribute, dce_stream_encoder.c:638-643): its bytes are the card's.
+fn infoFrame(b: *mode.Builder, front: usize) -> void {
+    _ = b.update(front + mode.HDMI_INFOFRAME_CONTROL0, mode.HDMI_INFOFRAME_CONTROL0__HDMI_AUDIO_INFO_SEND, mode.HDMI_INFOFRAME_CONTROL0__HDMI_AUDIO_INFO_SEND, "the audio info frame sent")
+    _ = b.update(front + AFMT_INFOFRAME_CONTROL0, AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE, AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE, "the audio info frame taken anew")
+    _ = b.update(front + mode.HDMI_INFOFRAME_CONTROL1, HDMI_INFOFRAME_CONTROL1__HDMI_AUDIO_INFO_LINE, into(HDMI_INFOFRAME_CONTROL1__HDMI_AUDIO_INFO_LINE, AUDIO_INFO_LINE), "the line the audio info frame is sent in")
+}
+
+// dce_aud_az_enable (dce_audio.c:346-366).
+fn endpointOn(b: *mode.Builder, endpoint: usize) -> void {
+    const gating = AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__CLOCK_GATING_DISABLE
+    const enabled = AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__AUDIO_ENABLED
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating | enabled, gating | enabled, "the endpoint enabled, its clock kept on")
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating, 0, "the endpoint's clock as it was")
+}
+
+// dce_aud_az_disable (dce_audio.c:368-391).
+fn endpointOff(b: *mode.Builder, endpoint: usize) -> void {
+    const gating = AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__CLOCK_GATING_DISABLE
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating, gating, "the endpoint's clock kept on while it is turned off")
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL__AUDIO_ENABLED, 0, "the endpoint off")
+    inside(b, endpoint, AZALIA_F0_CODEC_PIN_CONTROL_HOT_PLUG_CONTROL, gating, 0, "the endpoint's clock as it was")
+}
+
+// dce110_se_setup_dp_audio and dce110_se_enable_dp_audio (dce_stream_
+// encoder.c:1341-1373, 1397-1412).
+fn dpAudio(b: *mode.Builder, front: usize) -> void {
+    _ = b.put(front + DP_SEC_AUD_N, into(DP_SEC_AUD_N__DP_SEC_AUD_N, DP_SEC_AUD_N_DEFAULT), DP_SEC_AUD_N__DP_SEC_AUD_N, "the audio time stamp's N")
+    _ = b.put(front + DP_SEC_TIMESTAMP, into(DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE, DP_SEC_TIMESTAMP_MODE_AUTO_CALC), DP_SEC_TIMESTAMP__DP_SEC_TIMESTAMP_MODE, "the audio time stamp's M worked out by the card")
+    _ = b.update(front + mode.AFMT_AUDIO_PACKET_CONTROL, AFMT_AUDIO_PACKET_CONTROL__AFMT_60958_CS_UPDATE, AFMT_AUDIO_PACKET_CONTROL__AFMT_60958_CS_UPDATE, "the channel status taken anew")
+    _ = b.update(front + AFMT_AUDIO_PACKET_CONTROL2, AFMT_AUDIO_PACKET_CONTROL2__AFMT_AUDIO_LAYOUT_OVRD | AFMT_AUDIO_PACKET_CONTROL2__AFMT_60958_OSF_OVRD, 0, "the packets' layout and the sample rate as the stream has them")
+    _ = b.update(front + AFMT_INFOFRAME_CONTROL0, AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE, AFMT_INFOFRAME_CONTROL0__AFMT_AUDIO_INFO_UPDATE, "the audio info frame taken anew")
+    _ = b.update(front + AFMT_60958_0, AFMT_60958_0__AFMT_60958_CS_CLOCK_ACCURACY, 0, "the channel status: the clock's accuracy")
+    _ = b.update(front + DP_SEC_CNTL, DP_SEC_CNTL__DP_SEC_ASP_ENABLE, DP_SEC_CNTL__DP_SEC_ASP_ENABLE, "the audio sample packets")
+    _ = b.update(front + DP_SEC_CNTL, DP_SEC_CNTL__DP_SEC_ATP_ENABLE | DP_SEC_CNTL__DP_SEC_AIP_ENABLE, DP_SEC_CNTL__DP_SEC_ATP_ENABLE | DP_SEC_CNTL__DP_SEC_AIP_ENABLE, "the audio time stamp and info packets")
+    _ = b.update(front + DP_SEC_CNTL, DP_SEC_CNTL__DP_SEC_STREAM_ENABLE, DP_SEC_CNTL__DP_SEC_STREAM_ENABLE, "the secondary packets' stream")
+}
+
+// dce110_se_audio_mute_control (dce_stream_encoder.c:1436-1443).
+fn samples(b: *mode.Builder, front: usize, sent: bool) -> void {
+    const send = mode.AFMT_AUDIO_PACKET_CONTROL__AFMT_AUDIO_SAMPLE_SEND
+    _ = b.update(front + mode.AFMT_AUDIO_PACKET_CONTROL, send, if sent { send } else { 0 }, if sent { "the audio samples sent" } else { "no audio samples sent" })
+}
+
+// The steps that put sound on the output `o`, whose picture runs with
+// `timing` at `pixelClockKhz`, through the endpoint `endpoint`
+// (`endpointOf(o)`), for a monitor whose EDID says `info`. What is played
+// changes no write (N and CTS are written for 32, 44.1 and 48 kHz alike,
+// and the endpoint is told all the monitor takes) and is no reason to
+// refuse (the file's head). The card's audio clock is not among them:
+// `planDto`.
+// `timing`: on HDMI its totals, the size shown and whether it is
+// interlaced are read (the audio packets a line holds, the rates the
+// blanking has room for); its clock is not (the pixel clock is
+// `pixelClockKhz` alone), and on DisplayPort none of it is (a link holds
+// every rate).
+// The plan the builder points at gives none of this: a plan of audio's
+// own, with nothing in it yet, will do.
+// Not `Refusal.none`: why not, and nothing was added: the monitor takes
+// no sound; the card has no such endpoint; the pixel clock is not known;
+// on HDMI, the card's straps do not allow HDMI audio (Linux's hdmi_audio_
+// native: an HDMI connector signals DVI then), or the timing's blanking
+// has no room for an audio packet. (DisplayPort audio does not ask the
+// straps: dc/core/dc_resource.c, update_num_audio.)
+// `Refusal.too_long`: the steps did not fit into what was left of the
+// plan's room (gpu_mode.mlx's STEPS). Steps were added then, and the
+// plan's count is above its room, which is how a plan of gpu_mode.mlx's
+// says that it is none: nothing of it may be carried out.
+pub fn planEnable(b: *mode.Builder, o: *const mode.Output, wire: Wire, info: *const edid.AudioInfo, pixelClockKhz: u32, endpoint: u8, timing: *const edid.Timing) -> Refusal {
+    const card = b.*.card
+    const clock = @intCast(usize, pixelClockKhz)
+    const e = @intCast(usize, endpoint)
+    if !info.*.takes { return Refusal.no_sound }
+    if e >= ENDPOINTS { return Refusal.no_endpoint }
+    if clock == 0 { return Refusal.no_clock }
+    if wire == Wire.hdmi {
+        // (The straps are read from the card here, as gpu_mode.mlx's
+        // TMDS plan reads them into its `Tmds.strapsAllow`: this plan is
+        // audio's own, made for an output whose picture's plan may be
+        // long gone, and the builder's plan holds no TMDS part to ask.)
+        const allowed = card.reg(mode.CC_DC_HDMI_STRAPS) & mode.CC_DC_HDMI_STRAPS__HDMI_DISABLE == 0 && ((card.reg(mode.DC_PINSTRAPS) & mode.DC_PINSTRAPS__DC_PINSTRAPS_AUDIO) / low(mode.DC_PINSTRAPS__DC_PINSTRAPS_AUDIO)) & 2 != 0
+        if !allowed { return Refusal.straps }
+        if !hasRoom(timing) { return Refusal.no_room }
+    }
+    const live = b.*.live
+    b.*.live = true
+    const front = o.*.front
+    if wire == Wire.hdmi {
+        audioClock(b, front)
+        hdmiAudio(b, front, timing, clock)
+    }
+    audioSetup(b, front, e, @intCast(usize, info.*.speakers))
+    configure(b, e, wire, info, timing, clock)
+    if wire == Wire.hdmi { infoFrame(b, front) }
+    endpointOn(b, e)
+    if wire == Wire.displayport {
+        audioClock(b, front)
+        dpAudio(b, front)
+    }
+    samples(b, front, true)
+    b.*.live = live
+    const count = if b.*.backwards { b.*.plan.*.backCount } else { b.*.plan.*.count }
+    if count > mode.STEPS { return Refusal.too_long }
+    return Refusal.none
+}
+
+// The steps that take the sound off the output again: no samples; on
+// DisplayPort no audio packets (and no stream of secondary packets when
+// no other of them is on); the endpoint off; on HDMI what the front end
+// still sends of audio (gpu_mode.mlx's `packetsOff`, which reads the card
+// as the plan is made: this is planned against the card with the sound
+// on). The audio clock of the info frames' block, the audio clock
+// packets' automatic sending and the DTO stay as they are (the file's
+// head). As with `planEnable`, a plan whose count is above its room
+// afterwards is none.
+pub fn planDisable(b: *mode.Builder, o: *const mode.Output, wire: Wire, endpoint: u8) -> void {
+    const e = @intCast(usize, endpoint)
+    if e >= ENDPOINTS { return }
+    const live = b.*.live
+    b.*.live = true
+    const front = o.*.front
+    samples(b, front, false)
+    if wire == Wire.displayport {
+        const packets = DP_SEC_CNTL__DP_SEC_ASP_ENABLE | DP_SEC_CNTL__DP_SEC_ATP_ENABLE | DP_SEC_CNTL__DP_SEC_AIP_ENABLE | DP_SEC_CNTL__DP_SEC_ACM_ENABLE
+        _ = b.update(front + DP_SEC_CNTL, packets, 0, "no audio packets on the link")
+        const gate = b.*.gate
+        const gateMask = b.*.gateMask
+        const gateValue = b.*.gateValue
+        b.gated(front + DP_SEC_CNTL, WORD & ~DP_SEC_CNTL__DP_SEC_STREAM_ENABLE, 0)
+        _ = b.update(front + DP_SEC_CNTL, DP_SEC_CNTL__DP_SEC_STREAM_ENABLE, 0, "no stream of secondary packets when none is left")
+        b.gated(gate, gateMask, gateValue)
+    }
+    endpointOff(b, e)
+    if wire == Wire.hdmi { mode.packetsOff(b, front) }
+    b.*.live = live
+}

@@ -1,0 +1,889 @@
+// The Radeon's audio on HDMI and DisplayPort as a plan of writes
+// (projects/brix/kernel/gpu_audio.mlx, edid.mlx's `audio`), built for the
+// host: what a monitor's EDID says of sound, the N and CTS of the audio
+// clock packets, and the writes that put sound on an output, held one by
+// one (register, bits, value, in order) against lists written out here
+// from Linux 6.6's functions (drivers/gpu/drm/amd/display/dc/dce/
+// dce_audio.c, dce_stream_encoder.c; the order dce110_hw_sequencer.c's
+// and link_hwss_dio.c's), every number in them written as a number, not
+// as gpu_audio.mlx's name for it.
+//
+// The cards are tables: tests/support/tmds_card.mlx (an HDMI output of
+// the user's kind: 3840x1080 at 266.64 MHz, controller 1, front end 4)
+// and tests/support/dpswitch_card.mlx (a DisplayPort monitor on front
+// end 2). Both model the azalia endpoints' registers, which are reached
+// through an index word and a data word (AZALIA_F0_CODEC_ENDPOINT_INDEX
+// and _DATA, one pair an endpoint): a field written into the data word
+// lands in the register the index names, and the cards' `endpoint` says
+// what an endpoint's register holds. A plan is carried out here as
+// gpu_set.mlx's writeStep carries a write out: a `live` step's bits into
+// the word as it stands, the word read back and its `mask` held against
+// what was written, a gated step only when its gate holds.
+//
+// The timing is given to `planEnable` and the clock generator's output
+// to `planDto` beside the plan: the plan's own timing here is none and
+// its generator 1 kHz, so that nothing of the lists below can come from
+// them.
+//
+// The EDIDs are made up (no real monitor's): a base block with a name, a
+// CTA-861 extension with the data blocks each case needs.
+//
+// Checked: `edid.audio` on four EDIDs (an HDMI monitor with an LPCM
+// descriptor and a speaker block; one without an audio block; a
+// DisplayPort monitor with a two-channel 48 kHz descriptor and no speaker
+// block; the first one cut off at every length, among them inside the
+// audio block: nothing beyond the length given is read) and on the
+// oddities (two descriptors, a second audio block, a speaker block of
+// another length, revision 2, an extension that does not add up, a name
+// of thirteen characters); `acr` against Linux's table and its rule for
+// a clock that is not in it; the HDMI plan and the DisplayPort plan
+// against the lists (the same with a timing whose own clock field says
+// another clock); the card's audio clock's plan (`planDto`) against its
+// lists, HDMI's and DisplayPort's (the same with a generator the ROM does
+// not say, other steps with another generator; none without a pixel
+// clock on HDMI); the cards' endpoints (a register in its endpoint
+// alone, read through the data word by the index, emptied by the cards'
+// `reset`); that an output's plan writes no register that is not its
+// audio's, the audio clock's among them; the refusals, each by its name
+// (no audio in the EDID, the card's straps, an endpoint the card has
+// not, no room in the blanking, no clock) with no write added, and a
+// plan with no room for the steps, which is none by its count; each
+// refusal's words; no refusal for a monitor that lists no linear PCM, or
+// only 48 kHz; and that the plan to turn it off, carried out after the
+// one to turn it on, leaves every bit that sends something as it was
+// before.
+// With an argument, what differs is printed.
+// Exits 13.
+const std = @import("std")
+const scanout = @import("../projects/brix/kernel/gpu_display.mlx")
+const edid = @import("../projects/brix/kernel/edid.mlx")
+const mode = @import("../projects/brix/kernel/gpu_mode.mlx")
+const audio = @import("../projects/brix/kernel/gpu_audio.mlx")
+const card = @import("./support/tmds_card.mlx")
+const dp = @import("./support/dpswitch_card.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var show = false
+
+fn hex(value: usize) -> void {
+    var text: [8]u8 = undefined
+    var k: usize = 0
+    while k < 8 {
+        const digit = (value >> @intCast(u6, (7 - k) * 4)) & 15
+        text[k] = @intCast(u8, if digit < 10 { 48 + digit } else { 87 + digit })
+        k += 1
+    }
+    say(text[0..8])
+}
+
+// ---- The card: one of the two tables.
+
+// The endpoints' index word of endpoint 0 (the data word is the next
+// one; an endpoint's pair is four after the one before).
+const INDEX: usize = 0x17A8
+
+var onDp = false
+
+fn read(number: usize) -> u32 {
+    if onDp { return dp.read(number) }
+    return card.read(number)
+}
+
+fn write(number: usize, value: u32) -> void {
+    if onDp {
+        dp.write(number, value)
+        return
+    }
+    card.write(number, value)
+}
+
+fn word(number: usize) -> usize { return @intCast(usize, read(number)) }
+
+// What the endpoint `e`'s register `number` holds.
+fn cell(e: usize, number: usize) -> usize {
+    if onDp { return dp.endpoint(e, number) }
+    return card.endpoint(e, number)
+}
+
+fn now() -> usize { return 0 }
+
+fn quiet(text: []const u8) -> void {}
+
+// ---- A plan of audio's own, and its carrying out.
+
+var out: scanout.Card = undefined
+var plan: mode.Plan = undefined
+
+fn timing(clock: usize, width: usize, hTotal: usize, height: usize, vTotal: usize) -> edid.Timing {
+    return edid.Timing.{ .clock = clock, .width = width, .hTotal = hTotal, .hFront = 48, .hSync = 32, .hPositive = true, .height = height, .vTotal = vTotal, .vFront = 3, .vSync = 10, .vPositive = false, .interlaced = false, .stereo = false }
+}
+
+// The user's monitor's own mode (test 490's `own`), and 1080p at 148.5
+// MHz with the blanking test 490's `fullHd` has.
+fn own() -> edid.Timing { return timing(266640, 3840, 4000, 1080, 1111) }
+fn fullHd() -> edid.Timing { return timing(148500, 1920, 2200, 1080, 1125) }
+// The DisplayPort fixture's 1280x960 at 108 MHz, and a timing whose
+// blanking is none.
+fn portMode() -> edid.Timing { return timing(108000, 1280, 1800, 960, 1000) }
+fn blankless() -> edid.Timing { return timing(266640, 3840, 3840, 1080, 1111) }
+
+// The clock generator's output as the cards' ROMs have it, in kHz.
+const GENERATOR: u32 = 3600000
+
+fn begin() -> mode.Builder {
+    plan.count = 0
+    plan.writes = 0
+    plan.runs = 0
+    plan.blockCount = 0
+    plan.backCount = 0
+    plan.backRuns = 0
+    plan.timing = timing(0, 0, 0, 0, 0)
+    plan.tmds.generator = 1
+    return mode.Builder.{ .card = &out, .plan = &plan, .phase = mode.Phase.wake, .live = false, .backwards = false, .gate = 0, .gateMask = 0, .gateValue = 0 }
+}
+
+fn output(controller: usize, end: usize) -> mode.Output {
+    return mode.Output.{ .index = controller, .at = scanout.OFFSETS[controller], .front = scanout.DIG[end], .back = scanout.DIG[end], .frontEnd = end, .backEnd = end, .oldFront = scanout.DIG[end], .oldBack = scanout.DIG[end], .oldFrontEnd = end, .oldBackEnd = end, .oldLine = 0, .oldKind = 0, .moving = false, .init = false, .oldDp = false, .newDp = false }
+}
+
+// The plan's steps from `from` on carried out; whether every one was a
+// write whose bits read back.
+fn carry(from: usize) -> bool {
+    var k = from
+    while k < plan.count {
+        const s = &plan.steps[k]
+        if s.*.kind != mode.Kind.write { return false }
+        if s.*.gateMask == 0 || word(s.*.gate) & s.*.gateMask == s.*.gateValue {
+            var value = s.*.value
+            if s.*.live { value = (word(s.*.register) & ~s.*.mask) | (s.*.value & s.*.mask) }
+            write(s.*.register, @intCast(u32, value & 0xFFFFFFFF))
+            if word(s.*.register) & s.*.mask != s.*.value & s.*.mask { return false }
+        }
+        k += 1
+    }
+    return true
+}
+
+// ---- The lists the plans are held against.
+
+const LIST: usize = 200
+// A write's register, its bits, their value, and whether the bits alone
+// are written (1: Linux's REG_UPDATE; 0: the whole word, REG_SET or
+// AZ_REG_WRITE of a word made from 0).
+var want: [LIST][4]usize = undefined
+var wanted: usize = 0
+
+fn field(register: usize, mask: usize, value: usize) -> void {
+    if wanted < LIST {
+        want[wanted][0] = register
+        want[wanted][1] = mask
+        want[wanted][2] = value
+        want[wanted][3] = 1
+    }
+    wanted += 1
+}
+
+fn whole(register: usize, mask: usize, value: usize) -> void {
+    field(register, mask, value)
+    if wanted <= LIST { want[wanted - 1][3] = 0 }
+}
+
+// A field of the endpoint's register `number`, and the register's whole
+// word: the index, then the data (write_indirect_azalia_reg, dce_audio.c:
+// 70-84).
+fn inside(e: usize, number: usize, mask: usize, value: usize) -> void {
+    whole(INDEX + 4 * e, 0x3FFF, number)
+    field(INDEX + 4 * e + 1, mask, value)
+}
+
+fn all(e: usize, number: usize, mask: usize, value: usize) -> void {
+    whole(INDEX + 4 * e, 0x3FFF, number)
+    whole(INDEX + 4 * e + 1, mask, value)
+}
+
+// What a monitor's descriptors and name come to in the endpoint
+// (dce_aud_az_configure, dce_audio.c:393-741): the speakers' word, the
+// first descriptor's word (linear PCM; the others 0), whether high bit
+// rates fit, the ids, the name's length and its words.
+const Sink = struct {
+    speakers: usize
+    pcm: usize
+    highRates: usize
+    ids: usize
+    nameLength: usize
+    name: [5]usize
+}
+
+fn configure(e: usize, s: *const Sink) -> void {
+    // HOT_PLUG_CONTROL's CLOCK_GATING_DISABLE on (409-414).
+    inside(e, 0x54, 0x1, 0x1)
+    // CHANNEL_SPEAKER: the allocation, LFE_PLAYBACK_LEVEL 0, HDMI_
+    // CONNECTION or DP_CONNECTION, bit 0 of EXTRA_CONNECTION_INFO 0
+    // (420-470).
+    inside(e, 0x25, 0x0307007F, s.*.speakers)
+    // ACP_DATA's SUPPORTS_AI (488-496).
+    inside(e, 0x27, 0x40, 0)
+    // AUDIO_DESCRIPTOR0 to 13 but 8 and 12 (the formats 1 to 14 but 9
+    // and 13), each written whole, 0 for a format the monitor lacks
+    // (500-574).
+    all(e, 0x28, 0xFFFFFF07, s.*.pcm)
+    const others = [_]usize{ 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x2E, 0x2F, 0x31, 0x32, 0x33, 0x35 }
+    for number in others { all(e, number, 0xFFFFFF07, 0) }
+    // RESPONSE_HBR's HBR_CAPABLE (582-591), RESPONSE_LIPSYNC's VIDEO_
+    // LIPSYNC and AUDIO_LIPSYNC, 0 for a monitor that names no latency
+    // (594-595).
+    inside(e, 0x38, 0x1, s.*.highRates)
+    inside(e, 0x37, 0xFF, 0)
+    inside(e, 0x37, 0xFF00, 0)
+    // SINK_INFO0 (the ids), 1 (the name's length and one), 2 and 3 (the
+    // port's ids: 0), 4 to 8 (the name) (597-735).
+    all(e, 0x3A, 0xFFFFFFFF, s.*.ids)
+    all(e, 0x3B, 0xFF, s.*.nameLength)
+    all(e, 0x3C, 0xFFFFFFFF, 0)
+    all(e, 0x3D, 0xFFFFFFFF, 0)
+    all(e, 0x3E, 0xFFFFFFFF, s.*.name[0])
+    all(e, 0x3F, 0xFFFFFFFF, s.*.name[1])
+    all(e, 0x40, 0xFFFFFFFF, s.*.name[2])
+    all(e, 0x41, 0xFFFFFFFF, s.*.name[3])
+    all(e, 0x42, 0xFFFF, s.*.name[4])
+    // CLOCK_GATING_DISABLE off (736-740).
+    inside(e, 0x54, 0x1, 0)
+}
+
+// dce_aud_az_enable (dce_audio.c:346-366): CLOCK_GATING_DISABLE and
+// AUDIO_ENABLED on, then CLOCK_GATING_DISABLE off.
+fn enable(e: usize) -> void {
+    inside(e, 0x54, 0x80000001, 0x80000001)
+    inside(e, 0x54, 0x1, 0)
+}
+
+// The card's audio clock for an HDMI output with sound: controller `c`,
+// the clock in kHz. dce_aud_wall_dto_setup, HDMI (dce_audio.c:821-835):
+// DCCG_AUDIO_DTO_SOURCE's DTO0_SOURCE_SEL the controller and DTO_SEL 0;
+// DTO0_MODULE the clock in 100 Hz; DTO0_PHASE 24 MHz in 100 Hz.
+fn hdmiDto(c: usize, clock: usize) -> void {
+    wanted = 0
+    field(0x16B, 0x37, c)
+    field(0x16D, 0xFFFFFFFF, clock * 10)
+    field(0x16C, 0xFFFFFFFF, 240000)
+}
+
+// The same for a DisplayPort output: the DP reference clock in kHz.
+// dce_aud_wall_dto_setup, DisplayPort (dce_audio.c:852-870): DCCG_AUDIO_
+// DTO_SEL 1; DTO1_MODULE the reference clock in 100 Hz; DTO1_PHASE 24
+// MHz in 100 Hz; DCCG_AUDIO_DTO2_USE_512FBR_DTO 1.
+fn dpDto(reference: usize) -> void {
+    wanted = 0
+    field(0x16B, 0x30, 0x10)
+    field(0x16F, 0xFFFFFFFF, reference * 10)
+    field(0x16E, 0xFFFFFFFF, 240000)
+    field(0x16B, 0x100000, 0x100000)
+}
+
+// Sound on an HDMI output: front end and endpoint `e`, the audio packets
+// a line holds, the N and CTS for 32, 44.1 and 48 kHz, the channels'
+// bits.
+fn hdmiList(e: usize, packets: usize, n: [3]usize, cts: [3]usize, channels: usize, s: *const Sink) -> void {
+    const f = scanout.DIG[e]
+    wanted = 0
+    // dce110_se_hdmi_audio_setup (dce_stream_encoder.c:1468-1477):
+    // enable_audio_clock (1375-1395): AFMT_CNTL's AFMT_AUDIO_CLOCK_EN.
+    field(f + 0x7E, 0x1, 0x1)
+    // setup_hdmi_audio (1255-1339): HDMI_AUDIO_PACKET_CONTROL's
+    // PACKETS_PER_LINE and DELAY_EN 1; AFMT_AUDIO_PACKET_CONTROL's
+    // 60958_CS_UPDATE; AFMT_AUDIO_PACKET_CONTROL2's LAYOUT_OVRD and
+    // 60958_OSF_OVRD 0; HDMI_ACR_PACKET_CONTROL's AUTO_SEND 1, SOURCE
+    // and AUDIO_PRIORITY 0.
+    field(f + 0x0B, 0x1F0030, (packets << 16) | 0x10)
+    field(f + 0x42, 0x4000000, 0x4000000)
+    field(f + 0x14, 0x10000001, 0)
+    field(f + 0x0C, 0x80001100, 0x1000)
+    // HDMI_ACR_32_0, _32_1, _44_0, _44_1, _48_0, _48_1: CTS in the
+    // bits from 12, N in the low twenty.
+    field(f + 0x2E, 0xFFFFF000, cts[0] << 12)
+    field(f + 0x2F, 0xFFFFF, n[0])
+    field(f + 0x30, 0xFFFFF000, cts[1] << 12)
+    field(f + 0x31, 0xFFFFF, n[1])
+    field(f + 0x32, 0xFFFFF000, cts[2] << 12)
+    field(f + 0x33, 0xFFFFF, n[2])
+    // AFMT_60958_0's CHANNEL_NUMBER_L 1 and CLOCK_ACCURACY 0; _1's
+    // CHANNEL_NUMBER_R 2; _2's CHANNEL_NUMBER_2 to _7: 3 to 8.
+    field(f + 0x38, 0x30F00000, 0x100000)
+    field(f + 0x39, 0xF00000, 0x200000)
+    field(f + 0x3F, 0xFFFFFF, 0x876543)
+    // audio_setup (1232-1253): AFMT_AUDIO_SRC_CONTROL whole, the
+    // endpoint; AFMT_AUDIO_PACKET_CONTROL2's AFMT_AUDIO_CHANNEL_ENABLE.
+    whole(f + 0x45, 0x7, e)
+    field(f + 0x14, 0xFF00, channels << 8)
+    configure(e, s)
+    // The audio info frame's part of dce110_stream_encoder_hdmi_set_
+    // stream_attribute (638-643): HDMI_INFOFRAME_CONTROL0's HDMI_AUDIO_
+    // INFO_SEND, AFMT_INFOFRAME_CONTROL0's AFMT_AUDIO_INFO_UPDATE,
+    // HDMI_INFOFRAME_CONTROL1's HDMI_AUDIO_INFO_LINE 2.
+    field(f + 0x0E, 0x10, 0x10)
+    field(f + 0x44, 0x80, 0x80)
+    field(f + 0x0F, 0x3F00, 0x200)
+    enable(e)
+    // audio_mute_control(false) (1436-1443): AFMT_AUDIO_PACKET_CONTROL's
+    // AFMT_AUDIO_SAMPLE_SEND.
+    field(f + 0x42, 0x1, 0x1)
+}
+
+// Sound on a DisplayPort output: front end and endpoint `e`.
+fn dpList(e: usize, channels: usize, s: *const Sink) -> void {
+    const f = scanout.DIG[e]
+    wanted = 0
+    // dce110_se_dp_audio_setup (dce_stream_encoder.c:1445-1451) =
+    // audio_setup.
+    whole(f + 0x45, 0x7, e)
+    field(f + 0x14, 0xFF00, channels << 8)
+    configure(e, s)
+    enable(e)
+    // dce110_se_dp_audio_enable (1453-1459): enable_audio_clock;
+    // setup_dp_audio (1341-1373): DP_SEC_AUD_N whole 0x8000, DP_SEC_
+    // TIMESTAMP whole 1, 60958_CS_UPDATE, LAYOUT_OVRD and 60958_OSF_OVRD
+    // 0, AFMT_AUDIO_INFO_UPDATE, AFMT_60958_0's CLOCK_ACCURACY 0;
+    // enable_dp_audio (1397-1412): DP_SEC_CNTL's ASP, then ATP and AIP,
+    // then STREAM_ENABLE.
+    field(f + 0x7E, 0x1, 0x1)
+    whole(f + 0xC9, 0xFFFFFF, 0x8000)
+    whole(f + 0xCD, 0x1, 0x1)
+    field(f + 0x42, 0x4000000, 0x4000000)
+    field(f + 0x14, 0x10000001, 0)
+    field(f + 0x44, 0x80, 0x80)
+    field(f + 0x38, 0x30000000, 0)
+    field(f + 0xC3, 0x10, 0x10)
+    field(f + 0xC3, 0x1100, 0x1100)
+    field(f + 0xC3, 0x1, 0x1)
+    field(f + 0x42, 0x1, 0x1)
+}
+
+fn differs(at: usize, what: []const u8) -> void {
+    if !show { return }
+    say("step ")
+    hex(at)
+    say(": ")
+    say(what)
+    if at < plan.count {
+        const s = &plan.steps[at]
+        say(" planned ")
+        hex(s.*.register)
+        say(" ")
+        hex(s.*.mask)
+        say(" ")
+        hex(s.*.value)
+        say(if s.*.live { " bits" } else { " whole" })
+    }
+    if at < wanted && at < LIST {
+        say(" wanted ")
+        hex(want[at][0])
+        say(" ")
+        hex(want[at][1])
+        say(" ")
+        hex(want[at][2])
+        say(if want[at][3] == 1 { " bits" } else { " whole" })
+    }
+    say("\n")
+}
+
+// Whether the plan's steps are the list's: as many, each a write of that
+// register, those bits, that value, in that way.
+fn same() -> bool {
+    var good = true
+    var k: usize = 0
+    while k < plan.count && k < wanted && k < LIST {
+        const s = &plan.steps[k]
+        if s.*.kind != mode.Kind.write || s.*.register != want[k][0] || s.*.mask != want[k][1] || s.*.value != want[k][2] || s.*.live != (want[k][3] == 1) {
+            differs(k, "not the same")
+            good = false
+        }
+        k += 1
+    }
+    if plan.count != wanted {
+        differs(k, "one list ends")
+        good = false
+    }
+    return good && plan.writes == plan.count
+}
+
+// Whether every write of the plan is to a word of audio's: the audio
+// The front end `e`'s audio words, the endpoint `e`'s index and data, the
+// codec's stream formats; none to the audio DTO (the card's: `planDto`),
+// a controller, a back end, a PLL or another front end.
+fn onlyAudio(e: usize, displayPort: bool) -> bool {
+    const hdmi = [_]usize{ 0x0B, 0x0C, 0x0E, 0x0F, 0x14, 0x2E, 0x2F, 0x30, 0x31, 0x32, 0x33, 0x38, 0x39, 0x3F, 0x42, 0x44, 0x45, 0x7E }
+    const port = [_]usize{ 0x14, 0x38, 0x42, 0x44, 0x45, 0x7E, 0xC3, 0xC9, 0xCD }
+    var k: usize = 0
+    while k < plan.count {
+        const register = plan.steps[k].register
+        var known = register == INDEX + 4 * e || register == INDEX + 4 * e + 1 || register == 0x182E
+        if displayPort {
+            for offset in port { if register == scanout.DIG[e] + offset { known = true } }
+        } else {
+            for offset in hdmi { if register == scanout.DIG[e] + offset { known = true } }
+        }
+        if !known {
+            differs(k, "not a word of audio's")
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+// ---- The EDIDs.
+
+var blob: [512]u8 = undefined
+
+fn sum(block: usize) -> void {
+    var total: usize = 0
+    var k: usize = 0
+    while k < 127 {
+        total += @intCast(usize, blob[block * 128 + k])
+        k += 1
+    }
+    blob[block * 128 + 127] = @intCast(u8, (256 - (total & 0xFF)) & 0xFF)
+}
+
+// A base block: the header, the maker's and the product's ids (bytes 8
+// to 11), version 1.4, one detailed timing (the user's monitor's own
+// mode: 266.64 MHz, 3840 of 4000, 1080 of 1111), a descriptor with the
+// monitor's name (0xFC; ended by a line feed when it is shorter than 13
+// characters, then spaces), and `extensions` in its count of extension
+// blocks.
+fn baseBlock(name: []const u8, extensions: usize) -> void {
+    var k: usize = 0
+    while k < 512 {
+        blob[k] = 0
+        k += 1
+    }
+    k = 1
+    while k < 7 {
+        blob[k] = 0xFF
+        k += 1
+    }
+    blob[8] = 0x10
+    blob[9] = 0xAC
+    blob[10] = 0x34
+    blob[11] = 0x12
+    blob[18] = 1
+    blob[19] = 4
+    const timingBytes = [_]u8{ 0x28, 0x68, 0x00, 0xA0, 0xF0, 0x38, 0x1F, 0x40, 0x30, 0x20, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1A }
+    k = 0
+    while k < 18 {
+        blob[54 + k] = timingBytes[k]
+        k += 1
+    }
+    blob[72 + 3] = 0xFC
+    k = 0
+    while k < 13 {
+        blob[72 + 5 + k] = if k < name.length { name[k] } else if k == name.length { 0x0A } else { 0x20 }
+        k += 1
+    }
+    blob[126] = @intCast(u8, extensions)
+    sum(0)
+}
+
+// A CTA-861 extension block at block `block`, of revision `revision`,
+// with these data blocks' bytes.
+fn ctaBlock(block: usize, revision: u8, data: []const u8) -> void {
+    const at = block * 128
+    blob[at] = 0x02
+    blob[at + 1] = revision
+    blob[at + 2] = @intCast(u8, 4 + data.length)
+    blob[at + 3] = 0x40
+    var k: usize = 0
+    while k < data.length {
+        blob[at + 4 + k] = data[k]
+        k += 1
+    }
+    sum(block)
+}
+
+// An audio block of one descriptor (linear PCM, two channels, every rate
+// from 32 to 192 kHz, 16, 20 and 24 bits), a speaker block (front left
+// and right) and the HDMI block.
+const HDMI_DATA = [_]u8{ 0x23, 0x09, 0x7F, 0x07, 0x83, 0x01, 0x00, 0x00, 0x65, 0x03, 0x0C, 0x00, 0x10, 0x00 }
+// The HDMI block alone.
+const SILENT_DATA = [_]u8{ 0x65, 0x03, 0x0C, 0x00, 0x10, 0x00 }
+// An audio block of one descriptor: linear PCM, two channels, 48 kHz, 16
+// bits. No speaker block.
+const DP_DATA = [_]u8{ 0x23, 0x09, 0x04, 0x01 }
+// Two descriptors in the first audio block (linear PCM as above; AC-3,
+// six channels, 32 to 48 kHz, 640 kbit/s), a speaker block of four bytes
+// (none: Linux takes one of three alone), a second audio block (not
+// read), a speaker block of three bytes (front left and right, the low
+// frequency one, the front centre: 7).
+const ODD_DATA = [_]u8{ 0x26, 0x09, 0x7F, 0x07, 0x15, 0x07, 0x50, 0x84, 0x3F, 0x00, 0x00, 0x00, 0x23, 0x0F, 0x7F, 0x07, 0x83, 0x07, 0x00, 0x00 }
+
+fn hdmiMonitor() -> edid.AudioInfo {
+    baseBlock("WIDE 49", 1)
+    ctaBlock(1, 3, HDMI_DATA[0..])
+    return edid.audio(&blob, 256)
+}
+
+fn dpMonitor() -> edid.AudioInfo {
+    baseBlock("PORT", 1)
+    ctaBlock(1, 3, DP_DATA[0..])
+    return edid.audio(&blob, 256)
+}
+
+fn named(info: *const edid.AudioInfo, text: []const u8) -> bool {
+    if @intCast(usize, info.*.nameLength) != text.length { return false }
+    var k: usize = 0
+    while k < text.length {
+        if info.*.name[k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn sad(info: *const edid.AudioInfo, at: usize, a: u8, b: u8, c: u8) -> bool {
+    return info.*.sads[at][0] == a && info.*.sads[at][1] == b && info.*.sads[at][2] == c
+}
+
+fn acrIs(clock: u32, rate: u32, n: u32, cts: u32) -> bool {
+    const got = audio.acr(clock, rate)
+    return got.n == n && got.cts == cts
+}
+
+
+// The bits that send something, of an HDMI output's front end `f` and
+// endpoint `e`: AFMT_AUDIO_SAMPLE_SEND; HDMI_AUDIO_INFO_SEND and _CONT;
+// HDMI_ACR_SEND and _CONT; the endpoint's AUDIO_ENABLED and CLOCK_
+// GATING_DISABLE. (HDMI_ACR_AUTO_SEND, HDMI_AUDIO_DELAY_EN and the audio
+// clock of the info frames' block stay on, as Linux leaves the first two
+// and as the AVI info frame needs the third.)
+fn sending(f: usize, e: usize, into: [*]usize) -> void {
+    into[0] = word(f + 0x42) & 0x1
+    into[1] = word(f + 0x0E) & 0x30
+    into[2] = word(f + 0x0C) & 0x3
+    into[3] = cell(e, 0x54) & 0x80000001
+}
+
+fn sameFour(a: [*]const usize, b: [*]const usize) -> bool {
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = arguments.length > 1
+    out = scanout.Card.{ .read = read, .now = now, .write = quiet }
+
+    // ---- What the EDID says of sound.
+    const wide = hdmiMonitor()
+    if !wide.takes || wide.sadCount != 1 || !sad(&wide, 0, 0x09, 0x7F, 0x07) { return 1 }
+    if wide.speakers != 0x01 || !named(&wide, "WIDE 49") { return 2 }
+    if wide.manufacturer != 0xAC10 || wide.product != 0x1234 { return 3 }
+    // Cut off at every length: nothing of what lies beyond is read (the
+    // bytes are there, in the test's array), so there is no sound before
+    // the extension block is whole; the name is the base block's.
+    var length: usize = 0
+    while length < 256 {
+        const cut = edid.audio(&blob, length)
+        if cut.takes || cut.sadCount != 0 { return 4 }
+        if length >= 128 && !named(&cut, "WIDE 49") { return 5 }
+        if length < 128 && cut.nameLength != 0 { return 6 }
+        length += 1
+    }
+    // (Inside the audio block: its tag is read, its descriptor is not.)
+    if edid.audio(&blob, 128 + 6).takes { return 7 }
+    // More bytes than the EDID has blocks: the blocks it counts alone.
+    if !edid.audio(&blob, 512).takes { return 8 }
+
+    baseBlock("WIDE 49", 1)
+    ctaBlock(1, 3, SILENT_DATA[0..])
+    const silent = edid.audio(&blob, 256)
+    // (Linux's speakers for an EDID that names none: 5.)
+    if silent.takes || silent.sadCount != 0 || silent.speakers != 5 || !named(&silent, "WIDE 49") { return 9 }
+
+    const port = dpMonitor()
+    if !port.takes || port.sadCount != 1 || !sad(&port, 0, 0x09, 0x04, 0x01) || port.speakers != 5 || !named(&port, "PORT") { return 10 }
+
+    baseBlock("THIRTEENCHARS", 1)
+    ctaBlock(1, 3, ODD_DATA[0..])
+    const odd = edid.audio(&blob, 256)
+    if !odd.takes || odd.sadCount != 2 || !sad(&odd, 0, 0x09, 0x7F, 0x07) || !sad(&odd, 1, 0x15, 0x07, 0x50) { return 11 }
+    if odd.speakers != 0x07 || !named(&odd, "THIRTEENCHARS") { return 12 }
+    // A monitor whose only descriptor is AC-3's.
+    baseBlock("CODED", 1)
+    const codedData = [_]u8{ 0x23, 0x15, 0x07, 0x50, 0x83, 0x01, 0x00, 0x00 }
+    ctaBlock(1, 3, codedData[0..])
+    const coded = edid.audio(&blob, 256)
+    if !coded.takes || coded.sadCount != 1 || !sad(&coded, 0, 0x15, 0x07, 0x50) { return 12 }
+    // A CTA extension of revision 2 has no data blocks; one that does not
+    // add up is not read; a base block that does not add up is none.
+    ctaBlock(1, 2, HDMI_DATA[0..])
+    if edid.audio(&blob, 256).takes { return 13 }
+    ctaBlock(1, 3, HDMI_DATA[0..])
+    blob[255] = blob[255] ^ 1
+    if edid.audio(&blob, 256).takes { return 14 }
+    ctaBlock(1, 3, HDMI_DATA[0..])
+    if !edid.audio(&blob, 256).takes { return 15 }
+    blob[127] = blob[127] ^ 1
+    const broken = edid.audio(&blob, 256)
+    if broken.takes || broken.nameLength != 0 { return 16 }
+    // A speaker block that names no speaker: Linux gives such a monitor
+    // no sound (dc_resource.c:2788-2790).
+    baseBlock("WIDE 49", 1)
+    const mute = [_]u8{ 0x23, 0x09, 0x7F, 0x07, 0x83, 0x00, 0x00, 0x00 }
+    ctaBlock(1, 3, mute[0..])
+    if edid.audio(&blob, 256).takes { return 17 }
+
+    // ---- N and CTS.
+    if !acrIs(148500, 48000, 6144, 148500) || !acrIs(74250, 44100, 6272, 82500) { return 20 }
+    if !acrIs(148500, 32000, 4096, 148500) || !acrIs(148500, 44100, 6272, 165000) { return 21 }
+    if !acrIs(25175, 44100, 7007, 31250) || !acrIs(25175, 48000, 6864, 28125) || !acrIs(25200, 32000, 4096, 25200) { return 22 }
+    if !acrIs(297000, 48000, 5120, 247500) || !acrIs(297000, 32000, 3072, 222750) || !acrIs(594000, 44100, 9408, 990000) { return 23 }
+    if !acrIs(74175, 32000, 11648, 210937) || !acrIs(148350, 48000, 5824, 140625) { return 24 }
+    if !acrIs(296700, 48000, 5824, 281250) || !acrIs(593400, 44100, 8918, 937500) || !acrIs(27027, 44100, 6272, 30030) || !acrIs(54054, 48000, 6144, 54054) { return 27 }
+    // A clock that is not in the table: N 4096, 6272, 6144 and the clock
+    // in kHz as CTS.
+    if !acrIs(266640, 48000, 6144, 266640) || !acrIs(266640, 44100, 6272, 266640) || !acrIs(266640, 32000, 4096, 266640) || !acrIs(108000, 48000, 6144, 108000) { return 25 }
+    // A rate the packets have no words for.
+    if !acrIs(148500, 96000, 0, 0) { return 26 }
+
+    const ownMode = own()
+    const fullMode = fullHd()
+    const dpMode = portMode()
+    const noRoom = blankless()
+
+    // ---- HDMI: the user's kind of output at its own mode.
+    onDp = false
+    card.reset()
+    card.firmware(1, 4, 4, true, 2, 266640)
+    const hdmiOut = output(1, 4)
+    if audio.endpointOf(&hdmiOut) != 4 { return 30 }
+    var before: [4]usize = undefined
+    sending(scanout.DIG[4], 4, &before)
+    var b = begin()
+    if audio.planEnable(&b, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.none { return 31 }
+    // 160 pixels of blanking: (160 - 58 - 16) / 32 = 2 packets a line,
+    // and 26 * 1080 * 60 / 10 = 168480 samples a second for eight
+    // channels: below 176400, so neither 176.4 nor 192 kHz stays in the
+    // descriptor (0x7F becomes 0x1F) and high bit rates do not fit.
+    const wideSink = Sink.{ .speakers = 0x10001, .pcm = 0x1F071F01, .highRates = 0, .ids = 0x1234AC10, .nameLength = 8, .name = [_]usize{ 0x45444957, 0x00393420, 0, 0, 0 } }
+    hdmiList(4, 2, [_]usize{ 4096, 6272, 6144 }, [_]usize{ 266640, 266640, 266640 }, 0x03, &wideSink)
+    if !same() { return 32 }
+    if !onlyAudio(4, false) { return 33 }
+    // The clock is `pixelClockKhz` alone: with a timing whose own clock
+    // field says another one, the same steps.
+    const otherClock = timing(1, 3840, 4000, 1080, 1111)
+    var b2 = begin()
+    if audio.planEnable(&b2, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &otherClock) != audio.Refusal.none || !same() { return 28 }
+    b = begin()
+    if audio.planEnable(&b, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.none || !same() { return 29 }
+    if b.live || b.gateMask != 0 { return 34 }
+    if !carry(0) { return 35 }
+    var during: [4]usize = undefined
+    sending(scanout.DIG[4], 4, &during)
+    if during[0] != 0x1 || during[1] != 0x10 || during[3] != 0x80000000 { return 36 }
+    // The descriptor and the name where the codec reads them.
+    if cell(4, 0x28) != 0x1F071F01 || cell(4, 0x25) != 0x10001 || cell(4, 0x3E) != 0x45444957 || cell(4, 0x3B) != 8 { return 37 }
+    // In that endpoint alone, and behind its data word: the word reads
+    // as the register the index names.
+    if cell(3, 0x28) != 0 || cell(5, 0x28) != 0 { return 18 }
+    write(INDEX + 16, 0x28)
+    if word(INDEX + 17) != 0x1F071F01 { return 18 }
+    write(INDEX + 16, 0x3B)
+    if word(INDEX + 17) != 8 { return 18 }
+    // Off again: no samples, the endpoint off, no audio info frames.
+    var off = begin()
+    audio.planDisable(&off, &hdmiOut, audio.Wire.hdmi, 4)
+    wanted = 0
+    field(scanout.DIG[4] + 0x42, 0x1, 0)
+    // dce_aud_az_disable (dce_audio.c:368-391).
+    inside(4, 0x54, 0x1, 0x1)
+    inside(4, 0x54, 0x80000000, 0)
+    inside(4, 0x54, 0x1, 0)
+    // gpu_mode.mlx's `packetsOff`: what it finds on as the plan is made
+    // (the audio info frame; the samples, whose bit the plan's first
+    // write clears only when it is carried out).
+    field(scanout.DIG[4] + 0x0E, 0x330, 0)
+    field(scanout.DIG[4] + 0x42, 0x1, 0)
+    if !same() { return 38 }
+    if !onlyAudio(4, false) || off.live { return 39 }
+    if !carry(0) { return 40 }
+    var after: [4]usize = undefined
+    sending(scanout.DIG[4], 4, &after)
+    if !sameFour(&before, &after) { return 41 }
+    // Off when nothing is on: the same writes but the info frames', none
+    // of which sets a bit.
+    var again = begin()
+    audio.planDisable(&again, &hdmiOut, audio.Wire.hdmi, 4)
+    if plan.count != 7 || !carry(0) { return 42 }
+    sending(scanout.DIG[4], 4, &after)
+    if !sameFour(&before, &after) { return 43 }
+
+    // 1080p at 148.5 MHz: the table's N and CTS, six packets a line,
+    // 87 * 1080 * 60 / 10 = 563760 samples a second: every rate stays
+    // and high bit rates fit.
+    card.reset()
+    // (The card's `reset` empties the endpoints.)
+    if cell(4, 0x28) != 0 || cell(4, 0x3E) != 0 { return 19 }
+    card.firmware(0, 4, 4, true, 2, 148500)
+    const full = output(0, 4)
+    var c = begin()
+    if audio.planEnable(&c, &full, audio.Wire.hdmi, &wide, 148500, 4, &fullMode) != audio.Refusal.none { return 44 }
+    const fullSink = Sink.{ .speakers = 0x10001, .pcm = 0x7F077F01, .highRates = 1, .ids = 0x1234AC10, .nameLength = 8, .name = [_]usize{ 0x45444957, 0x00393420, 0, 0, 0 } }
+    hdmiList(4, 6, [_]usize{ 4096, 6272, 6144 }, [_]usize{ 148500, 165000, 148500 }, 0x03, &fullSink)
+    if !same() { return 45 }
+
+    // A monitor that takes AC-3 too: the codec's stream formats after
+    // the descriptors (dce_audio.c:576-579), the second descriptor's
+    // word, the name's thirteen characters and their count and one.
+    var d = begin()
+    if audio.planEnable(&d, &full, audio.Wire.hdmi, &odd, 148500, 4, &fullMode) != audio.Refusal.none { return 46 }
+    var formats: usize = 0
+    var second: usize = 0
+    var k: usize = 0
+    while k < plan.count {
+        if plan.steps[k].register == 0x182E && plan.steps[k].value == 0x05 && !plan.steps[k].live { formats += 1 }
+        if k > 0 && plan.steps[k - 1].register == INDEX + 16 && plan.steps[k - 1].value == 0x29 && plan.steps[k].register == INDEX + 17 { second = plan.steps[k].value }
+        k += 1
+    }
+    if formats != 1 || second != 0x00500705 || plan.count != 81 { return 47 }
+    if !carry(0) || cell(4, 0x3B) != 14 || cell(4, 0x41) != 0x53 || cell(4, 0x40) != 0x52414843 { return 48 }
+    // (Front left and right, the low frequency one, the front centre.)
+    if word(scanout.DIG[4] + 0x14) & 0xFF00 != 0x0F00 || cell(4, 0x25) & 0x7F != 0x07 { return 49 }
+
+    // ---- The refusals: nothing is added to the plan.
+    var e = begin()
+    if audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &silent, 266640, 4, &ownMode) != audio.Refusal.no_sound || plan.count != 0 || plan.writes != 0 { return 50 }
+    // The card's straps: HDMI disabled, or no audio pin strap.
+    card.store(0x4819, 0x40)
+    if audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.straps || plan.count != 0 { return 51 }
+    card.store(0x4819, 0)
+    card.store(0x4818, 0x4000)
+    if audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.straps || plan.count != 0 { return 52 }
+    card.store(0x4818, 0x8000)
+    // No refusal for what is played: a monitor that says it takes sound
+    // takes the kernel's 48000 Hz, two channels, 16 bits, whatever its
+    // descriptors list. One whose only descriptor is AC-3's (and that
+    // says basic audio) gets its output; so does the DisplayPort
+    // monitor's EDID on HDMI, whose linear PCM is 48 kHz alone.
+    if audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &coded, 266640, 4, &ownMode) != audio.Refusal.none || plan.count != 81 { return 53 }
+    e = begin()
+    if audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &port, 266640, 4, &ownMode) != audio.Refusal.none || plan.count != 80 { return 54 }
+    e = begin()
+    // An endpoint the card has not (it has `ENDPOINTS` of them: the
+    // table card models eight), a timing that is none, no clock.
+    if audio.ENDPOINTS != 6 || audio.planEnable(&e, &hdmiOut, audio.Wire.hdmi, &wide, 266640, @intCast(u8, audio.ENDPOINTS), &ownMode) != audio.Refusal.no_endpoint || plan.count != 0 { return 56 }
+    var none = begin()
+    if audio.planEnable(&none, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &noRoom) != audio.Refusal.no_room || plan.count != 0 { return 57 }
+    if audio.planEnable(&none, &hdmiOut, audio.Wire.hdmi, &wide, 0, 4, &noRoom) != audio.Refusal.no_clock || plan.count != 0 { return 58 }
+    // A plan with no room left for these steps: refused, and the plan
+    // says by its count that it is none (gpu_mode.mlx's own way).
+    var long = begin()
+    plan.count = mode.STEPS - 79
+    if audio.planEnable(&long, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.too_long || plan.count <= mode.STEPS { return 55 }
+    long = begin()
+    plan.count = mode.STEPS - 80
+    if audio.planEnable(&long, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.none || plan.count != mode.STEPS { return 80 }
+    // Each refusal has its words for the log.
+    const refusals = [_]audio.Refusal{ audio.Refusal.no_sound, audio.Refusal.straps, audio.Refusal.no_endpoint, audio.Refusal.no_clock, audio.Refusal.no_room, audio.Refusal.too_long }
+    var r: usize = 0
+    while r < refusals.length {
+        if audio.refusalText(refusals[r]).length == 0 { return 81 }
+        var earlier: usize = 0
+        while earlier < r {
+            if std.text.same(audio.refusalText(refusals[earlier]), audio.refusalText(refusals[r])) { return 81 }
+            earlier += 1
+        }
+        r += 1
+    }
+    if !std.text.same(audio.refusalText(audio.Refusal.no_sound), "the monitor takes no sound") || audio.refusalText(audio.Refusal.none).length != 0 { return 82 }
+    // And with all of it right again, it is planned.
+    var f = begin()
+    if audio.planEnable(&f, &hdmiOut, audio.Wire.hdmi, &wide, 266640, 4, &ownMode) != audio.Refusal.none || plan.count != 80 { return 59 }
+
+    // ---- The card's audio clock (`planDto`): HDMI's from controller
+    // 1's pixel clock; the words are the DTO's alone; no clock, no step.
+    var t = begin()
+    if !audio.planDto(&t, &hdmiOut, audio.Wire.hdmi, 266640, GENERATOR) { return 83 }
+    hdmiDto(1, 266640)
+    if !same() || t.live || plan.count != 3 { return 83 }
+    t = begin()
+    if !audio.planDto(&t, &full, audio.Wire.hdmi, 148500, 0) { return 84 }
+    hdmiDto(0, 148500)
+    if !same() || !carry(0) || word(0x16B) & 0x37 != 0 || word(0x16D) != 1485000 || word(0x16C) != 240000 { return 84 }
+    t = begin()
+    if audio.planDto(&t, &hdmiOut, audio.Wire.hdmi, 0, GENERATOR) || plan.count != 0 { return 85 }
+
+    // ---- DisplayPort: the monitor on connector 0 (front end 2).
+    onDp = true
+    // (The DisplayPort card's endpoints are the same card's: what the
+    // HDMI plans left is there until its `reset`, inside `usersOnDp`.)
+    if cell(4, 0x3B) != 14 { return 72 }
+    baseBlock("PORT", 1)
+    ctaBlock(1, 3, DP_DATA[0..])
+    dp.usersOnDp(0, 0x0A, 4, 0, 0x12, 0x0A, blob[0..256])
+    const dpOut = output(0, 2)
+    if cell(4, 0x3B) != 0 || audio.endpointOf(&dpOut) != 2 { return 60 }
+    const f2 = scanout.DIG[2]
+    const dpBefore = [_]usize{ word(f2 + 0x42) & 0x1, word(f2 + 0xC3) & 0x11111, cell(2, 0x54) & 0x80000001, 0 }
+    var g = begin()
+    if audio.planEnable(&g, &dpOut, audio.Wire.displayport, &port, 108000, 2, &dpMode) != audio.Refusal.none { return 61 }
+    // The fixture's DENTIST_DISPCLK_CNTL is 0x08000018: the reference
+    // clock's divider number 8, which is 2: 3600 MHz / 2 = 1800 MHz.
+    // No speaker block: Linux's 5, front left, right and centre.
+    const portSink = Sink.{ .speakers = 0x20005, .pcm = 0x04010401, .highRates = 1, .ids = 0x1234AC10, .nameLength = 5, .name = [_]usize{ 0x54524F50, 0, 0, 0, 0 } }
+    dpList(2, 0x0B, &portSink)
+    if !same() { return 62 }
+    if !onlyAudio(2, true) || g.live { return 63 }
+    // The card's audio clock for it: DTO 1 from the reference clock,
+    // which the pixel clock has no part in. A ROM that does not say the
+    // generator's output (0): Linux's 3600 MHz, the same steps. Another
+    // generator: its clock over 2.
+    var g0 = begin()
+    if !audio.planDto(&g0, &dpOut, audio.Wire.displayport, 108000, GENERATOR) { return 75 }
+    dpDto(1800000)
+    if !same() || g0.live || plan.count != 4 { return 75 }
+    g0 = begin()
+    if !audio.planDto(&g0, &dpOut, audio.Wire.displayport, 0, 0) || !same() { return 76 }
+    var g1 = begin()
+    if !audio.planDto(&g1, &dpOut, audio.Wire.displayport, 108000, 3200000) { return 77 }
+    dpDto(1600000)
+    if !same() { return 77 }
+    g1 = begin()
+    if !audio.planDto(&g1, &dpOut, audio.Wire.displayport, 108000, GENERATOR) || !carry(0) { return 78 }
+    if word(0x16B) & 0x100030 != 0x100010 || word(0x16F) != 18000000 || word(0x16E) != 240000 { return 79 }
+    g = begin()
+    if audio.planEnable(&g, &dpOut, audio.Wire.displayport, &port, 108000, 2, &dpMode) != audio.Refusal.none { return 78 }
+    dpList(2, 0x0B, &portSink)
+    if !same() { return 79 }
+    if !carry(0) { return 64 }
+    if word(f2 + 0x42) & 0x1 != 0x1 || word(f2 + 0xC3) & 0x11111 != 0x1111 || cell(2, 0x54) & 0x80000001 != 0x80000000 { return 65 }
+    // The straps do not matter to DisplayPort (dc_resource.c:329-354).
+    card.store(0x4819, 0x40)
+    var h = begin()
+    if audio.planEnable(&h, &dpOut, audio.Wire.displayport, &port, 108000, 2, &dpMode) != audio.Refusal.none || plan.count != wanted { return 66 }
+    card.store(0x4819, 0)
+    // Off: the samples, the secondary packets (dce110_se_disable_dp_
+    // audio, dce_stream_encoder.c:1414-1434: the stream of them too when
+    // nothing else of it is on), the endpoint.
+    var i = begin()
+    audio.planDisable(&i, &dpOut, audio.Wire.displayport, 2)
+    wanted = 0
+    field(f2 + 0x42, 0x1, 0)
+    field(f2 + 0xC3, 0x11110, 0)
+    field(f2 + 0xC3, 0x1, 0)
+    inside(2, 0x54, 0x1, 0x1)
+    inside(2, 0x54, 0x80000000, 0)
+    inside(2, 0x54, 0x1, 0)
+    if !same() { return 67 }
+    if plan.steps[2].gate != f2 + 0xC3 || plan.steps[2].gateMask != 0xFFFFFFFE || plan.steps[2].gateValue != 0 || plan.steps[1].gateMask != 0 || plan.steps[3].gateMask != 0 { return 68 }
+    if !onlyAudio(2, true) || i.live || i.gateMask != 0 { return 69 }
+    if !carry(0) { return 70 }
+    const dpAfter = [_]usize{ word(f2 + 0x42) & 0x1, word(f2 + 0xC3) & 0x11111, cell(2, 0x54) & 0x80000001, 0 }
+    if !sameFour(&dpBefore, &dpAfter) { return 71 }
+    // With another secondary packet on (here bit 20, the general control
+    // packet's), the stream of them stays on.
+    var j = begin()
+    if audio.planEnable(&j, &dpOut, audio.Wire.displayport, &port, 108000, 2, &dpMode) != audio.Refusal.none || !carry(0) { return 73 }
+    write(f2 + 0xC3, @intCast(u32, word(f2 + 0xC3) | 0x100000))
+    var l = begin()
+    audio.planDisable(&l, &dpOut, audio.Wire.displayport, 2)
+    if !carry(0) || word(f2 + 0xC3) != 0x100001 { return 74 }
+    return 13
+}

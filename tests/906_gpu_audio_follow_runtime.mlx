@@ -1,0 +1,767 @@
+// The sound of a Radeon's outputs follows their picture (projects/brix/
+// kernel/gpu_sound.mlx, with gpu_audio.mlx's plans, gpu_set.mlx's carrying
+// out of them, gpu_change.mlx and gpu_together.mlx where they call it, and
+// the HD Audio driver, hda.mlx, all built for the host): the user's card
+// as a table (tests/support/switch_card.mlx, as test 498 puts the
+// kernel's side together on it) with the card's HD Audio function beside
+// it (tests/support/hda_card.mlx's Radeon codec: six pins, 3 + 2n).
+// - The picture's writes with nobody asked for sound (the module not
+//   begun: the display's driver as it was) are kept, for the boot's mode
+//   set and for a mode change, with a monitor that takes sound and with
+//   one that does not. Everything below is held against them.
+// - No HD Audio function: the boot's and the change's writes are those,
+//   no node, and the log says why, once each.
+// - A monitor that takes no sound: the same, with its own reason.
+// - A monitor that takes sound: the boot's writes are those, then the
+//   audio's (the card's audio clock first), then a node named "HDMI: "
+//   and the monitor's name, of the kind HDMI; the N and CTS of the audio
+//   clock packets are the pixel clock's. A mode change: the old node is
+//   gone before the first write (its holder's write answers "peer gone"),
+//   the HD Audio driver, still resetting the old stream, is asked again
+//   at the ticks and gives the node a few ticks later, N and CTS are the
+//   new clock's. The monitor pulled: the node goes, the display's side
+//   is off; plugged in again: sound again.
+// - A card whose update bits read back 0 and whose endpoint data word
+//   reads back another word: the output gets its node all the same, and
+//   the log has a line a register, once.
+// - A controller with no stream left: asked for a second of ticks, then
+//   the reason once, the display's side off again, and nothing is asked
+//   after it (a stream that becomes free is not taken).
+// - Two outputs by the module's own calls, HDMI on controller 1 and
+//   DisplayPort on controller 0: two nodes, two pins, two endpoints; the
+//   card's audio clock is the HDMI output's and stays it when the
+//   DisplayPort output's sound comes; the HDMI output goes: the clock is
+//   the DisplayPort one's (DTO 1, from the reference clock); the last one
+//   goes: nothing is written for the clock.
+// With an argument, the log of every case is printed.
+// Exits 13.
+const std = @import("std")
+const scanout = @import("../projects/brix/kernel/gpu_display.mlx")
+const edid = @import("../projects/brix/kernel/edid.mlx")
+const mode = @import("../projects/brix/kernel/gpu_mode.mlx")
+const set = @import("../projects/brix/kernel/gpu_set.mlx")
+const atom = @import("../projects/brix/kernel/atom.mlx")
+const videorom = @import("../projects/brix/kernel/gpu_rom.mlx")
+const plug = @import("../projects/brix/kernel/gpu_plug.mlx")
+const ddc = @import("../projects/brix/kernel/gpu_ddc.mlx")
+const rule = @import("../projects/brix/kernel/gpu_switch.mlx")
+const changing = @import("../projects/brix/kernel/gpu_change.mlx")
+const together = @import("../projects/brix/kernel/gpu_together.mlx")
+const dm = @import("../projects/brix/kernel/display_modes.mlx")
+const audio = @import("../projects/brix/kernel/gpu_audio.mlx")
+const following = @import("../projects/brix/kernel/gpu_sound.mlx")
+const sound = @import("../projects/brix/kernel/sound.mlx")
+const hda = @import("../projects/brix/kernel/hda.mlx")
+const codecs = @import("../projects/brix/kernel/hdacodec.mlx")
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+const Pci = @import("../projects/brix/kernel/pci.mlx").Pci
+const rom = @import("./support/atom_rom.mlx")
+const display = @import("./support/tmds_card.mlx")
+const lines = @import("./support/plug_card.mlx")
+const card = @import("./support/switch_card.mlx")
+const sounds = @import("./support/hda_card.mlx")
+const device_memory = @import("./support/device_memory.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var show = false
+var failed: u8 = 0
+var name: []const u8 = undefined
+
+fn expect(holds: bool, what: []const u8) -> void {
+    if holds { return }
+    say("not as expected (")
+    say(name)
+    say("): ")
+    say(what)
+    say("\n")
+    if failed == 0 { failed = 1 }
+}
+
+fn once(text: []const u8) -> void { expect(display.count(text) == 1, text) }
+
+fn noLine(text: []const u8) -> void {
+    if !display.has(text) { return }
+    say("said, but should not be (")
+    say(name)
+    say("): ")
+    say(text)
+    say("\n")
+    if failed == 0 { failed = 2 }
+}
+
+fn logWrite(text: []const u8) -> void {
+    display.logWrite(text)
+    if show { say(text) }
+}
+
+const MS: usize = 1000000
+const STEREO = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
+// The card's HD Audio function: 01:00.1.
+const RADEON: usize = (1 << 16) | (1 << 8)
+// The clock generator's output as the cards' ROMs have it, in kHz.
+const GENERATOR: usize = 3600000
+
+// ---- The card as the driver reads and writes it. A card that does not
+// read back what sound writes (`odd`): the two bits that take something
+// anew (AFMT_60958_CS_UPDATE of AFMT_AUDIO_PACKET_CONTROL,
+// AFMT_AUDIO_INFO_UPDATE of AFMT_INFOFRAME_CONTROL0) read 0 on front end
+// 4, and endpoint 4's data word reads as every bit turned round.
+var odd = false
+const FRONT: usize = 0x4E00
+const DATA4: usize = 0x17A9 + 4 * 4
+
+fn read(number: usize) -> u32 {
+    const value = card.read(number)
+    if !odd { return value }
+    if number == FRONT + 0x42 { return value & 0xFBFFFFFF }
+    if number == FRONT + 0x44 { return value & 0xFFFFFF7F }
+    if number == DATA4 { return value ^ 0xFFFFFFFF }
+    return value
+}
+
+fn word(number: usize) -> usize { return @intCast(usize, card.read(number)) }
+
+fn out() -> scanout.Card { return scanout.Card.{ .read = read, .now = card.now, .write = logWrite } }
+
+// Every write of the display's through the hands lent here: at the first
+// one after `watchFor`, whether the node `watched` is still there.
+var watched: usize = sound.NONE
+var watching1 = false
+var thereAtFirst = false
+
+fn watchFor(slot: usize) -> void {
+    watched = slot
+    watching1 = true
+    thereAtFirst = false
+}
+
+fn displayWrite(number: usize, value: u32) -> void {
+    if watching1 {
+        watching1 = false
+        thereAtFirst = sound.present(watched)
+    }
+    card.write(number, value)
+}
+
+// ---- The ROM and what is read of it.
+var builder: rom.Builder = undefined
+var machine: atom.Atom = undefined
+var scratch: [16384]u32 = undefined
+var board: videorom.Board = undefined
+var information: videorom.Firmware = undefined
+
+fn open() -> void {
+    card.makeRom(&builder, card.NEVER, display.Ending.plain)
+    expect(machine.open(builder.image(), scratch[0..]) == atom.Opened.ok, "the ROM made here opens")
+    videorom.readFirmware(&machine, &information)
+    videorom.readBoard(&machine, &board)
+}
+
+// ---- The monitors' EDIDs: test 498's user's (3840x1080 at 270270 kHz,
+// its HDMI block in the extension, two standard timings: 1920x1080 and
+// 1280x720 at 60 Hz), which says nothing of sound; and the same monitor
+// with a name ("SOUNDBAR"), an audio block of one descriptor (linear PCM,
+// two channels, 32 to 192 kHz, 16 to 24 bits) and a speaker block (front
+// left and right) before its HDMI block.
+var silent: [256]u8 = undefined
+var loud: [256]u8 = undefined
+
+fn resum(bytes: []u8, block: usize) -> void {
+    var sum: usize = 0
+    var k: usize = 0
+    while k < 127 {
+        sum += @intCast(usize, bytes[block * 128 + k])
+        k += 1
+    }
+    bytes[block * 128 + 127] = @intCast(u8, (256 - (sum & 0xFF)) & 0xFF)
+}
+
+fn users(bytes: []u8) -> void {
+    _ = lines.edid(bytes, 2, true)
+    const wide = [_]u8{ 0x93, 0x69, 0x00, 0xC8, 0xF0, 0x38, 0x23, 0x40, 48, 32, 0x35, 0x00 }
+    var k: usize = 0
+    while k < 12 {
+        bytes[54 + k] = wide[k]
+        k += 1
+    }
+    bytes[71] = 0x1A
+    bytes[38] = 0xD1
+    bytes[39] = 0xC0
+    bytes[40] = 0x81
+    bytes[41] = 0xC0
+    resum(bytes, 0)
+}
+
+const MONITOR = "SOUNDBAR"
+
+fn makeEdids() -> void {
+    users(silent[0..])
+    users(loud[0..])
+    // The name: the second descriptor, tag 0xFC, ended by a line feed.
+    loud[72 + 3] = 0xFC
+    var k: usize = 0
+    while k < 13 {
+        loud[72 + 5 + k] = if k < MONITOR.length { MONITOR[k] } else if k == MONITOR.length { 0x0A } else { 0x20 }
+        k += 1
+    }
+    resum(loud[0..], 0)
+    const data = [_]u8{ 0x23, 0x09, 0x7F, 0x07, 0x83, 0x01, 0x00, 0x00, 0x67, 0x03, 0x0C, 0x00, 0x10, 0x00, 0x00, 60 }
+    loud[128 + 2] = @intCast(u8, 4 + data.length)
+    loud[128 + 3] = 0x40
+    k = 0
+    while k < data.length {
+        loud[128 + 4 + k] = data[k]
+        k += 1
+    }
+    resum(loud[0..], 1)
+}
+
+// ---- The kernel's side, as gpu.mlx puts it together (test 498's).
+var watch: plug.Watch = undefined
+var verdict: plug.Verdict = undefined
+var follow: rule.Follow = undefined
+var decided: rule.Decision = undefined
+var bootReadout: scanout.Readout = undefined
+var bootPlan: mode.Plan = undefined
+var bootResult: set.Result = undefined
+var memory: scanout.Memory = undefined
+var seen: changing.Seen = undefined
+var machinery: changing.Lent = undefined
+var switchLent: rule.Lent = undefined
+var lentHands: set.Hands = undefined
+var lentTables: set.Tables = undefined
+var facts: mode.Rom = undefined
+var ddcHands: ddc.Hands = undefined
+var driver: together.Driver = undefined
+var watching = false
+
+fn hold() -> usize { return 0 }
+fn release() -> void {}
+
+fn lend() -> void {
+    lentHands = set.Hands.{ .write = displayWrite, .clear = display.clear }
+    lentTables = set.Tables.{ .machine = &machine, .hands = display.hands(), .aside = display.setAside }
+    facts = mode.Rom.{ .machine = &machine, .board = &board, .firmware = &information }
+    ddcHands = ddc.Hands.{ .write = card.write }
+}
+
+// The machine made anew: the firmware's 1280x960 out of connector 2 on
+// DIG 4 by DVI signalling, its line high, the monitor `bytes` on it.
+fn machineWith(title: []const u8, bytes: []const u8) -> void {
+    name = title
+    if show {
+        say("-- ")
+        say(title)
+        say("\n")
+    }
+    odd = false
+    card.users(107962, 1 << 6)
+    card.monitor(2, bytes)
+}
+
+// The writes of the display so far, and whether they are these.
+const KEPT: usize = 2048
+
+const Writes = struct {
+    count: usize
+    to: [KEPT]usize
+    with: [KEPT]usize
+}
+
+fn keep(into: *Writes, from: usize) -> void {
+    into.*.count = 0
+    var k = from
+    while k < display.written && into.*.count < KEPT {
+        into.*.to[into.*.count] = display.writtenTo[k]
+        into.*.with[into.*.count] = display.writtenWith[k]
+        into.*.count += 1
+        k += 1
+    }
+}
+
+// Whether the writes from `from` on begin with `kept`'s, all of them.
+fn begins(kept: *const Writes, from: usize) -> bool {
+    if kept.*.count == 0 || display.written < from + kept.*.count { return false }
+    var k: usize = 0
+    while k < kept.*.count {
+        if display.writtenTo[from + k] != kept.*.to[k] || display.writtenWith[from + k] != kept.*.with[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+fn same(kept: *const Writes, from: usize) -> bool { return begins(kept, from) && display.written == from + kept.*.count }
+
+// How often `register` was written from `from` on.
+fn writtenTo(register: usize, from: usize) -> usize {
+    var count: usize = 0
+    var k = from
+    while k < display.written && k < display.WRITES {
+        if display.writtenTo[k] == register { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+// The boot as gpu.mlx makes it (test 498's `boot`): every connector
+// looked at, the monitors asked, the rule at boot, the plan for the
+// monitor's own mode carried out and the sound told what came of it
+// (gpu.mlx's `setDisplay`), the one driver begun (`joinUp`). `oddAfter`:
+// from the picture's last write on the card reads sound's words back
+// oddly.
+var bootWrites: usize = 0
+
+fn boot(oddAfter: bool) -> void {
+    const c = out()
+    const h = ddc.Hands.{ .write = card.write }
+    plug.survey(&c, &machine, &board, &watch.ports)
+    watch.begin(&c, 6, 100000)
+    plug.detect(&watch.ports, &verdict)
+    plug.askAtBoot(&c, &h, card.pause, 6, 100000, &watch.ports, &watch.reader)
+    decided = rule.atBoot(&c, &watch.ports, &verdict, &follow, rule.How.follows)
+    memory = scanout.Memory.{ .aperture = 256 * 1024 * 1024, .pictureOffset = 0, .pictureBytes = 1280 * 960 * 4, .pictureWidth = 1280, .pictureHeight = 960, .picturePitch = 1280 }
+    scanout.report(&c, &memory, &bootReadout)
+    const s = verdict.output
+    mode.makeFor(&c, &bootReadout, &memory, &watch.ports.ports[s].monitor, &watch.ports.ports[s].offer, &facts, mode.Wish.own, &bootPlan)
+    _ = set.attemptWith(&c, &lentHands, &lentTables, &bootPlan, true, &bootResult)
+    bootWrites = display.written
+    if bootResult.outcome == set.Outcome.done { following.after(&bootPlan, &bootResult) }
+    odd = oddAfter
+    plug.serveAll(&c, &watch.ports)
+    rule.begin(&follow, follow.how, &watch.ports, bootPlan.controller, memory.pictureWidth, memory.pictureHeight, watch.ports.ports[s].heard.data(), 0, 0, 0)
+    _ = rule.carried(&c, &follow, &watch.ports, &bootPlan, &bootResult, decided)
+    memory.pictureOffset = bootPlan.offset
+    memory.pictureBytes = bootPlan.bytes
+    memory.pictureWidth = bootPlan.width
+    memory.pictureHeight = bootPlan.height
+    memory.picturePitch = bootPlan.pitch
+    changing.begin(&seen)
+    seen.memory = memory
+    seen.offer = watch.ports.ports[s].offer
+    machinery = changing.Lent.{ .card = out(), .hands = lentHands, .tables = &lentTables, .rom = facts, .hold = hold, .release = release, .aside = display.setAside }
+    display.setAside(true)
+    changing.look(&machinery, &seen)
+    display.setAside(false)
+    switchLent = rule.Lent.{ .hands = &lentHands, .tables = &lentTables, .rom = &facts, .memory = &seen.memory, .readout = &seen.readout, .plan = &seen.plan, .result = &seen.result, .change = &machinery, .seen = &seen }
+    watching = true
+    driver.card = out()
+    driver.watch = &watch
+    driver.follow = &follow
+    driver.lent = &switchLent
+    driver.change = &machinery
+    driver.seen = &seen
+    driver.hands = &ddcHands
+    driver.pause = card.pause
+    driver.watching = &watching
+    together.begin(&driver)
+    expect(bootResult.outcome == set.Outcome.done && follow.showing == 2 && follow.width == 3840 && follow.clock == 270270, "the boot set the monitor's own mode on connector 2")
+}
+
+// ---- The HD Audio function, and the timer's ticks (10 ms apart) as
+// trap.mlx has them: the HD Audio driver's steps, then the display's
+// driver's, and what that found due on the trap's way back.
+fn soundSteps() -> void {
+    if sounds.pending() { hda.interrupted() }
+    hda.tick()
+    device_memory.pass(10)
+}
+
+fn tick() -> void {
+    card.pass(10 * MS)
+    soundSteps()
+    together.tick(&driver)
+    if together.isDue(&driver) { _ = together.carryDue(&driver, null) }
+}
+
+fn ticks(count: usize) -> void {
+    var k: usize = 0
+    while k < count {
+        tick()
+        k += 1
+    }
+}
+
+// Every node there is ended and its stream reset; then no controller at
+// all, or the Radeon's function found anew with `streams` output streams
+// and brought up.
+fn noFunction() -> void {
+    var slot: usize = 0
+    while slot < sound.MAX_OUTPUTS {
+        hda.stopOutput(slot)
+        slot += 1
+    }
+    var k: usize = 0
+    while k < 8 {
+        soundSteps()
+        k += 1
+    }
+    hda.begin()
+}
+
+fn function(streams: usize) -> void {
+    noFunction()
+    sounds.radeon(0x00100300)
+    sounds.sense = codecs.PINSENSE_PRESENCE | codecs.PINSENSE_ELDV
+    sounds.outputs = streams
+    sounds.reset()
+    expect(hda.attach(RADEON, sounds.BASE, sounds.wire(), Pci.BY_MSI) == 0, "the HD Audio function found")
+    var k: usize = 0
+    while k < 12 {
+        soundSteps()
+        k += 1
+    }
+    var pins: [8]hda.PinInfo = undefined
+    expect(hda.controllerAt(RADEON) == 0 && hda.pins(0, pins[0..]) == 6, "its codec's six pins known")
+}
+
+fn nodes() -> usize {
+    var count: usize = 0
+    var k: usize = 0
+    while k < sound.MAX_OUTPUTS {
+        if sound.present(k) { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+var said: [sound.RECORD_BYTES]u8 = undefined
+
+fn field(at: usize) -> usize { return @intCast(usize, said[at]) | (@intCast(usize, said[at + 1]) << 8) | (@intCast(usize, said[at + 2]) << 16) | (@intCast(usize, said[at + 3]) << 24) }
+
+// The node's record: its kind and its name.
+fn recorded(slot: usize, kind: sound.Kind, text: []const u8) -> bool {
+    if sound.record(slot, &said, sound.RECORD_BYTES) != sound.RECORD_BYTES { return false }
+    if field(4) != @intCast(usize, @intFromEnum(kind)) || field(8) != 48000 || field(12) != 2 || field(16) != 16 || field(28) != text.length { return false }
+    var k: usize = 0
+    while k < text.length {
+        if said[64 + k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+var frame = [_]u8{ 0, 0, 0, 0 }
+
+// Whether front end 4 sends audio as an HDMI output with sound does: the
+// samples (AFMT_AUDIO_PACKET_CONTROL's AFMT_AUDIO_SAMPLE_SEND), endpoint
+// 4 enabled (its register 0x54: the enable bit set, the mute bit clear),
+// and N and CTS for 48 kHz those of `clock` (HDMI_ACR_48_0 and _1).
+fn sendsFor(clock: u32) -> bool {
+    const acr = audio.acr(clock, 48000)
+    return word(FRONT + 0x42) & 1 == 1 && display.endpoint(4, 0x54) & 0x80000001 == 0x80000000 && word(FRONT + 0x33) & 0xFFFFF == @intCast(usize, acr.n) && word(FRONT + 0x32) >> 12 == @intCast(usize, acr.cts)
+}
+
+fn sendsNone() -> bool { return word(FRONT + 0x42) & 1 == 0 && display.endpoint(4, 0x54) & 0x80000000 == 0 }
+
+// 1920x1080 at 60 Hz, VESA's row (148.5 MHz on 2200 by 1125): the mode a
+// program asks for.
+fn fullHd() -> edid.Timing {
+    return edid.Timing.{ .clock = 148500, .width = 1920, .hTotal = 2200, .hFront = 88, .hSync = 44, .hPositive = true, .height = 1080, .vTotal = 1125, .vFront = 4, .vSync = 5, .vPositive = true, .interlaced = false, .stereo = false }
+}
+
+fn change() -> dm.Set {
+    const t = fullHd()
+    return together.set(&driver, &t)
+}
+
+// ---- The picture's writes with nobody asked for sound (the module not
+// begun: every call of it does nothing), kept.
+var loudBoot: Writes = undefined
+var loudChange: Writes = undefined
+var silentBoot: Writes = undefined
+var silentChange: Writes = undefined
+
+fn asItWas() -> void {
+    machineWith("the picture's writes without sound, a monitor that takes sound", loud[0..])
+    boot(false)
+    keep(&loudBoot, 0)
+    var from = display.written
+    expect(change() == dm.Set.done && follow.clock == 148500, "1920x1080 set")
+    keep(&loudChange, from)
+    expect(loudBoot.count > 20 && loudBoot.count < KEPT && loudChange.count > 20 && loudChange.count < KEPT, "the boot's and the change's writes kept")
+    expect(following.state(4) == following.State.off && nodes() == 0, "nothing of sound")
+    noLine("sound")
+    machineWith("the picture's writes without sound, a monitor that takes none", silent[0..])
+    boot(false)
+    keep(&silentBoot, 0)
+    from = display.written
+    expect(change() == dm.Set.done, "1920x1080 set")
+    keep(&silentChange, from)
+    expect(silentBoot.count > 20 && silentChange.count > 20, "the boot's and the change's writes kept")
+}
+
+fn begin() -> void { following.begin(out(), lentHands, RADEON) }
+
+// No HD Audio function beside the card.
+fn withoutFunction() -> void {
+    noFunction()
+    begin()
+    machineWith("no HD Audio function", loud[0..])
+    boot(false)
+    expect(same(&loudBoot, 0), "the boot's writes are the picture's alone")
+    once("gpu: no sound on connector 2: no HD Audio function\n")
+    expect(following.state(4) == following.State.silent && nodes() == 0, "no node")
+    ticks(20)
+    display.logged = 0
+    const from = display.written
+    expect(change() == dm.Set.done, "1920x1080 set")
+    expect(same(&loudChange, from), "the change's writes are the picture's alone")
+    once("gpu: no sound on connector 2: no HD Audio function\n")
+    ticks(120)
+    once("gpu: no sound on ")
+    expect(display.written == from + loudChange.count && nodes() == 0, "nothing more written, no node")
+}
+
+// A monitor that takes no sound.
+fn silentMonitor() -> void {
+    function(4)
+    begin()
+    machineWith("a monitor that takes no sound", silent[0..])
+    boot(false)
+    expect(same(&silentBoot, 0), "the boot's writes are the picture's alone")
+    once("gpu: no sound on connector 2: the monitor takes no sound\n")
+    expect(following.state(4) == following.State.silent && nodes() == 0, "no node")
+    display.logged = 0
+    const from = display.written
+    expect(change() == dm.Set.done, "1920x1080 set")
+    ticks(20)
+    expect(same(&silentChange, from), "the change's writes are the picture's alone")
+    once("gpu: no sound on connector 2: the monitor takes no sound\n")
+    expect(nodes() == 0, "no node")
+}
+
+// A monitor that takes sound: the boot, a mode change, the monitor
+// pulled and plugged in again.
+fn loudMonitor() -> void {
+    function(4)
+    begin()
+    machineWith("a monitor that takes sound", loud[0..])
+    boot(false)
+    expect(begins(&loudBoot, 0) && bootWrites == loudBoot.count, "the picture's writes first, as they are without sound")
+    expect(display.written > loudBoot.count + 60, "then the audio's")
+    // (The card's audio clock first: DCCG_AUDIO_DTO_SOURCE, the module,
+    // the phase; controller 0's clock in 100 Hz, 24 MHz in 100 Hz.)
+    expect(display.writtenTo[loudBoot.count] == 0x16B && display.writtenTo[loudBoot.count + 1] == 0x16D && display.writtenTo[loudBoot.count + 2] == 0x16C, "the audio clock's three words first")
+    expect(word(0x16B) & 0x37 == 0 && word(0x16D) == 2702700 && word(0x16C) == 240000, "the audio clock from controller 0's pixel clock")
+    ticks(4)
+    const first = following.slot(4)
+    expect(first != sound.NONE && sound.present(first) && nodes() == 1, "a node")
+    expect(recorded(first, sound.Kind.hdmi, "HDMI: SOUNDBAR"), "named by the wire and the monitor")
+    once("gpu: sound on connector 2 (HDMI): /devices/sound/0, SOUNDBAR\n")
+    noLine("gpu: no sound")
+    noLine("gpu: sound: register")
+    expect(sendsFor(270270), "the samples sent, the endpoint enabled, N and CTS the pixel clock's")
+    expect(hda.startOutput(0, 11, sound.Kind.hdmi, "X", STEREO) == sound.NONE, "the codec's pin of endpoint 4 (node 11) is the one started")
+
+    // A mode change: the node goes before the first write.
+    expect(sound.hold(first), "the node held by a writer")
+    display.logged = 0
+    const from = display.written
+    watchFor(first)
+    expect(change() == dm.Set.done && follow.clock == 148500, "1920x1080 set")
+    expect(!watching1 && !thereAtFirst, "the old node was gone before the first write")
+    expect(sound.write(first, &frame, 4) == Status.peer_gone, "its writer hears that it is gone")
+    sound.release(first)
+    // (The sound's own writes before the picture's: the samples off, the
+    // endpoint off.)
+    expect(display.writtenTo[from] == FRONT + 0x42 && display.writtenWith[from] & 1 == 0, "the samples off is the first write")
+    expect(following.state(4) == following.State.asking && nodes() == 0, "the HD Audio driver, still resetting the old stream, gave none yet")
+    ticks(10)
+    const second = following.slot(4)
+    expect(second != sound.NONE && sound.present(second) && nodes() == 1, "a node again a few ticks later")
+    expect(recorded(second, sound.Kind.hdmi, "HDMI: SOUNDBAR"), "named as before")
+    once("gpu: sound on connector 2 (HDMI): /devices/sound/")
+    noLine("gpu: no sound")
+    expect(sendsFor(148500) && word(0x16D) == 1485000, "N, CTS and the audio clock are the new pixel clock's")
+
+    // The monitor pulled: the node goes, the display's side is off.
+    expect(sound.hold(second), "the node held by a writer")
+    display.logged = 0
+    card.unplug(2)
+    card.line(2, false, card.NEVER)
+    ticks(50)
+    expect(!sound.present(second) && nodes() == 0 && sound.write(second, &frame, 4) == Status.peer_gone, "the monitor pulled: the node is gone, its writer hears it")
+    sound.release(second)
+    expect(following.state(4) == following.State.shown && sendsNone(), "the display's side is off")
+    // Plugged in again: sound again.
+    card.monitor(2, loud[0..])
+    card.line(2, true, card.NEVER)
+    ticks(300)
+    const third = following.slot(4)
+    expect(third != sound.NONE && sound.present(third) && nodes() == 1 && sendsFor(148500), "plugged in again: sound again")
+    once("gpu: sound on connector 2 (HDMI): /devices/sound/")
+}
+
+// A card that does not read back what sound writes.
+fn oddCard() -> void {
+    function(4)
+    begin()
+    machineWith("a card whose update bits read 0 and whose endpoint data reads another word", loud[0..])
+    boot(true)
+    expect(begins(&loudBoot, 0), "the picture's writes as they are")
+    ticks(4)
+    const slot = following.slot(4)
+    expect(slot != sound.NONE && sound.present(slot) && recorded(slot, sound.Kind.hdmi, "HDMI: SOUNDBAR"), "the output has its node all the same")
+    once("gpu: sound on connector 2 (HDMI): /devices/sound/")
+    once("gpu: sound: register 0x4e42 reads ")
+    once("gpu: sound: register 0x4e44 reads ")
+    once("gpu: sound: register 0x17b9 reads ")
+    expect(display.count("gpu: sound: register ") == 3, "a line a register, and no other")
+    noLine("gpu: no sound")
+    odd = false
+}
+
+// A controller with no stream left.
+fn noStream() -> void {
+    function(1)
+    begin()
+    const taken = hda.startOutput(0, 13, sound.Kind.displayport, "taken", STEREO)
+    expect(taken != sound.NONE, "the controller's one stream taken")
+    machineWith("a controller with no stream left", loud[0..])
+    boot(false)
+    expect(begins(&loudBoot, 0), "the picture's writes as they are")
+    expect(following.state(4) == following.State.asking && sendsFor(270270), "the display's side on, the HD Audio driver asked")
+    ticks(90)
+    expect(following.state(4) == following.State.asking, "still asked within the second")
+    noLine("gpu: no sound")
+    ticks(20)
+    once("gpu: no sound on connector 2: the sound function gave no output\n")
+    expect(following.state(4) == following.State.silent && sendsNone() && nodes() == 1, "no node, and the display's side off again")
+    // A stream becomes free: nothing is asked any more.
+    hda.stopOutput(taken)
+    ticks(150)
+    expect(following.state(4) == following.State.silent && nodes() == 0, "nothing asked after it")
+    once("gpu: no sound on ")
+    noLine("gpu: sound on ")
+}
+
+// Two outputs by the module's own calls: HDMI on controller 1 by front
+// end 4, DisplayPort on controller 0 by front end 2.
+fn own() -> edid.Timing {
+    return edid.Timing.{ .clock = 266640, .width = 3840, .hTotal = 4000, .hFront = 48, .hSync = 32, .hPositive = true, .height = 1080, .vTotal = 1111, .vFront = 3, .vSync = 10, .vPositive = false, .interlaced = false, .stereo = false }
+}
+
+fn portMode() -> edid.Timing {
+    return edid.Timing.{ .clock = 108000, .width = 1280, .hTotal = 1800, .hFront = 48, .hSync = 32, .hPositive = true, .height = 960, .vTotal = 1000, .vFront = 3, .vSync = 10, .vPositive = false, .interlaced = false, .stereo = false }
+}
+
+fn steps(count: usize) -> void {
+    var k: usize = 0
+    while k < count {
+        card.pass(10 * MS)
+        soundSteps()
+        following.tick()
+        k += 1
+    }
+}
+
+var scratchPlan: mode.Plan = undefined
+
+// What gpu_audio.mlx plans as the DisplayPort output's audio clock's
+// module on this card (the reference clock in 100 Hz).
+fn portModule() -> usize {
+    const c = out()
+    scratchPlan.count = 0
+    scratchPlan.writes = 0
+    scratchPlan.runs = 0
+    scratchPlan.blockCount = 0
+    scratchPlan.backCount = 0
+    scratchPlan.backRuns = 0
+    var b = mode.Builder.{ .card = &c, .plan = &scratchPlan, .phase = mode.Phase.wake, .live = false, .backwards = false, .gate = 0, .gateMask = 0, .gateValue = 0 }
+    const o = mode.Output.{ .index = 0, .at = scanout.OFFSETS[0], .front = scanout.DIG[2], .back = scanout.DIG[2], .frontEnd = 2, .backEnd = 2, .oldFront = scanout.DIG[2], .oldBack = scanout.DIG[2], .oldFrontEnd = 2, .oldBackEnd = 2, .oldLine = 0, .oldKind = 0, .moving = false, .init = false, .oldDp = false, .newDp = false }
+    if !audio.planDto(&b, &o, audio.Wire.displayport, 108000, @intCast(u32, GENERATOR)) || scratchPlan.count != 4 || scratchPlan.steps[1].register != 0x16F { return 0 }
+    return scratchPlan.steps[1].value
+}
+
+fn twoOutputs() -> void {
+    function(4)
+    machineWith("two outputs: HDMI and DisplayPort", loud[0..])
+    begin()
+    const wide = own()
+    const port = portMode()
+    following.shows(1, 4, audio.Wire.hdmi, false, &wide, GENERATOR)
+    expect(following.state(4) == following.State.shown && display.written == 0, "a picture alone writes nothing of sound")
+    following.monitor(1, 2, false, loud[0..])
+    steps(4)
+    const hdmi = following.slot(4)
+    expect(hdmi != sound.NONE && recorded(hdmi, sound.Kind.hdmi, "HDMI: SOUNDBAR"), "the HDMI output's node")
+    expect(word(0x16B) & 0x37 == 1 && word(0x16D) == 2666400 && word(0x16C) == 240000, "the audio clock is the HDMI output's: controller 1's pixel clock")
+    // The DisplayPort output's sound comes: the clock stays the HDMI
+    // output's.
+    var from = display.written
+    following.shows(0, 2, audio.Wire.displayport, false, &port, GENERATOR)
+    following.monitor(0, 0, false, loud[0..])
+    steps(4)
+    const dp = following.slot(2)
+    expect(dp != sound.NONE && dp != hdmi && nodes() == 2 && recorded(dp, sound.Kind.displayport, "DisplayPort: SOUNDBAR"), "the DisplayPort output's node beside it")
+    once("gpu: sound on connector 2 (HDMI): /devices/sound/0, SOUNDBAR\n")
+    once("gpu: sound on connector 0 (DisplayPort): /devices/sound/1, SOUNDBAR\n")
+    expect(display.endpoint(4, 0x54) & 0x80000001 == 0x80000000 && display.endpoint(2, 0x54) & 0x80000001 == 0x80000000, "two endpoints enabled: 4 and 2")
+    expect(hda.startOutput(0, 11, sound.Kind.hdmi, "X", STEREO) == sound.NONE && hda.startOutput(0, 7, sound.Kind.hdmi, "X", STEREO) == sound.NONE, "two pins started: nodes 11 and 7")
+    expect(writtenTo(0x16F, from) == 0 && writtenTo(0x16E, from) == 0 && writtenTo(0x16D, from) <= 1, "nothing of the DisplayPort output's clock written")
+    expect(word(0x16B) & 0x37 == 1 && word(0x16D) == 2666400, "the audio clock is still the HDMI output's")
+    // The HDMI output's monitor goes: the clock is the DisplayPort
+    // output's, DTO 1 from the reference clock.
+    const module = portModule()
+    from = display.written
+    following.monitor(1, 2, true, "")
+    expect(!sound.present(hdmi) && sound.present(dp) && following.state(4) == following.State.shown, "the HDMI output's node gone, the other stays")
+    expect(module != 0 && word(0x16B) & 0x100030 == 0x100010 && word(0x16F) == module && word(0x16E) == 240000, "the audio clock is the DisplayPort output's now")
+    expect(writtenTo(0x16F, from) == 1 && writtenTo(0x16D, from) == 0, "written once, for it")
+    // The last one goes: nothing is written for the clock.
+    from = display.written
+    following.monitor(0, 0, true, "")
+    expect(nodes() == 0 && display.written > from, "the last node gone, its display side off")
+    expect(writtenTo(0x16B, from) == 0 && writtenTo(0x16C, from) == 0 && writtenTo(0x16D, from) == 0 && writtenTo(0x16E, from) == 0 && writtenTo(0x16F, from) == 0, "nothing written for the audio clock")
+
+    // A DisplayPort output alone.
+    function(4)
+    machineWith("a DisplayPort output alone", loud[0..])
+    begin()
+    following.shows(0, 2, audio.Wire.displayport, false, &port, GENERATOR)
+    following.monitor(0, 0, false, loud[0..])
+    steps(4)
+    expect(following.slot(2) != sound.NONE && nodes() == 1, "its node")
+    expect(display.writtenTo[0] == 0x16B && word(0x16B) & 0x100030 == 0x100010 && word(0x16F) == module && word(0x16E) == 240000 && writtenTo(0x16D, 0) == 0, "DTO 1 from the reference clock, first")
+    // Its picture is about to be written: the node goes first, and a
+    // change that came back leaves what was.
+    scratchPlan.controller = 0
+    following.before(&scratchPlan)
+    expect(nodes() == 0 && following.state(2) == following.State.held, "before a change: no node")
+    var result: set.Result = undefined
+    result.outcome = set.Outcome.back
+    following.after(&scratchPlan, &result)
+    following.monitor(0, 0, false, loud[0..])
+    steps(10)
+    expect(following.slot(2) != sound.NONE && nodes() == 1, "the change came back: sound as before")
+    following.before(&scratchPlan)
+    result.outcome = set.Outcome.astray
+    display.logged = 0
+    following.after(&scratchPlan, &result)
+    following.monitor(0, 0, false, loud[0..])
+    steps(10)
+    expect(following.state(2) == following.State.off && nodes() == 0, "a change that left a state nobody planned: no sound")
+    once("gpu: no sound on connector 0: the output's state is not known after a change that failed\n")
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    show = std.process.count(arguments) > 1
+    name = "the ROM"
+    if !device_memory.init() { return 28 }
+    makeEdids()
+    card.reset()
+    open()
+    lend()
+    expect(board.found && board.count == 5, "the user's connectors")
+    asItWas()
+    withoutFunction()
+    silentMonitor()
+    loudMonitor()
+    oddCard()
+    noStream()
+    twoOutputs()
+    expect(sounds.strays == 0, "the HD Audio function was read and written in the driver's pages only")
+    if failed != 0 { return failed }
+    return 13
+}
