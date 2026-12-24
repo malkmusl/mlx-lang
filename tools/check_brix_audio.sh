@@ -410,6 +410,9 @@ run() {
     commands=$((commands + 1))
     # (A command put in the background ends with its "&", not a ";".)
     [[ $1 == *"&" ]] && separator=""
+    # (Written into a QEMU that ended, the line would end this script
+    # without a word.)
+    kill -0 "$qemu_pid" 2> /dev/null || fail "QEMU ended before \"$1\""
     printf '%s\r' "echo @@ $commands; $1$separator echo exit \$?; echo @@ $commands ended" >&3
     wait_for "^@@ $commands\$"
     began=$(date +%s%N)
@@ -443,7 +446,16 @@ log_in() {
         (( tries++ < 100 )) || fail "the greeter did not come to the system's bus"
         sleep 0.2
     done
-    sleep 1
+    # (The greeter's compositor, whose log is a file too, says when it has
+    # given the greeter's window the keyboard, by the window's title; the
+    # password's field has the focus from the greeter's first event on.)
+    tries=0
+    while :; do
+        run 'cat /temporary/users/greeter/.config/mlx/compositor.log'
+        grep -q '^focus: \(Login\|Anmeldung\)$' "$work/out" && break
+        (( tries++ < 100 )) || fail "the greeter's window did not get the keyboard"
+        sleep 0.2
+    done
     monitor "sendkey b" "sendkey r" "sendkey i" "sendkey x" "sendkey ret"
     wait_for 'login: session started$'
     wait_for 'kepler: logging to /users/brix/'
@@ -460,10 +472,13 @@ log_in() {
 # the commands typed here print. A session that has its bus is left
 # alone: nothing is started then, and $bus_log stays empty.
 bus_log=
+has_bus() {
+    run "ls $runtime/bus"
+    grep -q '^exit 0$' "$work/out"
+}
 session_bus() {
     bus_log=
-    run "ls $runtime/bus"
-    if grep -q '^exit 0$' "$work/out"; then
+    if has_bus; then
         echo "ok   $1: the session has its bus, $runtime/bus"
         return 0
     fi
@@ -485,7 +500,8 @@ bus_said() {
             run "cat $bus_log"
             grep -q -- "$1" "$work/out" && return 0
         else
-            output | grep -q -- "${1#^}" && return 0
+            output > "$work/serial.now"
+            grep -q -- "${1#^}" "$work/serial.now" && return 0
         fi
         (( tries++ < 100 )) || fail "the session's bus did not say \"$1\""
         sleep 0.2
@@ -531,16 +547,18 @@ server_part() {
     run 'cat /system/share/dbus-1/services/org.mlx.Audio.service'
     grep -q '^Exec=/system/programs/resonance$' "$work/out" || fail "$part: the image's service file does not start /system/programs/resonance: $(printed)"
     echo "ok   $part: the image holds resonance, mlx-audio and MLX Audio's service file, /system/share/dbus-1/services/org.mlx.Audio.service"
-    if [[ -z $written_down ]]; then
-        # A program of the person's plays to the output itself (before
-        # the server has it; not where QEMU writes the sound down: the
-        # server's tone is alone there).
+    run "as 65534:65534 sound-tone 0 440 200"
+    grep -q '^sound-tone: /devices/sound/0: denied$' "$work/out" && grep -q '^exit 1$' "$work/out" || fail "$part: sound-tone, run as another user, was not refused /devices/sound/0: $(printed)"
+    echo "ok   $part: a program run as another user may not open /devices/sound/0: \"denied\", exit 1"
+    if [[ -z $written_down ]] && ! has_bus; then
+        # A program of the person's plays to the output itself: only
+        # while no server holds it (a session with a bus of its own has
+        # the server from its start: this falls away with the stand-in),
+        # and not where QEMU writes the sound down (the server's tone is
+        # alone there).
         run "$session sound-tone 0 440 200"
         grep -q '^sound-tone: 9600 frames, 0 underruns$' "$work/out" && grep -q '^exit 0$' "$work/out" || fail "$part: sound-tone, run as brix, did not play to /devices/sound/0: $(printed)"
         echo "ok   $part: a program run as the person opens /devices/sound/0 and plays (sound-tone: 9600 frames, 0 underruns)"
-        run "as 65534:65534 sound-tone 0 440 200"
-        grep -q '^sound-tone: /devices/sound/0: denied$' "$work/out" && grep -q '^exit 1$' "$work/out" || fail "$part: sound-tone, run as another user, was not refused /devices/sound/0: $(printed)"
-        echo "ok   $part: a program run as another user may not: \"/devices/sound/0: denied\", exit 1"
     fi
     session_bus "$part"
     bus_said '^ipc: starting org.mlx.Audio: /system/programs/resonance$'
@@ -555,6 +573,12 @@ server_part() {
     # The output it plays to, by its name.
     grep -q "^\(output\|device = p\).*$name" "$work/status" || fail "$part: mlx-audio status names no output \"$name\": $(tr '\n' ';' < "$work/status")"
     echo "ok   $part: mlx-audio status names the output: $(grep "^\(output\|device = p\).*$name" "$work/status" | head -n 1 | tr '\t' ' ')"
+    grep -q '^output-problem = *$' "$work/status" || fail "$part: the server has a problem with its output: $(grep '^output-problem' "$work/status")"
+    # The server holds it: the person's own program, which may open it,
+    # is told so.
+    run "$session sound-tone 0 440 200"
+    grep -q '^sound-tone: /devices/sound/0: busy$' "$work/out" && grep -q '^exit 1$' "$work/out" || fail "$part: the server does not hold /devices/sound/0 (sound-tone, run as brix, was not told \"busy\"): $(printed)"
+    echo "ok   $part: the server holds /devices/sound/0: sound-tone, run as the person, is told \"busy\", exit 1"
     run "$session mlx-audio play $tone"
     grep -q '^exit 0$' "$work/out" || fail "$part: mlx-audio play failed: $(printed)"
     (( took <= 5000 )) || fail "$part: mlx-audio play of 2 s of sound took $took ms, more than 5 s"
