@@ -1,10 +1,16 @@
 // The cookie jar kept in the profile (PORT.md, M7): http.mlx's jar
 // (std.http.cookiejar) read from an SQLite database at start and written
-// back cookie by cookie as it changes, as libsoup's SoupCookieJarDB keeps
-// one: its `moz_cookies` table (Firefox's, which libsoup took), through
-// std.sql's engine. Only cookies with an expiry are kept (a session
-// cookie dies with the process); the expired ones are not read. Used on
-// the network thread only, as the jar is.
+// back as it changes, as libsoup's SoupCookieJarDB keeps one: its
+// `moz_cookies` table (Firefox's, which libsoup took), through std.sql's
+// engine. Only cookies with an expiry are kept (a session cookie dies with
+// the process); the expired ones are not read.
+//
+// Writing waits for the disk, and the jar changes on threads that must
+// not wait (the network's, the page's): a change is noted (changed, with
+// the jar's lock held, as the jar is used), and the changes noted are
+// written together, in one transaction, by save, on a thread that may
+// wait. take, open and close are called with the jar's lock held too; the
+// database is one thread's at a time (http.mlx's fileWord).
 const std = @import("std")
 const sql = @import("std.sql")
 const cookie = @import("std.http.cookie")
@@ -18,6 +24,16 @@ var db: usize = 0
 var opened = false
 var sqlReady = false
 
+// A change noted: a cookie gone, or one that came.
+pub const Change = struct {
+    came: bool
+    cookie: cookie.Cookie
+    next: ?*Change
+}
+
+var firstChange: ?*Change = null
+var lastChange: ?*Change = null
+
 // The table, as SoupCookieJarDB makes it.
 const CREATE: []const u8 = "CREATE TABLE IF NOT EXISTS moz_cookies (id INTEGER PRIMARY KEY, name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER, isSecure INTEGER, isHttpOnly INTEGER, sameSite INTEGER)"
 const SELECT: []const u8 = "SELECT name, value, host, path, expiry, isSecure, isHttpOnly, sameSite FROM moz_cookies"
@@ -25,6 +41,8 @@ const INSERT: []const u8 = "INSERT INTO moz_cookies VALUES (NULL, ?, ?, ?, ?, ?,
 const DELETE: []const u8 = "DELETE FROM moz_cookies WHERE name=? AND host=? AND path=?"
 const PURGE: []const u8 = "DELETE FROM moz_cookies WHERE expiry <= ?"
 
+// The statement TEXT, or 0 when it cannot be made (a damaged database's
+// table is not there); 0 binds nothing and runs nothing.
 fn prepare(text: []const u8) -> usize {
     var statement: usize = 0
     var tail: usize = 0
@@ -33,11 +51,13 @@ fn prepare(text: []const u8) -> usize {
 }
 
 fn bindText(statement: usize, i: i64, text: []const u8) -> void {
+    if statement == 0 { return }
     const slot = engine.parameterValue(statement, i)
     if slot != 0 { _ = value.setString(unsafe { @ptrFromInt(*value.Value, slot) }, text) }
 }
 
 fn bindInt(statement: usize, i: i64, n: i64) -> void {
+    if statement == 0 { return }
     const slot = engine.parameterValue(statement, i)
     if slot != 0 { value.setInt(unsafe { @ptrFromInt(*value.Value, slot) }, n) }
 }
@@ -96,12 +116,54 @@ fn keep(ck: *const cookie.Cookie, now: i64) -> void {
     run(statement)
 }
 
+fn note(ck: *const cookie.Cookie, came: bool) -> void {
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(Change), 16)
+    if memory == null { return }
+    const change: *Change = unsafe { @ptrCast(*Change, memory.?) }
+    change.*.came = came
+    change.*.next = null
+    if !cookie.copy(allocator, ck, &change.*.cookie) {
+        allocator.free(memory.?, @sizeOf(Change), 16)
+        return
+    }
+    if lastChange == null { firstChange = change } else { lastChange.?.*.next = change }
+    lastChange = change
+}
+
 // The jar's change told (SoupCookieJarDB's `changed`): the cookie that
 // was taken out of the table, the new one put in when it has an expiry.
 fn changed(context: usize, old: ?*const cookie.Cookie, new: ?*const cookie.Cookie) -> void {
     if !opened { return }
-    if old != null { forget(old.?) }
-    if new != null && new.?.*.hasExpires { keep(new.?, context_now()) }
+    // (One without an expiry never was in the table.)
+    if old != null && old.?.*.hasExpires { note(old.?, false) }
+    if new != null && new.?.*.hasExpires { note(new.?, true) }
+}
+
+// Whether changes wait to be written.
+pub fn areWaiting() -> bool { return firstChange != null }
+
+// The changes noted so far, for save, which gives them back.
+pub fn take() -> ?*Change {
+    const first = firstChange
+    firstChange = null
+    lastChange = null
+    return first
+}
+
+// Writes the changes taken into the database, all or none.
+pub fn save(first: ?*Change) -> void {
+    const now = context_now()
+    if opened && first != null { run(prepare("BEGIN")) }
+    var at = first
+    while at != null {
+        const change = at.?
+        if opened { if change.*.came { keep(&change.*.cookie, now) } else { forget(&change.*.cookie) } }
+        at = change.*.next
+        cookie.cookieFree(std.heap.allocator(), &change.*.cookie)
+        std.heap.allocator().free(unsafe { @ptrCast([*]u8, change) }, @sizeOf(Change), 16)
+    }
+    if opened && first != null { run(prepare("COMMIT")) }
 }
 
 fn context_now() -> i64 {
@@ -149,6 +211,7 @@ pub fn open(path: []const u8, jar: *cookiejar.Jar, now: i64) -> void {
 
 pub fn close() -> void {
     if !opened { return }
+    save(take())
     _ = engine.close(db, true)
     db = 0
     opened = false

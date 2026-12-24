@@ -44,10 +44,6 @@ const crash = @import("std.crash")
 const heap = @import("std.heap")
 // The toolchain's version (made when mlx-ld is built: build.mlx).
 const version = @import("../../mlx-out/version.mlx")
-const source = @import("../../compiler/selfhost/source.mlx")
-const relocatable = @import("../../compiler/selfhost/object/relocatable.mlx")
-const archive = @import("../../compiler/selfhost/object/archive.mlx")
-const unit = @import("../../compiler/selfhost/object/unit.mlx")
 const link = @import("../../compiler/selfhost/object/link.mlx")
 const encoder = @import("../../compiler/selfhost/backend/x86_64/encoder.mlx")
 
@@ -161,7 +157,7 @@ fn cppLibrary(environment: [*][*]const u8) -> []const u8 {
         if exists(candidate) { return candidate }
     }
     var buffer: [4096]u8 = undefined
-    const length = std.linux.syscall3(SYS_readlink, @intFromPtr("/proc/self/exe"), @intFromPtr(&buffer), 4095)
+    const length = unsafe { std.linux.syscall3(SYS_readlink, @intFromPtr("/proc/self/exe"), @intFromPtr(&buffer), 4095) }
     if length > 0 {
         var view: [*]const u8 = undefined
         unsafe { view = @ptrCast([*]const u8, &buffer) }
@@ -176,11 +172,18 @@ fn cppLibrary(environment: [*][*]const u8) -> []const u8 {
     return ""
 }
 
+// A shared library's name: the file's own name (not a directory's) ends
+// in .so or in .so. and a version of digits and dots (libz.so.1.3).
 fn isSharedName(path: []const u8) -> bool {
-    if path.length > 3 && same(path[path.length - 3..path.length], ".so") { return true }
+    const name = baseName(path)
+    if name.length > 3 && same(name[name.length - 3..name.length], ".so") { return true }
     var index: usize = 0
-    while index + 4 <= path.length {
-        if same(path[index..index + 4], ".so.") { return true }
+    while index + 4 < name.length {
+        if same(name[index..index + 4], ".so.") {
+            var version = index + 4
+            while version < name.length && ((name[version] >= 48 && name[version] <= 57) || name[version] == 46) { version += 1 }
+            if version == name.length { return true }
+        }
         index += 1
     }
     return false
@@ -379,23 +382,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
         const path = inputList[index]
         const kept = keep(path)
         crash.contextAt("reading", kept, 0)
-        const file = source.load(allocator, kept.pointer, kept.length)
-        if !file.valid { return fatal("cannot read", path) }
-        if archive.isArchive(file.bytes, file.length) {
-            if !link.addArchive(linker, file.bytes, file.length, kept.pointer, kept.length) { return linkFailed(linker) }
-        } else {
-            const memory = allocator.alloc(@sizeOf(relocatable.Object), 16)
-            if memory == null { return fatal("out of memory", "") }
-            var object: *relocatable.Object = undefined
-            unsafe { object = @ptrCast(*relocatable.Object, memory.?) }
-            relocatable.initAt(object, allocator, kept.pointer, kept.length)
-            if unit.isUnit(file.bytes, file.length) {
-                if !unit.read(object, file.bytes, file.length) { return fatal("a compiler's unit cut short:", path) }
-            } else if !relocatable.read(object, file.bytes, file.length) {
-                return fatal("not a relocatable object or an archive:", path)
-            }
-            link.addObject(linker, object)
-        }
+        if !link.addFile(linker, kept.pointer, kept.length) { return linkFailed(linker) }
         index += 1
     }
     crash.contextAt("linking", output, 0)
@@ -404,7 +391,7 @@ pub fn main(arguments: [][*]const u8) -> u8 {
     unsafe { neededList = @ptrCast([*]const [*]const u8, &needed) }
     const interpreterText = keep(interpreter)
     if !link.writeProgram(linker, neededList, neededCount, interpreterText.pointer, interpreterText.length, out.pointer) { return linkFailed(linker) }
-    if mapPath.length > 0 && !writeLinkMap(linker, mapPath) { return fatal("cannot write the link map", mapPath) }
+    if mapPath.length > 0 && !link.writeMap(linker, keep(mapPath).pointer) { return fatal("cannot write the link map", mapPath) }
     return 0
 }
 
@@ -415,94 +402,4 @@ fn linkFailed(linker: *link.Linker) -> u8 {
     say(link.errorName(linker))
     say("\n")
     return 1
-}
-
-// The line-table symbols (`@at PATH:LINE`, compiler/cc/program.mlx):
-// left out of the map.
-const LOCATION_PREFIX: []const u8 = "@at "
-
-fn isLocation(symbol: *relocatable.Symbol) -> bool {
-    if symbol.*.nameLength <= LOCATION_PREFIX.length { return false }
-    var index: usize = 0
-    while index < LOCATION_PREFIX.length {
-        if symbol.*.namePointer[index] != LOCATION_PREFIX[index] { return false }
-        index += 1
-    }
-    return true
-}
-
-// `OFFSET TEXT\n` at AT (the offset in 16 hex digits); where the next
-// line begins.
-fn mapLine(buffer: [*]u8, start: usize, value: usize, text: [*]const u8, length: usize) -> usize {
-    var at = start
-    var shift: i64 = 60
-    while shift >= 0 {
-        const digit = @intCast(u8, (value >> @intCast(u6, shift)) & 15)
-        buffer[at] = if digit < 10 { 48 + digit } else { 87 + digit }
-        at += 1
-        shift -= 4
-    }
-    buffer[at] = 32
-    at += 1
-    var c: usize = 0
-    while c < length {
-        buffer[at] = text[c]
-        at += 1
-        c += 1
-    }
-    buffer[at] = 10
-    return at + 1
-}
-
-// -Map FILE: the program's functions by where they are, a line each (the
-// offset in the code in hex, which _start, the entry point, begins; the
-// name), each object's code after `OFFSET @object PATH`.
-fn writeLinkMap(linker: *link.Linker, path: []const u8) -> bool {
-    var size: usize = 0
-    var index: usize = 0
-    while index < link.objectCount(linker) {
-        const object = link.objectAt(linker, index)
-        if object.*.included {
-            size += object.*.pathLength + 26
-            var s: usize = 0
-            while s < relocatable.symbolCount(object) {
-                size += relocatable.symbolAt(object, s).*.nameLength + 18
-                s += 1
-            }
-        }
-        index += 1
-    }
-    const memory = heap.allocator().alloc(size + 16, 8)
-    if memory == null { return false }
-    const buffer = memory.?
-    const objectWord: []const u8 = "@object "
-    var at: usize = 0
-    index = 0
-    while index < link.objectCount(linker) {
-        const object = link.objectAt(linker, index)
-        if object.*.included {
-            const text = relocatable.sectionOfKind(object, relocatable.TEXT)
-            if text != relocatable.NONE {
-                at = mapLine(buffer, at, relocatable.sectionAt(object, text).*.placed, objectWord.pointer, objectWord.length)
-                var c: usize = 0
-                while c < object.*.pathLength {
-                    buffer[at - 1 + c] = object.*.pathPointer[c]
-                    c += 1
-                }
-                buffer[at - 1 + c] = 10
-                at += c
-            }
-            var s: usize = 0
-            while s < relocatable.symbolCount(object) {
-                const symbol = relocatable.symbolAt(object, s)
-                s += 1
-                if symbol.*.section == relocatable.NONE || symbol.*.section == relocatable.ABSOLUTE || symbol.*.nameLength == 0 || isLocation(symbol) { continue }
-                const section = relocatable.sectionAt(object, symbol.*.section)
-                if section.*.kind != relocatable.TEXT { continue }
-                at = mapLine(buffer, at, section.*.placed + symbol.*.value, symbol.*.namePointer, symbol.*.nameLength)
-            }
-        }
-        index += 1
-    }
-    return relocatable.writeFile(keep(path).pointer, buffer, at)
 }

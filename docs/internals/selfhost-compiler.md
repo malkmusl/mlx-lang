@@ -178,6 +178,45 @@ lowering reports `unsupported_instruction_lowering`/`Phase.codegen`
 [Formats](../reference/formats.md#shared-objects)). Anything unrecognized is
 treated as the input path.
 
+`--wide-overflow=trap|report|wrap` says what a checked `+ - *`, its
+assignment form, a unary `-` or a signed `/` of an integer of 64 to 128
+bits does when it overflows at run time, where runtime safety is on.
+`trap` is the default on x86_64 (`options.mlx`, `checksWideOverflow`):
+`ir/lower.mlx` marks the operation (`emitArithmeticPolicy`,
+`checkNegation`), and the backend emits the operation itself, then `jo`
+(signed) or `jc` (unsigned) to a block at the function's end
+(`backend/x86_64/codegen`: `arithmetic.mlx`, `state.mlx`
+`flushTrapSites`); the block is `ud1` with the reason
+(`encoder.mlx` `emitTrapReason`) and its line is the operation's, so
+`std.crash`'s report and the kernel's say "integer overflow" with the
+function, file and line, as for the narrower integers. Integers of 65
+to 128 bits: the lowering works the overflow out of the operands and the
+result as a word of 1 or 0 and subtracts it from 0 as a checked 64-bit
+subtraction (`ir/lowering/wide.mlx` `overflow`, `lower.mlx`
+`emitWideOverflow`); a `u128`'s sum and difference are checked by the
+carry out of their top word instead, and the product of two words
+widened without a sign is not checked, it always fits. `+% -% *%` never
+check, and a many-pointer's index (`p[i]`, `p + i`) is address
+arithmetic, not checked in any mode. `ir/proven_checks.mlx` takes out
+the checks that cannot fire (known bits of the operands, a value under
+its own test, a counter in memory stepped under its test); without
+`--quiet` the compiler says how many it made and how many it proved
+(`tests/792_wide_overflow_proven_runtime.mlx` has each rule next to a
+neighbour that still traps). `report`: the block calls a thunk that
+keeps the flags, every register and the floating-point state
+(`state.mlx` `emitOverflowThunk`) and calls the program's
+`mlxOverflowReport` with the place, then the arithmetic goes on wrapped;
+`std.crash` has the programs' (each place once, on stderr),
+`projects/brix/kernel/overflow.mlx` the kernel's,
+`projects/brix/priv/service.mlx` privd's (the place alone), and a
+program without one is refused. `wrap`: no check, the only mode where
+the target's code has none (AArch64: the default there, and the other
+two are refused; `docs/internals/compiler-spec-mismatches.md`, OPS-6).
+An unsigned product with a constant written as a comparison of the other
+factor with the largest that fits, before a shift or `lea`, was tried
+and cost twice the instructions of the flags' way in the compiler
+compiling itself.
+
 `driver/reporter.mlx`'s `Reporter` times every step with
 `time.monotonicNanoseconds()`, prints `[name N/total] message` progress
 lines to stderr (suppressible with `--quiet`), and separately exposes
@@ -1206,21 +1245,58 @@ archives as GNU ar makes them, long names through the `//` member;
 `link.mlx` takes objects and archives (a member is included once a
 symbol it defines is needed, until nothing more is), resolves the global
 symbols (a strong definition over a weak one, two strong ones an
-error), and places everything into one encoder: `_start` first, then
-every object's code (16-byte aligned), the data sections as entries of
-the data area. A relative reference to a function or variable of the
-program is patched to its distance (to data through the encoder's
-`data_rel32` fixups, which `elf64_dynamic` resolves once the data area
-is placed); one to a name no object defines is an import: a call goes
-to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address becomes a
-`mov` from the slot; a GOT-relative reference to a name of the program
-reads a word of the data area. The addresses held by data (`R_X86_64_64`)
-and those words are written at start by `__mlxcc_init`, which the linker
-generates and which then calls the objects' `.init_array` functions;
-`_start` calls it before `main(argc, argv, envp)` and exits with main's
-result. The program is then `elf64_dynamic`'s, with the libraries and
-the interpreter the caller names. The encoder gained `appendBytes`,
-`defineSymbolAt`, `addFixupAt`, `addDataFixupAt`, `byteAt` and `setByte`
+error), and places everything: `_start` first, then every object's code
+(16-byte aligned), the data sections as entries of the data area. A
+relative reference to a function or variable of the program is patched
+to its distance; one to a name no object defines is an import: a call
+goes to a stub (`jmp [rip + GOT slot]`) and a `lea` of its address
+becomes a `mov` from the slot; a GOT-relative reference to a name of the
+program reads a word of the data area. The addresses held by data
+(`R_X86_64_64`) and those words are written at start by `__mlxcc_init`,
+which the linker generates and which then calls the objects'
+`.init_array` functions; `_start` calls it before `main(argc, argv,
+envp)` and exits with main's result. The program is then
+`elf64_dynamic`'s, with the libraries and the interpreter the caller
+names.
+
+The linker holds neither its input nor its output in memory (Voyager's:
+2.4 GB of objects, a program of 1.6 GB, linked in 260 MB):
+
+- `link_input.mlx` maps the files and reads the objects where they lie.
+  What is kept of one is where its sections, symbols and relocations
+  are, and a number for each global symbol's name (`names.mlx`: each
+  name once, its text in the mapped file). The pages go back to the
+  system after each object (`fs.releaseMapped`); a member of an archive
+  that nothing needs is looked at once, for the names it defines.
+- `link.mlx` goes through the objects once for each thing that must be
+  known before the next can be: names, placement, definitions,
+  relocations (imports, stubs, GOT words), then the image, an object's
+  code relocated in the buffer it is written from.
+- `link_tables.mlx` writes `.symtab`, `.strtab` and `.mlx_lines` from the
+  objects' own records, in a pass more.
+- `link_output.mlx` writes the file, in order through one buffer, to
+  `PATH.mlx-new`, renamed over `PATH` when it is whole: a link that fails, is
+  killed or finds the disk full leaves the program before it, never part
+  of a new one (where the disk has no room for both, the old one goes
+  first). It writes rather than maps: a full disk is an error, not a
+  SIGBUS. `mlx-ar` and the objects of mlx-cc go the same way. Several
+  that write one `PATH` at the same time each have a file of their own,
+  which they hold locked (`fs.lock`; `PATH.mlx-new-1` is the second's):
+  all of them take the place, one after the other, whole. One that is not
+  locked is what a killed link left and goes with the next. A pipe takes
+  a map or an archive, no program; a folder that takes no new file has
+  `PATH` written over in place, unless it is one of the link's inputs.
+
+A file that changes while it is linked: one that is replaced, as all of
+our tools do it, is linked as it was; one written over in place is
+refused ("written over while it was linked", whatever else was found
+wrong with it by then); one cut short in place ends the link with SIGBUS
+and a crash report that names it. None leaves a program. An archive that
+was cut short before is refused too: what its lost members defined would
+be taken for imports. So is a section aligned to more than 1 GiB.
+
+The encoder gives the linker `restart` (its own code, half a million
+instructions for a large program, comes in pieces) and `appendBytes`
 for this. `tools/check_link.sh` checks the round trip of an object and
 an archive and links two gcc `-fPIE` objects (one from an archive
 `mlx-ar` made) into a program that runs as gcc's link of them does;

@@ -1,0 +1,226 @@
+// std.http.secure: the TLS handshake of an https:// connection, on a
+// connected socket: std.tls's client with the server's name and chain
+// checked against a store of anchors, an intermediate the server left
+// out fetched (std.http.issuers), the protocol agreed on (ALPN), and,
+// when it fails, why: in numbers and in words for a person. What
+// std.http.client and std.http.engine open their connections with.
+const tls = @import("../tls.mlx")
+const x509 = @import("../x509.mlx")
+const net = @import("../net.mlx")
+const issuers_module = @import("./issuers.mlx")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// Whose visit a connection is (tls.setResumption): the server may take up
+// a session it gave an earlier one of the same visitor, and of no other.
+pub const Visit = struct {
+    // A number of the caller's own (a private window's, a profile's), for
+    // tls.forgetSessions; 0: nobody's in particular.
+    owner: u64
+    // The site the visit is made for.
+    partition: []const u8
+    port: u16
+}
+
+pub const Terms = struct {
+    // The anchors chains are verified against.
+    store: *x509.TrustStore
+    // Whether a chain that does not verify is taken anyway.
+    insecure: bool
+    // Fetches an issuer the server left out (null: none is fetched).
+    issuers: ?*issuers_module.Fetcher
+    // The protocols offered, as ALPN lists them (each with its length
+    // before it).
+    protocols: []const u8
+    // The longest wait for the server, each time; the whole handshake may
+    // take twice that (negative: as long as it takes). A server that sends
+    // a byte now and then would hold the caller's thread for good.
+    timeoutMs: isize
+    // Null: no session is offered and none kept.
+    visit: ?Visit
+}
+
+// Why a handshake failed.
+pub const Trouble = struct {
+    failure: tls.Failure
+    // What is wrong with the server's chain (std.x509's flags:
+    // UNKNOWN_CA, BAD_IDENTITY, ...; 0 when it is not the chain).
+    flags: u32
+    // The alert the server sent.
+    alert: u64
+    // What std.x509 says of the refused chain (x509.explain).
+    reason: [256]u8
+    reasonLength: usize
+}
+
+pub fn noTrouble(trouble: *Trouble) -> void {
+    trouble.*.failure = tls.Failure.none
+    trouble.*.flags = 0
+    trouble.*.alert = 0
+    trouble.*.reasonLength = 0
+}
+
+// The handshake for HOST on the socket FD, waited for; null when it
+// failed (TROUBLE says why; the socket is the caller's still).
+pub fn open(allocator: Allocator, fd: isize, host: []const u8, terms: *const Terms, trouble: *Trouble) -> ?*tls.Client {
+    noTrouble(trouble)
+    const memory = allocator.alloc(@sizeOf(tls.Client), 16)
+    if memory == null {
+        trouble.*.failure = tls.Failure.internal
+        return null
+    }
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, memory.?) }
+    if !tls.clientInit(client, allocator) {
+        allocator.free(memory.?, @sizeOf(tls.Client), 16)
+        trouble.*.failure = tls.Failure.internal
+        return null
+    }
+    tls.setServerName(client, host)
+    tls.setAlpn(client, terms.*.protocols)
+    tls.setFalseStart(client, true)
+    tls.setTrustStore(client, terms.*.store)
+    if terms.*.visit != null { tls.setResumption(client, terms.*.visit.?.owner, terms.*.visit.?.partition, terms.*.visit.?.port) }
+    // (A chain that is taken whatever it is needs no issuer.)
+    if terms.*.issuers != null && !terms.*.insecure { tls.setIssuerFetcher(client, issuers_module.fetcherOf(terms.*.issuers.?)) }
+    if shake(client, fd, terms, trouble) { return client }
+    free(allocator, client)
+    return null
+}
+
+fn shake(client: *tls.Client, fd: isize, terms: *const Terms, trouble: *Trouble) -> bool {
+    _ = tls.start(client)
+    const since = time.milliseconds()
+    while true {
+        if !flush(client, fd) { return failed(client, trouble, tls.Failure.eof) }
+        const state = tls.process(client)
+        if state == tls.State.connected { return true }
+        if state == tls.State.checkCertificate {
+            const flags = client.*.peerFlags
+            if !terms.*.insecure {
+                // (While the client still has the chain.)
+                const reason: [*]u8 = &trouble.*.reason
+                trouble.*.reasonLength = tls.explainCertificate(client, reason, 256)
+            }
+            _ = tls.acceptCertificate(client, terms.*.insecure)
+            if !terms.*.insecure {
+                _ = flush(client, fd)
+                trouble.*.flags = flags
+                return failed(client, trouble, tls.Failure.badCertificate)
+            }
+            continue
+        }
+        if state != tls.State.handshaking { return failed(client, trouble, if state == tls.State.closed { tls.Failure.eof } else { tls.Failure.protocol }) }
+        // What the step left to send goes before the wait: after a
+        // HelloRetryRequest (a server that wants P-256 or P-384, as a TLS
+        // proxy's may) the server waits for the second ClientHello.
+        const wait = waitLeft(terms.*.timeoutMs, since)
+        if wait == 0 || !flush(client, fd) || !fill(client, fd, wait) { return failed(client, trouble, tls.Failure.eof) }
+    }
+    return false
+}
+
+// How long the next wait may take in a handshake begun at SINCE (0: there
+// is no more time).
+fn waitLeft(timeoutMs: isize, since: usize) -> isize {
+    if timeoutMs < 0 { return timeoutMs }
+    const whole = @intCast(usize, timeoutMs) * 2
+    // (A clock may stand a little behind on another processor.)
+    const at = time.milliseconds()
+    const gone = if at > since { at - since } else { 0 }
+    if gone >= whole { return 0 }
+    const left = @intCast(isize, whole - gone)
+    return if left < timeoutMs { left } else { timeoutMs }
+}
+
+// Why is kept for the caller: what the TLS client says of it, else
+// `otherwise` (the transport's end, or a state that is none of a
+// handshake's).
+fn failed(client: *tls.Client, trouble: *Trouble, otherwise: tls.Failure) -> bool {
+    trouble.*.failure = if client.*.failure != tls.Failure.none { client.*.failure } else { otherwise }
+    trouble.*.alert = client.*.peerAlert
+    return false
+}
+
+// The client's memory given back.
+pub fn free(allocator: Allocator, client: *tls.Client) -> void {
+    tls.clientFree(client)
+    allocator.free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+}
+
+// Sends what the client has for the server, waited for.
+pub fn flush(client: *tls.Client, fd: isize) -> bool {
+    const pending = tls.pendingOutput(client)
+    if pending.length == 0 { return true }
+    if !net.send(fd, pending) { return false }
+    tls.outputSent(client, pending.length)
+    return true
+}
+
+// Waits for more from the server.
+pub fn fill(client: *tls.Client, fd: isize, timeoutMs: isize) -> bool {
+    const room = tls.inputRoom(client)
+    if room == 0 || !net.readable(fd, timeoutMs) { return false }
+    const got = net.receive(fd, tls.inputSpace(client), room)
+    if got <= 0 {
+        _ = tls.endOfInput(client)
+        return false
+    }
+    tls.inputAdded(client, @intCast(usize, got))
+    return true
+}
+
+// Why a handshake failed, in words for a person (written to OUT, at most
+// ROOM bytes; its length, 0 when none failed): "certificate: unknown
+// authority (GTS Root R1)", "certificate: unknown authority (WR2); the
+// issuer could not be fetched from pki.example (status 404)",
+// "certificate: not for example.org but for *.example.com, example.com",
+// "the server sent alert 70 protocol_version", "nothing in common with
+// the server (TLS version, cipher suite, group or signature)", "the
+// connection ended during the handshake", ...
+pub fn words(trouble: *const Trouble, out: [*]u8, room: usize) -> usize {
+    var length: usize = 0
+    const failure = trouble.*.failure
+    if failure == tls.Failure.none { return 0 }
+    if failure == tls.Failure.badCertificate {
+        length = put(out, room, length, "certificate: ")
+        return put(out, room, length, if trouble.*.reasonLength > 0 { trouble.*.reason[0..trouble.*.reasonLength] } else { "refused" })
+    }
+    if failure == tls.Failure.alertReceived {
+        length = put(out, room, length, "the server sent alert ")
+        var digits: [20]u8 = undefined
+        var count: usize = 0
+        var n = trouble.*.alert
+        while true {
+            digits[19 - count] = @intCast(u8, 48 + n % 10)
+            count += 1
+            n /= 10
+            if n == 0 { break }
+        }
+        length = put(out, room, length, digits[20 - count..20])
+        const name = tls.alertName(trouble.*.alert)
+        if name.length > 0 {
+            length = put(out, room, length, " ")
+            length = put(out, room, length, name)
+        }
+        return length
+    }
+    if failure == tls.Failure.handshake { return put(out, room, length, "nothing in common with the server (TLS version, cipher suite, group or signature)") }
+    if failure == tls.Failure.badSignature { return put(out, room, length, "the server's signature does not verify") }
+    if failure == tls.Failure.protocol || failure == tls.Failure.badRecord { return put(out, room, length, "the server's messages are not TLS as expected") }
+    if failure == tls.Failure.eof { return put(out, room, length, "the connection ended during the handshake") }
+    if failure == tls.Failure.internal { return put(out, room, length, "no memory or no random numbers") }
+    return 0
+}
+
+fn put(out: [*]u8, room: usize, at: usize, text: []const u8) -> usize {
+    var length = at
+    var index: usize = 0
+    while index < text.length && length < room {
+        out[length] = text[index]
+        length += 1
+        index += 1
+    }
+    return length
+}

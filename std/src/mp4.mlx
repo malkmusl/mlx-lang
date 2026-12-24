@@ -96,6 +96,7 @@ const STCO: u32 = 0x7374636f
 const CO64: u32 = 0x636f3634
 const STSS: u32 = 0x73747373
 const MVEX: u32 = 0x6d766578
+const MEHD: u32 = 0x6d656864
 const TREX: u32 = 0x74726578
 const TRAF: u32 = 0x74726166
 const TFHD: u32 = 0x74666864
@@ -265,7 +266,11 @@ pub const Track = struct {
 pub const Movie = struct {
     allocator: Allocator
     timescale: u32
+    // 0 when not known.
     duration: u64
+    // How long the fragments that follow are together (mehd), in the
+    // movie's timescale; 0 when it does not say.
+    fragmentsDuration: u64
     tracks: [MAX_TRACKS]Track
     trackCount: usize
     // A copy of `moov` (the sample tables point into it).
@@ -280,6 +285,7 @@ pub fn init(movie: *Movie, allocator: Allocator) -> void {
     movie.*.allocator = allocator
     movie.*.timescale = 1000
     movie.*.duration = 0
+    movie.*.fragmentsDuration = 0
     movie.*.trackCount = 0
     movie.*.moovLength = 0
     movie.*.fragmented = false
@@ -322,6 +328,17 @@ fn u8At(bytes: [*]const u8, at: usize) -> u32 { return @intCast(u32, bytes[at]) 
 fn u16At(bytes: [*]const u8, at: usize) -> u32 { return @intCast(u32, mem.readU16Big(bytes, at)) }
 fn u32At(bytes: [*]const u8, at: usize) -> u32 { return mem.readU32Big(bytes, at) }
 fn u64At(bytes: [*]const u8, at: usize) -> u64 { return mem.readU64Big(bytes, at) }
+
+// A duration field, of 64 bits when `wide`: 0 when it says that it is not
+// known (all ones).
+fn durationAt(bytes: [*]const u8, at: usize, wide: bool) -> u64 {
+    if wide {
+        const value = u64At(bytes, at)
+        return if value == 0xffffffffffffffff { @intCast(u64, 0) } else { value }
+    }
+    const value = u32At(bytes, at)
+    return if value == 0xffffffff { @intCast(u64, 0) } else { @intCast(u64, value) }
+}
 
 // A box at `at` within [at, end): its type, where its contents start
 // and end. False when its header does not fit or its size is bad.
@@ -400,6 +417,7 @@ fn parseMoov(movie: *Movie, bytes: [*]const u8, start: usize, end: usize) -> Sta
         movie.*.moovLength = 0
     }
     movie.*.trackCount = 0
+    movie.*.fragmentsDuration = 0
     const length = end - start
     const memory = movie.*.allocator.alloc(length, 16)
     if memory == null { return Status.noMemory }
@@ -421,11 +439,11 @@ fn parseMoov(movie: *Movie, bytes: [*]const u8, start: usize, end: usize) -> Sta
             if version == 1 {
                 if box.contents + 32 > box.end { return Status.corrupt }
                 movie.*.timescale = u32At(moov, box.contents + 20)
-                movie.*.duration = u64At(moov, box.contents + 24)
+                movie.*.duration = durationAt(moov, box.contents + 24, true)
             } else {
                 if box.contents + 20 > box.end { return Status.corrupt }
                 movie.*.timescale = u32At(moov, box.contents + 12)
-                movie.*.duration = @intCast(u64, u32At(moov, box.contents + 16))
+                movie.*.duration = durationAt(moov, box.contents + 16, false)
             }
             if movie.*.timescale == 0 { return Status.corrupt }
         } else if box.kind == TRAK {
@@ -547,7 +565,12 @@ fn parseEdts(track_: *Track, moov: [*]const u8, start: usize, end: usize) -> Sta
                     // (converted by the caller: the movie's scale is not
                     // known here, so it is kept as given in movie units
                     // and scaled in applyMovieScale).
-                    if !sawMedia { delay += segment }
+                    // (Delays of version 1 are 64 bits each: a sum past
+                    // the top is no delay of any presentation.)
+                    if !sawMedia {
+                        if segment > 0xffffffffffffffff - delay { return Status.corrupt }
+                        delay += segment
+                    }
                 } else if !sawMedia {
                     track_.*.editMediaTime = media
                     sawMedia = true
@@ -573,11 +596,11 @@ fn parseMdia(track_: *Track, moov: [*]const u8, start: usize, end: usize) -> Sta
             if version == 1 {
                 if box.contents + 32 > box.end { return Status.corrupt }
                 track_.*.timescale = u32At(moov, box.contents + 20)
-                track_.*.duration = u64At(moov, box.contents + 24)
+                track_.*.duration = durationAt(moov, box.contents + 24, true)
             } else {
                 if box.contents + 20 > box.end { return Status.corrupt }
                 track_.*.timescale = u32At(moov, box.contents + 12)
-                track_.*.duration = @intCast(u64, u32At(moov, box.contents + 16))
+                track_.*.duration = durationAt(moov, box.contents + 16, false)
             }
         } else if box.kind == HDLR {
             if box.contents + 12 > box.end { return Status.corrupt }
@@ -799,17 +822,17 @@ fn parseEsds(track_: *Track, moov: [*]const u8, start: usize, end: usize) -> Sta
         // frequency index (15: 24 bits of rate), 4 bits channels.
         var bits: u32 = (u8At(moov, at) << 8) | u8At(moov, at + 1)
         var objectTypeAudio: u32 = bits >> 11
-        var position: u32 = 5
+        var position: usize = 5
         if objectTypeAudio == 31 {
             if size < 3 { return Status.corrupt }
             bits = (bits << 8) | u8At(moov, at + 2)
-            objectTypeAudio = 32 + ((bits >> 8) & 63)
+            // (Of the 24 bits, 13 follow the type.)
+            objectTypeAudio = 32 + ((bits >> 13) & 63)
             position = 11
-            // The 24-bit word now holds 13 more bits after the type.
         }
         track_.*.audioObjectType = @intCast(u8, objectTypeAudio)
         // Read the frequency index and channel configuration bit by bit.
-        var reader = BitReader.{ .bytes = moov, .at = at, .end = at + size, .bit = position }
+        var reader = BitReader.{ .bytes = moov, .at = at + position / 8, .end = at + size, .bit = @intCast(u32, position % 8) }
         const frequencyIndex = readBits(&reader, 4)
         var rate: u32 = 0
         if frequencyIndex == 15 {
@@ -834,6 +857,7 @@ fn parseEsds(track_: *Track, moov: [*]const u8, start: usize, end: usize) -> Sta
     return Status.ok
 }
 
+// The next bit is number `bit` (0 to 7, from the top) of the byte at `at`.
 const BitReader = struct {
     bytes: [*]const u8
     at: usize
@@ -868,7 +892,12 @@ fn parseMvex(movie: *Movie, moov: [*]const u8, start: usize, end: usize) -> Stat
     while at < end {
         var box: Box = undefined
         if !readBox(moov, at, end, &box) { return Status.corrupt }
-        if box.kind == TREX {
+        if box.kind == MEHD {
+            if box.contents + 4 > box.end { return Status.corrupt }
+            const wide = u8At(moov, box.contents) == 1
+            if box.contents + (if wide { @intCast(usize, 12) } else { @intCast(usize, 8) }) > box.end { return Status.corrupt }
+            movie.*.fragmentsDuration = durationAt(moov, box.contents + 4, wide)
+        } else if box.kind == TREX {
             if box.contents + 24 > box.end { return Status.corrupt }
             const index = trackIndex(movie, u32At(moov, box.contents + 4))
             if index < MAX_TRACKS {
@@ -969,6 +998,11 @@ pub fn nextSample(movie: *Movie, index: usize, sample: *Sample) -> bool {
         track_.*.chunkOffset = chunkOffsetAt(movie, track_, track_.*.chunkIndex)
     }
     const size = sampleSize(movie, track_, at)
+    // A place or a time the file's numbers cannot mean ends the track: a
+    // co64 offset whose sample would end past 2^64, and a decode time past
+    // DTS_LIMIT (2^32 samples of 2^32 - 1 units each come to 2^64), which
+    // has no signed presentation time.
+    if @intCast(u64, size) > 0xffffffffffffffff - track_.*.chunkOffset || track_.*.dts > DTS_LIMIT { return false }
     sample.*.track = index
     sample.*.offset = @intCast(usize, track_.*.chunkOffset)
     sample.*.size = size
@@ -990,6 +1024,11 @@ pub fn nextSample(movie: *Movie, index: usize, sample: *Sample) -> bool {
     return true
 }
 
+// The last decode time a sample is given: its presentation time (an i64,
+// the decode time and a composition offset of 32 bits) and the next
+// sample's decode time (a duration of 32 bits more) stay in range.
+const DTS_LIMIT: u64 = 0x4000000000000000
+
 fn signed32(raw: u32, signed: bool) -> i64 {
     if signed && raw >= 0x80000000 { return 0 - @intCast(i64, 0x100000000 - @intCast(u64, raw)) }
     return @intCast(i64, raw)
@@ -1002,29 +1041,56 @@ pub fn seek(movie: *Movie, index: usize, time: u64) -> void {
     const track_ = track(movie, index)
     resetCursor(track_)
     var sample: Sample = undefined
-    var saved: Track = track_.*
-    var found = false
-    while nextSample(movie, index, &sample) {
-        if sample.dts > time { break }
-        if sample.sync {
-            // The state before this sample was read is where to go.
-            found = true
-        }
-        if sample.sync { saved = track_.* }
-        // `saved` holds the cursor after the sync sample; step back one.
+    // The last sync sample's number, 0 before one. (Not the cursor itself,
+    // which is a copy of the whole track: of an hour of sound, where every
+    // sample is a sync sample, that was the memory of a million values.)
+    var target: usize = 0
+    while nextSample(movie, index, &sample) && sample.dts <= time {
+        if sample.sync { target = track_.*.sampleIndex - 1 }
     }
-    if !found {
-        resetCursor(track_)
-        return
-    }
-    track_.* = saved
-    // Re-read: the cursor is after the sync sample; move it back by
-    // replaying from the start to its index.
-    const target = saved.sampleIndex - 1
+    // The cursor is behind it: from the start to its number again.
     resetCursor(track_)
     while track_.*.sampleIndex < target {
         if !nextSample(movie, index, &sample) { break }
     }
+}
+
+// ---- A fragmented file's samples ----
+//
+// A file whose fragments were all parsed has its samples in the list
+// parse() made, in the file's order, and not in the tracks' tables.
+
+// Track `index`'s next sample in the list from `cursor` on, which goes
+// behind it; false when there is none.
+pub fn nextListed(samples: *Samples, index: usize, cursor: *usize, sample: *Sample) -> bool {
+    var at = cursor.*
+    while at < samples.*.count {
+        const listed = &samples.*.items[at]
+        at += 1
+        if listed.*.track == index {
+            sample.* = listed.*
+            cursor.* = at
+            return true
+        }
+    }
+    cursor.* = at
+    return false
+}
+
+// The cursor for `time` (track timescale): at track `index`'s last sync
+// sample whose decode time is at or before it, or at the list's start.
+pub fn seekListed(samples: *Samples, index: usize, time: u64) -> usize {
+    var found: usize = 0
+    var at: usize = 0
+    while at < samples.*.count {
+        const listed = &samples.*.items[at]
+        if listed.*.track == index {
+            if listed.*.dts > time { break }
+            if listed.*.sync { found = at }
+        }
+        at += 1
+    }
+    return found
 }
 
 // ---- Fragments ----
@@ -1131,10 +1197,15 @@ fn parseTraf(movie: *Movie, bytes: [*]const u8, moofStart: usize, start: usize, 
             const runFlags = u32At(bytes, box.contents) & 0xffffff
             const count = u32At(bytes, box.contents + 4)
             var cursor = box.contents + 8
+            // The run's data inside the bytes given (u64 sums wrap, so the
+            // offsets are bounded before anything is added to them).
+            if base > @intCast(u64, length) { return Status.corrupt }
             var runOffset = offset
             if runFlags & TR_DATA_OFFSET != 0 {
                 if cursor + 4 > box.end { return Status.corrupt }
-                runOffset = @intCast(u64, @intCast(i64, base) + signed32(u32At(bytes, cursor), true))
+                const signedOffset = @intCast(i64, base) + signed32(u32At(bytes, cursor), true)
+                if signedOffset < 0 { return Status.corrupt }
+                runOffset = @intCast(u64, signedOffset)
                 cursor += 4
             }
             var firstFlags = defaultFlags
@@ -1149,6 +1220,9 @@ fn parseTraf(movie: *Movie, bytes: [*]const u8, moofStart: usize, start: usize, 
             if runFlags & TR_FLAGS != 0 { entrySize += 4 }
             if runFlags & TR_COMPOSITION != 0 { entrySize += 4 }
             if entrySize != 0 && @intCast(usize, count) > (box.end - cursor) / entrySize { return Status.corrupt }
+            // Samples of no bytes with no fields of their own would be
+            // added without bound (sample_count reaches 2^32 - 1).
+            if runFlags & TR_SIZE == 0 && defaultSize == 0 && count != 0 { return Status.corrupt }
             var index: u32 = 0
             while index < count {
                 var duration = defaultDuration
@@ -1171,7 +1245,11 @@ fn parseTraf(movie: *Movie, bytes: [*]const u8, moofStart: usize, start: usize, 
                     composition = signed32(u32At(bytes, cursor), true)
                     cursor += 4
                 }
-                if runOffset + @intCast(u64, size) > @intCast(u64, length) { return Status.needMore }
+                if runOffset > @intCast(u64, length) || @intCast(u64, size) > @intCast(u64, length) - runOffset { return Status.needMore }
+                // (tfdt's version 1 gives 64 bits: a time past DTS_LIMIT has
+                // no signed presentation time, and the durations added to
+                // it would pass the top.)
+                if dts > DTS_LIMIT { return Status.corrupt }
                 var sample: Sample = undefined
                 sample.track = trackSlot
                 sample.offset = @intCast(usize, runOffset)
@@ -1318,8 +1396,13 @@ pub fn annexB(track_: *Track, sample: [*]const u8, length: usize, out: [*]u8, ca
     return written
 }
 
-// Converts a time in one timescale to another (rounded down).
+// Converts a time in one timescale to another (rounded down; the largest
+// number where the other's does not fit 64 bits).
 pub fn rescale(time: u64, from: u32, to: u32) -> u64 {
     if from == 0 { return 0 }
-    return (time * @intCast(u64, to)) / @intCast(u64, from)
+    // (Whole seconds and the rest apart: the time is the file's, any 64
+    // bits, and its product with the scale need not fit them.)
+    const seconds = time / @intCast(u64, from)
+    const rest = time % @intCast(u64, from)
+    return seconds *| @intCast(u64, to) +| rest * @intCast(u64, to) / @intCast(u64, from)
 }

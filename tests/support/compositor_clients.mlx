@@ -1,0 +1,267 @@
+// For tests/690 and tests/784: the desktop compositor's own globals (shell.createGlobals,
+// the viewporter, the capture protocols, the data device manager) served
+// by a forked std.wayland server over a socket pair, the way the
+// compositor serves them, with std.crash installed in the server. A test
+// runs one misbehaving client against it and then asks how the server
+// ended: 13 when it went on serving and stopped after the client left,
+// 128 + the signal when the client took it down.
+const std = @import("std")
+const wl = @import("std.wayland")
+const linux = @import("std").linux
+const crash = @import("std.crash")
+const state = @import("../../projects/desktop/compositor/state.mlx")
+const shell = @import("../../projects/desktop/compositor/shell.mlx")
+const viewport_module = @import("../../projects/desktop/compositor/viewport.mlx")
+const capture_module = @import("../../projects/desktop/compositor/capture.mlx")
+const data_module = @import("../../projects/desktop/compositor/data.mlx")
+const lock_module = @import("../../projects/desktop/compositor/lock.mlx")
+const data_control_module = @import("../../projects/desktop/compositor/data_control.mlx")
+const modules = @import("../../projects/desktop/compositor/modules.mlx")
+
+const SYS_read: usize = 0
+const SYS_close: usize = 3
+const SYS_dup2: usize = 33
+const SYS_fork: usize = 57
+const SYS_readlink: usize = 89
+const SYS_getppid: usize = 110
+const SYS_pipe2: usize = 293
+const SYS_wait4: usize = 61
+const SYS_exit_group: usize = 231
+
+// The globals' names, in the order they are made: shell.createGlobals'
+// eleven, then the viewporter's three, capture's four, the data device
+// manager.
+pub const COMPOSITOR: u32 = 1
+pub const SUBCOMPOSITOR: u32 = 2
+pub const SHM: u32 = 3
+pub const SEAT: u32 = 5
+pub const WM_BASE: u32 = 6
+pub const LAYER_SHELL: u32 = 7
+pub const VIEWPORTER: u32 = 12
+pub const DATA_DEVICE_MANAGER: u32 = 19
+
+// For tests/784 (set before start): who the server takes the test's
+// clients for (rights.mlx; they are all this one process).
+pub const NOBODY: u8 = 0
+// The compositor was started with --grant THIS-FILE.
+pub const GRANTED: u8 = 1
+// --rights off.
+pub const RIGHTS_OFF: u8 = 2
+// The process is the dock the compositor started, or its locker.
+pub const THE_DOCK: u8 = 3
+pub const THE_LOCKER: u8 = 4
+pub var who: u8 = NOBODY
+// Also the session lock's global (20) and data control's two (21, 22).
+pub var everyGlobal: bool = false
+// The server's output goes to a pipe the test reads with `log` once the
+// server ended.
+pub var keepLog: bool = false
+var logRead: isize = -1
+var logWrite: isize = -1
+var ownFile: [512]u8 = undefined
+
+pub fn exitProcess(code: usize) -> void {
+    const ignored = unsafe { linux.syscall1(SYS_exit_group, code) }
+}
+
+pub fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+pub fn sayNumber(value: usize) -> void { _ = std.io.writeUnsigned(std.io.stdout(), value) }
+
+var theDisplay: wl.server.Display = undefined
+var expected: usize = 1
+var gone: usize = 0
+
+fn onGone(context: *anyopaque, client: wl.server.Client) -> void {
+    gone += 1
+    if gone >= expected { theDisplay.terminate() }
+}
+
+fn runServer(handle: wl.Handle, second: wl.Handle, clients: usize) -> !usize {
+    var allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(state.Compositor), 16).?
+    std.mem.set(memory, 0, @sizeOf(state.Compositor))
+    const compositor: *state.Compositor = unsafe { @ptrCast(*state.Compositor, memory) }
+    compositor.*.allocator = allocator
+    compositor.*.surfaces = state.newList(allocator)
+    compositor.*.stack = state.newList(allocator)
+    compositor.*.buffers = state.newList(allocator)
+    compositor.*.regions = state.newList(allocator)
+    compositor.*.positioners = state.newList(allocator)
+    compositor.*.pointers = state.newList(allocator)
+    compositor.*.relativePointers = state.newList(allocator)
+    compositor.*.constraints = state.newList(allocator)
+    compositor.*.inhibitors = state.newList(allocator)
+    compositor.*.keyboards = state.newList(allocator)
+    compositor.*.toplevelManagers = state.newList(allocator)
+    compositor.*.toplevelHandles = state.newList(allocator)
+    compositor.*.blurred = state.newList(allocator)
+    compositor.*.toplevelLists = state.newList(allocator)
+    compositor.*.extHandles = state.newList(allocator)
+    compositor.*.captureSources = state.newList(allocator)
+    compositor.*.captureSessions = state.newList(allocator)
+    compositor.*.captureFrames = state.newList(allocator)
+    compositor.*.outputs = state.newList(allocator)
+    var workspace: usize = 0
+    while workspace < state.MAX_WORKSPACES {
+        compositor.*.columns[workspace] = state.newList(allocator)
+        workspace += 1
+    }
+    compositor.*.width = 800
+    compositor.*.height = 600
+    modules.useBuiltins(compositor)
+    try wl.server.Display.init(&theDisplay, allocator)
+    compositor.*.server = theDisplay
+    if !shell.createGlobals(compositor) { return 101 }
+    if !viewport_module.createGlobals(compositor) { return 103 }
+    if !capture_module.createGlobals(compositor) { return 104 }
+    if !data_module.createGlobal(compositor) { return 105 }
+    if everyGlobal {
+        if !lock_module.createGlobal(compositor) { return 106 }
+        if !data_control_module.createGlobals(compositor) { return 107 }
+    }
+    if keepLog { compositor.*.verbose = true }
+    compositor.*.dockPid = -1
+    compositor.*.topbarPid = -1
+    compositor.*.launcherPid = -1
+    compositor.*.lockerPid = -1
+    const parent = unsafe { linux.syscall1(SYS_getppid, 0) }
+    if who == GRANTED {
+        const bytes: [*]u8 = &ownFile
+        const got = unsafe { linux.syscall3(SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(bytes), 511) }
+        if got <= 0 { return 108 }
+        bytes[@bitCast(usize, got)] = 0
+        unsafe { compositor.*.grants[0] = @ptrCast([*]const u8, bytes) }
+        compositor.*.grantCount = 1
+    }
+    if who == RIGHTS_OFF { compositor.*.rightsOff = true }
+    if who == THE_DOCK { compositor.*.dockPid = parent }
+    if who == THE_LOCKER { compositor.*.lockerPid = parent }
+    var context: *anyopaque = undefined
+    unsafe { context = @ptrCast(*anyopaque, compositor) }
+    theDisplay.setClientDestroyedHandler(onGone, context)
+    var client: wl.server.Client = undefined
+    try theDisplay.addClient(handle, &client)
+    if clients > 1 { try theDisplay.addClient(second, &client) }
+    expected = clients
+    var rounds: usize = 0
+    while theDisplay.running() && rounds < 400 {
+        try theDisplay.dispatch(200)
+        rounds += 1
+    }
+    return 13
+}
+
+// Forks the server; returns the child's pid, `client` the client's end.
+pub fn start(client: *wl.Handle) -> !usize {
+    var server_end: wl.Handle = undefined
+    var client_end: wl.Handle = undefined
+    if !wl.transport.socketPair(&server_end, &client_end) { exitProcess(200) }
+    openLog()
+    const child = unsafe { linux.syscall0(SYS_fork) }
+    if child == 0 {
+        logToPipe()
+        client_end.close()
+        _ = crash.install()
+        const status = try runServer(server_end, server_end, 1)
+        exitProcess(status)
+    }
+    closeLogWriter()
+    server_end.close()
+    client.* = client_end
+    return @bitCast(usize, child)
+}
+
+// Two clients against one server.
+pub fn start2(first: *wl.Handle, second: *wl.Handle) -> !usize {
+    var server_a: wl.Handle = undefined
+    var client_a: wl.Handle = undefined
+    var server_b: wl.Handle = undefined
+    var client_b: wl.Handle = undefined
+    if !wl.transport.socketPair(&server_a, &client_a) { exitProcess(200) }
+    if !wl.transport.socketPair(&server_b, &client_b) { exitProcess(201) }
+    openLog()
+    const child = unsafe { linux.syscall0(SYS_fork) }
+    if child == 0 {
+        logToPipe()
+        client_a.close()
+        client_b.close()
+        _ = crash.install()
+        const status = try runServer(server_a, server_b, 2)
+        exitProcess(status)
+    }
+    closeLogWriter()
+    server_a.close()
+    server_b.close()
+    first.* = client_a
+    second.* = client_b
+    return @bitCast(usize, child)
+}
+
+// How the server child ended: its exit code, or 128 + the signal.
+pub fn finish(child: usize) -> usize {
+    var status: [4]u8 = [4]u8{ 0, 0, 0, 0 }
+    const waited = unsafe { linux.syscall4(SYS_wait4, child, @intFromPtr(&status), 0, 0) }
+    if status[0] & 127 != 0 { return 128 + @intCast(usize, status[0] & 127) }
+    return @intCast(usize, status[1])
+}
+
+fn openLog() -> void {
+    logRead = -1
+    logWrite = -1
+    if !keepLog { return }
+    var ends: [2]i32 = [2]i32{ -1, -1 }
+    if unsafe { linux.syscall2(SYS_pipe2, @intFromPtr(&ends), 0) } != 0 { exitProcess(202) }
+    logRead = @intCast(isize, ends[0])
+    logWrite = @intCast(isize, ends[1])
+}
+
+fn logToPipe() -> void {
+    if logWrite < 0 { return }
+    _ = unsafe { linux.syscall2(SYS_dup2, @bitCast(usize, logWrite), 1) }
+    _ = unsafe { linux.syscall1(SYS_close, @bitCast(usize, logWrite)) }
+    _ = unsafe { linux.syscall1(SYS_close, @bitCast(usize, logRead)) }
+}
+
+fn closeLogWriter() -> void {
+    if logWrite >= 0 { _ = unsafe { linux.syscall1(SYS_close, @bitCast(usize, logWrite)) } }
+    logWrite = -1
+}
+
+// What the server wrote (keepLog), read to its end into `into`: call it
+// after `finish`. The length.
+pub fn log(into: []u8) -> usize {
+    if logRead < 0 { return 0 }
+    var length: usize = 0
+    while length < into.length {
+        const got = unsafe { linux.syscall3(SYS_read, @bitCast(usize, logRead), @intFromPtr(into.pointer) + length, into.length - length) }
+        if got <= 0 { break }
+        length += @bitCast(usize, got)
+    }
+    _ = unsafe { linux.syscall1(SYS_close, @bitCast(usize, logRead)) }
+    logRead = -1
+    return length
+}
+
+// Connects a client display over `handle` and binds nothing yet.
+pub fn connect(display: *wl.client.Display, handle: wl.Handle) -> !wl.wl_registry.Proxy {
+    try wl.client.Display.connectToHandle(display, std.page_allocator.init(), handle)
+    const registry = wl.displayProxy(display.*).getRegistry()
+    try display.*.roundtrip()
+    return registry
+}
+
+// After a roundtrip: true when the server refused the client with `code`
+// (a protocol error on some object), not when the connection just closed.
+pub fn refused(display: wl.client.Display, code: u32) -> bool {
+    @discardError(display.roundtrip())
+    if display.running() || display.disconnected() { return false }
+    if display.errorObjectId() == 0 { return false }
+    return display.errorCode() == code
+}
+
+// After a roundtrip: true when the client is still connected (what it
+// sent was taken, or held to a bound, not refused).
+pub fn served(display: wl.client.Display) -> bool {
+    @discardError(display.roundtrip())
+    return display.running()
+}

@@ -1,0 +1,745 @@
+// Data model, platform discovery, validation and command construction for
+// Lander (org.mlx.lander):
+//   - MODE_LINUX: drives install_mlx (prefix, optional --destdir staging,
+//     optional --compiler, Voyager, Aurora login, Nexus network, Ignition
+//     splash) via direct argv (no shell).
+//   - MODE_BRIXOS: discovers disks/partitions under <root>/devices and
+//     volumes under <root>/volumes, guards active root / partitioned /
+//     read-only targets, and builds a safe script running brixfs format
+//     (only for unmounted disks) + optional cleanup + install.
+const std = @import("std")
+const builtin = @import("builtin")
+const field_module = @import("std.ui.field")
+const spawn_module = @import("std.spawn")
+const brix = std.os.brix
+
+pub const MODE_LINUX: u8 = 0
+pub const MODE_BRIXOS: u8 = 1
+
+pub const MAX_DISKS: usize = 32
+pub const PATH_CAP: usize = 1024
+pub const NAME_CAP: usize = 64
+
+pub const Disk = struct {
+    name: [64]u8
+    nameLength: usize
+    whole: bool
+    partitioned: bool
+    mounted: bool
+    isBrixfs: bool
+    readOnly: bool
+    hasSystem: bool
+    hasUsersOrTemp: bool
+    isActiveRoot: bool
+    bytes: u64
+    freeBytes: u64
+}
+
+pub fn diskName(disk: *const Disk) -> []const u8 {
+    const bytes: [*]const u8 = &disk.*.name
+    return bytes[0..disk.*.nameLength]
+}
+
+// Validation error codes for the UI (translated in window.mlx).
+pub const ERR_NONE: u8 = 0
+pub const ERR_NO_CHECKOUT: u8 = 1
+pub const ERR_BAD_PREFIX: u8 = 2
+pub const ERR_BAD_DESTDIR: u8 = 3
+pub const ERR_BAD_COMPILER: u8 = 4
+pub const ERR_NO_DISKS: u8 = 5
+pub const ERR_NOT_ROOT: u8 = 6
+pub const ERR_DISK_PARTITIONED: u8 = 7
+pub const ERR_DISK_ACTIVE_ROOT: u8 = 8
+pub const ERR_DISK_READ_ONLY: u8 = 9
+pub const ERR_NEED_FORMAT_CONFIRM: u8 = 10
+pub const ERR_NEED_REPLACE_CONFIRM: u8 = 11
+pub const ERR_BAD_DISK_NAME: u8 = 12
+pub const ERR_NO_INSTALL_TOOL: u8 = 13
+
+// Built argv storage for launching either install_mlx or flux/sh -e -c.
+pub const Command = struct {
+    storage: [8192]u8
+    used: usize
+    ptrs: [24][*]const u8
+    argc: usize
+    preview: [2048]u8
+    previewLength: usize
+}
+
+pub fn commandProgram(cmd: *const Command) -> [*]const u8 {
+    return cmd.*.ptrs[0]
+}
+
+pub fn commandArgv(cmd: *Command) -> [*][*]const u8 {
+    unsafe { return @ptrCast([*][*]const u8, &cmd.*.ptrs) }
+}
+
+pub fn commandPreview(cmd: *const Command) -> []const u8 {
+    const bytes: [*]const u8 = &cmd.*.preview
+    return bytes[0..cmd.*.previewLength]
+}
+
+fn cmdReset(cmd: *Command) -> void {
+    cmd.*.used = 0
+    cmd.*.argc = 0
+    cmd.*.previewLength = 0
+}
+
+fn cmdAdd(cmd: *Command, arg: []const u8) -> bool {
+    if cmd.*.argc + 1 >= 24 { return false }
+    if cmd.*.used + arg.length + 1 > 8192 { return false }
+    const start = cmd.*.used
+    const base: [*]u8 = &cmd.*.storage
+    var i: usize = 0
+    while i < arg.length {
+        base[start + i] = arg[i]
+        i += 1
+    }
+    base[start + arg.length] = 0
+    unsafe { cmd.*.ptrs[cmd.*.argc] = @ptrCast([*]const u8, base + start) }
+    cmd.*.argc += 1
+    unsafe { cmd.*.ptrs[cmd.*.argc] = @ptrFromInt([*]const u8, 0) }
+    cmd.*.used = start + arg.length + 1
+    // Append human-readable preview (quoted if it contains spaces).
+    const pbytes: [*]u8 = &cmd.*.preview
+    if cmd.*.previewLength > 0 {
+        cmd.*.previewLength = std.text.appendByte(pbytes, cmd.*.previewLength, 2048, 32)
+    }
+    var needsQuote = false
+    for b in arg {
+        if b == 32 || b == 9 || b == 10 || b == 59 { needsQuote = true }
+    }
+    if needsQuote { cmd.*.previewLength = std.text.appendByte(pbytes, cmd.*.previewLength, 2048, 39) }
+    cmd.*.previewLength = std.text.append(pbytes, cmd.*.previewLength, 2048, arg)
+    if needsQuote { cmd.*.previewLength = std.text.appendByte(pbytes, cmd.*.previewLength, 2048, 39) }
+    return true
+}
+
+pub const Model = struct {
+    mode: u8
+    // Optional root prefix for sandboxed brixOS testing ("" on real systems).
+    rootDir: [512]u8
+    rootDirLength: usize
+    // Effective user privilege (uid 0, or sandboxed rootDir mode).
+    isRoot: bool
+    // Environment from host/main.
+    environment: [*][*]const u8
+    // Linux configuration.
+    checkoutField: field_module.Field
+    prefixField: field_module.Field
+    staged: bool
+    destdirField: field_module.Field
+    useCustomCompiler: bool
+    compilerField: field_module.Field
+    withVoyager: bool
+    enableLogin: bool
+    enableNetwork: bool
+    enableSplash: bool
+    checkoutValid: bool
+    // brixOS discovery & configuration.
+    disks: [32]Disk
+    diskCount: usize
+    selectedDisk: usize
+    fromInstalledDisk: bool
+    confirmFormat: bool
+    replaceExisting: bool
+}
+
+pub fn checkoutFieldOf(m: *Model) -> *field_module.Field { unsafe { return @ptrCast(*field_module.Field, &m.*.checkoutField) } }
+pub fn prefixFieldOf(m: *Model) -> *field_module.Field { unsafe { return @ptrCast(*field_module.Field, &m.*.prefixField) } }
+pub fn destdirFieldOf(m: *Model) -> *field_module.Field { unsafe { return @ptrCast(*field_module.Field, &m.*.destdirField) } }
+pub fn compilerFieldOf(m: *Model) -> *field_module.Field { unsafe { return @ptrCast(*field_module.Field, &m.*.compilerField) } }
+
+pub fn rootDirOf(m: *const Model) -> []const u8 {
+    const bytes: [*]const u8 = &m.*.rootDir
+    return bytes[0..m.*.rootDirLength]
+}
+
+pub fn defaultMode() -> u8 {
+    if comptime builtin.os == builtin.Os.brixos { return MODE_BRIXOS }
+    return MODE_LINUX
+}
+
+pub fn init(m: *Model, environment: [*][*]const u8, mode: u8, rootDir: []const u8, initialCheckout: []const u8) -> void {
+    m.*.mode = mode
+    m.*.environment = environment
+    const rbytes: [*]u8 = &m.*.rootDir
+    m.*.rootDirLength = std.text.append(rbytes, 0, 511, trimTrailingSlash(rootDir))
+    m.*.isRoot = (std.process.userId() == 0) || (m.*.rootDirLength > 0)
+    field_module.init(checkoutFieldOf(m))
+    field_module.init(prefixFieldOf(m))
+    field_module.init(destdirFieldOf(m))
+    field_module.init(compilerFieldOf(m))
+    field_module.set(prefixFieldOf(m), "/usr")
+    field_module.set(destdirFieldOf(m), "/tmp/mlx-stage")
+    m.*.staged = false
+    m.*.useCustomCompiler = false
+    m.*.withVoyager = true
+    m.*.enableLogin = true
+    m.*.enableNetwork = false
+    m.*.enableSplash = false
+    m.*.checkoutValid = false
+    m.*.diskCount = 0
+    m.*.selectedDisk = 0
+    m.*.fromInstalledDisk = false
+    m.*.confirmFormat = false
+    m.*.replaceExisting = false
+    if initialCheckout.length > 0 {
+        field_module.set(checkoutFieldOf(m), trimTrailingSlash(initialCheckout))
+    }
+    refresh(m)
+}
+
+pub fn deinit(m: *Model) -> void {
+    field_module.deinit(checkoutFieldOf(m))
+    field_module.deinit(prefixFieldOf(m))
+    field_module.deinit(destdirFieldOf(m))
+    field_module.deinit(compilerFieldOf(m))
+}
+
+pub fn trimTrailingSlash(path: []const u8) -> []const u8 {
+    var end = path.length
+    while end > 1 && path[end - 1] == 47 { end -= 1 }
+    return path[0..end]
+}
+
+fn dirName(path: []const u8) -> []const u8 {
+    const clean = trimTrailingSlash(path)
+    var end = clean.length
+    while end > 0 && clean[end - 1] != 47 { end -= 1 }
+    if end == 0 { return "" }
+    if end == 1 { return "/" }
+    return clean[0..end - 1]
+}
+
+fn joinPath(into: [*]u8, capacity: usize, base: []const u8, suffix: []const u8) -> usize {
+    var len = std.text.append(into, 0, capacity - 1, base)
+    if suffix.length > 0 && suffix[0] == 47 && len > 0 && into[len - 1] == 47 { len -= 1 }
+    len = std.text.append(into, len, capacity - 1, suffix)
+    into[len] = 0
+    return len
+}
+
+fn isExecutableFile(path: []const u8) -> bool {
+    if path.length == 0 { return false }
+    var buf: [PATH_CAP]u8 = undefined
+    const ptr = std.text.zeroTerminated(&buf, PATH_CAP, path)
+    if std.fs.isDirectory(ptr) { return false }
+    return std.fs.access(ptr, std.fs.ACCESS_EXECUTE)
+}
+
+fn checkoutHasInstaller(dir: []const u8) -> bool {
+    if dir.length == 0 { return false }
+    var buf: [PATH_CAP]u8 = undefined
+    _ = joinPath(&buf, PATH_CAP, trimTrailingSlash(dir), "/install_mlx")
+    if std.fs.isDirectory(&buf) { return false }
+    return std.fs.access(&buf, std.fs.ACCESS_EXECUTE)
+}
+
+fn walkUpForCheckout(start: []const u8, into: [*]u8, capacity: usize) -> usize {
+    var current = trimTrailingSlash(start)
+    var depth: usize = 0
+    while current.length > 0 && depth < 10 {
+        if checkoutHasInstaller(current) {
+            return std.text.append(into, 0, capacity, current)
+        }
+        const parent = dirName(current)
+        if parent.length == 0 || std.text.same(parent, current) { break }
+        current = parent
+        depth += 1
+    }
+    return 0
+}
+
+// Reads a launcher wrapper created by install_mlx (`exec /path/to/install_mlx ...`)
+// to recover the checkout directory it delegates to.
+fn checkoutFromLauncher(launcherPath: []const u8, into: [*]u8, capacity: usize) -> usize {
+    var pbuf: [PATH_CAP]u8 = undefined
+    const ptr = std.text.zeroTerminated(&pbuf, PATH_CAP, launcherPath)
+    var content: [512]u8 = undefined
+    const read = std.fs.readFile(ptr, &content, 511)
+    if read > 0 {
+        const text = content[0..read]
+        const marker = "/install_mlx"
+        const execPos = std.text.find(text, "exec ")
+        if execPos < text.length {
+            var start = execPos + 5
+            while start < text.length && (text[start] == 32 || text[start] == 9) { start += 1 }
+            // Unquote bash %q escapes minimally: find "/install_mlx" after start.
+            const hit = std.text.find(text[start..text.length], marker)
+            if hit < text.length - start {
+                var raw: [512]u8 = undefined
+                var outLen: usize = 0
+                var i = start
+                const stop = start + hit
+                while i < stop && outLen + 1 < 512 {
+                    if text[i] == 92 && i + 1 < stop { i += 1 }
+                    raw[outLen] = text[i]
+                    outLen += 1
+                    i += 1
+                }
+                const candidate = raw[0..outLen]
+                if checkoutHasInstaller(candidate) {
+                    return std.text.append(into, 0, capacity, candidate)
+                }
+            }
+        }
+    }
+    const parent = dirName(launcherPath)
+    if checkoutHasInstaller(parent) {
+        return std.text.append(into, 0, capacity, parent)
+    }
+    return 0
+}
+
+fn discoverLinux(m: *Model) -> void {
+    const existing = std.text.trimmed(field_module.text(checkoutFieldOf(m)))
+    if existing.length > 0 {
+        m.*.checkoutValid = checkoutHasInstaller(existing)
+        return
+    }
+    var found: [PATH_CAP]u8 = undefined
+    var length: usize = 0
+    // 1. MLX_CHECKOUT environment variable.
+    const envVal = std.process.environmentFrom(m.*.environment, "MLX_CHECKOUT")
+    if envVal != null {
+        const slice = std.string.asSlice(envVal.?)
+        if checkoutHasInstaller(slice) {
+            length = std.text.append(&found, 0, PATH_CAP, trimTrailingSlash(slice))
+        }
+    }
+    // 2. Parent directories of executable path.
+    if length == 0 {
+        var exe: [PATH_CAP]u8 = undefined
+        const exeLen = std.fs.executablePath(&exe, PATH_CAP)
+        if exeLen > 0 {
+            const exeDir = dirName(exe[0..exeLen])
+            length = walkUpForCheckout(exeDir, &found, PATH_CAP)
+        }
+    }
+    // 3. Parent directories of working directory.
+    if length == 0 {
+        var cwd: [PATH_CAP]u8 = undefined
+        const cwdLen = std.fs.getWorkingDirectory(&cwd, PATH_CAP)
+        if cwdLen > 0 {
+            length = walkUpForCheckout(cwd[0..@bitCast(usize, cwdLen)], &found, PATH_CAP)
+        }
+    }
+    // 4. install_mlx on PATH or /usr/bin/mlx/install_mlx.
+    if length == 0 {
+        var inst: [PATH_CAP]u8 = undefined
+        var instLen = spawn_module.find("install_mlx", m.*.environment, spawn_module.DEFAULT_PATH, &inst, PATH_CAP)
+        if instLen == 0 && isExecutableFile("/usr/bin/mlx/install_mlx") {
+            instLen = std.text.append(&inst, 0, PATH_CAP, "/usr/bin/mlx/install_mlx")
+        }
+        if instLen > 0 {
+            length = checkoutFromLauncher(inst[0..instLen], &found, PATH_CAP)
+        }
+    }
+    if length > 0 {
+        field_module.set(checkoutFieldOf(m), found[0..length])
+        m.*.checkoutValid = true
+    } else {
+        m.*.checkoutValid = false
+    }
+}
+
+pub fn validPrefix(value: []const u8) -> bool {
+    if value.length == 0 || value[0] != 47 { return false }
+    for b in value {
+        const ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 47 || b == 43 || b == 45
+        if !ok { return false }
+    }
+    return true
+}
+
+pub fn validDiskName(name: []const u8) -> bool {
+    if !std.text.startsWith(name, "disk") || name.length <= 4 { return false }
+    for b in name {
+        const ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45
+        if !ok { return false }
+    }
+    return true
+}
+
+// A whole disk is "disk<digits>"; a partition has "p<digits>" after that.
+fn isWholeDiskName(name: []const u8) -> bool {
+    if !std.text.startsWith(name, "disk") || name.length <= 4 { return false }
+    var i: usize = 4
+    while i < name.length {
+        if name[i] < 48 || name[i] > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn isPartitionOf(partName: []const u8, wholeName: []const u8) -> bool {
+    if !std.text.startsWith(partName, wholeName) { return false }
+    if partName.length <= wholeName.length + 1 { return false }
+    if partName[wholeName.length] != 112 { return false }
+    var i = wholeName.length + 1
+    while i < partName.length {
+        if partName[i] < 48 || partName[i] > 57 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn compareDiskNames(a: []const u8, b: []const u8) -> i32 {
+    const minLen = if a.length < b.length { a.length } else { b.length }
+    var i: usize = 0
+    while i < minLen {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+        i += 1
+    }
+    if a.length < b.length { return -1 }
+    if a.length > b.length { return 1 }
+    return 0
+}
+
+fn deviceBytes(path: [*]const u8) -> u64 {
+    var status: std.fs.Stat = undefined
+    if std.fs.status(path, &status) == 0 && status.size > 0 { return @bitCast(u64, status.size) }
+    const file = std.fs.open(path, std.fs.READ_ONLY, 0)
+    if !std.fs.isValid(file) { return 0 }
+    const end = std.fs.seek(file, 0, std.fs.SEEK_END)
+    _ = std.fs.close(file)
+    if end <= 0 { return 0 }
+    return @bitCast(u64, end)
+}
+
+fn discoverBrix(m: *Model) -> void {
+    const root = rootDirOf(m)
+    var previousName: [64]u8 = undefined
+    var previousLen: usize = 0
+    if m.*.selectedDisk < m.*.diskCount {
+        previousLen = std.text.append(&previousName, 0, 64, diskName(&m.*.disks[m.*.selectedDisk]))
+    }
+    m.*.diskCount = 0
+    m.*.selectedDisk = 0
+    m.*.isRoot = (std.process.userId() == 0) || (root.length > 0)
+
+    var bootPath: [PATH_CAP]u8 = undefined
+    _ = joinPath(&bootPath, PATH_CAP, root, "/volumes/boot")
+    m.*.fromInstalledDisk = std.fs.isDirectory(&bootPath)
+
+    var sysPath: [PATH_CAP]u8 = undefined
+    _ = joinPath(&sysPath, PATH_CAP, root, "/system")
+    var sysStat: std.fs.Stat = undefined
+    const hasSysStat = std.fs.status(&sysPath, &sysStat) == 0
+
+    var devDirPath: [PATH_CAP]u8 = undefined
+    _ = joinPath(&devDirPath, PATH_CAP, root, "/devices")
+    const dir = std.fs.open(&devDirPath, std.fs.READ_ONLY | std.fs.DIRECTORY, 0)
+    if !std.fs.isValid(dir) { return }
+
+    var buf: [4096]u8 = undefined
+    var reader = std.fs.entries(dir, &buf, 4096)
+    var entry: std.fs.Entry = undefined
+    while std.fs.nextEntry(&reader, &entry) {
+        if std.fs.isDotName(entry.name) { continue }
+        const name = entry.name.pointer[0..entry.name.length]
+        if !validDiskName(name) || m.*.diskCount >= MAX_DISKS { continue }
+        var d: Disk = undefined
+        const nbytes: [*]u8 = &d.name
+        d.nameLength = std.text.append(nbytes, 0, NAME_CAP, name)
+        d.whole = isWholeDiskName(name)
+        d.partitioned = false
+        d.mounted = false
+        d.isBrixfs = false
+        d.readOnly = false
+        d.hasSystem = false
+        d.hasUsersOrTemp = false
+        d.isActiveRoot = false
+        d.bytes = 0
+        d.freeBytes = 0
+
+        var devPath: [PATH_CAP]u8 = undefined
+        var devRel: [128]u8 = undefined
+        const devRelLen = joinPath(&devRel, 128, "/devices/", name)
+        _ = joinPath(&devPath, PATH_CAP, root, devRel[0..devRelLen])
+        d.bytes = deviceBytes(&devPath)
+
+        var volPath: [PATH_CAP]u8 = undefined
+        var volRel: [128]u8 = undefined
+        const volRelLen = joinPath(&volRel, 128, "/volumes/", name)
+        const volPathLen = joinPath(&volPath, PATH_CAP, root, volRel[0..volRelLen])
+        if std.fs.isDirectory(&volPath) {
+            d.mounted = true
+            var queried = false
+            if comptime builtin.os == builtin.Os.brixos {
+                if root.length == 0 {
+                    var info: brix.VolumeInfo = undefined
+                    if brix.volumeInfo(0, volPath[0..volPathLen], &info, 0) >= 17 {
+                        d.isBrixfs = info.kind == brix.VolumeInfo.BRIXFS
+                        d.readOnly = info.readOnly != 0
+                        d.bytes = @intCast(u64, info.blocks) * @intCast(u64, info.blockSize)
+                        d.freeBytes = @intCast(u64, info.free) * @intCast(u64, info.blockSize)
+                        queried = true
+                    }
+                }
+            }
+            if !queried {
+                var fst: std.fs.FileSystemStat = undefined
+                if std.fs.fileSystemStatus(&volPath, &fst) == 0 && fst.blockSize > 0 {
+                    const bs = @bitCast(u64, fst.blockSize)
+                    const total = @intCast(u64, fst.blocks) * bs
+                    if total > 0 && d.bytes == 0 { d.bytes = total }
+                    d.freeBytes = @intCast(u64, fst.blocksAvailable) * bs
+                    // In sandbox/Linux mode treat mounted volumes as brixfs-like unless read-only.
+                    d.isBrixfs = true
+                    d.readOnly = (fst.mountFlags & 1) != 0
+                } else {
+                    d.isBrixfs = true
+                }
+                if !d.readOnly && !std.fs.access(&volPath, std.fs.ACCESS_WRITE) && m.*.isRoot {
+                    // Only flag readOnly if non-writable even for current user/sandbox.
+                    d.readOnly = true
+                }
+            }
+            var checkPath: [PATH_CAP]u8 = undefined
+            _ = joinPath(&checkPath, PATH_CAP, volPath[0..volPathLen], "/system")
+            d.hasSystem = std.fs.exists(&checkPath)
+            if hasSysStat && d.hasSystem {
+                var volSysStat: std.fs.Stat = undefined
+                if std.fs.status(&checkPath, &volSysStat) == 0 {
+                    if volSysStat.device == sysStat.device && volSysStat.inode == sysStat.inode {
+                        d.isActiveRoot = true
+                    }
+                }
+            }
+            _ = joinPath(&checkPath, PATH_CAP, volPath[0..volPathLen], "/users")
+            const hasUsers = std.fs.exists(&checkPath)
+            _ = joinPath(&checkPath, PATH_CAP, volPath[0..volPathLen], "/temporary")
+            const hasTemp = std.fs.exists(&checkPath)
+            d.hasUsersOrTemp = hasUsers || hasTemp
+        }
+        m.*.disks[m.*.diskCount] = d
+        m.*.diskCount += 1
+    }
+    _ = std.fs.close(dir)
+
+    // Sort disks naturally by name.
+    var i: usize = 0
+    while i < m.*.diskCount {
+        var j = i + 1
+        while j < m.*.diskCount {
+            if compareDiskNames(diskName(&m.*.disks[j]), diskName(&m.*.disks[i])) < 0 {
+                const tmp = m.*.disks[i]
+                m.*.disks[i] = m.*.disks[j]
+                m.*.disks[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+
+    // Mark whole disks that contain partitions.
+    i = 0
+    while i < m.*.diskCount {
+        if m.*.disks[i].whole {
+            var j: usize = 0
+            while j < m.*.diskCount {
+                if !m.*.disks[j].whole && isPartitionOf(diskName(&m.*.disks[j]), diskName(&m.*.disks[i])) {
+                    m.*.disks[i].partitioned = true
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+
+    // Restore prior selection when still present, else prefer first usable disk.
+    var chosen = m.*.diskCount
+    if previousLen > 0 {
+        i = 0
+        while i < m.*.diskCount {
+            if std.text.same(diskName(&m.*.disks[i]), previousName[0..previousLen]) {
+                chosen = i
+                break
+            }
+            i += 1
+        }
+    }
+    if chosen == m.*.diskCount {
+        i = 0
+        while i < m.*.diskCount {
+            const d = &m.*.disks[i]
+            if !d.*.isActiveRoot && !d.*.partitioned && !d.*.readOnly {
+                chosen = i
+                break
+            }
+            i += 1
+        }
+    }
+    m.*.selectedDisk = if chosen < m.*.diskCount { chosen } else { 0 }
+}
+
+pub fn refresh(m: *Model) -> void {
+    if m.*.mode == MODE_LINUX {
+        discoverLinux(m)
+    } else {
+        discoverBrix(m)
+    }
+}
+
+pub fn selectedDiskPtr(m: *Model) -> ?*Disk {
+    if m.*.selectedDisk >= m.*.diskCount { return null }
+    return &m.*.disks[m.*.selectedDisk]
+}
+
+pub fn selectDisk(m: *Model, index: usize) -> void {
+    if index >= m.*.diskCount { return }
+    if index != m.*.selectedDisk {
+        m.*.selectedDisk = index
+        m.*.confirmFormat = false
+        m.*.replaceExisting = false
+    }
+}
+
+pub fn targetError(m: *Model) -> u8 {
+    if m.*.mode == MODE_LINUX {
+        const checkout = std.text.trimmed(field_module.text(checkoutFieldOf(m)))
+        m.*.checkoutValid = checkoutHasInstaller(checkout)
+        return if m.*.checkoutValid { ERR_NONE } else { ERR_NO_CHECKOUT }
+    }
+    if m.*.diskCount == 0 { return ERR_NO_DISKS }
+    if !m.*.isRoot { return ERR_NOT_ROOT }
+    const d = &m.*.disks[m.*.selectedDisk]
+    if !validDiskName(diskName(d)) { return ERR_BAD_DISK_NAME }
+    if d.*.partitioned { return ERR_DISK_PARTITIONED }
+    if d.*.isActiveRoot { return ERR_DISK_ACTIVE_ROOT }
+    if d.*.mounted && d.*.readOnly { return ERR_DISK_READ_ONLY }
+    return ERR_NONE
+}
+
+pub fn optionsError(m: *Model) -> u8 {
+    const tErr = targetError(m)
+    if tErr != ERR_NONE { return tErr }
+    if m.*.mode == MODE_LINUX {
+        const prefix = std.text.trimmed(field_module.text(prefixFieldOf(m)))
+        if !validPrefix(prefix) { return ERR_BAD_PREFIX }
+        if m.*.staged {
+            const dest = trimTrailingSlash(std.text.trimmed(field_module.text(destdirFieldOf(m))))
+            if dest.length == 0 || dest[0] != 47 || std.text.same(dest, "/") { return ERR_BAD_DESTDIR }
+        }
+        if m.*.useCustomCompiler {
+            const comp = std.text.trimmed(field_module.text(compilerFieldOf(m)))
+            if !isExecutableFile(comp) { return ERR_BAD_COMPILER }
+        }
+        return ERR_NONE
+    }
+    const d = &m.*.disks[m.*.selectedDisk]
+    if !d.*.mounted && !m.*.confirmFormat { return ERR_NEED_FORMAT_CONFIRM }
+    if d.*.mounted && (d.*.hasSystem || d.*.hasUsersOrTemp) && !m.*.replaceExisting { return ERR_NEED_REPLACE_CONFIRM }
+    return ERR_NONE
+}
+
+pub fn buildCommand(m: *Model, out: *Command) -> u8 {
+    cmdReset(out)
+    const err = optionsError(m)
+    if err != ERR_NONE { return err }
+    if m.*.mode == MODE_LINUX {
+        const checkout = trimTrailingSlash(std.text.trimmed(field_module.text(checkoutFieldOf(m))))
+        var prog: [PATH_CAP]u8 = undefined
+        const progLen = joinPath(&prog, PATH_CAP, checkout, "/install_mlx")
+        _ = cmdAdd(out, prog[0..progLen])
+        const prefix = std.text.trimmed(field_module.text(prefixFieldOf(m)))
+        _ = cmdAdd(out, "--prefix")
+        _ = cmdAdd(out, prefix)
+        if m.*.staged {
+            const dest = trimTrailingSlash(std.text.trimmed(field_module.text(destdirFieldOf(m))))
+            _ = cmdAdd(out, "--destdir")
+            _ = cmdAdd(out, dest)
+        }
+        if m.*.useCustomCompiler {
+            const comp = std.text.trimmed(field_module.text(compilerFieldOf(m)))
+            _ = cmdAdd(out, "--compiler")
+            _ = cmdAdd(out, comp)
+        }
+        if !m.*.withVoyager {
+            _ = cmdAdd(out, "--without-voyager")
+        }
+        if m.*.enableLogin {
+            _ = cmdAdd(out, "--enable-login")
+        } else {
+            _ = cmdAdd(out, "--no-enable-login")
+        }
+        if m.*.enableNetwork {
+            _ = cmdAdd(out, "--enable-network")
+        }
+        if m.*.enableSplash {
+            _ = cmdAdd(out, "--enable-splash")
+        }
+        return ERR_NONE
+    }
+    const d = &m.*.disks[m.*.selectedDisk]
+    const name = diskName(d)
+    const root = rootDirOf(m)
+    var devPath: [PATH_CAP]u8 = undefined
+    var devRel: [128]u8 = undefined
+    const devRelLen = joinPath(&devRel, 128, "/devices/", name)
+    const devLen = joinPath(&devPath, PATH_CAP, root, devRel[0..devRelLen])
+
+    var volPath: [PATH_CAP]u8 = undefined
+    var volRel: [128]u8 = undefined
+    const volRelLen = joinPath(&volRel, 128, "/volumes/", name)
+    const volLen = joinPath(&volPath, PATH_CAP, root, volRel[0..volRelLen])
+
+    var brixfsBin: [PATH_CAP]u8 = undefined
+    var installBin: [PATH_CAP]u8 = undefined
+    var brixfsLen: usize = 0
+    var installLen: usize = 0
+    if root.length > 0 {
+        brixfsLen = joinPath(&brixfsBin, PATH_CAP, root, "/system/programs/brixfs")
+        installLen = joinPath(&installBin, PATH_CAP, root, "/system/programs/install")
+        if !isExecutableFile(installBin[0..installLen]) { return ERR_NO_INSTALL_TOOL }
+    } else {
+        brixfsLen = std.text.append(&brixfsBin, 0, PATH_CAP, "brixfs")
+        installLen = std.text.append(&installBin, 0, PATH_CAP, "install")
+    }
+
+    var script: [2048]u8 = undefined
+    const sbytes: [*]u8 = &script
+    var slen: usize = 0
+    if !d.*.mounted {
+        slen = std.text.append(sbytes, slen, 2048, "echo \"== Formatting /devices/")
+        slen = std.text.append(sbytes, slen, 2048, name)
+        slen = std.text.append(sbytes, slen, 2048, "\"; \"")
+        slen = std.text.append(sbytes, slen, 2048, brixfsBin[0..brixfsLen])
+        slen = std.text.append(sbytes, slen, 2048, "\" format \"")
+        slen = std.text.append(sbytes, slen, 2048, devPath[0..devLen])
+        slen = std.text.append(sbytes, slen, 2048, "\"; ")
+    } else if (d.*.hasSystem || d.*.hasUsersOrTemp) && m.*.replaceExisting {
+        slen = std.text.append(sbytes, slen, 2048, "echo \"== Removing previous system on /volumes/")
+        slen = std.text.append(sbytes, slen, 2048, name)
+        slen = std.text.append(sbytes, slen, 2048, "\"; rm -rf \"")
+        slen = std.text.append(sbytes, slen, 2048, volPath[0..volLen])
+        slen = std.text.append(sbytes, slen, 2048, "/system\" \"")
+        slen = std.text.append(sbytes, slen, 2048, volPath[0..volLen])
+        slen = std.text.append(sbytes, slen, 2048, "/users\" \"")
+        slen = std.text.append(sbytes, slen, 2048, volPath[0..volLen])
+        slen = std.text.append(sbytes, slen, 2048, "/temporary\"; ")
+    }
+    slen = std.text.append(sbytes, slen, 2048, "echo \"== Installing brixOS onto /volumes/")
+    slen = std.text.append(sbytes, slen, 2048, name)
+    slen = std.text.append(sbytes, slen, 2048, "\"; \"")
+    slen = std.text.append(sbytes, slen, 2048, installBin[0..installLen])
+    slen = std.text.append(sbytes, slen, 2048, "\" \"")
+    slen = std.text.append(sbytes, slen, 2048, volPath[0..volLen])
+    slen = std.text.append(sbytes, slen, 2048, "\"")
+
+    const shell: []const u8 = if comptime builtin.os == builtin.Os.brixos {
+        "/system/programs/flux"
+    } else if root.length > 0 {
+        "/bin/sh"
+    } else {
+        "/system/programs/flux"
+    }
+    _ = cmdAdd(out, shell)
+    _ = cmdAdd(out, "-e")
+    _ = cmdAdd(out, "-c")
+    _ = cmdAdd(out, sbytes[0..slen])
+    return ERR_NONE
+}

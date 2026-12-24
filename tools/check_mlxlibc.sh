@@ -90,6 +90,22 @@ cmp -s "$work/mlx.err" "$work/glibc.err" || fail "stderr differs (glibc < > mlx)
 grep -q '^atexit ran$' "$work/mlx.out" || fail "the atexit handler did not run on libmlxc"
 echo "ok   C program: $(wc -l < "$work/mlx.out") lines on libmlxc as on glibc"
 
+# pthread_exit from main: the last thread to end ends the process as
+# exit(0) does (atexit handlers, stdout flushed), main's key destructors
+# run (compiler/libc/tests/mainexit.c, stdout a file).
+gcc -O1 -Wall -Wextra -c compiler/libc/tests/mainexit.c -o "$work/mainexit.o" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+[[ ! -s "$work/gcc.log" ]] || fail "gcc warnings: $(head -5 "$work/gcc.log")"
+gcc "$work/mainexit.o" -o "$work/mainexit_mlx" -L"$work/lib" -lmlxc -Wl,-rpath,"$work/lib" -pthread
+gcc "$work/mainexit.o" -o "$work/mainexit_glibc" -pthread
+for which in mlx glibc; do
+    status=0
+    timeout 20 "$work/mainexit_$which" > "$work/mainexit_$which.out" 2>&1 || status=$?
+    echo "exit $status" >> "$work/mainexit_$which.out"
+done
+cmp -s "$work/mainexit_mlx.out" "$work/mainexit_glibc.out" || fail "pthread_exit from main: libmlxc prints otherwise (glibc < > mlx): $(diff "$work/mainexit_glibc.out" "$work/mainexit_mlx.out" | to_end head -8)"
+grep -q '^atexit handler$' "$work/mainexit_mlx.out" || fail "pthread_exit from main: the atexit handler did not run"
+echo "ok   pthread_exit from main: the last thread ends the process as exit(0), as on glibc"
+
 # The library as the dynamic loader. Run alone it introduces itself.
 chmod +x "$lib"
 banner=$("$lib" 2>&1) || fail "libmlxc.so.1 run alone exited $?"
@@ -113,6 +129,15 @@ cmp -s "$work/reference.out" "$work/loader.out" || fail "under the loader, stdou
 cmp -s "$work/reference.err" "$work/loader.err" || fail "under the loader, stderr differs: $(diff "$work/reference.err" "$work/loader.err" | to_end head -12)"
 grep -q '^== dlfcn' "$work/loader.out" || fail "the dlfcn section did not run under the loader"
 echo "ok   loader: the glibc-linked program runs under libmlxc.so.1 with no glibc in the process ($(wc -l < "$work/loader.out") lines as glibc's, dlopen of an Mlx plugin, thread-local variables)"
+# A library opened with RTLD_LAZY that calls a function nobody has (Mesa's
+# drivers are such): it opens, and the rest of it runs. The loader gives
+# such a function a stub of its own, in a page that lies below libmlxc.
+gcc -O1 -Wall -Wextra -shared -fPIC -DLIBRARY -Wl,-z,lazy compiler/libc/tests/lazy.c -o "$work/liblazy.so" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+gcc -O1 -Wall -Wextra compiler/libc/tests/lazy.c -o "$work/lazy" 2> "$work/gcc.log" || fail "gcc: $(head -5 "$work/gcc.log")"
+"$work/lazy" "$work/liblazy.so" > "$work/lazy_glibc.out" 2>&1 || fail "a lazy library on glibc: $(head -3 "$work/lazy_glibc.out")"
+env -i "$lib" "$work/lazy" "$work/liblazy.so" > "$work/lazy_mlx.out" 2>&1 || fail "a lazy library that calls a function nobody has, under the loader: $(head -4 "$work/lazy_mlx.out")"
+cmp -s "$work/lazy_glibc.out" "$work/lazy_mlx.out" || fail "a lazy library prints otherwise (glibc < > loader): $(diff "$work/lazy_glibc.out" "$work/lazy_mlx.out" | to_end head -6)"
+echo "ok   loader: a library opened lazily that calls a function nobody has opens, and the rest of it runs"
 # The program with libmlxc as its interpreter runs on its own.
 gcc "$work/check.o" -o "$work/check_interp" -Wl,--dynamic-linker="$lib" -pthread
 readelf -l "$work/check_interp" | to_end grep -q "interpreter: $lib" || fail "the relinked program does not name libmlxc.so.1 as interpreter"
@@ -157,6 +182,11 @@ echo "ok   crash report: a program crashing under the loader says the function a
 # A C signal wrapper, as WebKit's JSC dispatcher is, replaces std.crash's
 # SA_ONSTACK handler. A pthread worker overflowing its stack must still run
 # the wrapper and the old handler on that worker's alternate signal stack.
+# (The stack pointer is in the guard below the worker's stack then, a
+# mapping mincore calls mapped and nothing may read: a read of it in the
+# handler is a second fault, which ends the program without a word, the
+# wrapper having left SIGSEGV blocked. The report is whole: nothing failed
+# while it was made.)
 "$compiler" --quiet tests/support/crash_worker.mlx -o "$work/crash-worker" || fail "building the worker crash probe"
 set +e
 env -i XDG_STATE_HOME="$work/state" "$lib" "$work/crash-worker" > "$work/crash-worker.out" 2> "$work/crash-worker.err"
@@ -165,6 +195,8 @@ set -e
 [[ $status -eq 139 ]] || fail "the worker crash exited $status, not 139: $(head -4 "$work/crash-worker.err")"
 grep -q '^crash-worker: crashed: segmentation fault touching 0x.*: the stack ran out' "$work/crash-worker.err" || fail "the worker stack overflow was not reported: $(head -4 "$work/crash-worker.err")"
 grep -q '^  at tests/support/crash_worker.mlx:16:worker+0x[0-9a-f]*' "$work/crash-worker.err" || fail "the worker stack overflow did not name worker: $(head -6 "$work/crash-worker.err")"
+grep -q '^  from tests/support/crash_worker.mlx:16:worker+0x[0-9a-f]* at tests/support/crash_worker.mlx:19 ([0-9]* more times)$' "$work/crash-worker.err" || fail "the worker stack overflow did not say the recursion once: $(head -6 "$work/crash-worker.err")"
+! grep -q 'the report failed' "$work/crash-worker.err" || fail "the worker stack overflow's report failed while it was made: $(grep 'the report failed' "$work/crash-worker.err")"
 awk -F'\t' '$1 == "crash" && $3 == "crash-worker" { found = 1 } END { exit !found }' "$work/state/mlx/crashes.log" || fail "the worker crash was not kept: $(tail -1 "$work/state/mlx/crashes.log")"
 echo "ok   crash report: a pthread worker's stack overflow runs through a C signal wrapper"
 # The system's own programs (glibc-linked) under the loader.

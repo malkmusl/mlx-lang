@@ -1,7 +1,9 @@
-// The allocation functions `new` and `delete` call (include/c++/new),
-// over malloc and free. A program may define its own instead: the
-// linker takes these from the archive only when nothing else defines
-// them.
+// operator new(size_t), which `new` calls (include/c++/new), over
+// malloc. A program may define its own instead: the linker takes this
+// from the archive only when nothing else defines it.
+// (Each replaceable allocation function is an object of its own in
+// libmlxcpp.a, so a program that defines some of them and uses the others
+// gets the archive's others without a second definition of its own.)
 #include <new>
 #include <stdlib.h>
 #include <stdio.h>
@@ -14,9 +16,3 @@ void *operator new(size_t size) {
     }
     return memory;
 }
-
-void *operator new[](size_t size) { return operator new(size); }
-
-void operator delete(void *p) { free(p); }
-
-void operator delete[](void *p) { free(p); }

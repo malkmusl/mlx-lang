@@ -3,6 +3,7 @@
 // (native/nodes.mlx), Linux's rename and SNAPSHOT (linux/filecalls.mlx).
 const vfs = @import("./vfs.mlx")
 const volume = @import("./volume.mlx")
+const wait = @import("./wait.mlx")
 const Status = @import("./status.mlx").Status
 
 const Vfs = vfs.Vfs
@@ -12,30 +13,60 @@ pub fn isDot(name: []const u8) -> bool { return (name.length == 1 && name[0] == 
 // read_only when `directory` is part of a read-only snapshot, else 0.
 pub fn changeable(directory: usize) -> isize { return if vfs.fileSystem().node(directory).*.readOnly { Status.read_only } else { 0 } }
 
+// Before a copy of `source` (a tree of the memory's) gets a name in
+// `directory`, where that is a disk's: every file of the boot archive in
+// it becomes the disk's then, a packed one unpacked whole. wait.AGAIN
+// while a chunk of one is not unpacked: nothing is done yet, this
+// processor unpacks it on the way out and the call is made again
+// (Vfs.wants). io_error when one is damaged, else 0.
+fn wantsOnto(source: usize, directory: usize) -> isize {
+    const tree = vfs.fileSystem()
+    if tree.node(directory).*.volume == 0 || tree.node(source).*.volume != 0 { return 0 }
+    const wanted = tree.wantsTree(source)
+    return if wanted == Vfs.AGAIN { wait.AGAIN } else if wanted == Vfs.FAILED { Status.io_error } else { 0 }
+}
+
+// Whether the caller may take a name of `target` out of `directory`, or
+// have it name another node (a removal, a rename, what a rename
+// replaces): read_only when the directory is, denied when the caller may
+// not write it or its sticky bit keeps the name (Vfs.mayTake), else 0.
+pub fn removable(directory: usize, target: usize) -> isize {
+    const tree = vfs.fileSystem()
+    if changeable(directory) < 0 { return Status.read_only }
+    if !tree.mayTake(directory, target) { return Status.denied }
+    return 0
+}
+
 // `oldName` in `from` becomes `newName` in `to`; what `newName` named is
 // replaced (a directory by a directory, when empty), unless `noReplace`.
+// Refused, both names are as they were: cross_volume for a directory of
+// another volume (a program copies there itself).
 pub fn rename(from: usize, oldName: []const u8, to: usize, newName: []const u8, noReplace: bool) -> isize {
     const tree = vfs.fileSystem()
     if oldName.length == 0 || newName.length == 0 || isDot(oldName) || isDot(newName) { return Status.busy }
     const source = tree.lookup(from, oldName.pointer, oldName.length)
     if source == Vfs.NONE { return Status.not_found }
     if changeable(from) < 0 || changeable(to) < 0 { return Status.read_only }
-    if !tree.permits(from, Vfs.WRITE) || !tree.permits(to, Vfs.WRITE) { return Status.denied }
+    if !tree.permits(to, Vfs.WRITE) { return Status.denied }
+    const refused = removable(from, source)
+    if refused < 0 { return refused }
     const sourceIsDirectory = tree.node(source).isDirectory()
     // A directory does not go under itself.
     if sourceIsDirectory && tree.isUnder(to, source) { return Status.invalid }
     const existing = tree.lookup(to, newName.pointer, newName.length)
     if existing == source { return 0 }
+    // (Before what `newName` names goes: Vfs.link refuses it after.)
+    if tree.node(source).*.volume != tree.node(to).*.volume { return Status.cross_volume }
     if existing != Vfs.NONE {
         if noReplace { return Status.exists }
+        const kept = removable(to, existing)
+        if kept < 0 { return kept }
         const target = tree.node(existing)
         if sourceIsDirectory && !target.isDirectory() { return Status.not_directory }
         if !sourceIsDirectory && target.isDirectory() { return Status.is_directory }
         if target.isDirectory() && !tree.isEmpty(existing) { return Status.not_empty }
-        const removed = tree.unlink(to, newName.pointer, newName.length)
-        if removed < 0 { return removed }
     }
-    const linked = tree.link(to, newName.pointer, newName.length, source)
+    const linked = if existing != Vfs.NONE { tree.replace(to, newName.pointer, newName.length, source) } else { tree.link(to, newName.pointer, newName.length, source) }
     if linked < 0 { return linked }
     return tree.unlink(from, oldName.pointer, oldName.length)
 }
@@ -43,21 +74,61 @@ pub fn rename(from: usize, oldName: []const u8, to: usize, newName: []const u8, 
 // A copy of the tree `source` named `name` in `directory`, its files
 // sharing their pages with the originals; read-only when `readOnly`. The
 // disk's volume into /volumes: a snapshot on the disk (an old root kept),
-// read-only only.
+// read-only only. For the tree's owner and the system's user (who may
+// take it out again: removeSnapshot); else denied. (Who may not write
+// `directory` may do neither: /volumes is the system's user's.)
 pub fn snapshot(source: usize, directory: usize, name: []const u8, readOnly: bool) -> isize {
     const tree = vfs.fileSystem()
     if name.length == 0 || isDot(name) { return Status.exists }
     if tree.lookup(directory, name.pointer, name.length) != Vfs.NONE { return Status.exists }
+    if tree.node(source).*.kind == vfs.NodeKind.listener { return Status.wrong_kind }
+    if !owns(source) { return Status.denied }
     const holder = volume.storeHolding(source)
     if holder != null && directory == tree.lookup(Vfs.ROOT, "volumes".pointer, 7) {
         if !readOnly { return Status.invalid }
+        if !tree.permits(directory, Vfs.WRITE) { return Status.denied }
         return holder.?.snapshot(name.pointer, name.length)
     }
     if changeable(directory) < 0 { return Status.read_only }
     if !tree.permits(directory, Vfs.WRITE) { return Status.denied }
+    const wanted = wantsOnto(source, directory)
+    if wanted < 0 { return wanted }
     const made = tree.cloneTree(source, readOnly)
     if made == Vfs.NONE { return Status.no_space }
     const linked = tree.link(directory, name.pointer, name.length, made)
     if linked < 0 { tree.removeTree(made) }
     return linked
+}
+
+// Whether the caller is the node's owner or the system's user.
+fn owns(node: usize) -> bool {
+    const tree = vfs.fileSystem()
+    return tree.*.actorUser == 0 || tree.node(node).*.user == tree.*.actorUser
+}
+
+// The tree `name` in `directory` taken out with all it holds, read-only
+// or not, a snapshot on a disk too (Linux's REMOVE_SNAPSHOT). Any tree
+// goes that way, not only what `snapshot` made, and what the caller could
+// not take out by name as well (a read-only tree's, another's directory in
+// it). So it takes more than a name's removal (`removable`): whoever is
+// not the system's user must own it and every directory below it.
+pub fn removeSnapshot(directory: usize, name: []const u8) -> isize {
+    const tree = vfs.fileSystem()
+    if name.length == 0 || isDot(name) { return Status.busy }
+    const target = tree.lookup(directory, name.pointer, name.length)
+    if target == Vfs.NONE { return Status.not_found }
+    if !tree.permits(directory, Vfs.WRITE) || !owns(target) { return Status.denied }
+    // A snapshot on the disk.
+    var view: usize = 0
+    const holder = volume.storeWithSnapshot(target, &view)
+    if holder != null { return holder.?.removeSnapshot(view) }
+    const refused = removable(directory, target)
+    if refused < 0 { return refused }
+    if tree.*.actorUser != 0 && !tree.mayEmpty(target, tree.*.actorUser) { return Status.denied }
+    // Held while its contents go, then unnamed.
+    tree.retain(target)
+    tree.removeTree(target)
+    const removed = tree.unlink(directory, name.pointer, name.length)
+    tree.release(target)
+    return removed
 }

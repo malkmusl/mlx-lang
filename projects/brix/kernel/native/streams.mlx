@@ -33,14 +33,15 @@ pub fn streamPair(p: *Process, address: usize, flags: usize) -> isize {
 // channel_pair: a channel; its two ends' handles at `address`.
 pub fn channelPair(p: *Process, address: usize) -> isize {
     if !p.prepare(address, 8, true) { return Status.bad_address }
-    const index = channel.table().create()
-    if index == channel.Channels.MAX { return Status.too_many }
+    const made = channel.table().create(p.*.user == 0)
+    if made < 0 { return made }
+    const index = @bitCast(usize, made)
     var leaf: [channel.Peer.NAME]u8 = undefined
     var leafBytes: [*]u8 = undefined
     unsafe { leafBytes = @ptrCast([*]u8, &leaf) }
-    const leafLength = p.programLeaf(leafBytes, channel.Peer.NAME)
-    channel.table().held(index * 2, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength])
-    channel.table().held(index * 2 + 1, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength])
+    const leafLength = p.peerName(leafBytes, channel.Peer.NAME)
+    channel.table().held(index * 2, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength], p.*.systemProgram)
+    channel.table().held(index * 2 + 1, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength], p.*.systemProgram)
     const first = p.*.files.openObject(files.Kind.channel, index * 2, files.Open.READ_WRITE)
     if first < 0 {
         channel.table().release(index * 2)
@@ -72,8 +73,8 @@ fn holdEnd(p: *Process, end: usize) -> void {
     var leaf: [channel.Peer.NAME]u8 = undefined
     var leafBytes: [*]u8 = undefined
     unsafe { leafBytes = @ptrCast([*]u8, &leaf) }
-    const leafLength = p.programLeaf(leafBytes, channel.Peer.NAME)
-    channel.table().held(end, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength])
+    const leafLength = p.peerName(leafBytes, channel.Peer.NAME)
+    channel.table().held(end, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength], p.*.systemProgram)
 }
 
 // channel_peer: who holds the other end of `handle` (the process that
@@ -99,6 +100,55 @@ pub fn peer(p: *Process, handle: usize, address: usize) -> isize {
     return 0
 }
 
+// channel_peer_info: channel_peer's record and what came after it, as
+// far as `capacity` bytes hold it: pid, user, group, name length (u32
+// each), the name (Peer.NAME bytes), then flags (u32; PEER_SYSTEM: the
+// holder's program was one of the system's when it took the end) and a
+// word of zero. The record's size, so that a caller sees what a later
+// kernel adds; an earlier caller's shorter room is filled and no more.
+pub const PEER_RECORD: usize = 16 + channel.Peer.NAME + 8
+pub const PEER_SYSTEM: usize = 1
+
+pub fn peerInfo(p: *Process, handle: usize, address: usize, capacity: usize) -> isize {
+    const found = endOf(p, handle)
+    if found < 0 { return Status.invalid_handle }
+    const end = @bitCast(usize, found)
+    const far = &channel.table().at(end).*.peers[1 - end % 2]
+    var record: [PEER_RECORD]u8 = undefined
+    const bytes: [*]u8 = &record
+    var z: usize = 0
+    while z < PEER_RECORD {
+        record[z] = 0
+        z += 1
+    }
+    Bytes.write32(bytes, 0, far.*.pid)
+    Bytes.write32(bytes, 4, far.*.user)
+    Bytes.write32(bytes, 8, far.*.group)
+    Bytes.write32(bytes, 12, far.*.nameLength)
+    var k: usize = 0
+    while k < far.*.nameLength && k < channel.Peer.NAME {
+        record[16 + k] = far.*.name[k]
+        k += 1
+    }
+    Bytes.write32(bytes, 16 + channel.Peer.NAME, if far.*.system { PEER_SYSTEM } else { 0 })
+    const length = if capacity < PEER_RECORD { capacity } else { PEER_RECORD }
+    if !p.prepare(address, length, true) { return Status.bad_address }
+    User.store(address, bytes, length)
+    return @intCast(isize, PEER_RECORD)
+}
+
+// Whether `handle` is one of `earlier`: a handle listed twice in a
+// message names one descriptor, which moves once (the second would be
+// nothing, and the receiver would get a copy no count holds).
+pub fn listedBefore(earlier: []const usize, handle: usize) -> bool {
+    var k: usize = 0
+    while k < earlier.length {
+        if earlier[k] == handle { return true }
+        k += 1
+    }
+    return false
+}
+
 // channel_send: `length` bytes and `count` handles (at `list`, which leave
 // the sender's table) to the other end.
 pub fn send(p: *Process, handle: usize, bytes: usize, length: usize, list: usize, count: usize) -> isize {
@@ -115,11 +165,14 @@ pub fn send(p: *Process, handle: usize, bytes: usize, length: usize, list: usize
     var k: usize = 0
     while k < count {
         moving[k] = User.read32(list + k * 4)
-        if moving[k] == handle || !objects.exists(p, moving[k]) { return Status.invalid_handle }
+        if moving[k] == handle || listedBefore(moving[0..k], moving[k]) || !objects.exists(p, moving[k]) { return Status.invalid_handle }
+        if !objects.mayMove(objects.rightsOf(p, moving[k])) { return Status.no_right }
         k += 1
     }
     if !c.hasRoom(side) { return Status.would_block }
-    const m = c.slotFor(side)
+    const slot = c.slotFor(side)
+    if slot == null { return Status.no_memory }
+    const m = slot.?
     User.fetch(&m.*.bytes, bytes, length)
     m.*.length = length
     m.*.count = count
@@ -167,7 +220,14 @@ pub fn receive(p: *Process, handle: usize, bytes: usize, capacity: usize, list: 
             files.Descriptors.dropMoved(&m.*.handles[k])
             User.write32(list + k * 4, 0)
         } else {
-            if isChannel { holdEnd(p, channelEnd) }
+            if isChannel {
+                holdEnd(p, channelEnd)
+            } else if m.*.handles[k].kind == files.Kind.channel && !p.*.systemProgram {
+                // (An end a system program sent to a program that is
+                // none is shared with it from now on: no system
+                // program's.)
+                channel.table().unmark(channelEnd)
+            }
             User.write32(list + k * 4, objects.handleOf(p, fd))
         }
         k += 1

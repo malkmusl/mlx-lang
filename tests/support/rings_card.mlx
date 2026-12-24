@@ -1,0 +1,274 @@
+// The programs' work on both of the card's rings for tests 861 to 863: the
+// user's RX 580 as the table of tests 504 to 507 and 517 (./mec_card.mlx
+// over ./vm_card.mlx) brought through stages 0 to 7 by the kernel's code,
+// the calls served (gpu_work.mlx's `serve`) and the graphics ring asked
+// for (`serveGraphics`). A program's buffer is carried out by the table
+// itself: its WRITE_DATA and DMA_DATA through its address space, its draws
+// and dispatches counted. Every program's buffer is looked at first
+// (`Ran`): which ring ran it, in which address space, and its mark, the
+// payload of its first NOP of one word (`mark`); a mark with ENDLESS in it
+// is a buffer whose shader never ends (the ring stands behind it).
+const std = @import("std")
+const engines = @import("../../projects/brix/kernel/gpu_engines.mlx")
+const loaded = @import("../../projects/brix/kernel/gpu_smc_sdma.mlx")
+const compute = @import("../../projects/brix/kernel/gpu_compute.mlx")
+const graphics = @import("../../projects/brix/kernel/gpu_graphics.mlx")
+const spaces = @import("../../projects/brix/kernel/gpu_space.mlx")
+const first = @import("../../projects/brix/kernel/gpu_first_space.mlx")
+const work = @import("../../projects/brix/kernel/gpu_work.mlx")
+const offering = @import("../../projects/brix/kernel/gpu_offer.mlx")
+const record = @import("../../projects/brix/kernel/gpu_record.mlx")
+const card = @import("./engine_card.mlx")
+const mec = @import("./mec_card.mlx")
+const vm = @import("./vm_card.mlx")
+
+pub const NONE = work.NONE
+pub const BASE: usize = 0x200000
+pub const NOP: usize = 0xFFFF1000
+pub const SYSTEM_MOST: usize = 32 * 1024 * 1024
+pub const MS: usize = 1000000
+
+pub var e: engines.Engines = undefined
+pub var l: loaded.Loaded = undefined
+pub var c: compute.Compute = undefined
+pub var g: graphics.Graphics = undefined
+pub var s: spaces.Spaces = undefined
+pub var f: first.FirstSpace = undefined
+pub var w: work.Work = undefined
+var where: engines.Card = undefined
+
+// ---- The system's memory: frames, handed out one after the other.
+
+const FRAMES_FROM: usize = 0x0000000200000000
+const FRAMES: usize = 4096
+var frames: usize = 0
+var holders: [FRAMES]u32 = undefined
+var freeList: [FRAMES]usize = undefined
+var freeCount: usize = 0
+var nextFrame: usize = 0
+pub var misses: usize = 0
+
+fn takeFrame() -> usize {
+    var k = nextFrame
+    if freeCount > 0 {
+        freeCount -= 1
+        k = freeList[freeCount]
+    } else {
+        if nextFrame == FRAMES { return 0 }
+        nextFrame += 1
+    }
+    std.mem.set(unsafe { @ptrFromInt([*]u8, frames + k * 4096) }, 0, 4096)
+    holders[k] = 1
+    return FRAMES_FROM + k * 4096
+}
+
+fn freeFrame(physical: usize) -> void {
+    const k = (physical - FRAMES_FROM) / 4096
+    if holders[k] == 0 {
+        misses += 1
+        return
+    }
+    holders[k] -= 1
+    if holders[k] == 0 {
+        freeList[freeCount] = k
+        freeCount += 1
+    }
+}
+
+fn viewOf(physical: usize) -> usize { return frames + physical - FRAMES_FROM }
+
+fn logAlone(on: bool) -> void { return }
+
+pub fn framesHeld() -> usize { return nextFrame - freeCount }
+
+// ---- What the card ran.
+
+pub const ENDLESS: usize = 0x80000000
+
+pub const Ran = struct {
+    graphics: bool
+    space: usize
+    words: usize
+    mark: usize
+    // The enable words of the last SPI_SHADER_PGM_RSRC3_PS, _VS and
+    // COMPUTE_STATIC_THREAD_MGMT_SE0 in it (NONE: none).
+    pixel: usize
+    vertex: usize
+    dispatch: usize
+}
+pub const MOST_RUNS: usize = 256
+pub var runs: [MOST_RUNS]Ran = undefined
+pub var ranCount: usize = 0
+// The words of the last buffer run.
+pub var last: [4096]usize = undefined
+
+fn look(space: usize, address: usize, length: usize) -> void {
+    var made = Ran.{ .graphics = mec.onGraphics, .space = space, .words = length, .mark = 0, .pixel = NONE, .vertex = NONE, .dispatch = NONE }
+    var n: usize = 0
+    while n < length && n < last.length {
+        const at = vm.reach(space, address + n * 4, false)
+        last[n] = if at == 0 { 0 } else { @intCast(usize, unsafe { @ptrFromInt(*u32, at) }.*) }
+        n += 1
+    }
+    n = 0
+    while n < length && n < last.length {
+        const header = last[n]
+        if header == NOP || header >> 30 != 3 {
+            n += 1
+            continue
+        }
+        const count = ((header >> 16) & 0x3FFF) + 1
+        const op = (header >> 8) & 0xFF
+        if op == 0x10 && count == 1 && made.mark == 0 { made.mark = last[n + 1] }
+        if op == 0x76 {
+            const from = last[n + 1] & 0xFFFF
+            var j: usize = 0
+            while j + 1 < count {
+                if from + j == 0x7 { made.pixel = last[n + 2 + j] }
+                if from + j == 0x46 { made.vertex = last[n + 2 + j] }
+                if from + j == 0x216 { made.dispatch = last[n + 2 + j] }
+                j += 1
+            }
+        }
+        n += 1 + count
+    }
+    if made.mark & ENDLESS != 0 { mec.endless = true }
+    if ranCount < MOST_RUNS {
+        runs[ranCount] = made
+        ranCount += 1
+    }
+}
+
+// The marks of the runs from `from` are `marks`, in that order, and no
+// more.
+pub fn ranAre(from: usize, marks: []const usize) -> bool {
+    if ranCount != from + marks.length { return false }
+    var k: usize = 0
+    while k < marks.length {
+        if runs[from + k].mark != marks[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// ---- The card brought up.
+
+// Stages 0 to 7 (`stage` at the most), nothing served yet.
+pub fn begin(stage: usize) -> void {
+    mec.reset()
+    card.picture(0, 1280, 960, 1800, 1000)
+    card.registers[loaded.SMC_RESP_0] = 1
+    where = engines.Card.{ .device = 0x67DF, .revision = 0xE7, .view = card.VIEW, .pictureOffset = 0, .pictureBytes = 1280 * 960 * 4, .dmaBase = card.DMA_BASE, .dmaPages = 2048, .rom = &card.machine }
+    const hands = mec.hands()
+    engines.begin(&e, &hands, &where, stage)
+    const more = mec.more()
+    loaded.begin(&l, &more)
+    compute.begin(&c)
+    graphics.begin(&g)
+    spaces.begin(&s)
+    first.begin(&f)
+    if frames == 0 { frames = std.linux.mapAnonymous(FRAMES * 4096) }
+    vm.systemFrom = FRAMES_FROM
+    vm.systemBytes = FRAMES * 4096
+    vm.systemMemory = frames
+    nextFrame = 0
+    freeCount = 0
+    misses = 0
+    ranCount = 0
+    const lent = work.Hands.{ .frame = takeFrame, .free = freeFrame, .view = viewOf, .aside = logAlone }
+    work.begin(&w, &lent, SYSTEM_MOST)
+}
+
+// The stages run and the calls served: whether they are.
+pub fn serve() -> bool {
+    engines.run(&e)
+    first.run(&e, &l, &c, &g, &s, &f)
+    card.interruptsOn = true
+    card.waitingMessage = false
+    return work.serve(&w, &e, &l, &c, &s, f.v1)
+}
+
+// A boot of stage 7 with both rings for programs: whether both are.
+pub fn boot() -> bool {
+    begin(7)
+    if !serve() { return false }
+    const offered = work.serveGraphics(&w, true)
+    mec.programLook = look
+    return offered
+}
+
+pub fn facts() -> record.Facts {
+    const lent = offering.Card.{ .present = true, .vendor = 0x1002, .device = 0x67DF, .revision = 0xE7, .pci = 0x2100, .visible = card.VIEW, .picture = 1280 * 960 * 4, .name = "Radeon RX 580 (Polaris 10)" }
+    var made: record.Facts = undefined
+    offering.gather(&lent, &e, &made)
+    offering.served(&w, &made)
+    return made
+}
+
+// ---- The rings held and let go on.
+
+pub fn hold(graphicsRing: bool) -> void { if graphicsRing { mec.graphicsDeaf = true } else { mec.ringDeaf = true } }
+
+pub fn letGo(graphicsRing: bool) -> void {
+    if graphicsRing {
+        mec.graphicsDeaf = false
+        mec.doorbell(c.graphics.doorbell, @intCast(u32, c.graphics.wptr))
+    } else {
+        mec.ringDeaf = false
+        mec.doorbell(c.compute.doorbell, @intCast(u32, c.compute.wptr))
+    }
+}
+
+// `n` ticks of the timer, `step` nanoseconds each.
+pub fn ticks(n: usize, step: usize) -> void {
+    var k: usize = 0
+    while k < n {
+        card.clock += step
+        work.tick(&w)
+        k += 1
+    }
+}
+
+// ---- Programs.
+
+pub fn wordAt(physical: usize, at: usize) -> usize { return @intCast(usize, unsafe { @ptrFromInt(*u32, viewOf(physical) + at) }.*) }
+
+pub fn setWord(physical: usize, at: usize, value: usize) -> void {
+    const place: *u32 = unsafe { @ptrFromInt(*u32, viewOf(physical) + at) }
+    place.* = @intCast(u32, value)
+}
+
+// Context `k` of process `process` with a system buffer of `pages` pages at
+// BASE (read, write, execute): the buffer, NONE when one of the calls
+// answered a status.
+pub fn withBuffer(k: usize, process: usize, pages: usize) -> usize {
+    if work.open(&w, k, process) != 0 { return NONE }
+    const made = work.memory(&w, k, pages * 4096, work.SYSTEM | work.PROCESSOR)
+    if made < 0 { return NONE }
+    const m = @bitCast(usize, made)
+    if work.map(&w, k, m, 0, pages * 4096, BASE, work.READ | work.WRITE | work.EXECUTE) != 0 { return NONE }
+    return m
+}
+
+// `words` as they are at byte `at` of buffer `m`, submitted by context `k`
+// to `engine`: what the call answered.
+pub fn submitRaw(k: usize, m: usize, at: usize, engine: usize, words: []const usize, fence: usize) -> isize {
+    var n: usize = 0
+    while n < words.length {
+        const byte = at + n * 4
+        setWord(work.pageOf(&w, m, byte / 4096), byte % 4096, words[n])
+        n += 1
+    }
+    var records = [1]work.Stream{ work.Stream.{ .engine = @intCast(u32, engine), .flags = 0, .address = @intCast(u64, BASE + at), .words = @intCast(u64, words.length) } }
+    return work.submit(&w, k, &records, 1, fence)
+}
+
+// A submit of context `k` to `engine` that carries `mark` and writes it to
+// word `slot` of its buffer's second page (NONE: writes nothing).
+pub fn mark(k: usize, m: usize, engine: usize, value: usize, slot: usize, fence: usize) -> isize {
+    if slot == NONE { return submitRaw(k, m, 0, engine, [_]usize{ 0xC0001000, value }[0..], fence) }
+    const target = BASE + 4096 + slot * 4
+    return submitRaw(k, m, 0, engine, [_]usize{ 0xC0001000, value, 0xC0033700, 0x00100500, target & 0xFFFFFFFF, target >> 32, value }[0..], fence)
+}
+
+pub fn marked(m: usize, slot: usize) -> usize { return wordAt(work.pageOf(&w, m, 1), slot * 4) }

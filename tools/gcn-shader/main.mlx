@@ -1,0 +1,339 @@
+// Compiles SPIR-V files with our Vulkan driver's shader compiler
+// (projects/brix/vulkan/shader.mlx) and says what became of each: its
+// stage, words, registers and a sum of its words, or why it was refused
+// and at which opcode and word. For looking at the compiler's work; no
+// part of what is built.
+//
+//     mlx4 tools/gcn-shader/main.mlx -o gcn-shader
+//     ./gcn-shader [-d] FILE.spv ...     -d: the code as text too
+//     ./gcn-shader [-d] kernels          std.gpu's nine kernels
+//     ./gcn-shader -l FILE.spv ...       with a layout (`compileWith`): every
+//                                        descriptor the module declares,
+//                                        one after the other (layout.mlx)
+//     ./gcn-shader -c FILE.spv ...       run on the model of the card and
+//                                        held against an interpreter of the
+//                                        SPIR-V, with 8 seeds' made-up
+//                                        inputs (compare.mlx)
+//     ./gcn-shader -f FILE.spv ...       compiled 2000 times with words
+//                                        changed: refused or compiled, a
+//                                        crash is the compiler's mistake
+//
+// A vertex shader's inputs are taken as 32-bit words of the number type it
+// reads, each location in the vertex buffer binding of its number.
+const std = @import("std")
+const turns = @import("std.turns")
+const crash = @import("std.crash")
+const shaders = @import("std.gpu.shaders")
+const encode = @import("../../projects/brix/vulkan/encode.mlx")
+const decode = @import("../../projects/brix/vulkan/decode.mlx")
+const shader = @import("../../projects/brix/vulkan/shader.mlx")
+const ir = @import("../../projects/brix/vulkan/shader_ir.mlx")
+const layouts = @import("./layout.mlx")
+const wave = @import("../../projects/brix/vulkan/wave.mlx")
+const reference = @import("./reference.mlx")
+const held = @import("./compare.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+fn sayNumber(value: u64) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn sayHex(value: u32) -> void {
+    var digits: [8]u8 = undefined
+    var k: usize = 0
+    while k < 8 {
+        const d = @intCast(u8, (value >> @intCast(u5, 28 - 4 * k)) & 15)
+        digits[k] = if d < 10 { 48 + d } else { 87 + d }
+        k += 1
+    }
+    say(digits[0..8])
+}
+
+var program: [65536]u32 = undefined
+var disassemble = false
+var refused: usize = 0
+
+fn inputs(number: u32) -> void {
+    var k: u32 = 0
+    while k < 16 {
+        ir.vertexInputs[@intCast(usize, k)] = ir.VertexInput.{ .used = true, .binding = k, .offset = 0, .components = 4, .number = number, .perInstance = false }
+        k += 1
+    }
+}
+
+var withLayout = false
+var fuzzing = false
+var bindings: [64]ir.Binding = undefined
+var bindingCount: usize = 0
+
+fn compile(spirv: []const u32, facts: *shader.Facts, failure: *shader.Failure) -> bool {
+    if !withLayout { return shader.compile(spirv, std.page_allocator.init(), program[0..], facts, failure) }
+    if !fuzzing { bindingCount = layouts.layoutOf(spirv, &bindings) }
+    const layout = ir.Layout.{ .bindings = bindings[0..bindingCount] }
+    return shader.compileWith(spirv, &layout, std.page_allocator.init(), program[0..], facts, failure)
+}
+
+fn show(name: []const u8, spirv: []const u32) -> void {
+    say(name)
+    var facts: shader.Facts = undefined
+    var failure: shader.Failure = undefined
+    inputs(ir.NUMBER_FLOAT)
+    // (what the compile leaves in the arena of the values: a program that
+    // draws compiles in a room of 1 MiB for each command, compiler/libc/
+    // vulkan/dispatch.mlx)
+    const arena = turns.locate()
+    const before = unsafe { turns.used(arena) }
+    var done = compile(spirv, &facts, &failure)
+    const values = unsafe { turns.used(arena) } - before
+    if !done && failure.kind == ir.Failure.interface {
+        inputs(ir.NUMBER_UINT)
+        done = compile(spirv, &facts, &failure)
+        if !done && failure.kind == ir.Failure.interface {
+            inputs(ir.NUMBER_SINT)
+            done = compile(spirv, &facts, &failure)
+        }
+    }
+    if !done {
+        refused += 1
+        say(": refused: ")
+        say(shader.failureText(failure.kind))
+        say(" (opcode ")
+        sayNumber(@intCast(u64, failure.opcode))
+        say(" at word ")
+        sayNumber(@intCast(u64, failure.offset))
+        say(")\n")
+        return
+    }
+    say(if facts.stage == ir.Stage.vertex { ": vertex, " } else if facts.stage == ir.Stage.fragment { ": fragment, " } else { ": compute, " })
+    sayNumber(@intCast(u64, facts.words))
+    say(" words, ")
+    sayNumber(@intCast(u64, facts.vgprs))
+    say(" vgprs, ")
+    sayNumber(@intCast(u64, facts.sgprs))
+    say(" sgprs, ")
+    sayNumber(@intCast(u64, values))
+    say(" bytes of values, sum ")
+    var sum: u32 = 0x811C9DC5
+    var k: usize = 0
+    while k < facts.words {
+        sum = (sum ^ program[k]) *% 0x01000193
+        sum ^= sum >> 15
+        k += 1
+    }
+    sayHex(sum)
+    say("\n")
+    if !disassemble { return }
+    var at: usize = 0
+    while at < facts.words {
+        var inst: encode.Inst = undefined
+        const n = decode.decode(program[0..facts.words], at, &inst)
+        if n == 0 {
+            say("  undecodable\n")
+            return
+        }
+        say("  ")
+        sayNumber(@intCast(u64, at))
+        say("\t")
+        var text: decode.Text = undefined
+        decode.clear(&text)
+        decode.text(&inst, &text)
+        say(text.bytes[0..text.length])
+        say("\n")
+        at += n
+    }
+}
+
+var comparing = false
+var seeds: u32 = 8
+
+fn compareAll(name: []const u8, spirv: []const u32) -> void {
+    var seed: u32 = 0
+    var sum: u32 = 0
+    while seed < seeds {
+        const verdict = held.compare(spirv, seed)
+        sum += held.compared
+        if verdict != held.Verdict.same {
+            refused += 1
+            say(name)
+            say(" seed ")
+            sayNumber(@intCast(u64, seed))
+            if verdict == held.Verdict.refused {
+                say(": refused: ")
+                say(shader.failureText(held.failure.kind))
+                say(" (opcode ")
+                sayNumber(@intCast(u64, held.failure.opcode))
+                say(" at word ")
+                sayNumber(@intCast(u64, held.failure.offset))
+                say(")")
+            } else if verdict == held.Verdict.unread {
+                say(": not read by the interpreter: stop ")
+                sayNumber(@intCast(u64, @intFromEnum(reference.stop)))
+                say(" opcode ")
+                sayNumber(@intCast(u64, reference.stopOp))
+                say(" at word ")
+                sayNumber(@intCast(u64, reference.stopAt))
+            } else if verdict == held.Verdict.stopped {
+                say(": the model stopped: ")
+                sayNumber(@intCast(u64, @intFromEnum(held.result.stop)))
+                say(" at word ")
+                sayNumber(@intCast(u64, held.result.pc))
+                say(" detail ")
+                sayNumber(held.result.detail)
+            } else {
+                say(": differs: ")
+                sayNumber(@intCast(u64, held.differing))
+                say(" of ")
+                sayNumber(@intCast(u64, held.compared))
+                say(", first at ")
+                sayHex(held.where)
+                say(" lane ")
+                sayNumber(@intCast(u64, held.lane))
+                say(": ")
+                sayHex(held.got)
+                say(" for ")
+                sayHex(held.wanted)
+                held.describe(say, sayNumber)
+            }
+            say("\n")
+            if verdict == held.Verdict.refused || verdict == held.Verdict.unread { return }
+        }
+        seed += 1
+    }
+    say(name)
+    say(": ")
+    sayNumber(@intCast(u64, sum))
+    say(" numbers held\n")
+}
+
+var random: u32 = 0
+
+fn next() -> u32 {
+    random ^= random << 13
+    random ^= random >> 17
+    random ^= random << 5
+    return random >> 3
+}
+
+var broken: [262144]u32 = undefined
+// Which change is tried: the crash report's reader finds it in the
+// output's last line.
+const CHANGES: u32 = 2000
+
+fn fuzz(name: []const u8, spirv: []const u32) -> void {
+    if spirv.length < 6 { return }
+    // (the layout stays the module's own, as a pipeline's is)
+    withLayout = true
+    bindingCount = layouts.layoutOf(spirv, &bindings)
+    var taken: usize = 0
+    var change: u32 = 0
+    while change < CHANGES {
+        random = change *% 2654435761 +% 77 | 1
+        var k: usize = 0
+        while k < spirv.length {
+            broken[k] = spirv[k]
+            k += 1
+        }
+        const many = 1 + next() % 3
+        k = 0
+        while k < @intCast(usize, many) {
+            const at = 5 + @intCast(usize, next()) % (spirv.length - 5)
+            const how = next() % 5
+            const other = spirv[5 + @intCast(usize, next()) % (spirv.length - 5)]
+            if how == 0 { broken[at] = next() % spirv[3] }
+            if how == 1 { broken[at] = other }
+            if how == 2 { broken[at] ^= @intCast(u32, 1) << @intCast(u5, next() % 32) }
+            if how == 3 { broken[at] = broken[at] +% 1 }
+            if how == 4 { broken[at] = broken[at] -% 1 }
+            k += 1
+        }
+        trying = change
+        // (what a compile leaves in the values' arena goes with its turn:
+        // 2000 of them for each file of a long list are more than it has)
+        const before = ir.valuesTaken()
+        var facts: shader.Facts = undefined
+        var failure: shader.Failure = undefined
+        inputs(ir.NUMBER_FLOAT)
+        if compile(broken[0..spirv.length], &facts, &failure) { taken += 1 }
+        ir.giveValuesBack(before)
+        change += 1
+    }
+    say(name)
+    say(": ")
+    sayNumber(@intCast(u64, taken))
+    say(" of the changed ones compiled\n")
+}
+
+export var trying: u32 = 0
+
+fn kernels() -> void {
+    const names = [_][]const u8{ "kernel 0", "kernel 1", "kernel 2", "kernel 3", "kernel 4", "kernel 5", "kernel 6", "kernel 7", "kernel 8" }
+    var which: u8 = 0
+    while which < 9 {
+        var spirv: [*]u32 = undefined
+        const count = shaders.build(std.page_allocator.init(), which, &spirv)
+        var words: []const u32 = undefined
+        unsafe { words = spirv[0..count] }
+        show(names[@intCast(usize, which)], words)
+        which += 1
+    }
+}
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+var file: [262144]u32 = undefined
+
+fn readFile(name: [*]const u8) -> usize {
+    const loaded = std.fs.readFileAlloc(name, std.heap.allocator())
+    if loaded == null { return 0 }
+    const bytes = loaded.?.items[0..loaded.?.length]
+    var k: usize = 0
+    while k < bytes.length / 4 && k < file.length {
+        file[k] = @intCast(u32, bytes[4 * k]) | @intCast(u32, bytes[4 * k + 1]) << 8 | @intCast(u32, bytes[4 * k + 2]) << 16 | @intCast(u32, bytes[4 * k + 3]) << 24
+        k += 1
+    }
+    return k
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    ir.poisoned = true
+    var k: usize = 1
+    while k < std.process.count(arguments) {
+        const name = std.string.asSlice(std.process.argument(arguments, k))
+        const place = k
+        k += 1
+        if same(name, "-d") {
+            disassemble = true
+        } else if same(name, "-l") {
+            withLayout = true
+        } else if same(name, "-c") {
+            comparing = true
+        } else if same(name, "-f") {
+            fuzzing = true
+        } else if same(name, "kernels") {
+            kernels()
+        } else {
+            const count = readFile(arguments[place])
+            if fuzzing { fuzz(name, file[0..count]) } else if comparing { compareAll(name, file[0..count]) } else { show(name, file[0..count]) }
+        }
+    }
+    return if refused == 0 { 0 } else { 1 }
+}

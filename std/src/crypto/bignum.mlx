@@ -14,7 +14,11 @@
 //
 // The arithmetic is constant time: no branch and no memory address
 // depends on the values (only on the number of limbs), and choices are
-// made with masks. Products are of two limbs into a u128.
+// made with masks. What may show its exponent's timing says so
+// (montExpWindow, modExpPublic). On x86-64 the products, sums and
+// differences modulo m are in the processor's own instructions
+// (std/src/crypto/x86_64/field.mlx); elsewhere they are of two limbs into
+// a u128.
 //
 // No local here is larger than a kilobyte: Mlx keeps such locals in the
 // function's frame, where larger ones would come from the aggregate
@@ -31,6 +35,9 @@
 // (A function takes either its locals or the scratch, never a pointer
 // that may be either: a local whose address is merged with another
 // pointer leaves the frame for the aggregate arena, on every call.)
+
+const machine = @import("./machine.mlx")
+const native = @import("./x86_64/field.mlx")
 
 pub const MAX_LIMBS: usize = 256
 pub const STACK_LIMBS: usize = 64
@@ -73,6 +80,7 @@ inline fn slot(modulus: *Modulus, index: usize) -> [*]u64 {
     return modulus.*.scratch + index * (modulus.*.capacity + 2)
 }
 
+const ALL: u64 = 18446744073709551615
 const MASK64: u128 = 18446744073709551615
 
 inline fn wide(value: u64) -> u128 {
@@ -277,7 +285,7 @@ pub fn modulusInit(modulus: *Modulus, bytes: [*]const u8, length: usize) -> bool
 
 // The same with the limbs already in modulus.m and their count.
 pub fn modulusSet(modulus: *Modulus, n: usize) -> bool {
-    if n > STACK_LIMBS && !modulus.*.hasScratch { return false }
+    if n > MAX_LIMBS || (n > STACK_LIMBS && !modulus.*.hasScratch) { return false }
     modulus.*.n = n
     const m0 = modulus.*.m[0]
     if (m0 & 1) == 0 { return false }
@@ -291,27 +299,59 @@ pub fn modulusSet(modulus: *Modulus, n: usize) -> bool {
         step += 1
     }
     modulus.*.inverse = 0 -% x
-    // R mod m and R^2 mod m by doubling 1, reduced at every step.
+    // R mod m: 2^b mod m for the b bits of m is 2^b - m (m's top bit is
+    // set), and what is missing to 2^(64n) is doublings, none for most.
     const one: [*]u64 = modulus.*.one
     const squared: [*]u64 = modulus.*.squared
+    const m: [*]const u64 = modulus.*.m
+    const bits = bitLength(m, n)
+    const top = (bits - 1) / 64
+    // -m: the lowest limb is not 0, so nothing is carried past it.
     zero(one, n)
-    one[0] = 1
-    var doubling: usize = 0
-    while doubling < 64 * n {
+    one[0] = 0 -% m0
+    var index: usize = 1
+    while index <= top {
+        one[index] = m[index] ^ ALL
+        index += 1
+    }
+    one[top] = one[top] & (ALL >> @intCast(u64, 63 - (bits - 1) % 64))
+    index = bits
+    while index < 64 * n {
         doubleMod(modulus, one, one, 0)
-        doubling += 1
+        index += 1
+    }
+    // R^2 mod m, Montgomery's form of 2^(64n): 2^d by d doublings of 1,
+    // then its square, that one's, and so on (64n = d 2^s).
+    var doublings = 64 * n
+    var squarings: usize = 0
+    while doublings > n && doublings % 2 == 0 {
+        doublings /= 2
+        squarings += 1
     }
     copy(squared, one, n)
-    doubling = 0
-    while doubling < 64 * n {
+    while doublings > 0 {
         doubleMod(modulus, squared, squared, 0)
-        doubling += 1
+        doublings -= 1
+    }
+    while squarings > 0 {
+        montMul(modulus, squared, squared, squared)
+        squarings -= 1
     }
     return true
 }
 
 // out = a * b * R^-1 mod m (a, b < m); out may be a or b.
 pub fn montMul(modulus: *Modulus, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if machine.has(machine.WORDS) {
+            if modulus.*.n == 4 {
+                native.montgomeryMulFour(out, a, b, modulus.*.m, modulus.*.inverse)
+            } else {
+                native.montgomeryMul(out, a, b, modulus.*.m, modulus.*.inverse, modulus.*.n)
+            }
+            return
+        }
+    }
     if large(modulus) {
         montMulIn(modulus, out, a, b, slot(modulus, 0), slot(modulus, 1))
         return
@@ -353,7 +393,7 @@ fn montMulIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, b: [*]const u64, t
         }
         sum = wide(t[n]) +% wide(carry)
         t[n - 1] = low(sum)
-        t[n] = t[n + 1] + high(sum)
+        t[n] = t[n + 1] +% high(sum)
         i += 1
     }
     // t < 2m: once more m off unless that goes below zero.
@@ -382,8 +422,14 @@ fn fromMontgomeryIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, one: [*]u64
     montMul(modulus, out, a, one)
 }
 
-// out = a + b mod m (a, b < m).
+// out = a + b mod m (a, b < m); out may be a or b.
 pub fn modAdd(modulus: *Modulus, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if machine.has(machine.WORDS) {
+            native.modularAdd(out, a, b, modulus.*.m, modulus.*.n)
+            return
+        }
+    }
     if large(modulus) {
         modAddIn(modulus, out, a, b, slot(modulus, 0), slot(modulus, 1))
         return
@@ -401,8 +447,14 @@ fn modAddIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, b: [*]const u64, su
     select(out, carry | (borrow ^ 1), smaller, sum, n)
 }
 
-// out = a - b mod m (a, b < m).
+// out = a - b mod m (a, b < m); out may be a or b.
 pub fn modSub(modulus: *Modulus, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if machine.has(machine.WORDS) {
+            native.modularSub(out, a, b, modulus.*.m, modulus.*.n)
+            return
+        }
+    }
     if large(modulus) {
         modSubIn(modulus, out, a, b, slot(modulus, 0), slot(modulus, 1))
         return
@@ -450,50 +502,110 @@ fn montExpIn(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]co
 }
 
 // The same for an exponent whose timing may show (a public one, or a
-// prime candidate's while it is tested): four bits at a time from a
-// table of base^0 to base^15 in `table` (16 n limbs, the caller's), and
-// no multiplication for a window of zeroes. A quarter of montExp's
-// multiplications.
+// prime candidate's while it is tested; the base's never does): from its
+// top bit down, up to five bits at a time that begin and end with a 1,
+// from a table of base's odd powers up to base^31 in `table` (16 n limbs,
+// the caller's). A multiplication for six squarings.
 pub fn montExpWindow(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u64, bits: usize, table: [*]u64) -> void {
+    montExpSliding(modulus, out, base, exponent, bits, table, 5)
+}
+
+// The same with windows of `width` bits (1 to 5) and a table of
+// 2^(width - 1) n limbs.
+pub fn montExpSliding(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u64, bits: usize, table: [*]u64, width: usize) -> void {
     if large(modulus) {
-        montExpWindowIn(modulus, out, base, exponent, bits, table, slot(modulus, 3))
+        montExpSlidingIn(modulus, out, base, exponent, bits, table, width, slot(modulus, 3))
         return
     }
     var result: [64]u64 = undefined
-    montExpWindowIn(modulus, out, base, exponent, bits, table, &result)
+    montExpSlidingIn(modulus, out, base, exponent, bits, table, width, &result)
 }
 
-fn montExpWindowIn(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u64, bits: usize, table: [*]u64, accumulator: [*]u64) -> void {
+fn montExpSlidingIn(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u64, bits: usize, table: [*]u64, width: usize, accumulator: [*]u64) -> void {
     const n = modulus.*.n
-    copy(table, modulus.*.one, n)
-    copy(table + n, base, n)
-    var entry: usize = 2
-    while entry < 16 {
-        montMul(modulus, table + entry * n, table + (entry - 1) * n, base)
-        entry += 1
+    copy(table, base, n)
+    const entries = @intCast(usize, 1) << @intCast(u64, width - 1)
+    if entries > 1 {
+        montMul(modulus, accumulator, base, base)
+        var entry: usize = 1
+        while entry < entries {
+            montMul(modulus, table + entry * n, table + (entry - 1) * n, accumulator)
+            entry += 1
+        }
     }
     copy(accumulator, modulus.*.one, n)
-    var position = (bits + 3) / 4 * 4
+    var position = bits
     var started = false
     while position > 0 {
-        position -= 4
-        if started {
-            montMul(modulus, accumulator, accumulator, accumulator)
-            montMul(modulus, accumulator, accumulator, accumulator)
-            montMul(modulus, accumulator, accumulator, accumulator)
-            montMul(modulus, accumulator, accumulator, accumulator)
+        if bit(exponent, position - 1) == 0 {
+            if started { montMul(modulus, accumulator, accumulator, accumulator) }
+            position -= 1
+            continue
         }
-        const window = (bit(exponent, position + 3) << 3) | (bit(exponent, position + 2) << 2) | (bit(exponent, position + 1) << 1) | bit(exponent, position)
-        if window != 0 {
-            montMul(modulus, accumulator, accumulator, table + @intCast(usize, window) * n)
+        // The window's bits, from position - 1 down to `end`, a 1.
+        var end: usize = 0
+        if position > width { end = position - width }
+        while bit(exponent, end) == 0 { end += 1 }
+        var value: usize = 0
+        var index = position
+        while index > end {
+            index -= 1
+            value = value * 2 + @intCast(usize, bit(exponent, index))
+            if started { montMul(modulus, accumulator, accumulator, accumulator) }
+        }
+        const entry: [*]const u64 = table + value / 2 * n
+        if started {
+            montMul(modulus, accumulator, accumulator, entry)
+        } else {
+            copy(accumulator, entry, n)
+            started = true
+        }
+        position = end
+    }
+    copy(out, accumulator, n)
+    zero(accumulator, n)
+}
+
+// out = base^exponent mod m, plain numbers (base < m), for an exponent
+// everyone knows (big-endian bytes, RSA's e): a squaring a bit and a
+// multiplication for each 1, 17 products for 65537.
+pub fn modExpPublic(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u8, length: usize) -> void {
+    if large(modulus) {
+        modExpPublicIn(modulus, out, base, exponent, length, slot(modulus, 5), slot(modulus, 6))
+        return
+    }
+    var converted: [64]u64 = undefined
+    var result: [64]u64 = undefined
+    modExpPublicIn(modulus, out, base, exponent, length, &converted, &result)
+}
+
+fn modExpPublicIn(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u8, length: usize, value: [*]u64, accumulator: [*]u64) -> void {
+    const n = modulus.*.n
+    const squared: [*]const u64 = modulus.*.squared
+    montMul(modulus, value, base, squared)
+    copy(accumulator, modulus.*.one, n)
+    var started = false
+    var position = length * 8
+    while position > 0 {
+        position -= 1
+        if started { montMul(modulus, accumulator, accumulator, accumulator) }
+        if ((exponent[length - 1 - position / 8] >> @intCast(u8, position % 8)) & 1) == 0 { continue }
+        if started {
+            montMul(modulus, accumulator, accumulator, value)
+        } else {
+            copy(accumulator, value, n)
             started = true
         }
     }
-    copy(out, accumulator, n)
+    // Out of Montgomery's form: times 1.
+    zero(value, n)
+    value[0] = 1
+    montMul(modulus, out, accumulator, value)
+    zero(accumulator, n)
 }
 
 // out = base^exponent mod m, plain numbers (base < m), the exponent
-// big-endian bytes.
+// big-endian bytes (constant time for their number: RSA's d).
 pub fn modExp(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]const u8, length: usize) -> bool {
     if large(modulus) { return modExpIn(modulus, out, base, exponent, length, slot(modulus, 5), modulus.*.capacity + 2, slot(modulus, 6)) }
     var limbs: [64]u64 = undefined
@@ -508,6 +620,8 @@ fn modExpIn(modulus: *Modulus, out: [*]u64, base: [*]const u64, exponent: [*]con
     toMontgomery(modulus, value, base)
     montExp(modulus, value, value, power, length * 8)
     fromMontgomery(modulus, out, value)
+    zero(power, room)
+    zero(value, modulus.*.n)
     return true
 }
 
@@ -532,24 +646,137 @@ fn montInverseIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, subtrahend: [*
     montExp(modulus, out, a, exponent, 64 * n)
 }
 
-// out = a mod m for a number of `count` limbs, a bit at a time from the
-// top (constant time for a given count).
+// out = a mod m for a number of `count` limbs (constant time for a given
+// count): n limbs of it at a time from the top, r = r R + chunk, each
+// product with R^2 (montMul takes any n limbs beside a number below m).
 pub fn reduce(modulus: *Modulus, out: [*]u64, a: [*]const u64, count: usize) -> void {
     if large(modulus) {
-        reduceIn(modulus, out, a, count, slot(modulus, 2))
+        reduceIn(modulus, out, a, count, slot(modulus, 2), slot(modulus, 3))
         return
     }
     var remainder: [64]u64 = undefined
-    reduceIn(modulus, out, a, count, &remainder)
+    var chunk: [64]u64 = undefined
+    reduceIn(modulus, out, a, count, &remainder, &chunk)
 }
 
-fn reduceIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, count: usize, r: [*]u64) -> void {
+fn reduceIn(modulus: *Modulus, out: [*]u64, a: [*]const u64, count: usize, r: [*]u64, chunk: [*]u64) -> void {
     const n = modulus.*.n
+    const one: [*]const u64 = modulus.*.one
+    const squared: [*]const u64 = modulus.*.squared
+    // r is the value so far, below m.
     zero(r, n)
-    var index = count * 64
-    while index > 0 {
-        index -= 1
-        doubleMod(modulus, r, r, bit(a, index))
+    var left = count
+    // The top chunk has what the others leave: 1 to n limbs.
+    while left > 0 {
+        var taken = left % n
+        if taken == 0 { taken = n }
+        left -= taken
+        // r R mod m.
+        montMul(modulus, r, r, squared)
+        // chunk mod m = chunk R R^-1.
+        zero(chunk, n)
+        copy(chunk, a + left, taken)
+        montMul(modulus, chunk, chunk, one)
+        modAdd(modulus, r, r, chunk)
     }
     copy(out, r, n)
+    zero(r, n)
+    zero(chunk, n)
+}
+
+// --- Scalars in digits, and tables --------------------------------------
+
+// Limbs `start` up to `start + count` of a string literal whose bytes are
+// little-endian limbs, for the functions above: where they lie, which the
+// processor's instructions can read; else, for a literal is not aligned,
+// copied to `room`.
+pub fn literalLimbs(text: []const u8, start: usize, count: usize, room: [*]u64) -> [*]const u64 {
+    if machine.has(machine.WORDS) { return unsafe { @ptrFromInt([*]const u64, @intFromPtr(text.pointer) + start * 8) } }
+    zero(room, count)
+    var index: usize = 0
+    while index < count * 8 {
+        room[index / 8] = room[index / 8] | (@intCast(u64, text[start * 8 + index]) << @intCast(u64, index % 8 * 8))
+        index += 1
+    }
+    return room
+}
+
+// Entry `index` of a table of `count` entries of `words` limbs, an even
+// number; all of the table is read. Zeroes for an index past it.
+pub fn pick(out: [*]u64, table: [*]const u64, index: u64, words: usize, count: usize) -> void {
+    if comptime machine.X86_64 {
+        if machine.has(machine.WORDS) {
+            native.pickEntry(out, table, index, words, count)
+            return
+        }
+    }
+    zero(out, words)
+    var entry: usize = 0
+    while entry < count {
+        const difference = @intCast(u64, entry) ^ index
+        const mask = ((difference | (0 -% difference)) >> 63) -% 1
+        var limb: usize = 0
+        while limb < words {
+            out[limb] = out[limb] | (table[entry * words + limb] & mask)
+            limb += 1
+        }
+        entry += 1
+    }
+}
+
+// Digit `window` of a scalar k of n limbs, from -8 to 8: k = the sum of
+// digits 16^window for the windows 0 to 16 n. Its size, and 16 with it for
+// one below zero; the same steps for every k.
+pub fn windowDigit(k: [*]const u64, n: usize, window: usize) -> u64 {
+    // The four bits from 4 window up, and the one below them: the digit
+    // is -8, 4, 2, 1 times them and 1 times that one.
+    var five: u64 = 0
+    if window < n * 16 { five = ((k[window / 16] >> @intCast(u64, window % 16 * 4)) & 15) << 1 }
+    if window > 0 { five = five | (k[(window * 4 - 1) / 64] >> @intCast(u64, (window * 4 - 1) % 64)) & 1 }
+    const negative = five >> 4
+    // The digit's size: (five + 1) / 2, or 16 minus that.
+    const upward = (five +% 1) >> 1
+    const mask = 0 -% negative
+    // (-0 is what sixteen ones give: 0 and below zero, which is 0.)
+    return ((upward ^ mask) +% (17 & mask)) | (negative << 4)
+}
+
+// The digits of a scalar of n limbs: k = the sum of digits[i] 2^i, each 0
+// or odd and between -2^(width-1) and 2^(width-1), and at least width - 1
+// zeroes after each that is not 0. 64 n + 1 of them; the number of those
+// up to the last that is not 0.
+pub fn signedDigits(digits: [*]i8, k: [*]const u64, n: usize, width: usize) -> usize {
+    const total = 64 * n + 1
+    var used: usize = 0
+    var carry: u64 = 0
+    var position: usize = 0
+    while position < total {
+        digits[position] = 0
+        if bitsAt(k, n, position, 1) == carry {
+            position += 1
+            continue
+        }
+        var word = bitsAt(k, n, position, width) + carry
+        carry = word >> @intCast(u64, width - 1)
+        const value = @intCast(i64, word) - (@intCast(i64, carry) << @intCast(u64, width))
+        digits[position] = @intCast(i8, value)
+        used = position + 1
+        var filled: usize = 1
+        while filled < width && position + filled < total {
+            digits[position + filled] = 0
+            filled += 1
+        }
+        position += width
+    }
+    return used
+}
+
+// `count` bits (at most 8) of k from `position` up, zeroes past its end.
+fn bitsAt(k: [*]const u64, n: usize, position: usize, count: usize) -> u64 {
+    const limb = position / 64
+    if limb >= n { return 0 }
+    const shift = position % 64
+    var value = k[limb] >> @intCast(u64, shift)
+    if shift + count > 64 && limb + 1 < n { value = value | (k[limb + 1] << @intCast(u64, 64 - shift)) }
+    return value & ((@intCast(u64, 1) << @intCast(u64, count)) - 1)
 }

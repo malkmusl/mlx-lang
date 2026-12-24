@@ -1,0 +1,215 @@
+// Which glyphs a lookup of GSUB or GPOS can do anything to, answered
+// without reading the font (HarfBuzz's hb_set_digest_t and its lookup
+// accelerators). A word of text goes through every lookup of its script
+// and features, dozens of them, and most have nothing for its glyphs; to
+// find that out took a search in the coverage table of every subtable for
+// every glyph.
+//
+// A `Digest` is what is known of a set of glyphs in three words: a glyph
+// it does not have is not in the set, one it has may be. A `Lookup` is the
+// digest of all a lookup covers and its subtables (an extension's is the
+// one it stands for), each with its own. A face keeps those of its lookups
+// (its slots A_GSUB and A_GPOS), each made when it is first applied.
+//
+// Every subtable starts with the coverage of the glyph it is applied at
+// and does nothing, nor notes anything in the buffer, when the glyph is not
+// in it (apply.mlx): so one whose digest lacks the glyph is passed over.
+const m = @import("./memory.mlx")
+const face = @import("./face.mlx")
+const layout = @import("./layout.mlx")
+
+pub const Digest = struct {
+    // A bit for each of 64 neighbours; of 64 runs of 16; of 64 runs of 512.
+    fine: u64
+    middle: u64
+    coarse: u64
+}
+
+const ALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+pub inline fn mayHave(d: *const Digest, glyph: u32) -> bool {
+    return ((d.*.fine >> @intCast(u6, glyph & 63)) & (d.*.middle >> @intCast(u6, (glyph >> 4) & 63)) & (d.*.coarse >> @intCast(u6, (glyph >> 9) & 63)) & 1) != 0
+}
+
+// Whether a glyph of `a` may be in `b`.
+pub inline fn mayMeet(a: *const Digest, b: *const Digest) -> bool {
+    return (a.*.fine & b.*.fine) != 0 && (a.*.middle & b.*.middle) != 0 && (a.*.coarse & b.*.coarse) != 0
+}
+
+pub fn clear(d: *Digest) -> void {
+    d.*.fine = 0
+    d.*.middle = 0
+    d.*.coarse = 0
+}
+
+pub inline fn add(d: *Digest, glyph: u32) -> void {
+    d.*.fine |= @intCast(u64, 1) << @intCast(u6, glyph & 63)
+    d.*.middle |= @intCast(u64, 1) << @intCast(u6, (glyph >> 4) & 63)
+    d.*.coarse |= @intCast(u64, 1) << @intCast(u6, (glyph >> 9) & 63)
+}
+
+// The bits of `first` to `last` (first <= last), 64 of them again and again.
+fn bitsOf(first: u32, last: u32) -> u64 {
+    if last - first >= 63 { return ALL }
+    const from = ALL << @intCast(u6, first & 63)
+    const to = ALL >> @intCast(u6, 63 - (last & 63))
+    return if (first & 63) <= (last & 63) { from & to } else { from | to }
+}
+
+pub fn addRange(d: *Digest, first: u32, last: u32) -> void {
+    if first > last { return }
+    d.*.fine |= bitsOf(first, last)
+    d.*.middle |= bitsOf(first >> 4, last >> 4)
+    d.*.coarse |= bitsOf(first >> 9, last >> 9)
+}
+
+fn addAll(d: *Digest, other: *const Digest) -> void {
+    d.*.fine |= other.*.fine
+    d.*.middle |= other.*.middle
+    d.*.coarse |= other.*.coarse
+}
+
+// Adds what the coverage table at `off` covers; the bytes read for it.
+fn addCoverage(d: *Digest, t: *m.Table, off: usize) -> usize {
+    if off == 0 { return 0 }
+    const format = m.u16at(t, off)
+    const count = @intCast(usize, m.u16at(t, off + 2))
+    var i: usize = 0
+    if format == 1 {
+        while i < count {
+            add(d, m.u16at(t, off + 4 + i * 2))
+            i += 1
+        }
+        return count * 2
+    }
+    if format == 2 {
+        while i < count {
+            const r = off + 4 + i * 6
+            addRange(d, m.u16at(t, r), m.u16at(t, r + 2))
+            i += 1
+        }
+        return count * 6
+    }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// The lookups of a table
+
+pub const Subtable = struct {
+    offset: usize
+    kind: u32
+    unused: u32
+    digest: Digest
+}
+
+// (Its subtables follow it.)
+pub const Lookup = struct {
+    count: usize
+    digest: Digest
+}
+
+pub const SUBTABLE_SIZE: usize = @sizeOf(Subtable)
+
+pub inline fn lookupAt(address: usize) -> *Lookup { return unsafe { @ptrFromInt(*Lookup, address) } }
+pub inline fn subtableAt(address: usize) -> *Subtable { return unsafe { @ptrFromInt(*Subtable, address) } }
+pub inline fn firstSubtable(lookup: usize) -> usize { return lookup + @sizeOf(Lookup) }
+
+// A table's lookups: how many, the bytes read and kept for them so far, then
+// for each the address of its Lookup, 0 until it is made.
+const COUNT: usize = 0
+const SPENT: usize = 4
+const FIRST: usize = 8
+
+// No more is made for a table after this many bytes, nor for a lookup of
+// more subtables: a font may have 65535 lookups that are all the same large
+// one. The others are applied without.
+const MOST_BYTES: u32 = 8 * 1024 * 1024
+const MOST_SUBTABLES: u32 = 2048
+
+pub fn lookupsFreeCallback(address: usize) -> void {
+    var i: usize = 0
+    const count = @intCast(usize, m.get32(address + COUNT))
+    while i < count {
+        m.release(m.getWord(address + FIRST + i * 8))
+        i += 1
+    }
+    m.release(address)
+}
+
+// The lookups of `t`, GSUB (`tableIndex` 0) or GPOS of face `fc`; 0 when
+// there is no memory for them.
+pub fn lookupsOf(fc: usize, tableIndex: u32, t: *m.Table) -> usize {
+    const slot = if tableIndex == 0 { face.A_GSUB } else { face.A_GPOS }
+    const kept = face.accel(fc, slot)
+    if kept != 0 { return kept }
+    const count = layout.lookupCount(t)
+    const made = m.alloc(FIRST + @intCast(usize, count) * 8)
+    if made == 0 { return 0 }
+    m.put32(made + COUNT, count)
+    return face.keepAccel(fc, slot, made, @intFromPtr(lookupsFreeCallback))
+}
+
+// Lookup `index` of `lookups`, those of `t`; 0: it is to be applied as the
+// font has it.
+pub fn lookupOf(lookups: usize, t: *m.Table, tableIndex: u32, index: u32) -> usize {
+    if lookups == 0 || index >= m.get32(lookups + COUNT) { return 0 }
+    const at = lookups + FIRST + @intCast(usize, index) * 8
+    const kept = m.atomicLoadWord(at)
+    if kept != 0 { return kept }
+    if m.atomicLoad32(lookups + SPENT) >= MOST_BYTES { return 0 }
+    const made = makeLookup(lookups, t, tableIndex, layout.lookup(t, index))
+    if made == 0 || m.swapWord(at, 0, made) { return made }
+    m.release(made)
+    return m.atomicLoadWord(at)
+}
+
+fn makeLookup(lookups: usize, t: *m.Table, tableIndex: u32, l: usize) -> usize {
+    const n = layout.subtableCount(t, l)
+    if l == 0 || n > MOST_SUBTABLES { return 0 }
+    const size = @sizeOf(Lookup) + @intCast(usize, n) * SUBTABLE_SIZE
+    const made = m.alloc(size)
+    if made == 0 { return 0 }
+    const lookup = lookupAt(made)
+    const kind = layout.lookupType(t, l)
+    var spent = size
+    var at = firstSubtable(made)
+    var i: u32 = 0
+    while i < n {
+        const s = subtableAt(at)
+        s.*.kind = kind
+        s.*.offset = layout.subtable(t, l, i)
+        // An extension stands for a subtable of another kind.
+        const extension: u32 = if tableIndex == 0 { 7 } else { 9 }
+        if kind == extension && s.*.offset != 0 {
+            s.*.kind = if m.u16at(t, s.*.offset) == 1 { m.u16at(t, s.*.offset + 2) } else { extension }
+            s.*.offset = layout.sub32(t, s.*.offset, 4)
+        }
+        if s.*.offset != 0 && s.*.kind != extension {
+            spent += addCoverage(&s.*.digest, t, coverageOf(t, tableIndex, s.*.kind, s.*.offset))
+            if s.*.digest.fine != 0 {
+                addAll(&lookup.*.digest, &s.*.digest)
+                lookup.*.count += 1
+                at += SUBTABLE_SIZE
+            }
+        }
+        i += 1
+    }
+    // (Threads may add at once: at most what each makes goes over.)
+    _ = m.atomicAdd32(lookups + SPENT, if spent < @intCast(usize, MOST_BYTES) { @intCast(u32, spent) } else { MOST_BYTES })
+    return made
+}
+
+// The coverage of the glyphs that the subtable at `st` can be applied at; 0
+// when it is applied at none.
+fn coverageOf(t: *m.Table, tableIndex: u32, kind: u32, st: usize) -> usize {
+    const contextKind: u32 = if tableIndex == 0 { 5 } else { 7 }
+    if kind == contextKind && m.u16at(t, st) == 3 {
+        return if m.u16at(t, st + 2) == 0 { 0 } else { layout.sub16(t, st, 6) }
+    }
+    if kind == contextKind + 1 && m.u16at(t, st) == 3 {
+        const inputAt = 4 + @intCast(usize, m.u16at(t, st + 2)) * 2
+        return if m.u16at(t, st + inputAt) == 0 { 0 } else { layout.sub16(t, st, inputAt + 2) }
+    }
+    return layout.sub16(t, st, 2)
+}

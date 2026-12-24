@@ -1,0 +1,421 @@
+// std.http.issuers: the fetcher std.x509 asks for an issuer a server left
+// out of its chain (x509.IssuerFetcher, tls.setIssuerFetcher): one GET
+// to the http:// address the certificate names for it (authorityInfo-
+// Access's caIssuers), on std.net, with nothing of an HTTP client's
+// state: no cookies, no credentials, no proxy, no TLS (the address is
+// http:// or it is not fetched; what comes back is a signed certificate,
+// checked by the path it has to stand on).
+//
+// What it holds itself to, whatever it is asked:
+//
+//   - http:// only, without a user or password (x509.issuerAddress-
+//     Allowed, asked again here);
+//   - one request, one answer, the connection closed after it; a
+//     redirect (301, 302, 303, 307, 308) is not followed: its address is
+//     handed back for std.x509 to judge and count;
+//   - the answer's head at most 8 KiB, its body at most the room given
+//     (x509.FETCH_BYTES_MAX, 64 KiB): a longer one is given up, at its
+//     Content-Length when it says one, without being read;
+//   - a time for all of it together (the name looked up, the connection
+//     made, the answer read; TIMEOUT_MS, 5 seconds, unless the Fetcher
+//     says another); the lookup gives each name server half of it;
+//   - port 80 or one from 1024 on: no request goes to another service's
+//     port (25, 110, ...), whatever the certificate says;
+//   - only an address that is no nearer to this machine than the server
+//     whose certificate names it (Fetcher.server, reachOf): a server out
+//     on the network does not make its client ask something on the
+//     client's own machine or network (a router's page, a service that
+//     trusts whoever reaches it), one on that network does not reach the
+//     machine itself. The addresses the name was looked up to are judged,
+//     not the name, and the connection goes to one of them.
+//
+// std.http.client gives its sessions one (Session.fetchIssuers, on by
+// default) and says where the server is; a program with a std.tls client
+// of its own:
+//
+//     issuers.init(&f)
+//     f.server = issuers.reachOf(&address)   // the one it connected to
+//     tls.setIssuerFetcher(&client, issuers.fetcherOf(&f))
+//
+// or issuers.fetcher(), which asks only addresses out on the network.
+//
+// Within that the host asked is the certificate's choice, as in a
+// browser: a server can make its client send this one GET (no body, no
+// credentials, the headers below) to an http:// address as far away as
+// itself, and learns nothing of the answer. A program for which that is
+// too much sets no fetcher.
+const std = @import("std")
+const net = @import("../net.mlx")
+const uri = @import("../uri.mlx")
+const x509 = @import("../x509.mlx")
+const headers = @import("./headers.mlx")
+const message = @import("./message.mlx")
+const chunked = @import("./chunked.mlx")
+const time = @import("../../bootstrap/time.mlx")
+
+// The time one fetch may take.
+pub const TIMEOUT_MS: isize = 5000
+// The most an answer's head may be.
+const MAX_HEAD: usize = 8192
+const REQUEST_ROOM: usize = 1536
+
+// How near to this machine an address is (reachOf): out on the network,
+// anybody's; on a network of its own (private, link-local and shared
+// addresses, and what is no single host's); this machine itself.
+pub const Reach = enum(u8) {
+    public,
+    network,
+    machine
+}
+
+pub const Fetcher = struct {
+    // The time one fetch may take, the lookup, the connection and the
+    // answer together, in milliseconds.
+    timeoutMs: isize
+    // Where the server is whose chain lacks the issuer: no address nearer
+    // than this is asked. Reach.public when it is not known (a tunnel's
+    // other end).
+    server: Reach
+}
+
+pub fn init(f: *Fetcher) -> void {
+    f.*.timeoutMs = TIMEOUT_MS
+    f.*.server = Reach.public
+}
+
+fn reachOfIpv4(a: u8, b: u8) -> Reach {
+    // 127.0.0.0/8, and 0.0.0.0/8, which leads here too.
+    if a == 127 || a == 0 { return Reach.machine }
+    // 10/8, 172.16/12, 192.168/16 (RFC 1918), 169.254/16 (link-local: a
+    // cloud's metadata service is there), 100.64/10 (RFC 6598), multicast
+    // and what is above it.
+    if a == 10 || (a == 172 && b >= 16 && b < 32) || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b < 128) || a >= 224 { return Reach.network }
+    return Reach.public
+}
+
+// How near `address` is. An IPv6 address that carries an IPv4 one (mapped,
+// compatible, NAT64's 64:ff9b::/96, 6to4's 2002::/16) is as near as that.
+pub fn reachOf(address: *const net.Address) -> Reach {
+    const b = address.*.bytes
+    if address.*.family == net.Family.ipv4 { return reachOfIpv4(b[0], b[1]) }
+    var zeros: usize = 0
+    while zeros < 16 && b[zeros] == 0 { zeros += 1 }
+    // :: and ::1.
+    if zeros == 16 || (zeros == 15 && b[15] == 1) { return Reach.machine }
+    if zeros >= 12 || (zeros == 10 && b[10] == 255 && b[11] == 255) { return reachOfIpv4(b[12], b[13]) }
+    if b[0] == 0 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b {
+        // (64:ff9b:1::/48 is a network's own.)
+        var index: usize = 4
+        while index < 12 {
+            if b[index] != 0 { return Reach.network }
+            index += 1
+        }
+        return reachOfIpv4(b[12], b[13])
+    }
+    if b[0] == 0x20 && b[1] == 0x02 { return reachOfIpv4(b[2], b[3]) }
+    // fc00::/7 (a network's own), fe80::/10 and fec0::/10, ff00::/8.
+    if (b[0] & 0xfe) == 0xfc || (b[0] == 0xfe && b[1] >= 0x80) || b[0] == 0xff { return Reach.network }
+    return Reach.public
+}
+
+// Whether an address of reach `issuer` may be asked for a server's of
+// reach `server`: it is no nearer.
+fn farEnough(issuer: Reach, server: Reach) -> bool {
+    return issuer == Reach.public || issuer == server || server == Reach.machine
+}
+
+// A fetcher with the default time, for a server out on the network.
+pub fn fetcher() -> x509.IssuerFetcher {
+    return x509.IssuerFetcher.{ .context = 0, .fetch = fetch }
+}
+
+// A fetcher with `f`'s time and server (`f` must stay where it is while
+// it is used).
+pub fn fetcherOf(f: *Fetcher) -> x509.IssuerFetcher {
+    return x509.IssuerFetcher.{ .context = @intFromPtr(f), .fetch = fetch }
+}
+
+const Text = struct {
+    bytes: [1536]u8
+    length: usize
+    overflow: bool
+}
+
+fn put(text: *Text, bytes: []const u8) -> void {
+    for byte in bytes {
+        if text.*.length >= REQUEST_ROOM {
+            text.*.overflow = true
+            return
+        }
+        text.*.bytes[text.*.length] = byte
+        text.*.length += 1
+    }
+}
+
+fn textWrite(context: usize, bytes: []const u8) -> void {
+    const text: *Text = unsafe { @ptrFromInt(*Text, context) }
+    put(text, bytes)
+}
+
+// The connection's bytes as they come, with the time they have to come
+// in.
+const Source = struct {
+    fd: isize
+    // The monotonic millisecond the fetch has to be over at.
+    deadline: usize
+    bytes: [8192]u8
+    start: usize
+    end: usize
+    timedOut: bool
+}
+
+// The milliseconds left; 0 when the time is over.
+fn left(deadline: usize) -> isize {
+    const now = time.milliseconds()
+    if now >= deadline { return 0 }
+    return @intCast(isize, deadline - now)
+}
+
+// More bytes behind those not yet taken (which move to the front):
+// false at the connection's end, when the time is over (timedOut) or
+// when the buffer is full of bytes not taken.
+fn more(source: *Source) -> bool {
+    if source.*.start > 0 {
+        var index: usize = 0
+        while source.*.start + index < source.*.end {
+            source.*.bytes[index] = source.*.bytes[source.*.start + index]
+            index += 1
+        }
+        source.*.end = index
+        source.*.start = 0
+    }
+    if source.*.end >= MAX_HEAD { return false }
+    const wait = left(source.*.deadline)
+    if wait <= 0 || !net.readable(source.*.fd, wait) {
+        source.*.timedOut = true
+        return false
+    }
+    const into: [*]u8 = &source.*.bytes
+    const got = net.receive(source.*.fd, into + source.*.end, MAX_HEAD - source.*.end)
+    if got <= 0 { return false }
+    source.*.end += @intCast(usize, got)
+    return true
+}
+
+fn cutShort(source: *Source) -> x509.Fetched {
+    return if source.*.timedOut { x509.Fetched.timeout } else { x509.Fetched.noAnswer }
+}
+
+// Whether the head that message.headEnd found the end of is whole (it
+// gives the bytes' length for one that is not).
+fn headWhole(bytes: []const u8, end: usize) -> bool {
+    if end < 2 || end > bytes.length || bytes[end - 1] != 10 { return false }
+    return bytes[end - 2] == 10 || (end >= 3 && bytes[end - 2] == 13 && bytes[end - 3] == 10)
+}
+
+// `count` bytes of the body into the answer; what it is when they do
+// not all come or do not fit.
+fn take(source: *Source, answer: *x509.FetchAnswer, count: usize) -> x509.Fetched {
+    var need = count
+    while need > 0 {
+        if source.*.start == source.*.end && !more(source) { return cutShort(source) }
+        var now = source.*.end - source.*.start
+        if now > need { now = need }
+        if answer.*.length + now > answer.*.room { return x509.Fetched.tooLarge }
+        const from: [*]const u8 = &source.*.bytes
+        std.mem.copy(answer.*.bytes + answer.*.length, from + source.*.start, now)
+        answer.*.length += now
+        source.*.start += now
+        need -= now
+    }
+    return x509.Fetched.answer
+}
+
+// The line at the source's front (without its end) into `line`; false
+// when none comes whole.
+fn takeLine(source: *Source, line: *[]const u8) -> bool {
+    while true {
+        const have = source.*.bytes[source.*.start..source.*.end]
+        const lf = chunked.lineEnd(have)
+        if lf < have.length {
+            line.* = chunked.lineText(have, lf)
+            source.*.start += lf + 1
+            return true
+        }
+        if !more(source) { return false }
+    }
+    return false
+}
+
+// A body in the chunked coding (RFC 9112, 7.1) into the answer; its
+// trailers are not read.
+fn takeChunked(source: *Source, answer: *x509.FetchAnswer) -> x509.Fetched {
+    while true {
+        var line: []const u8 = source.*.bytes[0..0]
+        if !takeLine(source, &line) { return cutShort(source) }
+        const size = chunked.chunkSize(line)
+        if size == 0 { return x509.Fetched.answer }
+        if size < 0 || @intCast(usize, size) > answer.*.room - answer.*.length { return x509.Fetched.tooLarge }
+        const taken = take(source, answer, @intCast(usize, size))
+        if taken != x509.Fetched.answer { return taken }
+        if !takeLine(source, &line) { return cutShort(source) }
+        if line.length != 0 { return x509.Fetched.noAnswer }
+    }
+    return x509.Fetched.noAnswer
+}
+
+// A body that ends with the connection.
+fn takeToEnd(source: *Source, answer: *x509.FetchAnswer) -> x509.Fetched {
+    while true {
+        if source.*.start == source.*.end && !more(source) {
+            return if source.*.timedOut { x509.Fetched.timeout } else { x509.Fetched.answer }
+        }
+        const taken = take(source, answer, source.*.end - source.*.start)
+        if taken != x509.Fetched.answer { return taken }
+    }
+    return x509.Fetched.noAnswer
+}
+
+fn isRedirect(status: u32) -> bool {
+    return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// The answer at `source` to a request for `address`.
+fn readAnswer(source: *Source, address: *const uri.Uri, answer: *x509.FetchAnswer) -> x509.Fetched {
+    var headLength: usize = 0
+    while true {
+        const have = source.*.bytes[0..source.*.end]
+        const end = message.headEnd(have)
+        if headWhole(have, end) {
+            headLength = end
+            break
+        }
+        if !more(source) { return cutShort(source) }
+    }
+    const head = source.*.bytes[0..headLength]
+    var status: message.StatusLine = undefined
+    if !message.parseStatusLine(head, &status) { return x509.Fetched.noAnswer }
+    answer.*.status = status.code
+    var lengthText: []const u8 = head[0..0]
+    var codingText: []const u8 = head[0..0]
+    var hasLength = false
+    var hasCoding = false
+    var location: [1024]u8 = undefined
+    var locationLength: usize = 0
+    var codingBytes: [64]u8 = undefined
+    var lengthBytes: [32]u8 = undefined
+    var folded: [1024]u8 = undefined
+    var lines = message.headerLines(head)
+    var name: []const u8 = head[0..0]
+    var value: []const u8 = head[0..0]
+    while message.nextHeader(&lines, &name, &value, folded[0..1024]) {
+        if headers.equalsIgnoringCase(name, "content-length") {
+            if value.length > 32 { return x509.Fetched.tooLarge }
+            var index: usize = 0
+            while index < value.length {
+                lengthBytes[index] = value[index]
+                index += 1
+            }
+            lengthText = lengthBytes[0..value.length]
+            hasLength = true
+        } else if headers.equalsIgnoringCase(name, "transfer-encoding") {
+            if value.length > 64 { return x509.Fetched.noAnswer }
+            var index: usize = 0
+            while index < value.length {
+                codingBytes[index] = value[index]
+                index += 1
+            }
+            codingText = codingBytes[0..value.length]
+            hasCoding = true
+        } else if headers.equalsIgnoringCase(name, "location") {
+            var index: usize = 0
+            while index < value.length {
+                location[index] = value[index]
+                index += 1
+            }
+            locationLength = value.length
+        }
+    }
+    if isRedirect(status.code) && locationLength > 0 {
+        // Where it sends to, whole: for the caller to judge.
+        const written = uri.resolve(address, location[0..locationLength], answer.*.bytes[0..answer.*.room])
+        if written == 0 { return x509.Fetched.status }
+        answer.*.length = written
+        return x509.Fetched.redirect
+    }
+    if status.code != 200 { return x509.Fetched.status }
+    source.*.start = headLength
+    var length: u64 = 0
+    var bad = false
+    const framing = message.framingOf(codingText, hasCoding, lengthText, hasLength, true, &length, &bad)
+    if bad { return x509.Fetched.noAnswer }
+    if framing == message.Framing.chunked { return takeChunked(source, answer) }
+    if framing == message.Framing.length {
+        if length > @intCast(u64, answer.*.room) { return x509.Fetched.tooLarge }
+        return take(source, answer, @intCast(usize, length))
+    }
+    return takeToEnd(source, answer)
+}
+
+// x509.IssuerFetcher's fetch: `context` a Fetcher, or 0 for the default
+// time and a server out on the network.
+pub fn fetch(context: usize, url: []const u8, answer: *x509.FetchAnswer) -> x509.Fetched {
+    answer.*.length = 0
+    answer.*.status = 0
+    var timeoutMs = TIMEOUT_MS
+    var server = Reach.public
+    if context != 0 {
+        const f: *Fetcher = unsafe { @ptrFromInt(*Fetcher, context) }
+        if f.*.timeoutMs > 0 { timeoutMs = f.*.timeoutMs }
+        server = f.*.server
+    }
+    var why = x509.IssuerOutcome.none
+    if !x509.issuerAddressAllowed(url, &why) { return x509.Fetched.refused }
+    var address: uri.Uri = undefined
+    if !uri.parse(url, &address) || !uri.isHttp(&address) || address.hasUserinfo || address.host.length == 0 { return x509.Fetched.refused }
+    const port = uri.portOf(&address)
+    if port != 80 && port < 1024 { return x509.Fetched.refused }
+    var request: Text = undefined
+    request.length = 0
+    request.overflow = false
+    const sink = uri.Sink.{ .context = @intFromPtr(&request), .write = textWrite }
+    put(&request, "GET ")
+    uri.writeTarget(sink, &address)
+    put(&request, " HTTP/1.1\r\nHost: ")
+    uri.writeHostHeader(sink, &address)
+    put(&request, "\r\nAccept: application/pkix-cert, application/pkcs7-mime\r\nUser-Agent: Mlx/0.1\r\nConnection: close\r\n\r\n")
+    if request.overflow { return x509.Fetched.refused }
+
+    const deadline = time.milliseconds() + @intCast(usize, timeoutMs)
+    var found: [8]net.Address = undefined
+    const count = net.resolve(uri.hostName(&address), port, unsafe { @ptrCast([*]net.Address, &found) }, 8, (timeoutMs + 1) / 2)
+    if count == 0 { return x509.Fetched.noConnection }
+    var fd: isize = -1
+    var index: usize = 0
+    var asked = false
+    while index < count && fd < 0 {
+        if farEnough(reachOf(&found[index]), server) {
+            const wait = left(deadline)
+            if wait <= 0 { return x509.Fetched.timeout }
+            asked = true
+            fd = net.connect(&found[index], wait)
+        }
+        index += 1
+    }
+    if !asked { return x509.Fetched.tooNear }
+    if fd < 0 { return if fd == net.ETIMEDOUT { x509.Fetched.timeout } else { x509.Fetched.noConnection } }
+    if !net.send(fd, request.bytes[0..request.length]) {
+        net.close(fd)
+        return x509.Fetched.noAnswer
+    }
+    var source: Source = undefined
+    source.fd = fd
+    source.deadline = deadline
+    source.start = 0
+    source.end = 0
+    source.timedOut = false
+    const result = readAnswer(&source, &address, answer)
+    net.close(fd)
+    if result != x509.Fetched.answer && result != x509.Fetched.redirect { answer.*.length = 0 }
+    return result
+}

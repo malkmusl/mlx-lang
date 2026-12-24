@@ -20,11 +20,16 @@
 #include "GLDisplay.h"
 #include "PlatformDisplay.h"
 #include <EGL/egl.h>
+#include <GLES2/gl2.h>
+#include <atomic>
+#include <port/MlxWebCard.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wtf/MainThread.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/TZoneMallocInlines.h>
+#include <wtf/text/MakeString.h>
 
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <skia/gpu/ganesh/GrDirectContext.h>
@@ -46,8 +51,35 @@ private:
     Type type() const final { return Type::Surfaceless; }
 };
 
+// The reason, once there is one (the first's, kept for good).
+static std::atomic<const char*> s_gpuGivenUp { nullptr };
+
+const char* mlxGPUGivenUp()
+{
+    return s_gpuGivenUp.load(std::memory_order_acquire);
+}
+
+void mlxSayOfGPU(const char* line)
+{
+    fprintf(stderr, "%s\n", line);
+    mlxweb_card_note(line, strlen(line));
+}
+
+void mlxGiveUpGPU(const char* reason)
+{
+    char* kept = strdup(reason);
+    const char* none = nullptr;
+    if (!s_gpuGivenUp.compare_exchange_strong(none, kept, std::memory_order_acq_rel)) {
+        free(kept);
+        return;
+    }
+    mlxSayOfGPU(makeString("webkit: the GPU is given up, pages are composed on the CPU from here on: "_s, String::fromLatin1(kept)).latin1().data());
+}
+
 bool mlxEnsureSharedDisplay()
 {
+    if (mlxGPUGivenUp())
+        return false;
     static bool usable = [] {
         RELEASE_ASSERT(isMainThread());
         if (PlatformDisplay::sharedDisplayIfExists())
@@ -93,14 +125,33 @@ bool mlxGPUPaintingWanted()
     return !painting || strcmp(painting, "cpu");
 }
 
+// Whether the current context is an OpenGL ES 3 one that came up.
+static bool contextIsES3()
+{
+    if (glGetError() != GL_NO_ERROR)
+        return false;
+    auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    return version && strstr(version, "OpenGL ES 3");
+}
+
 GLContext* PlatformDisplay::skiaGLContext()
 {
     if (!mlxGPUPaintingWanted())
         return nullptr;
+    if (mlxGPUGivenUp()) {
+        // (A thread's context stays, for what was painted with it; Ganesh
+        // makes no surface with an abandoned one, and what asks for one
+        // paints on the CPU.)
+        if (!s_skiaGLContext)
+            return nullptr;
+        if (s_skiaGLContext->grContext)
+            s_skiaGLContext->grContext->abandonContext();
+        return s_skiaGLContext->glContext.get();
+    }
     if (!s_skiaGLContext) {
         s_skiaGLContext = makeUnique<MlxSkiaGLContext>();
         auto glContext = GLContext::createOffscreen(*this);
-        if (glContext && glContext->makeContextCurrent()) {
+        if (glContext && glContext->makeContextCurrent() && contextIsES3()) {
             GrContextOptions options;
             options.fSharpenMipmappedTextures = false;
             if (auto grContext = GrDirectContexts::MakeGL(skiaGLInterface(), options)) {

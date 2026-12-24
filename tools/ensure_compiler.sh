@@ -7,7 +7,8 @@
 # every machine, so a crash address from one machine finds its place on
 # another). When only the bootstrap-built zig-out/bin/mlx1 is there (or
 # nothing: then zig builds mlx0, which builds it), mlx4 is built from it in two stages
-# (mlx1 builds the compiler, which builds itself). When mlx4 is older than
+# (mlx1 builds the compiler, which builds itself); an mlx1 too old for the
+# sources is built anew the same way first. When mlx4 is older than
 # the compiler's sources and
 # lacks something they added since (each feature below has a probe), it is
 # rebuilt in two stages (mlx4 builds the new compiler, which builds itself;
@@ -213,6 +214,23 @@ traps_narrow_overflow() {
     return $ok
 }
 
+# Whether $1 makes checked + - * and unary - of 64-bit integers trap on
+# overflow with no option (tests/684_wide_checked_traps_runtime.mlx exits
+# 13: each of its overflowing cases ends a child by the trap); older
+# compilers wrapped there, or checked only with --wide-overflow=trap.
+traps_wide_overflow() {
+    local probe
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    local ok=1
+    if "$1" --quiet tests/684_wide_checked_traps_runtime.mlx -o "$probe/probe" > /dev/null 2>&1; then
+        local status=0
+        "$probe/probe" > /dev/null 2>&1 || status=$?
+        [[ $status -eq 13 ]] && ok=0
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
 # Whether $1 gives a plugin a soname and its exports a symbol version
 # (--soname, --symbol-version; compiler/libc/pulse needs them).
 writes_symbol_versions() {
@@ -352,7 +370,7 @@ builds_freestanding_plugins() {
 lowers_thread_builtins() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
-    printf 'fn entry(argument: usize) -> usize { return argument }\n\npub fn main() -> u8 {\n    var stack: [512]usize = undefined\n    const started = @spawnThread(0, @intFromPtr(&stack), 0, 0, 0, entry, 1)\n    if started == 1 || @threadPointer() == 1 { return 1 }\n    return 0\n}\n' > "$probe/probe.mlx"
+    printf 'fn entry(argument: usize) -> usize { return argument }\n\npub fn main() -> u8 {\n    var stack: [512]usize = undefined\n    const started = unsafe { @spawnThread(0, @intFromPtr(&stack), 0, 0, 0, entry, 1) }\n    if started == 1 || @threadPointer() == 1 { return 1 }\n    return 0\n}\n' > "$probe/probe.mlx"
     local ok=1
     if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1; then ok=0; fi
     rm -rf -- "$probe"
@@ -366,7 +384,7 @@ builds_mlxlibc() {
     local probe
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     printf 'var table: [3]u16 = [3]u16{ 7, 8, 9 }\n\nfn load(address: usize) -> i32 {\n    unsafe { return @ptrFromInt(*i32, address).* }\n}\n\npub fn main() -> u8 {\n    var value: i32 = -1\n    if load(@intFromPtr(&value)) >= 0 { return 1 }\n    if table[2] != 9 { return 2 }\n    if @frameAddress() <= @intFromPtr(&value) { return 3 }\n    return 0\n}\n' > "$probe/probe.mlx"
-    printf 'extern("syscall") fn syscall1(number: usize, a1: usize) -> isize {}\n\nexport fn start() -> void {\n    const exited = syscall1(231, 7)\n}\n\nexport fn init() -> void {}\n' > "$probe/entry.mlx"
+    printf 'extern("syscall") fn syscall1(number: usize, a1: usize) -> isize {}\n\nexport fn start() -> void {\n    const exited = unsafe { syscall1(231, 7) }\n}\n\nexport fn init() -> void {}\n' > "$probe/entry.mlx"
     local ok=1
     if "$1" --quiet "$probe/probe.mlx" -o "$probe/probe" > /dev/null 2>&1 && "$probe/probe" && "$1" --quiet --plugin --stack-arena --no-libc --entry=start --init=init "$probe/entry.mlx" -o "$probe/entry.so" > /dev/null 2>&1; then
         chmod +x "$probe/entry.so"
@@ -1439,6 +1457,62 @@ tells_thread_locals() {
     [[ $status -eq 13 ]]
 }
 
+# Whether $1 has the memory classes (Smart Threads step L3;
+# spec/00-language/threads.xml): the class constructors as types,
+# `@threadClass` and `@isSendable`, the sealed home, std.shared (std
+# imports std/src/shared.mlx, which an earlier compiler does not read: it
+# took `@sealed(` for a builtin it does not know), and the placement
+# rules, of which one fixture stands for all. The programs exit 13;
+# tests/run_classes.sh holds every fixture.
+types_memory_classes() {
+    local probe status name output works=1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for name in thread_class_runtime sealed_home_runtime shared_heap_runtime shared_atomic_runtime global_init_runtime; do
+        status=0
+        if "$1" --quiet -O2 "tests/threads/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
+            "$probe/$name" > /dev/null 2>&1 || status=$?
+        else
+            status=1
+        fi
+        [[ $status -eq 13 ]] || { works=0; break; }
+    done
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7011_shared_holds_local.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7011_shared_holds_local.mlx:20:11: error: MLX-E7011: a \`@shared\` place holds a LOCAL address"* ]] || works=0
+    fi
+    # (The rules a generic function's body is held to by the lowering.)
+    if [[ $works == 1 ]]; then
+        output=$("$1" --quiet tests/threads/e7010_generic.mlx -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/e7010_generic.mlx:14:10: error: MLX-E7010: an \`@immutable\` address does not become writable"* ]] || works=0
+    fi
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
+# Whether $1 follows the borrows (Smart Threads step L4;
+# spec/00-language/ownership.xml, Borrows): the walk over a typed body,
+# over a generic function's instance, and the rule of a call that keeps
+# what it is given, each by one place it refuses; std.owned, a program
+# whose borrows are all in order, and one whose generic instances take
+# part exit 13. tests/run_borrows.sh holds every fixture.
+follows_borrows() {
+    local probe fixture place output works=1
+    passes_tests "$1" threads/owned_box_runtime threads/borrow_binding_runtime threads/borrow_generic_runtime || return 1
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    for place in \
+        "e6008_mutate_while_borrowed.mlx:30:14: error: MLX-E6008: \`list\` is changed while \`v\`" \
+        "e6007_assign_borrow.mlx:22:10: error: MLX-E6007: a borrow of \`list\` cannot be assigned" \
+        "e6007_borrow_escapes_call.mlx:36:11: error: MLX-E6007: a borrow of \`list\` cannot be kept by \`stash\`" \
+        "e6008_module_value.mlx:16:11: error: MLX-E6008: \`cell\` is moved"; do
+        fixture=${place%%:*}
+        output=$("$1" --quiet "tests/threads/$fixture" -o "$probe/refused" 2>&1) && works=0
+        [[ "$output" == *"tests/threads/$place"* ]] || works=0
+        [[ $works == 1 ]] || break
+    done
+    rm -rf -- "$probe"
+    [[ $works == 1 ]]
+}
+
 # Whether the programs $1 builds of tests/NAME.mlx, for each NAME after
 # it, all exit 13: the probes of the lowering's faults below, each a test
 # that a compiler with the fault refuses or runs wrong.
@@ -1448,8 +1522,8 @@ passes_tests() {
     probe=$(mktemp -d mlx-out/probe.XXXXXX)
     for name in "$@"; do
         status=0
-        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/$name" > /dev/null 2>&1; then
-            "$probe/$name" > /dev/null 2>&1 || status=$?
+        if "$compiler" --quiet "tests/$name.mlx" -o "$probe/${name##*/}" > /dev/null 2>&1; then
+            "$probe/${name##*/}" > /dev/null 2>&1 || status=$?
         else
             status=1
         fi
@@ -1457,6 +1531,16 @@ passes_tests() {
     done
     rm -rf -- "$probe"
     return $ok
+}
+
+# Whether $1 reads the words of a value out of the bytes `@bitCast` is
+# given, and stores them where it makes bytes (tests/threads/
+# bitcast_words_runtime.mlx exits 13); older compilers gave the bytes'
+# ADDRESS for a float, a bool, an enum, a function, an address, a slice, an
+# optional and a wide integer, and with it what std moves out of memory
+# (std/src/owned/block.mlx, moveOut: a channel's item, a mutex's value).
+casts_bytes_to_words() {
+    passes_tests "$1" threads/bitcast_words_runtime
 }
 
 # Whether $1 lowers @intFromEnum as a number of the enum's tag type, as
@@ -1512,6 +1596,141 @@ lowers_constants_naming_constants() {
 # element.
 stores_integers_at_their_size() {
     passes_tests "$1" 553_odd_width_integer_memory_runtime 556_wide_odd_size_memory_runtime
+}
+
+# Whether $1 has the warning channel and the ownership rules (Smart
+# Threads L0, spec/00-language/ownership.xml): tests/threads/
+# warning_channel.mlx compiles with exit status 0, its two MLX-W6002
+# warnings and the line that counts them, and its program exits 13;
+# `--report=ownership` lists a warning with its function; and
+# tests/threads/drop_once_runtime.mlx exits 13 (an explicit `x.deinit()`
+# is a move of `x`: older compilers ran the automatic drop after it, a
+# second `deinit` of the one value, and said nothing of the copies), and
+# tests/threads/move_first_met_runtime.mlx is compiled and exits 13 (the
+# first compiler with the rules refused a `@move` of a binding first met
+# in a loop's body that it read twice).
+warns_of_ownership() {
+    local probe output="" report="" status=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/warning_channel.mlx -o "$probe/warned" 2>&1) \
+        && [[ "$output" == *"warning_channel.mlx:21:18: warning: MLX-W6002: "* && "$output" == *"warnings: 2 (W6002: 2)" ]] \
+        && report=$("$1" --quiet --report=ownership tests/threads/warning_channel.mlx 2> /dev/null) \
+        && [[ "$report" == *"W6002 copy tests/threads/warning_channel.mlx:21:18 twice"* ]] \
+        && "$1" --quiet tests/threads/drop_once_runtime.mlx -o "$probe/dropped" > /dev/null 2>&1 \
+        && "$1" --quiet tests/threads/move_first_met_runtime.mlx -o "$probe/met" > /dev/null 2>&1; then
+        "$probe/warned" > /dev/null 2>&1 || status=$?
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/dropped" > /dev/null 2>&1 || status=$?
+        fi
+        if [[ $status -eq 13 ]]; then
+            status=0
+            "$probe/met" > /dev/null 2>&1 || status=$?
+        fi
+    else
+        status=1
+    fi
+    rm -rf -- "$probe"
+    [[ $status -eq 13 ]]
+}
+
+# Whether $1 keeps the raw boundary (Smart Threads step L1; spec
+# unsafe.xml, RawBoundary): tests/threads/unsafe_fn_runtime.mlx, which
+# declares `unsafe fn`s, holds one in a field of type `unsafe fn(...) ->
+# R` and declares `blocking(K) fn`s, exits 13, and `--report=raw-boundary`
+# names the calls of an `unsafe fn` outside unsafe in
+# tests/threads/e7004_unsafe_fn_call.mlx, and `--report=raw-wrappers`
+# reads std/src/turns.mlx, which is no program, names its `fillWord` as
+# a function of table T2 and ends with its counts
+# (tests/run_raw_boundary.sh reads both reports). Earlier compilers
+# refused `unsafe fn` and `blocking(K) fn` (MLX-E2001) and knew neither
+# report; the first with the audit wanted a `main` for it.
+keeps_the_raw_boundary() {
+    local probe status=0 ok=0 report
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if "$1" --quiet tests/threads/unsafe_fn_runtime.mlx -o "$probe/run" > /dev/null 2>&1; then
+        "$probe/run" > /dev/null 2>&1 || status=$?
+    else
+        status=1
+    fi
+    [[ $status -eq 13 ]] || ok=1
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-boundary tests/threads/e7004_unsafe_fn_call.mlx 2> /dev/null) || ok=1
+        grep -q '^E7004 unsafe-fn-call tests/threads/e7004_unsafe_fn_call.mlx:' <<< "$report" || ok=1
+    fi
+    if [[ $ok -eq 0 ]]; then
+        report=$("$1" --quiet --report=raw-wrappers std/src/turns.mlx 2> /dev/null) || ok=1
+        [[ "$(tail -1 <<< "$report")" == "raw wrappers: "* ]] || ok=1
+        grep -q ':fillWord parameter 1 -> .* (table T2)$' <<< "$report" || ok=1
+    fi
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 forwards a load to a load of its own register class only
+# (tests/559_loads_by_class_runtime.mlx exits 13); older compilers made
+# one value of a float and an integer read from the same bytes one after
+# the other (an extern union's f64 and u64), and a call passed both from
+# the first one's register.
+forwards_loads_by_class() {
+    passes_tests "$1" 559_loads_by_class_runtime
+}
+
+# Whether $1 holds the raw boundary in every compile (Smart Threads step
+# L1 after gate G1's wrapping; spec unsafe.xml, RawBoundary): it refuses
+# tests/threads/e7004_raw_system_call.mlx, with MLX-E7004 at the call of
+# an extern("syscall") function outside unsafe and a `help:` line that
+# says what to write, and compiles it with --raw-boundary=count. Earlier
+# compilers counted by default and refused only with
+# --raw-boundary=enforce, and said MLX-W7006 of such a call.
+refuses_raw_places() {
+    local probe output ok=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/e7004_raw_system_call.mlx -o "$probe/refused" 2>&1); then
+        ok=1
+    else
+        grep -q 'error: MLX-E7004: `rawWrite` is an extern("syscall") function' <<< "$output" || ok=1
+        grep -q 'help: write `unsafe { rawWrite(...) }`' <<< "$output" || ok=1
+    fi
+    "$1" --quiet --raw-boundary=count tests/threads/e7004_raw_system_call.mlx -o "$probe/counted" > /dev/null 2>&1 || ok=1
+    # (A generic body is read for the boundary after its lowering, which
+    # says what else is wrong in it.)
+    output=$("$1" --quiet tests/support/array_lengths_invalid/generic_field_unknown.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E4001: `P` has no field `nope`' <<< "$output" || ok=1
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# An argument for a parameter written over a generic function's comptime
+# parameters fits the type the call's instance gives it (an integer is no
+# `*u8`, an `unsafe fn` no `fn`): earlier compilers took it as it was. And
+# table T2 has std.os.brix's threadCreate, threadCreateOnArena and launch,
+# whose records hold addresses as integers.
+fits_generic_arguments() {
+    local probe output ok=0
+    probe=$(mktemp -d mlx-out/probe.XXXXXX)
+    if output=$("$1" --quiet tests/threads/e4001_generic_argument.mlx -o "$probe/refused" 2>&1); then
+        ok=1
+    else
+        grep -q 'error: MLX-E4001: expected `\*u8`, found `usize`' <<< "$output" || ok=1
+        grep -q 'error: MLX-E7004: an `unsafe fn` is not a `fn`' <<< "$output" || ok=1
+    fi
+    "$1" --quiet tests/threads/generic_argument_runtime.mlx -o "$probe/fits" > /dev/null 2>&1 || ok=1
+    output=$("$1" --quiet tests/threads/e7004_table_os.mlx -o "$probe/refused" 2>&1) && ok=1
+    grep -q 'error: MLX-E7004: `std.os.brix.threadCreate` takes addresses as a record' <<< "$output" || ok=1
+    rm -rf -- "$probe"
+    return $ok
+}
+
+# Whether $1 has inline assembly (spec/00-language/asm.xml): operands of
+# every class and kind, a text that takes the arena's registers under
+# signals, narrow results and flags, and a register a text writes and
+# does not name refused at its line (MLX-E8012).
+assembles_texts() {
+    local output
+    passes_tests "$1" 900_asm_operands_runtime 909_asm_arena_signal_runtime 918_asm_narrow_results_runtime || return 1
+    output=$("$1" --quiet tests/asm/effects.mlx -o /dev/null 2>&1) && return 1
+    grep -q 'tests/asm/effects.mlx:8:32: error: MLX-E8012: `mul` writes rdx' <<< "$output"
 }
 
 # The probes with what each one stands for.
@@ -1590,6 +1809,7 @@ probes=(
     "shifts_powers_of_two|divisions and products by a constant power of two as shifts and masks"
     "reads_constant_tables_with_addresses|const tables of strings, functions and slices of other tables read from one read-only image"
     "traps_narrow_overflow|checked arithmetic on i8 to i32 and u8 to u32 trapping at the type's bounds"
+    "traps_wide_overflow|checked arithmetic on 64-bit integers trapping on overflow with no option (--wide-overflow=trap the default)"
     "tags_optional_zeros|optionals holding zero apart from null (a ?f64 holding 0.0 tagged)"
     "keeps_zero_data_out_of_files|globals that start zero in a .bss, out of the program's file"
     "resolves_local_constant_lengths|array lengths from a function's own constants, a length not known at compile time refused (MLX-E5001)"
@@ -1602,11 +1822,20 @@ probes=(
     "resolves_aliased_generic_fields|a record's field of a generic container named through an alias (no store a loop's back edge reads left out)"
     "lowers_threadlocals|threadlocal: each thread's area at its arena's end ([r15 + offset]), the main thread's mapped and started from the image in _start, __mlx_tls_image and __mlx_tls_size, @tlsImage(), refused where no area is (MLX-E9001), for an initial value the image cannot hold (MLX-E5001), after threadlocal other than var (MLX-E2001) and for an untyped number (MLX-E9001)"
     "tells_thread_locals|builtin.thread_locals (whether a threadlocal has a lowering where the program is built)"
+    "types_memory_classes|the memory classes: @immutable, @shared, @owned, @local and @sealed as types, @threadClass, std.shared, @shared places through their addresses, a module-level var through init (MLX-E7011, MLX-E7010)"
+    "follows_borrows|the borrows: a view into a class-qualified value kept where it is declared (MLX-E6007), the value standing still while one is in use (MLX-E6008), in generic instances too, and std.owned"
+    "casts_bytes_to_words|@bitCast between bytes in memory and a float, a bool, an enum, an address, an optional or a wide integer (the value, not the bytes' address)"
     "lowers_enum_tags_at_their_type|@intFromEnum lowered as a number of the enum's tag type (an enum(i8)'s -2 below 0)"
     "types_loop_values|a loop used as a value typed where its breaks are (a local of its body, two words, a ?struct) and checked as a loop"
     "returns_values_before_defers|a struct, array or tuple given by return or break as it was before the defers ran"
     "lowers_constants_naming_constants|an aggregate's constants naming its other constants, and a module's optional constants, null or not"
     "stores_integers_at_their_size|integers of 3, 5, 6 or 7 bytes, and the top word of an i72 or a u96, read and written as their bytes"
+    "warns_of_ownership|warnings that do not refuse a program (MLX-W6002 for the ownership rules, counted in one line, --report=ownership), an explicit deinit on a whole local as its move, a binding first met at its @move in a loop read twice"
+    "keeps_the_raw_boundary|the raw boundary: \`unsafe fn\` and its type, \`blocking(K) fn\`, tables T2 and T3, --report=raw-boundary and --report=raw-wrappers"
+    "forwards_loads_by_class|a float and an integer read from the same bytes (an extern union's members) as two values, each in a register of its class"
+    "refuses_raw_places|the raw boundary held in every compile: MLX-E7004 with what to write at each place outside unsafe, a call of an extern(\"syscall\") function among them; --raw-boundary=count for code written before; a generic body's other errors said as before"
+    "fits_generic_arguments|an argument checked against the type a generic call's instance gives its parameter (MLX-E4001, MLX-E7004 for an \`unsafe fn\` given as a \`fn\`); table T2's std.os.brix threadCreate, threadCreateOnArena and launch"
+    "assembles_texts|inline assembly: @asm (MLX-E8010 to MLX-E8013)"
 )
 
 # What compiler $1 lacks, one feature per line (nothing when it has all).
@@ -1679,39 +1908,65 @@ rebuild_with() {
     return 0
 }
 
-# The bootstrap compiler zig-out/bin/mlx1 (built when missing: zig builds
-# mlx0 from compiler/bootstrap, mlx0 builds the self-hosted compiler; what
-# build.mlx's bootstrap group does too); its path on stdout, or failure.
+# The bootstrap compiler zig-out/bin/mlx1: zig builds mlx0 from
+# compiler/bootstrap, mlx0 builds the self-hosted compiler (what
+# build.mlx's bootstrap group does too). It is built when missing, and
+# with "fresh" also when there is one: that one may be months older than
+# the sources and not know their syntax. mlx0 is built again only when a
+# source of its own is newer (without zig the one there is used as it
+# is). The path on stdout, or failure, which leaves an older mlx1 there.
 bootstrap_seed() {
-    if [[ ! -x zig-out/bin/mlx1 ]]; then
-        if [[ ! -x zig-out/bin/mlx0 ]]; then
-            if ! command -v zig > /dev/null; then
-                echo "ensure_compiler.sh: no bootstrap compiler (zig-out/bin/mlx1) and no zig to build one" >&2
+    if [[ "${1:-}" == fresh || ! -x zig-out/bin/mlx1 ]]; then
+        local sources=missing
+        if [[ -x zig-out/bin/mlx0 ]]; then
+            sources=$(find compiler/bootstrap -name '*.zig' -newer zig-out/bin/mlx0 | to_end head -n 1)
+        fi
+        if [[ -n "$sources" ]]; then
+            if command -v zig > /dev/null; then
+                echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
+                mkdir -p zig-out/bin
+                zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
+            elif [[ ! -x zig-out/bin/mlx0 ]]; then
+                echo "ensure_compiler.sh: no bootstrap compiler that builds these sources (zig-out/bin/mlx1), no zig-out/bin/mlx0 and no zig to build one" >&2
                 return 1
             fi
-            echo "building the stage-0 compiler zig-out/bin/mlx0 with zig" >&2
-            mkdir -p zig-out/bin
-            zig build-exe compiler/bootstrap/main.zig --name mlx0 -femit-bin=zig-out/bin/mlx0 >&2 || return 1
         fi
         echo "building the bootstrap compiler zig-out/bin/mlx1 with mlx0" >&2
         tools/version_module.sh >&2 || return 1
-        zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1 >&2 || return 1
+        if ! zig-out/bin/mlx0 compiler/selfhost/main.mlx -o zig-out/bin/mlx1.next >&2; then
+            rm -f zig-out/bin/mlx1.next
+            return 1
+        fi
+        mv zig-out/bin/mlx1.next zig-out/bin/mlx1
     fi
     echo zig-out/bin/mlx1
 }
 
-if [[ ! -x $canonical ]]; then
-    seed=$(bootstrap_seed) || exit 1
+# The canonical compiler built from the bootstrap compiler: from the mlx1
+# that is there, and when that one cannot (it is older than what the
+# sources use), from one built anew.
+rebuild_from_bootstrap() {
+    local seed had=no
+    if [[ -x zig-out/bin/mlx1 ]]; then had=yes; fi
+    seed=$(bootstrap_seed) || return 1
     echo "building the canonical compiler $canonical from $seed" >&2
-    rebuild_with "$seed" || exit 1
+    if rebuild_with "$seed"; then return 0; fi
+    if [[ $had == no ]]; then return 1; fi
+    echo "$seed is older than the sources: building it anew" >&2
+    seed=$(bootstrap_seed fresh) || return 1
+    echo "building the canonical compiler $canonical from $seed" >&2
+    rebuild_with "$seed"
+}
+
+if [[ ! -x $canonical ]]; then
+    rebuild_from_bootstrap || exit 1
 else
     missing=$(missing_features "$canonical")
     if [[ -n "$missing" ]]; then
         echo "rebuilding $canonical from the current compiler sources: it lacks $(awk 'NR > 1 { printf ", " } { printf "%s", $0 }' <<< "$missing")" >&2
         if ! rebuild_with "$canonical"; then
             echo "rebuilding $canonical from the bootstrap compiler instead" >&2
-            seed=$(bootstrap_seed) || { echo "ensure_compiler.sh: $canonical stays as it is; build the bootstrap compiler (./mlx build bootstrap, with zig) and run again" >&2; exit 1; }
-            rebuild_with "$seed" || { echo "ensure_compiler.sh: $canonical stays as it is" >&2; exit 1; }
+            rebuild_from_bootstrap || { echo "ensure_compiler.sh: $canonical stays as it is; the bootstrap compiler needs zig (./mlx build bootstrap)" >&2; exit 1; }
         fi
     fi
 fi

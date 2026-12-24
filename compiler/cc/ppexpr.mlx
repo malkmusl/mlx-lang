@@ -10,11 +10,25 @@ const macros = @import("./macros.mlx")
 const paths = @import("./paths.mlx")
 const standard = @import("./standard.mlx")
 
-// Evaluation state: the token at hand, and whether the value so far is
-// unsigned.
+// Evaluation state: the token at hand, and how many operands around it
+// are not evaluated (the right one of a decided `&&` or `||`, the one a
+// `?:` leaves out): there a division by zero is no error (C11 6.6p3).
 const Reader = struct {
     at: usize
+    skipping: u32
 }
+
+// A value of the evaluation: intmax_t or uintmax_t (C11 6.10.1p4), 64
+// bits both; an operator with one unsigned operand is unsigned.
+const Number = struct {
+    bits: u64
+    unsigned: bool
+}
+
+fn signed(v: i64) -> Number { return Number.{ .bits = @bitCast(u64, v), .unsigned = false } }
+fn truth(b: bool) -> Number { return signed(if b { 1 } else { 0 }) }
+fn number(bits: u64, unsigned: bool) -> Number { return Number.{ .bits = bits, .unsigned = unsigned } }
+fn asSigned(n: Number) -> i64 { return @bitCast(i64, n.bits) }
 
 fn readerAt(address: usize) -> *Reader {
     unsafe { return @ptrFromInt(*Reader, address) }
@@ -70,59 +84,93 @@ pub fn integerValue(token: usize) -> u64 {
             digit = @intCast(u64, c - 65 + 10)
         }
         if digit >= radix { break }
-        value = value * radix + digit
+        // (A constant of more digits than uintmax_t holds is its value
+        // modulo 2^64.)
+        value = value *% radix +% digit
         index += 1
     }
     return value
 }
 
-fn primary(reader: usize) -> i64 {
+// Whether the integer constant is of uintmax_t: its suffix has a u, or
+// intmax_t cannot hold it (gcc: "so large that it is unsigned").
+fn unsignedConstant(token: usize) -> bool {
+    if integerValue(token) >> 63 != 0 { return true }
+    const text = tokens.text(token)
+    var index = text.length
+    while index > 0 {
+        index -= 1
+        const c = text[index]
+        if c == 117 || c == 85 { return true }
+        // (The suffix's other letters: l, z, wb.)
+        if !(c == 108 || c == 76 || c == 122 || c == 90 || c == 119 || c == 87 || c == 98 || c == 66) { return false }
+    }
+    return false
+}
+
+fn primary(reader: usize) -> Number {
     const token = current(reader)
     if accept(reader, names.P_LPAREN) {
-        const value = conditional(reader)
+        const value = comma(reader)
         expect(reader, names.P_RPAREN, "expected ')' in #if")
         return value
     }
     if tokens.kind(token) == tokens.NUMBER {
         advance(reader)
-        return @bitCast(i64, integerValue(token))
+        return number(integerValue(token), unsignedConstant(token))
     }
     if tokens.kind(token) == tokens.CHAR {
         advance(reader)
-        return @bitCast(i64, tokens.at(token).*.value)
+        return signed(@bitCast(i64, tokens.at(token).*.value))
     }
     if tokens.kind(token) == tokens.IDENT {
         advance(reader)
         // `true` is 1 in C23 (`false` and every other name are 0).
-        if standard.booleanConstants() && tokens.name(token) == names.K_TRUE { return 1 }
-        return 0
+        if standard.booleanConstants() && tokens.name(token) == names.K_TRUE { return signed(1) }
+        return signed(0)
     }
     tokens.errorAt(token, "this does not belong in #if")
-    return 0
+    return signed(0)
 }
 
-fn unary(reader: usize) -> i64 {
+fn unary(reader: usize) -> Number {
     if accept(reader, names.P_PLUS) { return unary(reader) }
-    if accept(reader, names.P_MINUS) { return 0 - unary(reader) }
-    if accept(reader, names.P_BANG) { return if unary(reader) == 0 { 1 } else { 0 } }
-    if accept(reader, names.P_TILDE) { return -1 - unary(reader) }
+    if accept(reader, names.P_MINUS) {
+        const v = unary(reader)
+        return number(0 -% v.bits, v.unsigned)
+    }
+    if accept(reader, names.P_BANG) { return truth(unary(reader).bits == 0) }
+    if accept(reader, names.P_TILDE) {
+        const v = unary(reader)
+        return number(~v.bits, v.unsigned)
+    }
     return primary(reader)
 }
 
-fn multiplicative(reader: usize) -> i64 {
+// The quotient or the remainder of the division at `token`.
+fn divided(reader: usize, token: usize, left: Number, right: Number, quotient: bool) -> Number {
+    const unsigned = left.unsigned || right.unsigned
+    if right.bits == 0 {
+        if readerAt(reader).*.skipping == 0 { tokens.errorAt(token, "division by zero in #if") }
+        return number(0, unsigned)
+    }
+    if unsigned { return number(if quotient { left.bits / right.bits } else { left.bits % right.bits }, true) }
+    // (INTMAX_MIN / -1 wraps.)
+    if asSigned(right) == -1 { return number(if quotient { 0 -% left.bits } else { 0 }, false) }
+    return signed(if quotient { asSigned(left) / asSigned(right) } else { asSigned(left) % asSigned(right) })
+}
+
+fn multiplicative(reader: usize) -> Number {
     var value = unary(reader)
     while true {
         const token = current(reader)
         if accept(reader, names.P_STAR) {
-            value = value * unary(reader)
+            const right = unary(reader)
+            value = number(value.bits *% right.bits, value.unsigned || right.unsigned)
         } else if accept(reader, names.P_SLASH) {
-            const divisor = unary(reader)
-            if divisor == 0 { tokens.errorAt(token, "division by zero in #if") }
-            value = value / divisor
+            value = divided(reader, token, value, unary(reader), true)
         } else if accept(reader, names.P_PERCENT) {
-            const divisor = unary(reader)
-            if divisor == 0 { tokens.errorAt(token, "division by zero in #if") }
-            value = value % divisor
+            value = divided(reader, token, value, unary(reader), false)
         } else {
             break
         }
@@ -130,13 +178,15 @@ fn multiplicative(reader: usize) -> i64 {
     return value
 }
 
-fn additive(reader: usize) -> i64 {
+fn additive(reader: usize) -> Number {
     var value = multiplicative(reader)
     while true {
         if accept(reader, names.P_PLUS) {
-            value = value + multiplicative(reader)
+            const right = multiplicative(reader)
+            value = number(value.bits +% right.bits, value.unsigned || right.unsigned)
         } else if accept(reader, names.P_MINUS) {
-            value = value - multiplicative(reader)
+            const right = multiplicative(reader)
+            value = number(value.bits -% right.bits, value.unsigned || right.unsigned)
         } else {
             break
         }
@@ -144,13 +194,28 @@ fn additive(reader: usize) -> i64 {
     return value
 }
 
-fn shift(reader: usize) -> i64 {
+// `left` shifted (left when `up`) by `right`, of left's type: a negative
+// count shifts the other way, one of 64 or more leaves the sign only, as
+// gcc's preprocessor has it.
+fn shifted(left: Number, right: Number, up: bool) -> Number {
+    var toLeft = up
+    var count = right.bits
+    if !right.unsigned && asSigned(right) < 0 {
+        toLeft = !up
+        count = 0 -% count
+    }
+    if toLeft { return number(if count > 63 { 0 } else { left.bits << @intCast(u6, count) }, left.unsigned) }
+    if left.unsigned { return number(if count > 63 { 0 } else { left.bits >> @intCast(u6, count) }, true) }
+    return signed(asSigned(left) >> (if count > 63 { 63 } else { @intCast(u6, count) }))
+}
+
+fn shift(reader: usize) -> Number {
     var value = additive(reader)
     while true {
         if accept(reader, names.P_SHL) {
-            value = value << @intCast(u6, additive(reader) & 63)
+            value = shifted(value, additive(reader), true)
         } else if accept(reader, names.P_SHR) {
-            value = value >> @intCast(u6, additive(reader) & 63)
+            value = shifted(value, additive(reader), false)
         } else {
             break
         }
@@ -158,17 +223,22 @@ fn shift(reader: usize) -> i64 {
     return value
 }
 
-fn relational(reader: usize) -> i64 {
+fn less(left: Number, right: Number) -> bool {
+    if left.unsigned || right.unsigned { return left.bits < right.bits }
+    return asSigned(left) < asSigned(right)
+}
+
+fn relational(reader: usize) -> Number {
     var value = shift(reader)
     while true {
         if accept(reader, names.P_LT) {
-            value = if value < shift(reader) { 1 } else { 0 }
+            value = truth(less(value, shift(reader)))
         } else if accept(reader, names.P_LE) {
-            value = if value <= shift(reader) { 1 } else { 0 }
+            value = truth(!less(shift(reader), value))
         } else if accept(reader, names.P_GT) {
-            value = if value > shift(reader) { 1 } else { 0 }
+            value = truth(less(shift(reader), value))
         } else if accept(reader, names.P_GE) {
-            value = if value >= shift(reader) { 1 } else { 0 }
+            value = truth(!less(value, shift(reader)))
         } else {
             break
         }
@@ -176,13 +246,13 @@ fn relational(reader: usize) -> i64 {
     return value
 }
 
-fn equality(reader: usize) -> i64 {
+fn equality(reader: usize) -> Number {
     var value = relational(reader)
     while true {
         if accept(reader, names.P_EQ) {
-            value = if value == relational(reader) { 1 } else { 0 }
+            value = truth(value.bits == relational(reader).bits)
         } else if accept(reader, names.P_NE) {
-            value = if value != relational(reader) { 1 } else { 0 }
+            value = truth(value.bits != relational(reader).bits)
         } else {
             break
         }
@@ -190,49 +260,72 @@ fn equality(reader: usize) -> i64 {
     return value
 }
 
-fn bitAnd(reader: usize) -> i64 {
+fn bitAnd(reader: usize) -> Number {
     var value = equality(reader)
-    while accept(reader, names.P_AMP) { value = value & equality(reader) }
+    while accept(reader, names.P_AMP) {
+        const right = equality(reader)
+        value = number(value.bits & right.bits, value.unsigned || right.unsigned)
+    }
     return value
 }
 
-fn bitXor(reader: usize) -> i64 {
+fn bitXor(reader: usize) -> Number {
     var value = bitAnd(reader)
-    while accept(reader, names.P_CARET) { value = value ^ bitAnd(reader) }
+    while accept(reader, names.P_CARET) {
+        const right = bitAnd(reader)
+        value = number(value.bits ^ right.bits, value.unsigned || right.unsigned)
+    }
     return value
 }
 
-fn bitOr(reader: usize) -> i64 {
+fn bitOr(reader: usize) -> Number {
     var value = bitXor(reader)
-    while accept(reader, names.P_PIPE) { value = value | bitXor(reader) }
+    while accept(reader, names.P_PIPE) {
+        const right = bitXor(reader)
+        value = number(value.bits | right.bits, value.unsigned || right.unsigned)
+    }
     return value
 }
 
-fn logicalAnd(reader: usize) -> i64 {
+// An operand read, evaluated only when `needed`.
+fn operand(reader: usize, needed: bool, read: fn(usize) -> Number) -> Number {
+    if !needed { readerAt(reader).*.skipping += 1 }
+    const value = read(reader)
+    if !needed { readerAt(reader).*.skipping -= 1 }
+    return value
+}
+
+fn logicalAnd(reader: usize) -> Number {
     var value = bitOr(reader)
     while accept(reader, names.P_ANDAND) {
-        const right = bitOr(reader)
-        value = if value != 0 && right != 0 { 1 } else { 0 }
+        const right = operand(reader, value.bits != 0, bitOr)
+        value = truth(value.bits != 0 && right.bits != 0)
     }
     return value
 }
 
-fn logicalOr(reader: usize) -> i64 {
+fn logicalOr(reader: usize) -> Number {
     var value = logicalAnd(reader)
     while accept(reader, names.P_OROR) {
-        const right = logicalAnd(reader)
-        value = if value != 0 || right != 0 { 1 } else { 0 }
+        const right = operand(reader, value.bits == 0, logicalAnd)
+        value = truth(value.bits != 0 || right.bits != 0)
     }
     return value
 }
 
-fn conditional(reader: usize) -> i64 {
+fn conditional(reader: usize) -> Number {
     const condition = logicalOr(reader)
     if !accept(reader, names.P_QUESTION) { return condition }
-    const yes = conditional(reader)
+    const yes = operand(reader, condition.bits != 0, comma)
     expect(reader, names.P_COLON, "expected ':' in #if")
-    const no = conditional(reader)
-    return if condition != 0 { yes } else { no }
+    const no = operand(reader, condition.bits == 0, conditional)
+    return number(if condition.bits != 0 { yes.bits } else { no.bits }, yes.unsigned || no.unsigned)
+}
+
+fn comma(reader: usize) -> Number {
+    var value = conditional(reader)
+    while accept(reader, names.P_COMMA) { value = conditional(reader) }
+    return value
 }
 
 // `defined` resolved in the line `list` (ending in EOF): a new list.
@@ -360,7 +453,8 @@ pub fn evaluate(list: usize) -> i64 {
     const expanded = resolveDefined(macros.expandCondition(resolveDefined(list)))
     const reader = base.alloc(@sizeOf(Reader))
     readerAt(reader).*.at = expanded
-    const value = conditional(reader)
+    readerAt(reader).*.skipping = 0
+    const value = comma(reader)
     if !tokens.isEof(current(reader)) { tokens.errorAt(current(reader), "extra tokens in #if") }
-    return value
+    return asSigned(value)
 }

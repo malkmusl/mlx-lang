@@ -76,10 +76,14 @@ runs"; tools/check_brix_smp.sh with four, check_brix_smp_many.sh with 8,
 and a system told to run two, processors without CPUID's leaf 0xB, 128
 processors on 176 MiB). With 64: 63 trap stacks and blocks (16 MiB),
 seven arenas of the frames (3.5 MiB) and a process table of 142
-(Scheduler.LEAST + PER_PROCESSOR for each further processor; 526 at
-most, std.os.brix.PROCESSES_MOST: what a reader of process_list has room
-for), and beside it a thread table of 1,201 (thread.Threads: 256 and 15
-for each further processor). An idle
+(Scheduler.LEAST + PER_PROCESSOR for each further processor) and one for
+every 4 MiB free at the boot, 240 at most (Scheduler.moreFor: 256
+processes with one processor and 1 GiB, 270 with eight; 766 at most,
+std.os.brix.PROCESSES_MOST: what a reader of process_list has room for),
+and beside it a thread table of 1,201 (thread.Threads: 256 and 15 for
+each further processor) and the first threads of the processes memory
+added. A walk over the processes ends at the highest place in use
+(Scheduler.top), not at the table's end. An idle
 processor, which stays in the kernel, releases each round of its loop's
 arena (Scheduler.switchTo: smp.arenaMark, arenaRelease). Programs learn
 the count from system_info (std.os.processorCount; `nproc`, and `nproc
@@ -285,8 +289,10 @@ are named for what they hold:
     /users/root        the user's home (the shell starts there)
     /temporary         scratch space (init/control, the init's FIFO;
                        logs/NAME.log, the services' output;
-                       screen-picture, the last frame of the program
-                       that left the screen, for the one that takes it)
+                       screen/picture, the last frame of the program
+                       that left the screen, for the one that takes it:
+                       in a directory everyone may take names out of,
+                       which /temporary itself, 01777, is not)
     /volumes           each disk's volume (diskN: brixfs, or ext2
                        read-only) and the brixfs volumes' snapshots
 
@@ -439,6 +445,44 @@ at addresses given back"); projects/brix/tools/placetest maps and
 unmaps 200 TiB with threads and holds a single-threaded program's
 addresses to what they were, with 1, 4, 16 and 64 processors
 (tools/check_brix_places.sh).
+
+A word can say who holds what it guards, and a wait can be ended by
+one thread for another (step 18 of the same plan; kernel/thread.mlx:
+`lend`, `inherit`; native/threads.mlx). The threads that wait on a word
+are woken by priority, the highest first and the longest waiting among
+equals; every thread has the same priority until a program can set one,
+so today that is the order of the waits. memory_wait with the flag owner
+(2) reads the word's low 30 bits as the id of the thread that holds what
+the word guards (bit 31 is the waiters' to set, bit 30 the program's):
+while the wait lasts that thread is served by the caller's priority
+where its own is lower, and so is the thread it waits for in turn, 8
+threads on at most. When the holder ends, the threads that wait for it
+answer owner_gone (status 28). memory_wake with the flag hand over (2)
+releases such a word: the kernel writes the first waiter's id into it,
+with bit 31 while others still wait, before any thread runs again, and
+that thread's wait answers 0 whatever comes between the wake and its
+run; with no waiter the word is set to 0. The other waiters lend to the
+new holder from then on. No thread that comes by takes the lock in
+between. memory_requeue moves waiters in a wake's order, and a moved
+waiter keeps its wait's start and what it lends. With the flag wide (4)
+the word is a u64 compared whole. thread_alert (101) ends another
+thread's wait: the thread that will wait stores a ticket in a word and
+the alert names both; when the word still holds the ticket, a
+memory_wait with the flag alertable (16), or a wait, read or write that
+waits, ends interrupted, and a thread in no such wait keeps the alert
+for its next one, where the word is looked at again. An alert sent with
+an old ticket finds the word changed and does nothing. It is no event:
+no upcall runs. A thread's record says with flag 16 that threads wait
+for a word it holds (`sysinfo threads`: "threads wait for a word it
+holds"). mlxlibc's PTHREAD_PRIO_INHERIT mutexes are such words (its
+plain ones are as before), and its futex requeue is memory_requeue.
+threadtest's cases handover, owner, alert, requeue and wide run with 1,
+2 and 4 processors (tools/check_brix_threads.sh), and the table's order
+and lending on the host (tests/threads/thread_table.mlx). What the
+calls answer, and a hand-over, an alert, events, stops and kills in
+random orders of the kernel's entries on up to 8 processors, are held on
+the host as well, with the kernel's own sources
+(tools/check_brix_waits.sh).
 
 A thread is controlled and looked at with three more calls (96, 97 and
 99; step 11 of the same plan): thread_set gives a thread of the
@@ -615,7 +659,148 @@ A physical page counts who holds it (`Frames.share`, `Frames.free`):
   std) tries copy_file_range first, which on Linux gives reflinks on
   btrfs and XFS. A copy of a 570 KB file costs a few pages instead of
   139.
-- The archive's programs are pages of the boot image until written.
+- The archive's programs are pages of the boot image until written; a
+  packed file's pages are its unpacked chunks' (archive.mlx `Store`),
+  shared the same way by every program that runs, maps or copies it.
+
+## Packed files
+
+The boot archive holds every file of the live system, the large ones
+packed. A packed file is its bytes in chunks of 256 KiB
+(projects/brix/chunks.mlx): a table of little-endian 32-bit words, one
+a chunk, each where that chunk's packed bytes end (counted from the
+table's start), then the chunks, each a zlib stream of its own. So any
+chunk is unpacked without the ones before it, and a damaged one is
+found by its checksum and costs only itself. Packing in chunks costs
+about half a percent of size against one stream (64 MiB of mixed data:
+18,982,590 bytes against 18,900,092) and no time.
+
+The kernel (archive.mlx `Store`) keeps, per packed file, the pages of
+the chunks that were needed so far, under a directory frame of leaf
+frames of frame numbers. A chunk is unpacked where it is first read
+(`Vfs.read`), mapped (node_map), copied (`Vfs.copyRange`) or run (a
+page fault in a program's image), by the thread that needs it:
+
+- **Without the kernel.** The call or fault that finds a chunk missing
+  (`Vfs.wants`, asked by `Descriptors.read`, node_map and the copies;
+  `Process.imagePage`) claims it (`Store.claim`: its pages and one of
+  four unpacking buffers) and ends as a call to make again
+  (`wait.AGAIN`), or as a fault whose access is made again. On the way
+  out to the program (trap.mlx `unpackClaimed`) the processor lets the
+  kernel go, unpacks the chunk into its buffer and its pages, takes
+  the kernel again and publishes the chunk. Every other processor runs
+  the kernel meanwhile; the processor that unpacks is away, its
+  interrupts off, for one chunk (about 11 ms under QEMU's TCG, where
+  the whole of a 400 MiB file took 17 to 20 s), then its timer shares
+  it as before. A second thread that needs the same chunk finds it
+  claimed and comes again; whoever publishes first is kept. A claim
+  whose processor found nothing to run on its way out (the thread
+  that asked ended) and halts is taken back by the next processor
+  that claims: no chunk waits for a processor that sleeps. A call that
+  needs many chunks asks for them the same way before it does anything:
+  a start of a program for those with its headers, the partial pages of
+  its segments and its loader (`Process.wanted`: process_spawn,
+  process_replace, execve), a file cut to a size for the ones before
+  that size, a clone (FICLONE) and a snapshot onto a disk for the whole
+  files (`Vfs.wantsWhole`, `Vfs.wantsTree`). Where the kernel itself
+  needs a chunk after that (a page of a program it prepares for a call)
+  it unpacks that one with the kernel held (`Store.fetch`).
+- **The memory.** When a chunk is published, the pages of the archive
+  that its packed bytes lay in, and no other chunk's that is not
+  unpacked yet, go back to the frames (`Store.reclaim`,
+  `Frames.reclaim`): a file that was read whole costs its size less
+  its packed size (but the table's pages and the page its packed bytes
+  end in), not both. The unpacked chunks stay: they are the file from
+  then on, and nothing is unpacked twice. (Where two records of a
+  damaged archive name the same bytes, `Archive.apart`, the pages of
+  those files stay the archive's: somebody else reads them.)
+- **A program** started from a packed file costs what it touches: its
+  whole pages are regions of kind `IMAGE` (regions.mlx; the file and
+  the page in the region's word), filled from the store at the first
+  touch, the text shared read-only with the store's frames, a writable
+  segment's pages copy-on-write; only a segment's partial first and
+  last pages and its bss are made at the start. fork shares them like
+  any page, and a second start of the program finds its chunks there.
+  (A write to such a page of a segment its ELF says is not to be
+  written is the program's fault. The pages the loader copies, those
+  of a program from any other file among them, are writable whatever
+  the segment says, as they were, and mprotect changes neither: our
+  compilers and mlx-ld put nothing a program or its loader writes,
+  relocations among it, into such a segment.)
+- **A damaged chunk** (its packed bytes do not unpack to its size with
+  its checksum) is marked and said once in the log (`archive: NAME:
+  chunk K is damaged (its packed bytes do not unpack): a read of it
+  fails`): a read gives the bytes before it and then `io_error` (EIO),
+  a mapping of the file fails, a copy that begins at it, a clone and a
+  write are the same error (a file cut before the chunk is whole
+  again), a program that touches it ends by the fault (SIGSEGV), and
+  everything else goes on. No memory for a chunk is the same error for
+  a read, `no_space` for a write, and tried again by the next.
+- A packed file that is written to becomes a file of its own that
+  shares the chunks' pages until they are written (copy on write, as
+  between files; `Vfs.copyUp`): the write is put off the same way
+  until every chunk is unpacked (`Descriptors.write`), so the
+  writer pays for them and nobody else. A file emptied (opened to be
+  written anew) unpacks nothing, one cut to a size what is before it.
+- A file of 4 GiB or more is stored as it is (`chunks.MOST`): the
+  kernel's tables number the pages of a smaller one.
+
+Measured in QEMU (TCG, 2 GiB; a file of 400 MiB that packs into 113
+and a program of 286 MiB that packs into 81 and touches 74 pages of
+itself: projects/brix/tools/chunkprobe reads the file, is that program
+with a blob grafted on as a segment, and times a second program's
+longest wait meanwhile), before the chunks and with them:
+
+| | whole (`BRIXFS02`) | in chunks (`BRIXFS03`) |
+|---|---|---|
+| first byte of the file, one processor | 16,717 ms | 16 ms |
+| first byte of the file, two processors | 19,900 ms | 12 ms |
+| a second program's longest wait while it is read, one processor | 16,720 ms | 46 ms |
+| the same, two processors | 19,898 ms | 8 ms |
+| every byte of the file, two processors | 25,059 ms | 28,777 ms |
+| free memory the read cost | 401 MiB | 287 MiB |
+| the program started, 74 pages touched | 18,764 ms | 1,009 ms |
+| a second program's longest wait at that start | 18,701 ms | 34 ms |
+| free memory that start cost | 287 MiB | 14 MiB |
+| the program started again | 4,750 ms | 34 ms |
+
+(These are of the first version of the chunks; the calls that were
+brought to unpack without the kernel after it were not measured at this
+size again. Every byte of the file took a seventh longer on two
+processors: the chunks' checksums, and a call made twice a chunk.
+Unpacking alone, on the host in the thread's own processor time, takes
+18 to 22 percent longer in chunks than from one stream: 139 ms against
+117 for 48 MiB, 48 against 40 for 16 MiB. On one processor the
+read shares it with the second program from the first chunk on, where
+before that program stood still for the whole unpacking. QEMU's times
+are the host's: with the host busy enough to make QEMU seven times
+slower, the two images one after the other, two processors, gave
+129,202 ms against 79 ms to the first byte, 129,268 ms against 130 ms
+for the second program's longest wait and 151,401 ms against 1,762 ms
+for the program's start, at the same memory. A snapshot of a file of 25
+MiB onto a disk held the kernel for 18,387 ms in one piece before
+`Vfs.wantsTree`, for 90 ms at most with it, four processors; the disk's
+commit after it, which writes the file, holds the kernel as it did.)
+tools/check_brix_unpack.sh holds this in QEMU with a file of 48 MiB
+and a program of 16 MiB: the bytes as on the host, the first byte and
+the second program's wait under a second, the memory; threads and
+branches at the same chunks on four processors, readers and programs
+killed while they unpack; a cut, a clone, a snapshot onto a disk;
+memory out in the middle of a read and of a program; a damaged chunk in
+a file and in a program, and an archive whose records and tables lie.
+And that brix-image makes the same image of the same files twice, on
+the host and run in brixOS, whose files unpack on the host to what they
+were (`chunkprobe extract`), and that `--add` refuses such an archive.
+On the host, in tests/run_std_modules.sh: the format
+(tests/559_brix_chunks_runtime.mlx), the records and what may be given
+back (tests/720_brix_archive_chunks_runtime.mlx), which of a program's
+bytes stay in the file (tests/721_kernel_elf_whole_pages_runtime.mlx);
+and with the kernel's sources over memory a test maps (its view of
+physical memory moved, `kernel_memory` there) `Store` and `Frames`
+themselves, four threads as the processors, damaged and lying files,
+memory out, every frame accounted for
+(tests/722_kernel_archive_store_runtime.mlx), and the file tree's calls
+at a damaged chunk (tests/723_kernel_vfs_packed_files_runtime.mlx).
 
 ## Snapshots
 
@@ -628,7 +813,11 @@ copy is built before anything names it, so a snapshot may go inside its
 source: `snapshot -r / /users/root/before`. Restoring is a snapshot back.
 The tool calls brixOS's own system calls 1000 (SNAPSHOT) and 1001
 (REMOVE_SNAPSHOT), past Linux's numbers. (Hard links inside a tree become
-separate files in its snapshot.)
+separate files in its snapshot.) Each copy is its original's owner's with
+its mode, and a listener node is left out. REMOVE_SNAPSHOT takes out
+whatever tree it is given, so for anyone but root the directory must be
+one they may write and the whole tree theirs; a disk's snapshots are
+root's to make and to take out, and so is mounting a disk.
 
 ## The disks
 
@@ -648,6 +837,24 @@ CRC32s checked) is /devices/diskN with its partitions /devices/diskNpM
 is then no volume); `brixfs partition /devices/disk3 2 1` writes a GPT
 with partitions of those sizes (MiB) on a device or an image (a boot
 later sees them).
+
+Everyone may put files on a volume that has no system on it: its own
+directory is mounted as /temporary is (mode 1777, `Store.settleRoot`),
+since the desktop runs as the person who logged in and not as root.
+In such a directory the kernel lets an entry be removed, renamed or
+replaced by its owner, the directory's owner or root alone
+(`Vfs.mayTake`), and follows a symbolic link only for who made it, or
+for everyone when the directory's owner did (`Vfs.mayFollow`): klogsave
+writes boot.log there as root. A volume whose directory has other bits
+or another owner than `brixfs format` gives it (0755, root) keeps them:
+`chmod 700 /volumes/disk1` closes one. A volume with a system on it is
+root's alone to write on (`install` sees to it), and the machine starts
+only from a system whose /system, /system/programs, flux and /users are
+root's and nobody else's to write; the boot says so when one is not. The
+desktop starts a program found on a volume by its name when it and its
+directory are root's or the user's own. tools/check_brix_volume_rights.sh
+holds all this.
+
 tools/check_brix_disks.sh boots with three disks (a brixfs system, an
 empty one formatted and written in brixOS, an ext2 image). The driver (`VirtioBlock`, virtio.mlx)
 uses the legacy PCI transport (registers in an I/O BAR), one virtqueue in
@@ -689,18 +896,30 @@ an EPYC is the one it is brought up on; QEMU's q35 machine with `-device
 ahci`, `nvme`, `igb` and `qemu-xhci` stands in for it,
 tools/check_brix_q35.sh, check_brix_usb.sh, check_brix_net_igb.sh):
 SATA disks on every AHCI controller (ahci.mlx), NVMe namespaces
-(nvme.mlx), an Intel igb network controller (igb.mlx), USB boot keyboards
+(nvme.mlx), an Intel igb network controller (igb.mlx), USB keyboards
 and mice on every xHCI controller, also behind hubs (usb.mlx: there is no
 PS/2 there). Each wait is a deadline on the clock (clock.Deadline), never
 a count of register reads, which is a blink on one machine and minutes
 on another, and each step that fails says so with what it saw ("ahci:
 port 4: the device stays busy (SSTS ... TFD ...)", "usb: port 3.2: the
-device takes no address (completion code 4)"). A controller is taken
+device takes no address (completion code 4)"). What a controller that
+gave no answer may still write to stays its own: a USB slot's pages go
+back when the controller let go of the slot. A controller is taken
 from the firmware first where it says it holds it (AHCI's BOHC, xHCI's
 USB Legacy Support). A device's registers are mapped by
 `memory.Device.map`: below 511 GiB at the kernel's direct offset, beyond
 (a 64-bit BAR the firmware put high, as OVMF does with the xHCI's) in a
 window of the kernel's own.
+
+An NVMe command that has no answer within 30 seconds ("nvme: a command
+got no answer") may still be finished, and still write its data, later:
+the driver gives the controller nothing more until it was reset ("its
+controller was reset, the disk goes on": that one access failed, as on a
+SATA disk). When the reset does not come about, or the next command has
+no answer either, the disk is taken offline: every access fails at once.
+A namespace whose format has metadata beside its blocks is not driven,
+and the log says so. Before the power goes every NVMe disk's controller
+is told and waited for (system_power, kernel/disk.mlx's shutdown).
 
 The network controller and the USB controllers raise their interrupts as
 messages (MSI, or MSI-X where a controller has only that: `Pci.enableMsi`,
@@ -730,6 +949,91 @@ own in /devices/keyboard (kernel/keysources.mlx): a key held on two goes
 down once and up at its last release, and a keyboard let go of releases
 only the keys no other keyboard holds. What the kernel has to say about
 it afterwards is in its log (/devices/klog), not on the console.
+
+The mouse is /devices/mouse, and what it gives is the kernel's own: one
+stream of records (spec/04-stdlib/os/brix.xml `<PointerRecord>`,
+std.os.brix's `PointerRecord`, declared once in
+std/bootstrap/os/pointer_record.mlx for the kernel and the programs),
+whichever pointing device spoke. A record is sixteen bytes, the lowest
+byte first:
+
+    0   u16  size      16; a reader steps from record to record by it
+    2   u16  buttons   those held: 0x01 left, 0x02 right, 0x04 middle,
+                       0x08 back, 0x10 forward
+    4   i16  dx        to the right, in the device's counts
+    6   i16  dy        down (screen sense)
+    8   i16  wheel     120 a notch; towards the hand (down the page) is
+                       positive
+    10  i16  pan       the wheel sideways, 120 a notch; right is positive
+    12  u32  reserved  0
+
+A read gives whole records only and waits while there are none (one that
+asks for fewer than sixteen bytes is invalid). The kernel keeps 256
+(kernel/pointers.mlx); when the reader falls behind, the two oldest
+become one, their movement and wheels added up with the later one's
+buttons, so the buttons of the last record are always those held. Each
+device is a source of its own there: a button held on two mice is let go
+at its last release, and a mouse pulled out holds nothing.
+
+- **PS/2** (kernel/mouse.mlx, the i8042's auxiliary port by IRQ 12;
+  kernel/ps2port.mlx brings it up, kernel/ps2mouse.mlx decodes). At the
+  boot the kernel asks the mouse
+  for its wheel the way Microsoft's IntelliMouse is asked: the sample
+  rates 200, 100, 80 and its id read (3: a wheel, four bytes a packet),
+  then 200, 200, 80 (4: the wheel and the two buttons at its side, the
+  wheel sideways in the fourth byte's other forms). A mouse that takes
+  neither stays at three bytes and has no wheel. Every wait there is a
+  deadline (50 ms for the controller to take a byte, 100 ms for an
+  answer): a machine without the controller goes on at once, one with
+  nothing on the port after one answer's wait. The data port is the
+  keyboard's too, so the controller's configuration is asked for until
+  two answers agree (a key's code that came in its place is not written
+  back as the configuration), the keyboard's bytes that come in between
+  are kept for the keyboard, and a mouse the firmware left reporting is
+  found whatever its packets hold meanwhile. The port's interrupt is on
+  afterwards also with no mouse on it: a byte that comes from it later
+  is taken out of the controller, where it would hold back the
+  keyboard's. The boot log says what was found:
+  `mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)`,
+  `... 3 buttons, no wheel (it takes no IntelliMouse knock; 3 bytes a
+  packet)`, `mouse: no PS/2 mouse (the auxiliary port does not answer)`,
+  `mouse: no PS/2 controller`. The decoder keeps in step with the
+  packets: a first byte without its bit 3 is dropped, a fourth byte that
+  looks like the next packet's first is taken for it (a byte was lost), a
+  packet begun half a second ago is given up. A packet of a mouse flicked
+  faster than nine bits count (its overflow bits set) says as far as a
+  packet goes and the buttons of the one before.
+- **USB** (kernel/usb.mlx; kernel/hidmouse.mlx reads the report
+  descriptor). A mouse is read by what its report descriptor says, not
+  by the boot protocol's three bytes: X and Y, the wheel (Generic
+  Desktop, Wheel) and the wheel sideways (Consumer, AC Pan) as fields
+  of 1 to 32 bits with a sign wherever they lie, in numbered reports
+  too, and the first five buttons (where reports are numbered, the
+  wheels and the buttons of the report that has X and Y, and another
+  report's for what that one lacks). The log says what was found:
+  `usb: the mouse's reports: number 1, x 16 bits at 32, y 16 bits at 48,
+  wheel 8 bits at 64, no pan, 32 buttons at 0 (5 read)`, and the first
+  four reports follow as bytes (`usb: mouse report, 10 bytes: ...`). A
+  mouse whose descriptor
+  cannot be read, or names no X and Y that move the pointer, is read by
+  the boot protocol (three buttons, no wheel), and the log says that
+  instead. HID's wheel counts up when it is turned away from the hand:
+  the record has the other sign, times 120.
+
+The first turn of a wheel after the boot is a line of the log (`mouse: a
+wheel's first turn: a USB mouse, -120 (120 a notch; towards the hand
+counts up)`, and one for the first turn sideways), so a boot.log from a
+machine says whether the wheel reached the kernel and with which sign.
+A wheel's finer steps are not asked for: the kernel sets no HID
+Resolution Multiplier, so a mouse reports whole notches (120 each).
+tests/570 to 573 and 725 hold the ring, the PS/2 decoder, the descriptor
+reader (against the descriptors of several mice, written out there, and
+thousands made up) and the PS/2 port's bring-up (against an i8042 with a
+keyboard and a mouse written out as a table, tests/support/
+i8042_card.mlx: what a board does that QEMU's does not);
+tools/check_brix_usb.sh reads the records of QEMU's USB mouse and of its
+PS/2 mouse (movement, wheel, the wheel sideways, the buttons at the
+side) from the shell.
 
 The picture's mode is the monitor's own where the firmware can set it:
 the loader (image/efi.mlx) reads what the monitor says of itself (its
@@ -1557,7 +1861,11 @@ the parameter blocks, against Linux's.
 
 What is not there yet: disks served by their interrupts (AHCI, NVMe: a
 command is waited for), USB devices other than boot keyboards, mice and
-hubs.
+hubs; of pointing devices, those that say where the pointer is instead
+of how far it went (touchpads, tablets, touch screens), a wheel's finer
+steps (HID's Resolution Multiplier) and a PS/2 mouse plugged in after
+the boot (it is asked for its wheel, and told to report, at the boot
+only).
 
 (The font's glyphs were a `const` array, a value built where it was
 used: each row of each character drawn built all 1520 bytes of it in the
@@ -2192,7 +2500,7 @@ system (frames the processor maps), maps it into its own address space
 of the card, and submits streams: the kernel copies every stream into
 its own pages, checks each packet on that copy (only those a compute
 stream of our driver has; what was checked is what runs), and runs the
-copy on compute ring 0 in the program's address space; a fence says
+copy on compute ring 0 (or on the graphics ring: below) in the program's address space; a fence says
 when it is done. A process may have 4 contexts, 64 fences and 256
 mappings; the seven address spaces bound the contexts in all. A fault
 in a program's address space, a privileged register or instruction (told
@@ -2256,7 +2564,20 @@ of std.gpu's kernels are the processor's on the card, word for word, in
 comparison differ"). Its lines go into the kernel's log too.
 `gpucheck words` shows every word that differs. tests/524 runs its work
 on the host's card; tools/check_brix_vulkan.sh runs it in QEMU, where
-there is no card.
+there is no card. `gpucheck graphics` is the same for the graphics ring
+("Programs' work on the graphics ring", below) and is what to run before
+any program that draws there: a clear, a triangle of three colours, a
+fan, a texture by its nearest texels and one filtered, depth and stencil,
+each 256 by 256 pixels, drawn by our driver as a program draws, read back
+and held against the processor's pixel for pixel. A line each, the sum
+("gpucheck graphics: 7 of 7 pictures are the processor's on the card,
+pixel for pixel, in 61 ms (clear ok, triangle ok, ...)") and the wrong
+ones in the kernel's log too, with how many pixels differ, the rectangle
+they lie in and the first of them ("gpucheck graphics: triangle: NOT the
+processor's: 512 of 65536 pixels differ, all between (32, 0) and (63,
+255); the first, (32, 40), is 0x..., the processor's 0x..."). Every
+picture opens the card anew, so one that hangs costs itself only.
+tests/864 runs it over the kernel's own code on the host's card.
 A window whose upload buffer cannot be made fails its frame with
 that reason ("renderer: no memory in Vulkan for a window's upload
 buffer; composing on the processor from now on") instead of being left
@@ -2266,14 +2587,21 @@ memory at this boot (16588800 bytes cleared by DMA_DATA in compute ring
 0 itself, fence 3) was seen done 10 ms after it was given"): the fill is
 the kernel's own DMA_DATA at the ring's level, which no stage runs, and
 a ring that hangs before it passed that fence gets a second line saying
-so. A process has 255 handles (as many as a handle's slot byte names):
+so. A process has 4,095 handles (as many as the twelve bits of a
+handle's slot name; docs/internals/threads/SMART-THREADS.md, step K6):
 a program on the card holds one for its context, each fence and each
 block of memory, the compositor's renderer 26 at its first frame and one
 more a window; and one address region for each mapping (regions.mlx:
 32,768 at most). The table's size costs a process nothing it does not
-use: it keeps the highest slot it has used, and beginning, branching and
-ending a process go over the slots up to there (tools/check_brix_costs.sh
-holds a spawn and a branch at what they cost with 64 slots, and below). A call on a context that is refused other than a submit
+use: its first 64 slots are in the process's record and the rest in
+frames of 64 slots, a frame made when one of its slots is first wanted
+and given back when the process ends (files.mlx's Descriptors); it keeps
+the highest slot it has used, and beginning, branching and ending a
+process go over the slots up to there (tools/check_brix_costs.sh
+holds a spawn and a branch at what they cost with 64 slots, and below;
+tools/check_brix_handles.sh fills the table, closes it in every order,
+branches, spawns and waits with handles all over it, through the Linux
+layer's descriptors and std's files too). A call on a context that is refused other than a submit
 (gpu_memory, gpu_map, gpu_fence, also when no handle is left for what
 was made) and a refused mapping for the processor are said in the
 kernel's log with their status and, where the kernel knows it, the limit
@@ -2283,10 +2611,80 @@ status 21: no handle left in the process's table"), a few a context. So the kern
 and if not, why not. (A submit the kernel answers busy the driver asks
 again, for five seconds at the most: busy is the card not having run
 enough of the earlier work, not a failure.) A ring that does not move for 10 seconds
-is left down until the next boot, said in one line ("gpu: compute ring 0
-has not moved for 10 s ...: it stays down until the next boot; ..."):
-Linux's way back for it writes words whose reach on the display its
-sources do not say.
+has the shaders of the submit it stands in ended first, by the number of
+that context's address space ("gpu: compute ring 0 has stood still for
+10001 ms (...) in the work of context 1 (process 57): its waves are
+ended, nobody else's"; as Linux's soft recovery does it), which loses
+that context alone when the ring goes on ("gpu: compute ring 0 goes on,
+...") and else, half a second later, is left down until the next boot,
+said in one line ("gpu: compute ring 0 has not moved for 10 s ...: it
+stays down until the next boot; ..."): Linux's further way back for it
+writes words whose reach on the display its sources do not say.
+
+#### Programs' work on the graphics ring
+
+A program that draws (Voyager's pages, through ANGLE and our Vulkan
+driver) submits to the card's graphics ring, beside the desktop's compute
+ring 0. The kernel offers it once at a boot, after compute ring 0 is
+served, and says so or why not in one line: "gpu: programs' work on the
+graphics ring: the kernel's first work in an address space there ran in
+14 us; each submit begins from the clear state, and compute unit 8 of
+every shader array is kept from its draws", or "...: not at this boot,
+/system/settings/graphics-ring says off" (the switch, below), "..., the ring's own start did not pass or it takes no
+work" (step G5), "..., the kernel's first work in an address space there
+did not end; its processor is halted (...)" (or did not write its word).
+The card's record then says one graphics ring or none, and our driver has
+a graphics queue or none: a program without one draws on the processor.
+
+THE SWITCH is /system/settings/graphics-ring: with the word `off` in it
+programs do not get the ring; without the file, or with any other word,
+they may have it. It counts at once, for the programs that open the card
+after it ("gpu: /system/settings/graphics-ring says off: programs that
+open the card from here on have no graphics ring, those that draw go on
+until they end"), and at the next boot where the file is still there: on a
+system installed on a disk. One started from a stick has the image's
+settings again at each start. As root (`priv` for a shell of root's):
+
+    echo off > /system/settings/graphics-ring
+
+What a program's stream may hold is gpu_stream.mlx: every packet, every
+register and every bit of each that our driver writes, held against
+Linux's register headers and Mesa's radv, and nothing else. The kernel
+judges each word as it copies it and runs the copy, refuses the submit
+with the packet and the register in its line, and puts the state every
+program begins from in front of it (CONTEXT_CONTROL, CLEAR_STATE, the
+shader and configuration registers a program may set), so that nothing of
+the program before shows. One compute unit of every shader array stays
+free of draws: the desktop's dispatches find room beside a draw that
+takes all it can. The order is the desktop's first: a draw goes to the
+ring once the display's compute work given before it is done, three draws
+in flight at the most, each program in its turn, a program's own work in
+the order it gave it over both rings.
+
+A draw that never ends costs the program that drew it, and nobody else:
+after 5 seconds (2 while the desktop's work stands as well) the watchdog
+ends the waves of that context's address space ("gpu: the graphics ring
+has stood still for 5000 ms (...) in the work of context 3 (process 57):
+its waves are ended, nobody else's"), the context is lost ("...: its
+draws did not end"; the driver tells the program VK_ERROR_DEVICE_LOST) and
+the ring goes on. When it does not, its processor is halted and the ring
+stays down until the next boot, with every context that had draws on it
+lost, and the desktop's ring lives on ("gpu: the graphics ring has not
+moved for 5500 ms (...): its processor is halted and it stays down until
+the next boot; compute ring 0 and the desktop's work on it go on,
+programs draw without it"). WHAT THE KERNEL CANNOT PROMISE: both rings
+share one graphics block. A hang of a part they share (the shaders'
+sequencer, L2, the memory controller) that ending the waves does not
+cure stops compute ring 0 too; its own watchdog then leaves it down ten
+seconds later and the desktop goes on composed by the processor. The
+block's reset that would bring it back is not used: it stops every
+compute queue, and its reach on the display is not in the sources read.
+
+`gpucheck graphics` draws on it and holds every pixel (above). tests/860
+(the streams), 861 (the ring beside compute ring 0), 862 (hangs), 863
+(the offer) and 864 (gpucheck graphics over the driver and the kernel)
+hold all of it on a card that is a table; what the machine's card does
+only the machine shows.
 
 The card says what it does in the record programs already read. At a
 boot that serves the calls, a read of /devices/gpu0 gives, after the 136
@@ -2331,23 +2729,84 @@ context's end says its sums in the log ("gpu: context 0 (process 41)'s
 submits: 812 seen done, they waited 240 ms before the card began them
 (1900 us the longest) and the card ran them 5300 ms (9100 us the
 longest)"), the way down the boot's ("gpu: all programs' submits at this
-boot: ..."). While the process that has the display (the compositor: the one
+boot: ...").
+
+What the card did over time is in the log as well, for a log that is
+read afterwards (boot.log): while the card works the timer's tick says a
+line every ten seconds, of the submits seen done since the line before
+(gpu_work.mlx, THE LOG'S PERIODS):
+
+    gpu: work, 10 s to 734 s: 813 submits seen done (the display's 560),
+    the ring at work 9120 ms; the display's waited 1310 ms (4100 us the
+    longest) and ran 7940 ms (31000 us the longest); the others' waited
+    820 ms (32000 us the longest) and ran 410 ms (3900 us the longest);
+    the order budget, 201 of the others' behind work in flight; engine
+    1340 MHz, memory 300 MHz; 52 C
+
+(one line in the log, the figures here made up). The first two numbers
+are the period's length and the uptime at its end, so the submits over
+the length are the submits a second, and the ring's time over it the
+load. A submit that waited long and ran short stood behind others' work;
+one that ran long is the program's own. The clocks are the ones the
+kernel keeps for the record, the temperature the watch's last reading;
+one that is not known is left out, and so are the waits and runs of a
+group that had no submit done. The order is the ring's (below): "the
+order one" after `gpuclock order one`, "no order" while the display's
+process has no context. No register is read for the line and it goes to
+the log alone, not to the serial line. A period in which no submit was
+seen done says nothing. The log keeps the first 256 KiB of a boot, so
+after 180 lines (half an hour of work) one a minute is said, and after 60
+of those one in ten minutes.
+
+While the process that has the display (the compositor: the one
 that mapped the display's pixels last) has a context on the card, the
 kernel orders the ring's work (gpu_work.mlx, THE RING'S ORDER): that
-process's submits go to the ring at once; the others' go while nothing is
-in flight, one at a time and each context in its turn (the one given the
-ring longest ago first), so the compositor's next submit has one submit of
-another's in front of it at the most; after four of its submits that went
-in front of waiting work one of the others goes first. A submit that
+process's submits go to the ring at once; a submit of another process
+goes at once while nothing is in flight, and each of the other contexts
+in its turn (the one given the ring longest ago first, its turn never
+passed over); after four of the compositor's submits that went in front
+of waiting work one of the others goes first. Behind work in flight
+another's submit goes by a budget, which is for programs whose submits
+are short: the kernel keeps for each context how long the card ran its
+last two submits at the most (from the look that saw one begun to the
+look that saw it done; where no look saw the beginning, all the time it
+can have run) and takes the next one to run the longer of the two; it
+goes while fewer than three of the others' are in flight and they and it
+are taken to run 4 ms of the card's time together at the most. A context
+none of whose submits was seen done yet, one whose submits run longer
+than the budget, and anything beside such a submit wait for the empty
+ring. So the compositor's next submit has in front of it one submit of
+another's, however long, or up to three that are taken to run 4 ms
+together; with a compositor that draws frame after frame, three programs
+whose frames take the card a millisecond each have the compositor's rate
+each (on the model's clock, the compositor's frame 16 ms: 51 frames a
+second each with the compositor at 52, where one at a time gave each 19
+with the compositor at 58), and programs whose frames are long are
+ordered as before. The figure is a guess from what was: a submit that
+runs longer than its context's did holds the compositor's next one back
+once, and its context goes alone until two of its submits were short
+again. The budget is a switch while the system runs: `gpuclock order
+one` at the serial console's shell lets the others' submits go one at a
+time only (the order before there was a budget, to compare on the real
+machine without a restart), `gpuclock order budget` is a boot's order
+again (system_graphics' what 11 and 12; for user 0 and the first
+process); nothing of the card is written for either, the log has one
+line ("gpu: the ring's order: the others' submits one at a time from
+here (asked for while the system runs); ..."), and `gpuclock show` says
+the order. A submit that
 waits is given at the next look at the ring, which is the card's
 interrupt for the work before it. The log says once when that begins
 ("gpu: the ring's order is the kernel's from here: process 41 has the
-display and works on the card; ...") and on the way down what it did
-("gpu: the ring's order at this boot: 5120 submits waited for their turn,
-310 of the display's went in front of waiting work, 0 dropped with their
-contexts"); the record's pending and flying say how many submits are not
-done and how many of them are on the ring. While the compositor does not
-work on the card, submits go to the ring as they come, as before. A
+display and works on the card; its submits go to compute ring 0 first,
+the others' up to 3 in flight while they are taken to run 4 ms together
+at the most (else one at a time), each context in its turn") and on the
+way down what it did ("gpu: the ring's order at this boot: 5120 submits
+waited for their turn, 310 of the display's went in front of waiting
+work, 2900 of the others' went to the ring behind work in flight, 0
+dropped with their contexts"); the record's pending and flying say how
+many submits are not done and how many of them are on the ring. While
+the compositor does not work on the card, submits go to the ring as they
+come, as before. A
 submit that waits while the ring takes no work for the card's heat is
 kept thirty seconds; a card still too warm then loses the contexts that
 wait ("... lost: its work waited for a card too warm to take it"), so
@@ -2478,7 +2937,10 @@ node to the session's person (node_own). The login does that: sentinel
 gives every display's node to the person whose session (or to the
 greeter's account, whose greeter) it starts, before that program takes
 its identity (projects/desktop/login/native.mlx, `giveDisplays`), so the
-person before keeps nothing of it. Nobody else.
+person before keeps nothing of it. Nobody else. The keyboard and the
+mouse go the same way (`giveInput`), and those two nobody but their
+node's user and root can open at all (mode 0600): what is typed there is
+a password now and then.
 
 From a shell, as root, that is the image's tool `display`:
 
@@ -3147,7 +3609,11 @@ tools/update_ca_certificates.sh from Mozilla's certdata.txt;
 projects/brix/settings/certificates names the NSS release and lists
 each root with its fingerprint) and the certificate must be
 api.github.com's; nothing in
-the program switches that off, and a redirect is never followed. The
+the program switches that off, and a redirect is never followed. An
+intermediate certificate a server leaves out is not fetched either
+(std.http.client's sessions fetch one from the http:// address the
+certificate names, docs/reference/stdlib.md, "Issuers a server left
+out"; logpush sets `fetchIssuers` off, and speaks to GitHub alone). The
 key of the TLS connection is made of the kernel's random numbers
 (kernel/random.mlx: ChaCha20 under a key from the processor's own
 source, RDSEED or RDRAND; system_info says whether the processor had
@@ -3284,13 +3750,15 @@ The pieces:
   DPL 3 as on Linux: a program's int3 is the fault event with vector 3,
   SIGTRAP, not a general protection fault). Then
   the kernel's segments (at 2 MiB) and the archive of files
-  (`BRIXFS02`: name, offset, size and packed bytes; `NAME=FILE` and
+  (`BRIXFS03`: name, offset, size and packed bytes; `NAME=FILE` and
   `DIRECTORY/` arguments, sorted by name), up to the kernel's arena at
-  112 MiB. A file of 64 KiB or more is packed (raw deflate, std.flate at
-  level 6) where that saves an eighth of it, but for firmware/ and
-  settings/, which the kernel takes in place at its start; the kernel
-  unpacks a packed file into pages of its own where it is first read or
-  mapped (vfs.mlx `unpackUp`, archive.mlx `Unpacker`). An archive larger
+  112 MiB. A file of 64 KiB or more is packed where that saves an eighth
+  of it, but for firmware/ and settings/, which the kernel takes in
+  place at its start: in chunks of 256 KiB, each packed on its own (a
+  zlib stream, std.flate at level 6, with its checksum), behind a table
+  of where each chunk's packed bytes end (projects/brix/chunks.mlx, the
+  one description brix-image and the kernel share; "Packed files"
+  below). The kernel never unpacks a packed file as a whole. An archive larger
   than the room below the arena (one with Voyager.app in it) lies beyond
   the kernel's part: from 144 MiB (`Memory.FREE`) on in the Multiboot
   image, after a hole of the file; where the firmware loaded the file
@@ -3300,8 +3768,9 @@ The pieces:
   maps). That may be beyond the first GiB, the only one the boot tables
   map: the kernel maps all of memory first, before anything reads the
   archive, and keeps the archive's pages out of the frames it hands out.
-  A packed file whose unpacking fails (no memory, damaged bytes) stays
-  the archive's, its pages given back, and the log says why.
+  A file an older brix-image packed in one piece (`BRIXFS02`) is not
+  read by this kernel (the log says so); `brix-image --add` to such an
+  image packs it again in chunks.
 - **The kernel** (projects/brix/kernel), Mlx without std (but
   std.flate, for the archive's packed files), written as
   types that hold their functions and constants (`Space.map`,
@@ -3336,9 +3805,11 @@ The pieces:
     chdir, mkdir, rmdir, unlink, rename, link, truncate, chmod, utimensat,
     statfs, getdents64, copy_file_range; `Compat`, Linux's paths onto
     brixOS's; /proc/self/exe (a shell runs scripts by it).
-  - archive.mlx, elf.mlx: the boot archive's files; a static ELF
-    program in any file of the file system, its segments copied into an
-    address space.
+  - archive.mlx, elf.mlx: the boot archive's files, and `Store`, the
+    unpacked chunks of its packed files ("Packed files" below); a
+    static ELF program in any file of the file system, its segments
+    copied into an address space (a packed file's: left where they are
+    until touched, process.mlx `imagePage`).
   - process.mlx: `Process`: a program from the archive (a static ELF, as
     mlx4 and mlx-ld write them) in its own `Space`, its stack (argv,
     envp, auxv) and break, its mappings as regions (regions.mlx:
@@ -3451,7 +3922,7 @@ The pieces:
     the first process (impulse, or flux without it), started again
     (every other process ending) when it exits or faults; power.mlx:
     system_power (the volumes committed, the other processors stopped,
-    then halt, power off or restart); acpi.mlx: the firmware's tables
+    the NVMe disks told, then halt, power off or restart); acpi.mlx: the firmware's tables
     read (never run), for smp.mlx's processors and for the system's end.
 
 The machine is powered off by ACPI's soft off (S5): the sleep type the
@@ -3528,12 +3999,19 @@ each with a serial number never used again, which its mappings
 record), files mapped (node_map: the
 file's own pages, copy on write, so every view and the file share them
 until one writes), groups (group_join; a group
-handle in front of the session, an event to all of it). Native programs
+handle in front of the session, an event to all of it; process_group,
+call 110, gives a handle to the group a process is in, to hand on: a
+service starts a command in the job of whoever asked it, which is how
+priv works). Native programs
 see brixOS's own layout (/temporary; /tmp is the Linux layer's).
 std.os.brix for programs; projects/brix/tools/native, events, objects
 and kinds show them (tools/check_brix.sh compares their lines). A handle names a slot of the process's table and
-the generation the slot had ((generation << 8) | (slot + 1)): a handle
-kept past a close stays invalid when the slot is used again. The Linux
+the generation the slot had ((generation << 12) | (slot + 1), which the
+kernel alone makes; a program that wants a handle's slot asks
+std.os.brix's slotOf): a handle
+kept past a close stays invalid when the slot is used again (until the
+slot has been closed 1,048,575 times more: the generation's twenty bits
+count from 1 again). The Linux
 layer's descriptors are the slots' numbers, its view of the same table
 (handle_of_descriptor gives a descriptor's handle while std moves over).
 The core answers in its own Status (status.mlx); the Linux layer turns
@@ -3848,9 +4326,10 @@ each a platform file the compiler picks for `--target=x86_64-brixos`:
   damage), the keyboard (/devices/keyboard: every keyboard's scancodes,
   PS/2 and USB as one, as evdev key codes, Pause as KEY_PAUSE:
   compositor/scancodes.mlx; the modifiers followed from the keys, no
-  keymap sent) and the mouse (/devices/mouse: kernel/mouse.mlx, the PS/2
-  auxiliary port by IRQ 12, three bytes a packet, the first with bit 3
-  set: the buttons and the motion, as wl_pointer events). No logind, no
+  keymap sent) and the mouse (/devices/mouse: the kernel's records of
+  every pointing device, PS/2 and USB as one: the five buttons, the
+  motion and the wheel, both ways, as wl_pointer events; a notch of the
+  wheel is 15 pixels of wl_pointer.axis, as on Linux). No logind, no
   DRM, no Vulkan, no Xwayland there.
 - **std.terminal.pty** opens the terminal's shell on a session pair
   (spec calls 48 and 49) and spawns it natively with roles; std.ui's
@@ -3886,7 +4365,10 @@ tools/check_brix_desktop.sh boots the image, sees the compositor take
 the screen after the splash with the keymap and the helpers' layers,
 opens the terminal with Alt+Enter (its window on the display, the blue
 of its title bar counted), types a command through the compositor into
-its shell (a file read back from the serial shell), moves the mouse
+its shell (a file read back from the serial shell), turns the mouse's
+wheel over the terminal (ten notches up show its history, ten down the
+end again: the text on the display counted, and the compositor's `axis:
+wheel` lines), moves the mouse
 through QEMU's monitor (the cursor's white counted right of the window),
 clicks the dock's apps button (the launcher comes up), starts the
 settings app on its Network page (`control network`: what the kernel
@@ -3959,6 +4441,15 @@ desktop's frames a second while the compositor composes on the card)
 above a table of the processes that hold a context, the busiest first:
 each one's share of the card's time as a bar, the memory it holds of both
 kinds, its submits a second, and "lost" where a context of its was lost.
+Under the cards two lines say the last minute in figures, each with the
+lowest, the mean and the highest of its up to sixty seconds: the load and
+the submits a second ("Last 60 s, lowest / mean / highest: load 20 / 24 /
+28 %, submits 70 / 70 / 70 a second"), then how long the card ran a
+submit of the display's and how long one of the other programs' waited
+(each second's mean per submit; the mean between them that of all the
+minute's submits), and the longest run since the start (the kernel keeps
+that one for the boot, not for the minute, and the line says so). One
+photo of the tab taken after a scene has the whole scene in it.
 Under the submits' card stands what the card did with them ("running 41
 %, each waited 0.29 ms and ran 6.8 ms": the part of the time the card
 ran submits, and the mean wait and run of those done since the last
@@ -4013,10 +4504,42 @@ directory (/system/programs) is looked for on the mounted volumes, as
 /volumes/VOLUME/PROGRAM/PROGRAM, the layout of a self-contained
 program's disk (tools/brix_voyager_disk.sh's voyager/voyager, for the
 lean image or one built without WebKit's tree). Voyager wants memory:
-one at its start page took 1.4 GiB in QEMU, the 656 MiB the kernel
-unpacks the program into where it first starts among them, and the
-loader copies its segments (tools/brix_voyager_shots.sh gives QEMU 6
-GiB).
+one at its start page took 1.4 GiB in QEMU when the kernel unpacked
+the whole program (656 MiB) where it first started and the loader
+copied its segments; now the kernel unpacks the chunks of it that are
+touched and the program's pages are those ("Packed files" above), a
+figure that is to be measured again (tools/brix_voyager_shots.sh gives
+QEMU 6 GiB).
+
+**Only apps that can be started are offered.** The lean image has
+Voyager.app with its name and icon and no program; the launcher used to
+list it, and choosing it did nothing. Where a command's program is
+started from is asked in one place, apps.mlx's `programPlace` (a path;
+a name in PATH; else on a volume), which the start itself uses (`direct`)
+and the question before a start as well (`runnable`, and `startable` for
+an app: the same function, `startFor`, gives `launch` its command). Each
+entry carries the answer (`App.startable`, set by `look`): the launcher
+lists the apps that have it, the dock's first pins and "Open With" take
+only those, and a file's chosen app that cannot be started counts as
+none (the user is asked). The entry itself stays, so a window is still
+named by it and a pin is kept (drawn faint while its program is away).
+The answer is asked again when the launcher is shown, when "Open With"
+opens, and when an application directory or the set of volumes changes
+(`signature` counts /volumes's names on brixOS; the launcher looks every
+fifteen seconds while it is not shown, the dock every second, and the
+dock asks every five seconds whether its apps' programs are there). A start
+that finds no program all the same (it went after the last look) starts
+nothing and says so: the launcher keeps open with "Late cannot be
+started: its program late was not found" under its search field, the
+dock writes "Late cannot be started" above the icon for four seconds,
+Polaris puts it in its status bar, and the launcher and the dock write
+a line to the log ("launch: cannot start Late (late): no program
+late"). tools/check_brix_apps.sh has Voyager.app without its program
+(left out) and an app whose program comes on a disk formatted while the
+desktop runs, goes and comes back; tests/run_desktop_apps.sh asks the
+same of apps.mlx on the host. Which places are searched is as before; a
+program on a volume is still started because its name matches a listed
+app, whoever put it there.
 
 **Default apps.** brixOS has no xdg-open; a file opens with the app its
 extension has (projects/desktop/shared/defaults.mlx). No list of kinds
@@ -4088,6 +4611,90 @@ in sentinel's place (still locked, the card says so) and the right one
 (the desktop is back), has another user ask with the right password
 (refused), has a locker die without unlocking (still locked; Super+L
 starts umbra again) and finds neither password in a log.
+
+## priv: one command as root
+
+The desktop runs as the user `brix`. `priv` (projects/brix/priv) runs one
+command as root for whoever the system's settings allow it to; no program
+is set-uid, and it exists on brixOS alone:
+
+    priv COMMAND [ARGUMENT ...]      as root
+    priv -u USER COMMAND ...         as another account
+    priv                             a shell as root (priv -s says the same;
+                                     -u USER: as that account)
+    priv -n COMMAND ...              never asks for a password: fails instead
+    priv -k                          forgets the passwords given
+
+The command has the caller's input, output, errors, terminal and working
+directory and is part of the job the shell made of priv: Ctrl-C, Ctrl-Z,
+`fg`, `bg` and a window's size reach it as any command, full screen
+programs work, the window's end is its end too. priv ends as it ended,
+with its exit status or by the event that ended it (1: not allowed, 126
+and 127: not run, as a shell says them). Its environment is new: PATH of
+the system, HOME, USER and SHELL of the account, and of the caller's only
+TERM and the language (LANG, LANGUAGE, LC_...), when they are plain words.
+
+Who may is in **/system/settings/privileges** (projects/brix/settings/
+privileges in the image), a rule a line:
+
+    user NAME | group NAME  [as ACCOUNT] [command /FULL/PATH] [no-password]
+
+A rule permits; what none permits is refused. `as` narrows it to one
+account, `command` to one program (whatever its arguments: a program that
+starts others, a shell or an editor, is no limit). A damaged line permits
+nothing and is noted in the kernel's log; nor does the file permit
+anything when anybody but root may write it. The image permits the
+members of the group `admin` (/system/settings/groups: brix), with their
+password. A change holds from the next request on.
+
+How it works: the service **privd** (service.mlx, priv.service; root)
+listens on /system/services/priv, a directory that is root's alone, so
+nobody else can listen there. priv is a program without any right of its
+own. It sends what is to run with handles to its input, output, errors,
+terminal, directory and group (wire.mlx). privd takes who asks from the
+kernel (channel_peer: the user and group of the process at the other
+end), never from the message, and has priv ask for the caller's own
+password; priv sends it only after channel_peer has said that the far end
+is user 0. It is checked against /system/settings/shadow by sentinel's own
+code (projects/desktop/login/authentication.mlx) and wiped on both sides.
+privd's child joins the caller's group, takes the account's identity and
+gives way to the command (command.mlx). A wrong password costs its user
+two seconds and nobody else any time, the third one ends the request;
+eight requests a user and sixteen in all can be open at once.
+
+A right password holds for five minutes for the same user at the same
+terminal. The terminal is the kernel's number of the session handle that
+came with the request (node_info; no two terminals of a boot have the
+same), and it holds only for a session pair, a window of the terminal or
+of mlx-console: the serial line is the machine's, whoever logs in on it,
+so there the password is asked each time.
+
+Every use and every refusal is a line in the kernel's log (system_note;
+`cat /devices/klog`) and in /temporary/logs/priv.log: who, which program,
+as whom, allowed or not; never the arguments, which may hold secrets. Of
+one user's refusals eight a minute have a line each.
+
+Not kept from the caller: the umask (022) and variables a window program
+needs (WAYLAND_DISPLAY, XDG_RUNTIME_DIR), so priv starts no window
+programs. The kernel knows one group for a process, so the command is in
+its account's own group alone. What another process sends to priv (`kill`)
+goes on to the command itself, not to what that has started.
+
+tools/check_brix_priv.sh boots a small image and types at its serial
+shell, as brix, as a user in no group and as one with a single command:
+the right and the wrong password, the exit status, pipes, Ctrl-C, Ctrl-Z
+and fg, the environment, a false service (told nothing), the log, and
+that the password is nowhere on the line; projects/brix/tools/privtest
+does there what needs terminals of its own (the five minutes, a changed
+size, a window's end), and, as a user in no rule, what would end the
+service or take its place, take out the rules or the logs' directory, or
+read what is typed (each refused).
+
+What it does not hold against: a program of the caller's own user, which
+can draw the same question, read that user's keyboard and use the five
+minutes on a terminal it has a handle to, as with sudo; and the system's
+tables, which have no share for each user (32 channels, 7 session pairs):
+who takes them all keeps priv, and everything else, from working.
 
 ## Next
 

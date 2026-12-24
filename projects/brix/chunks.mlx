@@ -1,0 +1,130 @@
+// A packed file of the boot archive ("BRIXFS03"): its bytes in chunks of
+// CHUNK (256 KiB; the last one what is left), each packed on its own, so
+// that the kernel unpacks only the chunks that are read or run, each
+// where it is first needed, and no use of a large file (a web browser's
+// program: 656 MiB) waits for all of it.
+//
+// The stored bytes of a packed file of `size` bytes:
+//
+//   a table     count(size) words of four bytes (little endian): where
+//               each chunk's packed bytes end, counted from the table's
+//               start (the first chunk begins after the table, every
+//               other where the one before it ends; the last ends with
+//               the stored bytes)
+//   the chunks  one after the other, each a zlib stream (RFC 1950:
+//               deflate, RFC 1951, then the Adler-32 of the chunk's
+//               bytes): a chunk whose packed bytes are damaged does not
+//               unpack, and no other chunk is the worse for it
+//
+// What brix-image writes (projects/brix/image), what the kernel reads
+// (projects/brix/kernel/archive.mlx) and what tests/559_brix_chunks_runtime.mlx
+// tries on the host. No std but std.flate; the memory is the caller's.
+const flate = @import("std.flate")
+
+pub const Allocator = flate.Allocator
+
+pub const CHUNK: usize = 262144
+// A table's word.
+pub const WORD: usize = 4
+// A packed file is smaller than this: the kernel numbers its pages in
+// tables for 4 GiB (kernel/archive.mlx's Store), and a table's words are
+// 32 bits. A larger one is stored as it is.
+pub const MOST: usize = 0x100000000
+
+// Whether a file of `size` bytes can be packed (there is something to,
+// and it is not too large).
+pub fn fits(size: usize) -> bool { return size != 0 && size < MOST }
+
+// How many chunks a file of `size` bytes has.
+pub fn count(size: usize) -> usize { return (size + CHUNK - 1) / CHUNK }
+
+// How many bytes chunk `k` of a file of `size` bytes unpacks to.
+pub fn chunkSize(size: usize, k: usize) -> usize {
+    const from = k * CHUNK
+    return if size - from > CHUNK { CHUNK } else { size - from }
+}
+
+pub fn tableSize(size: usize) -> usize { return count(size) * WORD }
+
+fn word(stored: [*]const u8, k: usize) -> usize {
+    const at = k * WORD
+    return @intCast(usize, stored[at]) | (@intCast(usize, stored[at + 1]) << 8) | (@intCast(usize, stored[at + 2]) << 16) | (@intCast(usize, stored[at + 3]) << 24)
+}
+
+// Where chunk `k`'s packed bytes begin and end in the stored bytes of a
+// file of `size` bytes.
+pub fn start(stored: [*]const u8, size: usize, k: usize) -> usize { return if k == 0 { tableSize(size) } else { word(stored, k - 1) } }
+
+pub fn end(stored: [*]const u8, k: usize) -> usize { return word(stored, k) }
+
+// Whether the table of a file of `size` bytes stored in `length` bytes
+// is one: every chunk some bytes after the one before, the last ending
+// with the stored bytes. (What a reader checks once, before it takes a
+// chunk's place from the table.)
+pub fn valid(stored: [*]const u8, length: usize, size: usize) -> bool {
+    if !fits(size) || length < tableSize(size) { return false }
+    const chunks = count(size)
+    var before = tableSize(size)
+    var k: usize = 0
+    while k < chunks {
+        const to = word(stored, k)
+        if to <= before || to > length { return false }
+        before = to
+        k += 1
+    }
+    return before == length
+}
+
+// Chunk `k` of the file of `size` bytes stored at `stored` (a valid
+// table) unpacked into `into` (chunkSize(size, k) bytes): false when its
+// packed bytes are damaged (no zlib stream, another length, a wrong
+// Adler-32), `into` then holding whatever was made. All at once, no
+// memory but 8 KiB of the stack (flate.decompress).
+pub fn unpack(stored: [*]const u8, size: usize, k: usize, into: [*]u8) -> bool {
+    const from = start(stored, size, k)
+    const to = end(stored, k)
+    const wanted = chunkSize(size, k)
+    const made = flate.decompress(unsafe { @ptrFromInt([*]const u8, @intFromPtr(stored) + from) }, to - from, into, wanted, flate.Format.zlib)
+    return made == wanted
+}
+
+// The most a file of `size` bytes packs into.
+pub fn bound(size: usize) -> usize {
+    var total = tableSize(size)
+    const chunks = count(size)
+    if chunks == 0 { return total }
+    total += (chunks - 1) * flate.compressBound(CHUNK, flate.Format.zlib)
+    return total + flate.compressBound(chunkSize(size, chunks - 1), flate.Format.zlib)
+}
+
+fn putWord(stored: [*]u8, k: usize, value: usize) -> void {
+    const at = k * WORD
+    stored[at] = @intCast(u8, value & 0xFF)
+    stored[at + 1] = @intCast(u8, (value >> 8) & 0xFF)
+    stored[at + 2] = @intCast(u8, (value >> 16) & 0xFF)
+    stored[at + 3] = @intCast(u8, (value >> 24) & 0xFF)
+}
+
+// The `size` bytes at `input` packed into `output` (`capacity` bytes:
+// bound(size) always holds them) at `level` (zlib's, 0 to 9): the stored
+// bytes' length; 0 when they do not fit, the compressor's memory (from
+// `allocator`) is out, or the file cannot be packed (fits). The same
+// bytes for the same input and level, whoever packs them.
+pub fn pack(input: [*]const u8, size: usize, output: [*]u8, capacity: usize, level: i32, allocator: Allocator) -> usize {
+    if !fits(size) { return 0 }
+    const chunks = count(size)
+    var at = tableSize(size)
+    if at > capacity { return 0 }
+    var k: usize = 0
+    while k < chunks {
+        const length = chunkSize(size, k)
+        const made = flate.compress(unsafe { @ptrFromInt([*]const u8, @intFromPtr(input) + k * CHUNK) }, length, unsafe { @ptrFromInt([*]u8, @intFromPtr(output) + at) }, capacity - at, level, flate.Format.zlib, allocator)
+        if made == 0 { return 0 }
+        at += made
+        // (A table's word is 32 bits.)
+        if at >= MOST { return 0 }
+        putWord(output, k, at)
+        k += 1
+    }
+    return at
+}

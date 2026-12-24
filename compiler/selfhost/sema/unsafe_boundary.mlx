@@ -1,50 +1,250 @@
-// The pointer casts that need `unsafe` (spec/00-language/unsafe.xml):
-// @ptrFromInt and @ptrCast outside an unsafe block or an
-// `unsafe { expression }` are reported as MLX-E7004. Unsafe is a lexical
-// permission boundary, so the check reads the tokens rather than the
-// tree: an `unsafe` followed by a brace covers everything up to the
-// matching brace, and each cast is seen exactly once (typing visits some
-// expressions more than once).
+// What needs `unsafe` (spec/00-language/unsafe.xml): the raw boundary.
+//
+// Unsafe is a lexical permission boundary, so the question "does this
+// stand inside unsafe" is answered from the tokens: an `unsafe` followed
+// by a brace covers everything up to the matching brace (a block, or
+// `unsafe { expression }`). `report` reads a module's tokens once, keeps
+// those ranges and the functions' ranges, and finds what tokens alone
+// decide: @ptrFromInt and @ptrCast (MLX-E7004, always), and @spawnThread,
+// @arenaSwitch, @alignCast and @asm. What needs types is found by sema
+// (sema/declarations.mlx) and said here: a call of an `unsafe fn` or
+// through an `unsafe fn` type, a call of a function of table T2, a
+// literal of and a store into a type of table T3 (sema/thread_table.mlx),
+// a `@bitCast` from or to a type that holds an address, the members of a
+// union that holds one, `@atomicRmw` other than `xchg` on an address, and
+// the call of an `extern("syscall")` function.
+//
+// Each such place is a site: kept once (typing visits some expressions
+// more than once), with its rule, for `mlx4 --report=raw-boundary`.
+//
+// MODE_ENFORCE, which a compile has unless it is told otherwise, says
+// MLX-E7004 at each site, with a `help:` line that says what to write,
+// and the compile fails. MODE_COUNT (`--raw-boundary=count`, and every
+// `--report=raw-boundary`) keeps the sites and refuses nothing: it is how
+// code written before Smart Threads step L1 is compiled and counted
+// (docs/internals/threads/SMART-THREADS.md, step 15; the tree's own
+// sources have no site since gate G1's wrapping).
 const lexer = @import("../lexer.mlx")
 const diagnostic = @import("../diagnostic.mlx")
+const types_module = @import("../types.mlx")
+const thread_table = @import("./thread_table.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 
 const Buffer = lexer.Buffer
 const Kind = lexer.Kind
+const TypeStore = types_module.Store
+const Allocator = allocator_module.Allocator
+const Vector = vector.Vector
 
-// How many casts outside unsafe the module's tokens hold (each reported).
-pub fn report(source: []const u8, path: []const u8, tokens: Buffer) -> usize {
-    var found: usize = 0
-    var depth: usize = 0
-    var inside = false
-    var inside_depth: usize = 0
+pub const MODE_COUNT: usize = 0
+pub const MODE_ENFORCE: usize = 1
+
+// The rules, as --report=raw-boundary names them.
+pub const RULE_SPAWN_THREAD: usize = 0
+pub const RULE_ARENA_SWITCH: usize = 1
+pub const RULE_ALIGN_CAST: usize = 2
+pub const RULE_BIT_CAST: usize = 3
+pub const RULE_UNION_MEMBER: usize = 4
+pub const RULE_UNION_STORE: usize = 5
+pub const RULE_UNION_ADDRESS: usize = 6
+pub const RULE_UNSAFE_CALL: usize = 7
+pub const RULE_TABLE_FUNCTION: usize = 8
+pub const RULE_TABLE_LITERAL: usize = 9
+pub const RULE_TABLE_STORE: usize = 10
+pub const RULE_ATOMIC_ADDRESS: usize = 11
+pub const RULE_RAW_SYSTEM_CALL: usize = 12
+pub const RULE_LINUX_THREAD: usize = 13
+pub const RULE_INLINE_ASSEMBLY: usize = 14
+pub const RULE_COUNT: usize = 15
+
+pub fn ruleName(rule: usize) -> []const u8 {
+    if rule == RULE_SPAWN_THREAD { return "spawn-thread" }
+    if rule == RULE_ARENA_SWITCH { return "arena-switch" }
+    if rule == RULE_ALIGN_CAST { return "align-cast" }
+    if rule == RULE_BIT_CAST { return "bit-cast" }
+    if rule == RULE_UNION_MEMBER { return "union-member" }
+    if rule == RULE_UNION_STORE { return "union-store" }
+    if rule == RULE_UNION_ADDRESS { return "union-address" }
+    if rule == RULE_UNSAFE_CALL { return "unsafe-fn-call" }
+    if rule == RULE_TABLE_FUNCTION { return "table-function" }
+    if rule == RULE_TABLE_LITERAL { return "table-literal" }
+    if rule == RULE_TABLE_STORE { return "table-store" }
+    if rule == RULE_ATOMIC_ADDRESS { return "atomic-address" }
+    if rule == RULE_RAW_SYSTEM_CALL { return "raw-system-call" }
+    if rule == RULE_INLINE_ASSEMBLY { return "inline-assembly" }
+    return "linux-thread"
+}
+
+// The code a rule is said with: MLX-W7004, a warning, for the last (the
+// call may stand inside unsafe and is still Linux's), MLX-E7004 for the
+// others.
+pub fn isWarning(rule: usize) -> bool { return rule == RULE_LINUX_THREAD }
+
+pub const Site = struct {
+    rule: usize
+    pathPointer: [*]const u8
+    pathLength: usize
+    sourcePointer: [*]const u8
+    sourceLength: usize
+    start: usize
+    end: usize
+    // What the message names: a function, a type, a member (in the
+    // module's source), and the table's row for T2 and T3.
+    namePointer: [*]const u8
+    nameLength: usize
+    row: usize
+}
+
+// `unsafe { ... }` from its brace to the matching one, and a function
+// from its name to its body's end, in bytes of the module's source.
+const Range = struct {
+    start: usize
+    end: usize
+    nameStart: usize
+    nameLength: usize
+}
+
+const Module = struct {
+    sourceAddress: usize
+    unsafeStart: usize
+    unsafeCount: usize
+    functionStart: usize
+    functionCount: usize
+}
+
+var ready = false
+var mode: usize = MODE_COUNT
+var brix_target = false
+var sites: Vector = undefined
+var modules: Vector = undefined
+var unsafe_ranges: Vector = undefined
+var function_ranges: Vector = undefined
+var refused: usize = 0
+var first_refused: usize = 0
+var last_module: usize = 0
+// How many @asm stood where a value is wanted at compile time (said there:
+// MLX-E5001). (per run)
+var misplaced_assembly: usize = 0
+// The types of table T3 this program has (noteTableType), and how often a
+// field of one, or of a tagged union that holds an address, was typed:
+// sema asks before and after typing a place it stores into or takes the
+// address of, and looks closer only when the count moved.
+const TABLE_TYPE_LIMIT: usize = 8
+var table_types: [TABLE_TYPE_LIMIT]usize = undefined
+var table_type_rows: [TABLE_TYPE_LIMIT]usize = undefined
+var table_type_count: usize = 0
+var guarded_fields: usize = 0
+
+// Before the first module is read: `enforce` for MODE_ENFORCE (the
+// driver's default), `brix` when
+// the program is built for brixOS (@spawnThread is Linux's clone there:
+// MLX-W7004).
+pub fn init(allocator: Allocator, enforce: bool, brix: bool) -> void {
+    mode = if enforce { MODE_ENFORCE } else { MODE_COUNT }
+    brix_target = brix
+    sites = Vector.init(allocator, @sizeOf(Site), @alignOf(Site), 64)
+    modules = Vector.init(allocator, @sizeOf(Module), @alignOf(Module), 64)
+    unsafe_ranges = Vector.init(allocator, @sizeOf(Range), @alignOf(Range), 256)
+    function_ranges = Vector.init(allocator, @sizeOf(Range), @alignOf(Range), 256)
+    refused = 0
+    first_refused = 0
+    misplaced_assembly = 0
+    last_module = 0
+    table_type_count = 0
+    guarded_fields = 0
+    ready = true
+}
+
+// Whether the places are refused where they are found (MODE_ENFORCE).
+pub fn enforcing() -> bool { return ready && mode == MODE_ENFORCE }
+
+pub fn siteCount() -> usize { return if ready { sites.length } else { 0 } }
+pub fn siteAt(index: usize) -> *Site { unsafe { return @ptrCast(*Site, Vector.at(sites, index)) } }
+pub fn misplacedAssembly() -> usize { return misplaced_assembly }
+
+// How many sites MODE_ENFORCE refused (0 in MODE_COUNT), and the path of
+// the first.
+pub fn refusedCount() -> usize { return refused }
+pub fn firstRefusedPath() -> []const u8 {
+    if refused == 0 { return "" }
+    const site = siteAt(first_refused)
+    return site.*.pathPointer[0..site.*.pathLength]
+}
+
+fn rangeAt(ranges: Vector, index: usize) -> *Range { unsafe { return @ptrCast(*Range, Vector.at(ranges, index)) } }
+fn moduleAt(index: usize) -> *Module { unsafe { return @ptrCast(*Module, Vector.at(modules, index)) } }
+
+fn moduleOf(source: []const u8) -> usize {
+    const address = @intFromPtr(source.pointer)
+    if last_module < modules.length && moduleAt(last_module).*.sourceAddress == address { return last_module }
     var index: usize = 0
-    while index < tokens.length {
-        const current = lexer.tokenAt(tokens, index)
-        if current.kind == Kind.left_brace {
-            depth += 1
-        } else if current.kind == Kind.right_brace {
-            if depth > 0 { depth -= 1 }
-            if inside && depth == inside_depth { inside = false }
-        } else if current.kind == Kind.keyword_unsafe {
-            if !inside && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == Kind.left_brace {
-                inside = true
-                inside_depth = depth
-            }
-        } else if current.kind == Kind.at && !inside && index + 1 < tokens.length {
-            const name = lexer.tokenAt(tokens, index + 1)
-            if name.kind == Kind.identifier {
-                if equals(source, name.start, name.length, "ptrCast") {
-                    say(source, path, current.start, name.start + name.length, "`@ptrCast` outside unsafe: a pointer cast can break provenance and type validity, so it needs an unsafe block or `unsafe { expression }`")
-                    found += 1
-                } else if equals(source, name.start, name.length, "ptrFromInt") {
-                    say(source, path, current.start, name.start + name.length, "`@ptrFromInt` outside unsafe: an address made from an integer has no provenance, so it needs an unsafe block or `unsafe { expression }`")
-                    found += 1
-                }
-            }
+    while index < modules.length {
+        if moduleAt(index).*.sourceAddress == address {
+            last_module = index
+            return index
         }
         index += 1
     }
-    return found
+    return thread_table.NONE
+}
+
+// Whether byte `offset` of the module `source` stands inside `unsafe`: the
+// compiler's one answer. The raw boundary asks it here, the class rules
+// (sema/classes.mlx), the ownership and borrow walks and the lowering
+// where they are; it is known before anything is typed, and needs no
+// scope, so a generic function's body has it too. (A module's ranges do
+// not overlap and are kept in the text's order.)
+pub fn insideUnsafe(source: []const u8, offset: usize) -> bool {
+    if !ready { return false }
+    const index = moduleOf(source)
+    if index == thread_table.NONE { return false }
+    const module = moduleAt(index)
+    var low = module.*.unsafeStart
+    var high = module.*.unsafeStart + module.*.unsafeCount
+    while low < high {
+        const middle = low + (high - low) / 2
+        const range = rangeAt(unsafe_ranges, middle)
+        if offset >= range.*.end {
+            low = middle + 1
+        } else if offset < range.*.start {
+            high = middle
+        } else {
+            return true
+        }
+    }
+    return false
+}
+
+// The same for a token: a node's main token, in a walk over a typed body.
+pub fn tokenInside(source: []const u8, tokens: Buffer, token: usize) -> bool {
+    return insideUnsafe(source, lexer.tokenAt(tokens, token).start)
+}
+
+// The function byte `offset` of the module stands in (the innermost),
+// as (found, name start, name length).
+pub fn functionAt(source: []const u8, offset: usize) -> (bool, usize, usize) {
+    if !ready { return -> (false, 0, 0) }
+    const index = moduleOf(source)
+    if index == thread_table.NONE { return -> (false, 0, 0) }
+    const module = moduleAt(index)
+    var found = false
+    var name_start: usize = 0
+    var name_length: usize = 0
+    var best_start: usize = 0
+    var at = module.*.functionStart
+    const end = module.*.functionStart + module.*.functionCount
+    while at < end {
+        const range = rangeAt(function_ranges, at)
+        if offset >= range.*.start && offset < range.*.end && (!found || range.*.start >= best_start) {
+            found = true
+            best_start = range.*.start
+            name_start = range.*.nameStart
+            name_length = range.*.nameLength
+        }
+        at += 1
+    }
+    return -> (found, name_start, name_length)
 }
 
 fn equals(source: []const u8, start: usize, length: usize, expected: []const u8) -> bool {
@@ -59,4 +259,485 @@ fn equals(source: []const u8, start: usize, length: usize, expected: []const u8)
 
 fn say(source: []const u8, path: []const u8, start: usize, end: usize, message: []const u8) -> void {
     const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.unsafe_operation_outside_unsafe_block, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, start, end, message), path, source)
+}
+
+fn put(text: [*]u8, length: *usize, limit: usize, what: []const u8) -> void {
+    for byte in what {
+        if length.* < limit {
+            text[length.*] = byte
+            length.* += 1
+        }
+    }
+}
+
+// The first line of a site's message, written at `text`.
+pub fn describe(site: *Site, text: [*]u8, limit: usize) -> usize {
+    var length: usize = 0
+    const name = site.*.namePointer[0..site.*.nameLength]
+    const rule = site.*.rule
+    if rule == RULE_SPAWN_THREAD {
+        put(text, &length, limit, "`@spawnThread` requires unsafe: it starts a thread outside every rule (std.thread starts one that is not)")
+    } else if rule == RULE_ARENA_SWITCH {
+        put(text, &length, limit, "`@arenaSwitch` requires unsafe: every value of the arena it leaves is out of reach after it")
+    } else if rule == RULE_INLINE_ASSEMBLY {
+        put(text, &length, limit, "`@asm` requires unsafe: the compiler checks its registers and its stack, not what its instructions do to memory and to the machine")
+    } else if rule == RULE_ALIGN_CAST {
+        put(text, &length, limit, "`@alignCast` requires unsafe: it changes what a pointer points to and drops `const`")
+    } else if rule == RULE_BIT_CAST {
+        put(text, &length, limit, "`@bitCast` ")
+        put(text, &length, limit, if site.*.row == 0 { "to" } else { "from" })
+        put(text, &length, limit, " a type that holds an address makes or shows an address: it requires unsafe")
+    } else if rule == RULE_UNION_MEMBER {
+        put(text, &length, limit, "member `")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` of a union that holds an address is read, stored and addressed only inside unsafe")
+    } else if rule == RULE_UNION_STORE {
+        put(text, &length, limit, "assign the whole union: a store into member `")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` of a tagged union does not set its tag, so it requires unsafe")
+    } else if rule == RULE_UNION_ADDRESS {
+        put(text, &length, limit, "the address of member `")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` of a tagged union would outlive a change of its active member: it requires unsafe (bind the member's value first)")
+    } else if rule == RULE_UNSAFE_CALL {
+        put(text, &length, limit, "`")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` is an `unsafe fn`: a call of it requires unsafe")
+    } else if rule == RULE_TABLE_FUNCTION {
+        put(text, &length, limit, "`")
+        put(text, &length, limit, thread_table.functionPrefix(site.*.row))
+        put(text, &length, limit, thread_table.functionName(site.*.row))
+        const reason = thread_table.functionReason(site.*.row)
+        put(text, &length, limit, if reason == thread_table.MAKES_ADDRESS { "` makes an address from an integer" } else if reason == thread_table.HANDS_OUT_STATE { "` hands out a writable address of state the runtime trusts" } else if reason == thread_table.TAKES_RECORD { "` takes addresses as a record's integers" } else { "` takes an address as an integer" })
+        put(text, &length, limit, " (table T2): a call of it requires unsafe")
+    } else if rule == RULE_TABLE_LITERAL {
+        put(text, &length, limit, "a literal of `")
+        put(text, &length, limit, thread_table.typeWritten(site.*.row))
+        put(text, &length, limit, "` requires unsafe (table T3): its fields become addresses")
+    } else if rule == RULE_TABLE_STORE {
+        put(text, &length, limit, "a store into `")
+        put(text, &length, limit, thread_table.typeWritten(site.*.row))
+        put(text, &length, limit, "` requires unsafe (table T3): field `")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` becomes an address")
+    } else if rule == RULE_ATOMIC_ADDRESS {
+        put(text, &length, limit, "`@atomicRmw` on an address takes `xchg` only outside unsafe: `")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` computes an address")
+    } else if rule == RULE_RAW_SYSTEM_CALL {
+        put(text, &length, limit, "`")
+        put(text, &length, limit, name)
+        put(text, &length, limit, "` is an extern(\"syscall\") function: the kernel makes addresses from its integers, so a call of it requires unsafe")
+    } else {
+        put(text, &length, limit, "`@spawnThread` is Linux's clone, and this program is built for brixOS")
+    }
+    return length
+}
+
+// The `help:` line of a site, written at `text`: what to write there.
+pub fn advise(site: *Site, text: [*]u8, limit: usize) -> usize {
+    var length: usize = 0
+    const name = site.*.namePointer[0..site.*.nameLength]
+    const rule = site.*.rule
+    if rule == RULE_SPAWN_THREAD {
+        put(text, &length, limit, "write `unsafe { @spawnThread(...) }`, or start the thread with std.thread, which needs none")
+    } else if rule == RULE_ARENA_SWITCH {
+        put(text, &length, limit, "write `unsafe { @arenaSwitch(...) }` around the switch alone")
+    } else if rule == RULE_INLINE_ASSEMBLY {
+        put(text, &length, limit, "write `unsafe { @asm(...) }` around the assembly alone")
+    } else if rule == RULE_ALIGN_CAST {
+        put(text, &length, limit, "write `unsafe { @alignCast(...) }` around the cast alone")
+    } else if rule == RULE_BIT_CAST {
+        put(text, &length, limit, "write `unsafe { @bitCast(...) }` around the cast alone")
+    } else if rule == RULE_UNION_MEMBER {
+        put(text, &length, limit, "write `unsafe { ... .")
+        put(text, &length, limit, name)
+        put(text, &length, limit, " }` around the access alone, or give the union a tag and `match` on it")
+    } else if rule == RULE_UNION_STORE {
+        put(text, &length, limit, "assign a whole value of the union's type, or write the store as `unsafe { ... .")
+        put(text, &length, limit, name)
+        put(text, &length, limit, " = value }`")
+    } else if rule == RULE_UNION_ADDRESS {
+        put(text, &length, limit, "bind the member's value in a `match` and use that, or write `unsafe { ... }` around the place where the address is taken")
+    } else if rule == RULE_UNSAFE_CALL || rule == RULE_TABLE_FUNCTION || rule == RULE_RAW_SYSTEM_CALL {
+        put(text, &length, limit, "write `unsafe { ")
+        put(text, &length, limit, name)
+        put(text, &length, limit, if rule == RULE_RAW_SYSTEM_CALL { "(...) }` around the call alone, or call std's wrapper of it, which takes slices, typed pointers and handles" } else { "(...) }` around the call alone: the caller answers there for what the signature cannot say" })
+    } else if rule == RULE_TABLE_LITERAL {
+        put(text, &length, limit, "write `unsafe { ")
+        put(text, &length, limit, thread_table.typeWritten(site.*.row))
+        put(text, &length, limit, ".{ ... } }`, or take the value from the function of its module that makes one")
+    } else if rule == RULE_TABLE_STORE {
+        put(text, &length, limit, "write the store as `unsafe { ... .")
+        put(text, &length, limit, name)
+        put(text, &length, limit, " = value }`")
+    } else if rule == RULE_ATOMIC_ADDRESS {
+        put(text, &length, limit, "write `unsafe { @atomicRmw(...) }`, or keep the count in an integer")
+    } else {
+        put(text, &length, limit, "start the thread with std.thread.spawnRaw, or keep the call in a module only the Linux build loads")
+    }
+    return length
+}
+
+// A place that needs `unsafe` and has none: kept once. In MODE_ENFORCE a
+// site that is an error is said, with its `help:` line, and counted as
+// refused.
+fn add(rule: usize, source: []const u8, path: []const u8, start: usize, end: usize, name: []const u8, row: usize) -> void {
+    if !ready { return }
+    const source_pointer = source.pointer
+    var index = sites.length
+    // (The same place again is nearly always the one just kept.)
+    while index > 0 {
+        index -= 1
+        const kept = siteAt(index)
+        if kept.*.start == start && kept.*.rule == rule && kept.*.sourcePointer == source_pointer { return }
+    }
+    var site = Site.{
+        .rule = rule,
+        .pathPointer = path.pointer,
+        .pathLength = path.length,
+        .sourcePointer = source_pointer,
+        .sourceLength = source.length,
+        .start = start,
+        .end = end,
+        .namePointer = name.pointer,
+        .nameLength = name.length,
+        .row = row,
+    }
+    unsafe { sites = Vector.append(sites, @ptrCast([*]const u8, &site)) }
+    if mode != MODE_ENFORCE { return }
+    var text: [320]u8 = undefined
+    var length: usize = 0
+    unsafe { length = describe(&site, @ptrCast([*]u8, &text), 320) }
+    var help: [320]u8 = undefined
+    var help_length: usize = 0
+    unsafe { help_length = advise(&site, @ptrCast([*]u8, &help), 320) }
+    if isWarning(rule) {
+        // On the warning channel (diagnostic.warn: said once, counted in
+        // the compile's `warnings:` line): MLX-W7004 (the code's number
+        // is E7004's, the severity says which).
+        const said = diagnostic.warn(diagnostic.Code.unsafe_operation_outside_unsafe_block, ruleName(rule), start, end, text[0..length], path, source)
+        diagnostic.warningHelp(start, end, help[0..help_length], path, source)
+        return
+    }
+    say(source, path, start, end, text[0..length])
+    const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, start, end, help[0..help_length]), path, source)
+    if refused == 0 { first_refused = sites.length - 1 }
+    refused += 1
+}
+
+// (Of an @asm in a constant's or a variable's initializer at module level,
+// in a type, in a `comptime` block.)
+pub const NO_VALUE: []const u8 = "`@asm` runs where the program runs: it has no value at compile time"
+
+// (Functions inside functions' types, as deep as the scan follows them.)
+const FUNCTION_NESTING: usize = 16
+
+// The token scan of one module (see the head of this file). Answers how
+// many pointer casts outside unsafe it found, and @asm where nothing
+// runs, each said; the builtins that joined them are sites like sema's
+// (refusedCount).
+pub fn report(source: []const u8, path: []const u8, tokens: Buffer) -> usize {
+    var found: usize = 0
+    var depth: usize = 0
+    var inside = false
+    var inside_depth: usize = 0
+    var inside_start: usize = 0
+    // The function being read: its name, then its body's brace.
+    var function_depths: [FUNCTION_NESTING]usize = undefined
+    var function_starts: [FUNCTION_NESTING]usize = undefined
+    var function_names: [FUNCTION_NESTING]usize = undefined
+    var function_lengths: [FUNCTION_NESTING]usize = undefined
+    var nesting: usize = 0
+    var pending = false
+    var pending_name: usize = 0
+    var pending_length: usize = 0
+    var pending_start: usize = 0
+    var parentheses: usize = 0
+    // (Of an @asm: whether it stands where the program runs, a function's
+    // or a test's body, and in no `comptime { ... }`.)
+    var in_test = false
+    var in_comptime = false
+    var comptime_depth: usize = 0
+    var module = Module.{ .sourceAddress = @intFromPtr(source.pointer), .unsafeStart = 0, .unsafeCount = 0, .functionStart = 0, .functionCount = 0 }
+    if ready {
+        module.unsafeStart = unsafe_ranges.length
+        module.functionStart = function_ranges.length
+    }
+    var index: usize = 0
+    while index < tokens.length {
+        const current = lexer.tokenAt(tokens, index)
+        if current.kind == Kind.left_parenthesis {
+            parentheses += 1
+        } else if current.kind == Kind.right_parenthesis {
+            if parentheses > 0 { parentheses -= 1 }
+        } else if current.kind == Kind.statement_end {
+            // (A declaration with no body: an extern's.)
+            if parentheses == 0 { pending = false }
+        } else if current.kind == Kind.keyword_fn {
+            if index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == Kind.identifier {
+                const name = lexer.tokenAt(tokens, index + 1)
+                pending = true
+                pending_name = name.start
+                pending_length = name.length
+                pending_start = current.start
+                parentheses = 0
+            }
+        } else if current.kind == Kind.left_brace {
+            if pending && parentheses == 0 {
+                pending = false
+                if nesting < FUNCTION_NESTING {
+                    function_depths[nesting] = depth
+                    function_starts[nesting] = pending_start
+                    function_names[nesting] = pending_name
+                    function_lengths[nesting] = pending_length
+                    nesting += 1
+                }
+            }
+            depth += 1
+        } else if current.kind == Kind.right_brace {
+            if depth > 0 { depth -= 1 }
+            if depth == 0 { in_test = false }
+            if in_comptime && depth == comptime_depth { in_comptime = false }
+            if inside && depth == inside_depth {
+                inside = false
+                if ready {
+                    var range = Range.{ .start = inside_start, .end = current.start + current.length, .nameStart = 0, .nameLength = 0 }
+                    unsafe { unsafe_ranges = Vector.append(unsafe_ranges, @ptrCast([*]const u8, &range)) }
+                    module.unsafeCount += 1
+                }
+            }
+            if nesting > 0 && function_depths[nesting - 1] == depth {
+                nesting -= 1
+                if ready {
+                    var range = Range.{ .start = function_starts[nesting], .end = current.start + current.length, .nameStart = function_names[nesting], .nameLength = function_lengths[nesting] }
+                    unsafe { function_ranges = Vector.append(function_ranges, @ptrCast([*]const u8, &range)) }
+                    module.functionCount += 1
+                }
+            }
+        } else if current.kind == Kind.keyword_unsafe {
+            if !inside && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == Kind.left_brace {
+                inside = true
+                inside_depth = depth
+                inside_start = current.start
+            }
+        } else if current.kind == Kind.keyword_test {
+            if depth == 0 { in_test = true }
+        } else if current.kind == Kind.keyword_comptime {
+            if !in_comptime && index + 1 < tokens.length && lexer.tokenAt(tokens, index + 1).kind == Kind.left_brace {
+                in_comptime = true
+                comptime_depth = depth
+            }
+        } else if current.kind == Kind.at && index + 1 < tokens.length {
+            const name = lexer.tokenAt(tokens, index + 1)
+            if name.kind == Kind.identifier {
+                const end = name.start + name.length
+                if ((nesting == 0 && !in_test) || in_comptime) && equals(source, name.start, name.length, "asm") {
+                    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.comptime_runtime_dependency, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, current.start, end, NO_VALUE), path, source)
+                    found += 1
+                    misplaced_assembly += 1
+                }
+                if !inside {
+                    if equals(source, name.start, name.length, "ptrCast") {
+                        say(source, path, current.start, end, "`@ptrCast` outside unsafe: a pointer cast can break provenance and type validity, so it needs an unsafe block or `unsafe { expression }`")
+                        found += 1
+                    } else if equals(source, name.start, name.length, "ptrFromInt") {
+                        say(source, path, current.start, end, "`@ptrFromInt` outside unsafe: an address made from an integer has no provenance, so it needs an unsafe block or `unsafe { expression }`")
+                        found += 1
+                    } else if equals(source, name.start, name.length, "spawnThread") {
+                        add(RULE_SPAWN_THREAD, source, path, current.start, end, "", 0)
+                    } else if equals(source, name.start, name.length, "arenaSwitch") {
+                        add(RULE_ARENA_SWITCH, source, path, current.start, end, "", 0)
+                    } else if equals(source, name.start, name.length, "asm") {
+                        add(RULE_INLINE_ASSEMBLY, source, path, current.start, end, "", 0)
+                    } else if equals(source, name.start, name.length, "alignCast") {
+                        add(RULE_ALIGN_CAST, source, path, current.start, end, "", 0)
+                    }
+                }
+                if brix_target && equals(source, name.start, name.length, "spawnThread") { add(RULE_LINUX_THREAD, source, path, current.start, end, "", 0) }
+            }
+        }
+        index += 1
+    }
+    if ready { unsafe { modules = Vector.append(modules, @ptrCast([*]const u8, &module)) } }
+    return found
+}
+
+// The type bound to `name` in the module at `path` is made: one of table
+// T3 is remembered by its id.
+pub fn noteType(path: []const u8, name: []const u8, type_id: usize) -> void {
+    if !ready || table_type_count >= TABLE_TYPE_LIMIT { return }
+    const row = thread_table.typeRow(path, name)
+    if row == thread_table.NONE { return }
+    var index: usize = 0
+    while index < table_type_count {
+        if table_types[index] == type_id { return }
+        index += 1
+    }
+    table_types[table_type_count] = type_id
+    table_type_rows[table_type_count] = row
+    table_type_count += 1
+}
+
+// The T3 row of a type; thread_table.NONE for every other type.
+pub fn tableTypeRow(type_id: usize) -> usize {
+    var index: usize = 0
+    while index < table_type_count {
+        if table_types[index] == type_id { return table_type_rows[index] }
+        index += 1
+    }
+    return thread_table.NONE
+}
+
+// Whether the module-level function `name` of the module at `path` is one
+// of table T2 (sema gives it the type `unsafe fn(...) -> R`).
+pub fn tableFunction(path: []const u8, name: []const u8, method: bool) -> bool {
+    return !method && thread_table.functionRow(path, name) != thread_table.NONE
+}
+
+// Whether a value of the type holds an address that is not behind a
+// pointer of its own: a pointer, a slice, a many-item pointer, a function
+// value, or a type of table T3, itself or in a member, an element or a
+// payload.
+pub fn holdsAddress(types: *TypeStore, type_id: usize, depth: usize) -> bool {
+    if type_id == 0 || depth > types_module.MAX_VALUE_DEPTH { return false }
+    if tableTypeRow(type_id) != thread_table.NONE { return true }
+    const value = types_module.get(types, type_id)
+    const kind = value.*.kind
+    if kind == types_module.Kind.pointer || kind == types_module.Kind.many_pointer || kind == types_module.Kind.slice || kind == types_module.Kind.function { return true }
+    if kind == types_module.Kind.array || kind == types_module.Kind.vector || kind == types_module.Kind.optional { return holdsAddress(types, value.*.lhs, depth + 1) }
+    if kind == types_module.Kind.error_union { return holdsAddress(types, value.*.rhs, depth + 1) }
+    if kind == types_module.Kind.tuple {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            if holdsAddress(types, types_module.extraAt(types, types_module.get(types, type_id).*.extraStart + index), depth + 1) { return true }
+            index += 1
+        }
+        return false
+    }
+    if kind == types_module.Kind.struct_type || kind == types_module.Kind.union_type {
+        if value.*.flags & types_module.FLAG_LAYOUT_COMPLETE == 0 { return false }
+        var index: usize = 0
+        while index < value.*.extraLength {
+            const record = types_module.get(types, type_id)
+            if holdsAddress(types, types_module.fieldAt(types, record.*.extraStart + index).*.typeId, depth + 1) { return true }
+            index += 1
+        }
+    }
+    return false
+}
+
+// A union that holds an address: untagged (every access of a member is a
+// cast) or tagged (read by value under its tag).
+pub const NO_ADDRESS_UNION: usize = 0
+pub const UNTAGGED_ADDRESS_UNION: usize = 1
+pub const TAGGED_ADDRESS_UNION: usize = 2
+
+pub fn addressUnion(types: *TypeStore, type_id: usize) -> usize {
+    if type_id == 0 { return NO_ADDRESS_UNION }
+    const value = types_module.get(types, type_id)
+    if value.*.kind != types_module.Kind.union_type { return NO_ADDRESS_UNION }
+    const tagged = value.*.backing != types_module.NONE
+    if !holdsAddress(types, type_id, 0) { return NO_ADDRESS_UNION }
+    return if tagged { TAGGED_ADDRESS_UNION } else { UNTAGGED_ADDRESS_UNION }
+}
+
+fn tokenText(source: []const u8, tokens: Buffer, token: usize) -> []const u8 {
+    const value = lexer.tokenAt(tokens, token)
+    return source[value.start..value.start + value.length]
+}
+
+fn atToken(rule: usize, source: []const u8, path: []const u8, tokens: Buffer, token: usize, name: []const u8, row: usize) -> void {
+    const value = lexer.tokenAt(tokens, token)
+    if insideUnsafe(source, value.start) { return }
+    add(rule, source, path, value.start, value.start + value.length, name, row)
+}
+
+// How often a field whose store or address needs a closer look was typed
+// (see guarded_fields above).
+pub fn guardedFields() -> usize { return guarded_fields }
+
+// Sema typed the field `token` of a value of type `base_type`. A member
+// of an untagged union that holds an address needs unsafe whatever is
+// done with it; a member of a tagged one, and a field of a T3 type, are
+// counted for the store and address checks.
+pub fn field(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token: usize, base_type: usize) -> void {
+    if !ready { return }
+    if tableTypeRow(base_type) != thread_table.NONE {
+        guarded_fields += 1
+        return
+    }
+    if types_module.get(types, base_type).*.kind != types_module.Kind.union_type { return }
+    const kind = addressUnion(types, base_type)
+    if kind == TAGGED_ADDRESS_UNION { guarded_fields += 1 }
+    if kind == UNTAGGED_ADDRESS_UNION { atToken(RULE_UNION_MEMBER, source, path, tokens, token, tokenText(source, tokens, token), 0) }
+}
+
+// What a store into, or the address of, the field `token` of a value of
+// type `base_type` needs: STORE_FREE, or the rule that it breaks outside
+// unsafe.
+pub const PLACE_FREE: usize = 0
+pub const PLACE_TABLE_TYPE: usize = 1
+pub const PLACE_TAGGED_UNION: usize = 2
+
+pub fn placeKind(types: *TypeStore, path: []const u8, base_type: usize) -> usize {
+    if tableTypeRow(base_type) != thread_table.NONE { return if thread_table.closureModule(path) { PLACE_FREE } else { PLACE_TABLE_TYPE } }
+    if addressUnion(types, base_type) == TAGGED_ADDRESS_UNION { return PLACE_TAGGED_UNION }
+    return PLACE_FREE
+}
+
+// A store into the field `token` of a value of type `base_type`.
+pub fn store(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token: usize, base_type: usize) -> void {
+    const kind = placeKind(types, path, base_type)
+    if kind == PLACE_TABLE_TYPE { atToken(RULE_TABLE_STORE, source, path, tokens, token, tokenText(source, tokens, token), tableTypeRow(base_type)) }
+    if kind == PLACE_TAGGED_UNION { atToken(RULE_UNION_STORE, source, path, tokens, token, tokenText(source, tokens, token), 0) }
+}
+
+// The address of the member `token` of a tagged union that holds an
+// address (`&u.m`, a slice of it, a call on it that takes its address).
+pub fn address(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token: usize, base_type: usize) -> void {
+    if addressUnion(types, base_type) == TAGGED_ADDRESS_UNION { atToken(RULE_UNION_ADDRESS, source, path, tokens, token, tokenText(source, tokens, token), 0) }
+}
+
+// A literal `T.{ ... }` at `token` of the type `type_id`.
+pub fn literal(source: []const u8, path: []const u8, tokens: Buffer, token: usize, type_id: usize) -> void {
+    if table_type_count == 0 { return }
+    const row = tableTypeRow(type_id)
+    if row == thread_table.NONE || thread_table.closureModule(path) { return }
+    atToken(RULE_TABLE_LITERAL, source, path, tokens, token, "", row)
+}
+
+// `@bitCast(T, value)` at `token`: `target` is T, `from` the value's type.
+// Whether it is refused here: then the ownership rules, which want
+// `unsafe` around one from or to a non-copyable type, need not say the
+// same place again.
+pub fn bitCast(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token: usize, target: usize, from: usize) -> bool {
+    if !ready { return false }
+    const to_address = holdsAddress(types, target, 0)
+    if !to_address && !holdsAddress(types, from, 0) { return false }
+    atToken(RULE_BIT_CAST, source, path, tokens, token, "", if to_address { 0 } else { 1 })
+    return mode == MODE_ENFORCE && !tokenInside(source, tokens, token)
+}
+
+// `@atomicRmw` at `token` with the operation named at `operation`, other
+// than `xchg`, on an address type.
+pub fn atomicAddress(source: []const u8, path: []const u8, tokens: Buffer, token: usize, operation: usize) -> void {
+    atToken(RULE_ATOMIC_ADDRESS, source, path, tokens, token, tokenText(source, tokens, operation), 0)
+}
+
+// A call at `token` (the callee's name, or what stands for it) of a value
+// of type `callee_type`. `named`: the callee is the function `name` of
+// the module at `callee_path`, a system call when `system_call`.
+pub fn call(source: []const u8, path: []const u8, tokens: Buffer, types: *TypeStore, token: usize, callee_type: usize, named: bool, name: []const u8, callee_path: []const u8, system_call: bool, method: bool) -> void {
+    if !ready { return }
+    if named && system_call { atToken(RULE_RAW_SYSTEM_CALL, source, path, tokens, token, name, 0) }
+    if !types_module.isUnsafeFunction(types, callee_type) { return }
+    if named && !method {
+        const row = thread_table.functionRow(callee_path, name)
+        if row != thread_table.NONE {
+            atToken(RULE_TABLE_FUNCTION, source, path, tokens, token, name, row)
+            return
+        }
+    }
+    atToken(RULE_UNSAFE_CALL, source, path, tokens, token, if named { name } else { tokenText(source, tokens, token) }, 0)
 }

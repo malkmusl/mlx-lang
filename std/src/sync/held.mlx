@@ -1,0 +1,219 @@
+// The typed locks a thread holds (Smart Threads step 19, S2;
+// docs/internals/threads/SMART-INTERFACE.md 7, SMART-RUNTIME.md 2.8):
+// std's run-time checks behind MLX-E7016 and MLX-E7017, for the paths the
+// compiler does not see (`unsafe`, raw threads; before L8, every path).
+//
+//   - a typed lock is taken at a level above every level the thread
+//     holds (LEAF is above them all, and nothing is taken under it):
+//     otherwise two threads could each wait for the other's;
+//   - a thread that holds a typed lock does not wait for another thread
+//     (a channel, a condition, a join): the lock's waiters would wait
+//     with it. The guard given to Condition.wait is let go for the wait
+//     and does not count.
+//
+// A check that fails ends the program with std.crash's report
+// ("NAME: failed: std.sync: ...", the frames), status 1.
+//
+// The record is the thread's own: in its block for a thread std started
+// (std/bootstrap/thread_block.mlx, HELD_AT; std.thread clears it at the
+// thread's start), a static for the main thread, none for a foreign
+// thread (a raw one on another's arena, C's): its typed locks still
+// lock, unchecked.
+const blocks = @import("../../bootstrap/thread_block.mlx")
+const crash = @import("../crash.mlx")
+const text = @import("../../bootstrap/text.mlx")
+const main_stack = @import("./main_stack.mlx")
+
+// The level of a lock under which no other is taken.
+pub const LEAF: u16 = 0xFFFF
+
+// How many held levels a record names: the highest ones. Of a thread
+// that holds more, the lowest are counted, and of those the highest is
+// known until it is let go: a lock is refused for a level that is held,
+// never for one that was.
+pub const NAMED: usize = 16
+
+pub const Held = struct {
+    count: u32                  // the typed locks held
+    top: u32                    // the highest held level known and 1 (0: none)
+    named: u32                  // how many of them `levels` names
+    below: u32                  // the highest of the others and 1 (0: none, or not known)
+    levels: [16]u16             // in the order taken
+
+    pub fn init() -> Held { return Held.{ .count = 0, .top = 0, .named = 0, .below = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } } }
+}
+
+// The main thread's.
+var mainHeld: Held = Held.{ .count = 0, .top = 0, .named = 0, .below = 0, .levels = [16]u16{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } }
+
+// The calling thread's record: null on a foreign thread.
+pub fn record() -> ?*Held {
+    const block = blocks.current()
+    if block != 0 { return unsafe { @ptrFromInt(*Held, block - blocks.BLOCK_AT + blocks.HELD_AT) } }
+    if main_stack.holds(@frameAddress()) { return &mainHeld }
+    return null
+}
+
+// Before a typed lock at `level` is waited for: the check, and the level
+// is held from here.
+pub fn rise(level: u16) -> void {
+    const mine = record()
+    if mine == null { return }
+    if @intCast(u32, level) < mine.?.*.top { order(level, mine.?.*.top) }
+    push(mine.?, level)
+}
+
+// A typed lock at `level` was taken without a wait (tryLock): held from
+// here, whatever else is.
+pub fn note(level: u16) -> void {
+    const mine = record()
+    if mine == null { return }
+    push(mine.?, level)
+}
+
+// The typed lock at `level` was let go.
+pub fn drop(level: u16) -> void {
+    const mine = record()
+    if mine == null { return }
+    const held = mine.?
+    // The last one taken at this level, of those named.
+    var at = @intCast(usize, held.*.named)
+    while at > 0 {
+        if held.*.levels[at - 1] == level { break }
+        at -= 1
+    }
+    if at != 0 {
+        strike(held, at - 1)
+    } else {
+        // One of the others, or none of this thread's.
+        if held.*.count == held.*.named { return }
+        if held.*.below == @intCast(u32, level) + 1 { held.*.below = 0 }
+    }
+    held.*.count -= 1
+    if held.*.count == held.*.named { held.*.below = 0 }
+    var top = held.*.below
+    at = 0
+    while at < @intCast(usize, held.*.named) {
+        const one = @intCast(u32, held.*.levels[at]) + 1
+        if one > top { top = one }
+        at += 1
+    }
+    held.*.top = top
+}
+
+// The level at `index` named no more.
+fn strike(held: *Held, index: usize) -> void {
+    held.*.named -= 1
+    var at = index
+    while at < @intCast(usize, held.*.named) {
+        held.*.levels[at] = held.*.levels[at + 1]
+        at += 1
+    }
+}
+
+// Before a wait for another thread (a sibling wait, a join): the thread
+// holds no typed lock.
+pub fn free() -> void {
+    const mine = record()
+    if mine == null || mine.?.*.count == 0 { return }
+    waits(mine.?.*.top)
+}
+
+// Before Condition.wait: the thread holds its guard's lock and no other.
+pub fn only() -> void {
+    const mine = record()
+    if mine == null || mine.?.*.count <= 1 { return }
+    waits(mine.?.*.top)
+}
+
+// How many typed locks the calling thread holds (0 on a foreign thread).
+pub fn count() -> u32 {
+    const mine = record()
+    if mine == null { return 0 }
+    return mine.?.*.count
+}
+
+fn push(held: *Held, level: u16) -> void {
+    if held.*.named == 16 {
+        // The lowest of the seventeen is named no more.
+        var lowest: usize = 0
+        var at: usize = 1
+        while at < 16 {
+            if held.*.levels[at] < held.*.levels[lowest] { lowest = at }
+            at += 1
+        }
+        var out = level
+        if held.*.levels[lowest] < level {
+            out = held.*.levels[lowest]
+            strike(held, lowest)
+        }
+        if @intCast(u32, out) + 1 > held.*.below { held.*.below = @intCast(u32, out) + 1 }
+    }
+    if held.*.named < 16 {
+        held.*.levels[@intCast(usize, held.*.named)] = level
+        held.*.named += 1
+    }
+    held.*.count += 1
+    const one = @intCast(u32, level) + 1
+    if one > held.*.top { held.*.top = one }
+}
+
+fn level_text(into: [*]u8, at: usize, capacity: usize, level: u32) -> usize {
+    if level == 0xFFFF { return text.append(into, at, capacity, "LEAF") }
+    return text.appendUnsigned(into, at, capacity, @intCast(usize, level))
+}
+
+// ", on thread N" and its name for a thread std started (std.crash's
+// report of a failure names no thread: its fail() has no registers to
+// find the block by).
+fn thread_text(into: [*]u8, start: usize, capacity: usize) -> usize {
+    const block = blocks.current()
+    if block == 0 { return start }
+    const mine = unsafe { @ptrFromInt(*blocks.Block, block) }
+    var at = text.append(into, start, capacity, ", on thread ")
+    at = text.appendUnsigned(into, at, capacity, @intCast(usize, mine.*.id))
+    if mine.*.name[0] == 0 { return at }
+    at = text.append(into, at, capacity, " \"")
+    var index: usize = 0
+    while index < 16 && mine.*.name[index] != 0 {
+        at = text.appendByte(into, at, capacity, mine.*.name[index])
+        index += 1
+    }
+    return text.append(into, at, capacity, "\"")
+}
+
+// The lock-order trap (behind MLX-E7017).
+fn order(level: u16, top: u32) -> void {
+    var line: [224]u8 = undefined
+    var at = text.append(&line, 0, 224, "std.sync: a typed lock at level ")
+    at = level_text(&line, at, 224, @intCast(u32, level))
+    at = text.append(&line, at, 224, " taken while one at level ")
+    at = level_text(&line, at, 224, top - 1)
+    at = text.append(&line, at, 224, " is held (a lock's level is above every held one)")
+    at = thread_text(&line, at, 224)
+    fail(line[0..at])
+}
+
+// The wait-under-a-lock trap (behind MLX-E7016).
+fn waits(top: u32) -> void {
+    var line: [224]u8 = undefined
+    var at = text.append(&line, 0, 224, "std.sync: a wait for another thread while a typed lock is held (")
+    if top == 0 {
+        // (Only locks past the named ones, and the highest let go.)
+        at = text.append(&line, at, 224, "one of more than 16 at once")
+    } else {
+        at = text.append(&line, at, 224, "level ")
+        at = level_text(&line, at, 224, top - 1)
+    }
+    at = text.append(&line, at, 224, ")")
+    at = thread_text(&line, at, 224)
+    fail(line[0..at])
+}
+
+// Any other misuse the typed layer ends the program for. (std.crash's
+// report, also in a program that did not install it: its fail() says
+// nothing there on Linux, where the reason goes with a signal.)
+pub fn fail(reason: []const u8) -> void {
+    _ = crash.install()
+    crash.fail(reason)
+}

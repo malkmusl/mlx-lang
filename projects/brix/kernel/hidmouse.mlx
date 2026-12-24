@@ -1,0 +1,400 @@
+// A USB mouse's reports, read by its report descriptor: what usb.mlx puts
+// into the stream of records (pointers.mlx) for each mouse on an xHCI
+// controller.
+//
+// A mouse says in its report descriptor what its reports hold, and few
+// send the boot protocol's three bytes: reports with a number in front
+// (the same interface sends its media keys and its maker's own reports
+// under other numbers), 12 or 16 bits of movement, more than three
+// buttons, the wheel, the wheel sideways. `describe` reads the
+// descriptor: the items one after another (short ones: a byte that says
+// the kind, the tag and how many bytes of value follow; a long one is
+// passed over), the global items that hold from then on (the usage page,
+// a field's size, how many fields, the report's number; pushed and popped
+// as the descriptor says), the local ones up to the next main item (the
+// usages, one by one or as a range), and at every Input item the fields
+// it adds to the report of that number (a Feature or Output item adds
+// none to it). A usage's page is the one in force where the usage stands,
+// or, as Linux reads it, the one the main item finds in force for the
+// usages just before it that were written with another. What is looked
+// for:
+//
+//   X and Y        Generic Desktop 0x30 and 0x31, relative (a tablet's
+//                  absolute ones are no mouse's movement), in one report
+//   the wheel      Generic Desktop 0x38, relative
+//   the wheel sideways
+//                  Consumer 0x0238 (AC Pan), relative
+//   the buttons    Button 1 to 5, a bit each: left, right, middle, and
+//                  the fourth and fifth at the mouse's side (back,
+//                  forward)
+//
+// in fields of any size up to 32 bits, at any bit. The wheels and the
+// buttons are those of the report that has X and Y, and another report's
+// where that one has none (a wheel in a report of its own). Without X and Y the
+// mouse is not described and its reports are read as the boot protocol's
+// (buttons, x, y: three buttons, no wheel).
+//
+// `decode` reads one report by that: the fields of the report's number
+// (a report that has none of them is not the pointer's), the wheel and
+// its sideways count in 120ths of a notch. A HID wheel counts up when it
+// is turned away from the hand, the record towards it; AC Pan counts to
+// the right, as the record. The buttons stay as they were said last when
+// a report does not carry them. The wheel's finer resolution a mouse may
+// offer (the Resolution Multiplier, a feature report) is left as the
+// mouse has it at its start: a count is a notch.
+//
+// No hardware here: a test built for the host drives it
+// (tests/572_kernel_hid_mouse_runtime.mlx).
+const pointers = @import("./pointers.mlx")
+
+const PointerRecord = pointers.PointerRecord
+
+pub const Report = pointers.Report
+
+// The buttons read (PointerRecord has that many).
+pub const BUTTONS: usize = 5
+// The reports of one interface whose sizes are kept (by their numbers),
+// the usages of one main item, and how deep the global items are pushed.
+const MOST_IDS: usize = 16
+const MOST_USAGES: usize = 16
+const MOST_PUSHED: usize = 4
+// A field's bits and an item's fields beyond which a descriptor is not
+// read on (none of a mouse's has more; the numbers are the device's).
+const MOST_BITS: usize = 64
+const MOST_FIELDS: usize = 4096
+
+// Usages with their page above them.
+const USAGE_X: usize = 0x00010030
+const USAGE_Y: usize = 0x00010031
+const USAGE_WHEEL: usize = 0x00010038
+const USAGE_PAN: usize = 0x000C0238
+const PAGE_BUTTON: usize = 9
+
+// Where a report has a number: in the report of which number (0: reports
+// carry none), from which bit on (counted from after the report's
+// number), in how many bits (0: nowhere).
+pub const Field = struct {
+    id: usize
+    at: usize
+    bits: usize
+}
+
+pub const Layout = struct {
+    // Whether the descriptor said where x and y are; else the reports are
+    // the boot protocol's.
+    described: bool
+    // Whether reports begin with their number.
+    numbered: bool
+    x: Field
+    y: Field
+    wheel: Field
+    pan: Field
+    // Buttons 1 to 5, each a bit.
+    button: [BUTTONS]Field
+    // How many buttons the mouse says it has (the log's; five are read).
+    buttons: usize
+    // The buttons as its reports said them last (PointerRecord's bits).
+    held: u16
+}
+
+// A mouse nothing is known of yet: the boot protocol's reports.
+pub fn init(layout: *Layout) -> void {
+    const none = Field.{ .id = 0, .at = 0, .bits = 0 }
+    layout.*.described = false
+    layout.*.numbered = false
+    layout.*.x = none
+    layout.*.y = none
+    layout.*.wheel = none
+    layout.*.pan = none
+    var index: usize = 0
+    while index < BUTTONS {
+        layout.*.button[index] = none
+        index += 1
+    }
+    layout.*.buttons = 0
+    layout.*.held = 0
+}
+
+// The global items a Push keeps.
+const Globals = struct {
+    page: usize
+    size: usize
+    count: usize
+    id: usize
+}
+
+// A usage of the main item under way, or a range of them (first to last),
+// the page above the usage; `own`: written with its page (four bytes).
+const Usage = struct {
+    first: usize
+    last: usize
+    own: bool
+}
+
+// The usage of field `field` among `count` entries: the entries one after
+// another, a range as many as it names, the last one for every field
+// beyond them; 0 with none.
+fn usageOf(usages: *const [MOST_USAGES]Usage, count: usize, field: usize) -> usize {
+    if count == 0 { return 0 }
+    var before: usize = 0
+    var index: usize = 0
+    while index < count {
+        const first = usages.*[index].first
+        const last = usages.*[index].last
+        const many = if last >= first { last - first + 1 } else { 1 }
+        if field < before + many { return first + (field - before) }
+        before += many
+        index += 1
+    }
+    return usages.*[count - 1].last
+}
+
+// No report's number (they are a byte).
+const NO_REPORT: usize = 0x100
+
+// Whether a field found in report `id` takes the place of `held`: there
+// is none yet, or the one held is in another report than the one that
+// has the movement (`own`) and this one is in it.
+fn takes(held: Field, id: usize, own: usize) -> bool { return held.bits == 0 || (held.id != own && id == own) }
+
+// A mouse's report descriptor (`length` bytes at `data`) read into
+// `layout`: whether it says where x and y are (`layout` is as init left
+// it when not). Where an interface's reports are numbered, the wheels and
+// the buttons are those of the report that has the movement; another
+// report's are read only for what that one does not have (an interface
+// that has a pointer by its place on the screen beside the one by its
+// movement gives each its own buttons and wheel).
+pub fn describe(data: [*]const u8, length: usize, layout: *Layout) -> bool {
+    if !read(data, length, layout, NO_REPORT) { return false }
+    if !layout.*.numbered { return true }
+    return read(data, length, layout, layout.*.x.id)
+}
+
+// The descriptor read once: the first x and y, and of the wheels and the
+// buttons the first, or the first in the report `own`.
+fn read(data: [*]const u8, length: usize, layout: *Layout, own: usize) -> bool {
+    init(layout)
+    var now = Globals.{ .page = 0, .size = 0, .count = 0, .id = 0 }
+    var pushed: [MOST_PUSHED]Globals = undefined
+    var depth: usize = 0
+    var usages: [MOST_USAGES]Usage = undefined
+    var usageCount: usize = 0
+    var minimum: usize = 0
+    var minimumOwn = false
+    var ranged = false
+    // How many bits each report (by its number) has so far.
+    var ids: [MOST_IDS]usize = undefined
+    var filled: [MOST_IDS]usize = undefined
+    var idCount: usize = 0
+    var numbered = false
+    var foundX = false
+    var foundY = false
+    var at: usize = 0
+    while at < length {
+        const prefix = @intCast(usize, data[at])
+        if prefix == 0xFE {
+            // (A long item: its size is the next byte; none is of use here.)
+            if at + 2 >= length { break }
+            at += 3 + @intCast(usize, data[at + 1])
+            continue
+        }
+        var bytes = prefix & 3
+        if bytes == 3 { bytes = 4 }
+        if at + 1 + bytes > length { break }
+        var value: usize = 0
+        var b: usize = 0
+        while b < bytes {
+            value = value | (@intCast(usize, data[at + 1 + b]) << @intCast(u6, b * 8))
+            b += 1
+        }
+        at += 1 + bytes
+        const kind = (prefix >> 2) & 3
+        const tag = prefix >> 4
+        if kind == 1 {
+            if tag == 0 { now.page = value & 0xFFFF }
+            if tag == 7 { now.size = value }
+            if tag == 8 {
+                now.id = value & 0xFF
+                numbered = true
+            }
+            if tag == 9 { now.count = value }
+            if tag == 10 && depth < MOST_PUSHED {
+                pushed[depth] = now
+                depth += 1
+            }
+            if tag == 11 && depth > 0 {
+                depth -= 1
+                now = pushed[depth]
+            }
+            continue
+        }
+        if kind == 2 {
+            // A usage of four bytes has its page in the upper two.
+            const own = bytes == 4
+            const usage = if own { value & 0xFFFFFFFF } else { (now.page << 16) | (value & 0xFFFF) }
+            if tag == 0 && usageCount < MOST_USAGES {
+                usages[usageCount] = Usage.{ .first = usage, .last = usage, .own = own }
+                usageCount += 1
+            }
+            if tag == 1 {
+                minimum = usage
+                minimumOwn = own
+                ranged = true
+            }
+            if tag == 2 && ranged && usageCount < MOST_USAGES {
+                // (The range's page is its minimum's; a maximum written
+                // without one follows it.)
+                const last = if own { usage } else { (minimum & 0xFFFF0000) | (value & 0xFFFF) }
+                usages[usageCount] = Usage.{ .first = minimum, .last = last, .own = minimumOwn }
+                usageCount += 1
+                ranged = false
+            }
+            continue
+        }
+        if kind != 0 { continue }
+        if tag == 8 {
+            // An Input item: `count` fields of `size` bits behind what
+            // the report of this number has already.
+            if now.size > MOST_BITS || now.count > MOST_FIELDS { break }
+            var which: usize = 0
+            while which < idCount && ids[which] != now.id { which += 1 }
+            if which == idCount {
+                if idCount == MOST_IDS { break }
+                ids[idCount] = now.id
+                filled[idCount] = 0
+                idCount += 1
+            }
+            const start = filled[which]
+            // (The usages written before the page they belong to: those
+            // at the end that have another page than the one in force
+            // now take it, up to the first that has it.)
+            var back = usageCount
+            while back > 0 {
+                back -= 1
+                if usages[back].own { continue }
+                if usages[back].first >> 16 == now.page { break }
+                usages[back].first = (now.page << 16) | (usages[back].first & 0xFFFF)
+                usages[back].last = (now.page << 16) | (usages[back].last & 0xFFFF)
+            }
+            // (Data, each field a value of its own: not a constant's
+            // padding, not an array of usages.)
+            if value & 1 == 0 && value & 2 != 0 && now.size != 0 {
+                const relative = value & 4 != 0
+                var f: usize = 0
+                while f < now.count {
+                    const usage = usageOf(&usages, usageCount, f)
+                    const where = Field.{ .id = now.id, .at = start + f * now.size, .bits = now.size }
+                    if usage == USAGE_X && relative && !foundX {
+                        foundX = true
+                        layout.*.x = where
+                    }
+                    if usage == USAGE_Y && relative && !foundY {
+                        foundY = true
+                        layout.*.y = where
+                    }
+                    if usage == USAGE_WHEEL && relative && takes(layout.*.wheel, now.id, own) { layout.*.wheel = where }
+                    if usage == USAGE_PAN && relative && takes(layout.*.pan, now.id, own) { layout.*.pan = where }
+                    if usage >> 16 == PAGE_BUTTON && now.size == 1 {
+                        const number = usage & 0xFFFF
+                        if number >= 1 && number <= BUTTONS && takes(layout.*.button[number - 1], now.id, own) { layout.*.button[number - 1] = where }
+                        if number > layout.*.buttons && number <= 0xFF { layout.*.buttons = number }
+                    }
+                    f += 1
+                }
+            }
+            filled[which] = start + now.size * now.count
+        }
+        // (A main item ends what the local ones said.)
+        usageCount = 0
+        ranged = false
+    }
+    if !foundX || !foundY || layout.*.x.id != layout.*.y.id {
+        init(layout)
+        return false
+    }
+    layout.*.numbered = numbered
+    layout.*.described = true
+    return true
+}
+
+// `bits` bits (32 at most) of a report from bit `at` on, the lowest first.
+fn bitsAt(report: [*]const u8, at: usize, bits: usize) -> usize {
+    var value: usize = 0
+    var k: usize = 0
+    while k < bits && k < 32 {
+        const place = at + k
+        if (@intCast(usize, report[place / 8]) >> @intCast(u6, place % 8)) & 1 != 0 { value = value | (@intCast(usize, 1) << @intCast(u6, k)) }
+        k += 1
+    }
+    return value
+}
+
+// The same as a number with a sign (two's complement in `bits` bits).
+fn signedAt(report: [*]const u8, at: usize, bits: usize) -> isize {
+    const wide = if bits > 32 { 32 } else { bits }
+    if wide == 0 { return 0 }
+    const value = bitsAt(report, at, wide)
+    if (value >> @intCast(u6, wide - 1)) & 1 != 0 { return @bitCast(isize, value) - (@intCast(isize, 1) << @intCast(u6, wide)) }
+    return @bitCast(isize, value)
+}
+
+// Whether `field` is in the report of number `id` whose fields are
+// `bits` bits from `base` on.
+fn has(field: Field, id: usize, base: usize, bits: usize) -> bool { return field.bits != 0 && field.id == id && base + field.at + field.bits <= bits }
+
+// A report of `got` bytes read by `layout`, into `said`: true when it is
+// the pointer's (false: too short, or a report of a number none of the
+// pointer's fields are in).
+pub fn decode(layout: *Layout, report: [*]const u8, got: usize, said: *Report) -> bool {
+    said.*.dx = 0
+    said.*.dy = 0
+    said.*.wheel = 0
+    said.*.pan = 0
+    if !layout.*.described {
+        // (The boot protocol's report: buttons, x, y; what follows is the
+        // device's own.)
+        if got < 3 { return false }
+        layout.*.held = @intCast(u16, report[0] & 7)
+        said.*.buttons = layout.*.held
+        said.*.dx = signedAt(report, 8, 8)
+        said.*.dy = signedAt(report, 16, 8)
+        return true
+    }
+    var id: usize = 0
+    var base: usize = 0
+    if layout.*.numbered {
+        if got < 1 { return false }
+        id = @intCast(usize, report[0])
+        base = 8
+    }
+    const bits = got * 8
+    var any = false
+    if has(layout.*.x, id, base, bits) && has(layout.*.y, id, base, bits) {
+        said.*.dx = signedAt(report, base + layout.*.x.at, layout.*.x.bits)
+        said.*.dy = signedAt(report, base + layout.*.y.at, layout.*.y.bits)
+        any = true
+    }
+    if has(layout.*.wheel, id, base, bits) {
+        said.*.wheel = (0 - signedAt(report, base + layout.*.wheel.at, layout.*.wheel.bits)) * @intCast(isize, PointerRecord.NOTCH)
+        any = true
+    }
+    if has(layout.*.pan, id, base, bits) {
+        said.*.pan = signedAt(report, base + layout.*.pan.at, layout.*.pan.bits) * @intCast(isize, PointerRecord.NOTCH)
+        any = true
+    }
+    var index: usize = 0
+    while index < BUTTONS {
+        if has(layout.*.button[index], id, base, bits) {
+            const bit = @intCast(u16, 1) << @intCast(u4, index)
+            if bitsAt(report, base + layout.*.button[index].at, 1) != 0 {
+                layout.*.held = layout.*.held | bit
+            } else {
+                layout.*.held = layout.*.held & (PointerRecord.BUTTONS ^ bit)
+            }
+            any = true
+        }
+        index += 1
+    }
+    said.*.buttons = layout.*.held
+    return any
+}

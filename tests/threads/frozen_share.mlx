@@ -1,0 +1,246 @@
+// std.sync.Frozen, FrozenSlice, FrozenRegion and Shared, held by many
+// threads at once (Smart Threads step 19, S2; SMART-RUNTIME.md 3.3 and
+// 7.2, frozen_share; spec/04-stdlib/sync.xml). 8 threads, 10,000 rounds
+// each; in every round a thread makes a handle of its own of each
+// (`clone`), reads through it and ends it:
+//
+//   - a Frozen table of 512 numbers and their sum (made by `freeze`):
+//     every read sees the whole table;
+//   - a FrozenSlice of 1,000 numbers (`freezeCopy`);
+//   - a FrozenRegion with a list of 5,000 nodes linked by Refs, walked
+//     whole every 100th round;
+//   - a Shared counter (an Atomic and a Mutex inside): each round adds
+//     to both.
+//
+// At the end each has one handle left, the main thread's; when that
+// ends, the frozen table's `deinit` has run exactly once. Then, on one
+// thread: `Frozen.fromBox` (the box's value where it is: the same
+// address), `forever`, and a Shared's value ended with its last handle.
+// On Linux and on brixOS (tools/check_std_sync.sh, check_brix_sync.sh).
+// Exits 13.
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+const shared = @import("std.shared")
+const owned = @import("std.owned")
+
+const THREADS: usize = 8
+const NOTHING: u64 = 0
+const ROUNDS: u64 = 10000
+const NODES: u64 = 5000
+
+var ended: u32 = 0
+var meters: u32 = 0
+
+const Table = @noncopy(struct) {
+    numbers: [512]u64
+    sum: u64
+
+    fn deinit(self: *Self) -> void { _ = @atomicRmw(u32, &ended, add, 1, acq_rel) }
+}
+
+const Counter = @noncopy(struct) {
+    quick: sync.Atomic(u64)
+    slow: sync.Mutex(u64, 1)
+}
+
+const Node = struct {
+    value: u64
+    next: sync.Ref(Node)
+}
+
+const Meter = @noncopy(struct) {
+    value: u64
+
+    fn deinit(self: *Self) -> void { meters += 1 }
+}
+
+const Context = @noncopy(struct) {
+    table: sync.Frozen(Table)
+    items: sync.FrozenSlice(u32)
+    list: sync.FrozenRegion
+    first: sync.Ref(Node)
+    counter: sync.Shared(Counter)
+    failed: sync.Atomic(u32)
+
+    fn deinit(self: *Self) -> void {
+        self.*.table.deinit()
+        self.*.items.deinit()
+        self.*.list.deinit()
+        self.*.counter.deinit()
+    }
+}
+
+fn contextOf(argument: usize) -> *const Context { return unsafe { @ptrFromInt(*const Context, argument) } }
+
+fn worker(argument: usize) -> void {
+    const context = contextOf(argument)
+    var round: u64 = 0
+    while round < ROUNDS {
+        {
+            var table = context.*.table.clone()
+            const seen = table.get()
+            var sum: u64 = 0
+            var index: usize = 0
+            while index < 512 {
+                sum += seen.*.numbers[index]
+                index += 1
+            }
+            if sum != seen.*.sum { context.*.failed.store(1) }
+            if table.handles() < 2 { context.*.failed.store(2) }
+        }
+        {
+            var items = context.*.items.clone()
+            var sum: u64 = 0
+            for item in items.get() { sum += @intCast(u64, item) }
+            if sum != 1000 * 999 / 2 * 3 { context.*.failed.store(3) }
+        }
+        if round % 100 == 0 {
+            var list = context.*.list.clone()
+            var at = context.*.first
+            var count: u64 = 0
+            var sum: u64 = 0
+            while !at.isNone() {
+                const node = at.getFrozen(&list)
+                sum += node.*.value
+                count += 1
+                at = node.*.next
+            }
+            if count != NODES || sum != NODES * (NODES - 1) / 2 { context.*.failed.store(4) }
+        }
+        {
+            var counter = context.*.counter.clone()
+            _ = counter.get().*.quick.add(1)
+            var guard = counter.get().*.slow.lock()
+            guard.data().* += 2
+        }
+        round += 1
+    }
+}
+
+fn makeTable() -> shared.AllocError!sync.Frozen(Table) {
+    var table = Table.{ .numbers = undefined, .sum = 0 }
+    var index: usize = 0
+    while index < 512 {
+        table.numbers[index] = @intCast(u64, index) * 7 + 1
+        table.sum += table.numbers[index]
+        index += 1
+    }
+    return sync.freeze(Table, shared.heap, @move(table))
+}
+
+fn makeItems() -> shared.AllocError!sync.FrozenSlice(u32) {
+    var numbers: [1000]u32 = undefined
+    var index: usize = 0
+    while index < 1000 {
+        numbers[index] = @intCast(u32, index) * 3
+        index += 1
+    }
+    return sync.freezeCopy(u32, shared.heap, numbers[0..1000])
+}
+
+fn makeList(first: *sync.Ref(Node)) -> shared.AllocError!sync.FrozenRegion {
+    var region = try sync.Region.init(shared.heap)
+    var head = sync.Ref(Node).none()
+    var index: u64 = 0
+    while index < NODES {
+        const node = try sync.Ref(Node).alloc(&region)
+        node.getMut(&region).* = Node.{ .value = index, .next = head }
+        head = node
+        index += 1
+    }
+    first.* = head
+    return @move(region).freeze()
+}
+
+fn threaded() -> shared.AllocError!u8 {
+    var first = sync.Ref(Node).none()
+    var table = try makeTable()
+    var items = try makeItems()
+    var list = try makeList(&first)
+    var counter = try sync.Shared(Counter).init(shared.heap, Counter.{ .quick = sync.Atomic(u64).init(0), .slow = sync.Mutex(u64, 1).init(0) })
+    // (The context holds a handle of each; the bindings above are the
+    // main thread's own, ended at the end of this function.)
+    var context = Context.{
+        .table = table.clone(),
+        .items = items.clone(),
+        .list = list.clone(),
+        .first = first,
+        .counter = counter.clone(),
+        .failed = sync.Atomic(u32).init(0),
+    }
+    var threads: [8]thread.RawThread = undefined
+    var index: usize = 0
+    while index < THREADS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(worker, @intFromPtr(&context)), &threads[index]) } != thread.Spawned.started { return 1 }
+        index += 1
+    }
+    index = 0
+    while index < THREADS {
+        threads[index].join()
+        index += 1
+    }
+    if context.failed.load() != 0 { return 20 + @intCast(u8, context.failed.load()) }
+    if table.handles() != 2 || items.handles() != 2 || list.handles() != 2 || counter.handles() != 2 { return 2 }
+    if counter.get().*.quick.load() != THREADS * ROUNDS { return 3 }
+    {
+        var guard = counter.get().*.slow.lock()
+        if guard.read().* != 2 * THREADS * ROUNDS { return 4 }
+    }
+    context.deinit()
+    if table.handles() != 1 || items.handles() != 1 || list.handles() != 1 || counter.handles() != 1 { return 5 }
+    if @atomicLoad(u32, &ended, acquire) != 0 { return 6 }
+    return 13
+}
+
+fn single() -> shared.AllocError!u8 {
+    {
+        var box = try owned.Box(Meter).init(shared.heap, Meter.{ .value = 41 })
+        const address = @intFromPtr(box.get())
+        var frozen = sync.Frozen(Meter).fromBox(@move(box))
+        if @intFromPtr(frozen.get()) != address || frozen.get().*.value != 41 { return 1 }
+        var second = frozen.clone()
+        if frozen.handles() != 2 || meters != 0 { return 2 }
+        frozen.deinit()
+        if meters != 0 || second.get().*.value != 41 { return 3 }
+    }
+    if meters != 1 { return 4 }
+    var kept: @immutable(*const u64) = &NOTHING
+    {
+        var number = try sync.freeze(u64, shared.heap, 99)
+        var other = number.clone()
+        kept = @move(number).forever()
+        if other.handles() != 2 { return 5 }
+    }
+    // Still there: the handle given up keeps it.
+    if kept.* != 99 { return 6 }
+    {
+        var meter = try sync.Shared(Meter).init(shared.heap, Meter.{ .value = 5 })
+        var again = meter.clone()
+        if again.get().*.value != 5 || meters != 1 { return 7 }
+    }
+    if meters != 2 { return 8 }
+    {
+        var nothing: [1]u64 = [1]u64{ 0 }
+        var empty = try sync.freezeCopy(u64, shared.heap, nothing[0..0])
+        if empty.get().length != 0 { return 9 }
+    }
+    return 13
+}
+
+pub fn main() -> u8 {
+    const outcome = threaded()
+    if outcome == shared.AllocError.OutOfMemory { return 1 }
+    var status: u8 = 0
+    if code(outcome, &status) == shared.AllocError.OutOfMemory { return 1 }
+    if status != 13 { return status }
+    // The main thread's handles ended with `threaded`: the table's end
+    // ran once.
+    if @atomicLoad(u32, &ended, acquire) != 1 { return 40 }
+    const alone = single()
+    if code(alone, &status) == shared.AllocError.OutOfMemory { return 41 }
+    if status != 13 { return 50 + status }
+    if sync.heldCount() != 0 { return 42 }
+    return 13
+}
+
+fn code(outcome: shared.AllocError!u8, into: *u8) -> shared.AllocError!void { into.* = try outcome }

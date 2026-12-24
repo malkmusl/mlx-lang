@@ -55,7 +55,7 @@ ssize_t getdelim(char **, size_t *, int, FILE *);
 FILE *fopen(const char *, const char *);
 FILE *freopen(const char *, const char *, FILE *);
 FILE *fdopen(int, const char *);
-FILE *fmemopen(void *, size_t, const char *);
+FILE *open_memstream(char **, size_t *);
 FILE *tmpfile(void);
 FILE *popen(const char *, const char *);
 int pclose(FILE *);

@@ -1,0 +1,111 @@
+// std.sync.RwLock(T, level), ReadGuard and WriteGuard (Smart Threads step
+// 19, S2; docs/internals/threads/SMART-INTERFACE.md 5.3): a value many
+// threads read at once or one writes. Its level is a typed lock's like a
+// Mutex's (held.mlx): a read guard and a write guard both count.
+//
+// Two words. `gate` is a lock word: a writer holds it for all of its
+// write, a reader only while it adds itself to `readers`. A writer that
+// has the gate waits until the readers that were in have left; readers
+// that arrive meanwhile wait at the gate, so a writer is not kept out
+// by readers that keep coming. `readers` is their count, and its top
+// bit says a writer sleeps on it.
+//
+// Sealed over `@shared` places, its guards `@local`, as mutex.mlx says.
+const words = @import("./word.mlx")
+const holding = @import("./held.mlx")
+const blocks = @import("../owned/block.mlx")
+
+const WRITER_SLEEPS: u32 = 0x80000000
+// The gate's state after into(): no value is left to end.
+const EMPTY: u32 = 0x80000000
+
+pub fn RwLock(comptime T: type, comptime level: u16) -> type {
+    return @sealed(@noncopy(struct) {
+        pub const lockLevel: u16 = level
+
+        gate: @shared(u32)
+        readers: @shared(u32)
+        value: @shared(T)
+
+        pub fn init(value: T) -> Self { return Self.{ .gate = 0, .readers = 0, .value = @move(value) } }
+
+        pub blocking(bounded) fn read(self: *const Self) -> ReadGuard(T, level) {
+            holding.rise(level)
+            words.lockWord(&self.*.gate)
+            _ = @atomicRmw(u32, &self.*.readers, add, 1, acq_rel)
+            words.unlockWord(&self.*.gate)
+            return ReadGuard(T, level).{ .readers = &self.*.readers, .value = &self.*.value }
+        }
+
+        pub blocking(bounded) fn write(self: *const Self) -> WriteGuard(T, level) {
+            holding.rise(level)
+            words.lockWord(&self.*.gate)
+            while true {
+                const seen = @atomicLoad(u32, &self.*.readers, acquire)
+                if seen & ~WRITER_SLEEPS == 0 { break }
+                if seen & WRITER_SLEEPS == 0 {
+                    if !@cmpxchgStrong(u32, &self.*.readers, seen, seen | WRITER_SLEEPS, acq_rel, acquire).0 { continue }
+                }
+                unsafe { words.wait(&self.*.readers, seen | WRITER_SLEEPS) }
+            }
+            // (No reader is in and none gets in: the gate is held.)
+            @atomicStore(u32, &self.*.readers, 0, release)
+            return WriteGuard(T, level).{ .gate = &self.*.gate, .value = &self.*.value }
+        }
+
+        // The value, of a lock nobody else can reach any more:
+        // `@move(lock).into()`.
+        pub fn into(self: Self) -> T {
+            var mine = @move(self)
+            @atomicStore(u32, &mine.gate, EMPTY, monotonic)
+            unsafe { return blocks.moveOut(T, @ptrCast(*T, &mine.value)) }
+        }
+
+        // Ends the value (its `deinit`, when it has one).
+        pub fn deinit(self: *Self) -> void {
+            if comptime @hasDecl(T, "deinit") {
+                if @atomicLoad(u32, &self.*.gate, monotonic) == EMPTY { return }
+                unsafe { @ptrCast(*T, &self.*.value).*.deinit() }
+            }
+        }
+    })
+}
+
+pub fn ReadGuard(comptime T: type, comptime level: u16) -> type {
+    return @local(@sealed(@noncopy(struct) {
+        pub const lockLevel: u16 = level
+
+        readers: ?@shared(*u32) // the lock's count of readers; null once let go
+        value: @shared(*T)
+
+        pub fn read(self: *const Self) -> *const T { unsafe { return @ptrCast(*const T, self.*.value) } }
+
+        pub fn deinit(self: *Self) -> void {
+            if self.*.readers == null { return }
+            // The last reader out wakes the writer that sleeps.
+            if @atomicRmw(u32, self.*.readers.?, sub, 1, acq_rel) == WRITER_SLEEPS | 1 { words.wake(self.*.readers.?, 1) }
+            self.*.readers = null
+            holding.drop(level)
+        }
+    }))
+}
+
+pub fn WriteGuard(comptime T: type, comptime level: u16) -> type {
+    return @local(@sealed(@noncopy(struct) {
+        pub const lockLevel: u16 = level
+
+        gate: ?@shared(*u32)    // the lock's gate; null once let go
+        value: @shared(*T)
+
+        pub fn data(self: *Self) -> *T { unsafe { return @ptrCast(*T, self.*.value) } }
+
+        pub fn read(self: *const Self) -> *const T { unsafe { return @ptrCast(*const T, self.*.value) } }
+
+        pub fn deinit(self: *Self) -> void {
+            if self.*.gate == null { return }
+            words.unlockWord(self.*.gate.?)
+            self.*.gate = null
+            holding.drop(level)
+        }
+    }))
+}

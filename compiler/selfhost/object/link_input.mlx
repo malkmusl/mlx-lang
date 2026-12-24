@@ -1,0 +1,703 @@
+// The objects a link reads (link.mlx), read where they lie: the files are
+// mapped, read only, and what is kept of an object in memory is where its
+// sections, its symbols, their names and its relocations are in the file,
+// and a number for the name of each global symbol (names.mlx). Voyager's
+// objects are two and a half gigabytes; the records of their seven million
+// symbols and four million relocations alone would be one more.
+//
+// The pages of a mapping belong to the system's file cache: the process is
+// not charged with them, the system takes them back when it needs them,
+// and `release` gives them back as soon as an object is done with. An
+// archive's member that the program does not need is looked at for the
+// names it defines and never again.
+//
+// A file that changes while it is linked: one replaced (a new file renamed
+// to its name, as mlx-ar and mlx-ld themselves write) leaves the mapping
+// as it was, the old file whole, and the link is one of the old file. One
+// written over in place is found at the end (unchanged: its size or its
+// time is another), and the program is not written. One cut short in place
+// takes the pages past its new end away: a read there ends the link with
+// SIGBUS, which the crash report says, and no program is written either
+// (link_output.mlx).
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const fs = @import("../../../std/bootstrap/fs.mlx")
+const relocatable = @import("./relocatable.mlx")
+const names_module = @import("./names.mlx")
+
+pub const Allocator = allocator_module.Allocator
+const Names = names_module.Names
+
+const NONE: usize = relocatable.NONE
+const ABSOLUTE: usize = relocatable.ABSOLUTE
+pub const NO_INDEX: u32 = 4294967295
+
+pub const SYMBOL_SIZE: usize = 24
+pub const RELOCATION_SIZE: usize = 24
+const HEADER_SIZE: usize = 64
+const SHT_PROGBITS: usize = 1
+const SHT_SYMTAB: usize = 2
+const SHT_RELA: usize = 4
+const SHT_NOBITS: usize = 8
+const SHT_INIT_ARRAY: usize = 14
+const SHT_FINI_ARRAY: usize = 15
+const SHT_PREINIT_ARRAY: usize = 16
+const SHT_SYMTAB_SHNDX: usize = 18
+const SHF_ALLOC: usize = 2
+const SHF_EXECINSTR: usize = 4
+const SHF_TLS: usize = 1024
+const SHN_LORESERVE: usize = 65280
+const SHN_ABS: usize = 65521
+const SHN_COMMON: usize = 65522
+const SHN_XINDEX: usize = 65535
+const STB_GNU_UNIQUE: u8 = 10
+// A section's alignment beyond this one is damage: the program would be
+// as large, zeros for the most part.
+const MOST_ALIGNMENT: usize = 1073741824
+
+// ---------------------------------------------------------------------------
+// The files
+
+pub const File = struct {
+    path: [*]const u8
+    pathLength: usize
+    address: usize
+    length: usize
+    // Mapped (else read into memory: what is not a plain file).
+    mapped: bool
+    device: usize
+    inode: usize
+    seconds: isize
+    nanoseconds: isize
+}
+
+const MODE_KIND: u32 = 61440
+const MODE_FILE: u32 = 32768
+
+// The file at `path` (NUL-ended) for reading; false when it cannot be.
+pub fn open(result: *File, allocator: Allocator, path: [*]const u8, path_length: usize) -> bool {
+    const file = fs.open(path, fs.READ_ONLY, 0)
+    if !fs.isValid(file) { return false }
+    result.*.path = path
+    result.*.pathLength = path_length
+    result.*.mapped = false
+    var status: fs.Stat = undefined
+    if fs.fileStatus(file, &status) == 0 && status.mode & MODE_KIND == MODE_FILE && status.size > 0 {
+        const length = @bitCast(usize, status.size)
+        const address = fs.mapFile(file, length)
+        if address != 0 {
+            result.*.address = address
+            result.*.length = length
+            result.*.mapped = true
+            result.*.device = status.device
+            result.*.inode = status.inode
+            result.*.seconds = status.modifiedSeconds
+            result.*.nanoseconds = status.modifiedNanoseconds
+            // (The mapping holds the file, whatever becomes of its name.)
+            _ = fs.close(file)
+            return true
+        }
+    }
+    const contents = fs.readToEndAlloc(file, allocator)
+    result.*.address = @intFromPtr(contents.items)
+    result.*.length = contents.length
+    return fs.close(file)
+}
+
+// Whether the file is as it was when it was opened, or another one has
+// taken its name since (which leaves the mapped one alone).
+pub fn unchanged(file: *const File) -> bool {
+    if !file.*.mapped { return true }
+    var status: fs.Stat = undefined
+    if fs.status(file.*.path, &status) != 0 { return true }
+    if status.device != file.*.device || status.inode != file.*.inode { return true }
+    return @bitCast(usize, status.size) == file.*.length && status.modifiedSeconds == file.*.seconds && status.modifiedNanoseconds == file.*.nanoseconds
+}
+
+// ---------------------------------------------------------------------------
+// The objects
+
+pub const Section = struct {
+    // Its bytes (an address, 0 for none).
+    bytes: usize
+    length: usize
+    alignment: usize
+    // Where the linker placed it: an offset in the program's code (TEXT),
+    // data area (DATA, BSS) or TLS image (TDATA).
+    placed: usize
+    priority: u32
+    kind: u8
+    // Its relocations: the first and the last of their blocks (NO_INDEX:
+    // none).
+    firstBlock: u32
+    lastBlock: u32
+}
+
+// Relocations of one section that lie together, as records of ELF's
+// (Elf64_Rela): a file's SHT_RELA section.
+pub const Block = struct {
+    records: usize
+    count: usize
+    section: u32
+    // The next block of the same section.
+    next: u32
+    // The linker's: the first of the GOT words its relocations take.
+    words: u32
+}
+
+// A common symbol (SHN_COMMON) and the zero-data section made for it.
+const Common = struct {
+    symbol: u32
+    section: u32
+}
+
+// In a global symbol's reference: the name's number, and what the symbol
+// is.
+pub const DEFINES: u32 = 2147483648
+pub const IS_WEAK: u32 = 1073741824
+pub const IS_COMMON: u32 = 536870912
+pub const NAME_BITS: u32 = 536870911
+
+pub const Object = struct {
+    pathPointer: [*]const u8
+    pathLength: usize
+    // Whether it is part of the program (an archive's member is once a
+    // symbol of its is needed).
+    included: bool
+    // Its bytes in a mapped file (length 0: in memory).
+    address: usize
+    length: usize
+    sections: [*]Section
+    sectionCount: usize
+    // The file's sections to those kept (NO_INDEX: dropped).
+    kept: [*]u32
+    keptCount: usize
+    // The symbols' records (Elf64_Sym, the null one left out) and names.
+    symbols: usize
+    symbolCount: usize
+    strings: usize
+    stringsLength: usize
+    // The symbols' section numbers beyond 16 bits (0: none).
+    extended: usize
+    commons: [*]Common
+    commonCount: usize
+    blocks: [*]Block
+    blockCount: usize
+    // The symbols from the first that is not local on: a reference for
+    // each (NAME_BITS alone set: not a global one).
+    firstGlobal: usize
+    references: [*]u32
+}
+
+pub const NO_REFERENCE: u32 = NAME_BITS
+
+pub const Symbol = struct {
+    // Its name (an address; nameLength for its length).
+    name: usize
+    binding: u8
+    kind: u8
+    common: bool
+    // The section it is defined in (relocatable.NONE: undefined;
+    // relocatable.ABSOLUTE: `value` itself), and its offset in it.
+    section: usize
+    value: usize
+    size: usize
+}
+
+fn u16At(address: usize) -> usize {
+    unsafe { return @intCast(usize, @ptrFromInt(*const u16, address).*) }
+}
+
+fn u32At(address: usize) -> usize {
+    unsafe { return @intCast(usize, @ptrFromInt(*const u32, address).*) }
+}
+
+fn u64At(address: usize) -> usize {
+    unsafe { return @intCast(usize, @ptrFromInt(*const u64, address).*) }
+}
+
+fn u8At(address: usize) -> u8 {
+    unsafe { return @ptrFromInt(*const u8, address).* }
+}
+
+fn within(offset: usize, size: usize, length: usize) -> bool { return offset <= length && size <= length - offset }
+
+// The length of the name at `name` of `object`'s strings.
+pub fn nameLength(object: *const Object, name: usize) -> usize {
+    const end = object.*.strings + object.*.stringsLength
+    var at = name
+    while at < end && u8At(at) != 0 { at += 1 }
+    return at - name
+}
+
+// Whether the symbol named at `name` is mlx-cc's mark of where a function
+// was defined: a local `@at PATH:LINE` (no C or C++ name has a space).
+pub fn isMarkName(object: *const Object, name: usize) -> bool {
+    if name + 5 > object.*.strings + object.*.stringsLength { return false }
+    return u32At(name) == 544497984 && u8At(name + 4) != 0
+}
+
+fn commonSection(object: *const Object, index: usize) -> usize {
+    var low: usize = 0
+    var high = object.*.commonCount
+    while low < high {
+        const middle = (low + high) / 2
+        if @intCast(usize, object.*.commons[middle].symbol) < index { low = middle + 1 } else { high = middle }
+    }
+    if low < object.*.commonCount && @intCast(usize, object.*.commons[low].symbol) == index { return @intCast(usize, object.*.commons[low].section) }
+    return NONE
+}
+
+// The section the symbol `index`, whose record is at `record`, is in.
+fn sectionOf(object: *const Object, record: usize, index: usize) -> usize {
+    const number = u16At(record + 6)
+    if number == 0 { return NONE }
+    if number < SHN_LORESERVE {
+        if number >= object.*.keptCount { return NONE }
+        const kept = object.*.kept[number]
+        return if kept == NO_INDEX { NONE } else { @intCast(usize, kept) }
+    }
+    if number == SHN_ABS { return ABSOLUTE }
+    if number == SHN_COMMON { return commonSection(object, index) }
+    if number == SHN_XINDEX {
+        const extended = u32At(object.*.extended + index * 4)
+        if extended == 0 || extended >= object.*.keptCount { return NONE }
+        const kept = object.*.kept[extended]
+        return if kept == NO_INDEX { NONE } else { @intCast(usize, kept) }
+    }
+    return NONE
+}
+
+// The symbol `index` of `object`.
+pub fn symbolAt(object: *const Object, index: usize, result: *Symbol) -> void {
+    const record = object.*.symbols + index * SYMBOL_SIZE
+    const information = u8At(record + 4)
+    // (STB_GNU_UNIQUE, g++'s static locals of inline functions and static
+    // members of templates: one in the program, as weak.)
+    result.*.binding = if information >> 4 == STB_GNU_UNIQUE { relocatable.WEAK } else { information >> 4 }
+    result.*.kind = information & 15
+    result.*.name = object.*.strings + u32At(record)
+    result.*.section = sectionOf(object, record, index)
+    // (A common symbol's value is its alignment; it starts its section.)
+    result.*.common = u16At(record + 6) == SHN_COMMON
+    result.*.value = if result.*.common { 0 } else { u64At(record + 8) }
+    result.*.size = u64At(record + 16)
+    if result.*.common { result.*.size = object.*.sections[result.*.section].length }
+}
+
+// The name of a global symbol: its number (names_module.NONE for a symbol
+// that is not global).
+pub fn referenceAt(object: *const Object, index: usize) -> u32 {
+    if index < object.*.firstGlobal { return NO_REFERENCE }
+    return object.*.references[index - object.*.firstGlobal]
+}
+
+// The pages of `object`'s file go back until they are needed again.
+pub fn release(object: *const Object) -> void {
+    if object.*.length > 0 { fs.releaseMapped(object.*.address, object.*.length) }
+}
+
+// Those of `length` bytes at `address`.
+pub fn releasePart(object: *const Object, address: usize, length: usize) -> void {
+    if object.*.length > 0 && length >= 65536 { fs.releaseMapped(address, length) }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+
+fn startsWith(address: usize, limit: usize, text: []const u8) -> bool {
+    if address + text.length > limit { return false }
+    var index: usize = 0
+    while index < text.length {
+        if u8At(address + index) != text[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// The priority of the section named at `at` (`.init_array.00101`: 101;
+// the digits after the name's last dot), NO_PRIORITY for none.
+fn priorityOf(at: usize, limit: usize) -> usize {
+    var end = at
+    while end < limit && u8At(end) != 0 { end += 1 }
+    var start = end
+    while start > at && u8At(start - 1) >= 48 && u8At(start - 1) <= 57 { start -= 1 }
+    if start == end || start == at || u8At(start - 1) != 46 || end - start > 5 { return relocatable.NO_PRIORITY }
+    var priority: usize = 0
+    while start < end {
+        priority = priority * 10 + @intCast(usize, u8At(start) - 48)
+        start += 1
+    }
+    return if priority > relocatable.NO_PRIORITY { relocatable.NO_PRIORITY } else { priority }
+}
+
+// Memory for `count` elements of `size` bytes (none: an address that is
+// not looked at); 0 without memory.
+fn elements(allocator: Allocator, count: usize, size: usize) -> usize {
+    if count == 0 { return 8 }
+    const memory = allocator.alloc(count * size, 8)
+    if memory == null { return 0 }
+    return @intFromPtr(memory.?)
+}
+
+// The kind of the section whose header is at `header`, 0 for one that is
+// not kept.
+fn kindOf(header: usize, names: usize, names_end: usize) -> u8 {
+    const kind = u32At(header + 4)
+    const flags = u64At(header + 8)
+    if flags & SHF_ALLOC == 0 { return 0 }
+    const name = names + u32At(header)
+    if startsWith(name, names_end, ".eh_frame") || startsWith(name, names_end, ".note") { return 0 }
+    if flags & SHF_TLS != 0 { return relocatable.TDATA }
+    if kind == SHT_INIT_ARRAY { return relocatable.INIT }
+    if kind == SHT_FINI_ARRAY { return relocatable.FINI }
+    if kind == SHT_PREINIT_ARRAY { return relocatable.PREINIT }
+    if kind == SHT_NOBITS { return relocatable.BSS }
+    if kind == SHT_PROGBITS { return if flags & SHF_EXECINSTR != 0 { relocatable.TEXT } else { relocatable.DATA } }
+    return 0
+}
+
+// Reads the object (ELF ET_REL, x86_64) of `length` bytes at `address`
+// (kept there; `mapped`: a file's mapping) into `result`, whose path the
+// caller sets, its global symbols' names into `names`: relocatable.read's
+// sections and symbols, but for the relocations, which are looked at when
+// the object is linked (link.mlx). False when the bytes are not such an
+// object.
+pub fn read(result: *Object, allocator: Allocator, names: *Names, address: usize, length: usize, mapped: bool) -> bool {
+    unsafe { if !relocatable.isObject(@ptrFromInt([*]const u8, address), length) { return false } }
+    result.*.address = address
+    result.*.length = if mapped { length } else { 0 }
+    const headers = u64At(address + 40)
+    var header_count = u16At(address + 60)
+    var names_index = u16At(address + 62)
+    if u16At(address + 58) != HEADER_SIZE { return false }
+    // Extended section numbering (SHN_LORESERVE sections or more): the
+    // count in section 0's sh_size, the names' index in its sh_link.
+    if headers != 0 && headers <= length && length - headers >= HEADER_SIZE {
+        if header_count == 0 { header_count = u64At(address + headers + 32) }
+        if names_index == SHN_XINDEX { names_index = u32At(address + headers + 40) }
+    }
+    if header_count == 0 || headers > length || header_count > (length - headers) / HEADER_SIZE { return false }
+    if names_index >= header_count { return false }
+    const first = address + headers
+    const names_offset = u64At(first + names_index * HEADER_SIZE + 24)
+    const names_size = u64At(first + names_index * HEADER_SIZE + 32)
+    if !within(names_offset, names_size, length) { return false }
+    const section_names = address + names_offset
+    const names_end = section_names + names_size
+    // The symbol table and its strings; the symbols' section numbers of
+    // SHN_XINDEX (extended numbering): SHT_SYMTAB_SHNDX, a word per
+    // symbol, linked to the symbol table.
+    var symtab = NONE
+    var sections_kept: usize = 0
+    var block_count: usize = 0
+    var index: usize = 0
+    while index < header_count {
+        const kind = u32At(first + index * HEADER_SIZE + 4)
+        if kind == SHT_SYMTAB { symtab = index }
+        if kind == SHT_RELA { block_count += 1 }
+        if kindOf(first + index * HEADER_SIZE, section_names, names_end) != 0 { sections_kept += 1 }
+        index += 1
+    }
+    result.*.symbols = address
+    result.*.symbolCount = 0
+    result.*.strings = address
+    result.*.stringsLength = 0
+    result.*.extended = 0
+    var extended_count: usize = 0
+    var common_count: usize = 0
+    if symtab != NONE {
+        const header = first + symtab * HEADER_SIZE
+        const offset = u64At(header + 24)
+        const size = u64At(header + 32)
+        const strings = u32At(header + 40)
+        if strings >= header_count || !within(offset, size, length) { return false }
+        const strings_offset = u64At(first + strings * HEADER_SIZE + 24)
+        const strings_size = u64At(first + strings * HEADER_SIZE + 32)
+        if !within(strings_offset, strings_size, length) { return false }
+        result.*.strings = address + strings_offset
+        result.*.stringsLength = strings_size
+        const count = size / SYMBOL_SIZE
+        if count > 1 {
+            result.*.symbols = address + offset + SYMBOL_SIZE
+            result.*.symbolCount = count - 1
+        }
+        index = 0
+        while index < header_count {
+            const at = first + index * HEADER_SIZE
+            if u32At(at + 4) == SHT_SYMTAB_SHNDX && u32At(at + 40) == symtab {
+                const extended_offset = u64At(at + 24)
+                const extended_size = u64At(at + 32)
+                if !within(extended_offset, extended_size, length) { return false }
+                result.*.extended = address + extended_offset + 4
+                extended_count = if extended_size < 4 { 0 } else { extended_size / 4 - 1 }
+            }
+            index += 1
+        }
+        // Every symbol's name and section number within the file; the
+        // first that is not local, the common ones.
+        result.*.firstGlobal = result.*.symbolCount
+        index = 0
+        while index < result.*.symbolCount {
+            const record = result.*.symbols + index * SYMBOL_SIZE
+            if u32At(record) > strings_size { return false }
+            const number = u16At(record + 6)
+            if number >= SHN_LORESERVE {
+                if number == SHN_COMMON {
+                    if u64At(record + 8) > MOST_ALIGNMENT { return false }
+                    common_count += 1
+                }
+                if number == SHN_XINDEX && index >= extended_count { return false }
+            }
+            if u8At(record + 4) >= 16 && result.*.firstGlobal == result.*.symbolCount { result.*.firstGlobal = index }
+            index += 1
+        }
+    } else {
+        result.*.firstGlobal = 0
+    }
+    // (As many numbers as 32 bits have; a file has no such count.)
+    if result.*.symbolCount >= 4294967295 || header_count >= 4294967295 { return false }
+    // The sections kept, then the common symbols' own.
+    const section_memory = elements(allocator, sections_kept + common_count, @sizeOf(Section))
+    const kept_memory = elements(allocator, header_count, 4)
+    const common_memory = elements(allocator, common_count, @sizeOf(Common))
+    const block_memory = elements(allocator, block_count, @sizeOf(Block))
+    const reference_memory = elements(allocator, result.*.symbolCount - result.*.firstGlobal, 4)
+    if section_memory == 0 || kept_memory == 0 || common_memory == 0 || block_memory == 0 || reference_memory == 0 { return false }
+    unsafe {
+        result.*.sections = @ptrFromInt([*]Section, section_memory)
+        result.*.kept = @ptrFromInt([*]u32, kept_memory)
+        result.*.commons = @ptrFromInt([*]Common, common_memory)
+        result.*.blocks = @ptrFromInt([*]Block, block_memory)
+        result.*.references = @ptrFromInt([*]u32, reference_memory)
+    }
+    result.*.sectionCount = 0
+    result.*.keptCount = header_count
+    result.*.commonCount = 0
+    result.*.blockCount = 0
+    index = 0
+    while index < header_count {
+        const header = first + index * HEADER_SIZE
+        const kind = kindOf(header, section_names, names_end)
+        result.*.kept[index] = NO_INDEX
+        if kind != 0 {
+            const offset = u64At(header + 24)
+            const size = u64At(header + 32)
+            const nobits = u32At(header + 4) == SHT_NOBITS
+            if !nobits && !within(offset, size, length) || u64At(header + 48) > MOST_ALIGNMENT { return false }
+            // (.tbss: no bytes, zeros.)
+            const contents = if nobits { 0 } else { address + offset }
+            result.*.kept[index] = addSection(result, kind, contents, size, u64At(header + 48))
+            if kind == relocatable.INIT || kind == relocatable.FINI || kind == relocatable.PREINIT {
+                result.*.sections[result.*.sectionCount - 1].priority = @intCast(u32, priorityOf(section_names + u32At(header), names_end))
+            }
+        }
+        index += 1
+    }
+    if common_count > 0 {
+        index = 0
+        while index < result.*.symbolCount {
+            const record = result.*.symbols + index * SYMBOL_SIZE
+            if u16At(record + 6) == SHN_COMMON {
+                // Zero data of its own: the symbol's value is the
+                // alignment.
+                const section = addSection(result, relocatable.BSS, 0, u64At(record + 16), u64At(record + 8))
+                result.*.commons[result.*.commonCount] = Common.{ .symbol = @intCast(u32, index), .section = section }
+                result.*.commonCount += 1
+            }
+            index += 1
+        }
+    }
+    // The relocations of the sections kept.
+    index = 0
+    while index < header_count {
+        const header = first + index * HEADER_SIZE
+        if u32At(header + 4) == SHT_RELA {
+            const target = u32At(header + 44)
+            if target < header_count && result.*.kept[target] != NO_INDEX {
+                const offset = u64At(header + 24)
+                const size = u64At(header + 32)
+                if !within(offset, size, length) { return false }
+                addBlock(result, address + offset, size / RELOCATION_SIZE, result.*.kept[target])
+            }
+        }
+        index += 1
+    }
+    return readNames(result, names)
+}
+
+fn addSection(result: *Object, kind: u8, bytes: usize, length: usize, alignment: usize) -> u32 {
+    const index = result.*.sectionCount
+    result.*.sections[index] = Section.{ .bytes = bytes, .length = length, .alignment = if alignment == 0 { 1 } else { alignment }, .placed = 0, .priority = @intCast(u32, relocatable.NO_PRIORITY), .kind = kind, .firstBlock = NO_INDEX, .lastBlock = NO_INDEX }
+    result.*.sectionCount = index + 1
+    return @intCast(u32, index)
+}
+
+fn addBlock(result: *Object, records: usize, count: usize, section: u32) -> void {
+    const index = @intCast(u32, result.*.blockCount)
+    result.*.blocks[result.*.blockCount] = Block.{ .records = records, .count = count, .section = section, .next = NO_INDEX, .words = 0 }
+    result.*.blockCount += 1
+    const place = &result.*.sections[@intCast(usize, section)]
+    if place.*.firstBlock == NO_INDEX { place.*.firstBlock = index } else { result.*.blocks[@intCast(usize, place.*.lastBlock)].next = index }
+    place.*.lastBlock = index
+}
+
+// The global symbols' names, and whether each defines its own.
+fn readNames(result: *Object, names: *Names) -> bool {
+    var index = result.*.firstGlobal
+    while index < result.*.symbolCount {
+        const record = result.*.symbols + index * SYMBOL_SIZE
+        const binding = u8At(record + 4) >> 4
+        var reference = NO_REFERENCE
+        if binding == relocatable.GLOBAL || binding == relocatable.WEAK || binding == STB_GNU_UNIQUE {
+            const offset = u32At(record)
+            var hash: u64 = 0
+            const name = result.*.strings + offset
+            const length = names_module.measure(name, result.*.stringsLength - offset, &hash)
+            var number = names_module.NONE
+            unsafe { number = names_module.intern(names, @ptrFromInt([*]const u8, name), length, hash) }
+            if number == names_module.NONE { return false }
+            reference = number
+            if binding != relocatable.GLOBAL { reference |= IS_WEAK }
+            if sectionOf(result, record, index) != NONE { reference |= DEFINES }
+            if u16At(record + 6) == SHN_COMMON { reference |= IS_COMMON }
+        }
+        result.*.references[index - result.*.firstGlobal] = reference
+        index += 1
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// An object in memory
+
+fn putU16(address: usize, value: usize) -> void {
+    unsafe { @ptrFromInt(*u16, address).* = @intCast(u16, value) }
+}
+
+fn putU32(address: usize, value: usize) -> void {
+    unsafe { @ptrFromInt(*u32, address).* = @intCast(u32, value) }
+}
+
+fn putU64(address: usize, value: usize) -> void {
+    unsafe { @ptrFromInt(*u64, address).* = @intCast(u64, value) }
+}
+
+// `object` (a compiler's unit) in the form of a file's: its symbols and
+// relocations as ELF's records, in their order, the sections' contents
+// where they are.
+pub fn fromObject(result: *Object, allocator: Allocator, names: *Names, object: *relocatable.Object) -> bool {
+    const section_count = relocatable.sectionCount(object)
+    const symbol_count = relocatable.symbolCount(object)
+    const relocation_count = relocatable.relocationCount(object)
+    result.*.pathPointer = object.*.pathPointer
+    result.*.pathLength = object.*.pathLength
+    result.*.address = 0
+    result.*.length = 0
+    var string_bytes: usize = 1
+    var common_count: usize = 0
+    var first_global = symbol_count
+    var index: usize = 0
+    while index < symbol_count {
+        const symbol = relocatable.symbolAt(object, index)
+        string_bytes += symbol.*.nameLength + 1
+        if symbol.*.common { common_count += 1 }
+        if symbol.*.binding != relocatable.LOCAL && first_global == symbol_count { first_global = index }
+        index += 1
+    }
+    var runs: usize = 0
+    index = 0
+    while index < relocation_count {
+        if index == 0 || relocatable.relocationAt(object, index).*.section != relocatable.relocationAt(object, index - 1).*.section { runs += 1 }
+        index += 1
+    }
+    if symbol_count >= 4294967295 || string_bytes >= 4294967295 || section_count >= 4294967294 { return false }
+    const section_memory = elements(allocator, section_count, @sizeOf(Section))
+    const kept_memory = elements(allocator, section_count + 1, 4)
+    const common_memory = elements(allocator, common_count, @sizeOf(Common))
+    const block_memory = elements(allocator, runs, @sizeOf(Block))
+    const reference_memory = elements(allocator, symbol_count - first_global, 4)
+    const symbol_memory = elements(allocator, symbol_count, SYMBOL_SIZE)
+    const extended_memory = elements(allocator, symbol_count, 4)
+    const relocation_memory = elements(allocator, relocation_count, RELOCATION_SIZE)
+    const string_memory = elements(allocator, string_bytes, 1)
+    if section_memory == 0 || kept_memory == 0 || common_memory == 0 || block_memory == 0 || reference_memory == 0 || symbol_memory == 0 || extended_memory == 0 || relocation_memory == 0 || string_memory == 0 { return false }
+    var strings: [*]u8 = undefined
+    unsafe {
+        result.*.sections = @ptrFromInt([*]Section, section_memory)
+        result.*.kept = @ptrFromInt([*]u32, kept_memory)
+        result.*.commons = @ptrFromInt([*]Common, common_memory)
+        result.*.blocks = @ptrFromInt([*]Block, block_memory)
+        result.*.references = @ptrFromInt([*]u32, reference_memory)
+        strings = @ptrFromInt([*]u8, string_memory)
+    }
+    result.*.sectionCount = 0
+    result.*.blockCount = 0
+    result.*.symbols = symbol_memory
+    result.*.symbolCount = symbol_count
+    result.*.strings = string_memory
+    result.*.stringsLength = string_bytes
+    result.*.extended = extended_memory
+    result.*.firstGlobal = first_global
+    result.*.keptCount = section_count + 1
+    result.*.commonCount = 0
+    result.*.kept[0] = NO_INDEX
+    index = 0
+    while index < section_count {
+        const section = relocatable.sectionAt(object, index)
+        // (Zero data has no bytes, whatever its record says.)
+        const bytes = if section.*.kind == relocatable.BSS { 0 } else { @intFromPtr(section.*.bytes) }
+        result.*.kept[index + 1] = addSection(result, section.*.kind, bytes, section.*.length, section.*.alignment)
+        result.*.sections[index].priority = @intCast(u32, section.*.priority)
+        index += 1
+    }
+    // A number for each section, whatever their count (SHN_XINDEX).
+    strings[0] = 0
+    var string_at: usize = 1
+    index = 0
+    while index < symbol_count {
+        const symbol = relocatable.symbolAt(object, index)
+        const record = symbol_memory + index * SYMBOL_SIZE
+        putU32(record, string_at)
+        unsafe { @ptrFromInt([*]u8, record)[4] = (symbol.*.binding << 4) | symbol.*.kind }
+        unsafe { @ptrFromInt([*]u8, record)[5] = 0 }
+        var number = SHN_XINDEX
+        var extended: usize = 0
+        if symbol.*.section == NONE {
+            number = 0
+        } else if symbol.*.section == ABSOLUTE {
+            number = SHN_ABS
+        } else if symbol.*.common {
+            number = SHN_COMMON
+            result.*.commons[result.*.commonCount] = Common.{ .symbol = @intCast(u32, index), .section = @intCast(u32, symbol.*.section) }
+            result.*.commonCount += 1
+        } else {
+            extended = symbol.*.section + 1
+        }
+        putU16(record + 6, number)
+        putU32(extended_memory + index * 4, extended)
+        putU64(record + 8, symbol.*.value)
+        putU64(record + 16, symbol.*.size)
+        var byte: usize = 0
+        while byte < symbol.*.nameLength {
+            strings[string_at + byte] = symbol.*.namePointer[byte]
+            byte += 1
+        }
+        strings[string_at + byte] = 0
+        string_at += byte + 1
+        index += 1
+    }
+    index = 0
+    while index < relocation_count {
+        const relocation = relocatable.relocationAt(object, index)
+        const record = relocation_memory + index * RELOCATION_SIZE
+        putU64(record, relocation.*.offset)
+        putU64(record + 8, ((relocation.*.symbol + 1) << 32) | @intCast(usize, relocation.*.kind))
+        putU64(record + 16, @bitCast(usize, relocation.*.addend))
+        if index == 0 || relocation.*.section != relocatable.relocationAt(object, index - 1).*.section {
+            addBlock(result, record, 0, @intCast(u32, relocation.*.section))
+        }
+        result.*.blocks[result.*.blockCount - 1].count += 1
+        index += 1
+    }
+    return readNames(result, names)
+}

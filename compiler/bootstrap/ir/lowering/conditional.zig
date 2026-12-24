@@ -8,8 +8,9 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
     const condition_node = builder.sema.ast_tree.extra_data[start];
     const has_else = node.data.rhs > start + 2;
     if (builder.sema.const_values.get(condition_node)) |condition| {
-        if (condition != 0) return builder.lowerNode(builder.sema.ast_tree.extra_data[start + 1]);
-        if (has_else) return builder.lowerNode(builder.sema.ast_tree.extra_data[start + 2]);
+        const type_id = builder.sema.node_types.get(node_index) orelse 0;
+        if (condition != 0) return branchValue(builder, builder.sema.ast_tree.extra_data[start + 1], type_id);
+        if (has_else) return branchValue(builder, builder.sema.ast_tree.extra_data[start + 2], type_id);
         return null;
     }
 
@@ -55,9 +56,13 @@ pub fn lower(builder: anytype, node_index: Node.Index) !?Inst.Index {
 
 /// A branch's value; where the result is an optional whose null is no
 /// niche (`?u32`, `?Point`: optionals.zig), as one
-/// (null, or a value with its presence: LirBuilder.lowerTyped).
+/// (null, or a value with its presence: LirBuilder.lowerTyped), and where
+/// it is an f32 or f64, with the bits of that type (the literal of `if c
+/// { 1.0 } else { x }` with an f32 x was stored as the low half of an
+/// f64: 0.0).
 pub fn branchValue(builder: anytype, branch: Node.Index, result_type: u32) !?Inst.Index {
     if (builder.sema.type_pool.taggedOptionalChild(result_type) != null or
-        builder.sema.type_pool.optionalAggregateChild(result_type) != null) return builder.lowerTyped(branch, result_type);
+        builder.sema.type_pool.optionalAggregateChild(result_type) != null or
+        builder.sema.type_pool.get(result_type).isFloat()) return builder.lowerTyped(branch, result_type);
     return builder.lowerNode(branch);
 }

@@ -1,0 +1,208 @@
+// The USB driver (projects/brix/kernel/usb.mlx, built for the host)
+// against an xHCI controller played by a thread
+// (tests/support/xhci_card.mlx), what it does when the controller does not
+// answer:
+// - a mouse plugged in is brought up and its reports are taken; pulled
+//   out, its slot goes back and its pages with it (every one: as many are
+//   free as before);
+// - a second mouse plugged in while the first one moves, and the
+//   controller never finishes the command about it: the kernel waits its
+//   second, not as long as the mouse moves (80 seconds here; the wait
+//   began anew at every event). The same for a control transfer the device does
+//   not answer;
+// - Address Device not answered, nor the Disable Slot after it: the slot's
+//   pages stay the controller's, and its entry in the device context
+//   array: the controller does both commands later, and reaches no page
+//   that is somebody else's. (They were given back at once, the entry
+//   made 0.) Then the same with Configure Endpoint. Address Device
+//   refused by a controller that lets go of the slot: the pages go back;
+// - a controller that wants 1023 scratchpad buffers is refused (its array
+//   is one page, 512 of them; the others went into the page behind it),
+//   one that wants 512 is not.
+// Exits 13.
+const std = @import("std")
+const usb = @import("../projects/brix/kernel/usb.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const device_memory = @import("./support/device_memory.mlx")
+const card = @import("./support/xhci_card.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+const ENABLE_SLOT: u32 = 9
+const ADDRESS_DEVICE: u32 = 11
+const CONFIGURE_ENDPOINT: u32 = 12
+const SECOND: usize = 1000000000
+
+var controller: usb.Xhci = undefined // (per run)
+
+// The controller brought up anew, nothing plugged in.
+fn boot() -> bool {
+    var k: usize = 0
+    while k < card.plugged.length {
+        @atomicStore(u32, &card.plugged[k], 0, release)
+        k += 1
+    }
+    @atomicStore(u32, &card.moves, 0, release)
+    @atomicStore(u32, &card.stand, 0, release)
+    @atomicStore(u32, &card.mute, 0, release)
+    @atomicStore(u32, &card.addressCode, 1, release)
+    controller.present = false
+    controller.index = 0
+    controller.regs = card.registers
+    if !controller.start() { return false }
+    controller.present = true
+    card.settle()
+    return true
+}
+
+fn plug(port: usize, there: bool) -> void {
+    @atomicStore(u32, &card.plugged[port], if there { 1 } else { 0 }, release)
+    card.settle()
+}
+
+fn mice() -> usize {
+    var count: usize = 0
+    var k: usize = 0
+    while k < usb.MAX_HID {
+        if controller.hids[k].present { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+// Rounds of the driver's work, a tick of the timer (10 ms) apart, until it
+// reads `count` mice; whether it does within a few seconds.
+fn until(count: usize) -> bool {
+    var round: usize = 0
+    while round < 300 {
+        if mice() == count { return true }
+        device_memory.pass(10)
+        usb.serve(&controller, true)
+        card.settle()
+        round += 1
+    }
+    return false
+}
+
+// The longest a round of the driver's work takes, of `rounds`.
+fn longest(rounds: usize) -> usize {
+    var most: usize = 0
+    var round: usize = 0
+    while round < rounds {
+        const from = device_memory.now()
+        usb.serve(&controller, true)
+        const took = device_memory.now() - from
+        if took > most { most = took }
+        device_memory.pass(10)
+        card.settle()
+        round += 1
+    }
+    return most
+}
+
+fn free() -> usize { return memory.allFrames().freeBytes() }
+
+// The second mouse's bring-up while the first one moves: a round of the
+// driver is over in a few of its seconds (a command, or a transfer and
+// the Disable Slot after it), and the first one's reports were taken.
+fn heldWhileMoving() -> bool {
+    const before = @atomicLoad(u32, &card.said, acquire)
+    @atomicStore(u32, &card.moves, 10000, release)
+    plug(2, true)
+    const took = longest(40)
+    const left = @atomicLoad(u32, &card.moves, acquire)
+    @atomicStore(u32, &card.moves, 0, release)
+    return took < 30 * SECOND && left > 0 && @atomicLoad(u32, &card.said, acquire) - before > 50
+}
+
+// `kind` never done while the driver waits, then done after all.
+fn doneLate(kind: u32) -> u8 {
+    if !boot() { return 1 }
+    const strays = @atomicLoad(u32, &card.strays, acquire)
+    @atomicStore(u32, &card.stand, kind, release)
+    plug(1, true)
+    _ = longest(60)
+    if controller.present || @atomicLoad(u32, &card.standing, acquire) == 0 { return 2 }
+    // (What the kernel has to give goes to others meanwhile.)
+    var taken: [32]usize = undefined
+    var k: usize = 0
+    while k < 32 {
+        taken[k] = memory.allFrames().allocate()
+        k += 1
+    }
+    const done = @atomicLoad(u32, &card.commands, acquire)
+    @atomicStore(u32, &card.stand, 0, release)
+    card.settle()
+    if @atomicLoad(u32, &card.commands, acquire) - done < 2 { return 3 }
+    var result: u8 = 0
+    k = 0
+    while k < 32 {
+        // (Whoever has a page now finds it as it was given: zeros.)
+        if device_memory.bytesAt(taken[k])[0] != 0 { result = 4 }
+        memory.allFrames().free(taken[k])
+        k += 1
+    }
+    if @atomicLoad(u32, &card.strays, acquire) != strays { return 5 }
+    return result
+}
+
+fn check() -> u8 {
+    // A mouse, its reports, and gone again.
+    if !boot() { return 1 }
+    const before = free()
+    plug(1, true)
+    if !until(1) { return 2 }
+    @atomicStore(u32, &card.moves, 600, release)
+    _ = longest(700)
+    if @atomicLoad(u32, &card.moves, acquire) != 0 { return 3 }
+    plug(1, false)
+    if !until(0) { return 4 }
+    if free() != before || @atomicLoad(u32, &card.strays, acquire) != 0 { return 5 }
+
+    // The controller stands at the next slot's command, and the mouse
+    // moves; then a device that does not answer.
+    if !boot() { return 10 }
+    plug(1, true)
+    if !until(1) { return 11 }
+    @atomicStore(u32, &card.stand, ENABLE_SLOT, release)
+    if !heldWhileMoving() { return 12 }
+    if !boot() { return 13 }
+    plug(1, true)
+    if !until(1) { return 14 }
+    @atomicStore(u32, &card.mute, 2, release)
+    if !heldWhileMoving() { return 15 }
+
+    // Commands done after the driver gave up on them.
+    var late = doneLate(ADDRESS_DEVICE)
+    if late != 0 { return 20 + late }
+    late = doneLate(CONFIGURE_ENDPOINT)
+    if late != 0 { return 30 + late }
+
+    // Refused, and the slot let go: everything goes back.
+    if !boot() { return 40 }
+    const had = free()
+    const disabled = @atomicLoad(u32, &card.disabled, acquire)
+    @atomicStore(u32, &card.addressCode, 4, release)
+    plug(1, true)
+    _ = longest(60)
+    if mice() != 0 || !controller.present || @atomicLoad(u32, &card.disabled, acquire) - disabled != 3 { return 41 }
+    if free() != had { return 42 }
+
+    // Scratchpad buffers.
+    card.wantScratchpads(1023)
+    const log = console.logLength()
+    if boot() { return 50 }
+    if !device_memory.logged(log, "1023 scratchpad buffers is not driven") { return 51 }
+    card.wantScratchpads(512)
+    if !boot() { return 52 }
+    return 13
+}
+
+pub fn main() -> u8 {
+    if !device_memory.init() || !card.start() { return 90 }
+    const result = check()
+    card.stop()
+    if result == 13 { say("xhci: a wait has one end whatever else moves, a slot's pages go back when the controller let go of it\n") }
+    return result
+}

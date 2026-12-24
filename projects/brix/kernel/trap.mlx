@@ -24,6 +24,8 @@ const Hold = counters.Hold
 const cpu = @import("./cpu.mlx")
 const smp = @import("./smp.mlx")
 const memory = @import("./memory.mlx")
+const archive = @import("./archive.mlx")
+const vfs = @import("./vfs.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 const User = @import("./bytes.mlx").User
 const layout = @import("../layout.mlx")
@@ -178,7 +180,12 @@ export fn brix_trap(address: usize) -> void {
     // (Whether this entry ends a time slice: what can run is looked at
     // again on the way out; any other may have made a process ready.)
     const sliceEnd = user && (frame.*.vector == layout.Vector.LAPIC_TIMER || Irq.of(frame.*.vector) == Irq.TIMER)
-    const notice = handle(frame)
+    var notice = handle(frame)
+    // A chunk of a packed file of the boot archive that the call or the
+    // fault needs and claimed for this processor (archive.mlx's Store)
+    // is unpacked now, the kernel let go: nothing here on any other
+    // entry.
+    if user && archive.files().*.claims != 0 && archive.files().begin(id) { notice |= unpackClaimed(id) }
     // The thread this processor ran was ended meanwhile (its process
     // ended on another processor, which sent the interrupt that brought
     // this one here), or its process was stopped: it gives way. (Its
@@ -213,6 +220,31 @@ export fn brix_trap(address: usize) -> void {
     // go: one interrupt's round trip to the processors that run its
     // process's other threads.
     if notice != 0 { held(frame, id) }
+}
+
+// Processor `id` unpacks the chunk it claimed in this entry (a read of a
+// packed file's bytes, a fault on a page of a program that runs from
+// one): with the kernel let go, as if the thread were in user mode
+// already (its interrupts stay off for the chunk: a few milliseconds),
+// so that no other processor waits for the kernel behind it; then it
+// takes the kernel again and the chunk's pages are there (publishFor).
+// The call was set to be made again, the faulting access is made again
+// anyway. What the thread's record says by then (it was ended from
+// another processor meanwhile, or its process stopped) is the answer:
+// brix_trap has it give way as for an entry that found it so.
+fn unpackClaimed(id: usize) -> usize {
+    const store = archive.files()
+    smp.unlockToUser()
+    store.unpackFor(id)
+    const entered = cpu.Cpu.timestamp()
+    smp.leaveUser(id, entered)
+    smp.lockAt(id, entered)
+    smp.holdFor(Hold.FAULT)
+    store.publishFor(id)
+    vfs.archiveSaid()
+    const now = scheduler.processes().runningPair()
+    const t: *Thread = now.1
+    return @intCast(usize, t.*.notice)
 }
 
 // The thread this processor ran, whose record had something to say when
@@ -289,7 +321,7 @@ export fn brix_ap(id: usize) -> void {
             smp.resetArena(id)
             // (Its first way to user mode: the process's clock starts.)
             smp.unlockToUser()
-            cpu.Cpu.resume(@intFromPtr(frame))
+            unsafe { cpu.Cpu.resume(@intFromPtr(frame)) }
         }
         smp.rest(id, true)
         smp.unlock()
@@ -338,6 +370,8 @@ fn handle(frame: *Frame) -> usize {
     if frame.isSystemCall() {
         counters.all().*.systemCalls += 1
         const number = frame.*.rax
+        // (The call it waited in is made again now, or this is another.)
+        t.*.inCall = false
         // brixOS's own calls, or Linux's (the translation layer).
         if native.isNative(number) {
             return notice | after(frame, p, t, number, native.calls().handle(frame, p, t))
@@ -349,7 +383,7 @@ fn handle(frame: *Frame) -> usize {
     // call: Process.prepare's write flag made those pages the process's
     // own and writable first. A kernel fault on a page of the program is
     // still taken here, and the kernel stops on one this does not make.)
-    if frame.*.vector == Exception.PAGE_FAULT && p.fault(cpu.Cpu.faultAddress(), frame.*.code & Exception.WRITE != 0) {
+    if frame.*.vector == Exception.PAGE_FAULT && p.fault(cpu.Cpu.faultAddress(), frame.*.code & Exception.WRITE != 0, frame.fromUser() && smp.depth() == 1) {
         counters.all().*.pageFaults += 1
         // (A page whose change is not complete, or a copy-on-write break
         // where other processors run the process: the access is made
@@ -559,8 +593,12 @@ fn deliver(frame: *Frame) -> void {
         // The events sent to this thread alone (thread_event), once no
         // upcall was entered on it for the process's own just now (a
         // fault's goes first: its report has the registers it met).
+        // (A thread that goes to its SYSCALL to make a call again is in
+        // that call until it is there, `inCall`: an interrupt before the
+        // instruction runs can bring an event, whose upcall ends the call
+        // with what was decided. Were the call forgotten here, the
+        // upcall's own waits would be given that, a hand-over too.)
         if t.*.sentCount != 0 && frame.*.rip == at && deliverThread(frame, p, t) { continue }
-        t.*.inCall = false
         t.*.endedCall = Thread.NO_ENDED_CALL
         return
     }
@@ -649,7 +687,7 @@ fn deliverNative(frame: *Frame, p: *Process, t: *Thread) -> bool {
     } else if Event.ignoredByDefault(record.kind) || p.*.pid == scheduler.Scheduler.FIRST_PID {
         // Nothing.
     } else if Event.stops(record.kind) {
-        t.*.inCall = false
+        t.stopCall()
         next(frame, table.stop(frame, record.kind, record.detail))
     } else {
         end(frame, p, Ending.event(record.kind, record.detail))
@@ -681,7 +719,7 @@ fn deliverLinux(frame: *Frame, p: *Process, t: *Thread) -> bool {
             t.*.inCall = false
         }
         t.*.outcome = thread.Outcome.NONE
-        p.*.signals.endCall(frame, number, call == system.Number.PAUSE || call == system.Number.RT_SIGSUSPEND, &t.*.inCall)
+        p.*.signals.endCall(frame, number, system.Number.neverRestarted(call), &t.*.inCall)
         // A native call says so in its own status.
         if native.isNative(call) && frame.*.rax == @bitCast(usize, @intCast(isize, -4)) { frame.*.rax = @bitCast(usize, -status_module.Status.code(status_module.Status.interrupted)) }
         const base = p.*.signals.place(view, frame, number)
@@ -699,7 +737,7 @@ fn deliverLinux(frame: *Frame, p: *Process, t: *Thread) -> bool {
     } else if p.*.pid == scheduler.Scheduler.FIRST_PID || p.*.signals.ignoredNow(number) {
         // Nothing (the shell neither ends nor stops by a signal).
     } else if p.*.signals.stopsNow(number) {
-        t.*.inCall = false
+        t.stopCall()
         next(frame, scheduler.processes().stop(frame, event.kind, event.detail))
     } else {
         end(frame, p, Ending.event(event.kind, event.detail))

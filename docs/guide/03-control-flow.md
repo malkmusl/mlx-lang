@@ -256,10 +256,16 @@ pub fn main() u8 {
 
 (`tests/63_labeled_continue_runtime.mlx` → 3)
 
+The loop's value has the type it is given to, or the one its breaks have in
+common, whichever of them comes first, and a literal is a value of that
+type: `const x: f32 = while true { break 0.1 }`, or `break null` before a
+`break found` of a `?u32` (`tests/898_loop_value_numbers_runtime.mlx`).
+
 Breaking to an undeclared label (`tests/54_unknown_loop_label.mlx`) is
 rejected at compile time, and a value-carrying `break` outside an infinite
 (`while true`) loop is also rejected
-(`tests/64_break_value_requires_infinite_loop.mlx`).
+(`tests/64_break_value_requires_infinite_loop.mlx`), as are breaks whose
+values have no type in common (`tests/support/loop_value_invalid`).
 
 ## `match`
 

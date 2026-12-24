@@ -73,7 +73,7 @@ SERVICE
     local host=$!
     for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.1; done
     WAYLAND_DISPLAY="host-$name" timeout 120 "$work/kepler" --renderer cpu --size ${SIZE:-640x400} --no-fps --socket wayland-mlx \
-        --dock none --topbar none --launcher none --xwayland none --run "$work/$name.sh" > "$work/compositor.log" 2>&1 || true
+        --dock none --topbar none --launcher none --xwayland none --grant "$work/mlx-capture" --run "$work/$name.sh" > "$work/compositor.log" 2>&1 || true
     wait "$host" || true
     kill "$bus_pid" 2> /dev/null || true
     wait "$bus_pid" 2> /dev/null || true

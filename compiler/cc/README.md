@@ -183,7 +183,10 @@ x86_64 ABI lays them out, computed through a C runtime,
 such a type: every operator, the conversions to and from the other
 integers and the floating types, `wb` and `uwb` constants of any width,
 wide parameters and results, in registers up to 128 bits and in memory
-beyond, globals with constant or computed initializers; no promotion),
+beyond, globals with constant or computed initializers, constant
+expressions computed in all their bits, C++'s constexpr functions too:
+`tests/int128constants.c`, `tests/cpp/int128constants.cpp`; no
+promotion),
 `#embed` with `limit`, `prefix`, `suffix` and `if_empty` and
 `__has_embed`. Not there: `switch` on a `_BitInt` wider than 64 bits
 (its low 64 bits decide), `constexpr` objects of other types than
@@ -199,10 +202,10 @@ added or taken for the unsigned ones), is passed in memory and returned
 in `st0` as the ABI says (`va_arg` reads it from the stack, 16-byte
 aligned), and a struct holding one goes in memory too. A constant's
 digits are turned into the format by the compiler itself
-(`extended.mlx`: 256-bit integer arithmetic, then rounding to 64 bits;
-double constants come from the same conversion, which keeps DBL_MAX
-finite), and a global's initializer that is not a constant alone (`1.0L
-/ 3.0L`) is computed by `__mlxcc_init` when the program starts.
+(`extended.mlx`: integers of any size, then one rounding to the 64
+bits; float and double constants come from the same digits, rounded once
+to their 24 and 53), and constant expressions of the type (`1.0L /
+3.0L`) are computed there as the x87 computes them.
 `float.h` has the real limits (`LDBL_MANT_DIG` 64, `LDBL_MAX`
 1.19e4932L). `tests/ldouble.c` compares all of it with gcc, and SQLite's
 conversion of doubles to text, which computes in `long double`, now
@@ -222,11 +225,14 @@ stack machine of gen.mlx but as the Mlx compiler's own intermediate
 representation, LIR (`compiler/selfhost/ir`),
 which mlx4's optimizer (constants folded, loads of locals forwarded and
 locals held as values, copies propagated, a load of what the block
-loaded already a copy of it, stores and dead values dropped,
+loaded already a copy of it (in the same register class: a struct's word
+and a double read from the same bytes stay two values,
+`tests/classreads.c`), stores and dead values dropped,
 blocks only fallen into joined to the block before them, the most used
 locals and parameters of a function in rbx, r12, r13, r14 and r15,
 `int`, `unsigned` and byte locals among them, each register kept
-extended to the word)
+extended to the word, a parameter in its register from the function's
+first instruction on, `tests/parameterentry.c`)
 and its x86-64 back end (a block's intermediate values in rsi, rdi, r8,
 r9 and r10 until a call or the block's end, an operand read last
 operated on in its own register, loads and leas straight into theirs,
@@ -274,7 +280,10 @@ output byte for byte as before (its lowering makes none of them):
   after it keeps its operands until then), and sizes the frame by the
   most values live at once, not by the function's instructions: a
   thousand-case switch no longer takes eight bytes a case, and
-  JavaScriptCore's DFG fits its 1 MB compiler threads.
+  JavaScriptCore's DFG fits its 1 MB compiler threads. That is an
+  estimate from above, for the prologue: once the function's code is
+  there its frame is cut to the slots taken (`State.usedFrame`,
+  `encoder.trimFrame`).
 - `external` and `external_value` (arg0 the client's word, arg1 and arg2
   its operands in extraData): an instruction the back end leaves to the
   client, which runs the emission loop itself and emits these with the
@@ -368,8 +377,9 @@ What stays the stack machine's, function by function: `long double`
 (the x87 stack is not in the LIR), wide integers, variadic function
 definitions and `va_arg`, `cpuid`, `rdtsc` and the other asm forms the
 compiler knows by name, computed `goto`, `__builtin_alloca`, 16-byte
-atomics, `setjmp`'s returns, and arguments passed in memory at an
-alignment of 16. File-scope `asm` is the object's as before.
+atomics, functions calling `setjmp`, whole copies of volatile structures,
+and arguments passed in memory at an alignment beyond 16. File-scope
+`asm` is the object's as before.
 
 Measured (tools/check_cc_projects.sh's SQLite 3.46.1 amalgamation, this
 machine): the shell compiles in 1.8 s against 1.3 s (2468 of its 2495
@@ -396,7 +406,7 @@ in `/usr/local/lib/mlx-cc/include`.
 | --- | --- |
 | Memory, names, files, messages | `base.mlx` (one arena, interned names) |
 | Preprocessor | `lexer.mlx`, `tokens.mlx`, `macros.mlx`, `ppexpr.mlx`, `paths.mlx`, `preprocess.mlx` |
-| Constants and strings | `literal.mlx`, `extended.mlx` (long double constants) |
+| Constants and strings | `literal.mlx`, `extended.mlx` (floating constants, long double arithmetic) |
 | Types and syntax tree | `types.mlx`, `ast.mlx` |
 | Parser | `cursor.mlx`, `state.mlx`, `scope.mlx`, `decl.mlx`, `initializer.mlx`, `expr.mlx`, `stmt.mlx`, `typing.mlx`, `eval.mlx` |
 | Code | `ir.mlx`, `irgen.mlx` (function bodies through mlx4's LIR and back end, below), `x86.mlx` (instructions), `gen.mlx` (expressions, calls), `genstmt.mlx` (statements, functions: the stack machine) |
@@ -411,7 +421,12 @@ stack machine's: a stack machine on rax (xmm0 for floating values),
 with every integer kept canonical for its type in the whole register.
 Calls follow the System V AMD64 ABI, structs passed and returned by value
 included, and variadic functions set up the ABI's register save area so a
-`va_list` can go on to `vprintf`. Globals live in the object's `.data`;
+`va_list` can go on to `vprintf`. `va_arg` takes a struct of 16 bytes or
+less from that area, each eightbyte from the general registers' part or
+the SSE registers' by its class, when all of them still fit the
+registers, and from the stack otherwise, as it takes larger ones
+(`tests/varargstructs.c`, `tests/cpp/varargclasses.cpp`; with objects
+g++ made, `tests/cpp/arglink`). Globals live in the object's `.data`;
 a name of another object is a relocation of the standard kinds
 (`R_X86_64_PLT32` for a call, `PC32` for an address, `64` for one held
 by data), and a unit's long double and wide integer initializers that
@@ -420,7 +435,14 @@ are not constants are computed by a function of its own listed in
 `__thread`) live in `.tdata`, reached from the thread pointer
 (`mov %fs:0` and `R_X86_64_TPOFF32`); the linker lays them out as the
 program's TLS image (`PT_TLS`), which the dynamic loader copies for
-each thread (`tests/threadlocal.c`). The linker (`compiler/selfhost/object/link.mlx`) resolves
+each thread (`tests/threadlocal.c`; an address in an initializer is a
+relocation there). A C++ one that needs code (a class's, a run-time
+initializer, a destructor) is made by each thread: those of a file
+together at the thread's first use of one of them, through a function
+of the object's own (`_ZTW...`, as g++ calls it), an inline one, a
+template's and a block's at its own first use; the C library's
+`__cxa_thread_atexit_impl` destroys them as the thread ends, the last
+made first (`tests/cpp/threadobjects.cpp`, `tests/cpp/threadunits`). The linker (`compiler/selfhost/object/link.mlx`) resolves
 the references between the objects, makes a stub and a GOT slot for
 every name no object defines (the libraries' functions and variables
 such as `stdout` alike), and makes `_start` and `__mlxcc_init`, which
@@ -490,11 +512,28 @@ once`), every integer
 and floating type, pointers and arrays, structs, unions, bit-fields,
 anonymous members, flexible array members, enums, typedefs, every
 statement and operator, GNU case ranges and statement expressions,
-`typeof`, `__attribute__((packed, aligned))`, designated initializers
+`typeof`, `__attribute__((packed, aligned, transparent_union))`,
+`__attribute__((cleanup(f)))` (f called with the variable's address
+whatever leaves its scope; `tests/cleanupattribute.c`),
+designated initializers
 (GNU ranges too), compound literals, string literals of every kind (`L`,
 `u`, `U`, `u8`, universal character names), `_Generic`,
 `_Static_assert`, `_Alignas`, `_Alignof`, `__func__`, variadic functions,
 static locals, tentative definitions, several files per program.
+
+A structure or union converts to nothing and from nothing (C11
+6.5.16.1): an argument for a prototype's parameter, an assigned or
+returned value and an initializer of a structure type must be of a
+compatible one, and a structure is no value for a scalar; mlx-cc refuses
+the others with gcc's words (`incompatible type for argument 1 of 'f'
+(expected 'struct S' but argument is of type 'int')`,
+`tests/diagnostics`). A parameter that is a transparent union takes an
+argument of any of its members' types too (glibc's `__SOCKADDR_ARG`).
+In an initializer list with braces left out a structure is the value of
+the member, or of its first member and so on, that has its type
+(6.7.9p20: `struct Out o = { inner, 7 }`), and the initializer of a
+structure itself is a braced list or one expression of its type
+(`tests/structvalues.c`).
 
 ## C++
 
@@ -513,9 +552,13 @@ overloads of their own, constructors (initializer lists, member default
 initializers, default arguments, converting constructors used
 implicitly, the implicit default and copy constructors member by
 member), destructors called when a scope ends (also on `return`,
-`break` and `continue`), for temporaries at the end of their
-expression, for parameters passed by value, by `delete` and
-`delete[]`, static data members and static member functions, nested
+`break`, `continue` and `goto`, out of a statement expression too: what
+the expression around it has made ends there), for temporaries at the end of their
+expression (one a reference is bound to, or whose member or element it
+is bound to, a reference member set by braces too, lives as long as the
+reference: `extendBound`, in a static object of its own for a static
+one; the array behind an `initializer_list` as long as the list it
+initializes), for parameters passed by value, by `delete` and `delete[]`, static data members and static member functions, nested
 classes, enums and typedefs of a class, friends (declared in the class,
 defined there too), operator functions as members or free functions
 (argument-dependent lookup for the latter: `operator<<` of a stream's
@@ -526,7 +569,9 @@ references to a derived class convert to its base), virtual functions
 (`_ZTV...`, weak) whose pointer is the object's first word. A returned
 local is moved out, not copied; a class returned by value comes back
 through the caller's buffer; a global object is constructed when the
-program starts (`__mlxcc_init_unit`). Templates (`template.mlx`): class
+program starts (`__mlxcc_init_unit`), an inline variable or a static
+member several units define once, by the first of them (its guard
+`_ZGV...` is one of the program's too). Templates (`template.mlx`): class
 templates with type and integer parameters (`vector<int>`,
 `Box<double, 2>`, nested `List<List<int> >`, the `>>` closing two),
 their members defined inside or outside the class, function templates
@@ -542,9 +587,15 @@ member functions of an instance are read only when first called (so
 template parameters may have defaults. Also: conversion operators
 (`operator bool()`, used in conditions, `!`, `&&`, casts and
 arguments), the range-based `for` over arrays and anything with
-`begin()` and `end()`, `auto` (with `&` and `*`) from the initializer,
-and the left operand of `<<`, `>>` and assignments evaluated before the
-right one, as C++17 says; the temporaries of a branch of `&&`, `||` or
+`begin()` and `end()` (the range bound as `auto &&range = expression;`:
+its other temporaries end before the loop, in C++23 after it), `auto`
+(with `&` and `*`) from the initializer, and the orders of evaluation
+C++17 fixes (a call's object and callee before its arguments, the right
+side of an assignment before the left one, the left operand of `<<` and
+`>>` and the array of a subscript first, an overloaded operator as the
+built-in one, a braced list from the first to the last also as a
+constructor's arguments; `ast.Node.order`, other arguments from the last
+to the first as g++'s); the temporaries of a branch of `&&`, `||` or
 `?:` live and die within it. A function and a function template of one
 name are overloads of each other (`<string>`'s `operator==` next to
 `<vector>`'s template), a function winning a tie. Explicit
@@ -738,13 +789,20 @@ a `T &` parameter; a constructor template's brace initializers
 names the expanded parameter pack (`-> decltype(f(as...))`)
 (`tests/cpp/members.cpp`). Pointers to members (`int P::*`, `int
 (P::*)(int) const`, `&P::x`, `&P::f`, `obj.*pm`, `p->*pm`, calls
-through them, `R T::*` deduced in templates; a data member's pointer
-is its offset plus one, a member function's its address (functions
-start at 16), a virtual one's its vtable entry's offset plus one, odd,
-called through the object's vtable as Itanium has it;
-`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`). The
-detection idiom (`struct has_size<T, void_t<decltype(declval<T>()
-.size())>>`): a partial specialization's arguments that deduction
+through them, `R T::*` deduced in templates; one of a base's member
+converted to a derived class's, and back; `&P::f` of overloads the one
+of the pointer's signature; a data member's pointer is
+its offset plus one, a member function's its address (functions start
+at 16), a virtual one's its vtable entry's offset plus one, odd, called
+through the object's vtable as Itanium has it, either with what is
+added to `this` for a base after the class's first in the high 16 bits:
+8 bytes, where Itanium's pair takes 16, so a `sizeof` differs and no
+such pointer is passed to code of another compiler;
+`tests/cpp/memberptrs.cpp`, `tests/cpp/wtfforms48.cpp`,
+`tests/cpp/memberconversions.cpp`, `tests/cpp/memberfunctionpointers.cpp`,
+`tests/cpp/memberfunctionconstants.cpp`,
+`tests/cpp/memberoverloads.cpp`). The detection idiom
+(`struct has_size<T, void_t<decltype(declval<T>().size())>>`): a partial specialization's arguments that deduction
 passes over are read again with the parameters deduced and must name
 what was given (`tests/cpp/detection.cpp`); in a pattern a dependent
 `decltype(...)` and a trailing return type are known per instance
@@ -777,8 +835,11 @@ reference to a part of a hidden variable: an aggregate's data member,
 its elements without braces of its own (brace elision, SIMDe's vector
 unions; `tests/cpp/bindings.cpp`). The forms WTF's headers use
 (`tests/cpp/wtfforms.cpp`): `class X final`, `class [[nodiscard]] X`,
-`consteval` (compiled as constexpr) and `if consteval` (the run-time
-branch), `constinit`, a constructor delegating to a defaulted one,
+`consteval` (a call with an integer or floating result is that
+constant; one returning an object is run by the program) and `if
+consteval` (its first branch is the constant evaluator's, its second
+the program's, as `std::is_constant_evaluated()` is true to the one and
+false to the other; `tests/cpp/constantevaluated.cpp`), `constinit`, a constructor delegating to a defaulted one,
 `X<U>::template f<T>()` and `x.template f<T>()`, friend classes named
 with a qualifier or a template header, a parameter pack used in a
 lambda (each element captured as a member of its own), constrained
@@ -941,6 +1002,12 @@ class has implicitly when a base's is virtual, is made (when a vtable
 holding it is used, or it is called: at the end of the unit, a member's
 class complete by then), so `delete` through a base unmakes the whole
 object (`tests/cpp/virtualdtors.cpp`, `tests/cpp/secondarycalls.cpp`).
+A function whose covariant result is not the overridden one's as it is
+(the base returned is not at the start of the derived class, or is a
+virtual one) is in the base's slot by an entry that converts the result,
+the ABI's covariant return thunk (`_ZTch0_h16_...`), and has a slot of
+its own beside it (`tests/cpp/covariantreturns.cpp`); a variadic one is
+refused.
 
 Virtual bases (`cpp.mlx`'s section of that name) are laid out as the
 Itanium ABI says, as g++ lays them out: the primary base (the first
@@ -1099,7 +1166,9 @@ decltype(x)`; in a member template's signature it is seen), overloads
 of a name joined across bases by `using B::f...;`,
 exceptions (`try`, `throw` are refused),
 `constexpr` over classes, pointers or floating-point values,
-destruction of globals at exit, a diagnosis
+destruction of globals, static locals and the main thread's
+thread-local objects at exit, `new`, `delete` and virtual functions in a
+constant expression, a diagnosis
 of writing through const (`const int x; x = 2` and `mutable` pass:
 const chooses overloads and member functions only), a local class's member
 functions naming the function's locals or the class itself,
@@ -1144,8 +1213,7 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
 - No variable-length arrays, `_Atomic` qualifier (the `__atomic_*` and
   `__sync_*` builtins are there), `_Complex`, GCC vector types. A
   thread-local variable is the program's own (local exec): one in a
-  shared library, or a C++ `thread_local` object constructed per
-  thread, is not supported (the main thread's is constructed at start). Inline
+  shared library is not supported. Inline
   `asm` has no floating-point register operands (`x`, `t`; the
   intrinsics headers get by with `__builtin_mlxcc_asm`), no `asm goto`,
   no data naming a symbol and no other sections; the x87 instructions,
@@ -1153,8 +1221,24 @@ into every C++ program by itself as `libmlxcpp.a` from `$MLX_CC_LIB`,
   are assembled. No `_Float16`; and with no GCC vector
   types `__SSE__` and `__SSE2__` are not predefined, though the
   intrinsics are there.
-- `va_arg` of a struct of 16 bytes or less reads it from the stack, where
-  only larger ones are.
+- Three kinds of arguments are not passed as the System V ABI passes
+  them, though our caller and our callee agree (`va_arg` too): the
+  second half of an `__int128` or of a `_BitInt` of 65 to 128 bits goes
+  in an SSE register (and comes back in xmm0) where the ABI has the
+  next general register (rdx); an eightbyte that is padding only (a
+  struct of one `long` aligned to 16) takes an SSE register where the
+  ABI gives it none; an empty struct or class takes a general register
+  where gcc passes nothing. Such a value does not cross to an object
+  gcc made.
+- Of C's constraints on types only those above are checked. A
+  structure as the operand of an arithmetic, comparison or logical
+  operator, as a condition, in a cast (`(int)s`, `(struct S)1`) or with
+  a scalar in `?:` is not refused yet, and neither is a conversion
+  between a pointer and an integer or between pointers to different
+  types without a cast, which gcc 14 refuses too. In C++ a class
+  argument, initializer or returned value that no constructor or
+  conversion makes from what is given is passed on as its bytes instead
+  of refused (`void f(S); f(1);`).
 - No optimization: the code is correct and slow.
 
 ## Check
@@ -1175,7 +1259,8 @@ to link. `tests/standards.c`, compiled with every variant, prints what
 each predefines; `tests/netdb.c` holds mlxlibc's `inet_ntop`,
 `getaddrinfo` and `getnameinfo` to glibc's on addresses (names depend on
 the machine), and `tests/libc.c` its `strtod` of long hexadecimal
-fractions and subnormals.
+fractions and subnormals. Each program of `tests/diagnostics` is refused
+with the message in its `NAME.error`.
 
 `tools/check_cc_projects.sh` builds real projects with it: zlib 1.3.1
 (its `test/example.c` passes, on mlxlibc and, with `--host-libc`, on

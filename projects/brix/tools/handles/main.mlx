@@ -1,0 +1,1763 @@
+// handles: a process's table of handles
+// (docs/internals/threads/SMART-THREADS.md, step K6), for
+// tools/check_brix_handles.sh. A process has 4,095 slots (a handle's low
+// twelve bits name one): the first 64 are in the kernel's record of the
+// process, the rest in frames the table gets when one of their slots is
+// first wanted. Raw calls (std.os.brix; the Linux layer's by
+// std.os.linux's numbers), the tables static, no heap; only the case
+// `std` goes through std's files.
+//
+// A line each ("ok   NAME", or "FAIL NAME (what was seen)"), then
+// "handles: N failures". It keeps a model of the table (the handle it
+// holds in each slot) and asks of every handle it is given that its slot
+// is the lowest one the model has closed:
+//
+//   fill      copies of a file's handle until the kernel answers
+//             too_many: 4,095 with those the program had, each in the
+//             lowest closed slot; with the table full every way to a new
+//             handle answers too_many (the Linux layer: EMFILE), a
+//             branch and a spawn too, and make no process; a handle
+//             placed at the last slot; one slot closed, a branch's child
+//             has the other 4,094
+//   orders    the table filled, then closed from the lowest slot up,
+//             from the highest down, every second slot, and in a random
+//             order with opens in between, and opened again each time:
+//             the lowest closed slot each time; a handle that was closed
+//             names nothing once its slot is used again
+//   lives     a slot opened and closed over and over: its handles count
+//             up by one above the slot's twelve bits; a slot beyond the
+//             record's opened and closed until its handle's other twenty
+//             bits have been through all their values: every handle
+//             works, and the first one's value comes again exactly then
+//   branch    900 handles, a stream's ends among those beyond the
+//             record's, slots closed in between: the child has every
+//             handle with its value, none of the closed ones, the
+//             stream's bytes, and closes and opens as it likes; the
+//             parent's are what they were; the frames of eight
+//             children's tables are free again when they have ended
+//   spawn     a program started with sixteen handles from all over the
+//             table: it has exactly those, in its slots 0 to 15
+//   waits     488 handles of eight streams' read ends, all beyond the
+//             record's slots: waits of 64 items over all of them say
+//             which can be read; one that sleeps until another process
+//             writes; a process's handle there says when it ended; a
+//             closed handle among the items; more items than a wait
+//             takes
+//   places    handle_duplicate_at far beyond what was used: the slot
+//             asked for, the next handle still in the lowest closed
+//             slot; the table's last slot, and the one past it
+//   linux     the Linux layer's descriptors are the same slots: open,
+//             dup, dup2, dup3, fcntl's F_DUPFD, pipe2, read, write,
+//             poll, fstat and close on descriptors up to 4,094, the
+//             handle of a descriptor, EMFILE at the table's end
+//   std       std's files with descriptors beyond its first 64: opened,
+//             written, read, a directory listed in several reads, a
+//             descriptor closed and opened behind it, a pipe, a copy at
+//             descriptor 2,500
+//   mixed     20,000 calls in a random order, native ones and the Linux
+//             layer's, on any slot, the table compared with the model
+//             after every five hundredth, and by a child now and then
+//   threads   four threads that open and close at once, some far up;
+//             branches while three do: each child has the table of one
+//             moment
+//   ends      children that end while four of their threads are at the
+//             table: their streams' ends and their memory are given back
+//   messages  handles sent over a channel, from the record and from the
+//             frames, are in the lowest closed slots; received by a
+//             table that is full what they name is let go; a copy
+//             without a right cannot be copied, placed or sent
+//   refused   the table full: an open that would make or empty a file
+//             does neither, a connection that would be accepted waits on
+//   replace   another program in the place of one with 902 handles has
+//             those that were not marked, in their slots
+//   memory    the machine's memory used up: every way to a slot whose
+//             frame cannot be made says no_memory and leaves the table
+//             as it was; a branch that runs out at one of the table's
+//             frames after another gives back what it had
+//
+// "handles [PERCENT [CASE]]": PERCENT scales `lives` and `mixed` (100
+// without it), and a case's name after it runs that case alone. "handles
+// count" is what `spawn` starts: it says how many handles it has and
+// which is its highest slot; "handles replaced" what `replace` does.
+const std = @import("std")
+const thread = @import("std.thread")
+const brix = std.os.brix
+const linux = std.os.linux
+
+const MOST: usize = brix.SLOTS
+// The slots in the kernel's record of a process (files.mlx's
+// Descriptors.NEAR): the ones beyond are in the table's frames.
+const NEAR: usize = 64
+const MS: usize = 1000000
+const PAGE: usize = 4096
+// The frames the machine may have fewer free for this program's own
+// sake between two looks (as placetest's).
+const SLACK: usize = 64
+// A handle's generation counts above its slot's twelve bits, through
+// twenty bits' values but 0.
+const STEP: u32 = 0x1000
+const LIVES: usize = 0xFFFFF
+const READ: u32 = brix.Rights.READ
+// (What spawn needs to give a copy on.)
+const READ_TRANSFER: u32 = brix.Rights.READ | brix.Rights.TRANSFER
+const INVALID_HANDLE: isize = -brix.Status.invalid_handle
+const TOO_MANY: isize = -brix.Status.too_many
+const NO_MEMORY: isize = -brix.Status.no_memory
+const NO_RIGHT: isize = -brix.Status.no_right
+const EBADF: isize = -9
+const EMFILE: isize = -24
+const ENOMEM: isize = -12
+const EINVAL: isize = -22
+const F_DUPFD: usize = 0
+const F_GETFD: usize = 1
+const F_SETFD: usize = 2
+const F_DUPFD_CLOEXEC: usize = 1030
+const O_WRONLY: usize = 1
+const O_CREAT: usize = 0x40
+const O_TRUNC: usize = 0x200
+const O_CLOEXEC: usize = 0x80000
+const POLLIN: u16 = 0x1
+const POLLOUT: u16 = 0x4
+const POLLNVAL: u16 = 0x20
+
+const PollItem = struct {
+    descriptor: i32
+    events: u16
+    seen: u16
+}
+
+var failures: usize = 0 // (per run)
+var scale: usize = 100 // (per run)
+// Where the lines go (the handle of slot 1), a file's handle (what the
+// cases copy) and this program's file (what `spawn` starts).
+var out: u32 = 0 // (per run)
+var node: u32 = 0 // (per run)
+var program: u32 = 0 // (per run)
+// The model: the handle this program holds in each slot (0: closed).
+var held: [4096]u32 = undefined // (per run)
+// 1 for the slots that stay open over all cases (what the program had at
+// its start, and the two handles above).
+var kept: [4096]u8 = undefined // (per run)
+// The handle last closed in each slot (0: none).
+var stale: [4096]u32 = undefined // (per run)
+// Slots in the order a case closes them.
+var order: [4096]u16 = undefined // (per run)
+var seed: usize = 20261222 // (per run)
+// `waits`: the handles watched and the stream each is of.
+const WATCHED: usize = 488
+var watch: [WATCHED]u32 = undefined // (per run)
+var streamOf: [WATCHED]u8 = undefined // (per run)
+
+fn say(text: []const u8) -> void { _ = brix.write(out, text, brix.STREAM) }
+
+fn number(value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var at: usize = 20
+    var rest = value
+    while true {
+        at -= 1
+        digits[at] = @intCast(u8, 48 + rest % 10)
+        rest = rest / 10
+        if rest == 0 { break }
+    }
+    say(digits[at..20])
+}
+
+fn line(text: []const u8, value: usize) -> void {
+    say(text)
+    say(": ")
+    number(value)
+    say("\n")
+}
+
+// A case's line: ok, or FAIL with what was seen.
+fn result(name: []const u8, good: bool, seen: usize) -> void {
+    if good {
+        say("ok   ")
+        say(name)
+        say("\n")
+        return
+    }
+    failures += 1
+    say("FAIL ")
+    say(name)
+    say(" (")
+    number(seen)
+    say(")\n")
+}
+
+// A call's answer against the one it has to give (a status is said
+// without its sign).
+fn expect(name: []const u8, got: isize, want: isize) -> void {
+    result(name, got == want, if got < 0 { @bitCast(usize, -got) } else { @bitCast(usize, got) })
+}
+
+fn now() -> usize { return brix.clock(brix.Clock.MONOTONIC) }
+
+// Nothing for `ms` milliseconds.
+fn sleep(ms: usize) -> void {
+    var none: [1]brix.WaitItem = undefined
+    _ = brix.wait(none[0..0], now() + ms * MS)
+}
+
+// The machine's free memory, in bytes.
+// (The record is static: a local one is a value of the arena, which
+// takes a new page for them now and then, and the count is of pages.)
+var machine: brix.SystemInfo = undefined // (per run)
+
+fn freeMemory() -> usize {
+    if brix.systemInfo(&machine) < 0 { return 0 }
+    return machine.free
+}
+
+fn random(below: usize) -> usize {
+    seed = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    return (seed >> 8) % below
+}
+
+fn handle(made: isize) -> u32 { return if made <= 0 { 0 } else { @intCast(u32, made) } }
+
+// The slot a handle names (MOST and more: none of the table's).
+fn slotOf(h: u32) -> usize {
+    const slot = brix.slotOf(h)
+    return if slot < 0 { MOST } else { @bitCast(usize, slot) }
+}
+
+// The kind of the object a handle names (0: it names none).
+fn kindOf(h: u32) -> u32 {
+    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+    if brix.info(h, &info) < 0 { return 0 }
+    return info.kind
+}
+
+// Whether `h` names nothing (handle_info answers invalid_handle).
+fn gone(h: u32) -> bool {
+    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+    return brix.info(h, &info) == INVALID_HANDLE
+}
+
+// The model made what the kernel says of each slot; how many are open.
+fn look() -> usize {
+    var open: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        held[k] = brix.ofDescriptor(@intCast(isize, k))
+        stale[k] = 0
+        if held[k] != 0 { open += 1 }
+        k += 1
+    }
+    return open
+}
+
+// The model's slot of a descriptor the Linux layer or std gave, made
+// what the kernel says.
+fn seen(descriptor: isize) -> void {
+    if descriptor >= 0 && descriptor < @intCast(isize, MOST) { held[@bitCast(usize, descriptor)] = brix.ofDescriptor(descriptor) }
+}
+
+// The lowest slot from `from` on that the model has closed (MOST: none).
+fn lowest(from: usize) -> usize {
+    var k = from
+    while k < MOST && held[k] != 0 { k += 1 }
+    return k
+}
+
+// A handle the kernel gave, into the model: true when it is in the
+// lowest closed slot.
+fn take(made: isize) -> bool {
+    if made <= 0 { return false }
+    const h = @intCast(u32, made)
+    const k = slotOf(h)
+    const good = k < MOST && k == lowest(0)
+    if k < MOST { held[k] = h }
+    return good
+}
+
+// Copies of the file's handle (with the rights it has) until every slot
+// below `to` is open: how many were not made, or not in the lowest
+// closed slot.
+fn fillBelow(to: usize) -> usize {
+    var wrong: usize = 0
+    var turns: usize = 0
+    while lowest(0) < to && turns < 2 * MOST {
+        const made = brix.duplicate(node, READ_TRANSFER)
+        if made <= 0 { return wrong + 1 }
+        if !take(made) { wrong += 1 }
+        turns += 1
+    }
+    return wrong
+}
+
+// The model's slot `k` closed, the handle remembered as a closed one:
+// 0, or 1 when the kernel did not close it.
+fn drop(k: usize) -> usize {
+    if held[k] == 0 { return 1 }
+    const closed = brix.close(held[k])
+    stale[k] = held[k]
+    held[k] = 0
+    return if closed == 0 { 0 } else { 1 }
+}
+
+// Every slot closed but the ones kept, from the lowest up: how many the
+// kernel did not close.
+fn dropAll() -> usize {
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if held[k] != 0 && kept[k] == 0 { wrong += drop(k) }
+        k += 1
+    }
+    return wrong
+}
+
+// How many slots the model has open.
+fn open() -> usize {
+    var count: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if held[k] != 0 { count += 1 }
+        k += 1
+    }
+    return count
+}
+
+// Whether the kernel's table is the model's: each open slot's handle the
+// very one, each closed slot closed. How many slots are otherwise.
+fn differs() -> usize {
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if brix.ofDescriptor(@intCast(isize, k)) != held[k] { wrong += 1 }
+        k += 1
+    }
+    return wrong
+}
+
+// Waits until the process ended, and takes what became of it: its exit
+// code (1000 and more: it did not exit).
+fn ended(process: u32) -> usize {
+    var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = process, .want = brix.State.ENDED, .seen = 0, .reserved = 0 } }
+    _ = brix.wait(items[0..1], brix.FOREVER)
+    var change = brix.Change.{ .what = 0, .value = 0, .detail = 0, .reserved = 0 }
+    if brix.change(process, &change) < 0 { return 2000 }
+    if change.what != brix.Change.EXITED { return 1000 + @intCast(usize, change.what) }
+    return @intCast(usize, change.value)
+}
+
+fn fill() -> void {
+    const before = look()
+    var made: usize = 0
+    var wrong: usize = 0
+    var last: isize = 0
+    while made < 2 * MOST {
+        last = brix.duplicate(node, READ)
+        if last <= 0 { break }
+        if !take(last) { wrong += 1 }
+        made += 1
+    }
+    result("fill: handles until the table is full, 4,095 with those it had", before + made == MOST, before + made)
+    result("fill: each in the lowest closed slot", wrong == 0, wrong)
+    expect("fill: one more (too many)", last, TOO_MANY)
+    var other: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if kept[k] == 0 && kindOf(held[k]) != brix.Kind.NODE { other += 1 }
+        k += 1
+    }
+    result("fill: every handle names its object", other == 0, other)
+
+    // With no slot closed, every way to a new handle.
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    expect("full: a node opened (too many)", brix.open(0, "/system/programs/echo", brix.Open.READ, 0), TOO_MANY)
+    expect("full: a stream (too many)", brix.streamPair(&ends), TOO_MANY)
+    expect("full: a channel (too many)", brix.channelPair(&ends), TOO_MANY)
+    expect("full: a memory object (too many)", brix.memoryObject(PAGE), TOO_MANY)
+    expect("full: a timer (too many)", brix.timer(now() + 1000 * MS, 0), TOO_MANY)
+    const none = brix.branch()
+    if none == 0 {
+        say("FAIL full: a branch's child runs, though its parent was told too many\n")
+        brix.exit(1)
+    }
+    expect("full: a branch (too many)", none, TOO_MANY)
+    var arguments: [3]usize = [3]usize{ @intFromPtr("handles\x00".pointer), @intFromPtr("count\x00".pointer), 0 }
+    var environment: [1]usize = [1]usize{ 0 }
+    const start = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = 0, .count = 0 }
+    var standard: [3]u32 = [3]u32{ brix.ofDescriptor(0), out, brix.ofDescriptor(2) }
+    expect("full: a spawn (too many)", brix.spawn(program, &start, standard[0..3]), TOO_MANY)
+    expect("full: the Linux layer's open (EMFILE)", unsafe { linux.syscall3(linux.SYS_open, @intFromPtr("/system/programs/echo\x00".pointer), 0, 0) }, EMFILE)
+    expect("full: its dup (EMFILE)", unsafe { linux.syscall1(linux.SYS_dup, 1) }, EMFILE)
+    var pair: [2]i32 = [2]i32{ 0, 0 }
+    expect("full: its pipe2 (EMFILE)", unsafe { linux.syscall2(linux.SYS_pipe2, @intFromPtr(&pair), 0) }, EMFILE)
+    expect("full: its fcntl F_DUPFD (EMFILE)", unsafe { linux.syscall3(linux.SYS_fcntl, 1, F_DUPFD, 0) }, EMFILE)
+    // (Time for a child that should not be there to say so.)
+    sleep(300)
+    result("full: the table is what it was", differs() == 0, differs())
+
+    // A handle placed at the last slot takes the place of the one there.
+    const was = held[MOST - 1]
+    const last_slot = brix.duplicateAt(node, MOST - 1)
+    result("full: a handle placed at the last slot", last_slot > 0 && slotOf(handle(last_slot)) == MOST - 1 && handle(last_slot) != was && kindOf(handle(last_slot)) == brix.Kind.NODE, slotOf(handle(last_slot)))
+    result("full: the handle that was there names nothing", gone(was), @intCast(usize, kindOf(was)))
+    held[MOST - 1] = handle(last_slot)
+    expect("full: a handle placed past the table (invalid handle)", brix.duplicateAt(node, MOST), INVALID_HANDLE)
+
+    // One slot closed, beyond the record's: the next handle is there, and
+    // a branch has room for its child's handle. The child has the other
+    // 4,094.
+    wrong = drop(2000)
+    const there = brix.duplicate(node, READ)
+    result("full: one slot closed: the next handle is in it", wrong == 0 && take(there) && slotOf(handle(there)) == 2000, slotOf(handle(there)))
+    expect("full: and one more (too many)", brix.duplicate(node, READ), TOO_MANY)
+    wrong = drop(3000)
+    const child = brix.branch()
+    if child == 0 { brix.exit(if differs() == 0 && open() == MOST - 1 { 7 } else { 8 }) }
+    result("full: a branch with one slot closed: the child's handle is in it", take(child) && slotOf(handle(child)) == 3000, slotOf(handle(child)))
+    expect("full: its child has the 4,094 handles", @bitCast(isize, ended(handle(child))), 7)
+    result("fill: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// The slots that are not kept, into `order`: how many.
+fn others() -> usize {
+    var count: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if kept[k] == 0 {
+            order[count] = @intCast(u16, k)
+            count += 1
+        }
+        k += 1
+    }
+    return count
+}
+
+fn orders() -> void {
+    _ = look()
+    var wrong = fillBelow(MOST)
+    result("orders: the table filled", wrong == 0 && open() == MOST, open())
+
+    wrong = dropAll()
+    wrong += fillBelow(MOST)
+    result("orders: closed from the lowest slot up, and opened again", wrong == 0 && open() == MOST, wrong)
+
+    wrong = 0
+    var k = MOST
+    while k > 0 {
+        k -= 1
+        if kept[k] == 0 { wrong += drop(k) }
+    }
+    wrong += fillBelow(MOST)
+    result("orders: closed from the highest slot down, and opened again", wrong == 0 && open() == MOST, wrong)
+
+    // Every second slot from the lowest up, opened again; the others
+    // from the highest down, opened again.
+    wrong = 0
+    k = 0
+    while k < MOST {
+        if kept[k] == 0 { wrong += drop(k) }
+        k += 2
+    }
+    wrong += fillBelow(MOST)
+    k = MOST
+    while k > 1 {
+        k -= 2
+        if kept[k] == 0 { wrong += drop(k) }
+    }
+    wrong += fillBelow(MOST)
+    result("orders: every second slot closed, and opened again", wrong == 0 && open() == MOST, wrong)
+
+    // A random order, and after every third close a handle opened: it is
+    // in the lowest slot closed until then.
+    const count = others()
+    k = count
+    while k > 1 {
+        k -= 1
+        const j = random(k + 1)
+        const swapped = order[k]
+        order[k] = order[j]
+        order[j] = swapped
+    }
+    wrong = 0
+    k = 0
+    while k < count {
+        // (What is opened in between is in a slot whose turn was: each
+        // slot is open when its turn comes.)
+        wrong += drop(@intCast(usize, order[k]))
+        if k % 3 == 2 && !take(brix.duplicate(node, READ)) { wrong += 1 }
+        k += 1
+    }
+    result("orders: closed in a random order, a handle opened after every third", wrong == 0, wrong)
+    wrong = fillBelow(MOST)
+    result("orders: and opened again", wrong == 0 && open() == MOST && differs() == 0, wrong)
+    expect("orders: one more (too many)", brix.duplicate(node, READ), TOO_MANY)
+
+    // What was closed names nothing, though each slot has a handle again;
+    // closing it closes nothing.
+    wrong = 0
+    k = 0
+    while k < MOST {
+        if stale[k] != 0 {
+            if stale[k] == held[k] || !gone(stale[k]) || brix.close(stale[k]) != INVALID_HANDLE { wrong += 1 }
+        }
+        k += 1
+    }
+    result("orders: a closed handle names nothing once its slot is used again", wrong == 0 && differs() == 0, wrong)
+    result("orders: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+fn lives() -> void {
+    _ = look()
+    // A slot of the record's.
+    var wrong: usize = 0
+    var before = handle(brix.duplicate(node, READ))
+    const near = slotOf(before)
+    if brix.close(before) != 0 { wrong += 1 }
+    var turn: usize = 0
+    while turn < 2000 {
+        const made = handle(brix.duplicate(node, READ))
+        if made != before + STEP || brix.close(made) != 0 { wrong += 1 }
+        before = made
+        turn += 1
+    }
+    result("lives: a slot's handles count up above the slot's twelve bits", near < NEAR && wrong == 0, wrong)
+
+    // A slot beyond the record's, through every value its handle has.
+    wrong = fillBelow(100)
+    const first = handle(brix.duplicate(node, READ))
+    const far = slotOf(first)
+    if brix.close(first) != 0 { wrong += 1 }
+    const turns = LIVES * scale / 100
+    var early: usize = 0
+    turn = 1
+    while turn < turns {
+        const made = handle(brix.duplicate(node, READ))
+        if slotOf(made) != far || brix.close(made) != 0 { wrong += 1 }
+        if made == first { early += 1 }
+        turn += 1
+    }
+    result("lives: a slot beyond the record's opened and closed over and over", far == 100 && wrong == 0, wrong)
+    result("lives: no handle's value came again before its time", early == 0, early)
+    if scale >= 100 {
+        const again = handle(brix.duplicate(node, READ))
+        result("lives: after 1,048,575 the first one's value comes again, and works", again == first && kindOf(again) == brix.Kind.NODE, @intCast(usize, again))
+        _ = brix.close(again)
+    }
+    result("lives: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// What a branch's child of `branches` does: how many things were not as
+// they had to be.
+fn inBranch(reader: u32, writer: u32) -> usize {
+    var wrong = differs()
+    var k: usize = 0
+    while k < MOST {
+        if held[k] != 0 && kept[k] == 0 {
+            const want = if held[k] == reader || held[k] == writer { brix.Kind.STREAM } else { brix.Kind.NODE }
+            if kindOf(held[k]) != want { wrong += 1 }
+        }
+        if stale[k] != 0 && !gone(stale[k]) { wrong += 1 }
+        k += 1
+    }
+    if !take(brix.duplicate(node, READ)) { wrong += 1 }
+    var bytes: [8]u8 = undefined
+    if brix.read(reader, bytes[0..8], brix.STREAM) != 3 || bytes[0] != 102 || bytes[2] != 114 { wrong += 1 }
+    if brix.write(writer, "child", brix.STREAM) != 5 { wrong += 1 }
+    // Its own closes, in its own order, and handles of its own.
+    const count = others()
+    k = count
+    while k > 1 {
+        k -= 1
+        const j = random(k + 1)
+        const swapped = order[k]
+        order[k] = order[j]
+        order[j] = swapped
+    }
+    k = 0
+    while k < count {
+        if held[@intCast(usize, order[k])] != 0 { wrong += drop(@intCast(usize, order[k])) }
+        k += 1
+    }
+    wrong += fillBelow(200)
+    wrong += differs()
+    return wrong
+}
+
+fn branches() -> void {
+    _ = look()
+    var wrong = fillBelow(700)
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    const paired = brix.streamPair(&ends)
+    const first = paired == 0 && take(@intCast(isize, ends[0]))
+    const second = paired == 0 && take(@intCast(isize, ends[1]))
+    result("branch: a stream's ends in the slots after 700 handles", first && second && slotOf(ends[0]) == 700 && slotOf(ends[1]) == 701, slotOf(ends[0]))
+    wrong += fillBelow(900)
+    // Closed slots among them, in the record and beyond it.
+    wrong += drop(40)
+    wrong += drop(64)
+    wrong += drop(65)
+    var k: usize = 300
+    while k < 310 {
+        wrong += drop(k)
+        k += 1
+    }
+    wrong += drop(899)
+    result("branch: 900 handles, and fourteen of their slots closed", wrong == 0 && differs() == 0, wrong)
+    _ = brix.write(ends[1], "far", brix.STREAM)
+    const child = brix.branch()
+    if child == 0 {
+        const seen_wrong = inBranch(ends[0], ends[1])
+        if seen_wrong != 0 { line("FAIL branch: in the child, things not as they had to be", seen_wrong) }
+        brix.exit(if seen_wrong == 0 { 40 } else { 41 })
+    }
+    result("branch: the child's handle is in the lowest closed slot", take(child) && slotOf(handle(child)) == 40, slotOf(handle(child)))
+    expect("branch: the child has every handle with its value and none of the closed, reads the stream, closes and opens", @bitCast(isize, ended(handle(child))), 40)
+    wrong = differs()
+    k = 0
+    while k < MOST {
+        if held[k] != 0 && kept[k] == 0 && k != 40 {
+            const want = if k == 700 || k == 701 { brix.Kind.STREAM } else { brix.Kind.NODE }
+            if kindOf(held[k]) != want { wrong += 1 }
+        }
+        k += 1
+    }
+    result("branch: the parent's handles are what they were", wrong == 0, wrong)
+    var bytes: [8]u8 = undefined
+    const got = brix.read(ends[0], bytes[0..8], brix.STREAM)
+    result("branch: what the child wrote through its handle is in the stream", got == 5 && bytes[0] == 99 && bytes[4] == 100, @bitCast(usize, got))
+
+    // Children of a table with every frame it can have: their frames go
+    // with them.
+    wrong = fillBelow(MOST - 1)
+    const warm = brix.branch()
+    if warm == 0 { brix.exit(0) }
+    if warm < 0 || ended(handle(warm)) != 0 || brix.close(handle(warm)) != 0 { wrong += 1 }
+    const before = freeMemory()
+    var born: usize = 0
+    while born < 8 {
+        const one = brix.branch()
+        if one == 0 { brix.exit(if look() == MOST - 1 { 0 } else { 1 }) }
+        if one < 0 || ended(handle(one)) != 0 || brix.close(handle(one)) != 0 { wrong += 1 }
+        born += 1
+    }
+    var lost: usize = 0
+    var tries: usize = 0
+    while tries < 200 {
+        const after = freeMemory()
+        lost = if after >= before { 0 } else { (before - after) / PAGE }
+        if lost <= SLACK { break }
+        sleep(10)
+        tries += 1
+    }
+    result("branch: eight children of a table of 4,094 handles, each with all of them", wrong == 0, wrong)
+    result("branch: the machine's free memory is what it was before them", before != 0 && lost <= SLACK, lost)
+    result("branch: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// "handles count", what `spawn` starts: how many handles it has, and
+// its highest slot.
+fn counted() -> u8 {
+    const count = look()
+    var highest: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if held[k] != 0 { highest = k }
+        k += 1
+    }
+    number(count)
+    say(" ")
+    number(highest)
+    say("\n")
+    return 0
+}
+
+fn spawns() -> void {
+    _ = look()
+    var wrong = fillBelow(600)
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    const paired = brix.streamPair(&ends)
+    if paired != 0 || !take(@intCast(isize, ends[0])) || !take(@intCast(isize, ends[1])) { wrong += 1 }
+    // Sixteen handles (the most a spawn passes): our input, the stream's
+    // write end for its lines, our errors, and copies of the file from
+    // slots all over the table.
+    var given: [16]u32 = undefined
+    given[0] = brix.ofDescriptor(0)
+    given[1] = ends[1]
+    given[2] = brix.ofDescriptor(2)
+    var k: usize = 3
+    while k < 16 {
+        given[k] = held[39 * k]
+        k += 1
+    }
+    var arguments: [3]usize = [3]usize{ @intFromPtr("handles\x00".pointer), @intFromPtr("count\x00".pointer), 0 }
+    var environment: [1]usize = [1]usize{ 0 }
+    const start = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = 0, .count = 0 }
+    // One more, a copy that may not be given on: no program is started.
+    const passing = given[15]
+    given[15] = handle(brix.duplicate(node, READ))
+    expect("spawn: with a handle that lacks the transfer right (no right)", brix.spawn(program, &start, given[0..16]), NO_RIGHT)
+    if given[15] == 0 || brix.close(given[15]) != 0 { wrong += 1 }
+    given[15] = passing
+    const spawned = brix.spawn(program, &start, given[0..16])
+    result("spawn: a program started with sixteen handles from all over the table", wrong == 0 && take(spawned) && slotOf(handle(spawned)) == 602, slotOf(handle(spawned)))
+    expect("spawn: it ended", @bitCast(isize, ended(handle(spawned))), 0)
+    var bytes: [16]u8 = undefined
+    const got = brix.read(ends[0], bytes[0..16], brix.STREAM)
+    // "16 15\n"
+    result("spawn: it has exactly those, in its slots 0 to 15", got == 6 && bytes[0] == 49 && bytes[1] == 54 && bytes[2] == 32 && bytes[3] == 49 && bytes[4] == 53, @bitCast(usize, got))
+    result("spawn: the table here is what it was", differs() == 0, differs())
+    result("spawn: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// A wait that does not sleep over the watched handles from `from` on, 64
+// at the most: its answer; `readable` gets how many items say readable,
+// `wrong` how many say so of another stream than `written` (8: none is
+// written) or do not say so of that one.
+fn waitOver(from: usize, written: usize, readable: *usize, wrong: *usize) -> isize {
+    var items: [64]brix.WaitItem = undefined
+    var count: usize = 0
+    while count < 64 && from + count < WATCHED {
+        items[count] = brix.WaitItem.{ .handle = watch[from + count], .want = brix.State.READABLE, .seen = 0, .reserved = 0 }
+        count += 1
+    }
+    const got = brix.wait(items[0..count], 0)
+    var k: usize = 0
+    while k < count {
+        const says = items[k].seen & brix.State.READABLE != 0
+        if says { readable.* += 1 }
+        if says != (@intCast(usize, streamOf[from + k]) == written) { wrong.* += 1 }
+        k += 1
+    }
+    return got
+}
+
+// Waits of 64 items over all the watched handles: how many of them
+// answered timed_out.
+fn waitsOver(written: usize, readable: *usize, wrong: *usize, answered: *usize) -> usize {
+    var timed: usize = 0
+    var from: usize = 0
+    while from < WATCHED {
+        const got = waitOver(from, written, readable, wrong)
+        if got == -brix.Status.timed_out { timed += 1 }
+        if got > 0 { answered.* += @bitCast(usize, got) }
+        from += 64
+    }
+    return timed
+}
+
+fn waits() -> void {
+    _ = look()
+    var wrong = fillBelow(100)
+    var reads: [8]u32 = undefined
+    var writes: [8]u32 = undefined
+    var s: usize = 0
+    while s < 8 {
+        var ends: [2]u32 = [2]u32{ 0, 0 }
+        if brix.streamPair(&ends) != 0 || !take(@intCast(isize, ends[0])) || !take(@intCast(isize, ends[1])) { wrong += 1 }
+        reads[s] = ends[0]
+        writes[s] = ends[1]
+        watch[s] = ends[0]
+        streamOf[s] = @intCast(u8, s)
+        s += 1
+    }
+    var count: usize = 8
+    while count < WATCHED {
+        const copy = brix.duplicate(reads[count % 8], READ)
+        if !take(copy) { wrong += 1 }
+        watch[count] = handle(copy)
+        streamOf[count] = @intCast(u8, count % 8)
+        count += 1
+    }
+    var k: usize = 0
+    while k < WATCHED {
+        if slotOf(watch[k]) < NEAR || kindOf(watch[k]) != brix.Kind.STREAM { wrong += 1 }
+        k += 1
+    }
+    result("waits: 488 handles of eight streams' read ends, all beyond the record's slots", wrong == 0, wrong)
+
+    var readable: usize = 0
+    var answered: usize = 0
+    wrong = 0
+    var timed = waitsOver(8, &readable, &wrong, &answered)
+    result("waits: nothing to read: eight waits over them time out", timed == 8 && readable == 0 && wrong == 0, timed)
+
+    _ = brix.write(writes[3], "x", brix.STREAM)
+    readable = 0
+    answered = 0
+    wrong = 0
+    timed = waitsOver(3, &readable, &wrong, &answered)
+    result("waits: one stream written: its 61 handles say readable in the waits, no other", timed == 0 && readable == 61 && answered == 61 && wrong == 0, readable)
+
+    var byte: [1]u8 = undefined
+    const got = brix.read(watch[WATCHED - 5], byte[0..1], brix.STREAM)
+    readable = 0
+    answered = 0
+    wrong = 0
+    timed = waitsOver(8, &readable, &wrong, &answered)
+    result("waits: read through one of them: none says readable", got == 1 && byte[0] == 120 && timed == 8 && readable == 0 && wrong == 0, readable)
+
+    // A wait that sleeps, its 64 items all beyond the record's slots,
+    // until another process writes one of the streams.
+    const child = brix.branch()
+    if child == 0 {
+        sleep(50)
+        _ = brix.write(writes[5], "y", brix.STREAM)
+        brix.exit(0)
+    }
+    var items: [65]brix.WaitItem = undefined
+    k = 0
+    while k < 65 {
+        items[k] = brix.WaitItem.{ .handle = watch[WATCHED - 65 + k], .want = brix.State.READABLE, .seen = 0, .reserved = 0 }
+        k += 1
+    }
+    const woke = brix.wait(items[1..65], brix.FOREVER)
+    wrong = 0
+    k = 1
+    while k < 65 {
+        if (items[k].seen & brix.State.READABLE != 0) != (streamOf[WATCHED - 65 + k] == 5) { wrong += 1 }
+        k += 1
+    }
+    result("waits: a wait of 64 items sleeps until another process writes: the eight of that stream say readable", woke == 8 && wrong == 0, @bitCast(usize, woke))
+    result("waits: the child's handle is beyond the record's slots too", take(child) && slotOf(handle(child)) >= NEAR, slotOf(handle(child)))
+    expect("waits: a wait on it says when the child ended", @bitCast(isize, ended(handle(child))), 0)
+    expect("waits: 65 items (invalid: a wait takes 64)", brix.wait(items[0..65], 0), -brix.Status.invalid)
+    // A handle among the items that was closed.
+    wrong = drop(slotOf(items[20].handle))
+    expect("waits: a closed handle among the items (invalid handle)", brix.wait(items[1..65], 0), INVALID_HANDLE)
+    result("waits: every handle closed", wrong == 0 && dropAll() == 0 && differs() == 0, differs())
+}
+
+fn places() -> void {
+    _ = look()
+    const high = brix.duplicateAt(node, 3000)
+    result("places: a handle placed at slot 3000", high > 0 && slotOf(handle(high)) == 3000 && kindOf(handle(high)) == brix.Kind.NODE, slotOf(handle(high)))
+    held[3000] = handle(high)
+    var wrong = fillBelow(200)
+    result("places: the next handles are in the lowest closed slots", wrong == 0 && differs() == 0, wrong)
+    const again = brix.duplicateAt(node, 3000)
+    result("places: placed there again: another handle, and the first names nothing", again > 0 && slotOf(handle(again)) == 3000 && again != high && gone(handle(high)) && kindOf(handle(again)) == brix.Kind.NODE, slotOf(handle(again)))
+    held[3000] = handle(again)
+    // (A handle placed at its own slot stays.)
+    expect("places: a handle placed at its own slot is that handle", brix.duplicateAt(handle(again), 3000), again)
+    const last = brix.duplicateAt(node, MOST - 1)
+    result("places: a handle placed at the last slot", last > 0 && slotOf(handle(last)) == MOST - 1, slotOf(handle(last)))
+    held[MOST - 1] = handle(last)
+    expect("places: a handle placed past the table (invalid handle)", brix.duplicateAt(node, MOST), INVALID_HANDLE)
+    expect("places: and far past it (invalid handle)", brix.duplicateAt(node, 1 << 40), INVALID_HANDLE)
+    wrong = fillBelow(MOST)
+    result("places: the table filled around them", wrong == 0 && open() == MOST && differs() == 0, wrong)
+    expect("places: one more (too many)", brix.duplicate(node, READ), TOO_MANY)
+    result("places: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+unsafe fn call1(number_of: usize, a1: isize) -> isize { return unsafe { linux.syscall1(number_of, @bitCast(usize, a1)) } }
+
+unsafe fn call3(number_of: usize, a1: isize, a2: usize, a3: usize) -> isize { return unsafe { linux.syscall3(number_of, @bitCast(usize, a1), a2, a3) } }
+
+fn layer() -> void {
+    _ = look()
+    var wrong = fillBelow(200)
+    const fd = unsafe { linux.syscall3(linux.SYS_open, @intFromPtr("/system/programs/echo\x00".pointer), 0, 0) }
+    expect("linux: open's descriptor is the lowest closed slot", fd, 200)
+    seen(fd)
+    result("linux: the descriptor's handle names that slot, a node", wrong == 0 && slotOf(held[200]) == 200 && kindOf(held[200]) == brix.Kind.NODE, slotOf(held[200]))
+    var bytes: [8]u8 = undefined
+    var native: [8]u8 = undefined
+    const got = unsafe { call3(linux.SYS_read, fd, @intFromPtr(&bytes), 4) }
+    const same_bytes = brix.read(held[200], native[0..4], 0) == 4 && native[0] == bytes[0] && native[1] == bytes[1] && native[2] == bytes[2] && native[3] == bytes[3]
+    result("linux: read by the descriptor and by its handle: the same bytes", got == 4 && bytes[0] == 127 && bytes[1] == 69 && same_bytes, @bitCast(usize, got))
+
+    const copy = unsafe { call1(linux.SYS_dup, fd) }
+    expect("linux: dup's is the next", copy, 201)
+    seen(copy)
+    expect("linux: dup2 to descriptor 3000", unsafe { call3(linux.SYS_dup2, fd, 3000, 0) }, 3000)
+    seen(3000)
+    expect("linux: dup3 to descriptor 3500", unsafe { call3(linux.SYS_dup3, fd, 3500, 0) }, 3500)
+    seen(3500)
+    expect("linux: fcntl F_DUPFD from 1000", unsafe { call3(linux.SYS_fcntl, fd, F_DUPFD, 1000) }, 1000)
+    seen(1000)
+    expect("linux: fcntl F_DUPFD_CLOEXEC from 1000", unsafe { call3(linux.SYS_fcntl, fd, F_DUPFD_CLOEXEC, 1000) }, 1001)
+    seen(1001)
+    const flags = unsafe { call3(linux.SYS_fcntl, 1000, F_GETFD, 0) } * 10 + unsafe { call3(linux.SYS_fcntl, 1001, F_GETFD, 0) }
+    expect("linux: close-on-exec is each descriptor's own", flags, 1)
+    result("linux: their handles name those slots", slotOf(held[3000]) == 3000 && slotOf(held[3500]) == 3500 && slotOf(held[1000]) == 1000 && slotOf(held[1001]) == 1001 && differs() == 0, differs())
+
+    var pair: [2]i32 = [2]i32{ 0, 0 }
+    const piped = unsafe { linux.syscall2(linux.SYS_pipe2, @intFromPtr(&pair), 0) }
+    result("linux: pipe2's ends are the next two", piped == 0 && pair[0] == 202 && pair[1] == 203, @bitCast(usize, @intCast(isize, pair[0])))
+    seen(202)
+    seen(203)
+    expect("linux: write to the pipe", unsafe { call3(linux.SYS_write, 203, @intFromPtr("high".pointer), 4) }, 4)
+    var polled: [4]PollItem = undefined
+    polled[0] = PollItem.{ .descriptor = 202, .events = POLLIN, .seen = 0 }
+    polled[1] = PollItem.{ .descriptor = 203, .events = POLLOUT, .seen = 0 }
+    polled[2] = PollItem.{ .descriptor = 3000, .events = POLLIN, .seen = 0 }
+    polled[3] = PollItem.{ .descriptor = 2999, .events = POLLIN, .seen = 0 }
+    const ready = unsafe { linux.syscall3(linux.SYS_poll, @intFromPtr(&polled), 4, 0) }
+    result("linux: poll over descriptors up to 3000: the pipe, the file, and one that is closed", ready == 4 && polled[0].seen == POLLIN && polled[1].seen == POLLOUT && polled[2].seen == POLLIN && polled[3].seen == POLLNVAL, @bitCast(usize, ready))
+    const back = unsafe { call3(linux.SYS_read, 202, @intFromPtr(&bytes), 8) }
+    result("linux: read from the pipe", back == 4 && bytes[0] == 104 && bytes[3] == 104, @bitCast(usize, back))
+    polled[0].seen = 0
+    expect("linux: poll of the pipe, read empty", unsafe { linux.syscall3(linux.SYS_poll, @intFromPtr(&polled), 1, 0) }, 0)
+    var status_of: [144]u8 = undefined
+    expect("linux: fstat of descriptor 3500", unsafe { call3(linux.SYS_fstat, 3500, @intFromPtr(&status_of), 0) }, 0)
+
+    // One table: closed by its number, the handle names nothing; closed
+    // by its handle, the number is no descriptor.
+    const was = held[3000]
+    expect("linux: close of descriptor 3000", unsafe { call1(linux.SYS_close, 3000) }, 0)
+    held[3000] = 0
+    expect("linux: and again (EBADF)", unsafe { call1(linux.SYS_close, 3000) }, EBADF)
+    result("linux: its handle names nothing", gone(was), @intCast(usize, kindOf(was)))
+    wrong = drop(1000)
+    expect("linux: a descriptor whose handle was closed (EBADF)", unsafe { call1(linux.SYS_close, 1000) }, EBADF)
+    expect("linux: dup2 past the table (EBADF)", unsafe { call3(linux.SYS_dup2, fd, MOST, 0) }, EBADF)
+    expect("linux: dup2 of a closed descriptor to itself (EBADF)", unsafe { call3(linux.SYS_dup2, 1000, 1000, 0) }, EBADF)
+    expect("linux: fcntl F_DUPFD from past the table (EINVAL)", unsafe { call3(linux.SYS_fcntl, fd, F_DUPFD, MOST) }, EINVAL)
+    expect("linux: and from a negative number (EINVAL)", unsafe { call3(linux.SYS_fcntl, fd, F_DUPFD, 0xFFFFFFFFFFFFFFFF) }, EINVAL)
+    expect("linux: dup2 to the last descriptor", unsafe { call3(linux.SYS_dup2, fd, MOST - 1, 0) }, @intCast(isize, MOST - 1))
+    seen(@intCast(isize, MOST - 1))
+
+    // dup until the table is full.
+    wrong = 0
+    var last: isize = 0
+    var turns: usize = 0
+    while turns < 2 * MOST {
+        last = unsafe { call1(linux.SYS_dup, fd) }
+        if last < 0 { break }
+        if @bitCast(usize, last) != lowest(0) { wrong += 1 }
+        seen(last)
+        turns += 1
+    }
+    result("linux: dup until the table is full, each the lowest closed descriptor", wrong == 0 && open() == MOST && differs() == 0, wrong)
+    expect("linux: one more (EMFILE)", last, EMFILE)
+    expect("linux: fcntl F_DUPFD from the last descriptor (EMFILE)", unsafe { call3(linux.SYS_fcntl, fd, F_DUPFD, MOST - 1) }, EMFILE)
+
+    // Closed by their numbers, from the highest down.
+    wrong = 0
+    var k = MOST
+    while k > 0 {
+        k -= 1
+        if held[k] != 0 && kept[k] == 0 {
+            if unsafe { call1(linux.SYS_close, @intCast(isize, k)) } != 0 { wrong += 1 }
+            held[k] = 0
+        }
+    }
+    result("linux: every descriptor closed by its number", wrong == 0 && differs() == 0, wrong)
+}
+
+fn library() -> void {
+    _ = look()
+    var wrong = fillBelow(100)
+    _ = brix.remove(0, "/temporary/handles/a.txt")
+    _ = brix.remove(0, "/temporary/handles/b.txt")
+    _ = brix.remove(0, "/temporary/handles")
+    expect("std: a directory for its files", brix.make(0, "/temporary/handles", brix.NodeKind.DIRECTORY, 0x1ED, ""), 0)
+    const made = std.fs.open("/temporary/handles/a.txt\x00".pointer, std.fs.CREATE | std.fs.READ_WRITE | std.fs.TRUNCATE, 0x1A4)
+    result("std: a file opened is descriptor 100", wrong == 0 && made.descriptor == 100, @bitCast(usize, made.descriptor))
+    expect("std: written", std.fs.write(made, "beyond".pointer, 6), 6)
+    result("std: closed", std.fs.close(made), 0)
+    var bytes: [64]u8 = undefined
+    expect("std: a read of the closed descriptor (EBADF)", std.fs.read(made, &bytes, 6), EBADF)
+    const other = std.fs.open("/temporary/handles/b.txt\x00".pointer, std.fs.CREATE | std.fs.WRITE_ONLY, 0x1A4)
+    result("std: a second file made, the same descriptor", other.descriptor == 100 && std.fs.close(other), @bitCast(usize, other.descriptor))
+    const again = std.fs.open("/temporary/handles/a.txt\x00".pointer, std.fs.READ_ONLY, 0)
+    const got = std.fs.read(again, &bytes, 64)
+    result("std: the first opened again, the same descriptor: what was written", again.descriptor == 100 && got == 6 && bytes[0] == 98 && bytes[5] == 100, @bitCast(usize, got))
+
+    // Three hundred more, each read through.
+    wrong = 0
+    var k: usize = 0
+    while k < 300 {
+        const file = std.fs.open("/temporary/handles/a.txt\x00".pointer, std.fs.READ_ONLY, 0)
+        if file.descriptor != @intCast(isize, 101 + k) || std.fs.read(file, &bytes, 1) != 1 || bytes[0] != 98 { wrong += 1 }
+        k += 1
+    }
+    result("std: 300 more opened and read, descriptors 101 to 400", wrong == 0, wrong)
+    // (Each a second byte: the place is the descriptor's own.)
+    wrong = 0
+    k = 0
+    while k < 300 {
+        if std.fs.read(std.fs.File.{ .descriptor = @intCast(isize, 400 - k) }, &bytes, 1) != 1 || bytes[0] != 101 { wrong += 1 }
+        k += 1
+    }
+    result("std: read again from the highest down", wrong == 0, wrong)
+
+    // A descriptor closed and opened by the kernel's calls, which std
+    // does not see: std's read goes to the handle that is there now.
+    _ = brix.close(brix.ofDescriptor(150))
+    const behind = brix.duplicate(node, READ)
+    const through = std.fs.read(std.fs.File.{ .descriptor = 150 }, &bytes, 4)
+    result("std: a descriptor closed and opened behind it: the read is the new handle's", slotOf(handle(behind)) == 150 && through == 4 && bytes[0] == 127 && bytes[1] == 69, @bitCast(usize, through))
+
+    // A directory listed a few entries a read (its place is kept with
+    // the descriptor), and again from the start once opened again.
+    const directory = std.fs.open("/temporary/handles\x00".pointer, std.fs.DIRECTORY | std.fs.READ_ONLY, 0)
+    var records: [48]u8 = undefined
+    var reader = std.fs.entries(directory, &records, 48)
+    var entry: std.fs.Entry = undefined
+    var listed: usize = 0
+    while std.fs.nextEntry(&reader, &entry) { listed += 1 }
+    result("std: a directory at descriptor 401 listed in several reads: four entries", directory.descriptor == 401 && listed == 4 && !reader.failed, listed)
+    _ = std.fs.close(directory)
+    const once_more = std.fs.open("/temporary/handles\x00".pointer, std.fs.DIRECTORY | std.fs.READ_ONLY, 0)
+    reader = std.fs.entries(once_more, &records, 48)
+    listed = 0
+    while std.fs.nextEntry(&reader, &entry) { listed += 1 }
+    result("std: opened again at that descriptor: listed from the start", once_more.descriptor == 401 && listed == 4 && !reader.failed, listed)
+
+    const pipe = std.fs.makePipe()
+    if pipe == null {
+        result("std: a pipe", false, 0)
+    } else {
+        const reading = std.fs.File.{ .descriptor = pipe.?.readDescriptor }
+        const writing = std.fs.File.{ .descriptor = pipe.?.writeDescriptor }
+        const sent = std.fs.write(writing, "pipe".pointer, 4)
+        const received = std.fs.read(reading, &bytes, 64)
+        result("std: a pipe at descriptors 402 and 403, written and read", reading.descriptor == 402 && writing.descriptor == 403 && sent == 4 && received == 4 && bytes[0] == 112, @bitCast(usize, reading.descriptor))
+    }
+    expect("std: a copy at descriptor 2500", std.fs.duplicateTo(100, 2500), 2500)
+    // (The copy has the file's place with the first: at its end.)
+    expect("std: read through the copy: the file's end", std.fs.read(std.fs.File.{ .descriptor = 2500 }, &bytes, 8), 0)
+    result("std: the copy's handle names that slot", slotOf(brix.ofDescriptor(2500)) == 2500 && kindOf(brix.ofDescriptor(2500)) == brix.Kind.NODE, slotOf(brix.ofDescriptor(2500)))
+    expect("std: a copy past the table (EBADF)", std.fs.duplicateTo(100, @intCast(isize, MOST)), EBADF)
+
+    // Closed through std, each once.
+    wrong = 0
+    k = 100
+    while k < 404 {
+        if !std.fs.close(std.fs.File.{ .descriptor = @intCast(isize, k) }) { wrong += 1 }
+        k += 1
+    }
+    if !std.fs.close(std.fs.File.{ .descriptor = 2500 }) { wrong += 1 }
+    result("std: every descriptor closed", wrong == 0, wrong)
+    expect("std: a close of one of them again (EBADF)", std.fs.closeResult(300), EBADF)
+    _ = brix.remove(0, "/temporary/handles/a.txt")
+    _ = brix.remove(0, "/temporary/handles/b.txt")
+    _ = brix.remove(0, "/temporary/handles")
+    const left = look()
+    result("std: what is left is what was opened before it", left == 100 && dropAll() == 0 && differs() == 0, left)
+}
+
+// ---- the cases of threads, ends, messages, a replace, a mixture and no
+// memory (the ones above are one thread's, with memory enough) ----
+
+const CREW: usize = 4
+const SPAN: usize = 48
+// A worker's handles that were not what they had to be, and the word
+// that ends the ones that go on until they are told.
+var workerWrong: [CREW]u32 = undefined // (per run)
+var quit: u32 = 0 // (per run)
+
+// One round of a worker of the case `threads`: SPAN handles, two of
+// three in the lowest closed slot (which another worker's calls move all
+// the while), the third placed in a slot far up that is this worker's
+// alone; each names the file, and none does once it is closed. How many
+// were otherwise.
+fn workerRound(index: usize, turn: usize) -> u32 {
+    var mine: [48]u32 = undefined
+    var wrong: u32 = 0
+    var k: usize = 0
+    while k < SPAN {
+        const own = 3000 + index * 200 + k
+        const made = if k % 3 == 2 { brix.duplicateAt(node, own) } else { brix.duplicate(node, 0) }
+        mine[k] = handle(made)
+        if made <= 0 || (k % 3 == 2 && slotOf(mine[k]) != own) { wrong += 1 }
+        k += 1
+    }
+    k = 0
+    while k < SPAN {
+        if kindOf(mine[k]) != brix.Kind.NODE { wrong += 1 }
+        k += 1
+    }
+    k = 0
+    while k < SPAN {
+        // (From the lowest up, from the highest down.)
+        const at = if turn % 2 == 0 { k } else { SPAN - 1 - k }
+        if brix.close(mine[at]) != 0 || !gone(mine[at]) { wrong += 1 }
+        k += 1
+    }
+    return wrong
+}
+
+fn worker(index: usize) -> void {
+    const rounds = if scale >= 100 { 60 } else { 1 + 60 * scale / 100 }
+    var turn: usize = 0
+    while turn < rounds {
+        workerWrong[index] += workerRound(index, turn)
+        turn += 1
+    }
+}
+
+// A worker that goes on until `quit` says 1 (or its process ends).
+fn restless(index: usize) -> void {
+    var turn: usize = 0
+    while @atomicLoad(u32, &quit, acquire) == 0 {
+        workerWrong[index] += workerRound(index, turn)
+        turn += 1
+    }
+}
+
+// CREW - 1 threads of `entry` (their indexes from 1 on): whether all
+// started.
+fn crew(entry: fn(index: usize) -> void, workers: *[4]thread.RawThread) -> bool {
+    @atomicStore(u32, &quit, 0, release)
+    var good = true
+    var k: usize = 0
+    while k < CREW {
+        workerWrong[k] = 0
+        k += 1
+    }
+    k = 1
+    while k < CREW {
+        if unsafe { thread.spawnRawInto(thread.Start.default(entry, k), &workers.*[k]) } != thread.Spawned.started { good = false }
+        k += 1
+    }
+    return good
+}
+
+fn joined(workers: *[4]thread.RawThread) -> usize {
+    var wrong: usize = 0
+    var k: usize = 1
+    while k < CREW {
+        workers.*[k].join()
+        wrong += @intCast(usize, workerWrong[k])
+        k += 1
+    }
+    return wrong + @intCast(usize, workerWrong[0])
+}
+
+// In the child of a branch made while other threads open and close: it
+// has the table as it was in one moment (every open slot's handle names
+// the file, or what was open before), and its own handles are in the
+// lowest closed slots.
+fn inMoment(before: usize) -> usize {
+    const count = look()
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        if held[k] != 0 && kept[k] == 0 && kindOf(held[k]) != brix.Kind.NODE { wrong += 1 }
+        k += 1
+    }
+    if count < before { wrong += 1 }
+    wrong += fillBelow(400)
+    return wrong + dropAll()
+}
+
+fn threads() -> void {
+    _ = look()
+    // (Slots on both sides of the record's end change hands.)
+    var wrong = fillBelow(50)
+    const before = open()
+    var workers: [4]thread.RawThread = undefined
+    const started = crew(worker, &workers)
+    worker(0)
+    wrong += joined(&workers)
+    result("threads: four open and close at once, some far up: each handle its own", started && wrong == 0, wrong)
+    result("threads: the table is what it was before them", differs() == 0, differs())
+
+    wrong = 0
+    const going = crew(restless, &workers)
+    var born: usize = 0
+    while born < 12 {
+        const child = brix.branch()
+        if child == 0 { brix.exit(if inMoment(before) == 0 { 0 } else { 1 }) }
+        if child < 0 || ended(handle(child)) != 0 { wrong += 1 }
+        if child > 0 && brix.close(handle(child)) != 0 { wrong += 1 }
+        born += 1
+    }
+    @atomicStore(u32, &quit, 1, release)
+    const theirs = joined(&workers)
+    result("threads: twelve branches while three open and close: each child has one moment's table", going && wrong == 0, wrong)
+    result("threads: the three went on with theirs", theirs == 0, theirs)
+    result("threads: the table is what it was, and fills from its lowest closed slot", differs() == 0 && fillBelow(400) == 0 && differs() == 0, differs())
+    result("threads: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// The machine's free memory `before` again (SLACK frames may be this
+// program's), within two seconds: how many frames are missing.
+fn missing(before: usize) -> usize {
+    var lost: usize = 0
+    var tries: usize = 0
+    while tries < 200 {
+        const after = freeMemory()
+        lost = if after >= before { 0 } else { (before - after) / PAGE }
+        if lost <= SLACK { return lost }
+        sleep(10)
+        tries += 1
+    }
+    return lost
+}
+
+// Whether every write end of the stream whose read end is `reader` is
+// closed: a read of the empty stream ends at once.
+fn unwritten(reader: u32) -> bool {
+    var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = reader, .want = brix.State.PEER_GONE, .seen = 0, .reserved = 0 } }
+    return brix.wait(items[0..1], now() + 2000 * MS) == 1 && items[0].seen & brix.State.PEER_GONE != 0
+}
+
+// A child whose threads open and close until it is ended: the stream's
+// write end in slots of the record, of the first frame and of the last
+// one; turn % 4 is how it ends: its first thread exits while the others
+// go on (0), its parent ends it (1 to 3).
+fn restlessChild(turn: usize, ends: *const [2]u32) -> void {
+    _ = brix.duplicateAt(ends.*[1], 60)
+    _ = brix.duplicateAt(ends.*[1], 70)
+    _ = brix.duplicateAt(ends.*[1], 4000)
+    _ = brix.close(ends.*[0])
+    var workers: [4]thread.RawThread = undefined
+    if !crew(restless, &workers) { brix.exit(9) }
+    if turn % 4 == 0 {
+        sleep(turn % 5)
+        brix.exit(5)
+    }
+    restless(0)
+    brix.exit(9)
+}
+
+fn endings() -> void {
+    _ = look()
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    var wrong: usize = 0
+    if brix.streamPair(&ends) != 0 || !take(@intCast(isize, ends[0])) || !take(@intCast(isize, ends[1])) { wrong += 1 }
+    var before: usize = 0
+    var turn: usize = 0
+    const turns = if scale >= 100 { 41 } else { 1 + 40 * scale / 100 }
+    while turn < turns {
+        const child = brix.branch()
+        if child == 0 { restlessChild(turn, &ends) }
+        if child < 0 { wrong += 1 } else {
+            sleep(3 + turn % 17)
+            if turn % 4 != 0 && brix.sendEvent(handle(child), brix.Event.KILL) < 0 { wrong += 1 }
+            const code = ended(handle(child))
+            if code != (if turn % 4 == 0 { 5 } else { 1002 }) { wrong += 1 }
+            if brix.close(handle(child)) != 0 { wrong += 1 }
+        }
+        // (The first child warms this program's own pages up.)
+        if turn == 0 { before = freeMemory() }
+        turn += 1
+    }
+    result("ends: children with four threads at the table end in the middle", wrong == 0, wrong)
+    wrong = drop(slotOf(ends[1]))
+    result("ends: no write end of theirs is left in the stream", wrong == 0 && unwritten(ends[0]), 0)
+    const lost = missing(before)
+    result("ends: the machine's free memory is what it was", before != 0 && lost <= SLACK, lost)
+    result("ends: the table is what it was", dropAll() == 0 && differs() == 0, differs())
+}
+
+fn messages() -> void {
+    _ = look()
+    var wrong = fillBelow(1000)
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    var line_: [2]u32 = [2]u32{ 0, 0 }
+    if brix.streamPair(&ends) != 0 || !take(@intCast(isize, ends[0])) || !take(@intCast(isize, ends[1])) { wrong += 1 }
+    if brix.channelPair(&line_) != 0 || !take(@intCast(isize, line_[0])) || !take(@intCast(isize, line_[1])) { wrong += 1 }
+    result("messages: a channel and a stream beyond the record's slots", wrong == 0 && slotOf(line_[1]) == 1003, slotOf(line_[1]))
+    // Four handles: from the record, the first frame, another, the
+    // stream's write end.
+    var sent: [4]u32 = [4]u32{ held[40], held[64], held[900], ends[1] }
+    expect("messages: four handles sent", brix.send(line_[0], "four", sent[0..4]), 0)
+    var k: usize = 0
+    wrong = 0
+    while k < 4 {
+        if !gone(sent[k]) { wrong += 1 }
+        held[slotOf(sent[k])] = 0
+        k += 1
+    }
+    result("messages: they are not the sender's any more", wrong == 0 && differs() == 0, wrong)
+    var bytes: [8]u8 = undefined
+    var got: [4]u32 = [4]u32{ 0, 0, 0, 0 }
+    var sizes: [2]u32 = [2]u32{ 0, 0 }
+    expect("messages: received", brix.receive(line_[1], bytes[0..8], got[0..4], &sizes), 0)
+    wrong = 0
+    k = 0
+    while k < 4 {
+        if !take(@intCast(isize, got[k])) || kindOf(got[k]) != (if k == 3 { brix.Kind.STREAM } else { brix.Kind.NODE }) { wrong += 1 }
+        k += 1
+    }
+    result("messages: each in the lowest closed slot, and what it was", wrong == 0 && sizes[0] == 4 && sizes[1] == 4 && differs() == 0, wrong)
+    // The receiver's table full: the handles have no slot, and what they
+    // name is let go (the stream's one write end among them).
+    sent = [4]u32{ got[0], got[1], got[2], got[3] }
+    wrong = if brix.send(line_[0], "full", sent[0..4]) == 0 { 0 } else { 1 }
+    k = 0
+    while k < 4 {
+        held[slotOf(sent[k])] = 0
+        k += 1
+    }
+    wrong += fillBelow(MOST)
+    expect("messages: received with the table full", brix.receive(line_[1], bytes[0..8], got[0..4], &sizes), 0)
+    result("messages: no handle came, the table is what it was", wrong == 0 && got[0] == 0 && got[1] == 0 && got[2] == 0 && got[3] == 0 && differs() == 0, differs())
+    result("messages: the stream's last write end went with them", unwritten(ends[0]), 0)
+
+    // Rights go with a copy into any slot, and only shrink.
+    wrong = drop(3000) + drop(3001)
+    const narrow = brix.duplicate(node, READ)
+    if !take(narrow) { wrong += 1 }
+    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
+    _ = brix.info(handle(narrow), &info)
+    result("messages: a copy with the read right alone, at slot 3000", wrong == 0 && slotOf(handle(narrow)) == 3000 && info.rights == READ, @intCast(usize, info.rights))
+    expect("messages: a copy of it (no right)", brix.duplicate(handle(narrow), READ), -brix.Status.no_right)
+    expect("messages: placed elsewhere (no right)", brix.duplicateAt(handle(narrow), 3001), -brix.Status.no_right)
+    sent[0] = handle(narrow)
+    expect("messages: sent (no right)", brix.send(line_[0], "no", sent[0..1]), -brix.Status.no_right)
+    result("messages: every handle closed", differs() == 0 && dropAll() == 0 && differs() == 0, differs())
+}
+
+// How many bytes the file at `path` has (at most 16), or a status.
+fn lengthOf(path: []const u8) -> isize {
+    const file = brix.open(0, path, brix.Open.READ, 0)
+    if file < 0 { return file }
+    var bytes: [16]u8 = undefined
+    const got = brix.read(handle(file), bytes[0..16], 0)
+    _ = brix.close(handle(file))
+    return got
+}
+
+// What a call that finds the table full leaves as it was: a file it
+// would have made or emptied, a connection it would have taken.
+fn refused() -> void {
+    _ = look()
+    const KEPT: []const u8 = "/temporary/handles-kept"
+    const NONE: []const u8 = "/temporary/handles-none"
+    const file = handle(brix.open(0, KEPT, brix.Open.WRITE | brix.Open.CREATE | brix.Open.TRUNCATE, 0x1A4))
+    var wrong: usize = if brix.write(file, "kept!", 0) == 5 && brix.close(file) == 0 && lengthOf(KEPT) == 5 { 0 } else { 1 }
+    const listener = brix.socketOpen(brix.SocketKind.STREAM)
+    const caller = brix.socketOpen(brix.SocketKind.STREAM)
+    const at = brix.SocketAddress.{ .address = [4]u8{ 127, 0, 0, 1 }, .port = 4095 }
+    if !take(listener) || !take(caller) || brix.socketBind(handle(listener), 4095) != 0 || brix.socketListen(handle(listener)) != 0 || brix.socketConnect(handle(caller), &at) < 0 { wrong += 1 }
+    var items: [1]brix.WaitItem = [1]brix.WaitItem{ brix.WaitItem.{ .handle = handle(listener), .want = brix.State.READABLE, .seen = 0, .reserved = 0 } }
+    if brix.wait(items[0..1], now() + 5000 * MS) != 1 { wrong += 1 }
+    result("refused: a file of five bytes, a connection that waits to be accepted", wrong == 0, wrong)
+    wrong = fillBelow(MOST)
+    result("refused: the table full", wrong == 0, wrong)
+    expect("refused: an open that would empty the file (too_many)", brix.open(0, KEPT, brix.Open.WRITE | brix.Open.TRUNCATE, 0), TOO_MANY)
+    expect("refused: an open that would make one (too_many)", brix.open(0, NONE, brix.Open.WRITE | brix.Open.CREATE, 0x1A4), TOO_MANY)
+    expect("refused: the Linux layer's, O_TRUNC (EMFILE)", unsafe { call3(linux.SYS_open, @bitCast(isize, @intFromPtr("/temporary/handles-kept\x00".pointer)), O_WRONLY | O_TRUNC, 0) }, EMFILE)
+    expect("refused: the Linux layer's, O_CREAT (EMFILE)", unsafe { call3(linux.SYS_open, @bitCast(isize, @intFromPtr("/temporary/handles-none\x00".pointer)), O_WRONLY | O_CREAT, 0x1A4) }, EMFILE)
+    expect("refused: an accept (too_many)", brix.socketAccept(handle(listener), null), TOO_MANY)
+    // (Asked first, here and below: an accept with nobody there would
+    // wait.)
+    const waits_ = brix.wait(items[0..1], now() + 1000 * MS) == 1
+    expect("refused: the Linux layer's (EMFILE)", if waits_ { unsafe { call3(linux.SYS_accept, @intCast(isize, slotOf(handle(listener))), 0, 0) } } else { 0 }, EMFILE)
+    // (One slot, from which each is looked at.)
+    wrong = drop(3500)
+    expect("refused: the file is what it was", lengthOf(KEPT), 5)
+    expect("refused: no file was made (not_found)", lengthOf(NONE), -brix.Status.not_found)
+    const accepted = if brix.wait(items[0..1], now() + 1000 * MS) == 1 { brix.socketAccept(handle(listener), null) } else { 0 }
+    result("refused: the connection still waits, and is accepted", wrong == 0 && take(accepted) && slotOf(handle(accepted)) == 3500 && kindOf(handle(accepted)) == brix.Kind.SOCKET, slotOf(handle(accepted)))
+    result("refused: every handle closed", dropAll() == 0 && differs() == 0 && brix.remove(0, KEPT) == 0, differs())
+}
+
+// "handles replaced", what `replaced` runs in its child's place: the
+// child's handles but those marked: 0, or how many are otherwise.
+fn afterReplace() -> u8 {
+    _ = look()
+    var wrong: usize = 0
+    var k: usize = 0
+    while k < MOST {
+        const marked = k == 60 || k == 65 || (k >= 500 && k < 510) || k == 899 || k == 900 || k == 901
+        if k >= 10 && (held[k] != 0) != (k < 900 && !marked) { wrong += 1 }
+        k += 1
+    }
+    const own = brix.handleFor(brix.Role.OWN)
+    if slotOf(own) != 700 || kindOf(own) != brix.Kind.NODE { wrong += 1 }
+    node = own
+    // (The lowest closed slots, whatever the program had closed when it
+    // was another.)
+    wrong += fillBelow(950)
+    if open() < 950 { wrong += 1 }
+    return if wrong == 0 { 0 } else if wrong > 200 { 200 } else { @intCast(u8, wrong) }
+}
+
+fn replaced() -> void {
+    _ = look()
+    const child = brix.branch()
+    if child == 0 {
+        _ = look()
+        var wrong = fillBelow(900)
+        var ends: [2]u32 = [2]u32{ 0, 0 }
+        if brix.streamPairWith(&ends, brix.CLOSE_ON_REPLACE) != 0 || slotOf(ends[0]) != 900 || slotOf(ends[1]) != 901 { wrong += 1 }
+        var k: usize = 0
+        while k < 900 {
+            if k == 60 || k == 65 || (k >= 500 && k < 510) || k == 899 {
+                if unsafe { call3(linux.SYS_fcntl, @intCast(isize, k), F_SETFD, 1) } != 0 { wrong += 1 }
+            }
+            k += 1
+        }
+        if wrong != 0 { brix.exit(240) }
+        var arguments: [3]usize = [3]usize{ @intFromPtr("handles\x00".pointer), @intFromPtr("replaced\x00".pointer), 0 }
+        var environment: [1]usize = [1]usize{ 0 }
+        var roles: [2]brix.RoleRecord = [2]brix.RoleRecord{ brix.RoleRecord.{ .role = brix.Role.OUTPUT, .handle = out }, brix.RoleRecord.{ .role = brix.Role.OWN, .handle = held[700] } }
+        const start = brix.Start.{ .arguments = @intFromPtr(&arguments), .environment = @intFromPtr(&environment), .roles = @intFromPtr(&roles), .count = 2 }
+        _ = brix.replace(program, &start)
+        brix.exit(241)
+    }
+    expect("replace: a program in the place of one with 902 handles has those that were not marked", if child < 0 { child } else { @bitCast(isize, ended(handle(child))) }, 0)
+    if child > 0 { _ = brix.close(handle(child)) }
+    result("replace: the table here is what it was", differs() == 0, differs())
+}
+
+// A slot for a call that names one: near, about a frame's end, anywhere.
+fn someSlot() -> usize {
+    const way = random(4)
+    if way == 0 { return random(80) }
+    if way == 1 { return 64 * (1 + random(62)) - 2 + random(4) }
+    return random(MOST)
+}
+
+// Calls that open, copy, place and close handles in a random order,
+// native ones and the Linux layer's, each against the model; the whole
+// table compared after every five hundredth.
+fn mixed() -> void {
+    _ = look()
+    var wrong: usize = 0
+    const calls = if scale >= 100 { 20000 } else { 200 * scale }
+    var k: usize = 0
+    while k < calls {
+        const what = random(12)
+        const s = someSlot()
+        const free_ = kept[s] == 0
+        if what < 3 {
+            // (Two of three calls that open are of the lowest slot.)
+            const full = lowest(0) == MOST
+            const made = brix.duplicate(node, 0)
+            if full { if made != TOO_MANY { wrong += 1 } } else if !take(made) { wrong += 1 }
+        } else if what == 3 && free_ {
+            const made = brix.duplicateAt(node, s)
+            if made <= 0 || slotOf(handle(made)) != s || (held[s] != 0 && !gone(held[s])) { wrong += 1 }
+            held[s] = handle(made)
+        } else if what == 4 {
+            var ends: [2]u32 = [2]u32{ 0, 0 }
+            const first = lowest(0)
+            const second = lowest(first + 1)
+            const paired = brix.streamPair(&ends)
+            if second < MOST {
+                if paired == 0 {
+                    if slotOf(ends[0]) != first || slotOf(ends[1]) != second { wrong += 1 }
+                    held[first] = ends[0]
+                    held[second] = ends[1]
+                } else if paired != TOO_MANY {
+                    wrong += 1
+                }
+                // (The system has 32 streams: some go at once.)
+                if first % 2 == 0 && held[first] != 0 { wrong += drop(first) + drop(second) }
+            } else if paired != TOO_MANY {
+                wrong += 1
+            }
+        } else if what == 5 {
+            const from = s
+            const want = lowest(from)
+            const got = unsafe { call3(linux.SYS_fcntl, @intCast(isize, slotOf(node)), if s % 2 == 0 { F_DUPFD } else { F_DUPFD_CLOEXEC }, from) }
+            if want == MOST { if got != EMFILE { wrong += 1 } } else if got != @intCast(isize, want) { wrong += 1 }
+            seen(got)
+        } else if what == 6 && free_ {
+            if unsafe { call3(linux.SYS_dup2, @intCast(isize, slotOf(node)), s, 0) } != @intCast(isize, s) { wrong += 1 }
+            seen(@intCast(isize, s))
+        } else if what == 7 && free_ {
+            if unsafe { call3(linux.SYS_dup3, @intCast(isize, slotOf(node)), s, O_CLOEXEC) } != @intCast(isize, s) || unsafe { call3(linux.SYS_fcntl, @intCast(isize, s), F_GETFD, 0) } != 1 { wrong += 1 }
+            seen(@intCast(isize, s))
+        } else if what == 8 && free_ {
+            if unsafe { call1(linux.SYS_close, @intCast(isize, s)) } != (if held[s] == 0 { EBADF } else { 0 }) { wrong += 1 }
+            held[s] = 0
+        } else if free_ {
+            if held[s] != 0 { wrong += drop(s) } else if brix.close(stale[s]) != INVALID_HANDLE { wrong += 1 }
+        }
+        if k % 500 == 499 { wrong += differs() }
+        // (Now and then a child looks.)
+        if k % 5000 == 4999 {
+            const child = brix.branch()
+            if child == 0 { brix.exit(if differs() == 0 && fillBelow(700) == 0 && dropAll() == 0 { 0 } else { 1 }) }
+            if !take(child) || ended(handle(child)) != 0 || drop(slotOf(handle(child))) != 0 { wrong += 1 }
+        }
+        k += 1
+    }
+    result("mixed: 20,000 calls in a random order, native ones and the Linux layer's, as the model has it", wrong == 0, wrong)
+    result("mixed: every handle closed", dropAll() == 0 && differs() == 0, differs())
+}
+
+// ---- no memory ----
+
+const CHUNK: usize = 4194304
+var chunks: [2048]usize = undefined // (per run)
+var chunkCount: usize = 0 // (per run)
+var zeros: u32 = 0 // (per run)
+
+// The page at `address` made by a call that writes zeros into it: false
+// when memory is out (a touch here would end the program).
+fn makePages(address: usize, length: usize) -> bool { return brix.read(zeros, unsafe { @ptrFromInt([*]u8, address) }[0..length], brix.STREAM) == @intCast(isize, length) }
+
+// Every frame of the machine taken.
+fn exhaust() -> bool {
+    while chunkCount < 2048 {
+        const mapped = brix.map(CHUNK)
+        if mapped <= 0 { return false }
+        chunks[chunkCount] = @bitCast(usize, mapped)
+        chunkCount += 1
+        if !makePages(@bitCast(usize, mapped), CHUNK) { return settle() }
+    }
+    return false
+}
+
+// The pages still missing at the end of the last chunk made one by one,
+// until none can be.
+fn settle() -> bool {
+    var at = chunks[chunkCount - 1]
+    const end = at + CHUNK
+    while at < end && makePages(at, PAGE) { at += PAGE }
+    return freeMemory() == 0
+}
+
+// `count` pages of the first chunk given back (from its page `from` on).
+fn giveFrames(from: usize, count: usize) -> void { _ = unsafe { brix.unmap(chunks[0] + from * PAGE, count * PAGE) } }
+
+// The stack written below the caller, some 700 bytes a round.
+fn touchStack(left: usize) -> usize { return if left == 0 { 0 } else { touchStack(left - 1) + left } }
+
+// The pages this program writes later on written now: its tables, the
+// stack and the arena's next sixteen (after a branch each is a copy on
+// its first write, and one never used is made by it: both take a frame,
+// and without one the program ends).
+fn touchOwn() -> void {
+    // (A local whose address is taken is a value of the arena, which
+    // grows upwards from it.)
+    var here: [2]u64 = [2]u64{ 0, 0 }
+    var page: usize = 1
+    while page <= 16 {
+        unsafe { @ptrFromInt(*u8, @intFromPtr(&here) + page * PAGE).* = 0 }
+        page += 1
+    }
+    _ = touchStack(32)
+    var k: usize = 0
+    while k < 4096 {
+        const h = held[k]
+        held[k] = h
+        stale[k] = 0
+        order[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < 2048 {
+        chunks[k] = 0
+        k += 1
+    }
+    chunkCount = 0
+    _ = freeMemory()
+}
+
+// In a process of its own (what it took goes with it).
+fn starved() -> usize {
+    failures = 0
+    _ = look()
+    touchOwn()
+    zeros = handle(brix.open(0, "/devices/zero", brix.Open.READ, 0))
+    if zeros == 0 || !take(@intCast(isize, zeros)) { failures += 1 }
+    var ends: [2]u32 = [2]u32{ 0, 0 }
+    if brix.streamPair(&ends) != 0 || !take(@intCast(isize, ends[0])) || !take(@intCast(isize, ends[1])) { failures += 1 }
+    var wrong = fillBelow(NEAR)
+    _ = differs()
+    result("memory: the machine's memory used up", exhaust() && wrong == 0, freeMemory() / PAGE)
+
+    // The record's slots are open, and the next one is in a frame there
+    // is no memory for.
+    expect("memory: a copy (no memory)", brix.duplicate(node, 0), NO_MEMORY)
+    var pair: [2]u32 = [2]u32{ 0, 0 }
+    expect("memory: a stream (no memory)", brix.streamPair(&pair), NO_MEMORY)
+    expect("memory: a handle placed far up (no memory)", brix.duplicateAt(node, 3000), NO_MEMORY)
+    expect("memory: a branch (no memory)", brix.branch(), NO_MEMORY)
+    expect("memory: a thread (no memory)", threadHere(), NO_MEMORY)
+    expect("memory: the Linux layer's dup (ENOMEM)", unsafe { call1(linux.SYS_dup, 1) }, ENOMEM)
+    expect("memory: its dup2 (ENOMEM)", unsafe { call3(linux.SYS_dup2, 1, 3000, 0) }, ENOMEM)
+    expect("memory: its fcntl F_DUPFD (ENOMEM)", unsafe { call3(linux.SYS_fcntl, 1, F_DUPFD, 1000) }, ENOMEM)
+    result("memory: the table is what it was", differs() == 0, differs())
+    wrong = drop(50)
+    result("memory: a slot of the record closed: the next handle is in it", wrong == 0 && take(brix.duplicate(node, 0)) && held[50] != 0, wrong)
+    // Five frames: the table grows as far as they go.
+    giveFrames(0, 5)
+    const few = freeMemory() / PAGE
+    expect("memory: with five frames a handle placed far up (no memory)", brix.duplicateAt(node, 3000), NO_MEMORY)
+    result("memory: the five are the table's", few == 5 && freeMemory() == 0, few)
+    wrong = fillBelow(NEAR + 5 * 64)
+    result("memory: and their 320 slots can be used", wrong == 0 && differs() == 0, wrong)
+    expect("memory: the slot after them (no memory)", brix.duplicate(node, 0), NO_MEMORY)
+    // (One frame, which the path's copy has while the handle's slot
+    // wants one.)
+    giveFrames(5, 1)
+    expect("memory: a node opened (no memory)", brix.open(0, "/system/programs/echo", brix.Open.READ, 0), NO_MEMORY)
+    result("memory: the frame is there again, the table what it was", freeMemory() == PAGE && differs() == 0, freeMemory() / PAGE)
+
+    // Every frame of the table, the stream's write end in the first, in
+    // the middle and in the last; then branches that run out of memory
+    // at one place after another: nothing of the child stays.
+    giveFrames(6, 99)
+    wrong = fillBelow(2000)
+    const places_ = [4]usize{ 64, 1000, 3000, MOST - 1 }
+    var k: usize = 0
+    while k < 4 {
+        const made = brix.duplicateAt(ends[1], places_[k])
+        if slotOf(handle(made)) != places_[k] { wrong += 1 }
+        held[places_[k]] = handle(made)
+        k += 1
+    }
+    result("memory: the table with all its frames", wrong == 0 && differs() == 0, wrong)
+    // (What is left of the hundred is used up again.)
+    const spare = brix.map(CHUNK)
+    if spare > 0 {
+        chunks[chunkCount] = @bitCast(usize, spare)
+        chunkCount += 1
+        _ = settle()
+    }
+    wrong = if freeMemory() == 0 { 0 } else { 1 }
+    // (One frame more each time while the table's and the regions' are
+    // the ones that are missing, then sixteen, for the page tables of
+    // what this process has in memory; those are more than 230 in a
+    // machine of 512 MiB, so that every one of these 88 is refused.)
+    var refusals: usize = 0
+    var given: usize = 105
+    var child: isize = NO_MEMORY
+    while refusals < 88 {
+        const before = freeMemory()
+        child = brix.branch()
+        if child == 0 { brix.exit(0) }
+        if child != NO_MEMORY { break }
+        const after = freeMemory()
+        if after != before {
+            wrong += 1
+            if wrong <= 8 {
+                line("memory: a branch refused, after others", refusals)
+                line("  pages free before it", before / PAGE)
+                line("  pages free after it", after / PAGE)
+            }
+        }
+        const more: usize = if refusals < 80 { 1 } else { 16 }
+        giveFrames(given, more)
+        given += more
+        refusals += 1
+    }
+    // (The table alone is 63 frames.)
+    result("memory: branches, each with a frame more: every frame back each time", wrong == 0 && refusals == 88, refusals)
+    // Then with memory enough, and enough left over for the pages the
+    // two write (a page they share is copied then).
+    wrong = 0
+    if child == NO_MEMORY {
+        giveFrames(given, 1000 - given)
+        child = brix.branch()
+        if child == 0 { brix.exit(if differs() == 0 { 0 } else { 1 }) }
+    }
+    if !take(child) || ended(handle(child)) != 0 || drop(slotOf(handle(child))) != 0 || differs() != 0 { wrong += 1 }
+    result("memory: with enough of them one is made", wrong == 0, wrong)
+    k = 0
+    wrong = 0
+    while k < 4 {
+        wrong += drop(places_[k])
+        k += 1
+    }
+    wrong += drop(slotOf(ends[1]))
+    result("memory: no write end is left in the stream", wrong == 0 && unwritten(ends[0]), wrong)
+    return failures
+}
+
+// thread_create of a thread that has a handle, its stack this program's
+// arena: it never runs where the handle has no slot.
+fn threadHere() -> isize {
+    var stack: [64]u64 = undefined
+    var record: brix.ThreadStart = undefined
+    record.entry = 0x1000
+    record.stack = (@intFromPtr(&stack) + 512) & ~@intCast(usize, 15)
+    record.argument = 0
+    record.second = 0
+    record.threadPointer = 0
+    record.idWord = 0
+    record.exitWord = 0
+    record.flags = 0
+    record.reserved = 0
+    return unsafe { brix.threadCreate(&record) }
+}
+
+fn starvation() -> void {
+    _ = look()
+    const before = freeMemory()
+    const child = brix.branch()
+    if child == 0 { brix.exit(starved()) }
+    if child < 0 {
+        result("memory: a process for it", false, 0)
+        return
+    }
+    const code = ended(handle(child))
+    expect("memory: the process that used it up ended", @bitCast(isize, code), 0)
+    _ = brix.close(handle(child))
+    const lost = missing(before)
+    result("memory: the machine's free memory is what it was", before != 0 && lost <= SLACK, lost)
+    result("memory: the table here is what it was", differs() == 0, differs())
+}
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var k: usize = 0
+    while k < a.length {
+        if a[k] != b[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// Whether the case `name` runs (`only`: the one case asked for; none:
+// all of them).
+fn runs(only: []const u8, name: []const u8) -> bool { return only.length == 0 || same(only, name) }
+
+fn numberOf(text: []const u8) -> usize {
+    var value: usize = 0
+    var k: usize = 0
+    while k < text.length && text[k] >= 48 && text[k] <= 57 {
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    out = brix.ofDescriptor(1)
+    var only: []const u8 = ""
+    if arguments.length > 1 {
+        const first = std.string.asSlice(std.process.argument(arguments, 1))
+        if same(first, "count") { return counted() }
+        if same(first, "replaced") { return afterReplace() }
+        const asked = numberOf(first)
+        if asked != 0 { scale = asked }
+        if arguments.length > 2 { only = std.string.asSlice(std.process.argument(arguments, 2)) }
+    }
+    say("handles\n")
+    node = handle(brix.open(0, "/system/programs/echo", brix.Open.READ, 0))
+    program = handle(brix.open(0, "/system/programs/handles", brix.Open.READ, 0))
+    if node == 0 || program == 0 {
+        say("handles: no /system/programs/echo or /system/programs/handles\n")
+        return 1
+    }
+    const had = look()
+    var k: usize = 0
+    while k < 4096 {
+        kept[k] = if k < MOST && held[k] != 0 { 1 } else { 0 }
+        k += 1
+    }
+    line("handles at the start, with the file's and the program's", had)
+    // (First: its table has no frames yet. A slot once ready stays so,
+    // in a branch's child too.)
+    if runs(only, "memory") { starvation() }
+    if runs(only, "fill") { fill() }
+    if runs(only, "orders") { orders() }
+    if runs(only, "lives") { lives() }
+    if runs(only, "branch") { branches() }
+    if runs(only, "spawn") { spawns() }
+    if runs(only, "waits") { waits() }
+    if runs(only, "places") { places() }
+    if runs(only, "linux") { layer() }
+    if runs(only, "std") { library() }
+    if runs(only, "mixed") { mixed() }
+    if runs(only, "threads") { threads() }
+    if runs(only, "ends") { endings() }
+    if runs(only, "messages") { messages() }
+    if runs(only, "refused") { refused() }
+    if runs(only, "replace") { replaced() }
+    say("handles: ")
+    number(failures)
+    say(" failures\n")
+    return if failures == 0 { 0 } else { 1 }
+}

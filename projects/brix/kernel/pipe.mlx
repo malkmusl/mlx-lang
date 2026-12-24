@@ -3,11 +3,15 @@
 // readers are gone fails writes with EPIPE). A FIFO's pipe starts with
 // neither: until its first writer a read waits, until its first reader a
 // write does.
+const memory = @import("./memory.mlx")
+const layout = @import("../layout.mlx")
+const Status = @import("./status.mlx").Status
 
 pub const Pipe = struct {
-    pub const CAPACITY: usize = 4096
+    // (A page: the buffer is a frame of its own, while the pipe is open.)
+    pub const CAPACITY: usize = memory.Page.SIZE
 
-    buffer: [CAPACITY]u8
+    buffer: usize
     head: usize
     count: usize
     readers: usize
@@ -17,8 +21,11 @@ pub const Pipe = struct {
     hadWriter: bool
     // The FIFO it is the pipe of (its node + 1; 0: pipe(2)'s).
     fifo: usize
+    // While it is free: the next free one (its index + 1; 0: the last).
+    next: usize
 
-    pub fn isFree(self: *const Self) -> bool { return self.*.readers == 0 && self.*.writers == 0 }
+    // Its bytes, in the kernel's view.
+    fn bytes(self: *const Self) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, layout.Memory.virtual(self.*.buffer)) } }
 
     // Whether a read would not wait: bytes, or no writer left.
     pub fn readable(self: *const Self) -> bool { return self.*.count > 0 || self.ended() }
@@ -26,15 +33,27 @@ pub const Pipe = struct {
     // Whether a write would not wait: room for a reader, or no reader left.
     pub fn writable(self: *const Self) -> bool { return self.broken() || (self.*.readers > 0 && self.*.count < CAPACITY) }
 
+    // Whether a write of `length` bytes would not wait: as writable, and
+    // one of at most CAPACITY bytes (PIPE_BUF) only with room for all of
+    // it, so that it is atomic (POSIX: not split, not interleaved with
+    // another writer's). A longer one may be split (room for a byte);
+    // length 0 is writable's.
+    pub fn writableFor(self: *const Self, length: usize) -> bool {
+        if self.broken() { return true }
+        const need = if length == 0 || length > CAPACITY { @intCast(usize, 1) } else { length }
+        return self.*.readers > 0 && CAPACITY - self.*.count >= need
+    }
+
     // The writers gone (reads see the end), the readers gone (writes fail).
     pub fn ended(self: *const Self) -> bool { return self.*.writers == 0 && self.*.hadWriter }
 
     pub fn broken(self: *const Self) -> bool { return self.*.readers == 0 && self.*.hadReader }
 
     pub fn read(self: *Self, into: [*]u8, capacity: usize) -> usize {
+        const buffer = self.bytes()
         var done: usize = 0
         while done < capacity && self.*.count > 0 {
-            into[done] = self.*.buffer[self.*.head]
+            into[done] = buffer[self.*.head]
             self.*.head = (self.*.head + 1) % CAPACITY
             self.*.count -= 1
             done += 1
@@ -43,9 +62,10 @@ pub const Pipe = struct {
     }
 
     pub fn write(self: *Self, from: [*]const u8, length: usize) -> usize {
+        const buffer = self.bytes()
         var done: usize = 0
         while done < length && self.*.count < CAPACITY {
-            self.*.buffer[(self.*.head + self.*.count) % CAPACITY] = from[done]
+            buffer[(self.*.head + self.*.count) % CAPACITY] = from[done]
             self.*.count += 1
             done += 1
         }
@@ -53,69 +73,102 @@ pub const Pipe = struct {
     }
 }
 
+// The system's pipes: records in frames that are made as they are needed
+// and kept, the free ones a list. (It was one table of 32: a process that
+// opened them all left every other without a pipe.)
 pub const Pipes = struct {
-    pub const MAX: usize = 32
+    const IN_FRAME: usize = memory.Page.SIZE / @sizeOf(Pipe)
+    const FRAMES: usize = 64
+    pub const MAX: usize = FRAMES * IN_FRAME
+    // The last of them are for the system's user alone: what the other
+    // users' programs hold does not keep the system's from working.
+    pub const RESERVED: usize = MAX / 4
 
-    pipes: [MAX]Pipe
+    frames: [FRAMES]usize
+    // How many records there are, how many of them are in use, and the
+    // first free one (its index + 1; 0: none).
+    made: usize
+    used: usize
+    free: usize
     // Counts every change of a pipe (and of the terminal's input), for
     // poll's waits.
     events: usize
 
+    // No pipes (once, at boot).
     pub fn init(self: *Self) -> void {
-        var k: usize = 0
-        while k < MAX {
-            self.*.pipes[k].head = 0
-            self.*.pipes[k].count = 0
-            self.*.pipes[k].readers = 0
-            self.*.pipes[k].writers = 0
-            self.*.pipes[k].fifo = 0
-            k += 1
-        }
+        self.*.made = 0
+        self.*.used = 0
+        self.*.free = 0
         self.*.events = 0
     }
 
-    // A new pipe with one reader and one writer: its index, MAX when
-    // every pipe is in use.
-    pub fn create(self: *Self) -> usize {
-        var k: usize = 0
-        while k < MAX {
-            const pipe = &self.*.pipes[k]
-            if pipe.isFree() {
-                pipe.*.head = 0
-                pipe.*.count = 0
-                pipe.*.readers = 1
-                pipe.*.writers = 1
-                pipe.*.hadReader = true
-                pipe.*.hadWriter = true
-                pipe.*.fifo = 0
-                return k
+    // A pipe with no reader and no writer yet, which the caller gives it
+    // at once (without any it would never come back: released): its
+    // index, too_many (for the system's user, `system`, only when every
+    // one is in use) or no_memory.
+    fn take(self: *Self, system: bool, fifo: usize) -> isize {
+        if self.*.used >= (if system { MAX } else { MAX - RESERVED }) { return Status.too_many }
+        const frames = memory.allFrames()
+        if self.*.free == 0 {
+            const frame = frames.allocateUnzeroed()
+            if frame == 0 { return Status.no_memory }
+            self.*.frames[self.*.made / IN_FRAME] = frame
+            var k: usize = 0
+            while k < IN_FRAME {
+                const index = self.*.made + IN_FRAME - 1 - k
+                self.at(index).*.next = self.*.free
+                self.*.free = index + 1
+                k += 1
             }
-            k += 1
+            self.*.made += IN_FRAME
         }
-        return MAX
+        const buffer = frames.allocateUnzeroed()
+        if buffer == 0 { return Status.no_memory }
+        const index = self.*.free - 1
+        const pipe = self.at(index)
+        self.*.free = pipe.*.next
+        self.*.used += 1
+        pipe.* = Pipe.{ .buffer = buffer, .head = 0, .count = 0, .readers = 0, .writers = 0, .hadReader = false, .hadWriter = false, .fifo = fifo, .next = 0 }
+        return @intCast(isize, index)
     }
 
-    // The pipe of the FIFO `node` (the one it has while open, else a new
-    // one with no reader and no writer yet); MAX when none is free.
-    pub fn ofFifo(self: *Self, node: usize, current: usize) -> usize {
-        if current != 0 && !self.*.pipes[current - 1].isFree() && self.*.pipes[current - 1].fifo == node + 1 { return current - 1 }
-        var k: usize = 0
-        while k < MAX {
-            const pipe = &self.*.pipes[k]
-            if pipe.isFree() {
-                pipe.*.head = 0
-                pipe.*.count = 0
-                pipe.*.hadReader = false
-                pipe.*.hadWriter = false
-                pipe.*.fifo = node + 1
-                return k
-            }
-            k += 1
-        }
-        return MAX
+    // A new pipe with one reader and one writer: its index, or take's
+    // answer.
+    pub fn create(self: *Self, system: bool) -> isize {
+        const index = self.take(system, 0)
+        if index < 0 { return index }
+        const pipe = self.at(@bitCast(usize, index))
+        pipe.*.readers = 1
+        pipe.*.writers = 1
+        pipe.*.hadReader = true
+        pipe.*.hadWriter = true
+        return index
     }
 
-    pub fn at(self: *Self, index: usize) -> *Pipe { return &self.*.pipes[index] }
+    // The pipe of the FIFO `node` (`current`, its index + 1, the one it
+    // has while open; else a new one with no reader and no writer yet, as
+    // take gives it).
+    pub fn ofFifo(self: *Self, node: usize, current: usize, system: bool) -> isize {
+        if current != 0 && self.at(current - 1).*.fifo == node + 1 { return @intCast(isize, current - 1) }
+        return self.take(system, node + 1)
+    }
+
+    pub fn at(self: *Self, index: usize) -> *Pipe {
+        const records = unsafe { @ptrFromInt([*]Pipe, layout.Memory.virtual(self.*.frames[index / IN_FRAME])) }
+        return &records[index % IN_FRAME]
+    }
+
+    // A reader or a writer of the pipe `index` went: with the last of
+    // both it is free, its buffer the system's again.
+    pub fn released(self: *Self, index: usize) -> void {
+        const pipe = self.at(index)
+        if pipe.*.readers != 0 || pipe.*.writers != 0 { return }
+        memory.allFrames().free(pipe.*.buffer)
+        pipe.*.fifo = 0
+        pipe.*.next = self.*.free
+        self.*.free = index + 1
+        self.*.used -= 1
+    }
 
     pub fn changed(self: *Self) -> void { self.*.events += 1 }
 }

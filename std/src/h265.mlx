@@ -341,11 +341,13 @@ fn scalingListData(reader: *Reader, lists: *video.StdVideoH265ScalingLists) -> v
             const list = listAt(lists, sizeId, slot)
             const count: usize = if sizeId == 0 { 16 } else { 64 }
             if !flag(reader) {
-                const delta = ue(reader) * step
-                if delta == 0 || delta > matrixId {
+                // scaling_list_pred_matrix_id_delta reaches 2^32 - 2: compared
+                // before it is scaled by the step.
+                const raw = ue(reader)
+                if raw == 0 || raw > matrixId / step {
                     setDefault(lists, sizeId, matrixId)
                 } else {
-                    const refId = matrixId - delta
+                    const refId = matrixId - raw * step
                     const refSlot = if sizeId == 3 { @intCast(usize, refId / 3) } else { @intCast(usize, refId) }
                     const source = listAt(lists, sizeId, refSlot)
                     var k: usize = 0
@@ -359,13 +361,25 @@ fn scalingListData(reader: *Reader, lists: *video.StdVideoH265ScalingLists) -> v
             } else {
                 var next: i32 = 8
                 if sizeId > 1 {
-                    next = se(reader) + 8
+                    // scaling_list_dc_coef_minus8 is in -7..247 (7.4.5).
+                    const dc = se(reader)
+                    if dc < -7 || dc > 247 {
+                        reader.*.failed = true
+                        return
+                    }
+                    next = dc + 8
                     if sizeId == 2 { lists.*.ScalingListDCCoef16x16[slot] = @intCast(u8, next & 255) }
                     if sizeId == 3 { lists.*.ScalingListDCCoef32x32[slot] = @intCast(u8, next & 255) }
                 }
                 var k: usize = 0
                 while k < count {
-                    next = (next + se(reader) + 256) & 255
+                    // scaling_list_delta_coef is in -128..127 (7.4.5).
+                    const deltaCoef = se(reader)
+                    if deltaCoef < -128 || deltaCoef > 127 {
+                        reader.*.failed = true
+                        return
+                    }
+                    next = (next + deltaCoef + 256) & 255
                     list[k] = @intCast(u8, next)
                     k += 1
                 }
@@ -585,6 +599,8 @@ fn stRefPicSet(reader: *Reader, sps: *Sps, index: u32, count: u32, syntax: *vide
         var i: u32 = 0
         while i < out.*.negative {
             const delta = ue(reader) + 1
+            // delta_poc_s0_minus1 is in 0..2^15 - 1 (7.4.8).
+            if delta > 32768 { return Status.corrupt }
             syntax.*.delta_poc_s0_minus1[i] = @intCast(u16, (delta - 1) & 65535)
             previous -= @intCast(i32, delta)
             out.*.deltaS0[i] = previous
@@ -596,6 +612,7 @@ fn stRefPicSet(reader: *Reader, sps: *Sps, index: u32, count: u32, syntax: *vide
         i = 0
         while i < out.*.positive {
             const delta = ue(reader) + 1
+            if delta > 32768 { return Status.corrupt }
             syntax.*.delta_poc_s1_minus1[i] = @intCast(u16, (delta - 1) & 65535)
             previous += @intCast(i32, delta)
             out.*.deltaS1[i] = previous
@@ -669,6 +686,9 @@ fn parseSps(h: *Decoder, reader: *Reader) -> Status {
         flags |= video.StdVideoH265SpsFlags_pcm_enabled_flag
         s.*.pcm_sample_bit_depth_luma_minus1 = @intCast(u8, bits(reader, 4))
         s.*.pcm_sample_bit_depth_chroma_minus1 = @intCast(u8, bits(reader, 4))
+        // At most the samples' own depth (7.4.3.2.1): they are shifted up
+        // by the difference.
+        if s.*.pcm_sample_bit_depth_luma_minus1 > s.*.bit_depth_luma_minus8 +| 7 || s.*.pcm_sample_bit_depth_chroma_minus1 > s.*.bit_depth_chroma_minus8 +| 7 { return Status.corrupt }
         s.*.log2_min_pcm_luma_coding_block_size_minus3 = @intCast(u8, ue(reader) & 255)
         s.*.log2_diff_max_min_pcm_luma_coding_block_size = @intCast(u8, ue(reader) & 255)
         if flag(reader) { flags |= video.StdVideoH265SpsFlags_pcm_loop_filter_disabled_flag }
@@ -730,11 +750,27 @@ fn parseSps(h: *Decoder, reader: *Reader) -> Status {
     sps.*.width = s.*.pic_width_in_luma_samples
     sps.*.height = s.*.pic_height_in_luma_samples
     if sps.*.width == 0 || sps.*.height == 0 || sps.*.width > 8192 || sps.*.height > 8192 { return Status.corrupt }
+    // Whole blocks only, and block sizes in their ranges (7.4.3.2.1): a
+    // decoder writes blocks without asking where the picture ends.
+    const minCbMask = (@intCast(u32, 1) << @intCast(u5, minCb)) - 1
+    if (sps.*.width | sps.*.height) & minCbMask != 0 { return Status.corrupt }
+    const largestTb: u32 = if sps.*.log2CtbSize < 5 { sps.*.log2CtbSize } else { 5 }
+    const minTb = @intCast(u32, s.*.log2_min_luma_transform_block_size_minus2) + 2
+    if minTb >= minCb || minTb + @intCast(u32, s.*.log2_diff_max_min_luma_transform_block_size) > largestTb { return Status.corrupt }
+    const deepest = sps.*.log2CtbSize - minTb
+    if @intCast(u32, s.*.max_transform_hierarchy_depth_inter) > deepest || @intCast(u32, s.*.max_transform_hierarchy_depth_intra) > deepest { return Status.corrupt }
+    if flags & video.StdVideoH265SpsFlags_pcm_enabled_flag != 0 {
+        const minPcm = @intCast(u32, s.*.log2_min_pcm_luma_coding_block_size_minus3) + 3
+        if minPcm + @intCast(u32, s.*.log2_diff_max_min_pcm_luma_coding_block_size) > largestTb { return Status.corrupt }
+    }
     const ctb = @intCast(u32, 1) << @intCast(u5, sps.*.log2CtbSize)
     sps.*.picSizeInCtbs = ((sps.*.width + ctb - 1) / ctb) * ((sps.*.height + ctb - 1) / ctb)
     sps.*.maxPocLsb = @intCast(u32, 1) << @intCast(u5, log2MaxPocLsbMinus4 + 4)
     const subWidth: u32 = if s.*.chroma_format_idc == 1 || s.*.chroma_format_idc == 2 { 2 } else { 1 }
     const subHeight: u32 = if s.*.chroma_format_idc == 1 { 2 } else { 1 }
+    // Each offset bounded first (the width is at most 8192), so the
+    // products and sums below cannot overflow.
+    if s.*.conf_win_left_offset > 8192 || s.*.conf_win_right_offset > 8192 || s.*.conf_win_top_offset > 8192 || s.*.conf_win_bottom_offset > 8192 { return Status.corrupt }
     sps.*.cropLeft = s.*.conf_win_left_offset * subWidth
     sps.*.cropRight = s.*.conf_win_right_offset * subWidth
     sps.*.cropTop = s.*.conf_win_top_offset * subHeight
@@ -751,7 +787,16 @@ fn parseSps(h: *Decoder, reader: *Reader) -> Status {
     sps.*.reorderPictures = @intCast(u32, sps.*.bufferManagement.max_num_reorder_pics[highest])
     sps.*.latencyPictures = 0
     const latency = sps.*.bufferManagement.max_latency_increase_plus1[highest]
-    if latency != 0 { sps.*.latencyPictures = sps.*.reorderPictures + latency - 1 }
+    // sps_max_latency_increase_plus1 reaches 2^32 - 2: the sum is kept at
+    // the largest u32.
+    if latency != 0 {
+        const largest: u32 = 4294967295
+        if latency - 1 > largest - sps.*.reorderPictures {
+            sps.*.latencyPictures = largest
+        } else {
+            sps.*.latencyPictures = sps.*.reorderPictures + (latency - 1)
+        }
+    }
     sps.*.present = true
     return Status.ok
 }
@@ -874,6 +919,38 @@ fn isRasl(kind: u8) -> bool { return kind == NAL_RASL_N || kind == NAL_RASL_R }
 // Sub-layer non-reference pictures (TRAIL_N, TSA_N, ... RSV_VCL_N14).
 fn isSubLayerNonReference(kind: u8) -> bool { return kind <= 14 && kind % 2 == 0 }
 
+// Whether what a PPS says about blocks fits the SPS it is used with
+// (7.4.3.3.1; the SPS may come after it): the tiles lie in the picture,
+// quantization groups and merge regions in a CTB.
+fn ppsFits(sps: *Sps, pps: *Pps) -> bool {
+    const p = &pps.*.std
+    if p.*.diff_cu_qp_delta_depth > sps.*.std.log2_diff_max_min_luma_coding_block_size { return false }
+    if @intCast(u32, p.*.log2_parallel_merge_level_minus2) + 2 > sps.*.log2CtbSize { return false }
+    if p.*.flags.bits0 & video.StdVideoH265PpsFlags_tiles_enabled_flag == 0 { return true }
+    const ctb = @intCast(u32, 1) << @intCast(u5, sps.*.log2CtbSize)
+    const ctbW = (sps.*.width + ctb - 1) / ctb
+    const ctbH = (sps.*.height + ctb - 1) / ctb
+    const columns = @intCast(u32, p.*.num_tile_columns_minus1)
+    const rows = @intCast(u32, p.*.num_tile_rows_minus1)
+    if columns >= ctbW || rows >= ctbH { return false }
+    if p.*.flags.bits0 & video.StdVideoH265PpsFlags_uniform_spacing_flag != 0 { return true }
+    // (The last column and row have what the others leave: at least 1.)
+    var used: u32 = 0
+    var i: u32 = 0
+    while i < columns {
+        used += @intCast(u32, p.*.column_width_minus1[i]) + 1
+        i += 1
+    }
+    if used >= ctbW { return false }
+    used = 0
+    i = 0
+    while i < rows {
+        used += @intCast(u32, p.*.row_height_minus1[i]) + 1
+        i += 1
+    }
+    return used < ctbH
+}
+
 // The first slice segment header of a picture (7.3.6.1) as far as the
 // decoding process here needs.
 fn parseSliceHeader(h: *Decoder, reader: *Reader, nal: *const Nal, slice: *Slice) -> Status {
@@ -887,7 +964,7 @@ fn parseSliceHeader(h: *Decoder, reader: *Reader, nal: *const Nal, slice: *Slice
     const pps = &h.*.pps[@intCast(usize, slice.*.ppsId)]
     if !pps.*.present { return Status.corrupt }
     const sps = &h.*.sps[@intCast(usize, pps.*.spsId)]
-    if !sps.*.present { return Status.corrupt }
+    if !sps.*.present || !ppsFits(sps, pps) { return Status.corrupt }
     if !slice.*.first {
         // Not a picture's first segment: nothing more is needed of it.
         return Status.ok
@@ -928,7 +1005,8 @@ fn parseSliceHeader(h: *Decoder, reader: *Reader, nal: *const Nal, slice: *Slice
             const spsCount = @intCast(u32, sps.*.std.num_long_term_ref_pics_sps)
             if spsCount > 0 { fromSps = ue(reader) }
             const own = ue(reader)
-            if fromSps > spsCount || fromSps + own > @intCast(u32, MAX_LT) { return Status.corrupt }
+            // (spsCount is at most 32, MAX_LT; the slice's own any number.)
+            if fromSps > spsCount || own > @intCast(u32, MAX_LT) - fromSps { return Status.corrupt }
             slice.*.ltCount = fromSps + own
             var i: u32 = 0
             var cycle: u32 = 0
@@ -945,8 +1023,13 @@ fn parseSliceHeader(h: *Decoder, reader: *Reader, nal: *const Nal, slice: *Slice
                 slice.*.ltMsbPresent[i] = flag(reader)
                 // DeltaPocMsbCycleLt (7-52): accumulated within each group.
                 var delta: u32 = 0
+                // Each, and so what they come to, at most 2^(32 - log2 of
+                // MaxPicOrderCntLsb) (7.4.7.1).
+                const most = @intCast(u32, 0x10000000) >> @intCast(u5, sps.*.std.log2_max_pic_order_cnt_lsb_minus4)
                 if slice.*.ltMsbPresent[i] { delta = ue(reader) }
+                if delta > most { return Status.corrupt }
                 if i == 0 || i == fromSps { cycle = delta } else { cycle += delta }
+                if cycle > most { return Status.corrupt }
                 slice.*.ltMsbCycle[i] = cycle
                 i += 1
             }
@@ -1144,6 +1227,11 @@ fn findReference(h: *Decoder, poc: i32, mask: i32, exclude: usize) -> usize {
     return SLOTS
 }
 
+// The furthest a picture order count goes from 0: the counts of a stream
+// without an IDR grow by at most 2^15 a picture, and the difference of
+// any two of them fits i32.
+const POC_LIMIT: i32 = 0x3fffffff
+
 // Starts the picture described by h.slice: POC, the reference picture
 // set and its marking, the DPB's output before the picture, a slot.
 fn beginPicture(h: *Decoder) -> Status {
@@ -1180,6 +1268,7 @@ fn beginPicture(h: *Decoder) -> Status {
         }
     }
     const poc = msb + lsb
+    if poc > POC_LIMIT || poc < -POC_LIMIT { return Status.corrupt }
     if slice.*.temporalId == 0 && !isRasl(kind) && kind != NAL_RADL_N && kind != NAL_RADL_R && !isSubLayerNonReference(kind) { h.*.prevTid0Poc = poc }
     // A random access point that starts a sequence: every reference goes,
     // what waits for output comes out first (or is dropped).
@@ -1221,13 +1310,14 @@ fn beginPicture(h: *Decoder) -> Status {
         var ltCurr: usize = 0
         var i: u32 = 0
         while i < slice.*.ltCount {
-            var target = @intCast(i32, slice.*.ltPocLsb[i])
+            var target = @intCast(i64, slice.*.ltPocLsb[i])
             var mask: i32 = maxLsb - 1
             if slice.*.ltMsbPresent[i] {
-                target += poc - @intCast(i32, slice.*.ltMsbCycle[i]) * maxLsb - (poc & (maxLsb - 1))
+                // (The cycles go back up to 2^32: no picture is there.)
+                target += @intCast(i64, poc - (poc & (maxLsb - 1))) - @intCast(i64, slice.*.ltMsbCycle[i]) * @intCast(i64, maxLsb)
                 mask = 0
             }
-            const found = findReference(h, target, mask, SLOTS)
+            const found = if target >= @intCast(i64, -POC_LIMIT) { findReference(h, @intCast(i32, target), mask, SLOTS) } else { SLOTS }
             if found < SLOTS {
                 keep[found] = true
                 h.*.frames[found].isLongTerm = true

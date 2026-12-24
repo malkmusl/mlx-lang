@@ -18,10 +18,10 @@
 // GL textures and deferred display lists; the port's recordings keep
 // their images as they are (raster images Ganesh uploads as it draws).
 //
-// Forced dark mode (PORT.md, "Forced dark mode") is applied here, to the
-// layers' contents as they are recorded (MlxDarkModeCanvas in front of the
-// recorder), not when the layers are composited: images stay as they are,
-// and a layer's colours are darkened once, not each frame. Each recording
+// Automatic dark mode (PORT.md, "Forced dark mode") is applied here, to the
+// layers' contents once they are recorded (MlxDarkPage::darken: one walk
+// over the recording), not when the layers are composited: a layer's
+// colours are changed once, not each frame. Each recording
 // is counted for the page's host (MlxLayerTreeHost::didPaintLayer): the
 // paints Voyager traces. Played back on the CPU or on the GPU, the
 // recording is the same, darkened or not.
@@ -33,6 +33,7 @@
 #include "CoordinatedPlatformLayer.h"
 #include "CoordinatedTileBuffer.h"
 #include "GraphicsContextSkia.h"
+#include "MlxPictureCanvas.h"
 #include "GLContext.h"
 #include "GraphicsLayerCoordinated.h"
 #include "PlatformDisplay.h"
@@ -67,12 +68,13 @@ std::unique_ptr<SkiaPaintingEngine> SkiaPaintingEngine::create(sk_sp<GrContextTh
     return makeUnique<SkiaPaintingEngine>(WTF::move(threadSafeGrContext));
 }
 
-// Half the processor's cores, 1 to 8 (WEBKIT_SKIA_CPU_PAINTING_THREADS, as
-// WebKit's engine reads it, sets it).
+// The processors but two, the main thread's and the compositor's, 1 to 8
+// (WEBKIT_SKIA_CPU_PAINTING_THREADS, as WebKit's engine reads it, sets it):
+// a rendering update's frame waits for the last of its tiles.
 unsigned SkiaPaintingEngine::numberOfCPUPaintingThreads()
 {
     static unsigned count = [] {
-        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() / 2));
+        unsigned threads = std::max(1, std::min(8, WTF::numberOfProcessorCores() - 2));
         if (const char* variable = getenv("WEBKIT_SKIA_CPU_PAINTING_THREADS")) {
             auto value = parseInteger<unsigned>(StringView::fromLatin1(variable));
             if (value && *value >= 1 && *value <= 8)
@@ -148,18 +150,16 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
     SkRTreeFactory rtree;
     auto* canvas = recorder.beginRecording(recordRect.width(), recordRect.height(), dirtyTilesCount > 1 ? &rtree : nullptr);
     SkiaRecordingData data;
-    if (host.paintsForcedDark()) {
-        MlxDarkModeCanvas dark(*canvas);
-        GraphicsContextSkia context(dark, RenderingMode::Unaccelerated, RenderingPurpose::LayerBacking);
-        context.beginRecording(GraphicsContextSkia::RecordingMode::Tile);
-        paintIntoGraphicsContext(layer, context, recordRect, contentsOpaque, contentsScale);
-        data = context.endRecording();
-    } else {
+    bool dark = host.paintsForcedDark();
+    MlxDarkPage::Recording listens(dark ? canvas : nullptr);
+    {
         GraphicsContextSkia context(*canvas, RenderingMode::Unaccelerated, RenderingPurpose::LayerBacking);
         context.beginRecording(GraphicsContextSkia::RecordingMode::Tile);
         paintIntoGraphicsContext(layer, context, recordRect, contentsOpaque, contentsScale);
         data = context.endRecording();
     }
+    if (dark)
+        host.darkPage().darken(recorder, layer, recordRect, contentsScale);
     return SkiaRecordingResult::create(recorder.finishRecordingAsPicture(), WTF::move(data), recordRect, RenderingMode::Unaccelerated, contentsOpaque, contentsScale);
 }
 
@@ -183,7 +183,12 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
             canvas->clear(SkColors::kTransparent);
             canvas->clipRect(SkRect::MakeWH(dirtyRect.width(), dirtyRect.height()));
             canvas->translate(recording->recordRect().x() - dirtyRect.x(), recording->recordRect().y() - dirtyRect.y());
-            recording->picture()->playback(canvas);
+            // (Large pictures drawn small are decoded small.)
+            if (MlxPicture::someCanBeReduced()) {
+                MlxPictureCanvas pictures(*canvas);
+                recording->picture()->playback(&pictures);
+            } else
+                recording->picture()->playback(canvas);
             canvas->restore();
         }
         buffer->completePainting();

@@ -1,0 +1,274 @@
+// What typing leaves for the ownership walk (sema/ownership.mlx; Smart
+// Threads step L0, docs/internals/threads/SMART-LANG.md 4.2).
+//
+// Typing reads an expression on demand and more than once (declarations.mlx
+// expressionWithReturn), so it cannot carry a state per program point. It
+// leaves what it found here instead, a word per node of the function whose
+// body is being read: the node's type, the symbol a name or a callee
+// stands for, and a few facts only typing knows (how a method takes its
+// receiver, which branch of an `if` known at compile time was read, a
+// `@bitCast` outside `unsafe`). The walk then reads the body once, in
+// evaluation order, with these.
+//
+// Notes are taken only for the nodes of that function's module (typing
+// also reads other modules' declarations on the way, whose node numbers
+// mean other nodes), and only while one body is read (begin, end).
+//
+// The second table is for the lowering: the calls `x.deinit()` the walk
+// took as a move of `x`, after which the automatic drop does not run
+// again (isDeinitMove; ir/lower.mlx clears the binding's drop flag).
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// A method call's receiver is passed by its address (`x.f()` with
+// `self: *Self`), or by value (`self: Self`).
+pub const RECEIVER_POINTER: u8 = 1
+pub const RECEIVER_VALUE: u8 = 2
+// An `if` whose condition is known at compile time, of which only the
+// branch taken was read: the first one, or the `else`. TAKEN_THEN on a
+// `match`: one arm alone was read, the one that has the flag too.
+// TAKEN_ELSE on a loop: it is not entered, and its body was not read.
+pub const TAKEN_THEN: u8 = 4
+pub const TAKEN_ELSE: u8 = 8
+// A `@bitCast` from or to a non-copyable type that is not inside `unsafe`.
+pub const BITCAST_OUTSIDE_UNSAFE: u8 = 16
+// The statement ends its block: an `if` or a `match` known at compile time whose branch
+// taken ends in a `return`, a `break` or a `continue`. What follows was not
+// read (readInstance).
+pub const ENDS_BLOCK: u8 = 32
+// A place declared as an `@owned` address (or an optional of one): a
+// field, a tuple's part, an element, what a pointer points to. Read through
+// a `const` path its type here is the address's `const` form (rule R6), and
+// it is the owner's view all the same.
+pub const OWNED_PLACE: u8 = 64
+pub const NONE: usize = 18446744073709551615
+
+var nodes_address: usize = 0
+var depth: usize = 0
+var capacity: usize = 0
+var type_of: [*]usize = undefined
+var symbol_of: [*]usize = undefined
+var flags_of: [*]u8 = undefined
+var touched: [*]usize = undefined
+var touched_count: usize = 0
+
+// The body being read is one the lowering types, a generic function's
+// instance or a late instance of a generic type (functions.mlx,
+// analyzeGenericInstance, analyzeLateInstance): what is read is what the
+// lowering generates, and no more (spec comptime.xml, Pruning). An `if`
+// or a `match` known at compile time, in whatever words, is its branch
+// taken, a loop known not to be entered has no body, and what follows a
+// branch that leaves the block is not there (`if bits >= 64 { return x }`
+// and then `@intCast(u6, bits)`, `if N == 0 { return 0 }` and then
+// `[N - 1]T`): the lowering never refuses it, so neither does this.
+var reading_instance = false
+
+// Sets it; what it was.
+pub fn readInstance(enabled: bool) -> bool {
+    const before = reading_instance
+    reading_instance = enabled
+    return before
+}
+
+pub fn readsInstance() -> bool { return reading_instance }
+
+// Starts the notes for one function body, whose nodes are those of the
+// store at `nodes` (`node_count` of them). False when they cannot be
+// taken (a body read while another is, or no memory): the body is then
+// typed as ever and not walked.
+pub fn begin(scope_allocator: Allocator, nodes: usize, node_count: usize) -> bool {
+    depth += 1
+    if depth != 1 { return false }
+    // (The compile's own allocator when the driver gave one: the table
+    // outlives the scope it is first asked from.)
+    const allocator = if has_shared_allocator { shared_allocator } else { scope_allocator }
+    if node_count > capacity {
+        var wanted: usize = if capacity == 0 { 4096 } else { capacity }
+        while wanted < node_count { wanted *= 2 }
+        const types_memory = allocator.alloc(wanted * @sizeOf(usize), @alignOf(usize))
+        const symbols_memory = allocator.alloc(wanted * @sizeOf(usize), @alignOf(usize))
+        const touched_memory = allocator.alloc(wanted * @sizeOf(usize), @alignOf(usize))
+        const flags_memory = allocator.alloc(wanted, 1)
+        if types_memory == null || symbols_memory == null || touched_memory == null || flags_memory == null { return false }
+        unsafe {
+            type_of = @ptrCast([*]usize, types_memory.?)
+            symbol_of = @ptrCast([*]usize, symbols_memory.?)
+            touched = @ptrCast([*]usize, touched_memory.?)
+        }
+        flags_of = flags_memory.?
+        var index: usize = 0
+        while index < wanted {
+            type_of[index] = 0
+            symbol_of[index] = 0
+            flags_of[index] = 0
+            index += 1
+        }
+        capacity = wanted
+        touched_count = 0
+    }
+    var index: usize = 0
+    while index < touched_count {
+        const node = touched[index]
+        type_of[node] = 0
+        symbol_of[node] = 0
+        flags_of[node] = 0
+        index += 1
+    }
+    touched_count = 0
+    nodes_address = nodes
+    return true
+}
+
+pub fn end() -> void {
+    if depth == 1 { nodes_address = 0 }
+    if depth > 0 { depth -= 1 }
+}
+
+fn touch(nodes: usize, node: usize) -> bool {
+    if nodes != nodes_address || nodes_address == 0 || node >= capacity { return false }
+    if type_of[node] == 0 && symbol_of[node] == 0 && flags_of[node] == 0 {
+        if touched_count >= capacity { return false }
+        touched[touched_count] = node
+        touched_count += 1
+    }
+    return true
+}
+
+// The type typing found for `node` (not 0).
+pub fn noteType(nodes: usize, node: usize, type_id: usize) -> void {
+    if type_id == 0 || !touch(nodes, node) { return }
+    type_of[node] = type_id
+}
+
+// The symbol `node` stands for: a name's, a declaration's, a parameter's,
+// a call's callee.
+pub fn noteSymbol(nodes: usize, node: usize, symbol: usize) -> void {
+    if !touch(nodes, node) { return }
+    symbol_of[node] = symbol + 1
+}
+
+pub fn noteFlag(nodes: usize, node: usize, flag: u8) -> void {
+    if !touch(nodes, node) { return }
+    flags_of[node] = flags_of[node] | flag
+}
+
+pub fn typeOf(node: usize) -> usize {
+    if node >= capacity { return 0 }
+    return type_of[node]
+}
+
+// The nodes that were noted, in the order typing met them.
+pub fn touchedCount() -> usize { return touched_count }
+pub fn touchedAt(index: usize) -> usize { return touched[index] }
+
+// (found, symbol)
+pub fn symbolOf(node: usize) -> (bool, usize) {
+    if node >= capacity || symbol_of[node] == 0 { return -> (false, 0) }
+    return -> (true, symbol_of[node] - 1)
+}
+
+pub fn flagsOf(node: usize) -> u8 {
+    if node >= capacity { return 0 }
+    return flags_of[node]
+}
+
+// ---------------------------------------------------------------------------
+// The explicit `deinit` calls taken as moves, for the lowering and for
+// `--report=ownership`: each the node store's address and the call's
+// node, and where it stands (file, line, column, function).
+pub const Move = struct {
+    nodes: usize
+    node: usize
+    pathPointer: [*]const u8
+    pathLength: usize
+    line: usize
+    column: usize
+    functionPointer: [*]const u8
+    functionLength: usize
+}
+
+var moves: [*]Move = undefined
+var move_count: usize = 0
+var move_capacity: usize = 0
+var shared_allocator: Allocator = undefined
+var has_shared_allocator = false
+
+// Where the tables are kept for the whole compile (driver/pipeline.mlx).
+pub fn setAllocator(allocator: Allocator) -> void {
+    shared_allocator = allocator
+    has_shared_allocator = true
+}
+
+pub fn moveAt(index: usize) -> *Move {
+    unsafe { return &@ptrCast([*]Move, moves)[index] }
+}
+
+fn findMove(nodes: usize, node: usize) -> usize {
+    var index: usize = 0
+    while index < move_count {
+        const move = moveAt(index)
+        if move.*.nodes == nodes && move.*.node == node { return index }
+        index += 1
+    }
+    return NONE
+}
+
+pub fn markDeinitMove(nodes: usize, node: usize, path: []const u8, line: usize, column: usize, function_pointer: [*]const u8, function_length: usize) -> void {
+    if !has_shared_allocator || findMove(nodes, node) != NONE { return }
+    if move_count == move_capacity {
+        const wanted: usize = if move_capacity == 0 { 64 } else { move_capacity * 2 }
+        const memory = shared_allocator.alloc(wanted * @sizeOf(Move), @alignOf(Move))
+        if memory == null { return }
+        var grown: [*]usize = undefined
+        var old: [*]usize = undefined
+        unsafe {
+            grown = @ptrCast([*]usize, memory.?)
+            old = @ptrCast([*]usize, moves)
+        }
+        var index: usize = 0
+        while index < move_count * (@sizeOf(Move) / @sizeOf(usize)) {
+            grown[index] = old[index]
+            index += 1
+        }
+        unsafe { moves = @ptrCast([*]Move, memory.?) }
+        move_capacity = wanted
+    }
+    const move = moveAt(move_count)
+    move.*.nodes = nodes
+    move.*.node = node
+    unsafe { move.*.pathPointer = @ptrCast([*]const u8, path) }
+    move.*.pathLength = path.length
+    move.*.line = line
+    move.*.column = column
+    move.*.functionPointer = function_pointer
+    move.*.functionLength = function_length
+    move_count += 1
+}
+
+// Takes the mark back (a loop's back-edge found the binding moved for the
+// next turn: the call is refused and stays the call it was).
+pub fn unmarkDeinitMove(nodes: usize, node: usize) -> void {
+    const at = findMove(nodes, node)
+    if at == NONE { return }
+    move_count -= 1
+    if at != move_count {
+        const last = moveAt(move_count)
+        const move = moveAt(at)
+        move.*.nodes = last.*.nodes
+        move.*.node = last.*.node
+        move.*.pathPointer = last.*.pathPointer
+        move.*.pathLength = last.*.pathLength
+        move.*.line = last.*.line
+        move.*.column = last.*.column
+        move.*.functionPointer = last.*.functionPointer
+        move.*.functionLength = last.*.functionLength
+    }
+}
+
+pub fn isDeinitMove(nodes: usize, node: usize) -> bool {
+    if move_count == 0 { return false }
+    return findMove(nodes, node) != NONE
+}
+
+pub fn deinitMoveCount() -> usize { return move_count }

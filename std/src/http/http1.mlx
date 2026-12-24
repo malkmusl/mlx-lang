@@ -1,0 +1,313 @@
+// std.http.http1: the answers on an HTTP/1.1 connection (RFC 9112), read
+// as their bytes come, without a socket: pieces of any size go in, and
+// what they hold comes out one thing after another: the head, pieces of
+// the body with its framing (Content-Length, chunks, the connection's
+// end) undone, the end.
+//
+//     var r: http1.Reader = undefined
+//     http1.init(&r, allocator)
+//     http1.expect(&r, "GET")                 // before each answer
+//     ... bytes came ...
+//     var at: usize = 0
+//     var piece: []const u8 = ""
+//     while going {
+//         const got = http1.next(&r, bytes, &at, &piece)
+//         // more: all of `bytes` was read. head: r.status, http1.head(&r).
+//         // data: `piece`, a part of `bytes`. end: the answer is whole;
+//         // what of `bytes` is past `at` is none of it. malformed.
+//     }
+//     ... the connection ended: http1.ended(&r) says end or malformed ...
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const buffer = @import("./buffer.mlx")
+const headers = @import("./headers.mlx")
+const message = @import("./message.mlx")
+const chunked = @import("./chunked.mlx")
+
+pub const Allocator = allocator_module.Allocator
+
+// The longest head taken (Chrome's limit is as much).
+pub const MAX_HEAD: usize = 262144
+// The longest line of the chunked coding, and all of a trailer.
+const MAX_LINE: usize = 8192
+const MAX_TRAILER: usize = 65536
+
+pub const Got = enum(u8) {
+    more,
+    head,
+    data,
+    end,
+    malformed
+}
+
+const Phase = enum(u8) {
+    head,
+    // The head is out: how the body begins is still to be seen.
+    begin,
+    counted,
+    size,
+    chunk,
+    chunkEnd,
+    trailer,
+    toEnd,
+    done
+}
+
+pub const Reader = struct {
+    phase: Phase
+    // The head as it came, with its status line and blank line.
+    text: buffer.Buffer
+    // A line of the chunked coding that has not come whole.
+    line: buffer.Buffer
+    framing: message.Framing
+    // What is left of the body or of the chunk.
+    left: u64
+    trailer: usize
+    // No body whatever the head says (the answer to HEAD).
+    bodiless: bool
+    status: u32
+    version: message.Version
+    // The body's length as the head gave it (-1: it gave none).
+    length: i64
+    // The connection may carry another request after this answer.
+    keeps: bool
+    // For how long the server keeps it (Keep-Alive: timeout=N; 0: it
+    // did not say).
+    keepsFor: u32
+}
+
+pub fn init(r: *Reader, allocator: Allocator) -> void {
+    r.*.text = buffer.init(allocator)
+    r.*.line = buffer.init(allocator)
+    r.*.phase = Phase.done
+    r.*.keeps = true
+    r.*.keepsFor = 0
+}
+
+pub fn free(r: *Reader) -> void {
+    r.*.text.free()
+    r.*.line.free()
+}
+
+// The answer to a request of METHOD comes next.
+pub fn expect(r: *Reader, method: []const u8) -> void {
+    r.*.phase = Phase.head
+    r.*.text.clear()
+    r.*.line.clear()
+    r.*.framing = message.Framing.none
+    r.*.left = 0
+    r.*.trailer = 0
+    r.*.bodiless = message.sameBytes(method, "HEAD")
+    r.*.status = 0
+    r.*.length = -1
+    r.*.keeps = false
+}
+
+// Whether anything of the answer has come.
+pub fn begun(r: *const Reader) -> bool { return r.*.phase != Phase.head || r.*.text.length() > 0 }
+
+pub fn head(r: *const Reader) -> []const u8 { return r.*.text.bytes() }
+
+// The next thing in BYTES from AT on (which moves past it).
+pub fn next(r: *Reader, bytes: []const u8, at: *usize, piece: *[]const u8) -> Got {
+    while true {
+        if r.*.phase == Phase.done { return Got.end }
+        if r.*.phase == Phase.begin {
+            // (Said after the head: an answer without a body ends here.)
+            if r.*.bodiless || (r.*.framing == message.Framing.length && r.*.left == 0) {
+                r.*.phase = Phase.done
+            } else if r.*.framing == message.Framing.length {
+                r.*.phase = Phase.counted
+            } else {
+                r.*.phase = if r.*.framing == message.Framing.chunked { Phase.size } else { Phase.toEnd }
+            }
+            continue
+        }
+        if at.* >= bytes.length { return Got.more }
+        const rest = bytes[at.*..bytes.length]
+        if r.*.phase == Phase.head {
+            const got = gatherHead(r, bytes, at)
+            if got == Got.head && r.*.status < 200 {
+                // Informational: the answer comes after it.
+                r.*.text.clear()
+                r.*.phase = Phase.head
+                continue
+            }
+            return got
+        }
+        if r.*.phase == Phase.toEnd {
+            piece.* = rest
+            at.* = bytes.length
+            return Got.data
+        }
+        if r.*.phase == Phase.counted || r.*.phase == Phase.chunk {
+            const take = if @intCast(u64, rest.length) > r.*.left { @intCast(usize, r.*.left) } else { rest.length }
+            piece.* = rest[0..take]
+            at.* += take
+            r.*.left -= @intCast(u64, take)
+            if r.*.left == 0 { r.*.phase = if r.*.phase == Phase.counted { Phase.done } else { Phase.chunkEnd } }
+            return Got.data
+        }
+        // A line of the chunked coding.
+        const lf = chunked.lineEnd(rest)
+        const whole = lf < rest.length
+        const part = if whole { lf + 1 } else { rest.length }
+        at.* += part
+        if r.*.line.length() + part > MAX_LINE { return Got.malformed }
+        var text = rest[0..part]
+        if !whole || r.*.line.length() > 0 {
+            r.*.line.put(text)
+            if r.*.line.failed { return Got.malformed }
+            if !whole { return Got.more }
+            text = r.*.line.bytes()
+        }
+        text = chunked.lineText(text, text.length - 1)
+        const length = text.length
+        if r.*.phase == Phase.size {
+            // (A size begins with a digit, whatever libsoup makes of a
+            // line without one; and is no more than 2^62.)
+            const size = if length > 0 && isHex(text[0]) { chunked.chunkSize(text) } else { -1 }
+            r.*.line.clear()
+            if size < 0 || size > 0x3fffffffffffffff { return Got.malformed }
+            r.*.left = @intCast(u64, size)
+            r.*.phase = if size == 0 { Phase.trailer } else { Phase.chunk }
+        } else {
+            r.*.line.clear()
+            if r.*.phase == Phase.chunkEnd {
+                if length != 0 { return Got.malformed }
+                r.*.phase = Phase.size
+            } else {
+                r.*.trailer += length
+                if r.*.trailer > MAX_TRAILER { return Got.malformed }
+                if length == 0 { r.*.phase = Phase.done }
+            }
+        }
+    }
+    return Got.more
+}
+
+fn isHex(c: u8) -> bool { return (c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70) }
+
+// The connection ended: whether the answer was whole with that (end), or
+// not (malformed).
+pub fn ended(r: *Reader) -> Got {
+    if r.*.phase == Phase.toEnd { r.*.phase = Phase.done }
+    r.*.keeps = false
+    return if r.*.phase == Phase.done { Got.end } else { Got.malformed }
+}
+
+// Where the blank line of the head in DATA ends, looked for from FROM on
+// (0: it is not there yet).
+fn headEnd(data: []const u8, from: usize) -> usize {
+    var i = from
+    while i < data.length {
+        if data[i] == 10 {
+            if i + 1 < data.length && data[i + 1] == 10 { return i + 2 }
+            if i + 2 < data.length && data[i + 1] == 13 && data[i + 2] == 10 { return i + 3 }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// The head's bytes as they come; head once its blank line is there.
+fn gatherHead(r: *Reader, bytes: []const u8, at: *usize) -> Got {
+    const text = &r.*.text
+    const before = text.*.length()
+    if before == 0 {
+        // (Empty lines before a status line are passed over: some
+        // servers send one after a body.)
+        while at.* < bytes.length && (bytes[at.*] == 13 || bytes[at.*] == 10) { at.* += 1 }
+    }
+    const rest = bytes[at.*..bytes.length]
+    text.*.put(rest)
+    if text.*.failed { return Got.malformed }
+    const end = headEnd(text.*.bytes(), if before > 3 { before - 3 } else { 0 })
+    if end == 0 {
+        at.* = bytes.length
+        // (What is no HTTP is known by its first bytes.)
+        const start = text.*.bytes()
+        const known = if start.length > 5 { 5 } else { start.length }
+        if !message.sameBytes(start[0..known], "HTTP/"[0..known]) || start.length > MAX_HEAD { return Got.malformed }
+        return Got.more
+    }
+    text.*.cut(end)
+    at.* += end - before
+    return if end <= MAX_HEAD && readHead(r) { Got.head } else { Got.malformed }
+}
+
+// What the head says; false when it is no answer's.
+fn readHead(r: *Reader) -> bool {
+    const whole = r.*.text.bytes()
+    var line: message.StatusLine = undefined
+    if !message.parseStatusLine(whole[0..message.firstLineEnd(whole)], &line) { return false }
+    r.*.status = line.code
+    r.*.version = line.version
+    if line.code < 200 { return line.code >= 100 && line.code != 101 }
+    r.*.phase = Phase.begin
+    r.*.keeps = line.version == message.Version.http11
+    var folded: [512]u8 = undefined
+    var it = message.headerLines(whole)
+    var name: []const u8 = ""
+    var value: []const u8 = ""
+    var hasTransfer = false
+    var isChunked = false
+    var badLength = false
+    while message.nextHeader(&it, &name, &value, folded[0..512]) {
+        if headers.equalsIgnoringCase(name, "transfer-encoding") {
+            // (Cut to the room there is, its "chunked" could be lost.)
+            if value.length == 512 { return false }
+            hasTransfer = true
+            if headers.contains(value, "chunked") { isChunked = true }
+        } else if headers.equalsIgnoringCase(name, "content-length") {
+            var length: u64 = 0
+            var bad = false
+            if message.framingOf("", false, value, true, true, &length, &bad) != message.Framing.length || bad || value.length > 64 || length > 0x3fffffffffffffff {
+                badLength = true
+            } else if r.*.length >= 0 && r.*.length != @intCast(i64, length) {
+                // (Two that differ: which one frames the body is not
+                // known.)
+                badLength = true
+            } else {
+                r.*.length = @intCast(i64, length)
+            }
+        } else if headers.equalsIgnoringCase(name, "connection") {
+            if headers.contains(value, "close") { r.*.keeps = false } else if headers.contains(value, "keep-alive") { r.*.keeps = true }
+        } else if headers.equalsIgnoringCase(name, "keep-alive") {
+            r.*.keepsFor = timeoutOf(value)
+        }
+    }
+    if message.responseHasNoBody(line.code, "GET") { r.*.bodiless = true }
+    if r.*.bodiless { return true }
+    if hasTransfer {
+        // (A length beside it is not the body's; and who sends both may
+        // mean two things: nothing more is asked on the connection.)
+        if r.*.length >= 0 || badLength { r.*.keeps = false }
+        r.*.length = -1
+        r.*.framing = if isChunked { message.Framing.chunked } else { message.Framing.eof }
+    } else if badLength {
+        return false
+    } else {
+        r.*.framing = if r.*.length >= 0 { message.Framing.length } else { message.Framing.eof }
+        r.*.left = if r.*.length >= 0 { @intCast(u64, r.*.length) } else { 0 }
+    }
+    if r.*.framing == message.Framing.eof { r.*.keeps = false }
+    return true
+}
+
+// N of "timeout=N" among a Keep-Alive header's parameters (0: none).
+fn timeoutOf(value: []const u8) -> u32 {
+    var at: usize = 0
+    while at + 8 < value.length {
+        if headers.startsWithIgnoringCase(value[at..value.length], "timeout=") {
+            var seconds: u32 = 0
+            at += 8
+            while at < value.length && value[at] >= 48 && value[at] <= 57 && seconds < 100000 {
+                seconds = seconds * 10 + @intCast(u32, value[at] - 48)
+                at += 1
+            }
+            return seconds
+        }
+        at += 1
+    }
+    return 0
+}

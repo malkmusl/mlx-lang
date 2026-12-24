@@ -39,6 +39,8 @@
 #                                       std.dbus's client (signals kept
 #                                       across a call, bus addresses) and
 #                                       std.spawn.find
+#   tests/680_dbus_bare_array_runtime.mlx  std.dbus: a signature ending in
+#                                       "a" refused, not read past
 #   tests/362_crypto_symmetric_runtime.mlx
 #                                       std.crypto's HMAC, HKDF, AES-GCM,
 #                                       ChaCha20-Poly1305 and std.aes's
@@ -49,31 +51,87 @@
 #                                       and ECDH on P-256 and P-384, RSA
 #                                       PKCS #1 v1.5 and PSS (RFC 7748,
 #                                       8032; OpenSSL's signatures)
+#   tests/840_crypto_machine_runtime.mlx
+#                                       std.crypto in the processor's
+#                                       instructions and in Mlx: the same
+#                                       answers (FIPS 180, RFC 6979, the
+#                                       corners of the curves' formulas)
+#   tests/929_crypto_residue_runtime.mlx
+#                                       what std.crypto leaves of a secret
+#                                       on the stack: nothing
+#   tests/941_crypto_counters_runtime.mlx  std.crypto.chacha from any
+#                                       counter, at its end too; PSS salts
+#                                       of any length
 #   tests/364_x509_runtime.mlx          std.asn1 and std.x509: fields,
 #                                       names, hostnames (RFC 6125),
 #                                       chains, the system's CA bundle
 #   tests/365_png_decode_runtime.mlx    std.png's decoder: every colour type,
 #                                       interlacing, transparency, damage
+#   tests/691_png_icon_file_runtime.mlx std.png's loadFileLimited: only a
+#                                       regular file up to a limit
+#   tests/662_png_text_inflate_limit_runtime.mlx  std.png.read: a zTXt
+#                                       text inflated up to the chunk limit
+#   tests/841_image_words_runtime.mlx   std.pixels, and header and
+#                                       decodeWords of std.png, std.jpeg
+#                                       and std.webp: sizes from the first
+#                                       bytes, words, reduced pictures,
+#                                       an animation's frames
 #   tests/366_jpeg_decode_runtime.mlx   std.jpeg's decoder: sampling,
 #                                       progressive, grey, CMYK, restarts,
 #                                       EXIF orientation, damage
+#   tests/661_jpeg_saved_markers_runtime.mlx  std.jpeg: 100000 saved
+#                                       APP1 markers kept in order, quickly
 #   tests/416_mp4_demux_runtime.mlx     std.mp4: plain and fragmented MP4 files,
 #                                       their tracks, samples and codec data
 #   tests/417_aac_decode_runtime.mlx    std.aac: AAC-LC from MP4 and ADTS against
 #                                       the WAV it was encoded from
+#   tests/670_aac_fill_element_runtime.mlx  std.aac: a fill element whose
+#                                       esc_count is 0
+#   tests/676_aac_mid_side_groups_runtime.mlx  std.aac: ms_used of every
+#                                       window group
 #   tests/418_h264_stream_runtime.mlx   std.h264: parameter sets, pictures, the
 #                                       DPB's output order (WebKit's test.mp4)
 #   tests/422_h264_cpu_decode_runtime.mlx
 #                                       std.h264.decode: WebKit's test.mp4
 #                                       decoded on the CPU, bit-exact
+#   tests/671_h264_sps_sizes_runtime.mlx  std.h264: SPS sizes and crops
+#                                       from values near 2^32
+#   tests/672_h264_poc_range_runtime.mlx  std.h264: picture order counts
+#                                       and MMCO differences near 2^31
+#   tests/673_h264_slice_header_range_runtime.mlx  std.h264.decode: the
+#                                       slice header's QP, deblocking and
+#                                       list modification values
+#   tests/674_h264_weight_range_runtime.mlx  std.h264.decode: explicit
+#                                       weights and offsets out of range
 #   tests/423_h265_stream_runtime.mlx   std.h265: parameter sets, pictures, the
 #                                       reference picture sets, output order
 #   tests/424_h265_cpu_decode_runtime.mlx
 #                                       std.h265.decode: a Main 10 stream
 #                                       decoded on the CPU, bit-exact, and
 #                                       on a pool of threads
+#   tests/675_h265_sps_range_runtime.mlx  std.h265: SPS values near 2^31
+#                                       (window, latency, scaling lists,
+#                                       reference picture sets)
+#   tests/677_h265_slice_header_range_runtime.mlx  std.h265.decode: the
+#                                       slice header's QP, offsets and
+#                                       weights out of range
 #   tests/425_vp9_header_runtime.mlx    std.vp9: uncompressed headers, the
 #                                       reference slots, superframes
+#   tests/930_webp_transform_ranges_runtime.mlx  std.webp's inverse
+#                                       transforms at coefficients of any size
+#   tests/931_inflate_copy_runtime.mlx  std.flate: an inflater copied at every
+#                                       byte of its stream
+#   tests/932_deflate_tune_chain_runtime.mlx  std.flate: the shortest chains,
+#                                       a bound of nearly 2^64 bytes
+#   tests/933_inflate_prime_runtime.mlx  std.flate: bits given to an inflater
+#                                       before its input
+#   tests/934_h264_interlaced_runtime.mlx  std.h264.decode: pictures none of
+#                                       whose slices it takes
+#   tests/935_aac_cut_sections_runtime.mlx  std.aac: blocks that end within
+#                                       their sections
+#   tests/936_video_header_limits_runtime.mlx  std.h264, std.h265: headers'
+#                                       values and coefficients past their
+#                                       ranges
 #   tests/367_webp_decode_runtime.mlx   std.webp's decoders: lossy, lossless,
 #                                       alpha, animation (demuxer), rows
 #                                       done incrementally, damage; the
@@ -85,9 +143,47 @@
 #                                       headers, masks, UTF-8), chunk
 #                                       sizes, the Public Suffix List,
 #                                       MIME sniffing
+#   tests/681_http_client_limits_runtime.mlx  std.http.client against a
+#                                       server past its limits
+#   tests/820_http_hpack_runtime.mlx    std.http.hpack: RFC 7541's
+#                                       examples, blocks that are none
+#   tests/821_http_http2_runtime.mlx    std.http.http2 against a server's
+#                                       frames written by hand, right,
+#                                       wrong and hostile ones
+#   tests/822_net_names_race_runtime.mlx  std.net.poll, std.net.race,
+#                                       std.net.dns and std.net.names
+#                                       against a name server of its own
+#   tests/823_http_http1_runtime.mlx    std.http.http1: answers of
+#                                      HTTP/1.1 read from pieces of any
+#                                       size, and what is none refused
+#   tests/824_http_engine_runtime.mlx   std.http.engine against servers
+#                                       of HTTP/1.1 and HTTP/2, and one
+#                                       that lies about it
+#   tests/825_http_coding_runtime.mlx   std.http.coding: gzip and deflate
+#                                       undone in pieces of any size
+#   tests/842_webkit_port_requests_runtime.mlx
+#                                       the WebKit port's http.mlx, this
+#                                       program its C++ side
+#   tests/843_http_http2_hostile_runtime.mlx  std.http.http2 under
+#                                       hundreds of connections of a
+#                                       server that means harm
+#   tests/940_net_numbers_of_any_length_runtime.mlx  numbers longer than a
+#                                       word in hosts, scopes, no_proxy,
+#                                       max-age and the files of cookies
+#                                       and policies
+#   tests/942_http_parameters_of_any_length_runtime.mlx  a header's
+#                                       parameters longer than the room
+#                                       for them, a policies' file cut off
+#   tests/682_websocket_deflate_limit_runtime.mlx  permessage-deflate's
+#                                       limit on an inflated message
+#   tests/683_tls_key_change_runtime.mlx  std.tls's client against
+#                                       handcrafted ServerHellos
 #   tests/372_sql_runtime.mlx           std.sql: SQLite's number texts,
 #                                       WebKit's SQL parsed, statements
 #                                       run, a file written and read back
+#   tests/947_sql_damaged_database_runtime.mlx  std.sql and the cookie
+#                                       jar: database files whose numbers
+#                                       are wrong
 #   tests/373_colorprofile_runtime.mlx  std.colorprofile: transforms whose
 #                                       pixels are Little CMS's (matrix-
 #                                       shaper, grey, 16-bit grid,
@@ -101,6 +197,20 @@
 #   tests/375_fontconfig_runtime.mlx    std.fontconfig: case folding, names,
 #                                       languages; fonts of the tree read,
 #                                       cached, matched, sorted, listed
+#   tests/660_truetype_composite_limits_runtime.mlx  std.truetype: fonts
+#                                       made to cost it without end refused
+#   tests/948_damaged_web_fonts_runtime.mlx  std.truetype, std.shaping:
+#                                       fonts whose numbers leave an
+#                                       integer
+#   tests/790_wide_saturating_runtime.mlx  the saturating operators of
+#                                       64-bit integers at their bounds
+#   tests/794_http_cache_wide_numbers_runtime.mlx  the port's HTTP cache:
+#                                       an Age and an entry's file with
+#                                       numbers of 64 bits at their ends
+#   tests/794_outside_numbers_runtime.mlx  std.http.hsts: a max-age of
+#                                       more digits than a word holds
+#   tests/795_linker_damaged_object_runtime.mlx  mlx-ld's reader: objects
+#                                       that say sizes no program has
 #   tests/392_demangle_runtime.mlx     std.demangle: C++ names as c++filt
 #                                       writes them, and mlx-cc's own
 #   tests/413_git_runtime.mlx          std.git: names, deltas, commits, the
@@ -163,6 +273,9 @@
 #                                       the headers of the same for brixOS,
 #                                       of a versioned plugin and of a
 #                                       freestanding program (no .bss)
+#   tests/900_asm_operands_runtime.mlx  to 921: inline assembly, @asm
+#                                       (docs/reference/assembly.md, whose
+#                                       last table says what each holds)
 #   tests/521_cts_framework_runtime.mlx  the Vulkan conformance suite's
 #                                       framework (projects/cts) built by
 #                                       mlx-cc and mlx-ld on mlxlibc and
@@ -206,9 +319,48 @@
 #                                       our Vulkan driver over those calls:
 #                                       its frames on the card against the
 #                                       processor's, pixel for pixel
+#   tests/559_compositor_loop_count_runtime.mlx  the count of what the
+#                                       compositor's loop does (loop_count.
+#                                       mlx): turns for nothing, a spin's
+#                                       line, a failed wait that rests
 #   tests/524_gpucheck_runtime.mlx      gpucheck (brixOS's tool): std.gpu's
 #                                       kernels on a card, every word
 #                                       against the processor's
+#   tests/860_gpu_stream_runtime.mlx    what a program's command stream may
+#                                       hold (projects/brix/kernel/gpu_stream.
+#                                       mlx): packets, registers, bits
+#   tests/861_gpu_graphics_ring_calls_runtime.mlx  programs' work on the
+#                                       graphics ring beside compute ring 0,
+#                                       on the card as a table
+#   tests/862_gpu_graphics_hang_runtime.mlx  draws and dispatches that never
+#                                       end: whose work they cost
+#   tests/863_gpu_graphics_offer_runtime.mlx  when the ring is offered, and
+#                                       /system/settings/graphics-ring
+#   tests/864_gpucheck_graphics_runtime.mlx  gpucheck graphics: seven
+#                                       pictures through the driver and the
+#                                       kernel's calls, every pixel held
+#   tests/875_shader_modules_runtime.mlx  212 SPIR-V modules of ANGLE's
+#                                       (tests/support/angle_shaders.bin)
+#                                       compiled by our Vulkan driver, run
+#                                       on the card's model and held
+#                                       against an interpreter of them
+#   tests/945_vulkan_numbers_of_any_size_runtime.mlx  sizes, offsets and
+#                                       counts of any number given to the
+#                                       driver: refused, no crash
+#   tests/876_shader_refusals_runtime.mlx  the same with words changed, and
+#                                       what the compiler does not take:
+#                                       refused with a reason, no crash
+#   tests/877_card_texture_runtime.mlx  the model of the card's texture
+#                                       unit on descriptors written bit by
+#                                       bit, against values worked out by
+#                                       hand
+#   tests/878_wave_graphics_runtime.mlx  the interpreter of the card's
+#                                       shader code for the graphics stages:
+#                                       images, quads, interpolation,
+#                                       exports, waits and hazards
+#   tests/879_vulkan_export_formats_runtime.mlx  what fragment shaders
+#                                       export against the formats and
+#                                       masks our driver gives the card
 #   tests/540_gpucard_work_runtime.mlx  std.gpucard's reading of the card's
 #                                       work now (the record's second part:
 #                                       decodeWork, look, loadPerMille)
@@ -217,12 +369,259 @@
 #                                       loaded by the program itself, and
 #                                       the objects it refuses, with why
 #   tests/541_pulsar_gpu_tab_runtime.mlx  Pulsar's window without a display:
-#                                       the GPU tab on a made-up card, the
-#                                       tabs by key and by click
+#                                       the GPU tab on a made-up card, its
+#                                       last minute in figures, the tabs by
+#                                       key and by click
 #   tests/541_unicode_native_runtime.mlx  std.unicode on std alone (no C
 #                                       library): a static program, digits
 #                                       to the nearest double, its memory,
 #                                       the clock and the environment
+#   tests/620_kernel_channel_send_twice_runtime.mlx
+#                                       brixOS's channel_send: a handle
+#                                       listed twice refused
+#   tests/621_kernel_duplicate_rights_runtime.mlx
+#                                       brixOS's handle_duplicate: the copy
+#                                       has the rights asked for alone
+#   tests/622_kernel_user_addresses_runtime.mlx
+#                                       brixOS's thread pointers and the
+#                                       rips it returns to: canonical
+#   tests/623_kernel_unmap_length_runtime.mlx
+#                                       brixOS's memory_unmap: a length
+#                                       past the user's end refused
+#   tests/624_kernel_memory_object_size_runtime.mlx
+#                                       brixOS's memory_object: every size
+#                                       above 64 MiB too_large
+#   tests/630_kernel_linux_unlink_permission_runtime.mlx
+#                                       brixOS's Linux unlink and link: a
+#                                       directory the caller may not write
+#                                       refused
+#   tests/631_kernel_linux_kill_permission_runtime.mlx
+#                                       brixOS's Linux kill: another user's
+#                                       process refused, kill(-1) without the
+#                                       sender
+#   tests/632_kernel_linux_recvfrom_address_runtime.mlx
+#                                       brixOS's Linux sendto and recvfrom:
+#                                       the address length is the sixth
+#                                       argument
+#   tests/633_kernel_linux_signal_restart_runtime.mlx
+#                                       brixOS's Linux poll, sleeps and
+#                                       sigtimedwait: never restarted after a
+#                                       handler
+#   tests/634_kernel_linux_timespec_runtime.mlx
+#                                       brixOS's Linux timespec: no wrap,
+#                                       out-of-range values EINVAL
+#   tests/635_kernel_linux_clock_nanosleep_runtime.mlx
+#                                       brixOS's Linux clock_nanosleep: its
+#                                       clock and TIMER_ABSTIME
+#   tests/943_kernel_clock_told_runtime.mlx
+#                                       the clock brixOS tells a program
+#                                       never goes back (clock.mlx, told)
+#   tests/794_kernel_outside_words_overflow_runtime.mlx
+#                                       words from outside the kernel at
+#                                       2^63 and 2^64 - 1
+#   tests/946_kernel_card_numbers_runtime.mlx
+#                                       the same of the card's calls and
+#                                       its streams' words
+#   tests/636_kernel_pipe_atomic_write_runtime.mlx
+#                                       brixOS's pipes: a write of at most
+#                                       PIPE_BUF bytes atomic
+#   tests/637_kernel_linux_sigpipe_runtime.mlx
+#                                       brixOS's Linux writes to a reader that
+#                                       is gone: SIGPIPE
+#   tests/638_kernel_linux_dup3_cloexec_runtime.mlx
+#                                       brixOS's Linux dup3: O_CLOEXEC
+#                                       honoured
+#   tests/639_kernel_terminal_nonblocking_read_runtime.mlx
+#                                       brixOS's terminals: an O_NONBLOCK read
+#                                       with nothing typed EAGAIN
+#   tests/640_kernel_poll_terminal_wake_runtime.mlx
+#                                       brixOS's poll: a session terminal's
+#                                       input and output wake it
+#   tests/641_kernel_linux_rlimit_runtime.mlx
+#                                       brixOS's Linux getrlimit:
+#                                       RLIMIT_NOFILE the descriptors a
+#                                       process holds
+#   tests/642_kernel_linux_madvise_range_runtime.mlx
+#                                       brixOS's Linux mprotect and madvise:
+#                                       the range checked
+#   tests/643_kernel_linux_utimensat_runtime.mlx
+#                                       brixOS's Linux utimensat: chosen times
+#                                       the owner's alone
+#   tests/650_kernel_branch_pinned_page_runtime.mlx
+#                                       brixOS's process_branch: a page
+#                                       pinned for the card copied for the
+#                                       child, the parent's kept
+#   tests/651_kernel_linux_getrandom_length_runtime.mlx
+#                                       brixOS's Linux getrandom: at most
+#                                       32 MiB - 1 bytes a call
+#   tests/652_kernel_vfs_attach_name_length_runtime.mlx
+#                                       brixOS's tree: a disk's name longer
+#                                       than an entry holds refused
+#   tests/653_kernel_usb_mouse_descriptor_bounds_runtime.mlx
+#                                       brixOS's USB mouse: a report
+#                                       descriptor whose fields do not
+#                                       fit a report refused
+#   tests/654_kernel_ext2_file_size_bound_runtime.mlx
+#                                       brixOS's ext2: an inode's size past
+#                                       what its blocks reach not taken
+#   tests/655_kernel_tcp_initial_sequence_runtime.mlx
+#                                       brixOS's TCP: initial sequence
+#                                       numbers keyed by the four-tuple
+#   tests/656_kernel_tcp_window_update_runtime.mlx
+#                                       brixOS's TCP: the peer's window
+#                                       told by the connection's segments
+#   tests/657_kernel_tcp_zero_window_probe_runtime.mlx
+#                                       brixOS's TCP: a window of 0
+#                                       probed until the peer opens it
+#   tests/658_kernel_gpt_partition_bound_runtime.mlx
+#                                       brixOS's GPT: a partition past the
+#                                       disk's end not taken
+#   tests/659_kernel_elf_segment_bounds_runtime.mlx
+#                                       brixOS's ELF loading: segments and
+#                                       program headers outside the file
+#                                       refused
+#   tests/660_kernel_archive_bounds_runtime.mlx
+#                                       brixOS's boot archive: a damaged
+#                                       one refused, not followed
+#   tests/700_kernel_node_open_no_access_runtime.mlx
+#                                       brixOS's node_open with flags 0:
+#                                       a handle without the read right
+#   tests/701_kernel_channel_receive_directory_runtime.mlx
+#                                       brixOS's channel_receive: a sent
+#                                       file keeps its own directory
+#   tests/702_kernel_duplicate_transfer_rights_runtime.mlx
+#                                       brixOS's handle_duplicate and
+#                                       channel_send: the duplicate and
+#                                       transfer rights asked for
+#   tests/735_kernel_shared_file_position_runtime.mlx
+#                                       brixOS's copied handles (dup, fork,
+#                                       spawn) share their place in a file
+#   tests/736_kernel_sticky_directory_runtime.mlx
+#                                       brixOS's sticky directories (/temporary):
+#                                       names taken by their owners alone
+#   tests/737_kernel_snapshot_permission_runtime.mlx
+#                                       brixOS's snapshots: made and taken out by
+#                                       the tree's owner and user 0 alone
+#   tests/738_kernel_file_size_bound_runtime.mlx
+#                                       brixOS's largest file: no truncate, write or
+#                                       copy past it
+#   tests/739_kernel_rename_replace_runtime.mlx
+#                                       brixOS's rename onto a name that is there:
+#                                       replaced at once, or refused untouched
+#   tests/740_kernel_listener_node_end_runtime.mlx
+#                                       brixOS's listener nodes: their end of the
+#                                       channel goes with the node, once
+#   tests/741_kernel_pipe_channel_tables_runtime.mlx
+#                                       brixOS's pipes and channels: one process
+#                                       leaves the others theirs
+#   tests/742_kernel_disk_file_too_large_runtime.mlx
+#                                       a disk's file larger than brixOS's kernel
+#                                       can hold is not opened
+#   tests/725_kernel_ps2_mouse_flick_runtime.mlx
+#                                       brixOS's PS/2 mouse moved faster
+#                                       than a packet counts, a byte lost
+#   tests/726_ui_wheel_steps_runtime.mlx
+#                                       std.ui: a wheel's event is its
+#                                       notches
+#   tests/727_compositor_still_pointer_runtime.mlx
+#                                       the compositor: the wheel and a
+#                                       click over a window that opened
+#                                       under a resting pointer
+#   tests/720_brix_archive_chunks_runtime.mlx
+#                                       brixOS's boot archive: packed files
+#                                       in chunks read through its records
+#   tests/721_kernel_elf_whole_pages_runtime.mlx
+#                                       brixOS's ELF loading: what of a
+#                                       packed program its start copies
+#   tests/740_kernel_handle_table_runtime.mlx
+#                                       brixOS's table of 4,095 handles
+#                                       against a model of it, memory
+#                                       for its frames running out
+#   tests/728_ui_glass_over_runtime.mlx
+#                                       std.ui: a header's glass over the
+#                                       rows scrolled under it
+#   tests/755_kernel_nvme_runtime.mlx   brixOS's NVMe driver against a
+#                                       controller played by a thread:
+#                                       commands without an answer, formats,
+#                                       the shutdown
+#   tests/756_kernel_xhci_runtime.mlx   brixOS's USB driver against an xHCI
+#                                       controller played by a thread:
+#                                       commands and transfers without an
+#                                       answer, a slot's pages
+#   tests/757_kernel_restart_survivors_runtime.mlx  brixOS's first process
+#                                       started again while another
+#                                       processor is on a thread
+#   tests/758_kernel_igb_ring_runtime.mlx  brixOS's Intel network driver:
+#                                       the transmit ring never full to
+#                                       the last place
+#   tests/759_kernel_msi_control_runtime.mlx  brixOS switching a device's
+#                                       MSI on: one message
+#   tests/762_kernel_process_places_runtime.mlx  brixOS's process table:
+#                                       its places by memory, where a
+#                                       walk ends
+#   tests/770_priv_rules_runtime.mlx    who may run what with brixOS's
+#                                       priv: rules, damaged lines
+#   tests/780_kernel_linux_group_permission_runtime.mlx  brixOS's Linux
+#                                       setpgid and TIOCSPGRP: whose
+#                                       process, into and in front whose
+#                                       group
+#   tests/781_kernel_tree_owner_runtime.mlx  brixOS's trees: taken out
+#                                       whole, copied, given a second
+#                                       name by whom; a listener's end
+#   tests/782_priv_log_line_runtime.mlx  priv's line of the kernel's log:
+#                                       long paths, the caller's words
+#   tests/783_kernel_system_program_runtime.mlx
+#                                       brixOS's system programs: which
+#                                       process runs one, what its channel
+#                                       ends say, against forged names
+#   tests/944_notification_fate_runtime.mlx
+#                                       a notification's bubble at a tick:
+#                                       stays, expired, gone
+#   tests/949_init_durations_runtime.mlx
+#                                       a service file's durations, also
+#                                       numbers past 64 bits
+#   tests/786_compositor_lock_hotkey_runtime.mlx
+#                                       the compositor: the lock hotkey
+#                                       under a window that took the
+#                                       hotkeys
+#   tests/785_bus_rights_runtime.mlx    what only the system's own programs
+#                                       have on MLXIPC: names, permissions
+#   tests/387_hash_map_runtime.mlx      std.HashMap, std.AutoHashMap,
+#   tests/388_array_list_runtime.mlx    std.StringHashMap, std.ArrayList and
+#   tests/389_hash_set_runtime.mlx      std.AutoHashSet under the leak check
+#   tests/770_array_list_capacity_runtime.mlx  std.ArrayList: counts no
+#                                       memory holds refused
+#   tests/771_hash_map_capacity_runtime.mlx  std.HashMap: counts no memory
+#                                       holds refused
+#   tests/772_hash_float_keys_runtime.mlx  std.hash: floats as keys, hashed
+#                                       and compared by their bits
+#   tests/773_unicode_reserve_memory_runtime.mlx  std.unicode: a buffer
+#                                       that gets no memory to grow freed
+#                                       once
+#   tests/774_glob_stars_runtime.mlx    std.glob: many stars answered in time,
+#                                       against a matcher that tries all
+#   tests/776_glob_quoted_sets_runtime.mlx  std.glob: quoted "!", "^" and "-"
+#                                       of a set are its members
+#   tests/775_page_allocator_alignment_runtime.mlx  std.page_allocator:
+#                                       alignments above a page
+#   tests/777_zero_sized_elements_runtime.mlx  std.ArrayList, std.HashMap and
+#                                       std.AutoHashSet of struct {}
+#   tests/778_math_cbrt_range_runtime.mlx  std.math.cbrt from the smallest
+#                                       double to the largest
+#   tests/779_array_list_owned_slice_runtime.mlx  std.ArrayList.toOwnedSlice
+#                                       without memory to cut the block
+#   tests/780_allocator_lengths_runtime.mlx  std's allocators: lengths near
+#                                       2^64 refused
+#   tests/788_float_literal_branch_runtime.mlx  a float literal beside an
+#                                       f32 in an if, a match, a tuple
+#   tests/722_kernel_archive_store_runtime.mlx
+#                                       brixOS's store of packed files
+#                                       (Store) over the kernel's frames,
+#                                       four threads as its processors
+#                                       (kernel_memory below)
+#   tests/723_kernel_vfs_packed_files_runtime.mlx
+#                                       brixOS's file tree over damaged
+#                                       packed files (kernel_memory)
 #
 #   tests/run_std_modules.sh [compiler]
 set -euo pipefail
@@ -259,6 +658,7 @@ run 348_md5_blake2_runtime "MD5 and BLAKE2b, plain, keyed and in pieces"
 run 349_sha2_runtime "SHA-224 and SHA-384 (and SHA-1, SHA-256, SHA-512)"
 run 350_math_helpers_runtime "min, max, clamp, absolute, sqrt and smoothstep"
 run 447_math_inverse_runtime "sign, lerp, fmod, hypot, atan, atan2, asin, acos, sinh, cosh, tanh and powr: signed zeros, infinities and NaN, values against the correctly rounded doubles, identities over sweeps, fmod against the integers' remainder"
+run 778_math_cbrt_range_runtime "cbrt within an ulp of the correctly rounded root from the smallest double to the largest, whole numbers from their cubes exactly, over every exponent"
 run 351_random_runtime "getrandom, xoshiro256**, splitmix64 and xorshift64*"
 run 352_terminal_tty_runtime "a pty's size, raw mode and process groups"
 run 353_fs_whole_files_runtime "files read and written whole, mkdir -p and the program's path"
@@ -267,39 +667,93 @@ run 411_xdg_open_runtime "a file opened with the desktop's application for it: i
 run 355_passwd_runtime "accounts and groups by name and number, malformed lines passed over"
 run 356_conf_runtime "settings lines, comments, groups and switches"
 run 357_glob_runtime "stars, sets, ranges, escapes and quoted bytes"
+run 774_glob_stars_runtime "patterns of 200 stars, of sets between stars and of 4000 brackets that nearly match, answered in a moment; every pattern of up to five signs against every short text as a matcher that tries every place for every star says"
+run 776_glob_quoted_sets_runtime "a quoted ! or ^ of a set does not negate it, a quoted - makes no range, as bash has it; every pattern of up to four signs with every choice of quoted bytes as the same pattern with backslashes"
 run 358_timezone_names_runtime "zone abbreviations from rules and TZif files"
 run 541_unicode_native_runtime "std.unicode without the C library: a static program; digits to the nearest double (ties to even, subnormals, the largest double, 750-digit expansions; 17000 doubles back from their shortest digits); its memory on the program's heap; the clock; LANG, TZ and MLX_UNICODE_DATA read by std (the test run again with an environment of its own)"
+run 773_unicode_reserve_memory_runtime "std.unicode.reserve, produce, transform and toUpper with the first, second, ... allocation failing: every block freed once, with its length, the buffer as it was"
 run 359_linux_descriptors_runtime "pipes, epoll tokens, signalfd, timerfd, eventfd, poll, Unix sockets, SCM_RIGHTS, wait4"
 run 360_spawn_runtime "PATH lookup, captured output, exit statuses, moved descriptors, vfork, detach"
 run 361_dbus_keep_signals_runtime "a client against a child bus: a signal kept across a call with its descriptor; bus addresses; PATH lookup"
+run 680_dbus_bare_array_runtime "a header field of signature \"a\", a variant holding \"a\" and \"(a\" refused without a trap; \"ay\" still skipped"
 run 362_crypto_symmetric_runtime "HMAC, HKDF, AES-128/192/256, AES-GCM, ChaCha20, Poly1305 and their AEAD"
+run 840_crypto_machine_runtime "std.crypto's two implementations, the processor's instructions and Mlx, with every feature alone, without any and with all: the same digests, MACs, sealed texts, keys, secrets and signatures at lengths around every block's edge; FIPS 180's million letters, RFC 6979 on P-256 and P-384; signatures whose verification doubles a point or meets infinity, r and s of 0, n and n + 1; twelve threads on eight areas; nothing kept after a thousand connections' work"
+run 929_crypto_residue_runtime "what std.crypto leaves of a secret on the stack: no end of a text by Poly1305, ChaCha20-Poly1305, AES-GCM, SHA-256 or HMAC, no key by HMAC, no result modulo q by an RSA private operation; a private key is wiped by privateKeyDeinit"
+run 941_crypto_counters_runtime "ChaCha20's keystream from counters at the end of 32 and of 64 bits goes on at 0, the same in the processor's instructions and in Mlx; a PSS salt of nearly 2^64 bytes is refused"
 run 363_crypto_public_key_runtime "X25519, Ed25519, ECDSA and ECDH on P-256, P-384 and P-521, RSA PKCS #1 v1.5 and PSS"
 run 364_x509_runtime "DER, certificates' fields and names, hostnames, chains to an anchor, the CA bundle"
 run 365_png_decode_runtime "PNG images of each colour type, interlaced and transparent, decoded to RGBA; damaged ones refused"
+run 691_png_icon_file_runtime "an icon read at a path another program names: only a regular file of icon size (not /dev/zero, a pipe or a huge file)"
+run 662_png_text_inflate_limit_runtime "a zTXt text inflated only up to the chunk memory limit as libpng does: 7999000 bytes read quietly, 8001000 \"zTXt: truncated\""
 run 366_jpeg_decode_runtime "JPEG images (4:2:0, progressive 4:2:2, grey, CMYK, restarts) decoded as libjpeg decodes them; EXIF orientation; damage"
+run 841_image_words_runtime "PNG, JPEG and WebP: the size from a file's first bytes, premultiplied words whole and at 1/2, 1/4 and 1/8, a file cut short, an animation's frames one at a time"
+run 661_jpeg_saved_markers_runtime "100000 empty APP1 segments saved, all of them in order, in well under two seconds of processor time; the list afresh after a reset"
 run 367_webp_decode_runtime "WebP images (lossy, lossless, alpha, animated) decoded as libwebp decodes them; incremental rows; damage; encoding"
+run 930_webp_transform_ranges_runtime "VP8's inverse transforms against libwebp's plain ones on coefficients of every size a file can ask for"
 run 370_http_headers_runtime "HTTP header lists, q-values, parameters (RFC 5987) read and written as libsoup does"
 run 371_http_protocol_runtime "WebSocket keys, frames, masks and UTF-8; chunk sizes; public suffixes; MIME sniffing"
 run 372_sql_runtime "SQLite's reals and numbers, WebKit's SQL parsed, GROUP BY, collations, CHECK, a file of 3000 rows read back"
+run 947_sql_damaged_database_runtime "database files with cell pointers, counts, free blocks, payloads of 2^63 bytes and freelists that are wrong: SQLite's answer or no cookies, and the program goes on"
 run 373_colorprofile_runtime "ICC transforms as Little CMS makes them: BGRA to sRGB, grey, 16-bit, perceptual; the sRGB curve"
 run 374_xml_sax_runtime "XML parsed as libxml2's push parser parses it: SAX2 events, entities, errors, chunks, encodings"
 run 375_fontconfig_runtime "Fontconfig's case folding, names and substitutions; fonts read, cached, matched, sorted and listed as Fontconfig 2.15 does"
+run 660_truetype_composite_limits_runtime "std.truetype: composites nested past 64 levels refused, not run off the stack; a chain of 60 still drawn; components fanning out past 1024 records refused, 110 loaded; a face height of -32768 opened without a trap; components past 32767 points refused, not cut short"
+run 948_damaged_web_fonts_runtime "fonts with offsets below 0, an element that ends past the file, a variation store of 100 GB, and 16 units an em at the largest sizes: refused or drawn, and the program goes on"
+run 790_wide_saturating_runtime "+| -| *| <<| of u64, i64, usize and isize stop at the type's bounds at run time as at compile time"
+run 794_http_cache_wide_numbers_runtime "the port's HTTP cache with an Age of 26 digits, and entries whose lengths and times wrap round 2^64: no entry, the fresh one stays"
+run 794_outside_numbers_runtime "a Strict-Transport-Security max-age of more digits than a word holds, and one past the last moment there is"
+run 795_linker_damaged_object_runtime "objects whose sections, symbols and relocations say sizes, alignments and places of 2^63 and 2^64 - 1: refused by the linker, a sound one read"
 run 376_http_auth_runtime "HTTP authentication: challenges told apart, Basic tokens, Digest responses (RFC 2617's example) and Authorization values"
 run 377_http_cookies_runtime "cookies read with libsoup's rules, written back and matched; a jar's policies, SameSite, prefixes, expiry, third parties and cookies.txt"
 run 378_http_hsts_runtime "HSTS: Strict-Transport-Security read strictly, policies and their expiry, an enforcer's hosts and subdomains, its changes and file"
 run 379_http_multipart_websocket_runtime "multipart bodies cut and written as libsoup does; WebSocket keys, accepts, protocols, extensions and permessage-deflate messages"
+run 682_websocket_deflate_limit_runtime "permessage-deflate: a frame inflating past maxMessage too large, one of maxMessage exactly and 8 MiB under the default inflated whole"
+run 683_tls_key_change_runtime "std.tls's client: a plaintext EncryptedExtensions after a ServerHello in one record refused (unexpected_message); after a HelloRetryRequest, a ServerHello of another suite or group refused; a key_share of group 0, never offered, refused; a message in records of a byte each costs no more than its bytes"
 run 380_uri_message_runtime "URIs split, resolved (RFC 3986's examples), normalized and coded; HTTP heads read as libsoup reads them, written, framed, redirected"
 run 381_net_runtime "IPv4 and IPv6 addresses, socket addresses, a TCP connection on the loopback, DNS queries and answers, names answered without a server, a name with the dot of the root at its end, what is no name"
 run 461_logserve_runtime "logserve without the network: a request's head read (waited for, GET and HEAD, other methods, no HTTP/1, over the limit), the fixed pages a path names, the kernel log's gpu: lines, a saved log that is the log's beginning, a link's record in words, the text that grows; the limit's 2048, a query, a NUL and encoded dots in a path, a head a byte at a time"
 run 488_kernel_random_runtime "the kernel's random number generator built for the host: its block function against RFC 8439's vector and std.crypto.chacha's at chance; what counts as a processor's random words (not zeros, ones or all the same); fit for secrets only when keyed from them; the same seed the same numbers, another seed, moment or request others; answers of every length, nothing written past them; the key anew at every request and in no answer; a thousand words all different, every byte value among sixteen thousand"
 run 487_logpush_runtime "logpush built for the host against servers of the test's own, one without TLS and one with: the settings in every form (no file, empty, one line, CR LF, blanks and tabs, a line break after the token or none, GitHub's lengths of names, further lines) and what is wrong with them by a line's number alone; the names by the boot's date and the seconds since, the ROM by its bytes; the requests byte for byte (the path, each header line, the JSON with the base64 of a text and of every byte value, a branch), a whole kernel log of 256 KiB, the ROM and the log of the boot before asked for first and left alone when they are there; 201, 200, 401, 403, 404, 408, 409, 410 (an API version GitHub no longer serves), 422, 429, 500, a redirect not followed, a body that is no JSON, an answer cut off, a connection that says nothing, nobody listening; over TLS when the chain leads to the root given and the name is the certificate's, nothing sent when the root is not trusted, the name another's, the clock not set or no random numbers for a key; a test endpoint without TLS takes a test's token only; the token in no line it can say, also from a server that sends it back"
 run 382_http_client_runtime "an HTTP/1.1 session against a server in a child process: kept connections, cookies, redirects, POST, chunked, gzip, HEAD, Digest auth, errors"
+run 681_http_client_limits_runtime "a server in a child process breaking the client's limits: a 300 KiB head, a Content-Length of 2^64, two that differ, one past 64 bytes and a Transfer-Encoding past 256 bytes refused; a gzip body decoding past maxBody too large, whole or to a sink, one decoding to maxBody exactly read; a GET on a kept connection the server closes instead of answering asked again on a new one, a POST and a PUT not"
+run 820_http_hpack_runtime "std.http.hpack: the header blocks of RFC 7541's Appendix C decoded, and encoded to the same bytes, on one table each, one of them of 256 bytes; every byte through the Huffman code and back; 1500 blocks between tables that shrink and grow; and what is no block refused: indexes past the tables, integers and strings that run over, paddings that are none, a small block that names one large entry ten thousand times"
+run 821_http_http2_runtime "std.http.http2 against frames written by hand: streams mixed and fed a byte at a time, padding, CONTINUATION, 1xx, trailers, HEAD; RST_STREAM with its codes, GOAWAY, a cancelled stream's late frames; a reader that stands still holds up its own stream only, a body goes as far as the server's windows; 29 mistakes that end the connection and 19 that end one stream, each with RFC 9113's code; ten floods (settings, pings, empty data, CONTINUATION, priorities, window updates, 1xx, resets, a block too long, a list that swells) end it, an event stream of 80 minutes does not"
+run 822_net_names_race_runtime "std.net's wait for many sockets ended from outside; the race of a host's addresses (one that never answers costs a quarter of a second, one that refuses nothing); a name's A and AAAA records asked together of a name server of the test's own, one that never answers one of them, answers what was not asked, loses a query, fails; and std.net.names (as root, with a resolv.conf of its own): a name asked for once in its time, by eight threads at once too, forgotten when asked to"
+run 823_http_http1_runtime "std.http.http1: answers of HTTP/1.1 given whole, a byte at a time, in twos and in sevens, read the same: lengths, chunks with extensions and trailers, to the connection's end, HEAD, 204, 304, 1xx before the answer, two on one connection, Connection and Keep-Alive; and refused what is cut short, has two lengths, a length that is no number or too large, a chunk without a size or longer than it said, a head without end, or is no HTTP"
+run 824_http_engine_runtime "std.http.engine against servers in processes of their own: requests share connections (HTTP/1.1 six to a host, HTTP/2 one), partitions do not; a connection the server closed replaced without an error, a POST not repeated, one dropped before the server's Keep-Alive time is up; REFUSED_STREAM and GOAWAY asked again, HTTP_1_1_REQUIRED and a server that agrees on HTTP/2 without speaking it over HTTP/1.1; three hundred answers beside one without end that nobody reads and that is given up at once; urgent requests first; 3 MB up, 9 MB down, an answer before the body was sent; nobody there, an unknown root, an answer cut short, one that is no HTTP; stop, with nothing left in memory"
+run 825_http_coding_runtime "std.http.coding: gzip and deflate undone in pieces of 1, 2, 7, 1000 bytes and whole: a zlib stream and raw deflate, two gzip members, junk after the last, a body said to be gzip that is none, 3 MB out of 3 KB; one cut short or damaged told; a sink that wants no more; no memory left"
 run 547_http_proxy_runtime "std.http.proxy: proxy URLs (credentials percent-decoded, the default port, other schemes refused), no_proxy's hosts (names and subdomains, ports, IPv4 and IPv6 addresses and CIDR ranges, *), the environment and brixOS's settings file; std.http.client's https:// through a CONNECT relay in a child process (request line and Host checked, the tunnel kept, Basic credentials, 407, 405 and an answer that is no HTTP as Error.proxy, the list going direct, a proxy not there) and proxy.open's tunnel"
+run 558_x509_paths_runtime "std.x509's paths on chains as servers send them: a root and an intermediate signed by two roots, one expired (the search goes back and takes the path with the fewest flags), a root's distrust-after date, a P-521 root, authorities that all sign one another (the search stops after SIGNATURES_MAX signatures), a root's own constraints, names with control characters, explain's words"
+run 559_x509_aia_runtime "an issuer the server left out, fetched: the authorityInfoAccess read, certificates from DER, PKCS #7 and PEM; verifyFetching with a fetcher of the test's (only when no path was found without, http:// only, no credentials, four fetches, 64 KiB, redirects, circles, a certificate that names itself, a fetched root trusted for nothing, the signatures counted across, the issuers kept); std.http.issuers against a server in a child process (lengths, chunks, 404, too large, slow, cut short); std.http.client to a TLS server that sends only its own certificate"
+run 730_issuer_reach_runtime "how near an address std.http.issuers asks may be: addresses out on the network, a network's own and this machine's told apart at the edges of each range (IPv4, IPv6, IPv6 that carries IPv4); a listener on 127.0.0.1 gets no connection for a server that is not on this machine; no port below 1024 but 80"
+run 731_x509_answer_hostile_runtime "certificates read from an issuer's answer with hostile bytes in it (DER, two after each other, PKCS #7, PEM of each; 60000 changes: bytes, lengths, cut short, parts twice and away) with nothing mapped past it or past the room given: no read or write outside, every range within what was read"
+run 830_x509_remembered_runtime "std.x509's memory of what verified (verifyServer), the signatures checked counted: a chain again for the same host costs none, another server under the same intermediate its own only; another host, store, order or a changed byte is verified anew, failures each time; the time an entry holds by both clocks, never outside its certificates' time, gone when the clock went back; the number kept bounded, the one used longest ago first; forgotten; four threads at once"
+run 831_tls_sessions_runtime "std.tls.sessions, the table of the sessions servers gave: TLS 1.3's taken once, TLS 1.2's kept until a newer one; their time by both clocks and seven days after the certificate was shown; the number kept bounded, of a key and in all; an owner's forgotten, and nothing put back by a connection begun before; freed; four threads at once"
+run 832_tls_resumed_runtime "std.tls taking up sessions (setResumption) with std.tls.server on a thread and with answers made by hand: only for the same host, port, owner, partition and store; the clock, the certificate's end; forgotten, also while a connection is open; tickets broken, too old, with another secret, malformed, too many; a ServerHello that takes what was not offered; HelloRetryRequests that ask for nothing new"
+run 833_http_engine_resumed_runtime "std.http.engine's connections take up TLS sessions: six requests on six connections, resumed for the same partition, not for another, not after tls.forgetEverything"
+run 842_webkit_port_requests_runtime "the WebKit port's requests without WebKit: a thousand at once for one URL while the first answers go to the HTTP cache's files are all answered"
+run 843_http_http2_hostile_runtime "std.http.http2: 400 connections of frames right, wrong and turned, requests cancelled and memory running out meanwhile: no request gets another's bytes, none hears more after its end, nothing is read past its memory or left"
+run 940_net_numbers_of_any_length_runtime "numbers with more digits than a word holds are refused, not wrapped, and end no program: a host all digits as an address, in a certificate's check and a ClientHello, an IPv6 scope, a no_proxy port and range, max-age with a clock that failed, the files of cookies and of HSTS policies read again"
+run 942_http_parameters_of_any_length_runtime "parameters longer than the room for them, or cut off, are refused and end no program: a challenge's realm and nonce, coded values, a boundary, quoted numbers of HSTS and permessage-deflate, a line of the policies' file, and the client against a Basic realm of 300 bytes"
 run 383_mime_xml_text_runtime "media types by a file's extension and first bytes as GIO guesses; XML text escaped four ways and names checked as Name, NCName, QName, Nmtoken"
 run 384_crypto_mpi_rsa_runtime "integers of any size: hex, signed division both ways, powm, gcd, inverses, primes; RSA private keys: PKCS #1 and PSS signatures, OAEP and PKCS #1 encryption against Python's values, a key generated"
 run 385_flate_gzip_runtime "gzip files written and read in pieces, two members as one, a plain file as it is, trailing data left, damaged and truncated members refused"
+run 931_inflate_copy_runtime "an inflater copied at every byte of its stream goes on as the stream itself does"
+run 932_deflate_tune_chain_runtime "deflate tuned to chains of 0 to 3 makes streams that inflate again; the bound of nearly 2^64 bytes goes round as zlib's"
+run 933_inflate_prime_runtime "bits given to an inflater before its input are not given back as the input's bytes"
 run 386_hash_runtime "wyhash against its reference's vectors, words combined, autoHash and autoEql by type (integers, bools, enums, floats, pointers, optionals, slices, arrays), the string context"
+run 772_hash_float_keys_runtime "floats as keys: a NaN put is found again, 0.0 and -0.0 two keys, f32 and f64, in structs and optionals; autoHash and autoEql agree on every pair"
+run 387_hash_map_runtime "std.HashMap, AutoHashMap and StringHashMap: put, get, remove, rehashes, iterators, clone, a context with state; 100000 inserts and removes with every block given back"
+run 388_array_list_runtime "std.ArrayList: append, insert, remove, pop, resize, a block taken out and given back; 100000 appends and pops with every block given back"
+run 389_hash_set_runtime "std.AutoHashSet: insert, contains, remove, its iterator; 100000 inserts and removes with every block given back"
+run 770_array_list_capacity_runtime "std.ArrayList: a length, a growth or a byte count that would wrap (2^64 - 1 elements more, 2^61 words) answered false at once, the list as it was, no block past half the address space asked for"
+run 771_hash_map_capacity_runtime "std.HashMap and AutoHashSet: ensureTotalCapacity of counts up to 2^64 - 1 answered false at once, the map as it was, no block asked for whose bytes would wrap"
+run 777_zero_sized_elements_runtime "lists, sets and maps over a type of no size: counted, taken out and given back, no block asked for them; a map from it to values"
+run 779_array_list_owned_slice_runtime "a block taken out of a list is of the size of its slice: without memory to cut it null, the list as it was; every free with the length the block was given with"
 run 390_heap_runtime "the program's heap: one wherever it is asked for, in the shared region, blocks and their footprints, a GiB reserved, the debug allocator over it under the leak check, deinit"
+run 775_page_allocator_alignment_runtime "blocks at alignments of 8 KiB to 4 MiB: aligned, of their own pages and no more of the address space, given back whole, resized, watched; a reservation; lengths that would wrap refused"
+run 780_allocator_lengths_runtime "the heap, an arena and a fixed buffer at every alignment: lengths of 2^63 and more, whose rounding or place in the block would wrap, refused at once, new, resized and moved, the blocks given before theirs"
+run 788_float_literal_branch_runtime "a float literal in a branch of an if or an arm of a match whose other branch is an f32 is that f32, to the bit: in either branch, negated, in an else-if, worked out of literals, kept, given on, returned and worked with; a tuple's literals where f32s are wanted; integer literals beside integers of 8 to 128 bits; an if decided at compile time has the type of the branch it takes"
 run 392_demangle_runtime "C++ names as c++filt writes them (g++'s and clang++'s manglings) and mlx-cc's own spellings; names it cannot read; a cut text"
 run 410_crypto_rsa_sizes_runtime "RSA keys of any size: a 64-bit modulus, 512 bits made and verified in its frame, 4160 bits (numbers and work on the heap) signed, verified and OAEP both ways, d alone, three primes; out of range refused"
 run 431_tar_runtime "tar headers written and read back: short and split names, a directory's slash, a link's target, the checksum, a name that cannot be stored; an archive in memory"
@@ -322,6 +776,11 @@ run 450_mem_block_moves_runtime "std's mem.copy and mem.set by blocks: the bytes
 run 451_kernel_bytes_runtime "the kernel's Bytes.fill and Bytes.copy (block moves, words, bytes) built for the host: the bytes a byte loop gives at the hand-over lengths, sixteen alignments"
 run 538_kernel_key_sources_runtime "the kernel's keys of every keyboard in one stream (keysources.mlx, built for the host): a key held on the PS/2 keyboard and on a USB one, on two USB ones, on three, down once and up at the last release, extended keys included; a key only one holds as it comes, typematic presses too; one keyboard's 0xE0 not another's; the Pause key's 0xE1 and its two codes out together as one unit, touching no key (another keyboard's Left or Right Control held through it, another's bytes between kept out of it); a keyboard forgotten lets go of the keys no other holds, an extended one with its 0xE0, and drops its 0xE0 or Pause under way; a source beyond the keyboards there can be refused"
 run 539_compositor_scancodes_runtime "the brixOS compositor's reading of /devices/keyboard (scancodes.mlx, built for the host): the main block's codes as evdev's, an extended one after its 0xE0; E1 1D 45 KEY_PAUSE pressed and E1 9D C5 released, no Control and no Num Lock (a Right or Left Control held stays held, through the compositor's keyboard too, split across reads); a stray or broken-off 0xE1 costs no key after it; an 0xE0 before an 0xE1 dropped"
+run 570_kernel_pointer_records_runtime "the kernel's stream of pointer records, /devices/mouse (pointers.mlx, built for the host) and std.os.brix's PointerRecord: a record's sixteen bytes written by the kernel's side and read by the program's, a later kernel's longer record stepped over by its size, a size that is none refused; whole records only, the oldest first, as many as fit; a report that changes nothing no record, a button alone one; the buttons those any mouse holds, a mouse forgotten letting go of what no other holds; a source beyond the mice there can be refused; the ring full: the two oldest records one (movement and wheels added, held to 16 bits, the later's buttons), what is read adding up to what was reported and ending with the buttons that are held, a release or a press made while nobody read not lost"
+run 571_kernel_ps2_mouse_runtime "a PS/2 mouse's bytes into reports (ps2mouse.mlx, built for the host): the standard packet's three bytes with their signs, up on the mouse down on the screen; the IntelliMouse's fourth byte the wheel (id 3), a notch 120, towards the hand positive; the Explorer's (id 4) wheel in four bits with the fourth and fifth button, the wheel and the wheel sideways in six bits as QEMU sends them, the two buttons kept through a packet that does not say them; the stream kept in step: a byte that cannot start a packet dropped (bit 3 clear, an overflow bit set), a packet under way gone stale after half a second dropped, a four-byte mouse read as a three-byte one still readable"
+run 572_kernel_hid_mouse_runtime "a USB mouse's reports read by its report descriptor (hidmouse.mlx, built for the host), the descriptors of mice as they are written out: the plain wheel mouse's, QEMU's usb-mouse's (five buttons), a Logitech receiver's (reports numbered, sixteen buttons, 16-bit movement, the wheel and AC Pan), a Logitech Bluetooth mouse's (12-bit x and y packed, AC Pan in four bits), one with the wheels' Resolution Multipliers as Feature items, pushed and popped, and the shape a real machine's mouse reported (32 button bits, 16-bit movement, the wheel behind, other reports beside it), a keyboard's with a mouse in the same interface (the buttons a list of usages, the wheel and AC Pan 16 bits), one with a pointer by its place before the one by its movement (the wheel and the buttons are those of the report that has the movement), a trackball's with nothing at a byte's edge; usages before their page, the wheel in a report of its own, a tablet's absolute x and y read as the boot protocol's three bytes, reports of other numbers and short ones, descriptors cut off in every place, long items, sizes beyond any report, fields of no bits and of 64, more fields than usages; 4000 descriptors made up from a mouse's items: no byte beyond a descriptor's or a report's end read; the wheels in 120ths of a notch, towards the hand and to the right positive"
+run 573_kernel_ps2_port_runtime "the kernel's bring-up of the PS/2 mouse (ps2port.mlx, built for the host) against an i8042 with a keyboard and a mouse written out as a table (tests/support/i8042_card.mlx): no controller, one that takes no command, one that does not say its configuration, nothing on the auxiliary port (said by the controller or not: the port's interrupt left on), a data port that always has a byte and never the one waited for (the clock ends the wait); a mouse that takes no knock, the first (id 3), both (id 4), one left at id 4, one that says no id, one that stops answering, one that asks for a byte again, a slow one: the bytes each is sent, its kind, the configuration left as it was but for the port's clock and interrupt; the keyboard's bytes that come meanwhile kept in their order (twelve waiting, keys between the answers), a key's code or a packet's byte at the data port when the configuration is asked for not taken for it; a mouse the firmware left reporting found whatever its packet holds (0xFF, 0xFE once and twice, 0xFC, 0xFA); every wait within its deadline"
+run 559_compositor_loop_count_runtime "the compositor's count of what its loop does (loop_count.mlx, pure): a turn is for nothing when its wait came back before its time and nothing was served, by the wait's length and not its answer alone; the tallies of turns, of what was ready by kind and of failed waits; five seconds with more than a thousand turns for nothing are said with the kind ready most, the first ten periods each and then every twelfth; a model loop whose every wait fails turns 500 times in five seconds with the rest (as long as the wait was to last, 10 ms at most) and a million times without it, which the spin line then says; each answer of a failed wait is said once, with the kinds that cannot be waited on alone; who asked for a frame (commits, the pointer alone, animation, the counter); the perf line's end letter for letter"
 run 453_splash_squeeze_runtime "ignition's frame brought to a narrower display's width (a picture drawn for the screen's shape): means by hand and against whole numbers, parts as the whole, nothing outside their reach"
 run 470_canvas_loops_runtime "std.ui's pixel loops against the plain loops they replace, bit for bit: a colour over a pixel at every coverage and alpha, runs of pixels stored, clear, fills, rounded fills, outlines, scaled images and rows of coverage at chance (sizes 0 and 1, boxes off each edge, both byte orders), text against its glyphs' coverage, text a character to a cell against each character cut to its cell"
 run 471_terminal_cells_runtime "std.ui.terminal draws the cells that changed: after writes, scrolls, clears, the alternate screen, the history, selections, another cursor, resizes and colours at chance the picture is the one drawn whole, the cells drawn are exactly those that changed (after the rows it moved), a line more at the bottom moves the rows and draws that line, nothing changed draws nothing; dim text is the mean of its colour and its background, on white too"
@@ -330,8 +789,14 @@ run 457_block_map_runtime "brixfs's map of the blocks in use (a bit a block by w
 run 458_commit_frees_replaced_runtime "how brixfs's store finds its free blocks, on a model with the store's map: commits that let go what they replaced and mark the rewritten files again, snapshots kept, the disk run full: after each step the map is what a walk over every root marks"
 run 441_types_across_import_ring_runtime "records of three modules that import one another naming one another: pointers, records inside, a function type, sizes"
 run 413_git_runtime "git object names, deltas applied, commits parsed, this checkout's HEAD read and its commits counted, a directory without a repository"
+run 797_outside_digits_runtime "numbers of more digits than a word holds in a time zone's rule, an XKB rules file, a commit's time: read, not the program's end"
 run 418_h264_stream_runtime "H.264 parameter sets into the Vulkan video structures, every access unit of WebKit's test.mp4 as a picture with its references and slices, the DPB's output order against the file's presentation times, Annex B framing, a cut SPS refused"
 run 422_h264_cpu_decode_runtime "WebKit's test.mp4 (Main profile, B frames) decoded on the CPU through std.mp4 and std.h264: every picture, in presentation order, the planes' CRC-32 the reference decoding's"
+run 671_h264_sps_sizes_runtime "H.264 SPSs whose crop offsets and field height overflow 32 bits refused as corrupt; small cropped and field SPSs sized right"
+run 672_h264_poc_range_runtime "H.264 picture order counts from values near 2^31 (a bottom field delta, POC type 1's offsets, a memory management difference) refused as corrupt; small ones counted"
+run 673_h264_slice_header_range_runtime "std.h264.decode's slice header: QP deltas, deblocking offsets and list modification differences near 2^31 refused as corrupt; a QP of 51, offsets of -6 and 6 and a modified list decoded"
+run 674_h264_weight_range_runtime "std.h264.decode's explicit weights and offsets outside -128..127 refused as corrupt; those at the ends of the range decoded"
+run 934_h264_interlaced_runtime "an interlaced H.264 stream, no slice of which std.h264.decode takes: refused, each picture grey, with and without threads"
 run 452_gpu_display_readout_runtime "the kernel's read-out of a Radeon's display controller built for the host, on register tables: a picture the card scales (and what would be set for one of the monitor's size), one in borders, one sent as it is, controllers off, states that do not fit, the frames in a second, the raw dump, flags beside the fields that are read, every controller at its own numbers"
 run 459_edid_timing_runtime "the kernel's reading of a monitor's EDID built for the host, on blocks written from the standard's layout: the preferred timing, the least demanding of several of the monitor's size, the own mode only in a CTA-861 or DisplayID extension, the 1080p timing of the standards, wrong checksums, no EDID, interlaced, stereo and slow timings, a CTA block filled to its end"
 run 460_gpu_mode_set_runtime "the kernel's plan for a monitor's own mode on a Radeon's display controller and its carrying out, built for the host, against a card that is a table and writes down every write: the sequences for a picture the card scales and for a timing set on DisplayPort, word for word as worked out from Linux's code; where the waits stand among the writes; no write when the boot keeps the firmware's picture, a link without room, HDMI, a picture of the kernel's on another adapter; the firmware's state back after a write that does not hold or a state that does not come at every step, frames that stand or run at another rate, the memory interface running dry"
@@ -371,22 +836,149 @@ run 509_vulkan_compute_driver_runtime "our Vulkan driver's stage (b) over the ho
 run 515_vulkan_host_card_graphics_runtime "the host card's graphics ring built for the host with our driver's streams: the graphics preamble word for word as the study's 4.2 (radv_emit_graphics for GFX8 with a clear state, radv_emit_compute, the GENERAL queue's first flush), a draw's packets as 4.4 (the colour target's registers, VGT_PRIMITIVE_TYPE with the index 1, the export format, the input's parameter, the user data, NUM_INSTANCES and DRAW_INDEX_AUTO, INDEX_TYPE and DRAW_INDEX_2, the colour block's flush before the copy); every refusal with its stream and word (a compressed or tiled target, depth, MSAA, a 16-bit export, points, no NUM_INSTANCES, RSRC3 with the index 2, an EOP event writing data, no CLEAR_STATE, a vertex behind the eye); the fixed part's model: a quad split through pixel centres covering each pixel once, an index past the count read as 0, a scissor, a viewport moved, held against the reference rasterizer; DRAW_INDEX_2 without INDEX_TYPE, and after a draw without indices (which overwrites the index type), CLEAR_STATE inside a stream, a linear row not whole 64 bytes; the interpreter's floats (the sixteen comparisons, sub and subrev, floor, fract, min and max, the specials refused)"
 run 516_vulkan_graphics_driver_runtime "our Vulkan driver's stage (c) over the host card through the loader: the graphics family and the extensions only with a graphics ring (none without, as on brixOS), the honest format list and image formats; a triangle with a colour per vertex without indices and with 16- and 32-bit ones, a quad as an indexed list and as a strip with its shared edge covered once, culled and not, flat, through a matrix, the load operation's and vkCmdClearAttachments' clears, a render pass and framebuffer, B8G8R8A8, each pixel held against the reference rasterizer written from the specification's rules; the copy without its barrier refused (the colour block unflushed); Vulkan 1.1's device commands; every result against the registry's codes; a second reference written apart (600 triangles: perspective, viewports moved, smaller and upside down, scissors, every cull mode with each front face, edges through pixel centres, degenerate and huge ones), a strip culled, blending over a colour, a write mask, firstVertex, firstIndex and vertexOffset, an indexed draw after one without indices, a shader of float operations, the late allocation from the record's compute units, the render pass's implicit dependency, the linear layout as addrlib's"
 run 503_vulkan_driver_entry_runtime "our Vulkan driver's entry points over the host's card against the Vulkan registry: the interface negotiated, the driver found by std.vulkan.loader's native path first and only with a card; every command of the registry asked of each entry point (the global ones without an instance, the instance-level commands of 1.0 and 1.1 and the device's 84 of stages (b) and (c) with one, no other name); every result one the registry gives the command; the two-call pattern; the structure types the registry's; the properties, the driver's record with its stage, every feature false (the one gap: 1.0's robustBufferAccess), the memory's heaps, types and their order, the queue family, no format, image, sparse format or external handle, a group each; vkCreateInstance's refusals and versions; vkCreateDevice refused without a compute ring and no context opened, with one a context held by the device and its queue; a feature, an extension, a family refused; every context taken; std.gpu finding the device, refused without a ring, opening it with one; a card not served; the memory of a card whose GART is on and of one not started (no heap without bytes); the native path's negotiation; vkinfo's line without a device"
-run 517_gpu_calls_runtime "the native calls 80 to 85 served for real by the kernel's code, built for the host, on the user's RX 580 as a table after stages 0 to 7: served after V1 alone (one line, the record's ring and flag); the system's memory (frames, zeroed, held) and the card's beyond the aperture (first fit, 2 MiB for a large one, cleared by the card's DMA_DATA fills word for word), a process's pages held and let go, every refusal and limit, freed only once the ring passed what could touch it; mappings page for page with their rights bit for bit and every refusal; a submit copied and checked into the context's copy area and run from there in its space through submitIn, the frame word for word, a change after the call changing nothing, every packet a stream may have and every one it may not; fences before and after the interrupt, given again, peer_gone; a fault in a space and a privileged fault (the context lost, others go on); a ring that does not move for 10 s left down with its line, the record why 4, its memory kept; a process that ends with work in flight; contexts per process and in all; the copy area and the ring full and free again; what a hostile program tries: its stream changed while the kernel copies it (what was judged is what runs), RELEASE_MEM asking for an interrupt, a SET_SH_REG offset word with a bit above the offset, the copy area exactly full with its oldest copy held (never written over), a buffer of the card's memory larger than one ring of fills, a lost context's fence no submit was given, an ended context's fences, 64 fences and 256 mappings a process, a context's number kept while its work is in flight; the card's work now in the record (the ring's time by the model's clock to the nanosecond and only while work is in flight, each process's submits, time and memory with two processes and three contexts, the memory figures following gpu_memory and its release, a lost context, a ring left down, 16 processes at most in 1000 bytes, the bytes at the spec's offsets and at every position of a read, the watch's temperature while it is fresh, nothing of the card touched to make it, the sums kept when everything is closed); the way down"
+run 860_gpu_stream_runtime "what a program's command stream may hold (projects/brix/kernel/gpu_stream.mlx), the kernel's own check: a draw's stream as our driver writes it, a dispatch on the graphics ring, a compute stream with every packet pass; each cut short at every word, with a count one more, one less and past the end, every opcode with every count to 8, an indirect buffer, a register written or read by a packet that can, an interrupt, a predicate refused; every register of the three blocks alone, every bit of every one that is allowed, PRIV, traps, scratch, metadata, another card's raster configuration, no compute unit; a draw before its shaders, with the clear state's primitive groups, a fan or primitive restart without the switch they need, state of an earlier submit; the kernel's words before a program's set every shader and configuration register a program may set; a hundred thousand streams of random words"
+run 861_gpu_graphics_ring_calls_runtime "programs' work on the graphics ring (gpu_work.mlx) on the user's RX 580 as a table, both rings run by it: offered after the kernel's own first work in an address space there; a submit whole (the kernel's words for the state every program begins from in front, whole eights, its space, fence, times and line); the unit kept free taken out of every enable word; 24 hostile streams (truncated, counts that lie, registers beside the allowed ones, foreign buffers, the other engine's packets, a draw before its state), both engines in one submit and the copy engine refused with nothing run and the packet and register in the log; two programs in turn in their own memory, a fault and a privileged register costing their own context alone; a context's submits in their order over both rings, the display's compute work and a fill first, three in flight, each program in its turn; ends with a draw in flight; the figures of both rings"
+run 862_gpu_graphics_hang_runtime "work that never ends on the card's rings, on the user's RX 580 as a table: an endless draw's waves ended after five seconds by its address space's number alone, its context lost, the others' draws and the desktop's frames going on; several of one program 300 ms each; two seconds while the display's work stands; a graphics ring that does not go on halted and left down (graphicsRings 0, compute ring 0 at work, the contexts with draws lost, a later submit peer_gone); an endless dispatch ended the same way after ten seconds, and first when it stood first; compute ring 0 left down with every ring; a card too warm; long draws that are no hang"
+run 863_gpu_graphics_offer_runtime "when programs are offered the graphics ring: the words of /system/settings/graphics-ring; offered with the record's word 1 as std.gpucard reads it; kept off by the setting, by a boot of an earlier stage, by a ring that stands, skips or does not reach the kernel's first work there, by a card too warm: one line that says why, compute ring 0 served, a submit to the graphics ring refused, nothing kept"
+run 864_gpucheck_graphics_runtime "gpucheck graphics on the host (projects/brix/tools/gpucheck/pictures.mlx: a clear, a triangle, a fan, two textures, depth and stencil drawn as a program draws them), through our Vulkan driver over the kernel's calls served for real, on the host's card: every pixel the processor's, a line each and one note, nothing kept; a card that draws nothing (each picture wrong, with its pixels); a picture whose shader never ends (that one lost, the other six drawn) and one the graphics ring stands in for good (the ring left down, the rest said not drawn, compute ring 0 up); a graphics ring that is not for programs"
+run 865_vulkan_images_runtime "our Vulkan driver's images over the host card, the same program on Mesa's lavapipe when VK_DRIVER_FILES names it: R8G8B8A8, B8G8R8A8, R8 and R8G8 cleared, uploaded, copied, read back, drawn to, cleared inside of a pass, blended as ANGLE does and by the target's own alpha, masked; the format query says what is taken"
+run 866_vulkan_depth_stencil_runtime "our Vulkan driver's depth and stencil attachments over the host card (and lavapipe): every comparison, every stencil operation, the two faces' own references and masks, dynamic ones, depth bias, a shader's own depth and discard, clears inside and outside of a pass, the three formats, what a pass keeps"
+run 867_vulkan_draws_runtime "how a program asks our Vulkan driver for a draw, over the host card (and lavapipe): triangle fans as an index buffer the driver makes, indexed ones too, secondary command buffers, moved and flipped viewports, several vertex buffers and offsets, instances, push constants, gl_FragCoord and gl_FrontFacing, a hundred command buffers in one submit"
+run 868_vulkan_descriptors_runtime "our Vulkan driver's descriptor sets over the host card (and lavapipe): sets 0 to 3 with dynamic uniform buffers and a set left empty, two hundred draws each with an offset of its own, writes, copies and templates, pools full and reset, textures nearest and linear by every wrap, an image drawn to and then read"
+run 869_vulkan_threads_runtime "our Vulkan driver called by five threads at once over the host card: pipelines, buffers, images and fences made and dropped by four while the first draws and holds its pictures, then a frame by every pipeline they kept; the pipeline cache's data and header"
+run 870_vulkan_vertex_formats_runtime "every vertex format our Vulkan driver reports and a shader reads as floats, 32 of them, over the host card (and lavapipe): from its own offset and stride and with a stride of 0, held against the specification's conversion; what is reported is what is taken, for every format of Vulkan 1.0"
+run 871_vulkan_refusals_runtime "what our Vulkan driver does not do, it says: 54 ways a pipeline, an image, a view, a sampler, a layout, a pass and a command ask for what is not built, each an error with its reason and no handle, nothing left behind, the next picture right"
+run 872_vulkan_command_rooms_runtime "what one command of our Vulkan driver takes of its thread's arena of values, which ends the program at 1 MiB (compiler/libc/vulkan/dispatch.mlx): a thousand copies, barriers, cleared rectangles, descriptors, images of 4096 rows, sixteen pipelines in one call, a hundred secondary command buffers, command buffers in one submit and fences waited for, each under a quarter of it, the pictures right with what the compiler gives back overwritten"
+run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGLE gives a driver: 212 SPIR-V modules (ANGLE's own, those of WebKit's test pages of canvas, compositing and WebGL, and of two pages of GLSL ES written for it), each compiled with a layout, run on the model of the card with made-up vertices, quads, blocks and textures, its 150000 numbers held against an interpreter of the SPIR-V; a compiler that subtracted for adding is caught"
+run 945_vulkan_numbers_of_any_size_runtime "our Vulkan driver given sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits: refused with an error, the program goes on and the next picture is right"
+run 876_shader_refusals_runtime "what our Vulkan driver's shader compiler does not take: the 212 modules with words changed a hundred times each, refused with a reason or compiled, never a crash; at most 128 KiB of the arena of values for a compile; conditions 3000 deep, structures 1000 deep and one that holds itself; OpDemoteToHelperInvocation, an atomic and 200000 ids refused by name"
+run 877_card_texture_runtime "the model of the RX 580's texture unit: formats, rows and the depth block's micro tiles, selects, wraps, borders, the nearest texel and the weights of four, comparisons, a gather's order, offsets, loads outside, sizes, held against values worked out by hand; what it does not know is refused"
+run 878_wave_graphics_runtime "the interpreter of the RX 580's shader code for the graphics stages: image results and their waits, quads made whole and their neighbours' values, interpolation under the primitive's mask, exports whose registers must stay, scalar loads from a descriptor, what the GCN3 document says of infinities, NaNs and denormals, wait states one short refused; seven words as LLVM's assembler writes them"
+run 879_vulkan_export_formats_runtime "what a fragment shader exports against SPI_SHADER_COL_FORMAT and CB_SHADER_MASK as our driver writes them: more outputs than the pass has targets, a target nobody writes before one that is written, an unused one, a depth alone, no target written at all; a vertex shader's point size (the host card refuses what would stop the real one)"
+run 885_vulkan_library_reason_runtime "what libmlxvulkan.so.1 says at a program's first Vulkan command on brixOS (projects/brix/vulkan/library/reason.mlx) and whether it offers our own driver then, over the host's card: no card, one our driver does not serve, one not started, hung, without a graphics ring, switched off, whole; each line whole and none about manifests; every command the programs call is there (needs.mlx)"
+run 517_gpu_calls_runtime "the native calls 80 to 85 served for real by the kernel's code, built for the host, on the user's RX 580 as a table after stages 0 to 7: served after V1 alone (one line, the record's ring and flag); the system's memory (frames, zeroed, held) and the card's beyond the aperture (first fit, 2 MiB for a large one, cleared by the card's DMA_DATA fills word for word), a process's pages held and let go, every refusal and limit, freed only once the ring passed what could touch it; mappings page for page with their rights bit for bit and every refusal; a submit copied and checked into the context's copy area and run from there in its space through submitIn, the frame word for word, a change after the call changing nothing, every packet a stream may have and every one it may not; fences before and after the interrupt, given again, peer_gone; a fault in a space and a privileged fault (the context lost, others go on); a ring that does not move for 10 s left down with its line, the record why 4, its memory kept; a process that ends with work in flight; contexts per process and in all; the copy area and the ring full and free again; what a hostile program tries: its stream changed while the kernel copies it (what was judged is what runs), RELEASE_MEM asking for an interrupt, a SET_SH_REG offset word with a bit above the offset, the copy area exactly full with its oldest copy held (never written over), a buffer of the card's memory larger than one ring of fills, a lost context's fence no submit was given, an ended context's fences, 64 fences and 256 mappings a process, a context's number kept while its work is in flight; the card's work now in the record (the ring's time by the model's clock to the nanosecond and only while work is in flight, each process's submits, time and memory with two processes and three contexts, the memory figures following gpu_memory and its release, a lost context, a ring left down, 16 processes at most in 1000 bytes, the bytes at the spec's offsets and at every position of a read, the watch's temperature while it is fresh, nothing of the card touched to make it, the sums kept when everything is closed); the log's line of each 10 s of the card's work (its figures the differences of the record's times, none for an idle period, rarer after 180 lines, for the log alone); the ring's order while the display's process works on the card, the order one (the others' submits one at a time) and the order budget (known short ones up to three in flight within 4 ms together, the turn by who was given the ring longest ago and never passed over, a context whose submits grow going alone, the order changed while the system runs, and with several in flight a lost context, a full ring, every number of the card's at work, the picture taken away and the watchdog), with a desktop's run in both orders (three programs of 1 ms beside a display of 16 ms: 66 frames each for the display's 200 with one, 197 with the budget; six of 3 ms: the same in both); what gpu_memory_of refuses (the per-process limits, a range past the addresses) answered before its pages are made present; a fault not yet taken when its context ends told to that context, not to the next one with its number and space; one context's page tables no more than its share of the pool (map and unmap over and over), the others' maps and contexts going on; the way down"
 run 518_gpu_calls_driver_runtime "our Vulkan driver on the kernel's calls served for real, on the host: the calls' numbers, a stream record's bytes, the flags and every status between std.gpucard, the driver and the kernel; on the card as a table after stages 0 to 7 one physical device with the card's memory beyond the aperture and the system's for programs (no device-local type the processor maps), vkCreateDevice's self-test (the doubler and the division) run on the card through the kernel's checks, a copy through the card's memory cleared by the kernel, everything given back; the self-test refusing a card whose reciprocal is a unit high and one that hangs (compute ring 0 then left down by the watchdog, the next device refused with the record's reason); a device lost to a hang and to a fault, another going on; the compositor's first-frame check and its line for every outcome"
 run 523_compositor_card_runtime "the compositor's renderer end to end over our Vulkan driver over the kernel's calls served for real, on the host (compute ring 0 alone): the look as card.brixos.mlx has it (std.gpu opened with sharing asked for, closed); the renderer started on the backend's frame in the system's memory and its first frame held against the processor's (entries.composeCpu) pixel for pixel; a desktop (a blurred panel, an opaque window with its decoration and a popup, a translucent one over it, the pointer, a client's cursor) and frames in a row as the backend presents them (the pointer, a window drawn anew in a part and whole, moved, the other in front, the panel's clock, nothing), each the processor's whole composition, the kernel holding the same from frame to frame, no stream refused, no context lost; on 64x48 and on an output 3840 wide of 24 rows; on 3840x1080 the renderer started (five frames of the card's memory, 49 MiB of the system's) and a frame's bytes through the card's memory and out by the readback, whole and row by row; everything closed by the device alone (our driver gives back what a program left of its memory and pipelines), the kernel's state as before"
 run 524_gpucheck_runtime "gpucheck's work on the host (projects/brix/tools/gpucheck/check.mlx: std.gpu's kernels through std.gpu over our Vulkan driver on the host's card, every word against the processor's): a card that computes as the processor does (the nine cases a line each, one note with the sum, the device closed with nothing left on the card); a card whose reciprocal is 1024 units low once the device is made (the divider's first wrong word in a note, the other eight right); one whose reciprocal goes a unit high then (the device lost, no case after it runs, the sum and three lines, none with a word); one the driver's self-test refuses, one without a compute ring, and no card; every note at most 320 printable bytes"
 run 540_gpucard_work_runtime "std.gpucard's reading of the card's work now (the record's second part) on bytes written by hand at the spec's offsets: every field of the work and of each process record; a record without the part, fewer bytes read than it says, a list shorter than the record's, a later kernel's longer process record and one too short, a temperature below zero; lookIn (the card and its work of one read, bytes that are no record) and look for a card there cannot be; loadPerMille between two looks (0 when the clock did not advance or went back, never more than 1000, exact at the edges and near the end of 64 bits), perMille and a process's share"
-run 541_pulsar_gpu_tab_runtime "Pulsar's window driven without a display from a made-up machine whose card's record the kernel's own encoder writes: the two tabs chosen by Ctrl+Tab, Ctrl+Shift+Tab and a click (a held key, a release and Tab alone choose nothing; the processes' keys do nothing on the GPU tab; the Processes tab's picture the same after a visit); the GPU tab without a card (one line), with an idle card (the first look no pair), at 37 % with 60 submits a second and 54 degrees, with two processes (the busier first, both memories' bars), a lost context, the ring left down, a record without the work part (name, memory, why no ring) and the card gone: the figures' words, the curve's columns, the bars' widths and the rows' colours as drawn; sixteen processes in the least window and the wheel; the words in German; amdgpu's files under a made folder read into the same model (gpu_busy_percent over time, vram and gtt, hwmon's temperature and fan, no submits and no processes made up)"
+run 541_pulsar_gpu_tab_runtime "Pulsar's window driven without a display from a made-up machine whose card's record the kernel's own encoder writes: the two tabs chosen by Ctrl+Tab, Ctrl+Shift+Tab and a click (a held key, a release and Tab alone choose nothing; the processes' keys do nothing on the GPU tab; the Processes tab's picture the same after a visit); the GPU tab without a card (one line), with an idle card (the first look no pair), at 37 % with 60 submits a second and 54 degrees, with two processes (the busier first, both memories' bars), a lost context, the ring left down, a record without the work part (name, memory, why no ring) and the card gone: the figures' words, the curve's columns, the bars' widths and the rows' colours as drawn; sixteen processes in the least window and the wheel; the last minute in figures (62 seconds whose first two are the extremes: the lowest, mean and highest of the last sixty, of the load, the submits, the display's run and the others' wait), drawn under the cards and whole in both languages; the words in German; amdgpu's files under a made folder read into the same model (gpu_busy_percent over time, vram and gtt, hwmon's temperature and fan, no submits and no processes made up)"
 run 455_dhcp_lease_runtime "the kernel's DHCP client built for the host, on a clock and a wire of the test's: DISCOVER and its pauses, the OFFER's REQUEST, an ACK with and without the lease's times, a router, a name server, a T1 of no seconds and a lease of one second, T1's REQUEST to the server, an ACK that extends, T2's to everyone, the lease's end, a NAK, a lease for ever, a clock that jumps, answers that are cut short or another's; the link coming up with an address held (the lease asked for anew at once, of everyone, quickly at first: an ACK, a NAK, silence); an ACK whose netmask is none"
 run 464_net_reach_runtime "what the kernel's network stack works out from its configuration, built for the host: which four bytes are a netmask (ones, then zeros: no holes, not 0.0.0.0), which addresses are everyone's (255.255.255.255, a subnet's last; none on a subnet of one or two) or a group's (224.0.0.0 and above), and the way a packet takes or what stands in it: no device, the link down, no address, no gateway; the machine itself reached without any of them"
 run 465_tcp_half_open_runtime "the kernel's table of TCP connections asked of a listener and not made yet, built for the host, on a clock of the test's: a SYN's record found again, the SYN+ACK after one and three seconds and the end after seven, the same SYN once more and another from the same port, the one that waited longest giving way to a newcomer when every record is taken, a hundred peers that never answer and one that does, a listener's records gone with it"
 run 476_boot_displays_runtime "the kernel's reading of the displays in the boot information, built for the host, on blobs written as the EFI loader writes them: none, one from a loader that knows of one, two, eight, a count beyond the room, records that are no picture's or a picture again, two cards behind a console's output without pixels; each display's words and shape; the main display by its monitor's word, by its picture, the firmware's first of those alike, and named in settings/display by number or adapter"
-run 528_smp_processors_runtime "brixOS's processors as the firmware lists them, built for the host, on MADTs written here: 1, 8, 9, 64, 255 local APICs and 256 (the 256th an x2APIC entry: left in xAPIC mode, listed in x2APIC mode), more than 256 (the rest counted), x2APIC ids beyond 255, a processor named twice, ids that name nobody, processors that are off, each once, and those of them the system may bring on later (by the FADT's version: online capable from ACPI 6.3 on, older tables every one under a hypervisor and none on a machine itself), entries too short or beyond the table; sets of 256 processors across their words; the arena divided among the processors found (4 MiB each up to eight, 512 KiB at least, at 256 processors 56 shares in the region and 199 of the frames); how many processors memory holds (they take half of what is free at most); room in the layout for 256 (the trampoline's tables, the GDT, a block and TSS a page)"
+run 528_smp_processors_runtime "brixOS's processors as the firmware lists them, built for the host, on MADTs written here: 1, 8, 9, 64, 255 local APICs and 256 (the 256th an x2APIC entry: left in xAPIC mode, listed in x2APIC mode), more than 256 (the rest counted), x2APIC ids beyond 255, a processor named twice, ids that name nobody, processors that are off, each once, and those of them the system may bring on later (by the FADT's version: online capable from ACPI 6.3 on, older tables every one under a hypervisor and none on a machine itself), entries too short or beyond the table; sets of 256 processors across their words, whether another than a given one is in it for each of the 256; the arena divided among the processors found (4 MiB each up to eight, 512 KiB at least, at 256 processors 56 shares in the region and 199 of the frames); how many processors memory holds (they take half of what is free at most); room in the layout for 256 (the trampoline's tables, the GDT, a block and TSS a page)"
+run 620_kernel_channel_send_twice_runtime "brixOS's channel_send (native/streams.mlx), built for the host: a list that names one handle twice is refused (streams.listedBefore: none before the first, another handle or another generation passes, the last of the most a message carries equal to the first refused); the kernel's descriptor table moves a descriptor out once (a second takeOut writes nothing)"
+run 621_kernel_duplicate_rights_runtime "brixOS's handle_duplicate (native/objects.mlx, files.mlx), built for the host: a read-write handle narrowed to read and wait has no write right and the descriptor table's write refuses it, the original keeps its rights; narrowed to write, to wait alone; a copy of a narrowed copy stays narrowed; rights 0 keep the original's; open's 32 bits of flags leave no right out"
+run 622_kernel_user_addresses_runtime "the addresses brixOS's kernel writes to FS base and returns to with iretq, built for the host: the user's half (process.Process.USER_LIMIT, canonical) and not above it; thread_create's start record: a thread pointer at the user's end, in the hole or the kernel's half refused, 0 and all ones taken, an entry outside the user's half refused, what it refused before still refused; the rip upcall_return, rt_sigreturn and a signal's handler return to kept in the user's half (0 outside it, a fault in user mode); upcall_set's entry and stack outside the user's half refused, as entry 0 and a stack too small are; a program's start at an ELF entry outside the user's half kept at 0"
+run 623_kernel_unmap_length_runtime "brixOS's memory_unmap (process.mlx, Process.munmap), built for the host: lengths past the user's end (one that wraps the end below the start, one whose rounding wraps to 0, all ones, a page over) refused before anything is looked at, as an address not on a page or at the end is"
+run 624_kernel_memory_object_size_runtime "brixOS's memory_object (native/timers.mlx), built for the host: 64 MiB and a byte, sizes whose rounding to pages wraps to 0, all ones answered too_large before anything is made; 0 invalid"
+run 630_kernel_linux_unlink_permission_runtime "brixOS's Linux unlink, unlinkat, rmdir, link and linkat (linux/filecalls.mlx, FileCalls.entriesChangeable), built for the host over a chunk of nodes in the test's memory: a root-owned 0755 directory refused to user 1000 (EACCES) and allowed to user 0, the caller's own directory allowed, the group's by its group bits, a read-only directory EROFS first"
+run 631_kernel_linux_kill_permission_runtime "brixOS's Linux kill (scheduler.mlx, Scheduler.sendTo), built for the host over a table of four processes with signal 0: another user's process denied (EPERM) and the sender's own user's sent, the system's user to any; a group of another user's denied; -1 without the first and the sender (denied when only others' are left, not_found when none); a pid or group nobody has not_found (ESRCH)"
+run 632_kernel_linux_recvfrom_address_runtime "brixOS's Linux sendto and recvfrom (linux/socketcalls.mlx), built for the host: SocketCalls.call takes the sixth argument (the address length, r9) and refuses another family before the process is looked at; readAddress refuses a length below sizeof(sockaddr_in) (0, 8, 15) before memory is read"
+run 633_kernel_linux_signal_restart_runtime "brixOS's Linux signals (linux/system.mlx Number.neverRestarted, linux/signals.mlx Signals.endCall), built for the host: poll, ppoll, nanosleep, clock_nanosleep and rt_sigtimedwait ended with EINTR under SA_RESTART as pause and rt_sigsuspend are; read made anew under SA_RESTART and ended without it; a thread in no call left as it is"
+run 634_kernel_linux_timespec_runtime "brixOS's Linux timespec (linux/system.mlx, System.timespecValue), built for the host: ordinary values their nanoseconds, the largest that fits itself, one more and LONG_MAX seconds (sleep infinity) forever (-1) instead of a wrapped -1 that returned at once; a negative tv_sec, a tv_nsec of 10^9 or more EINVAL"
+run 635_kernel_linux_clock_nanosleep_runtime "brixOS's Linux clock_nanosleep (linux/system.mlx, System.sleepLength), built for the host: relative times as given on either clock; TIMER_ABSTIME until that time of MONOTONIC, BOOTTIME or REALTIME, 0 when it has passed; forever kept; another clock or flag EINVAL"
+run 943_kernel_clock_told_runtime "the clock brixOS tells a program (clock.mlx, told), built for the host: a processor whose counter is behind is told what another was told already, and four threads that ask at once see it never go back"
+run 794_kernel_outside_words_overflow_runtime "words from outside the kernel (a program's, a disk's, a counter's) at 2^63 and 2^64 - 1 in the sums and products the kernel makes with them"
+run 946_kernel_card_numbers_runtime "the kernel's side of the card and numbers it does not choose, against the RX 580 as a table: sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits, every word of a stream, clocks that are apart"
+run 636_kernel_pipe_atomic_write_runtime "brixOS's pipes (pipe.mlx Pipe.writableFor, files.mlx Descriptors.write), built for the host over the kernel's pipe and descriptor tables: 3900 bytes in, a non-blocking write of 200 would_block with nothing taken and one of 196 taken whole; a full pipe writable for nothing; a write longer than PIPE_BUF takes what fits"
+run 637_kernel_linux_sigpipe_runtime "brixOS's Linux writes (linux/system.mlx, Number.raisesBrokenPipe), built for the host: write, writev and pwrite64 answering EPIPE raise SIGPIPE, sendto too unless MSG_NOSIGNAL; other results and calls none"
+run 638_kernel_linux_dup3_cloexec_runtime "brixOS's Linux dup3 (files.mlx, Descriptors.duplicateToWith), built for the host over the kernel's descriptor table: a copy made with O_CLOEXEC closed on exec and the original not, dup2 onto it again not, the copy the same pipe end"
+run 639_kernel_terminal_nonblocking_read_runtime "brixOS's terminal reads (files.mlx Descriptors.read), built for the host over a chunk of nodes in the test's memory and the kernel's terminal table: O_NONBLOCK with nothing typed would_block and no wait, blocking a wait on the terminal, O_NONBLOCK with a byte typed the byte"
+run 640_kernel_poll_terminal_wake_runtime "brixOS's poll wake for a session's terminal (files.mlx Descriptors.write), built for the host over a chunk of nodes and the kernel's terminal and pipe tables: a write to session_control moves the change count poll waits on and makes the terminal readable; a write to the terminal moves it too"
+run 641_kernel_linux_rlimit_runtime "brixOS's Linux getrlimit and prlimit64 (linux/system.mlx, System.limitOf), built for the host: RLIMIT_NOFILE the descriptor table's size (4,095; a descriptor at it refused by the table), RLIMIT_STACK and RLIMIT_AS unlimited as before"
+run 642_kernel_linux_madvise_range_runtime "brixOS's Linux mprotect and madvise (linux/system.mlx, System.memoryRangeError), built for the host: a start off a page EINVAL, ranges in the user's half to its end 0, ranges past the user's end, above it or wrapping ENOMEM"
+run 643_kernel_linux_utimensat_runtime "brixOS's Linux utimensat (linux/filecalls.mlx, FileCalls.timesKind), built for the host: NULL and UTIME_NOW (with UTIME_OMIT) now, any time of the caller's choosing given (the owner's alone), both UTIME_OMIT nothing, a tv_nsec of 10^9 or more EINVAL"
+run 650_kernel_branch_pinned_page_runtime "brixOS's process_branch (memory.mlx, Space.copiedAtBranch, the rule of shareTable), built for the host: a writable page held by more than the process (pinned for the card by gpu_memory_of) copied for the child and kept writable in the parent; one held by the process alone, read-only or copy-on-write pages shared as before"
+run 651_kernel_linux_getrandom_length_runtime "brixOS's Linux getrandom (linux/system.mlx, System.randomLength), built for the host: up to 33554431 bytes all of what is asked, above it (32 MiB, 1 GiB, all ones) 33554431, as Linux gives a call"
+run 652_kernel_vfs_attach_name_length_runtime "brixOS's tree (vfs.mlx, Vfs.attach), built for the host: names of 1, 10 and 59 bytes attached as entries, names of 0, 60, 100 and 255 bytes (ext2's and brixfs's lengths from the disk) refused with nothing written past the 64-byte entry"
+run 653_kernel_usb_mouse_descriptor_bounds_runtime "brixOS's USB mouse (hidmouse.mlx), built for the host: an ordinary mouse's descriptor read; constant fields whose size times count would wrap the report's fill to 2^64 - 8, 2^20 data fields of a bit, a field of 65 bits and a count of 4097 refused; x and y after 8000 bits of padding taken; the most padding a descriptor can say puts them far behind without a wrap, and a report is passed over there"
+run 654_kernel_ext2_file_size_bound_runtime "brixOS's ext2 (projects/brix/ext2.mlx, Ext2.sizeFits, which Ext2Volume.stub applies), built for the host: sizes up to 12 + per + per^2 + per^3 blocks fit and one byte more does not, for blocks of 1, 2 and 4 KiB; an i_size_high of 0xFFFFFFFF and 2^64-1 do not; a 4 GiB file in 1 KiB blocks does"
+run 655_kernel_tcp_initial_sequence_runtime "brixOS's TCP (net/tcp.mlx, initialSequence, RFC 6528), built for the host: for one key and four-tuple the clock in 64 ns steps; not the clock alone; another remote port, remote address, local port, local address or key another number; 32 bits"
+run 656_kernel_tcp_window_update_runtime "brixOS's TCP (net/tcp.mlx, acceptable, windowUpdate, take), built for the host with a connection made by hand: the acceptability test with and without a window and across 2^32; SND.WL1 and SND.WL2; a window of 0 from segments past and before the window, acknowledging what was never sent or what was acknowledged before not taken (the first two answered with an ACK), from the peer's next segment taken"
+run 657_kernel_tcp_zero_window_probe_runtime "brixOS's TCP (net/tcp.mlx, push and tick, RFC 1122 4.2.2.17), built for the host with a connection made by hand: bytes sent into a window of 0 arm the timer; when it runs out a probe at sndNxt - 1 with nothing moved and one retry counted; the peer's answer with the window shut sets the retries back; its window opened, the bytes go"
+run 658_kernel_gpt_partition_bound_runtime "brixOS's GPT (block.mlx, partitionFits, which probe applies), built for the host: on a disk of 1 GiB sectors 2048 to its last fit and one more does not, one sector fits, last before first does not; a last sector of 2^55 - 1 (whose end wrapped to 0), 2^55 and 2^64 - 1 does not"
+run 659_kernel_elf_segment_bounds_runtime "brixOS's ELF loading (elf.mlx, Segment.fits, which loadSegments applies, and Elf.isProgram), built for the host: a segment within a 4096-byte file fits to its last byte; offsets and sizes that wrap (0xFFFFFFFFFFFFFE00 + 0x200, 1 + 2^64 - 1) or pass the file do not; memory up to MMAP_BASE fits, past it, wrapping or from it does not; file bytes past the memory do not; program headers at an offset that wraps refused"
+run 660_kernel_archive_bounds_runtime "brixOS's boot archive (archive.mlx, Archive.at, count, file, find), built for the host over archives made here: BRIXFS02 and BRIXFS01 archives as written; another magic or version (00, 04) no files; a count of 2^40 or one record more than fit no files, the most that fit taken; records at 1 GiB, one byte past the end, packed bytes past it and an offset that wraps a file of no bytes, and find none"
+run 700_kernel_node_open_no_access_runtime "brixOS's node_open (native/nodes.mlx, openFlags, and files.mlx), built for the host: flags 0 (neither read nor write, whose read permission is not looked at) gives no read and no write right, the descriptor table keeps that and its read refuses the handle, a copy of it reads no more; read, write, both, write and append as before"
+run 701_kernel_channel_receive_directory_runtime "brixOS's channel_receive (files.mlx, Descriptors.insert after takeOut), built for the host over nodes in the test's memory and two descriptor tables: a file sent into a slot that held another path-opened file names the directory it was opened in, held once; closing it lets that directory go and leaves the old directory's other holder its count"
+run 702_kernel_duplicate_transfer_rights_runtime "brixOS's handle_duplicate, handle_duplicate_at, channel_send, process_spawn and node_map (native/objects.mlx, mayDuplicate, mayMove and mayMap), built for the host: a full handle copied with its rights, a subset or 0, not with a right it lacks, and moved; a copy narrowed to read and wait neither copied nor moved; one narrowed to read, duplicate and transfer copied with read or 0, not with write, and moved; a display's pixels mapped with the read and the write right, a file with the read right"
+run 735_kernel_shared_file_position_runtime "brixOS's descriptors copied from one open (files.mlx, Position), built for the host over the kernel's own tree: a fork's child and its parent write one log after one another, two descriptors of one process (2>&1), a launched program's and one sent in a message go on from one place; a seek seen by the others, a positioned read not; two opens a place each; a directory's listing goes on; the shared places given back"
+run 736_kernel_sticky_directory_runtime "brixOS's sticky bit (vfs.mlx, Vfs.mayTake, and names.mlx, removable and rename), built for the host over the kernel's own tree: in a 01777 directory another user's node neither renamed away nor renamed over nor removed, one's own as before; the directory's owner and the system's user take any; a directory without the bit by its write permission alone, a read-only one read_only"
+run 737_kernel_snapshot_permission_runtime "brixOS's snapshots (names.mlx, snapshot and removeSnapshot, and vfs.mlx, Vfs.cloneTree), built for the host over the kernel's own tree: a user's REMOVE_SNAPSHOT of /system or of another's tree denied with everything in it left; a snapshot of another's tree denied; one's own made with its files' owners kept (a device's node the system's user's), read, and taken out again; one's own tree in a directory one may not write denied, in a read-only one read_only"
+run 738_kernel_file_size_bound_runtime "brixOS's largest file (vfs.mlx, Vfs.MAX_SIZE), built for the host over the kernel's own tree: truncate, write and copyRange past it, at 2^62, 2^63 and where the end wraps too_large with the file as it was, a hole's copy as well; to its last byte done; Linux's truncate and ftruncate (linux/filecalls.mlx, truncateNode) EFBIG there and EINVAL for a negative length"
+run 739_kernel_rename_replace_runtime "brixOS's rename onto a name that is there (names.mlx, rename, and vfs.mlx, Vfs.replace), built for the host over the kernel's own tree: across volumes cross_volume with both files and names as they were; within one the name has the new file and the old is freed, or stays for its open handle or its other name, with no frame of memory left too; in a directory of 200 names; a directory onto an empty one, onto a full one not_empty"
+run 740_kernel_listener_node_end_runtime "brixOS's listener nodes (vfs.mlx, collect and cloneTree, with channel.mlx), built for the host over the kernel's own tree: the node's end of its channel let go when the node goes, by an unlink, a rename over it or a tree taken out, not when one of two names goes; a snapshot leaves it out, a node that never got a channel holds none"
+run 741_kernel_pipe_channel_tables_runtime "brixOS's pipes and channels (pipe.mlx, channel.mlx and files.mlx), built for the host over frames of its own: 2,000 pipes of one process and another's still made, past the users' share too_many for them and not for the system's user, every buffer back when they are closed; bytes round a buffer's end, a FIFO's one pipe while it is open; channels alike, 48 full messages through a queue of 16, no memory for a message said with nothing sent, a chain of 1,500 channels in each other's messages let go with its first end"
+run 742_kernel_disk_file_too_large_runtime "a disk's file larger than the kernel's tree can hold (vfs.mlx, blocksToLoad, files.mlx, openNode), built for the host over frames of its own: a disk's reader goes through the blocks the file has and never more than MAX_SIZE's, for blocks of 1, 2 and 4 KiB and any size an inode may say; too_large to open it to read or write, a handle that only names it given, a file of MAX_SIZE opened"
+run 725_kernel_ps2_mouse_flick_runtime "a PS/2 mouse with a wheel moved faster than a packet counts (ps2mouse.mlx, built for the host): packets with either or both overflow bits and movement bytes of every value click nothing and stay in step (ids 3 and 4), say as far as a packet goes on the count that overflowed, the wheel, and the buttons of the packet before; each byte of a slow movement's packet lost once: in step again within a packet, no button, no jump; a mouse without a wheel as before"
+run 726_ui_wheel_steps_runtime "a wheel's axis event as steps for a std.ui program (panel_input.mlx, wheelSteps): 15 pixels a notch, 1 to 20 notches in one event both ways, a shorter notch one step; fingers one step in their direction"
+run 727_compositor_still_pointer_runtime "the compositor's wheel and buttons with a pointer that rests (windows.mlx, built for the host): a turn goes to the window that opened above the one the pointer was moved over, back to the one below once the upper is gone from there, to none where there is none; a press is the upper window's, which keeps the pointer while the button is held; no motion where nothing changed"
+run 720_brix_archive_chunks_runtime "brixOS's boot archive with packed files in chunks (archive.mlx and chunks.mlx), built for the host over an archive made here: BRIXFS03 counted and read, every chunk of a packed file through its record, BRIXFS04 no files; Archive.apart no for a file whose bytes another record or the records themselves lie in, by one byte at either end, yes beside them; a table of chunks for a file of 4 GiB none and nothing packed, a byte less taken"
+run 721_kernel_elf_whole_pages_runtime "brixOS's ELF loading (elf.mlx, Segment.wholePages, which Process.loadSegments and Elf.wants apply), built for the host: the whole pages of a segment that lies in memory as in its file, none for another, one within a page or one of no bytes; what is before and after them is less than a page, for beginnings and lengths around two pages"
+run 740_kernel_handle_table_runtime "brixOS's table of handles (files.mlx, Descriptors: 4,095 slots, those from 64 on in frames), built for the host against a model of it over nodes, frames and tables in the test's memory: 60,000 calls in a random order (openNode, duplicate, duplicateToWith, close, takeOut and insert, closeOnExec, room) while frames for it come and go answer as the model does, no_memory just when a slot's frame cannot be made; branches' copies with 0 to 65 frames made just when they are enough, and every frame and every node's count back when they go; the table full, copied and closed" 13 "the table of handles is its model's, and memory that runs out leaves it as it was"
+run 728_ui_glass_over_runtime "std.ui.sidebar.glassOver: a header's translucent glass drawn after the page's rows leaves the header as if no row had been under it, pixel for pixel, dark and light; the rows below it stay"
+run 755_kernel_nvme_runtime "brixOS's NVMe driver (nvme.mlx), built for the host against a controller played by a thread: a command without an answer within its 30 s (the clock moved on) fails, its late completion is not the next one's, the controller reset before it is given more; two in a row, or one that does not stop for its reset, take the disk offline, nothing more asked; a completion of no command of ours passed over; metadata beside the blocks, blocks of 1 byte or 64 KiB and doorbells past the mapped registers refused; the shutdown: both I/O queues deleted, CC.SHN, waited for, no command after it"
+run 756_kernel_xhci_runtime "brixOS's USB driver (usb.mlx), built for the host against an xHCI controller played by a thread: a mouse brought up, read, pulled out, every page back; a command and a control transfer without an answer waited for one second, not as long as another mouse moves; Address Device and Configure Endpoint done after the driver gave up reach no page that was given back, one refused with the slot let go leaves none behind; 1023 scratchpad buffers refused, 512 not"
+run 757_kernel_restart_survivors_runtime "brixOS's first process started again (scheduler.mlx, Scheduler.freeAllButRunning), built for the host with two processors: a process with a thread on the other one is kept, one that was stopped and one whose thread process_replace ended too, and the new first process gets another thread; once that processor has left the thread the process goes"
+run 758_kernel_igb_ring_runtime "brixOS's Intel network driver (igb.mlx, Igb.transmit), built for the host with its registers and ring in memory: 15 frames taken, the 16th refused, from every place the head can be at (the tail at the head is an empty ring to the device); a frame sent makes room for one"
+run 759_kernel_msi_control_runtime "the control word that switches a device's MSI on (brixOS's pci.mlx, Pci.messageOn, built for the host): enabled with one message whatever number it was left with (1 to 128), the read-only bits as they were read"
+run 762_kernel_process_places_runtime "the places of brixOS's process table (scheduler.mlx), built for the host: how many memory adds, 240 at most; what is left of the thread table for further threads as without them; the walks' end is the highest place in use through 20,000 processes made and gone in any order, the table full, no place more, and empty again" 13 "the process table grows with memory, and a walk over it ends at the highest place in use"
+run 770_priv_rules_runtime "who may run what as whom with brixOS's priv (projects/brix/priv/rules.mlx, built for the host): a rule for a user and for a group by its members, the account's own group and the kernel's, narrowed by as and command, with and without a password; every other user, account and program refused, one spelt alike too; 17 kinds of damaged line permit nothing and are named by their number while the lines beside them hold; of the caller's variables the terminal's name and the language alone kept, and only as plain words"
+run 780_kernel_linux_group_permission_runtime "brixOS's Linux setpgid and TIOCSPGRP (linux/system.mlx, System.setGroup and putInFront), built for the host over a table of six processes: a process moves itself and its children and nobody else, user 0 too; into a group of its own or one that a process of its user's is in, an ended one's too; another user's group is EPERM there and in front of a terminal, one nobody is in EPERM and ESRCH, and the terminal keeps the front group it had"
+run 781_kernel_tree_owner_runtime "brixOS's trees and whose they are (names.mlx, vfs.mlx, channel.mlx), built for the host over nodes and frames in the test's memory: REMOVE_SNAPSHOT takes out a tree only from a directory the caller may write and only one that is all theirs; a snapshot's nodes are their originals' owners', a link's too; another user's node gets a second name only from who may read and write it; a listener's channel end goes once, with the last name, and no copy of a tree has a listener"
+run 782_priv_log_line_runtime "the line of the kernel's log that says who ran what with brixOS's priv (projects/brix/priv/line.mlx), built for the host: short ones whole; a path of 1,000 bytes shown by its start and its end with the program's name, the account and the whole outcome behind it within the kernel's 320 bytes; spaces and what cannot be printed are ? in the caller's words, which read as no outcome of their own"
+run 783_kernel_system_program_runtime "which programs are brixOS's own (system_program.mlx, Process.setProgram, channel.Peer), built for the host over the kernel's tree, process table and channels: a file in /system/programs that is user 0's alone, not a name, a path, a second name elsewhere, a link or an interpreter; a channel end says what its holder was when it took it, loses that when the holder replaces its program by another's, and a pid used again inherits nothing"
+run 785_bus_rights_runtime "what only the system's own programs have on MLXIPC (projects/desktop/ipc/policy.mlx): the desktop's services' names and the permissions notifications.manage, login.power and ipc.manage are the table's program's when it is one of the system's own, not a name's, a sandboxed app's or another system program's; the user's own rules take them away and cannot give them; a granted program has them; with the gate off all is as before; std.appid's beside and systemProgram on this process"
+run 944_notification_fate_runtime "a notification's bubble at a tick of beacon's (fate.mlx): dismissed a millisecond after the tick read the clock, it fades out from then on, and beacon goes on"
+run 949_init_durations_runtime "a service file's durations: the units, and a number of any length is the longest there is"
+run 786_compositor_lock_hotkey_runtime "the compositor's lock hotkey under keyboard-shortcuts-inhibit (windows.mlx, keyboardKey, built for the host): a window that took the hotkeys gets Super and the other hotkeys, the lock hotkey still runs the locker and does not reach the window, Super does not stay held; without an inhibitor as ever"
+run 890_card_canvas_kernels_runtime "Voyager's card canvas's kernels (projects/webkit/port/mlx/card), compiled by our Vulkan driver's shader compiler and run in the interpreter of the card's words, word for word the processor's reference: the sprite for every alpha, the quad through maps at chance with edges, masks and matrices, the blur against three boxes run"
+run 891_card_canvas_painter_runtime "Voyager's card canvas's painter over our Vulkan driver, the kernel's own calls and the model of the card: a page's tiles, scrolled, faded and changed in part, word for word the processor's, copied out and painted into the window's own pages; uploads counted, the oldest pictures let go, what reaches past a picture refused, a late card left, nothing kept once closed"
+run 892_card_canvas_memory_runtime "Voyager's card canvas and the card's memory, on the same path: a video of a new picture each frame keeps to two blocks of it, a block taken beyond them is given back, a picture larger than a block or one more than there is room for is refused for that frame alone, what is forgotten is free"
+# The kernel's code over memory of the test's own: a copy of projects/brix's
+# modules in which two things are changed, each in one place. The kernel's
+# view of physical memory (layout.mlx, KERNEL_VIRTUAL) is where a program can
+# map something, and the privileged operations (cpu.mlx's op1 and op2, a
+# SYSCALL into the boot blob: Linux would take it for one of its own) do
+# nothing: this is processor 0, a port reads as with no device there.
+kernel_memory() {
+    local test=$1 words=$2 dir=$work/kernel_memory status=0
+    if [[ ! -d $dir ]]; then
+        mkdir -p "$dir/tests" "$dir/projects/brix"
+        cp -r projects/brix/kernel projects/brix/registers "$dir/projects/brix/"
+        cp projects/brix/*.mlx "$dir/projects/brix/"
+        # (The records the kernel shares with std, by their path.)
+        mkdir -p "$dir/std/bootstrap/os"
+        cp std/bootstrap/os/*.mlx "$dir/std/bootstrap/os/"
+        sed -i 's/^    pub const KERNEL_VIRTUAL: usize = 0xFFFF800000000000$/    pub const KERNEL_VIRTUAL: usize = 0x100000000000/' "$dir/projects/brix/layout.mlx"
+        sed -i -e 's/^extern("syscall") fn op1(number: usize, a1: usize) -> isize {}$/fn op1(number: usize, a1: usize) -> isize { return if number == layout.Op.CPU_ID { 0 } else { 0xFF } }/' \
+            -e 's/^extern("syscall") fn op2(number: usize, a1: usize, a2: usize) -> isize {}$/fn op2(number: usize, a1: usize, a2: usize) -> isize { return 0 }/' "$dir/projects/brix/kernel/cpu.mlx"
+    fi
+    if ! grep -q 'KERNEL_VIRTUAL: usize = 0x100000000000$' "$dir/projects/brix/layout.mlx" || grep -q '^extern("syscall")' "$dir/projects/brix/kernel/cpu.mlx"; then
+        echo "FAIL $test: layout.mlx or cpu.mlx is written another way than kernel_memory (tests/run_std_modules.sh) expects"
+        failures=$((failures + 1))
+        return
+    fi
+    cp "tests/$test.mlx" "$dir/tests/"
+    if ! "$compiler" --quiet "$dir/tests/$test.mlx" -o "$work/$test"; then
+        echo "FAIL $test did not compile"
+        failures=$((failures + 1))
+        return
+    fi
+    "$work/$test" || status=$?
+    if [[ $status -eq 13 ]]; then
+        echo "ok   $test: $words"
+    else
+        echo "FAIL $test: check $status failed"
+        failures=$((failures + 1))
+    fi
+}
+kernel_memory 722_kernel_archive_store_runtime "the kernel's store of packed files (projects/brix/kernel/archive.mlx, Store) over its own frames (memory.mlx), real threads as four processors: every chunk's bytes, a chunk with a flipped byte, tables and sizes that lie, two records of the same bytes, memory out, claims left lying and taken back, chunks made by a claim and a fetch at once while other programs write over what came back; every frame accounted for, none free twice"
+kernel_memory 723_kernel_vfs_packed_files_runtime "the kernel's file tree (projects/brix/kernel/vfs.mlx) over an archive with damaged packed files: reads, copies, writes and cuts at a damaged chunk are io_error and change nothing, what lies before it is had, memory out is no_space, a write makes pages of the file's own"
 run 477_displays_fit_runtime "std.displays on ordinary memory: where a picture lies on a display of another size and shape (bars above and below or beside it, the wide monitor's picture on a 4:3 display, pixels that are not square), a plain colour as itself and black bars at any sizes, the frame's own size, half and twice, red-first displays, frames at chance against the mean in whole numbers; after changes named the display is what the whole frame gives and no more was written than changed, also brought in slices; seven displays at most, none the frame is too large for"
 run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it; a size asked for at any rate is the monitor's own mode of it, an unlisted size at a rate is none; a list of an EDID that names every kind of timing made with less than 64 KiB of the value arena"
 run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path; the plan made from what the card runs at the change, not from what was read after the last one"
-run 489_display_modes_runtime "the modes a display's monitor offers and a mode changed while the system runs, built for the host: the user's monitor's first block (its own 3840x1080 timing as the machine's log gives it) and what a link's limit says of it; established timings by their bits, those of the third kind, standard timings by their codes with the standards' numbers, a code without a timing, reduced blanking for a monitor that takes it; an extension's video codes beside a timing written out, interlaced and pixel-doubled ones, a code beyond the table, a mode named twice kept once, the largest first; no EDID and one that does not add up; every request against a driver and a clock that are tables: asked for and pending, confirmed and kept, the clock running out (taken back by the kernel, once), taken back by hand, a second request while one is pending, nothing pending, a mode the display lacks, a size of a driver that makes any, a mode refused with nothing written, a change that fails with the mode before back or not, a way back that fails, a remembered mode set at boot and forgotten, the modes listed anew when the monitor says more of itself; the records byte for byte; the remembered file's text and what a boot does with it"
-run 490_gpu_mode_change_runtime "a Radeon's TMDS output given another mode while the system runs, built for the host, against a card that is a table and a ROM whose tables write down what they were told: the modes judged without a write (one that fits, the one that runs, another rate of its size, more than the output carries, less than it sends); from the monitor's own mode to 1920x1080 write for write and table run for table run what a boot's mode set does for that timing, every other processor held before the first write and let go after the last; back by the timing read from the controller's words, the picture at the aperture's start (two places in turn, not further up each time); a mode the output does not carry, a card without its ROM and an output that is not TMDS refused with nothing written and nobody held; a failure at every table's run in turn and at writes that do not hold with the mode before back, one not known to be back said as that; the user's machine as it is, the monitor's HDMI block not read: HDMI signalling for its own mode, DVI for 1920x1080, and back; held and let go alike on every path"
 run 491_desktop_mode_change_runtime "the desktop laid out anew when the display's mode changes while the compositor runs, on the host: where a window goes in a work area that changed (the room beside it shared out as before, one off the new screen brought inside, one larger than it made its size, there and back where it was); the top bar and the dock, a maximized, a fullscreen, a snapped, two tiled, a floating, a too large and a minimized window from 1024x768 to 800x600, to 3840x1080 and back; the question whether to keep the mode: its card and buttons on small and large screens, its seconds, its words in English and German, Enter, Escape, other keys held, a click on each button and elsewhere, drawn dimming the screen with Keep in the accent"
 run 535_compositor_key_repeat_runtime "the compositor's keyboard as brixOS's backend feeds it: a held key's press again (a PS/2 keyboard's typematic repeat) goes to no one; with the de-ru keymap and without one, Shift, Control, Alt and AltGr held past the repeat's delay let go at their one release, Caps Lock held so locks once and unlocks at its next press, a letter's repeats and its press after the release; without a keymap Right Alt holds Alt (Mod1) and of two keys holding the same modifier one let go leaves it held"
 run 536_ui_keyboard_keys_runtime "std.ui's keyboard: what each key holds by the keymap the compositor sent, in the group in use: Right Alt the third level on a German keymap and Alt where the keymap makes it Alt_R in Mod1 (US), both in a keymap of two layouts (us,de) by the group, Caps Lock Lock and Control under ctrl:nocaps, Menu Super under altwin:menu_win, without a keymap (and after one std.xkb cannot read) what the keys' names say; the keymap's state fresh after reading them"
@@ -399,10 +991,42 @@ run 513_gpu_dp_fallback_runtime "a DisplayPort training that fails falling back 
 run 514_gpu_dp_adapter_runtime "the clock source after the clock's table, a passive adapter on a DisplayPort connector, the short pulse's bytes and a move between DisplayPort outputs, built for the host, against the user's whole card as a table: a table that leaves the controller on the PLL or on the DTO switched as dce_crtc_switch_to_clk_src does, there and on the way back, said, nothing written when the table switched it; a passive adapter to HDMI on a DisplayPort connector the firmware did not start, at boot and while brixOS runs (found over its DDC line as drm_dp_dual_mode_detect finds it, its EDID there, TMDS through the DIG with the connector's kind in the transmitter's blocks, within the adapter's clock), a type 1 adapter of 165 MHz, one to DVI without registers, a type 2 one to DVI (no HDMI through it), an active converter (said, not driven); a short pulse read at 2002h for a DisplayPort 1.4 monitor and at 200h below; a move from DisplayPort to DisplayPort while brixOS runs (the controller reset, the early blanking after the training and before the stream); an adapter that answers at its second read, one whose HDMI ID has no end mark, a clock register of FFh, the firmware's own picture through an adapter (its mode within the adapter's clock), a mode taken back on an adapter's output, the adapter there pulled and put back, a DisplayPort monitor that answers late, a 1.4 monitor's lanes 2 and 3 lost and its channel silent, a move from DisplayPort to a type 1 adapter"
 run 423_h265_stream_runtime "H.265 parameter sets into the Vulkan video structures, every picture of a 64x64 stream with B frames and a CRA picture, the reference picture sets' current lists as slots, the output order, a random access from the CRA picture, a cut SPS refused"
 run 424_h265_cpu_decode_runtime "a 64x64 H.265 Main 10 stream (weighted B frames, AMP, transform skip, SAO, wavefronts) decoded on the CPU by std.h265.decode: every picture in output order with the planes' CRC-32 the reference decoding's, 8-bit planes rounded; the same on a pool of three threads"
+run 675_h265_sps_range_runtime "H.265 SPSs with conformance windows, latency, scaling lists and reference picture sets near 2^31 refused or kept in range; those in range read right"
+run 677_h265_slice_header_range_runtime "std.h265.decode's slice QP delta, chroma QP and deblocking offsets and prediction weights near 2^31 refused without a trap; weights at the ends of their range derived as the standard does"
+run 936_video_header_limits_runtime "H.264 and H.265 parameter sets, slice headers, coefficients and vectors past their ranges, 2^31 and 2^32 - 2 among them, refused; the last values that are allowed taken"
 run 425_vp9_header_runtime "a 48x32 VP9 stream's uncompressed headers (profile, depth, subsampling, size, frame types, references and their slots, refresh flags, the compressed header's place), a superframe's index split, a broken frame marker refused"
 run 417_aac_decode_runtime "AAC-LC decoded from an MP4 and an ADTS stream, each within 15 dB of the WAV it was encoded from; damaged blocks refused; reset"
+run 670_aac_fill_element_runtime "an AAC fill element of 14 bytes (count 15, esc_count 0) skipped without a trap"
+run 676_aac_mid_side_groups_runtime "AAC M/S flags of a short-window channel pair kept per group where the stereo decoding reads them"
+run 935_aac_cut_sections_runtime "AAC blocks cut at every length of their section data refused, none read for ever"
 run 416_mp4_demux_runtime "MP4 files read: a plain file's sample tables (chunks, composition offsets, sync samples, an edit list, seeking), fragments (trex defaults, tfdt, trun flags, one without tfdt), avcC parameter sets and Annex B, AudioSpecificConfig, a fragment cut short, damage"
 run 512_zero_data_runtime "a linked program's globals that start zero (undefined, zeros, structs and arrays of them, null, false, 0.0, vectors aligned to 16, a 4 MiB array) in its .bss, in memory only: the file smaller than they are, p_memsz past p_filesz over them, a .bss of no bits, every byte zero at the start, the globals with a value beside them in .data and kept"
+# Inline assembly (its errors, and 907 with its shared object and plugins:
+# tests/run_inline_assembly.sh).
+run 900_asm_operands_runtime "@asm's operands: every class, width and place, operands that change places, one result and a struct of them, constants"
+run 901_asm_saved_registers_runtime "values alive around an @asm that uses each register in turn, by every class and by clobber, in functions with more values than registers"
+run 902_asm_encoder_state_runtime "what the back end holds of rax, an xmm register, the flags and a stack slot is not believed after an @asm"
+run 903_asm_barrier_runtime "an @asm sees what was stored before it, what is loaded after it is loaded anew; two equal ones run twice, one whose result nobody reads runs"
+run 904_asm_escape_runtime "a local whose address an @asm keeps outlives its function, one it only reads or writes through stays in the frame"
+run 905_asm_copies_runtime "an @asm with labels in inline functions, generic instances, a defer on two ways out and a loop"
+run 906_asm_symbols_runtime "@asm's symbol: constants, variables, addends, an instruction with bytes behind the address, functions called"
+run 908_asm_arena_runtime "an @asm that takes r14 and r15: the value arena and the thread-local variables afterwards, on four threads"
+run 909_asm_arena_signal_runtime "signals in the middle of an @asm that has taken r14 and r15: the handlers have the thread's arena and variables"
+run 910_asm_crash_line_runtime "a crash inside an @asm: std.crash names the function, the line of the text and the callers"
+run 911_asm_align_runtime "@asm's .balign to 16, 32 and 64, and the alignment of the constants symbol names"
+run 912_asm_encodings_runtime "@asm's assembler: two instructions of every form with the bytes GNU as makes of them, texts of several parts, their references and lines"
+run 913_asm_both_assemblers_runtime "@asm's assembler and mlx-cc's make the same bytes of what both know"
+run 914_asm_refusals_runtime "what @asm's assembler refuses, each with its message, its help and its place"
+run 915_asm_effects_runtime "what @asm's assembler reads out of a text: registers written, stack, addresses kept, and what is wrong with it"
+run 916_asm_threads_runtime "four threads assemble the same texts at once and get the same answers"
+run 917_asm_upper_halves_runtime "a vzeroupper after an @asm that leaves ymm's upper halves in use, none after any other"
+run 918_asm_narrow_results_runtime "@asm's results of 8, 16 and 32 bits with dirt above them, and every condition of a flag"
+run 919_asm_frames_runtime "@asm in frames of every kind: rsp a multiple of 16 in a thread, a handler, a recursion; twelve operands in a large frame"
+run 920_asm_macros_runtime "@asm's macros: .macro, .rept, .irp, .set and .if make what they stand for, written out"
+run 921_asm_page_runtime "the examples of docs/reference/assembly.md and of the specification, run"
+run 922_asm_vector_results_runtime "results of an @asm in several vector registers at once"
+run 923_asm_numbers_runtime "the numbers of an @asm's text, from -2^63 to 2^64 - 1: constants of u64, comparisons, quotients"
+run 924_asm_instances_runtime "the instances of a generic function with an @asm, and what a text may lean on around it"
 # The conformance suite is fetched and built outside this runner (its
 # sources are not in the repository): without its results the two are
 # skipped, as tests/run_vulkan.sh skips what needs lavapipe.

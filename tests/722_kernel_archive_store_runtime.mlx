@@ -1,0 +1,552 @@
+// The kernel's store of packed files (projects/brix/kernel/archive.mlx,
+// Store) over the kernel's own frames (memory.mlx, Frames), on the host:
+// real threads are the processors, a lock is the kernel's. The kernel
+// sees physical memory at Memory.KERNEL_VIRTUAL, the upper half, where no
+// program has any: tests/run_std_modules.sh builds this test in a copy of
+// the sources whose KERNEL_VIRTUAL is 0x100000000000 (nothing else is
+// changed), and the test maps its "physical memory" there. 16 MiB from
+// Memory.FREE on, an archive at its start as brix-image puts a large one.
+//
+// 1. One processor: every chunk of a file unpacked is the file's bytes;
+//    the pages its chunks were packed in come back, as many as lie wholly
+//    in them (small chunks share a page: it comes back with the last);
+//    the free frames are what was free, less what the store holds, plus
+//    those, and none is free twice.
+// 2. An archive that lies: a chunk with a flipped byte, a table's word
+//    past the end, chunks that overlap (a table that goes back), a file
+//    said to be larger and smaller than its chunks unpack to, one of
+//    4 GiB, one whose bytes lie past the archive's end: each is DAMAGED,
+//    again when it is asked again, its other chunks are read where it has
+//    any, no frame is lost. Two records of the same bytes: both read,
+//    nothing given back.
+// 3. Memory out: NO_MEMORY by either way (fetch, claim), no frame lost;
+//    with memory, READY.
+// 4. Four processors, ROUNDS times over a fresh archive: at the same
+//    chunks by claim (unpacked with the lock let go) and by fetch (with
+//    it held), claims that are left lying as by a processor that halts,
+//    and programs that take frames, write over them and give them back.
+//    Every byte is right, every chunk is unpacked once, no claim is left,
+//    the free frames add up as in 1.
+// Exits 13.
+const std = @import("std")
+const threads = @import("std.thread")
+const layout = @import("../projects/brix/layout.mlx")
+const chunks = @import("../projects/brix/chunks.mlx")
+const archive = @import("../projects/brix/kernel/archive.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const Bytes = @import("../projects/brix/kernel/bytes.mlx").Bytes
+const Chunk = archive.Chunk
+const Page = memory.Page
+const linux = std.os.linux
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+const VIEW: usize = 0x100000000000
+const END: usize = 160 * 1024 * 1024
+const ROOM: usize = 6 * 1024 * 1024
+const RECORD: usize = archive.Archive.NAME_CAPACITY + 24
+const CHUNKS: usize = 14
+const SIZE: usize = (CHUNKS - 1) * chunks.CHUNK + 5000
+const ROUNDS: usize = 12
+const WORKERS: usize = 4
+const FRAMES: usize = END / Page.SIZE
+
+// The files.
+const GOOD: usize = 0
+const FLIPPED: usize = 1
+const TWICE: usize = 2
+const AGAIN: usize = 3
+const FAR_WORD: usize = 4
+const OVERLAP: usize = 5
+const LARGER: usize = 6
+const SMALLER: usize = 7
+const HUGE: usize = 8
+const PAST: usize = 9
+const FILES: usize = 10
+
+var plain: [SIZE]u8 = undefined
+var image: [ROOM]u8 = undefined
+var filled: usize = 0
+var seen: [FRAMES]u8 = undefined
+
+fn at(bytes: [*]u8, offset: usize) -> [*]u8 { return unsafe { @ptrFromInt([*]u8, @intFromPtr(bytes) + offset) } }
+
+fn record(index: usize, offset: usize, length: usize, deflated: usize) -> void {
+    const place = 16 + index * RECORD
+    image[place] = @intCast(u8, 97 + index)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY, offset)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 8, length)
+    Bytes.write64(&image, place + archive.Archive.NAME_CAPACITY + 16, deflated)
+}
+
+// The first `size` bytes of `plain` packed at the next page of the image:
+// where; 0 when they do not fit.
+var packedBytes: usize = 0
+fn put(size: usize) -> usize {
+    const offset = Page.up(filled)
+    packedBytes = chunks.pack(&plain, size, at(&image, offset), ROOM - offset, 6, std.heap.allocator())
+    if packedBytes == 0 { return 0 }
+    filled = offset + packedBytes
+    return offset
+}
+
+fn makeImage() -> bool {
+    // Chunks that pack to 130 KB and more, and some (4 to 8) to a few
+    // hundred bytes: those share a page.
+    var state: usize = 88172645463325252
+    var k: usize = 0
+    while k < SIZE {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        const chunk = k / chunks.CHUNK
+        plain[k] = if chunk >= 4 && chunk <= 8 { @intCast(u8, chunk + (k & 1)) } else { @intCast(u8, (state >> 20) & (if chunk % 2 == 0 { 0x0F } else { 0x1F })) }
+        k += 1
+    }
+    Bytes.fill(&image, ROOM, 0)
+    const magic = "BRIXFS03"
+    k = 0
+    while k < 8 {
+        image[k] = magic[k]
+        k += 1
+    }
+    Bytes.write64(&image, 8, FILES)
+    filled = 16 + FILES * RECORD
+    const good = put(SIZE)
+    if good == 0 { return false }
+    record(GOOD, good, SIZE, packedBytes)
+    const small = 3 * chunks.CHUNK + 77
+    var offset = put(small)
+    if offset == 0 { return false }
+    record(FLIPPED, offset, small, packedBytes)
+    const flip = offset + chunks.start(at(&image, offset), small, 1) + 9000
+    image[flip] = image[flip] ^ 0x10
+    offset = put(small)
+    if offset == 0 { return false }
+    record(TWICE, offset, small, packedBytes)
+    record(AGAIN, offset, small, packedBytes)
+    const two = chunks.CHUNK + 4097
+    offset = put(two)
+    if offset == 0 { return false }
+    record(FAR_WORD, offset, two, packedBytes)
+    Bytes.write32(at(&image, offset), 0, 0x7FFFFFFF)
+    offset = put(small)
+    if offset == 0 { return false }
+    record(OVERLAP, offset, small, packedBytes)
+    Bytes.write32(at(&image, offset), 4, chunks.end(at(&image, offset), 0) - 100)
+    // (The same count of chunks, so that the table is one.)
+    offset = put(two)
+    if offset == 0 { return false }
+    record(LARGER, offset, two + 1, packedBytes)
+    offset = put(two)
+    if offset == 0 { return false }
+    record(SMALLER, offset, two - 1, packedBytes)
+    offset = put(two)
+    if offset == 0 { return false }
+    record(HUGE, offset, 0x100000000, packedBytes)
+    record(PAST, filled - 10, two, packedBytes)
+    return true
+}
+
+// The machine's start: the archive's bytes at Memory.FREE, the frames
+// and the store made anew.
+fn boot() -> void {
+    Bytes.copy(Bytes.pointer(layout.Memory.virtual(layout.Memory.FREE)), &image, Page.up(filled))
+    const info = Bytes.pointer(layout.Blob.virtual(layout.Blob.BOOT_INFO))
+    Bytes.write64(info, layout.Info.ARCHIVE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.ARCHIVE_SIZE, filled)
+    Bytes.write64(info, layout.Info.FREE_PHYS, layout.Memory.FREE)
+    Bytes.write64(info, layout.Info.MBI, 0)
+    memory.allFrames().init()
+    archive.files().init()
+}
+
+// Whether what the store has of chunk `chunk` of `file` is what was
+// packed (the rest of the last page zero).
+fn right(file: usize, size: usize, chunk: usize) -> bool {
+    const length = chunks.chunkSize(size, chunk)
+    var done: usize = 0
+    while done < Page.up(length) {
+        const page = archive.files().page(file, (chunk * chunks.CHUNK + done) / Page.SIZE)
+        if page == 0 { return false }
+        const bytes = Bytes.pointer(layout.Memory.virtual(page))
+        var k: usize = 0
+        while k < Page.SIZE {
+            const wanted = if done + k < length { plain[chunk * chunks.CHUNK + done + k] } else { 0 }
+            if bytes[k] != wanted { return false }
+            k += 1
+        }
+        done += Page.SIZE
+    }
+    return true
+}
+
+// The pages wholly in the stored bytes of a file at `offset`, but for
+// its table's.
+fn whole(size: usize, deflated: usize) -> usize {
+    return (Page.down(deflated) - Page.up(chunks.tableSize(size))) / Page.SIZE
+}
+
+// Whether the list of free frames names each once, none that is held,
+// as many as are counted.
+fn listGood() -> bool {
+    const frames = memory.allFrames()
+    var k: usize = 0
+    while k < FRAMES {
+        seen[k] = 0
+        k += 1
+    }
+    var count: usize = 0
+    var frame = frames.*.freeList
+    while frame != 0 {
+        if frame % Page.SIZE != 0 || frame >= END || seen[frame / Page.SIZE] != 0 || frames.holderCount(frame) != 0 { return false }
+        seen[frame / Page.SIZE] = 1
+        count += 1
+        frame = Bytes.read64(Bytes.pointer(layout.Memory.virtual(frame)), 0)
+    }
+    return count == frames.*.freeCount
+}
+
+fn free() -> usize { return memory.allFrames().freeBytes() / Page.SIZE }
+
+fn pagesOf(size: usize) -> usize { return Page.up(size) / Page.SIZE }
+
+fn deflatedOf(file: usize) -> usize { return archive.Archive.boot().file(file).deflated }
+
+fn one() -> u8 {
+    boot()
+    const store = archive.files()
+    const before = free()
+    var k: usize = 0
+    while k < CHUNKS {
+        // (From the middle on, then the first half: pages two chunks
+        // share come back whichever is unpacked last.)
+        const chunk = (k + 6) % CHUNKS
+        if store.state(GOOD, chunk) != Chunk.MISSING || store.fetch(GOOD, chunk) != Chunk.READY { return 20 }
+        if !right(GOOD, SIZE, chunk) { return 21 }
+        k += 1
+    }
+    k = 0
+    while k < CHUNKS {
+        if store.fetch(GOOD, k) != Chunk.READY || !right(GOOD, SIZE, k) { return 22 }
+        k += 1
+    }
+    if store.*.freedPages != whole(SIZE, deflatedOf(GOOD)) || store.*.freedPages == 0 { return 23 }
+    // (A directory frame and one of page numbers.)
+    if free() != before - pagesOf(SIZE) - 2 + store.*.freedPages { return 24 }
+    if store.*.unpackedChunks != CHUNKS || store.*.say != archive.Say.NOTHING { return 25 }
+    if !listGood() { return 26 }
+    return 0
+}
+
+// The processor `id`'s way out of the kernel, the lock held throughout.
+fn wayOut(id: usize) -> void {
+    const store = archive.files()
+    if store.begin(id) {
+        store.unpackFor(id)
+        store.publishFor(id)
+    }
+}
+
+fn lies() -> u8 {
+    boot()
+    const store = archive.files()
+    const small = 3 * chunks.CHUNK + 77
+    var before = free()
+    var k: usize = 0
+    while k < 4 {
+        const wanted = if k == 1 { Chunk.DAMAGED } else { Chunk.READY }
+        if store.fetch(FLIPPED, k) != wanted || store.state(FLIPPED, k) != wanted { return 30 }
+        if k != 1 && !right(FLIPPED, small, k) { return 31 }
+        if k == 1 && (store.*.say != archive.Say.CHUNK || store.*.sayFile != FLIPPED || store.*.sayChunk != 1) { return 32 }
+        k += 1
+    }
+    if store.fetch(FLIPPED, 1) != Chunk.DAMAGED || store.claim(FLIPPED, 1, 0) != Chunk.DAMAGED || store.page(FLIPPED, archive.PAGES) != 0 { return 33 }
+    if !store.damaged(FLIPPED) || store.damaged(GOOD) { return 34 }
+    // (The damaged chunk's packed pages stay.)
+    if store.*.freedPages == 0 || store.*.freedPages >= whole(small, deflatedOf(FLIPPED)) { return 35 }
+    if free() != before - pagesOf(small) + archive.PAGES - 2 + store.*.freedPages || !listGood() { return 36 }
+
+    // No table: nothing is tried, by either way; one word in the log.
+    before = free()
+    const none = [6]usize{ FAR_WORD, OVERLAP, HUGE, PAST, FILES, 999 }
+    k = 0
+    while k < 6 {
+        store.*.say = archive.Say.NOTHING
+        if store.fetch(none[k], 0) != Chunk.DAMAGED || store.claim(none[k], 1, 0) != Chunk.DAMAGED { return 37 }
+        if none[k] < FILES && (store.*.say != archive.Say.TABLE || store.*.sayFile != none[k]) { return 38 }
+        if !store.damaged(none[k]) || store.*.claims != 0 { return 39 }
+        k += 1
+    }
+    if free() != before { return 40 }
+
+    // A size that is not the chunks': the last chunk is damaged (by a
+    // claim as by a fetch), the first is read.
+    k = LARGER
+    while k <= SMALLER {
+        if store.claim(k, 1, 2) != Chunk.CLAIMED { return 41 }
+        wayOut(2)
+        if store.claim(k, 1, 2) != Chunk.DAMAGED || store.fetch(k, 1) != Chunk.DAMAGED || store.fetch(k, 0) != Chunk.READY { return 42 }
+        if !right(k, chunks.CHUNK, 0) || store.*.claims != 0 { return 43 }
+        k += 1
+    }
+    if !listGood() { return 44 }
+
+    // Two records of the same bytes.
+    const freed = store.*.freedPages
+    k = 0
+    while k < 4 {
+        if store.fetch(TWICE, k) != Chunk.READY || !right(TWICE, small, k) { return 45 }
+        k += 1
+    }
+    // (What was free is written over, as programs do.)
+    while memory.allFrames().*.freeCount > 0 { Bytes.fill(Bytes.pointer(layout.Memory.virtual(memory.allFrames().allocateUnzeroed())), Page.SIZE, 0xA5) }
+    k = 0
+    while k < 4 {
+        if store.fetch(AGAIN, k) != Chunk.READY || !right(AGAIN, small, k) || !right(TWICE, small, k) { return 46 }
+        k += 1
+    }
+    if store.*.freedPages != freed { return 47 }
+    return 0
+}
+
+fn out() -> u8 {
+    boot()
+    const store = archive.files()
+    const frames = memory.allFrames()
+    // The tables of the file are made, then all but 40 frames are held.
+    if store.fetch(GOOD, 5) != Chunk.READY { return 50 }
+    var held: usize = 0
+    while free() > 40 {
+        const frame = frames.allocateUnzeroed()
+        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
+        held = frame
+    }
+    var k: usize = 0
+    while k < 3 {
+        store.*.say = archive.Say.NOTHING
+        if store.fetch(GOOD, k) != Chunk.NO_MEMORY || store.*.say != archive.Say.MEMORY { return 51 }
+        if store.claim(GOOD, k, 1) != Chunk.NO_MEMORY || store.*.claims != 0 || store.begin(1) { return 52 }
+        if free() != 40 || store.state(GOOD, k) != Chunk.MISSING { return 53 }
+        k += 1
+    }
+    // No frame at all: not even a table.
+    while free() > 0 {
+        const frame = frames.allocateUnzeroed()
+        Bytes.write64(Bytes.pointer(layout.Memory.virtual(frame)), 0, held)
+        held = frame
+    }
+    if store.fetch(FLIPPED, 0) != Chunk.NO_MEMORY || store.claim(FLIPPED, 0, 1) != Chunk.NO_MEMORY { return 54 }
+    while held != 0 {
+        const next = Bytes.read64(Bytes.pointer(layout.Memory.virtual(held)), 0)
+        frames.free(held)
+        held = next
+    }
+    if store.claim(GOOD, 0, 1) != Chunk.CLAIMED { return 55 }
+    wayOut(1)
+    if !right(GOOD, SIZE, 0) || store.fetch(GOOD, 1) != Chunk.READY || !right(GOOD, SIZE, 1) || !listGood() { return 56 }
+
+    // A claim its processor never began is taken back by the next that
+    // claims, whichever chunk that wants: its frames are free again.
+    const before = free()
+    if store.claim(GOOD, 9, 0) != Chunk.CLAIMED || store.*.claims != 1 { return 57 }
+    if store.claim(GOOD, 10, 1) != Chunk.CLAIMED || store.*.claims != 1 || store.begin(0) { return 58 }
+    if free() != before - archive.PAGES { return 59 }
+    // One that began is not: BUSY for the same chunk; and when a fetch
+    // makes the chunk meanwhile, the claim's frames go back.
+    if !store.begin(1) || store.claim(GOOD, 10, 0) != Chunk.BUSY || store.*.claims != 1 { return 60 }
+    if store.fetch(GOOD, 10) != Chunk.READY { return 61 }
+    const made = store.page(GOOD, 10 * archive.PAGES)
+    store.unpackFor(1)
+    store.publishFor(1)
+    if store.*.claims != 0 || store.page(GOOD, 10 * archive.PAGES) != made || !right(GOOD, SIZE, 10) || !listGood() { return 62 }
+    return 0
+}
+
+// ---- four processors ----
+
+var lockWord: u32 = 0
+var go: u32 = 0
+var wrong: usize = 0
+var busy: usize = 0
+var left: usize = 0
+
+fn lock() -> void {
+    while !@cmpxchgStrong(u32, &lockWord, 0, 1, acquire, monotonic).0 { _ = unsafe { linux.syscall0(24) } }
+}
+
+fn unlock() -> void { @atomicStore(u32, &lockWord, 0, release) }
+
+fn bad(what: usize) -> void { _ = @atomicRmw(usize, &wrong, or, what, seq_cst) }
+
+const SMALL: usize = 3 * chunks.CHUNK + 77
+
+fn sizeOf(file: usize) -> usize { return if file == GOOD { SIZE } else { SMALL } }
+
+// One processor: what trap.mlx does around the calls, over and over.
+fn processor(id: usize) -> void {
+    const store = archive.files()
+    const frames = memory.allFrames()
+    while @atomicLoad(u32, &go, acquire) == 0 {}
+    var random = 0x9E3779B97F4A7C15 *% (id + 1) +% @cycles()
+    var mine: [24]usize = undefined
+    var have: usize = 0
+    var turn: usize = 0
+    while turn < 160 {
+        random = random ^ (random << 13)
+        random = random ^ (random >> 7)
+        random = random ^ (random << 17)
+        const pick = (random >> 8) % 8
+        const file = if pick < 5 { GOOD } else if pick == 5 { FLIPPED } else if pick == 6 { TWICE } else { AGAIN }
+        // (All go through the chunks in the same order, a little apart:
+        // they are at the same ones.)
+        const chunk = if (random >> 16) % 4 == 0 { (random >> 24) % chunks.count(sizeOf(file)) } else { turn / 11 % chunks.count(sizeOf(file)) }
+        const damaged = file == FLIPPED && chunk == 1
+        lock()
+        const way = (random >> 40) % 8
+        if way < 2 {
+            if store.fetch(file, chunk) != (if damaged { Chunk.DAMAGED } else { Chunk.READY }) { bad(1) }
+            unlock()
+        } else if way == 2 {
+            // The thread that asks ends, the processor halts: the claim
+            // lies there (or the processor comes back to it later).
+            if store.claim(file, chunk, id) == Chunk.CLAIMED { left += 1 }
+            unlock()
+        } else {
+            var tries: usize = 0
+            while true {
+                const got = store.claim(file, chunk, id)
+                if got == Chunk.READY || got == Chunk.DAMAGED {
+                    if (got == Chunk.DAMAGED) != damaged { bad(2) }
+                    break
+                }
+                if got != Chunk.CLAIMED && got != Chunk.BUSY {
+                    bad(4)
+                    break
+                }
+                if got == Chunk.BUSY { busy += 1 }
+                if store.begin(id) {
+                    unlock()
+                    store.unpackFor(id)
+                    lock()
+                    store.publishFor(id)
+                } else {
+                    unlock()
+                    _ = unsafe { linux.syscall0(24) }
+                    lock()
+                }
+                tries += 1
+                if tries > 1000000 {
+                    bad(8)
+                    break
+                }
+            }
+            unlock()
+        }
+        // What is there stays, read without the lock (a mapping's reader).
+        if !damaged && store.state(file, chunk) == Chunk.READY && !right(file, sizeOf(file), chunk) { bad(16) }
+        // A program: frames taken, written over and given back.
+        lock()
+        while have > 0 {
+            have -= 1
+            frames.free(mine[have])
+        }
+        while have < mine.length {
+            mine[have] = frames.allocateUnzeroed()
+            if mine[have] == 0 { break }
+            have += 1
+        }
+        unlock()
+        var k: usize = 0
+        while k < have {
+            Bytes.fill(Bytes.pointer(layout.Memory.virtual(mine[k])), Page.SIZE, 0x5A)
+            k += 1
+        }
+        turn += 1
+    }
+    lock()
+    while have > 0 {
+        have -= 1
+        frames.free(mine[have])
+    }
+    // (The claim it may have left lying.)
+    if store.begin(id) {
+        unlock()
+        store.unpackFor(id)
+        lock()
+        store.publishFor(id)
+    }
+    unlock()
+}
+
+fn together() -> u8 {
+    const store = archive.files()
+    var round: usize = 0
+    while round < ROUNDS {
+        boot()
+        const before = free()
+        @atomicStore(u32, &go, 0, release)
+        var made: [WORKERS]threads.RawThread = undefined
+        var k: usize = 0
+        while k < WORKERS {
+            if unsafe { threads.spawnRawInto(threads.Start.default(processor, k), &made[k]) } != threads.Spawned.started { return 70 }
+            k += 1
+        }
+        @atomicStore(u32, &go, 1, release)
+        k = 0
+        while k < WORKERS {
+            made[k].join()
+            k += 1
+        }
+        if wrong != 0 { return @intCast(u8, 80 + wrong) }
+        if store.*.claims != 0 { return 71 }
+        // Every chunk now (the ones nobody came to), then the sum.
+        var chunksMade: usize = 0
+        var pagesHeld: usize = 0
+        var file: usize = 0
+        while file <= AGAIN {
+            k = 0
+            while k < chunks.count(sizeOf(file)) {
+                const damaged = file == FLIPPED && k == 1
+                if store.fetch(file, k) != (if damaged { Chunk.DAMAGED } else { Chunk.READY }) { return 72 }
+                if !damaged {
+                    if !right(file, sizeOf(file), k) { return 73 }
+                    chunksMade += 1
+                    pagesHeld += pagesOf(chunks.chunkSize(sizeOf(file), k))
+                }
+                k += 1
+            }
+            pagesHeld += 2
+            file += 1
+        }
+        if store.*.unpackedChunks != chunksMade { return 74 }
+        if store.*.freedPages <= whole(SIZE, deflatedOf(GOOD)) { return 75 }
+        if free() != before - pagesHeld + store.*.freedPages { return 76 }
+        if !listGood() { return 77 }
+        round += 1
+    }
+    // (That they met at all.)
+    if busy == 0 || left == 0 { return 78 }
+    return 0
+}
+
+pub fn main() -> u8 {
+    if layout.Memory.KERNEL_VIRTUAL != VIEW {
+        say("tests/run_std_modules.sh builds this test, with the kernel's view of memory at 0x100000000000\n")
+        return 1
+    }
+    // PROT_READ | PROT_WRITE; MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE
+    // | MAP_FIXED_NOREPLACE.
+    if unsafe { linux.mmap(VIEW, END, 3, 0x2 | 0x20 | 0x4000 | 0x100000, -1, 0) } != @bitCast(isize, VIEW) { return 2 }
+    if !makeImage() { return 3 }
+    var status = one()
+    if status != 0 { return status }
+    status = lies()
+    if status != 0 { return status }
+    status = out()
+    if status != 0 { return status }
+    status = together()
+    if status != 0 { return status }
+    say("Store: packed files unpacked by four processors at once, lies refused, every frame accounted for\n")
+    return 13
+}

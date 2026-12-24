@@ -25,6 +25,8 @@ const tiling_module = @import("./tiling.mlx")
 const animation_module = @import("./animation.mlx")
 const lock_module = @import("./lock.mlx")
 const card_module = @import("./card.mlx")
+const loop_count = @import("./loop_count.mlx")
+const processor = @import("./processor.mlx")
 
 // ---------------------------------------------------------------------------
 // Focus and xdg configuration
@@ -465,6 +467,21 @@ pub fn refreshPointerFocus(compositor: *shell.Compositor) -> void {
     updatePointerFocus(compositor, scene.surfaceAtPoint(compositor, compositor.*.pointerX, compositor.*.pointerY))
 }
 
+// The pointer rests, and a button or the wheel comes: what it is over may
+// have changed since it moved (a window opened under it, or went), and
+// what one sees there is meant, not the window hidden behind. A motion of
+// no distance then; none when nothing changed. What has the pointer keeps
+// it: a button held, a drag, a move, a resize, a lock.
+fn settlePointer(compositor: *shell.Compositor) -> void {
+    if !compositor.*.pointerInside || compositor.*.buttonsDown != 0 || compositor.*.dragging { return }
+    if compositor.*.moving != 0 || compositor.*.resizing != 0 || constraints.isLocked(compositor) { return }
+    const x = compositor.*.pointerX
+    const y = compositor.*.pointerY
+    // (Over the previews of the dock it is the compositor's.)
+    const under = if launching_module.onPreviews(compositor, x, y) { 0 } else { scene.surfaceAtPoint(compositor, x, y) }
+    if under != compositor.*.pointerFocus { pointerMotion(compositor, x, y) }
+}
+
 // Lets go of a move or a resize in progress (a workspace switched, tiling
 // turned on or off).
 pub fn endInteraction(compositor: *shell.Compositor) -> void {
@@ -778,6 +795,7 @@ pub fn startMove(compositor: *shell.Compositor, address: usize) -> void {
 
 pub fn pointerButton(compositor: *shell.Compositor, button: u32, pressed: bool) -> void {
     if pressed {
+        settlePointer(compositor)
         compositor.*.buttonsDown += 1
     } else if compositor.*.buttonsDown > 0 {
         compositor.*.buttonsDown -= 1
@@ -926,10 +944,14 @@ fn sendButton(compositor: *shell.Compositor, target: usize, button: u32, pressed
 // Super+Ctrl, and Super on a floating workspace, switch workspaces.
 // Anything else goes to the window under the pointer.
 pub fn pointerAxis(compositor: *shell.Compositor, axis: u32, value: wl.Fixed) -> void {
+    settlePointer(compositor)
     const fingers = compositor.*.axisSource == state.AXIS_SOURCE_FINGER || compositor.*.axisSource == state.AXIS_SOURCE_CONTINUOUS
     const tiling = compositor.*.workspaceTiling[compositor.*.workspace]
     const free = compositor.*.moving == 0 && compositor.*.resizing == 0 && !compositor.*.dragging && !compositor.*.locked
-    if compositor.*.superDown && free {
+    // (Super held under a window that took the hotkeys is that window's:
+    // keyboardKey follows it there for the lock hotkey alone.)
+    const super = compositor.*.superDown && !constraints.shortcutsInhibited(compositor)
+    if super && free {
         compositor.*.superUsed = true
         if compositor.*.control || !tiling {
             const steps = wheelSteps(compositor, axis, value, fingers)
@@ -943,7 +965,7 @@ pub fn pointerAxis(compositor: *shell.Compositor, axis: u32, value: wl.Fixed) ->
             return
         }
     }
-    if tiling && free && (compositor.*.superDown || compositor.*.pointerFocus == 0) {
+    if tiling && free && (super || compositor.*.pointerFocus == 0) {
         if fingers {
             compositor.*.fingerScrolling = true
             tiling_module.scroll(compositor, value.toInt())
@@ -955,6 +977,16 @@ pub fn pointerAxis(compositor: *shell.Compositor, axis: u32, value: wl.Fixed) ->
     }
     if compositor.*.pointerFocus == 0 { return }
     const surface = state.surfaceAt(compositor.*.pointerFocus)
+    // (A wheel's turn into the log, in the axis's 1/256 pixels, down and
+    // to the right positive: its notches come a few a second. Fingers'
+    // events, a hundred a second, are not said.)
+    if compositor.*.verbose && compositor.*.axisSource == state.AXIS_SOURCE_WHEEL {
+        state.say(if axis == 0 { "axis: wheel " } else { "axis: wheel sideways " })
+        state.sayInteger(value.raw)
+        state.say(" to ")
+        state.sayTitle(surface)
+        state.say("\n")
+    }
     var index: usize = 0
     while index < compositor.*.pointers.length {
         const pointer = shell.seatResourceAt(state.listAt(compositor.*.pointers, index))
@@ -1119,7 +1151,10 @@ pub fn keyboardKey(compositor: *shell.Compositor, key: u32, pressed: bool) -> vo
     const inhibited = constraints.shortcutsInhibited(compositor)
     // Super pressed and released on its own opens or closes the launcher.
     if inhibited {
-        compositor.*.superDown = false
+        // (Super is followed for the lock hotkey alone, below: the
+        // launcher and the other hotkeys rest.)
+        if key == shell.KEY_LEFTMETA || key == shell.KEY_RIGHTMETA { compositor.*.superDown = pressed }
+        compositor.*.superUsed = true
     } else if key == shell.KEY_LEFTMETA || key == shell.KEY_RIGHTMETA {
         if pressed {
             compositor.*.superDown = true
@@ -1161,6 +1196,16 @@ pub fn keyboardKey(compositor: *shell.Compositor, key: u32, pressed: bool) -> vo
         return
     }
     if pressed && !inhibited && keys.modifierOf(key) == 0 && runHotkey(compositor, key) {
+        compositor.*.swallowedKey = key
+        return
+    }
+    // The lock hotkey is the compositor's whatever the window with the
+    // keyboard asked for (keyboard-shortcuts-inhibit): the one key that
+    // always brings the real locker. A window that took the hotkeys and
+    // shows a picture of a lock screen would otherwise get the key that
+    // locks, and then the password.
+    if pressed && inhibited && keys.modifierOf(key) == 0 && compositor.*.hotkeyKeys[keys.ACTION_LOCK] == key && compositor.*.hotkeyModifiers[keys.ACTION_LOCK] == heldModifiers(compositor) {
+        lock_module.runLocker(compositor)
         compositor.*.swallowedKey = key
         return
     }
@@ -1258,7 +1303,11 @@ pub fn broadcastKeymap(compositor: *shell.Compositor) -> void {
 }
 
 // Counts a presented frame; once a second, works out the frames per second
-// of the desktop and of each window and redraws the title bars showing them.
+// of the desktop and of each window and has the titles drawn again that
+// show another number now (their text alone: scene.damageTitle). The
+// frame that takes is the counter's own: it is none of the frames a second
+// (counterFrames), so numbers that stay the same ask for no frame, and a
+// desktop where one program draws once a second makes one frame a second.
 // --verbose: the frames presented since the last such line (the backends
 // count a frame, state.countPresent, before they tell it done here, so this
 // one is among them, whole) and what one took on average: all of it, the
@@ -1268,16 +1317,29 @@ pub fn broadcastKeymap(compositor: *shell.Compositor) -> void {
 // The rest of a frame's time is the bookkeeping around the two. The line
 // comes with the first frame a second or more after the last one's, so it
 // can span a rest; past five seconds it says no rate, the frames and what
-// they took all the same.
+// they took all the same. It ends with what the loop did in the period
+// and who asked for the frames (loop_count.mlx's sayPerf).
 fn countFrame(compositor: *shell.Compositor, time: u32) -> void {
     compositor.*.desktopFrames +%= 1
-    // (The first frame starts the first second.)
-    if compositor.*.fpsStart == 0 { compositor.*.fpsStart = time }
+    // (The first frame starts the first second: the loop's turns and the
+    // compositor's own processor time are counted from here.)
+    if compositor.*.fpsStart == 0 {
+        compositor.*.fpsStart = time
+        loop_count.restartTurns(&compositor.*.loopCount)
+        compositor.*.processorUsed = 0
+        if compositor.*.verbose {
+            var used: u64 = 0
+            if processor.time(&used) { compositor.*.processorUsed = used }
+        }
+    }
     const elapsed = time -% compositor.*.fpsStart
     if elapsed < 1000 { return }
     const fresh = elapsed > 5000
-    compositor.*.desktopFps = if fresh { 0 } else { (compositor.*.desktopFrames * 1000 + elapsed / 2) / elapsed }
+    const shown_before = compositor.*.desktopFps
+    const drawn = if compositor.*.counterFrames < compositor.*.desktopFrames { compositor.*.desktopFrames - compositor.*.counterFrames } else { 0 }
+    compositor.*.desktopFps = if fresh { 0 } else { (drawn * 1000 + elapsed / 2) / elapsed }
     compositor.*.desktopFrames = 0
+    compositor.*.counterFrames = 0
     compositor.*.fpsStart = time
     if compositor.*.verbose && compositor.*.presentCount > 0 {
         const count = compositor.*.presentCount
@@ -1345,6 +1407,24 @@ fn countFrame(compositor: *shell.Compositor, time: u32) -> void {
             // in the group, what stands before it stays where it was.
             state.say(", blurs in part ")
             state.sayNumber(compositor.*.blursPart)
+            // While a window wobbles (or opens, or is previewed): the
+            // flat pictures drawn to be bent, and those used again.
+            if compositor.*.flatsDrawn + compositor.*.flatsKept != 0 {
+                state.say(", flat pictures ")
+                state.sayNumber(compositor.*.flatsDrawn)
+                state.say(" drawn ")
+                state.sayNumber(compositor.*.flatsKept)
+                state.say(" kept")
+            }
+            // The frames composed in several parts of the output, and how
+            // many parts those were.
+            if compositor.*.partedFrames != 0 {
+                state.say(", frames in parts ")
+                state.sayNumber(compositor.*.partedFrames)
+                state.say(" of ")
+                state.sayNumber(compositor.*.partsComposed)
+                state.say(" parts")
+            }
         }
         // The loop's longest stall in the period (microseconds: the
         // longest time between two waits, in which nothing was served).
@@ -1355,8 +1435,41 @@ fn countFrame(compositor: *shell.Compositor, time: u32) -> void {
         state.sayNumber(compositor.*.deviceMicros / count)
         state.say(" us; ")
         state.sayNumber(compositor.*.presentMax)
-        state.say(" us at most\n")
+        state.say(" us at most")
+        // What the loop did in the period and who asked for its frames
+        // (loop_count.mlx), after everything the line said before, which
+        // stays where it was: the loop's turns and those for nothing
+        // (thousands for nothing are a spin; the kind that was ready
+        // names it), the compositor's own processor time (near the
+        // period's: it computes; low: the load is not its own), the
+        // card's dispatches a frame, the clients' buffers the card took
+        // in (imported: their memory shown as it is; uploaded: copied),
+        // and who asked for the frames.
+        var period = loop_count.Period.{ .processorKnown = false, .processor = 0, .elapsed = @intCast(usize, elapsed), .dispatches = compositor.*.frameDispatches / count, .imported = compositor.*.buffersImported, .uploaded = compositor.*.buffersUploaded }
+        var used: u64 = 0
+        const known = processor.time(&used)
+        if known && compositor.*.processorUsed != 0 && used >= compositor.*.processorUsed {
+            period.processorKnown = true
+            period.processor = @intCast(usize, (used - compositor.*.processorUsed) / 1000000)
+        }
+        compositor.*.processorUsed = if known { used } else { 0 }
+        var tail: loop_count.Line = undefined
+        loop_count.sayPerf(&tail, &compositor.*.loopCount, &period)
+        state.say(loop_count.text(&tail))
+        state.say("\n")
+    } else {
+        // (No line: the next period's processor time is read when one is
+        // said again.)
+        compositor.*.processorUsed = 0
+        if compositor.*.verbose {
+            var used: u64 = 0
+            if processor.time(&used) { compositor.*.processorUsed = used }
+        }
     }
+    loop_count.restart(&compositor.*.loopCount)
+    compositor.*.frameDispatches = 0
+    compositor.*.buffersImported = 0
+    compositor.*.buffersUploaded = 0
     compositor.*.presentMicros = 0
     compositor.*.renderMicros = 0
     compositor.*.uploadMicros = 0
@@ -1369,6 +1482,10 @@ fn countFrame(compositor: *shell.Compositor, time: u32) -> void {
     compositor.*.blursPart = 0
     compositor.*.barsDrawn = 0
     compositor.*.barsKept = 0
+    compositor.*.flatsDrawn = 0
+    compositor.*.flatsKept = 0
+    compositor.*.partedFrames = 0
+    compositor.*.partsComposed = 0
     compositor.*.deviceMicros = 0
     compositor.*.presentMax = 0
     compositor.*.loopStall = 0
@@ -1376,9 +1493,18 @@ fn countFrame(compositor: *shell.Compositor, time: u32) -> void {
     var index: usize = 0
     while index < compositor.*.surfaces.length {
         const surface = state.surfaceAt(state.listAt(compositor.*.surfaces, index))
+        const before_fps = surface.*.fps
         surface.*.fps = if fresh { 0 } else { (surface.*.fpsFrames * 1000 + elapsed / 2) / elapsed }
         surface.*.fpsFrames = 0
-        if compositor.*.showFps && surface.*.role == state.ROLE_TOPLEVEL && surface.*.hasContent { scene.damageTitle(compositor, surface) }
+        const another = surface.*.fps != before_fps || compositor.*.desktopFps != shown_before
+        if another && compositor.*.showFps && surface.*.role == state.ROLE_TOPLEVEL && surface.*.hasContent {
+            // (The counter in the title asks for this frame: the perf
+            // line's "asked by: ... counter".)
+            const before = compositor.*.asking
+            compositor.*.asking = loop_count.COUNTER
+            scene.damageTitle(compositor, surface)
+            compositor.*.asking = before
+        }
         index += 1
     }
 }
@@ -1389,11 +1515,15 @@ pub fn frameDone(compositor: *shell.Compositor, time: u32) -> void {
     buffers.flightOver(compositor)
     countFrame(compositor, time)
     // Wobbling windows swing on, opening ones grow (and ask for the next
-    // frame).
+    // frame: the compositor's own animation, in the perf line's "asked
+    // by").
+    const before = compositor.*.asking
+    compositor.*.asking = loop_count.ANIMATION
     wobble.advance(compositor)
     animation_module.advance(compositor)
     launching_module.zoomStep(compositor)
     launching_module.dockStep(compositor, time)
+    compositor.*.asking = before
     var index: usize = 0
     while index < compositor.*.surfaces.length {
         const surface = state.surfaceAt(state.listAt(compositor.*.surfaces, index))
@@ -1546,7 +1676,13 @@ pub fn commit(surface: *shell.Surface) -> void {
         surface.*.subCached = true
         return
     }
+    // (What a commit damages is asked for by a client's commit: the perf
+    // line's "asked by".)
+    const compositor = surface.*.compositor
+    const before = compositor.*.asking
+    compositor.*.asking = loop_count.COMMIT
     applyCommit(surface)
+    compositor.*.asking = before
     // Window captures waiting for new content (capture.mlx).
     capture_module.contentCommitted(surface.*.compositor)
 }
@@ -1608,7 +1744,7 @@ fn applyCommit(surface: *shell.Surface) -> void {
         // A column stays where its strip puts it (its geometry may change).
         if surface.*.tiled && surface.*.mapped { tiling_module.place(surface) }
     }
-    if surface.*.role == state.ROLE_LAYER { protocols_module.layerCommitted(surface) }
+    if surface.*.role == state.ROLE_LAYER { protocols_module.layerCommitted(surface) } else if surface.*.parent != 0 { protocols_module.layerPartCommitted(surface) }
     if surface.*.role == state.ROLE_LOCK { lock_module.lockCommitted(surface) }
     const has_role = surface.*.role == state.ROLE_TOPLEVEL || surface.*.role == state.ROLE_POPUP
     if has_role && surface.*.configured && surface.*.hasContent && !surface.*.mapped { map(surface) }
@@ -1666,6 +1802,13 @@ pub fn damageShown(surface: *shell.Surface) -> void { damageOf(surface, false) }
 // its place in the scene as it was: the blur behind it stays as it is
 // (scene.damageContent).
 pub fn damageContent(surface: *shell.Surface) -> void { damageOf(surface, true) }
+
+// The same for the text of its title bar alone (its title is another).
+pub fn damageTitle(surface: *shell.Surface) -> void {
+    const compositor = surface.*.compositor
+    if compositor.*.previewCount > 0 { launching_module.previewContentChanged(compositor, state.addressOfSurface(surface)) }
+    scene.damageTitle(compositor, surface)
+}
 
 fn damageOf(surface: *shell.Surface, content: bool) -> void {
     const compositor = surface.*.compositor

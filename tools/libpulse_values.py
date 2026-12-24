@@ -95,6 +95,11 @@ for fmt, rate, ch in [(3, 44100, 2), (5, 48000, 1), (9, 22050, 6), (0, 8000, 1),
         same(f"pa_bytes_to_usec {fmt}", a(123456, ctypes.byref(s)), b(123456, ctypes.byref(s)))
         a, b = both("pa_usec_to_bytes", SZ, U64, P)
         same(f"pa_usec_to_bytes {fmt}", a(250000, ctypes.byref(s)), b(250000, ctypes.byref(s)))
+        # Any 64 bits (PA_USEC_INVALID is all ones): counted modulo 2^64.
+        for wide in (2**31, 2**32 - 1, 2**63, 2**64 - 1):
+            for name, kind in (("pa_bytes_to_usec", U64), ("pa_usec_to_bytes", SZ)):
+                a, b = both(name, kind, U64, P)
+                same(f"{name} {fmt} {wide}", a(wide, ctypes.byref(s)), b(wide, ctypes.byref(s)))
 bytes_snprint = both("pa_bytes_snprint", P, P, SZ, U32)
 for value in [0, 1, 1023, 1024, 1536, 1048576, 5000000, 1073741824, 4294967295]:
     same(f"pa_bytes_snprint {value}", text(bytes_snprint[0], value), text(bytes_snprint[1], value))
@@ -344,7 +349,8 @@ get_rate = both("pa_format_info_get_rate", I32, P, ctypes.POINTER(U32))
 to_spec = both("pa_format_info_to_sample_spec", I32, P, P, P)
 from_spec = both("pa_format_info_from_sample_spec", P, P, P)
 spellings = [b"pcm", b"pcm, format.rate = \"44100\"", b"pcm, format.rate = \"[ 44100, 48000 ]\"", b"ac3-iec61937, format.rate = \"48000\"",
-             b"pcm, format.sample_format = \"\\\"s16le\\\"\"  format.rate = \"44100\"  format.channels = \"2\"", b"nonsense", b"pcm, format.rate = \"{ \\\"min\\\": 8000, \\\"max\\\": 96000 }\""]
+             b"pcm, format.sample_format = \"\\\"s16le\\\"\"  format.rate = \"44100\"  format.channels = \"2\"", b"nonsense",
+             b"pcm, format.rate = \"99999999999999999999999\"", b"pcm, format.rate = \"{ \\\"min\\\": 8000, \\\"max\\\": 96000 }\""]
 infos = []
 for spelling in spellings:
     a, b = format_new[0](spelling), format_new[1](spelling)

@@ -55,6 +55,18 @@
 # later persist-read.html, in a second run, sends only the first
 # (cookies-set.txt, cookies-kept.txt).
 #
+# Much memory (site/grown.html, PORT.md "Images"): a page that holds 3.25 GB
+# while the process's memory is looked at each second does not end the
+# browser. (It needs a machine with that much to spare.)
+#
+# Many requests (crowd.html, PORT.md "Network"): tools/http-test-server's
+# crowd.mlx serves it over HTTP/1.1 (page crowd) and over HTTP/2 (page
+# crowd-http2) with the servers of std.http.engine's tests: three hundred
+# scripts, then sixty short answers while an endless one is read, which is
+# aborted. The server's counters are in the text: HTTP/1.1 had six
+# connections at most, HTTP/2 one, on which the aborted stream was
+# cancelled.
+#
 #   tools/check_webkit_mlx_network.sh [--no-build] [PAGE...]
 set -uo pipefail
 # to_end READER...: a pipe's reader that stops early (grep -q, head), and after
@@ -79,8 +91,10 @@ done
 
 work=$(mktemp -d /tmp/mlx-webkit-network.XXXXXX)
 server_pid=
+crowd_pid=
 cleanup() {
     [[ -n "$server_pid" ]] && kill -- -"$server_pid" 2> /dev/null
+    [[ -n "$crowd_pid" ]] && kill -- -"$crowd_pid" 2> /dev/null
     [[ -n "${MLX_NETWORK_KEEP:-}" ]] && mkdir -p "$MLX_NETWORK_KEEP" && cp "$work"/*.txt "$MLX_NETWORK_KEEP"/ 2> /dev/null
     rm -rf -- "$work"
 }
@@ -119,12 +133,13 @@ echo "ok   the test server listens on 127.0.0.1:$port (http), :$tls_port (https)
 dump() {
     local url=$1
     shift
-    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" ${trusted:+MLXWEB_CA_FILE=$work/ca.pem} ${proxied:+https_proxy=http://127.0.0.1:$proxy_port} timeout 120 "$program" --timeout 60 --text "$@" "$url" 2> "$work/err.txt"
+    env -i HOME="$work/home" FONTCONFIG_FILE="$work/fonts.conf" ${trusted:+MLXWEB_CA_FILE=$work/$root} ${proxied:+https_proxy=http://127.0.0.1:$proxy_port} timeout 120 "$program" --timeout 60 --text "$@" "$url" 2> "$work/err.txt"
 }
 
 failed=0
 passed=0
 trusted=1
+root=ca.pem
 proxied=
 while read -r name path wait; do
     case $name in "#"*|"") continue ;; esac
@@ -145,6 +160,7 @@ while read -r name path wait; do
         download-large) extra+=(--download-pause-at 1048576) ;;
         download-cancel) extra+=(--download-cancel-at 1048576) ;;
         upload) extra=(--upload "$network/uploads/upload-a.txt") ;;
+        grown) extra=(--memory-poll 1) ;;
         upload-*) extra=(--upload "$network/uploads/upload-a.txt" --upload "$network/uploads/upload-b.txt") ;;
     esac
     dump "$url" "${scheme[@]}" "${extra[@]}" ${wait:+--wait-title "$wait"} | sed -e "s/127\.0\.0\.1:\($port\|$tls_port\)/127.0.0.1:PORT/g" -e 's/WebKitFormBoundary[A-Za-z0-9]*/WebKitFormBoundary/g' -e 's/[[:space:]]*$//' > "$work/$name.txt"
@@ -209,10 +225,8 @@ if [[ ${#chosen[@]} -eq 0 ]]; then
     proxied=
 fi
 
-# Two runs of one profile each: the HTTP cache, the cookies, the
-# downloads' list (a POST's attachment downloaded, then listed by the
-# second run, which downloads nothing).
-compare() { # NAME (the output in $work/NAME.txt)
+# The output in $work/NAME.txt against what is expected.
+compare() { # NAME WHAT
     if cmp -s "$work/$1.txt" "$network/expected/$1.txt"; then
         passed=$(( passed + 1 ))
         echo "PASS $1 ($2)"
@@ -223,6 +237,35 @@ compare() { # NAME (the output in $work/NAME.txt)
         grep -v '^  ' "$work/err.txt" | tail -2 | sed 's/^/     /'
     fi
 }
+
+# Many requests at once over HTTP/1.1 and HTTP/2, each from a server that
+# counts what it is asked.
+crowd_page() { # NAME LINE SCHEME
+    local name=$1 crowd_port ports=$work/crowd-$1.port
+    if [[ ${#chosen[@]} -gt 0 ]] && [[ ! " ${chosen[*]} " == *" $name "* ]]; then return; fi
+    root=crowd.pem
+    setsid "$work/http-crowd-server" "$repo_root/$network/crowd.html" "$work/$root" > "$ports" 2> "$work/crowd.log" &
+    crowd_pid=$!
+    for _ in $(seq 1 50); do [[ $(wc -l < "$ports") -ge 2 ]] && break; sleep 0.1; done
+    crowd_port=$(sed -n "$2p" "$ports")
+    [[ -n "$crowd_port" ]] || fail "the crowd server did not start: $(cat "$work/crowd.log")"
+    dump "$3://127.0.0.1:$crowd_port/page" --wait-title "crowd done" | sed -e "s/127\.0\.0\.1:$crowd_port/127.0.0.1:PORT/g" -e 's/[[:space:]]*$//' > "$work/$name.txt"
+    kill -- -"$crowd_pid" 2> /dev/null
+    wait "$crowd_pid" 2> /dev/null
+    crowd_pid=
+    root=ca.pem
+    compare "$name" "three hundred files, sixty answers beside an endless one, an abort"
+}
+if [[ ${#chosen[@]} -eq 0 || " ${chosen[*]} " == *" crowd"* ]]; then
+    mlx-out/bin/compiler/mlx4 --quiet tools/http-test-server/crowd.mlx -o "$work/http-crowd-server" || fail "tools/http-test-server/crowd.mlx does not compile"
+    trusted=1
+    crowd_page crowd 1 http
+    crowd_page crowd-http2 2 https
+fi
+
+# Two runs of one profile each: the HTTP cache, the cookies, the
+# downloads' list (a POST's attachment downloaded, then listed by the
+# second run, which downloads nothing).
 persist() { # NAME PATH PROFILE [WAIT [OPTION...]]
     local name=$1 path=$2 profile=$3 wait=${4:-}
     shift 4 2> /dev/null || shift $#

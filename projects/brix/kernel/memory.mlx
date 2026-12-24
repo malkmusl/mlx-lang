@@ -13,6 +13,10 @@ const cpu = @import("./cpu.mlx")
 const processors = @import("./processors.mlx")
 const Bytes = @import("./bytes.mlx").Bytes
 
+// Past the physical addresses a processor has (52 bits): what firmware or
+// a device says is there is none, and sums of what is below it fit.
+const PHYSICAL_END: usize = 0x10000000000000
+
 pub const Page = struct {
     pub const SIZE: usize = 4096
     pub const PRESENT: usize = 1
@@ -78,8 +82,9 @@ pub const Frames = struct {
     // (an archive too large for the room below the arena: brix-image puts
     // it at Memory.FREE in a Multiboot image, the EFI loader leaves it
     // where the firmware loaded the file): kept out of the spans, mapped
-    // in the kernel's view, never handed out. Both 0 for an archive in
-    // the kernel's own part.
+    // in the kernel's view, handed out only where a packed file's chunks
+    // were unpacked and the page holds nothing else (reclaim). Both 0
+    // for an archive in the kernel's own part.
     archiveStart: usize
     archiveEnd: usize
     // How many bytes of the kernel's own part (the image and the arena,
@@ -142,6 +147,10 @@ pub const Frames = struct {
         // the boot archive's; main says so and stops.)
         if self.*.spanCount == 0 { return }
         self.*.end = self.*.spans[self.*.spanCount - 1].end
+        // (The counts reach the archive's pages too where the firmware
+        // put it above the last span: they are handed out once what was
+        // packed in them is unpacked, reclaim.)
+        if self.*.archiveEnd > self.*.end { self.*.end = if self.*.archiveEnd < layout.Memory.MAPPED_LIMIT { self.*.archiveEnd } else { layout.Memory.MAPPED_LIMIT } }
         self.*.span = 0
         self.*.next = self.*.spans[0].start
         self.*.total = self.*.spans[0].start
@@ -170,7 +179,10 @@ pub const Frames = struct {
             const entry = Bytes.pointer(layout.Memory.virtual(address + at))
             const size = Bytes.read32(entry, 0)
             if size < 20 { return }
-            if Bytes.read32(entry, 20) == 1 {
+            // (Memory past the processor's 52 address bits is none: an
+            // entry that says so is passed over, and `base + bytes`
+            // of the others is below 2^53.)
+            if Bytes.read32(entry, 20) == 1 && Bytes.read64(entry, 4) < PHYSICAL_END && Bytes.read64(entry, 12) <= PHYSICAL_END {
                 const base = Bytes.read64(entry, 4)
                 const bytes = Bytes.read64(entry, 12)
                 // What of the kernel's own part this entry covers (the
@@ -344,6 +356,16 @@ pub const Frames = struct {
         return first
     }
 
+    // A frame of RAM that was never handed out (a page of the boot
+    // archive whose bytes are needed no more: archive.mlx's reclaim)
+    // joins the free ones; false when the counts do not reach it or
+    // somebody holds it.
+    pub fn reclaim(self: *Self, frame: usize) -> bool {
+        if frame < layout.Memory.KERNEL || frame + Page.SIZE > self.*.end || self.*.holders[frame / Page.SIZE] != 0 { return false }
+        self.free(frame)
+        return true
+    }
+
     // A holder lets the frame go; it is free when it was the last.
     pub fn free(self: *Self, frame: usize) -> void {
         const at = frame / Page.SIZE
@@ -417,6 +439,9 @@ pub const Device = struct {
     // is in the kernel's view, 0 when memory or the window is out.
     pub fn map(physical: usize, bytes: usize, caching: usize) -> usize {
         if bytes == 0 { return 0 }
+        // (A device's words: memory past the processor's address bits is
+        // none.)
+        if physical >= PHYSICAL_END || bytes > PHYSICAL_END { return 0 }
         const first = physical & ~(layout.Memory.HUGE - 1)
         const end = physical + bytes
         if end <= WINDOW_GIB * layout.Memory.GIB {
@@ -512,14 +537,14 @@ pub const Space = struct {
     pub fn activate(self: Self, set: ?*processors.Mask) -> bool {
         const id = cpu.Cpu.id()
         if id >= layout.Memory.MAX_CPUS {
-            cpu.Cpu.usePageTables(self.root)
+            unsafe { cpu.Cpu.usePageTables(self.root) }
             return true
         }
         if active[id] == self.root { return true }
         active[id] = self.root
         const alone = processors.Mask.move(loadedIn[id], set, id)
         loadedIn[id] = set
-        cpu.Cpu.usePageTables(self.root)
+        unsafe { cpu.Cpu.usePageTables(self.root) }
         return alone
     }
 
@@ -927,11 +952,19 @@ pub const Space = struct {
     // entries of it were narrowed while it was in use).
     pub fn flush(self: Self) -> void {
         const id = cpu.Cpu.id()
-        if id < layout.Memory.MAX_CPUS && active[id] == self.root { cpu.Cpu.usePageTables(self.root) }
+        if id < layout.Memory.MAX_CPUS && active[id] == self.root { unsafe { cpu.Cpu.usePageTables(self.root) } }
     }
 
     // The pages of the page table `pt` (mapping from `base` on) shared
     // with `into`, copy-on-write (copied when too many share one).
+    // Whether a process's own page with `flags`, held by `holders`, is
+    // copied for the branch instead of shared: a writable one that
+    // something else holds too (a page pinned for the card,
+    // gpucalls.pin) stays the parent's, writable, so the parent's writes
+    // and the card's keep going to the one frame they share; the child
+    // gets the same bytes in a copy.
+    pub fn copiedAtBranch(flags: usize, holders: usize) -> bool { return flags & Page.WRITABLE != 0 && holders > 1 }
+
     fn shareTable(into: Space, pt: usize, base: usize) -> bool {
         var l: usize = 0
         while l < 512 {
@@ -957,7 +990,7 @@ pub const Space = struct {
                         frames.free(frame)
                         return false
                     }
-                } else if frames.share(frame) {
+                } else if !copiedAtBranch(flags, frames.holderCount(frame)) && frames.share(frame) {
                     if flags & Page.WRITABLE != 0 {
                         flags = (flags & ~Page.WRITABLE) | Page.COPY_ON_WRITE
                         slot.* = frame | flags

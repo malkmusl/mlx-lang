@@ -1,0 +1,348 @@
+// Headless runtime test for Lander (projects/desktop/installer):
+//   - renders Linux and brixOS modes across all 3 steps in dark/light and
+//     English/German onto a CPU canvas, verifying glass sidebar, card and
+//     prism stripe pixels (and optionally writing PNGs when passed a folder);
+//   - tests Linux checkout/prefix/destdir/compiler validation, toggles,
+//     command construction, streaming PTY output with ANSI stripping,
+//     [done/total] progress parsing and masked/wiped sudo password entry;
+//   - tests brixOS disk discovery, active-root & partitioned guards,
+//     format confirmation, and sandboxed PTY installation end to end.
+//
+// Exits 13 on success, else the check number that failed.
+const std = @import("std")
+const canvas_module = @import("std.ui.canvas")
+const field_module = @import("std.ui.field")
+const ui_app = @import("std.ui.app")
+const keys = @import("std.ui.keys")
+const png = @import("std.png")
+const look_module = @import("../projects/desktop/installer/look.mlx")
+const model_module = @import("../projects/desktop/installer/model.mlx")
+const runner_module = @import("../projects/desktop/installer/runner.mlx")
+const window_module = @import("../projects/desktop/installer/window.mlx")
+
+const Canvas = canvas_module.Canvas
+const Window = window_module.Window
+
+const WIDTH: i32 = 860
+const HEIGHT: i32 = 580
+const FONT: []const u8 = "tests/support/fonts/DejaVuSans-subset.ttf\x00"
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var failed: u8 = 0 // (per run)
+var verbose = false // (per run)
+
+fn check(number: u8, holds: bool) -> void {
+    if holds { return }
+    if failed == 0 { failed = number }
+    if verbose {
+        say("FAIL check ")
+        _ = std.io.writeUnsigned(std.io.stdout(), @intCast(usize, number))
+        say("\n")
+    }
+}
+
+fn pathJoin(into: [*]u8, cap: usize, base: []const u8, suffix: []const u8) -> []const u8 {
+    var len = std.text.append(into, 0, cap - 1, base)
+    len = std.text.append(into, len, cap - 1, suffix)
+    into[len] = 0
+    return into[0..len]
+}
+
+fn writeScript(path: []const u8, body: []const u8) -> bool {
+    var buf: [1024]u8 = undefined
+    const ptr = std.text.zeroTerminated(&buf, 1024, path)
+    return std.fs.writeFile(ptr, body.pointer, body.length, 493)
+}
+
+fn makeDir(path: []const u8) -> bool {
+    var buf: [1024]u8 = undefined
+    const ptr = std.text.zeroTerminated(&buf, 1024, path)
+    return std.fs.makeDirectories(ptr[0..path.length], 493)
+}
+
+fn writeDummyFile(path: []const u8, size: usize) -> bool {
+    var buf: [1024]u8 = undefined
+    const ptr = std.text.zeroTerminated(&buf, 1024, path)
+    const file = std.fs.open(ptr, std.fs.CREATE | std.fs.TRUNCATE | std.fs.WRITE_ONLY, 420)
+    if !std.fs.isValid(file) { return false }
+    var block: [512]u8 = undefined
+    var k: usize = 0
+    while k < 512 {
+        block[k] = 0
+        k += 1
+    }
+    var left = size
+    while left > 0 {
+        const piece = if left > 512 { 512 } else { left }
+        if !std.fs.writeAllBytes(file, &block, piece) {
+            _ = std.fs.close(file)
+            return false
+        }
+        left -= piece
+    }
+    return std.fs.close(file)
+}
+
+fn savePng(canvas: *const Canvas, dir: []const u8, name: []const u8) -> bool {
+    var pathBuf: [1024]u8 = undefined
+    const p = pathJoin(&pathBuf, 1024, dir, name)
+    var zBuf: [1024]u8 = undefined
+    return png.saveFile(std.text.zeroTerminated(&zBuf, 1024, p), canvas.*.pixels, canvas.*.width, canvas.*.height, canvas.*.stride, true, std.heap.allocator())
+}
+
+fn waitForRunner(w: *Window, limitMs: usize) -> bool {
+    var elapsed: usize = 0
+    while elapsed < limitMs {
+        _ = window_module.pollRunner(w)
+        if w.*.runner.phase != runner_module.PHASE_RUNNING || w.*.runner.waitingForPassword {
+            return true
+        }
+        _ = std.time.sleepNanoseconds(15000000)
+        elapsed += 15
+    }
+    return false
+}
+
+fn testLinux(canvas: *Canvas, base: []const u8, env: [*][*]const u8, outDir: []const u8) -> void {
+    var pbuf: [1024]u8 = undefined
+    var checkoutBuf: [1024]u8 = undefined
+    const checkout = pathJoin(&checkoutBuf, 1024, base, "/mlx-checkout")
+    check(1, makeDir(checkout))
+
+    // Empty directory has no install_mlx -> invalid checkout.
+    const wOpt = window_module.create(env, model_module.MODE_LINUX, "", checkout)
+    check(2, wOpt != null)
+    if wOpt == null { return }
+    const w = wOpt.?
+    window_module.fit(w, 1, FONT)
+    window_module.place(w, WIDTH, HEIGHT, 0)
+    w.*.ready = true
+    check(3, model_module.targetError(window_module.modelOf(w)) == model_module.ERR_NO_CHECKOUT)
+
+    // Create mock install_mlx script (reads sudo password, emits ANSI + progress).
+    var instBuf: [1024]u8 = undefined
+    const instPath = pathJoin(&instBuf, 1024, checkout, "/install_mlx")
+    const mockScript = "#!/bin/sh\necho \"== System installation needs sudo; builds run as your current user\"\nprintf \"[sudo] password for test: \"\nIFS= read -r pw\nif [ \"$pw\" != \"secret-pw\" ]; then echo \"wrong password\"; exit 9; fi\necho \"\"\necho \"ARGS:$*\"\necho \"== Building the MLX Linux suite\"\nprintf \"\\033[32m[1/3] building a\\033[0m\\n\"\nprintf \"[3/3] building c\\n\"\necho \"== Installing desktop applications, tools and client libraries\"\necho \"== Installing network, login and splash components\"\necho \"MLX installed/updated in /tmp/mock\"\nexit 0\n"
+    check(4, writeScript(instPath, mockScript))
+    model_module.refresh(window_module.modelOf(w))
+    check(5, model_module.targetError(window_module.modelOf(w)) == model_module.ERR_NONE)
+
+    // Prefix & destdir validation.
+    field_module.set(model_module.prefixFieldOf(window_module.modelOf(w)), "relative/path")
+    check(6, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_BAD_PREFIX)
+    field_module.set(model_module.prefixFieldOf(window_module.modelOf(w)), "/bad path")
+    check(7, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_BAD_PREFIX)
+    field_module.set(model_module.prefixFieldOf(window_module.modelOf(w)), "/opt/mlx")
+    w.*.model.staged = true
+    field_module.set(model_module.destdirFieldOf(window_module.modelOf(w)), "/")
+    check(8, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_BAD_DESTDIR)
+    var stageBuf: [1024]u8 = undefined
+    const stageDir = pathJoin(&stageBuf, 1024, base, "/stage")
+    field_module.set(model_module.destdirFieldOf(window_module.modelOf(w)), stageDir)
+    w.*.model.withVoyager = false
+    w.*.model.enableLogin = false
+    w.*.model.enableNetwork = true
+    w.*.model.enableSplash = true
+    check(9, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_NONE)
+    check(10, model_module.buildCommand(window_module.modelOf(w), window_module.commandOf(w)) == model_module.ERR_NONE)
+    const preview = model_module.commandPreview(window_module.commandOf(w))
+    check(11, std.text.contains(preview, "--prefix /opt/mlx"))
+    check(12, std.text.contains(preview, "--without-voyager"))
+    check(13, std.text.contains(preview, "--no-enable-login"))
+    check(14, std.text.contains(preview, "--enable-network"))
+    check(15, std.text.contains(preview, "--enable-splash"))
+
+    // Draw dark English target page, light English target page, and German options page.
+    _ = window_module.draw(w, canvas)
+    const darkSidebar = canvas.*.pixels[@intCast(usize, 200) * canvas.*.stride + 40]
+    const darkCard = canvas.*.pixels[@intCast(usize, 200) * canvas.*.stride + 400]
+    const darkPrism = canvas.*.pixels[@intCast(usize, 47) * canvas.*.stride + 350]
+    check(16, darkSidebar != 0 && darkCard != 0 && darkPrism != 0)
+    if outDir.length > 0 { check(17, savePng(canvas, outDir, "/lander-linux-target-en.png")) }
+
+    window_module.place(w, WIDTH, HEIGHT, 1024)
+    _ = window_module.draw(w, canvas)
+    const lightSidebar = canvas.*.pixels[@intCast(usize, 200) * canvas.*.stride + 40]
+    check(18, lightSidebar != darkSidebar)
+
+    window_module.place(w, WIDTH, HEIGHT, 0)
+    window_module.setGerman(w, true)
+    window_module.goToStep(w, window_module.STEP_OPTIONS)
+    _ = window_module.draw(w, canvas)
+    if outDir.length > 0 { check(19, savePng(canvas, outDir, "/lander-linux-options-de.png")) }
+
+    // Execute mock install_mlx over PTY with interactive sudo prompt + secret wipe check.
+    check(20, window_module.startInstall(w))
+    check(21, waitForRunner(w, 4000))
+    check(22, w.*.runner.waitingForPassword)
+
+    field_module.set(window_module.passwordOf(w), "secret-pw")
+    const pwPtr = window_module.passwordOf(w).*.bytes
+    const pwCap = window_module.passwordOf(w).*.capacity
+    look_module.secretMask(window_module.passwordOf(w), window_module.shownPasswordOf(w))
+    check(23, std.text.same(field_module.text(window_module.shownPasswordOf(w)), "*********"))
+
+    window_module.submitPassword(w)
+    check(24, window_module.passwordOf(w).*.length == 0)
+    check(25, window_module.shownPasswordOf(w).*.length == 0)
+    if pwCap > 0 {
+        var allZero = true
+        var i: usize = 0
+        while i < 9 && i < pwCap {
+            if pwPtr[i] != 0 { allZero = false }
+            i += 1
+        }
+        check(26, allZero)
+    }
+
+    // Drain to completion.
+    var rounds: usize = 0
+    while w.*.runner.phase == runner_module.PHASE_RUNNING && rounds < 300 {
+        _ = window_module.pollRunner(w)
+        _ = std.time.sleepNanoseconds(15000000)
+        rounds += 1
+    }
+    check(27, w.*.runner.phase == runner_module.PHASE_DONE)
+    check(28, w.*.runner.permille == 1000)
+
+    // Verify ANSI escape sequences were stripped and output captured.
+    var logBuf: [8192]u8 = undefined
+    const logLen = runner_module.copyAllLog(window_module.runnerOf(w), &logBuf, 8192)
+    const logText = logBuf[0..logLen]
+    check(29, std.text.contains(logText, "[1/3] building a"))
+    check(30, !std.text.contains(logText, "\x1b["))
+    check(31, std.text.contains(logText, "--without-voyager"))
+
+    _ = window_module.draw(w, canvas)
+    if outDir.length > 0 { check(32, savePng(canvas, outDir, "/lander-linux-done-de.png")) }
+
+    _ = pbuf
+    window_module.destroy(w)
+}
+
+fn testBrix(canvas: *Canvas, base: []const u8, env: [*][*]const u8, outDir: []const u8) -> void {
+    var rootBuf: [1024]u8 = undefined
+    const root = pathJoin(&rootBuf, 1024, base, "/brix-root")
+    var tmp: [1024]u8 = undefined
+    check(40, makeDir(pathJoin(&tmp, 1024, root, "/devices")))
+    check(41, makeDir(pathJoin(&tmp, 1024, root, "/volumes/disk1")))
+    check(42, makeDir(pathJoin(&tmp, 1024, root, "/volumes/disk2/system")))
+    check(43, makeDir(pathJoin(&tmp, 1024, root, "/system/programs")))
+
+    // disk0: unmounted whole disk (needs format).
+    check(44, writeDummyFile(pathJoin(&tmp, 1024, root, "/devices/disk0"), 4096))
+    // disk1: mounted empty brixfs volume (ready).
+    check(45, writeDummyFile(pathJoin(&tmp, 1024, root, "/devices/disk1"), 8192))
+    // disk2: mounted active root (symlink /system -> /volumes/disk2/system doesn't work when /system/programs exists,
+    // so link /volumes/disk2/system -> /system instead!).
+    var linkTarget: [1024]u8 = undefined
+    var linkPath: [1024]u8 = undefined
+    // Replace disk2/system dir with symlink to root/system so device+inode match exactly!
+    const d2sys = pathJoin(&linkPath, 1024, root, "/volumes/disk2/system")
+    _ = std.fs.removeDir(d2sys.pointer)
+    const rootSys = pathJoin(&linkTarget, 1024, root, "/system")
+    check(46, std.fs.symbolicLink(rootSys.pointer, d2sys.pointer))
+    check(47, writeDummyFile(pathJoin(&tmp, 1024, root, "/devices/disk2"), 8192))
+    // disk3 + disk3p1: disk3 is partitioned (blocked).
+    check(48, writeDummyFile(pathJoin(&tmp, 1024, root, "/devices/disk3"), 16384))
+    check(49, writeDummyFile(pathJoin(&tmp, 1024, root, "/devices/disk3p1"), 12288))
+
+    // Mock brixfs and install scripts under root/system/programs.
+    var brixfsPathBuf: [1024]u8 = undefined
+    const brixfsPath = pathJoin(&brixfsPathBuf, 1024, root, "/system/programs/brixfs")
+    check(50, writeScript(brixfsPath, "#!/bin/sh\necho \"brixfs: formatted $2\"\nexit 0\n"))
+    var instPathBuf: [1024]u8 = undefined
+    const instPath = pathJoin(&instPathBuf, 1024, root, "/system/programs/install")
+    check(51, writeScript(instPath, "#!/bin/sh\necho \"installed on $1: it is the system from the next boot on\"\nexit 0\n"))
+
+    const wOpt = window_module.create(env, model_module.MODE_BRIXOS, root, "")
+    check(52, wOpt != null)
+    if wOpt == null { return }
+    const w = wOpt.?
+    window_module.fit(w, 1, FONT)
+    window_module.place(w, WIDTH, HEIGHT, 0)
+    window_module.setGerman(w, true)
+    w.*.ready = true
+
+    check(53, w.*.model.diskCount == 5)
+    // disk0 (idx 0): unmounted -> needs format confirmation.
+    model_module.selectDisk(window_module.modelOf(w), 0)
+    check(54, model_module.targetError(window_module.modelOf(w)) == model_module.ERR_NONE)
+    check(55, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_NEED_FORMAT_CONFIRM)
+
+    // disk2 (idx 2): active root -> blocked.
+    model_module.selectDisk(window_module.modelOf(w), 2)
+    check(56, model_module.targetError(window_module.modelOf(w)) == model_module.ERR_DISK_ACTIVE_ROOT)
+
+    // disk3 (idx 3): partitioned whole disk -> blocked.
+    model_module.selectDisk(window_module.modelOf(w), 3)
+    check(57, model_module.targetError(window_module.modelOf(w)) == model_module.ERR_DISK_PARTITIONED)
+
+    // Render brixOS German disk selection screen.
+    model_module.selectDisk(window_module.modelOf(w), 0)
+    _ = window_module.draw(w, canvas)
+    if outDir.length > 0 { check(58, savePng(canvas, outDir, "/lander-brixos-disks-de.png")) }
+
+    // Format + install on disk0 after confirming format.
+    w.*.model.confirmFormat = true
+    check(59, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_NONE)
+    check(60, window_module.startInstall(w))
+    var rounds: usize = 0
+    while w.*.runner.phase == runner_module.PHASE_RUNNING && rounds < 300 {
+        _ = window_module.pollRunner(w)
+        _ = std.time.sleepNanoseconds(15000000)
+        rounds += 1
+    }
+    check(61, w.*.runner.phase == runner_module.PHASE_DONE)
+    check(62, w.*.runner.permille == 1000)
+    var logBuf: [4096]u8 = undefined
+    const logLen = runner_module.copyAllLog(window_module.runnerOf(w), &logBuf, 4096)
+    check(63, std.text.contains(logBuf[0..logLen], "brixfs: formatted"))
+    check(64, std.text.contains(logBuf[0..logLen], "installed on"))
+
+    // Empty mounted volume disk1 (idx 1): ready with zero confirmations.
+    model_module.selectDisk(window_module.modelOf(w), 1)
+    check(65, model_module.optionsError(window_module.modelOf(w)) == model_module.ERR_NONE)
+    check(66, window_module.startInstall(w))
+    rounds = 0
+    while w.*.runner.phase == runner_module.PHASE_RUNNING && rounds < 300 {
+        _ = window_module.pollRunner(w)
+        _ = std.time.sleepNanoseconds(15000000)
+        rounds += 1
+    }
+    check(67, w.*.runner.phase == runner_module.PHASE_DONE)
+
+    // Escape closes when idle.
+    check(68, window_module.event(w, ui_app.EVENT_KEY, keys.ESCAPE, 1, 0, "") & window_module.ACT_QUIT != 0)
+    window_module.destroy(w)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    var outDir: []const u8 = ""
+    if arguments.length > 1 {
+        outDir = std.text.cString(arguments[1])
+        verbose = true
+    }
+    const env = std.process.environmentEntries(arguments)
+    const allocator = std.heap.allocator()
+    const pixelBytes = @intCast(usize, WIDTH) * @intCast(usize, HEIGHT) * 4
+    const mem = allocator.alloc(pixelBytes, 16)
+    if mem == null { return 99 }
+    const pixels: [*]u32 = unsafe { @ptrCast([*]u32, mem.?) }
+    var canvas = Canvas.{ .pixels = pixels, .width = @intCast(usize, WIDTH), .height = @intCast(usize, HEIGHT), .stride = @intCast(usize, WIDTH), .swapRedBlue = false, .device = 0, .opacity = 255 }
+
+    var baseBuf: [128]u8 = undefined
+    var blen = std.text.append(&baseBuf, 0, 128, "/tmp/lander-test-")
+    blen = std.text.appendUnsigned(&baseBuf, blen, 128, std.time.milliseconds())
+    const base = baseBuf[0..blen]
+    check(90, makeDir(base))
+
+    testLinux(&canvas, base, env, outDir)
+    testBrix(&canvas, base, env, outDir)
+
+    var baseZ: [160]u8 = undefined
+    _ = std.fs.removeTree(std.text.zeroTerminated(&baseZ, 160, base))
+    if failed != 0 { return failed }
+    return 13
+}

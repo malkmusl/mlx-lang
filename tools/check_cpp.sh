@@ -197,6 +197,33 @@ cmp -s "$tests/lambdaodr/expected" "$work/lambdaodr.out" || fail "lambdaodr prin
 "$cc" -x c++ -o "$work/constexprmemberunits" "$work/constexprmemberunits_a.o" "$work/constexprmemberunits_b.o" 2>> "$work/constexprmemberunits.err" || fail "linking constexprmemberunits: $(head -3 "$work/constexprmemberunits.err")"
 "$work/constexprmemberunits" > "$work/constexprmemberunits.out" || fail "constexprmemberunits exits with $?"
 cmp -s "$tests/constexprmemberunits/expected" "$work/constexprmemberunits.out" || fail "constexprmemberunits prints otherwise (expected < > got): $(diff "$tests/constexprmemberunits/expected" "$work/constexprmemberunits.out" | head -6)"
+# An inline variable, a static inline member and a template's static
+# member included by two files: one object, constructed once by whichever
+# file's start comes to it first (inlineunits), as two objects and as two
+# files of one run.
+"$cc" -c -o "$work/inlineunits_a.o" "$tests/inlineunits/a.cpp" 2> "$work/inlineunits.err" || fail "-c of inlineunits/a.cpp: $(head -3 "$work/inlineunits.err")"
+"$cc" -c -o "$work/inlineunits_b.o" "$tests/inlineunits/b.cpp" 2>> "$work/inlineunits.err" || fail "-c of inlineunits/b.cpp: $(head -3 "$work/inlineunits.err")"
+"$cc" -x c++ -o "$work/inlineunits" "$work/inlineunits_a.o" "$work/inlineunits_b.o" 2>> "$work/inlineunits.err" || fail "linking inlineunits: $(head -3 "$work/inlineunits.err")"
+"$work/inlineunits" > "$work/inlineunits.out" || fail "inlineunits exits with $?"
+cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunits prints otherwise (expected < > got): $(diff "$tests/inlineunits/expected" "$work/inlineunits.out" | head -6)"
+"$cc" -o "$work/inlineunits" "$tests/inlineunits/a.cpp" "$tests/inlineunits/b.cpp" 2> "$work/inlineunits.err" || fail "inlineunits in one run: $(head -3 "$work/inlineunits.err")"
+"$work/inlineunits" > "$work/inlineunits.out" || fail "inlineunits of one run exits with $?"
+cmp -s "$tests/inlineunits/expected" "$work/inlineunits.out" || fail "inlineunits of one run prints otherwise (expected < > got): $(diff "$tests/inlineunits/expected" "$work/inlineunits.out" | head -6)"
+echo "ok   an inline variable of two files is constructed once"
+# thread_local objects two files share, by their declarations (threadunits):
+# each thread makes its own at its first use in either file and destroys
+# them at its end; an inline one, a template's and a variable template's
+# instance are one object of both, as two objects and as two files of one
+# run.
+"$cc" -c -o "$work/threadunits_a.o" "$tests/threadunits/a.cpp" 2> "$work/threadunits.err" || fail "-c of threadunits/a.cpp: $(head -3 "$work/threadunits.err")"
+"$cc" -c -o "$work/threadunits_b.o" "$tests/threadunits/b.cpp" 2>> "$work/threadunits.err" || fail "-c of threadunits/b.cpp: $(head -3 "$work/threadunits.err")"
+"$cc" -x c++ -o "$work/threadunits" "$work/threadunits_a.o" "$work/threadunits_b.o" 2>> "$work/threadunits.err" || fail "linking threadunits: $(head -3 "$work/threadunits.err")"
+"$work/threadunits" > "$work/threadunits.out" || fail "threadunits exits with $?"
+cmp -s "$tests/threadunits/expected" "$work/threadunits.out" || fail "threadunits prints otherwise (expected < > got): $(diff "$tests/threadunits/expected" "$work/threadunits.out" | head -6)"
+"$cc" -o "$work/threadunits" "$tests/threadunits/a.cpp" "$tests/threadunits/b.cpp" 2> "$work/threadunits.err" || fail "threadunits in one run: $(head -3 "$work/threadunits.err")"
+"$work/threadunits" > "$work/threadunits.out" || fail "threadunits of one run exits with $?"
+cmp -s "$tests/threadunits/expected" "$work/threadunits.out" || fail "threadunits of one run prints otherwise (expected < > got): $(diff "$tests/threadunits/expected" "$work/threadunits.out" | head -6)"
+echo "ok   the thread_local objects of two files are each thread's own, destroyed at its end"
 symbols=$(nm "$work/lambdaodr_b.o" | awk '{ print $NF }' | sort | tr '\n' ' ')
 for name in _ZZ7countervENKUlvE_clEv _ZZZ7countervENKUlvE_clEvE1n _ZZZZ13nestedCountervENKUlvE_clEvENKUlvE_clEvE1s _ZZZ14mutableCountervENUlvE_clEvE1n _ZNK6Widget4makeMUlvE_clEv _ZNK12sharedLambdaMUlvE_clEv _ZZZ21counterThroughPointervENKUlvE_clEvE1n; do
     [[ " $symbols" == *" $name "* ]] || fail "lambdaodr_b.o lacks $name"
@@ -265,6 +292,20 @@ if command -v g++ > /dev/null; then
     "$work/returnlink" > "$work/returnlink.out" 2>&1 || fail "returnlink exits with $?: $(tail -3 "$work/returnlink.out")"
     cmp -s "$link/expected" "$work/returnlink.out" || fail "returnlink prints otherwise (expected < > got): $(diff "$link/expected" "$work/returnlink.out" | head -6)"
     echo "ok   classes returned by value across objects of g++'s and ours, as the ABI passes them"
+    # Structs passed by value across objects of g++'s and ours, to
+    # parameters and through `...` (arglink): each side calls the other's
+    # functions, which return what they saw; `expected` is what a program
+    # made by g++ alone prints. (Without the stack protector, which g++
+    # gives a function holding a va_list and which needs its C library's
+    # guard; without jump tables, whose relocations in an object's data
+    # mlx-ld does not take.)
+    link=$tests/arglink
+    g++ -std=c++20 -fno-rtti -fno-exceptions -fno-sized-deallocation -fno-stack-protector -fno-jump-tables -fPIE -O1 -c -o "$work/arglink_gpp.o" "$link/gpp.cpp" 2> "$work/arglink.err" || fail "g++ does not compile arglink/gpp.cpp: $(head -3 "$work/arglink.err")"
+    "$cc" -c -o "$work/arglink_mlx.o" "$link/mlx.cpp" 2>> "$work/arglink.err" || fail "-c of arglink/mlx.cpp: $(head -3 "$work/arglink.err")"
+    "$cc" -x c++ -o "$work/arglink" "$work/arglink_mlx.o" "$work/arglink_gpp.o" 2>> "$work/arglink.err" || fail "linking arglink: $(head -3 "$work/arglink.err")"
+    "$work/arglink" > "$work/arglink.out" 2>&1 || fail "arglink exits with $?: $(tail -3 "$work/arglink.out")"
+    cmp -s "$link/expected" "$work/arglink.out" || fail "arglink prints otherwise (expected < > got): $(diff "$link/expected" "$work/arglink.out" | head -6)"
+    echo "ok   structs passed by value across objects of g++'s and ours, to parameters and through ..., as the ABI passes them"
 fi
 
 # Prefix snapshots (compiler/cc/snapshot.mlx): the files of each test of

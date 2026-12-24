@@ -8,6 +8,14 @@
 // watched for the matching phase. Data passes through a bounce buffer, as
 // AHCI and virtio do; PRP1/PRP2 (and a PRP list for a transfer over two
 // pages) point the controller at it.
+//
+// A command that gets no answer stays the controller's: it may finish it,
+// and write its data into the bounce buffer, at any time. So nothing more
+// is given to that controller until it was reset (CC.EN cleared and
+// CSTS.RDY gone: it has no command of ours then and touches no memory of
+// ours); the command failed, the disk goes on. When the reset fails, or
+// the next command has no answer either, the disk is taken offline: every
+// call fails at once, and its queues and buffer are never anyone else's.
 const Pci = @import("./pci.mlx").Pci
 const memory = @import("./memory.mlx")
 const layout = @import("../layout.mlx")
@@ -34,11 +42,18 @@ const DOORBELLS: usize = 0x1000
 const REGISTERS: usize = 0x4000
 // CC: EN (bit 0), IOSQES = 6 (64 bytes) at 16, IOCQES = 4 (16 bytes) at 20.
 const CC_ENABLE: u32 = 0x00460001
-// CSTS bits.
+// CC.SHN (bits 15:14): 01, a normal shutdown.
+const CC_SHUTDOWN: u32 = 0x4000
+const CC_SHUTDOWN_BITS: u32 = 0xC000
+// CSTS bits; SHST (bits 3:2): 10, the shutdown is finished.
 const CSTS_RDY: u32 = 0x1
 const CSTS_CFS: u32 = 0x2
+const CSTS_SHUT: u32 = 0x8
+const CSTS_SHUTDOWN_BITS: u32 = 0xC
 // Admin opcodes.
+const ADMIN_DELETE_SQ: usize = 0x00
 const ADMIN_CREATE_SQ: usize = 0x01
+const ADMIN_DELETE_CQ: usize = 0x04
 const ADMIN_CREATE_CQ: usize = 0x05
 const ADMIN_IDENTIFY: usize = 0x06
 // NVM (I/O) opcodes.
@@ -52,6 +67,10 @@ const QUEUE_SIZE: usize = 8
 // become ready or not (CAP.TO, in half seconds); a command is given what a
 // disk at its slowest needs.
 const COMMAND_MS: usize = 30000
+// A shutdown is given what the controller says it takes (RTD3E), between
+// these two.
+const SHUTDOWN_LEAST_MS: usize = 5000
+const SHUTDOWN_MOST_MS: usize = 60000
 
 // A submission/completion queue pair: the two rings (physical), the
 // queue's id, and where we are in each ring (the completion phase flips
@@ -82,6 +101,13 @@ pub const NvmeDisk = struct {
     buffer: usize
     prpList: usize
     cid: usize
+    // The controller has a command it gave no answer to (or was shut
+    // down): it is given none. And how many I/O commands in a row had no
+    // answer.
+    lost: bool
+    unanswered: usize
+    // The shutdown's deadline (0: none asked for).
+    shutdownMs: usize
 
     fn reg(self: *const Self, offset: usize) -> *u32 {
         return unsafe { @ptrFromInt(*u32, self.*.regs + offset) }
@@ -98,14 +124,25 @@ pub const NvmeDisk = struct {
         return unsafe { @ptrFromInt(*u32, self.*.regs + DOORBELLS + index * self.*.stride) }
     }
 
+    // "nvme: disk N: TEXT" (N: among the NVMe disks).
+    fn sayDisk(self: *const Self, text: []const u8) -> void {
+        console.out.write("nvme: disk ")
+        console.out.decimal(self.*.index)
+        console.out.write(": ")
+        console.out.write(text)
+        console.out.write("\n")
+    }
+
     // Puts a 64-byte command on `q`'s submission ring, rings its doorbell,
-    // and waits for the completion with the matching phase. Whether the
-    // controller finished it without error.
+    // and waits for its completion: the one at the head whose phase is
+    // ours and which names the command. Whether the controller finished it
+    // without error. One that gets no answer leaves the controller `lost`.
     fn submit(self: *Self, q: *Queue, opcode: usize, nsid: usize, prp1: usize, prp2: usize, cdw10: usize, cdw11: usize, cdw12: usize) -> bool {
-        self.*.cid += 1
+        if self.*.lost { return false }
+        self.*.cid = (self.*.cid + 1) & 0xFFFF
         const entry = Bytes.pointer(layout.Memory.virtual(q.*.sq) + q.*.tail * 64)
         Bytes.fill(entry, 64, 0)
-        Bytes.write32(entry, 0, opcode | ((self.*.cid & 0xFFFF) << 16))
+        Bytes.write32(entry, 0, opcode | (self.*.cid << 16))
         Bytes.write32(entry, 4, nsid)
         Bytes.write64(entry, 24, prp1)
         Bytes.write64(entry, 32, prp2)
@@ -114,40 +151,70 @@ pub const NvmeDisk = struct {
         Bytes.write32(entry, 48, cdw12)
         q.*.tail = (q.*.tail + 1) % q.*.size
         self.doorbell(q.*.id, false).* = @intCast(u32, q.*.tail)
-        // Watch the completion at the head until its phase flips to ours.
-        const cqe = Bytes.pointer(layout.Memory.virtual(q.*.cq) + q.*.head * 16)
         const deadline = Deadline.after(COMMAND_MS)
-        while (Bytes.read32(cqe, 12) >> 16) & 1 != q.*.phase {
-            if deadline.passed() {
-                console.out.write("nvme: a command got no answer\n")
-                return false
+        while true {
+            // Watch the completion at the head until its phase flips to
+            // ours (and only then read the rest of it).
+            const cqe = Bytes.pointer(layout.Memory.virtual(q.*.cq) + q.*.head * 16)
+            while (Bytes.read32(cqe, 12) >> 16) & 1 != q.*.phase {
+                if deadline.passed() {
+                    console.out.write("nvme: a command got no answer\n")
+                    self.*.lost = true
+                    return false
+                }
             }
+            const answer = Bytes.read32(cqe, 12)
+            q.*.head = (q.*.head + 1) % q.*.size
+            if q.*.head == 0 { q.*.phase = q.*.phase ^ 1 }
+            self.doorbell(q.*.id, true).* = @intCast(u32, q.*.head)
+            if answer & 0xFFFF == self.*.cid { return (answer >> 17) & 0x7FFF == 0 }
+            self.sayDisk("a completion of no command of ours is passed over")
         }
-        const status = (Bytes.read32(cqe, 12) >> 17) & 0x7FFF
-        q.*.head = (q.*.head + 1) % q.*.size
-        if q.*.head == 0 { q.*.phase = q.*.phase ^ 1 }
-        self.doorbell(q.*.id, true).* = @intCast(u32, q.*.head)
-        return status == 0
+        return false
     }
+
+    // A command on the I/O queue (nothing else is on it). After one
+    // without an answer the controller is reset (see the top): this one
+    // failed either way.
+    fn command(self: *Self, opcode: usize, prp1: usize, prp2: usize, cdw10: usize, cdw11: usize, cdw12: usize) -> bool {
+        if self.*.lost { return false }
+        const done = self.submit(&self.*.io, opcode, 1, prp1, prp2, cdw10, cdw11, cdw12)
+        if self.*.lost { self.recover() } else { self.*.unanswered = 0 }
+        return done
+    }
+
+    fn recover(self: *Self) -> void {
+        const blockSize = self.*.blockSize
+        const capacity = self.*.capacity
+        self.*.unanswered += 1
+        if self.*.unanswered < 2 && self.stop() && self.enable() && self.*.blockSize == blockSize && self.*.capacity == capacity {
+            self.sayDisk("its controller was reset, the disk goes on")
+            return
+        }
+        self.*.lost = true
+        self.sayDisk("taken offline (its controller does not answer; every access fails from here on)")
+    }
+
+    // How long the controller takes at most to become ready or not
+    // (CAP.TO, in half seconds; at least one), in milliseconds.
+    fn readyMs(self: *const Self) -> usize { return (((@intCast(usize, self.reg(CAP).*) >> 24) & 0xFF) + 1) * 500 }
 
     // Brings the controller up: resets it, sets the admin queue, enables
     // it, and creates the one I/O queue. False when it does not come ready.
-    fn start(self: *Self) -> bool {
-        self.*.stride = 4 << @intCast(u6, self.reg(CAP_HIGH).* & 0xF)
-        var size = @intCast(usize, self.reg(CAP).* & 0xFFFF) + 1
-        if size > QUEUE_SIZE { size = QUEUE_SIZE }
-        // Disable, and wait for it to go not-ready.
-        self.reg(CC).* = self.reg(CC).* & @intCast(u32, 0xFFFFFFFF ^ 1)
-        // (CAP.TO: the longest the controller takes to change its ready
-        // bit, in half seconds; at least one.)
-        const readyMs = (((@intCast(usize, self.reg(CAP).*) >> 24) & 0xFF) + 1) * 500
-        var deadline = Deadline.after(readyMs)
-        while self.reg(CSTS).* & CSTS_RDY != 0 {
-            if deadline.passed() {
-                console.out.write("nvme: the controller does not stop\n")
-                return false
-            }
+    pub fn start(self: *Self) -> bool {
+        self.*.lost = false
+        self.*.unanswered = 0
+        self.*.shutdownMs = 0
+        // (The last doorbell used is the I/O completion queue's, the
+        // fourth: the registers mapped must reach over it.)
+        self.*.stride = @intCast(usize, 4) << @intCast(u6, self.reg(CAP_HIGH).* & 0xF)
+        if DOORBELLS + 4 * self.*.stride > REGISTERS {
+            console.out.write("nvme: a controller whose doorbells are ")
+            console.out.decimal(self.*.stride)
+            console.out.write(" bytes apart is not driven\n")
+            return false
         }
+        if !self.stop() { return false }
         const frames = memory.allFrames()
         self.*.admin.sq = frames.allocate()
         self.*.admin.cq = frames.allocate()
@@ -156,6 +223,29 @@ pub const NvmeDisk = struct {
         self.*.buffer = frames.allocateContiguous(BUFFER_PAGES)
         self.*.prpList = frames.allocate()
         if self.*.admin.sq == 0 || self.*.admin.cq == 0 || self.*.io.sq == 0 || self.*.io.cq == 0 || self.*.buffer == 0 || self.*.prpList == 0 { return false }
+        return self.enable()
+    }
+
+    // The controller disabled (a reset: what it had of commands is gone),
+    // waited for until it says it is not ready.
+    fn stop(self: *Self) -> bool {
+        self.reg(CC).* = self.reg(CC).* & @intCast(u32, 0xFFFFFFFF ^ 1)
+        const deadline = Deadline.after(self.readyMs())
+        while self.reg(CSTS).* & CSTS_RDY != 0 {
+            if deadline.passed() {
+                console.out.write("nvme: the controller does not stop\n")
+                return false
+            }
+        }
+        return true
+    }
+
+    // The controller, stopped, enabled with empty queues, its I/O queues
+    // made and its namespace asked about.
+    fn enable(self: *Self) -> bool {
+        self.*.lost = false
+        var size = @intCast(usize, self.reg(CAP).* & 0xFFFF) + 1
+        if size > QUEUE_SIZE { size = QUEUE_SIZE }
         self.*.admin.id = 0
         self.*.admin.size = size
         self.*.admin.tail = 0
@@ -175,7 +265,7 @@ pub const NvmeDisk = struct {
         self.write64Reg(ASQ, self.*.admin.sq)
         self.write64Reg(ACQ, self.*.admin.cq)
         self.reg(CC).* = CC_ENABLE
-        deadline = Deadline.after(readyMs)
+        const deadline = Deadline.after(self.readyMs())
         while self.reg(CSTS).* & CSTS_RDY == 0 {
             if self.reg(CSTS).* & CSTS_CFS != 0 {
                 console.out.write("nvme: the controller says it failed\n")
@@ -195,6 +285,44 @@ pub const NvmeDisk = struct {
         return self.identify()
     }
 
+    // The controller told that the power goes, as the specification has a
+    // normal shutdown: no command is given to it from here on, its I/O
+    // queues are deleted (submission, then completion), then CC.SHN says
+    // it. It writes back what it keeps in memory and marks its own tables
+    // clean; without this every power off counts as an unsafe one. (All
+    // the disks are told before one is waited for: finishShutdown.)
+    pub fn beginShutdown(self: *Self) -> void {
+        if !self.*.present || self.*.lost { return }
+        // What the controller says it takes (Identify Controller's RTD3E,
+        // microseconds; 0: it does not say).
+        var takes: usize = 0
+        if self.submit(&self.*.admin, ADMIN_IDENTIFY, 0, self.*.buffer, 0, 1, 0, 0) {
+            takes = Bytes.read32(Bytes.pointer(layout.Memory.virtual(self.*.buffer)), 88) / 1000
+        }
+        if takes < SHUTDOWN_LEAST_MS { takes = SHUTDOWN_LEAST_MS }
+        if takes > SHUTDOWN_MOST_MS { takes = SHUTDOWN_MOST_MS }
+        const qid: usize = 1
+        if self.submit(&self.*.admin, ADMIN_DELETE_SQ, 0, 0, 0, qid, 0, 0) { _ = self.submit(&self.*.admin, ADMIN_DELETE_CQ, 0, 0, 0, qid, 0, 0) }
+        self.*.lost = true
+        self.reg(CC).* = (self.reg(CC).* & ~CC_SHUTDOWN_BITS) | CC_SHUTDOWN
+        self.*.shutdownMs = takes
+    }
+
+    // The shutdown asked for waited for: whether the controller finished
+    // it.
+    pub fn finishShutdown(self: *Self) -> bool {
+        if self.*.shutdownMs == 0 { return false }
+        const deadline = Deadline.after(self.*.shutdownMs)
+        self.*.shutdownMs = 0
+        while self.reg(CSTS).* & CSTS_SHUTDOWN_BITS != CSTS_SHUT {
+            if deadline.passed() {
+                self.sayDisk("its controller does not finish the shutdown")
+                return false
+            }
+        }
+        return true
+    }
+
     // IDENTIFY the first namespace: its size in logical blocks and the
     // size of a block.
     fn identify(self: *Self) -> bool {
@@ -202,13 +330,27 @@ pub const NvmeDisk = struct {
         const data = Bytes.pointer(layout.Memory.virtual(self.*.buffer))
         const blocks = Bytes.read64(data, 0)
         if blocks == 0 { return false }
-        // LBA format: the index in FLBAS (byte 26) picks a format at byte
-        // 128 + i*4; its LBADS (byte 2 of that) is log2 the block size.
-        const format = @intCast(usize, data[26]) & 0xF
-        const lbads = (Bytes.read32(data, 128 + format * 4) >> 16) & 0xFF
-        var blockSize: usize = @intCast(usize, 1) << @intCast(u6, lbads)
-        if blockSize < 512 { blockSize = 512 }
-        self.*.blockSize = blockSize
+        // LBA format: the number in FLBAS (byte 26: bits 3:0, and above
+        // them bits 6:5 where there are more than 16) picks a format at
+        // byte 128 + i*4; its LBADS (byte 2 of that) is log2 the block
+        // size, its MS (bytes 0 and 1) the bytes of metadata that go with
+        // each block. Those would need room of their own beside the data
+        // (the command names none: they would go to address 0) or behind
+        // each block (and the data would not fit the buffer), so such a
+        // namespace is not driven, nor is one whose blocks are not of 512
+        // bytes to the buffer's size.
+        const flbas = @intCast(usize, data[26])
+        const format = Bytes.read32(data, 128 + ((flbas & 0xF) | ((flbas & 0x60) >> 1)) * 4)
+        const lbads = (format >> 16) & 0xFF
+        if format & 0xFFFF != 0 || lbads < 9 || lbads > 15 {
+            console.out.write("nvme: a namespace formatted with blocks of 2^")
+            console.out.decimal(lbads)
+            console.out.write(" bytes and ")
+            console.out.decimal(format & 0xFFFF)
+            console.out.write(" bytes of metadata each is not driven\n")
+            return false
+        }
+        self.*.blockSize = @intCast(usize, 1) << @intCast(u6, lbads)
         self.*.capacity = blocks
         self.*.readOnly = false
         self.*.present = true
@@ -234,12 +376,14 @@ pub const NvmeDisk = struct {
             prp2 = self.*.prpList
         }
         const opcode = if writing { NVM_WRITE } else { NVM_READ }
-        return self.submit(&self.*.io, opcode, 1, self.*.buffer, prp2, lba & 0xFFFFFFFF, lba >> 32, (blocks - 1) & 0xFFFF)
+        return self.command(opcode, self.*.buffer, prp2, lba & 0xFFFFFFFF, lba >> 32, (blocks - 1) & 0xFFFF)
     }
 
-    pub fn sizeInBytes(self: *const Self) -> usize { return self.*.capacity * self.*.blockSize }
+    // (The device's count of blocks is a 64-bit word of its own: one
+    // whose bytes pass 2^63 is no disk's, and the disk has no size.)
+    pub fn sizeInBytes(self: *const Self) -> usize { return if self.*.blockSize == 0 || self.*.capacity > 0x7FFFFFFFFFFFFFFF / self.*.blockSize { 0 } else { self.*.capacity * self.*.blockSize } }
 
-    pub fn flush(self: *Self) -> bool { return self.submit(&self.*.io, NVM_FLUSH, 1, 0, 0, 0, 0, 0) }
+    pub fn flush(self: *Self) -> bool { return self.command(NVM_FLUSH, 0, 0, 0, 0, 0) }
 
     fn maxBlocks(self: *const Self) -> usize { return BUFFER_PAGES * Page.SIZE / self.*.blockSize }
 
@@ -297,6 +441,23 @@ var diskCount: usize = 0 // (per run)
 
 pub fn count() -> usize { return diskCount }
 pub fn diskAt(index: usize) -> *NvmeDisk { return &disks[index] }
+
+// Every disk's controller told that the power goes, then each waited for:
+// how many finished it.
+pub fn shutdownAll() -> usize {
+    var k: usize = 0
+    while k < diskCount {
+        disks[k].beginShutdown()
+        k += 1
+    }
+    var finished: usize = 0
+    k = 0
+    while k < diskCount {
+        if disks[k].finishShutdown() { finished += 1 }
+        k += 1
+    }
+    return finished
+}
 
 // Every NVMe controller's first namespace, made ready: how many disks.
 pub fn probeAll() -> usize {

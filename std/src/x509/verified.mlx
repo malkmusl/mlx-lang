@@ -1,0 +1,236 @@
+// std.x509.verified: what this process has verified already, so that the
+// next connection to a host does not verify the same chain again
+// (std.x509's verifyServer asks here first, and says here what verified).
+// Two memories, shared by the process's threads under one lock:
+//
+//   - chains: that a server's certificates, exactly these, in this order,
+//     verified for this host against this trust store under these rules
+//     with nothing wrong. The key is the SHA-256 of all of that
+//     (std.x509's chainKey; the store by the digest of its anchors, so a
+//     store that changed is another store). It holds for CHAIN_SECONDS at
+//     most, and only at a time every certificate of the path it stood on
+//     (the anchor's among them) is valid at. Of what goes into a
+//     verification nothing but the time can change while the key stays
+//     the same;
+//   - signatures: that a CA certificate, exactly this, was signed by this
+//     key. The same few intermediates sign most of the web, so a chain of
+//     a host never seen mostly costs the one signature of its own
+//     certificate. That one number signs another does not change with
+//     time, store or host: these stay until there is no room (the one
+//     used longest ago goes) or forget.
+//
+// Only what verified is remembered; that something did not is not, it is
+// found out anew each time. The signature a server makes in the handshake
+// (that it has the certificate's key) is none of these: it is checked in
+// every full handshake.
+//
+// The clocks: a chain is remembered with the time it was verified at
+// (the clock's second, as the caller verified) and with the monotonic
+// clock's millisecond. It is let go when either clock says its time is
+// over, when the time is before the one it was verified at, and when the
+// clock has gone back since (it moved less than the monotonic one did).
+const sync = @import("../sync/word.mlx")
+
+// The most of each kept, and how long a chain is good for: what Chromium
+// has for the same (256 chains, 30 minutes).
+pub const CHAINS: usize = 256
+pub const SIGNATURES: usize = 128
+pub const CHAIN_SECONDS: i64 = 1800
+// How far the clock may fall behind the monotonic one before it was set
+// back: it counts whole seconds, and NTP turns it slowly.
+const DRIFT_SECONDS: i64 = 5
+
+// A SHA-256 as words.
+pub const Key = struct {
+    words: [4]u64
+}
+
+const Chain = struct {
+    key: Key
+    // When it was last used, a count (0: the slot is free).
+    used: u64
+    // When it was verified: the caller's second, the monotonic clock's
+    // millisecond.
+    at: i64
+    atMs: usize
+    // The seconds between which every certificate of its path is valid.
+    from: i64
+    until: i64
+}
+
+const Signature = struct {
+    key: Key
+    used: u64
+}
+
+var lock: @shared(u32) = 0
+var chainSlots: @shared([CHAINS]Chain) = undefined
+var signatureSlots: @shared([SIGNATURES]Signature) = undefined
+var uses: @shared(u64) = 0
+
+pub fn keyOf(digest: [*]const u8) -> Key {
+    var key: Key = undefined
+    var word: usize = 0
+    while word < 4 {
+        var value: u64 = 0
+        var byte: usize = 0
+        while byte < 8 {
+            value = (value << 8) | @intCast(u64, digest[word * 8 + byte])
+            byte += 1
+        }
+        key.words[word] = value
+        word += 1
+    }
+    return key
+}
+
+fn same(a: *const Key, b: *const Key) -> bool {
+    return a.*.words[0] == b.*.words[0] && a.*.words[1] == b.*.words[1] && a.*.words[2] == b.*.words[2] && a.*.words[3] == b.*.words[3]
+}
+
+// (Used under the lock. A slot is free, `used` 0, as undefined data
+// begins.)
+fn chains() -> [*]Chain { return unsafe { @ptrCast([*]Chain, &chainSlots) } }
+fn signatures() -> [*]Signature { return unsafe { @ptrCast([*]Signature, &signatureSlots) } }
+
+// Forgets all of it: the next chain is verified from the start.
+pub fn forget() -> void {
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < CHAINS {
+        chains()[index].used = 0
+        index += 1
+    }
+    index = 0
+    while index < SIGNATURES {
+        signatures()[index].used = 0
+        index += 1
+    }
+    sync.unlockWord(&lock)
+}
+
+fn nextUse() -> u64 {
+    unsafe {
+        uses += 1
+        return uses
+    }
+}
+
+// Whether `chain` still holds at the second `moment` and the monotonic
+// millisecond `ms`.
+fn holds(chain: *const Chain, moment: i64, ms: usize) -> bool {
+    if moment < chain.*.from || moment > chain.*.until { return false }
+    if moment < chain.*.at || ms < chain.*.atMs { return false }
+    const passed = moment - chain.*.at
+    const ran = @intCast(i64, (ms - chain.*.atMs) / 1000)
+    if passed > CHAIN_SECONDS || ran > CHAIN_SECONDS { return false }
+    return passed + DRIFT_SECONDS >= ran
+}
+
+// Whether the chain of `key` verified and still holds, at the second
+// `moment` and the monotonic millisecond `ms`. One that no longer does is
+// let go.
+pub fn chainKnown(key: *const Key, moment: i64, ms: usize) -> bool {
+    var known = false
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < CHAINS {
+        const slot: *Chain = &chains()[index]
+        if slot.*.used != 0 && same(&slot.*.key, key) {
+            known = holds(slot, moment, ms)
+            slot.*.used = if known { nextUse() } else { 0 }
+            break
+        }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return known
+}
+
+// The chain of `key` verified with nothing wrong, at the second `moment`
+// and the monotonic millisecond `ms`; its path's certificates are all
+// valid from the second `from` until `until`.
+pub fn rememberChain(key: *const Key, moment: i64, ms: usize, from: i64, until: i64) -> void {
+    sync.lockWord(&lock)
+    // Its own slot, a free one, or the one used longest ago.
+    var chosen: usize = 0
+    var index: usize = 0
+    while index < CHAINS {
+        const slot: *Chain = &chains()[index]
+        if slot.*.used != 0 && same(&slot.*.key, key) {
+            chosen = index
+            break
+        }
+        if slot.*.used < chains()[chosen].used { chosen = index }
+        index += 1
+    }
+    const slot: *Chain = &chains()[chosen]
+    slot.*.key = key.*
+    slot.*.used = nextUse()
+    slot.*.at = moment
+    slot.*.atMs = ms
+    slot.*.from = from
+    slot.*.until = until
+    sync.unlockWord(&lock)
+}
+
+pub fn signatureKnown(key: *const Key) -> bool {
+    var known = false
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < SIGNATURES {
+        const slot: *Signature = &signatures()[index]
+        if slot.*.used != 0 && same(&slot.*.key, key) {
+            known = true
+            slot.*.used = nextUse()
+            break
+        }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return known
+}
+
+pub fn rememberSignature(key: *const Key) -> void {
+    sync.lockWord(&lock)
+    var chosen: usize = 0
+    var index: usize = 0
+    while index < SIGNATURES {
+        const slot: *Signature = &signatures()[index]
+        if slot.*.used != 0 && same(&slot.*.key, key) {
+            chosen = index
+            break
+        }
+        if slot.*.used < signatures()[chosen].used { chosen = index }
+        index += 1
+    }
+    const slot: *Signature = &signatures()[chosen]
+    slot.*.key = key.*
+    slot.*.used = nextUse()
+    sync.unlockWord(&lock)
+}
+
+// How many of each are remembered now.
+pub fn chainCount() -> usize {
+    var count: usize = 0
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < CHAINS {
+        if chains()[index].used != 0 { count += 1 }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return count
+}
+
+pub fn signatureCount() -> usize {
+    var count: usize = 0
+    sync.lockWord(&lock)
+    var index: usize = 0
+    while index < SIGNATURES {
+        if signatures()[index].used != 0 { count += 1 }
+        index += 1
+    }
+    sync.unlockWord(&lock)
+    return count
+}

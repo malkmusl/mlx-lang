@@ -1,230 +1,219 @@
-// std.sync, the untyped layer (Smart Threads step 8, S1b;
-// docs/internals/threads/SMART-INTERFACE.md 5.3, SMART-RUNTIME.md 4.1):
-// the word layer (a thread sleeps on a word of memory while it holds a
-// value, another wakes it), `Lock` and `Once`. Every wait goes through
-// std's seam (std/bootstrap/os/wait.mlx: a private futex on Linux,
-// memory_wait and memory_wake on brixOS). Outside the compiler's
-// closure: this module may use @pause.
+// std.sync (Smart Threads steps 8 and 19, S1b and S2;
+// docs/internals/threads/SMART-INTERFACE.md 5.3, SMART-RUNTIME.md 3.4,
+// 4.1): the word layer (a thread sleeps on a word of memory while it
+// holds a value, another wakes it: std/src/sync/word.mlx, whose names
+// are these), `Lock` and `Once`, the parking lot, and the typed layer
+// (std/src/sync/*.mlx: Mutex(T, level) and its guards, RwLock, Atomic,
+// AtomicOwner, Lazy, Condition, Latch, Event, Semaphore, Channel(T),
+// Shared, Frozen, Region). Every wait goes through std's seam
+// (std/bootstrap/os/wait.mlx: a private futex on Linux, memory_wait and
+// memory_wake on brixOS). Outside the compiler's closure: this module
+// may use @pause.
 //
 // A program reaches it as @import("std.sync"): std.mlx does not import
-// it, so a program without threads compiles as before.
-const seam = @import("../bootstrap/os/wait.mlx")
+// it, so a program without threads compiles as before. std's own
+// modules that only lock a word import std/src/sync/word.mlx.
+const words = @import("./sync/word.mlx")
+const moving = @import("./sync/move.mlx")
+const parking = @import("./sync/park.mlx")
+const holding = @import("./sync/held.mlx")
+const mutexes = @import("./sync/mutex.mlx")
+const rwlocks = @import("./sync/rwlock.mlx")
+const atomics = @import("./sync/atomic.mlx")
+const lazies = @import("./sync/lazy.mlx")
+const signals = @import("./sync/signal.mlx")
+const channels = @import("./sync/channel.mlx")
+const frozens = @import("./sync/frozen.mlx")
+const regions = @import("./sync/region.mlx")
+const inheriting = @import("./sync/pi.mlx")
+const shared = @import("./shared.mlx")
 
 // wake's count for every sleeper.
-pub const ALL: u32 = seam.ALL
+pub const ALL: u32 = words.ALL
 
 // Sleeps while `word` holds `expected`. It returns after a wake, at once
 // when the word holds another value, or for no reason: the caller looks
-// at the word again, always.
-pub fn wait(word: *u32, expected: u32) -> void { _ = seam.wait(word, expected) }
+// at the word again, always. An `unsafe fn` of kind `raw` (IF 6).
+pub inline unsafe blocking(raw) fn wait(word: @shared(*u32), expected: u32) -> void { unsafe { return words.wait(word, expected) } }
 
 // Wakes up to `count` of the threads sleeping on `word` (ALL: every one).
-pub fn wake(word: *u32, count: u32) -> void { _ = seam.wake(word, count) }
+pub inline fn wake(word: @shared(*u32), count: u32) -> void { return words.wake(word, count) }
+
+// Wakes up to `wakes` sleepers of `from` and has up to `moves` more sleep
+// on `to`, when `from` still holds `expected`: how many of both, null when
+// it does not (std/src/sync/move.mlx).
+pub inline unsafe fn move(from: @shared(*u32), expected: u32, to: @shared(*u32), wakes: u32, moves: u32) -> ?u32 { unsafe { return moving.move(from, expected, to, wakes, moves) } }
 
 // Gives the processor to another thread that is ready to run.
-pub fn yield() -> void { _ = seam.yield() }
-
-// How often a lock that finds its word taken looks again, with a pause
-// between, before it sleeps: a holder on another processor usually lets
-// go within that.
-const SPINS: u32 = 100
+pub inline fn yield() -> void { return words.yield() }
 
 // A lock on one word: 0 free, 1 held, 2 held with a sleeper (or one that
 // may sleep). Not recursive: a thread that takes it again waits for
 // ever (with one thread: the program's own upcall that takes it again).
 pub const Lock = struct {
-    word: u32
+    word: @shared(u32)
 
     pub fn init() -> Lock { return Lock.{ .word = 0 } }
 
+    // The three operations are `unsafe fn`s (spec/00-language/unsafe.xml,
+    // UnsafeFunctions): nothing ties an `unlock` to the `lock` it ends, or
+    // what the lock guards to the lock, so the caller answers for both. A
+    // call stands inside unsafe. (Mutex(T, level) is the safe form.)
+
     // Takes the lock when it is free: whether it did.
-    pub inline fn tryLock(self: *Lock) -> bool { return tryLockWord(&self.*.word) }
+    pub inline unsafe fn tryLock(self: *const Lock) -> bool { return tryLockWord(&self.*.word) }
 
-    pub inline fn lock(self: *Lock) -> void { return lockWord(&self.*.word) }
+    pub inline unsafe blocking(bounded) fn lock(self: *const Lock) -> void { return lockWord(&self.*.word) }
 
-    pub inline fn unlock(self: *Lock) -> void { return unlockWord(&self.*.word) }
+    pub inline unsafe fn unlock(self: *const Lock) -> void { return unlockWord(&self.*.word) }
 }
 
 // Lock's three operations on a bare word, for the structures that keep
-// their lock word inside a record of their own (std.sql, fontconfig,
-// the shaper's and the collation's caches).
-pub inline fn tryLockWord(word: *u32) -> bool { return @cmpxchgStrong(u32, word, 0, 1, acquire, monotonic).0 }
+// their lock word inside a record of their own (std/src/sync/word.mlx).
+pub inline fn tryLockWord(word: @shared(*u32)) -> bool { return words.tryLockWord(word) }
 
-pub fn lockWord(word: *u32) -> void {
-    if @cmpxchgStrong(u32, word, 0, 1, acquire, monotonic).0 { return }
-    lockSlow(word)
-}
+pub inline blocking(bounded) fn lockWord(word: @shared(*u32)) -> void { return words.lockWord(word) }
 
-pub fn unlockWord(word: *u32) -> void {
-    if @atomicRmw(u32, word, xchg, 0, release) == 2 { _ = seam.wake(word, 1) }
-}
-
-fn lockSlow(word: *u32) -> void {
-    var spins: u32 = 0
-    while spins < SPINS {
-        if @atomicLoad(u32, word, monotonic) == 0 {
-            if @cmpxchgWeak(u32, word, 0, 1, acquire, monotonic).0 { return }
-        }
-        @pause()
-        spins += 1
-    }
-    // From here the word says 2 while anyone holds it: the holder that
-    // lets go wakes one sleeper, which takes it as 2 again (there may be
-    // more).
-    while @atomicRmw(u32, word, xchg, 2, acquire) != 0 { _ = seam.wait(word, 2) }
-}
+pub inline fn unlockWord(word: @shared(*u32)) -> void { return words.unlockWord(word) }
 
 // Once: a function run exactly once however many threads ask; every
 // asker returns after it has run. 0 not run, 1 running, 2 running with
 // a sleeper, 3 done.
-pub const Once = struct {
-    state: u32
+pub const Once = @sealed(@noncopy(struct {
+    state: @shared(u32)
 
-    pub fn init() -> Once { return Once.{ .state = 0 } }
+    pub fn init() -> Self { return Self.{ .state = 0 } }
 
-    pub fn done(self: *Once) -> bool { return @atomicLoad(u32, &self.*.state, acquire) == ONCE_DONE }
+    pub fn done(self: *const Self) -> bool { return @atomicLoad(u32, &self.*.state, acquire) == ONCE_DONE }
 
-    pub fn callFn(self: *Once, body: fn() -> void) -> void {
+    pub blocking(bounded) fn callFn(self: *const Self, body: fn() -> void) -> void {
         if @atomicLoad(u32, &self.*.state, acquire) == ONCE_DONE { return }
         onceSlow(&self.*.state, body)
     }
-}
+}))
 
 const ONCE_RUNNING: u32 = 1
 const ONCE_WAITED: u32 = 2
 const ONCE_DONE: u32 = 3
 
-fn onceSlow(state: *u32, body: fn() -> void) -> void {
+// (The function runs under a leaf, IF 4, T1: the thread holds one more
+// typed lock, at LEAF, until it returns, and so do those that wait for
+// it. A Once reached while a leaf is held ends the program, as a lock
+// would; one that has run takes nothing.)
+blocking(bounded) fn onceSlow(state: @shared(*u32), body: fn() -> void) -> void {
+    holding.rise(holding.LEAF)
     if @cmpxchgStrong(u32, state, 0, ONCE_RUNNING, acquire, acquire).0 {
         body()
-        if @atomicRmw(u32, state, xchg, ONCE_DONE, release) == ONCE_WAITED { _ = seam.wake(state, ALL) }
+        if @atomicRmw(u32, state, xchg, ONCE_DONE, release) == ONCE_WAITED { words.wake(state, ALL) }
+        holding.drop(holding.LEAF)
         return
     }
     while true {
         const seen = @atomicLoad(u32, state, acquire)
-        if seen == ONCE_DONE { return }
+        if seen == ONCE_DONE {
+            holding.drop(holding.LEAF)
+            return
+        }
         if seen == ONCE_RUNNING {
             _ = @cmpxchgStrong(u32, state, ONCE_RUNNING, ONCE_WAITED, monotonic, monotonic)
         } else {
-            _ = seam.wait(state, ONCE_WAITED)
+            unsafe { words.wait(state, ONCE_WAITED) }
         }
     }
 }
 
-// The parking lot (docs/internals/threads/SMART-RUNTIME.md 2.6): the
-// waits of one thread on another (a send, a signal, a join). A waiter
-// links its park record into the object's wait list, under the list's
-// lock word, and sleeps on the record's state, its park word. A grant
-// moves the state WAITING -> GRANTED, a cancel WAITING -> CANCELLED, each
-// by compare-exchange, and wakes the word: exactly one of the two wins.
-// A std thread's record is in its block (std.thread.parkRecord()); any
-// other thread keeps one of its own. One code path on both systems.
-pub const WAITING: u32 = 1
-pub const GRANTED: u32 = 2
-pub const CANCELLED: u32 = 3
+// The parking lot (docs/internals/threads/SMART-RUNTIME.md 2.6;
+// std/src/sync/park.mlx): the waits of one thread on another (a send, a
+// signal, a join).
+pub const WAITING: u32 = parking.WAITING
+pub const GRANTED: u32 = parking.GRANTED
+pub const CANCELLED: u32 = parking.CANCELLED
+pub const Parked = parking.Parked
+pub const WaitList = parking.WaitList
 
-pub const Parked = struct {
-    state: u32                  // the park word: 0, WAITING, GRANTED, CANCELLED
-    reserved: u32
-    list: usize                 // the WaitList it is linked into (0: none)
-    next: usize
-    previous: usize
-    object: usize               // what it waits for (the caller's word)
+// (Functions, not `const` names of the others': a call through such a name
+// is one through a pointer, which has no kind and which a borrow is not
+// given to.)
+pub inline unsafe blocking(raw) fn park(list: *WaitList, record: *Parked) -> u32 { unsafe { return parking.park(list, record) } }
 
-    pub fn init() -> Parked { return Parked.{ .state = 0, .reserved = 0, .list = 0, .next = 0, .previous = 0, .object = 0 } }
-}
+pub inline unsafe blocking(raw) fn parkUnder(list: *WaitList, record: *Parked, word: @shared(*u32)) -> u32 { unsafe { return parking.parkUnder(list, record, word) } }
 
-pub const WaitList = struct {
-    word: u32                   // the list's lock (Lock's protocol)
-    reserved: u32
-    first: usize
-    last: usize
+pub inline unsafe fn unpark(record: usize) -> void { unsafe { return parking.unpark(record) } }
 
-    pub fn init() -> WaitList { return WaitList.{ .word = 0, .reserved = 0, .first = 0, .last = 0 } }
+pub inline fn cancel(record: *Parked) -> bool { return parking.cancel(record) }
 
-    pub fn lock(self: *WaitList) -> void { lockWord(&self.*.word) }
+// The typed layer (docs/internals/threads/SMART-INTERFACE.md 5.3; the
+// files of std/src/sync). A generic type is given through a function of
+// this module: a `const` of another module's generic is not one.
 
-    pub fn unlock(self: *WaitList) -> void { unlockWord(&self.*.word) }
+// The level of a typed lock under which no other is taken.
+pub const LEAF: u16 = holding.LEAF
 
-    // With the lock held: links `record` last, WAITING for `object`.
-    pub fn link(self: *WaitList, record: *Parked, object: usize) -> void {
-        record.*.list = @intFromPtr(self)
-        record.*.object = object
-        record.*.next = 0
-        record.*.previous = self.*.last
-        if self.*.last == 0 {
-            self.*.first = @intFromPtr(record)
-        } else {
-            unsafe { @ptrFromInt(*Parked, self.*.last).*.next = @intFromPtr(record) }
-        }
-        self.*.last = @intFromPtr(record)
-        @atomicStore(u32, &record.*.state, WAITING, release)
-    }
+// The typed locks a thread holds (std/src/sync/held.mlx): std.thread
+// keeps one in each thread's block.
+pub const Held = holding.Held
 
-    // With the lock held: grants the first record still waiting and
-    // unlinks it (one a cancel won is unlinked on the way): its address,
-    // 0 when none waits. The caller wakes it with unpark() once it has
-    // let the lock go.
-    pub fn grantFirst(self: *WaitList) -> usize {
-        while self.*.first != 0 {
-            const record = unsafe { @ptrFromInt(*Parked, self.*.first) }
-            unlinkFrom(self, record)
-            if @cmpxchgStrong(u32, &record.*.state, WAITING, GRANTED, acq_rel, acquire).0 { return @intFromPtr(record) }
-        }
-        return 0
-    }
+// How many typed locks the calling thread holds.
+pub inline fn heldCount() -> u32 { return holding.count() }
 
-    // With the lock held: whether no record is linked.
-    pub fn empty(self: *const WaitList) -> bool { return self.*.first == 0 }
-}
+// Before a wait for another thread (a sibling wait, a join): ends the
+// program when the calling thread holds a typed lock. Every such wait of
+// std calls it; a wait a program builds on the word layer should.
+pub inline fn beforeWait() -> void { return holding.free() }
 
-fn unlinkFrom(list: *WaitList, record: *Parked) -> void {
-    if record.*.previous == 0 {
-        list.*.first = record.*.next
-    } else {
-        unsafe { @ptrFromInt(*Parked, record.*.previous).*.next = record.*.next }
-    }
-    if record.*.next == 0 {
-        list.*.last = record.*.previous
-    } else {
-        unsafe { @ptrFromInt(*Parked, record.*.next).*.previous = record.*.previous }
-    }
-    record.*.list = 0
-    record.*.next = 0
-    record.*.previous = 0
-}
+pub fn Mutex(comptime T: type, comptime level: u16) -> type { return mutexes.Mutex(T, level) }
 
-// Sleeps, after the list's lock was let go, until `record` is granted or
-// cancelled: GRANTED or CANCELLED. A cancelled record is unlinked here,
-// under the list's lock, unless a grant passed it first.
-pub fn park(list: *WaitList, record: *Parked) -> u32 {
-    while true {
-        const state = @atomicLoad(u32, &record.*.state, acquire)
-        if state != WAITING {
-            if state == CANCELLED {
-                list.lock()
-                if record.*.list != 0 { unlinkFrom(list, record) }
-                list.unlock()
-            }
-            return state
-        }
-        _ = seam.wait(&record.*.state, WAITING)
-    }
-    return 0
-}
+pub fn Guard(comptime T: type, comptime level: u16) -> type { return mutexes.Guard(T, level) }
 
-// The waker's half of a grant (grantFirst's answer), after the list's
-// lock was let go. The waiter may have seen the grant and gone on: the
-// wake is then one without a cause, which every park takes.
-pub fn unpark(record: usize) -> void {
-    if record == 0 { return }
-    unsafe { _ = seam.wake(&@ptrFromInt(*Parked, record).*.state, 1) }
-}
+pub fn TryGuard(comptime T: type, comptime level: u16) -> type { return mutexes.TryGuard(T, level) }
 
-// WAITING -> CANCELLED and the wake: whether this cancel won (a record
-// granted first, or not waiting, is left as it is).
-pub fn cancel(record: *Parked) -> bool {
-    if !@cmpxchgStrong(u32, &record.*.state, WAITING, CANCELLED, acq_rel, acquire).0 { return false }
-    _ = seam.wake(&record.*.state, 1)
-    return true
-}
+pub fn RwLock(comptime T: type, comptime level: u16) -> type { return rwlocks.RwLock(T, level) }
+
+pub fn ReadGuard(comptime T: type, comptime level: u16) -> type { return rwlocks.ReadGuard(T, level) }
+
+pub fn WriteGuard(comptime T: type, comptime level: u16) -> type { return rwlocks.WriteGuard(T, level) }
+
+pub fn Atomic(comptime T: type) -> type { return atomics.Atomic(T) }
+
+pub fn AtomicOwner(comptime T: type) -> type { return atomics.AtomicOwner(T) }
+
+pub const TakeError = atomics.TakeError
+
+pub fn Lazy(comptime T: type) -> type { return lazies.Lazy(T) }
+
+// Lazy(T)'s value from a maker that may fail (std/src/sync/lazy.mlx).
+pub blocking(bounded) fn lazyTryGetFn(comptime T: type, comptime E: type, lazy: *const Lazy(T), make: fn() -> E!T) -> E!@immutable(*const T) { return lazies.tryGetFn(T, E, lazy, make) }
+
+// A lock whose holder is served by its waiters' priority, and a condition
+// for it, for raw and real-time threads: `unsafe fn`s throughout, no level
+// asked (std/src/sync/pi.mlx).
+pub const PiMutex = inheriting.PiMutex
+pub const PiCondition = inheriting.PiCondition
+
+pub const WaitError = signals.WaitError
+pub const Condition = signals.Condition
+pub const Latch = signals.Latch
+pub const Event = signals.Event
+pub const Semaphore = signals.Semaphore
+
+pub const ChannelError = channels.ChannelError
+
+pub fn Channel(comptime T: type) -> type { return channels.Channel(T) }
+
+pub fn Shared(comptime T: type) -> type { return frozens.Shared(T) }
+
+pub fn Frozen(comptime T: type) -> type { return frozens.Frozen(T) }
+
+pub fn FrozenSlice(comptime T: type) -> type { return frozens.FrozenSlice(T) }
+
+// (Written out: a name for a generic function of another module does not
+// carry its type parameter today.)
+pub fn freeze(comptime T: type, allocator: shared.SharedAllocator, value: T) -> shared.AllocError!Frozen(T) { return frozens.freeze(T, allocator, @move(value)) }
+
+pub fn freezeCopy(comptime T: type, allocator: shared.SharedAllocator, items: []const T) -> shared.AllocError!FrozenSlice(T) { return frozens.freezeCopy(T, allocator, items) }
+
+pub const Region = regions.Region
+pub const FrozenRegion = regions.FrozenRegion
+pub const RegionError = regions.RegionError
+
+pub fn Ref(comptime T: type) -> type { return regions.Ref(T) }

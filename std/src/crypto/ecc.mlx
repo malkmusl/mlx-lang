@@ -12,16 +12,35 @@
 // Points are encoded as SEC 1 says: 04 | x | y, or 02/03 | x compressed;
 // scalars and coordinates are big-endian, `size` bytes (32, 48 or 66).
 //
-// The arithmetic is std.crypto.bignum's, in Montgomery's form, and the
-// points are added with the complete formulas of Renes, Costello and
-// Batina ("Complete addition formulas for prime order elliptic curves",
-// 2016, algorithm 4 for a = -3): one formula for every pair of points,
-// the point at infinity and doubling included, so no case depends on a
-// secret. Scalars are multiplied two bits at a time from a table read
-// whole at every step (a small one: see std.crypto.bignum on locals).
+// Numbers are in Montgomery's form. On x86-64 P-256's and P-384's
+// products are in the processor's own instructions, made for their primes
+// (std/src/crypto/x86_64/field.mlx); elsewhere, and for P-521 and the
+// orders, they are std.crypto.bignum's. A computation has its points,
+// tables and intermediate numbers in one of std.crypto.machine's areas
+// (Work): the functions here that take a Work work there, and their
+// pointers to numbers point there.
+//
+// What is done with a secret (key pairs, ECDH, signing) takes the same
+// steps and reads the same memory for every scalar: points are added and
+// doubled with the complete formulas of Renes, Costello and Batina
+// ("Complete addition formulas for prime order elliptic curves", 2016,
+// algorithms 4 and 6 for a = -3), which hold for every pair of points,
+// the point at infinity included, and the scalar's digits, four bits
+// each, pick from a table that is read whole (scalarMul).
+//
+// Verifying a signature has no secret and may look: Jacobian
+// coordinates, both scalars in one ladder in signed digits with zeroes
+// between them (wNAF), the generator's multiples from a table made
+// beforehand (std.crypto.points), and no inversion at the end. The
+// addition's two exceptions, equal and opposite points, are looked for
+// and done right (jacobianSum).
 
 const bignum = @import("./bignum.mlx")
+const machine = @import("./machine.mlx")
+const native = @import("./x86_64/field.mlx")
+const points = @import("./points.mlx")
 const random = @import("../random.mlx")
+const word = @import("../sync/word.mlx")
 
 pub const CurveName = enum(u8) {
     p256,
@@ -29,15 +48,22 @@ pub const CurveName = enum(u8) {
     p521,
 }
 
+// Whose products a curve's field has: std.crypto.bignum's, or those made
+// for one of the two primes.
+const Arithmetic = enum(u8) {
+    general,
+    prime256,
+    prime384,
+}
+
 pub const Curve = struct {
     name: CurveName
+    arithmetic: Arithmetic
     // Limbs of an element, bytes of an encoded one.
     n: usize
     size: usize
     field: bignum.Modulus
     order: bignum.Modulus
-    fieldStorage: [27]u64
-    orderStorage: [27]u64
     // The order's length in bits.
     bits: usize
     // b and the generator in Montgomery's form.
@@ -71,12 +97,45 @@ const P521_GX: [66]u8 = [66]u8{ 0, 198, 133, 142, 6, 183, 4, 4, 233, 205, 158, 6
 const P521_GY: [66]u8 = [66]u8{ 1, 24, 57, 41, 106, 120, 154, 59, 192, 4, 92, 138, 95, 180, 44, 125, 27, 217, 152, 245, 68, 73, 87, 155, 68, 104, 23, 175, 189, 23, 39, 62, 102, 44, 151, 238, 114, 153, 94, 244, 38, 64, 197, 80, 185, 1, 63, 173, 7, 97, 53, 60, 112, 134, 162, 114, 194, 64, 136, 190, 148, 118, 159, 209, 102, 80 }
 const P384_GY: [48]u8 = [48]u8{ 54, 23, 222, 74, 150, 38, 44, 111, 93, 158, 152, 191, 146, 146, 220, 41, 248, 244, 29, 189, 40, 154, 20, 124, 233, 218, 49, 19, 181, 240, 184, 192, 10, 96, 177, 206, 29, 126, 129, 157, 122, 67, 29, 124, 144, 234, 14, 95 }
 
+// The three curves, each made when it is first asked for, and the numbers
+// of their primes and orders; what a Curve points at. (Were the numbers in
+// the Curve itself, it would point at itself, and the compiler would take
+// a local one from the aggregate arena, for good.)
+var made: [3]Curve = undefined
+var numbers: [162]u64 = undefined
+// 0: not made, 1: a thread is at it, 2: made.
+var states: [3]u32 = [3]u32{ 0, 0, 0 }
+
 pub fn curveInit(curve: *Curve, name: CurveName) -> void {
+    const index = @intCast(usize, @intFromEnum(name))
+    const ready = &made[index]
+    if @atomicLoad(u32, &states[index], acquire) != 2 {
+        if @cmpxchgStrong(u32, &states[index], 0, 1, acquire, acquire).0 {
+            const all: [*]u64 = &numbers
+            make(ready, name, all + index * 54)
+            @atomicStore(u32, &states[index], 2, release)
+        }
+        while @atomicLoad(u32, &states[index], acquire) != 2 { word.yield() }
+    }
     curve.*.name = name
-    const fieldStorage: [*]u64 = &curve.*.fieldStorage
-    const orderStorage: [*]u64 = &curve.*.orderStorage
-    bignum.modulusStorage(&curve.*.field, fieldStorage, 9)
-    bignum.modulusStorage(&curve.*.order, orderStorage, 9)
+    curve.*.arithmetic = Arithmetic.general
+    if machine.has(machine.WORDS) {
+        if name == CurveName.p256 { curve.*.arithmetic = Arithmetic.prime256 }
+        if name == CurveName.p384 { curve.*.arithmetic = Arithmetic.prime384 }
+    }
+    curve.*.n = ready.*.n
+    curve.*.size = ready.*.size
+    curve.*.bits = ready.*.bits
+    curve.*.field = ready.*.field
+    curve.*.order = ready.*.order
+    curve.*.b = ready.*.b
+    curve.*.gx = ready.*.gx
+    curve.*.gy = ready.*.gy
+}
+
+fn make(curve: *Curve, name: CurveName, storage: [*]u64) -> void {
+    bignum.modulusStorage(&curve.*.field, storage, 9)
+    bignum.modulusStorage(&curve.*.order, storage + 27, 9)
     var x: [9]u64 = undefined
     var y: [9]u64 = undefined
     var b: [9]u64 = undefined
@@ -136,27 +195,158 @@ pub fn curveInit(curve: *Curve, name: CurveName) -> void {
     bignum.toMontgomery(&curve.*.field, cy, py)
 }
 
-fn mul(curve: *Curve, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
-    bignum.montMul(&curve.*.field, out, a, b)
+// --- Work in an area ----------------------------------------------------
+
+// The limbs from one number of an area to the next (an even number,
+// whatever the curve), and from one point to the next: x, y and z, in
+// projective coordinates or, for verification, in Jacobian ones.
+const STEP: usize = 10
+const POINT: usize = 30
+
+// A computation's area: first the curve's b and a zero, then eight
+// temporaries that the functions on points use, then what the computation
+// places itself, from `free` up. (Its points and tables are more than a
+// function's frame holds; see std.crypto.bignum.)
+const Work = struct {
+    arithmetic: Arithmetic
+    n: usize
+    field: bignum.Modulus
+    b: [*]u64
+    nothing: [*]u64
+    t: [*]u64
+    free: [*]u64
+    area: [*]u64
 }
 
-fn plus(curve: *Curve, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
-    bignum.modAdd(&curve.*.field, out, a, b)
+fn begin(curve: *Curve, work: *Work) -> void {
+    const area = machine.take()
+    work.*.area = area
+    work.*.arithmetic = curve.*.arithmetic
+    work.*.n = curve.*.n
+    work.*.field = curve.*.field
+    work.*.b = area
+    work.*.nothing = area + STEP
+    work.*.t = area + 2 * STEP
+    work.*.free = area + 10 * STEP
+    bignum.copy(area, &curve.*.b, curve.*.n)
+    bignum.zero(area + STEP, STEP)
 }
 
-fn minus(curve: *Curve, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
-    bignum.modSub(&curve.*.field, out, a, b)
+// The area back, `used` limbs from `free` up wiped with the rest.
+fn finish(work: *Work, used: usize) -> void { machine.give(work.*.area, 10 * STEP + used) }
+
+fn mul(work: *Work, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if work.*.arithmetic == Arithmetic.prime256 {
+            native.p256Mul(out, a, b)
+            return
+        }
+        if work.*.arithmetic == Arithmetic.prime384 {
+            native.p384Mul(out, a, b)
+            return
+        }
+    }
+    bignum.montMul(&work.*.field, out, a, b)
 }
 
-fn setInfinity(curve: *Curve, point: *Point) -> void {
-    const n = curve.*.n
-    const x: [*]u64 = &point.*.x
-    const y: [*]u64 = &point.*.y
-    const z: [*]u64 = &point.*.z
-    const one: [*]const u64 = curve.*.field.one
-    bignum.zero(x, n)
-    bignum.copy(y, one, n)
-    bignum.zero(z, n)
+fn square(work: *Work, out: [*]u64, a: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if work.*.arithmetic == Arithmetic.prime256 {
+            native.p256Square(out, a)
+            return
+        }
+        if work.*.arithmetic == Arithmetic.prime384 {
+            native.p384Square(out, a)
+            return
+        }
+    }
+    bignum.montMul(&work.*.field, out, a, a)
+}
+
+fn plus(work: *Work, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if work.*.arithmetic == Arithmetic.prime256 {
+            native.p256Add(out, a, b)
+            return
+        }
+        if work.*.arithmetic == Arithmetic.prime384 {
+            native.p384Add(out, a, b)
+            return
+        }
+    }
+    bignum.modAdd(&work.*.field, out, a, b)
+}
+
+fn minus(work: *Work, out: [*]u64, a: [*]const u64, b: [*]const u64) -> void {
+    if comptime machine.X86_64 {
+        if work.*.arithmetic == Arithmetic.prime256 {
+            native.p256Sub(out, a, b)
+            return
+        }
+        if work.*.arithmetic == Arithmetic.prime384 {
+            native.p384Sub(out, a, b)
+            return
+        }
+    }
+    bignum.modSub(&work.*.field, out, a, b)
+}
+
+// (A secret's multiple of a point tells about it by its Z.)
+fn clear(point: *Point) -> void {
+    bignum.zero(&point.*.x, 9)
+    bignum.zero(&point.*.y, 9)
+    bignum.zero(&point.*.z, 9)
+}
+
+inline fn place(work: *Work, out: [*]u64, a: [*]const u64) -> void { bignum.copy(out, a, work.*.n) }
+
+// A caller's point into an area, and back.
+fn bringPoint(work: *Work, out: [*]u64, point: *Point) -> void {
+    place(work, out, &point.*.x)
+    place(work, out + STEP, &point.*.y)
+    place(work, out + 2 * STEP, &point.*.z)
+}
+
+fn returnPoint(work: *Work, point: *Point, from: [*]const u64) -> void {
+    place(work, &point.*.x, from)
+    place(work, &point.*.y, from + STEP)
+    place(work, &point.*.z, from + 2 * STEP)
+}
+
+// a = a^-1 modulo the field's prime (Fermat: a^(p-2); zero stays zero).
+// The exponent is the curve's, no secret: the time is the same for every
+// a. `room`: INVERT limbs.
+const INVERT: usize = 8 * STEP
+
+fn invertNear(work: *Work, a: [*]u64, room: [*]u64) -> void {
+    var power: [9]u64 = undefined
+    const exponent: [*]u64 = &power
+    const bits = lessTwo(&work.*.field, exponent)
+    bignum.montExpSliding(&work.*.field, a, a, exponent, bits, room, 4)
+}
+
+// m - 2, and its length in bits.
+fn lessTwo(modulus: *bignum.Modulus, out: [*]u64) -> usize {
+    var twoLimbs: [9]u64 = [9]u64{ 2, 0, 0, 0, 0, 0, 0, 0, 0 }
+    const m: [*]const u64 = modulus.*.m
+    const ignored = bignum.sub(out, m, &twoLimbs, modulus.*.n)
+    return bignum.bitLength(out, modulus.*.n)
+}
+
+// out = a^-1 modulo the order, in the caller's memory.
+fn invert(modulus: *bignum.Modulus, out: [*]u64, a: [*]const u64) -> void {
+    var power: [9]u64 = undefined
+    const exponent: [*]u64 = &power
+    const bits = lessTwo(modulus, exponent)
+    var table: [72]u64 = undefined
+    bignum.montExpSliding(modulus, out, a, exponent, bits, &table, 4)
+    bignum.zero(&table, 72)
+}
+
+fn setInfinity(work: *Work, point: [*]u64) -> void {
+    bignum.zero(point, POINT)
+    const one: [*]const u64 = work.*.field.one
+    place(work, point + STEP, one)
 }
 
 pub fn setGenerator(curve: *Curve, point: *Point) -> void {
@@ -174,187 +364,284 @@ pub fn setGenerator(curve: *Curve, point: *Point) -> void {
 
 // out = p + q, any points (out may be either).
 pub fn pointAdd(curve: *Curve, out: *Point, p: *Point, q: *Point) -> void {
-    const n = curve.*.n
-    const b: [*]const u64 = &curve.*.b
-    const x1: [*]const u64 = &p.*.x
-    const y1: [*]const u64 = &p.*.y
-    const z1: [*]const u64 = &p.*.z
-    const x2: [*]const u64 = &q.*.x
-    const y2: [*]const u64 = &q.*.y
-    const z2: [*]const u64 = &q.*.z
-    var a0: [9]u64 = undefined
-    var a1: [9]u64 = undefined
-    var a2: [9]u64 = undefined
-    var a3: [9]u64 = undefined
-    var a4: [9]u64 = undefined
-    var ax: [9]u64 = undefined
-    var ay: [9]u64 = undefined
-    var az: [9]u64 = undefined
-    const t0: [*]u64 = &a0
-    const t1: [*]u64 = &a1
-    const t2: [*]u64 = &a2
-    const t3: [*]u64 = &a3
-    const t4: [*]u64 = &a4
-    const x3: [*]u64 = &ax
-    const y3: [*]u64 = &ay
-    const z3: [*]u64 = &az
-    mul(curve, t0, x1, x2)
-    mul(curve, t1, y1, y2)
-    mul(curve, t2, z1, z2)
-    plus(curve, t3, x1, y1)
-    plus(curve, t4, x2, y2)
-    mul(curve, t3, t3, t4)
-    plus(curve, t4, t0, t1)
-    minus(curve, t3, t3, t4)
-    plus(curve, t4, y1, z1)
-    plus(curve, x3, y2, z2)
-    mul(curve, t4, t4, x3)
-    plus(curve, x3, t1, t2)
-    minus(curve, t4, t4, x3)
-    plus(curve, x3, x1, z1)
-    plus(curve, y3, x2, z2)
-    mul(curve, x3, x3, y3)
-    plus(curve, y3, t0, t2)
-    minus(curve, y3, x3, y3)
-    mul(curve, z3, b, t2)
-    minus(curve, x3, y3, z3)
-    plus(curve, z3, x3, x3)
-    plus(curve, x3, x3, z3)
-    minus(curve, z3, t1, x3)
-    plus(curve, x3, t1, x3)
-    mul(curve, y3, b, y3)
-    plus(curve, t1, t2, t2)
-    plus(curve, t2, t1, t2)
-    minus(curve, y3, y3, t2)
-    minus(curve, y3, y3, t0)
-    plus(curve, t1, y3, y3)
-    plus(curve, y3, t1, y3)
-    plus(curve, t1, t0, t0)
-    plus(curve, t0, t1, t0)
-    minus(curve, t0, t0, t2)
-    mul(curve, t1, t4, y3)
-    mul(curve, t2, t0, y3)
-    mul(curve, y3, x3, z3)
-    plus(curve, y3, y3, t2)
-    mul(curve, x3, x3, t3)
-    minus(curve, x3, x3, t1)
-    mul(curve, z3, t4, z3)
-    mul(curve, t1, t3, t0)
-    plus(curve, z3, z3, t1)
-    const ox: [*]u64 = &out.*.x
-    const oy: [*]u64 = &out.*.y
-    const oz: [*]u64 = &out.*.z
-    bignum.copy(ox, x3, n)
-    bignum.copy(oy, y3, n)
-    bignum.copy(oz, z3, n)
+    var work: Work = undefined
+    begin(curve, &work)
+    const first = work.free
+    const second = first + POINT
+    bringPoint(&work, first, p)
+    bringPoint(&work, second, q)
+    sum(&work, first, first, second)
+    returnPoint(&work, out, first)
+    finish(&work, 2 * POINT)
 }
 
-fn selectPoint(curve: *Curve, out: *Point, flag: u64, a: *Point, b: *Point) -> void {
-    const n = curve.*.n
-    bignum.select(&out.*.x, flag, &a.*.x, &b.*.x, n)
-    bignum.select(&out.*.y, flag, &a.*.y, &b.*.y, n)
-    bignum.select(&out.*.z, flag, &a.*.z, &b.*.z, n)
+fn sum(work: *Work, out: [*]u64, p: [*]const u64, q: [*]const u64) -> void {
+    const b: [*]const u64 = work.*.b
+    const x1 = p
+    const y1 = p + STEP
+    const z1 = p + 2 * STEP
+    const x2 = q
+    const y2 = q + STEP
+    const z2 = q + 2 * STEP
+    const t0 = work.*.t
+    const t1 = work.*.t + STEP
+    const t2 = work.*.t + 2 * STEP
+    const t3 = work.*.t + 3 * STEP
+    const t4 = work.*.t + 4 * STEP
+    const x3 = work.*.t + 5 * STEP
+    const y3 = work.*.t + 6 * STEP
+    const z3 = work.*.t + 7 * STEP
+    mul(work, t0, x1, x2)
+    mul(work, t1, y1, y2)
+    mul(work, t2, z1, z2)
+    plus(work, t3, x1, y1)
+    plus(work, t4, x2, y2)
+    mul(work, t3, t3, t4)
+    plus(work, t4, t0, t1)
+    minus(work, t3, t3, t4)
+    plus(work, t4, y1, z1)
+    plus(work, x3, y2, z2)
+    mul(work, t4, t4, x3)
+    plus(work, x3, t1, t2)
+    minus(work, t4, t4, x3)
+    plus(work, x3, x1, z1)
+    plus(work, y3, x2, z2)
+    mul(work, x3, x3, y3)
+    plus(work, y3, t0, t2)
+    minus(work, y3, x3, y3)
+    mul(work, z3, b, t2)
+    minus(work, x3, y3, z3)
+    plus(work, z3, x3, x3)
+    plus(work, x3, x3, z3)
+    minus(work, z3, t1, x3)
+    plus(work, x3, t1, x3)
+    mul(work, y3, b, y3)
+    plus(work, t1, t2, t2)
+    plus(work, t2, t1, t2)
+    minus(work, y3, y3, t2)
+    minus(work, y3, y3, t0)
+    plus(work, t1, y3, y3)
+    plus(work, y3, t1, y3)
+    plus(work, t1, t0, t0)
+    plus(work, t0, t1, t0)
+    minus(work, t0, t0, t2)
+    mul(work, t1, t4, y3)
+    mul(work, t2, t0, y3)
+    mul(work, y3, x3, z3)
+    plus(work, y3, y3, t2)
+    mul(work, x3, x3, t3)
+    minus(work, x3, x3, t1)
+    mul(work, z3, t4, z3)
+    mul(work, t1, t3, t0)
+    plus(work, z3, z3, t1)
+    place(work, out, x3)
+    place(work, out + STEP, y3)
+    place(work, out + 2 * STEP, z3)
 }
+
+// out = 2p, any point (out may be p).
+fn double(work: *Work, out: [*]u64, p: [*]const u64) -> void {
+    const b: [*]const u64 = work.*.b
+    const x = p
+    const y = p + STEP
+    const z = p + 2 * STEP
+    const t0 = work.*.t
+    const t1 = work.*.t + STEP
+    const t2 = work.*.t + 2 * STEP
+    const t3 = work.*.t + 3 * STEP
+    const x3 = work.*.t + 4 * STEP
+    const y3 = work.*.t + 5 * STEP
+    const z3 = work.*.t + 6 * STEP
+    square(work, t0, x)
+    square(work, t1, y)
+    square(work, t2, z)
+    mul(work, t3, x, y)
+    plus(work, t3, t3, t3)
+    mul(work, z3, x, z)
+    plus(work, z3, z3, z3)
+    mul(work, y3, b, t2)
+    minus(work, y3, y3, z3)
+    plus(work, x3, y3, y3)
+    plus(work, y3, x3, y3)
+    minus(work, x3, t1, y3)
+    plus(work, y3, t1, y3)
+    mul(work, y3, x3, y3)
+    mul(work, x3, x3, t3)
+    plus(work, t3, t2, t2)
+    plus(work, t2, t2, t3)
+    mul(work, z3, b, z3)
+    minus(work, z3, z3, t2)
+    minus(work, z3, z3, t0)
+    plus(work, t3, z3, z3)
+    plus(work, z3, z3, t3)
+    plus(work, t3, t0, t0)
+    plus(work, t0, t3, t0)
+    minus(work, t0, t0, t2)
+    mul(work, t0, t0, z3)
+    plus(work, y3, y3, t0)
+    mul(work, t0, y, z)
+    plus(work, t0, t0, t0)
+    mul(work, z3, t0, z3)
+    minus(work, x3, x3, z3)
+    mul(work, z3, t0, t1)
+    plus(work, z3, z3, z3)
+    plus(work, z3, z3, z3)
+    place(work, out, x3)
+    place(work, out + STEP, y3)
+    place(work, out + 2 * STEP, z3)
+}
+
+// The entries of scalarMul's tables: p to 8p.
+const WINDOW: usize = 8
 
 // out = k * p, the scalar's limbs (curve.n of them, any value below
-// 2^(64n)), two bits at a time: two doublings and the addition of an
-// entry of a table of 0, p, 2p, 3p, read whole at every step.
+// 2^(64n)).
 pub fn scalarMul(curve: *Curve, out: *Point, p: *Point, scalar: [*]const u64) -> void {
-    var table: [4]Point = undefined
-    setInfinity(curve, &table[0])
-    table[1] = p.*
-    pointAdd(curve, &table[2], p, p)
-    pointAdd(curve, &table[3], &table[2], p)
-    var result: Point = undefined
-    setInfinity(curve, &result)
-    var chosen: Point = undefined
-    var windows = curve.*.n * 32
-    while windows > 0 {
-        windows -= 1
-        pointAdd(curve, &result, &result, &result)
-        pointAdd(curve, &result, &result, &result)
-        const digit = (scalar[windows / 32] >> @intCast(u64, (windows % 32) * 2)) & 3
-        setInfinity(curve, &chosen)
-        var index: usize = 1
-        while index < 4 {
-            const difference = @intCast(u64, index) ^ digit
-            const hit = ((difference | (0 -% difference)) >> 63) ^ 1
-            selectPoint(curve, &chosen, hit, &table[index], &chosen)
-            index += 1
-        }
-        pointAdd(curve, &result, &result, &chosen)
+    var work: Work = undefined
+    begin(curve, &work)
+    bringPoint(&work, work.free, p)
+    multiply(&work, work.free, scalar, work.free + POINT)
+    returnPoint(&work, out, work.free)
+    finish(&work, POINT + MULTIPLY)
+}
+
+// What multiply needs of the area: three tables, two points, two numbers.
+const MULTIPLY: usize = 3 * WINDOW * STEP + 2 * POINT + 2 * STEP
+
+// p = k * p: the scalar in digits of four bits from -8 to 8; four
+// doublings and the addition of an entry of a table of p to 8p, or of
+// minus it, or of the point at infinity.
+fn multiply(work: *Work, p: [*]u64, scalar: [*]const u64, room: [*]u64) -> void {
+    const n = work.*.n
+    const xs = room
+    const ys = xs + WINDOW * STEP
+    const zs = ys + WINDOW * STEP
+    const result = zs + WINDOW * STEP
+    const chosen = result + POINT
+    const from = chosen + POINT
+    const turned = from + STEP
+    bignum.zero(xs, 3 * WINDOW * STEP)
+    bignum.zero(chosen, POINT)
+    bignum.copy(result, p, POINT)
+    var entry: usize = 0
+    while entry < WINDOW {
+        if entry > 0 { sum(work, result, result, p) }
+        place(work, xs + entry * STEP, result)
+        place(work, ys + entry * STEP, result + STEP)
+        place(work, zs + entry * STEP, result + 2 * STEP)
+        entry += 1
     }
-    out.* = result
+    const one: [*]const u64 = work.*.field.one
+    setInfinity(work, result)
+    var window = n * 16 + 1
+    while window > 0 {
+        window -= 1
+        const digit = bignum.windowDigit(scalar, n, window)
+        const size = digit & 15
+        const negative = digit >> 4
+        if window < n * 16 {
+            double(work, result, result)
+            double(work, result, result)
+            double(work, result, result)
+            double(work, result, result)
+        }
+        // (For a digit of 0: all zeroes, and then y = 1, infinity.)
+        const none = 0 -% (((size | (0 -% size)) >> 63) ^ 1)
+        bignum.pick(chosen, xs, size -% 1, STEP, WINDOW)
+        bignum.pick(chosen + 2 * STEP, zs, size -% 1, STEP, WINDOW)
+        bignum.pick(from, ys, size -% 1, STEP, WINDOW)
+        var limb: usize = 0
+        while limb < n {
+            from[limb] = from[limb] | (one[limb] & none)
+            limb += 1
+        }
+        minus(work, turned, work.*.nothing, from)
+        bignum.select(chosen + STEP, negative, turned, from, n)
+        sum(work, result, result, chosen)
+    }
+    bignum.copy(p, result, POINT)
 }
 
 // The affine coordinates, plain numbers; false for the point at
 // infinity.
 pub fn toAffine(curve: *Curve, point: *Point, x: [*]u64, y: [*]u64) -> bool {
-    const n = curve.*.n
-    const z: [*]const u64 = &point.*.z
-    if bignum.isZero(z, n) == 1 { return false }
-    var inverted: [9]u64 = undefined
-    const zi: [*]u64 = &inverted
-    bignum.montInverse(&curve.*.field, zi, z)
-    const px: [*]const u64 = &point.*.x
-    const py: [*]const u64 = &point.*.y
-    mul(curve, x, px, zi)
-    mul(curve, y, py, zi)
-    bignum.fromMontgomery(&curve.*.field, x, x)
-    bignum.fromMontgomery(&curve.*.field, y, y)
+    var work: Work = undefined
+    begin(curve, &work)
+    bringPoint(&work, work.free, point)
+    const finite = affine(&work, work.free, x, y, work.free + POINT)
+    finish(&work, POINT + INVERT)
+    return finite
+}
+
+// The same of a point in the area, which is changed.
+fn affine(work: *Work, point: [*]u64, x: [*]u64, y: [*]u64, room: [*]u64) -> bool {
+    const z = point + 2 * STEP
+    if bignum.isZero(z, work.*.n) == 1 { return false }
+    invertNear(work, z, room)
+    // Out of Montgomery's form with the inverse: z^-1 R / R.
+    const unit = work.*.t
+    bignum.zero(unit, STEP)
+    unit[0] = 1
+    mul(work, z, z, unit)
+    mul(work, point, point, z)
+    mul(work, point + STEP, point + STEP, z)
+    place(work, x, point)
+    place(work, y, point + STEP)
     return true
 }
 
 // y^2 = x^3 - 3x + b for x and y in Montgomery's form.
-fn onCurve(curve: *Curve, x: [*]const u64, y: [*]const u64) -> bool {
-    var left: [9]u64 = undefined
-    var right: [9]u64 = undefined
-    var scratch: [9]u64 = undefined
-    const l: [*]u64 = &left
-    const r: [*]u64 = &right
-    const s: [*]u64 = &scratch
-    const b: [*]const u64 = &curve.*.b
-    mul(curve, l, y, y)
-    mul(curve, r, x, x)
-    mul(curve, r, r, x)
-    plus(curve, s, x, x)
-    plus(curve, s, s, x)
-    minus(curve, r, r, s)
-    plus(curve, r, r, b)
-    return bignum.equal(l, r, curve.*.n) == 1
+fn onCurve(work: *Work, x: [*]const u64, y: [*]const u64) -> bool {
+    const l = work.*.t
+    const r = l + STEP
+    square(work, l, y)
+    rightSide(work, r, x)
+    return bignum.equal(l, r, work.*.n) == 1
+}
+
+// out = x^3 - 3x + b, out not x.
+fn rightSide(work: *Work, out: [*]u64, x: [*]const u64) -> void {
+    const s = work.*.t + 2 * STEP
+    square(work, out, x)
+    mul(work, out, out, x)
+    plus(work, s, x, x)
+    plus(work, s, s, x)
+    minus(work, out, out, s)
+    plus(work, out, out, work.*.b)
 }
 
 // A SEC 1 encoding into a point; false for anything that is not a point
 // of the curve (the point at infinity included).
 pub fn decodePoint(curve: *Curve, bytes: [*]const u8, length: usize, point: *Point) -> bool {
-    const n = curve.*.n
-    const size = curve.*.size
-    const p: [*]const u64 = curve.*.field.m
-    const x: [*]u64 = &point.*.x
-    const y: [*]u64 = &point.*.y
-    const z: [*]u64 = &point.*.z
+    var work: Work = undefined
+    begin(curve, &work)
+    const decoded = decode(&work, curve.*.size, bytes, length, work.free, work.free + POINT)
+    if decoded { returnPoint(&work, point, work.free) }
+    finish(&work, POINT + DECODE)
+    return decoded
+}
+
+// What decode needs of the area besides the point's place.
+const DECODE: usize = 8 * STEP
+
+fn decode(work: *Work, size: usize, bytes: [*]const u8, length: usize, point: [*]u64, room: [*]u64) -> bool {
+    const n = work.*.n
+    const p: [*]const u64 = work.*.field.m
+    const squared: [*]const u64 = work.*.field.squared
+    const x = point
+    const y = point + STEP
     if length == 1 + 2 * size && bytes[0] == 4 {
         if !bignum.fromBytes(x, n, bytes + 1, size) { return false }
         if !bignum.fromBytes(y, n, bytes + 1 + size, size) { return false }
         if bignum.less(x, p, n) == 0 || bignum.less(y, p, n) == 0 { return false }
-        bignum.toMontgomery(&curve.*.field, x, x)
-        bignum.toMontgomery(&curve.*.field, y, y)
+        mul(work, x, x, squared)
+        mul(work, y, y, squared)
     } else if length == 1 + size && (bytes[0] == 2 || bytes[0] == 3) {
         if !bignum.fromBytes(x, n, bytes + 1, size) { return false }
         if bignum.less(x, p, n) == 0 { return false }
-        bignum.toMontgomery(&curve.*.field, x, x)
-        // y = (x^3 - 3x + b)^((p + 1) / 4): both primes are 3 mod 4.
-        var value: [9]u64 = undefined
-        var scratch: [9]u64 = undefined
-        const v: [*]u64 = &value
-        const s: [*]u64 = &scratch
-        const b: [*]const u64 = &curve.*.b
-        mul(curve, v, x, x)
-        mul(curve, v, v, x)
-        plus(curve, s, x, x)
-        plus(curve, s, s, x)
-        minus(curve, v, v, s)
-        plus(curve, v, v, b)
+        mul(work, x, x, squared)
+        // y = (x^3 - 3x + b)^((p + 1) / 4): the primes are 3 mod 4.
+        rightSide(work, y, x)
         var power: [9]u64 = undefined
         const exponent: [*]u64 = &power
         var unit: [9]u64 = [9]u64{ 1, 0, 0, 0, 0, 0, 0, 0, 0 }
@@ -367,22 +654,19 @@ pub fn decodePoint(curve: *Curve, bytes: [*]const u8, length: usize, point: *Poi
             power[index] = (power[index] >> 2) | (next << 62)
             index += 1
         }
-        bignum.montExp(&curve.*.field, y, v, exponent, 64 * n)
-        var plain: [9]u64 = undefined
-        const py: [*]u64 = &plain
-        bignum.fromMontgomery(&curve.*.field, py, y)
-        if (plain[0] & 1) != @intCast(u64, bytes[0] & 1) {
-            var zero: [9]u64 = undefined
-            const nothing: [*]u64 = &zero
-            bignum.zero(nothing, n)
-            minus(curve, y, nothing, y)
-        }
+        bignum.montExpSliding(&work.*.field, y, y, exponent, bignum.bitLength(exponent, n), room, 4)
+        // y as a plain number, for its last bit.
+        const plain = room
+        bignum.zero(plain, 2 * STEP)
+        plain[0] = 1
+        mul(work, plain, plain, y)
+        if (plain[0] & 1) != @intCast(u64, bytes[0] & 1) { minus(work, y, work.*.nothing, y) }
     } else {
         return false
     }
-    if !onCurve(curve, x, y) { return false }
-    const one: [*]const u64 = curve.*.field.one
-    bignum.copy(z, one, n)
+    if !onCurve(work, x, y) { return false }
+    const one: [*]const u64 = work.*.field.one
+    place(work, point + 2 * STEP, one)
     return true
 }
 
@@ -414,12 +698,13 @@ fn scalarFromBytes(curve: *Curve, bytes: [*]const u8, length: usize, out: [*]u64
 pub fn publicKey(curve: *Curve, scalar: [*]const u8, out: [*]u8) -> bool {
     var limbs: [9]u64 = undefined
     const k: [*]u64 = &limbs
+    defer bignum.zero(k, 9)
     if !scalarFromBytes(curve, scalar, curve.*.size, k) { return false }
     var g: Point = undefined
     setGenerator(curve, &g)
     var product: Point = undefined
     scalarMul(curve, &product, &g, k)
-    bignum.zero(k, 9)
+    defer clear(&product)
     return encodePoint(curve, &product, out)
 }
 
@@ -449,18 +734,21 @@ pub fn generatePrivate(curve: *Curve, out: [*]u8) -> bool {
 pub fn ecdh(curve: *Curve, scalar: [*]const u8, peer: [*]const u8, length: usize, out: [*]u8) -> bool {
     var limbs: [9]u64 = undefined
     const k: [*]u64 = &limbs
+    defer bignum.zero(k, 9)
     if !scalarFromBytes(curve, scalar, curve.*.size, k) { return false }
     var point: Point = undefined
     if !decodePoint(curve, peer, length, &point) { return false }
     var product: Point = undefined
     scalarMul(curve, &product, &point, k)
-    bignum.zero(k, 9)
+    defer clear(&product)
     var x: [9]u64 = undefined
     var y: [9]u64 = undefined
     const px: [*]u64 = &x
     const py: [*]u64 = &y
     if !toAffine(curve, &product, px, py) { return false }
     bignum.toBytes(px, curve.*.n, out, curve.*.size)
+    bignum.zero(px, 9)
+    bignum.zero(py, 9)
     return true
 }
 
@@ -472,6 +760,17 @@ fn digestToScalar(curve: *Curve, digest: [*]const u8, length: usize, out: [*]u64
     var limbs: [9]u64 = undefined
     const e: [*]u64 = &limbs
     const fits = bignum.fromBytes(e, curve.*.n, digest, taken)
+    // (66 bytes are 7 bits more than P-521's order has.)
+    if taken * 8 > curve.*.bits {
+        const spare = @intCast(u64, taken * 8 - curve.*.bits)
+        var index: usize = 0
+        while index < curve.*.n {
+            var next: u64 = 0
+            if index + 1 < curve.*.n { next = limbs[index + 1] }
+            limbs[index] = (limbs[index] >> spare) | (next << (64 - spare))
+            index += 1
+        }
+    }
     bignum.reduce(&curve.*.order, out, e, curve.*.n)
 }
 
@@ -488,8 +787,6 @@ pub fn ecdsaVerify(curve: *Curve, key: [*]const u8, keyLength: usize, digest: [*
     const order: [*]const u64 = curve.*.order.m
     if bignum.isZero(rv, n) == 1 || bignum.isZero(sv, n) == 1 { return false }
     if bignum.less(rv, order, n) == 0 || bignum.less(sv, order, n) == 0 { return false }
-    var q: Point = undefined
-    if !decodePoint(curve, key, keyLength, &q) { return false }
     var el: [9]u64 = undefined
     const e: [*]u64 = &el
     digestToScalar(curve, digest, digestLength, e)
@@ -498,7 +795,7 @@ pub fn ecdsaVerify(curve: *Curve, key: [*]const u8, keyLength: usize, digest: [*
     var wl: [9]u64 = undefined
     const w: [*]u64 = &wl
     bignum.toMontgomery(&curve.*.order, w, sv)
-    bignum.montInverse(&curve.*.order, w, w)
+    invert(&curve.*.order, w, w)
     var u1l: [9]u64 = undefined
     var u2l: [9]u64 = undefined
     const u1: [*]u64 = &u1l
@@ -506,21 +803,249 @@ pub fn ecdsaVerify(curve: *Curve, key: [*]const u8, keyLength: usize, digest: [*
     // montMul(e, w) with w = s^-1 R: e s^-1, a plain number already.
     bignum.montMul(&curve.*.order, u1, e, w)
     bignum.montMul(&curve.*.order, u2, rv, w)
-    var g: Point = undefined
-    setGenerator(curve, &g)
-    var first: Point = undefined
-    var second: Point = undefined
-    scalarMul(curve, &first, &g, u1)
-    scalarMul(curve, &second, &q, u2)
-    pointAdd(curve, &first, &first, &second)
-    var x: [9]u64 = undefined
-    var y: [9]u64 = undefined
-    const px: [*]u64 = &x
-    const py: [*]u64 = &y
-    if !toAffine(curve, &first, px, py) { return false }
-    // x mod n: x < p < 2n for both curves, so one subtraction at most.
-    bignum.reduce(&curve.*.order, px, px, n)
-    return bignum.equal(px, rv, n) == 1
+    var work: Work = undefined
+    begin(curve, &work)
+    const good = verifyIn(curve, &work, key, keyLength, u1, u2, rv)
+    finish(&work, VERIFY)
+    return good
+}
+
+// Whether the key's encoding is a point q of the curve, and the x of u1 G
+// + u2 q is r modulo the order.
+fn verifyIn(curve: *Curve, work: *Work, key: [*]const u8, keyLength: usize, u1: [*]const u64, u2: [*]const u64, r: [*]const u64) -> bool {
+    const n = work.*.n
+    const q = work.*.free
+    const result = q + POINT
+    const zz = result + POINT
+    const candidate = zz + STEP
+    const room = candidate + STEP
+    if !decode(work, curve.*.size, key, keyLength, q, room) { return false }
+    combine(curve, work, result, u1, q, u2, room)
+    if zeroed(result + 2 * STEP, n) { return false }
+    // Whether x mod n is r: x = X / Z^2 is r, or r + n when that is below
+    // p (p < 2n for all three curves). X = r Z^2 is cheaper than x.
+    square(work, zz, result + 2 * STEP)
+    place(work, candidate, r)
+    if sameX(work, result, zz, candidate, room) { return true }
+    const p: [*]const u64 = work.*.field.m
+    const order: [*]const u64 = curve.*.order.m
+    if bignum.add(candidate, r, order, n) == 1 || bignum.less(candidate, p, n) == 0 { return false }
+    return sameX(work, result, zz, candidate, room)
+}
+
+// Whether X = candidate Z^2 (a plain number below p; zz is Z^2).
+fn sameX(work: *Work, x: [*]const u64, zz: [*]const u64, candidate: [*]const u64, room: [*]u64) -> bool {
+    const squared: [*]const u64 = work.*.field.squared
+    mul(work, room, candidate, squared)
+    mul(work, room, room, zz)
+    return bignum.equal(room, x, work.*.n) == 1
+}
+
+// --- Verification: nothing here is secret ------------------------------
+
+// A point of these functions is in Jacobian coordinates: x = X / Z^2, y =
+// Y / Z^3; Z = 0 is the point at infinity. The generator's coordinates may
+// also lie among the program's literals.
+
+// p = 2p ("dbl-2001-b": a = -3). No point has order 2 on these curves.
+fn jacobianDouble(work: *Work, p: [*]u64) -> void {
+    const x = p
+    const y = p + STEP
+    const z = p + 2 * STEP
+    const delta = work.*.t
+    const gamma = work.*.t + STEP
+    const beta = work.*.t + 2 * STEP
+    const alpha = work.*.t + 3 * STEP
+    square(work, delta, z)
+    square(work, gamma, y)
+    mul(work, beta, x, gamma)
+    // z = (y + z)^2 - gamma - delta
+    plus(work, z, y, z)
+    square(work, z, z)
+    minus(work, z, z, gamma)
+    minus(work, z, z, delta)
+    // alpha = 3 (x - delta)(x + delta)
+    minus(work, alpha, x, delta)
+    plus(work, delta, x, delta)
+    mul(work, alpha, alpha, delta)
+    plus(work, delta, alpha, alpha)
+    plus(work, alpha, alpha, delta)
+    // x = alpha^2 - 8 beta
+    plus(work, beta, beta, beta)
+    plus(work, beta, beta, beta)
+    square(work, x, alpha)
+    minus(work, x, x, beta)
+    minus(work, x, x, beta)
+    // y = alpha (4 beta - x) - 8 gamma^2
+    minus(work, beta, beta, x)
+    mul(work, beta, alpha, beta)
+    plus(work, gamma, gamma, gamma)
+    square(work, gamma, gamma)
+    plus(work, gamma, gamma, gamma)
+    minus(work, y, beta, gamma)
+}
+
+// p = p + q for a point q = (x2, y2) with z = 1 at `extra` null, or with
+// its z, z^2 and z^3 there, STEP apart; q is not infinity.
+fn jacobianSum(work: *Work, p: [*]u64, x2: [*]const u64, y2: [*]const u64, extra: ?[*]const u64) -> void {
+    const n = work.*.n
+    const x = p
+    const y = p + STEP
+    const z = p + 2 * STEP
+    if zeroed(z, n) {
+        // (A literal is not aligned; the field's functions do not mind.)
+        minus(work, x, x2, z)
+        minus(work, y, y2, z)
+        const one: [*]const u64 = work.*.field.one
+        if extra != null { place(work, z, extra.?) } else { place(work, z, one) }
+        return
+    }
+    const h = work.*.t + 4 * STEP
+    const r = work.*.t + 5 * STEP
+    const v = work.*.t + 6 * STEP
+    const t = work.*.t + 7 * STEP
+    // h = x2 z1^2 - x1 z2^2, r = y2 z1^3 - y1 z2^3, x and y brought to
+    // the common z.
+    square(work, t, z)
+    mul(work, h, x2, t)
+    mul(work, t, t, z)
+    mul(work, r, y2, t)
+    if extra != null {
+        mul(work, x, x, extra.? + STEP)
+        mul(work, y, y, extra.? + 2 * STEP)
+    }
+    minus(work, h, h, x)
+    minus(work, r, r, y)
+    if zeroed(h, n) {
+        if !zeroed(r, n) {
+            // Opposite points.
+            bignum.zero(z, n)
+            return
+        }
+        // The same point: x, y with z1 z2.
+        if extra != null { mul(work, z, z, extra.?) }
+        jacobianDouble(work, p)
+        return
+    }
+    mul(work, z, z, h)
+    if extra != null { mul(work, z, z, extra.?) }
+    square(work, t, h)
+    mul(work, v, x, t)
+    mul(work, h, h, t)
+    // x = r^2 - h^3 - 2v
+    square(work, x, r)
+    minus(work, x, x, h)
+    minus(work, x, x, v)
+    minus(work, x, x, v)
+    // y = r (v - x) - y1 h^3
+    minus(work, v, v, x)
+    mul(work, v, v, r)
+    mul(work, h, h, y)
+    minus(work, y, v, h)
+}
+
+fn zeroed(a: [*]const u64, n: usize) -> bool {
+    var index: usize = 0
+    while index < n {
+        if a[index] != 0 { return false }
+        index += 1
+    }
+    return true
+}
+
+// The points p, 3p, ... 15p (p's z is 1), each its x, y, z, z^2 and z^3,
+// STEP limbs apart.
+const MULTIPLES: usize = 8
+const MULTIPLE: usize = 5 * STEP
+
+fn oddMultiples(work: *Work, p: [*]const u64, out: [*]u64, room: [*]u64) -> void {
+    const twice = room
+    const multiple = twice + MULTIPLE
+    bignum.copy(twice, p, POINT)
+    jacobianDouble(work, twice)
+    square(work, twice + 3 * STEP, twice + 2 * STEP)
+    mul(work, twice + 4 * STEP, twice + 3 * STEP, twice + 2 * STEP)
+    bignum.copy(multiple, p, POINT)
+    var entry: usize = 0
+    while entry < MULTIPLES {
+        if entry > 0 { jacobianSum(work, multiple, twice, twice + STEP, twice + 2 * STEP) }
+        const at = out + entry * MULTIPLE
+        bignum.copy(at, multiple, POINT)
+        square(work, at + 3 * STEP, multiple + 2 * STEP)
+        mul(work, at + 4 * STEP, at + 3 * STEP, multiple + 2 * STEP)
+        entry += 1
+    }
+}
+
+// The widths of the digits: multiples up to 15 are made for the key, up
+// to 127 lie ready for the generator (std.crypto.points).
+const KEY_WIDTH: usize = 5
+const GENERATOR_WIDTH: usize = 8
+
+// What combine needs of the area, and a verification in all.
+const COMBINE: usize = 2 * MULTIPLES * MULTIPLE + 2 * MULTIPLE + 2 * STEP
+const VERIFY: usize = 2 * POINT + 2 * STEP + COMBINE
+
+// out = u G + v q, any scalars of n limbs, q's z 1.
+fn combine(curve: *Curve, work: *Work, out: [*]u64, u: [*]const u64, q: [*]const u64, v: [*]const u64, room: [*]u64) -> void {
+    const n = work.*.n
+    const qs = room
+    const gs = qs + MULTIPLES * MULTIPLE
+    const spare = gs + MULTIPLES * MULTIPLE
+    const turned = spare + 2 * MULTIPLE
+    oddMultiples(work, q, qs, spare)
+    // P-521's generator has no table: its multiples are made like q's.
+    const ready = curve.*.name != CurveName.p521
+    if !ready {
+        place(work, out, &curve.*.gx)
+        place(work, out + STEP, &curve.*.gy)
+        const one: [*]const u64 = work.*.field.one
+        place(work, out + 2 * STEP, one)
+        oddMultiples(work, out, gs, spare)
+    }
+    var qDigits: [577]i8 = undefined
+    var gDigits: [577]i8 = undefined
+    const qd: [*]i8 = &qDigits
+    const gd: [*]i8 = &gDigits
+    const qTop = bignum.signedDigits(qd, v, n, KEY_WIDTH)
+    const gTop = bignum.signedDigits(gd, u, n, if ready { GENERATOR_WIDTH } else { KEY_WIDTH })
+    const top = if qTop > gTop { qTop } else { gTop }
+    const generator = if n == 6 { points.P384 } else { points.P256 }
+    var position = top
+    bignum.zero(out, POINT)
+    while position > 0 {
+        if position < top { jacobianDouble(work, out) }
+        position -= 1
+        const first = qd[position]
+        if first != 0 { addMultiple(work, out, qs, first, turned) }
+        const second = gd[position]
+        if second == 0 { continue }
+        if !ready {
+            addMultiple(work, out, gs, second, turned)
+            continue
+        }
+        const entry = @intCast(usize, if second > 0 { second } else { 0 - second }) / 2
+        const x = bignum.literalLimbs(generator, entry * 2 * n, 2 * n, spare)
+        const y = x + n
+        if second > 0 {
+            jacobianSum(work, out, x, y, null)
+        } else {
+            minus(work, turned, work.*.nothing, y)
+            jacobianSum(work, out, x, turned, null)
+        }
+    }
+}
+
+// out = out + digit p, p's odd multiples in `table`.
+fn addMultiple(work: *Work, out: [*]u64, table: [*]const u64, digit: i8, turned: [*]u64) -> void {
+    const entry = @intCast(usize, if digit > 0 { digit } else { 0 - digit }) / 2
+    const at = table + entry * MULTIPLE
+    if digit > 0 {
+        jacobianSum(work, out, at, at + STEP, at + 2 * STEP)
+        return
+    }
+    minus(work, turned, work.*.nothing, at + STEP)
+    jacobianSum(work, out, at, turned, at + 2 * STEP)
 }
 
 // An ECDSA signature (SEC 1, 4.1.3) with the nonce `nonce` (size bytes,
@@ -533,12 +1058,15 @@ pub fn ecdsaSignWith(curve: *Curve, scalar: [*]const u8, digest: [*]const u8, di
     var kl: [9]u64 = undefined
     const d: [*]u64 = &dl
     const k: [*]u64 = &kl
+    defer bignum.zero(d, 9)
+    defer bignum.zero(k, 9)
     if !scalarFromBytes(curve, scalar, curve.*.size, d) { return false }
     if !scalarFromBytes(curve, nonce, curve.*.size, k) { return false }
     var g: Point = undefined
     setGenerator(curve, &g)
     var product: Point = undefined
     scalarMul(curve, &product, &g, k)
+    defer clear(&product)
     var x: [9]u64 = undefined
     var y: [9]u64 = undefined
     const px: [*]u64 = &x
@@ -558,10 +1086,8 @@ pub fn ecdsaSignWith(curve: *Curve, scalar: [*]const u8, digest: [*]const u8, di
     var il: [9]u64 = undefined
     const inverse: [*]u64 = &il
     bignum.toMontgomery(&curve.*.order, inverse, k)
-    bignum.montInverse(&curve.*.order, inverse, inverse)
+    invert(&curve.*.order, inverse, inverse)
     bignum.montMul(&curve.*.order, t, t, inverse)
-    bignum.zero(d, 9)
-    bignum.zero(k, 9)
     bignum.zero(inverse, 9)
     if bignum.isZero(t, n) == 1 { return false }
     bignum.toBytes(px, n, r, curve.*.size)

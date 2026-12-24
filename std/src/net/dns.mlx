@@ -11,7 +11,11 @@
 // for its timeout. Each server is tried in turn, each query waiting at
 // most the timeout and sent a second time within it (a datagram may be
 // lost); a server that answers that it cannot look names up is passed
-// over for the next. The addresses found go IPv4 first.
+// over for the next. The A and the AAAA question go together, so that a
+// name costs one way there and back; an answer is taken only from the
+// question that was asked (its number, its name and its kind). The
+// addresses found go IPv4 first. Nothing is remembered here: that is
+// std.net.names.
 //
 //     var found: [8]dns.Address = undefined
 //     const count = dns.resolve("example.com", 443, &found, 8, 5000)
@@ -399,6 +403,19 @@ pub fn readAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Ad
 // readAnswer, and the name the CNAMEs led to into `canonical` (when an
 // address was found and it has none yet).
 pub fn readNamedAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize, rcode: *u32, canonical: *Canonical) -> usize {
+    var ttl: u32 = 0
+    return readTimedAnswer(message, name, port, found, count, max, rcode, canonical, &ttl)
+}
+
+fn lessen(ttl: *u32, bytes: []const u8) -> void {
+    // (One past 2^31 counts as 0: RFC 2181 8.)
+    const seconds = if bytes[0] >= 128 { 0 } else { @intCast(u32, bytes[0]) << 24 | @intCast(u32, bytes[1]) << 16 | @intCast(u32, bytes[2]) << 8 | @intCast(u32, bytes[3]) }
+    if seconds < ttl.* { ttl.* = seconds }
+}
+
+// readNamedAnswer, and `ttl` lessened to the seconds the shortest-lived
+// of the records that led to the addresses is good for.
+pub fn readTimedAnswer(message: []const u8, name: []const u8, port: u16, found: [*]Address, count: *usize, max: usize, rcode: *u32, canonical: *Canonical, ttl: *u32) -> usize {
     rcode.* = 0
     if message.length < 12 { return 0 }
     rcode.* = @intCast(u32, message[3] & 15)
@@ -438,6 +455,7 @@ pub fn readNamedAnswer(message: []const u8, name: []const u8, port: u16, found: 
             const data = p + 10
             if data + length > message.length { return count.* - before }
             if matches {
+                if kind == TYPE_A || kind == TYPE_AAAA || kind == TYPE_CNAME { lessen(ttl, message[p + 4..p + 8]) }
                 if kind == TYPE_A && length == 4 {
                     var address = net.ipv4(message[data], message[data + 1], message[data + 2], message[data + 3], port)
                     add(found, count, max, &address)
@@ -488,7 +506,7 @@ fn openQuery(server: *const Address) -> isize {
 // The query to `server`: its length when it went, net.EAGAIN when it
 // could not go yet, net.ENETUNREACH when it cannot leave the machine as
 // things are, else another number below 0.
-fn sendQuery(fd: isize, server: *const Address, query: [*]const u8, length: usize) -> isize {
+blocking(kernel) fn sendQuery(fd: isize, server: *const Address, query: [*]const u8, length: usize) -> isize {
     if comptime builtin.os == builtin.Os.brixos {
         const to = brix.SocketAddress.{ .address = [4]u8{ server.*.bytes[0], server.*.bytes[1], server.*.bytes[2], server.*.bytes[3] }, .port = @intCast(u32, server.*.port) }
         const sent = brix.socketSend(@intCast(brix.Handle, fd), query[0..length], &to)
@@ -499,14 +517,17 @@ fn sendQuery(fd: isize, server: *const Address, query: [*]const u8, length: usiz
     var raw: [28]u8 = undefined
     const rawBytes: [*]u8 = &raw
     const rawLength = net.sockaddr(server, rawBytes)
-    return socket.sendTo(fd, query, length, 0, @intFromPtr(rawBytes), rawLength)
+    return unsafe { socket.sendTo(fd, query, length, 0, @intFromPtr(rawBytes), rawLength) }
 }
 
 // Waits `timeoutMs` at most (negative: without end) for an answer: above
 // 0 when one is there, 0 when the time ran out, below 0 on a failure.
-fn waitAnswer(fd: isize, timeoutMs: isize) -> isize {
+blocking(kernel) fn waitAnswer(fd: isize, timeoutMs: isize) -> isize {
     if comptime builtin.os == builtin.Os.brixos {
-        const deadline = if timeoutMs < 0 { brix.FOREVER } else { brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, timeoutMs) * 1000000 }
+        // (A time too long for the clock's word is no deadline, not
+        // what its product wraps to.)
+        const now = brix.clock(brix.Clock.MONOTONIC)
+        const deadline = if timeoutMs < 0 || @bitCast(usize, timeoutMs) > (brix.FOREVER - now) / 1000000 { brix.FOREVER } else { now + @bitCast(usize, timeoutMs) * 1000000 }
         while true {
             var items: [1]brix.WaitItem = undefined
             items[0] = brix.WaitItem.{ .handle = @intCast(brix.Handle, fd), .want = brix.State.READABLE, .seen = 0, .reserved = 0 }
@@ -520,12 +541,12 @@ fn waitAnswer(fd: isize, timeoutMs: isize) -> isize {
 }
 
 // The answer that is there, into `into`: its length (below 0: none).
-fn receiveAnswer(fd: isize, into: [*]u8, room: usize) -> isize {
+blocking(kernel) fn receiveAnswer(fd: isize, into: [*]u8, room: usize) -> isize {
     if comptime builtin.os == builtin.Os.brixos {
         const got = brix.socketReceive(@intCast(brix.Handle, fd), into[0..room], null)
         return if got < 0 { -1 } else { got }
     }
-    return socket.receiveFrom(fd, into, room, 0, 0, 0)
+    return unsafe { socket.receiveFrom(fd, into, room, 0, 0, 0) }
 }
 
 fn closeQuery(fd: isize) -> void {
@@ -536,78 +557,142 @@ fn closeQuery(fd: isize) -> void {
     _ = socket.close(fd)
 }
 
-// Asks `server` for `name`'s records of `kind`: true when an answer came
-// (whatever it said); the addresses added to `found`.
-fn ask(server: *const Address, name: []const u8, kind: u16, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, rcode: *u32, canonical: *Canonical) -> bool {
-    var query: [QUERY_ROOM]u8 = undefined
-    var idBytes: [2]u8 = undefined
-    const idPointer: [*]u8 = &idBytes
-    _ = random.fill(idPointer, 2)
-    const id = (@intCast(u16, idBytes[0]) << 8) | @intCast(u16, idBytes[1])
-    const length = writeQuery(name, kind, id, &query)
-    if length == 0 { return false }
-    const fd = openQuery(server)
-    if fd < 0 { return false }
-    const queryBytes: [*]const u8 = &query
-    var answered = false
-    // The query may not go at the first try (EAGAIN: the network device
-    // is busy; on brixOS also ENETUNREACH: there is no address yet and
-    // DHCP's answer may be a moment away, or the link is just coming
-    // up): tried again for up to a second, with longer and longer
-    // pauses.
-    var sent = sendQuery(fd, server, queryBytes, length)
+// What a server said to the questions for one name.
+const Said = struct {
+    // Whether an answer came at all, and whether one of them was an
+    // answer (addresses, none, or no such name) rather than a failure.
+    any: bool
+    knows: bool
+    // The seconds the answer is good for (0xffffffff: none said so).
+    ttl: u32
+}
+
+const Question = struct {
+    kind: u16
+    id: u16
+    length: usize
+    open: bool
+    query: [QUERY_ROOM]u8
+}
+
+// Whether MESSAGE answers Q (its number, one question, that name and
+// kind): what another machine might send unasked, or a late answer to
+// something else, is passed over.
+fn answersQuestion(message: []const u8, q: *const Question, name: []const u8) -> bool {
+    if message.length < 12 || message[0] != q.*.query[0] || message[1] != q.*.query[1] || (message[2] & 0x80) == 0 { return false }
+    // (A server that refuses may leave the question out.)
+    if message[4] == 0 && message[5] == 0 { return (message[3] & 15) != 0 }
+    const after = skipName(message, 12)
+    if after == 0 || after + 4 > message.length || !nameAt(message, 12, name) { return false }
+    return message[after] == @intCast(u8, q.*.kind >> 8) && message[after + 1] == @intCast(u8, q.*.kind & 255)
+}
+
+// The query sent; it may not go at the first try (EAGAIN: the network
+// device is busy; on brixOS also ENETUNREACH: there is no address yet
+// and DHCP's answer may be a moment away, or the link is just coming
+// up): tried again for up to a second, with longer and longer pauses.
+fn sendQuestion(fd: isize, server: *const Address, q: *const Question) -> bool {
+    const bytes: [*]const u8 = &q.*.query
+    var sent = sendQuery(fd, server, bytes, q.*.length)
     var pause: usize = 10
     var waited: usize = 0
     while (sent == net.EAGAIN || (sent == net.ENETUNREACH && laterOnBrix())) && waited < 1000 {
         _ = std.time.sleepNanoseconds(pause * 1000000)
         waited += pause
         if pause < 250 { pause *= 2 }
-        sent = sendQuery(fd, server, queryBytes, length)
+        sent = sendQuery(fd, server, bytes, q.*.length)
     }
-    if sent == @intCast(isize, length) {
-        var answer: [ANSWER_ROOM]u8 = undefined
-        const answerBytes: [*]u8 = &answer
-        // A datagram may be lost on the way (and brixOS's kernel drops
-        // one whose neighbour did not say its hardware address in time:
-        // who sent it is to ask again): when two fifths of the time
-        // have passed without an answer, the query is sent once more,
-        // and the answer to either is taken. (A timeout without a limit
-        // waits for the one query.)
-        const started = std.time.monotonicNanoseconds()
-        const whole: usize = if timeoutMs < 0 { 0 } else { @bitCast(usize, timeoutMs) }
-        var askAgainAt: usize = whole * 2 / 5
-        // Answers to other queries (another id) are passed over until the
-        // time runs out.
-        var tries: usize = 0
-        while tries < 4 {
-            var left = timeoutMs
-            if timeoutMs >= 0 {
-                const passed = (std.time.monotonicNanoseconds() - started) / 1000000
-                const until = if askAgainAt != 0 { askAgainAt } else { whole }
-                if passed >= until {
-                    if askAgainAt == 0 { break }
-                    _ = sendQuery(fd, server, queryBytes, length)
-                    askAgainAt = 0
-                    continue
+    return sent == @intCast(isize, q.*.length)
+}
+
+// Asks `server` for `name`'s A records and, with `six`, its AAAA ones,
+// both at once; the addresses added to `found`. When one of the two is
+// answered the other is waited for `patienceMs` longer at most (below 0:
+// as long as the timeout lasts), which is RFC 8305 3's resolution delay.
+fn ask(server: *const Address, name: []const u8, six: bool, port: u16, found: [*]Address, count: *usize, max: usize, timeoutMs: isize, patienceMs: isize, said: *Said, canonical: *Canonical) -> void {
+    said.* = Said.{ .any = false, .knows = false, .ttl = 0xffffffff }
+    var questions: [2]Question = undefined
+    var idBytes: [4]u8 = undefined
+    const idPointer: [*]u8 = &idBytes
+    _ = random.fill(idPointer, 4)
+    // (Two that are never the same.)
+    if idBytes[0] == idBytes[2] && idBytes[1] == idBytes[3] { idBytes[3] = idBytes[3] ^ 1 }
+    var i: usize = 0
+    while i < 2 {
+        const q = &questions[i]
+        q.*.kind = if i == 0 { TYPE_A } else { TYPE_AAAA }
+        q.*.id = (@intCast(u16, idBytes[i * 2]) << 8) | @intCast(u16, idBytes[i * 2 + 1])
+        q.*.length = writeQuery(name, q.*.kind, q.*.id, &q.*.query)
+        q.*.open = i == 0 || six
+        if q.*.length == 0 { return }
+        i += 1
+    }
+    const fd = openQuery(server)
+    if fd < 0 { return }
+    var going = sendQuestion(fd, server, &questions[0])
+    if going && six { _ = sendQuestion(fd, server, &questions[1]) }
+    var answer: [ANSWER_ROOM]u8 = undefined
+    const answerBytes: [*]u8 = &answer
+    // A datagram may be lost on the way (and brixOS's kernel drops one
+    // whose neighbour did not say its hardware address in time: who sent
+    // it is to ask again): when two fifths of the time have passed
+    // without an answer, what is unanswered is asked once more, and the
+    // answer to either is taken. (A timeout without a limit waits for
+    // the one query.)
+    const started = std.time.monotonicNanoseconds()
+    const whole: usize = if timeoutMs < 0 { 0 } else { @bitCast(usize, timeoutMs) }
+    var askAgainAt: usize = whole * 2 / 5
+    // When the one that is left is given up (0: not yet).
+    var giveUpAt: usize = 0
+    // Datagrams that answer neither are passed over, a few of them.
+    var tries: usize = 0
+    while going && (questions[0].open || questions[1].open) && tries < 16 {
+        const passed = std.time.elapsedNanoseconds(started, std.time.monotonicNanoseconds()) / 1000000
+        var left: isize = -1
+        if giveUpAt != 0 && passed >= giveUpAt { break }
+        if timeoutMs >= 0 {
+            const until = if askAgainAt != 0 { askAgainAt } else { whole }
+            if passed >= until {
+                if askAgainAt == 0 { break }
+                askAgainAt = 0
+                i = 0
+                while i < 2 {
+                    if questions[i].open { _ = sendQuery(fd, server, &questions[i].query, questions[i].length) }
+                    i += 1
                 }
-                left = @intCast(isize, until - passed)
+                continue
             }
-            const ready = waitAnswer(fd, left)
-            if ready < 0 { break }
-            // (Time up: the query once more, or the end, above.)
-            if ready == 0 { continue }
-            const got = receiveAnswer(fd, answerBytes, ANSWER_ROOM)
-            if got < 12 { break }
-            if answer[0] == idBytes[0] && answer[1] == idBytes[1] && (answer[2] & 0x80) != 0 {
-                _ = readNamedAnswer(answer[0..@intCast(usize, got)], name, port, found, count, max, rcode, canonical)
-                answered = true
-                break
-            }
-            tries += 1
+            left = @intCast(isize, until - passed)
         }
+        if giveUpAt != 0 && (left < 0 || @bitCast(usize, left) > giveUpAt - passed) { left = @intCast(isize, giveUpAt - passed) }
+        const ready = waitAnswer(fd, left)
+        if ready < 0 { break }
+        // (Time up: once more, or the end, above.)
+        if ready == 0 { continue }
+        const got = receiveAnswer(fd, answerBytes, ANSWER_ROOM)
+        if got < 0 { break }
+        const message = answer[0..@intCast(usize, got)]
+        i = 0
+        while i < 2 && !(questions[i].open && answersQuestion(message, &questions[i], name)) { i += 1 }
+        if i == 2 {
+            tries += 1
+            continue
+        }
+        questions[i].open = false
+        said.*.any = true
+        var rcode: u32 = 0
+        _ = readTimedAnswer(message, name, port, found, count, max, &rcode, canonical, &said.*.ttl)
+        // A server that says it cannot look the name up (its code is
+        // neither "no error" nor "no such name": a server failure, the
+        // query refused) has said nothing about the name; and what it
+        // says of the AAAA records alone, some servers get wrong for
+        // names that have an A one (RFC 4074).
+        if (i == 0 && (rcode == 0 || rcode == 3)) || count.* > 0 { said.*.knows = true }
+        // (No such name: it has no records of the other kind either.)
+        if i == 0 && rcode == 3 { going = false }
+        if patienceMs >= 0 && (rcode != 0 || count.* > 0) { giveUpAt = std.time.elapsedNanoseconds(started, std.time.monotonicNanoseconds()) / 1000000 + @bitCast(usize, patienceMs) + 1 }
     }
     closeQuery(fd)
-    return answered
 }
 
 // Whether a query that could not leave the machine is worth another try
@@ -635,7 +720,7 @@ pub fn speaksIpv6() -> bool {
     var raw: [32]u8 = undefined
     const rawBytes: [*]u8 = &raw
     const length = net.sockaddr(&loop, rawBytes)
-    const bound = socket.bind(fd, @intFromPtr(rawBytes), length)
+    const bound = unsafe { socket.bind(fd, @intFromPtr(rawBytes), length) }
     _ = socket.close(fd)
     return bound >= 0
 }
@@ -721,7 +806,7 @@ pub fn interfaceName(index: u32, out: []u8) -> usize {
     }
     const requestBytes: [*]u8 = &request
     std.mem.writeU32Little(requestBytes, 16, index)
-    const done = std.linux.ioctl(fd, 0x8910, @intFromPtr(requestBytes))
+    const done = unsafe { std.linux.ioctl(fd, 0x8910, @intFromPtr(requestBytes)) }
     _ = socket.close(fd)
     if done < 0 { return 0 }
     var length: usize = 0
@@ -750,7 +835,21 @@ pub fn lookup(typed: []const u8, port: u16, found: [*]Address, max: usize, timeo
 // lookup, and the name's canonical name into `canonical` (length 0 when
 // nothing was found).
 pub fn lookupNamed(typed: []const u8, port: u16, found: [*]Address, max: usize, timeoutMs: isize, why: *net.Lookup, canonical: *Canonical) -> usize {
+    var ttl: u32 = 0
+    return lookupTimed(typed, port, found, max, timeoutMs, -1, why, canonical, &ttl)
+}
+
+// How long what the hosts file says, or that a name has no address, is
+// good for (seconds).
+const HOSTS_TTL: u32 = 5
+const NOTHING_TTL: u32 = 10
+
+// lookupNamed, `patienceMs` for the second family once the first has
+// answered (below 0: the whole timeout), and into `ttl` the seconds the
+// answer is good for (0: not to be kept).
+pub fn lookupTimed(typed: []const u8, port: u16, found: [*]Address, max: usize, timeoutMs: isize, patienceMs: isize, why: *net.Lookup, canonical: *Canonical, ttl: *u32) -> usize {
     canonical.*.length = 0
+    ttl.* = HOSTS_TTL
     var count: usize = 0
     why.* = net.Lookup.found
     if max == 0 { return 0 }
@@ -801,27 +900,27 @@ pub fn lookupNamed(typed: []const u8, port: u16, found: [*]Address, max: usize, 
     var servers: [MAX_SERVERS]Address = undefined
     const serverPointer: [*]Address = &servers
     const serverCount = nameServers(serverPointer, MAX_SERVERS)
+    return askServers(serverPointer, serverCount, name, port, found, max, timeoutMs, patienceMs, why, canonical, ttl)
+}
+
+// The name's addresses from the COUNT name servers given, each asked in
+// turn until one knows (lookupTimed once it has read resolv.conf).
+pub fn askServers(servers: [*]const Address, serverCount: usize, name: []const u8, port: u16, found: [*]Address, max: usize, timeoutMs: isize, patienceMs: isize, why: *net.Lookup, canonical: *Canonical, ttl: *u32) -> usize {
+    var count: usize = 0
     var answered = false
     var unable = false
     const six = serverCount > 0 && speaksIpv6()
+    ttl.* = 0
     var s: usize = 0
-    while s < serverCount {
-        var rcode: u32 = 0
-        const gotA = ask(&servers[s], name, TYPE_A, port, found, &count, max, timeoutMs, &rcode, canonical)
-        // A server that says it cannot look the name up (its code is
-        // neither "no error" nor "no such name": a server failure, the
-        // query refused) has said nothing about the name: the next
-        // server is asked.
-        if gotA && rcode != 0 && rcode != 3 {
-            unable = true
-            s += 1
-            continue
-        }
-        var gotAAAA = false
-        if six && gotA && rcode != 3 { gotAAAA = ask(&servers[s], name, TYPE_AAAA, port, found, &count, max, timeoutMs, &rcode, canonical) }
-        if gotA || gotAAAA {
+    while s < serverCount && !answered {
+        var said: Said = undefined
+        ask(&servers[s], name, six, port, found, &count, max, timeoutMs, patienceMs, &said, canonical)
+        // (One that cannot look names up: the next server is asked.)
+        if said.knows {
             answered = true
-            break
+            ttl.* = if count > 0 { said.ttl } else { NOTHING_TTL }
+        } else if said.any {
+            unable = true
         }
         s += 1
     }

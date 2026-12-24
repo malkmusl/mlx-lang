@@ -38,6 +38,8 @@
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const page_allocator = @import("../../../std/bootstrap/page_allocator.mlx")
 const lir = @import("./lir.mlx")
+const types_store = @import("../sema/types/store.mlx")
+const borrow_types = @import("../sema/borrow_types.mlx")
 
 pub const Result = struct {
     regions: usize
@@ -83,6 +85,9 @@ const KIND_RETURN_SLICE: u8 = 12
 const KIND_CALL: u8 = 13
 const KIND_CLONE: u8 = 14
 const KIND_UNKNOWN: u8 = 15
+// An @asm: what becomes of each value it is given is read from its text
+// (lir.AssemblyBlock.fates).
+const KIND_ASSEMBLY: u8 = 16
 // An opcode not classified yet.
 const KIND_UNSEEN: u8 = 255
 
@@ -143,6 +148,14 @@ const Analysis = struct {
     callCount: usize
     allocations: [*]usize
     allocationCount: usize
+    // What each value's function keeps of it (hold; HELD, HELD_CONTENTS)
+    // and the instruction it is kept through, for each bit. Only there
+    // while `holding`: a program none of whose call arguments is marked
+    // as a borrow has none of it.
+    holding: bool
+    held: [*]u8
+    heldBy: [*]usize
+    contentsBy: [*]usize
 }
 
 const LISTS: usize = 6
@@ -203,11 +216,19 @@ pub fn run(ir: *lir.Lir, allocator: allocator_module.Allocator) -> Result {
             .callCount = 0,
             .allocations = @ptrFromInt([*]usize, @intFromPtr(list_memory) + count * 40),
             .allocationCount = 0,
+            .holding = false,
+            .held = flag_memory,
+            .heldBy = @ptrCast([*]usize, root_memory),
+            .contentsBy = @ptrCast([*]usize, root_memory),
         }
         prepare(&analysis)
         const mismatches = slotMismatches(&analysis)
         markLoops(&analysis, allocator)
         solve(&analysis, allocator)
+        // The facts the thread check asks for, while nothing has moved
+        // (ir/thread_check.mlx): only for a program with a borrow among
+        // its call arguments.
+        if lir.borrowMarkCount(ir) != 0 { hold(&analysis, allocator) }
         result = move(&analysis)
         result.slotMismatches = mismatches
     }
@@ -310,6 +331,7 @@ fn prepare(a: *Analysis) -> void {
 // the result does nothing here.
 fn kindOf(a: *Analysis, inst: *lir.Inst) -> u8 {
     if inst.*.opcode == lir.Opcode.ret && inst.*.flags & lir.FLAG_RETURN_SLOT != 0 { return KIND_INERT }
+    if inst.*.opcode == lir.Opcode.external && lir.isAssembly(a.*.ir, inst.*) { return KIND_ASSEMBLY }
     const code = @intCast(usize, @intFromEnum(inst.*.opcode))
     if a.*.opcodeKinds[code] == KIND_UNSEEN {
         a.*.opcodeKinds[code] = opcodeKind(inst.*.opcode)
@@ -764,6 +786,7 @@ fn indexCallers(a: *Analysis, offsets: [*]usize, callers: [*]usize) -> void {
 // Propagates within one function until nothing changes; whether one of
 // its parameters began to escape.
 fn analyzeFunction(a: *Analysis, function: usize) -> bool {
+    if a.*.holding { return holdFunction(a, function) }
     const start = a.*.functionStarts[function] + 1
     const end = functionEnd(a, function)
     const before = escapingParams(a, function)
@@ -859,11 +882,35 @@ fn step(a: *Analysis, index: usize) -> bool {
         return callee || arguments
     }
     if kind == KIND_CLONE { return escapeExtras(a, inst.*.arg0, inst.*.arg1) }
+    if kind == KIND_ASSEMBLY { return assemblyValues(a, inst, escapes, stored) }
     // Anything else lets every value it may read escape.
     const first = mark(a, inst.*.arg0, ESCAPES)
     const second = mark(a, inst.*.arg1, ESCAPES)
     const third = mark(a, inst.*.arg2, ESCAPES)
     return first || second || third
+}
+
+// A value an @asm is given escapes when the text keeps it, and with its
+// contents when only what is read through it is kept; and a result that
+// may come from it passes on what is known about the result (of a value
+// read through it too: `loaded`).
+fn assemblyValues(a: *Analysis, inst: *lir.Inst, escapes: bool, stored: bool) -> bool {
+    const block = lir.assemblyAt(a.*.ir, inst.*.arg0)
+    var changed = false
+    var index: usize = 0
+    while index < inst.*.arg2 {
+        const value = lir.getExtra(a.*.ir, inst.*.arg1 + index)
+        const fate = block.*.fates[index]
+        if fate & lir.ASSEMBLY_KEEPS != 0 && mark(a, value, ESCAPES) { changed = true }
+        if fate & lir.ASSEMBLY_KEEPS_CONTENTS != 0 && loaded(a, value, true) { changed = true }
+        if fate & lir.ASSEMBLY_RETURNS != 0 {
+            if derived(a, value, escapes, stored) { changed = true }
+            if loaded(a, value, escapes) { changed = true }
+            if stored && keptFrom(a, value) { changed = true }
+        }
+        index += 1
+    }
+    return changed
 }
 
 fn derived(a: *Analysis, operand: usize, escapes: bool, stored: bool) -> bool {
@@ -982,6 +1029,452 @@ fn callArguments(a: *Analysis, inst: *lir.Inst) -> bool {
         argument += 1
     }
     return changed
+}
+
+// ---------------------------------------------------------------------------
+// What a function keeps (spec/00-language/ownership.xml, "Borrows", Calls).
+//
+// ESCAPES and CONTENTS say that a value, or what is read through it, may
+// outlive its function, by whatever way. A parameter that is given a
+// borrow is asked a narrower question: does the function KEEP it, that
+// is, let it out other than as its own result? A view handed back
+// (`fn items(self: *const Self) -> []const T`) is a borrow again in the
+// caller, which is the caller's to watch; a view stored in a module's
+// variable, written through another parameter, or handed to code not seen
+// here outlives the call.
+//
+// So a second solve, of the same shape as the first and over the same
+// roots, marks HELD (the value is kept) and HELD_CONTENTS (an address
+// read through it is) with every rule of `step` but two: a return marks
+// nothing, and neither does a store or a copy into the storage a function
+// is given for its result (lir.FLAG_RETURN_SLOT). At a call, an argument
+// is held when the callee holds its parameter, and also when the callee
+// only hands it back and this function keeps what came back. Each mark
+// remembers the instruction it began at (the store, or the call into
+// unseen code), so that the refusal can name the place.
+//
+// It asks one thing more than `step`, the type of what is read
+// (readTypes): a number is no borrow (sema/borrow_types.mlx, ADDRESS), so
+// a number read from memory, the length of a slice and a call's result of
+// a type that holds no address (isNumberType) hold nothing of what they
+// were read from, and
+// `count = v.length` keeps nothing of `v`. An address made a number in
+// the function itself (`@intFromPtr`) is followed on: into a local of the
+// function and out of it again (HELD_NUMBERS: an integer read from the
+// allocation is kept). An instruction without a type, and a program made
+// by hand without a type store, are read as `step` reads them.
+//
+// A system call keeps nothing: it is given numbers, and the kernel is done
+// with the memory they name when the call returns (`wait` on a lock's
+// word, a write of a list's items). The few that do keep an address (a
+// mapping, an upcall's handler) are the wrapper's author's to answer for:
+// a call of one stands inside `unsafe` (spec/00-language/unsafe.xml).
+//
+// And a function whose label says so (lir.FLAG_HANDS_BACK, table T1)
+// keeps nothing: what it stores is taken out again before the wait it
+// belongs to returns.
+//
+// The first solve's flags are not touched: what `move` does is the same
+// with and without this.
+const HELD: u8 = 1
+const HELD_CONTENTS: u8 = 2
+// Of an allocation of the function: a number read from it is kept.
+const HELD_NUMBERS: u8 = 4
+
+// The type store of the program the next `run` reads (the driver).
+var types: *types_store.Store = undefined
+var has_types = false
+
+pub fn readTypes(store: *types_store.Store) -> void {
+    types = store
+    has_types = true
+}
+
+// Whether a value of the type holds no address: a number, or an optional,
+// an error union, an array, a struct of numbers (`ChannelError!u64`, what
+// `channel.receive()` gives).
+fn isNumberType(type_id: usize) -> bool {
+    if !has_types || type_id == lir.NONE || type_id == 0 || type_id >= types_store.Store.count(types) { return false }
+    const kind = types_store.Store.get(types, type_id).*.kind
+    return kind == types_store.Kind.integer || kind == types_store.Kind.float || kind == types_store.Kind.bool_type || kind == types_store.Kind.enum_type || kind == types_store.Kind.error_set || kind == types_store.Kind.void_type || isAggregate(kind) && !borrow_types.has(types, type_id, borrow_types.ADDRESS)
+}
+
+fn isAggregate(kind: types_store.Kind) -> bool {
+    return kind == types_store.Kind.optional || kind == types_store.Kind.error_union || kind == types_store.Kind.array || kind == types_store.Kind.vector || kind == types_store.Kind.tuple || kind == types_store.Kind.struct_type || kind == types_store.Kind.union_type
+}
+
+fn isAddressType(type_id: usize) -> bool {
+    if !has_types || type_id == lir.NONE || type_id == 0 || type_id >= types_store.Store.count(types) { return false }
+    const kind = types_store.Store.get(types, type_id).*.kind
+    return kind == types_store.Kind.pointer || kind == types_store.Kind.many_pointer || kind == types_store.Kind.slice
+}
+
+fn isSliceType(type_id: usize) -> bool {
+    return isAddressType(type_id) && types_store.Store.get(types, type_id).*.kind == types_store.Kind.slice
+}
+
+// Whether the instruction takes the length out of a slice.
+fn isLength(a: *Analysis, inst: *lir.Inst) -> bool {
+    if inst.*.opcode != lir.Opcode.tuple_element || inst.*.arg0 >= a.*.count || inst.*.arg1 != 1 { return false }
+    return isSliceType(lir.instAt(a.*.ir, inst.*.arg0).*.typeId)
+}
+
+fn hold(a: *Analysis, allocator: allocator_module.Allocator) -> void {
+    const count = a.*.count
+    const held_memory = allocator.alloc(count, 8).?
+    const by_memory = allocator.alloc(count * 16, 8).?
+    unsafe {
+        a.*.held = held_memory
+        a.*.heldBy = @ptrCast([*]usize, by_memory)
+        a.*.contentsBy = @ptrFromInt([*]usize, @intFromPtr(by_memory) + count * 8)
+    }
+    var index: usize = 0
+    while index < count {
+        a.*.held[index] = 0
+        a.*.heldBy[index] = lir.NONE
+        a.*.contentsBy[index] = lir.NONE
+        index += 1
+    }
+    a.*.holding = true
+    solve(a, allocator)
+    a.*.holding = false
+    judge(a)
+    allocator.free(held_memory, count, 8)
+    allocator.free(by_memory, count * 16, 8)
+}
+
+inline fn keep(a: *Analysis, value: usize, bit: u8, by: usize) -> void {
+    if value == lir.NONE || value >= a.*.count { return }
+    if a.*.held[value] & bit != 0 || (bit == HELD_NUMBERS && a.*.held[value] & HELD_CONTENTS != 0) { return }
+    a.*.held[value] = a.*.held[value] | bit
+    if bit == HELD { a.*.heldBy[value] = by } else { a.*.contentsBy[value] = by }
+    if value > a.*.cursor || bit != HELD { a.*.again = true }
+}
+
+inline fn keeps(a: *Analysis, value: usize, bit: u8) -> bool {
+    return value != lir.NONE && value < a.*.count && a.*.held[value] & bit != 0
+}
+
+// The storage a function is given for its result: what is written there
+// is the result.
+fn isResultSlot(a: *Analysis, root: usize) -> bool {
+    const inst = lir.instAt(a.*.ir, root)
+    return inst.*.opcode == lir.Opcode.param && inst.*.flags & lir.FLAG_RETURN_SLOT != 0
+}
+
+fn holdFunction(a: *Analysis, function: usize) -> bool {
+    if lir.instAt(a.*.ir, a.*.functionStarts[function]).*.flags & lir.FLAG_HANDS_BACK != 0 { return false }
+    const start = a.*.functionStarts[function] + 1
+    const end = functionEnd(a, function)
+    const before = heldParams(a, function)
+    a.*.again = true
+    while a.*.again {
+        a.*.again = false
+        var index = end
+        while index > start {
+            index -= 1
+            const kind = a.*.kinds[index]
+            if kind != KIND_INERT && (kind > KIND_LOAD || a.*.held[index] & HELD != 0) {
+                a.*.cursor = index
+                holdStep(a, index)
+            }
+        }
+    }
+    return heldParams(a, function) != before
+}
+
+fn heldParams(a: *Analysis, function: usize) -> usize {
+    var held: usize = 0
+    var param: usize = 0
+    while param < a.*.paramCount[function] {
+        const bits = a.*.held[a.*.params[a.*.paramFirst[function] + param]]
+        if bits & HELD != 0 { held += 1 }
+        if bits & HELD_CONTENTS != 0 { held += 1 }
+        param += 1
+    }
+    return held
+}
+
+// `step`'s rules, for what is kept.
+fn holdStep(a: *Analysis, index: usize) -> void {
+    const kind = a.*.kinds[index]
+    const held = a.*.held[index] & HELD != 0
+    const by = a.*.heldBy[index]
+    const inst = lir.instAt(a.*.ir, index)
+    if kind == KIND_UNARY {
+        if !isLength(a, inst) { keep(a, inst.*.arg0, HELD, by) }
+    } else if kind == KIND_LOAD {
+        keepLoaded(a, inst.*.arg0, isNumberRead(inst), by)
+    } else if kind == KIND_BINARY {
+        keep(a, inst.*.arg0, HELD, by)
+        keep(a, inst.*.arg1, HELD, by)
+    } else if kind == KIND_ROOT {
+        keep(a, index, HELD_CONTENTS, by)
+    } else if kind == KIND_TUPLE {
+        keepExtras(a, inst.*.arg0, inst.*.arg1, by)
+    } else if kind == KIND_STORE {
+        if a.*.flags[index] & BINDING != 0 {
+            if keepsValue(a, inst.*.arg0, inst.*.arg1) { keep(a, inst.*.arg1, HELD, a.*.contentsBy[inst.*.arg0]) }
+        } else {
+            keepStored(a, inst.*.arg0, inst.*.arg1, index)
+        }
+    } else if kind == KIND_MEM_COPY {
+        keepCopied(a, inst.*.arg0, inst.*.arg1, index)
+    } else if kind == KIND_DIRECT_CALL {
+        keepArguments(a, inst, index)
+        if held && returnsIntoSlot(inst) { keep(a, lir.getExtra(a.*.ir, inst.*.arg1), HELD, by) }
+    } else if kind == KIND_RETURN || kind == KIND_RETURN_SLICE {
+        // Handed back: the caller's to watch.
+    } else if kind == KIND_RMW {
+        keepStored(a, inst.*.arg0, inst.*.arg1, index)
+        if held { keepLoaded(a, inst.*.arg0, isNumberType(inst.*.typeId), by) }
+    } else if kind == KIND_CMPXCHG {
+        keepStored(a, inst.*.arg0, inst.*.arg2, index)
+        if held { keepLoaded(a, inst.*.arg0, isNumberType(inst.*.typeId), by) }
+    } else if kind == KIND_CALL {
+        // A call through a pointer keeps what it is given, but for the
+        // storage for its result. (A system call keeps nothing.)
+        if inst.*.opcode == lir.Opcode.syscall { return }
+        keep(a, inst.*.arg0, HELD, index)
+        if returnsIntoSlot(inst) {
+            keepExtras(a, inst.*.arg1 + 1, inst.*.arg2 - 1, index)
+            if held { keep(a, lir.getExtra(a.*.ir, inst.*.arg1), HELD, by) }
+        } else {
+            keepExtras(a, inst.*.arg1, inst.*.arg2, index)
+        }
+    } else if kind == KIND_CLONE {
+        keepExtras(a, inst.*.arg0, inst.*.arg1, index)
+    } else if kind == KIND_ASSEMBLY {
+        const block = lir.assemblyAt(a.*.ir, inst.*.arg0)
+        var at: usize = 0
+        while at < inst.*.arg2 {
+            const value = lir.getExtra(a.*.ir, inst.*.arg1 + at)
+            const fate = block.*.fates[at]
+            if fate & lir.ASSEMBLY_KEEPS != 0 { keep(a, value, HELD, index) }
+            if fate & lir.ASSEMBLY_KEEPS_CONTENTS != 0 { keepLoaded(a, value, false, index) }
+            // (A number is no borrow, as of a call's result.)
+            if held && fate & lir.ASSEMBLY_RETURNS != 0 && !isNumberType(inst.*.typeId) {
+                keep(a, value, HELD, by)
+                keepLoaded(a, value, false, by)
+            }
+            at += 1
+        }
+    } else {
+        keep(a, inst.*.arg0, HELD, index)
+        keep(a, inst.*.arg1, HELD, index)
+        keep(a, inst.*.arg2, HELD, index)
+    }
+}
+
+fn keepExtras(a: *Analysis, start: usize, length: usize, by: usize) -> void {
+    var index: usize = 0
+    while index < length {
+        keep(a, lir.getExtra(a.*.ir, start + index), HELD, by)
+        index += 1
+    }
+}
+
+// Whether what is kept of the allocation `root` takes in `value`, stored
+// there: anything once an address read from it is kept; a number, or a
+// value of no known type, when a number is.
+fn keepsValue(a: *Analysis, root: usize, value: usize) -> bool {
+    if keeps(a, root, HELD_CONTENTS) { return true }
+    if !keeps(a, root, HELD_NUMBERS) || value >= a.*.count { return false }
+    return !isAddressType(lir.instAt(a.*.ir, value).*.typeId)
+}
+
+// Whether a load reads a number: by its type, its flag, or its width
+// (no address is shorter than 8 bytes).
+fn isNumberRead(inst: *lir.Inst) -> bool {
+    if isNumberType(inst.*.typeId) { return true }
+    return has_types && inst.*.opcode == lir.Opcode.load && inst.*.typeId == lir.NONE && (inst.*.flags & lir.FLAG_NUMBER != 0 || (inst.*.arg1 != 0 && inst.*.arg1 < 8))
+}
+
+// A value read through `address` is kept: so is what the memory it was
+// read from holds. (A number read from memory that is not the function's
+// own is a number.)
+fn keepLoaded(a: *Analysis, address: usize, number: bool, by: usize) -> void {
+    const root = rootOf(a, address)
+    if number {
+        if root != lir.NONE && isLocal(a, root) { keep(a, root, HELD_NUMBERS, by) }
+        return
+    }
+    if root != lir.NONE {
+        keep(a, root, HELD_CONTENTS, by)
+    } else {
+        keep(a, address, HELD, by)
+    }
+}
+
+// `value` written through `address` at `at`: kept at once in memory not
+// named here (a module's variable, memory read from somewhere) and in a
+// caller's memory other than the storage for the result; with the
+// allocation's contents in memory of this function.
+fn keepStored(a: *Analysis, address: usize, value: usize, at: usize) -> void {
+    const root = rootOf(a, address)
+    if root == lir.NONE {
+        keep(a, value, HELD, at)
+    } else if isLocal(a, root) {
+        if keepsValue(a, root, value) { keep(a, value, HELD, a.*.contentsBy[root]) }
+    } else if !isResultSlot(a, root) {
+        keep(a, value, HELD, at)
+    }
+}
+
+fn keepCopied(a: *Analysis, destination: usize, source: usize, at: usize) -> void {
+    const target = rootOf(a, destination)
+    const origin = rootOf(a, source)
+    var by = at
+    if target != lir.NONE {
+        if isLocal(a, target) {
+            by = a.*.contentsBy[target]
+            if !keeps(a, target, HELD_CONTENTS) {
+                // (The numbers of another allocation of the function may
+                // be addresses it made numbers.)
+                if keeps(a, target, HELD_NUMBERS) && origin != lir.NONE && isLocal(a, origin) { keep(a, origin, HELD_NUMBERS, by) }
+                return
+            }
+        } else if isResultSlot(a, target) {
+            return
+        }
+    }
+    if origin != lir.NONE {
+        keep(a, origin, HELD_CONTENTS, by)
+    } else {
+        keep(a, source, HELD, by)
+    }
+}
+
+// What the callee holds of the parameter whose first word is at `cursor`
+// of its parameters (which end at `end`): through which instruction it
+// keeps the value and what is read through it (NONE: it does not), and
+// whether either leaves it at all (as its result, when it is not kept).
+// The word after the parameter's.
+const ParameterFacts = struct {
+    heldBy: usize
+    contentsBy: usize
+    escapes: bool
+    contents: bool
+}
+
+fn heldOfParameter(a: *Analysis, cursor: usize, end: usize, out: *ParameterFacts) -> usize {
+    out.*.heldBy = lir.NONE
+    out.*.contentsBy = lir.NONE
+    out.*.escapes = false
+    out.*.contents = false
+    var at = cursor
+    var more = at < end
+    // (A slice's second word is its length, a number.)
+    const slice = more && isSliceType(lir.instAt(a.*.ir, a.*.params[cursor]).*.typeId)
+    while more && !(slice && at > cursor) {
+        const param = a.*.params[at]
+        if out.*.heldBy == lir.NONE && a.*.held[param] & HELD != 0 { out.*.heldBy = a.*.heldBy[param] }
+        if out.*.contentsBy == lir.NONE && a.*.held[param] & HELD_CONTENTS != 0 { out.*.contentsBy = a.*.contentsBy[param] }
+        if a.*.flags[param] & ESCAPES != 0 { out.*.escapes = true }
+        if a.*.flags[param] & CONTENTS != 0 { out.*.contents = true }
+        at += 1
+        // The parameter's words: its first, then those without a type.
+        more = at < end && lir.instAt(a.*.ir, a.*.params[at]).*.typeId == lir.NONE
+    }
+    while at < end && lir.instAt(a.*.ir, a.*.params[at]).*.typeId == lir.NONE { at += 1 }
+    return at
+}
+
+// A call's argument is kept with the callee's parameter; when the callee
+// only hands the parameter back, with the call's result in this function;
+// and at once when the callee is not here.
+fn keepArguments(a: *Analysis, inst: *lir.Inst, index: usize) -> void {
+    const callee = calleeOf(a, inst)
+    const known = callee != lir.NONE && a.*.paramGroups[callee] == inst.*.arg2
+    const slot = returnsIntoSlot(inst)
+    // Through what this function keeps the call's result, if it does.
+    var result_by = lir.NONE
+    if a.*.held[index] & HELD != 0 && !isNumberType(inst.*.typeId) { result_by = a.*.heldBy[index] }
+    if slot && result_by == lir.NONE {
+        const storage = lir.getExtra(a.*.ir, inst.*.arg1)
+        const root = rootOf(a, storage)
+        if root != lir.NONE && keeps(a, root, HELD_CONTENTS) {
+            result_by = a.*.contentsBy[root]
+        } else if root == lir.NONE && keeps(a, storage, HELD) {
+            result_by = a.*.heldBy[storage]
+        }
+    }
+    var cursor: usize = 0
+    var end: usize = 0
+    if known {
+        cursor = a.*.paramFirst[callee]
+        end = cursor + a.*.paramCount[callee]
+    }
+    var facts = ParameterFacts.{ .heldBy = lir.NONE, .contentsBy = lir.NONE, .escapes = false, .contents = false }
+    var argument: usize = 0
+    while argument < inst.*.arg2 {
+        var held_by = index
+        var contents_by = lir.NONE
+        if known {
+            cursor = heldOfParameter(a, cursor, end, &facts)
+            held_by = facts.heldBy
+            contents_by = facts.contentsBy
+            if held_by == lir.NONE && facts.escapes { held_by = result_by }
+            if contents_by == lir.NONE && facts.contents { contents_by = result_by }
+        }
+        // (The storage for the result is the result.)
+        if !(slot && argument == 0) {
+            const value = lir.getExtra(a.*.ir, inst.*.arg1 + argument)
+            if held_by != lir.NONE {
+                keep(a, value, HELD, held_by)
+            } else if contents_by != lir.NONE {
+                const root = rootOf(a, value)
+                if root != lir.NONE {
+                    keep(a, root, HELD_CONTENTS, contents_by)
+                } else {
+                    keep(a, value, HELD, contents_by)
+                }
+            }
+        }
+        argument += 1
+    }
+}
+
+// Each marked argument's verdict, written into its mark (lir.BorrowMark):
+// the callee, and through what the callee keeps the argument.
+fn judge(a: *Analysis) -> void {
+    var facts = ParameterFacts.{ .heldBy = lir.NONE, .contentsBy = lir.NONE, .escapes = false, .contents = false }
+    var at: usize = 0
+    while at < lir.borrowMarkCount(a.*.ir) {
+        const mark = lir.borrowMarkAt(a.*.ir, at)
+        at += 1
+        mark.*.callee = lir.NONE
+        mark.*.keptAt = lir.NONE
+        if mark.*.call < a.*.count {
+            const inst = lir.instAt(a.*.ir, mark.*.call)
+            if lir.isAssembly(a.*.ir, inst.*) {
+                const fate = lir.assemblyAt(a.*.ir, inst.*.arg0).*.fates[mark.*.argument]
+                if fate & lir.ASSEMBLY_KEEPS != 0 || (mark.*.flags & lir.MARK_CONTENTS != 0 && fate & lir.ASSEMBLY_KEEPS_CONTENTS != 0) { mark.*.keptAt = mark.*.call }
+            } else if inst.*.opcode == lir.Opcode.call {
+                if mark.*.flags & lir.MARK_BLOCK_CALL == 0 { mark.*.keptAt = mark.*.call }
+            } else if inst.*.opcode == lir.Opcode.direct_call && mark.*.argument < inst.*.arg2 {
+                mark.*.callee = inst.*.arg0
+                const callee = calleeOf(a, inst)
+                if callee == lir.NONE || a.*.paramGroups[callee] != inst.*.arg2 {
+                    mark.*.keptAt = mark.*.call
+                } else {
+                    var cursor = a.*.paramFirst[callee]
+                    const end = cursor + a.*.paramCount[callee]
+                    var group: usize = 0
+                    while group <= mark.*.argument {
+                        cursor = heldOfParameter(a, cursor, end, &facts)
+                        group += 1
+                    }
+                    if facts.heldBy != lir.NONE {
+                        mark.*.keptAt = facts.heldBy
+                    } else if mark.*.flags & lir.MARK_CONTENTS != 0 && facts.contentsBy != lir.NONE {
+                        mark.*.keptAt = facts.contentsBy
+                        mark.*.flags = mark.*.flags | lir.MARK_KEPT_THROUGH
+                    }
+                }
+            }
+        }
+    }
 }
 
 // The allocations that stay in their function, moved into its frame

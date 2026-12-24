@@ -1,0 +1,777 @@
+// What the assembler's tables say of an instruction, held against what the
+// processor does: every instruction that a program may run is run with
+// random registers, flags and memory.
+//
+// It is `effects.step` that is asked, which reads the tables' lines. Three
+// things are checked:
+//
+//   reads    With what `step` wants to hold something and nothing more, the
+//            instruction is run twice, everything else being different: what
+//            holds something afterwards must come out the same. (So nothing
+//            is read, nor left undefined, that is not said.)
+//   writes   A register that changes is one of those that are written, and
+//            rsp moves as the depth of the stack does.
+//   made     Where another value in a register or in memory makes another
+//            result, the result is known to be made from it.
+//
+// With a memory operand `[rsp]` the width of the memory is checked too: the
+// least depth of the stack that `step` accepts must hold all that is read
+// and written.
+const std = @import("std")
+const linux = @import("../../std/bootstrap/os/linux.mlx")
+const assembler = @import("../../compiler/selfhost/backend/x86_64/assembler/assembler.mlx")
+const words = @import("../../compiler/selfhost/backend/x86_64/assembler/words.mlx")
+const names = @import("../../compiler/selfhost/backend/x86_64/assembler/names.mlx")
+const blocks = @import("../../compiler/selfhost/backend/x86_64/assembler/block.mlx")
+const forms = @import("../../compiler/selfhost/backend/x86_64/assembler/forms.mlx")
+const code = @import("../../compiler/selfhost/backend/x86_64/assembler/code.mlx")
+const statements = @import("../../compiler/selfhost/backend/x86_64/assembler/statements.mlx")
+const layout = @import("../../compiler/selfhost/backend/x86_64/assembler/layout.mlx")
+const effects = @import("../../compiler/selfhost/backend/x86_64/assembler/effects.mlx")
+
+// The memory the instructions run in and work on, below 4 GiB: a page of
+// code, the registers before and after, and the data.
+const BEFORE: usize = 4096
+const AFTER: usize = 5120
+const HOME: usize = 6144
+const DATA: usize = 8192
+const MIDDLE: usize = 128
+const BYTES: usize = 512
+const REGION: usize = 16384
+const VECTORS_AT: usize = 192
+
+const ENTER = "
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov [{HOME}], rsp
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    vmovdqu ymm{n}, [{BEFORE} + 192 + 32 * {n}]
+    .endr
+    push qword [{BEFORE} + 128]
+    popfq
+    mov rax, [{BEFORE}]
+    mov rcx, [{BEFORE} + 8]
+    mov rdx, [{BEFORE} + 16]
+    mov rbx, [{BEFORE} + 24]
+    mov rsp, [{BEFORE} + 32]
+    mov rbp, [{BEFORE} + 40]
+    mov rsi, [{BEFORE} + 48]
+    mov rdi, [{BEFORE} + 56]
+    mov r8, [{BEFORE} + 64]
+    mov r9, [{BEFORE} + 72]
+    mov r10, [{BEFORE} + 80]
+    mov r11, [{BEFORE} + 88]
+    mov r12, [{BEFORE} + 96]
+    mov r13, [{BEFORE} + 104]
+    mov r14, [{BEFORE} + 112]
+    mov r15, [{BEFORE} + 120]"
+const LEAVE = "
+    mov [{AFTER}], rax
+    mov [{AFTER} + 8], rcx
+    mov [{AFTER} + 16], rdx
+    mov [{AFTER} + 24], rbx
+    mov [{AFTER} + 32], rsp
+    mov [{AFTER} + 40], rbp
+    mov [{AFTER} + 48], rsi
+    mov [{AFTER} + 56], rdi
+    mov [{AFTER} + 64], r8
+    mov [{AFTER} + 72], r9
+    mov [{AFTER} + 80], r10
+    mov [{AFTER} + 88], r11
+    mov [{AFTER} + 96], r12
+    mov [{AFTER} + 104], r13
+    mov [{AFTER} + 112], r14
+    mov [{AFTER} + 120], r15
+    mov rsp, [{HOME}]
+    pushfq
+    pop qword [{AFTER} + 128]
+    cld
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    vmovdqu [{AFTER} + 192 + 32 * {n}], ymm{n}
+    .endr
+    vzeroupper
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret"
+
+// The registers, the flags and the memory at one moment.
+const Machine = struct {
+    general: [16]u64
+    flags: u64
+    vectors: [128]u32
+    memory: [512]u8
+}
+
+// What a general register has to be for the instruction to run.
+const FREE: u8 = 0
+const ADDRESS: u8 = 1 // of the data
+const INDEX: u8 = 2 // 0 or 4
+const ZERO: u8 = 3
+const BIT: u8 = 4 // the number of a bit, 0 to 63
+const POSITIVE: u8 = 5
+const ODD: u8 = 6
+const COUNT: u8 = 7 // 0 to 7
+
+pub const Laboratory = struct {
+    region: usize
+    enterSize: usize
+    seed: u64
+    // Of the instruction at hand: what its registers have to be, in how many
+    // bits, and at which place of the data an address is.
+    roles: [16]u8
+    bits: [16]u32
+    offsets: [16]usize
+    // The vector register that is an index, or 255; whether of 64 bits.
+    index: u8
+    isWide: bool
+    made: *code.Instruction
+    x: Machine
+    y: Machine
+    afterX: Machine
+    afterY: Machine
+}
+
+fn random(lab: *Laboratory) -> u64 {
+    lab.*.seed = lab.*.seed ^ (lab.*.seed << 13)
+    lab.*.seed = lab.*.seed ^ (lab.*.seed >> 7)
+    lab.*.seed = lab.*.seed ^ (lab.*.seed << 17)
+    return lab.*.seed
+}
+
+fn low8(value: u64) -> u8 { return @intCast(u8, value & 255) }
+
+fn low32(value: u64) -> u32 { return @intCast(u32, value & 4294967295) }
+
+fn at8(address: usize) -> *u64 { return unsafe { @ptrFromInt(*u64, address) } }
+
+// A piece of the stub goes to `place` of the region, its references resolved:
+// how long it is, 0 when it could not be assembled.
+fn put(allocator: assembler.Allocator, text: []const u8, place: usize, region: usize) -> usize {
+    var parts: [1]assembler.Part = undefined
+    var operands: [2]assembler.Operand = undefined
+    var result: assembler.Result = undefined
+    const targets = [2]usize{ if place == 0 { BEFORE } else { AFTER }, HOME }
+    parts[0].bytes = text
+    operands[0] = assembler.Operand.{ .name = if place == 0 { "BEFORE" } else { "AFTER" }, .kind = assembler.SYMBOL, .flags = 0, .register = 0, .bits = 0, .value = 0 }
+    operands[1] = assembler.Operand.{ .name = "HOME", .kind = assembler.SYMBOL, .flags = 0, .register = 0, .bits = 0, .value = 0 }
+    const block = assembler.Block.{ .parts = &parts, .partCount = 1, .operands = &operands, .operandCount = 2, .clobbers = 4294967295, .callsOut = false, .features = 18446744073709551615, .returns = false }
+    // (What it does to the stack is not for the assembler to judge.)
+    if !assembler.assemble(allocator, &block, &result) {
+        var number: usize = 0
+        while number < result.problemCount {
+            if result.problems[number].code != 8012 && result.problems[number].code != 8013 { return 0 }
+            number += 1
+        }
+    }
+    var index: usize = 0
+    unsafe {
+        const to = @ptrFromInt([*]u8, region + place)
+        while index < result.codeLength {
+            to[index] = result.code[index]
+            index += 1
+        }
+        index = 0
+        while index < result.fixupCount {
+            const fixup = &result.fixups[index]
+            const value = @intCast(i64, targets[fixup.*.operand]) + fixup.*.addend - @intCast(i64, place + fixup.*.at)
+            var byte: usize = 0
+            while byte < 4 {
+                to[fixup.*.at + byte] = low8(@bitCast(u64, value) >> @intCast(u6, byte * 8))
+                byte += 1
+            }
+            index += 1
+        }
+    }
+    return result.codeLength
+}
+
+pub fn open(allocator: assembler.Allocator, lab: *Laboratory) -> bool {
+    // (PROT_READ | WRITE | EXEC; MAP_PRIVATE | ANONYMOUS | 32BIT.)
+    const region = unsafe { linux.mmap(0, REGION, 7, 34 + 64, -1, 0) }
+    if region <= 0 { return false }
+    lab.*.region = @intCast(usize, region)
+    lab.*.seed = 88172645463325252
+    // (The instruction has 16 bytes, filled up with no-operations.)
+    lab.*.enterSize = put(allocator, ENTER, 0, lab.*.region)
+    return lab.*.enterSize > 0 && put(allocator, LEAVE, lab.*.enterSize + 16, lab.*.region) > 0
+}
+
+// ---------------------------------------------------------------------------
+// The machine
+
+fn setBytes(address: usize, from: usize, count: usize) -> void {
+    var at: usize = 0
+    while at < count {
+        unsafe { at8(address + at).* = at8(from + at).* }
+        at += 8
+    }
+}
+
+fn runOnce(lab: *Laboratory, before: *const Machine, after: *Machine) -> void {
+    const region = lab.*.region
+    var index: usize = 0
+    unsafe {
+        while index < 16 {
+            at8(region + BEFORE + index * 8).* = before.*.general[index]
+            index += 1
+        }
+        at8(region + BEFORE + 128).* = before.*.flags
+        setBytes(region + BEFORE + VECTORS_AT, @intFromPtr(&before.*.vectors[0]), 512)
+        setBytes(region + DATA, @intFromPtr(&before.*.memory[0]), BYTES)
+        const enter = @ptrFromInt(fn() -> void, region)
+        enter()
+        index = 0
+        while index < 16 {
+            after.*.general[index] = at8(region + AFTER + index * 8).*
+            index += 1
+        }
+        after.*.flags = at8(region + AFTER + 128).*
+        setBytes(@intFromPtr(&after.*.vectors[0]), region + AFTER + VECTORS_AT, 512)
+        setBytes(@intFromPtr(&after.*.memory[0]), region + DATA, BYTES)
+    }
+}
+
+// The bits of rflags in the order of the tables' letters.
+const FLAG_BITS = [6]u64{ 2048, 128, 64, 16, 4, 1 }
+
+fn fill(lab: *Laboratory, to: *Machine) -> void {
+    var index: usize = 0
+    while index < 16 {
+        to.*.general[index] = random(lab)
+        index += 1
+    }
+    to.*.flags = 514 | random(lab) & 2261
+    index = 0
+    while index < 128 {
+        // (Now and then a number, and ones that are equal.)
+        const word = random(lab)
+        to.*.vectors[index] = if word >> 60 == 0 { 1065353216 } else if word >> 60 == 1 { 0 } else { low32(word) }
+        index += 1
+    }
+    index = 0
+    const memory = unsafe { @intFromPtr(&to.*.memory[0]) }
+    while index < BYTES {
+        unsafe { at8(memory + index).* = random(lab) }
+        index += 8
+    }
+}
+
+// What a comparison finds is now and then what it looks for.
+fn equal(lab: *Laboratory, to: *Machine) -> void {
+    const made = lab.*.made
+    if !words.isIn(made.*.form.*.name, "cmpxchg cmpxchg8b cmpxchg16b") || random(lab) >> 40 & 1 == 0 { return }
+    const operand = &made.*.operands[0]
+    const width: u32 = if words.same(made.*.form.*.name, "cmpxchg") { made.*.width } else if words.same(made.*.form.*.name, "cmpxchg8b") { 32 } else { 64 }
+    if operand.*.kind == code.REGISTER {
+        if !operand.*.high { to.*.general[@intCast(usize, operand.*.register)] = to.*.general[0] }
+        return
+    }
+    var place = MIDDLE + @bitCast(usize, @intCast(isize, operand.*.value))
+    if operand.*.index != code.NO_REGISTER { place += (to.*.general[@intCast(usize, operand.*.index)] & 4) << @intCast(u6, operand.*.scale) }
+    var byte: usize = 0
+    while byte < @intCast(usize, width / 8) {
+        to.*.memory[place + byte] = low8(to.*.general[0] >> @intCast(u6, byte * 8))
+        if !words.same(made.*.form.*.name, "cmpxchg") { to.*.memory[place + @intCast(usize, width / 8) + byte] = low8(to.*.general[2] >> @intCast(u6, byte * 8)) }
+        byte += 1
+    }
+}
+
+// Makes the registers what the instruction needs.
+fn tame(lab: *Laboratory, to: *Machine) -> void {
+    var index: usize = 0
+    while index < 16 {
+        const bits = lab.*.bits[index]
+        const mask: u64 = if bits == 64 { 18446744073709551615 } else { (@intCast(u64, 1) << @intCast(u6, bits)) - 1 }
+        const old = to.*.general[index]
+        const role = lab.*.roles[index]
+        const value: u64 = if role == ADDRESS { lab.*.region + DATA + MIDDLE + lab.*.offsets[index] } else if role == INDEX { old & 4 } else if role == COUNT { old & 7 } else if role == ZERO { 0 } else if role == BIT { old & 63 } else if role == POSITIVE { old & (mask >> 1) } else if role == ODD { old | 1 } else { old }
+        to.*.general[index] = old & ~mask | value & mask
+        index += 1
+    }
+    if lab.*.index != 255 {
+        index = 0
+        while index < 8 {
+            const at = @intCast(usize, lab.*.index) * 8 + index
+            to.*.vectors[at] = if lab.*.isWide && index & 1 == 1 { 0 } else { to.*.vectors[at] & 7 }
+            index += 1
+        }
+    }
+    const name = lab.*.made.*.form.*.name
+    if words.isIn(name, "ldmxcsr vldmxcsr") {
+        to.*.memory[MIDDLE] = 128
+        to.*.memory[MIDDLE + 1] = 31
+        to.*.memory[MIDDLE + 2] = 0
+        to.*.memory[MIDDLE + 3] = 0
+    }
+    if words.isIn(name, "div idiv") { to.*.memory[MIDDLE] = to.*.memory[MIDDLE] | 1 }
+    // (popfq: the flags there, not the one that stops after each step.)
+    if words.same(name, "popfq") {
+        to.*.memory[MIDDLE] = to.*.memory[MIDDLE] & 213 | 2
+        to.*.memory[MIDDLE + 1] = to.*.memory[MIDDLE + 1] & 8 | 2
+        index = 2
+        while index < 8 {
+            to.*.memory[MIDDLE + index] = 0
+            index += 1
+        }
+    }
+}
+
+fn give(lab: *Laboratory, register: u8, role: u8, bits: u32, offset: usize) -> void {
+    const at = @intCast(usize, register)
+    if register > 15 || lab.*.roles[at] == ADDRESS { return }
+    lab.*.roles[at] = role
+    lab.*.bits[at] = bits
+    lab.*.offsets[at] = offset
+}
+
+fn prepare(lab: *Laboratory, made: *code.Instruction) -> void {
+    var index: usize = 0
+    while index < 16 {
+        lab.*.roles[index] = FREE
+        lab.*.bits[index] = 64
+        lab.*.offsets[index] = 0
+        index += 1
+    }
+    lab.*.index = 255
+    lab.*.made = made
+    const form = made.*.form
+    index = 0
+    while index < made.*.operandCount {
+        const operand = &made.*.operands[index]
+        if operand.*.kind == code.MEMORY && (!form.*.slots[index].address || words.isIn(form.*.name, "clflush clflushopt clwb")) {
+            if operand.*.base != code.NO_REGISTER { give(lab, operand.*.base, ADDRESS, operand.*.addressBits, 0) }
+            if operand.*.index != code.NO_REGISTER && operand.*.indexBits == 0 { give(lab, operand.*.index, INDEX, operand.*.addressBits, 0) }
+            if operand.*.indexBits != 0 {
+                lab.*.index = operand.*.index
+                lab.*.isWide = words.isIn(form.*.name, "vpgatherqd vpgatherqq vgatherqps vgatherqpd")
+            }
+            if index == 0 && made.*.operandCount == 2 && made.*.operands[1].kind == code.REGISTER && words.isIn(form.*.name, "bt btc btr bts") { give(lab, made.*.operands[1].register, BIT, made.*.width, 0) }
+        }
+        index += 1
+    }
+    var place: usize = 0
+    index = 0
+    while index < form.*.implicitCount {
+        const implicit = &form.*.implicits[index]
+        if implicit.*.kind == forms.MEMORY {
+            give(lab, implicit.*.register, ADDRESS, 64, place)
+            place += 128
+        }
+        index += 1
+    }
+    if made.*.prefix == 242 || made.*.prefix == 243 { give(lab, 1, COUNT, 64, 0) }
+    if forms.has(form, forms.PUSH) || forms.has(form, forms.POP) { give(lab, blocks.RSP, ADDRESS, 64, 0) }
+    if words.isIn(form.*.name, "div idiv") {
+        const divisor = &made.*.operands[0]
+        if divisor.*.kind == code.REGISTER { give(lab, divisor.*.register, ODD, made.*.width, 0) }
+        give(lab, 0, if made.*.width == 8 { COUNT } else { POSITIVE }, if made.*.width == 8 { 16 } else { made.*.width }, 0)
+        if made.*.width != 8 { give(lab, 2, ZERO, made.*.width, 0) }
+    }
+    if words.isIn(form.*.name, "xgetbv") { give(lab, 1, ZERO, 32, 0) }
+    if words.isIn(form.*.name, "cpuid") { give(lab, 0, COUNT, 32, 0) }
+}
+
+// ---------------------------------------------------------------------------
+// What holds something
+
+fn generalMask(parts: u64) -> u64 { return (if parts & 1 != 0 { 255 } else { 0 }) | (if parts & 2 != 0 { 65280 } else { 0 }) | (if parts & 4 != 0 { 4294901760 } else { 0 }) | (if parts & 8 != 0 { 18446744069414584320 } else { 0 }) }
+
+fn laneHeld(vectors: u64, lane: usize) -> bool {
+    const parts = vectors >> @intCast(u6, lane / 8 * 4) & 15
+    const part: u64 = if lane % 8 == 0 { 1 } else if lane % 8 == 1 { 2 } else if lane % 8 < 4 { 4 } else { 8 }
+    return parts & part != 0
+}
+
+// Everything in `to` that holds nothing in `state` becomes something else.
+fn disturb(lab: *Laboratory, state: *const effects.State, to: *Machine) -> void {
+    var index: usize = 0
+    while index < 16 {
+        const mask = generalMask(state.*.general >> @intCast(u6, index * 4) & 15)
+        to.*.general[index] = to.*.general[index] & mask | random(lab) & ~mask
+        index += 1
+    }
+    index = 0
+    while index < 6 {
+        if state.*.flags >> @intCast(u3, index) & 1 == 0 { to.*.flags = to.*.flags ^ (random(lab) >> 9 & 1) * FLAG_BITS[index] }
+        index += 1
+    }
+    index = 0
+    while index < 128 {
+        if !laneHeld(state.*.vectors, index) { to.*.vectors[index] = low32(random(lab)) }
+        index += 1
+    }
+}
+
+pub const Room = struct { bytes: [512]u8, length: usize }
+
+fn note(room: *Room, a: []const u8, b: []const u8) -> void {
+    for text in [2][]const u8{ a, b } {
+        for byte in text {
+            if room.*.length < 512 {
+                room.*.bytes[room.*.length] = byte
+                room.*.length += 1
+            }
+        }
+    }
+}
+
+fn copyState(from: *const effects.State, to: *effects.State, follower: *const effects.Follower) -> void { effects.copy(follower, from, to) }
+
+// Whether `step` accepts what `state` holds; `to` is what holds afterwards.
+fn accepts(follower: *effects.Follower, level: *effects.Level, state: *const effects.State, to: *effects.State) -> bool {
+    copyState(state, to, follower)
+    follower.*.telling = true
+    follower.*.unit.*.problemCount = 0
+    follower.*.keptValues = 0
+    follower.*.keptContents = 0
+    _ = effects.step(follower, level, to, 0)
+    return follower.*.unit.*.problemCount == 0
+}
+
+const STACK_MARK: u64 = 1 << 40
+
+// Instructions whose result nobody can foresee.
+const UNSTABLE = "rdtsc rdtscp rdrand rdseed rdpid cpuid xgetbv"
+
+// Runs `text`'s one instruction, and says in `room` what is wrong with what
+// the tables say of it.
+pub fn check(allocator: assembler.Allocator, lab: *Laboratory, text: []const u8, room: *Room) -> void {
+    room.*.length = 0
+    var parts: [1]assembler.Part = undefined
+    parts[0].bytes = text
+    var operands: [1]assembler.Operand = undefined
+    var result: assembler.Result = undefined
+    const block = assembler.Block.{ .parts = &parts, .partCount = 1, .operands = &operands, .operandCount = 0, .clobbers = 4294967295, .callsOut = false, .features = 18446744073709551615, .returns = true }
+    var unit = blocks.open(allocator, &block)
+    result.codeLength = 0
+    result.writes = 0
+    result.stack = 0
+    var assembly = code.open(&unit)
+    statements.read(&assembly)
+    if unit.problemCount == 0 { layout.place(&assembly, &result) }
+    if unit.problemCount != 0 || assembly.count != 1 {
+        note(room, "not assembled: ", if unit.problemCount == 0 { "" } else { unit.problems[0].message })
+        return
+    }
+    const made = &assembly.instructions[0]
+    const form = made.*.form
+    prepare(lab, made)
+    var index: usize = 0
+    unsafe {
+        const to = @ptrFromInt([*]u8, lab.*.region + lab.*.enterSize)
+        while index < 16 {
+            to[index] = if index < result.codeLength { result.code[index] } else { 144 }
+            index += 1
+        }
+    }
+    var follower = effects.open(&assembly, &result)
+    follower.slotCount = 32
+    const level = effects.newLevel(&follower, null)
+    level.*.entry = 0
+    level.*.isCalled = false
+    level.*.base = 0
+    const least = effects.newState(&follower)
+    const now = effects.newState(&follower)
+    const after = effects.newState(&follower)
+    effects.begin(&follower, least)
+    // Every register is its own source, and the stack is another.
+    const rspBits: u64 = 15 << 16
+    least.*.general = rspBits
+    least.*.depth = 64
+    index = 0
+    while index < 32 {
+        least.*.registers[index] = effects.nothing()
+        if index != 4 { least.*.registers[index].made = @intCast(u64, 1) << @intCast(u6, index) }
+        least.*.slots[index] = effects.nothing()
+        least.*.slots[index].made = STACK_MARK
+        index += 1
+    }
+    least.*.registers[4].own = true
+    // What it wants to hold something: all that `step` takes for given, less
+    // what it does without.
+    copyState(least, now, &follower)
+    now.*.flags = 63
+    follower.telling = false
+    _ = effects.step(&follower, level, now, 0)
+    least.*.general = now.*.general | rspBits
+    least.*.vectors = now.*.vectors
+    least.*.flags = 63
+    if !accepts(&follower, level, least, after) {
+        note(room, "refused: ", unit.problems[0].message)
+        return
+    }
+    const written = result.writes
+    index = 0
+    while index < 134 {
+        const bit: u64 = @intCast(u64, 1) << @intCast(u6, index % 64)
+        const of = if index < 64 { &least.*.general } else { &least.*.vectors }
+        if index < 128 && of.* & bit != 0 && index / 4 != 4 {
+            of.* = of.* & ~bit
+            if !accepts(&follower, level, least, after) { of.* = of.* | bit }
+        }
+        if index >= 128 {
+            least.*.flags = least.*.flags & ~low8(bit)
+            if !accepts(&follower, level, least, after) { least.*.flags = least.*.flags | low8(bit) }
+        }
+        index += 1
+    }
+    const isUnstable = words.isIn(form.*.name, UNSTABLE)
+    const x = &lab.*.x
+    const y = &lab.*.y
+    const afterX = &lab.*.afterX
+    const afterY = &lab.*.afterY
+    // Reads and writes.
+    var round: usize = 0
+    while round < 16 && room.*.length == 0 {
+        copyState(least, now, &follower)
+        if round & 3 != 0 {
+            now.*.general = now.*.general | random(lab) & random(lab)
+            now.*.vectors = now.*.vectors | random(lab) & random(lab)
+            now.*.flags = now.*.flags | low8(random(lab) >> 20) & 63
+        }
+        if !accepts(&follower, level, now, after) {
+            note(room, "refused with more given: ", unit.problems[0].message)
+            return
+        }
+        fill(lab, x)
+        if round & 1 == 0 {
+            // (Nothing in the upper halves.)
+            index = 0
+            while index < 128 {
+                if index % 8 >= 4 { x.*.vectors[index] = 0 }
+                index += 1
+            }
+        }
+        tame(lab, x)
+        equal(lab, x)
+        y.* = x.*
+        disturb(lab, now, y)
+        tame(lab, y)
+        runOnce(lab, x, afterX)
+        runOnce(lab, y, afterY)
+        compare(lab, room, now, after, written, isUnstable, round & 1 == 0)
+        round += 1
+    }
+    if room.*.length > 0 { return }
+    // What is made from what.
+    copyState(least, now, &follower)
+    now.*.general = 18446744073709551615
+    now.*.vectors = 18446744073709551615
+    now.*.flags = 63
+    if !accepts(&follower, level, now, after) {
+        note(room, "refused with all given: ", unit.problems[0].message)
+        return
+    }
+    if !isUnstable {
+        round = 0
+        while round < 33 && room.*.length == 0 {
+            // (What is not read makes nothing: that was seen above.)
+            const isRead = if round < 16 { least.*.general >> @intCast(u6, round * 4) & 15 != 0 } else if round < 32 { least.*.vectors >> @intCast(u6, round * 4 - 64) & 15 != 0 } else { !words.isIn(form.*.name, "ldmxcsr vldmxcsr popfq") }
+            var time: usize = 0
+            while time < 4 && isRead && round != 4 {
+                influence(lab, room, &follower, after, round, written)
+                time += 1
+            }
+            round += 1
+        }
+    }
+    if room.*.length > 0 { return }
+    index = 0
+    while index < made.*.operandCount {
+        const operand = &made.*.operands[index]
+        if operand.*.kind == code.MEMORY && operand.*.base == blocks.RSP && operand.*.index == code.NO_REGISTER && operand.*.value == 0 && (form.*.slots[index].reads || form.*.slots[index].writes) && !words.isIn(form.*.name, "bt btc btr bts push pop") { extent(lab, room, &follower, level, now, after, isUnstable) }
+        index += 1
+    }
+}
+
+fn compare(lab: *Laboratory, room: *Room, before: *const effects.State, after: *const effects.State, written: u32, isUnstable: bool, isLow: bool) -> void {
+    const x = &lab.*.x
+    const y = &lab.*.y
+    const afterX = &lab.*.afterX
+    const afterY = &lab.*.afterY
+    var index: usize = 0
+    while index < 16 {
+        const mask = generalMask(after.*.general >> @intCast(u6, index * 4) & 15)
+        const name = names.nameOf(@intCast(u8, index))
+        if !isUnstable && (afterX.*.general[index] ^ afterY.*.general[index]) & mask != 0 { note(room, " something it does not say goes into ", name) }
+        if index == 4 {
+            if afterX.*.general[4] -% x.*.general[4] != @bitCast(u64, before.*.depth - after.*.depth) { note(room, " rsp moves otherwise", "") }
+        } else if afterX.*.general[index] != x.*.general[index] && written >> @intCast(u5, index) & 1 == 0 { note(room, " writes ", name) }
+        index += 1
+    }
+    var upper = false
+    index = 0
+    while index < 128 {
+        const name = names.nameOf(@intCast(u8, 16 + index / 8))
+        if laneHeld(after.*.vectors, index) && afterX.*.vectors[index] != afterY.*.vectors[index] { note(room, " something it does not say goes into ", name) }
+        if afterX.*.vectors[index] != x.*.vectors[index] {
+            // (That VEX's instructions clear above, every one does.)
+            if written >> @intCast(u5, 16 + index / 8) & 1 == 0 && (index % 8 < 4 || afterX.*.vectors[index] != 0) { note(room, " writes ", name) }
+        }
+        if index % 8 >= 4 && afterX.*.vectors[index] != 0 { upper = true }
+        index += 1
+    }
+    if isLow && upper && !after.*.upper { note(room, " leaves the upper halves in use", "") }
+    index = 0
+    while index < 6 {
+        if after.*.flags >> @intCast(u3, index) & 1 != 0 && (afterX.*.flags ^ afterY.*.flags) & FLAG_BITS[index] != 0 && !isUnstable { note(room, " something it does not say goes into flag ", "OSZAPC"[index..index + 1]) }
+        index += 1
+    }
+    // (`pushfq` is how a text keeps the flags that are always there: it does
+    // not ask for the others.)
+    if words.same(lab.*.made.*.form.*.name, "pushfq") { return }
+    index = 0
+    while index < BYTES {
+        if afterX.*.memory[index] != afterY.*.memory[index] {
+            // (The stack knows where nothing was pushed.)
+            const depth = @bitCast(i64, x.*.general[4] -% (lab.*.region + DATA + index)) + before.*.depth
+            if depth > 0 && depth <= 256 && after.*.slots[@intCast(usize, (depth - 1) / 8)].empty >> @intCast(u3, (256 - depth) % 8) & 1 != 0 {
+                index += 1
+                continue
+            }
+            note(room, " something it does not say goes into memory", "")
+            return
+        }
+        index += 1
+    }
+}
+
+// Another value in register `source` (32: in memory): what comes out
+// otherwise is made from it, unless a comparison says so.
+fn influence(lab: *Laboratory, room: *Room, follower: *const effects.Follower, after: *const effects.State, source: usize, written: u32) -> void {
+    const x = &lab.*.x
+    const y = &lab.*.y
+    const afterX = &lab.*.afterX
+    const afterY = &lab.*.afterY
+    fill(lab, x)
+    tame(lab, x)
+    equal(lab, x)
+    y.* = x.*
+    if source < 16 {
+        y.*.general[source] = random(lab)
+    } else if source < 32 {
+        var lane: usize = 0
+        while lane < 8 {
+            y.*.vectors[(source - 16) * 8 + lane] = low32(random(lab))
+            lane += 1
+        }
+    } else {
+        var byte: usize = 0
+        while byte < BYTES {
+            y.*.memory[byte] = low8(random(lab) >> 30)
+            byte += 1
+        }
+    }
+    tame(lab, y)
+    runOnce(lab, x, afterX)
+    runOnce(lab, y, afterY)
+    const bit: u64 = if source == 32 { 0 } else { @intCast(u64, 1) << @intCast(u6, source) }
+    const from = if source == 32 { "memory" } else { names.nameOf(@intCast(u8, source)) }
+    // (Nor does it say how far `repe cmpsb` went.)
+    if !forms.has(lab.*.made.*.form, forms.TRUTH) && !forms.has(lab.*.made.*.form, forms.REPE) {
+        var index: usize = 0
+        while index < 32 {
+            var differs = false
+            if index < 16 { differs = afterX.*.general[index] != afterY.*.general[index] } else {
+                var lane: usize = 0
+                while lane < 8 {
+                    if afterX.*.vectors[(index - 16) * 8 + lane] != afterY.*.vectors[(index - 16) * 8 + lane] { differs = true }
+                    lane += 1
+                }
+            }
+            const origin = &after.*.registers[index]
+            const isKnown = if source == 32 { origin.*.read & ~STACK_MARK != 0 || origin.*.made & STACK_MARK != 0 } else { (origin.*.made | origin.*.read) & bit != 0 }
+            if differs && (index != source || written >> @intCast(u5, index) & 1 != 0) && index != 4 && !isKnown {
+                note(room, " goes into ", names.nameOf(@intCast(u8, index)))
+                note(room, " unsaid from ", from)
+            }
+            index += 1
+        }
+    }
+    // (Which memory is written, and how much, is no value in it.)
+    if source == 32 || (source < 16 && (lab.*.roles[source] == INDEX || lab.*.roles[source] == COUNT)) || source == @intCast(usize, lab.*.index) + 16 { return }
+    var stored = follower.*.keptValues | after.*.anywhere.made
+    var slot: usize = 0
+    while slot < 32 {
+        stored = stored | after.*.slots[slot].made
+        slot += 1
+    }
+    var byte: usize = 0
+    while byte < BYTES {
+        if afterX.*.memory[byte] != afterY.*.memory[byte] && stored & bit == 0 {
+            note(room, " goes into memory unsaid from ", from)
+            return
+        }
+        byte += 1
+    }
+}
+
+// The memory operand `[rsp]`: the least depth it is accepted at holds all
+// it reads and writes.
+fn extent(lab: *Laboratory, room: *Room, follower: *effects.Follower, level: *effects.Level, given: *const effects.State, after: *effects.State, isUnstable: bool) -> void {
+    const x = &lab.*.x
+    const y = &lab.*.y
+    const afterX = &lab.*.afterX
+    const afterY = &lab.*.afterY
+    const now = effects.newState(follower)
+    var size: usize = 0
+    var depth: usize = 1
+    while depth <= 64 && size == 0 {
+        copyState(given, now, follower)
+        now.*.depth = @intCast(i64, depth)
+        if accepts(follower, level, now, after) { size = depth }
+        depth += 1
+    }
+    if size == 0 {
+        note(room, "its memory has no width", "")
+        return
+    }
+    if isUnstable { return }
+    var round: usize = 0
+    while round < 8 {
+        fill(lab, x)
+        tame(lab, x)
+        y.* = x.*
+        // (What lies behind it is something else.)
+        var byte = MIDDLE + size
+        while byte < BYTES {
+            y.*.memory[byte] = low8(random(lab) >> 30)
+            byte += 1
+        }
+        tame(lab, y)
+        runOnce(lab, x, afterX)
+        runOnce(lab, y, afterY)
+        byte = 0
+        while byte < BYTES {
+            if (byte < MIDDLE || byte >= MIDDLE + size) && afterX.*.memory[byte] != x.*.memory[byte] {
+                note(room, " writes memory outside of its operand", "")
+                return
+            }
+            byte += 1
+        }
+        var differs = (afterX.*.flags ^ afterY.*.flags) & 2261 != 0
+        var index: usize = 0
+        while index < 16 {
+            if afterX.*.general[index] != afterY.*.general[index] { differs = true }
+            index += 1
+        }
+        index = 0
+        while index < 128 {
+            if afterX.*.vectors[index] != afterY.*.vectors[index] { differs = true }
+            index += 1
+        }
+        if differs {
+            note(room, " reads memory outside of its operand", "")
+            return
+        }
+        round += 1
+    }
+}

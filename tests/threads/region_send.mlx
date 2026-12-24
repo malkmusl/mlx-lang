@@ -1,0 +1,174 @@
+// std.sync.Region sent between threads (Smart Threads step 19, S2;
+// SMART-RUNTIME.md 3.3 and 7.2, region_send; spec/04-stdlib/sync.xml):
+// 4 threads build 25 results each, every one a region of its own with a
+// list of 6,000 to 8,400 nodes linked by Refs (two or three chunks), and
+// send them through a Channel; 4 threads receive them and are their
+// owners from then on: each walks the list and checks every node,
+// writes ten nodes more, checks again and ends the region. No node is
+// copied: a node's address is the same before the send and after it.
+// With the argument `foreign`, a Ref used with a region it is not of:
+// std.crash's report and status 1. On Linux and on brixOS
+// (tools/check_std_sync.sh, check_brix_sync.sh). Exits 13.
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+const shared = @import("std.shared")
+
+const BUILDERS: u64 = 4
+const READERS: usize = 4
+const RESULTS: u64 = 25
+
+const Node = struct {
+    value: u64
+    next: sync.Ref(Node)
+    address: usize          // where the builder saw this node
+}
+
+const Result = @noncopy(struct) {
+    region: sync.Region
+    first: sync.Ref(Node)
+    count: u64
+    builder: u64
+    round: u64
+
+    fn deinit(self: *Self) -> void { self.*.region.deinit() }
+}
+
+const Results = sync.Channel(Result)
+
+var results: usize = 0
+var failed: u32 = 0
+var received: u64 = 0
+var nodes: u64 = 0
+
+fn channel() -> *const Results { return unsafe { @ptrFromInt(*const Results, results) } }
+
+fn fail(code: u32) -> void { @atomicStore(u32, &failed, code, release) }
+
+fn valueOf(builder: u64, round: u64, index: u64) -> u64 { return builder * 1000000000 + round * 1000000 + index }
+
+fn countOf(builder: u64, round: u64) -> u64 { return 6000 + (builder * RESULTS + round) % 25 * 100 }
+
+// `count` nodes more at the front of the list: the new first.
+fn extend(region: *sync.Region, first: sync.Ref(Node), builder: u64, round: u64, from: u64, count: u64) -> shared.AllocError!sync.Ref(Node) {
+    var head = first
+    var index = from
+    while index < from + count {
+        const node = try sync.Ref(Node).alloc(region)
+        const place = node.getMut(region)
+        place.* = Node.{ .value = valueOf(builder, round, index), .next = head, .address = @intFromPtr(place) }
+        head = node
+        index += 1
+    }
+    return head
+}
+
+fn build(builder: u64, round: u64) -> shared.AllocError!Result {
+    var region = try sync.Region.init(shared.heap)
+    const count = countOf(builder, round)
+    const first = try extend(&region, sync.Ref(Node).none(), builder, round, 0, count)
+    if region.chunks() < 2 || region.chunks() > 3 || region.bytes() != @intCast(usize, count) * @sizeOf(Node) { fail(1) }
+    return Result.{ .region = @move(region), .first = first, .count = count, .builder = builder, .round = round }
+}
+
+fn builds(builder: u64) -> shared.AllocError!void {
+    var round: u64 = 0
+    while round < RESULTS {
+        var result = try build(builder, round)
+        const outcome = channel().send(@move(result))
+        if outcome == sync.ChannelError.Closed || outcome == sync.ChannelError.Cancelled { fail(2) }
+        round += 1
+    }
+}
+
+fn builder(argument: usize) -> void {
+    if builds(@intCast(u64, argument)) == shared.AllocError.OutOfMemory { fail(3) }
+}
+
+// The list from `first`: `count` nodes, the newest first, every one
+// with its value and where its builder left it.
+fn walk(region: *const sync.Region, first: sync.Ref(Node), builder: u64, round: u64, count: u64) -> bool {
+    var at = first
+    var index = count
+    while index > 0 {
+        index -= 1
+        if at.isNone() { return false }
+        const node = at.get(region)
+        if node.*.value != valueOf(builder, round, index) || node.*.address != @intFromPtr(node) { return false }
+        at = node.*.next
+    }
+    return at.isNone()
+}
+
+fn check(result: *Result) -> shared.AllocError!void {
+    if result.*.count != countOf(result.*.builder, result.*.round) { fail(4) }
+    if !walk(&result.*.region, result.*.first, result.*.builder, result.*.round, result.*.count) { fail(5) }
+    // Its owner now: ten nodes more.
+    const first = try extend(&result.*.region, result.*.first, result.*.builder, result.*.round, result.*.count, 10)
+    if !walk(&result.*.region, first, result.*.builder, result.*.round, result.*.count + 10) { fail(6) }
+    _ = @atomicRmw(u64, &nodes, add, result.*.count, acq_rel)
+    _ = @atomicRmw(u64, &received, add, 1, acq_rel)
+}
+
+fn reads() -> sync.ChannelError!void {
+    while true {
+        var result = try channel().receive()
+        if check(&result) == shared.AllocError.OutOfMemory { fail(7) }
+    }
+}
+
+fn reader(argument: usize) -> void {
+    if reads() != sync.ChannelError.Closed { fail(8) }
+}
+
+fn threaded() -> shared.AllocError!void {
+    var made = try Results.init(shared.heap, 3)
+    results = @intFromPtr(&made)
+    var builders: [4]thread.RawThread = undefined
+    var readers: [4]thread.RawThread = undefined
+    var index: usize = 0
+    while index < READERS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(reader, index), &readers[index]) } != thread.Spawned.started { fail(9) }
+        index += 1
+    }
+    index = 0
+    while index < @intCast(usize, BUILDERS) {
+        if unsafe { thread.spawnRawInto(thread.Start.default(builder, index), &builders[index]) } != thread.Spawned.started { fail(9) }
+        index += 1
+    }
+    index = 0
+    while index < @intCast(usize, BUILDERS) {
+        builders[index].join()
+        index += 1
+    }
+    made.close()
+    index = 0
+    while index < READERS {
+        readers[index].join()
+        index += 1
+    }
+}
+
+// One node in a small region, a hundred in another: the hundredth's Ref
+// is not of the small one.
+fn foreign() -> shared.AllocError!void {
+    var small = try sync.Region.init(shared.heap)
+    var large = try sync.Region.init(shared.heap)
+    const one = try extend(&small, sync.Ref(Node).none(), 0, 0, 0, 1)
+    const hundred = try extend(&large, sync.Ref(Node).none(), 0, 0, 0, 100)
+    if one.get(&small).*.value != 0 || hundred.get(&large).*.value != 99 { fail(10) }
+    _ = hundred.get(&small)
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    if arguments.length > 1 {
+        if foreign() == shared.AllocError.OutOfMemory { return 1 }
+        return 2
+    }
+    if threaded() == shared.AllocError.OutOfMemory { return 3 }
+    if @atomicLoad(u32, &failed, acquire) != 0 { return 20 + @intCast(u8, failed) }
+    if @atomicLoad(u64, &received, acquire) != BUILDERS * RESULTS { return 4 }
+    // 100 results of 6,000 + (0..24) * 100 nodes, each count four times.
+    if @atomicLoad(u64, &nodes, acquire) != 100 * 6000 + 4 * 100 * (24 * 25 / 2) { return 5 }
+    if sync.heldCount() != 0 { return 6 }
+    return 13
+}

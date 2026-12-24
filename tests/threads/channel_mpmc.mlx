@@ -1,0 +1,234 @@
+// std.sync.Channel(T), many senders and many receivers (Smart Threads
+// step 19, S2; SMART-RUNTIME.md 7.2, channel_mpmc; spec/04-stdlib/
+// sync.xml): 8 threads send 25,000 numbers each into a channel of 16
+// places while 8 receive; every number arrives exactly once (each
+// receiver marks what it took in a table of the 200,000, and a mark set
+// twice is a failure), the senders' numbers arrive in each sender's own
+// order, and after the close the receivers end with `next` answering
+// null. Then, on one thread: the try forms on a full and on an empty
+// channel, a send after the close, and a channel of owners whose
+// `deinit` drops what was left in it; a channel of more bytes than there
+// are (its size does not wrap), one of items with no bytes, and one item
+// of each shape through a channel of its own. On Linux and on brixOS
+// (tools/check_std_sync.sh, check_brix_sync.sh). Exits 13.
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+const shared = @import("std.shared")
+
+const SENDERS: usize = 8
+const RECEIVERS: usize = 8
+const EACH: u64 = 25000
+
+const Numbers = sync.Channel(u64)
+
+var marks: [200000]u8 = undefined
+var failed: u32 = 0
+var received: u64 = 0
+var numbers: usize = 0
+var drops: u32 = 0
+
+const Meter = @noncopy(struct) {
+    value: u64
+
+    fn deinit(self: *Self) -> void { drops += 1 }
+}
+
+fn channel() -> *const Numbers { return unsafe { @ptrFromInt(*const Numbers, numbers) } }
+
+fn sends(from: u64) -> sync.ChannelError!void {
+    var index: u64 = 0
+    while index < EACH {
+        try channel().send(from * EACH + index)
+        index += 1
+    }
+}
+
+fn sender(argument: usize) -> void {
+    const outcome = sends(@intCast(u64, argument))
+    if outcome == sync.ChannelError.Closed || outcome == sync.ChannelError.Cancelled { @atomicStore(u32, &failed, 1, release) }
+}
+
+fn receives() -> sync.ChannelError!void {
+    // The last number seen of each sender: each sender's numbers rise.
+    var last: [8]u64 = [8]u64{ 0, 0, 0, 0, 0, 0, 0, 0 }
+    var seen: [8]bool = [8]bool{ false, false, false, false, false, false, false, false }
+    while true {
+        const item = try channel().next()
+        if item == null { return }
+        const number = item.?
+        if number >= SENDERS * EACH {
+            @atomicStore(u32, &failed, 2, release)
+            return
+        }
+        if @atomicRmw(u8, &marks[@intCast(usize, number)], xchg, 1, acq_rel) != 0 { @atomicStore(u32, &failed, 3, release) }
+        const from = @intCast(usize, number / EACH)
+        if seen[from] && number <= last[from] { @atomicStore(u32, &failed, 4, release) }
+        seen[from] = true
+        last[from] = number
+        _ = @atomicRmw(u64, &received, add, 1, acq_rel)
+    }
+}
+
+fn receiver(argument: usize) -> void {
+    const outcome = receives()
+    if outcome == sync.ChannelError.Closed || outcome == sync.ChannelError.Cancelled { @atomicStore(u32, &failed, 5, release) }
+}
+
+fn threaded() -> shared.AllocError!void {
+    var made = try Numbers.init(shared.heap, 16)
+    numbers = @intFromPtr(&made)
+    var senders: [8]thread.RawThread = undefined
+    var receivers: [8]thread.RawThread = undefined
+    var index: usize = 0
+    while index < RECEIVERS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(receiver, index), &receivers[index]) } != thread.Spawned.started { @atomicStore(u32, &failed, 6, release) }
+        index += 1
+    }
+    index = 0
+    while index < SENDERS {
+        if unsafe { thread.spawnRawInto(thread.Start.default(sender, index), &senders[index]) } != thread.Spawned.started { @atomicStore(u32, &failed, 7, release) }
+        index += 1
+    }
+    index = 0
+    while index < SENDERS {
+        senders[index].join()
+        index += 1
+    }
+    made.close()
+    index = 0
+    while index < RECEIVERS {
+        receivers[index].join()
+        index += 1
+    }
+    if made.length() != 0 || !made.isClosed() { @atomicStore(u32, &failed, 8, release) }
+}
+
+fn sendsOne(to: *const Numbers, number: u64) -> sync.ChannelError!void { try to.send(number) }
+
+fn receivesOne(from: *const Numbers, into: *u64) -> sync.ChannelError!void { into.* = try from.receive() }
+
+fn single() -> shared.AllocError!void {
+    var small = try Numbers.init(shared.heap, 2)
+    if small.tryReceive() != null { failed = 10 }
+    if !small.trySend(1) || !small.trySend(2) || small.trySend(3) { failed = 11 }
+    if small.length() != 2 { failed = 12 }
+    const first = small.tryReceive()
+    if first == null || first.? != 1 { failed = 13 }
+    if sendsOne(&small, 4) == sync.ChannelError.Closed { failed = 14 }
+    small.close()
+    if small.trySend(5) { failed = 15 }
+    if sendsOne(&small, 6) != sync.ChannelError.Closed { failed = 16 }
+    // What was in it at the close is still taken, in order; then Closed.
+    var number: u64 = 0
+    if receivesOne(&small, &number) == sync.ChannelError.Closed || number != 2 { failed = 17 }
+    if receivesOne(&small, &number) == sync.ChannelError.Closed || number != 4 { failed = 18 }
+    if receivesOne(&small, &number) != sync.ChannelError.Closed { failed = 19 }
+}
+
+fn sendsMeter(to: *const sync.Channel(Meter), value: u64) -> sync.ChannelError!void { try to.send(Meter.{ .value = value }) }
+
+fn takesMeter(from: *const sync.Channel(Meter), into: *u64) -> sync.ChannelError!void {
+    var meter = try from.receive()
+    into.* = meter.value
+}
+
+// A channel of owners: one taken (dropped by its receiver), one refused
+// after the close (dropped by `send`), two left in it (dropped with it).
+fn owners() -> shared.AllocError!void {
+    {
+        var meters = try sync.Channel(Meter).init(shared.heap, 4)
+        if sendsMeter(&meters, 1) == sync.ChannelError.Closed { failed = 20 }
+        if sendsMeter(&meters, 2) == sync.ChannelError.Closed { failed = 20 }
+        if sendsMeter(&meters, 3) == sync.ChannelError.Closed { failed = 20 }
+        if drops != 0 { failed = 21 }
+        var value: u64 = 0
+        if takesMeter(&meters, &value) == sync.ChannelError.Closed || value != 1 { failed = 22 }
+        if drops != 1 { failed = 23 }
+        meters.close()
+        if sendsMeter(&meters, 4) != sync.ChannelError.Closed { failed = 24 }
+        if drops != 2 { failed = 25 }
+    }
+    if drops != 4 { failed = 26 }
+}
+
+// Capacities whose bytes no usize counts, and the largest that one does:
+// no memory, and no channel over a block smaller than it says. (Channel
+// (u64) of 2^61 + 1 places was 8 bytes, and took five items.)
+fn tooLarge() -> void {
+    if Numbers.init(shared.heap, (1 << 61) + 1) != shared.AllocError.OutOfMemory { failed = 30 }
+    if Numbers.init(shared.heap, 1 << 61) != shared.AllocError.OutOfMemory { failed = 31 }
+    if Numbers.init(shared.heap, (1 << 60) - 1) != shared.AllocError.OutOfMemory { failed = 32 }
+    if sync.Channel([24]u8).init(shared.heap, 768614336404564651) != shared.AllocError.OutOfMemory { failed = 33 }
+    if sync.Channel(u8).init(shared.heap, 0xFFFFFFFFFFFFFFFF) != shared.AllocError.OutOfMemory { failed = 34 }
+}
+
+const Nothing = struct { }
+const Colour = enum(u8) { red, green, blue }
+const Line = struct {
+    text: @immutable([]const u8)
+    number: u32
+}
+const Answer = fn() -> u8
+fn thirteen() -> u8 { return 13 }
+
+const ShapeError = error { Closed, Cancelled, OutOfMemory }
+
+// The second of two items through a channel of T.
+fn through(comptime T: type, first: T, second: T) -> ShapeError!T {
+    const items = try sync.Channel(T).init(shared.heap, 2)
+    try items.send(first)
+    if !items.trySend(second) || items.trySend(first) { return ShapeError.Closed }
+    _ = try items.receive()
+    return items.tryReceive().?
+}
+
+// An item of each shape is what was sent. (A float, a bool, an enum, a
+// function and an optional came out as an address; a channel of
+// `@immutable` addresses did not compile.)
+fn shapes() -> ShapeError!void {
+    if (try through(f64, 2.5, 1.5)) != 1.5 { failed = 50 }
+    if (try through(bool, true, false)) || !(try through(bool, false, true)) { failed = 51 }
+    if (try through(Colour, Colour.red, Colour.blue)) != Colour.blue { failed = 52 }
+    if (try through(i16, 3, -7)) != -7 { failed = 53 }
+    const answer = try through(Answer, thirteen, thirteen)
+    if answer() != 13 { failed = 54 }
+    if (try through(?u32, null, 7)).? != 7 || (try through(?u32, 7, null)) != null { failed = 55 }
+    _ = try through(Nothing, Nothing.{ }, Nothing.{ })
+    // (What holds an address is a view into the channel to the compiler:
+    // looked at here, beside it.)
+    const texts = try sync.Channel(@immutable([]const u8)).init(shared.heap, 2)
+    try texts.send("three")
+    const text = try texts.receive()
+    if text.length != 5 || text[4] != 101 || !texts.trySend("four") || texts.tryReceive().?.length != 4 { failed = 56 }
+    const lines = try sync.Channel(Line).init(shared.heap, 2)
+    try lines.send(Line.{ .text = "bc", .number = 9 })
+    const line = try lines.receive()
+    if line.text.length != 2 || line.text[1] != 99 || line.number != 9 { failed = 57 }
+}
+
+pub fn main() -> u8 {
+    var index: usize = 0
+    while index < 200000 {
+        marks[index] = 0
+        index += 1
+    }
+    if threaded() == shared.AllocError.OutOfMemory { return 1 }
+    if @atomicLoad(u32, &failed, acquire) != 0 { return 20 + @intCast(u8, failed) }
+    if @atomicLoad(u64, &received, acquire) != SENDERS * EACH { return 2 }
+    index = 0
+    while index < 200000 {
+        if marks[index] != 1 { return 3 }
+        index += 1
+    }
+    if single() == shared.AllocError.OutOfMemory { return 4 }
+    if failed != 0 { return 40 + @intCast(u8, failed) }
+    if owners() == shared.AllocError.OutOfMemory { return 5 }
+    if failed != 0 { return 40 + @intCast(u8, failed) }
+    tooLarge()
+    if failed != 0 { return @intCast(u8, 40 + failed) }
+    const outcome = shapes()
+    if outcome == ShapeError.Closed || outcome == ShapeError.Cancelled || outcome == ShapeError.OutOfMemory { return 7 }
+    if failed != 0 { return @intCast(u8, 40 + failed) }
+    if sync.heldCount() != 0 { return 6 }
+    return 13
+}

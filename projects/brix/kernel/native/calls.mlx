@@ -147,11 +147,22 @@ pub const Call = struct {
     pub const THREAD_LIST: usize = 99
     // An event to one thread of the caller's process (threads.mlx).
     pub const THREAD_EVENT: usize = 100
+    // An alert to one thread of the caller's process, for the wait it
+    // announced (threads.mlx; SMART-THREADS.md, step 18).
+    pub const THREAD_ALERT: usize = 101
+    // (102 to 109 are left for what is on its way elsewhere.)
+    pub const PROCESS_GROUP: usize = 110
+    // channel_peer's record with what was added at its end (flags: the
+    // holder's program is one of the system's), as far as the caller's
+    // room holds it.
+    pub const CHANNEL_PEER_INFO: usize = 111
     pub const MEMORY_MAP_RESERVE: usize = 4
 }
 
 // A read or write that streams (no position).
 const STREAM: usize = 0xFFFFFFFFFFFFFFFF
+// The same, now: would_block where it would wait.
+const STREAM_NOW: usize = 0xFFFFFFFFFFFFFFFE
 // A wait without a deadline.
 const FOREVER: usize = 0xFFFFFFFFFFFFFFFF
 // A wait item: handle, want, seen, reserved (u32 each).
@@ -159,6 +170,14 @@ const ITEM_SIZE: usize = 16
 const INFO_SIZE: usize = 16
 
 pub fn isNative(number: usize) -> bool { return number >= NATIVE_BASE }
+
+// The calls that wait for something outside the program, by the number
+// a thread's registers say while it makes or waits in one: a
+// thread_alert ends them (threads.mlx: alert, alerted). Not the waits on
+// words, which say it by a flag, nor a call that waits for the kernel's
+// own work (process_replace for the process's other threads, thread_set
+// for a thread to leave its processor).
+fn alertable() -> threadcalls.Alertable { return threadcalls.Alertable.{ .wait = NATIVE_BASE + Call.WAIT, .read = NATIVE_BASE + Call.READ, .write = NATIVE_BASE + Call.WRITE } }
 
 pub const Native = struct {
     outcome: Outcome
@@ -174,6 +193,10 @@ pub const Native = struct {
         vfs.fileSystem().setActor(p.*.user, p.*.group_id)
         const number = frame.*.rax - NATIVE_BASE
         const result = self.dispatch(frame, p, t, number)
+        // (A call that has to be made again and did nothing: a read or a
+        // mapping of a packed file's chunk that is unpacked on the way
+        // out.)
+        if result == wait.AGAIN && self.*.outcome.kind == OutcomeKind.done { self.again(frame) }
         // A Status goes out as its code, negated.
         if self.*.outcome.kind == OutcomeKind.done {
             frame.*.rax = @bitCast(usize, if Status.isStatus(result) { -Status.code(result) } else { result })
@@ -183,6 +206,14 @@ pub const Native = struct {
         } else if self.*.outcome.kind == OutcomeKind.yielded {
             // (A yield answers 0 when the thread goes on.)
             frame.*.rax = 0
+        } else if self.*.outcome.kind == OutcomeKind.blocked && t.*.alertWord != 0 && (number == Call.WAIT || number == Call.READ || number == Call.WRITE) && threadcalls.alerted(p, t) {
+            // (An alert kept for the thread, thread_alert, where a call
+            // that waits for something outside the program would wait:
+            // the word it was sent with holds its ticket still, and the
+            // call answers interrupted at once. No upcall ended it, so
+            // none says it as the call it interrupted.)
+            self.*.outcome.kind = OutcomeKind.done
+            frame.*.rax = @bitCast(usize, -Status.code(Status.interrupted))
         }
         return self.*.outcome
     }
@@ -196,16 +227,18 @@ pub const Native = struct {
         const a6 = frame.*.r9
         // (The thread calls in one look, first: the waits on words are a
         // lock's and a park's path into the kernel.)
-        if number >= Call.THREAD_CREATE && number <= Call.THREAD_EVENT { return self.threads(frame, p, t, number, a1, a2, a3, a4, a5, a6) }
+        if number >= Call.THREAD_CREATE && number <= Call.THREAD_ALERT { return self.threads(frame, p, t, number, a1, a2, a3, a4, a5, a6) }
         if number == Call.HANDLE_CLOSE {
             if !objects.exists(p, a1) { return Status.invalid_handle }
             return (p.*.files.close(objects.descriptorOf(p, a1)))
         }
         if number == Call.HANDLE_DUPLICATE {
             if !objects.exists(p, a1) { return Status.invalid_handle }
-            if @intCast(u32, a2 & 0xFFFFFFFF) & ~objects.rightsOf(p, a1) != 0 { return Status.no_right }
+            if !objects.mayDuplicate(objects.rightsOf(p, a1), @intCast(u32, a2 & 0xFFFFFFFF)) { return Status.no_right }
             const copy = p.*.files.duplicate(objects.descriptorOf(p, a1), 0, false)
             if copy < 0 { return copy }
+            const made = p.*.files.get(copy).?
+            made.*.flags = objects.narrowed(made.*.flags, @intCast(u32, a2 & 0xFFFFFFFF))
             return @bitCast(isize, objects.handleOf(p, copy))
         }
         // handle_duplicate_at: a copy of the handle in the slot `a2` (what
@@ -213,6 +246,7 @@ pub const Native = struct {
         // descriptor.
         if number == Call.HANDLE_DUPLICATE_AT {
             if !objects.exists(p, a1) { return Status.invalid_handle }
+            if !objects.mayDuplicate(objects.rightsOf(p, a1), 0) { return Status.no_right }
             const placed = p.*.files.duplicateTo(objects.descriptorOf(p, a1), @bitCast(isize, a2))
             if placed < 0 { return placed }
             return @bitCast(isize, objects.handleOf(p, placed))
@@ -274,6 +308,7 @@ pub const Native = struct {
         if number == Call.TIMER_CREATE { return timers.create(p, a1, a2) }
         if number == Call.GROUP_JOIN { return processes.joinGroup(p, a1, a2) }
         if number == Call.SESSION_FRONT { return processes.sessionFront(p, a1, a2) }
+        if number == Call.PROCESS_GROUP { return processes.groupOfProcess(p, a1) }
         if number == Call.PROCESS_SPAWN { return processes.spawn(p, a1, a2, a3, a4) }
         if number == Call.PROCESS_BRANCH { return processes.branch(p, frame) }
         if number == Call.PROCESS_REPLACE { return self.replace(p, t, frame, a1, a2) }
@@ -293,6 +328,7 @@ pub const Native = struct {
         if number == Call.IDENTITY_SET { return processes.setIdentity(p, a1, a2) }
         if number == Call.NODE_OWN { return nodes.own(p, a1, a2, a3) }
         if number == Call.CHANNEL_PEER { return streams.peer(p, a1, a2) }
+        if number == Call.CHANNEL_PEER_INFO { return streams.peerInfo(p, a1, a2, a3) }
         if number == Call.EVENT_SEND { return processes.sendEvent(p, a1, a2, a3) }
         if number == Call.PROCESS_LIST { return processes.list(p, a1, a2) }
         if number == Call.PROCESS_OPEN { return processes.open(p, a1) }
@@ -313,6 +349,7 @@ pub const Native = struct {
         // thread_pointer_set: the processor's FS base for the program
         // (its thread-local storage), as it runs from now on.
         if number == Call.THREAD_POINTER_SET {
+            if !Frame.userAddress(a1) { return Status.invalid }
             t.*.fsBase = a1
             cpu.Msr.write(cpu.Msr.FS_BASE, a1)
             return 0
@@ -335,7 +372,7 @@ pub const Native = struct {
             return 0
         }
         if number == Call.UPCALL_SET {
-            if a1 == 0 || a3 < events.Events.contextSize() + 4096 { return Status.invalid }
+            if events.Events.upcallRefused(a1, a2, a3) { return Status.invalid }
             p.*.events.setUpcall(a1, a2, a3)
             return 0
         }
@@ -364,7 +401,7 @@ pub const Native = struct {
         if number == Call.CLOCK_READ {
             // (Reading the clock changes nothing a wait waits for.)
             wait.calm()
-            if a1 == 0 { return @bitCast(isize, clock.system().monotonic()) }
+            if a1 == 0 { return @bitCast(isize, clock.system().told()) }
             if a1 == 1 { return @bitCast(isize, clock.system().realtime()) }
             return Status.invalid
         }
@@ -372,9 +409,9 @@ pub const Native = struct {
         // this boot left that to the system (the last on this way, so
         // that no other call's way here is longer for it: the numbers
         // after it, the thread calls', are looked at first).
-        // (Its what 2 to 10, the engine clock's mode, 'show', the fan and
-        // the memory clock's side, have their own rule of who may ask:
-        // gpuclock.mlx.)
+        // (Its what 2 to 12, the engine clock's mode, 'show', the fan, the
+        // memory clock's side and the ring's order, have their own rule of
+        // who may ask: gpuclock.mlx.)
         if number == Call.SYSTEM_GRAPHICS && a1 >= gpuclock.FIRST { return gpuclock.call(p, a1, a2, a3) }
         if number == Call.SYSTEM_GRAPHICS { return system_info.graphics(p, a1) }
         return Status.unsupported
@@ -404,6 +441,10 @@ pub const Native = struct {
         if number == Call.THREAD_GET { return threadcalls.get(p, t, a1, a2, a3, a4) }
         if number == Call.THREAD_LIST { return threadcalls.list(p, a1, a2, a3) }
         if number == Call.THREAD_EVENT { return threadcalls.event(p, t, a1, a2, a3) }
+        if number == Call.THREAD_ALERT {
+            const polled = alertable()
+            return threadcalls.alert(p, a1, a2, a3, &polled)
+        }
         return Status.unsupported
     }
 
@@ -422,6 +463,7 @@ pub const Native = struct {
     fn replace(self: *Self, p: *Process, t: *Thread, frame: *Frame, program: usize, start: usize) -> isize {
         const node = processes.programOf(p, program)
         if node < 0 { return node }
+        if Process.wanted(@bitCast(usize, node)) == vfs.Vfs.AGAIN { return wait.AGAIN }
         var arguments: process.Strings = undefined
         var environment: process.Strings = undefined
         var roles: [process.MAX_ROLES]process.Role = undefined
@@ -528,8 +570,14 @@ pub const Native = struct {
     }
 
     // read and write: at a position of a node, or streaming (a stream,
-    // the session); a stream that has nothing yet makes the process wait.
-    fn transfer(self: *Self, p: *Process, handle: usize, address: usize, length: usize, at: usize, writing: bool) -> isize {
+    // the session); a stream that has nothing yet makes the thread wait,
+    // or answers would_block when it is asked for what there is now
+    // (STREAM_NOW: looked at and taken in one step, where a handle_info
+    // before the read lets another thread take it in between, and does
+    // not say whether a stream has room for all of a write).
+    fn transfer(self: *Self, p: *Process, handle: usize, address: usize, length: usize, given: usize, writing: bool) -> isize {
+        const now = given == STREAM_NOW
+        const at = if now { STREAM } else { given }
         if !objects.exists(p, handle) { return Status.invalid_handle }
         const rights = objects.rightsOf(p, handle)
         if (writing && rights & objects.Rights.WRITE == 0) || (!writing && rights & objects.Rights.READ == 0) { return Status.no_right }
@@ -545,7 +593,10 @@ pub const Native = struct {
         if kind == files.Kind.timer {
             if at != STREAM || writing { return Status.wrong_kind }
             const counted = timers.read(p, p.*.files.get(fd).?.*.index, address, length, &self.*.outcome.waiting)
-            if counted == wait.BLOCKED { self.*.outcome.kind = OutcomeKind.blocked }
+            if counted == wait.BLOCKED {
+                if now { return Status.would_block }
+                self.*.outcome.kind = OutcomeKind.blocked
+            }
             return counted
         }
         if kind == files.Kind.process || kind == files.Kind.group || kind == files.Kind.memory || kind == files.Kind.channel || kind == files.Kind.gpu_memory || kind == files.Kind.gpu_fence || kind == files.Kind.thread { return Status.wrong_kind }
@@ -561,6 +612,7 @@ pub const Native = struct {
             result = p.*.files.transferAt(fd, User.payload(address), length, at, writing, &self.*.outcome.waiting)
         }
         if result == wait.BLOCKED {
+            if now { return Status.would_block }
             self.*.outcome.kind = OutcomeKind.blocked
             return result
         }

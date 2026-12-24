@@ -12,7 +12,8 @@ const bignum = @import("./bignum.mlx")
 // Where the bytes go. With `write` set the buffer is a chunk flushed to
 // write(context, bytes, count) when full; without it the buffer is the
 // caller's and `capacity` bytes are kept (snprintf's limit less the NUL),
-// the rest counted only.
+// the rest counted only. `refused` is set at a width or a precision that
+// is more than an int holds: the pattern ends there (answer).
 pub const Sink = struct {
     write: usize
     context: usize
@@ -20,16 +21,20 @@ pub const Sink = struct {
     capacity: usize
     length: usize
     written: usize
+    refused: bool
 }
+
+// The most bytes an int counts.
+const INT_MOST: usize = 2147483647
 
 pub const WriteFn = fn(usize, usize, usize) -> void
 
 pub fn bufferSink(buffer: usize, capacity: usize) -> Sink {
-    return Sink.{ .write = 0, .context = 0, .buffer = buffer, .capacity = capacity, .length = 0, .written = 0 }
+    return Sink.{ .write = 0, .context = 0, .buffer = buffer, .capacity = capacity, .length = 0, .written = 0, .refused = false }
 }
 
 pub fn streamSink(write: usize, context: usize, chunk: usize, chunk_size: usize) -> Sink {
-    return Sink.{ .write = write, .context = context, .buffer = chunk, .capacity = chunk_size, .length = 0, .written = 0 }
+    return Sink.{ .write = write, .context = context, .buffer = chunk, .capacity = chunk_size, .length = 0, .written = 0, .refused = false }
 }
 
 pub fn flush(sink: *Sink) -> void {
@@ -56,7 +61,14 @@ pub fn putAll(sink: *Sink, bytes: []const u8) -> void {
     }
 }
 
-fn putRepeated(sink: *Sink, byte: u8, count: usize) -> void {
+pub fn putRepeated(sink: *Sink, byte: u8, given: usize) -> void {
+    var count = given
+    // Of a long row, what the caller's buffer has no room for is counted
+    // at once (a width may be 2^31 - 1).
+    if given > 4096 && sink.*.write == 0 && given > sink.*.capacity - sink.*.length {
+        count = sink.*.capacity - sink.*.length
+        sink.*.written += given - count
+    }
     var index: usize = 0
     while index < count {
         put(sink, byte)
@@ -312,10 +324,18 @@ fn emitInteger(sink: *Sink, spec: *const Spec, raw: u64) -> void {
 // significant first) and as many fraction digits as asked, plus what
 // follows them (the next digit and whether anything nonzero comes after
 // it), all exact.
+//
+// m * 2^e with e >= -1137 (a double, or a long double within double's
+// range: 64 bits down to 2^-1074) ends after at most 1137 fraction
+// digits and has at most 1137 significant ones, so FRACTION_CAP digits
+// hold all there are; a precision beyond them is zeros, written to the
+// sink and never stored.
+const FRACTION_CAP: usize = 1140
+
 const Digits = struct {
     integer: [330]u8
     integerCount: usize
-    fraction: [400]u8
+    fraction: [1140]u8
     fractionCount: usize
 }
 
@@ -330,8 +350,9 @@ fn decompose(value: f64) -> (u64, i64) {
 // The integer part's digits into `digits.integer`.
 // %e: `precision` digits after the leading one; the decimal exponent.
 const Scientific = struct {
-    digits: [420]u8
+    digits: [1140]u8
     count: usize
+    extra: usize       // zeros after the stored digits (beyond FRACTION_CAP)
     exponent: i64
     carried: bool      // rounding carried into a new leading digit
 }
@@ -342,8 +363,8 @@ const Scientific = struct {
 const Scratch = struct {
     digits: Digits
     scientific: Scientific
-    text: [900]u8
-    all: [800]u8
+    text: [1480]u8
+    all: [1480]u8
     whole: bignum.Big
     part: bignum.Big
     chunks: [60]u32
@@ -414,6 +435,12 @@ fn fractionDigits(mantissa: u64, exponent: i64, count: usize, scratch: *Scratch)
     }
     var index: usize = 0
     while index < count {
+        if bignum.isZero(part) {
+            // The expansion ended: zeros from here.
+            digits.*.fraction[index] = 48
+            index += 1
+            continue
+        }
         bignum.mulSmall(part, 10)
         digits.*.fraction[index] = 48 + takeAbove(part, bits)
         index += 1
@@ -484,24 +511,24 @@ fn shouldRoundUp(next: u8, sticky: bool, last_digit: u8) -> bool {
     return (last_digit - 48) % 2 == 1
 }
 
-// %f: the exact digits with `precision` after the point.
+// %f: the exact digits with `precision` after the point (at most
+// FRACTION_CAP of them stored: the rest are zeros).
 fn fixedDigits(mantissa: u64, exponent: i64, precision: usize, scratch: *Scratch) -> void {
     const digits = &scratch.*.digits
     integerDigits(mantissa, exponent, scratch)
-    const rest = fractionDigits(mantissa, exponent, if precision > 399 { 399 } else { precision }, scratch)
+    const rest = fractionDigits(mantissa, exponent, if precision > FRACTION_CAP { FRACTION_CAP } else { precision }, scratch)
     const last = if digits.*.fractionCount > 0 { digits.*.fraction[digits.*.fractionCount - 1] } else { digits.*.integer[digits.*.integerCount - 1] }
     if shouldRoundUp(rest.0, rest.1, last) { roundUp(digits) }
-    while digits.*.fractionCount < precision && digits.*.fractionCount < 400 {
-        digits.*.fraction[digits.*.fractionCount] = 48
-        digits.*.fractionCount += 1
-    }
 }
 
 
 fn scientificDigits(mantissa: u64, exponent: i64, precision: usize, scratch: *Scratch) -> void {
     const result = &scratch.*.scientific
     const digits = &scratch.*.digits
-    const wanted = precision + 1
+    // At most FRACTION_CAP significant digits stored, which is every one
+    // there is: the rest are zeros (`extra`), and nothing rounds there.
+    const wanted = if precision + 1 > FRACTION_CAP { FRACTION_CAP } else { precision + 1 }
+    result.*.extra = precision + 1 - wanted
     result.*.carried = false
     if mantissa == 0 {
         // Zero: 0.000e+00, not an exponent counted from the last zero kept.
@@ -519,6 +546,7 @@ fn scientificDigits(mantissa: u64, exponent: i64, precision: usize, scratch: *Sc
         // Significant digits begin in the integer part.
         var fraction_needed: usize = 0
         if wanted + 1 > digits.*.integerCount { fraction_needed = wanted + 1 - digits.*.integerCount }
+        if fraction_needed > FRACTION_CAP { fraction_needed = FRACTION_CAP }
         const rest = fractionDigits(mantissa, exponent, fraction_needed, scratch)
         const all: [*]u8 = &scratch.*.all
         var total: usize = 0
@@ -559,7 +587,9 @@ fn scientificDigits(mantissa: u64, exponent: i64, precision: usize, scratch: *Sc
         return
     }
     // Below one: skip the leading zeros of the fraction.
-    const probe = fractionDigits(mantissa, exponent, 399, scratch)
+    // (All of them: past the leading zeros come up to `wanted` digits and
+    // the one that rounds them.)
+    const probe = fractionDigits(mantissa, exponent, FRACTION_CAP, scratch)
     var zeros: usize = 0
     while zeros < digits.*.fractionCount && digits.*.fraction[zeros] == 48 { zeros += 1 }
     result.*.exponent = 0 - @intCast(i64, zeros) - 1
@@ -697,6 +727,7 @@ fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u6
             if scientific.*.carried && decimalExponent == @intCast(i64, precision) {
                 precision = 0
                 scientific.*.count = 1
+                scientific.*.extra = 0
             } else {
                 precision -= 1
             }
@@ -709,9 +740,13 @@ fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u6
     }
     const text: [*]u8 = &scratch.*.text
     var length: usize = 0
+    // Zeros past the stored digits, and where the text resumes after them
+    // (the exponent of %e).
+    var trailing: usize = 0
+    var resume: usize = 0
     if style == 102 || style == 70 {
-        if precision > 399 { precision = 399 }
         fixedDigits(mantissa, exponent, precision, scratch)
+        if !strip { trailing = precision - digits.*.fractionCount }
         var index: usize = 0
         while index < digits.*.integerCount {
             text[length] = digits.*.integer[index]
@@ -730,14 +765,15 @@ fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u6
             length += 1
             index += 1
         }
+        resume = length
     } else {
-        if precision > 399 { precision = 399 }
         if conversion != 103 && conversion != 71 { scientificDigits(mantissa, exponent, precision, scratch) }
+        if !strip { trailing = scientific.*.extra }
         text[0] = scientific.*.digits[0]
         length = 1
         var count = scientific.*.count
         if strip { while count > 1 && scientific.*.digits[count - 1] == 48 { count -= 1 } }
-        if count > 1 || spec.*.alternate {
+        if count > 1 || trailing > 0 || spec.*.alternate {
             text[length] = 46
             length += 1
         }
@@ -747,6 +783,7 @@ fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u6
             length += 1
             index += 1
         }
+        resume = length
         // The exponent goes through the same field, so it is appended here.
         text[length] = if upper { 69 } else { 101 }
         length += 1
@@ -767,7 +804,22 @@ fn emitDecomposed(sink: *Sink, spec: *const Spec, sign: []const u8, mantissa: u6
         }
     }
     const bytes: [*]const u8 = unsafe { @ptrCast([*]const u8, text) }
-    emitField(sink, spec, sign, "", 0, bytes[0..length], spec.*.zero && !spec.*.left)
+    emitSplitField(sink, spec, sign, "", bytes[0..resume], trailing, bytes[resume..length], spec.*.zero && !spec.*.left)
+}
+
+// A float's field: sign, prefix ("0x"), the text's head, `trailing`
+// zeros, its tail (the exponent); padding with zeros after the prefix.
+fn emitSplitField(sink: *Sink, spec: *const Spec, sign: []const u8, prefix: []const u8, head: []const u8, trailing: usize, tail: []const u8, zero_pad: bool) -> void {
+    const content = sign.length + prefix.length + head.length + trailing + tail.length
+    const padding = if spec.*.width > content { spec.*.width - content } else { 0 }
+    if !spec.*.left && !zero_pad { putRepeated(sink, 32, padding) }
+    putAll(sink, sign)
+    putAll(sink, prefix)
+    if !spec.*.left && zero_pad { putRepeated(sink, 48, padding) }
+    putAll(sink, head)
+    putRepeated(sink, 48, trailing)
+    putAll(sink, tail)
+    if spec.*.left { putRepeated(sink, 32, padding) }
 }
 
 // %a: 0xh.hhhp+d, the shortest exact digits (or `precision` of them).
@@ -795,6 +847,9 @@ fn emitHexFloat(sink: *Sink, spec: *const Spec, sign: []const u8, magnitude: f64
         index += 1
     }
     var count: usize = 13
+    // A precision beyond the 13 digits there are: zeros after them.
+    var trailing: usize = 0
+    if spec.*.hasPrecision && spec.*.precision > 13 { trailing = spec.*.precision - 13 }
     if spec.*.hasPrecision {
         if spec.*.precision < 13 {
             // Round the kept digits to nearest, ties to even.
@@ -833,6 +888,7 @@ fn emitHexFloat(sink: *Sink, spec: *const Spec, sign: []const u8, magnitude: f64
         length += 1
         index += 1
     }
+    const resume = length
     text[length] = if upper { 80 } else { 112 }
     length += 1
     text[length] = if exponent < 0 { 45 } else { 43 }
@@ -847,14 +903,7 @@ fn emitHexFloat(sink: *Sink, spec: *const Spec, sign: []const u8, magnitude: f64
     }
     const bytes: [*]const u8 = &text
     // The zero padding goes after "0x".
-    if spec.*.zero && !spec.*.left && spec.*.width > sign.length + length {
-        putAll(sink, sign)
-        putAll(sink, bytes[0..2])
-        putRepeated(sink, 48, spec.*.width - sign.length - length)
-        putAll(sink, bytes[2..length])
-        return
-    }
-    emitField(sink, spec, sign, "", 0, bytes[0..length], false)
+    emitSplitField(sink, spec, sign, bytes[0..2], bytes[2..resume], trailing, bytes[resume..length], spec.*.zero && !spec.*.left)
 }
 
 fn encodeUtf8(sink: *Sink, code: u32) -> void {
@@ -884,9 +933,174 @@ fn utf8Length(code: u32) -> usize {
 
 // The engine. Returns the count of bytes the output has (also kept in the
 // sink); the caller flushes the sink.
-pub fn format(sink: *Sink, pattern: usize, source: *Source) -> void {
+// POSIX's positional arguments (%n$ and *m$, which gettext catalogs use
+// to reorder them): their kinds from the whole pattern first, then every
+// argument read in order of its number, so that each conversion can take
+// its own. Up to POSITIONS of them.
+const POSITIONS: usize = 128
+const KIND_INTEGER: u8 = 1
+const KIND_DOUBLE: u8 = 2
+const KIND_LONG_DOUBLE: u8 = 3
+
+const Positions = struct {
+    kinds: [128]u8
+    values: [128]u64
+    words: [128]u16
+    count: usize
+}
+
+// The number of `n$` at `at` (digits, then '$'), and where it ends; 0
+// when there is none.
+fn positionAt(text: [*]const u8, at: usize) -> (usize, usize) {
+    var look = at
+    var number: usize = 0
+    while isDigit(text[look]) {
+        if number < 100000 { number = number * 10 + @intCast(usize, text[look] - 48) }
+        look += 1
+    }
+    if look == at || text[look] != 36 || number == 0 { return -> (0, at) }
+    return -> (number, look + 1)
+}
+
+// Whether the pattern's first conversion is numbered (%1$...).
+fn isPositional(text: [*]const u8) -> bool {
+    var at: usize = 0
+    while text[at] != 0 {
+        if text[at] == 37 {
+            if text[at + 1] == 37 {
+                at += 2
+                continue
+            }
+            return positionAt(text, at + 1).0 != 0
+        }
+        at += 1
+    }
+    return false
+}
+
+fn noteKind(positions: *Positions, number: usize, kind: u8) -> void {
+    if number == 0 || number > POSITIONS { return }
+    positions.*.kinds[number - 1] = kind
+    if number > positions.*.count { positions.*.count = number }
+}
+
+// The kinds of the pattern's numbered arguments, then their values.
+fn collectPositions(text: [*]const u8, source: *const Source, positions: *Positions) -> void {
+    var index: usize = 0
+    while index < POSITIONS {
+        positions.*.kinds[index] = KIND_INTEGER
+        index += 1
+    }
+    positions.*.count = 0
+    var at: usize = 0
+    while text[at] != 0 {
+        if text[at] != 37 {
+            at += 1
+            continue
+        }
+        at += 1
+        if text[at] == 37 {
+            at += 1
+            continue
+        }
+        const own = positionAt(text, at)
+        at = own.1
+        while text[at] == 45 || text[at] == 43 || text[at] == 32 || text[at] == 35 || text[at] == 48 || text[at] == 39 { at += 1 }
+        if text[at] == 42 {
+            const width = positionAt(text, at + 1)
+            noteKind(positions, width.0, KIND_INTEGER)
+            at = if width.0 != 0 { width.1 } else { at + 1 }
+        } else {
+            while isDigit(text[at]) { at += 1 }
+        }
+        if text[at] == 46 {
+            at += 1
+            if text[at] == 42 {
+                const precision = positionAt(text, at + 1)
+                noteKind(positions, precision.0, KIND_INTEGER)
+                at = if precision.0 != 0 { precision.1 } else { at + 1 }
+            } else {
+                while isDigit(text[at]) { at += 1 }
+            }
+        }
+        var long_double = false
+        while text[at] == 104 || text[at] == 108 || text[at] == 76 || text[at] == 122 || text[at] == 106 || text[at] == 116 || text[at] == 113 {
+            if text[at] == 76 { long_double = true }
+            at += 1
+        }
+        const conversion = text[at]
+        if conversion == 0 { break }
+        at += 1
+        if conversion == 102 || conversion == 70 || conversion == 101 || conversion == 69 || conversion == 103 || conversion == 71 || conversion == 97 || conversion == 65 {
+            noteKind(positions, own.0, if long_double { KIND_LONG_DOUBLE } else { KIND_DOUBLE })
+        } else if conversion != 109 {
+            noteKind(positions, own.0, KIND_INTEGER)
+        }
+    }
+    var storage: [4]u64 = undefined
+    var reading = duplicate(source, &storage)
+    index = 0
+    while index < positions.*.count {
+        const kind = positions.*.kinds[index]
+        positions.*.words[index] = 0
+        if kind == KIND_LONG_DOUBLE {
+            const wide = nextLongDouble(&reading)
+            positions.*.values[index] = wide.0
+            positions.*.words[index] = wide.1
+        } else if kind == KIND_DOUBLE {
+            positions.*.values[index] = @bitCast(u64, nextDouble(&reading))
+        } else {
+            positions.*.values[index] = nextInteger(&reading)
+        }
+        index += 1
+    }
+}
+
+// Argument `number` (from 1) as a va_list of that one value in its
+// overflow area (16-byte aligned, as a long double is read), into `one`.
+fn positionSource(positions: *const Positions, number: usize, header: *[4]u64, area: *[6]u64) -> Source {
+    const aligned = (@intFromPtr(area) + 15) & 18446744073709551600
+    var value: u64 = 0
+    var word: u16 = 0
+    if number >= 1 && number <= positions.*.count {
+        value = positions.*.values[number - 1]
+        word = positions.*.words[number - 1]
+    }
+    sys.put64(aligned, value)
+    sys.put64(aligned + 8, @intCast(u64, word))
+    const at = @intFromPtr(header)
+    sys.put32(at, 48)
+    sys.put32(at + 4, 176)
+    sys.putPointer(at + 8, aligned)
+    sys.putPointer(at + 16, 0)
+    return vaList(at)
+}
+
+fn positionValue(positions: *const Positions, number: usize) -> u64 {
+    if number >= 1 && number <= positions.*.count { return positions.*.values[number - 1] }
+    return 0
+}
+
+// What the printf functions return for what was formatted into `sink`:
+// the bytes, or -1 with EOVERFLOW when an int does not count them, or
+// when a width or a precision was more than one holds.
+pub fn answer(sink: *const Sink) -> i32 {
+    if sink.*.refused || sink.*.written > INT_MOST {
+        errno.set(sys.EOVERFLOW)
+        return -1
+    }
+    return @intCast(i32, sink.*.written)
+}
+
+pub fn format(sink: *Sink, pattern: usize, original: *Source) -> void {
     const text = sys.constBytes(pattern)
     var scratch: Scratch = undefined
+    const positional = isPositional(text)
+    var positions: Positions = undefined
+    if positional { collectPositions(text, original, &positions) }
+    var one_header: [4]u64 = undefined
+    var one_area: [6]u64 = undefined
+    var one: Source = undefined
     var at: usize = 0
     while text[at] != 0 {
         const byte = text[at]
@@ -900,6 +1114,14 @@ pub fn format(sink: *Sink, pattern: usize, source: *Source) -> void {
             at += 1
             continue
         }
+        // The argument this conversion reads: the next one, or its own.
+        var source = original
+        if positional {
+            const own = positionAt(text, at)
+            at = own.1
+            one = positionSource(&positions, own.0, &one_header, &one_area)
+            source = &one
+        }
         var spec = Spec.{ .left = false, .plus = false, .space = false, .alternate = false, .zero = false, .width = 0, .precision = 0, .hasPrecision = false, .size = 4, .conversion = 0, .longDouble = false }
         while true {
             const flag = text[at]
@@ -909,7 +1131,20 @@ pub fn format(sink: *Sink, pattern: usize, source: *Source) -> void {
         if text[at] == 42 {
             // The int argument, read as its low 32 bits so a negative width
             // is recognised without relying on a narrowing cast.
-            const width = nextInteger(source) & 4294967295
+            var width: u64 = 0
+            var numbered: usize = 0
+            var numbered_end = at
+            if positional {
+                const found = positionAt(text, at + 1)
+                numbered = found.0
+                numbered_end = found.1
+            }
+            if numbered != 0 {
+                width = positionValue(&positions, numbered) & 4294967295
+                at = numbered_end - 1
+            } else {
+                width = nextInteger(original) & 4294967295
+            }
             if width >= 2147483648 {
                 spec.left = true
                 spec.width = 4294967296 - width
@@ -918,8 +1153,9 @@ pub fn format(sink: *Sink, pattern: usize, source: *Source) -> void {
             }
             at += 1
         } else {
+            // (Past what an int holds the digits are read, not counted.)
             while isDigit(text[at]) {
-                spec.width = spec.width * 10 + @intCast(usize, text[at] - 48)
+                if spec.width <= INT_MOST { spec.width = spec.width * 10 + @intCast(usize, text[at] - 48) }
                 at += 1
             }
         }
@@ -927,15 +1163,32 @@ pub fn format(sink: *Sink, pattern: usize, source: *Source) -> void {
             at += 1
             spec.hasPrecision = true
             if text[at] == 42 {
-                const precision = nextInteger(source) & 4294967295
+                var precision: u64 = 0
+                var numbered: usize = 0
+                var numbered_end = at
+                if positional {
+                    const found = positionAt(text, at + 1)
+                    numbered = found.0
+                    numbered_end = found.1
+                }
+                if numbered != 0 {
+                    precision = positionValue(&positions, numbered) & 4294967295
+                    at = numbered_end - 1
+                } else {
+                    precision = nextInteger(original) & 4294967295
+                }
                 if precision >= 2147483648 { spec.hasPrecision = false } else { spec.precision = precision }
                 at += 1
             } else {
                 while isDigit(text[at]) {
-                    spec.precision = spec.precision * 10 + @intCast(usize, text[at] - 48)
+                    if spec.precision <= INT_MOST { spec.precision = spec.precision * 10 + @intCast(usize, text[at] - 48) }
                     at += 1
                 }
             }
+        }
+        if spec.width > INT_MOST || spec.precision > INT_MOST {
+            sink.*.refused = true
+            return
         }
         var wide = false
         while true {

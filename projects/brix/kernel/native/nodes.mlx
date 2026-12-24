@@ -3,6 +3,7 @@
 // directory); open gives a handle with the rights asked for.
 const vfs = @import("../vfs.mlx")
 const clock = @import("../clock.mlx")
+const wait = @import("../wait.mlx")
 const files = @import("../files.mlx")
 const memory = @import("../memory.mlx")
 const display = @import("../display.mlx")
@@ -16,6 +17,7 @@ const objects = @import("./objects.mlx")
 const volume = @import("../volume.mlx")
 const names = @import("../names.mlx")
 const channel = @import("../channel.mlx")
+const terminal = @import("../terminal.mlx")
 const gpucalls = @import("./gpucalls.mlx")
 const gpu = @import("../gpu.mlx")
 
@@ -96,6 +98,11 @@ pub fn open(p: *Process, directory: usize, address: usize, length: usize, flags:
 }
 
 fn openPath(p: *Process, base: usize, path: [*]const u8, flags: usize, mode: usize) -> isize {
+    // (No slot for its handle: no file is made or emptied.)
+    if flags & (Open.CREATE | Open.TRUNCATE) != 0 {
+        const room = p.*.files.room()
+        if room < 0 { return room }
+    }
     const tree = vfs.fileSystem()
     var found = tree.resolve(base, path)
     if found >= 0 && flags & Open.CREATE != 0 && flags & Open.EXCLUSIVE != 0 { return Status.exists }
@@ -137,8 +144,19 @@ fn openPath(p: *Process, base: usize, path: [*]const u8, flags: usize, mode: usi
         const parent = tree.resolveParent(base, path, &last)
         if parent >= 0 { directory = @bitCast(usize, parent) }
     }
+    return p.*.files.openNodeIn(node, openFlags(flags), directory)
+}
+
+// The descriptor flags node_open's flags give: the access mode the read
+// and write flags ask for, append with write; with neither (a handle to
+// name the node by: node_set, node_own, node_info) the read right left
+// out, as the read permission was not looked at.
+pub fn openFlags(flags: usize) -> usize {
+    const writing = flags & Open.WRITE != 0
+    const access = if writing && flags & Open.READ != 0 { files.Open.READ_WRITE } else if writing { files.Open.WRITE_ONLY } else { files.Open.READ_ONLY }
     const appending = if writing && flags & Open.APPEND != 0 { files.Open.APPEND } else { @intCast(usize, 0) }
-    return p.*.files.openNodeIn(node, access | appending, directory)
+    const withheld = if flags & (Open.READ | Open.WRITE) == 0 { files.Open.WITHHELD_READ } else { @intCast(usize, 0) }
+    return access | appending | withheld
 }
 
 // A device's memory (`total` bytes at `physical`) from `offset` on, `size`
@@ -186,7 +204,9 @@ fn fillInfo(index: usize, into: [*]u8) -> void {
     Bytes.write32(into, 12, (n.*.user & 0xFFFF) | ((n.*.group & 0xFFFF) << 16))
     Bytes.write64(into, 16, files.Stat.sizeOf(n))
     Bytes.write64(into, 24, n.*.modified * 1000000000)
-    Bytes.write64(into, 32, index)
+    // (A session's number is its terminal's, which names it for good: a
+    // node's index is another node's once it is free.)
+    Bytes.write64(into, 32, if n.*.kind == NodeKind.terminal { terminal.at(n.*.archiveIndex).*.number } else { index })
     Bytes.write64(into, 40, files.Stat.deviceOf(n.*.kind))
 }
 
@@ -260,8 +280,12 @@ fn setNode(index: usize, what: usize, value: usize) -> isize {
         if n.isDirectory() { return Status.is_directory }
         if !n.isRegular() { return Status.invalid }
         if !tree.permits(index, vfs.Vfs.WRITE) { return Status.denied }
+        // (A packed file cut to a size keeps its bytes before it: their
+        // chunks are unpacked first, one a time this call is made, on
+        // the way out: Vfs.wants.)
+        if tree.wants(index, 0, value) == vfs.Vfs.AGAIN { return wait.AGAIN }
         const cut = tree.truncate(index, value)
-        if cut < 0 { return Status.io_error }
+        if cut < 0 { return cut }
     } else if what == 3 || what == 4 {
         if !owner && !tree.permits(index, vfs.Vfs.WRITE) { return Status.denied }
         const seconds = if value == 0xFFFFFFFFFFFFFFFF { now } else { value / 1000000000 }
@@ -338,20 +362,27 @@ pub fn copy(p: *Process, from: usize, to: usize, length: usize) -> isize {
     if !files.Open.reads(source.*.flags) || !files.Open.writes(target.*.flags) || target.*.flags & files.Open.APPEND != 0 { return Status.denied }
     const tree = vfs.fileSystem()
     if !tree.node(source.*.index).isRegular() || !tree.node(target.*.index).isRegular() { return Status.wrong_kind }
-    const at = source.*.offset
-    const into = target.*.offset
-    if source.*.index == target.*.index && at < into + length && into < at + length { return Status.invalid }
+    const at = source.position().*
+    const into = target.position().*
+    // (The ranges overlap when the positions are less than `length` apart:
+    // no sum of a position and a length the caller chose, which passes
+    // 2^64 for a length near it.)
+    if source.*.index == target.*.index && (if at >= into { at - into } else { into - at }) < length { return Status.invalid }
+    // (A packed file's chunks that are not unpacked yet are, one a time
+    // this call is made, on the way out: wants.)
+    if tree.wants(source.*.index, at, length) == vfs.Vfs.AGAIN || tree.wantsWhole(target.*.index) == vfs.Vfs.AGAIN { return wait.AGAIN }
     const copied = tree.copyRange(source.*.index, at, target.*.index, into, length)
     if copied > 0 {
-        source.*.offset = at + @bitCast(usize, copied)
-        target.*.offset = into + @bitCast(usize, copied)
+        source.position().* = at + @bitCast(usize, copied)
+        target.position().* = into + @bitCast(usize, copied)
     }
     return copied
 }
 
 // node_link: one more name for the node `from` names (from
 // `fromDirectory`; a link itself is the node), `to` from `toDirectory`
-// (a hard link: the same node, its links one more). Not a directory's.
+// (a hard link: the same node, its links one more). Not a directory's,
+// and another user's only for who may read and write it (Vfs.mayLink).
 pub fn link(p: *Process, fromDirectory: usize, fromAddress: usize, fromLength: usize, toDirectory: usize, toAddress: usize, toLength: usize) -> isize {
     const fromBase = directoryOf(p, fromDirectory)
     if fromBase < 0 { return fromBase }
@@ -372,6 +403,8 @@ pub fn link(p: *Process, fromDirectory: usize, fromAddress: usize, fromLength: u
         result = found
     } else if tree.node(@bitCast(usize, found)).isDirectory() {
         result = Status.is_directory
+    } else if !tree.mayLink(@bitCast(usize, found)) {
+        result = Status.denied
     } else {
         const parent = tree.resolveParent(@bitCast(usize, toBase), pathAt(toFrame), &name)
         if parent < 0 {
@@ -468,11 +501,16 @@ pub fn make(p: *Process, directory: usize, address: usize, length: usize, kind: 
 // the earlier ones; peer_gone: nobody listens).
 fn connect(p: *Process, node: usize) -> isize {
     const listener = vfs.fileSystem().node(node).*.archiveIndex
+    // (A snapshot's listener: nobody listens there.)
+    if listener == vfs.Vfs.NO_CHANNEL { return Status.peer_gone }
     const c = channel.table().at(listener)
     if !c.peerOpen(0) { return Status.peer_gone }
     if !c.hasRoom(0) { return Status.would_block }
-    const index = channel.table().create()
-    if index == channel.Channels.MAX { return Status.too_many }
+    const m = c.slotFor(0)
+    if m == null { return Status.no_memory }
+    const made = channel.table().create(p.*.user == 0)
+    if made < 0 { return made }
+    const index = @bitCast(usize, made)
     const fd = p.*.files.openObject(files.Kind.channel, index * 2, files.Open.READ_WRITE)
     if fd < 0 {
         channel.table().release(index * 2)
@@ -483,14 +521,13 @@ fn connect(p: *Process, node: usize) -> isize {
     var leaf: [channel.Peer.NAME]u8 = undefined
     var leafBytes: [*]u8 = undefined
     unsafe { leafBytes = @ptrCast([*]u8, &leaf) }
-    const leafLength = p.programLeaf(leafBytes, channel.Peer.NAME)
-    channel.table().held(index * 2, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength])
+    const leafLength = p.peerName(leafBytes, channel.Peer.NAME)
+    channel.table().held(index * 2, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength], p.*.systemProgram)
     const far1 = &c.*.peers[1]
-    channel.table().held(index * 2 + 1, far1.*.pid, far1.*.user, far1.*.group, far1.*.name[0..far1.*.nameLength])
-    const m = c.slotFor(0)
-    m.*.length = 0
-    m.*.count = 1
-    m.*.handles[0] = files.Descriptor.{ .kind = files.Kind.channel, .index = index * 2 + 1, .offset = 0, .flags = files.Open.READ_WRITE, .closeOnExec = false, .directory = vfs.Vfs.NONE, .generation = 0, .seen = files.UNSEEN }
+    channel.table().held(index * 2 + 1, far1.*.pid, far1.*.user, far1.*.group, far1.*.name[0..far1.*.nameLength], far1.*.system)
+    m.?.*.length = 0
+    m.?.*.count = 1
+    m.?.*.handles[0] = files.Descriptor.{ .kind = files.Kind.channel, .index = index * 2 + 1, .offset = 0, .flags = files.Open.READ_WRITE, .closeOnExec = false, .directory = vfs.Vfs.NONE, .shared = null, .generation = 0, .seen = files.UNSEEN }
     c.sent(0)
     return fd
 }
@@ -516,15 +553,16 @@ pub fn listen(p: *Process, directory: usize, address: usize, length: usize, mode
     } else if !tree.permits(@bitCast(usize, parent), vfs.Vfs.WRITE) {
         result = Status.denied
     } else {
-        const index = channel.table().create()
-        if index == channel.Channels.MAX {
-            result = Status.too_many
+        const opened = channel.table().create(p.*.user == 0)
+        if opened < 0 {
+            result = opened
         } else {
+            const index = @bitCast(usize, opened)
             var leaf: [channel.Peer.NAME]u8 = undefined
             var leafBytes: [*]u8 = undefined
             unsafe { leafBytes = @ptrCast([*]u8, &leaf) }
-            const leafLength = p.programLeaf(leafBytes, channel.Peer.NAME)
-            channel.table().held(index * 2 + 1, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength])
+            const leafLength = p.peerName(leafBytes, channel.Peer.NAME)
+            channel.table().held(index * 2 + 1, p.*.pid, p.*.user, p.*.group_id, leafBytes[0..leafLength], p.*.systemProgram)
             channel.table().at(index * 2).*.listener = true
             const made = tree.create(NodeKind.listener, mode & ~p.*.umask)
             if made == vfs.Vfs.NONE {
@@ -532,20 +570,20 @@ pub fn listen(p: *Process, directory: usize, address: usize, length: usize, mode
                 channel.table().release(index * 2 + 1)
                 result = Status.no_space
             } else {
+                // (The node's end goes with it: vfs.mlx, collect.)
                 tree.node(made).*.archiveIndex = index * 2
                 tree.own(made, p.*.user, p.*.group_id)
                 tree.retain(made)
                 const linked = tree.link(@bitCast(usize, parent), name.pointer, name.length, made)
+                // (Not linked: the node goes here, and its end with it.)
                 tree.release(made)
                 if linked < 0 {
-                    channel.table().release(index * 2)
                     channel.table().release(index * 2 + 1)
                     result = linked
                 } else {
                     const fd = p.*.files.openObject(files.Kind.channel, index * 2 + 1, files.Open.READ_WRITE)
                     if fd < 0 {
                         _ = tree.unlink(@bitCast(usize, parent), name.pointer, name.length)
-                        channel.table().release(index * 2)
                         channel.table().release(index * 2 + 1)
                         result = fd
                     } else {
@@ -573,20 +611,14 @@ pub fn remove(p: *Process, directory: usize, address: usize, length: usize) -> i
         result = parent
     } else {
         const found = tree.lookup(@bitCast(usize, parent), name.pointer, name.length)
-        if found == vfs.Vfs.NONE {
-            result = Status.not_found
-        } else if tree.node(@bitCast(usize, parent)).*.readOnly {
-            result = Status.read_only
-        } else if !tree.permits(@bitCast(usize, parent), vfs.Vfs.WRITE) {
-            result = Status.denied
+        const refused = if found == vfs.Vfs.NONE { Status.not_found } else { names.removable(@bitCast(usize, parent), found) }
+        if refused < 0 {
+            result = refused
         } else if tree.node(found).isDirectory() && !tree.isEmpty(found) {
             result = Status.not_empty
         } else {
-            // A listener's channel end goes with its node.
-            const listener = tree.node(found).*.kind == NodeKind.listener
-            const end = tree.node(found).*.archiveIndex
+            // (A listener's channel end goes with its node: Vfs.collect.)
             result = tree.unlink(@bitCast(usize, parent), name.pointer, name.length)
-            if result >= 0 && listener { channel.table().release(end) }
         }
     }
     memory.allFrames().free(frame)
@@ -602,6 +634,7 @@ pub fn list(p: *Process, handle: usize, address: usize, capacity: usize, cookie:
     const slot = p.*.files.get(fd).?
     const tree = vfs.fileSystem()
     if slot.*.kind != files.Kind.node || !tree.node(slot.*.index).isDirectory() { return Status.not_directory }
+    if objects.rightsOf(p, handle) & objects.Rights.READ == 0 { return Status.no_right }
     const directory = slot.*.index
     // (What the listing writes, worked out first: only those pages are
     // made the process's own.)
@@ -732,6 +765,7 @@ pub fn map(p: *Process, handle: usize, offset: usize, size: usize) -> isize {
     const tree = vfs.fileSystem()
     const index = slot.*.index
     const n = tree.node(index)
+    if !objects.mayMap(objects.rightsOf(p, handle), n.*.kind == NodeKind.framebuffer) { return Status.no_right }
     if n.*.kind == NodeKind.framebuffer {
         // A graphical program is taking this display's framebuffer (the
         // node's archiveIndex says which display): the kernel's own
@@ -749,8 +783,19 @@ pub fn map(p: *Process, handle: usize, offset: usize, size: usize) -> isize {
     }
     if !n.isRegular() { return Status.wrong_kind }
     if offset & (memory.Page.SIZE - 1) != 0 || size == 0 { return Status.invalid }
+    // (More than the user's half holds: refused before the size is rounded
+    // up to pages, which passes 2^64 for a size in the last page below it.)
+    if size > Process.USER_LIMIT { return Status.no_memory }
     tree.ready(index)
-    if n.*.kind == NodeKind.archive && !tree.ownPages(index) { return Status.no_memory }
+    if n.*.kind == NodeKind.archive {
+        // A packed file's pages are its chunks': each not unpacked yet
+        // is, one a time this call is made (on the way out, the kernel
+        // let go), and the mapping shares them.
+        const wanted = tree.wants(index, offset, size)
+        if wanted == vfs.Vfs.AGAIN { return wait.AGAIN }
+        if wanted == vfs.Vfs.FAILED { return Status.io_error }
+        if !tree.ownPages(index) { return Status.no_memory }
+    }
     const pages = memory.Page.up(size) / memory.Page.SIZE
     const reserved = p.reserve(pages * memory.Page.SIZE)
     if reserved < 0 { return reserved }
@@ -758,7 +803,7 @@ pub fn map(p: *Process, handle: usize, offset: usize, size: usize) -> isize {
     const frames = memory.allFrames()
     var k: usize = 0
     while k < pages {
-        var frame = tree.pageOf(index, offset / memory.Page.SIZE + k)
+        var frame = tree.mapPage(index, offset / memory.Page.SIZE + k)
         if frame == 0 {
             // A hole, or past the end: a zeroed page of the mapping's own.
             frame = frames.allocate()

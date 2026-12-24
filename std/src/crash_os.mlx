@@ -26,7 +26,17 @@ const SignalAction = struct {
     mask: usize
 }
 
-pub fn threadId() -> u32 { return @intCast(u32, linux.syscall0(linux.SYS_gettid)) }
+// The action install() gave the signals, for take() to give again: a
+// module's, not a local of the handler's (residency, below, says why).
+var installedAction: SignalAction = SignalAction.{ .handler = 0, .flags = 0, .restorer = 0, .mask = 0 }
+const SIGNALS: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
+// The same signals as a mask (bit N - 1 is signal N), and SIGPIPE's.
+var faultSignals: [1]u64 = [1]u64{ 0xcf8 }
+var pipeSignal: [1]u64 = [1]u64{ 0x1000 }
+const SIG_BLOCK: usize = 0
+const SIG_UNBLOCK: usize = 1
+
+pub fn threadId() -> u32 { return @intCast(u32, unsafe { linux.syscall0(linux.SYS_gettid) }) }
 
 pub fn processId() -> usize { return @bitCast(usize, linux.getpid()) }
 
@@ -34,7 +44,7 @@ pub fn exit(code: usize) -> void { linux.exitGroup(code) }
 
 pub fn mapMemory(size: usize) -> usize { return linux.mapAnonymous(size) }
 
-pub fn unmapMemory(address: usize, size: usize) -> void { linux.munmap(address, size) }
+pub fn unmapMemory(address: usize, size: usize) -> void { unsafe { linux.munmap(address, size) } }
 
 // What mincore writes for pageMapped, never read. A module's, not a
 // local: a local whose address is taken is placed in the arena, and the
@@ -43,22 +53,46 @@ pub fn unmapMemory(address: usize, size: usize) -> void { linux.munmap(address, 
 // holds std.crash's reportingThread gate calls it.
 var residency: [1]u8 = [1]u8{ 0 }
 
-// Whether the page holding `address` is mapped (the stack ends somewhere
-// above the frame that crashed).
+// What rt_sigprocmask answers a set it may not read (EFAULT).
+const NOT_READABLE: isize = -14
+// No way to change the signal mask (the three are 0, 1 and 2).
+const NO_SUCH_CHANGE: usize = 2147483647
+
+// Whether the page holding `address` is mapped and may be read (the
+// stack ends somewhere above the frame that crashed). mincore alone says
+// yes to a mapping nothing may touch, as the guard below a thread's stack
+// is, where rsp is when that stack ran out: a read there would be a fault
+// in the handler, the end of a program whose own signal handler called
+// this one (the signal is blocked then). So the kernel is asked to read a
+// signal set from the page, for a change of the mask there is none of:
+// it says it may not read it before it looks at the change, and changes
+// nothing when it may (a kernel that answers anything else leaves
+// mincore's word).
 pub fn pageMapped(address: usize) -> bool {
-    return linux.syscall3(linux.SYS_mincore, address & 18446744073709547520, 4096, @intFromPtr(&residency)) == 0
+    const page = address & 18446744073709547520
+    if unsafe { linux.syscall3(linux.SYS_mincore, page, 4096, @intFromPtr(&residency)) } != 0 { return false }
+    return unsafe { linux.syscall4(linux.SYS_rt_sigprocmask, NO_SUCH_CHANGE, page, 0, 8) } != NOT_READABLE
 }
 
 // The process's mappings as /proc/self/maps lists them; 0 bytes where the
 // kernel has no such file (std.crash reads the program's file instead).
-pub fn processMaps(into: [*]u8, capacity: usize) -> usize { return fs.readFile("/proc/self/maps".pointer, into, capacity) }
+// /proc/self is the main thread's: where that one has ended before the
+// others its files are empty, and the calling thread's say the same.
+pub fn processMaps(into: [*]u8, capacity: usize) -> usize {
+    const length = fs.readFile("/proc/self/maps".pointer, into, capacity)
+    return if length != 0 { length } else { fs.readFile("/proc/thread-self/maps".pointer, into, capacity) }
+}
 
 // The program's own file, opened (by the link itself: the path it names
 // may be another file by now); its path into `into`.
-pub fn openOwnImage() -> isize { return linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0) }
+pub fn openOwnImage() -> isize {
+    const file = unsafe { linux.syscall3(linux.SYS_open, @intFromPtr("/proc/self/exe".pointer), 0, 0) }
+    return if file >= 0 { file } else { unsafe { linux.syscall3(linux.SYS_open, @intFromPtr("/proc/thread-self/exe".pointer), 0, 0) } }
+}
 
 pub fn ownImagePath(into: [*]u8, capacity: usize) -> usize {
-    const linked = linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity)
+    var linked = unsafe { linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/self/exe".pointer), @intFromPtr(into), capacity) }
+    if linked <= 0 { linked = unsafe { linux.syscall3(linux.SYS_readlink, @intFromPtr("/proc/thread-self/exe".pointer), @intFromPtr(into), capacity) } }
     return if linked > 0 { @bitCast(usize, linked) } else { 0 }
 }
 
@@ -66,18 +100,18 @@ pub fn openFile(path: [*]const u8) -> isize {
     var descriptor_path: [32]u8 = undefined
     var opened = path
     if memfdPath(path, &descriptor_path) { opened = &descriptor_path }
-    return linux.syscall3(linux.SYS_open, @intFromPtr(opened), 0, 0)
+    return unsafe { linux.syscall3(linux.SYS_open, @intFromPtr(opened), 0, 0) }
 }
 
-pub fn fileSize(file: isize) -> isize { return linux.syscall3(linux.SYS_lseek, @bitCast(usize, file), 0, 2) }
+pub fn fileSize(file: isize) -> isize { return unsafe { linux.syscall3(linux.SYS_lseek, @bitCast(usize, file), 0, 2) } }
 
 // The file mapped read-only (private): its address, or below 0.
-pub fn mapFile(file: isize, size: usize) -> isize { return linux.syscall6(linux.SYS_mmap, 0, size, 1, 2, @bitCast(usize, file), 0) }
+pub fn mapFile(file: isize, size: usize) -> isize { return unsafe { linux.syscall6(linux.SYS_mmap, 0, size, 1, 2, @bitCast(usize, file), 0) } }
 
 // Up to `count` bytes of `file` from `offset` to `address`: how many, 0
 // at its end, below 0 on an error (-4: interrupted).
 pub fn readAt(file: isize, address: usize, count: usize, offset: usize) -> isize {
-    return linux.syscall4(linux.SYS_pread64, @bitCast(usize, file), address, count, offset)
+    return unsafe { linux.syscall4(linux.SYS_pread64, @bitCast(usize, file), address, count, offset) }
 }
 
 pub fn closeFile(file: isize) -> void { linux.close(file) }
@@ -85,13 +119,13 @@ pub fn closeFile(file: isize) -> void { linux.close(file) }
 // fail()'s signal with its siginfo (the reason as its value), queued to
 // this thread; false when it cannot be.
 pub fn queueFailure(info: usize) -> bool {
-    return linux.syscall4(linux.SYS_rt_tgsigqueueinfo, @bitCast(usize, linux.getpid()), @bitCast(usize, linux.syscall0(linux.SYS_gettid)), linux.SIGUSR2, info) == 0
+    return unsafe { linux.syscall4(linux.SYS_rt_tgsigqueueinfo, @bitCast(usize, linux.getpid()), @bitCast(usize, linux.syscall0(linux.SYS_gettid)), linux.SIGUSR2, info) } == 0
 }
 
 // The kernel insists on a return path for the handler (SA_RESTORER) even
 // though ours never returns.
 export fn mlxCompositorSignalReturn() -> void {
-    _ = linux.syscall0(linux.SYS_rt_sigreturn)
+    _ = unsafe { linux.syscall0(linux.SYS_rt_sigreturn) }
 }
 
 // `crashed` for the fatal signals and fail()'s, on a stack of its own
@@ -99,17 +133,59 @@ export fn mlxCompositorSignalReturn() -> void {
 pub fn install(crashed: Crashed, stack: usize, size: usize) -> bool {
     // The alternate stack (stack_t: sp, flags, size).
     var alternate: [3]usize = [3]usize{ stack, 0, size }
-    if linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&alternate), 0) != 0 { return false }
+    if unsafe { linux.syscall2(linux.SYS_sigaltstack, @intFromPtr(&alternate), 0) } != 0 { return false }
     var restorer: usize = 0
     unsafe { restorer = @intFromPtr(mlxCompositorSignalReturn) }
     // SA_NODEFER: a handler that faults runs again, and knows it.
-    var action = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
+    installedAction = SignalAction.{ .handler = @intFromPtr(crashed), .flags = SA_SIGINFO | SA_ONSTACK | SA_RESTORER | SA_NODEFER, .restorer = restorer, .mask = 0 }
+    return setActions()
+}
+
+fn setActions() -> bool {
     var ok = true
-    const signals: [7]usize = [7]usize{ linux.SIGILL, linux.SIGSEGV, linux.SIGBUS, linux.SIGFPE, linux.SIGABRT, linux.SIGTRAP, linux.SIGUSR2 }
-    for signal in signals {
-        if linux.syscall4(linux.SYS_rt_sigaction, signal, @intFromPtr(&action), 0, 8) != 0 { ok = false }
+    var index: usize = 0
+    while index < 7 {
+        if unsafe { linux.syscall4(linux.SYS_rt_sigaction, SIGNALS[index], @intFromPtr(&installedAction), 0, 8) } != 0 { ok = false }
+        index += 1
     }
     return ok
+}
+
+// The handler's first step: the signals its own again and open. Another
+// part's handler may stand before it and have blocked every signal while
+// it calls this one (JavaScriptCore's, WTF's Signals.cpp: WebAssembly's
+// traps): a fault while the report is made is then no second run of the
+// handler, which says what the first had, but the kernel's end of the
+// process without a word. SIGPIPE is blocked: a report whose reader has
+// gone is still kept (crashes.log).
+pub fn take() -> void {
+    if installedAction.handler != 0 { _ = setActions() }
+    _ = unsafe { linux.syscall4(linux.SYS_rt_sigprocmask, SIG_UNBLOCK, @intFromPtr(&faultSignals), 0, 8) }
+    _ = unsafe { linux.syscall4(linux.SYS_rt_sigprocmask, SIG_BLOCK, @intFromPtr(&pipeSignal), 0, 8) }
+}
+
+// The report's bytes to standard error, all of them: a write a signal
+// interrupts goes on, and one the terminal has no room for (another
+// program made the descriptor all share non-blocking) is tried again for
+// two seconds after the last byte it took.
+pub fn say(bytes: [*]const u8, length: usize) -> void {
+    var at: usize = 0
+    var refused: usize = 0
+    while at < length && refused < 200 {
+        const wrote = unsafe { linux.syscall3(linux.SYS_write, 2, @intFromPtr(bytes) + at, length - at) }
+        if wrote > 0 {
+            at += @bitCast(usize, wrote)
+            refused = 0
+        } else if wrote == -11 {
+            // (10 ms: poll without a descriptor.)
+            _ = unsafe { linux.syscall3(linux.SYS_poll, 0, 0, 10) }
+            refused += 1
+        } else if wrote == -4 {
+            refused += 1
+        } else {
+            return
+        }
+    }
 }
 
 fn appendText(into: [*]u8, at: *usize, text: []const u8) -> void {
@@ -135,14 +211,14 @@ fn memfdPath(path: [*]const u8, into: [*]u8) -> bool {
     var path_length: usize = 0
     while path[path_length] != 0 { path_length += 1 }
     var directory_name: [14]u8 = [14]u8{ 47, 112, 114, 111, 99, 47, 115, 101, 108, 102, 47, 102, 100, 0 }
-    const directory = linux.syscall3(linux.SYS_open, @intFromPtr(&directory_name), 65536, 0)
+    const directory = unsafe { linux.syscall3(linux.SYS_open, @intFromPtr(&directory_name), 65536, 0) }
     if directory < 0 { return false }
     var entries: [2048]u8 = undefined
     var link: [512]u8 = undefined
     var found = false
     var more = true
     while more && !found {
-        const got = linux.syscall3(linux.SYS_getdents64, @bitCast(usize, directory), @intFromPtr(&entries), 2048)
+        const got = unsafe { linux.syscall3(linux.SYS_getdents64, @bitCast(usize, directory), @intFromPtr(&entries), 2048) }
         if got <= 0 {
             more = false
         } else {
@@ -169,7 +245,7 @@ fn memfdPath(path: [*]const u8, into: [*]u8) -> bool {
                         k += 1
                     }
                     into[candidate] = 0
-                    const linked = linux.syscall3(linux.SYS_readlink, @intFromPtr(into), @intFromPtr(&link), 511)
+                    const linked = unsafe { linux.syscall3(linux.SYS_readlink, @intFromPtr(into), @intFromPtr(&link), 511) }
                     if linked > 0 && @bitCast(usize, linked) == path_length {
                         var same = true
                         var byte_index: usize = 0

@@ -352,3 +352,124 @@ drops and a generic `Holder(T)` whose `deinit` calls `self.*.inner.deinit()`)
 So a container holding non-copyable elements owns them: its `deinit`
 drops the elements it still holds, and an element handed out through
 `@move` is no longer its to drop.
+
+## The rules the compiler holds a program to
+
+The sections above say what a move and a drop do. Three rules say where
+a non-copyable value may go at all (spec/00-language/ownership.xml: the
+copy rule, the drop rule, a move state per path). For the types that
+exist, what these rules newly refuse is a **warning**, `MLX-W6002`: the
+program is still built, and one line counts the warnings
+(`warnings: 3 (W6002: 3)`); `tools/check_copies.sh` counts them over
+every program of `build.mlx`. Once a program's sources are free of them
+the warning becomes the error it stands for (`MLX-E6002`, `MLX-E6001`).
+What the compiler refused before is an error as before.
+
+### The copy rule
+
+A place of a non-copyable type is never read as a value that is then
+kept. Each of these is a copy, and is warned of at its place:
+
+```mlx
+_ = keep(o)                 // a binding passed by value: non-copyable value requires @move
+other = o                   // assigned
+const pair = Pair.{ .a = o, .b = 1 }   // made a member of a literal
+_ = keep(p.*)               // read through a pointer
+_ = keep(owners[1])         // an element
+_ = keep(maybe.?)           // an optional's payload
+o.consume()                 // a receiver taken by value
+for o in owners { ... }     // each element bound by value
+```
+
+Written instead: `@move(o)` where the value is given on (also
+`@move(o).consume()`), a pointer where it is only looked at (`&o`,
+`for *o in owners`), and a fresh value (a call's result, a literal, an
+`if` or `match` whose arms are fresh) anywhere.
+
+(`tests/threads/e6002_argument.mlx`, `e6002_assign_literal.mlx`,
+`e6002_deref.mlx`, `e6002_index.mlx`, `e6002_optional_payload.mlx`,
+`e6002_receiver_by_value.mlx`, `e6002_for_by_value.mlx`)
+
+### The drop rule
+
+For a type with an automatic drop (a non-copyable type that declares
+`deinit`, and a struct or tuple that holds one by value):
+
+- **A fresh value is bound.** `_ = lock()`, a bare `make(4)` and
+  `@discardError(open())` would never run the value's `deinit`: "the
+  result of `lock` has a `deinit`: bind it". An error union of such a
+  value is taken with `try`.
+- **An explicit `x.deinit()` is a move of `x`.** On a whole local it
+  drops the value early: `x` holds nothing afterwards, and the automatic
+  drop at the end of its scope does not follow. (It did before: the one
+  value was deinitialized twice. This is the one place where the rules
+  change what a program does; `mlx4 --report=ownership` lists each such
+  call as `deinit-move`.) Besides that `deinit` is called explicitly
+  only on a field of `self` in the type's own `deinit` (the section
+  above; once on each path, so each arm of an `if` or a `match` may
+  drop it) and inside `unsafe`, where `x.deinit()` is an ordinary call.
+  The type's own `deinit` is the method the automatic drop runs: a
+  function that is only named `deinit`, or another type's `deinit`,
+  drops no field of a value it is given. Through a pointer, on a field
+  outside its owner's `deinit`, on an element, on a module's variable,
+  as `Owner.deinit(&o)`, in a `defer`, or in a loop on a binding
+  declared outside it, the owner still holds the value and `deinit`
+  runs again.
+- **Assignment needs an empty target.** `o = value` over a binding that
+  still holds a value would lose it without a drop: "`o` still holds a
+  value: call `o.deinit()` or move it first". The compiler inserts no
+  `deinit` of its own there.
+- **No `try` after a moved argument** in the same argument list or
+  literal: when the `try` returns, the value moved before it is neither
+  passed nor dropped.
+- **A `defer` sees the same states**: its body moves nothing declared
+  outside it, and what it uses is not moved after it. (A binding a
+  `defer` body does move is moved for everything after that `defer`: a
+  use there is `MLX-E6001`, as it was.)
+
+(`tests/threads/e6002_unbound_result.mlx`, `e6002_explicit_deinit.mlx`,
+`e6002_deinit_not_own.mlx`, `e6002_field_by_path.mlx`,
+`e6002_deinit_twice_in_loop.mlx`, `e6002_assign_over_live.mlx`,
+`e6001_try_after_move.mlx`, `e6001_defer_uses_moved.mlx`,
+`e6001_after_defer_move.mlx`; `drop_once_runtime.mlx` runs what the
+rule accepts, one `deinit` a value)
+
+### A move state per path
+
+Whether a local binding still holds its value is worked out for every
+path through its function, not by the order of the text:
+
+```mlx
+if c { consume(@move(o)) } else { consume(@move(o)) }   // moved on both paths: fine
+if c { consume(@move(o)); return 1 }
+use(&o)                                 // the path that moved has ended: fine
+
+if c { consume(@move(o)) }
+use(&o)                                 // `o` is moved on one path only
+
+while more() { consume(@move(o)) }      // `o` is moved inside a loop:
+                                        // the next iteration would move it again
+```
+
+The right operand of `&&` and `||` is a path of its own. A move in a
+loop is fine when every path from it leaves the loop (`break`,
+`return`) or gives the binding a value again before the next iteration;
+after a loop that moved it the binding is moved on one path only, and a
+use there is an error. A module's variable keeps the order of the text.
+
+(`tests/threads/move_branches_runtime.mlx`,
+`move_first_met_runtime.mlx`, `e6001_move_in_loop.mlx`,
+`e6001_after_loop_move.mlx`, `e6001_conditional_reinit.mlx`,
+`e6001_move_in_and.mlx`)
+
+`@bitCast` from or to a non-copyable type makes a second owner of a
+value or takes one apart, and belongs in `unsafe`
+(`tests/threads/e6002_bitcast_outside_unsafe.mlx`).
+
+What the rules do not read yet: the body of a generic function (the
+methods of a generic type are read for each instance), and arrays,
+optionals and error unions of non-copyable types, which the type store
+still calls copyable. They follow 96 non-copyable bindings of a function
+at once and loops nested 32 deep; a function beyond that is told so
+(`MLX-W6002` at the first binding that is not followed,
+`tests/threads/e6002_binding_limit.mlx`) and is split.

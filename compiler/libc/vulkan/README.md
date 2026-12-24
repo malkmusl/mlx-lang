@@ -29,6 +29,14 @@ tools/check_mlx_vulkan.sh                # the headers in C and C++, a buffer fi
   icd.d directories), that loads and has a physical device; it is opened
   with `RTLD_LAZY`, as that loader opens drivers (lavapipe's
   dependencies name glibc functions mlxlibc binds lazily). No layers.
+  Before any of them comes a driver the library carries itself
+  (`library.carry(offer, why)`, called by a root module of
+  projects/brix/vulkan/library): on brixOS, whose library is built of
+  brix.mlx there, our own for the RX 580, and no manifest is looked for;
+  where it cannot be offered, one line says the kernel's reason (the card
+  not started, hung, without a graphics ring, switched off). The library
+  for Linux carries none.
+  `mlxVulkanOwnDriver()` says whether the driver in use is our own.
 - **The dispatch**: objects are the driver's, unwrapped; the first word of
   each dispatchable one (left to the loader by the loader/driver
   interface) points to its instance's or its device's table (`dispatch.mlx`),
@@ -39,10 +47,20 @@ tools/check_mlx_vulkan.sh                # the headers in C and C++, a buffer fi
   end dispatchable objects (instances, physical devices, devices, queues,
   command buffers) and those only a loader answers (versions, layers,
   instance extensions). `vkGetInstanceProcAddr` and `vkGetDeviceProcAddr`
-  give the driver's own functions but for those.
+  give a system's driver's own functions but for those. Of our own driver
+  they give this library's exports: it is Mlx code that wants an arena, and
+  each thread has a room of 1 MiB for it, taken for the length of a
+  command. A name the driver has no command of is null, and a missing one
+  called by its C name says so once and answers an error; it never ends the
+  process.
+- **What failed**: the first error each command answers is a line
+  (`mlx-vulkan: vkQueueSubmit answered VkResult -4`).
 - **Tracing**: with `MLX_VULKAN_TRACE` set, each command called through
   the tables is written on the standard error with its first argument
   (`vulkan: vkCmdDraw 0x...`): what a crash in the driver came after.
   Then `vkGetDeviceProcAddr` gives this library's functions too, so that
   the commands a program calls through pointers it asked for are said
   as well.
+- **Checks**: tests/885 (what is said of each state of the card),
+  tests/own.c and tools/check_voyager_driver.sh (WebKit's pages through our
+  own driver on a card of the host).

@@ -1,0 +1,1558 @@
+// std.x509's fetching of an issuer a server left out of its chain
+// (verifyFetching, the certificate's authorityInfoAccess caIssuers), on
+// Ed25519 test authorities the test makes itself (std.asn1's writer):
+//
+//   - the extension read (an OCSP entry passed over, two addresses, a
+//     critical one an extension not known), and certificates read from
+//     what is passed on: DER, several, a certs-only PKCS #7, PEM of
+//     either;
+//   - with a fetcher of the test's own that answers from a table: an
+//     issuer fetched only when no path was found without (a complete
+//     chain, one with a wrong name and one whose path has an expired
+//     certificate ask for nothing); http:// only (https, ldap, ftp and
+//     file refused unasked, from the certificate and from a redirect), no
+//     user or password, no address that is none, of one certificate's
+//     addresses eight looked at; every way a fetch fails
+//     in words ("...; the issuer could not be fetched from pki.test
+//     (status 404)", no connection, no answer in time, more than 64 KiB,
+//     not a certificate, not the issuer); a second address tried; PKCS #7
+//     and PEM answers; an issuer's issuer fetched in turn, four fetches
+//     and no fifth, redirects counted among them and a circle of them
+//     ended, and none begun once they have taken their time; a fetched
+//     certificate that names itself, the same address
+//     again, or one that names it back; a fetched root trusted for
+//     nothing; the search's signatures counted across the fetches; the
+//     issuers kept for the process, tried before the network, trusted
+//     for nothing either, and forgotten; one state for two chains in
+//     turn;
+//   - std.http.issuers, the fetcher over HTTP, against a server of the
+//     test's on 127.0.0.1 (a child process): an answer with a length, in
+//     chunks and to the connection's end, 404, too large each way, slow
+//     and dripping (the time held), cut short, no HTTP, redirects handed
+//     back whole, nobody listening, addresses it does not fetch; and
+//     verifyFetching through it;
+//   - std.http.client to a TLS server (std.tls.server) that sends only
+//     its own certificate: the request answered with the issuer fetched,
+//     refused with Session.fetchIssuers off and with the issuer missing,
+//     the reason said.
+//
+// Exits 13 when every check holds, else the number of the first that
+// failed.
+const std = @import("std")
+const asn1 = @import("std.asn1")
+const base64 = @import("std.base64")
+const curve25519 = @import("std.crypto.curve25519")
+const x509 = @import("std.x509")
+const net = @import("std.net")
+const tls_server = @import("std.tls.server")
+const client = @import("std.http.client")
+const issuers = @import("std.http.issuers")
+const message = @import("std.http.message")
+const headers = @import("std.http.headers")
+const process = std.linux.process
+
+// 2026-06-01 00:00 UTC.
+const MOMENT: i64 = 1780272000
+const U_INTER = "http://pki.test/inter.crt"
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var index: usize = 0
+    while index < a.length {
+        if a[index] != b[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+fn contains(text: []const u8, part: []const u8) -> bool {
+    if part.length > text.length { return false }
+    var at: usize = 0
+    while at + part.length <= text.length {
+        if same(text[at .. at + part.length], part) { return true }
+        at += 1
+    }
+    return false
+}
+
+const Text = struct {
+    bytes: [2048]u8
+    length: usize
+}
+
+fn put(t: *Text, bytes: []const u8) -> void {
+    for byte in bytes {
+        if t.*.length < 2048 {
+            t.*.bytes[t.*.length] = byte
+            t.*.length += 1
+        }
+    }
+}
+
+fn putNumber(t: *Text, value: usize) -> void {
+    var digits: [20]u8 = undefined
+    var count: usize = 0
+    var v = value
+    while true {
+        digits[19 - count] = @intCast(u8, 48 + v % 10)
+        count += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    put(t, digits[20 - count..20])
+}
+
+fn text(t: *Text) -> []const u8 { return t.*.bytes[0..t.*.length] }
+
+// ---------------------------------------------------------------------------
+// Certificates: Ed25519, valid 2025 to 2035 unless said, the key of
+// number N the 32 bytes N * 9 + 5, N * 9 + 8, ...
+
+const ED25519: [3]u8 = [3]u8{ 43, 101, 112 }
+const COMMON_NAME: [3]u8 = [3]u8{ 85, 4, 3 }
+const BASIC_CONSTRAINTS: [3]u8 = [3]u8{ 85, 29, 19 }
+const KEY_USAGE: [3]u8 = [3]u8{ 85, 29, 15 }
+const EXTENDED_KEY_USAGE: [3]u8 = [3]u8{ 85, 29, 37 }
+const ALT_NAME: [3]u8 = [3]u8{ 85, 29, 17 }
+const SERVER_AUTH: [8]u8 = [8]u8{ 43, 6, 1, 5, 5, 7, 3, 1 }
+const AUTHORITY_ACCESS: [8]u8 = [8]u8{ 43, 6, 1, 5, 5, 7, 1, 1 }
+const OCSP: [8]u8 = [8]u8{ 43, 6, 1, 5, 5, 7, 48, 1 }
+const CA_ISSUERS: [8]u8 = [8]u8{ 43, 6, 1, 5, 5, 7, 48, 2 }
+const SIGNED_DATA: [9]u8 = [9]u8{ 42, 134, 72, 134, 247, 13, 1, 7, 2 }
+const DATA: [9]u8 = [9]u8{ 42, 134, 72, 134, 247, 13, 1, 7, 1 }
+const TRUE: [1]u8 = [1]u8{ 255 }
+const SIGN_CERTIFICATES: [2]u8 = [2]u8{ 1, 6 }
+const SIGN_DATA: [2]u8 = [2]u8{ 7, 128 }
+const LOOPBACK: [4]u8 = [4]u8{ 127, 0, 0, 1 }
+
+const Made = struct {
+    der: [1024]u8
+    length: usize
+}
+
+fn derOf(m: *Made) -> []const u8 { return m.*.der[0..m.*.length] }
+
+const Spec = struct {
+    subject: []const u8
+    key: usize
+    issuer: []const u8
+    signer: usize
+    serial: u64
+    authority: bool
+    // Where the issuer's certificate is offered (caIssuers); "" for none.
+    access: []const u8
+    access2: []const u8
+    // How many addresses that are not http:// come before them.
+    accessBefore: usize
+    accessCritical: bool
+    notAfter: []const u8
+}
+
+fn spec(subject: []const u8, key: usize, issuer: []const u8, signer: usize, serial: u64, authority: bool, access: []const u8) -> Spec {
+    return Spec.{ .subject = subject, .key = key, .issuer = issuer, .signer = signer, .serial = serial, .authority = authority, .access = access, .access2 = "", .accessBefore = 0, .accessCritical = false, .notAfter = "350101000000Z" }
+}
+
+fn seedOf(number: usize, out: [*]u8) -> void {
+    var index: usize = 0
+    while index < 32 {
+        out[index] = @intCast(u8, (number * 9 + 5 + index * 3) % 251)
+        index += 1
+    }
+}
+
+fn putAlgorithm(w: *asn1.Writer) -> void {
+    const sequence = asn1.open(w, asn1.TAG_SEQUENCE)
+    asn1.put(w, asn1.TAG_OID, ED25519[0..3])
+    asn1.close(w, sequence)
+}
+
+fn putName(w: *asn1.Writer, commonName: []const u8) -> void {
+    const name = asn1.open(w, asn1.TAG_SEQUENCE)
+    const set = asn1.open(w, asn1.TAG_SET)
+    const pair = asn1.open(w, asn1.TAG_SEQUENCE)
+    asn1.put(w, asn1.TAG_OID, COMMON_NAME[0..3])
+    asn1.put(w, asn1.TAG_UTF8_STRING, commonName)
+    asn1.close(w, pair)
+    asn1.close(w, set)
+    asn1.close(w, name)
+}
+
+fn openExtension(w: *asn1.Writer, oid: []const u8, critical: bool, octets: *usize) -> usize {
+    const extension = asn1.open(w, asn1.TAG_SEQUENCE)
+    asn1.put(w, asn1.TAG_OID, oid)
+    if critical { asn1.put(w, asn1.TAG_BOOLEAN, TRUE[0..1]) }
+    octets.* = asn1.open(w, asn1.TAG_OCTET_STRING)
+    return extension
+}
+
+fn closeExtension(w: *asn1.Writer, extension: usize, octets: usize) -> void {
+    asn1.close(w, octets)
+    asn1.close(w, extension)
+}
+
+fn putAccess(w: *asn1.Writer, method: []const u8, location: []const u8) -> void {
+    const description = asn1.open(w, asn1.TAG_SEQUENCE)
+    asn1.put(w, asn1.TAG_OID, method)
+    asn1.put(w, asn1.contextTag(6, false), location)
+    asn1.close(w, description)
+}
+
+// The certificate `s` says; a server's (not an authority's) is for
+// localhost and 127.0.0.1.
+fn make(s: *const Spec, made: *Made) -> bool {
+    const out: [*]u8 = &made.*.der
+    var subjectSeed: [32]u8 = undefined
+    var issuerSeed: [32]u8 = undefined
+    seedOf(s.*.key, &subjectSeed)
+    seedOf(s.*.signer, &issuerSeed)
+    var w = asn1.writer(out, 1024)
+    const certificate = asn1.open(&w, asn1.TAG_SEQUENCE)
+    const tbs = asn1.open(&w, asn1.TAG_SEQUENCE)
+    const version = asn1.open(&w, asn1.contextTag(0, true))
+    asn1.putSmallInteger(&w, 2)
+    asn1.close(&w, version)
+    asn1.putSmallInteger(&w, s.*.serial)
+    putAlgorithm(&w)
+    putName(&w, s.*.issuer)
+    const validity = asn1.open(&w, asn1.TAG_SEQUENCE)
+    asn1.put(&w, asn1.TAG_UTC_TIME, "250101000000Z")
+    asn1.put(&w, asn1.TAG_UTC_TIME, s.*.notAfter)
+    asn1.close(&w, validity)
+    putName(&w, s.*.subject)
+    const keyInfo = asn1.open(&w, asn1.TAG_SEQUENCE)
+    putAlgorithm(&w)
+    var key: [32]u8 = undefined
+    curve25519.ed25519Public(&subjectSeed, unsafe { @ptrCast([*]u8, &key) })
+    asn1.putBitString(&w, key[0..32])
+    asn1.close(&w, keyInfo)
+    const wrapper = asn1.open(&w, asn1.contextTag(3, true))
+    const extensions = asn1.open(&w, asn1.TAG_SEQUENCE)
+    var octets: usize = 0
+    var extension = openExtension(&w, BASIC_CONSTRAINTS[0..3], true, &octets)
+    const constraints = asn1.open(&w, asn1.TAG_SEQUENCE)
+    if s.*.authority { asn1.put(&w, asn1.TAG_BOOLEAN, TRUE[0..1]) }
+    asn1.close(&w, constraints)
+    closeExtension(&w, extension, octets)
+    extension = openExtension(&w, KEY_USAGE[0..3], true, &octets)
+    asn1.put(&w, asn1.TAG_BIT_STRING, if s.*.authority { SIGN_CERTIFICATES[0..2] } else { SIGN_DATA[0..2] })
+    closeExtension(&w, extension, octets)
+    if !s.*.authority {
+        extension = openExtension(&w, EXTENDED_KEY_USAGE[0..3], false, &octets)
+        const purposes = asn1.open(&w, asn1.TAG_SEQUENCE)
+        asn1.put(&w, asn1.TAG_OID, SERVER_AUTH[0..8])
+        asn1.close(&w, purposes)
+        closeExtension(&w, extension, octets)
+        extension = openExtension(&w, ALT_NAME[0..3], false, &octets)
+        const names = asn1.open(&w, asn1.TAG_SEQUENCE)
+        asn1.put(&w, asn1.contextTag(2, false), "localhost")
+        asn1.put(&w, asn1.contextTag(7, false), LOOPBACK[0..4])
+        asn1.close(&w, names)
+        closeExtension(&w, extension, octets)
+    }
+    if s.*.access.length > 0 {
+        extension = openExtension(&w, AUTHORITY_ACCESS[0..8], s.*.accessCritical, &octets)
+        const descriptions = asn1.open(&w, asn1.TAG_SEQUENCE)
+        // (Where the certificate's status is asked: not what is wanted.)
+        putAccess(&w, OCSP[0..8], "http://ocsp.test/")
+        var before: usize = 0
+        while before < s.*.accessBefore {
+            putAccess(&w, CA_ISSUERS[0..8], "ldap://pki.test/cn=Aia%20Inter")
+            before += 1
+        }
+        putAccess(&w, CA_ISSUERS[0..8], s.*.access)
+        if s.*.access2.length > 0 { putAccess(&w, CA_ISSUERS[0..8], s.*.access2) }
+        asn1.close(&w, descriptions)
+        closeExtension(&w, extension, octets)
+    }
+    asn1.close(&w, extensions)
+    asn1.close(&w, wrapper)
+    asn1.close(&w, tbs)
+    if !w.ok { return false }
+    var signature: [64]u8 = undefined
+    curve25519.ed25519Sign(&issuerSeed, out[tbs..w.at], unsafe { @ptrCast([*]u8, &signature) })
+    putAlgorithm(&w)
+    asn1.putBitString(&w, signature[0..64])
+    asn1.close(&w, certificate)
+    made.*.length = if w.ok { w.at } else { 0 }
+    return made.*.length > 0
+}
+
+const Bytes = struct {
+    bytes: [4096]u8
+    length: usize
+}
+
+fn bytesOf(b: *Bytes) -> []const u8 { return b.*.bytes[0..b.*.length] }
+
+// A certs-only PKCS #7 (RFC 5652's SignedData with nobody's signature)
+// of one or two certificates.
+fn bundle(first: []const u8, second: []const u8, out: *Bytes) -> bool {
+    const into: [*]u8 = &out.*.bytes
+    var w = asn1.writer(into, 4096)
+    const info = asn1.open(&w, asn1.TAG_SEQUENCE)
+    asn1.put(&w, asn1.TAG_OID, SIGNED_DATA[0..9])
+    const wrapper = asn1.open(&w, asn1.contextTag(0, true))
+    const signed = asn1.open(&w, asn1.TAG_SEQUENCE)
+    asn1.putSmallInteger(&w, 1)
+    const digests = asn1.open(&w, asn1.TAG_SET)
+    asn1.close(&w, digests)
+    const content = asn1.open(&w, asn1.TAG_SEQUENCE)
+    asn1.put(&w, asn1.TAG_OID, DATA[0..9])
+    asn1.close(&w, content)
+    if first.length > 0 {
+        const certificates = asn1.open(&w, asn1.contextTag(0, true))
+        asn1.putRaw(&w, first)
+        asn1.putRaw(&w, second)
+        asn1.close(&w, certificates)
+    }
+    const signers = asn1.open(&w, asn1.TAG_SET)
+    asn1.close(&w, signers)
+    asn1.close(&w, signed)
+    asn1.close(&w, wrapper)
+    asn1.close(&w, info)
+    out.*.length = if w.ok { w.at } else { 0 }
+    return out.*.length > 0
+}
+
+// DER as a PEM block of `label`, after what `out` has already.
+fn pemAdd(label: []const u8, der: []const u8, out: *Bytes) -> void {
+    var encoded: [4096]u8 = undefined
+    const length = base64.encode(base64.Encoding.base64, der, unsafe { @ptrCast([*]u8, &encoded) }, true)
+    var at = out.*.length
+    for c in "-----BEGIN " {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    for c in label {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    for c in "-----\r\n" {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    var index: usize = 0
+    while index < length {
+        out.*.bytes[at] = encoded[index]
+        at += 1
+        index += 1
+        if index % 64 == 0 || index == length {
+            out.*.bytes[at] = 10
+            at += 1
+        }
+    }
+    for c in "-----END " {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    for c in label {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    for c in "-----\n" {
+        out.*.bytes[at] = c
+        at += 1
+    }
+    out.*.length = at
+}
+
+// ---------------------------------------------------------------------------
+// The test's fetcher: answers from a table, and counts.
+
+const Reply = struct {
+    url: []const u8
+    kind: x509.Fetched
+    bytes: []const u8
+    status: u32
+    // What it says it wrote, when not the bytes' length.
+    claim: usize
+}
+
+var replies: [16]Reply = undefined
+var replyCount: usize = 0
+var fetches: usize = 0
+// How long each fetch from the table takes, and after how long no other
+// may begin (0: std.x509's own time).
+var fetchTakesMs: usize = 0
+var fetchingMs: usize = 0
+
+fn noReplies() -> void { replyCount = 0 }
+
+fn reply(url: []const u8, kind: x509.Fetched, bytes: []const u8, status: u32) -> void {
+    replies[replyCount] = Reply.{ .url = url, .kind = kind, .bytes = bytes, .status = status, .claim = 0 }
+    replyCount += 1
+}
+
+fn fromTable(context: usize, url: []const u8, answer: *x509.FetchAnswer) -> x509.Fetched {
+    fetches += 1
+    if fetchTakesMs > 0 { _ = std.time.sleepNanoseconds(fetchTakesMs * 1000000) }
+    var index: usize = 0
+    while index < replyCount {
+        if same(replies[index].url, url) {
+            const bytes = replies[index].bytes
+            var copied: usize = 0
+            while copied < bytes.length && copied < answer.*.room {
+                answer.*.bytes[copied] = bytes[copied]
+                copied += 1
+            }
+            answer.*.length = if replies[index].claim != 0 { replies[index].claim } else { copied }
+            answer.*.status = replies[index].status
+            return replies[index].kind
+        }
+        index += 1
+    }
+    return x509.Fetched.noConnection
+}
+
+// One chain verified: what the server sent (`sent`), the fetcher, and
+// what came of it.
+const Run = struct {
+    chain: [16]x509.Certificate
+    count: usize
+    state: x509.Issuers
+    flags: u32
+    words: [400]u8
+    length: usize
+    gaveUp: bool
+    pathLength: usize
+    anchor: isize
+}
+
+var sent: [12]*Made = undefined
+var sentCount: usize = 0
+var fetcher: x509.IssuerFetcher = undefined
+// Whether the name asked for is another than the certificates'.
+var otherHost: bool = false
+
+fn hostAsked() -> []const u8 { return if otherHost { "other.test" } else { "localhost" } }
+
+fn only(a: *Made) -> void {
+    sent[0] = a
+    sentCount = 1
+}
+
+fn also(a: *Made) -> void {
+    sent[sentCount] = a
+    sentCount += 1
+}
+
+fn verify(r: *Run, store: *x509.TrustStore) -> u32 {
+    fetches = 0
+    var index: usize = 0
+    while index < sentCount {
+        if !x509.parse(&r.*.chain[index], derOf(sent[index])) { return 0xffffffff }
+        index += 1
+    }
+    r.*.count = sentCount
+    x509.issuersInit(&r.*.state, std.heap.allocator(), fetcher)
+    if r.*.state.timeMs != x509.FETCH_TIME_MS { return 0xffffffff }
+    if fetchingMs > 0 { r.*.state.timeMs = fetchingMs }
+    const chain: [*]x509.Certificate = &r.*.chain
+    r.*.flags = x509.verifyFetching(store, chain, &r.*.count, 16, hostAsked(), MOMENT, &r.*.state)
+    const out: [*]u8 = &r.*.words
+    r.*.length = x509.explainFetching(store, chain, r.*.count, hostAsked(), MOMENT, &r.*.state, out, 400)
+    r.*.gaveUp = r.*.state.path.gaveUp
+    r.*.pathLength = r.*.state.path.length
+    r.*.anchor = r.*.state.path.anchor
+    x509.issuersFree(&r.*.state)
+    return r.*.flags
+}
+
+fn said(r: *Run, expected: []const u8) -> bool {
+    return same(r.*.words[0..r.*.length], expected)
+}
+
+// A chain that stayed of an unknown authority, with these words and
+// this many fetches.
+fn unknown(r: *Run, store: *x509.TrustStore, expected: []const u8, asked: usize) -> bool {
+    if verify(r, store) != x509.UNKNOWN_CA { return false }
+    return said(r, expected) && fetches == asked
+}
+
+var root: Made = undefined
+var inter: Made = undefined
+var leaf: Made = undefined
+var other: Made = undefined
+var scratchLeaf: Made = undefined
+var run: Run = undefined
+
+// The server's certificate with `access` for its issuer's.
+fn leafWith(access: []const u8, access2: []const u8) -> *Made {
+    var s = spec("localhost", 3, "Aia Inter", 2, 30, false, access)
+    s.access2 = access2
+    _ = make(&s, &scratchLeaf)
+    return &scratchLeaf
+}
+
+// ---------------------------------------------------------------------------
+// The extension, and certificates as they are passed on.
+
+fn reading() -> u8 {
+    var cert: x509.Certificate = undefined
+    var where: x509.Range = undefined
+    if !x509.parse(&cert, derOf(&leaf)) { return 20 }
+    if !x509.caIssuers(&cert, 0, &where) || !same(leaf.der[where.start .. where.start + where.length], U_INTER) { return 21 }
+    if x509.caIssuers(&cert, 1, &where) { return 22 }
+    const two = leafWith("https://pki.test/a", "http://pki.test/b")
+    if !x509.parse(&cert, derOf(two)) { return 23 }
+    if !x509.caIssuers(&cert, 1, &where) || !same(two.*.der[where.start .. where.start + where.length], "http://pki.test/b") { return 24 }
+    if x509.caIssuers(&cert, 2, &where) { return 25 }
+    if !x509.parse(&cert, derOf(&root)) || x509.caIssuers(&cert, 0, &where) { return 26 }
+    // Marked critical (which RFC 5280 does not allow): an extension not
+    // known, as before.
+    var s = spec("localhost", 3, "Aia Inter", 2, 31, false, U_INTER)
+    s.accessCritical = true
+    var critical: Made = undefined
+    if !make(&s, &critical) || !x509.parse(&cert, derOf(&critical)) || !cert.unknownCritical { return 27 }
+    if !x509.caIssuers(&cert, 0, &where) { return 28 }
+
+    var found: [8]x509.Range = undefined
+    const ranges: [*]x509.Range = &found
+    var der: []const u8 = ""
+    var scratch: [8192]u8 = undefined
+    const room: [*]u8 = &scratch
+    // DER: one, two one after another.
+    if x509.certificatesIn(derOf(&inter), room, 8192, &der, ranges, 8) != 1 || found[0].start != 0 || found[0].length != inter.length { return 30 }
+    var both: Bytes = undefined
+    both.length = 0
+    for byte in derOf(&inter) {
+        both.bytes[both.length] = byte
+        both.length += 1
+    }
+    for byte in derOf(&root) {
+        both.bytes[both.length] = byte
+        both.length += 1
+    }
+    if x509.certificatesIn(bytesOf(&both), room, 8192, &der, ranges, 8) != 2 || found[1].start != inter.length || found[1].length != root.length { return 31 }
+    // A PKCS #7 of two, of none.
+    var p7: Bytes = undefined
+    if !bundle(derOf(&inter), derOf(&root), &p7) { return 32 }
+    if x509.certificatesIn(bytesOf(&p7), room, 8192, &der, ranges, 8) != 2 { return 33 }
+    if !same(der[found[0].start .. found[0].start + found[0].length], derOf(&inter)) || !same(der[found[1].start .. found[1].start + found[1].length], derOf(&root)) { return 34 }
+    var empty: Bytes = undefined
+    if !bundle("", "", &empty) || x509.certificatesIn(bytesOf(&empty), room, 8192, &der, ranges, 8) != 0 { return 35 }
+    // No more than there is room for.
+    if x509.certificatesIn(bytesOf(&p7), room, 8192, &der, ranges, 1) != 1 { return 36 }
+    // PEM: a certificate, a PKCS #7, both in one text with another block
+    // between; a text without any.
+    var pem: Bytes = undefined
+    pem.length = 0
+    pemAdd("CERTIFICATE", derOf(&inter), &pem)
+    if x509.certificatesIn(bytesOf(&pem), room, 8192, &der, ranges, 8) != 1 || !same(der[found[0].start .. found[0].start + found[0].length], derOf(&inter)) { return 37 }
+    pem.length = 0
+    pemAdd("PKCS7", bytesOf(&p7), &pem)
+    if x509.certificatesIn(bytesOf(&pem), room, 8192, &der, ranges, 8) != 2 { return 38 }
+    pemAdd("X509 CRL", derOf(&leaf), &pem)
+    pemAdd("CERTIFICATE", derOf(&leaf), &pem)
+    if x509.certificatesIn(bytesOf(&pem), room, 8192, &der, ranges, 8) != 3 || !same(der[found[2].start .. found[2].start + found[2].length], derOf(&leaf)) { return 39 }
+    if x509.certificatesIn("no certificate here", room, 8192, &der, ranges, 8) != 0 { return 40 }
+    if x509.certificatesIn("", room, 8192, &der, ranges, 8) != 0 { return 41 }
+    // (PEM that would not fit the room is not decoded.)
+    pem.length = 0
+    pemAdd("CERTIFICATE", derOf(&inter), &pem)
+    if x509.certificatesIn(bytesOf(&pem), room, 64, &der, ranges, 8) != 0 { return 42 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// The rules, with the table's fetcher.
+
+fn rules(store: *x509.TrustStore) -> u8 {
+    const r = &run
+    fetcher = x509.IssuerFetcher.{ .context = 0, .fetch = fromTable }
+    x509.forgetIssuers()
+
+    // A chain that is whole asks for nothing; neither does one with a
+    // path that has something wrong (another name, an expired
+    // intermediate with the good one a fetch away).
+    noReplies()
+    reply(U_INTER, x509.Fetched.answer, derOf(&inter), 200)
+    only(&leaf)
+    also(&inter)
+    if verify(r, store) != 0 || fetches != 0 || r.*.length != 0 { return 50 }
+    otherHost = true
+    if verify(r, store) != x509.BAD_IDENTITY || fetches != 0 { return 51 }
+    otherHost = false
+    var s = spec("Aia Inter", 2, "Aia Root", 1, 21, true, "")
+    s.notAfter = "250201000000Z"
+    var lapsed: Made = undefined
+    if !make(&s, &lapsed) { return 52 }
+    only(&leaf)
+    also(&lapsed)
+    if verify(r, store) != x509.EXPIRED || fetches != 0 { return 53 }
+    if !said(r, "expired on 2025-02-01 00:00 UTC (Aia Inter); the clock says 2026-06-01 00:00 UTC") { return 54 }
+    // (Nor when the search also came to a certificate without an issuer:
+    // the issuer's name and key once more, issued by an authority that
+    // was not sent and offered at an address.)
+    s = spec("Aia Inter", 2, "Aia Elsewhere", 77, 24, true, "http://pki.test/elsewhere.crt")
+    var crossed: Made = undefined
+    if !make(&s, &crossed) { return 48 }
+    also(&crossed)
+    if verify(r, store) != x509.EXPIRED || fetches != 0 || r.*.count != 3 { return 49 }
+
+    // The intermediate left out: fetched, a candidate, the path found.
+    only(&leaf)
+    if verify(r, store) != 0 || fetches != 1 || r.*.count != 2 || r.*.pathLength != 2 || r.*.anchor != 0 || r.*.length != 0 { return 55 }
+    // (And kept: asked for nothing the next time, see below. Forgotten
+    // here, for the checks that follow to fetch.)
+    if x509.keptIssuers() != 1 { return 56 }
+    x509.forgetIssuers()
+    // Without a fetcher it is what it was: an unknown authority.
+    var cert: [2]x509.Certificate = undefined
+    if !x509.parse(&cert[0], derOf(&leaf)) { return 57 }
+    const chain: [*]x509.Certificate = &cert
+    if x509.verifyChain(store, chain, 1, "localhost", MOMENT) != x509.UNKNOWN_CA { return 58 }
+    var words: [200]u8 = undefined
+    const wordsLength = x509.explain(store, chain, 1, "localhost", MOMENT, unsafe { @ptrCast([*]u8, &words) }, 200)
+    if !same(words[0..wordsLength], "unknown authority (Aia Inter)") { return 59 }
+
+    // Every way a fetch fails, said.
+    noReplies()
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (no connection)", 1) { return 60 }
+    reply(U_INTER, x509.Fetched.status, "", 404)
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (status 404)", 1) { return 61 }
+    replies[0].kind = x509.Fetched.tooLarge
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (more than 64 KiB)", 1) { return 62 }
+    // (A fetcher that says it wrote more than it had room for.)
+    replies[0].kind = x509.Fetched.answer
+    replies[0].bytes = derOf(&inter)
+    replies[0].claim = 70000
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (more than 64 KiB)", 1) { return 63 }
+    replies[0].claim = 0
+    replies[0].kind = x509.Fetched.timeout
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (no answer in time)", 1) { return 64 }
+    replies[0].kind = x509.Fetched.noAnswer
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (no answer that is HTTP)", 1) { return 65 }
+    replies[0].kind = x509.Fetched.refused
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 1) { return 66 }
+    // An answer that is no certificate, or none at all.
+    replies[0].kind = x509.Fetched.answer
+    replies[0].bytes = "<html>not found</html>"
+    if !unknown(r, store, "unknown authority (Aia Inter); what pki.test sent for the issuer is not a certificate", 1) { return 67 }
+    replies[0].bytes = ""
+    if !unknown(r, store, "unknown authority (Aia Inter); what pki.test sent for the issuer is not a certificate", 1) { return 68 }
+    replies[0].bytes = inter.der[0..inter.length - 9]
+    if !unknown(r, store, "unknown authority (Aia Inter); what pki.test sent for the issuer is not a certificate", 1) { return 69 }
+    // Another authority's certificate; the server's own again.
+    replies[0].bytes = derOf(&other)
+    if !unknown(r, store, "unknown authority (Aia Inter); the certificate fetched from pki.test is not the issuer", 1) || r.*.count != 1 { return 70 }
+    replies[0].bytes = derOf(&leaf)
+    if !unknown(r, store, "unknown authority (Aia Inter); the certificate fetched from pki.test is not the issuer", 1) || r.*.count != 1 { return 71 }
+    // The issuer's name on another key (signed by the root, even): a
+    // candidate that did not sign.
+    s = spec("Aia Inter", 10, "Aia Root", 1, 22, true, "")
+    var impostor: Made = undefined
+    if !make(&s, &impostor) { return 72 }
+    replies[0].bytes = derOf(&impostor)
+    if !unknown(r, store, "unknown authority (Aia Inter); the certificate fetched from pki.test is not the issuer", 1) || r.*.count != 2 { return 73 }
+    // The issuer's name and key on a certificate that is no authority's.
+    s = spec("Aia Inter", 2, "Aia Root", 1, 23, false, "")
+    var notAuthority: Made = undefined
+    if !make(&s, &notAuthority) { return 74 }
+    replies[0].bytes = derOf(&notAuthority)
+    if !unknown(r, store, "unknown authority (Aia Inter); the certificate fetched from pki.test is not the issuer", 1) { return 75 }
+    // The issuer, expired: every check a path passes is still made.
+    replies[0].bytes = derOf(&lapsed)
+    if verify(r, store) != x509.EXPIRED || fetches != 1 || x509.keptIssuers() != 0 { return 76 }
+    if !said(r, "expired on 2025-02-01 00:00 UTC (Aia Inter); the clock says 2026-06-01 00:00 UTC") { return 77 }
+
+    // http:// and nothing else.
+    noReplies()
+    reply("https://pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    reply("ldap://pki.test/cn=inter", x509.Fetched.answer, derOf(&inter), 200)
+    reply("ftp://pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    reply("file:///certificates/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    reply("httpx://pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    reply("pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    var index: usize = 0
+    while index < replyCount {
+        only(leafWith(replies[index].url, ""))
+        if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address is not http://", 0) { return @intCast(u8, 80 + index) }
+        index += 1
+    }
+    // (The scheme's case is no matter.)
+    noReplies()
+    reply("HTTP://PKI.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    only(leafWith("HTTP://PKI.test/inter.crt", ""))
+    if verify(r, store) != 0 || fetches != 1 { return 87 }
+    x509.forgetIssuers()
+    // No user, no password.
+    noReplies()
+    reply("http://user:secret@pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    reply("http://user@pki.test/inter.crt", x509.Fetched.answer, derOf(&inter), 200)
+    only(leafWith("http://user:secret@pki.test/inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address has a user or password in it", 0) { return 88 }
+    only(leafWith("http://user@pki.test/inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address has a user or password in it", 0) { return 89 }
+    // Addresses that are none: no host, a blank, a control character
+    // (which the words do not carry), a backslash, a byte past ASCII,
+    // one longer than ISSUER_URL_MAX.
+    only(leafWith("http:///inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 90 }
+    only(leafWith("http://pki.test/inter crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 91 }
+    only(leafWith("http://pki\x1b[31m.test/inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 92 }
+    only(leafWith("http://pki.test\\@evil.test/inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 93 }
+    only(leafWith("http://pki.t\xc3\xa9st/inter.crt", ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 94 }
+    var lengthy: Text = undefined
+    lengthy.length = 0
+    put(&lengthy, "http://pki.test/")
+    while lengthy.length < x509.ISSUER_URL_MAX + 1 { put(&lengthy, "a") }
+    only(leafWith(text(&lengthy), ""))
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 0) { return 95 }
+    var why = x509.IssuerOutcome.none
+    if !x509.issuerAddressAllowed(lengthy.bytes[0..x509.ISSUER_URL_MAX], &why) { return 96 }
+    if x509.issuerAddressAllowed("http://", &why) || why != x509.IssuerOutcome.badAddress { return 97 }
+    if x509.issuerAddressAllowed("https://pki.test/", &why) || why != x509.IssuerOutcome.notHttp { return 98 }
+    if x509.issuerAddressAllowed("http://a:b@pki.test/", &why) || why != x509.IssuerOutcome.credentials { return 99 }
+    // (An @ after the host is the path's.)
+    if !x509.issuerAddressAllowed("http://pki.test/a@b", &why) || !x509.issuerAddressAllowed("http://[::1]:8080/a?b=c", &why) { return 100 }
+
+    // Two addresses: the first not http://, or its answer of no use,
+    // the second asked.
+    noReplies()
+    reply("http://pki.test/b", x509.Fetched.answer, derOf(&inter), 200)
+    only(leafWith("https://pki.test/a", "http://pki.test/b"))
+    if verify(r, store) != 0 || fetches != 1 { return 101 }
+    x509.forgetIssuers()
+    reply("http://pki.test/a", x509.Fetched.status, "", 503)
+    only(leafWith("http://pki.test/a", "http://pki.test/b"))
+    if verify(r, store) != 0 || fetches != 2 { return 102 }
+    x509.forgetIssuers()
+    // Of a certificate's addresses the first eight are looked at: an
+    // http:// one after seven others is asked, after eight not.
+    noReplies()
+    reply(U_INTER, x509.Fetched.answer, derOf(&inter), 200)
+    var many = spec("localhost", 3, "Aia Inter", 2, 32, false, U_INTER)
+    many.accessBefore = 7
+    if !make(&many, &scratchLeaf) { return 103 }
+    only(&scratchLeaf)
+    if verify(r, store) != 0 || fetches != 1 { return 103 }
+    x509.forgetIssuers()
+    many.accessBefore = 8
+    many.serial = 33
+    if !make(&many, &scratchLeaf) { return 104 }
+    only(&scratchLeaf)
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address is not http://", 0) { return 104 }
+    return 0
+}
+
+// What is passed on in other forms, issuers of issuers, and the bounds.
+fn bounds(store: *x509.TrustStore) -> u8 {
+    const r = &run
+    fetcher = x509.IssuerFetcher.{ .context = 0, .fetch = fromTable }
+    x509.forgetIssuers()
+
+    // PKCS #7 and PEM answers.
+    var p7: Bytes = undefined
+    var pem: Bytes = undefined
+    if !bundle(derOf(&inter), derOf(&other), &p7) { return 110 }
+    noReplies()
+    reply(U_INTER, x509.Fetched.answer, bytesOf(&p7), 200)
+    only(&leaf)
+    if verify(r, store) != 0 || fetches != 1 || r.*.count != 2 { return 111 }
+    x509.forgetIssuers()
+    pem.length = 0
+    pemAdd("CERTIFICATE", derOf(&inter), &pem)
+    replies[0].bytes = bytesOf(&pem)
+    if verify(r, store) != 0 || fetches != 1 { return 112 }
+    x509.forgetIssuers()
+    pem.length = 0
+    pemAdd("PKCS7", bytesOf(&p7), &pem)
+    replies[0].bytes = bytesOf(&pem)
+    if verify(r, store) != 0 || fetches != 1 { return 113 }
+    x509.forgetIssuers()
+
+    // Two authorities between the server's certificate and the root:
+    // both in one PKCS #7 (the upper first), or each fetched from where
+    // the one below names it.
+    var s = spec("Aia Inter Two", 4, "Aia Inter", 2, 40, true, U_INTER)
+    var interTwo: Made = undefined
+    var leafTwo: Made = undefined
+    if !make(&s, &interTwo) { return 114 }
+    s = spec("localhost", 5, "Aia Inter Two", 4, 41, false, "http://pki.test/two.crt")
+    if !make(&s, &leafTwo) { return 115 }
+    if !bundle(derOf(&inter), derOf(&interTwo), &p7) { return 116 }
+    noReplies()
+    reply("http://pki.test/two.crt", x509.Fetched.answer, bytesOf(&p7), 200)
+    only(&leafTwo)
+    if verify(r, store) != 0 || fetches != 1 || r.*.count != 3 || r.*.pathLength != 3 { return 117 }
+    if x509.keptIssuers() != 2 { return 118 }
+    x509.forgetIssuers()
+    noReplies()
+    reply("http://pki.test/two.crt", x509.Fetched.answer, derOf(&interTwo), 200)
+    reply(U_INTER, x509.Fetched.answer, derOf(&inter), 200)
+    if verify(r, store) != 0 || fetches != 2 || r.*.count != 3 { return 119 }
+    x509.forgetIssuers()
+    // The upper one missing: said of it.
+    replies[1].kind = x509.Fetched.status
+    replies[1].status = 500
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (status 500)", 2) { return 120 }
+
+    // Four fetches for a chain and no fifth: Deep 1 to Deep 4 between
+    // the server's certificate and the root are fetched; with Deep 5
+    // above them the fifth is not.
+    var deep: [6]Made = undefined
+    const urls = [6][]const u8{ "", "http://pki.test/deep1", "http://pki.test/deep2", "http://pki.test/deep3", "http://pki.test/deep4", "http://pki.test/deep5" }
+    const names = [6][]const u8{ "", "Aia Deep 1", "Aia Deep 2", "Aia Deep 3", "Aia Deep 4", "Aia Deep 5" }
+    s = spec("localhost", 30, "Aia Deep 1", 31, 50, false, urls[1])
+    if !make(&s, &deep[0]) { return 121 }
+    var level: usize = 1
+    while level <= 3 {
+        s = spec(names[level], 30 + level, names[level + 1], 31 + level, 50 + @intCast(u64, level), true, urls[level + 1])
+        if !make(&s, &deep[level]) { return 122 }
+        level += 1
+    }
+    s = spec("Aia Deep 4", 34, "Aia Root", 1, 54, true, "")
+    if !make(&s, &deep[4]) { return 123 }
+    noReplies()
+    level = 1
+    while level <= 4 {
+        reply(urls[level], x509.Fetched.answer, derOf(&deep[level]), 200)
+        level += 1
+    }
+    only(&deep[0])
+    if verify(r, store) != 0 || fetches != 4 || r.*.count != 5 || r.*.pathLength != 5 { return 124 }
+    x509.forgetIssuers()
+    s = spec("Aia Deep 4", 34, "Aia Deep 5", 35, 55, true, urls[5])
+    if !make(&s, &deep[4]) { return 125 }
+    s = spec("Aia Deep 5", 35, "Aia Root", 1, 56, true, "")
+    if !make(&s, &deep[5]) { return 126 }
+    noReplies()
+    level = 1
+    while level <= 5 {
+        reply(urls[level], x509.Fetched.answer, derOf(&deep[level]), 200)
+        level += 1
+    }
+    if !unknown(r, store, "unknown authority (Aia Deep 5); no more than 4 issuers are fetched for a chain", 4) || r.*.count != 5 { return 127 }
+    if x509.keptIssuers() != 0 { return 128 }
+
+    // Redirects: followed to http:// (each one of the fetches), not to
+    // another scheme or to a user's address, not in a circle, not past
+    // the fourth fetch.
+    noReplies()
+    reply(U_INTER, x509.Fetched.redirect, "http://pki.test/moved.crt", 302)
+    reply("http://pki.test/moved.crt", x509.Fetched.answer, derOf(&inter), 200)
+    only(&leaf)
+    if verify(r, store) != 0 || fetches != 2 { return 130 }
+    x509.forgetIssuers()
+    replies[0].bytes = "https://pki.test/inter.crt"
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address is not http://", 1) { return 131 }
+    replies[0].bytes = "http://admin:admin@pki.test/moved.crt"
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address has a user or password in it", 1) { return 132 }
+    replies[0].bytes = "file:///etc/passwd"
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address is not http://", 1) { return 133 }
+    // (A redirect that names nothing.)
+    replies[0].bytes = ""
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address cannot be used", 1) { return 134 }
+    replies[0].bytes = "http://pki.test/moved.crt"
+    replies[1].kind = x509.Fetched.redirect
+    replies[1].bytes = U_INTER
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address redirects to one asked already", 2) { return 135 }
+    replies[1].bytes = "http://pki.test/moved.crt"
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer's address redirects to one asked already", 2) { return 136 }
+    noReplies()
+    reply(U_INTER, x509.Fetched.redirect, "http://pki.test/r1", 301)
+    reply("http://pki.test/r1", x509.Fetched.redirect, "http://pki.test/r2", 301)
+    reply("http://pki.test/r2", x509.Fetched.redirect, "http://pki.test/r3", 301)
+    reply("http://pki.test/r3", x509.Fetched.redirect, "http://pki.test/r4", 301)
+    reply("http://pki.test/r4", x509.Fetched.answer, derOf(&inter), 200)
+    if !unknown(r, store, "unknown authority (Aia Inter); no more than 4 issuers are fetched for a chain", 4) { return 137 }
+    // (One redirect fewer: the fourth fetch has the issuer.)
+    replies[3].kind = x509.Fetched.answer
+    replies[3].bytes = derOf(&inter)
+    if verify(r, store) != 0 || fetches != 4 { return 138 }
+    x509.forgetIssuers()
+    // Slow ones: none begins once the chain's fetches have taken their
+    // time (each is within the fetcher's own, all four together are not
+    // to hold a handshake for as long as four).
+    fetchTakesMs = 30
+    fetchingMs = 40
+    if !unknown(r, store, "unknown authority (Aia Inter); fetching its issuers took too long", 2) { return 139 }
+    fetchTakesMs = 0
+    fetchingMs = 0
+    // An address nearer than the server's, as the fetcher finds: said.
+    noReplies()
+    reply(U_INTER, x509.Fetched.tooNear, "", 0)
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer is not fetched from pki.test (an address nearer to this machine than the server's)", 1) { return 139 }
+
+    // A certificate that names itself is asked for nothing.
+    s = spec("Aia Self", 40, "Aia Self", 40, 60, false, "http://pki.test/self.crt")
+    var selfSigned: Made = undefined
+    if !make(&s, &selfSigned) { return 140 }
+    noReplies()
+    reply("http://pki.test/self.crt", x509.Fetched.answer, derOf(&selfSigned), 200)
+    only(&selfSigned)
+    if !unknown(r, store, "unknown authority (Aia Self, self-signed)", 0) { return 141 }
+    // The issuer's name and key on a certificate that names itself: a
+    // candidate, the path goes through it and ends nowhere.
+    s = spec("Aia Inter", 2, "Aia Inter", 2, 61, true, U_INTER)
+    var selfInter: Made = undefined
+    if !make(&s, &selfInter) { return 142 }
+    noReplies()
+    reply(U_INTER, x509.Fetched.answer, derOf(&selfInter), 200)
+    only(&leaf)
+    if !unknown(r, store, "unknown authority (Aia Inter, self-signed)", 1) || r.*.pathLength != 2 { return 143 }
+    // The fetched issuer names the same address for its own: not asked
+    // again.
+    s = spec("Aia Inter", 2, "Aia Cycle", 41, 62, true, U_INTER)
+    var cycleA: Made = undefined
+    if !make(&s, &cycleA) { return 144 }
+    replies[0].bytes = derOf(&cycleA)
+    if !unknown(r, store, "unknown authority (Aia Cycle)", 1) || r.*.pathLength != 2 { return 145 }
+    // Two that name each other, at two addresses: each fetched once.
+    s = spec("Aia Inter", 2, "Aia Cycle", 41, 63, true, "http://pki.test/cycle.crt")
+    if !make(&s, &cycleA) { return 146 }
+    s = spec("Aia Cycle", 41, "Aia Inter", 2, 64, true, U_INTER)
+    var cycleB: Made = undefined
+    if !make(&s, &cycleB) { return 147 }
+    replies[0].bytes = derOf(&cycleA)
+    reply("http://pki.test/cycle.crt", x509.Fetched.answer, derOf(&cycleB), 200)
+    if !unknown(r, store, "unknown authority (Aia Inter)", 2) || r.*.pathLength != 3 || r.*.count != 3 { return 148 }
+
+    // A root that was fetched is trusted for nothing: the path through
+    // the fetched authorities ends at it, and it is no anchor.
+    s = spec("localhost", 50, "Aia Far Inter", 51, 70, false, "http://far.test/inter.crt")
+    var farLeaf: Made = undefined
+    var farInter: Made = undefined
+    var farRoot: Made = undefined
+    if !make(&s, &farLeaf) { return 150 }
+    s = spec("Aia Far Inter", 51, "Aia Far Root", 52, 71, true, "http://far.test/root.crt")
+    if !make(&s, &farInter) { return 151 }
+    s = spec("Aia Far Root", 52, "Aia Far Root", 52, 72, true, "")
+    if !make(&s, &farRoot) { return 152 }
+    noReplies()
+    reply("http://far.test/inter.crt", x509.Fetched.answer, derOf(&farInter), 200)
+    reply("http://far.test/root.crt", x509.Fetched.answer, derOf(&farRoot), 200)
+    only(&farLeaf)
+    if !unknown(r, store, "unknown authority (Aia Far Root, self-signed)", 2) || r.*.pathLength != 3 || r.*.anchor != -1 { return 153 }
+    if x509.keptIssuers() != 0 { return 154 }
+    // (Nor with no anchors at all.)
+    var bare: x509.TrustStore = undefined
+    x509.storeInit(&bare, std.heap.allocator())
+    if !unknown(r, &bare, "unknown authority (Aia Far Root, self-signed)", 2) { return 155 }
+
+    // The search's signatures are counted across the fetches. Three
+    // authorities of one name and key (Aia Loop) that all sign one
+    // another, and a fourth of that name and key issued by Aia Top 1,
+    // which is not sent: 31 signatures and no path. Aia Top 1 fetched
+    // (it names Aia Top 2): 47 more. Aia Top 2 fetched: the hundredth
+    // signature comes in the third search, which stops; a search that
+    // counted each time from nothing would have gone on to the fourth
+    // fetch.
+    var loops: [4]Made = undefined
+    var loopLeaf: Made = undefined
+    var tops: [4]Made = undefined
+    var index: usize = 0
+    while index < 3 {
+        s = spec("Aia Loop", 60, "Aia Loop", 60, 80 + @intCast(u64, index), true, "")
+        if !make(&s, &loops[index]) { return 160 }
+        index += 1
+    }
+    s = spec("Aia Loop", 60, "Aia Top 1", 61, 83, true, "http://top.test/1")
+    if !make(&s, &loops[3]) { return 161 }
+    s = spec("localhost", 69, "Aia Loop", 60, 84, false, "")
+    if !make(&s, &loopLeaf) { return 162 }
+    const topNames = [5][]const u8{ "Aia Top 1", "Aia Top 2", "Aia Top 3", "Aia Top 4", "Aia Top 5" }
+    const topUrls = [5][]const u8{ "http://top.test/1", "http://top.test/2", "http://top.test/3", "http://top.test/4", "http://top.test/5" }
+    noReplies()
+    index = 0
+    while index < 4 {
+        s = spec(topNames[index], 61 + index, topNames[index + 1], 62 + index, 90 + @intCast(u64, index), true, topUrls[index + 1])
+        if !make(&s, &tops[index]) { return 163 }
+        reply(topUrls[index], x509.Fetched.answer, derOf(&tops[index]), 200)
+        index += 1
+    }
+    only(&loopLeaf)
+    also(&loops[0])
+    also(&loops[1])
+    also(&loops[2])
+    also(&loops[3])
+    if verify(r, store) != x509.UNKNOWN_CA || !r.*.gaveUp || fetches != 2 { return 164 }
+    if !said(r, "unknown authority (Aia Top 3); the search for a path stopped after 100 signatures") { return 165 }
+    // (Without the fetches the same chain's search ends by itself.)
+    noReplies()
+    if verify(r, store) != x509.UNKNOWN_CA || r.*.gaveUp || fetches != 1 { return 166 }
+    if !said(r, "unknown authority (Aia Top 1); the issuer could not be fetched from top.test (no connection)") { return 167 }
+    return 0
+}
+
+// The issuers kept for the life of the process.
+fn kept(store: *x509.TrustStore) -> u8 {
+    const r = &run
+    fetcher = x509.IssuerFetcher.{ .context = 0, .fetch = fromTable }
+    x509.forgetIssuers()
+    noReplies()
+    reply(U_INTER, x509.Fetched.answer, derOf(&inter), 200)
+    only(&leaf)
+    if verify(r, store) != 0 || fetches != 1 || x509.keptIssuers() != 1 { return 170 }
+    // The next chain that lacks it: nothing asked of the network.
+    noReplies()
+    if verify(r, store) != 0 || fetches != 0 || r.*.count != 2 || x509.keptIssuers() != 1 { return 171 }
+    // A kept issuer is a candidate like a fetched one: with other
+    // anchors the path ends nowhere.
+    var bare: x509.TrustStore = undefined
+    x509.storeInit(&bare, std.heap.allocator())
+    if !unknown(r, &bare, "unknown authority (Aia Root)", 0) || r.*.count != 2 { return 172 }
+    // Forgotten: fetched again.
+    x509.forgetIssuers()
+    if x509.keptIssuers() != 0 { return 173 }
+    if !unknown(r, store, "unknown authority (Aia Inter); the issuer could not be fetched from pki.test (no connection)", 1) { return 174 }
+    // One state for two chains in turn (a client that shakes hands
+    // again): the second begins with the server's certificates alone,
+    // what the first fetched given back.
+    reply(U_INTER, x509.Fetched.answer, derOf(&inter), 200)
+    fetches = 0
+    x509.issuersInit(&r.*.state, std.heap.allocator(), fetcher)
+    const chain: [*]x509.Certificate = &r.*.chain
+    if !x509.parse(&r.*.chain[0], derOf(&leaf)) { return 175 }
+    r.*.count = 1
+    if x509.verifyFetching(store, chain, &r.*.count, 16, hostAsked(), MOMENT, &r.*.state) != 0 || r.*.count != 2 || fetches != 1 || r.*.state.count != 1 { return 175 }
+    r.*.count = 1
+    if x509.verifyFetching(store, chain, &r.*.count, 16, hostAsked(), MOMENT, &r.*.state) != 0 || r.*.count != 2 || fetches != 1 || r.*.state.count != 1 { return 176 }
+    x509.issuersFree(&r.*.state)
+    if r.*.state.count != 0 { return 177 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// The issuers' server: HTTP on 127.0.0.1, each connection in a child of
+// its own.
+
+var httpPort: u16 = 0
+var large: [70000]u8 = undefined
+var servedP7: Bytes = undefined
+var servedPem: Bytes = undefined
+
+fn headComplete(data: []const u8) -> bool {
+    const end = message.headEnd(data)
+    if end < data.length { return true }
+    if data.length >= 4 && data[data.length - 4] == 13 && data[data.length - 3] == 10 && data[data.length - 2] == 13 && data[data.length - 1] == 10 { return true }
+    return data.length >= 2 && data[data.length - 2] == 10 && data[data.length - 1] == 10
+}
+
+fn headerOf(head: []const u8, name: []const u8, folded: []u8, value: *[]const u8) -> bool {
+    var it = message.headerLines(head)
+    var n: []const u8 = ""
+    var v: []const u8 = ""
+    while message.nextHeader(&it, &n, &v, folded) {
+        if headers.equalsIgnoringCase(n, name) {
+            value.* = v
+            return true
+        }
+    }
+    return false
+}
+
+fn sendHead(fd: isize, status: []const u8, extra: []const u8, length: usize, withLength: bool) -> void {
+    var head: Text = undefined
+    head.length = 0
+    put(&head, "HTTP/1.1 ")
+    put(&head, status)
+    put(&head, "\r\n")
+    put(&head, extra)
+    if withLength {
+        put(&head, "Content-Length: ")
+        putNumber(&head, length)
+        put(&head, "\r\n")
+    }
+    put(&head, "\r\n")
+    _ = net.send(fd, text(&head))
+}
+
+fn sendWhole(fd: isize, kind: []const u8, body: []const u8) -> void {
+    var extra: Text = undefined
+    extra.length = 0
+    put(&extra, "Content-Type: ")
+    put(&extra, kind)
+    put(&extra, "\r\n")
+    sendHead(fd, "200 OK", text(&extra), body.length, true)
+    _ = net.send(fd, body)
+}
+
+fn sendChunk(fd: isize, bytes: []const u8) -> void {
+    const digits = "0123456789abcdef"
+    var line: Text = undefined
+    line.length = 0
+    var hex: [8]u8 = undefined
+    var count: usize = 0
+    var v = bytes.length
+    while true {
+        hex[7 - count] = digits[v % 16]
+        count += 1
+        v = v / 16
+        if v == 0 { break }
+    }
+    put(&line, hex[8 - count..8])
+    put(&line, "\r\n")
+    _ = net.send(fd, text(&line))
+    _ = net.send(fd, bytes)
+    _ = net.send(fd, "\r\n")
+}
+
+fn milliseconds(count: usize) -> void {
+    _ = std.time.sleepNanoseconds(count * 1000000)
+}
+
+fn serveIssuer(fd: isize) -> void {
+    var buffer: [4096]u8 = undefined
+    var held: usize = 0
+    while !headComplete(buffer[0..held]) {
+        if held >= 4096 { return }
+        const got = net.receive(fd, unsafe { @ptrCast([*]u8, &buffer) + held }, 4096 - held)
+        if got <= 0 { return }
+        held += @intCast(usize, got)
+    }
+    const head = buffer[0..message.headEnd(buffer[0..held])]
+    var line: message.RequestLine = undefined
+    if !message.parseRequestLine(head, &line) { return }
+    // What the fetcher has to send, and what it must not.
+    var folded: [1024]u8 = undefined
+    var value: []const u8 = ""
+    var wanted: Text = undefined
+    wanted.length = 0
+    put(&wanted, "127.0.0.1:")
+    putNumber(&wanted, @intCast(usize, httpPort))
+    var good = same(line.method, "GET")
+    if !headerOf(head, "Host", folded[0..1024], &value) || !same(value, text(&wanted)) { good = false }
+    if !headerOf(head, "Connection", folded[0..1024], &value) || !same(value, "close") { good = false }
+    if !headerOf(head, "Accept", folded[0..1024], &value) || !contains(value, "application/pkix-cert") { good = false }
+    if headerOf(head, "Cookie", folded[0..1024], &value) || headerOf(head, "Authorization", folded[0..1024], &value) { good = false }
+    if !good {
+        sendHead(fd, "400 Bad Request", "", 0, true)
+        return
+    }
+    const target = line.target
+    if same(target, "/inter.crt") || same(target, "/inter.crt?x=1") {
+        sendWhole(fd, "application/pkix-cert", derOf(&inter))
+    } else if same(target, "/p7") {
+        sendWhole(fd, "application/pkcs7-mime", bytesOf(&servedP7))
+    } else if same(target, "/pem") {
+        sendWhole(fd, "application/x-pem-file", bytesOf(&servedPem))
+    } else if same(target, "/wrong") {
+        sendWhole(fd, "application/pkix-cert", derOf(&other))
+    } else if same(target, "/chunked") {
+        sendHead(fd, "200 OK", "Transfer-Encoding: chunked\r\n", 0, false)
+        sendChunk(fd, derOf(&inter)[0..100])
+        milliseconds(30)
+        sendChunk(fd, derOf(&inter)[100..inter.length])
+        _ = net.send(fd, "0\r\n\r\n")
+    } else if same(target, "/eof") {
+        _ = net.send(fd, "HTTP/1.0 200 OK\r\n\r\n")
+        _ = net.send(fd, derOf(&inter))
+    } else if same(target, "/missing") {
+        sendHead(fd, "404 Not Found", "", 9, true)
+        _ = net.send(fd, "not found")
+    } else if same(target, "/large") {
+        sendHead(fd, "200 OK", "", 70000, true)
+        _ = net.send(fd, large[0..70000])
+    } else if same(target, "/large-chunked") {
+        sendHead(fd, "200 OK", "Transfer-Encoding: chunked\r\n", 0, false)
+        var done: usize = 0
+        while done < 70000 {
+            sendChunk(fd, large[done .. done + 7000])
+            done += 7000
+        }
+        _ = net.send(fd, "0\r\n\r\n")
+    } else if same(target, "/large-eof") {
+        _ = net.send(fd, "HTTP/1.0 200 OK\r\n\r\n")
+        _ = net.send(fd, large[0..70000])
+    } else if same(target, "/edge") {
+        // (As much as is taken, to the byte.)
+        sendHead(fd, "200 OK", "", 65536, true)
+        _ = net.send(fd, large[0..65536])
+    } else if same(target, "/slow") {
+        milliseconds(1500)
+        sendWhole(fd, "application/pkix-cert", derOf(&inter))
+    } else if same(target, "/drip") {
+        sendHead(fd, "200 OK", "", inter.length, true)
+        var done: usize = 0
+        while done < 30 {
+            if !net.send(fd, derOf(&inter)[done .. done + 1]) { return }
+            milliseconds(100)
+            done += 1
+        }
+    } else if same(target, "/short") {
+        sendHead(fd, "200 OK", "", 500, true)
+        _ = net.send(fd, large[0..100])
+    } else if same(target, "/garbage") {
+        _ = net.send(fd, "SSH-2.0-OpenSSH_9.6\r\n\r\n")
+    } else if same(target, "/redirect") {
+        sendHead(fd, "302 Found", "Location: /inter.crt?x=1\r\n", 0, true)
+    } else if same(target, "/redirect-far") {
+        sendHead(fd, "301 Moved Permanently", "Location: https://elsewhere.test/inter.crt\r\n", 0, true)
+    } else if same(target, "/redirect-nowhere") {
+        sendHead(fd, "302 Found", "", 0, true)
+    } else if same(target, "/circle") {
+        sendHead(fd, "307 Temporary Redirect", "Location: /circle\r\n", 0, true)
+    } else {
+        sendHead(fd, "404 Not Found", "", 0, true)
+    }
+}
+
+fn issuerLoop(listener: isize) -> void {
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return }
+        const child = process.fork()
+        if child == 0 {
+            net.close(listener)
+            serveIssuer(fd)
+            net.close(fd)
+            std.linux.exitGroup(0)
+        }
+        net.close(fd)
+        // (The children that are done.)
+        var status: usize = 0
+        while process.waitProcess(-1, &status, 1) > 0 { status = 0 }
+    }
+}
+
+var urlText: Text = undefined
+
+fn local(path: []const u8) -> []const u8 {
+    urlText.length = 0
+    put(&urlText, "http://127.0.0.1:")
+    putNumber(&urlText, @intCast(usize, httpPort))
+    put(&urlText, path)
+    return text(&urlText)
+}
+
+var answerBytes: [65536]u8 = undefined
+
+// std.http.issuers asked for `path` of the test's server.
+fn fetchPath(f: *issuers.Fetcher, path: []const u8, answer: *x509.FetchAnswer) -> x509.Fetched {
+    const into: [*]u8 = &answerBytes
+    answer.* = x509.FetchAnswer.{ .bytes = into, .room = 65536, .length = 0, .status = 0 }
+    return issuers.fetch(@intFromPtr(f), local(path), answer)
+}
+
+fn overHttp(store: *x509.TrustStore, deadPort: u16) -> u8 {
+    var f: issuers.Fetcher = undefined
+    issuers.init(&f)
+    if f.timeoutMs != issuers.TIMEOUT_MS || f.server != issuers.Reach.public { return 180 }
+    // (The servers here are on this machine, and so are their issuers.)
+    f.server = issuers.Reach.machine
+    f.timeoutMs = 3000
+    var answer: x509.FetchAnswer = undefined
+    // The answer with its length, in chunks, to the connection's end.
+    if fetchPath(&f, "/inter.crt", &answer) != x509.Fetched.answer || answer.status != 200 || !same(answerBytes[0..answer.length], derOf(&inter)) { return 181 }
+    if fetchPath(&f, "/chunked", &answer) != x509.Fetched.answer || !same(answerBytes[0..answer.length], derOf(&inter)) { return 182 }
+    if fetchPath(&f, "/eof", &answer) != x509.Fetched.answer || !same(answerBytes[0..answer.length], derOf(&inter)) { return 183 }
+    if fetchPath(&f, "/p7", &answer) != x509.Fetched.answer || !same(answerBytes[0..answer.length], bytesOf(&servedP7)) { return 184 }
+    // Missing; too large, said by its length (and not read), in chunks,
+    // to the end; exactly as much as is taken.
+    if fetchPath(&f, "/missing", &answer) != x509.Fetched.status || answer.status != 404 || answer.length != 0 { return 185 }
+    if fetchPath(&f, "/large", &answer) != x509.Fetched.tooLarge || answer.length != 0 { return 186 }
+    if fetchPath(&f, "/large-chunked", &answer) != x509.Fetched.tooLarge || answer.length != 0 { return 187 }
+    if fetchPath(&f, "/large-eof", &answer) != x509.Fetched.tooLarge || answer.length != 0 { return 188 }
+    if fetchPath(&f, "/edge", &answer) != x509.Fetched.answer || answer.length != 65536 { return 189 }
+    // Cut short, no HTTP, nobody listening.
+    if fetchPath(&f, "/short", &answer) != x509.Fetched.noAnswer { return 190 }
+    if fetchPath(&f, "/garbage", &answer) != x509.Fetched.noAnswer { return 191 }
+    var dead: Text = undefined
+    dead.length = 0
+    put(&dead, "http://127.0.0.1:")
+    putNumber(&dead, @intCast(usize, deadPort))
+    put(&dead, "/inter.crt")
+    const into: [*]u8 = &answerBytes
+    answer = x509.FetchAnswer.{ .bytes = into, .room = 65536, .length = 0, .status = 0 }
+    if issuers.fetch(@intFromPtr(&f), text(&dead), &answer) != x509.Fetched.noConnection { return 192 }
+    // Redirects are handed back whole, not followed.
+    if fetchPath(&f, "/redirect", &answer) != x509.Fetched.redirect || answer.status != 302 { return 193 }
+    var whole: Text = undefined
+    whole.length = 0
+    put(&whole, "http://127.0.0.1:")
+    putNumber(&whole, @intCast(usize, httpPort))
+    put(&whole, "/inter.crt?x=1")
+    if !same(answerBytes[0..answer.length], text(&whole)) { return 194 }
+    if fetchPath(&f, "/redirect-far", &answer) != x509.Fetched.redirect || !same(answerBytes[0..answer.length], "https://elsewhere.test/inter.crt") { return 195 }
+    if fetchPath(&f, "/redirect-nowhere", &answer) != x509.Fetched.status || answer.status != 302 { return 196 }
+    // What it does not fetch, whoever asks.
+    answer = x509.FetchAnswer.{ .bytes = into, .room = 65536, .length = 0, .status = 0 }
+    if issuers.fetch(0, "https://127.0.0.1/inter.crt", &answer) != x509.Fetched.refused { return 197 }
+    if issuers.fetch(0, "http://user:secret@127.0.0.1/inter.crt", &answer) != x509.Fetched.refused { return 198 }
+    if issuers.fetch(0, "http://127.0.0.1:0/inter.crt", &answer) != x509.Fetched.refused { return 199 }
+    if issuers.fetch(0, "http://127.0.0.1/a b", &answer) != x509.Fetched.refused { return 200 }
+    // Slow, and dripping byte by byte: given up when the time is over,
+    // not when the server is done.
+    f.timeoutMs = 400
+    var started = std.time.milliseconds()
+    if fetchPath(&f, "/slow", &answer) != x509.Fetched.timeout || answer.length != 0 { return 201 }
+    if std.time.milliseconds() - started > 1200 { return 202 }
+    started = std.time.milliseconds()
+    if fetchPath(&f, "/drip", &answer) != x509.Fetched.timeout || answer.length != 0 { return 203 }
+    if std.time.milliseconds() - started > 1200 { return 204 }
+    f.timeoutMs = 3000
+
+    // verifyFetching through it: the server's certificate names the
+    // test's server for its issuer.
+    const r = &run
+    fetcher = issuers.fetcherOf(&f)
+    x509.forgetIssuers()
+    var from: Text = undefined
+    from.length = 0
+    put(&from, "127.0.0.1:")
+    putNumber(&from, @intCast(usize, httpPort))
+    var expected: Text = undefined
+    only(leafWith(local("/inter.crt"), ""))
+    if verify(r, store) != 0 || r.*.count != 2 || x509.keptIssuers() != 1 { return 210 }
+    x509.forgetIssuers()
+    only(leafWith(local("/p7"), ""))
+    if verify(r, store) != 0 { return 211 }
+    x509.forgetIssuers()
+    only(leafWith(local("/pem"), ""))
+    if verify(r, store) != 0 { return 212 }
+    x509.forgetIssuers()
+    only(leafWith(local("/redirect"), ""))
+    if verify(r, store) != 0 { return 213 }
+    x509.forgetIssuers()
+    only(leafWith(local("/missing"), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the issuer could not be fetched from ")
+    put(&expected, text(&from))
+    put(&expected, " (status 404)")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 214 }
+    only(leafWith(local("/large"), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the issuer could not be fetched from ")
+    put(&expected, text(&from))
+    put(&expected, " (more than 64 KiB)")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 215 }
+    only(leafWith(local("/wrong"), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the certificate fetched from ")
+    put(&expected, text(&from))
+    put(&expected, " is not the issuer")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 216 }
+    only(leafWith(local("/garbage"), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the issuer could not be fetched from ")
+    put(&expected, text(&from))
+    put(&expected, " (no answer that is HTTP)")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 217 }
+    only(leafWith(local("/circle"), ""))
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, "unknown authority (Aia Inter); the issuer's address redirects to one asked already") { return 218 }
+    only(leafWith(local("/redirect-far"), ""))
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, "unknown authority (Aia Inter); the issuer's address is not http://") { return 219 }
+    f.timeoutMs = 400
+    only(leafWith(local("/slow"), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the issuer could not be fetched from ")
+    put(&expected, text(&from))
+    put(&expected, " (no answer in time)")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 220 }
+    only(leafWith(text(&dead), ""))
+    expected.length = 0
+    put(&expected, "unknown authority (Aia Inter); the issuer could not be fetched from 127.0.0.1:")
+    putNumber(&expected, @intCast(usize, deadPort))
+    put(&expected, " (no connection)")
+    if verify(r, store) != x509.UNKNOWN_CA || !said(r, text(&expected)) { return 221 }
+    if x509.keptIssuers() != 0 { return 222 }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// A TLS server that sends its own certificate and nothing more.
+
+fn serveTls(fd: isize, chain: [*]const tls_server.Certificate, seed: [*]const u8) -> void {
+    var server: tls_server.Server = undefined
+    if !tls_server.accept(&server, fd, chain, 1, seed) { return }
+    var buffer: [4096]u8 = undefined
+    var held: usize = 0
+    while !headComplete(buffer[0..held]) {
+        if held >= 4096 { return }
+        const got = tls_server.receive(&server, unsafe { @ptrCast([*]u8, &buffer) + held }, 4096 - held)
+        if got <= 0 { return }
+        held += @intCast(usize, got)
+    }
+    _ = tls_server.send(&server, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+    tls_server.close(&server)
+}
+
+fn tlsLoop(listener: isize, chain: [*]const tls_server.Certificate, seed: [*]const u8) -> void {
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return }
+        serveTls(fd, chain, seed)
+        net.close(fd)
+    }
+}
+
+fn httpsUrl(out: *Text, port: u16) -> []const u8 {
+    out.*.length = 0
+    put(out, "https://localhost:")
+    putNumber(out, @intCast(usize, port))
+    put(out, "/")
+    return text(out)
+}
+
+fn overTls(store: *x509.TrustStore, goodPort: u16, missingPort: u16) -> u8 {
+    var url: Text = undefined
+    var reason: [256]u8 = undefined
+    var response: client.Response = undefined
+    x509.forgetIssuers()
+    // As a session is: the issuer fetched, the request answered.
+    var session: client.Session = undefined
+    client.init(&session, std.heap.allocator())
+    client.setTrustStore(&session, store)
+    session.timeoutMs = 10000
+    if !session.fetchIssuers { return 230 }
+    if client.get(&session, httpsUrl(&url, goodPort), &response) != client.Error.none { return 231 }
+    if response.status != 200 || !same(client.body(&response), "hello") { return 232 }
+    client.freeResponse(&session, &response)
+    if x509.keptIssuers() != 1 { return 233 }
+    client.deinit(&session)
+    x509.forgetIssuers()
+    // Turned off: an unknown authority, as before.
+    var plain: client.Session = undefined
+    client.init(&plain, std.heap.allocator())
+    client.setTrustStore(&plain, store)
+    plain.timeoutMs = 10000
+    plain.fetchIssuers = false
+    if client.get(&plain, httpsUrl(&url, goodPort), &response) != client.Error.tls { return 234 }
+    var length = client.tlsReason(&plain, unsafe { @ptrCast([*]u8, &reason) }, 256)
+    if !same(reason[0..length], "certificate: unknown authority (Aia Inter)") || (plain.certificateFlags & x509.UNKNOWN_CA) == 0 { return 235 }
+    client.deinit(&plain)
+    // The issuer missing where the certificate names it: said.
+    var missing: client.Session = undefined
+    client.init(&missing, std.heap.allocator())
+    client.setTrustStore(&missing, store)
+    missing.timeoutMs = 10000
+    if client.get(&missing, httpsUrl(&url, missingPort), &response) != client.Error.tls { return 236 }
+    length = client.tlsReason(&missing, unsafe { @ptrCast([*]u8, &reason) }, 256)
+    var expected: Text = undefined
+    expected.length = 0
+    put(&expected, "certificate: unknown authority (Aia Inter); the issuer could not be fetched from 127.0.0.1:")
+    putNumber(&expected, @intCast(usize, httpPort))
+    put(&expected, " (status 404)")
+    if !same(reason[0..length], text(&expected)) { return 237 }
+    client.deinit(&missing)
+    // A session that takes any chain asks for no issuer.
+    var careless: client.Session = undefined
+    client.init(&careless, std.heap.allocator())
+    client.setTrustStore(&careless, store)
+    careless.timeoutMs = 10000
+    careless.insecure = true
+    if client.get(&careless, httpsUrl(&url, goodPort), &response) != client.Error.none { return 238 }
+    client.freeResponse(&careless, &response)
+    if x509.keptIssuers() != 0 { return 239 }
+    client.deinit(&careless)
+    return 0
+}
+
+pub fn main() -> u8 {
+    var s = spec("Aia Root", 1, "Aia Root", 1, 1, true, "")
+    if !make(&s, &root) { return 1 }
+    s = spec("Aia Inter", 2, "Aia Root", 1, 2, true, "")
+    if !make(&s, &inter) { return 2 }
+    s = spec("localhost", 3, "Aia Inter", 2, 3, false, U_INTER)
+    if !make(&s, &leaf) { return 3 }
+    s = spec("Aia Other", 9, "Aia Other", 9, 4, true, "")
+    if !make(&s, &other) { return 4 }
+    var store: x509.TrustStore = undefined
+    x509.storeInit(&store, std.heap.allocator())
+    if !x509.storeAddDer(&store, derOf(&root)) { return 5 }
+
+    var failed = reading()
+    if failed != 0 { return failed }
+    failed = rules(&store)
+    if failed != 0 { return failed }
+    failed = bounds(&store)
+    if failed != 0 { return failed }
+    failed = kept(&store)
+    if failed != 0 { return failed }
+
+    // The servers: the issuers' (HTTP), and two of TLS that send only
+    // their own certificate, which names the issuers' server: one where
+    // the issuer is, one where it is missing.
+    var index: usize = 0
+    while index < 70000 {
+        large[index] = 48
+        index += 1
+    }
+    if !bundle(derOf(&other), derOf(&inter), &servedP7) { return 6 }
+    servedPem.length = 0
+    pemAdd("CERTIFICATE", derOf(&inter), &servedPem)
+    const any = net.ipv4(127, 0, 0, 1, 0)
+    const httpListener = net.listen(&any, 16)
+    const goodListener = net.listen(&any, 16)
+    const missingListener = net.listen(&any, 16)
+    const deadListener = net.listen(&any, 1)
+    if httpListener < 0 || goodListener < 0 || missingListener < 0 || deadListener < 0 { return 7 }
+    var bound: net.Address = undefined
+    if !net.localAddress(httpListener, &bound) { return 8 }
+    httpPort = bound.port
+    if !net.localAddress(goodListener, &bound) { return 8 }
+    const goodPort = bound.port
+    if !net.localAddress(missingListener, &bound) { return 8 }
+    const missingPort = bound.port
+    // (A port nobody listens at: one that was bound a moment ago.)
+    if !net.localAddress(deadListener, &bound) { return 8 }
+    const deadPort = bound.port
+    net.close(deadListener)
+
+    var goodLeaf: Made = undefined
+    var missingLeaf: Made = undefined
+    s = spec("localhost", 3, "Aia Inter", 2, 5, false, local("/inter.crt"))
+    if !make(&s, &goodLeaf) { return 9 }
+    s = spec("localhost", 3, "Aia Inter", 2, 6, false, local("/missing"))
+    if !make(&s, &missingLeaf) { return 9 }
+    var goodChain: [1]tls_server.Certificate = undefined
+    var missingChain: [1]tls_server.Certificate = undefined
+    goodChain[0] = tls_server.Certificate.{ .der = &goodLeaf.der, .length = goodLeaf.length }
+    missingChain[0] = tls_server.Certificate.{ .der = &missingLeaf.der, .length = missingLeaf.length }
+    var leafSeed: [32]u8 = undefined
+    seedOf(3, &leafSeed)
+
+    const http = process.fork()
+    if http < 0 { return 10 }
+    if http == 0 {
+        net.close(goodListener)
+        net.close(missingListener)
+        issuerLoop(httpListener)
+        std.linux.exitGroup(0)
+    }
+    const good = process.fork()
+    if good < 0 {
+        _ = process.kill(http, 9)
+        return 10
+    }
+    if good == 0 {
+        net.close(httpListener)
+        net.close(missingListener)
+        tlsLoop(goodListener, &goodChain, &leafSeed)
+        std.linux.exitGroup(0)
+    }
+    const missing = process.fork()
+    if missing < 0 {
+        _ = process.kill(http, 9)
+        _ = process.kill(good, 9)
+        return 10
+    }
+    if missing == 0 {
+        net.close(httpListener)
+        net.close(goodListener)
+        tlsLoop(missingListener, &missingChain, &leafSeed)
+        std.linux.exitGroup(0)
+    }
+    net.close(httpListener)
+    net.close(goodListener)
+    net.close(missingListener)
+    failed = overHttp(&store, deadPort)
+    if failed == 0 { failed = overTls(&store, goodPort, missingPort) }
+    _ = process.kill(http, 9)
+    _ = process.kill(good, 9)
+    _ = process.kill(missing, 9)
+    var status: usize = 0
+    _ = process.waitProcess(http, &status, 0)
+    _ = process.waitProcess(good, &status, 0)
+    _ = process.waitProcess(missing, &status, 0)
+    if failed != 0 { return failed }
+    return 13
+}

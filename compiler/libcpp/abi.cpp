@@ -41,3 +41,32 @@ extern "C" void __mlxcc_guard_release(unsigned long *guard) {
     __atomic_store_n((unsigned char *)guard, (unsigned char)1, __ATOMIC_RELEASE);
     __atomic_store_n(guard + 1, 0UL, __ATOMIC_RELEASE);
 }
+
+// std::atomic<T> of a T the builtins do not take (a class object of 3,
+// 5 to 7, or more than 8 bytes; include/c++/atomic): its accesses are
+// made under one of these locks, picked by the object's address.
+static int atomicLocks[64];
+
+static int *atomicLockOf(const volatile void *object) {
+    unsigned long at = (unsigned long)object;
+    return &atomicLocks[(at >> 4 ^ at >> 10) & 63];
+}
+
+// A thread_local object's destruction when its thread ends: the C
+// library's list. (The compiler names no shared object, `dso` 0: an
+// address in the one that asks, which glibc keeps loaded meanwhile.)
+extern "C" int __cxa_thread_atexit_impl(void (*destroy)(void *), void *object, void *dso);
+extern "C" int __cxa_thread_atexit(void (*destroy)(void *), void *object, void *dso) noexcept {
+    return __cxa_thread_atexit_impl(destroy, object, dso ? dso : reinterpret_cast<void *>(destroy));
+}
+
+extern "C" void __mlxcc_atomic_lock(const volatile void *object) noexcept {
+    int *lock = atomicLockOf(object);
+    while (__atomic_exchange_n(lock, 1, __ATOMIC_ACQUIRE)) {
+        while (__atomic_load_n(lock, __ATOMIC_RELAXED)) sched_yield();
+    }
+}
+
+extern "C" void __mlxcc_atomic_unlock(const volatile void *object) noexcept {
+    __atomic_store_n(atomicLockOf(object), 0, __ATOMIC_RELEASE);
+}

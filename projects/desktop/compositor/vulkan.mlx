@@ -73,6 +73,11 @@ const Surface = state.Surface
 const Pool = state.Pool
 const Buffer = state.Buffer
 
+// The glyphs of the titles one frame draws at the most (a title is
+// TITLE_LONGEST of them at the most: compositor.run): 64 windows' titles.
+const TITLE_GLYPHS: u32 = 4096
+const TITLE_LONGEST: usize = 64
+
 pub const Renderer = struct {
     context: *gpu.Context
     blit: *gpu.Kernel
@@ -177,8 +182,18 @@ pub const Renderer = struct {
     hasShrink: bool
     shrink: *gpu.Kernel
     warpScratch: *gpu.Buffer
+    // The flat picture the scratch buffer holds (drawFlat): whose it is
+    // (the toplevel's address; 0: nobody's, nothing in there is used
+    // again), a number made of all it was drawn from (flatMark), and the
+    // column of the output its prism line was drawn at.
+    flatWindow: usize
+    flatMark: u64
+    flatColumn: i32
     warpGrid: *gpu.Buffer
     warpSlot: usize
+    // The window each slot of the frame is of: a window that lies in more
+    // than one part of a frame has one slot.
+    warpOf: [16]usize
     // What blits draw into: the frame, or the scratch buffer (its size,
     // and where its top-left lies on the output).
     targetWidth: u32
@@ -291,6 +306,8 @@ fn fillStatic(compositor: *Compositor, renderer: *Renderer) -> void {
     land(compositor, renderer)
     renderer.*.flightTaking = false
     renderer.*.staticStale = true
+    // (And another look is another flat picture.)
+    renderer.*.flatWindow = 0
     const width = compositor.*.width
     const height = compositor.*.height
     var pixels: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.background.*.address) }
@@ -527,6 +544,7 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     // Wobbly windows: without the kernel or memory they are drawn flat.
     renderer.*.hasWarp = false
     renderer.*.warpSlot = 0
+    renderer.*.flatWindow = 0
     var warp_code: [*]u32 = undefined
     const warp_words = shaders.buildWarpWords(allocator, &warp_code)
     if warp_words != 0 && gpu.createKernel(context, renderer.*.warp, warp_code, warp_words, 3, shaders.WARP_WORDS) {
@@ -545,7 +563,7 @@ pub fn open(compositor: *Compositor, arguments: [][*]const u8, output: ?*kms.Out
     renderer.*.hasText = false
     if compositor.*.hasText {
         unsafe { renderer.*.text = @ptrFromInt(*text_module.Text, record(compositor, @sizeOf(text_module.Text))) }
-        renderer.*.hasText = text_module.init(context, renderer.*.text, compositor.*.atlas, 1024)
+        renderer.*.hasText = text_module.init(context, renderer.*.text, compositor.*.atlas, TITLE_GLYPHS)
     }
 
     compositor.*.renderer = @intFromPtr(renderer)
@@ -956,7 +974,7 @@ fn presentPart(renderer: *Renderer, part: ui.Rect) -> void {
     unsafe {
         if !gpu.dispatch(renderer.*.context, renderer.*.present, &buffers, &push, gpu.groups(@intCast(u32, part.width), shaders.GROUP_SIZE), gpu.groups(@intCast(u32, part.height), shaders.GROUP_SIZE)) { renderer.*.failed = true }
     }
-    renderer.*.wrote = @intCast(usize, part.width) * @intCast(usize, part.height) * 4
+    renderer.*.wrote += @intCast(usize, part.width) * @intCast(usize, part.height) * 4
 }
 
 // The last frame composed (slot 0, in device memory), all of it, copied
@@ -1247,6 +1265,9 @@ fn upload(compositor: *Compositor, renderer: *Renderer, surface: *Surface, buffe
     }
     if surface.*.stagingSerial != surface.*.contentSerial {
         const started = state.microseconds()
+        // (A client's buffer copied for the card: the perf line's
+        // "buffers ... uploaded".)
+        compositor.*.buffersUploaded +%= 1
         // What changed since the copy was made (all of it for a new one).
         var area = ui.rect(0, 0, @intCast(i32, width), @intCast(i32, height))
         if surface.*.stagingSerial != 0 { area = ui.intersect(area, surface.*.uploadDamage) }
@@ -1370,10 +1391,13 @@ fn within(outer: ui.Rect, inner: ui.Rect) -> bool {
 // (Surface.barCard): a frame that draws all of the piece that is on the
 // output copies it there, and while the scene says that drawing it now
 // would give the same (scene.barKept: the same piece, focus, button under
-// the pointer and title, and nothing behind it changed) a frame draws its
-// part of the piece from there, one dispatch. The buttons and the title
-// are drawn inside the piece (a window narrower than they are shows what
-// fits), so every bar is kept.
+// the pointer, and nothing behind it changed) a frame draws its part of
+// the piece from there, one dispatch. The buttons and the title are drawn
+// inside the piece (a window narrower than they are shows what fits), so
+// every bar is kept. The title is not in what is kept: it is drawn over
+// the bar in every frame that shows any of its text, one more dispatch,
+// so another title or another number in it (the frames-per-second
+// counter, scene.damageTitle) draws the text again and nothing else.
 //
 // The frame's three thin pieces are kept the same way, behind the bar's
 // piece in that buffer: a frame that draws all of one that is on the
@@ -1451,6 +1475,7 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surfac
         index += 1
     }
     renderer.*.maskFlags = 0
+    const inside = ui.intersect(clip, bar)
     if !kept {
         if focused && scene.titleHeight(surface) > 0 {
             // The prism line: the gradient row from the bar's column on,
@@ -1468,13 +1493,11 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surfac
         // draws them (a window narrower than its buttons draws nothing
         // outside its own bounds): what is kept of such a bar is the bar
         // as it is shown.
-        const inside = ui.intersect(clip, bar)
         renderer.*.clip = ui.rect(inside.x, inside.y, inside.width, inside.height)
         drawTitleButtons(compositor, renderer, surface, focused)
-        drawTitle(compositor, renderer, surface, focused)
         renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
         // Kept, when this frame drew all of the piece that is on the
-        // output.
+        // output, before the title is drawn over it.
         if keeps && !renderer.*.failed && !outside && within(clip, on_output) {
             const own = barBuffer(compositor, renderer, surface, pixels * 4)
             if own != 0 {
@@ -1484,6 +1507,9 @@ fn drawDecoration(compositor: *Compositor, renderer: *Renderer, surface: *Surfac
             }
         }
     }
+    renderer.*.clip = ui.rect(inside.x, inside.y, inside.width, inside.height)
+    drawTitle(compositor, renderer, surface, focused)
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
     // The thin pieces drawn whole, into the same buffer (which a bar that
     // is kept has: no piece is kept without its bar).
     if made == 0 || !keeps || renderer.*.failed || !scene.barKept(compositor, surface) || surface.*.barCardSize < pixels * 4 { return }
@@ -1533,13 +1559,17 @@ fn drawTitleButtons(compositor: *Compositor, renderer: *Renderer, surface: *cons
     }
 }
 
-fn drawTitle(compositor: *Compositor, renderer: *Renderer, surface: *const Surface, focused: bool) -> void {
+fn drawTitle(compositor: *Compositor, renderer: *Renderer, surface: *Surface, focused: bool) -> void {
     if scene.titleHeight(surface) == 0 { return }
     if !renderer.*.hasText || renderer.*.failed { return }
     // (As the processor's drawTitle: not laid out for a frame that draws
     // nothing of the bar.)
     if ui.isEmpty(ui.intersect(ui.rect(scene.titleX(surface), scene.titleY(surface), scene.titleWidth(surface), scene.TITLE_HEIGHT), renderer.*.clip)) { return }
-    if !scene.layoutTitle(compositor, surface) { return }
+    if !scene.layoutTitle(compositor, surface) {
+        scene.titleGone(surface)
+        return
+    }
+    scene.titleLaid(compositor, surface)
     const width = renderer.*.targetWidth
     const height = renderer.*.targetHeight
     if !text_module.drawStrided(renderer.*.context, renderer.*.text, compositor.*.atlas, compositor.*.run, renderer.*.target, width, height, renderer.*.stride, renderer.*.offset, scene.titleTextX(surface) - renderer.*.originX, scene.titleTextY(surface) - renderer.*.originY, scene.titleInk(compositor, focused), clipInTarget(renderer)) {
@@ -1565,15 +1595,21 @@ fn drawSurface(compositor: *Compositor, renderer: *Renderer, surface: *Surface, 
     // or copied for it now (the frame that draws it next does that).
     if ui.isEmpty(ui.intersect(shownRect(renderer, surface, x, y), renderer.*.clip)) { return }
     const opaque = buffer.*.format == @intFromEnum(wl.wl_shm.Format.xrgb8888)
+    // (A client's memory the card takes in now, which it shows as it is
+    // from here on: the perf line's "buffers imported". A client that
+    // makes its memory anew for every frame has one a frame.)
+    const had = pool.*.imported
     if pool.*.tiled {
         // Only the GPU can read it: copied into rows first.
         if !importPool(renderer, pool) || renderer.*.failed { return }
+        if !had { compositor.*.buffersImported +%= 1 }
         const image = pool.*.gpuImage
         gpu.copyImage(renderer.*.context, &image, pool.*.gpuBuffer.buffer)
         show(compositor, renderer, surface, pool.*.gpuBuffer.buffer, 0, @intCast(u32, pool.*.width), x, y, opaque, true)
         return
     }
     if importPool(renderer, pool) {
+        if !had { compositor.*.buffersImported +%= 1 }
         show(compositor, renderer, surface, pool.*.gpuBuffer.buffer, @intCast(u32, buffer.*.offset / 4), @intCast(u32, buffer.*.stride / 4), x, y, opaque, false)
         return
     }
@@ -1889,10 +1925,134 @@ fn drawWindow(compositor: *Compositor, renderer: *Renderer, address: usize, focu
     renderer.*.maskFlags = 0
 }
 
+// One more number into a mark.
+fn marked(sum: u64, value: i64) -> u64 { return (sum ^ @bitCast(u64, value)) *% 1099511628211 }
+
+fn markShape(sum: u64, shape: *const scene.Shape, rest: ui.Rect) -> u64 {
+    var mark = marked(sum, @intCast(i64, shape.*.x - rest.x))
+    mark = marked(mark, @intCast(i64, shape.*.y - rest.y))
+    mark = marked(mark, @intCast(i64, shape.*.width))
+    mark = marked(mark, @intCast(i64, shape.*.height))
+    mark = marked(mark, @intCast(i64, shape.*.top))
+    return marked(mark, @intCast(i64, shape.*.bottom))
+}
+
+// What drawTree draws of a surface and its subsurfaces, into the mark:
+// where each lies in the window, the buffer it shows with the commit that
+// brought it, and its viewport. False when one shows a buffer in the
+// GPU's own layout, whose pixels are taken anew for every frame.
+fn markTree(sum: *u64, address: usize, rest: ui.Rect, depth: usize) -> bool {
+    const surface = state.surfaceAt(address)
+    var mark = marked(sum.*, @bitCast(i64, address))
+    mark = marked(mark, @intCast(i64, surface.*.belowCount))
+    mark = marked(mark, @intCast(i64, surface.*.children.length))
+    if surface.*.hasContent && surface.*.current != 0 {
+        const buffer: *const Buffer = unsafe { @ptrFromInt(*const Buffer, surface.*.current) }
+        if buffer.*.pool.*.tiled { return false }
+        const crop = state.viewCrop(surface)
+        mark = marked(mark, @bitCast(i64, surface.*.current))
+        mark = marked(mark, @bitCast(i64, surface.*.contentSerial))
+        mark = marked(mark, @intCast(i64, scene.originX(surface) - rest.x))
+        mark = marked(mark, @intCast(i64, scene.originY(surface) - rest.y))
+        mark = marked(mark, @intCast(i64, surface.*.bufferWidth))
+        mark = marked(mark, @intCast(i64, surface.*.bufferHeight))
+        mark = marked(mark, @intCast(i64, surface.*.viewWidth))
+        mark = marked(mark, @intCast(i64, surface.*.viewHeight))
+        mark = marked(mark, @intCast(i64, crop.x))
+        mark = marked(mark, @intCast(i64, crop.y))
+        mark = marked(mark, @intCast(i64, crop.width))
+        mark = marked(mark, @intCast(i64, crop.height))
+    }
+    sum.* = mark
+    var index: usize = 0
+    while index < surface.*.children.length && depth < 16 {
+        if !markTree(sum, state.listAt(surface.*.children, index), rest, depth + 1) { return false }
+        index += 1
+    }
+    return true
+}
+
+// A number that is another when what drawWindow draws of the toplevel is,
+// but for where on the output it lies: the window's size and shape, the
+// frame's state (the focus, the button under the pointer, maximized), the
+// title and its numbers, the look the palette does not hold (fillStatic
+// forgets the picture for the rest), and every surface of its tree. 0:
+// the picture is not to be used again.
+fn flatMark(compositor: *Compositor, address: usize, focused: bool, rest: ui.Rect) -> u64 {
+    const surface = state.surfaceAt(address)
+    var mark: u64 = 1469598103934665603
+    mark = marked(mark, @intCast(i64, rest.width))
+    mark = marked(mark, @intCast(i64, rest.height))
+    const outer = scene.outerShape(surface)
+    const inner = scene.contentShape(surface)
+    mark = markShape(mark, &outer, rest)
+    mark = markShape(mark, &inner, rest)
+    mark = marked(mark, @intCast(i64, scene.titleHeight(surface)))
+    mark = marked(mark, @intCast(i64, scene.titleInk(compositor, focused)))
+    mark = marked(mark, @intCast(i64, compositor.*.titleAlpha))
+    mark = marked(mark, if focused { 1 } else { 0 })
+    mark = marked(mark, if surface.*.maximized { 1 } else { 0 })
+    mark = marked(mark, @intCast(i64, scene.titleButtonHovered(surface)))
+    var left = true
+    while true {
+        const count = scene.titleButtonCount(surface, left)
+        mark = marked(mark, @intCast(i64, count))
+        var button: usize = 0
+        while button < count {
+            mark = marked(mark, @intCast(i64, scene.titleButtonKind(surface, left, button)))
+            button += 1
+        }
+        if !left { break }
+        left = false
+    }
+    // (What scene.layoutTitle makes the text of.)
+    mark = marked(mark, if compositor.*.showFps { 1 } else { 0 })
+    if compositor.*.showFps {
+        mark = marked(mark, @intCast(i64, surface.*.fps))
+        mark = marked(mark, @intCast(i64, compositor.*.desktopFps))
+    }
+    mark = marked(mark, @intCast(i64, surface.*.titleLength))
+    var index: usize = 0
+    while index < surface.*.titleLength {
+        mark = marked(mark, @intCast(i64, surface.*.title[index]))
+        index += 1
+    }
+    if !markTree(&mark, address, rest, 0) { return 0 }
+    return if mark == 0 { 1 } else { mark }
+}
+
 // Draws a toplevel flat into the scratch buffer: its rest bounds `rest`
 // at the buffer's top-left, rows rest.width pixels apart.
+//
+// The picture stays there after the frame, and a frame that needs the
+// same one again (a window that wobbles while it is dragged and nothing
+// in it changes: flatMark) draws none of it. Only the prism line on the
+// focused window's bar goes by where on the output the window lies (the
+// gradient runs across the whole screen): a window moved sideways has the
+// rows it lies in drawn again, a few dispatches. Whatever else draws into
+// the buffer (another window that wobbles, one that opens, a preview)
+// leaves its own picture and mark there, and a frame that failed leaves
+// none (begin, finish). The settings' card-kept-flat off: drawn whole
+// every time.
 fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focused: bool, rest: ui.Rect) -> void {
-    gpu.fillZero(renderer.*.context, renderer.*.warpScratch.*.buffer, @intCast(u64, rest.width) * @intCast(u64, rest.height) * 4)
+    const surface = state.surfaceAt(address)
+    const mark = if compositor.*.noKeptFlat { 0 } else { flatMark(compositor, address, focused, rest) }
+    const column = scene.outerShape(surface).x
+    const prism = focused && scene.titleHeight(surface) > 0
+    // The rows drawn: all, or those down to the prism line's last.
+    var rows = rest.height
+    if mark != 0 && renderer.*.flatWindow == address && renderer.*.flatMark == mark {
+        compositor.*.flatsKept += 1
+        if !prism || renderer.*.flatColumn == column { return }
+        rows = scene.outerShape(surface).y + scene.PRISM_LINE - rest.y
+        if rows > rest.height { rows = rest.height }
+    } else {
+        compositor.*.flatsDrawn += 1
+    }
+    renderer.*.flatWindow = if mark == 0 { 0 } else { address }
+    renderer.*.flatMark = mark
+    renderer.*.flatColumn = column
+    gpu.fillZero(renderer.*.context, renderer.*.warpScratch.*.buffer, @intCast(u64, rest.width) * @intCast(u64, rows) * 4)
     const frame_target = renderer.*.target
     const frame_offset = renderer.*.offset
     const frame_stride = renderer.*.stride
@@ -1904,10 +2064,11 @@ fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     renderer.*.originX = rest.x
     renderer.*.originY = rest.y
     renderer.*.offscreen = true
-    // (All of the window, whatever part of the output the frame composes:
-    // the kernel that brings it onto the frame reads any of it.)
+    // (All of the window, or of those rows, whatever part of the output
+    // the frame composes: the kernel that brings it onto the frame reads
+    // any of it.)
     const frame_clip = renderer.*.clip
-    renderer.*.clip = ui.rect(rest.x, rest.y, rest.width, rest.height)
+    renderer.*.clip = ui.rect(rest.x, rest.y, rest.width, rows)
     drawWindow(compositor, renderer, address, focused)
     renderer.*.clip = ui.rect(frame_clip.x, frame_clip.y, frame_clip.width, frame_clip.height)
     renderer.*.target = frame_target
@@ -1925,7 +2086,10 @@ fn drawFlat(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
 // warp kernel. False when it cannot be (no kernel, too big, too many):
 // it is then drawn flat.
 fn drawBent(compositor: *Compositor, renderer: *Renderer, address: usize, focused: bool) -> bool {
-    if !renderer.*.hasWarp || renderer.*.failed || renderer.*.warpSlot >= WARP_SLOTS { return false }
+    if !renderer.*.hasWarp || renderer.*.failed { return false }
+    var slot: usize = 0
+    while slot < renderer.*.warpSlot && renderer.*.warpOf[slot] != address { slot += 1 }
+    if slot >= WARP_SLOTS { return false }
     const surface = state.surfaceAt(address)
     const rest = scene.restBounds(surface)
     if rest.width <= 0 || rest.height <= 0 { return false }
@@ -1939,8 +2103,10 @@ fn drawBent(compositor: *Compositor, renderer: *Renderer, address: usize, focuse
     drawFlat(compositor, renderer, address, focused, rest)
     if renderer.*.failed { return true }
     // Its control points, then the bend.
-    const slot = renderer.*.warpSlot
-    renderer.*.warpSlot += 1
+    if slot == renderer.*.warpSlot {
+        renderer.*.warpSlot += 1
+        renderer.*.warpOf[slot] = address
+    }
     const words: [*]u32 = unsafe { @ptrFromInt([*]u32, renderer.*.warpGrid.*.address + slot * WARP_WORDS_PER_WINDOW * 4) }
     var point: usize = 0
     while point < WARP_WORDS_PER_WINDOW {
@@ -2202,8 +2368,10 @@ pub fn compose(compositor: *Compositor, slot: usize) -> bool { return begin(comp
 pub fn begin(compositor: *Compositor, slot: usize) -> bool {
     if compositor.*.renderer == 0 || !finish(compositor) { return false }
     if beginFrame(compositor, slot) { return true }
-    // (A blur this frame made and said it keeps may not be on the card.)
+    // (A blur this frame made and said it keeps may not be on the card,
+    // nor a flat picture.)
     scene.renewBlurs(compositor)
+    rendererOf(compositor).*.flatWindow = 0
     return false
 }
 
@@ -2215,6 +2383,7 @@ pub fn finish(compositor: *Compositor) -> bool {
     if compositor.*.renderer == 0 { return false }
     if finishFrame(compositor) { return true }
     scene.renewBlurs(compositor)
+    rendererOf(compositor).*.flatWindow = 0
     return false
 }
 
@@ -2315,66 +2484,27 @@ fn finishFrame(compositor: *Compositor) -> bool {
     return true
 }
 
-fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
-    const renderer = rendererOf(compositor)
-    const context = renderer.*.context
-    renderer.*.target = renderer.*.targets[slot].*.buffer
-    renderer.*.offset = renderer.*.targetOffsets[slot]
-    renderer.*.failed = false
-    whyKept = false
-    renderer.*.maskFlags = 0
-    renderer.*.blurSlot = 0
-    renderer.*.warpSlot = 0
-    renderer.*.targetWidth = @intCast(u32, compositor.*.width)
-    renderer.*.targetHeight = @intCast(u32, compositor.*.height)
-    renderer.*.originX = 0
-    renderer.*.originY = 0
-    renderer.*.offscreen = false
-    renderer.*.composed += 1
-    if renderer.*.testFailure == 2 && renderer.*.composed == 3 { return false }
-    // What is composed: what the slot lacks, or all of the output.
-    const output = scene.outputRect(compositor)
-    var clip = ui.rect(output.x, output.y, output.width, output.height)
-    // (All of it as well with the settings' card-part-frames off.)
-    if renderer.*.whole[slot] && !drawsScaled(compositor) && !compositor.*.noPartFrames { clip = ui.intersect(compositor.*.composeRegion, output) }
+// Whether the titles of the windows shown fit into a frame's glyphs when
+// each is drawn in every one of `parts` parts.
+fn titlesFit(compositor: *const Compositor, parts: usize) -> bool {
+    var titles: usize = 0
+    var index: usize = 0
+    while index < compositor.*.stack.length {
+        const address = state.listAt(compositor.*.stack, index)
+        index += 1
+        if state.surfaceAt(address).*.role == state.ROLE_TOPLEVEL && scene.shown(address) { titles += 1 }
+    }
+    return titles * parts * TITLE_LONGEST <= @intCast(usize, TITLE_GLYPHS)
+}
+
+// All of the scene in the part `clip` of the output, from the background
+// (or the topmost surface that hides everything under it there) up to the
+// pointer.
+fn composePart(compositor: *Compositor, renderer: *Renderer, clip: ui.Rect) -> void {
     renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
-    // (Until this frame is on the card whole, the slot holds none: a
-    // frame that fails leaves it half drawn.)
-    const held = renderer.*.whole[slot]
-    renderer.*.whole[slot] = false
-    // Nothing to compose, nothing to write into the picture or to copy
-    // out, nobody capturing: the slot's frame is the scene, and the card
-    // is asked nothing.
-    compositor.*.framePixels += compositor.*.width * compositor.*.height
-    if held && ui.isEmpty(clip) && !renderer.*.checking && compositor.*.captureOutputs == 0 && ui.isEmpty(ui.intersect(compositor.*.copyRegion, output)) {
-        renderer.*.whole[slot] = true
-        renderer.*.wrote = 0
-        renderer.*.copied = 0
-        renderer.*.captureSynced[0] = false
-        renderer.*.captureSynced[1] = false
-        compositor.*.captureFrame = 0
-        renderer.*.idleFrames += 1
-        return true
-    }
-    if !gpu.begin(context) { return false }
-    // The settings' card-static-copies: off, the frames read what the
-    // processor filled; on again, the copies are taken anew.
-    const on_card = renderer.*.staticMade && !compositor.*.noStaticCopies
-    if on_card && !renderer.*.staticOnCard { renderer.*.staticStale = true }
-    renderer.*.staticOnCard = on_card
-    // What the processor filled anew (the first frame, a new look) is
-    // taken into the card's memory before anything reads it.
-    const taking = renderer.*.staticOnCard && renderer.*.staticStale
-    if taking {
-        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
-        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
-        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
-    }
-    if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
     if !ui.isEmpty(clip) {
         renderer.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
         compositor.*.composedPixels += @intCast(usize, clip.width) * @intCast(usize, clip.height)
-        if clip.width != output.width || clip.height != output.height { renderer.*.partFrames += 1 }
     }
     const width = @intCast(i32, compositor.*.width)
     const height = @intCast(i32, compositor.*.height)
@@ -2435,6 +2565,89 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
             blit(compositor, renderer, arrowOf(renderer), cursor * @intCast(u32, size * size), @intCast(u32, size), size, size, compositor.*.pointerX - cursors.hotspotX(cursor), compositor.*.pointerY - cursors.hotspotY(cursor), false)
         }
     }
+}
+
+fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
+    const renderer = rendererOf(compositor)
+    const context = renderer.*.context
+    renderer.*.target = renderer.*.targets[slot].*.buffer
+    renderer.*.offset = renderer.*.targetOffsets[slot]
+    renderer.*.failed = false
+    whyKept = false
+    renderer.*.maskFlags = 0
+    renderer.*.blurSlot = 0
+    renderer.*.warpSlot = 0
+    renderer.*.targetWidth = @intCast(u32, compositor.*.width)
+    renderer.*.targetHeight = @intCast(u32, compositor.*.height)
+    renderer.*.originX = 0
+    renderer.*.originY = 0
+    renderer.*.offscreen = false
+    renderer.*.composed += 1
+    if renderer.*.testFailure == 2 && renderer.*.composed == 3 { return false }
+    // What is composed: what the slot lacks, or all of the output.
+    const output = scene.outputRect(compositor)
+    var clip = ui.rect(output.x, output.y, output.width, output.height)
+    // (All of it as well with the settings' card-part-frames off.)
+    const part = renderer.*.whole[slot] && !drawsScaled(compositor) && !compositor.*.noPartFrames
+    if part { clip = ui.intersect(compositor.*.composeRegion, output) }
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
+    // (Until this frame is on the card whole, the slot holds none: a
+    // frame that fails leaves it half drawn.)
+    const held = renderer.*.whole[slot]
+    renderer.*.whole[slot] = false
+    // Nothing to compose, nothing to write into the picture or to copy
+    // out, nobody capturing: the slot's frame is the scene, and the card
+    // is asked nothing.
+    compositor.*.framePixels += compositor.*.width * compositor.*.height
+    if held && ui.isEmpty(clip) && !renderer.*.checking && compositor.*.captureOutputs == 0 && ui.isEmpty(ui.intersect(compositor.*.copyRegion, output)) {
+        renderer.*.whole[slot] = true
+        renderer.*.wrote = 0
+        renderer.*.copied = 0
+        renderer.*.captureSynced[0] = false
+        renderer.*.captureSynced[1] = false
+        compositor.*.captureFrame = 0
+        renderer.*.idleFrames += 1
+        return true
+    }
+    if !gpu.begin(context) { return false }
+    // (The frame's dispatches, for the perf line: counted from here to
+    // where the frame is handed in.)
+    const dispatched = context.*.dispatches
+    // The settings' card-static-copies: off, the frames read what the
+    // processor filled; on again, the copies are taken anew.
+    const on_card = renderer.*.staticMade && !compositor.*.noStaticCopies
+    if on_card && !renderer.*.staticOnCard { renderer.*.staticStale = true }
+    renderer.*.staticOnCard = on_card
+    // What the processor filled anew (the first frame, a new look) is
+    // taken into the card's memory before anything reads it.
+    const taking = renderer.*.staticOnCard && renderer.*.staticStale
+    if taking {
+        gpu.copyWhole(context, renderer.*.background.*.buffer, renderer.*.backgroundCard.*.buffer, renderer.*.background.*.size)
+        gpu.copyWhole(context, renderer.*.palette.*.buffer, renderer.*.paletteCard.*.buffer, renderer.*.palette.*.size)
+        gpu.copyWhole(context, renderer.*.arrow.*.buffer, renderer.*.arrowCard.*.buffer, renderer.*.arrow.*.size)
+    }
+    if renderer.*.hasText { text_module.beginFrame(renderer.*.text) }
+    if !ui.isEmpty(clip) && (clip.width != output.width || clip.height != output.height) { renderer.*.partFrames += 1 }
+    // Each part of the frame that changed is composed as a frame of its
+    // own, one after the other in the one command buffer: the parts do
+    // not touch and each holds all it reads of the frame (scene.mlx's
+    // list), so none sees another. One part, the clip, where the list is
+    // not to be gone by: the frame is composed whole, the windows slide,
+    // the settings' card-damage-list is off, or the titles might need
+    // more glyphs than a frame has.
+    const listed = part && !compositor.*.noDamageList && !compositor.*.shifting && compositor.*.composeParts.count > 1 && titlesFit(compositor, compositor.*.composeParts.count)
+    if listed {
+        compositor.*.partedFrames += 1
+        compositor.*.partsComposed += compositor.*.composeParts.count
+        var each: usize = 0
+        while each < compositor.*.composeParts.count {
+            composePart(compositor, renderer, ui.intersect(compositor.*.composeParts.rects[each], output))
+            each += 1
+        }
+    } else {
+        composePart(compositor, renderer, clip)
+    }
+    renderer.*.clip = ui.rect(clip.x, clip.y, clip.width, clip.height)
     if renderer.*.failed { return false }
     // Copied out: only the part the output buffer lacks (the rest is there
     // from before), first by the GPU into host memory.
@@ -2450,7 +2663,17 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
         presentPart(renderer, area)
         gpu.copyRows(context, renderer.*.picture.*.buffer, renderer.*.readback.*.buffer, 0, @intCast(u64, renderer.*.picturePitch), @intCast(u64, renderer.*.targetOffsets[1]), @intCast(u64, renderer.*.stride), @intCast(u64, compositor.*.width), @intCast(u64, compositor.*.height))
     } else if renderer.*.direct {
-        presentPart(renderer, area)
+        // (The parts composed, where what the picture lacks is what the
+        // slot lacked; the rest of the rectangle is there from before.)
+        if listed && scene.sameRect(compositor.*.copyRegion, compositor.*.composeRegion) {
+            var each: usize = 0
+            while each < compositor.*.composeParts.count {
+                presentPart(renderer, ui.intersect(compositor.*.composeParts.rects[each], output))
+                each += 1
+            }
+        } else {
+            presentPart(renderer, area)
+        }
     }
     if renderer.*.failed { return false }
     const copies = renderer.*.copyOutput && (!renderer.*.direct || renderer.*.keepCopy)
@@ -2478,6 +2701,7 @@ fn beginFrame(compositor: *Compositor, slot: usize) -> bool {
     // Handed to the card, which runs it while the loop goes on: finish
     // ends it.
     const submitted = state.microseconds()
+    compositor.*.frameDispatches +%= context.*.dispatches -% dispatched
     if !gpu.submitFrame(context, 0, 0, 0) { return false }
     renderer.*.flying = true
     renderer.*.landed = false

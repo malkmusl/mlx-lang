@@ -1,0 +1,311 @@
+// std.http.client against a server in a child process that breaks the
+// limits a response is read under: a head of 300 KiB (past MAX_HEAD,
+// 64 KiB) refused as malformed, the session still usable after it; a
+// Content-Length of 2^64 (which wrapped to 0) and two Content-Lengths
+// that differ refused, so the bytes after them are never read as the
+// next response; so is a Content-Length of 63 zeros and 15 (cut to its
+// first 64 bytes, it read as 1), and a Transfer-Encoding whose
+// "chunked" comes after byte 256; a gzip body of a few KiB that
+// decodes to 8 MiB, past the session's maxBody of 1 MiB, refused as too
+// large, whole or through a sink (it was decoded without a limit), and
+// one that decodes to 1 MiB exactly still read; and a kept connection
+// the server closes instead of answering: a GET is asked again on
+// another, a POST and a PUT are not.
+// Exits 13 when every check holds, else the number of the first check
+// that failed.
+const std = @import("std")
+const net = @import("std.net")
+const client = @import("std.http.client")
+const message = @import("std.http.message")
+const flate = @import("std.flate")
+const process = std.linux.process
+
+fn same(a: []const u8, b: []const u8) -> bool {
+    if a.length != b.length { return false }
+    var i: usize = 0
+    while i < a.length {
+        if a[i] != b[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn serve(listener: isize, allocator: std.allocator.Allocator) -> u8 {
+    var buffer: [8192]u8 = undefined
+    const into: [*]u8 = &buffer
+    while true {
+        var peer: net.Address = undefined
+        const fd = net.accept(listener, &peer)
+        if fd < 0 { return 1 }
+        var answered: usize = 0
+        while true {
+            var held: usize = 0
+            var end = message.headEnd(buffer[0..held])
+            while end >= held || held == 0 {
+                if !net.readable(fd, 5000) { break }
+                const got = net.receive(fd, into + held, 8192 - held)
+                if got <= 0 { break }
+                held += @intCast(usize, got)
+                end = message.headEnd(buffer[0..held])
+                if end < held || (held >= 4 && buffer[held - 1] == 10 && buffer[held - 3] == 10) { break }
+            }
+            if held == 0 { break }
+            var line: message.RequestLine = undefined
+            if !message.parseRequestLine(buffer[0..held], &line) { break }
+            const target = line.target
+            if same(target, "/longhead") {
+                // 300 KiB of one header line before the blank line.
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: ")
+                var pad: [4096]u8 = undefined
+                var k: usize = 0
+                while k < 4096 {
+                    pad[k] = 97
+                    k += 1
+                }
+                var sent: usize = 0
+                var ok = true
+                while sent < 300 * 1024 && ok {
+                    ok = net.send(fd, pad[0..4096])
+                    sent += 4096
+                }
+                _ = net.send(fd, "\r\n\r\nok")
+                break
+            } else if same(target, "/wrap") {
+                // 2^64: wrapped, it read as 0 and the "body" as the next
+                // response.
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551616\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nINJECTED")
+                break
+            } else if same(target, "/twice") {
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 0\r\n\r\nXHTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nINJECTED")
+                break
+            } else if same(target, "/largest") {
+                // 2^64 - 1 is still a number (the body ends with the
+                // connection, before it is whole).
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551615\r\n\r\nabc")
+                break
+            } else if same(target, "/zeros") {
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 00000000000000000000000000000000000000000000000000000000000000015\r\n\r\nXHTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nINJECTED")
+                break
+            } else if same(target, "/coding") {
+                // 300 bytes of "identity, " codings, then "chunked".
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: ")
+                var k: usize = 0
+                while k < 30 {
+                    _ = net.send(fd, "identity, ")
+                    k += 1
+                }
+                _ = net.send(fd, "chunked\r\n\r\n1\r\nX\r\n0\r\n\r\n")
+                break
+            } else if same(target, "/bomb") || same(target, "/fits") {
+                // Zeros, gzipped: 8 MiB (or 1 MiB) in a few KiB.
+                const size: usize = if same(target, "/bomb") { 8 * 1024 * 1024 } else { 1024 * 1024 }
+                const plain = allocator.alloc(size, 16).?
+                var k: usize = 0
+                while k < size {
+                    plain[k] = 0
+                    k += 1
+                }
+                const room: usize = 256 * 1024
+                const squeezed = allocator.alloc(room, 16).?
+                const n = flate.compress(plain, size, squeezed, room, 9, flate.Format.gzip, allocator)
+                allocator.free(plain, size, 16)
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ")
+                var digits: [20]u8 = undefined
+                var count: usize = 0
+                var v = n
+                while true {
+                    digits[19 - count] = @intCast(u8, 48 + v % 10)
+                    count += 1
+                    v = v / 10
+                    if v == 0 { break }
+                }
+                _ = net.send(fd, digits[20 - count..20])
+                _ = net.send(fd, "\r\n\r\n")
+                _ = net.send(fd, squeezed[0..n])
+                allocator.free(squeezed, room, 16)
+            } else if same(target, "/fickle") {
+                // On a connection that answered before: closed without an
+                // answer.
+                if answered > 0 { break }
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh")
+            } else if same(target, "/quit") {
+                _ = net.send(fd, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                net.close(fd)
+                return 0
+            } else {
+                _ = net.send(fd, "HTTP/1.1 404 No\r\nContent-Length: 4\r\n\r\nnone")
+            }
+            answered += 1
+        }
+        net.close(fd)
+    }
+    return 0
+}
+
+fn urlOf(base: []const u8, path: []const u8, out: *[128]u8) -> []const u8 {
+    var n: usize = 0
+    for c in base {
+        out.*[n] = c
+        n += 1
+    }
+    for c in path {
+        out.*[n] = c
+        n += 1
+    }
+    const bytes: [*]u8 = &out.*
+    return bytes[0..n]
+}
+
+// A GET on `session` that must give 404 "none": the session reads
+// responses in step with its server.
+fn inStep(session: *client.Session, base: []const u8) -> bool {
+    var text: [128]u8 = undefined
+    var response: client.Response = undefined
+    if client.get(session, urlOf(base, "/nothing", &text), &response) != client.Error.none { return false }
+    const ok = response.status == 404 && same(response.body.bytes[0..response.body.length], "none")
+    client.freeResponse(session, &response)
+    return ok
+}
+
+fn counted(context: usize, data: []const u8) -> bool {
+    const pieces: *usize = unsafe { @ptrFromInt(*usize, context) }
+    if data.length > 0 { pieces.* += 1 }
+    return true
+}
+
+pub fn main() -> u8 {
+    const allocator: std.allocator.Allocator = std.page_allocator.init()
+    const loop = net.ipv4(127, 0, 0, 1, 0)
+    const listener = net.listen(&loop, 8)
+    if listener < 0 { return 1 }
+    var bound: net.Address = undefined
+    if !net.localAddress(listener, &bound) { return 2 }
+    const pid = process.fork()
+    if pid < 0 { return 3 }
+    if pid == 0 {
+        const status = serve(listener, allocator)
+        std.linux.exitGroup(@intCast(usize, status))
+    }
+    net.close(listener)
+    var base: [64]u8 = undefined
+    var n: usize = 0
+    for c in "http://127.0.0.1:" {
+        base[n] = c
+        n += 1
+    }
+    var digits: [8]u8 = undefined
+    var count: usize = 0
+    var port = @intCast(usize, bound.port)
+    while true {
+        digits[7 - count] = @intCast(u8, 48 + port % 10)
+        count += 1
+        port = port / 10
+        if port == 0 { break }
+    }
+    var d: usize = 8 - count
+    while d < 8 {
+        base[n] = digits[d]
+        n += 1
+        d += 1
+    }
+    const baseUrl = base[0..n]
+    var session: client.Session = undefined
+    client.init(&session, allocator)
+    session.maxBody = 1024 * 1024
+    var response: client.Response = undefined
+    var text: [128]u8 = undefined
+    var failed: u8 = 0
+
+    // 4: a head of 300 KiB is malformed (it used to be taken whole).
+    var result = client.get(&session, urlOf(baseUrl, "/longhead", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.malformed && failed == 0 { failed = 4 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 5 }
+
+    // 7: Content-Length 2^64 is malformed (it wrapped to 0, and the next
+    // request read the server's "INJECTED").
+    result = client.get(&session, urlOf(baseUrl, "/wrap", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.malformed && failed == 0 { failed = 7 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 8 }
+    // 9: Content-Length 1 and then 0 is malformed.
+    result = client.get(&session, urlOf(baseUrl, "/twice", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.malformed && failed == 0 { failed = 9 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 10 }
+    // 11: 2^64 - 1 is a length: the body is cut short, not malformed.
+    result = client.get(&session, urlOf(baseUrl, "/largest", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if (result == client.Error.none || result == client.Error.malformed) && failed == 0 { failed = 11 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 12 }
+    // 14: a Content-Length longer than 64 bytes is malformed (cut to 64
+    // bytes, "000...01" framed a body of 1 and the rest read as the next
+    // response).
+    result = client.get(&session, urlOf(baseUrl, "/zeros", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.malformed && failed == 0 { failed = 14 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 15 }
+    // 16: so is a Transfer-Encoding longer than 256 bytes (cut, its
+    // "chunked" was lost and Content-Length framed the body).
+    result = client.get(&session, urlOf(baseUrl, "/coding", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.malformed && failed == 0 { failed = 16 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 17 }
+    // 18: 8 MiB decoded from a few KiB, past maxBody (1 MiB): too large
+    // (it was decoded whole, without a limit).
+    result = client.get(&session, urlOf(baseUrl, "/bomb", &text), &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.tooLarge && failed == 0 { failed = 18 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 19 }
+    // 20: 1 MiB decoded, maxBody exactly: read.
+    result = client.get(&session, urlOf(baseUrl, "/fits", &text), &response)
+    if result != client.Error.none {
+        if failed == 0 { failed = 20 }
+    } else {
+        if response.body.length != 1024 * 1024 && failed == 0 { failed = 20 }
+        client.freeResponse(&session, &response)
+    }
+    // 24: a GET on a kept connection the server closes without an answer
+    // is asked again on a new one; 25: a POST is not (it may have been
+    // done).
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 23 }
+    result = client.get(&session, urlOf(baseUrl, "/fickle", &text), &response)
+    if result != client.Error.none {
+        if failed == 0 { failed = 24 }
+    } else {
+        if !same(response.body.bytes[0..response.body.length], "fresh") && failed == 0 { failed = 24 }
+        client.freeResponse(&session, &response)
+    }
+    result = client.post(&session, urlOf(baseUrl, "/fickle", &text), "text/plain", "once", &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.receive && result != client.Error.send && failed == 0 { failed = 25 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 26 }
+    // 27: nor is a PUT, which a server may take the first time and refuse
+    // the second.
+    const put = client.Request.{ .method = "PUT", .url = urlOf(baseUrl, "/fickle", &text), .headers = "", .body = "once", .hasBody = true }
+    result = client.request(&session, &put, &response)
+    if result == client.Error.none { client.freeResponse(&session, &response) }
+    if result != client.Error.receive && result != client.Error.send && failed == 0 { failed = 27 }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 28 }
+    // 21: the same through a sink (readBody): too large, and nothing
+    // given to the sink.
+    var left: client.Body = undefined
+    const req = client.Request.{ .method = "GET", .url = urlOf(baseUrl, "/bomb", &text), .headers = "", .body = "", .hasBody = false }
+    if client.requestHead(&session, &req, &response, &left) != client.Error.none {
+        if failed == 0 { failed = 21 }
+    } else {
+        var pieces: usize = 0
+        const streamed = client.readBody(&left, client.BodySink.{ .context = @intFromPtr(&pieces), .write = counted })
+        client.freeResponse(&session, &response)
+        if (streamed != client.Error.tooLarge || pieces != 0) && failed == 0 { failed = 21 }
+    }
+    if !inStep(&session, baseUrl) && failed == 0 { failed = 22 }
+
+    _ = client.get(&session, urlOf(baseUrl, "/quit", &text), &response)
+    client.deinit(&session)
+    var status: usize = 0
+    _ = process.waitProcess(pid, &status, 0)
+    if failed != 0 { return failed }
+    if !process.succeeded(status) { return 6 }
+    return 13
+}

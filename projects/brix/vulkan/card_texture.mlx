@@ -1,0 +1,469 @@
+// The host card's texture unit: what GFX8's image instructions give a
+// lane, from the descriptor's eight words, the sampler's four and the
+// address registers, on a memory the caller reads for it (wave.mlx's
+// stepImage). The words are taken apart as the hardware takes them (Mesa's
+// registers/gfx8.json, SQ_IMG_RSRC_WORD0 .. 7 and SQ_IMG_SAMP_WORD0 .. 3,
+// named in graphics_packets.mlx; the public GCN3 document's tables 8.12 to
+// 8.16), not as the driver meant them: a wrong bit is a wrong picture
+// here.
+//
+// WHAT IT KNOWS is what the driver makes (image.mlx) and the compiler
+// asks for: a 2D image of one level, one layer and one sample, linear
+// (tile mode entry 8) or in the depth block's micro tiles (entry 5), of
+// 8, 8_8, 8_8_8_8, 5_6_5, 1_5_5_5 (the first channel the lowest bits), 16,
+// 32, 32_32 and 32_32_32_32 bits; image_load,
+// image_sample at level 0 with and without a comparison and an offset,
+// image_gather4 at level 0 and image_get_resinfo. Anything else in the
+// words is Fault.notModelled, never a guess.
+//
+// THE COORDINATES. A sample's x and y are floats, normalized unless the
+// sampler forces them otherwise; times the size they are texels, kept with
+// 8 bits after the point, the weights' precision of the generation
+// (VkPhysicalDeviceLimits subTexelPrecisionBits is 8 in RADV; driver.mlx
+// reports the same). A nearest sample takes the texel the coordinate is
+// in: cut to those 8 bits when the sampler's TRUNC_COORD is set, else
+// rounded to them first, so that a coordinate within 1/512 of the next
+// texel gets that one (why RADV sets TRUNC_COORD for nearest filters). A
+// linear sample takes the four texels around the coordinate less a half
+// with the products of the 8-bit weights. How the hardware rounds inside
+// its filter is not in the sources: the sum here is exact and rounded
+// once, so a picture of the card may differ in the last bit.
+//
+// A LOAD's coordinates are whole texels. Outside the image it gives 0 in
+// every channel of the memory, 1 where the descriptor's select says so:
+// RADV reports robustImageAccess on this generation without a check of its
+// own in the shader, and the GCN3 document says the same of buffers.
+const packets = @import("./packets.mlx")
+const gp = @import("./graphics_packets.mlx")
+const tiling = @import("./tiling.mlx")
+
+pub const Fault = enum(u8) {
+    none,
+    // a field this file does not know
+    notModelled,
+    // a value the sources do not say the hardware's answer to
+    unknown,
+    // the memory did not give the texel
+    unmapped,
+}
+
+pub const Kind = enum(u8) {
+    load,
+    sample,
+    gather,
+    size,
+}
+
+// What the instruction asks for.
+pub const Ask = struct {
+    kind: Kind
+    compared: bool
+    offset: bool
+    // The instruction's UNORM bit (whole texels) and dmask.
+    whole: bool
+    mask: u32
+}
+
+// Reads the word at a multiple of four: false when there is none.
+pub const Reader = fn(u64, *u32) -> bool
+
+// What went wrong, and a number that says more (the descriptor's word, the
+// address).
+pub const Trouble = struct {
+    fault: Fault
+    detail: u64
+}
+
+pub const Texture = struct {
+    base: u64
+    data: u32
+    number: u32
+    width: u32
+    height: u32
+    pitch: u32
+    tiled: bool
+    select: [4]u32
+    // Bits a channel (0: `widths` of one 16-bit texel), channels, bytes a
+    // texel.
+    bits: u32
+    channels: u32
+    bytes: u32
+    widths: [4]u32
+}
+
+pub const Sampler = struct {
+    clampX: u32
+    clampY: u32
+    compare: u32
+    unnormalized: bool
+    truncate: bool
+    linear: bool
+    border: u32
+}
+
+fn field(word: u32, mask: u32) -> u32 {
+    var m = mask
+    var w = word & mask
+    while (m & 1) == 0 {
+        m >>= 1
+        w >>= 1
+    }
+    return w
+}
+
+fn trouble(t: *Trouble, fault: Fault, detail: u64) -> bool {
+    t.* = Trouble.{ .fault = fault, .detail = detail }
+    return false
+}
+
+const FLOAT: u32 = 7
+const UNORM: u32 = 0
+const SNORM: u32 = 1
+const UINT: u32 = 4
+const SINT: u32 = 5
+
+pub fn isInteger(t: *const Texture) -> bool { return t.*.number == UINT || t.*.number == SINT }
+
+// The texture of the descriptor's eight words.
+pub fn textureOf(words: *const [8]u32, into: *Texture, t: *Trouble) -> bool {
+    const w1 = words.*[1]
+    const w2 = words.*[2]
+    const w3 = words.*[3]
+    if field(w3, gp.SQ_IMG_RSRC_WORD3__TYPE) != gp.SQ_RSRC_IMG_2D { return trouble(t, Fault.notModelled, @intCast(u64, w3)) }
+    // one level, without a least one of its own
+    if field(w3, gp.SQ_IMG_RSRC_WORD3__BASE_LEVEL) != 0 || field(w3, gp.SQ_IMG_RSRC_WORD3__LAST_LEVEL) != 0 || field(w3, gp.SQ_IMG_RSRC_WORD3__POW2_PAD) != 0 { return trouble(t, Fault.notModelled, @intCast(u64, w3)) }
+    if field(w1, gp.SQ_IMG_RSRC_WORD1__MIN_LOD) != 0 { return trouble(t, Fault.notModelled, @intCast(u64, w1)) }
+    // one layer, no compression, no counters
+    if field(words.*[4], gp.SQ_IMG_RSRC_WORD4__DEPTH) != 0 || words.*[5] != 0 || words.*[6] != 0 || words.*[7] != 0 { return trouble(t, Fault.notModelled, @intCast(u64, words.*[6])) }
+    into.*.base = (@intCast(u64, words.*[0]) | @intCast(u64, field(w1, gp.SQ_IMG_RSRC_WORD1__BASE_ADDRESS_HI)) << 32) << 8
+    into.*.data = field(w1, gp.SQ_IMG_RSRC_WORD1__DATA_FORMAT)
+    into.*.number = field(w1, gp.SQ_IMG_RSRC_WORD1__NUM_FORMAT)
+    into.*.width = field(w2, gp.SQ_IMG_RSRC_WORD2__WIDTH) + 1
+    into.*.height = field(w2, gp.SQ_IMG_RSRC_WORD2__HEIGHT) + 1
+    into.*.pitch = field(words.*[4], gp.SQ_IMG_RSRC_WORD4__PITCH) + 1
+    into.*.select[0] = field(w3, gp.SQ_IMG_RSRC_WORD3__DST_SEL_X)
+    into.*.select[1] = field(w3, gp.SQ_IMG_RSRC_WORD3__DST_SEL_Y)
+    into.*.select[2] = field(w3, gp.SQ_IMG_RSRC_WORD3__DST_SEL_Z)
+    into.*.select[3] = field(w3, gp.SQ_IMG_RSRC_WORD3__DST_SEL_W)
+    // The data formats (IMG_DATA_FORMAT).
+    var bits: u32 = 8
+    var channels: u32 = 0
+    if into.*.data == 1 { channels = 1 }
+    if into.*.data == 3 { channels = 2 }
+    if into.*.data == 10 { channels = 4 }
+    if into.*.data == 4 || into.*.data == 11 || into.*.data == 14 {
+        bits = 32
+        channels = if into.*.data == 4 { 1 } else if into.*.data == 11 { 2 } else { 4 }
+    }
+    into.*.widths = [4]u32{ 16, 0, 0, 0 }
+    if into.*.data == gp.IMG_DATA_FORMAT_16 || into.*.data == gp.IMG_DATA_FORMAT_5_6_5 || into.*.data == gp.IMG_DATA_FORMAT_1_5_5_5 {
+        bits = 0
+        channels = if into.*.data == gp.IMG_DATA_FORMAT_16 { 1 } else if into.*.data == gp.IMG_DATA_FORMAT_5_6_5 { 3 } else { 4 }
+        if channels == 3 { into.*.widths = [4]u32{ 5, 6, 5, 0 } }
+        if channels == 4 { into.*.widths = [4]u32{ 5, 5, 5, 1 } }
+    }
+    if channels == 0 { return trouble(t, Fault.notModelled, @intCast(u64, w1)) }
+    const narrow = into.*.number == UNORM || into.*.number == SNORM
+    if !((isInteger(into) && bits != 0) || (narrow && bits == 8) || (into.*.number == UNORM && bits == 0) || (into.*.number == FLOAT && bits == 32)) { return trouble(t, Fault.notModelled, @intCast(u64, w1)) }
+    into.*.bits = bits
+    into.*.channels = channels
+    into.*.bytes = if bits == 0 { 2 } else { bits / 8 * channels }
+    // The rows: what the address library gives a linear aligned surface
+    // (image.mlx), or whole micro tiles.
+    const tile = field(w3, gp.SQ_IMG_RSRC_WORD3__TILING_INDEX)
+    if tile == tiling.LINEAR_TILE_MODE {
+        into.*.tiled = false
+        var step = 64 / into.*.bytes
+        if step < 8 { step = 8 }
+        if (into.*.pitch % step) != 0 { return trouble(t, Fault.unknown, @intCast(u64, words.*[4])) }
+    } else if tile == tiling.DEPTH_TILE_MODE {
+        into.*.tiled = true
+        if (into.*.pitch % tiling.TILE) != 0 { return trouble(t, Fault.unknown, @intCast(u64, words.*[4])) }
+    } else {
+        return trouble(t, Fault.notModelled, @intCast(u64, w3))
+    }
+    if into.*.pitch < into.*.width { return trouble(t, Fault.unknown, @intCast(u64, words.*[4])) }
+    var k: usize = 0
+    while k < 4 {
+        const s = into.*.select[k]
+        if s == 2 || s == 3 { return trouble(t, Fault.unknown, @intCast(u64, w3)) }
+        k += 1
+    }
+    return true
+}
+
+// The sampler of the four words. At level 0 the magnification filter is
+// the one that counts.
+pub fn samplerOf(words: *const [4]u32, into: *Sampler, t: *Trouble) -> bool {
+    const w0 = words.*[0]
+    const w2 = words.*[2]
+    into.*.clampX = field(w0, gp.SQ_IMG_SAMP_WORD0__CLAMP_X)
+    into.*.clampY = field(w0, gp.SQ_IMG_SAMP_WORD0__CLAMP_Y)
+    into.*.compare = field(w0, gp.SQ_IMG_SAMP_WORD0__DEPTH_COMPARE_FUNC)
+    into.*.unnormalized = field(w0, gp.SQ_IMG_SAMP_WORD0__FORCE_UNNORMALIZED) != 0
+    into.*.truncate = field(w0, gp.SQ_IMG_SAMP_WORD0__TRUNC_COORD) != 0
+    if field(w0, gp.SQ_IMG_SAMP_WORD0__MAX_ANISO_RATIO) != 0 || field(w0, gp.SQ_IMG_SAMP_WORD0__FILTER_MODE) != 0 { return trouble(t, Fault.notModelled, @intCast(u64, w0)) }
+    if !clampKnown(into.*.clampX) || !clampKnown(into.*.clampY) { return trouble(t, Fault.notModelled, @intCast(u64, w0)) }
+    const mag = field(w2, gp.SQ_IMG_SAMP_WORD2__XY_MAG_FILTER)
+    if mag > gp.SQ_TEX_XY_FILTER_BILINEAR { return trouble(t, Fault.notModelled, @intCast(u64, w2)) }
+    into.*.linear = mag == gp.SQ_TEX_XY_FILTER_BILINEAR
+    into.*.border = field(words.*[3], gp.SQ_IMG_SAMP_WORD3__BORDER_COLOR_TYPE)
+    if into.*.border > gp.SQ_TEX_BORDER_COLOR_OPAQUE_WHITE { return trouble(t, Fault.notModelled, @intCast(u64, words.*[3])) }
+    return true
+}
+
+fn clampKnown(clamp: u32) -> bool { return clamp <= gp.SQ_TEX_MIRROR_ONCE_LAST_TEXEL || clamp == gp.SQ_TEX_CLAMP_BORDER }
+
+// A texel, its four channels as numbers (UNORM, SNORM, FLOAT) or as words
+// (UINT, SINT).
+const Texel = struct {
+    real: [4]f64
+    whole: [4]u32
+}
+
+fn floatOf(word: u32) -> f32 { return @bitCast(f32, word) }
+fn bitsOf(value: f64) -> u32 { return @bitCast(u32, @floatCast(f32, value)) }
+
+// The words of the texel (x, y), which is inside.
+fn fetch(tex: *const Texture, x: u32, y: u32, read: Reader, into: *Texel, t: *Trouble) -> bool {
+    const at = if tex.*.tiled { tiling.microTiled(@intCast(u64, x), @intCast(u64, y), @intCast(u64, tex.*.pitch)) } else { tiling.linear(@intCast(u64, x), @intCast(u64, y), @intCast(u64, tex.*.pitch)) }
+    const address = tex.*.base + at * @intCast(u64, tex.*.bytes)
+    var c: usize = 0
+    if tex.*.bits == 0 {
+        var word: u32 = 0
+        if !read(address & ~@intCast(u64, 3), &word) { return trouble(t, Fault.unmapped, address) }
+        word = (word >> @intCast(u5, (address & 3) * 8)) & 0xFFFF
+        while c < 4 {
+            const most = (@intCast(u32, 1) << @intCast(u5, tex.*.widths[c])) - 1
+            into.*.whole[c] = word & most
+            into.*.real[c] = if most == 0 { 0.0 } else { @floatFromInt(f64, word & most) / @floatFromInt(f64, most) }
+            word = word >> @intCast(u5, tex.*.widths[c])
+            c += 1
+        }
+        return true
+    }
+    while c < 4 {
+        into.*.real[c] = 0.0
+        into.*.whole[c] = 0
+        if c < @intCast(usize, tex.*.channels) {
+            const place = address + @intCast(u64, c) * @intCast(u64, tex.*.bits / 8)
+            var word: u32 = 0
+            if !read(place & ~@intCast(u64, 3), &word) { return trouble(t, Fault.unmapped, place) }
+            if tex.*.bits == 8 {
+                const byte = (word >> @intCast(u5, (place & 3) * 8)) & 0xFF
+                var signed = @intCast(i32, byte)
+                if signed >= 128 { signed -= 256 }
+                if tex.*.number == UNORM { into.*.real[c] = @floatFromInt(f64, byte) / 255.0 }
+                if tex.*.number == SNORM {
+                    into.*.real[c] = @floatFromInt(f64, signed) / 127.0
+                    if signed == -128 { into.*.real[c] = -1.0 }
+                }
+                into.*.whole[c] = if tex.*.number == SINT { @bitCast(u32, signed) } else { byte }
+            } else {
+                into.*.whole[c] = word
+                if tex.*.number == FLOAT { into.*.real[c] = @floatCast(f64, floatOf(word)) }
+            }
+        }
+        c += 1
+    }
+    return true
+}
+
+// The texel index a wrap makes of `i` in `size`: -1 for the border.
+fn wrap(clamp: u32, i: i64, size: u32) -> i64 {
+    const n = @intCast(i64, size)
+    if clamp == gp.SQ_TEX_WRAP {
+        var r = i % n
+        if r < 0 { r += n }
+        return r
+    }
+    if clamp == gp.SQ_TEX_MIRROR {
+        var r = i % (2 * n)
+        if r < 0 { r += 2 * n }
+        return if r < n { r } else { 2 * n - 1 - r }
+    }
+    var at = i
+    if clamp == gp.SQ_TEX_MIRROR_ONCE_LAST_TEXEL && at < 0 { at = -1 - at }
+    if clamp == gp.SQ_TEX_CLAMP_BORDER { return if at < 0 || at >= n { -1 } else { at } }
+    if at < 0 { return 0 }
+    return if at >= n { n - 1 } else { at }
+}
+
+// The texel at (x, y) after the wraps: the border's colour outside.
+fn wrapped(tex: *const Texture, s: *const Sampler, x: i64, y: i64, read: Reader, into: *Texel, t: *Trouble) -> bool {
+    const u = wrap(s.*.clampX, x, tex.*.width)
+    const v = wrap(s.*.clampY, y, tex.*.height)
+    if u >= 0 && v >= 0 { return fetch(tex, @intCast(u32, u), @intCast(u32, v), read, into, t) }
+    var c: usize = 0
+    while c < 4 {
+        const one = s.*.border == gp.SQ_TEX_BORDER_COLOR_OPAQUE_WHITE || (c == 3 && s.*.border == gp.SQ_TEX_BORDER_COLOR_OPAQUE_BLACK)
+        into.*.real[c] = if one { 1.0 } else { 0.0 }
+        into.*.whole[c] = if one { 1 } else { 0 }
+        c += 1
+    }
+    return true
+}
+
+// The comparison (SQ_TEX_DEPTH_COMPARE): the reference against the texel.
+fn compared(function: u32, reference: f64, texel: f64) -> f64 {
+    var holds = function == 7
+    if function == 1 { holds = reference < texel }
+    if function == 2 { holds = reference == texel }
+    if function == 3 { holds = reference <= texel }
+    if function == 4 { holds = reference > texel }
+    if function == 5 { holds = reference != texel }
+    if function == 6 { holds = reference >= texel }
+    return if holds { 1.0 } else { 0.0 }
+}
+
+// A channel of the result: what the descriptor's select names.
+fn selected(tex: *const Texture, texel: *const Texel, channel: usize) -> u32 {
+    const s = tex.*.select[channel]
+    if s == gp.SQ_SEL_0 { return 0 }
+    if s == gp.SQ_SEL_1 { return if isInteger(tex) { 1 } else { 0x3F800000 } }
+    const c = @intCast(usize, s - packets.SQ_SEL_X)
+    return if isInteger(tex) { texel.*.whole[c] } else { bitsOf(texel.*.real[c]) }
+}
+
+// A float coordinate in texels with 8 bits after the point.
+fn texels(word: u32, size: u32, normalized: bool, truncate: bool, into: *i64, t: *Trouble) -> bool {
+    if (word & 0x7F800000) == 0x7F800000 { return trouble(t, Fault.unknown, @intCast(u64, word)) }
+    var x = @floatCast(f64, floatOf(word)) * 256.0
+    if normalized { x *= @floatFromInt(f64, size) }
+    // (the hardware's coordinate has fewer bits: past them no source says
+    // what it takes)
+    if x > 1099511627776.0 || x < -1099511627776.0 { return trouble(t, Fault.unknown, @intCast(u64, word)) }
+    into.* = @intFromFloat(i64, @floor(if truncate { x } else { x + 0.5 }))
+    return true
+}
+
+// How many address registers the instruction reads.
+pub fn addressWords(ask: *const Ask) -> u32 {
+    if ask.*.kind == Kind.size { return 1 }
+    if ask.*.kind == Kind.load { return 2 }
+    return 2 + (if ask.*.compared { @intCast(u32, 1) } else { 0 }) + (if ask.*.offset { @intCast(u32, 1) } else { 0 })
+}
+
+// Whether the instruction reads a sampler.
+pub fn sampled(ask: *const Ask) -> bool { return ask.*.kind == Kind.sample || ask.*.kind == Kind.gather }
+
+// One lane: the four channels of the result (the dmask is the caller's),
+// a gather's four texels. The sampler counts where `sampled` says so.
+pub fn lookUp(ask: *const Ask, tex: *const Texture, s: *const Sampler, address: *const [4]u32, read: Reader, into: *[4]u32, t: *Trouble) -> bool {
+    if ask.*.kind == Kind.size {
+        // image_get_resinfo: width, height, depth, levels of the level
+        // asked for
+        if address.*[0] != 0 { return trouble(t, Fault.unknown, @intCast(u64, address.*[0])) }
+        into.* = [4]u32{ tex.*.width, tex.*.height, 1, 1 }
+        return true
+    }
+    var texel: Texel = undefined
+    var c: usize = 0
+    if ask.*.kind == Kind.load {
+        if !ask.*.whole { return trouble(t, Fault.unknown, 0) }
+        const x = address.*[0]
+        const y = address.*[1]
+        if x < tex.*.width && y < tex.*.height {
+            if !fetch(tex, x, y, read, &texel, t) { return false }
+        } else {
+            while c < 4 {
+                texel.real[c] = 0.0
+                texel.whole[c] = 0
+                c += 1
+            }
+        }
+        c = 0
+        while c < 4 {
+            into.*[c] = selected(tex, &texel, c)
+            c += 1
+        }
+        return true
+    }
+    const sampler = s.*
+    if ask.*.whole { return trouble(t, Fault.notModelled, 0) }
+    // An integer is not filtered, and what the hardware does when asked to
+    // is not said; a gather of one takes another path in ACO.
+    if isInteger(tex) && (sampler.linear || ask.*.kind == Kind.gather || ask.*.compared) { return trouble(t, Fault.unknown, 0) }
+    var next: usize = 0
+    var offsets = [2]i64{ 0, 0 }
+    if ask.*.offset {
+        // six bits a coordinate, a byte apart (the GCN3 document, 8.2.4)
+        while c < 2 {
+            var o = @intCast(i64, (address.*[0] >> @intCast(u5, 8 * c)) & 0x3F)
+            if o >= 32 { o -= 64 }
+            offsets[c] = o
+            c += 1
+        }
+        if (address.*[0] & ~@intCast(u32, 0x3F3F3F)) != 0 { return trouble(t, Fault.unknown, @intCast(u64, address.*[0])) }
+        next = 1
+    }
+    var reference: f64 = 0.0
+    if ask.*.compared {
+        reference = @floatCast(f64, floatOf(address.*[next]))
+        next += 1
+    }
+    const four = sampler.linear || ask.*.kind == Kind.gather
+    var u: i64 = 0
+    var v: i64 = 0
+    if !texels(address.*[next], tex.*.width, !sampler.unnormalized, sampler.truncate && !four, &u, t) { return false }
+    if !texels(address.*[next + 1], tex.*.height, !sampler.unnormalized, sampler.truncate && !four, &v, t) { return false }
+    if !four {
+        if !wrapped(tex, &sampler, (u >> 8) + offsets[0], (v >> 8) + offsets[1], read, &texel, t) { return false }
+        if ask.*.compared { oneChannel(&texel, compared(sampler.compare, reference, texel.real[0])) }
+        c = 0
+        while c < 4 {
+            into.*[c] = if ask.*.compared { bitsOf(texel.real[c]) } else { selected(tex, &texel, c) }
+            c += 1
+        }
+        return true
+    }
+    // The four texels around the coordinate less a half.
+    u -= 128
+    v -= 128
+    const wu = @floatFromInt(f64, u & 0xFF) / 256.0
+    const wv = @floatFromInt(f64, v & 0xFF) / 256.0
+    const i = (u >> 8) + offsets[0]
+    const j = (v >> 8) + offsets[1]
+    var corners: [4]Texel = undefined
+    var k: usize = 0
+    while k < 4 {
+        const right = @intCast(i64, k & 1)
+        const below = @intCast(i64, k >> 1)
+        if !wrapped(tex, &sampler, i + right, j + below, read, &corners[k], t) { return false }
+        if ask.*.compared { oneChannel(&corners[k], compared(sampler.compare, reference, corners[k].real[0])) }
+        k += 1
+    }
+    if ask.*.kind == Kind.gather {
+        // The one channel the dmask names, of (i, j + 1), (i + 1, j + 1),
+        // (i + 1, j), (i, j).
+        const order = [4]usize{ 2, 3, 1, 0 }
+        var channel: usize = 0
+        while channel < 4 && ((ask.*.mask >> @intCast(u5, channel)) & 1) == 0 { channel += 1 }
+        if channel == 4 || (ask.*.mask >> @intCast(u5, channel)) != 1 { return trouble(t, Fault.unknown, @intCast(u64, ask.*.mask)) }
+        k = 0
+        while k < 4 {
+            into.*[k] = if ask.*.compared { bitsOf(corners[order[k]].real[0]) } else { selected(tex, &corners[order[k]], channel) }
+            k += 1
+        }
+        return true
+    }
+    c = 0
+    while c < 4 {
+        const above = corners[0].real[c] * (1.0 - wu) + corners[1].real[c] * wu
+        const under = corners[2].real[c] * (1.0 - wu) + corners[3].real[c] * wu
+        texel.real[c] = above * (1.0 - wv) + under * wv
+        texel.whole[c] = 0
+        c += 1
+    }
+    c = 0
+    while c < 4 {
+        into.*[c] = if ask.*.compared { bitsOf(texel.real[c]) } else { selected(tex, &texel, c) }
+        c += 1
+    }
+    return true
+}
+
+// A comparison's answer, in the first channel.
+fn oneChannel(texel: *Texel, value: f64) -> void {
+    texel.*.real = [4]f64{ value, 0.0, 0.0, 1.0 }
+}

@@ -1,0 +1,171 @@
+// The NVMe driver (projects/brix/kernel/nvme.mlx, built for the host)
+// against a controller played by a thread (tests/support/nvme_card.mlx),
+// what it does when the controller does not do as it should:
+// - a disk started, a block and a transfer of 64 read, one written and
+//   read back;
+// - a command that gets no answer within its deadline: the call fails, and
+//   nothing the controller does with that command afterwards is taken for
+//   another's. (submit left the command at the controller and the queue's
+//   head where it was: the late completion was taken for the next
+//   command's, which was said done before it had run: the read after it
+//   gave the first one's bytes.) The controller is reset before it is
+//   given anything more, and the disk goes on;
+// - two such commands in a row: the disk is taken offline and its
+//   controller asked nothing more; the same when the controller does not
+//   stop for its reset;
+// - a completion with the identifier of no command of ours: passed over;
+// - a namespace with metadata beside its blocks, one of blocks of 64 KiB
+//   or of no size: refused. (The metadata went to physical address 0.)
+//   The format's number read from its seven bits;
+// - doorbells beyond the registers that are mapped: refused, none rung;
+// - the shutdown: the queues deleted, submission before completion, then
+//   the notification (CC.SHN), waited for, and nothing after it; one the
+//   controller does not finish ends with its deadline.
+// Exits 13.
+const std = @import("std")
+const nvme = @import("../projects/brix/kernel/nvme.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const device_memory = @import("./support/device_memory.mlx")
+const card = @import("./support/nvme_card.mlx")
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stdout(), text) }
+
+var disk: nvme.NvmeDisk = undefined // (per run)
+var bytes: [32768]u8 = undefined // (per run)
+
+// The disk made ready anew, as at a boot.
+fn boot() -> bool {
+    disk.present = false
+    disk.index = 0
+    disk.regs = card.registers
+    disk.cid = 0
+    return disk.start()
+}
+
+// `count` blocks from `block` on read: whether they say what they should.
+fn reads(block: usize, count: usize) -> bool {
+    var k: usize = 0
+    while k < count * 512 {
+        bytes[k] = 0
+        k += 1
+    }
+    if disk.read(block * 512, &bytes, count * 512) != @intCast(isize, count * 512) { return false }
+    k = 0
+    while k < count * 512 {
+        if bytes[k] != card.blockByte(block + k / 512) { return false }
+        k += 1
+    }
+    return true
+}
+
+fn refuses(block: usize) -> bool { return disk.read(block * 512, &bytes, 512) < 0 }
+
+fn check() -> u8 {
+    if !boot() || disk.blockSize != 512 || disk.sizeInBytes() != card.BLOCKS * 512 { return 1 }
+    if !reads(3, 1) || !reads(64, 64) { return 2 }
+    var k: usize = 0
+    while k < 1024 {
+        bytes[k] = 0xA5
+        k += 1
+    }
+    // (Half a block, two whole ones less that half: the rest is kept.)
+    if disk.write(200 * 512 + 256, &bytes, 768) != 768 || !disk.flush() { return 3 }
+    if disk.read(200 * 512, &bytes, 1024) != 1024 { return 4 }
+    if bytes[0] != card.blockByte(200) || bytes[255] != card.blockByte(200) || bytes[256] != 0xA5 || bytes[1023] != 0xA5 { return 5 }
+
+    // One command held past its deadline, finished after the call gave up.
+    var from = @intCast(usize, card.told)
+    var log = console.logLength()
+    @atomicStore(u32, &card.hold, 1, release)
+    if !refuses(5) { return 10 }
+    @atomicStore(u32, &card.release_held, 1, release)
+    while @atomicLoad(u32, &card.release_held, acquire) != 0 { @pause() }
+    if !reads(6, 1) || !reads(7, 1) { return 11 }
+    if !card.did(from, "hREqQIrr") { return 12 }
+    if !device_memory.logged(log, "nvme: a command got no answer") || !device_memory.logged(log, "was reset") { return 13 + 100 }
+
+    // Again, with a command done between the two: still a disk.
+    @atomicStore(u32, &card.hold, 1, release)
+    if !refuses(5) || !reads(8, 1) { return 14 }
+
+    // Two in a row: offline, and the controller is asked nothing more.
+    log = console.logLength()
+    @atomicStore(u32, &card.hold, 2, release)
+    if !refuses(5) || !refuses(6) { return 15 }
+    from = @intCast(usize, card.told)
+    if !refuses(7) || disk.flush() || disk.write(0, &bytes, 512) >= 0 { return 16 }
+    if !card.did(from, "") || !device_memory.logged(log, "taken offline") { return 17 }
+
+    // A controller that does not stop for its reset.
+    if !boot() { return 20 }
+    @atomicStore(u32, &card.hold, 1, release)
+    @atomicStore(u32, &card.stuck, 1, release)
+    from = @intCast(usize, card.told)
+    if !refuses(5) || !refuses(6) || !card.did(from, "h") { return 21 }
+    @atomicStore(u32, &card.stuck, 0, release)
+
+    // A completion of no command of ours.
+    if !boot() || !reads(9, 1) { return 25 }
+    log = console.logLength()
+    @atomicStore(u32, &card.stray, 1, release)
+    if !reads(10, 1) || !reads(11, 1) { return 26 }
+    if !device_memory.logged(log, "completion") { return 27 }
+
+    // Formats that are not driven, and the seven bits of the number.
+    log = console.logLength()
+    card.metadata = 8
+    if boot() { return 30 }
+    if !device_memory.logged(log, "8 bytes of metadata") { return 31 }
+    card.metadata = 0
+    card.lbads = 0
+    if boot() { return 32 }
+    card.lbads = 16
+    if boot() { return 33 }
+    card.lbads = 12
+    // (Format 0x12: bit 4 of it is bit 5 of FLBAS.)
+    card.flbas = 0x22
+    if !boot() || disk.blockSize != 4096 { return 34 }
+    card.lbads = 9
+    card.flbas = 0
+
+    // Doorbells 8 KiB apart end beyond what is mapped.
+    log = console.logLength()
+    card.setStride(11)
+    from = @intCast(usize, card.told)
+    if boot() { return 40 }
+    if !card.did(from, "") || !device_memory.logged(log, "doorbells") { return 41 }
+    k = card.MAPPED
+    while k < card.MAPPED + 0x4000 {
+        if device_memory.wordAt(card.registers + k).* != 0 { return 42 }
+        k += 4
+    }
+    card.setStride(0)
+
+    return ending()
+}
+
+// The end of a disk.
+fn ending() -> u8 {
+    if !boot() || !reads(12, 1) { return 50 }
+    var from = @intCast(usize, card.told)
+    disk.beginShutdown()
+    if !disk.finishShutdown() { return 51 }
+    if !card.did(from, "iDdS") { return 52 }
+    if !refuses(13) || disk.flush() || !card.did(from, "iDdS") { return 53 }
+    // One that never finishes: its deadline ends it.
+    if !boot() { return 54 }
+    @atomicStore(u32, &card.sleepless, 1, release)
+    const log = console.logLength()
+    disk.beginShutdown()
+    if disk.finishShutdown() { return 55 }
+    if !device_memory.logged(log, "shutdown") { return 56 }
+    return 13
+}
+
+pub fn main() -> u8 {
+    if !device_memory.init() || !card.start() { return 90 }
+    const result = check()
+    card.stop()
+    if result == 13 { say("nvme: no command's completion is taken for another's, no format driven that is not known, the shutdown in its order\n") }
+    return result
+}

@@ -194,6 +194,7 @@ pub fn genStatement(n: usize) -> void {
         return
     }
     if k == ast.GOTO || k == ast.JUMP {
+        gen.unwindTo(node.*.label)
         x86.jump(node.*.label)
         return
     }
@@ -220,6 +221,7 @@ pub fn genStatement(n: usize) -> void {
 fn constantCondition(n: usize) -> i64 {
     var c = n
     while ast.kindOf(c) == ast.CAST && types.isInteger(ast.typeOf(ast.node(c).*.lhs)) { c = ast.node(c).*.lhs }
+    if ast.kindOf(c) == ast.IN_CONSTANT { return 0 }
     if ast.kindOf(c) != ast.NUM || !types.isInteger(ast.typeOf(c)) { return -1 }
     return if ast.node(c).*.value != 0 { 1 } else { 0 }
 }
@@ -268,6 +270,26 @@ pub fn hasLabel(n: usize) -> bool {
     return false
 }
 
+// Whether one of the statements from `n` on defines `label`: a label or a
+// case, or a loop's or a switch's end or continuation (not one of a
+// statement expression inside them).
+pub fn definesLabel(first: usize, label: u32) -> bool {
+    var n = first
+    while n != 0 {
+        const node = ast.node(n)
+        const k = node.*.kind
+        if (k == ast.CASE || k == ast.LABEL) && (node.*.label == label || definesLabel(node.*.lhs, label)) { return true }
+        if k == ast.FOR || k == ast.DO || k == ast.SWITCH {
+            if node.*.breakLabel == label || (k != ast.SWITCH && node.*.continueLabel == label) { return true }
+        }
+        if (k == ast.IF || k == ast.FOR || k == ast.DO || k == ast.SWITCH) && definesLabel(node.*.then, label) { return true }
+        if k == ast.IF && definesLabel(node.*.els, label) { return true }
+        if k == ast.BLOCK && definesLabel(node.*.body, label) { return true }
+        n = node.*.next
+    }
+    return false
+}
+
 // ---------------------------------------------------------------------------
 // Functions
 
@@ -276,8 +298,10 @@ fn paramNext(cell: usize) -> usize { return base.getWord(cell + 8) }
 
 // Gives the parameters passed in memory their place above rbp and every
 // other local its place below; returns the bytes of named parameters in
-// memory (a variadic function's first unnamed one is after them).
-pub fn assignOffsets(fn_obj: usize) -> i64 {
+// memory (a variadic function's first unnamed one is after them) and the
+// general-purpose and SSE registers the named parameters take (its first
+// unnamed ones come in the next).
+pub fn assignOffsets(fn_obj: usize) -> (i64, i64, i64) {
     var top: i64 = 16
     var bottom: i64 = 0
     var gp: i64 = 0
@@ -294,7 +318,7 @@ pub fn assignOffsets(fn_obj: usize) -> i64 {
                 const fp2: i64 = if size > 8 && gen.hasFloat(ty, 8, 16, 0) { 1 } else { 0 }
                 const gp1: i64 = 1 - fp1
                 const gp2: i64 = if size > 8 { 1 - fp2 } else { 0 }
-                if fp + fp1 + fp2 <= 8 && gp + gp1 + gp2 <= 6 {
+                if gen.fitsRegisters(ty, gp, fp) {
                     fp += fp1 + fp2
                     gp += gp1 + gp2
                     inRegisters = true
@@ -310,9 +334,9 @@ pub fn assignOffsets(fn_obj: usize) -> i64 {
             gp += 1
         }
         if !inRegisters {
-            var alignment = types.alignOf(ty)
-            if alignment < 8 { alignment = 8 }
-            top = types.alignTo(top, alignment)
+            // (Aligned from the area's start, at rbp + 16, which is
+            // aligned itself: gen.pushArguments.)
+            top = types.alignTo(top - 16, gen.argumentAlignment(ty)) + 16
             ast.obj(p).*.offset = top
             top += types.size(ty)
         }
@@ -353,7 +377,7 @@ pub fn assignOffsets(fn_obj: usize) -> i64 {
         local = ast.obj(local).*.next
     }
     ast.obj(fn_obj).*.stackSize = types.alignTo(bottom, 16)
-    return types.alignTo(top, 8) - 16
+    return (types.alignTo(top, 8) - 16, if gp > 6 { 6 } else { gp }, if fp > 8 { 8 } else { fp })
 }
 
 // Stores the low `size` bytes of register `r` at rbp + `offset`.
@@ -412,23 +436,12 @@ fn storeParameters(fn_obj: usize) -> void {
 // The va_list header and register save area of a variadic function:
 // gp_offset, fp_offset, overflow_arg_area, reg_save_area, then rdi..r9
 // and xmm0..xmm7 (16 bytes each), as the System V ABI lays them out.
-fn saveVariadicRegisters(fn_obj: usize, namedInMemory: i64) -> void {
-    var gp: i64 = 0
-    var fp: i64 = 0
-    var cell = ast.obj(fn_obj).*.params
-    while cell != 0 {
-        const ty = ast.obj(paramObj(cell)).*.ty
-        if gen.isLongDouble(ty) {
-            // In memory: no register.
-        } else if gen.isFloat(ty) {
-            fp += 1
-        } else {
-            gp += 1
-        }
-        cell = paramNext(cell)
-    }
-    if gp > 6 { gp = 6 }
-    if fp > 8 { fp = 8 }
+// `gp` and `fp` are the registers the named parameters take, as
+// assignOffsets classed them. (Counted here anew, one general register
+// for every parameter but a floating one: a named struct in two general
+// registers, in SSE registers or in memory gave va_start offsets that
+// read a named parameter again or skipped an argument.)
+fn saveVariadicRegisters(fn_obj: usize, namedInMemory: i64, gp: i64, fp: i64) -> void {
     const area = ast.obj(ast.obj(fn_obj).*.vaArea).*.offset
     x86.storeImmediate32(area, gp * 8)
     x86.storeImmediate32(area + 4, 48 + fp * 16)
@@ -457,7 +470,7 @@ pub fn genFunction(fn_obj: usize) -> void {
     if interp.trace { tokens.warnAt(ast.obj(fn_obj).*.token, base.join("generating ", base.nameOf(if ast.obj(fn_obj).*.linkName != 0 { ast.obj(fn_obj).*.linkName } else { ast.obj(fn_obj).*.name }))) }
     returnLabel = gen.newLabel()
     gen.resetDepth()
-    const namedInMemory = assignOffsets(fn_obj)
+    const named = assignOffsets(fn_obj)
     // Through the LIR (the default, -fbackend=lir) when the lowering
     // covers it.
     if ir.genFunction(fn_obj) { return }
@@ -479,7 +492,7 @@ pub fn genFunction(fn_obj: usize) -> void {
         x86.store(x86.RBP, ast.obj(base.getWord(cell + 8)).*.offset, x86.RAX, 8)
         cell = base.getWord(cell + 16)
     }
-    if ast.obj(fn_obj).*.vaArea != 0 { saveVariadicRegisters(fn_obj, namedInMemory) }
+    if ast.obj(fn_obj).*.vaArea != 0 { saveVariadicRegisters(fn_obj, named.0, named.1, named.2) }
     storeParameters(fn_obj)
     genStatement(ast.obj(fn_obj).*.body)
     if gen.currentDepth() != 0 { ast.errorAt(ast.obj(fn_obj).*.body, "internal error: unbalanced stack") }

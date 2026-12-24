@@ -1,0 +1,928 @@
+// The borrow walk (Smart Threads step L4; spec/00-language/ownership.xml,
+// "Borrows"; docs/internals/threads/SMART-LANG.md 4.3): a function's body
+// read once after it is typed, in the order of its text, with what typing
+// left for each node (ownership_table.mlx). It finds what is a borrow of
+// what, tells sema/borrows.mlx what it meets, says what that refused
+// (MLX-E6007, MLX-E6008), and marks the call arguments that are borrows
+// for the lowering.
+//
+// A place and a value. `x`, `x.f`, `x[i]`, `p.*` are places: what `&place`
+// borrows (`address`) and what an address read from the place borrows
+// (`loaded`) are two answers. `&list` of an owner `list` is a borrow of
+// it; the `length` read from it is a number and none. The type of what is
+// read decides last: a value whose type holds no address is no borrow,
+// whatever it came through.
+//
+// Bindings (borrows.mlx):
+//   - a local or a parameter of a class-qualified type is an anchor from
+//     its declaration on, and so is a parameter that holds an unqualified
+//     address of a class-qualified type (`self: *const Self` of an owner:
+//     whose it is, the caller knows);
+//   - a local declared with a borrow is a borrow binding, of any type;
+//   - an unqualified address of a class-qualified type read from a field,
+//     an element, a module's variable, or given by a call that took no
+//     borrow, is a borrow of what it was read through: an anchor made
+//     where it is met (LOADED).
+//
+// A program that uses no class-qualified type is not walked: `touched`
+// asks the types of the body first.
+//
+// A generic function's body is typed for each of its instances by the
+// lowering alone. For an instance a class-qualified type is met in, it is
+// typed once more, by sema, and walked (functions.mlx,
+// analyzeGenericInstance; ir/lower.mlx, classTypeMet).
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const declarations = @import("./declarations.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const builtins = @import("../builtins.mlx")
+const predicates = @import("./predicates.mlx")
+const table = @import("./ownership_table.mlx")
+const unsafe_boundary = @import("./unsafe_boundary.mlx")
+const borrows = @import("./borrows.mlx")
+const borrow_types = @import("./borrow_types.mlx")
+const classes = @import("./classes.mlx")
+
+pub const Buffer = lexer.Buffer
+pub const NodeStore = ast_store.Store
+pub const TypeStore = types_module.Store
+pub const SymbolStore = symbols_module.Store
+const Kind = types_module.Kind
+
+const NONE: usize = 18446744073709551615
+const MAX_LOOPS: usize = 32
+// What a binding is known by (as in ownership.mlx): a local's
+// declaration, another symbol's number; and the token an address without
+// a binding was read at.
+const BY_SYMBOL: usize = 9223372036854775808
+const BY_TOKEN: usize = 4611686018427387904
+
+const Place = struct {
+    // What `&place` borrows, and what an address read from it does.
+    address: borrows.Value
+    loaded: borrows.Value
+    // The binding the place is (a part of), reached without an address
+    // (its symbol; NONE: none). An `@owned` address read from it is a
+    // borrow of it.
+    root: usize
+    // What a value read back is named after: the binding or the variable
+    // the place starts at (its symbol, or NONE) and the token of its name.
+    base: usize
+    token: usize
+    // The place is memory something is read back from (a field, an
+    // element, what an address points at, a parameter, a module's
+    // variable), not a local whose binding says what it holds.
+    memory: bool
+    // The place itself is declared `@owned`.
+    owned: bool
+}
+
+// The function being walked.
+var source: []const u8 = undefined
+var path: []const u8 = undefined
+var tokens: Buffer = undefined
+var nodes: *NodeStore = undefined
+var types: *TypeStore = undefined
+var symbols: *SymbolStore = undefined
+var function_node: usize = NONE
+var instance: usize = NONE
+var returns_owner = false
+var loop_depth: usize = 0
+var loop_label: [MAX_LOOPS]usize = undefined
+var loop_base: [MAX_LOOPS]usize = undefined
+var loop_deferred: [MAX_LOOPS]usize = undefined
+var loop_value: [MAX_LOOPS]borrows.Value = undefined
+// (A LOADED anchor a `break` value borrows, that ended with the block.)
+var loop_loaded: [MAX_LOOPS]bool = undefined
+
+fn get(node_index: usize) -> ast.Node { return ast_store.Store.get(nodes, node_index) }
+
+fn tokenKind(token_index: usize) -> lexer.Kind { return lexer.tokenAt(tokens, token_index).kind }
+
+fn tokenText(token_index: usize) -> []const u8 {
+    if token_index == NONE { return "" }
+    const token = lexer.tokenAt(tokens, token_index)
+    return source[token.start..token.start + token.length]
+}
+
+fn textIs(text: []const u8, expected: []const u8) -> bool {
+    if text.length != expected.length { return false }
+    var index: usize = 0
+    while index < text.length {
+        if text[index] != expected[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+fn kindOf(type_id: usize) -> Kind { return types_module.get(types, type_id).*.kind }
+
+fn has(type_id: usize, answer: usize) -> bool { return borrow_types.has(types, type_id, answer) }
+
+fn isType(type_id: usize) -> bool { return type_id != 0 && kindOf(type_id) == Kind.type_type }
+
+// The token a node is said at (as ownership.mlx has it): a call's callee
+// name, else its own.
+fn placeToken(node_index: usize) -> usize {
+    const node = get(node_index)
+    if node.tag == ast.Tag.call_expression && node.lhs != NONE {
+        const callee = get(node.lhs)
+        if callee.mainToken != NONE { return callee.mainToken }
+    }
+    if node.tag == ast.Tag.unary_expression && node.lhs != NONE {
+        const kind = tokenKind(node.mainToken)
+        if kind == lexer.Kind.dot_asterisk || kind == lexer.Kind.dot_question { return placeToken(node.lhs) }
+    }
+    if node.tag == ast.Tag.index_expression && node.lhs != NONE { return placeToken(node.lhs) }
+    return node.mainToken
+}
+
+fn keyOf(symbol: usize) -> usize {
+    const value = symbols_module.symbolAt(symbols, symbol)
+    if value.*.flags & symbols_module.FLAG_LOCAL != 0 { return value.*.declaration }
+    return symbol | BY_SYMBOL
+}
+
+fn isLocal(symbol: usize) -> bool {
+    return symbols_module.symbolAt(symbols, symbol).*.flags & (symbols_module.FLAG_LOCAL | symbols_module.FLAG_PARAMETER) != 0
+}
+
+// Whether the symbol is one of the function's own parameters (a loop's
+// capture carries the flag too).
+fn isParameter(symbol: usize) -> bool {
+    if symbol == NONE || symbols_module.symbolAt(symbols, symbol).*.flags & symbols_module.FLAG_PARAMETER == 0 { return false }
+    var parameter = get(function_node).lhs
+    while parameter != NONE {
+        const found = table.symbolOf(parameter)
+        if found.0 && found.1 == symbol { return true }
+        parameter = get(parameter).next
+    }
+    return false
+}
+
+fn nameOfSymbol(symbol: usize) -> []const u8 {
+    const value = symbols_module.symbolAt(symbols, symbol)
+    return value.*.namePointer[0..value.*.nameLength]
+}
+
+// ---------------------------------------------------------------------------
+// Places.
+
+// A value that is no place: its address is its own (a slice's, a
+// pointer's), and what is read of it is it.
+fn made(value: borrows.Value) -> Place {
+    return Place.{ .address = value, .loaded = value, .root = NONE, .base = NONE, .token = NONE, .memory = false, .owned = false }
+}
+
+// What the address `value` points at; `from`: the place it was read from.
+fn behind(value: borrows.Value, from: *Place) -> Place {
+    return Place.{ .address = value, .loaded = value, .root = NONE, .base = from.*.base, .token = from.*.token, .memory = true, .owned = false }
+}
+
+// The anchor for an address read back through `place`: the binding the
+// place starts at, declared here when the rules do not know it yet.
+fn loadedAnchor(place: *Place) -> usize {
+    if place.*.base == NONE {
+        if place.*.token == NONE { return NONE }
+        const key = place.*.token | BY_TOKEN
+        const known = borrows.find(key)
+        if known != NONE { return known }
+        return borrows.anchor(key, tokenText(place.*.token), borrows.LOADED)
+    }
+    const key = keyOf(place.*.base)
+    const known = borrows.find(key)
+    if known != NONE { return known }
+    return borrows.anchor(key, nameOfSymbol(place.*.base), if isParameter(place.*.base) { borrows.PARAMETER } else { borrows.LOADED })
+}
+
+// What a value of type `type_id` read from `place` borrows.
+fn read(place: *Place, type_id: usize) -> borrows.Value {
+    if type_id != 0 && !has(type_id, borrow_types.ADDRESS) && kindOf(type_id) != Kind.anytype_type { return borrows.none() }
+    if borrows.isBorrow(place.*.loaded) { return place.*.loaded }
+    // Root 1: an `@owned` address used as an address; root 7: a value of
+    // a `@local` type.
+    if place.*.root != NONE && (place.*.owned || has(type_id, borrow_types.OWNED | borrow_types.LOCAL)) {
+        const anchor = borrows.find(keyOf(place.*.root))
+        if anchor != NONE { return borrows.of(anchor) }
+    }
+    if place.*.memory && has(type_id, borrow_types.TYPED) { return borrows.of(loadedAnchor(place)) }
+    return borrows.none()
+}
+
+fn walkIdentifier(node_index: usize) -> Place {
+    var place = made(borrows.none())
+    place.token = get(node_index).mainToken
+    const found = table.symbolOf(node_index)
+    if !found.0 { return place }
+    place.base = found.1
+    place.memory = true
+    if !isLocal(found.1) { return place }
+    place.root = found.1
+    if !isParameter(found.1) { place.memory = false }
+    const binding = borrows.find(keyOf(found.1))
+    if binding == NONE { return place }
+    const flags = borrows.flagsOf(binding)
+    if flags & borrows.BORROW != 0 {
+        place.address = borrows.of(binding)
+        place.loaded = place.address
+    } else if has(symbols_module.symbolAt(symbols, found.1).*.typeId, borrow_types.QUALIFIED) {
+        place.address = borrows.of(binding)
+    }
+    return place
+}
+
+// Whether the place at `node_index` is declared as an `@owned` address:
+// one read through a `const` path has the `const` form of its type (R6).
+fn ownedPlace(node_index: usize) -> bool { return table.flagsOf(node_index) & table.OWNED_PLACE != 0 }
+
+fn walkField(node_index: usize) -> Place {
+    const node = get(node_index)
+    var place = made(borrows.none())
+    place.token = node.mainToken
+    if node.lhs == NONE { return place }
+    const base_type = table.typeOf(node.lhs)
+    // A declaration of a module (or of a type): static, and what is read
+    // from it is named after it.
+    if base_type == 0 || isType(base_type) || kindOf(base_type) == Kind.module {
+        place.memory = true
+        return place
+    }
+    place = walk(node.lhs)
+    const kind = kindOf(base_type)
+    if kind == Kind.slice { return made(read(&place, base_type)) }
+    // (`p.field` for `p.*.field` in a generic function's body.)
+    if types_module.isMemberPointer(types, base_type) && declarations.fieldTypeNamed(source, tokens, types, types_module.get(types, base_type).*.lhs, node.mainToken) != 0 {
+        const address = read(&place, base_type)
+        place = behind(address, &place)
+    }
+    place.owned = ownedPlace(node_index)
+    place.memory = true
+    return place
+}
+
+fn walkIndex(node_index: usize) -> Place {
+    const node = get(node_index)
+    const base_type = table.typeOf(node.lhs)
+    var place = walk(node.lhs)
+    if base_type != 0 && (kindOf(base_type) == Kind.array || kindOf(base_type) == Kind.vector) {
+        const index = walkValue(node.rhs)
+        place.memory = true
+        place.owned = ownedPlace(node_index)
+        return place
+    }
+    const address = read(&place, base_type)
+    const index = walkValue(node.rhs)
+    return behind(address, &place)
+}
+
+fn walkUnary(node_index: usize) -> Place {
+    const node = get(node_index)
+    const operator = tokenKind(node.mainToken)
+    if operator == lexer.Kind.keyword_comptime || operator == lexer.Kind.dot_question { return walk(node.lhs) }
+    if operator == lexer.Kind.dot_asterisk {
+        var from = walk(node.lhs)
+        const address = read(&from, table.typeOf(node.lhs))
+        return behind(address, &from)
+    }
+    if operator == lexer.Kind.ampersand {
+        const place = walk(node.lhs)
+        return made(place.address)
+    }
+    return made(walkValue(node.lhs))
+}
+
+// The expression at `node_index`, read for what it does and for what it
+// is: a place, or a value (made).
+fn walk(node_index: usize) -> Place {
+    if node_index == NONE { return made(borrows.none()) }
+    const node = get(node_index)
+    // (A type written where a value may stand: `List(u64)` of
+    // `List(u64).init(heap)`.)
+    if isType(table.typeOf(node_index)) { return made(borrows.none()) }
+    if node.tag == ast.Tag.identifier { return walkIdentifier(node_index) }
+    if node.tag == ast.Tag.field_expression { return walkField(node_index) }
+    if node.tag == ast.Tag.index_expression { return walkIndex(node_index) }
+    if node.tag == ast.Tag.unary_expression { return walkUnary(node_index) }
+    if node.tag == ast.Tag.unsafe_expression { return walk(node.lhs) }
+    if node.tag == ast.Tag.call_expression { return made(walkCall(node_index)) }
+    if node.tag == ast.Tag.builtin_call { return walkBuiltin(node_index) }
+    if node.tag == ast.Tag.binary_expression { return made(walkBinary(node_index)) }
+    if node.tag == ast.Tag.slice_expression {
+        const base_type = table.typeOf(node.lhs)
+        var place = walk(node.lhs)
+        const value = if base_type != 0 && kindOf(base_type) == Kind.array { place.address } else { read(&place, base_type) }
+        const lower = walkValue(node.rhs)
+        const upper = walkValue(node.extra)
+        return made(value)
+    }
+    if node.tag == ast.Tag.range_expression {
+        const lower = walkValue(node.lhs)
+        const upper = walkValue(node.rhs)
+        return made(borrows.none())
+    }
+    if node.tag == ast.Tag.aggregate_literal || node.tag == ast.Tag.tuple_literal || node.tag == ast.Tag.array_literal { return made(walkLiteral(node_index)) }
+    if node.tag == ast.Tag.if_statement { return made(walkIf(node_index)) }
+    if node.tag == ast.Tag.match_statement { return made(walkMatch(node_index)) }
+    if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement || node.tag == ast.Tag.for_statement || node.tag == ast.Tag.inline_for_statement { return made(walkLoop(node_index)) }
+    if node.tag == ast.Tag.block { walkBlock(node_index) }
+    return made(borrows.none())
+}
+
+// The expression's value: what it borrows, by its type.
+fn walkValue(node_index: usize) -> borrows.Value {
+    if node_index == NONE { return borrows.none() }
+    var place = walk(node_index)
+    return read(&place, table.typeOf(node_index))
+}
+
+// ---------------------------------------------------------------------------
+// Lists.
+
+// `value`, an argument written at `argument` of type `type_id`, given to
+// a parameter that may write through it when `mutable`: a use of what it
+// borrows, an entry of the argument list, and a mark for the lowering.
+// `said`: the node a refused mutable use is said at.
+fn argumentUse(value: borrows.Value, argument: usize, mutable: bool, contents: bool, said: usize) -> void {
+    if !borrows.isBorrow(value) { return }
+    if mutable { useMutably(value, said) }
+    borrows.listBorrow(value, mutable)
+    borrows.mark(@intFromPtr(nodes), instance, argument, if contents { borrows.CONTENTS } else { 0 }, borrows.anchorName(value))
+}
+
+fn useMutably(value: borrows.Value, node_index: usize) -> void {
+    if value.reading { return }
+    var index: usize = 0
+    while index < value.count {
+        borrows.mutableUse(value.parents[index], node_index)
+        index += 1
+    }
+}
+
+// The type of parameter `index` of the function type; 0 when it has no
+// type of its own there (a generic function's).
+fn parameterType(function_type: usize, index: usize) -> usize {
+    if function_type == 0 { return 0 }
+    const value = types_module.get(types, function_type)
+    if value.*.kind != Kind.function || index >= value.*.extraLength { return 0 }
+    const type_id = types_module.extraAt(types, value.*.extraStart + index)
+    if type_id != 0 && kindOf(type_id) == Kind.anytype_type { return 0 }
+    return type_id
+}
+
+// Whether the parameter `index` of the function the symbol names is
+// written as a `const` address (`v: *const T` of a generic function,
+// whose type is known for an instance alone).
+fn writtenConst(found: bool, symbol: usize, index: usize) -> bool {
+    if !found { return false }
+    const value = symbols_module.symbolAt(symbols, symbol)
+    if value.*.flags & symbols_module.FLAG_FUNCTION == 0 { return false }
+    const context = symbols_module.moduleContext(symbols, value.*.moduleId)
+    if context.nodesAddress == 0 { return false }
+    var its_nodes: *NodeStore = undefined
+    unsafe { its_nodes = @ptrFromInt(*NodeStore, context.nodesAddress) }
+    if value.*.declaration >= its_nodes.*.length { return false }
+    var parameter = ast_store.Store.get(its_nodes, value.*.declaration).lhs
+    var at: usize = 0
+    while parameter != NONE && at < index {
+        parameter = ast_store.Store.get(its_nodes, parameter).next
+        at += 1
+    }
+    if parameter == NONE { return false }
+    const written = ast_store.Store.get(its_nodes, parameter).lhs
+    if written == NONE { return false }
+    const type_node = ast_store.Store.get(its_nodes, written)
+    if type_node.tag != ast.Tag.pointer_type && type_node.tag != ast.Tag.many_pointer_type && type_node.tag != ast.Tag.slice_type { return false }
+    return type_node.extra & 1 != 0
+}
+
+// `x.deinit()` on a whole binding of a non-copyable type: the drop, a move
+// of the binding.
+fn isDrop(callee: ast.Node, receiver: usize) -> bool {
+    if !textIs(tokenText(callee.mainToken), "deinit") || get(receiver).tag != ast.Tag.identifier { return false }
+    const found = table.symbolOf(receiver)
+    if !found.0 || !isLocal(found.1) { return false }
+    const type_id = table.typeOf(receiver)
+    return type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable
+}
+
+fn walkCall(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const flags = table.flagsOf(node_index)
+    const function_type = if node.lhs == NONE { 0 } else { table.typeOf(node.lhs) }
+    const callee_symbol = table.symbolOf(node_index)
+    var given = borrows.none()
+    var classes: usize = 0
+    var position: usize = 0
+    // Every borrow the call is given is the `*const` address of an owner,
+    // or was made by a call that got one (borrows.Value.reading).
+    var reading = true
+    borrows.listBegin(borrows.CALL)
+    if node.lhs != NONE {
+        const callee = get(node.lhs)
+        if callee.tag == ast.Tag.field_expression && callee.lhs != NONE && flags & (table.RECEIVER_POINTER | table.RECEIVER_VALUE) != 0 {
+            const receiver = callee.lhs
+            const receiver_type = table.typeOf(receiver)
+            position = 1
+            if flags & table.RECEIVER_POINTER != 0 && isDrop(callee, receiver) {
+                const binding = borrows.find(keyOf(table.symbolOf(receiver).1))
+                borrows.dropped(binding, node_index)
+                borrows.moved(binding, node_index, borrows.DROPPED)
+            } else {
+                var place = walk(receiver)
+                const by_address = flags & table.RECEIVER_POINTER != 0
+                const value = if by_address { place.address } else { read(&place, receiver_type) }
+                const parameter = parameterType(function_type, 0)
+                const mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { receiver_type })
+                const contents = if by_address { !has(receiver_type, borrow_types.QUALIFIED) } else { !borrow_types.isAddressOfQualified(types, receiver_type) }
+                argumentUse(value, receiver, mutable, contents, node_index)
+                if borrows.isBorrow(value) && !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
+                given = borrows.join(given, value)
+                if !by_address && borrows.isBorrow(value) { classes = classes | borrow_types.of(types, receiver_type) }
+            }
+        } else {
+            const ignored = walk(node.lhs)
+        }
+    }
+    var argument = node.rhs
+    var count: usize = 0
+    while argument != NONE && count < node.extra {
+        const value = walkValue(argument)
+        if borrows.isBorrow(value) {
+            const type_id = table.typeOf(argument)
+            const parameter = parameterType(function_type, position)
+            var mutable = borrow_types.changesOrigin(types, if parameter != 0 { parameter } else { type_id })
+            if mutable && parameter == 0 && writtenConst(callee_symbol.0, callee_symbol.1, position) { mutable = false }
+            argumentUse(value, argument, mutable, !borrow_types.isAddressOfQualified(types, type_id), argument)
+            if !value.reading && !borrow_types.isConstAddressOfOwner(types, parameter) { reading = false }
+            given = borrows.join(given, value)
+            classes = classes | borrow_types.of(types, type_id)
+        }
+        argument = get(argument).next
+        position += 1
+        count += 1
+    }
+    borrows.listEnd(node_index)
+    // The result.
+    const result = table.typeOf(node_index)
+    const answers = borrow_types.of(types, result)
+    const shape = borrows.ResultShape.{
+        .local = answers & borrow_types.LOCAL != 0,
+        .address = result == 0 || answers & borrow_types.ADDRESS != 0,
+        .owner = answers & borrow_types.OWNER != 0,
+        .immutableAddress = answers & borrow_types.DEEP_IMMUTABLE != 0,
+        .sharedAddress = answers & borrow_types.DEEP_SHARED != 0,
+    }
+    var argument_classes: u8 = 0
+    if classes & borrow_types.HAS_IMMUTABLE != 0 { argument_classes = argument_classes | borrows.ARGUMENT_IMMUTABLE }
+    if classes & borrow_types.HAS_SHARED != 0 { argument_classes = argument_classes | borrows.ARGUMENT_SHARED }
+    var value = borrows.resultOf(shape, given, argument_classes)
+    value.reading = reading && borrows.isBorrow(value)
+    if !borrows.isBorrow(value) && answers & borrow_types.TYPED != 0 {
+        // Root 2's last clause: the function that gave it may have read
+        // it from anywhere.
+        var from = made(borrows.none())
+        from.token = placeToken(node_index)
+        return borrows.of(loadedAnchor(&from))
+    }
+    return value
+}
+
+// `@move(b)`: what `b` holds leaves it.
+fn walkMove(node_index: usize) -> borrows.Value {
+    const operand = get(node_index).lhs
+    if operand == NONE || get(operand).tag != ast.Tag.identifier { return borrows.none() }
+    const found = table.symbolOf(operand)
+    if !found.0 || !isLocal(found.1) { return borrows.none() }
+    const binding = borrows.find(keyOf(found.1))
+    if binding == NONE { return borrows.none() }
+    const flags = borrows.flagsOf(binding)
+    borrows.moved(binding, node_index, borrows.MOVED)
+    const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
+    // The value goes on as a borrow: a borrow binding's (an owner that
+    // holds one was refused just now); a `@local` parameter's, which
+    // borrows what its caller holds; one read back from memory.
+    var goes_on = flags & borrows.BORROW != 0 && flags & borrows.OWNER == 0
+    if flags & borrows.BORROW == 0 && flags & borrows.PARAMETER != 0 && has(type_id, borrow_types.LOCAL | borrow_types.TYPED) { goes_on = true }
+    borrows.listMove(binding, goes_on)
+    return if goes_on { borrows.of(binding) } else { borrows.none() }
+}
+
+fn argumentAt(node: ast.Node, index: usize) -> usize {
+    var argument = node.lhs
+    var at: usize = 0
+    while argument != NONE && at < index {
+        argument = get(argument).next
+        at += 1
+    }
+    return argument
+}
+
+// An atomic operation that writes (`value_index`: the value stored; of a
+// compare-exchange the new one): a store, and a borrow is not stored.
+fn walkAtomic(node_index: usize, kind: builtins.Kind) -> Place {
+    const node = get(node_index)
+    const pointer = argumentAt(node, 1)
+    var from = walk(pointer)
+    const pointer_type = table.typeOf(pointer)
+    const address = read(&from, pointer_type)
+    var place = behind(address, &from)
+    if kind == builtins.Kind.atomicLoad { return place }
+    var value_index: usize = 2
+    if kind != builtins.Kind.atomicStore { value_index = 3 }
+    if value_index == 3 && kind != builtins.Kind.atomicRmw { const expected = walkValue(argumentAt(node, 2)) }
+    const stored = argumentAt(node, value_index)
+    borrows.assigned(walkValue(stored), stored, "")
+    if borrow_types.isMutableAddress(types, pointer_type) { useMutably(address, node_index) }
+    // (`xchg` on an `@owned` word moves the old owner out: it is nobody's
+    // borrow.)
+    if types_module.isOwnedWord(types, table.typeOf(node_index)) { return made(borrows.none()) }
+    return place
+}
+
+// An @asm, asked as a call is, operand by operand (asm.xml, Escape): a
+// borrow may be given to it, is marked for the lowering, which knows from
+// the text whether it is kept, and is what an address among its results
+// borrows from.
+fn walkAssembly(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    var given = borrows.none()
+    var argument = if node.lhs == NONE { NONE } else { get(node.lhs).next }
+    var count: usize = 1
+    borrows.listBegin(borrows.CALL)
+    while argument != NONE && count < node.rhs {
+        const value = walkValue(argument)
+        if borrows.isBorrow(value) {
+            const type_id = table.typeOf(argument)
+            argumentUse(value, argument, borrow_types.changesOrigin(types, type_id), !borrow_types.isAddressOfQualified(types, type_id), argument)
+            given = borrows.join(given, value)
+        }
+        argument = get(argument).next
+        count += 1
+    }
+    borrows.listEnd(node_index)
+    return if has(table.typeOf(node_index), borrow_types.ADDRESS) { given } else { borrows.none() }
+}
+
+fn walkBuiltin(node_index: usize) -> Place {
+    const node = get(node_index)
+    const kind = builtins.lookup(source, tokens, node.mainToken)
+    if kind == builtins.Kind.move { return made(walkMove(node_index)) }
+    if kind == builtins.Kind.compileError || kind == builtins.Kind.setEvalBranchQuota || kind == builtins.Kind.import { return made(borrows.none()) }
+    if kind == builtins.Kind.atomicLoad || kind == builtins.Kind.atomicStore || kind == builtins.Kind.atomicRmw || kind == builtins.Kind.cmpxchgWeak || kind == builtins.Kind.cmpxchgStrong { return walkAtomic(node_index, kind) }
+    if kind == builtins.Kind.assembly { return made(walkAssembly(node_index)) }
+    if kind == builtins.Kind.field && node.lhs != NONE {
+        // `@field(x, "f")`: `x.f`.
+        var place = walk(node.lhs)
+        place.memory = true
+        place.owned = ownedPlace(node_index)
+        return place
+    }
+    var value = borrows.none()
+    var argument = node.lhs
+    var count: usize = 0
+    while argument != NONE && count < node.rhs {
+        value = borrows.join(value, walkValue(argument))
+        argument = get(argument).next
+        count += 1
+    }
+    // A cast inside `unsafe` makes a static value: the code answers for it.
+    const cast = kind == builtins.Kind.ptrCast || kind == builtins.Kind.alignCast || kind == builtins.Kind.bitCast || kind == builtins.Kind.ptrFromInt
+    if cast && unsafe_boundary.tokenInside(source, tokens, node.mainToken) { return made(borrows.none()) }
+    return made(value)
+}
+
+fn walkLiteral(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const type_id = table.typeOf(node_index)
+    const aggregate = node.tag == ast.Tag.aggregate_literal
+    const owner = has(type_id, borrow_types.OWNER) && aggregate
+    var value = borrows.none()
+    var member = if aggregate { node.rhs } else { node.lhs }
+    const members = if aggregate { node.extra } else { node.rhs }
+    var count: usize = 0
+    borrows.listBegin(borrows.LITERAL)
+    while member != NONE && count < members {
+        const written = get(member)
+        const initializer = if aggregate { written.rhs } else { member }
+        const given = walkValue(initializer)
+        if borrows.isBorrow(given) {
+            const member_type = if aggregate { declarations.fieldTypeNamed(source, tokens, types, type_id, written.mainToken) } else { table.typeOf(initializer) }
+            borrows.listBorrow(given, borrow_types.changesOrigin(types, member_type))
+            if owner { borrows.ownerMember(given, initializer) } else { value = borrows.join(value, given) }
+        }
+        member = written.next
+        count += 1
+    }
+    borrows.listEnd(node_index)
+    return value
+}
+
+// The name of the module-level variable the target is, "" for any other.
+fn variableName(target: usize) -> []const u8 {
+    const node = get(target)
+    if node.tag == ast.Tag.identifier {
+        const found = table.symbolOf(target)
+        if found.0 && isLocal(found.1) { return "" }
+        return tokenText(node.mainToken)
+    }
+    if node.tag == ast.Tag.field_expression && node.lhs != NONE {
+        const base = table.typeOf(node.lhs)
+        if base == 0 || kindOf(base) == Kind.module { return tokenText(node.mainToken) }
+    }
+    return ""
+}
+
+fn walkAssignment(node_index: usize, operator: lexer.Kind) -> void {
+    const node = get(node_index)
+    const value = walkValue(node.rhs)
+    if operator == lexer.Kind.equal && declarations.isDiscard(source, tokens, nodes, node.lhs) { return }
+    const target = get(node.lhs)
+    if target.tag == ast.Tag.identifier {
+        const found = table.symbolOf(node.lhs)
+        if operator == lexer.Kind.equal {
+            if found.0 && isLocal(found.1) { borrows.moved(borrows.find(keyOf(found.1)), node_index, borrows.ASSIGNED) }
+            borrows.assigned(value, node_index, variableName(node.lhs))
+        }
+        return
+    }
+    const place = walk(node.lhs)
+    useMutably(place.address, node_index)
+    if operator == lexer.Kind.equal { borrows.assigned(value, node_index, variableName(node.lhs)) }
+}
+
+fn walkBinary(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const operator = tokenKind(node.mainToken)
+    if predicates.isAssignment(operator) {
+        walkAssignment(node_index, operator)
+        return borrows.none()
+    }
+    // (Pointer arithmetic gives a pointer into what the pointer borrows.)
+    const left = walkValue(node.lhs)
+    const right = walkValue(node.rhs)
+    return borrows.join(left, right)
+}
+
+// ---------------------------------------------------------------------------
+// Statements.
+
+// An arm: a block, or an expression whose value is the arm's.
+fn walkArm(node_index: usize) -> borrows.Value {
+    if node_index == NONE { return borrows.none() }
+    if isStatement(get(node_index).tag) {
+        walkStatement(node_index)
+        return borrows.none()
+    }
+    return walkValue(node_index)
+}
+
+fn isStatement(tag: ast.Tag) -> bool {
+    return tag == ast.Tag.block || tag == ast.Tag.unsafe_block || tag == ast.Tag.comptime_block || tag == ast.Tag.return_statement || tag == ast.Tag.break_statement || tag == ast.Tag.continue_statement || tag == ast.Tag.defer_statement || tag == ast.Tag.error_defer_statement || tag == ast.Tag.constant_declaration || tag == ast.Tag.variable_declaration
+}
+
+fn walkIf(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const condition = walkValue(node.lhs)
+    const taken = table.flagsOf(node_index)
+    if taken & table.TAKEN_THEN != 0 { return walkArm(node.rhs) }
+    if taken & table.TAKEN_ELSE != 0 { return walkArm(node.extra) }
+    const first = walkArm(node.rhs)
+    return borrows.join(first, walkArm(node.extra))
+}
+
+fn walkMatch(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const subject = walkValue(node.lhs)
+    const one_arm = table.flagsOf(node_index) & table.TAKEN_THEN != 0
+    var value = borrows.none()
+    var arm_index = node.rhs
+    var count: usize = 0
+    while arm_index != NONE && count < node.extra {
+        const arm = get(arm_index)
+        if !one_arm || table.flagsOf(arm_index) & table.TAKEN_THEN != 0 { value = borrows.join(value, walkArm(arm.rhs)) }
+        arm_index = arm.next
+        count += 1
+    }
+    return value
+}
+
+// What a local declared at `node_index` (a declaration, a loop's capture)
+// is to the rules.
+fn bindLocal(symbol: usize, value: borrows.Value, node_index: usize) -> void {
+    const type_id = symbols_module.symbolAt(symbols, symbol).*.typeId
+    var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.OWNER } else { 0 }
+    if type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable {
+        flags = flags | borrows.DROPS
+        if has(type_id, borrow_types.CHANGES) { flags = flags | borrows.CHANGES }
+    }
+    const kept = if type_id != 0 && !has(type_id, borrow_types.ADDRESS | borrow_types.OWNER) { borrows.none() } else { value }
+    if borrows.bind(keyOf(symbol), nameOfSymbol(symbol), kept, flags, node_index) != NONE { return }
+    if has(type_id, borrow_types.QUALIFIED) { const anchor = borrows.anchor(keyOf(symbol), nameOfSymbol(symbol), flags) }
+}
+
+fn walkDeclaration(node_index: usize) -> void {
+    const node = get(node_index)
+    if node.rhs == NONE || isType(table.typeOf(node.rhs)) { return }
+    const value = walkValue(node.rhs)
+    const found = table.symbolOf(node_index)
+    if found.0 { bindLocal(found.1, value, node_index) }
+}
+
+// The loop a `break` with `label_token` (NONE: the innermost) leaves.
+fn loopOf(label_token: usize) -> usize {
+    var depth = loop_depth
+    while depth > 0 {
+        depth -= 1
+        if depth >= MAX_LOOPS { continue }
+        if label_token == NONE || (loop_label[depth] != NONE && textIs(tokenText(label_token), tokenText(loop_label[depth]))) { return depth }
+    }
+    return NONE
+}
+
+fn walkBreak(node_index: usize) -> void {
+    const node = get(node_index)
+    const value = walkValue(node.rhs)
+    const level = loopOf(node.lhs)
+    if level == NONE || !borrows.isBorrow(value) { return }
+    borrows.givenBack(value, node.rhs, loop_deferred[level], loop_base[level], true)
+    loop_value[level] = borrows.join(loop_value[level], borrows.leaving(value, loop_base[level], node_index))
+    if borrows.loadedLeft() != NONE { loop_loaded[level] = true }
+}
+
+// A loop; its value is what its `break`s give.
+fn walkLoop(node_index: usize) -> borrows.Value {
+    const node = get(node_index)
+    const is_while = node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement
+    const level = loop_depth
+    if table.flagsOf(node_index) & table.TAKEN_ELSE != 0 { return borrows.none() }
+    if level >= MAX_LOOPS {
+        borrows.tooMany()
+        return borrows.none()
+    }
+    loop_label[level] = node.endToken
+    loop_base[level] = borrows.bindingCount()
+    loop_deferred[level] = borrows.deferredCount()
+    loop_value[level] = borrows.none()
+    loop_loaded[level] = false
+    borrows.enterBlock()
+    if is_while {
+        const condition = walkValue(node.lhs)
+    } else {
+        // What the elements are read from; a capture by pointer is the
+        // address of an element, one by value a value read from it.
+        const iterable_type = table.typeOf(node.lhs)
+        var place = walk(node.lhs)
+        if iterable_type != 0 && kindOf(iterable_type) != Kind.array {
+            const address = read(&place, iterable_type)
+            place = behind(address, &place)
+        }
+        place.memory = true
+        place.owned = false
+        if node.extra != NONE {
+            const found = table.symbolOf(node.extra)
+            if found.0 {
+                const by_address = get(node.extra).extra & 1 != 0
+                bindLocal(found.1, if by_address { place.address } else { read(&place, symbols_module.symbolAt(symbols, found.1).*.typeId) }, node.extra)
+            }
+        }
+    }
+    loop_depth += 1
+    walkBlock(node.rhs)
+    loop_depth -= 1
+    if is_while && node.extra != NONE { const step = walkValue(node.extra) }
+    borrows.leaveBlock()
+    if loop_loaded[level] {
+        var from = made(borrows.none())
+        from.token = node.mainToken
+        return borrows.join(loop_value[level], borrows.of(loadedAnchor(&from)))
+    }
+    return loop_value[level]
+}
+
+fn walkStatement(node_index: usize) -> void {
+    if node_index == NONE { return }
+    const node = get(node_index)
+    if node.tag == ast.Tag.constant_declaration || node.tag == ast.Tag.variable_declaration {
+        walkDeclaration(node_index)
+    } else if node.tag == ast.Tag.return_statement {
+        if node.rhs != NONE {
+            const value = walkValue(node.rhs)
+            borrows.returned(value, node.rhs, returns_owner)
+            borrows.givenBack(value, node.rhs, 0, 0, false)
+        }
+    } else if node.tag == ast.Tag.break_statement {
+        walkBreak(node_index)
+    } else if node.tag == ast.Tag.block {
+        walkBlock(node_index)
+    } else if node.tag == ast.Tag.comptime_block {
+        walkBlock(node.lhs)
+    } else if node.tag == ast.Tag.unsafe_block {
+        walkBlock(node.lhs)
+    } else if node.tag == ast.Tag.defer_statement || node.tag == ast.Tag.error_defer_statement {
+        // (Its body runs when the scope ends: what it changes is changed
+        // while the borrows declared before it are in scope, and after a
+        // borrow is given back by a `return` or a `break` behind it. An
+        // `errdefer` runs when an error is returned, which is no borrow.)
+        const runs_after = node.tag == ast.Tag.defer_statement
+        if runs_after { borrows.deferBegin() }
+        walkStatement(node.lhs)
+        if runs_after { borrows.deferEnd() }
+    } else if node.tag != ast.Tag.continue_statement {
+        const value = walkValue(node_index)
+    }
+}
+
+fn walkBlock(block_index: usize) -> void {
+    if block_index == NONE { return }
+    const block_node = get(block_index)
+    if block_node.tag != ast.Tag.block {
+        walkStatement(block_index)
+        return
+    }
+    borrows.enterBlock()
+    var statement = block_node.lhs
+    var count: usize = 0
+    while statement != NONE && count < block_node.rhs {
+        walkStatement(statement)
+        if table.flagsOf(statement) & table.ENDS_BLOCK != 0 { break }
+        statement = get(statement).next
+        count += 1
+    }
+    borrows.leaveBlock()
+}
+
+fn say(code: u16, token_index: usize, message: []const u8) -> void {
+    const token = lexer.tokenAt(tokens, token_index)
+    const name = if code == borrows.E6008 { diagnostic.Code.borrowed_owner_changed } else { diagnostic.Code.borrow_escapes }
+    if !classes.firstTime(path, token.start, name, message) { return }
+    const rendered = diagnostic.render(diagnostic.create(name, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+}
+
+// Whether the body just typed names a type that takes part in the rules.
+fn touched() -> bool {
+    var index: usize = 0
+    while index < table.touchedCount() {
+        const node = table.touchedAt(index)
+        if borrow_types.takesPart(types, table.typeOf(node)) { return true }
+        const found = table.symbolOf(node)
+        if found.0 {
+            const symbol = symbols_module.symbolAt(symbols, found.1)
+            if symbol.*.flags & symbols_module.FLAG_FUNCTION == 0 && borrow_types.takesPart(types, symbol.*.typeId) { return true }
+        }
+        index += 1
+    }
+    return false
+}
+
+// Walks the body of the function declared at `declaration`, typed without
+// an error just before (its notes are in the table). `body`: the instance
+// word of its marks (borrows.instanceOfFunction, instanceOfMethod, NONE).
+// The errors it found.
+pub fn function(function_source: []const u8, function_path: []const u8, function_tokens: Buffer, function_nodes: *NodeStore, function_types: *TypeStore, function_symbols: *SymbolStore, declaration: usize, return_type: usize, body: usize) -> usize {
+    if !function_types.*.classesMade { return 0 }
+    source = function_source
+    path = function_path
+    tokens = function_tokens
+    nodes = function_nodes
+    types = function_types
+    symbols = function_symbols
+    if !touched() { return 0 }
+    function_node = declaration
+    instance = body
+    loop_depth = 0
+    returns_owner = has(return_type, borrow_types.OWNER)
+    borrows.begin()
+    const node = get(declaration)
+    var parameter = node.lhs
+    while parameter != NONE {
+        const found = table.symbolOf(parameter)
+        if found.0 {
+            const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
+            if has(type_id, borrow_types.QUALIFIED | borrow_types.TYPED) {
+                var flags: u8 = if has(type_id, borrow_types.OWNER) { borrows.PARAMETER | borrows.OWNER } else { borrows.PARAMETER }
+                if types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable { flags = flags | borrows.DROPS }
+                const anchor = borrows.anchor(keyOf(found.1), nameOfSymbol(found.1), flags)
+            }
+        }
+        parameter = get(parameter).next
+    }
+    walkBlock(node.rhs)
+    var index: usize = 0
+    while index < borrows.refusalCount() {
+        const refusal = borrows.refusalAt(index)
+        say(refusal.*.code, placeToken(refusal.*.node), refusal.*.words[0..refusal.*.length])
+        index += 1
+    }
+    if borrows.marksLost() {
+        say(borrows.E6007, node.mainToken, "the compiler has no memory left to follow the borrows of this function")
+        return borrows.refusalCount() + 1
+    }
+    if borrows.overflowed() {
+        say(borrows.E6007, node.mainToken, "this function has more borrows and owners in scope at once than the compiler follows: split it")
+        return borrows.refusalCount() + 1
+    }
+    return borrows.refusalCount()
+}

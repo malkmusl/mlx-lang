@@ -144,9 +144,12 @@ pub export fn statfs64(path: usize, buffer: usize) -> i32 { return statfs(path, 
 pub export fn fstatfs64(descriptor: i32, buffer: usize) -> i32 { return fstatfs(descriptor, buffer) }
 
 // statvfs from statfs: the fields in POSIX's order.
+// The kernel's struct statfs (x86_64): f_type, f_bsize, f_blocks,
+// f_bfree, f_bavail, f_files, f_ffree, f_fsid at 0..56, f_namelen at
+// 64, f_frsize at 72, f_flags at 80, f_spare from 88.
 fn convertStatvfs(from: usize, to: usize) -> void {
     const block_size = sys.get64(from + 8)
-    const fragment = sys.get64(from + 88)
+    const fragment = sys.get64(from + 72)
     sys.put64(to, block_size)
     sys.put64(to + 8, if fragment == 0 { block_size } else { fragment })
     sys.put64(to + 16, sys.get64(from + 16))
@@ -156,8 +159,10 @@ fn convertStatvfs(from: usize, to: usize) -> void {
     sys.put64(to + 48, sys.get64(from + 48))
     sys.put64(to + 56, sys.get64(from + 48))
     sys.put64(to + 64, sys.get64(from + 56) & 4294967295)
-    sys.put64(to + 72, sys.get64(from + 96))
-    sys.put64(to + 80, sys.get64(from + 80))
+    // f_flag without ST_VALID (0x20), as glibc gives it; f_namemax.
+    const valid: u64 = 32
+    sys.put64(to + 72, sys.get64(from + 80) & ~valid)
+    sys.put64(to + 80, sys.get64(from + 64))
     sys.fill(to + 88, 0, 24)
 }
 
@@ -236,6 +241,11 @@ pub export fn futimens(descriptor: i32, times: usize) -> i32 { return errno.chec
 pub export fn utimes(path: usize, times: usize) -> i32 { return errno.checkStatus(sys.syscall2(sys.SYS_utimes, path, times)) }
 pub export fn futimes(descriptor: i32, times: usize) -> i32 {
     if times == 0 { return futimens(descriptor, 0) }
+    // (tv_usec outside a second is EINVAL, as glibc's futimes says,
+    // before it is made nanoseconds.)
+    const access_microseconds = @bitCast(i64, sys.get64(times + 8))
+    const change_microseconds = @bitCast(i64, sys.get64(times + 24))
+    if access_microseconds < 0 || access_microseconds >= 1000000 || change_microseconds < 0 || change_microseconds >= 1000000 { return errno.failWith(sys.EINVAL) }
     var spec: [4]i64 = [4]i64{ @bitCast(i64, sys.get64(times)), @bitCast(i64, sys.get64(times + 8)) * 1000, @bitCast(i64, sys.get64(times + 16)), @bitCast(i64, sys.get64(times + 24)) * 1000 }
     return futimens(descriptor, @intFromPtr(&spec))
 }
@@ -259,11 +269,14 @@ pub export fn fpathconf(descriptor: i32, name: i32) -> i64 {
 }
 
 // Directories: DIR is the descriptor, a 4 KiB buffer of getdents64 entries
-// (struct dirent as the kernel writes it), and the position in it.
+// (struct dirent as the kernel writes it), the position in it, and
+// telldir's answer: the d_off of the entry readdir returned last (the
+// cookie of the place after it), 0 at the start.
 const DIR_FD: usize = 0
 const DIR_POSITION: usize = 8
 const DIR_LENGTH: usize = 16
-const DIR_BUFFER: usize = 24
+const DIR_OFFSET: usize = 24
+const DIR_BUFFER: usize = 32
 const DIR_BUFFER_SIZE: usize = 4096
 
 pub export fn fdopendir(descriptor: i32) -> usize {
@@ -272,6 +285,7 @@ pub export fn fdopendir(descriptor: i32) -> usize {
     sys.putI32(directory + DIR_FD, descriptor)
     sys.putPointer(directory + DIR_POSITION, 0)
     sys.putPointer(directory + DIR_LENGTH, 0)
+    sys.put64(directory + DIR_OFFSET, 0)
     return directory
 }
 
@@ -311,6 +325,8 @@ pub export fn readdir(directory: usize) -> usize {
     const entry = directory + DIR_BUFFER + position
     // d_reclen at offset 16 of struct dirent.
     sys.putPointer(directory + DIR_POSITION, position + @intCast(usize, sys.get16(entry + 16)))
+    // d_off at offset 8.
+    sys.put64(directory + DIR_OFFSET, sys.get64(entry + 8))
     return entry
 }
 
@@ -332,19 +348,16 @@ pub export fn rewinddir(directory: usize) -> void {
     _ = sys.syscall3(sys.SYS_lseek, u(sys.getI32(directory + DIR_FD)), 0, 0)
     sys.putPointer(directory + DIR_POSITION, 0)
     sys.putPointer(directory + DIR_LENGTH, 0)
+    sys.put64(directory + DIR_OFFSET, 0)
 }
 
-pub export fn telldir(directory: usize) -> i64 {
-    const position = sys.getPointer(directory + DIR_POSITION)
-    const length = sys.getPointer(directory + DIR_LENGTH)
-    if position < length { return @bitCast(i64, sys.get64(directory + DIR_BUFFER + position + 8)) }
-    return lseek(sys.getI32(directory + DIR_FD), 0, 1)
-}
+pub export fn telldir(directory: usize) -> i64 { return @bitCast(i64, sys.get64(directory + DIR_OFFSET)) }
 
 pub export fn seekdir(directory: usize, offset: i64) -> void {
     _ = sys.syscall3(sys.SYS_lseek, u(sys.getI32(directory + DIR_FD)), @bitCast(usize, offset), 0)
     sys.putPointer(directory + DIR_POSITION, 0)
     sys.putPointer(directory + DIR_LENGTH, 0)
+    sys.put64(directory + DIR_OFFSET, @bitCast(u64, offset))
 }
 
 pub export fn alphasort(first: usize, second: usize) -> i32 { return string.strcoll(sys.getPointer(first) + 19, sys.getPointer(second) + 19) }
@@ -463,7 +476,14 @@ pub export fn brk(address: usize) -> i32 {
 pub export fn sbrk(increment: isize) -> usize {
     const current = @bitCast(usize, sys.syscall1(sys.SYS_brk, 0))
     if increment == 0 { return current }
-    const wanted = if increment < 0 { current - @bitCast(usize, 0 - increment) } else { current + @bitCast(usize, increment) }
+    // (How far back, for every negative number, the smallest too; more
+    // than the break's own height is no memory, not a wrapped address.)
+    const back = if increment < 0 { 0 -% @bitCast(usize, increment) } else { 0 }
+    if back > current {
+        errno.set(sys.ENOMEM)
+        return sys.MAP_FAILED
+    }
+    const wanted = if increment < 0 { current - back } else { current + @bitCast(usize, increment) }
     const result = @bitCast(usize, sys.syscall1(sys.SYS_brk, wanted))
     if result != wanted {
         errno.set(sys.ENOMEM)
@@ -506,8 +526,10 @@ pub export fn getpriority(which: i32, who: u32) -> i32 {
 }
 pub export fn setpriority(which: i32, who: u32, priority: i32) -> i32 { return errno.checkStatus(sys.syscall3(141, u(which), @intCast(usize, who), u(priority))) }
 pub export fn nice(increment: i32) -> i32 {
+    // (The whole range is 40 wide: any larger step ends at its bound.)
+    const step = if increment > 40 { 40 } else if increment < -40 { -40 } else { increment }
     const current = getpriority(0, 0)
-    if setpriority(0, 0, current + increment) != 0 { return -1 }
+    if setpriority(0, 0, current + step) != 0 { return -1 }
     return getpriority(0, 0)
 }
 
@@ -597,7 +619,8 @@ pub export fn wait(status: usize) -> i32 { return wait4(-1, status, 0, 0) }
 pub export fn wait3(status: usize, options: i32, usage: usize) -> i32 { return wait4(-1, status, options, usage) }
 pub export fn waitid(id_type: i32, identifier: u32, info: usize, options: i32) -> i32 { return errno.checkStatus(sys.syscall5(247, u(id_type), @intCast(usize, identifier), info, u(options), 0)) }
 pub export fn kill(process: i32, signal: i32) -> i32 { return errno.checkStatus(sys.syscall2(sys.SYS_kill, u(process), u(signal))) }
-pub export fn killpg(group: i32, signal: i32) -> i32 { return kill(0 - group, signal) }
+// (The smallest int stays what it is: no process is found by it.)
+pub export fn killpg(group: i32, signal: i32) -> i32 { return kill(0 -% group, signal) }
 pub export fn tgkill(group: i32, thread: i32, signal: i32) -> i32 { return errno.checkStatus(sys.syscall3(sys.SYS_tgkill, u(group), u(thread), u(signal))) }
 pub export fn alarm(seconds: u32) -> u32 { return @intCast(u32, sys.syscall1(sys.SYS_alarm, @intCast(usize, seconds))) }
 pub export fn pause() -> i32 { return errno.checkInt(sys.syscall0(sys.SYS_pause)) }

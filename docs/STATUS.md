@@ -18,6 +18,36 @@ Done, tested here (4-core cloud container, lavapipe: no video GPU):
   frame-threaded; 1080p about 7 pictures a second on one thread, 12 on
   three. The player uses it whenever the GPU's decoder does not take a
   stream. tests/424, check_voyager scenario "hevc".
+- YouTube's videos play in Voyager (2026-12-23): seen with the CPU's
+  decoder in YouTube's embedded player, from an hour into a video on for
+  three minutes (H.264 854x480, AAC). The watch page itself was not seen:
+  YouTube asked this machine to prove that it is no robot, and its stream
+  server sends this address some videos and others not (another browser
+  here gets the same). Seeks, another quality, the end, the next video and
+  a second tab are checked on our own media source pages. What was wrong:
+  a script's play() did nothing (the page had no identity, so no media
+  session: ebd0fd770); a picture that came late was thrown away, and
+  from then on every one (a black or frozen box beside running sound);
+  a second initialization segment was not read, a new size not decoded.
+  See PORT.md "Media"; check_voyager scenarios 26c (mse.html) and 26d
+  (msepages.html).
+- Many videos on a page, or one after another: only the three that stood
+  still last keep threads and a decoder; memory stays flat with one element
+  and many videos, and comes back when a page is left. A sound server that
+  does not answer no longer stops the browser. Tabs behind know that they
+  are (document.hidden), and of their videos a picture a second is read. A
+  fragmented MP4 given as a file plays (it ended at once). Scenario 26e
+  (mseplayers.html).
+- Known limits: a plain MP4 is loaded whole before its first picture;
+  video elements a page drops stay in memory (about twice what they were
+  given) until the page is left, and `tools/check_voyager_players.sh
+  collected` fails for it, until mlx-cc destroys the members after a
+  `return;` in a destructor (CODEGEN_EPOCH 189, a whole build of WebKit);
+  pages are told that no pointer can hover (`(hover: hover)` is false:
+  WebKit's EmptyChromeClient, whose answer an embedder cannot change
+  without a chrome client all its own).
+- VP9, AV1 and Opus are not decoded, and every question of a page about
+  them says so: YouTube then sends H.264, 1080p at most.
 - Voyager's Backspace crash on YouTube's search box (commit d76b100):
   the page settings' generic font families were empty, so
   `-webkit-body` was a null family. Scenario 27 covers it.
@@ -30,7 +60,12 @@ Not tested on real hardware (to do at home, RX 580 with RADV's UVD):
 - Main 10 on the GPU (10-bit session, G10X6_B10X6R10X6_2PLANE_420, rounded
   to 8 bits on read-back; UVD6 may refuse it, the player then falls back
   to the CPU).
-- YouTube in Voyager with the fixes (search box, Backspace, playback).
+- YouTube in Voyager with the GPU's decoder. Its first pictures of every
+  size are compared with the CPU's; if they differ, or a call fails, the
+  CPU's goes on and the trace says why:
+
+      MLX_TRACE_MEDIA=1 ./mlx-out/webkit/mlx/bin/voyager 'https://www.youtube.com/watch?v=bCYbR48EsSM&t=3607s' 2> voyager.log
+      grep -a "^media:" voyager.log | grep -v "codec\|capabilities"
 
 Commands:
 
@@ -57,6 +92,64 @@ Commands:
    headers, but they are not materialized into std.vulkan.video yet.
 4. AV1 (task 92): CPU decoder, Vulkan AV1 decode, `av01` in MP4/WebM.
 5. Opus (YouTube's WebM audio): std.mp4 knows the codec, no decoder yet.
+
+## Voyager without a graphics card: loading and painting (2026-12-23)
+
+The starting point: a page of Adobe's in brixOS, 3840x1080, painted by
+the processor: 300 % processor time and 4 to 10 pictures a second. What
+was done, on the branch wt-voyager-load, with wt-voyager-fast merged:
+
+- The network off the main thread: requests side by side for the whole
+  browser, HTTP/2, TLS sessions taken up again, compressed answers undone
+  while they come (std.http.engine), and cryptography in the processor's
+  own instructions (std.crypto.machine). PORT.md "Network".
+- Pictures decoded when they are painted and by helpers, at the size they
+  are shown, those on the screen now first; PNG, JPEG and WebP decoders
+  three to twelve times as fast. PORT.md "Images".
+- Skia's painting on the CPU: a picture scaled four times as fast, empty
+  and covered areas passed over, large areas shared by several threads.
+- std.shaping passes over the lookups of a font that have nothing for a
+  word's glyphs: a word in 8 to 20 microseconds instead of 17 to 105.
+- A frosted bar's surface keeps its memory from frame to frame: a fifth less
+  for each frame while the page under the bar stands still.
+
+Measured in the cloud container (4 processors shared with a dozen other
+programs, so Voyager had about a third of one; processor time counts, not
+the clock), 3840x1080, `--no-gpu-compositing`, wt-voyager-fast's build of
+commit d65c51f25 before, this branch after:
+
+| Page | Before | After |
+|---|---|---|
+| 300 small files (241 pictures, an animated WebP), ours | loaded after 23.6 s, 9.4 s of processor time, 80 pauses over 50 ms | 1.0 s, 2.2 s, 5 pauses |
+| News page with 100 large pictures, ours | loaded after 38.7 s, main thread silent for 30.6 s | 0.5 s, no such pause |
+| Adobe's page, first 14 s | empty, main thread silent for 8.0 s | shown, 22 frames, at most 2.2 s |
+| The Guardian, first 9 s | empty to the end, silent for 21.3 s | shown, 122 frames, 4.1 s |
+| IKEA | the header alone, no picture | all pictures |
+| GitHub, a repository | empty after 9 s, 3.4 s of processor time | shown, 2.9 s |
+| Wikipedia, "Deutschland" | empty after 23 s | shown and loaded within 30 s |
+| YouTube's front page | 3.4 s of processor time, silent for 8.8 s | 3.1 s, 7.6 s |
+| One frame of a moving page with pictures | 83 ms of processor time | 21 ms |
+| One frame with transparent layers moving | 46 ms | 10 ms |
+
+Not done, by weight:
+
+1. Video on the CPU is now the largest cost: half of what Adobe's page
+   and the Guardian's take. The graphics card's decoder is the way out.
+2. Pages' own scripts and WebKit's layout (YouTube, a very long article)
+   still hold the main thread for seconds on a slow machine. A page that
+   listens to the wheel itself (IKEA's, the Guardian's) moves only when
+   that thread is free: two to five seconds after the wheel here, while
+   the page still loads.
+3. A frosted bar over the page is painted from what lies under it, for
+   every frame, and Adobe's frames always damage the whole window.
+4. An animation that shows nothing (off the screen, transparent) still
+   makes the compositor walk the page's layers for every frame: 3 ms each
+   on IKEA's page, for no changed pixel.
+5. A character no font of the page has costs a search through all fonts,
+   each time (std.fontconfig; 3 % of the long Wikipedia article).
+
+Not known: frames a second and processor load in brixOS. Only the machine
+itself says that; no QEMU was run for this.
 
 ## Other open tasks (from the task list)
 
@@ -867,7 +960,8 @@ address and the byte immediately below the guard, and the pthread test
 checks that another mapping cannot take the reserved guard. The
 `pthread_mutexattr_setprotocol` declaration and `PTHREAD_PRIO_INHERIT`
 constant come from the generated `compiler/libc/api/pthread.mlx` header;
-the protocol still selects a plain mutex, pending priority inheritance.
+the protocol selected a plain mutex until step 18 (below: it is a mutex
+the kernel knows the holder of and hands over now).
 K2d must preserve reserved regions when it later reuses addresses.
 
 ## Smart Threads, phase A: step 8, S1b (branch smart-threads-step8, in progress)
@@ -1408,6 +1502,252 @@ second old) and
 every thread the caller may see, a line a thread; `threadtest` and
 `placetest` are the checks' programs.
 
+## Smart Threads, phase B: step 14, L0, parts 1 to 3 (branch wt-threads-lang)
+
+The warning channel and the ownership rules as warnings
+(docs/internals/threads/SMART-THREADS.md 4.3, step 14, "As built";
+spec/00-language/ownership.xml: the copy rule, the drop rule, a move
+state per path; spec/02-compiler/diagnostics.xml's <WarningChannel>).
+Part 3, the migration of the sources, is done after the owner's go at
+gate G1 (below).
+
+- A warning does not refuse a program: it is rendered as an error is
+  (`--quiet`: its first line), counted in one line after the last
+  (`warnings: N (W6002: n)`), and the exit status stays. Every warning
+  is recorded with its rule and the function it lies in;
+  `mlx4 --report=ownership FILE` prints them.
+- `mlx build` shows an Mlx step's warnings when its job ends, keeps
+  them in the step's entry of the result cache and shows the same lines
+  again when the step comes from the cache; `--verbose` shows a current
+  step's. A dry run with `--verbose` prints each Mlx step's compiler
+  line (docs/reference/build-system.md).
+- MLX-W6002 is what the rules newly refuse for the types that exist:
+  a non-copyable place passed, assigned, put into a literal, read
+  through `p.*`, `a[i]` or `o.?`, a by-value receiver, `for o in`; a
+  fresh value with a `deinit` that is not bound; an explicit `deinit`
+  that is no move of a whole local; an assignment over a binding that
+  still holds a value; a `try` after a moved argument; a move a `defer`
+  forbids; a move in a loop; a use of what one path moved; `@bitCast`
+  of a non-copyable type outside `unsafe`. What was refused before is
+  an error as before (MLX-E6001, MLX-E6002).
+- **One change of what programs do**: an explicit `x.deinit()` on a
+  whole local is a move of `x`: the automatic drop no longer follows it
+  (it ran `deinit` a second time). 8 places: settings/colours.mlx:247,
+  nebula/actions/file.mlx:452, nebula/io/formats.mlx:580,
+  std/src/git.mlx:1175 and 1178, tests/387, 388 and 389. The programs:
+  nebula and control (host and brixOS), mlx-build-number, tests 387,
+  388, 389, 413. Every other program of the identity list is byte for
+  byte what the base compiler builds ((Ic): 736 of 744 the same, the 8
+  excepted), and so are the 168 other Mlx steps of build.mlx.
+- The counts for G1 (`tools/check_copies.sh`, every Mlx step of
+  build.mlx, 351 programs): 110 places in 30 files, all explicit
+  `deinit` calls (64 in a `defer`, 43 on a field outside its owner's
+  `deinit`, 2 through a pointer, 1 on no local binding): nebula 63,
+  libvoyager.so 39, comet 18, control 17, libmlxwebport.so 7,
+  nebula-icon 6; projects/nebula 63, std/src 29 (ui/chooser.mlx 17,
+  xdg/open.mlx 12), projects/voyager 10, the WebKit port 7, comet 1.
+  With the numbered tests 132 places, one a copy (tests/387).
+- tests/run_ownership.sh (39 checks), 19 fixtures in tests/threads,
+  tools/ensure_compiler.sh's probe `warns_of_ownership`,
+  tools/check_build.sh's dry-run lines.
+- Reviewed independently (step 14's "Review"): a `@move` of a binding
+  first met in a loop read twice was refused (MLX-E6001) although the
+  base compiler accepts it; a use after a loop, and after a `defer`,
+  that moved the binding was only warned of (MLX-E6001 before, and
+  again now); a function merely named `deinit` passed for a type's own;
+  a field dropped in each arm of a `deinit` was warned of; an explicit
+  `deinit` at two places of a loop changed the program; the walk's
+  limit was silent. Each is corrected with a fixture
+  (tests/run_ownership.sh: 49 checks, 26 fixtures); the counts for G1
+  are unchanged.
+- **Part 3, the migration** (decision 5.9 as recommended: std first,
+  then program by program; a commit a part of the tree):
+  `tools/check_copies.sh` 110 places before, **0 after** (351
+  programs); with the numbered tests 132 before, 1 after (tests/387's
+  `var clone = cloned.?`: no form takes an optional's payload by move
+  yet; left for the owner). The 85 `defer x.deinit()` (64 in programs,
+  21 in tests 411, 412, 525) went: the binding's own drop runs there,
+  once. The 46 `deinit` calls on a field of a struct in heap memory, on
+  a value behind a pointer or on a module's variable became
+  `clearAndFree()` (the port's Saved and Parts got one of their own,
+  which their `deinit` calls). Nothing a program does changed but the
+  second, empty `clearAndFree`. Built: nebula, nebula-icon, control,
+  comet, libvoyager.so, libmlxwebport.so (host and brixOS; the WebKit
+  link not run); nebula's 63 tests; tests 411, 412, 525, 546.
+  Its review (SMART-THREADS.md, "Review of part 3") found each place
+  dropped once on every exit and nothing silenced, and 107 more places
+  the counts did not see: projects/nebula/test.sh's programs are in
+  neither of check_copies.sh's lists. They went the same way; the
+  report on every module of std, projects and tools now names none.
+
+Open: the body of a generic function is not read; arrays, optionals
+and error unions of non-copyable types are copyable to the type store
+(a whole value of one passed twice is not spoken of) and are not
+dropped automatically; a function's walk tracks 96 bindings (and says
+so beyond them, MLX-W6002 `limit`); a
+module's variable keeps the order of the text; (S), (P) and
+tools/check_brix_all.sh as a whole were not run (of the brixOS checks:
+check_brix.sh, check_brix_selfhost.sh and check_brix_nebula.sh).
+
+## Smart Threads, phase B: step 18, K3 (a word's holder, the hand-over, alerts)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 18 (its "As built"
+says the calls as they are; where it and the designs differ, it wins).
+Built on 988ffb08b, merged with steps 14 to 17, K6 and the audited
+kernel files and checked there; branch wt-threads-kernel, 2026-12-22.
+QEMU only.
+
+- The calls: `memory_wait` (90) has the flags owner 2, wide 4 and
+  alertable 16; `memory_wake` (91) wakes by priority and has the flag
+  hand over 2; `memory_requeue` (95; the plan's `memory_move`, the name
+  and the result as step 10 built them) wakes in the same order;
+  `thread_alert` is call 101; status 28 is `owner_gone`. Files:
+  projects/brix/kernel/thread.mlx (the order in a bucket, what is
+  lent, the audit), scheduler.mlx (`wordWait`, `wordWake`, `wordHand`,
+  `wordRequeue`, `alert`, `disown`), native/threads.mlx and
+  native/calls.mlx, status.mlx; spec/04-stdlib/os/brix.xml;
+  std/bootstrap/os/brix.mlx and host.brixos.mlx.
+- Owner: the word's low 30 bits name the thread that holds what the
+  word guards, bit 31 says that threads wait, bit 30 is the program's.
+  A waiter lends the holder what it is served by, along a chain of
+  holders 8 threads on at most. `invalid` for no id or the caller's
+  own, `not_found` for another process's thread, `owner_gone` when the
+  thread ended, at once or at its end for every thread that lends to
+  it. A thread that is lent to has flag 16 in its record (`sysinfo
+  threads`: "threads wait for a word it holds").
+- Hand over: the word gets the first woken thread's id (with bit 31
+  while others wait) before any of them runs, and 0 with no waiter;
+  the woken thread's wait answers 0 whatever comes after; the others
+  that wait with owner lend to the new holder.
+- `thread_alert(id, word*, ticket)`: nothing when the word holds
+  another value than the ticket; else it ends a `memory_wait` with the
+  flag alertable and the waits of the native `wait`, `read` and
+  `write` as `interrupted`, or is kept for the thread (one a thread)
+  and compared again where it next begins such a wait. No upcall runs.
+- mlxlibc on brixOS: a `PTHREAD_PRIO_INHERIT` mutex is on these calls
+  (compiler/libc/pthread.mlx); `PTHREAD_PRIO_PROTECT` is `ENOTSUP`.
+- What is lent is found in one look: a holder's lenders are in the
+  order of their ranks. The host test holds the lending against a model
+  of the ranks alone (60,000 steps, most of its waits lend).
+- Found by the step's review: a holder more than 8 threads down a row
+  of lenders kept a rank with the last of its lenders gone, for good
+  (thread.mlx, `unlend`; no program could meet it while every rank is
+  8). Fixed, with rows of up to 15 lenders and a random run with rings
+  in the host test (`rows`, `ringRun`), which fails without the fix.
+- tools/check_brix_waits.sh (new, the step's review; no QEMU): the
+  kernel's own scheduler, call layer and event delivery on the host
+  with 1 to 8 processors, their entries in random orders and in chosen
+  ones (tests/threads/kernel_waits.mlx, tools/brix_host_kernel.py). It
+  found, and holds fixed: a hand-over that a wait of an upcall was given
+  when the event came as the thread stood before its SYSCALL, or after a
+  stop (trap.mlx, thread.mlx `stopCall`); an alert lost when a handler
+  made the `memory_wait` it had ended again (scheduler.mlx, `alert`);
+  and, older than the step, a kill lost behind a queued stop, in a full
+  event queue, or with the thread that ended before it took it
+  (events.mlx `add`, scheduler.mlx `setEventThread`). By reading:
+  mlxlibc's timed lock of an inheriting mutex overflowed for a deadline
+  beyond the clock's end (pthread.mlx `deadlineIn`; its case in
+  libc_pthreads_brixos.c is compiled, not run). None of the brixOS
+  checks in QEMU ran with these fixes.
+- `read` and `write` of a stream take the position `STREAM_NOW` (all
+  ones less one): `would_block` where they would wait. mlxlibc's
+  non-blocking reads and writes are that one call: asked in two, a
+  write of up to 4,096 bytes into a pipe with less room waited for ever
+  on the merged tree (tools/check_brix_libc.sh's non-blocking case).
+- Checks run on the merged tree: tests/threads/thread_table.mlx (exit
+  13), `tools/check_brix_threads.sh 1 2 4` (85 lines a count, part 2's
+  19 among them; the qemu64 run), tools/check_brix_libc.sh at one
+  processor, tools/check_brix.sh (37 lines), tools/check_brix_costs.sh,
+  tools/check_brix_fetch.sh, tools/check_bootstrap.sh and `./mlx build
+  bootstrap` pass. 14 mutants of the host test and 16 of the kernel on
+  part 2 are all found. The owner then ended the QEMU runs: nothing else
+  ran on this tree (not 16 and 64 processors, not the other checks of
+  tools/check_brix_all.sh), and nothing of it ran on a real machine.
+
+**What is not there, and what the owner has to see.**
+
+- **`BRIX_LIBC_SMP=4 tools/check_brix_libc.sh` fails**: the pthread test
+  does not end in the check's 30 seconds. On this step's tree before the
+  merge it was slow: traced on a loaded host, five of six runs were seen
+  to end (the sixth ran when the machine was stopped), the part that is
+  this step's was through in all six, and the four workers, whose 800
+  `madvise` calls wait for every processor, had taken 8 to 17 s of
+  processor time each. The failing run on the merged tree was not traced
+  before the QEMU runs ended: that it is the same there is likely, not
+  shown.
+- **No thread has a priority before step 31** (every rank is 8): on
+  brixOS a wake's order is the waits' order as before, and what is
+  lent changes nothing a program can time. The order by rank and the
+  lending are proven on the host only (thread_table.mlx sets ranks).
+- **`tools/check_brix_passes.sh` fails, and fails without this step, on
+  the same five figures**: its record is 80af14b30's, older than the
+  kernel's XSAVE state (855b6a0b7), `thread_event` (814a56977), K6's
+  handle table and the audit's kernel files. The merged tree without
+  this step (ebc6634bf) and with it (a3397ff0b), one compiler, medians
+  of five: `-smp 1` a call 4,625 and 4,634 cycles (bound 3,631), a fault
+  8,972 and 8,973 (8,811), an interrupt 11,539 and 11,548 (10,277), an
+  idle take 4,417 both; `-smp 4` a call 8,058 and 8,066 (7,387), a fault
+  9,549 and 9,563 (9,386). tools/brix_checks.expected still says the
+  check passes. Nothing was recorded: a record would raise bounds, which
+  is the owner's word.
+- A mutex that inherits is handed from waiter to waiter, each woken
+  for its turn: under contention every lock is a switch. A mutex whose
+  holder ended stays held (robust mutexes: step 34). The Linux layer's
+  `FUTEX_*_PI` stay `ENOSYS` (step 34).
+- A waiter a requeue moves onto a word does not lend to that word's
+  holder; a cycle of holders is not looked for (the chain stops at 8).
+
+## Smart Threads, phase B: step 19, S2 (std.sync's typed layer)
+
+docs/internals/threads/SMART-THREADS.md 4.3, step 19 ("Step 19 as
+built"); spec/04-stdlib/sync.xml is the text. Branch wt-threads-s2,
+2026-12-22, on steps 15 to 18. **Run on the host only**: the check for
+brixOS (`tools/check_brix_sync.sh`, eleven fixtures) builds and has never
+run, since runs in QEMU were stopped before its turn; the real machine is the
+first place the native side (memory_wait's owner and hand over,
+memory_requeue, regions over a channel, the main thread's record) runs.
+(The kernel's half of the waits runs on the host:
+tools/check_brix_waits.sh.)
+
+- `std.sync`: `Mutex(T, level)` with `LEAF`, `Guard`, `TryGuard`,
+  `RwLock`, `Condition`, `Latch`, `Event`, `Semaphore`, `Atomic`,
+  `AtomicOwner`, `Once`, `Lazy`, `Channel`, `Shared`, `Frozen`,
+  `FrozenSlice`, `Region`, `FrozenRegion`, `Ref`; outside the safe API
+  `PiMutex`, `PiCondition`, `wait`, `wake` and `move`. The types are
+  sealed owners over `@shared` places, the guards `@local`.
+- The run-time checks: levels rise, and no wait for another thread
+  under a typed lock; each mistake is one crash report and status 1
+  (std/src/sync/held.mlx, decision 5.12 (a)).
+- A region of memory objects goes to another process
+  (`Region.initShared`, `sendTo`, `receiveFrom`): memory objects over a
+  native channel, on Linux memfds over a SOCK_SEQPACKET socket.
+- std's own globals: 150 variables in 39 files are `@shared(T)`; 47
+  functions that call a waiting call of the kernel are
+  `blocking(kernel)` (`tools/count_std_sync.py`).
+- mlx4: a cast between an address's classes makes no instruction; a
+  value made by reading stands for itself; a borrow does not leave the
+  scope whose end drops what it was made through (E6007); `@bitCast`
+  between bytes in memory and a float, a bool, an enum, an address or an
+  optional gives the value (it gave the bytes' address), and is refused
+  across sizes (E4001).
+- Two races of std found on the way: std.unicode's table of the Han
+  characters' places was read before it was filled (wrong collation
+  primaries for the threads that came second), std.fontconfig's destroy
+  cleared the current configuration with no lock. Eight locks of
+  std.unicode wait instead of spinning.
+- Reviewed 2026-12-23 (SMART-THREADS.md, "Step 19, review"): two holes of
+  safe code closed (a `Ref` that made an address out of a number, a
+  channel whose size wrapped), `@bitCast` out of memory put right, a
+  broadcast that had no end, a false report past 16 held locks, a loop
+  without end over a cycle of PiMutexes on Linux.
+
+**What is not there.** The wrapping of the calls of `unsafe fn`s waits
+for gate G1. The two traps' compile-time forms are step 25's, blocks for
+`Once`, `Lazy` and the guards step 20's, a wait's place in its scope step
+24's. 25 of std's once flags and caches in 18 files stay plain: nothing
+synchronizes them, and step 23's strict R5 will refuse them to a task.
+`Region.receiveFrom` and `PiMutex` are `unsafe fn`s.
+
 ## brixOS kernel: the graphics card's power (stage 8, RX 580)
 
 Nothing of this section has run on the real card yet: it is built and
@@ -1418,7 +1758,7 @@ tests/544_gpu_power_memory_runtime.mlx), and read against Linux v6.6
 smu7_ppsmc.h, smu74_discrete.h, pptable_v1_0.h, atombios.h). The code:
 projects/brix/kernel/gpu_power.mlx and beside it gpu_power_stretch.mlx,
 gpu_power_fan.mlx, gpu_power_memory.mlx, gpu_power_mode.mlx; the call is
-system_graphics' what 2 to 10 (spec/04-stdlib/os/brix.xml, call 87;
+system_graphics' what 2 to 12 (spec/04-stdlib/os/brix.xml, call 87;
 kernel/native/gpuclock.mlx); the tool is projects/brix/tools/gpuclock.
 
 What a default boot does (stage 8, as before this work): P1 reads the
@@ -1487,6 +1827,30 @@ log:
                              run of the ROM's table and no timing is
                              made up; the memory clock is NOT switched
     gpuclock memory boot     that taken back
+    gpuclock order one       no matter of the clock: the order of the
+                             programs' work on compute ring 0 while the
+                             display's process works on the card
+                             (kernel/gpu_work.mlx, THE RING'S ORDER):
+                             the other programs' submits one at a time,
+                             as before the budget
+    gpuclock order budget    a boot's order: up to three of the others'
+                             submits in flight while their contexts'
+                             last submits ran 4 ms together at the most;
+                             a context not yet measured or above the
+                             budget goes alone. Nothing of the card is
+                             written for either; one line in the log
+                             ("gpu: the ring's order: ..."); `show`
+                             says the order (tests/517's order cases,
+                             tests/543 for the request)
+
+Read afterwards, without a word typed: while the card works the kernel's
+log has a line every ten seconds ("gpu: work, 10 s to 734 s: ... submits
+seen done (the display's ...), ..."), the display's and the others' waits
+and runs, the order in force, the clocks and the temperature
+(kernel/gpu_work.mlx, THE LOG'S PERIODS; tests/517's period cases; one a
+minute after half an hour of work, one in ten minutes after an hour more;
+none while the card is idle), and Pulsar's GPU tab has the last minute in
+two lines under its cards (tests/541). Both have run on the models only.
 
 Every way back gives the fan back first and takes the memory side back
 before the stage's own tables; the guard takes the memory side back
@@ -1554,6 +1918,34 @@ What was built:
   that draws any of a dropped bar draws all of its piece and keeps it.
   The thin pieces are kept by the pieces and corners they were made of,
   not by the window's box alone.
+- A title is not in what the card keeps of its bar: it is drawn over the
+  bar in every frame that shows it. A title that changes, and the
+  counter's numbers once a second, damage the box of the text alone, when
+  its glyphs are other ones, and the bar stays kept; frames the counter
+  alone asked for are not counted in the numbers it shows. Before, the
+  counter dropped and drew every title bar once a second and counted its
+  own frame: a program that drew once a second read "2 fps". Now, by the
+  model, one title's frame is 3 dispatches over the box of the text
+  (tests/523, `counted`) and one frame a second (tests/703). On the
+  machine: Pulsar alone reads "1 fps | desktop 1 fps on the card", and
+  the `perf:` line's frames of the counter have `bars 0 drawn`.
+- A window that wobbles (dragged) is drawn flat once and then bent out of
+  that picture frame after frame, while nothing in it changes; moved
+  sideways, the rows down to the prism line on its bar are drawn again.
+  Before, every frame of a drag cleared the buffer and drew all of the
+  window into it. By the model (tests/523, `swinging`) a drag's frame
+  with one other window goes from 37 dispatches to 11 sideways and 8
+  while only the springs move, each frame pixel for pixel the one of
+  `card-kept-flat = off`. On the machine: `GPU` in the `perf:` line
+  during a drag, with `flat pictures N drawn M kept` beside it.
+- What changed is a list of up to eight rectangles that do not touch, and
+  the card composes and writes into the display's picture each of them,
+  not the one rectangle around all. By the model (tests/523, `apart`) two
+  windows of 400x300 that draw 3000 pixels apart are 240000 pixels a
+  frame, 1020000 before. The processor's renderer, copies out of the
+  card's memory, captures and further displays keep the one rectangle.
+  On the machine: `composed N of 1000 pixels` in the `perf:` line falls
+  while two programs draw, with `frames in parts N of M parts` beside it.
 - A surface wholly under the opaque pixels of one above it is not
   uploaded, blurred or drawn, where nothing between reads those pixels
   with a blur (stacks of up to 96 entries are looked at; a longer one is
@@ -1576,8 +1968,9 @@ What was built:
   desktop with a blurred top-layer surface, windows and a popup, moved,
   raised, minimized, maximized, retitled, committed and pointed at by a
   seeded dice, each frame compared with the processor's, some with a
-  frame in flight. The test's run has one seed of 48 steps; `PROGRAM a
-  b` runs eight seeds of 150 steps alone.
+  frame in flight. The test's run has one seed of 48 steps; `PROGRAM x
+  shaken` runs eight seeds of 150 steps alone, `PROGRAM x rectangle` the
+  same with card-damage-list off.
 
 The switches. A line in /system/settings/desktop.conf (every session,
 the greeter's too) or in the user's ~/.config/mlx/compositor.conf, which
@@ -1593,7 +1986,11 @@ as before it was built:
     card-kept-bars = off        every title bar and the frame's thin
                                 pieces are drawn piece by piece
     card-part-frames = off      every frame composes all of the output
+    card-damage-list = off      a frame composes the one rectangle around
+                                everything that changed
     card-hidden-surfaces = off  surfaces under an opaque one are drawn
+    card-kept-flat = off        a window that wobbles is drawn flat anew
+                                in every frame before it is bent
     card-opaque-rows = off      an opaque window is one dispatch
     card-static-copies = off    background, palette and cursors are read
                                 from the processor's memory (off at the
@@ -1605,9 +2002,10 @@ as before it was built:
     renderer = cpu              the card is not looked for, the
                                 processor composes (read at the start)
 
-For a wrong picture the order is: card-part-blurs, card-kept-blurs and
-card-kept-bars first (they are the ones that can show something stale),
-then card-part-frames and card-hidden-surfaces; frames = wait where a
+For a wrong picture the order is: card-part-blurs, card-kept-blurs,
+card-kept-bars and, while a window is dragged, card-kept-flat first (they
+are the ones that can show something stale),
+then card-damage-list, card-part-frames and card-hidden-surfaces; frames = wait where a
 picture is wrong only while things move or a client's buffer shows
 another frame's pixels; renderer = cpu takes the card out.
 
@@ -1619,7 +2017,12 @@ What remains:
   no line "renderer: ...; composing on the processor from now on" (the
   card left, with its reason, in the kernel's log too), and the `perf:`
   line's `composed N of 1000 pixels`, `blurs N made M kept`, `bars N
-  drawn M kept`, `blurs in part N` and `stall N`.
+  drawn M kept`, `blurs in part N` and `stall N`. The line's end says
+  what the loop did and who asked for the frames (`turns N (M for
+  nothing, ...)`, `processor A ms of B ms`, `dispatches N a frame`,
+  `buffers imported N uploaded M`, `asked by: ...`; the compositor's
+  README says how to read them), and the loop says a spin and a wait
+  that fails by itself (`loop: ...`), whether frames come or not.
 - Frame callbacks and presentation feedback of a commit that arrives
   while a frame is with the card go out at that frame's end, one frame
   early (not lost and not twice).
@@ -1681,7 +2084,23 @@ channels and listener nodes, its backend on the framebuffer, the keyboard
 and the mouse, its clients' keymap from the image, the launcher, the dock
 and the top bar started with process_spawn on channels, vector as a
 client (tools/check_brix_desktop.sh; mlx-console instead with
-tools/check_brix_init.sh). The login runs on it too, all native: the
+tools/check_brix_init.sh). The mouse is the kernel's own records
+(/devices/mouse: std.os.brix's `PointerRecord`, the buttons held, the
+movement, the wheel and the wheel sideways in 120ths of a notch),
+decoded in the kernel from the PS/2 mouse (asked for its wheel by the
+IntelliMouse knock) and from every USB mouse's report descriptor
+(`570_kernel_pointer_records_runtime.mlx`,
+`571_kernel_ps2_mouse_runtime.mlx`, `572_kernel_hid_mouse_runtime.mlx`,
+`573_kernel_ps2_port_runtime.mlx`,
+`725_kernel_ps2_mouse_flick_runtime.mlx` on the host; tools/check_brix_usb.sh
+in QEMU), and a notch of the wheel
+scrolls the window under the pointer (wl_pointer.axis; the desktop
+check turns it over the terminal), several notches in one event as many
+steps in a std.ui program (`726_ui_wheel_steps_runtime.mlx`), and a
+window that opened under a resting pointer has the wheel and the clicks
+(`727_compositor_still_pointer_runtime.mlx`); the Settings' rows go under
+their header (`728_ui_glass_over_runtime.mlx`). The login runs on it too,
+all native: the
 system bus (synapse on a listener node), sentinel (the greeter branched
 to an unprivileged identity, a password of /system/settings, then the
 person's session in their home) and the greeter (aurora), with the

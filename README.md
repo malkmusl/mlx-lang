@@ -50,7 +50,9 @@ libraries to `mlx-out/lib`; see [`docs/reference/build-system.md`](docs/referenc
 
 Run as your normal user; system installation requests sudo. The installer
 combines the desktop, tools, audio/capture client libraries, Voyager,
-network, login and splash installers. Pulsar, Comet and Nebula include
+network, login and splash installers. Pulsar, Comet, Nebula and Lander (the
+graphical installer, `projects/desktop/installer`, exercised by
+`tests/560_lander_installer_runtime.mlx` and `tools/check_installer.sh`) include
 launcher entries and icons. Voyager is built incrementally before installation,
 not silently skipped or copied from an unchecked old build; its first WebKit
 build can take a long time. A build/install failure stops the installer.

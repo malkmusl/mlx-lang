@@ -190,19 +190,25 @@ mlx-cc compiles both as released now:
   pasted, a link followed to another file: page, and the screenshot shows
   that page as painted. mlx-cc now refuses a call whose result is a class
   only declared (Voyager's first engine took EventHandler's results so).
-- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp,
-  a work queue of its own) runs each request with std.http's client on
-  the Mlx side (port/mlx/http.mlx: keep-alive, chunked, gzip and deflate;
+- **M6, done**: http and https. The port's loader (embed/MlxNetwork.cpp)
+  runs each request on the Mlx side (port/mlx/http.mlx: at first with
+  std.http's client, one request a thread; now all of them on one
+  std.http.engine, "Network" below; gzip and deflate;
   https with std.tls, the chain checked by std.x509 against the system's
   CA bundle, std.platform's `CA_CERTIFICATES` (/system/settings/certificates
   on brixOS), and `MLXWEB_CA_FILE`: port/mlx/trust.mlx, one store for
-  http.mlx and websocket.mlx; https and wss through the system's proxy
+  http.mlx and websocket.mlx; an intermediate certificate a server
+  leaves out fetched from the http:// address its certificate names, as
+  browsers do, but from none nearer to this machine than the server
+  (its own network, itself), std.http.issuers: the loader's connections
+  by std.http.secure, websocket.mlx by
+  tls.setIssuerFetcher; https and wss through the system's proxy
   by CONNECT when there is one, port/mlx/proxy.mlx: std.http.proxy's
   settings, https_proxy and no_proxy, on brixOS /system/settings/proxy
   first) and gives the response, the data and
   the end to WebCore's ResourceLoader on the main thread (a load with no
   response a ResourceError of org.mlx.network whose description ends
-  with the Mlx side's reason, mlxweb_http_reason: "The secure connection
+  with the Mlx side's reason: "The secure connection
   failed: certificate: unknown authority (GTS Root R1)"; the frame loader
   client keeps the last, lastError, for the embedder); redirects are
   WebCore's (`willSendRequest`, 303 and a POST's 301/302 made GETs), the
@@ -381,8 +387,9 @@ mlx-cc compiles both as released now:
   (Ganesh over ANGLE is not trivial here: WebKit's GPU painting engine is
   SkiaPaintingEngine.cpp's atlases and per-thread GL contexts); WebGL
   canvases are textures shared with the compositor (no read back). The
-  CPU's compositor stays for no Vulkan device, `MLX_COMPOSITING=cpu` and
-  Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
+  CPU's compositor stays for no Vulkan device (there the card's compute
+  kernels compose first: "Compositing on the card without a graphics
+  ring"), `MLX_COMPOSITING=cpu` and Voyager's `--no-gpu-compositing`. On lavapipe (no GPU in the machine
   measured; ms of the compositor's frame from `MLX_TRACE_COMPOSITOR`,
   busy samples of mlx-profile from 8 s on, CPU's then GPU's): the
   animation of check_voyager.sh's scenario 23 at 60 frames a second both
@@ -719,7 +726,7 @@ port in the tarball that builds WebCore without GLib).
 | Compositing | `USE_COORDINATED_GRAPHICS` and `USE_TEXTURE_MAPPER` on (since M8), layers composited on the GPU by TextureMapper over ANGLE's GLES (since M8's third part), on the CPU by `SkiaCompositingLayer` without a Vulkan device or on a CPU's (lavapipe), unless `MLX_COMPOSITING=gpu`; asynchronous scrolling on a scrolling thread | WPE's and GTK's layers, tiles, TextureMapper and scrolling tree as they are ("Compositing") |
 | WebGL | `ENABLE_WEBGL` and `USE_ANGLE` (since M8): `GraphicsContextGLANGLE` with the port's GraphicsContextGLMlx, ANGLE on Vulkan (libmlxvulkan.so) | ANGLE is WebKit's WebGL everywhere; Vulkan is what std.gpu speaks, and lavapipe runs it without a GPU ("WebGL") |
 | Network | neither `USE_SOUP` nor `USE_CURL` | A load is the embedder's (`LoaderStrategy`), over std.http and std.tls |
-| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp |
+| Images | WebCore's `ScalableImageDecoder`, with our PNG, JPEG and WebP decoders; WebKit's BMP, GIF, ICO as they are | WebCore's decoders call libpng, libjpeg, libwebp; ours call std.png, std.jpeg, std.webp, when the picture is painted ("Images") |
 | Colour | `USE_LCMS` off, colour management in our decoders (std.colorprofile) | Little CMS is only the decoders' |
 | Fonts | Skia's typefaces and our font manager over std.fontconfig | below |
 | Text paths | `USE_FONT_VARIANT_VIA_FEATURES` off (GTK and WPE: on) | Kerned and shaped text goes to the complex (HarfBuzz) path through FontCascade::codePath, since GTK's and WPE's own branch for it is under `PLATFORM()`; GLib's layout tests expect it kerned |
@@ -801,8 +808,54 @@ Since M8 accelerated compositing is on (`MlxLayerTreeHost::configure`:
 accelerated compositing, forced compositing mode, fixed position layers,
 asynchronous frame and overflow scrolling, damage propagation), on the
 GPU since its third part ("On the GPU" below), on any Vulkan device
-(software ones too), on the CPU where there is none or when asked. What WebKit has for it, and what the
-port takes:
+(software ones too), where there is none by the card's compute kernels
+("Compositing on the card without a graphics ring"), and on the CPU where
+there is no card either, or when asked.
+
+**The GPU given up.** Our own driver for the RX 580 is new, so with it the
+compositor first draws a picture of everything it draws with and holds it
+against what it must be (`MlxGPUTrial.h`; `MLX_COMPOSITOR_TRIAL=1` does so
+for every driver, `=0` for none). A wrong picture, a GL error in a frame, or
+a device that is lost gives the GPU up for the process, with one line
+(`webkit: the GPU is given up, pages are composed on the CPU from here on:
+...`), and the CPU's compositor goes on: a `CoordinatedPlatformLayer` hands
+its state over once, so the layers of every frame of the page are made anew
+(`MlxLayerTreeHost::goOnOnCPU`), and the last frame stays in the window
+until the CPU's first. ANGLE's display is made without its clean-up thread
+(`asyncGarbageCleanup`), which waits for a lock it holds itself when it is
+the first to see the loss. Both verdicts, the trial's and this one, are on
+standard error and on brixOS in the kernel's log as well (`mlxSayOfGPU`,
+`mlxweb_card_note`): that log is what is read of a boot. A frame presented
+directly copies only what changed into the window's buffer when that holds
+the frame before. tools/check_voyager_driver.sh runs all of it on Linux.
+
+**What stands on our own driver** (projects/brix/vulkan, "What is reported
+is what is built"), seen on the host's model of the card, not on the card:
+ANGLE makes an OpenGL ES 2.0 context on it, the trial picture is right, and
+the compositor draws the pages of the paint check as through lavapipe (16
+pages, no channel further apart than 1). The compositing check's 103 pages
+are lavapipe's within 2 steps too (640x480); rotated-tiled-clamped has two
+pictures, by when its far tiles arrive, on lavapipe as on ours. Voyager
+scrolls a long page with the CPU compositor's pixels; at 3840x1080 a
+scrolled frame is about 200 draws and two submits (the draw, the copy into
+the window's pages), with nothing allocated or mapped. The device lost at
+any submit ends in the CPU's picture.
+
+- Tiles are painted on the CPU there: Ganesh asks for OpenGL ES 3
+  (`contextIsES3`, PlatformDisplayMlx.cpp), which wants mip levels, array
+  images and queries of the driver.
+- WebGL is not offered there: a page that asks is told there is none (one
+  line in the log), as on the CPU's path before. The driver has one level,
+  one layer and one sample an image and draws triangles alone, and ANGLE
+  does not ask a driver for mipmaps, cube maps, points and lines, it takes
+  them for given: a page would find black textures. `MLX_WEBGL=1` gives
+  WebGL 1 as far as it goes, and tools/check_voyager_driver.sh draws the
+  paint check's three WebGL 1 pages with it. Of the 62 pages of
+  tests/layout/webgl.txt 53 are then lavapipe's picture; the others want
+  points (2), mipmaps (2), WebGL 2 (3), or are the same drawing with the
+  edges of one sample instead of four (2).
+
+What WebKit has for compositing, and what the port takes:
 
 - **The layers: WebKit's coordinated graphics, as they are.**
   `GraphicsLayerCoordinated`, `CoordinatedPlatformLayer` (a layer's state
@@ -845,7 +898,17 @@ port takes:
   (lists/webcore-mlx-skipped.txt) after a display of its own whose
   context is the CPU: `SkSurfaces::RenderTarget` of it is a raster
   surface, `SkImages::MakeWithFilter` Skia's raster filters, its flushes
-  nothing. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
+  nothing. A filter's result is kept (`MlxFilterResults`: 48 MiB and 64
+  results at most, let go when the page is hidden) and taken again while
+  the filter with its scale, the sizes and every pixel of its source are
+  the same, whatever else the frame's damage touches: a spinner in a
+  dialog that blurs the whole page (1060x760) filters for 2 ms a frame
+  instead of 280. What is under the backdrop is still painted, and the
+  result composited, each frame. The surfaces' memory goes from one frame
+  to the next (`MlxSurfaceMemory`: 4 blocks and 24 MiB at most, what
+  nobody took for two seconds back to the heap): fetched new and cleared
+  twice for every frame, it was a quarter to two fifths of what composing
+  a page with a frosted bar cost. Checks: check_webkit_mlx_paint.sh's groups.html, blend.html
   and filters.html (blend.html is known to fail on the GPU's compositor:
   TextureMapper, WebKitGTK's too, does not blend a layer with what is
   under it).
@@ -853,11 +916,13 @@ port takes:
   granted): `SkiaPaintingEngineMlx.cpp` records a layer's dirty region on
   the main thread (`GraphicsContextSkia` over an `SkPictureRecorder`) and
   plays the recording back into each dirty tile's raster buffer on a
-  `WorkerPool` (half the cores, 1 to 8, `WEBKIT_SKIA_CPU_PAINTING_THREADS`
-  as WebKit reads it); `SkiaBackingStoreMlx.cpp` keeps the tiles as raster
-  `SkSurface`s on the compositor's side, copying in a buffer's dirty
-  rectangle when its painting is complete, and draws them (with the
-  damage's culling) for `SkiaCompositingLayer`. On the GPU's compositor
+  `WorkerPool` (the processors but two, the main thread's and the
+  compositor's, 1 to 8; `WEBKIT_SKIA_CPU_PAINTING_THREADS` as WebKit reads
+  it); `SkiaBackingStoreMlx.cpp` keeps the tiles on the compositor's
+  side: a buffer that is a whole tile as it is, when its painting is
+  complete, a smaller one's dirty rectangle copied into a raster
+  `SkSurface` of the tile; and draws them (with the damage's culling) for
+  `SkiaCompositingLayer`. On the GPU's compositor
   the recordings are played back by Ganesh over ANGLE's GLES instead:
   the host gives its painting engine the proxy of the main thread's Skia
   context, and each recording (forced dark applied when it was recorded,
@@ -888,7 +953,15 @@ port takes:
   the main thread; the compositor (a `WorkQueue`, "MlxCompositor") paints
   the committed scene into the frame's pixels (`SkSurfaces::WrapPixels`)
   with `SkiaCompositingLayer::paint` and the frame's damage, and tells
-  the embedder a frame is ready. Two modes: **Threaded** (Voyager) and
+  the embedder a frame is ready. A frame is painted with no lock held,
+  into a buffer of the compositor's own, and handed over by exchanging
+  that and the last frame's under `m_frameLock` (the rule, and what each
+  thread may touch, stand beside it in the header); what the buffer it
+  gets back lacks, the damage it has just painted, is copied when the
+  next frame starts to draw, less what that paints itself. So taking a
+  frame waits for a copy at most, not for the frame that paints: with a
+  page of a large animated backdrop blur and a busy script, 0.3 ms
+  instead of 728 (medians). Two modes: **Threaded** (Voyager) and
   **Synchronous** (webcore-dump: `composite()` flushes and paints on the
   calling thread, for tests; on the GPU on the compositor's thread,
   waited for, since the GL context is that thread's).
@@ -942,7 +1015,7 @@ port takes:
   (check_voyager.sh passes so on lavapipe), `=read` reads back on any;
   `MLX_TRACE_COMPOSITOR` says which, why, and each take's time. Forced dark: tiles and
   images were darkened when recorded; a layer's solid colour is given to
-  its TextureMapperLayer darkened after each flush (`darkenSolidColors`:
+  its TextureMapperLayer darkened after each flush (`MlxDarkPage::solid`:
   CoordinatedPlatformLayer keeps the colour private, read through a
   pointer to the member taken in an explicit instantiation), the
   background cleared darkened. WebGL canvases are textures in the same
@@ -1004,22 +1077,66 @@ port takes:
 
 Skia's portable paths (projects/webkit/skia.mlx) are slow under mlx-cc
 where they go a pixel at a time through SkVx's arrays or the raster
-pipeline: the port sets SkOpts's row blends and fills to plain integer
-versions (SkiaRoutinesMlx.cpp, the same results), and the compositor
+pipeline: the port sets SkOpts's glyph masks, row blends and fills to
+plain integer versions (SkiaRoutinesMlx.cpp), and its image filters blur
+with the port's engine (SkiaBlurMlx.cpp: Skia's three boxes and small
+Gaussians, a line equal to the last one copied), both with the same
+results. The blur has no pointer to set: skia.mlx compiles
+Skia's SkBlurEngine.cpp with its engine under another name, and the port
+defines `SkBlurEngine::GetRasterBlurEngine()`. The raster pipeline runs in
+the port's integer stages (SkiaPipelineMlx.cpp, `SkOpts::ops_lowp`: up to
+64 pixels a stage) where each stage of a pipeline is one of the 36 the
+port has: those that github.com, Wikipedia and the saved pages ask for
+(pictures at whole pixels, moved, scaled or turned; gradients; tints;
+coverage, clips and masks; source over, multiply, screen and the
+destination's two). Any other stage (repeated pictures, colour matrices,
+the rarer blends, floats loaded or stored) leaves the whole pipeline to
+Skia's floats, whose least and greatest of two are the port's inline
+ones (MlxSkiaFloats.h, included first by skia.mlx); so do numbers the
+stages cannot hold, a gradient's colours out of 0 to 1, coordinates beyond
+the floats' range and sums of pixels that are not premultiplied. The
+colours one pipeline stores are the floats' or 1 of 255 beside, in 5 of
+1000 at most of the pixels the test compares (those a pipeline leaves
+alone among them). Several, for a layer or an image filter, add up, and a
+blend such as the hue shows more of a small difference (124 of 255 once in
+random drawings).
+tests/skia/check.sh compares all of them with Skia's (`--times`: their
+CPU time a pixel). A picture that is scaled upright (a video in the
+compositor, a large picture in a tile) has its two rows mixed column by
+column first, then the columns: 8 ns a pixel for an opaque one, 15 to 20
+for another, 2 where there is nothing in it, which is left out. An area
+of more than 64 K pixels is painted in parts, rows together, by the
+thread whose it is and up to four others (SkiaPipelineWorkersMlx.cpp;
+`setMlxSkiaWorkSharer`): the pixels are the same, whoever paints them.
+The compositor
 paints through `MlxCompositingCanvas`, which draws a damaged part of a
 tile at whole pixels as the whole tile under a clip (a sprite: rows
-copied or blended) rather than as an image shader. `MLX_TRACE_COMPOSITOR`
+copied or blended) rather than as an image shader, and which leaves out
+of the frame's first fill, the page's white, what the opaque tiles that
+follow it cover: the rest is filled before anything else is drawn.
+`MLX_TRACE_COMPOSITOR`
 prints each frame's times (the flush, the wait for the frame's pixels,
-the paint), `MLX_TRACE_LAYER_PAINTS` each recording of a layer.
+the paint, the wait for the update's tiles) and its damage's bounds,
+`MLX_TRACE_LAYER_PAINTS` each recording of a layer.
 
 Voyager presents frames as they come: the compositor wakes the window's
 loop through a pipe (`RunLoop::setWakeUpCallback`, `ui.host.watchDescriptor`),
 and the window copies the frame and commits it. `VOYAGER_TRACE=1` prints
-`voyager: compositor paints N frames M fps F`: N the layers' recordings
-on the main thread, M the frames composited, F the compositor's frames in
-the last second; tools/check_voyager.sh scrolls a long page (frames
-composited, no recording) and runs a CSS animation (no recording, the
-compositor at the display's rate, `requestAnimationFrame` at it too).
+`voyager: compositor paints N frames M slowest paint A wait B flush C
+tiles D ms damage WxH P pixels fps F`: N the layers' recordings on the
+main thread, M the frames composited (on the GPU ` textures T` follows);
+then, of the frames of the last second, the largest times (the painting;
+the wait for the frame's pixels; the layers' changes taken; the update's
+wait for its tiles) and the damage of the one that painted most, its
+bounds and pixels; F the frames a second. F is a rate only when each
+frame was wanted by the time the one before was done, or on the display's
+next ticks. Otherwise nothing changed in between, and the line ends `idle
+between, in the last second K` with their number: a blinking caret makes
+two frames of 0.2 ms, which says nothing of the speed
+(`MlxLayerTreeHost::lastSecond`). tools/check_voyager.sh scrolls a long
+page (frames composited, no recording) and runs a CSS animation (no
+recording, the compositor at the display's rate, `requestAnimationFrame`
+at it too).
 
 webcore-dump composites too, synchronously (`--no-compositing`: the view
 painted whole, as before M8): `--png` is the composited frame, `--layers`
@@ -1042,6 +1159,126 @@ M4). Skia is to be built for the port without its codecs and encoders
 (lists/skia-mlx.txt, M4), so that Skia needs no image library at all; M2
 links webkit-skia's libSkia.a as it is, whose codecs the port's sources
 do not reach.
+
+### Compositing on the card without a graphics ring
+
+A card whose graphics ring is not given to programs, or whose graphics were
+given up, still has its compute rings: the desktop's programs draw their
+windows on them every day (std.gpu, projects/desktop/shared). A page's
+frames are composed there too, the second choice:
+
+1. ANGLE on a Vulkan device with graphics ("Compositing");
+2. the card canvas: `port/embed/MlxCardCanvas.cpp`, and in
+   libmlxwebport.so `port/mlx/card` (its C ABI: `port/MlxWebCard.h`);
+3. the CPU.
+
+`MLX_COMPOSITING=gpu|card|cpu`, Voyager's `--compositing=gpu|card|cpu`, asks
+for one of them. By itself the canvas takes only a card (not a driver of the
+processor's, lavapipe: the kernels on it are slower than Skia; asked for, it
+takes that too, which is how it is tested). On brixOS its device is our own
+driver, offered inside libmlxwebport.so (`card/offer.brixos.mlx`), and
+desktop.conf's `canvas = cpu` keeps it off with the programs' windows.
+
+**How a frame comes to be.** `SkiaCompositingLayer` paints the layers as for
+the CPU, onto a canvas that draws nothing (`MlxCardRecorder`): it writes
+down what the card can do and, beside it, a picture of all of it. The
+painter (`card/painter.mlx`) keeps every tile in the card's memory under its
+image's id; a tile painted again in part uploads those rows only. A frame is
+one submit of three kernels (`card/kernels.mlx`, whole numbers only):
+
+- the *sprite*: a rectangle of whole pixels, copied, laid over, faded, or
+  one colour, by the products and shifts of Skia's own blitters, so equal to
+  the CPU's to the bit;
+- the *quad*: an image scaled, turned or sheared, sampled between four
+  pixels, with a colour matrix, the coverage of its edges and a mask (a
+  rounded or turned clip, its coverage drawn by Skia);
+- the *blur*: three boxes in each direction (not used by the pages yet: see
+  below).
+
+**Its memory** is taken in blocks of 64 MB and held to what the pages need:
+two blocks are taken without a thought; beyond that a new one only when
+nothing that eight frames have not named could give its place (a picture of
+4 MB or more: two frames). A block with nothing in it goes back to the
+kernel after 60 frames. A window that closes, or takes another size, takes
+its frames along; the tiles go after 240 frames that did not name them. (Of
+frames, not of time: when tabs were closed and the page shown stands still,
+theirs stay until it moves again. A page that paints small layers again with
+each scrolled frame levels off after as many, one of 960x640 at 67 MB.
+check_voyager.sh's 25 sees the memory come back.)
+
+What lies wholly under later opaque tiles is not painted. Only the damage
+is, and the card writes it into the host's frame itself, whose pages it
+imports (`MlxFramePixels`): the painting thread copies no pixels, and waits
+asleep. The main thread never waits for the card: its take of a frame copies
+into the window's buffer what that one of the two buffers lacks of the page
+(`MlxLayerTreeHost::takeFrame`; the panel leaves the page's part alone,
+`std.ui.host.keepsPart`).
+
+**What it does not know** goes to the CPU, the whole frame, from the picture
+written down; the reasons are counted, the first, tenth, hundredth... said:
+`compositing on the processor for 10 frames so far: the card canvas does not
+know a perspective`, the only one that the pages below show. So does a frame
+that the card has no room for: a picture larger than 64 MB or 16384 pixels a
+side, more pictures at once than its blocks hold, more clips than the frame's
+data. That is no fault of the card: the next frame is its again. A pattern
+that repeats and lies between pixels is the CPU's too (drawn as pictures
+side by side it showed its seams). Filters, a
+backdrop's blur, masks and groups under an opacity are painted by Skia into
+surfaces as before; those go up as images and are composed on the card.
+
+**What keeps it honest.** The painter draws a test picture before anything
+else and compares it word by word. The first two frames of each size, and
+the first with each new kind of drawing, are painted by the CPU as well,
+shown as the CPU made them, and compared: sprites must be equal, faded ones
+within 1, sampled pixels within 3, edges within 12, turned edges within 28
+(the kernel takes a pixel's distance from the edge for its coverage, Skia
+the area inside), and what lies over one another within the sum of its own,
+40 at most. Of a turned edge a sixteenth of the pixels may be further off:
+its corners, and those of a hard edge that are on its other side (Skia cuts
+an edge's corners to 64ths of a pixel).
+A difference, an error of the device or a frame that does not end turns the
+canvas off for the process with one line, `compositing on the processor from
+here on: the card canvas is off: ...`, and that frame is the CPU's: no frame
+is lost. `MLX_CARD_CHECK=0` leaves the comparison out (for the check, which
+wants to see the card's pixels), `MLX_CARD_CHECK=all` makes it with every
+frame; `MLX_TRACE_COMPOSITOR=1` says each frame's sprites, quads, uploads,
+submits, dispatches, groups and times, and the card's memory: what pictures
+hold of what is taken.
+
+**Measured** in Voyager at 3840x1080 (the page 3620x1040), on lavapipe,
+times of the processor on the painting thread for one frame (two runs each
+of the first, on a busy machine):
+
+| | the CPU's compositor | the card canvas |
+| --- | --- | --- |
+| a long page scrolled | 7.2 and 8.7 ms | 2.9 and 4.0 ms |
+| three layers of 600x400 moved, turned, faded | 15.3 ms | 1.6 ms |
+| the long page scrolled under a bar with a blurred backdrop | 17.8 ms | 14.8 ms |
+
+Such a scrolled frame is 78 tiles: 1 submit, 79 dispatches, 118,170 groups
+of 64 pixels (half of them the copy into the host's pages), and 0 to 7,240
+KB uploaded (3,620 for each row of tiles that is new; 18,185 for the first
+frame).
+The animated one uploads nothing. How long the RX 580 takes for it is not
+known here; lavapipe's time (100 to 300 ms) says nothing of it.
+
+**Checked** by tools/check_webkit_mlx_card.sh (every page of the paint check,
+of tests/card and of the compositing check, against the CPU's pictures; with
+`--card host` through our own driver on the model of the card, and devices
+lost), by hand in Voyager's window (its pictures while the long page and the
+one with the blurred bar scroll, file for file the CPU's, on lavapipe, and
+the long page's through our driver on the model), and tests/890, 891 and 892
+(the kernels, the painter and its memory alone).
+tools/check_webkit_mlx_canvas.sh asks what a page does not (webcore-canvas,
+projects/webkit/tests/card/canvas.cpp: the canvas between the browser's calls
+and Skia, without a page): frames refused in the middle, pictures too large,
+two windows, tabs opened and closed, sizes changed, turned tiles that must
+meet, thousands of frames drawn at chance, and with `--card host` the card
+lost at each of the first twelve submits.
+
+Open: a blur of the card's (the kernel is there; Skia's intermediate
+surfaces would have to become surfaces of the card), perspective, and the
+window's own pages as the target.
 
 ### WebGL
 
@@ -1113,6 +1350,9 @@ system's EGL:
   frames a second in Voyager on lavapipe ("What M8's second part
   leaves").
 
+On our own driver (brixOS, the RX 580) a page is offered no WebGL yet
+("What stands on our own driver" above).
+
 tools/check_webkit_mlx_webgl.sh runs WebKit's tests of fast/canvas/webgl
 and webgl (tests/layout/webgl.txt; webcore-dump's `internals.settings`
 has `setWebGLErrorsToConsoleEnabled` for them, and synchronous XHR reads
@@ -1154,52 +1394,138 @@ ScrollbarThemeAdwaita's (overlay scrollbars in the scheme's grey).
 
 ### Forced dark mode
 
-With forced dark on, a page with no dark design of its own is painted
-dark on a dark desktop (on a light desktop pages are painted as they
-are; with it off, the default, a page keeps its own look and only gets
-`prefers-color-scheme: dark`). Voyager's setting is `force-dark = on` in
-`$XDG_CONFIG_HOME/mlx/voyager.conf`, switched (and written) by
-Ctrl+Shift+D, `VOYAGER_FORCE_DARK=1` or `0` overriding it; the engine
-gets it with the desktop's scheme (`setDark`'s bit 1). It works as
-Chrome's "Auto Dark Mode for Web Contents" does, by the port's
-painting layer (`MlxDarkMode.h`), not by WebKit: the embedder paints the
-view through `MlxDarkModeCanvas`, a Skia canvas (an `SkNWayCanvas` in
-front of the target) whose draws change their paint: a solid colour
-(boxes, borders, text, SVG's paths) gets its OKLab lightness inverted
-between the desktop's dark background's (0.215) and its text's (0.945),
-its hue and chroma kept (less chroma where it leaves sRGB), so white
-pages turn #1b1b1b, black text light and brand colours stay what they
-are; a gradient or other shader goes through a colour matrix of the same
-inversion in sRGB's luma (chroma kept); raster images (images, image
-backgrounds, canvases, video frames: drawn as images, or as image
-shaders) are drawn as they are. A user style sheet was the other way:
-it cannot reach colours in images of SVG, gradients, `!important` author
-rules and inline styles without rewriting a page's CSS, and it would
-take a page's media queries and computed styles for its own; at paint
-time every colour that reaches the canvas is covered, by one function,
-and nothing of the page changes (scripts read their own colours).
-Whether a page designs for dark (`mlxPageHasDarkDesign`): its root's or
-its meta `color-scheme` allowing dark (`Document::resolvedColorScheme`),
-or a media query on `prefers-color-scheme` with `dark` in a style sheet
-of it, in one it imports or in a rule nested in another (WebCore keeps
-which rules a dynamic media query affects, but not by feature: the
-sheets' rules are read). `webcore-dump --dark --force-dark` paints so (flags for the tests);
-tools/check_webkit_mlx_paint.sh paints `forcedark.html@forcedark` (a
-light page: its canvas, Ahem text and boxes inverted, its image's pixels
-kept), and pages with designs of their own (`scheme.html@forcedark`,
-color-scheme; `mediadark.html@forcedark`, a media query alone) left as
-they are. Content WebCore paints into an image buffer of its own first
-(CSS filters, masks) is composited as an image: not darkened. With
-compositing (M8) the filter is where the layers are painted: a layer's
-contents are recorded through `MlxDarkModeCanvas` (SkiaPaintingEngineMlx.cpp,
-when the host is told the page is forced dark: `setForcedDark` repaints
-every layer), so its tiles hold darkened colours and its images as they
-are, and the compositor paints through one too, for what it draws itself
-(a layer's solid colour, the view's background); the tiles and image
-layers it draws are images, untouched. tools/check_webkit_mlx_paint.sh
-paints composited now (webcore-dump's default): `forcedark.html@forcedark`
-keeps its image's pixels through the layers, `composited.html@forcedark`
-darkens layers with transforms and opacity.
+On a dark desktop a page that is light all the same is painted dark. That
+is the default; a page that is dark stays as it is, one with a dark
+design is drawn in it (`prefers-color-scheme: dark`), one that says `only
+light` is left alone, and on a light desktop every page is as it is.
+
+**Who decides.** What is seen, not what the page says of itself: the
+painting layer (below) changes light areas and leaves dark ones, so a
+page that allows dark and is white all the same (`color-scheme: light
+dark`, a media query for its scrollbar) is darkened, a dark site is not,
+and there is no verdict that could turn over while a page loads.
+`mlxPageHasDarkDesign` only keeps out what must not be touched: `only
+light` at the root or in the meta tag, and what is no HTML page. Voyager
+asks its own file for the rest: `$XDG_CONFIG_HOME/mlx/voyager.conf`
+(projects/voyager/darkness.mlx) has `force-dark = on` for all sites and a
+group `[force-dark]` with a line for each that is to be otherwise; the
+moon in the toolbar and Ctrl+Shift+D write it, line by line, whatever
+else stands in it stays. `VOYAGER_FORCE_DARK=1` or `0` overrides it. The
+engine gets it with the desktop's scheme (`setDark`'s bit 1) and asks
+`voyager_site_dark` once a document and after each change; Voyager's own
+pages (`voyager:`) have a dark design and are not asked for.
+
+**How.** WebCore paints the page into a recording as it paints any
+other. Before the recording is played back one pass goes over it
+(MlxDarkGround.h): it follows matrix, clip and layers, knows for each
+draw what lies beneath it and what comes on top, and changes its paint
+where it stands. So a colour is chosen by its role, in OKLab
+(MlxDarkColors.h):
+
+- *Grounds.* White is the desktop's dark content surface and the greys
+  under white cards lie below it, in their order. What floats (a paper
+  with a shadow round it, a menu, a dialog, a card on a photo) lies a step
+  above the page. A pale tint is lifted above its ground as far as the
+  author had it. Dark sections, headers, photos and saturated buttons
+  stay; a strong colour over much of the page is deepened. A box lies on
+  what most of it covers, a fade to the page's white ends in the page's
+  dark, and so does a dialog's white veil, whatever banner lies in its
+  middle; over a photo alone it stays. A thin film of the page's own
+  colour over tints is as unseen as it was, and what is seen of anything
+  translucent, or of a curved shape, is asked at the place in question: a
+  strip keeps its shade while a wave moves beneath it.
+- *Text* keeps its hue and has at least 4.5:1 (3:1 when large) against
+  what is beneath it now, never less than the author's own up to 7:1; it
+  is left alone where it lies on what stayed, over a picture on that
+  place's own colours.
+- *Lines* stay as fine as they were, pale line art pale, and a shadow is
+  never lighter than what it falls on.
+- *Controls.* A button with words that the author has light on dark stays
+  so; a field to write in turns dark also there.
+- *Colours that are the content* stay: swatches in a row, a palette, a
+  stack of coloured sheets, a colour picker's fields, a flag. They are
+  known also when a piece of them is painted again, and when some of them
+  are layers of their own while they move.
+- *Pictures* are told by their pixels, once each (MlxDarkImages.h):
+  photos stay (a very bright one is calmed a little), dark line art is
+  lifted, drawings and pictures of text lose their white paper, a product
+  photographed on white is cut out or stands on a soft plate, a light
+  texture turns dark with its pattern, a badge is raised like a card, a
+  broad strong shape stays as red as the band it joins, codes for
+  scanners stay black on white. White paper on a greyer page keeps the
+  shade that a white card has there. A picture of one colour all over is
+  a box of it, and painted as one. An SVG image is changed colour by
+  colour.
+
+The changed picture is made for painting only: an image drawn into a
+canvas, a canvas read back, computed styles and media queries are the
+author's (projects/webkit/tests/dark/spy.html looks for traces). Layers
+with a ground in another layer, and what the compositor fills itself, go
+by the same rules (`MlxDarkPage`): a layer of one
+colour is a ground, a dialog's veil lies over one. Such a layer is
+painted again when what lies beneath it became another kind of ground,
+not for another shade of it, and its own paper keeps its shade: a header
+does not change its colour while the page moves beneath it.
+
+A user style sheet, which is Dark Reader's way, was the other choice: it
+rewrites a page's rules in the page, so scripts see it, it is done again
+after each change of the page's styles, and it does not know what lies
+beneath a text. A filter in front of the canvas, Chrome's way and this
+port's before, sees one draw at a time: white cards sink below a grey
+page.
+
+**No white flash.** `MlxLayerTreeHost` has a ground (`setGround`), seen
+wherever nothing of the page is yet: a new tab, a page whose answer has
+not come, a window grown before the page is laid out for it. Voyager
+sets it to the dark surface as long as the desktop is dark, whatever the
+page will be, gives the scheme before the first turn of the engine's
+loop, and says how a page is painted before each rendering update
+(`keepDark` in `triggerRenderingUpdate`), so that a new document's first
+frame is painted right.
+
+**The moon.** A page of which something is changed that one sees
+(`MlxDarkPage::darkened`, 0.2 percent of it: one light card on a long
+dark page) has a moon in the toolbar, right of the address. A click
+leaves the site as it is, the moon then an outline; the next darkens it
+again. Both hold at once, without a reload, and are kept in
+voyager.conf.
+
+**Checks.** projects/webkit/tests/dark/colors.sh and images.sh hold the
+rules of colours, grounds and pictures without WebCore, in seconds: a new
+case starts there. extremes.sh holds what a page made to be dear may cost
+(many things on each other, no numbers, pictures without end, two
+threads). tools/check_webkit_mlx_dark.sh paints the small pages of
+projects/webkit/tests/dark as they are and darkened and measures the
+pictures (tools/dark_measure.py) against what each page demands on its
+elements (`data-dark`): contrast, order of cards and ground, pictures
+kept, logos still seen, no glare. tools/check_voyager_dark.sh records
+every frame Voyager commits, from the start through a new tab, a slow
+answer, a reload and two sizes of the window, none of them bright, and
+tries the moon, the shortcut, the file and the desktop's switch.
+tools/check_webkit_mlx_paint.sh has the pages `@forcedark`.
+`webcore-dump --dark --force-dark` paints so; `--png-before`,
+`--evaluate` and `--paint-times` are for measuring.
+
+**Measured** (December 2026) on 56 saved pages of many kinds at 1280x800,
+each against its own light picture, with tools/dark_measure.py: ours,
+Chromium's automatic dark mode, and Dark Reader in Chromium.
+
+| | ours | Chromium | Dark Reader |
+|---|---|---|---|
+| texts measured | 3066 | 3043 | 3043 |
+| below 4.5:1 (large 3:1) and not before | 30 | 114 | 85 |
+| less contrast than the author's (or 7:1) | 62 | 146 | 518 |
+| cards and ground: order kept, flat, turned | 41, 6, 18 | 6, 2, 52 | 6, 3, 51 |
+| pale tints as distinct as before | 30 of 36 | 29 of 34 | 27 of 34 |
+| pictures that glare | 33 | 39 | 46 |
+| bright part of the page | 7.9 % | 7.9 % | 5.5 % |
+
+Dark Reader's pages have less that is bright: it darkens palettes and
+strong colours too, which stay here, and a page that says `only light`.
+Painting a page again takes 1.5 % more processor time than painting it
+light (all pages together; the median page 1.7 %, 0.9 ms, a few 4 %),
+composed on the processor; Dark Reader's scripts run 0.37 s on the median
+page, 5.6 s on the slowest.
 
 ### Images
 
@@ -1209,12 +1535,74 @@ signature among `BMPImageDecoder`, `GIFImageDecoder`, `ICOImageDecoder`,
 `JPEGImageDecoder`, `PNGImageDecoder`, `WEBPImageDecoder`, including
 each by its name. BMP, GIF and ICO are WebKit's own C++ readers:
 compiled as they are. PNG, JPEG and WebP are the port's own classes of
-the same names (port/image-decoders/PNGImageDecoder.h and .cpp, and the
-others), found first on the include path, subclasses of
-`ScalableImageDecoder` as WebKit's are, decoding incrementally with
-std.png, std.jpeg and std.webp and their ICC profiles with
-std.colorprofile; WebKit's png/, jpeg/ and webp/ directories are not
-compiled. ImageBackingStoreSkia.cpp is compiled as it is.
+the same names (port/platform/image-decoders/PNGImageDecoder.h and the
+others), found first on the include path: `MlxImageDecoder`, a subclass
+of `ScalableImageDecoder` as WebKit's are, over std.png, std.jpeg and
+std.webp; WebKit's png/, jpeg/ and webp/ directories are not compiled.
+ImageBackingStoreSkia.cpp is compiled as it is.
+
+**Nothing is decoded before it is painted, and nothing of it on the main
+thread.** What a page asks for while it loads, a picture's size, its
+orientation, whether it moves and whether anything in it is see-through,
+is in the first bytes of its file (std's `header` functions; for most
+files the first packet) and costs microseconds. Its pixels are made when
+something first draws it (`MlxPicture`), once, and kept as long as an
+image of it is. Who makes them:
+
+- WebCore's decoding threads (`BitmapImageSource`'s queues) for a picture
+  whose drawing it leaves for later: a large one (more than 500 KB of
+  pixels) in the page's own layer that is painted for the first time, one
+  out of the window, and what a script waits for with `decode()`. The
+  page is painted without it, and the picture is there when it is ready.
+  WebCore says how large it is drawn: a picture shown at half its size or
+  less is decoded at 1/2, 1/4 or 1/8 (`MlxPicture::shiftForDrawing`; not
+  one of less than 128 K pixels), which takes a quarter of the memory or
+  less and looks better, as Skia draws a picture made much smaller by its
+  nearest pixels. A JPEG and a lossy WebP take less time so (a baseline
+  JPEG a third at 1/8, a WebP half at 1/4, a progressive JPEG hardly less
+  at 1/2); a PNG and a lossless WebP do not, all their pixels are read and
+  averaged. When it is later drawn larger it is decoded again, whole. No more
+  pictures are decoded at a time than half the processors
+  (`MlxPicture::decodeInTurn`), however many a page has, and those asked
+  for last come first: of a page scrolled fast the pictures in view at the
+  end do not wait for all that came by.
+- The painting threads for every other picture: in the layers of a
+  composited element, and those that were painted before, WebCore wants the
+  image at once, on the main thread, so that nothing flashes. It gets one
+  whose pixels are not there yet (an `SkImage` that is asked for them when
+  it is drawn); the main thread only records that it is drawn, and the
+  painting thread whose tile shows it first decodes it
+  (SkiaPaintingEngineMlx.cpp). The frame waits for it, the page does not.
+  WebCore does not say here how large it is drawn, but the painting
+  thread knows: `MlxPictureCanvas`, in front of the tile's canvas while
+  there are large pictures, decodes one drawn at half its size or less at
+  1/2, 1/4 or 1/8, too.
+- Whoever asks for pixels, there and then: a canvas, WebGL (whose
+  textures are not premultiplied), an `ImageBitmap`.
+
+A picture that is still coming is shown as far as it has come, a
+progressive JPEG as its scans refine it; a file that is cut off or
+damaged keeps the rows that are good.
+
+An animated WebP's frames are each made of those before, so the decoder
+keeps one canvas and goes on from frame to frame: the next one ahead of
+its time on the decoding thread (`ImageFrameAnimator` asks for it), never
+all of them. The frames of an animated PNG are not read yet (its first
+picture is shown), nor are the files' colour profiles
+(std.colorprofile).
+
+How much is kept: WebCore's memory cache is as large as WebKit2 makes it
+for a browser (128 MB from 2 GB of memory; `MlxProfile`), files and
+decoded pictures together, and what is not on the screen goes first.
+When the process has grown past a third of what it may have, half the
+machine's memory but 3 GB where there is as much
+(`MemoryPressureHandler`, every 30 s), or less than a tenth of the
+machine's memory is left (std.os.brix's `system_info`, or MemAvailable;
+every 5 s), WebCore gives back what it can make again, decoded pictures
+first. The process never ends itself for its size, as WebKit2's processes
+of one tab do above 3 GB: it is the whole browser. An animation's canvas
+is at most 8K video's (2^25 pixels): some five of them are there while it
+plays, and a header may claim 2 GB for each.
 
 ### Fonts and text
 
@@ -1235,7 +1623,13 @@ HarfBuzz; Skia's typefaces (`SkFontHost_FreeType`) call FreeType.
   then an `SkTypeface` and `SkScalerContext` of the port's over
   std.truetype, and mlx-freetype goes.
 - **Shaping**: ComplexTextControllerSkia.cpp on mlx-harfbuzz
-  (std.shaping) at first; then the port's
+  (std.shaping) at first. WebKit shapes a page word by word, and a word
+  has nothing to do with most of a font's lookups: std.shaping.digest
+  notes once per font which glyphs each lookup and each of its subtables
+  can begin at (three words of 64 bits that say "surely not" or
+  "perhaps"), and std.shaping passes over what surely does nothing. The
+  same glyphs, a word in 8 to 20 microseconds instead of 17 to 105
+  (tools/check_harfbuzz.sh). Later the port's
   `ComplexTextController::collectComplexTextRunsForCharacters` over
   std.shaping (open point: `SkiaHarfBuzzFont.h` is included by
   FontPlatformData's Skia half, so `hb_font_t` stays in a header WebKit
@@ -1264,15 +1658,46 @@ neither, PlatformMlx defines the platform half itself:
   `pageLoadCompleted`, ...), as WebKit2's WebLoaderStrategy and
   WebKitLegacy's WebResourceLoadScheduler are theirs: it makes the
   `SubresourceLoader`, runs the request on the Mlx side with std.http and
-  std.tls (HTTP/1.1; HTTP/2 later), cookies
+  std.tls (HTTP/2 and HTTP/1.1), cookies
   with std.http's cookie jar and public suffix list, and gives the
   response and the data back through `ResourceLoader::didReceiveResponse`,
   `didReceiveData`, `didFinishLoading` on the main thread. `data:` URLs
   are WebCore's (DataURLDecoder), `file:` the port's (std.fs), first.
 - Not soup, not curl: platform/network/soup is not compiled, nor
   `platform/soup`, `platform/network/glib`.
-- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network
-  thread, behind WebCore's memory cache): a private cache as RFC 9111
+- **Requests and threads.** All requests of the process are on one
+  std.http.engine (port/mlx/http.mlx): HTTP/2 where the server speaks it,
+  side by side on one connection, else at most six connections of
+  HTTP/1.1 to a host. Connections belong to the site of the page they are
+  for (the registrable domain of `firstPartyForCookies`), as WebKit2's
+  network process keeps them apart. One thread moves all bytes; names,
+  handshakes, and the files of the cache and the cookies are done by
+  workers, made when they are needed (both kinds are C++'s threads,
+  MlxNetwork.cpp's). A request that waits for its answer holds none of
+  them, so a long answer is in nobody's way.
+- **What comes first.** WebCore's ResourceLoadPriority is the request's
+  urgency (RFC 9218; the page, style sheets and scripts before pictures),
+  and changes with it on the way: the loader strategy's
+  `prioritizeResourceLoads` says which pictures are on the screen.
+  `preconnectTo` (`<link rel=preconnect>`) opens a connection.
+- **The main thread** gets answers in turns of five milliseconds, the most
+  urgent first, a piece of a body at most 256 KiB, and then goes on with
+  the rest of its work: input, timers, painting. What the page can use
+  only when it is whole (scripts, style sheets, fonts) is gathered until
+  it is; a picture's bytes are given twice a second at most, as each makes
+  it decode anew. A body is decoded (gzip) on the network's threads, and
+  what the page has not taken yet holds the server back by HTTP/2's
+  window.
+- **An end.** A load WebCore drops cancels its stream at once (HTTP/2), or
+  closes its connection (HTTP/1.1).
+- **Checked** by tools/check_webkit_mlx_network.sh (41 of 41):
+  tests/network/crowd.html loads three hundred scripts, then sixty short
+  answers beside an endless one that it reads slowly and drops, from
+  tools/http-test-server/crowd.mlx over both HTTPs, and writes down what
+  the server counted: at most six connections, or one, and the stream
+  cancelled.
+- **The HTTP cache on disk** (M7; port/mlx/httpcache.mlx, on the network's
+  workers, behind WebCore's memory cache): a private cache as RFC 9111
   has one, in the profile's cache directory (http/). GET responses of a
   cacheable status with a lifetime (max-age, Expires) or a validator
   (ETag, Last-Modified) are stored, never with `no-store` (the request's
@@ -1305,15 +1730,32 @@ URL is still registered), a response is when it is an attachment
 frame shows its type (application/octet-stream) and it is no error (the
 load turned into a download is no failure of the frame's).
 
+What is no file is not saved. No content (204, 205) is neither a page nor
+a file: the page shown stays. A page's or a frame's answer without a type
+(or with one that says nothing: `unknown/unknown`, `application/unknown`,
+`*/*`) has the type its first 1445 bytes tell (MlxNetwork's `sniffedType`,
+the MIME Sniffing standard's "identifying a resource with an unknown MIME
+type"; nothing that could run a script with `X-Content-Type-Options:
+nosniff`): its response waits for them. One of 0 bytes is an empty page,
+whatever its type, unless it is an attachment; where the length is not
+known and the type is no page's, the first bytes are waited for too.
+
+What nobody asked for is not saved either (`mayDownload`): the page's own
+navigations may download, and what a click or a key led to, in any frame
+and through redirects; else a frame in the page may only when it can be
+seen (laid out, visible, larger than a pixel, not beside the page, and so
+the frames it is in) and the user has clicked or typed in the page since
+it loaded (WebCore's sticky activation). A frame sandboxed without
+`allow-downloads` never may. A download refused is said in the page's
+console, with the reason. projects/voyager/tests/downloads has a page for
+each case, tools/check_voyager_downloads.sh visits them.
+
 The network streams: a load's head reaches its loader as soon as it is
-in, and a body that is long (more than 64 KiB) or of no known length
-stays on its connection, which leaves the session (std.http.client's
-requestHead), and is read on a thread of its own (readBody, through
-`mlxweb_http_stream_read`) while the network queue goes on; each piece
-reaches the loader on the main thread (such a body is not stored in the
-HTTP cache). A frame's load turned into a download
+in, and the body in pieces as they come ("Network" above). A frame's
+load turned into a download
 (convertMainResourceLoadToDownload) is diverted (MlxNetwork::divert):
-the body of that one request goes on into the download's file, so a
+the body of that one request goes on into the download's file, on a work
+queue of the download's and no more by the main thread, so a
 POST answered with an attachment and a URL good once download right;
 the loader strategy's `remove` stops a body nobody takes. A link's
 download attribute (WebCore's startDownload) and a download resumed
@@ -1321,11 +1763,12 @@ make a request of their own (MlxNetwork::fetch: cookies, redirects);
 a blob: URL's bytes come from the process's blob registry
 (BlobResourceHandle), a data: URL is decoded, a file: one read.
 
-MlxDownloads writes the bytes as they come, on the reading thread, into
+MlxDownloads writes the bytes as they come, on that queue, into
 "NAME.EXT.download" (port/mlx/download.mlx, std.fs: Safari's partial
 file) in the embedder's folder, NAME.EXT the name the page or the
-response suggests (sanitized; the type's extension when it has none),
-one free with its partial file ("NAME (1).EXT", made with O_EXCL);
+response suggests (sanitized; the type's extension when it has none, so
+an address ending in "log" is saved as "log.zip"; letters and digits
+after the last dot are one, "1.2" is none), one free with its partial file ("NAME (1).EXT", made with O_EXCL);
 once all came it is renamed (RENAME_NOREPLACE, another free name if
 NAME.EXT was taken meanwhile). Pause stops the reading and keeps the
 partial file; resume asks for the rest (`Range: bytes=N-`, If-Range
@@ -1498,8 +1941,10 @@ two directories.
 - **Cookies**: http.mlx's jar (std.http.cookiejar) is kept in
   cookies.sqlite through std.sql's engine (port/mlx/cookies.mlx), as
   libsoup's SoupCookieJarDB keeps one: its `moz_cookies` table, read at
-  start (the expired rows dropped), each change of the jar written as it
-  happens (the jar's change callback); session cookies are not kept.
+  start (the expired rows dropped), the jar's changes noted as they
+  happen (its change callback) and written soon after by one of the
+  network's workers, all there are in one transaction; session cookies
+  are not kept.
 - **The HTTP cache** is in "Network".
 
 Checks: tools/check_webkit_mlx_storage.sh runs WebKit's layout tests of
@@ -1621,11 +2066,13 @@ for an engine of the embedder's): `port/platform/graphics/mlx/MediaPlayerPrivate
 `SourceBufferPrivateMlx` (WebCore's generic SourceBufferPrivate does the
 track buffers, the coded frame processing and eviction; the port's
 subclass parses what a page appends and hands the samples back to the
-player), `MediaSampleMlx.h` (a sample's bytes and times, the tracks and
-descriptions of an initialization segment). It plays MP4: H.264
+player), `MediaSampleMlx.h` (a sample's bytes and times and what it is
+decoded with, the tracks and descriptions of an initialization segment).
+It plays MP4: H.264
 (`avc1`, `avc3`) and AAC-LC (`mp4a.40.2`; HE-AAC as its core) in
 `video/mp4`, `audio/mp4` and `audio/aac`, which is what YouTube serves
-through MSE besides VP9/AV1 in WebM, and what a GPU of the RX 580's
+through MSE to a browser without VP9, AV1 and Opus, up to 1080p at 60
+pictures a second (above that it has only the other two), and what a GPU of the RX 580's
 generation decodes; H.265 (`hvc1`, `hev1`, Main and Main 10) on a
 device's video decoder when it takes it, else on the CPU
 (std.h265.decode, below).
@@ -1638,7 +2085,8 @@ std.h264 (parameter sets, slice headers, picture order counts, the
 reference marking and the decoded picture buffer: what a decoder that
 takes whole pictures, the GPU's through std.vulkan's video extensions,
 needs per access unit) and std.audio (a playback stream on MLX Audio
-over its MLXIPC channel: `write` blocks as the server takes the frames).
+over its MLXIPC channel: `writeSome` hands over what the server asks for
+and waits no longer than it is told).
 
 The desktop's media controls see Voyager as an MPRIS player on MLXIPC:
 port/mlx/mediasession.mlx owns `org.mpris.MediaPlayer2.voyager` and
@@ -1672,23 +2120,75 @@ directory `MLX_WEBKIT_MEDIA_ICONS` names, else the source tree's
 `tools/check_mpris.sh` runs the player on synapse against dbus-send,
 gdbus and dbus-monitor (the properties, the commands, the signals).
 
+A page asks what plays in three ways, and all three have the same
+answer: `MediaSource.isTypeSupported` and `canPlayType`
+(`supportsCodec`), and `navigator.mediaCapabilities.decodingInfo`, which
+YouTube decides by: it needs the setting, which the embedder has to turn
+on (`setMediaCapabilitiesEnabled`: off in WebCore), and a factory of the
+engine's
+(`MediaPlayerPrivateMlx::registerMediaCapabilities`, from
+`MlxProfile::open`), without which everything is "not supported" and no
+video is ever loaded. YouTube asks for av01 up to 2160p60 (no), then for avc1
+from 144p to 1080p60 (yes, smooth), and sends that. The managed media
+source (`ManagedMediaSource`, on by WebCore's default) plays too, with its
+`startstreaming` and `endstreaming`. Encrypted media is off:
+`navigator.requestMediaKeySystemAccess` is not there.
+
 A plain file is loaded whole through the player's resource loader
 (WebCore's MediaResourceLoader over the port's loader strategy) and
-demuxed; a media source's samples come from its source buffers. Sound
-runs on a thread of the player's: it decodes the next audio sample and
-hands it to MLX Audio, which paces it; the frames handed over, less the
-stream's latency, are the clock the video follows and `currentTime()`
-reports (without an audio track, the monotonic time since play). Video
+demuxed, before its first picture: a large one starts late, and one whose
+answer ends early is a network error, not the part that came. Its samples
+come from the sample tables, or, when it is fragmented, from the list of
+its fragments (`mlxweb_media_next_sample` for both). A media source's
+samples come from its source buffers; its duration is the page's, else the
+initialization segment's (the track's, or `mehd`), else there is none
+(Infinity), and it grows with what is appended behind it. Every
+initialization segment of a source buffer is read, also in the middle of
+an append (`nextInitialization`), and its codec data
+(`MediaTrackConfigurationMlx`) goes with its own samples: the first
+picture of another quality brings its parameter sets and its size with
+it, without a seek, and the element's `resize` comes as it is shown.
+
+Sound runs on a thread of the player's: it decodes the next audio sample
+and hands it to MLX Audio, which paces it; the frames handed over, less
+the stream's latency, are the clock the video follows and `currentTime()`
+reports (without an audio track, or once it has ended, the time since
+play; where nothing more is buffered the clock stands). Nothing waits for
+the sound server: a stream is opened by a thread of its own
+(`AudioOpening`), the first one waited for a second at most, then the clock
+goes by the time and the sound joins in when the stream is there; a server
+that takes nothing for two seconds is let go of, and asked again five
+seconds later. The thread that shows the page joins the sound's when a
+player ends, so a server that stands still stood the browser still before.
+After a seek the
+first picture and the first sound begin together. The clock never waits
+for the picture. Decoding that is behind works ahead of the clock by what
+its pictures come out late (`VideoDecoding::lead`, half a second at
+most), leaves out the pictures no other needs, goes on at a later key
+picture when it is more than half a second behind and one is there, and
+shows a late picture when none after it is due yet: a machine that is too
+slow shows fewer pictures, never a frozen one. Of a page that is hidden a
+picture a second is read (`setPageIsVisible`; all of them once the page has
+drawn the video on a canvas, as WebCore wants it), and Voyager's tabs behind
+are hidden pages (`engineSelect`: `document.hidden`, `visibilitychange`,
+animation frames that rest). `getVideoPlaybackQuality` and
+`requestVideoFrameCallback` tell what was shown and dropped. Video
 runs on a thread of its own too: the samples go through std.h264's
 picture order as they come (one picture ahead) and are decoded by the
 GPU's video decoder (`mlxweb_video_*`: std.gpu.video over
 std.vulkan's VK_KHR_video_decode_h264, on the first driver whose device
 has a video decode queue; RADV's UVD on the RX 580, which RADV
 offers only with `RADV_EXPERIMENTAL=video_decode` in the environment,
-`RADV_PERFTEST=video_decode` in Mesa before 26, as UVD's decoding stays
-experimental there: the player sets both before it opens the driver,
-unless the environment has them; VCN's is on by itself since Mesa 24.2): each
-picture's slices go to a
+as UVD's decoding stays experimental there: `openCard` sets it before it
+opens the driver, unless the environment has it. Mesa before 26 knows the
+setting as `RADV_PERFTEST=video_decode`, which newer ones warn about: it
+is tried only when the first left a RADV device without a decoder, and
+taken back. VCN's is on by itself since Mesa 24.2. The driver, its device
+and the context are opened once, at the first player that needs them, and
+shared by all players of the process (`Card`, a lock round each decode
+and each read back; each player has its own video session); they are kept
+until the process ends, and opened anew only after the device was lost
+and its last player has gone): each picture's slices go to a
 Vulkan video session, the decoded picture buffer is one layered image,
 every picture is read back after its decode (NV12 into a buffer of the
 device's) and every frame due is converted to BGRA by std.gpu's nv12
@@ -1696,6 +2196,27 @@ kernel, read back and, at its presentation time (the sample's, by the
 slot it was decoded into; a seek drops the frame waiting), handed to
 the layer as a NativeImage (`CoordinatedPlatformLayerBufferNativeImage`),
 also kept for `paint`.
+The GPU's decoder is checked before it is trusted: the first six
+pictures of each new size that are not of one colour are decoded by the
+CPU too and compared (`beginCheck`, `comparePicture`: every seventh pixel
+of every fifth row, one in a hundred may differ), as a driver may decode
+wrongly, or nothing, without a call that fails. When they differ, when a
+Vulkan call fails, or a picture is not read back, the CPU's decoder goes
+on from the last key picture (`videoUseCpu`, the player's `sinceSync`)
+and the trace says what happened: the step, its VkResult or the reason.
+A player that does not play keeps its two threads, its decoder (on the
+card: video memory, and one of the few decoder handles the kernel has), its
+pictures and its stream on MLX Audio, to go on at once, but only the three
+that stood still last do (`idleLimit`). The others are parked: their
+threads end with all that is theirs, the last picture stays on show, and
+play() or a seek begins again from the key picture before the time
+(`park`, `unpark`, `goTo`). A page with many videos, or one that drops
+video elements which JavaScript or WebCore still holds, costs three
+decoders, not one each. What such an element was given of a media source
+stays in memory with it, about twice its bytes, until the page is left.
+That WebCore holds dropped elements at all is a fault of mlx-cc before
+CODEGEN_EPOCH 189 (a `return;` in a destructor's body leaves the members
+undestroyed: `tools/check_voyager_players.sh collected`).
 Without a decoding device the pictures are decoded on the CPU by
 std.h264.decode (below), into the same slots, converted to BGRA with the
 same matrix (std.gpu.video's `streamColour` and `convertI420`) and shown
@@ -1731,7 +2252,11 @@ pictures given out wait in the pool, their slots held by std.h264
 (`holdOutputs`), until decoded (`mlxweb_video_next_output`). On one
 thread 320x240 decodes at about 180 pictures a second and 1080p High at
 about 7; four processors decode 1080p about three times as fast, and the
-pool grows with the processors.
+pool grows with the processors. Of noisy video, the dearest there is, a
+picture of 640x360 costs 20 ms of one processor's time, of 854x480 38 ms,
+of 1280x720 91 ms, its conversion to BGRA 1.6, 3.3 and 7.7 ms of it; of
+video that mostly stands still 640x360 costs 9 ms (whole-sample vectors
+are copied).
 
 std.h265.decode (std/src/h265/decode.mlx, with the standard's tables in
 std/src/h265/tables.mlx) decodes the pictures std.h265 starts the same
@@ -1766,14 +2291,33 @@ compensation reads and for the collocated picture's motion rows. One
 thread decodes x265's 1080p at about 7 pictures a second, three about
 12.
 `MLX_TRACE_MEDIA=1` traces the players on standard error ("media: ..."):
-the codecs a page asks about, loads, tracks, ready and network states,
-play, pause, seeks, the decoder opened (the GPU's or the CPU's) or not, every 120th frame's
-counts and the end.
+the codecs and capabilities a page asks about, loads, tracks, new
+initialization segments, ready and network states, play, pause, seeks,
+the decoder opened and on which device ("video decoder opened (the GPU's,
+AMD Radeon RX 580 ...)"), what it has to say ("video decoder: the GPU's
+first pictures are right ...", or what failed and "the CPU's decoder from
+here on"), every 120 pictures how many were shown, dropped and broken,
+where the clock is and what a picture costs, players parked, a sound
+server that does not answer, and the end.
 tools/check_voyager.sh's scenario 26 plays WebKit's test.mp4 (6 s of
 H.264 with a silent AAC track) by itself in Voyager
 (projects/voyager/tests/media.html: the page turns green on `playing`,
 blue on `ended`, and tells the end's time in its title; its H.265
 twin, hevc.html, plays a small hvc1 file decoded by std.h265.decode).
+Two pages play through media sources, with segments their own script
+makes (tests/mse.js: H.264 and AAC in fragmented MP4 whose every picture
+says its second and its number, so that the page checks the picture on
+the screen against the clock): mse.html starts an hour into a video of
+two, pauses, seeks within the buffer and out of it, changes the size with
+the next segment and by replacing the buffer, comes to the end, plays a
+second video on the same element and another element beside it;
+msepages.html puts another video in the place of the one playing at a
+click, plays one in a second tab while the first goes on, comes back, and
+is left while it plays. A third, mseplayers.html, has several players at
+once: six that start and stop, then stand and are parked, seeks during
+seeks, a source buffer taken away as it is read, a duration that grows,
+videos without sound, sound without a video, a source without an end, and
+the segments as one fragmented file.
 Scenario 27 types into two text areas and presses Backspace in each
 (edit.html): the typing style copies the computed font-family, which
 must hold no null family (the CSS value pool's key). The top area's is a
@@ -1807,9 +2351,51 @@ top bar shows the player (title, artist and cover from YouTube's
 MediaSession), its buttons play, pause, skip and seek, Raise shows the
 tab. Without the extension the CPU decodes the pictures
 (std.h264.decode, above).
+
+When YouTube shows its page and no picture, the trace tells whose turn it
+was: after "media: load a media source" come "source track 1: H.264 video"
+and "source track 2: AAC audio" as soon as the stream server sends a video.
+Where nothing comes after it, the server sent none: it answers with 200 and
+a hundred bytes, again and again (`MLX_NETWORK_TRACE=1` shows the POSTs to
+googlevideo.com), when it takes the address for a robot's, and other
+browsers at that address get the same.
 Seeking resets the decoders, the demuxer's cursors (to the sync sample
 before the time) and the clock; a media source's seek waits for its
 buffers (`waitForTarget`) and re-enqueues from the time.
+
+### Crashes
+
+A fault on any of Voyager's threads is reported by std.crash
+(projects/voyager/library.mlx installs it): on standard error, and in
+`~/.local/state/mlx/crashes.log`. What stands between a fault and its
+report in this program:
+
+- **JavaScriptCore's handler** (WTF's Signals.cpp, for WebAssembly's
+  traps) is installed after std.crash's and called first for every
+  SIGSEGV. It hands on what is not its own, with every signal blocked,
+  and asks for no signal stack: mlxlibc's `sigaction` leaves the stack to
+  a handler that replaces one with it, and std.crash takes the signals
+  back at its first step, so that a fault inside the report is reported
+  too instead of ending the process.
+- **Every thread has a stack for its faults**, so that a recursion
+  without end is one: the main thread std.crash's, WebKit's, the GPU
+  driver's and every library's threads mlxlibc's (its pthreads, 8 MiB
+  and a guard page each unless they ask for another size), the decoders'
+  workers std.thread's.
+- **The order.** The reason, the registers and what the program was
+  doing are written first, then the frames: naming them takes seconds
+  with Voyager's symbols, and what ends the process meanwhile takes only
+  the names.
+- **A graphics driver keeps no frame pointers.** A fault in it is named
+  by its first frame, the library and the offset in it
+  (`libvulkan_radeon.so+0x...`); what called it may be missing.
+
+Voyager ends by `_exit` (engine.cpp's main) once the profile is written:
+exit()'s handlers and the static destructors would take apart pages, the
+graphics library and the driver under the threads that still use them.
+
+    tools/check_crash_silent.sh              # each way a fault went without a report
+    tools/check_voyager_players.sh [KIND...] # players made, sought and dropped while they decode
 
 ### One process first
 
@@ -1877,8 +2463,9 @@ They go to mlx-out/webkit/brix/bin without their symbol table (Voyager:
 mlx-out/webkit/brix/symbols, which stay on the host: the addresses of a
 crash report from brixOS are names there. Nothing of WebKit is compiled
 a second time. mlx-ld gives both the same build id (a hash of the bytes
-before the symbol table), which the crash report of a stripped program
-says after its frames (`voyager build-id 8ecc...`); `mlx-name-frames
+before the symbol table), which every crash report of the program says
+after its frames (`voyager build-id 8ecc...`, also when the report
+failed naming them); `mlx-name-frames
 REPORT` (`./mlx build mlx-name-frames`) names the report's
 voyager+0xOFFSET frames from the twin in mlx-out/webkit/brix/symbols
 that says the same id, demangled, with where each function was defined.
@@ -2209,8 +2796,11 @@ What M2 found, and how the port meets it without a patch:
     the port's row blends and fills (SkiaRoutinesMlx.cpp) and the
     compositor's sprites (MlxCompositingCanvas) make translated layers
     cheap (an animated layer of 200x200 in 3.5 ms a frame, was 90 ms),
-    but a scaled or rotated layer's tiles, filters and masks still go
-    through the raster pipeline a pixel at a time.
+    its blur and its raster pipeline's integer stages (SkiaBlurMlx.cpp,
+    SkiaPipelineMlx.cpp) scaled and turned tiles, shadows and masks (30 ns
+    a pixel, was 270). Colour filters by a matrix, repeated background
+    pictures and the blends without a stage of the port's still go
+    through its floats a pixel at a time.
   - 103 of the 374 tests of compositing/ that dump a layer tree pass
     (tests/layout/compositing.txt). The others: functions of
     `internals` webcore-dump's shim does not have (its settings,

@@ -17,6 +17,8 @@ const Status = @import("../status.mlx").Status
 const limits = @import("./limits.mlx")
 const rings = @import("./rings.mlx")
 const halfopen = @import("./halfopen.mlx")
+const random = @import("../random.mlx")
+const cpu = @import("../cpu.mlx")
 
 pub const State = enum(u8) { closed, listen, syn_sent, established, fin_wait_1, fin_wait_2, close_wait, closing, last_ack, time_wait }
 
@@ -55,6 +57,42 @@ fn mask(v: usize) -> usize { return v & 0xFFFFFFFF }
 fn after(a: usize, b: usize) -> bool { return a != b && mask(a -% b) < 0x80000000 }
 fn afterOrAt(a: usize, b: usize) -> bool { return a == b || after(a, b) }
 
+// The initial sequence number of a connection from `localPort` at `local`
+// to `remotePort` at `remote` (RFC 6528): the clock in steps of 64 ns
+// and a number of the four ports and addresses under `key` (ChaCha20's
+// block function, keyed by a secret drawn at init). The clock alone was
+// everyone's to read off one SYN+ACK, and an ACK in another host's name
+// could be made to fit a handshake it never saw.
+pub fn initialSequence(key: *const [8]usize, local: stack.Ip, localPort: usize, remote: stack.Ip, remotePort: usize, now: usize) -> usize {
+    var nonce: [3]usize = undefined
+    nonce[0] = ((localPort & 0xFFFF) << 16) | (remotePort & 0xFFFF)
+    nonce[1] = stack.be32(&local, 0)
+    nonce[2] = stack.be32(&remote, 0)
+    var out: [64]u8 = undefined
+    random.block(key, 0, &nonce, &out)
+    return mask(now / 64 + stack.be32(&out, 0))
+}
+
+// Whether a segment of `length` bytes (SYN and FIN counted) at `seq` lies
+// in what we take, `window` bytes from rcvNxt on (RFC 9293, 3.10.7.4:
+// the acceptability test). With no window only one at rcvNxt is, for
+// the acknowledgement it carries.
+pub fn acceptable(seq: usize, length: usize, rcvNxt: usize, window: usize) -> bool {
+    if window == 0 { return seq == rcvNxt }
+    if mask(seq -% rcvNxt) < window { return true }
+    return length > 0 && mask(seq + length - 1 -% rcvNxt) < window
+}
+
+// Whether a segment at `seq` acknowledging `ack` tells the peer's window
+// anew, after the one at sndWl1 acknowledging sndWl2 that told it last
+// (RFC 9293, 3.10.7.4: an older segment, reordered, does not).
+pub fn windowUpdate(sndWl1: usize, sndWl2: usize, seq: usize, ack: usize) -> bool {
+    return after(seq, sndWl1) || (seq == sndWl1 && afterOrAt(ack, sndWl2))
+}
+
+// The secret of the initial sequence numbers (init).
+var sequenceKey: [8]usize = undefined // (per run)
+
 pub const Connection = struct {
     socket: usize
     state: State
@@ -66,6 +104,10 @@ pub const Connection = struct {
     sndNxt: usize
     rcvNxt: usize
     peerWindow: usize
+    // The sequence number and acknowledgement of the segment that told
+    // peerWindow (windowUpdate).
+    sndWl1: usize
+    sndWl2: usize
     mss: usize
     // The send ring (physical pages): the bytes from sndUna on, `count`
     // of them (unacknowledged first, then unsent).
@@ -194,7 +236,7 @@ pub const Connection = struct {
         self.*.localPort = localPort
         self.*.remote = remote
         self.*.remotePort = port
-        self.*.iss = mask(clock.system().monotonic() / 64)
+        self.*.iss = initialSequence(&sequenceKey, stack.sourceFor(remote), localPort, remote, port, clock.system().monotonic())
         self.*.sndUna = self.*.iss
         self.*.sndNxt = mask(self.*.iss + 1)
         self.*.rcvNxt = 0
@@ -292,6 +334,10 @@ pub const Connection = struct {
             }
             self.arm()
         }
+        // Bytes wait behind a window of 0: the timer runs for the probe
+        // that asks for the window again (tick). Nothing else would: a
+        // window update that was lost stalled the connection for good.
+        if self.*.peerWindow == 0 && self.*.count > mask(self.*.sndNxt -% self.*.sndUna) { self.arm() }
         if self.*.finQueued && !self.*.finSent && self.*.count == mask(self.*.sndNxt -% self.*.sndUna) {
             const seq = self.*.sndNxt
             self.*.finSent = true
@@ -373,11 +419,23 @@ pub const Connection = struct {
         }
     }
 
-    // The peer's acknowledgement `ack` (and its window): the bytes it
-    // covers leave the ring.
-    fn acknowledged(self: *Self, ack: usize, peerWindow: usize) -> void {
-        self.*.peerWindow = peerWindow
-        if !after(ack, self.*.sndUna) || after(ack, self.*.sndNxt) { return }
+    // The peer's acknowledgement `ack` in its segment at `seq` (and its
+    // window): the bytes it covers leave the ring. Only an acknowledgement
+    // of what was sent tells the window, and only when the segment is not
+    // older than the one that told it last.
+    fn acknowledged(self: *Self, seq: usize, ack: usize, peerWindow: usize) -> void {
+        if after(self.*.sndUna, ack) || after(ack, self.*.sndNxt) { return }
+        if windowUpdate(self.*.sndWl1, self.*.sndWl2, seq, ack) {
+            self.*.peerWindow = peerWindow
+            self.*.sndWl1 = seq
+            self.*.sndWl2 = ack
+        }
+        if ack == self.*.sndUna {
+            // (The peer answers while its window is shut: it is there,
+            // and the probes go on.)
+            if self.*.peerWindow == 0 { self.*.retries = 0 }
+            return
+        }
         var covered = mask(ack -% self.*.sndUna)
         var finAcked = false
         if self.*.finSent && ack == self.*.sndNxt {
@@ -423,7 +481,9 @@ pub const Connection = struct {
             if flags & SYN == 0 || flags & ACK == 0 || ack != self.*.sndNxt { return }
             self.*.rcvNxt = mask(seq + 1)
             self.*.mss = mssOf(options, optionsLength)
-            self.acknowledged(ack, peerWindow)
+            self.*.sndWl1 = seq
+            self.*.sndWl2 = self.*.sndUna
+            self.acknowledged(seq, ack, peerWindow)
             self.*.state = State.established
             _ = self.segment(ACK, self.*.sndNxt, 0)
             sockets.Sockets.established(self.*.socket)
@@ -434,7 +494,15 @@ pub const Connection = struct {
             if flags & FIN != 0 { _ = self.segment(ACK, self.*.sndNxt, 0) }
             return
         }
-        self.acknowledged(ack, peerWindow)
+        // A segment outside what we take is answered with what we want
+        // and has no say (anyone can send one for a pair of ports: its
+        // window of 0 stopped the connection).
+        const room = sockets.sockets().at(self.*.socket).room()
+        if !acceptable(seq, length + (if flags & FIN != 0 { 1 } else { 0 }), self.*.rcvNxt, if room > 65535 { 65535 } else { room }) {
+            _ = self.segment(ACK, self.*.sndNxt, 0)
+            return
+        }
+        self.acknowledged(seq, ack, peerWindow)
         if self.*.state == State.closed { return }
         // Data for a socket its program has let go of: nobody reads it, the
         // ring would fill and the socket stay for good. Reset.
@@ -476,7 +544,7 @@ pub const Connection = struct {
             self.finishedNow()
             return
         }
-        if self.*.orphanDeadline != 0 && self.*.rtoDeadline == 0 && self.*.state != State.time_wait && now >= self.*.orphanDeadline {
+        if self.*.orphanDeadline != 0 && (self.*.rtoDeadline == 0 || (self.*.peerWindow == 0 && self.*.sndNxt == self.*.sndUna)) && self.*.state != State.time_wait && now >= self.*.orphanDeadline {
             self.abort()
             self.finishedNow()
             return
@@ -501,6 +569,11 @@ pub const Connection = struct {
             _ = self.segment(ACK | PSH, self.*.sndUna, chunk)
         } else if self.*.finSent {
             _ = self.segment(FIN | ACK, mask(self.*.sndNxt -% 1), 0)
+        } else if self.*.peerWindow == 0 && self.*.count > 0 {
+            // The peer's window is shut and bytes wait: a probe (RFC 1122,
+            // 4.2.2.17), an ACK at a sequence number it had, which it
+            // answers with its window; the timer goes on, backing off.
+            _ = self.segment(ACK, mask(self.*.sndNxt -% 1), 0)
         } else {
             // Nothing in flight: what could not go when it was pushed.
             self.*.rtoDeadline = 0
@@ -568,7 +641,7 @@ fn answer(h: *const halfopen.HalfOpen) -> void {
 fn asked(listener: usize, port: usize, source: stack.Ip, sourcePort: usize, seq: usize, peerWindow: usize, options: [*]const u8, optionsLength: usize) -> void {
     if connections[listener].pendingCount >= MAX_PENDING { return }
     const now = clock.system().monotonic()
-    const index = half.begin(port, &source, sourcePort, mask(now / 64), mask(seq + 1), mssOf(options, optionsLength), peerWindow, now)
+    const index = half.begin(port, &source, sourcePort, initialSequence(&sequenceKey, stack.sourceFor(source), port, source, sourcePort, now), mask(seq + 1), mssOf(options, optionsLength), peerWindow, now)
     answer(half.at(index))
 }
 
@@ -600,6 +673,8 @@ fn make(listener: usize, found: usize) -> usize {
     c.*.rcvNxt = h.*.theirs
     c.*.mss = h.*.mss
     c.*.peerWindow = h.*.window
+    c.*.sndWl1 = mask(h.*.theirs -% 1)
+    c.*.sndWl2 = c.*.sndUna
     c.*.state = State.established
     half.drop(found)
     l.*.pending[l.*.pendingCount] = index
@@ -638,6 +713,17 @@ fn forget(index: usize) -> void {
 pub fn connectionAt(index: usize) -> *Connection { return &connections[index] }
 
 pub fn init() -> void {
+    // The processor's random words where it has them, the time-stamp
+    // counter mixed in either way.
+    var words: [4]usize = undefined
+    if !cpu.Cpu.randomWords(&words) { Bytes.fill(unsafe { @ptrCast([*]u8, &words) }, 32, 0) }
+    words[0] ^= cpu.Cpu.timestamp()
+    var w: usize = 0
+    while w < 4 {
+        sequenceKey[2 * w] = words[w] & 0xFFFFFFFF
+        sequenceKey[2 * w + 1] = words[w] >> 32
+        w += 1
+    }
     var k: usize = 0
     while k < limits.MAX_SOCKETS {
         connections[k].state = State.closed

@@ -33,6 +33,8 @@ exercise it:
 - [`reference/abi.md`](reference/abi.md) — the internal `mlxcc` x86_64
   calling convention and the foreign/`extern` ABI, including the raw Linux
   syscall path
+- [`reference/assembly.md`](reference/assembly.md) — inline assembly:
+  `@asm`, its operands, macros and tables, and what the compiler checks
 - [`reference/android.md`](reference/android.md) — the AArch64 backend,
   `--target=aarch64-linux`/`aarch64-android`, APK packaging and signing,
   foreign/exported functions, and `std.android`
@@ -76,6 +78,10 @@ How the compiler itself works, normatively and concretely:
   written entirely in Mlx (lexer → parser → sema → comptime → LIR →
   x86_64 backend → ELF64), including where its current implementation is
   narrower than the normative spec
+- [`internals/compiler-spec-mismatches.md`](internals/compiler-spec-mismatches.md)
+  — where `mlx4` and `spec/00-language` disagree, one section a
+  finding: the rule, a program that shows it, what the compiler does,
+  and where in `compiler/selfhost/` the change belongs
 - [`internals/allocators-and-containers.md`](internals/allocators-and-containers.md)
   — the hand-written tables, arrays and arenas of the tree and the
   `std.page_allocator` sites, what replaces each (`std.heap`, the generic

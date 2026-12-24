@@ -18,20 +18,36 @@
 // RESOURCE_LIMITS is the card's record's (its compute units and shader
 // engines: the study's silent need 4).
 //
-// A DESCRIPTOR SET is a run of 16-byte buffer descriptors in the card's
-// memory (4.5), binding b's at byte 16 * b (the compiler's rule: the
-// shader loads binding b's four words at 16 * b of set 0's address,
-// which the dispatch gives it in user data words 2 and 3: the study's
-// 5.2, the even pairs). A pool is one block of the card's memory its sets
-// are taken from in order and given back all at once (vkResetDescriptor
-// Pool, every frame in std.gpu: so the addresses repeat, and the queue's
-// preamble invalidates the scalar cache at every submit).
+// A SET LAYOUT says where each binding's descriptors stand in a set
+// (README.md, "The contract of the driver and the compiler"): a buffer's
+// is 16 bytes, a sampled image's 32, a sampler's 16, a combined image
+// sampler's 48 (the image's, then the sampler's), an array's one after
+// the other, the bindings in their numbers' order. A number between two
+// that there is no binding of keeps 16 bytes: so in a set of single
+// buffers binding b's descriptor is at byte 16 * b. A PIPELINE LAYOUT
+// keeps its set layouts' slots, not their handles: Vulkan lets a program
+// destroy a set layout as soon as the pipeline layout is made.
+//
+// A DESCRIPTOR SET is a block of the card's memory laid out so (4.5); its
+// address is in the shader's user registers (5.2: the even pairs). A
+// dynamic buffer's descriptor is written like any other's, at its base;
+// vkCmdBindDescriptorSets copies the set into the command buffer's own
+// memory with the descriptor moved (commands.mlx). A pool is one block
+// its sets are taken from in order and given back all at once
+// (vkResetDescriptorPool, every frame in std.gpu: so the addresses
+// repeat, and the queue's preamble invalidates the scalar cache at every
+// submit), or one by one with VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_
+// SET_BIT, where the room of a set comes back when no later set of the
+// pool lives.
 const std = @import("std")
 const vk = @import("std.vulkan")
 const gpucard = @import("std.gpucard")
 const device = @import("./device.mlx")
 const memory = @import("./memory.mlx")
 const packets = @import("./packets.mlx")
+const image = @import("./image.mlx")
+const refuse = @import("./refuse.mlx")
+const compile = @import("./compile.mlx")
 const shader = @import("./shader.mlx")
 const ir = @import("./shader_ir.mlx")
 
@@ -42,25 +58,44 @@ pub const ShaderModuleObject = struct {
     count: usize
 }
 
-// The most bindings a set takes (the compiler's MAX_BINDINGS is smaller).
+// The most bindings a set takes (a shader's facts have a bit for each).
 pub const MOST_BINDINGS: usize = 32
+pub const NOT_DYNAMIC: u32 = 0xFFFFFFFF
+
+// A binding of a set: what its descriptors are and where. A dynamic
+// buffer's: the number of its first offset among the set's.
+pub const Slot = struct {
+    present: bool
+    given: vk.DescriptorType
+    kind: ir.BindingKind
+    count: u32
+    offset: u32
+    stride: u32
+    dynamic: u32
+    // Immutable samplers: the first of `count` in the layout's words
+    // (0xFFFFFFFF: none).
+    samplers: u32
+}
 
 pub const SetLayoutObject = struct {
-    // The bindings there are (bit b: binding b) and their types.
+    slots: [32]Slot
+    // Bit b: binding b is there.
     present: u32
-    types: [32]vk.DescriptorType
-    // Whether every binding is one this stage writes (a storage or uniform
-    // buffer, one descriptor).
-    usable: bool
-    // The set's bytes: 16 for each binding up to the highest.
+    // The set's bytes; its dynamic offsets.
     bytes: usize
+    dynamicCount: u32
+    // The immutable samplers' words behind the object, and how many.
+    samplerWords: usize
+    samplerCount: usize
 }
 
 pub const MOST_SETS: usize = 4
 
 pub const PipelineLayoutObject = struct {
     setCount: u32
-    sets: [4]usize
+    // Each set's slots and dynamic offsets (no samplers: those are in the
+    // sets).
+    sets: [4]SetLayoutObject
     pushBytes: u32
 }
 
@@ -77,15 +112,19 @@ pub const PipelineObject = struct {
     code: device.Block
     facts: shader.Facts
     words: [15]u32
-    layout: usize
+    pushBytes: u32
 }
 
 pub const SetObject = struct {
     pool: usize
-    // The set's card address and the processor's address of it.
+    // The set's card address and the processor's address of it, where it
+    // is in the pool, whether it lives.
     address: u64
     bytes: usize
     layout: usize
+    at: usize
+    size: usize
+    alive: bool
 }
 
 pub const PoolObject = struct {
@@ -114,10 +153,13 @@ fn poolOf(handle: vk.DescriptorPool) -> *PoolObject { return unsafe { @ptrFromIn
 // Shader modules
 
 const SPIRV_MAGIC: u32 = 0x07230203
+// (far more than the compiler's tables take: a size above is no module's)
+const MOST_MODULE_BYTES: usize = 0x4000000
 
 pub fn createShaderModule(handle: vk.Device, info: *const vk.ShaderModuleCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.ShaderModule) -> vk.Result {
     into.* = 0
     if info.*.codeSize == 0 || info.*.codeSize % 4 != 0 || info.*.pCode == null || info.*.pCode.?[0] != SPIRV_MAGIC { return vk.Result.errorUnknown }
+    if info.*.codeSize > MOST_MODULE_BYTES { return refuse.unknown("a shader module", "more than 64 MiB of SPIR-V") }
     const address = device.allocate(callbacks, @sizeOf(ShaderModuleObject) + info.*.codeSize, vk.SystemAllocationScope.object)
     if address == 0 { return vk.Result.errorOutOfHostMemory }
     const made: *ShaderModuleObject = unsafe { @ptrFromInt(*ShaderModuleObject, address) }
@@ -136,57 +178,164 @@ pub fn destroyShaderModule(handle: vk.Device, module: vk.ShaderModule, callbacks
 // ---------------------------------------------------------------------------
 // Descriptor set layouts and pipeline layouts
 
-fn bufferType(kind: vk.DescriptorType) -> bool { return kind == vk.DescriptorType.storageBuffer || kind == vk.DescriptorType.uniformBuffer }
+// What a descriptor type is to the compiler: false when the driver has
+// none of it.
+fn kindOf(given: vk.DescriptorType, into: *ir.BindingKind) -> bool {
+    if given == vk.DescriptorType.uniformBuffer || given == vk.DescriptorType.uniformBufferDynamic {
+        into.* = ir.BindingKind.uniformBuffer
+    } else if given == vk.DescriptorType.storageBuffer || given == vk.DescriptorType.storageBufferDynamic {
+        into.* = ir.BindingKind.storageBuffer
+    } else if given == vk.DescriptorType.combinedImageSampler {
+        into.* = ir.BindingKind.combinedImageSampler
+    } else if given == vk.DescriptorType.sampledImage {
+        into.* = ir.BindingKind.sampledImage
+    } else if given == vk.DescriptorType.sampler {
+        into.* = ir.BindingKind.sampler
+    } else {
+        return false
+    }
+    return true
+}
 
-pub fn createDescriptorSetLayout(handle: vk.Device, info: *const vk.DescriptorSetLayoutCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DescriptorSetLayout) -> vk.Result {
-    into.* = 0
-    const address = device.allocate(callbacks, @sizeOf(SetLayoutObject), vk.SystemAllocationScope.object)
-    if address == 0 { return vk.Result.errorOutOfHostMemory }
-    const made = setLayoutOf(address)
-    made.*.present = 0
-    made.*.usable = info.*.flags == 0
-    var highest: usize = 0
+fn isDynamic(given: vk.DescriptorType) -> bool { return given == vk.DescriptorType.uniformBufferDynamic || given == vk.DescriptorType.storageBufferDynamic }
+
+fn isBuffer(kind: ir.BindingKind) -> bool { return kind == ir.BindingKind.uniformBuffer || kind == ir.BindingKind.storageBuffer }
+
+fn hasSampler(kind: ir.BindingKind) -> bool { return kind == ir.BindingKind.combinedImageSampler || kind == ir.BindingKind.sampler }
+
+fn descriptorBytes(kind: ir.BindingKind) -> u32 { return 4 * ir.descriptorWords(kind) }
+
+// Why a set layout of `info` is not made ("": it is).
+fn whyNotLayout(info: *const vk.DescriptorSetLayoutCreateInfo) -> []const u8 {
+    if info.*.flags != 0 { return "set layout flags are not built" }
+    var bytes: u64 = 0
     var k: usize = 0
     while k < @intCast(usize, info.*.bindingCount) {
         const binding = &info.*.pBindings.?[k]
-        const number = @intCast(usize, binding.*.binding)
-        if number >= MOST_BINDINGS {
-            made.*.usable = false
-        } else if binding.*.descriptorCount != 0 {
+        if binding.*.descriptorCount != 0 {
+            var kind = ir.BindingKind.uniformBuffer
+            if @intCast(usize, binding.*.binding) >= MOST_BINDINGS { return "a binding number above 31 is not built" }
+            if !kindOf(binding.*.descriptorType, &kind) { return "a descriptor type that is not built (buffers, sampled images and samplers are)" }
+            bytes += @intCast(u64, binding.*.descriptorCount) * @intCast(u64, descriptorBytes(kind))
+        }
+        k += 1
+    }
+    if bytes > MOST_SET_BYTES { return "a set larger than 16 KiB of descriptors is not built" }
+    return ""
+}
+
+const MOST_SET_BYTES: u64 = 16384
+
+pub fn createDescriptorSetLayout(handle: vk.Device, info: *const vk.DescriptorSetLayoutCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DescriptorSetLayout) -> vk.Result {
+    into.* = 0
+    const why = whyNotLayout(info)
+    if why.length != 0 { return refuse.unknown("a descriptor set layout", why) }
+    var samplers: usize = 0
+    var k: usize = 0
+    while k < @intCast(usize, info.*.bindingCount) {
+        const binding = &info.*.pBindings.?[k]
+        var kind = ir.BindingKind.uniformBuffer
+        if kindOf(binding.*.descriptorType, &kind) && hasSampler(kind) && binding.*.pImmutableSamplers != null { samplers += @intCast(usize, binding.*.descriptorCount) }
+        k += 1
+    }
+    const address = device.allocate(callbacks, @sizeOf(SetLayoutObject) + 16 * samplers, vk.SystemAllocationScope.object)
+    if address == 0 { return vk.Result.errorOutOfHostMemory }
+    const made = setLayoutOf(address)
+    made.*.present = 0
+    made.*.dynamicCount = 0
+    made.*.samplerWords = address + @sizeOf(SetLayoutObject)
+    made.*.samplerCount = samplers
+    k = 0
+    while k < MOST_BINDINGS {
+        made.*.slots[k].present = false
+        k += 1
+    }
+    var highest: usize = 0
+    samplers = 0
+    k = 0
+    while k < @intCast(usize, info.*.bindingCount) {
+        const binding = &info.*.pBindings.?[k]
+        if binding.*.descriptorCount != 0 {
+            const number = @intCast(usize, binding.*.binding)
+            const slot = &made.*.slots[number]
+            slot.*.present = true
+            slot.*.given = binding.*.descriptorType
+            _ = kindOf(binding.*.descriptorType, &slot.*.kind)
+            slot.*.count = binding.*.descriptorCount
+            slot.*.stride = descriptorBytes(slot.*.kind)
+            slot.*.samplers = 0xFFFFFFFF
+            if hasSampler(slot.*.kind) && binding.*.pImmutableSamplers != null {
+                slot.*.samplers = @intCast(u32, samplers)
+                var n: usize = 0
+                while n < @intCast(usize, slot.*.count) {
+                    device.copyBytes(made.*.samplerWords + 16 * samplers, @intFromPtr(&image.samplerOf(binding.*.pImmutableSamplers.?[n]).*.words), 16)
+                    samplers += 1
+                    n += 1
+                }
+            }
             made.*.present |= @intCast(u32, 1) << @intCast(u5, number)
-            made.*.types[number] = binding.*.descriptorType
-            if !bufferType(binding.*.descriptorType) || binding.*.descriptorCount != 1 { made.*.usable = false }
             if number + 1 > highest { highest = number + 1 }
         }
         k += 1
     }
-    made.*.bytes = packets.DESCRIPTOR_BYTES * highest
+    var at: u32 = 0
+    k = 0
+    while k < highest {
+        const slot = &made.*.slots[k]
+        slot.*.offset = at
+        slot.*.dynamic = NOT_DYNAMIC
+        if slot.*.present {
+            at += slot.*.count * slot.*.stride
+            if isDynamic(slot.*.given) {
+                slot.*.dynamic = made.*.dynamicCount
+                made.*.dynamicCount += slot.*.count
+            }
+        } else {
+            at += @intCast(u32, packets.DESCRIPTOR_BYTES)
+        }
+        k += 1
+    }
+    made.*.bytes = @intCast(usize, at)
     into.* = address
     return vk.Result.success
 }
 
 pub fn destroyDescriptorSetLayout(handle: vk.Device, layout: vk.DescriptorSetLayout, callbacks: ?*const vk.AllocationCallbacks) -> void {
     if layout == 0 { return }
-    device.release(callbacks, layout, @sizeOf(SetLayoutObject))
+    device.release(callbacks, layout, @sizeOf(SetLayoutObject) + 16 * setLayoutOf(layout).*.samplerCount)
 }
+
+pub const MOST_PUSH_BYTES: usize = 256
 
 pub fn createPipelineLayout(handle: vk.Device, info: *const vk.PipelineLayoutCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.PipelineLayout) -> vk.Result {
     into.* = 0
+    if @intCast(usize, info.*.setLayoutCount) > MOST_SETS { return refuse.unknown("a pipeline layout", "more than four sets") }
     const address = device.allocate(callbacks, @sizeOf(PipelineLayoutObject), vk.SystemAllocationScope.object)
     if address == 0 { return vk.Result.errorOutOfHostMemory }
     const made = pipelineLayoutOf(address)
-    made.*.setCount = if info.*.setLayoutCount > @intCast(u32, MOST_SETS) { @intCast(u32, MOST_SETS) } else { info.*.setLayoutCount }
+    made.*.setCount = info.*.setLayoutCount
     var k: usize = 0
     while k < @intCast(usize, made.*.setCount) {
-        made.*.sets[k] = info.*.pSetLayouts.?[k]
+        const given = info.*.pSetLayouts.?[k]
+        made.*.sets[k].present = 0
+        made.*.sets[k].dynamicCount = 0
+        made.*.sets[k].bytes = 0
+        if given != 0 { made.*.sets[k] = setLayoutOf(given).* }
         k += 1
     }
     made.*.pushBytes = 0
     k = 0
     while k < @intCast(usize, info.*.pushConstantRangeCount) {
         const range = &info.*.pPushConstantRanges.?[k]
-        if range.*.offset + range.*.size > made.*.pushBytes { made.*.pushBytes = range.*.offset + range.*.size }
+        // (both the program's numbers, any 32 bits: past the most, one more)
+        const most = @intCast(u32, MOST_PUSH_BYTES)
+        const end = if range.*.offset > most || range.*.size > most { most + 1 } else { range.*.offset + range.*.size }
+        if end > made.*.pushBytes { made.*.pushBytes = end }
         k += 1
+    }
+    if @intCast(usize, made.*.pushBytes) > MOST_PUSH_BYTES {
+        device.release(callbacks, address, @sizeOf(PipelineLayoutObject))
+        return refuse.unknown("a pipeline layout", "more push constants than the driver reports")
     }
     into.* = address
     return vk.Result.success
@@ -195,6 +344,41 @@ pub fn createPipelineLayout(handle: vk.Device, info: *const vk.PipelineLayoutCre
 pub fn destroyPipelineLayout(handle: vk.Device, layout: vk.PipelineLayout, callbacks: ?*const vk.AllocationCallbacks) -> void {
     if layout == 0 { return }
     device.release(callbacks, layout, @sizeOf(PipelineLayoutObject))
+}
+
+// The layout as the compiler takes it: the bindings of every set into
+// `table`; how many.
+pub const MOST_TABLE: usize = 128
+
+pub fn tableOf(layout: *const PipelineLayoutObject, table: *[128]ir.Binding) -> usize {
+    var count: usize = 0
+    var s: usize = 0
+    while s < @intCast(usize, layout.*.setCount) {
+        var b: usize = 0
+        while b < MOST_BINDINGS {
+            if (layout.*.sets[s].present >> @intCast(u5, b)) & 1 != 0 {
+                const slot = &layout.*.sets[s].slots[b]
+                table.*[count] = ir.Binding.{ .set = @intCast(u32, s), .binding = @intCast(u32, b), .count = slot.*.count, .kind = slot.*.kind, .offset = slot.*.offset }
+                count += 1
+            }
+            b += 1
+        }
+        s += 1
+    }
+    return count
+}
+
+// Whether what a compiled shader reads is in its layout: its bindings, its
+// push words in the push constants' range.
+pub fn withinLayout(facts: *const shader.Facts, layout: *const PipelineLayoutObject) -> bool {
+    if facts.*.pushWords > layout.*.pushBytes / 4 { return false }
+    var s: usize = 0
+    while s < MOST_SETS {
+        const read = facts.*.setBindings[s]
+        if read != 0 && (s >= @intCast(usize, layout.*.setCount) || (read & ~layout.*.sets[s].present) != 0) { return false }
+        s += 1
+    }
+    return true
 }
 
 // ---------------------------------------------------------------------------
@@ -210,12 +394,6 @@ pub var lastFailure: shader.Failure = undefined // (per run)
 // change the facts (their `words` too):
 // the address of a fn([]u32, *shader.Facts) -> void, 0 none.
 pub var alterCode: usize = 0 // (per run)
-
-const AlterFunction = fn([]u32, *shader.Facts) -> void
-
-const MOST_CODE: usize = 16384
-
-var compiled: [MOST_CODE]u32 = undefined // (per run)
 
 fn roundUp(value: u32, to: u32) -> u32 { return (value + to - 1) / to * to }
 
@@ -250,6 +428,10 @@ fn sameName(name: ?[*]const u8, text: []const u8) -> bool {
     return name.?[text.length] == 0
 }
 
+// Whether a stage is specialized (a VkSpecializationInfo without entries
+// changes nothing).
+pub fn specialized(info: ?*const vk.SpecializationInfo) -> bool { return info != null && info.?.*.mapEntryCount != 0 }
+
 // One pipeline of `info`.
 fn createOne(owner: *DeviceObject, info: *const vk.ComputePipelineCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.Pipeline) -> vk.Result {
     into.* = 0
@@ -258,41 +440,28 @@ fn createOne(owner: *DeviceObject, info: *const vk.ComputePipelineCreateInfo, ca
     // entry), no specialization.
     // (no flags: VK_PIPELINE_CREATE_DISPATCH_BASE_BIT among them, so a
     // dispatch's base is 0: render.mlx's vkCmdDispatchBase)
-    if info.*.flags != 0 || info.*.stage.stage != vk.SHADER_STAGE_COMPUTE_BIT || info.*.stage.module == 0 || !sameName(info.*.stage.pName, "main") || info.*.stage.pSpecializationInfo != null { return vk.Result.errorUnknown }
+    if info.*.flags != 0 { return refuse.unknown("a compute pipeline", "pipeline flags are not built") }
+    if info.*.stage.stage != vk.SHADER_STAGE_COMPUTE_BIT || info.*.stage.module == 0 || !sameName(info.*.stage.pName, "main") || specialized(info.*.stage.pSpecializationInfo) { return refuse.unknown("a compute pipeline", "one compute shader, its entry main, without specialization is what is built") }
     const layout = pipelineLayoutOf(info.*.layout)
-    var k: usize = 0
-    while k < @intCast(usize, layout.*.setCount) {
-        if k > 0 || !setLayoutOf(layout.*.sets[k]).*.usable { return vk.Result.errorUnknown }
-        k += 1
-    }
-    const module = moduleOf(info.*.stage.module)
-    const spirv: [*]const u32 = unsafe { @ptrFromInt([*]const u32, module.*.words) }
     var facts: shader.Facts = undefined
-    if !shader.compile(spirv[0..module.*.count], std.page_allocator.init(), compiled[0..], &facts, &lastFailure) { return vk.Result.errorUnknown }
-    if alterCode != 0 {
-        const alter: AlterFunction = unsafe { @ptrFromInt(AlterFunction, alterCode) }
-        alter(compiled[0..], &facts)
+    var code: device.Block = undefined
+    var table: [128]ir.Binding = undefined
+    const bindings = tableOf(layout, &table)
+    if !compile.stage(owner, moduleWords(info.*.stage.module), table[0..bindings], null, ir.Stage.compute, 0, alterCode, &facts, &code, &lastFailure) { return vk.Result.errorUnknown }
+    if !withinLayout(&facts, layout) {
+        device.dropBlock(owner, &code)
+        return refuse.unknown("a compute pipeline", "its shader reads what its layout does not have")
     }
-    // What the shader reads must be in its layout: its bindings in set 0,
-    // its push words in the push constants' range.
-    if facts.pushWords * 4 > layout.*.pushBytes { return vk.Result.errorUnknown }
-    if facts.bindings != 0 && (layout.*.setCount == 0 || (facts.bindings & ~setLayoutOf(layout.*.sets[0]).*.present) != 0) { return vk.Result.errorUnknown }
     const address = device.allocate(callbacks, @sizeOf(PipelineObject), vk.SystemAllocationScope.object)
-    if address == 0 { return vk.Result.errorOutOfHostMemory }
+    if address == 0 {
+        device.dropBlock(owner, &code)
+        return vk.Result.errorOutOfHostMemory
+    }
     const made = pipelineOf(address)
     made.*.kind = KIND_COMPUTE
     made.*.facts = facts
-    made.*.layout = info.*.layout
-    if !device.ownBlock(owner, facts.words * 4, gpucard.Access.READ | gpucard.Access.EXECUTE, true, &made.*.code) {
-        device.release(callbacks, address, @sizeOf(PipelineObject))
-        return vk.Result.errorOutOfDeviceMemory
-    }
-    const target: [*]u32 = unsafe { @ptrFromInt([*]u32, made.*.code.bytes) }
-    k = 0
-    while k < facts.words {
-        target[k] = compiled[k]
-        k += 1
-    }
+    made.*.pushBytes = layout.*.pushBytes
+    made.*.code = code
     // The 15 words of 4.3 A.
     const waves = (facts.groupSizeX * facts.groupSizeY * facts.groupSizeZ + 63) / 64
     made.*.words[0] = packets.header(packets.PKT3_SET_SH_REG, 1, false)
@@ -342,10 +511,14 @@ const SET_ALIGNMENT: usize = 64
 pub fn createDescriptorPool(handle: vk.Device, info: *const vk.DescriptorPoolCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DescriptorPool) -> vk.Result {
     const owner = device.deviceOf(handle)
     into.* = 0
-    var descriptors: usize = 0
+    if (info.*.flags & ~vk.DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) != 0 { return refuse.unknown("a descriptor pool", "its flags are not built") }
+    var descriptorsBytes: usize = 0
     var k: usize = 0
     while k < @intCast(usize, info.*.poolSizeCount) {
-        descriptors += @intCast(usize, info.*.pPoolSizes.?[k].descriptorCount)
+        const size = &info.*.pPoolSizes.?[k]
+        var kind = ir.BindingKind.uniformBuffer
+        // (A type the driver has none of: no set layout has it either.)
+        if kindOf(size.*.type_, &kind) { descriptorsBytes += @intCast(usize, size.*.descriptorCount) * @intCast(usize, descriptorBytes(kind)) }
         k += 1
     }
     const sets = @intCast(usize, info.*.maxSets)
@@ -353,7 +526,7 @@ pub fn createDescriptorPool(handle: vk.Device, info: *const vk.DescriptorPoolCre
     if address == 0 { return vk.Result.errorOutOfHostMemory }
     const made = poolOf(address)
     // Every descriptor, and a set's room to its alignment.
-    const bytes = packets.DESCRIPTOR_BYTES * descriptors + SET_ALIGNMENT * sets + device.PAGE
+    const bytes = descriptorsBytes + SET_ALIGNMENT * sets + device.PAGE
     if !device.ownBlock(owner, bytes, gpucard.Access.READ, false, &made.*.block) {
         device.release(callbacks, address, @sizeOf(PoolObject) + sets * @sizeOf(SetObject))
         return vk.Result.errorOutOfDeviceMemory
@@ -380,20 +553,44 @@ pub fn resetDescriptorPool(handle: vk.Device, pool: vk.DescriptorPool, flags: vk
     return vk.Result.success
 }
 
+// The pool's end pulled back over the sets at it that are free.
+fn settle(pool: *PoolObject) -> void {
+    const sets: [*]SetObject = unsafe { @ptrFromInt([*]SetObject, pool.*.sets) }
+    while pool.*.setCount > 0 && !sets[@intCast(usize, pool.*.setCount) - 1].alive {
+        pool.*.setCount -= 1
+        pool.*.used = sets[@intCast(usize, pool.*.setCount)].at
+    }
+    if pool.*.setCount == 0 { pool.*.used = 0 }
+}
+
+// A free set of the pool of this size, given again: null when none is.
+fn again(pool: *PoolObject, size: usize) -> ?*SetObject {
+    const sets: [*]SetObject = unsafe { @ptrFromInt([*]SetObject, pool.*.sets) }
+    var k: usize = 0
+    while k < @intCast(usize, pool.*.setCount) {
+        if !sets[k].alive && sets[k].size == size { return &sets[k] }
+        k += 1
+    }
+    return null
+}
+
 pub fn allocateDescriptorSets(handle: vk.Device, info: *const vk.DescriptorSetAllocateInfo, into: ?[*]vk.DescriptorSet) -> vk.Result {
     const pool = poolOf(info.*.descriptorPool)
-    const usedBefore = pool.*.used
-    const countBefore = pool.*.setCount
     var k: usize = 0
     while k < @intCast(usize, info.*.descriptorSetCount) {
         const layout = setLayoutOf(info.*.pSetLayouts.?[k])
         const at = (pool.*.used + SET_ALIGNMENT - 1) / SET_ALIGNMENT * SET_ALIGNMENT
-        if pool.*.setCount >= pool.*.maxSets || at + layout.*.bytes > pool.*.block.size {
+        const free = again(pool, layout.*.bytes)
+        if free == null && (pool.*.setCount >= pool.*.maxSets || at + layout.*.bytes > pool.*.block.size) {
             // None of this call's sets is left made (the registry: every
             // handle null, the pool as it was).
-            pool.*.used = usedBefore
-            pool.*.setCount = countBefore
             var n: usize = 0
+            while n < k {
+                setOf(into.?[n]).*.alive = false
+                n += 1
+            }
+            settle(pool)
+            n = 0
             while n < @intCast(usize, info.*.descriptorSetCount) {
                 into.?[n] = 0
                 n += 1
@@ -401,24 +598,65 @@ pub fn allocateDescriptorSets(handle: vk.Device, info: *const vk.DescriptorSetAl
             return vk.Result.errorOutOfPoolMemory
         }
         const sets: [*]SetObject = unsafe { @ptrFromInt([*]SetObject, pool.*.sets) }
-        const set = &sets[@intCast(usize, pool.*.setCount)]
+        const set = if free != null { free.? } else { &sets[@intCast(usize, pool.*.setCount)] }
+        if free == null {
+            set.*.at = at
+            set.*.size = layout.*.bytes
+            pool.*.used = at + layout.*.bytes
+            pool.*.setCount += 1
+        }
+        set.*.alive = true
         set.*.pool = info.*.descriptorPool
-        set.*.address = pool.*.block.address + @intCast(u64, at)
-        set.*.bytes = pool.*.block.bytes + at
+        set.*.address = pool.*.block.address + @intCast(u64, set.*.at)
+        set.*.bytes = pool.*.block.bytes + set.*.at
         set.*.layout = info.*.pSetLayouts.?[k]
         device.zero(set.*.bytes, layout.*.bytes)
-        pool.*.used = at + layout.*.bytes
-        pool.*.setCount += 1
+        if layout.*.samplerCount != 0 { fillSamplers(set, layout) }
         into.?[k] = @intFromPtr(set)
         k += 1
     }
     return vk.Result.success
 }
 
-// Binding `binding`'s descriptor of `set`: `buffer`'s range (4.5).
-fn writeBuffer(set: *SetObject, binding: usize, info: *const vk.DescriptorBufferInfo) -> void {
-    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, set.*.bytes + packets.DESCRIPTOR_BYTES * binding) }
-    if info.*.buffer == 0 {
+pub fn freeDescriptorSets(handle: vk.Device, given: vk.DescriptorPool, count: u32, sets: ?[*]const vk.DescriptorSet) -> vk.Result {
+    var k: usize = 0
+    while k < @intCast(usize, count) {
+        if sets.?[k] != 0 { setOf(sets.?[k]).*.alive = false }
+        k += 1
+    }
+    settle(poolOf(given))
+    return vk.Result.success
+}
+
+// The immutable samplers' words into a new set.
+fn fillSamplers(set: *SetObject, layout: *const SetLayoutObject) -> void {
+    var b: usize = 0
+    while b < MOST_BINDINGS {
+        const slot = &layout.*.slots[b]
+        if slot.*.present && slot.*.samplers != 0xFFFFFFFF {
+            const into: usize = if slot.*.kind == ir.BindingKind.combinedImageSampler { 32 } else { 0 }
+            var n: usize = 0
+            while n < @intCast(usize, slot.*.count) {
+                device.copyBytes(set.*.bytes + @intCast(usize, slot.*.offset) + n * @intCast(usize, slot.*.stride) + into, layout.*.samplerWords + 16 * (@intCast(usize, slot.*.samplers) + n), 16)
+                n += 1
+            }
+        }
+        b += 1
+    }
+}
+
+// A buffer's descriptor at `at` (the processor's address): `info`'s range
+// (4.5), as much of it as lies in the buffer (its offset and range are the
+// program's numbers; the descriptor's own is 32 bits wide). Nothing of it
+// in there: a descriptor without bytes, its loads give 0.
+fn writeBuffer(at: usize, info: *const vk.DescriptorBufferInfo) -> void {
+    const words: [*]u32 = unsafe { @ptrFromInt([*]u32, at) }
+    var rest: u64 = 0
+    if info.*.buffer != 0 {
+        const size = memory.bufferOf(info.*.buffer).*.size
+        if info.*.offset < size { rest = size - info.*.offset }
+    }
+    if rest == 0 {
         words[0] = 0
         words[1] = 0
         words[2] = 0
@@ -427,12 +665,49 @@ fn writeBuffer(set: *SetObject, binding: usize, info: *const vk.DescriptorBuffer
     }
     const buffer = memory.bufferOf(info.*.buffer)
     const address = buffer.*.address + info.*.offset
-    var range = info.*.range
-    if range == vk.WHOLE_SIZE { range = buffer.*.size - info.*.offset }
+    // (WHOLE_SIZE is the largest number)
+    var range = if info.*.range > rest { rest } else { info.*.range }
+    if range > MOST_RECORDS { range = MOST_RECORDS }
     words[0] = @intCast(u32, address & 0xFFFFFFFF)
     words[1] = packets.put(packets.SQ_BUF_RSRC_WORD1__BASE_ADDRESS_HI, @intCast(u32, (address >> 32) & 0xFFFF))
     words[2] = @intCast(u32, (range + 3) / 4 * 4)
     words[3] = packets.bufferWord3()
+}
+
+// The most bytes a descriptor counts, a whole number of words.
+const MOST_RECORDS: u64 = 0xFFFFFFFC
+
+// An image's or a sampler's, or both, as the slot has it.
+fn writeImage(at: usize, slot: *const Slot, info: *const vk.DescriptorImageInfo) -> void {
+    var samplerAt = at
+    if slot.*.kind != ir.BindingKind.sampler {
+        if info.*.imageView != 0 {
+            device.copyBytes(at, @intFromPtr(&image.viewOf(info.*.imageView).*.words), 32)
+        } else {
+            device.zero(at, 32)
+        }
+        samplerAt = at + 32
+    }
+    if hasSampler(slot.*.kind) && slot.*.samplers == 0xFFFFFFFF && info.*.sampler != 0 { device.copyBytes(samplerAt, @intFromPtr(&image.samplerOf(info.*.sampler).*.words), 16) }
+}
+
+// Where the descriptor `element` of binding `binding` stands, the next
+// ones taken from the bindings after it when an array ends (the registry's
+// rule for consecutive bindings): 0 when there is none.
+fn place(layout: *const SetLayoutObject, binding: usize, element: usize, found: *usize) -> usize {
+    var b = binding
+    var n = element
+    while b < MOST_BINDINGS {
+        const slot = &layout.*.slots[b]
+        const count = if slot.*.present { @intCast(usize, slot.*.count) } else { 0 }
+        if n < count {
+            found.* = b
+            return 1 + @intCast(usize, slot.*.offset) + n * @intCast(usize, slot.*.stride)
+        }
+        n -= count
+        b += 1
+    }
+    return 0
 }
 
 pub fn updateDescriptorSets(handle: vk.Device, writeCount: u32, writes: ?[*]const vk.WriteDescriptorSet, copyCount: u32, copies: ?[*]const vk.CopyDescriptorSet) -> void {
@@ -440,15 +715,20 @@ pub fn updateDescriptorSets(handle: vk.Device, writeCount: u32, writes: ?[*]cons
     while k < @intCast(usize, writeCount) {
         const write = &writes.?[k]
         const set = setOf(write.*.dstSet)
-        if bufferType(write.*.descriptorType) {
-            // Consecutive bindings take the rest of the count (the
-            // registry's rule; each binding here holds one).
-            var n: usize = 0
-            while n < @intCast(usize, write.*.descriptorCount) {
-                const binding = @intCast(usize, write.*.dstBinding) + @intCast(usize, write.*.dstArrayElement) + n
-                if binding < MOST_BINDINGS { writeBuffer(set, binding, &write.*.pBufferInfo.?[n]) }
-                n += 1
+        const layout = setLayoutOf(set.*.layout)
+        var n: usize = 0
+        while n < @intCast(usize, write.*.descriptorCount) {
+            var binding: usize = 0
+            const at = place(layout, @intCast(usize, write.*.dstBinding), @intCast(usize, write.*.dstArrayElement) + n, &binding)
+            if at != 0 {
+                const slot = &layout.*.slots[binding]
+                if isBuffer(slot.*.kind) {
+                    if write.*.pBufferInfo != null { writeBuffer(set.*.bytes + at - 1, &write.*.pBufferInfo.?[n]) }
+                } else if write.*.pImageInfo != null {
+                    writeImage(set.*.bytes + at - 1, slot, &write.*.pImageInfo.?[n])
+                }
             }
+            n += 1
         }
         k += 1
     }
@@ -459,9 +739,14 @@ pub fn updateDescriptorSets(handle: vk.Device, writeCount: u32, writes: ?[*]cons
         const to = setOf(copy.*.dstSet)
         var n: usize = 0
         while n < @intCast(usize, copy.*.descriptorCount) {
-            const source = @intCast(usize, copy.*.srcBinding + copy.*.srcArrayElement) + n
-            const target = @intCast(usize, copy.*.dstBinding + copy.*.dstArrayElement) + n
-            device.copyBytes(to.*.bytes + packets.DESCRIPTOR_BYTES * target, from.*.bytes + packets.DESCRIPTOR_BYTES * source, packets.DESCRIPTOR_BYTES)
+            var binding: usize = 0
+            var sourceBinding: usize = 0
+            const source = place(setLayoutOf(from.*.layout), @intCast(usize, copy.*.srcBinding), @intCast(usize, copy.*.srcArrayElement) + n, &sourceBinding)
+            const target = place(setLayoutOf(to.*.layout), @intCast(usize, copy.*.dstBinding), @intCast(usize, copy.*.dstArrayElement) + n, &binding)
+            if source != 0 && target != 0 {
+                const stride = setLayoutOf(to.*.layout).*.slots[binding].stride
+                if stride == setLayoutOf(from.*.layout).*.slots[sourceBinding].stride { device.copyBytes(to.*.bytes + target - 1, from.*.bytes + source - 1, @intCast(usize, stride)) }
+            }
             n += 1
         }
         k += 1
@@ -471,38 +756,30 @@ pub fn updateDescriptorSets(handle: vk.Device, writeCount: u32, writes: ?[*]cons
 // ---------------------------------------------------------------------------
 // Vulkan 1.1's descriptor commands (stage (c))
 
-// Whether a set layout of `info` can be made as this stage makes them
-// (vkGetDescriptorSetLayoutSupport): storage and uniform buffers, one
-// descriptor each, below binding 32, no flags.
+// Whether a set layout of `info` can be made (vkGetDescriptorSetLayout
+// Support): what whyNotLayout says.
 pub fn getDescriptorSetLayoutSupport(handle: vk.Device, info: *const vk.DescriptorSetLayoutCreateInfo, into: *vk.DescriptorSetLayoutSupport) -> void {
-    var supported = info.*.flags == 0
-    var k: usize = 0
-    while k < @intCast(usize, info.*.bindingCount) {
-        const binding = &info.*.pBindings.?[k]
-        if binding.*.descriptorCount != 0 && (@intCast(usize, binding.*.binding) >= MOST_BINDINGS || !bufferType(binding.*.descriptorType) || binding.*.descriptorCount != 1) { supported = false }
-        k += 1
-    }
-    into.*.supported = if supported { vk.TRUE } else { vk.FALSE }
+    into.*.supported = if whyNotLayout(info).length == 0 { vk.TRUE } else { vk.FALSE }
 }
 
 // A descriptor update template: its entries (where in the data each
-// binding's VkDescriptorBufferInfo is).
+// descriptor's VkDescriptorBufferInfo or VkDescriptorImageInfo is).
 pub const MOST_ENTRIES: usize = 32
 
 pub const TemplateObject = struct {
     count: u32
     bindings: [32]u32
+    elements: [32]u32
     counts: [32]u32
     offsets: [32]usize
     strides: [32]usize
-    buffers: [32]bool
 }
 
 fn templateOf(handle: vk.DescriptorUpdateTemplate) -> *TemplateObject { return unsafe { @ptrFromInt(*TemplateObject, handle) } }
 
 pub fn createDescriptorUpdateTemplate(handle: vk.Device, info: *const vk.DescriptorUpdateTemplateCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.DescriptorUpdateTemplate) -> vk.Result {
     into.* = 0
-    if info.*.descriptorUpdateEntryCount > @intCast(u32, MOST_ENTRIES) || info.*.templateType != vk.DescriptorUpdateTemplateType.descriptorSet { return vk.Result.errorUnknown }
+    if info.*.descriptorUpdateEntryCount > @intCast(u32, MOST_ENTRIES) || info.*.templateType != vk.DescriptorUpdateTemplateType.descriptorSet { return refuse.unknown("a descriptor update template", "more than 32 entries, or one of push descriptors") }
     const address = device.allocate(callbacks, @sizeOf(TemplateObject), vk.SystemAllocationScope.object)
     if address == 0 { return vk.Result.errorOutOfHostMemory }
     const made = templateOf(address)
@@ -510,11 +787,11 @@ pub fn createDescriptorUpdateTemplate(handle: vk.Device, info: *const vk.Descrip
     var k: usize = 0
     while k < @intCast(usize, made.*.count) {
         const e = &info.*.pDescriptorUpdateEntries.?[k]
-        made.*.bindings[k] = e.*.dstBinding + e.*.dstArrayElement
+        made.*.bindings[k] = e.*.dstBinding
+        made.*.elements[k] = e.*.dstArrayElement
         made.*.counts[k] = e.*.descriptorCount
         made.*.offsets[k] = e.*.offset
         made.*.strides[k] = e.*.stride
-        made.*.buffers[k] = bufferType(e.*.descriptorType)
         k += 1
     }
     into.* = address
@@ -528,19 +805,44 @@ pub fn destroyDescriptorUpdateTemplate(handle: vk.Device, given: vk.DescriptorUp
 
 pub fn updateDescriptorSetWithTemplate(handle: vk.Device, given: vk.DescriptorSet, template: vk.DescriptorUpdateTemplate, data: ?*const anyopaque) -> void {
     const set = setOf(given)
+    const layout = setLayoutOf(set.*.layout)
     const made = templateOf(template)
     const base = @intFromPtr(data.?)
     var k: usize = 0
     while k < @intCast(usize, made.*.count) {
-        if made.*.buffers[k] {
-            var n: usize = 0
-            while n < @intCast(usize, made.*.counts[k]) {
-                const binding = @intCast(usize, made.*.bindings[k]) + n
-                const info: *const vk.DescriptorBufferInfo = unsafe { @ptrFromInt(*const vk.DescriptorBufferInfo, base + made.*.offsets[k] + made.*.strides[k] * n) }
-                if binding < MOST_BINDINGS { writeBuffer(set, binding, info) }
-                n += 1
+        var n: usize = 0
+        while n < @intCast(usize, made.*.counts[k]) {
+            var binding: usize = 0
+            const at = place(layout, @intCast(usize, made.*.bindings[k]), @intCast(usize, made.*.elements[k]) + n, &binding)
+            const from = base + made.*.offsets[k] + made.*.strides[k] * n
+            if at != 0 {
+                const slot = &layout.*.slots[binding]
+                if isBuffer(slot.*.kind) {
+                    writeBuffer(set.*.bytes + at - 1, unsafe { @ptrFromInt(*const vk.DescriptorBufferInfo, from) })
+                } else {
+                    writeImage(set.*.bytes + at - 1, slot, unsafe { @ptrFromInt(*const vk.DescriptorImageInfo, from) })
+                }
             }
+            n += 1
         }
         k += 1
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pipeline caches
+
+// A pipeline cache holds nothing (the compiler is quick): a program gets
+// one, its data the header the registry asks for (driver.mlx).
+pub const CacheObject = struct { bytes: usize }
+
+pub fn createPipelineCache(handle: vk.Device, info: *const vk.PipelineCacheCreateInfo, callbacks: ?*const vk.AllocationCallbacks, into: *vk.PipelineCache) -> vk.Result {
+    into.* = device.allocate(callbacks, @sizeOf(CacheObject), vk.SystemAllocationScope.object)
+    return if into.* == 0 { vk.Result.errorOutOfHostMemory } else { vk.Result.success }
+}
+
+pub fn destroyPipelineCache(handle: vk.Device, given: vk.PipelineCache, callbacks: ?*const vk.AllocationCallbacks) -> void {
+    if given != 0 { device.release(callbacks, given, @sizeOf(CacheObject)) }
+}
+
+pub fn mergePipelineCaches(handle: vk.Device, into: vk.PipelineCache, count: u32, caches: ?[*]const vk.PipelineCache) -> vk.Result { return vk.Result.success }

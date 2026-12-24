@@ -75,12 +75,20 @@ pub fn getVarint(at: usize, out: *u64) -> usize {
     return 9
 }
 
-// A varint known to be small (a header's serial types and lengths).
-pub fn getVarint32(at: usize, out: *u64) -> usize {
+// A varint of a stored record, most likely small (a header's serial types
+// and lengths), that has to end before `end`: 0 when it does not.
+fn varintWithin(at: usize, end: usize, out: *u64) -> usize {
+    if at >= end { return 0 }
     const b = mem.get8(at)
     if b < 128 {
         out.* = b
         return 1
+    }
+    var i: usize = 1
+    while i < 9 {
+        if at + i >= end { return 0 }
+        if i == 8 || mem.get8(at + i) < 128 { break }
+        i += 1
     }
     return getVarint(at, out)
 }
@@ -245,6 +253,57 @@ pub fn freeHeader(h: *Header) -> void {
     h.*.count = 0
 }
 
+// A stored record's columns one after another. A damaged record ends where
+// it stops making sense; the columns past that are NULL, as those past the
+// end of any record are.
+const Walk = struct {
+    data: usize
+    length: usize
+    // Where the next serial type is, where the header ends, and where the
+    // next column's bytes are.
+    at: usize
+    end: usize
+    offset: usize
+    damaged: bool
+}
+
+fn beginWalk(w: *Walk, data: usize, length: usize) -> void {
+    w.*.data = data
+    w.*.length = length
+    w.*.at = 0
+    w.*.end = 0
+    w.*.offset = 0
+    w.*.damaged = false
+    if length == 0 { return }
+    var headerLength: u64 = 0
+    const at = varintWithin(data, data + length, &headerLength)
+    if at == 0 || headerLength > @intCast(u64, length) || headerLength < @intCast(u64, at) {
+        w.*.damaged = true
+        return
+    }
+    w.*.at = at
+    w.*.end = @intCast(usize, headerLength)
+    w.*.offset = w.*.end
+}
+
+// The next column's serial type (0 past the last one), its bytes from
+// `at`.
+fn nextColumn(w: *Walk, at: *usize) -> u64 {
+    if w.*.at >= w.*.end { return 0 }
+    var t: u64 = 0
+    const taken = varintWithin(w.*.data + w.*.at, w.*.data + w.*.end, &t)
+    const size = serialSize(t)
+    if taken == 0 || size > w.*.length - w.*.offset {
+        w.*.damaged = true
+        w.*.at = w.*.end
+        return 0
+    }
+    w.*.at += taken
+    at.* = w.*.data + w.*.offset
+    w.*.offset += size
+    return t
+}
+
 // Reads the header of the record of `length` bytes at `data`.
 pub fn readHeader(h: *Header, data: usize, length: usize) -> bool {
     h.*.data = data
@@ -252,27 +311,18 @@ pub fn readHeader(h: *Header, data: usize, length: usize) -> bool {
     h.*.count = 0
     h.*.corrupt = false
     h.*.slots.length = 0
-    if length == 0 { return true }
-    var headerLength: u64 = 0
-    var at = getVarint32(data, &headerLength)
-    if headerLength > @intCast(u64, length) || headerLength < @intCast(u64, at) {
-        h.*.corrupt = true
-        return false
-    }
-    var offset = @intCast(usize, headerLength)
-    while at < @intCast(usize, headerLength) {
-        var t: u64 = 0
-        at += getVarint32(data + at, &t)
+    var w: Walk = undefined
+    beginWalk(&w, data, length)
+    while w.at < w.end {
+        var at = data
+        const t = nextColumn(&w, &at)
+        if w.damaged { break }
         if !mem.push(&h.*.slots, t) { return false }
-        if !mem.push(&h.*.slots, @intCast(u64, offset)) { return false }
-        offset += serialSize(t)
+        if !mem.push(&h.*.slots, @intCast(u64, at - data)) { return false }
         h.*.count += 1
     }
-    if offset > length {
-        h.*.corrupt = true
-        return false
-    }
-    return true
+    h.*.corrupt = w.damaged
+    return !w.damaged
 }
 
 pub inline fn typeAt(h: *Header, column: usize) -> u64 { return mem.at(&h.*.slots, column * 2) }
@@ -359,22 +409,17 @@ fn compareStored(t: u64, at: usize, v: *Value, collation: usize) -> i64 {
 // by column in the index's order: negative, zero (equal on those columns)
 // or positive.
 pub fn compareWithKeys(data: usize, length: usize, keys: usize, keyCount: usize, info: *KeyInfo) -> i64 {
-    var headerLength: u64 = 0
-    var at = getVarint32(data, &headerLength)
-    var offset = @intCast(usize, headerLength)
+    var w: Walk = undefined
+    beginWalk(&w, data, length)
     var i: usize = 0
     while i < keyCount {
-        var t: u64 = 0
-        if at < @intCast(usize, headerLength) {
-            at += getVarint32(data + at, &t)
-        }
-        if offset + serialSize(t) > length { return 0 }
-        var c = compareStored(t, data + offset, valueAt(keys, i), keyCollation(info, i))
+        var at = data
+        const t = nextColumn(&w, &at)
+        var c = compareStored(t, at, valueAt(keys, i), keyCollation(info, i))
         if c != 0 {
             if keyDescending(info, i) { c = 0 - c }
             return c
         }
-        offset += serialSize(t)
         i += 1
     }
     return 0
@@ -382,30 +427,26 @@ pub fn compareWithKeys(data: usize, length: usize, keys: usize, keyCount: usize,
 
 // Two stored records, on their first `count` columns.
 pub fn compareRecords(a: usize, aLength: usize, b: usize, bLength: usize, count: usize, info: *KeyInfo) -> i64 {
-    var ah: u64 = 0
-    var bh: u64 = 0
-    var aAt = getVarint32(a, &ah)
-    var bAt = getVarint32(b, &bh)
-    var aOffset = @intCast(usize, ah)
-    var bOffset = @intCast(usize, bh)
+    var aw: Walk = undefined
+    var bw: Walk = undefined
+    beginWalk(&aw, a, aLength)
+    beginWalk(&bw, b, bLength)
     var scratch: Value = undefined
     value.init(&scratch)
     var result: i64 = 0
     var i: usize = 0
     while i < count {
-        var at: u64 = 0
-        var bt: u64 = 0
-        if aAt < @intCast(usize, ah) { aAt += getVarint32(a + aAt, &at) }
-        if bAt < @intCast(usize, bh) { bAt += getVarint32(b + bAt, &bt) }
-        decodeColumn(bt, b + bOffset, &scratch)
-        var c = compareStored(at, a + aOffset, &scratch, keyCollation(info, i))
+        var aAt = a
+        var bAt = b
+        const at = nextColumn(&aw, &aAt)
+        const bt = nextColumn(&bw, &bAt)
+        decodeColumn(bt, bAt, &scratch)
+        var c = compareStored(at, aAt, &scratch, keyCollation(info, i))
         if c != 0 {
             if keyDescending(info, i) { c = 0 - c }
             result = c
             break
         }
-        aOffset += serialSize(at)
-        bOffset += serialSize(bt)
         i += 1
     }
     value.release(&scratch)
@@ -414,22 +455,12 @@ pub fn compareRecords(a: usize, aLength: usize, b: usize, bLength: usize, count:
 
 // The last column of an index record: the rowid of the row it indexes.
 pub fn lastInteger(data: usize, length: usize) -> i64 {
-    var headerLength: u64 = 0
-    var at = getVarint32(data, &headerLength)
-    var offset = @intCast(usize, headerLength)
+    var w: Walk = undefined
+    beginWalk(&w, data, length)
     var last: u64 = 0
-    while at < @intCast(usize, headerLength) {
-        var t: u64 = 0
-        at += getVarint32(data + at, &t)
-        if at >= @intCast(usize, headerLength) {
-            last = t
-            break
-        }
-        offset += serialSize(t)
-    }
-    if offset + serialSize(last) > length { return 0 }
-    if last == 8 { return 0 }
+    var at = data
+    while w.at < w.end { last = nextColumn(&w, &at) }
     if last == 9 { return 1 }
-    if last >= 1 && last <= 6 { return getSigned(data + offset, serialSize(last)) }
+    if last >= 1 && last <= 6 { return getSigned(at, serialSize(last)) }
     return 0
 }

@@ -137,7 +137,8 @@ def results(path):
     number32 = c_int32(0)
     number64 = ctypes.c_int64(0)
     unsigned64 = c_uint64(0)
-    for word in (b"42", b"-7", b"0x10", b"junk", b"", b"9999999999"):
+    for word in (b"42", b"-7", b"0x10", b"junk", b"", b"9999999999",
+                 b"9223372036854775807", b"-9223372036854775808", b"9223372036854775808", b"18446744073709551615", b"99999999999999999999999"):
         lib.pw_properties_set(props, b"node.number", word)
         out.append((lib.pw_properties_fetch_int32(props, b"node.number", byref(number32)), number32.value))
         out.append((lib.pw_properties_fetch_int64(props, b"node.number", byref(number64)), number64.value))

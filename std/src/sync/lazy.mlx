@@ -1,0 +1,119 @@
+// std.sync.Lazy(T) (Smart Threads step 19, S2;
+// docs/internals/threads/SMART-INTERFACE.md 5.3): a value made the first
+// time it is asked for, by exactly one of the threads that ask; the
+// others wait for it and get the same one. Its maker runs under a leaf
+// (IF 4, T1), as a Once's function does: it takes no typed lock and
+// waits for no other thread, and a Lazy asked for while a leaf is held
+// ends the program unless it is made already (held.mlx).
+//
+// The state word: 0 not made, 1 being made, 2 being made with a
+// sleeper, 3 made. A maker that fails (tryGetFn) leaves 0 behind: the
+// Lazy stays empty and the next asker tries again. Once made, the value
+// is never written again (its own `@shared` places apart), so what the
+// askers get is `@immutable`, and of a module's variable for good.
+//
+// JOIN(20, L5): `get(self, make: @Block(fn() -> T))` and `tryGet` take
+// a block; before L5 a function, as Once.callFn does (getFn, and the
+// module's tryGetFn).
+const words = @import("./word.mlx")
+const holding = @import("./held.mlx")
+
+const RUNNING: u32 = 1
+const WAITED: u32 = 2
+const MADE: u32 = 3
+
+pub fn Lazy(comptime T: type) -> type {
+    return @sealed(@noncopy(struct) {
+        state: @shared(u32)
+        // Room for a T that is not there yet (16 bytes a word, aligned to
+        // 8, as every T but a vector is, whose loads ask for no more): no
+        // T, since a sealed type has no undefined value.
+        room: @shared([(@sizeOf(T) + 15) / 16]u128)
+
+        pub fn init() -> Self { return Self.{ .state = 0, .room = undefined } }
+
+        // Whether the value is made (it stays made).
+        pub fn made(self: *const Self) -> bool { return @atomicLoad(u32, &self.*.state, acquire) == MADE }
+
+        // The value, made by `make` when nobody made it yet.
+        pub blocking(bounded) fn getFn(self: *const Self, make: fn() -> T) -> @immutable(*const T) {
+            if comptime !@isSendable(T) { @compileError("std.sync.Lazy(T): T holds an address of one thread's (SMART-INTERFACE 5.3)") }
+            if @atomicLoad(u32, &self.*.state, acquire) != MADE {
+                holding.rise(holding.LEAF)
+                if begin(&self.*.state) {
+                    unsafe { @ptrCast(*T, &self.*.room).* = make() }
+                    end(&self.*.state, MADE)
+                }
+                holding.drop(holding.LEAF)
+            }
+            unsafe { return @ptrCast(@immutable(*const T), &self.*.room) }
+        }
+
+        // Ends the value (its `deinit`, when it has one) if it was made.
+        pub fn deinit(self: *Self) -> void {
+            if comptime @hasDecl(T, "deinit") {
+                if @atomicLoad(u32, &self.*.state, acquire) != MADE { return }
+                @atomicStore(u32, &self.*.state, 0, monotonic)
+                unsafe { @ptrCast(*T, &self.*.room).*.deinit() }
+            }
+        }
+
+        // For tryGetFn, below.
+        unsafe fn stateOf(self: *const Self) -> @shared(*u32) { return &self.*.state }
+
+        unsafe fn roomOf(self: *const Self) -> *T { unsafe { return @ptrCast(*T, &self.*.room) } }
+    })
+}
+
+// Lazy(T).getFn with a maker that may fail with an error of the set E:
+// its error is the asker's, and the Lazy stays empty (the next asker
+// tries again). A function of the module and not a method, with the set
+// named: a method of a generic type takes no comptime parameter today,
+// and a function type with an inferred set matches no function of a
+// named one. JOIN(20, L5): the method `tryGet(self, make: @Block(fn()
+// -> !T)) -> !@immutable(*const T)`.
+pub blocking(bounded) fn tryGetFn(comptime T: type, comptime E: type, lazy: *const Lazy(T), make: fn() -> E!T) -> E!@immutable(*const T) {
+    if !lazy.made() {
+        holding.rise(holding.LEAF)
+        unsafe {
+            if begin(lazy.stateOf()) {
+                var made = false
+                const outcome = attempt(T, E, make, lazy.roomOf(), &made)
+                end(lazy.stateOf(), if made { MADE } else { 0 })
+                holding.drop(holding.LEAF)
+                try outcome
+            } else {
+                holding.drop(holding.LEAF)
+            }
+        }
+    }
+    unsafe { return @ptrCast(@immutable(*const T), lazy.roomOf()) }
+}
+
+// (Its own function: what runs after a maker's error is written out by
+// hand, an `errdefer` does not run today.)
+fn attempt(comptime T: type, comptime E: type, make: fn() -> E!T, into: *T, made: *bool) -> E!void {
+    into.* = try make()
+    made.* = true
+}
+
+// Whether the caller is the one that makes the value (the word is
+// RUNNING and its own); false once another made it.
+blocking(bounded) fn begin(state: @shared(*u32)) -> bool {
+    while true {
+        const seen = @atomicLoad(u32, state, acquire)
+        if seen == MADE { return false }
+        if seen == 0 {
+            if @cmpxchgStrong(u32, state, 0, RUNNING, acquire, acquire).0 { return true }
+        } else if seen == RUNNING {
+            _ = @cmpxchgStrong(u32, state, RUNNING, WAITED, monotonic, monotonic)
+        } else {
+            unsafe { words.wait(state, WAITED) }
+        }
+    }
+    return false
+}
+
+fn end(state: @shared(*u32), to: u32) -> void {
+    if @atomicRmw(u32, state, xchg, to, release) == WAITED { words.wake(state, words.ALL) }
+}

@@ -217,8 +217,10 @@ like any function's.
 | `Scope.thread` | `body: @Thread(fn() -> !T)` | none | `self` | context copied |
 | `parallel_for`, `parallel_for_at`, `parallel_try` | `body: @TaskEach(...)` | the call | `items` | `T` sendable (E7006); context in place |
 | `parallel_range` | `body: @TaskEach(fn(usize) -> void)` | the call | — | context in place |
-| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006) |
-| `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable |
+| `parallel_reduce` | `map: @TaskEach(fn(*const T) -> A)` | the call | `items` | `T` sendable, `A` plain (E7006); *proposed by G2's review, F5, not decided:* `combine` is a thread entry (R5: W7002 from step 21, E7008 from step 23; E7012; D3), and std may call it on any worker, in the tree order of the splits |
+| `parallel_chunks` *(proposed by G2's review, F6; 3.6 #17 of SMART-THREADS; not decided)* | `body: @TaskEach(fn(usize, []T) -> void)` | the call | `items` | `T` plain, MLX-E7006 checked per instance ("the items of `parallel_chunks` cross threads; field ... is LOCAL"); `size` 0 traps at entry; `items` is cut into the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0, `size`, 2·`size`, ... below `items.len`, computed without overflow (`at` advances while `items.len - at > size`; never `at + size` first); the last piece holds the rest; zero items give no run; each run gets its first index `at` and its own piece; context in place |
+| `parallel_map` *(the same)* | `body: @TaskEach(fn(usize, []const S, []T) -> void)` | the call | `source`, `target` | `S` and `T` plain, MLX-E7006 per instance; `size` 0 traps at entry; `target` is cut as `parallel_chunks` cuts `items`; every run gets the whole `source`, read-only, and its first index `at`; std traps at entry when the byte ranges `source.ptr .. source.ptr + source.len·@sizeOf(S)` and `target.ptr .. target.ptr + target.len·@sizeOf(T)` overlap (bytes, not indexes: `S` and `T` may differ in size; an empty range overlaps nothing; computed without overflow); context in place |
+| `pipeline` | `build: @Scope(fn(*const Pipeline(T)) -> !void)` | (the literal is the extent P) | — | `T` sendable; *proposed by G2's review, G7, not decided:* **called exactly once**; joins every stage before returning (so row 3 of the capture table holds for `build`: it may move a captured owner once) |
 | `Pipeline.stage` | `body: @TaskEach(fn(*T) -> void)` | P, when the receiver is P's parameter; none otherwise | `self` | context **copied** |
 | `Pipeline.run` | `source: @Block(fn() -> ?T)` | (sequential) | `self` | joins every stage before returning |
 | `std/src/sync.mlx`: `Once.call`, `Lazy.get` | `init: @Block(...)` | (sequential) | — | the block runs **under a leaf guard** (IF 6) |
@@ -228,9 +230,14 @@ like any function's.
 from a caller's integer, or hand out a writable address of trusted
 state, and their source cannot say `unsafe fn`). First entries, from the
 code: `std/src/turns.mlx`: `fillWord`, `used`, `left`, `beginAt`,
-`moveFill` (`turns.mlx:149-190`); `std/src/heap.mlx`: `pointer`
-(`heap.mlx:95`). Step L1's report (`mlx4 --report=raw-wrappers`)
-completes the list. (An allocator's `free`, and
+`moveFill` (`turns.mlx:197-291`); `std/src/heap.mlx`: `pointer`
+(`heap.mlx:104`). Step L1's report (`mlx4 --report=raw-wrappers`)
+completes the list. (As built, the table also holds SMART-THREADS 3.6
+#1's six: `brix.unmap`, `upcall`, `upcallReturn`, `setThreadPointer`,
+Linux's `mmap` and `munmap`. The report's first run names 118 more
+function entries in closure modules, `turns.confirm` and
+`turns.leftUntil` among them, which hand their integer to `fillWord`:
+they are in `tools/raw_wrappers.baseline` and wait for gate G1.) (An allocator's `free`, and
 `tinypage_allocator.free(address: usize)`, check or index with the
 address and make none from it: they are not T2. Freeing what is still
 used is SMART-LANG's O2 (a).) Call sites
@@ -316,6 +323,10 @@ pub blocking(join) fn parallel_range(start: usize, end: usize, body: @TaskEach(f
 pub blocking(join) fn parallel_reduce(comptime T: type, comptime A: type, items: []const T, identity: A,
                                       map: @TaskEach(fn(*const T) -> A), combine: fn(A, A) -> A) -> A
 pub blocking(join) fn pipeline(comptime T: type, options: Options, build: @Scope(fn(*const Pipeline(T)) -> !void)) -> !void   // S4
+// SMART-THREADS 3.4 and 3.6 #17, step 21; the signatures as G2's review proposes them (F6), not decided:
+pub blocking(join) fn parallel_chunks(comptime T: type, items: []T, size: usize, body: @TaskEach(fn(usize, []T) -> void)) -> void
+pub blocking(join) fn parallel_map(comptime S: type, comptime T: type, source: []const S, target: []T, size: usize,
+                                   body: @TaskEach(fn(usize, []const S, []T) -> void)) -> void
 ```
 
 | Type | Markers | Class | Members | Notes |
@@ -348,6 +359,20 @@ Semantics both sides rely on:
   `scopeAll`. What a thread returns after the scope's end cancelled it
   (usually `Cancelled`) is dropped: stopping its long-lived threads does
   not turn a scope's value into an error.
+- **`parallel_chunks` and `parallel_map`** *(proposed by G2's review, F6;
+  not decided)*: `size` 0 traps at entry; `items` (`target`) is cut into
+  the pieces `items[at .. at + min(size, items.len - at)]` for `at` = 0,
+  `size`, 2·`size`, ... below `items.len`, computed without overflow; the
+  last piece holds the rest and zero items give no run; `parallel_map`
+  traps at entry when the byte ranges of `source` and `target` overlap;
+  `T` (and `S`) must be plain, MLX-E7006 checked per instance; `items`,
+  `source` and `target` are the trusted parameters. A trap at entry
+  names the primitive and the reason; a trap inside a run (a checked
+  index of `source` at the edge, probe `108`) is the body's and its
+  report names the run's `at` (decision 5.4 (a)). Fixtures (in
+  `docs/internals/threads/probes/g2/fixtures/`, for step 21):
+  `e7006_map_nonplain`, `parallel_chunks_size_zero_trap`,
+  `parallel_map_overlap_bytes_trap`, `parallel_chunks_edges_runtime`.
 - `parallel_*` join before they return; they take priority, kind, domain
   and grain from the innermost open scope of the calling thread; a
   cancelled enclosing scope stops the handing out of chunks (the caller
@@ -452,9 +477,22 @@ pub const shared: SharedAllocator       // the process heap; a constant (its fun
 // std.sync, the word layer and the untyped layer (S1; marks and `unsafe fn` from L1)
 pub blocking(raw) unsafe fn wait(word: *const u32, expected: u32, deadline: u64) -> WaitResult      // Word.wait: call 88 / futex
 pub unsafe fn wake(word: *const u32, count: u32) -> u32                                             // Word.wake: call 89
-pub blocking(raw) unsafe fn move(...)                                                              // Word.move: call 93 (after K3)
+pub unsafe fn move(from, expected: u32, to, wakes: u32, moves: u32) -> ?u32                         // call 95, FUTEX_CMP_REQUEUE; it does not wait
 pub const LEAF: u16 = 0xFFFF
 ```
+
+As built (steps 8 and 19; `spec/04-stdlib/sync.xml` is the text): a word
+is a `@shared(*u32)`; `wait` has no deadline and answers nothing (its
+caller looks at the word again), `wake` answers nothing and is a plain
+function. A method takes no `comptime` parameter and there are no blocks
+yet, so `Region.alloc(T)` and `get(ref)` are `Ref(T).alloc(&region)`,
+`ref.get(&region)`, `getMut` and, of a FrozenRegion, `getFrozen`; `call`,
+`get` and `tryGet` are `Once.callFn`, `Lazy.getFn` and
+`std.sync.lazyTryGetFn` until step 20. `Mutex`, `RwLock` and `Lazy` have
+a `deinit` that ends the value they hold. A `Box` is one word, and its
+block begins with a count and its `SharedAllocator`, as `Shared`'s and
+`Frozen`'s do. `PiMutex` and `PiCondition` are `unsafe fn`s with no
+level.
 
 | Type | Markers | Class | Members | Kind, level |
 |---|---|---|---|---|
@@ -471,10 +509,10 @@ pub const LEAF: u16 = 0xFFFF
 | `Latch`, `Event`, `Semaphore` | the same | shared | `blocking(sibling) wait` / `acquire`; `set`, `release`, `countDown` | — |
 | `Shared(T)` | `@sealed(@noncopy(struct))`, one atomic count, `deinit` | shared | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T` (a borrow; T's own `@shared` places are reached through it); `clone(self: *const Self) -> Self` | T holds no LOCAL address |
 | `Frozen(T)` | `@sealed(@noncopy(struct))`, one atomic count, `deinit` | immutable | `std.sync.freeze(comptime T: type, allocator: SharedAllocator, value: T) -> AllocError!Frozen(T)`; `Frozen(T).fromBox(box: Box(T)) -> Frozen(T)` (no copy); `get(self: *const Self) -> @immutable(*const T)` (a borrow of the handle); `clone(self: *const Self) -> Self`; `forever(self: Self) -> @immutable(*const T)` (static; never freed) | — |
-| `FrozenSlice(T)` | the same | immutable | `std.sync.freezeCopy(comptime T: type, allocator: SharedAllocator, items: []const T) -> AllocError!FrozenSlice(T)` (T plain); `get(self: *const Self) -> @immutable([]const T)`; `clone` | — |
-| `std.owned.Box(T)` | `@sealed(@noncopy(struct))`: `pointer: @owned(*T)`, a `SharedAllocator` | transferable | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T`; `getMut(self: *Self) -> *T`; `deinit` | T holds no LOCAL address |
+| `FrozenSlice(T)` | the same | immutable | `std.sync.freezeCopy(comptime T: type, allocator: SharedAllocator, items: []const T) -> AllocError!FrozenSlice(T)` (T copyable, no `deinit`, no LOCAL address); `get(self: *const Self) -> @immutable([]const T)`; `clone` | — |
+| `std.owned.Box(T)` | `@sealed(@noncopy(struct))`: `pointer: @owned(*T)`; the count and the `SharedAllocator` lie before the value | transferable | `init(allocator: SharedAllocator, value: T) -> AllocError!Self`; `get(self: *const Self) -> *const T`; `getMut(self: *Self) -> *T`; `deinit` | T holds no LOCAL address |
 | `std.owned.List(T)` | `@sealed(@noncopy(struct))`: `@owned([*]T)` storage | transferable | `init(allocator: SharedAllocator) -> Self`; `append(self: *Self, item: T) -> AllocError!void`; `items(self: *const Self) -> []const T`; `itemsMut(self: *Self) -> []T`; `clear`; `deinit` | — |
-| `Region`, `FrozenRegion` | `@sealed(@noncopy(struct))` | transferable / immutable | `Region.alloc(self: *Self, comptime T: type) -> AllocError!Ref(T)` (T plain); `get(self: *const Self, ref: Ref(T)) -> *const T` (bounds checked: a `Ref` is an integer); `freeze(self: Self) -> FrozenRegion`; `sendTo(self: Self, channel) -> ...` unmaps the sender's views first (SMART-RUNTIME 3.3) | — |
+| `Region`, `FrozenRegion` | `@sealed(@noncopy(struct))` | transferable / immutable | `Region.alloc(self: *Self, comptime T: type) -> AllocError!Ref(T)` (T plain: numbers, bools, enums and what is made of them; no address of any class, no function, nothing sealed, since a `Ref` names any bytes); `get(self: *const Self, ref: Ref(T)) -> *const T` (bounds checked: a `Ref` is an integer); `freeze(self: Self) -> FrozenRegion`; between processes `initShared(allocator) -> AllocError!Self`, `blocking(kernel) sendTo(self: Self, channel: isize, note: u64) -> RegionError!void`, which unmaps the sender's views first (SMART-RUNTIME 3.3), and `unsafe blocking(kernel) receiveFrom(allocator, channel: isize) -> RegionError!Self` | — |
 
 Module-level bindings: a module-level `var` or `const` of a
 class-qualified non-copyable type must be of class `shared`, is
@@ -525,10 +563,10 @@ not reused**. Messages name the bindings and give the path or chain.
 | `MLX-E4016` | InvalidBlockUse | "a block cannot be stored / returned / compared / captured by a task" · "`f` takes no block here" · "a `@Task` parameter can be declared only by std.task's primitives" · "a block type cannot take a block" · "`task.spawn` outside a scope literal" · "`break` would leave the block" | sema | L5, L6 |
 | `MLX-E6001` | UseAfterMove (exists) | "use of moved value" (also after an explicit `o.deinit()`, which is a move) · new: "`o` is moved inside a loop: the next iteration would move it again" · "`o` is moved on one path only" (at a later use) · "this block may run more than once and would move `b` each time" · "`o` would be lost if this `try` returns; bind the fallible value first" · "`o` is used by a `defer` that runs after this move" | sema | L0 |
 | `MLX-E6002` | CopyOfNonCopyable (exists) | "non-copyable value requires @move" for every copying form (argument, assignment, literal member, `p.*`, `a[i]`, `o.?`, a field, a by-value receiver, `for o in` over non-copyable elements) · new, the drop rule: "the result of `lock` has a `deinit`: bind it, pass it, return it or `try` it" · "`deinit` is called explicitly only on a whole local binding (which it moves), on a field of `self` in the type's own `deinit`, or inside `unsafe`" · "`o` still holds a value: call `o.deinit()` or move it before assigning" · "this program runs tasks: W6002 at `path:line` is an error" | sema; check for the last | L0 (L6 for the last) |
-| `MLX-E6007` | BorrowEscapes | "`v` borrows `list` and cannot be assigned / stored in `g` / returned / sent / kept by `f` (it stores it in `saved`)" · "a borrow is bound where it is declared" · "`m` holds `&hits`, a borrow: an owner built around a borrow stays in the function that built it" | sema; check for arguments | L4 |
-| `MLX-E6008` | BorrowedOwnerChanged | "`list` is changed while `v`, a view into it, is in use" · "`m` is moved while tasks spawned in this scope use it" · "`m` is a module-level shared value and is never moved or reassigned" | sema | L4, L6 |
+| `MLX-E6007` | BorrowEscapes | "a borrow of `list` cannot be assigned / stored in `g` / returned / sent: a borrow is bound where it is declared" · "a borrow of `list` cannot be kept by `f` (it stores it in `saved`)" (a place that is no module variable: "it stores it at PATH:LINE") · "a borrow of `hits` cannot be a member of an owner's literal: an owner is never built from a borrow" · "`m` holds a borrow of `hits`: an owner built around a borrow stays in the function that built it" (an unnamed value: "this owner holds ...") · "this function has more borrows and owners in scope at once than the compiler follows: split it" | sema; check for arguments | L4 |
+| `MLX-E6008` | BorrowedOwnerChanged | "`cell` is moved / assigned anew / deinitialized: it is a module-level value of a class-qualified type, which stays where it is as long as the program runs" · "`list` is changed / moved / dropped while `v`, a view into it, is in use" · "`list` is changed through `p` while `v`, a view into it, is in use" · "`list` is borrowed twice in one argument list (in one literal), once to be changed" · "`list` is moved in the argument list that borrows it" · "`m` is moved while tasks spawned in this scope use it" · "`m` is a module-level shared value and is never moved or reassigned" | sema | L4, L6 |
 | `MLX-E6009` | InvalidCapture | "a task cannot write `n`, which it captured by copy / by reference" · "`palette` is non-copyable and this body runs once per item" · "`b` cannot be moved, assigned or deinitialized in a block that may run more than once" | sema | L5, L6 |
-| `MLX-E7004` | UnsafeRequired (exists) | "`@ptrFromInt` requires unsafe" · new: "`@spawnThread` / `@arenaSwitch` / `@alignCast` requires unsafe" · "`@bitCast` to `*u64` makes an address: it requires unsafe" · "a member of union `U`, which holds an address, is read / stored / addressed only inside unsafe" · "assign the whole union: a store into a member of a tagged union does not set its tag" · "`f` is an `unsafe fn`" · "`std.turns.fillWord` makes an address from an integer (table T2)" · "a literal of / a store into `turns.Turns` requires unsafe (table T3)" · "an `unsafe fn` is not a `fn`" · "use std.thread.spawnRaw on brixOS" | sema (token scan; the scope's `unsafe` bit) | L1 |
+| `MLX-E7004` | UnsafeRequired (exists) | "`@ptrFromInt` requires unsafe" · new: "`@spawnThread` / `@arenaSwitch` / `@alignCast` requires unsafe" · "`@bitCast` to `*u64` makes an address: it requires unsafe" · "`@bitCast` / `@alignCast` to (from) `@immutable(*const u64)`, a class-qualified type, requires unsafe: only its type's own functions make such a value (it takes the value apart)" (step 16, in every program) · "a member of union `U`, which holds an address, is read / stored / addressed only inside unsafe" · "assign the whole union: a store into a member of a tagged union does not set its tag" · "`f` is an `unsafe fn`" · "`std.turns.fillWord` makes an address from an integer (table T2)" · "a literal of / a store into `turns.Turns` requires unsafe (table T3)" · "an `unsafe fn` is not a `fn`" · "use std.thread.spawnRaw on brixOS" | sema (token scan; `unsafe_boundary.insideUnsafe`) | L1, L3 |
 | `MLX-E7006` | LocalAddressCrossesThread | "`view` is a LOCAL `[]u8` and cannot be captured by a task" · "the items of `parallel_for` cross threads; field `out: *u64` of `Job` is LOCAL" · "a task's result / a channel's item / a thread's capture must be sendable" | sema | L6 |
 | `MLX-E7007` | UnsynchronizedSharedAccess | "`stats.hits` is a `@shared` place: read it with an atomic or through a guard" · "copying `stats` copies `stats.hits`, a `@shared` place" · "an atomic load would copy an owner; use `xchg`" · "an atomic write needs `*T` or `@shared(*T)`, this is `*const T`" | sema | L3 |
 | `MLX-E7008` | ThreadReachesUnsynchronizedGlobal | "task `path:line:task` reaches global `g` (written at `path:line`) along `a -> b -> c`" · "`g` is read inside `unsafe`, which exempts only the closure modules: declare it `@shared`" · "`p` holds the address of `counter`, a written global" | check | L7 (thread entries: L6) |
@@ -598,15 +636,16 @@ as a wait item" from the kernel. The runtime critics' points on 88, 89,
 91, 95, 99, 101 and on calls that drop pages in place are decided in the
 table as it stands (IF 13). **An id names a thread of the caller's own
 process** in every call that takes one. Bounds: 256 threads and 15 more a further processor (4,081 at 256),
-a process at most max(256, 2 x processors + 64); the handle table stays
-at 64 descriptors a process until step K6, and std's threads take no
-handle.
+a process at most max(256, 2 x processors + 64); the handle table stayed
+at 64 descriptors a process until step K6 (built: 4,095 slots, the first
+64 in the process's record; SMART-THREADS.md 4.1), and std's threads
+take no handle.
 
 | n | Call | Arguments | Result | Notes, statuses |
 |---|---|---|---|---|
 | 88 | `thread_create` | `start*`, `size` | a thread handle, or the id with flag 1 | the 64-byte record: entry, stack, argument, second, thread pointer (FS base, for C), id word*, exit word*, flags u32, reserved u32. [+] size 96 adds: arena base and end (**r14 and r15 at the start**; 0: the caller's), priority u16 (class << 8 \| level; all ones: the caller's), domain u16, energy u8, 11 reserved. Flags: detached 1, [+] suspended 2, [+] counted 4 (a pool's thread). `too_many` at the table's or the process's bound, and for a counted thread beyond the pool's grant (101) |
 | 89 | `thread_exit` | `value`, `unmap_base`, `unmap_length` | does not return | [+] the range (0: none), which may span several mappings and the holes between them, is unmapped once the thread is off it |
-| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic), `flags` | 0 | `would_block` (the word differs), `timed_out`, `interrupted` (**an event the process can take now, brought to its event thread where it is sent, or pending when the call is made**: kill, interrupt, terminate, a stop, a claimed event's upcall, a signal of the Linux view; [+] a `thread_alert`, only with flag 16). [+] the outcome is decided once and handed out once: a wait a wake or a hand-over reached returns 0 whatever comes after, and the next call is a new wait (SMART-RUNTIME 1.3). Flags: shared 1 (`unsupported` until X1 keys such words by the object's serial number); [+] owner 2 (priority inheritance; `owner_gone`, 28, new; `not_found` when a private word names another process's thread); [+] wide 4 (a u64); [+] idle 8 (a park); [+] **alertable 16** (a `thread_alert` may end it; without it none does, and std's own waits never set it) |
+| 90 | `memory_wait` | `address`, `expected`, `deadline` (absolute, monotonic), `flags` | 0 | `would_block` (the word differs), `timed_out`, `interrupted` (**an event the process can take now, brought to its event thread where it is sent, or pending when the call is made**: kill, interrupt, terminate, a stop, a claimed event's upcall, a signal of the Linux view; [+] a `thread_alert`, only with flag 16). [+] the outcome is decided once and handed out once: a wait a wake or a hand-over reached returns 0 whatever comes after, and the next call is a new wait (SMART-RUNTIME 1.3). Flags: shared 1 (`unsupported` until X1 keys such words by the object's serial number); [+] owner 2 (priority inheritance; `owner_gone`, 28, new; `not_found` when a private word names another process's thread); [+] wide 4 (a u64); [+] idle 8 (an idle park, or a lock's wait; **not** a join's park, which counts as blocked: SMART-THREADS 3.6 #10); [+] **alertable 16** (a `thread_alert` may end it; without it none does, and std's own waits never set it) |
 | 91 | `memory_wake` | `address`, `count`, `flags` | the number woken | [+] highest priority first, the longest waiting among equals; [+] hand over 2: the word is set to the first woken thread's id, with bit 31 when others still wait, before any of them runs; **with no waiter it is set to 0** (the lock is free) and the result is 0 |
 | 92 | `thread_self` | — | the native id | `(slot + 1) \| generation << 12`: 30 bits, never 0 |
 | 93 | `thread_yield` | `id` | 0 | [+] id: that thread of the process first; 0: any; `not_found` for another process's thread |
@@ -894,7 +933,7 @@ needs no ownership rule at all.
 | | L1 | compiler | C0 | the raw boundary: `unsafe fn` and its type, raw builtins in `unsafe`, `@alignCast`, `@bitCast` and union members of address-bearing types in `unsafe`, tables T2 and T3, the raw-wrapper report, `unsafe` marks in the LIR, the `blocking(K)` modifier parsed; `spawnRaw` becomes an `unsafe fn`; W7004 |
 | | L3 | compiler | L0, L1 | the classes, `@local`, `@sealed` (fields and non-`pub` methods, homes), R6's rule for `@owned` through `const`, atomics on classes, module-level initializers through `init` |
 | | L4 | compiler | L3 | borrows (R4); `std.owned.Box`, `List` |
-| | K3 | kernel | K2 | `memory_move` (93), priority wake and hand-over, `owner`, `thread_alert` (99) |
+| | K3 | kernel | K2 | `memory_move` (95; `memory_requeue` as built), priority wake and hand-over, `owner`, `thread_alert` (101). Built: SMART-THREADS.md, step 18, whose "As built" says where the code differs from the rows of IF 8 |
 | | S2 | std | S1, K3, L4 | typed `std.sync` (IF 5.3), `Region`, `std.mem.shared`, the `blocking(K)` marks, std's self-synchronized globals declared `@shared`, the run-time checks of IF 7 |
 | **C. Structured concurrency** | L5 | compiler | L4 | sequential blocks (`@Block`), the trailing-block syntax, omitted type parameters |
 | | L6 | compiler | L5, S1; W6002 and W7005 at zero in std's thread-reachable code | task, each, thread and scope blocks; table T1; the capture table; E7015; the regime gate (W6002 and W7005 as errors, the tag check); `std/src/task.mlx` with the API of IF 5.1 and a **serial** implementation of tasks, **each run at its spawn** (IF 5.1; `Scope.thread` on S1's raw layer); R5 as W7002 for task entries and **as E7008 for thread entries**, which are concurrent from this step |
@@ -907,7 +946,7 @@ needs no ownership rule at all.
 | **Then** | O1 + L9 | Observatory, compiler | S3 | the Thread Inspector; `.mlx_tasks` |
 | | N1 + L10 | Nebula | S3 | `claimTiles` and `parallel_for` in filters, render, transform |
 | | L11 | compiler | S3 | aarch64: an arena per thread (IF 9.4) |
-| | O2, K5, K6, S5 | | later | the switch ring; K5: wake lists on the objects first (a kernel wait made ready where its object changes), then the word calls off the big lock, frames by domain, PCID, one IPI for a wide flush; K6: the descriptor table in frames (with the user-space handle decoders); contained traps (the owner's decision) |
+| | O2, K5, K6, S5 | | later | the switch ring; K5: wake lists on the objects first (a kernel wait made ready where its object changes), then the word calls off the big lock, frames by domain, PCID, one IPI for a wide flush; K6: the descriptor table in frames (with the user-space handle decoders; **built**, SMART-THREADS.md 4.1); contained traps (the owner's decision) |
 | | L12 | compiler | measurements | the first relaxations (SMART-LANG V1-V14; V12, read-only captures of an owner's contents, first) |
 
 After **K2 + C0 + S1** brixOS has native kernel threads, raw threads on
@@ -1273,3 +1312,15 @@ in IF 12.
     step (F5, F10).
 14. **IF 1, IF 12**: the step names; IF 12 closes the eleven points for
     the runtime side and lists eleven for the language side.
+
+### Proposed by G2's review (its follow-up; not decided, no gate passed)
+
+1. **IF 4, T1**: the rows of `parallel_chunks` and `parallel_map` with
+   F6's six points (sizes 0, the last piece, overlap in bytes, MLX-E7006
+   for elements that are not plain, the trusted parameters, pieces
+   computed without overflow); `parallel_reduce`'s `combine` a thread
+   entry (F5); `pipeline` "called exactly once" (G7). *Why:* the two
+   primitives of SMART-THREADS 3.6 #17 had no rows, and `pipeline`'s did
+   not carry the contract row 3 of the capture table relies on
+   (G2-REVIEW.md, F5, F6, G7).
+2. **IF 5.1**: the two signatures and a semantics bullet for them.

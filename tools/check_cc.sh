@@ -14,6 +14,9 @@
 #     exit status), as the program gcc made of it did when the file was
 #     written;
 #     (the tests directory is an include directory, for #embed <...>);
+#   - diagnostics: each NAME.c of compiler/cc/tests/diagnostics is
+#     refused with the message of NAME.error (a structure given or taken
+#     where C11 6.5.16.1 allows none of its type), as gcc refuses it;
 #   - -std=: each variant from c89 to gnu23 predefines what gcc does
 #     (tests/standards.c prints __STDC_VERSION__, __STRICT_ANSI__,
 #     `linux` and `unix`);
@@ -102,6 +105,18 @@ for name in "${programs[@]}"; do
     cmp -s "$tests/$name.expected" "$work/$name.out" || fail "$name prints otherwise (expected < > got): $(diff "$tests/$name.expected" "$work/$name.out" | to_end head -12)"
 done
 echo "ok   ${#programs[@]} programs compile on mlxlibc (by default) and run as expected: ${programs[*]}"
+
+# Diagnostics (compiler/cc/tests/diagnostics): each NAME.c is refused
+# with the message of NAME.error (as tools/check_cpp.sh holds C++'s, in
+# compiler/cc/tests/cpp/diagnostics).
+diagnosed=()
+for source in "$tests"/diagnostics/*.c; do
+    name=$(basename "$source" .c)
+    (cd "$tests/diagnostics" && "$cc" -c -o /dev/null "$name.c") 2> "$work/$name.err" && fail "$name compiled"
+    grep -qxF "$(cat "$tests/diagnostics/$name.error")" "$work/$name.err" || fail "$name says otherwise: $(head -3 "$work/$name.err")"
+    diagnosed+=("$name")
+done
+echo "ok   ${#diagnosed[@]} programs refused with their messages: ${diagnosed[*]}"
 
 # libpas's configuration: built on the stack at every call before
 # (12 µs an allocation in bmalloc), now folded into its fields' values.

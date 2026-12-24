@@ -39,6 +39,9 @@
 #include "PlatformDisplay.h"
 #include "PlatformDisplayMlx.h"
 #include "TextureMapperFlags.h"
+#include <mutex>
+#include <stdlib.h>
+#include <string.h>
 #include <wtf/StdLibExtras.h>
 
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
@@ -99,6 +102,15 @@ private:
     bool m_sharesWithCompositor { false };
 };
 
+// (libmlxvulkan.so.1's, compiler/libc/vulkan/vulkan.mlx.)
+extern "C" int mlxVulkanOwnDriver();
+
+bool mlxGPUDriverIsOurs()
+{
+    static bool ours = mlxVulkanOwnDriver();
+    return ours;
+}
+
 // ANGLE's display on Vulkan, initialized once for the process (each
 // context its own of it; the GPU compositor's contexts too:
 // PlatformDisplayMlx.h). ANGLE's device asked for
@@ -111,15 +123,29 @@ private:
 void* mlxANGLEDisplay()
 {
     static EGLDisplay display = [] {
-        const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
+        // (Without ANGLE's thread that cleans up behind finished work:
+        // where it is the first to see that the device was lost, it waits
+        // for good for a lock it holds itself (CleanUpThread::handleError
+        // out of CommandQueue::checkCompletedCommands), and every later
+        // call of ANGLE's with it, so the window froze instead of going on
+        // with the CPU. The thread that asks for the work cleans up then.
+        // With our own driver also no pipelines made when a program is
+        // linked, before it draws, for states it may never draw in: each
+        // costs a compile of its shaders on the processor, and one the
+        // driver refuses makes a program that does not link of a draw that
+        // is missing.)
+        static const char* hostMemory[] = { "supportsExternalMemoryHost", nullptr };
+        static const char* without[] = { "asyncGarbageCleanup", mlxGPUDriverIsOurs() ? "warmUpPipelineCacheAtLink" : nullptr, nullptr };
         for (bool withHostMemory : { true, false }) {
-            const EGLAttrib attributes[] = {
+            Vector<EGLAttrib> attributes {
                 EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE,
-                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA,
-                withHostMemory ? EGL_FEATURE_OVERRIDES_ENABLED_ANGLE : EGL_NONE, reinterpret_cast<EGLAttrib>(hostMemory),
-                EGL_NONE
+                EGL_PLATFORM_ANGLE_NATIVE_PLATFORM_TYPE_ANGLE, EGL_PLATFORM_SURFACELESS_MESA
             };
-            EGLDisplay made = EGL_GetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes);
+            if (withHostMemory)
+                attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_ENABLED_ANGLE, reinterpret_cast<EGLAttrib>(hostMemory) });
+            attributes.appendList(std::initializer_list<EGLAttrib> { EGL_FEATURE_OVERRIDES_DISABLED_ANGLE, reinterpret_cast<EGLAttrib>(without) });
+            attributes.append(EGL_NONE);
+            EGLDisplay made = EGL_GetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE, nullptr, attributes.span().data());
             if (made == EGL_NO_DISPLAY)
                 continue;
             EGLint major = 0;
@@ -199,6 +225,10 @@ bool GraphicsContextGLANGLE::makeContextCurrent()
 
 void GraphicsContextGLANGLE::checkGPUStatus()
 {
+    // (The device lost: the page hears of it as webglcontextlost, and no
+    // context follows, createWebProcessGraphicsContextGL.)
+    if (mlxGPUGivenUp() && !m_contextLost)
+        forceContextLost();
 }
 
 void GraphicsContextGLANGLE::platformReleaseThreadResources()
@@ -207,6 +237,26 @@ void GraphicsContextGLANGLE::platformReleaseThreadResources()
 
 RefPtr<GraphicsContextGL> createWebProcessGraphicsContextGL(const GraphicsContextGLAttributes& attributes)
 {
+    // (A page is told that there is no WebGL, rather than given one on a
+    // GPU that draws wrong or is gone.)
+    if (mlxGPUGivenUp())
+        return nullptr;
+    // (Our own driver has what WebKit's compositor draws with, but not all
+    // WebGL is: no mip levels, cube maps, points, lines and more than one
+    // sample, and no OpenGL ES 3. ANGLE takes those of any Vulkan driver
+    // for given, so a page would find black textures and missing particles
+    // where it asked for a context and got one. MLX_WEBGL=1 gives it as it
+    // is, for the tests.)
+    if (mlxGPUDriverIsOurs()) {
+        static const char* asked = getenv("MLX_WEBGL");
+        if (!asked || strcmp(asked, "1")) {
+            static std::once_flag said;
+            std::call_once(said, [] {
+                WTFLogAlways("WebGL: not on our own driver yet (it has no mipmaps, cube maps, points and lines): the page is told there is none; MLX_WEBGL=1 tries it");
+            });
+            return nullptr;
+        }
+    }
     return GraphicsContextGLMlx::create(GraphicsContextGLAttributes { attributes });
 }
 

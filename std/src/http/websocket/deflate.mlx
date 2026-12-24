@@ -35,8 +35,13 @@ pub const Error = enum(u8) {
     compressFailed,
     decompressFailed,
     // A frame after the first of a message with RSV1 set.
-    nonFirstCompressed
+    nonFirstCompressed,
+    // A frame that inflates to more than maxMessage bytes (close 1009).
+    tooLarge
 }
+
+// The most a frame inflates to unless maxMessage says otherwise.
+pub const DEFAULT_MAX_MESSAGE: usize = 64 * 1024 * 1024
 
 const SERVER_NO_CONTEXT_TAKEOVER: u32 = 1
 const CLIENT_NO_CONTEXT_TAKEOVER: u32 = 2
@@ -52,6 +57,9 @@ pub const Extension = struct {
     noTakeover: bool
     // Whether a fragmented message is being inflated.
     ongoing: bool
+    // The most bytes a frame received inflates to (DEFAULT_MAX_MESSAGE
+    // from init).
+    maxMessage: usize
     deflater: flate.Deflater
     inflater: flate.Inflater
 }
@@ -72,6 +80,7 @@ pub fn init(extension: *Extension, allocator: Allocator) -> void {
     extension.*.enabled = false
     extension.*.noTakeover = false
     extension.*.ongoing = false
+    extension.*.maxMessage = DEFAULT_MAX_MESSAGE
 }
 
 pub fn deinit(extension: *Extension) -> void {
@@ -138,7 +147,8 @@ pub fn parseParams(extension: *Extension, params: []const u8, badName: *[]const 
         var value = p.value
         if p.kind == headers.ParamKind.quoted {
             const n = headers.decodeQuoted(p.value, unquoted[0..64])
-            value = unquoted[0..n]
+            // (No number of bits is as long: refused, as an empty one.)
+            value = if n <= 64 { unquoted[0..n] } else { p.value[0..0] }
         }
         if sameBytes(p.name, "server_no_context_takeover") {
             if hasValue { return Error.invalidValue }
@@ -267,7 +277,7 @@ pub fn outgoing(extension: *Extension, first: *u8, payload: []const u8, out: *By
     var status = flate.Status.ok
     while true {
         if out.*.length == out.*.capacity {
-            if !grow(extension, out, out.*.capacity + BUFFER_SIZE) {
+            if !grow(extension, out, out.*.capacity * 2) {
                 freeBytes(extension, out)
                 return Error.compressFailed
             }
@@ -297,13 +307,23 @@ pub fn outgoing(extension: *Extension, first: *u8, payload: []const u8, out: *By
     return Error.none
 }
 
-// Inflates `data` onto `out`; false when the data is damaged. A stream's
-// end (a final block) starts the inflater over, unless `tail`.
-fn inflateInto(extension: *Extension, data: []const u8, tail: bool, out: *Bytes) -> bool {
+// Inflates `data` onto `out`; false when the data is damaged, or
+// inflates past maxMessage (`*tooLarge`). A stream's end (a final block)
+// starts the inflater over, unless `tail`.
+fn inflateInto(extension: *Extension, data: []const u8, tail: bool, out: *Bytes, tooLarge: *bool) -> bool {
     var taken: usize = 0
     while true {
         if out.*.length == out.*.capacity {
-            if !grow(extension, out, out.*.capacity + BUFFER_SIZE) { return false }
+            // (One byte past the limit tells a message of maxMessage
+            // bytes from a longer one; the buffer doubles, not 4 KiB at a
+            // time, which copied the message over and over.)
+            if out.*.length > extension.*.maxMessage {
+                tooLarge.* = true
+                return false
+            }
+            const most: usize = if extension.*.maxMessage == 18446744073709551615 { extension.*.maxMessage } else { extension.*.maxMessage + 1 }
+            const larger: usize = if out.*.capacity > most / 2 { most } else { out.*.capacity * 2 }
+            if !grow(extension, out, larger) { return false }
         }
         var progress: flate.Progress = undefined
         const room = out.*.capacity - out.*.length
@@ -341,16 +361,21 @@ pub fn incoming(extension: *Extension, first: *u8, payload: []const u8, out: *By
     if payload.length == 0 && ((!ongoing && fin) || (ongoing && !fin)) { return Error.none }
     extension.*.ongoing = !fin
     if !grow(extension, out, BUFFER_SIZE) { return Error.decompressFailed }
-    var good = inflateInto(extension, payload, false, out)
+    var tooLarge = false
+    var good = inflateInto(extension, payload, false, out, &tooLarge)
     if good && fin {
         // The 00 00 ff ff the sender took off.
         const tail = [4]u8{ 0, 0, 255, 255 }
-        good = inflateInto(extension, tail[0..4], true, out)
+        good = inflateInto(extension, tail[0..4], true, out, &tooLarge)
+    }
+    if good && out.*.length > extension.*.maxMessage {
+        good = false
+        tooLarge = true
     }
     if !good {
         extension.*.ongoing = false
         freeBytes(extension, out)
-        return Error.decompressFailed
+        return if tooLarge { Error.tooLarge } else { Error.decompressFailed }
     }
     return Error.none
 }

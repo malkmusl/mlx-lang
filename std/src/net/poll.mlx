@@ -1,0 +1,182 @@
+// std.net.poll: one wait for many sockets (std.net's), and a way for
+// another thread to end it: what a loop that keeps many connections
+// going stands on. On Linux it is poll(2) and an eventfd, on brixOS the
+// system's one wait and a pipe.
+//
+//     var set: poll.Set = undefined
+//     if !poll.init(&set, allocator) { ... }
+//     var wake: poll.Wake = undefined
+//     if !poll.wakeInit(&wake) { ... }
+//     while going {
+//         set.clear()
+//         set.add(wake.receiver, true, false)
+//         ... set.add(fd, wantsToRead, wantsToWrite) for each ...
+//         set.wait(timeoutMs)
+//         if set.ready(0) { poll.woken(&wake) ... what the others asked for ... }
+//         ... set.ready(i) ...
+//     }
+//     // another thread: poll.wakeUp(&wake)
+const std = @import("std")
+const builtin = @import("builtin")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const brix = std.os.brix
+const event = std.linux.event
+
+pub const Allocator = allocator_module.Allocator
+
+const BRIX: bool = builtin.os == builtin.Os.brixos
+
+// The most a set holds: what brixOS's kernel takes in one wait; on
+// Linux, enough for every connection a program should have.
+pub const MOST: usize = if BRIX { 64 } else { 1024 }
+const ENTRY: usize = if BRIX { @sizeOf(brix.WaitItem) } else { event.POLL_ENTRY_SIZE }
+
+// (brixOS: a wait takes handles that are open alone, so a place that
+// waits for nothing has no item; where each place's item is stands
+// behind the items.)
+const ROOM: usize = MOST * ENTRY + (if BRIX { MOST } else { 0 })
+const NONE: u8 = 255
+
+pub const Set = struct {
+    allocator: Allocator
+    entries: [*]u8
+    count: usize
+    items: usize
+
+    pub fn clear(self: *Set) -> void {
+        self.*.count = 0
+        self.*.items = 0
+    }
+
+    // One more socket, waited for to be readable or writable (or both;
+    // neither: it has a place and is never ready); its place. (The set
+    // is never given more than MOST.)
+    pub fn add(self: *Set, fd: isize, read: bool, write: bool) -> usize {
+        const at = self.*.count
+        self.*.count += 1
+        if comptime BRIX {
+            self.*.entries[MOST * ENTRY + at] = NONE
+            if !read && !write { return at }
+            const items = itemsOf(self)
+            self.*.entries[MOST * ENTRY + at] = @intCast(u8, self.*.items)
+            const want = (if read { brix.State.READABLE } else { 0 }) | (if write { brix.State.WRITABLE | brix.State.PEER_GONE } else { 0 })
+            items[self.*.items] = brix.WaitItem.{ .handle = @intCast(u32, @bitCast(usize, fd) & 0xffffffff), .want = want, .seen = 0, .reserved = 0 }
+            self.*.items += 1
+            return at
+        }
+        // (An entry of descriptor -1 is passed over; one that asks for
+        // nothing would still be told of a connection that broke.)
+        event.pollSet(self.*.entries, at, if read || write { fd } else { -1 }, (if read { event.POLLIN } else { 0 }) | (if write { event.POLLOUT } else { 0 }))
+        return at
+    }
+
+    // Waits until one of them is ready, for TIMEOUTMS at most (negative:
+    // as long as it takes): how many are. A socket that broke or was
+    // closed by the other side is ready.
+    pub blocking(kernel) fn wait(self: *Set, timeoutMs: isize) -> usize {
+        if comptime BRIX {
+            // (A timeout past the clock's end is none.)
+            const now = brix.clock(brix.Clock.MONOTONIC)
+            const deadline = if timeoutMs < 0 || @bitCast(usize, timeoutMs) > (brix.FOREVER - now) / 1000000 { brix.FOREVER } else { now + @bitCast(usize, timeoutMs) * 1000000 }
+            const items = itemsOf(self)
+            while true {
+                const result = brix.wait(items[0..self.*.items], if timeoutMs == 0 { 0 } else { deadline })
+                if result == -brix.Status.interrupted { continue }
+                if result > 0 { return @bitCast(usize, result) }
+                break
+            }
+            var i: usize = 0
+            while i < self.*.items {
+                items[i].seen = 0
+                i += 1
+            }
+            return 0
+        }
+        const result = unsafe { event.pollRestarting(@intFromPtr(self.*.entries), self.*.count, timeoutMs) }
+        return if result < 0 { 0 } else { @bitCast(usize, result) }
+    }
+
+    // Whether the one at place AT was ready.
+    pub fn ready(self: *const Set, at: usize) -> bool {
+        if comptime BRIX {
+            const place = self.*.entries[MOST * ENTRY + at]
+            if place == NONE { return false }
+            const item = itemsOf(self)[@intCast(usize, place)]
+            return (item.seen & item.want) != 0
+        }
+        return event.pollResult(self.*.entries, at) != 0
+    }
+}
+
+fn itemsOf(set: *const Set) -> [*]brix.WaitItem { return unsafe { @ptrCast([*]brix.WaitItem, set.*.entries) } }
+
+// False without memory.
+pub fn init(set: *Set, allocator: Allocator) -> bool {
+    set.*.allocator = allocator
+    set.*.count = 0
+    set.*.items = 0
+    const memory = allocator.alloc(ROOM, 16)
+    if memory == null { return false }
+    set.*.entries = memory.?
+    return true
+}
+
+pub fn free(set: *Set) -> void { set.*.allocator.free(set.*.entries, ROOM, 16) }
+
+// What ends another thread's wait.
+pub const Wake = struct {
+    // What the set waits for (to be readable).
+    receiver: isize
+    sender: isize
+    // 1 while a wake is on its way: the next one adds nothing.
+    sent: u32
+}
+
+fn sentWord(wake: *Wake) -> @shared(*u32) { unsafe { return @ptrCast(@shared(*u32), &wake.*.sent) } }
+
+// False when the system has none left to give.
+pub fn wakeInit(wake: *Wake) -> bool {
+    wake.*.sent = 0
+    if comptime BRIX {
+        var ends: [2]u32 = [2]u32{ 0, 0 }
+        if brix.streamPairWith(&ends, brix.CLOSE_ON_REPLACE) < 0 { return false }
+        wake.*.receiver = @intCast(isize, ends[0])
+        wake.*.sender = @intCast(isize, ends[1])
+        return true
+    }
+    wake.*.receiver = event.createCounter()
+    wake.*.sender = wake.*.receiver
+    return wake.*.receiver >= 0
+}
+
+pub fn wakeFree(wake: *Wake) -> void {
+    if comptime BRIX {
+        _ = brix.close(@intCast(brix.Handle, wake.*.receiver))
+        _ = brix.close(@intCast(brix.Handle, wake.*.sender))
+        return
+    }
+    _ = std.linux.close(wake.*.receiver)
+}
+
+// The wait ends, or the next one does at once. From any thread.
+pub fn wakeUp(wake: *Wake) -> void {
+    if @atomicRmw(u32, sentWord(wake), xchg, 1, acq_rel) != 0 { return }
+    if comptime BRIX {
+        _ = brix.write(@intCast(brix.Handle, wake.*.sender), "w", brix.STREAM)
+        return
+    }
+    event.addToCounter(wake.*.sender, 1)
+}
+
+// The wait saw it: taken back, before the thread looks at what it was
+// woken for (a wake after this is another one).
+pub fn woken(wake: *Wake) -> void {
+    if comptime BRIX {
+        var byte: [8]u8 = undefined
+        const into: [*]u8 = &byte
+        _ = brix.read(@intCast(brix.Handle, wake.*.receiver), into[0..8], brix.STREAM)
+    } else {
+        _ = event.readCounter(wake.*.receiver)
+    }
+    @atomicStore(u32, sentWord(wake), 0, release)
+}

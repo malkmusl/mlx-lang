@@ -26,6 +26,7 @@
 // cannot be made unsignalled again.
 const std = @import("std")
 const vk = @import("std.vulkan")
+const sync = @import("std.sync.word")
 const gpucard = @import("std.gpucard")
 const device = @import("./device.mlx")
 const commands = @import("./commands.mlx")
@@ -123,8 +124,10 @@ pub fn buildPreamble(owner: *DeviceObject) -> bool {
 // PRIM_FILTER_CNTL (not in gfx8.json): both are the clear state's then,
 // and neither matters without tessellation or primitives that small
 // (the study's 12.3).
+// (Written through two globals: one device's at a time.)
 var words: [*]u32 = undefined // (per run)
 var at: usize = 0 // (per run)
+var building: @shared(u32) = 0
 
 fn word(value: u32) -> void {
     words[at] = value
@@ -168,6 +171,7 @@ pub const PRIM_FILTER: u32 = 0xC0000000
 
 pub fn buildGraphicsPreamble(owner: *DeviceObject) -> bool {
     if !device.ownBlock(owner, device.PAGE, gpucard.Access.READ | gpucard.Access.EXECUTE, false, &owner.*.graphicsPreamble) { return false }
+    sync.lockWord(&building)
     words = unsafe { @ptrFromInt([*]u32, owner.*.graphicsPreamble.bytes) }
     at = 0
     word(packets.header(gp.PKT3_CONTEXT_CONTROL, 1, false))
@@ -203,6 +207,9 @@ pub fn buildGraphicsPreamble(owner: *DeviceObject) -> bool {
     contextOne(gp.PA_SU_VTX_CNTL, VTX_CNTL)
     contextOne(gp.PA_CL_VTE_CNTL, VTE_CNTL)
     contextOne(gp.PA_SU_PRIM_FILTER_CNTL, PRIM_FILTER)
+    contextOne(gp.PA_SC_MODE_CNTL_1, gp.MODE_1)
+    contextOne(gp.DB_EQAA, gp.EQAA)
+    contextOne(gp.DB_COUNT_CONTROL, gp.DB_COUNT_CONTROL__ZPASS_INCREMENT_DISABLE)
     contextOne(gp.PA_SU_LINE_STIPPLE_SCALE, gp.LINE_STIPPLE_SCALE)
     uconfigOne(gp.PA_SU_LINE_STIPPLE_VALUE, 0)
     uconfigOne(gp.PA_SC_LINE_STIPPLE_STATE, 0)
@@ -235,6 +242,7 @@ pub fn buildGraphicsPreamble(owner: *DeviceObject) -> bool {
     eventOne(gp.PIPELINESTAT_START, gp.EVENT_INDEX_OTHER)
     while at % packets.PAD_WORDS != 0 { word(packets.NOP_PAD) }
     owner.*.graphicsPreambleWords = at
+    sync.unlockWord(&building)
     return true
 }
 
@@ -316,39 +324,54 @@ fn waitHandles(owner: *DeviceObject, items: [*]WaitItem, count: usize, all: bool
     return vk.Result.success
 }
 
+// More fences than one of the kernel's waits takes go a part after the
+// other, all of them each part with the whole time (a longer wait than asked
+// for, never a fence called done that was not waited for); any of them: the
+// first part's time, the others as they stand then.
 pub fn waitForFences(handle: vk.Device, count: u32, fences: ?[*]const vk.Fence, waitAll: vk.Bool32, timeout: u64) -> vk.Result {
     const owner = device.deviceOf(handle)
     const all = waitAll != vk.FALSE
-    var items: [64]WaitItem = undefined
-    var waited: usize = 0
-    var done: usize = 0
+    const total = @intCast(usize, count)
+    var items: [MOST_WAITED]WaitItem = undefined
     var never = false
+    var late = false
     var k: usize = 0
-    while k < @intCast(usize, count) {
-        const fence = fenceOf(fences.?[k])
-        if fence.*.signalled {
-            done += 1
-        } else if fence.*.submitted && waited < MOST_WAITED {
-            items[waited] = WaitItem.{ .handle = fence.*.handle, .want = State.READABLE | State.PEER_GONE, .seen = 0, .reserved = 0 }
-            waited += 1
-        } else {
-            never = true
+    if !all {
+        while k < total {
+            if fenceOf(fences.?[k]).*.signalled { return vk.Result.success }
+            k += 1
         }
-        k += 1
     }
-    if !all && done > 0 { return vk.Result.success }
-    if waited > 0 {
-        const result = waitHandles(owner, &items, waited, all, timeout)
-        if result != vk.Result.success { return result }
-        if !all { return vk.Result.success }
+    var next: usize = 0
+    while next < total {
+        const first = next
+        var waited: usize = 0
+        while next < total && waited < MOST_WAITED {
+            const fence = fenceOf(fences.?[next])
+            if !fence.*.signalled && fence.*.submitted {
+                items[waited] = WaitItem.{ .handle = fence.*.handle, .want = State.READABLE | State.PEER_GONE, .seen = 0, .reserved = 0 }
+                waited += 1
+            } else if !fence.*.signalled {
+                never = true
+            }
+            next += 1
+        }
+        if waited == 0 { continue }
+        const result = waitHandles(owner, &items, waited, all, if late { 0 } else { timeout })
+        if result == vk.Result.timeout && !all {
+            late = true
+            continue
+        }
+        if result != vk.Result.success || !all { return result }
         // The fences waited for are signalled from now on.
-        k = 0
-        while k < @intCast(usize, count) {
+        k = first
+        while k < next {
             const fence = fenceOf(fences.?[k])
             if fence.*.submitted { fence.*.signalled = true }
             k += 1
         }
     }
+    if late { return vk.Result.timeout }
     if never {
         // A fence nothing will signal: the wait lasts its time.
         if timeout != 0 { _ = device.cardWait(0, 0, timeout) }
@@ -381,9 +404,19 @@ pub fn getFenceHandle(handle: vk.Device, given: vk.Fence, into: *u32) -> vk.Resu
 // Submits
 
 const MOST_STREAMS: usize = 64
-// How often a submit the kernel answers busy is asked (the kernel waits
-// 50 ms for room each time: five seconds in all).
-pub const BUSY_TRIES: usize = 100
+// How many words its streams may have together: the kernel runs its copy
+// of them, which has COPY_BYTES of room with the kernel's own words in
+// front, and ends on eight words (kernel/gpu_work.mlx; test 518 holds
+// this against it).
+pub const MOST_SUBMIT_WORDS: usize = 0x40000 - 144 - 7
+// How often a submit the kernel answers busy is asked, and how long the
+// thread sleeps between two of them: half a millisecond, then twice as
+// long each time up to 16 ms, five seconds in all. (The kernel itself
+// waits for room a millisecond at the most, with every processor's calls
+// held up behind it: the waiting is the program's to do.)
+pub const BUSY_TRIES: usize = 320
+const FIRST_NAP_NS: u64 = 500000
+const MOST_NAP_NS: u64 = 16000000
 
 pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo, given: vk.Fence) -> vk.Result {
     const queueObject: *device.QueueObject = unsafe { @ptrFromInt(*device.QueueObject, queue) }
@@ -399,16 +432,27 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
         streams[0] = gpucard.Stream.{ .engine = gpucard.Engine.COMPUTE, .flags = 0, .address = owner.*.preamble.address, .words = @intCast(u64, owner.*.preambleWords) }
     }
     var n: usize = 1
+    var words = @intCast(usize, streams[0].words)
     var k: usize = 0
     while k < @intCast(usize, count) {
         const submit = &submits.?[k]
         var b: usize = 0
         while b < @intCast(usize, submit.*.commandBufferCount) {
             const cb = commands.bufferOf(submit.*.pCommandBuffers.?[b])
-            if n + cb.*.current + 1 > MOST_STREAMS { return vk.Result.errorOutOfHostMemory }
+            // More than one of the kernel's submits takes: what stands
+            // there so far is given first, by itself (a command buffer
+            // takes no state from the one before it).
+            const its = commands.wordsOf(cb)
+            if n > 1 && (n + cb.*.current + 1 > MOST_STREAMS || words + its > MOST_SUBMIT_WORDS) {
+                const early = give(owner, &streams, n, owner.*.ownFence)
+                if early != vk.Result.success { return early }
+                n = 1
+                words = @intCast(usize, streams[0].words)
+            }
             // (a command buffer of the other family: not on this ring)
             if cb.*.graphics != graphics { return vk.Result.errorUnknown }
             n += commands.streamsOf(submit.*.pCommandBuffers.?[b], &streams, n)
+            words += its
             b += 1
         }
         k += 1
@@ -422,20 +466,31 @@ pub fn queueSubmit(queue: vk.Queue, count: u32, submits: ?[*]const vk.SubmitInfo
     }
     // (A submit without command buffers still signals its fence: the
     // preamble alone is run.)
+    const result = give(owner, &streams, n, fenceHandle)
+    if result != vk.Result.success && given != 0 { fenceOf(given).*.submitted = false }
+    return result
+}
+
+// `n` streams given to the card, `fenceHandle` signalled when they are run.
+fn give(owner: *DeviceObject, streams: *const [64]gpucard.Stream, n: usize, fenceHandle: u32) -> vk.Result {
     // busy is the card not having run enough of the earlier work to take
     // more (the context's own, or with other programs' the whole
-    // ring's): the kernel waited a little while for room before it said
-    // so, and the submit is asked again, BUSY_TRIES times at the most (a
-    // few seconds, as long as a frame is waited for), before it fails.
-    var sequence = device.cardSubmit(owner.*.context, @intFromPtr(&streams), n, fenceHandle)
+    // ring's): the thread sleeps, and the submit is asked again,
+    // BUSY_TRIES times at the most (a few seconds, as long as a frame is
+    // waited for), before it fails.
+    var sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
     var tries: usize = 1
+    var nap = FIRST_NAP_NS
+    var none = WaitItem.{ .handle = 0, .want = 0, .seen = 0, .reserved = 0 }
     while sequence == -device.BUSY && tries < BUSY_TRIES {
-        sequence = device.cardSubmit(owner.*.context, @intFromPtr(&streams), n, fenceHandle)
+        // (A wait on nothing is a sleep.)
+        _ = device.cardWait(@intFromPtr(&none), 0, nap)
+        if nap < MOST_NAP_NS { nap *= 2 }
+        sequence = device.cardSubmit(owner.*.context, @intFromPtr(streams), n, fenceHandle)
         tries += 1
     }
     if sequence < 0 {
         if sequence == -device.PEER_GONE { owner.*.lost = true }
-        if given != 0 { fenceOf(given).*.submitted = false }
         // denied: the display's picture the device imported was taken
         // away (std.gpu.picture); nothing was run, the device is not
         // lost, and its submits run again once that memory is freed.

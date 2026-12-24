@@ -2,7 +2,8 @@
 // 16-byte tags, the AEAD of TLS's AES suites, on std.aes's constant-time
 // cipher. GHASH multiplies in GF(2^128) with integer multiplications
 // whose carries are kept apart by holes in the operands (BearSSL's
-// ghash_ctmul64): no table, no branch on the data.
+// ghash_ctmul64): no table, no branch on the data. On a processor with
+// AES's instructions and the carry-less product both are in those.
 //
 //     var aead: gcm.Gcm = undefined
 //     gcm.init(&aead, key, 16)                       // 16, 24 or 32 bytes
@@ -23,7 +24,12 @@
 
 const std = @import("std")
 const aes = @import("../aes.mlx")
+const instructions = @import("./x86_64/aes.mlx")
+const machine = @import("./machine.mlx")
 
+// (Its size matters: see std.crypto.bignum on locals of a kilobyte. So
+// H's powers, for the processor's instructions, are in the cipher's keys'
+// room, aes.SPARE.)
 pub const Gcm = struct {
     cipher: aes.Aes
     // H = E(K, 0^128), as GHASH reads it (two big-endian words).
@@ -41,12 +47,15 @@ fn readBig(bytes: [*]const u8, at: usize) -> u64 {
     return value
 }
 
+// (Twice or four times for every sealed message, however short: the bytes
+// change places in one word, not one by one.)
 fn writeBig(bytes: [*]u8, at: usize, value: u64) -> void {
-    var index: usize = 0
-    while index < 8 {
-        bytes[at + index] = @intCast(u8, (value >> (56 - 8 * index)) & 255)
-        index += 1
-    }
+    const bytesOdd: u64 = 0x00FF00FF00FF00FF
+    const pairsOdd: u64 = 0x0000FFFF0000FFFF
+    var turned = ((value >> 8) & bytesOdd) | ((value & bytesOdd) << 8)
+    turned = ((turned >> 16) & pairsOdd) | ((turned & pairsOdd) << 16)
+    turned = (turned >> 32) | (turned << 32)
+    unsafe { @ptrCast(*u64, bytes + at).* = turned }
 }
 
 // The carry-less product of x and y, its low 64 bits, from four integer
@@ -92,6 +101,16 @@ pub const Ghash = struct {
 // Y = (Y ^ block) * H for each 16 bytes of `data`, the last block padded
 // with zeroes.
 pub fn ghash(aead: *Gcm, state: *Ghash, data: [*]const u8, length: usize) -> void {
+    if aead.*.cipher.native {
+        var near: Near = undefined
+        near.state[0] = state.*.y0
+        near.state[1] = state.*.y1
+        hashNear(aead, &near, data, length)
+        state.*.y0 = near.state[0]
+        state.*.y1 = near.state[1]
+        leave(&near)
+        return
+    }
     const h1 = aead.*.high
     const h0 = aead.*.low
     const h0r = reverse64(h0)
@@ -162,6 +181,7 @@ pub fn init(aead: *Gcm, key: [*]const u8, length: usize) -> bool {
     aes.aesEncrypt(&aead.*.cipher, block)
     aead.*.high = readBig(block, 0)
     aead.*.low = readBig(block, 8)
+    if aead.*.cipher.native { powersOf(aead) }
     return true
 }
 
@@ -171,12 +191,151 @@ pub fn finish(aead: *Gcm) -> void {
     aead.*.low = 0
 }
 
-// The counter mode from counter block `first` on: `length` bytes of
-// `input` XORed with E(K, nonce | counter) into `out`.
-fn counterMode(aead: *Gcm, nonce: [*]const u8, first: u64, input: [*]const u8, length: usize, out: [*]u8) -> void {
+// ---------------------------------------------------------------------------
+// With AES's instructions and the carry-less product
+// (std/src/crypto/x86_64/aes.mlx), on whole blocks where the caller has
+// them and on a copy of what is left. A number of GHASH has its low word
+// first.
+
+const Near = struct {
+    // GHASH's state.
+    state: [2]u64
+    // The counter block, and the tag's mask.
+    counter: [2]u64
+    mask: [2]u64
+    // A block that is not where it could be worked on.
+    part: [2]u64
+}
+
+// So much is encrypted and then hashed at a time (whole blocks): the hash
+// finds it near.
+const PIECE: usize = 8192
+
+// H to H^8, each times x (x86_64/aes.mlx says why), beside the cipher's
+// keys.
+fn powersOf(aead: *Gcm) -> void {
+    if comptime machine.X86_64 {
+        const over = 0 -% (aead.*.high >> 63)
+        var first: [2]u64 = [2]u64{ (aead.*.low << 1) ^ (over & 1), ((aead.*.high << 1) | (aead.*.low >> 63)) ^ (over & 13979173243358019584) }
+        var last: [2]u64 = [2]u64{ first[0], first[1] }
+        const powers: [*]u64 = &aead.*.cipher.keys
+        var power: usize = 0
+        while power < 8 {
+            if power > 0 { instructions.ghashPower(&last, &last, &first) }
+            powers[aes.SPARE + power * 2] = last[0]
+            powers[aes.SPARE + power * 2 + 1] = last[1]
+            power += 1
+        }
+        machine.wipe(unsafe { @ptrCast([*]u8, &first) }, 16)
+        machine.wipe(unsafe { @ptrCast([*]u8, &last) }, 16)
+    }
+}
+
+// (A pointer to a part of it is made where it is used: one a function
+// returned would put the whole into the aggregate arena.)
+
+// What it held goes.
+fn leave(near: *Near) -> void { machine.wipe(unsafe { @ptrCast([*]u8, near) }, @sizeOf(Near)) }
+
+fn hashBlocks(aead: *Gcm, near: *Near, data: [*]const u8, blocks: usize) -> void {
+    if comptime machine.X86_64 {
+        const keys: [*]const u64 = &aead.*.cipher.keys
+        instructions.ghashBlocks(&near.*.state, keys + aes.SPARE, data, blocks)
+    }
+}
+
+// GHASH over `data`, zeroes after it up to a whole block.
+fn hashNear(aead: *Gcm, near: *Near, data: [*]const u8, length: usize) -> void {
+    const rest = length % 16
+    const whole = length - rest
+    if whole > 0 { hashBlocks(aead, near, data, whole / 16) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        near.*.part = [2]u64{ 0, 0 }
+        machine.load(&near.*.part, data + whole, rest)
+        hashBlocks(aead, near, part, 1)
+    }
+}
+
+fn countBlocks(aead: *Gcm, near: *Near, input: [*]const u8, blocks: usize, out: [*]u8) -> void {
+    if comptime machine.X86_64 { instructions.aesCounter(input, out, blocks, &aead.*.cipher.keys, aead.*.cipher.rounds, &near.*.counter) }
+}
+
+// `input` XORed with the counter's stream; a rest below a block ends it.
+fn countNear(aead: *Gcm, near: *Near, input: [*]const u8, length: usize, out: [*]u8) -> void {
+    const rest = length % 16
+    const whole = length - rest
+    if whole > 0 { countBlocks(aead, near, input, whole / 16, out) }
+    if rest > 0 {
+        const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+        machine.load(&near.*.part, input + whole, rest)
+        countBlocks(aead, near, part, 1, part)
+        machine.store(out + whole, &near.*.part, rest)
+    }
+}
+
+// GHASH's state at 0; the counter block J0 and its encryption, the tag's
+// mask: the counter stands at the text's first block then.
+fn enter(aead: *Gcm, near: *Near, j0: [*]const u8) -> void {
+    near.*.state = [2]u64{ 0, 0 }
+    near.*.part = [2]u64{ 0, 0 }
+    near.*.mask = [2]u64{ 0, 0 }
+    machine.load(&near.*.counter, j0, 16)
+    const mask = unsafe { @ptrCast([*]u8, &near.*.mask) }
+    countBlocks(aead, near, mask, 1, mask)
+}
+
+// The lengths into GHASH, and the tag.
+fn closeNear(aead: *Gcm, near: *Near, aadLength: usize, length: usize, tag: [*]u8) -> void {
+    const part = unsafe { @ptrCast([*]u8, &near.*.part) }
+    writeBig(part, 0, @intCast(u64, aadLength) * 8)
+    writeBig(part, 8, @intCast(u64, length) * 8)
+    hashBlocks(aead, near, part, 1)
+    writeBig(part, 0, near.*.state[1])
+    writeBig(part, 8, near.*.state[0])
+    near.*.part[0] = near.*.part[0] ^ near.*.mask[0]
+    near.*.part[1] = near.*.part[1] ^ near.*.mask[1]
+    machine.store(tag, &near.*.part, 16)
+}
+
+fn sealNear(aead: *Gcm, j0: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
+    var near: Near = undefined
+    enter(aead, &near, j0)
+    hashNear(aead, &near, aad.pointer, aad.length)
+    var at: usize = 0
+    while at < length {
+        const taken = if length - at > PIECE { PIECE } else { length - at }
+        countNear(aead, &near, plain + at, taken, out + at)
+        hashNear(aead, &near, out + at, taken)
+        at += taken
+    }
+    closeNear(aead, &near, aad.length, length, tag)
+    leave(&near)
+}
+
+// The tag is made and compared first.
+fn openNear(aead: *Gcm, j0: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, tagLength: usize, out: [*]u8) -> bool {
+    var near: Near = undefined
+    enter(aead, &near, j0)
+    hashNear(aead, &near, aad.pointer, aad.length)
+    hashNear(aead, &near, sealed, length)
+    var computed: [16]u8 = undefined
+    closeNear(aead, &near, aad.length, length, &computed)
+    const good = same(&computed, tag, tagLength)
+    if good { countNear(aead, &near, sealed, length, out) }
+    leave(&near)
+    return good
+}
+
+// ---------------------------------------------------------------------------
+// The mode on std.aes's cipher, whichever that is.
+
+// The counter mode from the counter block after J0 on: `length` bytes of
+// `input` XORed with E(K, counter) into `out`.
+fn counterMode(aead: *Gcm, j0: [*]const u8, input: [*]const u8, length: usize, out: [*]u8) -> void {
     var stream: [64]u8 = undefined
     const keystream: [*]u8 = &stream
-    var counter = first
+    var counter = counterAfter(j0)
     var at: usize = 0
     while at < length {
         var blocks = (length - at + 15) / 16
@@ -185,7 +344,7 @@ fn counterMode(aead: *Gcm, nonce: [*]const u8, first: u64, input: [*]const u8, l
         while block < blocks {
             var index: usize = 0
             while index < 12 {
-                stream[block * 16 + index] = nonce[index]
+                stream[block * 16 + index] = j0[index]
                 index += 1
             }
             stream[block * 16 + 12] = @intCast(u8, (counter >> 24) & 255)
@@ -211,23 +370,7 @@ fn counterMode(aead: *Gcm, nonce: [*]const u8, first: u64, input: [*]const u8, l
 }
 
 // The tag of `aad` and the ciphertext: GHASH of both and their lengths in
-// bits, XORed with E(K, nonce | 1).
-fn tagOf(aead: *Gcm, nonce: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]u8) -> void {
-    var first: [16]u8 = undefined
-    const j0: [*]u8 = &first
-    var index: usize = 0
-    while index < 12 {
-        first[index] = nonce[index]
-        index += 1
-    }
-    first[12] = 0
-    first[13] = 0
-    first[14] = 0
-    first[15] = 1
-    tagFrom(aead, j0, aad, sealed, length, tag)
-}
-
-// The same with the pre-counter block J0 as it is (16 bytes).
+// bits, XORed with E(K, J0).
 fn tagFrom(aead: *Gcm, j0: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]u8) -> void {
     var state = Ghash.{ .y1 = 0, .y0 = 0 }
     ghash(aead, &state, aad.pointer, aad.length)
@@ -254,43 +397,71 @@ fn tagFrom(aead: *Gcm, j0: [*]const u8, aad: []const u8, sealed: [*]const u8, le
     }
 }
 
+fn same(a: [*]const u8, b: [*]const u8, length: usize) -> bool {
+    var difference: u64 = 0
+    var index: usize = 0
+    while index < length {
+        difference = difference | @intCast(u64, a[index] ^ b[index])
+        index += 1
+    }
+    return difference == 0
+}
+
+fn sealFrom(aead: *Gcm, j0: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
+    if aead.*.cipher.native {
+        sealNear(aead, j0, aad, plain, length, out, tag)
+        return
+    }
+    counterMode(aead, j0, plain, length, out)
+    tagFrom(aead, j0, aad, out, length, tag)
+}
+
+fn openFrom(aead: *Gcm, j0: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, tagLength: usize, out: [*]u8) -> bool {
+    if aead.*.cipher.native { return openNear(aead, j0, aad, sealed, length, tag, tagLength, out) }
+    var computed: [16]u8 = undefined
+    const mine: [*]u8 = &computed
+    tagFrom(aead, j0, aad, sealed, length, mine)
+    if !same(mine, tag, tagLength) { return false }
+    counterMode(aead, j0, sealed, length, out)
+    return true
+}
+
 // Encrypts `length` bytes of `plain` into `out` and writes the 16-byte
 // tag of them and `aad`.
 pub fn seal(aead: *Gcm, nonce: [*]const u8, aad: []const u8, plain: [*]const u8, length: usize, out: [*]u8, tag: [*]u8) -> void {
-    counterMode(aead, nonce, 2, plain, length, out)
-    tagOf(aead, nonce, aad, out, length, tag)
+    var first: [16]u8 = undefined
+    const j0: [*]u8 = &first
+    afterNonce(nonce, j0)
+    sealFrom(aead, j0, aad, plain, length, out, tag)
 }
 
 // Decrypts `length` bytes of `sealed` into `out` when `tag` is theirs
 // and `aad`'s; false (and `out` untouched) when it is not.
 pub fn open(aead: *Gcm, nonce: [*]const u8, aad: []const u8, sealed: [*]const u8, length: usize, tag: [*]const u8, out: [*]u8) -> bool {
-    var computed: [16]u8 = undefined
-    const mine: [*]u8 = &computed
-    tagOf(aead, nonce, aad, sealed, length, mine)
-    var difference: u64 = 0
+    var first: [16]u8 = undefined
+    const j0: [*]u8 = &first
+    afterNonce(nonce, j0)
+    return openFrom(aead, j0, aad, sealed, length, tag, 16, out)
+}
+
+// J0 for a nonce of 12 bytes: nonce | 0^31 | 1.
+fn afterNonce(nonce: [*]const u8, j0: [*]u8) -> void {
     var index: usize = 0
-    while index < 16 {
-        difference = difference | @intCast(u64, computed[index] ^ tag[index])
+    while index < 12 {
+        j0[index] = nonce[index]
         index += 1
     }
-    if difference != 0 { return false }
-    counterMode(aead, nonce, 2, sealed, length, out)
-    return true
+    j0[12] = 0
+    j0[13] = 0
+    j0[14] = 0
+    j0[15] = 1
 }
 
 // J0 for an IV of `iv.length` bytes (at least 1): IV | 0^31 | 1 for 12
 // bytes, else GHASH(IV, padded | 0^64 | the IV's length in bits).
 fn preCounter(aead: *Gcm, iv: []const u8, j0: [*]u8) -> void {
     if iv.length == 12 {
-        var index: usize = 0
-        while index < 12 {
-            j0[index] = iv.pointer[index]
-            index += 1
-        }
-        j0[12] = 0
-        j0[13] = 0
-        j0[14] = 0
-        j0[15] = 1
+        afterNonce(iv.pointer, j0)
         return
     }
     var state = Ghash.{ .y1 = 0, .y0 = 0 }
@@ -316,10 +487,9 @@ pub fn sealIv(aead: *Gcm, iv: []const u8, aad: []const u8, plain: [*]const u8, l
     var first: [16]u8 = undefined
     const j0: [*]u8 = &first
     preCounter(aead, iv, j0)
-    counterMode(aead, j0, counterAfter(j0), plain, length, out)
     var full: [16]u8 = undefined
     const computed: [*]u8 = &full
-    tagFrom(aead, j0, aad, out, length, computed)
+    sealFrom(aead, j0, aad, plain, length, out, computed)
     var index: usize = 0
     while index < tagLength {
         tag[index] = full[index]
@@ -336,16 +506,5 @@ pub fn openIv(aead: *Gcm, iv: []const u8, aad: []const u8, sealed: [*]const u8, 
     var first: [16]u8 = undefined
     const j0: [*]u8 = &first
     preCounter(aead, iv, j0)
-    var full: [16]u8 = undefined
-    const computed: [*]u8 = &full
-    tagFrom(aead, j0, aad, sealed, length, computed)
-    var difference: u64 = 0
-    var index: usize = 0
-    while index < tagLength {
-        difference = difference | @intCast(u64, full[index] ^ tag[index])
-        index += 1
-    }
-    if difference != 0 { return false }
-    counterMode(aead, j0, counterAfter(j0), sealed, length, out)
-    return true
+    return openFrom(aead, j0, aad, sealed, length, tag, tagLength, out)
 }

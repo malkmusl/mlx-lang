@@ -15,7 +15,15 @@
 // org.mlx.Notifications on the same object has List() (shared/notices.mlx's
 // SIGNATURE) and says Changed() whenever the list or Do Not Disturb
 // changes; the bar calls SetDoNotDisturb(b), Dismiss(u) (from the list),
-// ClearHistory(), and MarkRead() when it is looked at.
+// ClearHistory(), and MarkRead() when it is looked at. That interface is
+// the top bar's alone: the list is every program's notifications (message
+// previews, sign-in codes), and clearing it or switching the bubbles off
+// acts for the user. The bus says whether the caller is the bar
+// (MLXIPC's permission notifications.manage, which only the system's own
+// program horizon has: shared/callers.mlx); anybody else gets
+// AccessDenied. A notification is closed (CloseNotification) and
+// replaced (Notify's replaces_id) by the connection that made it, and by
+// the bar.
 //
 //   beacon [--verbose]
 //
@@ -30,6 +38,7 @@ const text_module = @import("std.ui.text")
 const panel_module = @import("std.ui.wayland.panel")
 const apps_module = @import("../shared/apps.mlx")
 const notices_module = @import("../shared/notices.mlx")
+const callers_module = @import("../shared/callers.mlx")
 const symbols = @import("../shared/symbols.mlx")
 const anim = @import("../shared/anim.mlx")
 const palette = @import("../shared/palette.mlx")
@@ -37,6 +46,7 @@ const appearance = @import("std.ui.appearance")
 const clock = @import("../shared/clock.mlx")
 const timezone = @import("std.timezone")
 const crash = @import("std.crash")
+const fate = @import("./fate.mlx")
 
 const Canvas = canvas_module.Canvas
 const Panel = panel_module.Panel
@@ -68,7 +78,7 @@ const CLOSE: i32 = 22
 // How long a bubble stays by default, comes and goes (milliseconds).
 const TIMEOUT: usize = 5000
 const COME: usize = 260
-const GO: usize = 200
+const GO: usize = fate.GO
 const MOVE: usize = 240
 
 // Why a notification closed (NotificationClosed's reason).
@@ -114,9 +124,24 @@ const Bubble = struct {
     height: i32
 }
 
+// Who made a notification: the newest MADE ids with their connections.
+const MADE: usize = 64
+const MAKER: usize = 48
+const PERMISSION: []const u8 = "notifications.manage"
+// (On a bus that is not MLXIPC the caller's program is judged here: the
+// top bar beside this program.)
+const MANAGERS: []const u8 = "horizon "
+const DENIED: []const u8 = "org.freedesktop.DBus.Error.AccessDenied"
+
 const Daemon = struct {
     panel: Panel
     client: dbus.Client
+    // Who may call org.mlx.Notifications, and who made which id.
+    callers: callers_module.Callers
+    madeIds: [MADE]u32
+    makers: [MADE][MAKER]u8
+    makerLengths: [MADE]usize
+    madeNext: usize
     environment: [*][*]const u8
     allocator: std.allocator.Allocator
     verbose: bool
@@ -446,7 +471,9 @@ fn loadIcon(daemon: *Daemon, bubble: *Bubble, icon: []const u8, entry: []const u
         apps_module.pathClear(&path)
         apps_module.pathAdd(&path, icon)
         var loaded: png.Image = undefined
-        if png.loadFile(&loaded, apps_module.pathEnd(&path), daemon.*.allocator) == png.Status.ok {
+        // Any bus client names this path: read only a regular file of
+        // icon size (never /dev/zero, a pipe or gigabytes).
+        if png.loadFileLimited(&loaded, apps_module.pathEnd(&path), png.ICON_FILE_LIMIT, daemon.*.allocator) == png.Status.ok {
             var scaled: png.Image = undefined
             const status = png.scale(&scaled, &loaded, @intCast(usize, ICON), @intCast(usize, ICON), daemon.*.allocator)
             png.deinit(&loaded)
@@ -516,6 +543,49 @@ fn loadImageData(daemon: *Daemon, bubble: *Bubble, reading: *dbus.Reader) -> voi
     }
 }
 
+fn callersOf(daemon: *Daemon) -> *callers_module.Callers {
+    unsafe { return @ptrCast(*callers_module.Callers, &daemon.*.callers) }
+}
+
+// The connection `sender` made the notification `id`.
+fn madeBy(daemon: *Daemon, id: u32, sender: []const u8) -> void {
+    const slot = daemon.*.madeNext % MADE
+    daemon.*.madeNext += 1
+    daemon.*.madeIds[slot] = id
+    const bytes: [*]u8 = &daemon.*.makers[slot]
+    daemon.*.makerLengths[slot] = std.text.append(bytes, 0, MAKER, sender)
+}
+
+// Whether `sender` made `id` (an id nobody is remembered for is nobody's).
+fn isMaker(daemon: *Daemon, id: u32, sender: []const u8) -> bool {
+    if id == 0 || sender.length == 0 { return false }
+    var slot: usize = 0
+    while slot < MADE {
+        const bytes: [*]const u8 = &daemon.*.makers[slot]
+        if daemon.*.madeIds[slot] == id { return std.text.same(bytes[0..daemon.*.makerLengths[slot]], sender) }
+        slot += 1
+    }
+    return false
+}
+
+fn denied(daemon: *Daemon, request: *const dbus.Header, text: []const u8) -> void {
+    var writing: dbus.Writer = undefined
+    dbus.begin(&writing, daemon.*.out, SIZE, false)
+    dbus.putString(&writing, text)
+    var header = dbus.newHeader(dbus.ERROR, 0)
+    header.replySerial = request.*.serial
+    header.hasReplySerial = true
+    header.destination = request.*.sender
+    header.errorName = DENIED
+    header.signature = "s"
+    _ = dbus.send(clientOf(daemon), &header, daemon.*.out, writing.length, noDescriptors(), 0)
+    say(daemon, "notifyd: refused ")
+    say(daemon, request.*.member)
+    say(daemon, " from ")
+    say(daemon, request.*.sender)
+    say(daemon, "\n")
+}
+
 // Notify(app_name, replaces_id, app_icon, summary, body, actions, hints,
 // expire_timeout) -> id.
 fn notify(daemon: *Daemon, request: *const dbus.Header) -> void {
@@ -526,13 +596,15 @@ fn notify(daemon: *Daemon, request: *const dbus.Header) -> void {
     const icon = dbus.readString(&reading)
     const summary = dbus.readString(&reading)
     const body = dbus.readString(&reading)
-    // A replaced one keeps its id and its place.
+    // A replaced one keeps its id and its place; a program replaces only
+    // what it made itself (another's id gets a notification of its own).
     var id = replaces
     var slot = if replaces != 0 { bubbleOf(daemon, replaces) } else { MAX }
-    if replaces == 0 || (slot == MAX && notices_module.find(noticesOf(daemon), replaces) == noticesOf(daemon).*.count) {
+    if replaces == 0 || !isMaker(daemon, replaces, request.*.sender) || (slot == MAX && notices_module.find(noticesOf(daemon), replaces) == noticesOf(daemon).*.count) {
         id = daemon.*.nextId
         daemon.*.nextId += 1
         slot = MAX
+        madeBy(daemon, id, request.*.sender)
     }
     const fresh = slot == MAX
     if fresh { slot = freeSlot(daemon) }
@@ -682,12 +754,21 @@ fn called(daemon: *Daemon, request: *const dbus.Header) -> void {
     }
     if apps_module.sameText(member, "CloseNotification") {
         const id = dbus.readU32(&reading)
+        // Its maker's to close, and the bar's.
+        if !isMaker(daemon, id, request.*.sender) && !callers_module.may(callersOf(daemon), request.*.sender) {
+            denied(daemon, request, "a notification is closed by the program that made it")
+            return
+        }
         replyEmpty(daemon, request)
         const index = bubbleOf(daemon, id)
         if index < MAX { dismiss(daemon, index, CLOSED_CALLED) } else { signalClosed(daemon, id, CLOSED_CALLED) }
         return
     }
     if apps_module.sameText(interface, OWN) {
+        if !callers_module.may(callersOf(daemon), request.*.sender) {
+            denied(daemon, request, "the kept notifications are the top bar's to read and to change (notifications.manage)")
+            return
+        }
         const notices = noticesOf(daemon)
         if apps_module.sameText(member, "SetDoNotDisturb") {
             notices.*.dnd = dbus.readBool(&reading)
@@ -995,11 +1076,12 @@ fn tick(daemon: *Daemon) -> void {
     while index < MAX {
         const bubble = bubbleAt(daemon, index)
         if bubble.*.used {
-            if !bubble.*.going && bubble.*.expireAt != 0 && now >= bubble.*.expireAt {
+            const next = fate.of(bubble.*.going, bubble.*.goneAt, bubble.*.expireAt, now)
+            if next == fate.Fate.expired {
                 // Not while the pointer rests on it.
                 if daemon.*.hover == index { bubble.*.expireAt = now + 1500 } else { dismiss(daemon, index, CLOSED_EXPIRED) }
             }
-            if bubble.*.going && now - bubble.*.goneAt >= GO { drop(daemon, index) }
+            if next == fate.Fate.gone { drop(daemon, index) }
         }
         if bubble.*.used {
             left += 1
@@ -1070,6 +1152,14 @@ pub fn main(arguments: [][*]const u8) -> !void {
     _ = text_module.loadText(textOf(daemon), 13, allocator)
     _ = text_module.loadText(boldOf(daemon), 14, allocator)
     _ = text_module.loadText(smallOf(daemon), 12, allocator)
+    callers_module.init(callersOf(daemon), allocator, environment, PERMISSION, MANAGERS)
+    daemon.*.madeNext = 0
+    var made: usize = 0
+    while made < MADE {
+        daemon.*.madeIds[made] = 0
+        daemon.*.makerLengths[made] = 0
+        made += 1
+    }
     const client = clientOf(daemon)
     if !dbus.connectSession(client, allocator, environment) { return fail(Failure.NoBus) }
     // RequestName(NAME, DO_NOT_QUEUE).

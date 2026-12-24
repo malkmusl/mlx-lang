@@ -8,6 +8,15 @@
 # and puts it in boot protocol -- a full control-transfer path -- so each
 # shows up as /devices/keyboard or /devices/mouse.
 #
+# The mouse is read by its report descriptor, and /devices/mouse gives
+# the kernel's records (std.os.brix's PointerRecord: sixteen bytes, the
+# buttons held, the movement in screen sense, the wheel and the wheel
+# sideways in 120ths of a notch), whichever mouse spoke: the USB mouse's
+# movements, its wheel and the two buttons at its side in the first run;
+# in the second, which has no USB mouse, the PS/2 mouse's (the i8042's,
+# asked for its wheel by the IntelliMouse knock: id 4), with the wheel
+# sideways too, which QEMU's USB mouse does not have.
+#
 # Then what happens while the system runs: the controller's interrupt
 # comes as a message (MSI-X here) and a key typed on the USB keyboard is
 # read from /devices/keyboard; a hub is plugged in, a second keyboard
@@ -72,6 +81,46 @@ for command in sys.argv[2:]:
     drain()
 PY
 }
+# QEMU's QMP socket, for the input events the monitor's mouse commands do
+# not make (the wheel sideways, the buttons at a mouse's side): each
+# argument a button of QMP's InputButton, pressed, or let go with ":up".
+qmp_buttons() {
+    python3 - "$work/qmp" "$@" <<'PY'
+import json, socket, sys, time
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+f = s.makefile("rw")
+f.readline()
+def call(command):
+    f.write(json.dumps(command) + "\n")
+    f.flush()
+    while True:
+        answer = json.loads(f.readline())
+        if "return" in answer or "error" in answer:
+            return answer
+call({"execute": "qmp_capabilities"})
+for word in sys.argv[2:]:
+    button, _, state = word.partition(":")
+    event = {"type": "btn", "data": {"down": state != "up", "button": button}}
+    answer = call({"execute": "input-send-event", "arguments": {"events": [event]}})
+    if "error" in answer:
+        sys.exit("QMP: " + json.dumps(answer))
+    time.sleep(0.3)
+PY
+}
+# /devices/mouse's records as `base64` prints them: each argument one
+# record, "buttons dx dy wheel pan" (sixteen bytes, the lowest first:
+# the size, the buttons, the four numbers with their signs, four of 0).
+records() {
+    python3 - "$@" <<'PY'
+import base64, struct, sys
+data = b"".join(struct.pack("<HHhhhhI", 16, *map(int, record.split()), 0) for record in sys.argv[1:])
+print(base64.b64encode(data).decode())
+PY
+}
+# `$1` records read from /devices/mouse by the shell's `head` (which waits
+# for them), printed as base64.
+read_records() { type_line "head -c $(($1 * 16)) /devices/mouse | base64"; sleep 1; }
 output() { sed 's/\x1b\[K//g' "$work/serial.txt" | tr '\r' '\n'; }
 wait_for() {
     local tries=0 want=${2:-1}
@@ -89,15 +138,15 @@ type_line() {
 }
 # QEMU with the devices given, its serial line the shell's.
 start() {
-    rm -f "$work/input" "$work/monitor"
+    rm -f "$work/input" "$work/monitor" "$work/qmp"
     mkfifo "$work/input"
     : > "$work/serial.txt"
     prompts=0
     qemu-system-x86_64 -machine q35 -m 1G -smp 2 -cpu max -display none -monitor "unix:$work/monitor,server,nowait" -no-reboot \
-        -serial stdio -kernel "$work/brix.img" "$@" < "$work/input" > "$work/serial.txt" 2>&1 &
+        -qmp "unix:$work/qmp,server,nowait" -serial stdio -kernel "$work/brix.img" "$@" < "$work/input" > "$work/serial.txt" 2>&1 &
     qemu_pid=$!
     exec 3> "$work/input"
-    for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor ]] && break; sleep 0.1; done
+    for (( i = 0; i < 100; i++ )); do [[ -S $work/monitor && -S $work/qmp ]] && break; sleep 0.1; done
 }
 stop() {
     exec 3>&-
@@ -130,22 +179,41 @@ wait_for '^device interrupts: [1-9][0-9]*$'
 echo "ok   the controller's interrupt comes as a message (MSI-X); a key typed on the USB keyboard is read from /devices/keyboard"
 
 # The mouse: the kernel reads from its report descriptor where its reports
-# have x, y and the buttons (a mouse need not send the boot protocol's
-# three bytes: many send numbered reports with 16-bit movement), and two
-# movements arrive at /devices/mouse as PS/2 packets (08 1e 14: 30 right
-# and 20 up; 38 fb f7: 5 left and 9 down). The log has the reports as they
-# came from the USB mouse.
-wait_for "^usb: the mouse's reports: x 8 bits at 8, y 8 bits at 16, 5 buttons at 0\$"
-type_line 'head -c 6 /devices/mouse | base64'
-sleep 1
+# have x, y, the wheel and the buttons (a mouse need not send the boot
+# protocol's three bytes: many send numbered reports with 16-bit
+# movement) and says so, and two movements arrive at /devices/mouse as
+# records (30 right and 20 up; 5 left and 9 down). The log has the reports
+# as they came from the USB mouse.
+wait_for "^usb: the mouse's reports: x 8 bits at 8, y 8 bits at 16, wheel 8 bits at 24, no pan, 5 buttons at 0\$"
+read_records 2
 monitor "mouse_move 30 -20"
 sleep 0.5
 monitor "mouse_move -5 9"
-wait_for '^CB4UOPv3$'
+wait_for "^$(records '0 30 -20 0 0' '0 -5 9 0 0')\$"
 type_line 'cat /devices/klog'
 wait_for '^usb: mouse report, 4 bytes: 00 1e ec 00$'
 wait_for '^usb: mouse report, 4 bytes: 00 fb 09 00$'
-echo "ok   the USB mouse's reports are read by its report descriptor: movements arrive at /devices/mouse"
+echo "ok   the USB mouse's reports are read by its report descriptor: movements arrive at /devices/mouse as records"
+# Its wheel: a notch up (away from the hand: -120 in the record), a notch
+# down (120). The kernel's log has a wheel's first turn.
+read_records 2
+monitor "mouse_move 0 0 1"
+sleep 0.5
+monitor "mouse_move 0 0 -1"
+wait_for "^$(records '0 0 0 -120 0' '0 0 0 120 0')\$"
+type_line 'cat /devices/klog'
+wait_for '^usb: mouse report, 4 bytes: 00 00 00 01$'
+wait_for "^mouse: a wheel's first turn: a USB mouse, -120 (120 a notch; towards the hand counts up)\$"
+echo "ok   the USB mouse's wheel: a notch up and a notch down are records of -120 and 120"
+# The two buttons at its side (its fourth and fifth: back, 8, and
+# forward, 16), each pressed and let go.
+read_records 2
+qmp_buttons side side:up
+wait_for "^$(records '8 0 0 0 0' '0 0 0 0 0')\$"
+read_records 2
+qmp_buttons extra extra:up
+wait_for "^$(records '16 0 0 0 0' '0 0 0 0 0')\$"
+echo "ok   the USB mouse's fourth and fifth button are the records' back and forward"
 
 # A hub, then a keyboard behind it, while the system runs (the kernel's
 # word about them is in its log, not on the console).
@@ -183,5 +251,37 @@ type_keys 1
 type_line 'sysinfo'
 wait_for '^device interrupts: 0$'
 echo "ok   a controller that raises no message is served by the timer tick: the keyboard is read all the same"
+
+# No USB mouse here: the PS/2 mouse (the Q35 board's i8042) is the one
+# QEMU moves. The kernel asked it for its wheel at the boot (the
+# IntelliMouse knock; QEMU's takes both steps, id 4), and its packets come
+# out of the same node as the same records: a movement, the wheel a notch
+# up and down, the wheel sideways a notch to the right and to the left
+# (120 and -120), the two buttons at its side.
+wait_for '^mouse: PS/2 mouse, a wheel and 5 buttons (id 4, 4 bytes a packet)$'
+read_records 3
+monitor "mouse_move 30 -20"
+sleep 0.5
+monitor "mouse_move 0 0 1"
+sleep 0.5
+monitor "mouse_move 0 0 -1"
+wait_for "^$(records '0 30 -20 0 0' '0 0 0 -120 0' '0 0 0 120 0')\$"
+read_records 2
+qmp_buttons wheel-right wheel-left
+wait_for "^$(records '0 0 0 0 120' '0 0 0 0 -120')\$"
+read_records 2
+qmp_buttons side side:up
+wait_for "^$(records '8 0 0 0 0' '0 0 0 0 0')\$"
+read_records 2
+qmp_buttons extra extra:up
+wait_for "^$(records '16 0 0 0 0' '0 0 0 0 0')\$"
+type_line 'cat /devices/klog'
+wait_for "^mouse: a wheel's first turn: the PS/2 mouse, -120 (120 a notch; towards the hand counts up)\$"
+wait_for "^mouse: a wheel's first turn sideways: the PS/2 mouse, 120 (120 a notch; to the right counts up)\$"
+echo "ok   the PS/2 mouse took the IntelliMouse knock (id 4): its movement, wheel, wheel sideways and side buttons are the same records"
+# A read that has no room for a record is refused, not given a part of one.
+type_line 'head -c 8 /devices/mouse; echo "status $?"'
+wait_for '^status [1-9][0-9]*$'
+echo "ok   /devices/mouse gives whole records only: a read of fewer bytes than one is refused"
 stop
-echo "PASS brixOS on Q35: USB keyboards and mice on xHCI, by interrupt and by the tick, plugged in and pulled out"
+echo "PASS brixOS on Q35: USB keyboards and mice on xHCI, by interrupt and by the tick, plugged in and pulled out; the mice's records (movement, wheel, side buttons) from USB and PS/2"

@@ -157,14 +157,23 @@ fn threadKill(tid: usize, signal: usize) -> isize {
 // A descriptor's handle (the slot is the descriptor).
 fn handleOf(descriptor: usize) -> u32 { return brix.ofDescriptor(signed(descriptor)) }
 
-// A handle's descriptor.
-fn descriptorOf(handle: u32) -> isize { return @intCast(isize, @intCast(usize, handle & 0xFF)) - 1 }
+// A handle's descriptor (its slot: std.os.brix's slotOf), which the
+// program has from now on (host.noteDescriptor: close_range's reach).
+fn descriptorOf(handle: u32) -> isize {
+    const descriptor = brix.slotOf(handle)
+    host.noteDescriptor(descriptor)
+    return descriptor
+}
 
 // A copy of `descriptor` at the lowest free descriptor not below
-// `lowest` (the copies below given back).
+// `lowest`: the kernel gives the lowest free one each time, so the
+// copies below `lowest` are held until one is not (a bit each, however
+// many: a process has brix.SLOTS descriptors) and given back then.
 fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
-    var low: [64]isize = undefined
-    var count: usize = 0
+    if lowest >= brix.SLOTS { return EINVAL }
+    var low: [DESCRIPTOR_BITS / 64]u64 = undefined
+    var highest: usize = 0
+    var some = false
     var copy: isize = EBADF
     while true {
         const made = brix.duplicate(handleOf(descriptor), 0)
@@ -173,32 +182,41 @@ fn duplicateFrom(descriptor: usize, lowest: usize) -> isize {
             break
         }
         copy = descriptorOf(@intCast(u32, made))
-        if copy >= signed(lowest) || count >= 64 { break }
-        low[count] = copy
-        count += 1
+        if copy >= signed(lowest) { break }
+        // (The set is cleared when the first copy is below: an F_DUPFD
+        // from 0, a dup, writes none of it.)
+        if !some {
+            var word: usize = 0
+            while word < DESCRIPTOR_BITS / 64 {
+                low[word] = 0
+                word += 1
+            }
+            some = true
+        }
+        const at = @bitCast(usize, copy)
+        low[at / 64] |= descriptorBit(at)
+        if at > highest { highest = at }
     }
-    var k: usize = 0
-    while k < count {
-        _ = host.close(low[k])
-        k += 1
+    if some {
+        var k: usize = 0
+        while k <= highest {
+            if low[k / 64] & descriptorBit(k) != 0 { _ = host.close(signed(k)) }
+            k += 1
+        }
     }
     if copy >= 0 { markNonBlocking(@bitCast(usize, copy), isNonBlocking(descriptor)) }
     return copy
 }
 
-// dup2: `descriptor` copied to `target` (what was there closed first).
+// dup2: `descriptor` copied to `target` (what was there closed first),
+// by handle_duplicate_at: one call whatever lies between them.
 fn duplicateTo(descriptor: usize, target: usize) -> isize {
-    if descriptor == target { return signed(target) }
     if handleOf(descriptor) == 0 { return EBADF }
-    markRandomSource(target, false)
-    markNonBlocking(target, false)
-    _ = host.close(signed(target))
-    const copy = duplicateFrom(descriptor, target)
+    if descriptor == target { return signed(target) }
+    const copy = host.duplicateTo(signed(descriptor), signed(target))
     if copy < 0 { return copy }
-    if copy != signed(target) {
-        _ = host.close(copy)
-        return EBADF
-    }
+    markRandomSource(target, false)
+    markNonBlocking(target, isNonBlocking(descriptor))
     return copy
 }
 
@@ -257,19 +275,21 @@ fn named(path: usize, into: *[PATH_CAPACITY]u8) -> [*]const u8 {
 }
 
 // The descriptors opened as /dev/urandom or /dev/random, a bit each (a
-// descriptor is below 256: descriptorOf). Their reads (read alone: what
-// bmalloc's and WTF's are) are random_fill's.
-var randomSources: [4]u64 = [4]u64{ 0, 0, 0, 0 }
+// descriptor is below DESCRIPTOR_BITS: a process has brix.SLOTS at the
+// most, descriptorOf). Their reads (read alone: what bmalloc's and WTF's
+// are) are random_fill's.
+const DESCRIPTOR_BITS: usize = 4096
+var randomSources: [64]u64 = [64]u64{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 
 fn descriptorBit(descriptor: usize) -> u64 { return @intCast(u64, 1) << @intCast(u6, descriptor & 63) }
 
 fn isRandomSource(descriptor: usize) -> bool {
-    if descriptor >= 256 { return false }
+    if descriptor >= DESCRIPTOR_BITS { return false }
     return @atomicLoad(u64, &randomSources[descriptor >> 6], monotonic) & descriptorBit(descriptor) != 0
 }
 
 fn markRandomSource(descriptor: usize, random: bool) -> void {
-    if descriptor >= 256 { return }
+    if descriptor >= DESCRIPTOR_BITS { return }
     if random {
         _ = @atomicRmw(u64, &randomSources[descriptor >> 6], or, descriptorBit(descriptor), acq_rel)
     } else {
@@ -284,25 +304,25 @@ fn randomRead(destination: usize, count: usize) -> isize {
 
 // The descriptors made non-blocking (O_NONBLOCK by open, pipe2 and
 // fcntl's F_SETFL, SOCK_NONBLOCK by socketpair, FIONBIO by ioctl), a bit
-// each: a read or write of one that would wait says EAGAIN (wouldWait).
+// each: a read or write of one that would wait says EAGAIN (stream).
 // brixOS's native read and write wait until they can go on, as its own
 // programs want them (they wait on a handle's state themselves:
 // brix.wait); the flag is the C library's, for the software written for
 // Linux's. (On Linux it is the open file's, which a descriptor's copies
 // share: here a copy takes it when it is made.)
-var nonBlocking: [4]u64 = [4]u64{ 0, 0, 0, 0 }
+var nonBlocking: [64]u64 = [64]u64{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
 
 const O_NONBLOCK: usize = 2048
 const MSG_DONTWAIT: usize = 64
 const FIONBIO: usize = 0x5421
 
 fn isNonBlocking(descriptor: usize) -> bool {
-    if descriptor >= 256 { return false }
+    if descriptor >= DESCRIPTOR_BITS { return false }
     return @atomicLoad(u64, &nonBlocking[descriptor >> 6], monotonic) & descriptorBit(descriptor) != 0
 }
 
 fn markNonBlocking(descriptor: usize, on: bool) -> void {
-    if descriptor >= 256 { return }
+    if descriptor >= DESCRIPTOR_BITS { return }
     if on {
         _ = @atomicRmw(u64, &nonBlocking[descriptor >> 6], or, descriptorBit(descriptor), acq_rel)
     } else {
@@ -310,17 +330,14 @@ fn markNonBlocking(descriptor: usize, on: bool) -> void {
     }
 }
 
-// Whether a read (a write: `writing`) of the descriptor would wait now:
-// its handle is a stream (a pipe's end), a session, a socket or a
-// channel whose state is neither readable (writable) nor the other end
-// gone. A node never waits; a descriptor that names nothing reads as it
-// does (EBADF).
-fn wouldWait(descriptor: usize, writing: bool) -> bool {
-    var info = brix.Info.{ .kind = 0, .rights = 0, .state = 0, .reserved = 0 }
-    if brix.info(handleOf(descriptor), &info) < 0 { return false }
-    if info.kind != brix.Kind.STREAM && info.kind != brix.Kind.SESSION && info.kind != brix.Kind.SOCKET && info.kind != brix.Kind.CHANNEL { return false }
-    const want = (if writing { brix.State.WRITABLE } else { brix.State.READABLE }) | brix.State.PEER_GONE
-    return info.state & want == 0
+// A streaming read or write of the descriptor, one that does not wait
+// (EAGAIN) when it is non-blocking or `now` asks for that. The kernel
+// decides it in the one call (STREAM_NOW): the state asked for before
+// says room for a byte, where a write of at most PIPE_BUF bytes waits
+// for room for all of it, and another thread may take what it saw.
+fn stream(descriptor: usize, address: usize, length: usize, writing: bool, now: bool) -> isize {
+    if now || isNonBlocking(descriptor) { return if writing { unsafe { host.writeNow(signed(descriptor), address, length) } } else { unsafe { host.readNow(signed(descriptor), address, length) } } }
+    return if writing { unsafe { host.write(signed(descriptor), address, length) } } else { unsafe { host.read(signed(descriptor), address, length) } }
 }
 
 // open and openat by brixOS's names (named).
@@ -337,12 +354,12 @@ fn openPath(directory: isize, path: usize, flags: usize, mode: usize) -> isize {
 
 fn statPath(directory: isize, path: usize, result: usize, flags: usize) -> isize {
     var brixos: [PATH_CAPACITY]u8 = undefined
-    return host.statAt(directory, named(path, &brixos), result, flags)
+    return unsafe { host.statAt(directory, named(path, &brixos), result, flags) }
 }
 
 fn statxPath(directory: isize, path: usize, flags: usize, mask: usize, result: usize) -> isize {
     var brixos: [PATH_CAPACITY]u8 = undefined
-    return host.statx(directory, named(path, &brixos), flags, mask, result)
+    return unsafe { host.statx(directory, named(path, &brixos), flags, mask, result) }
 }
 
 fn accessPath(path: usize, mode: usize) -> isize {
@@ -361,11 +378,10 @@ fn vector(descriptor: usize, iov: usize, count: usize, writing: bool, offset: is
         k += 1
         if size == 0 { continue }
         var got: isize = 0
-        if at < 0 && isNonBlocking(descriptor) && wouldWait(descriptor, writing) { return if done > 0 { signed(done) } else { EAGAIN } }
         if at >= 0 {
-            got = if writing { host.writeAt(signed(descriptor), base, size, @bitCast(usize, at)) } else { host.readAt(signed(descriptor), base, size, @bitCast(usize, at)) }
+            got = if writing { unsafe { host.writeAt(signed(descriptor), base, size, @bitCast(usize, at)) } } else { unsafe { host.readAt(signed(descriptor), base, size, @bitCast(usize, at)) } }
         } else {
-            got = if writing { host.write(signed(descriptor), base, size) } else { host.read(signed(descriptor), base, size) }
+            got = stream(descriptor, base, size, writing, false)
         }
         if got < 0 { return if done > 0 { signed(done) } else { got } }
         done += @bitCast(usize, got)
@@ -376,73 +392,161 @@ fn vector(descriptor: usize, iov: usize, count: usize, writing: bool, offset: is
 }
 
 // poll: each item (fd i32, events i16, revents i16) waited on as its
-// handle's state.
+// handle's state; an item whose descriptor is negative is passed over.
 const POLLIN: usize = 1
 const POLLOUT: usize = 4
 const POLLERR: usize = 8
 const POLLHUP: usize = 16
 const POLLNVAL: usize = 32
 
-fn poll(items: usize, count: usize, timeout_ns: isize) -> isize {
+// How many items one native wait takes (the kernel's HandleWait.MAX),
+// and how long a poll of more stays with POLL_LOT of them before it
+// looks at all of them again.
+const POLL_LOT: usize = 64
+const POLL_SLICE: usize = 10000000
+
+fn pollDescriptor(item: usize) -> usize { return words(item)[0] & 0xFFFFFFFF }
+
+fn pollNegative(item: usize) -> bool { return words(item)[0] & 0x80000000 != 0 }
+
+fn tell(item: usize, revents: usize) -> void { words(item)[0] = (words(item)[0] & 0x0000FFFFFFFFFFFF) | (revents << 48) }
+
+// The `count` items (POLL_LOT at the most) at `items`: waits until one is
+// ready or `deadline`, writes what each is ready for (that was asked for;
+// the other end gone and a closed descriptor always) and answers how many
+// are ready for something. A closed descriptor among them ends the wait
+// at once.
+fn pollLot(items: usize, count: usize, deadline: usize) -> isize {
     var waits: [64]brix.WaitItem = undefined
-    const n = if count > 64 { 64 } else { count }
-    var k: usize = 0
-    while k < n {
-        const item = items + k * 8
-        const descriptor = @intCast(usize, @bitCast(u32, @intCast(u32, words(item)[0] & 0xFFFFFFFF)))
-        const wanted = (words(item)[0] >> 32) & 0xFFFF
-        var want: u32 = brix.State.PEER_GONE
-        if wanted & POLLIN != 0 { want |= brix.State.READABLE }
-        if wanted & POLLOUT != 0 { want |= brix.State.WRITABLE }
-        const negative = descriptor & 0x80000000 != 0
-        waits[k] = brix.WaitItem.{ .handle = if negative { 0 } else { handleOf(descriptor) }, .want = want, .seen = 0, .reserved = 0 }
-        k += 1
+    while true {
+        var closed: isize = 0
+        var n: usize = 0
+        var k: usize = 0
+        while k < count {
+            const item = items + k * 8
+            tell(item, 0)
+            if !pollNegative(item) {
+                const events = (words(item)[0] >> 32) & 0xFFFF
+                var want: u32 = brix.State.PEER_GONE
+                if events & POLLIN != 0 { want |= brix.State.READABLE }
+                if events & POLLOUT != 0 { want |= brix.State.WRITABLE }
+                const handle = handleOf(pollDescriptor(item))
+                if handle == 0 {
+                    tell(item, POLLNVAL)
+                    closed += 1
+                } else {
+                    waits[n] = brix.WaitItem.{ .handle = handle, .want = want, .seen = 0, .reserved = 0 }
+                    n += 1
+                }
+            }
+            k += 1
+        }
+        const result = brix.wait(waits[0..n], if closed > 0 { 0 } else { deadline })
+        // (Closed by another thread since it was looked up: once more.)
+        if result == -brix.Status.invalid_handle { continue }
+        if result == -brix.Status.interrupted { return EINTR }
+        var ready = closed
+        n = 0
+        k = 0
+        while k < count {
+            const item = items + k * 8
+            if !pollNegative(item) && words(item)[0] >> 48 == 0 {
+                const events = (words(item)[0] >> 32) & 0xFFFF
+                const seen = waits[n].seen
+                var revents: usize = 0
+                if seen & brix.State.READABLE != 0 { revents |= events & POLLIN }
+                if seen & brix.State.WRITABLE != 0 { revents |= events & POLLOUT }
+                if seen & brix.State.PEER_GONE != 0 { revents |= POLLHUP }
+                tell(item, revents)
+                if revents != 0 { ready += 1 }
+                n += 1
+            }
+            k += 1
+        }
+        return ready
     }
-    const deadline = if timeout_ns < 0 { brix.FOREVER } else if timeout_ns == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, timeout_ns) }
-    var ready = brix.wait(waits[0..n], deadline)
-    if ready == -brix.Status.interrupted { return EINTR }
-    if ready < 0 && ready != -brix.Status.timed_out { ready = 0 }
-    var count_ready: isize = 0
-    k = 0
-    while k < n {
-        const item = items + k * 8
-        const seen = waits[k].seen
-        var revents: usize = 0
-        if waits[k].handle == 0 && (words(item)[0] & 0x80000000) == 0 { revents |= POLLNVAL }
-        if seen & brix.State.READABLE != 0 { revents |= POLLIN }
-        if seen & brix.State.WRITABLE != 0 { revents |= POLLOUT }
-        if seen & brix.State.PEER_GONE != 0 { revents |= POLLHUP }
-        const kept = words(item)[0] & 0x0000FFFFFFFFFFFF
-        words(item)[0] = kept | (revents << 48)
-        if revents != 0 { count_ready += 1 }
-        k += 1
-    }
-    return count_ready
 }
 
-// select: the descriptor sets as poll items, the sets written back.
+fn poll(items: usize, count: usize, timeout_ns: isize) -> isize {
+    if count > brix.SLOTS { return EINVAL }
+    const deadline = if timeout_ns < 0 { brix.FOREVER } else if timeout_ns == 0 { 0 } else { brix.clock(brix.Clock.MONOTONIC) + @bitCast(usize, timeout_ns) }
+    if count <= POLL_LOT { return pollLot(items, count, deadline) }
+    // More items than one wait takes: all of them looked at, POLL_LOT at a
+    // time; while none is ready, a wait of POLL_SLICE on one lot, then on
+    // the next, and all of them looked at after each.
+    var waited: usize = 0
+    while true {
+        var ready: isize = 0
+        var from: usize = 0
+        while from < count {
+            const got = pollLot(items + from * 8, if count - from < POLL_LOT { count - from } else { POLL_LOT }, 0)
+            if got < 0 { return got }
+            ready += got
+            from += POLL_LOT
+        }
+        if ready > 0 || deadline == 0 { return ready }
+        const now = brix.clock(brix.Clock.MONOTONIC)
+        if now >= deadline { return 0 }
+        const slice = if deadline - now < POLL_SLICE { deadline } else { now + POLL_SLICE }
+        if waited >= count { waited = 0 }
+        const got = pollLot(items + waited * 8, if count - waited < POLL_LOT { count - waited } else { POLL_LOT }, slice)
+        if got < 0 { return got }
+        waited += POLL_LOT
+    }
+}
+
+// select: the descriptor sets as poll items (in `items`, room for each
+// member of a set), the sets written back; a member that is closed is
+// EBADF, the sets as they were.
 fn selectSets(count: usize, reads: usize, writes: usize, excepts: usize, timeout_ns: isize) -> isize {
-    var items: [64]usize = undefined
-    var which: [64]usize = undefined
+    if signed(count) < 0 { return EINVAL }
+    const end = if count < brix.SLOTS { count } else { brix.SLOTS }
+    var members: usize = 0
+    var descriptor: usize = 0
+    while descriptor < end {
+        if eventsOf(descriptor, reads, writes) != 0 { members += 1 }
+        descriptor += 1
+    }
+    if members <= POLL_LOT {
+        var few: [64]usize = undefined
+        return selectIn(@intFromPtr(&few), end, reads, writes, excepts, timeout_ns)
+    }
+    const mapped = brix.map(members * 8)
+    if mapped <= 0 { return ENOMEM }
+    const ready = selectIn(@bitCast(usize, mapped), end, reads, writes, excepts, timeout_ns)
+    _ = unsafe { brix.unmap(@bitCast(usize, mapped), members * 8) }
+    return ready
+}
+
+// What the sets ask of the descriptor (poll's events; 0: it is in none).
+fn eventsOf(descriptor: usize, reads: usize, writes: usize) -> usize {
+    const bit = descriptorBit(descriptor)
+    var events: usize = 0
+    if reads != 0 && words(reads)[descriptor / 64] & bit != 0 { events |= POLLIN }
+    if writes != 0 && words(writes)[descriptor / 64] & bit != 0 { events |= POLLOUT }
+    return events
+}
+
+fn selectIn(items: usize, count: usize, reads: usize, writes: usize, excepts: usize, timeout_ns: isize) -> isize {
     var n: usize = 0
     var descriptor: usize = 0
-    while descriptor < count && descriptor < 1024 && n < 64 {
-        const word = descriptor / 64
-        const bit = @intCast(usize, 1) << @intCast(u6, descriptor % 64)
-        var events: usize = 0
-        if reads != 0 && words(reads)[word] & bit != 0 { events |= POLLIN }
-        if writes != 0 && words(writes)[word] & bit != 0 { events |= POLLOUT }
+    while descriptor < count {
+        const events = eventsOf(descriptor, reads, writes)
         if events != 0 {
-            items[n] = descriptor | (events << 32)
-            which[n] = descriptor
+            words(items)[n] = descriptor | (events << 32)
             n += 1
         }
         descriptor += 1
     }
-    const ready = poll(@intFromPtr(&items), n, timeout_ns)
+    const ready = poll(items, n, timeout_ns)
     if ready < 0 { return ready }
-    const set_words = (count + 63) / 64
     var k: usize = 0
+    while k < n {
+        if words(items)[k] >> 48 == POLLNVAL { return EBADF }
+        k += 1
+    }
+    const set_words = (count + 63) / 64
+    k = 0
     while k < set_words {
         if reads != 0 { words(reads)[k] = 0 }
         if writes != 0 { words(writes)[k] = 0 }
@@ -452,15 +556,16 @@ fn selectSets(count: usize, reads: usize, writes: usize, excepts: usize, timeout
     var total: isize = 0
     k = 0
     while k < n {
-        const revents = items[k] >> 48
-        const word = which[k] / 64
-        const bit = @intCast(usize, 1) << @intCast(u6, which[k] % 64)
-        if reads != 0 && revents & (POLLIN | POLLHUP) != 0 {
-            words(reads)[word] |= bit
+        const revents = words(items)[k] >> 48
+        const events = (words(items)[k] >> 32) & 0xFFFF
+        const at = pollDescriptor(items + k * 8)
+        if events & POLLIN != 0 && revents & (POLLIN | POLLHUP) != 0 {
+            words(reads)[at / 64] |= descriptorBit(at)
             total += 1
         }
-        if writes != 0 && revents & POLLOUT != 0 {
-            words(writes)[word] |= bit
+        // (A stream nobody reads any more: a write says so at once.)
+        if events & POLLOUT != 0 && revents & (POLLOUT | POLLHUP) != 0 {
+            words(writes)[at / 64] |= descriptorBit(at)
             total += 1
         }
         k += 1
@@ -534,7 +639,7 @@ fn forgetReserved(start: usize, end: usize) -> void {
     var k = holdingReserved(start, end)
     if k != reservedCount && reservedStarts[k] < start && reservedEnds[k] > end {
         if reservedCount == RESERVED {
-            _ = brix.call3(brix.MEMORY_MAP, end, reservedEnds[k] - end, 1)
+            _ = unsafe { brix.call3(brix.MEMORY_MAP, end, reservedEnds[k] - end, 1) }
             reservedEnds[k] = start
         } else {
             noteReserved(end, reservedEnds[k])
@@ -561,7 +666,7 @@ fn forgetReserved(start: usize, end: usize) -> void {
 // PROT_NONE); left accessible when the table is full.
 fn reserveMapped(start: usize, end: usize) -> void {
     if reservedCount == RESERVED { return }
-    if brix.memoryReserve(start, end - start) < 0 { return }
+    if unsafe { brix.memoryReserve(start, end - start) } < 0 { return }
     noteReserved(start, end)
 }
 
@@ -583,7 +688,7 @@ fn protect(address: usize, size: usize, protection: usize) -> isize {
         var region: [2]usize = [2]usize{ 0, 0 }
         if brix.memoryRegion(address, &region) < 0 || region[0] > address || region[1] < end { return 0 }
         if region[1] - region[0] == PAGE_SIZE || region[1] - region[0] == START_STACK_WINDOW { return 0 }
-        if brix.memoryReserve(address, end - address) < 0 { return 0 }
+        if unsafe { brix.memoryReserve(address, end - address) } < 0 { return 0 }
         noteReserved(address, end)
         return 0
     }
@@ -594,7 +699,7 @@ fn protect(address: usize, size: usize, protection: usize) -> isize {
         if k == reservedCount { return 0 }
         const from = if reservedStarts[k] > address { reservedStarts[k] } else { address }
         const to = if reservedEnds[k] < end { reservedEnds[k] } else { end }
-        if brix.call3(brix.MEMORY_MAP, from, to - from, 1) < 0 { return ENOMEM }
+        if unsafe { brix.call3(brix.MEMORY_MAP, from, to - from, 1) } < 0 { return ENOMEM }
         forgetReserved(from, to)
     }
     return 0
@@ -606,7 +711,7 @@ fn unmap(address: usize, size: usize) -> isize {
     lockReserved()
     defer unlockReserved()
     if size != 0 { forgetReserved(address, pageEnd(address, size)) }
-    return host.asErrno(brix.unmap(address, size))
+    return host.asErrno(unsafe { brix.unmap(address, size) })
 }
 
 // madvise's MADV_DONTNEED: the pages of [address, end) given back (fresh
@@ -629,7 +734,7 @@ fn dontNeed(address: usize, size: usize) -> void {
         if skip != 0 {
             at = skip
         } else {
-            pages.release(at, next - at)
+            unsafe { pages.release(at, next - at) }
             at = next
         }
     }
@@ -682,7 +787,7 @@ fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor
     var at: isize = 0
     if flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0 {
         const keep: usize = if flags & MAP_FIXED_NOREPLACE != 0 { 2 } else { 0 }
-        at = brix.call3(brix.MEMORY_MAP, address, size, 1 | keep)
+        at = unsafe { brix.call3(brix.MEMORY_MAP, address, size, 1 | keep) }
         if at == -brix.Status.exists { return -17 }
     } else {
         // A file's pages where the kernel puts them (node_map).
@@ -690,7 +795,7 @@ fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor
             const mapped = brix.mapNode(handleOf(descriptor), offset, size)
             if mapped >= 0 { return mapped }
         }
-        at = brix.call3(brix.MEMORY_MAP, 0, size, 0)
+        at = unsafe { brix.call3(brix.MEMORY_MAP, 0, size, 0) }
     }
     if at < 0 { return ENOMEM }
     // (What was there before, or a place given again: no notes of it.)
@@ -704,7 +809,7 @@ fn mmap(address: usize, size: usize, protection: usize, flags: usize, descriptor
     if flags & MAP_ANONYMOUS == 0 {
         var done: usize = 0
         while done < size {
-            const got = host.readAt(signed(descriptor), @bitCast(usize, at) + done, size - done, offset + done)
+            const got = unsafe { host.readAt(signed(descriptor), @bitCast(usize, at) + done, size - done, offset + done) }
             if got <= 0 { break }
             done += @bitCast(usize, got)
         }
@@ -1067,7 +1172,7 @@ fn runHandler(signal: usize, handler: usize, record: upcalls.Record, context: us
     put32(at, signal)
     if record.kind == brix.Event.FAULT && record.detail & brix.Event.SIGNAL == 0 {
         put32(at + 8, SEGV_MAPERR)
-        info[2] = upcalls.word(context, upcalls.FAULT_ADDRESS)
+        info[2] = unsafe { upcalls.word(context, upcalls.FAULT_ADDRESS) }
     } else {
         put32(at + 8, if record.reserved != 0 { SI_TKILL } else { SI_USER })
         info[2] = @intCast(usize, record.sender)
@@ -1075,7 +1180,7 @@ fn runHandler(signal: usize, handler: usize, record: upcalls.Record, context: us
     var machine: [121]usize = undefined
     const uc = @intFromPtr(&machine)
     machineContext(context, uc, e.*.blocked)
-    const rip = upcalls.word(context, upcalls.RIP)
+    const rip = unsafe { upcalls.word(context, upcalls.RIP) }
     const flags = flagsOf[signal]
     var during = e.*.blocked | masksOf[signal]
     if flags & SA_NODEFER == 0 { during |= bitOf(signal) }
@@ -1088,7 +1193,7 @@ fn runHandler(signal: usize, handler: usize, record: upcalls.Record, context: us
     _ = @atomicRmw(u32, &e.*.handled, add, 1, acq_rel)
     intoContext(uc, context)
     e.*.blocked = words(uc + UC_SIGMASK)[0] & ~UNBLOCKABLE
-    if flags & SA_RESTART != 0 && upcalls.word(context, upcalls.RIP) == rip { restartCall(context, false) }
+    if flags & SA_RESTART != 0 && unsafe { upcalls.word(context, upcalls.RIP) } == rip { restartCall(context, false) }
     deliverPending(e)
 }
 
@@ -1099,16 +1204,16 @@ fn runHandler(signal: usize, handler: usize, record: upcalls.Record, context: us
 // for its children (the thread's restartable wait: its items' address in
 // rdi), not poll's or select's, which say EINTR as on Linux.
 fn restartCall(context: usize, always: bool) -> void {
-    const call = upcalls.word(context, upcalls.CALL)
+    const call = unsafe { upcalls.word(context, upcalls.CALL) }
     const restarts = call == brix.MEMORY_WAIT || (call == brix.WAIT && (always || restartableWait(context)))
     if !restarts { return }
-    if upcalls.word(context, upcalls.RAX) != @bitCast(usize, -brix.Status.interrupted) { return }
-    words(context)[upcalls.RIP] = upcalls.word(context, upcalls.RIP) - 2
+    if unsafe { upcalls.word(context, upcalls.RAX) } != @bitCast(usize, -brix.Status.interrupted) { return }
+    words(context)[upcalls.RIP] = unsafe { upcalls.word(context, upcalls.RIP) } - 2
     words(context)[upcalls.RAX] = call
 }
 
 fn restartableWait(context: usize) -> bool {
-    const items = upcalls.word(context, upcalls.RDI)
+    const items = unsafe { upcalls.word(context, upcalls.RDI) }
     return items != 0 && items == mySignals().*.restartable
 }
 
@@ -1151,18 +1256,18 @@ fn machineContext(context: usize, into: usize, mask: usize) -> void {
     const gregs = words(into + UC_GREGS)
     var k: usize = 0
     while k < 18 {
-        gregs[k] = upcalls.word(context, GREG_WORDS[k])
+        gregs[k] = unsafe { upcalls.word(context, GREG_WORDS[k]) }
         k += 1
     }
     // REG_CSGSFS, REG_ERR, REG_TRAPNO, REG_OLDMASK, REG_CR2.
-    gregs[18] = (upcalls.word(context, upcalls.CS) & 0xFFFF) | ((upcalls.word(context, upcalls.SS) & 0xFFFF) << 48)
-    gregs[19] = upcalls.word(context, upcalls.CODE)
-    gregs[20] = upcalls.word(context, upcalls.VECTOR)
+    gregs[18] = (unsafe { upcalls.word(context, upcalls.CS) } & 0xFFFF) | ((unsafe { upcalls.word(context, upcalls.SS) } & 0xFFFF) << 48)
+    gregs[19] = unsafe { upcalls.word(context, upcalls.CODE) }
+    gregs[20] = unsafe { upcalls.word(context, upcalls.VECTOR) }
     gregs[21] = mask
-    gregs[22] = upcalls.word(context, upcalls.FAULT_ADDRESS)
+    gregs[22] = unsafe { upcalls.word(context, upcalls.FAULT_ADDRESS) }
     put64(into + UC_FPREGS, context + upcalls.SSE)
     put64(into + UC_SIGMASK, mask)
-    if brix.contextSize(context) > brix.CONTEXT_SIZE { put64(into + UC_FLAGS, UC_FP_XSTATE) }
+    if unsafe { brix.contextSize(context) } > brix.CONTEXT_SIZE { put64(into + UC_FLAGS, UC_FP_XSTATE) }
 }
 
 // What the handler left in the ucontext_t back to the upcall's context
@@ -1251,7 +1356,7 @@ fn sigaction(signal: usize, action: usize, old: usize) -> isize {
 pub export fn __mlxlibc_upcall_handle(kind: usize, entry: usize, yields: usize) -> usize {
     if kind >= 32 { return 0 }
     lockSignals()
-    const taken = upcalls.handleFor(@intCast(u32, kind), entry, yields != 0)
+    const taken = unsafe { upcalls.handleFor(@intCast(u32, kind), entry, yields != 0) }
     unlockSignals()
     return if taken { 1 } else { 0 }
 }
@@ -1450,7 +1555,7 @@ fn threadNamed(id: usize) -> u32 {
     if id == @intCast(usize, self_().pid) {
         const known = @atomicLoad(u32, &firstThread, acquire)
         if known != 0 { return known }
-        const first = brix.threadGet(0, brix.ThreadControl.EVENT_THREAD, 0, 0)
+        const first = unsafe { brix.threadGet(0, brix.ThreadControl.EVENT_THREAD, 0, 0) }
         if first > 0 { return @intCast(u32, first) }
     }
     return @intCast(u32, id & 0xFFFFFFFF)
@@ -1527,6 +1632,23 @@ fn threadClock(id: u32, into: usize) -> isize {
     return 0
 }
 
+// The clock a Linux clock id other than the processor-time ones reads:
+// host.REALTIME for the wall clocks (CLOCK_REALTIME, _COARSE, _ALARM,
+// CLOCK_TAI), host.MONOTONIC for the others (CLOCK_MONOTONIC, _RAW,
+// _COARSE, CLOCK_BOOTTIME, _ALARM); -1 for an id Linux does not have.
+fn clockKind(which: usize) -> isize {
+    if which == 0 || which == 5 || which == 8 || which == 11 { return @intCast(isize, host.REALTIME) }
+    if which == 1 || which == 4 || which == 6 || which == 7 || which == 9 { return @intCast(isize, host.MONOTONIC) }
+    return -1
+}
+
+// Whether clock_getres and clock_nanosleep know the clock: clockKind's,
+// and the processor-time clocks clockGet reads.
+fn knownClock(which: usize) -> bool {
+    if clockKind(which) >= 0 || which == 2 || which == 3 { return true }
+    return @intCast(u32, which & 0xFFFFFFFF) & 0x80000000 != 0
+}
+
 fn clockGet(which: usize, into: usize) -> isize {
     if which == 3 { return threadClock(0, into) }
     // A clock of one thread or one process, as Linux numbers them
@@ -1550,17 +1672,65 @@ fn clockGet(which: usize, into: usize) -> isize {
         words(into)[1] = @intCast(usize, record.cpuTime % 1000000000)
         return 0
     }
+    const kind = clockKind(which)
+    if kind < 0 { return EINVAL }
     var seconds: isize = 0
     var nanoseconds: isize = 0
-    if !host.clock(if which == 0 { host.REALTIME } else { host.MONOTONIC }, &seconds, &nanoseconds) { return EINVAL }
+    if !host.clock(@bitCast(usize, kind), &seconds, &nanoseconds) { return EINVAL }
     words(into)[0] = @bitCast(usize, seconds)
     words(into)[1] = @bitCast(usize, nanoseconds)
     return 0
 }
 
+// The longest sleep, in nanoseconds (2^62: some 146 years).
+const SLEEP_LIMIT: usize = 4611686018427387904
+
+// The nanoseconds a timespec at `request` says, no more than SLEEP_LIMIT;
+// -1 for one with a negative tv_sec or a tv_nsec outside [0, 1e9).
+fn sleepLength(request: usize) -> isize {
+    const seconds = words(request)[0]
+    const nanoseconds = words(request)[1]
+    if signed(seconds) < 0 || nanoseconds >= 1000000000 { return -1 }
+    if seconds >= SLEEP_LIMIT / 1000000000 { return @bitCast(isize, SLEEP_LIMIT) }
+    return @bitCast(isize, seconds * 1000000000 + nanoseconds)
+}
+
+// The nanoseconds a poll or a select waits for the time at `at` (seconds,
+// then nanoseconds or, `micro`, a timeval's microseconds), no more than
+// SLEEP_LIMIT: a time too long for the word (a program's "for ever" as
+// the largest tv_sec) is the longest wait, not what its product wraps
+// to. Below 0 (the wait without end) for a negative one, as before.
+fn waitLength(at: usize, micro: bool) -> isize {
+    const seconds = words(at)[0]
+    const part = words(at)[1]
+    if signed(seconds) < 0 || signed(part) < 0 { return -1 }
+    if seconds >= SLEEP_LIMIT / 1000000000 || part >= 1000000000 { return @bitCast(isize, SLEEP_LIMIT) }
+    return signed(seconds * 1000000000 + (if micro { part * 1000 } else { part }))
+}
+
 fn nanosleep(request: usize) -> isize {
-    const duration = words(request)[0] * 1000000000 + words(request)[1]
-    return if host.sleep(duration) { 0 } else { EINTR }
+    const length = sleepLength(request)
+    if length < 0 { return EINVAL }
+    return if host.sleep(@bitCast(usize, length)) { 0 } else { EINTR }
+}
+
+// clock_nanosleep (230): a relative request sleeps as nanosleep; with
+// TIMER_ABSTIME (flags bit 0) the request is a time on `clock`, and the
+// sleep lasts from now on that clock to it (none once it has passed).
+// The processor-time clocks are not slept on (EINVAL).
+fn clockNanosleep(clock: usize, flags: usize, request: usize) -> isize {
+    if clockKind(clock) < 0 { return EINVAL }
+    const length = sleepLength(request)
+    if length < 0 { return EINVAL }
+    if flags & 1 == 0 { return nanosleep(request) }
+    var now: [2]usize = [2]usize{ 0, 0 }
+    const read = clockGet(clock, @intFromPtr(&now))
+    if read < 0 { return read }
+    const seconds = if signed(now[0]) < 0 { 0 } else { now[0] }
+    const current: usize = if seconds >= SLEEP_LIMIT / 1000000000 { SLEEP_LIMIT } else { seconds * 1000000000 + now[1] }
+    const deadline = @bitCast(usize, length)
+    if deadline <= current { return 0 }
+    return if host.sleep(deadline - current) { 0 } else { EINTR }
 }
 
 // The monotonic deadline (memory_wait's) a relative timespec at `timeout`
@@ -1586,10 +1756,10 @@ fn futex(address: usize, operation: usize, value: usize, timeout: usize, destina
             deadline = deadlineAfter(timeout)
             if deadline == 0 { return EINVAL }
         }
-        return host.asErrno(brix.call4(brix.MEMORY_WAIT, address, value & 0xFFFFFFFF, deadline, 0))
+        return host.asErrno(unsafe { brix.call4(brix.MEMORY_WAIT, address, value & 0xFFFFFFFF, deadline, 0) })
     }
     if operation & ~@intCast(usize, 128) == 1 {
-        return host.asErrno(brix.call3(brix.MEMORY_WAKE, address, value & 0xFFFFFFFF, 0))
+        return host.asErrno(unsafe { brix.call3(brix.MEMORY_WAKE, address, value & 0xFFFFFFFF, 0) })
     }
     if operation & ~@intCast(usize, 128) == 3 || operation & ~@intCast(usize, 128) == 4 {
         const flags = if operation & ~@intCast(usize, 128) == 4 { brix.MemoryRequeue.COMPARE } else { 0 }
@@ -1609,10 +1779,12 @@ const RLIM_INFINITY: usize = 18446744073709551615
 
 fn limit(which: usize, into: usize) -> isize {
     if into == 0 { return 0 }
-    // The stack's 8 MiB, open files 64 (std's descriptors), the rest none.
+    // The stack's 8 MiB; open files as many as a process's table has
+    // slots (brix.SLOTS: nothing holds a program to fewer, so the limit
+    // now and the most are the same); the rest none.
     var value = RLIM_INFINITY
     if which == 3 { value = 8388608 }
-    if which == 7 { value = 64 }
+    if which == 7 { value = brix.SLOTS }
     words(into)[0] = value
     words(into)[1] = value
     return 0
@@ -1622,12 +1794,10 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     // Files and descriptors.
     if number == 0 {
         if isRandomSource(a1) { return randomRead(a2, a3) }
-        if isNonBlocking(a1) && wouldWait(a1, false) { return EAGAIN }
-        return host.read(signed(a1), a2, a3)
+        return stream(a1, a2, a3, false, false)
     }
     if number == 1 {
-        if isNonBlocking(a1) && wouldWait(a1, true) { return EAGAIN }
-        return host.write(signed(a1), a2, a3)
+        return stream(a1, a2, a3, true, false)
     }
     if number == 2 { return openPath(host.AT_FDCWD, a1, a2, a3) }
     if number == 257 { return openPath(signed(a1), a2, a3, a4) }
@@ -1638,12 +1808,12 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     }
     if number == 4 { return statPath(host.AT_FDCWD, a1, a2, 0) }
     if number == 6 { return statPath(host.AT_FDCWD, a1, a2, AT_SYMLINK_NOFOLLOW) }
-    if number == 5 { return host.fileStatus(signed(a1), a2) }
-    if number == 262 { return if a2 == 0 || text(a2)[0] == 0 { host.fileStatus(signed(a1), a3) } else { statPath(signed(a1), a2, a3, a4) } }
+    if number == 5 { return unsafe { host.fileStatus(signed(a1), a2) } }
+    if number == 262 { return if a2 == 0 || text(a2)[0] == 0 { unsafe { host.fileStatus(signed(a1), a3) } } else { statPath(signed(a1), a2, a3, a4) } }
     if number == 332 { return statxPath(signed(a1), a2, a3, a4, a5) }
     if number == 8 { return host.seek(signed(a1), signed(a2), a3) }
-    if number == 17 { return host.readAt(signed(a1), a2, a3, a4) }
-    if number == 18 { return host.writeAt(signed(a1), a2, a3, a4) }
+    if number == 17 { return unsafe { host.readAt(signed(a1), a2, a3, a4) } }
+    if number == 18 { return unsafe { host.writeAt(signed(a1), a2, a3, a4) } }
     if number == 19 { return vector(a1, a2, a3, false, -1) }
     if number == 20 { return vector(a1, a2, a3, true, -1) }
     if number == 295 { return vector(a1, a2, a3, false, signed(a4)) }
@@ -1662,27 +1832,25 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return 0
     }
     if number == 32 { return duplicateFrom(a1, 0) }
-    if number == 33 || number == 292 { return duplicateTo(a1, a2) }
+    if number == 33 || number == 292 { return if number == 292 && a1 == a2 { EINVAL } else { duplicateTo(a1, a2) } }
     if number == 72 {
         // fcntl: F_DUPFD 0, F_GETFD 1, F_SETFD 2, F_GETFL 3, F_SETFL 4,
         // F_DUPFD_CLOEXEC 1030 (every handle is close-on-exec here). Of
         // the status flags O_NONBLOCK is kept (nonBlocking).
+        if handleOf(a1) == 0 { return EBADF }
         if a2 == 0 || a2 == 1030 { return duplicateFrom(a1, a3) }
         if a2 == 1 { return 1 }
         if a2 == 3 { return if isNonBlocking(a1) { 2 | @bitCast(isize, O_NONBLOCK) } else { 2 } }
-        if a2 == 4 {
-            if handleOf(a1) == 0 { return EBADF }
-            markNonBlocking(a1, a3 & O_NONBLOCK != 0)
-        }
+        if a2 == 4 { markNonBlocking(a1, a3 & O_NONBLOCK != 0) }
         return 0
     }
     if number == 16 { return control(signed(a1), a2, a3) }
-    if number == 7 { return poll(a1, a2, if signed(a3) < 0 { -1 } else { signed(a3) * 1000000 }) }
-    if number == 271 { return poll(a1, a2, if a3 == 0 { -1 } else { signed(words(a3)[0] * 1000000000 + words(a3)[1]) }) }
-    if number == 23 { return selectSets(a1, a2, a3, a4, if a5 == 0 { -1 } else { signed(words(a5)[0] * 1000000000 + words(a5)[1] * 1000) }) }
-    if number == 270 { return selectSets(a1, a2, a3, a4, if a5 == 0 { -1 } else { signed(words(a5)[0] * 1000000000 + words(a5)[1]) }) }
-    if number == 78 || number == 217 { return host.readDirectory(signed(a1), a2, a3) }
-    if number == 79 { return host.workingDirectory(a1, a2) }
+    if number == 7 { return poll(a1, a2, if signed(a3) < 0 { -1 } else if a3 >= SLEEP_LIMIT / 1000000 { @bitCast(isize, SLEEP_LIMIT) } else { signed(a3 * 1000000) }) }
+    if number == 271 { return poll(a1, a2, if a3 == 0 { -1 } else { waitLength(a3, false) }) }
+    if number == 23 { return selectSets(a1, a2, a3, a4, if a5 == 0 { -1 } else { waitLength(a5, true) }) }
+    if number == 270 { return selectSets(a1, a2, a3, a4, if a5 == 0 { -1 } else { waitLength(a5, false) }) }
+    if number == 78 || number == 217 { return unsafe { host.readDirectory(signed(a1), a2, a3) } }
+    if number == 79 { return unsafe { host.workingDirectory(a1, a2) } }
     if number == 80 { return host.changeDirectory(text(a1)) }
     if number == 81 { return host.asErrno(brix.setDirectory(handleOf(a1))) }
     if number == 82 { return host.renameAt(host.AT_FDCWD, text(a1), host.AT_FDCWD, text(a2), 0) }
@@ -1695,11 +1863,11 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 263 { return host.removeAt(signed(a1), text(a2), a3) }
     if number == 86 { return host.linkAt(host.AT_FDCWD, text(a1), host.AT_FDCWD, text(a2), 0) }
     if number == 265 { return host.linkAt(signed(a1), text(a2), signed(a3), text(a4), a5) }
-    if number == 158 { return if a1 == 0x1002 { host.asErrno(brix.setThreadPointer(a2)) } else { EINVAL } }
+    if number == 158 { return if a1 == 0x1002 { host.asErrno(unsafe { brix.setThreadPointer(a2) }) } else { EINVAL } }
     if number == 88 { return host.symbolicLink(text(a1), text(a2)) }
     if number == 266 { return host.symbolicLink(text(a1), text(a3)) }
-    if number == 89 { return host.readLink(text(a1), a2, a3) }
-    if number == 267 { return host.readLink(text(a2), a3, a4) }
+    if number == 89 { return unsafe { host.readLink(text(a1), a2, a3) } }
+    if number == 267 { return unsafe { host.readLink(text(a2), a3, a4) } }
     if number == 90 { return host.changeModeAt(host.AT_FDCWD, text(a1), a2) }
     if number == 268 { return host.changeModeAt(signed(a1), text(a2), a3) }
     if number == 91 { return host.asErrno(brix.nodeSet(handleOf(a1), brix.NodeSet.MODE, a2)) }
@@ -1707,7 +1875,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 260 { return host.changeOwnerAt(signed(a1), text(a2), a3, a4, a5) }
     if number == 93 { return host.asErrno(brix.own(handleOf(a1), a2 & 0xFFFFFFFF, a3 & 0xFFFFFFFF)) }
     if number == 95 { return signed(host.setUmask(a1)) }
-    if number == 280 { return host.setTimesAt(signed(a1), a2, a3, a4) }
+    if number == 280 { return unsafe { host.setTimesAt(signed(a1), a2, a3, a4) } }
     if number == 76 {
         const opened = host.open(text(a1), 1, 0)
         if opened < 0 { return opened }
@@ -1719,12 +1887,15 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 285 { return if a2 == 0 { host.truncate(signed(a1), a3 + a4) } else { EOPNOTSUPP } }
     if number == 162 { return host.syncAll() }
     if number == 74 || number == 75 || number == 306 { return host.syncFile(signed(a1), number == 75) }
-    if number == 137 { return host.fileSystemStatus(text(a1), a2) }
-    if number == 138 { return host.fileSystemStatus("/".pointer, a2) }
+    if number == 137 { return unsafe { host.fileSystemStatus(text(a1), a2) } }
+    if number == 138 { return unsafe { host.fileSystemStatus("/".pointer, a2) } }
     if number == 436 {
-        // close_range.
+        // close_range (as far as the program has descriptors: the first
+        // 64, those beyond that host or descriptorOf saw, and those it
+        // began with).
         var descriptor = a1
-        while descriptor <= a2 && descriptor < 64 {
+        const end = host.descriptorsEnd()
+        while descriptor <= a2 && descriptor < end {
             markRandomSource(descriptor, false)
             markNonBlocking(descriptor, false)
             _ = host.close(signed(descriptor))
@@ -1740,9 +1911,9 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         var done: usize = 0
         while done < a4 {
             const want = if a4 - done < 4096 { a4 - done } else { 4096 }
-            const got = host.read(signed(a2), @intFromPtr(&buffer), want)
+            const got = unsafe { host.read(signed(a2), @intFromPtr(&buffer), want) }
             if got <= 0 { break }
-            const put = host.write(signed(a1), @intFromPtr(&buffer), @bitCast(usize, got))
+            const put = unsafe { host.write(signed(a1), @intFromPtr(&buffer), @bitCast(usize, got)) }
             if put <= 0 { break }
             done += @bitCast(usize, put)
         }
@@ -1776,7 +1947,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return @intCast(isize, @intCast(usize, self_().pid))
     }
     if number == 60 {
-        brix.threadExit(a1, 0, 0)
+        unsafe { brix.threadExit(a1, 0, 0) }
         return 0
     }
     if number == 231 {
@@ -1821,7 +1992,12 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     if number == 130 { return sigsuspend(a1) }
     if number == 63 { return uname(a1) }
     if number == 99 { return sysinfo(a1) }
-    if number == 97 || number == 302 { return limit(a1, if number == 302 { a4 } else { a2 }) }
+    // getrlimit(resource, limit*), and prlimit64(process, resource,
+    // new*, old*), whose resource is its second argument (what mlxlibc's
+    // getrlimit and sysconf call: read from the first, the process,
+    // every resource said no limit).
+    if number == 97 { return limit(a1, a2) }
+    if number == 302 { return limit(a2, a4) }
     if number == 160 { return 0 }
     if number == 98 {
         zero(a2, 144)
@@ -1849,6 +2025,7 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
     // Time.
     if number == 228 { return clockGet(a1, a2) }
     if number == 229 {
+        if !knownClock(a1) { return EINVAL }
         if a2 != 0 {
             words(a2)[0] = 0
             words(a2)[1] = 1
@@ -1873,19 +2050,17 @@ fn dispatch(number: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize
         return seconds
     }
     if number == 35 { return nanosleep(a1) }
-    if number == 230 { return nanosleep(a3) }
+    if number == 230 { return clockNanosleep(a1, a2, a3) }
     if number == 227 { return EPERM }
     if number == 318 { return brix.randomFill(bytes(a1)[0..a2]) }
     // Sockets.
     if number == 53 { return socketPair(a1, a2, a4) }
     if number == 41 { return EAFNOSUPPORT }
     if number == 44 {
-        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, true) { return EAGAIN }
-        return host.write(signed(a1), a2, a3)
+        return stream(a1, a2, a3, true, a4 & MSG_DONTWAIT != 0)
     }
     if number == 45 {
-        if (a4 & MSG_DONTWAIT != 0 || isNonBlocking(a1)) && wouldWait(a1, false) { return EAGAIN }
-        return host.read(signed(a1), a2, a3)
+        return stream(a1, a2, a3, false, a4 & MSG_DONTWAIT != 0)
     }
     if number == 48 { return 0 }
     return ENOSYS

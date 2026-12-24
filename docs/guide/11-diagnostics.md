@@ -87,6 +87,10 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E6004` | `UseOfUninitializedValue` | — |
 | `MLX-E6005` | `UseOfPartiallyMovedValue` | — |
 | `MLX-E6006` | `InvalidAutomaticDeinitializer` | `tests/217_autodrop_signature_error.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-E6007` | `BorrowEscapes` | `tests/threads/e6007_assign_borrow.mlx`, `e6007_borrow_escapes_call.mlx` and the other `e6007_*` fixtures — see [the reference](../reference/diagnostics-selfhost.md) |
+| `MLX-E6008` | `BorrowedOwnerChanged` | `tests/threads/e6008_mutate_while_borrowed.mlx`, `e6008_same_call.mlx` and the other `e6008_*` fixtures — see [the reference](../reference/diagnostics-selfhost.md) |
+| `MLX-E6010` | `OverwriteOfInitializedValue` | — (not emitted yet: `mlx4` says it as `MLX-W6002`, "`o` still holds a value", and as `MLX-E6002` for a class-qualified type) |
+| `MLX-W6002` | `OwnershipRuleNotYetAnError` | a warning: the program is built. `tests/threads/warning_channel.mlx`, `tests/threads/e6002_*.mlx`, `tests/threads/e6001_*.mlx` — see [Ownership](06-ownership.md), "The rules the compiler holds a program to", and [the reference](../reference/diagnostics-selfhost.md) |
 
 ## Pointer, memory, safety, atomics (`MLX-E7xxx`)
 
@@ -95,8 +99,13 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-E7001` | `InvalidDereference` | — |
 | `MLX-E7002` | `AlignmentViolation` | `tests/18_invalid_pointer_alignment.mlx` — see [Unsafe and safety](09-unsafe-and-safety.md) |
 | `MLX-E7003` | `InvalidUnionAccess` | — |
-| `MLX-E7004` | `UnsafeOperationOutsideUnsafeBlock` | `tests/14_unsafe_ptr_builtin.mlx` — see [Unsafe and safety](09-unsafe-and-safety.md) |
+| `MLX-E7004` | `UnsafeOperationOutsideUnsafeBlock` | `tests/14_unsafe_ptr_builtin.mlx`; the raw boundary's rules, each with a `help:` line that says what to write: `tests/threads/e7004_*.mlx` (a call of an `extern("syscall")` function: `e7004_raw_system_call.mlx`) — see [Unsafe and safety](09-unsafe-and-safety.md) |
 | `MLX-E7005` | `InvalidAtomicOrdering` | — |
+| `MLX-E7007` | `UnsynchronizedSharedAccess` | `tests/threads/e7007_shared_direct.mlx`, `e7007_shared_copy.mlx`, `e7007_owned_atomic_load.mlx` — see [the reference](../reference/diagnostics-selfhost.md) |
+| `MLX-E7009` | `WriteThroughImmutable` | `tests/threads/e7009_write_immutable.mlx`, `e7009_owned_through_const.mlx` |
+| `MLX-E7010` | `InvalidClassConversion` | `tests/threads/e7010_immutable_to_mut.mlx`, `e7010_local_to_immutable.mlx`, `e7010_owned_undefined.mlx`, `e7010_undefined_pointer_to_sealed.mlx` |
+| `MLX-E7011` | `SharedPlacement` | `tests/threads/e7011_shared_holds_local.mlx`, `e7011_owned_pointee_local.mlx` and the other `e7011_*` fixtures |
+| `MLX-E7013` | `SealedType` | `tests/threads/e7013_sealed_literal.mlx`, `e7013_sealed_undefined.mlx`, `e7013_sealed_method.mlx`, `e7013_many_pointer_index.mlx`, `e7013_shared_allocator_literal.mlx` |
 
 ## ABI, extern, target legality (`MLX-E8xxx`)
 
@@ -104,7 +113,11 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | --- | --- | --- |
 | `MLX-E8001` | `UnsupportedAbiType` | — |
 | `MLX-E8002` | `InvalidExternSignature` | — |
-| `MLX-E8003` | `MissingCpuFeature` | — |
+| `MLX-E8003` | `MissingCpuFeature` | `tests/asm/effects.mlx` ([Inline assembly](../reference/assembly.md)) |
+| `MLX-E8010` | `InvalidAssemblyText` | `tests/asm/places.mlx` |
+| `MLX-E8011` | `InvalidAssemblyOperand` | `tests/asm/operands.mlx`, `shared.mlx`, `tuple.mlx` |
+| `MLX-E8012` | `UndeclaredAssemblyEffect` | `tests/asm/effects.mlx` |
+| `MLX-E8013` | `InvalidAssemblyFlow` | `tests/asm/effects.mlx` |
 
 ## Lowering, codegen, object writer, linker (`MLX-E9xxx`)
 
@@ -122,6 +135,8 @@ A compile-error fixture is checked with `tests/run_error.sh`:
 | `MLX-W3002` | `UnusedImport` | — |
 | `MLX-W4001` | `UnreachableCode` | — |
 | `MLX-W6001` | `RedundantMove` | `tests/21_redundant_move_warning.mlx` — see [Ownership](06-ownership.md) |
+| `MLX-W7004` | `LinuxThreadOnBrix` | `tests/threads/w7004_spawn_brixos.mlx`, built with `--target=x86_64-brixos` |
+| `MLX-W7005` | `AtomicWriteThroughConst` | `tests/threads/w7005_atomic_through_const.mlx` |
 
 `-Werror` promotes every warning to an error without changing its code.
 

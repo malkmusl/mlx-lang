@@ -217,6 +217,20 @@ called, and is read into memory for its tables; `std.turns` finds the
 arena by asking the kernel of each page (`mincore`); and `fail` needs no
 signal on any system, it calls the handler itself
 (`tools/check_brix_crash.sh` runs the host's crashes there).
+After its frames every report says the build id of its program, when it
+has one (the GNU build-id note mlx-ld writes: `voyager build-id 8ecc...`),
+and of each other file a frame was left unnamed in. It says which build
+crashed, and `mlx-name-frames REPORT` (`tools/name-frames`) names
+FILE+0xOFFSET frames from the twin with the symbols that says the same
+id: a stripped program's, and any program's whose handler failed while
+it named them. A handler that fails runs again and says what is left:
+the frames from there as the file and the offset; the signal and the
+address in place of a reason it had not said yet; after a second
+failure the frames as their addresses; and without memory for a report
+one line with the signal, the address and where the program stopped.
+`MLX_CRASH_TEST_FAULT=1`...`5` in a program's environment makes the
+handler fail at each of those places (the checks' own, as
+`MLX_LIVE_TEST_CLOCK` is).
 
 `std.diagnostics` (`std/src/diagnostics.mlx`) is the one closed interface
 the runtime's diagnostics write through, for the processor and the GPU
@@ -516,6 +530,41 @@ go through are checked against the system's libraries' pixels:
 `tests/373_colorprofile_runtime.mlx` (std.colorprofile's transforms, against
 Little CMS).
 
+A program that shows pictures from the net asks `std.png`, `std.jpeg` and
+`std.webp` in the same way (`std.pixels`, `std/src/pixels.mlx`):
+
+```mlx
+const jpeg = @import("std.jpeg")
+const raster = @import("std.pixels")
+
+// Of as many bytes as have come: known, more (are needed) or refused.
+var header: raster.Header = undefined
+if jpeg.header(&header, data, length, allocator) == raster.Look.known {
+    // header.width, header.height, header.orientation, header.animated,
+    // header.opaque (the format has nothing see-through)
+}
+
+// The whole file, at half the size, as premultiplied words.
+var target: raster.Target = undefined
+target.width = header.width
+target.height = header.height
+target.shift = 1
+target.partial = false
+target.stride = raster.reduced(header.width, 1) * 4
+target.pixels = pixels
+const status = jpeg.decodeWords(&target, data, length, allocator)
+```
+
+`shift` is 0 (the picture as it is) to 3 (an eighth): JPEG's inverse DCT
+makes the smaller picture itself, WebP averages luma and chroma before
+they become colours, PNG and lossless WebP average the pixels. `rows`
+tells how many rows of the target are there: all of them, or fewer for a
+file that is damaged or cut short. With `partial` the file is still
+coming: the rows are those its bytes hold (of a progressive JPEG all of
+them as soon as the first scan is there). `webp.Animation` gives an animation's
+frames as words one at a time, each decoded when `frameWords` asks for it.
+`tests/841_image_words_runtime.mlx` checks all of it.
+
 `std.png` (`std/src/png.mlx`) decodes PNG images into premultiplied ARGB
 words (`0xAARRGGBB`, the `wl_shm` and compositor convention), for icons
 and the like:
@@ -646,7 +695,9 @@ length)` (the CRC-32 of gzip, zlib, PNG and ZIP, 0 to start),
 `137_bootstrap_arena_allocators_runtime.mlx`,
 `296_general_purpose_allocator_runtime.mlx`,
 `314_debug_allocator_runtime.mlx`, `315_tinypage_runtime.mlx`
-(`tests/run_debug_allocator.sh`)
+(`tests/run_debug_allocator.sh`),
+`775_page_allocator_alignment_runtime.mlx`,
+`780_allocator_lengths_runtime.mlx` (`tests/run_std_modules.sh`)
 
 `spec/04-stdlib/mem.xml` specifies an `Allocator` with `alloc`/`resize`/`free`
 operations, four allocator kinds (`PageAllocator`, `ArenaAllocator`,
@@ -680,13 +731,16 @@ pub const Allocator = struct {
 
 All four spec'd allocators are implemented: `page_allocator.mlx` (backed
 directly by `mmap`/`munmap` via `std.os.linux`, small blocks on tiny
-pages, below), `arena_allocator.mlx`
+pages, below; an alignment above a page is met by mapping more and giving
+the rest back), `arena_allocator.mlx`
 (bump-allocates out of one page-allocated block, with `reset`/`deinit`;
 as Zig's, its last block grows and shrinks in place, so a list growing at
 the arena's end is not copied and what it gives back is used again),
 `fixed_buffer_allocator.mlx` (bump-allocates over a caller-owned buffer,
 with `reset`), and `general_purpose_allocator.mlx`, the heap for blocks of
-any size freed in any order, for every thread of a process at once:
+any size freed in any order, for every thread of a process at once. Each
+refuses (null) a length that no address space holds, however it would
+wrap with the alignment:
 
 ```mlx
 var heap = std.general_purpose_allocator.init(std.page_allocator.init())
@@ -1157,7 +1211,10 @@ specialized over.
 **Implementation:** `std/src/containers/hash_map.mlx`,
 `std/src/containers/array_list.mlx`
 **Source tests:** `387_hash_map_runtime.mlx`, `388_array_list_runtime.mlx`,
-`389_hash_set_runtime.mlx`
+`389_hash_set_runtime.mlx`, `770_array_list_capacity_runtime.mlx`,
+`771_hash_map_capacity_runtime.mlx`,
+`777_zero_sized_elements_runtime.mlx`,
+`779_array_list_owned_slice_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The containers of the standard library, generic over their key, value and
 element types, in an allocator's memory, and freed by the language's drop
@@ -1217,17 +1274,21 @@ an `AutoHashMap(K, Nothing)` with `insert`, `contains`, `remove`,
 | `append(value)`, `appendSlice(values)`, `appendNTimes(value, n)`, `insert(index, value)` | false without memory |
 | `orderedRemove(index) -> T`, `swapRemove(index) -> T`, `pop() -> ?T` | |
 | `ensureTotalCapacity(n)`, `ensureUnusedCapacity(n)`, `resize(n)` | grown by half and a little more; `resize` leaves new elements undefined |
-| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> []T` | `toOwnedSlice`: the block at its size, the list's no more |
+| `clearRetainingCapacity()`, `clearAndFree()`, `toOwnedSlice() -> ?[]T` | `toOwnedSlice`: the block at its size, the list's no more (null, and the list as it was, without memory to cut it) |
 
-Out of memory is answered (false, null), not trapped. Tests 387 to 389
-put and take 100 000 entries each under `MLX_LEAK_CHECK` and show every
-block given back; they run once the compiler takes a struct type in a
-function body (`fn HashMap(...) -> type { return @noncopy(struct) { ... } }`).
+Out of memory is answered (false, null), not trapped, and at once for a
+count no memory holds (`appendNTimes(value, n)` with an `n` near 2^64,
+read from a file: false, the list as it was; tests 770 and 771).
+Elements, keys and values of a type of no size (`struct {}`) are counted
+and take no memory. Tests 387 to 389 put and take 100 000 entries each
+under `MLX_LEAK_CHECK` and show every block given back
+(`tests/run_std_modules.sh`).
 
 ## Hashing (`std.hash`)
 
 **Implementation:** `std/src/hash.mlx`
-**Source tests:** `386_hash_runtime.mlx` (`tests/run_std_modules.sh`),
+**Source tests:** `386_hash_runtime.mlx`,
+`772_hash_float_keys_runtime.mlx` (`tests/run_std_modules.sh`),
 `391_hash_aggregates_runtime.mlx`
 
 ```mlx
@@ -1246,8 +1307,8 @@ word, and `combine(seed, hash)` folds a hash into a running one, in
 order. `autoHash(T, value)` and `autoEql(T, a, b)` derive a hash and an
 equality from the type by reflection: integers (masked to their width and
 sign-extended, so a value hashes alike at every width), bools, enums,
-floats by their bits, pointers by address, optionals (null apart from
-any value), slices and arrays (plain elements as bytes in one wyhash
+floats by their bits (0.0 and -0.0 are two keys, a NaN is equal to
+itself), pointers by address, optionals (null apart from any value), slices and arrays (plain elements as bytes in one wyhash
 call, others element by element), structs and tuples field by field.
 `StringContext` is the context `std.StringHashMap` takes;
 `AutoContext(K)` is in `std/src/containers/hash_map.mlx` until the
@@ -1276,12 +1337,16 @@ portable `std.fs` facade split by backend): `open`/`openAt`, `close`,
 `writeAllBytes`, `seek`, `status`/`statusAt`/`fileStatus`/`extendedStatus`
 (`stat`/`statx`), `getWorkingDirectory`/`changeDirectory`, `delete`/
 `deleteAt`, `rename`/`renameWithFlags`, `makeDir`/`removeDir`, `chmod`,
-`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`, and
-`sync*`. `readDirectory` (`getdents64`) is the raw primitive; `entries`
-and `nextEntry` iterate a directory through a buffer the caller gives
-(`Entries`, each `Entry` a borrowed name, its `ENTRY_*` kind and inode,
-`failed` set when a read or a record goes wrong), and `isDotName` tells
-`.` and `..` apart (`tests/277_fs_entries_runtime.mlx`):
+`changeOwner`, `hardLink`/`symbolicLink`/`readLink`, `makePipe`/`splice`,
+`mapFile`/`unmapFile`/`releaseMapped` (a file read where it lies; the pages
+of a part done with given back), `lock` (the file for one program alone
+until it closes it or ends, not waited for: `flock`; `LOCKED` when another
+one has it, an errno on brixOS, whose files take none) and `sync*`. `readDirectory` (`getdents64`)
+is the raw primitive; `entries` and `nextEntry` iterate a directory through
+a buffer the caller gives (`Entries`, each `Entry` a borrowed name, its
+`ENTRY_*` kind and inode, `failed` set when a read or a record goes wrong),
+and `isDotName` tells `.` and `..` apart
+(`tests/277_fs_entries_runtime.mlx`):
 
 ```mlx
 var reader = std.fs.entries(directory, buffer, 8192)
@@ -1473,7 +1538,8 @@ can use it too.
   infinity, of a negative number NaN; `exp` overflows to infinity past
   709.78 and underflows to 0 below -745.13.
 - `pow(x, y)` for `x > 0` (`exp(y ln x)`: a few ulps for results up to
-  about 2^50), `cbrt(x)` for any sign.
+  about 2^50), `cbrt(x)` for any sign, within an ulp over the whole range
+  (test 778).
 - `powr(x, y)` is `pow` with the whole exponents taken by squaring in
   pairs of doubles: the nearest double as a rule (`powr(2.0, 3.0)` is 8,
   `powr(10.0, -2.0)` is 0.01, which `exp(y ln x)` need not give; within
@@ -1754,15 +1820,18 @@ while conf.next(&lines, &entry) {
 ## Patterns (`std.glob`)
 
 **Implementation:** `std/src/glob.mlx`
-**Source tests:** `357_glob_runtime.mlx` (run by `tests/run_std_modules.sh`)
+**Source tests:** `357_glob_runtime.mlx`, `774_glob_stars_runtime.mlx`,
+`776_glob_quoted_sets_runtime.mlx` (run by `tests/run_std_modules.sh`)
 
 The shell's patterns, as fnmatch has them: `*`, `?` and sets (`[a-z]`,
 `[!...]` or `[^...]`, a `]` first a member, a `[` without its `]` itself),
 over whole byte strings. `matches(pattern, text)` takes a backslash as
 making the next byte stand for itself; `matchesQuoted(pattern, literal,
-text)` takes the bytes a shell quoted instead (`literal[i] & 1`). flux's
-pathname expansion, `case` and `${...#...}`, and ls's `--ignore` and
-`--hide` use it.
+text)` takes the bytes a shell quoted instead (`literal[i] & 1`), in a set
+too: a quoted `!`, `^` or `-` is one of its members. flux's pathname
+expansion, `case` and `${...#...}`, and ls's `--ignore` and `--hide` use
+it. A pattern of many stars takes no longer than its length times the
+text's.
 
 ## Starting programs (`std.spawn`)
 
@@ -2348,7 +2417,9 @@ examples among others.
 std.crypto against its standards' vectors in `362_crypto_symmetric_runtime.mlx`
 (HMAC, HKDF, PBKDF2, AES, GCM, key wrap, ChaCha20-Poly1305) and
 `363_crypto_public_key_runtime.mlx` (X25519, Ed25519, ECDSA and ECDH on P-256,
-P-384 and P-521); std.asn1 and std.x509 on a small PKI in
+P-384 and P-521); its two implementations, the processor's and Mlx's,
+against each other in `840_crypto_machine_runtime.mlx` ("What the processor
+does itself" below); std.asn1 and std.x509 on a small PKI in
 `364_x509_runtime.mlx`, and on chains as servers send them (a root's
 cross-signed copy, expired, after the root's intermediate; two
 intermediates of one name, the first leading nowhere; a root's
@@ -2356,8 +2427,12 @@ distrust-after date; authorities that all sign one another, whose
 search stops after `x509.SIGNATURES_MAX` signatures; a root's own basic
 constraints, key usage and path length; what `x509.explain` says of
 each, control characters of a certificate's names written "?") in
-`558_x509_paths_runtime.mlx`; std.sql, the SQLite-compatible engine under
-mlx-sqlite3, in `372_sql_runtime.mlx`
+`558_x509_paths_runtime.mlx`, and on chains whose server left an issuer
+out, fetched from where the certificate names it (`x509.verifyFetching`,
+std.http.issuers; "Issuers a server left out" below) in
+`559_x509_aia_runtime.mlx` and `730_issuer_reach_runtime.mlx`; std.sql,
+the SQLite-compatible engine under mlx-sqlite3, in
+`372_sql_runtime.mlx`
 
 **Normative source:** none yet (RFC 8017 for RSA; `tools/check_gcrypt.sh`
 compares the libgcrypt shim, whose limb arithmetic is this module's, with
@@ -2387,7 +2462,42 @@ worked out and p q = n checked; 6 KB, kept where it was initialized):
 and `generateKey(key, allocator, bits, e)`. The private operation runs
 by the CRT on std.crypto.bignum and its result is checked with e before
 it is given out. Test 384 checks the arithmetic and signatures and
-ciphers against values Python computed, and a generated key.
+ciphers against values Python computed, and a generated key. A
+`PublicKey`'s numbers are on the heap: `publicKeyDeinit` (and
+`privateKeyDeinit`, for the public part too) gives them back.
+
+### What the processor does itself (`std.crypto.machine`)
+
+On x86-64 the products modulo P-256's and P-384's primes, 2^255 - 19 and
+any odd number, AES, GHASH, ChaCha20, Poly1305 and SHA-1/2 are there in
+the processor's own instructions as well as in Mlx. Which of them run is
+asked of the processor once (`machine.has`): `WORDS` every x86-64 has,
+`SHUFFLE` (SSSE3), `AES` (AES-NI and PCLMULQDQ) and `SHA` most; elsewhere,
+and on other processors, the Mlx code runs, with the same results.
+`machine.limit` turns features off, for tests.
+
+The functions are in `std/src/crypto/x86_64/*.mlx`: Mlx functions whose
+text is [`@asm`](assembly.md), one instruction after another as they were
+worked out, with their macros and tables. They work on their caller's
+numbers where these lie. The curves' computations, whose points and tables
+are more than a function's frame holds, have them in memory of
+std.crypto.machine's own (eight areas of 12 KiB, `take` and `give`, wiped
+when they are given back), and a thread that finds none free yields until
+one is.
+
+What is done with a secret takes the same steps and reads the same memory
+whatever the secret is, in both (AES without the processor's instructions
+is bitsliced). The curves' functions look at a secret only to refuse it: a
+scalar or nonce of 0 or not below the order, a product at infinity, r or s
+of 0. What verifies public values may look at them.
+
+`tools/check_crypto.sh` asks tests/support/crypto_answers.mlx thousands of
+questions, with the processor's instructions and without, and compares
+with OpenSSL (Python's cryptography) and, with `--wycheproof DIRECTORY`,
+with Project Wycheproof's vectors. It also runs
+tests/support/crypto_secrets.mlx under valgrind, which takes the secrets
+for undefined memory and so reports every branch and every address made of
+one: only the refusals above may be found.
 
 ## HTTP (`std.http.*`)
 
@@ -2453,7 +2563,13 @@ chain verified against the system's CA bundle (std.platform's
 `/system/settings/certificates` on brixOS, loaded when first needed) or a
 trust store given (`setTrustStore`), and refused otherwise unless
 `insecure` is set (why in `tlsFailure` and `certificateFlags`, in words
-in `tlsReason`: "certificate: unknown authority (GTS Root R1)"). https://
+in `tlsReason`: "certificate: unknown authority (GTS Root R1)"). An
+intermediate certificate the server left out is fetched from the http://
+address its certificate names (`fetchIssuers`, on unless a program sets
+it false; never for an `insecure` session; `std.http.issuers` below),
+and the reason says when it could not be ("certificate: unknown
+authority (WR2); the issuer could not be fetched from pki.goog (status
+404)"). https://
 goes through an HTTP proxy by CONNECT when the session is given one
 (`setProxy`, `clearProxy`; `std.http.proxy` below): the TLS handshake,
 its server name the origin's, runs in the tunnel, and the connection is
@@ -2467,6 +2583,52 @@ The errors name what went wrong: `badUrl`, `resolve`, `connect`, `tls`,
 HTTP). Everything is synchronous. `tests/382_http_client_runtime.mlx`
 runs a session against a server of its own in a child process on the
 loopback.
+
+### Many requests at once (`std.http.engine`)
+
+`std/src/http/engine.mlx` is the client of a program with many requests on
+their way (the browser's port of WebKit: `projects/webkit/PORT.md`,
+"Network"): one engine for the process, requests started from any thread,
+their answers told in callbacks (`Handler`: `head`, `data` as often as it
+takes, `done` once). HTTP/2 where the server agrees on it by ALPN, HTTP/1.1
+elsewhere. Redirects, cookies and caches are its caller's.
+
+- *Connections* belong to an origin: scheme, host, port, proxy and the
+  partition the caller names (a browser: the site of the page). HTTP/2 has
+  one of an origin, HTTP/1.1 six (`SIX`), all together `CONNECTIONS` at
+  most; idle ones are closed after a while. A connection the server closed
+  meanwhile is replaced, and the request on it sent again when repeating it
+  does no harm (RFC 9110 9.2.2: a GET, never a POST that may have
+  arrived). A certificate that names other hosts too does not make one
+  host's connection another's.
+- *Threads*: one (`run`) moves the bytes of every connection and calls the
+  handlers, which must not wait; up to 32 (`serve`), as many as are needed,
+  open connections (names, handshakes, a proxy's CONNECT) and do what the
+  program gives them (`work`). A request that waits for its answer holds
+  none. The program makes the threads when `Threads.spawn` asks.
+- *What is not read* does not come: `consumed(x, count)` says that bytes
+  were used, and a stream's window (HTTP/1.1: the socket) waits for that.
+- `cancel` frees the stream at once (HTTP/2) or closes the connection
+  (HTTP/1.1); `prioritize` changes the urgency (RFC 9218's, 0 to 7) of a
+  request on its way; `preconnect` opens a connection for one to come.
+
+Under it, each without a socket and usable alone: `std.http.http2` (RFC
+9113: streams, flow control with a window of 6 MiB for a stream and 16 MiB
+for a connection, priorities; limits on what a server may cost: header
+blocks and CONTINUATION frames, and a budget for frames that bring
+nothing, resets, settings and pings among them), `std.http.hpack` (RFC
+7541, the decoded list bounded), `std.http.http1` (answers read as their
+bytes come), `std.http.coding` (gzip and deflate undone in pieces),
+`std.http.buffer`, and `std.http.secure` (the TLS handshake, which
+std.http.client uses too). A body whose Content-Length has arrived is
+whole, also when the server resets the stream then instead of ending it.
+
+Tests: `820_http_hpack_runtime.mlx` (RFC 7541's examples),
+`821_http_http2_runtime.mlx` (frames made by hand, hostile ones among
+them), `823_http_http1_runtime.mlx`, `824_http_engine_runtime.mlx` and
+`833_http_engine_resumed_runtime.mlx` (against `tests/support/http_server.mlx`,
+a server of both protocols in processes of its own),
+`825_http_coding_runtime.mlx`.
 
 ### Proxies (`std.http.proxy`)
 
@@ -2501,6 +2663,207 @@ environment and the settings file, then a session through a CONNECT
 relay of its own (credentials, 407, 405, an answer that is not HTTP,
 hosts that go direct, a TLS server that asks for P-384 by a
 HelloRetryRequest).
+
+### Certificates verified before (`std.x509`, `std.x509.verified`)
+
+`x509.verifyServer(store, chain, &count, room, host, moment, issuers)` is
+what std.tls verifies a server's chain with: `verifyPath`, or
+`verifyFetching` with `issuers`, and the same flags; but what verified a
+short while ago is answered from memory. Two things are remembered, for
+all of the process's threads:
+
+- that a chain verified with nothing wrong. The key is the SHA-256 of
+  everything that goes into the verification but the time: the
+  certificates the server sent, exactly and in their order, the host,
+  the store's anchors with their distrust-after dates
+  (`TrustStore.identity`), the rules' version, whether issuers may be
+  fetched. It holds for 30 minutes at most, never outside the time in
+  which every certificate of its path is valid (the anchor among them),
+  and not when the clock was set back; 256 chains, the one used longest
+  ago goes first;
+- that a CA certificate was signed by its issuer's key, 128 of them. A
+  chain never seen under an intermediate seen before costs one signature.
+
+What did not verify is verified anew every time, and the signature a
+server makes in the handshake is not among these: it is checked in every
+full handshake. `x509.forgetVerified()` forgets all of it, the issuers
+fetched too; `x509.signaturesChecked()` counts the signatures the process
+has checked. `verifyPath`, `verifyChain` and `verifyFetching` ask no
+chain from memory (a CA's signature they do). Test
+`830_x509_remembered_runtime.mlx`.
+
+### Sessions taken up again (`std.tls`, `std.tls.sessions`)
+
+`tls.setResumption(client, owner, partition, port)`, before `tls.start`,
+lets a connection offer a session the server gave an earlier one, and
+keeps those this one gets. A server that takes it up sends no
+certificate and no signature; in TLS 1.2 a round trip goes, too.
+`tls.wasResumed` says so, `tls.peerCertificate` gives the certificates of
+the handshake the session goes back to. It is off unless asked for, and
+without a trust store and a server name.
+
+- *Whose a session is.* It is found by the host, the port, the owner, the
+  partition, the trust store (`TrustStore.identity`) and whether issuers
+  are fetched. `owner` is a number of the caller's (a private window, a
+  profile; 0 for none), `partition` the site a request is made for: a
+  ticket is a name the server gave this client, and must not tie its
+  visits from two sites together.
+- *Which are kept.* Those of a connection whose chain verified with
+  nothing wrong; not of one the caller accepted against its flags; in TLS
+  1.2 only with the extended master secret.
+- *How long.* What the server says, at most seven days (TLS 1.2: a day),
+  and never more than seven days after the server last showed its
+  certificate, however often it was resumed since; by the clock and by
+  the monotonic clock, and not when the clock was set back. Before one is
+  offered its chain must be good still (`x509.stillVerified`: from
+  memory, or verified again). A server that comes with another
+  certificate, and a handshake that fails, drop the host's sessions.
+- *TLS 1.3* uses a ticket once, with a new key exchange each time
+  (psk_dhe_ke); nothing is sent before the server answers (no 0-RTT). TLS
+  1.2's tickets and session ids are used until a newer one comes.
+- 256 are kept, eight of a key, in memory only, wiped when they go.
+  `tls.forgetSessions(owner)` lets go of an owner's,
+  `tls.forgetEverything()` of all of them, the verified chains and the
+  fetched issuers. A connection open at that moment keeps none after it.
+
+It also remembers which group a server asked for with a
+HelloRetryRequest, so that the next hello has that key share and the round
+trip is saved.
+
+A whole handshake of TLS 1.2 takes two round trips; `tls.setFalseStart`
+saves the second (RFC 7918). The connection is `connected` once the
+server's certificate and signature were checked, and what is written goes
+with our Finished; `tls.isEarly` says that the server's is still to come.
+Nothing received is given out before it came and was right. Only with a
+server that chose a protocol by ALPN. std.http's connections ask for it.
+
+Tests `831_tls_sessions_runtime.mlx` (the table) and
+`832_tls_resumed_runtime.mlx` (against std.tls.server and answers made by
+hand); `833_http_engine_resumed_runtime.mlx` (std.http.engine's
+connections, for one partition and another); `tools/check_tls.sh` against
+OpenSSL.
+
+### Issuers a server left out (`std.x509`, `std.tls`, `std.http.issuers`)
+
+A server is to send every certificate between its own and a root; some
+leave an intermediate out, and its certificate then says where the
+issuer's is offered (the authorityInfoAccess extension's caIssuers, an
+http:// address; `x509.caIssuers(&certificate, n, &range)` reads the
+n-th). `x509.verifyPath` and `verifyChain` search with what the server
+sent and the trust store alone. `x509.verifyFetching(store, chain,
+&count, room, host, moment, &issuers)` is the same search for a chain
+with room for more: when it found no path to an anchor, it asks the
+fetcher of `issuers` (`issuersInit(&issuers, allocator, fetcher)`,
+`issuersFree`) for the issuer of the certificate the path stopped at,
+lets what came join the chain's candidates (`count` grows) and searches
+again. std.x509 imports no HTTP: the fetcher is an interface,
+`x509.IssuerFetcher` (a context and `fetch(context, url, &answer) ->
+Fetched`: `answer` with the bytes in the room given, `redirect` with the
+new address there, or `noConnection`, `timeout`, `noAnswer`, `status`,
+`tooLarge`, `refused`, `tooNear`), which the layer above fills. The
+rules are std.x509's, whatever the fetcher:
+
+- nothing is fetched when a path to an anchor was found, also one with
+  something wrong (expired, the wrong name), nor for a certificate that
+  names itself as its issuer, nor after the search gave up or met an
+  anchor that distrusts the chain;
+- only an http:// address (`issuerAddressAllowed`): never https or
+  another scheme, whether the certificate or a redirect names it, no
+  user or password, at most `ISSUER_URL_MAX` (512) bytes, printable
+  ASCII without blanks or backslashes;
+- at most `FETCHES_MAX` (4) fetches for one chain, a redirect counting
+  as one and held to the same rules; no address is asked twice, so a
+  certificate that names its own address, two that name each other and
+  a redirect in a circle end the fetching. The time of one is the
+  fetcher's to bound; none begins later than `FETCH_TIME_MS` (ten
+  seconds) after the chain's first;
+- an answer of at most `FETCH_BYTES_MAX` (64 KiB): a certificate in DER,
+  several, or a certs-only PKCS #7 (application/pkix-cert,
+  application/pkcs7-mime), PEM of either tolerated
+  (`x509.certificatesIn`). Of it only what may have issued the
+  certificate asked for is taken (and, of a PKCS #7, what may have
+  issued those), and nothing the chain has already;
+- a fetched certificate is trusted for nothing: it is a candidate like
+  one the server sent, and the path must still end at an anchor of the
+  store and pass every check (dates, constraints, key usages, the
+  anchor's distrust). The `SIGNATURES_MAX` signatures of a search are
+  for all the searches of one chain together.
+
+An issuer that was fetched and then stood on a path with nothing wrong
+is kept for the life of the process (16 certificates, 32 KiB;
+`keptIssuers`, `forgetIssuers`) and tried before the network the next
+time, a candidate like any other. `x509.explainFetching` says what `explain`
+says and, when no authority was found, what became of the fetching:
+"unknown authority (WR2); the issuer could not be fetched from pki.goog
+(no connection)" (or "no answer in time", "status 404", "more than 64
+KiB", "no answer that is HTTP"), "; what pki.goog sent for the issuer is
+not a certificate", "; the certificate fetched from pki.goog is not the
+issuer", "; the issuer's address is not http://", "; the issuer's
+address has a user or password in it", "; the issuer's address redirects
+to one asked already", "; no more than 4 issuers are fetched for a
+chain", "; fetching its issuers took too long", "; the issuer is not
+fetched from 192.168.1.1 (an address nearer to this machine than the
+server's)"; the host's name with control characters written "?", as the
+certificates' names are.
+
+std.tls checks the server's chain with it once the client has a fetcher
+(`tls.setIssuerFetcher(&client, fetcher)`; `issuerCount` says how many
+issuers joined, `explainCertificate` the words above); without one
+nothing is fetched. `std/src/http/issuers.mlx` is the fetcher over HTTP
+(`issuers.fetcher()`, or `fetcherOf(&f)` for a `Fetcher` with a time and
+a `server` of its own): one GET on std.net (brixOS's own sockets there)
+with `Accept: application/pkix-cert, application/pkcs7-mime` and nothing
+of a session's state (no cookies, no credentials, no proxy), the connection
+closed after the answer; a redirect is handed back to std.x509 and not
+followed; the head at most 8 KiB, the body at most the room (a longer
+one given up at its Content-Length, unread); five seconds
+(`TIMEOUT_MS`) for the lookup, the connection and the answer together (a
+lookup gives each name server half of that, so only one that several
+servers leave without an answer takes longer, and nothing is asked
+after it).
+
+**Where it asks.** The host is the certificate's choice, and a
+certificate that does not verify is anybody's: whoever answers a client's
+handshake could have it send a request to a place only the client
+reaches. So `issuers.fetch` asks no address nearer to the machine than
+the server's: `reachOf(&address)` tells an address out on the network
+(`Reach.public`) from a network's own (`network`: 10/8, 172.16/12,
+192.168/16, 169.254/16 with a cloud's metadata service, 100.64/10,
+multicast; fc00::/7, fe80::/10) and this machine's (`machine`: 127/8,
+0/8, ::1), an IPv6 address that carries an IPv4 one (mapped, NAT64,
+6to4) counted as that. A server out on the network names only addresses
+out there; one on a network of its own may name addresses there too (a
+company's authority), one on this machine any. The addresses a name was
+looked up to are judged, each before a connection to it, not the name.
+`Fetcher.server` says where the server is: std.http.client sets it from
+the address it connected to, as the port's WebSockets do; through a
+proxy's tunnel the server's address is not known, and the default holds
+(`Reach.public`). And no port below 1024 but 80 is asked, so no other
+service's.
+
+std.http.client's sessions use it (`fetchIssuers`), and so do wget and
+the WebKit port's loader with no change of their own; the port's
+WebSockets set it on their std.tls client. What is left is what a
+browser does: a server can make its client send this one GET, without a
+body or credentials, to an http:// address as far away as itself, and
+learns nothing of the answer. A program for which that is too much sets
+`fetchIssuers` false (brixOS's logpush does) or no fetcher.
+
+`tests/559_x509_aia_runtime.mlx` checks the rules with a fetcher of its
+own, std.http.issuers against a server in a child process (lengths,
+chunks, the connection's end, 404, too large, slow, cut short,
+redirects) and a session against a TLS server that sends only its own
+certificate; `tests/730_issuer_reach_runtime.mlx` checks which addresses
+are near, and that a listener on 127.0.0.1 gets no connection for a
+server that is not on this machine;
+`tests/731_x509_answer_hostile_runtime.mlx` reads answers with hostile
+bytes in them, nothing mapped past them; `tools/check_tls.sh` runs
+std.tls against `openssl s_server` with the leaf alone and `tools/tls-test/issuers.mlx` on
+127.0.0.1 offering the issuer (found as DER, PEM and PKCS #7 and behind
+a redirect, missing, too large, slow, another certificate, a
+certificate that names its own address, a redirect in a circle, https
+and credentials not asked, nor an address nearer than the server's), and
+wget against the same.
 
 ### Authentication (`std.http.auth`)
 
@@ -2671,6 +3034,20 @@ that also says what became of it (`Lookup`: `found`, `no_server`,
 names up, `bad_name`: the text is no name, and no server was asked).
 `tests/381_net_runtime.mlx` checks the addresses, a connection on the
 loopback, the DNS messages and the lookups that need no server.
+
+Three modules stand on it, for programs with many connections
+(`tests/822_net_names_race_runtime.mlx`):
+
+- `std.net.names` keeps the addresses of names for the time their records
+  say (between 5 seconds and an hour), one table for the process, and asks
+  once for a name that several threads want at the same moment; `forget`
+  is for a caller that could reach none of them.
+- `std.net.race` connects to the first of a host's addresses that answers
+  (RFC 8305): the two families in turn, each a quarter of a second after
+  the one before it or at once when that one failed.
+- `std.net.poll` waits for many sockets at once, and another thread can end
+  the wait (`wakeUp`): poll(2) and an eventfd on Linux, the system's one
+  wait and a pipe on brixOS.
 
 `spec/04-stdlib/posix.xml` requires the raw syscalls a network stack would
 sit on (`socket bind listen accept connect send recv sendmsg recvmsg poll`),

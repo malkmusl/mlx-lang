@@ -1,0 +1,214 @@
+// A TEST BUILD, never one that ships: our own Vulkan driver for the RX 580
+// (projects/brix/vulkan) over a card of the host's (card_host.mlx: it holds
+// every stream to the kernel's rules and to the registers the card takes,
+// and interprets the compiled shaders) as a driver that a loader finds by a
+// manifest. So a finished program with libmlxwebport.so (webcore-dump,
+// Voyager) composes pages on this machine by the card canvas over the
+// driver that brixOS has inside that library
+// (tools/check_webkit_mlx_card.sh --card host).
+//
+// The card is one without a graphics ring for programs: what the kernel of
+// brixOS lists as long as that ring is off, the case the canvas is for.
+//
+//     MLX_VULKAN_CARD_LOSE=N          the N-th submit from the first is
+//                                     lost, as a hang on the card loses it
+//     MLX_VULKAN_CARD_SAY=1           a line for every submit, with the most
+//                                     memory objects, mappings and fences
+//                                     the program had at once so far
+//
+// The kernel's bounds for a process (gpu_work.mlx: 512 objects, 256
+// mappings, 64 fences) are kept here too: one more is refused, and said.
+const std = @import("std")
+const gpucard = @import("std.gpucard")
+const driver = @import("../../../brix/vulkan/driver.mlx")
+const device = @import("../../../brix/vulkan/device.mlx")
+const card = @import("../../../brix/vulkan/card.mlx")
+const host = @import("../../../brix/vulkan/card_host.mlx")
+const compute = @import("../../../brix/kernel/gpu_compute.mlx")
+const work = @import("../../../brix/kernel/gpu_work.mlx")
+
+const Status = std.os.brix.Status
+const State = std.os.brix.State
+const WaitItem = std.os.brix.WaitItem
+
+extern fn getenv(name: [*]const u8) -> usize
+
+var ready: bool = false // (per run: the first loader is before any thread)
+var inner: card.Card = undefined // (per run)
+var submits: usize = 0 // (per run)
+var loseAt: usize = 0 // (per run)
+var saying: bool = false // (per run)
+var mostMemory: usize = 0 // (per run)
+var mostMappings: usize = 0 // (per run)
+var mostFences: usize = 0 // (per run)
+// The context that a hang took, 0 none.
+var lostContext: u32 = 0 // (per run)
+
+// What the card's interpreter allocates in a submit lies in an arena of its
+// own, not in the room of the driver's caller.
+const MODEL_ARENA: usize = 192 * 1024 * 1024
+var modelArena: usize = 0 // (per run)
+
+fn setWord(address: usize, value: usize) -> void { unsafe { @ptrFromInt(*usize, address).* = value } }
+
+fn onItsOwn(context: u32, streams: usize, count: usize, fence_handle: u32) -> isize {
+    if modelArena == 0 {
+        const bytes = std.heap.allocator().alloc(MODEL_ARENA, 4096)
+        if bytes == null { return inner.submit(context, streams, count, fence_handle) }
+        modelArena = @intFromPtr(bytes.?)
+    }
+    const before = @arena()
+    setWord(modelArena, modelArena + 16)
+    unsafe { @arenaSwitch(modelArena, modelArena + MODEL_ARENA) }
+    const answer = inner.submit(context, streams, count, fence_handle)
+    unsafe { @arenaSwitch(before.0, before.1) }
+    return answer
+}
+
+fn say(text: []const u8) -> void { _ = std.io.writeAll(std.io.stderr(), text) }
+
+fn sayCount(what: []const u8, value: usize) -> void {
+    var line: [120]u8 = undefined
+    const bytes: [*]u8 = &line
+    var length = std.text.append(bytes, 0, 120, what)
+    length = std.text.appendUnsigned(bytes, length, 120, value)
+    say(bytes[0..length])
+}
+
+// Whether a program that has HELD of WHAT may have one more; the most so far.
+fn may(held: usize, bound: usize, most: *usize, what: []const u8) -> bool {
+    if held >= bound {
+        say("host card: ")
+        say(what)
+        say(" more than the kernel allows a program\n")
+        return false
+    }
+    if held + 1 > most.* { most.* = held + 1 }
+    return true
+}
+
+const TOO_MANY: isize = 0 - @intCast(isize, Status.too_many)
+
+fn memory(context: u32, size: usize, flags: usize) -> isize {
+    if !may(host.memoryObjects(), work.MEMORY_PER_PROCESS, &mostMemory, "a memory object") { return TOO_MANY }
+    return inner.memory(context, size, flags)
+}
+
+unsafe fn memoryOf(context: u32, address: usize, size: usize) -> isize {
+    if !may(host.memoryObjects(), work.MEMORY_PER_PROCESS, &mostMemory, "a memory object") { return TOO_MANY }
+    return unsafe { inner.memoryOf(context, address, size) }
+}
+
+unsafe fn map(context: u32, memory_handle: u32, offset: usize, size: usize, address: usize, flags: usize) -> isize {
+    if !may(host.mappings(), work.MAPPINGS_PER_PROCESS, &mostMappings, "a mapping") { return TOO_MANY }
+    return unsafe { inner.map(context, memory_handle, offset, size, address, flags) }
+}
+
+fn fence(context: u32) -> isize {
+    if !may(host.fences(), work.FENCES_PER_PROCESS, &mostFences, "a fence") { return TOO_MANY }
+    return inner.fence(context)
+}
+
+fn submit(context: u32, streams: usize, count: usize, fence_handle: u32) -> isize {
+    if lostContext != 0 && context == lostContext { return -Status.peer_gone }
+    submits += 1
+    if loseAt != 0 && submits == loseAt {
+        say("host card: this submit is lost, as a hang loses it\n")
+        lostContext = context
+        return @intCast(isize, submits)
+    }
+    const started = std.time.monotonicNanoseconds()
+    const answer = onItsOwn(context, streams, count, fence_handle)
+    const report = host.report()
+    if saying {
+        sayCount("host card: submit ", submits)
+        sayCount(", dispatches ", report.*.dispatches)
+        sayCount(", microseconds ", (std.time.monotonicNanoseconds() - started) / 1000)
+        sayCount(", at most so far objects ", mostMemory)
+        sayCount(", mappings ", mostMappings)
+        sayCount(", fences ", mostFences)
+        say("\n")
+    }
+    if answer < 0 {
+        sayCount("host card: submit ", submits)
+        sayCount(" refused: status ", @intCast(usize, -answer))
+        say("\n")
+    } else if host.lost(context) {
+        sayCount("host card: THE CARD WOULD HANG in submit ", submits)
+        sayCount(": failure ", @intCast(usize, @intFromEnum(report.*.failure)))
+        sayCount(", stream ", report.*.stream)
+        sayCount(", word ", report.*.word)
+        sayCount(", detail ", @intCast(usize, report.*.detail))
+        sayCount(", shader stop ", @intCast(usize, @intFromEnum(report.*.stop)))
+        sayCount(" at word ", report.*.pc)
+        say(" (card_run.mlx's Failure, wave.mlx's Stop)\n")
+    }
+    return answer
+}
+
+fn wait(items: usize, count: usize, timeout: u64) -> isize {
+    if lostContext == 0 || count == 0 { return inner.wait(items, count, timeout) }
+    const list: [*]WaitItem = unsafe { @ptrFromInt([*]WaitItem, items) }
+    var k: usize = 0
+    while k < count {
+        list[k].seen = State.PEER_GONE
+        k += 1
+    }
+    return @intCast(isize, count)
+}
+
+fn number(name: []const u8) -> usize {
+    const at = getenv(name.pointer)
+    if at == 0 { return 0 }
+    const text: [*]const u8 = unsafe { @ptrFromInt([*]const u8, at) }
+    var value: usize = 0
+    var k: usize = 0
+    while k < 9 && text[k] >= 48 && text[k] <= 57 {
+        value = value * 10 + @intCast(usize, text[k] - 48)
+        k += 1
+    }
+    return value
+}
+
+fn begin() -> void {
+    if ready { return }
+    ready = true
+    loseAt = number("MLX_VULKAN_CARD_LOSE\x00")
+    saying = number("MLX_VULKAN_CARD_SAY\x00") != 0
+    host.reset()
+    var facts = host.rx580(1)
+    // (As brixOS's kernel describes the card once it serves programs: the
+    // system's memory is there for them, and none of the card's own that
+    // the processor reaches.)
+    facts.flags |= gpucard.Flag.SYSTEM_MEMORY | gpucard.Flag.PROGRAMS
+    _ = host.add(&facts)
+    host.setTileModes(compute.TILE_MODES[0..])
+    inner = host.interface()
+    var over = inner
+    over.memory = memory
+    over.memoryOf = memoryOf
+    over.map = map
+    over.fence = fence
+    over.submit = submit
+    over.wait = wait
+    // (brixOS's kernel holds a program's own pages for the card.)
+    over.hostMemory = true
+    device.use(over)
+}
+
+export fn vk_icdNegotiateLoaderICDInterfaceVersion(version: *u32) -> i32 {
+    begin()
+    return @intFromEnum(driver.negotiate(version))
+}
+
+const ProcAddr = fn(usize, usize) -> usize
+
+export fn vk_icdGetInstanceProcAddr(instance: usize, name: usize) -> usize {
+    const function = unsafe { @ptrFromInt(ProcAddr, driver.instanceProcAddr()) }
+    return function(instance, name)
+}
+
+export fn vk_icdGetPhysicalDeviceProcAddr(instance: usize, name: usize) -> usize {
+    const function = unsafe { @ptrFromInt(ProcAddr, driver.physicalDeviceProcAddr()) }
+    return function(instance, name)
+}

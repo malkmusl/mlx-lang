@@ -16,13 +16,17 @@
 // (the damage the compositor reports): a desktop that mostly stands still
 // costs little. A block of one colour skips the DCT.
 
-// Decoding is libjpeg-turbo's, byte for byte (std/src/jpeg/read.mlx and
-// output.mlx): baseline and progressive Huffman-coded images, any
-// sampling (4:4:4, 4:2:2, 4:2:0 and the rest), restart markers, grey,
-// YCbCr, RGB, CMYK and Adobe's YCCK, the accurate integer inverse DCT
-// (as libjpeg-turbo computes it on x86-64) and fancy upsampling. decodeRgba gives 8-bit RGBA (CMYK made RGB as browsers
-// make Adobe's inverted CMYK) and the EXIF orientation, which is left
-// for the caller to apply. A file cut short decodes as libjpeg's djpeg
+// Decoding is libjpeg-turbo's, byte for byte (std/src/jpeg/read.mlx,
+// output.mlx and samples.mlx): baseline and progressive Huffman-coded
+// images, any sampling (4:4:4, 4:2:2, 4:2:0 and the rest), restart
+// markers, grey, YCbCr, RGB, CMYK and Adobe's YCCK, the accurate integer
+// inverse DCT (as libjpeg-turbo computes it on x86-64), fancy upsampling
+// and decoding at a half, a quarter or an eighth of the size. decodeRgba
+// gives 8-bit RGBA (CMYK made RGB as browsers make Adobe's inverted
+// CMYK) and the EXIF orientation, which is left for the caller to apply;
+// header tells the size and the orientation from the file's first bytes,
+// and decodeWords decodes into the caller's memory, smaller if asked
+// (std.pixels), for a browser. A file cut short decodes as libjpeg's djpeg
 // decodes it: what is missing is grey. The libjpeg C API
 // (compiler/libc/jpeg) is made of the same parts.
 //
@@ -32,6 +36,7 @@
 
 const allocator_module = @import("../bootstrap/allocator.mlx")
 const zs = @import("./flate/stream.mlx")
+const raster = @import("./pixels.mlx")
 pub const read = @import("./jpeg/read.mlx")
 pub const output = @import("./jpeg/output.mlx")
 
@@ -689,6 +694,8 @@ const Decoding = struct {
     // How many times the data ran out and an end of image was put in its
     // place (libjpeg's file source does that, with a warning).
     endsInserted: usize
+    // Whether the file is still coming: then nothing is put in its place.
+    partial: bool
 }
 
 inline fn get8(address: usize) -> usize { return @intCast(usize, zs.get8(address)) }
@@ -761,83 +768,124 @@ fn statusOf(d: *read.Decoder) -> Status {
     return Status.corrupt
 }
 
-fn decodeWith(decoding: *Decoding, picture: *Picture, data: [*]const u8, length: usize) -> Status {
+// Sets DECODING up for the LENGTH bytes at DATA (its memory from
+// ALLOCATOR) and reads the header; without WHOLE more bytes may still
+// come, and Look.more says that the header is not all there yet.
+fn readHeader(decoding: *Decoding, data: [*]const u8, length: usize, whole: bool, allocator: Allocator) -> raster.Look {
     const d = &decoding.*.decoder
-    const o = &decoding.*.output
-    read.init(d, picture.*.allocator)
+    read.init(d, allocator)
     read.saveMarkers(d, 0xe1, 0xffff)
-    if !read.give(d, @intFromPtr(data), length) { return Status.noMemory }
-    // The header.
+    // As much of the file as the header takes, when it is only that.
+    var given = length
+    if !whole && given > HEADER_PIECE { given = HEADER_PIECE }
+    if !read.give(d, @intFromPtr(data), given) {
+        _ = read.fail(d, read.JERR_OUT_OF_MEMORY)
+        return raster.Look.refused
+    }
     while true {
         const status = read.consumeInput(d)
         if status == read.REACHED_SOS { break }
-        if status == read.FAILED { return statusOf(d) }
-        if status == read.REACHED_EOI { return Status.corrupt }
-        if status == read.SUSPENDED && !insertEnd(decoding) { return Status.corrupt }
+        if status == read.FAILED || status == read.REACHED_EOI { return raster.Look.refused }
+        if status == read.SUSPENDED {
+            if whole {
+                if !insertEnd(decoding) { return raster.Look.refused }
+            } else {
+                var piece = length - given
+                if piece == 0 { return raster.Look.more }
+                if piece > HEADER_PIECE { piece = HEADER_PIECE }
+                if !read.give(d, @intFromPtr(data) + given, piece) {
+                    _ = read.fail(d, read.JERR_OUT_OF_MEMORY)
+                    return raster.Look.refused
+                }
+                given += piece
+            }
+        }
     }
     read.defaultColorSpaces(d)
-    picture.*.orientation = exifOrientation(d)
+    return raster.Look.known
+}
+
+const HEADER_PIECE: usize = 32768
+
+inline fn isCmyk(d: *read.Decoder) -> bool { return d.*.jpegColorSpace == read.CS_CMYK || d.*.jpegColorSpace == read.CS_YCCK }
+
+// Makes the output ready after the header: pixels of COLORSPACE (CMYK
+// for an image that is), 1 / 2^SHIFT of the size.
+fn startOutput(decoding: *Decoding, colorSpace: i32, shift: usize) -> Status {
+    const d = &decoding.*.decoder
+    const o = &decoding.*.output
     output.init(o, d)
-    const cmyk = d.*.jpegColorSpace == read.CS_CMYK || d.*.jpegColorSpace == read.CS_YCCK
-    if cmyk { o.*.colorSpace = read.CS_CMYK } else { o.*.colorSpace = read.CS_EXT_RGBA }
+    o.*.colorSpace = if isCmyk(d) { read.CS_CMYK } else { colorSpace }
+    o.*.scaleDenom = @intCast(u32, 1) << @intCast(u5, shift)
     if !output.start(o) { return statusOf(d) }
-    // An image of several scans is read whole first (jpeg_start_decompress).
+    // An image of several scans is read whole first (jpeg_start_decompress),
+    // or as far as it has come: up to the last scan that is there, or up
+    // to the row that the first has reached.
     if d.*.hasMultipleScans {
         while true {
             const status = read.consumeInput(d)
             if status == read.REACHED_EOI { break }
             if status == read.FAILED { return statusOf(d) }
+            if status == read.SUSPENDED && decoding.*.partial { break }
             if status == read.SUSPENDED && !insertEnd(decoding) { return Status.corrupt }
         }
         d.*.outputScanNumber = d.*.inputScanNumber
+        const between = d.*.inputIMCURow >= d.*.totalIMCURows
+        if decoding.*.partial && (between || d.*.inputScanNumber > 1) {
+            if !between { d.*.outputScanNumber -= 1 }
+            // (No more is asked for.)
+            d.*.eoiReached = true
+        }
     }
     output.startPass(o)
-    const width = o.*.width
-    const height = o.*.height
-    const size = width * height * 4
-    const memory = picture.*.allocator.alloc(size, 16)
-    if memory == null { return Status.noMemory }
-    picture.*.pixels = memory.?
-    picture.*.width = width
-    picture.*.height = height
+    return Status.ok
+}
+
+// The rows of STRIDE bytes at PIXELS, ROWS telling how many are there, and
+// the rest of the file. SWAPPED for blue first in memory, not red.
+fn readRows(decoding: *Decoding, pixels: usize, stride: usize, swapped: bool, done: *usize) -> Status {
+    const d = &decoding.*.decoder
+    const o = &decoding.*.output
+    const cmyk = isCmyk(d)
     var rows: [16]usize = undefined
     const view: [*]usize = &rows
-    while o.*.scanline < height {
+    while o.*.scanline < o.*.height {
         var index: usize = 0
         while index < 16 {
-            rows[index] = @intFromPtr(picture.*.pixels) + (o.*.scanline + index) * width * 4
+            rows[index] = pixels + (o.*.scanline + index) * stride
             index += 1
         }
         const count = output.readScanlines(o, view, 16)
-        if count == 0 {
-            if d.*.failed || !insertEnd(decoding) {
-                deinitPicture(picture)
-                return statusOf(d)
+        if cmyk {
+            index = 0
+            while index < count {
+                raster.fromCmyk(rows[index], o.*.width, swapped)
+                index += 1
             }
         }
+        done.* += count
+        if count == 0 && (d.*.failed || decoding.*.partial || !insertEnd(decoding)) { return statusOf(d) }
     }
     // The rest of the file up to its end (jpeg_finish_decompress): what
     // libjpeg refuses there, WebKit refuses the image for.
-    while !d.*.eoiReached {
+    while !d.*.eoiReached && !decoding.*.partial {
         const status = read.consumeInput(d)
-        if status == read.FAILED || (status == read.SUSPENDED && !insertEnd(decoding)) {
-            deinitPicture(picture)
-            return statusOf(d)
-        }
-    }
-    if cmyk {
-        // Adobe's inverted CMYK: each colour times black.
-        var at: usize = 0
-        while at < size {
-            const k = @intCast(usize, picture.*.pixels[at + 3])
-            picture.*.pixels[at] = @intCast(u8, @intCast(usize, picture.*.pixels[at]) * k / 255)
-            picture.*.pixels[at + 1] = @intCast(u8, @intCast(usize, picture.*.pixels[at + 1]) * k / 255)
-            picture.*.pixels[at + 2] = @intCast(u8, @intCast(usize, picture.*.pixels[at + 2]) * k / 255)
-            picture.*.pixels[at + 3] = 255
-            at += 4
-        }
+        if status == read.FAILED || (status == read.SUSPENDED && !insertEnd(decoding)) { return statusOf(d) }
     }
     return Status.ok
+}
+
+fn newDecoding(allocator: Allocator) -> ?*Decoding {
+    const memory = allocator.alloc(@sizeOf(Decoding), 16)
+    if memory == null { return null }
+    zs.zero(@intFromPtr(memory.?), @sizeOf(Decoding))
+    return unsafe { @ptrCast(*Decoding, memory.?) }
+}
+
+fn endDecoding(decoding: *Decoding, allocator: Allocator) -> void {
+    if decoding.*.output.d == &decoding.*.decoder { output.deinit(&decoding.*.output) }
+    read.deinit(&decoding.*.decoder)
+    allocator.free(unsafe { @ptrCast([*]u8, decoding) }, @sizeOf(Decoding), 16)
 }
 
 // Decodes the JPEG file at DATA (LENGTH bytes) into PICTURE.
@@ -846,13 +894,78 @@ pub fn decodeRgba(picture: *Picture, data: [*]const u8, length: usize, allocator
     picture.*.height = 0
     picture.*.orientation = 1
     picture.*.allocator = allocator
-    const memory = allocator.alloc(@sizeOf(Decoding), 16)
-    if memory == null { return Status.noMemory }
-    zs.zero(@intFromPtr(memory.?), @sizeOf(Decoding))
-    const decoding: *Decoding = unsafe { @ptrCast(*Decoding, memory.?) }
-    const status = decodeWith(decoding, picture, data, length)
-    if decoding.*.output.d == &decoding.*.decoder { output.deinit(&decoding.*.output) }
-    read.deinit(&decoding.*.decoder)
-    allocator.free(memory.?, @sizeOf(Decoding), 16)
+    const begun = newDecoding(allocator)
+    if begun == null { return Status.noMemory }
+    const decoding = begun.?
+    var status = Status.ok
+    if readHeader(decoding, data, length, true, allocator) != raster.Look.known {
+        status = statusOf(&decoding.*.decoder)
+    } else {
+        picture.*.orientation = exifOrientation(&decoding.*.decoder)
+        status = startOutput(decoding, read.CS_EXT_RGBA, 0)
+    }
+    if status == Status.ok {
+        const width = decoding.*.output.width
+        const height = decoding.*.output.height
+        const memory = allocator.alloc(width * height * 4, 16)
+        if memory == null {
+            status = Status.noMemory
+        } else {
+            picture.*.pixels = memory.?
+            picture.*.width = width
+            picture.*.height = height
+            var done: usize = 0
+            status = readRows(decoding, @intFromPtr(memory.?), width * 4, false, &done)
+            if status != Status.ok { deinitPicture(picture) }
+        }
+    }
+    endDecoding(decoding, allocator)
+    return status
+}
+
+// What the header of the JPEG of which LENGTH bytes are at DATA says (all
+// of it, up to the first scan, so that the orientation is known).
+pub fn header(out: *raster.Header, data: [*]const u8, length: usize, allocator: Allocator) -> raster.Look {
+    if length > 1 && (data[0] != 255 || data[1] != 216) { return raster.Look.refused }
+    if length < 4 { return raster.Look.more }
+    const begun = newDecoding(allocator)
+    if begun == null { return raster.Look.refused }
+    const decoding = begun.?
+    const look = readHeader(decoding, data, length, false, allocator)
+    if look == raster.Look.known {
+        const d = &decoding.*.decoder
+        out.*.width = d.*.imageWidth
+        out.*.height = d.*.imageHeight
+        out.*.orientation = exifOrientation(d)
+        out.*.animated = false
+        out.*.opaque = true
+    }
+    endDecoding(decoding, allocator)
+    return look
+}
+
+// Decodes a JPEG held in memory into words (opaque) at TARGET, whose size
+// is the header's; a smaller picture is made by the inverse DCT itself,
+// which then has a quarter to a 64th of the work. Of a damaged file the
+// rows before the damage are there (TARGET's rows tells how many); one
+// that is cut short is grey from there on, as libjpeg has it, unless
+// TARGET says that it is still coming.
+pub fn decodeWords(target: *raster.Target, data: [*]const u8, length: usize, allocator: Allocator) -> Status {
+    target.*.rows = 0
+    if target.*.shift > raster.MOST_SHIFT { return Status.unsupported }
+    const begun = newDecoding(allocator)
+    if begun == null { return Status.noMemory }
+    const decoding = begun.?
+    decoding.*.partial = target.*.partial
+    var status = Status.ok
+    if readHeader(decoding, data, length, true, allocator) != raster.Look.known {
+        status = statusOf(&decoding.*.decoder)
+    } else if decoding.*.decoder.imageWidth != target.*.width || decoding.*.decoder.imageHeight != target.*.height {
+        status = Status.corrupt
+    } else {
+        status = startOutput(decoding, read.CS_EXT_BGRA, target.*.shift)
+    }
+    if status == Status.ok { status = readRows(decoding, target.*.pixels, target.*.stride, true, &target.*.rows) }
+    endDecoding(decoding, allocator)
     return status
 }

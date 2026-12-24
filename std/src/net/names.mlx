@@ -1,0 +1,216 @@
+// std.net.names: the addresses of names as std.net.dns finds them, kept
+// for the time their records say (a second name server's round trip for
+// each of a page's connections is what that saves), and asked for once
+// however many threads want the same name at the same moment. One table
+// for the process, of the names used last.
+//
+//     var found: [8]net.Address = undefined
+//     var why = net.Lookup.found
+//     const count = names.lookup("example.com", 443, &found, 8, 5000, &why)
+//
+// What no server said (none answered, none is set, one that cannot look
+// names up) is not kept; that a name has no address is kept for a few
+// seconds, what the hosts file says too. A caller that could not reach
+// any of the addresses it was given says so (forget): the next one asks
+// again.
+const std = @import("std")
+const allocator_module = @import("../../bootstrap/allocator.mlx")
+const word = @import("../sync/word.mlx")
+const net = @import("../net.mlx")
+const dns = @import("./dns.mlx")
+
+const PLACES: usize = 128
+const ADDRESSES: usize = 8
+// An answer is good for five seconds at least (a page's connections go
+// where its document came from; RFC 1035's 0 means the transaction in
+// progress), and an hour at most.
+const LEAST: u64 = 5
+const MOST: u64 = 3600
+// The wait for a host's IPv6 addresses once the IPv4 ones are known.
+const PATIENCE_MS: isize = 50
+
+const State = enum(u8) {
+    empty,
+    asking,
+    known
+}
+
+const Entry = struct {
+    state: State
+    length: u8
+    name: [253]u8
+    count: usize
+    addresses: [ADDRESSES]net.Address
+    why: net.Lookup
+    // Milliseconds of the monotonic clock: good until, used last, and
+    // when the answer came.
+    until: u64
+    used: u64
+    came: u64
+}
+
+var lock: @shared(u32) = 0
+// Counts the answers that came: who waits for one sleeps on it.
+var answers: @shared(u32) = 0
+// The table, made at the first name (0: not yet).
+var table: usize = 0
+
+fn entries() -> [*]Entry { return unsafe { @ptrFromInt([*]Entry, table) } }
+
+fn now() -> u64 { return @intCast(u64, std.time.monotonicNanoseconds() / 1000000) }
+
+fn lower(c: u8) -> u8 { return if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn isEntrys(e: *const Entry, name: []const u8) -> bool {
+    if e.*.state == State.empty || @intCast(usize, e.*.length) != name.length { return false }
+    var i: usize = 0
+    while i < name.length {
+        if e.*.name[i] != lower(name[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+// The place of NAME, null when it has none (the lock is held).
+fn find(name: []const u8) -> ?*Entry {
+    const all = entries()
+    var i: usize = 0
+    while i < PLACES {
+        if isEntrys(&all[i], name) { return &all[i] }
+        i += 1
+    }
+    return null
+}
+
+// A place for another name: an empty one, or the one used longest ago
+// that nobody asks for (null: they are all being asked for).
+fn place() -> ?*Entry {
+    const all = entries()
+    var best: ?*Entry = null
+    var i: usize = 0
+    while i < PLACES {
+        const e = &all[i]
+        if e.*.state == State.empty { return e }
+        if e.*.state == State.known && (best == null || e.*.used < best.?.*.used) { best = e }
+        i += 1
+    }
+    return best
+}
+
+fn give(e: *Entry, port: u16, found: [*]net.Address, max: usize, why: *net.Lookup) -> usize {
+    var i: usize = 0
+    while i < e.*.count && i < max {
+        found[i] = e.*.addresses[i]
+        found[i].port = port
+        i += 1
+    }
+    why.* = e.*.why
+    e.*.used = now()
+    return i
+}
+
+// std.net.lookup, from what is remembered when it is; TIMEOUTMS is each
+// question's to a server.
+pub blocking(kernel) fn lookup(typed: []const u8, port: u16, found: [*]net.Address, max: usize, timeoutMs: isize, why: *net.Lookup) -> usize {
+    why.* = net.Lookup.found
+    if max == 0 { return 0 }
+    if net.parseAddress(typed, port, &found[0]) { return 1 }
+    const name = if typed.length > 1 && typed[typed.length - 1] == 46 { typed[0..typed.length - 1] } else { typed }
+    // (What is no name is not kept, nor is the machine's own.)
+    if name.length == 0 || name.length > 253 || std.text.same(name, "localhost") { return dns.lookup(typed, port, found, max, timeoutMs, why) }
+    const arrived = now()
+    var mine: ?*Entry = null
+    word.lockWord(&lock)
+    if table == 0 {
+        const memory = std.heap.allocator().alloc(PLACES * @sizeOf(Entry), 16)
+        if memory != null {
+            table = @intFromPtr(memory.?)
+            var i: usize = 0
+            while i < PLACES {
+                entries()[i].state = State.empty
+                i += 1
+            }
+        }
+    }
+    while table != 0 {
+        const e = find(name)
+        if e == null {
+            mine = place()
+            break
+        }
+        if e.?.*.state == State.known {
+            // (One that came while this caller waited for it is its
+            // answer, however short it is good for.)
+            if now() < e.?.*.until || e.?.*.came > arrived {
+                const count = give(e.?, port, found, max, why)
+                word.unlockWord(&lock)
+                return count
+            }
+            mine = e
+            break
+        }
+        // Another thread asks for it: its answer is this one's.
+        const seen = @atomicLoad(u32, &answers, acquire)
+        word.unlockWord(&lock)
+        unsafe { word.wait(&answers, seen) }
+        word.lockWord(&lock)
+    }
+    if mine != null {
+        const e = mine.?
+        e.*.state = State.asking
+        e.*.length = @intCast(u8, name.length)
+        var i: usize = 0
+        while i < name.length {
+            e.*.name[i] = lower(name[i])
+            i += 1
+        }
+    }
+    word.unlockWord(&lock)
+    var canonical: dns.Canonical = undefined
+    var ttl: u32 = 0
+    var addresses: [8]net.Address = undefined
+    const count = dns.lookupTimed(name, port, &addresses, ADDRESSES, timeoutMs, PATIENCE_MS, why, &canonical, &ttl)
+    var i: usize = 0
+    while i < count && i < max {
+        found[i] = addresses[i]
+        i += 1
+    }
+    if mine != null {
+        const e = mine.?
+        word.lockWord(&lock)
+        e.*.count = count
+        var k: usize = 0
+        while k < count {
+            e.*.addresses[k] = addresses[k]
+            k += 1
+        }
+        e.*.why = why.*
+        const time = now()
+        var seconds = @intCast(u64, ttl)
+        if seconds < LEAST { seconds = LEAST }
+        if seconds > MOST { seconds = MOST }
+        // (What nobody answered is not kept: ttl 0 and no address.)
+        e.*.until = if count == 0 && ttl == 0 { 0 } else { time + seconds * 1000 }
+        e.*.used = time
+        // (Later than any caller that waited for it.)
+        e.*.came = time + 1
+        e.*.state = State.known
+        _ = @atomicRmw(u32, &answers, add, 1, release)
+        word.unlockWord(&lock)
+        word.wake(&answers, word.ALL)
+    }
+    return i
+}
+
+// None of NAME's addresses could be reached: they are asked for again.
+pub fn forget(name: []const u8) -> void {
+    word.lockWord(&lock)
+    if table != 0 {
+        const e = find(name)
+        if e != null && e.?.*.state == State.known {
+            e.?.*.until = 0
+            e.?.*.came = 0
+        }
+    }
+    word.unlockWord(&lock)
+}

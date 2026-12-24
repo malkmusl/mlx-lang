@@ -1,0 +1,1487 @@
+// The ownership walk (Smart Threads step L0; docs/internals/threads/
+// SMART-LANG.md 4.2, spec/00-language/ownership.xml): a function's body
+// read once more after it is typed, a node at a time in evaluation order,
+// with what typing left (ownership_table.mlx). It says three things.
+//
+// The copy rule. A value of a non-copyable type is used as a value only
+// as `@move(binding)`, as a receiver taken by pointer, as the operand of
+// `&` or of `try`, or fresh (a literal, a call's result) where it is
+// consumed. A binding, a field, `p.*`, `a[i]` or `o.?` passed by value,
+// assigned, put into a literal or bound is a copy; so is a by-value
+// receiver without `@move`, and a `for o in xs` over such elements.
+//
+// The drop rule, for the types with an automatic drop (non-copyable types
+// that declare `deinit`, and aggregates that hold one by value): a fresh
+// value is bound, passed, returned or put into a literal that is (never
+// discarded); an explicit `x.deinit()` is a move of the whole local `x`
+// (the lowering then clears its drop flag, so the automatic drop does not
+// follow it; a by-value parameter is a constant, which typing refuses),
+// and besides only on a field of `self` in its own `deinit` or in `unsafe`; an
+// assignment to a whole binding needs it empty; no `try` stands after a
+// moved argument in the same list; a `defer` body moves nothing declared
+// outside it, and what it uses is not moved after it.
+//
+// The move states. Each non-copyable local and by-value parameter (and
+// whatever `@move` names) has a state at every point of the body:
+// initialized, moved, or maybe (moved on one path only). Branches start
+// from the state before them and merge where they meet (`if`, `match`, the
+// right operand of `&&` and `||`); an arm that ends in `return`, `break`
+// or `continue` does not merge. A loop's head is the merge of its entry
+// and its back-edges, settled by a second reading of the body when they
+// differ.
+//
+// Staging: what today's compiler refuses too (a use after `@move` in the
+// order of the text) is an error, MLX-E6001, as it was. Every other
+// refusal is new and a warning for the types that exist, MLX-W6002 with
+// the words the error will have, so that the tree is fixed site by site
+// (tools/check_copies.sh counts them). What the path states accept and
+// the text order refused (a move in both arms, a move after an arm that
+// moved and returned) is accepted now.
+//
+// So a move a rule refuses with a warning is still a move for what follows
+// it in the text: a binding moved inside a loop is moved on one path
+// after the loop, and one a `defer` body moves is used by nothing after
+// that `defer`. Both were refused by the order of the text, and are.
+//
+// Not read: the bodies of generic functions (a parameter without a type,
+// or a comptime one), which sema does not type either. Not followed: a
+// function's non-copyable bindings beyond MAX_BINDINGS at once, and what
+// a loop nested deeper than MAX_LOOPS does to its bindings; each is said
+// (MLX-W6002, the rule `limit`), never passed over in silence.
+const lexer = @import("../lexer.mlx")
+const ast = @import("../ast/node.mlx")
+const ast_store = @import("../ast/store.mlx")
+const types_module = @import("../types.mlx")
+const symbols_module = @import("../symbols.mlx")
+const declarations = @import("./declarations.mlx")
+const diagnostic = @import("../diagnostic.mlx")
+const builtins = @import("../builtins.mlx")
+const predicates = @import("./predicates.mlx")
+const table = @import("./ownership_table.mlx")
+const unsafe_boundary = @import("./unsafe_boundary.mlx")
+
+pub const Buffer = lexer.Buffer
+pub const NodeStore = ast_store.Store
+pub const TypeStore = types_module.Store
+pub const SymbolStore = symbols_module.Store
+
+// A binding's state at a program point.
+const INITIALIZED: u8 = 0
+const MOVED: u8 = 1
+const MAYBE: u8 = 2
+// (Declared `undefined`: it never held a value. As moved, but what takes
+// its address or stores into a field of it is taken to fill it.)
+const EMPTY: u8 = 3
+
+// How an expression's value is used.
+// Consumed: bound, passed by value, returned, assigned, a literal's member.
+const CONSUMED: u8 = 0
+// Read in place: a receiver by pointer, the base of a field or an element,
+// an operand.
+const PLACE: u8 = 1
+// Dropped: an expression statement, `_ = value`.
+const DISCARD: u8 = 2
+// The operand of `&`, or the place a field is stored into.
+const ADDRESS: u8 = 3
+
+const MAX_BINDINGS: usize = 96
+const MAX_LOOPS: usize = 32
+const MAX_REFUSED: usize = 256
+const MAX_FIELDS: usize = 32
+const NONE: usize = 18446744073709551615
+
+// The function being walked.
+var source: []const u8 = undefined
+var path: []const u8 = undefined
+var tokens: Buffer = undefined
+var nodes: *NodeStore = undefined
+var types: *TypeStore = undefined
+var symbols: *SymbolStore = undefined
+var errors: usize = 0
+// Its bindings with a state, in the order they were met.
+var binding_count: usize = 0
+var binding_symbol: [MAX_BINDINGS]usize = undefined
+// (A symbol of it, for its name.)
+var binding_name: [MAX_BINDINGS]usize = undefined
+var binding_state: [MAX_BINDINGS]u8 = undefined
+// (Moved in the order of the text, as today's compiler has it: what makes
+// a refusal the error it was.)
+var binding_text_moved: [MAX_BINDINGS]bool = undefined
+// (Moved by a `defer` body written before this point of the text: the
+// body runs when its scope ends, so the binding's state is what it was,
+// but today's compiler had it moved from the `defer` on.)
+var binding_defer_moved: [MAX_BINDINGS]bool = undefined
+var binding_drop: [MAX_BINDINGS]bool = undefined
+// (The block it was declared in, by depth: gone when that block ends. 0
+// for a parameter and for a binding first met at its `@move`.)
+var binding_block: [MAX_BINDINGS]usize = undefined
+var binding_defer: [MAX_BINDINGS]usize = undefined
+// (The depth of the block a `defer` that uses it stands in; 0 for none.)
+var binding_defer_use: [MAX_BINDINGS]usize = undefined
+var binding_moved_at: [MAX_BINDINGS]usize = undefined
+var binding_moved_by_deinit: [MAX_BINDINGS]bool = undefined
+// (Refused as moved inside a loop: its explicit deinit there is no move.)
+var binding_loop_refused: [MAX_BINDINGS]bool = undefined
+// (Said once a function: a binding or a loop beyond what the walk follows.)
+var limit_said = false
+var block_depth: usize = 0
+var defer_depth: usize = 0
+var defer_block: usize = 0
+var loop_depth: usize = 0
+var loop_label: [MAX_LOOPS]usize = undefined
+var loop_breaks: [MAX_LOOPS]bool = undefined
+var loop_continues: [MAX_LOOPS]bool = undefined
+var loop_break_state: [MAX_LOOPS * MAX_BINDINGS]u8 = undefined
+var loop_continue_state: [MAX_LOOPS * MAX_BINDINGS]u8 = undefined
+var loop_bindings: [MAX_LOOPS]usize = undefined
+// An argument moved (or a fresh value with a drop) earlier in the list
+// being walked: a `try` after it would lose it.
+var lost_node: usize = NONE
+// The nodes a state refusal was said at (once each, however often a loop's
+// body is read).
+var refused_count: usize = 0
+var refused_nodes: [MAX_REFUSED]usize = undefined
+// In the type's own `deinit`: `self`'s symbol, and the fields of it
+// dropped so far (their name tokens).
+var own_deinit = false
+var self_symbol: usize = NONE
+var field_count: usize = 0
+var field_tokens: [MAX_FIELDS]usize = undefined
+var message_buffer: [384]u8 = undefined
+var function_name_pointer: [*]const u8 = undefined
+var function_name_length: usize = 0
+
+fn get(node_index: usize) -> ast.Node { return ast_store.Store.get(nodes, node_index) }
+
+fn tokenKind(token_index: usize) -> lexer.Kind { return lexer.tokenAt(tokens, token_index).kind }
+
+fn tokenText(token_index: usize) -> []const u8 {
+    const token = lexer.tokenAt(tokens, token_index)
+    return source[token.start..token.start + token.length]
+}
+
+// Whether the token stands inside `unsafe` (sema/unsafe_boundary.mlx).
+fn insideUnsafe(token_index: usize) -> bool { return unsafe_boundary.tokenInside(source, tokens, token_index) }
+
+fn tokenIs(token_index: usize, expected: []const u8) -> bool {
+    if token_index == NONE { return false }
+    const text = tokenText(token_index)
+    if text.length != expected.length { return false }
+    var index: usize = 0
+    while index < text.length {
+        if text[index] != expected[index] { return false }
+        index += 1
+    }
+    return true
+}
+
+// `first`, `name` and `last` in the message buffer.
+fn words(first: []const u8, name: []const u8, last: []const u8) -> []const u8 {
+    var length: usize = 0
+    for byte in first {
+        if length < 384 {
+            message_buffer[length] = byte
+            length += 1
+        }
+    }
+    for byte in name {
+        if length < 384 {
+            message_buffer[length] = byte
+            length += 1
+        }
+    }
+    for byte in last {
+        if length < 384 {
+            message_buffer[length] = byte
+            length += 1
+        }
+    }
+    return message_buffer[0..length]
+}
+
+// The message buffer's first `length` bytes, then `name` and `last`.
+fn append(length: usize, name: []const u8, last: []const u8) -> []const u8 {
+    var at = length
+    for byte in name {
+        if at < 384 {
+            message_buffer[at] = byte
+            at += 1
+        }
+    }
+    for byte in last {
+        if at < 384 {
+            message_buffer[at] = byte
+            at += 1
+        }
+    }
+    return message_buffer[0..at]
+}
+
+// The token a node is said at: a call's callee name, else its own.
+fn placeToken(node_index: usize) -> usize {
+    const node = get(node_index)
+    if node.tag == ast.Tag.call_expression && node.lhs != NONE {
+        const callee = get(node.lhs)
+        if callee.mainToken != NONE { return callee.mainToken }
+    }
+    if node.tag == ast.Tag.unary_expression && node.lhs != NONE {
+        const kind = tokenKind(node.mainToken)
+        if kind == lexer.Kind.dot_asterisk || kind == lexer.Kind.dot_question { return placeToken(node.lhs) }
+    }
+    if node.tag == ast.Tag.index_expression && node.lhs != NONE { return placeToken(node.lhs) }
+    return node.mainToken
+}
+
+// Whether the type carries a memory class, `@local` or `@sealed` (Smart
+// Threads step 16, L3). For such a type the rules are errors from the
+// first day: no type that existed before the classes is one, so there is
+// no tree to migrate, and `keep(box); keep(box)` never makes two owners
+// (SMART-LANG.md 4.2).
+fn classQualified(type_id: usize) -> bool {
+    return type_id != 0 && types_module.isClassQualified(types, type_id)
+}
+
+// `warnOf` where the value the rule is about is the one at `node_index`.
+fn warnAt(node_index: usize, rule: []const u8, message: []const u8, help: []const u8) -> void {
+    warnOf(table.typeOf(node_index), node_index, rule, message, help)
+}
+
+// A new refusal at `node_index`: MLX-W6002 for the types that exist today,
+// the error MLX-E6002 where the value it is about, of type `type_id`, is
+// of a class-qualified type. (Of a call the value is often not the
+// result: `x.deinit()` gives nothing back.)
+fn warnOf(type_id: usize, node_index: usize, rule: []const u8, message: []const u8, help: []const u8) -> void {
+    if classQualified(type_id) && alreadyRefused(node_index) { return }
+    sayOf(type_id, node_index, rule, message, help)
+}
+
+// The same where the caller asked whether the node was refused before
+// (alreadyRefused answers false once a node).
+fn sayOf(type_id: usize, node_index: usize, rule: []const u8, message: []const u8, help: []const u8) -> void {
+    const token_index = placeToken(node_index)
+    if token_index == NONE { return }
+    const token = lexer.tokenAt(tokens, token_index)
+    if classQualified(type_id) {
+        errors += 1
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.copy_noncopy, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+        if help.length > 0 {
+            const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, token.start, token.start + token.length, help), path, source)
+        }
+        return
+    }
+    if diagnostic.warn(diagnostic.Code.copy_noncopy, rule, token.start, token.start + token.length, message, path, source) {
+        if help.length > 0 { diagnostic.warningHelp(token.start, token.start + token.length, help, path, source) }
+    }
+}
+
+fn alreadyRefused(node_index: usize) -> bool {
+    var index: usize = 0
+    while index < refused_count {
+        if refused_nodes[index] == node_index { return true }
+        index += 1
+    }
+    if refused_count < MAX_REFUSED {
+        refused_nodes[refused_count] = node_index
+        refused_count += 1
+    }
+    return false
+}
+
+// A refusal by a binding's state at `node_index`: the error it is today
+// when the text order had the binding moved too, else the new warning.
+fn refuseState(node_index: usize, binding: usize, rule: []const u8, message: []const u8) -> void {
+    if alreadyRefused(node_index) { return }
+    const token_index = placeToken(node_index)
+    if token_index == NONE { return }
+    const token = lexer.tokenAt(tokens, token_index)
+    const moved_at = binding_moved_at[binding]
+    // (A binding of a class-qualified type: an error whatever moved it.)
+    if binding_text_moved[binding] || classQualified(symbols_module.symbolAt(symbols, binding_name[binding]).*.typeId) {
+        errors += 1
+        const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.use_after_move, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+        if moved_at != NONE {
+            const moved_token = lexer.tokenAt(tokens, placeToken(moved_at))
+            const note = diagnostic.render(diagnostic.withCause(diagnostic.create(diagnostic.Code.none, diagnostic.Phase.sema, diagnostic.Severity.note, 0, moved_token.start, moved_token.start + moved_token.length, "value moved here"), diagnostic.Code.use_after_move), path, source)
+        }
+        const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, token.start, token.start + token.length, "reinitialize the value before using it again, or avoid moving it more than once"), path, source)
+        return
+    }
+    if diagnostic.warn(diagnostic.Code.copy_noncopy, rule, token.start, token.start + token.length, message, path, source) {
+        diagnostic.warningHelp(token.start, token.start + token.length, "reinitialize the value before using it again, or avoid moving it more than once", path, source)
+    }
+}
+
+fn kindOf(type_id: usize) -> types_module.Kind { return types_module.get(types, type_id).*.kind }
+
+fn isNoncopy(type_id: usize) -> bool {
+    return type_id != 0 && types_module.get(types, type_id).*.copyability != types_module.Copyability.copyable
+}
+
+fn isAggregateKind(kind: types_module.Kind) -> bool {
+    return kind == types_module.Kind.struct_type || kind == types_module.Kind.union_type || kind == types_module.Kind.enum_type
+}
+
+// Whether the non-copyable aggregate declares `deinit`: the lowering then
+// drops a local of it when its scope ends (lower.mlx appendAutoDrop).
+fn declaresDeinit(type_id: usize) -> bool {
+    if !isNoncopy(type_id) || !isAggregateKind(kindOf(type_id)) { return false }
+    unsafe { return declarations.aggregateMethodCompatible(types, symbols, type_id, @ptrCast([*]const u8, "deinit"), 6).0 }
+}
+
+// A type with an automatic drop: a non-copyable type that declares
+// `deinit`, or an aggregate that holds one by value.
+fn hasDrop(type_id: usize, depth: usize) -> bool {
+    if !isNoncopy(type_id) || depth > 6 { return false }
+    const value = types_module.get(types, type_id)
+    if value.*.kind == types_module.Kind.struct_type || value.*.kind == types_module.Kind.union_type {
+        if declaresDeinit(type_id) { return true }
+        var index: usize = 0
+        while index < value.*.extraLength {
+            if hasDrop(types_module.fieldAt(types, value.*.extraStart + index).*.typeId, depth + 1) { return true }
+            index += 1
+        }
+        return false
+    }
+    if value.*.kind == types_module.Kind.tuple {
+        var index: usize = 0
+        while index < value.*.extraLength {
+            if hasDrop(types_module.extraAt(types, value.*.extraStart + index), depth + 1) { return true }
+            index += 1
+        }
+    }
+    return false
+}
+
+// An error union whose payload has an automatic drop.
+fn isFallibleDrop(type_id: usize) -> bool {
+    if type_id == 0 { return false }
+    const value = types_module.get(types, type_id)
+    return value.*.kind == types_module.Kind.error_union && hasDrop(value.*.rhs, 0)
+}
+
+// A field: `x.f`, `x.0`, `@field(x, "f")`, `@field(x, i)`.
+fn isField(node_index: usize) -> bool {
+    const node = get(node_index)
+    if node.tag == ast.Tag.field_expression { return true }
+    return node.tag == ast.Tag.builtin_call && node.lhs != NONE && builtins.lookup(source, tokens, node.mainToken) == builtins.Kind.field
+}
+
+// A place: a binding, a field, `p.*`, `a[i]`, `o.?`. Anything else that
+// has a value is fresh (a literal, a call's result, `@move(b)`).
+fn isPlace(node_index: usize) -> bool {
+    const node = get(node_index)
+    if node.tag == ast.Tag.identifier || node.tag == ast.Tag.index_expression || isField(node_index) { return true }
+    if node.tag == ast.Tag.unary_expression {
+        const kind = tokenKind(node.mainToken)
+        return kind == lexer.Kind.dot_asterisk || kind == lexer.Kind.dot_question
+    }
+    if node.tag == ast.Tag.unsafe_expression && node.lhs != NONE { return isPlace(node.lhs) }
+    return false
+}
+
+fn isMoveCall(node_index: usize) -> bool {
+    if node_index == NONE { return false }
+    const node = get(node_index)
+    return node.tag == ast.Tag.builtin_call && builtins.lookup(source, tokens, node.mainToken) == builtins.Kind.move
+}
+
+// What a symbol's binding is known by: a local's declaration (the walk
+// for a loop's value binds a body's local a second time, as a second
+// symbol of the same declaration, declarations.mlx bindBreakLocal), a
+// parameter's or a capture's symbol.
+const BY_SYMBOL: usize = 9223372036854775808
+
+fn keyOf(symbol: usize) -> usize {
+    const value = symbols_module.symbolAt(symbols, symbol)
+    if value.*.flags & symbols_module.FLAG_LOCAL != 0 { return value.*.declaration }
+    return symbol | BY_SYMBOL
+}
+
+// Whether the symbol is a local, a parameter or a capture: a module-level
+// value has no path and no state here (declarations.mlx keeps its move in
+// the order of the text).
+fn isLocal(symbol: usize) -> bool {
+    return symbols_module.symbolAt(symbols, symbol).*.flags & (symbols_module.FLAG_LOCAL | symbols_module.FLAG_PARAMETER) != 0
+}
+
+fn findBinding(symbol: usize) -> usize {
+    const key = keyOf(symbol)
+    var index = binding_count
+    while index > 0 {
+        index -= 1
+        if binding_symbol[index] == key { return index }
+    }
+    return NONE
+}
+
+// The walk's limit met at `node_index`: said once a function.
+fn sayLimit(type_id: usize, node_index: usize, message: []const u8) -> void {
+    if limit_said && !classQualified(type_id) { return }
+    limit_said = true
+    warnOf(type_id, node_index, "limit", message, "split the function: what the walk does not follow is not checked")
+}
+
+// A binding followed from `node_index` on (its declaration, or the
+// `@move` it was first met at); NONE when the function holds more than
+// the walk follows.
+fn track(symbol: usize, state: u8, drop: bool, declared_block: usize, node_index: usize) -> usize {
+    if binding_count >= MAX_BINDINGS {
+        const name = symbols_module.symbolAt(symbols, symbol)
+        sayLimit(name.*.typeId, node_index, words("this function holds more than 96 non-copyable bindings at once: the ownership rules do not follow `", name.*.namePointer[0..name.*.nameLength], "` and what is declared after it"))
+        return NONE
+    }
+    const index = binding_count
+    binding_symbol[index] = keyOf(symbol)
+    binding_name[index] = symbol
+    binding_state[index] = state
+    binding_text_moved[index] = false
+    binding_defer_moved[index] = false
+    binding_drop[index] = drop
+    binding_block[index] = declared_block
+    binding_defer[index] = defer_depth
+    binding_defer_use[index] = 0
+    binding_moved_at[index] = NONE
+    binding_moved_by_deinit[index] = false
+    binding_loop_refused[index] = false
+    binding_count += 1
+    return index
+}
+
+// The binding a name stands for, tracked from here on when it is not yet
+// (a name first met at its `@move`: a copyable local, a module's value, a
+// loop's capture).
+fn bindingOf(node_index: usize, make: bool) -> usize {
+    const node = get(node_index)
+    if node.tag != ast.Tag.identifier { return NONE }
+    const found = table.symbolOf(node_index)
+    if !found.0 { return NONE }
+    const known = findBinding(found.1)
+    if known != NONE || !make || !isLocal(found.1) { return known }
+    return track(found.1, INITIALIZED, hasDrop(symbols_module.symbolAt(symbols, found.1).*.typeId, 0), 0, node_index)
+}
+
+fn mergeState(left: u8, right: u8) -> u8 {
+    if left == right { return left }
+    if (left == MOVED && right == EMPTY) || (left == EMPTY && right == MOVED) { return MOVED }
+    return MAYBE
+}
+
+fn saveStates(into: [*]u8) -> void {
+    var index: usize = 0
+    while index < binding_count {
+        into[index] = binding_state[index]
+        index += 1
+    }
+}
+
+// The states kept at a point where `count` bindings were tracked; one met
+// since keeps the state it has.
+fn restoreStates(from: [*]const u8, count: usize) -> void {
+    var index: usize = 0
+    while index < count && index < binding_count {
+        binding_state[index] = from[index]
+        index += 1
+    }
+}
+
+fn mergeStates(with: [*]const u8, count: usize) -> void {
+    var index: usize = 0
+    while index < count && index < binding_count {
+        binding_state[index] = mergeState(binding_state[index], with[index])
+        index += 1
+    }
+}
+
+// A use of the binding at `node_index`: it needs the binding initialized.
+fn useBinding(binding: usize, node_index: usize, context: u8) -> void {
+    if defer_depth > binding_defer[binding] && binding_defer_use[binding] == 0 { binding_defer_use[binding] = defer_block }
+    const state = binding_state[binding]
+    if state == INITIALIZED {
+        // (Moved by a `defer` written before this use: the order of the
+        // text had it moved here, and refused the use.)
+        if binding_defer_moved[binding] { refuseState(node_index, binding, "moved", "use of moved value") }
+        return
+    }
+    if state == EMPTY {
+        // (Its address taken, or a field of it stored: taken to fill it.)
+        if context == ADDRESS {
+            binding_state[binding] = INITIALIZED
+            return
+        }
+        warnAt(node_index, "moved", words("`", tokenText(get(node_index).mainToken), "` is used before it holds a value (it was declared `undefined`)"), "")
+        return
+    }
+    if state == MOVED {
+        refuseState(node_index, binding, "moved", "use of moved value")
+        return
+    }
+    refuseState(node_index, binding, "moved", words("`", tokenText(get(node_index).mainToken), "` is moved on one path only"))
+}
+
+// `@move(b)` at `node_index`, or an explicit `b.deinit()` (the call):
+// it needs `b` initialized and leaves it moved.
+fn moveBinding(node_index: usize, name_index: usize, by_deinit: bool) -> void {
+    const binding = bindingOf(name_index, true)
+    if binding == NONE {
+        const refused = refuseModuleValue(node_index, name_index, "moved")
+        return
+    }
+    const name = tokenText(get(name_index).mainToken)
+    const type_id = symbols_module.symbolAt(symbols, binding_name[binding]).*.typeId
+    if defer_depth > binding_defer[binding] {
+        // A `defer` body runs on several exits: it moves nothing declared
+        // outside it. (The binding's state stays what it is.)
+        if binding_defer_use[binding] == 0 { binding_defer_use[binding] = defer_block }
+        if by_deinit {
+            warnOf(type_id, node_index, "deinit", words("`", name, ".deinit()` in a `defer`: the value is dropped when its scope ends anyway, and this runs its `deinit` a second time"), "delete the `defer`: the automatic drop runs `deinit` once")
+        } else {
+            // (A second `@move` of it in the text, in this body or after
+            // it, was refused before, and is.)
+            if binding_state[binding] != INITIALIZED || binding_defer_moved[binding] { useBinding(binding, name_index, PLACE) }
+            warnOf(type_id, node_index, "defer", words("`", name, "` is moved in a `defer` body, which runs on several exits"), "")
+            binding_defer_moved[binding] = true
+            binding_text_moved[binding] = true
+            binding_moved_at[binding] = node_index
+        }
+        return
+    }
+    if binding_state[binding] != INITIALIZED || binding_defer_moved[binding] {
+        useBinding(binding, name_index, PLACE)
+        if by_deinit { table.unmarkDeinitMove(@intFromPtr(nodes), node_index) }
+    } else if by_deinit {
+        if binding_loop_refused[binding] {
+            // (Refused as moved inside this loop: the call stays the
+            // call it was at every place of the loop that makes it.)
+            table.unmarkDeinitMove(@intFromPtr(nodes), node_index)
+        } else {
+            const place = diagnostic.locate(source, lexer.tokenAt(tokens, placeToken(node_index)).start)
+            table.markDeinitMove(@intFromPtr(nodes), node_index, path, place.0, place.1, function_name_pointer, function_name_length)
+        }
+    }
+    if binding_defer_use[binding] != 0 {
+        warnOf(type_id, node_index, "defer", words("`", name, "` is used by a `defer` that runs after this move"), "")
+    }
+    binding_state[binding] = MOVED
+    binding_moved_at[binding] = node_index
+    binding_moved_by_deinit[binding] = by_deinit
+    // (Today's compiler knows `@move` alone as a move.)
+    if !by_deinit { binding_text_moved[binding] = true }
+}
+
+// `@move(name)`, `name.deinit()` or `name = value` where the name is a
+// module-level value of a class-qualified non-copyable type: MLX-E6008
+// (spec/00-language/threads.xml, SharedPlaces). Every thread reaches it,
+// and a borrow of it is static: it holds its value as long as the program
+// runs. (A `@shared` place is not looked at here: outside `unsafe` a plain
+// store into it is MLX-E7007 already, inside it is what was asked for.)
+// Answers whether it was refused.
+fn refuseModuleValue(node_index: usize, name_index: usize, what: []const u8) -> bool {
+    const found = table.symbolOf(name_index)
+    if !found.0 || isLocal(found.1) { return false }
+    const symbol = symbols_module.symbolAt(symbols, found.1)
+    if symbol.*.flags & symbols_module.FLAG_FUNCTION != 0 || !isNoncopy(symbol.*.typeId) || !classQualified(symbol.*.typeId) { return false }
+    if types_module.get(types, symbol.*.typeId).*.flags & types_module.FLAG_SHARED_PLACE != 0 { return false }
+    if alreadyRefused(node_index) { return true }
+    errors += 1
+    const token = lexer.tokenAt(tokens, placeToken(node_index))
+    const first = words("`", symbol.*.namePointer[0..symbol.*.nameLength], "` is ")
+    const message = append(first.length, what, ": it is a module-level value of a class-qualified type, which stays where it is as long as the program runs")
+    const rendered = diagnostic.render(diagnostic.create(diagnostic.Code.borrowed_owner_changed, diagnostic.Phase.sema, diagnostic.Severity.failure, 0, token.start, token.start + token.length, message), path, source)
+    const helped = diagnostic.render(diagnostic.help(diagnostic.Phase.sema, token.start, token.start + token.length, "change what it holds through its methods, or keep the value in a frame"), path, source)
+    return true
+}
+
+// A copy of a non-copyable place where a value is consumed.
+fn refuseCopy(node_index: usize) -> void {
+    const node = get(node_index)
+    if node.tag == ast.Tag.unsafe_expression {
+        refuseCopy(node.lhs)
+        return
+    }
+    if node.tag == ast.Tag.identifier {
+        warnAt(node_index, "copy", "non-copyable value requires @move", "wrap the value in @move(...) to transfer ownership instead of copying")
+        return
+    }
+    if isField(node_index) {
+        warnAt(node_index, "copy", "a field of a non-copyable type is copied: a field is not moved out of its owner", "pass a pointer to it, or take it out with a method of the owner")
+        return
+    }
+    if node.tag == ast.Tag.index_expression {
+        warnAt(node_index, "copy", "an element of a non-copyable type is copied: an element is not moved out of its array", "pass a pointer to it (`&a[i]`), or take it out with a method of the container")
+        return
+    }
+    if tokenKind(node.mainToken) == lexer.Kind.dot_question {
+        warnAt(node_index, "copy", "the payload of an optional of a non-copyable type is copied", "take a pointer to it, or move the optional's binding")
+        return
+    }
+    warnAt(node_index, "copy", "a non-copyable value is copied through a pointer: `p.*` is not moved out of what `p` points to", "pass the pointer, or take the value out with a method of its owner")
+}
+
+// A fresh value of a type with an automatic drop that nothing consumes.
+fn refuseUnbound(node_index: usize) -> void {
+    const node = get(node_index)
+    if node.tag == ast.Tag.call_expression && node.lhs != NONE {
+        const callee = get(node.lhs)
+        if callee.mainToken != NONE {
+            warnAt(node_index, "drop", words("the result of `", tokenText(callee.mainToken), "` has a `deinit`: bind it"), "a value that is not bound is never dropped")
+            return
+        }
+    }
+    warnAt(node_index, "drop", "this value has a `deinit`: bind it", "a value that is not bound is never dropped")
+}
+
+// What a value's use says about it: a copy of a place, a fresh value that
+// is dropped nowhere.
+fn checkValue(node_index: usize, context: u8) -> void {
+    const type_id = table.typeOf(node_index)
+    if type_id == 0 { return }
+    if isPlace(node_index) {
+        if (context == CONSUMED || context == DISCARD) && isNoncopy(type_id) && kindOf(type_id) != types_module.Kind.function {
+            // (`_ = o` of a binding only says it is not used: no copy.)
+            if context == DISCARD && get(node_index).tag == ast.Tag.identifier { return }
+            refuseCopy(node_index)
+        }
+        return
+    }
+    const node = get(node_index)
+    // (An `if` or a `match` gives what its arms give: each is checked.)
+    if node.tag == ast.Tag.if_statement || node.tag == ast.Tag.match_statement || node.tag == ast.Tag.unsafe_expression || node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement { return }
+    if context != CONSUMED && hasDrop(type_id, 0) { refuseUnbound(node_index) }
+}
+
+fn walkList(first: usize, count: usize, context: u8) -> void {
+    const lost_before = lost_node
+    var child = first
+    var walked: usize = 0
+    while child != NONE && walked < count {
+        const node = get(child)
+        // (A literal's member is a field declaration around its value.)
+        const value = if node.tag == ast.Tag.field_declaration { node.rhs } else { child }
+        if value != NONE {
+            walkExpression(value, context)
+            if context == CONSUMED && (isMoveCall(value) || (!isPlace(value) && hasDrop(table.typeOf(value), 0))) { lost_node = value }
+        }
+        child = node.next
+        walked += 1
+    }
+    lost_node = lost_before
+}
+
+// Whether `receiver` is a field of `self` in the type's own `deinit`
+// (`self.*.items`, `self.items`); its name token then, else NONE.
+fn ownField(receiver: usize) -> usize {
+    if !own_deinit || receiver == NONE { return NONE }
+    const node = get(receiver)
+    if node.tag != ast.Tag.field_expression || node.lhs == NONE { return NONE }
+    var base = node.lhs
+    const base_node = get(base)
+    if base_node.tag == ast.Tag.unary_expression && tokenKind(base_node.mainToken) == lexer.Kind.dot_asterisk { base = base_node.lhs }
+    if base == NONE || get(base).tag != ast.Tag.identifier { return NONE }
+    const found = table.symbolOf(base)
+    if !found.0 || found.1 != self_symbol { return NONE }
+    return node.mainToken
+}
+
+// An explicit call of a non-copyable type's `deinit` on the place
+// `receiver` (taken by its address): a move of a whole local, allowed on
+// a field of `self` in the type's own `deinit`, refused anywhere else.
+fn explicitDeinit(call_index: usize, receiver: usize) -> void {
+    const receiver_node = get(receiver)
+    // (Of `p.deinit()` in a type's own `deinit`: what `p` points to.)
+    const pointed = pointee(table.typeOf(receiver))
+    const type_id = if pointed != 0 { pointed } else { table.typeOf(receiver) }
+    if receiver_node.tag == ast.Tag.identifier {
+        const found = table.symbolOf(receiver)
+        if found.0 && findBinding(found.1) != NONE {
+            moveBinding(call_index, receiver, true)
+            return
+        }
+        if refuseModuleValue(call_index, receiver, "deinitialized") { return }
+        warnOf(type_id, call_index, "deinit", words("`", tokenText(receiver_node.mainToken), ".deinit()` on a value that is no local binding: nothing keeps it from being used or dropped again"), "")
+        return
+    }
+    walkExpression(receiver, ADDRESS)
+    const own = ownField(receiver)
+    if own != NONE {
+        var index: usize = 0
+        while index < field_count {
+            if tokenIs(own, tokenText(field_tokens[index])) {
+                warnOf(type_id, call_index, "moved", words("the field `", tokenText(own), "` is dropped a second time in this `deinit`"), "")
+                return
+            }
+            index += 1
+        }
+        if field_count < MAX_FIELDS {
+            field_tokens[field_count] = own
+            field_count += 1
+        }
+        return
+    }
+    if receiver_node.tag == ast.Tag.field_expression {
+        if refuseModuleValue(call_index, receiver, "deinitialized") { return }
+        warnOf(type_id, call_index, "deinit", words("`deinit` is called on the field `", tokenText(receiver_node.mainToken), "` outside its owner's `deinit`: the field is dropped again with its owner"), "empty it with an ordinary method instead, or drop the owner")
+        return
+    }
+    if receiver_node.tag == ast.Tag.index_expression {
+        warnOf(type_id, call_index, "deinit", "`deinit` is called on an element: nothing keeps the element from being used or dropped again", "take the element out of its container first, or drop the container")
+        return
+    }
+    refuseDeinitThroughPointer(type_id, call_index)
+}
+
+fn refuseDeinitThroughPointer(type_id: usize, call_index: usize) -> void {
+    warnOf(type_id, call_index, "deinit", "`deinit` is called through a pointer: the owner's binding still holds the value, and its automatic drop runs `deinit` again", "call it on the owner's binding (`binding.deinit()` moves it), or empty the value with an ordinary method")
+}
+
+// The non-copyable aggregate that declares `deinit` which the one argument
+// of the function type `type_id` points to, else 0: with the name
+// `deinit`, the function is that type's.
+fn noncopyPointee(type_id: usize) -> usize {
+    if type_id == 0 { return 0 }
+    const function_type = types_module.get(types, type_id)
+    if function_type.*.kind != types_module.Kind.function || function_type.*.extraLength != 1 { return 0 }
+    const receiver = types_module.get(types, types_module.extraAt(types, function_type.*.extraStart))
+    if receiver.*.kind != types_module.Kind.pointer || !declaresDeinit(receiver.*.lhs) { return 0 }
+    return receiver.*.lhs
+}
+
+// The pointee when `type_id` is a pointer to one value, else 0.
+fn pointee(type_id: usize) -> usize {
+    if type_id == 0 { return 0 }
+    const value = types_module.get(types, type_id)
+    if value.*.kind != types_module.Kind.pointer { return 0 }
+    return value.*.lhs
+}
+
+fn walkCall(node_index: usize) -> void {
+    const node = get(node_index)
+    const flags = table.flagsOf(node_index)
+    const lost_before = lost_node
+    if node.lhs != NONE {
+        const callee = get(node.lhs)
+        if callee.tag == ast.Tag.field_expression && callee.lhs != NONE {
+            const receiver = callee.lhs
+            const receiver_type = table.typeOf(receiver)
+            const is_deinit = tokenIs(callee.mainToken, "deinit") && !insideUnsafe(callee.mainToken)
+            if flags & table.RECEIVER_POINTER != 0 {
+                // `x.method()` with `self: *Self`: the place's address.
+                if is_deinit && declaresDeinit(receiver_type) {
+                    explicitDeinit(node_index, receiver)
+                } else {
+                    walkExpression(receiver, ADDRESS)
+                }
+            } else if flags & table.RECEIVER_VALUE != 0 && pointee(receiver_type) != 0 {
+                // `p.method()` with a pointer for `self: *Self`.
+                walkExpression(receiver, PLACE)
+                if is_deinit && declaresDeinit(pointee(receiver_type)) {
+                    if ownField(receiver) != NONE {
+                        explicitDeinit(node_index, receiver)
+                    } else {
+                        refuseDeinitThroughPointer(pointee(receiver_type), node_index)
+                    }
+                }
+            } else if flags & table.RECEIVER_VALUE != 0 {
+                // `self: Self`: the receiver is passed by value, as
+                // `@move(o).consume()` or a fresh value is.
+                if isPlace(receiver) && isNoncopy(receiver_type) {
+                    walkExpression(receiver, PLACE)
+                    warnOf(receiver_type, node_index, "copy", words("`", tokenText(callee.mainToken), "` takes `self` by value: the receiver is copied"), "write `@move(receiver).method()` to move it in")
+                } else {
+                    walkExpression(receiver, CONSUMED)
+                    if isMoveCall(receiver) || (!isPlace(receiver) && hasDrop(receiver_type, 0)) { lost_node = receiver }
+                }
+            } else {
+                // A function of a module or of a type (`Owner.deinit(&o)`),
+                // or a field that holds a function.
+                walkExpression(receiver, PLACE)
+                const dropped = if is_deinit { noncopyPointee(table.typeOf(node.lhs)) } else { 0 }
+                if dropped != 0 {
+                    warnOf(dropped, node_index, "deinit", "`deinit` is called by its qualified name: an explicit drop is written `binding.deinit()`, which moves the binding", "")
+                }
+            }
+        } else {
+            walkExpression(node.lhs, PLACE)
+        }
+    }
+    walkList(node.rhs, node.extra, CONSUMED)
+    lost_node = lost_before
+}
+
+fn walkBuiltin(node_index: usize, context: u8) -> void {
+    const node = get(node_index)
+    const kind = builtins.lookup(source, tokens, node.mainToken)
+    if kind == builtins.Kind.move {
+        if node.lhs != NONE { moveBinding(node_index, node.lhs, false) }
+        return
+    }
+    if kind == builtins.Kind.compileError || kind == builtins.Kind.setEvalBranchQuota || kind == builtins.Kind.import { return }
+    if table.flagsOf(node_index) & table.BITCAST_OUTSIDE_UNSAFE != 0 {
+        warnAt(node_index, "bitcast", "`@bitCast` from or to a non-copyable type outside unsafe: it makes a second owner of the value, or takes one apart", "wrap it in `unsafe { ... }` where that is meant")
+    }
+    if kind == builtins.Kind.discardError && node.lhs != NONE && isFallibleDrop(table.typeOf(node.lhs)) { refuseUnbound(node.lhs) }
+    var argument = node.lhs
+    var walked: usize = 0
+    while argument != NONE && walked < node.rhs {
+        walkExpression(argument, PLACE)
+        argument = get(argument).next
+        walked += 1
+    }
+}
+
+// An `if` or a `match` used as a value, or the statement: each arm from
+// the state before, merged where they meet. True when what follows is
+// reached.
+fn walkIf(node_index: usize, context: u8, as_statement: bool) -> bool {
+    const node = get(node_index)
+    walkExpression(node.lhs, PLACE)
+    const taken = table.flagsOf(node_index)
+    if taken & (table.TAKEN_THEN | table.TAKEN_ELSE) != 0 {
+        const chosen = if taken & table.TAKEN_THEN != 0 { node.rhs } else { node.extra }
+        if chosen == NONE { return true }
+        return walkArm(chosen, context, as_statement)
+    }
+    var before: [MAX_BINDINGS]u8 = undefined
+    var after_then: [MAX_BINDINGS]u8 = undefined
+    var arm_fields: [MAX_FIELDS]usize = undefined
+    var arm_field_count: usize = 0
+    const fields_before = field_count
+    const count = binding_count
+    unsafe { saveStates(@ptrCast([*]u8, &before)) }
+    const then_falls = walkArm(node.rhs, context, as_statement)
+    unsafe { saveStates(@ptrCast([*]u8, &after_then)) }
+    unsafe { restoreStates(@ptrCast([*]const u8, &before), count) }
+    if then_falls {
+        unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), 0) }
+    }
+    field_count = fields_before
+    var else_falls = true
+    if node.extra != NONE { else_falls = walkArm(node.extra, context, as_statement) }
+    if else_falls {
+        unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), arm_field_count) }
+    }
+    unsafe { joinFields(fields_before, @ptrCast([*]const usize, &arm_fields), arm_field_count) }
+    if then_falls && else_falls {
+        unsafe { mergeStates(@ptrCast([*]const u8, &after_then), count) }
+    } else if then_falls {
+        unsafe { restoreStates(@ptrCast([*]const u8, &after_then), count) }
+    }
+    return then_falls || else_falls
+}
+
+// The fields of `self` a type's own `deinit` has dropped are kept for each
+// path, as the states are: an arm starts from the fields dropped before
+// its branch, and after the branch the fields of every arm that reaches
+// the end are dropped. `keepFields` adds the fields dropped since `from`
+// to the `kept` ones of the arms read before; `joinFields` makes them the
+// fields dropped from `from` on.
+fn keepFields(from: usize, into: [*]usize, kept: usize) -> usize {
+    var count = kept
+    var index = from
+    while index < field_count {
+        var known = false
+        var seen: usize = 0
+        while seen < count {
+            if tokenIs(into[seen], tokenText(field_tokens[index])) { known = true }
+            seen += 1
+        }
+        if !known && count < MAX_FIELDS {
+            into[count] = field_tokens[index]
+            count += 1
+        }
+        index += 1
+    }
+    return count
+}
+
+fn joinFields(from: usize, kept_tokens: [*]const usize, kept: usize) -> void {
+    field_count = from
+    var index: usize = 0
+    while index < kept && field_count < MAX_FIELDS {
+        field_tokens[field_count] = kept_tokens[index]
+        field_count += 1
+        index += 1
+    }
+}
+
+fn walkArm(node_index: usize, context: u8, as_statement: bool) -> bool {
+    if node_index == NONE { return true }
+    const node = get(node_index)
+    if node.tag == ast.Tag.block { return walkBlock(node_index) }
+    if as_statement { return walkStatement(node_index) }
+    walkExpression(node_index, context)
+    return true
+}
+
+fn walkMatch(node_index: usize, context: u8, as_statement: bool) -> bool {
+    const node = get(node_index)
+    walkExpression(node.lhs, PLACE)
+    if table.flagsOf(node_index) & table.TAKEN_THEN != 0 {
+        // Decided at compile time: the arm taken alone was read.
+        var taken = node.rhs
+        while taken != NONE && table.flagsOf(taken) & table.TAKEN_THEN == 0 { taken = get(taken).next }
+        if taken != NONE { return walkArm(get(taken).rhs, context, as_statement) }
+    }
+    var before: [MAX_BINDINGS]u8 = undefined
+    var merged: [MAX_BINDINGS]u8 = undefined
+    var arm_fields: [MAX_FIELDS]usize = undefined
+    var arm_field_count: usize = 0
+    const fields_before = field_count
+    const count = binding_count
+    unsafe { saveStates(@ptrCast([*]u8, &before)) }
+    var any_falls = false
+    var arm_index = node.rhs
+    var arm_count: usize = 0
+    while arm_index != NONE && arm_count < node.extra {
+        const arm = get(arm_index)
+        unsafe { restoreStates(@ptrCast([*]const u8, &before), count) }
+        field_count = fields_before
+        if walkArm(arm.rhs, context, as_statement) {
+            if any_falls {
+                unsafe { mergeStates(@ptrCast([*]const u8, &merged), count) }
+            }
+            unsafe { saveStates(@ptrCast([*]u8, &merged)) }
+            unsafe { arm_field_count = keepFields(fields_before, @ptrCast([*]usize, &arm_fields), arm_field_count) }
+            any_falls = true
+        }
+        arm_index = arm.next
+        arm_count += 1
+    }
+    unsafe { joinFields(fields_before, @ptrCast([*]const usize, &arm_fields), arm_field_count) }
+    if arm_count == 0 { return true }
+    if any_falls {
+        unsafe { restoreStates(@ptrCast([*]const u8, &merged), count) }
+    }
+    return any_falls
+}
+
+fn walkAssignment(node_index: usize) -> void {
+    const node = get(node_index)
+    const operator = tokenKind(node.mainToken)
+    if operator != lexer.Kind.equal {
+        walkExpression(node.lhs, PLACE)
+        walkExpression(node.rhs, PLACE)
+        return
+    }
+    // `_ = value`: the value, dropped.
+    if declarations.isDiscard(source, tokens, nodes, node.lhs) {
+        walkExpression(node.rhs, DISCARD)
+        return
+    }
+    walkExpression(node.rhs, CONSUMED)
+    const target = get(node.lhs)
+    if target.tag != ast.Tag.identifier {
+        // A field, an element or `p.*`: it takes the value and drops
+        // nothing.
+        if target.tag == ast.Tag.field_expression && refuseModuleValue(node.lhs, node.lhs, "assigned anew") { return }
+        walkExpression(node.lhs, ADDRESS)
+        return
+    }
+    // The whole binding: it needs to be empty when its type has a drop.
+    const binding = bindingOf(node.lhs, false)
+    if binding == NONE {
+        const refused = refuseModuleValue(node.lhs, node.lhs, "assigned anew")
+        return
+    }
+    const state = binding_state[binding]
+    if binding_drop[binding] && state != MOVED && state != EMPTY && !alreadyRefused(node_index) {
+        const name = tokenText(target.mainToken)
+        const first = words("`", name, "` still holds a value: call `")
+        warnAt(node.lhs, "assign", append(first.length, name, ".deinit()` or move it first"), "")
+    }
+    binding_state[binding] = INITIALIZED
+    binding_text_moved[binding] = false
+    binding_defer_moved[binding] = false
+}
+
+fn walkExpression(node_index: usize, context: u8) -> void {
+    if node_index == NONE { return }
+    const node = get(node_index)
+    checkValue(node_index, context)
+    if node.tag == ast.Tag.identifier {
+        const binding = bindingOf(node_index, false)
+        if binding != NONE { useBinding(binding, node_index, context) }
+        return
+    }
+    if node.tag == ast.Tag.call_expression {
+        walkCall(node_index)
+        return
+    }
+    if node.tag == ast.Tag.builtin_call {
+        walkBuiltin(node_index, context)
+        return
+    }
+    if node.tag == ast.Tag.field_expression {
+        if node.lhs == NONE { return }
+        // Another way to name the method: `const f = Owner.deinit`.
+        const dropped = if tokenIs(node.mainToken, "deinit") && !insideUnsafe(node.mainToken) { noncopyPointee(table.typeOf(node_index)) } else { 0 }
+        if dropped != 0 {
+            warnOf(dropped, node_index, "deinit", "`deinit` is named as a function value: an explicit drop is written `binding.deinit()`, which moves the binding", "")
+        }
+        walkExpression(node.lhs, if context == ADDRESS { ADDRESS } else { PLACE })
+        return
+    }
+    if node.tag == ast.Tag.index_expression {
+        walkExpression(node.lhs, if context == ADDRESS { ADDRESS } else { PLACE })
+        walkExpression(node.rhs, PLACE)
+        return
+    }
+    if node.tag == ast.Tag.slice_expression {
+        walkExpression(node.lhs, ADDRESS)
+        walkExpression(node.rhs, PLACE)
+        walkExpression(node.extra, PLACE)
+        return
+    }
+    if node.tag == ast.Tag.range_expression {
+        walkExpression(node.lhs, PLACE)
+        walkExpression(node.rhs, PLACE)
+        return
+    }
+    if node.tag == ast.Tag.unsafe_expression {
+        walkExpression(node.lhs, context)
+        return
+    }
+    if node.tag == ast.Tag.unary_expression {
+        const operator = tokenKind(node.mainToken)
+        if operator == lexer.Kind.keyword_try {
+            if lost_node != NONE && !alreadyRefused(node_index) {
+                const lost = get(lost_node)
+                if lost.tag == ast.Tag.builtin_call && lost.lhs != NONE {
+                    sayOf(table.typeOf(lost_node), node_index, "try", words("`", tokenText(get(lost.lhs).mainToken), "` would be lost if this `try` returns; bind the fallible value first"), "")
+                } else {
+                    sayOf(table.typeOf(lost_node), node_index, "try", "the value made before it would be lost if this `try` returns; bind the fallible value first", "")
+                }
+            }
+            // (`try` takes the payload out of a fresh error union.)
+            walkExpression(node.lhs, CONSUMED)
+            return
+        }
+        if operator == lexer.Kind.keyword_comptime {
+            walkExpression(node.lhs, context)
+            return
+        }
+        if operator == lexer.Kind.ampersand {
+            walkExpression(node.lhs, ADDRESS)
+            return
+        }
+        walkExpression(node.lhs, if context == ADDRESS { ADDRESS } else { PLACE })
+        return
+    }
+    if node.tag == ast.Tag.binary_expression {
+        const operator = tokenKind(node.mainToken)
+        if operator == lexer.Kind.ampersand_ampersand || operator == lexer.Kind.pipe_pipe {
+            // The right operand runs on one path only.
+            walkExpression(node.lhs, PLACE)
+            var before: [MAX_BINDINGS]u8 = undefined
+            const count = binding_count
+            unsafe { saveStates(@ptrCast([*]u8, &before)) }
+            walkExpression(node.rhs, PLACE)
+            unsafe { mergeStates(@ptrCast([*]const u8, &before), count) }
+            return
+        }
+        if predicates.isAssignment(operator) {
+            walkAssignment(node_index)
+            return
+        }
+        walkExpression(node.lhs, PLACE)
+        walkExpression(node.rhs, PLACE)
+        return
+    }
+    if node.tag == ast.Tag.aggregate_literal {
+        walkList(node.rhs, node.extra, CONSUMED)
+        return
+    }
+    if node.tag == ast.Tag.tuple_literal || node.tag == ast.Tag.array_literal {
+        walkList(node.lhs, node.rhs, CONSUMED)
+        return
+    }
+    if node.tag == ast.Tag.if_statement {
+        const falls = walkIf(node_index, context, false)
+        return
+    }
+    if node.tag == ast.Tag.match_statement {
+        const falls = walkMatch(node_index, context, false)
+        return
+    }
+    if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement || node.tag == ast.Tag.block {
+        const falls = walkStatement(node_index)
+        return
+    }
+}
+
+fn isTrueLiteral(node_index: usize) -> bool {
+    if node_index == NONE { return false }
+    const node = get(node_index)
+    return node.tag == ast.Tag.boolean_literal && tokenIs(node.mainToken, "true")
+}
+
+// The loop a `break` or `continue` with `label_token` (NONE: the
+// innermost) belongs to, by its depth; NONE outside a loop.
+fn loopOf(label_token: usize) -> usize {
+    var depth = loop_depth
+    while depth > 0 {
+        depth -= 1
+        if depth >= MAX_LOOPS { continue }
+        if label_token == NONE || (loop_label[depth] != NONE && tokenIs(label_token, tokenText(loop_label[depth]))) { return depth }
+    }
+    return NONE
+}
+
+// The states at a `break` or a `continue`, merged into what its loop has
+// of them.
+fn leaveLoop(level: usize, is_break: bool) -> void {
+    if level == NONE || level >= MAX_LOOPS { return }
+    const count = if loop_bindings[level] < binding_count { loop_bindings[level] } else { binding_count }
+    var index: usize = 0
+    while index < count {
+        const at = level * MAX_BINDINGS + index
+        if is_break {
+            loop_break_state[at] = if loop_breaks[level] { mergeState(loop_break_state[at], binding_state[index]) } else { binding_state[index] }
+        } else {
+            loop_continue_state[at] = if loop_continues[level] { mergeState(loop_continue_state[at], binding_state[index]) } else { binding_state[index] }
+        }
+        index += 1
+    }
+    if is_break { loop_breaks[level] = true } else { loop_continues[level] = true }
+}
+
+// One reading of a loop's body from the states at its head: the
+// condition, the body, what `continue` runs. Leaves the states at the
+// back-edge (the body's end merged with each `continue`); false when no
+// path reaches it.
+fn walkLoopBody(node_index: usize, level: usize) -> bool {
+    const node = get(node_index)
+    const is_while = node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement
+    if level < MAX_LOOPS {
+        loop_breaks[level] = false
+        loop_continues[level] = false
+    }
+    if is_while { walkExpression(node.lhs, PLACE) }
+    loop_depth += 1
+    var falls = walkBlock(node.rhs)
+    loop_depth -= 1
+    if level < MAX_LOOPS && loop_continues[level] {
+        var index: usize = 0
+        while index < loop_bindings[level] && index < binding_count {
+            const kept = loop_continue_state[level * MAX_BINDINGS + index]
+            binding_state[index] = if falls { mergeState(binding_state[index], kept) } else { kept }
+            index += 1
+        }
+        falls = true
+    }
+    if is_while && node.extra != NONE && falls { walkExpression(node.extra, DISCARD) }
+    return falls
+}
+
+fn walkLoop(node_index: usize) -> bool {
+    if table.flagsOf(node_index) & table.TAKEN_ELSE != 0 { return true }
+    const node = get(node_index)
+    const is_while = node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement
+    if !is_while {
+        walkExpression(node.lhs, ADDRESS)
+        // `for o in xs` binds each element by value.
+        if node.extra != NONE {
+            const capture = get(node.extra)
+            const iterable_type = table.typeOf(node.lhs)
+            if capture.extra & 1 == 0 && iterable_type != 0 {
+                const iterable = types_module.get(types, iterable_type)
+                if (iterable.*.kind == types_module.Kind.array || iterable.*.kind == types_module.Kind.slice) && isNoncopy(iterable.*.lhs) {
+                    warnOf(iterable.*.lhs, node.extra, "copy", words("`for ", tokenText(capture.mainToken), " in` binds each element of a non-copyable type by value: a copy"), "write `for *item in ...`, which binds a pointer to each element")
+                }
+            }
+        }
+    }
+    const level = loop_depth
+    if level < MAX_LOOPS {
+        loop_label[level] = node.endToken
+        loop_bindings[level] = binding_count
+    } else {
+        sayLimit(0, node_index, "this loop is nested deeper than 32 loops: the ownership rules do not follow what its `break` and `continue` leave")
+    }
+    var entry: [MAX_BINDINGS]u8 = undefined
+    var text_moved: [MAX_BINDINGS]bool = undefined
+    var defer_moved: [MAX_BINDINGS]bool = undefined
+    const count = binding_count
+    unsafe { saveStates(@ptrCast([*]u8, &entry)) }
+    var index: usize = 0
+    while index < count {
+        text_moved[index] = binding_text_moved[index]
+        defer_moved[index] = binding_defer_moved[index]
+        index += 1
+    }
+    const reaches_back = walkLoopBody(node_index, level)
+    // The head is the entry merged with the back-edge. A binding declared
+    // outside that entered initialized must arrive initialized.
+    var differs = false
+    var refused_here: [MAX_BINDINGS]bool = undefined
+    // (What a binding refused here is after the loop: moved on the paths
+    // that ran the body.)
+    var moved_here: [MAX_BINDINGS]bool = undefined
+    var moved_state: [MAX_BINDINGS]u8 = undefined
+    index = 0
+    while index < count {
+        refused_here[index] = false
+        moved_here[index] = false
+        if reaches_back && binding_state[index] != entry[index] {
+            if entry[index] == INITIALIZED {
+                const moved_at = binding_moved_at[index]
+                if moved_at != NONE && !alreadyRefused(moved_at) {
+                    const name = symbols_module.symbolAt(symbols, binding_name[index])
+                    sayOf(name.*.typeId, moved_at, "loop", words("`", name.*.namePointer[0..name.*.nameLength], "` is moved inside a loop: the next iteration would move it again"), "declare it inside the loop, or give it a value again before the loop's next turn")
+                }
+                if moved_at != NONE && binding_moved_by_deinit[index] {
+                    table.unmarkDeinitMove(@intFromPtr(nodes), moved_at)
+                    // (The body is read again so that every explicit
+                    // `deinit` of it in this loop stays the call it was,
+                    // not the last one alone.)
+                    if !binding_loop_refused[index] { differs = true }
+                }
+                moved_here[index] = true
+                moved_state[index] = binding_state[index]
+                // (Said once: the head keeps it initialized.)
+                refused_here[index] = !binding_loop_refused[index]
+                binding_loop_refused[index] = true
+            } else {
+                entry[index] = mergeState(entry[index], binding_state[index])
+                differs = true
+            }
+        }
+        index += 1
+    }
+    var breaks: [MAX_BINDINGS]u8 = undefined
+    var had_breaks = level < MAX_LOOPS && loop_breaks[level]
+    if had_breaks {
+        index = 0
+        while index < count {
+            breaks[index] = loop_break_state[level * MAX_BINDINGS + index]
+            index += 1
+        }
+    }
+    if differs {
+        // The second reading, from the merged head. What the first one
+        // met at its `@move` in the body (a copyable local, a loop's
+        // capture) is met anew: the first reading's move of it is not a
+        // move before this one.
+        binding_count = count
+        unsafe { restoreStates(@ptrCast([*]const u8, &entry), count) }
+        index = 0
+        while index < count {
+            binding_text_moved[index] = text_moved[index]
+            binding_defer_moved[index] = defer_moved[index]
+            index += 1
+        }
+        const again = walkLoopBody(node_index, level)
+        had_breaks = level < MAX_LOOPS && loop_breaks[level]
+        if had_breaks {
+            index = 0
+            while index < count {
+                breaks[index] = loop_break_state[level * MAX_BINDINGS + index]
+                index += 1
+            }
+        }
+    }
+    index = 0
+    while index < count {
+        if refused_here[index] { binding_loop_refused[index] = false }
+        index += 1
+    }
+    // After the loop: the head (the condition ended it) merged with each
+    // `break`. A `while true` ends by `break` alone.
+    const endless = is_while && isTrueLiteral(node.lhs)
+    unsafe { restoreStates(@ptrCast([*]const u8, &entry), count) }
+    if had_breaks {
+        if endless {
+            unsafe { restoreStates(@ptrCast([*]const u8, &breaks), count) }
+        } else {
+            unsafe { mergeStates(@ptrCast([*]const u8, &breaks), count) }
+        }
+    }
+    // A binding moved in the body and refused for it is, after the loop,
+    // moved on the paths that ran the body: a use of it there was refused
+    // by the order of the text before, and is.
+    index = 0
+    while index < count && index < binding_count {
+        if moved_here[index] { binding_state[index] = mergeState(binding_state[index], moved_state[index]) }
+        index += 1
+    }
+    return !endless || had_breaks
+}
+
+// A local declaration: its initializer consumed, the binding tracked when
+// its type is non-copyable.
+fn walkDeclaration(node_index: usize) -> void {
+    const node = get(node_index)
+    var state = INITIALIZED
+    if node.rhs != NONE {
+        // (`unsafe { undefined }` too: how an owner begins empty,
+        // MLX-E7010.)
+        var initializer = get(node.rhs)
+        while initializer.tag == ast.Tag.unsafe_expression && initializer.lhs != NONE { initializer = get(initializer.lhs) }
+        if initializer.tag == ast.Tag.undefined_literal { state = EMPTY }
+        walkExpression(node.rhs, CONSUMED)
+        // An error union of a value with a drop, bound without `try`.
+        if isFallibleDrop(table.typeOf(node.rhs)) {
+            warnAt(node.rhs, "drop", "an error union of a value with a `deinit` is bound: take the value with `try`", "the value inside an error union that is only bound is never dropped")
+        }
+    }
+    const found = table.symbolOf(node_index)
+    if !found.0 { return }
+    const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
+    if !isNoncopy(type_id) || kindOf(type_id) == types_module.Kind.function { return }
+    const tracked = track(found.1, state, hasDrop(type_id, 0), block_depth, node_index)
+}
+
+fn walkDefer(node_index: usize) -> void {
+    const node = get(node_index)
+    var before: [MAX_BINDINGS]u8 = undefined
+    const count = binding_count
+    unsafe { saveStates(@ptrCast([*]u8, &before)) }
+    if defer_depth == 0 { defer_block = block_depth }
+    defer_depth += 1
+    if node.lhs != NONE {
+        if get(node.lhs).tag == ast.Tag.block {
+            const falls = walkBlock(node.lhs)
+        } else {
+            walkExpression(node.lhs, DISCARD)
+        }
+    }
+    defer_depth -= 1
+    // (The body runs when the scope ends, not here.)
+    unsafe { restoreStates(@ptrCast([*]const u8, &before), count) }
+}
+
+// A statement; true when what follows it is reached.
+fn walkStatement(node_index: usize) -> bool {
+    const node = get(node_index)
+    if node.tag == ast.Tag.constant_declaration || node.tag == ast.Tag.variable_declaration {
+        walkDeclaration(node_index)
+        return true
+    }
+    if node.tag == ast.Tag.return_statement {
+        walkExpression(node.rhs, CONSUMED)
+        return false
+    }
+    if node.tag == ast.Tag.break_statement {
+        walkExpression(node.rhs, CONSUMED)
+        leaveLoop(loopOf(node.lhs), true)
+        return false
+    }
+    if node.tag == ast.Tag.continue_statement {
+        leaveLoop(loopOf(node.lhs), false)
+        return false
+    }
+    if node.tag == ast.Tag.if_statement { return walkIf(node_index, DISCARD, true) }
+    if node.tag == ast.Tag.match_statement { return walkMatch(node_index, DISCARD, true) }
+    if node.tag == ast.Tag.while_statement || node.tag == ast.Tag.inline_while_statement || node.tag == ast.Tag.for_statement || node.tag == ast.Tag.inline_for_statement { return walkLoop(node_index) }
+    if node.tag == ast.Tag.block { return walkBlock(node_index) }
+    if node.tag == ast.Tag.comptime_block { return walkBlock(node.lhs) }
+    if node.tag == ast.Tag.unsafe_block { return walkBlock(node.lhs) }
+    if node.tag == ast.Tag.defer_statement || node.tag == ast.Tag.error_defer_statement {
+        walkDefer(node_index)
+        return true
+    }
+    if node.tag == ast.Tag.builtin_call && builtins.lookup(source, tokens, node.mainToken) == builtins.Kind.compileError { return false }
+    walkExpression(node_index, DISCARD)
+    return true
+}
+
+fn walkBlock(block_index: usize) -> bool {
+    if block_index == NONE { return true }
+    const block_node = get(block_index)
+    if block_node.tag != ast.Tag.block { return walkStatement(block_index) }
+    block_depth += 1
+    var falls = true
+    var statement = block_node.lhs
+    var count: usize = 0
+    while statement != NONE && count < block_node.rhs {
+        if !walkStatement(statement) { falls = false }
+        if table.flagsOf(statement) & table.ENDS_BLOCK != 0 { break }
+        statement = get(statement).next
+        count += 1
+    }
+    // The block's own bindings are gone, and the `defer`s written in it
+    // have run.
+    var kept: usize = 0
+    var index: usize = 0
+    while index < binding_count {
+        if binding_block[index] < block_depth {
+            if binding_defer_use[index] >= block_depth { binding_defer_use[index] = 0 }
+            if kept != index {
+                binding_symbol[kept] = binding_symbol[index]
+                binding_name[kept] = binding_name[index]
+                binding_state[kept] = binding_state[index]
+                binding_text_moved[kept] = binding_text_moved[index]
+                binding_defer_moved[kept] = binding_defer_moved[index]
+                binding_drop[kept] = binding_drop[index]
+                binding_block[kept] = binding_block[index]
+                binding_defer[kept] = binding_defer[index]
+                binding_defer_use[kept] = binding_defer_use[index]
+                binding_moved_at[kept] = binding_moved_at[index]
+                binding_moved_by_deinit[kept] = binding_moved_by_deinit[index]
+                binding_loop_refused[kept] = binding_loop_refused[index]
+            }
+            kept += 1
+        }
+        index += 1
+    }
+    binding_count = kept
+    block_depth -= 1
+    return falls
+}
+
+// Walks the body of the function declared at `declaration`, typed without
+// an error just before (its notes are in the table). The errors it found:
+// uses of a value that today's compiler refuses too. Its warnings are in
+// the warning channel (diagnostic.mlx).
+pub fn function(function_source: []const u8, function_path: []const u8, function_tokens: Buffer, function_nodes: *NodeStore, function_types: *TypeStore, function_symbols: *SymbolStore, declaration: usize, owner_type: usize) -> usize {
+    source = function_source
+    path = function_path
+    tokens = function_tokens
+    nodes = function_nodes
+    types = function_types
+    symbols = function_symbols
+    errors = 0
+    binding_count = 0
+    block_depth = 0
+    defer_depth = 0
+    defer_block = 0
+    loop_depth = 0
+    lost_node = NONE
+    refused_count = 0
+    field_count = 0
+    limit_said = false
+    const node = get(declaration)
+    function_name_pointer = declarations.tokenPointer(source, tokens, node.mainToken)
+    function_name_length = lexer.tokenAt(tokens, node.mainToken).length
+    // The by-value parameters of a non-copyable type. And whether this is
+    // a type's own `deinit`, the method its automatic drop runs: a
+    // method named `deinit` whose first parameter points to its type (a
+    // function of a module with that name, or one that is given another
+    // type's value, drops no field of it).
+    own_deinit = tokenIs(node.mainToken, "deinit") && owner_type != 0
+    self_symbol = NONE
+    var parameter = node.lhs
+    var first = true
+    while parameter != NONE {
+        const found = table.symbolOf(parameter)
+        if found.0 {
+            const type_id = symbols_module.symbolAt(symbols, found.1).*.typeId
+            if first { self_symbol = found.1 }
+            if isNoncopy(type_id) && kindOf(type_id) != types_module.Kind.function { const tracked = track(found.1, INITIALIZED, hasDrop(type_id, 0), 0, parameter) }
+        }
+        first = false
+        parameter = get(parameter).next
+    }
+    if own_deinit && self_symbol == NONE { own_deinit = false }
+    if own_deinit {
+        const receiver = pointee(symbols_module.symbolAt(symbols, self_symbol).*.typeId)
+        if receiver == 0 {
+            own_deinit = false
+        } else {
+            const owner = types_module.get(types, owner_type)
+            const pointed = types_module.get(types, receiver)
+            if pointed.*.kind != owner.*.kind || pointed.*.bits != owner.*.bits { own_deinit = false }
+        }
+    }
+    const falls = walkBlock(node.rhs)
+    return errors
+}

@@ -1,0 +1,880 @@
+// What a program's command stream may hold: every packet and every register
+// with its bits, for the graphics ring and for the compute ring. A pure
+// module (no memory, no card): the kernel feeds it each word as it copies
+// the stream (gpu_work.mlx), and the host's card (projects/brix/vulkan/
+// card_host.mlx) runs it over every stream the driver makes, so that a
+// stream the kernel would refuse fails in the host's tests and not on the
+// real card.
+//
+// THE RULE: nothing is allowed that is not named here. A packet that could
+// reach memory by a physical address, a register beside a program's own,
+// the ring, the clocks, the address space, an interrupt, another ring, or
+// that would live on into another program's work is refused, and so is a
+// value that is known to stop this card. The addresses in the words that
+// are allowed are addresses in the program's own address space: the card's
+// page tables hold those.
+//
+// HELD AGAINST: Linux's own check of a program's packets under an address
+// space (drivers/gpu/drm/radeon/si.c: si_vm_packet3_gfx_check,
+// si_vm_packet3_compute_check, si_vm_reg_valid, si_vm_packet3_cp_dma_
+// check; amdgpu trusts the command processor's own filter of privileged
+// registers for the same), gfx_v8_0.c's vid.h for the packets' words, and
+// Mesa's radv for GFX8 for what a driver needs (si_cmd_buffer.c's radv_
+// emit_graphics, radv_get_ia_multi_vgt_param and radv_cs_emit_cache_flush,
+// radv_cmd_buffer.c, radv_pipeline_graphics.c). This list is much shorter
+// than Linux's: Linux lets every context and shader register through, here
+// only the ones our driver writes (projects/brix/vulkan) and those its
+// next steps need (images, depth and stencil, polygon offset, triangle
+// fans, samplers' border colours).
+//
+// NOT ALLOWED, though Linux's check takes it:
+// - INDIRECT_BUFFER (Linux's check refuses it too): a buffer called from a
+//   stream is never looked at;
+// - SET_BASE, DISPATCH_INDIRECT, DRAW_INDIRECT and its family: their words
+//   come out of memory after the look;
+// - COPY_DATA, COND_WRITE, SET_CONFIG_REG, SET_CONTEXT_REG_INDIRECT, SET_
+//   SH_REG_OFFSET, LOAD_*: registers read, or written from memory;
+// - SET_PREDICATION, COND_EXEC, PRED_EXEC, the predicate bit: packets the
+//   card may leave out, the kernel's own among them;
+// - WAIT_REG_MEM: a wait nobody may ever end, and no shader's wave that
+//   the watchdog could end: on compute ring 0 it would stop the desktop;
+// - GDS, the constant engine, stream output, tessellation and geometry
+//   shaders, scratch memory, performance counters, thread traces;
+// - CMASK, FMASK, HTILE and DCC (their enable bits): their caches would
+//   hold a program's lines after its work.
+
+const gfx = @import("../registers/gfx8.mlx")
+
+pub const Engine = struct {
+    pub const GRAPHICS: usize = 0
+    pub const COMPUTE: usize = 1
+}
+
+// ---------------------------------------------------------------------------
+// The packets (vid.h)
+
+const TYPE3: u32 = 3
+const TYPE2: u32 = 2
+// Bits 2 to 7 of a header are nobody's, bit 0 is the predicate. (Bit 1 says
+// "for the compute shaders" and is free.)
+const HEADER_NO: u32 = 0xFD
+// The filler of one word: a NOP whose count is all ones (NOP_PAD).
+pub const NOP_PAD: u32 = 0xFFFF1000
+
+const NOP: u32 = 0x10
+const CLEAR_STATE: u32 = 0x12
+const DISPATCH_DIRECT: u32 = 0x15
+const DRAW_INDEX_2: u32 = 0x27
+const CONTEXT_CONTROL: u32 = 0x28
+const INDEX_TYPE: u32 = 0x2A
+const DRAW_INDEX_AUTO: u32 = 0x2D
+const NUM_INSTANCES: u32 = 0x2F
+const WRITE_DATA: u32 = 0x37
+const PFP_SYNC_ME: u32 = 0x42
+const SURFACE_SYNC: u32 = 0x43
+const EVENT_WRITE: u32 = 0x46
+const EVENT_WRITE_EOP: u32 = 0x47
+const RELEASE_MEM: u32 = 0x49
+const DMA_DATA: u32 = 0x50
+const ACQUIRE_MEM: u32 = 0x58
+const SET_CONTEXT_REG: u32 = 0x69
+const SET_SH_REG: u32 = 0x76
+const SET_UCONFIG_REG: u32 = 0x79
+
+// The registers' ranges, in bytes (vid.h's PACKET3_SET_*_START and _END,
+// times four). The index of a SET packet stands in bits 28 to 31 of its
+// offset word (radeon_set_sh_reg_idx, radeon_set_uconfig_reg_idx, radeon_
+// set_context_reg_idx on GFX7 and GFX8).
+const SH_START: usize = 0xB000
+const CONTEXT_START: usize = 0x28000
+const UCONFIG_START: usize = 0x30000
+const BLOCK_WORDS: usize = 0x400
+const INDEX_SHIFT = 28
+const OFFSET_MASK: u32 = 0xFFFF
+const OFFSET_NO: u32 = 0x0FFF0000
+// The compute shaders' registers, the only ones of the compute ring.
+const COMPUTE_FIRST: usize = 0xB800
+
+// CONTEXT_CONTROL's two words as every driver opens with: load nothing,
+// shadow nothing (radv_emit_graphics: CC0_UPDATE_LOAD_ENABLES,
+// CC1_UPDATE_SHADOW_ENABLES).
+const CC_UPDATE: u32 = 0x80000000
+
+// WRITE_DATA's control: DST_SEL in bits 8 to 11 (1, 2 and 5 are memory),
+// WR_ONE_ADDR, WR_CONFIRM; the engine in bits 30 and 31.
+// (Read with the bits above it up to 15, which no source gives a meaning
+// to here: none of them may stand.)
+const WRITE_DST: u32 = 0xFF00
+const WRITE_DST_SHIFT = 8
+const WRITE_MEMORY_ASYNC: u32 = 5
+const WRITE_ALLOWED: u32 = 0xF00 | 0x10000 | 0x100000
+// RELEASE_MEM on the compute ring: CACHE_FLUSH_AND_INV_TS_EVENT with index
+// 5 (gfx_v8_0_ring_emit_fence_compute) and the caches it may name (EOP_
+// TCL1_VOL, TC_VOL, TC_WB, TCL1 and TC_ACTION_EN); then where the data
+// goes, memory by either path, and what it is: nothing, 32 or 64 bits or
+// the clock (DATA_SEL 0 to 3; those above read the global data share), with
+// no interrupt.
+const RELEASE_EVENT: u32 = 0x514
+const RELEASE_CACHES: u32 = 0x3B000
+const RELEASE_ALLOWED: u32 = 0x60010000
+
+// DMA_DATA's control and command.
+const DMA_SRC: u32 = 0x60000000
+const DMA_SRC_GDS: u32 = 0x20000000
+// (The destination with the bits above it up to DST_CACHE_POLICY's.)
+const DMA_DST: u32 = 0x1F00000
+const DMA_DST_L2: u32 = 0x300000
+const DMA_SYNC: u32 = 0x80000000
+const DMA_BYTES: u32 = 0x1FFFFF
+const DMA_DIS_WC: u32 = 0x200000
+const DMA_RAW_WAIT: u32 = 0x40000000
+
+// The events a graphics stream may write (radv_cs_emit_cache_flush for the
+// graphics ring of GFX8, and the preamble's start of the pipeline
+// statistics), each with its index in bits 8 to 11: CS_PARTIAL_FLUSH,
+// VS_PARTIAL_FLUSH and PS_PARTIAL_FLUSH (index 4), PIPELINESTAT_START,
+// PIPELINESTAT_STOP, FLUSH_AND_INV_DB_META, FLUSH_AND_INV_CB_META (index
+// 0).
+const EVENTS = [_]u32{ 0x407, 0x40F, 0x410, 0x019, 0x01A, 0x02C, 0x02E }
+// EVENT_WRITE_EOP's: FLUSH_AND_INV_CB_DATA_TS and FLUSH_AND_INV_DB_DATA_TS
+// with index 5, nothing written and no interrupt (all its other words 0).
+const END_EVENTS = [_]u32{ 0x52D, 0x52B }
+// The one event a compute stream may write (radv_cs_emit_cache_flush for
+// the compute ring): CS_PARTIAL_FLUSH, index 4.
+const FLUSH_EVENT: u32 = 0x407
+
+// The caches a sync may name (SURFACE_SYNC, ACQUIRE_MEM: CP_COHER_CNTL).
+const COHER_ALLOWED: u32 = gfx.CP_COHER_CNTL__DEST_BASE_0_ENA | gfx.CP_COHER_CNTL__DEST_BASE_1_ENA | gfx.CP_COHER_CNTL__CB0_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB1_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB2_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB3_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB4_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB5_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB6_DEST_BASE_ENA | gfx.CP_COHER_CNTL__CB7_DEST_BASE_ENA | gfx.CP_COHER_CNTL__DB_DEST_BASE_ENA | gfx.CP_COHER_CNTL__TC_WB_ACTION_ENA | gfx.CP_COHER_CNTL__TCL1_ACTION_ENA | gfx.CP_COHER_CNTL__TC_ACTION_ENA | gfx.CP_COHER_CNTL__CB_ACTION_ENA | gfx.CP_COHER_CNTL__DB_ACTION_ENA | gfx.CP_COHER_CNTL__SH_KCACHE_ACTION_ENA | gfx.CP_COHER_CNTL__SH_ICACHE_ACTION_ENA
+
+// A dispatch's: COMPUTE_SHADER_EN (needed), PARTIAL_TG_EN, FORCE_START_AT_
+// 000, USE_THREAD_DIMENSIONS, ORDER_MODE; not DATA_ATC, not RESTORE.
+const DISPATCH_ALLOWED: u32 = gfx.COMPUTE_DISPATCH_INITIATOR__COMPUTE_SHADER_EN | gfx.COMPUTE_DISPATCH_INITIATOR__PARTIAL_TG_EN | gfx.COMPUTE_DISPATCH_INITIATOR__FORCE_START_AT_000 | gfx.COMPUTE_DISPATCH_INITIATOR__USE_THREAD_DIMENSIONS | gfx.COMPUTE_DISPATCH_INITIATOR__ORDER_MODE
+
+// VGT_DRAW_INITIATOR's whole word: the indices from memory, or counted.
+const DRAW_FROM_MEMORY: u32 = 0
+const DRAW_COUNTED: u32 = 2
+
+// ---------------------------------------------------------------------------
+// The registers
+
+const ALL: u32 = 0xFFFFFFFF
+
+// The bits of a shader's two description registers that are a program's:
+// how many registers it takes, its floats' mode, its inputs. PRIORITY,
+// PRIV, DEBUG_MODE, TRAP_PRESENT and the exceptions are not, and scratch
+// memory is not (nothing the compiler makes spills).
+const RSRC1_PS: u32 = gfx.SPI_SHADER_PGM_RSRC1_PS__VGPRS | gfx.SPI_SHADER_PGM_RSRC1_PS__SGPRS | gfx.SPI_SHADER_PGM_RSRC1_PS__FLOAT_MODE | gfx.SPI_SHADER_PGM_RSRC1_PS__DX10_CLAMP | gfx.SPI_SHADER_PGM_RSRC1_PS__IEEE_MODE
+const RSRC1_VS: u32 = gfx.SPI_SHADER_PGM_RSRC1_VS__VGPRS | gfx.SPI_SHADER_PGM_RSRC1_VS__SGPRS | gfx.SPI_SHADER_PGM_RSRC1_VS__FLOAT_MODE | gfx.SPI_SHADER_PGM_RSRC1_VS__DX10_CLAMP | gfx.SPI_SHADER_PGM_RSRC1_VS__IEEE_MODE | gfx.SPI_SHADER_PGM_RSRC1_VS__VGPR_COMP_CNT
+const RSRC1_CS: u32 = gfx.COMPUTE_PGM_RSRC1__VGPRS | gfx.COMPUTE_PGM_RSRC1__SGPRS | gfx.COMPUTE_PGM_RSRC1__FLOAT_MODE | gfx.COMPUTE_PGM_RSRC1__DX10_CLAMP | gfx.COMPUTE_PGM_RSRC1__IEEE_MODE
+const RSRC2_CS: u32 = gfx.COMPUTE_PGM_RSRC2__USER_SGPR | gfx.COMPUTE_PGM_RSRC2__TGID_X_EN | gfx.COMPUTE_PGM_RSRC2__TGID_Y_EN | gfx.COMPUTE_PGM_RSRC2__TGID_Z_EN | gfx.COMPUTE_PGM_RSRC2__TG_SIZE_EN | gfx.COMPUTE_PGM_RSRC2__TIDIG_COMP_CNT | gfx.COMPUTE_PGM_RSRC2__LDS_SIZE
+
+// The compute units a stage may run on, and how many waves: a mask that
+// names none of a shader array's units would wait for ever (`any`, the
+// units every Polaris 10 has).
+const RSRC3: u32 = gfx.SPI_SHADER_PGM_RSRC3_PS__CU_EN | gfx.SPI_SHADER_PGM_RSRC3_PS__WAVE_LIMIT
+const UNITS: u32 = 0xFF
+
+// The clear state's words the driver sets again, as radv does, and what
+// this card's raster configuration is (radv_get_raster_config: Polaris 10
+// 0x16000012 and 0x2A, all eight render backends there; Linux's gfx_v8_0_
+// raster_config gives the same): another value would send pixels to a
+// backend that is not there.
+const RASTER_CONFIG: u32 = 0x16000012
+const RASTER_CONFIG_1: u32 = 0x0000002A
+
+const SCISSOR: u32 = 0x7FFF7FFF
+const SCISSOR_TL: u32 = 0xFFFF7FFF
+
+// IA_MULTI_VGT_PARAM as every draw may have it on a card of four shader
+// engines: WD_SWITCH_ON_EOP (needed for triangle fans, for primitive
+// restart but with points and line strips; radv_get_ia_multi_vgt_param's
+// "hardware requirements"), 128 primitives a group, two groups a wave.
+pub const PRIMGROUP_SAFE: u32 = 127 | gfx.IA_MULTI_VGT_PARAM__WD_SWITCH_ON_EOP | 2 << 28
+// What the clear state leaves there (clearstate_vi.h): no draw may have it.
+const PRIMGROUP_CLEAR: u32 = 0xFF
+
+const DEPTH_CONTROL: u32 = gfx.DB_DEPTH_CONTROL__STENCIL_ENABLE | gfx.DB_DEPTH_CONTROL__Z_ENABLE | gfx.DB_DEPTH_CONTROL__Z_WRITE_ENABLE | gfx.DB_DEPTH_CONTROL__DEPTH_BOUNDS_ENABLE | gfx.DB_DEPTH_CONTROL__ZFUNC | gfx.DB_DEPTH_CONTROL__BACKFACE_ENABLE | gfx.DB_DEPTH_CONTROL__STENCILFUNC | gfx.DB_DEPTH_CONTROL__STENCILFUNC_BF
+
+const BLEND: u32 = gfx.CB_BLEND0_CONTROL__COLOR_SRCBLEND | gfx.CB_BLEND0_CONTROL__COLOR_COMB_FCN | gfx.CB_BLEND0_CONTROL__COLOR_DESTBLEND | gfx.CB_BLEND0_CONTROL__ALPHA_SRCBLEND | gfx.CB_BLEND0_CONTROL__ALPHA_COMB_FCN | gfx.CB_BLEND0_CONTROL__ALPHA_DESTBLEND | gfx.CB_BLEND0_CONTROL__SEPARATE_ALPHA_BLEND | gfx.CB_BLEND0_CONTROL__ENABLE | gfx.CB_BLEND0_CONTROL__DISABLE_ROP3
+
+const COLOUR_INFO: u32 = gfx.CB_COLOR0_INFO__FORMAT | gfx.CB_COLOR0_INFO__LINEAR_GENERAL | gfx.CB_COLOR0_INFO__NUMBER_TYPE | gfx.CB_COLOR0_INFO__COMP_SWAP | gfx.CB_COLOR0_INFO__BLEND_CLAMP | gfx.CB_COLOR0_INFO__BLEND_BYPASS | gfx.CB_COLOR0_INFO__SIMPLE_FLOAT | gfx.CB_COLOR0_INFO__ROUND_MODE | gfx.CB_COLOR0_INFO__BLEND_OPT_DONT_RD_DST | gfx.CB_COLOR0_INFO__BLEND_OPT_DISCARD_PIXEL
+
+const PS_INPUTS: u32 = 0x1F7F
+const PS_INPUTS_WEIGHTS: u32 = 0x7F
+// (The pixel's W comes with a perspective weight or not at all:
+// radv_shader.c, radv_compute_spi_ps_input.)
+const PS_INPUTS_W: u32 = 0x800
+const PS_INPUTS_PERSPECTIVE: u32 = 0xF
+
+const MODE_1: u32 = gfx.PA_SC_MODE_CNTL_1__WALK_ALIGN8_PRIM_FITS_ST | gfx.PA_SC_MODE_CNTL_1__WALK_FENCE_ENABLE | gfx.PA_SC_MODE_CNTL_1__WALK_FENCE_SIZE | gfx.PA_SC_MODE_CNTL_1__SUPERTILE_WALK_ORDER_ENABLE | gfx.PA_SC_MODE_CNTL_1__TILE_WALK_ORDER_ENABLE | gfx.PA_SC_MODE_CNTL_1__MULTI_SHADER_ENGINE_PRIM_DISCARD_ENABLE | gfx.PA_SC_MODE_CNTL_1__FORCE_EOV_CNTDWN_ENABLE | gfx.PA_SC_MODE_CNTL_1__FORCE_EOV_REZ_ENABLE
+
+// A register that may only be set to 0 has no bits: the driver says so
+// itself rather than leave it to the clear state.
+// The table, seven numbers a row: `count` registers from `first`, `stride`
+// bytes apart; the bits a value may have, those it must have, those it must
+// have one of (0: no such); the index the SET packet may give (0: none).
+const FIELDS: usize = 7
+const TABLE = [_]u32{
+    // first, count, stride, may, must, any, index
+    // The pixel shader.
+    gfx.SPI_SHADER_PGM_RSRC3_PS, 1, 4, RSRC3, 0, UNITS, 3,
+    gfx.SPI_SHADER_PGM_LO_PS, 1, 4, ALL, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_HI_PS, 1, 4, gfx.SPI_SHADER_PGM_HI_PS__MEM_BASE, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_RSRC1_PS, 1, 4, RSRC1_PS, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_RSRC2_PS, 1, 4, gfx.SPI_SHADER_PGM_RSRC2_PS__USER_SGPR, 0, 0, 0,
+    gfx.SPI_SHADER_USER_DATA_PS_0, 16, 4, ALL, 0, 0, 0,
+    // The vertex shader.
+    gfx.SPI_SHADER_PGM_RSRC3_VS, 1, 4, RSRC3, 0, UNITS, 3,
+    gfx.SPI_SHADER_LATE_ALLOC_VS, 1, 4, gfx.SPI_SHADER_LATE_ALLOC_VS__LIMIT, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_LO_VS, 1, 4, ALL, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_HI_VS, 1, 4, gfx.SPI_SHADER_PGM_HI_VS__MEM_BASE, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_RSRC1_VS, 1, 4, RSRC1_VS, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_RSRC2_VS, 1, 4, gfx.SPI_SHADER_PGM_RSRC2_VS__USER_SGPR, 0, 0, 0,
+    gfx.SPI_SHADER_USER_DATA_VS_0, 16, 4, ALL, 0, 0, 0,
+    // The stages that never run (radv's preamble writes these of theirs).
+    gfx.SPI_SHADER_PGM_RSRC3_ES, 1, 4, RSRC3, 0, UNITS, 3,
+    gfx.SPI_SHADER_PGM_HI_ES, 1, 4, gfx.SPI_SHADER_PGM_HI_ES__MEM_BASE, 0, 0, 0,
+    gfx.SPI_SHADER_PGM_RSRC3_HS, 1, 4, gfx.SPI_SHADER_PGM_RSRC3_HS__WAVE_LIMIT, 0, 0, 3,
+    gfx.SPI_SHADER_PGM_RSRC3_LS, 1, 4, RSRC3, 0, UNITS, 3,
+    gfx.SPI_SHADER_PGM_HI_LS, 1, 4, gfx.SPI_SHADER_PGM_HI_LS__MEM_BASE, 0, 0, 0,
+    // The compute shaders, on either ring. (COMPUTE_VMID, the wave
+    // restore, the trap handler's addresses, the thread trace, the
+    // counters: none.)
+    gfx.COMPUTE_START_X, 3, 4, ALL, 0, 0, 0,
+    gfx.COMPUTE_NUM_THREAD_X, 3, 4, ALL, 0, gfx.COMPUTE_NUM_THREAD_X__NUM_THREAD_FULL, 0,
+    gfx.COMPUTE_PIPELINESTAT_ENABLE, 1, 4, gfx.COMPUTE_PIPELINESTAT_ENABLE__PIPELINESTAT_ENABLE, 0, 0, 0,
+    gfx.COMPUTE_PGM_LO, 1, 4, ALL, 0, 0, 0,
+    gfx.COMPUTE_PGM_HI, 1, 4, gfx.COMPUTE_PGM_HI__DATA, 0, 0, 0,
+    gfx.COMPUTE_PGM_RSRC1, 1, 4, RSRC1_CS, 0, 0, 0,
+    gfx.COMPUTE_PGM_RSRC2, 1, 4, RSRC2_CS, 0, 0, 0,
+    gfx.COMPUTE_RESOURCE_LIMITS, 1, 4, gfx.COMPUTE_RESOURCE_LIMITS__WAVES_PER_SH | gfx.COMPUTE_RESOURCE_LIMITS__TG_PER_CU | gfx.COMPUTE_RESOURCE_LIMITS__LOCK_THRESHOLD | gfx.COMPUTE_RESOURCE_LIMITS__SIMD_DEST_CNTL | gfx.COMPUTE_RESOURCE_LIMITS__FORCE_SIMD_DIST | gfx.COMPUTE_RESOURCE_LIMITS__CU_GROUP_COUNT, 0, 0, 0,
+    gfx.COMPUTE_STATIC_THREAD_MGMT_SE0, 2, 4, ALL, 0, UNITS, 0,
+    gfx.COMPUTE_TMPRING_SIZE, 1, 4, 0, 0, 0, 0,
+    gfx.COMPUTE_STATIC_THREAD_MGMT_SE2, 2, 4, ALL, 0, UNITS, 0,
+    gfx.COMPUTE_USER_DATA_0, 16, 4, ALL, 0, 0, 0,
+    // Depth and stencil: the surface, the clear, the tests. No HTILE
+    // (TILE_SURFACE_ENABLE, DB_HTILE_SURFACE), one sample.
+    gfx.DB_RENDER_CONTROL, 1, 4, gfx.DB_RENDER_CONTROL__DEPTH_CLEAR_ENABLE | gfx.DB_RENDER_CONTROL__STENCIL_CLEAR_ENABLE | gfx.DB_RENDER_CONTROL__STENCIL_COMPRESS_DISABLE | gfx.DB_RENDER_CONTROL__DEPTH_COMPRESS_DISABLE, 0, 0, 0,
+    gfx.DB_COUNT_CONTROL, 1, 4, gfx.DB_COUNT_CONTROL__ZPASS_INCREMENT_DISABLE, 0, 0, 0,
+    gfx.DB_DEPTH_VIEW, 1, 4, gfx.DB_DEPTH_VIEW__SLICE_START | gfx.DB_DEPTH_VIEW__SLICE_MAX | gfx.DB_DEPTH_VIEW__Z_READ_ONLY | gfx.DB_DEPTH_VIEW__STENCIL_READ_ONLY, 0, 0, 0,
+    gfx.DB_RENDER_OVERRIDE, 1, 4, gfx.DB_RENDER_OVERRIDE__FORCE_HIZ_ENABLE | gfx.DB_RENDER_OVERRIDE__FORCE_HIS_ENABLE0 | gfx.DB_RENDER_OVERRIDE__FORCE_HIS_ENABLE1, 0, 0, 0,
+    gfx.DB_RENDER_OVERRIDE2, 1, 4, 0, 0, 0, 0,
+    gfx.DB_HTILE_DATA_BASE, 1, 4, ALL, 0, 0, 0,
+    gfx.DB_DEPTH_BOUNDS_MIN, 2, 4, ALL, 0, 0, 0,
+    gfx.DB_STENCIL_CLEAR, 1, 4, gfx.DB_STENCIL_CLEAR__CLEAR, 0, 0, 0,
+    gfx.DB_DEPTH_CLEAR, 1, 4, ALL, 0, 0, 0,
+    gfx.DB_DEPTH_INFO, 1, 4, 0x1FFFFF, 0, 0, 0,
+    gfx.DB_Z_INFO, 1, 4, gfx.DB_Z_INFO__FORMAT | gfx.DB_Z_INFO__TILE_SPLIT | gfx.DB_Z_INFO__TILE_MODE_INDEX | gfx.DB_Z_INFO__DECOMPRESS_ON_N_ZPLANES | gfx.DB_Z_INFO__ZRANGE_PRECISION, 0, 0, 0,
+    gfx.DB_STENCIL_INFO, 1, 4, gfx.DB_STENCIL_INFO__FORMAT | gfx.DB_STENCIL_INFO__TILE_SPLIT | gfx.DB_STENCIL_INFO__TILE_MODE_INDEX | gfx.DB_STENCIL_INFO__TILE_STENCIL_DISABLE, 0, 0, 0,
+    gfx.DB_Z_READ_BASE, 4, 4, ALL, 0, 0, 0,
+    gfx.DB_DEPTH_SIZE, 1, 4, gfx.DB_DEPTH_SIZE__PITCH_TILE_MAX | gfx.DB_DEPTH_SIZE__HEIGHT_TILE_MAX, 0, 0, 0,
+    gfx.DB_DEPTH_SLICE, 1, 4, gfx.DB_DEPTH_SLICE__SLICE_TILE_MAX, 0, 0, 0,
+    gfx.DB_STENCIL_CONTROL, 1, 4, 0xFFFFFF, 0, 0, 0,
+    gfx.DB_STENCILREFMASK, 2, 4, ALL, 0, 0, 0,
+    gfx.DB_DEPTH_CONTROL, 1, 4, DEPTH_CONTROL, 0, 0, 0,
+    gfx.DB_EQAA, 1, 4, gfx.DB_EQAA__HIGH_QUALITY_INTERSECTIONS | gfx.DB_EQAA__INCOHERENT_EQAA_READS | gfx.DB_EQAA__INTERPOLATE_COMP_Z | gfx.DB_EQAA__STATIC_ANCHOR_ASSOCIATIONS, 0, 0, 0,
+    gfx.DB_SHADER_CONTROL, 1, 4, gfx.DB_SHADER_CONTROL__Z_EXPORT_ENABLE | gfx.DB_SHADER_CONTROL__Z_ORDER | gfx.DB_SHADER_CONTROL__KILL_ENABLE | gfx.DB_SHADER_CONTROL__EXEC_ON_HIER_FAIL | gfx.DB_SHADER_CONTROL__EXEC_ON_NOOP | gfx.DB_SHADER_CONTROL__ALPHA_TO_MASK_DISABLE | gfx.DB_SHADER_CONTROL__DEPTH_BEFORE_SHADER | gfx.DB_SHADER_CONTROL__CONSERVATIVE_Z_EXPORT, 0, 0, 0,
+    gfx.DB_HTILE_SURFACE, 1, 4, 0, 0, 0, 0,
+    gfx.DB_ALPHA_TO_MASK, 1, 4, 0x1FF00, 0, 0, 0,
+    // The samplers' border colours (an address of the program's).
+    gfx.TA_BC_BASE_ADDR, 1, 4, ALL, 0, 0, 0,
+    gfx.TA_BC_BASE_ADDR_HI, 1, 4, gfx.TA_BC_BASE_ADDR_HI__ADDRESS, 0, 0, 0,
+    // Scissors, the raster's configuration, the viewport.
+    gfx.PA_SC_SCREEN_SCISSOR_TL, 2, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_WINDOW_OFFSET, 1, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_WINDOW_SCISSOR_TL, 1, 4, SCISSOR_TL, 0, 0, 0,
+    gfx.PA_SC_WINDOW_SCISSOR_BR, 1, 4, SCISSOR, 0, 0, 0,
+    gfx.PA_SC_CLIPRECT_RULE, 1, 4, gfx.PA_SC_CLIPRECT_RULE__CLIP_RULE, 0, 0, 0,
+    gfx.PA_SC_EDGERULE, 1, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_GENERIC_SCISSOR_TL, 1, 4, SCISSOR_TL, 0, 0, 0,
+    gfx.PA_SC_GENERIC_SCISSOR_BR, 1, 4, SCISSOR, 0, 0, 0,
+    gfx.PA_SC_VPORT_SCISSOR_0_TL, 1, 4, SCISSOR_TL, 0, 0, 0,
+    gfx.PA_SC_VPORT_SCISSOR_0_BR, 1, 4, SCISSOR, 0, 0, 0,
+    gfx.PA_SC_VPORT_ZMIN_0, 2, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_RASTER_CONFIG, 1, 4, RASTER_CONFIG, RASTER_CONFIG, 0, 0,
+    gfx.PA_SC_RASTER_CONFIG_1, 1, 4, RASTER_CONFIG_1, RASTER_CONFIG_1, 0, 0,
+    gfx.PA_CL_VPORT_XSCALE, 6, 4, ALL, 0, 0, 0,
+    // The colour targets: no CMASK, FMASK or DCC in use, one sample.
+    gfx.CB_TARGET_MASK, 1, 4, ALL, 0, 0, 0,
+    gfx.CB_SHADER_MASK, 1, 4, ALL, 0, 0, 0,
+    gfx.CB_BLEND_RED, 4, 4, ALL, 0, 0, 0,
+    gfx.CB_BLEND0_CONTROL, 8, 4, BLEND, 0, 0, 0,
+    // (MODE 0, nothing, or 1, normal: not a decompression of metadata
+    // there is none of.)
+    gfx.CB_COLOR_CONTROL, 1, 4, gfx.CB_COLOR_CONTROL__ROP3 | 1 << 4, 0, 0, 0,
+    gfx.CB_COLOR0_BASE, 8, 0x3C, ALL, 0, 0, 0,
+    gfx.CB_COLOR0_PITCH, 8, 0x3C, gfx.CB_COLOR0_PITCH__TILE_MAX | gfx.CB_COLOR0_PITCH__FMASK_TILE_MAX, 0, 0, 0,
+    gfx.CB_COLOR0_SLICE, 8, 0x3C, gfx.CB_COLOR0_SLICE__TILE_MAX, 0, 0, 0,
+    gfx.CB_COLOR0_VIEW, 8, 0x3C, gfx.CB_COLOR0_VIEW__SLICE_START | gfx.CB_COLOR0_VIEW__SLICE_MAX, 0, 0, 0,
+    gfx.CB_COLOR0_INFO, 8, 0x3C, COLOUR_INFO, 0, 0, 0,
+    gfx.CB_COLOR0_ATTRIB, 8, 0x3C, gfx.CB_COLOR0_ATTRIB__TILE_MODE_INDEX | gfx.CB_COLOR0_ATTRIB__FMASK_TILE_MODE_INDEX | gfx.CB_COLOR0_ATTRIB__FMASK_BANK_HEIGHT | gfx.CB_COLOR0_ATTRIB__FORCE_DST_ALPHA_1, 0, 0, 0,
+    gfx.CB_COLOR0_DCC_CONTROL, 8, 0x3C, 0, 0, 0, 0,
+    gfx.CB_COLOR0_CMASK, 8, 0x3C, ALL, 0, 0, 0,
+    gfx.CB_COLOR0_CMASK_SLICE, 8, 0x3C, gfx.CB_COLOR0_CMASK_SLICE__TILE_MAX, 0, 0, 0,
+    gfx.CB_COLOR0_FMASK, 8, 0x3C, ALL, 0, 0, 0,
+    gfx.CB_COLOR0_FMASK_SLICE, 8, 0x3C, gfx.CB_COLOR0_FMASK_SLICE__TILE_MAX, 0, 0, 0,
+    gfx.CB_COLOR0_CLEAR_WORD0, 8, 0x3C, ALL, 0, 0, 0,
+    gfx.CB_COLOR0_CLEAR_WORD1, 8, 0x3C, ALL, 0, 0, 0,
+    gfx.CB_COLOR0_DCC_BASE, 8, 0x3C, ALL, 0, 0, 0,
+    // What passes between the shaders. (A pixel shader that takes none of
+    // the weights hangs the card: PS_INPUTS_WEIGHTS; a vertex shader has a
+    // position.)
+    gfx.SPI_PS_INPUT_CNTL_0, 32, 4, gfx.SPI_PS_INPUT_CNTL_0__OFFSET | gfx.SPI_PS_INPUT_CNTL_0__DEFAULT_VAL | gfx.SPI_PS_INPUT_CNTL_0__FLAT_SHADE | gfx.SPI_PS_INPUT_CNTL_0__PT_SPRITE_TEX, 0, 0, 0,
+    gfx.SPI_VS_OUT_CONFIG, 1, 4, gfx.SPI_VS_OUT_CONFIG__VS_EXPORT_COUNT, 0, 0, 0,
+    gfx.SPI_PS_INPUT_ENA, 2, 4, PS_INPUTS, 0, PS_INPUTS_WEIGHTS, 0,
+    gfx.SPI_INTERP_CONTROL_0, 1, 4, 0x7FFF, 0, 0, 0,
+    gfx.SPI_PS_IN_CONTROL, 1, 4, gfx.SPI_PS_IN_CONTROL__NUM_INTERP | gfx.SPI_PS_IN_CONTROL__BC_OPTIMIZE_DISABLE, 0, 0, 0,
+    gfx.SPI_BARYC_CNTL, 1, 4, 0x1131111, 0, 0, 0,
+    gfx.SPI_SHADER_POS_FORMAT, 1, 4, 0xFFFF, 0, gfx.SPI_SHADER_POS_FORMAT__POS0_EXPORT_FORMAT, 0,
+    gfx.SPI_SHADER_Z_FORMAT, 1, 4, gfx.SPI_SHADER_Z_FORMAT__Z_EXPORT_FORMAT, 0, 0, 0,
+    gfx.SPI_SHADER_COL_FORMAT, 1, 4, ALL, 0, 0, 0,
+    // Clipping, culling, the primitives.
+    gfx.PA_CL_CLIP_CNTL, 1, 4, gfx.PA_CL_CLIP_CNTL__CLIP_DISABLE | gfx.PA_CL_CLIP_CNTL__DX_CLIP_SPACE_DEF | gfx.PA_CL_CLIP_CNTL__DX_RASTERIZATION_KILL | gfx.PA_CL_CLIP_CNTL__DX_LINEAR_ATTR_CLIP_ENA | gfx.PA_CL_CLIP_CNTL__ZCLIP_NEAR_DISABLE | gfx.PA_CL_CLIP_CNTL__ZCLIP_FAR_DISABLE, 0, 0, 0,
+    gfx.PA_SU_SC_MODE_CNTL, 1, 4, gfx.PA_SU_SC_MODE_CNTL__CULL_FRONT | gfx.PA_SU_SC_MODE_CNTL__CULL_BACK | gfx.PA_SU_SC_MODE_CNTL__FACE | gfx.PA_SU_SC_MODE_CNTL__POLY_OFFSET_FRONT_ENABLE | gfx.PA_SU_SC_MODE_CNTL__POLY_OFFSET_BACK_ENABLE | gfx.PA_SU_SC_MODE_CNTL__POLY_OFFSET_PARA_ENABLE | gfx.PA_SU_SC_MODE_CNTL__PROVOKING_VTX_LAST, 0, 0, 0,
+    gfx.PA_CL_VTE_CNTL, 1, 4, 0x73F, 0, 0, 0,
+    gfx.PA_CL_VS_OUT_CNTL, 1, 4, gfx.PA_CL_VS_OUT_CNTL__USE_VTX_POINT_SIZE | gfx.PA_CL_VS_OUT_CNTL__VS_OUT_MISC_VEC_ENA | gfx.PA_CL_VS_OUT_CNTL__VS_OUT_MISC_SIDE_BUS_ENA, 0, 0, 0,
+    gfx.PA_SU_LINE_STIPPLE_SCALE, 1, 4, ALL, 0, 0, 0,
+    gfx.PA_SU_PRIM_FILTER_CNTL, 1, 4, gfx.PA_SU_PRIM_FILTER_CNTL__XMAX_RIGHT_EXCLUSION | gfx.PA_SU_PRIM_FILTER_CNTL__YMAX_BOTTOM_EXCLUSION, 0, 0, 0,
+    gfx.PA_SU_POINT_SIZE, 2, 4, ALL, 0, 0, 0,
+    gfx.PA_SU_LINE_CNTL, 1, 4, gfx.PA_SU_LINE_CNTL__WIDTH, 0, 0, 0,
+    gfx.PA_SC_MODE_CNTL_0, 1, 4, gfx.PA_SC_MODE_CNTL_0__VPORT_SCISSOR_ENABLE, 0, 0, 0,
+    gfx.PA_SC_MODE_CNTL_1, 1, 4, MODE_1, 0, 0, 0,
+    gfx.PA_SU_POLY_OFFSET_DB_FMT_CNTL, 1, 4, gfx.PA_SU_POLY_OFFSET_DB_FMT_CNTL__POLY_OFFSET_NEG_NUM_DB_BITS | gfx.PA_SU_POLY_OFFSET_DB_FMT_CNTL__POLY_OFFSET_DB_IS_FLOAT_FMT, 0, 0, 0,
+    gfx.PA_SU_POLY_OFFSET_CLAMP, 5, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_LINE_CNTL, 1, 4, gfx.PA_SC_LINE_CNTL__LAST_PIXEL | gfx.PA_SC_LINE_CNTL__PERPENDICULAR_ENDCAP_ENA | gfx.PA_SC_LINE_CNTL__DX10_DIAMOND_TEST_ENA, 0, 0, 0,
+    gfx.PA_SC_AA_CONFIG, 1, 4, 0, 0, 0, 0,
+    gfx.PA_SU_VTX_CNTL, 1, 4, 0x3F, 0, 0, 0,
+    gfx.PA_CL_GB_VERT_CLIP_ADJ, 4, 4, ALL, 0, 0, 0,
+    gfx.PA_SC_AA_MASK_X0Y0_X1Y0, 2, 4, ALL, 0, 0, 0,
+    // The vertices. (No geometry or tessellation stage: VGT_GS_MODE and
+    // VGT_SHADER_STAGES_EN 0.)
+    gfx.VGT_MAX_VTX_INDX, 4, 4, ALL, 0, 0, 0,
+    gfx.VGT_HOS_MAX_TESS_LEVEL, 1, 4, ALL, 0, 0, 0,
+    gfx.VGT_GS_MODE, 1, 4, 0, 0, 0, 0,
+    gfx.VGT_GS_ONCHIP_CNTL, 1, 4, gfx.VGT_GS_ONCHIP_CNTL__ES_VERTS_PER_SUBGRP | gfx.VGT_GS_ONCHIP_CNTL__GS_PRIMS_PER_SUBGRP, 0, 0, 0,
+    gfx.VGT_GS_PER_ES, 1, 4, gfx.VGT_GS_PER_ES__GS_PER_ES, 0, 0, 0,
+    gfx.VGT_ES_PER_GS, 1, 4, gfx.VGT_ES_PER_GS__ES_PER_GS, 0, 0, 0,
+    gfx.VGT_GS_OUT_PRIM_TYPE, 1, 4, 0x3, 0, 0, 0,
+    gfx.VGT_PRIMITIVEID_EN, 1, 4, 0, 0, 0, 0,
+    gfx.VGT_MULTI_PRIM_IB_RESET_EN, 1, 4, gfx.VGT_MULTI_PRIM_IB_RESET_EN__RESET_EN, 0, 0, 0,
+    gfx.VGT_INSTANCE_STEP_RATE_0, 1, 4, ALL, 0, 0, 0,
+    gfx.IA_MULTI_VGT_PARAM, 1, 4, gfx.IA_MULTI_VGT_PARAM__PRIMGROUP_SIZE | gfx.IA_MULTI_VGT_PARAM__PARTIAL_VS_WAVE_ON | gfx.IA_MULTI_VGT_PARAM__SWITCH_ON_EOP | gfx.IA_MULTI_VGT_PARAM__PARTIAL_ES_WAVE_ON | gfx.IA_MULTI_VGT_PARAM__SWITCH_ON_EOI | gfx.IA_MULTI_VGT_PARAM__WD_SWITCH_ON_EOP | gfx.IA_MULTI_VGT_PARAM__MAX_PRIMGRP_IN_WAVE, 0, 0, 1,
+    gfx.VGT_REUSE_OFF, 1, 4, gfx.VGT_REUSE_OFF__REUSE_OFF, 0, 0, 0,
+    gfx.VGT_SHADER_STAGES_EN, 1, 4, 0, 0, 0, 0,
+    // (14 or 30, and 16 or 32: what the references have for this card.)
+    gfx.VGT_VERTEX_REUSE_BLOCK_CNTL, 1, 4, 30, 14, 0, 0,
+    gfx.VGT_OUT_DEALLOC_CNTL, 1, 4, 0x30, 0, 0x30, 0,
+    // The user's configuration registers: three. (GRBM_GFX_INDEX, the
+    // counters, the thread trace and the rings' sizes lie beside them.)
+    gfx.VGT_PRIMITIVE_TYPE, 1, 4, gfx.VGT_PRIMITIVE_TYPE__PRIM_TYPE, 0, 0, 1,
+    gfx.PA_SU_LINE_STIPPLE_VALUE, 1, 4, gfx.PA_SU_LINE_STIPPLE_VALUE__LINE_STIPPLE_VALUE, 0, 0, 0,
+    gfx.PA_SC_LINE_STIPPLE_STATE, 1, 4, 0xFF0F, 0, 0, 0,
+}
+pub const ROWS: usize = TABLE.length / FIELDS
+
+pub const Row = struct {
+    first: usize,
+    count: usize,
+    stride: usize,
+    may: u32,
+    must: u32,
+    any: u32,
+    index: u32,
+}
+
+// Row `k` of the table.
+pub fn row(k: usize) -> Row {
+    const at = k * FIELDS
+    return Row.{ .first = @intCast(usize, TABLE[at]), .count = @intCast(usize, TABLE[at + 1]), .stride = @intCast(usize, TABLE[at + 2]), .may = TABLE[at + 3], .must = TABLE[at + 4], .any = TABLE[at + 5], .index = TABLE[at + 6] }
+}
+
+// The primitives a draw may have: points, lines, strips, triangles, fans
+// and triangle strips (DI_PT_POINTLIST 1 to DI_PT_TRISTRIP 6).
+const PRIMITIVE_LAST: u32 = 6
+const PRIMITIVE_POINTS: u32 = 1
+const PRIMITIVE_LINE_STRIP: u32 = 3
+const PRIMITIVE_FAN: u32 = 5
+const PRIMITIVE_TRIANGLES: u32 = 4
+const PRIMITIVE_STRIP: u32 = 6
+// The vertex waves that may be allocated late on every unit ("2 is the
+// highest safe number").
+const LATE_SAFE: u32 = 2
+
+// Which row a register of the three blocks has: its place in the table plus 1,
+// 0 for none (the same numbers every time it is filled).
+var places: [3 * BLOCK_WORDS]u8 = undefined // (made once)
+var made: bool = false // (made once)
+
+fn blockOf(start: usize) -> usize {
+    if start == SH_START { return 0 }
+    return if start == CONTEXT_START { 1 } else { 2 }
+}
+
+fn startOf(register: usize) -> usize {
+    if register < SH_START + 4 * BLOCK_WORDS { return SH_START }
+    return if register < CONTEXT_START + 4 * BLOCK_WORDS { CONTEXT_START } else { UCONFIG_START }
+}
+
+fn make() -> void {
+    if made { return }
+    var k: usize = 0
+    while k < ROWS {
+        const r = row(k)
+        var n: usize = 0
+        while n < r.count {
+            const register = r.first + n * r.stride
+            const start = startOf(register)
+            places[blockOf(start) * BLOCK_WORDS + (register - start) / 4] = @intCast(u8, k + 1)
+            n += 1
+        }
+        k += 1
+    }
+    made = true
+}
+
+// The row of `register` (a byte offset), or NONE.
+pub const NONE: usize = 0xFFFFFFFFFFFFFFFF
+
+pub fn rowOf(register: usize) -> usize {
+    make()
+    if register % 4 != 0 { return NONE }
+    const start = startOf(register)
+    if register < start || register >= start + 4 * BLOCK_WORDS { return NONE }
+    const place = places[blockOf(start) * BLOCK_WORDS + (register - start) / 4]
+    return if place == 0 { NONE } else { @intCast(usize, place) - 1 }
+}
+
+// ---------------------------------------------------------------------------
+// The check, a word at a time
+
+// What a submit's streams have set by now, for the draws and dispatches of
+// a graphics ring: nothing is there from an earlier submit (the kernel's
+// own words before them, `clean`).
+const Set = struct {
+    const VERTEX: u32 = 1
+    const PIXEL: u32 = 2
+    const INPUTS: u32 = 4
+    const CODE: u32 = 8
+    const THREADS: u32 = 16
+}
+
+pub const Check = struct {
+    engine: usize,
+    // The submit so far.
+    set: u32,
+    primgroup: u32,
+    primitive: u32,
+    restart: u32,
+    // The export formats of colours and depth, the vertex waves allocated
+    // late, the units of the vertex and the pixel shader.
+    formats: u32,
+    depth: u32,
+    late: u32,
+    vertexUnits: u32,
+    pixelUnits: u32,
+    // The stream: its words, the next one's place.
+    words: usize,
+    at: usize,
+    // The packet: its header's place, the header, how many words follow
+    // it, how many of them were seen, the first of them.
+    packet: usize,
+    header: u32,
+    count: usize,
+    n: usize,
+    next: u32,
+    // A SET packet's next register, a byte offset.
+    register: usize,
+    index: u32,
+    // The compute units of each shader array that a program's draws and
+    // dispatches on the graphics ring do not get (a bit each; 0: they get
+    // all), and the last word as it goes into the kernel's copy: the
+    // program's own, but for those units' bits.
+    spared: u32,
+    given: u32,
+    // Why it was refused ("" not), and for a register which one and the
+    // value.
+    why: []const u8,
+    refused: usize,
+    value: u32,
+}
+
+// What a refusal says.
+pub const PACKET: []const u8 = "no packet a program's stream may have, or not with these words"
+pub const PAST: []const u8 = "the packet runs past the stream's end"
+pub const TYPE: []const u8 = "no packet of type 3 or 2"
+pub const REGISTER: []const u8 = "a register that is not a program's"
+pub const BITS: []const u8 = "a register's value a program may not set"
+pub const EMPTY_DRAW: []const u8 = "a draw before the submit set its shaders and what the pixel shader takes"
+pub const EMPTY_DISPATCH: []const u8 = "a dispatch before the submit set its shader and its group"
+pub const PRIMGROUPS: []const u8 = "a draw whose IA_MULTI_VGT_PARAM stops a card of four shader engines"
+pub const EXPORTS: []const u8 = "a draw whose SPI_SHADER_COL_FORMAT stops the card: no format, or one with none before it"
+pub const LATE: []const u8 = "a draw whose vertex waves are allocated late on every unit its pixels may use"
+
+// A submit's check begins, for the ring of `engine`.
+pub fn start(c: *Check, engine: usize) -> void {
+    make()
+    c.*.engine = engine
+    c.*.set = 0
+    c.*.primgroup = PRIMGROUP_SAFE
+    c.*.primitive = PRIMITIVE_TRIANGLES
+    c.*.restart = 0
+    c.*.formats = 0
+    c.*.depth = 0
+    c.*.late = 0
+    c.*.vertexUnits = RSRC3
+    c.*.pixelUnits = RSRC3
+    c.*.spared = 0
+    c.*.why = ""
+    c.*.refused = 0
+    c.*.value = 0
+    begin(c, 0)
+}
+
+// The units `units` of each shader array kept from the submit begun by
+// `start`: whatever a program's shaders do there, a dispatch on another
+// ring (the desktop's compositor's) finds these free. (A shader that never
+// ends holds every wave slot of the units it may run on.) The kernel's
+// alone: the words of the program are judged as they are, and only the
+// copy is without these units.
+pub fn spare(c: *Check, units: u32) -> void { c.*.spared = units & 0xFFFF }
+
+// The submit's next stream, of `words` words.
+pub fn begin(c: *Check, words: usize) -> void {
+    c.*.words = words
+    c.*.at = 0
+    c.*.packet = 0
+    c.*.header = 0
+    c.*.count = 0
+    c.*.n = 0
+    c.*.next = 0
+    c.*.register = 0
+    c.*.index = 0
+}
+
+fn no(c: *Check, why: []const u8) -> bool {
+    c.*.why = why
+    return false
+}
+
+fn opcode(c: *const Check) -> u32 { return (c.*.header >> 8) & 0xFF }
+
+// The stream's next word, as it was copied: whether the stream may still
+// run. After a `false` nothing more is asked.
+pub fn take(c: *Check, word: u32) -> bool {
+    c.*.given = word
+    if c.*.n == c.*.count { return header(c, word) }
+    c.*.at += 1
+    c.*.n += 1
+    if c.*.n == 1 { c.*.next = word }
+    return if c.*.engine == Engine.COMPUTE { computeWord(c, opcode(c), word) } else { graphicsWord(c, opcode(c), word) }
+}
+
+// Whether the stream ended with its last packet whole (a packet that would
+// run past the end is refused at its header, so it always did once every
+// word was taken).
+pub fn whole(c: *const Check) -> bool { return c.*.n == c.*.count && c.*.at == c.*.words }
+
+fn header(c: *Check, word: u32) -> bool {
+    c.*.packet = c.*.at
+    c.*.at += 1
+    c.*.header = word
+    c.*.count = 0
+    c.*.n = 0
+    c.*.next = 0
+    c.*.refused = 0
+    if word == NOP_PAD { return true }
+    // (A filler of packet 2: one word, the compute ring's as before; the
+    // graphics ring of GFX8 is padded with NOPs.)
+    if word >> 30 == TYPE2 && c.*.engine == Engine.COMPUTE { return true }
+    if word >> 30 != TYPE3 { return no(c, TYPE) }
+    const count = @intCast(usize, (word >> 16) & 0x3FFF) + 1
+    if c.*.at + count > c.*.words { return no(c, PAST) }
+    c.*.count = count
+    if word & HEADER_NO != 0 { return no(c, PACKET) }
+    const good = if c.*.engine == Engine.COMPUTE { computeHeader(opcode(c), count) } else { graphicsHeader(c, opcode(c), count) }
+    if !good && c.*.why.length == 0 { return no(c, PACKET) }
+    return good
+}
+
+fn computeHeader(op: u32, count: usize) -> bool {
+    if op == NOP { return true }
+    if op == EVENT_WRITE { return count == 1 }
+    if op == DISPATCH_DIRECT { return count == 4 }
+    if op == RELEASE_MEM || op == DMA_DATA || op == ACQUIRE_MEM { return count == 6 }
+    if op == SET_SH_REG { return count >= 2 }
+    return op == WRITE_DATA && count >= 4
+}
+
+fn computeWord(c: *Check, op: u32, word: u32) -> bool {
+    const n = c.*.n
+    var good = true
+    if op == SET_SH_REG { return setWord(c, SH_START, word) }
+    if op == ACQUIRE_MEM && n == 1 { good = word & ~COHER_ALLOWED == 0 }
+    if op == DISPATCH_DIRECT && n == 4 { good = dispatchWord(word) }
+    if op == EVENT_WRITE { good = word == FLUSH_EVENT }
+    // (No interrupt: a program's end of pipe would be the kernel's to
+    // take; the kernel's frame after the stream raises the fence's.)
+    if op == RELEASE_MEM && n == 1 { good = word & ~RELEASE_CACHES == RELEASE_EVENT }
+    if op == RELEASE_MEM && n == 2 { good = word & ~RELEASE_ALLOWED == 0 }
+    if op == WRITE_DATA && n == 1 {
+        const target = (word & WRITE_DST) >> WRITE_DST_SHIFT
+        good = word & ~WRITE_ALLOWED == 0 && (target == 1 || target == 2 || target == WRITE_MEMORY_ASYNC)
+    }
+    if op == DMA_DATA { good = copyWord(n, word) }
+    return if good { true } else { no(c, PACKET) }
+}
+
+fn dispatchWord(word: u32) -> bool { return word & ~DISPATCH_ALLOWED == 0 && word & gfx.COMPUTE_DISPATCH_INITIATOR__COMPUTE_SHADER_EN != 0 }
+
+// DMA_DATA: from an address or the data word, to an address; both
+// memory's, never a register's; no cache policy, no byte swap, both
+// addresses counted up, and on the graphics ring the engine that draws.
+fn copyWord(n: usize, word: u32) -> bool {
+    if n == 1 {
+        const target = word & DMA_DST
+        return (target == 0 || target == DMA_DST_L2) && word & DMA_SRC != DMA_SRC_GDS && word & ~(DMA_SYNC | DMA_SRC | DMA_DST) == 0
+    }
+    return n != 6 || word & ~(DMA_BYTES | DMA_DIS_WC | DMA_RAW_WAIT) == 0
+}
+
+fn graphicsHeader(c: *Check, op: u32, count: usize) -> bool {
+    if op == NOP { return true }
+    if op == CLEAR_STATE || op == INDEX_TYPE || op == NUM_INSTANCES || op == PFP_SYNC_ME || op == EVENT_WRITE { return count == 1 }
+    if op == CONTEXT_CONTROL { return count == 2 }
+    if op == SURFACE_SYNC { return count == 4 }
+    if op == DISPATCH_DIRECT {
+        if count == 4 && c.*.set & (Set.CODE | Set.THREADS) != Set.CODE | Set.THREADS { return no(c, EMPTY_DISPATCH) }
+        return count == 4
+    }
+    if op == EVENT_WRITE_EOP { return count == 5 }
+    if op == DMA_DATA || op == ACQUIRE_MEM { return count == 6 }
+    if op == SET_CONTEXT_REG || op == SET_SH_REG || op == SET_UCONFIG_REG { return count >= 2 }
+    if op == WRITE_DATA { return count >= 4 }
+    if op == DRAW_INDEX_2 && count == 5 || op == DRAW_INDEX_AUTO && count == 2 { return drawable(c) }
+    return false
+}
+
+// Whether a draw may be here: the submit set both shaders and the pixel
+// shader's inputs, and the primitives go in groups as the hardware needs
+// them on a card of four shader engines (radv_get_ia_multi_vgt_param: the
+// work distributor switches at the end of the packet for fans and, but for
+// points and line strips, with primitive restart; without that switch the
+// assembler switches at the end of an instance with partial waves of the
+// export stage, and never at the end of the packet; a strip with restart
+// has partial waves of the vertex stage besides, "a workaround for a VGT
+// hang", and so has a wave of more groups than two). The pixel shader's
+// exports have a format, and none before it is missing (radv_needs_null_
+// export_workaround; RADV 20.0's radv_pipeline_compute_spi_color_formats:
+// "to avoid hangs"). And more than two vertex waves allocated late need a
+// unit that the pixels may use and the vertices not (ac_compute_late_
+// alloc: a deadlock).
+fn drawable(c: *Check) -> bool {
+    const needed = Set.VERTEX | Set.PIXEL | Set.INPUTS
+    if c.*.set & needed != needed { return no(c, EMPTY_DRAW) }
+    if c.*.formats == 0 && c.*.depth == 0 || holed(c.*.formats) { return no(c, EXPORTS) }
+    if c.*.late > LATE_SAFE && c.*.pixelUnits & ~c.*.vertexUnits & ~c.*.spared & UNITS == 0 { return no(c, LATE) }
+    const p = c.*.primgroup
+    if p & gfx.IA_MULTI_VGT_PARAM__MAX_PRIMGRP_IN_WAVE != 2 << 28 { return no(c, PRIMGROUPS) }
+    const strip = c.*.primitive == PRIMITIVE_LINE_STRIP || c.*.primitive == PRIMITIVE_STRIP
+    if c.*.restart != 0 && strip && p & gfx.IA_MULTI_VGT_PARAM__PARTIAL_VS_WAVE_ON == 0 { return no(c, PRIMGROUPS) }
+    if p & gfx.IA_MULTI_VGT_PARAM__WD_SWITCH_ON_EOP != 0 { return true }
+    const ends = gfx.IA_MULTI_VGT_PARAM__SWITCH_ON_EOI | gfx.IA_MULTI_VGT_PARAM__PARTIAL_ES_WAVE_ON
+    const restarts = c.*.restart != 0 && c.*.primitive != PRIMITIVE_POINTS && c.*.primitive != PRIMITIVE_LINE_STRIP
+    if p & ends != ends || p & gfx.IA_MULTI_VGT_PARAM__SWITCH_ON_EOP != 0 || c.*.primitive == PRIMITIVE_FAN || restarts { return no(c, PRIMGROUPS) }
+    return true
+}
+
+// Whether a target without an export format stands before one with one.
+fn holed(formats: u32) -> bool {
+    var rest = formats
+    while rest != 0 {
+        if rest & 0xF == 0 { return true }
+        rest >>= 4
+    }
+    return false
+}
+
+fn one(list: []const u32, word: u32) -> bool {
+    for value in list {
+        if value == word { return true }
+    }
+    return false
+}
+
+fn graphicsWord(c: *Check, op: u32, word: u32) -> bool {
+    const n = c.*.n
+    if op == SET_SH_REG { return setWord(c, SH_START, word) }
+    if op == SET_CONTEXT_REG { return setWord(c, CONTEXT_START, word) }
+    if op == SET_UCONFIG_REG { return setWord(c, UCONFIG_START, word) }
+    var good = true
+    if op == CLEAR_STATE {
+        good = word == 0
+        c.*.primgroup = PRIMGROUP_CLEAR
+        c.*.restart = 0
+        c.*.formats = 0
+        c.*.depth = 0
+        c.*.set &= ~Set.INPUTS
+    }
+    if op == PFP_SYNC_ME { good = word == 0 }
+    if op == CONTEXT_CONTROL { good = word == CC_UPDATE }
+    // (16 or 32 bits an index, no swap.)
+    if op == INDEX_TYPE { good = word <= 1 }
+    if op == EVENT_WRITE { good = one(EVENTS[0..], word) }
+    if op == EVENT_WRITE_EOP { good = if n == 1 { one(END_EVENTS[0..], word) } else { word == 0 } }
+    if (op == SURFACE_SYNC || op == ACQUIRE_MEM) && n == 1 { good = word & ~COHER_ALLOWED == 0 }
+    if op == DISPATCH_DIRECT && n == 4 { good = dispatchWord(word) }
+    if op == DRAW_INDEX_2 && n == 5 { good = word == DRAW_FROM_MEMORY }
+    if op == DRAW_INDEX_AUTO && n == 2 { good = word == DRAW_COUNTED }
+    if op == WRITE_DATA && n == 1 { good = word & ~WRITE_ALLOWED == 0 && (word & WRITE_DST) >> WRITE_DST_SHIFT == WRITE_MEMORY_ASYNC }
+    if op == DMA_DATA { good = copyWord(n, word) }
+    return if good { true } else { no(c, PACKET) }
+}
+
+// A word of a SET packet: the offset word, then a value for each register
+// from there.
+fn setWord(c: *Check, block: usize, word: u32) -> bool {
+    if c.*.n == 1 {
+        c.*.index = word >> INDEX_SHIFT
+        c.*.register = block + 4 * @intCast(usize, word & OFFSET_MASK)
+        if word & OFFSET_NO != 0 || c.*.register >= block + 4 * BLOCK_WORDS { return no(c, PACKET) }
+        return true
+    }
+    const register = c.*.register
+    c.*.register += 4
+    c.*.refused = register
+    c.*.value = word
+    // (Only the registers named here; on the compute ring its own alone.)
+    const place = if register < block + 4 * BLOCK_WORDS { rowOf(register) } else { NONE }
+    if place == NONE || (c.*.engine == Engine.COMPUTE && register < COMPUTE_FIRST) { return no(c, REGISTER) }
+    const r = row(place)
+    if c.*.index != 0 && (c.*.index != r.index || c.*.count != 2) { return no(c, PACKET) }
+    if word & ~r.may != 0 || word & r.must != r.must || (r.any != 0 && word & r.any == 0) { return no(c, BITS) }
+    if (register == gfx.SPI_PS_INPUT_ENA || register == gfx.SPI_PS_INPUT_ENA + 4) && word & PS_INPUTS_W != 0 && word & PS_INPUTS_PERSPECTIVE == 0 { return no(c, BITS) }
+    if register == gfx.VGT_PRIMITIVE_TYPE {
+        if word == 0 || word > PRIMITIVE_LAST { return no(c, BITS) }
+        c.*.primitive = word
+    }
+    note(c, register, word)
+    if c.*.spared != 0 && c.*.engine == Engine.GRAPHICS {
+        const kept = word & ~unitsIn(register, c.*.spared)
+        // (A program that asks for the spared units alone would have none.)
+        if kept != word && kept & r.any == 0 { return no(c, BITS) }
+        c.*.given = kept
+    }
+    c.*.refused = 0
+    return true
+}
+
+// The bits of `register` that enable the units `units` of an array (both
+// arrays' of an engine in the dispatches' words); 0: it enables none.
+fn unitsIn(register: usize, units: u32) -> u32 {
+    if register == gfx.SPI_SHADER_PGM_RSRC3_PS || register == gfx.SPI_SHADER_PGM_RSRC3_VS || register == gfx.SPI_SHADER_PGM_RSRC3_ES || register == gfx.SPI_SHADER_PGM_RSRC3_LS { return units }
+    if register == gfx.COMPUTE_STATIC_THREAD_MGMT_SE0 || register == gfx.COMPUTE_STATIC_THREAD_MGMT_SE1 || register == gfx.COMPUTE_STATIC_THREAD_MGMT_SE2 || register == gfx.COMPUTE_STATIC_THREAD_MGMT_SE3 { return units | units << 16 }
+    return 0
+}
+
+// What a draw or a dispatch asks for later.
+fn note(c: *Check, register: usize, word: u32) -> void {
+    if register == gfx.IA_MULTI_VGT_PARAM { c.*.primgroup = word }
+    if register == gfx.VGT_MULTI_PRIM_IB_RESET_EN { c.*.restart = word }
+    if register == gfx.SPI_SHADER_COL_FORMAT { c.*.formats = word }
+    if register == gfx.SPI_SHADER_Z_FORMAT { c.*.depth = word }
+    if register == gfx.SPI_SHADER_LATE_ALLOC_VS { c.*.late = word }
+    if register == gfx.SPI_SHADER_PGM_RSRC3_VS { c.*.vertexUnits = word }
+    if register == gfx.SPI_SHADER_PGM_RSRC3_PS { c.*.pixelUnits = word }
+    if register == gfx.SPI_SHADER_PGM_LO_VS { c.*.set |= Set.VERTEX }
+    if register == gfx.SPI_SHADER_PGM_LO_PS { c.*.set |= Set.PIXEL }
+    if register == gfx.SPI_PS_INPUT_ENA { c.*.set |= Set.INPUTS }
+    if register == gfx.COMPUTE_PGM_LO { c.*.set |= Set.CODE }
+    if register == gfx.COMPUTE_NUM_THREAD_Z { c.*.set |= Set.THREADS }
+}
+
+// A whole stream of a submit already begun (`start`), as the host's card
+// has it: whether the kernel would run it.
+pub fn stream(c: *Check, words: []const u32) -> bool {
+    begin(c, words.length)
+    for word in words {
+        if !take(c, word) { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// The state every program's graphics work begins from
+
+// The words the kernel runs before a program's streams on the graphics
+// ring: the clear state (every context register at the card's own first
+// value), then every shader register and every configuration register a
+// program may set at a value that is nobody's: no address, no user data,
+// all compute units. What the last program set shows nowhere, and a program
+// that leaves something out gets the same every time. (radv_emit_graphics'
+// values where it has one.)
+pub const CLEAN_WORDS: usize = 144
+
+var cleanAt: usize = 0 // (per call)
+
+fn put(into: []u32, word: u32) -> void {
+    into[cleanAt] = word
+    cleanAt += 1
+}
+
+fn packet(op: u32, count: usize) -> u32 { return 3 << 30 | (@intCast(u32, count) - 1) << 16 | op << 8 }
+
+// `count` registers of the shaders from `register`, all `value`.
+fn shader(into: []u32, register: usize, count: usize, value: u32, index: u32) -> void {
+    put(into, packet(SET_SH_REG, count + 1))
+    put(into, @intCast(u32, (register - SH_START) / 4) | index << INDEX_SHIFT)
+    var n: usize = 0
+    while n < count {
+        put(into, value)
+        n += 1
+    }
+}
+
+fn uconfig(into: []u32, register: usize, value: u32, index: u32) -> void {
+    put(into, packet(SET_UCONFIG_REG, 2))
+    put(into, @intCast(u32, (register - UCONFIG_START) / 4) | index << INDEX_SHIFT)
+    put(into, value)
+}
+
+// The words into `into` (CLEAN_WORDS of them, the last filled up with
+// fillers).
+pub fn clean(into: []u32) -> void {
+    cleanAt = 0
+    put(into, packet(CONTEXT_CONTROL, 2))
+    put(into, CC_UPDATE)
+    put(into, CC_UPDATE)
+    put(into, packet(CLEAR_STATE, 1))
+    put(into, 0)
+    // (The clear state's own value stops a card of four shader engines.)
+    put(into, packet(SET_CONTEXT_REG, 2))
+    put(into, @intCast(u32, (gfx.IA_MULTI_VGT_PARAM - CONTEXT_START) / 4) | 1 << INDEX_SHIFT)
+    put(into, PRIMGROUP_SAFE)
+    uconfig(into, gfx.VGT_PRIMITIVE_TYPE, PRIMITIVE_TRIANGLES, 1)
+    uconfig(into, gfx.PA_SU_LINE_STIPPLE_VALUE, 0, 0)
+    uconfig(into, gfx.PA_SC_LINE_STIPPLE_STATE, 0, 0)
+    put(into, packet(INDEX_TYPE, 1))
+    put(into, 0)
+    put(into, packet(NUM_INSTANCES, 1))
+    put(into, 1)
+    shader(into, gfx.SPI_SHADER_PGM_RSRC3_PS, 1, RSRC3, 3)
+    shader(into, gfx.SPI_SHADER_PGM_LO_PS, 4 + 16, 0, 0)
+    shader(into, gfx.SPI_SHADER_PGM_RSRC3_VS, 1, RSRC3, 3)
+    shader(into, gfx.SPI_SHADER_LATE_ALLOC_VS, 1 + 4 + 16, 0, 0)
+    shader(into, gfx.SPI_SHADER_PGM_RSRC3_ES, 1, RSRC3, 0)
+    shader(into, gfx.SPI_SHADER_PGM_HI_ES, 1, 0, 0)
+    shader(into, gfx.SPI_SHADER_PGM_RSRC3_HS, 1, gfx.SPI_SHADER_PGM_RSRC3_HS__WAVE_LIMIT, 0)
+    shader(into, gfx.SPI_SHADER_PGM_RSRC3_LS, 1, RSRC3, 0)
+    shader(into, gfx.SPI_SHADER_PGM_HI_LS, 1, 0, 0)
+    shader(into, gfx.COMPUTE_START_X, 3, 0, 0)
+    shader(into, gfx.COMPUTE_NUM_THREAD_X, 3, 1, 0)
+    shader(into, gfx.COMPUTE_PIPELINESTAT_ENABLE, 1, 0, 0)
+    shader(into, gfx.COMPUTE_PGM_LO, 2, 0, 0)
+    shader(into, gfx.COMPUTE_PGM_RSRC1, 2, 0, 0)
+    shader(into, gfx.COMPUTE_RESOURCE_LIMITS, 1, 0, 0)
+    shader(into, gfx.COMPUTE_STATIC_THREAD_MGMT_SE0, 2, ALL, 0)
+    shader(into, gfx.COMPUTE_TMPRING_SIZE, 1, 0, 0)
+    shader(into, gfx.COMPUTE_STATIC_THREAD_MGMT_SE2, 2, ALL, 0)
+    shader(into, gfx.COMPUTE_USER_DATA_0, 16, 0, 0)
+    while cleanAt < CLEAN_WORDS { put(into, NOP_PAD) }
+}

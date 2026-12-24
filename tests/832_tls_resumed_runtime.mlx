@@ -1,0 +1,726 @@
+// std.tls's client taking up sessions (tls.setResumption) against
+// std.tls.server on threads of this process, and against answers made by
+// hand (openssl's side is tools/check_tls.sh):
+//
+//   - who gets a session: the same host (in any case), port, owner,
+//     partition and trust store; for each other one the handshake is a
+//     whole one; without setResumption, a name or a store none is kept;
+//   - a resumed handshake checks no signature, keeps the peer's
+//     certificate, and lives no longer than its certificate, its store or
+//     seven days since a whole handshake;
+//   - forgetSessions of an owner lets go of its sessions, and of those a
+//     connection that was open meanwhile would have kept;
+//   - a ticket the server cannot read or finds too old: a whole
+//     handshake; one whose secret is not the one meant: refused, and not
+//     offered again;
+//   - NewSessionTicket that is cut off, has bytes behind it or no ticket:
+//     decode_error; one with no lifetime is not kept, one with a week and
+//     more for a week, of twenty only eight; an extension unknown is
+//     passed over;
+//   - a ServerHello that takes a ticket never offered, another than the
+//     first, with a suite of another hash, or without a key share; one of
+//     TLS 1.2 that takes up a session with another suite or without the
+//     extended master secret: refused;
+//   - a HelloRetryRequest for the group sent, for nothing, a second one;
+//   - application data, three megabytes in records and reads of all
+//     sizes, copied and where it is received (tls.received, tls.taken),
+//     and room for more whenever nothing is left to work on.
+//
+// Exits 13 when every check holds, else the number of the first that
+// failed.
+const std = @import("std")
+const tls = @import("std.tls")
+const sessions = @import("std.tls.sessions")
+const record = @import("../std/src/tls/record.mlx")
+const wire = @import("../std/src/tls/wire.mlx")
+const tls_server = @import("std.tls.server")
+const x509 = @import("std.x509")
+const net = @import("std.net")
+const thread = @import("std.thread")
+const certs = @import("../tools/http-test-server/certs.mlx")
+
+const START: i64 = 1780272000
+const HOST: []const u8 = "a.resumed.test"
+
+var rootDer: [certs.ROOM]u8 = undefined
+var leafDer: [certs.ROOM]u8 = undefined
+var otherDer: [certs.ROOM]u8 = undefined
+var leafSeed: [32]u8 = undefined
+var store: x509.TrustStore = undefined
+var wider: x509.TrustStore = undefined
+var listener: isize = -1
+var port: u16 = 0
+
+// What the server does once a connection stands: raw handshake messages
+// (each a record of its own), after its own tickets.
+const Serving = struct {
+    options: tls_server.Options
+    extra: [4096]u8
+    extraLength: usize
+    repeats: usize
+    // Bytes of a pattern sent, in records of all sizes, in place of the
+    // page (much).
+    pattern: usize
+    accepted: bool
+    resumed: bool
+    server: tls_server.Server
+}
+
+var serving: Serving = undefined
+var ticketKey: [32]u8 = undefined
+
+fn serve(at: usize) -> void {
+    const it: *Serving = unsafe { @ptrFromInt(*Serving, at) }
+    var address = net.ipv4(127, 0, 0, 1, 0)
+    const fd = net.accept(listener, &address)
+    if fd < 0 { return }
+    var chain: [1]tls_server.Certificate = undefined
+    chain[0].der = &leafDer
+    chain[0].length = leafLength
+    const presented: [*]const tls_server.Certificate = &chain
+    const key: [*]const u8 = &leafSeed
+    it.*.accepted = tls_server.acceptWith(&it.*.server, fd, presented, 1, key, &it.*.options)
+    it.*.resumed = it.*.accepted && it.*.server.resumed
+    if it.*.accepted {
+        var sent: usize = 0
+        while sent < it.*.repeats {
+            const from: [*]const u8 = &it.*.extra
+            sendRaw(it, fd, from, it.*.extraLength)
+            sent += 1
+        }
+        if it.*.pattern > 0 { sendPattern(it) } else { _ = tls_server.send(&it.*.server, "a page of some bytes") }
+        tls_server.close(&it.*.server)
+    }
+    net.shutdownWrite(fd)
+    var rest: [512]u8 = undefined
+    const into: [*]u8 = &rest
+    while net.receive(fd, into, 512) > 0 { }
+    net.close(fd)
+}
+
+// The pattern's byte at `at`.
+fn mark(at: usize) -> u8 { return @intCast(u8, (at * 7 + at / 251) & 255) }
+
+fn next(state: *u32) -> usize {
+    state.* = state.* *% 1664525 +% 1013904223
+    return @intCast(usize, state.* >> 8)
+}
+
+fn sendPattern(it: *Serving) -> void {
+    const bytes = std.heap.allocator().alloc(16384, 16).?
+    var state: u32 = 5
+    var sent: usize = 0
+    while sent < it.*.pattern {
+        var piece = next(&state) % 16384 + 1
+        if next(&state) % 3 == 0 { piece = 16384 }
+        if next(&state) % 5 == 0 { piece = piece % 40 + 1 }
+        if piece > it.*.pattern - sent { piece = it.*.pattern - sent }
+        var index: usize = 0
+        while index < piece {
+            bytes[index] = mark(sent + index)
+            index += 1
+        }
+        if !tls_server.send(&it.*.server, bytes[0..piece]) { break }
+        sent += piece
+    }
+    std.heap.allocator().free(bytes, 16384, 16)
+}
+
+fn sendRaw(it: *Serving, fd: isize, bytes: [*]const u8, length: usize) -> void {
+    var sealed: [4600]u8 = undefined
+    const out: [*]u8 = &sealed
+    const size = record.seal(&it.*.server.writeKeys, 22, bytes, length, out)
+    _ = net.send(fd, out[0..size])
+}
+
+var leafLength: usize = 0
+
+const Asked = struct {
+    host: []const u8
+    owner: u64
+    partition: []const u8
+    port: u16
+    resumption: bool
+    store: *x509.TrustStore
+    time: i64
+    // Forgets the owner's sessions once the connection stands.
+    forgets: bool
+}
+
+fn usual() -> Asked { return Asked.{ .host = HOST, .owner = 0, .partition = "site.test", .port = 443, .resumption = true, .store = &store, .time = START, .forgets = false } }
+
+const Got = struct {
+    connected: bool
+    failure: tls.Failure
+    alert: u64
+    resumed: bool
+    signatures: u64
+    bytes: usize
+    certificates: usize
+}
+
+fn prepare(client: *tls.Client, asked: *const Asked) -> void {
+    _ = tls.clientInit(client, std.heap.allocator())
+    tls.setServerName(client, asked.*.host)
+    tls.setTrustStore(client, asked.*.store)
+    if asked.*.resumption { tls.setResumption(client, asked.*.owner, asked.*.partition, asked.*.port) }
+    client.*.time = asked.*.time
+}
+
+// One connection to a server's thread, to the end of what it sends.
+fn connect(asked: *const Asked) -> Got {
+    var got = Got.{ .connected = false, .failure = tls.Failure.none, .alert = 0, .resumed = false, .signatures = 0, .bytes = 0, .certificates = 0 }
+    var running: thread.RawThread = undefined
+    serving.accepted = false
+    if unsafe { thread.spawnRawInto(thread.Start.default(serve, @intFromPtr(&serving)), &running) } != thread.Spawned.started { return got }
+    const before = x509.signaturesChecked()
+    var address = net.ipv4(127, 0, 0, 1, port)
+    const fd = net.connect(&address, 10000)
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, std.heap.allocator().alloc(@sizeOf(tls.Client), 16).?) }
+    prepare(client, asked)
+    var state = tls.start(client)
+    var ended = false
+    while !ended {
+        const out = tls.pendingOutput(client)
+        if out.length > 0 {
+            if !net.send(fd, out) { break }
+            tls.outputSent(client, out.length)
+        }
+        if state == tls.State.checkCertificate {
+            state = tls.acceptCertificate(client, false)
+            continue
+        }
+        if state == tls.State.failed || state == tls.State.closed { break }
+        if state == tls.State.connected && !got.connected {
+            got.connected = true
+            if asked.*.forgets { tls.forgetSessions(asked.*.owner) }
+        }
+        // (Where it is: the page is a record or two.)
+        while tls.received(client).length > 0 {
+            const page = tls.received(client)
+            const some = if page.length > 7 { 7 } else { page.length }
+            if page[0] != "a page of some bytes"[got.bytes] { return got }
+            got.bytes += some
+            tls.taken(client, some)
+            state = tls.process(client)
+        }
+        if state == tls.State.failed || state == tls.State.closed { continue }
+        const count = net.receive(fd, tls.inputSpace(client), tls.inputRoom(client))
+        if count <= 0 { ended = true } else {
+            tls.inputAdded(client, @intCast(usize, count))
+            state = tls.process(client)
+        }
+    }
+    got.failure = client.*.failure
+    if state == tls.State.failed { got.connected = false }
+    got.resumed = tls.wasResumed(client)
+    got.signatures = x509.signaturesChecked() - before
+    got.certificates = tls.peerCertificateCount(client)
+    if got.certificates > 0 && tls.peerCertificate(client, 0).*.derLength != leafLength { got.certificates = 99 }
+    tls.clientFree(client)
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+    net.close(fd)
+    running.join()
+    return got
+}
+
+// The pattern received in reads of all sizes, in part copied, in part
+// used where it is: whole, and never without room for more when there is
+// nothing left to work on.
+fn much() -> u8 {
+    const total: usize = 3000000
+    serving.pattern = total
+    var asked = usual()
+    var running: thread.RawThread = undefined
+    if unsafe { thread.spawnRawInto(thread.Start.default(serve, @intFromPtr(&serving)), &running) } != thread.Spawned.started { return 90 }
+    var address = net.ipv4(127, 0, 0, 1, port)
+    const fd = net.connect(&address, 10000)
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, std.heap.allocator().alloc(@sizeOf(tls.Client), 16).?) }
+    prepare(client, &asked)
+    var status = tls.start(client)
+    var state: u32 = 77
+    var at: usize = 0
+    var failed: u8 = 0
+    var copied: [5000]u8 = undefined
+    const into: [*]u8 = &copied
+    while failed == 0 {
+        const out = tls.pendingOutput(client)
+        if out.length > 0 {
+            _ = net.send(fd, out)
+            tls.outputSent(client, out.length)
+        }
+        if status != tls.State.connected && status != tls.State.handshaking { break }
+        while tls.readable(client) > 0 && failed == 0 {
+            var here = tls.received(client)
+            if next(&state) % 2 == 0 {
+                const count = tls.read(client, into, next(&state) % 5000 + 1)
+                here = into[0..count]
+            } else {
+                here = here[0..next(&state) % here.length + 1]
+            }
+            var index: usize = 0
+            while index < here.length {
+                if here[index] != mark(at + index) { failed = 91 }
+                index += 1
+            }
+            at += here.length
+            if here.pointer != into { tls.taken(client, here.length) }
+            // (What comes while data is read goes behind it.)
+            if next(&state) % 4 == 0 && tls.inputRoom(client) > 0 && net.readable(fd, 0) {
+                const more = net.receive(fd, tls.inputSpace(client), tls.inputRoom(client))
+                if more > 0 { tls.inputAdded(client, @intCast(usize, more)) }
+            }
+        }
+        if tls.hasBufferedInput(client) {
+            status = tls.process(client)
+            continue
+        }
+        var room = tls.inputRoom(client)
+        if room == 0 {
+            failed = 92
+            break
+        }
+        const wished = next(&state) % 60000 + 1
+        if room > wished { room = wished }
+        const count = net.receive(fd, tls.inputSpace(client), room)
+        if count <= 0 { break }
+        tls.inputAdded(client, @intCast(usize, count))
+        status = tls.process(client)
+    }
+    if failed == 0 && (at != total || status != tls.State.closed) { failed = 93 }
+    tls.clientFree(client)
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+    net.close(fd)
+    running.join()
+    serving.pattern = 0
+    return failed
+}
+
+fn fresh(got: Got) -> bool { return got.connected && !got.resumed && got.bytes == 20 && got.certificates == 1 && !serving.resumed }
+fn again(got: Got) -> bool { return got.connected && got.resumed && got.bytes == 20 && got.certificates == 1 && got.signatures == 0 && serving.resumed }
+
+fn whose() -> u8 {
+    var asked = usual()
+    if !fresh(connect(&asked)) { return 2 }
+    if !again(connect(&asked)) { return 3 }
+    asked.host = "A.Resumed.TEST"
+    if !again(connect(&asked)) { return 4 }
+    asked = usual()
+    asked.owner = 1
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 5 }
+    asked = usual()
+    asked.partition = "other.test"
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 6 }
+    asked = usual()
+    asked.port = 8443
+    if !fresh(connect(&asked)) { return 7 }
+    asked = usual()
+    asked.host = "b.resumed.test"
+    if !fresh(connect(&asked)) { return 8 }
+    asked = usual()
+    asked.store = &wider
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 9 }
+    asked = usual()
+    if !again(connect(&asked)) { return 10 }
+    asked.resumption = false
+    if !fresh(connect(&asked)) { return 11 }
+    // An empty partition is not the owner's or the port's (each has its
+    // length before it).
+    asked = usual()
+    asked.partition = ""
+    if !fresh(connect(&asked)) { return 12 }
+    return 0
+}
+
+fn times() -> u8 {
+    tls.forgetEverything()
+    var asked = usual()
+    if !fresh(connect(&asked)) { return 20 }
+    // The chain's half hour in memory is over: verified again, still a
+    // session; past the ticket's two hours none.
+    asked.time = START + 3600
+    var got = connect(&asked)
+    if !got.connected || !got.resumed || got.signatures != 1 { return 21 }
+    asked.time = START + 3600 + 7201
+    if !fresh(connect(&asked)) { return 22 }
+    // The clock set back.
+    asked.time = START
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 23 }
+    // Resumed again and again, each time with a new ticket: seven days
+    // after the whole handshake there is another.
+    tls.forgetEverything()
+    serving.options.ticketSeconds = 604800
+    if !fresh(connect(&asked)) { return 24 }
+    var day: i64 = 1
+    while day < 7 {
+        asked.time = START + day * 86400
+        got = connect(&asked)
+        if !got.connected || !got.resumed { return 25 }
+        day += 1
+    }
+    asked.time = START + 7 * 86400 + 1
+    if !fresh(connect(&asked)) { return 26 }
+    // The certificate's end (2035-01-01) is the session's.
+    asked.time = 2051222400 - 100
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 27 }
+    asked.time = 2051222400 + 10
+    got = connect(&asked)
+    if got.connected || got.resumed || got.failure != tls.Failure.badCertificate { return 28 }
+    serving.options.ticketSeconds = 7200
+    return 0
+}
+
+fn forgotten() -> u8 {
+    tls.forgetEverything()
+    var asked = usual()
+    var private = usual()
+    private.owner = 7
+    if !fresh(connect(&asked)) || !fresh(connect(&private)) { return 30 }
+    tls.forgetSessions(7)
+    if !fresh(connect(&private)) || !again(connect(&asked)) { return 31 }
+    // Forgotten while the connection is open: the tickets that came after
+    // it are not kept.
+    tls.forgetSessions(7)
+    private.forgets = true
+    if !fresh(connect(&private)) { return 32 }
+    private.forgets = false
+    if !fresh(connect(&private)) || !again(connect(&private)) { return 33 }
+    tls.forgetEverything()
+    if sessions.count(null) != 0 { return 34 }
+    const got = connect(&asked)
+    // (The chain is verified again, too.)
+    if !fresh(got) || got.signatures != 2 { return 35 }
+    return 0
+}
+
+// The key the sessions of `asked` are found by, and a client that has
+// begun with one of them offered.
+fn begun(client: *tls.Client, asked: *const Asked) -> bool {
+    prepare(client, asked)
+    _ = tls.start(client)
+    return client.*.offered != null
+}
+
+fn broken() -> u8 {
+    tls.forgetEverything()
+    var asked = usual()
+    if !fresh(connect(&asked)) { return 40 }
+    // A ticket the server's key does not open.
+    ticketKey[0] = ticketKey[0] ^ 1
+    if !fresh(connect(&asked)) || !again(connect(&asked)) { return 41 }
+    // One it finds too old, though it said more.
+    serving.options.ticketSeconds = 0
+    _ = std.time.sleepNanoseconds(1100000000)
+    if !fresh(connect(&asked)) { return 42 }
+    serving.options.ticketSeconds = 7200
+    // (With 0 seconds, the server's own two were not kept; the first
+    // handshake's second is still here.)
+    tls.forgetEverything()
+    if !fresh(connect(&asked)) { return 43 }
+    // Another secret than the ticket's: the binder is wrong, the server
+    // refuses; after that none of them is offered.
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, std.heap.allocator().alloc(@sizeOf(tls.Client), 16).?) }
+    if !begun(client, &asked) { return 44 }
+    const key = client.*.sessionKey
+    var now = sessions.Moment.{ .at = START, .ms = std.time.milliseconds() }
+    tls.clientFree(client)
+    const taken = sessions.take(&key, tls.VERSION_13, &now)
+    if taken == null { return 45 }
+    taken.?.*.secret[3] = taken.?.*.secret[3] ^ 1
+    sessions.keep(&key, 0, sessions.generation(), taken.?, &now)
+    var got = connect(&asked)
+    if got.connected || got.failure != tls.Failure.alertReceived || serving.accepted { return 46 }
+    if sessions.count(&key) != 0 { return 47 }
+    if !fresh(connect(&asked)) { return 48 }
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+    return 0
+}
+
+// A NewSessionTicket as the server's extra message.
+fn ticketMessage(seconds: u64, ticketLength: usize, extension: bool) -> void {
+    const out: [*]u8 = &serving.extra
+    var w = wire.writer(out, 4096)
+    wire.put8(&w, 4)
+    const body = wire.begin(&w, 3)
+    wire.putNumber(&w, seconds, 4)
+    wire.putNumber(&w, 77, 4)
+    wire.put8(&w, 0)
+    wire.put16(&w, @intCast(u64, ticketLength))
+    var index: usize = 0
+    while index < ticketLength {
+        wire.put8(&w, 65)
+        index += 1
+    }
+    if extension {
+        wire.put16(&w, 5)
+        wire.put16(&w, 0x1A1A)
+        wire.put16(&w, 1)
+        wire.put8(&w, 0)
+    } else {
+        wire.put16(&w, 0)
+    }
+    wire.finish(&w, body, 3)
+    serving.extraLength = w.at
+}
+
+fn tickets() -> u8 {
+    tls.forgetEverything()
+    var asked = usual()
+    serving.options.tickets = 0
+    serving.repeats = 1
+    ticketMessage(100, 16, true)
+    if !fresh(connect(&asked)) || sessions.count(null) != 1 { return 50 }
+    tls.forgetEverything()
+    ticketMessage(0, 16, false)
+    if !fresh(connect(&asked)) || sessions.count(null) != 0 { return 51 }
+    ticketMessage(4000000000, 16, false)
+    if !fresh(connect(&asked)) || sessions.count(null) != 1 { return 52 }
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, std.heap.allocator().alloc(@sizeOf(tls.Client), 16).?) }
+    if !begun(client, &asked) || client.*.offered.?.*.seconds != sessions.DAYS || client.*.offered.?.*.ageAdd != 77 { return 53 }
+    tls.clientFree(client)
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+    // Too long to be kept: passed over.
+    if sessions.count(null) != 0 { return 54 }
+    serving.repeats = 20
+    ticketMessage(100, 16, false)
+    if !fresh(connect(&asked)) || sessions.count(null) != 8 { return 55 }
+    tls.forgetEverything()
+    serving.repeats = 1
+    // No ticket in it; a byte behind it; cut off.
+    ticketMessage(100, 0, false)
+    if !refusedAsMalformed(connect(&asked)) { return 56 }
+    ticketMessage(100, 16, false)
+    serving.extra[3] += 1
+    serving.extra[serving.extraLength] = 0
+    serving.extraLength += 1
+    if !refusedAsMalformed(connect(&asked)) { return 57 }
+    ticketMessage(100, 16, false)
+    serving.extra[3] -= 1
+    serving.extraLength -= 1
+    if !refusedAsMalformed(connect(&asked)) { return 58 }
+    if sessions.count(null) != 0 { return 59 }
+    serving.options.tickets = 2
+    serving.repeats = 0
+    return 0
+}
+
+fn refusedAsMalformed(got: Got) -> bool { return !got.connected && got.failure == tls.Failure.protocol }
+
+// ---------------------------------------------------------------------------
+// Answers made by hand.
+
+const HRR: [32]u8 = [32]u8{ 207, 33, 173, 116, 229, 154, 97, 17, 190, 29, 140, 2, 30, 101, 184, 145, 194, 162, 17, 22, 122, 187, 140, 94, 7, 158, 9, 226, 200, 168, 51, 156 }
+
+const Hello = struct {
+    version: u64
+    suite: u64
+    retry: bool
+    share: bool
+    // 0: no key_share in a HelloRetryRequest.
+    group: u64
+    cookie: bool
+    // The identity it takes (99: none).
+    ticket: u64
+    extended: bool
+}
+
+fn hello13() -> Hello { return Hello.{ .version = tls.VERSION_13, .suite = 4865, .retry = false, .share = true, .group = 29, .cookie = false, .ticket = 99, .extended = false } }
+
+// Hands the client a ServerHello, in the clear.
+fn answer(client: *tls.Client, hello: *const Hello) -> tls.State {
+    var bytes: [512]u8 = undefined
+    const out: [*]u8 = &bytes
+    var w = wire.writer(out, 512)
+    wire.put8(&w, 22)
+    wire.put16(&w, 0x0303)
+    const whole = wire.begin(&w, 2)
+    wire.put8(&w, 2)
+    const body = wire.begin(&w, 3)
+    wire.put16(&w, 0x0303)
+    var index: usize = 0
+    while index < 32 {
+        wire.put8(&w, if hello.*.retry { @intCast(u64, HRR[index]) } else { 17 })
+        index += 1
+    }
+    wire.put8(&w, @intCast(u64, client.*.sessionIdLength))
+    const id: [*]const u8 = &client.*.sessionId
+    wire.putBytes(&w, id, client.*.sessionIdLength)
+    wire.put16(&w, hello.*.suite)
+    wire.put8(&w, 0)
+    const extensions = wire.begin(&w, 2)
+    if hello.*.version == tls.VERSION_13 {
+        wire.put16(&w, 43)
+        wire.put16(&w, 2)
+        wire.put16(&w, 0x0304)
+        if hello.*.retry && hello.*.group != 0 {
+            wire.put16(&w, 51)
+            wire.put16(&w, 2)
+            wire.put16(&w, hello.*.group)
+        } else if !hello.*.retry && hello.*.share {
+            wire.put16(&w, 51)
+            wire.put16(&w, 36)
+            wire.put16(&w, hello.*.group)
+            wire.put16(&w, 32)
+            wire.put8(&w, 9)
+            index = 1
+            while index < 32 {
+                wire.put8(&w, 0)
+                index += 1
+            }
+        }
+        if hello.*.cookie {
+            wire.put16(&w, 44)
+            wire.put16(&w, 3)
+            wire.put16(&w, 1)
+            wire.put8(&w, 5)
+        }
+        if hello.*.ticket != 99 {
+            wire.put16(&w, 41)
+            wire.put16(&w, 2)
+            wire.put16(&w, hello.*.ticket)
+        }
+    } else {
+        wire.put16(&w, 65281)
+        wire.put16(&w, 1)
+        wire.put8(&w, 0)
+        if hello.*.extended {
+            wire.put16(&w, 23)
+            wire.put16(&w, 0)
+        }
+    }
+    wire.finish(&w, extensions, 2)
+    wire.finish(&w, body, 3)
+    wire.finish(&w, whole, 2)
+    _ = tls.feed(client, out, w.at)
+    return tls.process(client)
+}
+
+fn phaseOf(client: *tls.Client) -> usize { return @intCast(usize, @intFromEnum(client.*.phase)) }
+
+fn byHand() -> u8 {
+    tls.forgetEverything()
+    var asked = usual()
+    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, std.heap.allocator().alloc(@sizeOf(tls.Client), 16).?) }
+    // A ticket taken that was never offered.
+    if begun(client, &asked) { return 60 }
+    var hello = hello13()
+    hello.ticket = 0
+    if answer(client, &hello) != tls.State.failed || client.*.failure != tls.Failure.handshake { return 61 }
+    tls.clientFree(client)
+    // Offered, and taken as it should be: on to EncryptedExtensions (2),
+    // the peer known. (Each of these uses a session up; a failure lets go
+    // of the rest.)
+    var which: usize = 0
+    while which < 5 {
+        if !fresh(connect(&asked)) { return 62 }
+        if !begun(client, &asked) { return 63 }
+        hello = hello13()
+        hello.ticket = 0
+        if which == 1 { hello.ticket = 1 }
+        if which == 2 { hello.suite = 4866 }
+        if which == 3 { hello.share = false }
+        if which == 4 { hello.ticket = 99 }
+        const state = answer(client, &hello)
+        if which == 0 && (state != tls.State.handshaking || !client.*.resumed || phaseOf(client) != 2 || client.*.peerCount != 1) { return 64 }
+        if which > 0 && which < 4 && (state != tls.State.failed || client.*.resumed) { return @intCast(u8, 64 + which) }
+        // (Not taken: a whole handshake, no peer yet.)
+        if which == 4 && (state != tls.State.handshaking || client.*.resumed || client.*.peerCount != 0) { return 68 }
+        const key = client.*.sessionKey
+        tls.clientFree(client)
+        if which > 0 && which < 4 && sessions.count(&key) != 0 { return 69 }
+        tls.forgetEverything()
+        which += 1
+    }
+    // TLS 1.2: a session of its own made of one of TLS 1.3's (its chain).
+    which = 0
+    while which < 3 {
+        if !fresh(connect(&asked)) || !begun(client, &asked) { return 70 }
+        const key = client.*.sessionKey
+        var now = sessions.Moment.{ .at = START, .ms = std.time.milliseconds() }
+        const ticket: [*]const u8 = "ticket".pointer
+        const made = sessions.make(ticket, 6, client.*.offered.?.*.chain).?
+        made.*.version = tls.VERSION_12
+        made.*.suite = 49195
+        made.*.given = now
+        made.*.proved = now
+        made.*.seconds = 100
+        tls.clientFree(client)
+        sessions.drop(&key)
+        sessions.keep(&key, 0, sessions.generation(), made, &now)
+        if !begun(client, &asked) || client.*.offered.?.*.version != tls.VERSION_12 { return 71 }
+        hello = hello13()
+        hello.version = tls.VERSION_12
+        hello.suite = if which == 1 { 49199 } else { 49195 }
+        hello.extended = which != 2
+        const state = answer(client, &hello)
+        if which == 0 && (state != tls.State.handshaking || !client.*.resumed) { return 72 }
+        if which > 0 && (state != tls.State.failed || client.*.resumed || sessions.count(&key) != 0) { return @intCast(u8, 72 + which) }
+        tls.clientFree(client)
+        tls.forgetEverything()
+        which += 1
+    }
+    // A HelloRetryRequest for the group sent; for none and no cookie; for
+    // P-256 and then again; for a cookie, then for a group.
+    which = 0
+    while which < 5 {
+        _ = begun(client, &asked)
+        hello = hello13()
+        hello.retry = true
+        hello.group = if which == 0 { 29 } else if which == 1 || which == 3 { 0 } else if which == 4 { 25 } else { 23 }
+        hello.cookie = which == 3
+        const state = answer(client, &hello)
+        if (which < 2 || which == 4) && state != tls.State.failed { return @intCast(u8, 76 + which) }
+        if which == 2 || which == 3 {
+            if state != tls.State.handshaking || !client.*.retried { return @intCast(u8, 76 + which) }
+            hello.group = 24
+            if answer(client, &hello) != tls.State.failed { return 81 }
+        }
+        tls.clientFree(client)
+        which += 1
+    }
+    // (P-256 is what this server's next hello has at once.)
+    if begun(client, &asked) || client.*.ecGroup != 23 || client.*.x25519Sent { return 82 }
+    tls.clientFree(client)
+    tls.forgetEverything()
+    if begun(client, &asked) || client.*.ecGroup != 0 || !client.*.x25519Sent { return 83 }
+    tls.clientFree(client)
+    std.heap.allocator().free(unsafe { @ptrCast([*]u8, client) }, @sizeOf(tls.Client), 16)
+    return 0
+}
+
+pub fn main() -> u8 {
+    var rootSeed: [32]u8 = undefined
+    var index: usize = 0
+    while index < 32 {
+        rootSeed[index] = @intCast(u8, index * 3 + 1)
+        leafSeed[index] = @intCast(u8, index * 5 + 2)
+        ticketKey[index] = @intCast(u8, index * 7 + 3)
+        index += 1
+    }
+    const loopback = [4]u8{ 127, 0, 0, 1 }
+    const rootLength = certs.make("root", &rootSeed, "root", &rootSeed, 1, true, &rootDer)
+    leafLength = certs.makeFor("leaf", &leafSeed, "root", &rootSeed, 2, false, "*.resumed.test", loopback[0..4], &leafDer)
+    const otherLength = certs.make("other root", &leafSeed, "other root", &leafSeed, 3, true, &otherDer)
+    x509.storeInit(&store, std.heap.allocator())
+    x509.storeInit(&wider, std.heap.allocator())
+    const root: [*]const u8 = &rootDer
+    const other: [*]const u8 = &otherDer
+    if !x509.storeAddDer(&store, root[0..rootLength]) || !x509.storeAddDer(&wider, root[0..rootLength]) || !x509.storeAddDer(&wider, other[0..otherLength]) { return 1 }
+    serving.options = tls_server.Options.default()
+    serving.options.ticketKey = &ticketKey
+    serving.extraLength = 0
+    serving.repeats = 0
+    serving.pattern = 0
+    var address = net.ipv4(127, 0, 0, 1, 0)
+    listener = net.listen(&address, 16)
+    if listener < 0 || !net.localAddress(listener, &address) { return 1 }
+    port = address.port
+    var failed = whose()
+    if failed == 0 { failed = times() }
+    if failed == 0 { failed = forgotten() }
+    if failed == 0 { failed = broken() }
+    if failed == 0 { failed = tickets() }
+    if failed == 0 { failed = byHand() }
+    if failed == 0 { failed = much() }
+    return if failed == 0 { 13 } else { failed }
+}

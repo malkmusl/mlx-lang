@@ -11,6 +11,7 @@
 
 #if USE(COORDINATED_GRAPHICS) && USE(SKIA)
 #include "AsyncScrollingCoordinator.h"
+#include "BackForwardCache.h"
 #include "Chrome.h"
 #include "CoordinatedImageBackingStore.h"
 #include "Damage.h"
@@ -25,9 +26,13 @@
 #include "HandleUserInputEventResult.h"
 #include "LocalFrame.h"
 #include "LocalFrameView.h"
+#include "LocalFrameViewLayoutContext.h"
 #include "NativeImage.h"
 #include "Page.h"
 #include "PlatformDisplay.h"
+#include "RenderLayer.h"
+#include "RenderLayerCompositor.h"
+#include "RenderView.h"
 #include "ScrollableArea.h"
 #include "Scrollbar.h"
 #include "ScrollbarTheme.h"
@@ -44,14 +49,19 @@
 #include "TextureMapperLayer.h"
 #include "ThreadedScrollingCoordinator.h"
 #include "ThreadedScrollingTree.h"
+#include "port/embed/MlxCardCanvas.h"
+#include "port/platform/graphics/mlx/MlxDarkImages.h"
 #include "port/platform/graphics/mlx/MlxDarkMode.h"
+#include "port/platform/graphics/mlx/MlxGPUTrial.h"
 #include "port/platform/graphics/mlx/PlatformDisplayMlx.h"
 WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
+#include <skia/core/SkBlender.h>
 #include <skia/core/SkCanvas.h>
 #include <skia/core/SkImage.h>
 #include <skia/core/SkColorSpace.h>
+#include <skia/core/SkPixmap.h>
 #include <skia/core/SkSurface.h>
 #include <skia/gpu/ganesh/GrDirectContext.h>
 #include <skia/utils/SkNWayCanvas.h>
@@ -79,8 +89,9 @@ void GL_APIENTRY glAcquireTexturesANGLE(GLuint, const GLuint*, const GLenum*);
 void GL_APIENTRY glReleaseTexturesANGLE(GLuint, const GLuint*, GLenum*);
 void* mlxVulkanPresenterCreate(void* physicalDevice, void* device, void* queue, uint32_t family);
 void mlxVulkanPresenterDestroy(void*);
+void mlxVulkanPresenterAbandon(void*);
 bool mlxVulkanPresenterMakeImage(void*, int width, int height, void** image, const void** info);
-bool mlxVulkanPresenterCopy(void*, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, void (*lock)(void*), void (*unlock)(void*), void*);
+int mlxVulkanPresenterCopy(void*, uint32_t glLayout, uint32_t* layoutAfter, uint32_t* pixels, int width, int height, int stride, const int* rectangles, int rectangleCount, void (*lock)(void*), void (*unlock)(void*), void*);
 }
 
 namespace WebCore {
@@ -237,6 +248,14 @@ private:
         : DisplayRefreshMonitor(displayID)
         , m_observer([this](MonotonicTime) { return tick(); })
     {
+        // As WebDisplayRefreshMonitor: one tick more after the last asked
+        // for. A client that wants fewer frames than the display has (30 a
+        // second) lets the tick between its own pass, and without another
+        // it would wait for ever, scheduled, for its next update.
+        {
+            Locker locker { lock() };
+            setMaxUnscheduledFireCount(1);
+        }
         MlxDisplayLink::singleton().add(m_observer);
     }
 
@@ -388,7 +407,9 @@ void MlxLayerTreeHost::setGPUCompositingAllowed(bool allowed)
 
 // Whether a host is to compose on the GPU, and why (compositingReason):
 // MLX_COMPOSITING=cpu, or the embedder's setGPUCompositingAllowed(false),
-// the CPU; without a Vulkan device (no ANGLE display), the CPU; otherwise
+// the CPU; MLX_COMPOSITING=card, the card's compute kernels (MlxCardCanvas.h,
+// which are tried wherever this says no but for the two before); a GPU given up before (its trial wrong, its device lost), the
+// CPU; without a Vulkan device (no ANGLE display), the CPU; otherwise
 // the GPU, on any Vulkan device, software ones (lavapipe, llvmpipe,
 // SwiftShader) included: the reason names the device and its type.
 static bool gpuCompositingWanted(String& reason)
@@ -402,6 +423,14 @@ static bool gpuCompositingWanted(String& reason)
         reason = "the embedder's choice"_s;
         return false;
     }
+    if (mode && !strcmp(mode, "card")) {
+        reason = "MLX_COMPOSITING=card"_s;
+        return false;
+    }
+    if (const char* givenUp = mlxGPUGivenUp()) {
+        reason = makeString("the GPU was given up: "_s, String::fromUTF8(givenUp));
+        return false;
+    }
     if (!mlxANGLEDisplay()) {
         reason = "no Vulkan device"_s;
         return false;
@@ -410,6 +439,35 @@ static bool gpuCompositingWanted(String& reason)
     bool software = mlxANGLEDeviceIsCPU(&device);
     reason = makeString("Vulkan device "_s, String::fromLatin1(device), software ? " (a CPU's)"_s : ""_s);
     return true;
+}
+
+// The device's trial (MlxGPUTrial.h), once for the process, in the current
+// context: whether it draws the trial's picture. On every device but a
+// CPU's, whose drivers draw every page of the tests (MLX_COMPOSITOR_TRIAL=1:
+// there too, =0: nowhere). A context that came up with an error is refused
+// on any: nothing can be asked of it.
+static bool gpuPassesTrial(char* why, size_t size)
+{
+    static Lock lock;
+    static bool passed WTF_GUARDED_BY_LOCK(lock) { false };
+    Locker locker { lock };
+    const char* mode = getenv("MLX_COMPOSITOR_TRIAL");
+    if (passed || (mode ? !strcmp(mode, "0") : mlxANGLEDeviceIsCPU())) {
+        GLenum error = glGetError();
+        if (error == GL_NO_ERROR)
+            return true;
+        snprintf(why, size, error == GL_CONTEXT_LOST_KHR ? "its device was lost" : "the compositor's context did not come up (GL error 0x%04x)", error);
+        return false;
+    }
+    char found[96];
+    passed = MlxGPUTrial::run(found, sizeof(found));
+    if (!passed)
+        snprintf(why, size, "its trial picture failed: %s", found);
+    else if (mlxGPUDriverIsOurs())
+        mlxSayOfGPU("compositor: the GPU's trial picture is right, pages are composed on the GPU by our own driver");
+    else if (getenv("MLX_TRACE_COMPOSITOR"))
+        fprintf(stderr, "compositor: the GPU's trial picture is right\n");
+    return passed;
 }
 
 // The compositor thread's GL context (ANGLE's, surfaceless, sharing its
@@ -441,8 +499,15 @@ public:
     {
         auto& display = PlatformDisplay::sharedDisplay();
         auto context = GLContext::create(display.glDisplay(), GLContext::Target::Surfaceless, display.sharingGLContext());
-        if (!context || !context->makeContextCurrent())
+        if (!context || !context->makeContextCurrent()) {
+            mlxGiveUpGPU("no GL context on ANGLE's display");
             return nullptr;
+        }
+        char why[128];
+        if (!gpuPassesTrial(why, sizeof(why))) {
+            mlxGiveUpGPU(why);
+            return nullptr;
+        }
         auto compositor = makeUnique<GPUCompositor>();
         compositor->context = WTF::move(context);
         compositor->textureMapper = TextureMapper::create();
@@ -514,10 +579,27 @@ public:
         presenter = nullptr;
     }
 
+    // Whether what was drawn and read up to here is to be shown: its
+    // context is not lost, and on our own driver no call failed either. (A
+    // command that driver refuses leaves something out of the picture, and
+    // an error of GL's is all that says so; other drivers' errors stay
+    // what they were here, unseen.) If not, the GPU is given up.
+    bool holds()
+    {
+        GLenum error = mlxTakeGLError(false);
+        if (error == GL_NO_ERROR || (error != GL_CONTEXT_LOST_KHR && !mlxGPUDriverIsOurs()))
+            return true;
+        char why[96];
+        snprintf(why, sizeof(why), error == GL_CONTEXT_LOST_KHR ? "its device was lost" : "a frame was drawn with an error (GL error 0x%04x)", error);
+        mlxGiveUpGPU(why);
+        return false;
+    }
+
     // The frame's WIDTH x HEIGHT top left into PIXELS (STRIDE words a row:
-    // the window's buffer) by the GPU; false when it cannot (the caller
-    // reads it instead).
-    bool present(uint32_t* pixels, int width, int height, int stride)
+    // the window's buffer) by the GPU, of it only RECTS when there are any
+    // (PIXELS holds the rest); false when it cannot (the caller reads it
+    // instead).
+    bool present(uint32_t* pixels, int width, int height, int stride, const Vector<IntRect>& rects)
     {
         if (!presenter || presentImage == EGL_NO_IMAGE_KHR || !color)
             return false;
@@ -530,19 +612,33 @@ public:
         uint32_t after = layout;
         auto lock = [](void* display) { eglLockVulkanQueueANGLE(static_cast<EGLDisplay>(display)); };
         auto unlock = [](void* display) { eglUnlockVulkanQueueANGLE(static_cast<EGLDisplay>(display)); };
-        bool copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, std::min(width, size.width()), std::min(height, size.height()), stride, lock, unlock, eglDisplay);
+        width = std::min(width, size.width());
+        height = std::min(height, size.height());
+        Vector<int, 128> rectangles;
+        for (auto rect : rects) {
+            rect.intersect(IntRect(0, 0, width, height));
+            if (!rect.isEmpty())
+                rectangles.appendList({ rect.x(), rect.y(), rect.width(), rect.height() });
+        }
+        int copied = mlxVulkanPresenterCopy(presenter, layout, &after, pixels, width, height, stride, rectangles.span().data(), static_cast<int>(rectangles.size() / 4), lock, unlock, eglDisplay);
         auto t2 = MonotonicTime::now();
         GLenum acquired = after;
         glAcquireTexturesANGLE(1, &color, &acquired);
+        if (copied < 0)
+            mlxGiveUpGPU("its device was lost, or did not end the copy of a frame");
         if (trace)
             fprintf(stderr, "compositor present: release %.1f copy %.1f acquire %.1f ms\n", (t1 - t0).milliseconds(), (t2 - t1).milliseconds(), (MonotonicTime::now() - t2).milliseconds());
-        return copied;
+        return copied > 0;
     }
 
     ~GPUCompositor()
     {
-        if (!context->makeContextCurrent())
+        // (A lost context lets go of nothing: its objects went with the
+        // device.)
+        if (!context->makeContextCurrent() || mlxTakeGLError() == GL_CONTEXT_LOST_KHR) {
+            mlxVulkanPresenterAbandon(presenter);
             return;
+        }
         textureMapper = nullptr;
         deleteTarget();
         if (presenter)
@@ -700,7 +796,9 @@ public:
             return false;
         auto& read = reads[firstRead];
         GLenum status = glClientWaitSync(read.fence, wait ? GL_SYNC_FLUSH_COMMANDS_BIT : 0, wait ? 1000000000 : 0);
-        if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED && !(wait && status == GL_WAIT_FAILED))
+        // (A wait that fails, on a lost context, is never followed by one
+        // that does not: the read is taken, with no pixels.)
+        if (status != GL_ALREADY_SIGNALED && status != GL_CONDITION_SATISFIED && status != GL_WAIT_FAILED)
             return false;
         glDeleteSync(read.fence);
         read.fence = nullptr;
@@ -741,36 +839,59 @@ public:
     // framebuffer's own order, and swapped here: ANGLE's Vulkan backend
     // converts a BGRA read on the GPU, which on lavapipe took 10 ms of a
     // 300x300 read, the swap a fraction of one.)
-    void read(const IntRect& wanted, uint32_t* pixels, int stride)
+    // The rows read stay in `rows` (readRows) until they are put where
+    // they go; false when they are not to be shown (holds).
+    bool readRows(const IntRect& wanted)
     {
         IntRect rect = intersection(wanted, IntRect({ }, size));
+        rows.shrink(0);
         if (rect.isEmpty() || !framebuffer)
-            return;
+            return holds();
         glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
         size_t width = rect.width();
         rows.resize(width * rect.height());
         glPixelStorei(GL_PACK_ALIGNMENT, 4);
         glReadPixels(rect.x(), rect.y(), rect.width(), rect.height(), GL_RGBA, GL_UNSIGNED_BYTE, rows.mutableSpan().data());
-        copySwapped(rows.span().data(), rect, pixels, stride);
+        return holds();
+    }
+
+    void putRows(const IntRect& wanted, uint32_t* pixels, int stride) const
+    {
+        if (!rows.isEmpty())
+            copySwapped(rows.span().data(), intersection(wanted, IntRect({ }, size)), pixels, stride);
+    }
+
+    bool read(const IntRect& wanted, uint32_t* pixels, int stride)
+    {
+        if (!readRows(wanted))
+            return false;
+        putRows(wanted, pixels, stride);
+        return true;
     }
 };
 
 // ---------------------------------------------------------------------------
 // The host
 
+// The layer above the page's: the view's.
+static Ref<CoordinatedPlatformLayer> makeRootLayer()
+{
+    Ref layer = CoordinatedPlatformLayer::create();
+    // (Damage propagated: each frame composes only what changed.)
+    layer->setDamagePropagationEnabled(true);
+    Locker locker { layer->lock() };
+    layer->setAnchorPoint(FloatPoint3D(0, 0, 0));
+    return layer;
+}
+
 MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
     : m_page(page)
     , m_mode(mode)
-    , m_rootLayer(CoordinatedPlatformLayer::create())
+    , m_rootLayer(makeRootLayer())
     , m_paintingEngine(SkiaPaintingEngine::create(nullptr))
+    , m_darkPage(std::make_unique<MlxDarkPage>())
     , m_alive(std::make_shared<std::atomic<bool>>(true))
 {
-    // (Damage propagated: each frame composes only what changed.)
-    m_rootLayer->setDamagePropagationEnabled(true);
-    {
-        Locker locker { m_rootLayer->lock() };
-        m_rootLayer->setAnchorPoint(FloatPoint3D(0, 0, 0));
-    }
     // On the GPU: the compositor's thread (in both modes) owns its GL
     // context; without one, the CPU's compositor.
     bool gpu = gpuCompositingWanted(m_compositingReason);
@@ -788,9 +909,15 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
         m_presentsDirectly = m_onGPU && m_mode == Mode::Threaded && m_gpu->presenter;
         m_asynchronousReads = m_onGPU && m_mode == Mode::Threaded && m_gpu->asynchronous && !m_presentsDirectly;
         if (!m_onGPU)
-            m_compositingReason = "no GL context on ANGLE's display"_s;
+            gpuCompositingWanted(m_compositingReason);
         if (!m_onGPU && m_mode == Mode::Synchronous)
             m_compositorQueue = nullptr;
+    }
+    // Else the card without its graphics, when there is one: the first
+    // frame opens it.
+    if (!m_onGPU && s_gpuCompositingAllowed.load()) {
+        m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
+        m_mayComposeOnCard = !!m_card;
     }
     // (On the GPU the tiles are painted there too, by Ganesh over ANGLE's
     // GLES, unless MLX_PAINTING=cpu: the painting engine has the main
@@ -804,7 +931,7 @@ MlxLayerTreeHost::MlxLayerTreeHost(Page& page, Mode mode)
             fprintf(stderr, "compositor's tiles painted on the %s\n", onGPU ? "GPU" : "CPU");
     }
     if (getenv("MLX_TRACE_COMPOSITOR"))
-        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : "CPU", m_compositingReason.utf8().data());
+        fprintf(stderr, "compositor on the %s: %s\n", m_onGPU ? "GPU" : m_mayComposeOnCard ? "CPU, or the card without graphics if that opens" : "CPU", m_compositingReason.utf8().data());
     if (m_onGPU) {
         m_globalDamage = std::make_shared<Damage>(IntSize(1, 1));
         m_rootLayer->setDamageInGlobalCoordinateSpace(m_globalDamage);
@@ -857,7 +984,9 @@ void MlxLayerTreeHost::invalidate()
         m_rootLayer->invalidateTarget();
         for (auto& layer : std::exchange(m_committedLayers, { }))
             layer->invalidateTarget();
+        mlxForgetFilterResults();
         m_gpu = nullptr;
+        m_card = nullptr;
     };
     if (m_compositorQueue)
         m_compositorQueue->dispatchSync(WTF::move(letGo));
@@ -870,6 +999,7 @@ void MlxLayerTreeHost::invalidate()
     }
     for (auto& layer : layers)
         layer->invalidateClient();
+    m_backdrops.clear();
     {
         Locker locker { m_pendingLayersLock };
         m_pendingLayers = { };
@@ -893,6 +1023,9 @@ void MlxLayerTreeHost::attachLayer(CoordinatedPlatformLayer& layer)
         m_layers.add(layer);
     }
     m_didChangeLayers = true;
+    // (A layer that is not its owner's own is the one behind it.)
+    if (auto& front = layer.owner()->coordinatedPlatformLayer(); &front != &layer)
+        m_backdrops.set(front.id(), Ref { layer });
 }
 
 void MlxLayerTreeHost::detachLayer(CoordinatedPlatformLayer& layer)
@@ -903,12 +1036,18 @@ void MlxLayerTreeHost::detachLayer(CoordinatedPlatformLayer& layer)
     }
     m_layersToRemove.add(layer);
     m_didChangeLayers = true;
+    m_darkPage->forget(layer.id());
+    // What was behind it goes too: it would stay among the layers for good,
+    // its owner freed. (One let go by itself is not its owner's any more.)
+    if (auto backdrop = m_backdrops.take(layer.id()))
+        backdrop->setOwner(nullptr);
 }
 
 Ref<CoordinatedImageBackingStore> MlxLayerTreeHost::imageBackingStore(Ref<NativeImage>&& image)
 {
     auto identifier = image->uniqueID();
     return m_imageBackingStores.ensure(identifier, [&] {
+        MlxDarkCompositedImages following(m_forcedDark);
         return CoordinatedImageBackingStore::create(WTF::move(image));
     }).iterator->value;
 }
@@ -940,8 +1079,23 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
             return;
     }
     Locker locker { m_stateLock };
-    m_reasons.add(reason);
+    addReasonLocked(reason, MonotonicTime::now());
     scheduleFrameLocked();
+}
+
+// A frame wanted for REASON since ASKED.
+void MlxLayerTreeHost::addReasonLocked(CompositionReason reason, MonotonicTime asked)
+{
+    if (m_reasons.isEmpty())
+        m_asked = asked;
+    m_reasons.add(reason);
+}
+
+// The rendering update's frame waits for its tiles, from now on.
+void MlxLayerTreeHost::waitForTilesLocked()
+{
+    if (!std::exchange(m_waitingForTiles, true))
+        m_waitingForTilesSince = MonotonicTime::now();
 }
 
 RunLoop* MlxLayerTreeHost::compositingRunLoop() const
@@ -956,6 +1110,7 @@ void MlxLayerTreeHost::didPaintTile()
     Locker locker { m_stateLock };
     if (!std::exchange(m_waitingForTiles, false))
         return;
+    m_waitedForTiles += MonotonicTime::now() - m_waitingForTilesSince;
     scheduleFrameLocked();
 }
 
@@ -1030,15 +1185,27 @@ void MlxLayerTreeHost::setSize(const IntSize& size)
 
 void MlxLayerTreeHost::setVisible(bool visible)
 {
-    if (m_visible.exchange(visible) == visible || !visible)
+    if (m_visible.exchange(visible) == visible)
         return;
-    // (Shown again: the whole frame composed afresh.)
-    {
-        Locker locker { m_frameLock };
-        m_frameValid = false;
+    if (!visible) {
+        // (No frame is made until it is shown again: the target and the
+        // filters' results let go, between two frames.)
+        if (m_compositorQueue) {
+            m_compositorQueue->dispatch([this, alive = m_alive] {
+                if (!alive->load())
+                    return;
+                m_target = { };
+                mlxForgetFilterResults();
+            });
+        }
+        return;
     }
+    // (Shown again: the whole frame composed afresh.)
+    wantWholeFrame();
     Locker locker { m_stateLock };
-    m_reasons.add(CompositionReason::RenderingUpdate);
+    addReasonLocked(CompositionReason::RenderingUpdate, MonotonicTime::now());
+    // (What was wanted while nothing was shown waited for that.)
+    m_asked = MonotonicTime::now();
     scheduleFrameLocked();
 }
 
@@ -1046,13 +1213,33 @@ void MlxLayerTreeHost::setForcedDark(bool dark)
 {
     if (m_forcedDark.exchange(dark) == dark)
         return;
+    {
+        Locker locker { m_layersLock };
+        m_darkPage->clear(m_layers);
+    }
     // (Every layer's contents painted again, in the new colours.)
     if (RefPtr page = m_page.get()) {
+        MlxDarkPage::dressScrollbars(*page, dark);
         page->forceRepaintAllFrames();
         page->scheduleRenderingUpdate({ });
     }
+    wantWholeFrame();
+}
+
+void MlxLayerTreeHost::setGround(uint32_t ground)
+{
+    if (m_ground.exchange(ground) != ground)
+        wantWholeFrame();
+}
+
+// The next frame painted whole, whatever one is painted now, and no frame
+// taken before it (read back asynchronously: the last one still is).
+void MlxLayerTreeHost::wantWholeFrame()
+{
     Locker locker { m_frameLock };
     m_frameValid = false;
+    if (!m_asynchronousReads)
+        m_frameReadable = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1061,7 +1248,8 @@ void MlxLayerTreeHost::setForcedDark(bool dark)
 void MlxLayerTreeHost::triggerRenderingUpdate()
 {
     if (m_isWaitingForRenderer) {
-        m_scheduledWhileWaitingForRenderer = true;
+        if (!std::exchange(m_scheduledWhileWaitingForRenderer, true))
+            m_updateWanted = MonotonicTime::now();
         return;
     }
     updateRendering();
@@ -1073,13 +1261,32 @@ void MlxLayerTreeHost::updateRendering()
     if (!page || m_invalidated || m_isUpdatingRendering)
         return;
     SetForScope updating(m_isUpdatingRendering, true);
+    if (!m_updateWanted)
+        m_updateWanted = MonotonicTime::now();
     mainThreadScrollingTree();
+    if (m_forcedDark.load())
+        MlxDarkPage::dressScrollbars(*page, true);
     page->updateRendering();
     if (m_overlayCompositingLayer) {
         FloatRect visible { { }, FloatSize(m_size) };
         m_overlayCompositingLayer->flushCompositingState(visible);
     }
+    if (m_forcedDark.load()) {
+        // (Scrollbars that this update made: dark with the next.)
+        if (MlxDarkPage::dressScrollbars(*page, true))
+            page->scheduleRenderingUpdate({ });
+        m_darkPage->willRecord(*page);
+    }
     page->finalizeRenderingUpdate({ FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions });
+    if (m_forcedDark.load()) {
+        bool again;
+        {
+            Locker locker { m_layersLock };
+            again = m_darkPage->didFlush(*page, m_layers);
+        }
+        if (again)
+            page->scheduleRenderingUpdate({ });
+    }
     if (m_pendingResize) {
         Locker locker { m_rootLayer->lock() };
         m_rootLayer->setSize(FloatSize(m_size));
@@ -1089,6 +1296,7 @@ void MlxLayerTreeHost::updateRendering()
         requestCompositionForRenderingUpdate();
     m_compositionRequired = false;
     m_pendingResize = false;
+    m_updateWanted = { };
     page->didUpdateRendering();
     // (Images no layer shows any more let go.)
     m_imageBackingStores.removeIf([](auto& entry) {
@@ -1125,15 +1333,15 @@ void MlxLayerTreeHost::requestCompositionForRenderingUpdate()
 {
     if (m_mode == Mode::Synchronous) {
         Locker locker { m_stateLock };
-        m_reasons.add(CompositionReason::RenderingUpdate);
+        addReasonLocked(CompositionReason::RenderingUpdate, m_updateWanted);
         return;
     }
     m_isWaitingForRenderer = true;
     Locker locker { m_stateLock };
-    m_reasons.add(CompositionReason::RenderingUpdate);
+    addReasonLocked(CompositionReason::RenderingUpdate, m_updateWanted);
     m_notifyRenderingUpdate = true;
     if (m_pendingTiles.load())
-        m_waitingForTiles = true;
+        waitForTilesLocked();
     // (Composed at once, as WebKit2's ThreadedCompositor composes a
     // rendering update when it is committed: left to the clock's next tick,
     // an update and its frame took two ticks at least, and a page changing
@@ -1226,23 +1434,15 @@ void MlxLayerTreeHost::flushCompositingState(const OptionSet<CompositionReason>&
     }
     for (auto& layer : withTiles)
         layer->processPendingBackingStoreTileUpdates();
-    if (m_onGPU)
-        darkenSolidColors();
 }
 
-// CoordinatedPlatformLayer's contents colour (m_contentsColor, which WebKit
-// keeps to itself and hands only to the layer's targets), read through a
-// pointer to the member taken where C++ lets a private member be named:
-// an explicit instantiation's arguments.
+// What WebKit's compositing layers keep to themselves, read through a
+// pointer to the member taken where C++ lets a private member be named: an
+// explicit instantiation's arguments.
 template<typename Tag, typename Tag::Type member>
 struct MlxPrivateMember {
     friend typename Tag::Type mlxPrivateMember(Tag) { return member; }
 };
-struct MlxContentsColor {
-    using Type = Color CoordinatedPlatformLayer::*;
-    friend Type mlxPrivateMember(MlxContentsColor);
-};
-template struct MlxPrivateMember<MlxContentsColor, &CoordinatedPlatformLayer::m_contentsColor>;
 
 // A mask layer's image on the CPU. SkiaCompositingLayer::maskImage()
 // paints the mask into a Ganesh surface of the shared display's
@@ -1301,34 +1501,6 @@ static void mlxPrepareRasterMasks(SkiaCompositingLayer& layer)
         mlxPrepareRasterMasks(child.get());
 }
 
-// Forced dark on the GPU: a layer's solid colour (RenderLayerBacking's
-// directly composited background), which the CPU's compositor draws through
-// MlxDarkModeCanvas, is given to its TextureMapperLayer darkened (after
-// each flush, which gives it the page's colour when that changes). Its
-// tiles and images were darkened when they were recorded.
-void MlxLayerTreeHost::darkenSolidColors()
-{
-    bool dark = m_forcedDark.load();
-    auto darken = [dark](CoordinatedPlatformLayer& layer) {
-        Color color;
-        {
-            Locker locker { layer.lock() };
-            color = layer.*mlxPrivateMember(MlxContentsColor { });
-        }
-        if (!color.isValid())
-            return;
-        if (dark) {
-            auto [r, g, b, a] = color.toColorTypeLossy<SRGBA<float>>().resolved();
-            auto darkened = mlxForcedDarkColor(SkColor4f { r, g, b, a });
-            color = Color(SRGBA<float> { darkened.fR, darkened.fG, darkened.fB, darkened.fA });
-        }
-        layer.ensureTarget().setSolidColor(color);
-    };
-    darken(m_rootLayer);
-    for (auto& layer : m_committedLayers)
-        darken(layer);
-}
-
 // A frame on the GPU (ThreadedCompositor::paintToTextureMapper): the
 // animations applied, the damage collected, and only what it covers
 // cleared (the page's white) and composed when the framebuffer holds the
@@ -1365,7 +1537,7 @@ bool MlxLayerTreeHost::paintFrameOnGPU(const IntSize& size, std::optional<Damage
     if (changed)
         textureMapper.beginClip(TransformationMatrix(), *changed);
     if (!cleared.isEmpty()) {
-        auto background = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite) : SkColors::kWhite;
+        auto background = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite) : SkColor4f::FromColor(m_ground.load());
         glScissor(cleared.x(), cleared.y(), cleared.width(), cleared.height());
         glClearColor(background.fR, background.fG, background.fB, 1);
         glClearStencil(0);
@@ -1390,16 +1562,135 @@ bool MlxLayerTreeHost::paintFrameOnGPU(const IntSize& size, std::optional<Damage
 // registers): a whole image at whole pixels is a sprite, rows copied or
 // blended (SkSpriteBlitter, the port's row blends: SkiaRoutinesMlx.cpp).
 // What shows is the same.
-class MlxCompositingCanvas final : public SkNWayCanvas {
+//
+// A frame's first drawing is the fill of all that it paints (paint(): the
+// damage is complete by then; nothing is drawn when there is none):
+// WILLPAINT is told of it before, the region in the target's pixels, null
+// for the whole.
+//
+// On the CPU that fill waits: the page's tiles, opaque sprites, mostly
+// follow and cover all of it, so what they cover is not filled first. The
+// rest of it (M_REST) is filled before anything else is drawn, whatever it
+// is (each onDraw… here, and a layer's begin), and at the end: what is
+// drawn over the fill finds it.
+class MlxCompositingCanvas final : public SkCanvasVirtualEnforcer<SkNWayCanvas> {
+    using Base = SkCanvasVirtualEnforcer<SkNWayCanvas>;
 public:
-    explicit MlxCompositingCanvas(SkCanvas& target)
-        : SkNWayCanvas(target.imageInfo().width(), target.imageInfo().height())
+    MlxCompositingCanvas(SkCanvas& target, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+        : Base(target.imageInfo().width(), target.imageInfo().height())
+        , m_willPaint(willPaint)
     {
         addCanvas(&target);
         setMatrix(target.getLocalToDevice());
     }
 
+    ~MlxCompositingCanvas() override { fillRest(); }
+
 private:
+    // The frame's first drawing, REGION (null: all of it) filled with
+    // PAINT; whether the fill waits.
+    bool begin(const SkRegion* region, const SkPaint& paint)
+    {
+        if (std::exchange(m_begun, true))
+            return false;
+        if (m_willPaint)
+            m_willPaint(region);
+        // (Pixels set to one colour, by a canvas of their own later, when
+        // this one's clip and matrix are others.)
+        auto& target = *fList[0];
+        auto frame = SkIRect::MakeSize(target.getBaseLayerSize());
+        SkPixmap pixels;
+        if (paint.asBlendMode() != SkBlendMode::kSrc || paint.getStyle() != SkPaint::kFill_Style || paint.getShader() || paint.getMaskFilter() || paint.getPathEffect() || paint.getImageFilter())
+            return false;
+        if ((region && !getTotalMatrix().isIdentity()) || !target.isClipRect() || target.getDeviceClipBounds() != frame || !target.peekPixels(&pixels))
+            return false;
+        m_ground = SkCanvas::MakeRasterDirect(pixels.info(), pixels.writable_addr(), pixels.rowBytes());
+        if (!m_ground)
+            return false;
+        m_fill = paint;
+        m_rest.setRect(frame);
+        if (region)
+            m_rest.op(*region, SkRegion::kIntersect_Op);
+        return true;
+    }
+
+    void fillRest()
+    {
+        if (m_rest.isEmpty())
+            return;
+        m_ground->drawRegion(m_rest, m_fill);
+        m_rest.setEmpty();
+    }
+
+    // Before IMAGE's part SOURCE is drawn on TARGET with PAINT, a sprite
+    // that its clip leaves whole pixels of: they need no fill when each is
+    // set whatever was there.
+    void willDrawSprite(SkCanvas& target, const SkImage& image, const SkRect& source, const SkPaint& paint)
+    {
+        if (m_rest.isEmpty() || target.isClipEmpty())
+            return;
+        auto mode = paint.asBlendMode();
+        bool sets = image.isOpaque() && image.peekPixels(nullptr) && SkRect::Make(image.bounds()).contains(source)
+            && paint.getAlphaf() == 1 && !paint.getColorFilter() && !paint.getImageFilter() && (mode == SkBlendMode::kSrcOver || mode == SkBlendMode::kSrc);
+        if (sets && target.isClipRect())
+            m_rest.op(target.getDeviceClipBounds(), SkRegion::kDifference_Op);
+        else
+            fillRest();
+    }
+
+    void onDrawPaint(const SkPaint& paint) override
+    {
+        if (begin(nullptr, paint))
+            return;
+        fillRest();
+        SkNWayCanvas::onDrawPaint(paint);
+    }
+
+    void onDrawRegion(const SkRegion& region, const SkPaint& paint) override
+    {
+        if (begin(&region, paint))
+            return;
+        fillRest();
+        SkNWayCanvas::onDrawRegion(region, paint);
+    }
+
+    // (A region of one rectangle is drawn as that.)
+    void onDrawRect(const SkRect& rect, const SkPaint& paint) override
+    {
+        if (!m_begun) {
+            SkRegion region(rect.roundOut());
+            if (begin(&region, paint))
+                return;
+        }
+        fillRest();
+        SkNWayCanvas::onDrawRect(rect, paint);
+    }
+
+    SaveLayerStrategy getSaveLayerStrategy(const SaveLayerRec& layer) override { fillRest(); return SkNWayCanvas::getSaveLayerStrategy(layer); }
+    bool onDoSaveBehind(const SkRect* bounds) override { fillRest(); return SkNWayCanvas::onDoSaveBehind(bounds); }
+    void onDrawBehind(const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawBehind(paint); }
+    void onDrawPoints(PointMode mode, size_t count, const SkPoint points[], const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPoints(mode, count, points, paint); }
+    void onDrawOval(const SkRect& rect, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawOval(rect, paint); }
+    void onDrawArc(const SkRect& rect, SkScalar start, SkScalar sweep, bool center, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawArc(rect, start, sweep, center, paint); }
+    void onDrawRRect(const SkRRect& rect, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawRRect(rect, paint); }
+    void onDrawDRRect(const SkRRect& outer, const SkRRect& inner, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawDRRect(outer, inner, paint); }
+    void onDrawPath(const SkPath& path, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPath(path, paint); }
+    void onDrawGlyphRunList(const sktext::GlyphRunList& list, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawGlyphRunList(list, paint); }
+    void onDrawTextBlob(const SkTextBlob* blob, SkScalar x, SkScalar y, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawTextBlob(blob, x, y, paint); }
+    void onDrawSlug(const sktext::gpu::Slug* slug, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawSlug(slug, paint); }
+    void onDrawPatch(const SkPoint cubics[12], const SkColor colors[4], const SkPoint texCoords[4], SkBlendMode mode, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawPatch(cubics, colors, texCoords, mode, paint); }
+    void onDrawVerticesObject(const SkVertices* vertices, SkBlendMode mode, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawVerticesObject(vertices, mode, paint); }
+    void onDrawMesh(const SkMesh& mesh, sk_sp<SkBlender> blender, const SkPaint& paint) override { fillRest(); SkNWayCanvas::onDrawMesh(mesh, WTF::move(blender), paint); }
+    void onDrawShadowRec(const SkPath& path, const SkDrawShadowRec& shadow) override { fillRest(); SkNWayCanvas::onDrawShadowRec(path, shadow); }
+    void onDrawEdgeAAQuad(const SkRect& rect, const SkPoint clip[4], QuadAAFlags edges, const SkColor4f& color, SkBlendMode mode) override { fillRest(); SkNWayCanvas::onDrawEdgeAAQuad(rect, clip, edges, color, mode); }
+    void onDrawImage2(const SkImage* image, SkScalar x, SkScalar y, const SkSamplingOptions& sampling, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawImage2(image, x, y, sampling, paint); }
+    void onDrawImageLattice2(const SkImage* image, const Lattice& lattice, const SkRect& destination, SkFilterMode filter, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawImageLattice2(image, lattice, destination, filter, paint); }
+    void onDrawAtlas2(const SkImage* image, const SkRSXform transforms[], const SkRect sources[], const SkColor colors[], int count, SkBlendMode mode, const SkSamplingOptions& sampling, const SkRect* cull, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawAtlas2(image, transforms, sources, colors, count, mode, sampling, cull, paint); }
+    void onDrawPicture(const SkPicture* picture, const SkMatrix* matrix, const SkPaint* paint) override { fillRest(); SkNWayCanvas::onDrawPicture(picture, matrix, paint); }
+    void onDrawDrawable(SkDrawable* drawable, const SkMatrix* matrix) override { fillRest(); SkNWayCanvas::onDrawDrawable(drawable, matrix); }
+    // (Nothing painted.)
+    void onDrawAnnotation(const SkRect& rect, const char key[], SkData* value) override { SkNWayCanvas::onDrawAnnotation(rect, key, value); }
+
     static bool whole(const SkRect& rect)
     {
         return rect.fLeft == std::floor(rect.fLeft) && rect.fTop == std::floor(rect.fTop) && rect.fRight == std::floor(rect.fRight) && rect.fBottom == std::floor(rect.fBottom);
@@ -1422,6 +1713,7 @@ private:
             if (preView)
                 target->concat(*preView);
             target->clipRect(destination);
+            willDrawSprite(*target, *image, source, paint);
             target->drawImage(image, destination.fLeft - source.fLeft, destination.fTop - source.fTop, SkSamplingOptions(), &paint);
         }
     }
@@ -1429,6 +1721,7 @@ private:
     void onDrawImageRect2(const SkImage* image, const SkRect& source, const SkRect& destination, const SkSamplingOptions& sampling, const SkPaint* paint, SrcRectConstraint constraint) override
     {
         if (!image || !asSprite(getTotalMatrix(), source, destination) || (paint && (paint->getMaskFilter() || paint->getShader()))) {
+            fillRest();
             SkNWayCanvas::onDrawImageRect2(image, source, destination, sampling, paint, constraint);
             return;
         }
@@ -1443,6 +1736,7 @@ private:
         for (int i = 0; i < count; ++i)
             clipped |= set[i].fHasClip;
         if (clipped || (paint && (paint->getMaskFilter() || paint->getShader()))) {
+            fillRest();
             SkNWayCanvas::onDrawEdgeAAImageSet2(set, count, clips, preViewMatrices, sampling, paint, constraint);
             return;
         }
@@ -1453,6 +1747,7 @@ private:
             if (preView)
                 matrix.preConcat(*preView);
             if (!entry.fImage || !asSprite(matrix, entry.fSrcRect, entry.fDstRect)) {
+                fillRest();
                 SkNWayCanvas::onDrawEdgeAAImageSet2(&entry, 1, nullptr, preViewMatrices, sampling, paint, constraint);
                 continue;
             }
@@ -1462,50 +1757,186 @@ private:
             drawPart(entry.fImage.get(), preView, entry.fSrcRect, entry.fDstRect, plain);
         }
     }
+
+    const Function<void(const SkRegion*)>& m_willPaint;
+    bool m_begun { false };
+    // The frame's fill that waits: where, how, and the canvas for it.
+    SkRegion m_rest;
+    SkPaint m_fill;
+    std::unique_ptr<SkCanvas> m_ground;
 };
 
-bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid)
+bool MlxLayerTreeHost::paintFrame(SkCanvas& frameCanvas, std::optional<Damage>& frameDamage, bool targetValid, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
 {
-    MlxCompositingCanvas canvas(frameCanvas);
+    mlxBeginFilterFrame();
+    MlxCompositingCanvas canvas(frameCanvas, willPaint);
+    return paintLayers(canvas, frameDamage, targetValid);
+}
+
+bool MlxLayerTreeHost::paintFrameOnCard(SkCanvas& frameCanvas, uint32_t* pixels, bool pages, const uint32_t* last, std::optional<Damage>& frameDamage, NOESCAPE const Function<void(const SkRegion*)>& willPaint)
+{
+    mlxBeginFilterFrame();
+    auto size = frameCanvas.getBaseLayerSize();
+    bool running = paintLayers(m_card->begin(IntSize(size.width(), size.height())), frameDamage, last);
+    m_card->finish(pixels, pages, last, willPaint, [&](const SkPicture& picture) {
+        MlxCompositingCanvas canvas(frameCanvas, willPaint);
+        picture.playback(&canvas);
+    });
+    return running;
+}
+
+bool MlxLayerTreeHost::paintLayers(SkCanvas& canvas, std::optional<Damage>& frameDamage, bool targetValid)
+{
     auto& root = m_rootLayer->ensureSkiaTarget();
     root.setTransform({ });
     mlxPrepareRasterMasks(root);
     std::optional<Damage> prior;
     if (targetValid)
         prior = Damage(IntSize(canvas.getBaseLayerSize().width(), canvas.getBaseLayerSize().height()));
-    if (m_forcedDark.load()) {
-        // Forced dark: the layers' contents were painted dark as they were
-        // recorded (SkiaPaintingEngineMlx.cpp); what the compositor fills
-        // itself, the canvas and a layer's solid colour (RenderLayerBacking's
-        // directly composited background), goes through the same filter
-        // here. Tiles and images are drawn as images: as they are.
-        MlxDarkModeCanvas dark(canvas);
-        return root.paint(dark, frameDamage, prior, SK_ColorWHITE);
-    }
+    // (Forced dark: the layers' contents were painted dark as they were
+    // recorded (SkiaPaintingEngineMlx.cpp), and a layer of one colour got it
+    // dark (MlxDarkPage::didFlush): what is left is the canvas under them.)
+    SkColor ground = m_forcedDark.load() ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : m_ground.load();
     canvas.save();
-    bool running = root.paint(canvas, frameDamage, prior, SK_ColorWHITE);
+    bool running = root.paint(canvas, frameDamage, prior, ground);
     canvas.restore();
     return running;
+}
+
+MlxLayerTreeHost::Frame MlxLayerTreeHost::Frame::ofSize(const IntSize& size)
+{
+    return { MlxFramePixels(static_cast<size_t>(size.width()) * size.height()), size };
+}
+
+// The frame to be painted: its SIZE, and whether it may paint only what
+// changed since the last one. (A whole frame wanted from here on is the
+// next one.)
+bool MlxLayerTreeHost::beginFrame(IntSize& size)
+{
+    bool valid;
+    {
+        Locker locker { m_frameLock };
+        size = m_size;
+        valid = std::exchange(m_frameValid, true);
+    }
+    if (size.isEmpty()) {
+        Locker root { m_rootLayer->lock() };
+        size = IntSize(m_rootLayer->size());
+    }
+    if (size.isEmpty()) {
+        Locker locker { m_frameLock };
+        m_frame = { };
+        m_target = { };
+        m_frameValid = false;
+        m_frameReadable = false;
+    }
+    return valid && m_frame.size == size;
+}
+
+// A frame of SIZE painted into the target, only its damage when the last
+// one is VALID; false when it painted nothing (the last frame is this one
+// too).
+bool MlxLayerTreeHost::paintTarget(const IntSize& size, bool valid, std::optional<Damage>& damage, bool& running)
+{
+    if (m_target.size != size) {
+        m_target = Frame::ofSize(size);
+        m_targetStale.setRect(SkIRect::MakeWH(size.width(), size.height()));
+    }
+    auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
+    auto surface = SkSurfaces::WrapPixels(info, m_target.pixels.mutableSpan().data(), static_cast<size_t>(size.width()) * 4);
+    if (!surface) {
+        Locker locker { m_frameLock };
+        m_frameValid = false;
+        return false;
+    }
+    bool painted = false;
+    Function<void(const SkRegion*)> willPaint = [&](const SkRegion* region) {
+        painted = true;
+        completeTarget(region);
+    };
+    if (m_card && m_card->ready())
+        running = paintFrameOnCard(*surface->getCanvas(), m_target.pixels.mutableSpan().data(), true, valid ? m_frame.pixels.span().data() : nullptr, damage, willPaint);
+    else
+        running = paintFrame(*surface->getCanvas(), damage, valid, willPaint);
+    return painted;
+}
+
+// PAINTED (null: all of it) is painted next into the target: what else in
+// it is not the last frame's is copied from there, and once this frame is
+// handed over the pixels that were the last one's lack what was painted.
+void MlxLayerTreeHost::completeTarget(const SkRegion* painted)
+{
+    SkRegion whole(SkIRect::MakeWH(m_target.size.width(), m_target.size.height()));
+    if (painted) {
+        m_targetStale.op(*painted, SkRegion::kDifference_Op);
+        size_t width = m_target.size.width();
+        for (SkRegion::Iterator each(m_targetStale); !each.done(); each.next()) {
+            const auto& rect = each.rect();
+            for (int y = rect.fTop; y < rect.fBottom; ++y)
+                memcpy(m_target.pixels.mutableSpan().data() + y * width + rect.fLeft, m_frame.pixels.span().data() + y * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
+        }
+        whole.op(*painted, SkRegion::kIntersect_Op);
+    }
+    m_targetStale = whole;
+}
+
+template<typename Rects>
+void MlxLayerTreeHost::addDamageLocked(const Rects& rects)
+{
+    for (const auto& rect : rects) {
+        if (m_frameDamage.size() >= 32) {
+            m_frameDamageFull = true;
+            break;
+        }
+        if (!rect.isEmpty())
+            m_frameDamage.append(rect);
+    }
+}
+
+// The frame painted made the last one by FINISH, under the lock, its
+// DAMAGE (none: all of it) added to what the embedder has not taken yet.
+// (Not to be taken when a whole one was wanted meanwhile: that one
+// follows.) How long the lock was waited for.
+Seconds MlxLayerTreeHost::handOver(const std::optional<Damage>& damage, NOESCAPE const Function<void()>& finish)
+{
+    auto asked = MonotonicTime::now();
+    Locker locker { m_frameLock };
+    Seconds waited = MonotonicTime::now() - asked;
+    finish();
+    if (damage)
+        addDamageLocked(*damage);
+    else
+        m_frameDamageFull = true;
+    if (m_frameValid) {
+        m_frameReadable = true;
+        m_newFrame = true;
+    }
+    m_hasFrame = true;
+    return waited;
 }
 
 void MlxLayerTreeHost::renderFrame()
 {
     OptionSet<CompositionReason> reasons;
     bool notify = false;
+    FrameRecord record;
     {
         Locker locker { m_stateLock };
         m_frameScheduled = false;
-        if (!m_visible.load() || m_invalidated)
+        if (!m_visible.load() || m_invalidated || m_gpuGone.load())
             return;
         reasons = std::exchange(m_reasons, { });
+        record.asked = m_asked;
         if (reasons.contains(CompositionReason::RenderingUpdate)) {
             if (m_pendingTiles.load()) {
                 // (Its tiles still painting: the update's frame waits.)
-                m_waitingForTiles = true;
+                waitForTilesLocked();
                 reasons.remove(CompositionReason::RenderingUpdate);
-                m_reasons.add(CompositionReason::RenderingUpdate);
-            } else
+                addReasonLocked(CompositionReason::RenderingUpdate, record.asked);
+            } else {
                 notify = std::exchange(m_notifyRenderingUpdate, false);
+                record.tiles = std::exchange(m_waitedForTiles, 0_s);
+            }
         }
         m_frameInProgress = true;
     }
@@ -1518,67 +1949,66 @@ void MlxLayerTreeHost::renderFrame()
         });
     }
     auto started = MonotonicTime::now();
-    flushCompositingState(reasons);
+    // (Given up since the last frame, by another page's compositor.)
+    if (m_onGPU && (mlxGPUGivenUp() || !m_gpu->context->makeContextCurrent()))
+        stopComposingOnGPU();
+    else
+        flushCompositingState(reasons);
     auto flushed = MonotonicTime::now();
 
     bool running = false;
+    bool handedOver = true;
     MonotonicTime locked;
     MonotonicTime composed;
-    if (m_asynchronousReads)
-        renderFrameOnGPU(running, locked, composed);
+    if (m_gpuGone.load()) {
+        handedOver = false;
+        locked = flushed;
+        composed = flushed;
+    } else if (m_asynchronousReads)
+        renderFrameOnGPU(running, locked, composed, record);
     else {
-        Locker locker { m_frameLock };
+        IntSize size;
+        bool valid = beginFrame(size);
         locked = MonotonicTime::now();
-        IntSize size = m_size;
-        if (size.isEmpty()) {
-            Locker root { m_rootLayer->lock() };
-            size = IntSize(m_rootLayer->size());
-        }
-        if (size != m_frameSize) {
-            m_frameSize = size;
-            m_framePixels = Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u);
-            m_frameValid = false;
-            m_frameReadable = false;
-        }
-        if (!size.isEmpty()) {
-            std::optional<Damage> damage = Damage(size);
-            bool valid = m_frameValid;
-            if (m_onGPU) {
-                // (What changed read back into the frame, all of it when it
-                // was not valid: in one read, the damage's bounds, since
-                // each read waits for the GPU.)
-                if (!paintFrameOnGPU(size, damage, valid, running))
-                    valid = false;
-                IntRect changed = valid && damage ? damage->bounds() : IntRect({ }, size);
-                composed = MonotonicTime::now();
-                // (Presented directly: the embedder's take of the frame
-                // copies it on the GPU into the window's buffer.)
+        std::optional<Damage> damage = Damage(size);
+        Function<void()> finish;
+        if (size.isEmpty())
+            handedOver = false;
+        else if (m_onGPU) {
+            // (What changed read back into the frame, all of it when it
+            // was not valid: in one read, the damage's bounds, since
+            // each read waits for the GPU. Presented directly: the
+            // embedder's take of the frame copies it on the GPU into
+            // the window's buffer.)
+            handedOver = paintFrameOnGPU(size, damage, valid, running);
+            IntRect changed = valid && damage ? damage->bounds() : IntRect({ }, size);
+            if (handedOver)
+                handedOver = m_presentsDirectly ? m_gpu->holds() : m_gpu->readRows(changed);
+            composed = MonotonicTime::now();
+            if (!handedOver)
+                stopComposingOnGPU();
+            finish = [this, size, changed] {
+                if (m_frame.size != size)
+                    m_frame = Frame::ofSize(size);
                 if (!m_presentsDirectly)
-                    m_gpu->read(changed, m_framePixels.mutableSpan().data(), size.width());
-            } else {
-                auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
-                auto surface = SkSurfaces::WrapPixels(info, m_framePixels.mutableSpan().data(), static_cast<size_t>(size.width()) * 4);
-                running = paintFrame(*surface->getCanvas(), damage, valid);
-            }
-            m_frameValid = true;
-            m_frameReadable = true;
-            if (!valid)
-                m_frameDamageFull = true;
-            else if (damage) {
-                for (const auto& rect : *damage) {
-                    if (m_frameDamage.size() >= 32) {
-                        m_frameDamageFull = true;
-                        break;
-                    }
-                    if (!rect.isEmpty())
-                        m_frameDamage.append(rect);
-                }
-            }
-            m_hasFrame = true;
+                    m_gpu->putRows(changed, m_frame.pixels.mutableSpan().data(), size.width());
+            };
+        } else {
+            handedOver = paintTarget(size, valid, damage, running);
+            finish = [&] {
+                std::swap(m_frame, m_target);
+            };
+        }
+        if (!valid)
+            damage = std::nullopt;
+        if (handedOver) {
+            record.painted(size, damage);
+            record.wait = handOver(damage, finish);
         }
     }
+    auto painted = MonotonicTime::now();
     m_animationsRunning = running;
-    if (m_onGPU && m_countsTextures.load() && MonotonicTime::now() - m_texturesCounted >= 500_ms) {
+    if (m_onGPU && !m_gpuGone.load() && m_countsTextures.load() && MonotonicTime::now() - m_texturesCounted >= 500_ms) {
         // (Texture names are handed out lowest first and reused: the
         // count ends after a run of names that are none.)
         m_texturesCounted = MonotonicTime::now();
@@ -1593,24 +2023,23 @@ void MlxLayerTreeHost::renderFrame()
         m_textures = count;
     }
     static bool traceFrames = getenv("MLX_TRACE_COMPOSITOR");
+    record.flush = flushed - started;
+    record.paint = painted - locked - record.wait;
+    record.wait += locked - flushed;
     if (traceFrames) {
-        auto painted = MonotonicTime::now();
         if (m_onGPU)
-            fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f)\n", (flushed - started).milliseconds(), (locked - flushed).milliseconds(), (painted - locked).milliseconds(), (painted - composed).milliseconds());
+            fprintf(stderr, "compositor frame (gpu) flush %.1f wait %.1f paint %.1f ms (read back %.1f), tiles %.1f ms, damage %dx%d\n", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), (painted - composed).milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
         else
-            fprintf(stderr, "compositor frame (cpu) flush %.1f wait %.1f paint %.1f ms\n", (flushed - started).milliseconds(), (locked - flushed).milliseconds(), (painted - locked).milliseconds());
+            fprintf(stderr, "compositor frame (%s) flush %.1f wait %.1f paint %.1f ms, tiles %.1f ms, damage %dx%d\n", m_card && m_card->composed() ? "card" : "cpu", record.flush.milliseconds(), record.wait.milliseconds(), record.paint.milliseconds(), record.tiles.milliseconds(), record.damage.width(), record.damage.height());
     }
-    countFrame();
-    if (!m_asynchronousReads) {
-        m_newFrame = true;
-        if (m_frameReady)
-            m_frameReady();
-    }
+    countFrame(WTF::move(record));
+    if (!m_asynchronousReads && handedOver && m_frameReady)
+        m_frameReady();
     {
         Locker locker { m_stateLock };
         m_frameInProgress = false;
         if (running)
-            m_reasons.add(CompositionReason::Animation);
+            addReasonLocked(CompositionReason::Animation, MonotonicTime::now());
         if (!m_reasons.isEmpty())
             scheduleFrameLocked();
     }
@@ -1628,34 +2057,30 @@ void MlxLayerTreeHost::renderFrame()
 // not hold the last frame), and the reads the GPU is done with taken into
 // the frame, each a frame ready; those still going taken the next frame,
 // or by a poll of the compositor thread every millisecond until they are.
-void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed)
+void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, MonotonicTime& composed, FrameRecord& record)
 {
     takeReads(false);
+    if (m_gpuGone.load()) {
+        locked = composed = MonotonicTime::now();
+        return;
+    }
     IntSize size;
-    bool valid;
-    {
+    bool valid = beginFrame(size);
+    if (size != m_frame.size) {
+        auto frame = Frame::ofSize(size);
         Locker locker { m_frameLock };
-        size = m_size;
-        if (size.isEmpty()) {
-            Locker root { m_rootLayer->lock() };
-            size = IntSize(m_rootLayer->size());
-        }
-        if (size != m_frameSize) {
-            m_frameSize = size;
-            m_framePixels = Vector<uint32_t>(FillWith { }, static_cast<size_t>(size.width()) * size.height(), 0u);
-            m_frameValid = false;
-            m_frameReadable = false;
-        }
-        valid = m_frameValid;
-        m_frameValid = true;
+        m_frame = WTF::move(frame);
+        m_frameReadable = false;
     }
     locked = MonotonicTime::now();
     composed = locked;
     if (size.isEmpty() || !m_gpu)
         return;
     std::optional<Damage> damage = Damage(size);
-    if (!paintFrameOnGPU(size, damage, valid, running))
-        valid = false;
+    if (!paintFrameOnGPU(size, damage, valid, running)) {
+        stopComposingOnGPU();
+        return;
+    }
     composed = MonotonicTime::now();
     bool full = !valid || !damage;
     Vector<IntRect> rects;
@@ -1670,12 +2095,23 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
         }
     }
     IntRect changed = full ? IntRect({ }, size) : damage->bounds();
+    record.painted(size, full ? std::nullopt : damage);
     // (Every buffer busy: the oldest read waited for.)
     if (m_gpu->readCount == GPUCompositor::maximumReads)
         takeReads(true);
-    m_gpu->startRead(changed, size, full, WTF::move(rects));
+    if (m_gpuGone.load())
+        return;
+    if (!m_gpu->startRead(changed, size, full, WTF::move(rects))) {
+        // (Not one of them done in all that time: what this frame changed
+        // is read with a later one, whole.)
+        Locker locker { m_frameLock };
+        m_frameValid = false;
+    } else if (!m_gpu->holds()) {
+        stopComposingOnGPU();
+        return;
+    }
     takeReads(false);
-    if (m_gpu->readsPending())
+    if (!m_gpuGone.load() && m_gpu->readsPending())
         scheduleReadPoll();
 }
 
@@ -1683,29 +2119,36 @@ void MlxLayerTreeHost::renderFrameOnGPU(bool& running, MonotonicTime& locked, Mo
 // waited for).
 void MlxLayerTreeHost::takeReads(bool wait)
 {
-    if (!m_gpu)
+    if (!m_gpu || m_gpuGone.load())
         return;
-    auto take = [this](const GPUCompositor::Read& read, const uint32_t* pixels) {
+    bool holds = true;
+    auto take = [&](const GPUCompositor::Read& read, const uint32_t* pixels) {
+        bool nothing = !pixels && !read.rect.isEmpty();
+        if (nothing)
+            holds = m_gpu->holds();
         Locker locker { m_frameLock };
-        if (read.frameSize != m_frameSize)
+        if (read.frameSize != m_frame.size)
             return;
+        if (nothing) {
+            // (No pixels came of it: the frame stays the last one, and
+            // the next is a whole one.)
+            m_frameValid = false;
+            return;
+        }
         if (pixels)
-            GPUCompositor::copySwapped(pixels, read.rect, m_framePixels.mutableSpan().data(), m_frameSize.width());
+            GPUCompositor::copySwapped(pixels, read.rect, m_frame.pixels.mutableSpan().data(), m_frame.size.width());
         if (read.full)
             m_frameDamageFull = true;
-        else {
-            for (const auto& rect : read.damage) {
-                if (m_frameDamage.size() >= 32) {
-                    m_frameDamageFull = true;
-                    break;
-                }
-                m_frameDamage.append(rect);
-            }
-        }
+        else
+            addDamageLocked(read.damage);
         m_frameReadable = true;
         m_hasFrame = true;
     };
     while (m_gpu->finishRead(std::exchange(wait, false), take)) {
+        if (!holds) {
+            stopComposingOnGPU();
+            return;
+        }
         m_newFrame = true;
         if (m_frameReady)
             m_frameReady();
@@ -1720,12 +2163,122 @@ void MlxLayerTreeHost::scheduleReadPoll()
         if (!alive->load())
             return;
         m_readPollScheduled = false;
-        if (!m_gpu || !m_gpu->context->makeContextCurrent())
+        if (!m_gpu || m_gpuGone.load())
             return;
+        if (!m_gpu->context->makeContextCurrent()) {
+            stopComposingOnGPU();
+            return;
+        }
         takeReads(false);
-        if (m_gpu->readsPending())
+        if (!m_gpuGone.load() && m_gpu->readsPending())
             scheduleReadPoll();
     });
+}
+
+// On the compositor's thread: no frame of the GPU's is shown from here on.
+// The last one stays, read back, until the CPU's first (presented directly
+// it is the window's alone: presentFrame).
+void MlxLayerTreeHost::stopComposingOnGPU()
+{
+    if (m_gpuGone.exchange(true))
+        return;
+    mlxGiveUpGPU("its context was lost");
+    {
+        Locker locker { m_frameLock };
+        m_frameValid = false;
+        if (m_presentsDirectly)
+            m_frameReadable = false;
+    }
+    RunLoop::mainSingleton().dispatch([this, alive = m_alive] {
+        if (alive->load())
+            goOnOnCPU();
+    });
+}
+
+// The page taken from the GPU's compositor, given up, to the CPU's: the
+// compositor's thread lets go of all that is the GPU's; the tiles are
+// painted on the CPU; and the page's layers are made anew, since a layer
+// hands what it holds (its tiles, its images, its size) to a compositor
+// once.
+void MlxLayerTreeHost::goOnOnCPU()
+{
+    RefPtr page = m_page.get();
+    if (!page || m_invalidated || !m_onGPU || !m_gpuGone.load())
+        return;
+    m_compositorQueue->dispatchSync([this] {
+        m_gpu->context->makeContextCurrent();
+        commitScene();
+        m_rootLayer->invalidateTarget();
+        for (auto& layer : m_committedLayers)
+            layer->invalidateTarget();
+        m_gpu = nullptr;
+        m_onGPU = false;
+        m_presentsDirectly = false;
+        m_asynchronousReads = false;
+        m_animationsRunning = false;
+        // (The card's compute kernels, as at the start: they are tried
+        // before the first frame, and that one is held against the CPU's.)
+        if (s_gpuCompositingAllowed.load())
+            m_card = MlxCardCompositor::create(m_mode == Mode::Threaded);
+    });
+    m_mayComposeOnCard = !!m_card;
+    if (m_mode == Mode::Synchronous)
+        m_compositorQueue = nullptr;
+    gpuCompositingWanted(m_compositingReason);
+    m_paintingEngine = SkiaPaintingEngine::create(nullptr);
+    m_globalDamage = nullptr;
+    Ref rootLayer = makeRootLayer();
+    {
+        Locker scene { m_sceneStateLock };
+        m_rootLayer = WTF::move(rootLayer);
+    }
+    m_pendingResize = true;
+    // (The update that waited for a frame of the GPU's waits no longer.)
+    {
+        Locker locker { m_stateLock };
+        m_reasons = { };
+        m_notifyRenderingUpdate = false;
+        m_waitingForTiles = false;
+    }
+    m_isWaitingForRenderer = false;
+    m_scheduledWhileWaitingForRenderer = false;
+    m_gpuGone = false;
+    wantWholeFrame();
+    // (Those of the pages kept to go back to too: they are loaded again.)
+    BackForwardCache::singleton().removeAllItemsForPage(*page);
+    auto eachView = [&](auto&& function) {
+        Vector<Ref<LocalFrame>> frames;
+        for (RefPtr<WebCore::Frame> frame = &page->mainFrame(); frame; frame = frame->tree().traverseNext()) {
+            if (RefPtr local = dynamicDowncast<LocalFrame>(frame))
+                frames.append(local.releaseNonNull());
+        }
+        // (A frame before the one it is in, which shows its layers.)
+        for (size_t k = frames.size(); k--;) {
+            CheckedPtr view = frames[k]->contentRenderer();
+            if (view && view->layer())
+                function(*view);
+        }
+    };
+    eachView([](RenderView& view) {
+        view.compositor().enableCompositingMode(false);
+        view.compositor().clearBackingForAllLayers();
+    });
+    // (A layer that is not a page's element's, an overlay's, stays as it is
+    // and gives this compositor nothing: it is not shown any more.)
+    {
+        Locker locker { m_layersLock };
+        m_layers.clear();
+    }
+    m_didChangeLayers = true;
+    page->layoutIfNeeded();
+    eachView([](RenderView& view) {
+        view.layer()->setDescendantsNeedUpdateBackingAndHierarchyTraversal();
+        view.layer()->setDescendantsNeedCompositingRequirementsTraversal();
+        view.compositor().updateCompositingLayers(CompositingUpdateType::AfterLayout);
+    });
+    updateRendering();
+    if (getenv("MLX_TRACE_COMPOSITOR"))
+        fprintf(stderr, "compositor on the %s from here on: %s\n", m_mayComposeOnCard ? "CPU, or the card without graphics if that opens," : "CPU", m_compositingReason.utf8().data());
 }
 
 void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
@@ -1736,46 +2289,74 @@ void MlxLayerTreeHost::setFrameReadyCallback(Function<void()>&& callback)
 bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
     if (m_presentsDirectly)
-        return presentFrame(pixels, width, height, stride, damage);
+        return presentFrame(pixels, width, height, stride, damage, intact);
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
     auto started = MonotonicTime::now();
     Locker locker { m_frameLock };
     m_newFrame = false;
-    if (!(m_asynchronousReads ? m_frameReadable : m_frameValid) || m_frameSize.isEmpty())
+    if (!m_frameReadable || m_frame.size.isEmpty())
         return false;
-    if (intact && !m_frameDamageFull && m_frameSize == IntSize(width, height)) {
-        // The pixels hold the frame taken before: what changed since, the
-        // damage of the frames composed since, is copied.
-        IntRect whole({ }, m_frameSize);
-        for (auto rect : m_frameDamage) {
-            rect.intersect(whole);
-            for (int y = rect.y(); y < rect.maxY(); ++y)
-                memcpy(pixels + static_cast<size_t>(y) * stride + rect.x(), m_framePixels.span().data() + static_cast<size_t>(y) * m_frameSize.width() + rect.x(), static_cast<size_t>(rect.width()) * 4);
+    if (!intact || m_frame.size != IntSize(width, height))
+        m_taken.shrink(0);
+    else {
+        // What changed since the last take, every buffer lacks.
+        auto whole = SkIRect::MakeWH(width, height);
+        SkRegion changed;
+        if (m_frameDamageFull)
+            changed.setRect(whole);
+        else {
+            for (const auto& rect : m_frameDamage)
+                changed.op(SkIRect::MakeXYWH(rect.x(), rect.y(), rect.width(), rect.height()), SkRegion::kUnion_Op);
+            changed.op(whole, SkRegion::kIntersect_Op);
         }
-        damage = WTF::move(m_frameDamage);
+        for (auto& each : m_taken)
+            each.lacks.op(changed, SkRegion::kUnion_Op);
+        size_t index = m_taken.findIf([&](auto& each) { return each.pixels == pixels && each.stride == stride; });
+        Taken taken { pixels, stride, SkRegion(whole) };
+        if (index != notFound) {
+            taken = m_taken[index];
+            m_taken.removeAt(index);
+        }
+        // This one lacks them no longer.
+        size_t copied = 0;
+        for (SkRegion::Iterator each(taken.lacks); !each.done(); each.next()) {
+            const auto& rect = each.rect();
+            for (int y = rect.fTop; y < rect.fBottom; ++y)
+                memcpy(pixels + static_cast<size_t>(y) * stride + rect.fLeft, m_frame.pixels.span().data() + static_cast<size_t>(y) * width + rect.fLeft, static_cast<size_t>(rect.width()) * 4);
+            copied += static_cast<size_t>(rect.width()) * rect.height();
+        }
+        taken.lacks.setEmpty();
+        m_taken.insert(0, WTF::move(taken));
+        if (m_taken.size() > 3)
+            m_taken.shrink(3);
+        if (m_frameDamageFull)
+            damage = { IntRect(0, 0, width, height) };
+        else
+            damage = WTF::move(m_frameDamage);
         m_frameDamage = { };
+        m_frameDamageFull = false;
         if (trace) {
             IntRect bounds;
             for (auto& rect : damage)
                 bounds.unite(rect);
-            fprintf(stderr, "compositor take %.1f ms (%zu rectangles copied, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
+            fprintf(stderr, "compositor take %.1f ms (%zu pixels copied, %zu rectangles changed, within %d,%d %dx%d)\n", (MonotonicTime::now() - started).milliseconds(), copied, damage.size(), bounds.x(), bounds.y(), bounds.width(), bounds.height());
         }
         return true;
     }
-    int copyWidth = std::min(width, m_frameSize.width());
-    int copyHeight = std::min(height, m_frameSize.height());
+    int copyWidth = std::min(width, m_frame.size.width());
+    int copyHeight = std::min(height, m_frame.size.height());
     for (int y = 0; y < height; ++y) {
         uint32_t* row = pixels + static_cast<size_t>(y) * stride;
         if (y < copyHeight) {
-            memcpy(row, m_framePixels.span().data() + static_cast<size_t>(y) * m_frameSize.width(), static_cast<size_t>(copyWidth) * 4);
+            memcpy(row, m_frame.pixels.span().data() + static_cast<size_t>(y) * m_frame.size.width(), static_cast<size_t>(copyWidth) * 4);
             for (int x = copyWidth; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         } else {
             for (int x = 0; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         }
     }
-    if (m_frameDamageFull || m_frameSize != IntSize(width, height))
+    if (m_frameDamageFull || m_frame.size != IntSize(width, height))
         damage = { IntRect(0, 0, width, height) };
     else
         damage = WTF::move(m_frameDamage);
@@ -1789,28 +2370,44 @@ bool MlxLayerTreeHost::takeFrame(uint32_t* pixels, int width, int height, int st
 // The frame taken directly (m_presentsDirectly): on the compositor's
 // thread, between its frames, the last frame copied by the GPU into PIXELS
 // (the window's buffer, imported into ANGLE's device), what is past the
-// frame white; read back there if the copy fails.
-bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage)
+// frame its ground; read back there if the copy fails. (INTACT, PIXELS holding
+// the frame taken before: only what changed since is copied. With the GPU
+// given up that frame stays in the window until the CPU's first.)
+bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int stride, Vector<IntRect>& damage, bool intact)
 {
+    if (m_gpuGone.load())
+        return intact;
     bool taken = false;
+    bool lost = false;
     auto asked = MonotonicTime::now();
     double presentTime = 0;
     m_compositorQueue->dispatchSync([&] {
         Locker locker { m_frameLock };
         m_newFrame = false;
-        if (!m_frameValid || m_frameSize.isEmpty() || !m_gpu || !m_gpu->context->makeContextCurrent())
+        if (!m_frameReadable || m_frame.size.isEmpty() || !m_gpu)
             return;
-        int copyWidth = std::min(width, m_frameSize.width());
-        int copyHeight = std::min(height, m_frameSize.height());
+        if (!m_gpu->context->makeContextCurrent()) {
+            lost = true;
+            return;
+        }
+        int copyWidth = std::min(width, m_frame.size.width());
+        int copyHeight = std::min(height, m_frame.size.height());
         auto started = MonotonicTime::now();
-        if (!m_gpu->present(pixels, copyWidth, copyHeight, stride)) {
-            m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride);
+        bool part = intact && !m_frameDamageFull && m_frame.size == IntSize(width, height);
+        bool nothing = part && m_frameDamage.isEmpty();
+        if (!nothing && !m_gpu->present(pixels, copyWidth, copyHeight, stride, part ? m_frameDamage : Vector<IntRect> { })) {
+            if (mlxGPUGivenUp() || !m_gpu->read(IntRect(0, 0, copyWidth, copyHeight), pixels, stride)) {
+                lost = true;
+                return;
+            }
             // (A window buffer the device cannot import, wl_shm's memfd
             // pages on amdgpu: this frame read synchronously, the next
             // ones read asynchronously as without a presenter, instead of
             // a synchronous read of every frame, 60 ms each on an RX 580.)
+            // (The next frame a whole one: m_frame's pixels hold none yet.)
             m_presentsDirectly = false;
             m_asynchronousReads = m_gpu->asynchronous;
+            m_frameValid = false;
             if (getenv("MLX_TRACE_COMPOSITOR"))
                 fprintf(stderr, "compositor: the window's buffer could not be presented on the GPU: frames %s\n", m_asynchronousReads ? "read back asynchronously" : "read back");
         }
@@ -1818,9 +2415,9 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         for (int y = 0; y < height; ++y) {
             uint32_t* row = pixels + static_cast<size_t>(y) * stride;
             for (int x = y < copyHeight ? copyWidth : 0; x < width; ++x)
-                row[x] = 0xFFFFFFFF;
+                row[x] = m_ground.load();
         }
-        if (m_frameDamageFull || m_frameSize != IntSize(width, height))
+        if (m_frameDamageFull || m_frame.size != IntSize(width, height))
             damage = { IntRect(0, 0, width, height) };
         else
             damage = WTF::move(m_frameDamage);
@@ -1828,6 +2425,10 @@ bool MlxLayerTreeHost::presentFrame(uint32_t* pixels, int width, int height, int
         m_frameDamageFull = false;
         taken = true;
     });
+    if (lost) {
+        m_compositorQueue->dispatchSync([this] { stopComposingOnGPU(); });
+        return intact;
+    }
     static bool trace = getenv("MLX_TRACE_COMPOSITOR");
     if (trace && taken)
         fprintf(stderr, "compositor take %.1f ms (presented %.1f)\n", (MonotonicTime::now() - asked).milliseconds(), presentTime);
@@ -1842,6 +2443,8 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
     }
     IntSize size(canvas.getBaseLayerSize().width(), canvas.getBaseLayerSize().height());
     std::optional<Damage> frameDamage = Damage(size);
+    FrameRecord record;
+    record.asked = MonotonicTime::now();
     if (m_onGPU) {
         // (On the compositor's thread, where its context is: the whole
         // frame composed and read back into the canvas.)
@@ -1850,18 +2453,30 @@ void MlxLayerTreeHost::composite(SkCanvas& canvas, Vector<IntRect>* damage)
             if (size.isEmpty() || !m_gpu)
                 return;
             bool running = false;
-            paintFrameOnGPU(size, frameDamage, false, running);
-            m_animationsRunning = running;
             Vector<uint32_t> pixels(static_cast<size_t>(size.width()) * size.height());
-            m_gpu->read(IntRect({ }, size), pixels.mutableSpan().data(), size.width());
+            if (!paintFrameOnGPU(size, frameDamage, false, running) || !m_gpu->read(IntRect({ }, size), pixels.mutableSpan().data(), size.width())) {
+                stopComposingOnGPU();
+                return;
+            }
+            m_animationsRunning = running;
             auto info = SkImageInfo::MakeN32Premul(size.width(), size.height());
             canvas.writePixels(info, pixels.span().data(), static_cast<size_t>(size.width()) * 4, 0, 0);
         });
-    } else {
-        flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
-        m_animationsRunning = paintFrame(canvas, frameDamage, false);
+        // (Given up: the picture asked for is the CPU's.)
+        if (m_gpuGone.load())
+            goOnOnCPU();
     }
-    countFrame();
+    if (!m_onGPU) {
+        flushCompositingState({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling });
+        SkPixmap pixels;
+        if (m_card && m_card->ready() && canvas.peekPixels(&pixels) && pixels.colorType() == kN32_SkColorType && pixels.rowBytes() == static_cast<size_t>(size.width()) * 4)
+            m_animationsRunning = paintFrameOnCard(canvas, pixels.writable_addr32(0, 0), false, nullptr, frameDamage, [](const SkRegion*) { });
+        else
+            m_animationsRunning = paintFrame(canvas, frameDamage, false, { });
+    }
+    record.painted(size, std::nullopt);
+    record.paint = MonotonicTime::now() - record.asked;
+    countFrame(WTF::move(record));
     if (damage && frameDamage) {
         damage->clear();
         for (const auto& rect : *frameDamage)
@@ -1913,26 +2528,64 @@ void MlxLayerTreeHost::handleWheelEvent(LocalFrame& frame, const PlatformWheelEv
 // ---------------------------------------------------------------------------
 // Counts
 
-void MlxLayerTreeHost::countFrame()
+void MlxLayerTreeHost::FrameRecord::painted(const IntSize& size, const std::optional<Damage>& rects)
 {
-    ++m_frames;
-    auto now = MonotonicTime::now();
-    Locker locker { m_fpsLock };
-    m_frameTimes.append(now);
-    while (!m_frameTimes.isEmpty() && now - m_frameTimes.first() > 1_s)
-        m_frameTimes.removeAt(0);
+    if (!rects) {
+        damage = size;
+        pixels = static_cast<uint64_t>(size.width()) * size.height();
+        return;
+    }
+    damage = rects->isEmpty() ? IntSize() : rects->bounds().size();
+    for (const auto& rect : rects->rectsForPainting())
+        pixels += static_cast<uint64_t>(rect.width()) * rect.height();
 }
 
-double MlxLayerTreeHost::framesPerSecond() const
+// The frame made, done now. It followed the one before when it was wanted
+// by then, or within the display's next ticks: an animation of the page's
+// script asks for its next frame on the tick after the one before is
+// shown, an animation of the compositor's at once; a caret's blink half a
+// second later.
+void MlxLayerTreeHost::countFrame(FrameRecord&& record)
 {
-    auto& self = const_cast<MlxLayerTreeHost&>(*this);
-    Locker locker { self.m_fpsLock };
-    if (self.m_frameTimes.size() < 2)
-        return 0;
-    auto span = self.m_frameTimes.last() - self.m_frameTimes.first();
-    if (span <= 0_s)
-        return 0;
-    return (self.m_frameTimes.size() - 1) / span.seconds();
+    ++m_frames;
+    record.ended = MonotonicTime::now();
+    Seconds ticks = 3_s / MlxDisplayLink::framesPerSecond();
+    Locker locker { m_recordsLock };
+    if (!m_records.isEmpty()) {
+        record.before = m_records.last().ended;
+        record.followed = record.asked <= record.before + ticks;
+    }
+    m_records.append(WTF::move(record));
+    auto now = m_records.last().ended;
+    while (now - m_records.first().ended > 1_s)
+        m_records.removeAt(0);
+}
+
+MlxLayerTreeHost::LastSecond MlxLayerTreeHost::lastSecond() const
+{
+    LastSecond last;
+    Locker locker { m_recordsLock };
+    bool followed = !m_records.isEmpty();
+    for (const auto& record : m_records) {
+        ++last.frames;
+        followed = followed && record.followed;
+        last.flush = std::max(last.flush, record.flush);
+        last.tiles = std::max(last.tiles, record.tiles);
+        last.wait = std::max(last.wait, record.wait);
+        last.paint = std::max(last.paint, record.paint);
+        if (record.pixels >= last.pixels) {
+            last.pixels = record.pixels;
+            last.damage = record.damage;
+        }
+    }
+    if (followed) {
+        // (From the end of the frame before the first of them: a frame
+        // slower than a second has a rate too.)
+        auto span = m_records.last().ended - m_records.first().before;
+        if (span > 0_s)
+            last.rate = last.frames / span.seconds();
+    }
+    return last;
 }
 
 } // namespace WebCore

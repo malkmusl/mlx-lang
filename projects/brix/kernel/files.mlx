@@ -22,6 +22,8 @@ const socketApi = @import("./net/api.mlx")
 const stack = @import("./net/stack.mlx")
 const link = @import("./net/link.mlx")
 const modes = @import("./modes.mlx")
+const memory = @import("./memory.mlx")
+const layout = @import("../layout.mlx")
 // (A graphics card's context, Kind.gpu, and its node's record; a memory
 // object of the card, Kind.gpu_memory, and a fence, Kind.gpu_fence.)
 const gpuCards = @import("./gpu_programs.mlx")
@@ -43,26 +45,92 @@ pub const O_NONBLOCK: usize = 2048
 var udpFrom: stack.Ip = undefined // (per run)
 var udpFromPort: usize = 0 // (per run)
 
+// Where the next streaming read or write is of a file that was opened
+// once and is named by several descriptors (dup, dup2, a branch,
+// handle_duplicate, the handles process_launch gives): they go on from
+// one place, so that a program and those it starts write one log after
+// one another and not over one another. A descriptor has its place in
+// itself (Descriptor.offset) until it is copied the first time; then the
+// place moves here, and each copy names it. A record is freed with the
+// last descriptor that names it; the free ones are a list through
+// `offset` (the next one's address, 0 at its end), in frames that are
+// kept once made. (The status flags stay each descriptor's: the access
+// mode, O_APPEND and the withheld rights do not change after the open,
+// or are a handle's own, and O_NONBLOCK is the Linux layer's alone:
+// shared, a Linux program that ends with its terminal non-blocking would
+// leave the shell and what it starts next with reads that do not wait.)
+pub const Position = struct {
+    const IN_FRAME: usize = memory.Page.SIZE / @sizeOf(Position)
+
+    holders: usize
+    offset: usize
+
+    // A record held once, at `offset`; null when memory is out.
+    fn make(offset: usize) -> ?*Position {
+        if freePositions == 0 {
+            const frame = memory.allFrames().allocateUnzeroed()
+            if frame == 0 { return null }
+            const records = unsafe { @ptrFromInt([*]Position, layout.Memory.virtual(frame)) }
+            var k: usize = 0
+            while k < IN_FRAME {
+                records[k].holders = 0
+                records[k].offset = freePositions
+                freePositions = @intFromPtr(&records[k])
+                k += 1
+            }
+        }
+        const made = unsafe { @ptrFromInt(*Position, freePositions) }
+        freePositions = made.*.offset
+        made.*.holders = 1
+        made.*.offset = offset
+        return made
+    }
+
+    // A descriptor names it no more.
+    fn drop(self: *Self) -> void {
+        self.*.holders -= 1
+        if self.*.holders != 0 { return }
+        self.*.offset = freePositions
+        freePositions = @intFromPtr(self)
+    }
+}
+
+// The first free position's address (0: none).
+var freePositions: usize = 0 // (per run)
+
 pub const Descriptor = struct {
     kind: Kind
-    // The node, or the pipe (its ends).
-    index: usize
-    offset: usize
-    // open's flags that stay: the access mode, O_APPEND.
-    flags: usize
     closeOnExec: bool
-    // For a node opened by a path: the directory the path named it in
-    // (held like the node), for a program's /proc/self/exe; else NONE.
-    directory: usize
     // Counts the slot's uses: a native handle names the slot and the
     // generation it had, so a handle kept past a close stays invalid
     // when the slot is used again.
     generation: u32
+    // The node, or the pipe (its ends).
+    index: usize
+    // Where the next streaming read or write is, while no copy shares it
+    // (`shared` null); `position` gives the one that counts.
+    offset: usize
+    // open's flags that stay: the access mode, O_APPEND.
+    flags: usize
+    // For a node opened by a path: the directory the path named it in
+    // (held like the node), for a program's /proc/self/exe; else NONE.
+    directory: usize
+    // The place it shares with the descriptors copied from it or that it
+    // was copied from (a node's); null for one never copied, and in a
+    // closed slot.
+    shared: ?*Position
     // For a display's node: how often the display's picture had changed
     // when this descriptor last read the node (UNSEEN: it has not read
     // it yet); the handle's state says "changed" while the display's
     // count is another (native/objects.mlx).
     seen: usize
+
+    // Where the descriptor's next streaming read or write is: its own
+    // place, or the one it shares.
+    pub fn position(self: *Self) -> *usize {
+        if self.*.shared == null { return &self.*.offset }
+        return &self.*.shared.?.*.offset
+    }
 }
 
 // A descriptor that has not read its display's node yet.
@@ -81,9 +149,16 @@ pub const Open = struct {
     pub const DIRECTORY: usize = 0x10000
     pub const NO_FOLLOW: usize = 0x20000
     pub const CLOSE_ON_EXEC: usize = 0x80000
+    // The rights a native handle_duplicate left out of its copy
+    // (native/objects.mlx's Rights, from bit 32 on, above every flag of
+    // open's, whose flags are 32 bits): a copy without the read or the
+    // write right reads or writes no more, whatever its access mode.
+    pub const WITHHELD_SHIFT: usize = 32
+    pub const WITHHELD_READ: usize = 0x100000000
+    pub const WITHHELD_WRITE: usize = 0x200000000
 
-    pub fn reads(flags: usize) -> bool { return flags & ACCESS != WRITE_ONLY }
-    pub fn writes(flags: usize) -> bool { return flags & ACCESS != READ_ONLY }
+    pub fn reads(flags: usize) -> bool { return flags & ACCESS != WRITE_ONLY && flags & WITHHELD_READ == 0 }
+    pub fn writes(flags: usize) -> bool { return flags & ACCESS != READ_ONLY && flags & WITHHELD_WRITE == 0 }
 }
 
 // struct stat (Linux x86-64, 144 bytes) and struct statx (256 bytes) of a
@@ -200,35 +275,66 @@ pub const Stat = struct {
 }
 
 pub const Descriptors = struct {
-    // As many as a native handle can name: its low 8 bits are the slot
-    // plus one (native/objects.mlx). A program that composes on the
-    // graphics card holds a handle for its context, for each of its
-    // fences and for each block of the card's memory (the compositor's
-    // renderer 26 at its first frame, one more for each window) beside
-    // its files, channels, processes and its clients' memory.
-    pub const MAX: usize = 255
+    // A native handle is (generation << 12) | (slot + 1)
+    // (native/objects.mlx), so a process has as many slots as twelve
+    // bits name less one: 4,095 (SMART-THREADS.md, step K6). A program
+    // that composes on the graphics card holds a handle for its context,
+    // for each of its fences and for each block of the card's memory
+    // (the compositor's renderer 26 at its first frame, one more for
+    // each window) beside its files, channels, processes and its
+    // clients' memory; a server holds one for each client.
+    pub const MAX: usize = 4095
+    // The first NEAR slots are in the process's record: a program that
+    // uses no more has no frame for its table, pays nothing it did not
+    // pay with a table of 64 slots, and no descriptor of it waits for
+    // memory. The slots from NEAR on are in frames of LEAF, a frame made
+    // when the first of its slots is first wanted and given back when the
+    // process ends (LEAVES of them at the most: 252 KiB for a table that
+    // is full).
+    pub const NEAR: usize = 64
+    pub const LEAF: usize = 64
+    pub const LEAVES: usize = (MAX + 1 - NEAR) / LEAF
+    // The highest generation a handle's other 20 bits hold: a slot
+    // closed that often counts from 1 again.
+    const GENERATIONS: u32 = 0xFFFFF
     const DT_FIFO: u8 = 1
     const DT_CHR: u8 = 2
     const DT_LNK: u8 = 10
     const DT_DIR: u8 = 4
     const DT_REG: u8 = 8
 
-    slots: [MAX]Descriptor
+    slots: [NEAR]Descriptor
+    // The frames of the slots from NEAR on (0: none): frame j holds the
+    // slots NEAR + j * LEAF and on, and is there exactly while `top` is
+    // beyond its first slot. Not zeroed: a slot at or beyond `top` is
+    // never read.
+    leaves: [LEAVES]usize
     // One more than the highest slot this process has used. The slots
-    // from here on are closed (their kind is none: a table begins in
-    // zeroed memory, and `init` and `copyFrom` close what an earlier
-    // use left), and the rest of each is made ready by `reach` when
-    // the slot is first wanted. So beginning, copying and ending a
-    // process costs what it holds, not what the table can hold, and
-    // `get` asks a slot's kind as it always did.
+    // from here on are closed (in the record their kind is none: a table
+    // begins in zeroed memory, and `init` and `copyFrom` close what an
+    // earlier use left; beyond it `get` asks `top`), and the rest of each
+    // is made ready by `reach` when the slot is first wanted. So
+    // beginning, copying and ending a process costs what it holds, not
+    // what the table can hold, and `get` asks a slot's kind as it always
+    // did. It does not come down while the process lives: a closed
+    // slot keeps its generation.
     top: usize
+    // No slot below this one is closed: where the search for the lowest
+    // closed slot begins, so that an open costs the same with 3 open
+    // descriptors and with 3,000. A close below it brings it down.
+    low: usize
 
     // 0, 1 and 2 on the console, the rest closed.
     pub fn init(self: *Self) -> void {
+        if comptime @sizeOf(Descriptor) * LEAF > memory.Page.SIZE { @compileError("files.Descriptors.LEAF descriptors are a frame at the most") }
         const console = vfs.fileSystem().*.console
+        // (No frame is left of an earlier use of the record: closeAll
+        // gave them back.)
+        if self.*.top > NEAR { self.giveBack() }
         self.closeFrom(0)
         self.*.top = 0
-        self.reach(2)
+        self.*.low = 0
+        _ = self.reach(2)
         var k: usize = 0
         while k < 3 {
             self.*.slots[k].kind = Kind.node
@@ -239,10 +345,10 @@ pub const Descriptors = struct {
         }
     }
 
-    // The slots from `from` up to the highest used marked closed (what
-    // they named is not let go: the table is begun anew).
+    // The record's slots from `from` up to the highest used marked
+    // closed (what they named is not let go: the table is begun anew).
     fn closeFrom(self: *Self, from: usize) -> void {
-        const count = self.used()
+        const count = self.near()
         var k = from
         while k < count {
             self.*.slots[k].kind = Kind.none
@@ -250,27 +356,76 @@ pub const Descriptors = struct {
         }
     }
 
-    // Slot `k` closed, as a slot never used is.
-    fn clear(self: *Self, k: usize) -> void {
-        self.*.slots[k].kind = Kind.none
-        self.*.slots[k].index = 0
-        self.*.slots[k].offset = 0
-        self.*.slots[k].flags = 0
-        self.*.slots[k].closeOnExec = false
-        self.*.slots[k].directory = vfs.Vfs.NONE
-        self.*.slots[k].generation = 1
+    // `slot` closed, as a slot never used is.
+    fn clear(slot: *Descriptor) -> void {
+        slot.*.kind = Kind.none
+        slot.*.index = 0
+        slot.*.offset = 0
+        slot.*.flags = 0
+        slot.*.closeOnExec = false
+        slot.*.directory = vfs.Vfs.NONE
+        slot.*.shared = null
+        slot.*.generation = 1
     }
 
-    // The slots up to `to` (below MAX) made ready.
-    fn reach(self: *Self, to: usize) -> void {
+    // The slots up to `to` (below MAX) made ready; false when memory for
+    // a frame of the slots beyond the record's is out (those before it
+    // are ready).
+    fn reach(self: *Self, to: usize) -> bool {
         while self.*.top <= to && self.*.top < MAX {
-            self.clear(self.*.top)
-            self.*.top += 1
+            if self.*.top >= NEAR {
+                if !self.reachFar() { return false }
+            } else {
+                clear(&self.*.slots[self.*.top])
+                self.*.top += 1
+            }
         }
+        return true
     }
 
-    // How many slots the loops over the table look at.
+    // The slot `top` (beyond the record's) made ready, in a new frame
+    // when it is a frame's first; false when memory for that is out.
+    fn reachFar(self: *Self) -> bool {
+        const k = self.*.top
+        const leaf = (k - NEAR) / LEAF
+        if (k - NEAR) % LEAF == 0 {
+            const frame = memory.allFrames().allocateUnzeroed()
+            if frame == 0 { return false }
+            self.*.leaves[leaf] = frame
+        }
+        clear(&far(self.*.leaves[leaf])[(k - NEAR) % LEAF])
+        self.*.top = k + 1
+        return true
+    }
+
+    // The slots of a frame (the kernel's view of it: address arithmetic,
+    // +% as layout.Memory.virtual's).
+    fn far(frame: usize) -> [*]Descriptor { return unsafe { @ptrFromInt([*]Descriptor, layout.Memory.KERNEL_VIRTUAL +% frame) } }
+
+    // Slot `k`, which is below `top`.
+    fn at(self: *Self, k: usize) -> *Descriptor {
+        if k < NEAR { return &self.*.slots[k] }
+        return &far(self.*.leaves[(k - NEAR) / LEAF])[(k - NEAR) % LEAF]
+    }
+
+    // The frames of the slots beyond the record's given back (what the
+    // slots named is not let go: closeAll closes them first), and `top`
+    // back in the record.
+    fn giveBack(self: *Self) -> void {
+        var j: usize = 0
+        while j < LEAVES && self.*.leaves[j] != 0 {
+            memory.allFrames().free(self.*.leaves[j])
+            self.*.leaves[j] = 0
+            j += 1
+        }
+        if self.*.top > NEAR { self.*.top = NEAR }
+    }
+
+    // How many slots the loops over the table look at, and how many of
+    // them are the record's.
     fn used(self: *Self) -> usize { return if self.*.top < MAX { self.*.top } else { MAX } }
+
+    fn near(self: *Self) -> usize { return if self.*.top < NEAR { self.*.top } else { NEAR } }
 
     // Whether a descriptor of `kind` is a pipe's reader, its writer.
     fn reads(kind: Kind) -> bool { return kind == Kind.pipe_read || kind == Kind.pipe_both }
@@ -281,6 +436,7 @@ pub const Descriptors = struct {
     // its ends).
     fn retain(d: *const Descriptor) -> void {
         if d.*.kind == Kind.node { vfs.fileSystem().retain(d.*.index) }
+        if d.*.shared != null { d.*.shared.?.*.holders += 1 }
         if d.*.kind == Kind.channel { channels.table().retain(d.*.index) }
         if d.*.kind == Kind.timer { timers.table().retain(d.*.index) }
         if d.*.kind == Kind.memory { memoryObjects.table().retain(d.*.index) }
@@ -298,6 +454,7 @@ pub const Descriptors = struct {
 
     fn release(d: *const Descriptor) -> void {
         if d.*.kind == Kind.node { vfs.fileSystem().release(d.*.index) }
+        if d.*.shared != null { d.*.shared.?.drop() }
         if d.*.kind == Kind.node && d.*.directory != vfs.Vfs.NONE { vfs.fileSystem().release(d.*.directory) }
         if d.*.kind == Kind.channel { channels.table().release(d.*.index) }
         if d.*.kind == Kind.timer { timers.table().release(d.*.index) }
@@ -309,13 +466,29 @@ pub const Descriptors = struct {
         if d.*.kind == Kind.thread { threads.handleClosed(@intCast(u32, d.*.index)) }
         if reads(d.*.kind) { pipes.table().at(d.*.index).*.readers -= 1 }
         if writes(d.*.kind) { pipes.table().at(d.*.index).*.writers -= 1 }
-        if reads(d.*.kind) || writes(d.*.kind) { pipes.table().changed() }
+        if reads(d.*.kind) || writes(d.*.kind) {
+            pipes.table().released(d.*.index)
+            pipes.table().changed()
+        }
     }
 
-    // `to` becomes a copy of `from` (what `to` was closed first).
-    fn place(self: *Self, to: usize, from: *const Descriptor, closeOnExec: bool) -> void {
+    // The place `d` reads and writes from made one its copies can share
+    // (Position): before the first copy of a file. False when memory is
+    // out. (A session has no place, nor has anything but a node: nothing
+    // to share.)
+    fn share(d: *Descriptor) -> bool {
+        if d.*.kind != Kind.node || d.*.shared != null { return true }
+        if vfs.fileSystem().node(d.*.index).*.kind == NodeKind.terminal { return true }
+        d.*.shared = Position.make(d.*.offset)
+        return d.*.shared != null
+    }
+
+    // `slot` becomes a copy of `from` (what it was closed first), its
+    // place in the file `from`'s; false when memory for that is out
+    // (`slot` is as it was).
+    fn place(slot: *Descriptor, from: *Descriptor, closeOnExec: bool) -> bool {
+        if !share(from) { return false }
         retain(from)
-        const slot = &self.*.slots[to]
         if slot.*.kind != Kind.none {
             release(slot)
             nextGeneration(slot)
@@ -326,24 +499,55 @@ pub const Descriptors = struct {
         slot.*.flags = from.*.flags
         slot.*.closeOnExec = closeOnExec
         slot.*.directory = from.*.directory
+        slot.*.shared = from.*.shared
         slot.*.seen = from.*.seen
+        return true
     }
 
-    // The descriptors of `other` (a fork's child gets its parent's).
-    pub fn copyFrom(self: *Self, other: *Self) -> void {
-        const count = other.used()
+    // The descriptors of `other` (a fork's child gets its parent's: the
+    // slots up to the highest `other` has used, each with its
+    // generation, in frames of its own beyond the record's); false when
+    // memory for one of those frames, or for a place the two share, is
+    // out (what was copied until then is the table's: closeAll lets it
+    // go).
+    pub fn copyFrom(self: *Self, other: *Self) -> bool {
+        const count = other.near()
+        if self.*.top > NEAR { self.giveBack() }
         self.closeFrom(count)
         self.*.top = count
+        self.*.low = 0
         var k: usize = 0
         while k < count {
-            self.clear(k)
+            clear(&self.*.slots[k])
             self.*.slots[k].generation = other.*.slots[k].generation
-            if other.*.slots[k].kind != Kind.none { self.place(k, &other.*.slots[k], other.*.slots[k].closeOnExec) }
+            if other.*.slots[k].kind != Kind.none && !place(&self.*.slots[k], &other.*.slots[k], other.*.slots[k].closeOnExec) {
+                self.closeFrom(k)
+                return false
+            }
             k += 1
         }
+        if other.*.top > NEAR && !self.copyFar(other) { return false }
+        self.*.low = other.*.low
+        return true
     }
 
-    // Every descriptor closed (a process ends).
+    // copyFrom's slots beyond the record's.
+    fn copyFar(self: *Self, other: *Self) -> bool {
+        const count = other.used()
+        var k = NEAR
+        while k < count {
+            if !self.reachFar() { return false }
+            const from = other.at(k)
+            const slot = self.at(k)
+            slot.*.generation = from.*.generation
+            if from.*.kind != Kind.none && !place(slot, from, from.*.closeOnExec) { return false }
+            k += 1
+        }
+        return true
+    }
+
+    // Every descriptor closed (a process ends), and the frames of the
+    // slots beyond the record's given back.
     pub fn closeAll(self: *Self) -> void {
         const count = self.used()
         var k: usize = 0
@@ -351,22 +555,38 @@ pub const Descriptors = struct {
             _ = self.close(@intCast(isize, k))
             k += 1
         }
+        if count > NEAR { self.giveBack() }
     }
 
     // Those marked close-on-exec closed (execve).
     pub fn closeOnExec(self: *Self) -> void {
-        const count = self.used()
+        const count = self.near()
         var k: usize = 0
         while k < count {
             if self.*.slots[k].closeOnExec { _ = self.close(@intCast(isize, k)) }
             k += 1
         }
+        k = NEAR
+        while k < self.*.top {
+            if self.at(k).*.closeOnExec { _ = self.close(@intCast(isize, k)) }
+            k += 1
+        }
     }
 
-    // The open descriptor `fd`; null when it is not one.
+    // The open descriptor `fd`; null when it is not one. (A negative
+    // number is beyond every slot.)
     pub fn get(self: *Self, fd: isize) -> ?*Descriptor {
-        if fd < 0 || fd >= @intCast(isize, MAX) { return null }
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const k = @bitCast(usize, fd)
+        if k >= NEAR { return self.getFar(k) }
+        const slot = &self.*.slots[k]
+        if slot.*.kind == Kind.none { return null }
+        return slot
+    }
+
+    // get for a slot beyond the record's: one the process has used.
+    fn getFar(self: *Self, k: usize) -> ?*Descriptor {
+        if k >= self.*.top { return null }
+        const slot = &far(self.*.leaves[(k - NEAR) / LEAF])[(k - NEAR) % LEAF]
         if slot.*.kind == Kind.none { return null }
         return slot
     }
@@ -385,29 +605,44 @@ pub const Descriptors = struct {
     }
 
     // The lowest closed slot from `from` on, made ready when it is the
-    // first use of it.
+    // first use of it; too_many when there is none, no_memory when the
+    // frame of a slot beyond the record's cannot be made. The search
+    // begins at `low`, and leaves `low` at what it found when it began
+    // there (every slot below is open).
     fn lowestFree(self: *Self, from: usize) -> isize {
-        const count = self.used()
-        var k = from
-        while k < count {
-            if self.*.slots[k].kind == Kind.none { return @intCast(isize, k) }
-            k += 1
+        const count = self.near()
+        var k = if from > self.*.low { from } else { self.*.low }
+        while k < count && self.*.slots[k].kind != Kind.none { k += 1 }
+        if k >= NEAR {
+            while k < self.*.top && self.at(k).*.kind != Kind.none { k += 1 }
         }
-        if k >= MAX { return Status.too_many }
-        self.reach(k)
+        if k >= self.*.top {
+            if k >= MAX { return Status.too_many }
+            if !self.reach(k) { return Status.no_memory }
+        }
+        if from <= self.*.low { self.*.low = k }
         return @intCast(isize, k)
     }
 
+    // Slot `k` was closed: the search for the lowest closed slot begins
+    // no higher.
+    fn closed(self: *Self, k: usize) -> void {
+        if k < self.*.low { self.*.low = k }
+    }
+
     // A descriptor of the node `index` (opened with `flags`): its number,
-    // or -errno.
+    // or -errno; too_large to read or write a disk's file larger than the
+    // tree can hold (its end would read as zeros).
     pub fn openNode(self: *Self, index: usize, flags: usize) -> isize {
+        const n = vfs.fileSystem().node(index)
+        if n.*.size > vfs.Vfs.MAX_SIZE && n.*.kind == NodeKind.file && (Open.reads(flags) || Open.writes(flags)) { return Status.too_large }
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const slot = self.at(@bitCast(usize, fd))
         slot.*.kind = Kind.node
         slot.*.index = index
         slot.*.offset = 0
-        slot.*.flags = flags & (Open.ACCESS | Open.APPEND)
+        slot.*.flags = flags & (Open.ACCESS | Open.APPEND | Open.WITHHELD_READ | Open.WITHHELD_WRITE)
         slot.*.closeOnExec = flags & Open.CLOSE_ON_EXEC != 0
         slot.*.directory = vfs.Vfs.NONE
         slot.*.seen = UNSEEN
@@ -420,7 +655,7 @@ pub const Descriptors = struct {
     pub fn openNodeIn(self: *Self, index: usize, flags: usize, directory: usize) -> isize {
         const fd = self.openNode(index, flags)
         if fd < 0 || directory == vfs.Vfs.NONE { return fd }
-        self.*.slots[@bitCast(usize, fd)].directory = directory
+        self.at(@bitCast(usize, fd)).*.directory = directory
         vfs.fileSystem().retain(directory)
         return fd
     }
@@ -430,7 +665,7 @@ pub const Descriptors = struct {
     pub fn openSocket(self: *Self, index: usize, flags: usize) -> isize {
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const slot = self.at(@bitCast(usize, fd))
         slot.*.kind = Kind.socket
         slot.*.index = index
         slot.*.offset = 0
@@ -446,11 +681,12 @@ pub const Descriptors = struct {
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
         const n = vfs.fileSystem().node(node)
-        const index = pipes.table().ofFifo(node, n.*.pipe)
-        if index == pipes.Pipes.MAX { return Status.too_many }
+        const got = pipes.table().ofFifo(node, n.*.pipe, vfs.fileSystem().*.actorUser == 0)
+        if got < 0 { return got }
+        const index = @bitCast(usize, got)
         n.*.pipe = index + 1
         const end = pipes.table().at(index)
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const slot = self.at(@bitCast(usize, fd))
         if flags & Open.ACCESS == Open.READ_WRITE {
             slot.*.kind = Kind.pipe_both
             end.*.readers += 1
@@ -479,16 +715,18 @@ pub const Descriptors = struct {
     pub fn pipe(self: *Self, fds: *[2]isize, flags: usize) -> isize {
         const readEnd = self.lowestFree(0)
         if readEnd < 0 { return readEnd }
-        self.*.slots[@bitCast(usize, readEnd)].kind = Kind.pipe_read
+        self.at(@bitCast(usize, readEnd)).*.kind = Kind.pipe_read
         const writeEnd = self.lowestFree(0)
-        self.*.slots[@bitCast(usize, readEnd)].kind = Kind.none
+        self.at(@bitCast(usize, readEnd)).*.kind = Kind.none
+        self.closed(@bitCast(usize, readEnd))
         if writeEnd < 0 { return writeEnd }
-        const index = pipes.table().create()
-        if index == pipes.Pipes.MAX { return Status.too_many }
+        const made = pipes.table().create(vfs.fileSystem().*.actorUser == 0)
+        if made < 0 { return made }
+        const index = @bitCast(usize, made)
         const ends = [2]isize{ readEnd, writeEnd }
         var k: usize = 0
         while k < 2 {
-            const slot = &self.*.slots[@bitCast(usize, ends[k])]
+            const slot = self.at(@bitCast(usize, ends[k]))
             slot.*.kind = if k == 0 { Kind.pipe_read } else { Kind.pipe_write }
             slot.*.index = index
             slot.*.offset = 0
@@ -505,7 +743,9 @@ pub const Descriptors = struct {
         if slot == null { return Status.invalid_handle }
         release(slot.?)
         slot.?.*.kind = Kind.none
+        slot.?.*.shared = null
         nextGeneration(slot.?)
+        self.closed(@bitCast(usize, fd))
         return 0
     }
 
@@ -518,12 +758,16 @@ pub const Descriptors = struct {
     pub fn insert(self: *Self, d: *const Descriptor) -> isize {
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const slot = self.at(@bitCast(usize, fd))
         slot.*.kind = d.*.kind
         slot.*.index = d.*.index
         slot.*.offset = d.*.offset
         slot.*.flags = d.*.flags
         slot.*.closeOnExec = false
+        // (The message's hold of the directory moves with it, and that of
+        // the place it shares with the sender's other descriptors.)
+        slot.*.directory = d.*.directory
+        slot.*.shared = d.*.shared
         slot.*.seen = d.*.seen
         return fd
     }
@@ -539,22 +783,37 @@ pub const Descriptors = struct {
         into.*.flags = slot.?.*.flags
         into.*.closeOnExec = false
         into.*.directory = slot.?.*.directory
+        into.*.shared = slot.?.*.shared
         into.*.generation = 0
         into.*.seen = slot.?.*.seen
         slot.?.*.kind = Kind.none
+        slot.?.*.shared = null
         nextGeneration(slot.?)
+        self.closed(@bitCast(usize, fd))
         return true
     }
 
+    // Whether `fd` (an open one) can be copied without memory (adoptAt
+    // into a slot of the record then cannot fail): what it takes is there
+    // now.
+    pub fn canCopy(self: *Self, fd: isize) -> bool { return share(self.get(fd).?) }
+
     // A copy of `from` (another process's descriptor) at `to` (spawn
-    // gives a new process its handles so).
-    pub fn adoptAt(self: *Self, to: usize, from: *const Descriptor) -> void {
-        self.reach(to)
-        self.place(to, from, false)
+    // gives a new process its handles so); false when there is no such
+    // slot or memory is out.
+    pub fn adoptAt(self: *Self, to: usize, from: *Descriptor) -> bool {
+        if to >= MAX || !self.reach(to) { return false }
+        return place(self.at(to), from, false)
     }
 
-    // Whether a descriptor is free (openObject would find one).
-    pub fn hasRoom(self: *Self) -> bool { return self.lowestFree(0) >= 0 }
+    // Whether there is a slot for one more descriptor: 0 (it is ready
+    // then, so what is opened next has it for sure), too_many when every
+    // slot is open, no_memory when the frame of the next one cannot be
+    // made.
+    pub fn room(self: *Self) -> isize {
+        const fd = self.lowestFree(0)
+        return if fd < 0 { fd } else { 0 }
+    }
 
     // A slot naming `kind` with `index` (a process, a channel's end: the
     // caller holds what it names already); its number, or too_many. A
@@ -562,7 +821,7 @@ pub const Descriptors = struct {
     pub fn openObject(self: *Self, kind: Kind, index: usize, flags: usize) -> isize {
         const fd = self.lowestFree(0)
         if fd < 0 { return fd }
-        const slot = &self.*.slots[@bitCast(usize, fd)]
+        const slot = self.at(@bitCast(usize, fd))
         slot.*.kind = kind
         slot.*.index = index
         slot.*.offset = 0
@@ -572,7 +831,7 @@ pub const Descriptors = struct {
         return fd
     }
 
-    fn nextGeneration(slot: *Descriptor) -> void { slot.*.generation = if slot.*.generation >= 0xFFFFFF { 1 } else { slot.*.generation + 1 } }
+    fn nextGeneration(slot: *Descriptor) -> void { slot.*.generation = if slot.*.generation >= GENERATIONS { 1 } else { slot.*.generation + 1 } }
 
     // The generation of `fd`'s slot (0 when it is not open).
     pub fn generationOf(self: *Self, fd: isize) -> u32 {
@@ -587,17 +846,21 @@ pub const Descriptors = struct {
         if slot == null { return Status.invalid_handle }
         const copy = self.lowestFree(from)
         if copy < 0 { return copy }
-        self.place(@bitCast(usize, copy), slot.?, closeOnExec)
-        return copy
+        // (lowestFree may have made a frame, not moved one: `slot` stands.)
+        return if place(self.at(@bitCast(usize, copy)), slot.?, closeOnExec) { copy } else { Status.no_memory }
     }
 
     // A copy of `fd` as `to` (closing what `to` was).
-    pub fn duplicateTo(self: *Self, fd: isize, to: isize) -> isize {
+    pub fn duplicateTo(self: *Self, fd: isize, to: isize) -> isize { return self.duplicateToWith(fd, to, false) }
+
+    // The same, the copy closed on exec when `closeOnExec` (dup3's
+    // O_CLOEXEC).
+    pub fn duplicateToWith(self: *Self, fd: isize, to: isize, closeOnExec: bool) -> isize {
         const slot = self.get(fd)
         if slot == null || to < 0 || to >= @intCast(isize, MAX) { return Status.invalid_handle }
         if fd != to {
-            self.reach(@bitCast(usize, to))
-            self.place(@bitCast(usize, to), slot.?, false)
+            if !self.reach(@bitCast(usize, to)) { return Status.no_memory }
+            if !place(self.at(@bitCast(usize, to)), slot.?, closeOnExec) { return Status.no_memory }
         }
         return to
     }
@@ -634,9 +897,13 @@ pub const Descriptors = struct {
         if d.*.kind != Kind.node { return Status.invalid_handle }
         const tree = vfs.fileSystem()
         const n = tree.node(d.*.index)
+        const at = d.position()
         if n.*.kind == NodeKind.terminal {
             const result = terminal.at(n.*.archiveIndex).read(into, capacity)
-            if result == wait.BLOCKED { waiting.* = wait.Wait.on(wait.WaitKind.terminal, @intCast(isize, n.*.archiveIndex), 0) }
+            if result == wait.BLOCKED {
+                if d.*.flags & O_NONBLOCK != 0 { return Status.would_block }
+                waiting.* = wait.Wait.on(wait.WaitKind.terminal, @intCast(isize, n.*.archiveIndex), 0)
+            }
             return result
         }
         if n.*.kind == NodeKind.session_control {
@@ -656,6 +923,7 @@ pub const Descriptors = struct {
             return result
         }
         if n.*.kind == NodeKind.mouse {
+            // (Whole records, PointerRecord: invalid when not one fits.)
             const result = mouse.aux().read(into, capacity)
             if result == wait.BLOCKED {
                 if d.*.flags & O_NONBLOCK != 0 { return Status.would_block }
@@ -681,33 +949,33 @@ pub const Descriptors = struct {
             display.at(n.*.archiveIndex).describe(&record)
             modes.describe(n.*.archiveIndex, unsafe { @ptrFromInt([*]u8, @intFromPtr(&record) + display.Display.RECORD) })
             d.*.seen = display.changes(n.*.archiveIndex)
-            if d.*.offset >= RECORD { return 0 }
-            var count = RECORD - d.*.offset
+            if at.* >= RECORD { return 0 }
+            var count = RECORD - at.*
             if count > capacity { count = capacity }
-            Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&record) + d.*.offset) }, count)
-            d.*.offset += count
+            Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&record) + at.*) }, count)
+            at.* += count
             return @intCast(isize, count)
         }
         if n.*.kind == NodeKind.network {
             // The link's record as it is now (net/link.mlx).
             var record: [link.RECORD]u8 = undefined
             link.describe(&record)
-            if d.*.offset >= link.RECORD { return 0 }
-            var count = link.RECORD - d.*.offset
+            if at.* >= link.RECORD { return 0 }
+            var count = link.RECORD - at.*
             if count > capacity { count = capacity }
-            Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&record) + d.*.offset) }, count)
-            d.*.offset += count
+            Bytes.copy(into, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&record) + at.*) }, count)
+            at.* += count
             return @intCast(isize, count)
         }
         if n.*.kind == NodeKind.gpu {
             // A graphics card's record as it is now (gpu_programs.mlx).
-            const record = gpuCards.read(n.*.archiveIndex, d.*.offset, into, capacity)
-            d.*.offset += record
+            const record = gpuCards.read(n.*.archiveIndex, at.*, into, capacity)
+            at.* += record
             return @intCast(isize, record)
         }
         if n.*.kind == NodeKind.klog {
-            const got = console.logRead(d.*.offset, into, capacity)
-            d.*.offset += got
+            const got = console.logRead(at.*, into, capacity)
+            at.* += got
             return @intCast(isize, got)
         }
         if n.*.kind == NodeKind.null_device { return 0 }
@@ -717,19 +985,36 @@ pub const Descriptors = struct {
         }
         if n.*.kind == NodeKind.directory { return Status.is_directory }
         if n.*.kind == NodeKind.disk {
-            const got = block.at(n.*.archiveIndex).read(d.*.offset, into, capacity)
-            if got > 0 { d.*.offset += @bitCast(usize, got) }
+            const got = block.at(n.*.archiveIndex).read(at.*, into, capacity)
+            if got > 0 { at.* += @bitCast(usize, got) }
             return got
         }
-        const count = tree.read(d.*.index, d.*.offset, into, capacity)
-        d.*.offset += count
+        // A file of the boot archive. A packed one's chunk among the
+        // bytes asked for that is not unpacked yet is first, by this
+        // processor on its way out of the kernel, the kernel let go
+        // (vfs.mlx's wants): wait.AGAIN, nothing read, and the call is
+        // made again (the call layers' handle), as often as the bytes
+        // have chunks to unpack. io_error for a chunk that cannot be.
+        if n.*.kind == NodeKind.archive {
+            if tree.wants(d.*.index, at.*, capacity) == vfs.Vfs.AGAIN { return wait.AGAIN }
+            const got = tree.readOrError(d.*.index, at.*, into, capacity)
+            if got > 0 { at.* += @bitCast(usize, got) }
+            return got
+        }
+        const count = tree.read(d.*.index, at.*, into, capacity)
+        at.* += count
         return @intCast(isize, count)
     }
 
     // A write: the bytes taken, -errno, or wait.BLOCKED (a full pipe;
-    // would_block for one O_NONBLOCK, which writes what fits as a
-    // blocking write does: only nothing fitting is EAGAIN, as poll's
-    // POLLOUT for a pipe says room for a byte).
+    // would_block for one O_NONBLOCK). A write of at most PIPE_BUF
+    // (Pipe.CAPACITY) bytes waits, or is would_block, until all of it
+    // fits (Pipe.writableFor: atomic); a longer one writes what fits;
+    // wait.AGAIN, nothing
+    // written, for the first change of a packed file of the boot
+    // archive whose chunks are not all unpacked yet (it becomes a file
+    // of its own with every chunk's pages, vfs.mlx's copyUp: each is
+    // unpacked first, as for a read).
     pub fn write(self: *Self, fd: isize, from: [*]const u8, length: usize, waiting: *wait.Wait) -> isize {
         const slot = self.get(fd)
         if slot == null || !Open.writes(slot.?.*.flags) { return Status.invalid_handle }
@@ -738,9 +1023,11 @@ pub const Descriptors = struct {
             const end = pipes.table().at(d.*.index)
             if end.broken() { return Status.peer_gone }
             if length == 0 { return 0 }
-            if !end.writable() {
+            if !end.writableFor(length) {
                 if d.*.flags & O_NONBLOCK != 0 { return Status.would_block }
                 waiting.* = wait.Wait.on(wait.WaitKind.pipe_write, @intCast(isize, d.*.index), 0)
+                // (The room it waits for: scheduler's pipe_write test.)
+                waiting.*.options = length
                 return wait.BLOCKED
             }
             pipes.table().changed()
@@ -760,25 +1047,31 @@ pub const Descriptors = struct {
         if d.*.kind != Kind.node { return Status.invalid_handle }
         const tree = vfs.fileSystem()
         const n = tree.node(d.*.index)
+        const at = d.position()
+        // (Either makes the other side readable: poll's waiters look
+        // again, as for a pipe.)
         if n.*.kind == NodeKind.terminal {
             terminal.at(n.*.archiveIndex).write(from, length)
+            pipes.table().changed()
             return @intCast(isize, length)
         }
         if n.*.kind == NodeKind.session_control {
             terminal.at(n.*.archiveIndex).controlWrite(from, length)
+            pipes.table().changed()
             return @intCast(isize, length)
         }
         if n.*.kind == NodeKind.keyboard || n.*.kind == NodeKind.mouse || n.*.kind == NodeKind.framebuffer || n.*.kind == NodeKind.listener || n.*.kind == NodeKind.klog || n.*.kind == NodeKind.network || n.*.kind == NodeKind.gpu { return Status.wrong_kind }
         if n.*.kind == NodeKind.null_device || n.*.kind == NodeKind.zero_device { return @intCast(isize, length) }
         if n.*.kind == NodeKind.directory { return Status.is_directory }
         if n.*.kind == NodeKind.disk {
-            const put = block.at(n.*.archiveIndex).write(d.*.offset, from, length)
-            if put > 0 { d.*.offset += @bitCast(usize, put) }
+            const put = block.at(n.*.archiveIndex).write(at.*, from, length)
+            if put > 0 { at.* += @bitCast(usize, put) }
             return put
         }
-        if d.*.flags & Open.APPEND != 0 { d.*.offset = n.*.size }
-        const written = tree.write(d.*.index, d.*.offset, from, length)
-        if written > 0 { d.*.offset += @bitCast(usize, written) }
+        if n.*.kind == NodeKind.archive && tree.wantsWhole(d.*.index) == vfs.Vfs.AGAIN { return wait.AGAIN }
+        if d.*.flags & Open.APPEND != 0 { at.* = n.*.size }
+        const written = tree.write(d.*.index, at.*, from, length)
+        if written > 0 { at.* += @bitCast(usize, written) }
         return written
     }
 
@@ -789,13 +1082,17 @@ pub const Descriptors = struct {
         if d.*.kind != Kind.node { return Status.wrong_kind }
         const n = vfs.fileSystem().node(d.*.index)
         if n.*.kind == NodeKind.terminal { return Status.wrong_kind }
+        const at = d.position()
         if whence > 2 { return Status.invalid }
         var base: isize = 0
-        if whence == 1 { base = @intCast(isize, d.*.offset) }
+        if whence == 1 { base = @intCast(isize, at.*) }
         if whence == 2 { base = @intCast(isize, Stat.sizeOf(n)) }
+        // (Where the file is or ends, and an offset the program chose:
+        // a sum past the largest place there is is no place.)
+        if to > 0 && base > 9223372036854775807 - to { return Status.invalid }
         const position = base + to
         if position < 0 { return Status.invalid }
-        d.*.offset = @bitCast(usize, position)
+        at.* = @bitCast(usize, position)
         return position
     }
 
@@ -814,19 +1111,21 @@ pub const Descriptors = struct {
         return 0
     }
 
-    // A read or write at `offset` of the file `fd` (its own offset and
-    // O_APPEND left as they are): the bytes, -errno, or wait.BLOCKED.
+    // A read or write at `offset` of the file `fd` (the place it reads on
+    // from, shared or its own, and O_APPEND left as they are): the bytes,
+    // -errno, or wait.BLOCKED.
     pub fn transferAt(self: *Self, fd: isize, buffer: [*]u8, length: usize, offset: usize, writing: bool, waiting: *wait.Wait) -> isize {
         const slot = self.get(fd)
         if slot == null { return Status.invalid_handle }
         if slot.?.*.kind != Kind.node || vfs.fileSystem().node(slot.?.*.index).*.kind == NodeKind.terminal { return Status.wrong_kind }
         if @bitCast(isize, offset) < 0 { return Status.invalid }
-        const saved = slot.?.*.offset
+        const at = slot.?.position()
+        const saved = at.*
         const savedFlags = slot.?.*.flags
-        slot.?.*.offset = offset
+        at.* = offset
         slot.?.*.flags &= ~Open.APPEND
         const result = if writing { self.write(fd, buffer, length, waiting) } else { self.read(fd, buffer, length, waiting) }
-        slot.?.*.offset = saved
+        at.* = saved
         slot.?.*.flags = savedFlags
         return result
     }
@@ -844,7 +1143,7 @@ pub const Descriptors = struct {
     pub fn readBound(self: *Self, fd: isize, capacity: usize) -> usize {
         const slot = self.get(fd)
         if slot == null { return capacity }
-        return boundOf(slot.?, slot.?.*.offset, capacity)
+        return boundOf(slot.?, slot.?.position().*, capacity)
     }
 
     pub fn readBoundAt(self: *Self, fd: isize, offset: usize, capacity: usize) -> usize {
@@ -932,7 +1231,8 @@ pub const Descriptors = struct {
         const directory = d.*.index
         if !tree.node(directory).isDirectory() { return Status.not_directory }
         var used: usize = 0
-        var offset = d.*.offset
+        const place = d.position()
+        var offset = place.*
         while offset < tree.slotCount(directory) + 2 {
             const at = offset
             var name: [*]const u8 = undefined
@@ -969,7 +1269,7 @@ pub const Descriptors = struct {
             }
             offset += 1
         }
-        if write { d.*.offset = offset }
+        if write { place.* = offset }
         return @intCast(isize, used)
     }
 }

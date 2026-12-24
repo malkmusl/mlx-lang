@@ -33,7 +33,8 @@ WEBCORE_EXPORT const String& dataDirectory();
 WEBCORE_EXPORT const String& cacheDirectory();
 
 // The page configuration's providers of the profile: the cookie jar, web
-// sockets, web storage and IndexedDB.
+// sockets, web storage and IndexedDB; and the page's identity, when it
+// has none.
 WEBCORE_EXPORT void configure(PageConfiguration&);
 
 // A page opened by another (window.open, a link's target): it starts

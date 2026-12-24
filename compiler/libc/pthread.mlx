@@ -7,11 +7,14 @@
 // pthread_cond_t 48, pthread_rwlock_t 56, pthread_barrier_t 32) with their
 // static initializers all zero, so programs' PTHREAD_*_INITIALIZERs work.
 const sys = @import("./sys.mlx")
+// (Linux's thread start, startThread.)
+const calls = @import("./sys_calls.mlx")
 const errno = @import("./errno.mlx")
 const tcb = @import("./tcb.mlx")
 const heap = @import("./heap.mlx")
 const unistd = @import("./unistd.mlx")
 const loader = @import("./loader.mlx")
+const stdlib = @import("./stdlib.mlx")
 const builtin = @import("builtin")
 const brix = @import("../../std/bootstrap/os/brix.mlx")
 
@@ -19,9 +22,12 @@ const DEFAULT_STACK: usize = 8388608
 const GUARD: usize = 4096
 const SIGNAL_STACK: usize = 262144
 
-// Keys: destructors, and the generation that tells a reused key apart.
+// Keys: destructors, and the generation that tells a reused key apart
+// (advanced by pthread_key_create and pthread_key_delete; a thread's
+// value counts only while the generation stored beside it is the key's).
 var keyUsed: [128]u8 = undefined
 var keyDestructors: [128]usize = undefined
+var keyGenerations: [128]u64 = undefined
 var keyLock: u32 = 0
 
 // Threads this library started, for pthread_join and detach to tell them
@@ -30,10 +36,24 @@ var threadsLock: u32 = 0
 var freeStacks: [32]usize = undefined
 var freeStackSizes: [32]usize = undefined
 var freeStackCount: usize = 0
+// Finished detached threads beyond those 32, linked through tcb.NEXT:
+// unmapped by the next pthread_create once the kernel has cleared their
+// id words (a thread cannot unmap the stack it still runs on).
+var retiredBlocks: usize = 0
 // The threads started here and still joinable, linked through tcb.NEXT: a
 // handle of a thread already joined or released is refused (ESRCH) rather
 // than read from memory that is gone.
 var liveThreads: usize = 0
+// The threads running: the first, and those pthread_create started that
+// have not ended. The one that brings it to 0 ends the process with
+// exit(0) (stdio flushed, atexit handlers run), as glibc's last thread
+// does, not with the bare system call.
+var runningThreads: u32 = 1
+
+// A thread's end: the process's, by exit(0), when it is the last one.
+fn leaveThread() -> void {
+    if @atomicRmw(u32, &runningThreads, sub, 1, acq_rel) == 1 { stdlib.exit(0) }
+}
 
 fn remember(block: usize) -> void {
     sys.lock(&threadsLock)
@@ -219,22 +239,31 @@ pub export fn __mlxlibc_thread_start(block: usize) -> usize {
     }
     const result = sys.call1Result(sys.getPointer(block + tcb.START), sys.getPointer(block + tcb.ARGUMENT))
     finishThread(block, result)
-    if comptime builtin.os == builtin.Os.brixos { brix.threadExit(0, 0, 0) }
+    leaveThread()
+    if comptime builtin.os == builtin.Os.brixos { unsafe { brix.threadExit(0, 0, 0) } }
     return 0
+}
+
+// The key of C++'s thread_local objects (gnu.mlx; KEY_COUNT: none made):
+// destroyed before the other keys' values, which they may use.
+pub var objectsKey: usize = tcb.KEY_COUNT
+
+fn runDestructor(block: usize, key: usize) -> bool {
+    const value = sys.getPointer(block + tcb.KEYS + key * 8)
+    const current = sys.get64(block + tcb.KEY_GENERATIONS + key * 8) == keyGenerations[key]
+    if value == 0 || !current || keyUsed[key] == 0 || keyDestructors[key] == 0 { return false }
+    sys.putPointer(block + tcb.KEYS + key * 8, 0)
+    sys.call1(keyDestructors[key], value)
+    return true
 }
 
 fn runDestructors(block: usize) -> void {
     var round: usize = 0
     while round < 4 {
-        var any = false
+        var any = objectsKey < tcb.KEY_COUNT && runDestructor(block, objectsKey)
         var key: usize = 0
         while key < tcb.KEY_COUNT {
-            const value = sys.getPointer(block + tcb.KEYS + key * 8)
-            if value != 0 && keyUsed[key] != 0 && keyDestructors[key] != 0 {
-                sys.putPointer(block + tcb.KEYS + key * 8, 0)
-                sys.call1(keyDestructors[key], value)
-                any = true
-            }
+            if runDestructor(block, key) { any = true }
             key += 1
         }
         if !any { return }
@@ -256,6 +285,9 @@ fn finishThread(block: usize, result: usize) -> void {
             freeStacks[freeStackCount] = sys.getPointer(block + tcb.STACK)
             freeStackSizes[freeStackCount] = sys.getPointer(block + tcb.STACK_SIZE)
             freeStackCount += 1
+        } else {
+            sys.putPointer(block + tcb.NEXT, retiredBlocks)
+            retiredBlocks = block
         }
         sys.unlock(&threadsLock)
     }
@@ -263,6 +295,18 @@ fn finishThread(block: usize, result: usize) -> void {
 
 fn takeFreeStack(size: usize) -> usize {
     sys.lock(&threadsLock)
+    var link: usize = @intFromPtr(&retiredBlocks)
+    while sys.getPointer(link) != 0 {
+        const retired = sys.getPointer(link)
+        if @atomicLoad(u32, sys.word(retired + tcb.TID), acquire) == 0 {
+            sys.putPointer(link, sys.getPointer(retired + tcb.NEXT))
+            const base = sys.getPointer(retired + tcb.STACK)
+            const length = sys.getPointer(retired + tcb.STACK_SIZE)
+            _ = sys.munmap(base, length)
+        } else {
+            link = retired + tcb.NEXT
+        }
+    }
     var index: usize = 0
     var found: usize = 0
     while index < freeStackCount && found == 0 {
@@ -301,7 +345,7 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
         mapping = sys.mmap(total, sys.PROT_READ | sys.PROT_WRITE, sys.MAP_PRIVATE | sys.MAP_ANONYMOUS | sys.MAP_NORESERVE)
         if mapping == sys.MAP_FAILED { return sys.EAGAIN }
         if comptime builtin.os == builtin.Os.brixos {
-            if brix.memoryReserve(mapping + SIGNAL_STACK, GUARD) < 0 {
+            if unsafe { brix.memoryReserve(mapping + SIGNAL_STACK, GUARD) } < 0 {
                 _ = sys.munmap(mapping, total)
                 return sys.EAGAIN
             }
@@ -332,6 +376,7 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
     // end; 1 meanwhile, so a join does not see 0 too soon.
     sys.put32(block + tcb.TID, 1)
     remember(block)
+    _ = @atomicRmw(u32, &runningThreads, add, 1, acq_rel)
     var started: isize = 0
     if comptime builtin.os == builtin.Os.brixos {
         var record: brix.ThreadStart = undefined
@@ -344,12 +389,13 @@ pub export fn pthread_create(thread: usize, attributes: usize, start: usize, arg
         record.exitWord = block + tcb.TID
         record.flags = brix.Threads.DETACHED
         record.reserved = 0
-        started = brix.threadCreate(&record)
+        started = unsafe { brix.threadCreate(&record) }
     } else {
         const flags = sys.CLONE_VM | sys.CLONE_FS | sys.CLONE_FILES | sys.CLONE_SIGHAND | sys.CLONE_THREAD | sys.CLONE_SYSVSEM | sys.CLONE_SETTLS | sys.CLONE_PARENT_SETTID | sys.CLONE_CHILD_CLEARTID | sys.CLONE_CHILD_SETTID
-        started = @spawnThread(flags, block - tls_size, block + tcb.TID, block + tcb.TID, block, __mlxlibc_thread_start, block)
+        started = unsafe { calls.startThread(flags, block - tls_size, block + tcb.TID, block + tcb.TID, block, __mlxlibc_thread_start, block) }
     }
     if started < 0 {
+        _ = @atomicRmw(u32, &runningThreads, sub, 1, acq_rel)
         forget(block)
         _ = sys.munmap(mapping, total)
         if comptime builtin.os == builtin.Os.brixos { return sys.EAGAIN }
@@ -391,7 +437,8 @@ pub export fn pthread_timedjoin_np(thread: usize, result: usize, deadline: usize
     if block == 0 { return sys.ESRCH }
     while @atomicLoad(u32, sys.word(block + tcb.TID), acquire) != 0 {
         var relative: [2]i64 = [2]i64{ 0, 0 }
-        if !relativeTimeout(deadline, 0, &relative) { return sys.ETIMEDOUT }
+        const left = relativeTimeout(deadline, 0, &relative)
+        if left != 0 { return left }
         const seen = @atomicLoad(u32, sys.word(block + tcb.TID), acquire)
         if seen != 0 {
             const waited = sys.futexWait(block + tcb.TID, seen, @intFromPtr(&relative), false)
@@ -418,7 +465,14 @@ pub export fn pthread_detach(thread: usize) -> i32 {
 
 pub export fn pthread_exit(result: usize) -> void {
     const block = tcb.current()
-    if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 { finishThread(block, result) }
+    if block != 0 && tcb.isOurs(block) && sys.get32(block + tcb.OWN) != 0 {
+        finishThread(block, result)
+    } else if block != 0 {
+        // The first thread (or one another library started): its keys'
+        // destructors run too.
+        runDestructors(block)
+    }
+    leaveThread()
     _ = sys.syscall1(sys.SYS_exit, 0)
 }
 
@@ -462,7 +516,7 @@ fn threadId(thread: usize) -> u32 {
         // the one that takes the process's events (mlxlibc never moves
         // them to another).
         if block != 0 && block == thread {
-            const first = brix.threadGet(0, brix.ThreadControl.EVENT_THREAD, 0, 0)
+            const first = unsafe { brix.threadGet(0, brix.ThreadControl.EVENT_THREAD, 0, 0) }
             if first > 0 { return @intCast(u32, first) }
         }
     }
@@ -627,6 +681,7 @@ pub export fn pthread_key_create(key: usize, destructor: usize) -> i32 {
     }
     keyUsed[index] = 1
     keyDestructors[index] = destructor
+    keyGenerations[index] += 1
     sys.unlock(&keyLock)
     sys.put32(key, @intCast(u32, index))
     return 0
@@ -637,6 +692,7 @@ pub export fn pthread_key_delete(key: u32) -> i32 {
     sys.lock(&keyLock)
     keyUsed[@intCast(usize, key)] = 0
     keyDestructors[@intCast(usize, key)] = 0
+    keyGenerations[@intCast(usize, key)] += 1
     sys.unlock(&keyLock)
     return 0
 }
@@ -645,14 +701,18 @@ pub export fn pthread_getspecific(key: u32) -> usize {
     if @intCast(usize, key) >= tcb.KEY_COUNT { return 0 }
     const block = tcb.current()
     if block == 0 { return 0 }
-    return sys.getPointer(block + tcb.KEYS + @intCast(usize, key) * 8)
+    const index = @intCast(usize, key)
+    if sys.get64(block + tcb.KEY_GENERATIONS + index * 8) != keyGenerations[index] { return 0 }
+    return sys.getPointer(block + tcb.KEYS + index * 8)
 }
 
 pub export fn pthread_setspecific(key: u32, value: usize) -> i32 {
     if @intCast(usize, key) >= tcb.KEY_COUNT || keyUsed[@intCast(usize, key)] == 0 { return sys.EINVAL }
     const block = tcb.current()
     if block == 0 { return sys.ENOMEM }
-    sys.putPointer(block + tcb.KEYS + @intCast(usize, key) * 8, value)
+    const index = @intCast(usize, key)
+    sys.putPointer(block + tcb.KEYS + index * 8, value)
+    sys.put64(block + tcb.KEY_GENERATIONS + index * 8, keyGenerations[index])
     return 0
 }
 
@@ -684,26 +744,56 @@ pub export fn __pthread_once(control: usize, routine: usize) -> i32 { return pth
 // Word 0 the futex (0 free, 1 taken, 2 taken with waiters), word 1 the
 // recursion count, word 2 the owner, word 4 the kind (0 normal, 1
 // recursive, 2 error-checking), as glibc lays them out.
+//
+// A mutex whose protocol is PTHREAD_PRIO_INHERIT (the kind's bit
+// KIND_INHERIT, as glibc has it) is on brixOS one the kernel knows the
+// holder of: word 0 is 0 when it is free and else the native id of the
+// thread that holds it, with bit 31 while threads wait for it. A thread
+// that finds it held waits with memory_wait's flag owner, so that the
+// holder is served by the highest priority among those that wait for
+// it (and whoever that holder waits for in turn); the unlock of a mutex
+// with waiters is memory_wake's hand-over, by which the kernel writes
+// the next holder's id into the word and wakes exactly that thread,
+// the one with the highest priority that waited longest. No thread
+// that comes by in between can take the mutex from it. On Linux the
+// protocol is kept and the mutex is a plain one.
 
 const KIND_NORMAL: i32 = 0
 const KIND_RECURSIVE: i32 = 1
 const KIND_ERRORCHECK: i32 = 2
+const KIND_INHERIT: i32 = 32
+// A mutex attribute's protocol, above its kind (glibc's place for it).
+const PROTOCOL_SHIFT: u5 = 28
 
 fn mutexKind(mutex: usize) -> i32 { return sys.getI32(mutex + 16) & 3 }
 
-fn relativeTimeout(deadline: usize, clock: i32, relative: *[2]i64) -> bool {
+fn inherits(mutex: usize) -> bool {
+    if comptime builtin.os == builtin.Os.brixos { return sys.getI32(mutex + 16) & KIND_INHERIT != 0 }
+    return false
+}
+
+// The time left until the absolute `deadline` of `clock`, in `relative`:
+// 0, or the error the wait ends with: EINVAL for a tv_nsec outside a
+// second (POSIX), ETIMEDOUT for a time that has passed.
+fn relativeTimeout(deadline: usize, clock: i32, relative: *[2]i64) -> i32 {
     var now: [2]i64 = [2]i64{ 0, 0 }
     _ = sys.syscall2(sys.SYS_clock_gettime, sys.int(clock), @intFromPtr(&now))
-    var seconds = @bitCast(i64, sys.get64(deadline)) - now[0]
-    var nanoseconds = @bitCast(i64, sys.get64(deadline + 8)) - now[1]
+    const until_seconds = @bitCast(i64, sys.get64(deadline))
+    const until_nanoseconds = @bitCast(i64, sys.get64(deadline + 8))
+    if until_nanoseconds < 0 || until_nanoseconds >= 1000000000 { return sys.EINVAL }
+    // (A time before the clock's start has passed: it is not subtracted
+    // from, the least i64 would leave the word.)
+    if until_seconds < 0 || now[0] < 0 { return sys.ETIMEDOUT }
+    var seconds = until_seconds - now[0]
+    var nanoseconds = until_nanoseconds - now[1]
     if nanoseconds < 0 {
         nanoseconds += 1000000000
         seconds -= 1
     }
-    if seconds < 0 { return false }
+    if seconds < 0 { return sys.ETIMEDOUT }
     relative.*[0] = seconds
     relative.*[1] = nanoseconds
-    return true
+    return 0
 }
 
 fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
@@ -719,7 +809,8 @@ fn lockWord(word: *u32, deadline: usize, clock: i32) -> i32 {
         if wait {
             if deadline != 0 {
                 var relative: [2]i64 = [2]i64{ 0, 0 }
-                if !relativeTimeout(deadline, clock, &relative) { return sys.ETIMEDOUT }
+                const left = relativeTimeout(deadline, clock, &relative)
+            if left != 0 { return left }
                 const waited = sys.futexWait(@intFromPtr(word), 2, @intFromPtr(&relative), false)
                 if waited == -110 { return sys.ETIMEDOUT }
             } else {
@@ -738,7 +829,93 @@ fn unlockWord(word: *u32) -> void {
     if previous == 2 { _ = sys.futexWake(@intFromPtr(word), 1, false) }
 }
 
+// The monotonic deadline `relative` (seconds, nanoseconds: what
+// relativeTimeout gives) after `now`, the last there is for a time that
+// lies beyond it.
+fn deadlineIn(now: usize, relative: *const [2]i64) -> usize {
+    const latest: usize = brix.MemoryWait.FOREVER - 1
+    const seconds = @bitCast(usize, relative.*[0])
+    const nanoseconds = @bitCast(usize, relative.*[1])
+    if seconds > (latest - now) / 1000000000 { return latest }
+    const whole = now + seconds * 1000000000
+    return if nanoseconds > latest - whole { latest } else { whole + nanoseconds }
+}
+
+// brixOS, a mutex that inherits: taken by the calling thread, waiting
+// until `deadline` for it (0: without end; `attempt`: not at all).
+fn inheritLock(mutex: usize, deadline: usize, clock: i32, attempt: bool) -> i32 {
+    const kind = mutexKind(mutex)
+    const word = sys.word(mutex)
+    const me = brix.threadSelf()
+    // (Whether the kernel is asked to serve the holder: not when the
+    // word names no thread it can, which is one that ended with the
+    // mutex or one of the process this one branched from. Such a mutex
+    // is never unlocked, and the wait for it a plain one.)
+    var lends = true
+    while true {
+        const seen = @atomicLoad(u32, word, acquire)
+        const holder = seen & brix.MemoryWait.HOLDER
+        if holder == 0 {
+            const taken = @cmpxchgStrong(u32, word, seen, me | (seen & ~brix.MemoryWait.HOLDER), acquire, monotonic)
+            if taken.0 { break }
+            continue
+        }
+        if holder == me && kind != KIND_NORMAL {
+            if kind == KIND_ERRORCHECK { return if attempt { sys.EBUSY } else { sys.EDEADLK } }
+            sys.put32(mutex + 4, sys.get32(mutex + 4) + 1)
+            return 0
+        }
+        if attempt { return sys.EBUSY }
+        var marked = seen
+        if seen & brix.MemoryWait.OTHERS_WAIT == 0 {
+            marked = seen | brix.MemoryWait.OTHERS_WAIT
+            if !@cmpxchgStrong(u32, word, seen, marked, acquire, monotonic).0 { continue }
+        }
+        var until = brix.MemoryWait.FOREVER
+        if deadline != 0 {
+            var relative: [2]i64 = [2]i64{ 0, 0 }
+            const left = relativeTimeout(deadline, clock, &relative)
+            if left != 0 { return left }
+            until = deadlineIn(brix.clock(brix.Clock.MONOTONIC), &relative)
+        }
+        const waited = brix.memoryWait(word, marked, until, if lends && holder != me { brix.MemoryWait.OWNER } else { 0 })
+        if waited == 0 {
+            // (Woken: by a hand-over, and then the word names this
+            // thread. Any other wake: look again.)
+            if @atomicLoad(u32, word, acquire) & brix.MemoryWait.HOLDER == me { break }
+            continue
+        }
+        if waited == -brix.Status.timed_out { return sys.ETIMEDOUT }
+        if waited == -brix.Status.owner_gone || waited == -brix.Status.not_found || waited == -brix.Status.invalid { lends = false }
+    }
+    sys.put32(mutex + 8, me)
+    sys.put32(mutex + 4, 1)
+    return 0
+}
+
+fn inheritUnlock(mutex: usize) -> i32 {
+    const kind = mutexKind(mutex)
+    const word = sys.word(mutex)
+    const seen = @atomicLoad(u32, word, acquire)
+    if kind != KIND_NORMAL {
+        if seen & brix.MemoryWait.HOLDER != brix.threadSelf() { return sys.EPERM }
+        const count = sys.get32(mutex + 4)
+        if count > 1 {
+            sys.put32(mutex + 4, count - 1)
+            return 0
+        }
+    }
+    sys.put32(mutex + 8, 0)
+    sys.put32(mutex + 4, 0)
+    if seen & brix.MemoryWait.OTHERS_WAIT == 0 && @cmpxchgStrong(u32, word, seen, 0, release, monotonic).0 { return 0 }
+    // (Threads wait, or one is about to: the kernel names the next
+    // holder, or writes 0 when none waits after all.)
+    _ = brix.memoryWake(word, 1, brix.MemoryWake.HAND_OVER)
+    return 0
+}
+
 fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
+    if inherits(mutex) { return inheritLock(mutex, deadline, clock, false) }
     const kind = mutexKind(mutex)
     const me = sys.getTid()
     if kind != KIND_NORMAL && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
@@ -755,7 +932,10 @@ fn mutexLock(mutex: usize, deadline: usize, clock: i32) -> i32 {
 
 pub export fn pthread_mutex_init(mutex: usize, attributes: usize) -> i32 {
     sys.fill(mutex, 0, 40)
-    if attributes != 0 { sys.putI32(mutex + 16, sys.getI32(attributes) & 3) }
+    if attributes != 0 {
+        const asked = sys.getI32(attributes)
+        sys.putI32(mutex + 16, (asked & 3) | (if (asked >> PROTOCOL_SHIFT) & 3 == 1 { KIND_INHERIT } else { 0 }))
+    }
     return 0
 }
 pub export fn pthread_mutex_destroy(mutex: usize) -> i32 { return 0 }
@@ -764,6 +944,7 @@ pub export fn pthread_mutex_timedlock(mutex: usize, deadline: usize) -> i32 { re
 pub export fn pthread_mutex_clocklock(mutex: usize, clock: i32, deadline: usize) -> i32 { return mutexLock(mutex, deadline, clock) }
 
 pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
+    if inherits(mutex) { return inheritLock(mutex, 0, 0, true) }
     const kind = mutexKind(mutex)
     const me = sys.getTid()
     if kind == KIND_RECURSIVE && @atomicLoad(u32, sys.word(mutex), acquire) != 0 && sys.get32(mutex + 8) == me {
@@ -778,6 +959,7 @@ pub export fn pthread_mutex_trylock(mutex: usize) -> i32 {
 }
 
 pub export fn pthread_mutex_unlock(mutex: usize) -> i32 {
+    if inherits(mutex) { return inheritUnlock(mutex) }
     const kind = mutexKind(mutex)
     if kind != KIND_NORMAL {
         if @atomicLoad(u32, sys.word(mutex), acquire) == 0 || sys.get32(mutex + 8) != sys.getTid() { return sys.EPERM }
@@ -801,7 +983,7 @@ pub export fn pthread_mutexattr_init(attributes: usize) -> i32 {
 pub export fn pthread_mutexattr_destroy(attributes: usize) -> i32 { return 0 }
 pub export fn pthread_mutexattr_settype(attributes: usize, kind: i32) -> i32 {
     if kind < 0 || kind > 3 { return sys.EINVAL }
-    sys.putI32(attributes, if kind == 3 { 0 } else { kind })
+    sys.putI32(attributes, (sys.getI32(attributes) & ~@intCast(i32, 3)) | (if kind == 3 { 0 } else { kind }))
     return 0
 }
 pub export fn pthread_mutexattr_gettype(attributes: usize, kind: usize) -> i32 {
@@ -813,7 +995,18 @@ pub export fn pthread_mutexattr_getpshared(attributes: usize, shared: usize) -> 
     sys.putI32(shared, 0)
     return 0
 }
-pub export fn pthread_mutexattr_setprotocol(attributes: usize, protocol: i32) -> i32 { return 0 }
+// PTHREAD_PRIO_NONE (0) and PTHREAD_PRIO_INHERIT (1); a priority ceiling
+// (PTHREAD_PRIO_PROTECT, 2) is not supported.
+pub export fn pthread_mutexattr_setprotocol(attributes: usize, protocol: i32) -> i32 {
+    if protocol == 2 { return sys.ENOTSUP }
+    if protocol != 0 && protocol != 1 { return sys.EINVAL }
+    sys.putI32(attributes, (sys.getI32(attributes) & ~(@intCast(i32, 3) << PROTOCOL_SHIFT)) | (protocol << PROTOCOL_SHIFT))
+    return 0
+}
+pub export fn pthread_mutexattr_getprotocol(attributes: usize, protocol: usize) -> i32 {
+    sys.putI32(protocol, (sys.getI32(attributes) >> PROTOCOL_SHIFT) & 3)
+    return 0
+}
 pub export fn pthread_mutexattr_setrobust(attributes: usize, robust: i32) -> i32 { return 0 }
 
 // --- condition variables --------------------------------------------------------------
@@ -835,8 +1028,9 @@ fn condWait(cond: usize, mutex: usize, deadline: usize, clock_override: i32) -> 
     if deadline != 0 {
         const clock = if clock_override >= 0 { clock_override } else { sys.getI32(cond + 8) }
         var relative: [2]i64 = [2]i64{ 0, 0 }
-        if !relativeTimeout(deadline, clock, &relative) {
-            status = sys.ETIMEDOUT
+        const left = relativeTimeout(deadline, clock, &relative)
+        if left != 0 {
+            status = left
         } else {
             const waited = sys.futexWait(cond, sequence, @intFromPtr(&relative), false)
             if waited == -110 { status = sys.ETIMEDOUT }
@@ -893,9 +1087,24 @@ pub export fn pthread_rwlock_init(lock: usize, attributes: usize) -> i32 {
 }
 pub export fn pthread_rwlock_destroy(lock: usize) -> i32 { return 0 }
 
-fn rwWait(lock: usize) -> void {
-    const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
-    _ = sys.futexWait(lock + 4, generation, 0, false)
+// Sleeps until a release after the one that made `generation`: the
+// caller reads it before it looks at the lock, so an unlock between that
+// look and the sleep changes the word and the sleep returns at once.
+// With a deadline (a CLOCK_REALTIME timespec; 0 for none): EINVAL for a
+// tv_nsec outside [0, 1e9), ETIMEDOUT once it has passed, 0 otherwise.
+fn rwWait(lock: usize, generation: u32, deadline: usize) -> i32 {
+    if deadline == 0 {
+        _ = sys.futexWait(lock + 4, generation, 0, false)
+        return 0
+    }
+    const nanoseconds = @bitCast(i64, sys.get64(deadline + 8))
+    if nanoseconds < 0 || nanoseconds >= 1000000000 { return sys.EINVAL }
+    var relative: [2]i64 = [2]i64{ 0, 0 }
+    const left = relativeTimeout(deadline, 0, &relative)
+        if left != 0 { return left }
+    const waited = sys.futexWait(lock + 4, generation, @intFromPtr(&relative), false)
+    if waited == -110 { return sys.ETIMEDOUT }
+    return 0
 }
 
 fn rwRelease(lock: usize) -> void {
@@ -903,18 +1112,22 @@ fn rwRelease(lock: usize) -> void {
     _ = sys.futexWake(lock + 4, 2147483647, false)
 }
 
-pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 {
+fn rwRead(lock: usize, deadline: usize) -> i32 {
     while true {
+        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
         const state = @atomicLoad(u32, sys.word(lock), acquire)
         if state & WRITER == 0 {
             const taken = @cmpxchgWeak(u32, sys.word(lock), state, state + 1, acq_rel, acquire)
             if taken.0 { return 0 }
             continue
         }
-        rwWait(lock)
+        const status = rwWait(lock, generation, deadline)
+        if status != 0 { return status }
     }
     return 0
 }
+
+pub export fn pthread_rwlock_rdlock(lock: usize) -> i32 { return rwRead(lock, 0) }
 
 pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
     while true {
@@ -926,14 +1139,18 @@ pub export fn pthread_rwlock_tryrdlock(lock: usize) -> i32 {
     return 0
 }
 
-pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 {
+fn rwWrite(lock: usize, deadline: usize) -> i32 {
     while true {
+        const generation = @atomicLoad(u32, sys.word(lock + 4), acquire)
         const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
         if taken.0 { return 0 }
-        rwWait(lock)
+        const status = rwWait(lock, generation, deadline)
+        if status != 0 { return status }
     }
     return 0
 }
+
+pub export fn pthread_rwlock_wrlock(lock: usize) -> i32 { return rwWrite(lock, 0) }
 
 pub export fn pthread_rwlock_trywrlock(lock: usize) -> i32 {
     const taken = @cmpxchgStrong(u32, sys.word(lock), 0, WRITER, acq_rel, acquire)
@@ -954,8 +1171,8 @@ pub export fn pthread_rwlock_unlock(lock: usize) -> i32 {
     return 0
 }
 
-pub export fn pthread_rwlock_timedrdlock(lock: usize, deadline: usize) -> i32 { return pthread_rwlock_rdlock(lock) }
-pub export fn pthread_rwlock_timedwrlock(lock: usize, deadline: usize) -> i32 { return pthread_rwlock_wrlock(lock) }
+pub export fn pthread_rwlock_timedrdlock(lock: usize, deadline: usize) -> i32 { return rwRead(lock, deadline) }
+pub export fn pthread_rwlock_timedwrlock(lock: usize, deadline: usize) -> i32 { return rwWrite(lock, deadline) }
 pub export fn pthread_rwlockattr_init(attributes: usize) -> i32 {
     sys.put64(attributes, 0)
     return 0
@@ -1053,7 +1270,8 @@ pub export fn sem_timedwait(semaphore: usize, deadline: usize) -> i32 {
             continue
         }
         var relative: [2]i64 = [2]i64{ 0, 0 }
-        if !relativeTimeout(deadline, 0, &relative) { return errno.failWith(sys.ETIMEDOUT) }
+        const left = relativeTimeout(deadline, 0, &relative)
+        if left != 0 { return errno.failWith(left) }
         _ = @atomicRmw(u32, sys.word(semaphore + 4), add, 1, acq_rel)
         const waited = sys.futexWait(semaphore, 0, @intFromPtr(&relative), false)
         _ = @atomicRmw(u32, sys.word(semaphore + 4), sub, 1, acq_rel)

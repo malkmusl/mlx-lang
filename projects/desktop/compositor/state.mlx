@@ -12,6 +12,7 @@ const tt = @import("std.truetype")
 const ui = @import("std.ui")
 const ui_scheme = @import("std.ui.scheme")
 const turns_module = @import("std.turns")
+const loop_count = @import("./loop_count.mlx")
 
 pub const Allocator = std.allocator.Allocator
 pub const Vector = std.vector.Vector
@@ -137,6 +138,15 @@ pub const SWIPE_KIND_NONE: u8 = 0
 pub const SWIPE_KIND_STRIP: u8 = 1
 pub const SWIPE_KIND_WORKSPACE: u8 = 2
 
+// Parts of the output that do not touch each other, at most PARTS of them
+// (scene.mlx's partsTake joins them; the record has room for the one that
+// is being taken in).
+pub const PARTS: usize = 8
+pub const Parts = struct {
+    rects: [9]ui.Rect
+    count: usize
+}
+
 pub const Compositor = struct {
     allocator: Allocator
     server: wl.server.Display
@@ -185,6 +195,12 @@ pub const Compositor = struct {
     // (`card-hidden-surfaces`: off, a surface wholly under an opaque one
     // is drawn all the same, unless that one covers all the frame draws.)
     noHiddenSkip: bool
+    // (`card-kept-flat`: off, a window that wobbles is drawn flat anew in
+    // every frame, before it is bent.)
+    noKeptFlat: bool
+    // (`card-damage-list`: off, a frame composes the one rectangle around
+    // everything that changed, not each part that did.)
+    noDamageList: bool
     noKeptBlurs: bool
     noKeptBars: bool
     noStaticCopies: bool
@@ -199,6 +215,29 @@ pub const Compositor = struct {
     // (microseconds): the longest time between one wait's end and the
     // next wait's beginning, in which no input and no client is served.
     loopStall: usize
+    // What the loop does, counted (loop_count.mlx): its turns and those
+    // for nothing, the waits that failed, what was ready, and who asked
+    // for the frames; the perf line says them and begins them again.
+    loopCount: loop_count.Count
+    // What the loop served since it began: counted on wherever something
+    // is really taken (a client's request, a helper's message, a byte of
+    // the keyboard or the mouse, an input event, a frame begun), so that
+    // the loop sees whether a turn served anything.
+    served: usize
+    // Who raises damage now (loop_count's COMMIT, POINTER, ANIMATION,
+    // COUNTER; 0: nobody the compositor names) and the mark of the frame
+    // that will take the damage raised so far (scene.takeDamage counts
+    // it for those who asked and begins the next one's).
+    asking: u8
+    asked: u8
+    // For the perf line: the compositor's own processor time when the
+    // line's period began (nanoseconds; 0: not known), and in the period
+    // the card's dispatches and the clients' buffers imported into the
+    // card and uploaded to it.
+    processorUsed: u64
+    frameDispatches: usize
+    buffersImported: usize
+    buffersUploaded: usize
     // A frame is with the card, which may read the buffers the surfaces
     // show in place (vulkan.mlx says so from the frame's handing in until
     // the card is done with it). A buffer a surface shows no more is the
@@ -351,6 +390,17 @@ pub const Compositor = struct {
     // answer): the card's renderer composes that part of the output and
     // leaves the rest of the slot's frame as the frames before drew it.
     composeRegion: ui.Rect
+    // For the card's renderer, the same as short lists (Parts): what
+    // changed since the last frame, what each slot lacks, and what the
+    // slot asked for last lacks. Each list lies inside the rectangle of
+    // the same name above, and may leave most of it out: two windows that
+    // draw at the two ends of a wide output are two small parts of it.
+    damageParts: Parts
+    slotParts: [2]Parts
+    composeParts: Parts
+    // How many pixels that did not change a frame draws rather than being
+    // composed in one part more (scene.PART_PIXELS).
+    partPixels: i64
     frames: usize
     // The last composed frame (for --screenshot), its rows `lastFrameStride`
     // bytes apart.
@@ -663,6 +713,10 @@ pub const Compositor = struct {
     // Frames per second: the desktop's (frames presented) and, per
     // window, frames committed; counted since fpsStart, shown in title bars.
     desktopFrames: u32
+    // Of those, the frames the counter in the title bars alone asked for
+    // (scene.takeDamage): the numbers it shows leave them out, or it
+    // would count itself and never come to rest.
+    counterFrames: u32
     // How long presenting frames took since fpsStart (microseconds).
     presentMicros: usize
     // Of that, composing (the renderer's own work, with its copies).
@@ -690,6 +744,14 @@ pub const Compositor = struct {
     // took from what the card keeps.
     barsDrawn: usize
     barsKept: usize
+    // And the flat pictures of windows that wobble, open or are previewed:
+    // drawn, and used again as a frame before left them.
+    flatsDrawn: usize
+    flatsKept: usize
+    // And the frames composed in more than one part of the output
+    // (composeParts), and the parts they had together.
+    partedFrames: usize
+    partsComposed: usize
     // How long this process's submits had waited before the card began
     // them when the perf line was last said (nanoseconds, summed by the
     // system; 0: not known then): the line says the difference.
@@ -801,6 +863,22 @@ pub const Compositor = struct {
     // change of the display's mode (Question).
     outputs: Vector
     question: Question
+
+    // Rights (rights.mlx): off altogether (--rights off); whether the
+    // kernel names the system's programs (asked once); the locker the
+    // compositor started for the default lock command; the files
+    // --grant names; the compositor's own directory (Linux); and what
+    // was said in the log already (once per program and thing).
+    rightsOff: bool
+    rightsReady: bool
+    rightsKernel: bool
+    lockerPid: isize
+    grantCount: usize
+    grants: [4][*]const u8
+    ownDirectory: [256]u8
+    ownDirectoryLength: usize
+    saidCount: usize
+    said: [24]u32
 }
 
 // Bumped whenever a shared record changes in a way its size does not show
@@ -958,6 +1036,8 @@ pub const Buffer = struct {
     height: i32
     stride: i32
     format: u32
+    // Where it is in compositor.buffers: taken out in one step.
+    index: usize
 }
 
 // An object about one surface (a wp_viewport or wp_fractional_scale_v1 of
@@ -1034,6 +1114,12 @@ pub const Surface = struct {
     titleLength: usize
     fpsFrames: u32
     fps: u32
+    // The text in the title bar as it was drawn or reported changed last
+    // (scene.damageTitle, scene.drawTitle): the pixels its glyphs cover,
+    // from the title bar's top-left on (empty: none), and a number that
+    // changes with the glyphs and where they stand.
+    titleBox: ui.Rect
+    titleDrawn: u64
     // Toplevel size: what the compositor configured last (0 x 0: the
     // client's choice) and wants next, whether a configure still awaits
     // its ack and commit, and the client's limits (0: none).
@@ -1299,12 +1385,13 @@ pub const Surface = struct {
     blurCardSize: usize
     // What the card's renderer keeps of a toplevel's title bar (vulkan.mlx,
     // drawDecoration): the piece of the frame that holds the bar as a
-    // frame drew it, in a buffer on the card (a gpu.Buffer record's
-    // address with room for `barCardSize` bytes; 0: none). `barKept`:
-    // those pixels are what drawing the bar now would give, as long as it
-    // is the bar of this piece (`barRect`) on an output of this size,
-    // focused or not, with this button under the pointer and this title
-    // (scene.mlx, barKept).
+    // frame drew it, without the title (which is drawn over it in every
+    // frame), in a buffer on the card (a gpu.Buffer record's address with
+    // room for `barCardSize` bytes; 0: none). `barKept`: those pixels are
+    // what drawing the bar now would give, as long as it is the bar of
+    // this piece (`barRect`) on an output of this size, focused or not,
+    // with this button under the pointer, of a window maximized or not
+    // (its button's symbol; scene.mlx, barKept).
     barCard: usize
     barCardSize: usize
     barKept: bool
@@ -1333,7 +1420,7 @@ pub const Surface = struct {
     barOutputHeight: usize
     barFocused: bool
     barHovered: u8
-    barTitle: u64
+    barMaximized: bool
     hasInputRegion: bool
     inputOps: [32]RegionOp
     inputCount: usize

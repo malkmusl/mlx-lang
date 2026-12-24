@@ -1,8 +1,9 @@
 // std.tls: a TLS client, TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246) with
 // ECDHE, in Mlx on std.crypto and std.x509. What HTTPS needs of it:
 //
-//   - key exchange: X25519, P-256 and P-384 (a HelloRetryRequest for the
-//     latter two in TLS 1.3, ECDHE in TLS 1.2);
+//   - key exchange: X25519, P-256 and P-384 (in TLS 1.3 a server that
+//     wants one of the latter two asks for it with a HelloRetryRequest,
+//     the first time: setResumption; ECDHE in TLS 1.2);
 //   - ciphers: AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 (TLS 1.3's
 //     three suites; ECDHE-ECDSA and ECDHE-RSA with each in TLS 1.2);
 //   - signatures: RSA-PSS, RSA PKCS #1 v1.5 (TLS 1.2 and certificates),
@@ -13,20 +14,34 @@
 //   - the server's chain checked against a trust store and its name
 //     (std.x509), the result reported with GIO's flags, and the
 //     handshake paused for the caller to accept or refuse a chain that
-//     did not verify.
+//     did not verify; one that did is remembered by the process for a
+//     while (x509.verifyServer), so that the next connection to the
+//     host costs the server's own signature only;
+//   - a chain whose server left an intermediate out completed, when the
+//     caller gives a fetcher for it (setIssuerFetcher: the issuer is
+//     fetched from the address the certificate names, under std.x509's
+//     rules, and is a candidate for the path, never trusted by itself);
+//   - sessions taken up again, when the caller asks for it
+//     (setResumption, std.tls.sessions): TLS 1.3's tickets, with a new
+//     key exchange each time, TLS 1.2's tickets and session ids; then
+//     no certificate comes and no signature is checked;
+//   - in TLS 1.2, data a round trip earlier (setFalseStart).
 //
-// No session resumption, no 0-RTT, no client certificates (an empty one
-// is sent when a server asks).
+// No 0-RTT (a request sent with it could be replayed), no client
+// certificates (an empty one is sent when a server asks).
 //
 // The engine does no I/O itself: bytes from the network are given to it,
 // and what it has to send is taken from it, so that any transport can
-// carry it (GIO's streams, a socket, a pipe in a test):
+// carry it (GIO's streams, a socket, a pipe in a test). (The one thing
+// that may reach the network from within it is the caller's own issuer
+// fetcher, when one is set, while the chain is checked.)
 //
 //     var client: tls.Client = undefined
 //     tls.clientInit(&client, allocator)
 //     tls.setServerName(&client, "example.com")
 //     tls.setAlpn(&client, "\x08http/1.1")          // the wire list
 //     tls.setTrustStore(&client, &store)
+//     tls.setResumption(&client, 0, "", 443)        // when wished
 //     tls.start(&client)
 //     loop:
 //         send tls.pendingOutput(&client), then tls.outputSent(&client, n)
@@ -35,6 +50,8 @@
 //             checkCertificate (look at peerFlags, then
 //             tls.acceptCertificate(&client, yes)), closed, failed
 //     tls.write(&client, data, n)   tls.read(&client, out, room)
+//         (or tls.received(&client) and tls.taken(&client, n): the data
+//         where it is, without a copy)
 //     tls.close(&client)            tls.clientFree(&client)
 //
 // tls.handshake, tls.send and tls.receive do the same over a pair of
@@ -49,6 +66,8 @@ const x509 = @import("./x509.mlx")
 const record = @import("./tls/record.mlx")
 const wire = @import("./tls/wire.mlx")
 const schedule = @import("./tls/schedule.mlx")
+const sessions = @import("./tls/sessions.mlx")
+const time_module = @import("../bootstrap/time.mlx")
 const allocator_module = @import("../bootstrap/allocator.mlx")
 
 pub const Allocator = allocator_module.Allocator
@@ -109,10 +128,20 @@ const Phase = enum(u8) {
     done,
 }
 
-const INPUT_SIZE: usize = 20480
+// Four of the largest records and more: a read of the transport takes
+// what has come, not a record at a time.
+const INPUT_SIZE: usize = 69632
+// What a record may take at most (process refuses a longer one).
+const LARGEST_RECORD: usize = record.HEADER + record.MAX_PLAINTEXT + 2048
 const OUTPUT_SIZE: usize = 36864
 const MAX_HANDSHAKE: usize = 262144
 const MAX_PEERS: usize = 10
+// The server's certificates and the issuers fetched for them.
+const MAX_CANDIDATES: usize = 16
+// The longest cookie of a HelloRetryRequest sent back.
+const COOKIE_MAX: usize = 4096
+// The tickets of one connection that are kept, and looked at.
+const TICKETS_MAX: usize = 8
 
 pub const Client = struct {
     allocator: Allocator
@@ -138,15 +167,33 @@ pub const Client = struct {
     transcribing: bool
     clientRandom: [32]u8
     serverRandom: [32]u8
+    // The session id of the ClientHello: random, or a TLS 1.2 session's.
     sessionId: [32]u8
+    sessionIdLength: usize
+    // The key pairs whose shares the ClientHello had: X25519's, and one
+    // on a curve (ecGroup, 0: none).
+    x25519Sent: bool
     x25519Private: [32]u8
-    ecPrivate: [48]u8
+    x25519Public: [32]u8
     ecGroup: u64
+    ecPrivate: [48]u8
+    ecPublic: [97]u8
+    // The group whose share the first ClientHello has (0: the one this
+    // server is known to want, else X25519).
+    firstGroup: u64
+    // Whether TLS 1.3 looks like a TLS 1.2 session taken up, for the
+    // middleboxes in between (RFC 8446, D.4).
+    middleboxes: bool
+    // Whether TLS 1.2 may send data before the server's Finished
+    // (setFalseStart).
+    falseStart: bool
     group: u64
     retried: bool
-    // The first ClientHello until the server's choice of hash is known.
+    // The ClientHello sent last; its first helloLength bytes are not in
+    // the transcript yet (the hash is the server's choice).
     hello: [*]u8
     helloLength: usize
+    helloCapacity: usize
     cookie: [*]u8
     cookieLength: usize
     handshakeSecret: [64]u8
@@ -155,26 +202,57 @@ pub const Client = struct {
     serverSecret: [64]u8
     readKeys: record.Protection
     writeKeys: record.Protection
+    // Set when a handshake message installed new read keys: nothing may
+    // follow it in the bytes read under the old ones (RFC 8446 5.1).
+    readKeysChanged: bool
     sentChangeCipherSpec: bool
     extendedMasterSecret: bool
     renegotiationInfo: bool
     certificateRequested: bool
     requestContext: [256]u8
     requestContextLength: usize
+    // Resumption (setResumption), and the connection's own part in it:
+    // the key its sessions are found by, the session offered to the
+    // server (held until the connection is freed when it was taken), and
+    // the certificates of the full handshake this goes back to.
+    resumption: bool
+    sessionOwner: u64
+    sessionScope: [32]u8
+    sessionKey: sessions.Key
+    sessionGeneration: u64
+    offered: ?*sessions.Session
+    // Whether the server took it: no certificate came then, the peers are
+    // the session's.
+    resumed: bool
+    sessionChain: ?*sessions.Chain
+    provedAt: sessions.Moment
+    resumptionSecret: [64]u8
+    tickets: usize
+    // TLS 1.2: whether the server said it sends a ticket, the ticket until
+    // Finished, its lifetime, and the session id the server gave.
+    ticketExpected: bool
+    ticket: [*]u8
+    ticketLength: usize
+    ticketSeconds: u64
+    serverSession: [32]u8
+    serverSessionLength: usize
     // TLS 1.2's server key share.
     peerGroup: u64
     peerShare: [133]u8
     peerShareLength: usize
 
+    // What was received and not yet used: inputLength bytes from
+    // inputStart.
     input: [*]u8
+    inputStart: usize
     inputLength: usize
     output: [*]u8
     outputLength: usize
     handshake: [*]u8
     handshakeLength: usize
     handshakeCapacity: usize
-    // Application data opened in the input: where and how much is left,
-    // and where its record ends.
+    // Application data opened in the input: where (from inputStart) and
+    // how much is left, and where its record ends.
     dataStart: usize
     dataLength: usize
     dataRecordEnd: usize
@@ -184,8 +262,14 @@ pub const Client = struct {
     chain: [*]u8
     chainLength: usize
     chainCapacity: usize
-    peers: [10]x509.Certificate
+    // The first peerCount are the server's; up to candidateCount, with
+    // the issuers fetched for a chain that lacked them (their DER is
+    // `issuers`').
+    peers: [16]x509.Certificate
     peerCount: usize
+    candidateCount: usize
+    issuers: x509.Issuers
+    hasFetcher: bool
     peerFlags: u32
     // The time the chain was checked at (for explainCertificate).
     checkedAt: i64
@@ -216,10 +300,29 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.version = 0
     client.*.suite = 0
     client.*.transcribing = false
+    client.*.sessionIdLength = 0
+    client.*.x25519Sent = false
     client.*.ecGroup = 0
+    hash.wipe(&client.*.ecPrivate, 48)
+    client.*.firstGroup = 0
+    client.*.middleboxes = true
+    client.*.falseStart = false
     client.*.group = 0
     client.*.retried = false
     client.*.helloLength = 0
+    client.*.helloCapacity = 0
+    client.*.resumption = false
+    client.*.sessionOwner = 0
+    client.*.sessionGeneration = 0
+    client.*.offered = null
+    client.*.resumed = false
+    client.*.sessionChain = null
+    hash.wipe(&client.*.resumptionSecret, 64)
+    client.*.tickets = 0
+    client.*.ticketExpected = false
+    client.*.ticketLength = 0
+    client.*.ticketSeconds = 0
+    client.*.serverSessionLength = 0
     client.*.cookieLength = 0
     client.*.sentChangeCipherSpec = false
     client.*.extendedMasterSecret = false
@@ -227,6 +330,7 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.certificateRequested = false
     client.*.requestContextLength = 0
     client.*.peerShareLength = 0
+    client.*.inputStart = 0
     client.*.inputLength = 0
     client.*.outputLength = 0
     client.*.handshakeLength = 0
@@ -237,6 +341,8 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.chainLength = 0
     client.*.chainCapacity = 0
     client.*.peerCount = 0
+    client.*.candidateCount = 0
+    client.*.hasFetcher = false
     client.*.peerFlags = 0
     client.*.checkedAt = 0
     client.*.alpnChosenLength = 0
@@ -244,6 +350,7 @@ pub fn clientInit(client: *Client, allocator: Allocator) -> bool {
     client.*.keyLogLength = 0
     record.clear(&client.*.readKeys)
     record.clear(&client.*.writeKeys)
+    client.*.readKeysChanged = false
     const input = allocator.alloc(INPUT_SIZE, 16)
     if input == null { return false }
     client.*.input = input.?
@@ -289,6 +396,98 @@ pub fn setTrustStore(client: *Client, store: *x509.TrustStore) -> void {
     client.*.hasStore = true
 }
 
+// Lets a chain whose server left an issuer out be completed: when no
+// path to an anchor of the trust store is found among what the server
+// sent, `fetcher` is asked for the missing issuer at the address the
+// certificate names for it (x509.verifyFetching says under which rules:
+// http:// only, a few fetches of bounded size, the fetched certificate a
+// candidate and no more). It is called from within process, while the
+// chain is checked, and process returns when it has: a fetch takes as
+// long as the fetcher lets it. std.http.issuers has one over HTTP.
+// Without a fetcher (the default) such a chain is of an unknown
+// authority.
+pub fn setIssuerFetcher(client: *Client, fetcher: x509.IssuerFetcher) -> void {
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
+    x509.issuersInit(&client.*.issuers, client.*.allocator, fetcher)
+    client.*.hasFetcher = true
+}
+
+// Lets the connection take up a session a server gave before, and keeps
+// those this one gives (std.tls.sessions): the handshake goes without
+// certificate and signature then, and in TLS 1.2 a round trip shorter.
+// Off unless this is called, and without a trust store or a server name.
+//
+// A session goes back to a handshake whose chain verified with nothing
+// wrong, and is offered only while that chain is good still (the same
+// trust store, the time; x509.stillVerified), to the same host and port.
+// What could tie visits together does not cross `owner` (a private
+// window's number, 0 for none; forgetSessions lets go of all it has) nor
+// `partition` (for a browser the site the request is made for: a ticket
+// is a name the server gave this client, and what one site's page got
+// must not name the client on another's). A ticket of TLS 1.3 is used
+// once. No data is sent before the server answers (0-RTT).
+pub fn setResumption(client: *Client, owner: u64, partition: []const u8, port: u16) -> void {
+    client.*.resumption = true
+    client.*.sessionOwner = owner
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha256)
+    hash.update(&hashing, "mlx-tls sessions 1")
+    absorbNumber(&hashing, owner)
+    absorbNumber(&hashing, @intCast(u64, port))
+    absorbNumber(&hashing, @intCast(u64, partition.length))
+    hash.update(&hashing, partition)
+    hash.finish(&hashing, &client.*.sessionScope)
+}
+
+// Lets go of every session (and the groups remembered) of `owner`; a
+// connection of its that is open now keeps none after this.
+pub fn forgetSessions(owner: u64) -> void { sessions.forget(owner) }
+
+// Lets go of everything the process remembers of the servers it met:
+// every owner's sessions, the chains that verified, the issuers fetched.
+pub fn forgetEverything() -> void {
+    sessions.forgetAll()
+    x509.forgetVerified()
+}
+
+// Whether the server took up a session: its certificates are the
+// session's then (peerCertificate), none came.
+pub fn wasResumed(client: *Client) -> bool { return client.*.resumed }
+
+// A number, eight bytes, into a digest.
+fn absorbNumber(hashing: *hash.Hash, value: u64) -> void {
+    var bytes: [8]u8 = undefined
+    var index: usize = 0
+    while index < 8 {
+        bytes[index] = @intCast(u8, (value >> @intCast(u6, 8 * index)) & 255)
+        index += 1
+    }
+    const from: [*]const u8 = &bytes
+    hash.absorb(hashing, from, 8)
+}
+
+// The group whose share the first ClientHello has, whatever is known of
+// the server (for tests).
+pub fn setFirstGroup(client: *Client, group: u64) -> void { client.*.firstGroup = group }
+
+// Without the dress for middleboxes (RFC 8446, D.4): no session id, no
+// ChangeCipherSpec in TLS 1.3. (For tests: OpenSSL 3.0 loses the session
+// id when it sends a cookie.)
+pub fn setMiddleboxes(client: *Client, heeded: bool) -> void { client.*.middleboxes = heeded }
+
+// Lets data be sent in TLS 1.2 a round trip earlier: the connection is
+// `connected` once the server's certificate and signature were checked
+// and our Finished is on its way, before the server's has come (RFC 7918;
+// all our suites are of the kind it allows, and one of TLS 1.3 made to
+// answer 1.2 shows in the signed random). Only with a server that chose
+// a protocol (ALPN), as browsers do: one of today. What the server sends
+// is given out after its Finished, as ever.
+pub fn setFalseStart(client: *Client, wished: bool) -> void { client.*.falseStart = wished }
+
+// Whether the connection is `connected` and the server's Finished still
+// to come (setFalseStart).
+pub fn isEarly(client: *Client) -> bool { return client.*.state == State.connected && client.*.phase != Phase.done }
+
 // TLS 1.2 at most (to try a server that fails with TLS 1.3).
 pub fn setMaxVersion(client: *Client, version: u64) -> void {
     client.*.maxVersion = version
@@ -303,16 +502,43 @@ pub fn clientFree(client: *Client) -> void {
     hash.wipe(&client.*.serverSecret, 64)
     hash.wipe(&client.*.x25519Private, 32)
     hash.wipe(&client.*.ecPrivate, 48)
+    hash.wipe(&client.*.resumptionSecret, 64)
+    dropOffer(client)
+    if client.*.sessionChain != null { sessions.releaseChain(client.*.sessionChain.?) }
+    client.*.sessionChain = null
+    dropTicket(client)
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
+    client.*.hasFetcher = false
+    client.*.candidateCount = client.*.peerCount
     client.*.allocator.free(client.*.input, INPUT_SIZE, 16)
     client.*.allocator.free(client.*.output, OUTPUT_SIZE, 16)
-    if client.*.handshakeCapacity > 0 { client.*.allocator.free(client.*.handshake, client.*.handshakeCapacity, 16) }
+    dropHandshake(client)
+    dropHello(client)
     if client.*.chainCapacity > 0 { client.*.allocator.free(client.*.chain, client.*.chainCapacity, 16) }
-    if client.*.helloLength > 0 { client.*.allocator.free(client.*.hello, client.*.helloLength, 16) }
-    if client.*.cookieLength > 0 { client.*.allocator.free(client.*.cookie, client.*.cookieLength, 16) }
-    client.*.handshakeCapacity = 0
     client.*.chainCapacity = 0
+}
+
+// The buffers of the handshake, once it is over.
+fn dropHello(client: *Client) -> void {
+    if client.*.helloCapacity > 0 { client.*.allocator.free(client.*.hello, client.*.helloCapacity, 16) }
+    if client.*.cookieLength > 0 { client.*.allocator.free(client.*.cookie, client.*.cookieLength, 16) }
+    client.*.helloCapacity = 0
     client.*.helloLength = 0
     client.*.cookieLength = 0
+}
+
+fn dropHandshake(client: *Client) -> void {
+    if client.*.handshakeCapacity > 0 { client.*.allocator.free(client.*.handshake, client.*.handshakeCapacity, 16) }
+    client.*.handshakeCapacity = 0
+    client.*.handshakeLength = 0
+}
+
+fn dropTicket(client: *Client) -> void {
+    if client.*.ticketLength > 0 {
+        hash.wipe(client.*.ticket, client.*.ticketLength)
+        client.*.allocator.free(client.*.ticket, client.*.ticketLength, 16)
+    }
+    client.*.ticketLength = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +596,14 @@ pub fn peerCertificate(client: *Client, index: usize) -> *x509.Certificate {
     return &client.*.peers[index]
 }
 
+// How many issuers joined the server's certificates when its chain was
+// checked (setIssuerFetcher: fetched, or kept from a chain before); 0
+// without a fetcher.
+pub fn issuerCount(client: *Client) -> usize {
+    if client.*.candidateCount <= client.*.peerCount { return 0 }
+    return client.*.candidateCount - client.*.peerCount
+}
+
 // The NSS key log lines of the connection's secrets so far.
 pub fn keyLog(client: *Client) -> []const u8 {
     const bytes: [*]const u8 = &client.*.keyLog
@@ -425,13 +659,17 @@ pub fn outputSent(client: *Client, count: usize) -> void {
     client.*.outputLength -= taken
 }
 
-// Where received bytes may be put, and how many.
+// Where received bytes may be put, and how many. (Unless there is
+// buffered input to work on, hasBufferedInput, there is room for all of
+// the record that comes next.)
 pub fn inputRoom(client: *Client) -> usize {
-    return INPUT_SIZE - client.*.inputLength
+    settleInput(client)
+    return INPUT_SIZE - client.*.inputStart - client.*.inputLength
 }
 
 pub fn inputSpace(client: *Client) -> [*]u8 {
-    return client.*.input + client.*.inputLength
+    settleInput(client)
+    return client.*.input + client.*.inputStart + client.*.inputLength
 }
 
 // `count` bytes were put at inputSpace.
@@ -443,14 +681,24 @@ pub fn inputAdded(client: *Client, count: usize) -> void {
 pub fn feed(client: *Client, bytes: [*]const u8, length: usize) -> usize {
     var taken = length
     if taken > inputRoom(client) { taken = inputRoom(client) }
-    std.mem.copy(client.*.input + client.*.inputLength, bytes, taken)
+    std.mem.copy(inputSpace(client), bytes, taken)
     client.*.inputLength += taken
     return taken
 }
 
+// The records' bytes stay where they are as they are used up; only what is
+// left at the buffer's end is moved to its start (settleInput: not while
+// data is read where it is).
 fn dropInput(client: *Client, count: usize) -> void {
-    std.mem.copy(client.*.input, client.*.input + count, client.*.inputLength - count)
+    client.*.inputStart += count
     client.*.inputLength -= count
+    if client.*.inputLength == 0 { client.*.inputStart = 0 }
+}
+
+fn settleInput(client: *Client) -> void {
+    if client.*.inputStart == 0 || client.*.dataLength > 0 || INPUT_SIZE - client.*.inputStart >= LARGEST_RECORD { return }
+    std.mem.copy(client.*.input, client.*.input + client.*.inputStart, client.*.inputLength)
+    client.*.inputStart = 0
 }
 
 // ---------------------------------------------------------------------------
@@ -529,6 +777,8 @@ fn fail(client: *Client, failure: Failure, alert: u64) -> State {
     if client.*.state != State.failed {
         client.*.failure = failure
         client.*.state = State.failed
+        // A session that was offered may be why: none like it again.
+        if client.*.phase != Phase.done && client.*.offered != null { sessions.drop(&client.*.sessionKey) }
         if failure != Failure.alertReceived && failure != Failure.eof { sendAlert(client, 2, alert) }
     }
     return State.failed
@@ -562,50 +812,80 @@ fn putSignatureAlgorithms(w: *wire.Writer) -> void {
     wire.finish(w, outer, 2)
 }
 
-// A key share of `group` (made now) into the writer: group, key.
-fn putKeyShare(client: *Client, w: *wire.Writer, group: u64) -> bool {
-    wire.put16(w, group)
+// Makes a key pair of `group`, whose share goes into the ClientHello (or
+// TLS 1.2's ClientKeyExchange).
+fn makeShare(client: *Client, group: u64) -> bool {
     if group == GROUP_X25519 {
         const secret: [*]u8 = &client.*.x25519Private
         if !random.fill(secret, 32) { return false }
-        var public: [32]u8 = undefined
-        const key: [*]u8 = &public
-        curve25519.x25519Base(secret, key)
-        wire.put16(w, 32)
-        wire.putBytes(w, key, 32)
+        curve25519.x25519Base(secret, &client.*.x25519Public)
+        client.*.x25519Sent = true
         return true
     }
     var curve: ecc.Curve = undefined
     ecc.curveInit(&curve, if group == GROUP_SECP256R1 { ecc.CurveName.p256 } else { ecc.CurveName.p384 })
     const secret: [*]u8 = &client.*.ecPrivate
     if !ecc.generatePrivate(&curve, secret) { return false }
-    var public: [97]u8 = undefined
-    const key: [*]u8 = &public
-    if !ecc.publicKey(&curve, secret, key) { return false }
+    if !ecc.publicKey(&curve, secret, &client.*.ecPublic) { return false }
     client.*.ecGroup = group
-    const length = 1 + 2 * curve.size
-    wire.put16(w, @intCast(u64, length))
-    wire.putBytes(w, key, length)
     return true
 }
 
-// The ClientHello (RFC 8446, 4.1.2), first or after a HelloRetryRequest
-// asking for `group`: the second is the first but for its key share and
-// the cookie (4.1.2: the same suites and versions, which a server may
-// check, as Go's crypto/tls does with illegal_parameter).
-fn sendClientHello(client: *Client, group: u64) -> bool {
-    var buffer: [2048]u8 = undefined
-    const bytes: [*]u8 = &buffer
-    var w = wire.writer(bytes, 2048)
+fn hasShare(client: *Client, group: u64) -> bool {
+    if group == GROUP_X25519 { return client.*.x25519Sent }
+    return group != 0 && client.*.ecGroup == group
+}
+
+// The public key of the pair made for `group`: its length.
+fn shareOf(client: *Client, group: u64, key: *[*]const u8) -> usize {
+    if group == GROUP_X25519 {
+        key.* = &client.*.x25519Public
+        return 32
+    }
+    key.* = &client.*.ecPublic
+    return if group == GROUP_SECP256R1 { 65 } else { 97 }
+}
+
+fn putShare(client: *Client, w: *wire.Writer, group: u64) -> void {
+    var key: [*]const u8 = undefined
+    const length = shareOf(client, group, &key)
+    wire.put16(w, group)
+    wire.put16(w, @intCast(u64, length))
+    wire.putBytes(w, key, length)
+}
+
+// Whether the session offered is one of TLS 1.3 (its ticket goes into
+// pre_shared_key), or of TLS 1.2 (session_ticket, or the session's id).
+fn offers(client: *Client, version: u64) -> bool {
+    return client.*.offered != null && client.*.offered.?.*.version == version
+}
+
+// The ClientHello (RFC 8446, 4.1.2), first or after a HelloRetryRequest:
+// the second is the first but for its key share, the cookie and the
+// ticket's age and binder (4.1.2: the same suites and versions, which a
+// server may check, as Go's crypto/tls does with illegal_parameter).
+fn sendClientHello(client: *Client) -> bool {
+    const ticketRoom = if client.*.offered != null { client.*.offered.?.*.ticketLength } else { 0 }
+    const room = 1024 + client.*.cookieLength + ticketRoom
+    if client.*.helloCapacity > 0 { client.*.allocator.free(client.*.hello, client.*.helloCapacity, 16) }
+    client.*.helloCapacity = 0
+    client.*.helloLength = 0
+    const memory = client.*.allocator.alloc(room, 16)
+    if memory == null { return false }
+    client.*.hello = memory.?
+    client.*.helloCapacity = room
+    const bytes = client.*.hello
+    var w = wire.writer(bytes, room)
     wire.put8(&w, 1)
     const body = wire.begin(&w, 3)
     wire.put16(&w, VERSION_12)
     const randomBytes: [*]const u8 = &client.*.clientRandom
     wire.putBytes(&w, randomBytes, 32)
-    // A session id for the middleboxes that look for one (RFC 8446, D.4).
-    wire.put8(&w, 32)
+    // A session id for the middleboxes that look for one (RFC 8446, D.4),
+    // and what a TLS 1.2 server says that it takes up a session with.
+    wire.put8(&w, @intCast(u64, client.*.sessionIdLength))
     const session: [*]const u8 = &client.*.sessionId
-    wire.putBytes(&w, session, 32)
+    wire.putBytes(&w, session, client.*.sessionIdLength)
     const suites = wire.begin(&w, 2)
     if wantsTls13(client) {
         wire.put16(&w, 4865)
@@ -658,6 +938,13 @@ fn sendClientHello(client: *Client, group: u64) -> bool {
     wire.put16(&w, 65281)
     wire.put16(&w, 1)
     wire.put8(&w, 0)
+    if client.*.resumption {
+        // session_ticket (RFC 5077): the ticket, or that one is welcome.
+        const length = if offers(client, VERSION_12) { ticketRoom } else { 0 }
+        wire.put16(&w, 35)
+        wire.put16(&w, @intCast(u64, length))
+        if length > 0 { wire.putBytes(&w, sessions.ticketOf(client.*.offered.?), length) }
+    }
     if wantsTls13(client) {
         wire.put16(&w, 43)
         wire.put16(&w, 5)
@@ -670,24 +957,69 @@ fn sendClientHello(client: *Client, group: u64) -> bool {
             wire.put16(&w, @intCast(u64, client.*.cookieLength))
             wire.putBytes(&w, client.*.cookie, client.*.cookieLength)
         }
+        if client.*.resumption {
+            // psk_key_exchange_modes: with a key exchange only.
+            wire.put16(&w, 45)
+            wire.put16(&w, 2)
+            wire.put8(&w, 1)
+            wire.put8(&w, 1)
+        }
+        // (In supported_groups' order.)
         wire.put16(&w, 51)
         const shares = wire.begin(&w, 2)
         const list = wire.begin(&w, 2)
-        if !putKeyShare(client, &w, group) { return false }
+        if client.*.x25519Sent { putShare(client, &w, GROUP_X25519) }
+        if client.*.ecGroup != 0 { putShare(client, &w, client.*.ecGroup) }
         wire.finish(&w, list, 2)
         wire.finish(&w, shares, 2)
+    }
+    // pre_shared_key, the last: the ticket, its age, and a binder that is
+    // filled in once everything before it stands.
+    var binders: usize = 0
+    if offers(client, VERSION_13) {
+        const offered = client.*.offered.?
+        var now = momentOf(client)
+        var age = sessions.passed(&offered.*.given, &now)
+        if age < 0 { age = 0 }
+        wire.put16(&w, 41)
+        const outer = wire.begin(&w, 2)
+        const identities = wire.begin(&w, 2)
+        wire.put16(&w, @intCast(u64, ticketRoom))
+        wire.putBytes(&w, sessions.ticketOf(offered), ticketRoom)
+        wire.putNumber(&w, ((@intCast(u64, age) & 0xFFFFFFFF) + offered.*.ageAdd) & 0xFFFFFFFF, 4)
+        wire.finish(&w, identities, 2)
+        binders = w.at
+        const list = wire.begin(&w, 2)
+        const size = hash.digestLength(algorithmOf(offered.*.suite))
+        wire.put8(&w, @intCast(u64, size))
+        var zeroes: [64]u8 = undefined
+        const zero: [*]u8 = &zeroes
+        hash.wipe(zero, 64)
+        wire.putBytes(&w, zero, size)
+        wire.finish(&w, list, 2)
+        wire.finish(&w, outer, 2)
     }
     wire.finish(&w, extensions, 2)
     wire.finish(&w, body, 3)
     if !w.ok { return false }
+    if binders > 0 {
+        // Over the messages before (after a HelloRetryRequest) and this
+        // one up to its binders.
+        const offered = client.*.offered.?
+        const algorithm = algorithmOf(offered.*.suite)
+        var transcript: hash.Hash = undefined
+        if client.*.transcribing { transcript = client.*.transcript } else { hash.init(&transcript, algorithm) }
+        hash.absorb(&transcript, bytes, binders)
+        var digest: [64]u8 = undefined
+        const seen: [*]u8 = &digest
+        hash.finish(&transcript, seen)
+        const secret: [*]const u8 = &offered.*.secret
+        schedule.ticketBinder(algorithm, secret, seen, bytes + binders + 3)
+    }
     if client.*.transcribing {
-        hash.update(&client.*.transcript, bytes[0..w.at])
+        hash.absorb(&client.*.transcript, bytes, w.at)
     } else {
         // The hash is the server's choice: the bytes wait for it.
-        const copy = client.*.allocator.alloc(w.at, 16)
-        if copy == null { return false }
-        client.*.hello = copy.?
-        std.mem.copy(client.*.hello, bytes, w.at)
         client.*.helloLength = w.at
     }
     return queueRecord(client, 22, bytes, w.at)
@@ -698,9 +1030,232 @@ pub fn start(client: *Client) -> State {
     const r: [*]u8 = &client.*.clientRandom
     const s: [*]u8 = &client.*.sessionId
     if !random.fill(r, 32) || !random.fill(s, 32) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
-    if !sendClientHello(client, GROUP_X25519) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    client.*.sessionIdLength = if client.*.middleboxes { 32 } else { 0 }
+    findSession(client)
+    if wantsTls13(client) {
+        // One share: the group this server asked for when it was given
+        // another, else X25519, which nearly every server takes.
+        const group = if client.*.firstGroup != 0 { client.*.firstGroup } else { GROUP_X25519 }
+        if !makeShare(client, group) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    }
+    if !sendClientHello(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
     client.*.phase = Phase.serverHello
     return client.*.state
+}
+
+// ---------------------------------------------------------------------------
+// Sessions (std.tls.sessions).
+
+// Now, by both clocks (the caller's time in place of the clock's, when it
+// set one).
+fn momentOf(client: *Client) -> sessions.Moment {
+    return sessions.Moment.{ .at = if client.*.time != 0 { client.*.time } else { x509.now() }, .ms = time_module.milliseconds() }
+}
+
+fn dropOffer(client: *Client) -> void {
+    if client.*.offered == null { return }
+    sessions.release(client.*.offered.?)
+    client.*.offered = null
+}
+
+// Makes the key the connection's sessions are found by, and looks for one
+// to offer: one whose chain is good still. Its certificates are parsed as
+// the peers', which they are once the server takes it (peerCount is 0
+// until then).
+fn findSession(client: *Client) -> void {
+    if !client.*.hasStore || client.*.hostLength == 0 { client.*.resumption = false }
+    if !client.*.resumption { return }
+    var hashing: hash.Hash = undefined
+    hash.init(&hashing, hash.Algorithm.sha256)
+    hash.absorb(&hashing, &client.*.sessionScope, 32)
+    hash.absorb(&hashing, &client.*.store.*.identity, 32)
+    absorbNumber(&hashing, if client.*.hasFetcher { 1 } else { 0 })
+    absorbNumber(&hashing, @intCast(u64, client.*.hostLength))
+    var name: [256]u8 = undefined
+    var index: usize = 0
+    while index < client.*.hostLength {
+        const byte = client.*.host[index]
+        name[index] = if byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        index += 1
+    }
+    const text: [*]const u8 = &name
+    hash.absorb(&hashing, text, client.*.hostLength)
+    var digest: [32]u8 = undefined
+    const out: [*]u8 = &digest
+    hash.finish(&hashing, out)
+    client.*.sessionKey = sessions.keyOf(out)
+    client.*.sessionGeneration = sessions.generation()
+    if client.*.firstGroup == 0 { client.*.firstGroup = sessions.groupOf(&client.*.sessionKey) }
+    var now = momentOf(client)
+    const found = sessions.take(&client.*.sessionKey, client.*.maxVersion, &now)
+    if found == null { return }
+    const session = found.?
+    const chain = session.*.chain
+    var at = sessions.certificatesOf(chain)
+    var good = true
+    index = 0
+    while index < chain.*.count && good {
+        good = x509.parse(&client.*.peers[index], at[0..chain.*.lengths[index]])
+        at = at + chain.*.lengths[index]
+        index += 1
+    }
+    const host: [*]const u8 = &client.*.host
+    const peers: [*]x509.Certificate = &client.*.peers
+    if !good || !x509.stillVerified(client.*.store, peers, chain.*.count, host[0..client.*.hostLength], now.at, client.*.hasFetcher) {
+        // (The chain is no longer good: neither is any session of its.)
+        sessions.release(session)
+        sessions.drop(&client.*.sessionKey)
+        return
+    }
+    client.*.offered = session
+    client.*.checkedAt = now.at
+    if session.*.idLength > 0 {
+        std.mem.copy(&client.*.sessionId, &session.*.id, session.*.idLength)
+        client.*.sessionIdLength = session.*.idLength
+    } else if session.*.version == VERSION_12 {
+        // (An id beside the ticket, also without the middleboxes' dress: a
+        // server that takes the ticket sends it back, RFC 5077, 3.4.)
+        client.*.sessionIdLength = 32
+    }
+}
+
+// The server took the session offered: it is who it was then.
+fn takeUpSession(client: *Client) -> void {
+    const session = client.*.offered.?
+    client.*.resumed = true
+    client.*.peerCount = session.*.chain.*.count
+    client.*.candidateCount = client.*.peerCount
+    client.*.peerFlags = 0
+    client.*.provedAt = session.*.proved
+    client.*.sessionChain = session.*.chain
+    sessions.holdChain(session.*.chain)
+}
+
+// The server did not, and showed its certificates: when they are others
+// than the session's, the rest of the sessions with it go too.
+fn leaveSession(client: *Client) -> void {
+    if client.*.offered == null { return }
+    const chain = client.*.offered.?.*.chain
+    var same = chain.*.count == client.*.peerCount
+    var at = sessions.certificatesOf(chain)
+    var index: usize = 0
+    while same && index < client.*.peerCount {
+        const cert: *x509.Certificate = &client.*.peers[index]
+        same = cert.*.derLength == chain.*.lengths[index] && hash.equal(cert.*.der, at, cert.*.derLength)
+        at = at + chain.*.lengths[index]
+        index += 1
+    }
+    if !same { sessions.drop(&client.*.sessionKey) }
+    dropOffer(client)
+}
+
+// The certificates this connection goes back to, for its sessions; null
+// when there is nothing to keep (or no memory).
+fn chainOf(client: *Client) -> ?*sessions.Chain {
+    if client.*.sessionChain != null { return client.*.sessionChain }
+    var lengths: [sessions.CERTIFICATES]usize = undefined
+    var index: usize = 0
+    while index < client.*.peerCount && index < sessions.CERTIFICATES {
+        lengths[index] = client.*.peers[index].derLength
+        index += 1
+    }
+    const made = sessions.makeChain(client.*.peerCount, &lengths)
+    if made == null { return null }
+    var at = sessions.certificatesOf(made.?)
+    index = 0
+    while index < client.*.peerCount {
+        std.mem.copy(at, client.*.peers[index].der, client.*.peers[index].derLength)
+        at = at + client.*.peers[index].derLength
+        index += 1
+    }
+    client.*.sessionChain = made
+    return made
+}
+
+// Whether what the server gives to come back with is kept: only from a
+// connection whose chain verified with nothing wrong.
+fn keepsSessions(client: *Client) -> bool { return client.*.resumption && client.*.hasStore && client.*.peerFlags == 0 && client.*.peerCount > 0 }
+
+// Puts a session of this connection into the table. `secret` is `size`
+// bytes; good for `seconds`.
+fn keepSession(client: *Client, ticket: [*]const u8, ticketLength: usize, secret: [*]const u8, size: usize, ageAdd: u64, seconds: i64) -> void {
+    const chain = chainOf(client)
+    if chain == null || seconds <= 0 { return }
+    const made = sessions.make(ticket, ticketLength, chain.?)
+    if made == null { return }
+    const session = made.?
+    session.*.version = client.*.version
+    session.*.suite = client.*.suite
+    std.mem.copy(&session.*.secret, secret, size)
+    session.*.ageAdd = ageAdd
+    session.*.given = momentOf(client)
+    session.*.seconds = seconds
+    session.*.proved = client.*.provedAt
+    if ticketLength == 0 {
+        std.mem.copy(&session.*.id, &client.*.serverSession, client.*.serverSessionLength)
+        session.*.idLength = client.*.serverSessionLength
+    }
+    var now = session.*.given
+    sessions.keep(&client.*.sessionKey, client.*.sessionOwner, client.*.sessionGeneration, session, &now)
+}
+
+// TLS 1.3's NewSessionTicket (RFC 8446, 4.6.1).
+fn newTicket13(client: *Client, message: [*]const u8, length: usize) -> State {
+    if !keepsSessions(client) || client.*.tickets >= TICKETS_MAX { return client.*.state }
+    client.*.tickets += 1
+    var p = wire.parser(message, 4, length)
+    const seconds = wire.number(&p, 4)
+    const ageAdd = wire.number(&p, 4)
+    var nonce = wire.vector(&p, 1)
+    var ticket = wire.vector(&p, 2)
+    const extensions = wire.vector(&p, 2)
+    if !p.ok || !wire.atEnd(&p) || wire.remaining(&ticket) == 0 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+    var key: [64]u8 = undefined
+    const secret: [*]u8 = &key
+    const resumption: [*]const u8 = &client.*.resumptionSecret
+    schedule.ticketKey(client.*.algorithm, resumption, nonce.data + nonce.at, wire.remaining(&nonce), secret)
+    keepSession(client, ticket.data + ticket.at, wire.remaining(&ticket), secret, hash.digestLength(client.*.algorithm), ageAdd, if seconds > @intCast(u64, sessions.DAYS) { sessions.DAYS } else { @intCast(i64, seconds) })
+    hash.wipe(secret, 64)
+    return client.*.state
+}
+
+// TLS 1.2's (RFC 5077, 3.3), before the server's Finished: kept until
+// that verified.
+fn newTicket12(client: *Client, message: [*]const u8, length: usize) -> State {
+    client.*.ticketExpected = false
+    var p = wire.parser(message, 4, length)
+    const seconds = wire.number(&p, 4)
+    var ticket = wire.vector(&p, 2)
+    if !p.ok || !wire.atEnd(&p) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+    const size = wire.remaining(&ticket)
+    if client.*.resumption && size > 0 && size <= sessions.TICKET_MAX {
+        const copy = client.*.allocator.alloc(size, 16)
+        if copy != null {
+            client.*.ticket = copy.?
+            std.mem.copy(client.*.ticket, ticket.data + ticket.at, size)
+            client.*.ticketLength = size
+            client.*.ticketSeconds = seconds
+        }
+    }
+    hash.absorb(&client.*.transcript, message, length)
+    return client.*.state
+}
+
+// A TLS 1.2 session once both Finished were right: with its ticket, or
+// by the id the server gave it. Only one whose master secret is bound to
+// its handshake (RFC 7627, 5.3: the others are open to a server in
+// between that shares one with both sides).
+fn keepSession12(client: *Client) -> void {
+    if !keepsSessions(client) || !client.*.extendedMasterSecret { return }
+    const secret: [*]const u8 = &client.*.masterSecret
+    if client.*.ticketLength > 0 {
+        // (0: the server does not say for how long.)
+        const said = client.*.ticketSeconds
+        keepSession(client, client.*.ticket, client.*.ticketLength, secret, 48, 0, if said == 0 || said > @intCast(u64, sessions.DAY) { sessions.DAY } else { @intCast(i64, said) })
+    } else if !client.*.resumed && client.*.serverSessionLength > 0 {
+        keepSession(client, secret, 0, secret, 48, 0, sessions.DAY)
+    }
+    dropTicket(client)
 }
 
 // ---------------------------------------------------------------------------
@@ -748,16 +1303,22 @@ fn isTls13Suite(suite: u64) -> bool {
     return suite == 4865 || suite == 4866 || suite == 4867
 }
 
+// The hash of a suite, one of suiteParameters'.
+fn algorithmOf(suite: u64) -> hash.Algorithm {
+    if suite == 4866 || suite == 49196 || suite == 49200 { return hash.Algorithm.sha384 }
+    return hash.Algorithm.sha256
+}
+
 // The shared secret of ECDHE with the server's key share into `out`: its
-// length, 0 when the share is no good.
+// length, 0 when the share is no good, or not of a group we sent one of.
 fn sharedSecret(client: *Client, group: u64, share: [*]const u8, length: usize, out: [*]u8) -> usize {
+    if !hasShare(client, group) { return 0 }
     if group == GROUP_X25519 {
         if length != 32 { return 0 }
         const secret: [*]const u8 = &client.*.x25519Private
         if !curve25519.x25519Shared(secret, share, out) { return 0 }
         return 32
     }
-    if group != client.*.ecGroup { return 0 }
     var curve: ecc.Curve = undefined
     ecc.curveInit(&curve, if group == GROUP_SECP256R1 { ecc.CurveName.p256 } else { ecc.CurveName.p384 })
     if length != 1 + 2 * curve.size || share[0] != 4 { return 0 }
@@ -769,11 +1330,8 @@ fn sharedSecret(client: *Client, group: u64, share: [*]const u8, length: usize, 
 fn startTranscript(client: *Client) -> void {
     hash.init(&client.*.transcript, client.*.algorithm)
     client.*.transcribing = true
-    if client.*.helloLength > 0 {
-        hash.update(&client.*.transcript, client.*.hello[0..client.*.helloLength])
-        client.*.allocator.free(client.*.hello, client.*.helloLength, 16)
-        client.*.helloLength = 0
-    }
+    hash.absorb(&client.*.transcript, client.*.hello, client.*.helloLength)
+    dropHello(client)
 }
 
 fn helloRetry(client: *Client, message: [*]const u8, length: usize, suite: u64, p: *wire.Parser) -> State {
@@ -790,7 +1348,7 @@ fn helloRetry(client: *Client, message: [*]const u8, length: usize, suite: u64, 
         if kind == 44 {
             var cookie = wire.vector(&data, 2)
             const size = wire.remaining(&cookie)
-            if size == 0 || size > 4096 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+            if size == 0 || size > COOKIE_MAX || client.*.cookieLength > 0 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
             const copy = client.*.allocator.alloc(size, 16)
             if copy == null { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
             client.*.cookie = copy.?
@@ -799,14 +1357,17 @@ fn helloRetry(client: *Client, message: [*]const u8, length: usize, suite: u64, 
         }
     }
     if !extensions.ok || version != VERSION_13 { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
-    if group != GROUP_SECP256R1 && group != GROUP_SECP384R1 { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
+    // It asks for a share of another group we know, or for its cookie
+    // back; a hello that would be the same again is asked for by nobody.
+    if group == 0 && client.*.cookieLength == 0 { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
+    if group != 0 && ((group != GROUP_X25519 && group != GROUP_SECP256R1 && group != GROUP_SECP384R1) || hasShare(client, group)) { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
+    // (A session of another hash than the suite's is of no use to it.)
+    if offers(client, VERSION_13) && algorithmOf(client.*.offered.?.*.suite) != client.*.algorithm { dropOffer(client) }
     // The transcript: the first ClientHello by its hash (message_hash),
     // then the HelloRetryRequest.
     var first: [64]u8 = undefined
     const digest: [*]u8 = &first
     hash.digest(client.*.algorithm, client.*.hello[0..client.*.helloLength], digest)
-    client.*.allocator.free(client.*.hello, client.*.helloLength, 16)
-    client.*.helloLength = 0
     hash.init(&client.*.transcript, client.*.algorithm)
     client.*.transcribing = true
     const size = hash.digestLength(client.*.algorithm)
@@ -817,8 +1378,15 @@ fn helloRetry(client: *Client, message: [*]const u8, length: usize, suite: u64, 
     hash.update(&client.*.transcript, digest[0..size])
     hash.update(&client.*.transcript, message[0..length])
     client.*.retried = true
-    if !sendChangeCipherSpec(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
-    if !sendClientHello(client, group) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    if client.*.middleboxes && !sendChangeCipherSpec(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    if group != 0 {
+        client.*.x25519Sent = false
+        client.*.ecGroup = 0
+        if !makeShare(client, group) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+        // The next connection sends this one at once.
+        if client.*.resumption { sessions.keepGroup(&client.*.sessionKey, client.*.sessionOwner, client.*.sessionGeneration, group) }
+    }
+    if !sendClientHello(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
     return client.*.state
 }
 
@@ -830,17 +1398,21 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
     const suite = wire.uint16(&p)
     const compression = wire.byte(&p)
     if !p.ok || compression != 0 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
-    if wire.remaining(&session) != 32 || !hash.equal(session.data + session.at, &client.*.sessionId, 32) {
-        // TLS 1.2 servers may answer with a session id of their own.
-        if wantsTls13(client) && wire.remaining(&session) != 0 && false { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
-    }
+    // TLS 1.3 sends our session id back; TLS 1.2 does when it takes up a
+    // session, and may give an id of its own when not.
+    const sessionLength = wire.remaining(&session)
+    if sessionLength > 32 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+    const sessionEchoed = sessionLength == client.*.sessionIdLength && hash.equal(session.data + session.at, &client.*.sessionId, sessionLength)
     var isRetry = true
     var index: usize = 0
     while index < 32 {
         if message[randomStart + index] != HELLO_RETRY[index] { isRetry = false }
         index += 1
     }
-    if isRetry { return helloRetry(client, message, length, suite, &p) }
+    if isRetry {
+        if !sessionEchoed || !wantsTls13(client) { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
+        return helloRetry(client, message, length, suite, &p)
+    }
     index = 0
     while index < 32 {
         client.*.serverRandom[index] = message[randomStart + index]
@@ -850,6 +1422,8 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
     var shareGroup: u64 = 0
     var shareStart: usize = 0
     var shareLength: usize = 0
+    var takesTicket = false
+    var ticketNumber: u64 = 0
     if wire.remaining(&p) > 0 {
         var extensions = wire.vector(&p, 2)
         while wire.remaining(&extensions) > 0 {
@@ -862,6 +1436,12 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
                 var key = wire.vector(&data, 2)
                 shareStart = key.at
                 shareLength = wire.remaining(&key)
+            } else if kind == 41 {
+                takesTicket = true
+                ticketNumber = wire.uint16(&data)
+                if !wire.atEnd(&data) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+            } else if kind == 35 {
+                client.*.ticketExpected = client.*.resumption
             } else if kind == 23 {
                 client.*.extendedMasterSecret = true
             } else if kind == 65281 {
@@ -874,9 +1454,18 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
         if !extensions.ok { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
     }
     if version == VERSION_13 && wantsTls13(client) {
+        // After a HelloRetryRequest, its suite (RFC 8446 4.1.4): the
+        // transcript was begun with its hash.
+        if client.*.retried && suite != client.*.suite { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
         if !isTls13Suite(suite) || !suiteParameters(client, suite) { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
-        if wire.remaining(&session) != 32 || !hash.equal(session.data + session.at, &client.*.sessionId, 32) { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
+        if !sessionEchoed { return fail(client, Failure.protocol, ALERT_ILLEGAL_PARAMETER) }
         client.*.version = VERSION_13
+        if takesTicket {
+            // The one ticket offered, with a suite of its hash and a key
+            // share as ever (psk_dhe_ke is the only mode offered).
+            if !offers(client, VERSION_13) || ticketNumber != 0 || !hasShare(client, shareGroup) || algorithmOf(client.*.offered.?.*.suite) != client.*.algorithm { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
+            takeUpSession(client)
+        }
         if !client.*.transcribing { startTranscript(client) }
         hash.update(&client.*.transcript, message[0..length])
         return handshakeKeys13(client, shareGroup, message + shareStart, shareLength)
@@ -900,6 +1489,24 @@ fn serverHello(client: *Client, message: [*]const u8, length: usize) -> State {
     client.*.version = VERSION_12
     startTranscript(client)
     hash.update(&client.*.transcript, message[0..length])
+    if sessionEchoed && offers(client, VERSION_12) {
+        // The session goes on as it was: its suite, and an extended
+        // master secret as it had (RFC 7627, 5.3). The server's
+        // ChangeCipherSpec and Finished come next (a new ticket before
+        // them, when it said so).
+        const offered = client.*.offered.?
+        if suite != offered.*.suite { return fail(client, Failure.handshake, ALERT_ILLEGAL_PARAMETER) }
+        if !client.*.extendedMasterSecret { return fail(client, Failure.handshake, ALERT_HANDSHAKE_FAILURE) }
+        takeUpSession(client)
+        const masterSecret: [*]u8 = &client.*.masterSecret
+        std.mem.copy(masterSecret, &offered.*.secret, 48)
+        logSecret(client, "CLIENT_RANDOM", masterSecret, 48)
+        makeKeys12(client)
+        client.*.phase = Phase.changeCipherSpec12
+        return client.*.state
+    }
+    std.mem.copy(&client.*.serverSession, session.data + session.at, sessionLength)
+    client.*.serverSessionLength = sessionLength
     client.*.phase = Phase.certificate12
     return client.*.state
 }
@@ -939,7 +1546,9 @@ fn handshakeKeys13(client: *Client, group: u64, share: [*]const u8, length: usiz
     hash.wipe(zero, 64)
     var early: [64]u8 = undefined
     const earlySecret: [*]u8 = &early
-    hash.hkdfExtract(algorithm, zero[0..size], zero[0..size], earlySecret)
+    var preShared: ?[*]const u8 = null
+    if client.*.resumed { preShared = &client.*.offered.?.*.secret }
+    schedule.earlyFrom(algorithm, preShared, earlySecret)
     var salt: [64]u8 = undefined
     const derived: [*]u8 = &salt
     schedule.derived(algorithm, earlySecret, derived)
@@ -958,6 +1567,7 @@ fn handshakeKeys13(client: *Client, group: u64, share: [*]const u8, length: usiz
     const masterSecret: [*]u8 = &client.*.masterSecret
     hash.hkdfExtract(algorithm, derived[0..size], zero[0..size], masterSecret)
     installTraffic(client, &client.*.readKeys, serverSecret)
+    client.*.readKeysChanged = true
     hash.wipe(secret, 48)
     hash.wipe(earlySecret, 64)
     client.*.phase = Phase.encryptedExtensions
@@ -987,7 +1597,8 @@ fn encryptedExtensions(client: *Client, message: [*]const u8, length: usize) -> 
     }
     if !extensions.ok || !wire.atEnd(&p) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
     hash.update(&client.*.transcript, message[0..length])
-    client.*.phase = Phase.certificate13
+    // (A session taken up: no certificate, no signature.)
+    client.*.phase = if client.*.resumed { Phase.finished13 } else { Phase.certificate13 }
     return client.*.state
 }
 
@@ -1015,12 +1626,16 @@ fn certificates(client: *Client, message: [*]const u8, length: usize, tls13: boo
     if !p.ok || !wire.atEnd(&p) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
     const total = wire.remaining(&list)
     if total == 0 { return fail(client, Failure.badCertificate, ALERT_DECODE_ERROR) }
+    if client.*.chainCapacity > 0 { client.*.allocator.free(client.*.chain, client.*.chainCapacity, 16) }
+    client.*.chainCapacity = 0
     const copy = client.*.allocator.alloc(total, 16)
     if copy == null { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
     client.*.chain = copy.?
     client.*.chainCapacity = total
     client.*.chainLength = 0
     client.*.peerCount = 0
+    client.*.candidateCount = 0
+    if client.*.hasFetcher { x509.issuersFree(&client.*.issuers) }
     while wire.remaining(&list) > 0 {
         var der = wire.vector(&list, 3)
         if tls13 { const extensions = wire.vector(&list, 2) }
@@ -1040,6 +1655,7 @@ fn certificates(client: *Client, message: [*]const u8, length: usize, tls13: boo
             }
         }
     }
+    leaveSession(client)
     hash.update(&client.*.transcript, message[0..length])
     client.*.phase = if tls13 { Phase.certificateVerify13 } else { Phase.serverKeyExchange12 }
     return client.*.state
@@ -1075,17 +1691,24 @@ fn verifySignature(client: *Client, scheme: u64, content: []const u8, signature:
     return false
 }
 
-// The chain against the trust store and the name; a chain that does not
-// verify pauses the handshake for the caller.
+// The chain against the trust store and the name (an issuer the server
+// left out fetched, when the caller gave a fetcher; one that verified a
+// short while ago answered from memory, x509.verifyServer); a chain that
+// does not verify pauses the handshake for the caller.
 fn checkChain(client: *Client) -> State {
     var flags: u32 = x509.UNKNOWN_CA
+    client.*.candidateCount = client.*.peerCount
     if client.*.hasStore {
         var moment = client.*.time
         if moment == 0 { moment = x509.now() }
         client.*.checkedAt = moment
         const host: [*]const u8 = &client.*.host
         const chain: [*]x509.Certificate = &client.*.peers
-        flags = x509.verifyChain(client.*.store, chain, client.*.peerCount, host[0..client.*.hostLength], moment)
+        var count = client.*.peerCount
+        var issuers: ?*x509.Issuers = null
+        if client.*.hasFetcher { issuers = &client.*.issuers }
+        flags = x509.verifyServer(client.*.store, chain, &count, MAX_CANDIDATES, host[0..client.*.hostLength], moment, issuers)
+        client.*.candidateCount = count
     } else if client.*.hostLength > 0 {
         const host: [*]const u8 = &client.*.host
         if !x509.matchesHostname(&client.*.peers[0], host[0..client.*.hostLength]) { flags = flags | x509.BAD_IDENTITY }
@@ -1096,8 +1719,10 @@ fn checkChain(client: *Client) -> State {
 }
 
 // Why the server's chain did not verify (peerFlags), in words
-// (x509.explain): "unknown authority (GTS Root R1)", into `out`; the
-// length, 0 when it verified or none came.
+// (x509.explain): "unknown authority (GTS Root R1)", and with a fetcher
+// what became of the issuer asked for ("...; the issuer could not be
+// fetched from pki.example (status 404)"), into `out`; the length, 0
+// when it verified or none came.
 pub fn explainCertificate(client: *Client, out: [*]u8, room: usize) -> usize {
     if client.*.peerCount == 0 || client.*.peerFlags == 0 { return 0 }
     if !client.*.hasStore {
@@ -1111,6 +1736,9 @@ pub fn explainCertificate(client: *Client, out: [*]u8, room: usize) -> usize {
     }
     const host: [*]const u8 = &client.*.host
     const chain: [*]x509.Certificate = &client.*.peers
+    if client.*.hasFetcher {
+        return x509.explainFetching(client.*.store, chain, client.*.candidateCount, host[0..client.*.hostLength], client.*.checkedAt, &client.*.issuers, out, room)
+    }
     return x509.explain(client.*.store, chain, client.*.peerCount, host[0..client.*.hostLength], client.*.checkedAt, out, room)
 }
 
@@ -1149,6 +1777,7 @@ fn certificateVerify13(client: *Client, message: [*]const u8, length: usize) -> 
     if !verifySignature(client, scheme, bytes[0..total], signature.data[signature.at .. signature.end], true) { return fail(client, Failure.badSignature, ALERT_DECRYPT_ERROR) }
     hash.update(&client.*.transcript, message[0..length])
     client.*.phase = Phase.finished13
+    client.*.provedAt = momentOf(client)
     return checkChain(client)
 }
 
@@ -1175,10 +1804,11 @@ fn finished13(client: *Client, message: [*]const u8, length: usize) -> State {
     logSecret(client, "CLIENT_TRAFFIC_SECRET_0", clientNext, size)
     logSecret(client, "SERVER_TRAFFIC_SECRET_0", serverSecret, size)
     installTraffic(client, &client.*.readKeys, serverSecret)
+    client.*.readKeysChanged = true
     // Our flight, under the handshake keys: the middleboxes'
     // ChangeCipherSpec, an empty Certificate when one was asked for,
     // Finished.
-    if !client.*.sentChangeCipherSpec && !sendChangeCipherSpec(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    if client.*.middleboxes && !client.*.sentChangeCipherSpec && !sendChangeCipherSpec(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
     const clientSecret: [*]u8 = &client.*.clientSecret
     installTraffic(client, &client.*.writeKeys, clientSecret)
     var flight: [300]u8 = undefined
@@ -1204,15 +1834,24 @@ fn finished13(client: *Client, message: [*]const u8, length: usize) -> State {
     std.mem.copy(clientSecret, clientNext, 64)
     installTraffic(client, &client.*.writeKeys, clientSecret)
     hash.wipe(clientNext, 64)
+    if keepsSessions(client) {
+        // What the tickets' keys are made of, from everything up to our
+        // Finished.
+        hash.peek(&client.*.transcript, transcript)
+        schedule.deriveSecret(algorithm, masterSecret, "res master", transcript, &client.*.resumptionSecret)
+    }
     hash.wipe(&client.*.handshakeSecret, 64)
+    hash.wipe(&client.*.masterSecret, 64)
+    dropHello(client)
+    dropOffer(client)
     client.*.phase = Phase.done
     client.*.state = State.connected
     return client.*.state
 }
 
-// Messages after the handshake: tickets (not kept), KeyUpdate.
+// Messages after the handshake: tickets, KeyUpdate.
 fn postHandshake13(client: *Client, kind: u8, message: [*]const u8, length: usize) -> State {
-    if kind == 4 { return client.*.state }
+    if kind == 4 { return newTicket13(client, message, length) }
     if kind == 24 {
         if length != 5 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
         const requested = message[4]
@@ -1220,6 +1859,7 @@ fn postHandshake13(client: *Client, kind: u8, message: [*]const u8, length: usiz
         const serverSecret: [*]u8 = &client.*.serverSecret
         schedule.nextTrafficSecret(client.*.algorithm, serverSecret)
         installTraffic(client, &client.*.readKeys, serverSecret)
+        client.*.readKeysChanged = true
         if requested == 1 {
             var update: [5]u8 = [5]u8{ 24, 0, 0, 1, 0 }
             const bytes: [*]const u8 = &update
@@ -1262,10 +1902,14 @@ fn serverKeyExchange12(client: *Client, message: [*]const u8, length: usize) -> 
     client.*.peerShareLength = size
     hash.update(&client.*.transcript, message[0..length])
     client.*.phase = Phase.serverHelloDone12
+    client.*.provedAt = momentOf(client)
     return checkChain(client)
 }
 
-fn installKeys12(client: *Client) -> void {
+// The connection's keys from the master secret and both randoms. Each
+// side's are used from its ChangeCipherSpec on: they wait in clientSecret
+// and serverSecret (the key, and from byte 32 the IV).
+fn makeKeys12(client: *Client) -> void {
     const keyLength = record.keyLength(client.*.cipher)
     const ivLength = record.implicitIvLength(client.*.cipher, false)
     var block: [128]u8 = undefined
@@ -1274,12 +1918,41 @@ fn installKeys12(client: *Client) -> void {
     const serverRandom: [*]const u8 = &client.*.serverRandom
     const clientRandom: [*]const u8 = &client.*.clientRandom
     schedule.prf(client.*.algorithm, masterSecret[0..48], "key expansion", serverRandom[0..32], clientRandom[0..32], keys, 2 * keyLength + 2 * ivLength)
-    record.install(&client.*.writeKeys, client.*.cipher, false, keys, keys + 2 * keyLength)
-    // The server's keys wait for its ChangeCipherSpec: kept in the
-    // server secret until then.
+    std.mem.copy(&client.*.clientSecret, keys, keyLength)
+    std.mem.copy(&client.*.clientSecret[32], keys + 2 * keyLength, ivLength)
     std.mem.copy(&client.*.serverSecret, keys + keyLength, keyLength)
     std.mem.copy(&client.*.serverSecret[32], keys + 2 * keyLength + ivLength, ivLength)
     hash.wipe(keys, 128)
+}
+
+fn useKeys12(client: *Client, protection: *record.Protection, secret: [*]u8) -> void {
+    record.install(protection, client.*.cipher, false, secret, secret + 32)
+    hash.wipe(secret, 64)
+}
+
+// TLS 1.2's Finished: twelve bytes of the PRF over the transcript.
+fn finishedData12(client: *Client, label: []const u8, out: [*]u8) -> void {
+    var digest: [64]u8 = undefined
+    const transcript: [*]u8 = &digest
+    hash.peek(&client.*.transcript, transcript)
+    var nothing: [1]u8 = [1]u8{ 0 }
+    const empty: [*]const u8 = &nothing
+    const masterSecret: [*]const u8 = &client.*.masterSecret
+    schedule.prf(client.*.algorithm, masterSecret[0..48], label, transcript[0..hash.digestLength(client.*.algorithm)], empty[0..0], out, 12)
+}
+
+// Our ChangeCipherSpec, and Finished under the keys from there on.
+fn sendFinished12(client: *Client) -> bool {
+    if !sendChangeCipherSpec(client) { return false }
+    useKeys12(client, &client.*.writeKeys, &client.*.clientSecret)
+    var flight: [16]u8 = undefined
+    const out: [*]u8 = &flight
+    flight[0] = 20
+    flight[1] = 0
+    flight[2] = 0
+    flight[3] = 12
+    finishedData12(client, "client finished", out + 4)
+    return sendHandshake(client, out, 16)
 }
 
 fn serverHelloDone12(client: *Client, message: [*]const u8, length: usize) -> State {
@@ -1297,12 +1970,12 @@ fn serverHelloDone12(client: *Client, message: [*]const u8, length: usize) -> St
     wire.put8(&w, 16)
     const body = wire.begin(&w, 3)
     const share = wire.begin(&w, 1)
-    var scratch: [140]u8 = undefined
-    var sw = wire.writer(&scratch, 140)
-    if !putKeyShare(client, &sw, client.*.peerGroup) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
-    // putKeyShare wrote group and a two-byte length before the key.
-    const keyBytes: [*]const u8 = &scratch
-    wire.putBytes(&w, keyBytes + 4, sw.at - 4)
+    // (The pair whose share the ClientHello had is as good as a new one:
+    // nothing was made with it.)
+    if !hasShare(client, client.*.peerGroup) && !makeShare(client, client.*.peerGroup) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    var key: [*]const u8 = undefined
+    const keyLength = shareOf(client, client.*.peerGroup, &key)
+    wire.putBytes(&w, key, keyLength)
     wire.finish(&w, share, 1)
     wire.finish(&w, body, 3)
     var shared: [48]u8 = undefined
@@ -1327,20 +2000,10 @@ fn serverHelloDone12(client: *Client, message: [*]const u8, length: usize) -> St
     }
     hash.wipe(secret, 48)
     logSecret(client, "CLIENT_RANDOM", masterSecret, 48)
-    if !sendChangeCipherSpec(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
-    installKeys12(client)
-    var digest: [64]u8 = undefined
-    const transcript: [*]u8 = &digest
-    hash.peek(&client.*.transcript, transcript)
-    flight[0] = 20
-    flight[1] = 0
-    flight[2] = 0
-    flight[3] = 12
-    var nothing: [1]u8 = [1]u8{ 0 }
-    const empty: [*]const u8 = &nothing
-    schedule.prf(client.*.algorithm, masterSecret[0..48], "client finished", transcript[0..hash.digestLength(client.*.algorithm)], empty[0..0], out + 4, 12)
-    if !sendHandshake(client, out, 16) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    makeKeys12(client)
+    if !sendFinished12(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
     client.*.phase = Phase.changeCipherSpec12
+    if client.*.falseStart && client.*.alpnChosenLength > 0 { client.*.state = State.connected }
     return client.*.state
 }
 
@@ -1352,17 +2015,16 @@ fn certificateRequest12(client: *Client, message: [*]const u8, length: usize) ->
 
 fn finished12(client: *Client, message: [*]const u8, length: usize) -> State {
     if length != 16 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
-    var digest: [64]u8 = undefined
-    const transcript: [*]u8 = &digest
-    hash.peek(&client.*.transcript, transcript)
     var expected: [12]u8 = undefined
     const want: [*]u8 = &expected
-    var nothing: [1]u8 = [1]u8{ 0 }
-    const empty: [*]const u8 = &nothing
-    const masterSecret: [*]const u8 = &client.*.masterSecret
-    schedule.prf(client.*.algorithm, masterSecret[0..48], "server finished", transcript[0..hash.digestLength(client.*.algorithm)], empty[0..0], want, 12)
+    finishedData12(client, "server finished", want)
     if !hash.equal(want, message + 4, 12) { return fail(client, Failure.badSignature, ALERT_DECRYPT_ERROR) }
     hash.update(&client.*.transcript, message[0..length])
+    // (A session taken up: the server's comes first, ours now.)
+    if client.*.resumed && !sendFinished12(client) { return fail(client, Failure.internal, ALERT_INTERNAL_ERROR) }
+    keepSession12(client)
+    hash.wipe(&client.*.masterSecret, 64)
+    dropOffer(client)
     client.*.phase = Phase.done
     client.*.state = State.connected
     return client.*.state
@@ -1393,23 +2055,52 @@ fn handleMessage(client: *Client, message: [*]const u8, length: usize) -> State 
     if phase == Phase.serverKeyExchange12 && kind == 12 { return serverKeyExchange12(client, message, length) }
     if phase == Phase.serverHelloDone12 && kind == 13 && !client.*.certificateRequested { return certificateRequest12(client, message, length) }
     if phase == Phase.serverHelloDone12 && kind == 14 { return serverHelloDone12(client, message, length) }
+    if phase == Phase.changeCipherSpec12 && kind == 4 && client.*.ticketExpected { return newTicket12(client, message, length) }
     if phase == Phase.finished12 && kind == 20 { return finished12(client, message, length) }
     return fail(client, Failure.protocol, ALERT_UNEXPECTED_MESSAGE)
 }
 
-// The whole messages gathered so far, one at a time; stops at a pause.
-fn handleMessages(client: *Client) -> State {
+// The whole messages among the `length` bytes at `from`, one at a time;
+// stops at a pause: how many bytes they were.
+fn handleMessages(client: *Client, from: [*]const u8, length: usize) -> usize {
     var at: usize = 0
     while client.*.state == State.handshaking || client.*.state == State.connected {
-        if client.*.handshakeLength - at < 4 { break }
-        const body = (@intCast(usize, client.*.handshake[at + 1]) << 16) | (@intCast(usize, client.*.handshake[at + 2]) << 8) | @intCast(usize, client.*.handshake[at + 3])
-        if client.*.handshakeLength - at < 4 + body { break }
-        const state = handleMessage(client, client.*.handshake + at, 4 + body)
+        if length - at < 4 { break }
+        const body = (@intCast(usize, from[at + 1]) << 16) | (@intCast(usize, from[at + 2]) << 8) | @intCast(usize, from[at + 3])
+        if length - at < 4 + body { break }
+        client.*.readKeysChanged = false
+        const state = handleMessage(client, from + at, 4 + body)
         at += 4 + body
         if state == State.failed { break }
+        // New read keys: what follows was read under the old ones.
+        if client.*.readKeysChanged && at < length {
+            _ = fail(client, Failure.protocol, ALERT_UNEXPECTED_MESSAGE)
+            break
+        }
     }
-    std.mem.copy(client.*.handshake, client.*.handshake + at, client.*.handshakeLength - at)
-    client.*.handshakeLength -= at
+    return at
+}
+
+// The same of what was gathered: whether there was a message.
+fn handleGathered(client: *Client) -> bool {
+    const used = handleMessages(client, client.*.handshake, client.*.handshakeLength)
+    // (Nothing is moved for a message that goes on: it may come a byte a
+    // record.)
+    if used == 0 { return false }
+    std.mem.copy(client.*.handshake, client.*.handshake + used, client.*.handshakeLength - used)
+    client.*.handshakeLength -= used
+    return true
+}
+
+// The bytes of a record of handshake messages: handled where they are,
+// and only what is not a whole message yet (or comes after a pause)
+// gathered.
+fn handleRecord(client: *Client, bytes: [*]const u8, length: usize) -> State {
+    var used: usize = 0
+    if client.*.handshakeLength == 0 { used = handleMessages(client, bytes, length) }
+    if client.*.state == State.failed || used == length { return client.*.state }
+    if !gatherHandshake(client, bytes + used, length - used) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+    if used == 0 { _ = handleGathered(client) }
     return client.*.state
 }
 
@@ -1437,35 +2128,34 @@ fn gatherHandshake(client: *Client, bytes: [*]const u8, length: usize) -> bool {
 // ---------------------------------------------------------------------------
 // Records in.
 
+// No whole record is left; the handshake's buffer is let go of once it is
+// over.
+fn wantsInput(client: *Client) -> State {
+    if client.*.phase == Phase.done && client.*.handshakeLength == 0 { dropHandshake(client) }
+    return client.*.state
+}
+
 // Takes in the records that have arrived: what state the connection is
 // in now. Application data stops it until read takes it.
 pub fn process(client: *Client) -> State {
     while true {
         if client.*.state == State.failed || client.*.state == State.closed || client.*.state == State.checkCertificate { return client.*.state }
         // Messages left over from before a pause.
-        if client.*.handshakeLength >= 4 {
-            const before = client.*.handshakeLength
-            const state = handleMessages(client)
-            if state != State.handshaking && state != State.connected { return state }
-            if client.*.handshakeLength != before { continue }
-        }
+        if client.*.handshakeLength >= 4 && handleGathered(client) { continue }
         if client.*.dataLength > 0 { return client.*.state }
-        if client.*.dataRecordEnd > 0 {
-            dropInput(client, client.*.dataRecordEnd)
-            client.*.dataRecordEnd = 0
-        }
-        if client.*.inputLength < record.HEADER { return client.*.state }
-        const input = client.*.input
+        if client.*.inputLength < record.HEADER { return wantsInput(client) }
+        const input = client.*.input + client.*.inputStart
         const length = (@intCast(usize, input[3]) << 8) | @intCast(usize, input[4])
         if input[1] != 3 || length > record.MAX_PLAINTEXT + 2048 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
-        if client.*.inputLength < record.HEADER + length { return client.*.state }
+        if client.*.inputLength < record.HEADER + length { return wantsInput(client) }
         const outerType = input[0]
         // TLS 1.3's ChangeCipherSpec is for middleboxes, unprotected and
         // passed over (RFC 8446, 5).
         if outerType == 20 && length == 1 && input[5] == 1 {
             if client.*.version == VERSION_12 && client.*.phase == Phase.changeCipherSpec12 {
-                const serverKeys: [*]const u8 = &client.*.serverSecret
-                record.install(&client.*.readKeys, client.*.cipher, false, serverKeys, serverKeys + 32)
+                // (No message goes on across it.)
+                if client.*.handshakeLength > 0 { return fail(client, Failure.protocol, ALERT_UNEXPECTED_MESSAGE) }
+                useKeys12(client, &client.*.readKeys, &client.*.serverSecret)
                 client.*.phase = Phase.finished12
             } else if client.*.version == VERSION_12 || client.*.phase == Phase.done {
                 return fail(client, Failure.protocol, ALERT_UNEXPECTED_MESSAGE)
@@ -1480,10 +2170,9 @@ pub fn process(client: *Client) -> State {
             return fail(client, Failure.badRecord, ALERT_BAD_RECORD_MAC)
         }
         if contentType == 22 {
-            if plainLength == 0 || !gatherHandshake(client, input + start, plainLength) { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+            if plainLength == 0 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
+            _ = handleRecord(client, input + start, plainLength)
             dropInput(client, record.HEADER + length)
-            const state = handleMessages(client)
-            if state != State.handshaking && state != State.connected { return state }
         } else if contentType == 21 {
             if plainLength != 2 { return fail(client, Failure.protocol, ALERT_DECODE_ERROR) }
             const level = input[start]
@@ -1531,7 +2220,8 @@ pub fn readable(client: *Client) -> usize {
 pub fn hasBufferedInput(client: *Client) -> bool {
     if client.*.dataLength > 0 { return true }
     if client.*.inputLength < record.HEADER { return false }
-    const length = (@intCast(usize, client.*.input[3]) << 8) | @intCast(usize, client.*.input[4])
+    const input = client.*.input + client.*.inputStart
+    const length = (@intCast(usize, input[3]) << 8) | @intCast(usize, input[4])
     return client.*.inputLength >= record.HEADER + length
 }
 
@@ -1544,10 +2234,28 @@ pub fn hasPendingOutput(client: *Client) -> bool {
 pub fn read(client: *Client, out: [*]u8, room: usize) -> usize {
     var count = client.*.dataLength
     if count > room { count = room }
-    std.mem.copy(out, client.*.input + client.*.dataStart, count)
-    client.*.dataStart += count
-    client.*.dataLength -= count
+    std.mem.copy(out, client.*.input + client.*.inputStart + client.*.dataStart, count)
+    taken(client, count)
     return count
+}
+
+// The received data where it is, for a caller that can use it there: it
+// says with `taken` how much of it it is through with. Good until then,
+// and until the next process.
+pub fn received(client: *Client) -> []const u8 {
+    const at = client.*.input + client.*.inputStart + client.*.dataStart
+    return at[0..client.*.dataLength]
+}
+
+pub fn taken(client: *Client, count: usize) -> void {
+    const used = if count > client.*.dataLength { client.*.dataLength } else { count }
+    client.*.dataStart += used
+    client.*.dataLength -= used
+    // (All of it: its record is done with.)
+    if client.*.dataLength == 0 && client.*.dataRecordEnd > 0 {
+        dropInput(client, client.*.dataRecordEnd)
+        client.*.dataRecordEnd = 0
+    }
 }
 
 // Data to send, as much as the output has room for: how many bytes were
@@ -1628,6 +2336,9 @@ pub fn handshake(client: *Client, context: *anyopaque, readFn: ReadFn, writeFn: 
             const sent = flush(client, context, writeFn)
             return state
         }
+        // (What the step left to send goes before the wait: the server
+        // waits for it, after a HelloRetryRequest and in TLS 1.2.)
+        if !flush(client, context, writeFn) { return fail(client, Failure.eof, 0) }
         if !fill(client, context, readFn) { return client.*.state }
     }
     return client.*.state

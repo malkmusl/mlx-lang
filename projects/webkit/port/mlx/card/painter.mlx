@@ -1,0 +1,1045 @@
+// The card canvas's painter (PORT.md, "Compositing on the card without a
+// graphics ring"): a page's frame composed by std.gpu's compute kernels
+// (kernels.mlx) on the path the desktop's programs draw their windows
+// with, a device of its own on the card.
+//
+// SURFACES. Every picture the card reads or paints, a tile of a layer, a
+// group's picture, the frame itself, is a SURFACE: rows of pixels one
+// after the other in one of a few large blocks of the card's memory (64
+// MiB each, in pages of 64 KiB), found by a key of 64 bits the caller
+// gives it. A key's pixels do not change: a tile painted again comes under
+// another key, and where the caller says which one it was (`follow`), only
+// the rows that changed are uploaded. A surface no frame named for a while
+// goes, the one longest unnamed first when there is no room. The card's
+// memory is every program's: past the first two blocks, what the last few
+// frames did not name goes before another block is asked for (each frame of
+// a video is a new picture), and a block left empty is given back.
+//
+// A FRAME is recorded as its commands come: uploads into a buffer of the
+// system's memory that the card copies from, a dispatch a rectangle, and
+// submitted by `finish`, which waits for it: the caller is the compositor's
+// thread, asleep meanwhile. What one upload buffer does not hold goes in
+// more submits.
+//
+// Every function answers whether it was done. One that was not leaves the
+// painter FAILED with its reason; the caller goes to the processor and
+// closes it. But a picture there is no room for (`image`, `surface`: larger
+// than a block, or one more than a frame's others leave room for) and data
+// that is full (`mask`, `words`) are that frame's alone: the caller ends it
+// (`finish`) and goes on with the next. Nothing here is called by two
+// threads at once.
+const std = @import("std")
+const gpu = @import("std.gpu")
+const vk = @import("std.vulkan")
+const loader = @import("std.vulkan.loader")
+const kernels = @import("./kernels.mlx")
+const reference = @import("./reference.mlx")
+const layout = @import("./layout.mlx")
+
+pub const Allocator = std.allocator.Allocator
+
+const BLOCK_WORDS: usize = 16 * 1024 * 1024
+const PAGE_WORDS: usize = 16 * 1024
+const BLOCK_PAGES: usize = BLOCK_WORDS / PAGE_WORDS
+const MOST_BLOCKS: usize = 8
+// (As many are taken before a picture is let go for another.)
+const EASY_BLOCKS: usize = 2
+const MOST_SURFACES: usize = 4096
+const PLACES: usize = 8192
+const NONE: usize = 0xFFFFFFFF
+// (Frames a surface may go unnamed.)
+const KEPT_FRAMES: u32 = 240
+// (Frames after which one goes rather than that a further block is taken:
+// a small one; a large one, from LARGE_PAGES on; and how long a block stays
+// empty, and none is asked for when there was none.)
+const SPARE_FRAMES: u32 = 8
+const SPARE_LARGE: u32 = 2
+const LARGE_PAGES: u32 = 64
+const EMPTY_FRAMES: u32 = 60
+const STAGING_BYTES: usize = 8 * 1024 * 1024
+const DATA_BYTES: usize = 2 * 1024 * 1024
+const MOST_DATA_BYTES: usize = 32 * 1024 * 1024
+const MOST_WINDOWS: usize = 4
+pub const REASON_ROOM: usize = 160
+
+const Block = struct {
+    buffer: gpu.Buffer
+    pagesFree: usize
+    // (The frame since which it is empty, when it is.)
+    empty: u32
+    // (Whether each page is taken.)
+    taken: [BLOCK_PAGES]u8
+}
+
+const Surface = struct {
+    key: u64
+    block: u32
+    page: u32
+    pages: u32
+    width: u32
+    height: u32
+    // (The frame that named it last.)
+    named: u32
+    used: bool
+    // (Let go while a frame is recorded that may read it: gone with the
+    // next.)
+    leaves: bool
+}
+
+const Window = struct {
+    address: usize
+    size: usize
+    buffer: gpu.Buffer
+    named: u32
+}
+
+pub const Counts = struct {
+    frames: u64
+    submits: u64
+    dispatches: u64
+    groups: u64
+    uploaded: u64
+    uploads: u64
+    evicted: u64
+}
+
+pub const Painter = struct {
+    allocator: Allocator
+    context: gpu.Context
+    // (The driver is one the program brought itself.)
+    own: bool
+    sprite: gpu.Kernel
+    quad: gpu.Kernel
+    blur: gpu.Kernel
+    staging: gpu.Buffer
+    stagingAt: usize
+    data: gpu.Buffer
+    dataAt: usize
+    dataWanted: usize
+    // (Copied out of the card where the window's pages are not taken.)
+    readback: gpu.Buffer
+    blocks: [MOST_BLOCKS]*Block
+    blockCount: usize
+    // (No more of them than this: the card's memory is every program's; so
+    // many are taken easily; none before the frame blockAgain, when one was
+    // not to be had.)
+    blockMost: usize
+    blockEasy: usize
+    blockAgain: u32
+    surfaces: [MOST_SURFACES]Surface
+    surfaceCount: usize
+    // (Open addressing: a surface's number plus one, 0 for none.)
+    places: [PLACES]u32
+    windows: [MOST_WINDOWS]Window
+    windowCount: usize
+    frame: u32
+    recording: bool
+    // (Copies recorded that no barrier has made seen by the kernels yet.)
+    copied: bool
+    failed: bool
+    reason: [REASON_ROOM]u8
+    reasonLength: usize
+    counts: Counts
+}
+
+fn contextOf(painter: *Painter) -> *gpu.Context { unsafe { return @ptrFromInt(*gpu.Context, @intFromPtr(painter) + @offsetOf(Painter, "context")) } }
+fn wordsOf(address: usize) -> [*]u32 { unsafe { return @ptrFromInt([*]u32, address) } }
+
+fn fail(painter: *Painter, reason: []const u8) -> bool {
+    if !painter.*.failed {
+        painter.*.failed = true
+        painter.*.reasonLength = std.text.append(&painter.*.reason, 0, REASON_ROOM, reason)
+    }
+    return false
+}
+
+pub fn reasonOf(painter: *const Painter) -> []const u8 { return painter.*.reason[0..painter.*.reasonLength] }
+
+fn cleared(buffer: *gpu.Buffer) -> void {
+    buffer.*.buffer = 0
+    buffer.*.memory = 0
+    buffer.*.size = 0
+    buffer.*.address = 0
+    buffer.*.fd = -1
+}
+
+// ---- Opening and closing.
+
+// Opens a device: of the drivers offered and the system's, a GPU; a
+// processor's driver (lavapipe) only with `anything`, for checks. Null with
+// why in `reason`.
+pub fn open(arguments: [][*]const u8, allocator: Allocator, anything: bool, reason: [*]u8, reasonLength: *usize) -> ?*Painter {
+    reasonLength.* = 0
+    const memory = allocator.alloc(@sizeOf(Painter), 16)
+    if memory == null {
+        reasonLength.* = std.text.append(reason, 0, REASON_ROOM, "no memory for the painter")
+        return null
+    }
+    const painter = unsafe { @ptrCast(*Painter, memory.?) }
+    painter.*.allocator = allocator
+    painter.*.stagingAt = 0
+    painter.*.dataAt = 0
+    painter.*.dataWanted = DATA_BYTES
+    painter.*.blockCount = 0
+    painter.*.blockMost = MOST_BLOCKS
+    painter.*.blockEasy = EASY_BLOCKS
+    painter.*.blockAgain = 0
+    painter.*.surfaceCount = 0
+    painter.*.windowCount = 0
+    painter.*.frame = 1
+    painter.*.recording = false
+    painter.*.copied = false
+    painter.*.failed = false
+    painter.*.reasonLength = 0
+    painter.*.counts = Counts.{ .frames = 0, .submits = 0, .dispatches = 0, .groups = 0, .uploaded = 0, .uploads = 0, .evicted = 0 }
+    cleared(&painter.*.staging)
+    cleared(&painter.*.data)
+    cleared(&painter.*.readback)
+    var place: usize = 0
+    while place < PLACES {
+        painter.*.places[place] = 0
+        place += 1
+    }
+    if !openDevice(painter, arguments, anything) {
+        reasonLength.* = std.text.append(reason, 0, REASON_ROOM, "no Vulkan device")
+        allocator.free(memory.?, @sizeOf(Painter), 16)
+        return null
+    }
+    var why: []const u8 = ""
+    if !makeKernels(painter) { why = "the card canvas's kernels were not made" } else if !makeBuffers(painter) { why = "no memory for the card canvas's buffers" } else if !holds(painter) { why = if painter.*.failed { reasonOf(painter) } else { "the card paints another test picture than the processor" } }
+    if why.length != 0 {
+        reasonLength.* = std.text.append(reason, 0, REASON_ROOM, why)
+        close(painter)
+        return null
+    }
+    return painter
+}
+
+fn openDevice(painter: *Painter, arguments: [][*]const u8, anything: bool) -> bool {
+    var manifests: loader.Manifests = undefined
+    if loader.findDrivers(&manifests, arguments, painter.*.allocator) == 0 { return false }
+    var options = gpu.defaultOptions("voyager".pointer)
+    options.wantSharing = true
+    var pass: usize = 0
+    while pass < (if anything { @intCast(usize, 2) } else { 1 }) {
+        var index: usize = 0
+        while index < manifests.count {
+            var driver: loader.Driver = undefined
+            if loader.openDriver(&driver, loader.manifestAt(&manifests, index), painter.*.allocator) == loader.Status.ok {
+                if gpu.open(contextOf(painter), driver, &options, painter.*.allocator) == gpu.Status.ok {
+                    if pass == 1 || painter.*.context.deviceType != vk.PhysicalDeviceType.cpu {
+                        painter.*.own = loader.manifestAt(&manifests, index).*.builtIn != 0
+                        return true
+                    }
+                    gpu.close(contextOf(painter))
+                }
+                loader.closeDriver(&driver)
+            }
+            index += 1
+        }
+        pass += 1
+    }
+    return false
+}
+
+const Build = fn(Allocator, *[*]u32) -> usize
+
+fn makeKernel(painter: *Painter, kernel: *gpu.Kernel, build: Build, bindings: u32, words: u32) -> bool {
+    var code: [*]u32 = undefined
+    const count = build(painter.*.allocator, &code)
+    if count == 0 { return false }
+    const made = gpu.createKernel(contextOf(painter), kernel, code, count, bindings, words)
+    unsafe { painter.*.allocator.free(@ptrCast([*]u8, code), count * 4, 4) }
+    return made
+}
+
+fn makeKernels(painter: *Painter) -> bool {
+    return makeKernel(painter, &painter.*.sprite, kernels.buildSprite, 2, layout.SPRITE_WORDS) && makeKernel(painter, &painter.*.quad, kernels.buildQuad, 3, layout.PUSH_WORDS) && makeKernel(painter, &painter.*.blur, kernels.buildBlur, 3, layout.BLUR_WORDS)
+}
+
+const VISIBLE: u32 = vk.MEMORY_PROPERTY_HOST_VISIBLE_BIT | vk.MEMORY_PROPERTY_HOST_COHERENT_BIT
+
+fn makeBuffers(painter: *Painter) -> bool {
+    return gpu.createBufferIn(contextOf(painter), &painter.*.staging, STAGING_BYTES, VISIBLE, VISIBLE) && painter.*.staging.address != 0 && gpu.createUploadBuffer(contextOf(painter), &painter.*.data, DATA_BYTES) && painter.*.data.address != 0
+}
+
+pub fn close(painter: *Painter) -> void {
+    const context = contextOf(painter)
+    var driver = painter.*.context.driver
+    // (Work the card still runs finds its buffers.)
+    _ = vk.deviceWaitIdle(context.*.commands, context.*.device)
+    dropWindows(painter)
+    if painter.*.staging.buffer != 0 { gpu.destroyBuffer(context, &painter.*.staging) }
+    if painter.*.data.buffer != 0 { gpu.destroyBuffer(context, &painter.*.data) }
+    if painter.*.readback.buffer != 0 { gpu.destroyBuffer(context, &painter.*.readback) }
+    var index: usize = 0
+    while index < painter.*.blockCount {
+        const block = painter.*.blocks[index]
+        gpu.destroyBuffer(context, &block.*.buffer)
+        unsafe { painter.*.allocator.free(@ptrCast([*]u8, block), @sizeOf(Block), 16) }
+        index += 1
+    }
+    gpu.close(context)
+    loader.closeDriver(&driver)
+    unsafe { painter.*.allocator.free(@ptrCast([*]u8, painter), @sizeOf(Painter), 16) }
+}
+
+pub fn name(painter: *Painter) -> [*]const u8 { return gpu.deviceName(contextOf(painter)) }
+
+// ---- Surfaces.
+
+fn placeOf(key: u64) -> usize { return @intCast(usize, ((key ^ (key >> 29)) *% 0x9E3779B97F4A7C15) >> 51) }
+
+fn find(painter: *Painter, key: u64) -> usize {
+    var place = placeOf(key)
+    while painter.*.places[place] != 0 {
+        const number = @intCast(usize, painter.*.places[place] - 1)
+        if painter.*.surfaces[number].key == key { return number }
+        place = (place + 1) & (PLACES - 1)
+    }
+    return NONE
+}
+
+fn putPlace(painter: *Painter, number: usize) -> void {
+    var place = placeOf(painter.*.surfaces[number].key)
+    while painter.*.places[place] != 0 { place = (place + 1) & (PLACES - 1) }
+    painter.*.places[place] = @intCast(u32, number + 1)
+}
+
+// (What follows it in its run is put in anew: none is lost behind a hole.)
+fn takePlace(painter: *Painter, key: u64) -> void {
+    var place = placeOf(key)
+    while painter.*.places[place] != 0 && painter.*.surfaces[@intCast(usize, painter.*.places[place] - 1)].key != key { place = (place + 1) & (PLACES - 1) }
+    if painter.*.places[place] == 0 { return }
+    painter.*.places[place] = 0
+    place = (place + 1) & (PLACES - 1)
+    while painter.*.places[place] != 0 {
+        const number = @intCast(usize, painter.*.places[place] - 1)
+        painter.*.places[place] = 0
+        putPlace(painter, number)
+        place = (place + 1) & (PLACES - 1)
+    }
+}
+
+fn dropSurface(painter: *Painter, number: usize) -> void {
+    const surface = &painter.*.surfaces[number]
+    if !surface.*.used { return }
+    takePlace(painter, surface.*.key)
+    const block = painter.*.blocks[@intCast(usize, surface.*.block)]
+    var page: usize = 0
+    while page < @intCast(usize, surface.*.pages) {
+        block.*.taken[@intCast(usize, surface.*.page) + page] = 0
+        page += 1
+    }
+    block.*.pagesFree += @intCast(usize, surface.*.pages)
+    block.*.empty = painter.*.frame
+    surface.*.used = false
+}
+
+// The first run of `pages` free pages in block `index`, or NONE.
+fn runIn(painter: *Painter, index: usize, pages: usize) -> usize {
+    const block = painter.*.blocks[index]
+    if block.*.pagesFree < pages { return NONE }
+    var start: usize = 0
+    var page: usize = 0
+    while page < BLOCK_PAGES {
+        if block.*.taken[page] != 0 { start = page + 1 } else if page + 1 - start == pages { return start }
+        page += 1
+    }
+    return NONE
+}
+
+fn addBlock(painter: *Painter) -> bool {
+    if painter.*.blockCount >= painter.*.blockMost || painter.*.frame < painter.*.blockAgain { return false }
+    const memory = painter.*.allocator.alloc(@sizeOf(Block), 16)
+    if memory == null { return false }
+    const block = unsafe { @ptrCast(*Block, memory.?) }
+    var buffer: gpu.Buffer = undefined
+    if !gpu.createDeviceBuffer(contextOf(painter), &buffer, BLOCK_WORDS * 4) {
+        if buffer.buffer != 0 { gpu.destroyBuffer(contextOf(painter), &buffer) }
+        painter.*.allocator.free(memory.?, @sizeOf(Block), 16)
+        painter.*.blockAgain = painter.*.frame + EMPTY_FRAMES
+        return false
+    }
+    block.*.buffer = buffer
+    block.*.pagesFree = BLOCK_PAGES
+    block.*.empty = painter.*.frame
+    var page: usize = 0
+    while page < BLOCK_PAGES {
+        block.*.taken[page] = 0
+        page += 1
+    }
+    painter.*.blocks[painter.*.blockCount] = block
+    painter.*.blockCount += 1
+    return true
+}
+
+// A block that was empty for a while given back, the last one in its place.
+// (Between two frames: nothing the card runs or is to run has it.)
+fn giveBlock(painter: *Painter) -> void {
+    var index: usize = 0
+    while index < painter.*.blockCount && (painter.*.blocks[index].*.pagesFree < BLOCK_PAGES || painter.*.blocks[index].*.empty + EMPTY_FRAMES >= painter.*.frame) { index += 1 }
+    if painter.*.blockCount < 2 || index == painter.*.blockCount { return }
+    const block = painter.*.blocks[index]
+    const last = painter.*.blockCount - 1
+    gpu.destroyBuffer(contextOf(painter), &block.*.buffer)
+    unsafe { painter.*.allocator.free(@ptrCast([*]u8, block), @sizeOf(Block), 16) }
+    painter.*.blocks[index] = painter.*.blocks[last]
+    painter.*.blockCount = last
+    var number: usize = 0
+    while number < painter.*.surfaceCount {
+        if painter.*.surfaces[number].used && painter.*.surfaces[number].block == @intCast(u32, last) { painter.*.surfaces[number].block = @intCast(u32, index) }
+        number += 1
+    }
+}
+
+// The card's memory in blocks, and that of it which surfaces have.
+pub fn takenBytes(painter: *const Painter) -> usize { return painter.*.blockCount * BLOCK_WORDS * 4 }
+
+pub fn heldBytes(painter: *const Painter) -> usize {
+    var pages: usize = 0
+    var index: usize = 0
+    while index < painter.*.blockCount {
+        pages += BLOCK_PAGES - painter.*.blocks[index].*.pagesFree
+        index += 1
+    }
+    return pages * PAGE_WORDS * 4
+}
+
+// The surface no frame has named for the longest, let go; false when this
+// frame names all of them. SPARE: only one that the last few did not name.
+fn evict(painter: *Painter, spare: bool) -> bool {
+    var oldest = NONE
+    var index: usize = 0
+    while index < painter.*.surfaceCount {
+        const surface = &painter.*.surfaces[index]
+        const kept: u32 = if !spare { 0 } else if surface.*.pages >= LARGE_PAGES { SPARE_LARGE } else { SPARE_FRAMES }
+        if surface.*.used && surface.*.named + kept < painter.*.frame && (oldest == NONE || surface.*.named < painter.*.surfaces[oldest].named) { oldest = index }
+        index += 1
+    }
+    if oldest == NONE { return false }
+    dropSurface(painter, oldest)
+    painter.*.counts.evicted += 1
+    return true
+}
+
+fn freeNumber(painter: *Painter) -> usize {
+    var index: usize = 0
+    while index < painter.*.surfaceCount {
+        if !painter.*.surfaces[index].used { return index }
+        index += 1
+    }
+    if painter.*.surfaceCount == MOST_SURFACES { return NONE }
+    painter.*.surfaceCount += 1
+    painter.*.surfaces[painter.*.surfaceCount - 1].used = false
+    return painter.*.surfaceCount - 1
+}
+
+// A surface of WIDTH x HEIGHT pixels made under KEY, its pixels whatever
+// they are; NONE when there is no room.
+fn makeSurface(painter: *Painter, key: u64, width: u32, height: u32) -> usize {
+    const words = @intCast(usize, width) * @intCast(usize, height)
+    if words == 0 || words > BLOCK_WORDS || width > 16384 || height > 16384 { return NONE }
+    const pages = (words + PAGE_WORDS - 1) / PAGE_WORDS
+    var number = freeNumber(painter)
+    if number == NONE {
+        if !evict(painter, false) { return NONE }
+        number = freeNumber(painter)
+    }
+    var block: usize = 0
+    var page = NONE
+    while page == NONE {
+        block = 0
+        while block < painter.*.blockCount && page == NONE {
+            page = runIn(painter, block, pages)
+            if page == NONE { block += 1 }
+        }
+        if page != NONE || (painter.*.blockCount < painter.*.blockEasy && addBlock(painter)) || evict(painter, true) || addBlock(painter) || evict(painter, false) { continue }
+        return NONE
+    }
+    const taken = painter.*.blocks[block]
+    var k: usize = 0
+    while k < pages {
+        taken.*.taken[page + k] = 1
+        k += 1
+    }
+    taken.*.pagesFree -= pages
+    painter.*.surfaces[number] = Surface.{ .key = key, .block = @intCast(u32, block), .page = @intCast(u32, page), .pages = @intCast(u32, pages), .width = width, .height = height, .named = painter.*.frame, .used = true, .leaves = false }
+    putPlace(painter, number)
+    return number
+}
+
+fn bufferOf(painter: *Painter, number: usize) -> vk.Buffer { return painter.*.blocks[@intCast(usize, painter.*.surfaces[number].block)].*.buffer.buffer }
+fn firstWord(painter: *Painter, number: usize) -> u32 { return painter.*.surfaces[number].page * @intCast(u32, PAGE_WORDS) }
+
+// Whether KEY is there with this size (and named by this frame).
+fn named(painter: *Painter, key: u64, width: u32, height: u32) -> usize {
+    const number = find(painter, key)
+    if number == NONE { return NONE }
+    const surface = &painter.*.surfaces[number]
+    if surface.*.width != width || surface.*.height != height { return NONE }
+    surface.*.named = painter.*.frame
+    return number
+}
+
+// ---- A frame.
+
+pub fn begin(painter: *Painter) -> bool {
+    if painter.*.failed { return false }
+    if painter.*.recording { return true }
+    painter.*.frame += 1
+    painter.*.counts.frames += 1
+    if painter.*.dataWanted > @intCast(usize, painter.*.data.size) {
+        gpu.destroyBuffer(contextOf(painter), &painter.*.data)
+        if !gpu.createUploadBuffer(contextOf(painter), &painter.*.data, @intCast(u64, painter.*.dataWanted)) || painter.*.data.address == 0 { return fail(painter, "no memory for a frame's masks") }
+    }
+    painter.*.dataAt = 0
+    // (What no frame shows any more, a few of them each frame.)
+    var index: usize = 0
+    while index < painter.*.surfaceCount {
+        const surface = &painter.*.surfaces[index]
+        if surface.*.used && (surface.*.leaves || surface.*.named + KEPT_FRAMES < painter.*.frame) { dropSurface(painter, index) }
+        index += 1
+    }
+    giveBlock(painter)
+    return start(painter)
+}
+
+fn start(painter: *Painter) -> bool {
+    painter.*.stagingAt = 0
+    painter.*.copied = false
+    if !gpu.begin(contextOf(painter)) { return fail(painter, "the card took no frame") }
+    painter.*.recording = true
+    return true
+}
+
+fn submit(painter: *Painter) -> bool {
+    painter.*.recording = false
+    painter.*.counts.submits += 1
+    if !gpu.submit(contextOf(painter)) { return fail(painter, "the card did not finish a frame") }
+    return true
+}
+
+// Submits the frame and waits for it. (One that recorded nothing asks
+// nothing of the card.)
+pub fn finish(painter: *Painter) -> bool {
+    if painter.*.failed { return false }
+    if !painter.*.recording { return true }
+    return submit(painter)
+}
+
+// SURFACE's rows from TOP to BOTTOM from PIXELS (the row TOP's first one),
+// rows STRIDE bytes apart.
+fn upload(painter: *Painter, number: usize, top: u32, bottom: u32, pixels: usize, stride: usize) -> bool {
+    const width = @intCast(usize, painter.*.surfaces[number].width)
+    var row = @intCast(usize, top)
+    const last = @intCast(usize, bottom)
+    while row < last {
+        const room = (@intCast(usize, painter.*.staging.size) - painter.*.stagingAt) / (width * 4)
+        if room == 0 {
+            // (Full: what is there is copied, the frame goes on after.)
+            if painter.*.stagingAt == 0 { return fail(painter, "a picture's row does not fit the upload buffer") }
+            if !submit(painter) || !start(painter) { return false }
+            continue
+        }
+        const rows = if room < last - row { room } else { last - row }
+        const into = painter.*.staging.address + painter.*.stagingAt
+        const from = pixels + (row - @intCast(usize, top)) * stride
+        if stride == width * 4 { std.mem.copy(unsafe { @ptrFromInt([*]u8, into) }, unsafe { @ptrFromInt([*]const u8, from) }, rows * stride) } else {
+            var k: usize = 0
+            while k < rows {
+                std.mem.copy(unsafe { @ptrFromInt([*]u8, into + k * width * 4) }, unsafe { @ptrFromInt([*]const u8, from + k * stride) }, width * 4)
+                k += 1
+            }
+        }
+        var region = vk.BufferCopy.init()
+        region.srcOffset = @intCast(u64, painter.*.stagingAt)
+        region.dstOffset = (@intCast(u64, firstWord(painter, number)) + @intCast(u64, row * width)) * 4
+        region.size = @intCast(u64, rows * width * 4)
+        const context = contextOf(painter)
+        vk.cmdCopyBuffer(context.*.commands, context.*.commandBuffer, painter.*.staging.buffer, bufferOf(painter, number), 1, &region)
+        painter.*.copied = true
+        painter.*.stagingAt = (painter.*.stagingAt + rows * width * 4 + 63) & ~@intCast(usize, 63)
+        if painter.*.stagingAt > @intCast(usize, painter.*.staging.size) { painter.*.stagingAt = @intCast(usize, painter.*.staging.size) }
+        painter.*.counts.uploaded += @intCast(u64, rows * width * 4)
+        row += rows
+    }
+    painter.*.counts.uploads += 1
+    return true
+}
+
+// Whether the picture KEY is on the card already (it is named by this
+// frame then).
+pub fn has(painter: *Painter, key: u64, width: u32, height: u32) -> bool { return named(painter, key, width, height) != NONE }
+
+// The picture KEY, uploaded unless it is there. (False with the painter as
+// good as before: no room for it.)
+pub fn image(painter: *Painter, key: u64, width: u32, height: u32, pixels: usize, stride: usize) -> bool {
+    if !begin(painter) { return false }
+    if named(painter, key, width, height) != NONE { return true }
+    const old = find(painter, key)
+    if old != NONE { dropSurface(painter, old) }
+    const number = makeSurface(painter, key, width, height)
+    return number != NONE && upload(painter, number, 0, height, pixels, stride)
+}
+
+// The picture KEY, which is the picture BEFORE with other rows from TOP to
+// BOTTOM (PIXELS is the row TOP): only those are uploaded. False, and
+// nothing done, when the card has no BEFORE.
+pub fn follow(painter: *Painter, before: u64, key: u64, width: u32, height: u32, top: u32, bottom: u32, pixels: usize, stride: usize) -> bool {
+    if painter.*.failed || top >= bottom || bottom > height || find(painter, key) != NONE || find(painter, before) == NONE { return false }
+    if !begin(painter) { return false }
+    const number = named(painter, before, width, height)
+    if number == NONE { return false }
+    takePlace(painter, before)
+    painter.*.surfaces[number].key = key
+    putPlace(painter, number)
+    return upload(painter, number, top, bottom, pixels, stride)
+}
+
+// A surface the card paints, KEY, of WIDTH x HEIGHT pixels: 1 when it was
+// there (with what was painted into it), 2 when it is new, 0 when there is
+// no room for it (the painter is as good as before) or it failed.
+pub fn surface(painter: *Painter, key: u64, width: u32, height: u32) -> u32 {
+    if !begin(painter) { return 0 }
+    if named(painter, key, width, height) != NONE { return 1 }
+    const old = find(painter, key)
+    if old != NONE { dropSurface(painter, old) }
+    return if makeSurface(painter, key, width, height) == NONE { 0 } else { 2 }
+}
+
+pub fn forget(painter: *Painter, key: u64) -> void {
+    const number = find(painter, key)
+    if number == NONE { return }
+    if painter.*.recording { painter.*.surfaces[number].leaves = true } else { dropSurface(painter, number) }
+}
+
+fn seen(painter: *Painter) -> void {
+    if !painter.*.copied { return }
+    painter.*.copied = false
+    const context = contextOf(painter)
+    var barrier = vk.MemoryBarrier.init()
+    barrier.srcAccessMask = vk.ACCESS_TRANSFER_WRITE_BIT
+    barrier.dstAccessMask = vk.ACCESS_SHADER_READ_BIT
+    vk.cmdPipelineBarrier(context.*.commands, context.*.commandBuffer, vk.PIPELINE_STAGE_TRANSFER_BIT, vk.PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, null, 0, null)
+}
+
+fn run(painter: *Painter, kernel: *const gpu.Kernel, buffers: [*]const vk.Buffer, push: *const [16]u32, width: u32, height: u32) -> bool {
+    seen(painter)
+    const across = gpu.groups(width, layout.GROUP)
+    const down = gpu.groups(height, layout.GROUP)
+    painter.*.counts.dispatches += 1
+    painter.*.counts.groups += @intCast(u64, across) * @intCast(u64, down)
+    unsafe {
+        if !gpu.dispatch(contextOf(painter), kernel, buffers, @ptrCast(*const anyopaque, push), across, down) { return fail(painter, "the card took no dispatch") }
+    }
+    return true
+}
+
+// A rectangle, clipped to a surface of WIDTH x HEIGHT.
+pub const Box = struct {
+    x: i32
+    y: i32
+    width: i32
+    height: i32
+}
+
+// (Without the sum of a corner and a size: a corner is any i32.)
+fn within(box: Box, width: u32, height: u32) -> bool {
+    return box.x >= 0 && box.y >= 0 && box.width > 0 && box.height > 0 && box.width <= 16384 && box.height <= 16384 && box.x <= @intCast(i32, width) - box.width && box.y <= @intCast(i32, height) - box.height
+}
+
+// The pixels of BOX in the surface TARGET from the picture SOURCE at
+// (sourceX, sourceY) on, or of one COLOR (layout.SPRITE_SOLID). Refused (the
+// painter fails) where one reaches past either.
+pub fn sprite(painter: *Painter, target: u64, box: Box, source: u64, sourceX: i32, sourceY: i32, flags: u32, color: u32, scale: u32) -> bool {
+    if !begin(painter) { return false }
+    const into = find(painter, target)
+    if into == NONE || !within(box, painter.*.surfaces[into].width, painter.*.surfaces[into].height) { return fail(painter, "a sprite reaches past its target") }
+    var push: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    push[layout.SPRITE_WIDTH] = @intCast(u32, box.width)
+    push[layout.SPRITE_HEIGHT] = @intCast(u32, box.height)
+    push[layout.SPRITE_TARGET_STRIDE] = painter.*.surfaces[into].width
+    push[layout.SPRITE_TARGET] = firstWord(painter, into) + @intCast(u32, box.y) * painter.*.surfaces[into].width + @intCast(u32, box.x)
+    push[layout.SPRITE_FLAGS] = flags
+    push[layout.SPRITE_COLOR] = color
+    push[layout.SPRITE_SCALE] = scale
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ bufferOf(painter, into), bufferOf(painter, into) }
+    if (flags & layout.SPRITE_SOLID) == 0 {
+        const from = find(painter, source)
+        if from == NONE || !within(Box.{ .x = sourceX, .y = sourceY, .width = box.width, .height = box.height }, painter.*.surfaces[from].width, painter.*.surfaces[from].height) { return fail(painter, "a sprite reaches past its picture") }
+        push[layout.SPRITE_SOURCE_STRIDE] = painter.*.surfaces[from].width
+        push[layout.SPRITE_SOURCE] = firstWord(painter, from) + @intCast(u32, sourceY) * painter.*.surfaces[from].width + @intCast(u32, sourceX)
+        buffers[0] = bufferOf(painter, from)
+    }
+    return run(painter, &painter.*.sprite, &buffers, &push, push[layout.SPRITE_WIDTH], push[layout.SPRITE_HEIGHT])
+}
+
+// WORDS words of the frame's data buffer, from a multiple of 64 on; NONE
+// when it has no more (the next frame's is larger).
+fn room(painter: *Painter, words: usize) -> usize {
+    const at = painter.*.dataAt
+    const after = at + ((words + 63) & ~@intCast(usize, 63))
+    if after * 4 > @intCast(usize, painter.*.data.size) {
+        while painter.*.dataWanted < after * 8 && painter.*.dataWanted < MOST_DATA_BYTES { painter.*.dataWanted *= 2 }
+        return NONE
+    }
+    painter.*.dataAt = after
+    return at
+}
+
+// A mask of WIDTH x HEIGHT bytes of coverage, rows STRIDE bytes apart, for
+// this frame's quads: the first byte's number for Q_MASK, rows
+// maskStride(WIDTH) apart; 0xFFFFFFFF when the frame's data is full.
+pub fn mask(painter: *Painter, bytes: usize, stride: usize, width: usize, height: usize) -> u32 {
+    if !begin(painter) { return 0xFFFFFFFF }
+    const row = maskStride(width)
+    const at = room(painter, row / 4 * height)
+    if at == NONE { return 0xFFFFFFFF }
+    var y: usize = 0
+    while y < height {
+        std.mem.copy(unsafe { @ptrFromInt([*]u8, painter.*.data.address + at * 4 + y * row) }, unsafe { @ptrFromInt([*]const u8, bytes + y * stride) }, width)
+        y += 1
+    }
+    return @intCast(u32, at * 4)
+}
+
+pub fn maskStride(width: usize) -> usize { return (width + 3) & ~@intCast(usize, 3) }
+
+// Words for this frame's kernels (a quad's record, a blur's weights): the
+// first one's number; 0xFFFFFFFF when the frame's data is full.
+pub fn words(painter: *Painter, from: [*]const u32, count: usize) -> u32 {
+    if !begin(painter) { return 0xFFFFFFFF }
+    const at = room(painter, count)
+    if at == NONE { return 0xFFFFFFFF }
+    const into = wordsOf(painter.*.data.address)
+    var k: usize = 0
+    while k < count {
+        into[at + k] = from[k]
+        k += 1
+    }
+    return @intCast(u32, at)
+}
+
+// The quad RECORD (`words`) in BOX of TARGET, whose pixel (originX,
+// originY) is the record's origin. The record's source is SOURCE
+// (Q_SOURCE and Q_SOURCE_STRIDE are set here, and the pixels it may read
+// are held to the picture); a mask it names was made by `mask`.
+pub fn quad(painter: *Painter, target: u64, box: Box, source: u64, record: u32, originX: i32, originY: i32) -> bool {
+    if !begin(painter) { return false }
+    const into = find(painter, target)
+    if into == NONE || !within(box, painter.*.surfaces[into].width, painter.*.surfaces[into].height) { return fail(painter, "a quad reaches past its target") }
+    if (@intCast(usize, record) + layout.QUAD_ROOM) * 4 > @intCast(usize, painter.*.data.size) || box.x < originX || box.y < originY { return fail(painter, "a quad has no record") }
+    unsafe {
+        const held: [*]u32 = wordsOf(painter.*.data.address) + @intCast(usize, record)
+        var buffers: [3]vk.Buffer = [3]vk.Buffer{ bufferOf(painter, into), bufferOf(painter, into), painter.*.data.buffer }
+        if (held[layout.Q_FLAGS] & layout.QUAD_SOLID) == 0 {
+            const from = find(painter, source)
+            if from == NONE { return fail(painter, "a quad has no picture") }
+            const wide = painter.*.surfaces[from].width
+            const high = painter.*.surfaces[from].height
+            if held[layout.Q_MOST_X] >= wide || held[layout.Q_MOST_Y] >= high || held[layout.Q_LEAST_X] > held[layout.Q_MOST_X] || held[layout.Q_LEAST_Y] > held[layout.Q_MOST_Y] { return fail(painter, "a quad reads past its picture") }
+            held[layout.Q_SOURCE] = firstWord(painter, from)
+            held[layout.Q_SOURCE_STRIDE] = wide
+            buffers[0] = bufferOf(painter, from)
+        }
+        const x = @intCast(u32, box.x - originX)
+        const y = @intCast(u32, box.y - originY)
+        if (held[layout.Q_FLAGS] & layout.QUAD_MASKED) != 0 {
+            const last = @intCast(usize, held[layout.Q_MASK]) + (@intCast(usize, y) + @intCast(usize, box.height) - 1) * @intCast(usize, held[layout.Q_MASK_STRIDE]) + @intCast(usize, x) + @intCast(usize, box.width)
+            if last > painter.*.dataAt * 4 { return fail(painter, "a quad reads past its mask") }
+        }
+        var push: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+        push[layout.PUSH_WIDTH] = @intCast(u32, box.width)
+        push[layout.PUSH_HEIGHT] = @intCast(u32, box.height)
+        push[layout.PUSH_TARGET_STRIDE] = painter.*.surfaces[into].width
+        push[layout.PUSH_TARGET] = firstWord(painter, into) + @intCast(u32, box.y) * painter.*.surfaces[into].width + @intCast(u32, box.x)
+        push[layout.PUSH_RECORD] = record
+        push[layout.PUSH_X] = x
+        push[layout.PUSH_Y] = y
+        return run(painter, &painter.*.quad, &buffers, &push, push[layout.PUSH_WIDTH], push[layout.PUSH_HEIGHT])
+    }
+}
+
+// SOURCE blurred one way into all of TARGET, whose first pixel is the
+// source's (x, y): WEIGHTS (`words`), 2 * REACH + 1 of them.
+pub fn blurred(painter: *Painter, target: u64, source: u64, x: i32, y: i32, flags: u32, weights: u32, reach: u32) -> bool {
+    if !begin(painter) { return false }
+    const into = find(painter, target)
+    const from = find(painter, source)
+    if into == NONE || from == NONE || reach > 4096 || (@intCast(usize, weights) + @intCast(usize, reach) * 2 + 1) > painter.*.dataAt { return fail(painter, "a blur has no picture") }
+    var push: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+    push[layout.BLUR_WIDTH] = painter.*.surfaces[into].width
+    push[layout.BLUR_HEIGHT] = painter.*.surfaces[into].height
+    push[layout.BLUR_TARGET] = firstWord(painter, into)
+    push[layout.BLUR_TARGET_STRIDE] = painter.*.surfaces[into].width
+    push[layout.BLUR_SOURCE] = firstWord(painter, from)
+    push[layout.BLUR_SOURCE_STRIDE] = painter.*.surfaces[from].width
+    push[layout.BLUR_SOURCE_WIDTH] = painter.*.surfaces[from].width
+    push[layout.BLUR_SOURCE_HEIGHT] = painter.*.surfaces[from].height
+    push[layout.BLUR_X] = @bitCast(u32, x)
+    push[layout.BLUR_Y] = @bitCast(u32, y)
+    push[layout.BLUR_FLAGS] = flags
+    push[layout.BLUR_WEIGHTS] = weights
+    push[layout.BLUR_REACH] = reach
+    var buffers: [3]vk.Buffer = [3]vk.Buffer{ bufferOf(painter, from), bufferOf(painter, into), painter.*.data.buffer }
+    return run(painter, &painter.*.blur, &buffers, &push, push[layout.BLUR_WIDTH], push[layout.BLUR_HEIGHT])
+}
+
+// ---- Out of the card.
+
+// BOX of the surface KEY copied to PIXELS (its first one there), rows
+// STRIDE pixels apart, in this process's own memory; submits what is
+// recorded and waits.
+pub fn read(painter: *Painter, key: u64, box: Box, pixels: usize, stride: usize) -> bool {
+    if !begin(painter) { return false }
+    const from = find(painter, key)
+    if from == NONE || !within(box, painter.*.surfaces[from].width, painter.*.surfaces[from].height) { return fail(painter, "a copy reaches past its picture") }
+    const bytes = @intCast(usize, box.width) * @intCast(usize, box.height) * 4
+    if bytes > @intCast(usize, painter.*.readback.size) {
+        if painter.*.readback.buffer != 0 { gpu.destroyBuffer(contextOf(painter), &painter.*.readback) }
+        if !gpu.createReadbackBuffer(contextOf(painter), &painter.*.readback, @intCast(u64, bytes)) { return fail(painter, "no memory to copy a frame to") }
+    }
+    const width = @intCast(usize, box.width)
+    if !copyInto(painter, from, box, painter.*.readback.buffer, 0, @intCast(u32, width)) || !submit(painter) { return false }
+    var y: usize = 0
+    while y < @intCast(usize, box.height) {
+        std.mem.copy(unsafe { @ptrFromInt([*]u8, pixels + y * stride * 4) }, unsafe { @ptrFromInt([*]const u8, painter.*.readback.address + y * width * 4) }, width * 4)
+        y += 1
+    }
+    return true
+}
+
+fn copyInto(painter: *Painter, from: usize, box: Box, target: vk.Buffer, offset: u32, stride: u32) -> bool {
+    var push: [16]u32 = [16]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 256, 0, 0, 0, 0, 0, 0, 0 }
+    push[layout.SPRITE_WIDTH] = @intCast(u32, box.width)
+    push[layout.SPRITE_HEIGHT] = @intCast(u32, box.height)
+    push[layout.SPRITE_TARGET] = offset
+    push[layout.SPRITE_TARGET_STRIDE] = stride
+    push[layout.SPRITE_FLAGS] = layout.SPRITE_COPIES
+    push[layout.SPRITE_SOURCE] = firstWord(painter, from) + @intCast(u32, box.y) * painter.*.surfaces[from].width + @intCast(u32, box.x)
+    push[layout.SPRITE_SOURCE_STRIDE] = painter.*.surfaces[from].width
+    var buffers: [2]vk.Buffer = [2]vk.Buffer{ bufferOf(painter, from), target }
+    return run(painter, &painter.*.sprite, &buffers, &push, push[layout.SPRITE_WIDTH], push[layout.SPRITE_HEIGHT])
+}
+
+// The window's pages with PIXELS (rows STRIDE pixels apart, HEIGHT of WIDTH
+// pixels) as a buffer of the card's, and the word PIXELS is in it; NONE
+// where the system does not give the card a program's pages.
+fn windowOf(painter: *Painter, pixels: usize, stride: usize, width: usize, height: usize, word: *u32) -> usize {
+    if !painter.*.context.hostMemory || pixels % 4 != 0 { return NONE }
+    const page = @intCast(usize, painter.*.context.hostAlignment)
+    const address = pixels - pixels % page
+    const end = pixels + ((height - 1) * stride + width) * 4
+    const size = (end - address + page - 1) / page * page
+    word.* = @intCast(u32, (pixels - address) / 4)
+    var index: usize = 0
+    while index < painter.*.windowCount {
+        const window = &painter.*.windows[index]
+        if window.*.address == address && window.*.size == size {
+            window.*.named = painter.*.frame
+            return index
+        }
+        index += 1
+    }
+    if painter.*.windowCount == MOST_WINDOWS {
+        var oldest: usize = 0
+        index = 1
+        while index < MOST_WINDOWS {
+            if painter.*.windows[index].named < painter.*.windows[oldest].named { oldest = index }
+            index += 1
+        }
+        if painter.*.windows[oldest].named == painter.*.frame { return NONE }
+        gpu.destroyBuffer(contextOf(painter), &painter.*.windows[oldest].buffer)
+        painter.*.windowCount -= 1
+        painter.*.windows[oldest] = painter.*.windows[painter.*.windowCount]
+    }
+    var buffer: gpu.Buffer = undefined
+    if !gpu.importHostMemory(contextOf(painter), &buffer, address, @intCast(u64, size)) {
+        if buffer.buffer != 0 { gpu.destroyBuffer(contextOf(painter), &buffer) }
+        return NONE
+    }
+    painter.*.windows[painter.*.windowCount] = Window.{ .address = address, .size = size, .buffer = buffer, .named = painter.*.frame }
+    painter.*.windowCount += 1
+    return painter.*.windowCount - 1
+}
+
+// BOX of the surface KEY painted by the card itself into the window's pages
+// at PIXELS (the surface's pixel (0, 0) there, WIDTH x HEIGHT of them seen,
+// rows STRIDE pixels apart): recorded, done when `finish` answers. False
+// with nothing recorded, and the painter as it was, where the card is not
+// given the pages: `read` then.
+pub fn present(painter: *Painter, key: u64, box: Box, pixels: usize, stride: usize, width: u32, height: u32) -> bool {
+    if !begin(painter) { return false }
+    const from = find(painter, key)
+    if from == NONE || !within(box, painter.*.surfaces[from].width, painter.*.surfaces[from].height) || !within(box, width, height) || stride > 65536 { return fail(painter, "a copy reaches past its picture") }
+    var word: u32 = 0
+    const window = windowOf(painter, pixels, stride, @intCast(usize, width), @intCast(usize, height), &word)
+    if window == NONE { return false }
+    return copyInto(painter, from, box, painter.*.windows[window].buffer.buffer, word + @intCast(u32, box.y) * @intCast(u32, stride) + @intCast(u32, box.x), @intCast(u32, stride))
+}
+
+// The windows' pages given back: before the program gives them back
+// itself. (No frame is recorded or running: `finish` waited.)
+pub fn dropWindows(painter: *Painter) -> void {
+    if painter.*.windowCount == 0 { return }
+    if painter.*.recording { _ = finish(painter) }
+    var index: usize = 0
+    while index < painter.*.windowCount {
+        gpu.destroyBuffer(contextOf(painter), &painter.*.windows[index].buffer)
+        index += 1
+    }
+    painter.*.windowCount = 0
+}
+
+// ---- The painter's own check of a device: a test picture of every kind
+// of command, painted by the card and by the processor's reference, held
+// word for word.
+
+const CHECK_WIDTH = 96
+const CHECK_HEIGHT = 64
+const CHECK_IMAGE: u64 = 0xFFFFFFFFFFFFFFF1
+const CHECK_TARGET: u64 = 0xFFFFFFFFFFFFFFF2
+const CHECK_BLURRED: u64 = 0xFFFFFFFFFFFFFFF3
+const SIDE = 32
+
+// (What the last check found wrong: the word's number, the card's and the
+// processor's.)
+pub var wrongWord: usize = 0 // (per run)
+pub var wrongGot: u32 = 0 // (per run)
+pub var wrongWanted: u32 = 0 // (per run)
+
+fn holds(painter: *Painter) -> bool {
+    const words_count = CHECK_WIDTH * CHECK_HEIGHT
+    const bytes = (SIDE * SIDE + 3 * words_count + 256) * 4
+    const memory = painter.*.allocator.alloc(bytes, 16)
+    if memory == null { return false }
+    const all = unsafe { @ptrCast([*]u32, memory.?) }
+    const held = holdsIn(painter, all, unsafe { all + SIDE * SIDE }, unsafe { all + SIDE * SIDE + words_count }, unsafe { all + SIDE * SIDE + 2 * words_count }, unsafe { all + SIDE * SIDE + 3 * words_count })
+    painter.*.allocator.free(memory.?, bytes, 16)
+    forget(painter, CHECK_IMAGE)
+    forget(painter, CHECK_TARGET)
+    forget(painter, CHECK_BLURRED)
+    painter.*.counts = Counts.{ .frames = 0, .submits = 0, .dispatches = 0, .groups = 0, .uploaded = 0, .uploads = 0, .evicted = 0 }
+    return held
+}
+
+fn sameWords(got: [*]const u32, wanted: [*]const u32, count: usize) -> bool {
+    var k: usize = 0
+    while k < count {
+        if got[k] != wanted[k] {
+            wrongWord = k
+            wrongGot = got[k]
+            wrongWanted = wanted[k]
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+fn holdsIn(painter: *Painter, picture: [*]u32, wanted: [*]u32, blurs: [*]u32, got: [*]u32, record: [*]u32) -> bool {
+    // A picture of every alpha, premultiplied.
+    var k: usize = 0
+    while k < SIDE * SIDE {
+        const alpha = if k % 5 == 0 { @intCast(u32, 255) } else { @intCast(u32, (k * 7) & 255) }
+        const part = @intCast(u32, (k * 13) & 255)
+        picture[k] = (alpha << 24) | ((alpha * part / 255) << 16) | ((alpha * (255 - part) / 255) << 8) | (alpha / 2)
+        k += 1
+    }
+    if !image(painter, CHECK_IMAGE, SIDE, SIDE, @intFromPtr(picture), SIDE * 4) || surface(painter, CHECK_TARGET, CHECK_WIDTH, CHECK_HEIGHT) == 0 { return false }
+    // The ground, the picture copied, over it and faded.
+    const width = @intCast(u32, CHECK_WIDTH)
+    var push: [16]u32 = [16]u32{ width, @intCast(u32, CHECK_HEIGHT), 0, width, layout.SPRITE_SOLID | layout.SPRITE_COPIES, 0, 0, 0xFF204060, 256, 0, 0, 0, 0, 0, 0, 0 }
+    reference.sprite(&push, picture, wanted)
+    if !sprite(painter, CHECK_TARGET, Box.{ .x = 0, .y = 0, .width = @intCast(i32, CHECK_WIDTH), .height = @intCast(i32, CHECK_HEIGHT) }, 0, 0, 0, layout.SPRITE_SOLID | layout.SPRITE_COPIES, 0xFF204060, 256) { return false }
+    var round: u32 = 0
+    while round < 4 {
+        const flags = if round == 0 { layout.SPRITE_COPIES } else if round == 3 { layout.SPRITE_OPAQUE } else { @intCast(u32, 0) }
+        const scale: u32 = if round < 2 { 256 } else { 100 }
+        push = [16]u32{ 21, 19, 3 * width + round * 23 + 1, width, flags, 5 * SIDE + 2, SIDE, 0, scale, 0, 0, 0, 0, 0, 0, 0 }
+        reference.sprite(&push, picture, wanted)
+        if !sprite(painter, CHECK_TARGET, Box.{ .x = @intCast(i32, round * 23 + 1), .y = 3, .width = 21, .height = 19 }, CHECK_IMAGE, 2, 5, flags, 0, scale) { return false }
+        round += 1
+    }
+    // Quads: turned, scaled, faded, their edges in part; a mask; a matrix;
+    // a colour.
+    var coverage: [24 * 24]u8 = undefined
+    k = 0
+    while k < 24 * 24 {
+        coverage[k] = @intCast(u8, (k * 11) & 255)
+        k += 1
+    }
+    round = 0
+    while round < 4 {
+        k = 0
+        while k < layout.QUAD_ROOM {
+            record[k] = 0
+            k += 1
+        }
+        const kinds: [4]u32 = [4]u32{ layout.QUAD_BILINEAR | layout.QUAD_EDGES, layout.QUAD_MASKED, layout.QUAD_BILINEAR | layout.QUAD_MATRIX | layout.QUAD_MASKED, layout.QUAD_SOLID | layout.QUAD_EDGES }
+        record[layout.Q_FLAGS] = kinds[round]
+        record[layout.Q_COLOR] = 0x80402010
+        record[layout.Q_ALPHA] = if round == 1 { 32768 } else { 20000 }
+        record[layout.Q_U] = 1 << 16
+        record[layout.Q_U_ACROSS] = 78643
+        record[layout.Q_U_DOWN] = 19000
+        record[layout.Q_U_LOW] = 1234 | (3210 << 16)
+        record[layout.Q_V] = 6 << 16
+        record[layout.Q_V_ACROSS] = @bitCast(u32, @intCast(i32, 0) - 19000)
+        record[layout.Q_V_DOWN] = 78643
+        record[layout.Q_V_LOW] = 99 | (4000 << 16)
+        record[layout.Q_MOST_X] = SIDE - 1
+        record[layout.Q_MOST_Y] = SIDE - 1
+        record[layout.Q_E] = 20000
+        record[layout.Q_E_ACROSS] = 63000
+        record[layout.Q_E_DOWN] = 17000
+        record[layout.Q_F] = 90000
+        record[layout.Q_F_ACROSS] = @bitCast(u32, @intCast(i32, 0) - 17000)
+        record[layout.Q_F_DOWN] = 63000
+        record[layout.Q_WIDE] = 20 << 16
+        record[layout.Q_HIGH] = 17 << 16
+        var term: usize = 0
+        while term < 4 {
+            record[layout.Q_MATRIX + @intCast(u32, term * 5)] = 1500
+            record[layout.Q_MATRIX + @intCast(u32, term * 6)] = 3000
+            term += 1
+        }
+        if (kinds[round] & layout.QUAD_MASKED) != 0 {
+            record[layout.Q_MASK] = mask(painter, @intFromPtr(&coverage), 24, 24, 24)
+            record[layout.Q_MASK_STRIDE] = 24
+            if record[layout.Q_MASK] == 0xFFFFFFFF { return false }
+        }
+        const at = words(painter, record, layout.QUAD_ROOM)
+        const box = Box.{ .x = @intCast(i32, round * 24), .y = 30, .width = 23, .height = 24 }
+        if at == 0xFFFFFFFF || !quad(painter, CHECK_TARGET, box, CHECK_IMAGE, at, box.x, box.y) { return false }
+        // (The reference has the picture alone: from its first word on.)
+        record[layout.Q_SOURCE] = 0
+        record[layout.Q_SOURCE_STRIDE] = SIDE
+        var data: [240]u32 = undefined
+        const bytes = unsafe { @ptrFromInt([*]u8, @intFromPtr(&data)) }
+        k = 0
+        while k < 24 * 24 {
+            bytes[256 + k] = coverage[k]
+            k += 1
+        }
+        record[layout.Q_MASK] = 256
+        k = 0
+        while k < layout.QUAD_ROOM {
+            data[k] = record[k]
+            k += 1
+        }
+        push = [16]u32{ 23, 24, 30 * width + round * 24, width, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+        reference.quad(&push, picture, wanted, &data)
+        round += 1
+    }
+    // All of it blurred across.
+    var weights: [7]u32 = [7]u32{ 1, 3, 6, 7, 6, 3, 1 }
+    const at = words(painter, &weights, 7)
+    if at == 0xFFFFFFFF || surface(painter, CHECK_BLURRED, CHECK_WIDTH, CHECK_HEIGHT) == 0 || !blurred(painter, CHECK_BLURRED, CHECK_TARGET, 0, 0, 0, at, 3) { return false }
+    push = [16]u32{ width, @intCast(u32, CHECK_HEIGHT), 0, width, 0, width, width, @intCast(u32, CHECK_HEIGHT), 0, 0, 0, 0, 3, 0, 0, 0 }
+    reference.blur(&push, wanted, blurs, &weights)
+    const whole = Box.{ .x = 0, .y = 0, .width = @intCast(i32, CHECK_WIDTH), .height = @intCast(i32, CHECK_HEIGHT) }
+    if !read(painter, CHECK_TARGET, whole, @intFromPtr(got), CHECK_WIDTH) || !sameWords(got, wanted, CHECK_WIDTH * CHECK_HEIGHT) { return false }
+    return read(painter, CHECK_BLURRED, whole, @intFromPtr(got), CHECK_WIDTH) && sameWords(got, blurs, CHECK_WIDTH * CHECK_HEIGHT)
+}

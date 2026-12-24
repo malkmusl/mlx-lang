@@ -174,7 +174,63 @@ pub var programHook: fn(usize, usize, usize) -> bool = noProgram
 pub var programBuffers: usize = 0
 pub var dispatches: usize = 0
 
+// The graphics ring's programs (tests 861 to 864): a program's buffer
+// there goes to the hook as well when `drawsRun` (else its packets are
+// carried out here, the draws counted), `onGraphics` says which ring's the
+// buffer at the hook is. A buffer whose shader never ends: the hook sets
+// `endless` and says true (or `programLook` does, which is shown every
+// program's buffer that is carried out here, before it is); the ring stands behind it, before its fence,
+// with waves of the buffer's address space (`waves`, one a ring: 0 the
+// graphics ring, 1 compute ring 0; 0: none), until SQ_CMD ends the waves
+// of that space's number, or for good when `waveless` (the processor
+// itself stands). `killed` counts the writes that ended some, `strays`
+// those of SQ_CMD that name another space, all of them, or another
+// command.
+pub var drawsRun = false
+pub var onGraphics = false
+pub var programLook: fn(usize, usize, usize) -> void = noLook
+pub var endless = false
+// The graphics ring's processor stopped in a program's buffer (the hook said
+// false there): that ring goes no further, compute ring 0 does.
+pub var graphicsStuck = false
+pub var waves: [2]usize = undefined
+pub var waveless = false
+pub var killed: usize = 0
+pub var strays: usize = 0
+pub var draws: usize = 0
+// A privileged register or instruction in the next buffer on the graphics
+// ring (its entry of source 184, the buffer not run).
+pub var privFaultDraws = false
+
 fn noProgram(space: usize, address: usize, length: usize) -> bool { return false }
+
+fn noLook(space: usize, address: usize, length: usize) -> void { return }
+
+// SQ_CMD (gfx_8_0_d.h's mmSQ_CMD, 0x237B): the command 3 to every wave
+// (MODE 1) of the address space named (CHECK_VMID, VM_ID).
+fn command(value: usize) -> void {
+    const space = value >> 28
+    if value & 0xFFFFFFF != 0x93 || space == 0 {
+        strays += 1
+        return
+    }
+    var k: usize = 0
+    var hit = false
+    while k < 2 {
+        if waves[k] == space && !waveless {
+            waves[k] = 0
+            hit = true
+        }
+        k += 1
+    }
+    if !hit {
+        if waves[0] != space && waves[1] != space { strays += 1 }
+        return
+    }
+    killed += 1
+    runAll()
+    runGraphics()
+}
 
 // The KIQ's late scratch write: its value and when it is due (NEVER: none).
 var lateScratch: usize = 0
@@ -289,6 +345,7 @@ pub fn write(number: usize, value32: u32) -> void {
     }
     if number == engines.RLC_CNTL && value & engines.RLC_CNTL__RLC_ENABLE_F32 != 0 && sdmaNeedsRlc { smc.dead = NEVER }
     vm.written(number, value)
+    if number == 0x237B { command(value) }
     if number == loaded.CP_INT_CNTL_RING0 && stampStale && wasStamp == 0 && value & compute.CP_INT_CNTL_RING0__TIME_STAMP_INT_ENABLE != 0 && !card.gone {
         stampStale = false
         smc.deliver(ring.VISLANDS30_IV_SRCID_CP_END_OF_PIPE, 0, 0)
@@ -356,7 +413,8 @@ fn runQueue(q: usize) -> void {
     const base = ((queueRegs[q][word(compute.vi_mqd__cp_hqd_pq_base_hi)] << 32) | queueRegs[q][word(compute.vi_mqd__cp_hqd_pq_base_lo)]) << 8
     const words = @intCast(usize, 2) << @intCast(u6, queueRegs[q][compute.CP_HQD_PQ_CONTROL - FIRST] & 0x3F)
     var rounds: usize = 0
-    while card.queueRead[q] != card.queueWrite[q] % words && rounds < 4096 && !vm.hung {
+    const first = q == queueOf(compute.RING0_ME, compute.RING0_PIPE, compute.RING0_QUEUE)
+    while card.queueRead[q] != card.queueWrite[q] % words && rounds < 4096 && !vm.hung && !(first && waves[1] != 0) {
         const used = carry(q, base, words, card.queueRead[q])
         card.queueRead[q] = (card.queueRead[q] + used) & (words - 1)
         rounds += 1
@@ -434,7 +492,7 @@ fn carry(q: usize, base: usize, words: usize, k: usize) -> usize {
         if !(kiqMute && kiq) {
             var n: usize = 0
             while n + 1 < count {
-                card.registers[ring.PACKET3_SET_UCONFIG_REG_START + take(base, words, k, 1) + n] = take(base, words, k, 2 + n)
+                card.registers[ring.PACKET3_SET_UCONFIG_REG_START + (take(base, words, k, 1) & 0xFFFF) + n] = take(base, words, k, 2 + n)
                 n += 1
             }
         }
@@ -494,18 +552,34 @@ fn carry(q: usize, base: usize, words: usize, k: usize) -> usize {
             smc.deliver(ring.VISLANDS30_IV_SRCID_CP_PRIV_REG_FAULT, 0x1234, ring.ringId(q / 32, (q / 8) % 4, q % 8))
             return count + 1
         }
+        if privFaultDraws && q == NEVER {
+            smc.deliver(ring.VISLANDS30_IV_SRCID_CP_PRIV_REG_FAULT, 0x1234, 0)
+            return count + 1
+        }
         if q != NEVER && control & ring.INDIRECT_BUFFER_VALID == 0 { return count + 1 }
         if bufferSkipped { return count + 1 }
         const length = control & 0xFFFFF
-        if programRuns && bufferSpace != 0 && q != NEVER {
+        if bufferSpace != 0 && ((programRuns && q != NEVER) || (drawsRun && q == NEVER)) {
             programBuffers += 1
+            onGraphics = q == NEVER
+            endless = false
             const hook = programHook
-            if !hook(bufferSpace, address, length) { vm.hung = true }
+            if !hook(bufferSpace, address, length) {
+                if q == NEVER { graphicsStuck = true } else { vm.hung = true }
+            }
+            if endless { waves[if q == NEVER { 0 } else { 1 }] = bufferSpace }
             return count + 1
         }
         // The buffer read, and its words carried out, in its address space.
         if spacesCount < 8 { spacesRun[spacesCount] = bufferSpace }
         spacesCount += 1
+        onGraphics = q == NEVER
+        endless = false
+        if bufferSpace != 0 {
+            const looks = programLook
+            looks(bufferSpace, address, length)
+            if endless { waves[if q == NEVER { 0 } else { 1 }] = bufferSpace }
+        }
         const was = inSpace
         inSpace = bufferSpace
         var n: usize = 0
@@ -571,6 +645,13 @@ fn carry(q: usize, base: usize, words: usize, k: usize) -> usize {
     // (A program's compute packets, tests 517 and 518: SET_SH_REG and
     // DISPATCH_DIRECT taken, the dispatches counted.)
     if op == 0x76 { return count + 1 }
+    // (A program's draws: INDEX_TYPE and NUM_INSTANCES taken, DRAW_INDEX_2
+    // and DRAW_INDEX_AUTO counted.)
+    if op == 0x2A || op == 0x2F { return count + 1 }
+    if op == 0x27 || op == 0x2D {
+        draws += 1
+        return count + 1
+    }
     if op == 0x15 {
         dispatches += 1
         return count + 1
@@ -593,7 +674,7 @@ fn runGraphics() -> void {
     const base = ((card.registers[compute.CP_RB0_BASE_HI] << 32) | card.registers[compute.CP_RB0_BASE]) << 8
     if base == 0 { return }
     var rounds: usize = 0
-    while graphicsRead != graphicsHeld % words && rounds < 4096 && graphicsRead != graphicsStallAt {
+    while graphicsRead != graphicsHeld % words && rounds < 4096 && graphicsRead != graphicsStallAt && !vm.hung && !graphicsStuck && waves[0] == 0 {
         const used = carry(NEVER, base, words, graphicsRead)
         graphicsRead = (graphicsRead + used) & (words - 1)
         rounds += 1
@@ -718,6 +799,18 @@ pub fn reset() -> void {
     programHook = noProgram
     programBuffers = 0
     dispatches = 0
+    drawsRun = false
+    onGraphics = false
+    programLook = noLook
+    endless = false
+    graphicsStuck = false
+    waves[0] = 0
+    waves[1] = 0
+    waveless = false
+    killed = 0
+    strays = 0
+    draws = 0
+    privFaultDraws = false
     lateScratch = 0
     lateDue = NEVER
     // The block idle (gfx_v8_0_is_idle), the array words with their

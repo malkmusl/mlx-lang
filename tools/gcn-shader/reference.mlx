@@ -1,0 +1,1789 @@
+// A small interpreter of SPIR-V for the shader compiler's tests: one
+// invocation of a module's entry point at a time, straight from the words,
+// with none of the compiler's code in it. What it gives is what the
+// specification says of the instruction, on the host's floats (single
+// precision for the arithmetic, double for the functions, rounded once;
+// 32-bit denormals flushed, as the shader's mode has them), so that the
+// compiler's words on the model of the card can be held against it.
+//
+// A value is its scalars one after another, a word each, whatever its type.
+// Variables of the logical storage classes are such words too; the blocks
+// (Uniform, StorageBuffer, PushConstant) are bytes the caller gives and
+// takes (`readBuffer`, `writeBuffer`) at the offsets and strides the module
+// decorates them with. There is no recursion in a shader: every result has
+// one place for good.
+//
+// A derivative needs the pixel's neighbours: the caller runs the four
+// pixels of a quad one after another, as often as derivatives stand inside
+// each other plus one; each run keeps what it had at each derivative for
+// the others (`quadLane`, `beginQuad`).
+const math = @import("std.math")
+
+pub const NONE: u32 = 0xFFFFFFFF
+pub const MOST_IDS: usize = 16384
+const POOL: usize = 524288
+const MOST_DECORATIONS: usize = 8192
+
+pub const Stop = enum(u8) {
+    none,
+    killed,
+    // an instruction, a type or a function not written here
+    unsupported,
+    // not a module, or larger than the tables
+    invalid,
+    steps,
+}
+
+// Whether the invocation did what the specification gives no answer for
+// (an element past an array's end, a division by zero): what follows from
+// it says nothing.
+pub var open = false
+pub var stop: Stop = Stop.none
+pub var stopOp: u32 = 0
+pub var stopAt: usize = 0
+
+var spirv: []const u32 = undefined
+var idAt: [16384]u32 = undefined
+var idType: [16384]u32 = undefined
+var idSlot: [16384]u32 = undefined
+var idWords: [16384]u32 = undefined
+var pool: [524288]u32 = undefined
+var poolUsed: usize = 0
+var decorations: [8192]u32 = undefined
+var decorationCount: usize = 0
+var instructionSet: u32 = 0
+pub var entry: u32 = 0
+pub var model: u32 = 0
+pub var localSize: [3]u32 = undefined
+
+// ---------------------------------------------------------------------------
+// What the caller gives
+
+// A block's word at a byte offset: `key` set << 16 | binding (PUSH: the push
+// constants), the element of an array of blocks. False: past its end.
+pub const PUSH: u32 = 0xFFFFFFFF
+pub const ReadBuffer = fn(u32, u32, u32) -> u32
+pub const WriteBuffer = fn(u32, u32, u32, u32) -> void
+pub var readBuffer: ReadBuffer = undefined
+pub var writeBuffer: WriteBuffer = undefined
+
+// A texture: its texels' four channels, a row after the other, the first
+// row at v = 0; how a sampler reads it.
+pub const Texture = struct {
+    width: u32
+    height: u32
+    texels: [*]const f32
+    // 0 repeat, 1 mirrored, 2 the edge, 3 the border
+    wrapU: u32
+    wrapV: u32
+    linear: bool
+    // what a place outside has: sampled, and fetched
+    border: [4]f32
+    outside: [4]f32
+    // the comparison (VkCompareOp)
+    compare: u32
+    // whole numbers: the texels' words are floats of them
+    integer: bool
+}
+pub const TextureOf = fn(u32, u32) -> *const Texture
+pub var textureOf: TextureOf = undefined
+
+// ---------------------------------------------------------------------------
+// The module
+
+fn fail(kind: Stop, op: u32, at: usize) -> void {
+    if stop == Stop.none || stop == Stop.killed {
+        stop = kind
+        stopOp = op
+        stopAt = at
+    }
+}
+
+fn opcode(at: usize) -> u32 { return spirv[at] & 0xFFFF }
+fn count(at: usize) -> usize { return @intCast(usize, spirv[at] >> 16) }
+fn definition(id: u32) -> usize { return @intCast(usize, idAt[id]) }
+fn kindOf(id: u32) -> u32 { return opcode(definition(id)) }
+
+const TYPE_VOID: u32 = 19
+const TYPE_BOOL: u32 = 20
+const TYPE_INT: u32 = 21
+const TYPE_FLOAT: u32 = 22
+const TYPE_VECTOR: u32 = 23
+const TYPE_MATRIX: u32 = 24
+const TYPE_IMAGE: u32 = 25
+const TYPE_SAMPLER: u32 = 26
+const TYPE_SAMPLED: u32 = 27
+const TYPE_ARRAY: u32 = 28
+const TYPE_RUNTIME: u32 = 29
+const TYPE_STRUCT: u32 = 30
+const TYPE_POINTER: u32 = 32
+
+const DECORATE_BLOCK: u32 = 2
+const DECORATE_ROW_MAJOR: u32 = 4
+const DECORATE_ARRAY_STRIDE: u32 = 6
+const DECORATE_MATRIX_STRIDE: u32 = 7
+const DECORATE_BUILT_IN: u32 = 11
+const DECORATE_LOCATION: u32 = 30
+const DECORATE_COMPONENT: u32 = 31
+const DECORATE_BINDING: u32 = 33
+const DECORATE_SET: u32 = 34
+const DECORATE_OFFSET: u32 = 35
+
+const CLASS_CONSTANT: u32 = 0
+pub const CLASS_INPUT: u32 = 1
+const CLASS_UNIFORM: u32 = 2
+pub const CLASS_OUTPUT: u32 = 3
+const CLASS_PUSH: u32 = 9
+const CLASS_STORAGE: u32 = 12
+
+pub fn decoration(id: u32, which: u32) -> u32 {
+    var k: usize = 0
+    while k < decorationCount {
+        const at = @intCast(usize, decorations[k])
+        if opcode(at) == 71 && spirv[at + 1] == id && spirv[at + 2] == which { return if count(at) > 3 { spirv[at + 3] } else { 1 } }
+        k += 1
+    }
+    return NONE
+}
+
+pub fn memberDecoration(id: u32, member: u32, which: u32) -> u32 {
+    var k: usize = 0
+    while k < decorationCount {
+        const at = @intCast(usize, decorations[k])
+        if opcode(at) == 72 && spirv[at + 1] == id && spirv[at + 2] == member && spirv[at + 3] == which { return if count(at) > 4 { spirv[at + 4] } else { 1 } }
+        k += 1
+    }
+    return NONE
+}
+
+fn constantWord(id: u32) -> u32 { return pool[@intCast(usize, idSlot[id])] }
+
+// The words a value of the type has. A pointer: its space, resource, byte
+// offset or word address, matrix stride (its top bit: rows), array element.
+const POINTER_WORDS: u32 = 5
+const MEMORY: u32 = 0
+const BUFFER: u32 = 1
+const HANDLE: u32 = 2
+const ROWS: u32 = 0x80000000
+
+pub fn wordsOf(t: u32) -> u32 {
+    const at = definition(t)
+    const k = opcode(at)
+    if k == TYPE_VOID { return 0 }
+    if k == TYPE_BOOL || k == TYPE_INT || k == TYPE_FLOAT { return 1 }
+    if idWords[t] != NONE { return idWords[t] }
+    var words: u32 = 0
+    if k == TYPE_VECTOR { words = spirv[at + 3] }
+    if k == TYPE_MATRIX { words = spirv[at + 3] * wordsOf(spirv[at + 2]) }
+    if k == TYPE_ARRAY { words = constantWord(spirv[at + 3]) * wordsOf(spirv[at + 2]) }
+    if k == TYPE_STRUCT {
+        var m: usize = 2
+        while m < count(at) {
+            words += wordsOf(spirv[at + m])
+            m += 1
+        }
+    }
+    if k == TYPE_POINTER { words = POINTER_WORDS }
+    if k == TYPE_IMAGE || k == TYPE_SAMPLER { words = 2 }
+    if k == TYPE_SAMPLED { words = 4 }
+    idWords[t] = words
+    return words
+}
+
+// The type of element `index` of a composite, its words' place in it.
+fn elementType(t: u32, index: u32) -> u32 {
+    const at = definition(t)
+    if opcode(at) == TYPE_STRUCT { return spirv[at + 2 + @intCast(usize, index)] }
+    return spirv[at + 2]
+}
+
+fn elementWord(t: u32, index: u32) -> u32 {
+    if kindOf(t) != TYPE_STRUCT { return index * wordsOf(elementType(t, index)) }
+    var word: u32 = 0
+    var m: u32 = 0
+    while m < index {
+        word += wordsOf(elementType(t, m))
+        m += 1
+    }
+    return word
+}
+
+fn makeSlot(id: u32, words: u32) -> void {
+    if poolUsed + @intCast(usize, words) > POOL {
+        fail(Stop.invalid, 0, 0)
+        return
+    }
+    idSlot[id] = @intCast(u32, poolUsed)
+    poolUsed += @intCast(usize, words)
+}
+
+// Whether the opcode's second word is a result type and its third the
+// result.
+fn typed(k: u32) -> bool {
+    if k == 1 || k == 12 || (k >= 41 && k <= 52) || k == 54 || k == 55 || k == 57 || k == 59 || k == 60 || k == 61 || k == 65 || k == 66 || k == 70 { return true }
+    if k >= 77 && k <= 98 { return true }
+    if k >= 100 && k <= 107 { return true }
+    if k >= 109 && k <= 124 { return true }
+    if k >= 126 && k <= 205 { return true }
+    return (k >= 207 && k <= 215) || k == 245
+}
+
+pub fn load(words: []const u32) -> bool {
+    spirv = words
+    stop = Stop.none
+    poolUsed = 0
+    decorationCount = 0
+    instructionSet = 0
+    entry = 0
+    localSize = [3]u32{ 1, 1, 1 }
+    if words.length < 5 || words[0] != 0x07230203 || words[3] >= 16384 {
+        fail(Stop.invalid, 0, 0)
+        return false
+    }
+    var id: usize = 0
+    while id < MOST_IDS {
+        idAt[id] = 0
+        idType[id] = 0
+        idSlot[id] = 0
+        idWords[id] = NONE
+        id += 1
+    }
+    var at: usize = 5
+    while at < words.length {
+        const n = count(at)
+        const k = opcode(at)
+        if n == 0 || at + n > words.length {
+            fail(Stop.invalid, k, at)
+            return false
+        }
+        if k == 11 { instructionSet = words[at + 1] }
+        if k == 15 && entry == 0 {
+            model = words[at + 1]
+            entry = words[at + 2]
+        }
+        if k == 16 && words[at + 2] == 17 {
+            localSize = [3]u32{ words[at + 3], words[at + 4], words[at + 5] }
+        }
+        if (k == 71 || k == 72) && decorationCount < MOST_DECORATIONS {
+            decorations[decorationCount] = @intCast(u32, at)
+            decorationCount += 1
+        }
+        if (k >= 19 && k <= 33) || k == 248 { idAt[words[at + 1]] = @intCast(u32, at) }
+        if typed(k) {
+            const result = words[at + 2]
+            idAt[result] = @intCast(u32, at)
+            idType[result] = words[at + 1]
+            if k != 54 {
+                makeSlot(result, wordsOf(words[at + 1]))
+                if stop != Stop.none { return false }
+            }
+            if (k >= 41 && k <= 46) || k == 1 || (k >= 48 && k <= 51) { constant(at) }
+            // A variable's words stand behind its pointer.
+            if k == 59 { variable(at) }
+        }
+        at += n
+    }
+    return stop == Stop.none && entry != 0
+}
+
+fn slot(id: u32) -> usize { return @intCast(usize, idSlot[id]) }
+
+fn constant(at: usize) -> void {
+    const k = opcode(at)
+    const to = slot(spirv[at + 2])
+    const words = @intCast(usize, wordsOf(spirv[at + 1]))
+    var w: usize = 0
+    while w < words {
+        pool[to + w] = 0
+        w += 1
+    }
+    if k == 41 || k == 48 { pool[to] = 1 }
+    if k == 43 || k == 50 { pool[to] = spirv[at + 3] }
+    if k == 44 || k == 51 {
+        var into = to
+        var c: usize = 3
+        while c < count(at) {
+            const part = spirv[at + c]
+            into += copy(into, slot(part), wordsOf(idType[part]))
+            c += 1
+        }
+    }
+}
+
+fn copy(to: usize, from: usize, words: u32) -> usize {
+    var w: usize = 0
+    while w < @intCast(usize, words) {
+        pool[to + w] = pool[from + w]
+        w += 1
+    }
+    return w
+}
+
+fn pointee(pointerType: u32) -> u32 { return spirv[definition(pointerType) + 3] }
+
+fn variable(at: usize) -> void {
+    const id = spirv[at + 2]
+    const class = spirv[at + 3]
+    const to = slot(id)
+    pool[to + 3] = 0
+    pool[to + 4] = 0
+    if class == CLASS_CONSTANT {
+        pool[to] = HANDLE
+        pool[to + 1] = keyOf(id)
+        pool[to + 2] = 0
+        return
+    }
+    if class == CLASS_UNIFORM || class == CLASS_STORAGE || class == CLASS_PUSH {
+        pool[to] = BUFFER
+        pool[to + 1] = if class == CLASS_PUSH { PUSH } else { keyOf(id) }
+        pool[to + 2] = 0
+        return
+    }
+    const words = wordsOf(pointee(spirv[at + 1]))
+    pool[to] = MEMORY
+    pool[to + 1] = 0
+    pool[to + 2] = @intCast(u32, poolUsed)
+    if poolUsed + @intCast(usize, words) > POOL {
+        fail(Stop.invalid, 59, at)
+        return
+    }
+    poolUsed += @intCast(usize, words)
+}
+
+fn keyOf(id: u32) -> u32 {
+    const set = decoration(id, DECORATE_SET)
+    return (if set == NONE { 0 } else { set }) << 16 | decoration(id, DECORATE_BINDING)
+}
+
+// Every variable's words as an invocation starts: its initialiser's or 0.
+fn clearVariables() -> void {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 { startVariable(at) }
+        at += count(at)
+    }
+}
+
+fn startVariable(at: usize) -> void {
+    const to = slot(spirv[at + 2])
+    if pool[to] != MEMORY { return }
+    const base = @intCast(usize, pool[to + 2])
+    const words = wordsOf(pointee(spirv[at + 1]))
+    if count(at) > 4 {
+        _ = copy(base, slot(spirv[at + 4]), words)
+        return
+    }
+    if spirv[at + 3] == CLASS_INPUT { return }
+    var w: usize = 0
+    while w < @intCast(usize, words) {
+        pool[base + w] = 0
+        w += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The interface
+
+// The locations a type takes and, for a location and component in it, the
+// word: NONE for none.
+fn locationsOf(t: u32) -> u32 {
+    const at = definition(t)
+    const k = opcode(at)
+    if k == TYPE_MATRIX { return spirv[at + 3] }
+    if k == TYPE_ARRAY { return constantWord(spirv[at + 3]) * locationsOf(spirv[at + 2]) }
+    if k == TYPE_STRUCT {
+        var sum: u32 = 0
+        var m: usize = 2
+        while m < count(at) {
+            sum += locationsOf(spirv[at + m])
+            m += 1
+        }
+        return sum
+    }
+    return 1
+}
+
+fn wordAt(t: u32, location: u32, component: u32) -> u32 {
+    const at = definition(t)
+    const k = opcode(at)
+    if k == TYPE_MATRIX || k == TYPE_ARRAY {
+        const inner = spirv[at + 2]
+        const each = if k == TYPE_MATRIX { 1 } else { locationsOf(inner) }
+        const w = wordAt(inner, location % each, component)
+        return if w == NONE { NONE } else { location / each * wordsOf(inner) + w }
+    }
+    if k == TYPE_STRUCT {
+        var first: u32 = 0
+        var m: u32 = 0
+        while @intCast(usize, m) + 2 < count(at) {
+            const inner = elementType(t, m)
+            const own = memberDecoration(t, m, DECORATE_LOCATION)
+            const start = if own == NONE { first } else { own }
+            const many = locationsOf(inner)
+            if location >= start && location < start + many {
+                const w = wordAt(inner, location - start, component)
+                return if w == NONE { NONE } else { elementWord(t, m) + w }
+            }
+            first = start + many
+            m += 1
+        }
+        return NONE
+    }
+    return if component < wordsOf(t) { component } else { NONE }
+}
+
+// The word of the pool of an input's or output's location and component.
+pub fn interfaceWord(class: u32, location: u32, component: u32) -> u32 {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 && spirv[at + 3] == class {
+            const id = spirv[at + 2]
+            const t = pointee(spirv[at + 1])
+            const own = decoration(id, DECORATE_LOCATION)
+            const inBlock = kindOf(t) == TYPE_STRUCT && memberDecoration(t, 0, DECORATE_LOCATION) != NONE
+            if own != NONE || inBlock {
+                const first = if inBlock { 0 } else { own }
+                const skip = decoration(id, DECORATE_COMPONENT)
+                const c = if skip == NONE { 0 } else { skip }
+                if location >= first && component >= c && (inBlock || location < first + locationsOf(t)) {
+                    const w = wordAt(t, location - first, component - c)
+                    if w != NONE { return pool[slot(id) + 2] + w }
+                }
+            }
+        }
+        at += count(at)
+    }
+    return NONE
+}
+
+// The word of a built-in's component.
+pub fn builtinWord(class: u32, which: u32, component: u32) -> u32 {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 && spirv[at + 3] == class {
+            const id = spirv[at + 2]
+            const t = pointee(spirv[at + 1])
+            if decoration(id, DECORATE_BUILT_IN) == which { return if component < wordsOf(t) { pool[slot(id) + 2] + component } else { NONE } }
+            if kindOf(t) == TYPE_STRUCT {
+                var m: u32 = 0
+                while @intCast(usize, m) + 2 < count(definition(t)) {
+                    if memberDecoration(t, m, DECORATE_BUILT_IN) == which { return if component < wordsOf(elementType(t, m)) { pool[slot(id) + 2] + elementWord(t, m) + component } else { NONE } }
+                    m += 1
+                }
+            }
+        }
+        at += count(at)
+    }
+    return NONE
+}
+
+pub fn word(at: u32) -> u32 { return pool[@intCast(usize, at)] }
+pub fn setWord(at: u32, value: u32) -> void { pool[@intCast(usize, at)] = value }
+
+// What a scalar is.
+pub const Sort = enum(u8) {
+    none,
+    float,
+    unsigned,
+    signed,
+    truth,
+}
+
+fn sortOf(t: u32) -> Sort {
+    const inner = scalarOf(t)
+    const k = kindOf(inner)
+    if k == TYPE_FLOAT { return Sort.float }
+    if k == TYPE_BOOL { return Sort.truth }
+    if k == TYPE_INT { return if spirv[definition(inner) + 3] != 0 { Sort.signed } else { Sort.unsigned } }
+    return Sort.none
+}
+
+// What stands at an input's or output's location (none: nothing).
+pub fn interfaceSort(class: u32, location: u32) -> Sort {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 && spirv[at + 3] == class {
+            const own = decoration(spirv[at + 2], DECORATE_LOCATION)
+            const t = pointee(spirv[at + 1])
+            if own != NONE && location >= own && location < own + locationsOf(t) { return sortOf(t) }
+        }
+        at += count(at)
+    }
+    return Sort.none
+}
+
+// Each scalar of the block `key` (PUSH: the push constants): its byte
+// offset and what it is; an array without a length has `elements`. The
+// block's bytes; NONE for a block the module does not have.
+pub const Visit = fn(u32, Sort) -> void
+
+pub fn eachScalar(key: u32, elements: u32, visit: Visit) -> u32 {
+    var at: usize = 5
+    var end: u32 = NONE
+    while at < spirv.length {
+        const class = if opcode(at) == 59 { spirv[at + 3] } else { NONE }
+        if (class == CLASS_PUSH && key == PUSH) || ((class == CLASS_UNIFORM || class == CLASS_STORAGE) && key != PUSH && keyOf(spirv[at + 2]) == key) {
+            var t = pointee(spirv[at + 1])
+            // (an array of blocks: one)
+            while kindOf(t) == TYPE_ARRAY && decoration(t, DECORATE_ARRAY_STRIDE) == NONE { t = spirv[definition(t) + 2] }
+            const last = visitScalars(t, 0, 0, elements, visit)
+            if end == NONE || last > end { end = last }
+        }
+        at += count(at)
+    }
+    return end
+}
+
+fn visitScalars(t: u32, offset: u32, stride: u32, elements: u32, visit: Visit) -> u32 {
+    const kind = kindOf(t)
+    if kind == TYPE_BOOL || kind == TYPE_INT || kind == TYPE_FLOAT {
+        visit(offset, sortOf(t))
+        return offset + 4
+    }
+    const place = definition(t)
+    var end = offset
+    var many: u32 = 0
+    if kind == TYPE_STRUCT {
+        many = @intCast(u32, count(place) - 2)
+    } else if kind == TYPE_ARRAY {
+        many = constantWord(spirv[place + 3])
+    } else if kind == TYPE_RUNTIME {
+        many = elements
+    } else {
+        many = spirv[place + 3]
+    }
+    var e: u32 = 0
+    while e < many {
+        var next = offset
+        var nextStride = stride
+        if kind == TYPE_STRUCT {
+            next += memberDecoration(t, e, DECORATE_OFFSET)
+            nextStride = matrixStride(t, e)
+        } else if kind == TYPE_ARRAY || kind == TYPE_RUNTIME {
+            next += e * decoration(t, DECORATE_ARRAY_STRIDE)
+        } else if kind == TYPE_MATRIX {
+            next += e * (if (stride & ROWS) != 0 { 4 } else { stride })
+        } else {
+            next += e * (if (stride & ROWS) != 0 { stride & ~ROWS } else { 4 })
+        }
+        const last = visitScalars(elementType(t, e), next, nextStride, elements, visit)
+        if last > end { end = last }
+        e += 1
+    }
+    return end
+}
+
+// A member's matrix stride, its top bit set for one kept by rows; 0: none.
+fn matrixStride(t: u32, member: u32) -> u32 {
+    const stride = memberDecoration(t, member, DECORATE_MATRIX_STRIDE)
+    return if stride == NONE { 0 } else { stride | (if memberDecoration(t, member, DECORATE_ROW_MAJOR) != NONE { ROWS } else { 0 }) }
+}
+
+// Whether an input has a decoration: DECORATE_FLAT, DECORATE_LINEAR.
+pub const DECORATE_LINEAR: u32 = 13
+pub const DECORATE_FLAT: u32 = 14
+
+pub fn inputHas(location: u32, which: u32) -> bool {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 && spirv[at + 3] == CLASS_INPUT {
+            const id = spirv[at + 2]
+            const own = decoration(id, DECORATE_LOCATION)
+            if own != NONE && location >= own && location < own + locationsOf(pointee(spirv[at + 1])) { return decoration(id, which) != NONE }
+        }
+        at += count(at)
+    }
+    return false
+}
+
+// What the texture at a binding gives and whether it is compared; none:
+// no texture there.
+pub fn textureSort(key: u32, compared: *bool) -> Sort {
+    var at: usize = 5
+    while at < spirv.length {
+        if opcode(at) == 59 && spirv[at + 3] == CLASS_CONSTANT && keyOf(spirv[at + 2]) == key {
+            var t = pointee(spirv[at + 1])
+            while kindOf(t) == TYPE_ARRAY || kindOf(t) == TYPE_SAMPLED { t = spirv[definition(t) + 2] }
+            if kindOf(t) != TYPE_IMAGE { return Sort.none }
+            compared.* = spirv[definition(t) + 4] == 1
+            return sortOf(spirv[definition(t) + 2])
+        }
+        at += count(at)
+    }
+    return Sort.none
+}
+
+fn scalarOf(t: u32) -> u32 {
+    var inner = t
+    while kindOf(inner) == TYPE_VECTOR || kindOf(inner) == TYPE_MATRIX || kindOf(inner) == TYPE_ARRAY || kindOf(inner) == TYPE_STRUCT { inner = spirv[definition(inner) + 2] }
+    return inner
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+
+fn flushed(bits: u32) -> u32 { return if (bits & 0x7F800000) == 0 { bits & 0x80000000 } else { bits } }
+fn real(bits: u32) -> f32 { return @bitCast(f32, flushed(bits)) }
+fn wide(bits: u32) -> f64 { return @floatCast(f64, real(bits)) }
+fn bitsOf(value: f32) -> u32 { return flushed(@bitCast(u32, value)) }
+fn narrow(value: f64) -> u32 { return bitsOf(@floatCast(f32, value)) }
+fn isNan(bits: u32) -> bool { return (bits & 0x7FFFFFFF) > 0x7F800000 }
+
+fn f(id: u32, k: usize) -> f32 { return real(pool[slot(id) + k]) }
+fn d(id: u32, k: usize) -> f64 { return wide(pool[slot(id) + k]) }
+fn u(id: u32, k: usize) -> u32 { return pool[slot(id) + k] }
+fn s(id: u32, k: usize) -> i32 { return @bitCast(i32, pool[slot(id) + k]) }
+
+fn floatOf(value: u32) -> f32 { return @bitCast(f32, value) }
+
+fn nearestEven(x: f64) -> f64 {
+    const down = @floor(x)
+    const rest = x - down
+    if rest < 0.5 { return down }
+    if rest > 0.5 { return down + 1.0 }
+    return if @floor(down / 2.0) * 2.0 == down { down } else { down + 1.0 }
+}
+
+fn magnitude(x: f64) -> f64 { return if x < 0.0 { 0.0 - x } else { x } }
+
+// Whole numbers of a float past the range: what the card gives (toward the
+// range's end), which SPIR-V leaves open.
+fn toUnsigned(bits: u32) -> u32 {
+    if isNan(bits) { return 0 }
+    const x = wide(bits)
+    if x <= 0.0 { return 0 }
+    if x >= 4294967296.0 { return 0xFFFFFFFF }
+    return @intFromFloat(u32, @trunc(x))
+}
+
+fn toSigned(bits: u32) -> u32 {
+    if isNan(bits) { return 0 }
+    const x = wide(bits)
+    if x >= 2147483648.0 { return 0x7FFFFFFF }
+    if x < -2147483648.0 { return 0x80000000 }
+    return @bitCast(u32, @intFromFloat(i32, @trunc(x)))
+}
+
+fn scaled(x: f64, e: i32) -> f64 {
+    var y = x
+    var rest = if e > 400 { @intCast(i32, 400) } else if e < -400 { @intCast(i32, -400) } else { e }
+    while rest > 0 {
+        y *= 2.0
+        rest -= 1
+    }
+    while rest < 0 {
+        y /= 2.0
+        rest += 1
+    }
+    return y
+}
+
+// x is f * 2^e with f in [0.5, 1).
+fn exponentOf(x: f64) -> i32 {
+    var e: i32 = 0
+    var a = magnitude(x)
+    if a == 0.0 || !(a < 3.5e38) { return 0 }
+    while a >= 1.0 {
+        a /= 2.0
+        e += 1
+    }
+    while a < 0.5 {
+        a *= 2.0
+        e -= 1
+    }
+    return e
+}
+
+fn toHalf(bits: u32) -> u32 {
+    const sign = (bits >> 16) & 0x8000
+    if isNan(bits) { return sign | 0x7E00 }
+    const x = magnitude(wide(bits))
+    if x >= 65520.0 { return sign | 0x7C00 }
+    if x < 0.00006103515625 { return sign | @intFromFloat(u32, nearestEven(x * 16777216.0)) }
+    const e = exponentOf(x)
+    const m = @intFromFloat(u32, nearestEven(scaled(x, 11 - e)))
+    return sign | (@intCast(u32, e + 13) * 1024 + m)
+}
+
+fn fromHalf(half: u32) -> u32 {
+    const sign = (half & 0x8000) << 16
+    const e = (half >> 10) & 31
+    const m = half & 0x3FF
+    if e == 31 { return sign | 0x7F800000 | m << 13 }
+    if e == 0 { return sign | @bitCast(u32, @floatCast(f32, @floatFromInt(f64, m) / 16777216.0)) }
+    return sign | (e + 112) << 23 | m << 13
+}
+
+// ---------------------------------------------------------------------------
+// Pointers
+
+fn strideWord(pointer: usize) -> u32 { return pool[pointer + 3] }
+
+// An access chain: from the pointer at pool word `from` of type `t`
+// (pointed to) through `indices` words of the module.
+fn chain(at: usize) -> void {
+    const to = slot(spirv[at + 2])
+    const base = spirv[at + 3]
+    const from = slot(base)
+    var t = pointee(idType[base])
+    var w: usize = 0
+    while w < 5 {
+        pool[to + w] = pool[from + w]
+        w += 1
+    }
+    var k: usize = 4
+    while k < count(at) {
+        const index = pool[slot(spirv[at + k])]
+        const kind = kindOf(t)
+        if pool[to] == MEMORY {
+            // (an index outside: the last element, so that nothing else is
+            // touched)
+            var most: u32 = 0
+            if kind == TYPE_ARRAY { most = constantWord(spirv[definition(t) + 3]) } else { most = spirv[definition(t) + 3] }
+            const held = if kind == TYPE_STRUCT || index < most { index } else { most - 1 }
+            if held != index { open = true }
+            pool[to + 2] += elementWord(t, held)
+        } else if pool[to] == HANDLE {
+            pool[to + 4] = index
+        } else if kind == TYPE_STRUCT {
+            pool[to + 2] += memberDecoration(t, index, DECORATE_OFFSET)
+            pool[to + 3] = matrixStride(t, index)
+        } else if kind == TYPE_ARRAY || kind == TYPE_RUNTIME {
+            const stride = decoration(t, DECORATE_ARRAY_STRIDE)
+            if stride == NONE {
+                // an array of blocks
+                pool[to + 4] = index
+            } else {
+                pool[to + 2] = pool[to + 2] +% index *% stride
+            }
+        } else if kind == TYPE_MATRIX {
+            const stride = pool[to + 3] & ~ROWS
+            pool[to + 2] = pool[to + 2] +% index *% (if (pool[to + 3] & ROWS) != 0 { 4 } else { stride })
+        } else {
+            // a vector's component: a row's in a matrix kept by rows
+            const stride = if (pool[to + 3] & ROWS) != 0 { pool[to + 3] & ~ROWS } else { 4 }
+            pool[to + 2] = pool[to + 2] +% index *% stride
+        }
+        t = elementType(t, if kind == TYPE_STRUCT { index } else { 0 })
+        k += 1
+    }
+}
+
+// A value of type `t` between the pool at `at` and a block: read, or
+// written. `stride` the matrix's.
+fn block(t: u32, key: u32, element: u32, offset: u32, stride: u32, at: usize, write: bool) -> void {
+    const kind = kindOf(t)
+    if kind == TYPE_BOOL || kind == TYPE_INT || kind == TYPE_FLOAT {
+        const read = readBuffer
+        const written = writeBuffer
+        if write { written(key, element, offset, pool[at]) } else { pool[at] = read(key, element, offset) }
+        return
+    }
+    const place = definition(t)
+    var elements: u32 = 0
+    if kind == TYPE_STRUCT {
+        elements = @intCast(u32, count(place) - 2)
+    } else if kind == TYPE_ARRAY {
+        elements = constantWord(spirv[place + 3])
+    } else {
+        elements = spirv[place + 3]
+    }
+    var e: u32 = 0
+    while e < elements {
+        const inner = elementType(t, e)
+        var next = offset
+        var nextStride = stride
+        if kind == TYPE_STRUCT {
+            next += memberDecoration(t, e, DECORATE_OFFSET)
+            nextStride = matrixStride(t, e)
+        } else if kind == TYPE_ARRAY {
+            next += e * decoration(t, DECORATE_ARRAY_STRIDE)
+        } else if kind == TYPE_MATRIX {
+            next += e * (if (stride & ROWS) != 0 { 4 } else { stride })
+        } else {
+            next += e * (if (stride & ROWS) != 0 { stride & ~ROWS } else { 4 })
+        }
+        block(inner, key, element, next, nextStride, at + @intCast(usize, elementWord(t, e)), write)
+        e += 1
+    }
+}
+
+fn loadPointer(pointer: u32, to: usize) -> void {
+    const from = slot(pointer)
+    const t = pointee(idType[pointer])
+    if pool[from] == MEMORY {
+        _ = copy(to, @intCast(usize, pool[from + 2]), wordsOf(t))
+    } else if pool[from] == HANDLE {
+        // an image, a sampler, or both of one binding
+        pool[to] = pool[from + 1]
+        pool[to + 1] = pool[from + 4]
+        if kindOf(t) == TYPE_SAMPLED {
+            pool[to + 2] = pool[from + 1]
+            pool[to + 3] = pool[from + 4]
+        }
+    } else {
+        block(t, pool[from + 1], pool[from + 4], pool[from + 2], pool[from + 3], to, false)
+    }
+}
+
+fn storePointer(pointer: u32, from: usize) -> void {
+    const to = slot(pointer)
+    const t = pointee(idType[pointer])
+    if pool[to] == MEMORY {
+        _ = copy(@intCast(usize, pool[to + 2]), from, wordsOf(t))
+    } else if pool[to] == BUFFER {
+        block(t, pool[to + 1], pool[to + 4], pool[to + 2], pool[to + 3], from, true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Textures
+
+fn wrapped(mode: u32, i: i64, size: u32) -> i64 {
+    const n = @intCast(i64, size)
+    if mode == 0 { return ((i % n) + n) % n }
+    if mode == 1 {
+        const r = ((i % (2 * n)) + 2 * n) % (2 * n)
+        return if r < n { r } else { 2 * n - 1 - r }
+    }
+    if mode == 3 { return if i < 0 || i >= n { -1 } else { i } }
+    return if i < 0 { 0 } else if i >= n { n - 1 } else { i }
+}
+
+fn texel(tex: *const Texture, i: i64, j: i64, channel: usize) -> f64 {
+    const x = wrapped(tex.*.wrapU, i, tex.*.width)
+    const y = wrapped(tex.*.wrapV, j, tex.*.height)
+    if x < 0 || y < 0 { return @floatCast(f64, tex.*.border[channel]) }
+    return @floatCast(f64, tex.*.texels[(@intCast(usize, y) * @intCast(usize, tex.*.width) + @intCast(usize, x)) * 4 + channel])
+}
+
+// VkCompareOp: never, less, equal, less or equal, greater, not equal,
+// greater or equal, always.
+fn compares(which: u32, reference: f64, value: f64) -> f64 {
+    var holds = which == 7
+    if which == 1 { holds = reference < value }
+    if which == 2 { holds = reference == value }
+    if which == 3 { holds = reference <= value }
+    if which == 4 { holds = reference > value }
+    if which == 5 { holds = reference != value }
+    if which == 6 { holds = reference >= value }
+    return if holds { 1.0 } else { 0.0 }
+}
+
+// The texel at `x`, `offset` texels further. A coordinate is any float: one
+// past every texture (no number too) is the last place on its side, where
+// the offset can still be added.
+const FAR: f64 = 1099511627776.0
+
+pub fn placeOf(x: f64, offset: i32) -> i64 {
+    var within = 0.0 - FAR
+    if x > FAR { within = FAR } else if x > within { within = x }
+    return @intFromFloat(i64, within) + @intCast(i64, offset)
+}
+
+// A sample at (x, y) of the specification's texel filtering, the offset
+// added to the texels; `component` 0 to 3: a gather of it; `reference`
+// with a comparison.
+fn sampled(tex: *const Texture, x: f64, y: f64, offsetX: i32, offsetY: i32, component: u32, comparing: bool, reference: f64, to: usize) -> void {
+    const gathers = component != NONE
+    // (texels to 1/256: the subTexelPrecisionBits of the driver, a
+    // nearest sample's cut, the others' rounded)
+    const rounds = if tex.*.linear || gathers { 0.5 } else { 0.0 }
+    const px = @floor(x * @floatFromInt(f64, tex.*.width) * 256.0 + rounds) / 256.0
+    const py = @floor(y * @floatFromInt(f64, tex.*.height) * 256.0 + rounds) / 256.0
+    if !tex.*.linear && !gathers {
+        const i = placeOf(@floor(px), offsetX)
+        const j = placeOf(@floor(py), offsetY)
+        if comparing {
+            pool[to] = narrow(compares(tex.*.compare, reference, texel(tex, i, j, 0)))
+            return
+        }
+        var c: usize = 0
+        while c < 4 {
+            const value = texel(tex, i, j, c)
+            pool[to + c] = if tex.*.integer { @bitCast(u32, @intFromFloat(i32, value)) } else { narrow(value) }
+            c += 1
+        }
+        return
+    }
+    const left = @floor(px - 0.5)
+    const above = @floor(py - 0.5)
+    const a = px - 0.5 - left
+    const b = py - 0.5 - above
+    const i = placeOf(left, offsetX)
+    const j = placeOf(above, offsetY)
+    var c: usize = 0
+    if gathers {
+        const di = [4]i64{ 0, 1, 1, 0 }
+        const dj = [4]i64{ 1, 1, 0, 0 }
+        while c < 4 {
+            var value = texel(tex, i + di[c], j + dj[c], if comparing { 0 } else { @intCast(usize, component) })
+            if comparing { value = compares(tex.*.compare, reference, value) }
+            pool[to + c] = narrow(value)
+            c += 1
+        }
+        return
+    }
+    while c < (if comparing { @intCast(usize, 1) } else { @intCast(usize, 4) }) {
+        var t = [4]f64{ texel(tex, i, j, c), texel(tex, i + 1, j, c), texel(tex, i, j + 1, c), texel(tex, i + 1, j + 1, c) }
+        if comparing {
+            var k: usize = 0
+            while k < 4 {
+                t[k] = compares(tex.*.compare, reference, t[k])
+                k += 1
+            }
+        }
+        pool[to + c] = narrow((t[0] * (1.0 - a) + t[1] * a) * (1.0 - b) + (t[2] * (1.0 - a) + t[3] * a) * b)
+        c += 1
+    }
+}
+
+fn image(at: usize) -> void {
+    const k = opcode(at)
+    const to = slot(spirv[at + 2])
+    const handle = slot(spirv[at + 3])
+    const find = textureOf
+    // (the sampler's binding, where an image and a sampler are put
+    // together, says how the image is read: the caller's table has them as
+    // one)
+    const tex = find(pool[handle], pool[handle + 1])
+    if k == 100 {
+        // OpImage: the image of a sampled image
+        pool[to] = pool[handle]
+        pool[to + 1] = pool[handle + 1]
+        return
+    }
+    if k == 103 || k == 104 {
+        pool[to] = tex.*.width
+        pool[to + 1] = tex.*.height
+        return
+    }
+    const comparing = k == 89 || k == 90 || k == 93 || k == 94 || k == 97
+    const projects = k >= 91 && k <= 94
+    const operandsAt: usize = if comparing || k == 96 { 6 } else { 5 }
+    var offsetX: i32 = 0
+    var offsetY: i32 = 0
+    if count(at) > operandsAt {
+        const mask = spirv[at + operandsAt]
+        var next = operandsAt + 1
+        if (mask & 1) != 0 { next += 1 }
+        if (mask & 2) != 0 { next += 1 }
+        if (mask & 4) != 0 { next += 2 }
+        if (mask & 24) != 0 {
+            offsetX = s(spirv[at + next], 0)
+            offsetY = s(spirv[at + next], 1)
+        }
+        if (mask & ~@intCast(u32, 31)) != 0 { fail(Stop.unsupported, k, at) }
+    }
+    const coordinate = spirv[at + 4]
+    if k == 95 {
+        // (as the card adds them; past 32 bits is outside on either side)
+        const x = s(coordinate, 0) +% offsetX
+        const y = s(coordinate, 1) +% offsetY
+        const inside = x >= 0 && y >= 0 && x < @intCast(i32, tex.*.width) && y < @intCast(i32, tex.*.height)
+        var c: usize = 0
+        while c < 4 {
+            var value = @floatCast(f64, tex.*.outside[c])
+            if inside { value = @floatCast(f64, tex.*.texels[(@intCast(usize, y) * @intCast(usize, tex.*.width) + @intCast(usize, x)) * 4 + c]) }
+            pool[to + c] = if tex.*.integer { @bitCast(u32, @intFromFloat(i32, value)) } else { narrow(value) }
+            c += 1
+        }
+        return
+    }
+    const component = if k == 96 { pool[slot(spirv[at + 5])] } else if k == 97 { 0 } else { NONE }
+    // (over the coordinate's last component; the reference too)
+    const over = if projects { d(coordinate, 2) } else { 1.0 }
+    sampled(tex, d(coordinate, 0) / over, d(coordinate, 1) / over, offsetX, offsetY, component, comparing, if comparing { d(spirv[at + 5], 0) / over } else { 0.0 }, to)
+}
+
+// ---------------------------------------------------------------------------
+// The extended functions (GLSL.std.450)
+
+fn dot(a: u32, b: u32, n: usize) -> f64 {
+    // (single precision: as the products and sums are)
+    var sum: f64 = 0.0
+    var k: usize = 0
+    while k < n {
+        sum += d(a, k) * d(b, k)
+        k += 1
+    }
+    return sum
+}
+
+fn signOf(x: f64) -> f64 { return if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 } }
+
+fn unary(which: u32, x: f64) -> f64 {
+    if which == 1 || which == 2 { return nearestEven(x) }
+    if which == 3 { return @trunc(x) }
+    if which == 4 { return magnitude(x) }
+    if which == 6 { return signOf(x) }
+    if which == 8 { return @floor(x) }
+    if which == 9 { return @ceil(x) }
+    if which == 10 { return x - @floor(x) }
+    if which == 11 { return x * 0.017453292519943295 }
+    if which == 12 { return x * 57.29577951308232 }
+    if which == 13 { return math.sin(x) }
+    if which == 14 { return math.cos(x) }
+    if which == 15 { return math.tan(x) }
+    if which == 16 { return math.asin(x) }
+    if which == 17 { return math.acos(x) }
+    if which == 18 { return math.atan(x) }
+    if which == 19 { return math.sinh(x) }
+    if which == 20 { return math.cosh(x) }
+    if which == 21 { return math.tanh(x) }
+    if which == 22 { return signOf(x) * math.ln(magnitude(x) + @sqrt(x * x + 1.0)) }
+    if which == 23 { return math.ln(x + @sqrt(x * x - 1.0)) }
+    if which == 24 { return 0.5 * math.ln((1.0 + x) / (1.0 - x)) }
+    if which == 27 { return math.exp(x) }
+    if which == 28 { return math.ln(x) }
+    if which == 29 { return math.pow(2.0, x) }
+    if which == 30 { return math.log2(x) }
+    if which == 31 { return @sqrt(x) }
+    if which == 32 { return 1.0 / @sqrt(x) }
+    fail(Stop.unsupported, 12, @intCast(usize, which))
+    return 0.0
+}
+
+// (min of max, also where low is above high)
+fn clampedTo(x: f64, low: f64, high: f64) -> f64 {
+    const above = if x < low { low } else { x }
+    return if above > high { high } else { above }
+}
+
+fn unpacked(value: u32, bits: u32, signed: bool) -> u32 {
+    const all = (@intCast(u32, 1) << bits) - 1
+    const raw = value & all
+    if !signed { return narrow(@floatFromInt(f64, raw) / @floatFromInt(f64, all)) }
+    var whole = @intCast(i32, raw)
+    if ((raw >> (bits - 1)) & 1) != 0 { whole -= @intCast(i32, 1) << bits }
+    return narrow(clampedTo(@floatFromInt(f64, whole) / @floatFromInt(f64, all >> 1), -1.0, 1.0))
+}
+
+fn normalized(x: f64, bits: u32, signed: bool) -> u32 {
+    const all = (@intCast(u32, 1) << bits) - 1
+    if !signed { return @intFromFloat(u32, nearestEven(clampedTo(x, 0.0, 1.0) * @floatFromInt(f64, all))) }
+    return @bitCast(u32, @intFromFloat(i32, nearestEven(clampedTo(x, -1.0, 1.0) * @floatFromInt(f64, all >> 1)))) & all
+}
+
+// The determinant of the square matrix of `n` columns at pool word `at`
+// (columns one after another), by the first column.
+fn determinant(m: *const [16]f64, n: usize) -> f64 {
+    if n == 1 { return m.*[0] }
+    var sum: f64 = 0.0
+    var sign: f64 = 1.0
+    var r: usize = 0
+    while r < n {
+        var less: [16]f64 = undefined
+        minorOf(m, n, 0, r, &less)
+        sum += sign * m.*[r] * determinant(&less, n - 1)
+        sign = 0.0 - sign
+        r += 1
+    }
+    return sum
+}
+
+fn minorOf(m: *const [16]f64, n: usize, column: usize, row: usize, into: *[16]f64) -> void {
+    var to: usize = 0
+    var c: usize = 0
+    while c < n {
+        var r: usize = 0
+        while r < n {
+            if c != column && r != row {
+                into.*[to] = m.*[c * n + r]
+                to += 1
+            }
+            r += 1
+        }
+        c += 1
+    }
+}
+
+fn extended(at: usize) -> void {
+    const which = spirv[at + 4]
+    const to = slot(spirv[at + 2])
+    const t = spirv[at + 1]
+    const n = @intCast(usize, wordsOf(t))
+    const a = spirv[at + 5]
+    const b = if count(at) > 6 { spirv[at + 6] } else { 0 }
+    const c = if count(at) > 7 { spirv[at + 7] } else { 0 }
+    const size = @intCast(usize, wordsOf(idType[a]))
+    var k: usize = 0
+    if which == 33 || which == 34 {
+        const order = @intCast(usize, if size == 4 { 2 } else if size == 9 { 3 } else { 4 })
+        var m: [16]f64 = undefined
+        while k < size {
+            m[k] = d(a, k)
+            k += 1
+        }
+        const whole = determinant(&m, order)
+        if which == 33 {
+            pool[to] = narrow(whole)
+            return
+        }
+        var column: usize = 0
+        while column < order {
+            var row: usize = 0
+            while row < order {
+                // the cofactor of (row, column) exchanged
+                var less: [16]f64 = undefined
+                minorOf(&m, order, row, column, &less)
+                const sign = if ((row + column) & 1) == 0 { 1.0 } else { -1.0 }
+                pool[to + column * order + row] = narrow(sign * determinant(&less, order - 1) / whole)
+                row += 1
+            }
+            column += 1
+        }
+        return
+    }
+    if which == 35 || which == 36 || which == 51 || which == 52 {
+        const split = which == 35 || which == 36
+        while k < size {
+            const x = d(a, k)
+            const e = exponentOf(x)
+            const first = if split { x - @trunc(x) } else { scaled(x, 0 - e) }
+            pool[to + k] = narrow(first)
+            pool[scratchAt + k] = if split { narrow(@trunc(x)) } else { @bitCast(u32, e) }
+            k += 1
+        }
+        if which == 35 || which == 51 { storePointer(b, scratchAt) } else { _ = copy(to + size, scratchAt, @intCast(u32, size)) }
+        return
+    }
+    if which >= 54 && which <= 58 {
+        const four = which <= 55
+        const parts = if four { @intCast(usize, 4) } else { @intCast(usize, 2) }
+        const bits = if four { 8 } else { 16 }
+        var whole: u32 = 0
+        while k < parts {
+            const part = if which == 58 { toHalf(u(a, k)) } else { normalized(d(a, k), bits, which == 54 || which == 56) }
+            whole |= part << @intCast(u5, bits * @intCast(u32, k))
+            k += 1
+        }
+        pool[to] = whole
+        return
+    }
+    if which >= 60 && which <= 64 {
+        const four = which >= 63
+        const bits = if four { 8 } else { 16 }
+        while k < n {
+            const part = u(a, 0) >> @intCast(u5, bits * @intCast(u32, k))
+            pool[to + k] = if which == 62 { flushed(fromHalf(part & 0xFFFF)) } else { unpacked(part, bits, which == 60 || which == 63) }
+            k += 1
+        }
+        return
+    }
+    if which == 66 {
+        pool[to] = narrow(@sqrt(dot(a, a, size)))
+        return
+    }
+    if which == 67 {
+        var sum: f64 = 0.0
+        while k < size {
+            const between = d(a, k) - d(b, k)
+            sum += between * between
+            k += 1
+        }
+        pool[to] = narrow(@sqrt(sum))
+        return
+    }
+    if which == 68 {
+        while k < 3 {
+            const p = (k + 1) % 3
+            const q = (k + 2) % 3
+            pool[to + k] = narrow(d(a, p) * d(b, q) - d(a, q) * d(b, p))
+            k += 1
+        }
+        return
+    }
+    if which == 69 {
+        const length = @sqrt(dot(a, a, size))
+        while k < n {
+            pool[to + k] = narrow(d(a, k) / length)
+            k += 1
+        }
+        return
+    }
+    if which == 70 {
+        const keep = dot(b, c, n) < 0.0
+        while k < n {
+            pool[to + k] = if keep { u(a, k) } else { u(a, k) ^ 0x80000000 }
+            k += 1
+        }
+        return
+    }
+    if which == 71 {
+        const turn = 2.0 * dot(b, a, n)
+        while k < n {
+            pool[to + k] = narrow(d(a, k) - turn * d(b, k))
+            k += 1
+        }
+        return
+    }
+    if which == 72 {
+        const eta = d(c, 0)
+        const along = dot(b, a, n)
+        const under = 1.0 - eta * eta * (1.0 - along * along)
+        while k < n {
+            pool[to + k] = if under < 0.0 { 0 } else { narrow(eta * d(a, k) - (eta * along + @sqrt(under)) * d(b, k)) }
+            k += 1
+        }
+        return
+    }
+    while k < n {
+        var value: u32 = 0
+        if which == 5 {
+            value = if s(a, k) < 0 { 0 -% u(a, k) } else { u(a, k) }
+        } else if which == 7 {
+            value = if s(a, k) > 0 { 1 } else if s(a, k) < 0 { 0xFFFFFFFF } else { 0 }
+        } else if which == 25 {
+            value = narrow(math.atan2(d(a, k), d(b, k)))
+        } else if which == 26 {
+            value = narrow(math.pow(d(a, k), d(b, k)))
+        } else if which == 37 || which == 79 {
+            value = if isNan(u(a, k)) || f(b, k) < f(a, k) { flushed(u(b, k)) } else { flushed(u(a, k)) }
+        } else if which == 40 || which == 80 {
+            value = if isNan(u(a, k)) || f(b, k) > f(a, k) { flushed(u(b, k)) } else { flushed(u(a, k)) }
+        } else if which == 38 {
+            value = if u(b, k) < u(a, k) { u(b, k) } else { u(a, k) }
+        } else if which == 39 {
+            value = if s(b, k) < s(a, k) { u(b, k) } else { u(a, k) }
+        } else if which == 41 {
+            value = if u(b, k) > u(a, k) { u(b, k) } else { u(a, k) }
+        } else if which == 42 {
+            value = if s(b, k) > s(a, k) { u(b, k) } else { u(a, k) }
+        } else if which == 43 || which == 81 {
+            value = narrow(if isNan(u(a, k)) { d(b, k) } else { clampedTo(d(a, k), d(b, k), d(c, k)) })
+        } else if which == 44 {
+            value = if u(a, k) < u(b, k) { u(b, k) } else if u(a, k) > u(c, k) { u(c, k) } else { u(a, k) }
+        } else if which == 45 {
+            value = if s(a, k) < s(b, k) { u(b, k) } else if s(a, k) > s(c, k) { u(c, k) } else { u(a, k) }
+        } else if which == 46 {
+            value = narrow(d(a, k) * (1.0 - d(c, k)) + d(b, k) * d(c, k))
+        } else if which == 48 {
+            value = if f(b, k) < f(a, k) { 0 } else { 0x3F800000 }
+        } else if which == 49 {
+            const x = clampedTo((d(c, k) - d(a, k)) / (d(b, k) - d(a, k)), 0.0, 1.0)
+            value = narrow(x * x * (3.0 - 2.0 * x))
+        } else if which == 50 {
+            value = narrow(d(a, k) * d(b, k) + d(c, k))
+        } else if which == 53 {
+            value = narrow(scaled(d(a, k), s(b, k)))
+        } else if which >= 73 && which <= 75 {
+            var looked = u(a, k)
+            if which == 74 && s(a, k) < 0 { looked = ~looked }
+            value = 0xFFFFFFFF
+            var i: u32 = 0
+            while i < 32 {
+                const place = if which == 73 { 31 - i } else { i }
+                if ((looked >> @intCast(u5, place)) & 1) != 0 { value = place }
+                i += 1
+            }
+        } else {
+            const x = d(a, k)
+            value = if isNan(u(a, k)) { 0x7FC00000 } else { narrow(unary(which, x)) }
+            // (a zero of a whole keeps its sign, unlike the double's)
+        }
+        pool[to + k] = value
+        k += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Running
+
+const scratchAt: usize = 524288 - 4096
+const MOST_CALLS: usize = 32
+
+var returnAt: [32]u32 = undefined
+var returnInto: [32]u32 = undefined
+var returnBlock: [32]u32 = undefined
+var depth: usize = 0
+
+// The quad: each pixel's operand at the n-th derivative it met.
+const MOST_DERIVATIVES: usize = 64
+var met: [1024]u32 = undefined // lane * 256 + n * 4 + component
+var metCount: usize = 0
+pub var quadLane: usize = 0
+
+pub fn beginQuad() -> void {
+    var k: usize = 0
+    while k < 1024 {
+        met[k] = 0
+        k += 1
+    }
+}
+
+fn derivative(at: usize) -> void {
+    const k = opcode(at)
+    const to = slot(spirv[at + 2])
+    const n = @intCast(usize, wordsOf(spirv[at + 1]))
+    if metCount >= MOST_DERIVATIVES {
+        fail(Stop.unsupported, k, at)
+        return
+    }
+    // 207 dx, 208 dy, 209 width, 210 .. 212 fine, 213 .. 215 coarse
+    const what = (k - 207) % 3
+    const fine = k >= 210 && k <= 212
+    var c: usize = 0
+    while c < n {
+        met[quadLane * 256 + metCount * 4 + c] = u(spirv[at + 3], c)
+        const own = if fine { quadLane } else { 0 }
+        const acrossX = difference(own & 2, (own & 2) | 1, c)
+        const acrossY = difference(own & 1, (own & 1) | 2, c)
+        pool[to + c] = narrow(if what == 0 { acrossX } else if what == 1 { acrossY } else { magnitude(acrossX) + magnitude(acrossY) })
+        c += 1
+    }
+    metCount += 1
+}
+
+fn difference(from: usize, other: usize, c: usize) -> f64 { return wide(met[other * 256 + metCount * 4 + c]) - wide(met[from * 256 + metCount * 4 + c]) }
+
+// Before the caller writes an invocation's inputs.
+pub fn begin() -> void {
+    open = false
+    clearVariables()
+    metCount = 0
+}
+
+// The invocation: its outputs stand in their variables after it. False:
+// `stop` says why; a killed pixel is Stop.killed and true.
+pub fn run() -> bool {
+    stop = Stop.none
+    depth = 0
+    var at = definition(entry)
+    at += count(at)
+    var block_: u32 = 0
+    var steps: u64 = 0
+    while stop == Stop.none {
+        steps += 1
+        if steps > 4000000 {
+            fail(Stop.steps, 0, at)
+            break
+        }
+        const k = opcode(at)
+        const n = count(at)
+        if k == 248 {
+            // a label: what its phis take from the block before
+            const from = block_
+            block_ = spirv[at + 1]
+            at += n
+            var next = at
+            var into = scratchAt
+            while opcode(next) == 245 {
+                const words = wordsOf(spirv[next + 1])
+                var p: usize = 3
+                while p < count(next) {
+                    if spirv[next + p + 1] == from { _ = copy(into, slot(spirv[next + p]), words) }
+                    p += 2
+                }
+                into += @intCast(usize, words)
+                next += count(next)
+            }
+            into = scratchAt
+            while opcode(at) == 245 {
+                into += copy(slot(spirv[at + 2]), into, wordsOf(spirv[at + 1]))
+                at += count(at)
+            }
+            continue
+        }
+        if k == 249 {
+            at = definition(spirv[at + 1])
+            continue
+        }
+        if k == 250 {
+            at = definition(if u(spirv[at + 1], 0) != 0 { spirv[at + 2] } else { spirv[at + 3] })
+            continue
+        }
+        if k == 251 {
+            const selector = u(spirv[at + 1], 0)
+            var target = spirv[at + 2]
+            var p: usize = 3
+            while p + 1 < n {
+                if spirv[at + p] == selector { target = spirv[at + p + 1] }
+                p += 2
+            }
+            at = definition(target)
+            continue
+        }
+        if k == 252 || k == 4416 {
+            stop = Stop.killed
+            stopAt = at
+            return true
+        }
+        if k == 253 || k == 254 {
+            if depth == 0 { return true }
+            depth -= 1
+            if k == 254 { _ = copy(@intCast(usize, returnInto[depth]), slot(spirv[at + 1]), wordsOf(idType[spirv[at + 1]])) }
+            at = @intCast(usize, returnAt[depth])
+            block_ = returnBlock[depth]
+            continue
+        }
+        if k == 57 {
+            if depth == MOST_CALLS {
+                fail(Stop.unsupported, k, at)
+                break
+            }
+            returnAt[depth] = @intCast(u32, at + n)
+            returnInto[depth] = idSlot[spirv[at + 2]]
+            returnBlock[depth] = block_
+            depth += 1
+            var callee = definition(spirv[at + 3])
+            callee += count(callee)
+            var p: usize = 4
+            while opcode(callee) == 55 {
+                _ = copy(slot(spirv[callee + 2]), slot(spirv[at + p]), wordsOf(spirv[callee + 1]))
+                callee += count(callee)
+                p += 1
+            }
+            // (its variables afresh)
+            var v = callee
+            while opcode(v) != 56 {
+                if opcode(v) == 59 { startVariable(v) }
+                v += count(v)
+            }
+            at = callee
+            continue
+        }
+        if k == 59 {
+            startVariable(at)
+        } else if !(k == 246 || k == 247 || k == 8 || k == 317 || k == 0 || k == 1) {
+            step(at)
+        }
+        at += n
+    }
+    return false
+}
+
+fn step(at: usize) -> void {
+    const k = opcode(at)
+    if k == 62 {
+        storePointer(spirv[at + 1], slot(spirv[at + 2]))
+        return
+    }
+    if k == 63 {
+        loadPointer(spirv[at + 2], scratchAt)
+        storePointer(spirv[at + 1], scratchAt)
+        return
+    }
+    if !typed(k) {
+        fail(Stop.unsupported, k, at)
+        return
+    }
+    const t = spirv[at + 1]
+    const to = slot(spirv[at + 2])
+    const n = @intCast(usize, wordsOf(t))
+    if k == 61 {
+        loadPointer(spirv[at + 3], to)
+        return
+    }
+    if k == 65 || k == 66 {
+        chain(at)
+        return
+    }
+    if k == 12 {
+        extended(at)
+        return
+    }
+    if k >= 207 && k <= 215 {
+        derivative(at)
+        return
+    }
+    const a = spirv[at + 3]
+    const b = if count(at) > 4 { spirv[at + 4] } else { 0 }
+    const c = if count(at) > 5 { spirv[at + 5] } else { 0 }
+    var i: usize = 0
+    if k == 77 {
+        // (outside: the last)
+        const most = wordsOf(idType[a])
+        if u(b, 0) >= most { open = true }
+        pool[to] = u(a, @intCast(usize, if u(b, 0) < most { u(b, 0) } else { most - 1 }))
+        return
+    }
+    if k == 78 {
+        _ = copy(to, slot(a), @intCast(u32, n))
+        if u(c, 0) >= @intCast(u32, n) { open = true }
+        if u(c, 0) < @intCast(u32, n) { pool[to + @intCast(usize, u(c, 0))] = u(b, 0) }
+        return
+    }
+    if k == 79 {
+        const first = wordsOf(idType[a])
+        while i < n {
+            const from = spirv[at + 5 + i]
+            pool[to + i] = if from == NONE { 0 } else if from < first { u(a, @intCast(usize, from)) } else { u(b, @intCast(usize, from - first)) }
+            i += 1
+        }
+        return
+    }
+    if k == 80 {
+        var into = to
+        var p: usize = 3
+        while p < count(at) {
+            const part = spirv[at + p]
+            into += copy(into, slot(part), wordsOf(idType[part]))
+            p += 1
+        }
+        return
+    }
+    if k == 81 || k == 82 {
+        const inserts = k == 82
+        const whole = if inserts { b } else { a }
+        var place: u32 = 0
+        var inner = idType[whole]
+        var p: usize = if inserts { 5 } else { 4 }
+        while p < count(at) {
+            place += elementWord(inner, spirv[at + p])
+            inner = elementType(inner, spirv[at + p])
+            p += 1
+        }
+        if inserts {
+            _ = copy(to, slot(whole), @intCast(u32, n))
+            _ = copy(to + @intCast(usize, place), slot(a), wordsOf(inner))
+        } else {
+            _ = copy(to, slot(whole) + @intCast(usize, place), @intCast(u32, n))
+        }
+        return
+    }
+    if k == 83 {
+        _ = copy(to, slot(a), @intCast(u32, n))
+        return
+    }
+    if k == 86 {
+        pool[to] = u(a, 0)
+        pool[to + 1] = u(a, 1)
+        pool[to + 2] = u(b, 0)
+        pool[to + 3] = u(b, 1)
+        return
+    }
+    if (k >= 87 && k <= 97) || k == 100 || k == 103 || k == 104 {
+        image(at)
+        return
+    }
+    if k == 84 || (k >= 143 && k <= 147) {
+        matrix(at)
+        return
+    }
+    if k == 148 {
+        const size = @intCast(usize, wordsOf(idType[a]))
+        // in single precision, a product and a sum after the other
+        var sum: f32 = 0.0
+        while i < size {
+            const product = real(bitsOf(f(a, i) * f(b, i)))
+            sum = if i == 0 { product } else { real(bitsOf(sum + product)) }
+            i += 1
+        }
+        pool[to] = bitsOf(sum)
+        return
+    }
+    if k == 154 || k == 155 {
+        var all = true
+        var any = false
+        while i < @intCast(usize, wordsOf(idType[a])) {
+            if u(a, i) != 0 { any = true } else { all = false }
+            i += 1
+        }
+        pool[to] = if (if k == 154 { any } else { all }) { 1 } else { 0 }
+        return
+    }
+    while i < n {
+        pool[scratchAt + i] = scalar(at, k, a, b, c, i)
+        i += 1
+    }
+    _ = copy(to, scratchAt, @intCast(u32, n))
+}
+
+fn truth(holds: bool) -> u32 { return if holds { 1 } else { 0 } }
+
+// Component `i` of an instruction that takes its operands component by
+// component.
+fn scalar(at: usize, k: u32, a: u32, b: u32, c: u32, i: usize) -> u32 {
+    if k == 109 { return toUnsigned(u(a, i)) }
+    if k == 110 { return toSigned(u(a, i)) }
+    if k == 111 { return @bitCast(u32, @floatFromInt(f32, s(a, i))) }
+    if k == 112 { return @bitCast(u32, @floatFromInt(f32, u(a, i))) }
+    if k == 113 || k == 114 || k == 115 || k == 124 { return u(a, i) }
+    if k == 116 { return flushed(fromHalf(toHalf(u(a, i)))) }
+    if k == 126 { return 0 -% u(a, i) }
+    if k == 127 { return u(a, i) ^ 0x80000000 }
+    if k == 128 { return u(a, i) +% u(b, i) }
+    if k == 130 { return u(a, i) -% u(b, i) }
+    if k == 132 { return u(a, i) *% u(b, i) }
+    if k == 129 { return bitsOf(f(a, i) + f(b, i)) }
+    if k == 131 { return bitsOf(f(a, i) - f(b, i)) }
+    if k == 133 { return bitsOf(f(a, i) * f(b, i)) }
+    if k == 136 { return bitsOf(f(a, i) / f(b, i)) }
+    if k == 142 { return bitsOf(f(a, i) * f(b, 0)) }
+    if k == 140 || k == 141 {
+        const quotient = d(a, i) / d(b, i)
+        const whole = if k == 140 { @trunc(quotient) } else { @floor(quotient) }
+        return narrow(d(a, i) - d(b, i) * whole)
+    }
+    if k == 134 || k == 137 {
+        if u(b, i) == 0 {
+            open = true
+            return 0
+        }
+        return if k == 134 { u(a, i) / u(b, i) } else { u(a, i) % u(b, i) }
+    }
+    if k == 135 || k == 138 || k == 139 {
+        const x = @intCast(i64, s(a, i))
+        const y = @intCast(i64, s(b, i))
+        if y == 0 || (y == -1 && u(a, i) == 0x80000000) {
+            open = true
+            return 0
+        }
+        const quotient = x / y
+        const rest = x - quotient * y
+        if k == 135 { return @intCast(u32, @bitCast(u64, quotient) & 0xFFFFFFFF) }
+        if k == 139 && rest != 0 && (rest < 0) != (y < 0) { return @intCast(u32, @bitCast(u64, rest + y) & 0xFFFFFFFF) }
+        return @intCast(u32, @bitCast(u64, rest) & 0xFFFFFFFF)
+    }
+    if k == 156 { return truth(isNan(u(a, i))) }
+    if k == 157 { return truth((u(a, i) & 0x7FFFFFFF) == 0x7F800000) }
+    if k == 164 { return truth(u(a, i) == u(b, i)) }
+    if k == 165 { return truth(u(a, i) != u(b, i)) }
+    if k == 166 { return u(a, i) | u(b, i) }
+    if k == 167 { return u(a, i) & u(b, i) }
+    if k == 168 { return truth(u(a, i) == 0) }
+    if k == 169 {
+        const one = wordsOf(idType[a]) == 1
+        return if u(a, if one { 0 } else { i }) != 0 { u(b, i) } else { u(c, i) }
+    }
+    if k == 170 { return truth(u(a, i) == u(b, i)) }
+    if k == 171 { return truth(u(a, i) != u(b, i)) }
+    if k == 172 { return truth(u(a, i) > u(b, i)) }
+    if k == 173 { return truth(s(a, i) > s(b, i)) }
+    if k == 174 { return truth(u(a, i) >= u(b, i)) }
+    if k == 175 { return truth(s(a, i) >= s(b, i)) }
+    if k == 176 { return truth(u(a, i) < u(b, i)) }
+    if k == 177 { return truth(s(a, i) < s(b, i)) }
+    if k == 178 { return truth(u(a, i) <= u(b, i)) }
+    if k == 179 { return truth(s(a, i) <= s(b, i)) }
+    if k >= 180 && k <= 191 {
+        // ordered and unordered: eq, ne, lt, gt, le, ge
+        const unordered = isNan(u(a, i)) || isNan(u(b, i))
+        if unordered { return truth((k & 1) != 0) }
+        const x = f(a, i)
+        const y = f(b, i)
+        const what = (k - 180) / 2
+        if what == 0 { return truth(x == y) }
+        if what == 1 { return truth(x < y || x > y) }
+        if what == 2 { return truth(x < y) }
+        if what == 3 { return truth(x > y) }
+        if what == 4 { return truth(x <= y) }
+        return truth(x >= y)
+    }
+    if k >= 194 && k <= 196 && u(b, i) > 31 { open = true }
+    if k == 194 { return u(a, i) >> @intCast(u5, u(b, i) & 31) }
+    if k == 195 { return @bitCast(u32, s(a, i) >> @intCast(u5, u(b, i) & 31)) }
+    if k == 196 { return u(a, i) << @intCast(u5, u(b, i) & 31) }
+    if k == 197 { return u(a, i) | u(b, i) }
+    if k == 198 { return u(a, i) ^ u(b, i) }
+    if k == 199 { return u(a, i) & u(b, i) }
+    if k == 200 { return ~u(a, i) }
+    if k == 201 {
+        const e = spirv[at + 6]
+        const offset = u(c, 0)
+        const width = u(e, 0)
+        var value = u(a, i)
+        var bit: u32 = 0
+        while bit < width && offset + bit < 32 {
+            const one = @intCast(u32, 1) << @intCast(u5, offset + bit)
+            value = (value & ~one) | ((u(b, i) >> @intCast(u5, bit)) & 1) << @intCast(u5, offset + bit)
+            bit += 1
+        }
+        return value
+    }
+    if k == 202 || k == 203 {
+        const offset = u(b, 0)
+        const width = u(c, 0)
+        var value: u32 = 0
+        var bit: u32 = 0
+        while bit < width && offset + bit < 32 {
+            value |= ((u(a, i) >> @intCast(u5, offset + bit)) & 1) << @intCast(u5, bit)
+            bit += 1
+        }
+        if k == 202 && width > 0 && width < 32 && ((value >> @intCast(u5, width - 1)) & 1) != 0 { value |= ~((@intCast(u32, 1) << @intCast(u5, width)) - 1) }
+        return value
+    }
+    if k == 204 {
+        var value: u32 = 0
+        var bit: u32 = 0
+        while bit < 32 {
+            value |= ((u(a, i) >> @intCast(u5, bit)) & 1) << @intCast(u5, 31 - bit)
+            bit += 1
+        }
+        return value
+    }
+    if k == 205 {
+        var ones: u32 = 0
+        var bit: u32 = 0
+        while bit < 32 {
+            ones += (u(a, i) >> @intCast(u5, bit)) & 1
+            bit += 1
+        }
+        return ones
+    }
+    fail(Stop.unsupported, k, at)
+    return 0
+}
+
+fn matrix(at: usize) -> void {
+    const k = opcode(at)
+    const t = spirv[at + 1]
+    const to = slot(spirv[at + 2])
+    const a = spirv[at + 3]
+    const n = @intCast(usize, wordsOf(t))
+    var i: usize = 0
+    if k == 143 {
+        while i < n {
+            pool[to + i] = bitsOf(f(a, i) * f(spirv[at + 4], 0))
+            i += 1
+        }
+        return
+    }
+    const ta = definition(idType[a])
+    if k == 84 {
+        const columns = @intCast(usize, spirv[ta + 3])
+        const rows = n / columns
+        while i < n {
+            pool[to + i] = u(a, (i % columns) * rows + i / columns)
+            i += 1
+        }
+        return
+    }
+    const b = spirv[at + 4]
+    if k == 147 {
+        const rows = @intCast(usize, wordsOf(idType[a]))
+        while i < n {
+            pool[to + i] = bitsOf(f(a, i % rows) * f(b, i / rows))
+            i += 1
+        }
+        return
+    }
+    // The products: result (column, row) the sum over m of left (m, row)
+    // times right (column, m), summed in single precision in order.
+    var rows: usize = 1
+    var middle: usize = 0
+    if k == 144 {
+        // a vector times a matrix: one row
+        middle = @intCast(usize, wordsOf(idType[a]))
+    } else {
+        middle = @intCast(usize, spirv[ta + 3])
+        rows = @intCast(usize, wordsOf(idType[a])) / middle
+    }
+    const columns = n / rows
+    while i < n {
+        const row = i % rows
+        const column = i / rows
+        var sum: f32 = 0.0
+        var m: usize = 0
+        while m < middle {
+            const product = real(bitsOf(f(a, m * rows + row) * f(b, column * middle + m)))
+            sum = if m == 0 { product } else { real(bitsOf(sum + product)) }
+            m += 1
+        }
+        pool[scratchAt + i] = bitsOf(sum)
+        i += 1
+    }
+    _ = columns
+    _ = copy(to, scratchAt, @intCast(u32, n))
+}

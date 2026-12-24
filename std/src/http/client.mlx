@@ -8,7 +8,11 @@
 // when given them, asks for gzip and deflate and undoes them (std.flate),
 // and reads bodies framed by Content-Length, chunks or the connection's
 // end. https:// runs on std.tls with the server's chain verified against
-// the system's CA bundle (or a trust store given), the name checked; it
+// the system's CA bundle (or a trust store given), the name checked, and
+// an intermediate the server left out fetched from the http:// address
+// its certificate names (std.http.issuers under std.x509's rules, from
+// no address nearer to this machine than the server's; a candidate for
+// the path and no more; Session.fetchIssuers = false turns it off); it
 // goes through an HTTP proxy by CONNECT when the session is given one
 // (setProxy, std.http.proxy: the TLS handshake then runs in the tunnel,
 // its server name the origin's; http:// stays direct). A session reads
@@ -49,11 +53,13 @@ const message = @import("./message.mlx")
 const chunked = @import("./chunked.mlx")
 const auth = @import("./auth.mlx")
 const cookiejar = @import("./cookiejar.mlx")
-const sync = @import("../sync.mlx")
+const sync = @import("../sync/word.mlx")
 const hsts = @import("./hsts.mlx")
 const date = @import("./date.mlx")
 const random = @import("../random.mlx")
 const proxy_module = @import("./proxy.mlx")
+const issuers_module = @import("./issuers.mlx")
+const secure = @import("./secure.mlx")
 const platform = @import("std.platform")
 const allocator_module = @import("../../bootstrap/allocator.mlx")
 
@@ -151,6 +157,8 @@ const Connection = struct {
     end: usize
     // Whether the server closed, or asked to.
     closing: bool
+    // Whether it answered a request before.
+    kept: bool
 }
 
 const Scheme = enum(u8) {
@@ -170,7 +178,7 @@ const AuthEntry = struct {
     password: [256]u8
     passwordLength: usize
     // Basic: the token; Digest: the challenge and the client's state.
-    token: [512]u8
+    token: [704]u8
     tokenLength: usize
     challenge: auth.DigestChallenge
     hexUrp: [32]u8
@@ -192,6 +200,16 @@ pub const Session = struct {
     givenStore: *x509.TrustStore
     // Whether a chain that does not verify is taken anyway.
     insecure: bool
+    // Whether an issuer a server left out of its chain is fetched (as
+    // browsers do) from the http:// address the certificate names for
+    // it: by std.http.issuers, direct (not through the proxy), within
+    // `issuers`' time and std.x509's limits (x509.verifyFetching), from
+    // no address nearer than the server's (`issuers`' server, set with
+    // each connection), and only when the chain has no path to an anchor
+    // without. On unless a program turns it off (a chain that lacks its
+    // intermediate is then of an unknown authority).
+    fetchIssuers: bool
+    issuers: issuers_module.Fetcher
     jar: *cookiejar.Jar
     hasJar: bool
     // A lock word (std.sync) taken around each use of the jar, when the
@@ -224,12 +242,8 @@ pub const Session = struct {
     // program that says more than "the TLS handshake failed".
     tlsFailure: tls.Failure
     certificateFlags: u32
-    // The same in words, for a person (tlsReason): what std.x509 says of
-    // the refused chain (x509.explain: "unknown authority (GTS Root
-    // R1)"), the alert the server sent.
-    certificateReason: [192]u8
-    certificateReasonLength: usize
-    tlsAlert: u64
+    // The same whole, which tlsReason puts into words for a person.
+    trouble: secure.Trouble
     // The proxy https:// connections go through (setProxy), when its
     // list does not send the host direct.
     proxy: *const proxy_module.Proxy
@@ -257,6 +271,8 @@ pub fn init(session: *Session, allocator: Allocator) -> void {
     session.*.storeLoaded = false
     session.*.ownStore = false
     session.*.insecure = false
+    session.*.fetchIssuers = true
+    issuers_module.init(&session.*.issuers)
     session.*.hasJar = false
     session.*.hasJarLock = false
     session.*.hasEnforcer = false
@@ -272,8 +288,7 @@ pub fn init(session: *Session, allocator: Allocator) -> void {
     session.*.connectError = 0
     session.*.tlsFailure = tls.Failure.none
     session.*.certificateFlags = 0
-    session.*.certificateReasonLength = 0
-    session.*.tlsAlert = 0
+    secure.noTrouble(&session.*.trouble)
     session.*.hasProxy = false
     session.*.proxyStatus = 0
 }
@@ -296,13 +311,13 @@ pub fn setCookieJar(session: *Session, jar: *cookiejar.Jar) -> void {
 // The jar is shared with sessions on other threads: each use of it takes
 // the lock word WORD (std.sync.lockWord), which every such session and
 // any other user of the jar take too.
-pub fn setCookieJarLock(session: *Session, word: *u32) -> void {
-    session.*.jarLock = word
+pub fn setCookieJarLock(session: *Session, word: @shared(*u32)) -> void {
+    unsafe { session.*.jarLock = @ptrCast(*u32, word) }
     session.*.hasJarLock = true
 }
 
-fn lockJar(session: *Session) -> void { if session.*.hasJarLock { sync.lockWord(session.*.jarLock) } }
-fn unlockJar(session: *Session) -> void { if session.*.hasJarLock { sync.unlockWord(session.*.jarLock) } }
+fn lockJar(session: *Session) -> void { if session.*.hasJarLock { unsafe { sync.lockWord(@ptrCast(@shared(*u32), session.*.jarLock)) } } }
+fn unlockJar(session: *Session) -> void { if session.*.hasJarLock { unsafe { sync.unlockWord(@ptrCast(@shared(*u32), session.*.jarLock)) } } }
 
 pub fn setHsts(session: *Session, enforcer: *hsts.Enforcer) -> void {
     session.*.enforcer = enforcer
@@ -420,8 +435,7 @@ fn closeConnectionWith(allocator: Allocator, connection: *Connection) -> void {
         tls.close(connection.*.tlsClient)
         const pending = tls.pendingOutput(connection.*.tlsClient)
         _ = net.send(connection.*.fd, pending)
-        tls.clientFree(connection.*.tlsClient)
-        allocator.free(unsafe { @ptrCast([*]u8, connection.*.tlsClient) }, @sizeOf(tls.Client), 16)
+        secure.free(allocator, connection.*.tlsClient)
         connection.*.hasTls = false
     }
     net.close(connection.*.fd)
@@ -448,148 +462,46 @@ fn storeOf(session: *Session) -> *x509.TrustStore {
 
 // Runs the handshake on a connected socket.
 fn handshake(session: *Session, connection: *Connection, host: []const u8) -> Error {
-    const memory = session.*.allocator.alloc(@sizeOf(tls.Client), 16)
-    if memory == null { return Error.noMemory }
-    const client: *tls.Client = unsafe { @ptrCast(*tls.Client, memory.?) }
-    if !tls.clientInit(client, session.*.allocator) {
-        session.*.allocator.free(memory.?, @sizeOf(tls.Client), 16)
-        return Error.noMemory
+    _ = loadStore(session)
+    var issuers: ?*issuers_module.Fetcher = null
+    if session.*.fetchIssuers { issuers = &session.*.issuers }
+    const terms = secure.Terms.{ .store = storeOf(session), .insecure = session.*.insecure, .issuers = issuers, .protocols = "\x08http/1.1", .timeoutMs = session.*.timeoutMs, .visit = null }
+    const client = secure.open(session.*.allocator, connection.*.fd, host, &terms, &session.*.trouble)
+    session.*.certificateFlags = session.*.trouble.flags
+    if client == null {
+        session.*.tlsFailure = session.*.trouble.failure
+        return Error.tls
     }
-    connection.*.tlsClient = client
+    connection.*.tlsClient = client.?
     connection.*.hasTls = true
-    tls.setServerName(client, host)
-    tls.setAlpn(client, "\x08http/1.1")
-    if loadStore(session) { tls.setTrustStore(client, storeOf(session)) }
-    _ = tls.start(client)
-    session.*.certificateFlags = 0
-    session.*.certificateReasonLength = 0
-    session.*.tlsAlert = 0
-    while true {
-        if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-        const state = tls.process(client)
-        if state == tls.State.connected { return Error.none }
-        if state == tls.State.checkCertificate {
-            const flags = client.*.peerFlags
-            if !session.*.insecure {
-                // (While the client still has the chain.)
-                const reason: [*]u8 = &session.*.certificateReason
-                session.*.certificateReasonLength = tls.explainCertificate(client, reason, 192)
-            }
-            _ = tls.acceptCertificate(client, session.*.insecure)
-            if !session.*.insecure {
-                _ = flushTls(connection)
-                session.*.certificateFlags = flags
-                return handshakeFailed(session, client, tls.Failure.badCertificate)
-            }
-            continue
-        }
-        if state != tls.State.handshaking { return handshakeFailed(session, client, if state == tls.State.closed { tls.Failure.eof } else { tls.Failure.protocol }) }
-        // What the step left to send goes before the wait: after a
-        // HelloRetryRequest (a server that wants P-256 or P-384, as a TLS
-        // proxy's may) the server waits for the second ClientHello.
-        if !flushTls(connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-        if !fillTls(session.*.timeoutMs, connection) { return handshakeFailed(session, client, tls.Failure.eof) }
-    }
-    return Error.tls
-}
-
-// The handshake failed: why is kept for the caller (what the TLS client
-// says of it, else `otherwise`: the transport's end, or a state that is
-// none of a handshake's).
-fn handshakeFailed(session: *Session, client: *tls.Client, otherwise: tls.Failure) -> Error {
-    session.*.tlsFailure = if client.*.failure != tls.Failure.none { client.*.failure } else { otherwise }
-    session.*.tlsAlert = client.*.peerAlert
-    return Error.tls
+    return Error.none
 }
 
 // Why the last TLS handshake that failed did, in words for a person
 // (written to out, at most room bytes; its length, 0 when none failed):
-// "certificate: unknown authority (GTS Root R1)", "certificate: not for
-// example.org but for *.example.com, example.com", "the server sent
-// alert 70 protocol_version", "nothing in common with the server (TLS
-// version, cipher suite, group or signature)", "the connection ended
-// during the handshake", ...
-pub fn tlsReason(session: *const Session, out: [*]u8, room: usize) -> usize {
-    var length: usize = 0
-    const failure = session.*.tlsFailure
-    if failure == tls.Failure.none { return 0 }
-    if failure == tls.Failure.badCertificate {
-        length = put(out, room, length, "certificate: ")
-        if session.*.certificateReasonLength > 0 {
-            return put(out, room, length, session.*.certificateReason[0..session.*.certificateReasonLength])
-        }
-        return put(out, room, length, "refused")
-    }
-    if failure == tls.Failure.alertReceived {
-        length = put(out, room, length, "the server sent alert ")
-        var digits: [20]u8 = undefined
-        var count: usize = 0
-        var n = session.*.tlsAlert
-        while true {
-            digits[19 - count] = @intCast(u8, 48 + n % 10)
-            count += 1
-            n /= 10
-            if n == 0 { break }
-        }
-        length = put(out, room, length, digits[20 - count..20])
-        const name = tls.alertName(session.*.tlsAlert)
-        if name.length > 0 {
-            length = put(out, room, length, " ")
-            length = put(out, room, length, name)
-        }
-        return length
-    }
-    if failure == tls.Failure.handshake { return put(out, room, length, "nothing in common with the server (TLS version, cipher suite, group or signature)") }
-    if failure == tls.Failure.badSignature { return put(out, room, length, "the server's signature does not verify") }
-    if failure == tls.Failure.protocol || failure == tls.Failure.badRecord { return put(out, room, length, "the server's messages are not TLS as expected") }
-    if failure == tls.Failure.eof { return put(out, room, length, "the connection ended during the handshake") }
-    if failure == tls.Failure.internal { return put(out, room, length, "no memory or no random numbers") }
-    return 0
-}
+// secure.words.
+pub fn tlsReason(session: *const Session, out: [*]u8, room: usize) -> usize { return secure.words(&session.*.trouble, out, room) }
 
-fn put(out: [*]u8, room: usize, at: usize, text: []const u8) -> usize {
-    var length = at
-    var index: usize = 0
-    while index < text.length && length < room {
-        out[length] = text[index]
-        length += 1
-        index += 1
-    }
-    return length
-}
+fn flushTls(connection: *Connection) -> bool { return secure.flush(connection.*.tlsClient, connection.*.fd) }
 
-fn flushTls(connection: *Connection) -> bool {
-    const pending = tls.pendingOutput(connection.*.tlsClient)
-    if pending.length == 0 { return true }
-    if !net.send(connection.*.fd, pending) { return false }
-    tls.outputSent(connection.*.tlsClient, pending.length)
-    return true
-}
-
-fn fillTls(timeoutMs: isize, connection: *Connection) -> bool {
-    const client = connection.*.tlsClient
-    const room = tls.inputRoom(client)
-    if room == 0 { return false }
-    if !net.readable(connection.*.fd, timeoutMs) { return false }
-    const got = net.receive(connection.*.fd, tls.inputSpace(client), room)
-    if got <= 0 {
-        _ = tls.endOfInput(client)
-        return false
-    }
-    tls.inputAdded(client, @intCast(usize, got))
-    return true
-}
+fn fillTls(timeoutMs: isize, connection: *Connection) -> bool { return secure.fill(connection.*.tlsClient, connection.*.fd, timeoutMs) }
 
 // A connection to `host`:`port`, one kept from before when there is one
 // (connections are kept by the origin, whether they are tunnels or not):
-// https:// through the session's proxy when it applies to the host.
+// https:// through the session's proxy when it applies to the host. A
+// kept one the server has closed meanwhile (or sent something nobody
+// asked for on) is given up.
 fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: **Connection) -> Error {
     var i: usize = 0
     while i < MAX_CONNECTIONS {
         const c = &session.*.connections[i]
         if c.*.open && c.*.https == https && c.*.port == port && sameHost(c, host) && !c.*.closing {
-            out.* = c
-            return Error.none
+            if !net.readable(c.*.fd, 0) {
+                c.*.kept = true
+                out.* = c
+                return Error.none
+            }
+            closeConnection(session, c)
         }
         i += 1
     }
@@ -621,6 +533,9 @@ fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: *
         return Error.proxy
     }
     const fd = opened.fd
+    // (How near the server is: an issuer it leaves out is fetched from no
+    // address nearer. A tunnel's other end is not known.)
+    session.*.issuers.server = if opened.tunnelled { issuers_module.Reach.public } else { issuers_module.reachOf(&opened.peer) }
     c.*.open = true
     c.*.https = https
     c.*.port = port
@@ -629,6 +544,7 @@ fn connectTo(session: *Session, https: bool, host: []const u8, port: u16, out: *
     c.*.start = 0
     c.*.end = 0
     c.*.closing = false
+    c.*.kept = false
     var k: usize = 0
     while k < host.length {
         c.*.host[k] = host[k]
@@ -768,11 +684,13 @@ fn takeChallenge(session: *Session, https: bool, host: []const u8, port: u16, ch
         if !auth.digestChallenge(auth.paramsOf(best, "Digest"), &a.*.challenge) { return false }
         realm = a.*.challenge.realm
     } else {
-        if auth.findParam(auth.paramsOf(best, "Basic"), "realm", realmText[0..256], &realmLength) == auth.Found.value { realm = realmText[0..realmLength] }
+        // (One longer than the room is as none.)
+        if auth.findParam(auth.paramsOf(best, "Basic"), "realm", realmText[0..256], &realmLength) == auth.Found.value && realmLength <= 256 { realm = realmText[0..realmLength] }
     }
     var user: []const u8 = ""
     var password: []const u8 = ""
     if !session.*.credentials(session.*.credentialsContext, host, realm, &user, &password) { return false }
+    if !bestDigest && auth.basicTokenRoom(user.length, password.length) > a.*.token.length { return false }
     a.*.inUse = true
     a.*.https = https
     a.*.port = port
@@ -796,7 +714,7 @@ fn takeChallenge(session: *Session, https: bool, host: []const u8, port: u16, ch
         auth.hexA1(a.*.challenge.algorithm, &a.*.hexUrp, a.*.challenge.nonce, a.*.cnonce[0..a.*.cnonceLength], &a.*.hexA1)
     } else {
         a.*.scheme = Scheme.basic
-        a.*.tokenLength = auth.basicToken(user, password, a.*.token[0..512])
+        a.*.tokenLength = auth.basicToken(user, password, a.*.token[0..a.*.token.length])
     }
     return true
 }
@@ -882,6 +800,9 @@ fn readHead(session: *Session, connection: *Connection, exchange: *Exchange) -> 
             connection.*.start = connection.*.end
             const whole = exchange.*.head.bytes[0..exchange.*.head.length]
             const headLength = message.headEnd(whole)
+            // (headEnd is the whole length while the blank line is not
+            // there: a head past MAX_HEAD, whole or not, is refused.)
+            if headLength > MAX_HEAD { return Error.malformed }
             if headLength < whole.length || endsWithBlank(whole) {
                 // What follows the head goes back to the buffer.
                 const extra = whole[headLength..whole.length]
@@ -1010,10 +931,12 @@ fn readToEnd(reading: *Reading, connection: *Connection) -> Error {
 }
 
 // Undoes gzip or deflate on the body.
-fn decodeBody(session: *Session, exchange: *Exchange) -> void { decodeBytes(session.*.allocator, exchange.*.encoding[0..exchange.*.encodingLength], &exchange.*.body) }
+fn decodeBody(session: *Session, exchange: *Exchange) -> bool { return decodeBytes(session.*.allocator, exchange.*.encoding[0..exchange.*.encodingLength], &exchange.*.body, session.*.maxBody) }
 
-// Undoes gzip or deflate (the coding named `encoding`) on `body`.
-fn decodeBytes(allocator: Allocator, encoding: []const u8, body: *Bytes) -> void {
+// Undoes gzip or deflate (the coding named `encoding`) on `body`; false
+// when it decodes to more than `limit` bytes (or not into memory), true
+// otherwise (a body that is not a stream of its coding is left as it is).
+fn decodeBytes(allocator: Allocator, encoding: []const u8, body: *Bytes, limit: usize) -> bool {
     var format = flate.Format.detect
     if headers.equalsIgnoringCase(encoding, "gzip") || headers.equalsIgnoringCase(encoding, "x-gzip") {
         format = flate.Format.gzip
@@ -1022,19 +945,21 @@ fn decodeBytes(allocator: Allocator, encoding: []const u8, body: *Bytes) -> void
         // servers: detected by its header.)
         format = flate.Format.detect
     } else {
-        return
+        return true
     }
-    if body.*.length == 0 { return }
+    if body.*.length == 0 { return true }
     var out: flate.Buffer = undefined
-    var status = flate.decompressAlloc(allocator, body.*.bytes, body.*.length, format, &out)
-    if status != flate.Status.done && format == flate.Format.detect {
-        status = flate.decompressAlloc(allocator, body.*.bytes, body.*.length, flate.Format.raw, &out)
+    var status = flate.decompressAllocLimited(allocator, body.*.bytes, body.*.length, format, limit, &out)
+    if status != flate.Status.done && status != flate.Status.noMemory && format == flate.Format.detect {
+        status = flate.decompressAllocLimited(allocator, body.*.bytes, body.*.length, flate.Format.raw, limit, &out)
     }
-    if status != flate.Status.done { return }
+    if status == flate.Status.noMemory { return false }
+    if status != flate.Status.done { return true }
     freeBytesWith(allocator, body)
     body.*.bytes = out.bytes
     body.*.length = out.length
     body.*.capacity = out.capacity
+    return true
 }
 
 // Whether `encoding` is a coding decodeBytes undoes.
@@ -1136,9 +1061,15 @@ fn exchange(session: *Session, connection: *Connection, u: *const uri.Uri, metho
     out.*.keepAlive = status.version == message.Version.http11
     while message.nextHeader(&it, &name, &value, folded[0..MAX_HEAD]) {
         if headers.equalsIgnoringCase(name, "Transfer-Encoding") {
+            // (Longer than it is kept: cut, its "chunked" could be lost.)
+            if value.length > 256 { return Error.malformed }
             transferLength = copyInto(&transferEncoding, 256, value)
             hasTransfer = true
         } else if headers.equalsIgnoringCase(name, "Content-Length") {
+            // Two that differ: which one frames the body is not known.
+            if hasContentLength && !message.sameBytes(contentLength[0..contentLengthLength], value) { return Error.malformed }
+            // (Longer than it is kept: cut, it would read as another number.)
+            if value.length > 64 { return Error.malformed }
             contentLengthLength = copyInto(&contentLength, 64, value)
             hasContentLength = true
         } else if headers.equalsIgnoringCase(name, "Content-Encoding") {
@@ -1179,6 +1110,9 @@ fn exchange(session: *Session, connection: *Connection, u: *const uri.Uri, metho
     if out.*.hasBody {
         var badLength = false
         out.*.framing = message.framingOf(transferEncoding[0..transferLength], hasTransfer, contentLength[0..contentLengthLength], hasContentLength, true, &out.*.length, &badLength)
+        // A Content-Length that is not a length: where the body ends is
+        // not known (RFC 9112 6.3).
+        if badLength { return Error.malformed }
         if out.*.framing == message.Framing.none { out.*.hasBody = false }
         if out.*.framing == message.Framing.eof { out.*.keepAlive = false }
     }
@@ -1192,7 +1126,7 @@ fn exchangeBody(session: *Session, connection: *Connection, ex: *Exchange) -> Er
         var reading = readingOf(session, &ex.*.body)
         const result = readFramed(&reading, connection, ex.*.framing, ex.*.length)
         if result != Error.none { return result }
-        decodeBody(session, ex)
+        if !decodeBody(session, ex) { return Error.tooLarge }
     }
     if !ex.*.keepAlive { closeConnection(session, connection) }
     return Error.none
@@ -1270,8 +1204,11 @@ pub fn readBody(body: *Body, sink: BodySink) -> Error {
     var reading = Reading.{ .allocator = body.*.allocator, .timeoutMs = body.*.timeoutMs, .maxBody = body.*.maxBody, .into = &kept, .hasSink = true, .sink = sink, .coded = coded }
     var result = readFramed(&reading, connection, body.*.framing, body.*.length)
     if result == Error.none && coded {
-        decodeBytes(body.*.allocator, body.*.encoding[0..body.*.encodingLength], &kept)
-        if kept.length > 0 && !sink.write(sink.context, kept.bytes[0..kept.length]) { result = Error.stopped }
+        if !decodeBytes(body.*.allocator, body.*.encoding[0..body.*.encodingLength], &kept, body.*.maxBody) {
+            result = Error.tooLarge
+        } else if kept.length > 0 && !sink.write(sink.context, kept.bytes[0..kept.length]) {
+            result = Error.stopped
+        }
     }
     freeBytesWith(body.*.allocator, &kept)
     freeBody(body)
@@ -1342,10 +1279,21 @@ fn requestWith(session: *Session, req: *const Request, response: *Response, hand
         var ex: Exchange = undefined
         result = exchange(session, connection, &u, method[0..methodLength], targetText.bytes[0..targetText.length], req.*.headers, body, hasBody, &ex)
         freeBytes(session, &targetText)
+        // The server closed a kept connection as the request was on its
+        // way: once more on another, if it only asks (RFC 9110 9.2.2 lets
+        // a PUT be sent twice too, but servers are not all so: GitHub
+        // refuses the second of two that make a file, and the caller would
+        // not know that the first did). (Each such connection is gone
+        // then, and a new one has kept false: this ends.)
+        if (result == Error.send || result == Error.receive) && connection.*.kept && ex.head.length == 0 && connection.*.end == connection.*.start && message.isSafeMethod(method[0..methodLength]) {
+            closeConnection(session, connection)
+            freeBytes(session, &ex.head)
+            continue
+        }
         // The body: read here, unless it is the final response's and the
         // caller takes it (requestHead).
-        const challenged = ex.status == 401 && ex.hasChallenge && !authTried && session.*.hasCredentials
-        const redirected = message.redirectOf(ex.status, method[0..methodLength]) != message.Redirect.none && ex.hasLocation && ex.locationLength > 0 && session.*.followRedirects
+        const challenged = result == Error.none && ex.status == 401 && ex.hasChallenge && !authTried && session.*.hasCredentials
+        const redirected = result == Error.none && message.redirectOf(ex.status, method[0..methodLength]) != message.Redirect.none && ex.hasLocation && ex.locationLength > 0 && session.*.followRedirects
         if result == Error.none && (handOver == null || challenged || redirected) { result = exchangeBody(session, connection, &ex) }
         if result != Error.none {
             // (A connection that failed halfway is not reused.)

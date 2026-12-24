@@ -156,7 +156,11 @@ was all of it, and after it `blurs N made M kept`: the blurs behind
 surfaces the frames made anew and those they took from what the card
 keeps of them, and `bars N drawn M kept`: the same of the windows' title
 bars, and `blurs in part N`: the kept blurs of which a frame blurred a
-part again, because something changed below the surface there; and, last
+part again, because something changed below the surface there; while a
+window wobbles, opens or is previewed `flat pictures N drawn M kept`: the
+windows drawn flat to be bent or scaled, and those taken as the frame
+before left them; `frames in parts N of M parts`: the frames composed in
+more than one part of the output, and the parts they had together; and, last
 in the brackets with any renderer, `stall N`: the loop's longest time
 between two waits in the period, microseconds, in which no input and no
 client was served. With the card's frames handed in and shown at their
@@ -169,6 +173,66 @@ bookkeeping around the two. The line comes with the first frame a second
 or more after the last line's, so it can span a rest; past five seconds
 it gives no rate (`perf: 3 frames in 12034 ms with a rest, a frame takes
 ...`).
+
+The line ends with what the compositor's loop did in the period and who
+asked for its frames (`loop_count.mlx`). The freestanding loop, which is
+the one brixOS runs, counts its turns; nested in another compositor the
+turns are not counted and the line's end begins at `dispatches`:
+
+```
+...; 7027 us at most; turns 131 (0 for nothing, 0 waits failed; ready: mouse 60, frame end 30, clients 41), processor 12 ms of 1003 ms, dispatches 52 a frame, buffers imported 0 uploaded 3, asked by: commits 40, pointer 12, animation 0, counter 1, other 0
+```
+
+- `turns N`: how often the loop came back from its wait. `M for
+  nothing`: the turns whose wait came back before its time and that then
+  served nothing: no request of a client, no message of the dock, the top
+  bar or X, no byte of the keyboard or the mouse, no frame landed or
+  begun. At rest the loop turns a few times a second and none of them is
+  for nothing. `K waits failed`: the waits that answered an error.
+  `ready:` what woke the loop, by kind, each as often as it was ready
+  (`keyboard`, `mouse`, `frame end`, `mode asker`, `clients`, `dock`,
+  `top bar`, `X`, `clipboard`; on Linux also `input`, `session`,
+  `devices`).
+- `processor A ms of B ms`: the compositor's own processor time in the
+  period, all its threads (on brixOS the kernel's record of the process,
+  on Linux the process's clock).
+- `dispatches N a frame`: what the card's renderer asks the card for, a
+  frame on average. `buffers imported N uploaded M`: clients' memory the
+  card took in to show as it is (once for a client's memory; one a frame
+  is a client that makes its memory anew every frame) and clients'
+  buffers copied for the card.
+- `asked by:` who raised the damage the period's frames took: `commits`
+  (a client's commit), `animation` (the compositor's own: wobbling and
+  opening windows, the dock's steps, the opening fade) and `counter` (the
+  frames-per-second counter in the title bars showing another number)
+  count every frame they took part in; `pointer` the frames the pointer alone asked for (a
+  moved cursor, a dragged window); `other` the rest (keys, the helpers'
+  messages, the settings).
+
+Read together: thousands of turns for nothing are a spin, and the kind
+that was ready names what the loop does not take; few turns with a
+processor time near the period's are long calls inside a turn (`stall`
+says the longest); a low processor time while the machine is busy means
+the load is not the compositor's own.
+
+Two more lines come from the loop itself, `--verbose` or not (they are
+rare). A spin that draws no frame has no `perf:` line to show in, so
+when five seconds held more than a thousand turns for nothing the loop
+says (the first ten such periods each, then every twelfth):
+
+```
+loop: 48211 turns in 5003 ms, 48200 of them for nothing (the wait came back before its time and nothing was served); ready most in those: dock, 48200 times; 0 had a wait of no time, 0 a wait that failed, 0 a wait that said its time had passed before it had
+```
+
+And a wait that fails is said once for each different answer, with the
+kinds that cannot be waited on alone either; the loop then rests as long
+as the wait was to last, 10 ms at most, and asks everything it watches
+as if all were ready, instead of coming straight back to a wait that
+fails again:
+
+```
+loop: the wait on 9 things answered -9 (a handle the system does not know or does not let be waited on); alone, dock answers -9; the loop rests up to 10 ms a turn while the wait fails (said once for each answer)
+```
 
 ### The card's renderer, part by part
 
@@ -183,11 +247,13 @@ picture is the same; the file is read again while the compositor runs
 | Setting | Off, the renderer ... | In the `perf:` line |
 | --- | --- | --- |
 | `card-kept-blurs = off` | makes every blur behind a surface anew out of each frame that draws it, and every damage near a blurred surface takes in all the blur reads | `blurs N made 0 kept` |
-| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons, title) in each frame that draws it | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
+| `card-kept-bars = off` | draws every title bar piece by piece (its blur, frame, buttons) in each frame that draws it; on, those come from what the card keeps, and the title's text is drawn over them | `bars 0 drawn 0 kept` (bars are counted only while they are kept) |
 | `card-static-copies = off` | reads the background, the palette and the cursors from the memory the processor filled, not from copies in the card's own (off at the start: the copies are not made, and `on` later waits for the next start) | - |
 | `card-part-frames = off` | composes all of the output in every frame, whatever changed | `composed 1000 of 1000 pixels` |
+| `card-damage-list = off` | composes the one rectangle around everything that changed; on, each part of the output that changed is composed and written into the display's picture for itself, up to eight of them, two made one where the rectangle around both is not much more than the two or a blur or a title bar to be drawn whole reaches into both | no `frames in parts` |
 | `card-part-blurs = off` | makes a kept blur anew, all of it, when anything changed below its surface within the blur's reach; on, only the part within reach of the change is blurred again into what the card keeps, and the damage takes in what that part reads, not all the blur reads | `blurs in part 0` |
 | `card-hidden-surfaces = off` | draws a surface that lies wholly under an opaque one all the same (uploads it, makes its blur, draws its bar), unless the opaque one covers all the frame draws | - |
+| `card-kept-flat = off` | draws a wobbling window flat into its buffer anew in every frame before it is bent; on, the flat picture stays there and is drawn again only when the window is another (a commit in it, its title or the numbers in it, the focus, a lit button, its size, the look) or something else drew into the buffer (a second window that wobbles, one that opens, a preview); a window moved sideways has the prism line on its bar drawn again, which goes by where on the output it lies | `flat pictures N drawn 0 kept` (while a window wobbles) |
 | `card-opaque-rows = off` | draws an opaque window inside its rounded corners as one dispatch, not its plain rows apart from the rows the corners touch | - |
 | `frames = wait` | waits for every frame where it hands it to the card, as before frames were shown at their end: input and the clients' requests wait the card's time of every frame. Without the line (or `frames = ahead`) a frame is handed in, the loop goes on, and the frame is shown and its frame callbacks go out when the card is done with it; at most one frame is with the card, and what is damaged meanwhile gathers for the next | `stall N` (the loop's longest time between two waits in the period, microseconds), last in the bracket group; `card: every frame is waited for ...` or `card: frames are handed in ...` in the log at the card's first frame |
 | `renderer = cpu` | is not started: the card is not looked for and the processor composes (read at the start; `--renderer cpu` says the same for one start) | `renderer: the processor, as the settings ask (renderer = cpu); ...` in the log |
@@ -200,14 +266,20 @@ card: off by the settings: kept blurs, part frames
 ```
 
 To find which part a wrong picture or a slow frame comes from, turn them
-off one at a time, blurs in part, kept blurs and kept title bars first
-(they are the ones that can show something stale), then part frames; `renderer = cpu`
+off one at a time, blurs in part, kept blurs, kept title bars and kept
+flat pictures first (they are the ones that can show something stale), then the damage as a list and part frames; `renderer = cpu`
 takes the card out of the compositor altogether (programs have their own
 switch, `canvas = cpu` in the same file).
 
 Each title bar shows the window's frames per second (the buffers it
 committed) and the desktop's (frames shown). Shown frames follow the
-monitor: at 60 Hz the desktop shows at most 60.
+monitor: at 60 Hz the desktop shows at most 60. The numbers are worked
+out once a second, and only a title that shows another number is drawn
+again: its text, not its bar, and no frame at all where nothing changed.
+Such a frame of the counter's own is not counted in the numbers (it is in
+the `perf:` line's count of frames, and under `counter`), so a desktop on
+which one program draws once a second says `1 fps` and makes one frame a
+second.
 
 ## Greeter mode
 
@@ -711,8 +783,21 @@ at rest; tools/check_brix_displays.sh); the keyboard
 (/devices/keyboard) gives the scancodes of every keyboard, PS/2 and USB,
 as one, mapped to evdev codes by [`scancodes.mlx`](scancodes.mlx) (Pause
 as KEY_PAUSE), the modifiers followed from the keys (no keymap is sent
-to clients: they type by their own US fallback); the mouse (/devices/mouse) gives PS/2 packets,
-turned into pointer motion and buttons. Clients connect over std.wayland's
+to clients: they type by their own US fallback); the mouse
+(/devices/mouse) gives the kernel's records of every pointing device,
+PS/2 and USB, as one stream (std.os.brix's `PointerRecord`: the buttons
+held, the movement, the wheel and the wheel sideways in 120ths of a
+notch), all that wait read in a turn of the loop, those from before the
+compositor opened it (a click during the boot) dropped, raised through the entries the Linux backend's evdev events
+take: the five buttons as BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE
+(back) and BTN_EXTRA (forward), the movement as relative motion, the
+wheel as `wl_pointer.axis` of a wheel to the window under the pointer
+(as one sees it: a window that opened under a pointer that rests gets
+the enter then, before the wheel or the press),
+15 pixels a notch as a mouse's wheel has on Linux (`--verbose` says each:
+`axis: wheel -3840 to Mlx Terminal`, a notch away from the hand in the
+axis's 256ths of a pixel; `axis: wheel sideways ...` for the other
+axis). Clients connect over std.wayland's
 brixOS transport (a listener node, /temporary/wayland-mlx, and channels;
 docs/reference/wayland.md); the keymap comes from
 /system/settings/keyboard/LAYOUT.xkb (compiled on the host by
@@ -725,7 +810,7 @@ screen (the splash, the greeter's compositor, a session's). That picture
 is never read back from the framebuffer (video memory, mapped
 write-combining: fast to write, seconds to read): the program that
 leaves the screen hands its last frame on in a file,
-/temporary/screen-picture ([`../splash/picture.mlx`](../splash/picture.mlx):
+/temporary/screen/picture ([`../splash/picture.mlx`](../splash/picture.mlx):
 the width, the height and the pixels' order, then the pixels; in memory
 when the system runs from its boot archive, on the disk's /temporary when
 it runs from a disk), which the next one reads and removes; without one, or with one of another size,
@@ -1240,7 +1325,14 @@ that part before it is recorded, and one with nothing in it is not
 recorded at all. A blur made out of the frame has all it reads in that
 part (the damage takes a touched blur in whole while this renderer
 composes, which keeps none). Where an XRGB surface covers the part,
-nothing under it is drawn. A frame with nothing to compose, write or copy
+nothing under it is drawn. What changed is a short list of rectangles that
+do not touch (`scene.mlx`, "Damage as a list, for the card's renderer"):
+each is composed as a frame of its own, one after the other in the one
+command buffer, and written into the display's picture for itself, so two
+windows that draw at the two ends of a wide output do not have the card
+draw what lies between them. What is copied out of the card's memory, a
+capture, the further displays and the CPU renderer take the one rectangle
+around them. A frame with nothing to compose, write or copy
 out asks the card nothing. Frames that draw a window scaled (growing open,
 the previews) and the first frame into a buffer are composed whole.
 
@@ -1502,6 +1594,162 @@ a mapped surface inhibits idling, one made with
 offers none of these.
 Composition is done in software, or with Vulkan (`--renderer vulkan`).
 
+### Rights
+
+A program of the user's has its own windows, the clipboard while it has
+the keyboard, and nothing of another program's. What goes beyond that
+is a right (rights.mlx), had by the system's own programs alone and
+decided once per connection from what the kernel says about its other
+end, never from what the client says (a name, an app id, a layer
+surface's namespace):
+
+| right | what it gives | who has it |
+|---|---|---|
+| layers | a layer surface with the keyboard for itself, in the overlay layer, or covering the screen above the windows; focus handed on from a layer surface (xdg-activation); being the dock or the launcher | `orbit`, `horizon`, `launch`, `beacon` |
+| windows | the other programs' windows: titles and app ids, activate, minimise, maximise, close | `orbit`, `horizon` |
+| lock | locking the session | `umbra` |
+| capture | the pixels of outputs and of other programs' windows | nobody by name (below) |
+| clipboard | the clipboard and the primary selection without the keyboard | nobody |
+
+**Who is a system program (brixOS, the native way).** The kernel says
+it: `channel_peer_info` (call 111, spec/04-stdlib/os/brix.xml) gives,
+for the other end of the Wayland connection, the process that opened
+it, its user, its program's name and the mark `PEER_SYSTEM`. The mark
+is on a process whose program is a file of user 0 in `/system/programs`
+that nobody else may write, started from there, loaded by the kernel
+itself (never through an interpreter). A client has the rights the
+table gives its name when the mark is set. The compositor asks the same
+of itself first: a compositor the kernel does not mark (one run from
+somewhere else) cannot ask it of others, says so in its log and refuses
+nothing. One fallback, said in the log when it is used: a client with a
+helper's name that the kernel names so without the mark has the
+helper's rights when the kernel's list of processes has it as the
+compositor's own child of the compositor's user.
+
+**Linux (the host build, the fallback).** Linux names no system
+programs. A client has a helper's rights when the socket's credentials
+(`SO_PEERCRED`) name the process the compositor started as its dock,
+top bar, launcher or default locker (a process not yet reaped: its
+number is not given out again), and the greeter has them on the private
+connection the compositor made for it. Otherwise: the client is of the
+compositor's user and the file its process runs (`/proc/PID/exe`) is
+the table's program in the directory of the compositor's own file. This
+is as strong as Linux lets it be and no more: a program of the same
+user can connect, keep the connection in a branch of itself and then
+become one of ours, and it can trace one of ours. It keeps honest
+programs apart, not hostile ones of the same user.
+
+**The ways round, and what was decided.**
+
+- *A trusted program started by somebody else with their arguments (a
+  confused deputy).* The rights of the table only put something on the
+  screen (a dock, a bar, a launcher, a lock): whoever starts `orbit`
+  gets a dock on the screen and nothing back, so these hold however the
+  program was started (the session, the dock, a hotkey, again after a
+  crash, a terminal). Capture is different: the picture goes to the
+  file or the pipe the arguments name. So no program has capture by
+  its name. `mlx-capture` from a terminal, the portal the session bus
+  starts and OBS's plugin are refused (the globals are not there for
+  them; `mlx-capture` says why, the log has "rights: mlx-capture ... gets
+  no screen capture"). A question on the screen that the compositor
+  itself draws and the user answers is the way to open it again; it is
+  not built yet (mode_question.mlx is on brixOS's processor path only).
+- *A connection handed to or taken from another process.* The kernel's
+  record is of the process that opened the end; an end sent on in a
+  message or inherited keeps it, but the mark is gone from an end the
+  moment a program that is not the system's holds it too (started with
+  it, kept through a branch and a replace, or sent it in a message). A
+  thief's connection handed to a system program stays a thief's, and a
+  system program's handed to a thief is no system program's any more.
+- *A branch of a trusted process* runs the same program and has the
+  same mark.
+- *A program replaced on the disk or started from elsewhere.* The mark
+  needs the file to be in `/system/programs`, of user 0 and not
+  writable by others, looked at when the process starts: a copy in
+  `/temporary` or a home is not marked. A process that replaces its
+  program (process_replace, execve) is judged again, and the ends it
+  already holds lose the mark when the new program has none.
+- *A process number used again.* Nothing is kept by number across a
+  process's end: the record is taken when the connection is made, and
+  the Linux fallback compares only with children it has not reaped.
+- *Events sent to a trusted process, or writing into it.* A process of
+  the same user may be ended or stopped by another; its memory cannot
+  be written and the kernel has no call to trace a process. A helper
+  ended that way is started again by the compositor.
+- *Environment variables and settings files a user's program may
+  write.* None gives a right. `lock-command` in compositor.conf names a
+  program that then has to have the lock right by itself; the rights
+  switch and `--grant` are on the compositor's command line only (the
+  session's service file, which is root's).
+- *The layer surface's namespace.* The dock and the launcher used to be
+  known by the names "orbit" and "launch" of their layer surfaces; a
+  surface with that name of a program without the layers right is not
+  taken for them.
+
+**What a program without a right gets.** The globals of a right it has
+not are not announced to it, and binding one by its number is the error
+an unknown name gets. Layer surfaces stay (panels and notifications of
+other desktops' programs work), restricted: the keyboard on a click
+instead of for itself alone, the top layer instead of the overlay, and
+below the windows when what the program shows above them (its layer
+surfaces of the top layer together, with their subsurfaces and popups)
+would cover more than half the screen. Each refusal is said once per program in the compositor's log
+("rights: NAME (process N) ..."); `--verbose` says every client's
+rights.
+
+**Every global, and who may bind it.**
+
+| global | who | why |
+|---|---|---|
+| `wl_compositor`, `wl_subcompositor`, `wl_shm`, `zwp_linux_dmabuf_v1`, `wl_output`, `zxdg_output_manager_v1`, `xdg_wm_base`, `xdg_wm_dialog_v1`, `wp_viewporter`, `wp_fractional_scale_manager_v1`, `wp_single_pixel_buffer_manager_v1`, `wp_presentation`, `wp_tearing_control_manager_v1`, `wp_content_type_manager_v1`, `zxdg_decoration_manager_v1`, `org_kde_kwin_server_decoration_manager`, `ext_background_effect_manager_v1`, `wp_cursor_shape_manager_v1` | everybody | a program's own surfaces and how they are shown |
+| `wl_seat` | everybody | input goes to the surface that has the focus or the pointer |
+| `wl_data_device_manager`, `zwp_primary_selection_device_manager_v1` | everybody | copy and paste: offers go to the client with the keyboard, and only it sets the selection (a program with the layers or the clipboard right sets the clipboard without the keyboard: a panel's button) |
+| `zwp_relative_pointer_manager_v1`, `zwp_pointer_constraints_v1`, `zwp_keyboard_shortcuts_inhibit_manager_v1` | everybody | they act while the client's own surface has the focus |
+| `zwp_idle_inhibit_manager_v1`, `ext_idle_notifier_v1` | everybody | a program may keep the screen on while it shows, and hear that the user is idle (no more than that) |
+| `xdg_activation_v1` | everybody | a token is good only from the client with the keyboard, or from a layer surface of a program with the layers right |
+| `zxdg_exporter_v2`, `zxdg_importer_v2` | everybody | a program's own window named to another by a handle it gives out itself |
+| `zwlr_layer_shell_v1` | everybody, restricted without the layers right | above |
+| `zwlr_foreign_toplevel_manager_v1` | windows | names and controls every program's windows |
+| `ext_foreign_toplevel_list_v1` | windows or capture | names every program's windows |
+| `ext_output_image_capture_source_manager_v1`, `ext_foreign_toplevel_image_capture_source_manager_v1`, `ext_image_copy_capture_manager_v1` | capture | the pixels of the screen and of other windows |
+| `ext_session_lock_manager_v1` | lock | whoever locks has the screen and every key, the password among them |
+| `ext_data_control_manager_v1`, `zwlr_data_control_manager_v1` | clipboard | reads and sets the clipboard without the user doing anything |
+| `xwayland_shell_v1` | Xwayland's own connection | ties surfaces to X windows |
+
+**Past Wayland.** The display's mode is asked for on a listener of the
+compositor's own (brixOS: mode_change.mlx, `org.mlx.Display.Ask`). It
+is the whole session's, so only the system's settings program
+(`control`) is heard there, by the same question (the kernel's mark on
+the channel's other end, the name with it); another program's channel
+is closed and the log says "rights: a program that is not the system's
+settings program (control) asked for another mode of the display". The
+dock, the launcher and the top bar talk to the compositor on channels
+it made for them itself (a pair each, handed over when it starts them):
+locking, logging out, restarting and shutting down come from the top
+bar's channel alone. What the desktop's services give on the bus is in
+[`../ipc/README.md`](../ipc/README.md), "The system's own", with a
+table of every service.
+
+(X programs under Xwayland share one connection and X's own rules among
+themselves: an X program can read another X program's window and the X
+selections. That is Xwayland's, not gated here.)
+
+**The way out.** `--rights off` on the compositor's command line turns
+all of it off (the log says so): for a desktop whose top bar, dock,
+launcher or locker is refused what it needs. Nothing a refused helper
+does not do locks anybody out: Alt+Enter opens a terminal whatever the
+rights are (the compositor starts it itself), and a locker that may not
+lock leaves the session unlocked. On brixOS the command line is the
+`Exec=` line of `/system/share/wayland-sessions/brix.desktop` (the
+session the login starts; `Exec=/system/programs/kepler --rights off`)
+or the `exec` line of `desktop.service`, changed with `priv` from that
+terminal or from the serial shell, then log out and in. The log's
+"rights:" lines say who was refused what and why. `--grant FILE` (Linux)
+gives the program that runs FILE every right: the checks start their
+own compositor with it for their stand-in locker and for `mlx-capture`.
+tests/784_compositor_rights_runtime.mlx holds the rule and the gate,
+tests/783_kernel_system_program_runtime.mlx the kernel's mark.
+
 ### Locking and logging out
 
 The session lock is ext-session-lock-v1 ([`lock.mlx`](lock.mlx)), the
@@ -1516,6 +1764,20 @@ killed) leaves the session locked and the screen blank until a new
 locker locks and unlocks it: the lock hotkey, the one hotkey that works
 then, starts `lock-command` again. A second locker while one lives is
 refused (`finished`).
+
+The lock hotkey is the compositor's alone: a window that took the
+hotkeys (keyboard-shortcuts-inhibit: a remote desktop, a machine in a
+window) gets Super and every other hotkey, not this one
+(tests/786_compositor_lock_hotkey_runtime.mlx). Any program can show a
+window over the whole screen that looks like the lock screen; none can
+be the lock screen or keep the real one from coming. Whoever is not
+sure what is asking for the password presses the lock hotkey: what is
+on the screen then is the locker. (As far as the settings file goes:
+which key locks and which program is started for it are read from
+compositor.conf, the user's own file, which a program of the user's can
+write. A changed `lock-command` cannot lock, only the system's locker
+has that right, but it is what the hotkey then starts. Keeping these
+two out of a file the user's programs can write is not done yet.)
 
 The lock hotkey (`key-lock`, Super+L) and the top bar's session menu run
 the program `lock-command` names in the settings file (`umbra` by
@@ -1700,7 +1962,8 @@ The Vulkan renderer draws a wobbling window flat into a scratch buffer
 and bends it onto the frame with the warp kernel
 (`std/src/gpu/shaders.mlx`): each pixel finds the point of the
 window the surface carries onto it (three fixed-point iterations) and
-samples it bilinearly. The CPU renderer draws windows flat. The setting
+samples it bilinearly. The flat picture stays in the buffer for the next
+frame while nothing in the window changes (`card-kept-flat`). The CPU renderer draws windows flat. The setting
 is `wobbly-windows` (on by default).
 
 ### Pointer lock
@@ -1736,6 +1999,12 @@ dma-bufs yet). The first frame is copied once a frame was presented
 after the session began, with full damage; each
 later one waits until the source changed and carries only what changed
 as damage, so a recorder gets a frame per change, not per request.
+
+Only a program with the capture right is told of these protocols (see
+Rights): today that is none by its name, so `mlx-capture` from a
+terminal, the screen-sharing portal and OBS's plugin get no picture
+until the compositor asks the user on the screen itself; a check's own
+compositor allows its `mlx-capture` with `--grant`.
 
 - The output's frames are the frames the compositor presents, pointer and
   all (the `paint_cursors` option changes nothing).

@@ -1,7 +1,9 @@
 /* Native brixOS pthreads: independent TLS/errno, mutexes, heap and files;
    the main thread's identity (gettid is the pid there, as on Linux, and
    another thread's is none) and its stack (pthread_getattr_np gives the
-   kernel's 8 MiB window holding it, which WebKit's StackBounds needs). */
+   kernel's 8 MiB window holding it, which WebKit's StackBounds needs);
+   a mutex with PTHREAD_PRIO_INHERIT, which the kernel knows the holder
+   of (memory_wait's flag owner) and hands over (memory_wake's flag). */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -94,6 +96,137 @@ static void *worker(void *argument) {
     return 0;
 }
 
+/* A mutex that inherits: its kinds, a try and a timed lock while another
+   thread holds it, the lock handed over, four threads that count under
+   it, and one a thread ended with (held for good, as a plain one is).
+   Its first word is the kernel's to read (memory_wait's owner): the
+   native id of the thread that holds it, which gettid has in its low 30
+   bits on every thread but the first, and bit 31 while threads wait. */
+static pthread_mutex_t inherited;
+static long inherited_count;
+static volatile int inherited_step;
+static volatile unsigned inherited_holder;
+
+static unsigned inherited_word(void) { return *(volatile unsigned *)&inherited; }
+
+/* (A mutex that is handed over goes from thread to thread in the order
+   they asked, each of them woken for its turn: a turn is a wake of a
+   processor, which is slow where the processors are a loaded host's
+   threads. So the rounds are few; the count shows a lost one.) */
+enum { INHERITED_ROUNDS = 100 };
+
+static void *contender(void *argument) {
+    (void)argument;
+    for (int i = 0; i < INHERITED_ROUNDS; i++) {
+        if (pthread_mutex_lock(&inherited) != 0) return (void *)1;
+        long seen = inherited_count;
+        if (i % 8 == 0) sched_yield();
+        inherited_count = seen + 1;
+        if (pthread_mutex_unlock(&inherited) != 0) return (void *)2;
+    }
+    return 0;
+}
+
+static void *holder(void *argument) {
+    if (pthread_mutex_lock(&inherited) != 0) return (void *)1;
+    /* (What it finds wrong it says when it has let the mutex go: the
+       thread that asks for it is not left waiting.) */
+    long wrong = 0;
+    inherited_holder = (unsigned)syscall(SYS_gettid) & 0x3FFFFFFF;
+    if (inherited_word() != inherited_holder) wrong = 3;
+    inherited_step = 1;
+    while (inherited_step != 2) sched_yield();
+    if (argument) return (void *)wrong;
+    /* (The thread that asked for it waits by now, and the word says that
+       a thread does: it is handed over.) */
+    usleep(20000);
+    if (wrong == 0 && inherited_word() != (inherited_holder | 0x80000000u)) wrong = 4;
+    if (pthread_mutex_unlock(&inherited) != 0) return (void *)2;
+    return (void *)wrong;
+}
+
+static struct timespec soon(long milliseconds) {
+    struct timespec at;
+    clock_gettime(CLOCK_REALTIME, &at);
+    at.tv_nsec += milliseconds * 1000000;
+    if (at.tv_nsec >= 1000000000) {
+        at.tv_sec++;
+        at.tv_nsec -= 1000000000;
+    }
+    return at;
+}
+
+static int inheriting(void) {
+    pthread_mutexattr_t attributes;
+    int protocol = -1, kind = -1;
+    if (pthread_mutexattr_init(&attributes) != 0) return 1;
+    if (pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_INHERIT) != 0) return 2;
+    if (pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_ERRORCHECK) != 0) return 3;
+    if (pthread_mutexattr_getprotocol(&attributes, &protocol) != 0 || protocol != PTHREAD_PRIO_INHERIT) return 4;
+    if (pthread_mutexattr_gettype(&attributes, &kind) != 0 || kind != PTHREAD_MUTEX_ERRORCHECK) return 5;
+    if (pthread_mutexattr_setprotocol(&attributes, PTHREAD_PRIO_PROTECT) != ENOTSUP) return 6;
+    pthread_mutex_t checked;
+    if (pthread_mutex_init(&checked, &attributes) != 0) return 7;
+    if (pthread_mutex_unlock(&checked) != EPERM) return 8;
+    if (pthread_mutex_lock(&checked) != 0 || pthread_mutex_lock(&checked) != EDEADLK) return 9;
+    if (pthread_mutex_trylock(&checked) != EBUSY) return 10;
+    if (pthread_mutex_unlock(&checked) != 0 || pthread_mutex_unlock(&checked) != EPERM) return 11;
+    if (pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_RECURSIVE) != 0) return 12;
+    pthread_mutex_t again;
+    if (pthread_mutex_init(&again, &attributes) != 0) return 13;
+    if (pthread_mutex_lock(&again) != 0 || pthread_mutex_lock(&again) != 0 || pthread_mutex_trylock(&again) != 0) return 14;
+    if (pthread_mutex_unlock(&again) != 0 || pthread_mutex_unlock(&again) != 0 || pthread_mutex_unlock(&again) != 0) return 15;
+    if (pthread_mutex_unlock(&again) != EPERM) return 16;
+    if (pthread_mutexattr_settype(&attributes, PTHREAD_MUTEX_NORMAL) != 0) return 17;
+    if (pthread_mutex_init(&inherited, &attributes) != 0) return 18;
+    pthread_t other;
+    void *result = 0;
+    inherited_step = 0;
+    if (pthread_create(&other, 0, holder, 0) != 0) return 19;
+    while (inherited_step != 1) sched_yield();
+    if (pthread_mutex_trylock(&inherited) != EBUSY) return 20;
+    struct timespec at = soon(30);
+    if (pthread_mutex_timedlock(&inherited, &at) != ETIMEDOUT) return 21;
+    inherited_step = 2;
+    if (pthread_mutex_lock(&inherited) != 0) return 22;
+    /* (Handed over by the kernel: the word names this thread, another
+       than the one that held it, and nobody waits.) */
+    unsigned mine = inherited_word();
+    if (mine == 0 || mine == inherited_holder || (mine & 0xC0000000u) != 0) return 33;
+    if (pthread_join(other, &result) != 0 || result != 0) return 23;
+    if (pthread_mutex_trylock(&inherited) != EBUSY) return 24;
+    if (pthread_mutex_unlock(&inherited) != 0) return 25;
+    /* (A deadline past the last nanosecond the kernel's clock counts is
+       none that passed: the lock waits until it is handed over.) */
+    inherited_step = 0;
+    if (pthread_create(&other, 0, holder, 0) != 0) return 35;
+    while (inherited_step != 1) sched_yield();
+    at.tv_sec = 0x7FFFFFFFFFFFFFFF;
+    at.tv_nsec = 0;
+    inherited_step = 2;
+    if (pthread_mutex_timedlock(&inherited, &at) != 0) return 36;
+    if (pthread_join(other, &result) != 0 || result != 0) return 37;
+    if (pthread_mutex_unlock(&inherited) != 0) return 38;
+    pthread_t crew[4];
+    for (int i = 0; i < 4; i++) {
+        if (pthread_create(&crew[i], 0, contender, 0) != 0) return 26;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (pthread_join(crew[i], &result) != 0 || result != 0) return 27;
+    }
+    if (inherited_count != 4 * INHERITED_ROUNDS) return 28;
+    if (pthread_mutex_trylock(&inherited) != 0 || pthread_mutex_unlock(&inherited) != 0) return 29;
+    inherited_step = 0;
+    if (pthread_create(&other, 0, holder, (void *)1) != 0) return 30;
+    while (inherited_step != 1) sched_yield();
+    inherited_step = 2;
+    if (pthread_join(other, &result) != 0 || result != 0) return 31;
+    if (inherited_word() != inherited_holder) return 34;
+    at = soon(30);
+    if (pthread_mutex_timedlock(&inherited, &at) != ETIMEDOUT) return 32;
+    return 0;
+}
+
 static void *detached_worker(void *argument) {
     (void)argument;
     pthread_mutex_lock(&lock);
@@ -145,6 +278,8 @@ int main(int argc, char **argv) {
     if (pthread_mutexattr_setprotocol(&mutex_attributes, PTHREAD_PRIO_INHERIT) != 0) return 21;
     if (pthread_mutex_init(&priority_mutex, &mutex_attributes) != 0) return 22;
     if (pthread_mutex_lock(&priority_mutex) != 0 || pthread_mutex_unlock(&priority_mutex) != 0) return 23;
+    int inherited_wrong = inheriting();
+    if (inherited_wrong != 0) return 100 + inherited_wrong;
     if (pthread_barrier_init(&stack_barrier, 0, 5) != 0) return 24;
     if (pthread_barrier_init(&barrier, 0, 4) != 0) return 1;
     for (long i = 0; i < 4; i++) {

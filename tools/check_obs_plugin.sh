@@ -103,7 +103,7 @@ SCRIPT
 "$work/test-host" host-obs "$work/us.xkb" "$work/obs.script" > "$work/host.log" 2>&1 &
 host_pid=$!
 for _ in $(seq 1 50); do [[ -S "$XDG_RUNTIME_DIR/host-obs" ]] && break; sleep 0.1; done
-WAYLAND_DISPLAY=host-obs XDG_CONFIG_HOME="$work/config" timeout 90 "$work/kepler" --verbose --renderer cpu --socket nested-obs --no-fps --launcher none --dock none --topbar none --xwayland none --size 1600x1000 --run "$work/control" --run "$work/obs.sh" --run "$work/switch.sh" > "$work/compositor.log" 2>&1 || true
+WAYLAND_DISPLAY=host-obs XDG_CONFIG_HOME="$work/config" timeout 90 "$work/kepler" --verbose --renderer cpu --socket nested-obs --no-fps --grant "$(readlink -f "$(command -v obs)")" --launcher none --dock none --topbar none --xwayland none --size 1600x1000 --run "$work/control" --run "$work/obs.sh" --run "$work/switch.sh" > "$work/compositor.log" 2>&1 || true
 wait "$host_pid" || { echo "test host failed:" >&2; cat "$work/host.log" >&2; exit 1; }
 
 log=$(ls "$config"/obs-studio/logs/*.txt 2> /dev/null | to_end head -1)

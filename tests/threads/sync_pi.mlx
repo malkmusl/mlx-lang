@@ -1,0 +1,256 @@
+// std.sync.PiMutex and PiCondition (Smart Threads step 19, S2;
+// spec/04-stdlib/sync.xml): the lock whose word names its holder. With no
+// argument, on the main thread and on threads std started:
+//
+//   - 8 threads add 20,000 times each to a plain number under one
+//     PiMutex: every addition counts;
+//   - an unlock with a waiter hands the lock over: the thread that
+//     unlocked cannot take it back with a try, the waiter has it
+//     (1,000 times);
+//   - 4 threads hand 5,000 numbers each through one place under a
+//     PiMutex and two PiConditions to 4 others: each number once;
+//   - std.sync.move: 8 sleepers of one word moved to another: a wake of
+//     the first word reaches none of them, each wake of the second one.
+//
+// Then the program exits 13. With an argument, one mistake; std.crash's
+// report names it and the program ends with status 1:
+//
+//   again     the holder locks it again
+//   foreign   a thread that does not hold it unlocks it
+//   ended     the thread that holds it has ended, and another waits
+//   cycle     two threads wait for a lock the other one holds (found by
+//             Linux's kernel; on brixOS both wait for good)
+//
+// That the holder is served by its waiters' priority is the kernel's
+// (tools/check_brix_threads.sh). On Linux and on brixOS
+// (tools/check_std_sync.sh, check_brix_sync.sh).
+const sync = @import("std.sync")
+const thread = @import("std.thread")
+const crash = @import("std.crash")
+
+const THREADS: usize = 8
+const ADDITIONS: usize = 20000
+const SLEEPERS: u32 = 8          // THREADS, as a word counts them
+const HANDS: usize = 1000
+const NUMBERS: u64 = 5000
+
+// (Plain memory the mutex guards: what a raw lock is for.)
+const Shared = struct {
+    number: u64
+    place: u64          // 0: empty
+    sum: u64
+    count: u64
+}
+
+var mutex: sync.PiMutex = sync.PiMutex.init()
+var another: sync.PiMutex = sync.PiMutex.init()
+var empty: sync.PiCondition = sync.PiCondition.init()
+var full: sync.PiCondition = sync.PiCondition.init()
+var guarded: Shared = Shared.{ .number = 0, .place = 0, .sum = 0, .count = 0 }
+var turn: @shared(u32) = 0
+
+fn adds(unused: usize) -> void {
+    var i: usize = 0
+    while i < ADDITIONS {
+        unsafe { mutex.lock() }
+        guarded.number += 1
+        unsafe { mutex.unlock() }
+        i += 1
+    }
+}
+
+// Whether threads wait for the lock (the word's bit 31).
+fn waitedFor() -> bool { return unsafe { @atomicLoad(u32, @ptrCast(*u32, &mutex), monotonic) } & 0x80000000 != 0 }
+
+// Waits for the lock each round, and says when it has it.
+fn receives(unused: usize) -> void {
+    var round: usize = 0
+    while round < HANDS {
+        while @atomicLoad(u32, &turn, acquire) != 1 { sync.yield() }
+        unsafe { mutex.lock() }
+        guarded.number += 1
+        @atomicStore(u32, &turn, 2, release)
+        while @atomicLoad(u32, &turn, acquire) != 3 { sync.yield() }
+        unsafe { mutex.unlock() }
+        @atomicStore(u32, &turn, 0, release)
+        round += 1
+    }
+}
+
+// The other side: 0, or what went wrong.
+fn hands() -> u8 {
+    var round: usize = 0
+    while round < HANDS {
+        while @atomicLoad(u32, &turn, acquire) != 0 { sync.yield() }
+        unsafe { mutex.lock() }
+        @atomicStore(u32, &turn, 1, release)
+        while !waitedFor() { sync.yield() }
+        // (The waiter is on its way into the kernel or there: an unlock
+        // gives it the lock, or finds nobody yet and frees it.)
+        const before = guarded.number
+        unsafe { mutex.unlock() }
+        while @atomicLoad(u32, &turn, acquire) != 2 { sync.yield() }
+        if guarded.number != before + 1 { return 1 }
+        if unsafe { mutex.tryLock() } { return 2 }
+        if mutex.holds() { return 3 }
+        @atomicStore(u32, &turn, 3, release)
+        round += 1
+    }
+    return 0
+}
+
+fn puts(first: usize) -> void {
+    var i: u64 = 0
+    while i < NUMBERS {
+        unsafe {
+            mutex.lock()
+            while guarded.place != 0 { empty.wait(&mutex) }
+        }
+        guarded.place = @intCast(u64, first) * NUMBERS + i + 1
+        unsafe {
+            full.signal()
+            mutex.unlock()
+        }
+        i += 1
+    }
+}
+
+fn takes(unused: usize) -> void {
+    var i: u64 = 0
+    while i < NUMBERS {
+        unsafe {
+            mutex.lock()
+            while guarded.place == 0 { full.wait(&mutex) }
+        }
+        guarded.sum += guarded.place
+        guarded.count += 1
+        guarded.place = 0
+        unsafe {
+            empty.broadcast()
+            mutex.unlock()
+        }
+        i += 1
+    }
+}
+
+var first: @shared(u32) = 0
+var second: @shared(u32) = 0
+var arrived: @shared(u32) = 0
+
+fn sleeps(unused: usize) -> void {
+    while @atomicLoad(u32, &first, acquire) == 0 { unsafe { sync.wait(&first, 0) } }
+    _ = @atomicRmw(u32, &arrived, add, 1, acq_rel)
+}
+
+// 0, or what went wrong.
+fn moves(workers: *[8]thread.RawThread) -> u8 {
+    var at: usize = 0
+    while at < THREADS {
+        start(sleeps, 0, &workers.*[at])
+        at += 1
+    }
+    if unsafe { sync.move(&first, 7, &second, 0, sync.ALL) } != null { return 1 }
+    var moved: u32 = 0
+    while moved < SLEEPERS {
+        const some = unsafe { sync.move(&first, 0, &second, 0, sync.ALL) }
+        if some == null { return 2 }
+        moved += some.?
+        sync.yield()
+    }
+    @atomicStore(u32, &first, 1, release)
+    sync.wake(&first, sync.ALL)
+    var turns: usize = 0
+    while turns < 1000 {
+        sync.yield()
+        turns += 1
+    }
+    var woken: u32 = 0
+    while woken < SLEEPERS {
+        if @atomicLoad(u32, &arrived, acquire) != woken { return 3 }
+        sync.wake(&second, 1)
+        woken += 1
+        while @atomicLoad(u32, &arrived, acquire) < woken { sync.yield() }
+    }
+    while at > 0 {
+        at -= 1
+        workers.*[at].join()
+    }
+    return 0
+}
+
+fn takesOver(unused: usize) -> void {
+    unsafe { mutex.lock() }
+    @atomicStore(u32, &turn, 1, release)
+}
+
+fn crosses(unused: usize) -> void {
+    unsafe {
+        another.lock()
+        mutex.lock()
+    }
+}
+
+fn start(body: fn(usize) -> void, argument: usize, into: *thread.RawThread) -> void {
+    if unsafe { thread.spawnRawInto(thread.Start.default(body, argument), into) } != thread.Spawned.started { crash.fail("sync_pi: no thread") }
+}
+
+pub fn main(arguments: [][*]const u8) -> u8 {
+    _ = crash.install()
+    var workers: [8]thread.RawThread = undefined
+    const mode: u8 = if arguments.length > 1 { arguments[1][0] } else { 0 }
+    if mode == 97 {
+        // again
+        unsafe {
+            mutex.lock()
+            mutex.lock()
+        }
+        return 2
+    }
+    if mode == 102 || mode == 101 {
+        // foreign, ended
+        start(takesOver, 0, &workers[0])
+        workers[0].join()
+        if @atomicLoad(u32, &turn, acquire) != 1 { return 3 }
+        if mode == 102 { unsafe { mutex.unlock() } } else { unsafe { mutex.lock() } }
+        return 2
+    }
+    if mode == 99 {
+        // cycle
+        unsafe { mutex.lock() }
+        start(crosses, 0, &workers[0])
+        while !waitedFor() { sync.yield() }
+        unsafe { another.lock() }
+        return 2
+    }
+    var at: usize = 0
+    while at < THREADS {
+        start(adds, 0, &workers[at])
+        at += 1
+    }
+    while at > 0 {
+        at -= 1
+        workers[at].join()
+    }
+    if guarded.number != THREADS * ADDITIONS { return 4 }
+
+    start(receives, 0, &workers[0])
+    const handed = hands()
+    if handed != 0 { return 4 + handed }
+    workers[0].join()
+    if unsafe { !mutex.tryLock() } || !mutex.holds() { return 8 }
+    unsafe { mutex.unlock() }
+
+    while at < THREADS {
+        if at < THREADS / 2 { start(puts, at, &workers[at]) } else { start(takes, at, &workers[at]) }
+        at += 1
+    }
+    while at > 0 {
+        at -= 1
+        workers[at].join()
+    }
+    const all = NUMBERS * THREADS / 2
+    if guarded.count != all || guarded.sum != all * (all + 1) / 2 { return 9 }
+    const went = moves(&workers)
+    if went != 0 { return 20 + went }
+    return 13
+}
