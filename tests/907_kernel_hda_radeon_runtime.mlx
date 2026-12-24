@@ -1,0 +1,652 @@
+// What the kernel's HD Audio driver does for a Radeon
+// (projects/brix/kernel/hda.mlx and hdacodec.mlx), held against Linux
+// 6.6, on tests/support/hda_card.mlx's controller. Not run on hardware:
+// QEMU has no such codec and no such controller, so this fixture, which
+// was written from Linux's files, is the only place where these verbs
+// were ever sent.
+//
+// The codec (sound/pci/hda/patch_hdmi.c, patch_atihdmi):
+// - the verbs of a start on a digital pin, two channels of 16 bits at
+//   48000 Hz, one by one in Linux's order, for a codec before revision 3
+//   (the slots of the wire mapped by pairs) and from it on (each slot
+//   for itself, and the ramp); the verbs of its end; by the two pure
+//   functions and as they reach the codec, through the rings and through
+//   the immediate registers;
+// - high bit rate audio is asked for, and turned off only where the pin
+//   can do it and has it on;
+// - the ids Linux gives to patch_atihdmi and no other: the same widgets
+//   under another maker's number get the general verbs alone and the
+//   output starts, and so does QEMU's analog output;
+// - a verb of the start without an answer: no output, said once,
+//   nothing more is sent.
+//
+// The controller (sound/pci/hda/hda_intel.c, sound/hda/hdac_stream.c;
+// the table in hda.mlx's head has every place): one of the ids Linux
+// calls ATIHDMI_NS, one it calls ATIHDMI and one of another maker side by
+// side:
+// - ATIHDMI_NS does not snoop: this fixture's card then finds in memory
+//   only what was flushed from the caches, and a tone is played whole all
+//   the same; the traffic priority bit is in each stream's SD_CTL, after
+//   every reset of the stream; the two others get neither, and no flush;
+// - the position is LPIB's for each (no position buffer is set up);
+//   the PCI register 0x44 (TCSEL) is not looked at, and cannot be
+//   written: hda.Wire has no hand for that;
+// - a frame above 2^40 is given to no controller of ATI's (1002), at its
+//   start or later; above 4 GiB to none that takes 32 bits, and to none
+//   beside an SB600's bridge;
+// - a GCAP without streams is eight output streams for ATI's HDMI
+//   controllers;
+// - the log says once which treatment a controller got; every id of
+//   Linux's table gets its own.
+// What the processor does at a flush, and that a write reaches memory
+// then, a test built for the host cannot show.
+//
+// Exits 13; a check that fails says its number on the standard error.
+const std = @import("std")
+const card = @import("./support/hda_card.mlx")
+const device_memory = @import("./support/device_memory.mlx")
+const hda = @import("../projects/brix/kernel/hda.mlx")
+const codecs = @import("../projects/brix/kernel/hdacodec.mlx")
+const sound = @import("../projects/brix/kernel/sound.mlx")
+const memory = @import("../projects/brix/kernel/memory.mlx")
+const console = @import("../projects/brix/kernel/console.mlx")
+const Pci = @import("../projects/brix/kernel/pci.mlx").Pci
+const Status = @import("../projects/brix/kernel/status.mlx").Status
+
+const STEREO = sound.Format.{ .rate = 48000, .channels = 2, .bits = 16 }
+const BOARD: usize = 0x1B << 11
+const RADEON: usize = (1 << 16) | (1 << 8)
+const FIRST: usize = 4
+
+// The start on pin 3 with its converter 2, stream descriptor 4 (tag 5),
+// format word 0x0011. A verb is 0x0NVVVPP: the node, the verb, its byte
+// (the format: 0x0N2WWWW).
+//
+// Before revision 3.
+const START_PAIRED = [_]u32{
+    0x00270D01, // converter: its digital transmission on (ours: hdacodec.mlx's enableVerbs)
+    0x00370740, // pin: output on (hdmi_init_pin, 465-486)
+    0x00377200, // pin: no downmix in the info frame (atihdmi_init, 4391)
+    0x00272D01, // converter: two channels (hdmi_chmap.c:204-210)
+    0x00377701, // pin: slots 0 and 1 from channels 0 and 1 (slot 0)
+    0x00377701, // pin: the same again (slot 1, 4207-4241)
+    0x00377800, // pin: slots 2 and 3 off
+    0x00377900, // pin: slots 4 and 5 off
+    0x00377A00, // pin: slots 6 and 7 off
+    0x00377100, // pin: channel allocation 0 (4134-4140)
+    0x003F7C00, // pin: high bit rate audio? (4328-4357)
+    0x00270650, // converter: stream 5 from channel 0 (hda_codec.c:1134-1160)
+    0x00220011  // converter: 48000 Hz, 16 bits, two channels
+}
+// From revision 3 on.
+const START_SINGLE = [_]u32{
+    0x00270D01,
+    0x00370740,
+    0x00377200,
+    0x00378901, // pin: each slot for itself (4394-4397)
+    0x00272D01,
+    0x00377701, // pin: slot 0 from channel 0
+    0x00378511, // pin: slot 1 from channel 1
+    0x00377800, // pin: slot 2 off
+    0x00378600, // pin: slot 3 off
+    0x00377900, // pin: slot 4 off
+    0x00378700, // pin: slot 5 off
+    0x00377A00, // pin: slot 6 off
+    0x00378800, // pin: slot 7 off
+    0x00377100,
+    0x002770B4, // converter: the ramp, 180 (4359-4375)
+    0x003F7C00,
+    0x00270650,
+    0x00220011
+}
+// The end (hda_codec.c:1211-1219): no stream, no format.
+const END = [_]u32{ 0x00270600, 0x00220000 }
+
+var pins: [16]hda.PinInfo = undefined // (per run)
+
+fn failed(number: u8) -> u8 {
+    var digits: [3]u8 = undefined
+    digits[0] = '0' + number / 100
+    digits[1] = '0' + number / 10 % 10
+    digits[2] = '0' + number % 10
+    _ = std.io.writeAll(std.io.stderr(), "907: ")
+    _ = std.io.writeAll(std.io.stderr(), digits[0..])
+    _ = std.io.writeAll(std.io.stderr(), "\n")
+    return number
+}
+
+// `ticks` ticks of the machine, 10 milliseconds each.
+fn run(ticks: usize) -> void {
+    var k: usize = 0
+    while k < ticks {
+        device_memory.pass(10)
+        if card.pending() { hda.interrupted() }
+        hda.tick()
+        k += 1
+    }
+}
+
+// The controller found, its codec walked.
+fn found(pci: usize, signalled: usize) -> bool {
+    hda.begin()
+    card.place = pci
+    card.reset()
+    if hda.attach(pci, card.BASE, card.wire(), signalled) != 0 { return false }
+    return hda.settle(5000)
+}
+
+// Whether the verbs the codec got since number `from` are these, and no
+// other.
+fn went(from: usize, expected: []const u32) -> bool {
+    if card.verbCount != from + expected.length { return false }
+    var k: usize = 0
+    while k < expected.length {
+        if card.verbs[from + k] != expected[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// How often the log says `text`, from `from` on.
+fn times(from: usize, text: []const u8) -> usize {
+    var count: usize = 0
+    var at = from
+    var window: [256]u8 = undefined
+    while true {
+        const got = console.logRead(at, &window, 256)
+        if got < text.length { return count }
+        var j: usize = 0
+        while j < text.length && window[j] == text[j] { j += 1 }
+        if j == text.length { count += 1 }
+        at += 1
+    }
+}
+
+fn atiVerb(word: u32) -> bool {
+    const verb = (word >> 8) & 0xFFF
+    return (verb >= 0x770 && verb <= 0x789) || verb == 0xF7C || verb == 0x72D
+}
+
+fn same(left: []const u32, right: []const u32) -> bool {
+    if left.length != right.length { return false }
+    var k: usize = 0
+    while k < left.length {
+        if left[k] != right[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+// The two functions by themselves.
+fn pureChecks() -> u8 {
+    var verbs: [32]u32 = undefined
+    // (Without the two verbs every digital pin's start has.)
+    var count = codecs.atiStartVerbs(0x1002AA01, 0x00100200, 3, 2, 5, 0x0011, verbs[0..])
+    if !same(verbs[0..count], START_PAIRED[2..]) { return 1 }
+    count = codecs.atiStartVerbs(0x1002AA01, 0x00100300, 3, 2, 5, 0x0011, verbs[0..])
+    if !same(verbs[0..count], START_SINGLE[2..]) { return 2 }
+    // (is_amdhdmi_rev3_or_later compares bits 15 to 8 alone, 4082-4084:
+    // the RX 580's revision is 0x00100700.)
+    count = codecs.atiStartVerbs(0x1002AA01, 0x00100700, 3, 2, 5, 0x0011, verbs[0..])
+    if !same(verbs[0..count], START_SINGLE[2..]) { return 3 }
+    count = codecs.atiStartVerbs(0x1002AA01, 0x03000000, 3, 2, 5, 0x0011, verbs[0..])
+    if !same(verbs[0..count], START_PAIRED[2..]) { return 4 }
+    // The older chips have no revision 3, whatever they say.
+    const older = [_]u32{ 0x1002793C, 0x10027919, 0x1002791A }
+    var k: usize = 0
+    while k < older.length {
+        count = codecs.atiStartVerbs(older[k], 0x00100300, 3, 2, 5, 0x0011, verbs[0..])
+        if !same(verbs[0..count], START_PAIRED[2..]) { return 5 }
+        count = codecs.atiStopVerbs(older[k], 0x00100300, 3, 2, 5, 0x0011, verbs[0..])
+        if !same(verbs[0..count], END[0..]) { return 6 }
+        k += 1
+    }
+    // Another pin, tag and format.
+    count = codecs.atiStartVerbs(0x1002AA01, 0x00100300, 13, 12, 9, 0x4011, verbs[0..])
+    if count != 16 || verbs[0] != 0x00D77200 || verbs[2] != 0x00C72D01 || verbs[12] != 0x00C770B4 || verbs[13] != 0x00DF7C00 || verbs[14] != 0x00C70690 || verbs[15] != 0x00C24011 { return 7 }
+    // The end takes back what the converter has: a tag alone, nothing.
+    count = codecs.atiStopVerbs(0x1002AA01, 0x00100300, 3, 2, 5, 0x0011, verbs[0..])
+    if !same(verbs[0..count], END[0..]) { return 8 }
+    count = codecs.atiStopVerbs(0x1002AA01, 0x00100300, 3, 2, 5, 0, verbs[0..])
+    if !same(verbs[0..count], END[0..1]) || codecs.atiStopVerbs(0x1002AA01, 0x00100300, 3, 2, 0, 0, verbs[0..]) != 0 { return 9 }
+    // No other codec: another maker's, another of the same maker's (its
+    // analog chips are 0x1002 too).
+    const others = [_]u32{ 0x7AB1E003, 0x1AF40012, 0x10DE0083, 0x1002AA00, 0x10024378 }
+    k = 0
+    while k < others.length {
+        if codecs.atiStartVerbs(others[k], 0x00100300, 3, 2, 5, 0x0011, verbs[0..]) != 0 || codecs.atiStopVerbs(others[k], 0x00100300, 3, 2, 5, 0x0011, verbs[0..]) != 0 { return 10 }
+        k += 1
+    }
+    // A list that is too short: how many there are, nothing past its end.
+    var few: [4]u32 = undefined
+    few[3] = 0xAAAAAAAA
+    if codecs.atiStartVerbs(0x1002AA01, 0x00100300, 3, 2, 5, 0x0011, few[0..3]) != 16 || few[2] != 0x00272D01 || few[3] != 0xAAAAAAAA { return 11 }
+    return 0
+}
+
+// A start and an end on the codec, in each of its two shapes, through the
+// rings and through the immediate registers.
+fn startChecks() -> u8 {
+    var shape: usize = 0
+    while shape < 4 {
+        const single = shape % 2 != 0
+        const expected = if single { START_SINGLE[0..] } else { START_PAIRED[0..] }
+        card.radeon(if single { 0x00100300 } else { 0x00100200 })
+        card.rings = shape < 2
+        const from = console.logLength()
+        if !found(RADEON, if shape < 2 { Pci.BY_MSI } else { 0 }) { return 20 }
+        // Nothing of the kind before an output is started.
+        var k: usize = 0
+        while k < card.verbCount {
+            if atiVerb(card.verbs[k]) { return 21 }
+            k += 1
+        }
+        var verbs = card.verbCount
+        const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "DELL U2720Q", STEREO)
+        if slot == sound.NONE || slot == hda.BUSY { return 22 }
+        run(3)
+        if !went(verbs, expected) { return 23 }
+        if !sound.present(slot) || card.register(card.SD + card.SD_EACH * FIRST + card.SD_CTL, 4) >> 20 != 5 { return 24 }
+        verbs = card.verbCount
+        hda.stopOutput(slot)
+        run(3)
+        if !went(verbs, END[0..]) || sound.present(slot) { return 25 }
+        // The same again: whole, every time.
+        verbs = card.verbCount
+        if hda.startOutput(0, 0, 3, sound.Kind.hdmi, "DELL U2720Q", STEREO) != slot { return 26 }
+        run(3)
+        if !went(verbs, expected) { return 27 }
+        hda.stopOutput(slot)
+        run(3)
+        if device_memory.logged(from, "is not started") || device_memory.logged(from, "not told") { return 28 }
+        shape += 1
+    }
+    card.rings = true
+    return 0
+}
+
+// High bit rate audio off, where the pin has it and it is on.
+fn rateChecks() -> u8 {
+    // What the pin says of itself, and what is written then (0: nothing).
+    const says = [_]u32{ 0x00, 0x01, 0x10, 0x11, 0x13 }
+    const written = [_]u32{ 0, 0, 0, 0x00377C01, 0x00377C03 }
+    var k: usize = 0
+    while k < says.length {
+        card.radeon(0x00100300)
+        if !found(RADEON, Pci.BY_MSI) { return 40 }
+        card.hbr = says[k]
+        const verbs = card.verbCount
+        const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+        run(3)
+        // After the question, before the stream's tag.
+        var expected: [24]u32 = undefined
+        var count: usize = 0
+        var j: usize = 0
+        while j < START_SINGLE.length {
+            expected[count] = START_SINGLE[j]
+            count += 1
+            if START_SINGLE[j] == 0x003F7C00 && written[k] != 0 {
+                expected[count] = written[k]
+                count += 1
+            }
+            j += 1
+        }
+        if !went(verbs, expected[0..count]) { return 41 }
+        if !sound.present(slot) { return 42 }
+        hda.stopOutput(slot)
+        run(3)
+        k += 1
+    }
+    // The codec does not answer the write: the start is given up like
+    // for any other verb of it, and the converter was told nothing.
+    card.radeon(0x00100300)
+    if !found(RADEON, Pci.BY_MSI) { return 43 }
+    card.hbr = 0x11
+    card.unanswered = 0x00377C01
+    const from = console.logLength()
+    const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+    run(220)
+    card.unanswered = 0xFFFFFFFF
+    card.hbr = 0
+    if sound.present(slot) || times(from, "hda: codec 0 of 01:00.1: pin 3 is not started: verb 0x377c01 had no answer\n") != 1 || card.sent(0x00270650, 0) { return 44 }
+    return 0
+}
+
+// Another maker's codec with the same widgets, and QEMU's analog one.
+fn otherChecks() -> u8 {
+    card.radeon(0x00100300)
+    card.vendor = 0x7AB1E003
+    if !found(RADEON, Pci.BY_MSI) { return 60 }
+    var verbs = card.verbCount
+    const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+    run(3)
+    const general = [_]u32{ 0x00270D01, 0x00370740, 0x00270650, 0x00220011 }
+    if !went(verbs, general[0..]) || !sound.present(slot) { return 61 }
+    if !sound.hold(slot) { return 62 }
+    var frames: [64]u8 = undefined
+    var k: usize = 0
+    while k < frames.length {
+        frames[k] = 1
+        k += 1
+    }
+    if sound.write(slot, &frames, 64) != 64 { return 63 }
+    run(1)
+    if card.register(card.SD + card.SD_EACH * FIRST + card.SD_CTL, 1) & 0x2 == 0 { return 64 }
+    verbs = card.verbCount
+    hda.stopOutput(slot)
+    run(3)
+    if !went(verbs, END[0..]) { return 65 }
+    sound.release(slot)
+
+    card.qemuOutput()
+    if !found(BOARD, Pci.BY_MSI) || !sound.present(0) { return 66 }
+    // (The walk's own verbs are parameters and lists, 0xF00 and up, the
+    // power state 0x705 and the unsolicited responses 0x708.)
+    const analog = [_]u32{ 0x0023B04A, 0x00370740, 0x00270650, 0x00220011 }
+    var next: usize = 0
+    k = 0
+    while k < card.verbCount {
+        const verb = (card.verbs[k] >> 8) & 0xFFF
+        if atiVerb(card.verbs[k]) { return 67 }
+        if next < analog.length && card.verbs[k] == analog[next] {
+            next += 1
+        } else if verb < 0xF00 && verb != 0x705 && verb != 0x708 {
+            return 68
+        }
+        k += 1
+    }
+    if next != analog.length { return 69 }
+    hda.stopOutput(0)
+    run(3)
+    return 0
+}
+
+// The third verb of the list has no answer.
+fn silentChecks() -> u8 {
+    const frames = memory.allFrames()
+    card.radeon(0x00100300)
+    if !found(RADEON, Pci.BY_MSI) { return 80 }
+    const free = frames.freeBytes()
+    const from = console.logLength()
+    const verbs = card.verbCount
+    card.unanswered = START_SINGLE[2]
+    const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+    if slot == sound.NONE || !sound.hold(slot) { return 81 }
+    // By the rings, a second later by the immediate registers, a second
+    // later it is given up.
+    run(210)
+    const expected = [_]u32{ START_SINGLE[0], START_SINGLE[1], START_SINGLE[2], START_SINGLE[2] }
+    if !went(verbs, expected[0..]) { return 82 }
+    if sound.present(slot) || frames.freeBytes() != free { return 83 }
+    var bytes: [64]u8 = undefined
+    if sound.write(slot, &bytes, 64) != Status.peer_gone { return 84 }
+    if times(from, "hda: codec 0 of 01:00.1: pin 3 is not started: verb 0x377200 had no answer\n") != 1 { return 85 }
+    const writes = card.written
+    run(200)
+    if !went(verbs, expected[0..]) || card.written != writes || times(from, "is not started") != 1 { return 86 }
+    sound.release(slot)
+    // The last verb: the converter has its stream by then, and is told
+    // that it is gone.
+    card.unanswered = 0x00220011
+    const later = card.verbCount
+    if hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO) != slot { return 87 }
+    run(110)
+    card.unanswered = 0xFFFFFFFF
+    if sound.present(slot) || card.verbCount != later + START_SINGLE.length + END.length || card.verbs[card.verbCount - 2] != END[0] || card.verbs[card.verbCount - 1] != END[1] { return 88 }
+    return 0
+}
+
+// ---- The controller.
+
+const ATI_NO_SNOOP: usize = 0xAAF01002 // an RX 580's (hda_intel.c:2648)
+const ATI_SNOOP: usize = 0xAA001002 // an R600's (hda_intel.c:2589)
+const OTHER: usize = 0x26688086 // QEMU's intel-hda says this
+const TRAFFIC_PRIO: usize = 1 << 18
+const NO_SNOOP_LINE: []const u8 = "hda: 01:00.1: ATI HDMI controller: no snoop, position from LPIB\n"
+const SNOOP_LINE: []const u8 = "hda: 01:00.1: ATI HDMI controller: position from LPIB\n"
+
+// The frames of a tone: each frame's number (from 1) is its four bytes.
+var tone: [480]u32 = undefined
+var toneAt: usize = 0 // (per run)
+
+// 10 milliseconds with the tone's writer, up to frame number `last`.
+fn live(index: usize, slot: usize, last: usize, ticks: usize) -> void {
+    var k: usize = 0
+    while k < ticks {
+        while toneAt < last && sound.writable(slot) {
+            var j: usize = 0
+            while j < tone.length {
+                tone[j] = @intCast(u32, toneAt + j + 1)
+                j += 1
+            }
+            const took = sound.write(slot, unsafe { @ptrFromInt([*]const u8, @intFromPtr(&tone[0])) }, 1920)
+            if took <= 0 { break }
+            toneAt += @intCast(usize, took) / 4
+        }
+        _ = card.play(index, 480)
+        device_memory.pass(10)
+        if card.pending() { hda.interrupted() }
+        hda.tick()
+        k += 1
+    }
+}
+
+fn control(index: usize) -> usize { return card.register(card.SD + card.SD_EACH * index + card.SD_CTL, 4) }
+
+// The three side by side: a tone through each.
+fn treatmentChecks() -> u8 {
+    const identities = [_]usize{ ATI_NO_SNOOP, ATI_SNOOP, OTHER }
+    card.window = 0x10000000
+    var k: usize = 0
+    while k < identities.length {
+        const quiet = k == 0
+        card.radeon(0x00100700)
+        card.identity = identities[k]
+        card.noSnoop = quiet
+        const from = console.logLength()
+        // (Its codec walked: the rings work, whatever the caches hold.)
+        if !found(RADEON, Pci.BY_MSI) || hda.pins(0, pins[0..]) != 6 { return 120 }
+        if device_memory.logged(from, "immediate commands") { return 121 }
+        if times(from, NO_SNOOP_LINE) != (if k == 0 { 1 } else { 0 }) || times(from, SNOOP_LINE) != (if k == 1 { 1 } else { 0 }) || times(from, "ATI HDMI") != (if k == 2 { 0 } else { 1 }) { return 122 }
+        const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+        run(3)
+        const priority = if quiet { TRAFFIC_PRIO } else { 0 }
+        if control(FIRST) != (5 << 20) | priority { return 123 }
+        if !sound.hold(slot) { return 124 }
+        toneAt = 0
+        live(FIRST, slot, 9600, 30)
+        // (Running, its interrupts on; its status is the top byte.)
+        if control(FIRST) & 0xFFFFFF != (5 << 20) | priority | 0x1E { return 125 }
+        if card.heard[FIRST] != 9600 || card.heardWrong[FIRST] != 0 || card.strays != 0 { return 126 }
+        // Ticks held off for more than the buffer: what the card comes to
+        // is new for it too.
+        toneAt = 0
+        live(FIRST, slot, 100000, 10)
+        if !card.play(FIRST, 2640) { return 127 }
+        device_memory.pass(55)
+        card.heard[FIRST] = 0
+        card.heardWrong[FIRST] = 0
+        var said: [128]u8 = undefined
+        if sound.record(slot, &said, 128) == 0 { return 127 }
+        card.heardLast[FIRST] = played(said[0..]) - 9600
+        hda.tick()
+        if !card.play(FIRST, 240) || card.heard[FIRST] != 0 { return 128 }
+        live(FIRST, slot, 100000, 10)
+        if card.heard[FIRST] != 4800 || card.heardWrong[FIRST] != 0 { return 129 }
+        // The stream reset after its last sound: the bit is there again.
+        sound.release(slot)
+        live(FIRST, slot, 0, 115)
+        if card.resets[FIRST] != 2 || control(FIRST) & 0xFFFFFF != (5 << 20) | priority { return 130 }
+        // The position is LPIB's: no position buffer (DPLBASE and DPUBASE,
+        // hda_register.h:73-74) is ever set up.
+        if card.writesTo(0x70, 0) != 0 || card.writesTo(0x74, 0) != 0 { return 131 }
+        if card.tcsel != 0 { return 132 }
+        if quiet != (card.flushes != 0) { return 133 }
+        hda.stopOutput(slot)
+        run(3)
+        // The end takes the bit with it.
+        if control(FIRST) != 0 { return 134 }
+        k += 1
+    }
+    card.noSnoop = false
+    return 0
+}
+
+// The frames the driver took so far, by the slot's record.
+fn played(record: []const u8) -> usize {
+    var value: usize = 0
+    var k: usize = 8
+    while k != 0 {
+        k -= 1
+        value = (value << 8) | @intCast(usize, record[32 + k])
+    }
+    return value
+}
+
+// What memory each controller is given.
+fn reachChecks() -> u8 {
+    const pool = memory.allFrames().*.spans[0]
+    const size = pool.end - pool.start
+    const TERA: usize = 1 << 40
+    const GIGA4: usize = 1 << 32
+    const NOT_40: []const u8 = "hda: controller 01:00.1 takes no frame above 1 TiB and none below was to be had: it is not driven\n"
+    const NOT_32: []const u8 = "hda: controller 01:00.1 takes no frame above 4 GiB and none below was to be had: it is not driven\n"
+    card.radeon(0x00100700)
+    // Each with every frame from 2^40 on, every one below it, from 2^32
+    // on: ATI's own (a controller Linux's table does not name too, by its
+    // maker alone), another's.
+    const identities = [_]usize{ ATI_NO_SNOOP, ATI_SNOOP, 0x12341002, OTHER }
+    var k: usize = 0
+    while k < identities.length {
+        const ati = k < 3
+        card.identity = identities[k]
+        card.window = TERA
+        var from = console.logLength()
+        const free = memory.allFrames().freeBytes()
+        if found(RADEON, Pci.BY_MSI) != !ati { return 140 }
+        if times(from, NOT_40) != (if ati { 1 } else { 0 }) { return 141 }
+        if ati && memory.allFrames().freeBytes() != free { return 142 }
+        card.window = TERA - size
+        if !found(RADEON, Pci.BY_MSI) { return 143 }
+        // Driven, and then only frames above: no output, no page kept.
+        card.narrowed()
+        from = console.logLength()
+        const held = memory.allFrames().freeBytes()
+        const slot = hda.startOutput(0, 0, 3, sound.Kind.hdmi, "A", STEREO)
+        if ati && (slot != sound.NONE || memory.allFrames().freeBytes() != held || !device_memory.logged(from, "takes no frame above 1 TiB and none below was to be had: no output is started\n")) { return 144 }
+        if !ati && slot == sound.NONE { return 145 }
+        if slot != sound.NONE {
+            hda.stopOutput(slot)
+            run(3)
+        }
+        // GCAP says 32 bits: that is what counts.
+        card.wide = false
+        card.window = GIGA4
+        from = console.logLength()
+        if found(RADEON, Pci.BY_MSI) || times(from, NOT_32) != 1 { return 146 }
+        card.wide = true
+        // ATI's south bridge on the machine: before revision 0x30 (an
+        // SB600) none of ATI's controllers is trusted above 4 GiB.
+        card.bridge = 0x2F
+        from = console.logLength()
+        if found(RADEON, Pci.BY_MSI) != !ati || times(from, NOT_32) != (if ati { 1 } else { 0 }) { return 147 }
+        card.bridge = 0x30
+        if !found(RADEON, Pci.BY_MSI) { return 148 }
+        card.bridge = card.NO_BRIDGE
+        k += 1
+    }
+    card.window = 0x10000000
+    return 0
+}
+
+// A controller that says of no stream that it has it.
+fn streamChecks() -> u8 {
+    const identities = [_]usize{ ATI_NO_SNOOP, ATI_SNOOP, OTHER }
+    card.radeon(0x00100700)
+    card.uncounted = true
+    card.inputs = 0
+    card.outputs = 8
+    var k: usize = 0
+    while k < identities.length {
+        const ati = k < 2
+        card.identity = identities[k]
+        const from = console.logLength()
+        if !found(RADEON, Pci.BY_MSI) { return 160 }
+        if device_memory.logged(from, "hda: controller 01:00.1 (8 output streams, interrupts by MSI), 1 codec\n") != ati { return 161 }
+        var n: usize = 0
+        while n < 6 {
+            const slot = hda.startOutput(0, 0, @intCast(u8, 3 + 2 * n), sound.Kind.hdmi, "A", STEREO)
+            if (slot != sound.NONE) != ati { return 162 }
+            n += 1
+        }
+        run(3)
+        // The first stream descriptor is an output's, its tag 1.
+        if ati && (control(0) >> 20 != 1 || control(5) >> 20 != 6 || !card.sent(0x00270610, 0) || !card.sent(0x00C70660, 0)) { return 163 }
+        n = 0
+        while n < sound.MAX_OUTPUTS {
+            hda.stopOutput(n)
+            n += 1
+        }
+        run(3)
+        k += 1
+    }
+    // What it says counts where it says something.
+    card.uncounted = false
+    card.inputs = 1
+    card.outputs = 2
+    card.identity = ATI_NO_SNOOP
+    const from = console.logLength()
+    if !found(RADEON, Pci.BY_MSI) || !device_memory.logged(from, "hda: controller 01:00.1 (2 output streams, interrupts by MSI), 1 codec\n") { return 164 }
+    card.inputs = 4
+    card.outputs = 4
+    return 0
+}
+
+// The ids of ATI's HDMI controllers (azx_ids, hda_intel.c:2570-2678).
+const NO_SNOOP_IDS = [_]usize{ 0x0002, 0x1308, 0x157A, 0x15B3, 0x9840, 0x9902, 0xAAA0, 0xAAA8, 0xAAB0, 0xAAC0, 0xAAC8, 0xAAD8, 0xAAE0, 0xAAE8, 0xAAF0, 0xAAF8, 0xAB00, 0xAB08, 0xAB10, 0xAB18, 0xAB20, 0xAB28, 0xAB30, 0xAB38 }
+const SNOOP_IDS = [_]usize{ 0x793B, 0x7919, 0x960F, 0x970F, 0xAA00, 0xAA08, 0xAA10, 0xAA18, 0xAA20, 0xAA28, 0xAA30, 0xAA38, 0xAA40, 0xAA48, 0xAA50, 0xAA58, 0xAA60, 0xAA68, 0xAA80, 0xAA88, 0xAA90, 0xAA98 }
+// ATI's that are in no such entry, and AMD's with a number that is.
+const OTHER_IDS = [_]usize{ 0x12341002, 0x43831002, 0xAA701002, 0xAAB81002, 0x157A1022, 0xAAF01022 }
+
+fn idChecks() -> u8 {
+    card.radeon(0x00100700)
+    var k: usize = 0
+    while k < NO_SNOOP_IDS.length + SNOOP_IDS.length + OTHER_IDS.length {
+        const first = k < NO_SNOOP_IDS.length
+        const second = !first && k < NO_SNOOP_IDS.length + SNOOP_IDS.length
+        card.identity = if first { (NO_SNOOP_IDS[k] << 16) | 0x1002 } else if second { (SNOOP_IDS[k - NO_SNOOP_IDS.length] << 16) | 0x1002 } else { OTHER_IDS[k - NO_SNOOP_IDS.length - SNOOP_IDS.length] }
+        card.noSnoop = first
+        const from = console.logLength()
+        if !found(RADEON, Pci.BY_MSI) { return 180 }
+        if times(from, NO_SNOOP_LINE) != (if first { 1 } else { 0 }) || times(from, SNOOP_LINE) != (if second { 1 } else { 0 }) { return 181 }
+        if (card.flushes != 0) != first { return 182 }
+        k += 1
+    }
+    card.noSnoop = false
+    card.identity = OTHER
+    return 0
+}
+
+pub fn main() -> u8 {
+    if !device_memory.init() { return failed(100) }
+    const pure = pureChecks()
+    if pure != 0 { return failed(pure) }
+    const start = startChecks()
+    if start != 0 { return failed(start) }
+    const rate = rateChecks()
+    if rate != 0 { return failed(rate) }
+    const other = otherChecks()
+    if other != 0 { return failed(other) }
+    const silent = silentChecks()
+    if silent != 0 { return failed(silent) }
+    const treatment = treatmentChecks()
+    if treatment != 0 { return failed(treatment) }
+    const reached = reachChecks()
+    if reached != 0 { return failed(reached) }
+    const streams = streamChecks()
+    if streams != 0 { return failed(streams) }
+    const ids = idChecks()
+    if ids != 0 { return failed(ids) }
+    if card.strays != 0 { return failed(101) }
+    return 13
+}
