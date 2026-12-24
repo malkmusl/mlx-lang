@@ -25,9 +25,13 @@
 # person's ~/.config/mlx/compositor.log: the serial shell (root) follows
 # that file with tail -f, so that its lines are on the serial line, where
 # they are waited for. The system's bus keeps its log in its file
-# (/temporary/logs/ipcd.log, read through the serial shell): an "ipc:"
-# line on the serial line is therefore another bus's, the session's (a
-# synapse with --verbose whose output is the login's or the session's).
+# (/temporary/logs/ipcd.log, read through the serial shell). The session's
+# bus is the synapse sentinel starts the session under, as the person
+# (projects/desktop/login/session.mlx: synapse --run kepler); sentinel's
+# --verbose is its session's bus's too, and the bus writes where sentinel
+# does, into the login's log, the console here. An "ipc:" line on the
+# serial line outside what the commands printed is therefore the
+# session's bus's.
 #
 #   tools/check_brix_voyager_sound.sh [--keep DIR]
 #
@@ -39,10 +43,12 @@
 #   page     tone.html, typed into the address bar: the title says
 #            tone:playing and then tone:ended:N with N from 3 to 6; a
 #            picture of the screen taken between the two shows the video
-#   bus      Voyager, which asks the session's bus for the sound server,
-#            reaches a bus of the session's own (a line of that bus's log
-#            on the serial line names voyager) and not the system's
-#            (/temporary/bus, whose log does not name it)
+#   bus      the session has its bus (its node "bus" in the person's
+#            runtime directory, and that bus's line on the serial line
+#            that it listens there); Voyager, which asks the session's
+#            bus for the sound server, is on it (a line of that bus's
+#            names voyager) and not on the system's (/temporary/bus,
+#            whose log does not name it)
 #   stream   the media trace: "sound of 44100 Hz, 2 channels: a stream on
 #            MLX Audio"
 #   tone     tools/check_tone.py finds 440 Hz for 4000 ms in the WAV file
@@ -379,13 +385,15 @@ part_bus() {
         seen="Voyager asked the system's bus (/temporary/bus): $(grep "$voyager" "$work/bus.txt" | to_end head -n 1)"
         return 1
     fi
+    # The session's bus: its node, and its own word that it listens there
+    # (no other bus's log can hold that address).
+    if ! grep -q '^bus$' "$work/runtime.txt" || ! output | to_end grep -a -q "^ipc: listening at unix:path=$runtime/bus\$"; then
+        seen="Voyager reached no bus: the session has none of its own ($runtime holds: $(paste -s -d ' ' "$work/runtime.txt"); a bus's line that it listens there: $(last "^ipc: listening at unix:path=$runtime/")), and the system's (/temporary/bus) did not hear of voyager"
+        return 1
+    fi
     unasked > "$work/unasked.txt"
     grep -a -q "$voyager" "$work/unasked.txt" && return 0
-    if grep -a -q '^ipc: ' "$work/unasked.txt"; then
-        seen="the session's bus did not hear of voyager: $(grep -a '^ipc: ' "$work/unasked.txt" | tail -n 3 | joined)"
-    else
-        seen="Voyager reached no bus: the session has none of its own (no line of one on the serial line; $runtime holds: $(paste -s -d ' ' "$work/runtime.txt")), and the system's (/temporary/bus) did not hear of voyager"
-    fi
+    seen="the session's bus ($runtime/bus) did not hear of voyager: $(grep -a '^ipc: ' "$work/unasked.txt" | tail -n 3 | joined)"
     return 1
 }
 part_stream() {
