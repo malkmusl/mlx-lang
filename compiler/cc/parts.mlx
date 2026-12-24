@@ -1,0 +1,276 @@
+// What the object being made holds, part by part: each variable, constant
+// and function is one, which the linker takes, or leaves out, by itself
+// (relocatable.mlx, `.mlx_parts`).
+//
+// A variable with external linkage is placed because another file may
+// need it; every other one (a static, a string literal, a table, what an
+// inline function or variable of a header brings) when something placed or
+// made refers to it, as C++ has its inline functions made. The parts of
+// the data are thereby the list of the variables whose initial bytes are
+// to be looked at for what they refer to in turn (program.genFunctions).
+const base = @import("./base.mlx")
+const types = @import("./types.mlx")
+const ast = @import("./ast.mlx")
+const state = @import("./state.mlx")
+const program = @import("./program.mlx")
+const cpp = @import("./cpp.mlx")
+const table = @import("./table.mlx")
+const relocatable = @import("../../compiler/selfhost/object/relocatable.mlx")
+
+pub const Part = struct {
+    // Where it is in its section: a function's code is there already, a
+    // variable gets its place at the end (layOut).
+    start: usize
+    length: usize
+    alignment: usize
+    // The function or variable (0: a constant of the code generator's
+    // own, or the unit's init function).
+    object: usize
+    // A variable's or constant's initial bytes (0: zeros), and which
+    // section it goes to: relocatable's DATA, CONSTANT (the program only
+    // reads it) or BSS (all zeros).
+    bytes: usize
+    section: u8
+    // Its symbol in the object being built.
+    symbol: usize
+}
+
+// Parts in the order they were made, which is the order of their places.
+// The code names a variable by its number in `data` (x86.dataAddress), so
+// that which one an address is of is never read from where it points.
+pub const List = struct {
+    parts: usize
+    count: usize
+    capacity: usize
+}
+
+pub var code: List = List.{ .parts = 0, .count = 0, .capacity = 0 }
+pub var data: List = List.{ .parts = 0, .count = 0, .capacity = 0 }
+// The class types that have a mutable or volatile member (hasWritable).
+var writable: table.Table = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+// The thread-local variables placed (each `start` in the TLS image, which
+// the linker takes whole), and the image's size and alignment so far.
+pub var threadLocal: List = List.{ .parts = 0, .count = 0, .capacity = 0 }
+pub var tlsSize: usize = 0
+pub var tlsAlignment: usize = 1
+// By name id: the object a name with external linkage stands for
+// (program.linkNames).
+var definitions: usize = 0
+
+pub fn init() -> void { definitions = base.alloc(base.MAX_NAMES * 8) }
+
+// Forgets the parts and the names of the object made (the next one of a
+// -c run).
+pub fn reset() -> void {
+    code.count = 0
+    data.count = 0
+    threadLocal.count = 0
+    tlsSize = 0
+    tlsAlignment = 1
+    writable = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+    var index: usize = 0
+    while index < base.MAX_NAMES {
+        base.putWord(definitions + index * 8, 0)
+        index += 1
+    }
+}
+
+pub fn definitionOf(name: u32) -> usize { return base.getWord(definitions + @intCast(usize, name) * 8) }
+
+pub fn setDefinition(name: u32, o: usize) -> void { base.putWord(definitions + @intCast(usize, name) * 8, o) }
+
+pub fn at(list: *List, index: usize) -> *Part {
+    unsafe { return @ptrFromInt(*Part, list.*.parts + index * @sizeOf(Part)) }
+}
+
+pub fn add(list: *List, start: usize, length: usize, alignment: usize, object: usize) -> void {
+    if list.*.count == list.*.capacity {
+        const capacity = if list.*.capacity == 0 { 1024 } else { list.*.capacity * 2 }
+        const parts = base.alloc(capacity * @sizeOf(Part))
+        base.copy(parts, list.*.parts, list.*.count * @sizeOf(Part))
+        list.*.parts = parts
+        list.*.capacity = capacity
+    }
+    const part = at(list, list.*.count)
+    part.*.start = start
+    part.*.length = length
+    part.*.alignment = alignment
+    part.*.object = object
+    part.*.bytes = 0
+    part.*.section = relocatable.DATA
+    part.*.symbol = 0
+    list.*.count += 1
+}
+
+// The part of `list` the place `offset` is in: its index, `count` for a
+// place in none.
+pub fn holding(list: *List, offset: usize) -> usize {
+    var low: usize = 0
+    var high = list.*.count
+    while low < high {
+        const middle = (low + high) / 2
+        if at(list, middle).*.start <= offset { low = middle + 1 } else { high = middle }
+    }
+    if low == 0 || offset >= at(list, low - 1).*.start + at(list, low - 1).*.length { return list.*.count }
+    return low - 1
+}
+
+// A constant of the code generator's own, `length` bytes at `bytes` (a
+// long double's, a wide integer's): its number.
+pub fn constant(length: usize, alignment: usize, bytes: usize) -> usize {
+    add(&data, 0, length, alignment, 0)
+    const part = at(&data, data.count - 1)
+    part.*.bytes = bytes
+    part.*.section = relocatable.CONSTANT
+    return data.count - 1
+}
+
+// Whether the variable `o`, a definition, is a part of the data (a
+// thread-local one is in the TLS image).
+pub fn isData(o: usize) -> bool {
+    const obj = ast.obj(o)
+    return obj.*.isDefinition && !obj.*.isFunction && !obj.*.isThreadLocal
+}
+
+// Something placed or made refers to the variable `o`: its definition is
+// placed, when this object has it.
+pub fn use(o: usize) -> void {
+    const d = ast.obj(o).*.definition
+    if d != 0 && !ast.obj(d).*.placed && ast.obj(d).*.isDefinition { place(d) }
+}
+
+// Makes the defined variable `o` a part of the data: `dataOffset` is its
+// number there (a thread-local one's, its place in the TLS image).
+pub fn place(o: usize) -> void {
+    const obj = ast.obj(o)
+    if obj.*.placed { return }
+    obj.*.placed = true
+    var size = types.size(obj.*.ty)
+    // (`int a[];` never completed: one element, C11 6.9.2.)
+    if types.at(obj.*.ty).*.incomplete { size = types.size(types.baseOf(obj.*.ty)) }
+    if size == 0 { size = 1 }
+    var alignment = obj.*.alignment
+    if alignment < 1 { alignment = types.alignOf(obj.*.ty) }
+    if alignment < 1 { alignment = 1 }
+    const length = @intCast(usize, size)
+    const boundary = @intCast(usize, alignment)
+    if obj.*.isThreadLocal {
+        obj.*.dataOffset = (tlsSize + boundary - 1) / boundary * boundary
+        tlsSize = obj.*.dataOffset + length
+        if boundary > tlsAlignment { tlsAlignment = boundary }
+        add(&threadLocal, obj.*.dataOffset, length, boundary, o)
+        return
+    }
+    obj.*.dataOffset = data.count
+    add(&data, 0, length, boundary, o)
+    const part = at(&data, data.count - 1)
+    part.*.bytes = obj.*.initData
+    if isConstant(o) {
+        part.*.section = relocatable.CONSTANT
+    } else if obj.*.relocations == 0 && isZero(obj.*.initData, length) {
+        part.*.section = relocatable.BSS
+    }
+}
+
+fn isZero(bytes: usize, length: usize) -> bool {
+    if bytes == 0 { return true }
+    var index: usize = 0
+    while index < length {
+        if base.get8(bytes + index) != 0 { return false }
+        index += 1
+    }
+    return true
+}
+
+// Whether the program only reads the variable `o`: a literal, a table, a
+// const object whose initial bytes are its value. (Not one with an
+// initializer or a destructor that runs, or with a mutable member.)
+fn isConstant(o: usize) -> bool {
+    const obj = ast.obj(o)
+    if obj.*.isLiteral || obj.*.isTable { return true }
+    if obj.*.runtimeInit || !isConstType(obj.*.ty, obj.*.isReadOnly) { return false }
+    return !program.hasLateInitializer(o) && !cpp.hasDestructor(obj.*.ty)
+}
+
+// Whether nothing of an object of the type may be written: the type, or
+// its elements', is const (or `declared` so).
+fn isConstType(given: usize, declared: bool) -> bool {
+    var ty = given
+    var isConst = declared || types.isConst(ty)
+    while types.kind(ty) == types.ARRAY && !types.isVolatile(ty) {
+        ty = types.baseOf(ty)
+        isConst = isConst || types.isConst(ty)
+    }
+    return isConst && !types.isVolatile(ty) && !hasWritable(ty)
+}
+
+// Whether an object of the class `ty` has a part that is written although
+// the object is const.
+fn hasWritable(ty: usize) -> bool {
+    if types.kind(ty) != types.STRUCT && types.kind(ty) != types.UNION { return false }
+    const known = table.get(&writable, ty)
+    if known != 0 { return known == 2 }
+    var found = false
+    var m = types.at(ty).*.members
+    while m != 0 && !found {
+        var element = types.member(m).*.ty
+        while types.kind(element) == types.ARRAY { element = types.baseOf(element) }
+        found = types.member(m).*.isMutable || types.isVolatile(element) || hasWritable(element)
+        m = types.member(m).*.next
+    }
+    table.set(&writable, ty, if found { 2 } else { 1 })
+    return found
+}
+
+// The bytes of a section of the data (DATA, CONSTANT, BSS: of zeros, none).
+pub const Image = struct {
+    bytes: usize
+    length: usize
+    alignment: usize
+}
+
+// Gives the parts of `section` their places, one after the other.
+pub fn layOut(section: u8) -> Image {
+    var image = Image.{ .bytes = 0, .length = 0, .alignment = 16 }
+    var index: usize = 0
+    while index < data.count {
+        const part = at(&data, index)
+        if part.*.section == section {
+            part.*.start = (image.length + part.*.alignment - 1) / part.*.alignment * part.*.alignment
+            image.length = part.*.start + part.*.length
+            if part.*.alignment > image.alignment { image.alignment = part.*.alignment }
+        }
+        index += 1
+    }
+    if section == relocatable.BSS { return image }
+    image.length = (image.length + 7) / 8 * 8
+    image.bytes = base.alloc(image.length + 8)
+    index = 0
+    while index < data.count {
+        const part = at(&data, index)
+        if part.*.section == section && part.*.bytes != 0 { base.copy(image.bytes + part.*.start, part.*.bytes, part.*.length) }
+        index += 1
+    }
+    return image
+}
+
+// Refuses a defined variable of a type never completed (an array's is one
+// element then).
+pub fn checkComplete(o: usize) -> void {
+    const obj = ast.obj(o)
+    if types.at(obj.*.ty).*.incomplete && types.kind(obj.*.ty) != types.ARRAY {
+        base.errorAt(if obj.*.file != 0 { obj.*.file } else { state.file() }, 0, base.join("a variable has an incomplete type: ", base.nameOf(if obj.*.linkName != 0 { obj.*.linkName } else { obj.*.name })))
+    }
+}
+
+// --- prefix snapshot state (tools/cc_snapshot_state.py writes this) ---
+pub fn keepState() -> void {
+    base.keepState(@intFromPtr(&code), @sizeOf(@typeOf(code)))
+    base.keepState(@intFromPtr(&data), @sizeOf(@typeOf(data)))
+    base.keepState(@intFromPtr(&writable), @sizeOf(@typeOf(writable)))
+    base.keepState(@intFromPtr(&threadLocal), @sizeOf(@typeOf(threadLocal)))
+    base.keepState(@intFromPtr(&tlsSize), @sizeOf(@typeOf(tlsSize)))
+    base.keepState(@intFromPtr(&tlsAlignment), @sizeOf(@typeOf(tlsAlignment)))
+    base.keepState(@intFromPtr(&definitions), @sizeOf(@typeOf(definitions)))
+}
+// --- end of prefix snapshot state ---

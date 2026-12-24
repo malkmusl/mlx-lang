@@ -29,10 +29,10 @@ const encoder = @import("../../compiler/selfhost/backend/x86_64/encoder.mlx")
 const heap = @import("std.heap")
 const source = @import("../../compiler/selfhost/source.mlx")
 const relocatable = @import("../../compiler/selfhost/object/relocatable.mlx")
-const unit = @import("../../compiler/selfhost/object/unit.mlx")
 const std = @import("std")
 const vector_module = @import("../../std/bootstrap/vector.mlx")
 const table = @import("./table.mlx")
+const parts = @import("./parts.mlx")
 const cpp = @import("./cpp.mlx")
 const assembler = @import("./asm.mlx")
 
@@ -43,8 +43,8 @@ var unitCount: usize = 0
 // Long double globals whose initializers are computed at start: cells
 // of (variable, offset, expression, next).
 var lateInitializers: usize = 0
-// By name id: the object a name with external linkage stands for.
-var definitions: usize = 0
+// (A literal's symbol has the empty name.)
+var noName: usize = 0
 var initName: u32 = 0
 // The libraries the program needs (DT_NEEDED): NUL-ended names' addresses.
 var libraries: usize = 0 // (per run)
@@ -59,21 +59,19 @@ var interpreter: usize = 0 // (per run)
 // words' addresses.
 var linkerOptions: usize = 0 // (per run)
 var linkerOptionCount: usize = 0 // (per run)
-// The unit's thread-local variables laid out (.tdata): its size and
-// alignment so far.
-var tlsSize: usize = 0
-var tlsAlignment: usize = 1
 // The units' top-level asm statements (`asm("...");` outside functions):
 // cells of the text's address and length, the unit's number, the next,
 // in order; and the text each unit's assembled to (cells of its offset
-// in the code, its relocations, its symbols, the next).
+// in the code, its relocations, its symbols, the next, its bytes and
+// their number, its alignment).
 var topLevelAsm: usize = 0
 var topLevelAsmTail: usize = 0
 var assembledAsm: usize = 0
 
 pub fn init() -> void {
     units = base.alloc(MAX_UNITS * 8)
-    definitions = base.alloc(base.MAX_NAMES * 8)
+    parts.init()
+    noName = base.keep("")
     initName = base.intern("__mlxcc_init_unit")
 }
 
@@ -105,17 +103,11 @@ pub fn resetUnits() -> void {
     globalInits = 0
     globalInitsTail = 0
     earlierInitsTail = 0
-    tlsSize = 0
-    tlsAlignment = 1
     topLevelAsm = 0
     topLevelAsmTail = 0
     assembledAsm = 0
     x86.tlsReferences = 0
-    var index: usize = 0
-    while index < base.MAX_NAMES {
-        base.putWord(definitions + index * 8, 0)
-        index += 1
-    }
+    parts.reset()
 }
 
 fn addNeeded(soname: []const u8) -> void {
@@ -282,10 +274,9 @@ pub fn addTopLevelAsm(text: []const u8) -> void {
 }
 
 // Each unit's top-level asm statements, one text, assembled (asm.mlx's
-// assembleFile) after the functions' code, at its alignment (padded with
-// int3): the largest alignment asked.
-fn assembleTopLevel() -> usize {
-    var largest: usize = 16
+// assembleFile), before the functions' code is made: what the assembly
+// refers to by name is made and placed.
+fn assembleTopLevel() -> void {
     var unit: usize = 0
     var last: usize = 0
     while unit < unitCount {
@@ -297,30 +288,88 @@ fn assembleTopLevel() -> usize {
         }
         if text.length > 0 {
             if !assembler.assembleFile(text) { base.fatal(base.join("top-level assembly: ", assembler.problem())) }
-            const boundary = if assembler.alignment > 16 { assembler.alignment } else { 16 }
-            if boundary > largest { largest = boundary }
-            while x86.position() % boundary != 0 { x86.byte(204) }
-            const cell = base.alloc(32)
-            base.putWord(cell, x86.position())
+            const kept = base.alloc(assembler.codeLength)
+            base.copy(kept, assembler.code, assembler.codeLength)
+            const cell = base.alloc(56)
             base.putWord(cell + 8, assembler.relocations)
             base.putWord(cell + 16, assembler.fileSymbols)
             base.putWord(cell + 24, 0)
+            base.putWord(cell + 32, kept)
+            base.putWord(cell + 40, assembler.codeLength)
+            base.putWord(cell + 48, if assembler.alignment > 16 { assembler.alignment } else { 16 })
             if last == 0 { assembledAsm = cell } else { base.putWord(last + 24, cell) }
             last = cell
-            var b: usize = 0
-            while b < assembler.codeLength {
-                x86.byte(base.get8(assembler.code + b))
-                b += 1
+            var r = assembler.relocations
+            while r != 0 {
+                if base.getWord(r + 24) != 0 { useStatic(unit, base.find(base.bytes(base.getWord(r + 16), base.getWord(r + 24)))) }
+                r = base.getWord(r + 40)
             }
         }
         unit += 1
     }
+}
+
+// Top-level assembly of the unit `unit` refers to the name `name` (0: no
+// name the unit has): the function or variable of that name is made.
+fn useStatic(unit: usize, name: u32) -> void {
+    if name == 0 { return }
+    if parts.definitionOf(name) != 0 {
+        gen.noteNameUsed(name)
+        return
+    }
+    if table.get(&staticNames, 0) != unit + 1 {
+        // (The unit's statics by name: LLInt's assembly refers to
+        // thousands of names.)
+        staticNames = table.make(1024)
+        table.set(&staticNames, 0, unit + 1)
+        var o = base.getWord(units + unit * 8)
+        while o != 0 {
+            const obj = ast.obj(o)
+            if obj.*.isStatic && obj.*.isDefinition && obj.*.name != 0 { table.set(&staticNames, @intCast(usize, gen.linkNameOf(o)), o) }
+            o = obj.*.next
+        }
+    }
+    const o = table.get(&staticNames, @intCast(usize, name))
+    if o != 0 { gen.noteUsed(o) }
+}
+var staticNames: table.Table = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+
+// The assembled text after the functions' code, at its alignment (padded
+// with int3): the largest alignment asked.
+fn placeAssembled() -> usize {
+    var largest: usize = 16
+    var cell = assembledAsm
+    while cell != 0 {
+        const boundary = base.getWord(cell + 48)
+        if boundary > largest { largest = boundary }
+        while x86.position() % boundary != 0 { x86.byte(204) }
+        base.putWord(cell, x86.position())
+        const bytes = base.getWord(cell + 32)
+        const length = base.getWord(cell + 40)
+        var b: usize = 0
+        while b < length {
+            x86.byte(base.get8(bytes + b))
+            b += 1
+        }
+        cell = base.getWord(cell + 24)
+    }
     return largest
 }
+
+// By name id: the first of the object's symbols of that name, a static's
+// or an assembly label's too, plus one (for top-level assembly).
+var anySymbols: table.Table = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
 
 // The symbols top-level assembly defines (before the code's references
 // to them are resolved).
 fn addAsmSymbols(object: *relocatable.Object, text: usize) -> void {
+    anySymbols = table.make(relocatable.symbolCount(object) * 2)
+    var index: usize = 0
+    while index < relocatable.symbolCount(object) {
+        const symbol = relocatable.symbolAt(object, index)
+        if symbol.*.nameLength > 0 { noteAsmName(base.intern(symbol.*.namePointer[0..symbol.*.nameLength]), index) }
+        index += 1
+    }
     var cell = assembledAsm
     while cell != 0 {
         const at = base.getWord(cell)
@@ -330,16 +379,24 @@ fn addAsmSymbols(object: *relocatable.Object, text: usize) -> void {
             const kind = base.getWord(s + 32)
             const objectBinding = if binding == 2 { relocatable.WEAK } else if binding == 1 { relocatable.GLOBAL } else { relocatable.LOCAL }
             const objectKind = if kind == assembler.TYPE_FUNC { relocatable.FUNC } else if kind == assembler.TYPE_OBJECT { relocatable.OBJECT } else { relocatable.NOTYPE }
-            const ignored = relocatable.addSymbol(object, base.pointer(base.getWord(s)), base.getWord(s + 8), objectBinding, objectKind, text, at + base.getWord(s + 16), base.getWord(s + 40))
+            const added = relocatable.addSymbol(object, base.pointer(base.getWord(s)), base.getWord(s + 8), objectBinding, objectKind, text, at + base.getWord(s + 16), base.getWord(s + 40))
+            const name = base.intern(base.bytes(base.getWord(s), base.getWord(s + 8)))
+            noteAsmName(name, added)
+            if objectBinding != relocatable.LOCAL && table.get(&symbols, @intCast(usize, name)) == 0 { table.set(&symbols, @intCast(usize, name), added + 1) }
             s = base.getWord(s + 48)
         }
         cell = base.getWord(cell + 24)
     }
 }
 
+fn noteAsmName(name: u32, symbol: usize) -> void {
+    if table.get(&anySymbols, @intCast(usize, name)) == 0 { table.set(&anySymbols, @intCast(usize, name), symbol + 1) }
+}
+
 // The relocations of top-level assembly: to its own text, to its
 // symbols, to the names it needs.
-fn addAsmRelocations(object: *relocatable.Object, text: usize, textSymbol: usize) -> void {
+fn addAsmRelocations(object: *relocatable.Object, text: usize) -> void {
+    const textSymbol = relocatable.addSymbol(object, base.pointer(base.keep("")), 0, relocatable.LOCAL, relocatable.SECTION, text, 0, 0)
     var cell = assembledAsm
     while cell != 0 {
         const at = base.getWord(cell)
@@ -351,8 +408,9 @@ fn addAsmRelocations(object: *relocatable.Object, text: usize, textSymbol: usize
             if nameLength == 0 {
                 addend += @intCast(i64, at)
             } else {
-                const found = relocatable.findSymbol(object, base.pointer(base.getWord(r + 16)), nameLength)
-                symbol = if found != relocatable.NONE { found } else { undefinedSymbol(object, base.intern(base.bytes(base.getWord(r + 16), nameLength))) }
+                const name = base.intern(base.bytes(base.getWord(r + 16), nameLength))
+                const found = table.get(&anySymbols, @intCast(usize, name))
+                symbol = if found != 0 { found - 1 } else { symbolNamed(object, name) }
             }
             relocatable.addRelocation(object, text, at + base.getWord(r), @intCast(u8, base.getWord(r + 8)), symbol, addend)
             r = base.getWord(r + 40)
@@ -366,10 +424,6 @@ pub fn addUnit(globals: usize) -> void {
     base.putWord(units + unitCount * 8, globals)
     unitCount += 1
 }
-
-fn definitionOf(name: u32) -> usize { return base.getWord(definitions + @intCast(usize, name) * 8) }
-
-fn setDefinition(name: u32, o: usize) -> void { base.putWord(definitions + @intCast(usize, name) * 8, o) }
 
 fn isInitialized(o: usize) -> bool {
     return ast.obj(o).*.initData != 0 && !ast.obj(o).*.isTentative
@@ -385,13 +439,13 @@ fn linkNames() -> void {
             if !obj.*.isStatic && obj.*.name != 0 && obj.*.isDefinition {
                 // By the name the linker knows: a C++ overload is its own.
                 const key = gen.linkNameOf(o)
-                const known = definitionOf(key)
+                const known = parts.definitionOf(key)
                 if known == 0 {
-                    setDefinition(key, o)
+                    parts.setDefinition(key, o)
                 } else if known != o && (obj.*.isWeak || ast.obj(known).*.isWeak) {
                     // A weak definition (an inline function, a vtable) in
                     // several files: one of them, a strong one first.
-                    if ast.obj(known).*.isWeak && !obj.*.isWeak { setDefinition(key, o) }
+                    if ast.obj(known).*.isWeak && !obj.*.isWeak { parts.setDefinition(key, o) }
                 } else if known != o {
                     if obj.*.isFunction != ast.obj(known).*.isFunction {
                         base.fatal(base.join("a function and a variable share the name ", base.nameOf(obj.*.name)))
@@ -402,7 +456,7 @@ fn linkNames() -> void {
                     // An initialized definition wins over tentative ones; of
                     // tentative ones the larger.
                     if isInitialized(o) || (!isInitialized(known) && types.size(obj.*.ty) > types.size(ast.obj(known).*.ty)) {
-                        setDefinition(key, o)
+                        parts.setDefinition(key, o)
                     }
                 }
             }
@@ -423,7 +477,7 @@ fn linkNames() -> void {
                     obj.*.symbol = base.intern(unique)
                 }
             } else {
-                obj.*.definition = definitionOf(gen.linkNameOf(o))
+                obj.*.definition = parts.definitionOf(gen.linkNameOf(o))
             }
             o = obj.*.next
         }
@@ -431,16 +485,21 @@ fn linkNames() -> void {
     }
 }
 
-// Places every defined variable in the data area (the vtables and VTTs
-// later, those the object refers to: genFunctions).
+// Places the variables another file may need, whatever here refers to
+// them: those with external linkage, and what the program says to keep
+// (Obj.isKept). The inline ones of a header (weak), the statics, the
+// literals and the tables are placed when something refers to them
+// (parts.use).
 fn placeData() -> void {
     var unit: usize = 0
     while unit < unitCount {
         var o = base.getWord(units + unit * 8)
         while o != 0 {
             const obj = ast.obj(o)
-            if !obj.*.isFunction && obj.*.isDefinition && obj.*.definition == o && !obj.*.placed && !obj.*.isTable {
-                placeVariable(o)
+            if !obj.*.isFunction && obj.*.isDefinition && obj.*.definition == o {
+                parts.checkComplete(o)
+                const isExternal = !obj.*.isStatic && !obj.*.isWeak && !obj.*.isTable && obj.*.name != 0
+                if isExternal || obj.*.isKept || (obj.*.isWeak && obj.*.isApart) { parts.place(o) }
             }
             o = obj.*.next
         }
@@ -448,45 +507,12 @@ fn placeData() -> void {
     }
 }
 
-// Places the defined variable O in the data area (or the TLS image).
-fn placeVariable(o: usize) -> void {
-    const obj = ast.obj(o)
-    var size = types.size(obj.*.ty)
-    if types.at(obj.*.ty).*.incomplete {
-        // `int a[];` never completed: one element (C11 6.9.2).
-        if types.kind(obj.*.ty) != types.ARRAY { base.errorAt(if obj.*.file != 0 { obj.*.file } else { state.file() }, 0, base.join("a variable has an incomplete type: ", base.nameOf(if obj.*.linkName != 0 { obj.*.linkName } else { obj.*.name }))) }
-        size = types.size(types.baseOf(obj.*.ty))
-    }
-    if size == 0 { size = 1 }
-    var alignment = obj.*.alignment
-    if alignment < 1 { alignment = types.alignOf(obj.*.ty) }
-    if alignment < 1 { alignment = 1 }
-    const count: usize = if obj.*.initData != 0 { @intCast(usize, size) } else { 0 }
-    if obj.*.isThreadLocal {
-        // In the TLS image, not the data area.
-        const a = @intCast(usize, alignment)
-        obj.*.dataOffset = (tlsSize + a - 1) / a * a
-        tlsSize = obj.*.dataOffset + @intCast(usize, size)
-        if a > tlsAlignment { tlsAlignment = a }
-        obj.*.placed = true
-        return
-    }
-    if @intCast(usize, alignment) > sectionAlignment { sectionAlignment = @intCast(usize, alignment) }
-    obj.*.dataOffset = x86.reserveInSection(@intCast(usize, size), @intCast(usize, alignment), obj.*.initData, count, DATA_START)
-    obj.*.placed = true
-}
-
-// What the placed variable O's initial bytes hold the addresses of:
-// the functions reached, the vtables and VTTs used.
+// What the initial bytes of the placed variable O hold the addresses of
+// is made and placed.
 fn reachFromData(o: usize) -> void {
     var r = ast.obj(o).*.relocations
     while r != 0 {
-        const t = ast.relocation(r).*.target
-        if ast.obj(t).*.isFunction {
-            gen.noteFunctionUsed(t)
-        } else if ast.obj(t).*.isTable {
-            gen.noteTableUsed(t)
-        }
+        gen.noteUsed(ast.relocation(r).*.target)
         r = ast.relocation(r).*.next
     }
 }
@@ -496,6 +522,7 @@ fn reachFromData(o: usize) -> void {
 // linker calls it from __mlxcc_init). False when there are none.
 fn genUnitInit() -> bool {
     if lateInitializers == 0 && globalInits == 0 { return false }
+    const start = x86.position()
     x86.defineSymbol(base.nameAddress(initName), base.nameOf(initName).length)
     // A frame for the temporaries of the initializers computed here.
     var bottom: i64 = 0
@@ -515,7 +542,10 @@ fn genUnitInit() -> bool {
         const offset = @bitCast(i64, base.getWord(cell + 8))
         const expression = base.getWord(cell + 16)
         gen.genExpression(expression)
-        x86.dataAddress(x86.RDI, ast.obj(variable).*.dataOffset + @intCast(usize, offset))
+        // (The variable's own address, then the place in it: the reference
+        // is to the variable, whatever the offset.)
+        gen.globalAddress(x86.RDI, variable)
+        if offset != 0 { x86.immediate(0, x86.RDI, offset) }
         const ty = ast.typeOf(expression)
         if types.isWide(ty) {
             gen.copyBytes(types.size(ty))
@@ -532,6 +562,7 @@ fn genUnitInit() -> bool {
         cell = base.getWord(cell + 8)
     }
     x86.epilogue()
+    parts.add(&parts.code, start, x86.position() - start, 16, 0)
     return true
 }
 
@@ -549,43 +580,39 @@ fn genFunctions() -> void {
         }
         unit += 1
     }
-    // What the variables placed hold the addresses of is reached.
-    unit = 0
-    while unit < unitCount {
-        var o = base.getWord(units + unit * 8)
-        while o != 0 {
-            if ast.obj(o).*.placed && ast.obj(o).*.definition == o { reachFromData(o) }
-            o = ast.obj(o).*.next
-        }
-        unit += 1
-    }
     // The functions with external linkage are made, and what the code made
-    // refers to (gen.noteFunctionUsed, noteTableUsed), again while it
-    // refers to functions not made or tables not placed yet: static and
-    // inline (weak) functions only when reached so, as C++ has the inline
-    // functions of headers made only where they are used (an inline
-    // function only named by another one never made is left out).
+    // and the variables placed refer to (gen.noteFunctionUsed, parts.use),
+    // again while that refers to functions not made or variables not
+    // looked at yet: static and inline (weak) functions only when reached
+    // so, as C++ has the inline functions of headers made only where they
+    // are used (an inline function only named by another one never made is
+    // left out).
+    var looked: usize = 0
     gen.lateFunctions = true
     while gen.lateFunctions {
         gen.lateFunctions = false
+        while looked < parts.data.count {
+            const placed = parts.at(&parts.data, looked).*.object
+            if placed != 0 { reachFromData(placed) }
+            looked += 1
+        }
         unit = 0
         while unit < unitCount {
             var o = base.getWord(units + unit * 8)
             while o != 0 {
                 const obj = ast.obj(o)
-                if obj.*.isFunction && obj.*.isDefinition && obj.*.definition == o && !obj.*.generated {
-                    if (!obj.*.isStatic && !obj.*.isWeak) || obj.*.reached {
-                        obj.*.generated = true
-                        if obj.*.entryOf != 0 { genstmt.genEntry(o) } else { genstmt.genFunction(o) }
-                    }
-                } else if obj.*.isTable && obj.*.isDefinition && obj.*.definition == o && !obj.*.placed && obj.*.reached {
-                    placeVariable(o)
-                    reachFromData(o)
+                if obj.*.isFunction && obj.*.isDefinition && obj.*.definition == o && !obj.*.generated && ((!obj.*.isStatic && !obj.*.isWeak) || obj.*.reached || obj.*.isKept) {
+                    obj.*.generated = true
+                    // (At 16, after what pads the function before.)
+                    const start = (x86.position() + 15) / 16 * 16
+                    if obj.*.entryOf != 0 { genstmt.genEntry(o) } else { genstmt.genFunction(o) }
+                    parts.add(&parts.code, start, x86.position() - start, 16, o)
                 }
                 o = obj.*.next
             }
             unit += 1
         }
+        if looked < parts.data.count { gen.lateFunctions = true }
     }
     if base.stats { showOwners() }
 }
@@ -706,28 +733,215 @@ fn showOwners() -> void {
 // ---------------------------------------------------------------------------
 // The object
 
-// The largest alignment of the data (`alignas(16384)`): the data
-// section's own.
-var sectionAlignment: usize = 16
-
-// The data area's first DATA_SIZE bytes are the Mlx runtime's words,
-// unused by C: the object's .data starts after them.
-const DATA_START: usize = encoder.DATA_SIZE
-
 fn bindingOf(obj: *ast.Obj) -> u8 {
     if obj.*.isStatic { return relocatable.LOCAL }
     if obj.*.isWeak { return relocatable.WEAK }
     return relocatable.GLOBAL
 }
 
-// The index of the undefined symbol `name` in the object, added on
-// first use.
-fn undefinedSymbol(object: *relocatable.Object, name: u32) -> usize {
+// By name id: the object's symbol of that name another file can see or
+// define (its index plus one).
+var symbols: table.Table = table.Table.{ .slots = 0, .capacity = 0, .count = 0 }
+
+// The index of the object's symbol `name`: its own definition's, or an
+// undefined one, added on first use.
+fn symbolNamed(object: *relocatable.Object, name: u32) -> usize {
+    const known = table.get(&symbols, @intCast(usize, name))
+    if known != 0 { return known - 1 }
     const text = base.nameOf(name)
-    const found = relocatable.findSymbol(object, base.pointer(base.nameAddress(name)), text.length)
-    // (Or defined here with a name the linker sees: a weak variable.)
-    if found != relocatable.NONE && (relocatable.symbolAt(object, found).*.section == relocatable.NONE || relocatable.symbolAt(object, found).*.binding != relocatable.LOCAL) { return found }
-    return relocatable.addSymbol(object, base.pointer(base.nameAddress(name)), text.length, relocatable.GLOBAL, relocatable.NOTYPE, relocatable.NONE, 0, 0)
+    const added = relocatable.addSymbol(object, base.pointer(base.nameAddress(name)), text.length, relocatable.GLOBAL, relocatable.NOTYPE, relocatable.NONE, 0, 0)
+    table.set(&symbols, @intCast(usize, name), added + 1)
+    return added
+}
+
+// The symbol of the part `part` in the section `section`: the function's
+// or variable's (a static's local, a literal's and a constant's
+// nameless), or the unit's init function's.
+fn addPart(object: *relocatable.Object, part: *parts.Part, section: usize, kind: u8) -> void {
+    const o = part.*.object
+    var name = if o == 0 && kind == relocatable.FUNC { initName } else { 0 }
+    var binding = relocatable.LOCAL
+    if o != 0 && ast.obj(o).*.name != 0 {
+        // By the name the linker knows (C++: the mangled one).
+        name = gen.linkNameOf(o)
+        binding = bindingOf(ast.obj(o))
+    }
+    const text = if name != 0 { base.nameOf(name) } else { "" }
+    const address = base.pointer(if name != 0 { base.nameAddress(name) } else { noName })
+    if kind == relocatable.TLS {
+        part.*.symbol = relocatable.addSymbol(object, address, text.length, binding, kind, section, part.*.start, part.*.length)
+    } else {
+        const literal = kind == relocatable.OBJECT && (o == 0 || ast.obj(o).*.isLiteral)
+        part.*.symbol = relocatable.addPart(object, address, text.length, binding, kind, section, part.*.start, part.*.length, part.*.alignment, literal)
+    }
+    if o != 0 {
+        ast.obj(o).*.objectSymbol = part.*.symbol + 1
+        if ast.obj(o).*.isUsed && object.*.divided { relocatable.keep(object, part.*.symbol) }
+    }
+    if binding != relocatable.LOCAL { table.set(&symbols, @intCast(usize, name), part.*.symbol + 1) }
+}
+
+// The object's sections.
+const Sections = struct {
+    text: usize
+    data: usize
+    constants: usize
+    zeros: usize
+    tdata: usize
+}
+
+fn sectionOf(part: *parts.Part, sections: *Sections) -> usize {
+    if part.*.section == relocatable.CONSTANT { return sections.*.constants }
+    return if part.*.section == relocatable.BSS { sections.*.zeros } else { sections.*.data }
+}
+
+// Lays out the parts of the data that go to a section of the kind `kind`
+// and adds that (NONE without any, but for .data).
+fn addData(object: *relocatable.Object, kind: u8) -> usize {
+    const image = parts.layOut(kind)
+    if image.length == 0 && kind != relocatable.DATA { return relocatable.NONE }
+    return relocatable.addSection(object, kind, base.pointer(image.bytes), image.length, image.alignment)
+}
+
+// The symbols of every part made: of the functions and the unit's init
+// function, the variables and constants, the thread-local variables.
+fn addParts(object: *relocatable.Object, sections: *Sections) -> void {
+    symbols = table.make((parts.code.count + parts.data.count) * 2)
+    var index: usize = 0
+    while index < parts.code.count {
+        const part = parts.at(&parts.code, index)
+        addPart(object, part, sections.*.text, relocatable.FUNC)
+        if part.*.object != 0 && ast.obj(part.*.object).*.name != 0 { addLocation(object, sections.*.text, part.*.start, ast.obj(part.*.object).*.token) }
+        index += 1
+    }
+    index = 0
+    while index < parts.data.count {
+        const part = parts.at(&parts.data, index)
+        addPart(object, part, sectionOf(part, sections), relocatable.OBJECT)
+        index += 1
+    }
+    index = 0
+    while index < parts.threadLocal.count {
+        addPart(object, parts.at(&parts.threadLocal, index), sections.*.tdata, relocatable.TLS)
+        index += 1
+    }
+}
+
+// The initial bytes of each thread's variables.
+fn threadImage() -> usize {
+    const image = base.alloc(parts.tlsSize)
+    var index: usize = 0
+    while index < parts.threadLocal.count {
+        const part = parts.at(&parts.threadLocal, index)
+        const obj = ast.obj(part.*.object)
+        if obj.*.initData != 0 {
+            if obj.*.relocations != 0 { base.errorAt(if obj.*.file != 0 { obj.*.file } else { state.file() }, 0, "a thread-local variable initialized with an address") }
+            base.copy(image + part.*.start, obj.*.initData, part.*.length)
+        }
+        index += 1
+    }
+    return image
+}
+
+// The part of the code the place `offset` is in, looked for from the one
+// of the number `near`, where most are. (A label after the last
+// instruction, where nothing gets to, is still its function's; so is
+// everything in top-level assembly, which is in no part.)
+fn codePartOf(offset: usize, near: usize) -> usize {
+    if near < parts.code.count {
+        const part = parts.at(&parts.code, near)
+        if offset >= part.*.start && offset < part.*.start + part.*.length { return near }
+    }
+    const found = parts.holding(&parts.code, offset)
+    if found == parts.code.count && offset > 0 { return parts.holding(&parts.code, offset - 1) }
+    return found
+}
+
+// The references of the code: one within its part is resolved, any other
+// is a relocation by the symbol of the part it is to, or of the name
+// another object defines.
+fn addCodeRelocations(object: *relocatable.Object, text: usize) -> void {
+    const enc = x86.enc()
+    // (Every label's and function's place is looked up: by hash.)
+    const indexed = encoder.indexSymbols(enc)
+    var from: usize = 0
+    var index: usize = 0
+    while index < encoder.fixupCount(enc) {
+        var fixup: *encoder.Fixup = undefined
+        unsafe { fixup = @ptrCast(*encoder.Fixup, vector_at(enc.*.fixups, index)) }
+        index += 1
+        const kind = fixup.*.kind
+        const place = fixup.*.patchOffset
+        from = codePartOf(place, from)
+        if kind == encoder.FixupKind.data_rel32 {
+            relocatable.addRelocation(object, text, place, relocatable.R_PC32, parts.at(&parts.data, fixup.*.targetHash).*.symbol, -4)
+            continue
+        }
+        if kind != encoder.FixupKind.call_rel32 && kind != encoder.FixupKind.jmp_rel32 && kind != encoder.FixupKind.lea_rip_rel32 { base.fatal("internal error: a GOT reference in the object") }
+        const relocation = if kind == encoder.FixupKind.lea_rip_rel32 { relocatable.R_PC32 } else { relocatable.R_PLT32 }
+        const found = encoder.findSymbol(enc, fixup.*.targetPointer, fixup.*.targetLength)
+        if !found.0 {
+            relocatable.addRelocation(object, text, place, relocation, symbolNamed(object, base.intern(fixup.*.targetPointer[0..fixup.*.targetLength])), -4)
+            continue
+        }
+        const to = codePartOf(found.1, from)
+        if to == from {
+            encoder.patch32(enc, place, @intCast(i32, @intCast(i64, found.1) - @intCast(i64, place + 4)))
+        } else {
+            const part = parts.at(&parts.code, to)
+            relocatable.addRelocation(object, text, place, relocation, part.*.symbol, @intCast(i64, found.1 - part.*.start) - 4)
+        }
+    }
+}
+
+// The thread-local references: offsets from the thread pointer.
+fn addThreadRelocations(object: *relocatable.Object, text: usize) -> void {
+    var reference = x86.tlsReferences
+    while reference != 0 {
+        const variable = base.getWord(reference + 8)
+        const d = ast.obj(variable).*.definition
+        var symbol: usize = 0
+        if d != 0 && ast.obj(d).*.objectSymbol != 0 {
+            symbol = ast.obj(d).*.objectSymbol - 1
+        } else {
+            symbol = symbolNamed(object, gen.linkNameOf(variable))
+            relocatable.symbolAt(object, symbol).*.kind = relocatable.TLS
+        }
+        relocatable.addRelocation(object, text, base.getWord(reference), relocatable.R_TPOFF32, symbol, 0)
+        reference = base.getWord(reference + 16)
+    }
+}
+
+// The addresses the variables placed hold.
+fn addDataRelocations(object: *relocatable.Object, sections: *Sections) -> void {
+    var index: usize = 0
+    while index < parts.data.count {
+        const part = parts.at(&parts.data, index)
+        var r = if part.*.object != 0 { ast.obj(part.*.object).*.relocations } else { 0 }
+        while r != 0 {
+            const rel = ast.relocation(r)
+            const t = ast.obj(rel.*.target)
+            const d = t.*.definition
+            var symbol: usize = relocatable.NONE
+            var addend = rel.*.addend
+            if t.*.labelAddress != 0 {
+                // `&&label`: the place in the function that has it.
+                const name = x86.label(ast.node(t.*.labelAddress).*.label)
+                const found = encoder.findSymbol(x86.enc(), base.pointer(name.0), name.1)
+                const to = if found.0 { codePartOf(found.1, 0) } else { parts.code.count }
+                if to == parts.code.count { base.fatal("internal error: a label's address outside the code") }
+                symbol = parts.at(&parts.code, to).*.symbol
+                addend += @intCast(i64, found.1 - parts.at(&parts.code, to).*.start)
+            } else if d != 0 && ast.obj(d).*.objectSymbol != 0 {
+                symbol = ast.obj(d).*.objectSymbol - 1
+            } else {
+                symbol = symbolNamed(object, gen.linkNameOf(rel.*.target))
+            }
+            relocatable.addRelocation(object, sectionOf(part, sections), part.*.start + @intCast(usize, rel.*.offset), relocatable.R_64, symbol, addend)
+            r = rel.*.next
+        }
+        index += 1
+    }
 }
 
 fn newObject() -> *relocatable.Object {
@@ -739,165 +953,36 @@ fn newObject() -> *relocatable.Object {
 }
 
 // Generates the units' code and data and describes them as a
-// relocatable object: the symbols of the functions and variables
-// defined (static ones local), of the names needed (undefined), the
-// references of the code to those names and to the data, the addresses
-// the data holds, and the unit's init function.
+// relocatable object, one the linker may take apart (relocatable.mlx's
+// top): the symbols of the functions and variables made, of the names
+// needed (undefined), the references of the code and of the data to
+// them, and the unit's init function.
 pub fn buildObject() -> *relocatable.Object {
     linkNames()
+    assembleTopLevel()
     placeData()
     const has_init = genUnitInit()
     genFunctions()
-    const textAlignment = assembleTopLevel()
+    const textAlignment = placeAssembled()
     const enc = x86.enc()
-    // (Every function's symbol is looked up below: by hash.)
-    const indexed = encoder.indexSymbols(enc)
     const object = newObject()
+    // (Not one with file-level assembly: what is where in that, only its
+    // author knows.)
+    if assembledAsm == 0 { relocatable.divide(object) }
     const text = relocatable.addSection(object, relocatable.TEXT, base.pointer(@intFromPtr(enc.*.buf.*.items)), encoder.pos(enc), textAlignment)
-    // The data area's image, less the runtime's words.
-    const area = encoder.dataSize(enc)
-    const image = base.alloc(area + 8)
-    var image_bytes: [*]u8 = undefined
-    unsafe { image_bytes = @ptrFromInt([*]u8, image) }
-    encoder.fillData(enc, image_bytes)
-    const data = relocatable.addSection(object, relocatable.DATA, base.pointer(image + DATA_START), area - DATA_START, if sectionAlignment > 16 { sectionAlignment } else { 16 })
-    const data_symbol = relocatable.addSymbol(object, base.pointer(base.keep("")), 0, relocatable.LOCAL, relocatable.SECTION, data, 0, 0)
-    const text_symbol = relocatable.addSymbol(object, base.pointer(base.keep("")), 0, relocatable.LOCAL, relocatable.SECTION, text, 0, 0)
-    // The thread-local variables' initial bytes.
-    var tdata: usize = relocatable.NONE
-    var tdata_symbol: usize = relocatable.NONE
-    if tlsSize > 0 {
-        const tls_image = base.alloc(tlsSize)
-        var unit_index: usize = 0
-        while unit_index < unitCount {
-            var v = base.getWord(units + unit_index * 8)
-            while v != 0 {
-                const obj = ast.obj(v)
-                if obj.*.isThreadLocal && obj.*.placed && obj.*.definition == v && obj.*.initData != 0 {
-                    if obj.*.relocations != 0 { base.errorAt(if obj.*.file != 0 { obj.*.file } else { state.file() }, 0, "a thread-local variable initialized with an address") }
-                    base.copy(tls_image + obj.*.dataOffset, obj.*.initData, @intCast(usize, types.size(obj.*.ty)))
-                }
-                v = obj.*.next
-            }
-            unit_index += 1
-        }
-        tdata = relocatable.addSection(object, relocatable.TDATA, base.pointer(tls_image), tlsSize, tlsAlignment)
-        tdata_symbol = relocatable.addSymbol(object, base.pointer(base.keep("")), 0, relocatable.LOCAL, relocatable.SECTION, tdata, 0, 0)
-    }
-    // The functions and variables defined.
-    var unit: usize = 0
-    while unit < unitCount {
-        var o = base.getWord(units + unit * 8)
-        while o != 0 {
-            const obj = ast.obj(o)
-            obj.*.objectSymbol = 0
-            if obj.*.isDefinition && obj.*.definition == o && obj.*.name != 0 {
-                // By the name the linker knows (C++: the mangled one).
-                const link_name = gen.linkNameOf(o)
-                const name = base.nameOf(link_name)
-                if obj.*.isFunction {
-                    const found = encoder.findSymbol(enc, base.pointer(base.nameAddress(obj.*.symbol)), base.nameOf(obj.*.symbol).length)
-                    if found.0 {
-                        obj.*.objectSymbol = 1 + relocatable.addSymbol(object, base.pointer(base.nameAddress(link_name)), name.length, bindingOf(obj), relocatable.FUNC, text, found.1, 0)
-                        addLocation(object, text, found.1, obj.*.token)
-                    }
-                } else if obj.*.placed && obj.*.isThreadLocal {
-                    obj.*.objectSymbol = 1 + relocatable.addSymbol(object, base.pointer(base.nameAddress(link_name)), name.length, bindingOf(obj), relocatable.TLS, tdata, obj.*.dataOffset, @intCast(usize, types.size(obj.*.ty)))
-                } else if obj.*.placed {
-                    obj.*.objectSymbol = 1 + relocatable.addSymbol(object, base.pointer(base.nameAddress(link_name)), name.length, bindingOf(obj), relocatable.OBJECT, data, obj.*.dataOffset - DATA_START, @intCast(usize, types.size(obj.*.ty)))
-                }
-            }
-            o = obj.*.next
-        }
-        unit += 1
-    }
-    addAsmSymbols(object, text)
-    // The code's references: to a function of the object resolved, to a
-    // name of another object a relocation, to the data a relocation
-    // against the section.
-    var index: usize = 0
-    while index < encoder.fixupCount(enc) {
-        var fixup: *encoder.Fixup = undefined
-        unsafe { fixup = @ptrCast(*encoder.Fixup, vector_at(enc.*.fixups, index)) }
-        const kind = fixup.*.kind
-        if kind == encoder.FixupKind.call_rel32 || kind == encoder.FixupKind.jmp_rel32 || kind == encoder.FixupKind.lea_rip_rel32 {
-            const found = encoder.findSymbol(enc, fixup.*.targetPointer, fixup.*.targetLength)
-            if found.0 {
-                encoder.patch32(enc, fixup.*.patchOffset, @intCast(i32, @intCast(i64, found.1) - @intCast(i64, fixup.*.patchOffset + 4)))
-            } else {
-                const symbol = undefinedSymbol(object, base.intern(fixup.*.targetPointer[0..fixup.*.targetLength]))
-                relocatable.addRelocation(object, text, fixup.*.patchOffset, if kind == encoder.FixupKind.lea_rip_rel32 { relocatable.R_PC32 } else { relocatable.R_PLT32 }, symbol, -4)
-            }
-        } else if kind == encoder.FixupKind.data_rel32 {
-            relocatable.addRelocation(object, text, fixup.*.patchOffset, relocatable.R_PC32, data_symbol, @intCast(i64, fixup.*.targetHash - DATA_START) - 4)
-        } else {
-            base.fatal("internal error: a GOT reference in the object")
-        }
-        index += 1
-    }
-    addAsmRelocations(object, text, text_symbol)
-    // The thread-local references: offsets from the thread pointer.
-    var reference = x86.tlsReferences
-    while reference != 0 {
-        const place = base.getWord(reference)
-        const variable = base.getWord(reference + 8)
-        const d = ast.obj(variable).*.definition
-        if d != 0 && ast.obj(d).*.objectSymbol != 0 {
-            relocatable.addRelocation(object, text, place, relocatable.R_TPOFF32, ast.obj(d).*.objectSymbol - 1, 0)
-        } else if d != 0 && ast.obj(d).*.placed && ast.obj(d).*.isThreadLocal {
-            relocatable.addRelocation(object, text, place, relocatable.R_TPOFF32, tdata_symbol, @intCast(i64, ast.obj(d).*.dataOffset))
-        } else {
-            const symbol = undefinedSymbol(object, gen.linkNameOf(variable))
-            relocatable.symbolAt(object, symbol).*.kind = relocatable.TLS
-            relocatable.addRelocation(object, text, place, relocatable.R_TPOFF32, symbol, 0)
-        }
-        reference = base.getWord(reference + 16)
-    }
-    // The addresses the globals hold.
-    unit = 0
-    while unit < unitCount {
-        var o = base.getWord(units + unit * 8)
-        while o != 0 {
-            const obj = ast.obj(o)
-            if obj.*.placed && obj.*.definition == o && !obj.*.isThreadLocal {
-                var r = obj.*.relocations
-                while r != 0 {
-                    const rel = ast.relocation(r)
-                    const t = ast.obj(rel.*.target)
-                    const d = t.*.definition
-                    var symbol: usize = relocatable.NONE
-                    var addend = rel.*.addend
-                    if t.*.labelAddress != 0 {
-                        // `&&label`: the place in the code.
-                        const name = x86.label(ast.node(t.*.labelAddress).*.label)
-                        const found = encoder.findSymbol(enc, base.pointer(name.0), name.1)
-                        if !found.0 { base.fatal("internal error: a label's address outside the code") }
-                        symbol = text_symbol
-                        addend += @intCast(i64, found.1)
-                    } else if d != 0 && ast.obj(d).*.objectSymbol != 0 {
-                        symbol = ast.obj(d).*.objectSymbol - 1
-                    } else if d != 0 && !t.*.isFunction && ast.obj(d).*.placed {
-                        // A static or literal without a symbol: the data.
-                        symbol = data_symbol
-                        addend += @intCast(i64, ast.obj(d).*.dataOffset - DATA_START)
-                    } else {
-                        symbol = undefinedSymbol(object, gen.linkNameOf(rel.*.target))
-                    }
-                    relocatable.addRelocation(object, data, obj.*.dataOffset - DATA_START + @intCast(usize, rel.*.offset), relocatable.R_64, symbol, addend)
-                    r = rel.*.next
-                }
-            }
-            o = obj.*.next
-        }
-        unit += 1
-    }
+    var sections = Sections.{ .text = text, .data = addData(object, relocatable.DATA), .constants = addData(object, relocatable.CONSTANT), .zeros = addData(object, relocatable.BSS), .tdata = relocatable.NONE }
+    if parts.tlsSize > 0 { sections.tdata = relocatable.addSection(object, relocatable.TDATA, base.pointer(threadImage()), parts.tlsSize, parts.tlsAlignment) }
+    addParts(object, &sections)
+    if assembledAsm != 0 { addAsmSymbols(object, text) }
+    addCodeRelocations(object, text)
+    if assembledAsm != 0 { addAsmRelocations(object, text) }
+    addThreadRelocations(object, text)
+    addDataRelocations(object, &sections)
     // The unit's init function, listed in .init_array.
     if has_init {
-        const found = encoder.findSymbol(enc, base.pointer(base.nameAddress(initName)), base.nameOf(initName).length)
-        const init_symbol = relocatable.addSymbol(object, base.pointer(base.nameAddress(initName)), base.nameOf(initName).length, relocatable.LOCAL, relocatable.FUNC, text, found.1, 0)
         const entry = base.alloc(8)
         const init = relocatable.addSection(object, relocatable.INIT, base.pointer(entry), 8, 8)
-        relocatable.addRelocation(object, init, 0, relocatable.R_64, init_symbol, 0)
+        relocatable.addRelocation(object, init, 0, relocatable.R_64, parts.at(&parts.code, 0).*.symbol, 0)
     }
     return object
 }
@@ -920,8 +1005,8 @@ pub fn writeObject(output: []const u8) -> void {
 
 // Links the object with the inputs into the program `output`: runs
 // mlx-ld (compiler/ld/main.mlx) in this process's place, as cc runs ld,
-// on the object handed over as it is in memory (unit.mlx, in a memfd:
-// no file to clean up) followed by the objects and archives of the
+// on the object, the file -c would write (in a memfd: nothing to clean
+// up), followed by the objects and archives of the
 // command line in order, every library the program needs as -l:SONAME,
 // --dynamic-linker, -s, -Map and the -Wl,-rpath options as they were
 // given. mlx-ld is $MLX_LD, else the one beside this program. Does not
@@ -929,7 +1014,7 @@ pub fn writeObject(output: []const u8) -> void {
 pub fn write(output: []const u8, environment: [*][*]const u8) -> void {
     const object = buildObject()
     const linker = linkerPath(environment)
-    const made = unit.bytes(object, heap.allocator())
+    const made = relocatable.image(object)
     if made.0 == null { base.fatal("out of memory handing the unit to mlx-ld") }
     const descriptor = unsafe { std.linux.syscall2(SYS_memfd_create, base.keep("mlx-cc-unit"), 0) }
     if descriptor < 0 { base.fatal("cannot make the unit's memory file for mlx-ld") }
@@ -1048,10 +1133,8 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&units), @sizeOf(@typeOf(units)))
     base.keepState(@intFromPtr(&unitCount), @sizeOf(@typeOf(unitCount)))
     base.keepState(@intFromPtr(&lateInitializers), @sizeOf(@typeOf(lateInitializers)))
-    base.keepState(@intFromPtr(&definitions), @sizeOf(@typeOf(definitions)))
+    base.keepState(@intFromPtr(&noName), @sizeOf(@typeOf(noName)))
     base.keepState(@intFromPtr(&initName), @sizeOf(@typeOf(initName)))
-    base.keepState(@intFromPtr(&tlsSize), @sizeOf(@typeOf(tlsSize)))
-    base.keepState(@intFromPtr(&tlsAlignment), @sizeOf(@typeOf(tlsAlignment)))
     base.keepState(@intFromPtr(&topLevelAsm), @sizeOf(@typeOf(topLevelAsm)))
     base.keepState(@intFromPtr(&topLevelAsmTail), @sizeOf(@typeOf(topLevelAsmTail)))
     base.keepState(@intFromPtr(&assembledAsm), @sizeOf(@typeOf(assembledAsm)))
@@ -1061,6 +1144,8 @@ pub fn keepState() -> void {
     base.keepState(@intFromPtr(&collected), @sizeOf(@typeOf(collected)))
     base.keepState(@intFromPtr(&collectedTail), @sizeOf(@typeOf(collectedTail)))
     base.keepState(@intFromPtr(&earlierInitsTail), @sizeOf(@typeOf(earlierInitsTail)))
-    base.keepState(@intFromPtr(&sectionAlignment), @sizeOf(@typeOf(sectionAlignment)))
+    base.keepState(@intFromPtr(&staticNames), @sizeOf(@typeOf(staticNames)))
+    base.keepState(@intFromPtr(&anySymbols), @sizeOf(@typeOf(anySymbols)))
+    base.keepState(@intFromPtr(&symbols), @sizeOf(@typeOf(symbols)))
 }
 // --- end of prefix snapshot state ---
