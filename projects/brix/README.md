@@ -2365,7 +2365,7 @@ Info.STAGE):
   leaves to the chip, the dividers of every level and the memory
   arbiter's timings, and changes nothing of the card's. A table without
   a record of hard limits, without levels for the link or without pins is
-  taken as Linux takes it (the RX 580 here has none of one of them): the
+  taken as Linux takes it (the RX 580 here has no hard limits): the
   link's levels are then Linux's own six, the memory's clock is held
   against its highest level, and every voltage against 1300 mV. A refusal
   is followed by a line with the places of the PowerPlay table's tables
