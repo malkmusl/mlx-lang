@@ -46,7 +46,12 @@
 #   server-hda   the same on HD Audio (skipped while the tree has no
 #                projects/brix/kernel/hda.mlx)
 #   server       the three server parts
-#   voyager      Voyager's sound through the sound server        (not written yet)
+#   voyager      Voyager in a person's session: a video's tone is in what
+#                a USB sound card got, by the sound server the session's
+#                bus starts. The parts, their lines and how to keep their
+#                logs: tools/check_brix_voyager_sound.sh, which this phase
+#                runs (the build's image, a QEMU of 6 GB; skipped without
+#                that image, WebKit's tree or /dev/kvm)
 #
 # The server's parts boot brixOS with the login and the desktop, log the
 # account brix in (the password typed through QEMU's monitor) and type
@@ -889,7 +894,20 @@ phase_server_hda() {
     fi
     server_part server-hda 'Line out' server-hda -device intel-hda -audiodev "wav,id=snd,path=$(wav server-hda)" -device hda-output,audiodev=snd
 }
-phase_voyager() { not_written voyager; }
+# Voyager's sound has a script of its own, which says "skip: REASON" where
+# it cannot run (no /dev/kvm, no projects/webkit/upstream) and exits 0.
+phase_voyager() {
+    local built=mlx-out/bin/brix/brix.img reason
+    if [[ ! -f $built ]]; then
+        skipped voyager "no boot image with Voyager.app ($built: ./mlx build brix)"
+        return 0
+    fi
+    # (The serial line `fail` prints would be the phase's before.)
+    rm -f "$work/serial.txt"
+    tools/check_brix_voyager_sound.sh | tee "$work/voyager" || fail "voyager: tools/check_brix_voyager_sound.sh did not pass: its lines above say where"
+    reason=$(sed -n 's/^skip: //p' "$work/voyager")
+    [[ -z $reason ]] || skipped voyager "$reason"
+}
 
 ran=()
 for phase in "${chosen[@]}"; do
