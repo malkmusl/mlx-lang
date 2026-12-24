@@ -34,9 +34,12 @@ counts start again with each holder. What the device took goes into WAV
 (16 bits, stereo), from the holder's first frames on.
 
 Usage: fake_brix_sound.py SOCKET WAV [--rate HZ] [--kind none|usb|hdmi|displayport|analog]
-                                     [--name NAME] [--busy] [--vanish-after MS]
+                                     [--name NAME] [--bits N] [--busy] [--vanish-after MS]
 
     --rate HZ          the rate the record says (default 48000)
+    --bits N           the bits of a sample the record says (default 16, the
+                       one format this plays: another is for a server that
+                       must not play to it)
     --busy             every hold is refused: another program has it, until
                        SIGUSR1 says that it let the output go
     --vanish-after MS  the device goes MS after its first frame of sound (a
@@ -65,9 +68,10 @@ KINDS = {'none': 0, 'usb': 1, 'hdmi': 2, 'displayport': 3, 'analog': 4}
 
 
 class Node:
-    def __init__(self, path, wav, rate, kind, name, busy, vanish_after):
+    def __init__(self, path, wav, rate, bits, kind, name, busy, vanish_after):
         self.path = path
         self.rate = rate
+        self.bits = bits
         self.kind = kind
         self.name = name.encode()[:64]
         self.busy = busy
@@ -100,7 +104,7 @@ class Node:
         print(f'fake_brix_sound: {line}', flush=True)
 
     def record(self):
-        return struct.pack('<8I2Q16x64s', 1, self.kind, self.rate, 2, 16, PERIOD, RING, len(self.name),
+        return struct.pack('<8I2Q16x64s', 1, self.kind, self.rate, 2, self.bits, PERIOD, RING, len(self.name),
                            self.played, self.underruns, self.name)
 
     def send(self, connection, kind, payload=b''):
@@ -272,7 +276,7 @@ def main():
         print(__doc__)
         sys.exit(2)
     vanish = option('--vanish-after', None)
-    node = Node(sys.argv[1], sys.argv[2], int(option('--rate', '48000')), KINDS[kind], option('--name', 'Fake: speakers'),
+    node = Node(sys.argv[1], sys.argv[2], int(option('--rate', '48000')), int(option('--bits', '16')), KINDS[kind], option('--name', 'Fake: speakers'),
                 '--busy' in sys.argv, None if vanish is None else int(vanish))
     signal.signal(signal.SIGUSR1, node.free)
     signal.signal(signal.SIGTERM, node.finish)

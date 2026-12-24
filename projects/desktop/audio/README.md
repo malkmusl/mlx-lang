@@ -88,7 +88,11 @@ it after writing `ipc.conf`).
   handle opened for writing holds it, the loop watches that handle and the
   mixer writes periods while one fits, silence too; an output another
   program holds, or whose device goes while it plays, is waited for,
-  playing to nobody. On Linux the sound card through the kernel's ALSA
+  playing to nobody. An output that is chosen is the device, not its
+  number, which may be another one after a restart: `audio.conf` keeps
+  what it is (`output = brix:hdmi:HDMI: DELL U2720Q`), and it is played
+  to under the number it has now (`--output brix:N` is the number). On
+  Linux the sound card through the kernel's ALSA
   interface (`/dev/snd/pcmC*D*p`, ioctls, 16 or 32 bits, the card pacing
   the mix). In both a WAVE file (`--output file:mix.wav`) or nothing
   (`null`, paced by a timer). The input: the card's capture, a tone
