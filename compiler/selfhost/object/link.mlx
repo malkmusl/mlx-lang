@@ -7,25 +7,32 @@
 // file piece by piece (link_output.mlx). The objects are gone through in
 // their order four or five times, a pass for each thing that has to be
 // known before the next can be: their names (names.mlx), as they are
-// added, and with these the members the program needs (resolve); where
-// their sections go (place) and with that what each name stands for
-// (define); what their relocations need made (scan: imports, stubs, GOT
-// words, the addresses written at start); then the image, each object's
-// code relocated in the buffer it is written from (writeImage); last the
-// symbol table (link_tables.mlx). The code the linker makes itself comes
-// from the encoder in pieces, once to be measured, once to be written.
+// added, and with these the members the program needs (resolve); which of
+// their parts it needs (link_parts.mlx: a divided object's functions and
+// variables each for itself, any other's sections all); where these go
+// (place) and with that what each name stands for (define); what their
+// relocations need made (scan: imports, stubs, GOT words); then the image,
+// each object's code and data relocated in the buffer it is written from
+// (writeImage); last the symbol table (link_tables.mlx). The code the
+// linker makes itself comes from the encoder in pieces, once to be
+// measured, once to be written.
 //
 // The code of every object goes after a `_start` the linker makes, the
-// data into the data area, the zero data (.bss) apart, in memory only. A
+// data nobody writes (.rodata, a divided object's literals) into a segment
+// where a write is a crash, equal literals once; the rest into the data
+// area, the zero data (.bss) apart, in memory only. A
 // reference from code to a function or variable of the program is
 // resolved to its distance; one to a name no object defines is an import
 // from the libraries named (DT_NEEDED): a call goes through a stub that
 // jumps through the GOT slot, the address of one is read from the slot (a
 // `lea` becomes a `mov`). A GOT-relative reference to a name of the
-// program reads a word of the data area holding its address. Addresses
-// held by data
-// (an initialized pointer, a table of functions) and those words are
-// written when the program starts, by `__mlxcc_init`, which `_start`
+// program reads a word at the data area's end holding its address.
+//
+// The program lies at a fixed address (elf64.LOAD_VADDR), so the
+// addresses held by data (an initialized pointer, a table of functions)
+// and those words are in the file, and pages of tables stay the file's
+// own, not copied for the process. Only where an import's address belongs
+// is it written when the program starts, by `__mlxcc_init`, which `_start`
 // calls before main(argc, argv, envp) and which runs the functions of
 // the objects' .preinit_array and .init_array sections (a C unit's own
 // initialization; by priority, .init_array.NNNNN first) and registers
@@ -43,6 +50,7 @@ const unit = @import("./unit.mlx")
 const names_module = @import("./names.mlx")
 const link_input = @import("./link_input.mlx")
 const link_output = @import("./link_output.mlx")
+const link_parts = @import("./link_parts.mlx")
 const link_tables = @import("./link_tables.mlx")
 const record_sort = @import("./record_sort.mlx")
 
@@ -62,15 +70,15 @@ const IN_TLS: u32 = 4
 const KIND_BITS: u32 = 7
 // A name's flags (names.mlx): those bits the kind of its definition in the
 // program, when it has one (link_tables.DEFINED), and whether that is weak
-// or common; whether an included object defines it (resolve); whether an
-// included object refers to it without defining it, weakly or not; whether
-// it is among the imports.
+// or common; whether an included object defines it (resolve); whether the
+// program refers to it without defining it, weakly or not
+// (link_parts.mlx); whether it is among the imports.
 const DEFINED: u32 = link_tables.DEFINED
 const DEFINED_WEAK: u32 = 16
 const DEFINED_COMMON: u32 = 32
 const PROVIDED: u32 = 64
-const WANTED_WEAKLY: u32 = 128
-const WANTED: u32 = 256
+const WANTED_WEAKLY: u32 = link_parts.WANTED_WEAKLY
+const WANTED: u32 = link_parts.WANTED
 const AN_IMPORT: u32 = 512
 
 // What a relocation refers to: its symbol's place, or for an import (or a
@@ -82,17 +90,14 @@ const Target = struct {
     name: u32
 }
 
-// An address written into the data area at start: the word at the place
-// in `where`'s low bits holds the target, of the kind in its high bits,
-// plus `addend`: `value`, or the import of that name.
-const Absolute = struct {
+// An import's address written into the data area at start: the word at
+// `where` holds that of the import `name` plus `addend`.
+const ImportWord = struct {
     where: usize
-    value: usize
+    name: usize
     addend: i64
 }
 
-const KIND_SHIFT: usize = 48
-const PLACE_BITS: usize = 281474976710655
 // The addresses emitted into the encoder at a time.
 const PIECE: usize = 8192
 
@@ -112,12 +117,24 @@ pub const Linker = struct {
     names: names_module.Names
     // The encoder's imports (Import), in their order.
     imports: *vector.Vector
-    absolutes: *vector.Vector
+    importWords: *vector.Vector
     stubs: *vector.Vector
-    // The words of the data area that hold the addresses GOT-relative
-    // references to the program's own names read, in the relocations'
-    // order.
+    // What the words at the data area's end (from gotWordsAt on, 8 bytes
+    // each) hold the addresses of (Target): GOT-relative references to the
+    // program's own names read them, in the relocations' order.
     gotWords: *vector.Vector
+    gotWordsAt: usize
+    // How many of the words the code written so far reads.
+    gotWordsRead: usize
+    // The read-only data: how much there is, and the alignment its start
+    // needs.
+    constantEnd: usize
+    constantAlignment: usize
+    // The literals in it, by their bytes (names.mlx: `value` is where one
+    // was placed).
+    literals: names_module.Names
+    // Which parts of the objects the program has (link_parts.mlx).
+    reach: link_parts.Reach
     // The functions of .preinit_array and .init_array, and those of
     // .fini_array: two words each, the order key (orderKey) and the code
     // offset. The init ones are called in the keys' order at start, the
@@ -181,9 +198,18 @@ pub fn initAt(linker: *Linker, allocator: Allocator, enc: *encoder_module.Encode
     linker.*.errorNameLength = 0
     linker.*.targetRoom = 0
     linker.*.imports = newVector(allocator, @sizeOf(Import), @alignOf(Import), 64)
-    linker.*.absolutes = newVector(allocator, @sizeOf(Absolute), @alignOf(Absolute), 64)
+    linker.*.importWords = newVector(allocator, @sizeOf(ImportWord), @alignOf(ImportWord), 64)
     linker.*.stubs = newVector(allocator, @sizeOf(link_tables.Stub), @alignOf(link_tables.Stub), 16)
-    linker.*.gotWords = newVector(allocator, 8, 8, 16)
+    linker.*.gotWords = newVector(allocator, @sizeOf(Target), @alignOf(Target), 16)
+    linker.*.gotWordsAt = 0
+    linker.*.gotWordsRead = 0
+    linker.*.constantEnd = 0
+    linker.*.constantAlignment = 8
+    linker.*.reach.allocator = allocator
+    linker.*.reach.objects = linker.*.objects
+    linker.*.reach.names = &linker.*.names
+    linker.*.reach.all = false
+    linker.*.reach.traced = false
     linker.*.inits = newVector(allocator, 16, 8, 8)
     linker.*.finis = newVector(allocator, 16, 8, 8)
     linker.*.entriesSeen = 0
@@ -197,6 +223,28 @@ pub fn initAt(linker: *Linker, allocator: Allocator, enc: *encoder_module.Encode
 // -s, --strip-all: the program is written without .symtab, .strtab and
 // .mlx_lines.
 pub fn setStripped(linker: *Linker, stripped: bool) -> void { linker.*.stripped = stripped }
+
+// --no-gc-sections: every part of the objects goes into the program,
+// whether something refers to it or not, and each literal by itself.
+pub fn keepAll(linker: *Linker) -> void { linker.*.reach.all = true }
+
+// The link keeps why each part is in the program, for writeWhy.
+pub fn trace(linker: *Linker) -> void { linker.*.reach.traced = true }
+
+// Once the program is written, to `path`: what of the objects it goes
+// without (--print-gc-sections), or why it has what `name` names
+// (--why-live=NAME, after trace). False when it cannot be written.
+pub fn writeDropped(linker: *Linker, path: [*]const u8) -> bool { return writeReport(linker, path, emptyName(), 0) }
+
+pub fn writeWhy(linker: *Linker, path: [*]const u8, text: [*]const u8, length: usize) -> bool { return writeReport(linker, path, text, length) }
+
+fn writeReport(linker: *Linker, path: [*]const u8, text: [*]const u8, length: usize) -> bool {
+    var file: Output = undefined
+    if !link_output.open(&file, linker.*.allocator, path, 420, 0) { return false }
+    if if length == 0 { link_parts.writeDropped(&linker.*.reach, &file) } else { link_parts.writeWhy(&linker.*.reach, &file, text, length) } { return link_output.finish(&file) }
+    link_output.abandon(&file)
+    return false
+}
 
 // -rpath DIR: where the dynamic linker looks for the program's libraries
 // first (DT_RUNPATH: colon-separated directories, $ORIGIN the program's
@@ -247,14 +295,22 @@ fn readFile(linker: *Linker, path: [*]const u8, path_length: usize) -> bool {
         var held: relocatable.Object = undefined
         relocatable.initAt(&held, linker.*.allocator, path, path_length)
         if !unit.read(&held, bytes, file.length) { return fail(linker, "a compiler's unit cut short:", path, path_length) }
-        if !link_input.fromObject(object.?, linker.*.allocator, &linker.*.names, &held) { return outOfMemory(linker) }
+        if !link_input.fromObject(object.?, linker.*.allocator, &linker.*.names, &held) { return refused(linker, object.?) || outOfMemory(linker) }
         return true
     }
     if !link_input.read(object.?, linker.*.allocator, &linker.*.names, file.address, file.length, file.mapped) {
-        return fail(linker, "not a relocatable object or an archive:", path, path_length)
+        return refused(linker, object.?) || fail(linker, "not a relocatable object or an archive:", path, path_length)
     }
     link_input.release(object.?)
     return true
+}
+
+// What link_input.mlx found wrong with the object it would not take, about
+// the symbol it is wrong with or the file; always false.
+fn refused(linker: *Linker, object: *Object) -> bool {
+    if object.*.problem.length == 0 { return false }
+    if object.*.problemSymbol != NONE { return failOn(linker, object.*.problem, object, object.*.problemSymbol) }
+    return fail(linker, object.*.problem, object.*.pathPointer, object.*.pathLength)
 }
 
 // A new object, the next one, with nothing in it but its path.
@@ -283,7 +339,7 @@ fn addArchive(linker: *Linker, bytes: [*]const u8, length: usize, mapped: bool, 
         const object = newObject(linker, member.namePointer, member.nameLength)
         if object == null { return false }
         if !link_input.read(object.?, linker.*.allocator, &linker.*.names, @intFromPtr(member.bytes), member.length, mapped) {
-            return fail(linker, "not an object in the archive", member.namePointer, member.nameLength)
+            return refused(linker, object.?) || fail(linker, "not an object in the archive", member.namePointer, member.nameLength)
         }
         // The first member that offers a name is the one taken for it.
         var at: usize = 0
@@ -424,15 +480,14 @@ fn pointer(address: usize) -> [*]const u8 {
 
 fn upTo(value: usize, alignment: usize) -> usize { return (value + alignment - 1) / alignment * alignment }
 
-// Where code of `alignment` goes next (16 at least).
-fn codePlace(linker: *Linker, alignment: usize) -> usize {
-    return upTo(linker.*.codeEnd, if alignment < 16 { 16 } else { alignment })
-}
+// Where code of `alignment` goes next.
+fn codePlace(linker: *Linker, alignment: usize) -> usize { return upTo(linker.*.codeEnd, alignment) }
 
-// Places every included object's sections: the code one after the other,
-// the data reserved in the data area, the zero data apart.
-fn place(linker: *Linker) -> void {
-    const enc = linker.*.enc
+// Places the parts of every included object that are in the program: the
+// code one after the other, the data reserved in the data area, the zero
+// data and the read-only data apart. False without memory.
+fn place(linker: *Linker) -> bool {
+    if !names_module.initAt(&linker.*.literals, linker.*.allocator) { return outOfMemory(linker) }
     var index: usize = 0
     while index < objectCount(linker) {
         const object = objectAt(linker, index)
@@ -440,32 +495,111 @@ fn place(linker: *Linker) -> void {
             var section_index: usize = 0
             while section_index < object.*.sectionCount {
                 const section = &object.*.sections[section_index]
-                if section.*.kind == relocatable.TEXT {
-                    section.*.placed = codePlace(linker, section.*.alignment)
-                    linker.*.codeEnd = section.*.placed + section.*.length
-                } else if section.*.kind == relocatable.DATA {
-                    section.*.placed = encoder_module.reserveData(enc, emptyName(), 0, if section.*.length == 0 { 1 } else { section.*.length }, section.*.alignment, 0, pointer(section.*.bytes), section.*.length, false)
-                } else if section.*.kind == relocatable.BSS {
-                    section.*.placed = encoder_module.reserveData(enc, emptyName(), 0, if section.*.length == 0 { 1 } else { section.*.length }, section.*.alignment, 0, emptyName(), 0, false)
-                } else if section.*.kind == relocatable.TDATA {
-                    section.*.placed = encoder_module.reserveTls(enc, pointer(section.*.bytes), if section.*.bytes == 0 { 0 } else { section.*.length }, section.*.length, section.*.alignment)
+                var part = @intCast(usize, section.*.firstPart)
+                const end = part + @intCast(usize, section.*.partCount)
+                while part < end {
+                    if link_input.isReached(&object.*.parts[part]) && !placePart(linker, object, section, &object.*.parts[part]) { return false }
+                    part += 1
                 }
                 section_index += 1
             }
         }
         index += 1
     }
+    names_module.deinit(&linker.*.literals)
+    return true
+}
+
+fn placePart(linker: *Linker, object: *Object, section: *const link_input.Section, part: *link_input.Part) -> bool {
+    const enc = linker.*.enc
+    const kind = section.*.kind
+    const length = link_input.lengthOf(section, part)
+    // (A whole section starts at 16 in the code, at 8 in the data at
+    // least, and has a place of its own even when nothing is in it.)
+    const least: usize = if !section.*.whole { 1 } else if kind == relocatable.TEXT { 16 } else { 8 }
+    const alignment = if link_input.alignmentOf(section, part) < least { least } else { link_input.alignmentOf(section, part) }
+    const size = if length == 0 { 1 } else { length }
+    if kind == relocatable.TEXT {
+        link_input.setPlace(part, codePlace(linker, alignment))
+        linker.*.codeEnd = link_input.placeOf(part) + length
+        return true
+    }
+    if kind == relocatable.BSS {
+        link_input.setPlace(part, encoder_module.reserveRoom(enc, size, alignment, true))
+        return true
+    }
+    const bytes = pointer(section.*.bytes + @intCast(usize, part.*.start))
+    if kind == relocatable.TDATA {
+        link_input.setPlace(part, encoder_module.reserveTls(enc, bytes, if section.*.bytes == 0 { 0 } else { length }, length, section.*.alignment))
+        return true
+    }
+    if kind != relocatable.DATA && kind != relocatable.CONSTANT { return true }
+    const addressed = part.*.state & link_input.HAS_ADDRESSES != 0
+    const literal = part.*.state & link_input.IS_LITERAL != 0
+    if (kind == relocatable.CONSTANT || literal) && !(addressed && holdsImport(linker, object, section, part)) {
+        return placeConstant(linker, part, bytes, size, alignment, literal && !addressed && !linker.*.reach.all)
+    }
+    // (Data that starts zero is in memory only, unless an address belongs
+    // in it, which is in the file.)
+    link_input.setPlace(part, encoder_module.reserveRoom(enc, size, alignment, !addressed && encoder_module.holdsZero(length, 0, bytes, length)))
+    return true
+}
+
+// Places read-only data; when it `may_share`, where equal bytes are, if
+// they are aligned enough.
+fn placeConstant(linker: *Linker, part: *link_input.Part, bytes: [*]const u8, size: usize, alignment: usize, may_share: bool) -> bool {
+    var literal: ?*names_module.Name = null
+    if may_share {
+        const known = linker.*.literals.count
+        const number = names_module.intern(&linker.*.literals, bytes, size, names_module.hashOf(bytes, size))
+        if number == names_module.NONE { return outOfMemory(linker) }
+        const found = names_module.at(&linker.*.literals, number)
+        if linker.*.literals.count == known && found.*.value % alignment == 0 {
+            link_input.setPlace(part, link_tables.CONSTANT_DATA + found.*.value)
+            part.*.state |= link_input.IS_SHARED
+            return true
+        }
+        literal = found
+    }
+    const at = upTo(linker.*.constantEnd, alignment)
+    if alignment > linker.*.constantAlignment { linker.*.constantAlignment = alignment }
+    linker.*.constantEnd = at + size
+    link_input.setPlace(part, link_tables.CONSTANT_DATA + at)
+    if literal != null { literal.?.*.value = at }
+    return true
+}
+
+// Whether the address of an import belongs in the part, which has to be
+// written at start then.
+fn holdsImport(linker: *Linker, object: *Object, section: *const link_input.Section, part: *const link_input.Part) -> bool {
+    var symbol: link_input.Symbol = undefined
+    var records = link_input.recordsOf(object, section, part)
+    while true {
+        const record = link_input.nextRecord(&records)
+        if record == 0 { return false }
+        const index = link_input.symbolOfRecord(record)
+        // (By no symbol: scan refuses it.)
+        if index >= object.*.symbolCount { continue }
+        const reference = link_input.referenceAt(object, index)
+        if reference != link_input.NO_REFERENCE {
+            if names_module.at(&linker.*.names, reference & link_input.NAME_BITS).*.flags & DEFINED == 0 { return true }
+            continue
+        }
+        link_input.symbolAt(object, index, &symbol)
+        if symbol.section == NONE { return true }
+    }
+    return false
 }
 
 // What the symbol in `section` of `object` stands for.
-fn kindIn(object: *Object, section: usize) -> u32 {
+fn kindIn(object: *const Object, section: usize) -> u32 {
     if section == relocatable.ABSOLUTE { return ABSOLUTE }
     const kind = object.*.sections[section].kind
     return if kind == relocatable.TEXT { IN_CODE } else if kind == relocatable.TDATA { IN_TLS } else { IN_DATA }
 }
 
-// With the sections placed: what each name the program defines stands for,
-// which names it only refers to, and what goes into its symbol table.
+// With the parts placed: what each name the program defines stands for,
+// and what goes into its symbol table.
 fn define(linker: *Linker) -> void {
     const program = &linker.*.program
     program.*.locals = 0
@@ -480,14 +614,11 @@ fn define(linker: *Linker) -> void {
             while at < object.*.symbolCount {
                 link_input.symbolAt(object, at, &symbol)
                 const reference = link_input.referenceAt(object, at)
-                if reference != link_input.NO_REFERENCE {
+                if reference != link_input.NO_REFERENCE && reference & link_input.DEFINES != 0 {
                     const name = names_module.at(&linker.*.names, reference & link_input.NAME_BITS)
-                    if reference & link_input.DEFINES == 0 {
-                        name.*.flags |= if reference & link_input.IS_WEAK != 0 { WANTED_WEAKLY } else { WANTED }
-                    } else if @intCast(usize, name.*.object) == index && @intCast(usize, name.*.symbol) == at {
-                        const kind = kindIn(object, symbol.section)
-                        name.*.flags = (name.*.flags & ~KIND_BITS) | kind
-                        name.*.value = symbol.value + (if kind == ABSOLUTE { 0 } else { object.*.sections[symbol.section].placed })
+                    if @intCast(usize, name.*.object) == index && @intCast(usize, name.*.symbol) == at {
+                        name.*.flags = (name.*.flags & ~KIND_BITS) | kindIn(object, symbol.section)
+                        name.*.value = link_input.placeOfSymbol(object, at, &symbol)
                     }
                 }
                 if !linker.*.stripped { link_tables.count(program, object, index, at, &symbol) }
@@ -499,11 +630,34 @@ fn define(linker: *Linker) -> void {
     }
 }
 
-// Fills linker.targets with what the symbols of `object` stand for: a
-// local one in its own object, a global one by its definition anywhere, an
-// undefined one an import. (An undefined weak symbol no object defines is
-// an import too, marked weak (markWeakImports): a library's definition
-// when one has it, 0 when none does.)
+// What the symbol `index` of `object` stands for: a local one in its own
+// object, a global one by its definition anywhere, an undefined one an
+// import. (An undefined weak symbol no object defines is an import too,
+// marked weak (markWeakImports): a library's definition when one has it,
+// 0 when none does.)
+fn findTarget(linker: *Linker, object: *const Object, index: usize, target: *Target) -> void {
+    const reference = link_input.referenceAt(object, index)
+    target.*.kind = IMPORTED
+    target.*.value = 0
+    target.*.name = link_input.NO_REFERENCE
+    if reference != link_input.NO_REFERENCE {
+        const name = names_module.at(&linker.*.names, reference & link_input.NAME_BITS)
+        target.*.name = reference & link_input.NAME_BITS
+        if name.*.flags & DEFINED != 0 {
+            target.*.kind = name.*.flags & KIND_BITS
+            target.*.value = name.*.value
+        }
+        return
+    }
+    var symbol: link_input.Symbol = undefined
+    link_input.symbolAt(object, index, &symbol)
+    if symbol.section != NONE {
+        target.*.kind = kindIn(object, symbol.section)
+        target.*.value = link_input.placeOfSymbol(object, index, &symbol)
+    }
+}
+
+// Fills linker.targets with what the symbols of `object` stand for.
 fn findTargets(linker: *Linker, object: *Object) -> bool {
     if object.*.symbolCount > linker.*.targetRoom {
         const allocator = linker.*.allocator
@@ -514,28 +668,9 @@ fn findTargets(linker: *Linker, object: *Object) -> bool {
         unsafe { linker.*.targets = @ptrCast([*]Target, targets_memory.?) }
         linker.*.targetRoom = object.*.symbolCount
     }
-    var symbol: link_input.Symbol = undefined
     var index: usize = 0
     while index < object.*.symbolCount {
-        const reference = link_input.referenceAt(object, index)
-        const target = &linker.*.targets[index]
-        target.*.kind = IMPORTED
-        target.*.value = 0
-        target.*.name = link_input.NO_REFERENCE
-        if reference != link_input.NO_REFERENCE {
-            const name = names_module.at(&linker.*.names, reference & link_input.NAME_BITS)
-            target.*.name = reference & link_input.NAME_BITS
-            if name.*.flags & DEFINED != 0 {
-                target.*.kind = name.*.flags & KIND_BITS
-                target.*.value = name.*.value
-            }
-        } else {
-            link_input.symbolAt(object, index, &symbol)
-            if symbol.section != NONE {
-                target.*.kind = kindIn(object, symbol.section)
-                target.*.value = symbol.value + (if symbol.section == relocatable.ABSOLUTE { 0 } else { object.*.sections[symbol.section].placed })
-            }
-        }
+        findTarget(linker, object, index, &linker.*.targets[index])
         index += 1
     }
     return true
@@ -597,18 +732,14 @@ fn stubOf(linker: *Linker, number: u32) -> usize {
     return import.*.stub
 }
 
-fn addAbsolute(linker: *Linker, where: usize, target: *const Target, number: u32, addend: i64) -> bool {
-    const absolute = Absolute.{ .where = where | (@intCast(usize, target.*.kind) << KIND_SHIFT), .value = if target.*.kind == IMPORTED { @intCast(usize, number) } else { target.*.value }, .addend = addend }
-    return append(linker, linker.*.absolutes, @intFromPtr(&absolute))
-}
-
 fn isRelative(kind: u8) -> bool { return kind == relocatable.R_PC32 || kind == relocatable.R_PLT32 }
 
 fn isGotRelative(kind: u8) -> bool {
     return kind == relocatable.R_GOTPCREL || kind == relocatable.R_GOTPCRELX || kind == relocatable.R_REX_GOTPCRELX
 }
 
-// A relocation as its record says it.
+// A relocation as its record says it, its offset counted from the start of
+// the part it is in.
 const Relocation = struct {
     offset: usize
     kind: u8
@@ -616,10 +747,10 @@ const Relocation = struct {
     addend: i64
 }
 
-fn readRelocation(record: usize) -> Relocation {
+fn readRelocation(record: usize, start: usize) -> Relocation {
     unsafe {
         const words = @ptrFromInt([*]const u64, record)
-        return Relocation.{ .offset = words[0], .kind = @intCast(u8, words[1] & 255), .symbol = words[1] >> 32, .addend = @bitCast(i64, words[2]) }
+        return Relocation.{ .offset = words[0] -% start, .kind = @intCast(u8, words[1] & 255), .symbol = words[1] >> 32, .addend = @bitCast(i64, words[2]) }
     }
 }
 
@@ -631,7 +762,7 @@ fn byteAt(address: usize) -> u8 {
 // before its start).
 fn byteBefore(bytes: usize, offset: usize, back: usize) -> u8 { return if offset < back { 0 } else { byteAt(bytes + offset - back) } }
 
-// Looks at a relocation of the code section at `bytes`: refuses what the
+// Looks at a relocation of the code at `bytes`: refuses what the
 // linker does not do, makes the import, stub or GOT word it needs.
 fn scanCode(linker: *Linker, object: *Object, relocation: *const Relocation, bytes: usize) -> bool {
     const symbol = relocation.*.symbol - 1
@@ -685,10 +816,12 @@ fn scanCode(linker: *Linker, object: *Object, relocation: *const Relocation, byt
             const index = importOf(linker, number)
             return linker.*.errorLength == 0
         }
-        // A word of the data area that holds the address of `target` at
-        // start (a GOT-relative reference to a name of the program).
-        const word = encoder_module.reserveData(linker.*.enc, emptyName(), 0, 8, 8, 0, emptyName(), 0, false)
-        return append(linker, linker.*.gotWords, @intFromPtr(&word)) && addAbsolute(linker, word, target, 0, 0)
+        // A word of the data area that holds the address of `target` (a
+        // GOT-relative reference to a name of the program). Nothing else
+        // is placed there meanwhile: the words follow each other.
+        const word = encoder_module.reserveRoom(linker.*.enc, 8, 8, false)
+        if linker.*.gotWords.*.length == 0 { linker.*.gotWordsAt = word }
+        return append(linker, linker.*.gotWords, @intFromPtr(target))
     }
     if kind == relocatable.R_32 || kind == relocatable.R_32S {
         return failOn(linker, "an absolute 32-bit address in the code (compile with -fPIE)", object, symbol)
@@ -696,21 +829,21 @@ fn scanCode(linker: *Linker, object: *Object, relocation: *const Relocation, byt
     return fail(linker, "a relocation of a kind the linker does not know in the code of", object.*.pathPointer, object.*.pathLength)
 }
 
-// A relocation of a data section placed at `base`: an address written at
-// start.
+// A relocation of data placed at `base`: an address, which is in the file
+// (writeAddresses) unless it is an import's, written at start.
 fn scanData(linker: *Linker, object: *Object, relocation: *const Relocation, base: usize) -> bool {
     if relocation.*.kind != relocatable.R_64 {
         return fail(linker, "a relocation other than an address in the data of", object.*.pathPointer, object.*.pathLength)
     }
     const symbol = relocation.*.symbol - 1
-    const target = &linker.*.targets[symbol]
-    if target.*.kind == IN_TLS { return failOn(linker, "the address of a thread-local variable in data", object, symbol) }
-    var number: u32 = 0
-    if target.*.kind == IMPORTED {
-        number = nameOf(linker, object, symbol)
-        if number == names_module.NONE { return false }
-    }
-    return addAbsolute(linker, base + relocation.*.offset, target, number, relocation.*.addend)
+    var target: Target = undefined
+    findTarget(linker, object, symbol, &target)
+    if target.kind == IN_TLS { return failOn(linker, "the address of a thread-local variable in data", object, symbol) }
+    if target.kind != IMPORTED { return true }
+    const number = nameOf(linker, object, symbol)
+    if number == names_module.NONE { return false }
+    const word = ImportWord.{ .where = base + relocation.*.offset, .name = @intCast(usize, number), .addend = relocation.*.addend }
+    return append(linker, linker.*.importWords, @intFromPtr(&word))
 }
 
 // The order of an entry of .preinit_array (all first), .init_array or
@@ -727,25 +860,32 @@ fn orderKey(linker: *Linker, section: *const link_input.Section) -> usize {
 
 fn scanInit(linker: *Linker, object: *Object, relocation: *const Relocation, section: *const link_input.Section) -> bool {
     if relocation.*.kind != relocatable.R_64 { return fail(linker, "an init_array or fini_array entry that is not an address in", object.*.pathPointer, object.*.pathLength) }
-    const target = &linker.*.targets[relocation.*.symbol - 1]
-    if target.*.kind != IN_CODE { return fail(linker, "an init_array or fini_array entry that is not a function of the program in", object.*.pathPointer, object.*.pathLength) }
-    const entry = [2]usize{ orderKey(linker, section), @intCast(usize, @intCast(i64, target.*.value) + relocation.*.addend) }
+    var target: Target = undefined
+    findTarget(linker, object, relocation.*.symbol - 1, &target)
+    if target.kind != IN_CODE { return fail(linker, "an init_array or fini_array entry that is not a function of the program in", object.*.pathPointer, object.*.pathLength) }
+    const entry = [2]usize{ orderKey(linker, section), @intCast(usize, @intCast(i64, target.value) + relocation.*.addend) }
     return append(linker, if section.*.kind == relocatable.FINI { linker.*.finis } else { linker.*.inits }, @intFromPtr(&entry))
 }
 
-// Looks at every relocation of the program, in the objects' order.
+// Looks at every relocation of the program, in the order the parts are
+// written in.
 fn scan(linker: *Linker) -> bool {
     var index: usize = 0
     while index < objectCount(linker) {
         const object = objectAt(linker, index)
         if object.*.included {
             if !findTargets(linker, object) { return false }
-            var block_index: usize = 0
-            while block_index < object.*.blockCount {
-                const block = &object.*.blocks[block_index]
-                block.*.words = @intCast(u32, linker.*.gotWords.*.length)
-                if !scanBlock(linker, object, block) { return false }
-                block_index += 1
+            var section_index: usize = 0
+            while section_index < object.*.sectionCount {
+                const section = &object.*.sections[section_index]
+                var part = @intCast(usize, section.*.firstPart)
+                const end = part + @intCast(usize, section.*.partCount)
+                while part < end {
+                    const looked = &object.*.parts[part]
+                    part += 1
+                    if link_input.isReached(looked) && looked.*.state & link_input.HAS_ADDRESSES != 0 && !scanPart(linker, object, section, looked) { return false }
+                }
+                section_index += 1
             }
             link_input.release(object)
         }
@@ -755,37 +895,40 @@ fn scan(linker: *Linker) -> bool {
 }
 
 // Whether `relocation` is by a symbol of `object` and the word it patches
-// inside `section`: what is not would be written to anywhere.
-fn isInside(object: *const Object, section: *const link_input.Section, relocation: *const Relocation) -> bool {
+// inside the part of `length` bytes: what is not would be written to
+// anywhere.
+fn isInside(object: *const Object, length: usize, relocation: *const Relocation) -> bool {
     const width: usize = if relocation.*.kind == relocatable.R_64 { 8 } else { 4 }
-    return relocation.*.symbol != 0 && relocation.*.symbol <= object.*.symbolCount && width <= section.*.length && relocation.*.offset <= section.*.length - width
+    return relocation.*.symbol != 0 && relocation.*.symbol <= object.*.symbolCount && width <= length && relocation.*.offset <= length - width
 }
 
-// Whether relocate would change bytes before the first of the section,
-// which is at `bytes`: the instruction the word is in starts there.
+// Whether relocate would change bytes before the first of the part, which
+// is at `bytes`: the instruction the word is in starts there.
 fn startsBefore(linker: *Linker, relocation: *const Relocation, bytes: usize) -> bool {
     if relocation.*.offset >= 3 { return false }
     if relocation.*.kind == relocatable.R_GOTTPOFF { return true }
     if relocation.*.offset == 2 || !isRelative(relocation.*.kind) || linker.*.targets[relocation.*.symbol - 1].kind != IMPORTED { return false }
-    // (A call or jmp of an import may be the section's first.)
+    // (A call or jmp of an import may be the part's first.)
     return relocation.*.offset == 0 || (byteAt(bytes) != 0xE8 && byteAt(bytes) != 0xE9)
 }
 
-fn scanBlock(linker: *Linker, object: *Object, block: *const link_input.Block) -> bool {
-    const section = &object.*.sections[@intCast(usize, block.*.section)]
+fn scanPart(linker: *Linker, object: *Object, section: *const link_input.Section, part: *const link_input.Part) -> bool {
     const kind = section.*.kind
     const starts = kind == relocatable.INIT || kind == relocatable.FINI || kind == relocatable.PREINIT
-    var at: usize = 0
-    while at < block.*.count {
-        const relocation = readRelocation(block.*.records + at * link_input.RELOCATION_SIZE)
-        at += 1
-        if !isInside(object, section, &relocation) {
+    const start = @intCast(usize, part.*.start)
+    const length = link_input.lengthOf(section, part)
+    var records = link_input.recordsOf(object, section, part)
+    while true {
+        const record = link_input.nextRecord(&records)
+        if record == 0 { return true }
+        const relocation = readRelocation(record, start)
+        if !isInside(object, length, &relocation) {
             return fail(linker, "a relocation outside its section or of no symbol: not an object the linker can link:", object.*.pathPointer, object.*.pathLength)
         }
         if kind == relocatable.TEXT {
-            if !scanCode(linker, object, &relocation, section.*.bytes) { return false }
-        } else if kind == relocatable.DATA {
-            if !scanData(linker, object, &relocation, section.*.placed) { return false }
+            if !scanCode(linker, object, &relocation, section.*.bytes + start) { return false }
+        } else if kind == relocatable.DATA || kind == relocatable.CONSTANT {
+            if !scanData(linker, object, &relocation, link_input.placeOf(part)) { return false }
         } else if starts {
             if !scanInit(linker, object, &relocation, section) { return false }
         } else if kind == relocatable.TDATA {
@@ -817,9 +960,9 @@ fn putByte(address: usize, value: u8) -> void {
     unsafe { @ptrFromInt(*u8, address).* = value }
 }
 
-// Applies a relocation of a code section placed at `base` to its bytes at
+// Applies a relocation of code placed at `base` to its bytes at
 // `bytes` (scanCode has seen it).
-fn relocate(linker: *Linker, object: *Object, relocation: *const Relocation, places: *const Places, base: usize, bytes: usize, words: *usize) -> bool {
+fn relocate(linker: *Linker, object: *Object, relocation: *const Relocation, places: *const Places, base: usize, bytes: usize) -> bool {
     const symbol = relocation.*.symbol - 1
     const target = &linker.*.targets[symbol]
     const kind = relocation.*.kind
@@ -851,14 +994,14 @@ fn relocate(linker: *Linker, object: *Object, relocation: *const Relocation, pla
     } else if isGotRelative(kind) && target.*.kind != IMPORTED {
         // (The slot's distance; an addend other than -4 is an immediate
         // after the displacement, `cmpq $0, x@GOTPCREL(%rip)`.)
-        unsafe { destination = dataPlace(places, @ptrCast(*usize, vector.Vector.at(linker.*.gotWords.*, words.*)).*) }
-        words.* += 1
+        destination = dataPlace(linker, linker.*.gotWordsAt + linker.*.gotWordsRead * 8)
+        linker.*.gotWordsRead += 1
     } else if target.*.kind == IN_CODE {
         destination = target.*.value
     } else if target.*.kind == IN_DATA {
         // (The symbol's own place, which says the part of the data area
         // it is in, then the addend, which may reach outside it.)
-        destination = dataPlace(places, target.*.value)
+        destination = dataPlace(linker, target.*.value)
     } else {
         const number = nameOf(linker, object, symbol)
         if number == names_module.NONE { return false }
@@ -879,8 +1022,13 @@ fn relocate(linker: *Linker, object: *Object, relocation: *const Relocation, pla
     return true
 }
 
-fn dataPlace(places: *const Places, value: usize) -> usize {
-    return if encoder_module.inZeroData(value) { places.*.zero + (value - encoder_module.ZERO_DATA) } else { places.*.data + value }
+// Where the data at `place` is, relative to the code's start.
+fn dataPlace(linker: *Linker, place: usize) -> usize { return link_tables.dataAddress(&linker.*.program, place) - linker.*.program.textBase }
+
+// The address a target of the program's own stands for.
+fn addressOf(linker: *Linker, target: *const Target) -> usize {
+    if target.*.kind == IN_CODE { return linker.*.program.textBase + target.*.value }
+    return if target.*.kind == IN_DATA { link_tables.dataAddress(&linker.*.program, target.*.value) } else { target.*.value }
 }
 
 // ---------------------------------------------------------------------------
@@ -935,40 +1083,20 @@ fn distanceTo(linker: *Linker, code_offset: usize, addend: i64, message: []const
 
 const OUT_OF_REACH: []const u8 = "a 32-bit displacement out of reach (over 2 GiB) to"
 
-// rax = the address `kind` and `value` (Absolute) plus `addend` stand for.
-fn loadAddress(linker: *Linker, kind: u32, value: usize, addend: i64) -> bool {
+// rax = the address of the import `number` plus `addend`.
+fn loadImport(linker: *Linker, number: u32, addend: i64) -> void {
     const enc = linker.*.enc
-    if kind != ABSOLUTE && (addend < -1073741824 || addend > 1073741823) {
+    const index = importOf(linker, number)
+    const import = names_module.at(&linker.*.names, number)
+    encoder_module.emitImportAddress(enc, x86.Register.rax, names_module.textOf(import), @intCast(usize, import.*.length))
+    if addend < -1073741824 || addend > 1073741823 {
         // (Beyond an instruction's 32 bits: a pointer to a member function
         // of mlx-cc's, the adjustment of `this` in its high bits.)
-        if !loadAddress(linker, kind, value, 0) { return false }
         encoder_module.emitMovRegImm64(enc, x86.Register.rcx, addend)
         encoder_module.emitAdd(enc, x86.Register.rax, x86.Register.rcx)
-        return true
-    }
-    if kind == IN_CODE {
-        // lea rax, [rip + disp32]
-        encoder_module.emit3(enc, 0x48, 0x8D, 0x05)
-        return distanceTo(linker, value, addend, OUT_OF_REACH, name("a function whose address the data holds"), 39)
-    }
-    if kind == ABSOLUTE {
-        encoder_module.emitMovRegImm64(enc, x86.Register.rax, @bitCast(i64, value) + addend)
-        return true
-    }
-    // (The symbol's own place, which says the part of the data area it is
-    // in, then the addend, which may reach outside it.)
-    if kind == IN_DATA {
-        encoder_module.emitLeaData(enc, x86.Register.rax, value)
-    } else {
-        const number = @intCast(u32, value)
-        const index = importOf(linker, number)
-        const import = names_module.at(&linker.*.names, number)
-        encoder_module.emitImportAddress(enc, x86.Register.rax, names_module.textOf(import), @intCast(usize, import.*.length))
-    }
-    if addend != 0 {
+    } else if addend != 0 {
         encoder_module.emitAluImm(enc, x86.Register.rax, @intCast(i32, addend), 0, 0x05)
     }
-    return true
 }
 
 // The entry `index` (orderKey, code offset) of the sorted `list`: its
@@ -1005,8 +1133,7 @@ fn genFini(linker: *Linker) -> bool {
     return true
 }
 
-// __mlxcc_init: the addresses held by data (and the GOT words of the
-// program's own names) written, __mlxcc_fini registered to run at exit
+// __mlxcc_init: the addresses of imports held by data written, __mlxcc_fini registered to run at exit
 // (__cxa_atexit, before any init function registers its own), then the
 // objects' .preinit_array and .init_array functions called in order.
 fn genInit(linker: *Linker, output: usize, places: *const Places) -> bool {
@@ -1017,11 +1144,11 @@ fn genInit(linker: *Linker, output: usize, places: *const Places) -> bool {
     encoder_module.emitPushRbp(enc)
     encoder_module.emitMovRbpRsp(enc)
     var index: usize = 0
-    while index < linker.*.absolutes.*.length {
+    while index < linker.*.importWords.*.length {
         unsafe {
-            const absolute = @ptrCast(*Absolute, vector.Vector.at(linker.*.absolutes.*, index))
-            if !loadAddress(linker, @intCast(u32, absolute.*.where >> KIND_SHIFT), absolute.*.value, absolute.*.addend) { return false }
-            encoder_module.emitDataStore(enc, absolute.*.where & PLACE_BITS, x86.Register.rax)
+            const word = @ptrCast(*ImportWord, vector.Vector.at(linker.*.importWords.*, index))
+            loadImport(linker, @intCast(u32, word.*.name), word.*.addend)
+            encoder_module.emitDataStore(enc, word.*.where, x86.Register.rax)
         }
         index += 1
         if index % PIECE == 0 && !drain(linker, output, places) { return false }
@@ -1103,7 +1230,7 @@ fn markWeakImports(linker: *Linker) -> void {
 // The program
 
 // Everything the image's layout depends on: which objects are in it, where
-// their sections go, the imports, stubs and GOT words, how long the
+// their parts go, the imports, stubs and GOT words, how long the
 // linker's own code is. False with the error set.
 fn measure(linker: *Linker) -> bool {
     if linker.*.errorLength != 0 || !resolve(linker) { return false }
@@ -1111,7 +1238,8 @@ fn measure(linker: *Linker) -> bool {
     if !genStart(linker, 0, 0) || !drain(linker, 0, &nowhere) { return false }
     linker.*.program.startEnd = linker.*.codeBase
     linker.*.codeEnd = linker.*.codeBase
-    place(linker)
+    if !link_parts.find(&linker.*.reach) { return outOfMemory(linker) }
+    if !place(linker) { return false }
     define(linker)
     if !scan(linker) { return false }
     sortEntries(linker.*.finis)
@@ -1164,10 +1292,14 @@ fn linkInto(linker: *Linker, needed: [*]const [*]const u8, needed_count: usize, 
     // report of the stripped program says it, and the twin with the
     // symbols that names its frames is the one that says the same.
     naming.buildId = true
+    naming.constantSize = linker.*.constantEnd
+    naming.constantAlignment = linker.*.constantAlignment
     const shape = elf64_dynamic.layoutFor(linker.*.enc, program.*.codeLength, needed, needed_count, naming)
     program.*.textBase = elf64.LOAD_VADDR + shape.textOffset
     program.*.dataBase = elf64.LOAD_VADDR + shape.mlxDataOffset
     program.*.zeroBase = elf64.LOAD_VADDR + shape.zeroOffset
+    program.*.constantBase = elf64.LOAD_VADDR + shape.constantOffset
+    program.*.constantSection = if linker.*.constantEnd > 0 { shape.sectionCount - 1 } else { 0 }
     linker.*.codeBase = 0
     if !genStart(linker, program.*.initAt, main) { return false }
     var file: Output = undefined
@@ -1276,6 +1408,7 @@ fn writeImage(linker: *Linker, output: *Output, shape: *const elf64_dynamic.Layo
     if linker.*.codeBase != linker.*.program.codeLength || link_output.position(output) != shape.*.textOffset + shape.*.codeLength {
         return fail(linker, "the linker's own code is not as long as it measured (a mistake of its own) in", emptyName(), 0)
     }
+    if linker.*.constantEnd > 0 && !(link_output.padTo(output, shape.*.constantOffset, 0) && writeData(linker, output, true)) { return false }
     // .dynamic, the GOT (which the dynamic linker fills), the data, the
     // thread-local image.
     if !link_output.padTo(output, shape.*.dynamicOffset, 0) { return false }
@@ -1284,7 +1417,7 @@ fn writeImage(linker: *Linker, output: *Output, shape: *const elf64_dynamic.Layo
     elf64_dynamic.writeDynamic(bytesAt(dynamic), 0, enc, needed, needed_count, false, naming, shape)
     const linked = link_output.write(output, dynamic, shape.*.dynamicSize)
     allocator.free(bytesAt(dynamic), shape.*.dynamicSize, 8)
-    if !linked || !link_output.padTo(output, shape.*.mlxDataOffset, 0) || !writeData(linker, output, shape.*.mlxDataOffset) { return false }
+    if !linked || !link_output.padTo(output, shape.*.mlxDataOffset, 0) || !writeData(linker, output, false) || !writeGotWords(linker, output) { return false }
     if encoder_module.tlsSize() > 0 {
         if !link_output.padTo(output, shape.*.tlsOffset, 0) || !link_output.write(output, @intFromPtr(encoder_module.tlsBytes()), encoder_module.tlsSize()) { return false }
     }
@@ -1306,8 +1439,8 @@ fn writeImage(linker: *Linker, output: *Output, shape: *const elf64_dynamic.Layo
     return if problem.length > 0 { fail(linker, problem, emptyName(), 0) } else { false }
 }
 
-// The objects' code, each section relocated in the buffer it is written
-// from; `text` is where the code starts in the file.
+// The objects' code, each part relocated in the buffer it is written from;
+// `text` is where the code starts in the file.
 fn writeCode(linker: *Linker, output: *Output, text: usize, places: *const Places) -> bool {
     var index: usize = 0
     while index < objectCount(linker) {
@@ -1320,30 +1453,39 @@ fn writeCode(linker: *Linker, output: *Output, text: usize, places: *const Place
             const section = &object.*.sections[section_index]
             section_index += 1
             if section.*.kind != relocatable.TEXT { continue }
-            if !link_output.padTo(output, text + section.*.placed, 0xCC) { return false }
-            if section.*.length == 0 { continue }
-            const bytes = link_output.room(output, section.*.length)
-            if bytes == 0 { return false }
-            mem.copy(bytesAt(bytes), pointer(section.*.bytes), section.*.length)
-            var next = section.*.firstBlock
-            while next != link_input.NO_INDEX {
-                const block = &object.*.blocks[@intCast(usize, next)]
-                next = block.*.next
-                var word = @intCast(usize, block.*.words)
-                var at: usize = 0
-                while at < block.*.count {
-                    const relocation = readRelocation(block.*.records + at * link_input.RELOCATION_SIZE)
-                    at += 1
-                    // (Seen by scan, but the file is read again: one
-                    // written over since says anything.)
-                    if !isInside(object, section, &relocation) || startsBefore(linker, &relocation, bytes) || (isGotRelative(relocation.kind) && word >= linker.*.gotWords.*.length && linker.*.targets[relocation.symbol - 1].kind != IMPORTED) {
-                        return fail(linker, WRITTEN_OVER, object.*.pathPointer, object.*.pathLength)
-                    }
-                    if !relocate(linker, object, &relocation, places, section.*.placed, bytes, &word) { return false }
-                }
+            var part = @intCast(usize, section.*.firstPart)
+            const end = part + @intCast(usize, section.*.partCount)
+            while part < end {
+                if link_input.isReached(&object.*.parts[part]) && !writeCodePart(linker, output, object, section, &object.*.parts[part], text, places) { return false }
+                part += 1
             }
         }
         link_input.release(object)
+    }
+    return true
+}
+
+fn writeCodePart(linker: *Linker, output: *Output, object: *Object, section: *const link_input.Section, part: *const link_input.Part, text: usize, places: *const Places) -> bool {
+    const length = link_input.lengthOf(section, part)
+    const start = @intCast(usize, part.*.start)
+    const base = link_input.placeOf(part)
+    if !link_output.padTo(output, text + base, 0xCC) { return false }
+    if length == 0 { return true }
+    const bytes = link_output.room(output, length)
+    if bytes == 0 { return false }
+    mem.copy(bytesAt(bytes), pointer(section.*.bytes + start), length)
+    if part.*.state & link_input.HAS_ADDRESSES == 0 { return true }
+    var records = link_input.recordsOf(object, section, part)
+    while true {
+        const record = link_input.nextRecord(&records)
+        if record == 0 { return true }
+        const relocation = readRelocation(record, start)
+        // (Seen by scan, but the file is read again: one written over
+        // since says anything.)
+        if !isInside(object, length, &relocation) || startsBefore(linker, &relocation, bytes) || (isGotRelative(relocation.kind) && linker.*.gotWordsRead >= linker.*.gotWords.*.length && linker.*.targets[relocation.symbol - 1].kind != IMPORTED) {
+            return fail(linker, WRITTEN_OVER, object.*.pathPointer, object.*.pathLength)
+        }
+        if !relocate(linker, object, &relocation, places, base, bytes) { return false }
     }
     return true
 }
@@ -1371,8 +1513,11 @@ fn writeStubs(linker: *Linker, output: *Output, text: usize, places: *const Plac
     return true
 }
 
-// The objects' data at `data` of the file (their zero data is not in it).
-fn writeData(linker: *Linker, output: *Output, data: usize) -> bool {
+// The objects' data from where the file is at now on: what the data area
+// holds in the file, or the read-only data (`constant`).
+fn writeData(linker: *Linker, output: *Output, constant: bool) -> bool {
+    const area: usize = if constant { link_tables.CONSTANT_DATA } else { 0 }
+    const from = link_output.position(output) -% area
     var index: usize = 0
     while index < objectCount(linker) {
         const object = objectAt(linker, index)
@@ -1382,10 +1527,62 @@ fn writeData(linker: *Linker, output: *Output, data: usize) -> bool {
         while section_index < object.*.sectionCount {
             const section = &object.*.sections[section_index]
             section_index += 1
-            if section.*.kind != relocatable.DATA || encoder_module.inZeroData(section.*.placed) { continue }
-            if !link_output.padTo(output, data + section.*.placed, 0) || !link_output.write(output, section.*.bytes, section.*.length) { return false }
-            link_input.releasePart(object, section.*.bytes, section.*.length)
+            if section.*.kind != relocatable.DATA && section.*.kind != relocatable.CONSTANT { continue }
+            var part = @intCast(usize, section.*.firstPart)
+            const end = part + @intCast(usize, section.*.partCount)
+            while part < end {
+                const written = &object.*.parts[part]
+                part += 1
+                if written.*.state & (link_input.IS_REACHED | link_input.IS_SHARED) != link_input.IS_REACHED { continue }
+                const place = link_input.placeOf(written)
+                if place < area || (!constant && encoder_module.inZeroData(place)) { continue }
+                if !link_output.padTo(output, from +% place, 0) || !writeDataPart(linker, output, object, section, written) { return false }
+            }
         }
+    }
+    return true
+}
+
+fn writeDataPart(linker: *Linker, output: *Output, object: *Object, section: *const link_input.Section, part: *const link_input.Part) -> bool {
+    const length = link_input.lengthOf(section, part)
+    const start = @intCast(usize, part.*.start)
+    const bytes = section.*.bytes + start
+    if part.*.state & link_input.HAS_ADDRESSES == 0 {
+        const wrote = link_output.write(output, bytes, length)
+        if section.*.whole { link_input.releasePart(object, bytes, length) }
+        return wrote
+    }
+    const room = link_output.room(output, length)
+    if room == 0 { return false }
+    mem.copy(bytesAt(room), pointer(bytes), length)
+    var target: Target = undefined
+    var records = link_input.recordsOf(object, section, part)
+    while true {
+        const record = link_input.nextRecord(&records)
+        if record == 0 { return true }
+        const relocation = readRelocation(record, start)
+        // (As in writeCodePart.)
+        if !isInside(object, length, &relocation) || relocation.kind != relocatable.R_64 { return fail(linker, WRITTEN_OVER, object.*.pathPointer, object.*.pathLength) }
+        findTarget(linker, object, relocation.symbol - 1, &target)
+        if target.kind != IMPORTED { putAddress(room + relocation.offset, addressOf(linker, &target) +% @bitCast(usize, relocation.addend)) }
+    }
+    return true
+}
+
+fn putAddress(place: usize, address: usize) -> void {
+    unsafe { @ptrFromInt(*u64, place).* = @intCast(u64, address) }
+}
+
+// The words GOT-relative references to the program's own names read.
+fn writeGotWords(linker: *Linker, output: *Output) -> bool {
+    if linker.*.gotWords.*.length == 0 { return true }
+    if !link_output.padTo(output, linker.*.program.dataBase - elf64.LOAD_VADDR + linker.*.gotWordsAt, 0) { return false }
+    var index: usize = 0
+    while index < linker.*.gotWords.*.length {
+        const room = link_output.room(output, 8)
+        if room == 0 { return false }
+        unsafe { putAddress(room, addressOf(linker, @ptrCast(*Target, vector.Vector.at(linker.*.gotWords.*, index)))) }
+        index += 1
     }
     return true
 }
@@ -1421,6 +1618,23 @@ pub fn writeMap(linker: *Linker, path: [*]const u8) -> bool {
     return false
 }
 
+// Where the object's first code is (NONE: it has none).
+fn firstCode(object: *const Object) -> usize {
+    var index: usize = 0
+    while index < object.*.sectionCount {
+        const section = &object.*.sections[index]
+        index += 1
+        if section.*.kind != relocatable.TEXT { continue }
+        var part = @intCast(usize, section.*.firstPart)
+        const end = part + @intCast(usize, section.*.partCount)
+        while part < end {
+            if link_input.isReached(&object.*.parts[part]) { return link_input.placeOf(&object.*.parts[part]) }
+            part += 1
+        }
+    }
+    return NONE
+}
+
 fn writeMapLines(linker: *Linker, output: *Output) -> bool {
     var symbol: link_input.Symbol = undefined
     var index: usize = 0
@@ -1428,18 +1642,18 @@ fn writeMapLines(linker: *Linker, output: *Output) -> bool {
         const object = objectAt(linker, index)
         index += 1
         if !object.*.included { continue }
-        var section: usize = 0
-        while section < object.*.sectionCount && object.*.sections[section].kind != relocatable.TEXT { section += 1 }
-        if section == object.*.sectionCount { continue }
-        if !mapPlace(output, object.*.sections[section].placed) || !link_output.writeText(output, "@object ") || !link_output.write(output, @intFromPtr(object.*.pathPointer), object.*.pathLength) || !link_output.writeText(output, "\n") { return false }
+        const code = firstCode(object)
+        if code == NONE { continue }
+        if !mapPlace(output, code) || !link_output.writeText(output, "@object ") || !link_output.write(output, @intFromPtr(object.*.pathPointer), object.*.pathLength) || !link_output.writeText(output, "\n") { return false }
         var at: usize = 0
         while at < object.*.symbolCount {
+            const symbol_index = at
             link_input.symbolAt(object, at, &symbol)
             at += 1
-            if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE || object.*.sections[symbol.section].kind != relocatable.TEXT { continue }
+            if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE || object.*.sections[symbol.section].kind != relocatable.TEXT || !link_input.isPlaced(object, symbol_index) { continue }
             const length = link_input.nameLength(object, symbol.name)
             if length == 0 || link_input.isMarkName(object, symbol.name) { continue }
-            if !mapPlace(output, object.*.sections[symbol.section].placed + symbol.value) || !link_output.write(output, symbol.name, length) || !link_output.writeText(output, "\n") { return false }
+            if !mapPlace(output, link_input.placeOfSymbol(object, symbol_index, &symbol)) || !link_output.write(output, symbol.name, length) || !link_output.writeText(output, "\n") { return false }
         }
         link_input.release(object)
     }

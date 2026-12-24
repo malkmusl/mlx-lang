@@ -9,8 +9,10 @@
 // the definition the program uses; another object's definition of the
 // name (a weak copy of an inline function) is a local of the same name,
 // since that object's own calls may still reach its copy. A function its object
-// gives no size (mlx-cc's do not) gets the distance to the next function
-// of its section. Each name is kept once in .strtab.
+// gives no size gets the distance to the next function of its section or
+// part. What is not in the program (a divided object's parts nobody refers
+// to, link_parts.mlx) is not in the tables either, nor are literals. Each
+// name is kept once in .strtab.
 //
 // .mlx_lines, in the form of the Mlx compiler's line table (see
 // symbol_table.mlx) but marked MLXFUNCS, comes from the objects' `@at PATH:LINE`
@@ -65,6 +67,10 @@ const OFFSET_MASK: usize = 1099511627775
 // .strtab's offsets are 32 bits wide.
 const MOST_STRINGS: usize = 4294967295
 
+// Where the read-only data is, among the places in the data: those from
+// this on. (Those from encoder.ZERO_DATA on are the zero data's.)
+pub const CONSTANT_DATA: usize = 2199023255552
+
 // In a name's flags (names.mlx): the program defines it.
 pub const DEFINED: u32 = 8
 
@@ -81,10 +87,13 @@ pub const Program = struct {
     objects: *vector.Vector
     names: *Names
     stubs: *vector.Vector
-    // The addresses of the code, the data area and the zero data.
+    // The addresses of the code, the data area, the zero data and the
+    // read-only data, and the section the last is.
     textBase: usize
     dataBase: usize
     zeroBase: usize
+    constantBase: usize
+    constantSection: usize
     // The linker's own code: where _start ends, where __mlxcc_fini
     // (NONE: none) and __mlxcc_init start, where it all ends.
     startEnd: usize
@@ -96,6 +105,17 @@ pub const Program = struct {
     locals: usize
     globals: usize
     marks: usize
+}
+
+// The address of the data placed at `place`.
+pub fn dataAddress(program: *const Program, place: usize) -> usize {
+    if place >= CONSTANT_DATA { return program.*.constantBase + (place - CONSTANT_DATA) }
+    return if encoder_module.inZeroData(place) { program.*.zeroBase + (place - encoder_module.ZERO_DATA) } else { program.*.dataBase + place }
+}
+
+fn dataSection(program: *const Program, place: usize) -> usize {
+    if place >= CONSTANT_DATA { return program.*.constantSection }
+    return if encoder_module.inZeroData(place) { ZERO_SECTION } else { DATA_SECTION }
 }
 
 const Tables = struct {
@@ -263,13 +283,14 @@ fn isMark(object: *const Object, symbol: *const link_input.Symbol) -> bool {
     return symbol.*.binding == relocatable.LOCAL && link_input.isMarkName(object, symbol.*.name)
 }
 
-// Whether the symbol goes into .symtab: a function or variable of the
-// program with a name. (What the linker counts by: count.)
-fn belongs(object: *const Object, symbol: *const link_input.Symbol) -> bool {
+// Whether the symbol `index` goes into .symtab: a function or variable of
+// the program with a name. (What the linker counts by: count.)
+fn belongs(object: *const Object, index: usize, symbol: *const link_input.Symbol) -> bool {
     if symbol.*.kind != STT_FUNC && symbol.*.kind != STT_OBJECT { return false }
     if symbol.*.section == NONE || symbol.*.section == relocatable.ABSOLUTE { return false }
     const kind = object.*.sections[symbol.*.section].kind
-    if kind != relocatable.TEXT && kind != relocatable.DATA && kind != relocatable.BSS { return false }
+    if kind != relocatable.TEXT && kind != relocatable.DATA && kind != relocatable.BSS && kind != relocatable.CONSTANT { return false }
+    if !link_input.isPlaced(object, index) || link_input.namesLiteral(object, index) { return false }
     return link_input.nameLength(object, symbol.*.name) != 0 && !isMark(object, symbol)
 }
 
@@ -283,8 +304,8 @@ fn isChosen(names: *Names, reference: u32, object_index: usize, index: usize) ->
 
 // Adds the symbol to the counts of `program`.
 pub fn count(program: *Program, object: *const Object, object_index: usize, index: usize, symbol: *const link_input.Symbol) -> void {
-    if symbol.*.binding == relocatable.LOCAL && symbol.*.section != NONE && symbol.*.section != relocatable.ABSOLUTE && object.*.sections[symbol.*.section].kind == relocatable.TEXT { program.*.marks += 1 }
-    if !belongs(object, symbol) { return }
+    if symbol.*.binding == relocatable.LOCAL && symbol.*.section != NONE && symbol.*.section != relocatable.ABSOLUTE && object.*.sections[symbol.*.section].kind == relocatable.TEXT && link_input.isPlaced(object, index) { program.*.marks += 1 }
+    if !belongs(object, index, symbol) { return }
     if isChosen(program.*.names, link_input.referenceAt(object, index), object_index, index) { program.*.globals += 1 } else { program.*.locals += 1 }
 }
 
@@ -312,26 +333,19 @@ fn addObject(t: *Tables, object_index: usize) -> bool {
         const symbol_index = index
         link_input.symbolAt(object, index, &symbol)
         index += 1
-        if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE { continue }
+        if symbol.section == NONE || symbol.section == relocatable.ABSOLUTE || !link_input.isPlaced(object, symbol_index) { continue }
+        const place = link_input.placeOfSymbol(object, symbol_index, &symbol)
         const section = &object.*.sections[symbol.section]
         var text: [*]const u8 = undefined
         unsafe { text = @ptrFromInt([*]const u8, symbol.name) }
         if isMark(object, &symbol) {
-            if section.*.kind == relocatable.TEXT && !addMark(t, text, link_input.nameLength(object, symbol.name), section.*.placed + symbol.value) { return false }
+            if section.*.kind == relocatable.TEXT && !addMark(t, text, link_input.nameLength(object, symbol.name), place) { return false }
             continue
         }
-        if !belongs(object, &symbol) { continue }
-        var shndx = DATA_SECTION
-        var address: usize = 0
-        if section.*.kind == relocatable.TEXT {
-            shndx = TEXT_SECTION
-            address = program.*.textBase + section.*.placed + symbol.value
-        } else if encoder_module.inZeroData(section.*.placed) {
-            shndx = ZERO_SECTION
-            address = program.*.zeroBase + (section.*.placed - encoder_module.ZERO_DATA) + symbol.value
-        } else {
-            address = program.*.dataBase + section.*.placed + symbol.value
-        }
+        if !belongs(object, symbol_index, &symbol) { continue }
+        const in_code = section.*.kind == relocatable.TEXT
+        const shndx = if in_code { TEXT_SECTION } else { dataSection(program, place) }
+        const address = if in_code { program.*.textBase + place } else { dataAddress(program, place) }
         // The definition the program uses is the global; another object's
         // of the same name (an inline function's copy a weak definition
         // elsewhere replaced) is still called by its own object's code: a
@@ -343,11 +357,10 @@ fn addObject(t: *Tables, object_index: usize) -> bool {
         var size = symbol.size
         if size == 0 && symbol.kind == STT_FUNC && section.*.kind == relocatable.TEXT {
             const next = startAfter(sorted, starts, (symbol.section << OFFSET_BITS) | symbol.value)
-            if next != NONE && next >> OFFSET_BITS == symbol.section {
-                size = (next & OFFSET_MASK) - symbol.value
-            } else if section.*.length > symbol.value {
-                size = section.*.length - symbol.value
-            }
+            const part = &object.*.parts[@intCast(usize, link_input.partOfSymbol(object, symbol_index))]
+            var end = @intCast(usize, part.*.start) + link_input.lengthOf(section, part)
+            if next != NONE && next >> OFFSET_BITS == symbol.section && next & OFFSET_MASK < end { end = next & OFFSET_MASK }
+            if end > symbol.value { size = end - symbol.value }
         }
         var number = reference & link_input.NAME_BITS
         if reference == link_input.NO_REFERENCE {

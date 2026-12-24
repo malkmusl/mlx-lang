@@ -1,0 +1,390 @@
+// Which parts of the objects (link_input.Part) the program is made of, and
+// why.
+//
+// A divided object's part is in the program when something that is refers
+// to it: main, the functions the objects have called at start and exit and
+// the parts an object says stay (`__attribute__((used))`) are where that
+// begins, and an object that is not divided, which stays whole. A
+// reference by a name leads to the definition the program uses of it
+// (link.mlx's choose), so that another object's weak definition of the
+// name is left out with all that only it refers to; a reference to a
+// name nobody defines makes an import, but only from a part that stays.
+//
+// The parts still to be looked through are chained in their objects,
+// through the words that say their places later, and the objects with such
+// parts wait in a queue: each is gone through for all of its parts at once,
+// and its file's pages go back after that.
+const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
+const vector = @import("../../../std/bootstrap/vector.mlx")
+const relocatable = @import("./relocatable.mlx")
+const names_module = @import("./names.mlx")
+const link_input = @import("./link_input.mlx")
+const link_output = @import("./link_output.mlx")
+const link_tables = @import("./link_tables.mlx")
+
+pub const Allocator = allocator_module.Allocator
+const Object = link_input.Object
+const Part = link_input.Part
+const Names = names_module.Names
+const Output = link_output.Output
+
+const NONE: usize = relocatable.NONE
+const NO_INDEX: u32 = link_input.NO_INDEX
+
+// In a name's flags (names.mlx): something in the program refers to it
+// and does not define it, weakly or not.
+pub const WANTED_WEAKLY: u32 = 128
+pub const WANTED: u32 = 256
+
+// Who referred to a part first: the object's number above PARENT_OBJECT,
+// the part's own below.
+const PARENT_OBJECT: u6 = 32
+// Nobody: it is where it begins.
+const NOBODY: u64 = 18446744073709551615
+
+pub const Reach = struct {
+    allocator: Allocator
+    // The objects (Object, by address) and the names.
+    objects: *vector.Vector
+    names: *Names
+    // Every part stays (--no-gc-sections).
+    all: bool
+    // Whether to keep who referred to each part (--why-live).
+    traced: bool
+    // The objects that wait, a ring with room for each once.
+    queue: [*]u32
+    first: usize
+    waiting: usize
+}
+
+fn objectAt(reach: *const Reach, index: usize) -> *Object {
+    unsafe { return @ptrFromInt(*Object, @ptrCast(*usize, vector.Vector.at(reach.*.objects.*, index)).*) }
+}
+
+fn parentsOf(object: *const Object) -> [*]u64 {
+    unsafe { return @ptrFromInt([*]u64, object.*.parents) }
+}
+
+// The part `part` of the object `index` is in the program, for `parent`
+// refers to it.
+fn take(reach: *Reach, index: usize, part: u32, parent: u64) -> void {
+    const object = objectAt(reach, index)
+    const taken = &object.*.parts[@intCast(usize, part)]
+    if link_input.isReached(taken) { return }
+    taken.*.state |= link_input.IS_REACHED
+    if object.*.parents != 0 { parentsOf(object)[@intCast(usize, part)] = parent }
+    // (An undivided object's references are its names: takeNames.)
+    if !object.*.divided || taken.*.state & link_input.HAS_ADDRESSES == 0 { return }
+    link_input.setPlace(taken, @intCast(usize, object.*.pending))
+    object.*.pending = part + 1
+    if object.*.waiting { return }
+    object.*.waiting = true
+    reach.*.queue[(reach.*.first + reach.*.waiting) % reach.*.objects.*.length] = @intCast(u32, index)
+    reach.*.waiting += 1
+}
+
+// What the name of `reference` stands for is in the program.
+fn takeName(reach: *Reach, reference: u32, parent: u64) -> void {
+    const name = names_module.at(reach.*.names, reference & link_input.NAME_BITS)
+    if name.*.flags & link_tables.DEFINED == 0 {
+        if reference & link_input.DEFINES == 0 { name.*.flags |= if reference & link_input.IS_WEAK != 0 { WANTED_WEAKLY } else { WANTED } }
+        return
+    }
+    const definer = objectAt(reach, @intCast(usize, name.*.object))
+    if !definer.*.divided { return }
+    const part = definer.*.partOf[@intCast(usize, name.*.symbol)]
+    if part != NO_INDEX { take(reach, @intCast(usize, name.*.object), part, parent) }
+}
+
+// Every name an undivided object has, defined there or not, is one it may
+// refer to.
+fn takeNames(reach: *Reach, index: usize) -> void {
+    const object = objectAt(reach, index)
+    const count = object.*.symbolCount - object.*.firstGlobal
+    var at: usize = 0
+    while at < count {
+        const reference = object.*.references[at]
+        if reference != link_input.NO_REFERENCE { takeName(reach, reference, @intCast(u64, index) << PARENT_OBJECT) }
+        at += 1
+    }
+}
+
+// What the parts of the object that wait refer to.
+fn lookThrough(reach: *Reach, index: usize) -> void {
+    const object = objectAt(reach, index)
+    while object.*.pending != 0 {
+        const number = @intCast(usize, object.*.pending) - 1
+        const part = &object.*.parts[number]
+        object.*.pending = @intCast(u32, link_input.placeOf(part))
+        link_input.setPlace(part, 0)
+        const parent = (@intCast(u64, index) << PARENT_OBJECT) | @intCast(u64, number)
+        var records = link_input.recordsOf(object, &object.*.sections[link_input.sectionOfPart(object, number)], part)
+        while true {
+            const record = link_input.nextRecord(&records)
+            if record == 0 { break }
+            const symbol = link_input.symbolOfRecord(record)
+            // (By no symbol: link.mlx's scan refuses it.)
+            if symbol >= object.*.symbolCount { continue }
+            const reference = link_input.referenceAt(object, symbol)
+            if reference != link_input.NO_REFERENCE {
+                takeName(reach, reference, parent)
+            } else if object.*.partOf[symbol] != NO_INDEX {
+                take(reach, index, object.*.partOf[symbol], parent)
+            }
+        }
+    }
+}
+
+// Finds the parts of the program: IS_REACHED in each one's state, and
+// WANTED or WANTED_WEAKLY in the flags of the names it refers to and has
+// not. False without memory.
+pub fn find(reach: *Reach) -> bool {
+    const count = reach.*.objects.*.length
+    const queue_memory = reach.*.allocator.alloc(count * 4 + 4, 4)
+    if queue_memory == null { return false }
+    unsafe { reach.*.queue = @ptrCast([*]u32, queue_memory.?) }
+    reach.*.first = 0
+    reach.*.waiting = 0
+    var index: usize = 0
+    while index < count {
+        const object = objectAt(reach, index)
+        if object.*.included && !begin(reach, index) { return false }
+        index += 1
+    }
+    const main = names_module.find(reach.*.names, link_input.pointer("main"), 4, names_module.hashOf(link_input.pointer("main"), 4))
+    if main != names_module.NONE { takeName(reach, main | link_input.DEFINES, NOBODY) }
+    while reach.*.waiting > 0 {
+        const next = @intCast(usize, reach.*.queue[reach.*.first])
+        reach.*.first = (reach.*.first + 1) % count
+        reach.*.waiting -= 1
+        const object = objectAt(reach, next)
+        lookThrough(reach, next)
+        object.*.waiting = false
+        link_input.release(object)
+    }
+    reach.*.allocator.free(queue_memory.?, count * 4 + 4, 4)
+    return true
+}
+
+// The parts of an object that stay whoever refers to them.
+fn begin(reach: *Reach, index: usize) -> bool {
+    const object = objectAt(reach, index)
+    if reach.*.traced && object.*.partCount > 0 {
+        const memory = reach.*.allocator.alloc(object.*.partCount * 8, 8)
+        if memory == null { return false }
+        object.*.parents = @intFromPtr(memory.?)
+    }
+    const whole = reach.*.all || !object.*.divided
+    var section: usize = 0
+    while section < object.*.sectionCount {
+        const place = &object.*.sections[section]
+        section += 1
+        const starts = place.*.kind == relocatable.INIT || place.*.kind == relocatable.FINI || place.*.kind == relocatable.PREINIT
+        var part = place.*.firstPart
+        const end = part + place.*.partCount
+        while part < end {
+            if whole || starts || object.*.parts[@intCast(usize, part)].state & link_input.IS_KEPT != 0 { take(reach, index, part, NOBODY) }
+            part += 1
+        }
+    }
+    if !object.*.divided { takeNames(reach, index) }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// What was left out (--print-gc-sections)
+
+const LARGEST: usize = 40
+
+const Dropped = struct {
+    size: usize
+    object: usize
+    symbol: usize
+}
+
+const Largest = struct {
+    records: [40]Dropped
+    count: usize
+}
+
+// Writes how many parts, of how many bytes, the program goes without, and
+// the names of the largest.
+pub fn writeDropped(reach: *Reach, output: *Output) -> bool {
+    // By what a part was: code, data; each a copy of a definition the
+    // program has from another object, or what nobody refers to.
+    var counts = [4]usize{ 0, 0, 0, 0 }
+    var sizes = [4]usize{ 0, 0, 0, 0 }
+    var shared: usize = 0
+    var shared_size: usize = 0
+    var largest = Largest.{ .records = undefined, .count = 0 }
+    var index: usize = 0
+    while index < reach.*.objects.*.length {
+        const object = objectAt(reach, index)
+        if object.*.included && object.*.divided {
+            countShared(object, &shared, &shared_size)
+            var at: usize = 0
+            while at < object.*.symbolCount {
+                const symbol_index = at
+                const number = object.*.partOf[at]
+                at += 1
+                if number == NO_INDEX { continue }
+                const part = &object.*.parts[@intCast(usize, number)]
+                // (Once, by the first of its names.)
+                if part.*.state & (link_input.IS_REACHED | link_input.IS_COUNTED) != 0 { continue }
+                var symbol: link_input.Symbol = undefined
+                link_input.symbolAt(object, symbol_index, &symbol)
+                const section = &object.*.sections[symbol.section]
+                if symbol.size == 0 || section.*.whole { continue }
+                part.*.state |= link_input.IS_COUNTED
+                const reference = link_input.referenceAt(object, symbol_index)
+                const copy = reference != link_input.NO_REFERENCE && @intCast(usize, names_module.at(reach.*.names, reference & link_input.NAME_BITS).*.object) != index
+                const kind: usize = (if section.*.kind == relocatable.TEXT { 0 } else { 2 }) + (if copy { 0 } else { 1 })
+                counts[kind] += 1
+                sizes[kind] += symbol.size
+                keepLargest(&largest, Dropped.{ .size = symbol.size, .object = index, .symbol = symbol_index })
+            }
+            link_input.release(object)
+        }
+        index += 1
+    }
+    if !writeCount(output, counts[0], sizes[0], "functions another object's definition stands for") { return false }
+    if !writeCount(output, counts[1], sizes[1], "functions nobody refers to") { return false }
+    if !writeCount(output, counts[2], sizes[2], "variables and tables another object's definition stands for") { return false }
+    if !writeCount(output, counts[3], sizes[3], "variables, tables and literals nobody refers to") { return false }
+    if !writeCount(output, shared, shared_size, "literals an equal one stands for") { return false }
+    index = 0
+    while index < largest.count {
+        const dropped = largest.records[index]
+        if !writeNumber(output, dropped.size, 12) || !link_output.writeText(output, " ") || !writeSymbol(output, objectAt(reach, dropped.object), dropped.symbol) { return false }
+        index += 1
+    }
+    return true
+}
+
+// `dropped` among the largest, which are the largest first.
+fn keepLargest(largest: *Largest, dropped: Dropped) -> void {
+    var at = largest.*.count
+    if at == LARGEST {
+        if dropped.size <= largest.*.records[at - 1].size { return }
+        at -= 1
+    } else {
+        largest.*.count += 1
+    }
+    while at > 0 && largest.*.records[at - 1].size < dropped.size {
+        largest.*.records[at] = largest.*.records[at - 1]
+        at -= 1
+    }
+    largest.*.records[at] = dropped
+}
+
+fn countShared(object: *const Object, count: *usize, size: *usize) -> void {
+    var part: usize = 0
+    while part < object.*.partCount {
+        if object.*.parts[part].state & link_input.IS_SHARED != 0 {
+            count.* += 1
+            size.* += @intCast(usize, object.*.parts[part].length)
+        }
+        part += 1
+    }
+}
+
+fn writeNumber(output: *Output, value: usize, width: usize) -> bool {
+    const place = link_output.room(output, width)
+    if place == 0 { return false }
+    var rest = value
+    var at = width
+    while at > 0 {
+        at -= 1
+        unsafe { @ptrFromInt([*]u8, place)[at] = if rest > 0 || at == width - 1 { 48 + @intCast(u8, rest % 10) } else { 32 } }
+        rest = rest / 10
+    }
+    return true
+}
+
+fn writeCount(output: *Output, count: usize, size: usize, what: []const u8) -> bool {
+    return writeNumber(output, count, 9) && writeNumber(output, size, 12) && link_output.writeText(output, " bytes: ") && link_output.writeText(output, what) && link_output.writeText(output, "\n")
+}
+
+// `NAME (PATH)` and the line's end.
+fn writeSymbol(output: *Output, object: *const Object, index: usize) -> bool {
+    var symbol: link_input.Symbol = undefined
+    link_input.symbolAt(object, index, &symbol)
+    return link_output.write(output, symbol.name, link_input.nameLength(object, symbol.name)) && writePath(output, object)
+}
+
+fn writePath(output: *Output, object: *const Object) -> bool {
+    return link_output.writeText(output, " (") && link_output.write(output, @intFromPtr(object.*.pathPointer), object.*.pathLength) && link_output.writeText(output, ")\n")
+}
+
+// ---------------------------------------------------------------------------
+// Why a part stayed (--why-live)
+
+// Writes the chain of references from what the name `text` names back to
+// where it begins, one part a line; `traced` when the parts were found.
+pub fn writeWhy(reach: *Reach, output: *Output, text: [*]const u8, length: usize) -> bool {
+    var found = false
+    var index: usize = 0
+    while index < reach.*.objects.*.length {
+        const object = objectAt(reach, index)
+        if object.*.included && object.*.divided {
+            const at = symbolNamed(object, text, length)
+            if at != NONE && link_input.isPlaced(object, at) {
+                found = true
+                if !writeChain(reach, output, index, object.*.partOf[at]) { return false }
+            }
+            link_input.release(object)
+        }
+        index += 1
+    }
+    return found || (link_output.write(output, @intFromPtr(text), length) && link_output.writeText(output, ": not in the program, or of an object that is not divided into parts\n"))
+}
+
+// The symbol of a part named so that is in the program; else any (NONE).
+fn symbolNamed(object: *const Object, text: [*]const u8, length: usize) -> usize {
+    var symbol: link_input.Symbol = undefined
+    var other = NONE
+    var at: usize = 0
+    while at < object.*.symbolCount {
+        if object.*.partOf[at] != NO_INDEX {
+            link_input.symbolAt(object, at, &symbol)
+            if link_input.isNamed(object, symbol.name, text, length) {
+                if link_input.isPlaced(object, at) { return at }
+                other = at
+            }
+        }
+        at += 1
+    }
+    return other
+}
+
+fn writeChain(reach: *Reach, output: *Output, first_object: usize, first_part: u32) -> bool {
+    var index = first_object
+    var part = first_part
+    var begun = false
+    while true {
+        const object = objectAt(reach, index)
+        if begun && !link_output.writeText(output, "  from ") { return false }
+        if !writePart(output, object, part) { return false }
+        begun = true
+        if !object.*.divided { return true }
+        const parent = parentsOf(object)[@intCast(usize, part)]
+        if parent == NOBODY { return link_output.writeText(output, "  which stays by itself\n") }
+        index = @intCast(usize, parent >> PARENT_OBJECT)
+        part = @intCast(u32, parent & 4294967295)
+    }
+    return true
+}
+
+// The part by the first symbol that has its size.
+fn writePart(output: *Output, object: *const Object, part: u32) -> bool {
+    var symbol: link_input.Symbol = undefined
+    var at: usize = 0
+    while object.*.divided && at < object.*.symbolCount {
+        if object.*.partOf[at] == part {
+            link_input.symbolAt(object, at, &symbol)
+            if symbol.size > 0 { return writeSymbol(output, object, at) }
+        }
+        at += 1
+    }
+    return link_output.writeText(output, if object.*.divided { "a section" } else { "an object that stays whole" }) && writePath(output, object)
+}

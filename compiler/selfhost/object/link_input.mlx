@@ -19,9 +19,19 @@
 // takes the pages past its new end away: a read there ends the link with
 // SIGBUS, which the crash report says, and no program is written either
 // (link_output.mlx).
+//
+// What of an object goes into the program is decided part by part (Part).
+// A divided object (relocatable.mlx) says where its parts are: each
+// function, variable and literal is one, and they lie here sorted by their
+// places, so that a place is found among them, and each symbol has the
+// number of its part. Any other object's sections are a part each. The
+// relocations of a divided section are in the order of their places
+// (sorted in memory when its file has them otherwise), so that a part's own
+// are found too.
 const allocator_module = @import("../../../std/bootstrap/allocator.mlx")
 const fs = @import("../../../std/bootstrap/fs.mlx")
 const relocatable = @import("./relocatable.mlx")
+const record_sort = @import("./record_sort.mlx")
 const names_module = @import("./names.mlx")
 
 pub const Allocator = allocator_module.Allocator
@@ -42,6 +52,7 @@ const SHT_INIT_ARRAY: usize = 14
 const SHT_FINI_ARRAY: usize = 15
 const SHT_PREINIT_ARRAY: usize = 16
 const SHT_SYMTAB_SHNDX: usize = 18
+const SHF_WRITE: usize = 1
 const SHF_ALLOC: usize = 2
 const SHF_EXECINSTR: usize = 4
 const SHF_TLS: usize = 1024
@@ -117,15 +128,17 @@ pub fn unchanged(file: *const File) -> bool {
 // The objects
 
 pub const Section = struct {
-    // Its bytes (an address, 0 for none).
+    // Its bytes (an address, 0 for none: zero data).
     bytes: usize
     length: usize
     alignment: usize
-    // Where the linker placed it: an offset in the program's code (TEXT),
-    // data area (DATA, BSS) or TLS image (TDATA).
-    placed: usize
-    priority: u32
+    // Its parts, one after the other among the object's; `whole`: one, the
+    // section itself, whose length and alignment are the section's.
+    firstPart: u32
+    partCount: u32
+    whole: bool
     kind: u8
+    priority: u32
     // Its relocations: the first and the last of their blocks (NO_INDEX:
     // none).
     firstBlock: u32
@@ -138,11 +151,38 @@ pub const Block = struct {
     records: usize
     count: usize
     section: u32
-    // The next block of the same section.
+    // The next block of the same section (a divided one has one block).
     next: u32
-    // The linker's: the first of the GOT words its relocations take.
-    words: u32
 }
+
+// What the linker places, shares or leaves out alone: 16 bytes, for a
+// program has some million of them.
+pub const Part = struct {
+    // Its bytes in its section (of a whole section: 0 and 0).
+    start: u32
+    length: u32
+    // PLACE_BITS: where the linker placed it, an offset in the program's
+    // code (TEXT), in its data (link_tables.dataAddress) or in its TLS
+    // image (TDATA); before that the next part that waits to be looked through
+    // (link_parts.mlx). Above them what is known of it:
+    state: usize
+}
+
+pub const PLACE_BITS: usize = 281474976710655
+// The logarithm of its alignment (5 bits).
+const ALIGNMENT_AT: u6 = 48
+// Equal ones may be one (relocatable.LITERAL).
+pub const IS_LITERAL: usize = 1 << 53
+// It stays whoever refers to it.
+pub const IS_KEPT: usize = 1 << 54
+// It is in the program.
+pub const IS_REACHED: usize = 1 << 55
+// It has relocations.
+pub const HAS_ADDRESSES: usize = 1 << 56
+// An equal literal's bytes are where it is placed: its own go nowhere.
+pub const IS_SHARED: usize = 1 << 57
+// link_parts.mlx has counted it among what is left out.
+pub const IS_COUNTED: usize = 1 << 58
 
 // A common symbol (SHN_COMMON) and the zero-data section made for it.
 const Common = struct {
@@ -186,6 +226,22 @@ pub const Object = struct {
     // each (NAME_BITS alone set: not a global one).
     firstGlobal: usize
     references: [*]u32
+    // Its parts, the sections' one after the other, and of a divided object
+    // each symbol's part (NO_INDEX: none).
+    divided: bool
+    parts: [*]Part
+    partCount: usize
+    partOf: [*]u32
+    // link_parts.mlx's: the first of its parts that wait to be looked
+    // through (its number + 1; 0: none), whether it is in the queue of
+    // those with such parts, and who referred to each part first (0: not
+    // asked for).
+    pending: u32
+    waiting: bool
+    parents: usize
+    // Why read() refused it, when it knows, and the symbol it is about.
+    problem: []const u8
+    problemSymbol: usize
 }
 
 pub const NO_REFERENCE: u32 = NAME_BITS
@@ -213,6 +269,14 @@ fn u32At(address: usize) -> usize {
 
 fn u64At(address: usize) -> usize {
     unsafe { return @intCast(usize, @ptrFromInt(*const u64, address).*) }
+}
+
+fn wordsAt(address: usize) -> [*]usize {
+    unsafe { return @ptrFromInt([*]usize, address) }
+}
+
+pub fn pointer(text: []const u8) -> [*]const u8 {
+    unsafe { return @ptrCast([*]const u8, text) }
 }
 
 fn u8At(address: usize) -> u8 {
@@ -284,12 +348,391 @@ pub fn symbolAt(object: *const Object, index: usize, result: *Symbol) -> void {
     if result.*.common { result.*.size = object.*.sections[result.*.section].length }
 }
 
+// Whether the name at `name` is `text`.
+pub fn isNamed(object: *const Object, name: usize, text: [*]const u8, length: usize) -> bool {
+    var index: usize = 0
+    while index < length {
+        if name + index >= object.*.strings + object.*.stringsLength || u8At(name + index) != text[index] { return false }
+        index += 1
+    }
+    return nameLength(object, name) == length
+}
+
 // The name of a global symbol: its number (names_module.NONE for a symbol
 // that is not global).
 pub fn referenceAt(object: *const Object, index: usize) -> u32 {
     if index < object.*.firstGlobal { return NO_REFERENCE }
     return object.*.references[index - object.*.firstGlobal]
 }
+
+// ---------------------------------------------------------------------------
+// The parts
+
+pub fn placeOf(part: *const Part) -> usize { return part.*.state & PLACE_BITS }
+
+pub fn setPlace(part: *Part, place: usize) -> void { part.*.state = (part.*.state & ~PLACE_BITS) | place }
+
+pub fn isReached(part: *const Part) -> bool { return part.*.state & IS_REACHED != 0 }
+
+pub fn lengthOf(section: *const Section, part: *const Part) -> usize { return if section.*.whole { section.*.length } else { @intCast(usize, part.*.length) } }
+
+pub fn alignmentOf(section: *const Section, part: *const Part) -> usize {
+    if section.*.whole { return section.*.alignment }
+    const one: usize = 1
+    return one << @intCast(u6, (part.*.state >> ALIGNMENT_AT) & 31)
+}
+
+// The section the part `index` is of.
+pub fn sectionOfPart(object: *const Object, index: usize) -> usize {
+    // (A whole one's number is its section's, unless the object is
+    // divided: that has few sections.)
+    if !object.*.divided { return index }
+    var section: usize = 0
+    while index >= @intCast(usize, object.*.sections[section].firstPart) + @intCast(usize, object.*.sections[section].partCount) { section += 1 }
+    return section
+}
+
+// The part the symbol `index` is in, or names (NO_INDEX: undefined,
+// absolute, or a place between the parts).
+pub fn partOfSymbol(object: *const Object, index: usize) -> u32 {
+    if object.*.divided { return object.*.partOf[index] }
+    const section = sectionOf(object, object.*.symbols + index * SYMBOL_SIZE, index)
+    return if section == NONE || section == ABSOLUTE { NO_INDEX } else { object.*.sections[section].firstPart }
+}
+
+// Whether what the symbol `index` names, one of a section, is in the
+// program (`object`, which is, may have left its part out).
+pub fn isPlaced(object: *const Object, index: usize) -> bool {
+    if !object.*.divided { return true }
+    const part = object.*.partOf[index]
+    return part != NO_INDEX && isReached(&object.*.parts[@intCast(usize, part)])
+}
+
+// Whether it names a literal: nobody asks for it by that name.
+pub fn namesLiteral(object: *const Object, index: usize) -> bool {
+    return object.*.divided && object.*.partOf[index] != NO_INDEX && object.*.parts[@intCast(usize, object.*.partOf[index])].state & IS_LITERAL != 0
+}
+
+// Where the symbol `index` of `object`, `symbol` as symbolAt tells it, is
+// placed (`value` itself for one of no section).
+pub fn placeOfSymbol(object: *const Object, index: usize, symbol: *const Symbol) -> usize {
+    const number = partOfSymbol(object, index)
+    if number == NO_INDEX { return symbol.*.value }
+    const part = &object.*.parts[@intCast(usize, number)]
+    return placeOf(part) + symbol.*.value - @intCast(usize, part.*.start)
+}
+
+// The relocations of a part, or of a whole section: nextRecord gives one
+// after the other.
+pub const Records = struct {
+    blocks: [*]const Block
+    block: u32
+    at: usize
+    end: usize
+}
+
+// The first of the block's records at `offset` or after it.
+fn firstRecordAt(block: *const Block, offset: usize) -> usize {
+    var low: usize = 0
+    var high = block.*.count
+    while low < high {
+        const middle = (low + high) / 2
+        if u64At(block.*.records + middle * RELOCATION_SIZE) < offset { low = middle + 1 } else { high = middle }
+    }
+    return low
+}
+
+pub fn recordsOf(object: *const Object, section: *const Section, part: *const Part) -> Records {
+    var records = Records.{ .blocks = object.*.blocks, .block = section.*.firstBlock, .at = 0, .end = 0 }
+    if section.*.firstBlock == NO_INDEX { return records }
+    const block = &object.*.blocks[@intCast(usize, section.*.firstBlock)]
+    records.end = block.*.count
+    if !section.*.whole {
+        records.at = firstRecordAt(block, @intCast(usize, part.*.start))
+        records.end = firstRecordAt(block, @intCast(usize, part.*.start) + @intCast(usize, part.*.length))
+    }
+    return records
+}
+
+// The address of the next record; 0 after the last.
+pub fn nextRecord(records: *Records) -> usize {
+    while records.*.block != NO_INDEX {
+        const block = &records.*.blocks[@intCast(usize, records.*.block)]
+        if records.*.at < records.*.end {
+            records.*.at += 1
+            return block.*.records + (records.*.at - 1) * RELOCATION_SIZE
+        }
+        records.*.block = block.*.next
+        records.*.at = 0
+        records.*.end = if block.*.next == NO_INDEX { 0 } else { records.*.blocks[@intCast(usize, block.*.next)].count }
+    }
+    return 0
+}
+
+// The symbol a record is by (NONE: none).
+pub fn symbolOfRecord(record: usize) -> usize { return (u64At(record + 8) >> 32) -% 1 }
+
+fn refuse(result: *Object, problem: []const u8, symbol: usize) -> bool {
+    result.*.problem = problem
+    result.*.problemSymbol = symbol
+    return false
+}
+
+// Every section a part of its own.
+fn wholeParts(result: *Object, allocator: Allocator) -> bool {
+    const memory = elements(allocator, result.*.sectionCount, @sizeOf(Part))
+    if memory == 0 { return false }
+    unsafe { result.*.parts = @ptrFromInt([*]Part, memory) }
+    result.*.partCount = 0
+    var section: usize = 0
+    while section < result.*.sectionCount {
+        addWhole(result, section)
+        section += 1
+    }
+    return true
+}
+
+fn addWhole(result: *Object, section: usize) -> void {
+    const place = &result.*.sections[section]
+    place.*.firstPart = @intCast(u32, result.*.partCount)
+    place.*.partCount = 1
+    place.*.whole = true
+    result.*.parts[result.*.partCount] = Part.{ .start = 0, .length = 0, .state = if place.*.firstBlock == NO_INDEX { 0 } else { HAS_ADDRESSES } }
+    result.*.partCount += 1
+}
+
+// Whether a section of `kind` is divided in a divided object.
+fn isDivisible(kind: u8) -> bool { return kind == relocatable.TEXT || kind == relocatable.DATA || kind == relocatable.CONSTANT || kind == relocatable.BSS }
+
+// Whether the symbol of `information` (st_info), `size` bytes in `section`,
+// is a part's.
+fn isPartSymbol(result: *const Object, section: usize, information: u8, size: usize) -> bool {
+    const kind = information & 15
+    return size > 0 && (kind == relocatable.FUNC || kind == relocatable.OBJECT) && section != NONE && section != ABSOLUTE && isDivisible(result.*.sections[section].kind)
+}
+
+const SECTION_AT: u6 = 32
+const PARTS_OVERLAP: []const u8 = "parts of a divided object that overlap, at"
+const PART_OUTSIDE: []const u8 = "a part of a divided object that goes past its section,"
+
+// The parts of a divided object, as its symbols say.
+fn divideParts(result: *Object, allocator: Allocator) -> bool {
+    result.*.divided = true
+    var section: usize = 0
+    while section < result.*.sectionCount {
+        if isDivisible(result.*.sections[section].kind) && result.*.sections[section].length > 4294967295 { return refuse(result, "a section over 4 GiB in the divided object", NONE) }
+        section += 1
+    }
+    // The parts' symbols by section and place: two words each, that and the
+    // symbol's number.
+    const symbol_count = result.*.symbolCount
+    var count: usize = 0
+    var index: usize = 0
+    while index < symbol_count {
+        const record = result.*.symbols + index * SYMBOL_SIZE
+        if isPartSymbol(result, sectionOf(result, record, index), u8At(record + 4), u64At(record + 16)) { count += 1 }
+        index += 1
+    }
+    const places_size = count * 32 + 16
+    const places_memory = allocator.alloc(places_size, 8)
+    const part_memory = elements(allocator, count + result.*.sectionCount, @sizeOf(Part))
+    const part_of = elements(allocator, symbol_count, 4)
+    if places_memory == null || part_memory == 0 || part_of == 0 { return false }
+    var places: [*]usize = undefined
+    unsafe {
+        places = @ptrCast([*]usize, places_memory.?)
+        result.*.parts = @ptrFromInt([*]Part, part_memory)
+        result.*.partOf = @ptrFromInt([*]u32, part_of)
+    }
+    result.*.partCount = 0
+    count = 0
+    index = 0
+    while index < symbol_count {
+        const record = result.*.symbols + index * SYMBOL_SIZE
+        const place = sectionOf(result, record, index)
+        const size = u64At(record + 16)
+        result.*.partOf[index] = NO_INDEX
+        if isPartSymbol(result, place, u8At(record + 4), size) {
+            const start = u64At(record + 8)
+            if !within(start, size, result.*.sections[place].length) { return refuse(result, PART_OUTSIDE, index) }
+            places[count * 2] = (place << SECTION_AT) | start
+            places[count * 2 + 1] = index
+            count += 1
+        }
+        index += 1
+    }
+    const sorted = record_sort.runs(places, places + (count * 2), count, 2)
+    var next: usize = 0
+    section = 0
+    while section < result.*.sectionCount {
+        if !isDivisible(result.*.sections[section].kind) || isCommon(result, section) {
+            addWhole(result, section)
+        } else if !divideSection(result, section, sorted, count, &next) {
+            return false
+        }
+        section += 1
+    }
+    allocator.free(places_memory.?, places_size, 8)
+    return labelParts(result) && orderRelocations(result, allocator)
+}
+
+// (A common symbol's zero data, a section of its own.)
+fn isCommon(result: *const Object, section: usize) -> bool {
+    return result.*.commonCount > 0 && section >= @intCast(usize, result.*.commons[0].section) && result.*.sections[section].bytes == 0
+}
+
+// The parts of the section, whose symbols are those of the `count` at
+// `sorted` from `next` on.
+fn divideSection(result: *Object, section: usize, sorted: [*]const usize, count: usize, next: *usize) -> bool {
+    const place = &result.*.sections[section]
+    place.*.whole = false
+    place.*.firstPart = @intCast(u32, result.*.partCount)
+    var end: usize = 0
+    var previous = NONE
+    while next.* < count && sorted[next.* * 2] >> SECTION_AT == section {
+        const start = sorted[next.* * 2] & 4294967295
+        const symbol = sorted[next.* * 2 + 1]
+        next.* += 1
+        const record = result.*.symbols + symbol * SYMBOL_SIZE
+        const size = u64At(record + 16)
+        const other = u8At(record + 5)
+        const alignment = @intCast(usize, other >> relocatable.ALIGNMENT_SHIFT)
+        if start == previous {
+            // Another name of the same part, which is as strictly aligned,
+            // and as little to be shared, as either says.
+            const part = &result.*.parts[result.*.partCount - 1]
+            if size != @intCast(usize, part.*.length) { return refuse(result, PARTS_OVERLAP, symbol) }
+            if other & relocatable.LITERAL == 0 { part.*.state &= ~IS_LITERAL }
+            if alignment << ALIGNMENT_AT > part.*.state & (31 << ALIGNMENT_AT) { part.*.state = (part.*.state & ~(31 << ALIGNMENT_AT)) | (alignment << ALIGNMENT_AT) }
+        } else {
+            if start < end { return refuse(result, PARTS_OVERLAP, symbol) }
+            result.*.parts[result.*.partCount] = Part.{ .start = @intCast(u32, start), .length = @intCast(u32, size), .state = (alignment << ALIGNMENT_AT) | (if other & relocatable.LITERAL != 0 { IS_LITERAL } else { 0 }) }
+            result.*.partCount += 1
+            previous = start
+            end = start + size
+        }
+        result.*.partOf[symbol] = @intCast(u32, result.*.partCount - 1)
+    }
+    place.*.partCount = @intCast(u32, result.*.partCount - @intCast(usize, place.*.firstPart))
+    return true
+}
+
+// The part of the divided section `place` that `offset` is inside of.
+fn partAt(result: *const Object, place: *const Section, offset: usize) -> u32 {
+    var low = @intCast(usize, place.*.firstPart)
+    var high = low + @intCast(usize, place.*.partCount)
+    const first = low
+    while low < high {
+        const middle = (low + high) / 2
+        if @intCast(usize, result.*.parts[middle].start) <= offset { low = middle + 1 } else { high = middle }
+    }
+    if low == first { return NO_INDEX }
+    const part = &result.*.parts[low - 1]
+    return if offset - @intCast(usize, part.*.start) < @intCast(usize, part.*.length) { @intCast(u32, low - 1) } else { NO_INDEX }
+}
+
+// The part of every symbol that is none's own: a label inside one, a
+// thread-local or common variable.
+fn labelParts(result: *Object) -> bool {
+    var index: usize = 0
+    while index < result.*.symbolCount {
+        const record = result.*.symbols + index * SYMBOL_SIZE
+        const section = if result.*.partOf[index] == NO_INDEX { sectionOf(result, record, index) } else { NONE }
+        if section != NONE && section != ABSOLUTE {
+            const place = &result.*.sections[section]
+            // (A divided section's own symbol names no part.)
+            if place.*.whole {
+                result.*.partOf[index] = place.*.firstPart
+            } else if u8At(record + 4) & 15 != relocatable.SECTION {
+                result.*.partOf[index] = partAt(result, place, u64At(record + 8))
+            }
+        }
+        index += 1
+    }
+    return true
+}
+
+// The relocations of each divided section in the order of their places, in
+// one block, every one inside a part.
+fn orderRelocations(result: *Object, allocator: Allocator) -> bool {
+    var section: usize = 0
+    while section < result.*.sectionCount {
+        const place = &result.*.sections[section]
+        section += 1
+        if place.*.whole || place.*.firstBlock == NO_INDEX { continue }
+        const first = &result.*.blocks[@intCast(usize, place.*.firstBlock)]
+        var records = wordsAt(first.*.records)
+        if first.*.next != NO_INDEX || record_sort.runEnd(records, 0, first.*.count, 3) < first.*.count {
+            var count: usize = 0
+            var block = place.*.firstBlock
+            while block != NO_INDEX {
+                count += result.*.blocks[@intCast(usize, block)].count
+                block = result.*.blocks[@intCast(usize, block)].next
+            }
+            const memory = elements(allocator, count, RELOCATION_SIZE)
+            if memory == 0 { return false }
+            records = wordsAt(memory)
+            var at: usize = 0
+            block = place.*.firstBlock
+            while block != NO_INDEX {
+                const from = &result.*.blocks[@intCast(usize, block)]
+                var word: usize = 0
+                while word < from.*.count * 3 {
+                    records[at] = u64At(from.*.records + word * 8)
+                    at += 1
+                    word += 1
+                }
+                block = from.*.next
+            }
+            if !record_sort.inPlace(allocator, records, count, 3) { return false }
+            first.*.records = memory
+            first.*.count = count
+            first.*.next = NO_INDEX
+            place.*.lastBlock = place.*.firstBlock
+        }
+        var part = @intCast(usize, place.*.firstPart)
+        const end = part + @intCast(usize, place.*.partCount)
+        var index: usize = 0
+        while index < first.*.count {
+            const offset = records[index * 3]
+            const symbol = records[index * 3 + 1] >> 32
+            const width: usize = if records[index * 3 + 1] & 255 == @intCast(usize, relocatable.R_64) { 8 } else { 4 }
+            while part < end && @intCast(usize, result.*.parts[part].start) + @intCast(usize, result.*.parts[part].length) <= offset { part += 1 }
+            if part == end || offset < @intCast(usize, result.*.parts[part].start) || width > @intCast(usize, result.*.parts[part].start) + @intCast(usize, result.*.parts[part].length) - offset {
+                return refuse(result, "a relocation outside the parts of a divided object, by the symbol", if symbol == 0 || symbol > result.*.symbolCount { NONE } else { symbol - 1 })
+            }
+            if symbol == 0 || symbol > result.*.symbolCount { return refuse(result, "a relocation by no symbol in the divided object", NONE) }
+            const target = sectionOf(result, result.*.symbols + (symbol - 1) * SYMBOL_SIZE, symbol - 1)
+            if result.*.partOf[symbol - 1] == NO_INDEX && target != NONE && target != ABSOLUTE {
+                return refuse(result, "a reference to a place in no part of a divided object, by the symbol", symbol - 1)
+            }
+            result.*.parts[part].state |= HAS_ADDRESSES
+            index += 1
+        }
+    }
+    return true
+}
+
+// The part of the symbol `index` stays whoever refers to it; false when it
+// has none.
+fn keepSymbol(result: *Object, index: usize) -> bool {
+    if index >= result.*.symbolCount || result.*.partOf[index] == NO_INDEX { return refuse(result, "a symbol kept that is in no part of a divided object,", if index >= result.*.symbolCount { NONE } else { index }) }
+    result.*.parts[@intCast(usize, result.*.partOf[index])].state |= IS_KEPT
+    return true
+}
+
+// What a new object has of all this.
+fn withoutParts(result: *Object) -> void {
+    result.*.divided = false
+    result.*.partCount = 0
+    result.*.pending = 0
+    result.*.waiting = false
+    result.*.parents = 0
+    result.*.problem = ""
+    result.*.problemSymbol = NONE
+}
+
+// ---------------------------------------------------------------------------
 
 // The pages of `object`'s file go back until they are needed again.
 pub fn release(object: *const Object) -> void {
@@ -352,8 +795,14 @@ fn kindOf(header: usize, names: usize, names_end: usize) -> u8 {
     if kind == SHT_FINI_ARRAY { return relocatable.FINI }
     if kind == SHT_PREINIT_ARRAY { return relocatable.PREINIT }
     if kind == SHT_NOBITS { return relocatable.BSS }
-    if kind == SHT_PROGBITS { return if flags & SHF_EXECINSTR != 0 { relocatable.TEXT } else { relocatable.DATA } }
+    if kind == SHT_PROGBITS { return if flags & SHF_EXECINSTR != 0 { relocatable.TEXT } else if flags & SHF_WRITE == 0 { relocatable.CONSTANT } else { relocatable.DATA } }
     return 0
+}
+
+// Whether the section whose header is at `header` says that its object is
+// divided into parts (`.mlx_parts`).
+fn isPartsSection(header: usize, names: usize, names_end: usize) -> bool {
+    return u32At(header + 4) == SHT_PROGBITS && u64At(header + 8) & SHF_ALLOC == 0 && startsWith(names + u32At(header), names_end, ".mlx_parts\0")
 }
 
 // Reads the object (ELF ET_REL, x86_64) of `length` bytes at `address`
@@ -366,6 +815,7 @@ pub fn read(result: *Object, allocator: Allocator, names: *Names, address: usize
     unsafe { if !relocatable.isObject(@ptrFromInt([*]const u8, address), length) { return false } }
     result.*.address = address
     result.*.length = if mapped { length } else { 0 }
+    withoutParts(result)
     const headers = u64At(address + 40)
     var header_count = u16At(address + 60)
     var names_index = u16At(address + 62)
@@ -390,11 +840,13 @@ pub fn read(result: *Object, allocator: Allocator, names: *Names, address: usize
     var symtab = NONE
     var sections_kept: usize = 0
     var block_count: usize = 0
+    var parts = NONE
     var index: usize = 0
     while index < header_count {
         const kind = u32At(first + index * HEADER_SIZE + 4)
         if kind == SHT_SYMTAB { symtab = index }
         if kind == SHT_RELA { block_count += 1 }
+        if isPartsSection(first + index * HEADER_SIZE, section_names, names_end) { parts = index }
         if kindOf(first + index * HEADER_SIZE, section_names, names_end) != 0 { sections_kept += 1 }
         index += 1
     }
@@ -522,19 +974,31 @@ pub fn read(result: *Object, allocator: Allocator, names: *Names, address: usize
         }
         index += 1
     }
+    if parts == NONE { return wholeParts(result, allocator) && readNames(result, names) }
+    const parts_offset = u64At(first + parts * HEADER_SIZE + 24)
+    const parts_size = u64At(first + parts * HEADER_SIZE + 32)
+    if !within(parts_offset, parts_size, length) || parts_size < 4 { return false }
+    if u32At(address + parts_offset) != relocatable.PARTS_VERSION { return refuse(result, "a version of .mlx_parts the linker does not know in", NONE) }
+    if !divideParts(result, allocator) { return false }
+    index = 1
+    while index < parts_size / 4 {
+        // (The null symbol is 0 there.)
+        if !keepSymbol(result, u32At(address + parts_offset + index * 4) -% 1) { return false }
+        index += 1
+    }
     return readNames(result, names)
 }
 
 fn addSection(result: *Object, kind: u8, bytes: usize, length: usize, alignment: usize) -> u32 {
     const index = result.*.sectionCount
-    result.*.sections[index] = Section.{ .bytes = bytes, .length = length, .alignment = if alignment == 0 { 1 } else { alignment }, .placed = 0, .priority = @intCast(u32, relocatable.NO_PRIORITY), .kind = kind, .firstBlock = NO_INDEX, .lastBlock = NO_INDEX }
+    result.*.sections[index] = Section.{ .bytes = bytes, .length = length, .alignment = if alignment == 0 { 1 } else { alignment }, .firstPart = 0, .partCount = 0, .whole = true, .priority = @intCast(u32, relocatable.NO_PRIORITY), .kind = kind, .firstBlock = NO_INDEX, .lastBlock = NO_INDEX }
     result.*.sectionCount = index + 1
     return @intCast(u32, index)
 }
 
 fn addBlock(result: *Object, records: usize, count: usize, section: u32) -> void {
     const index = @intCast(u32, result.*.blockCount)
-    result.*.blocks[result.*.blockCount] = Block.{ .records = records, .count = count, .section = section, .next = NO_INDEX, .words = 0 }
+    result.*.blocks[result.*.blockCount] = Block.{ .records = records, .count = count, .section = section, .next = NO_INDEX }
     result.*.blockCount += 1
     const place = &result.*.sections[@intCast(usize, section)]
     if place.*.firstBlock == NO_INDEX { place.*.firstBlock = index } else { result.*.blocks[@intCast(usize, place.*.lastBlock)].next = index }
@@ -593,6 +1057,7 @@ pub fn fromObject(result: *Object, allocator: Allocator, names: *Names, object: 
     result.*.pathLength = object.*.pathLength
     result.*.address = 0
     result.*.length = 0
+    withoutParts(result)
     var string_bytes: usize = 1
     var common_count: usize = 0
     var first_global = symbol_count
@@ -659,7 +1124,7 @@ pub fn fromObject(result: *Object, allocator: Allocator, names: *Names, object: 
         const record = symbol_memory + index * SYMBOL_SIZE
         putU32(record, string_at)
         unsafe { @ptrFromInt([*]u8, record)[4] = (symbol.*.binding << 4) | symbol.*.kind }
-        unsafe { @ptrFromInt([*]u8, record)[5] = 0 }
+        unsafe { @ptrFromInt([*]u8, record)[5] = symbol.*.other }
         var number = SHN_XINDEX
         var extended: usize = 0
         if symbol.*.section == NONE {
@@ -697,6 +1162,12 @@ pub fn fromObject(result: *Object, allocator: Allocator, names: *Names, object: 
             addBlock(result, record, 0, @intCast(u32, relocation.*.section))
         }
         result.*.blocks[result.*.blockCount - 1].count += 1
+        index += 1
+    }
+    if !(if object.*.divided { divideParts(result, allocator) } else { wholeParts(result, allocator) }) { return false }
+    index = 0
+    while object.*.divided && index < relocatable.keptCount(object) {
+        if !keepSymbol(result, relocatable.keptAt(object, index)) { return false }
         index += 1
     }
     return readNames(result, names)
