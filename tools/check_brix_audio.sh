@@ -366,6 +366,14 @@ phase_null() {
 # channels, 16 bits) on an xHCI controller. What the card is sent, QEMU
 # writes down as the WAV file named $1 (at its own rate, 44100 Hz: the
 # file says so); what follows are further arguments of QEMU.
+#
+# QEMU moves a packet of the card's every millisecond, and on a machine
+# too busy for that the output runs dry ("N underruns"; the output that
+# plays to nobody does not feel it). 420 tones of a second on a controller
+# that interrupts, by how much of the machine was idle meanwhile: more
+# than 70 %, no underrun in 302; less than 50 % (compilers, memory short),
+# underruns in 31 of 48. An underrun on a machine that is not busy is a
+# defect.
 usb_card() {
     local name=$1
     shift
@@ -445,16 +453,18 @@ phase_usb() {
     # Two outputs in one machine: main.mlx looks for USB's devices before
     # it starts the output that plays to nobody, so the card has the
     # lower number. A second of 1000 Hz into the card while two seconds of
-    # 440 Hz go to nobody: the first ends while the shell runs the second
-    # (a line of its own), and only the first is in what the card was sent.
+    # 440 Hz go to nobody, both started by one line so that they do play at
+    # the same time. Only the first is in what the card was sent: the file
+    # holds one second, and the other tone is twice as long.
     usb_card usb-two -device edu
     wait_for "^sound: $node\$"
     wait_for '^sound: /devices/sound/1 (none), 48000 Hz, 2 channels, 16 bits$'
     echo "ok   usb: with the card and QEMU's edu device the kernel has two outputs: /devices/sound/0 the card (USB is looked at first), /devices/sound/1 (none)"
-    type_line 'sound-tone 0 1000 1000 &'
-    type_line 'sound-tone 1 440 2000'
+    type_line 'sound-tone 0 1000 1000 & sound-tone 1 440 2000; echo "nobody $?"; wait $!; echo "card $?"'
     wait_for '^sound-tone: 48000 frames, 0 underruns$'
     wait_for '^sound-tone: 96000 frames, 0 underruns$'
+    wait_for '^nobody 0$'
+    wait_for '^card 0$'
     echo "ok   usb: 1 s of 1000 Hz through the card while 2 s of 440 Hz play to nobody: 48000 and 96000 frames played, 0 underruns each"
     usb_boot_ends "two outputs"
     heard usb-two 1000 1000
