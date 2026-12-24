@@ -3208,11 +3208,23 @@ begins with `hda:`, `gpu: sound` or `gpu: no sound`, and what
 `mlx-audio status` says. What the log says by itself:
 
 - `gpu: no sound on connector 2: its mode is not one this driver set`:
-  the firmware's picture was kept (F held at the start, now or at an
-  earlier one: it is remembered). There is no sound over HDMI or
-  DisplayPort on it, because the audio clock is worked out from the pixel
-  clock and that is known only for a mode the kernel set. N held at the
-  start, or a mode chosen in Settings, brings it.
+  there is no sound over HDMI or DisplayPort on a mode the firmware set,
+  because the audio clock is worked out from the pixel clock and that is
+  known only for a mode the kernel set. Another line of the log says how
+  it came to that:
+  - `gpu: plan: nothing to set (the controller shows the monitor's own
+    mode as it is)`: the firmware had the monitor's own mode already, so
+    the kernel set none. Or `gpu: plan (a): the controller runs this
+    timing already; ...`: it had the monitor's timing and stretched a
+    smaller picture, and the kernel only switched the scaler off. In both
+    cases choose a mode of another size in Settings, Display, and then
+    the first one again: the kernel sets both, and each has sound. N at
+    the start changes nothing here, and neither does choosing the mode
+    that runs: there is nothing to set then either.
+  - `gpu: this boot: the firmware's picture is kept`: F was held at the
+    start, now or at an earlier one (it is remembered). N held at the
+    next start forgets it, and the monitor's own mode is set, unless the
+    firmware has it already (above).
 - `... the monitor takes no sound`: its EDID names no sound format. A
   monitor that only has the bit for basic audio, and names none, gets
   none either, as on Linux.
