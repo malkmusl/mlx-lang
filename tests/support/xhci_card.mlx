@@ -15,7 +15,9 @@
 // endpoint's ring (the clock a packet's time on with each, what they
 // carried kept for the test, an event for those that ask for one or for
 // every one, a Ring Underrun event when the ring is empty), a packet
-// ended with an error, a Missed Service event, requests it stalls. What
+// ended with an error, a Missed Service event, requests it stalls, its
+// endpoint stopped and its ring taken up elsewhere, an event that comes
+// when its slot is long given back. What
 // the driver told it about a sound card is kept for the test: the
 // endpoint context of Configure Endpoint, the requests in their order,
 // what waits in the endpoint's ring. Every page it reads or writes for
@@ -78,11 +80,17 @@ var productLength: usize = 0 // (per run)
 // packets move it); whether every packet taken gets an event (not only
 // one that asks); the completion code the next packet taken ends with (0:
 // success); how many packets to pass over with a Missed Service event
-// before them (0: none).
+// before them (0: none); whether a Ring Underrun event names the place in
+// the ring where the controller stands (one of xHCI 1.1 and later does,
+// an older one gives 0); a transfer event to say once, whatever the slot
+// it names is by now (the slot's number times 256 and the endpoint's; 0:
+// none).
 pub var play: u32 = 0 // (per run)
 pub var eachEvent: u32 = 0 // (per run)
 pub var fault: u32 = 0 // (per run)
 pub var miss: u32 = 0 // (per run)
+pub var placed: u32 = 1 // (per run)
+pub var belated: u32 = 0 // (per run)
 
 // What it saw of a sound card. The endpoint context of the last
 // Configure Endpoint that named an isochronous endpoint (its five words),
@@ -198,10 +206,12 @@ const Slot = struct {
     taken: bool
     reports: Reader
     // A sound card's isochronous endpoint: its ring, which endpoint it is
-    // (0: none), whether the ring was found empty and said so.
+    // (0: none), whether the ring was found empty and said so, whether
+    // the endpoint is stopped (until its doorbell is rung).
     packets: Reader
     endpoint: usize
     dry: bool
+    stopped: bool
 }
 
 var commandRing: Reader = undefined // (per run)
@@ -345,6 +355,7 @@ fn command(trb: *const Trb) -> void {
                     slot[number].packets = ringOf(context)
                     slot[number].endpoint = entry
                     slot[number].dry = false
+                    slot[number].stopped = false
                     @atomicStore(u32, &isoch[0], @intCast(u32, field(context)), release)
                     @atomicStore(u32, &isoch[1], @intCast(u32, field(context + 4)), release)
                     @atomicStore(u32, &isoch[2], @intCast(u32, field(context + 8)), release)
@@ -359,10 +370,28 @@ fn command(trb: *const Trb) -> void {
             entry += 1
         }
         answerContext(number)
+    } else if kind == 15 {
+        // Stop Endpoint for a sound card's: refused (19, a context state
+        // error) when it does not run; before the command's own event one
+        // of the endpoint's says where it stopped (26, stopped).
+        const which = (trb.*.control >> 16) & 0x1F
+        if slot[number].endpoint == 0 || which != slot[number].endpoint || slot[number].stopped {
+            code = 19
+        } else {
+            slot[number].stopped = true
+            post(slot[number].packets.at, 26 << 24, (32 << 10) | (number << 24) | (which << 16))
+        }
     } else if kind == 16 {
-        // (Set TR Dequeue Pointer for the control endpoint: read on from
-        // where the driver says.)
-        if (trb.*.control >> 16) & 0x1F == 1 { slot[number].control = Reader.{ .at = trb.*.low & ~@intCast(usize, 0xF), .cycle = @intCast(u32, trb.*.low & 1) } }
+        // (Set TR Dequeue Pointer: read on from where the driver says. For
+        // the control endpoint, and for a sound card's, which has to be
+        // stopped.)
+        const which = (trb.*.control >> 16) & 0x1F
+        const from = Reader.{ .at = trb.*.low & ~@intCast(usize, 0xF), .cycle = @intCast(u32, trb.*.low & 1) }
+        if which == 1 {
+            slot[number].control = from
+        } else if slot[number].endpoint != 0 && which == slot[number].endpoint {
+            if slot[number].stopped { slot[number].packets = from } else { code = 19 }
+        }
     }
     _ = @atomicRmw(u32, &commands, add, 1, acq_rel)
     post(trb.*.address, code << 24, (33 << 10) | (number << 24))
@@ -563,18 +592,21 @@ fn sound(number: usize) -> void {
     const where = (32 << 10) | (number << 24) | (slot[number].endpoint << 16)
     const each: u32 = if slot[number].kind == SOUND_HIGH { 8 } else { 1 }
     var trb: Trb = undefined
-    while @atomicLoad(u32, &play, acquire) != 0 {
+    while @atomicLoad(u32, &play, acquire) != 0 && !slot[number].stopped {
         // A Missed Service event (it names no packet), and the packets
         // the controller did not get to passed over.
         var missed = @atomicRmw(u32, &miss, xchg, 0, acq_rel)
         if missed != 0 { post(0, 23 << 24, where) }
-        while missed != 0 && next(&slot[number].packets, &trb) { missed -= 1 }
+        while missed != 0 && next(&slot[number].packets, &trb) {
+            missed -= 1
+            slot[number].dry = false
+        }
         if !next(&slot[number].packets, &trb) {
             // (An empty ring: said once, until there are packets again.)
             if !slot[number].dry {
                 slot[number].dry = true
                 _ = @atomicRmw(u32, &underruns, add, 1, acq_rel)
-                post(0, 14 << 24, where)
+                post(if @atomicLoad(u32, &placed, acquire) != 0 { slot[number].packets.at } else { 0 }, 14 << 24, where)
             }
             @atomicStore(u32, &play, 0, release)
             break
@@ -648,7 +680,7 @@ fn reset() -> void {
     @atomicStore(u32, &standing, 0, release)
     var k: usize = 0
     while k <= SLOTS {
-        slot[k] = Slot.{ .enabled = false, .kind = 0, .context = 0, .control = Reader.{ .at = 0, .cycle = 0 }, .setup = 0, .staged = false, .taken = true, .reports = Reader.{ .at = 0, .cycle = 0 }, .packets = Reader.{ .at = 0, .cycle = 0 }, .endpoint = 0, .dry = false }
+        slot[k] = Slot.{ .enabled = false, .kind = 0, .context = 0, .control = Reader.{ .at = 0, .cycle = 0 }, .setup = 0, .staged = false, .taken = true, .reports = Reader.{ .at = 0, .cycle = 0 }, .packets = Reader.{ .at = 0, .cycle = 0 }, .endpoint = 0, .dry = false, .stopped = false }
         set(DOORBELLS + k * 4, QUIET)
         k += 1
     }
@@ -709,11 +741,16 @@ fn step() -> void {
         // endpoint behind the control endpoint's is the one that is
         // read here, and the control endpoint's ring is looked at all the
         // same.)
-        if rung(k) != QUIET { serveControl(k) }
+        if rung(k) != QUIET {
+            slot[k].stopped = false
+            serveControl(k)
+        }
         report(k)
         sound(k)
         k += 1
     }
+    const late = @intCast(usize, @atomicRmw(u32, &belated, xchg, 0, acq_rel))
+    if late != 0 { post(0, 1 << 24, (32 << 10) | ((late >> 8) << 24) | ((late & 0x1F) << 16)) }
     // (Nothing moves and somebody waits: the clock goes on all the same.)
     if @atomicLoad(u32, &moves, acquire) == 0 && (@atomicLoad(u32, &standing, acquire) != 0 || @atomicLoad(u32, &mute, acquire) != 0) { device_memory.pass(1) }
 }
