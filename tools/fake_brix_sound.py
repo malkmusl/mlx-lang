@@ -17,7 +17,7 @@ frames).
               reads it and closes
     hold:     u32 kind (1), u32 length (0); the reply u32 1, u32 8, i64 0,
               or -16 while another connection holds the output (--busy:
-              always)
+              until SIGUSR1)
     write:    u32 kind (2), u32 length, the frames' bytes; the reply u32 2,
               u32 8, i64: the bytes taken (whole frames, as many as fit),
               -1 when the ring is full (would block), -2 when the device
@@ -37,7 +37,8 @@ Usage: fake_brix_sound.py SOCKET WAV [--rate HZ] [--kind none|usb|hdmi|displaypo
                                      [--name NAME] [--busy] [--vanish-after MS]
 
     --rate HZ          the rate the record says (default 48000)
-    --busy             every hold is refused: another program has it
+    --busy             every hold is refused: another program has it, until
+                       SIGUSR1 says that it let the output go
     --vanish-after MS  the device goes MS after its first frame of sound (a
                        frame that is not silence): the socket leaves its
                        directory, the holder's next write is answered gone,
@@ -242,6 +243,9 @@ class Node:
             time.sleep(1)
             self.header()
 
+    def free(self, *_):
+        self.busy = False
+
     def finish(self, *_):
         self.header()
         self.log(f'underruns: {max(self.worst, self.underruns)}')
@@ -270,6 +274,7 @@ def main():
     vanish = option('--vanish-after', None)
     node = Node(sys.argv[1], sys.argv[2], int(option('--rate', '48000')), KINDS[kind], option('--name', 'Fake: speakers'),
                 '--busy' in sys.argv, None if vanish is None else int(vanish))
+    signal.signal(signal.SIGUSR1, node.free)
     signal.signal(signal.SIGTERM, node.finish)
     signal.signal(signal.SIGINT, node.finish)
     while True:
