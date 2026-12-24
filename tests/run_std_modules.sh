@@ -347,6 +347,9 @@
 #   tests/945_vulkan_numbers_of_any_size_runtime.mlx  sizes, offsets and
 #                                       counts of any number given to the
 #                                       driver: refused, no crash
+#   tests/939_vulkan_long_command_buffers_runtime.mlx  command buffers of
+#                                       more words than the kernel copies for
+#                                       a submit: given in parts, drawn right
 #   tests/876_shader_refusals_runtime.mlx  the same with words changed, and
 #                                       what the compiler does not take:
 #                                       refused with a reason, no crash
@@ -849,6 +852,7 @@ run 869_vulkan_threads_runtime "our Vulkan driver called by five threads at once
 run 870_vulkan_vertex_formats_runtime "every vertex format our Vulkan driver reports and a shader reads as floats, 32 of them, over the host card (and lavapipe): from its own offset and stride and with a stride of 0, held against the specification's conversion; what is reported is what is taken, for every format of Vulkan 1.0"
 run 871_vulkan_refusals_runtime "what our Vulkan driver does not do, it says: 54 ways a pipeline, an image, a view, a sampler, a layout, a pass and a command ask for what is not built, each an error with its reason and no handle, nothing left behind, the next picture right"
 run 872_vulkan_command_rooms_runtime "what one command of our Vulkan driver takes of its thread's arena of values, which ends the program at 1 MiB (compiler/libc/vulkan/dispatch.mlx): a thousand copies, barriers, cleared rectangles, descriptors, images of 4096 rows, sixteen pipelines in one call, a hundred secondary command buffers, command buffers in one submit and fences waited for, each under a quarter of it, the pictures right with what the compiler gives back overwritten"
+run 939_vulkan_long_command_buffers_runtime "command buffers of any length on our Vulkan driver, over the host card (and lavapipe): 9000 draws in one render pass, each with other state, in the primary and in a secondary, copies of 4096 rows sixteen times, sets bound 40000 times; given to the kernel in parts, every pixel right, and a draw whose state is as it was takes three words"
 run 875_shader_modules_runtime "our Vulkan driver's shader compiler on what ANGLE gives a driver: 212 SPIR-V modules (ANGLE's own, those of WebKit's test pages of canvas, compositing and WebGL, and of two pages of GLSL ES written for it), each compiled with a layout, run on the model of the card with made-up vertices, quads, blocks and textures, its 150000 numbers held against an interpreter of the SPIR-V; a compiler that subtracted for adding is caught"
 run 945_vulkan_numbers_of_any_size_runtime "our Vulkan driver given sizes, offsets and counts at the ends of 31, 32, 63 and 64 bits: refused with an error, the program goes on and the next picture is right"
 run 876_shader_refusals_runtime "what our Vulkan driver's shader compiler does not take: the 212 modules with words changed a hundred times each, refused with a reason or compiled, never a crash; at most 128 KiB of the arena of values for a compile; conditions 3000 deep, structures 1000 deep and one that holds itself; OpDemoteToHelperInvocation, an atomic and 200000 ids refused by name"
